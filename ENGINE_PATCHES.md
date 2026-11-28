@@ -1,5 +1,37 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 1899 - Smoother save practice: no stall on a reload after a cancel, no snap at a late release (client QC, game 30a5adc0)
+
+**Problem.** Lex, 29 Nov, after ~2 h of segmented practice on surf_hallow bonus 4 in a lobby: "the game was quite
+stuttery" and "please fix the prederrors". His prederror rings (command intervals and the lobby's acks) showed two
+things. (1) 34 of 38 loads froze the client 46-108 ms (median ~65 ms): the practice loop is load -> fail back in the
+start -> load, and the cancel's new run cleared the trail rows (Trail_Open -> Trail_RawClear) and moved the view buffer
+to rec_fa_view with every mark zeroed (Rec_ViewFailKeep -> Rec_ViewDrop), so each load of the save just practised read
+trail.txt (a QC fgets loop over every row) and run.view in that frame. (2) 90 of his 125 prediction errors (26-29 Nov)
+were at save releases: 62 of 547 releases came back from the lobby still held, still, on the release's own command and
+two ticks out on the next -- where this client had already predicted. The replay started from the held answer, past the
+release op, so the next command was predicted held too: the view snapped back one to six ticks (38-283 units at surf
+speed) and forward again a packet later. The lobby's cause was not reproduced locally (41 rig releases on main's and
+the lobby's 7b08b0476 server, also under net_fakeloss 0.05 + 20 ms, all answered at the release's command).
+
+**Change.** (1) Trail_RawClear keeps the rows it replaces (tr_old); Trail_Load swaps them back when the save's mark row
+is still at its place there (Trail_MarkedOld, P1756's test). Rec_ViewFailKeep snapshots the marks (rec_fa_mark);
+Rec_ViewLoaded takes the kept attempt's buffer back when it still ends the save's prefix at its mark row (P1757's test),
+marks past the cut cleared; never for a gift. Every site that hands a save number to another save (a gift, the lobby's
+placement, Rec_ViewSaved, a go at a reused id) zeroes the snapshot's mark as well. (2) CSQC_PredictPlayerPreMove records
+this client's body after each command (the next command's pre-move input, never a chain start's). In P1238's stale-hold
+branch, a chain that starts from a still held answer at the release's own command or the next -- for a release carried
+predicted, held where this client was held before it, and no stringcmd load since -- starts from the recorded body.
+The prederr reporter notes exactly commands R..R+1 (PE_ExpectSpan); a refused release snaps back one command later.
+
+**Verified.** fteqcc 0 warnings, qcframes clean. Two independent reviews over three rounds (predicates and control flow;
+what gets written or uploaded): a gift into a reused number loading the kept attempt's frames, a stringcmd load passing
+the override, a too-wide expectation, and ack rows the replay tool reads were found and fixed. Lobby rig (local server
++ client, sv_minping 15, 300 fps cap, surf_hallow bonus 4, 20 saves over 59 s, 8x load -> attempt -> back in the start ->
+load), ABBA main a40db151 vs (1): worst frame per load 11.1-17.1 ms -> 7.2-11.3 ms, the view file read gone from every
+load (the rig's loads cost less than Lex's, so his gain is not measured here). (2) checked for non-interference only;
+the lobby case needs play.
+
 ## Patch 1865 (writer) - The server records svcfte_setangledelta angle operations, switch off (engine 957309de8..49bbbff22, game 96cf85ba; landed 29 Nov, NOT deployed)
 
 **Problem.** See Patch 1865 (readers): FTE clients receive most server angle sets (teleports) as svcfte_setangledelta, and SV_SendFixAngle's FIXANGLE_DELTA branch never called SV_AngleCause, so those operations left no REC row, client marker or journal observation.
