@@ -3347,11 +3347,34 @@ void R_DrawNameTags(void);
 //(gl_alias.c BE_GenModelBatches): no record is visible, an eye in solid judges from the last good cluster (Patch
 //138) with no area unless the void overview draws everything, area 0 tests no area, r_novis nothing, an unvised map
 //areas only. Rows are kept for the last few clusters asked (portal eyes take turns with the main one).
-#define CS_PVSROWS 8
+#define CS_PVSROWS 40	//FTESurf Patch 1907: was 8; the main eye, the 3D sky's and up to LPD_MAXEYES (32) portal eyes take turns per probe
+//the cluster PF_cs_checkpvs judges an eye from
+static int CS_PVSCluster(model_t *w, const vec3_t org, int *area)
+{
+	extern int Surf_LastGoodCluster(model_t *w);
+	extern qboolean Surf_MainVoidView(void);
+	int cluster = w->funcs.ClusterForPoint(w, org, area);
+	if (cluster < 0)
+	{
+		cluster = Surf_MainVoidView() ? -1 : Surf_LastGoodCluster(w);
+		*area = 0;
+	}
+	return cluster;
+}
+//FTESurf Patch 1907: float(vector eye) pvscluster: that cluster, so QC can renew checkpvs answers it caches the frame the
+//eye changes cluster; -2 when checkpvs is not judging by clusters (not a Source map under r_entpvs_source).
+static void QCBUILTIN PF_cs_pvscluster(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	extern qboolean R_EntPVSSource(void);
+	int area;
+	if (!R_EntPVSSource() || !cl.worldmodel || cl.worldmodel->loadstate != MLS_LOADED)
+		G_FLOAT(OFS_RETURN) = -2;
+	else
+		G_FLOAT(OFS_RETURN) = CS_PVSCluster(cl.worldmodel, G_VECTOR(OFS_PARM0), &area);
+}
 static void QCBUILTIN PF_cs_checkpvs(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
 {
 	extern qboolean R_EntPVSSource(void);
-	extern int Surf_LastGoodCluster(model_t *w);
 	extern qbyte *Surf_AllVis(model_t *w);
 	static struct { pvsbuffer_t buf; model_t *w; void *vis; int cluster; unsigned int used; } rows[CS_PVSROWS];
 	static unsigned int rowclock;
@@ -3370,13 +3393,7 @@ static void QCBUILTIN PF_cs_checkpvs(pubprogfuncs_t *prinst, struct globalvars_s
 		G_FLOAT(OFS_RETURN) = true;
 		return;
 	}
-	cluster = w->funcs.ClusterForPoint(w, G_VECTOR(OFS_PARM0), &area);
-	if (cluster < 0)
-	{
-		extern qboolean Surf_MainVoidView(void);
-		cluster = Surf_MainVoidView() ? -1 : Surf_LastGoodCluster(w);
-		area = 0;
-	}
+	cluster = CS_PVSCluster(w, G_VECTOR(OFS_PARM0), &area);
 	if (r_novis.ival)
 		pvs = NULL;
 	else if (!w->vis)
@@ -8019,6 +8036,7 @@ static struct {
 	{"ui_native_plot_commit",	PF_ui_native_plot_commit,	0},
 	{"ui_native_plot_view",	PF_ui_native_plot_view,		0},
 	{"skysegment",			PF_cs_skysegment,		0},	//FTESurf Patch 1886
+	{"pvscluster",			PF_cs_pvscluster,		0},	//FTESurf Patch 1907
 	{"lines_width",			PF_cs_lines_width,		0},	//FTESurf Patch 645, pr_csqc_lines.inc
 	{"lines_segment",		PF_cs_lines_segment,	0},
 	{"lines_strip2d",		PF_cs_lines_strip2d,	0},

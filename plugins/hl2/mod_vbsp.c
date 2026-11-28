@@ -9295,6 +9295,20 @@ static qboolean VBSP_TraceVisual(struct model_s *model, int hulloverride, const 
 		VBSP_BuildVisualBIH(model);
 	if (!prv->vis_trace_model)
 		return hit;
+	//FTESurf Patch 1907: only the stretch before the movement hit can hold a nearer occluder, so the occluder tree traces
+	//just that, its fractions scaled back to the whole ray: the same nearest hit for less of the tree.
+	if (hit && !trace->startsolid && trace->truefraction > 0 && trace->truefraction < 1)
+	{
+		vec3_t end;
+		float s = trace->truefraction;
+		VectorInterpolate(p1, s, p2, end);
+		prv->vis_trace_model->funcs.NativeTrace(prv->vis_trace_model, hulloverride, framestate, axis, p1, end, mins, maxs, capsule, against & ~VBSP_CONTENTS_VISUAL, &vt);
+		vt.fraction *= s;
+		vt.truefraction *= s;	//a miss scales to s, which does not beat the movement hit
+		if (vt.truefraction < trace->truefraction)
+			*trace = vt;
+		return hit;
+	}
 	prv->vis_trace_model->funcs.NativeTrace(prv->vis_trace_model, hulloverride, framestate, axis, p1, p2, mins, maxs, capsule, against & ~VBSP_CONTENTS_VISUAL, &vt);
 	if (vt.truefraction < trace->truefraction)
 	{

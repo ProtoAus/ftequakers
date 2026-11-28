@@ -5926,7 +5926,7 @@ static void MapReady_WarmPerm(program_t *prog, unsigned int p, unsigned int *see
 // The versioned, loose per-map list only prioritizes work on existing GL
 // programs. Never load a program named by the list or use package overrides.
 // The general sweeps still get time from the same existing soft deadline.
-#define MAPREADY_PRIORITY_ENTRIES 64
+#define MAPREADY_PRIORITY_ENTRIES 256	//FTESurf Patch 1907: was 64; bhop_canals draws ~130 the shipped seed misses on a cold cache
 #define MAPREADY_PRIORITY_BYTES (32*1024)
 static program_t *MapReady_PriorityLookup(program_t **programs, unsigned int count, const char *name, unsigned int p)
 {

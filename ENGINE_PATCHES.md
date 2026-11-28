@@ -1,5 +1,37 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 1907 - every-map CPU round 5: sprites outside the PVS skipped, glare traces end at the first wall, mouse trail lighter, cold shader warm-up (engine + client QC)
+
+**Problem.** Lex, 29 Nov, after P1905: "do all of them please, I need the performance". A census on bhop_canals' replay
+route (Lex's settings) found 94-100% of the sprite glare rays and ~100% of the sky-test rays aimed at sprites outside
+the eye's PVS -- 0 of 217 centre rays that came back clear went to one -- about 0.45 ms of csprogs a frame. Glare traces
+walked the whole visual-occluder tree past the movement hit. The mouse pad's trail paid two QC calls per segment
+(MPad_Draw ~0.7 s of csprogs per 20 s). On a cold driver cache canals compiled 83 shader permutations mid-run (3.77 s,
+up to 89 ms each): its map list held 47 entries (capped at 64) and the 6 s warm budget ran out.
+
+**Change.** Client QC (game): a sprite, glow or static light shaft whose box meets no leaf in the view's PVS (portal eyes
+included; anything in the sky camera's PVS, untested and 3D-sky ones exempt) is not drawn and spends no sky or glare
+ray; a glare visit there records the blocked answer. One probe entity per slot, linked once, cached per Scene_PVSFrame
+epoch, which now also renews the frame the eye or any portal door eye changes cluster (Portal_Offer renews it too, as
+it can run after the frame's first check). vbsp_sprite_pvs 0 = before. The trail reads each ring sample once and calls
+lines_segment inline when the engine's emitters are on. canals' map warm list gains the 83 permutations a cold run
+compiled late, in route order. Engine: pr_csqc.c pvscluster (checkpvs's cluster rule), CS_PVSROWS 8 -> 40 (door eyes
+take turns per probe); mod_vbsp.c VBSP_TraceVisual traces the occluder tree only to the movement hit, fractions scaled
+back; gl_shader.c MAPREADY_PRIORITY_ENTRIES 64 -> 256 (the time budget still bounds it).
+
+**Verified.** fteqcc 0 warnings; engine and plugin build clean. Screenshots with vbsp_sprite_pvs 0/1 at five canals views,
+live overlays masked: largest pixel difference 3/255 (exposure drift), while up to 101 sprites/shafts a frame were
+culled; trail native vs reference path max 2/255 (reference vs itself 7-22). Interleaved same-stretch frame times
+(3 runs each, profiler off): 5.94 -> 5.39 ms and 4.28 -> 3.86 ms (earlier runs under heavier machine load: 8.07 -> 6.95,
+5.67 -> 5.10), every pair faster. QC profile: Sprite_Glare 0.62 -> 0.11 s per 20 s, MPad_Draw total 0.73 -> 0.33 s;
+glare-only plugin change Sprite_Glare -10..-19% (one pair). Cold cache (empty driver cache, no data/glslwarm.txt):
+late compiles 83 -> 62, 3.77 -> 3.32 s; the budget, not the list, is now the limit (parallel compile is the next step).
+Reviewed over four rounds: door-eye staleness, CS_PVSROWS thrash with many door eyes, a stale sky verdict on return
+and sky-camera-only sprites (round 1), the door offer running after Scene_PVSFrame (round 2), its renewal while the cull
+is off (round 3) -- all fixed; round 4 clean.
+Rejected on the way: NVIDIA __GL_THREADED_OPTIMIZATIONS (static views equal or slower), r_temporalscenecache on canals
+(no change).
+
 ## Patch 1909 - Edit the live lobby map from F8 (game QC and mapupd only, game d56f7d5c)
 
 **Problem.** F8 could upload a new map but had no way for a mapper admin to correct its ratings or add its thumbnail after publication.
