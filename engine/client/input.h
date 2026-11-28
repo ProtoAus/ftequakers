@@ -79,7 +79,8 @@ void IN_Journal_View(const float *viewangles);
 void IN_Journal_AngleBegin(const float *angles);
 void IN_Journal_AngleEnd(const float *angles);
 void IN_Journal_AngleOperation(const char *nonce, const char *op, const char *basis,
-	const char *fmt, const char *hex, const char *disposition, const float *before, const float *after);
+	const char *fmt, const char *hex, const char *disposition, const float *before, const float *after,
+	const char *packet);	// P1865: a delta's incoming packet sequence (NULL for ABS: the v1 line is unchanged)
 
 
 //system-specific functions

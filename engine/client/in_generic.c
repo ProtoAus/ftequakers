@@ -2085,9 +2085,10 @@ void IN_Journal_AngleEnd(const float *angles)
 }
 
 void IN_Journal_AngleOperation(const char *nonce, const char *op, const char *basis,
-	const char *fmt, const char *hex, const char *disposition, const float *before, const float *after)
+	const char *fmt, const char *hex, const char *disposition, const float *before, const float *after,
+	const char *packet)
 {
-	char tail[384];
+	char tail[400];
 	unsigned int pre[3], post[3];
 	if (!in_jrn_buf || in_jrn_full || in_jrn_angle.interval == ~(quint64_t)0) return;
 	if (!IN_Journal_AngleBits(pre, before) || !IN_Journal_AngleBits(post, after)) return;
@@ -2098,9 +2099,9 @@ void IN_Journal_AngleOperation(const char *nonce, const char *op, const char *ba
 		in_jrn_angle.forced = true;
 	}
 	else in_jrn_angle.pending = true;
-	Q_snprintfz(tail, sizeof(tail), "%s %s %s %s %s %s %08x %08x %08x %08x %08x %08x %"PRIu64,
+	Q_snprintfz(tail, sizeof(tail), "%s %s %s %s %s %s %08x %08x %08x %08x %08x %08x %"PRIu64"%s%s",
 		nonce, op, basis, fmt, hex, disposition, pre[0], pre[1], pre[2], post[0], post[1], post[2],
-		(uint64_t)(in_jrn_angle.interval + !in_jrn_angle.active));
+		(uint64_t)(in_jrn_angle.interval + !in_jrn_angle.active), packet ? " " : "", packet ? packet : "");
 	IN_Journal_Line(in_jrn_last, "angleop", tail);
 }
 

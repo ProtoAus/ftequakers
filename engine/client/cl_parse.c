@@ -8731,6 +8731,8 @@ void CLQW_ParseServerMessage (void)
 			{
 				vec3_t wired;	// P1865: the delta as sent, before any local-prediction correction
 				qboolean ac_consumed;
+				char ac_packet[12];
+				const char *ac_disp;
 				for (i=0 ; i<3 ; i++)
 					ang[i] = MSG_ReadAngle16 ();
 				VectorCopy(ang, wired);
@@ -8738,8 +8740,11 @@ void CLQW_ParseServerMessage (void)
 				  so the server's delta cannot rotate twice (pr_csqc.c).*/
 				CSQC_PredictAngleCorrect(destsplit, ang);
 				VectorCopy(cl.playerview[destsplit].viewangles, angbefore);
-				for (i=0 ; i<3 ; i++)
-					wired[i] = (ang[i] == wired[i]) ? 0 : 1;	// 1: prediction changed this axis
+				{
+					float w[3], c[3];
+					for (i=0 ; i<3 ; i++) { w[i] = wired[i]; c[i] = ang[i]; }
+					ac_disp = AC_DeltaDisposition(0, w, c);	// consumed is decided below
+				}
 				for (i=0 ; i<3 ; i++)
 					ang[i] += cl.playerview[destsplit].viewangles[i];
 				ac_consumed = CSQC_Parse_SetAngles(destsplit, ang, true);
@@ -8749,9 +8754,11 @@ void CLQW_ParseServerMessage (void)
 				VectorCopy (cl.playerview[destsplit].viewangles, cl.playerview[destsplit].intermissionangles);
 				CL_AngleHistoryFollow(destsplit, angbefore);	//FTESurf Patch 396
 				if (ac_bound && destsplit == 0 && cl.splitclients == 1 && !msg_badread)
+				{
+					Q_snprintfz(ac_packet, sizeof(ac_packet), "%u", (unsigned int)cls.netchan.incoming_sequence);
 					IN_Journal_AngleOperation(anglecause.nonce, anglecause.op, anglecause.basis, anglecause.fmt, anglecause.hex,
-						ac_consumed ? "consumed" : (wired[0] || wired[1] || wired[2]) ? "predicted" : "direct",
-						angbefore, cl.playerview[destsplit].viewangles);
+						ac_consumed ? "consumed" : ac_disp, angbefore, cl.playerview[destsplit].viewangles, ac_packet);
+				}
 			}
 			break;
 		case svc_setangle:
@@ -8803,7 +8810,8 @@ void CLQW_ParseServerMessage (void)
 				CL_AngleHistoryFollow(destsplit, angbefore);	//FTESurf Patch 396
 				if (ac_bound && destsplit == 0 && cl.splitclients == 1 && !msg_badread)
 					IN_Journal_AngleOperation(anglecause.nonce, anglecause.op, anglecause.basis, anglecause.fmt, anglecause.hex,
-						ac_consumed ? "consumed" : ac_direct ? "direct" : "predicted", angbefore, cl.playerview[destsplit].viewangles);
+						ac_consumed ? "consumed" : ac_direct ? "direct" : "predicted", angbefore, cl.playerview[destsplit].viewangles,
+						NULL);
 			}
 			break;
 

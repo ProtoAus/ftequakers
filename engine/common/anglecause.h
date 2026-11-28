@@ -57,6 +57,36 @@ static inline int AC_IsDelta(const char *fmt)
 {
 	return !strcmp(fmt, AC_DELTA_FORMAT);
 }
+// The exact svcfte_setangledelta wire SV_SendFixAngle sends: per axis newa = target - SHORT2ANGLE(lastcmd)
+// (float), then MSG_WriteAngle16's rounding, little-endian. Shared so the codec test covers the sent bytes.
+static inline void AC_DeltaWire(unsigned char out[7], int service, const float target[3], const short lastcmd[3])
+{
+	int i, v;
+	float newa;
+	out[0] = (unsigned char)service;
+	for (i = 0; i < 3; i++)
+	{
+		newa = (float)(target[i] - lastcmd[i] * (360.0/65536));
+		v = newa >= 0 ? (int)(newa*(65536.0f/360.0f) + 0.5f) & 65535 : (int)(newa*(65536.0f/360.0f) - 0.5f) & 65535;
+		out[1+i*2] = (unsigned char)(v & 255);
+		out[2+i*2] = (unsigned char)(v >> 8);
+	}
+}
+// The REC-only context of a delta row: target float32 bits, lastcmd shorts, outgoing packet sequence.
+static inline void AC_DeltaContext(char *out, size_t size, const float target[3], const short lastcmd[3], unsigned int seq)
+{
+	unsigned int b[3];
+	memcpy(b, target, sizeof(b));
+	snprintf(out, size, "%08x%08x%08x %04x%04x%04x %u", b[0], b[1], b[2],
+		(unsigned short)lastcmd[0], (unsigned short)lastcmd[1], (unsigned short)lastcmd[2], seq);
+}
+// The client's observation disposition for a delta: CSQC consumed it, local prediction corrected it, or direct.
+static inline const char *AC_DeltaDisposition(int consumed, const float wired[3], const float corrected[3])
+{
+	if (consumed) return "consumed";
+	if (wired[0] != corrected[0] || wired[1] != corrected[1] || wired[2] != corrected[2]) return "predicted";
+	return "direct";
+}
 static inline void AC_Encode(char *hex, const unsigned char *bytes, size_t n)
 {
 	static const char digits[] = "0123456789abcdef";
@@ -114,20 +144,35 @@ static inline int AC_PhysicalLine(const char *line, size_t size, size_t *content
 static inline int AC_RecordService(const char *line, size_t size, int setangle, int setangledelta)
 {
 	char text[256], pk[11], mt[11], row[11], marker[AC_MARKER_MAX], canonical[256];
+	char target[25], lastcmd[13], seq[11], extra[2];
 	anglecause_t a;
-	int anglesize;
+	int anglesize, words;
 	size_t canonical_size;
+	unsigned int i, hi;
 	if (size >= sizeof(text) || memchr(line, 0, size)) return 0;
 	memcpy(text, line, size); text[size] = 0;
-	if (sscanf(text, "angleop %10s %10s %10s %32s %20s %20s %7s %26s", pk, mt, row,
-		a.nonce, a.op, a.basis, a.fmt, a.hex) != 8 || !AC_U32(pk) || !AC_U32(mt) || !AC_U32(row)) return 0;
+	words = sscanf(text, "angleop %10s %10s %10s %32s %20s %20s %7s %26s %24s %12s %10s %1s", pk, mt, row,
+		a.nonce, a.op, a.basis, a.fmt, a.hex, target, lastcmd, seq, extra);
+	if (words != (AC_IsDelta(a.fmt) ? 11 : 8) || !AC_U32(pk) || !AC_U32(mt) || !AC_U32(row)) return 0;
 	anglesize = !strcmp(a.fmt, "qwabs1n") ? 1 : !strcmp(a.fmt, "qwabs2n") ? 2 : !strcmp(a.fmt, "qwabs4n") ? 4 : 0;
 	snprintf(marker, sizeof(marker), "//ac1 %s %s %s %s %s\n", a.nonce, a.op, a.basis, a.fmt, a.hex);
 	if (!AC_ParseService(marker, &a, anglesize, setangle, setangledelta)) return 0;
-	// Engine snprintf aliases a void, always-terminated wrapper. Every field is
-	// bounded above, so this canonical row fits without depending on its return.
-	snprintf(canonical, sizeof(canonical), "angleop %s %s %s %s %s %s %s %s", pk, mt, row,
-		a.nonce, a.op, a.basis, a.fmt, a.hex);
+	if (AC_IsDelta(a.fmt))
+	{	// P1865: finite float32 target bits, lastcmd shorts, a u32 packet sequence
+		if (!AC_Hex(target, 24) || !AC_Hex(lastcmd, 12) || !AC_U32(seq)) return 0;
+		for (i = 0; i < 3; i++)
+		{
+			hi = AC_Nibble(target[i*8])*16 + AC_Nibble(target[i*8+1]);
+			if ((hi & 127) == 127 && (AC_Nibble(target[i*8+2]) & 8)) return 0;
+		}
+		snprintf(canonical, sizeof(canonical), "angleop %s %s %s %s %s %s %s %s %s %s %s", pk, mt, row,
+			a.nonce, a.op, a.basis, a.fmt, a.hex, target, lastcmd, seq);
+	}
+	else
+		// Engine snprintf aliases a void, always-terminated wrapper. Every field is
+		// bounded above, so this canonical row fits without depending on its return.
+		snprintf(canonical, sizeof(canonical), "angleop %s %s %s %s %s %s %s %s", pk, mt, row,
+			a.nonce, a.op, a.basis, a.fmt, a.hex);
 	canonical_size = strlen(canonical);
 	if (size && text[size-1] == '\n') size--;
 	return canonical_size == size && !memcmp(line, canonical, size);
