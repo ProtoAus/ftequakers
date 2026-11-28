@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 1898 - Do not cast world sun shadows on skyless Source maps
+
+**Problem.** An imported BSP can contain `light_environment` and a tool-added `env_cascade_light` without any sky faces. The live sun cascade pass then lets the sealed room's world geometry shadow its own baked lamp lighting, producing a broad, unstable edge in the stage 1 room of `surf_anubis`.
+
+**Change.** `Sh_SunWorldMesh` requires at least one real sky surface before admitting the Source world mesh to the sun cascades. Cache the skyless result with the existing map mesh cache; map purge resets it. Leave baked lighting, model casters, the lamp path and normal sky-map casting untouched. This is a map-level test, not a per-room test within a map that has sky.
+
+**Verified.** Linux/OpenGL on RTX 2080 SUPER, four cascades and `r_shadows_worldcast 1`. Anubis slot 007 plus two view offsets now match the prior model-only reference apart from animated effects. No world depth draws on Anubis; a controlled model still casts. On `bhop_canals`, the world draws and the comparison against `r_shadows_worldcast 0` shows that the shadow still reaches visible geometry. Anubis's GPU shadow bucket measured 0.22 ms before and 0.02 ms after in the controlled pose; uncapped whole-frame results were noisy. Windows/Vulkan and installed-client bytes not qualified here. No protocol, QC build or server change.
+
 ## Patch 1893 - Overhead names wear the avatar's base colour (client QC)
 
 **Problem.** Overhead names drew white or followed name markup, even when the avatar wore another colour.

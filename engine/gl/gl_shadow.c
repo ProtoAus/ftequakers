@@ -3728,6 +3728,7 @@ static cvar_t r_shadows_worldcast = CVARD("r_shadows_worldcast", "1", "FTESurf P
 static const model_t *sh_sunworldmodel;
 static const msurface_t *sh_sunworldsurfaces;	//the model's surface array it was built from (a reload reallocates it)
 static int sh_sunworldnumsurfaces;
+static qboolean sh_sunworldskyless;
 static qboolean sh_sunworldbuilt;
 typedef struct
 {
@@ -3766,6 +3767,7 @@ static void Sh_SunWorldMeshFree(void)
 	sh_sunworldmodel = NULL;
 	sh_sunworldsurfaces = NULL;
 	sh_sunworldbuilt = false;
+	sh_sunworldskyless = false;
 	sh_skycascadesworld++;	//FTESurf Patch 1880: the sky room's kept cascades were drawn from the world being freed (Patch 1885: and the kept world depth)
 }
 typedef struct
@@ -3795,10 +3797,29 @@ static qboolean Sh_SunWorldMesh(void)
 	vec3_t ext;
 	if (!r_shadows_worldcast.ival || !wm || wm->loadstate != MLS_LOADED || !(wm->engineflags & MDLF_SOURCEBSP) || !wm->surfaces)
 		return false;
-	if (sh_sunworldmodel == wm && sh_sunworldbuilt && sh_sunworldsurfaces == wm->surfaces && sh_sunworldnumsurfaces == wm->numsurfaces &&
-		wm->numshadowbatches == (int)sh_numsunbatches)
-		return sh_numsunchunks > 0;
+	if (sh_sunworldmodel == wm && sh_sunworldsurfaces == wm->surfaces && sh_sunworldnumsurfaces == wm->numsurfaces)
+	{
+		if (sh_sunworldskyless)
+			return false;
+		if (sh_sunworldbuilt && wm->numshadowbatches == (int)sh_numsunbatches)
+			return sh_numsunchunks > 0;
+	}
 	Sh_SunWorldMeshFree();
+	sh_sunworldmodel = wm;
+	sh_sunworldsurfaces = wm->surfaces;
+	sh_sunworldnumsurfaces = wm->numsurfaces;
+
+	// A skyname or an env_cascade_light can survive a port with no sky faces. Do not let
+	// sealed world geometry cast sun shadows over baked local lights. Model casters still run.
+	for (i = 0; i < wm->numsurfaces; i++)
+		if (wm->surfaces[i].flags & (SURF_DRAWSKY | SURF_DRAWSKYBOX))
+			break;
+	if (i == wm->numsurfaces)
+	{
+		sh_sunworldskyless = true;
+		return false;
+	}
+
 	if (!wm->numshadowbatches)
 		SH_CalcShadowBatches(wm);
 	VectorSubtract(wm->maxs, wm->mins, ext);
@@ -3861,9 +3882,6 @@ static qboolean Sh_SunWorldMesh(void)
 	BZ_Free(list);
 	sh_numsunbatches = wm->numshadowbatches;
 	sh_sunbatches = Z_Malloc(sizeof(*sh_sunbatches) * max(1, sh_numsunbatches));	//zeroed: count/max/meshes start empty
-	sh_sunworldmodel = wm;
-	sh_sunworldsurfaces = wm->surfaces;
-	sh_sunworldnumsurfaces = wm->numsurfaces;
 	sh_sunworldbuilt = true;
 	return sh_numsunchunks > 0;
 }
