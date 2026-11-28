@@ -1,5 +1,23 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 1873 - A checked evidence file that is later replaced becomes a server-side note, never a verdict (backend only, game 089a82a0..0546fb1f)
+
+**Problem.** Late evidence is re-read (P505/P507/P510), but a .view/.hid/.rec replaced after it was checked was never
+looked at again. Players cannot replace one (the collector never overwrites and checks the receipt's digest; lobbies
+write the .rec), so any later change is host-side.
+
+**Change.** `surfd/sweep.py` keeps a print per checked source (size, mtime, ctime, inode, sha256 of the checked bytes).
+A changed print with different bytes, once settled, is inspected within the attempt bound (12 tries, a guaranteed
+watched slot per pass) and recorded ONLY as a sweepmeta note `replaced:<runid>|<source>` (latest per source), shown on
+the admin run page as "Evidence file replaced after it was checked (server-side)". The receipt row and key sightings are
+never written. A replaced .rec is described, not judged: equal ticks cannot prove the same finish (a save-load keeps
+the runid, Patch 426, so lobbies legitimately rewrite it). Same bytes only refresh the print.
+
+**Verified.** `surfd/test_receipt_replace.py` 337 checks (controls: 123 fail at a40db151; the round-1..3 designs fail
+their cases); 41 single-guard mutants caught; sweep/receipt suites unchanged. Four review rounds x two lenses (round 1
+BLOCKING: a re-finish replaces the .rec, so judging it faulted honest runs; round 2 BLOCKING: equal signed ticks still
+collide; redesigned as notes). Deploys with the next surfd generation (exclude test_receipt_replace.py from members).
+
 ## Patch 1897 - Tournaments, bug reports and prederror reports on player stats (game QC + backend; no engine change)
 
 **Problem.** Lex (29 Nov): the stats page should show how many prederror reports and bug reports a player has made, and how many tournaments they played and won. Report points (P1737) were a plain tile; nothing counted F3 reports or tournaments per player.
