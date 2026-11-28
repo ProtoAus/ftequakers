@@ -60,7 +60,7 @@ Cost: ~1.35 us a row to hash a file and ~1.5 us per recorded row for the running
 **Limits.** Integrity, not authentication (plain-text keys). A cold buffered load hashes in one frame (~0.25 s at
 187k rows on the dev PC, estimated). Lobby streamed saves and rewind-ring saves are unsealed; a stream cut by a lobby
 load keeps an unknown chain. SL_OnDisk's search_begin cost is unmeasured on the Pi. A Multi-Session resume still
-applies the slot's state.txt as before. Lobby progs deploy pending; no Build bump or release.
+applies the slot's state.txt as before. LIVE on lobbies 28 Nov 2026 19:21Z (qwprogs 638934dd); no Build bump or release.
 
 ## Patch 1900 - One button style: outlined pills for toggles, one action box (game QC only, game fc55c646)
 
@@ -97,7 +97,7 @@ bhop_torture_hard's queued renames are dropped; surf_ace start names re-apply; g
 **Limits** (BACKLOG P1874). Shared switches stay one world: another player's pass between a map's own re-arm and its
 gate still changes yours; bhop_bowling's shared counters let a second client play its bonus for you. Delayed renames
 relayed through another entity (24 maps, <= 1 s) and contexts at a walk-in arm are not reset; the stage handover
-keeps the previous stage's state. Lobby progs deploy pending.
+keeps the previous stage's state. LIVE on lobbies 28 Nov 2026 19:21Z (qwprogs 638934dd, with P1875).
 
 ## Patch 1904 - GoldSrc maps in ordinary public lobbies (menu/backend only)
 
