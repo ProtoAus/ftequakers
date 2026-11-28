@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 1906 - Tabs and keycaps on the kit (game QC only, game 9720d55d)
+
+**Problem.** After P1900 the keycap hints were still four different boxes (UK_Hint, Results_Hint, Account_Cap, MSet_Keycap), and the main menu's top bar (display-font words with an underline), Settings' side rail and hud_gfx's tab column kept their own looks. Lex (29 Nov) asked for them on the standard.
+
+**Change.** `sh_uikit.qc` `UK_KeycapBox`/`UK_Keycap`: one outlined keycap; `UK_Keycap` puts the key on the line of the words beside it (the box is placed by FONT_CAPDROP). UK_Hint, Results_Hint, Account_Cap and MSet_Keycap draw it. `MH_Tabs`: the screens are one outlined segmented control in the display face, Disconnect (danger) and Quit as action boxes at its ends; ids and actions unchanged. `MSet_Rail`: outlined pills with the name and subtitle centred; `MSet_Strip`: pills. hud_gfx's tab column: kit pills, still picked on the press; its other controls unchanged.
+
+**Verified.** All three VMs 0 warnings, qcframes clean. Headless Linux GL screenshots: home screen, Settings, both galleries, hud_gfx. Source tests equal to main's. Hover, keys and Windows not exercised.
+
 ## Patch 1905 - bhop_canals CPU round 4: world water candidates cached, portal fields cached, soundscape picks skipped when nothing resolves (engine + client QC)
 
 **Problem.** Lex, 29 Nov: "it's one of the worst maps in terms of performance, any technique we can use the better". At
