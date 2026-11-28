@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 1908 - Maps filters as switches, labels centred on their ink (game QC only, game 88b712fb)
+
+**Problem.** Lex (29 Nov): the Maps screen's pill text sat "way too low"; its either/or rows (tiers) should be switches like the board's Online / Local or WOS / Momentum / CS:S; the top bar should stay floating titles (P1906 had made it a segmented control). Measured at 1080p: `UK_Label` centred capitals by FONT_CAPDROP, so in the menu's 16 px face capitals sat +1.0 px low and an all-lowercase label's x-height +2.5 px low on the 32 px pills. Nearly every Maps label is lowercase.
+
+**Change.** `UK_Label` drops by the ink a label has (`UK_HasCaps`: capitals or figures centre the capitals, otherwise the x-height, `UK_XRAISE` 0.09 em); the menu's drop is FONT_CAPDROP - 0.06 (the HUD's capitals measured on centre). New kit controls: `UK_Segs`/`UK_SegsW`, `UK_Stops` (the board's dot stops; press or drag), `UK_Toggle`/`UK_ToggleW`/`UK_ToggleTrack`, `UK_Part` ("a|b|c"). `ui_map_filters`: Tier and Sort are `UK_Segs`, Library `UK_Stops`, Extra's two and Mode's ahop / kz-climb `UK_Toggle`, GoldSrc's kinds `UK_Segs`, the Surf / Bhop switch draws `UK_ToggleTrack`; ids unchanged. `MH_Tabs` restored byte for byte from before P1906.
+
+**Verified.** All three VMs 0 warnings, qcframes clean. Headless Linux GL screenshots at 1280x720 and 1080p: labels within 0.5 px of centre. Source tests equal to main's. Clicks, drags, hover and Windows not exercised.
+
 ## Patch 1878 - The similarity sweep's read budget fits a full rotation, and a moving rotation is not reported as a stall (backend only, game 9a0080ab)
 
 **Problem.** From 28 Nov ~18:05Z every sweep pass logged "sims SQL read limit reached (coverage not measured)". A
