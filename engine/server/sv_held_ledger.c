@@ -870,7 +870,7 @@ int SV_HeldRecordingRead(held_reader_t read, void *context, size_t size, held_wi
 			continue;
 		}
 		if (Held_TagIs(tag,length,"anglecause")) goto malformed;
-		if (Held_TagIs(tag,length,"angleop") && (!anglecap || !AC_Record(line,line_size,svc_setangle))) goto malformed;
+		if (Held_TagIs(tag,length,"angleop") && (!anglecap || !AC_RecordService(line,line_size,svc_setangle,svcfte_setangledelta))) goto malformed;	// P1865
 		if (ended && !Held_TagIs(tag,length,"split")) goto malformed;
 		if (Held_TagIs(tag,length,"end")) ended = 1;
 		else if (Held_TagIs(tag,length,"in") || Held_TagIs(tag,length,"fzin"))

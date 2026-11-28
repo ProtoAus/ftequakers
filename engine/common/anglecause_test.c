@@ -73,6 +73,38 @@ int main(void)
 	assert(!AC_PhysicalLine("anglecause 1\0x\n", sizeof("anglecause 1\0x\n")-1, &content));
 	assert(!AC_PhysicalLine("anglecause 1\r\r\n", sizeof("anglecause 1\r\r\n")-1, &content));
 	assert(!AC_PhysicalLine("anglecause 1\r", sizeof("anglecause 1\r")-1, &content));
+	{	// P1865: svcfte_setangledelta (85) is three angle16 whatever the stream's angle size.
+		unsigned char dwire[7] = {85, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00};
+		char dhex[15];
+		AC_Encode(dhex, dwire, 7);
+		snprintf(marker, sizeof(marker), "//ac1 %s 2 9 %s %s\n", nonce, AC_DELTA_FORMAT, dhex);
+		assert(!AC_Parse(marker, &a, 2, 10));                 // ABS-only admission stays as it was
+		assert(AC_ParseService(marker, &a, 2, 10, 85));
+		assert(AC_ParseService(marker, &a, 1, 10, 85));       // the stream's angle size does not apply
+		assert(AC_IsDelta(a.fmt));
+		assert(AC_Matches(&a, dwire, 7, 2) && AC_Matches(&a, dwire, 7, 4));
+		assert(!AC_Matches(&a, dwire, 6, 2));
+		dwire[4] ^= 1;
+		assert(!AC_Matches(&a, dwire, 7, 2));
+		dwire[4] ^= 1;
+		assert(!AC_ParseService(marker, &a, 2, 10, 86));      // wrong service byte
+		dwire[0] = 10; AC_Encode(dhex, dwire, 7); dwire[0] = 85;
+		snprintf(marker, sizeof(marker), "//ac1 %s 2 9 %s %s\n", nonce, AC_DELTA_FORMAT, dhex);
+		assert(!AC_ParseService(marker, &a, 2, 10, 85));      // an ABS byte under the delta format
+		AC_Encode(dhex, dwire, 6);
+		snprintf(marker, sizeof(marker), "//ac1 %s 2 9 %s %s\n", nonce, AC_DELTA_FORMAT, dhex);
+		assert(!AC_ParseService(marker, &a, 2, 10, 85));      // short wire
+		AC_Encode(dhex, dwire, 7);
+		snprintf(row, sizeof(row), "angleop 1 2 3 %s 2 9 %s %s\n", nonce, AC_DELTA_FORMAT, dhex);
+		n = strlen(row);
+		assert(!AC_Record(row, n, 10));                       // the ABS-only reader refuses a delta row
+		assert(AC_RecordService(row, n, 10, 85));
+		assert(!AC_RecordService(row, n, 10, -1));
+		AC_Encode(hex, wire, 1+3*2);                          // an ABS marker never binds a delta wire
+		snprintf(marker, sizeof(marker), "//ac1 %s 1 7 %s %s\n", nonce, AC_Format(2), hex);
+		assert(AC_ParseService(marker, &a, 2, 10, 85) && !AC_IsDelta(a.fmt));
+		assert(!AC_Matches(&a, dwire, 7, 2));
+	}
 	puts("anglecause codec PASS");
 	return 0;
 }

@@ -51,6 +51,12 @@ static inline const char *AC_Format(int anglesize)
 {
 	return anglesize == 1 ? "qwabs1n" : anglesize == 2 ? "qwabs2n" : anglesize == 4 ? "qwabs4n" : "";
 }
+// P1865: svcfte_setangledelta is always three angle16 regardless of the stream's angle size.
+#define AC_DELTA_FORMAT "qwdel2n"
+static inline int AC_IsDelta(const char *fmt)
+{
+	return !strcmp(fmt, AC_DELTA_FORMAT);
+}
 static inline void AC_Encode(char *hex, const unsigned char *bytes, size_t n)
 {
 	static const char digits[] = "0123456789abcdef";
@@ -58,24 +64,35 @@ static inline void AC_Encode(char *hex, const unsigned char *bytes, size_t n)
 	for (i = 0; i < n; i++) { hex[i*2] = digits[bytes[i]>>4]; hex[i*2+1] = digits[bytes[i]&15]; }
 	hex[n*2] = 0;
 }
-static inline int AC_Parse(const char *text, anglecause_t *a, int anglesize, int setangle)
+// P1865: setangledelta < 0 keeps the original ABS-only admission.
+static inline int AC_ParseService(const char *text, anglecause_t *a, int anglesize, int setangle, int setangledelta)
 {
 	char canonical[AC_MARKER_MAX], first[3];
-	unsigned char service = (unsigned char)setangle;
-	if (!*AC_Format(anglesize) || strlen(text) >= sizeof(canonical)) return 0;
+	unsigned char service;
+	int delta;
+	if (strlen(text) >= sizeof(canonical)) return 0;
 	if (sscanf(text, "//ac1 %32s %20s %20s %7s %26s", a->nonce, a->op, a->basis, a->fmt, a->hex) != 5) return 0;
-	if (!AC_Hex(a->nonce, 32) || !AC_Decimal(a->op) || !strcmp(a->op, "0") || !AC_U32(a->basis) ||
-		strcmp(a->fmt, AC_Format(anglesize)) || !AC_WireHex(a->hex, anglesize)) return 0;
+	delta = AC_IsDelta(a->fmt);
+	if (delta ? setangledelta < 0 : !*AC_Format(anglesize)) return 0;
+	if (!AC_Hex(a->nonce, 32) || !AC_Decimal(a->op) || !strcmp(a->op, "0") || !AC_U32(a->basis)) return 0;
+	if (delta ? !AC_Hex(a->hex, 14) : (strcmp(a->fmt, AC_Format(anglesize)) || !AC_WireHex(a->hex, anglesize))) return 0;
+	service = (unsigned char)(delta ? setangledelta : setangle);
 	AC_Encode(first, &service, 1);
 	if (strncmp(a->hex, first, 2)) return 0;
 	snprintf(canonical, sizeof(canonical), "//ac1 %s %s %s %s %s\n", a->nonce, a->op, a->basis, a->fmt, a->hex);
 	return !strcmp(text, canonical);
 }
+static inline int AC_Parse(const char *text, anglecause_t *a, int anglesize, int setangle)
+{
+	return AC_ParseService(text, a, anglesize, setangle, -1);
+}
 static inline int AC_Matches(const anglecause_t *a, const unsigned char *wire, size_t size, int anglesize)
 {
 	char hex[AC_WIRE_MAX*2+1];
-	size_t n = 1+3*anglesize;
-	if (!*AC_Format(anglesize) || size < n || strcmp(a->fmt, AC_Format(anglesize))) return 0;
+	int delta = AC_IsDelta(a->fmt);
+	size_t n = delta ? 7 : 1+3*anglesize;
+	if (!delta && (!*AC_Format(anglesize) || strcmp(a->fmt, AC_Format(anglesize)))) return 0;
+	if (size < n) return 0;
 	AC_Encode(hex, wire, n);
 	return !strcmp(hex, a->hex);
 }
@@ -94,7 +111,7 @@ static inline int AC_PhysicalLine(const char *line, size_t size, size_t *content
 	return 1;
 }
 // Known optional REC row: it never installs physics state.
-static inline int AC_Record(const char *line, size_t size, int setangle)
+static inline int AC_RecordService(const char *line, size_t size, int setangle, int setangledelta)
 {
 	char text[256], pk[11], mt[11], row[11], marker[AC_MARKER_MAX], canonical[256];
 	anglecause_t a;
@@ -106,7 +123,7 @@ static inline int AC_Record(const char *line, size_t size, int setangle)
 		a.nonce, a.op, a.basis, a.fmt, a.hex) != 8 || !AC_U32(pk) || !AC_U32(mt) || !AC_U32(row)) return 0;
 	anglesize = !strcmp(a.fmt, "qwabs1n") ? 1 : !strcmp(a.fmt, "qwabs2n") ? 2 : !strcmp(a.fmt, "qwabs4n") ? 4 : 0;
 	snprintf(marker, sizeof(marker), "//ac1 %s %s %s %s %s\n", a.nonce, a.op, a.basis, a.fmt, a.hex);
-	if (!AC_Parse(marker, &a, anglesize, setangle)) return 0;
+	if (!AC_ParseService(marker, &a, anglesize, setangle, setangledelta)) return 0;
 	// Engine snprintf aliases a void, always-terminated wrapper. Every field is
 	// bounded above, so this canonical row fits without depending on its return.
 	snprintf(canonical, sizeof(canonical), "angleop %s %s %s %s %s %s %s %s", pk, mt, row,
@@ -114,5 +131,9 @@ static inline int AC_Record(const char *line, size_t size, int setangle)
 	canonical_size = strlen(canonical);
 	if (size && text[size-1] == '\n') size--;
 	return canonical_size == size && !memcmp(line, canonical, size);
+}
+static inline int AC_Record(const char *line, size_t size, int setangle)
+{
+	return AC_RecordService(line, size, setangle, -1);
 }
 #endif

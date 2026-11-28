@@ -8593,7 +8593,8 @@ void CLQW_ParseServerMessage (void)
 		cmdstart = MSG_GetReadCount();
 		cmd = MSG_ReadByte ();
 		ac_waspending = ac_pending;
-		ac_bound = ac_pending && cmdstart == ac_offset && cmd == svc_setangle &&
+		ac_bound = ac_pending && cmdstart == ac_offset &&
+			cmd == (AC_IsDelta(anglecause.fmt) ? svcfte_setangledelta : svc_setangle) &&	// P1865
 			AC_Matches(&anglecause, msg_readmsg->data+cmdstart, msg_readmsg->cursize-cmdstart, msg_readmsg->prim.anglesize);
 		ac_pending = false; // any intervening service, duplicate marker or EOM consumes eligibility
 
@@ -8679,7 +8680,7 @@ void CLQW_ParseServerMessage (void)
 				if (!ac_waspending && !cls.demoplayback && !msg_badread && msg_readmsg->packing == SZ_RAWBYTES &&
 					!(msg_readmsg->currentbit & 7) && destsplit == 0 && cl.splitclients == 1 &&
 					cl.defaultnetsplit == 0 && !(cls.ezprotocolextensions1 & EZPEXT1_SETANGLEREASON) &&
-					AC_Parse(s, &anglecause, msg_readmsg->prim.anglesize, svc_setangle) &&
+					AC_ParseService(s, &anglecause, msg_readmsg->prim.anglesize, svc_setangle, svcfte_setangledelta) &&
 					ac_offset <= (unsigned)msg_readmsg->cursize &&
 					AC_Matches(&anglecause, msg_readmsg->data+ac_offset, msg_readmsg->cursize-ac_offset, msg_readmsg->prim.anglesize))
 					ac_pending = true;
@@ -8727,19 +8728,31 @@ void CLQW_ParseServerMessage (void)
 			CL_ParseBaseAngle(destsplit);
 			break;
 		case svcfte_setangledelta:
-			for (i=0 ; i<3 ; i++)
-				ang[i] = MSG_ReadAngle16 ();
-			/*FTESurf Patch 335/396: reconcile with a locally-predicted angle snap,
-			  so the server's delta cannot rotate twice (pr_csqc.c).*/
-			CSQC_PredictAngleCorrect(destsplit, ang);
-			VectorCopy(cl.playerview[destsplit].viewangles, angbefore);
-			for (i=0 ; i<3 ; i++)
-				ang[i] += cl.playerview[destsplit].viewangles[i];
-			if (!CSQC_Parse_SetAngles(destsplit, ang, true))
-				VectorCopy (ang, cl.playerview[destsplit].viewangles);
-			VectorCopy (cl.playerview[destsplit].viewangles, cl.playerview[destsplit].simangles);
-			VectorCopy (cl.playerview[destsplit].viewangles, cl.playerview[destsplit].intermissionangles);
-			CL_AngleHistoryFollow(destsplit, angbefore);	//FTESurf Patch 396
+			{
+				vec3_t wired;	// P1865: the delta as sent, before any local-prediction correction
+				qboolean ac_consumed;
+				for (i=0 ; i<3 ; i++)
+					ang[i] = MSG_ReadAngle16 ();
+				VectorCopy(ang, wired);
+				/*FTESurf Patch 335/396: reconcile with a locally-predicted angle snap,
+				  so the server's delta cannot rotate twice (pr_csqc.c).*/
+				CSQC_PredictAngleCorrect(destsplit, ang);
+				VectorCopy(cl.playerview[destsplit].viewangles, angbefore);
+				for (i=0 ; i<3 ; i++)
+					wired[i] = (ang[i] == wired[i]) ? 0 : 1;	// 1: prediction changed this axis
+				for (i=0 ; i<3 ; i++)
+					ang[i] += cl.playerview[destsplit].viewangles[i];
+				ac_consumed = CSQC_Parse_SetAngles(destsplit, ang, true);
+				if (!ac_consumed)
+					VectorCopy (ang, cl.playerview[destsplit].viewangles);
+				VectorCopy (cl.playerview[destsplit].viewangles, cl.playerview[destsplit].simangles);
+				VectorCopy (cl.playerview[destsplit].viewangles, cl.playerview[destsplit].intermissionangles);
+				CL_AngleHistoryFollow(destsplit, angbefore);	//FTESurf Patch 396
+				if (ac_bound && destsplit == 0 && cl.splitclients == 1 && !msg_badread)
+					IN_Journal_AngleOperation(anglecause.nonce, anglecause.op, anglecause.basis, anglecause.fmt, anglecause.hex,
+						ac_consumed ? "consumed" : (wired[0] || wired[1] || wired[2]) ? "predicted" : "direct",
+						angbefore, cl.playerview[destsplit].viewangles);
+			}
 			break;
 		case svc_setangle:
 			if (cls.demoplayback == DPB_MVD)

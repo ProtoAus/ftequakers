@@ -1527,12 +1527,11 @@ void SV_FindModelNumbers (void)
 
 
 // The callback writes through the existing recorder; no authority row means no marker.
-static void SV_AngleCause(client_t *client, sizebuf_t *msg, const pvec_t *ang, qboolean roll)
+// P1865: the operation's exact wire bytes and format are supplied by the caller (ABS or setangledelta).
+static void SV_AngleCauseWire(client_t *client, sizebuf_t *msg, const unsigned char *bytes, size_t size, const char *fmt)
 {
-	unsigned char bytes[AC_WIRE_MAX];
-	sizebuf_t wire;
 	char hex[AC_WIRE_MAX*2+1], op[21], basis[21], marker[AC_MARKER_MAX];
-	const char *nonce, *fmt = AC_Format(msg->prim.anglesize);
+	const char *nonce;
 	func_t callback;
 	int i, argc, builtin;
 	string_t arg;
@@ -1549,12 +1548,9 @@ static void SV_AngleCause(client_t *client, sizebuf_t *msg, const pvec_t *ang, q
 	if (!callback || !svprogfuncs->GetFunctionInfo(svprogfuncs, callback, &argc, &argsizes, &builtin, NULL, 0) ||
 		argc != 5 || builtin >= 0) return;
 	for (i = 0; i < 5; i++) if (argsizes[i] != 1) return;
-	memset(&wire, 0, sizeof(wire));
-	wire.data = bytes; wire.maxsize = sizeof(bytes); wire.prim = msg->prim;
-	MSG_WriteByte(&wire, svc_setangle);
-	for (i = 0; i < 3; i++) MSG_WriteAngle(&wire, (i == 2 && !roll)?0:ang[i]);
-	AC_Encode(hex, bytes, wire.cursize);
-	if (!AC_WireHex(hex, msg->prim.anglesize)) return;
+	if (!size || size > AC_WIRE_MAX) return;
+	AC_Encode(hex, bytes, size);
+	if (AC_IsDelta(fmt) ? (size != 7 || bytes[0] != svcfte_setangledelta) : !AC_WireHex(hex, msg->prim.anglesize)) return;
 	if (client->anglecause_map != svs.spawncount)
 	{
 		client->anglecause_map = svs.spawncount;
@@ -1590,6 +1586,19 @@ static void SV_AngleCause(client_t *client, sizebuf_t *msg, const pvec_t *ang, q
 		MSG_WriteString(msg, marker);
 	}
 	svprogfuncs->RestoreReserved(svprogfuncs);
+}
+
+static void SV_AngleCause(client_t *client, sizebuf_t *msg, const pvec_t *ang, qboolean roll)
+{
+	unsigned char bytes[AC_WIRE_MAX];
+	sizebuf_t wire;
+	int i;
+	if (!*AC_Format(msg->prim.anglesize)) return;
+	memset(&wire, 0, sizeof(wire));
+	wire.data = bytes; wire.maxsize = sizeof(bytes); wire.prim = msg->prim;
+	MSG_WriteByte(&wire, svc_setangle);
+	for (i = 0; i < 3; i++) MSG_WriteAngle(&wire, (i == 2 && !roll)?0:ang[i]);
+	SV_AngleCauseWire(client, msg, bytes, wire.cursize, AC_Format(msg->prim.anglesize));
 }
 
 void SV_SendFixAngle(client_t *client, sizebuf_t *msg, int fixtype, qboolean roll)
@@ -1650,12 +1659,28 @@ void SV_SendFixAngle(client_t *client, sizebuf_t *msg, int fixtype, qboolean rol
 		}
 		if (fixtype == FIXANGLE_DELTA && (controller->fteprotocolextensions2 & PEXT2_SETANGLEDELTA))
 		{
+			// P1865: the delta wire is built before the recorder callback (which may relocate QC
+			// storage behind `ang`) and written byte-identically after it.
+			float newa[3];
+			pvec_t target[3];
+			unsigned char bytes[AC_WIRE_MAX];
+			sizebuf_t wire;
+			for (i=0 ; i < 3 ; i++)
+			{
+				target[i] = ang[i];
+				newa[i] = ang[i] - SHORT2ANGLE(client->lastcmd.angles[i]);	//FTESurf Patch 396: was int, so every delta landed up to 1 deg short
+			}
+			memset(&wire, 0, sizeof(wire));
+			wire.data = bytes; wire.maxsize = sizeof(bytes); wire.prim = msg->prim;
+			MSG_WriteByte (&wire, svcfte_setangledelta);
+			for (i=0 ; i < 3 ; i++)
+				MSG_WriteAngle16 (&wire, newa[i]);
+			SV_AngleCauseWire(client, msg, bytes, wire.cursize, AC_DELTA_FORMAT);
 			MSG_WriteByte (msg, svcfte_setangledelta);
 			for (i=0 ; i < 3 ; i++)
 			{
-				float newa = ang[i] - SHORT2ANGLE(client->lastcmd.angles[i]);	//FTESurf Patch 396: was int, so every delta landed up to 1 deg short
-				MSG_WriteAngle16 (msg, newa);
-				client->lastcmd.angles[i] = ANGLE2SHORT(ang[i]);
+				MSG_WriteAngle16 (msg, newa[i]);
+				client->lastcmd.angles[i] = ANGLE2SHORT(target[i]);
 			}
 		}
 		else
