@@ -508,6 +508,7 @@ typedef struct client_s
 	held_coverage_t held_coverage; /* Inactive until an admitted recording bind. */
 	quint64_t anglecause_op;
 	int anglecause_map;
+	struct { quint64_t op; unsigned int seq; } anglecause_pend[4];	// P1865: delta ops awaiting the client's ack
 	unsigned int	lockanglesseq;		//mod is spamming angle changes, don't do relative changes. outgoing sequence. v_angles isn't really known until netchan.incoming_acknowledged>=lockangles
 
 	float			maxspeed;			// localized maxspeed
@@ -1439,6 +1440,7 @@ void VARGS SV_BroadcastTPrintf (int level, translation_t fmt, ...);
 void VARGS SV_BroadcastCommand (const char *fmt, ...) LIKEPRINTF(1);
 void SV_SendMessagesToAll (void);
 void SV_FindModelNumbers (void);
+void SV_AngleCauseAck(client_t *client, const usercmd_t *cmd);	// P1865
 void SV_SendFixAngle(client_t *client, sizebuf_t *msg, int fixtype, qboolean roll);
 
 void SV_BroadcastUserinfoChange(client_t *about, qboolean isbasic, const char *key, const char *newval);

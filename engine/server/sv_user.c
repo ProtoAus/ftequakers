@@ -10554,6 +10554,8 @@ static void SV_ExecuteClientMessageBody (client_t *cl)
 				}
 
 				split->lastcmd = newcmd;
+				if (split == cl)
+					SV_AngleCauseAck(cl, &newcmd);	// P1865
 			}
 			split = split->controlled;	//so the next splitscreen client gets the next packet.
 			host_client = cl;

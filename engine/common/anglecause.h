@@ -57,6 +57,16 @@ static inline int AC_IsDelta(const char *fmt)
 {
 	return !strcmp(fmt, AC_DELTA_FORMAT);
 }
+// Outside this the (int) cast in MSG_WriteAngle16 is undefined; such a set goes out the old way with no row,
+// and readers give a row claiming one no license (hidcheck ANGLE_DELTA_RANGE).
+#define AC_DELTA_RANGE 1000000.0f
+static inline int AC_DeltaInRange(const float target[3])
+{
+	int i;
+	for (i = 0; i < 3; i++)
+		if (!(target[i] >= -AC_DELTA_RANGE && target[i] <= AC_DELTA_RANGE)) return 0;
+	return 1;
+}
 // The exact svcfte_setangledelta wire SV_SendFixAngle sends: per axis newa = target - SHORT2ANGLE(lastcmd)
 // (float), then MSG_WriteAngle16's rounding, little-endian. Shared so the codec test covers the sent bytes.
 static inline void AC_DeltaWire(unsigned char out[7], int service, const float target[3], const short lastcmd[3])
@@ -73,12 +83,32 @@ static inline void AC_DeltaWire(unsigned char out[7], int service, const float t
 	}
 }
 // The REC-only context of a delta row: target float32 bits, lastcmd shorts, outgoing packet sequence.
-static inline void AC_DeltaContext(char *out, size_t size, const float target[3], const short lastcmd[3], unsigned int seq)
-{
+static inline void AC_DeltaContext(char *out, size_t size, const float target[3], const short lastcmd[3],
+	unsigned int lastseq, unsigned int seq)
+{	// P1865: target bits, lastcmd shorts, the command sequence lastcmd came from, outgoing packet sequence
 	unsigned int b[3];
 	memcpy(b, target, sizeof(b));
-	snprintf(out, size, "%08x%08x%08x %04x%04x%04x %u", b[0], b[1], b[2],
-		(unsigned short)lastcmd[0], (unsigned short)lastcmd[1], (unsigned short)lastcmd[2], seq);
+	snprintf(out, size, "%08x%08x%08x %04x%04x%04x %u %u", b[0], b[1], b[2],
+		(unsigned short)lastcmd[0], (unsigned short)lastcmd[1], (unsigned short)lastcmd[2], lastseq, seq);
+}
+// The ack row's tail: the first command acknowledging the carrying packet, and its angles.
+static inline void AC_AckContext(char *out, size_t size, unsigned int cmdseq, const short angles[3])
+{
+	snprintf(out, size, "%u %04x%04x%04x", cmdseq,
+		(unsigned short)angles[0], (unsigned short)angles[1], (unsigned short)angles[2]);
+}
+// Canonical REC row: angleack <pk> <mt> <row> <nonce> <opid> <cmdseq> <angles s16x3 hex>
+static inline int AC_AckRecord(const char *line, size_t size)
+{
+	char text[160], pk[11], mt[11], row[11], nonce[33], op[21], seq[11], ang[13], extra[2], canonical[160];
+	if (size >= sizeof(text) || memchr(line, 0, size)) return 0;
+	memcpy(text, line, size); text[size] = 0;
+	if (sscanf(text, "angleack %10s %10s %10s %32s %20s %10s %12s %1s", pk, mt, row, nonce, op, seq, ang, extra) != 7) return 0;
+	if (!AC_U32(pk) || !AC_U32(mt) || !AC_U32(row) || !AC_Hex(nonce, 32) || !AC_Decimal(op) || !strcmp(op, "0") ||
+		!AC_U32(seq) || !AC_Hex(ang, 12)) return 0;
+	snprintf(canonical, sizeof(canonical), "angleack %s %s %s %s %s %s %s", pk, mt, row, nonce, op, seq, ang);
+	if (size && text[size-1] == '\n') size--;
+	return strlen(canonical) == size && !memcmp(line, canonical, size);
 }
 // The client's observation disposition for a delta: CSQC consumed it, local prediction corrected it, or direct.
 static inline const char *AC_DeltaDisposition(int consumed, const float wired[3], const float corrected[3])
@@ -144,29 +174,29 @@ static inline int AC_PhysicalLine(const char *line, size_t size, size_t *content
 static inline int AC_RecordService(const char *line, size_t size, int setangle, int setangledelta)
 {
 	char text[256], pk[11], mt[11], row[11], marker[AC_MARKER_MAX], canonical[256];
-	char target[25], lastcmd[13], seq[11], extra[2];
+	char target[25], lastcmd[13], lastseq[11], seq[11], extra[2];
 	anglecause_t a;
 	int anglesize, words;
 	size_t canonical_size;
 	unsigned int i, hi;
 	if (size >= sizeof(text) || memchr(line, 0, size)) return 0;
 	memcpy(text, line, size); text[size] = 0;
-	words = sscanf(text, "angleop %10s %10s %10s %32s %20s %20s %7s %26s %24s %12s %10s %1s", pk, mt, row,
-		a.nonce, a.op, a.basis, a.fmt, a.hex, target, lastcmd, seq, extra);
-	if (words != (AC_IsDelta(a.fmt) ? 11 : 8) || !AC_U32(pk) || !AC_U32(mt) || !AC_U32(row)) return 0;
+	words = sscanf(text, "angleop %10s %10s %10s %32s %20s %20s %7s %26s %24s %12s %10s %10s %1s", pk, mt, row,
+		a.nonce, a.op, a.basis, a.fmt, a.hex, target, lastcmd, lastseq, seq, extra);
+	if (words != (AC_IsDelta(a.fmt) ? 12 : 8) || !AC_U32(pk) || !AC_U32(mt) || !AC_U32(row)) return 0;
 	anglesize = !strcmp(a.fmt, "qwabs1n") ? 1 : !strcmp(a.fmt, "qwabs2n") ? 2 : !strcmp(a.fmt, "qwabs4n") ? 4 : 0;
 	snprintf(marker, sizeof(marker), "//ac1 %s %s %s %s %s\n", a.nonce, a.op, a.basis, a.fmt, a.hex);
 	if (!AC_ParseService(marker, &a, anglesize, setangle, setangledelta)) return 0;
 	if (AC_IsDelta(a.fmt))
 	{	// P1865: finite float32 target bits, lastcmd shorts, a u32 packet sequence
-		if (!AC_Hex(target, 24) || !AC_Hex(lastcmd, 12) || !AC_U32(seq)) return 0;
+		if (!AC_Hex(target, 24) || !AC_Hex(lastcmd, 12) || !AC_U32(lastseq) || !AC_U32(seq)) return 0;
 		for (i = 0; i < 3; i++)
 		{
 			hi = AC_Nibble(target[i*8])*16 + AC_Nibble(target[i*8+1]);
 			if ((hi & 127) == 127 && (AC_Nibble(target[i*8+2]) & 8)) return 0;
 		}
-		snprintf(canonical, sizeof(canonical), "angleop %s %s %s %s %s %s %s %s %s %s %s", pk, mt, row,
-			a.nonce, a.op, a.basis, a.fmt, a.hex, target, lastcmd, seq);
+		snprintf(canonical, sizeof(canonical), "angleop %s %s %s %s %s %s %s %s %s %s %s %s", pk, mt, row,
+			a.nonce, a.op, a.basis, a.fmt, a.hex, target, lastcmd, lastseq, seq);
 	}
 	else
 		// Engine snprintf aliases a void, always-terminated wrapper. Every field is

@@ -865,12 +865,13 @@ int SV_HeldRecordingRead(held_reader_t read, void *context, size_t size, held_wi
 			{
 				if (anglecap++ || line_size != 13 || memcmp(line,"anglecause 1\n",13)) goto malformed;
 			}
-			if (Held_TagIs(tag,length,"angleop")) goto malformed;
+			if (Held_TagIs(tag,length,"angleop") || Held_TagIs(tag,length,"angleack")) goto malformed;
 			if (Held_TagIs(tag,length,"begin")) body = 1;
 			continue;
 		}
 		if (Held_TagIs(tag,length,"anglecause")) goto malformed;
 		if (Held_TagIs(tag,length,"angleop") && (!anglecap || !AC_RecordService(line,line_size,svc_setangle,svcfte_setangledelta))) goto malformed;	// P1865
+		if (Held_TagIs(tag,length,"angleack") && (!anglecap || !AC_AckRecord(line,line_size))) goto malformed;
 		if (ended && !Held_TagIs(tag,length,"split")) goto malformed;
 		if (Held_TagIs(tag,length,"end")) ended = 1;
 		else if (Held_TagIs(tag,length,"in") || Held_TagIs(tag,length,"fzin"))
