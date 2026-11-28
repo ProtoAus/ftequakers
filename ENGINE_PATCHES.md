@@ -1,5 +1,40 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 1875 - Save states placed whole and sealed to their recording rows (server QuakeC only, game 3e8489d8..74903245)
+
+**Problem.** P969 confirmed a buffered save's prefix row by row when it was written, but a cold load of a confirmed
+save checked only the row count, so a same-count file from another save, or a later edit, attached. state.txt was
+rewritten in place, so a crash could tear it. Multi-Session ignored the P969 key: a buffered slot attached a run.rec
+of any length, and a streamed slot's copy checked only that the file had at least its stated rows.
+
+**Change.** `SV_SaveWriteState` writes a per-process temp state and renames it into place after the prefix and its
+readback; where a rename cannot replace (Windows) the old state is moved aside and put back on failure, and a
+crash-left `.old` is recovered, or removed beside a state.txt (scan, state reads, delete). `recdigest` is a SHA-256
+chain over the prefix rows, extended by SV_RecPut as each row is written (buffered and streamed), with checkpoints
+every 4096 rows; a save records the running value beside `recprefixok 1`, and a warm rewind takes the save's key or
+re-anchors from the nearest checkpoint (under 4096 rows hashed). Every cold load, retry restore and Multi-Session
+resume hashes the file (the lobbies share data/saves and data/resume): exact count and chain, else the existing
+failed-rewind refusal; a malformed or repeated key refuses. A retry also requires the seal this server wrote
+(gamestate), and its hash time is not charged as P1692 time away. ms.txt carries the key (buffered: the cold path;
+streamed: the copy hashes 2000 rows a packet). A shared save checks the sender's seal and is sealed anew. Keyless
+saves keep their old behaviour. No engine, pin, recording-format, client or menu change.
+
+**Verified.** Four review rounds, two lenses each (evidence; cheater), the last with no findings. Headless listen-game
+arms on bhop_eazy against a control at a40db151, one pinned client, progs hashed per session, graded on the game's own
+lines (25 sessions per build in round 3, 16 in round 4; splice, retry and rewind-go re-run on the rebased build): a
+same-count splice is refused cold (control resumes it recorded); a slot replaced between park and resume in one
+process, and longer, shorter or edited Multi-Session slots, continue unrecorded (control recorded; a short streamed
+slot is refused by both); honest loads, warm cut then cold loads, retries ("seal check 0.001 s, not charged") and
+park/resume restore; rewind go at 44 s of a 6k-row run re-anchors from row 4096 (1522 rows hashed) and the next save
+needs no rehash; a crash-left `.old` is recovered, a superseded one removed. Three VMs 0 warnings, qcframes clean.
+Cost: ~1.35 us a row to hash a file and ~1.5 us per recorded row for the running chain (dev PC); NanoPi Python proxy
+1.2 us a row, 3,300 rows/s 4.3 ms/s. Detail: tools/p1875-save-seal.md (game repo).
+
+**Limits.** Integrity, not authentication (plain-text keys). A cold buffered load hashes in one frame (~0.25 s at
+187k rows on the dev PC, estimated). Lobby streamed saves and rewind-ring saves are unsealed; a stream cut by a lobby
+load keeps an unknown chain. SL_OnDisk's search_begin cost is unmeasured on the Pi. A Multi-Session resume still
+applies the slot's state.txt as before. Lobby progs deploy pending; no Build bump or release.
+
 ## Patch 1900 - One button style: outlined pills for toggles, one action box (game QC only, game fc55c646)
 
 **Problem.** Lex (29 Nov) asked to see every button: the new galleries (`ui_gallery`, `hud_gallery`) drew about twelve button looks and five pill looks side by side, some labels left-aligned, and main-menu controls that followed menu glass nearly invisible. He chose: toggles, tabs and filters are pills; actions are the tournament menu's rounded box; every control wears the switches' outline; every label is centred.
