@@ -5338,6 +5338,7 @@ void CL_ReadPacket(void)
 		}
 		MSG_ChangePrimitives(cls.netchan.netprim);
 		CLQW_ParseServerMessage ();
+		CL_NetGraph_Packet();	//FTESurf Patch 1901
 		break;
 	case CP_UNKNOWN:
 		break;

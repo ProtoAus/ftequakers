@@ -864,6 +864,7 @@ extern	int	r_voidvis_edicts;
 extern	int	r_voidvis_brush;
 extern	int	r_voidvis_dropped;
 extern	cvar_t	r_netgraph;
+extern	cvar_t	net_graph, net_graphpos, net_graphheight;	//FTESurf Patch 1901
 extern	cvar_t	r_deluxemapping_cvar;
 extern	qboolean r_deluxemapping;
 #ifdef RTLIGHTS

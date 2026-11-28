@@ -1234,7 +1234,9 @@ static void R_FrameTime_Sample(void)
 	int b, i;
 	qboolean rebuild = false;
 
-	if (!r_frametime.ival)
+	//FTESurf Patch 1901: net_graph's lows come from here too, from frames in a game only, so a map load
+	//(loading-screen frames) starts its window clean; r_frametime keeps every frame as before
+	if (!r_frametime.ival && (!net_graph.ival || cls.state != ca_active))
 	{
 		ft.on = false;
 		return;
@@ -1370,6 +1372,17 @@ static void R_FrameTime_Draw(void)
 	R2D_ImageColours(1, 0.25, 0.25, 0.5);
 	R2D_FillBlock(x, y + gh - min(ft.median * FT_STUTTER / scale, 1) * gh, gw, 1);
 	R2D_ImageColours(1, 1, 1, 1);
+}
+//FTESurf Patch 1901: net_graph's first line, from the same window and the same estimates as r_frametime
+qboolean R_FrameTime_Lows(float *fps1, float *low1, float *low01, float *median)
+{
+	if (!ft.on || !ft.count)
+		return false;
+	*fps1 = ft.fps1;
+	*low1 = ft.low1 > 0 ? 1000 / ft.low1 : 0;
+	*low01 = ft.low01 > 0 ? 1000 / ft.low01 : 0;
+	*median = ft.median;
+	return true;
 }
 //a dump stalled its own frame by 0.3 s in the P801 arm: asking must not add a stutter
 static void R_FrameTime_AfterDump(void)
@@ -5395,6 +5408,7 @@ void SCR_DrawTwoDimensional(qboolean nohud)
 	{
 		SCR_DrawDisk();
 		SCR_DrawFPS ();
+		R_NetGraphOverlay ();	//FTESurf Patch 1901
 		SCR_CheckDrawCenterString ();
 	}
 	else if (cl.intermissionmode == IM_NQFINALE || cl.intermissionmode == IM_NQCUTSCENE || cl.intermissionmode == IM_H2FINALE)
@@ -5410,6 +5424,7 @@ void SCR_DrawTwoDimensional(qboolean nohud)
 		SCR_DrawNet ();
 		SCR_DrawDisk();
 		SCR_DrawFPS ();
+		R_NetGraphOverlay ();	//FTESurf Patch 1901
 		SCR_DrawClock();
 		SCR_DrawGameClock();
 		SCR_DrawTurtle ();

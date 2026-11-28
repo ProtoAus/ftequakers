@@ -402,6 +402,10 @@ cvar_t r_loadlits							= CVARFD("r_loadlit", "1", CVAR_ARCHIVE, "Whether to loa
 cvar_t r_menutint							= CVARF	("r_menutint", "0.68 0.4 0.13",
 												CVAR_RENDERERCALLBACK);
 cvar_t r_netgraph							= CVARD	("r_netgraph", "0", "Displays a graph of packet latency. A value of 2 will give additional info about what sort of data is being received from the server.");
+//FTESurf Patch 1901: the Counter-Strike: Source style overlay (gl_ngraph.c, R_NetGraphOverlay)
+cvar_t net_graph							= CVARFD("net_graph", "0", CVAR_ARCHIVE, "FTESurf Patch 1901. A network and framerate overlay in the style of Counter-Strike: Source's, with no backdrop.\n1: two lines: FPS (the last second) with the 1% and 0.1% lows (over r_frametime_window), then ping, jitter (RFC 3550, from the server's packet time stamps), the server tick, packets sent and received a second, and packet loss.\n2: also a dot for every server packet, its round trip time, moving left one step per packet: cyan steady, yellow off by more than a frame or a quarter tick, orange more than a tick early or late, red off the top; red bars are packets that never arrived, yellow ones the server held back (choke).\n3: also a bar per packet for the slowest frame since the previous packet: green, yellow over 1.5x the typical bar, red over 2.5x (a stutter).");
+cvar_t net_graphpos							= CVARFD("net_graphpos", "1", CVAR_ARCHIVE, "FTESurf Patch 1901. Where net_graph sits along the bottom: 1 right, 2 centre, 3 left.");
+cvar_t net_graphheight						= CVARFD("net_graphheight", "8", CVAR_ARCHIVE, "FTESurf Patch 1901. How far net_graph's bottom edge is above the bottom of the screen, in virtual pixels.");
 extern cvar_t r_lerpmuzzlehack;
 extern cvar_t mod_h2holey_bugged, mod_halftexel, mod_nomipmap;
 cvar_t r_nolerp								= CVARF	("r_nolerp", "0", CVAR_ARCHIVE);
@@ -1784,6 +1788,9 @@ void Renderer_Init(void)
 	Cvar_Register (&r_waterwarp, GRAPHICALNICETIES);
 	Cvar_Register (&r_speeds, SCREENOPTIONS);
 	Cvar_Register (&r_netgraph, SCREENOPTIONS);
+	Cvar_Register (&net_graph, SCREENOPTIONS);	//FTESurf Patch 1901
+	Cvar_Register (&net_graphpos, SCREENOPTIONS);
+	Cvar_Register (&net_graphheight, SCREENOPTIONS);
 
 	Cvar_Register (&r_temporalscenecache, GRAPHICALNICETIES);
 	Cvar_Register (&r_dynamic, GRAPHICALNICETIES);

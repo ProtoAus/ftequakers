@@ -408,4 +408,6 @@ fte_inline float M_LinearToSRGB(float x, float mag)
 
 void R_NetgraphInit(void);
 void R_NetGraph (void);
+void R_NetGraphOverlay (void);	//FTESurf Patch 1901
+qboolean R_FrameTime_Lows(float *fps1, float *low1, float *low01, float *median);
 void R_FrameTimeGraph (float frametime, float scale);

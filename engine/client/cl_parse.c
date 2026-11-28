@@ -9092,6 +9092,7 @@ void CLQW_ParseServerMessage (void)
 			i = MSG_ReadByte ();
 			for (j=0 ; j<i ; j++)
 				cl.outframes[(cls.netchan.incoming_acknowledged-1-j)&UPDATE_MASK].latency = -2;
+			CL_NetGraph_Choke(i);	//FTESurf Patch 1901
 			break;
 
 		case svc_modellist:
