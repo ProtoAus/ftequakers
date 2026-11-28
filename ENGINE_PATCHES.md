@@ -1,6 +1,6 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
-## Patch 1906 - Tabs and keycaps on the kit (game QC only, game 9720d55d)
+## Patch 1906 - Tabs and keycaps on the kit (game QC only, game c80b4826)
 
 **Problem.** After P1900 the keycap hints were still four different boxes (UK_Hint, Results_Hint, Account_Cap, MSet_Keycap), and the main menu's top bar (display-font words with an underline), Settings' side rail and hud_gfx's tab column kept their own looks. Lex (29 Nov) asked for them on the standard.
 
