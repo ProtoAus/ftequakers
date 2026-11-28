@@ -1535,7 +1535,7 @@ static void SV_AngleCauseWire(client_t *client, sizebuf_t *msg, const unsigned c
 	char hex[AC_WIRE_MAX*2+1], op[21], basis[21], marker[AC_MARKER_MAX];
 	const char *nonce;
 	func_t callback;
-	int i, argc, builtin;
+	int i, argc, builtin, delta;
 	string_t arg;
 	unsigned char *argsizes;
 	globalvars_t *pr_globals;
@@ -1570,7 +1570,11 @@ static void SV_AngleCauseWire(client_t *client, sizebuf_t *msg, const unsigned c
 		memset(client->anglecause_pend, 0, sizeof(client->anglecause_pend));
 	}
 	if (client->anglecause_op == ~(quint64_t)0) return; // exhausted identities stay unavailable
-	Q_snprintfz(op, sizeof(op), "%"PRIu64, (uint64_t)++client->anglecause_op);
+	// P1865: an ABS operation spends its identity before the callback, exactly as P1565 does; a delta takes the next
+	// identity only once the recorder returns a nonce (it wrote the row). With the delta switch off no delta row is
+	// ever written, so the REC's identities -- and every byte -- are main's.
+	delta = AC_IsDelta(fmt);
+	Q_snprintfz(op, sizeof(op), "%"PRIu64, (uint64_t)(delta ? client->anglecause_op + 1 : ++client->anglecause_op));
 	Q_snprintfz(basis, sizeof(basis), "%u", client->netchan.incoming_acknowledged);
 	if (!svprogfuncs->SaveReserved(svprogfuncs)) return;
 	pr_globals = PR_globals(svprogfuncs, PR_CURRENT);
@@ -1597,20 +1601,24 @@ static void SV_AngleCauseWire(client_t *client, sizebuf_t *msg, const unsigned c
 	PR_ExecuteProgram(svprogfuncs, callback);
 	pr_globals = PR_globals(svprogfuncs, PR_CURRENT);
 	nonce = PR_GetString(svprogfuncs, G_INT(OFS_RETURN));
+	if (delta && AC_Hex(nonce, 32))
+		client->anglecause_op++;	// the row is written under this identity, sent or not
 	if (AC_Hex(nonce, 32) && !msg->overflowed &&
 		msg->maxsize-msg->cursize >= AC_MARKER_MAX+AC_WIRE_MAX+2)
 	{
 		Q_snprintfz(marker, sizeof(marker), "//ac1 %s %s %s %s %s\n", nonce, op, basis, fmt, hex);
 		MSG_WriteByte(msg, svc_stufftext);
 		MSG_WriteString(msg, marker);
-		if (AC_IsDelta(fmt))
-		{	// P1865: the first command acknowledging this packet is recorded (SV_AngleCauseAck); oldest slot replaced
+		if (delta)
+		{	// P1865: the first command acknowledging this packet is recorded (SV_AngleCauseAck) under the nonce and
+			// identity the row was written with; oldest slot replaced
 			int slot = 0;
 			for (i = 1; i < countof(client->anglecause_pend); i++)
 				if (!client->anglecause_pend[i].op || (client->anglecause_pend[slot].op && client->anglecause_pend[i].op < client->anglecause_pend[slot].op))
 					slot = i;
 			client->anglecause_pend[slot].op = client->anglecause_op;
 			client->anglecause_pend[slot].seq = seq;
+			Q_strncpyz(client->anglecause_pend[slot].nonce, nonce, sizeof(client->anglecause_pend[slot].nonce));
 		}
 	}
 	svprogfuncs->RestoreReserved(svprogfuncs);
@@ -1630,15 +1638,16 @@ static void SV_AngleCause(client_t *client, sizebuf_t *msg, const pvec_t *ang, q
 }
 
 // P1865: called from an idle VM with the newest command of each received packet. A pending delta whose
-// carrying packet this packet acknowledges gets its ack row (that command's sequence and angles); no row if
-// the game code refuses (recorder off, paused, switch off), and the operation then stays unbound.
+// carrying packet this packet acknowledges gets its ack row (that command's sequence and angles), named by the
+// identity and nonce its operation row was written with; no row if the game code refuses (recorder off, paused,
+// switch off, or a different nonce now -- a resumed run), and the operation then stays unbound.
 void SV_AngleCauseAck(client_t *client, const usercmd_t *cmd)
 {
 	func_t callback;
 	int i, j, argc, builtin;
 	unsigned char *argsizes;
 	globalvars_t *pr_globals;
-	char op[21], tail[40];
+	char op[21], nonce[33], tail[40];
 	string_t arg;
 	if (client->protocol != SCP_QUAKEWORLD || client->seat || client->controller || client->controlled ||
 		!svprogfuncs || svprogfuncs->progsversion != PROGSTRUCT_VERSION || !svprogfuncs->IsRunning ||
@@ -1650,12 +1659,14 @@ void SV_AngleCauseAck(client_t *client, const usercmd_t *cmd)
 		if (!client->anglecause_pend[i].op || (int)(client->netchan.incoming_acknowledged - client->anglecause_pend[i].seq) < 0)
 			continue;
 		Q_snprintfz(op, sizeof(op), "%"PRIu64, (uint64_t)client->anglecause_pend[i].op);
+		Q_strncpyz(nonce, client->anglecause_pend[i].nonce, sizeof(nonce));
 		client->anglecause_pend[i].op = 0;
+		if (!AC_Hex(nonce, 32)) continue;
 		callback = PR_FindFunction(svprogfuncs, "SV_RecAngleAck", PR_ANY);
 		if (!callback || !svprogfuncs->GetFunctionInfo(svprogfuncs, callback, &argc, &argsizes, &builtin, NULL, 0) ||
-			argc != 3 || builtin >= 0) continue;
-		for (j = 0; j < 3; j++) if (argsizes[j] != 1) break;
-		if (j < 3) continue;
+			argc != 4 || builtin >= 0) continue;
+		for (j = 0; j < 4; j++) if (argsizes[j] != 1) break;
+		if (j < 4) continue;
 		AC_AckContext(tail, sizeof(tail), cmd->sequence, cmd->angles);
 		if (!svprogfuncs->SaveReserved(svprogfuncs)) return;
 		pr_globals = PR_globals(svprogfuncs, PR_CURRENT);
@@ -1663,10 +1674,13 @@ void SV_AngleCauseAck(client_t *client, const usercmd_t *cmd)
 		arg = svprogfuncs->TempString(svprogfuncs, op);
 		pr_globals = PR_globals(svprogfuncs, PR_CURRENT);
 		G_INT(OFS_PARM1) = arg;
-		arg = svprogfuncs->TempString(svprogfuncs, tail);
+		arg = svprogfuncs->TempString(svprogfuncs, nonce);
 		pr_globals = PR_globals(svprogfuncs, PR_CURRENT);
 		G_INT(OFS_PARM2) = arg;
-		svprogfuncs->callargc = 3;
+		arg = svprogfuncs->TempString(svprogfuncs, tail);
+		pr_globals = PR_globals(svprogfuncs, PR_CURRENT);
+		G_INT(OFS_PARM3) = arg;
+		svprogfuncs->callargc = 4;
 		PR_ExecuteProgram(svprogfuncs, callback);
 		svprogfuncs->RestoreReserved(svprogfuncs);
 	}

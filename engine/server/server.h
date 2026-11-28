@@ -508,7 +508,7 @@ typedef struct client_s
 	held_coverage_t held_coverage; /* Inactive until an admitted recording bind. */
 	quint64_t anglecause_op;
 	int anglecause_map;
-	struct { quint64_t op; unsigned int seq; } anglecause_pend[4];	// P1865: delta ops awaiting the client's ack
+	struct { quint64_t op; unsigned int seq; char nonce[33]; } anglecause_pend[4];	// P1865: delta ops (and the nonce their row went to) awaiting the client's ack
 	unsigned int	lockanglesseq;		//mod is spamming angle changes, don't do relative changes. outgoing sequence. v_angles isn't really known until netchan.incoming_acknowledged>=lockangles
 
 	float			maxspeed;			// localized maxspeed
