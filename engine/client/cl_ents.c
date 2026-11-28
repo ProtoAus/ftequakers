@@ -8585,6 +8585,14 @@ Two limitations, stated rather than hidden:
    in the list, and prediction falls back to "solid wall" for that frame.
 ===============
 */
+//FTESurf Patch 1905: the six lpd_* field lookups below, cached per CSQC VM (CL_PortalFieldsReset runs in CSQC_Shutdown,
+//which frees the field table the cache points into). By name each was a strcmp walk of every csprogs field, six per
+//portal per frame: ED_FindField was 1.2-1.5% of a bhop_canals main thread.
+static evalc_t cl_lpdcache[6];
+void CL_PortalFieldsReset(void)
+{
+	memset(cl_lpdcache, 0, sizeof(cl_lpdcache));
+}
 static void CL_AddCSQCPortalsToPmove (void)
 {
 	world_t		*w = &csqc_world;
@@ -8628,8 +8636,8 @@ static void CL_AddCSQCPortalsToPmove (void)
 		{
 			static const char *fields[] = {"lpd_ob", "lpd_fb", "lpd_rb", "lpd_ub"};
 			int p;
-			eval_t *hw = w->progs->GetEdictFieldValue(w->progs, (void*)check, "lpd_hw", ev_float, NULL);
-			eval_t *hh = w->progs->GetEdictFieldValue(w->progs, (void*)check, "lpd_hh", ev_float, NULL);
+			eval_t *hw = w->progs->GetEdictFieldValue(w->progs, (void*)check, "lpd_hw", ev_float, &cl_lpdcache[0]);
+			eval_t *hh = w->progs->GetEdictFieldValue(w->progs, (void*)check, "lpd_hh", ev_float, &cl_lpdcache[1]);
 			if (hw && hh)
 			{
 				pent->portalhalf[0] = hw->_float;
@@ -8637,7 +8645,7 @@ static void CL_AddCSQCPortalsToPmove (void)
 			}
 			for (p = 0; p < countof(fields); p++)
 			{
-				eval_t *basis = w->progs->GetEdictFieldValue(w->progs, (void*)check, fields[p], ev_vector, NULL);
+				eval_t *basis = w->progs->GetEdictFieldValue(w->progs, (void*)check, fields[p], ev_vector, &cl_lpdcache[2 + p]);
 				if (basis) VectorCopy(basis->_vector, pent->portaltransform[p]);
 			}
 		}

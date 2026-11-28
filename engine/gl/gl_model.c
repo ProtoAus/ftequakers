@@ -508,6 +508,7 @@ static batch_t *Mod_SortBatchSequence(batch_t *head)
 	}
 }
 
+unsigned int r_batchgeneration;	//FTESurf Patch 1905: bumped wherever model batch lists are relinked in place
 void Mod_ResortShaders(void)
 {
 	//called when some shader changed its sort key.
@@ -516,6 +517,7 @@ void Mod_ResortShaders(void)
 	batch_t *oldlists[SHADER_SORT_COUNT], **tails[SHADER_SORT_COUNT], *b;
 	int i, j, bs;
 	model_t	*mod;
+	r_batchgeneration++;
 	for (i=0, mod=mod_known ; i<mod_numknown ; i++, mod++)
 	{
 		if (mod->loadstate != MLS_LOADED)
@@ -4788,6 +4790,7 @@ void Mod_Batches_Build(model_t *mod, builddata_t *bd)
 
 	if (!mod->textures)
 		return;
+	r_batchgeneration++;	//FTESurf Patch 1905: new lists, possibly at a freed one's address
 
 	if (mod->firstmodelsurface + mod->nummodelsurfaces > mod->numsurfaces)
 		Sys_Error("submodel %s surface range is out of bounds\n", mod->name);

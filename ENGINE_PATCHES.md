@@ -1,5 +1,32 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 1905 - bhop_canals CPU round 4: world water candidates cached, portal fields cached, soundscape picks skipped when nothing resolves (engine + client QC)
+
+**Problem.** Lex, 29 Nov: "it's one of the worst maps in terms of performance, any technique we can use the better". At
+his settings (1920x1170, his cfg, warm caches) bhop_canals averaged 148 fps on the replay route, CPU-bound (GPU 1.48 ms
+of 6.77). The main-thread profile: GLBE_WaterViewsBegin walked every world batch of every view to find the few whose
+shader reflects or refracts (2.0-2.3% of the thread); CL_AddCSQCPortalsToPmove looked six lpd_* fields up by name per
+portal per frame (ED_FindField 1.2-1.5%); csprogs' Snds_Pick traced every in-range soundscape 4 times a second (about
+1.7 ms each time) although none of the map's 93 rows names a soundscape any opened script defines, so no pick could ever
+start one.
+
+**Change.** gl_backend.c: be_watercands keeps the static half of GLBE_WaterCandidate's test as a list per world model's
+own batch lists, shader generation (r_shadergeneration: every Shader_DoReload that reloads, and Shader_GetShaderBody's
+in-place re-parse) and batch generation (r_batchgeneration: Mod_Batches_Build, Mod_ResortShaders); the per-view checks
+still run on the list, in the old order; any other list (the scene cache's rbatches) is walked as before.
+r_watercandcache 0 = before. cl_ents.c: the lpd_* lookups use evalc_t caches, reset in CSQC_Shutdown and after addprogs
+(both can free the field table). Client QC (game): Snds_Pick parses its rows once per build, traces candidates nearest
+first, and returns no pick without tracing when no row's name resolves (Snds_Frame starts only a resolving row, so every
+answer was a no-op).
+
+**Verified.** Builds clean; fteqcc 0 warnings, qcframes clean. Reviewed (cache invalidation and equivalence, three
+rounds): the first cut bumped the shader generation above Shader_DoReload's every-frame early return (the cache rebuilt
+every frame), and keyed rebuilt lists only by their heads -- both fixed. perf shares, same two route stretches, before
+(r_watercandcache 0, main's csprogs) vs after: GLBE_WaterCandsUpdate 1.96/2.30% -> 0.01%; the client's ED_FindField calls
+gone (0.5-0.8% left is the local server's, SV_ReadPrydonCursor / AddEntityToPmove); csprogs Snds_Pick 0.150 s -> 0.00005 s
+per 20 s window. A wall-clock A/B was not clean (a video playing on the desktop shifted both arms mid-run), so no fps
+figure is claimed.
+
 ## Patch 1875 - Save states placed whole and sealed to their recording rows (server QuakeC only, game 3e8489d8..74903245)
 
 **Problem.** P969 confirmed a buffered save's prefix row by row when it was written, but a cold load of a confirmed

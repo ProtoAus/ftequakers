@@ -1609,6 +1609,7 @@ void CLQW_ParsePacketEntities (qboolean delta);
 void CLFTE_ParseEntities (void);
 void CLFTE_ParseBaseline(entity_state_t *es, qboolean numberisimportant);
 void CL_SetSolidEntities (void);
+void CL_PortalFieldsReset (void);	//FTESurf Patch 1905: cl_ents.c, from CSQC_Shutdown
 void CLQW_ParsePlayerinfo (void);
 void CL_ParseClientPersist(void);
 //these last ones are needed for csqc handling of engine-bound ents.

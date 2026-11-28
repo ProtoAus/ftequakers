@@ -576,6 +576,7 @@ void QCBUILTIN PF_cl_addprogs (pubprogfuncs_t *prinst, struct globalvars_s *pr_g
 	else
 	{
 		newp = PR_LoadProgs(prinst, s);
+		CL_PortalFieldsReset();	//FTESurf Patch 1905: an added progs can replace the field table (even a failed load)
 		if (newp >= 0)
 			PR_ProgsAdded(prinst, newp, s);
 	}

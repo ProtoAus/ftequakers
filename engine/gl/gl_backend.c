@@ -7444,6 +7444,57 @@ static qboolean GLBE_WaterCandidate(batch_t *b)
 	s = b->shader;
 	return s && !(s->flags & (SHADER_NODRAW|SHADER_HASPORTAL|SHADER_HASRIPPLEMAP)) && (s->flags & (SHADER_HASREFLECT|SHADER_HASREFRACT));
 }
+//FTESurf Patch 1905: the world batches GLBE_WaterCandidate's static half accepts (a world batch whose shader reflects
+//or refracts), kept per world batch lists and shader generation. GLBE_WaterViewsBegin walked every world batch in every
+//view to find them (3.3-4% of a bhop_canals main thread at Lex's settings); the per-view checks still run on these.
+extern unsigned int r_shadergeneration, r_batchgeneration;
+extern cvar_t r_watercandcache;
+static struct
+{
+	model_t *mod;
+	batch_t *head[SHADER_SORT_COUNT];
+	unsigned int shadergen, batchgen;
+	qboolean valid;
+	batch_t **list;
+	unsigned int n, max;
+} be_watercands;
+static void GLBE_WaterCandsUpdate(batch_t **worldbatches)
+{
+	int i;
+	batch_t *b;
+	shader_t *s;
+	//only the world model's own lists are kept: the scene cache (webostate->rbatches) relinks its lists in recycled
+	//memory, so its heads say nothing about its contents (review)
+	qboolean same = r_watercandcache.ival && be_watercands.valid && be_watercands.mod == cl.worldmodel &&
+		cl.worldmodel && worldbatches == cl.worldmodel->batches &&
+		be_watercands.shadergen == r_shadergeneration && be_watercands.batchgen == r_batchgeneration;
+	for (i = 0; same && i < SHADER_SORT_COUNT; i++)
+		same = (be_watercands.head[i] == worldbatches[i]);
+	if (same)
+		return;
+	be_watercands.valid = true;
+	be_watercands.mod = cl.worldmodel;
+	be_watercands.shadergen = r_shadergeneration;
+	be_watercands.batchgen = r_batchgeneration;
+	be_watercands.n = 0;
+	for (i = 0; i < SHADER_SORT_COUNT; i++)
+	{
+		be_watercands.head[i] = worldbatches[i];
+		for (b = worldbatches[i]; b; b = b->next)
+		{
+			s = b->shader;
+			if (b->ent != &r_worldentity || !s || (s->flags & (SHADER_NODRAW|SHADER_HASPORTAL|SHADER_HASRIPPLEMAP)) ||
+				!(s->flags & (SHADER_HASREFLECT|SHADER_HASREFRACT)))
+				continue;
+			if (be_watercands.n == be_watercands.max)
+			{
+				be_watercands.max = be_watercands.max * 2 + 16;
+				be_watercands.list = BZ_Realloc(be_watercands.list, be_watercands.max * sizeof(*be_watercands.list));
+			}
+			be_watercands.list[be_watercands.n++] = b;
+		}
+	}
+}
 //level water seen from the eye's side: above, a top below the eye; in water, an underside above it.
 //Mod_VBSP's walk emits a water's underside whenever the eye is below its plane, in water or not. Source's
 //fog volume is level (m_flWaterHeight); sloped water captures on its own.
@@ -7805,15 +7856,16 @@ static qboolean GLBE_WaterPlaneSeen(bewaterplane_t *slot)
 static void GLBE_WaterGather(bewaterview_t *wv, batch_t *first, const plane_t *pl, qboolean all,
 	batch_t *out, mesh_t ***arr, unsigned int *max, unsigned int *need)
 {
-	unsigned int n = 0, k;
-	int i, pass;
+	unsigned int n = 0, k, c;
+	int pass;
 	batch_t *b;
 	plane_t p;
 	qboolean same;
+	GLBE_WaterCandsUpdate(wv->worldbatches);
 	for (pass = 0; pass < 3; pass++)
-		for (i = 0; i < SHADER_SORT_COUNT; i++)
-			for (b = wv->worldbatches[i]; b; b = b->next)
+		for (c = 0; c < be_watercands.n; c++)
 			{
+				b = be_watercands.list[c];
 				if ((pass == 0) != GLBE_WaterSameBatch(b, first) || !GLBE_WaterCandidate(b) || !GLR_BatchPlane(b, &p))
 					continue;
 				same = GLBE_WaterSamePlane(&p, pl);
@@ -7842,7 +7894,8 @@ extern qboolean r_voidcleared;	//FTESurf Patch 1627: gl_rmain.c R_Clear, the pri
 static qboolean be_voidoverview;	//FTESurf Patch 1627: the primary view is the void overview; no water captures
 static void GLBE_WaterViewsBegin(batch_t **worldbatches)
 {
-	int level = r_refdef.recurse, i, n = 0, s, t, best, hidden = -1, kept = 0, seat = 0, pass;
+	int level = r_refdef.recurse, n = 0, s, t, best, hidden = -1, kept = 0, seat = 0, pass;
+	unsigned int c;
 	bewaterview_t *wv;
 	batch_t *b;
 	plane_t p;
@@ -7875,6 +7928,7 @@ static void GLBE_WaterViewsBegin(batch_t **worldbatches)
 	}
 	VectorCopy(r_refdef.vieworg, wv->eye);
 	wv->worldbatches = worldbatches;
+	GLBE_WaterCandsUpdate(worldbatches);	//Patch 1905
 	//each view's own eye (r_viewcontents is the top-level one's): a portal's far camera, a sky room's
 	wv->under = cl.worldmodel && cl.worldmodel->funcs.PointContents &&
 		(cl.worldmodel->funcs.PointContents(cl.worldmodel, NULL, r_refdef.vieworg) & (FTECONTENTS_WATER|FTECONTENTS_SLIME|FTECONTENTS_LAVA));
@@ -7885,10 +7939,10 @@ static void GLBE_WaterViewsBegin(batch_t **worldbatches)
 		int first = n, pbest = -1, phidden = -1;
 		if (pass && (!r_waterwalls.ival || r_waterviews.ival != 1 || (best >= 0 && GLBE_WaterPlaneSeen(&planes[best]))))
 			break;
-		for (i = 0; i < SHADER_SORT_COUNT; i++)
-			for (b = worldbatches[i]; b; b = b->next)
+		for (c = 0; c < be_watercands.n; c++)
 			{
 				qboolean facing;
+				b = be_watercands.list[c];
 				if (!GLBE_WaterCandidate(b) || GLBE_WaterLodCheap(b) || !GLR_BatchPlane(b, &p))
 					continue;
 				facing = GLBE_WaterFacesEye(&p, wv->under);

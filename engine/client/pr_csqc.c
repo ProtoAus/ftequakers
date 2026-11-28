@@ -8747,6 +8747,7 @@ void CSQC_Shutdown(void)
 		World_Destroy(&csqc_world);
 		csqcprogs->Shutdown(csqcprogs);
 		csqc_world.progs = csqcprogs = NULL;
+		CL_PortalFieldsReset();	//FTESurf Patch 1905: its field cache points into the freed table
 	}
 	else
 	{

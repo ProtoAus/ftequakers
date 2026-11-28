@@ -44,6 +44,7 @@ texid_t r_whiteimage, r_blackimage;
 //instead.  Created in Shader_Init, below.
 texid_t r_envcubemap_tex;
 qboolean shader_reload_needed;
+unsigned int r_shadergeneration;	//FTESurf Patch 1905: bumped by every real reload and in-place re-parse (flags may change)
 static qboolean shader_rescan_needed;
 //FTESurf Patch 1267: Shader_NeedReload(true) is a filesystem change, and a shader parsed after the last
 //one read the files as they are now.  A reload asked for by the filesystem alone (no cvar or other full
@@ -9945,6 +9946,8 @@ char *Shader_GetShaderBody(shader_t *s, char *fname, size_t fnamesize)
 			resort = true;
 	}
 
+	if (parsename || s->generator)
+		r_shadergeneration++;	//FTESurf Patch 1905: re-parsed in place, its flags may have changed (review)
 	if (resort)
 	{
 		Mod_ResortShaders();
@@ -10255,6 +10258,7 @@ void Shader_DoReload(void)
 			return;
 		Con_DPrintf("Reloading shaders\n");
 	}
+	r_shadergeneration++;	//Patch 1905: below the every-frame early return (GLSCR_UpdateScreen calls this each frame)
 	shader_reload_needed = false;
 	R2D_ImageColours(1,1,1,1);
 	TRACE(("Reloading generics\n"));
