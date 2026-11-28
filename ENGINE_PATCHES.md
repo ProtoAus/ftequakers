@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 1904 - GoldSrc maps in ordinary public lobbies (menu/backend only)
+
+**Problem.** The picker launched GoldSrc locally and the directory only admitted loose BSPs, while GoldSrc maps ship as map-scoped packages.
+
+**Change.** The picker can request an ordinary lobby and the directory checks the installed package against its GoldSrc catalogue. Operator opt-in limits selection to nodes sharing the prepared game directory and stock mounts; tournament nodes and occupied-lobby reuse guards are unchanged. GoldSrc joins report untimed and use the existing per-map movement profile. Offline play and the verified client download path are retained. No native engine change, tag or QC build bump.
+
+**Verified.** All three QuakeC VMs built with zero warnings. Join admission (17 tests), join allocator, map-pool and tournament tests passed. The native loopback picker requested an idle lobby, played `bkz_goldbhop_gs` with the unranked AG profile, and reported no timing. The missing-package client did not connect without a mirror route. The same lobby then returned to `surf_ace` via the directory. No live rollout or public client release is inferred.
+
 ## Patch 1901 - net_graph: a Counter-Strike: Source style network and framerate overlay (engine client only)
 
 **Problem.** Lex (29 Nov): replicate CS:S's `net_graph 1/2/3` so players can see spikes and packet loss: bottom right, no backdrop, a line reading FPS / 1% Lows / 0.1% Lows, a line with ping, jitter, the tickrate and packets sent, and under it a rolling dot graph of the network that moves left and drops off the end, in several colours, with the frame rate graphed too, advancing once per server tick so every packet shows. The engine had `r_netgraph` (QuakeWorld's boxed latency graph, one column per outgoing move) and P801's `r_frametime` (lows over a window, top right, with a backdrop), neither of which answers that.
