@@ -1,5 +1,20 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 1910 - P1907's sprite probes stop thrashing the headnode cache (plugin + client QC)
+
+**Problem.** A profile of P1907 showed VBSP_HeadnodeVisible at 2.0-2.4% of the main thread (0.5-1.6% with the sprite cull
+off): probes whose box overflows the leaf list fall back to the headnode test, and CSQC's checkpvs rows (main eye, sky
+camera, door eyes) evicted VBSP_HeadnodeVisibleCached's 4 buffer sets, so nearly every such test walked the tree
+(vbsp_pvsstat on canals' route: 5078 descents / 14.8M node visits per 10 s, against 1138 / 3.1M with the cull off).
+
+**Change.** mod_vbsp.c HNV_SETS 4 -> 64 (main eye, sky camera, up to 32 door eyes and the renderer's views). Client QC
+(game): a probe's sky-camera answer is judged once when it is linked (both are fixed) and short-circuits the per-epoch
+checks.
+
+**Verified.** Builds clean, fteqcc 0 warnings. vbsp_pvsstat, same window: 721 descents / 1.8M node visits with the cull
+on, 760 / 1.9M off. Profile share VBSP_HeadnodeVisible 0.23/1.32% (two windows). Reviewed (OR of the three checks
+unchanged; the sky camera is loaded before sprites link each frame; HNV_SETS 8 was too few for door-heavy maps -> 64).
+
 ## Patch 1872 - The view is anchored to the input journal: a drawn lie on a journalled run faults (readers only, game ..db596eba)
 
 **Problem.** The .view is written by the player's own game, so a client that edits it could draw its lies (an extra

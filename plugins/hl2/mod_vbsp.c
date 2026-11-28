@@ -8572,7 +8572,7 @@ visbits); a hit is returned only when the model matches, the node matches, and
 the visbits compare equal byte for byte.
 */
 #define HNV_CACHE 256		//power of two; direct-mapped on nodenum, per set
-#define HNV_SETS  4			//one per distinct pvs buffer in flight
+#define HNV_SETS  64			//one per distinct pvs buffer in flight (FTESurf Patch 1910: was 4; CSQC's checkpvs rows -- main eye, sky camera, up to 32 door eyes -- joined the views)
 static model_t     *vbsp_hnv_mod;
 static unsigned int vbsp_hnv_next;	//round-robin victim
 static struct
