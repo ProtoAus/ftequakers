@@ -1,5 +1,26 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 1872 - The view is anchored to the input journal: a drawn lie on a journalled run faults (readers only, game ..db596eba)
+
+**Problem.** The .view is written by the player's own game, so a client that edits it could draw its lies (an extra
+frame showing the lied angle reads clean); no rule on the view alone can stop that (P1866 analysis; private FINDINGS).
+
+**Change.** `hidcheck.view_anchor()` reads every angle the journal held at an input frame and every recorded server
+angle set (anglecause, with its `pre`); `reccheck.journal_anchor()` requires each .view frame of command c to show an
+angle the journal recorded for c or the angle in force, judged per in-order stretch, with frameless moves compared too
+and one record budget over frames and moves. FAULT needs >=3 commands and >0.1% off beyond the cut (0.05 deg);
+BLIND for 1-2, coverage gaps (no closing `end`, opening after 64 moves, <98% of frames), journals hidcheck does not
+pass, journals without anglecause, unexplained frameless moves, or the budget. Angles can be OK only when an anchor
+passed and the journal column is OK. A late journal re-joins only on the signed finish and stores only the anchor's own
+result, never over a FAULT.
+
+**Verified.** reccheck 1317 / rcptcheck 865 / hidcheck 1680 checks; new arms fail on main and on each earlier round;
+32 mutants killed. Fleet shadow (2,969 live receipts): no new FAULT; 2 VALID/OK -> BLIND (no journal); 146 anchored,
+0 commands off. Rigs at sv_minping 350 (plain, saveloc hold with the mouse moving): anchor held; sl_load/rewind BLIND.
+Four review rounds x three lenses. Limits (BACKLOG): the first <=64 moves before both files open (needs a recorder
+fix), lies under the cut or on 1-2 commands (BLIND at most), a forged journal (accepted limit). Deploys with the next
+surfd generation (new reader cohort: needs a Root install).
+
 ## Patch 1907 - every-map CPU round 5: sprites outside the PVS skipped, glare traces end at the first wall, mouse trail lighter, cold shader warm-up (engine + client QC)
 
 **Problem.** Lex, 29 Nov, after P1905: "do all of them please, I need the performance". A census on bhop_canals' replay
