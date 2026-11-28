@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 1909 - Edit the live lobby map from F8 (game QC and mapupd only, game d56f7d5c)
+
+**Problem.** F8 could upload a new map but had no way for a mapper admin to correct its ratings or add its thumbnail after publication.
+
+**Change.** Edit Lobby Map loads the exact map in the current lobby. Publish changes uses mapupd's existing signed Mapper Admin proof, patches only changed main/bonus ratings or picture, and rejects a stale revision. New pictures have independent versioned URLs; lobby QC polls the per-map record and reapplies rating overrides without writing a BSP or zone. This changes no engine pin, protocol, or qcbuild.
+
+**Verified.** 51 mapupd tests, including signature/role refusal, thumbnail swaps, exact-map revision handling and preservation of existing BSP, zones and library membership. Final main builds all three VMs with zero warnings and clean qcframes. A dedicated Source lobby applied, replaced and removed a live override without a reload. Manual F8 acceptance and public activation pending; the installed backend still needs its privileged upgrade.
+
 ## Patch 1908 - Maps filters as switches, labels centred on their ink (game QC only, game 88b712fb)
 
 **Problem.** Lex (29 Nov): the Maps screen's pill text sat "way too low"; its either/or rows (tiers) should be switches like the board's Online / Local or WOS / Momentum / CS:S; the top bar should stay floating titles (P1906 had made it a segmented control). Measured at 1080p: `UK_Label` centred capitals by FONT_CAPDROP, so in the menu's 16 px face capitals sat +1.0 px low and an all-lowercase label's x-height +2.5 px low on the 32 px pills. Nearly every Maps label is lowercase.
