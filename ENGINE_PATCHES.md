@@ -1,5 +1,21 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 1878 - The similarity sweep's read budget fits a full rotation, and a moving rotation is not reported as a stall (backend only, game 9a0080ab)
+
+**Problem.** From 28 Nov ~18:05Z every sweep pass logged "sims SQL read limit reached (coverage not measured)". A
+read-only diagnosis showed no stall: every pair was measured (16,362 of 16,362; 0 pending), but one full rotation turn
+costs ~3.08M charged steps (the eligibility read checks done runs against every same-map peer) against a 1M budget,
+so each pass ran out while confirming nothing was left. The cursor moved every pass.
+
+**Change.** `surfd/sweep.py` `--sims-sql-steps` default 1M -> 4M (a measured pass used 3.125M; a full turn stops fitting
+again at ~21k pairs and then spreads over two passes). `simcheck.py` logs "rotation continues after run N, none pending
+this pass" when the budget ran out, nothing was pending and the cursor moved; "coverage not measured" stays for a
+cursor that did not move or a pass that found a pending run.
+
+**Verified.** Two new tests in `test_simcheck_rotation_resume.py` (47 moving budgets show the new note, 18 true stalls do
+not; eight passes over a measured fleet go round), both failing on the old code; simcheck/sweep/admin similarity suites
+unchanged. Deploys with the next surfd generation.
+
 ## Patch 1906 - Tabs and keycaps on the kit (game QC only, game c80b4826)
 
 **Problem.** After P1900 the keycap hints were still four different boxes (UK_Hint, Results_Hint, Account_Cap, MSet_Keycap), and the main menu's top bar (display-font words with an underline), Settings' side rail and hud_gfx's tab column kept their own looks. Lex (29 Nov) asked for them on the standard.
