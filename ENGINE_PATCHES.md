@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 1900 - One button style: outlined pills for toggles, one action box (game QC only, game fc55c646)
+
+**Problem.** Lex (29 Nov) asked to see every button: the new galleries (`ui_gallery`, `hud_gallery`) drew about twelve button looks and five pill looks side by side, some labels left-aligned, and main-menu controls that followed menu glass nearly invisible. He chose: toggles, tabs and filters are pills; actions are the tournament menu's rounded box; every control wears the switches' outline; every label is centred.
+
+**Change.** `sh_uikit.qc`: `UK_Label` (centred across, down by FONT_CAPDROP, whole pixels; cuts by UTF-8 characters, never a one- or two-character label), `UK_ChipEx`/`UK_PillLook` (the outlined pill), `UK_ButtonEx` (MT_Button's box: plain, go, danger, accent, quiet, warn, selected, disabled; optional no-keyboard-nav), outlined segment wells and switch tracks; every control ignores menu glass. ui_button, ui_board_button, MT_Button, Tour_Btn, KC_Button, ZoneEdit_Button and ZonePub_Button draw the box; ui_chip, ui_filter_chip, HE_Chip and Pl_BlockChip the pill; KC_Seg, MSet_Seg, Mrow_Switch and the board, profile and keys-menu wells the segments; KC_KbChip's label is centred. Gfx_Chip (hud_gfx) is left as it was. `cl_gallery.qc`/`m_gallery.qc`: look-only galleries (they take no clicks and step aside for panels that own the cursor).
+
+**Verified.** All three VMs 0 warnings, qcframes clean, the commit built alone. Headless Linux GL screenshots before/after: both galleries, Settings, Tournament, hud_edit, the keys menu. One independent review: return values, ids and enabled-gating preserved; its findings fixed (the board button stays off keyboard navigation, galleries look-only, labels never cut to "..", UTF-8-safe cuts, the zone editor's warn colour). Source tests equal to main's. Hover, keys and Windows not exercised.
+
 ## Patch 1874 - A new attempt starts with the map state a fresh connect gets (server QuakeC only, game c60a8841..8f8798a6)
 
 **Problem.** What map I/O wrote onto one player outlived the attempt that earned it: an AddOutput targetname/classname
