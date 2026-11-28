@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 1893 - Overhead names wear the avatar's base colour (client QC)
+
+**Problem.** Overhead names drew white or followed name markup, even when the avatar wore another colour.
+
+**Change.** Read the viewer's resolved `bottomcolor_rgb`, the same lower-overlay tint the body uses. Draw the plain name and its black shadow as raw text so inline colours cannot override the tint. Keep the existing width bound, fade and visibility checks. The cross, player picture or swatch, chat and scoreboard are unchanged. No engine change.
+
+**Verified.** All three QuakeC builds: zero warnings and clean `qcframes`. In a two-client dedicated loopback test with Linux GL, the old label was white and then honoured red name markup. The new label used custom orange, turned green after an in-session base edit, and used the spring-green preset after the override was cleared, not the purple cross or red markup. Screenshot pixels and label draw counters confirmed each case. A wide name still ended with an ellipsis. No public-lobby or Windows runtime claim.
+
 ## Patch 1892 - BrightZenith's bhop_canals bundle: shader warm list, batched cascade depth, a leaner collision walk (engine + client QC, game 13104413)
 
 **Problem.** BrightZenith's hitch audit of bhop_canals (an AI bot measuring fps averages and 0.1% lows): late shader compiles on first sight, one depth draw per world batch in every sun cascade, and the collision walk's trace cache and bounds clip on the hot path of every trace.
