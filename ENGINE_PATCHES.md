@@ -1,5 +1,34 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 1874 - A new attempt starts with the map state a fresh connect gets (server QuakeC only, game c60a8841..8f8798a6)
+
+**Problem.** What map I/O wrote onto one player outlived the attempt that earned it: an AddOutput targetname/classname
+lasted until respawn, a spent trigger_once (lobby_retrigger) until disconnect, and queued delayed renames landed in
+the next attempt outside the bank. `!r` or a walk back into the start therefore began a run that name filters and
+one-time triggers judged by the previous attempt (census of the 93-map rotation: 6 maps gate on a name they never
+give at the start).
+
+**Change.** `SV_MapStateReset` (sv_entities.qc). A warp -- `SV_ZoneMoveAt` unless `SV_TimerWouldRestartSeg` (a stage
+restart keeps its run, like its clock), a save load into a start, a Multi-Session abort -- ends the player's touches as
+respawn does, then clears name, class, contexts, spent trigger_onces and queued name/class/context rows. A new
+attempt's arm (`SV_TimerArm`, not the stage handover) ends no touch: it keeps a name or class whose own writer
+(`run_namesrc`/`run_classsrc`, set by AddOutput, cleared by every restore and respawn) the body still overlaps and
+holds, a spent trigger_once included, and clears the rest. OnTrigger's shared `wait` window is untouched. The two
+shared-state candidates the census raised (bhop_gigaheish `nocheat`, ahop_coast C05 water teleports) are re-armed by
+the maps before a run can reach them, so no entity fix was added.
+
+**Verified.** Three review rounds, two lenses each (predicate/control flow; what a player gains). Listen-game rig with
+`lobby_enable 1` (saves offline), control origin/main against each build, graded on the server's ent_named / ent_io /
+timer / `mapstate` lines: surf_heaven name kept across `!r`, a re-arm and a load-then-walk-in in control, cleared in
+the subject; surf_happyhands trigger_once refires after `!r` only in the subject; surf_ab bonus-1 walk-in re-arms
+without the start's OnEndTouch push; `!s 2` mid-run keeps the name; a save loaded into the start resets;
+bhop_torture_hard's queued renames are dropped; surf_ace start names re-apply; gigaheish/ahop_coast unchanged.
+
+**Limits** (BACKLOG P1874). Shared switches stay one world: another player's pass between a map's own re-arm and its
+gate still changes yours; bhop_bowling's shared counters let a second client play its bonus for you. Delayed renames
+relayed through another entity (24 maps, <= 1 s) and contexts at a walk-in arm are not reset; the stage handover
+keeps the previous stage's state. Lobby progs deploy pending.
+
 ## Patch 1904 - GoldSrc maps in ordinary public lobbies (menu/backend only)
 
 **Problem.** The picker launched GoldSrc locally and the directory only admitted loose BSPs, while GoldSrc maps ship as map-scoped packages.
