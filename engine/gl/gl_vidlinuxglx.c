@@ -5005,6 +5005,12 @@ void Sys_SendKeyEvents(void)
 	//this is stupid
 	SV_GetConsoleCommands();
 #endif
+#ifdef WAYLANDQUAKE
+	{	//FTESurf Patch 1916: Wayland reads here too (with vsync off it read only after the swap); X11 reads below
+		qboolean WL_SendKeyEvents(void);
+		WL_SendKeyEvents();
+	}
+#endif
 
 #ifndef NO_X11
 	if (sys_gracefulexit)

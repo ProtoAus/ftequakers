@@ -31,6 +31,7 @@ extern qboolean gammaworks;
 
 qboolean GLSCR_UpdateScreen (void);
 void GL_LateWarp_FrameBegin(void);	//FTESurf Patch 1914: gl_rmain.c
+void GL_LateWarp_FrameReset(void);
 void GL_LateWarp_Composite(void);
 void LateWarp_FrameEnd(void);	//client/r_latewarp.c
 
@@ -82,6 +83,7 @@ qboolean GLSCR_UpdateScreen (void)
 
 	if (!scr_loadingpumping)	//FTESurf Patch 1244: a pump runs mid-load; r_2d.c's font reload wants a frame boundary
 	{
+		GL_LateWarp_FrameReset();	//FTESurf Patch 1914 review: nor an error out of a capturing frame the window redirected
 		scr_loadingdraw = false;	//a host_abort out of the loading branch must not leave pumps off
 		R2D_Font_Changed();
 	}

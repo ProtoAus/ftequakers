@@ -3039,6 +3039,13 @@ static uploadfmt_t GL_LateWarp_Format(void)
 		return PTI_RGBA8_SRGB;	//GL_FRAMEBUFFER_SRGB encodes into it as into the window; sampling decodes
 	return PTI_RGBA8;
 }
+//(P1914 review) the top of every refresh: a capturing frame an error left half done hands the window back, so a
+//loading screen or the editor drawn next is drawn to the window, not to the HUD layer
+void GL_LateWarp_FrameReset(void)
+{
+	LateWarp_FrameAbort();
+	GLBE_FBO_SetWindow(NULL, false);	//rebinds only if the stand-in was bound (a video capture's FBO stays)
+}
 void GL_LateWarp_FrameBegin(void)
 {
 	texid_t hud;

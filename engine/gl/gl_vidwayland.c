@@ -623,12 +623,21 @@ static float WL_BufferScale(void)
 	return w.bufscale120?w.bufscale120/120.f:1;
 }
 //(re)size the buffer for the current logical size and scale; called whenever either changes
+/*FTESurf Patch 1914 review: a resize dispatched by r_latewarp's read between the frame's drawing and its swap waits for
+  the swap (WL_SwapBuffers / WL_SendKeyEvents apply it), so the composite never draws a frame sized for another window.*/
+static qboolean wl_deferapply, wl_applypending;
 static void WL_ApplySize(void)
 {
 	extern cvar_t vid_dpi_x, vid_dpi_y;
 	int scale = WL_Scale120();
 	int bw = (w.truewidth*scale + 60)/120;
 	int bh = (w.trueheight*scale + 60)/120;
+
+	if (wl_deferapply)
+	{
+		wl_applypending = true;
+		return;
+	}
 
 	if (!w.surface || !w.truewidth || !w.trueheight)
 		return;
@@ -2239,6 +2248,22 @@ static qboolean WL_PumpEvents(int timeoutms)
 		pwl_display_cancel_read(w.display);
 	return pwl_display_dispatch_pending(w.display) >= 0;
 }
+/*FTESurf Patch 1916: the frame's own read, from Sys_SendKeyEvents as X11's is. With vsync off nothing else read the
+  socket between WL_SwapBuffers' dispatch and the next frame's IN_Commands (WL_MayRefresh reads only while it waits on
+  a frame callback), so under sys_framepacing's wait a frame drained input up to a refresh old. False unless Wayland is
+  the live backend (WL_DeInit clears w). A lost connection is left for the swap's own pump to find and restart.*/
+qboolean WL_SendKeyEvents(void)
+{
+	if (!w.display)
+		return false;
+	WL_PumpEvents(0);
+	if (wl_applypending)
+	{	//(P1914 review) one the late read deferred, if no swap has applied it yet
+		wl_applypending = false;
+		WL_ApplySize();
+	}
+	return true;
+}
 /*FTESurf Patch 1914: r_latewarp's read just before the swap -- the same dispatch WL_SwapBuffers makes just after it,
   one swap earlier: motion lands in in_generic.c's ring for the warp to look at (IN_Commands still drains it next frame).
   A lost connection is left for the swap's own pump to find and restart.*/
@@ -2246,7 +2271,11 @@ extern void (*latewarp_pumpinput)(void);
 static void WL_LateWarpPump(void)
 {
 	if (w.display)
+	{
+		wl_deferapply = true;	//P1914 review: r_latewarp.h's "must not resize"
 		WL_PumpEvents(0);
+		wl_deferapply = false;
+	}
 }
 qboolean WL_MayRefresh(void)
 {
@@ -2338,6 +2367,11 @@ static void WL_SwapBuffers(void)
 			Con_Printf(CON_ERROR "wayland connection was lost. Restarting video\n");
 			Cbuf_InsertText("vid_restart", RESTRICT_LOCAL, true);
 			return;
+		}
+		if (wl_applypending)
+		{	//FTESurf Patch 1914 review: the resize r_latewarp's read deferred, now the frame is out
+			wl_applypending = false;
+			WL_ApplySize();
 		}
 		if (w.hasssd)
 			w.csdsize = 0;	//kde's implementation-specific/legacy extension doesn't need us to draw crappy lame CSD junk

@@ -66,7 +66,10 @@ static const char *lw_whynames[LW_NUMWHY] =
 /*WorldofSurf's STAT_FS_TIMERFLAGS (57) and its TF_RECORDING bit (2), from sh_defs.qc. The server sets it for every
   recorded run -- lobby, local, a Multi-Session resume, a retry or rewind -- and Rec_ViewFrame opens and closes the .view
   on exactly this edge, in the same frame this reads it; the input journal follows a frame later (and IN_JournalRecording
-  covers that tail). The .view states the angle each frame was drawn at, so no warped frame may fall inside it.*/
+  covers that tail). The .view states the angle each frame was drawn at, so no warped frame may fall inside it.
+  The journal opens and closes by localcmd, so it changes in Cbuf_Execute a frame after the stat, before that frame's
+  IN_Commands drain and drawing: every frame whose drain the journal records was already refused here (by the stat, or
+  by IN_JournalRecording), so the late read -- which only a capturing frame makes -- never feeds a journalled drain.*/
 static qboolean LW_RunRecording(void)
 {
 	return ((int)cl.playerview[0].statsf[57] & 2) != 0;
@@ -115,6 +118,12 @@ qboolean LateWarp_FrameBegin(qboolean supported)
 qboolean LateWarp_Capturing(void)
 {
 	return lw.capturing;
+}
+//(P1914 review) a frame that never reached its composite (an error out of it): forget it
+void LateWarp_FrameAbort(void)
+{
+	lw.capturing = false;
+	lw.scenedrawn = false;
 }
 qboolean LateWarp_SceneDrawn(void)
 {
@@ -232,6 +241,8 @@ static latewarp_why_t LW_ComputeWarp(float *H)
 		if (fabs(v0[rot[i]] - lw.view[rot[i]]) > 1e-3f)
 			return LW_PROJECTION;
 
+	if (Key_Dest_Has(~kdm_game) || Key_MouseShouldBeFree())
+		return LW_INPUTFREE;	//(P1914 review) the cheap answers first: no window-system read with a menu or console up
 	if (latewarp_pumpinput)
 		latewarp_pumpinput();
 	why = IN_LateWarp_PendingLook(0, &dpitch, &dyaw, &events);

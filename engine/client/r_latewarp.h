@@ -58,6 +58,7 @@ void LateWarp_ViewDrawn(void);
 void LateWarp_DrawComposite(texid_t scene, texid_t scenedepth, texid_t hud, qboolean flipt);
 void LateWarp_FrameEnd(void);
 qboolean LateWarp_Capturing(void);		//between FrameBegin and FrameEnd of a capturing frame
+void LateWarp_FrameAbort(void);			//a frame that never reached its composite (the backend's per-frame reset)
 qboolean LateWarp_SceneDrawn(void);		//this frame's qualifying view has been captured
 
 //set by the video driver while it lives: dispatch whatever input the window system has queued into

@@ -1,5 +1,40 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 1916 - Wayland reads the mouse when a frame starts, not only after the swap (engine client; and P1914's review fixes)
+
+**Problem.** Found while building P1914: on Wayland with vsync off the window system was read in one place only,
+WL_SwapBuffers' WL_PumpEvents just after the swap (WL_MayRefresh reads only while it waits on a frame callback, and
+Sys_SendKeyEvents read X11 only). Under sys_framepacing's wait between that swap and the next frame's start, motion sat
+unread in the socket, so each frame drained input up to a refresh old. X11 and Windows read at the frame's start.
+
+**Change.** gl_vidlinuxglx.c's Sys_SendKeyEvents calls WL_SendKeyEvents (gl_vidwayland.c), WL_PumpEvents(0) whenever
+Wayland is the live backend (false otherwise; WL_DeInit clears w). A lost connection is left for the swap's own pump to
+find and restart, as before. The other callers (host init, the QC debugger's wait loops) are main-thread, and the
+debugger loops now see Wayland input without waiting for a redraw.
+P1914 review fixes (worldofsurf-62's independent review: nothing blocking for anti-cheat; these were mine):
+(1) a resize the late read dispatches is deferred (wl_deferapply) and applied after the swap's pump or at the frame-start
+read, so the composite never draws for another window size (r_latewarp.h's "must not resize"); (2) GL_LateWarp_FrameReset
+at the top of every non-pump GLSCR_UpdateScreen aborts a capture an error left half done and hands the window back
+(SetWindow(NULL) rebinds only the stand-in, so a video capture's FBO stays); (3) with a menu or console up, or the cursor
+free, the warp answers before reading the window system; (4) r_latewarp.c pins why the late read never feeds a journalled
+drain (the journal opens and closes by localcmd, a frame after the stat).
+
+**Verified.** Headless labwc on surf_mesa, a virtual pointer (wlr-virtual-pointer, 1 ms motion, CLOCK_MONOTONIC stamps)
+and a measurement-only build timing each pointer event from its stamp to the IN_Commands drain (never committed).
+Interleaved before/after, rounds with matching frame times: cl_maxfps 250 + sys_framepacing 5, mean age 3.88-4.64 ->
+2.50-2.56 ms (p95 under 7 -> under 5 ms); uncapped (~750 fps) 1.36-1.43 -> 1.37-1.47 ms, unchanged as expected (a frame
+starts right after the swap's read). For worldofsurf-62, the same timed run (listen server, rec_hid 1, a test track that
+finishes in 2.9 s, the virtual pointer moving) on P1915 and on this build: hidcheck ok with 0 faults and identical notes
+on both, the counters differing only by the run's length (350/354 frames, 1300/1319 events, 249.3 fps on both); reccheck
+.rec and .view ok with angle_anchor held on both; rcptcheck signature VALID on both. r_latewarp with the review fixes: a
+6 degree warp against a real turn 1.24/1.28 as before; journal, menu and recorded run still stand aside (600, 475, 725
+frames); six compositor resizes (a maximize keybind) mid-warp, every frame warped and the picture right at each size.
+linux64 m-rel: no new warnings.
+
+**Limits.** Wayland only; vsync on was never late (WL_MayRefresh reads while it waits). Windows' P1914 late read takes
+WM_INPUT ahead of key messages still queued, so within a non-journalled frame raw mouse can drain before an earlier
+key-down (journalled frames never take the late read).
+
 ## Patch 1917 - On a cascade-sun map a Source model keeps its lamps' light under the live sun (engine gl/gl_alias.c gl_shadow.c gl_backend.c gl_model.h, common/protocol.h; plugin hl2/mod_vbsp.c, glsl/vmt/vertexlit.glsl)
 
 **Problem.** Lex, bhop_canals saves 46/47 beside Momentum: the start's jerry cans and barrels (prop_dynamic_override
