@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 1932 - Automatic Source episode mounts and explicitly rooted prop materials (engine/common/fs.c, plugins/hl2/mod_hl2.c)
+
+**Problem.** `surf_rampbug` references Episode One's `tile/tilefloor010c` even with CS:S installed; unlike Momentum, the automatic Source base mounted only `hl2_dir.vpk`. Three `surf_hallow` models embed a `materials/butterfly/...` name alongside a `$cdmaterials` directory; joining those names hides the VMTs already in the BSP.
+
+**Change.** Mount Momentum's HL2, EP2, and EP1 archives in that order, choosing the installed Half-Life 2 episode VPK when its bundled counterpart cannot mount. Keep configured games above these archives, don't persist mounts, and leave the existing optional-game catalogue and stand-ins alone. After existing MDL material probes fail, try an explicit `materials/` path directly before substituting a different skin. The dependency scanner uses the same episode order and model fallback. No banner suppression, protocol, VM, or qcbuild change.
+
+**Verified.** Native client and HL2 plugin built. Isolated EGL listen-server A/B: `surf_rampbug` 1 -> 0 load-time material misses with Momentum or the standalone episode VPK; both the tile diffuse and bump loaded. `surf_hallow` 4 -> 1, with all three recovered Butterfly images loaded. The remaining Nikki `Alpha.vmt` was not found in the tested assets; `Cable` is a separate shader fallback. An offline sweep of 85 installed BSPs found no new visible unresolved materials. No live lobby or Windows runtime test.
+
 ## Patch 1931 - Finish reports distinguish an unrecognized lobby address from a missing Steam link (game QC only)
 
 **Problem.** The finish banner and results card collapsed the leaderboard's `unproven` and `unlinked` replies into “no Steam account linked”. A proxy's synthetic lobby address could trigger that label even if the account was linked.

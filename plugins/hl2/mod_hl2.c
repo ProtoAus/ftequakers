@@ -485,6 +485,37 @@ static void HL2MDL_FixSlashes(char *name)
 	}
 	*o = 0;
 }
+
+//Brush-to-prop models can store a full materials/... name alongside an unrelated
+//$cdmaterials (surf_hallow). Only try the explicit path after the normal probes;
+//models whose authored join already works must keep that material.
+static qboolean HL2MDL_ExplicitMaterial(char *shadername, size_t size, const char *texture, qboolean checklegacy)
+{
+	char direct[MAX_QPATH], legacy[MAX_QPATH];
+	size_t len = strlen(texture);
+	if (len >= sizeof(direct))
+		return false;
+	Q_strlcpy(direct, texture, sizeof(direct));
+	HL2MDL_FixSlashes(direct);
+	if (Q_strncasecmp(direct, "materials/", 10) || !direct[10])
+		return false;
+	if (Q_strcasecmp(fsfuncs->GetExtension(direct, NULL), ".vmt"))
+	{
+		if (strlen(direct) + sizeof(".vmt") > sizeof(direct))
+			return false;
+		Q_strlcat(direct, ".vmt", sizeof(direct));
+	}
+	if (checklegacy) //A model with no $cdmaterials has one unprobed legacy candidate.
+	{
+		Q_snprintfz(legacy, sizeof(legacy), "materials/%s", shadername);
+		if (fsfuncs->LocateFile(legacy, FSLF_IFFOUND, NULL))
+			return false;
+	}
+	if (strlen(direct) >= size || !fsfuncs->LocateFile(direct, FSLF_IFFOUND, NULL))
+		return false;
+	Q_strlcpy(shadername, direct, size);
+	return true;
+}
 /*
 FTESurf Patch 259.  WHERE EACH OF VRAD'S BAKED COLOURS BELONGS.
 
@@ -675,10 +706,13 @@ static qboolean Mod_HL2_LoadVTX(hl2parsecontext_t *ctx, const void *buffer, size
 			Q_strlcat(skinframe->shadername, (const char*)&mtex[m]+mtex[m].nameofs, sizeof(skinframe->shadername));
 			Q_strlcat(skinframe->shadername, ".vmt", sizeof(skinframe->shadername));
 			HL2MDL_FixSlashes(skinframe->shadername);
-			//no texture-path list to probe against, so there is nothing to be wrong about
-			//and nothing to fall back to: treat it as settled.
+			//Keep the legacy name if there is no real explicit-path alternative.
 			skinok[s + t*mdl->skin_count] = 1;
 		}
+		if (!mdl->texpath_count || !skinok[s + t*mdl->skin_count])
+			if (HL2MDL_ExplicitMaterial(skinframe->shadername, sizeof(skinframe->shadername),
+					(const char*)&mtex[m]+mtex[m].nameofs, !mdl->texpath_count))
+				skinok[s + t*mdl->skin_count] = 1;
 
 		ns->numframes = 1;	//no skingroups... not that kind anyway.
 		ns->skinspeed = 10;

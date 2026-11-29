@@ -10846,9 +10846,9 @@ void FS_ClearPreferHint(void)
 
 #define FS_MOMENTUM_BASE_SPEC "steam:Momentum Mod Playtest/mount"
 
-//P679: one pack out of Momentum's mount/ dir, private and below the configured games;
-//no persistent-list rewrite.  Mounting the whole dir would load every placeholder.
-static qboolean FS_Addon_MountMomentumPack(const char *syspath, const char *pakname)
+//Mount only the named VPK, privately below the configured games, without rewriting
+//their saved list. Mounting Momentum's whole mount/ dir would also load placeholders.
+static qboolean FS_Addon_MountSourcePack(const char *spec, const char *syspath, const char *pakname)
 {
 	char pakpath[MAX_OSPATH];
 	searchpath_t *s, *oldpaths = NULL;
@@ -10881,7 +10881,7 @@ static qboolean FS_Addon_MountMomentumPack(const char *syspath, const char *pakn
 	parent->ClosePath(parent);
 	if (!pak)
 		return false;
-	FS_AddPathHandleOrigin(&oldpaths, va(FS_MOMENTUM_BASE_SPEC "/%s", pakname), pakpath, pak, "",
+	FS_AddPathHandleOrigin(&oldpaths, va("%s/%s", spec, pakname), pakpath, pak, "",
 		SPF_ADDON|SPF_COPYPROTECTED|SPF_PRIVATE, 0, FSORIGIN_OSFILE, 0, 0, pakpath, syspath);
 	Con_DPrintf("fs_load: automatic Source pack \"%s\"\n", pakpath);
 	return true;
@@ -10961,9 +10961,24 @@ static qboolean FS_Addon_MountPack(const char *arg, const char *syspath)
 		SPF_ADDON|SPF_COPYPROTECTED|SPF_PRIVATE|SPF_UNTRUSTED, 0, FSORIGIN_OSFILE, 0, 0, syspath, dir);
 	return true;
 }
+static void FS_Addon_MountEpisode(const char *momentum, const char *bundled, char *spec, char *installed)
+{
+	char syspath[MAX_OSPATH];
+	if (momentum && FS_Addon_MountSourcePack(FS_MOMENTUM_BASE_SPEC, momentum, bundled))
+		return;
+	//An incomplete or absent Momentum install can use the corresponding Steam VPK.
+	//Probe the actual archive, not the presence of a leftover game directory.
+	if (Sys_SteamHasFile(syspath, sizeof(syspath), spec + sizeof("steam:") - 1, installed))
+		FS_Addon_MountSourcePack(spec, syspath, installed);
+}
 static qboolean FS_Addon_MountSourceBase(const char *syspath)
 {
-	return FS_Addon_MountMomentumPack(syspath, "hl2_dir.vpk");
+	qboolean hl2 = syspath && FS_Addon_MountSourcePack(FS_MOMENTUM_BASE_SPEC, syspath, "hl2_dir.vpk");
+	//Momentum's gameinfo.txt order is HL2, EP2, EP1. Keep episode variants below
+	//HL2 so they fill gaps (e.g. surf_rampbug's tile/tilefloor010c) without overriding it.
+	FS_Addon_MountEpisode(syspath, "ep2_dir.vpk", "steam:Half-Life 2/ep2", "ep2_pak_dir.vpk");
+	FS_Addon_MountEpisode(syspath, "ep1_dir.vpk", "steam:Half-Life 2/episodic", "ep1_pak_dir.vpk");
+	return hl2;
 }
 
 /*FTESurf Patch 889: Momentum's stand-ins for a game the player does not have: that game's prop
@@ -10998,17 +11013,18 @@ static qboolean FS_Addon_AutoSourceBase(void)
 {
 	char syspath[MAX_OSPATH], gamepath[MAX_OSPATH], game[MAX_OSPATH], probe[MAX_QPATH];
 	int i;
-	qboolean base;
+	qboolean base, bundled;
 	FS_Addon_AutoCSS();	//FTESurf Patch 1925
-	if (!FS_Addon_ResolveEx(FS_MOMENTUM_BASE_SPEC, syspath, sizeof(syspath), true))
-		return false;
-	base = FS_Addon_MountSourceBase(syspath);
+	bundled = FS_Addon_ResolveEx(FS_MOMENTUM_BASE_SPEC, syspath, sizeof(syspath), true);
+	base = FS_Addon_MountSourceBase(bundled ? syspath : NULL);
+	if (!bundled)
+		return base;
 	for (i = 0; i < countof(fs_standin) && fs_standins.ival; i++)
 	{
 		Q_strncpyz(game, fs_standin[i].game, sizeof(game));
 		Q_strncpyz(probe, fs_standin[i].probe, sizeof(probe));
 		if (fs_standins.ival == 2 || !Sys_SteamHasFile(gamepath, sizeof(gamepath), game, probe))
-			FS_Addon_MountMomentumPack(syspath, fs_standin[i].pak);
+			FS_Addon_MountSourcePack(FS_MOMENTUM_BASE_SPEC, syspath, fs_standin[i].pak);
 	}
 	return base;
 }
