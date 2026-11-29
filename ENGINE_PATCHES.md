@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 1940 - Import Momentum BHOP-HL1 into a separate board (WOS backend only)
+
+**Problem.** The Momentum importer used map-name prefixes to decide what to fetch. It missed some bhop maps and did not import the separate BHOP-HL1 mode.
+
+**Change.** Select the boards advertised by Momentum. Keep standard bhop and BHOP-HL1 times, personal bests and replay links separate. The live account queries retain their partial index; WOS ranked results and existing combined boards are unchanged. No engine build, protocol, QC or database schema change.
+
+**Verified.** Seven focused offline regressions and the importer, account and board suites passed. Both affected queries use `runs_live` on the production SQLite schema. The four reported boards imported 7,482 times and two real demos converted and were served in isolated testing. Deployment and client UI rollout are separate; existing mixed-mode demo files are preserved for explicit migration.
+
 ## Patch 1937 - r_latewarp_pos: r_latewarp 2 also moves the picture with you between frames (engine; experimental, off by default)
 
 **Problem.** Lex, 29 Nov, on P1928: "it works well! just not in 3d motion" -- the presenter re-turns the newest frame at the
