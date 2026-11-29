@@ -166,6 +166,7 @@ cvar_t sv_recupload_https	= CVARD("sv_recupload_https", "0", "1: clients that ca
 /* P1935: allow a near-MTU gameplay snapshot each tick even on 100 Hz maps.
  * Keep the cap finite per client; a higher cap does not generate extra traffic. */
 cvar_t sv_maxrate			= CVARCD("sv_maxrate", "200000", CvarPostfixKMG, "Server-to-client gameplay budget in bytes/sec per player. A lower client rate wins. 0 disables this cap. File downloads have a separate limit.");
+cvar_t sv_phasebin			= CVARD("sv_phasebin", "1", "1: send the Source prediction phase (stat 179) as a binary svcfte_sourcephase to clients that advertise *phasebin, about half the bytes of the text form, same values. 0: always the text stat.");	//FTESurf Patch 1942
 cvar_t sv_maxdrate			= CVARAFCD("sv_maxdrate", "500000",
 									"sv_maxdownloadrate", 0, CvarPostfixKMG, "This cvar controls the maximum number of bytes sent to each player per second while that player is downloading.\nIf this cvar is set to 0, there will be NO CAP for download rates (if the user's drate is empty/0 too, then expect really fast+abusive downloads that could potentially be considered denial of service attacks)");
 cvar_t sv_minping			= CVARFD("sv_minping", "", CVAR_SERVERINFO, "Simulate fake lag for any players with a ping under the value specified here. Value is in milliseconds.");
@@ -6242,6 +6243,7 @@ void SV_InitLocal (void)
 	Cvar_Register (&sv_uploadmax, cvargroup_servercontrol);	//FTESurf Patch 418
 	Cvar_Register (&sv_recupload_https, cvargroup_servercontrol);	//FTESurf Patch 1704
 	Cvar_Register (&sv_maxrate, cvargroup_servercontrol);
+	Cvar_Register (&sv_phasebin, cvargroup_servercontrol);	//FTESurf Patch 1942
 	Cvar_Register (&sv_maxdrate, cvargroup_servercontrol);
 	Cvar_ForceCallback(&sv_maxrate);
 	Cvar_ForceCallback(&sv_maxdrate);
@@ -6595,6 +6597,8 @@ void SV_ExtractFromUserinfo (client_t *cl, qboolean verbose)
 
 	val = InfoBuf_ValueForKey (&cl->userinfo, "nogib");
 	cl->gibfilter = !!atoi(val);
+
+	cl->phasebin = atoi(InfoBuf_ValueForKey(&cl->userinfo, "*phasebin")) >= 1;	//FTESurf Patch 1942
 
 	// rate command
 	val = InfoBuf_ValueForKey (&cl->userinfo, "rate");

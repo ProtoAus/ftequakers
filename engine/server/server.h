@@ -814,6 +814,7 @@ typedef struct client_s
 	//FTESurf Patch 1939: replies withheld since connect, for cmd rate: by the rate limit, or merged
 	//because more than one of the client's packets arrived before the server's send pass.
 	unsigned int	chokedrate, chokedmerged;
+	qboolean		phasebin;	//FTESurf Patch 1942: reads svcfte_sourcephase (userinfo *phasebin)
 } client_t;
 
 #if defined(NQPROT) || defined(Q2SERVER) || defined(Q3SERVER)

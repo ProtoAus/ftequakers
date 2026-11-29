@@ -181,7 +181,7 @@ static const char *svc_qwstrings[] =
 	"svcfte_csqcentities_sized",	//92
 	"NEW PROTOCOL(93)",
 	"NEW PROTOCOL(94)",
-	"NEW PROTOCOL(95)",
+	"svcfte_sourcephase",			//95, FTESurf Patch 1942
 	"NEW PROTOCOL(96)",
 	"NEW PROTOCOL(97)",
 	"NEW PROTOCOL(98)",
@@ -7088,6 +7088,28 @@ static void CL_SetStatString (int pnum, int stat, const char *value)
 	}
 }
 
+//FTESurf Patch 1942: stat 179 sent binary. Rebuilt as the text it replaces, so caching, demo playback and
+//CL_CacheSourcePhase's checks are the text path's; %.9g reads back as the same float.
+static void CL_ParseSourcePhase(int pnum)
+{
+	char text[96];
+	int flags = MSG_ReadByte();
+	unsigned int owner = MSG_ReadByte();
+	unsigned int tag = (unsigned int)MSG_ReadLong();
+	float carry = MSG_ReadFloat(), stamina;
+	if (!msg_badread && (flags & ~1))	//a server only sends the flags *phasebin 1 promised; anything else would misread what follows
+		Host_EndGame("svcfte_sourcephase: unknown flags %#x", flags);
+	if (flags & 1)
+	{
+		stamina = MSG_ReadFloat();
+		Q_snprintfz(text, sizeof(text), "%u:%u:%u:%.9g:%.9g", owner, tag & 0xffff, tag >> 16, carry, stamina);
+	}
+	else
+		Q_snprintfz(text, sizeof(text), "%u:%u:%u:%.9g", owner, tag & 0xffff, tag >> 16, carry);
+	if (!msg_badread)
+		CL_SetStatString(pnum, STAT_FS_SOURCEPHASE, text);
+}
+
 /*
 //if we're going to 'spend' another byte for longer indexes, we might as well spend an extra 4 bits on the type too, allowing for 64bit types etc.
 static void CL_ParseExtendedStat(int destsplit)
@@ -8983,6 +9005,9 @@ void CLQW_ParseServerMessage (void)
 			i = MSG_ReadByte();
 			s = MSG_ReadString();
 			CL_SetStatString (destsplit, i, s);
+			break;
+		case svcfte_sourcephase:	//FTESurf Patch 1942
+			CL_ParseSourcePhase (destsplit);
 			break;
 		case svcfte_updatestatfloat:
 			i = MSG_ReadByte();

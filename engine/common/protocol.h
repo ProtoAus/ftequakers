@@ -428,6 +428,9 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #define svcfte_csqcentities_sized	92	//entity lump for csqc (with size info)
 #define svcfte_setanglebase			93	//updates the base angle (and optionally locks the view, otherwise nudging it without race conditions.)
 #define svcfte_spawnstaticsound2	94	//*sigh*
+//FTESurf Patch 1942: stat 179 (Source prediction phase) in binary, only to a client whose userinfo has *phasebin:
+//[byte] flags (1: stamina follows) [byte] owner [long] command tag (hi<<16|lo) [float] carry [float] stamina
+#define svcfte_sourcephase			95
 
 //fitz svcs
 #define svcfitz_skybox				37

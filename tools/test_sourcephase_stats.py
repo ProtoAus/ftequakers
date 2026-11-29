@@ -40,6 +40,7 @@ DELIVERY_HEADER = r"""
 #define PEXT2_VRINPUTS 2
 #define PEXT_HEXEN2 1
 #define PHYSMODE_SOURCE 1
+#define PHYSMODE_AG 2
 #define GT_PROGS 1
 #define GT_Q1QVM 2
 #define SCP_NETQUAKE 1
@@ -62,7 +63,7 @@ DELIVERY_HEADER = r"""
 typedef unsigned char qbyte;
 typedef int qboolean;
 typedef struct {int ival;} cvar_t;
-static cvar_t dpcompat_stats={0},pm_physicsmode={1};
+static cvar_t dpcompat_stats={0},pm_physicsmode={1},sv_phasebin={1};
 static struct {int info,gametype;} svs={0,GT_PROGS};
 static struct {struct {void *worldmodel;} world;} sv;
 static struct {float gravity;} movevars={800};
@@ -71,13 +72,13 @@ static void Con_Printf(const char *fmt,...) {(void)fmt;}
 #define Sys_Printf Con_Printf
 static void Sys_Error(const char *fmt,...) {(void)fmt;abort();}
 static const char *InfoBuf_ValueForKey(const void *p,const char *s) {(void)p;(void)s;return "1";}
-enum {svcfte_choosesplitclient=0xe0,svcfte_updatestatstring,svcfte_updatestatfloat,svcdp_updatestatbyte,svcqw_updatestatbyte,svcnq_updatestatlong,svcqw_updatestatlong,svc_entgravity,svcfte_setanglebase,svcfte_voicechat};
+enum {svcfte_choosesplitclient=0xe0,svcfte_updatestatstring,svcfte_updatestatfloat,svcdp_updatestatbyte,svcqw_updatestatbyte,svcnq_updatestatlong,svcqw_updatestatlong,svc_entgravity,svcfte_setanglebase,svcfte_voicechat,svcfte_sourcephase};
 typedef struct {qbyte *data;int cursize,maxsize,allowoverflow,overflowed,prim;} sizebuf_t;
 struct resendinfo_s {unsigned bits,flags;int entnum;};
 typedef struct {int sequence,numresend;unsigned numresendstats;unsigned short resendstats[32];struct resendinfo_s *resend;int baseanglelocked[MAX_SPLITS];short baseangles[MAX_SPLITS][3];int packetsizeout,ping_time;double senttime;} client_frame_t;
 typedef struct {int incoming_sequence,outgoing_sequence;struct {int type;} remote_address;} netchan_t;
 typedef struct {struct {int goalentity;} *v;} edict_t;
-typedef struct client_s {unsigned fteprotocolextensions,fteprotocolextensions2;int protocol,pextknown,spec_track;const char *name;edict_t *edict;struct client_s *controlled,*controller;struct {client_frame_t *frames;} frameunion;netchan_t netchan;sizebuf_t datagram;int statsi[256];float statsf[256];const char *statss[256];unsigned pendingstats[16],pendingdeltabits[64],pendingcsqcbits[64];int lastsequence_acknowledged,delta_sequence,baseanglelock,seat;short baseangles[3];int damage,calc_calls,data_calls;int desired;const char *phase;} client_t;
+typedef struct client_s {unsigned fteprotocolextensions,fteprotocolextensions2;int protocol,pextknown,spec_track;const char *name;edict_t *edict;struct client_s *controlled,*controller;struct {client_frame_t *frames;} frameunion;netchan_t netchan;sizebuf_t datagram;int statsi[256];float statsf[256];const char *statss[256];unsigned pendingstats[16],pendingdeltabits[64],pendingcsqcbits[64];int lastsequence_acknowledged,delta_sequence,baseanglelock,seat;short baseangles[3];int damage,calc_calls,data_calls;int desired;const char *phase;int phasebin;} client_t;
 #define ISQWCLIENT(c) ((c)->protocol==0)
 #define ISNQCLIENT(c) ((c)->protocol==1)
 #define ISQ2CLIENT(c) 0
@@ -178,9 +179,9 @@ def delivery(a, text, compiler, env):
     user = (source_root / 'sv_user.c').read_text()
     fixed = 'void SV_RequeueFrame(' in ents
     fragments = []
-    for anchor in ['static qboolean SV_WritePendingStringStat(', 'static void SV_DiffReplacementStats(', 'static void SV_WritePendingStats(', 'static unsigned int SV_PrepareReplacementStats(', 'static void SV_WriteMandatoryClientdata(']:
+    for anchor in ['static qboolean SV_PhaseFromText(', 'static qboolean SV_WritePendingStringStat(', 'static void SV_DiffReplacementStats(', 'static void SV_WritePendingStats(', 'static unsigned int SV_PrepareReplacementStats(', 'static void SV_WriteMandatoryClientdata(']:
         if anchor in text:
-            fragments.append(block(text, text.index(anchor)).replace('extern cvar_t pm_physicsmode;', ''))
+            fragments.append(block(text, text.index(anchor)).replace('extern cvar_t pm_physicsmode;', '').replace('extern cvar_t sv_phasebin;', ''))
     if fixed:
         fragments.insert(0, block(ents, ents.index('int SV_ReplacementEntityReserve(')))
         fragments.insert(0, block(ents, ents.index('void SV_RequeueFrame(')))
@@ -252,7 +253,9 @@ def main():
     if 'static void SV_DiffReplacementStats(' in text:
         branch = '{ SV_DiffReplacementStats(client, m, statsi, statsf, statss); SV_WritePendingStats(client, pnum, msg, frame, m); }'
     helper_anchor = 'static qboolean SV_WritePendingStringStat('
-    helper = block(text, text.index(helper_anchor)) if helper_anchor in text else ''
+    helper = block(text, text.index(helper_anchor)).replace('extern cvar_t sv_phasebin;', '') if helper_anchor in text else ''
+    if 'static qboolean SV_PhaseFromText(' in text:     # Patch 1942: the binary phase's parser rides before it
+        helper = block(text, text.index('static qboolean SV_PhaseFromText(')) + helper
     if 'static void SV_DiffReplacementStats(' in text:
         helper += block(text, text.index('static void SV_DiffReplacementStats('))
         helper += block(text, text.index('static void SV_WritePendingStats(')).replace('extern cvar_t pm_physicsmode;', '')
@@ -265,22 +268,24 @@ def main():
 #define MAX_CL_STATS 256
 #define STAT_FS_SOURCEPHASE 179
 #define PHYSMODE_SOURCE 1
+#define PHYSMODE_AG 2
 #define PEXT2_REPLACEMENTDELTAS 1
 #define true 1
 #define false 0
 #define ISNQCLIENT(c) 0
+#define ISQWCLIENT(c) 1
 typedef int qboolean;
 typedef struct {int ival;} cvar_t;
-static cvar_t dpcompat_stats={0},pm_physicsmode={1};
+static cvar_t dpcompat_stats={0},pm_physicsmode={1},sv_phasebin={1};
 static struct {int info;} svs;
 static int advertise=1;
 static const char *InfoBuf_ValueForKey(const void *p,const char *key) {(void)p;(void)key;return advertise?"1":"";}
 #define Z_Free free
 #define Z_StrDup strdup
-enum { svcfte_choosesplitclient=0xe0,svcfte_updatestatstring,svcfte_updatestatfloat,svcdp_updatestatbyte,svcqw_updatestatbyte,svcnq_updatestatlong,svcqw_updatestatlong };
+enum { svcfte_choosesplitclient=0xe0,svcfte_updatestatstring,svcfte_updatestatfloat,svcdp_updatestatbyte,svcqw_updatestatbyte,svcnq_updatestatlong,svcqw_updatestatlong,svcfte_sourcephase };
 typedef struct {unsigned char data[8192];size_t cursize,maxsize;int allowoverflow,overflowed;} sizebuf_t;
 typedef struct {unsigned numresendstats;unsigned short resendstats[32];} client_frame_t;
-typedef struct {unsigned fteprotocolextensions2;int statsi[256];float statsf[256];const char *statss[256];unsigned pendingstats[16];} client_t;
+typedef struct {unsigned fteprotocolextensions2;int statsi[256];float statsf[256];const char *statss[256];unsigned pendingstats[16];int phasebin;} client_t;
 static void SZ_Clear(sizebuf_t *b) {b->cursize=0;b->overflowed=0;}
 static void *SZ_GetSpace(sizebuf_t *b,int length) {
  if(b->cursize+length>b->maxsize) {SZ_Clear(b);b->overflowed=1;}
@@ -297,12 +302,22 @@ static void schedule(client_t *client,int pnum,sizebuf_t *msg,client_frame_t *fr
 '''
     fixture = r'''
 }
-typedef struct {int phase_count,phase_seat,num_count,float_count,long_count,long_value;float float_value;char phase[128];} decoded_t;
+typedef struct {int phase_count,phase_seat,num_count,float_count,long_count,long_value,binary,flags;float float_value;char phase[128];} decoded_t;
 static decoded_t decode(const sizebuf_t *b) {
  decoded_t d={0};size_t p=0;
  while(p<b->cursize) {
   int seat=0,op=b->data[p++];
   if(op==svcfte_choosesplitclient) {assert(p+2<=b->cursize);seat=b->data[p++];op=b->data[p++];}
+  if(op==svcfte_sourcephase) {  // Patch 1942: flags, owner, long tag, float carry [, float stamina]; rebuilt as the client does
+   assert(p+10<=b->cursize);int flags=b->data[p++],owner=b->data[p++];unsigned tag=0,cb=0,sb=0;
+   for(int i=0;i<4;i++)tag|=(unsigned)b->data[p++]<<(i*8);
+   for(int i=0;i<4;i++)cb|=(unsigned)b->data[p++]<<(i*8);
+   union{unsigned u;float f;}cv,sv;cv.u=cb;
+   if(flags&1) {assert(p+4<=b->cursize);for(int i=0;i<4;i++)sb|=(unsigned)b->data[p++]<<(i*8);sv.u=sb;
+    snprintf(d.phase,sizeof(d.phase),"%d:%u:%u:%.9g:%.9g",owner,tag&0xffff,tag>>16,cv.f,sv.f);}
+   else snprintf(d.phase,sizeof(d.phase),"%d:%u:%u:%.9g",owner,tag&0xffff,tag>>16,cv.f);
+   d.phase_count++;d.phase_seat=seat;d.binary=1;d.flags=flags;continue;
+  }
   assert(p<b->cursize);int stat=b->data[p++];
   if(op==svcfte_updatestatstring) {
    size_t first=p;while(p<b->cursize&&b->data[p])p++;assert(p<b->cursize);
@@ -341,6 +356,21 @@ static void one(const char *name,int numerics,int phase,int slots,size_t max,int
  } else if(phase)check((c.pendingstats[(STAT_FS_SOURCEPHASE+MAX_CL_STATS)>>5]&(1u<<(STAT_FS_SOURCEPHASE&31)))!=0,"unsent phase remains pending");
  for(int i=0;i<256;i++)free((void*)c.statss[i]);
 }
+// Patch 1942: same schedule, *phasebin client; the decoded text must parse to the very values the text carries.
+static int same_phase(const char *a,const char *b) {
+ unsigned long o1,l1,h1,o2,l2,h2;float c1,c2,s1=0,s2=0;int n1,n2;
+ n1=sscanf(a,"%lu:%lu:%lu:%f:%f",&o1,&l1,&h1,&c1,&s1);n2=sscanf(b,"%lu:%lu:%lu:%f:%f",&o2,&l2,&h2,&c2,&s2);
+ return n1==n2&&n1>=4&&o1==o2&&l1==l2&&h1==h2&&!memcmp(&c1,&c2,4)&&(n1<5||!memcmp(&s1,&s2,4));
+}
+static void one_bin(const char *name,const char *text,int pnum,size_t max,int phasebin,int cvar,int expect_bin,int expect_any) {
+ client_t c={0};client_frame_t f={0};sizebuf_t b={0};int ints[256]={0};float floats[256]={0};const char *strings[256]={0};
+ c.fteprotocolextensions2=PEXT2_REPLACEMENTDELTAS;c.phasebin=phasebin;sv_phasebin.ival=cvar;pm_physicsmode.ival=1;advertise=1;b.maxsize=max;
+ strings[STAT_FS_SOURCEPHASE]=text;schedule(&c,pnum,&b,&f,256,ints,floats,strings);decoded_t d=decode(&b);
+ int pend=(c.pendingstats[(STAT_FS_SOURCEPHASE+MAX_CL_STATS)>>5]&(1u<<(STAT_FS_SOURCEPHASE&31)))!=0;
+ check(d.phase_count==expect_any&&d.binary==expect_bin&&(!expect_any||(d.phase_seat==pnum&&(expect_bin?same_phase(d.phase,text):!strcmp(d.phase,text))))&&pend==!expect_any&&f.numresendstats==(unsigned)expect_any,name);
+ for(int i=0;i<256;i++)free((void*)c.statss[i]);
+ sv_phasebin.ival=1;
+}
 static void resend_newer(void) {
  client_t c={0};client_frame_t f={0};sizebuf_t b={0};int ints[256]={0};float floats[256]={0};const char *strings[256]={0};
  c.fteprotocolextensions2=1;pm_physicsmode.ival=1;advertise=1;b.maxsize=sizeof(b.data);strings[179]="1:100:0:0.014";
@@ -363,6 +393,16 @@ int main(void) {
  one("exact split-seat phase boundary fits",0,1,0,5+strlen("1:100:0:0.014"),1,1,1,1);
  one("numeric float/long paths with no phase",0,0,0,8192,1,1,1,0);
  resend_newer();
+ one_bin("binary phase for an advertising client, same values","1:100:0:0.014",0,8192,1,1,1,1);
+ one_bin("binary phase with cs16 stamina","1:65535:3:0.00600000937:250",0,8192,1,1,1,1);
+ one_bin("binary phase exact split-seat boundary fits","1:100:0:0.014",1,13,1,1,1,1);
+ one_bin("binary phase one byte short stays pending","1:100:0:0.014",1,12,1,1,0,0);
+ one_bin("sv_phasebin 0 keeps text","1:100:0:0.014",0,8192,1,0,0,1);
+ one_bin("unadvertised client keeps text","1:100:0:0.014",0,8192,0,1,0,1);
+ one_bin("unparsable phase stays text for the client's checks","1:100:0:abc",0,8192,1,1,0,1);
+ one_bin("binary stamina exact boundary, no seat prefix","1:100:0:0.014:250",0,15,1,1,1,1);
+ one_bin("binary stamina one byte short stays pending","1:100:0:0.014:250",0,14,1,1,0,0);
+ one_bin("64+ character phase stays text (the client's cap)","1:100:0:0.0140000000000000000000000000000000000000000000000000000001",0,8192,1,1,0,1);
  printf("SUMMARY checks=%d failures=%d\n",checks,failures);return failures;
 }
 '''

@@ -2507,14 +2507,75 @@ Performs a delta update of the stats array.  This should only be performed
 when a reliable message can be delivered this frame.
 =======================
 */
+//FTESurf Patch 1942: the QC's phase text, parsed with the grammar CL_CacheSourcePhase reads (owner:lo:hi:carry[:stamina]).
+//Anything else stays text, so the client's own checks see it.
+static qboolean SV_PhaseFromText(const char *s, unsigned int *owner, unsigned int *tag, float *carry, float *stamina, qboolean *hasst)
+{
+	unsigned long o, lo, hi;
+	char *end;
+	if (*s < '0' || *s > '9') return false;
+	o = strtoul(s, &end, 10);
+	if (*end != ':' || o < 1 || o > 255) return false;
+	s = end + 1;
+	if (*s < '0' || *s > '9') return false;
+	lo = strtoul(s, &end, 10);
+	if (*end != ':' || lo > 65535) return false;
+	s = end + 1;
+	if (*s < '0' || *s > '9') return false;
+	hi = strtoul(s, &end, 10);
+	if (*end != ':' || hi > 65535) return false;
+	s = end + 1;
+	*carry = strtof(s, &end);
+	if (end == s) return false;
+	*hasst = false;
+	if (*end == ':')
+	{
+		s = end + 1;
+		*stamina = strtof(s, &end);
+		if (end == s) return false;
+		*hasst = true;
+	}
+	if (*end) return false;
+	*owner = o;
+	*tag = (unsigned int)(hi << 16) | (unsigned int)lo;
+	return true;
+}
+
 static qboolean SV_WritePendingStringStat(client_t *client, int pnum, sizebuf_t *msg, client_frame_t *frame, unsigned int i)
 {
+	extern cvar_t sv_phasebin;
 	const char *s;
+	unsigned int owner, tag;
+	float carry, stamina = 0;
+	qboolean hasst;
 	if (!(client->pendingstats[(i+MAX_CL_STATS)>>5u] & (1u<<((i+MAX_CL_STATS)&0x1f))))
 		return true;
 	s = client->statss[i];
 	if (!s)
 		s = "";
+	if (i == STAT_FS_SOURCEPHASE && client->phasebin && sv_phasebin.ival && ISQWCLIENT(client) && strlen(s) < 64 &&
+		SV_PhaseFromText(s, &owner, &tag, &carry, &stamina, &hasst))
+	{	//same pending/resend bookkeeping as the text below; a resend sends the current value. <64: the client's cap.
+		if (msg->cursize + (pnum ? 2 : 0) + (hasst ? 15 : 11) > msg->maxsize)
+			return false;
+		if (frame->numresendstats >= sizeof(frame->resendstats)/sizeof(frame->resendstats[0]))
+			return false;
+		client->pendingstats[(i+MAX_CL_STATS)>>5u] &= ~(1u<<((i+MAX_CL_STATS)&0x1f));
+		frame->resendstats[frame->numresendstats++] = (i+MAX_CL_STATS) | (pnum<<12);
+		if (pnum)
+		{
+			MSG_WriteByte(msg, svcfte_choosesplitclient);
+			MSG_WriteByte(msg, pnum);
+		}
+		MSG_WriteByte(msg, svcfte_sourcephase);
+		MSG_WriteByte(msg, hasst ? 1 : 0);
+		MSG_WriteByte(msg, owner);
+		MSG_WriteLong(msg, (int)tag);
+		MSG_WriteFloat(msg, carry);
+		if (hasst)
+			MSG_WriteFloat(msg, stamina);
+		return true;
+	}
 	if (msg->cursize+4+strlen(s) >= msg->maxsize)
 		return false;
 	if (frame->numresendstats >= sizeof(frame->resendstats)/sizeof(frame->resendstats[0]))
