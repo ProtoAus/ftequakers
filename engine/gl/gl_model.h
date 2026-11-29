@@ -1223,6 +1223,10 @@ typedef struct model_s
 	unsigned int	*chainmark;
 	unsigned int	numchainbatches, maxchainbatches, chainmarks, chaingen;
 	qboolean		chainnoted, chainoverflow;
+	//FTESurf Patch 1917: set by the engine around its LightPointFold call for a model the vmt shaders will light with the
+	//live cascade sun (gl_alias.c R_ModelFoldNoSun): the hl2 plugin then leaves the sun out of the fold, so the fold's
+	//directional term is the map's own lights and the shader keeps it.  APPEND-ONLY like the fields above.
+	qboolean		lightfoldnosun;
 } model_t;
 
 //FTESurf Patch 1911: a world batch about to take its first mesh of this view; lists it once per top-level view

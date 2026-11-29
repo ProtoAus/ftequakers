@@ -71,7 +71,7 @@ static float BE_NoShadowRecv(const entity_t *e)
 		extern cvar_t r_shadows_sunfloor, r_shadows_propselfshadow;
 		if (r_shadows_propselfshadow.ival && r_shadows_sunfloor.vec4[0] + r_shadows_sunfloor.vec4[1] + r_shadows_sunfloor.vec4[2] > 0 &&
 			BE_CascadesLive())	//live cascades: the single map's texels are too coarse to meet itself
-			return 0;
+			return (e->flags & RF_LIGHTNOSUN) ? -1 : 0;	//FTESurf Patch 1917: -1 = and its light has no sun to take out (vertexlit.glsl)
 		return 1;
 	}
 	return 0;

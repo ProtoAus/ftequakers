@@ -1422,6 +1422,7 @@ typedef struct
 	int keynum;				//FTESurf Patch 1398: the entity and model that wrote it (the moved rule's owner check)
 	model_t *model;
 	qboolean fold;			//FTESurf Patch 1717: sampled by LightPointFold (R_ModelLightFold); part of the key
+	qboolean nosun;			//FTESurf Patch 1917: folded without the sun (R_ModelFoldNoSun); part of the key
 	vec3_t shade0, ambient0, dir0;	//FTESurf Patch 1398: what was shown when the sample above landed,
 	float blend;					//blended to it over this many seconds (0: shown as sampled)
 } modellightcache_t;
@@ -1469,6 +1470,7 @@ static struct
 	vec3_t origin, shadelight, ambientlight, lightdir;
 	double time;
 	qboolean fold;	//FTESurf Patch 1717: sampled by LightPointFold (R_ModelLightFold); part of the key
+	qboolean nosun;	//FTESurf Patch 1917
 } vmlightcache;
 
 //FTESurf Patch 1717: a Source MDL draws through the hl2 plugin's VMT shaders, whose ramp needs the world's other split
@@ -1476,11 +1478,23 @@ static qboolean R_ModelLightFold(const model_t *clmodel)
 {
 	return clmodel && cl.worldmodel && (clmodel->engineflags & MDLF_SOURCEPITCH) && cl.worldmodel->LightPointFold;
 }
+//FTESurf Patch 1917: will vertexlit.glsl light this model with the live cascade sun (gl_shadow.c Sh_LiveSunExpected, and
+//gl_backend.c BE_NoShadowRecv's rule for which models take the cascades)?  Then its light is folded without the sun.
+static qboolean R_ModelFoldNoSun(const entity_t *e, const model_t *clmodel)
+{
+	extern qboolean Sh_LiveSunExpected(void);
+	extern cvar_t r_shadows_viewmodel;
+	if (!R_ModelLightFold(clmodel) || (e->flags & (RF_NOSHADOW|RF_NOSHADOWRECV)))
+		return false;
+	if ((e->flags & RF_WEAPONMODEL) && !r_shadows_viewmodel.ival)
+		return false;
+	return Sh_LiveSunExpected();
+}
 
 /*The world-lightmap sample, factored out so the cache-fill path and the r_modellight_cache 2
   self-check can run byte-identical code. Pure function of the optional point or e->origin (+ the world/styles/cvars
   tracked by r_modellight_seq) -- that purity is the whole basis of the cache being exact.*/
-static void R_SampleModelLight(entity_t *e, model_t *clmodel, const float *samplepoint, vec3_t shadelight, vec3_t ambientlight, vec3_t lightdir)
+static void R_SampleModelLightEx(entity_t *e, model_t *clmodel, const float *samplepoint, vec3_t shadelight, vec3_t ambientlight, vec3_t lightdir, qboolean nosun)
 {
 	vec3_t center;
 	float fallbackz = e->origin[2];
@@ -1495,6 +1509,7 @@ static void R_SampleModelLight(entity_t *e, model_t *clmodel, const float *sampl
 			fallbackz = samplepoint[2] - 24;
 		VectorCopy(samplepoint, center);
 	}
+	cl.worldmodel->lightfoldnosun = nosun;	//FTESurf Patch 1917: the plugin leaves the sun out of the fold
 	lightpoint(cl.worldmodel, center, shadelight, ambientlight, lightdir);
 	if (r_modellight_fallback.ival)
 	{	/*the +24 sample point lands inside the ceiling for roof-mounted
@@ -1512,6 +1527,7 @@ static void R_SampleModelLight(entity_t *e, model_t *clmodel, const float *sampl
 			lightpoint(cl.worldmodel, center, shadelight, ambientlight, lightdir);
 		}
 	}
+	cl.worldmodel->lightfoldnosun = false;
 }
 
 static qboolean R_CalcModelLightingAtPoint(entity_t *e, model_t *clmodel, const float *samplepoint)
@@ -1577,6 +1593,9 @@ static qboolean R_CalcModelLightingAtPoint(entity_t *e, model_t *clmodel, const 
 
 	if (!(r_refdef.flags & RDF_NOWORLDMODEL) && cl.worldmodel)
 	{
+		qboolean nosun = R_ModelFoldNoSun(e, clmodel);	//FTESurf Patch 1917: both caches key on it too
+		if (nosun)
+			e->flags |= RF_LIGHTNOSUN;
 		foldlit = R_ModelLightFold(clmodel);	//both caches key on it, so a hit is the same split
 		if (e->flags & RF_WEAPONMODEL)
 		{
@@ -1584,7 +1603,7 @@ static qboolean R_CalcModelLightingAtPoint(entity_t *e, model_t *clmodel, const 
 			vec3_t moved;
 			VectorSubtract(r_refdef.vieworg, vmlightcache.origin, moved);
 			if (r_modellight_cache.ival && vmlightcache.valid && vmlightcache.seq == r_modellight_seq &&
-				vmlightcache.fold == R_ModelLightFold(clmodel) &&
+				vmlightcache.fold == R_ModelLightFold(clmodel) && vmlightcache.nosun == nosun &&
 				((VectorEquals(vmlightcache.origin, r_refdef.vieworg) && (!R_ModelLightSettles() ||
 				  (realtime >= vmlightcache.time && realtime - vmlightcache.time < 0.25))) ||	//Patch 1283
 				 (rate > 0 && realtime >= vmlightcache.time && realtime - vmlightcache.time < 1.0 / rate &&
@@ -1597,11 +1616,16 @@ static qboolean R_CalcModelLightingAtPoint(entity_t *e, model_t *clmodel, const 
 			else
 			{
 				if (R_ModelLightFold(clmodel))	//FTESurf Patch 1717: a Source viewmodel draws through the VMT shaders too
+				{
+					cl.worldmodel->lightfoldnosun = nosun;	//FTESurf Patch 1917
 					cl.worldmodel->LightPointFold(cl.worldmodel, r_refdef.vieworg, shadelight, ambientlight, lightdir);
+					cl.worldmodel->lightfoldnosun = false;
+				}
 				else
 					cl.worldmodel->funcs.LightPointValues(cl.worldmodel, r_refdef.vieworg, shadelight, ambientlight, lightdir);
 				vmlightcache.valid = true;
 				vmlightcache.fold = R_ModelLightFold(clmodel);
+				vmlightcache.nosun = nosun;
 				vmlightcache.seq = r_modellight_seq;
 				vmlightcache.time = realtime;
 				VectorCopy(r_refdef.vieworg, vmlightcache.origin);
@@ -1650,6 +1674,7 @@ static qboolean R_CalcModelLightingAtPoint(entity_t *e, model_t *clmodel, const 
 				exact = cache->alternate == (samplepoint != NULL) &&
 					VectorEquals(cache->origin, e->origin) &&
 					(!samplepoint || VectorEquals(cache->samplepoint, samplepoint)) && cache->fold == R_ModelLightFold(clmodel) &&
+					cache->nosun == nosun &&	//FTESurf Patch 1917
 					(!R_ModelLightSettles() || (realtime >= cache->time &&
 					 realtime - cache->time < 1 + (e->keynum & 63) * (1/64.0)));	//Patch 1283; spread, not all in one frame
 				//FTESurf Patch 1398: on a Source map (where a sample traces world lights) a model that moved keeps the
@@ -1659,7 +1684,7 @@ static qboolean R_CalcModelLightingAtPoint(entity_t *e, model_t *clmodel, const 
 				//borrows it (two still ones would swap samples); keynum 0 temp entities never use it. Entities sharing
 				//keynum and model (same-model tag children of one parent; FTESurf's QC attaches none) still can.
 				own = !samplepoint && !cache->alternate && rate > 0 && e->keynum && cache->seq == r_modellight_seq && cache->keynum == e->keynum &&
-					cache->model == clmodel && (cl.worldmodel->engineflags & MDLF_SOURCEBSP) && realtime >= cache->time;
+					cache->model == clmodel && cache->nosun == nosun && (cl.worldmodel->engineflags & MDLF_SOURCEBSP) && realtime >= cache->time;
 				if (cache->seq == r_modellight_seq && (exact ||
 					(own && DotProduct(moved, moved) < 64*64 &&
 					 realtime - cache->time < (0.75 + (e->keynum & 15) * (1/32.0)) / rate)))
@@ -1674,7 +1699,7 @@ static qboolean R_CalcModelLightingAtPoint(entity_t *e, model_t *clmodel, const 
 						  rounding difference -- both sides run the same code on the same
 						  inputs, so the only correct outcome is bit-identical.*/
 						vec3_t s2, a2, d2;
-						R_SampleModelLight(e, clmodel, samplepoint, s2, a2, d2);
+						R_SampleModelLightEx(e, clmodel, samplepoint, s2, a2, d2, nosun);
 						if (!VectorEquals(s2, shadelight) || !VectorEquals(a2, ambientlight) || !VectorEquals(d2, lightdir))
 							Con_Printf(CON_ERROR "r_modellight_cache: STALE for %s at %.1f %.1f %.1f\n",
 										clmodel?clmodel->name:"?", e->origin[0], e->origin[1], e->origin[2]);
@@ -1684,7 +1709,7 @@ static qboolean R_CalcModelLightingAtPoint(entity_t *e, model_t *clmodel, const 
 
 			if (!cachehit)
 			{
-				R_SampleModelLight(e, clmodel, samplepoint, shadelight, ambientlight, lightdir);
+				R_SampleModelLightEx(e, clmodel, samplepoint, shadelight, ambientlight, lightdir, nosun);
 				/*r_speeds "ModelLight Samples": props that actually re-walked the world
 				  lightmap this frame. ~0 in the good steady state; ~= visible-prop count
 				  with the cache off or when a flickering style defeats it globally; ticks
@@ -1721,6 +1746,7 @@ static qboolean R_CalcModelLightingAtPoint(entity_t *e, model_t *clmodel, const 
 					cache->keynum = e->keynum;
 					cache->model = clmodel;
 					cache->fold = R_ModelLightFold(clmodel);
+					cache->nosun = nosun;
 					cache->time = realtime;
 					cache->seq = r_modellight_seq;	//publish last: the entry is only valid once filled
 					if (cache->blend > 0)

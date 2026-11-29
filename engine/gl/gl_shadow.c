@@ -3728,6 +3728,22 @@ static void Sh_CascadeCellRect(int idx, int n, int txsize, int *ox, int *oy, int
 static cvar_t r_shadows_cascade_res = CVARD("r_shadows_cascade_res", "4096", "FTESurf Patch 1766: the sun cascade atlas size on a Source map (the larger of this and r_shadows_res); each of its four cascades gets a quarter.");
 cvar_t r_shadows_propselfshadow = CVARD("r_shadows_propselfshadow", "1", "FTESurf Patch 1765: on a Strata cascade map (r_shadows_sunfloor set) a Source prop that casts the sun's shadow also receives the cascades, its own shadow included, as Strata's do. 0 = it does not (Patch 1732's rule, kept off cascade maps).");
 cvar_t r_shadows_worldcull = CVARD("r_shadows_worldcull", "1", "FTESurf Patch 1765: which faces of the world the sun cascades draw (r_shadows_worldcast). 1 = those turned away from the sun (default: a sunlit face never meets itself in the map), 0 = those facing it, 2 = both.");
+/*FTESurf Patch 1917: the settings under which vertexlit.glsl's live sun (Patch 1783) lights a Source model that takes the
+  cascades: r_shadows 2 with cascades (not direction slots) on a cascade map, the world cast, a baked sun level to light
+  with, props receiving the cascades, and r_shadows_livefold on.  gl_alias.c then folds such a model's light without the
+  sun (the shader adds it per pixel under the cascades) and the shader keeps the fold's directional term -- the map's own
+  lights -- where Patch 1783 took all of it out: bhop_canals' indoor barrels and cans lost the spot lights over them and
+  drew flat.  The per-frame cascade state is not used: a model can be lit inside the cascade pass itself.*/
+static cvar_t r_shadows_livefold = CVARD("r_shadows_livefold", "1", "FTESurf Patch 1917: a Source model lit by the live cascade sun folds its light without the sun and keeps its other directional light (the map's lamps). 0 = the fold carries the sun and the live sun replaces its whole directional term (Patch 1783).");
+static cvar_t r_shadows_worldcast;
+qboolean Sh_LiveSunExpected(void)
+{
+	extern cvar_t r_shadows, r_shadows_sunlm, r_shadows_sunfloor, r_shadows_propselfshadow;
+	return r_shadows_livefold.ival && r_shadows.ival == 2 && r_shadows_cascades.ival > 1 && r_shadows_slots.ival <= 1 &&
+		r_shadows_worldcast.ival && r_shadows_propselfshadow.ival &&
+		r_shadows_sunfloor.vec4[0] + r_shadows_sunfloor.vec4[1] + r_shadows_sunfloor.vec4[2] > 0 &&
+		r_shadows_sunlm.vec4[0] + r_shadows_sunlm.vec4[1] + r_shadows_sunlm.vec4[2] > 0;
+}
 static cvar_t r_shadows_worldcast = CVARD("r_shadows_worldcast", "1", "FTESurf Patch 1765: on a Source map the r_shadows 2 sun cascades draw the world's opaque faces as well as models, as Strata's do (the lightmap holds only a coarse blur of the world's sun shadows). 0 = models only (cheaper).");
 static const model_t *sh_sunworldmodel;
 static const msurface_t *sh_sunworldsurfaces;	//the model's surface array it was built from (a reload reallocates it)
@@ -7545,6 +7561,7 @@ void Sh_RegisterCvars(void)
 	Cvar_Register (&r_shadows_staticworld_first,		REALTIMELIGHTING);	//FTESurf Patch 1885
 	Cvar_Register (&r_shadows_staticworld_age,			REALTIMELIGHTING);	//FTESurf Patch 1885
 	Cvar_Register (&r_shadows_staticworld_drift,		REALTIMELIGHTING);	//FTESurf Patch 1885 (review)
+	Cvar_Register (&r_shadows_livefold,					REALTIMELIGHTING);	//FTESurf Patch 1917
 	Cvar_Register (&r_shadows_worldcull,				REALTIMELIGHTING);
 	Cvar_Register (&r_shadows_caster_sunvis,			REALTIMELIGHTING);
 	Cvar_Register (&r_shadows_throwdirection,			REALTIMELIGHTING);

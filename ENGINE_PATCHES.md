@@ -1,5 +1,32 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 1917 - On a cascade-sun map a Source model keeps its lamps' light under the live sun (engine gl/gl_alias.c gl_shadow.c gl_backend.c gl_model.h, common/protocol.h; plugin hl2/mod_vbsp.c, glsl/vmt/vertexlit.glsl)
+
+**Problem.** Lex, bhop_canals saves 46/47 beside Momentum: the start's jerry cans and barrels (prop_dynamic_override
+metalgascan, oildrum001) drew flat and evenly lit where Momentum's have dark sides with lit lids, rib edges and caps.
+
+**Cause.** Patch 1783's live sun (a non-VC vertexlit model taking the cascades) took the light fold's WHOLE directional
+term out to put the cascade-shadowed sun in its place. Indoors the fold has no sun (VBSP_SunVisible fails) -- its
+direction is the map's lamps (here a cyan light_spot over the props, nearly unattenuated, and a warm one by the opening)
+-- so the lamps were thrown away and only the flat away-side level was left. With the term kept, the half-lambert ramp
+then lit the sides at half strength.
+
+**Change.** gl_shadow.c Sh_LiveSunExpected: the settings under which the live sun applies (r_shadows 2 with cascades on a
+cascade map, world cast, r_shadows_sunlm set, props receiving, r_shadows_livefold). For such a model (gl_alias.c
+R_ModelFoldNoSun: also not RF_NOSHADOW / RF_NOSHADOWRECV / a viewmodel without r_shadows_viewmodel) the engine sets
+model_t.lightfoldnosun around LightPointFold, the plugin's VBSP_AddSunCube then leaves the sun out of the fold, both
+model-light caches key on it, and the entity gets RF_LIGHTNOSUN; BE_NoShadowRecv answers -1 for it. vertexlit.glsl:
+with e_noshadowrecv -1 the fold's directional term is kept under the live sun and ramped by lambert (unless the material
+is $halflambert), as Source lights a model by its local lights. Settings, not the per-frame cascade state: a model can be
+lit inside the cascade pass itself. Static props (lit by the plugin) are unchanged. r_shadows_livefold 0 = before.
+
+**Verified.** Rig at Lex's saves (his cfg): barrels' lids and rib edges and the cans' tops and caps lit as in Momentum;
+right barrel median 51 (Momentum 64), left 37 (14) -- 35/50 before; save 46 changes only on the props (20756 px), save 49
+only drifting cloud, save 50 nothing. Maps without a cascade sun take the old path.
+
+**Left.** Sides stay brighter than Momentum's (the away-side level and hl2_lt_min); the lamp term is per vertex (no
+normal-map relief under the live sun); unbaked static props keep Patch 1783's rule.
+
 ## Patch 1915 - With bloom on, the auto-exposure measures the scene before its bloom (engine gl/gl_rmain.c, client/renderer.c)
 
 **Problem.** P1912 follow-up (Lex: "Either, both"): with r_bloom 1 the exposure readback (GLR_AutoExposureFrame, after

@@ -13383,6 +13383,8 @@ static void VBSP_AddSunCube(model_t *mod, const vec3_t point, vec3_t cube[6], qb
 		return;
 	if (prv->wl_suppress && !ignoresuppress)
 		return;
+	if (mod->lightfoldnosun)
+		return;	//FTESurf Patch 1917: the engine's model takes the live cascade sun per pixel instead (gl_alias.c)
 	if (!VBSP_SunVisible(mod, point))
 		return;
 	memset(&sun, 0, sizeof(sun));
@@ -13966,10 +13968,12 @@ static void VBSP_AddWorldLightCube (model_t *mod, const vec3_t point, vec3_t cub
 		{
 			qboolean visible = VBSP_WorldLightVisible(mod, point, wl);
 			if (report)
-				Con_Printf("[lightprobe] light %u %s incident %.6f %.6f %.6f dir %.6f %.6f %.6f (type %i at %.0f %.0f %.0f, cluster %i)\n",
+				Con_Printf("[lightprobe] light %u %s incident %.6f %.6f %.6f dir %.6f %.6f %.6f (type %i at %.0f %.0f %.0f, cluster %i, normal %.3f %.3f %.3f, stopdot %.3f %.3f, exp %g, attn %g %g %g)\n",
 					(unsigned)i, visible ? "visible" : "blocked",
 					wl->intensity[0]*ratio, wl->intensity[1]*ratio, wl->intensity[2]*ratio,
-					dir[0], dir[1], dir[2], wl->type, wl->origin[0], wl->origin[1], wl->origin[2], wl->cluster);
+					dir[0], dir[1], dir[2], wl->type, wl->origin[0], wl->origin[1], wl->origin[2], wl->cluster,
+					wl->normal[0], wl->normal[1], wl->normal[2], wl->stopdot, wl->stopdot2, wl->exponent,
+					wl->constant_attn, wl->linear_attn, wl->quadratic_attn);
 			if (!visible)
 				continue;
 		}

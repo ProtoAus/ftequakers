@@ -249,6 +249,12 @@ uniform float cvar_r_autoexposure_sky;	//FTESurf Patch 1811: Source exposes the 
 		//legacy pair, so a missing define degrades to today rather than to a mix.
 		#if defined(HALFLAMBERT) || hl2_lt_fold
 			vec3 dirv = max(0.0,halflambert(n,e_light_dir)) * e_light_mul;
+			#if defined(LIVESUN) && !defined(HALFLAMBERT)
+			//FTESurf Patch 1917: folded without the sun (e_noshadowrecv -1), the directional term is the map's lamps, which
+			//Source lights a model with by lambert -- a half-lambert lit the sides of bhop_canals' barrels at half strength
+			if (e_noshadowrecv < -0.5)
+				dirv = max(0.0, dot(n, e_light_dir)) * e_light_mul;
+			#endif
 		#else
 			vec3 dirv = max(0.0,dot(n,e_light_dir)) * e_light_mul;
 		#endif
@@ -525,7 +531,10 @@ uniform float cvar_r_autoexposure_sky;	//FTESurf Patch 1811: Source exposes the 
 		{	//FTESurf Patch 1783
 			lsunlive = 1.0;
 			lshlit = clamp(2.0*CascadeShadowFilter(s_shadowmap, vtexprojcoord, shwpos) - 1.0, 0.0, 1.0);
-			lightrgb = max(lightrgb - lsun_v, vec3(0.0));	//the ambient part
+			//the ambient part -- unless the light was folded without the sun (e_noshadowrecv -1, FTESurf Patch 1917): then the
+			//directional term is the map's own lamps, and only the sun below is added
+			if (e_noshadowrecv > -0.5)
+				lightrgb = max(lightrgb - lsun_v, vec3(0.0));
 		}
 		else
 	#endif

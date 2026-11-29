@@ -1754,6 +1754,12 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 //legacy pair, so a missing define degrades to today rather than to a mix.
 "#if defined(HALFLAMBERT) || hl2_lt_fold\n"
 "vec3 dirv = max(0.0,halflambert(n,e_light_dir)) * e_light_mul;\n"
+"#if defined(LIVESUN) && !defined(HALFLAMBERT)\n"
+//FTESurf Patch 1917: folded without the sun (e_noshadowrecv -1), the directional term is the map's lamps, which
+//Source lights a model with by lambert -- a half-lambert lit the sides of bhop_canals' barrels at half strength
+"if (e_noshadowrecv < -0.5)\n"
+"dirv = max(0.0, dot(n, e_light_dir)) * e_light_mul;\n"
+"#endif\n"
 "#else\n"
 "vec3 dirv = max(0.0,dot(n,e_light_dir)) * e_light_mul;\n"
 "#endif\n"
@@ -2030,7 +2036,10 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "{ //FTESurf Patch 1783\n"
 "lsunlive = 1.0;\n"
 "lshlit = clamp(2.0*CascadeShadowFilter(s_shadowmap, vtexprojcoord, shwpos) - 1.0, 0.0, 1.0);\n"
-"lightrgb = max(lightrgb - lsun_v, vec3(0.0)); //the ambient part\n"
+//the ambient part -- unless the light was folded without the sun (e_noshadowrecv -1, FTESurf Patch 1917): then the
+//directional term is the map's own lamps, and only the sun below is added
+"if (e_noshadowrecv > -0.5)\n"
+"lightrgb = max(lightrgb - lsun_v, vec3(0.0));\n"
 "}\n"
 "else\n"
 "#endif\n"
