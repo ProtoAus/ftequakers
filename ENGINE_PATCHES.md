@@ -1,5 +1,28 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 1927 - Angles judged for the attempt after a recording's last restore (readers only, game 2aa51dbb..7b040502)
+
+**Problem.** Any valid `resume` or `retry` made reccheck's angle join "unavailable" for the whole run: no command rule,
+no journal anchor, angles BLIND for every restored run, including clean retries, which stay ranked (20 Nov).
+
+**Change.** tools/reccheck.py (+ rcptcheck's stored detail); no format change. SV_RecRewind cuts the body back to the
+loaded save's mark, so the attempt after the last valid restore is joined on its own: its first move at the restore's
+tick (plus a retry's parkclock gap), its frames the tail of P1922's kept frames whose command numbers run on from its
+first command (without a P1922 step there, frames within VIEW_RESTORE_LAND of the tick are left out). The existing
+one-frame, sweep and command rules and the journal anchor judge it; conviction counts the attempt alone and the sweep
+rule needs 100 joined moves. Any in-run move before the restore keeps the angles from clearing: BLIND at best, never
+OK. Abstains (unavailable, as before) when no `cseq` anchors the first move or it is unnumbered, a pause, a viewing-clock
+edge or an fzin outside the restore's own hold follows, a restore record after it is malformed, the reset-history
+guard is closed, the hold clock is unusable, or P1922 faulted the run clock.
+
+**Verified.** reccheck 1463 / rcptcheck 924; 54 new reader cases (main fails most) and 23 receipt cases; a mutant of
+every guard and frame rule fails its arm. Real pairs: the rig rewind and load and the live restored receipts that
+number their moves join at a steady delay, command rule 0.00% off path, journals hold. Pi shadow through
+sweep.read_receipt over all 3118 live receipts: no verdict, angles or journal change (4 receipts' stored detail only).
+Three review rounds (correctness, adversarial). Limits: moves before the last restore are not yet judged; unnumbered
+attempts stay unavailable; the one-frame rule's false positive below a 2-tick command delay (local saves only) now also
+reaches restored attempts (BACKLOG). Rides the next surfd generation; no receipt verdict changes on the live fleet.
+
 ## Patch 1940 - Import Momentum BHOP-HL1 into a separate board (WOS backend only)
 
 **Problem.** The Momentum importer used map-name prefixes to decide what to fetch. It missed some bhop maps and did not import the separate BHOP-HL1 mode.
