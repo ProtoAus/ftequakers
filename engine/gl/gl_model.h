@@ -1214,7 +1214,32 @@ typedef struct model_s
 	//leaves both 0, and its far brushes keep mover 15's collision).  APPEND-ONLY likewise.
 	unsigned int	farfixbrushes;
 	qboolean		farfixknown;
+	//FTESurf Patch 1911: the world batches given a mesh since the last top-level Surf_PopChains.  A loader that notes them
+	//(the hl2 plugin's VBSP_EMIT_SURF, through Surf_ChainNote) sets chainnoted, and a view's push/pop then resets those
+	//batches alone instead of walking every batch of the world (bhop_canals: 4-5% of the main thread, all cache misses).
+	//The engine sizes the arrays in memgroup (Surf_PushChains); chainmark is indexed by a batch's sortsequence-1 and holds
+	//chaingen while it is listed; chainoverflow sends the frame back to whole walks.  APPEND-ONLY like the fields above.
+	struct batch_s	**chainbatches;
+	unsigned int	*chainmark;
+	unsigned int	numchainbatches, maxchainbatches, chainmarks, chaingen;
+	qboolean		chainnoted, chainoverflow;
 } model_t;
+
+//FTESurf Patch 1911: a world batch about to take its first mesh of this view; lists it once per top-level view
+static inline void Surf_ChainNote(model_t *m, struct batch_s *b)
+{
+	unsigned int k = b->user.bmodel.sortsequence - 1;
+	if (k >= m->chainmarks)
+		m->chainoverflow = true;	//not a world batch Mod_Batches made: whole walks this frame
+	else if (m->chainmark[k] != m->chaingen)
+	{
+		m->chainmark[k] = m->chaingen;
+		if (m->numchainbatches < m->maxchainbatches)
+			m->chainbatches[m->numchainbatches++] = b;
+		else
+			m->chainoverflow = true;
+	}
+}
 
 #define MDLF_EMITREPLACE     0x0001 // particle effect engulphs model (don't draw)
 #define MDLF_EMITFORWARDS    0x0002

@@ -4559,6 +4559,7 @@ void CLQ1_SurfViewInit (void)
 	Cvar_Register (&surf_view_dist, "GL Renderer Options");	//renderer.c's GLRENDEREROPTIONS
 	Cvar_Register (&surf_view_fill, "GL Renderer Options");
 	Cvar_Register (&surf_view_style, "GL Renderer Options");	//Patch 1201
+	{ extern cvar_t cl_entleafmemo; Cvar_Register (&cl_entleafmemo, "GL Renderer Options"); }	//FTESurf Patch 1911
 	Cmd_AddCommand ("surf_view", SurfView_f);
 }
 
@@ -6612,6 +6613,59 @@ void CL_TransitionEntities (void)
 	}
 }
 
+/*FTESurf Patch 1911: the leaves a packet entity touches, kept by entity number while its box and the world stay the same.
+  CL_LinkPacketEntities found them again for every entity every frame (VBSP_FindTouchedLeafs: ~3% of a bhop_canals frame),
+  though nearly all of them -- doors at rest, triggers' brushes, props -- do not move; the walk depends on nothing else.
+  cl_entleafmemo 0 = walk every frame.*/
+cvar_t cl_entleafmemo = CVARD("cl_entleafmemo", "1", "FTESurf Patch 1911: a network entity whose box has not moved keeps the map leaves it was found to touch instead of walking the map's tree for them every frame. 0 = walk every frame.");
+typedef struct
+{
+	vec3_t mins, maxs;
+	pvscache_t pc;
+	qboolean valid;
+} entleafmemo_t;
+static struct
+{
+	entleafmemo_t *memo;
+	unsigned int num;
+	model_t *world;
+	const void *surfs;
+} cl_entleafs[2];	//0: network entities by number; 1: CSQC entities by edict number (pr_csqc.c)
+void CL_FindEntLeafsMemo(int table, unsigned int num, pvscache_t *pc, const vec3_t mins, const vec3_t maxs)
+{
+	entleafmemo_t *m;
+	if (!cl_entleafmemo.ival || num >= 65536 || (unsigned int)table >= countof(cl_entleafs))
+	{
+		R_FindEntLeafs(cl.worldmodel, pc, mins, maxs);
+		return;
+	}
+	if (cl_entleafs[table].world != cl.worldmodel || cl_entleafs[table].surfs != cl.worldmodel->surfaces)
+	{	//another world (or the same one loaded again): nothing kept stands
+		if (cl_entleafs[table].memo)
+			memset(cl_entleafs[table].memo, 0, sizeof(entleafmemo_t) * cl_entleafs[table].num);
+		cl_entleafs[table].world = cl.worldmodel;
+		cl_entleafs[table].surfs = cl.worldmodel->surfaces;
+	}
+	if (num >= cl_entleafs[table].num)
+	{
+		unsigned int o = cl_entleafs[table].num, n = max(num + 1, o * 2);
+		cl_entleafs[table].memo = BZ_Realloc(cl_entleafs[table].memo, sizeof(entleafmemo_t) * n);
+		memset(cl_entleafs[table].memo + o, 0, sizeof(entleafmemo_t) * (n - o));
+		cl_entleafs[table].num = n;
+	}
+	m = &cl_entleafs[table].memo[num];
+	if (m->valid && VectorCompare(m->mins, mins) && VectorCompare(m->maxs, maxs))
+	{
+		*pc = m->pc;
+		return;
+	}
+	R_FindEntLeafs(cl.worldmodel, pc, mins, maxs);
+	m->pc = *pc;
+	VectorCopy(mins, m->mins);
+	VectorCopy(maxs, m->maxs);
+	m->valid = true;
+}
+
 void CL_LinkPacketEntities (void)
 {
 	extern cvar_t gl_part_flame;
@@ -6960,7 +7014,7 @@ void CL_LinkPacketEntities (void)
 				VectorAdd(model->mins, ent->origin, absmin);
 				VectorAdd(model->maxs, ent->origin, absmax);
 			}
-			R_FindEntLeafs(cl.worldmodel, &ent->pvscache, absmin, absmax);	//FTESurf Patch 1823: keeps an overflowed record's box
+			CL_FindEntLeafsMemo(0, state->number, &ent->pvscache, absmin, absmax);	//FTESurf Patch 1823: keeps an overflowed record's box (Patch 1911: kept while the box stays)
 		}
 
 		cl_numvisedicts++;

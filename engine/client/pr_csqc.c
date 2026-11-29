@@ -841,7 +841,10 @@ static qboolean CopyCSQCEdictToEntity(csqcedict_t *fte_restrict in, entity_t *ft
 					amax[i] = max(amax[i], in->v->absmax[i]);
 				}
 			}
-			R_FindEntLeafs(cl.worldmodel, &out->pvscache, amin, amax);	//FTESurf Patch 1823
+			{	//FTESurf Patch 1823 (Patch 1911: kept while its box stays, cl_ents.c)
+				extern void CL_FindEntLeafsMemo(int table, unsigned int num, pvscache_t *pc, const vec3_t mins, const vec3_t maxs);
+				CL_FindEntLeafsMemo(1, in->entnum, &out->pvscache, amin, amax);
+			}
 		}
 	}
 

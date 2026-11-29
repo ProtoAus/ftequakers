@@ -77,6 +77,7 @@ evalc_t	evalc_pmepoch, evalc_physcrc, evalc_portalx, evalc_portalorg, evalc_port
 evalc_t	evalc_pmhold;		//FTESurf Patch 380
 evalc_t	evalc_momlimit, evalc_momcool, evalc_momslide;	//FTESurf Patch 882
 evalc_t	evalc_lpdob, evalc_lpdfb;	//FTESurf Patch 802: sv_ents.c's portal cameras
+static evalc_t evalc_pmportal[6];	//FTESurf Patch 1911: AddEntityToPmove's portal fields (lpd_hw, lpd_hh, lpd_ob/fb/rb/ub)
 
 // P1055: optional VM protocol; caches, including misses, reset on every progs load.
 enum { TAS_PAUSED, TAS_USED, TAS_PENDING, TAS_DONE, TAS_READY, TAS_FAULT,
@@ -92,6 +93,7 @@ void SV_FS_ResetFieldCaches(void)
 	memset(evalc_tas, 0, sizeof(evalc_tas));
 	memset(&evalc_lpdob,     0, sizeof(evalc_lpdob));		//FTESurf Patch 802
 	memset(&evalc_lpdfb,     0, sizeof(evalc_lpdfb));
+	memset(evalc_pmportal,   0, sizeof(evalc_pmportal));	//FTESurf Patch 1911
 	memset(&evalc_pmepoch,   0, sizeof(evalc_pmepoch));		//FTESurf Patch 346
 	memset(&evalc_physcrc,   0, sizeof(evalc_physcrc));
 	memset(&evalc_portalx,   0, sizeof(evalc_portalx));
@@ -7961,8 +7963,11 @@ static qboolean AddEntityToPmove(world_t *w, wedict_t *player, wedict_t *check)
 	{
 		static const char *fields[] = {"lpd_ob", "lpd_fb", "lpd_rb", "lpd_ub"};
 		int p;
-		eval_t *hw = w->progs->GetEdictFieldValue(w->progs, (void*)check, "lpd_hw", ev_float, NULL);
-		eval_t *hh = w->progs->GetEdictFieldValue(w->progs, (void*)check, "lpd_hh", ev_float, NULL);
+		//FTESurf Patch 1911: remembered field lookups (reset on every progs load, SV_FS_ResetFieldCaches), not a name
+		//search per portal per player move; the world here is always the server's (svprogfuncs)
+		evalc_t *c = (w->progs == svprogfuncs) ? evalc_pmportal : NULL;
+		eval_t *hw = w->progs->GetEdictFieldValue(w->progs, (void*)check, "lpd_hw", ev_float, c ? &c[0] : NULL);
+		eval_t *hh = w->progs->GetEdictFieldValue(w->progs, (void*)check, "lpd_hh", ev_float, c ? &c[1] : NULL);
 		if (hw && hh)
 		{
 			pe->portalhalf[0] = hw->_float;
@@ -7970,7 +7975,7 @@ static qboolean AddEntityToPmove(world_t *w, wedict_t *player, wedict_t *check)
 		}
 		for (p = 0; p < countof(fields); p++)
 		{
-			eval_t *basis = w->progs->GetEdictFieldValue(w->progs, (void*)check, fields[p], ev_vector, NULL);
+			eval_t *basis = w->progs->GetEdictFieldValue(w->progs, (void*)check, fields[p], ev_vector, c ? &c[2+p] : NULL);
 			if (basis) VectorCopy(basis->_vector, pe->portaltransform[p]);
 		}
 	}

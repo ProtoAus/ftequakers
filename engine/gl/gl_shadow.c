@@ -3737,7 +3737,14 @@ typedef struct
 } sunchunk_t;
 static sunchunk_t *sh_sunchunks;
 static unsigned int sh_numsunchunks;
-static msurface_t **sh_sunsurfs;	//the casting faces, Morton-sorted; a chunk is a run of them
+typedef struct
+{	//FTESurf Patch 1911: what the cascade loop reads of a casting face, kept in Morton order: the surface -> batch ->
+	//shadowbatch chase was two cache misses a face (~60% of Sh_GenShadowFace on bhop_canals).  Both belong to the world's
+	//memgroup and its shadow batches, which free this list with them (Sh_PurgeShadowMeshes, Sh_Shutdown).
+	mesh_t *mesh;
+	unsigned int batch;	//its shadowbatch
+} sunsurf_t;
+static sunsurf_t *sh_sunsurfs;	//the casting faces, Morton-sorted; a chunk is a run of them
 typedef struct
 {
 	unsigned int count, max;
@@ -3863,7 +3870,8 @@ static qboolean Sh_SunWorldMesh(void)
 		msurface_t *surf = list[i].surf;
 		sunchunk_t *ch;
 		int v;
-		sh_sunsurfs[i] = surf;
+		sh_sunsurfs[i].mesh = surf->mesh;	//FTESurf Patch 1911 (both checked above)
+		sh_sunsurfs[i].batch = surf->sbatch->user.bmodel.shadowbatch;
 		if (!sh_numsunchunks || tris >= 1024)
 		{
 			c = sh_numsunchunks++;
@@ -3922,18 +3930,17 @@ static void Sh_DrawSunWorldChunks(dlight_t *l)
 			continue;
 		for (j = ch->firstsurf; j < ch->firstsurf + ch->numsurfs; j++)
 		{
-			msurface_t *surf = sh_sunsurfs[j];
+			const sunsurf_t *ss = &sh_sunsurfs[j];
 			sunbatch_t *sb;
-			int bi = surf->sbatch ? surf->sbatch->user.bmodel.shadowbatch : -1;
-			if (bi < 0 || (unsigned int)bi >= sh_numsunbatches || !surf->mesh)
+			if (ss->batch >= sh_numsunbatches)
 				continue;
-			sb = &sh_sunbatches[bi];
+			sb = &sh_sunbatches[ss->batch];
 			if (sb->count == sb->max)
 			{
 				sb->max = sb->max ? sb->max * 2 : 64;
 				sb->meshes = BZ_Realloc(sb->meshes, sizeof(*sb->meshes) * sb->max);
 			}
-			sb->meshes[sb->count++] = surf->mesh;
+			sb->meshes[sb->count++] = ss->mesh;
 			dbgsurfs++;
 		}
 	}

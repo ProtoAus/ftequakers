@@ -2560,6 +2560,7 @@ static float R_SourceLODMetric(float z)
 	float px = (z > 0) ? w * 0.5f / (t * z) : 0;
 	return (px > 0) ? 100 / px : 0;
 }
+static qboolean r_galias_depthpass;	//FTESurf Patch 1911: BE_GenModelBatches is making a depth (or stencil) pass's batches
 void R_GAlias_GenerateBatches(entity_t *e, batch_t **batches)
 {
 	galiasinfo_t *inf;
@@ -2761,8 +2762,8 @@ void R_GAlias_GenerateBatches(entity_t *e, batch_t **batches)
 			//FTESurf Patch 1884: Mod_CubemapForOrigin walks every env_cubemap in the map, and it ran for each surface of
 			//each entity in every pass (the views, the 3D sky, each sun cascade); its answer depends on the origin alone
 			if (!envmapknown)
-			{
-				envmap = Mod_CubemapForOrigin(cl.worldmodel, (e->flags & RF_WEAPONMODEL)?r_refdef.vieworg:e->origin);
+			{	//FTESurf Patch 1911: a depth pass's programs take no reflection cube (and identical props then sort together)
+				envmap = r_galias_depthpass ? NULL : Mod_CubemapForOrigin(cl.worldmodel, (e->flags & RF_WEAPONMODEL)?r_refdef.vieworg:e->origin);
 				envmapknown = true;
 			}
 			b->envmap = envmap;
@@ -4169,6 +4170,7 @@ void BE_GenModelBatches(batch_t **batches, const dlight_t *dl, unsigned int bemo
 		if (bemode == BEM_STANDARD)
 			r_vs_entskipped += skipto - skipfrom;
 	}
+	r_galias_depthpass = (bemode == BEM_DEPTHONLY || bemode == BEM_STENCIL);	//FTESurf Patch 1911
 	// draw sprites seperately, because of alpha blending
 	for (i=r_refdef.firstvisedict ; i<cl_numvisedicts ; i++)
 	{
@@ -4339,6 +4341,7 @@ void BE_GenModelBatches(batch_t **batches, const dlight_t *dl, unsigned int bemo
 		}
 	}
 
+	r_galias_depthpass = false;	//FTESurf Patch 1911
 	if (cl_numstris && !(r_refdef.flags & (RDF_DISABLEPARTICLES|RDF_WORLDONLY)))
 		BE_GenPolyBatches(batches);
 

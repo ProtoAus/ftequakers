@@ -22,6 +22,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #include "quakedef.h"
 #include "shader.h"
 int cvar_physepoch = 1;	//FTESurf Patch 1720: bumped when a pm_ or bih_ cvar changes (cl_pred.c's prediction memo)
+unsigned int cvar_freeepoch = 1;	//FTESurf Patch 1911: bumped whenever a cvar is freed (PF_Cvar_FindOrGet's name slots)
 
 cvar_group_t *cvar_groups;
 
@@ -628,6 +629,7 @@ void Cvar_GamedirChange(void)
 				if (var->name2)
 					AHash_RemoveDataInsensitive(&cvar_hash, var->name2, var);
 				Z_Free(var);
+				cvar_freeepoch++;	//FTESurf Patch 1911
 				continue;
 			}
 			link = &(*link)->next;
@@ -1311,6 +1313,7 @@ unlinked:
 	if (tbf->name2)
 		AHash_RemoveDataInsensitive(&cvar_hash, tbf->name2, tbf);
 	Z_Free(tbf);
+	cvar_freeepoch++;	//FTESurf Patch 1911
 }
 
 /*

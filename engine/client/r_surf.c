@@ -2233,13 +2233,87 @@ dynamic:
 
 
 
+/*FTESurf Patch 1911: a view's push and pop touch only the world batches listed since the last top-level pop.
+  Every batch outside the list has meshes == firstmesh == 0 (a top-level pop zeroes the listed ones and each nested pop
+  restores what its push saved), so the walks below change nothing there; on bhop_canals they were 4-5% of the main
+  thread, a cache miss a batch, two walks a view.  The list is kept only while the loader notes every batch it fills
+  (chainnoted) and nothing overflowed; otherwise the whole walk runs, as before.  r_chainlist 0 = always the whole walk.*/
+cvar_t r_chainlist = CVARD("r_chainlist", "1", "FTESurf Patch 1911: a view resets only the world batches it filled (listed as the hl2 plugin fills them) instead of walking every batch of the world twice. 0 = every batch, as before.");
+static int surf_chainfull;	//this top-level view walks every batch (decided at its push, kept to its pop)
+static qboolean Surf_ChainPrepare(model_t *m)
+{	//top-level push: size the list for this world, once; false = whole walks this view
+	if (!r_chainlist.ival || !m || m->type != mod_brush || !m->funcs.PrepareFrame)
+		return false;
+	if (!m->chainbatches)
+	{
+		batch_t *b;
+		unsigned int n = 0;
+		int i;
+		for (i = 0; i < SHADER_SORT_COUNT; i++)
+			for (b = m->batches[i]; b; b = b->next)
+				n++;
+		if (!n || m->numsurfaces <= 0)
+			return false;
+		m->chainbatches = ZG_Malloc(&m->memgroup, sizeof(*m->chainbatches) * n);
+		m->chainmark = ZG_Malloc(&m->memgroup, sizeof(*m->chainmark) * m->numsurfaces);	//zeroed
+		m->maxchainbatches = n;
+		m->chainmarks = m->numsurfaces;
+		m->numchainbatches = 0;
+		m->chaingen = 1;
+		m->chainoverflow = false;
+	}
+	return m->chainnoted && !m->chainoverflow && !m->numchainbatches;
+}
+static void Surf_ChainReset(model_t *m)
+{	//after a top-level pop: the list starts again (a batch is listed while chainmark holds chaingen)
+	m->numchainbatches = 0;
+	m->chainoverflow = false;
+	if (!++m->chaingen)
+	{
+		memset(m->chainmark, 0, sizeof(*m->chainmark) * m->chainmarks);
+		m->chaingen = 1;
+	}
+}
+
 static void Surf_PushChains(batch_t **batches)
 {
 	batch_t *batch;
 	int i;
+	model_t *m = cl.worldmodel;	//FTESurf Patch 1911 (batches is always its list)
 
 	if (r_refdef.recurse == R_MAX_RECURSE)
 		Sys_Error("Recursed too deep\n");
+
+	if (!r_refdef.recurse)
+		surf_chainfull = !Surf_ChainPrepare(m);
+	if (!surf_chainfull && m->chainoverflow)
+		surf_chainfull = true;	//a nested view's push after an overflow: the rest of this view walks every batch
+	if (!surf_chainfull)
+	{
+		unsigned int j;
+		if (!r_refdef.recurse)
+			;	//firstmesh is 0 on every batch already, and the list is empty
+#if R_MAX_RECURSE > 2
+		else if (r_refdef.recurse > 1)
+		{
+			for (j = 0; j < m->numchainbatches; j++)
+			{
+				batch = m->chainbatches[j];
+				batch->recursefirst[r_refdef.recurse-2] = batch->firstmesh;
+				batch->firstmesh = batch->meshes;
+			}
+		}
+#endif
+		else
+		{
+			for (j = 0; j < m->numchainbatches; j++)
+			{
+				batch = m->chainbatches[j];
+				batch->firstmesh = batch->meshes;
+			}
+		}
+		return;
+	}
 
 	if (!r_refdef.recurse)
 	{
@@ -2282,6 +2356,41 @@ static void Surf_PopChains(batch_t **batches)
 {
 	batch_t *batch;
 	int i;
+	model_t *m = cl.worldmodel;	//FTESurf Patch 1911
+
+	if (!surf_chainfull && m->chainoverflow)
+		surf_chainfull = true;	//a batch this frame filled is not listed: every batch from here to the top-level pop
+	if (!surf_chainfull)
+	{
+		unsigned int j;
+		if (!r_refdef.recurse)
+		{
+			for (j = 0; j < m->numchainbatches; j++)
+				m->chainbatches[j]->meshes = 0;
+			Surf_ChainReset(m);
+		}
+#if R_MAX_RECURSE > 2
+		else if (r_refdef.recurse > 1)
+		{
+			for (j = 0; j < m->numchainbatches; j++)
+			{
+				batch = m->chainbatches[j];
+				batch->meshes = batch->firstmesh;
+				batch->firstmesh = batch->recursefirst[r_refdef.recurse-2];
+			}
+		}
+#endif
+		else
+		{
+			for (j = 0; j < m->numchainbatches; j++)
+			{
+				batch = m->chainbatches[j];
+				batch->meshes = batch->firstmesh;
+				batch->firstmesh = 0;
+			}
+		}
+		return;
+	}
 
 	if (!r_refdef.recurse)
 	{
@@ -2290,6 +2399,8 @@ static void Surf_PopChains(batch_t **batches)
 		{
 			batch->meshes = 0;
 		}
+		if (m && m->chainbatches)
+			Surf_ChainReset(m);	//FTESurf Patch 1911: every batch is zero again; the list starts afresh
 	}
 #if R_MAX_RECURSE > 2
 	else if (r_refdef.recurse > 1)
@@ -4377,6 +4488,11 @@ void Surf_Clear(model_t *mod)
 	BZ_Free(mod->shadowbatches);
 	mod->numshadowbatches = 0;
 	mod->shadowbatches = NULL;
+	//FTESurf Patch 1911: the batch list lives in memgroup, which goes with the model; sized again on its next push
+	mod->chainbatches = NULL;
+	mod->chainmark = NULL;
+	mod->numchainbatches = mod->maxchainbatches = mod->chainmarks = 0;
+	mod->chainnoted = mod->chainoverflow = false;
 #ifdef RTLIGHTS
 	Sh_PurgeShadowMeshes();
 #endif

@@ -17,6 +17,40 @@ test_rebrand.py (8) pass. Not run: the MSVC rc.exe path (no Windows host). Not s
 published MSVC WOS-Launcher of 8de1339 (-ReuseWindowsBootstrap), so players see the icon only once a release ships a
 rebuilt Windows launcher; PATCHNOTES gets its line then.
 
+## Patch 1911 - Every map: fewer walks over the world's batches, the entities' leaves and QC's cvar names (engine + plugin)
+
+**Problem.** Lex: "anything else that we could do to improve the avg framerate?". A bhop_canals profile after P1910:
+Surf_PushChains/PopChains (inlined into Surf_DrawWorld) were 4.5% of the main thread, every cycle a cache miss walking
+every world batch twice a view; VBSP_FindTouchedLeafs for every network and CSQC entity every frame ~3% (stack samples:
+CL_LinkPacketEntities), though nearly none move; QC cvar() lookups through the case-insensitive hash ~1.4%; the sun
+cascades' world chunk loop chased surface -> batch -> shadowbatch, two misses a face (~60% of Sh_GenShadowFace); depth
+passes searched every env_cubemap per prop for a reflection cube no depth program reads; the server looked portal
+fields up by name per portal per player move.
+
+**Change.**
+- r_surf.c / mod_vbsp.c: the plugin lists each world batch on its first mesh of a top-level view (VBSP_EMIT_SURF ->
+  Surf_ChainNote, deduplicated by a per-batch mark indexed by sortsequence); push and pop touch only listed batches.
+  Batches off the list have meshes == firstmesh == 0, so the whole walk changed nothing there. Falls back to the whole
+  walk for an older plugin (no chainnoted), an overflow, or r_chainlist 0.
+- cl_ents.c / pr_csqc.c: an entity's leaves are kept by entity number while its box and the world stay
+  (cl_entleafmemo 0 = walk every frame).
+- pr_bgcmd.c / cvar.c: PF_Cvar_FindOrGet keeps the cvar a string address found, checked by an exact compare with that
+  cvar's name and trusted only while no cvar has been freed since (cvar_freeepoch); pr_cvarslots 0 = hash every call.
+- gl_shadow.c: the cascade chunk list holds each face's mesh and shadowbatch in Morton order.
+- gl_alias.c: depth and stencil passes give props no envmap (no Mod_CubemapForOrigin).
+- sv_user.c: AddEntityToPmove's portal fields use evalc caches reset on every progs load.
+
+**Verified.** bhop_canals, Lex's cfg, interleaved same-run A/B on his canals replay (two 7 s stretches, the machine
+shared with other sessions): r_chainlist 4.67 -> 4.55 / 3.31 -> 3.17 ms; pr_cvarslots -1.1 / -0.5%; cl_entleafmemo
+-4.6 / -12.2% (noisy); the three together 5.21 -> 4.73 / 3.69 -> 3.63 ms. Paused screenshots at 5 route poses, r_dither 0:
+r_chainlist 0 vs 1 within the same-build noise floor; this build vs P1910's: the world identical, differences only in
+run-timed HUD bars and the frametime graph.
+
+**Not kept.** Instanced depth draws for prop runs (depthonly INSTANCED): +4.3% on one stretch, -1.6% on the other.
+Static props baked into P1885's kept cascade maps: exact only for props whose LOD level cannot change (the cascades pick
+it from the camera's depth along its view direction), so 0-7 props a map qualified; the upper bound (no entities in the
+kept cascades at all) was 0.32-0.37 ms.
+
 ## Patch 1910 - P1907's sprite probes stop thrashing the headnode cache (plugin + client QC)
 
 **Problem.** A profile of P1907 showed VBSP_HeadnodeVisible at 2.0-2.4% of the main thread (0.5-1.6% with the sprite cull

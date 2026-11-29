@@ -124,6 +124,7 @@ void PF_Common_RegisterCvars(void)
 	Cvar_Register (&pr_fixbrokenqccarrays, cvargroup_progs);
 	Cvar_Register (&utf8_enable, cvargroup_progs);
 	Cvar_Register (&pr_autocreatecvars, cvargroup_progs);
+	{ extern cvar_t pr_cvarslots; Cvar_Register (&pr_cvarslots, cvargroup_progs); }	//FTESurf Patch 1911
 #ifdef HAVE_CLIENT
 	Cvar_Register (&pr_precachepic_slow, cvargroup_progs);
 #endif
@@ -1893,12 +1894,38 @@ void QCBUILTIN PF_FindList (pubprogfuncs_t *prinst, struct globalvars_s *pr_glob
 ////////////////////////////////////////////////////
 //Cvars
 
+/*FTESurf Patch 1911: the game QC asks for the same few hundred cvars by name every frame, nearly all from string
+  constants whose address never changes.  A slot keyed by that address answers with one exact compare against the found
+  cvar's own name, instead of the case-insensitive hash (Hash_KeyInsensitive and the bucket's Q_strncasecmp: ~1.4% of a
+  bhop_canals frame).  A slot holds only a found cvar, and is trusted only while no cvar has been freed since it was
+  filled (cvar_freeepoch) and that cvar's name still equals the string exactly, so a reused buffer or a renamed lookup
+  falls through to the hash.  pr_cvarslots 0 = the hash every time.*/
+#define PFCV_SLOTS 1024
+static struct
+{
+	const char *str;
+	cvar_t *var;
+	unsigned int epoch;
+} pfcv_slot[PFCV_SLOTS];
+extern unsigned int cvar_freeepoch;
+cvar_t pr_cvarslots = CVARD("pr_cvarslots", "1", "FTESurf Patch 1911: QC cvar lookups by a string constant remember the cvar they found (checked by an exact name compare) instead of hashing the name every call. 0 = hash every call.");
 cvar_t *PF_Cvar_FindOrGet(const char *var_name)
 {
 	const char *def;
 	cvar_t *var;
+	unsigned int h = (unsigned int)(((size_t)var_name >> 3) ^ ((size_t)var_name >> 13)) & (PFCV_SLOTS-1);
+
+	if (pfcv_slot[h].str == var_name && pfcv_slot[h].epoch == cvar_freeepoch && pr_cvarslots.ival &&
+		!strcmp(pfcv_slot[h].var->name, var_name))
+		return pfcv_slot[h].var;
 
 	var = Cvar_FindVar(var_name);
+	if (var && pr_cvarslots.ival)
+	{
+		pfcv_slot[h].str = var_name;
+		pfcv_slot[h].var = var;
+		pfcv_slot[h].epoch = cvar_freeepoch;
+	}
 	if (!var && pr_autocreatecvars.ival)
 	{
 		//this little chunk is so cvars dp creates are created with meaningful values

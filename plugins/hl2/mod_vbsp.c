@@ -10465,9 +10465,14 @@ static qboolean VBSP_ShadowCasterInReach (const entity_t *e, float radius)
 // Guard the write: drop the surface instead of corrupting the heap. Warns a few times at
 // developer 1 so the path can be confirmed/quantified.
 static int vbsp_emit_dropped = 0;
+//FTESurf Patch 1911: the world being walked when the engine keeps its batch list (Surf_ChainNote), else NULL. A batch's
+//first mesh of a view (meshes == firstmesh) lists it, so the engine's push/pop reset only those.
+static model_t *vbsp_chainmod;
 #define VBSP_EMIT_SURF(s) do { \
-		if ((s)->sbatch && (s)->sbatch->meshes < (s)->sbatch->maxmeshes*R_MAX_RECURSE) \
-			(s)->sbatch->mesh[(s)->sbatch->meshes++] = (s)->mesh; \
+		if ((s)->sbatch && (s)->sbatch->meshes < (s)->sbatch->maxmeshes*R_MAX_RECURSE) { \
+			if (vbsp_chainmod && (s)->sbatch->meshes == (s)->sbatch->firstmesh) \
+				Surf_ChainNote(vbsp_chainmod, (s)->sbatch); \
+			(s)->sbatch->mesh[(s)->sbatch->meshes++] = (s)->mesh; } \
 		else if (vbsp_emit_dropped++ < 8) \
 			Con_DPrintf("[vbsp] surf-emit guard tripped: sbatch=%p meshes=%i cap=%i — surface dropped (heap overrun averted)\n", \
 				(void*)(s)->sbatch, (s)->sbatch?(int)(s)->sbatch->meshes:-1, (s)->sbatch?(int)((s)->sbatch->maxmeshes*R_MAX_RECURSE):0); \
@@ -11933,6 +11938,10 @@ static void VBSP_PrepareFrame(model_t *mod, refdef_t *r_refdef, int area, int cl
 	memo = VBSP_PVSMemo(mod, area, clusters, surfvis);
 	VectorCopy (r_refdef->vieworg, modelorg);
 	unvisedareas = !surfvis && !mod->vis && !hl2_novis->ival && !r_refdef->forcevis;
+	//FTESurf Patch 1911: every batch this view fills goes through VBSP_EMIT_SURF below, which lists it for the engine
+	vbsp_chainmod = mod->chainbatches ? mod : NULL;
+	if (vbsp_chainmod)
+		mod->chainnoted = true;
 	if (unvisedareas)
 	{	//Patch 1271: an unvised map is still culled by area in Source (R_CullNode: a node whose area > 0 draws
 		//only if R_IsAreaVisible; area 0 never), so surf_voyager's stations, alone in area 3, are hidden from
@@ -12007,6 +12016,7 @@ static void VBSP_PrepareFrame(model_t *mod, refdef_t *r_refdef, int area, int cl
 			}
 		}
 	}
+	vbsp_chainmod = NULL;	//FTESurf Patch 1911
 
 	*surfvis_out = frustumvis;
 	*entvis_out = entvis;
