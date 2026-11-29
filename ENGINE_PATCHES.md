@@ -1,5 +1,32 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 1912 - bhop_canals beside Momentum: no sun through wall seams, fog at the scene's exposure, neutral bloom (engine + plugin)
+
+**Problem.** Lex, 29 Nov, saves 46-50 beside Momentum: "sometimes on the seams of displacement and wall, we get the sun
+leaking though"; "My Fog seems less contrasty? or whiter?"; the sky "isn't blown out as much" (his r_bloom is 0, and
+r_bloom 1 drew a yellow blob round the sun).
+
+**Cause.** (1) r_shadows_bias (2 world units, from before the world cast, P1765) lifts a receiver within 2 units of a
+concave corner clear of the corner's own depth: a bright line along save 48's dark seam (gone at 0.5, thinner at 1; casting
+the displacements from both sides changed nothing). (2) The fog colour ignored the auto-exposure that the world, sky and
+unlit surfaces follow, so on an exposed-down view (0.67 at save 50) it hazed ~20% brighter than the scene: the far end's
+median 78 against Momentum's 70. (3) bloom_filter cut each channel at 0.7, keeping a warm grey sky's red and green and
+dropping its blue.
+
+**Change.** r_shadows_bias 0.5. GLBE_FogColour scales the fog colour by r_autoexposure_sky (the exposure's 1/2.2 power;
+1 off auto-exposed views) wherever it is uploaded (r_fog_exposure 0 = before). bloom_filter thresholds by luminance and
+keeps the hue (r_bloom_luma 0 = per channel). The plugin's hl2_lightprobe names each light's type and position.
+
+**Verified.** Rig at Lex's saves (setpos from their state, zero gravity, his cfg): save 48's seam line gone at bias 0.5;
+saves 46/47 unchanged, save 50 only thin bush branches (1028 px), surf_hallow at 3 replay poses within its noise. Fog at
+save 50: far median 78.2 -> 69.9 (Momentum 70.3), p5 50.7 -> 44.9 (37.5); walls/ground within 1.5 levels. Bloom 1 at
+save 49: no yellow; sky p95 253 (Momentum 253), wall median 53 (54).
+
+**Left.** With bloom on the auto-exposure reads the bloomed frame and darkens save 50 below Momentum (its readback
+should precede bloom). Saturation is 5-20% under Momentum's in every region. The start's jerry cans and barrels
+(prop_physics, lit by two light_spots above them through the light cube) stay flat where Momentum shows lit edges. The
+sun sprite shows as a disc where Momentum's sky is blown out round it.
+
 ## Patch 1877 - The one-frame angle rule convicts only where it aligned frames to moves (readers only, game ..32042d3a)
 
 **Problem.** 87 of the 92 stored receipt FAULTs (28 Nov) were false angle FAULTs from reccheck's clock join: 84 the

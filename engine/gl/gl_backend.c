@@ -1297,6 +1297,18 @@ void GLBE_RenderShadowBuffer(unsigned int numverts, int vbo, vecV_t *verts, unsi
 	shaderstate.sourcevbo = NULL;
 }
 
+/*FTESurf Patch 1912: the fog colour takes the auto-exposure, as Source's HDR fog does (its fog colour is scaled by the
+  tonemap scale like every lit pixel).  The sky and unlit surfaces already follow it (r_autoexposure_sky: the exposure's
+  1/2.2 power, a display-value factor like the fog colour); the fog did not, so on an exposed-down outdoor view
+  (bhop_canals 0.67) it drew ~20% brighter than the scene it hazes -- lifted darks and a white distance. 1 off any
+  auto-exposed view.  r_fog_exposure 0 = the unscaled colour, as before.*/
+cvar_t r_fog_exposure = CVARD("r_fog_exposure", "1", "FTESurf Patch 1912: the fog colour follows the auto-exposure (r_autoexposure), as Source scales its HDR fog by the tonemap scale. 0 = the map's fog colour unscaled.");
+static void GLBE_FogColour(vec3_t out)
+{
+	extern cvar_t r_autoexposure_sky;
+	float k = (r_fog_exposure.ival && r_autoexposure_sky.value > 0) ? r_autoexposure_sky.value : 1;
+	VectorScale(r_refdef.globalfog.colour, k, out);
+}
 static void GLBE_FogRadial(float *out);	//FTESurf Patch 1213
 void GL_CullFace(unsigned int sflags)
 {
@@ -4796,7 +4808,7 @@ static void BE_Program_Set_Attributes(const program_t *prog, struct programpermu
 			Vector4Copy(shaderstate.curentity->shaderRGBAf, u_entityinfo.colormod);
 			R_FetchPlayerColour(shaderstate.curentity->topcolour, u_entityinfo.uppercolour);
 			R_FetchPlayerColour(shaderstate.curentity->bottomcolour, u_entityinfo.lowercolour);
-			Vector3Copy(r_refdef.globalfog.colour, u_entityinfo.fogcolours);
+			GLBE_FogColour(u_entityinfo.fogcolours);	//FTESurf Patch 1912
 			u_entityinfo.fogalpha = r_refdef.globalfog.alpha;
 			u_entityinfo.fogdensity = r_refdef.globalfog.density;
 			u_entityinfo.fogdepthbias = r_refdef.globalfog.depthbias;
@@ -5214,6 +5226,7 @@ static void BE_Program_Set_Attributes(const program_t *prog, struct programpermu
 			{	//FTESurf Patch 1213: w_fog[0..1] as before, w_fog[2] the radial terms
 				float fog[12];
 				memcpy(fog, r_refdef.globalfog.colour, sizeof(float) * 8);
+				GLBE_FogColour(fog);	//FTESurf Patch 1912
 				GLBE_FogRadial(fog + 8);
 				qglUniform4fvARB(ph, 3, fog);
 			}
@@ -6420,7 +6433,7 @@ static qboolean BE_ProglessFogBegin(void)
 		return false;
 	}
 
-	VectorCopy(r_refdef.globalfog.colour, col);
+	GLBE_FogColour(col);	//FTESurf Patch 1912
 	col[3] = 1;
 	qglFogfv(GL_FOG_COLOR, col);
 

@@ -1160,6 +1160,7 @@ void GLRenderer_Init(void)
 	Cvar_Register (&gl_dither, GRAPHICALNICETIES);
 	Cvar_Register (&r_fog_cullentities, GRAPHICALNICETIES);
 	Cvar_Register (&r_fog_linear, GLRENDEREROPTIONS);
+	{ extern cvar_t r_fog_exposure; Cvar_Register (&r_fog_exposure, GLRENDEREROPTIONS); }	//FTESurf Patch 1912
 	Cvar_Register (&r_sourcewater, GLRENDEREROPTIONS);
 	Cvar_Register (&r_fog_exp2, GLRENDEREROPTIONS);
 	Cvar_Register (&r_fog_permutation, GLRENDEREROPTIONS);

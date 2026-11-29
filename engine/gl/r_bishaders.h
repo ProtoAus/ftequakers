@@ -1263,6 +1263,7 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 #ifdef GLQUAKE
 {QR_OPENGL, 110, "bloom_filter",
 "!!cvarv r_bloom_filter\n"
+"!!cvardf r_bloom_luma=1\n"
 "!!samps 1\n"
 //the bloom filter
 //filter out any texels which are not to bloom
@@ -1281,7 +1282,16 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "uniform vec3 cvar_r_bloom_filter;\n"
 "void main ()\n"
 "{\n"
+"#if r_bloom_luma\n"
+//FTESurf Patch 1912: by brightness, keeping the hue: a per-channel cut kept a warm grey sky's red and green and
+//dropped its blue, so bloom glowed yellow round a white sun (bhop_canals save 49)
+"vec3 c = texture2D(s_t0, tc).rgb;\n"
+"float t = dot(cvar_r_bloom_filter, vec3(1.0/3.0));\n"
+"float l = dot(c, vec3(0.2126, 0.7152, 0.0722));\n"
+"gl_FragColor.rgb = c * (max(l - t, 0.0) / ((1.0 - t) * max(l, 0.0001)));\n"
+"#else\n"
 "gl_FragColor.rgb = (texture2D(s_t0, tc).rgb - cvar_r_bloom_filter)/(1.0-cvar_r_bloom_filter);\n"
+"#endif\n"
 "}\n"
 "#endif\n"
 },

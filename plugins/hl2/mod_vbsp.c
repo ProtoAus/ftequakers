@@ -13966,10 +13966,10 @@ static void VBSP_AddWorldLightCube (model_t *mod, const vec3_t point, vec3_t cub
 		{
 			qboolean visible = VBSP_WorldLightVisible(mod, point, wl);
 			if (report)
-				Con_Printf("[lightprobe] light %u %s incident %.6f %.6f %.6f dir %.6f %.6f %.6f\n",
+				Con_Printf("[lightprobe] light %u %s incident %.6f %.6f %.6f dir %.6f %.6f %.6f (type %i at %.0f %.0f %.0f, cluster %i)\n",
 					(unsigned)i, visible ? "visible" : "blocked",
 					wl->intensity[0]*ratio, wl->intensity[1]*ratio, wl->intensity[2]*ratio,
-					dir[0], dir[1], dir[2]);
+					dir[0], dir[1], dir[2], wl->type, wl->origin[0], wl->origin[1], wl->origin[2], wl->cluster);
 			if (!visible)
 				continue;
 		}

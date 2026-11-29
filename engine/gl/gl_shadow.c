@@ -107,7 +107,11 @@ static cvar_t r_shadows_res					= CVARAFD("r_shadows_res", "2048", "r_shadows_fa
 //ortho branch).  Replaces pcf.h's old radius-SCALED 0.015 NDC bias (~15qu at distance 1024),
 //which cut shadows off well before their caster touched the ground.  Raise if shadow acne
 //appears on steep surfaces; lower for even tighter contact.
-cvar_t r_shadows_bias						= CVARD("r_shadows_bias", "2", "r_shadows 2 shadow depth bias in world units. Lower = shadows hug contact points tighter; higher = kills acne on steep surfaces.");
+/*FTESurf Patch 1912: 2 -> 0.5. The world casts its faces turned away from the sun (Patch 1765), so a sunlit world face
+  is never compared against itself and needs little bias, while 2 units lifted a receiver within 2 units of a concave
+  corner clear of the corner's own depth: Lex's bhop_canals save 48, a bright line of sun along the dark tunnel's seam
+  (gone at 0.5, thinner at 1). At 0.5 only a few thin bush branches change (self-shadowed like Momentum's).*/
+cvar_t r_shadows_bias						= CVARD("r_shadows_bias", "0.5", "r_shadows 2 shadow depth bias in world units. Lower = shadows hug contact points and corners tighter (2 let sun through concave seams); higher = kills acne on steep surfaces and thin models.");
 //nettest: contact-shadow gap fade (consumed in glsl sys/pcf.h FAKESHADOWS path).  The single
 //global ortho shadow map has no world occluder, so a caster on an upper floor leaks its shadow
 //onto the floor below.  This keeps a receiver shadowed only where its occluder is within this
