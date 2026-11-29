@@ -1234,14 +1234,14 @@ static inline void Surf_ChainNote(model_t *m, struct batch_s *b)
 {
 	unsigned int k = b->user.bmodel.sortsequence - 1;
 	if (k >= m->chainmarks)
-		m->chainoverflow = true;	//not a world batch Mod_Batches made: whole walks this frame
+		m->chainoverflow = qtrue;	//not a world batch Mod_Batches made: whole walks this frame (qtrue: C++ plugins include this)
 	else if (m->chainmark[k] != m->chaingen)
 	{
 		m->chainmark[k] = m->chaingen;
 		if (m->numchainbatches < m->maxchainbatches)
 			m->chainbatches[m->numchainbatches++] = b;
 		else
-			m->chainoverflow = true;
+			m->chainoverflow = qtrue;
 	}
 }
 
