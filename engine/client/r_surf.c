@@ -2238,7 +2238,9 @@ dynamic:
   restores what its push saved), so the walks below change nothing there; on bhop_canals they were 4-5% of the main
   thread, a cache miss a batch, two walks a view.  The list is kept only while the loader notes every batch it fills
   (chainnoted) and nothing overflowed; otherwise the whole walk runs, as before.  r_chainlist 0 = always the whole walk.*/
-cvar_t r_chainlist = CVARD("r_chainlist", "1", "FTESurf Patch 1911: a view resets only the world batches it filled (listed as the hl2 plugin fills them) instead of walking every batch of the world twice. 0 = every batch, as before.");
+//FTESurf Patch 1926: off by default -- 0.1.74/0.1.75 drew surf_cement's corridor half missing and surf_kitsune2's other stages
+//through walls after a map load (a batch filled outside the list kept its meshes; a full walk cleared it), and stage 1 at 50 fps.
+cvar_t r_chainlist = CVARD("r_chainlist", "0", "FTESurf Patch 1911: a view resets only the world batches it filled (listed as the hl2 plugin fills them) instead of walking every batch of the world twice. 0 = every batch, as before (default since Patch 1926: 1 left stale surfaces drawn and real ones missing after a map load).");
 static int surf_chainfull;	//this top-level view walks every batch (decided at its push, kept to its pop)
 static qboolean Surf_ChainPrepare(model_t *m)
 {	//top-level push: size the list for this world, once; false = whole walks this view

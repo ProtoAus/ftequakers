@@ -1,5 +1,20 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 1926 - r_chainlist off by default: Patch 1911's world batch list drew stale surfaces and hid real ones after a map load (engine client/r_surf.c)
+
+**Problem.** Lex, 29 Nov (0.1.75, lobby and local): surf_kitsune2 shows "the rainbow shit from other stages" (CUSTOM/RAINBOWSCROLL
+faces outside the current PVS) through walls; "The beginning of surf_cement, half of the current PVS is not rendering";
+"framerate at the begining of stage 1 is awful, spending 20ms on swap".
+
+**Cause.** Patch 1911 (shipped in 0.1.74 and 0.1.75) resets only the world batches a view listed (Surf_ChainNote). After a map
+load some batches hold meshes they were never listed for, so no pop clears them. Drawing walks every batch, so they draw again in
+later views (other stages through walls), and their counts leave real surfaces undrawn. Rig, surf_cement save 2 in noclip, fresh
+load: r_chainlist 1 drew the corridor's left wall, floor and far wall missing (sky through) at 50 fps; r_chainlist 0 drew it whole
+at 637 fps. Toggling 0 then 1 (one full walk) drew it whole again, so the stale state comes from the load. The batch filled
+outside the list is not yet found.
+
+**Change.** r_chainlist defaults to 0 (every batch walked, as before Patch 1911). The list code stays for the next fix.
+
 ## Patch 1925 - An installed Counter-Strike: Source mounts itself, as Momentum mounts it (engine common/fs.c)
 
 **Problem.** Lex, 29 Nov: "maps not rendering correct after recently updates, and textures not loading". surf_beginner: 5
