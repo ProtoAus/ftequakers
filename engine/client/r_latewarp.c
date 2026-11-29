@@ -39,6 +39,17 @@ static void LW_Shot_f(void)
 		Q_snprintfz(name, sizeof(name), "screenshots/latewarp2_%u.png", (unsigned int)(Sys_DoubleTime()*1000));
 	latewarp2_shot(name);
 }
+static cvar_t r_latewarp_pos = CVARFD("r_latewarp_pos", "0", CVAR_ARCHIVE|CVAR_NOTFROMSERVER,
+	"FTESurf Patch 1937, experimental: r_latewarp 2 also moves the picture with you between frames -- each frame is lifted into "
+	"3D by its depth and drawn again from where your velocity has carried the eye since the frame began. Edges the frame never "
+	"saw stretch. The viewmodel and HUD stay put.");
+static cvar_t r_latewarp_posmax = CVARFD("r_latewarp_posmax", "64", CVAR_ARCHIVE|CVAR_NOTFROMSERVER,
+	"FTESurf Patch 1937: the farthest r_latewarp_pos carries the eye past the frame it shows, in units (a hitch stops there).");
+static cvar_t r_latewarp_posgrid = CVARFD("r_latewarp_posgrid", "8", CVAR_ARCHIVE|CVAR_NOTFROMSERVER,
+	"FTESurf Patch 1937: r_latewarp_pos's mesh, one vertex every this many pixels (2-32; smaller follows edges closer and costs more).");
+static cvar_t r_latewarp_debugmove = CVARFD("r_latewarp_debugmove", "", CVAR_NOTFROMSERVER,
+	"FTESurf Patch 1937, for tests: \"x y z\" world units; r_latewarp_pos shows every frame from that far past where it was "
+	"drawn instead of extrapolating, so a shot can be compared with a frame drawn from there (setpos).");
 static cvar_t r_latewarp_debugturn = CVARFD("r_latewarp_debugturn", "", CVAR_NOTFROMSERVER,
 	"FTESurf Patch 1914, for tests: \"yaw pitch\" in degrees added to every frame that may warp, so a rig with no mouse can see the warp act. Empty: none.");
 
@@ -64,6 +75,7 @@ static struct
 	float proj[16];			//the captured view, as it was drawn
 	float view[16];
 	vec3_t angles;
+	vec3_t origin;			//Patch 1937: the eye it was drawn from
 	vrect_t vrect;
 	double tbegin;			//when this frame's capture began (after its input was drained)
 	double tpeek;			//when the composite read the mouse
@@ -168,6 +180,10 @@ int LateWarp2_SwapInterval(void)
 {
 	return r_latewarp_vsync.ival;
 }
+int LateWarp2_PosGrid(void)
+{
+	return bound(2, r_latewarp_posgrid.ival, 32);
+}
 /*What the presenter needs of this frame, taken on the main thread before the swap. The angles here are the SIMULATED ones
   the frame was drawn at; the presenter's display angles are never written back anywhere.*/
 void LateWarp_Snapshot(latewarp_snap_t *snap)
@@ -178,12 +194,20 @@ void LateWarp_Snapshot(latewarp_snap_t *snap)
 	snap->maxdeg = bound(0, r_latewarp_max.value, 30);
 	snap->spin = r_latewarp_debugspin.value;
 	snap->viewmodel = !!r_latewarp_viewmodel.ival;
+	snap->pos = !!r_latewarp_pos.ival;	//Patch 1937
+	snap->posmax = bound(0, r_latewarp_posmax.value, 1024);
+	snap->posgrid = bound(2, r_latewarp_posgrid.ival, 32);
+	VectorClear(snap->debugmove);
+	if (*r_latewarp_debugmove.string)
+		sscanf(r_latewarp_debugmove.string, "%f %f %f", &snap->debugmove[0], &snap->debugmove[1], &snap->debugmove[2]);
 	if (!snap->scene)
 		return;
 	memcpy(snap->proj, lw.proj, sizeof(snap->proj));
 	memcpy(snap->view, lw.view, sizeof(snap->view));
 	VectorCopy(lw.angles, snap->angles);
 	snap->vrect = lw.vrect;
+	VectorCopy(lw.origin, snap->origin);	//Patch 1937: where it was drawn from, and how fast the player was moving
+	VectorCopy(pv->simvel, snap->velocity);
 	snap->viewpitch = pv->viewangles[PITCH];
 	snap->minpitch = cl.minpitch;
 	snap->maxpitch = cl.maxpitch;
@@ -228,6 +252,7 @@ void LateWarp_ViewDrawn(void)
 	memcpy(lw.proj, r_refdef.m_projection_std, sizeof(lw.proj));
 	memcpy(lw.view, r_refdef.m_view, sizeof(lw.view));
 	VectorCopy(r_refdef.viewangles, lw.angles);
+	VectorCopy(r_refdef.vieworg, lw.origin);	//Patch 1937
 	lw.vrect = r_refdef.vrect;
 }
 
@@ -321,6 +346,27 @@ qboolean LateWarp_Homography(const float *proj, const float *view, const vec3_t 
 	if (!LW_Invert3(A1, A1i))
 		return false;
 	LW_Mul3(A0, A1i, H);
+	return true;
+}
+
+/*FTESurf Patch 1937: the full reprojection M = P V1 (P V0)^-1 for clip-space points of the drawn picture (x, y, depth*2-1, 1):
+  V0 the camera at (angles, origin), V1 turned by dpitch/dyaw and moved to neworigin. Both views come from the same
+  construction, so M is exactly the identity when nothing moved. Pure (the presenter thread calls it).*/
+qboolean LateWarp_Reprojection(const float *proj, const vec3_t angles, const vec3_t origin, float dpitch, float dyaw,
+	const vec3_t neworigin, float *M)
+{
+	vec3_t a1, f, r, u;
+	float v0[16], v1[16], m0[16], m0i[16], m1[16];
+	AngleVectors(angles, f, r, u);
+	Matrix4x4_CM_ModelViewMatrixFromAxis(v0, f, r, u, origin);
+	VectorSet(a1, angles[PITCH] + dpitch, angles[YAW] + dyaw, angles[ROLL]);
+	AngleVectors(a1, f, r, u);
+	Matrix4x4_CM_ModelViewMatrixFromAxis(v1, f, r, u, neworigin);
+	Matrix4_Multiply(proj, v0, m0);
+	Matrix4_Multiply(proj, v1, m1);
+	if (!Matrix4_Invert(m0, m0i))
+		return false;
+	Matrix4_Multiply(m1, m0i, M);
 	return true;
 }
 
@@ -568,6 +614,10 @@ void LateWarp_Init(void)
 	Cvar_Register(&r_latewarp_debugturn, LW_CVARGROUP);
 	Cvar_Register(&r_latewarp_debugspin, LW_CVARGROUP);	//Patch 1928
 	Cvar_Register(&r_latewarp_vsync, LW_CVARGROUP);
+	Cvar_Register(&r_latewarp_pos, LW_CVARGROUP);	//Patch 1937
+	Cvar_Register(&r_latewarp_posmax, LW_CVARGROUP);
+	Cvar_Register(&r_latewarp_posgrid, LW_CVARGROUP);
+	Cvar_Register(&r_latewarp_debugmove, LW_CVARGROUP);
 	Cmd_AddCommandD("r_latewarp_shot", LW_Shot_f, "FTESurf Patch 1928: save the next picture r_latewarp 2's presenter shows, warp included, to the named file (default screenshots/latewarp2_<ms>.png).");
 	Cmd_AddCommandD("r_latewarp_stats", LW_Stats_f, "FTESurf Patch 1914: what r_latewarp did since the last reset: frames warped, why it stood aside, how far it turned, how long from the mouse read to the swap. \"reset\" starts again.");
 	lwstats.since = Sys_DoubleTime();

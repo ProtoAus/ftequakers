@@ -80,11 +80,20 @@ typedef struct
 	float viewpitch, minpitch, maxpitch;	//CL_ClampPitch's clamp, about the pitch this frame simulated
 	float maxdeg;				//r_latewarp_max
 	qboolean viewmodel;			//r_latewarp_viewmodel: hold depth < 1/3 still
+	qboolean pos;				//Patch 1937 r_latewarp_pos: move with the player too
+	float posmax;				//r_latewarp_posmax, units
+	int posgrid;				//r_latewarp_posgrid, pixels a mesh cell
+	vec3_t origin;				//the eye it was drawn from
+	vec3_t velocity;			//the player's predicted velocity then
+	vec3_t debugmove;			//r_latewarp_debugmove: a fixed eye offset instead (tests)
 	float spin;					//r_latewarp_debugspin, degrees of yaw a second
 } latewarp_snap_t;
 latewarp_why_t LateWarp2_Gate(qboolean supported);	//main thread, each refresh
 void LateWarp_Snapshot(latewarp_snap_t *snap);		//main thread, before the swap
 int LateWarp2_SwapInterval(void);
+int LateWarp2_PosGrid(void);	//Patch 1937
+qboolean LateWarp_Reprojection(const float *proj, const vec3_t angles, const vec3_t origin, float dpitch, float dyaw,
+	const vec3_t neworigin, float *M);	//pure
 const char *LateWarp_WhyName(latewarp_why_t why);
 qboolean LateWarp_Homography(const float *proj, const float *view, const vec3_t angles, float dpitch, float dyaw, float *H);	//pure
 qboolean LateWarp_ViewCheck(const float *view, const vec3_t angles);	//pure

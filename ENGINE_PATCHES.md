@@ -1,5 +1,34 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 1937 - r_latewarp_pos: r_latewarp 2 also moves the picture with you between frames (engine; experimental, off by default)
+
+**Problem.** Lex, 29 Nov, on P1928: "it works well! just not in 3d motion" -- the presenter re-turns the newest frame at the
+display rate, but moving (surfing, strafing, falling) still steps at the game's frame rate. Lex chose to try it.
+
+**Change.** With r_latewarp_pos 1 the presenter (gl/gl_latewarp2.c) draws each frame as a grid mesh (r_latewarp_posgrid
+pixels a cell, default 8) lifted into 3D by the frame's depth copy and re-projected by M = P V1 (P V0)^-1
+(LateWarp_Reprojection, client/r_latewarp.c: both views from the same construction, so M is exactly the identity when
+nothing moved): V1 is turned as before and moved to the drawn eye plus the player's predicted velocity times the time since
+the frame read its input (capped at 0.25 s and r_latewarp_posmax units, default 64). Depth-tested where the mesh folds;
+infinite-depth sky only turns. Behind the mesh the picture is drawn turned only, so what moving reveals past the frame's
+edges is never black. The viewmodel's depth reads as distant (the scenery behind it was never drawn): its pixels take the
+scenery one step further along, and an overlay pass draws the held viewmodel and the HUD layer. r_latewarp_debugmove
+"x y z" (tests) replaces the extrapolation with a fixed eye offset. Without the extra programs it falls back to turning.
+Display-only, like P1928: the snapshot reads the simulated r_refdef.vieworg and pv->simvel and writes nothing back.
+
+**Verified.** Headless labwc, surf_mesa, sv_cheats 1:
+- Standing still, r_latewarp_pos 0 vs 1: the 3D view identical (every difference over 24 levels inside the net_graph box).
+- Fixed offsets compared with a frame drawn from the offset (setpos), noclip, pitch 20 over the floor grid toward the canyon
+  wall, mean absolute difference over the view (HUD rows excluded): 48 units right 4.77 levels (unwarped 15.64); 48 units
+  forward-down 2.56 (unwarped 14.56). The residue is the stretched edge where the floor meets the far wall, and the revealed
+  strip at the right edge (filled from the turned picture).
+- Noclip at 1040 u/s with cl_maxfps 8: 1215 presents moved, mean 54 units (max 64, the cap); presents 394/s, 2.66 a frame.
+- linux64 m-rel: no new warnings.
+
+**Limits.** Experimental. Linear extrapolation: a teleport, a collision or a jump's start is wrong for up to one frame.
+Depth edges stretch (rubber sheet) by up to the distance moved since the frame began, and revealed strips show the turned
+picture. Wayland GL with r_latewarp 2 only, so cheats-only until the during-runs patch.
+
 ## Patch 1936 - Every frame cap stays at the movement tick rate unless the server runs sv_cheats 1 (engine client/cl_main.c)
 
 **Problem.** Lex, 29 Nov: Patch 1472 raises a cl_maxfps under the tick rate to it (1 frame = 1 tick: 66.67 on surf); check
