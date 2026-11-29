@@ -1,5 +1,24 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 1925 - An installed Counter-Strike: Source mounts itself, as Momentum mounts it (engine common/fs.c)
+
+**Problem.** Lex, 29 Nov: "maps not rendering correct after recently updates, and textures not loading". surf_beginner: 5
+CS:S materials unresolved (cs_havana/woodm on 2865 faces) and its CS:S props missing; surf_cement: CS:S props missing. "Can
+you automount CSS mount like all the other mounts?? I thought it was supposed to get the CSS assets from Momentum mod?"
+
+**Cause.** CS:S content came only from fs_addons.txt's `steam:Counter-Strike Source/cstrike` line. Lex's dev install file had
+lost it (rewritten 25 Nov 06:29Z; the shipped default and every feed since 0.1.70 carry it). Momentum bundles no CS:S assets:
+its mount/ holds HL2/episodes content and stand-ins (grey prop hulls, no textures), and its gameinfo mounts the player's own
+cstrike_pak_dir.vpk. P889's stand-in stands aside when CS:S is installed, so such an install got neither.
+
+**Change.** FS_Addon_AutoCSS (fs_cssauto, default 1), first in FS_Addon_AutoSourceBase (boot without fs_addons.txt, every
+FS_RemountAddons, the lazy mount): when Sys_SteamHasFile finds Counter-Strike Source/cstrike/cstrike_pak_dir.vpk, mount
+`steam:Counter-Strike Source/cstrike` through FS_Addon_Mount. That is the listed-game path (dup-safe, its _downloads sibling,
+P875's loose-file sink), below the listed games and above Momentum's hl2_dir.vpk, as the default file orders them.
+
+**Verified.** Rig whose fs_addons.txt lacks the line (Lex's), surf_beginner: fs_cssauto 1 mounts cstrike_pak_dir.vpk, 0
+unresolved materials, 0 missing models; fs_cssauto 0 keeps the old picture (5 materials, 4 model loads failing).
+
 ## Patch 1924 - The Maps screen's Library switch picks the stop under the cursor, and choosing goldsrc no longer reflows the filters (client menu QC only, game f02a7412)
 
 **Problem.** Lex, 29 Nov: "the menu map selection library switch is really hard to click, clicking on momentum mod is

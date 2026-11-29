@@ -10981,12 +10981,25 @@ static const struct {const char *pak, *game, *probe;} fs_standin[] =
 	{"csgo_placeholder.vpk",	"Counter-Strike Global Offensive/csgo",	""},
 	{"portal2_placeholder.vpk",	"Portal 2/portal2",						"pak01_dir.vpk"},
 };
+//FTESurf Patch 1925 (Lex, 29 Nov): an installed CS:S mounts itself, as Momentum's gameinfo mounts its cstrike_pak_dir.vpk.
+//It came only from fs_addons.txt, so an install whose file lacks the line (an older one, or one fs_unload edited) drew every
+//CS:S material and prop missing (surf_beginner, surf_cement) while P889's stand-in stood aside, the game being installed.
+//Above Momentum's hl2_dir.vpk and below the listed games; a listed CS:S is already mounted (FS_Addon_Mount skips it).
+static cvar_t fs_cssauto = CVARFD("fs_cssauto", "1", CVAR_ARCHIVE, "ftesurf (P1925): 1 = mount Counter-Strike: Source's content whenever it is installed, as Momentum Mod does, whether or not fs_addons.txt lists it; 0 = only when listed. Takes effect at fs_restart.");
+static qboolean FS_Addon_Mount(const char *arg, unsigned int loadstuff);
+static void FS_Addon_AutoCSS(void)
+{
+	char gamepath[MAX_OSPATH], game[] = "Counter-Strike Source/cstrike", probe[] = "cstrike_pak_dir.vpk";
+	if (fs_cssauto.ival && Sys_SteamHasFile(gamepath, sizeof(gamepath), game, probe))
+		FS_Addon_Mount("steam:Counter-Strike Source/cstrike", ~0u);
+}
 //FTESurf Patch 1382: true when Momentum's hl2_dir.vpk is mounted (FS_RemountAddons' HL2 test).
 static qboolean FS_Addon_AutoSourceBase(void)
 {
 	char syspath[MAX_OSPATH], gamepath[MAX_OSPATH], game[MAX_OSPATH], probe[MAX_QPATH];
 	int i;
 	qboolean base;
+	FS_Addon_AutoCSS();	//FTESurf Patch 1925
 	if (!FS_Addon_ResolveEx(FS_MOMENTUM_BASE_SPEC, syspath, sizeof(syspath), true))
 		return false;
 	base = FS_Addon_MountSourceBase(syspath);
@@ -14033,6 +14046,7 @@ void COM_InitFilesystem (void)
 	Cvar_Register(&fs_hdmodels, "Filesystem");	//nettest: Half-Life HD model pack preference
 	Cvar_Register(&fs_sourceloose, "Filesystem");	//FTESurf Patch 875
 	Cvar_Register(&fs_standins, "Filesystem");		//FTESurf Patch 889
+	Cvar_Register(&fs_cssauto, "Filesystem");		//FTESurf Patch 1925
 	Cvar_Register(&fs_hidesyspaths, "Filesystem");
 	Cvar_Register(&fs_gamename, "Filesystem");
 #ifdef PACKAGEMANAGER
