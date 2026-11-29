@@ -1,5 +1,40 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 1879 - Evidence tags on every platform, an "upload lost" notice, a Linux tag (backend + QC, game a8a4f4b0..8675a07b)
+
+**Problem.** Lex, 29 Nov: "I would prefer if the runs stay up, but just are tagged no evidence, everyone should have
+their journals on if they are connected to a lobby. Linux users ... tagged with their inherent problem so it's obvious
+when viewing on the leaderboard"; then "leave their runs, with place a notice for the reason. as long as we have the
+history." P1699's mark skipped the journal on Linux, had no band for the 21-28 Nov Windows upload bug (P1854), and
+the boards showed Linux only as a colour. Measured (Pi, read-only): Linux lobby runs already upload journals (12 of 12
+receipts after 0.1.72), so no client capture change.
+
+**Change.** `surfd/surfd.py`: a WOS top-10 main/bonus row missing evidence is tagged by submission time, read from
+the stored runs/receipts rows on each request (nothing hidden, removed or reordered): before SURFD_NOEV_SINCE (21 Nov)
+nothing; up to SURFD_NOEV_BUGFIX_UNTIL (0.1.72, 28 Nov 05:48Z) `noevbug`; after it `noev`. The reason is receipt,
+finish, view or journal; finish is always `noev`, never a loss. The journal counts on every platform from
+SURFD_NOEV_JOURNAL_SINCE (0.1.55). SURFD_NOEV=1 is the one switch; all three dates default inside (an inverted band
+warns and keeps the defaults). `plat` marks Linux rows whatever the switch.
+Boards (site board.js, lobby csprogs cl_online/cl_scores, menu.dat m_board; words in sh_boardstyle.qc):
+- every Linux row: a "Linux" tag, "Linux can't prove key presses and mouse clicks came from a real keyboard and
+  mouse. Mouse aim is still checked. A limit of Linux, not a fault in this run.";
+- `noev`: "no evidence", with "No evidence: <the game's signed record of this run / the recording of where the
+  player looked / the recording of keyboard and mouse timing> never arrived." or "... the signed record we got is for
+  a different attempt, so it can't confirm this time.", each ending "The run stays on the board.";
+- `noevbug`: a softer "upload lost", "Some of this run's files were lost by a game bug from 21 to 28 Nov (now
+  fixed). Not the player's fault. The run stays on the board. Missing: <piece>.".
+The lobby board puts the evidence word in its WHY column so long names keep their width; the menu board fits the
+name around both tags. Older boards show "no evidence" for `noev` and nothing for `noevbug`.
+
+**Verified.** surfd/test_noev.py (50 checks: three bands at their boundaries, each reason on Windows and Linux,
+ranked/combined/site boards, the Linux tag with the switch off, rows unchanged beside a switch-off control, the
+settings, board.js/QC words): 0 failed, 22 failed against 149b5a35. QC 0 warnings. 1920x1080 rig (real surfd test app,
+listen game, headless sway): lobby and menu boards draw the tags and tooltips with 24-character names; control
+progs draw none. Two review rounds x two lenses (player-facing, logic).
+
+**Deploy.** The backend half rides the next surfd generation; the in-game half ships with 0.1.74 (lobby
+qwprogs/csprogs and menu.dat). Then the owner sets SURFD_NOEV=1.
+
 ## Patch 1918 - No sun through world seams (world shadow bias 0); the env_sun drawn behind the scene, not over it (engine gl/gl_shadow.c gl_vidcommon.c r_bishaders.h, shaders/glsl/defaultwall.glsl; plugin hl2/glsl/vmt/lightmapped.glsl transition.glsl; game cl_sun.qc)
 
 **Problem.** Lex, 29 Nov: "the sun still leaks though the wall onto the displacement, it doesn't at all on momentum mod"
