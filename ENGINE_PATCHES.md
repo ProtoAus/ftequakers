@@ -1,5 +1,29 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 1922 - The .view run clock follows the recording's resets (readers only, game 86702e5c..19f34500)
+
+**Problem.** reccheck faulted every step back in a .view's run clock (STAT_FS_TIMERTICKS), so five live receipts
+(bhop runs of 21 Sep - 14 Oct) read FAULT for "run clock goes backwards". Those sidecars span an earlier attempt:
+clients before mid-October kept one sidecar across a pass back through the start box, so the client clock and command
+numbers run on while the run clock drops to 0/1, and the .rec opens at that restart with no reset record. The same
+fault hits a current rewind go or buffered `tas back` the client did not trim (rig: `resume 1 341`, .view 475 -> 343).
+
+**Change.** tools/reccheck.py only; no format change. `view_run_clock` walks the frames from the end, under the
+recording's reset-history guard. A step back is explained by (a) the latest unused valid `resume`/`retry` at tick t,
+landing in [t, t + 7]: frames before it at tick >= t are dropped; or (b) a restart at tick <= 7 whose frames reach
+the recording's end within 16 ticks: all before is dropped, and where the .rec numbers its moves every dropped
+frame's command must precede its first move past tick 57 (a round trip of old-clock frames is honest). Dropped
+frames never reach the angle join, the journal anchor or the past-the-end check. Any other step faults, naming the
+first; a standalone .view explains none. `view_restarts` counts (b) hits.
+
+**Verified.** reccheck 1409 / rcptcheck 870; the new cases: 33, of which main fails 20; ten mutants (earliest restore, no
+`retry`, `>` for `>=`, no landing bound, no command gate, gate at tick 8 or 70, no history guard, vmax or join over
+all frames) each fail their arms. Pi shadow through sweep.read_receipt over all 3,095 live receipts, main vs this:
+exactly the five change, FAULT -> VALID with angles BLIND; no new FAULT. Two review rounds (correctness,
+adversarial). Limits: unnumbered recordings (the five) accept a restart anywhere it reaches the end; any declared
+restore still leaves the angle join unavailable (BACKLOG gap). Ships with the next surfd generation, whose receipt
+re-read is expected to clear the five FAULTs.
+
 ## Patch 1919 - Source models without a VRAD bake lit by Source's own VertexLitGeneric function (engine gl/gl_alias.c gl_backend.c gl_shadow.c gl_shader.c shader.h gl_model.h, client/render.h renderer.c, common/com_mesh.h plugin.c; plugin hl2/mod_vbsp.c, glsl/vmt/vertexlit.glsl)
 
 **Problem.** Lex, 29 Nov, after P1917: the canals cans and barrels still drew flatter than Momentum, "I want the proper
