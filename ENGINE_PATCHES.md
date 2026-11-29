@@ -50,22 +50,37 @@ as a step; at partial cover a lazy cheat that leaves the .view alone is BLIND; h
 levels, a drift, a step then a spike to a third offset, +-1 label jitter on ~10% of frames) still fault. Deploys with
 the next surfd generation; the owner approved re-reading stored receipts after it goes live (28 Nov).
 
-## Patch 1913 - WOS-Launcher.exe gets an icon: "DL" on red (game tools/src/brand + Quakers-Launcher; no engine change)
+## Patch 1913 - WOS-Launcher.exe: a "DL" icon, built by CI and ready for SignPath Foundation signing (game tools/src/release/site + Quakers-Launcher; no engine change)
 
-**Problem.** Lex (29 Nov): the download launcher has no icon. build.rs linked only a VERSIONINFO into WOS-Launcher, so
-Explorer, the taskbar and its console window showed Windows' generic exe icon.
+**Problem.** Lex (29 Nov): the download launcher has no icon, and Windows Defender complains about it. build.rs linked
+only a VERSIONINFO; the Windows launcher was built once on a Windows PC (8de1339) and every release since 0.1.49
+republished the same unsigned bytes (sha256 c8ce46f0...), because a Linux host cannot build it. Lex chose code signing
+through SignPath Foundation (free for open source; publisher shown as "SignPath Foundation").
 
-**Change.** Game: tools/brand_assets.py draws src/brand/wos-dl.svg (the WOS icon's 256 grid, rx 48 and Bebas Neue letter
-box, "DL" in ink #00131f on the site's red #ff5c5c) and exports wos-dl.ico (native 16-256 px frames); new `--only PREFIX`,
-because Chromium 158 does not reproduce the existing Edge 155 rasters. Launcher (Quakers-Launcher c788ace on main 0.1.8):
-assets/wos-dl.ico is "1 ICON" in the resource script; MSVC compiles it with rc.exe as before, a windows-gnu target now with
-mingw windres instead of skipping the resource.
+**Change.** Icon: tools/brand_assets.py draws src/brand/wos-dl.{svg,ico} (the WOS icon's grid and letter box, "DL" in ink
+#00131f on the site's red #ff5c5c; `--only` because Chromium 158 does not reproduce the Edge 155 rasters); Quakers-Launcher
+c788ace links assets/wos-dl.ico as "1 ICON" (rc.exe on MSVC, windres on windows-gnu). CI: Quakers-Launcher
+.github/workflows/windows.yml (main ff65baa) builds and tests the MSVC exe on windows-latest for every push/PR, checks the
+icon and version resource, uploads it unsigned with provenance; a manual run on main with "sign" runs a separate sign job
+(no repository code, token only in environment "signing", main only) that submits it to SignPath and has Windows check the
+signature (valid, timestamped, signer SignPath Foundation). Site: codesigning.html (SignPath's required policy:
+attribution, roles, privacy) linked from every footer, live since 29 Nov 03:46Z. Release: release.ps1 -WindowsBootstrapRun
+<run id> (Linux host): bootstrap.ps1 Get-CIBootstrapRun saves GitHub's run record and artifacts; Use-CIBootstrap checks,
+before any build, that the run is a successful manual windows run on main of -WindowsLauncherRoot's clean commit, each zip
+hashes to GitHub's digest, the signature verifies (openssl smime), is Authenticode (content type, SpcPeImageData) for this
+exe's Authenticode hash, was made by one CA/B code-signing certificate named SignPath Foundation that chains to a root
+pinned in src/release/codesign-roots.pem (none yet: the first signed release adds it), and that the signed exe is the
+run's unsigned build plus only that signature.
 
-**Verified.** x86_64-pc-windows-gnu release build on Linux (rustc 1.100.1), 0 warnings; pefile: one RT_GROUP_ICON whose 7
-frames are byte-identical to the .ico, VERSIONINFO intact; wine 11.22 --help exit 0. brand_assets.py --check and
-test_rebrand.py (8) pass. Not run: the MSVC rc.exe path (no Windows host). Not shipped: releases from Linux reuse the
-published MSVC WOS-Launcher of 8de1339 (-ReuseWindowsBootstrap), so players see the icon only once a release ships a
-rebuilt Windows launcher; PATCHNOTES gets its line then.
+**Verified.** Icon: mingw cross build, 7/7 icon frames byte-identical in the PE, wine runs it; CI MSVC build green
+(111 launcher tests on Windows, red icon pixel read back). Sign wiring: a manual sign run built, entered environment
+"signing" and stopped at "set SIGNPATH_ORGANIZATION_ID ... and SIGNPATH_API_TOKEN". Release: test_bootstrap_reuse.ps1 63
+passed; mutation sweep 36/40 guards killed (survivors: gh/openssl tool failures, and a repeated artifact count); a real
+Microsoft-signed PE32+ verified end to end against Microsoft's published root (chain, digest binding; one flipped byte
+refused). Two independent review rounds (supply-chain lens): round 1's seven findings fixed (signer read from the
+unsigned certificate bag, token in the build job, late failure, untested guards, gh host, ${{ }} in scripts, concurrency);
+round 2 found nothing material. Not run: a SignPath-signed run (needs Lex's application) or a release with it. Players
+still get the unsigned 8de1339 launcher until then; PATCHNOTES gets its line with that release.
 
 ## Patch 1911 - Every map: fewer walks over the world's batches, the entities' leaves and QC's cvar names (engine + plugin)
 
