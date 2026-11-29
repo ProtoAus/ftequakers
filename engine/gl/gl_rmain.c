@@ -2937,6 +2937,21 @@ static void GLR_AutoExposureRead(void)
 		Cvar_ForceSet(&r_autoexposure_current, va("%.3f %.3f (bright %.3f, average %.3f)", r_autoexposure_value, ae_target, bright, sum / n));
 	}
 }
+/*FTESurf Patch 1915: will this frame's GLR_AutoExposureFrame issue a read?  With bloom on, the view is then blitted
+  once before R_BloomBlend so the exposure measures the scene, as Source's histogram does, not the scene plus its bloom
+  (which drove the exposure down: bhop_canals save 50 below Momentum's with r_bloom 1).  r_autoexposure_prebloom 0 = read
+  the finished, bloomed view as before.*/
+cvar_t r_autoexposure_prebloom = CVARD("r_autoexposure_prebloom", "1", "FTESurf Patch 1915: with r_bloom on, the auto-exposure measures the view before its bloom is added (as Source's does). 0 = the finished view, bloom included.");
+static qboolean GLR_AutoExposureReadDue(qboolean rtview)
+{
+	if (!r_autoexposure_prebloom.ival || !r_autoexposure.ival || !cl.worldmodel || !(cl.worldmodel->engineflags & MDLF_SOURCEHDR) ||
+		cl.worldmodel != ae_world || ae_pending)
+		return false;
+	if (host_framecount == ae_framecount || (r_refdef.flags & RDF_NOWORLDMODEL) || rtview ||
+		r_refdef.vrect.width < vid.width/2 || r_refdef.vrect.height < vid.height/2)
+		return false;
+	return Sys_DoubleTime() - ae_lastread >= 0.1;
+}
 static void GLR_AutoExposureFrame(qboolean rtview)
 {
 	extern float r_autoexposure_value;
@@ -3623,7 +3638,17 @@ void GLR_RenderView (void)
 		}
 		sourcetex = R_RenderPostProcess (sourcetex, sourcedepth, RDF_ANTIALIAS, scenepp_antialias, "rt/$antialiased");
 		if (r_refdef.flags & RDF_BLOOM)
+		{
+			if (TEXVALID(sourcetex) && scenepp_rescaled && GLR_AutoExposureReadDue(rtview))
+			{	//FTESurf Patch 1915: the scene alone for the exposure's read; R_BloomBlend then draws over all of it
+				GLBE_FBO_Sources(sourcetex, sourcedepth);
+				R2D_Image(r_refdef.vrect.x, r_refdef.vrect.y, r_refdef.vrect.width, r_refdef.vrect.height, 0, 1, 1, 0, scenepp_rescaled);	//draws $sourcecolour
+				if (R2D_Flush)
+					R2D_Flush();
+				GLR_AutoExposureFrame(rtview);
+			}
 			R_BloomBlend(sourcetex, r_refdef.vrect.x, r_refdef.vrect.y, r_refdef.vrect.width, r_refdef.vrect.height);
+		}
 	}
 
 	if (R2D_Flush)

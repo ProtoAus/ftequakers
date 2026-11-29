@@ -1639,6 +1639,9 @@ void Renderer_Init(void)
 	Cvar_Register(&r_autoexposure_bright, GRAPHICALNICETIES);
 	Cvar_Register(&r_autoexposure_minavg, GRAPHICALNICETIES);
 	Cvar_Register(&r_autoexposure_hdrsat, GRAPHICALNICETIES);	//FTESurf Patch 1775
+#ifdef GLQUAKE
+	{ extern cvar_t r_autoexposure_prebloom; Cvar_Register(&r_autoexposure_prebloom, GRAPHICALNICETIES); }	//FTESurf Patch 1915
+#endif
 	Cvar_Register(&r_autoexposure_current, GRAPHICALNICETIES);
 	Cvar_Register(&r_autoexposure_sky, GRAPHICALNICETIES);
 	Cvar_Register(&r_dither, GRAPHICALNICETIES);	//FTESurf Patch 1785

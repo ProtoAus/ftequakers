@@ -1,5 +1,20 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 1915 - With bloom on, the auto-exposure measures the scene before its bloom (engine gl/gl_rmain.c, client/renderer.c)
+
+**Problem.** P1912 follow-up (Lex: "Either, both"): with r_bloom 1 the exposure readback (GLR_AutoExposureFrame, after
+the whole post-process chain) measured the scene plus its bloom, so turning bloom on dimmed the frame: bhop_canals 0.65 ->
+0.50 at save 49 and 0.67 -> 0.50 at save 50, walls and ground well under Momentum's. Source's histogram reads the scene.
+
+**Change.** When bloom is on and a read is due this frame (GLR_AutoExposureReadDue: the same guards, every 0.1 s), the
+post-processed scene is blitted once (fte_rescaler over $sourcecolour) and read before R_BloomBlend, whose bloom_final
+pass replaces every pixel of the view. r_autoexposure_prebloom 0 = read the bloomed view as before.
+
+**Verified.** Rig at Lex's saves, r_bloom 1: exposure 0.650 / 0.664 against 0.650 / 0.667 with bloom off (0.50 before).
+Save 50 walls/ground medians within a level of bloom off; highlights now clip as Momentum's (save 49 sky near the sun
+p95 255, Momentum 253; save 50 far p95 255, Momentum 239). A first build passed the texture as R2D_Image's shader and
+faulted on the first read; the shipped one draws through the rescaler shader.
+
 ## Patch 1914 - r_latewarp: the finished picture turned to the newest mouse angle just before the swap (engine; off by default)
 
 **Problem.** Lex asked whether NVIDIA's Reflex 2 Frame Warp (RHI's "FrameWarp", xPoiler's ReShade add-on XPAR) could
