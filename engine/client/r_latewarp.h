@@ -46,7 +46,8 @@ typedef enum
 	LW_PROJECTION,	//the view's matrices were not the plain perspective camera of its angles
 	LW_ANGLES,		//the angles drawn were not the player's own (spectating, a QC angle lock, 6DOF)
 	LW_INPUTFREE,	//the mouse does not turn the view right now (menus, cursor, TAS lock, +strafe)
-	LW_NOCHEATS,	//Patch 1928: r_latewarp 2 needs the server's cheats on (it acts as 1 then)
+	LW_NOCHEATS,	//Patch 1928: r_latewarp 2 needed the server's cheats on (unused since Patch 1938)
+	LW_UNDECLARED,	//Patch 1938: a recorded run whose csprogs did not declare the warp in its .view header
 	LW_NUMWHY
 } latewarp_why_t;
 
@@ -106,5 +107,14 @@ extern qboolean latewarp2_active;					//the presenter runs (the main thread draw
 latewarp_why_t IN_LateWarp_PendingLook(int pnum, float *dpitch, float *dyaw, int *events);
 qboolean IN_JournalRecording(void);
 qboolean IN_LateWarp_LookScale(int pnum, float *yawpercount, float *pitchpercount);	//Patch 1928, read-only
+void IN_MouseMoveAt(double when, unsigned int devid, float x, float y);	//Patch 1938: a report stamped when it arrived
+void IN_Journal_LateWarp(int mode, float maxdeg, int positional);		//Patch 1938: the 'lw' record
+unsigned int IN_JournalNegativeDt(void);								//Patch 1938: lines clamped to dt 0 (must stay 0)
+void IN_LateWarp_Restamped(unsigned int *count, double *maxsecs);		//Patch 1938: forwarded stamps raised to keep order
+//r_latewarp.c, Patch 1938: the mode in force, latched while a run records (see LateWarp_RunLatch)
+void LateWarp_JournalTuple(int *mode, float *maxdeg, int *positional);
+void LateWarp_RunLatch(void);
+qboolean LateWarp_TestsAllowed(void);	//r_latewarp_debugspin may act (server sv_cheats, not recording, no journal)
+float *CSQC_LateWarpAck(void);	//pr_csqc.c: the csprogs' latewarp_runack global, NULL if it has none
 
 #endif

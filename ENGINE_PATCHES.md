@@ -39,6 +39,68 @@ reaches restored attempts (BACKLOG). Rides the next surfd generation; no receipt
 
 **Verified.** Seven focused offline regressions and the importer, account and board suites passed. Both affected queries use `runs_live` on the production SQLite schema. The four reported boards imported 7,482 times and two real demos converted and were served in isolated testing. Deployment and client UI rollout are separate; existing mixed-mode demo files are preserved for explicit migration.
 
+## Patch 1938 - r_latewarp runs during recorded runs, declared in the run's files (engine client; game QC and readers)
+
+**Problem.** Lex, 29 Nov, asked whether r_latewarp 2 must stay cheats-only and chose "Also during runs". Both modes stood
+aside whenever a run recorded (TF_RECORDING or the input journal) because the .view states the angle each frame was drawn
+at; mode 2 also needed the server's cheats.
+
+**Design** (worldofsurf-62's evidence rules): the frame lines stay the SIMULATED angles; what the warp showed on top is
+declared once per run -- a `.view` header line, never a body line (today's reccheck faults an unknown body line and only
+notes an unknown header key) -- and in the journal ('lw', a kind hidcheck notes); the mode is latched at the run's start;
+forwarded mouse reports keep arrival stamps without ever running backwards; the test cvars never reach a journal.
+
+**Change.**
+- client/r_latewarp.c: the gates no longer refuse on TF_RECORDING or the journal; mode 2 drops cls.allow_cheats (demos and
+  other players' views still refused). LateWarp_RunLatch (top of every refresh, gl_rmain.c) latches r_latewarp,
+  r_latewarp_max and r_latewarp_pos on the recording edge into read-only cvars r_latewarp_runmode/runmax/runpos and clears
+  the csprogs' `latewarp_runack` global (pr_csqc.c CSQC_LateWarpAck; only QC writes a QC global, an older csprogs has
+  none). During a run the warp turns only once that run's csprogs acknowledged; capture and mode 2's presenter follow the
+  latched mode regardless, so nothing restarts at the edge and an undeclared frame shows exactly what was drawn.
+  An open journal gets 'lw <mode> <max> <positional>' (dt 0) at in_journal_begin (after `begin`) and at every change.
+- client/in_generic.c: the peek and IN_LateWarp_LookScale no longer refuse with the journal open. IN_MouseMoveAt stamps a
+  forwarded report with its arrival time, raised to the latest stamp already in the ring or the journal when it would run
+  behind it (the frame's 'v' line is stamped after the drain), counted (r_latewarp_stats "forwarded stamps raised") and,
+  at the journal's close, written into it as 'lwraise <dt 0> <n> <max_us> <clamped>' with this journal's count of lines
+  IN_Journal_Line clamped to dt 0 (must stay 0; the clamp would hide hidcheck's backwards-time fault) -- worldofsurf-62's
+  ask: both are in the file itself. 'lw' changes stop once the recording flag falls (until the next run's latch).
+- gl/gl_latewarp2.c + gl/gl_vidwayland.c: the presenter stamps and pushes each report under an input lock that
+  WL_PumpEvents holds across draining the forward queue FIRST and then dispatching its own queue (so within one drain the
+  forwarded mouse reports precede the main queue's keys: in-frame key/mouse order is not physical order);
+  r_latewarp_debugspin's counts are flagged and dropped at the drain unless the tests are allowed right then (server
+  sv_cheats, no run recording, no journal) -- booked as consumed, so the display stops too.
+- r_latewarp_debugspin/debugturn/debugmove act only with the server's sv_cheats 1 (P1936's CL_ServerSvCheats, now
+  exported) and never while a run records or the journal is open.
+- Game (same landing): cl_replay.qc declares `latewarp <mode> <max>` (+ `positional 1`) between `hid` and `begin` in the
+  files a run leaves (history capture, archive, staged upload, stage sidecars) -- the live buffer keeps its FS_VIEWHEAD
+  header, since save states and the retry sidecar are loaded back into it -- and sets latewarp_runack in Rec_ViewBegin;
+  cl_watch.qc reads own files with the lines; hidcheck/reccheck recognise them as notes (old/new verdict tests).
+
+**Verified.** Headless labwc listen server, surf_mesa, sv_cheats 0, rec_hid 1, a 3.1 s finishing run with a relative
+virtual pointer circling throughout (tools/vptr2, r:dx,dy), r_latewarp 2 + r_latewarp_pos 1:
+- New csprogs: mid-run "mode 2 (latched for this run, declared)", the presenter engaged once for the whole session; .view
+  header `latewarp 2 6` / `positional 1`; journal `lw 0 2 6 1`; lines clamped to dt 0: 0 (forwarded stamps raised 2, max
+  0.015 ms; over a whole session up to 20, max 3.4 ms).
+- Old csprogs (0.1.76): mid-run "mode 0 (this run is not declared: unwarped)", no header lines, journal `lw 0 0 0 0` during
+  the run and `lw 0 2 6 1` after it; clamped 0.
+- Both runs (PBs, .hid kept) through today's main readers and the new ones: hidcheck ok (yaw identity holds, so the journal's
+  counts per command equal the usercmds'), reccheck ok, rcptcheck signature VALID; the reports differ only in notes
+  (old: unknown 'lw' / unknown header keys; new: "r_latewarp 2 6 1 in force", "declared for this run, positional").
+- 'lwraise': a declared run's journal closes with `lwraise 0 6 240 0` and has no 'lw' after the run; the old-csprogs run's
+  has only `lw 0 0 0 0` and `lwraise 0 4 31 0`; the new hidcheck notes them, today's notes unknown kinds; all ok, VALID.
+- worldofsurf-62's adversarial review of the evidence writer: SHIP WITH CHANGE (digest of the staged .view consistent with
+  rec_sign and the uploads; journal = what is applied; identical verdicts; old csprogs airtight; no injection path on a
+  ranked lobby). Its two hardenings (the clamp count in lwraise; the drain re-checks the test rules) and its 'lw'-after-run
+  note are in; a save/retry prefix loaded cold may hold frames shown under an earlier latch (documented).
+- r_latewarp_debugspin 90: refused on a server with sv_cheats 0 (0 counts), runs with rcon sv_cheats 1, stops when the
+  journal opens; that journal, saved, holds 0 'm' and 0 'f' lines.
+- linux64 m-rel: no new warnings; game QC 0 warnings, qcframes clean; tools/test_hidcheck.py 1685 checks and
+  tools/test_reccheck.py 1413 checks, 0 failed.
+
+**Limits.** Display only, as before: nothing the warp computes reaches usercmds, the .view frame lines, receipts or the
+journal's counts. A run on a lobby serving an older csprogs is drawn unwarped (by design). Forwarded stamps can be raised
+by up to a frame -- the same timing every Wayland report had before mode 2.
+
 ## Patch 1937 - r_latewarp_pos: r_latewarp 2 also moves the picture with you between frames (engine; experimental, off by default)
 
 **Problem.** Lex, 29 Nov, on P1928: "it works well! just not in 3d motion" -- the presenter re-turns the newest frame at the

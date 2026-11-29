@@ -218,6 +218,14 @@ static float *CSQC_FindCmdContextGlobal(const char *name)
 	return value;
 }
 
+/*FTESurf Patch 1938: the csprogs' `float latewarp_runack;` -- set by its .view writer once the run's header declares the
+  latched r_latewarp, cleared by the engine at every run edge (r_latewarp.c LateWarp_RunLatch). Only QC writes a QC
+  global, and an older csprogs has none, so a recorded run is warped only when its own header said so.*/
+static float *csqc_latewarpack;
+float *CSQC_LateWarpAck(void)
+{
+	return csqcprogs ? csqc_latewarpack : NULL;
+}
 static void CSQC_FindGlobals(qboolean nofuncs)
 {
 	static eval_t junk;
@@ -380,6 +388,7 @@ static void CSQC_FindGlobals(qboolean nofuncs)
 	csqc_world.g.defaultgravitydir = csqcg.global_gravitydir;
 	csqc_world.g.drawfont = (float*)PR_FindGlobal(csqcprogs, "drawfont", 0, NULL);
 	csqc_world.g.drawfontscale = (float*)PR_FindGlobal(csqcprogs, "drawfontscale", 0, NULL);
+	csqc_latewarpack = (float*)PR_FindGlobal(csqcprogs, "latewarp_runack", 0, NULL);	//FTESurf Patch 1938
 
 	if (!csqc_world.g.physics_mode)
 	{
@@ -8768,6 +8777,7 @@ void CSQC_Shutdown(void)
 		World_Destroy(&csqc_world);
 		csqcprogs->Shutdown(csqcprogs);
 		csqc_world.progs = csqcprogs = NULL;
+		csqc_latewarpack = NULL;	//FTESurf Patch 1938
 		CL_PortalFieldsReset();	//FTESurf Patch 1905: its field cache points into the freed table
 	}
 	else

@@ -97,36 +97,145 @@ static struct
 static const char *lw_whynames[LW_NUMWHY] =
 {
 	"warped", "off", "unsupported", "not playing", "run recording", "journal open", "capture/vr/stereo/split/brighten",
-	"no qualifying view", "projection", "angles not the player's", "mouse not turning the view", "server cheats off (r_latewarp 2)"
+	"no qualifying view", "projection", "angles not the player's", "mouse not turning the view", "server cheats off (r_latewarp 2)",
+	"recorded run not declared by its csprogs"
 };
 
 /*WorldofSurf's STAT_FS_TIMERFLAGS (57) and its TF_RECORDING bit (2), from sh_defs.qc. The server sets it for every
   recorded run -- lobby, local, a Multi-Session resume, a retry or rewind -- and Rec_ViewFrame opens and closes the .view
-  on exactly this edge, in the same frame this reads it; the input journal follows a frame later (and IN_JournalRecording
-  covers that tail). The .view states the angle each frame was drawn at, so no warped frame may fall inside it.
-  The journal opens and closes by localcmd, so it changes in Cbuf_Execute a frame after the stat, before that frame's
-  IN_Commands drain and drawing: every frame whose drain the journal records was already refused here (by the stat, or
-  by IN_JournalRecording), so the late read -- which only a capturing frame makes -- never feeds a journalled drain.*/
+  on exactly this edge, in the same frame this reads it; the input journal follows a frame later.
+  Patch 1938 (Lex, 29 Nov: r_latewarp during runs; worldofsurf-62's evidence design): the warp no longer stands aside here.
+  The .view keeps the angle each frame was SIMULATED and drawn at; what the warp showed on top is declared once per run --
+  the mode is latched at this edge (LateWarp_RunLatch), CSQC writes it into the .view header and acknowledges it in its
+  latewarp_runack global, and the journal carries 'lw' records. A run whose csprogs never acknowledges stays unwarped.*/
 static qboolean LW_RunRecording(void)
 {
 	return ((int)cl.playerview[0].statsf[57] & 2) != 0;
+}
+
+/*FTESurf Patch 1938: the r_latewarp in force. While a run records it is the one latched at the run's start, and only once
+  that run's csprogs acknowledged writing it into the .view header (the latewarp_runack global, which only CSQC can set:
+  the engine clears it at every run edge, an old csprogs has none). A change mid-run takes effect at the next run.*/
+static cvar_t r_latewarp_runmode = CVARFD("r_latewarp_runmode", "0", CVAR_NOSET|CVAR_NOTFROMSERVER,
+	"FTESurf Patch 1938, read-only: the r_latewarp latched at the start of the run being recorded (the .view header's).");
+static cvar_t r_latewarp_runmax = CVARFD("r_latewarp_runmax", "0", CVAR_NOSET|CVAR_NOTFROMSERVER,
+	"FTESurf Patch 1938, read-only: the r_latewarp_max latched with it.");
+static cvar_t r_latewarp_runpos = CVARFD("r_latewarp_runpos", "0", CVAR_NOSET|CVAR_NOTFROMSERVER,
+	"FTESurf Patch 1938, read-only: 1 if r_latewarp_pos was latched on with r_latewarp 2.");
+static struct
+{
+	qboolean recording;		//the stat, as of the last latch
+	int mode, pos;			//latched at the run's start
+	float max;
+	qboolean jopen;			//the journal was open at the last check
+	qboolean jquiet;		//a run ended: no 'lw' change until the next one starts (worldofsurf-62)
+	int jmode, jpos;		//what the journal was last told
+	float jmax;
+} lwrun;
+static float *LW_AckPtr(void)
+{
+#ifdef CSQC_DAT
+	return CSQC_LateWarpAck();
+#else
+	return NULL;	//no CSQC, no .view: a recorded run is never declared
+#endif
+}
+static qboolean LW_Acked(void)
+{
+	float *ack = LW_AckPtr();
+	return ack && *ack;
+}
+//the mode asked for: the presenter stays engaged through a run's first, not yet declared, frame (no restart at the edge)
+static int LW_Wanted(void)
+{
+	return lwrun.recording ? lwrun.mode : bound(0, r_latewarp.ival, 2);
+}
+static int LW_Mode(void)
+{
+	if (lwrun.recording)
+		return LW_Acked() ? lwrun.mode : 0;
+	return bound(0, r_latewarp.ival, 2);
+}
+static float LW_Max(void)
+{
+	return lwrun.recording ? lwrun.max : bound(0, r_latewarp_max.value, 30);
+}
+static qboolean LW_Pos(void)
+{
+	return LW_Mode() == 2 && (lwrun.recording ? lwrun.pos : !!r_latewarp_pos.ival);
+}
+void LateWarp_JournalTuple(int *mode, float *maxdeg, int *positional)
+{
+	*mode = LW_Mode();
+	*maxdeg = *mode ? LW_Max() : 0;
+	*positional = LW_Pos();
+	lwrun.jquiet = false;	//a new journal hears the mode once, then each change within a run
+	lwrun.jmode = *mode;	//in_journal_begin writes it: the journal now knows this
+	lwrun.jmax = *maxdeg;
+	lwrun.jpos = *positional;
+	lwrun.jopen = true;
+}
+/*The top of every non-pump refresh (gl_rmain.c), before CSQC draws: on the recording edge the run's mode is latched and
+  published read-only for CSQC's .view header, and the acknowledgement cleared so this run's header must give it again.
+  An open journal hears of every change ('lw').*/
+void LateWarp_RunLatch(void)
+{
+	qboolean rec = LW_RunRecording();
+	if (!rec && lwrun.recording)
+		lwrun.jquiet = true;	//the run's window is over: what it showed was already declared
+	if (rec && !lwrun.recording)
+	{
+		float *ack = LW_AckPtr();
+		lwrun.jquiet = false;
+		lwrun.mode = bound(0, r_latewarp.ival, 2);
+		lwrun.max = bound(0, r_latewarp_max.value, 30);
+		lwrun.pos = lwrun.mode == 2 && r_latewarp_pos.ival;
+		Cvar_ForceSet(&r_latewarp_runmode, va("%i", lwrun.mode));
+		Cvar_ForceSet(&r_latewarp_runmax, va("%g", lwrun.max));
+		Cvar_ForceSet(&r_latewarp_runpos, va("%i", lwrun.pos));
+		if (ack)
+			*ack = 0;
+	}
+	lwrun.recording = rec;
+	if (IN_JournalRecording())
+	{
+		int mode = LW_Mode(), pos = LW_Pos();
+		float max = mode ? LW_Max() : 0;
+		if (!lwrun.jopen || (!lwrun.jquiet && (mode != lwrun.jmode || pos != lwrun.jpos || max != lwrun.jmax)))
+		{
+			IN_Journal_LateWarp(mode, max, pos);
+			lwrun.jmode = mode;
+			lwrun.jmax = max;
+			lwrun.jpos = pos;
+		}
+		lwrun.jopen = true;
+	}
+	else
+		lwrun.jopen = false;
+}
+/*The rig's test cvars (debugspin injects real mouse counts) act only on a server running sv_cheats 1 and never while a run
+  records or the input journal is open (worldofsurf-62): a stock client cannot write synthetic counts as device events.*/
+static qboolean LW_TestsAllowed(void)
+{
+	qboolean CL_ServerSvCheats(void);
+	return CL_ServerSvCheats() && !LW_RunRecording() && !IN_JournalRecording();
+}
+qboolean LateWarp_TestsAllowed(void)	//gl_latewarp2.c's drain asks again for every injected count (worldofsurf-62)
+{
+	return LW_TestsAllowed();
 }
 
 static latewarp_why_t LW_FrameGate(qboolean supported)
 {
 	extern cvar_t gl_screenangle;
 	qboolean R2D_BrightenScreenActive(void);
-	if (!r_latewarp.ival)
+	if (!LW_Wanted())	//Patch 1938: capture (and mode 2's presenter) follow what is asked; the turn waits for the declaration
 		return LW_OFF;
 	if (!supported)
 		return LW_UNSUPPORTED;
 	if (cls.state != ca_active || cls.demoplayback || !cl.worldmodel || cl.intermissionmode != IM_NONE ||
 		!r_worldentity.model || r_worldentity.model->loadstate != MLS_LOADED)
 		return LW_NOTPLAYING;
-	if (LW_RunRecording())
-		return LW_RECORDING;
-	if (IN_JournalRecording())
-		return LW_JOURNAL;
 	if (Media_Capturing() || vid.framebuffer || vrui.enabled || cl.splitclients > 1 || gl_screenangle.value ||
 		R2D_BrightenScreenActive())
 		return LW_CAPTURE;
@@ -167,13 +276,13 @@ const char *LateWarp_WhyName(latewarp_why_t why)
 latewarp_why_t LateWarp2_Gate(qboolean supported)
 {
 	latewarp_why_t why;
-	if (r_latewarp.ival != 2)
-		return LW_OFF;
+	if (LW_Wanted() != 2)
+		return LW_OFF;	//Patch 1938: engaged for what is asked; LateWarp_Snapshot withholds the warp until it is declared
 	why = LW_FrameGate(supported);
 	if (why != LW_WARPED)
 		return why;
-	if (!cls.allow_cheats || cls.demoplayback || cl.playerview[0].spectator)
-		return LW_NOCHEATS;
+	if (cls.demoplayback || cl.playerview[0].spectator)
+		return LW_NOTPLAYING;	//Patch 1938: no longer cheats-only; still never a demo or another player's view
 	return LW_WARPED;
 }
 int LateWarp2_SwapInterval(void)
@@ -191,14 +300,14 @@ void LateWarp_Snapshot(latewarp_snap_t *snap)
 	playerview_t *pv = &cl.playerview[0];
 	memset(snap, 0, sizeof(*snap));
 	snap->scene = lw.capturing && lw.scenedrawn;
-	snap->maxdeg = bound(0, r_latewarp_max.value, 30);
-	snap->spin = r_latewarp_debugspin.value;
+	snap->maxdeg = LW_Max();
+	snap->spin = LW_TestsAllowed() ? r_latewarp_debugspin.value : 0;
 	snap->viewmodel = !!r_latewarp_viewmodel.ival;
-	snap->pos = !!r_latewarp_pos.ival;	//Patch 1937
+	snap->pos = LW_Pos();	//Patch 1937 (latched during a run, Patch 1938)
 	snap->posmax = bound(0, r_latewarp_posmax.value, 1024);
 	snap->posgrid = bound(2, r_latewarp_posgrid.ival, 32);
 	VectorClear(snap->debugmove);
-	if (*r_latewarp_debugmove.string)
+	if (*r_latewarp_debugmove.string && LW_TestsAllowed())
 		sscanf(r_latewarp_debugmove.string, "%f %f %f", &snap->debugmove[0], &snap->debugmove[1], &snap->debugmove[2]);
 	if (!snap->scene)
 		return;
@@ -211,7 +320,7 @@ void LateWarp_Snapshot(latewarp_snap_t *snap)
 	snap->viewpitch = pv->viewangles[PITCH];
 	snap->minpitch = cl.minpitch;
 	snap->maxpitch = cl.maxpitch;
-	snap->warp = !LW_RunRecording() && !IN_JournalRecording() && LW_PlayersAngles(lw.angles) == LW_WARPED &&
+	snap->warp = LW_Mode() == 2 && LW_PlayersAngles(lw.angles) == LW_WARPED &&	//Patch 1938: declared, or nothing turns
 		LateWarp_ViewCheck(lw.view, lw.angles) && IN_LateWarp_LookScale(0, &snap->yawpercount, &snap->pitchpercount);
 }
 //(P1914 review) a frame that never reached its composite (an error out of it): forget it
@@ -384,11 +493,8 @@ static latewarp_why_t LW_ComputeWarp(float *H)
 	H[3] = 0; H[4] = 1; H[5] = 0;
 	H[6] = 0; H[7] = 0; H[8] = 1;
 
-	//the edge again: a stat or a journal that came on during this frame wins
-	if (LW_RunRecording())
-		return LW_RECORDING;
-	if (IN_JournalRecording())
-		return LW_JOURNAL;
+	if (!LW_Mode())
+		return LW_UNDECLARED;	//Patch 1938: a recorded run not yet declared composites the picture as drawn (identity)
 	why = LW_PlayersAngles(lw.angles);
 	if (why != LW_WARPED)
 		return why;
@@ -402,7 +508,7 @@ static latewarp_why_t LW_ComputeWarp(float *H)
 	why = IN_LateWarp_PendingLook(0, &dpitch, &dyaw, &events);
 	if (why != LW_WARPED)
 		return why;
-	if (*r_latewarp_debugturn.string)
+	if (*r_latewarp_debugturn.string && LW_TestsAllowed())
 	{
 		float t[2] = {0, 0};
 		sscanf(r_latewarp_debugturn.string, "%f %f", &t[0], &t[1]);
@@ -420,7 +526,7 @@ static latewarp_why_t LW_ComputeWarp(float *H)
 	mag = sqrt(dpitch*dpitch + dyaw*dyaw);
 	if (!mag)
 		return LW_WARPED;	//nothing pending: identity
-	maxdeg = bound(0, r_latewarp_max.value, 30);
+	maxdeg = LW_Max();
 	if (mag > maxdeg)
 	{
 		if (!maxdeg)
@@ -592,6 +698,14 @@ static void LW_Stats_f(void)
 		return;
 	}
 	Con_Printf("r_latewarp %s: %u frames in %.1f s\n", r_latewarp.ival ? "on" : "off", lwstats.frames, secs);
+	{	//Patch 1938
+		unsigned int restamped;
+		double restampmax;
+		IN_LateWarp_Restamped(&restamped, &restampmax);
+		Con_Printf("  in force: mode %i%s; journal lines clamped to dt 0: %u; forwarded stamps raised %u (max %.3f ms)\n", LW_Mode(),
+			lwrun.recording ? (LW_Acked() ? " (latched for this run, declared)" : " (this run is not declared: unwarped)") : "",
+			IN_JournalNegativeDt(), restamped, restampmax * 1000);
+	}
 	for (i = 0; i < LW_NUMWHY; i++)
 		if (lwstats.why[i])
 			Con_Printf("  %-34s %u\n", lw_whynames[i], lwstats.why[i]);
@@ -614,6 +728,9 @@ void LateWarp_Init(void)
 	Cvar_Register(&r_latewarp_debugturn, LW_CVARGROUP);
 	Cvar_Register(&r_latewarp_debugspin, LW_CVARGROUP);	//Patch 1928
 	Cvar_Register(&r_latewarp_vsync, LW_CVARGROUP);
+	Cvar_Register(&r_latewarp_runmode, LW_CVARGROUP);	//Patch 1938
+	Cvar_Register(&r_latewarp_runmax, LW_CVARGROUP);
+	Cvar_Register(&r_latewarp_runpos, LW_CVARGROUP);
 	Cvar_Register(&r_latewarp_pos, LW_CVARGROUP);	//Patch 1937
 	Cvar_Register(&r_latewarp_posmax, LW_CVARGROUP);
 	Cvar_Register(&r_latewarp_posgrid, LW_CVARGROUP);

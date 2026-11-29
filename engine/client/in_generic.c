@@ -668,8 +668,12 @@ static struct eventlist_s *in_newevent(void)
 	return &eventlist[events_avail & (EVENTQUEUELENGTH-1)];
 }
 
+static double in_ev_lasttime;	/*FTESurf Patch 1938: the latest stamp put in the ring (IN_MouseMoveAt keeps to it)*/
 static void in_finishevent(void)
 {
+	double t = eventlist[events_avail & (EVENTQUEUELENGTH-1)].time;
+	if (t > in_ev_lasttime)
+		in_ev_lasttime = t;
 	events_avail++;
 }
 
@@ -1191,6 +1195,18 @@ static void IN_Journal_Raw(const char *s)
   The cap is enforced HERE rather than in the raw append, because only this
   function knows `when` -- and a truncation marker whose own timestamp is
   guesswork would be the one line in the file that cannot be checked.*/
+static unsigned int in_jrn_negdt;	/*Patch 1938: lines whose stamp ran behind the last; must stay 0*/
+/*Patch 1938: r_latewarp 2's forwarded stamps raised to keep order (IN_MouseMoveAt), overall and this journal's*/
+static unsigned int in_restamped;
+static double in_restampmax;
+static unsigned int in_jrn_restampbase;	/*Patch 1938: in_restamped at in_journal_begin*/
+static double in_jrn_restampmax;		/*the largest raise during this journal*/
+static qboolean in_jrn_lw2seen;			/*r_latewarp 2 was in force at some point of this journal*/
+static unsigned int in_jrn_negdtbase;	/*in_jrn_negdt at in_journal_begin*/
+unsigned int IN_JournalNegativeDt(void)
+{
+	return in_jrn_negdt;
+}
 static void IN_Journal_Line(double when, const char *kind, const char *tail)
 {
 	char line[256];
@@ -1202,7 +1218,10 @@ static void IN_Journal_Line(double when, const char *kind, const char *tail)
 
 	dt = when - in_jrn_last;
 	if (dt < 0)
+	{
+		in_jrn_negdt++;	/*FTESurf Patch 1938: hidcheck faults time running backwards; the clamp only hides it*/
 		dt = 0;
+	}
 
 	/*THE TRUNCATION REMAINDER IS CARRIED, not discarded, and that is what makes
 	  the file's self-check exact instead of approximate.
@@ -1273,6 +1292,25 @@ void IN_Journal_Note(const char *text)
 	  what this preserves, at the cost of up to one frame of precision on a
 	  timestamp nobody reads.*/
 	IN_Journal_Line(in_jrn_last, "#", clean);
+	IN_Journal_GuardRelease(&guard);
+}
+
+/*FTESurf Patch 1938: 'lw <mode> <max> <positional>', dt 0 (as 'o'): the r_latewarp in force -- written at journal open and
+  whenever it changes while the journal is open (a run latches it at its start). Display only: the counts and the angles
+  in every other record are untouched by it. An older hidcheck notes an unknown kind.*/
+void IN_Journal_LateWarp(int mode, float maxdeg, int positional)
+{
+	char tail[64];
+	in_jrn_guard_t guard = {false, false};
+	if (!IN_Journal_Ready(&guard, Sys_IsMainThread()) || in_jrn_full)
+	{
+		IN_Journal_GuardRelease(&guard);
+		return;
+	}
+	Q_snprintfz(tail, sizeof(tail), "%i %g %i", mode, maxdeg, positional);
+	IN_Journal_Line(in_jrn_last, "lw", tail);
+	if (mode == 2)
+		in_jrn_lw2seen = true;
 	IN_Journal_GuardRelease(&guard);
 }
 
@@ -2503,6 +2541,7 @@ static void IN_Journal_DeviceLine(void *vctx, const char *type, const char *devi
 	IN_Journal_Raw(line);
 }
 
+void LateWarp_JournalTuple(int *mode, float *maxdeg, int *positional);	//FTESurf Patch 1938: r_latewarp.c
 static void IN_JournalBegin_f(void)
 {
 	/*Read by name rather than linked: both live in the platform backend
@@ -2695,6 +2734,16 @@ static void IN_JournalBegin_f(void)
 #endif
 	IN_Journal_Raw("anglecause 1\n");
 	IN_Journal_Raw("begin\n");
+	{	/*FTESurf Patch 1938: the first record says what r_latewarp shows during this journal*/
+		int lwmode, lwpos;
+		float lwmax;
+		LateWarp_JournalTuple(&lwmode, &lwmax, &lwpos);
+		IN_Journal_Line(in_jrn_last, "lw", va("%i %g %i", lwmode, lwmax, lwpos));
+		in_jrn_restampbase = in_restamped;
+		in_jrn_restampmax = 0;
+		in_jrn_negdtbase = in_jrn_negdt;
+		in_jrn_lw2seen = lwmode == 2;
+	}
 	CL_AllowIndependantSendCmd(allowed);
 }
 
@@ -2763,6 +2812,17 @@ static void IN_JournalEnd_f(void)
 	IN_Journal_Bypassed(now);	/*Patch 307*/
 	IN_Journal_Keys();		/*Patch 1424*/
 	IN_Journal_KeyTimes();	/*Patch 1594: at the same moment as the last 'y'*/
+	if (in_jrn_lw2seen || in_restamped != in_jrn_restampbase || in_jrn_negdt != in_jrn_negdtbase)
+	{	/*FTESurf Patch 1938 (worldofsurf-62): 'lwraise <dt 0> <n> <max_us> <clamped>' -- how many of r_latewarp 2's
+		  forwarded reports had their arrival stamp raised to keep the journal's time from running backwards, by how much
+		  at most, and how many lines of this journal IN_Journal_Line clamped to dt 0 anyway (the clamp would hide
+		  hidcheck's "time runs backwards"; it must be 0), so a reader sees both in the file itself. Written whenever any
+		  is nonzero or mode 2 was in force. An older hidcheck notes an unknown kind.*/
+		char lwtail[64];
+		Q_snprintfz(lwtail, sizeof(lwtail), "%u %i %u", in_restamped - in_jrn_restampbase, (int)(in_jrn_restampmax * 1000000),
+			in_jrn_negdt - in_jrn_negdtbase);
+		IN_Journal_Line(in_jrn_last, "lwraise", lwtail);
+	}
 
 	/*The trailer carries the WHOLE-RUN totals beside the per-frame deltas on purpose:
 	  two independent statements of the same quantity, so a hand-edited journal has to
@@ -3754,8 +3814,7 @@ latewarp_why_t IN_LateWarp_PendingLook(int pnum, float *dpitch, float *dyaw, int
 
 	*dpitch = *dyaw = 0;
 	*events = 0;
-	if (in_jrn_buf)
-		return LW_JOURNAL;
+	//FTESurf Patch 1938: no longer refuses with the journal open (Lex: r_latewarp during runs; the 'lw' record declares it)
 	if (pnum != 0 || cl.splitclients > 1 || runningindepphys || cl.disablemouse || vrui.enabled ||
 		Key_MouseShouldBeFree() || Key_Dest_Has(~kdm_game) || IN_TASMouseLocked(pnum))
 		return LW_INPUTFREE;
@@ -3862,7 +3921,7 @@ qboolean IN_LateWarp_LookScale(int pnum, float *yawpercount, float *pitchpercoun
 	const qboolean runningindepphys = false;
 #endif
 	*yawpercount = *pitchpercount = 0;
-	if (in_jrn_buf || pnum != 0 || cl.splitclients > 1 || runningindepphys || cl.disablemouse || vrui.enabled ||
+	if (pnum != 0 || cl.splitclients > 1 || runningindepphys || cl.disablemouse || vrui.enabled ||
 		Key_MouseShouldBeFree() || Key_Dest_Has(~kdm_game) || IN_TASMouseLocked(pnum))
 		return false;
 	strafe_x = (in_strafe.state[pnum] & 1) || (lookstrafe.value && (in_mlook.state[pnum] & 1));
@@ -4099,6 +4158,47 @@ void IN_MouseMove(unsigned int devid, int abs, float x, float y, float z, float 
 	ev->mouse.y = y;
 	ev->mouse.z = z;
 	ev->mouse.tsize = size;
+	in_finishevent();
+}
+
+/*FTESurf Patch 1938: a relative report that arrived earlier on another thread (r_latewarp 2's presenter), stamped with its
+  arrival time instead of now. The input lock (gl_latewarp2.c) keeps it behind nothing the main thread stamps while it
+  drains; but the journal also writes lines stamped as they are written (the frame's 'v'), after the drain, and a report
+  that arrived in between is drained a frame later. So a stamp is RAISED to the latest one already in the ring or the
+  journal, and counted (IN_LateWarp_Restamped) -- never left to run backwards, which hidcheck faults and the journal's
+  clamp would only hide. Before Patch 1938 every Wayland report was stamped at that main-thread dispatch anyway.*/
+void IN_LateWarp_Restamped(unsigned int *count, double *maxsecs)
+{
+	*count = in_restamped;
+	*maxsecs = in_restampmax;
+}
+void IN_MouseMoveAt(double when, unsigned int devid, float x, float y)
+{
+	struct eventlist_s *ev;
+	double floor = in_ev_lasttime;
+	if (!x && !y)
+		return;
+	if (in_jrn_buf && in_jrn_last > floor)
+		floor = in_jrn_last;
+	if (when < floor)
+	{
+		in_restamped++;
+		if (floor - when > in_restampmax)
+			in_restampmax = floor - when;
+		if (floor - when > in_jrn_restampmax)
+			in_jrn_restampmax = floor - when;
+		when = floor;
+	}
+	ev = in_newevent();
+	if (!ev)
+		return;
+	ev->time = when;
+	ev->devid = devid;
+	ev->type = IEV_MOUSEDELTA;
+	ev->mouse.x = x;
+	ev->mouse.y = y;
+	ev->mouse.z = 0;
+	ev->mouse.tsize = 0;
 	in_finishevent();
 }
 

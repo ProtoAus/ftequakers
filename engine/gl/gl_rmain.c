@@ -3052,6 +3052,7 @@ void GL_LateWarp2_FrameSnapshot(void);
 void GL_LateWarp2_Shutdown(void);
 void GL_LateWarp_FrameReset(void)
 {
+	LateWarp_RunLatch();	//FTESurf Patch 1938: a run's r_latewarp is latched at its edge, before CSQC writes its .view header
 	LateWarp_FrameAbort();
 	if (GL_LateWarp2_Refresh())
 		return;	//Patch 1928: r_latewarp 2 engaged: this refresh's set is the window (the real one is the presenter's)

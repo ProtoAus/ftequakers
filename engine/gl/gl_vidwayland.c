@@ -2263,6 +2263,8 @@ static const struct wl_registry_listener WL_registry_listener = {
 };
 
 void LW2_DrainForwarded(void);	//FTESurf Patch 1928: gl_latewarp2.c, main thread
+void LW2_InputLock(void);		//FTESurf Patch 1938
+void LW2_InputUnlock(void);
 //P1602: dispatch what arrives within timeoutms. wl_display_dispatch blocks until an event comes, which stalled
 //the whole host (network included) while a hidden surface got no frame callbacks.
 static qboolean WL_PumpEvents(int timeoutms)
@@ -2282,12 +2284,21 @@ static qboolean WL_PumpEvents(int timeoutms)
 	}
 	else
 		pwl_display_cancel_read(w.display);
-	if (pwl_display_dispatch_pending(w.display) < 0)
-		return false;
 #ifdef GLQUAKE
 	if (wl_lw2forward)
-		LW2_DrainForwarded();	//FTESurf Patch 1928: the presenter's reports, in order, into the ring as IN_MouseMove
+	{	/*FTESurf Patch 1928: the presenter's reports, in order, into the ring. Patch 1938: FIRST, stamped when they
+		  arrived, and under the input lock until this queue's own events are in too -- so the ring's stamps (the
+		  journal's) never run backwards. Only the dispatch is inside it.*/
+		qboolean ok;
+		LW2_InputLock();
+		LW2_DrainForwarded();
+		ok = pwl_display_dispatch_pending(w.display) >= 0;
+		LW2_InputUnlock();
+		return ok;
+	}
 #endif
+	if (pwl_display_dispatch_pending(w.display) < 0)
+		return false;
 	return true;
 }
 /*FTESurf Patch 1928: r_latewarp 2's presenter thread reads the relative pointer and paces its own presents. Both live on

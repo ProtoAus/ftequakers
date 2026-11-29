@@ -66,11 +66,14 @@ static struct
 
 	//shared
 	void *lock;				//middle, and each set's ownership changes with it
+	void *inlock;			//Patch 1938: a forwarded report's stamp and push, vs the main pump's drain-then-dispatch
 	int middle;				//set index | LW2_FRESH
 	volatile int quit, state;	//presenter: 0 starting, 1 running, -1 failed, 2 stopped
 	void *thread;
 	lw2set_t set[LW2_SETS];
 	float fq[LW2_FQ][2];
+	double fqt[LW2_FQ];		//Patch 1938: each report's arrival (Sys_DoubleTime), the journal's stamp for it
+	qboolean fqs[LW2_FQ];	//Patch 1938: r_latewarp_debugspin's counts (dropped, never journalled, once the journal is open)
 	unsigned int fqhead, fqtail;	//atomics
 	volatile int shotreq;	//main asks; the presenter reads its next picture back
 	unsigned char *shotbuf;	//atomic
@@ -91,21 +94,33 @@ static struct
 
 /*---- forwarding: presenter thread -> main thread ----*/
 static __thread qboolean lw2_onpresenter;	//one producer: reports the main thread dispatches (queued before the move) go straight in
-static void LW2_Push(float dx, float dy)
+static void LW2_Push(float dx, float dy, double when, qboolean synth)
 {
 	unsigned int head = __atomic_load_n(&lw2.fqhead, __ATOMIC_RELAXED);
 	unsigned int tail = __atomic_load_n(&lw2.fqtail, __ATOMIC_ACQUIRE);
-	dx += lw2.carry[0];
-	dy += lw2.carry[1];
+	if (!synth)
+	{	//device counts the full queue held back go out with the next device report
+		dx += lw2.carry[0];
+		dy += lw2.carry[1];
+	}
 	if (head - tail >= LW2_FQ)
-	{	//full: hold the counts for the next report; nothing is lost, only merged
-		lw2.carry[0] = dx;
+	{
+		if (synth)
+		{	//Patch 1938: a test's counts are never merged into a device report; these are simply not made
+			lw2.total[0] -= dx;
+			lw2.total[1] -= dy;
+			return;
+		}
+		lw2.carry[0] = dx;	//full: held for the next report; nothing is lost, only merged
 		lw2.carry[1] = dy;
 		return;
 	}
-	lw2.carry[0] = lw2.carry[1] = 0;
+	if (!synth)
+		lw2.carry[0] = lw2.carry[1] = 0;
 	lw2.fq[head % LW2_FQ][0] = dx;
 	lw2.fq[head % LW2_FQ][1] = dy;
+	lw2.fqt[head % LW2_FQ] = when;
+	lw2.fqs[head % LW2_FQ] = synth;
 	__atomic_store_n(&lw2.fqhead, head + 1, __ATOMIC_RELEASE);
 }
 void LW2_ForwardMouse(float dx, float dy)	//presenter thread: gl_vidwayland.c's relative pointer handler
@@ -115,9 +130,32 @@ void LW2_ForwardMouse(float dx, float dy)	//presenter thread: gl_vidwayland.c's 
 		IN_MouseMove(0, false, dx, dy, 0, 0);
 		return;
 	}
+	/*Patch 1938: stamped and pushed under the input lock, which the main thread holds across draining this queue and then
+	  dispatching its own events: a report stamped after those events comes after them in the ring, so the journal's
+	  stamps never run backwards (hidcheck faults that).*/
+	Sys_LockMutex(lw2.inlock);
 	lw2.total[0] += dx;
 	lw2.total[1] += dy;
-	LW2_Push(dx, dy);
+	LW2_Push(dx, dy, Sys_DoubleTime(), false);
+	Sys_UnlockMutex(lw2.inlock);
+}
+static void LW2_ForwardSynth(float dx, float dy)	//presenter thread: r_latewarp_debugspin
+{
+	Sys_LockMutex(lw2.inlock);
+	lw2.total[0] += dx;
+	lw2.total[1] += dy;
+	LW2_Push(dx, dy, Sys_DoubleTime(), true);
+	Sys_UnlockMutex(lw2.inlock);
+}
+void LW2_InputLock(void)	//main thread: WL_PumpEvents, around drain-then-dispatch
+{
+	if (lw2.inlock)
+		Sys_LockMutex(lw2.inlock);
+}
+void LW2_InputUnlock(void)
+{
+	if (lw2.inlock)
+		Sys_UnlockMutex(lw2.inlock);
 }
 void LW2_DrainForwarded(void)	//main thread: WL_PumpEvents, WL_PresenterInputEnd
 {
@@ -126,7 +164,9 @@ void LW2_DrainForwarded(void)	//main thread: WL_PumpEvents, WL_PresenterInputEnd
 	for (; tail != head; tail++)
 	{
 		float dx = lw2.fq[tail % LW2_FQ][0], dy = lw2.fq[tail % LW2_FQ][1];
-		IN_MouseMove(0, false, dx, dy, 0, 0);
+		if (!lw2.fqs[tail % LW2_FQ] || LateWarp_TestsAllowed())	//Patch 1938: a test's counts never reach a run or a journal
+			IN_MouseMoveAt(lw2.fqt[tail % LW2_FQ], 0, dx, dy);	//Patch 1938: the time it arrived, not now
+		//(dropped or not, counted as consumed: the presenter turns by what the game has not yet applied)
 		lw2.drained[0] += dx;
 		lw2.drained[1] += dy;
 	}
@@ -507,13 +547,17 @@ static int LW2_Thread(void *arg)
 
 		WL_PresenterPumpInput();
 		if (lw2.carry[0] || lw2.carry[1])
-			LW2_Push(0, 0);
+		{
+			Sys_LockMutex(lw2.inlock);
+			LW2_Push(0, 0, Sys_DoubleTime(), false);
+			Sys_UnlockMutex(lw2.inlock);
+		}
 		LW2_Take();
 		s = &lw2.set[lw2.front];
 
 		now = Sys_DoubleTime();
 		if (s->snap.spin && s->snap.warp && s->snap.yawpercount && lastspin > 0)
-			LW2_ForwardMouse(s->snap.spin * (now - lastspin) / s->snap.yawpercount, 0);	//r_latewarp_debugspin
+			LW2_ForwardSynth(s->snap.spin * (now - lastspin) / s->snap.yawpercount, 0);	//r_latewarp_debugspin
 		lastspin = now;
 		LW2_Draw(s, now);
 		if (lw2.vsync)
@@ -626,6 +670,8 @@ static void LW2_Engage(void)
 		return;
 	if (!lw2.lock)
 		lw2.lock = Sys_CreateMutex();
+	if (!lw2.inlock)
+		lw2.inlock = Sys_CreateMutex();
 	for (i = 0; i < LW2_SETS; i++)
 	{	//(the FBO states stay: reused across engages)
 		lw2set_t *s = &lw2.set[i];
@@ -656,7 +702,7 @@ static void LW2_Engage(void)
 	GLBE_FBO_SetWindow(NULL, false);
 	GLBE_FBO_Push(NULL);
 	qglFinish();
-	if (lw2.lock && EGL_PresenterBegin())
+	if (lw2.lock && lw2.inlock && EGL_PresenterBegin())
 	{
 		if (WL_PresenterInputBegin())
 		{
@@ -840,6 +886,8 @@ void GL_LateWarp2_FrameSnapshot(void) {}
 void GL_LateWarp2_Publish(void) {}
 void GL_LateWarp2_Shutdown(void) {}
 void LW2_ForwardMouse(float dx, float dy) { IN_MouseMove(0, false, dx, dy, 0, 0); }	//(never enabled without the trio)
+void LW2_InputLock(void) {}
+void LW2_InputUnlock(void) {}
 void LW2_DrainForwarded(void) {}
 void LW2_MarkFrameStart(void) {}
 #endif

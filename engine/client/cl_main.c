@@ -7559,7 +7559,7 @@ extern double Sys_FramePacePredictDelay(double fps);
 /*FTESurf Patch 1936: the server runs sv_cheats 1. cls.allow_cheats alone is not it: every single-player game sets that
   whatever sv_cheats says. So both: the client's server-derived allowance (never a client cvar; "strict" clears it) and
   the server's own cheats -- its *cheats star key, or a local server's cvar for protocols without serverinfo.*/
-static qboolean CL_ServerSvCheats(void)
+qboolean CL_ServerSvCheats(void)	//Patch 1938: r_latewarp.c's test cvars ask it too
 {
 	if (!cls.allow_cheats || cls.demoplayback)
 		return false;
