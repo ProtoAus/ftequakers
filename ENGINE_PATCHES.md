@@ -1,5 +1,22 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 1913 - WOS-Launcher.exe gets an icon: "DL" on red (game tools/src/brand + Quakers-Launcher; no engine change)
+
+**Problem.** Lex (29 Nov): the download launcher has no icon. build.rs linked only a VERSIONINFO into WOS-Launcher, so
+Explorer, the taskbar and its console window showed Windows' generic exe icon.
+
+**Change.** Game: tools/brand_assets.py draws src/brand/wos-dl.svg (the WOS icon's 256 grid, rx 48 and Bebas Neue letter
+box, "DL" in ink #00131f on the site's red #ff5c5c) and exports wos-dl.ico (native 16-256 px frames); new `--only PREFIX`,
+because Chromium 158 does not reproduce the existing Edge 155 rasters. Launcher (Quakers-Launcher c788ace on main 0.1.8):
+assets/wos-dl.ico is "1 ICON" in the resource script; MSVC compiles it with rc.exe as before, a windows-gnu target now with
+mingw windres instead of skipping the resource.
+
+**Verified.** x86_64-pc-windows-gnu release build on Linux (rustc 1.100.1), 0 warnings; pefile: one RT_GROUP_ICON whose 7
+frames are byte-identical to the .ico, VERSIONINFO intact; wine 11.22 --help exit 0. brand_assets.py --check and
+test_rebrand.py (8) pass. Not run: the MSVC rc.exe path (no Windows host). Not shipped: releases from Linux reuse the
+published MSVC WOS-Launcher of 8de1339 (-ReuseWindowsBootstrap), so players see the icon only once a release ships a
+rebuilt Windows launcher; PATCHNOTES gets its line then.
+
 ## Patch 1910 - P1907's sprite probes stop thrashing the headnode cache (plugin + client QC)
 
 **Problem.** A profile of P1907 showed VBSP_HeadnodeVisible at 2.0-2.4% of the main thread (0.5-1.6% with the sprite cull
