@@ -939,6 +939,7 @@ SET(FTE_CLIENT_FILES
 	engine/client/pr_csqc.c
 	engine/client/pr_menu.c
 	engine/client/r_2d.c
+	engine/client/r_latewarp.c
 	engine/client/r_d3.c
 	engine/client/r_part.c
 	engine/client/r_partset.c

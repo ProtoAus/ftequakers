@@ -3729,6 +3729,126 @@ void IN_MoveMouse(struct mouse_s *mouse, float *movements, int pnum, float frame
 	}
 }
 
+/*FTESurf Patch 1914: r_latewarp's look-ahead, READ-ONLY. The yaw/pitch change IN_MoveMouse above will make next frame
+  from the counts already received -- the ring's undrained IEV_MOUSEDELTA entries plus ptr[].delta -- if nothing more
+  arrives, along its plain-mouse path (in_xflip, m_filter, m_accel, sensitivity, r_xflip, m_yaw/m_pitch, +strafe/+mlook).
+  It writes no pointer, ring, filter, journal or count state: the frame that consumes this input does so exactly as it
+  always has, journal rows included. Anything unusual answers "the mouse does not turn the view", and an open journal
+  answers first. Not mirrored: a CSQC_MouseMove that eats the delta with the cursor hidden.*/
+#include "r_latewarp.h"
+qboolean IN_JournalRecording(void)
+{
+	return in_jrn_buf != NULL;
+}
+latewarp_why_t IN_LateWarp_PendingLook(int pnum, float *dpitch, float *dyaw, int *events)
+{
+	float pend[MAXPOINTERS][2];
+	int i, head, n = 0;
+	qboolean strafe_x, strafe_y;
+	double yaw = 0, pitch = 0;
+#ifdef MULTITHREAD
+	extern qboolean runningindepphys;
+#else
+	const qboolean runningindepphys = false;
+#endif
+
+	*dpitch = *dyaw = 0;
+	*events = 0;
+	if (in_jrn_buf)
+		return LW_JOURNAL;
+	if (pnum != 0 || cl.splitclients > 1 || runningindepphys || cl.disablemouse || vrui.enabled ||
+		Key_MouseShouldBeFree() || Key_Dest_Has(~kdm_game) || IN_TASMouseLocked(pnum))
+		return LW_INPUTFREE;
+	strafe_x = (in_strafe.state[pnum] & 1) || (lookstrafe.value && (in_mlook.state[pnum] & 1));
+	strafe_y = !((in_mlook.state[pnum] & 1) && !(in_strafe.state[pnum] & 1));
+	if (strafe_x && strafe_y)
+		return LW_INPUTFREE;
+
+	memset(pend, 0, sizeof(pend));
+	for (i = 0; i < MAXPOINTERS; i++)
+	{
+		if (ptr[i].type == M_TOUCH && (ptr[i].delta[0] || ptr[i].delta[1]))
+			return LW_INPUTFREE;
+		if (ptr[i].type == M_MOUSE)
+		{
+			pend[i][0] = ptr[i].delta[0];
+			pend[i][1] = ptr[i].delta[1];
+		}
+	}
+	head = events_avail;	//one read: a producer fills its slot before it bumps this
+	for (i = events_used; i != head; i++)
+	{
+		const struct eventlist_s *ev = &eventlist[i & (EVENTQUEUELENGTH-1)];
+		if (ev->type != IEV_MOUSEDELTA || ev->devid >= MAXPOINTERS || ev->synth)
+			continue;	//(the drain makes any device a mouse on its first relative report, as here)
+		pend[ev->devid][0] += ev->mouse.x;
+		pend[ev->devid][1] += ev->mouse.y;
+		n++;
+	}
+
+	for (i = 0; i < MAXPOINTERS; i++)
+	{
+		double mx = pend[i][0], my = pend[i][1], mouse_x, mouse_y;
+		if (ptr[i].type != M_MOUSE && !mx && !my)
+			continue;
+		if (in_xflip.value)
+			mx *= -1;
+		if (m_filter.value)
+		{	//a still mouse still adds old_delta's share next frame
+			double fraction = bound(0, m_filter.value, 2) * 0.5;
+			mouse_x = (mx*(1-fraction) + ptr[i].old_delta[0]*fraction);
+			mouse_y = (my*(1-fraction) + ptr[i].old_delta[1]*fraction);
+		}
+		else
+		{
+			mouse_x = mx;
+			mouse_y = my;
+		}
+		if (m_accel.value)
+		{
+			if (m_accel_style.ival && host_frametime)
+			{	//next frame's own time is not known yet: this one's stands in
+				float accelsens = sensitivity.value*in_sensitivityscale;
+				float mousespeed = (sqrt (mx * mx + my * my)) / (1000.0f * (float) host_frametime);
+				mousespeed -= m_accel_offset.value;
+				if (mousespeed > 0)
+				{
+					mousespeed *= m_accel.value;
+					if (m_accel_power.value > 1)
+						accelsens += exp((m_accel_power.value - 1) * log(mousespeed));
+					else
+						accelsens = 1;
+				}
+				if (m_accel_senscap.value > 0 && accelsens > m_accel_senscap.value)
+					accelsens = m_accel_senscap.value;
+				mouse_x *= accelsens;
+				mouse_y *= accelsens;
+			}
+			else
+			{
+				double dist = sqrt(mx*mx + my*my);
+				mouse_x *= (dist*m_accel.value + sensitivity.value*in_sensitivityscale);
+				mouse_y *= (dist*m_accel.value + sensitivity.value*in_sensitivityscale);
+			}
+		}
+		else
+		{
+			mouse_x *= sensitivity.value*in_sensitivityscale;
+			mouse_y *= sensitivity.value*in_sensitivityscale;
+		}
+		if (r_xflip.ival)
+			mouse_x *= -1;
+		if (!strafe_x)
+			yaw -= m_yaw.value * mouse_x;
+		if (!strafe_y)
+			pitch += m_pitch.value * mouse_y;
+	}
+	*dyaw = yaw;
+	*dpitch = pitch;
+	*events = n;
+	return LW_WARPED;
+}
+
 //rescales threshold-1 down 0-1
 static float joydeadzone(float mag, float deadzone)
 {

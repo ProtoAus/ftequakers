@@ -1,5 +1,53 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 1914 - r_latewarp: the finished picture turned to the newest mouse angle just before the swap (engine; off by default)
+
+**Problem.** Lex asked whether NVIDIA's Reflex 2 Frame Warp (RHI's "FrameWarp", xPoiler's ReShade add-on XPAR) could
+come to World of Surf on OpenGL. A frame is drawn from the mouse as it was when the frame began: under sys_framepacing 5
+that is its render time plus 0.5 ms before its present slot. On Wayland with vsync off the input it drains was dispatched
+at the previous swap (WL_SwapBuffers is the only reader), so what is on screen is older again. Neither XPAR (D3D/Vulkan,
+GPLv3, mostly heuristics for games it cannot see into) nor NVIDIA's Latewarp (proprietary, D3D12) can be used.
+
+**Change.**
+- client/r_latewarp.{c,h}, renderer-neutral: r_latewarp 0/1 (default 0, archived, not from servers), r_latewarp_max 6
+  (degrees per warp), r_latewarp_viewmodel 1, r_latewarp_debugturn (tests), r_latewarp_stats. A frame captures only when
+  it may warp. At the composite the window system is read once more (latewarp_pumpinput), IN_LateWarp_PendingLook gives
+  the yaw/pitch IN_MoveMouse will apply next frame, CL_ClampPitch's clamp applies, and H = (P V0)(P V1)^-1 on directions
+  turns the picture exactly (a pure rotation moves every depth alike). A 32x18 mesh carries the warped and the pixel's own
+  texcoords; the builtin "latewarp" program keeps the viewmodel (depth < 1/3) where it was drawn. The header documents the
+  four redirects a backend provides; shaders/vulkan/latewarp.glsl is already compiled into r_bishaders.h for a Vulkan port.
+- It stands aside, drawing exactly the old path with no capture: while STAT 57 (STAT_FS_TIMERFLAGS) has TF_RECORDING --
+  the edge the .view opens on, for every recorded path -- or the input journal is open (worldofsurf-62's conditions; no
+  frame of a recorded run is ever warped, so .view, journal and receipts are untouched); in menus, with the cursor free,
+  under the TAS lock or +strafe; in demos, intermission, spectating, a QC angle override or 6DOF; during video capture, VR,
+  stereo, splitscreen, gl_screenangle or a software brighten pass; for a view whose matrices are not the plain camera of
+  its angles, smaller than the screen, or with r_projection.
+- in_generic.c: IN_LateWarp_PendingLook, a read-only mirror of IN_MoveMouse's plain-mouse path over ptr[].delta and the
+  ring's undrained IEV_MOUSEDELTA entries (it writes no pointer, ring, filter, journal or count state), and IN_JournalRecording.
+- gl_backend.c: GLBE_FBO_SetWindow -- "the window" (GLBE_FBO_Push(NULL)) may be an FBO; Patch 871's coverage blend applies
+  inside it. gl_rmain.c: the HUD layer (rt/$latewarphud, with depth/stencil) stands in for the window from the frame's
+  first view; the main view goes through the FBO with a depth texture, and its post-process chain, auto-exposure and
+  motion blur write rt/$latewarpscene; GL_LateWarp_Composite draws both on the real window after the paced hold, just
+  before VID_SwapBuffers (gl_screen.c). r_2d.c: R2D_BrightenScreenActive.
+- Pumps: Wayland reuses WL_PumpEvents(0), as after the swap; Windows dispatches WM_INPUT only; X11/GLX has none yet.
+
+**Verified.** Headless labwc rigs on surf_mesa with a local fteqw-sv64 (root FTESurf-worktrees/latewarp-20261129-c9),
+rebased on P1912. r_latewarp_debugturn "6 0" and "0 6" against a real setpos turn of 6 degrees, auto-exposure off: mean
+absolute pixel difference 1.24 and 1.28 (unwarped: 11.55 and 18.78), the same 69 px shift, the HUD pixel-identical;
+identity against r_latewarp 0 differs only where notify text and the fps counter changed. Paced (cl_maxfps 250,
+sys_framepacing 5): every frame through the warp, the mouse read 27-46 us before the swap call, at least 2.06-2.16 ms
+newer than the frame's own read and 3.95-4.21 ms after the previous swap. Standing aside: journal open (in_journal_begin)
+600 of 600 frames; menu 463 of 463; a timed run without a journal (rec_hid 0) 1169-1172 frames "run recording", none
+warped once the timer ran. Cost uncapped at 1080p, interleaved off/on/off/on: average 1.62 / 1.91 / 1.70 / 1.84 ms.
+linux64 m-rel and hl2 plugin, win64 m-rel: no new warnings; GCC 16 TLS check 0 plain-address uses.
+
+**Limits.** The headless compositor has no relative pointer, so no rig moved a real mouse: whether the late read finds
+input is counted live by r_latewarp_stats ("late input found"). Windows is built, not run. X11 has no pump. Where a turn
+uncovers what was never drawn the screen edge stretches (no overscan yet). A CSQC_MouseMove that eats the mouse with the
+cursor hidden is not mirrored. A later non-render-target view in the same frame would overwrite the depth the viewmodel
+hold reads. Recorded runs never warp: ranked play gets it only with a journal row and reader support (worldofsurf-62's
+review, Lex's decision).
+
 ## Patch 1912 - bhop_canals beside Momentum: no sun through wall seams, fog at the scene's exposure, neutral bloom (engine + plugin)
 
 **Problem.** Lex, 29 Nov, saves 46-50 beside Momentum: "sometimes on the seams of displacement and wall, we get the sun

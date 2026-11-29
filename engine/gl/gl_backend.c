@@ -205,6 +205,8 @@ static struct {
 		texid_t tex_gbuf[GBUFFER_COUNT];
 		int fbo_current;	//the one currently being rendered to
 		int coverage;	//FTESurf Patch 871: the blend last sent split its alpha factors (r2d_coverage)
+		int fbo_window;	//FTESurf Patch 1914: the FBO standing in for the window (0: the window itself); GLBE_FBO_SetWindow
+		qboolean fbo_windowcoverage;	//and it takes Patch 871's coverage blends (r_latewarp's HUD layer)
 		texid_t tex_sourcecol; /*this is used by $sourcecolour tgen*/
 		texid_t tex_sourcedepth;
 		texid_t tex_reflectcube;/*used where $reflectcube was invalid or failed*/
@@ -4104,6 +4106,7 @@ qboolean GLBE_CoverageSupported(void)
 static void BE_SendPassBlendDepthMask(unsigned int sbits)
 {
 	unsigned int delta;
+	int coverage;
 
 	/*2d mode doesn't depth test or depth write*/
 	if (shaderstate.force2d)
@@ -4145,14 +4148,17 @@ static void BE_SendPassBlendDepthMask(unsigned int sbits)
 		sbits &= ~SBITS_MISC_DEPTHWRITE;
 	sbits |= r_refdef.colourmask;
 	//FTESurf Patch 871: a coverage target's alpha is written whatever the pass masks (fill_trans masks it)
-	if (r2d_coverage && shaderstate.force2d)
+	//Patch 1914: r_latewarp's HUD layer is one too, for 2D and for any 3D view drawn straight to the "window"
+	coverage = (r2d_coverage && shaderstate.force2d) ||
+		(shaderstate.fbo_windowcoverage && shaderstate.fbo_current == shaderstate.fbo_window);
+	if (coverage)
 		sbits &= ~SBITS_MASK_ALPHA;
 
 
 	delta = sbits^shaderstate.shaderbits;
-	if ((r2d_coverage && shaderstate.force2d) != shaderstate.coverage)
+	if (coverage != shaderstate.coverage)
 	{
-		shaderstate.coverage = r2d_coverage && shaderstate.force2d;
+		shaderstate.coverage = coverage;
 		delta |= SBITS_BLEND_BITS;
 	}
 
@@ -11714,7 +11720,7 @@ int GLBE_FBO_Push(fbostate_t *state)
 	if (state)
 		newfbo = state->fbo;
 	else
-		newfbo = 0;
+		newfbo = shaderstate.fbo_window;	//FTESurf Patch 1914: "the window" may be r_latewarp's HUD layer or scene target
 	if (shaderstate.fbo_current == newfbo)	//don't bother if its not changed (also avoids crashes when fbos are not supported)
 		return oldfbo;
 	qglBindFramebufferEXT(GL_FRAMEBUFFER_EXT, shaderstate.fbo_current=newfbo);
@@ -11725,9 +11731,26 @@ void GLBE_FBO_Pop(int oldfbo)
 	qglBindFramebufferEXT(GL_FRAMEBUFFER_EXT, oldfbo);
 	shaderstate.fbo_current = oldfbo;
 }
+/*FTESurf Patch 1914: point "the window" at an FBO (NULL: the real window again). Everything that returns to the
+  window -- GLBE_FBO_Push(NULL), and so GLBE_RenderToTextureUpdate2d and the post-process chain -- lands there; code
+  that pops to a saved FBO already returns to whatever was bound. If the old window was bound, the new one is bound now.
+  coverage: 2D blends into it write coverage alpha (Patch 871), so it composites premultiplied.*/
+void GLBE_FBO_SetWindow(fbostate_t *state, qboolean coverage)
+{
+	qboolean bound = shaderstate.fbo_current == shaderstate.fbo_window;
+	shaderstate.fbo_window = state ? state->fbo : 0;
+	shaderstate.fbo_windowcoverage = coverage && shaderstate.fbo_window;
+	if (bound)
+		GLBE_FBO_Push(NULL);
+}
 
 void GLBE_FBO_Destroy(fbostate_t *state)
 {
+	if (state->fbo && state->fbo == shaderstate.fbo_window)
+	{	//FTESurf Patch 1914: destroying the window's stand-in hands the window back
+		shaderstate.fbo_window = 0;
+		shaderstate.fbo_windowcoverage = false;
+	}
 	if (state->fbo == shaderstate.fbo_current)
 		GLBE_FBO_Push(NULL);
 

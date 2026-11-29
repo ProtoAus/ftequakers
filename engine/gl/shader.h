@@ -1004,6 +1004,7 @@ void GLBE_VBO_Destroy(vboarray_t *vearray, void *mem);
 void GLBE_FBO_Sources(texid_t sourcecolour, texid_t sourcedepth);
 int GLBE_FBO_Push(fbostate_t *state);
 void GLBE_FBO_Pop(int oldfbo);
+void GLBE_FBO_SetWindow(fbostate_t *state, qboolean coverage);	//FTESurf Patch 1914
 void GLBE_FBO_Destroy(fbostate_t *state);
 int GLBE_FBO_Update(fbostate_t *state, unsigned int enables, texid_t *destcol, int colourbuffers, texid_t destdepth, int width, int height, int layer);
 int GLBE_SceneMSAA_Samples(void);	//FTESurf Patch 1260

@@ -5,6 +5,7 @@
 #include "shader.h"
 #include "glquake.h"
 #include "vr.h"
+#include "r_latewarp.h"	//FTESurf Patch 1914
 #include <string.h>
 
 #ifdef __GLIBC__
@@ -1718,6 +1719,7 @@ void Renderer_Init(void)
 	Cvar_Register (&r_scenedepth_drawn, GRAPHICALNICETIES);
 	Cvar_Register (&r_colourcorrection, GRAPHICALNICETIES);	//FTESurf Patch 288
 	Cvar_Register (&r_postprocess, GRAPHICALNICETIES);	//FTESurf Patch 1459
+	LateWarp_Init();	//FTESurf Patch 1914: r_latewarp
 	Cvar_Register (&r_underwateroverlay, GRAPHICALNICETIES);	//FTESurf Patch 1013
 	Cvar_Register (&r_fxaa, GRAPHICALNICETIES);
 	Cvar_Register (&r_graphics, GRAPHICALNICETIES);

@@ -1571,6 +1571,14 @@ void R2D_PolyBlend (void)
 }
 
 //for lack of hardware gamma
+//FTESurf Patch 1914: does R2D_BrightenScreen draw a pass over the finished frame? r_latewarp stands aside then (its
+//HUD layer would receive a pass meant for the whole picture). The same tests, in the same order.
+qboolean R2D_BrightenScreenActive(void)
+{
+	if (fabs(v_contrast.value - 1.0) < 0.05 && fabs(v_contrastboost.value - 1.0) < 0.05 && fabs(v_brightness.value - 0) < 0.05 && fabs(v_gamma.value - 1) < 0.05)
+		return false;
+	return !(r2d_canhwgamma || V_UseSceneGamma());
+}
 void R2D_BrightenScreen (void)
 {
 	float f;

@@ -2419,6 +2419,10 @@ void GLVID_Crashed(void)
 
 void	GLVID_Shutdown (void)
 {
+	{
+		extern void (*latewarp_pumpinput)(void);
+		latewarp_pumpinput = NULL;	//FTESurf Patch 1914
+	}
 	if (qSetDeviceGammaRamp)
 	{
 		OblitterateOldGamma();
@@ -3629,9 +3633,22 @@ qboolean Win32VID_Init (rendererstate_t *info, unsigned char *palette, int mode)
 }
 
 #ifdef USE_WGL
+/*FTESurf Patch 1914: r_latewarp's read just before the swap: raw mouse reports only (WM_INPUT -> INS_RawInput_Read ->
+  in_generic.c's ring, drained by IN_Commands next frame). Nothing else is taken off the queue: Sys_SendKeyEvents keeps
+  every other message for the frame start. Without raw input (in_rawinput 0) the cursor is polled in INS_Move and the
+  warp sees nothing new. Untested on Windows as of the patch: built, not run.*/
+extern void (*latewarp_pumpinput)(void);
+static void GLVID_LateWarpPump(void)
+{
+	MSG msg;
+	while (PeekMessage(&msg, NULL, WM_INPUT, WM_INPUT, PM_REMOVE))
+		DispatchMessage(&msg);
+}
 qboolean GLVID_Init (rendererstate_t *info, unsigned char *palette)
 {
-	return Win32VID_Init(info, palette, MODE_WGL);
+	qboolean ok = Win32VID_Init(info, palette, MODE_WGL);
+	latewarp_pumpinput = ok ? GLVID_LateWarpPump : NULL;
+	return ok;
 }
 #endif	//USE_WGL
 

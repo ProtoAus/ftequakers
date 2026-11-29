@@ -873,7 +873,8 @@ D3DGL_OBJS =		\
 	gl_warp.o	\
 	ltface.o	\
 	r_surf.o	\
-	r_2d.o
+	r_2d.o	\
+	r_latewarp.o
 
 MP3_OBJS =			\
 	fixed.o		\

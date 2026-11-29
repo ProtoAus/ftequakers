@@ -30,6 +30,9 @@ extern qboolean gammaworks;
 #include <time.h>
 
 qboolean GLSCR_UpdateScreen (void);
+void GL_LateWarp_FrameBegin(void);	//FTESurf Patch 1914: gl_rmain.c
+void GL_LateWarp_Composite(void);
+void LateWarp_FrameEnd(void);	//client/r_latewarp.c
 
 
 extern qboolean	scr_drawdialog;
@@ -192,6 +195,7 @@ qboolean GLSCR_UpdateScreen (void)
 		}
 
 		RSpeedEnd(RSPEED_SCR_SETUP);
+		GL_LateWarp_FrameBegin();	//FTESurf Patch 1914: r_latewarp redirects "the window" to its HUD layer from here
 
 		if (topmenu && topmenu->isopaque)
 			nohud = true;
@@ -350,6 +354,9 @@ qboolean GLSCR_UpdateScreen (void)
 		Sys_FramePacePresent();	//sys_framepacing 4/5: hold the now-complete flip to the present grid (no-op in other modes)
 		RSpeedEnd(RSPEED_SCR_PACING);
 #endif
+		//FTESurf Patch 1914: after the paced hold, so the mouse is read as close to the flip as the frame allows
+		GL_LateWarp_Composite();
+		LateWarp_FrameEnd();
 		RSpeedRemark();
 		VID_SwapBuffers();
 		RSpeedEnd(RSPEED_PRESENT);

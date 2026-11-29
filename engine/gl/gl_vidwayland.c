@@ -2239,6 +2239,15 @@ static qboolean WL_PumpEvents(int timeoutms)
 		pwl_display_cancel_read(w.display);
 	return pwl_display_dispatch_pending(w.display) >= 0;
 }
+/*FTESurf Patch 1914: r_latewarp's read just before the swap -- the same dispatch WL_SwapBuffers makes just after it,
+  one swap earlier: motion lands in in_generic.c's ring for the warp to look at (IN_Commands still drains it next frame).
+  A lost connection is left for the swap's own pump to find and restart.*/
+extern void (*latewarp_pumpinput)(void);
+static void WL_LateWarpPump(void)
+{
+	if (w.display)
+		WL_PumpEvents(0);
+}
 qboolean WL_MayRefresh(void)
 {
 	if (w.wait_for_configure || w.waylandisblocking)
@@ -2443,6 +2452,7 @@ static qboolean WL_NameAndShame(void)
 
 static qboolean WL_Init (rendererstate_t *info, unsigned char *palette)
 {
+	latewarp_pumpinput = WL_LateWarpPump;	//FTESurf Patch 1914 (it checks w.display)
 #ifdef DYNAMIC_WAYLAND
 	if (!WL_InitLibrary())
 	{
@@ -2703,6 +2713,7 @@ static void WL_DestroyObject(void *obj, uint32_t destroyop)
 }
 static void WL_DeInit(void)
 {
+	latewarp_pumpinput = NULL;	//FTESurf Patch 1914
 	VID_SetFullscreenLive = NULL;	//P1611
 	w.cursorfocus = false;	//a pointer.enter the final roundtrip delivers must not set a cursor again
 #if defined(GLQUAKE) && defined(USE_EGL)
