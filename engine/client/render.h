@@ -98,6 +98,8 @@ typedef unsigned int skinid_t;	//skin 0 is 'unused'
 #define MODEL_LIGHT_PENDING_POINT 4
 
 struct dlight_s;
+#define SRCLIGHT_MAX	4						//FTESurf Patch 1919: VertexLitGeneric's local lights (common_vs_fxc.h)
+#define SRCLIGHT_VEC4S	(6 + 4*SRCLIGHT_MAX)	//entity_t.srclight
 typedef struct entity_s
 {
 	//FIXME: instancing somehow. separate visentity+visinstance. only viable with full glsl though.
@@ -193,6 +195,13 @@ typedef struct entity_s
 	vec3_t					light_cube[6];
 	//Read only while light_known == MODEL_LIGHT_PENDING_POINT; all plugins must rebuild.
 	vec3_t					light_samplepoint;
+	//FTESurf Patch 1919: Source's lighting state (model_t.LightPointSource), uploaded as vertexlit.glsl's e_srclight:
+	//[0..5] the ambient cube's faces (+x -x +y -y +z -z), [0][3] = 1 + the light count (0 = none: the light fold draws),
+	//[1][3] = 1 when the sun is left to the live cascades;
+	//light i at 6+4i: (rgb, type 0 point 1 spot 2 directional), (origin, spot exponent), (direction it shines, stopdot2),
+	//(constant, linear, quadratic attenuation, 1/(stopdot-stopdot2)).  Linear light, world axes; R_CalcModelLighting
+	//clears [0][3].  APPEND-ONLY as above.
+	vec4_t					srclight[SRCLIGHT_VEC4S];
 } entity_t;
 
 #define MAX_GEOMSETS 32u

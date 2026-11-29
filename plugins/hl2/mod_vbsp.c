@@ -1165,6 +1165,7 @@ static qboolean vbsp_tail1717;	//FTESurf Patch 1717: the exe answers plugmodelta
 static qboolean vbsp_tail1748;	//FTESurf Patch 1748: ...plugmodeltail1748_name: farfixbrushes/farfixknown, BIH_BRUSHPAIR
 static qboolean vbsp_tail1713;	//the exe answers plugmodeltail1713_name: its model_t has vphysalt (com_mesh.h)
 static qboolean vbsp_tail1812;	//FTESurf Patch 1812: ...plugmodeltail1812_name: it sweeps a model's vphysalt only from mover 17
+static qboolean vbsp_tail1919;	//FTESurf Patch 1919: ...plugmodeltail1919_name: model_t has LightPointSource, entity_t srclight
 static unsigned int vbsp_stat_vphysmodels, vbsp_stat_vphysrefused, vbsp_stat_vphyspieces;
 
 typedef struct
@@ -14008,6 +14009,7 @@ static void VBSP_CubeAlongDir (vec3_t cube[6], const vec3_t dir, vec3_t out)
 			VectorMA(out, w, cube[i*2 + ((dir[i] >= 0)?0:1)], out);
 	}
 }
+static qboolean VBSP_LightPointSourceEx(struct model_s *model, const vec3_t point, qboolean nosun, float *out, qboolean report);
 static void VBSP_LightProbe_f(void)
 {
 	model_t *mod = vbsp_propstat.mod;
@@ -14029,6 +14031,11 @@ static void VBSP_LightProbe_f(void)
 	VBSP_AddWorldLightCube(mod, point, cube, true, true);
 	for (i = 0; i < 6; i++)
 		Con_Printf("[lightprobe] face %i %.6f %.6f %.6f\n", i, cube[i][0], cube[i][1], cube[i][2]);
+	{	//FTESurf Patch 1919: and Source's lighting state there (r_srclight), with the sun
+		float st[4*SRCLIGHT_VEC4S];
+		if (!VBSP_LightPointSourceEx(mod, point, false, st, true))
+			Con_Printf("[srclight] no leaf cube here\n");
+	}
 }
 
 //The former scale + desaturate of the base simplifies to a neutral additive lift.
@@ -14406,6 +14413,200 @@ static void VBSP_LightPointValues(struct model_s *model, const vec3_t point, vec
 static void VBSP_LightPointFold(struct model_s *model, const vec3_t point, vec3_t res_diffuse, vec3_t res_ambient, vec3_t res_dir)
 {
 	VBSP_LightPointCubeEx(model, point, res_diffuse, res_ambient, res_dir, NULL, true);
+}
+
+/*FTESurf Patch 1919: one light as VertexLitGeneric's shader takes it (SDK 2013 common_vs_fxc.h), its parameters in
+  vertexlit.glsl's e_srclight layout: type 0 point, 1 spot, 2 directional; spot = (exponent, stopdot2, 1/(stopdot-stopdot2))
+  as LightDesc_t::RecalculateDerivedValues derives them.  An emit_surface light is the spot VRAD's own surface falloff
+  is (cosine from its face, 1/d^2): stopdot 1, stopdot2 0, exponent 1, quadratic 1.  Exponent 0 is 1, as VRAD
+  (lightmap.cpp: pow only when not 0 or 1) and LightDesc_t::ComputeLightAtPoints apply it.*/
+struct vsrclight_s
+{
+	vec3_t	colour, origin, dir;	//dir: the way it shines
+	int		type;
+	float	exponent, stopdot2, oospan, attn[3];
+	float	atten, w;				//at the sample point; w = atten * brightest channel, the rank
+	vec3_t	todir;					//unit, toward the light from the sample point
+};
+static void VBSP_SrcLightFromWorld(const struct vworldlight_s *wl, struct vsrclight_s *l)
+{
+	float span;
+	memset(l, 0, sizeof(*l));
+	VectorCopy(wl->intensity, l->colour);
+	VectorCopy(wl->origin, l->origin);
+	VectorCopy(wl->normal, l->dir);
+	if (wl->type == VWL_SURFACE)
+	{
+		l->type = 1;
+		l->exponent = 1;
+		l->stopdot2 = 0;
+		l->oospan = 1;
+		l->attn[2] = 1;
+		return;
+	}
+	l->attn[0] = wl->constant_attn;
+	l->attn[1] = wl->linear_attn;
+	l->attn[2] = wl->quadratic_attn;
+	if (wl->type != VWL_SPOTLIGHT)
+		return;
+	l->type = 1;
+	l->exponent = (wl->exponent == 0) ? 1 : wl->exponent;
+	l->stopdot2 = wl->stopdot2;
+	span = wl->stopdot - wl->stopdot2;
+	l->oospan = (span > 1e-10f) ? 1.0f/span : 1.0f;
+}
+//VertexAttenInternal (common_vs_fxc.h), the same arithmetic vertexlit.glsl's SrcAtten does; sets todir
+static float VBSP_SrcLightAtten(struct vsrclight_s *l, const vec3_t point)
+{
+	vec3_t d;
+	float d2, dist, den, att;
+	if (l->type == 2)
+	{
+		VectorNegate(l->dir, l->todir);
+		return 1;
+	}
+	VectorSubtract(l->origin, point, d);
+	d2 = DotProduct(d, d);
+	if (d2 < 1e-8f)
+		return 0;
+	dist = sqrt(d2);
+	VectorScale(d, 1.0f/dist, l->todir);
+	den = l->attn[0] + l->attn[1]*dist + l->attn[2]*d2;
+	att = 1.0f / ((den > 1e-6f) ? den : 1e-6f);	//the floor VBSP_WorldLightRatio keeps
+	if (l->type == 1)
+	{
+		float spot = (-DotProduct(l->dir, l->todir) - l->stopdot2) * l->oospan;
+		spot = pow((spot > 0.0001f) ? spot : 0.0001f, l->exponent);
+		att *= (spot < 1) ? spot : 1;
+	}
+	return att;
+}
+//keep the brightest SRCLIGHT_MAX in keep[] (by w, brightest first); a light that does not make it, or is pushed out,
+//goes into the cube as Source folds the lights past its local ones (Patch 302's VBSP_AddLightToCube)
+static void VBSP_SrcLightRank(struct vsrclight_s *keep, int *numkeep, struct vsrclight_s *l, vec3_t cube[6])
+{
+	struct vworldlight_s fold;
+	int i;
+	if (*numkeep == SRCLIGHT_MAX && l->w <= keep[SRCLIGHT_MAX-1].w)
+		;	//fold l
+	else
+	{
+		struct vsrclight_s out;
+		qboolean evict = (*numkeep == SRCLIGHT_MAX);
+		if (evict)
+			out = keep[SRCLIGHT_MAX-1];
+		else
+			(*numkeep)++;
+		for (i = *numkeep-1; i > 0 && keep[i-1].w < l->w; i--)
+			keep[i] = keep[i-1];
+		keep[i] = *l;
+		if (!evict)
+			return;
+		*l = out;
+	}
+	memset(&fold, 0, sizeof(fold));
+	VectorCopy(l->colour, fold.intensity);
+	VBSP_AddLightToCube(cube, &fold, l->todir, l->atten);
+}
+/*FTESurf Patch 1919: model_t.LightPointSource -- Source's lighting state for a model at a point, as VertexLitGeneric
+  lights it (SDK 2013 common_vs_fxc.h DoLighting, common_vertexlitgeneric_dx9.h PixelShaderDoLightingLinear): the leaf
+  ambient cube, plus the SRCLIGHT_MAX brightest lights reaching the point, which vertexlit.glsl evaluates per vertex (per
+  pixel through a bumpmap); the rest go into the cube.  The candidates are the fold's (VBSP_AddWorldLightCube: the
+  cluster's PVS, VBSP_WorldLightRatio's radius and cone, a clear trace; the sun by VBSP_SunVisible), every one traced.
+  Ranked by attenuation x brightest channel: Source's engine-side choice is not in the SDK, so the rank is ours.*/
+static qboolean VBSP_LightPointSourceEx(struct model_s *model, const vec3_t point, qboolean nosun, float *out, qboolean report)
+{
+	vbspinfo_t *prv = (vbspinfo_t*)model->meshinfo;
+	int leafnum = VBSP_PointLeafnum(model, point);
+	struct mleaflight_s *leaflight;
+	struct vsrclight_s keep[SRCLIGHT_MAX], l;
+	int numkeep = 0, i, j;
+	vec3_t cube[6], dir;
+
+	if (!prv || !prv->leaflight || leafnum < 0 || leafnum >= model->numleafs)
+		return false;
+	leaflight = prv->leaflight + leafnum;
+	if (!leaflight->count)
+		return false;
+	VBSP_LeafAmbientCube(model->leafs + leafnum, leaflight, point, cube);
+	if (report)
+	{
+		const float *mm = model->leafs[leafnum].minmaxs;
+		Con_Printf("[srclight] leaf %i cluster %i bounds %.0f %.0f %.0f .. %.0f %.0f %.0f ambient samples %i\n", leafnum,
+			model->leafs[leafnum].cluster, mm[0], mm[1], mm[2], mm[3], mm[4], mm[5], (int)leaflight->count);
+	}
+
+	if (prv->numworldlights && hl2_lt_worldlight && hl2_lt_worldlight->ival && !prv->wl_suppress)
+	{
+		int cluster = model->leafs[leafnum].cluster;
+		qbyte *visbits = NULL;
+		if (cluster >= 0 && cluster < model->numclusters)
+		{
+			if (prv->wl_pvscluster != cluster)
+			{
+				VBSP_ClusterPVS(model, cluster, &prv->wl_pvs, PVM_REPLACE);
+				prv->wl_pvscluster = cluster;
+			}
+			visbits = prv->wl_pvs.buffer;
+		}
+		for (i = 0; visbits && i < (int)prv->numworldlights; i++)
+		{
+			const struct vworldlight_s *wl = &prv->worldlights[i];
+			int c = wl->cluster;
+			if (c >= model->numclusters || !(visbits[c>>3] & (1<<(c&7))))
+				continue;
+			if (VBSP_WorldLightRatio(wl, point, dir) <= 0 || !VBSP_WorldLightVisible(model, point, wl))
+				continue;
+			VBSP_SrcLightFromWorld(wl, &l);
+			l.atten = VBSP_SrcLightAtten(&l, point);
+			l.w = l.atten * max(l.colour[0], max(l.colour[1], l.colour[2]));
+			if (report)
+				Con_Printf("[srclight] candidate light %i type %i at %.0f %.0f %.0f atten %g rank %g\n", i, l.type,
+					l.origin[0], l.origin[1], l.origin[2], l.atten, l.w);
+			if (l.w > 0)
+				VBSP_SrcLightRank(keep, &numkeep, &l, cube);
+		}
+	}
+	if (!nosun && prv->sun_have && hl2_lt_sun && hl2_lt_sun->ival && hl2_lt_worldlight && hl2_lt_worldlight->ival &&
+		!prv->wl_suppress && VBSP_SunVisible(model, point))
+	{
+		memset(&l, 0, sizeof(l));
+		l.type = 2;
+		VectorCopy(prv->sun_intensity, l.colour);
+		VectorCopy(prv->sun_normal, l.dir);
+		l.attn[0] = 1;
+		l.atten = VBSP_SrcLightAtten(&l, point);
+		l.w = max(l.colour[0], max(l.colour[1], l.colour[2]));
+		if (l.w > 0)
+			VBSP_SrcLightRank(keep, &numkeep, &l, cube);
+	}
+
+	memset(out, 0, sizeof(float)*4*SRCLIGHT_VEC4S);
+	for (i = 0; i < 6; i++)
+		for (j = 0; j < 3; j++)
+			out[i*4+j] = cube[i][j];
+	out[3] = 1 + numkeep;
+	out[7] = nosun;	//[1][3]: the live cascade sun adds on (vertexlit.glsl srcsun)
+	for (i = 0; i < numkeep; i++)
+	{
+		float *o = out + (6 + 4*i)*4;
+		VectorCopy(keep[i].colour, o);		o[3] = keep[i].type;
+		VectorCopy(keep[i].origin, o+4);	o[7] = keep[i].exponent;
+		VectorCopy(keep[i].dir, o+8);		o[11] = keep[i].stopdot2;
+		VectorCopy(keep[i].attn, o+12);		o[15] = keep[i].oospan;
+		if (report)
+			Con_Printf("[srclight] local %i type %i rgb %g %g %g at %.0f %.0f %.0f atten %g toward %.3f %.3f %.3f\n", i, keep[i].type,
+				keep[i].colour[0], keep[i].colour[1], keep[i].colour[2], keep[i].origin[0], keep[i].origin[1], keep[i].origin[2],
+				keep[i].atten, keep[i].todir[0], keep[i].todir[1], keep[i].todir[2]);
+	}
+	if (report)
+		for (i = 0; i < 6; i++)
+			Con_Printf("[srclight] cube %i %g %g %g\n", i, out[i*4], out[i*4+1], out[i*4+2]);
+	return true;
+}
+static qboolean VBSP_LightPointSource(struct model_s *model, const vec3_t point, qboolean nosun, float *out)
+{
+	return VBSP_LightPointSourceEx(model, point, nosun, out, false);
 }
 #else
 static void VBSP_LightPointValues	(struct model_s *model, const vec3_t point, vec3_t res_diffuse, vec3_t res_ambient, vec3_t res_dir)
@@ -15153,6 +15354,8 @@ static qboolean VBSP_LoadModel(model_t *mod, qbyte *mod_base, size_t filelen, ch
 	mod->funcs.LightPointValues		= VBSP_LightPointValues;
 	if (vbsp_tail1717)
 		mod->LightPointFold			= VBSP_LightPointFold;	//FTESurf Patch 1717
+	if (vbsp_tail1919)
+		mod->LightPointSource		= VBSP_LightPointSource;	//FTESurf Patch 1919
 //	mod->funcs.StainNode			= VBSP_StainNode;
 //	mod->funcs.MarkLights			= VBSP_MarkLights;
 	mod->funcs.GenerateShadowMesh	= VBSP_GenerateShadowMesh;
@@ -15345,7 +15548,8 @@ static qboolean VBSP_LoadMap (model_t *mod, void *filein, size_t filelen)
 		mod = modfuncs->BeginSubmodelLoad(name);
 		//FTESurf Patch 1717: only as much of model_t as the exe has (its tails, com_mesh.h); a whole-struct copy
 		//on an older exe ran past this slot into the next model's name
-		memcpy(mod, wmod, vbsp_tail1748 ? sizeof(*mod) : vbsp_tail1717 ? offsetof(model_t, farfixbrushes) :
+		memcpy(mod, wmod, vbsp_tail1919 ? sizeof(*mod) : vbsp_tail1748 ? offsetof(model_t, LightPointSource) :
+			vbsp_tail1717 ? offsetof(model_t, farfixbrushes) :
 			vbsp_tail1713 ? offsetof(model_t, LightPointFold) :
 			hl2_bodyparts ? offsetof(model_t, vphysalt) : offsetof(model_t, geombase));
 		mod->archive = NULL;
@@ -15742,6 +15946,7 @@ qboolean VBSP_Init(void)
 	vbsp_tail1717 = plugfuncs->GetEngineInterface(plugmodeltail1717_name, sizeof(int)) != NULL;	//FTESurf Patch 1717
 	vbsp_tail1748 = plugfuncs->GetEngineInterface(plugmodeltail1748_name, sizeof(int)) != NULL;	//FTESurf Patch 1748
 	vbsp_tail1812 = plugfuncs->GetEngineInterface(plugmodeltail1812_name, sizeof(int)) != NULL;	//FTESurf Patch 1812
+	vbsp_tail1919 = plugfuncs->GetEngineInterface(plugmodeltail1919_name, sizeof(int)) != NULL;	//FTESurf Patch 1919
 
 	//nettest: a dedicated/headless server has no client Image/renderer interface (the same condition the
 	//"hl2: VTF/VMT/TTH support unavailable" banners report).  Mark qrenderer QR_NONE so the renderer-only

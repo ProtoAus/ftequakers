@@ -1,5 +1,41 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 1919 - Source models without a VRAD bake lit by Source's own VertexLitGeneric function (engine gl/gl_alias.c gl_backend.c gl_shadow.c gl_shader.c shader.h gl_model.h, client/render.h renderer.c, common/com_mesh.h plugin.c; plugin hl2/mod_vbsp.c, glsl/vmt/vertexlit.glsl)
+
+**Problem.** Lex, 29 Nov, after P1917: the canals cans and barrels still drew flatter than Momentum, "I want the proper
+fix ... I don't want you tweaking the values and messing up everything else that is correct, I just want the actual
+function that makes that visuals work".
+
+**Cause.** The light fold (Patch 304/1717) squeezes the leaf cube and every lamp into one direction and two levels, so two
+lamps from different sides blur into one soft light and a barrel's sides came out lit (save 47: right barrel flat
+48-65 against Momentum's 23-113).
+
+**Change.** Valve's SDK 2013 shaders are public (github.com/ValveSoftware/source-sdk-2013, materialsystem/stdshaders), and
+the lighting is ported from them: common_vs_fxc.h DoLighting / AmbientLight / VertexAttenInternal (1/(c + l d + q d^2),
+spot pow(saturate((cos - stopdot2)/(stopdot - stopdot2)), exponent), directional 1) / CosineTermInternal, and
+common_vertexlitgeneric_dx9.h PixelShaderDoLightingLinear / DiffuseTerm (lambert; half-lambert squared on $halflambert),
+in linear light, encoded after. Unbumped: per vertex. Bumped: attenuation per vertex, the rest per pixel from the bumped
+world normal. The plugin's VBSP_LightPointSource (model_t.LightPointSource, ABI tail plugmodeltail1919) builds the state
+at the model's $illumposition: the leaf ambient cube, the four brightest lights reaching it (r_worldlights 4, Momentum's
+value), the rest added to the cube as Patch 302 adds them. The candidates are the fold's: PVS, VBSP_WorldLightRatio's
+radius and cone, a clear world trace; the sun by VBSP_SunVisible, or left to the live cascades
+(Sh_LiveSunCascades). LightDesc_t gives the spot terms; emit_surface becomes the spot VRAD's surface falloff is;
+exponent 0 means 1, as in VRAD. The state is cached beside the fold's sample (modelsrclight[]), uploaded as
+e_srclight (entity_t.srclight) with the exposure applied linearly, and kept out of instanced runs. r_srclight 0 = the
+fold. hl2_lightprobe prints the state ([srclight]).
+
+**Not from the SDK.** Source picks a model's lights in closed engine code, so the rank (attenuation x brightest channel)
+is ours. Momentum leaves the warm constant-falloff light_spot (40884 14732 242) off save 47's left barrel. Nothing blocks
+it: world trace, static-prop boxes, brush-entity boxes, the leaf's ambient samples, r_lightcache_zbuffercache 0,
+r_shadows 0 and ent_remove of the other barrel were all checked. So that barrel draws brighter than Momentum (55 vs 18).
+Momentum's r_drawlightcache 2 is the next probe.
+
+**Verified.** Rig, save 47 brightness across the right barrel: 28 28 28 28 43 73 92 114 123 66 against Momentum's 28 23 23 24
+40 70 84 99 113 61 (fold: flat 48-65). Cans and barrels show lit and dark sides as Momentum's do. Lex's canals rec, 4 reps
+ABBA: +0.03 / +0.08 / +0.02 ms at seeks 25/60/140 (0.6-2.7%, about noise). ahop_coast and surf_hallow: no shader errors, 1%
+of pixels changed (HUD graph). A first build broke the INSTANCED variants (e_srclight undeclared there) and suppressed the live
+sun on models that take the cascades without Patch 1917's rule; both were fixed before landing.
+
 ## Patch 1920 - No prederror report for a Multi-Session resume or another requested move (client QC only, game dc21ab74)
 
 **Problem.** The reporter (cl_prederr.qc) excuses a snap the client asked for but does not predict only when the

@@ -46,11 +46,15 @@ static int be_instancebase;		//its first texel in inst_buf
 static qboolean be_instancefailed;	//something in it drew for the first prop alone: the caller draws the rest
 static qboolean be_instdraw;		//the program BE_RenderMeshProgram just bound is the INSTANCED one
 //FTESurf Patch 1732: r_exposure on model light (R_UpdateHDR puts it on the lightmap)
-static float BE_ModelExposure(void)
+static float BE_ModelExposureLinear(void)
 {
 	extern cvar_t r_exposure;
 	extern float r_autoexposure_value;	//FTESurf Patch 1764
-	float e = ((r_exposure.value > 0) ? r_exposure.value : 1) * ((r_refdef.flags & RDF_NOWORLDMODEL) ? 1 : r_autoexposure_value);	//a model preview keeps the fixed one
+	return ((r_exposure.value > 0) ? r_exposure.value : 1) * ((r_refdef.flags & RDF_NOWORLDMODEL) ? 1 : r_autoexposure_value);	//a model preview keeps the fixed one
+}
+static float BE_ModelExposure(void)
+{
+	float e = BE_ModelExposureLinear();
 	return (e != 1) ? pow(e, 1/2.2) : 1;
 }
 //1 = this entity must not receive the r_shadows 2 shadow map: RF_NOSHADOWRECV, the viewmodel, and (Patch 1732) a Source
@@ -5339,6 +5343,25 @@ static void BE_Program_Set_Attributes(const program_t *prog, struct programpermu
 		case SP_E_L_AMBIENTCUBE:	//see BE_EntityAmbientCube
 			qglUniform3fvARB(ph, 6, BE_EntityAmbientCube(shaderstate.curentity, true));
 			break;
+		case SP_E_SRCLIGHT:	//FTESurf Patch 1919: the cube and light colours take the exposure linear, as Source's tonemap scale
+			{
+				vec4_t v[SRCLIGHT_VEC4S];
+				const entity_t *e = shaderstate.curentity;
+				float x = (shaderstate.mode == BEM_DEPTHDARK) ? 0 : BE_ModelExposureLinear();
+				int k;
+				if (e->srclight[0][3] > 0.5)
+				{
+					memcpy(v, e->srclight, sizeof(v));
+					for (k = 0; k < 6; k++)
+						VectorScale(v[k], x, v[k]);
+					for (k = 6; k < SRCLIGHT_VEC4S; k += 4)
+						VectorScale(v[k], x, v[k]);
+				}
+				else
+					memset(v, 0, sizeof(v));
+				qglUniform4fvARB(ph, SRCLIGHT_VEC4S, (const GLfloat*)v);
+			}
+			break;
 
 		case SP_E_TIME:
 			qglUniform1fARB(ph, shaderstate.curtime);
@@ -8921,7 +8944,8 @@ static qboolean GLBE_InstanceShader(const shader_t *s)
 static qboolean GLBE_InstanceCandidate(const batch_t *b)
 {
 	return b->buildmeshes == R_GAlias_DrawBatch && b->ent && b->shader && !b->fog && GLBE_InstanceShader(b->shader) &&
-		!(b->ent->flags & (RF_DEPTHHACK|RF_XFLIP));
+		!(b->ent->flags & (RF_DEPTHHACK|RF_XFLIP)) &&
+		!(b->ent->srclight[0][3] > 0.5);	//FTESurf Patch 1919: the instance texels carry no Source lighting state
 }
 //FTESurf Patch 1237: r_instancing 2 names why each alias batch is refused (eternity save 4: 167 of 353 in its largest list)
 static const char *GLBE_InstanceRefusal(const batch_t *b, const char **progname)
@@ -8935,6 +8959,8 @@ static const char *GLBE_InstanceRefusal(const batch_t *b, const char **progname)
 		return "fog volume";
 	if (b->ent->flags & (RF_DEPTHHACK|RF_XFLIP))
 		return "depthhack or xflip";
+	if (b->ent->srclight[0][3] > 0.5)
+		return "Source lighting state (r_srclight)";
 	if (s->remapto)
 		s = s->remapto;
 	if (s->flags & (SHADER_NODRAW|SHADER_SKY|SHADER_HASREFLECT|SHADER_HASREFRACT|SHADER_HASRIPPLEMAP|SHADER_HASPORTAL))
@@ -8957,7 +8983,8 @@ static qboolean GLBE_InstanceSame(const batch_t *a, const batch_t *b)
 	return b->buildmeshes == a->buildmeshes && b->shader == a->shader && b->ent->model == a->ent->model &&
 		b->user.alias.surfrefs[0] == a->user.alias.surfrefs[0] && b->skin == a->skin &&
 		b->envmap == a->envmap && b->fog == a->fog && b->flags == a->flags &&
-		b->ent->shaderTime == a->ent->shaderTime && !(b->ent->flags & (RF_DEPTHHACK|RF_XFLIP));
+		b->ent->shaderTime == a->ent->shaderTime && !(b->ent->flags & (RF_DEPTHHACK|RF_XFLIP)) &&
+		!(b->ent->srclight[0][3] > 0.5);	//FTESurf Patch 1919: as GLBE_InstanceCandidate
 }
 //the program has just been selected for a run's batch: hand it the two buffers and its base
 static void GLBE_BindInstanceData(const struct programpermu_s *permu)

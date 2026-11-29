@@ -134,6 +134,63 @@ uniform float cvar_r_autoexposure_sky;	//FTESurf Patch 1811: Source exposes the 
 	uniform float cvar_r_shadows_worldcast;
 #endif
 
+//FTESurf Patch 1919: Source's VertexLitGeneric lighting, from Valve's SDK 2013 shaders, when e_srclight[0].w is set (gl_alias.c
+//R_ModelSrcLight; layout at entity_t::srclight, colours exposed): the ambient cube by the world normal (AmbientLight) plus
+//each light's colour x attenuation x diffuse term (VertexAttenInternal, CosineTermInternal / DiffuseTerm), in linear light.
+//Unbumped: all per vertex (DoLighting).  Bumped: attenuation per vertex, the rest per pixel from the bumped world normal
+//(PixelShaderDoLightingLinear).  It replaces the fold's ramp, BUMPSUN and BUMPCUBE; the live cascade sun still adds on.
+#if !defined(INSTANCED) && !defined(VC) && !defined(AMBIENTCUBE)
+	#define SRCLIGHT
+	uniform vec4 e_srclight[22];	//SRCLIGHT_VEC4S
+	#ifdef BUMP
+		varying vec4 src_atten;
+		varying vec3 src_w;
+	#else
+		varying vec3 src_lin;
+	#endif
+	vec3 SrcAmbient(vec3 n)
+	{
+		vec3 n2 = n * n;
+		return n2.x * ((n.x < 0.0) ? e_srclight[1].rgb : e_srclight[0].rgb) +
+		       n2.y * ((n.y < 0.0) ? e_srclight[3].rgb : e_srclight[2].rgb) +
+		       n2.z * ((n.z < 0.0) ? e_srclight[5].rgb : e_srclight[4].rgb);
+	}
+	//l0 (rgb, type 0 point 1 spot 2 directional), l1 (origin, exponent), l2 (direction it shines, stopdot2), l3 (attn c l q, 1/(stopdot-stopdot2))
+	float SrcAtten(vec4 l0, vec4 l1, vec4 l2, vec4 l3, vec3 wp)
+	{
+		if (l0.w > 1.5)
+			return 1.0;
+		vec3 ld = l1.xyz - wp;
+		float d2 = dot(ld, ld);
+		float ood = inversesqrt(max(d2, 1e-8));
+		float att = 1.0 / max(dot(l3.xyz, vec3(1.0, d2 * ood, d2)), 1e-6);
+		if (l0.w > 0.5)
+			att *= clamp(pow(max(0.0001, (dot(l2.xyz, -ld * ood) - l2.w) * l3.w), l1.w), 0.0, 1.0);
+		return att;
+	}
+	vec3 SrcToLight(vec4 l0, vec4 l1, vec4 l2, vec3 wp)
+	{
+		return (l0.w > 1.5) ? -l2.xyz : normalize(l1.xyz - wp);
+	}
+	float SrcDiffuse(vec3 n, vec3 tl)
+	{
+		float ndl = dot(n, tl);
+	#ifdef HALFLAMBERT
+		ndl = clamp(ndl * 0.5 + 0.5, 0.0, 1.0);
+		return ndl * ndl;
+	#else
+		return max(ndl, 0.0);
+	#endif
+	}
+	#define SRC_ATTEN(i, wp) SrcAtten(e_srclight[6+4*i], e_srclight[7+4*i], e_srclight[8+4*i], e_srclight[9+4*i], wp)
+	#define SRC_TOL(i, wp) SrcToLight(e_srclight[6+4*i], e_srclight[7+4*i], e_srclight[8+4*i], wp)
+	vec3 SrcEncode(vec3 l)	//linear to display, the sRGB curve
+	{
+		l = max(l, vec3(0.0));
+		return mix(l * 12.92, 1.055 * pow(l, vec3(1.0/2.4)) - 0.055, step(0.0031308, l));
+	}
+#endif
+
 /* CUBEMAPS ONLY */
 #ifdef REFLECTCUBEMASK
 	varying vec3 eyevector;
@@ -141,7 +198,7 @@ uniform float cvar_r_autoexposure_sky;	//FTESurf Patch 1811: Source exposes the 
 //FTESurf Patch 268 C: #BUMPCUBE needs invsurface too, to carry the normal map's
 //tangent-space normal back to model space -- and it has to work on a bumped prop with
 //no $envmap at all, which is exactly the prop that has no REFLECTCUBEMASK.
-#if defined(REFLECTCUBEMASK) || defined(BUMPCUBE)
+#if defined(REFLECTCUBEMASK) || defined(BUMPCUBE) || (defined(SRCLIGHT) && defined(BUMP))
 	varying mat3 invsurface;
 #endif
 
@@ -295,6 +352,24 @@ uniform float cvar_r_autoexposure_sky;	//FTESurf Patch 1811: Source exposes the 
 	//multi-line block comment produces an unterminated C comment in
 	//mat_vmt_progs.h and the plugin will not compile.  Every other comment in
 	//these files is either // or a /* */ that opens and closes on one line.
+	#ifdef SRCLIGHT
+		if (e_srclight[0].w > 0.5)
+		{	//FTESurf Patch 1919
+			vec3 sw = (m_model * vec4(w, 1.0)).xyz;
+		#ifdef BUMP
+			src_w = sw;
+			src_atten = vec4(SRC_ATTEN(0, sw), SRC_ATTEN(1, sw), SRC_ATTEN(2, sw), SRC_ATTEN(3, sw));
+		#else
+			vec3 sn = normalize((m_model * vec4(n, 0.0)).xyz);
+			src_lin = SrcAmbient(sn) +
+				e_srclight[6].rgb * (SrcDiffuse(sn, SRC_TOL(0, sw)) * SRC_ATTEN(0, sw)) +
+				e_srclight[10].rgb * (SrcDiffuse(sn, SRC_TOL(1, sw)) * SRC_ATTEN(1, sw)) +
+				e_srclight[14].rgb * (SrcDiffuse(sn, SRC_TOL(2, sw)) * SRC_ATTEN(2, sw)) +
+				e_srclight[18].rgb * (SrcDiffuse(sn, SRC_TOL(3, sw)) * SRC_ATTEN(3, sw));
+		#endif
+		}
+	#endif
+
 	#ifdef VC
 		#ifdef INSTANCED
 		{	//the attribute's own fetch: index value plus where this prop's surface starts
@@ -312,7 +387,7 @@ uniform float cvar_r_autoexposure_sky;	//FTESurf Patch 1811: Source exposes the 
 
 /* CUBEMAPS ONLY */
 //FTESurf Patch 268 C: invsurface for #BUMPCUBE as well; see its varying.
-#if defined(REFLECTCUBEMASK) || defined(BUMPCUBE)
+#if defined(REFLECTCUBEMASK) || defined(BUMPCUBE) || (defined(SRCLIGHT) && defined(BUMP))
 		invsurface = mat3(s, t, n);
 #endif
 #ifdef REFLECTCUBEMASK
@@ -525,25 +600,52 @@ uniform float cvar_r_autoexposure_sky;	//FTESurf Patch 1811: Source exposes the 
 	//black cannot divide the ratio into a blow-out.
 		vec3 lightrgb = light.rgb;
 		float lsunlive = 0.0, lshlit = 1.0;
+	#ifdef SRCLIGHT
+		bool srcon = e_srclight[0].w > 0.5;
+		if (srcon)
+		{	//FTESurf Patch 1919
+		#ifdef BUMP
+			#ifdef BUMPGREENFIX
+			vec3 stn = normal_f;
+			#else
+			vec3 stn = vec3(normal_f.x, -normal_f.y, normal_f.z);	//as Source reads it (Patch 1763's sunn)
+			#endif
+			vec3 snw = normalize((m_model * vec4(stn.x * invsurface[0] + stn.y * invsurface[1] + stn.z * invsurface[2], 0.0)).xyz);
+			lightrgb = SrcEncode(SrcAmbient(snw) +
+				e_srclight[6].rgb * (src_atten.x * SrcDiffuse(snw, SRC_TOL(0, src_w))) +
+				e_srclight[10].rgb * (src_atten.y * SrcDiffuse(snw, SRC_TOL(1, src_w))) +
+				e_srclight[14].rgb * (src_atten.z * SrcDiffuse(snw, SRC_TOL(2, src_w))) +
+				e_srclight[18].rgb * (src_atten.w * SrcDiffuse(snw, SRC_TOL(3, src_w))));
+		#else
+			lightrgb = SrcEncode(src_lin);
+		#endif
+		}
+		bool srcsun = !srcon || e_srclight[1].w > 0.5;	//the live cascade sun adds on: the state left it out
+	#else
+		const bool srcon = false, srcsun = true;
+	#endif
 	#if defined(LIVESUN) && defined(FAKESHADOWS_CASCADE)
 		if (cvar_r_shadows_sunlm.r + cvar_r_shadows_sunlm.g + cvar_r_shadows_sunlm.b > 0.0 && cvar_r_shadows_worldcast > 0.0 &&
-			l_fakeshadowinfo[0].z > 0.5 && e_noshadowrecv < 0.5)
+			l_fakeshadowinfo[0].z > 0.5 && e_noshadowrecv < 0.5 && srcsun)	//FTESurf Patch 1919
 		{	//FTESurf Patch 1783
 			lsunlive = 1.0;
 			lshlit = clamp(2.0*CascadeShadowFilter(s_shadowmap, vtexprojcoord, shwpos) - 1.0, 0.0, 1.0);
 			//the ambient part -- unless the light was folded without the sun (e_noshadowrecv -1, FTESurf Patch 1917): then the
 			//directional term is the map's own lamps, and only the sun below is added
-			if (e_noshadowrecv > -0.5)
+			if (e_noshadowrecv > -0.5 && !srcon)
 				lightrgb = max(lightrgb - lsun_v, vec3(0.0));
 		}
 		else
 	#endif
 		{
 	#ifdef BUMPSUN
-			lightrgb = max(lightrgb - sun_v, vec3(0.0));	//FTESurf Patch 1763: the ambient part; the directional comes per pixel below
+			if (!srcon)
+				lightrgb = max(lightrgb - sun_v, vec3(0.0));	//FTESurf Patch 1763: the ambient part; the directional comes per pixel below
 	#endif
 		}
 	#if defined(BUMPCUBE) && defined(BUMP)
+		if (!srcon)
+		{
 		#ifndef CUBEEPS
 		#define CUBEEPS 0.0005
 		#endif
@@ -559,6 +661,7 @@ uniform float cvar_r_autoexposure_sky;	//FTESurf Patch 1811: Source exposes the 
 		          ng2.y * ((ng.y < 0.0) ? e_light_ambientcube[3] : e_light_ambientcube[2]) +
 		          ng2.z * ((ng.z < 0.0) ? e_light_ambientcube[5] : e_light_ambientcube[4]);
 		lightrgb *= clamp(pow((cb + vec3(CUBEEPS)) / (cg + vec3(CUBEEPS)), vec3(1.0/2.2)), 0.0, 4.0);
+		}
 	#endif
 	#ifdef LIVESUN
 		if (lsunlive > 0.5)
@@ -579,6 +682,7 @@ uniform float cvar_r_autoexposure_sky;	//FTESurf Patch 1811: Source exposes the 
 	#endif
 		{
 	#ifdef BUMPSUN
+		if (!srcon)
 		{	//FTESurf Patch 1763: the same ramp as the vertex stage, from the bumped normal (tangent space).  Its green as
 			//Source reads it (Patch 268 C: the default flip above mirrors the relief along V); a zero light direction
 			//gives the vertex stage's flat 0.5 back.

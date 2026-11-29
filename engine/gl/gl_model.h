@@ -1227,6 +1227,11 @@ typedef struct model_s
 	//live cascade sun (gl_alias.c R_ModelFoldNoSun): the hl2 plugin then leaves the sun out of the fold, so the fold's
 	//directional term is the map's own lights and the shader keeps it.  APPEND-ONLY like the fields above.
 	qboolean		lightfoldnosun;
+	//FTESurf Patch 1919: Source's lighting state for a model at a point (hl2 plugin, VBSP_LightPointSource): fills out
+	//with SRCLIGHT_VEC4S vec4s in vertexlit.glsl's e_srclight layout (client/render.h), linear light, world axes; nosun
+	//leaves the sun to the live cascades.  false = no state there.  NULL = none.  APPEND-ONLY like the fields above;
+	//the plugin sets it only on an exe answering plugmodeltail1919_name.
+	qboolean		(*LightPointSource)(struct model_s *model, const vec3_t point, qboolean nosun, float *out);
 } model_t;
 
 //FTESurf Patch 1911: a world batch about to take its first mesh of this view; lists it once per top-level view

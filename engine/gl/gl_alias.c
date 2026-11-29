@@ -38,7 +38,7 @@ typedef struct
 
 
 extern cvar_t gl_part_flame, r_fullbrightSkins, r_fb_models, ruleset_allow_fbmodels, gl_overbright_models, r_viewmodel_maxlight, r_modellight_fallback, r_modellight_cache;
-extern cvar_t r_viewmodel_lightrate, r_modellight_moverate;
+extern cvar_t r_viewmodel_lightrate, r_modellight_moverate, r_srclight;
 extern cvar_t r_propvertexlight, r_propvertexlight_minlight, r_prop_minlight;	//nettest: baked static-prop per-vertex lighting + world-model minlight floor
 extern cvar_t r_showhitboxes;	//nettest: per-bone hitbox overlay for GoldSrc studio models
 extern cvar_t r_noaliasshadows;
@@ -1423,10 +1423,12 @@ typedef struct
 	model_t *model;
 	qboolean fold;			//FTESurf Patch 1717: sampled by LightPointFold (R_ModelLightFold); part of the key
 	qboolean nosun;			//FTESurf Patch 1917: folded without the sun (R_ModelFoldNoSun); part of the key
+	int src;				//FTESurf Patch 1919: modelsrclight[] of this bucket is this sample's: 1, or 2 without the sun; 0 none
 	vec3_t shade0, ambient0, dir0;	//FTESurf Patch 1398: what was shown when the sample above landed,
 	float blend;					//blended to it over this many seconds (0: shown as sampled)
 } modellightcache_t;
 static modellightcache_t modellightcache[MODELLIGHTCACHE_BUCKETS];
+static vec4_t (*modelsrclight)[SRCLIGHT_VEC4S];	//FTESurf Patch 1919: per bucket, allocated on first use
 //FTESurf Patch 1398: an entry's light as shown now
 static void R_ModelLightShown(const modellightcache_t *c, vec3_t s, vec3_t a, vec3_t d)
 {
@@ -1530,6 +1532,73 @@ static void R_SampleModelLightEx(entity_t *e, model_t *clmodel, const float *sam
 	cl.worldmodel->lightfoldnosun = false;
 }
 
+//FTESurf Patch 1919: Source's lighting state for a model (model_t.LightPointSource), taken where Source lights it: the
+//model's $illumposition through the entity (as the hl2 plugin's static props, VBSP_PropSamplePoint), else the fold's
+//point stepped down as R_SampleModelLightEx steps a black sample; false = none (the fold draws).  nosun: vertexlit.glsl
+//adds the live cascade sun to this model (R_ModelSrcLight).
+static qboolean R_SampleModelSrcLight(entity_t *e, model_t *clmodel, const float *samplepoint, qboolean nosun, vec4_t *out)
+{
+	static const float drop[] = {-24, -48};
+	const galiasinfo_t *g = (!samplepoint && clmodel->type == mod_alias && clmodel->loadstate == MLS_LOADED) ? (const galiasinfo_t*)clmodel->meshinfo : NULL;
+	vec3_t center;
+	float fallbackz = e->origin[2];
+	int attempt;
+	if (g && g->hasillum && fabs(g->illumposition[0]) < 65536 && fabs(g->illumposition[1]) < 65536 && fabs(g->illumposition[2]) < 65536)
+	{
+		float s = e->scale ? e->scale : 1;
+		VectorMA(e->origin, g->illumposition[0]*s, e->axis[0], center);
+		VectorMA(center, g->illumposition[1]*s, e->axis[1], center);
+		VectorMA(center, g->illumposition[2]*s, e->axis[2], center);
+		if (cl.worldmodel->LightPointSource(cl.worldmodel, center, nosun, (float*)out))
+			return true;
+	}
+	VectorCopy(e->origin, center);
+	center[2] += 24;
+	if (samplepoint)
+	{
+		if (!VectorEquals(samplepoint, center))
+			fallbackz = samplepoint[2] - 24;
+		VectorCopy(samplepoint, center);
+	}
+	if (cl.worldmodel->LightPointSource(cl.worldmodel, center, nosun, (float*)out))
+		return true;
+	for (attempt = 0; r_modellight_fallback.ival && attempt <= countof(drop); attempt++)
+	{
+		center[2] = fallbackz + (attempt ? drop[attempt-1] : 0);
+		if (cl.worldmodel->LightPointSource(cl.worldmodel, center, nosun, (float*)out))
+			return true;
+	}
+	return false;
+}
+//the sample is taken when the fold's is (cache, its bucket: the fold resampled unless cachehit) and kept beside it
+//nosun: whether vertexlit.glsl adds the live cascade sun to this model, by gl_backend.c BE_NoShadowRecv's rule for who takes
+//the cascades (this runs for world models only, never RF_WEAPONMODEL); then the state leaves the sun out
+static void R_ModelSrcLight(entity_t *e, model_t *clmodel, const float *samplepoint, modellightcache_t *cache, qboolean cachehit)
+{
+	extern qboolean Sh_LiveSunCascades(void);
+	vec4_t *slot = NULL;
+	qboolean nosun = !(e->flags & RF_NOSHADOWRECV) && Sh_LiveSunCascades();
+	int want = nosun ? 2 : 1;
+	if (cache)
+	{
+		if (!modelsrclight)
+			modelsrclight = BZ_Malloc(sizeof(*modelsrclight) * MODELLIGHTCACHE_BUCKETS);
+		slot = modelsrclight[cache - modellightcache];
+		if (cachehit && cache->src == want)
+		{
+			memcpy(e->srclight, slot, sizeof(e->srclight));
+			return;
+		}
+	}
+	if (!R_SampleModelSrcLight(e, clmodel, samplepoint, nosun, e->srclight))
+		e->srclight[0][3] = 0;
+	if (slot && cache->seq == r_modellight_seq)
+	{
+		memcpy(slot, e->srclight, sizeof(e->srclight));
+		cache->src = want;
+	}
+}
+
 static qboolean R_CalcModelLightingAtPoint(entity_t *e, model_t *clmodel, const float *samplepoint)
 {
 	vec3_t lightdir;
@@ -1559,6 +1628,7 @@ static qboolean R_CalcModelLightingAtPoint(entity_t *e, model_t *clmodel, const 
 	//hl2 plugin's static props fill it, inside their own light_known cache; a copy of one
 	//arrives here with light_known already set and has returned above with its cube intact.
 	memset(e->light_cube, 0, sizeof(e->light_cube));
+	e->srclight[0][3] = 0;	//FTESurf Patch 1919: no Source lighting state unless R_ModelSrcLight gives one
 	if (r_propvertexlight.ival && clmodel && clmodel->type == mod_alias && cl.worldmodel && cl.worldmodel->proplights)
 		e->vertlightcolors = (vec4_t*)PropLight_Find(cl.worldmodel, clmodel->name, e->origin, e->angles, &e->vertlightverts, bakedmean);
 
@@ -1747,12 +1817,15 @@ static qboolean R_CalcModelLightingAtPoint(entity_t *e, model_t *clmodel, const 
 					cache->model = clmodel;
 					cache->fold = R_ModelLightFold(clmodel);
 					cache->nosun = nosun;
+					cache->src = 0;	//FTESurf Patch 1919: R_ModelSrcLight fills it for this sample
 					cache->time = realtime;
 					cache->seq = r_modellight_seq;	//publish last: the entry is only valid once filled
 					if (cache->blend > 0)
 						R_ModelLightShown(cache, shadelight, ambientlight, lightdir);	//this frame shows the blend's start
 				}
 			}
+			if (r_srclight.ival && foldlit && !e->vertlightcolors && cl.worldmodel->LightPointSource)
+				R_ModelSrcLight(e, clmodel, samplepoint, cache, cachehit);	//FTESurf Patch 1919
 		}
 	}
 	else

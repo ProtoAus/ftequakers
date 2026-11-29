@@ -3741,13 +3741,19 @@ cvar_t r_shadows_worldcull = CVARD("r_shadows_worldcull", "1", "FTESurf Patch 17
   drew flat.  The per-frame cascade state is not used: a model can be lit inside the cascade pass itself.*/
 static cvar_t r_shadows_livefold = CVARD("r_shadows_livefold", "1", "FTESurf Patch 1917: a Source model lit by the live cascade sun folds its light without the sun and keeps its other directional light (the map's lamps). 0 = the fold carries the sun and the live sun replaces its whole directional term (Patch 1783).");
 static cvar_t r_shadows_worldcast;
-qboolean Sh_LiveSunExpected(void)
+//FTESurf Patch 1919: the same, whatever r_shadows_livefold says -- vertexlit.glsl adds the live sun to a model that takes the
+//cascades either way, so a Source lighting state (gl_alias.c R_ModelSrcLight) must leave the sun out then
+qboolean Sh_LiveSunCascades(void)
 {
 	extern cvar_t r_shadows, r_shadows_sunlm, r_shadows_sunfloor, r_shadows_propselfshadow;
-	return r_shadows_livefold.ival && r_shadows.ival == 2 && r_shadows_cascades.ival > 1 && r_shadows_slots.ival <= 1 &&
+	return r_shadows.ival == 2 && r_shadows_cascades.ival > 1 && r_shadows_slots.ival <= 1 &&
 		r_shadows_worldcast.ival && r_shadows_propselfshadow.ival &&
 		r_shadows_sunfloor.vec4[0] + r_shadows_sunfloor.vec4[1] + r_shadows_sunfloor.vec4[2] > 0 &&
 		r_shadows_sunlm.vec4[0] + r_shadows_sunlm.vec4[1] + r_shadows_sunlm.vec4[2] > 0;
+}
+qboolean Sh_LiveSunExpected(void)
+{
+	return r_shadows_livefold.ival && Sh_LiveSunCascades();
 }
 static cvar_t r_shadows_worldcast = CVARD("r_shadows_worldcast", "1", "FTESurf Patch 1765: on a Source map the r_shadows 2 sun cascades draw the world's opaque faces as well as models, as Strata's do (the lightmap holds only a coarse blur of the world's sun shadows). 0 = models only (cheaper).");
 static const model_t *sh_sunworldmodel;
