@@ -9367,26 +9367,32 @@ static ftenet_generic_connection_t *FTENET_WebRTC_EstablishConnection(ftenet_con
 }
 #endif
 
-qboolean NET_GetRates(ftenet_connections_t *collection, float *pi, float *po, float *bi, float *bo)
+//FTESurf Patch 1939: per-second rates from a bucket of at least a second. These multiplied by the
+//elapsed time, so a 2 s bucket (a load, a stalled frame) read 4x its real rate in cl_status/net_graph.
+static void NET_RollRates(ftenet_connections_t *collection)
 {
-	int ctime;
-	if (!collection)
-		return false;
-
-	ctime = Sys_Milliseconds();
+	unsigned int ctime = Sys_Milliseconds();
 	if ((ctime - collection->timemark) > 1000)
 	{
 		float secs = (ctime - collection->timemark) / 1000.0f;
-		collection->packetsinrate = collection->packetsin * secs;
-		collection->packetsoutrate = collection->packetsout * secs;
-		collection->bytesinrate = collection->bytesin * secs;
-		collection->bytesoutrate = collection->bytesout * secs;
+		collection->packetsinrate = collection->packetsin / secs;
+		collection->packetsoutrate = collection->packetsout / secs;
+		collection->bytesinrate = collection->bytesin / secs;
+		collection->bytesoutrate = collection->bytesout / secs;
 		collection->packetsin = 0;
 		collection->packetsout = 0;
 		collection->bytesin = 0;
 		collection->bytesout = 0;
 		collection->timemark = ctime;
 	}
+}
+
+qboolean NET_GetRates(ftenet_connections_t *collection, float *pi, float *po, float *bi, float *bo)
+{
+	if (!collection)
+		return false;
+
+	NET_RollRates(collection);
 
 	*pi = collection->packetsinrate;
 	*po = collection->packetsoutrate;
@@ -9399,7 +9405,6 @@ qboolean NET_GetRates(ftenet_connections_t *collection, float *pi, float *po, fl
 //for demo playback
 qboolean NET_UpdateRates(ftenet_connections_t *collection, qboolean inbound, size_t size)
 {
-	int ctime;
 	if (!collection)
 		return false;
 
@@ -9414,20 +9419,7 @@ qboolean NET_UpdateRates(ftenet_connections_t *collection, qboolean inbound, siz
 		cls.sockets->packetsout += 1;
 	}
 
-	ctime = Sys_Milliseconds();
-	if ((ctime - collection->timemark) > 1000)
-	{
-		float secs = (ctime - collection->timemark) / 1000.0f;
-		collection->packetsinrate = collection->packetsin * secs;
-		collection->packetsoutrate = collection->packetsout * secs;
-		collection->bytesinrate = collection->bytesin * secs;
-		collection->bytesoutrate = collection->bytesout * secs;
-		collection->packetsin = 0;
-		collection->packetsout = 0;
-		collection->bytesin = 0;
-		collection->bytesout = 0;
-		collection->timemark = ctime;
-	}
+	NET_RollRates(collection);
 	return true;
 }
 #endif
@@ -9435,7 +9427,6 @@ qboolean NET_UpdateRates(ftenet_connections_t *collection, qboolean inbound, siz
 void NET_ReadPackets (ftenet_connections_t *collection)
 {
 	struct ftenet_delayed_packet_s *p;
-	unsigned int ctime;
 	size_t c = 0;
 
 	if (!collection)
@@ -9483,20 +9474,7 @@ void NET_ReadPackets (ftenet_connections_t *collection)
 		}
 	}
 
-	ctime = Sys_Milliseconds();
-	if ((ctime - collection->timemark) > 1000)
-	{
-		float secs = (ctime - collection->timemark) / 1000.0f;
-		collection->packetsinrate = collection->packetsin * secs;
-		collection->packetsoutrate = collection->packetsout * secs;
-		collection->bytesinrate = collection->bytesin * secs;
-		collection->bytesoutrate = collection->bytesout * secs;
-		collection->packetsin = 0;
-		collection->packetsout = 0;
-		collection->bytesin = 0;
-		collection->bytesout = 0;
-		collection->timemark = ctime;
-	}
+	NET_RollRates(collection);
 
 #ifdef HAVE_DTLS
 	NET_DTLS_Timeouts(collection);

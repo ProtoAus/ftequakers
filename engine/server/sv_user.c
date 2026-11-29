@@ -5749,6 +5749,8 @@ void SV_Rate_f (void)
 			SV_ClientPrintf (host_client, PRINT_HIGH, "Effective rate is unlimited\n");
 		else
 			SV_ClientPrintf (host_client, PRINT_HIGH, "Effective rate %i\n", rate);
+		//FTESurf Patch 1939: which kind of choke net_graph has been showing
+		SV_ClientPrintf (host_client, PRINT_HIGH, "Choked replies since connect: %u by rate, %u merged\n", host_client->chokedrate, host_client->chokedmerged);
 		return;
 	}
 

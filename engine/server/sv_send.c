@@ -3984,6 +3984,7 @@ void SV_SendClientMessages (void)
 		if (!sv.paused && !Netchan_CanPacket (&c->netchan, SV_RateForClient(c)))
 		{
 			c->chokecount++;
+			c->chokedrate++;
 			c->waschoked = true;
 			continue;		// bandwidth choke
 		}

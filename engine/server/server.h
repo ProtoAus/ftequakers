@@ -811,6 +811,9 @@ typedef struct client_s
 	//which server spawn and serverinfo value; 0 = it believes the serverinfo one.
 	float			ncspeed_told, ncspeed_global;
 	int				ncspeed_spawn;
+	//FTESurf Patch 1939: replies withheld since connect, for cmd rate: by the rate limit, or merged
+	//because more than one of the client's packets arrived before the server's send pass.
+	unsigned int	chokedrate, chokedmerged;
 } client_t;
 
 #if defined(NQPROT) || defined(Q2SERVER) || defined(Q3SERVER)

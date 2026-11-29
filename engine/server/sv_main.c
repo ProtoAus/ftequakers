@@ -5107,7 +5107,7 @@ dominping:
 			if (cl->state >= cs_connected)
 			{
 				if (cl->send_message)
-					cl->chokecount++;
+					cl->chokecount++, cl->chokedmerged++;
 				else
 					cl->send_message = true;	// reply at end of frame
 
@@ -5220,7 +5220,7 @@ qboolean SV_ReadPackets (float *delay)
 						if (cl->state >= cs_connected)
 						{	//make sure they didn't already disconnect
 							if (cl->send_message)
-								cl->chokecount++;
+								cl->chokecount++, cl->chokedmerged++;
 							else
 								cl->send_message = true;	// reply at end of frame
 
