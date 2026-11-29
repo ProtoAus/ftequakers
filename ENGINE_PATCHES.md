@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 1931 - Finish reports distinguish an unrecognized lobby address from a missing Steam link (game QC only)
+
+**Problem.** The finish banner and results card collapsed the leaderboard's `unproven` and `unlinked` replies into “no Steam account linked”. A proxy's synthetic lobby address could trigger that label even if the account was linked.
+
+**Change.** The lobby snapshots an address refusal with the submitted finish or stage and uses it only to explain an `unproven` reply. An optional trailing reason on `*wrank` / `*srank` lets the UI distinguish the three cases. Legacy account-demotion replies are treated as unverified; legacy clients still see community demotion. No change to account proof or ranking, and no engine pin or build-number bump.
+
+**Verified.** All three VMs built without warnings and passed `qcframes`. Isolated listen-server smoke on `bhop_eazy` exercised the real reply/UI paths with six fixture replies: address refusal, unlinked, unverified, ambiguous legacy key, ranked, and certification demotion. Each also rejected a different tick count. Live deploy and a player VPN retry are not covered by this smoke.
+
 ## Patch 1926 - r_chainlist off by default: Patch 1911's world batch list drew stale surfaces and hid real ones after a map load (engine client/r_surf.c)
 
 **Problem.** Lex, 29 Nov (0.1.75, lobby and local): surf_kitsune2 shows "the rainbow shit from other stages" (CUSTOM/RAINBOWSCROLL
