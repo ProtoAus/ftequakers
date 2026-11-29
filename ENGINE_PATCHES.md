@@ -1,5 +1,28 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 1877 - The one-frame angle rule convicts only where it aligned frames to moves (readers only, game ..32042d3a)
+
+**Problem.** 87 of the 92 stored receipt FAULTs (28 Nov) were false angle FAULTs from reccheck's clock join: 84 the
+one-frame rule judging at a fallback offset 0 after the frames had named a delay (73; the sweep at +2..+34 read <= 3.4%)
+or on a fast client at 1-27% cover (11, one LAN key); 3 the sweep rule at 0 on runs 3 ticks late whose vote saw 3-8
+matched moves. Checked against the files (12 by hand): misalignment, not lies; an honest 350 ms rig faulted the same way.
+
+**Change.** tools/reccheck.py only; no format change. Where no offset aligns to 0.05 deg the one-frame rule joins within a
+tick of the delay the frames name (P1599's vote, or a refused winner missing at most ANG_LAG_NAMES of what offset 0
+misses, which also moves the sweep's join when the vote is too thin). On a covered client whose join would fault, a
+delay step (c >= 0, within ANG_CMD_STEP, at most ANG_STEP_SEGS change places, runs under ANG_STEP_RUN ignored) takes over
+its stretches for both rules. A widened or stepped join convicts but never clears (BLIND); under ANG_SOLO_COVER the rule
+does not convict; P1856's one-frame excusal applies only at an exact join.
+
+**Verified.** reccheck 1376 / rcptcheck 865 / hidcheck 1680 on the tree with P1872; the P1877 case (58 checks, 22 fail on
+main); three lenses x four review rounds, ~50 mutants killed. Review probes: every lie FAULTs except the stated limits;
+honest delay steps/spikes on the 2 covered fleet pairs read BLIND (main: FAULT). Combined Pi shadow over 3,081 live
+receipts (main with P1872 vs this): 87 FAULT -> VALID/BLIND, 5 kept (independent run-clock faults), no new FAULT.
+Limits (BACKLOG): a 1-move lead or lag inside the window; a lie that is exactly a constant delay over one stretch reads
+as a step; at partial cover a lazy cheat that leaves the .view alone is BLIND; honest prices (two spikes, three delay
+levels, a drift, a step then a spike to a third offset, +-1 label jitter on ~10% of frames) still fault. Deploys with
+the next surfd generation; the owner approved re-reading stored receipts after it goes live (28 Nov).
+
 ## Patch 1913 - WOS-Launcher.exe gets an icon: "DL" on red (game tools/src/brand + Quakers-Launcher; no engine change)
 
 **Problem.** Lex (29 Nov): the download launcher has no icon. build.rs linked only a VERSIONINFO into WOS-Launcher, so
