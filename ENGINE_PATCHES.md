@@ -1,5 +1,28 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 1924 - The Maps screen's Library switch picks the stop under the cursor, and choosing goldsrc no longer reflows the filters (client menu QC only, game f02a7412)
+
+**Problem.** Lex, 29 Nov: "the menu map selection library switch is really hard to click, clicking on momentum mod is
+really hard, and clicking goldsrc moves the filter up, making it impossible to switch it off".
+
+**Cause.** Traced per frame in the rig. (1) UK_Stops (sh_uikit.qc, P1908) worked out the stop as (screen cursor - pos) /
+step, but pos is relative to the sui frame; on the Maps screen that put every press about 1.3 stops to the right (a press
+on momentum's dot picked cs:s). (2) Under goldsrc the Mode group draws GoldSrc's narrower kind chips, so the filter rows
+reflowed and the Library switch jumped from (90,88) to (781,48). The press was still held, so the switch re-picked
+against its new place, and it flipped between goldsrc and both every frame until release.
+
+**Change.** UK_Stops subtracts sui_current_frame_pos(). The Mode group keeps one width under every library, the wider of
+its two forms (ui_mode_group_w), so nothing moves under the mouse. ui_goldsrc's print adds srcf.
+
+**Verified.** Rig at 1920x1170: seven held presses (0.6 s) on both, momentum, cs:s and goldsrc in turn, including goldsrc
+to momentum. Each lands where pressed (srcf 2 4 16 0 16 2 0), the switch stays at the same place, build 0 warnings.
+
+## Patch 1921 - Ramp marks on by default, ramp dirt stays off (client QC and cfg only, game 52c4dd39)
+
+Lex, 29 Nov: "shipp r_rampwear 1 as default on please, but r_rampwear_dirt 0". cfg/default.cfg and the CSQC registercvar
+default r_rampwear to 1, and the settings text says On by default. A player's saved setting (the settings page's seta,
+in ftesurf.cfg, run after default.cfg) still wins. Rig fresh start: r_rampwear "1" (default), r_rampwear_dirt "0" (default).
+
 ## Patch 1923 - A 198.18/15 receipt address tied to a known install key is noted, not faulted (backend only, game df222d72..edf94af3)
 
 **Problem.** A receipt signs the server address the client's own netchan talks to (cl_receipt.c rec_sign). Behind
