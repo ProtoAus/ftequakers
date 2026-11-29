@@ -1,5 +1,25 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 1923 - A 198.18/15 receipt address tied to a known install key is noted, not faulted (backend only, game df222d72..edf94af3)
+
+**Problem.** A receipt signs the server address the client's own netchan talks to (cl_receipt.c rec_sign). Behind
+fake-IP DNS in proxy tools and proxy-mode VPNs that is a 198.18.0.0/15 stand-in, so surfd's address check
+(P1580, SURFD_RCPT_HOSTS) faulted an honest lobby run as "none of this host's server addresses". One live receipt.
+
+**Change.** tools/rcptcheck.py, surfd/sweep.py, two admin templates; no format, schema or QC change. `stand_in()`
+classifies the signed address (pure). The sweep (`standin_install`) notes a stand-in, instead of faulting it, only
+when it passes the port rules (svport, SURFD_RCPT_PORTS), runpins names the run's install, and `installs` paired
+that install with the receipt key before the receipt was signed (`first_at` < its mtime). Anything else faults as
+before; a database read error is read again; rcptcheck without a database faults. The note (and the LAN note) is
+stored as the VALID row's reason, and admin_run/admin_top10 show such a receipt as amber "address unmeasured".
+
+**Verified.** rcptcheck 901, test_sweep and test_admin_receipt_address (node) pass; on main's code the new checks fail
+22 / 6 / 6. Pi shadow through sweep.read_receipt over all 3,095 live receipts, main vs this: one FAULT -> VALID (the
+stand-in) and one reason-only change (a LAN receipt); main reproduces every stored verdict. Three review rounds
+(correctness, adversarial). Limits: a stand-in stays an address the client cannot prove (the note says so); NAT64
+and IPv6/custom fake-IP ranges are not recognised (BACKLOG). Ships with the next surfd generation, whose receipt
+re-read is expected to clear the one address FAULT.
+
 ## Patch 1922 - The .view run clock follows the recording's resets (readers only, game 86702e5c..19f34500)
 
 **Problem.** reccheck faulted every step back in a .view's run clock (STAT_FS_TIMERTICKS), so five live receipts
