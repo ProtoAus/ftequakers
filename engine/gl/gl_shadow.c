@@ -111,6 +111,11 @@ static cvar_t r_shadows_res					= CVARAFD("r_shadows_res", "2048", "r_shadows_fa
   is never compared against itself and needs little bias, while 2 units lifted a receiver within 2 units of a concave
   corner clear of the corner's own depth: Lex's bhop_canals save 48, a bright line of sun along the dark tunnel's seam
   (gone at 0.5, thinner at 1). At 0.5 only a few thin bush branches change (self-shadowed like Momentum's).*/
+/*FTESurf Patch 1918: the world's own receivers (the vmt lightmapped and transition shaders, defaultwall) take this bias
+  instead: the world casts its faces turned away from the sun (Patch 1765), so a world face is never compared against
+  itself, and P1912's 0.5 still let a thin line of sun through bhop_canals save 48's concave seam (0 shows none, as
+  Momentum). Models keep r_shadows_bias: thin ones (a bush's branches) do meet themselves.*/
+cvar_t r_shadows_worldbias					= CVARD("r_shadows_worldbias", "0", "FTESurf Patch 1918: the sun cascades' depth bias, in world units, for world surfaces (models use r_shadows_bias). The world casts its faces turned away from the sun, so 0 shows no acne, and any bias lets sun through concave seams.");
 cvar_t r_shadows_bias						= CVARD("r_shadows_bias", "0.5", "r_shadows 2 shadow depth bias in world units. Lower = shadows hug contact points and corners tighter (2 let sun through concave seams); higher = kills acne on steep surfaces and thin models.");
 //nettest: contact-shadow gap fade (consumed in glsl sys/pcf.h FAKESHADOWS path).  The single
 //global ortho shadow map has no world occluder, so a caster on an upper floor leaks its shadow
@@ -4378,7 +4383,8 @@ static qboolean Sh_GenerateCascadeAtlas(dlight_t *l, int cascades, int txsize, i
 			//units of the single map's depth range, to this cascade's (2*r_shadow_orthodepth).
 			//Patch 1765: none on a map whose lightmap holds the sun's shadows (r_shadows_sunfloor): a shadow there only
 			//brings a sunlit texel down to the floor, so it cannot darken twice, and Strata fades no long throw.
-			vec4_t info = {0, nothrowfade ? 0 : r_shadows_distance.value / r_shadow_orthodepth, 1, 0};
+			//FTESurf Patch 1918: w = 1/(2 x the depth range), r_shadows_bias's step in this cascade's depth (sys/pcf.h CASCADE_ZUNBIAS)
+			vec4_t info = {0, nothrowfade ? 0 : r_shadows_distance.value / r_shadow_orthodepth, 1, 0.5f / max(1, r_shadow_orthodepth)};
 			GLBE_SetFakeShadowSlotInfo(s, info);
 		}
 
@@ -7543,6 +7549,7 @@ void Sh_RegisterCvars(void)
 	Cvar_Register (&r_sun_occludedepth,					REALTIMELIGHTING);
 	Cvar_Register (&r_shadows_distance,					REALTIMELIGHTING);
 	Cvar_Register (&r_shadows_bias,						REALTIMELIGHTING);
+	Cvar_Register (&r_shadows_worldbias,			REALTIMELIGHTING);	//FTESurf Patch 1918
 	Cvar_Register (&r_shadows_throwfade,				REALTIMELIGHTING);
 	Cvar_Register (&r_shadows_color,					REALTIMELIGHTING);	//FTESurf Patch 1732
 	Cvar_Register (&r_shadows_sunfloor,					REALTIMELIGHTING);	//FTESurf Patch 1732

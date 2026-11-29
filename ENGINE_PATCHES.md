@@ -1,5 +1,26 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 1918 - No sun through world seams (world shadow bias 0); the env_sun drawn behind the scene, not over it (engine gl/gl_shadow.c gl_vidcommon.c r_bishaders.h, shaders/glsl/defaultwall.glsl; plugin hl2/glsl/vmt/lightmapped.glsl transition.glsl; game cl_sun.qc)
+
+**Problem.** Lex, 29 Nov: "the sun still leaks though the wall onto the displacement, it doesn't at all on momentum mod"
+(P1912's bias 0.5 left a faint line along save 48's seam); and the env_sun "appears though the edges of
+objects/mesh/prop/bsp wayyy to much. you can see it shining though the side of the mountin" (save 51).
+
+**Cause.** (1) One cascade bias for every receiver: a world face never meets itself (the world casts its faces turned
+away from the sun) but the bias still lifted receivers by a concave corner clear of it; thin models do need it.
+(2) Sun_Quad drew the disc and its overlay (six times the overlay size) 100 units from the eye with DRAWFLAG_NODEPTHTEST,
+faded only by the nine rays' fraction -- part of the disc reaching sky drew the whole glow over hills and trees.
+
+**Change.** r_shadows_worldbias (0): the cascade slots carry 1/(2 x depth range) in l_fakeshadowinfo.w, and the world
+receivers (vmt lightmapped, transition, defaultwall) define CASCADE_ZUNBIAS = r_shadows_bias - r_shadows_worldbias so
+sys/pcf.h's CascadeShadowFilter takes that much of the bias back; models keep r_shadows_bias (0.5). Game: with
+vbsp_sun_depth 1 (default) the sun's quads go 60000 units out (the far plane is at infinity), sized to match, and
+depth-test, so the scene covers them per pixel; the rays still fade them behind the 3D skybox.
+
+**Verified.** Rig at Lex's saves: save 48's seam line gone with world bias 0 (1955 px change, all on the seam); saves
+46/50 within noise (188/8 px), save 49 only drifting cloud. Save 51: the glow blob on the cliff gone, the disc cut by
+the trees, the sky unchanged.
+
 ## Patch 1916 - Wayland reads the mouse when a frame starts, not only after the swap (engine client; and P1914's review fixes)
 
 **Problem.** Found while building P1914: on Wayland with vsync off the window system was read in one place only,

@@ -42,6 +42,8 @@
 !!cvar3f r_shadows_sundir=0 0 -1
 !!cvarf gl_overbright
 !!cvarf r_autoexposure_sky=1
+!!cvarf r_shadows_bias=0.5
+!!cvarf r_shadows_worldbias=0
 
 #include "sys/defs.h"
 
@@ -178,6 +180,10 @@ varying vec2 lm1, lm2, lm3;
 	#include "sys/fog.h"
 	
 #ifdef FAKESHADOWS
+	//FTESurf Patch 1918: a world face takes r_shadows_worldbias, not the models' r_shadows_bias (sys/pcf.h)
+	uniform float cvar_r_shadows_bias;
+	uniform float cvar_r_shadows_worldbias;
+	#define CASCADE_ZUNBIAS (cvar_r_shadows_bias - cvar_r_shadows_worldbias)
 	#include "sys/pcf.h"
 #endif
 

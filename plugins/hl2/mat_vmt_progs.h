@@ -38,6 +38,8 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "!!cvar3f r_shadows_sundir=0 0 -1\n"
 "!!cvarf gl_overbright\n"
 "!!cvarf r_autoexposure_sky=1\n"
+"!!cvarf r_shadows_bias=0.5\n"
+"!!cvarf r_shadows_worldbias=0\n"
 
 "#ifndef ENVTINT\n"
 "#define ENVTINT 1.0,1.0,1.0\n"
@@ -211,6 +213,10 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "#include \"sys/fog.h\"\n"
 
 "#ifdef FAKESHADOWS\n"
+//FTESurf Patch 1918: a world face takes r_shadows_worldbias, not the models' r_shadows_bias (sys/pcf.h)
+"uniform float cvar_r_shadows_bias;\n"
+"uniform float cvar_r_shadows_worldbias;\n"
+"#define CASCADE_ZUNBIAS (cvar_r_shadows_bias - cvar_r_shadows_worldbias)\n"
 "#include \"sys/pcf.h\"\n"
 "#endif\n"
 
@@ -821,6 +827,8 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "!!cvar3f r_shadows_sundir=0 0 -1\n"
 "!!cvarf gl_overbright\n"
 "!!cvarf r_autoexposure_sky=1\n"
+"!!cvarf r_shadows_bias=0.5\n"
+"!!cvarf r_shadows_worldbias=0\n"
 
 "#include \"sys/defs.h\"\n"
 
@@ -957,6 +965,10 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "#include \"sys/fog.h\"\n"
 
 "#ifdef FAKESHADOWS\n"
+//FTESurf Patch 1918: a world face takes r_shadows_worldbias, not the models' r_shadows_bias (sys/pcf.h)
+"uniform float cvar_r_shadows_bias;\n"
+"uniform float cvar_r_shadows_worldbias;\n"
+"#define CASCADE_ZUNBIAS (cvar_r_shadows_bias - cvar_r_shadows_worldbias)\n"
 "#include \"sys/pcf.h\"\n"
 "#endif\n"
 

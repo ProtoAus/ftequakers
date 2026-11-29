@@ -2255,6 +2255,13 @@ static const char *glsl_hdrs[] =
 						"#define cascsamp(x,y) float(texture2D(smap, sc.xy + vec2(x,y)*l_shadowmapscale.xy).r >= sc.z)\n"
 						"#define cascnear(z) float(texture2D(smap, sc.xy).r >= z)\n"
 					"#endif\n"
+					//FTESurf Patch 1918: a world receiver (lightmapped/transition/defaultwall) defines CASCADE_ZUNBIAS as
+					//r_shadows_bias - r_shadows_worldbias and gets that much of the cascade matrix's bias back (info.w is
+					//each cascade's 1/(2 x depth range)): the world casts its faces turned away from the sun, so it never
+					//meets itself, and the model bias let sun through concave seams
+					"#ifndef CASCADE_ZUNBIAS\n"
+						"#define CASCADE_ZUNBIAS 0.0\n"
+					"#endif\n"
 					"float CascadeShadowFilter(sampler2DShadow smap, vec4 cubeproj, vec3 wpos)\n"
 					"{\n"
 						"float sprev = -1.0, wprev = 0.0;\n"	//FTESurf Patch 1766: the cascade before, while blending into this one
@@ -2265,6 +2272,7 @@ static const char *glsl_hdrs[] =
 							"vec4 cp = l_fakeshadowworld[i] * vec4(wpos, 1.0);\n"
 							"vec3 c = (cp.xyz/cp.w + vec3(1.0)) * 0.5;\n"
 							"float e = max(max(abs(c.x-0.5), abs(c.y-0.5)), abs(c.z-0.5));\n"
+							"c.z += CASCADE_ZUNBIAS * l_fakeshadowinfo[i].w;\n"
 							"if (e < 0.47 || (i == FAKESHADOWS_SUNCELLS-1 && e < 0.5))\n"
 							"{\n"
 								"vec3 sc = vec3(l_fakeshadowcell[i].xy + c.xy*l_fakeshadowcell[i].zw, c.z);\n"

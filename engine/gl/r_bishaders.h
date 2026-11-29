@@ -5001,6 +5001,8 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "!!samps =DELUXE deluxemap\n"
 "!!samps =LIGHTSTYLED =DELUXE deluxemap1 deluxemap2 deluxemap3\n"
 "!!samps =FAKESHADOWS shadowmap\n"
+"!!cvarf r_shadows_bias=0.5\n"
+"!!cvarf r_shadows_worldbias=0\n"
 
 "#if defined(ORM) || defined(SG)\n"
 "#define PBR\n"
@@ -5239,6 +5241,10 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "#define s_colourmap s_t0\n"
 
 "#include \"sys/pbr.h\"\n"
+//FTESurf Patch 1918: a world face takes r_shadows_worldbias, not the models' r_shadows_bias (sys/pcf.h)
+"uniform float cvar_r_shadows_bias;\n"
+"uniform float cvar_r_shadows_worldbias;\n"
+"#define CASCADE_ZUNBIAS (cvar_r_shadows_bias - cvar_r_shadows_worldbias)\n"
 "#include \"sys/pcf.h\"\n"
 
 "#ifdef OFFSETMAPPING\n"
@@ -5418,7 +5424,7 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 
 "#ifdef FAKESHADOWS\n"
 /*filter the light by the shadowmap. logically a boolean, but we allow fractions for softer shadows*/
-"col.rgb *= CascadeShadowFilter(s_shadowmap, vtexprojcoord, shwpos);\n"	//FTESurf Patch 1762: the single map unless cascades are live
+"col.rgb *= CascadeShadowFilter(s_shadowmap, vtexprojcoord, shwpos); //FTESurf Patch 1762: the single map unless cascades are live\n"
 //col.g = ShadowmapFilter(s_shadowmap, vtexprojcoord);
 "#endif\n"
 
