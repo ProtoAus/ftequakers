@@ -1,5 +1,36 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 1920 - No prederror report for a Multi-Session resume or another requested move (client QC only, game dc21ab74)
+
+**Problem.** The reporter (cl_prederr.qc) excuses a snap the client asked for but does not predict only when the
+caller registers P1238's expectation (`PE_Expect`). The Multi-Session resume never did: key 1 sends `cmd ms_resume`,
+chat sends `!resume`, and `SV_MsAccept` puts the body on the park point at once, or seconds later when the Yes waited
+on the account check (`*resume` "W"). The owner's resume on Open Lobby #4 (29 Nov, bhop_eazy) filed and sent a
+2894-unit report and earned a report point. Loads sent as a stringcmd had the same gap (his surf_tensor2 reports of
+5768 and 11146 units, "load not on a command"), as did tp_player, zone_goto, zone_edit_goto and stage/bonus warps
+sent as chat: each set P1547's `wop_strat` and nothing else.
+
+**Change.** `WarpOp_StrMove(why)` (cl_saveloc.qc) sets `wop_strat` and calls `PE_Expect`, at every body-moving
+stringcmd site that lacked one; `WarpOp_StringLoad` expects its load. `PE_ResumeFrame`, run at the top of `PE_Frame`,
+expects the accept from the server's side: `STAT_FS_MOVETYPE` turning MOVETYPE_NONE while `*resume` reads W, R or C
+(`PE_ExpectAt(cltime, servercommandframe - 2)`, as `PE_ServerPrint` does for noclip). The stat rides the snapshot that
+moves the body; the key is reliable and can trail it. Existing windows (time 1 + 2 x ping, commands -2 to
+ping x netfps + 8) are unchanged; a snap no expectation covers is reported as before.
+
+**Verified.** Three VMs, 0 warnings counted case-insensitively, qcframes clean; qwprogs and menu identical to the base.
+Dedicated server + client in a private headless sway, loopback-only namespace, one pinned client (rig1920; Multi-Session
+on, `rec_stream 1`, parked by a disconnect, the client walks away and resumes). Control 9f346a67 / 8675a07b: report at
+`say !resume` (160 units, twice), raw `cmd ms_resume` (163) and a `cl_warpop 0` `sl_load` (116), "expected 0 of 16".
+Subject: no report in any of them; its context prints the expectation and "not reported: a Multi-Session resume parked
+the body at its pause" (the raw arm: the stat path alone) or "...a load sent as a stringcmd". In every subject session
+the bhop_eazy end-zone teleport (trigger 87 -> 97), which the trigger mirror misses, is still reported (150 units).
+
+**Limits.** The count-in's release (`SV_MsApply`) was parked at ~200 u/s and printed no prederr line at
+`cl_prederror 1` in the subject or a mutant without the release half, so it is not handled. Key 1 itself was not
+driven (wtype key events never reached the client in the headless sway), and the W accept needs a lobby account check,
+so that path is covered by the stat rule but was not run. A server net_fakeloss blackout did not drop the client's
+packets on this rig (the server ran every command).
+
 ## Patch 1879 - Evidence tags on every platform, an "upload lost" notice, a Linux tag (backend + QC, game a8a4f4b0..8675a07b)
 
 **Problem.** Lex, 29 Nov: "I would prefer if the runs stay up, but just are tagged no evidence, everyone should have
