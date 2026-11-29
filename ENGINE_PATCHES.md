@@ -87,6 +87,14 @@ warnings.
 still limits frames to the display. A local game of bhop_eazy in the headless rig stalls at "Receiving map info" after the
 published-zones restart -- the 0.1.76 binary does the same, so it is not this patch; the dedicated server was used instead.
 
+## Patch 1935 - Gameplay rate headroom and separate loss/choke on net_graph
+
+**Problem.** World of Surf's QW connection targeted 66.67 commands/s on `surf_gigapede`, but the client requested only 30,000 B/s and the server silently capped higher requests at 50,000 B/s. Large replies can exhaust either cap without changing the server's physics tick. The overlay also drew both a lost column and a choked column for the same skipped QW reply. Low client FPS can independently limit both command and reply cadence.
+
+**Change.** Default `rate` and `sv_maxrate` to 200,000 B/s; the lobby config sets the same cap on existing server binaries. Use `cmd rate` on a connected client for the effective limit. A lower custom client rate still wins; the normal World of Surf startup migrates the exact archived old default once, before autoexec and final command-line overrides, then leaves it to normal config saving. Custom startup RCs stay in control of their own config. Rate 0 requests the server's policy; only when both client and server select 0 is the gameplay limiter off. Keep the cap finite; leave the transport, download cap, threaded input default and movement timing unchanged. `net_graph` partitions missing sequence slots into reported choke and remaining loss and shows both percentages.
+
+**Verified.** Linux client and dedicated server built; real QW over loopback UDP with replacement deltas. Stock `surf_gigapede` at the local spawn was already about 66.7 packets/s both ways with the old cap and uses about 3.7 KB/s downstream; the candidate kept that cadence. Test-only 1,260-byte UDP replies yielded 23.9 / 39.8 / 66.8 replies/s at effective 30k / 50k / 200k B/s, with 66.75 commands/s and 534 server ticks per eight-second window throughout. Unlimited was no faster. The lobby config alone lifted the old server cap with a client requesting 200k. Clean quit persisted the migration and relaunch respected a subsequently chosen 30k; non-default and autoexec values survived. `bhop_eazy` held about 100 pps. The compiled graph tests passed 9/9 (baseline failed four choke cases); Wayland captures distinguished pure choke from roughly 10% injected packet loss. No production, multi-player WAN or Windows validation/deploy.
+
 ## Patch 1932 - Automatic Source episode mounts and explicitly rooted prop materials (engine/common/fs.c, plugins/hl2/mod_hl2.c)
 
 **Problem.** `surf_rampbug` references Episode One's `tile/tilefloor010c` even with CS:S installed; unlike Momentum, the automatic Source base mounted only `hl2_dir.vpk`. Three `surf_hallow` models embed a `materials/butterfly/...` name alongside a `$cdmaterials` directory; joining those names hides the VMTs already in the BSP.

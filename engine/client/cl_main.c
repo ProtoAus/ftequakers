@@ -178,7 +178,22 @@ cvar_t	skin		= CVARAF("skin",		"",			"_cl_playerskin"/*dp*/, CVAR_ARCHIVE | CVAR
 cvar_t	model		= CVARAF("model",		"",			"_cl_playermodel"/*dp*/, CVAR_ARCHIVE | CVAR_USERINFO);
 cvar_t	topcolor	= CVARF("topcolor",		"13",			CVAR_ARCHIVE | CVAR_USERINFO);
 cvar_t	bottomcolor	= CVARF("bottomcolor",	"12",			CVAR_ARCHIVE | CVAR_USERINFO);
-cvar_t	rate		= CVARAFD("rate",		"30000"/*"6480"*/,		"_cl_rate"/*dp*/, CVAR_ARCHIVE | CVAR_USERINFO, "A rough measure of the bandwidth to try to use while playing. Too high a value may result in 'buffer bloat'.");
+cvar_t	rate		= CVARAFD("rate", "200000", "_cl_rate"/*dp*/, CVAR_ARCHIVE | CVAR_USERINFO, "Requested gameplay download rate in bytes/sec. 0 uses the server's limit (unlimited if the server also sets sv_maxrate 0). Use cmd rate to see the effective limit.");
+#ifndef QUAKETC
+static cvar_t cl_rate_migrated = CVARFD("cl_rate_migrated", "0", CVAR_ARCHIVE | CVAR_NOTFROMSERVER, "Whether the old World of Surf default rate has been migrated.");
+static qboolean cl_rate_migration_pending;
+
+static void CL_MigrateRateDefault_f(void)
+{
+	if (Cmd_FromGamecode() || Cmd_IsInsecure() || cl_rate_migrated.ival || cl_rate_migration_pending ||
+	    Q_strcasecmp(FS_GamedirWireName(FS_GetGamedir(true)), "ftesurf"))
+		return;
+	/* Saved configs included the old default even when the player never changed it. */
+	if (!strcmp(rate.string, "30000"))
+		Cvar_Set(&rate, rate.enginevalue);
+	cl_rate_migration_pending = true;
+}
+#endif
 static cvar_t	drate		= CVARFD("drate",		"3000000",	CVAR_ARCHIVE | CVAR_USERINFO, "A rough measure of the bandwidth to try to use while downloading (in bytes per second).");		// :)
 static cvar_t	noaim		= CVARF("noaim",		"",			CVAR_ARCHIVE | CVAR_USERINFO);
 cvar_t	msg			= CVARFD("msg",			"1",		CVAR_ARCHIVE | CVAR_USERINFO, "Filter console prints/messages. Only functions on QuakeWorld servers. 0=pickup messages. 1=death messages. 2=critical messages. 3=chat.");
@@ -6301,6 +6316,10 @@ void CL_Init (void)
 	Cvar_Register (&topcolor,					cl_controlgroup);
 	Cvar_Register (&bottomcolor,				cl_controlgroup);
 	Cvar_Register (&rate,						cl_controlgroup);
+#ifndef QUAKETC
+	Cvar_Register (&cl_rate_migrated,			cl_controlgroup);
+	Cmd_AddCommand ("cl_migrateratedefault", CL_MigrateRateDefault_f);
+#endif
 	Cvar_Register (&drate,						cl_controlgroup);
 	Cvar_Register (&msg,						cl_controlgroup);
 #ifdef Q2CLIENT
@@ -8432,6 +8451,10 @@ void CL_ExecInitialConfigs(char *resetcommand, qboolean fullvidrestart)
 			// The normal config.cfg exec would also load these named settings.
 			Cbuf_AddText(va("exec %s\n", COM_QuotedString(fs_manifest->mainconfig, quoted, sizeof(quoted), false)), RESTRICT_LOCAL);
 		}
+		// After the saved profile; autoexec and final +set overrides win.
+		// Custom quake.rc/hexen.rc paths keep control of their own config order.
+		if (!Q_strcasecmp(FS_GamedirWireName(FS_GetGamedir(true)), "ftesurf"))
+			Cbuf_AddText ("cl_migrateratedefault\n", RESTRICT_LOCAL);
 		if ((def != FDEPTH_MISSING || cfgdef != FDEPTH_MISSING) && !FS_FileIsAddonOnly("autoexec.cfg"))
 			Cbuf_AddText ("exec autoexec.cfg\n", RESTRICT_LOCAL);
 	}
@@ -8467,6 +8490,14 @@ void CL_ExecInitialConfigs(char *resetcommand, qboolean fullvidrestart)
 
 	//and disable the 'you have unsaved stuff' prompt.
 	Cvar_Saved();
+#ifndef QUAKETC
+	if (cl_rate_migration_pending)
+	{
+		// Mark the archive after startup's dirty-state reset, for normal autosave.
+		Cvar_Set(&cl_rate_migrated, "1");
+		cl_rate_migration_pending = false;
+	}
+#endif
 
 	Ruleset_Scan();
 }

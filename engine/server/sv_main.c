@@ -163,7 +163,9 @@ cvar_t sv_highchars			= CVAR("sv_highchars", "1");
   write 16m.*/
 cvar_t sv_uploadmax			= CVARCD("sv_uploadmax", "8000000", CvarPostfixKMG, "Maximum size of a single client upload -- run evidence, or a snap. 0 for no limit.");
 cvar_t sv_recupload_https	= CVARD("sv_recupload_https", "0", "1: clients that can send run views to the World of Surf HTTPS collector (play.proto.bar) are asked to send them there instead of to this server. For the official lobbies only: the collector keeps only runs whose receipts it can read.");	//FTESurf Patch 1704
-cvar_t sv_maxrate			= CVARCD("sv_maxrate", "50000", CvarPostfixKMG, "This controls the maximum number of bytes any indivual player may receive (when not downloading). The individual user's rate will also be controlled by the user's rate cvar.");
+/* P1935: allow a near-MTU gameplay snapshot each tick even on 100 Hz maps.
+ * Keep the cap finite per client; a higher cap does not generate extra traffic. */
+cvar_t sv_maxrate			= CVARCD("sv_maxrate", "200000", CvarPostfixKMG, "Server-to-client gameplay budget in bytes/sec per player. A lower client rate wins. 0 disables this cap. File downloads have a separate limit.");
 cvar_t sv_maxdrate			= CVARAFCD("sv_maxdrate", "500000",
 									"sv_maxdownloadrate", 0, CvarPostfixKMG, "This cvar controls the maximum number of bytes sent to each player per second while that player is downloading.\nIf this cvar is set to 0, there will be NO CAP for download rates (if the user's drate is empty/0 too, then expect really fast+abusive downloads that could potentially be considered denial of service attacks)");
 cvar_t sv_minping			= CVARFD("sv_minping", "", CVAR_SERVERINFO, "Simulate fake lag for any players with a ping under the value specified here. Value is in milliseconds.");
