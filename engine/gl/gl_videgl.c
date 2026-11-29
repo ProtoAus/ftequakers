@@ -20,6 +20,11 @@ EGLContext eglctx = EGL_NO_CONTEXT;
 EGLDisplay egldpy = EGL_NO_DISPLAY;
 EGLSurface eglsurf = EGL_NO_SURFACE;
 static const char *eglexts;
+//FTESurf Patch 1928: r_latewarp 2's presenter context (EGL_PresenterBegin below)
+static EGLConfig egl_cfg;
+static qboolean egl_isgl;
+static EGLContext egl_presentctx = EGL_NO_CONTEXT;
+static EGLSurface egl_mainpbuf = EGL_NO_SURFACE;
 
 static dllhandle_t *egllibrary;
 static dllhandle_t *eslibrary;
@@ -250,6 +255,7 @@ void EGL_Shutdown(void)
 	eglctx = EGL_NO_CONTEXT;
 	egldpy = EGL_NO_DISPLAY;
 	eglsurf = EGL_NO_SURFACE;
+	egl_cfg = 0;	//FTESurf Patch 1928 (the presenter was stopped by GL_ShutdownPostProcessing before this)
 	eglexts = NULL;
 }
 
@@ -417,6 +423,75 @@ qboolean EGL_InitDisplay (rendererstate_t *info, int eglplat, void *ndpy, EGLNat
 	return true;
 }
 
+/*FTESurf Patch 1928: r_latewarp 2's presenter. A second context in this one's share group owns the window surface on its
+  own thread and swaps at the display rate; meanwhile the main context renders only into FBOs, current with no surface
+  (EGL_KHR_surfaceless_context) or a 1x1 pbuffer. Desktop GL only. All main-thread calls are made between refreshes.*/
+qboolean EGL_PresenterAvailable(void)
+{
+	return eglctx != EGL_NO_CONTEXT && eglsurf != EGL_NO_SURFACE && egl_cfg && egl_isgl && qeglMakeCurrent && qeglCreateContext;
+}
+qboolean EGL_PresenterBegin(void)	//main thread
+{
+	EGLint contextattr[] = {EGL_NONE, EGL_NONE};
+	EGLint highattr[] = {0x3100/*EGL_CONTEXT_PRIORITY_LEVEL_IMG*/, 0x3101/*EGL_CONTEXT_PRIORITY_HIGH_IMG*/, EGL_NONE};
+	if (!EGL_PresenterAvailable() || egl_presentctx != EGL_NO_CONTEXT)
+		return false;
+	if (EGL_CheckExtension("EGL_IMG_context_priority"))	//its tiny draw ahead of the game's frame, where the driver allows
+		egl_presentctx = qeglCreateContext(egldpy, egl_cfg, eglctx, highattr);
+	if (egl_presentctx == EGL_NO_CONTEXT)
+		egl_presentctx = qeglCreateContext(egldpy, egl_cfg, eglctx, contextattr);
+	if (egl_presentctx == EGL_NO_CONTEXT)
+	{
+		Con_Printf(CON_WARNING "r_latewarp 2: no shared EGL context (%s)\n", EGL_GetErrorString(qeglGetError()));
+		return false;
+	}
+	if (EGL_CheckExtension("EGL_KHR_surfaceless_context") && qeglMakeCurrent(egldpy, EGL_NO_SURFACE, EGL_NO_SURFACE, eglctx))
+		return true;
+	if (qeglCreatePbufferSurface)
+	{
+		EGLint pbattr[] = {EGL_WIDTH, 1, EGL_HEIGHT, 1, EGL_NONE, EGL_NONE};
+		egl_mainpbuf = qeglCreatePbufferSurface(egldpy, egl_cfg, pbattr);
+		if (egl_mainpbuf != EGL_NO_SURFACE && qeglMakeCurrent(egldpy, egl_mainpbuf, egl_mainpbuf, eglctx))
+			return true;
+	}
+	Con_Printf(CON_WARNING "r_latewarp 2: the main context cannot let go of the window (%s)\n", EGL_GetErrorString(qeglGetError()));
+	EGL_PresenterEnd();
+	return false;
+}
+void EGL_PresenterEnd(void)	//main thread, once the presenter thread has released its context
+{
+	if (eglsurf != EGL_NO_SURFACE && eglctx != EGL_NO_CONTEXT)
+		qeglMakeCurrent(egldpy, eglsurf, eglsurf, eglctx);
+	if (egl_mainpbuf != EGL_NO_SURFACE)
+		qeglDestroySurface(egldpy, egl_mainpbuf);
+	egl_mainpbuf = EGL_NO_SURFACE;
+	if (egl_presentctx != EGL_NO_CONTEXT)
+		qeglDestroyContext(egldpy, egl_presentctx);
+	egl_presentctx = EGL_NO_CONTEXT;
+}
+qboolean EGL_PresenterMakeCurrent(qboolean on, int swapinterval)	//presenter thread (EGL's bound API is per thread)
+{
+	if (!on)
+		return qeglMakeCurrent(egldpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+	if (qeglBindAPI)
+		qeglBindAPI(EGL_OPENGL_API);
+	if (!qeglMakeCurrent(egldpy, eglsurf, eglsurf, egl_presentctx))
+		return false;
+	if (qeglSwapInterval)
+		qeglSwapInterval(egldpy, swapinterval);
+	return true;
+}
+void EGL_PresenterSwap(void)	//presenter thread
+{
+	qeglSwapBuffers(egldpy, eglsurf);
+}
+void EGL_PresenterSize(int *w, int *h)	//presenter thread
+{
+	EGLint v;
+	if (qeglQuerySurface && qeglQuerySurface(egldpy, eglsurf, EGL_WIDTH, &v)) *w = v;
+	if (qeglQuerySurface && qeglQuerySurface(egldpy, eglsurf, EGL_HEIGHT, &v)) *h = v;
+}
+
 qboolean EGL_InitWindow (rendererstate_t *info, int eglplat, void *nwindow, EGLNativeWindowType windowid, EGLConfig cfg)
 {
 	EGLint renderabletype;
@@ -503,6 +578,8 @@ qboolean EGL_InitWindow (rendererstate_t *info, int eglplat, void *nwindow, EGLN
 		Con_Printf(CON_ERROR "EGL: no context!\n");
 		return false;
 	}
+	egl_cfg = cfg;	//FTESurf Patch 1928: the presenter's shared context uses the same config
+	egl_isgl = (renderabletype & EGL_OPENGL_BIT) && qeglBindAPI;
 
 
 	if (!qeglMakeCurrent(egldpy, eglsurf, eglsurf, eglctx))

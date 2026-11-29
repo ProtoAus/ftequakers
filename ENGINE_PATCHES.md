@@ -16,6 +16,63 @@
 
 **Verified.** All three VMs built without warnings and passed `qcframes`. Isolated listen-server smoke on `bhop_eazy` exercised the real reply/UI paths with six fixture replies: address refusal, unlinked, unverified, ambiguous legacy key, ranked, and certification demotion. Each also rejected a different tick count. Live deploy and a player VPN retry are not covered by this smoke.
 
+## Patch 1928 - r_latewarp 2: a presenter thread shows the newest frame re-turned to the mouse at the display rate (engine, Wayland GL; cheats-only, off by default)
+
+**Problem.** Lex, 29-30 Nov: with adaptive sync at 350-360 Hz, can r_latewarp keep adapting frames up to that rate while the
+game holds ~140 fps on bhop_canals ("I would love to see the tech even if it requires sv_cheats 1"). P1914 warps once a
+frame, so the display only changes when the game finishes a frame.
+
+**Change.** r_latewarp 2 (Wayland, desktop GL over EGL; elsewhere it acts as 1). Engaged only while the SERVER's cheats are
+on (cls.allow_cheats: serverinfo *cheats, or a local game), re-checked at the top of every refresh, and never in a demo,
+spectating, with the journal open or TF_RECORDING set (P1914's LW_FrameGate plus LW_NOCHEATS). Engaged:
+- gl/gl_latewarp2.c's presenter thread owns the window through a second EGL context in the main one's share group
+  (gl_videgl.c EGL_Presenter*, high priority where EGL_IMG_context_priority allows); the main context stays current with no
+  surface (EGL_KHR_surfaceless_context) or a 1x1 pbuffer and draws only into FBOs.
+- Each refresh draws P1914's HUD layer and scene target into one of three sets (plus a copy of the view's depth for the
+  viewmodel hold); WL_SwapBuffers publishes the set instead of swapping. Sets change hands under one mutex with GL fences
+  both ways (frame done before the presenter samples; presenter's reads done before the main thread draws again).
+- The presenter takes the newest finished set, turns it by the mouse counts that arrived after that frame read its input
+  (LateWarp_Homography, now shared with mode 1, per pixel, with LW_BuildMesh's clamps and the depth < 1/3 viewmodel hold),
+  composites the HUD over it and swaps at interval 0, pacing itself on its own frame callbacks (100 ms timeout: a hidden
+  surface gets none, and a swap waiting for one could not be stopped).
+- Input: the relative pointer moves to an event queue only the presenter dispatches; its handler forwards every report, in
+  order, through a single-producer queue to the main thread, which feeds IN_MouseMove at its next WL_PumpEvents. The frame
+  start (WL_SendKeyEvents) records how many forwarded counts its IN_Commands consumed, so the presenter's turn is exactly
+  what the game has not yet applied. IN_LateWarp_LookScale (read-only) gives the linear degrees per count (sensitivity,
+  m_yaw/m_pitch, flips, +strafe/+mlook; m_filter/m_accel not mirrored) and refuses whenever P1914's peek would.
+- The EGL window's resizes are made by the presenter while it runs (wl_lw2size); disengaging joins the thread, drains the
+  forwarded reports, then dispatches what is still queued straight to IN_MouseMove, and gives the window back.
+- r_latewarp_vsync (1: one present per compositor frame; 0 unpaced, a test), r_latewarp_debugspin (degrees of yaw a second
+  fed through the forwarding path, for rigs without a mouse), r_latewarp_shot (saves what the presenter shows), and
+  r_latewarp_stats now reports present intervals, presents per frame and the turn. screenshot goes through the presenter
+  while it runs.
+Nothing the presenter computes is written back: usercmds, .view, receipts and the journal see only the simulated angles,
+and the counts reach them through the same IN_MouseMove -> IN_Commands path as before. cl_receipt.c is unchanged.
+
+**Verified.** Headless labwc (1920x1080 custom mode at 360 Hz), surf_mesa, a local server with sv_cheats 1, linux64 m-rel
+with no new warnings:
+- Engaged, cl_maxfps 250: 348-393 presents/s, 1.5-1.6 presents per game frame. cl_maxfps 140: 3.0 presents per frame,
+  interval max 4.1 ms (the headless output sent frame callbacks above its nominal 360 Hz, so the cadence counts, not the Hz).
+- r_latewarp_debugspin 90 for ~10.6 s: the game's own yaw (viewpos) went 106.1 -> -20.8, i.e. 953 deg, the spin's rate: the
+  game consumed exactly the forwarded counts; the presenter's turn averaged 0.75 deg (max 1.5) at 140 fps, 0.96 at 250.
+- Stands aside: the journal open (in_journal_begin) disengages and in_journal_end re-engages; a menu stops the turn and the
+  spin (turned presents 998 -> 998); a server with sv_cheats 0 never engages ("server cheats off"); on a listen server
+  sv_cheats 0 disengaged mid-game and sv_cheats 1 re-engaged. r_latewarp 1 and 0 hand the window back; 2 again re-engages.
+- Five maximize toggles mid-spin: no stall, presenter shots right at both sizes (1918x1052, 1920x1054).
+- r_latewarp_shot / screenshot while engaged: the composited picture (scene turned, HUD held).
+- r_latewarp_vsync 0: ~2700 presents/s, 19 per game frame, nothing broken.
+- Mode 1 unchanged (LW_ComputeWarp now calls the shared helpers): r_latewarp_debugturn "3 0" turned 850 of 850 frames by 3
+  deg; the journal stood it aside for 600 frames, as P1914 measured. win64 m-rel links (gl_latewarp2.c is stubs there).
+- worldofsurf-62's anti-cheat read of f1f81f081: clear. cls.allow_cheats comes only from the server (*cheats is a star
+  key, or a local game), the live lobbies carry neither *cheats nor the allow bit, so mode 2 cannot engage on a ranked lobby
+  with a stock client; angles, receipts and the journal path unchanged; the one-frame TF_RECORDING edge accepted.
+
+**Limits.** Milestone 1: Wayland desktop GL only; rotation only; HUD and viewmodel held; the edges of a turn smear (clamped
+reads past the drawn frame), as in mode 1. Engine-drawn decorations (windowed without server-side ones) make it stand aside.
+A stall on the main thread keeps the old frame turning up to r_latewarp_max (6 deg default). m_accel/m_filter are not
+mirrored. Not yet felt on real hardware with adaptive sync: Lex judges that. The Vulkan backend can host the same presenter
+(r_latewarp.h's split is unchanged).
+
 ## Patch 1926 - r_chainlist off by default: Patch 1911's world batch list drew stale surfaces and hid real ones after a map load (engine client/r_surf.c)
 
 **Problem.** Lex, 29 Nov (0.1.75, lobby and local): surf_kitsune2 shows "the rainbow shit from other stages" (CUSTOM/RAINBOWSCROLL

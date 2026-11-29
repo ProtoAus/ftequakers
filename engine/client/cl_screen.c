@@ -27,6 +27,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #include "shader.h"
 #include "gl_draw.h"
 #include "fs.h"
+#include "r_latewarp.h"	//FTESurf Patch 1928
 
 //name of the current backdrop for the loading screen
 char levelshotname[MAX_QPATH];
@@ -4493,6 +4494,11 @@ static void SCR_ScreenShot_f (void)
 
 	FS_DisplayPath(pcxname, FS_GAMEONLY, displayname, sizeof(displayname));
 
+	if (latewarp2_active && latewarp2_shot)
+	{	//FTESurf Patch 1928: r_latewarp 2's presenter owns the window, so it saves what it shows (the main thread has none to read)
+		latewarp2_shot(pcxname);
+		return;
+	}
 	rgbbuffer = VID_GetRGBInfo(&stride, &width, &height, &fmt);
 	if (rgbbuffer)
 	{

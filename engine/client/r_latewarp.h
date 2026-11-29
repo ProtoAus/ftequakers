@@ -46,6 +46,7 @@ typedef enum
 	LW_PROJECTION,	//the view's matrices were not the plain perspective camera of its angles
 	LW_ANGLES,		//the angles drawn were not the player's own (spectating, a QC angle lock, 6DOF)
 	LW_INPUTFREE,	//the mouse does not turn the view right now (menus, cursor, TAS lock, +strafe)
+	LW_NOCHEATS,	//Patch 1928: r_latewarp 2 needs the server's cheats on (it acts as 1 then)
 	LW_NUMWHY
 } latewarp_why_t;
 
@@ -66,9 +67,35 @@ qboolean LateWarp_SceneDrawn(void);		//this frame's qualifying view has been cap
 //not resize or restart anything. NULL: the warp sees only input already in the ring.
 extern void (*latewarp_pumpinput)(void);
 
+/*FTESurf Patch 1928: r_latewarp 2. The renderer backend runs a presenter thread that shows the newest published frame
+  re-turned to the mouse at the display rate; gl/gl_latewarp2.c is the GL/EGL/Wayland one. These are its core pieces.*/
+typedef struct
+{
+	qboolean scene;				//a qualifying view was captured into this frame's scene target
+	qboolean warp;				//and the presenter may turn it (the player's own angles, mouse turning the view, nothing recording)
+	float proj[16], view[16];	//the camera it was drawn with (simulated angles)
+	vec3_t angles;
+	vrect_t vrect;
+	float yawpercount, pitchpercount;	//degrees per mouse count, signed; 0: that axis does not turn the view
+	float viewpitch, minpitch, maxpitch;	//CL_ClampPitch's clamp, about the pitch this frame simulated
+	float maxdeg;				//r_latewarp_max
+	qboolean viewmodel;			//r_latewarp_viewmodel: hold depth < 1/3 still
+	float spin;					//r_latewarp_debugspin, degrees of yaw a second
+} latewarp_snap_t;
+latewarp_why_t LateWarp2_Gate(qboolean supported);	//main thread, each refresh
+void LateWarp_Snapshot(latewarp_snap_t *snap);		//main thread, before the swap
+int LateWarp2_SwapInterval(void);
+const char *LateWarp_WhyName(latewarp_why_t why);
+qboolean LateWarp_Homography(const float *proj, const float *view, const vec3_t angles, float dpitch, float dyaw, float *H);	//pure
+qboolean LateWarp_ViewCheck(const float *view, const vec3_t angles);	//pure
+extern void (*latewarp2_stats)(void);			//set by the backend's presenter for r_latewarp_stats
+extern void (*latewarp2_shot)(const char *name);	//and for r_latewarp_shot
+extern qboolean latewarp2_active;					//the presenter runs (the main thread draws to no window)
+
 //in_generic.c, read-only (Patch 1914): the yaw/pitch change IN_MoveMouse will make from the mouse
 //counts received but not yet applied, with the current settings and nothing more arriving.
 latewarp_why_t IN_LateWarp_PendingLook(int pnum, float *dpitch, float *dyaw, int *events);
 qboolean IN_JournalRecording(void);
+qboolean IN_LateWarp_LookScale(int pnum, float *yawpercount, float *pitchpercount);	//Patch 1928, read-only
 
 #endif

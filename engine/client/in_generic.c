@@ -3849,6 +3849,31 @@ latewarp_why_t IN_LateWarp_PendingLook(int pnum, float *dpitch, float *dyaw, int
 	return LW_WARPED;
 }
 
+/*FTESurf Patch 1928: r_latewarp 2's linear mouse scale -- degrees of yaw per x count and of pitch per y count as IN_MoveMouse
+  applies them (in_xflip, sensitivity, r_xflip, m_yaw/m_pitch, +strafe/+mlook), or false when the mouse does not turn the
+  view. READ-ONLY. m_filter and m_accel are not mirrored: with either on, the presenter's turn is the linear part only.*/
+qboolean IN_LateWarp_LookScale(int pnum, float *yawpercount, float *pitchpercount)
+{
+	qboolean strafe_x, strafe_y;
+	float sens = sensitivity.value * in_sensitivityscale;
+#ifdef MULTITHREAD
+	extern qboolean runningindepphys;
+#else
+	const qboolean runningindepphys = false;
+#endif
+	*yawpercount = *pitchpercount = 0;
+	if (in_jrn_buf || pnum != 0 || cl.splitclients > 1 || runningindepphys || cl.disablemouse || vrui.enabled ||
+		Key_MouseShouldBeFree() || Key_Dest_Has(~kdm_game) || IN_TASMouseLocked(pnum))
+		return false;
+	strafe_x = (in_strafe.state[pnum] & 1) || (lookstrafe.value && (in_mlook.state[pnum] & 1));
+	strafe_y = !((in_mlook.state[pnum] & 1) && !(in_strafe.state[pnum] & 1));
+	if (!strafe_x)
+		*yawpercount = -m_yaw.value * sens * (in_xflip.value ? -1 : 1) * (r_xflip.ival ? -1 : 1);
+	if (!strafe_y)
+		*pitchpercount = m_pitch.value * sens;
+	return *yawpercount || *pitchpercount;
+}
+
 //rescales threshold-1 down 0-1
 static float joydeadzone(float mag, float deadzone)
 {

@@ -9,11 +9,36 @@ static cvar_t r_latewarp = CVARFD("r_latewarp", "0", CVAR_ARCHIVE|CVAR_NOTFROMSE
 	"FTESurf Patch 1914: late camera warp (OpenGL). Just before each buffer swap the mouse is read again and the finished 3D "
 	"picture is turned to that newer angle, with the HUD and the viewmodel left where they are, so what you see is up to a "
 	"frame's render time fresher. Display only: input, movement and recordings are unchanged. Stands aside while a run "
-	"records, in menus and wherever the mouse does not turn the view. r_latewarp_stats reports what it did.");
+	"records, in menus and wherever the mouse does not turn the view. r_latewarp_stats reports what it did.\n"
+	"2 (Patch 1928, Wayland, servers with cheats on only): a presenter thread shows the newest frame re-turned to the mouse at "
+	"the display's refresh rate, however fast the game draws; elsewhere 2 acts as 1.");
 static cvar_t r_latewarp_max = CVARFD("r_latewarp_max", "6", CVAR_ARCHIVE|CVAR_NOTFROMSERVER,
 	"FTESurf Patch 1914: the largest turn in degrees one warp applies; a bigger pending turn is applied this far and the next frame draws the rest.");
 static cvar_t r_latewarp_viewmodel = CVARFD("r_latewarp_viewmodel", "1", CVAR_ARCHIVE|CVAR_NOTFROMSERVER,
 	"FTESurf Patch 1914: 1 keeps the viewmodel where it was drawn while the world turns under it (it turns with the camera in the game too). 0 turns everything.");
+static cvar_t r_latewarp_debugspin = CVARFD("r_latewarp_debugspin", "0", CVAR_NOTFROMSERVER,
+	"FTESurf Patch 1928, for tests: r_latewarp 2 feeds this many degrees of yaw a second through its own mouse path, as a "
+	"mouse turning steadily would, so a rig with no mouse sees the display-rate warp and the game turn together.");
+static cvar_t r_latewarp_vsync = CVARFD("r_latewarp_vsync", "1", CVAR_ARCHIVE|CVAR_NOTFROMSERVER,
+	"FTESurf Patch 1928: r_latewarp 2's presenter shows one picture each time the compositor asks for one (1: the display's "
+	"refresh, or with adaptive sync as fast as it can up to the maximum; 0: unpaced). Read when it starts.");
+void (*latewarp2_stats)(void);	//gl_latewarp2.c's presenter figures, once it has run
+void (*latewarp2_shot)(const char *name);
+qboolean latewarp2_active;
+static void LW_Shot_f(void)
+{	//Patch 1928: what the presenter shows, warp included (screenshot reads the main thread's frame, before any warp)
+	char name[MAX_QPATH];
+	if (!latewarp2_shot)
+	{
+		Con_Printf("r_latewarp_shot: only while r_latewarp 2 runs (see r_latewarp_stats)\n");
+		return;
+	}
+	if (Cmd_Argc() > 1)
+		Q_snprintfz(name, sizeof(name), "%s", Cmd_Argv(1));
+	else
+		Q_snprintfz(name, sizeof(name), "screenshots/latewarp2_%u.png", (unsigned int)(Sys_DoubleTime()*1000));
+	latewarp2_shot(name);
+}
 static cvar_t r_latewarp_debugturn = CVARFD("r_latewarp_debugturn", "", CVAR_NOTFROMSERVER,
 	"FTESurf Patch 1914, for tests: \"yaw pitch\" in degrees added to every frame that may warp, so a rig with no mouse can see the warp act. Empty: none.");
 
@@ -60,7 +85,7 @@ static struct
 static const char *lw_whynames[LW_NUMWHY] =
 {
 	"warped", "off", "unsupported", "not playing", "run recording", "journal open", "capture/vr/stereo/split/brighten",
-	"no qualifying view", "projection", "angles not the player's", "mouse not turning the view"
+	"no qualifying view", "projection", "angles not the player's", "mouse not turning the view", "server cheats off (r_latewarp 2)"
 };
 
 /*WorldofSurf's STAT_FS_TIMERFLAGS (57) and its TF_RECORDING bit (2), from sh_defs.qc. The server sets it for every
@@ -118,6 +143,52 @@ qboolean LateWarp_FrameBegin(qboolean supported)
 qboolean LateWarp_Capturing(void)
 {
 	return lw.capturing;
+}
+
+static latewarp_why_t LW_PlayersAngles(const vec3_t drawn);
+const char *LateWarp_WhyName(latewarp_why_t why)
+{
+	return (why >= 0 && why < LW_NUMWHY) ? lw_whynames[why] : "?";
+}
+/*FTESurf Patch 1928: may r_latewarp 2's presenter run this refresh? P1914's gates plus the SERVER's cheat flag (the one
+  every cheat-only cvar reads, set from serverinfo *cheats or a single-player game), never in a demo or spectating.*/
+latewarp_why_t LateWarp2_Gate(qboolean supported)
+{
+	latewarp_why_t why;
+	if (r_latewarp.ival != 2)
+		return LW_OFF;
+	why = LW_FrameGate(supported);
+	if (why != LW_WARPED)
+		return why;
+	if (!cls.allow_cheats || cls.demoplayback || cl.playerview[0].spectator)
+		return LW_NOCHEATS;
+	return LW_WARPED;
+}
+int LateWarp2_SwapInterval(void)
+{
+	return r_latewarp_vsync.ival;
+}
+/*What the presenter needs of this frame, taken on the main thread before the swap. The angles here are the SIMULATED ones
+  the frame was drawn at; the presenter's display angles are never written back anywhere.*/
+void LateWarp_Snapshot(latewarp_snap_t *snap)
+{
+	playerview_t *pv = &cl.playerview[0];
+	memset(snap, 0, sizeof(*snap));
+	snap->scene = lw.capturing && lw.scenedrawn;
+	snap->maxdeg = bound(0, r_latewarp_max.value, 30);
+	snap->spin = r_latewarp_debugspin.value;
+	snap->viewmodel = !!r_latewarp_viewmodel.ival;
+	if (!snap->scene)
+		return;
+	memcpy(snap->proj, lw.proj, sizeof(snap->proj));
+	memcpy(snap->view, lw.view, sizeof(snap->view));
+	VectorCopy(lw.angles, snap->angles);
+	snap->vrect = lw.vrect;
+	snap->viewpitch = pv->viewangles[PITCH];
+	snap->minpitch = cl.minpitch;
+	snap->maxpitch = cl.maxpitch;
+	snap->warp = !LW_RunRecording() && !IN_JournalRecording() && LW_PlayersAngles(lw.angles) == LW_WARPED &&
+		LateWarp_ViewCheck(lw.view, lw.angles) && IN_LateWarp_LookScale(0, &snap->yawpercount, &snap->pitchpercount);
 }
 //(P1914 review) a frame that never reached its composite (an error out of it): forget it
 void LateWarp_FrameAbort(void)
@@ -203,6 +274,56 @@ static void LW_Mul3(const float *a, const float *b, float *o)
 			o[r*3+c] = a[r*3+0]*b[0*3+c] + a[r*3+1]*b[1*3+c] + a[r*3+2]*b[2*3+c];
 }
 
+/*The angles drawn are the player's own, turned the plain way CL_ClampPitch turns them; main thread.*/
+static latewarp_why_t LW_PlayersAngles(const vec3_t drawn)
+{
+	playerview_t *pv = &cl.playerview[0];
+	if (pv->spectator || pv->viewentity != pv->playernum+1 || pv->pmovetype == PM_6DOF || pv->viewangles[ROLL] ||
+		((pv->gravitydir[0] || pv->gravitydir[1] || pv->gravitydir[2]) && pv->gravitydir[2] != -1))
+		return LW_ANGLES;
+	if (fabs(LW_AngleDiff(drawn[PITCH], pv->viewangles[PITCH])) > 0.05f ||
+		fabs(LW_AngleDiff(drawn[YAW], pv->viewangles[YAW])) > 0.05f)
+		return LW_ANGLES;	//QC drew other angles (a saveloc lock, a scripted view)
+	return LW_WARPED;
+}
+//the view matrix is the plain camera of those angles (pure)
+qboolean LateWarp_ViewCheck(const float *view, const vec3_t angles)
+{
+	static const int rot[9] = {0,1,2, 4,5,6, 8,9,10};
+	vec3_t f, r, u;
+	float v0[16];
+	int i;
+	AngleVectors(angles, f, r, u);
+	Matrix4x4_CM_ModelViewMatrixFromAxis(v0, f, r, u, vec3_origin);
+	for (i = 0; i < 9; i++)
+		if (fabs(v0[rot[i]] - view[rot[i]]) > 1e-3f)
+			return false;
+	return true;
+}
+/*H for the drawn camera (proj, view, angles) turned by dpitch/dyaw; pure, so r_latewarp 2's presenter thread calls it too.
+  False (H identity) if the matrices cannot be inverted.*/
+qboolean LateWarp_Homography(const float *proj, const float *view, const vec3_t angles, float dpitch, float dyaw, float *H)
+{
+	vec3_t a1, f, r, u;
+	float v0[16], v1[16], m0[16], m1[16], A0[9], A1[9], A1i[9];
+	H[0] = 1; H[1] = 0; H[2] = 0;
+	H[3] = 0; H[4] = 1; H[5] = 0;
+	H[6] = 0; H[7] = 0; H[8] = 1;
+	VectorSet(a1, angles[PITCH] + dpitch, angles[YAW] + dyaw, angles[ROLL]);
+	AngleVectors(a1, f, r, u);
+	Matrix4x4_CM_ModelViewMatrixFromAxis(v1, f, r, u, vec3_origin);
+	memcpy(v0, view, sizeof(v0));
+	v0[12] = v0[13] = v0[14] = 0;
+	Matrix4_Multiply(proj, v0, m0);
+	Matrix4_Multiply(proj, v1, m1);
+	LW_DirRows(m0, A0);
+	LW_DirRows(m1, A1);
+	if (!LW_Invert3(A1, A1i))
+		return false;
+	LW_Mul3(A0, A1i, H);
+	return true;
+}
+
 /*The homography H: for an output pixel at view NDC (x, y), the drawn picture holds what it shows at H*(x, y, 1) after the
   divide. A pure rotation of the camera moves every depth alike, so this is exact: M0 = P*V0 and M1 = P*V1 restricted to
   directions (w = 0, no translation), H = M0 * inverse(M1).*/
@@ -210,11 +331,8 @@ static latewarp_why_t LW_ComputeWarp(float *H)
 {
 	playerview_t *pv = &cl.playerview[0];
 	float dpitch = 0, dyaw = 0, mag, maxdeg, np;
-	int events = 0, i;
+	int events = 0;
 	latewarp_why_t why;
-	vec3_t a1, f, r, u;
-	float v0[16], v1[16], m0[16], m1[16], A0[9], A1[9], A1i[9];
-	static const int rot[9] = {0,1,2, 4,5,6, 8,9,10};
 
 	H[0] = 1; H[1] = 0; H[2] = 0;
 	H[3] = 0; H[4] = 1; H[5] = 0;
@@ -225,21 +343,11 @@ static latewarp_why_t LW_ComputeWarp(float *H)
 		return LW_RECORDING;
 	if (IN_JournalRecording())
 		return LW_JOURNAL;
-
-	//the angles drawn must be the player's own, turned the plain way CL_ClampPitch turns them
-	if (pv->spectator || pv->viewentity != pv->playernum+1 || pv->pmovetype == PM_6DOF || pv->viewangles[ROLL] ||
-		((pv->gravitydir[0] || pv->gravitydir[1] || pv->gravitydir[2]) && pv->gravitydir[2] != -1))
-		return LW_ANGLES;
-	if (fabs(LW_AngleDiff(lw.angles[PITCH], pv->viewangles[PITCH])) > 0.05f ||
-		fabs(LW_AngleDiff(lw.angles[YAW], pv->viewangles[YAW])) > 0.05f)
-		return LW_ANGLES;	//QC drew other angles (a saveloc lock, a scripted view)
-
-	//and the view matrix must be the plain camera of those angles
-	AngleVectors(lw.angles, f, r, u);
-	Matrix4x4_CM_ModelViewMatrixFromAxis(v0, f, r, u, vec3_origin);
-	for (i = 0; i < 9; i++)
-		if (fabs(v0[rot[i]] - lw.view[rot[i]]) > 1e-3f)
-			return LW_PROJECTION;
+	why = LW_PlayersAngles(lw.angles);
+	if (why != LW_WARPED)
+		return why;
+	if (!LateWarp_ViewCheck(lw.view, lw.angles))
+		return LW_PROJECTION;
 
 	if (Key_Dest_Has(~kdm_game) || Key_MouseShouldBeFree())
 		return LW_INPUTFREE;	//(P1914 review) the cheap answers first: no window-system read with a menu or console up
@@ -276,19 +384,8 @@ static latewarp_why_t LW_ComputeWarp(float *H)
 		lwstats.clamped++;
 		mag = maxdeg;
 	}
-
-	VectorSet(a1, lw.angles[PITCH] + dpitch, lw.angles[YAW] + dyaw, lw.angles[ROLL]);
-	AngleVectors(a1, f, r, u);
-	Matrix4x4_CM_ModelViewMatrixFromAxis(v1, f, r, u, vec3_origin);
-	memcpy(v0, lw.view, sizeof(v0));
-	v0[12] = v0[13] = v0[14] = 0;
-	Matrix4_Multiply(lw.proj, v0, m0);
-	Matrix4_Multiply(lw.proj, v1, m1);
-	LW_DirRows(m0, A0);
-	LW_DirRows(m1, A1);
-	if (!LW_Invert3(A1, A1i))
+	if (!LateWarp_Homography(lw.proj, lw.view, lw.angles, dpitch, dyaw, H))
 		return LW_PROJECTION;
-	LW_Mul3(A0, A1i, H);
 
 	lwstats.turned++;
 	lwstats.sumdeg += mag;
@@ -459,6 +556,8 @@ static void LW_Stats_f(void)
 	Con_Printf("  mouse read newer than the frame's own by at least: %.2f ms since the frame began, %.2f ms since the previous swap\n",
 		lwstats.ages ? 1000 * lwstats.sumbegin / lwstats.ages : 0, lwstats.swapages ? 1000 * lwstats.sumswap / lwstats.swapages : 0);
 	Con_Printf("  pump: %s\n", latewarp_pumpinput ? "yes" : "none (this video driver: only input already queued)");
+	if (latewarp2_stats)
+		latewarp2_stats();	//Patch 1928
 }
 
 void LateWarp_Init(void)
@@ -467,6 +566,9 @@ void LateWarp_Init(void)
 	Cvar_Register(&r_latewarp_max, LW_CVARGROUP);
 	Cvar_Register(&r_latewarp_viewmodel, LW_CVARGROUP);
 	Cvar_Register(&r_latewarp_debugturn, LW_CVARGROUP);
+	Cvar_Register(&r_latewarp_debugspin, LW_CVARGROUP);	//Patch 1928
+	Cvar_Register(&r_latewarp_vsync, LW_CVARGROUP);
+	Cmd_AddCommandD("r_latewarp_shot", LW_Shot_f, "FTESurf Patch 1928: save the next picture r_latewarp 2's presenter shows, warp included, to the named file (default screenshots/latewarp2_<ms>.png).");
 	Cmd_AddCommandD("r_latewarp_stats", LW_Stats_f, "FTESurf Patch 1914: what r_latewarp did since the last reset: frames warped, why it stood aside, how far it turned, how long from the mouse read to the swap. \"reset\" starts again.");
 	lwstats.since = Sys_DoubleTime();
 }

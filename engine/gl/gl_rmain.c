@@ -110,6 +110,7 @@ static int scenepp_postproc_cube_size;
 static fbostate_t fbo_vr;
 static fbostate_t fbo_gameview;
 static fbostate_t fbo_lwhud, fbo_lwscene;	//FTESurf Patch 1914: r_latewarp's HUD layer and scene target
+void GL_LateWarp2_Shutdown(void);	//FTESurf Patch 1928: gl_latewarp2.c
 static fbostate_t fbo_postproc;
 static fbostate_t fbo_postproc_cube;
 
@@ -148,6 +149,7 @@ void GL_ShutdownPostProcessing(void)
 	GLBE_FBO_Destroy(&fbo_gameview);
 	GLBE_FBO_Destroy(&fbo_postproc);
 	GLBE_FBO_Destroy(&fbo_postproc_cube);
+	GL_LateWarp2_Shutdown();	//FTESurf Patch 1928: the presenter stops and hands the window back first
 	GLBE_FBO_Destroy(&fbo_lwhud);	//FTESurf Patch 1914 (Destroy hands the window back first)
 	GLBE_FBO_Destroy(&fbo_lwscene);
 	R_BloomShutdown();
@@ -3041,9 +3043,18 @@ static uploadfmt_t GL_LateWarp_Format(void)
 }
 //(P1914 review) the top of every refresh: a capturing frame an error left half done hands the window back, so a
 //loading screen or the editor drawn next is drawn to the window, not to the HUD layer
+qboolean GL_LateWarp2_Refresh(void);	//FTESurf Patch 1928: gl_latewarp2.c
+qboolean GL_LateWarp2_Engaged(void);
+void GL_LateWarp2_FrameBegin(void);
+void GL_LateWarp2_SceneBegin(texid_t depth);
+void GL_LateWarp2_SceneEnd(void);
+void GL_LateWarp2_FrameSnapshot(void);
+void GL_LateWarp2_Shutdown(void);
 void GL_LateWarp_FrameReset(void)
 {
 	LateWarp_FrameAbort();
+	if (GL_LateWarp2_Refresh())
+		return;	//Patch 1928: r_latewarp 2 engaged: this refresh's set is the window (the real one is the presenter's)
 	GLBE_FBO_SetWindow(NULL, false);	//rebinds only if the stand-in was bound (a video capture's FBO stays)
 }
 void GL_LateWarp_FrameBegin(void)
@@ -3052,8 +3063,14 @@ void GL_LateWarp_FrameBegin(void)
 	qboolean supported = GLBE_CoverageSupported() && gl_config.ext_framebuffer_objects &&
 		gl_config.arb_shader_objects && sh_config.texture_non_power_of_two_pic;
 	unsigned int stencil = Sh_StencilShadowsActive();
-	GLBE_FBO_SetWindow(NULL, false);	//a frame that ended early (an error) must not leave the window redirected
 	lw_scenedepth = r_nulltex;
+	if (GL_LateWarp2_Engaged())
+	{	//Patch 1928: the set's HUD layer stays the window; r_clear just cleared it opaque
+		LateWarp_FrameBegin(supported);
+		GL_LateWarp2_FrameBegin();
+		return;
+	}
+	GLBE_FBO_SetWindow(NULL, false);	//a frame that ended early (an error) must not leave the window redirected
 	if (!LateWarp_FrameBegin(supported))
 		return;
 	hud = R2D_RT_Configure("rt/$latewarphud", vid.pixelwidth, vid.pixelheight, GL_LateWarp_Format(), RT_IMAGEFLAGS);
@@ -3065,13 +3082,24 @@ void GL_LateWarp_FrameBegin(void)
 }
 static void GL_LateWarp_SceneBegin(texid_t depth)
 {	//no clear: the qualifying view covers the whole target, and its first pass is opaque
-	texid_t scene = R2D_RT_Configure("rt/$latewarpscene", vid.pixelwidth, vid.pixelheight, GL_LateWarp_Format(), RT_IMAGEFLAGS);
+	texid_t scene;
+	if (GL_LateWarp2_Engaged())
+	{
+		GL_LateWarp2_SceneBegin(depth);	//Patch 1928: this set's scene target, and a copy of the depth
+		return;
+	}
+	scene = R2D_RT_Configure("rt/$latewarpscene", vid.pixelwidth, vid.pixelheight, GL_LateWarp_Format(), RT_IMAGEFLAGS);
 	GLBE_FBO_Update(&fbo_lwscene, 0, &scene, 1, r_nulltex, vid.pixelwidth, vid.pixelheight, 0);
 	GLBE_FBO_SetWindow(&fbo_lwscene, false);
 	lw_scenedepth = depth;
 }
 static void GL_LateWarp_SceneEnd(void)
 {
+	if (GL_LateWarp2_Engaged())
+	{
+		GL_LateWarp2_SceneEnd();	//Patch 1928
+		return;
+	}
 	if (R2D_Flush)
 		R2D_Flush();
 	GLBE_FBO_SetWindow(&fbo_lwhud, true);
@@ -3081,6 +3109,11 @@ void GL_LateWarp_Composite(void)
 {
 	unsigned int w, h;
 	texid_t scene, hud;
+	if (GL_LateWarp2_Engaged())
+	{	//Patch 1928: no composite here; the swap publishes this set and the presenter warps it
+		GL_LateWarp2_FrameSnapshot();
+		return;
+	}
 	if (!LateWarp_Capturing())
 		return;
 	if (R2D_Flush)

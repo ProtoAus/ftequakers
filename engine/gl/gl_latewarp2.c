@@ -1,0 +1,649 @@
+/*FTESurf Patch 1928: r_latewarp 2 on GL/EGL/Wayland -- display-rate reprojection. client/r_latewarp.h has the core;
+  ENGINE_PATCHES.md the reasoning and measurements.
+
+  While engaged (cheats-only, LateWarp2_Gate) a presenter thread owns the window through a second EGL context in the main
+  context's share group, and swaps at the display rate. The main thread renders every refresh into FBOs only: P1914's HUD
+  layer and scene target, one of three sets. At its swap (WL_SwapBuffers) it publishes the set instead of swapping. The
+  presenter shows the newest published set, re-turned by the mouse counts that arrived after that frame's input was read.
+  It reads them itself: the relative pointer is dispatched on its thread (gl_vidwayland.c) and each report is forwarded
+  here, in order, to the main thread's IN_MouseMove, so the game consumes exactly the counts the presenter turned by.
+  Nothing the presenter computes is written back: .view, usercmds, receipts and the journal keep the simulated angles
+  (and the gate keeps mode 2 off whenever a run records or the journal is open).
+
+  Sets: a triple buffer through one "middle" slot, swapped under lw2.lock, so each set belongs to one side at a time.
+  framefence: the main thread's drawing into a set is done (made at publish; the presenter tests it before taking the
+  set and deletes it after; the main thread deletes one whose set came back untaken). readfence: the presenter's last
+  draw from a set is done (made as it hands the set back; the main thread waits and deletes it before drawing again).*/
+#include "quakedef.h"
+#if defined(GLQUAKE) && defined(USE_EGL) && defined(WAYLANDQUAKE)
+#include "glquake.h"
+#include "shader.h"
+#include "gl_videgl.h"
+#include "r_latewarp.h"
+
+#ifndef GL_TIMEOUT_EXPIRED
+#define GL_TIMEOUT_EXPIRED 0x911B
+#endif
+
+qboolean WL_PresenterUsable(void);		//gl_vidwayland.c
+qboolean WL_PresenterInputBegin(void);
+void WL_PresenterInputEnd(void);
+void WL_PresenterPumpInput(void);
+void WL_PresenterFrameRequest(void);
+void WL_PresenterFrameWait(double timeoutsecs, volatile int *quit);
+
+#define LW2_SETS	3
+#define LW2_FRESH	4		//in lw2.middle: the set there was published and not yet taken
+#define LW2_FQ		4096	//forward queue reports; ample for an 8 kHz mouse at 2 refreshes a second
+
+typedef struct
+{
+	fbostate_t hudfbo, scenefbo, depthfbo;	//kept across engages; GL_LateWarp2_Shutdown destroys them
+	char hudname[24], scenename[24], depthname[24];
+	texid_t hud, scene, depth;
+	qboolean hasdepth;
+	latewarp_snap_t snap;
+	double counts[2];		//forwarded mouse counts this frame's IN_Commands consumed (cumulative, LW2_MarkFrameStart)
+	GLsync framefence;
+	GLsync readfence;
+} lw2set_t;
+
+static struct
+{
+	//main thread
+	qboolean engaged;
+	int back;				//the set the main thread draws into
+	double retryat;			//a failed engage waits before trying again
+	double drained[2];		//forwarded counts moved into the input ring
+	double framestart[2];	//drained, as of this frame's input read
+	unsigned int engages, failures, published;
+	latewarp_why_t lastwhy;
+	qboolean vsync;			//r_latewarp_vsync at engage: pace on the compositor's frame callbacks
+	qboolean srgb;
+	fbostate_t srcdepthfbo;	//reads the game view's depth for the per-set copy
+
+	//shared
+	void *lock;				//middle, and each set's ownership changes with it
+	int middle;				//set index | LW2_FRESH
+	volatile int quit, state;	//presenter: 0 starting, 1 running, -1 failed, 2 stopped
+	void *thread;
+	lw2set_t set[LW2_SETS];
+	float fq[LW2_FQ][2];
+	unsigned int fqhead, fqtail;	//atomics
+	volatile int shotreq;	//main asks; the presenter reads its next picture back
+	unsigned char *shotbuf;	//atomic
+	int shotw, shoth;
+	char shotname[MAX_QPATH];
+
+	//presenter thread
+	int front;
+	double total[2];		//every count received (and every debugspin count made)
+	double carry[2];		//counts a full forward queue could not take yet
+
+	//presenter figures (written there, read here for r_latewarp_stats)
+	unsigned int presents, taken, late, turned;
+	double sumint, maxint, minint, sumdeg, maxdeg;
+} lw2;
+
+/*---- forwarding: presenter thread -> main thread ----*/
+static __thread qboolean lw2_onpresenter;	//one producer: reports the main thread dispatches (queued before the move) go straight in
+static void LW2_Push(float dx, float dy)
+{
+	unsigned int head = __atomic_load_n(&lw2.fqhead, __ATOMIC_RELAXED);
+	unsigned int tail = __atomic_load_n(&lw2.fqtail, __ATOMIC_ACQUIRE);
+	dx += lw2.carry[0];
+	dy += lw2.carry[1];
+	if (head - tail >= LW2_FQ)
+	{	//full: hold the counts for the next report; nothing is lost, only merged
+		lw2.carry[0] = dx;
+		lw2.carry[1] = dy;
+		return;
+	}
+	lw2.carry[0] = lw2.carry[1] = 0;
+	lw2.fq[head % LW2_FQ][0] = dx;
+	lw2.fq[head % LW2_FQ][1] = dy;
+	__atomic_store_n(&lw2.fqhead, head + 1, __ATOMIC_RELEASE);
+}
+void LW2_ForwardMouse(float dx, float dy)	//presenter thread: gl_vidwayland.c's relative pointer handler
+{
+	if (!lw2_onpresenter)
+	{
+		IN_MouseMove(0, false, dx, dy, 0, 0);
+		return;
+	}
+	lw2.total[0] += dx;
+	lw2.total[1] += dy;
+	LW2_Push(dx, dy);
+}
+void LW2_DrainForwarded(void)	//main thread: WL_PumpEvents, WL_PresenterInputEnd
+{
+	unsigned int tail = __atomic_load_n(&lw2.fqtail, __ATOMIC_RELAXED);
+	unsigned int head = __atomic_load_n(&lw2.fqhead, __ATOMIC_ACQUIRE);
+	for (; tail != head; tail++)
+	{
+		float dx = lw2.fq[tail % LW2_FQ][0], dy = lw2.fq[tail % LW2_FQ][1];
+		IN_MouseMove(0, false, dx, dy, 0, 0);
+		lw2.drained[0] += dx;
+		lw2.drained[1] += dy;
+	}
+	__atomic_store_n(&lw2.fqtail, tail, __ATOMIC_RELEASE);
+}
+void LW2_MarkFrameStart(void)	//main thread: WL_SendKeyEvents, just before IN_Commands drains the ring
+{
+	lw2.framestart[0] = lw2.drained[0];
+	lw2.framestart[1] = lw2.drained[1];
+}
+
+/*---- the presenter thread ----*/
+static const char *lw2_vs =
+	"#version 120\n"
+	"attribute vec2 v_pos;\n"
+	"varying vec2 uv;\n"
+	"void main() { uv = v_pos * 0.5 + 0.5; gl_Position = vec4(v_pos, 0.0, 1.0); }\n";
+/*latewarp.glsl per pixel: the view covers the window (LateWarp_ViewQualifies), so uv*2-1 is the view's NDC; m_warp takes it
+  to where the drawn picture holds that direction (r_latewarp.c's LW_BuildMesh clamps); the viewmodel (depth < 1/3) holds;
+  the premultiplied HUD layer goes over it*/
+static const char *lw2_fs =
+	"#version 120\n"
+	"uniform sampler2D s_scene, s_depth, s_hud;\n"
+	"uniform mat3 m_warp;\n"
+	"uniform vec4 u_has;\n"
+	"varying vec2 uv;\n"
+	"void main()\n"
+	"{\n"
+	"	vec3 col = vec3(0.0);\n"
+	"	if (u_has.x > 0.5)\n"
+	"	{\n"
+	"		vec3 h = m_warp * vec3(uv * 2.0 - 1.0, 1.0);\n"
+	"		vec2 suv = clamp(h.xy / max(h.z, 0.001), -3.0, 3.0) * 0.5 + 0.5;\n"
+	"		if (u_has.y > 0.5)\n"
+	"		{\n"
+	"			if (texture2D(s_depth, uv).r < 0.3333) suv = uv;\n"
+	"			else if (texture2D(s_depth, suv).r < 0.3333) suv = suv + (suv - uv);\n"
+	"		}\n"
+	"		col = texture2D(s_scene, suv).rgb;\n"
+	"	}\n"
+	"	vec4 hud = texture2D(s_hud, uv);\n"
+	"	gl_FragColor = vec4(hud.rgb + col * (1.0 - hud.a), 1.0);\n"
+	"}\n";
+
+static GLuint LW2_Shader(GLenum type, const char *src)
+{
+	GLint ok = 0;
+	GLuint sh = qglCreateShaderObjectARB(type);
+	qglShaderSourceARB(sh, 1, &src, NULL);
+	qglCompileShaderARB(sh);
+	qglGetShaderParameteriv_(sh, GL_OBJECT_COMPILE_STATUS_ARB, &ok);
+	if (!ok)
+	{
+		qglDeleteShaderObject_(sh);
+		return 0;
+	}
+	return sh;
+}
+
+static void LW2_Draw(GLuint prog, GLint uWarp, GLint uHas, const lw2set_t *s)
+{
+	static const float tri[6] = {-1,-1, 3,-1, -1,3};
+	float H[9] = {1,0,0, 0,1,0, 0,0,1};
+	int w = vid.pixelwidth, h = vid.pixelheight;
+	const latewarp_snap_t *sn = &s->snap;
+	qboolean scene = sn->scene && TEXVALID(s->scene);
+	qboolean depth = scene && sn->viewmodel && s->hasdepth && TEXVALID(s->depth);
+
+	if (scene && sn->warp)
+	{	//the counts that arrived after this frame read its input, turned as IN_MoveMouse will turn them
+		float dyaw = sn->yawpercount * (lw2.total[0] - s->counts[0]);
+		float dpitch = sn->pitchpercount * (lw2.total[1] - s->counts[1]);
+		float np = bound(sn->minpitch, sn->viewpitch + dpitch, sn->maxpitch), mag;
+		dpitch = np - sn->viewpitch;
+		mag = sqrt(dpitch*dpitch + dyaw*dyaw);
+		if (mag > sn->maxdeg)
+		{
+			if (sn->maxdeg > 0)
+			{
+				dpitch *= sn->maxdeg / mag;
+				dyaw *= sn->maxdeg / mag;
+			}
+			else
+				dpitch = dyaw = 0;
+			mag = sn->maxdeg;
+		}
+		if (mag > 0 && LateWarp_Homography(sn->proj, sn->view, sn->angles, dpitch, dyaw, H))
+		{
+			lw2.turned++;
+			lw2.sumdeg += mag;
+			if (mag > lw2.maxdeg)
+				lw2.maxdeg = mag;
+		}
+	}
+
+	EGL_PresenterSize(&w, &h);
+	qglViewport(0, 0, w, h);
+	qglUseProgramObjectARB(prog);
+	qglActiveTextureARB(GL_TEXTURE0);
+	qglBindTexture(GL_TEXTURE_2D, scene ? s->scene->num : 0);
+	qglActiveTextureARB(GL_TEXTURE1);
+	qglBindTexture(GL_TEXTURE_2D, depth ? s->depth->num : 0);
+	qglActiveTextureARB(GL_TEXTURE2);
+	qglBindTexture(GL_TEXTURE_2D, TEXVALID(s->hud) ? s->hud->num : 0);
+	qglActiveTextureARB(GL_TEXTURE0);
+	qglUniformMatrix3fvARB(uWarp, 1, GL_TRUE, H);
+	qglUniform4fARB(uHas, scene ? 1 : 0, depth ? 1 : 0, 0, 0);
+	qglEnableVertexAttribArray(0);
+	qglVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, tri);
+	qglDrawArrays(GL_TRIANGLES, 0, 3);
+
+	if (lw2.shotreq && !__atomic_load_n(&lw2.shotbuf, __ATOMIC_ACQUIRE))
+	{	//r_latewarp_shot: the picture this swap shows, for the main thread to write
+		unsigned char *buf = BZ_Malloc(w * h * 4);
+		qglReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, buf);
+		lw2.shotw = w;
+		lw2.shoth = h;
+		lw2.shotreq = 0;
+		__atomic_store_n(&lw2.shotbuf, buf, __ATOMIC_RELEASE);
+	}
+}
+
+//the newest published set, if the main thread's drawing into it is done; ours goes back with a fence on our reads
+static void LW2_Take(void)
+{
+	lw2set_t *s;
+	int m;
+	Sys_LockMutex(lw2.lock);
+	m = lw2.middle;
+	if ((m & LW2_FRESH) && (!lw2.set[m&3].framefence ||
+		qglClientWaitSync(lw2.set[m&3].framefence, GL_SYNC_FLUSH_COMMANDS_BIT, 0) != GL_TIMEOUT_EXPIRED))
+	{
+		lw2.set[lw2.front].readfence = qglFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+		qglFlush();
+		lw2.middle = lw2.front;
+		lw2.front = m & 3;
+		s = &lw2.set[lw2.front];
+		if (s->framefence)
+			qglDeleteSync(s->framefence);
+		s->framefence = NULL;
+		lw2.taken++;
+	}
+	Sys_UnlockMutex(lw2.lock);
+}
+
+static int LW2_Thread(void *arg)
+{
+	GLuint prog = 0, vs, fs;
+	GLint uWarp, uHas, ok = 0;
+	double last = 0, lastspin = 0;
+	(void)arg;
+	lw2_onpresenter = true;
+
+	if (!EGL_PresenterMakeCurrent(true, 0))	//never waits in the swap: gl_vidwayland.c's WL_PresenterFrameWait paces
+	{
+		__atomic_store_n(&lw2.state, -1, __ATOMIC_RELEASE);
+		return 0;
+	}
+	vs = LW2_Shader(GL_VERTEX_SHADER_ARB, lw2_vs);
+	fs = LW2_Shader(GL_FRAGMENT_SHADER_ARB, lw2_fs);
+	if (vs && fs)
+	{
+		prog = qglCreateProgramObjectARB();
+		qglAttachObjectARB(prog, vs);
+		qglAttachObjectARB(prog, fs);
+		qglBindAttribLocationARB(prog, 0, "v_pos");
+		qglLinkProgramARB(prog);
+		qglGetProgramParameteriv_(prog, GL_OBJECT_LINK_STATUS_ARB, &ok);
+	}
+	if (vs) qglDeleteShaderObject_(vs);
+	if (fs) qglDeleteShaderObject_(fs);
+	if (!ok)
+	{
+		if (prog) qglDeleteProgramObject_(prog);
+		EGL_PresenterMakeCurrent(false, 0);
+		__atomic_store_n(&lw2.state, -1, __ATOMIC_RELEASE);
+		return 0;
+	}
+	qglUseProgramObjectARB(prog);
+	qglUniform1iARB(qglGetUniformLocationARB(prog, "s_scene"), 0);
+	qglUniform1iARB(qglGetUniformLocationARB(prog, "s_depth"), 1);
+	qglUniform1iARB(qglGetUniformLocationARB(prog, "s_hud"), 2);
+	uWarp = qglGetUniformLocationARB(prog, "m_warp");
+	uHas = qglGetUniformLocationARB(prog, "u_has");
+	qglDisable(GL_DEPTH_TEST);
+	qglDisable(GL_BLEND);
+	qglDisable(GL_SCISSOR_TEST);
+	qglDisable(GL_CULL_FACE);
+	if (lw2.srgb)
+		qglEnable(GL_FRAMEBUFFER_SRGB);
+	__atomic_store_n(&lw2.state, 1, __ATOMIC_RELEASE);
+
+	while (!__atomic_load_n(&lw2.quit, __ATOMIC_ACQUIRE))
+	{
+		double now;
+		lw2set_t *s;
+
+		WL_PresenterPumpInput();
+		if (lw2.carry[0] || lw2.carry[1])
+			LW2_Push(0, 0);
+		LW2_Take();
+		s = &lw2.set[lw2.front];
+
+		now = Sys_DoubleTime();
+		if (s->snap.spin && s->snap.warp && s->snap.yawpercount && lastspin > 0)
+			LW2_ForwardMouse(s->snap.spin * (now - lastspin) / s->snap.yawpercount, 0);	//r_latewarp_debugspin
+		lastspin = now;
+		LW2_Draw(prog, uWarp, uHas, s);
+		if (lw2.vsync)
+			WL_PresenterFrameRequest();
+		EGL_PresenterSwap();
+		if (lw2.vsync)	//forwarding mouse reports as they arrive; a hidden surface gets ~10 presents a second
+			WL_PresenterFrameWait(0.1, &lw2.quit);
+
+		now = Sys_DoubleTime();
+		if (last > 0)
+		{
+			double iv = now - last;
+			lw2.sumint += iv;
+			if (iv > lw2.maxint) lw2.maxint = iv;
+			if (!lw2.minint || iv < lw2.minint) lw2.minint = iv;
+			if (lw2.presents > 10 && iv > 1.5 * (lw2.sumint / lw2.presents))
+				lw2.late++;
+		}
+		last = now;
+		lw2.presents++;
+	}
+
+	qglFinish();	//every read of every set done before the main thread takes the window back
+	qglDeleteProgramObject_(prog);
+	EGL_PresenterMakeCurrent(false, 0);
+	__atomic_store_n(&lw2.state, 2, __ATOMIC_RELEASE);
+	return 0;
+}
+
+/*---- main thread ----*/
+static uploadfmt_t LW2_Format(void)
+{	//as gl_rmain.c's GL_LateWarp_Format
+	if ((vid.flags & VID_FP16) && sh_config.texfmt[PTI_RGBA16F])
+		return PTI_RGBA16F;
+	if ((vid.flags & VID_SRGB_FB_LINEAR) && sh_config.texfmt[PTI_RGBA8_SRGB])
+		return PTI_RGBA8_SRGB;
+	return PTI_RGBA8;
+}
+static qboolean LW2_Supported(void)
+{
+	return qrenderer == QR_OPENGL && !gl_config_gles && EGL_PresenterAvailable() && WL_PresenterUsable() &&
+		GLBE_CoverageSupported() && gl_config.ext_framebuffer_objects && gl_config.arb_shader_objects &&
+		sh_config.texture_non_power_of_two_pic && qglFenceSync && qglClientWaitSync && qglDeleteSync && qglBlitFramebufferEXT;
+}
+static void LW2_DeleteFences(void)
+{
+	int i;
+	for (i = 0; i < LW2_SETS; i++)
+	{
+		if (lw2.set[i].framefence) qglDeleteSync(lw2.set[i].framefence);
+		if (lw2.set[i].readfence) qglDeleteSync(lw2.set[i].readfence);
+		lw2.set[i].framefence = lw2.set[i].readfence = NULL;
+	}
+}
+static void LW2_StopThread(void)
+{
+	__atomic_store_n(&lw2.quit, 1, __ATOMIC_RELEASE);
+	if (lw2.thread)
+		Sys_WaitOnThread(lw2.thread);
+	lw2.thread = NULL;
+}
+static void LW2_Disengage(void)
+{
+	if (!lw2.engaged)
+		return;
+	LW2_StopThread();
+	WL_PresenterInputEnd();	//forwarded reports first, then any still queued, all into the ring
+	EGL_PresenterEnd();		//the window back to the main context
+	LW2_DeleteFences();
+	lw2.engaged = latewarp2_active = false;
+	GLBE_FBO_SetWindow(NULL, false);
+	GLBE_FBO_Push(NULL);
+}
+static void LW2_Stats(void)
+{
+	double n = lw2.presents > 1 ? lw2.presents - 1 : 1;
+	if (lw2.lastwhy == LW_OFF && !lw2.engages)
+		return;	//mode 1 or off, and 2 never ran: nothing to say
+	Con_Printf("r_latewarp 2: %s (this refresh: %s); engaged %u time(s), %u failed to start\n", lw2.engaged ? "ENGAGED" : "not engaged",
+		lw2.lastwhy == LW_WARPED ? "may run" : LateWarp_WhyName(lw2.lastwhy), lw2.engages, lw2.failures);
+	Con_Printf("  presents %u: mean %.2f ms (%.0f Hz), min %.2f, max %.2f; late (>1.5x mean) %u\n",
+		lw2.presents, 1000 * lw2.sumint / n, lw2.sumint > 0 ? n / lw2.sumint : 0, 1000 * lw2.minint, 1000 * lw2.maxint, lw2.late);
+	Con_Printf("  frames published %u, taken %u (%.2f presents a frame)\n",
+		lw2.published, lw2.taken, lw2.taken ? (double)lw2.presents / lw2.taken : 0);
+	Con_Printf("  turned %u presents: mean %.3f deg, max %.3f deg; forwarded counts %.0f, %.0f\n", lw2.turned,
+		lw2.turned ? lw2.sumdeg / lw2.turned : 0, lw2.maxdeg, lw2.drained[0], lw2.drained[1]);
+}
+static void LW2_Shot(const char *name)
+{
+	if (!lw2.engaged)
+	{
+		Con_Printf("r_latewarp_shot: only while r_latewarp 2 runs (see r_latewarp_stats)\n");
+		return;
+	}
+	Q_strncpyz(lw2.shotname, name, sizeof(lw2.shotname));
+	lw2.shotreq = 1;
+}
+static void LW2_Engage(void)
+{
+	int i;
+	if (realtime < lw2.retryat)
+		return;
+	if (!lw2.lock)
+		lw2.lock = Sys_CreateMutex();
+	for (i = 0; i < LW2_SETS; i++)
+	{	//(the FBO states stay: reused across engages)
+		lw2set_t *s = &lw2.set[i];
+		Q_snprintfz(s->hudname, sizeof(s->hudname), "rt/$lw2hud%i", i);
+		Q_snprintfz(s->scenename, sizeof(s->scenename), "rt/$lw2scene%i", i);
+		Q_snprintfz(s->depthname, sizeof(s->depthname), "rt/$lw2depth%i", i);
+		s->hud = s->scene = s->depth = r_nulltex;
+		s->hasdepth = false;
+		memset(&s->snap, 0, sizeof(s->snap));
+		s->counts[0] = s->counts[1] = 0;
+	}
+	lw2.back = 0;
+	lw2.middle = 1;
+	lw2.front = 2;
+	lw2.quit = 0;
+	lw2.state = 0;
+	lw2.fqhead = lw2.fqtail = 0;
+	lw2.shotreq = 0;
+	lw2.total[0] = lw2.total[1] = lw2.carry[0] = lw2.carry[1] = 0;
+	lw2.drained[0] = lw2.drained[1] = lw2.framestart[0] = lw2.framestart[1] = 0;
+	lw2.presents = lw2.taken = lw2.late = lw2.turned = lw2.published = 0;
+	lw2.sumint = lw2.maxint = lw2.minint = lw2.sumdeg = lw2.maxdeg = 0;
+	lw2.vsync = LateWarp2_SwapInterval() != 0;
+	lw2.srgb = !!(vid.flags & VID_SRGB_FB_LINEAR);
+
+	GLBE_FBO_SetWindow(NULL, false);
+	GLBE_FBO_Push(NULL);
+	qglFinish();
+	if (lw2.lock && EGL_PresenterBegin())
+	{
+		if (WL_PresenterInputBegin())
+		{
+			lw2.thread = Sys_CreateThread("latewarp2", LW2_Thread, NULL, THREADP_HIGHEST, 0);
+			if (lw2.thread)
+			{
+				double until = Sys_DoubleTime() + 2;
+				while (!__atomic_load_n(&lw2.state, __ATOMIC_ACQUIRE) && Sys_DoubleTime() < until)
+					Sys_Sleep(0.001);
+				if (__atomic_load_n(&lw2.state, __ATOMIC_ACQUIRE) == 1)
+				{
+					lw2.engaged = latewarp2_active = true;
+					lw2.engages++;
+					Con_DPrintf("r_latewarp 2: presenter running (%s)\n", lw2.vsync ? "one present a compositor frame" : "unpaced");
+					return;
+				}
+				LW2_StopThread();
+			}
+			WL_PresenterInputEnd();
+		}
+		EGL_PresenterEnd();
+	}
+	lw2.failures++;
+	lw2.retryat = realtime + 10;
+	Con_Printf(CON_WARNING "r_latewarp 2: the presenter could not start; r_latewarp 1 meanwhile (retrying in 10 s)\n");
+}
+
+/*The main thread's set becomes the window: the presenter's last reads from it waited for, its HUD layer sized, bound as
+  the window and cleared. Everything drawn until the next publish lands in it.*/
+static void LW2_BindBack(void)
+{
+	lw2set_t *s = &lw2.set[lw2.back];
+	unsigned int stencil = Sh_StencilShadowsActive();
+	texid_t hud;
+	if (s->readfence)
+	{
+		qglClientWaitSync(s->readfence, GL_SYNC_FLUSH_COMMANDS_BIT, 100000000ull);
+		qglDeleteSync(s->readfence);
+		s->readfence = NULL;
+	}
+	if (s->framefence)
+	{	//published and replaced before the presenter took it
+		qglDeleteSync(s->framefence);
+		s->framefence = NULL;
+	}
+	memset(&s->snap, 0, sizeof(s->snap));
+	s->hasdepth = false;
+	hud = R2D_RT_Configure(s->hudname, vid.pixelwidth, vid.pixelheight, LW2_Format(), RT_IMAGEFLAGS);
+	s->hud = hud;
+	GLBE_FBO_Update(&s->hudfbo, FBO_RB_DEPTH|(stencil?FBO_RB_STENCIL:0), &hud, 1, r_nulltex, vid.pixelwidth, vid.pixelheight, 0);
+	GLBE_FBO_SetWindow(&s->hudfbo, true);
+	GLBE_FBO_Push(NULL);
+	GL_ForceDepthWritable();
+	qglClearColor(0, 0, 0, 0);
+	qglClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | (stencil?GL_STENCIL_BUFFER_BIT:0));
+}
+
+qboolean GL_LateWarp2_OwnsSwap(void)
+{
+	return lw2.engaged;
+}
+qboolean GL_LateWarp2_Engaged(void)
+{
+	return lw2.engaged;
+}
+
+/*The top of every non-pump refresh (gl_rmain.c GL_LateWarp_FrameReset): engages or disengages; engaged, this refresh's
+  set is the window from here.*/
+qboolean GL_LateWarp2_Refresh(void)
+{
+	unsigned char *shot = __atomic_load_n(&lw2.shotbuf, __ATOMIC_ACQUIRE);
+	if (shot)
+	{	//the presenter's picture, written here (rows bottom-up: a negative stride, as GLVID_GetRGBInfo hands it over)
+		void *buf = shot;
+		if (SCR_ScreenShot(lw2.shotname, FS_GAMEONLY, &buf, 1, -lw2.shotw * 4, lw2.shotw, lw2.shoth, PTI_RGBA8, false))
+			Con_Printf("r_latewarp_shot: wrote %s (%ix%i)\n", lw2.shotname, lw2.shotw, lw2.shoth);
+		__atomic_store_n(&lw2.shotbuf, NULL, __ATOMIC_RELEASE);
+		BZ_Free(shot);
+	}
+
+	latewarp2_stats = LW2_Stats;	//r_latewarp_stats says why 2 stands aside too
+	latewarp2_shot = LW2_Shot;
+	lw2.lastwhy = LateWarp2_Gate(LW2_Supported());
+	if (lw2.lastwhy == LW_WARPED && !lw2.engaged)
+		LW2_Engage();
+	else if (lw2.lastwhy != LW_WARPED && lw2.engaged)
+		LW2_Disengage();
+	if (!lw2.engaged)
+		return false;
+	LW2_BindBack();
+	return true;
+}
+//after SCR_SetUpToDrawConsole's r_clear (an opaque clear of "the window"): the HUD layer transparent again
+void GL_LateWarp2_FrameBegin(void)
+{
+	GL_ForceDepthWritable();
+	qglClearColor(0, 0, 0, 0);
+	qglClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | (Sh_StencilShadowsActive()?GL_STENCIL_BUFFER_BIT:0));
+}
+
+/*The main view's finished passes go to this set's scene target; its depth (the viewmodel hold reads it) is copied into
+  the set, since rt/$lastgameviewdepth is drawn over by the next frame while the presenter may still show this one.*/
+void GL_LateWarp2_SceneBegin(texid_t depth)
+{
+	lw2set_t *s = &lw2.set[lw2.back];
+	s->scene = R2D_RT_Configure(s->scenename, vid.pixelwidth, vid.pixelheight, LW2_Format(), RT_IMAGEFLAGS);
+	s->depth = r_nulltex;
+	s->hasdepth = false;
+	if (TEXVALID(depth))
+	{	//same format both ends; NEAREST scales it when r_renderscale drew the view at another size
+		int old;
+		s->depth = R2D_RT_Configure(s->depthname, vid.pixelwidth, vid.pixelheight, depth->format, IF_NOMIPMAP|IF_CLAMP|IF_NEAREST|IF_RENDERTARGET);
+		old = GLBE_FBO_Update(&lw2.srcdepthfbo, 0, NULL, 0, depth, depth->width, depth->height, 0);
+		GLBE_FBO_Update(&s->depthfbo, 0, NULL, 0, s->depth, vid.pixelwidth, vid.pixelheight, 0);
+		qglBindFramebufferEXT(GL_READ_FRAMEBUFFER, lw2.srcdepthfbo.fbo);
+		qglBlitFramebufferEXT(0, 0, depth->width, depth->height, 0, 0, vid.pixelwidth, vid.pixelheight, GL_DEPTH_BUFFER_BIT, GL_NEAREST);
+		GLBE_FBO_Pop(old);	//both binding points back to what was bound
+		s->hasdepth = true;
+	}
+	GLBE_FBO_Update(&s->scenefbo, 0, &s->scene, 1, r_nulltex, vid.pixelwidth, vid.pixelheight, 0);
+	GLBE_FBO_SetWindow(&s->scenefbo, false);
+	GLBE_FBO_Push(NULL);
+}
+void GL_LateWarp2_SceneEnd(void)
+{
+	lw2set_t *s = &lw2.set[lw2.back];
+	if (R2D_Flush)
+		R2D_Flush();
+	GLBE_FBO_SetWindow(&s->hudfbo, true);
+	GLBE_FBO_Push(NULL);	//bound whatever the post-process chain left bound
+}
+//before the swap (gl_rmain.c GL_LateWarp_Composite): what the presenter needs of this frame
+void GL_LateWarp2_FrameSnapshot(void)
+{
+	LateWarp_Snapshot(&lw2.set[lw2.back].snap);
+	LateWarp_FrameAbort();
+}
+//WL_SwapBuffers: this frame becomes the presenter's; the set that waited in the middle becomes the main thread's
+void GL_LateWarp2_Publish(void)
+{
+	lw2set_t *s = &lw2.set[lw2.back];
+	int old;
+	if (R2D_Flush)
+		R2D_Flush();
+	s->counts[0] = lw2.framestart[0];
+	s->counts[1] = lw2.framestart[1];
+	s->framefence = qglFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+	qglFlush();
+	Sys_LockMutex(lw2.lock);
+	old = lw2.middle;
+	lw2.middle = lw2.back | LW2_FRESH;
+	Sys_UnlockMutex(lw2.lock);
+	lw2.back = old & 3;
+	lw2.published++;
+	LW2_BindBack();	//a loading pump draws and swaps with no refresh top in between
+}
+//GL_ShutdownPostProcessing (GL still up); WL_DeInit calls it again as a safety net, when only a running presenter matters
+void GL_LateWarp2_Shutdown(void)
+{
+	int i;
+	LW2_Disengage();
+	for (i = 0; i < LW2_SETS; i++)
+	{
+		if (lw2.set[i].hudfbo.fbo) GLBE_FBO_Destroy(&lw2.set[i].hudfbo);
+		if (lw2.set[i].scenefbo.fbo) GLBE_FBO_Destroy(&lw2.set[i].scenefbo);
+		if (lw2.set[i].depthfbo.fbo) GLBE_FBO_Destroy(&lw2.set[i].depthfbo);
+	}
+	if (lw2.srcdepthfbo.fbo)
+		GLBE_FBO_Destroy(&lw2.srcdepthfbo);
+}
+#else
+//builds without the GL/EGL/Wayland trio: r_latewarp 2 acts as 1
+qboolean GL_LateWarp2_Refresh(void) { return false; }
+qboolean GL_LateWarp2_Engaged(void) { return false; }
+qboolean GL_LateWarp2_OwnsSwap(void) { return false; }
+void GL_LateWarp2_FrameBegin(void) {}
+void GL_LateWarp2_SceneBegin(texid_t depth) {}
+void GL_LateWarp2_SceneEnd(void) {}
+void GL_LateWarp2_FrameSnapshot(void) {}
+void GL_LateWarp2_Publish(void) {}
+void GL_LateWarp2_Shutdown(void) {}
+void LW2_ForwardMouse(float dx, float dy) { IN_MouseMove(0, false, dx, dy, 0, 0); }	//(never enabled without the trio)
+void LW2_DrainForwarded(void) {}
+void LW2_MarkFrameStart(void) {}
+#endif

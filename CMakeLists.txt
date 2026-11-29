@@ -706,6 +706,7 @@ SET(FTE_GL_FILES
 	engine/gl/gl_bloom.c
 	engine/gl/gl_draw.c
 	engine/gl/gl_rmain.c
+	engine/gl/gl_latewarp2.c
 	engine/gl/gl_rmisc.c
 	engine/gl/gl_rsurf.c
 	engine/gl/gl_screen.c

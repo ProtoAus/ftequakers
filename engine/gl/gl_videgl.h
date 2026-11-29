@@ -34,6 +34,13 @@ extern qboolean egl_backendpacing;	//swap interval 0 whatever vid_vsync says (EG
 
 qboolean EGL_InitDisplay (rendererstate_t *info, int eglplat, void *ndpy, EGLNativeDisplayType dpyid, EGLConfig *outconfig);
 qboolean EGL_InitWindow (rendererstate_t *info, int eglplat, void *nwindow, EGLNativeWindowType windowid, EGLConfig cfg);
+//FTESurf Patch 1928: r_latewarp 2's presenter context (gl_videgl.c)
+qboolean EGL_PresenterAvailable(void);
+qboolean EGL_PresenterBegin(void);		//main thread: shared context made, main context let go of the window
+void EGL_PresenterEnd(void);			//main thread: window back, shared context gone
+qboolean EGL_PresenterMakeCurrent(qboolean on, int swapinterval);	//presenter thread
+void EGL_PresenterSwap(void);			//presenter thread
+void EGL_PresenterSize(int *w, int *h);	//presenter thread
 //qboolean EGL_Init (rendererstate_t *info, unsigned char *palette, int eglplatform, void *nwindow, void *ndpy, EGLNativeWindowType owindow, EGLNativeDisplayType odpy);
 
 //once you've created an egl display and got an egl config, some windowing systems require querying said egl config to create the window properly.
