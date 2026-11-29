@@ -1,5 +1,32 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 1936 - Every frame cap stays at the movement tick rate unless the server runs sv_cheats 1 (engine client/cl_main.c)
+
+**Problem.** Lex, 29 Nov: Patch 1472 raises a cl_maxfps under the tick rate to it (1 frame = 1 tick: 66.67 on surf); check
+it holds on 100-tick bhop, and cl_idlefps (60 by default, used while the window is unfocused) "lowers your fps to bad
+levels". Both should stay at the tick rate or above, and go lower only with sv_cheats 1.
+
+**Audit.** CL_MaxFPSFloor reads the tick rate from serverinfo pm_ticrate, which the gamemode ruleset sets for bhop maps on
+any server (cfg/lobby/mode_bhop.cfg: pm_ticrate 0.01, local games too: "Momentum movement: 100 Hz tick"), so cl_maxfps was
+already floored at 100 there. It was applied to cl_maxfps and sys_framepacing's grid only: Host_Frame's unfocused cap
+(cl_idlefps) returned early under it, and a minimized window ran at 10 fps. Neither knew about sv_cheats.
+
+**Change.** CL_MaxFPSFloor also floors cl_idlefps's interval and the minimized 10 fps (in a Source/AG game; menus, demos and
+other movement unchanged). It returns the requested rate untouched when the server runs sv_cheats 1: cls.allow_cheats (the
+client's server-derived allowance; "strict" clears it) AND the server's *cheats star key (or a local server's sv_cheats
+cvar). cls.allow_cheats alone is true in every single-player game, so a plain local game keeps the floor. Cvar help text says so.
+
+**Verified.** Headless labwc, dedicated server, sv_cheats toggled by rcon, frames counted over 4.4 s (r_latewarp_stats):
+bhop_eazy (100 tick): cl_maxfps 30 -> 100 fps, with sv_cheats 1 -> 30; unfocused (window iconified) with cl_idlefps 60 ->
+100, with sv_cheats 1 -> 60. surf_mesa (66.67 tick): cl_maxfps 30 -> 66.4, with sv_cheats 1 -> 30; unfocused -> 76.8 (above
+66.67: cl_idlefps's own pacing credits up to 2 ms of spare a frame, 1/(15-2 ms); with sv_cheats 1, idle 60 gives 68 the
+same way). worldofsurf-62: lifting the floor under sv_cheats is fine, keyed on cls.allow_cheats. linux64 m-rel: no new
+warnings.
+
+**Limits.** The minimized cap was not rig-tested (Wayland never reports minimized); vsync on a display under the tick rate
+still limits frames to the display. A local game of bhop_eazy in the headless rig stalls at "Receiving map info" after the
+published-zones restart -- the 0.1.76 binary does the same, so it is not this patch; the dedicated server was used instead.
+
 ## Patch 1932 - Automatic Source episode mounts and explicitly rooted prop materials (engine/common/fs.c, plugins/hl2/mod_hl2.c)
 
 **Problem.** `surf_rampbug` references Episode One's `tile/tilefloor010c` even with CS:S installed; unlike Momentum, the automatic Source base mounted only `hl2_dir.vpk`. Three `surf_hallow` models embed a `materials/butterfly/...` name alongside a `$cdmaterials` directory; joining those names hides the VMTs already in the BSP.
