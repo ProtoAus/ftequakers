@@ -9,16 +9,19 @@
 //y up, z 1 when fully screen-aligned (orientation 1); 0,0,0 for a sprite or shape the map fixed in
 //place, whose corner is already in v_position.
 //MAXD/FADE are cl_detaildist/cl_detailfade after env_detail_controller: alpha falls off in squared
-//distance from (MAXD-FADE)^2 to MAXD^2 (SortSpritesBackToFront).  Cut by a dither instead of blended,
-//so the cells need no back-to-front sort; the texture's own alpha is tested at MASK.
+//distance from (MAXD-FADE)^2 to MAXD^2. Dither coverage so cells need no back-to-front sort.
+//An explicitly translucent atlas contributes sampled opacity; authored cutouts still test at MASK.
 #ifndef MAXD
 #define MAXD 1200.0
 #endif
 #ifndef FADE
 #define FADE 400.0
 #endif
+#if !defined(TEXOPACITY) || defined(MASK)
+#define DETAIL_MASKED
 #ifndef MASK
 #define MASK 0.5
+#endif
 #endif
 
 #include "sys/fog.h"
@@ -53,6 +56,7 @@ void main ()
 void main ()
 {
 	vec4 c = texture2D(s_diffuse, tex_c);
+#ifdef DETAIL_MASKED
 #ifdef FTE_ALPHACOVERAGE	// FTESurf Patch 1262, as vmt/lightmapped
 	float a2c = (c.a - float(MASK)) / max(fwidth(c.a), 0.0001) + 0.5;
 	if (e_alphacoverage > 0.0 ? a2c <= 0.0 : c.a < float(MASK))
@@ -61,11 +65,16 @@ void main ()
 	if (c.a < float(MASK))
 		discard;
 #endif
-	//interleaved-gradient noise as the fade's threshold
-	if (vex_color.a < 1.0 && vex_color.a <= fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))))
+#endif
+	float coverage = vex_color.a;
+#ifdef TEXOPACITY
+	coverage *= c.a;
+#endif
+	//One threshold for opacity and distance so both attenuate coverage independently.
+	if (coverage < 1.0 && coverage <= fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))))
 		discard;
 	gl_FragColor = fog4(vec4(c.rgb * vex_color.rgb, 1.0));
-#ifdef FTE_ALPHACOVERAGE
+#if defined(DETAIL_MASKED) && defined(FTE_ALPHACOVERAGE)
 	if (e_alphacoverage > 0.0)
 		gl_FragColor.a = min(a2c, 1.0);
 #endif

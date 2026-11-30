@@ -6232,6 +6232,7 @@ static qboolean Mat_VMT_DetailScript(const char *args, char *script, size_t size
 	vmtstate_t *st;
 	const char *s = strchr(args, '/'), *mat = s ? strchr(s + 1, '/') : NULL;
 	float maxd = atof(args), fade = s ? atof(s + 1) : 0;
+	char maskarg[64] = "";
 	qboolean ok;
 
 	if (!mat || maxd <= 0)
@@ -6240,11 +6241,19 @@ static qboolean Mat_VMT_DetailScript(const char *args, char *script, size_t size
 	memset(st, 0, sizeof(*st));
 	ok = VMT_ReadVMT(mat + 1, st) && *st->tex[0].name;
 	if (ok)
+	{
+		// Detail cells write depth and aren't sorted per sprite. Represent authored
+		// translucency as coverage, not as a blend pass; keep legacy masking for
+		// atlases with no alpha mode, and don't infer translucency from VTF alpha.
+		if (st->alphatest)
+			Q_snprintfz(maskarg, sizeof(maskarg), "#MASK=%f", st->alphatestref > 0 ? st->alphatestref : 0.5f);
 		Q_snprintfz(script, size,
-			"\tprogram \"vmt/detail#MAXD=%g#FADE=%g\"\n"
+			"\tprogram \"vmt/detail#MAXD=%g#FADE=%g%s%s\"\n"
 			"\tdiffusemap \"%s%s.vtf\"\n"
 			"\tcull disable\n\tsurfaceparm nodlight\n\tsurfaceparm noshadows\n\tsurfaceparm nomarks\n"
-			"}\n", maxd, fade, strcmp(st->tex[0].name, "materials/")?"materials/":"", st->tex[0].name);
+			"}\n", maxd, fade, st->translucent_vmt && !st->additive ? "#TEXOPACITY" : "", maskarg,
+			strcmp(st->tex[0].name, "materials/") ? "materials/" : "", st->tex[0].name);
+	}
 	if (st->sourcefile)
 		plugfuncs->Free(st->sourcefile);
 	plugfuncs->Free(st);
