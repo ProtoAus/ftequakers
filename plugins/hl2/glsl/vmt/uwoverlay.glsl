@@ -1,8 +1,6 @@
 !!ver 110
 !!samps screen=0 bump=1
 
-#include "sys/defs.h"
-
 // FTESurf Patch 1013: Source's $underwateroverlay, a Refract material over the whole screen while
 // the eye is in that water, drawn as the post-process in place of underwaterwarp. refract.glsl's
 // warp, blur and tint (Patch 866), sampling the scene ($sourcecolour) instead of a screen copy.
@@ -20,7 +18,10 @@
 varying vec2 stc;
 varying vec2 btc;
 
+uniform float e_time;
+
 #ifdef VERTEX_SHADER
+attribute vec2 v_texcoord;
 void main()
 {
 	stc = vec2(v_texcoord.x, 1.0 - v_texcoord.y);	// $sourcecolour is an FBO: other way up (ccorrect.glsl)
@@ -30,6 +31,7 @@ void main()
 #endif
 
 #ifdef FRAGMENT_SHADER
+// The post-process uniform is uploaded as a vec4, as in underwaterwarp.glsl.
 uniform vec4 e_rendertexturescale;
 void main()
 {

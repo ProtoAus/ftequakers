@@ -68,7 +68,7 @@ static void R_SceneDepthDrawn(int v)
 extern cvar_t	r_colourcorrection;	//FTESurf Patch 288
 extern cvar_t	r_postprocess;		//FTESurf Patch 1459
 extern cvar_t	r_underwateroverlay;	//FTESurf Patch 1013
-static qboolean r_uwnowarp;	//FTESurf Patch 1013: a Source volume with no overlay draws neither warp
+static qboolean r_uwnowarp;	// Suppress the legacy underwater projection warp.
 static shader_t *cc_warned;			//Patch 290: last grade shader we complained about
 extern cvar_t	r_hdr_framebuffer;
 extern cvar_t	r_exposure, r_autoexposure_sky, r_autoexposure_current, r_autoexposure, r_autoexposure_min, r_autoexposure_max, r_autoexposure_rate, r_autoexposure_target, r_autoexposure_bright, r_autoexposure_minavg, r_autoexposure_hdrsat;	//FTESurf Patch 1764/1775
@@ -3212,21 +3212,23 @@ void GLR_RenderView (void)
 	if (r_refdef.flags & RDF_UNDERWATER)
 	{
 		extern cvar_t r_projection;
-		//FTESurf Patch 1013: a Source water volume draws its $underwateroverlay, or no warp when it has none
-		//(the hl2 plugin names it per frame). A shader that cannot draw keeps the engine's warp (Patch 290).
-		//"none" leaves RDF_UNDERWATER set: the fog choice below reads it.
-		if (*r_underwateroverlay.string && cl.worldmodel && (cl.worldmodel->engineflags & MDLF_SOURCEBSP))
+		if (cl.worldmodel && (cl.worldmodel->engineflags & MDLF_SOURCEBSP))
 		{
-			if (!strcmp(r_underwateroverlay.string, "none"))
-				r_uwnowarp = true;
-			else
+			// Only an authored overlay may warp a Source view. Leave immersion set for fog.
+			uwpostproc = NULL;
+			if (!r_uwnowarp && r_waterwarp.value > 0 && !r_projection.ival &&
+				*r_underwateroverlay.string && strcmp(r_underwateroverlay.string, "none"))
 			{
 				shader_t *s = R_RegisterCustom(NULL, r_underwateroverlay.string, SUF_NONE, NULL, NULL);
 				if (s && s->prog && s->numpasses)
 					uwpostproc = s;
 			}
+			// Do not fall back to FOV warp if the view cannot run post-processing.
+			r_uwnowarp = true;
+			if (uwpostproc)
+				r_refdef.flags |= RDF_WATERWARP;
 		}
-		if (!r_waterwarp.value || r_projection.ival)
+		else if (!r_waterwarp.value || r_projection.ival)
 			r_refdef.flags &= ~RDF_UNDERWATER;	//no warp at all
 		else if (r_waterwarp.value > 0 && uwpostproc && !r_uwnowarp)
 			r_refdef.flags |= RDF_WATERWARP;	//try fullscreen warp instead if we can
@@ -3243,8 +3245,7 @@ void GLR_RenderView (void)
 		int fogtype = ((sourcewater || (r_refdef.flags & RDF_UNDERWATER)) && cl.fog[FOGTYPE_WATER].density)?FOGTYPE_WATER:FOGTYPE_AIR;
 		CL_BlendFog(&r_refdef.globalfog, &cl.oldfog[fogtype], realtime, &cl.fog[fogtype]);
 
-		//A cheap fallback for Source water without authored material fog. Do not
-		//tie immersion to RDF_UNDERWATER: r_waterwarp 0 clears that effect flag.
+		// A cheap fallback for Source water without authored material fog.
 		if (sourcewater && !cl.fog[FOGTYPE_WATER].density && Cvar_VariableValue("vbsp_fog"))
 		{
 			VectorSet(r_refdef.globalfog.colour, 0.055f, 0.18f, 0.20f);

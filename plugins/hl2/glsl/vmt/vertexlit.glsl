@@ -764,9 +764,8 @@ uniform float cvar_r_autoexposure_sky;	//FTESurf Patch 1811: Source exposes the 
 	//FTESurf Patch 255: was #if 1, so the fog branch was dead and EVERY Source
 	//prop drew unfogged. NOFOG was declared above and never used; animated,
 	//lightmapped and transition all spell this test the same way. See P255.
-	#ifdef NOFOG
-		gl_FragColor = diffuse_f;
-	#else
+	vec4 outcol = diffuse_f;
+	#ifndef NOFOG
 		//FTESurf Patch 299: fog the COLOUR, and leave the alpha to the blender.
 		//
 		//fog4() is `vec4(fog3(rgb), 1.0) * regularcolour.a` (gl_vidcommon.c:1887)
@@ -804,27 +803,31 @@ uniform float cvar_r_autoexposure_sky;	//FTESurf Patch 1811: Source exposes the 
 		//
 		//hl2_fog_alphamul 1 restores fog4() exactly, bit-for-bit.
 		#if #include "cvar/hl2_fog_alphamul"
-			gl_FragColor = fog4(diffuse_f);
-		#else
-			gl_FragColor = vec4(fog3(diffuse_f.rgb), diffuse_f.a);
+			#define VMT_LEGACY_FOG_ALPHA
+			outcol = fog4(outcol);
 		#endif
 	#endif
 #if defined(MASKLT) && defined(FTE_ALPHACOVERAGE)
 	if (e_alphacoverage > 0.0)
-		gl_FragColor.a = min(a2c, 1.0);
+		outcol.a = min(a2c, 1.0);
 #endif
 	//FTESurf Patch 1814: an alpha-blended pass blended as in linear light (GLBE_LinearBlend): the colour and alpha that make
 	//the blender's mix of display values linear light's exactly over black and over white (within ~0.05 between)
 	if (e_linearout > 0.5)
 	{
-		vec3 s = max(gl_FragColor.rgb, vec3(0.0));
-		float a = clamp(gl_FragColor.a, 0.0, 1.0);
+		vec3 s = max(outcol.rgb, vec3(0.0));
+		float a = clamp(outcol.a, 0.0, 1.0);
 		vec3 l = a * mix(s / 12.92, pow((s + 0.055) / 1.055, vec3(2.4)), step(0.04045, s));
 		vec3 l1 = l + (1.0 - a);
 		vec3 g0 = mix(l * 12.92, 1.055 * pow(l, vec3(1.0/2.4)) - 0.055, step(0.0031308, l));
 		vec3 g1 = mix(l1 * 12.92, 1.055 * pow(l1, vec3(1.0/2.4)) - 0.055, step(0.0031308, l1));
 		float ap = clamp(1.0 - dot(g1 - g0, vec3(0.2126, 0.7152, 0.0722)), 1e-3, 1.0);
-		gl_FragColor = vec4(g0 / ap, ap);
+		outcol = vec4(g0 / ap, ap);
 	}
+#if !defined(NOFOG) && !defined(VMT_LEGACY_FOG_ALPHA)
+	// Keep fully fogged translucent props neutral against a fogged backdrop.
+	outcol.rgb = fog3(outcol.rgb);
+#endif
+	gl_FragColor = outcol;
 	}
 #endif

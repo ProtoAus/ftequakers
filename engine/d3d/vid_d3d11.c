@@ -1700,7 +1700,8 @@ static void D3D11_SetupViewPort(void)
 	fovv_x = r_refdef.fovv_x;
 	fovv_y = r_refdef.fovv_y;
 
-	if ((r_refdef.flags & RDF_UNDERWATER) && !(r_refdef.flags & RDF_WATERWARP))
+	if ((r_refdef.flags & RDF_UNDERWATER) && !(r_refdef.flags & RDF_WATERWARP) &&
+		!(cl.worldmodel && (cl.worldmodel->engineflags & MDLF_SOURCEBSP)))
 	{
 		fov_x *= 1 + (((sin(cl.time * 4.7) + 1) * 0.015) * r_waterwarp.value);
 		fov_y *= 1 + (((sin(cl.time * 3.0) + 1) * 0.015) * r_waterwarp.value);
@@ -1749,7 +1750,8 @@ static void	(D3D11_R_RenderView)				(void)
 			else
 				r_refdef.flags &= ~RDF_UNDERWATER;
 		}
-		if (r_refdef.flags & RDF_UNDERWATER)
+		// Source views keep immersion for fog without using Quake warp.
+		if ((r_refdef.flags & RDF_UNDERWATER) && !(cl.worldmodel && (cl.worldmodel->engineflags & MDLF_SOURCEBSP)))
 		{
 			extern cvar_t r_projection;
 			if (!r_waterwarp.value || r_projection.ival)

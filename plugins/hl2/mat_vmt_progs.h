@@ -618,36 +618,37 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "#endif\n"
 "diffuse_f.a *= float(ALPHA) * e_colourident.a;\n"
 
-"#ifdef NOFOG\n"
-"gl_FragColor = diffuse_f;\n"
-"#else\n"
-//FTESurf Patch 299: fog the colour, leave the alpha to the blender.
-//fog4() multiplies by regularcolour.a, which on a Source material is a
-//MASK ($basealphaenvmapmask and friends), not opacity.  Reasoning and
-//measurements in vertexlit.glsl.  hl2_fog_alphamul 1 restores fog4().
+"vec4 outcol = diffuse_f;\n"
+"#ifndef NOFOG\n"
+// Preserve the opt-in legacy alpha-multiplied fog path (Patch 299).
 "#if #include \"cvar/hl2_fog_alphamul\"\n"
-"gl_FragColor = fog4(diffuse_f);\n"
-"#else\n"
-"gl_FragColor = vec4(fog3(diffuse_f.rgb), diffuse_f.a);\n"
+"#define VMT_LEGACY_FOG_ALPHA\n"
+"outcol = fog4(outcol);\n"
 "#endif\n"
 "#endif\n"
 "#if defined(MASKLT) && defined(FTE_ALPHACOVERAGE)\n"
 "if (e_alphacoverage > 0.0)\n"
-"gl_FragColor.a = min(a2c, 1.0);\n"
+"outcol.a = min(a2c, 1.0);\n"
 "#endif\n"
 //FTESurf Patch 1814: an alpha-blended pass blended as in linear light (GLBE_LinearBlend): the colour and alpha that make
 //the blender's mix of display values linear light's exactly over black and over white (within ~0.05 between)
 "if (e_linearout > 0.5)\n"
 "{\n"
-"vec3 s = max(gl_FragColor.rgb, vec3(0.0));\n"
-"float a = clamp(gl_FragColor.a, 0.0, 1.0);\n"
+"vec3 s = max(outcol.rgb, vec3(0.0));\n"
+"float a = clamp(outcol.a, 0.0, 1.0);\n"
 "vec3 l = a * mix(s / 12.92, pow((s + 0.055) / 1.055, vec3(2.4)), step(0.04045, s));\n"
 "vec3 l1 = l + (1.0 - a);\n"
 "vec3 g0 = mix(l * 12.92, 1.055 * pow(l, vec3(1.0/2.4)) - 0.055, step(0.0031308, l));\n"
 "vec3 g1 = mix(l1 * 12.92, 1.055 * pow(l1, vec3(1.0/2.4)) - 0.055, step(0.0031308, l1));\n"
 "float ap = clamp(1.0 - dot(g1 - g0, vec3(0.2126, 0.7152, 0.0722)), 1e-3, 1.0);\n"
-"gl_FragColor = vec4(g0 / ap, ap);\n"
+"outcol = vec4(g0 / ap, ap);\n"
 "}\n"
+"#if !defined(NOFOG) && !defined(VMT_LEGACY_FOG_ALPHA)\n"
+// Fog the blend result, not its inputs: at full fog the pass must blend
+// the fog colour over itself, never brighten the receiving surface.
+"outcol.rgb = fog3(outcol.rgb);\n"
+"#endif\n"
+"gl_FragColor = outcol;\n"
 "}\n"
 "#endif\n"
 },
@@ -2281,9 +2282,8 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 //FTESurf Patch 255: was #if 1, so the fog branch was dead and EVERY Source
 //prop drew unfogged. NOFOG was declared above and never used; animated,
 //lightmapped and transition all spell this test the same way. See P255.
-"#ifdef NOFOG\n"
-"gl_FragColor = diffuse_f;\n"
-"#else\n"
+"vec4 outcol = diffuse_f;\n"
+"#ifndef NOFOG\n"
 //FTESurf Patch 299: fog the COLOUR, and leave the alpha to the blender.
 //
 //fog4() is `vec4(fog3(rgb), 1.0) * regularcolour.a` (gl_vidcommon.c:1887)
@@ -2321,28 +2321,32 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 //
 //hl2_fog_alphamul 1 restores fog4() exactly, bit-for-bit.
 "#if #include \"cvar/hl2_fog_alphamul\"\n"
-"gl_FragColor = fog4(diffuse_f);\n"
-"#else\n"
-"gl_FragColor = vec4(fog3(diffuse_f.rgb), diffuse_f.a);\n"
+"#define VMT_LEGACY_FOG_ALPHA\n"
+"outcol = fog4(outcol);\n"
 "#endif\n"
 "#endif\n"
 "#if defined(MASKLT) && defined(FTE_ALPHACOVERAGE)\n"
 "if (e_alphacoverage > 0.0)\n"
-"gl_FragColor.a = min(a2c, 1.0);\n"
+"outcol.a = min(a2c, 1.0);\n"
 "#endif\n"
 //FTESurf Patch 1814: an alpha-blended pass blended as in linear light (GLBE_LinearBlend): the colour and alpha that make
 //the blender's mix of display values linear light's exactly over black and over white (within ~0.05 between)
 "if (e_linearout > 0.5)\n"
 "{\n"
-"vec3 s = max(gl_FragColor.rgb, vec3(0.0));\n"
-"float a = clamp(gl_FragColor.a, 0.0, 1.0);\n"
+"vec3 s = max(outcol.rgb, vec3(0.0));\n"
+"float a = clamp(outcol.a, 0.0, 1.0);\n"
 "vec3 l = a * mix(s / 12.92, pow((s + 0.055) / 1.055, vec3(2.4)), step(0.04045, s));\n"
 "vec3 l1 = l + (1.0 - a);\n"
 "vec3 g0 = mix(l * 12.92, 1.055 * pow(l, vec3(1.0/2.4)) - 0.055, step(0.0031308, l));\n"
 "vec3 g1 = mix(l1 * 12.92, 1.055 * pow(l1, vec3(1.0/2.4)) - 0.055, step(0.0031308, l1));\n"
 "float ap = clamp(1.0 - dot(g1 - g0, vec3(0.2126, 0.7152, 0.0722)), 1e-3, 1.0);\n"
-"gl_FragColor = vec4(g0 / ap, ap);\n"
+"outcol = vec4(g0 / ap, ap);\n"
 "}\n"
+"#if !defined(NOFOG) && !defined(VMT_LEGACY_FOG_ALPHA)\n"
+// Keep fully fogged translucent props neutral against a fogged backdrop.
+"outcol.rgb = fog3(outcol.rgb);\n"
+"#endif\n"
+"gl_FragColor = outcol;\n"
 "}\n"
 "#endif\n"
 },
@@ -5059,8 +5063,6 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "!!ver 110\n"
 "!!samps screen=0 bump=1\n"
 
-"#include \"sys/defs.h\"\n"
-
 // FTESurf Patch 1013: Source's $underwateroverlay, a Refract material over the whole screen while
 // the eye is in that water, drawn as the post-process in place of underwaterwarp. refract.glsl's
 // warp, blur and tint (Patch 866), sampling the scene ($sourcecolour) instead of a screen copy.
@@ -5078,7 +5080,10 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "varying vec2 stc;\n"
 "varying vec2 btc;\n"
 
+"uniform float e_time;\n"
+
 "#ifdef VERTEX_SHADER\n"
+"attribute vec2 v_texcoord;\n"
 "void main()\n"
 "{\n"
 "stc = vec2(v_texcoord.x, 1.0 - v_texcoord.y); // $sourcecolour is an FBO: other way up (ccorrect.glsl)\n"
@@ -5088,6 +5093,7 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "#endif\n"
 
 "#ifdef FRAGMENT_SHADER\n"
+// The post-process uniform is uploaded as a vec4, as in underwaterwarp.glsl.
 "uniform vec4 e_rendertexturescale;\n"
 "void main()\n"
 "{\n"

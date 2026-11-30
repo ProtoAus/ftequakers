@@ -611,35 +611,36 @@ uniform float cvar_r_renderscale;
 	#endif
 		diffuse_f.a *= float(ALPHA) * e_colourident.a;
 
-	#ifdef NOFOG
-		gl_FragColor = diffuse_f;
-	#else
-		//FTESurf Patch 299: fog the colour, leave the alpha to the blender.
-		//fog4() multiplies by regularcolour.a, which on a Source material is a
-		//MASK ($basealphaenvmapmask and friends), not opacity.  Reasoning and
-		//measurements in vertexlit.glsl.  hl2_fog_alphamul 1 restores fog4().
-		#if #include "cvar/hl2_fog_alphamul"
-			gl_FragColor = fog4(diffuse_f);
-		#else
-			gl_FragColor = vec4(fog3(diffuse_f.rgb), diffuse_f.a);
-		#endif
+	vec4 outcol = diffuse_f;
+#ifndef NOFOG
+	// Preserve the opt-in legacy alpha-multiplied fog path (Patch 299).
+	#if #include "cvar/hl2_fog_alphamul"
+		#define VMT_LEGACY_FOG_ALPHA
+		outcol = fog4(outcol);
 	#endif
+#endif
 #if defined(MASKLT) && defined(FTE_ALPHACOVERAGE)
 	if (e_alphacoverage > 0.0)
-		gl_FragColor.a = min(a2c, 1.0);
+		outcol.a = min(a2c, 1.0);
 #endif
 	//FTESurf Patch 1814: an alpha-blended pass blended as in linear light (GLBE_LinearBlend): the colour and alpha that make
 	//the blender's mix of display values linear light's exactly over black and over white (within ~0.05 between)
 	if (e_linearout > 0.5)
 	{
-		vec3 s = max(gl_FragColor.rgb, vec3(0.0));
-		float a = clamp(gl_FragColor.a, 0.0, 1.0);
+		vec3 s = max(outcol.rgb, vec3(0.0));
+		float a = clamp(outcol.a, 0.0, 1.0);
 		vec3 l = a * mix(s / 12.92, pow((s + 0.055) / 1.055, vec3(2.4)), step(0.04045, s));
 		vec3 l1 = l + (1.0 - a);
 		vec3 g0 = mix(l * 12.92, 1.055 * pow(l, vec3(1.0/2.4)) - 0.055, step(0.0031308, l));
 		vec3 g1 = mix(l1 * 12.92, 1.055 * pow(l1, vec3(1.0/2.4)) - 0.055, step(0.0031308, l1));
 		float ap = clamp(1.0 - dot(g1 - g0, vec3(0.2126, 0.7152, 0.0722)), 1e-3, 1.0);
-		gl_FragColor = vec4(g0 / ap, ap);
+		outcol = vec4(g0 / ap, ap);
 	}
+#if !defined(NOFOG) && !defined(VMT_LEGACY_FOG_ALPHA)
+	// Fog the blend result, not its inputs: at full fog the pass must blend
+	// the fog colour over itself, never brighten the receiving surface.
+	outcol.rgb = fog3(outcol.rgb);
+#endif
+	gl_FragColor = outcol;
 	}
 #endif
