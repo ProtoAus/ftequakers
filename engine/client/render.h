@@ -418,6 +418,7 @@ typedef struct refdef_s
 	qboolean	insideportal;		/*a portal's view or one nested inside it*/
 	qboolean	skyroom_noleafsky;	/*FTESurf Patch 880: the hl2 plugin found this view's eye leaf without 3D sky in its PVS*/
 	qbyte		*sceneentvis;		/*FTESurf Patch 1698: this view's unclipped cluster PVS (PrepareFrame's entvis) for r_entpvs_source; NULL: none*/
+	qboolean	sourcewaterfog;		/*GL chose authored Source water fog for this view, not a CSQC override*/
 } refdef_t;
 
 extern	refdef_t	r_refdef;

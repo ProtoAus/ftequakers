@@ -1682,6 +1682,20 @@ static qboolean GLR_PortalScreenRectAt(batch_t *batch, int level, srect_t *out)
 	return false;
 }
 
+// A Source Water refraction looking out of the pool must render the far-side scene
+// in air fog. The water pass still fogs at the interface; keep fog over the full
+// distance for geometry drawn directly underwater. Do not apply this to glass,
+// mirrors or arbitrary portals just because the eye happens to be in water.
+static qboolean GLR_RefractIntoAir(const refdef_t *outer, const batch_t *batch, int portaltype, const plane_t *clip)
+{
+	// As in GLBE_WaterOtherShares, refraction depth distinguishes Source Water
+	// from reflective glass. This also works on a combined capture batch.
+	unsigned int flags = batch->shader->flags;
+	return outer->sourcewaterfog && !outer->recurse && outer->globalfog.density &&
+		portaltype == 3 && batch->ent == &r_worldentity && clip->normal[2] > 0.99f &&
+		(flags & SHADER_HASREFRACTDEPTH) && !(flags & (SHADER_HASPORTAL|SHADER_HASRIPPLEMAP));
+}
+
 float r_portalproj[16];	//FTESurf Patch 1475: the projection the last portal view rendered with (a mirror's is oblique)
 qboolean GLR_DrawPortal(batch_t *batch, batch_t **blist, batch_t *depthmasklist[2], int portaltype)
 {
@@ -1860,6 +1874,11 @@ qboolean GLR_DrawPortal(batch_t *batch, batch_t **blist, batch_t *depthmasklist[
 //			memset(newvis, 0xff, pvsbytes);
 		}
 		Matrix4x4_CM_ModelViewMatrixFromAxis(vmat, vpn, vright, vup, r_refdef.vieworg);
+		if (GLR_RefractIntoAir(&oldrefdef, batch, portaltype, &plane))
+		{
+			CL_BlendFog(&r_refdef.globalfog, &cl.oldfog[FOGTYPE_AIR], realtime, &cl.fog[FOGTYPE_AIR]);
+			r_refdef.sourcewaterfog = false;
+		}
 		break;
 
 	case 0:		/*q3 portal*/
@@ -3234,6 +3253,7 @@ void GLR_RenderView (void)
 			r_refdef.flags |= RDF_WATERWARP;	//try fullscreen warp instead if we can
 	}
 
+	r_refdef.sourcewaterfog = false;
 	if (!r_refdef.globalfog.density)
 	{
 		extern cvar_t r_fog_linear;
@@ -3244,6 +3264,7 @@ void GLR_RenderView (void)
 			(r_viewcontents & FTECONTENTS_WATER) && !(r_viewcontents & (FTECONTENTS_LAVA|FTECONTENTS_SLIME));
 		int fogtype = ((sourcewater || (r_refdef.flags & RDF_UNDERWATER)) && cl.fog[FOGTYPE_WATER].density)?FOGTYPE_WATER:FOGTYPE_AIR;
 		CL_BlendFog(&r_refdef.globalfog, &cl.oldfog[fogtype], realtime, &cl.fog[fogtype]);
+		r_refdef.sourcewaterfog = sourcewater && fogtype == FOGTYPE_WATER && r_fog_linear.ival;
 
 		// A cheap fallback for Source water without authored material fog.
 		if (sourcewater && !cl.fog[FOGTYPE_WATER].density && Cvar_VariableValue("vbsp_fog"))
