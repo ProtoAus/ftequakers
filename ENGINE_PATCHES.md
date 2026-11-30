@@ -1,5 +1,58 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 1947 - Preserve translucent Source detail sprites (hl2 plugin)
+
+**Problem.** The special detail-sprite shader hard-cut every atlas at alpha 0.5.
+Coast's grass atlas explicitly asks for translucency, and many of its filtered
+texels fall below that cutoff, so grass could appear sparse before reaching its
+actual distance fade.
+
+**Change.** For detail atlases explicitly marked `$translucent`, combine sampled
+texture opacity with the existing squared-distance coverage. Dither once rather
+than sorting/blending the cells; this approximates coverage, not full Source
+surface compositing. Authored `$alphatest` keeps its threshold (and existing
+alpha-to-coverage option); unmarked and additive atlases retain the fallback
+cutout. Cell culling, authored distances, no-shadow detail surfaces and ordinary
+model/shadow shaders are unchanged. Fiellu's CS:S foliage is an ordinary cutout
+prop and did not reproduce the reported transparency with its provider mounted;
+no foliage-specific model or global alpha override was needed.
+
+**Verified.** Native Linux GL on the actual maps and a four-opacity Coast card,
+including stock, custom cutout, mixed mask/opacity, near/fade/end/far, detail
+disable and restart controls. `tools/test_detail_opacity.py` exercises the script
+options and compiles the shader permutations. No claim of closed-Source pixel
+parity or support for previously unhandled detail material proxies/additive blend.
+
+Integrated 30 Nov 2026 with Patch 1944. That build compiled and passed its load probe, but this patch was not re-tested separately in it.
+
+## Patch 1944 - Blob-shadow crash, Source water haze and warp, additive fades, point-sampled textures, fingerless-glove skin (client renderer, hl2 plugin; game QC cl_knife_catalog.qc, knife_skin.glsl)
+
+**Problem.** Five client faults, each found and fixed in its own task root. (1) Both blob-shadow producers called the decal callback
+with its newer context fields (shader, flags, page, lighting, UV range) uninitialised, and `BE_GenPolyBatches` indexed the batch list
+by an unchecked shader sort; a released Linux crash decodes to that indexed read. (2) `r_shadows` 2.5 counted as mode 2, and other
+values above 1 went to the blob path as an opacity. (3) Source translucent passes fogged their colour before Patch 1814's linear-light conversion, so a fully
+fogged pass brightened the surface behind it. (4) `vmt/uwoverlay` failed to compile on NVIDIA GL (conflicting
+`e_rendertexturescale` declarations), and Source water fell back to Quake's whole-view warp. (5) An `AddA` particle whose fade went
+below zero darkened a float target. Also: point-sampled Source textures shimmered at range, and the bare skin under fingerless
+gloves drew black when another bare-arm texture won the path.
+
+**Change.** (1) `CL_Decal_InitStrips` initialises every producer and opens strips lazily; the sort is range-checked. (2) Only exactly 2
+selects shadow maps; the blob opacity is clamped to 0..1. (3) Fog is applied after the conversion (`hl2_fog_alphamul 1` keeps the old
+path). (4) `uwoverlay` declares what it uses; a Source map's water never uses the Quake warp, and only GL draws an authored overlay
+(Vulkan and D3D draw none). (5) Such particles are skipped when drawn; their simulated fade and lifetime are unchanged.
+Point-sampled VTFs keep nearest magnification but use a filtered minification footprint (`IF_POINTMIP`, GL only); Patch 1559's
+alpha-bearing NOMIP textures are unchanged. The bare-arm surface uses the mounted Legacy texture with `knife_skin`.
+
+**Verified.** Integrated on 6db7e5efc / 64a2dbe2 with P1930, P1947 and P1902: 146 compiler warnings before and after with the same list,
+all three VMs 0 warnings, and the regenerated `mat_vmt_progs.h` matches apart from its banner. Native NVIDIA GL, main against this build,
+same probe: main logs the `uwoverlay` compile error on `surf_tensor2` and this build does not; main curves the view underwater and
+this build does not; the forearm and fingers of glove row 37 are black on main and skin here. Both builds finished the nine-value
+`r_shadows` sequence on `surf_rampbug` and the loads of `surf_anubis`, `surf_fiellu` and `surf_pantheon_css`. NOT shown by this run:
+the blob-shadow crash (it did not recur in the author's control either; found by inspection), the haze fix (the pose is too dark to
+judge) and the particle fade; those rest on each author's own arms. `surf_despair`'s distant brick is visibly smoother, but the
+whole-frame difference between quarter-unit steps was mixed (2.78/2.99 on main, 3.10/2.58 here), so reduced shimmer is NOT
+confirmed here and the look awaits Lex. Vulkan compiled but was not run; D3D was neither built nor run.
+
 ## Patch 1943 - The HUD editor scrolls at full size, and the strafe bar has a width and a height (game QC only: cl_hudedit.qc, cl_hud.qc, sh_uikit.qc, sui_sys.qc)
 
 **Problem.** A player: hud_edit "becomes blurry" when its options open, and the strafe bar's width cannot be set. Since build 65 the panel halved its scale when an open pane made it taller than the window (16 px text to 8): at 1280x720 a pane of one or two options did it, at 1080p Display Info and Line labels did. The strafe bar was a fixed 260 x 6 units.
@@ -31,6 +84,24 @@
 **Change.** (1) Lobby QC, once a second: a real client whose userinfo `rate` is exactly `30000` and whose `*ver` names no `-patch-` tag or one below 1939 (the first tag carrying P1935's own migration) gets `forceinfokey(rate, lobby_ratelift)`, default 200000. Only the server's copy for that connection changes, never the player's config; any other value is left alone, and an old client cannot pick exactly 30000 on a lobby (29999 works). `lobby_ratelift 0` turns it off. (2) Two per-connection counters at the existing choke sites; `cmd rate` adds `Choked replies since connect: N by rate, M merged`. (3) `SV_PhaseNum` sends the shortest of `%.6g`/`%.7g`/`%.8g` that reads back through `stof` as the same float, else `%.9g`; the precision is kept per player and recounted only when the carry moves. Values under 1e-4 keep `%.9g`. (4) One `NET_RollRates` divides; the three copies call it.
 
 **Verified.** Linux dedicated server + headless clients over loopback UDP through a counting relay, isolated netns (rig in FTESurf-worktrees/netrate2-20261130-b7). (1) The released 0.1.76 client (`git-9196-patch-1916-10`, default 30000): `cmd rate` 200000 within a second, server log names the lift, its own `rate` cvar still `"30000" (default)`; `rate 25000` kept; `lobby_ratelift 0` control stayed 30000; a patch-1939 client's explicit `rate 30000` was kept. (2) `rate 2500`: 554 rate chokes in a 5 s arm, none after 200000. A relay sending upstream packets in back-to-back pairs: 167 merged, 0 rate, 66.7 up / 33.3 down pps at 200000. (3) Every float in [1e-4, 2000] (204 million) reads back identically through `strtof`, 0 mismatches. On `surf_gigapede` the spawn carry was `0.0120000103` -> `0.01200001`: 1 B a reply (22 -> 21 B stat), 3654 -> 3585 B/s. An exact 0.005 saves 8 B; a real cut needs a binary encoding (not done: protocol and replay gate). 0 prediction errors moving, new and 0.1.76 clients. (4) Client at 1.4 fps (700 ms frames, 1.4 s buckets): relay 1.428 pps; fixed `cl_status` 1.42857, 0.1.76 2.8. No production, Windows or WAN test; the counters reach the lobbies with their next engine swap.
+
+## Patch 1930 - Use air fog for Source Water refraction looking out of a pool (OpenGL)
+
+**Problem.** Looking out through water, distant dry geometry was fogged as though the entire ray ran through the pool.
+The live refraction pass copied its parent view's water fog and then the water surface pass applied its own fog at the interface.
+
+**Change.** When the primary Source view selected authored linear water fog, an upward world Water refraction with depth
+blends the existing air fog for that capture only. This matches Source's `CUnderWaterView::CRefractionView::Draw` calling
+`EnableWorldFog` before drawing above-water geometry. Use the existing refraction-depth Water marker so shared batches are
+covered. The outer view keeps its authored water fog and its normal restore path. Above-water refraction, glass, reflections,
+non-level surfaces, portals, nested/other backends, and fallback fog are not changed.
+
+**Verified.** Focused C selector test, Linux release build, matched real NVIDIA OpenGL air/entry/exit and raw refraction
+captures. Captured dry geometry regained detail with authored submerged geometry unchanged. A separate supported coastal
+map preserved sky, air and submerged foreground controls. This does not change material parsing, controller values,
+exposure settings, warp, or the above-water look of the water surface.
+
+Integrated 30 Nov 2026 with Patch 1944. That build compiled and passed its load probe, but this patch was not re-tested separately in it.
 
 ## Patch 1927 - Angles judged for the attempt after a recording's last restore (readers only, game 2aa51dbb..7b040502)
 
@@ -429,6 +500,16 @@ the bhop_eazy end-zone teleport (trigger 87 -> 97), which the trigger mirror mis
 driven (wtype key events never reached the client in the headless sway), and the W accept needs a lobby account check,
 so that path is covered by the stat rule but was not run. A server net_fakeloss blackout did not drop the client's
 packets on this rig (the server ran every command).
+
+## Patch 1902 - Jargon rider pose and TAS race ghosts (game QC only)
+
+**Problem.** Overview turned the rider toward the route target; Chase used the camera's smoothed direction of travel. The route editor could overlap the search stand-in, and automatic PB/board ghosts were still eligible during TAS.
+
+**Change.** Overview uses the search-start feet, yaw and duck state. The server appends an optional third float triple `(yaw, ducked, 0)` to the existing kind-0 visualization event when it has a target; an older client drains the extra data, and a newer client on an older server latches the local view as a fallback. Chase uses the live player's feet and view yaw, independent of the chase camera. The editor and existing detached/rewind/spectate cameras veto the Jargon search camera and its rider. Automatic race ghosts are hidden in local TAS attempts and under Jargon's third-person cameras; first-person opt-in TAS comparisons are unchanged. No movement, search, engine, or qcbuild change.
+
+**Verified.** Linux isolated `build.ps1 -NoDeploy`: all three VMs at zero warnings, `qcframes` clean. Standalone qcvm executed the production pose and packet functions against stubbed scene and message primitives: 13 checks covering old/new packet compatibility, start and live yaw, duck models, camera vetoes, and the race-ghost policies. Visual verification in-game is pending (`lextest.md`); not installed or deployed.
+
+Integrated 30 Nov 2026 with Patch 1944. That build compiled and passed its load probe, but this patch was not re-tested separately in it.
 
 ## Patch 1879 - Evidence tags on every platform, an "upload lost" notice, a Linux tag (backend + QC, game a8a4f4b0..8675a07b)
 
