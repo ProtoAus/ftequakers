@@ -1,5 +1,21 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 1948 - Saved player colours: your pick always wins (game QC only: sv_lobby.qc, cl_avatar.qc)
+
+**Problem.** A lobby gave a requested body swatch only while nobody else wore it, so a saved colour depended on who was
+there. With Patch 340's random free colour, Auto differed from lobby to lobby.
+
+**Change.** Body colour is exact body RGB, then the older `lobbyrgb`, then the saved swatch whoever else wears it, then Auto:
+a hash of the linked account, or of the game GUID without one. Auto resets the body only; the belt is a separate choice.
+Two players may wear the same colour (Lex, 30 Nov). This replaces Patch 340's free-colour rule and Patch 1941's
+shared-colour rule: a hashed Auto never re-rolls. Patch 1941's staggered pose publishes are unchanged.
+
+**Verified.** `tools/player_colour_smoke.py` in an isolated network namespace with synthetic linked accounts, patch-1947
+engine: main's game code (b1b094e2, or 2d06ddd9, which only adds a record) gives a second player asking for green magenta;
+this change keeps both green with separate belts. Body and belt follow the account to a second lobby and install, exact RGB survives a
+restart and a second lobby, and Auto clears the body only and survives a lobby hop. All three VMs compile in a clean
+checkout and qcframes is clean. Headless only: the in-game look is in lextest.md. Not on the lobbies.
+
 ## Patch 1947 - Preserve translucent Source detail sprites (hl2 plugin)
 
 **Problem.** The special detail-sprite shader hard-cut every atlas at alpha 0.5.
