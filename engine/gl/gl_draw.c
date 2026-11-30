@@ -708,6 +708,7 @@ static void GL_Texturemode_Apply(GLenum targ, unsigned int flags)
 {
 	int min, mag;
 	int *filter = (flags & IF_UIPIC)?gl_filter_pic:gl_filter_mip;
+	qboolean linearmin;
 
 	if (targ == GL_TEXTURE_CUBE_MAP_ARB)
 		flags |= IF_NOMIPMAP;
@@ -716,31 +717,14 @@ static void GL_Texturemode_Apply(GLenum targ, unsigned int flags)
 		mag = GL_LINEAR;
 	else
 		mag = GL_NEAREST;
+	// Point-mip textures keep authored nearest MAG, but follow the world MIN filter.
+	linearmin = (flags & IF_LINEAR) || (filter[0] && (!(flags & IF_NEAREST) || (flags & IF_POINTMIP)));
 	if (filter[1] == -1 || (flags & IF_NOMIPMAP))
-	{
-		if ((filter[0] && !(flags & IF_NEAREST)) || (flags & IF_LINEAR))
-			min = GL_LINEAR;
-		else
-			min = GL_NEAREST;
-	}
+		min = linearmin ? GL_LINEAR : GL_NEAREST;
+	else if ((filter[1] && (!(flags & IF_NEAREST) || !(flags & IF_UIPIC))) || (flags & IF_LINEAR))
+		min = linearmin ? GL_LINEAR_MIPMAP_LINEAR : GL_NEAREST_MIPMAP_LINEAR;
 	else
-	{
-		// Point-sampled world texels can still blend user-selected mip levels.
-		if ((filter[1] && (!(flags & IF_NEAREST) || !(flags & IF_UIPIC))) || (flags & IF_LINEAR))
-		{
-			if ((filter[0] && !(flags & IF_NEAREST)) || (flags & IF_LINEAR))
-				min = GL_LINEAR_MIPMAP_LINEAR;
-			else
-				min = GL_NEAREST_MIPMAP_LINEAR;
-		}
-		else
-		{
-			if ((filter[0] && !(flags & IF_NEAREST)) || (flags & IF_LINEAR))
-				min = GL_LINEAR_MIPMAP_NEAREST;
-			else
-				min = GL_NEAREST_MIPMAP_NEAREST;
-		}
-	}
+		min = linearmin ? GL_LINEAR_MIPMAP_NEAREST : GL_NEAREST_MIPMAP_NEAREST;
 
 	if (sh_config.can_mipbias)
 	#define GL_TEXTURE_LOD_BIAS               0x8501

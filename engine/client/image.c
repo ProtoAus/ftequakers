@@ -14386,11 +14386,15 @@ qboolean Image_LoadTextureFromMemory(texid_t tex, int flags, const char *iname, 
 		filedata[5] == 0 && filedata[6] == 0 && filedata[7] == 0)
 	{
 		unsigned int vtfflags = filedata[20] | (filedata[21]<<8) | (filedata[22]<<16);
-		//FTESurf Patch 1380: NOMIP is not honoured on a point-sampled VTF. Mag stays nearest, but
-		//below native size Source's single level drops whole texel columns (surf_centipedes' title,
-		//1024 wide, drawn ~640 at spawn); the file's own mip chain blends them (GL_NEAREST_MIPMAP_LINEAR).
+		qboolean nomipalpha = (vtfflags & 0x100) && (vtfflags & 0x3000) && filedata[56] > 1;
+		// Keep P1559's explicit top-level policy for alpha-bearing NOMIP chains: their cutouts can vanish.
 		if (vtfflags & 0x1)
+		{
 			sampling = IF_NEAREST;
+			if (qrenderer == QR_OPENGL && !(flags & (IF_UIPIC|IF_NOMIPMAP|IF_RENDERTARGET|IF_HDRDECOMPRESS)) &&
+				!(vtfflags & 0x4000) && !nomipalpha)
+				sampling |= IF_POINTMIP;
+		}
 		//CLAMPS and CLAMPT together: IF_CLAMP is both axes, so one alone keeps wrapping.  A wrapped
 		//face drew a sliver of the next tile's letters beside that title.
 		if ((vtfflags & 0xc) == 0xc)
@@ -14399,6 +14403,16 @@ qboolean Image_LoadTextureFromMemory(texid_t tex, int flags, const char *iname, 
 	mips = Image_LoadMipsFromMemory(flags | sampling, iname, fname, filedata, filesize);
 	if (mips)
 	{
+		if ((sampling & IF_POINTMIP) && mips->type == PTI_2D && mips->mipcount == 1 &&
+			(mips->mip[0].width > 1 || mips->mip[0].height > 1))
+		{
+			unsigned int blockbytes, blockwidth, blockheight, blockdepth;
+			Image_BlockSizeForEncoding(mips->encoding, &blockbytes, &blockwidth, &blockheight, &blockdepth);
+			// GL's mip generator path only accepts uncompressed uploads.
+			if (blockwidth > 1 || blockheight > 1)
+				Image_DecompressFormat(mips, fname);
+			Image_GenerateMips(mips, flags | sampling);
+		}
 		tex->flags |= sampling;
 		BZ_Free(tex->fallbackdata);
 		tex->fallbackdata = NULL;
@@ -15510,7 +15524,7 @@ void Image_List_f(void)
 			if (tex->flags & IF_MIPCAP)			Con_Printf("^[^8MIPCAP\\tip\\allow the use of d_mipcap^] ");
 			if (tex->flags & IF_PREMULTIPLYALPHA)Con_Printf("^[^8PREMULTIPLYALPHA\\tip\\rgb *= alpha^] ");
 			if (tex->flags & IF_HDRDECOMPRESS)	Con_Printf("^[^8HDRDECOMPRESS\\tip\\Source RGBS compressed-HDR (rgb*alpha*8) decode^] ");
-			if (tex->flags & IF_UNUSED16)		Con_Printf("^[^8UNUSED16\\tip\\...^] ");
+			if (tex->flags & IF_POINTMIP)		Con_Printf("^[^8POINTMIP\\tip\\authored point magnification, filtered minification^] ");
 			if (tex->flags & IF_INEXACT)		Con_Printf("^[^8INEXACT\\tip\\subdir info isn't to be used for matching^] ");
 			if (tex->flags & IF_WORLDTEX)		Con_Printf("^[^8WORLDTEX\\tip\\gl_picmip_world^] ");
 			if (tex->flags & IF_SPRITETEX)		Con_Printf("^[^8SPRITETEX\\tip\\gl_picmip_sprites^] ");

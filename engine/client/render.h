@@ -570,7 +570,7 @@ enum imageflags
 	IF_PREMULTIPLYALPHA	= 1<<14,	//rgb *= alpha
 
 	IF_HDRDECOMPRESS	= 1<<15,	//nettest: Source compressed-HDR (RGBS) face stored in a BGRA8 VTF — decode rgb*alpha*8 (linear read, Patch 1758) to float, sRGB-encoded under vid_srgb 0. Set via the $hdr: shader name prefix.
-	IF_UNUSED16			= 1<<16,	//
+	IF_POINTMIP			= 1<<16,	//authored point sampling with filtered minification
 	IF_INEXACT			= 1<<17,	//subdir info isn't to be used for matching
 
 	IF_WORLDTEX			= 1<<18,	//gl_picmip_world
