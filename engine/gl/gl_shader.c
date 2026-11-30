@@ -2404,7 +2404,7 @@ qboolean Com_PermuOrFloatArgument(const char *shadername, char *arg, size_t argl
 	//dies with C1503 "undefined variable s_shadowmap" (seen on the hl2 plugin's vmt/lightmapped).
 	//Declaring the sampler whenever fake shadows COULD enable is free: nothing binds it and all
 	//usage stays behind #ifdef FAKESHADOWS.
-	if (arglen == 11 && !strncmp("FAKESHADOWS", arg, arglen) && (r_fakeshadows || r_shadows.ival == 2))
+	if (arglen == 11 && !strncmp("FAKESHADOWS", arg, arglen) && (r_fakeshadows || r_shadows.value == 2))
 		return true;
 #endif
 	if ((arglen==5||arglen==6) && !strncmp("DELUXE", arg, arglen) && r_deluxemapping && Shader_PermutationEnabled(PERMUTATION_BUMPMAP))

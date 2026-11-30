@@ -3900,13 +3900,13 @@ static void BE_GenPolyBatches(batch_t **batches)
 		if (!cl_stris[i].numidx)
 			continue;
 
+		shader = cl_stris[i].shader;
+		if (!shader || (unsigned int)shader->sort >= SHADER_SORT_COUNT)
+			continue;
+
 		b = BE_GetTempBatch();
 		if (!b)
 			return;
-
-		shader = cl_stris[i].shader;
-		if (!shader)
-			continue;
 
 		b->buildmeshes = R_DB_Poly;
 		b->ent = &r_worldentity;

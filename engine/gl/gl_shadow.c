@@ -3746,7 +3746,7 @@ static cvar_t r_shadows_worldcast;
 qboolean Sh_LiveSunCascades(void)
 {
 	extern cvar_t r_shadows, r_shadows_sunlm, r_shadows_sunfloor, r_shadows_propselfshadow;
-	return r_shadows.ival == 2 && r_shadows_cascades.ival > 1 && r_shadows_slots.ival <= 1 &&
+	return r_shadows.value == 2 && r_shadows_cascades.ival > 1 && r_shadows_slots.ival <= 1 &&
 		r_shadows_worldcast.ival && r_shadows_propselfshadow.ival &&
 		r_shadows_sunfloor.vec4[0] + r_shadows_sunfloor.vec4[1] + r_shadows_sunfloor.vec4[2] > 0 &&
 		r_shadows_sunlm.vec4[0] + r_shadows_sunlm.vec4[1] + r_shadows_sunlm.vec4[2] > 0;
@@ -7204,13 +7204,14 @@ void Sh_CheckSettings(void)
 		}
 	}
 
-	cansmap = cansmap && (r_shadows.ival==2);
+	cansmap = cansmap && (r_shadows.value == 2);
 	if (r_fakeshadows != cansmap)
 	{
 		r_fakeshadows = cansmap;
 		Shader_NeedReload(false);
 	}
-	r_blobshadows = r_fakeshadows?0:r_shadows.value;	//force it off the hacky way.
+	// The legacy path takes an opacity, not a mode number.
+	r_blobshadows = (!r_fakeshadows && r_shadows.value > 0) ? min(1.0f, r_shadows.value) : 0;
 }
 
 void Sh_CalcPointLight(vec3_t point, vec3_t light)
