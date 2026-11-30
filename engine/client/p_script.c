@@ -6562,6 +6562,10 @@ static void GL_DrawTexturedParticle(int count, particle_t **plist, plooks_t *typ
 	{
 		p = *plist++;
 
+		// AddA uses SRC_ALPHA, ONE. A fade past zero subtracts light on a float target.
+		if (p->rgba[3] <= 0 && type->blendmode == BM_ADDA)
+			continue;
+
 		if (pscriptmesh.numvertexes >= BUFFERVERTS-4)
 		{
 			pscriptmesh.numindexes = pscriptmesh.numvertexes/4*6;
@@ -7227,6 +7231,10 @@ static void R_AddUnclippedDecal(scenetris_t *t, particle_t *p, plooks_t *type)
 static void R_AddTexturedParticle(scenetris_t *t, particle_t *p, plooks_t *type)
 {
 	float scale, x, y;
+
+	// Same guard as the sorted path: leave the simulated fade and lifetime alone.
+	if (p->rgba[3] <= 0 && type->blendmode == BM_ADDA)
+		return;
 
 	if (cl_numstrisvert+4 > cl_maxstrisvert)
 		cl_stris_ExpandVerts(cl_maxstrisvert+64*4);
