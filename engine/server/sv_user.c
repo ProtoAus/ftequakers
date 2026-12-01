@@ -74,6 +74,7 @@ evalc_t	evalc_basevel;		//FTESurf Patch 240
 evalc_t	evalc_mtick, evalc_mtickrate, evalc_mcarry;	//FTESurf Patch 325
 evalc_t	evalc_mstamina;	//Patch 1589
 evalc_t	evalc_pmepoch, evalc_physcrc, evalc_portalx, evalc_portalorg, evalc_portalvel;	//FTESurf Patch 346
+static evalc_t evalc_gunportalx;
 evalc_t	evalc_pmhold;		//FTESurf Patch 380
 evalc_t	evalc_momlimit, evalc_momcool, evalc_momslide;	//FTESurf Patch 882
 evalc_t	evalc_lpdob, evalc_lpdfb;	//FTESurf Patch 802: sv_ents.c's portal cameras
@@ -86,8 +87,147 @@ enum { TAS_PAUSED, TAS_USED, TAS_PENDING, TAS_DONE, TAS_READY, TAS_FAULT,
 static evalc_t evalc_tas[TAS_FIELDS];
 static void SV_TASInvalidate(client_t *cl);
 
+/*
+FTESurf P1929: which entities are portal gun gates.  Kept here, not in a field: a map key, AddOutput, a template copy,
+a save or game code can set any field, uniquespawnid and Version (and through Version, csqcentversion) included.  An
+entity gets in only through the portalgate builtin, which refuses unless gun portals are allowed, and leaves when its
+edict is freed, so whatever reuses the edict is not one.  Every progs load (so every map and loaded game) empties it.
+*/
+cvar_t sv_portalgun_stage = CVARFD("sv_portalgun_stage", "0", CVAR_SERVERINFO|CVAR_MAPLATCH|CVAR_NOTFROMSERVER,
+	"Opt-in portal gun staging for a private server without a leaderboard backend. Requires matching clients.");
+cvar_t sv_portalgun_lobbies = CVARFD("sv_portalgun_lobbies", "0", CVAR_SERVERINFO|CVAR_MAPLATCH|CVAR_NOTFROMSERVER,
+	"Opt-in mixed lobby portal practice. Only equipped players and explicitly admitted guests can use gun portals.");
+static struct { unsigned int gate, owner; int userid; } sv_contactgates[SV_MAX_CONTACT_GATES];
+// One inbound share per seat. Both connection IDs must still match; no save restores this table.
+static struct { unsigned int owner; int ownerid, guestid; } sv_contactshares[MAX_CLIENTS];
+static evalc_t evalc_contactpractice;
+qboolean SV_ContactGateSet(wedict_t *ent, wedict_t *player)
+{
+	unsigned int num = NUM_FOR_EDICT(svprogfuncs, (edict_t*)ent);
+	unsigned int owner = NUM_FOR_EDICT(svprogfuncs, (edict_t*)player);
+	int i, slot = -1, owned = 0;
+	if (num <= sv.allocated_client_slots || !SV_ContactPortalsAllowed(player))
+		return false;
+	for (i = 0; i < countof(sv_contactgates); i++)
+	{
+		if (sv_contactgates[i].gate == num)
+			return sv_contactgates[i].owner == owner && sv_contactgates[i].userid == svs.clients[owner-1].userid;
+		if (sv_contactgates[i].gate && sv_contactgates[i].owner == owner && sv_contactgates[i].userid == svs.clients[owner-1].userid)
+			++owned;
+		if (!sv_contactgates[i].gate && slot < 0)
+			slot = i;
+	}
+	if (slot < 0 || owned >= 2)
+		return false;
+	sv_contactgates[slot].gate = num;
+	sv_contactgates[slot].owner = owner;
+	sv_contactgates[slot].userid = svs.clients[owner-1].userid;
+	return true;
+}
+qboolean SV_IsContactGate(world_t *w, wedict_t *ent)
+{
+	int i;
+	unsigned int num;
+	if (w != &sv.world)
+		return false;
+	num = NUM_FOR_EDICT(svprogfuncs, (edict_t*)ent);
+	for (i = 0; i < countof(sv_contactgates); i++)
+		if (num && sv_contactgates[i].gate == num)
+			return true;
+	return false;
+}
+wedict_t *SV_ContactGateAt(unsigned int slot, wedict_t *player)
+{
+	unsigned int owner;
+	if (!player || slot >= countof(sv_contactgates) || !sv_contactgates[slot].gate || sv_contactgates[slot].gate >= sv.world.num_edicts)
+		return NULL;
+	owner = NUM_FOR_EDICT(svprogfuncs, (edict_t*)player);
+	if (!owner || owner > sv.allocated_client_slots || sv_contactgates[slot].owner != owner ||
+		sv_contactgates[slot].userid != svs.clients[owner-1].userid)
+		return NULL;
+	return (wedict_t *)EDICT_NUM_PB(svprogfuncs, sv_contactgates[slot].gate);
+}
+wedict_t *SV_ContactShareOwner(wedict_t *guest)
+{
+	unsigned int g, o;
+	client_t *cl;
+	if (sv_portalgun_lobbies.ival != 1 || !guest)
+		return NULL;
+	g = NUM_FOR_EDICT(svprogfuncs, (edict_t*)guest) - 1;
+	if (g >= sv.allocated_client_slots || g >= countof(sv_contactshares))
+		return NULL;
+	o = sv_contactshares[g].owner;
+	if (!o || o > sv.allocated_client_slots || sv_contactshares[g].guestid != svs.clients[g].userid || !SV_ContactPortalsAllowed(guest))
+		return NULL;
+	cl = &svs.clients[o-1];
+	if (sv_contactshares[g].ownerid != cl->userid || !cl->edict || !SV_ContactPortalsAllowed((wedict_t*)cl->edict))
+		return NULL;
+	return (wedict_t*)cl->edict;
+}
+
+qboolean SV_ContactShareSet(wedict_t *owner, wedict_t *guest, qboolean on)
+{
+	unsigned int o = NUM_FOR_EDICT(svprogfuncs, (edict_t*)owner);
+	unsigned int g = NUM_FOR_EDICT(svprogfuncs, (edict_t*)guest) - 1;
+	if (!o || o > sv.allocated_client_slots || g >= sv.allocated_client_slots || g >= countof(sv_contactshares) || o == g + 1)
+		return false;
+	if (!on)
+	{
+		if (sv_contactshares[g].owner != o)
+			return false;
+		memset(&sv_contactshares[g], 0, sizeof(sv_contactshares[g]));
+		return true;
+	}
+	if (sv_portalgun_lobbies.ival != 1 || !SV_ContactPortalsAllowed(owner) || !SV_ContactPortalsAllowed(guest) ||
+		SV_ContactShareOwner(owner) || SV_ContactShareOwner(guest))
+		return false;
+	sv_contactshares[g].owner = o;
+	sv_contactshares[g].ownerid = svs.clients[o-1].userid;
+	sv_contactshares[g].guestid = svs.clients[g].userid;
+	return true;
+}
+
+wedict_t *SV_ContactMoverOwner(wedict_t *player)
+{
+	eval_t *practice;
+	wedict_t *owner;
+	if (!player)
+		return NULL;
+	practice = svprogfuncs->GetEdictFieldValue(svprogfuncs, (edict_t*)player,
+		"run_t_pgused", ev_float, &evalc_contactpractice);
+	if (!practice || practice->_float != 1 || !SV_ContactPortalsAllowed(player))
+		return NULL;
+	owner = SV_ContactShareOwner(player);
+	return owner ? owner : player;
+}
+
+qboolean SV_ContactGateOwned(wedict_t *gate, wedict_t *player)
+{
+	unsigned int i;
+	if (!gate || ED_ISFREE(gate))
+		return false;
+	for (i = 0; i < countof(sv_contactgates); ++i)
+		if (SV_ContactGateAt(i, player) == gate)
+			return true;
+	return false;
+}
+void SV_ContactGateFreed(unsigned int num)
+{
+	int i;
+	for (i = 0; i < countof(sv_contactgates); i++)
+		if (sv_contactgates[i].gate == num || sv_contactgates[i].owner == num)
+			memset(&sv_contactgates[i], 0, sizeof(sv_contactgates[i]));
+	if (num > 0 && num <= countof(sv_contactshares))
+		for (i = 0; i < countof(sv_contactshares); ++i)
+			if (i + 1 == num || sv_contactshares[i].owner == num)
+				memset(&sv_contactshares[i], 0, sizeof(sv_contactshares[i]));
+}
+
 void SV_FS_ResetFieldCaches(void)
 {
+	memset(sv_contactgates, 0, sizeof(sv_contactgates));
+	memset(sv_contactshares, 0, sizeof(sv_contactshares));
+	memset(&evalc_contactpractice, 0, sizeof(evalc_contactpractice));
 	SV_BankGravityClear();
 	SV_TASRewindClear();
 	memset(evalc_tas, 0, sizeof(evalc_tas));
@@ -97,6 +237,7 @@ void SV_FS_ResetFieldCaches(void)
 	memset(&evalc_pmepoch,   0, sizeof(evalc_pmepoch));		//FTESurf Patch 346
 	memset(&evalc_physcrc,   0, sizeof(evalc_physcrc));
 	memset(&evalc_portalx,   0, sizeof(evalc_portalx));
+	memset(&evalc_gunportalx, 0, sizeof(evalc_gunportalx));
 	memset(&evalc_portalorg, 0, sizeof(evalc_portalorg));
 	memset(&evalc_portalvel, 0, sizeof(evalc_portalvel));
 	memset(&evalc_bnorm,     0, sizeof(evalc_bnorm));
@@ -7939,12 +8080,64 @@ float V_CalcRoll (vec3_t angles, vec3_t velocity)
 
 vec3_t	pmove_mins, pmove_maxs;
 
-static qboolean AddEntityToPmove(world_t *w, wedict_t *player, wedict_t *check)
+/*
+FTESurf P1929: gun gates require an eligible local or explicitly opted-in lobby player.
+Validate at movement/snapshot time as well as in game code: the once-a-frame QC sweep can run after a packet.
+*/
+qboolean SV_ContactPortalsAllowed(wedict_t *player)
+{
+#ifndef USEAREAGRID
+	return false;
+#else
+	extern cvar_t sv_cheats, net_enabled, sv_public;
+	unsigned int owner;
+	int i, players = 0;
+	client_t *cl;
+	cvar_t *master, *key;
+	if (!player || sv.state != ss_active || sv_nqplayerphysics.ival)
+		return false;
+	owner = NUM_FOR_EDICT(svprogfuncs, (edict_t*)player);
+	if (!owner || owner > sv.allocated_client_slots)
+		return false;
+	cl = &svs.clients[owner-1];
+	if (cl->state != cs_spawned || cl->spectator || cl->protocol == SCP_BAD || cl->controller || cl->controlled)
+		return false;
+	if (sv_portalgun_stage.ival == 1)
+	{
+		master = Cvar_FindVar("lobby_master");
+		key = Cvar_FindVar("lobby_master_key");
+		return sv_public.ival == 0 && (!master || !*master->string) && (!key || !*key->string);
+	}
+	if (sv_portalgun_lobbies.ival == 1)
+	{
+#ifdef PEXT_CSQC
+		cvar_t *lobby = Cvar_FindVar("lobby_enable"), *nocollide = Cvar_FindVar("lobby_nocollide");
+		return lobby && lobby->ival && nocollide && nocollide->ival && cl->protocol == SCP_QUAKEWORLD &&
+			(cl->fteprotocolextensions & PEXT_CSQC);
+#else
+		return false;
+#endif
+	}
+	if (isDedicated || net_enabled.ival || !sv_cheats.ival || !SV_MayCheat() || cl->netchan.remote_address.type != NA_LOOPBACK)
+		return false;
+	for (i = 0; i < svs.allocated_client_slots; i++)
+	{
+		client_t *cl = &svs.clients[i];
+		if (cl->state == cs_free || cl->state == cs_zombie)
+			continue;
+		if (cl->state != cs_spawned || cl->spectator || cl->protocol == SCP_BAD ||
+			cl->netchan.remote_address.type != NA_LOOPBACK || ++players > 1)
+			return false;
+	}
+	return players == 1;
+#endif
+}
+
+static qboolean AddPmovePhysent(world_t *w, wedict_t *player, wedict_t *check, qboolean contact)
 {
 	physent_t	*pe;
-	int			solid = check->v->solid;
+	int			solid = contact ? SOLID_PORTAL : check->v->solid;
 	enum q1contents_e			q1contents;
-
 	if (pmove.numphysent == MAX_PHYSENTS)
 		return false;
 	pe = &pmove.physents[pmove.numphysent];
@@ -7970,6 +8163,8 @@ static qboolean AddEntityToPmove(world_t *w, wedict_t *player, wedict_t *check)
 		evalc_t *c = (w->progs == svprogfuncs) ? evalc_pmportal : NULL;
 		eval_t *hw = w->progs->GetEdictFieldValue(w->progs, (void*)check, "lpd_hw", ev_float, c ? &c[0] : NULL);
 		eval_t *hh = w->progs->GetEdictFieldValue(w->progs, (void*)check, "lpd_hh", ev_float, c ? &c[1] : NULL);
+		if (contact)
+			pe->isportal = PM_PORTAL_CONTACT;
 		if (hw && hh)
 		{
 			pe->portalhalf[0] = hw->_float;
@@ -8140,6 +8335,11 @@ static qboolean AddEntityToPmove(world_t *w, wedict_t *player, wedict_t *check)
 	return true;
 }
 
+static qboolean AddEntityToPmove(world_t *w, wedict_t *player, wedict_t *check)
+{
+	return AddPmovePhysent(w, player, check, false);
+}
+
 #if 1
 #ifdef USEAREAGRID
 extern size_t areagridsequence;
@@ -8245,9 +8445,77 @@ static void AddPortalsToPmove (world_t *w, wedict_t *player, areagridlink_t *nod
 		}
 	}
 }
+/*
+FTESurf P1929: what stands at a contact portal's exit, so the server sees it as the client does.  The lists above reach
+256 units from the player and an exit can be anywhere.  Does nothing unless a contact portal is in the list, and those
+get there only when SV_ContactPortalsAllowed.  If the list fills up the exits cannot be checked, so the portals are
+left out and their surfaces stay solid.
+*/
+static void AddExitLinksToPmove (world_t *w, wedict_t *player, areagridlink_t *node, const vec3_t mins, const vec3_t maxs)
+{
+	link_t *l, *next;
+	int i, solid, pl = EDICT_TO_PROG(w->progs, player);
+	unsigned int num;
+
+	for (l = node->l.next ; l != &node->l ; l = next)
+	{
+		wedict_t *check = ((areagridlink_t*)l)->ed;
+		next = l->next;
+		if (check->v->owner == pl || check == player)
+			continue;
+		solid = check->v->solid;
+		if (!((solid == SOLID_TRIGGER && check->v->skin < 0) || solid == SOLID_BSP || solid == SOLID_BBOX || solid == SOLID_SLIDEBOX ||
+			solid == SOLID_LADDER || solid == SOLID_PHYSICS_TRIMESH || solid == SOLID_PHYSICS_BOX))
+			continue;	//the portals are all in the list already
+		for (i = 0; i < 3; i++)
+			if (check->v->absmin[i] > maxs[i] || check->v->absmax[i] < mins[i])
+				break;
+		if (i != 3)
+			continue;
+		num = NUM_FOR_EDICT(w->progs, check);
+		for (i = 1; i < pmove.numphysent; i++)
+			if (pmove.physents[i].info == num)
+				break;
+		if (i < pmove.numphysent)
+			continue;
+		if (!AddEntityToPmove(w, player, check))
+			return;
+	}
+}
+static void AddContactExitsToPmove (world_t *w, wedict_t *player)
+{
+	int i, k, count = pmove.numphysent;
+	for (i = 1; i < count; i++)
+	{
+		vec3_t mins, maxs;
+		int ming[2], maxg[2], g[2];
+		if (pmove.physents[i].isportal != PM_PORTAL_CONTACT)
+			continue;
+		for (k = 0; k < 3; k++)
+		{
+			mins[k] = pmove.physents[i].portaltransform[0][k] - 256;
+			maxs[k] = pmove.physents[i].portaltransform[0][k] + 256;
+		}
+		CALCAREAGRIDBOUNDS(w, mins, maxs);
+		AddExitLinksToPmove(w, player, &w->jumboarea, mins, maxs);
+		for (g[0] = ming[0]; g[0] < maxg[0]; g[0]++)
+			for (g[1] = ming[1]; g[1] < maxg[1]; g[1]++)
+				AddExitLinksToPmove(w, player, &w->gridareas[g[0] + g[1]*w->gridsize[0]], mins, maxs);
+		if (pmove.numphysent == MAX_PHYSENTS)
+		{
+			for (k = 1; k < count; k++)
+				if (pmove.physents[k].isportal == PM_PORTAL_CONTACT)
+					pmove.physents[k].nonsolid = true;
+			return;
+		}
+	}
+}
 void AddAllLinksToPmove (world_t *w, wedict_t *player)
 {
 	int ming[2], maxg[2], g[2];
+	unsigned int i;
+	wedict_t *gate, *portalowner;
+	qboolean checked = false;
 	CALCAREAGRIDBOUNDS(w, pmove_mins, pmove_maxs);
 
 	areagridsequence++;
@@ -8258,6 +8526,21 @@ void AddAllLinksToPmove (world_t *w, wedict_t *player)
 			AddLinksToPmove(w, player, &w->gridareas[g[0] + g[1]*w->gridsize[0]]);
 
 	AddPortalsToPmove(w, player, &w->portallist);
+	// Gun gates are SOLID_NOT in the world. Never let them fall back to map
+	// portal CSG (including on load before the game DLL has swept old gates).
+	if (w != &sv.world || !(portalowner = SV_ContactMoverOwner(player)))
+		return;
+	for (i = 0; i < countof(sv_contactgates); ++i)
+	{
+		gate = SV_ContactGateAt(i, portalowner);
+		if (!gate || ED_ISFREE(gate) || gate->v->solid != SOLID_NOT || !gate->xv->camera_transform)
+			continue;
+		checked = true;
+		if (!AddPmovePhysent(w, player, gate, true))
+			break;
+	}
+	if (checked)
+		AddContactExitsToPmove(w, player);
 }
 
 /* Patch 1467: AddAllLinksToPmove for a tas_rollout_batch worker: the same edicts in the same order, each visit kept
@@ -9696,6 +9979,11 @@ if (sv_player->v->health > 0 && before && !after )
 			//FTESurf Patch 346: the pin's epoch, the physent digest, and the
 			//portal crossings the mover committed (with their post-move state).
 			host_client->portalx += pmove.portalcrossings;
+			if (pmove.gunportalcrossings)
+			{
+				ev = svprogfuncs->GetEdictFieldValue(svprogfuncs, sv_player, "pg_moveevents", ev_float, &evalc_gunportalx);
+				if (ev) ev->_float += pmove.gunportalcrossings;
+			}
 			if (pmove.portalcrossings)
 			{
 				VectorCopy(pmove.origin, host_client->portalorg);

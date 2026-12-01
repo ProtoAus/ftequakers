@@ -507,7 +507,7 @@ static qboolean r_skyroom_boxdrawn;	//this sky room view has drawn the whole box
 //FTESurf Patch 1237: a Source map's 2D sky as Source's R_DrawSkyBox draws it, all six faces whole.
 //R_CalcSkyChainBounds clips every sky triangle on the CPU, in every view, to save a little sky fill
 //(surf_eternity save 4 with its glass reflection: ClipSkyPolygon and the bounds walk, 6% of the frame).
-cvar_t r_skybox_full = CVARD("r_skybox_full", "1", "FTESurf Patch 1237 (OpenGL renderer): on Source maps, draw the 2D skybox's six faces whole, as Source does, instead of clipping every sky polygon on the CPU to find the visible part of each. 0: clip, as before.");
+cvar_t r_skybox_full = CVARD("r_skybox_full", "1", "FTESurf Patch 1237 (OpenGL and Vulkan): on Source maps, draw the 2D skybox's six faces whole, as Source does, instead of clipping every sky polygon on the CPU to find the visible part of each. 0: clip, as before.");
 static qboolean r_skybox_fulldrawn;	//this submit's SKY sort has drawn the whole box
 void R_SkyboxSortBegin(void)	//GLBE_SubmitMeshes: at each submit and at its SKY sort, after any portal view
 {
@@ -934,9 +934,9 @@ qboolean R_DrawSkyChain (batch_t *batch)
 				GL_DrawSkyBoxFull(batch, skyboxtex, skyboxscale, NULL);
 			r_skyroom_boxdrawn = true;
 		}
-		else if (r_skybox_full.ival && qrenderer == QR_OPENGL && r_worldentity.model && r_worldentity.model->fromgame == fg_new &&
+		else if (r_skybox_full.ival && (qrenderer == QR_OPENGL || qrenderer == QR_VULKAN) && r_worldentity.model && r_worldentity.model->fromgame == fg_new &&
 			!cl.skyrotate && !(r_skyroomlevel >= 0 && r_refdef.recurse == r_skyroomlevel))
-		//GL only: only GLBE_SubmitMeshes resets the latch. The sky room keeps r_skyroom_fullbox's choice.
+		//The sky room keeps r_skyroom_fullbox's choice.
 		{	//Patch 1237: once a view, however many sky batches it has
 			if (!r_skybox_fulldrawn)
 				GL_DrawSkyBoxFull(batch, skyboxtex, skyboxscale, NULL);
@@ -1668,6 +1668,9 @@ static void GL_DrawSkyBox (texid_t *texnums, const float *tscale, batch_t *s)
 	skyfacemesh.numindexes = 6;
 	skyfacemesh.numvertexes = 4;
 
+	if (!skyboxface && qrenderer == QR_VULKAN)
+		skyboxface = R_RegisterShader("skyboxface_vk", SUF_NONE,
+			"{\n cull disable\n program vmt/skyface\n {\n map $diffuse\n depthfunc lequal\n }\n }\n");
 	if (!skyboxface)
 		skyboxface = R_RegisterShader("skyboxface", SUF_NONE,
 				"{\n"

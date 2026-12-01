@@ -4411,39 +4411,61 @@ void SV_AddCameraEntity(pvscamera_t *cameras, edict_t *ent, pvec3_t viewofs)
   FS_PortalTransformView samples the far PVS); the merge lets a door seen through a door
   qualify too, up to SV_PVS_CAMERAS.  Doors whose QC lacks the fields add nothing.
 */
-static void SV_AddPortalCameras(pvscamera_t *camera)
-{
 #ifdef USEAREAGRID
-	link_t *l;
-	wedict_t *p;
+static qboolean SV_AddPortalCamera(pvscamera_t *camera, wedict_t *p)
+{
 	eval_t *ob, *fb;
 	pvec3_t ofs;
 	vec3_t pt;
 	int area;
 
+	if (!sv.world.worldmodel->funcs.EdictInFatPVS(sv.world.worldmodel, &p->pvsinfo, camera->pvs.buffer, camera->area))
+		return true;
+	ob = svprogfuncs->GetEdictFieldValue(svprogfuncs, (edict_t*)p, "lpd_ob", ev_vector, &evalc_lpdob);
+	fb = svprogfuncs->GetEdictFieldValue(svprogfuncs, (edict_t*)p, "lpd_fb", ev_vector, &evalc_lpdfb);
+	if (!ob || !fb)
+		return false;
+	VectorMA(ob->_vector, 8, fb->_vector, pt);
+	// A point in solid would make VBSP_FatPVS send the whole map.
+	if (sv.world.worldmodel->funcs.ClusterForPoint(sv.world.worldmodel, pt, &area) >= 0)
+	{
+		VectorSubtract(pt, p->v->origin, ofs);
+		SV_AddCameraEntity(camera, (edict_t*)p, ofs);
+	}
+	return true;
+}
+#endif
+
+static void SV_AddPortalCameras(pvscamera_t *camera, wedict_t *player)
+{
+#ifdef USEAREAGRID
+	link_t *l;
+	wedict_t *p;
+	unsigned int i;
+
 	for (l = sv.world.portallist.l.next; l != &sv.world.portallist.l && camera->numents < SV_PVS_CAMERAS; l = l->next)
 	{
 		p = ((areagridlink_t*)l)->ed;
-		if (ED_ISFREE(p) || p->v->solid != SOLID_PORTAL)
-			continue;
-		if (!sv.world.worldmodel->funcs.EdictInFatPVS(sv.world.worldmodel, &p->pvsinfo, camera->pvs.buffer, camera->area))
-			continue;
-		ob = svprogfuncs->GetEdictFieldValue(svprogfuncs, (edict_t*)p, "lpd_ob", ev_vector, &evalc_lpdob);
-		fb = svprogfuncs->GetEdictFieldValue(svprogfuncs, (edict_t*)p, "lpd_fb", ev_vector, &evalc_lpdfb);
-		if (!ob || !fb)
+		if (!ED_ISFREE(p) && p->v->solid == SOLID_PORTAL && !SV_AddPortalCamera(camera, p))
 			return;
-		VectorMA(ob->_vector, 8, fb->_vector, pt);
-		//a point in solid would fat-PVS to every bit (VBSP_FatPVS) and send the whole map
-		if (sv.world.worldmodel->funcs.ClusterForPoint(sv.world.worldmodel, pt, &area) < 0)
+	}
+	player = SV_ContactMoverOwner(player);
+	if (!player)
+		return;
+	for (i = 0; i < SV_MAX_CONTACT_GATES && camera->numents < SV_PVS_CAMERAS; ++i)
+	{
+		p = SV_ContactGateAt(i, player);
+		if (!p || ED_ISFREE(p) || !p->xv->camera_transform)
 			continue;
-		VectorSubtract(pt, p->v->origin, ofs);	//SV_AddCameraEntity adds it back
-		SV_AddCameraEntity(camera, (edict_t*)p, ofs);
+		if (!SV_AddPortalCamera(camera, p))
+			return;
 	}
 #endif
 }
 
 void SV_Snapshot_SetupPVS(client_t *client, pvscamera_t *camera)
 {
+	wedict_t *viewer = (wedict_t*)client->edict;
 	camera->area[0] = 0;
 	camera->numents = 0;
 	for (; client; client = client->controlled)
@@ -4467,7 +4489,7 @@ void SV_Snapshot_SetupPVS(client_t *client, pvscamera_t *camera)
 		SV_AddCameraEntity(camera, NULL, sv.skyroom_pos);
 
 	if (sv_portalpvs.ival && !sv_nopvs.ival)
-		SV_AddPortalCameras(camera);	//FTESurf Patch 802
+		SV_AddPortalCameras(camera, viewer);	//FTESurf Patch 802
 }
 
 void SV_Snapshot_Clear(packet_entities_t *pack)

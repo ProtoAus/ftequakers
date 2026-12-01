@@ -130,6 +130,7 @@ typedef struct {
 #undef globalentity
 #undef globalstring
 #undef globalfunction
+	float *portal_exitclip_normal, *portal_exitclip_dist;
 } csqcglobals_t;
 static csqcglobals_t csqcg;
 
@@ -255,6 +256,12 @@ static void CSQC_FindGlobals(qboolean nofuncs)
 
 	csqcg.predinput_sequence_lo = CSQC_FindCmdContextGlobal("predinput_sequence_lo");
 	csqcg.predinput_sequence_hi = CSQC_FindCmdContextGlobal("predinput_sequence_hi");
+	csqcg.portal_exitclip_normal = (float *)PR_FindGlobal(csqcprogs, "portal_exitclip_normal", 0, &typ);
+	if (csqcg.portal_exitclip_normal && (typ & 0xfff) != ev_vector)
+		csqcg.portal_exitclip_normal = NULL;
+	csqcg.portal_exitclip_dist = (float *)PR_FindGlobal(csqcprogs, "portal_exitclip_dist", 0, &typ);
+	if (csqcg.portal_exitclip_dist && (typ & 0xfff) != ev_float)
+		csqcg.portal_exitclip_dist = NULL;
 
 #define ensurefloat(name)	do{if (!csqcg.name) csqcg.name = &junk._float;}while(0)
 #define ensureint(name)		do{if (!csqcg.name) csqcg.name = &junk._int;  }while(0)
@@ -3229,6 +3236,7 @@ void QCBUILTIN PF_R_SetViewFlag(pubprogfuncs_t *prinst, struct globalvars_s *pr_
 		break;
 	case VF_MINDIST:
 		r_refdef.mindist = *p;
+		r_refdef.flags |= RDF_EXPLICITMINDIST;
 		break;
 	case VF_MAXDIST:
 		r_refdef.maxdist = *p;
@@ -9933,7 +9941,7 @@ qboolean CSQC_UseGamecodeLoadingScreen(void)
 }
 
 //evil evil function. calling qc from inside the renderer is BAD.
-qboolean CSQC_SetupToRenderPortal(int entkeynum)
+qboolean CSQC_SetupToRenderPortal(int entkeynum, plane_t *exitclip)
 {
 #ifdef TEXTEDITOR
 	if (editormodal)
@@ -9947,6 +9955,7 @@ qboolean CSQC_SetupToRenderPortal(int entkeynum)
 		{
 			int oself = *csqcg.self;
 			void *pr_globals = PR_globals(csqcprogs, PR_CURRENT);
+			qboolean hasclip = csqcg.portal_exitclip_normal && csqcg.portal_exitclip_dist;
 
 			*csqcg.self = EDICT_TO_PROG(csqcprogs, e);
 			VectorCopy(r_refdef.vieworg, G_VECTOR(OFS_PARM0));
@@ -9955,9 +9964,22 @@ qboolean CSQC_SetupToRenderPortal(int entkeynum)
 			VectorCopy(vright, csqcg.v_right);
 			VectorCopy(vup, csqcg.v_up);
 			VectorCopy(r_refdef.vieworg/*r_refdef.pvsorigin*/, csqcg.trace_endpos);
+			// Optional explicit destination clip plane. A zero normal keeps
+			// the legacy transformed mesh plane for existing CSQC portals.
+			if (hasclip)
+			{
+				VectorClear(csqcg.portal_exitclip_normal);
+				*csqcg.portal_exitclip_dist = 0;
+			}
 
 			PR_ExecuteProgram (csqcprogs, e->xv->camera_transform);
 
+			memset(exitclip, 0, sizeof(*exitclip));
+			if (hasclip)
+			{
+				VectorCopy(csqcg.portal_exitclip_normal, exitclip->normal);
+				exitclip->dist = *csqcg.portal_exitclip_dist;
+			}
 			VectorCopy(csqcg.v_forward, vpn);
 			VectorCopy(csqcg.v_right, vright);
 			VectorCopy(csqcg.v_up, vup);

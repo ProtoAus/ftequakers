@@ -1641,7 +1641,8 @@ qboolean CSQC_Init (qboolean anycsqc, const char *csprogsname, unsigned int chec
 const char *CSQC_FailReason(void);	//ftesurf (P282): why the last CSQC_Init returned false, for the caller that knows the consequence
 qboolean CSQC_ConsoleLink(char *text, char *info);
 void	 CSQC_RegisterCvarsAndThings(void);
-qboolean CSQC_SetupToRenderPortal(int entnum);
+struct plane_s;
+qboolean CSQC_SetupToRenderPortal(int entnum, struct plane_s *exitclip);
 qboolean CSQC_DrawView(void);
 qboolean CSQC_DrawHud(playerview_t *pv);
 qboolean CSQC_DrawScores(playerview_t *pv);

@@ -6174,7 +6174,10 @@ void SV_InitLocal (void)
 	Cvar_Register (&sv_protocol,	cvargroup_servercontrol);
 	Cvar_Register (&sv_guidhash,	cvargroup_servercontrol);
 	Cvar_Register (&sv_serverip,	cvargroup_servercontrol);
+	extern cvar_t sv_portalgun_stage, sv_portalgun_lobbies;
 	Cvar_Register (&sv_public,	cvargroup_servercontrol);
+	Cvar_Register (&sv_portalgun_stage, cvargroup_servercontrol);
+	Cvar_Register (&sv_portalgun_lobbies, cvargroup_servercontrol);
 	sv_public.restriction = RESTRICT_MAX;	//no disabling this over rcon.
 	Cvar_Register (&sv_listen_qw,	cvargroup_servercontrol);
 	Cvar_Register (&sv_listen_nq,	cvargroup_servercontrol);

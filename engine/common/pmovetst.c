@@ -833,6 +833,9 @@ static void PM_PortalCSG(physent_t *portal, int entnum, float *trmin, float *trm
 	vec3_t botcorner;	//P216: the player box's lowest corner along the aperture's up
 	float aperturebottom;	//P216: the opening's own bottom edge, with no box slop on it
 	float feetdist;
+	// Contact portals are in front of their surface; they never carve a brush.
+	if (portal->isportal == PM_PORTAL_CONTACT)
+		return;
 	//only run this code if we impacted on the portal's parent.
 	if (trace->fraction == 1 && !trace->startsolid)
 		return;
@@ -1212,6 +1215,89 @@ PM_TestPlayerPosition
 Returns false if the given player position is not valid (in solid)
 ================
 */
+/* Use a feet-relative reference for the vertical wall oval so crouching
+   doesn't move the opening away from the player. The sweep still clips
+   against the actual crouched/standing hull. */
+static void PM_ContactWallAperture(const vec3_t up, vec3_t a, vec3_t b)
+{
+	float stand = movevars.standheight > 0 ? movevars.standheight : 62;
+	float actual = pmove.player_maxs[2] - pmove.player_mins[2];
+	float stable = max(0, 0.5f * (stand - actual));
+	// Shift toward standing centre in world Z even when the portal rolls.
+	if (fabsf(up[2]) > 0.99999f)
+	{
+		a[2] += stable;
+		b[2] += stable;
+	}
+}
+
+static float PM_ContactWallInset(const physent_t *p, const vec3_t normal, float support)
+{
+	if (movevars.sourceversion < 6 || !PM_CONTACT_WALL_AXIAL(normal))
+		return 0;
+	if (PM_CONTACT_WALL_AXIAL(p->portaltransform[1]))
+		return max(0, support - PM_CONTACT_WALL_TIP);
+	return support > PM_CONTACT_WALL_LEAN ? PM_CONTACT_WALL_LEAN : 0;
+}
+
+/* Cut only the wall-facing part of the hull, rather than disabling the
+   world trace. The rest of the hull must fit and its projected centre
+   must stay in the opening over the entire segment. */
+static qboolean PM_ContactWallHull(const physent_t *p, const vec3_t a, const vec3_t b, vec3_t mins, vec3_t maxs)
+{
+	vec3_t f, r, u, half, centre, d[2];
+	float front, inset, x, y, w, h;
+	int axis, i;
+	if (p->isportal != PM_PORTAL_CONTACT || p->nonsolid || movevars.physicsmode != PHYSMODE_SOURCE ||
+		movevars.sourceversion < 6 || p->portalhalf[0] <= 0 || p->portalhalf[1] <= 0)
+		return false;
+	AngleVectors(p->angles, f, r, u);
+	if (!PM_CONTACT_WALL_AXIAL(f))
+		return false;
+	axis = fabsf(f[0]) > 0.5f ? 0 : 1;
+	VectorAdd(pmove.player_mins, pmove.player_maxs, centre);
+	VectorScale(centre, 0.5f, centre);
+	VectorSubtract(pmove.player_maxs, pmove.player_mins, half);
+	VectorScale(half, 0.5f, half);
+	inset = PM_ContactWallInset(p, f, half[axis]);
+	if (!inset)
+		return false;
+	w = PM_CONTACT_APERTURE * p->portalhalf[0];
+	h = PM_CONTACT_APERTURE * p->portalhalf[1];
+	VectorAdd(a, centre, d[0]);
+	VectorSubtract(d[0], p->origin, d[0]);
+	VectorAdd(b, centre, d[1]);
+	VectorSubtract(d[1], p->origin, d[1]);
+	PM_ContactWallAperture(u, d[0], d[1]);
+	for (i = 0; i < 2; ++i)
+	{
+		front = DotProduct(d[i], f) - half[axis];
+		if (front > 32 || front < -inset - 1)
+			return false;
+		x = DotProduct(d[i], r) / w;
+		y = DotProduct(d[i], u) / h;
+		if (x*x + y*y > 1)
+			return false;
+	}
+	VectorCopy(pmove.player_mins, mins);
+	VectorCopy(pmove.player_maxs, maxs);
+	if (f[axis] > 0) mins[axis] += inset;
+	else maxs[axis] -= inset;
+	return true;
+}
+
+static qboolean PM_ContactWallTrace(physent_t *world, const physent_t *p, vec3_t a, vec3_t b, trace_t *trace)
+{
+	vec3_t mins, maxs;
+	if (!world->model || !world->model->funcs.NativeTrace || !PM_ContactWallHull(p, a, a, mins, maxs))
+		return false;
+	// A fresh native trace: the ordinary trace memo keys the full hull.
+	world->model->funcs.NativeTrace(world->model, 0, NULL, NULL, a, b, mins, maxs, pmove.capsule, MASK_PLAYERSOLID, trace);
+	// A downward ground probe can aim past the bottom of the oval, but
+	// actually stop on the floor still inside it. Check the real endpoint.
+	return PM_ContactWallHull(p, a, trace->endpos, mins, maxs);
+}
+
 qboolean PM_TestPlayerPosition (vec3_t pos, qboolean ignoreportals)
 {
 	int			i, j;
@@ -1281,7 +1367,13 @@ qboolean PM_TestPlayerPosition (vec3_t pos, qboolean ignoreportals)
 						physent_t *pp = &pmove.physents[j];
 						if (j == i)
 							continue;
-						if (pp->isportal)
+						if (pp->isportal == PM_PORTAL_CONTACT && i == 0 && !ignoreportals)
+						{
+							trace_t reduced;
+							if (PM_ContactWallTrace(pe, pp, pos, pos, &reduced) && !reduced.startsolid && !reduced.allsolid)
+								trace = reduced;
+						}
+						else if (pp->isportal)
 							PM_PortalCSG(pp, j, pmove.player_mins, pmove.player_maxs, pos, pos, &trace);
 					}
 					if (trace.allsolid)
@@ -1378,13 +1470,61 @@ static trace_t PM_CarveExitRest(trace_t total, vec3_t start, vec3_t end, unsigne
 PM_PlayerTrace
 ================
 */
-trace_t PM_PlayerTrace (vec3_t start, vec3_t end, unsigned int solidmask)
+/*
+FTESurf P1929: where a move meets a portal gun portal (PM_PORTAL_CONTACT).  a/b are the hull centre relative to the
+portal, da/db their distance from the contact plane.  A hull at rest sits 1/32 off a surface and so starts just PAST
+that plane; only counting moves that began in front of it left the portal solid underfoot until you jumped.  From
+there: into the surface enters, away from it never does, and along it enters only where gravity holds the body
+against it (an upward-facing surface), so strafing past a wall portal does not pull you in.
+*/
+static qboolean PM_ContactPortalHit (const physent_t *pe, const vec3_t a, const vec3_t b, const vec3_t f, const vec3_t r, const vec3_t u, float da, float db, float *frac)
+{
+	float w = PM_CONTACT_APERTURE * pe->portalhalf[0], h = PM_CONTACT_APERTURE * pe->portalhalf[1];
+	vec3_t entry, end;
+	VectorCopy(a, entry);
+	VectorCopy(b, end);
+	if (movevars.sourceversion >= 6 && PM_CONTACT_WALL_AXIAL(f))
+		PM_ContactWallAperture(u, entry, end);
+	float x = DotProduct(entry, r) / w, y = DotProduct(entry, u) / h;
+	float dx = DotProduct(end, r) / w - x, dy = DotProduct(end, u) / h - y;
+	float qa, qb, qc, disc;
+
+	if (da >= 0)
+	{
+		if (db >= 0)
+			return false;
+		*frac = da / (da - db);
+		x += dx * *frac;
+		y += dy * *frac;
+		return x*x + y*y <= 1;
+	}
+	if (da < -PM_CONTACT_BAND || db > da + 0.001f)
+		return false;
+	if (da - db < 0.001f && (f[2] < PM_CONTACT_UPWARD || dx*dx + dy*dy < 1e-8f))
+		return false;
+	//the first point of the move inside the opening
+	*frac = 0;
+	qc = x*x + y*y - 1;
+	if (qc <= 0)
+		return true;
+	qa = dx*dx + dy*dy;
+	qb = 2 * (x*dx + y*dy);
+	disc = qb*qb - 4*qa*qc;
+	if (qa < 1e-8f || qb >= 0 || disc < 0)
+		return false;
+	*frac = (-qb - sqrt(disc)) / (2*qa);
+	return *frac >= 0 && *frac <= 1;
+}
+
+trace_t PM_PlayerTraceWithContact (vec3_t start, vec3_t end, unsigned int solidmask, qboolean *contact)
 {
 	trace_t		trace, total;
 	int			i, j;
 	physent_t	*pe;
 
 	pm_carveexit_frac = -1;
+	if (contact)
+		*contact = false;
 // fill in a default trace
 	memset (&total, 0, sizeof(trace_t));
 	total.fraction = 1;
@@ -1470,17 +1610,39 @@ trace_t PM_PlayerTrace (vec3_t start, vec3_t end, unsigned int solidmask)
 					VectorAdd(b, centre, b);
 					da = DotProduct(a, f);
 					db = DotProduct(b, f);
-					if (da < 0 || db >= 0 || da == db)
-						continue;
-					frac = da / (da - db);
-					VectorInterpolate(a, frac, b, p);
-					if (fabs(DotProduct(p, r)) > pe->portalhalf[0] || fabs(DotProduct(p, u)) > pe->portalhalf[1])
-						continue;
+					if (pe->isportal == PM_PORTAL_CONTACT)
+					{
+						float support = 0, walllean = 0;
+						int k;
+						if (contact)
+							*contact = true;
+						for (k = 0; k < 3; k++)
+							support += 0.5f * (pmove.player_maxs[k] - pmove.player_mins[k]) * fabs(f[k]);
+						walllean = PM_ContactWallInset(pe, f, support);
+						da -= support + PM_CONTACT_PLANE - walllean;
+						db -= support + PM_CONTACT_PLANE - walllean;
+						if (!PM_ContactPortalHit(pe, a, b, f, r, u, da, db, &frac))
+							continue;
+					}
+					else
+					{
+						if (da < 0 || db >= 0 || da == db)
+							continue;
+						frac = da / (da - db);
+						VectorInterpolate(a, frac, b, p);
+						if (fabs(DotProduct(p, r)) > pe->portalhalf[0] || fabs(DotProduct(p, u)) > pe->portalhalf[1])
+							continue;
+					}
 					memset(&trace, 0, sizeof(trace));
 					trace.fraction = frac;
 					VectorInterpolate(start, frac, end, trace.endpos);
-					VectorCopy(f, trace.plane.normal);
-					trace.plane.dist = DotProduct(pe->origin, f) - DotProduct(centre, f);
+					// A contact aperture is not a floor: ground/snap probes must
+					// not settle on it before the actual movement trace warps.
+					if (pe->isportal != PM_PORTAL_CONTACT)
+					{
+						VectorCopy(f, trace.plane.normal);
+						trace.plane.dist = DotProduct(pe->origin, f) - DotProduct(centre, f);
+					}
 				}
 				else
 				{
@@ -1514,6 +1676,75 @@ trace_t PM_PlayerTrace (vec3_t start, vec3_t end, unsigned int solidmask)
 			if (!PM_TransformedHullCheck (pe->model, PE_FRAMESTATE, start, end, pmove.player_mins, pmove.player_maxs, &trace, pe->origin, pe->angles, pe->scale))
 				continue;
 
+			if (i == 0 && (trace.startsolid || trace.fraction < 1))
+			{
+				for (j = 1; j < pmove.numphysent; ++j)
+				{
+					const physent_t *gate = &pmove.physents[j];
+					trace_t reduced;
+					vec3_t f, nearend;
+					float front, normalmove, inset, nearfrac = 1, clearfrac = 1;
+					int axis;
+					if (gate->isportal != PM_PORTAL_CONTACT || gate->nonsolid)
+						continue;
+					// Only relax the backing world's actual plane. A zero trace
+					// while leaning has no useful plane, but still needs the fit.
+					AngleVectors(gate->angles, f, NULL, NULL);
+					if (!trace.startsolid && (DotProduct(f, trace.plane.normal) < 0.99999f ||
+						fabsf(DotProduct(gate->origin, f) - trace.plane.dist) > 0.5f))
+						continue;
+					VectorSubtract(end, start, nearend);
+					normalmove = DotProduct(nearend, f);
+					if (!PM_CONTACT_WALL_AXIAL(f))
+						continue;
+					axis = fabsf(f[0]) > 0.5f ? 0 : 1;
+					VectorSubtract(start, gate->origin, nearend);
+					inset = PM_ContactWallInset(gate, f, 0.5f * (pmove.player_maxs[axis] - pmove.player_mins[axis]));
+					if (!inset)
+						continue;
+					front = DotProduct(nearend, f) + min(f[axis]*pmove.player_mins[axis], f[axis]*pmove.player_maxs[axis]);
+					VectorCopy(end, nearend);
+					if (normalmove < -0.001f && front + normalmove < -inset)
+					{
+						nearfrac = bound(0, (-inset-front)/normalmove, 1);
+						VectorInterpolate(start, nearfrac, end, nearend);
+					}
+					else if (normalmove > 0.001f && front < PM_CONTACT_PLANE && front + normalmove > PM_CONTACT_PLANE)
+					{
+						// The reduced hull is only for the opening. After backing
+						// clear of the wall, the whole hull must clip normally.
+						clearfrac = (PM_CONTACT_PLANE - front) / normalmove;
+						VectorInterpolate(start, clearfrac, end, nearend);
+					}
+					if (PM_ContactWallTrace(pe, gate, start, nearend, &reduced) && !reduced.startsolid && !reduced.allsolid)
+					{
+						if (clearfrac < 1 && reduced.fraction == 1)
+						{
+							trace_t rest;
+							// Do not reuse the memo for the original start/end.
+							if (PM_TransformedHullCheckFull(pe->model, PE_FRAMESTATE, nearend, end, pmove.player_mins, pmove.player_maxs,
+								&rest, pe->origin, pe->angles, pe->scale))
+							{
+								if (rest.startsolid || rest.allsolid)
+									continue;
+								reduced = rest;
+								reduced.fraction = clearfrac + (1 - clearfrac) * rest.fraction;
+							}
+							else
+								VectorCopy(end, reduced.endpos);
+						}
+						else
+							reduced.fraction *= min(nearfrac, clearfrac);
+						trace = reduced;
+						if (nearfrac < 1 && reduced.fraction == 1)
+						{
+							VectorCopy(f, trace.plane.normal);
+							trace.plane.dist = DotProduct(gate->origin, f);
+						}
+						break;
+					}
+				}
+			}
 			if (trace.allsolid)
 			{
 				/*
@@ -1571,7 +1802,9 @@ trace_t PM_PlayerTrace (vec3_t start, vec3_t end, unsigned int solidmask)
 //			trace.fraction = 0;
 
 	// did we clip the move?
-		if (trace.fraction < total.fraction || (trace.startsolid && !total.startsolid))
+		// P1929: the surface a contact portal is on stops the hull at the same fraction; the opening wins that tie
+		if (trace.fraction < total.fraction || (trace.startsolid && !total.startsolid) ||
+			(pe->isportal == PM_PORTAL_CONTACT && trace.fraction <= total.fraction + 0.00001f && trace.fraction < 1 && !total.startsolid))
 		{
 			// fix trace up by the offset
 			total = trace;
@@ -1583,6 +1816,11 @@ trace_t PM_PlayerTrace (vec3_t start, vec3_t end, unsigned int solidmask)
 	if (total.startsolid)
 		total.fraction = 0;
 	return PM_CarveExitRest(total, start, end, solidmask);
+}
+
+trace_t PM_PlayerTrace (vec3_t start, vec3_t end, unsigned int solidmask)
+{
+	return PM_PlayerTraceWithContact(start, end, solidmask, NULL);
 }
 
 //for use outside the pmove code. lame, but works.

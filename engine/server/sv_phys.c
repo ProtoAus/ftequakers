@@ -548,7 +548,7 @@ static int WPhys_FlyMove (world_t *w, wedict_t *ent, const vec3_t gravitydir, fl
 		trace = World_Move (w, ent->v->origin, ent->v->mins, ent->v->maxs, end, MOVE_NORMAL, (wedict_t*)ent);
 
 		impact = trace.ent;
-		if (impact && impact->v->solid == SOLID_PORTAL)
+		if (impact && impact->v->solid == SOLID_PORTAL && !SV_IsContactGate(w, impact))
 		{
 			vec3_t move;
 			vec3_t from;
@@ -754,7 +754,7 @@ static trace_t WPhys_PushEntity (world_t *w, wedict_t *ent, vec3_t push, unsigne
 	trace = World_Move (w, ent->v->origin, ent->v->mins, ent->v->maxs, end, traceflags, (wedict_t*)ent);
 
 	impact = trace.ent;
-	if (impact && impact->v->solid == SOLID_PORTAL)
+	if (impact && impact->v->solid == SOLID_PORTAL && !SV_IsContactGate(w, impact))
 	{
 		vec3_t move;
 		vec3_t from;
@@ -1399,7 +1399,7 @@ static void WPhys_Physics_Noclip (world_t *w, wedict_t *ent)
 	{
 		trace = World_Move (w, ent->v->origin, ent->v->mins, ent->v->maxs, end, MOVE_NOMONSTERS, (wedict_t*)ent);
 		impact = trace.ent;
-		if (impact && impact->v->solid == SOLID_PORTAL)
+		if (impact && impact->v->solid == SOLID_PORTAL && !SV_IsContactGate(w, impact))
 		{
 			vec3_t move;
 			vec3_t from;

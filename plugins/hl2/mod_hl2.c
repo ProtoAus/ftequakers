@@ -687,7 +687,12 @@ static qboolean Mod_HL2_LoadVTX(hl2parsecontext_t *ctx, const void *buffer, size
 			for (z = 0; z < mdl->texpath_count; z++) {
 				char fsTest[MAX_QPATH];
 				const hl2mdltexturepath_t *mpath = (const hl2mdltexturepath_t*)((const qbyte*)mdl + mdl->texpath_ofs + sizeof(hl2mdltexturepath_t) * z);
-				Q_strlcpy(skinframe->shadername, (const char*)mdl+mpath->nameofs, sizeof(skinframe->shadername));
+				// The Portal 2 practice viewmodel has identically named materials
+				// to Portal 1; give its private assets separate shader cache keys.
+				skinframe->shadername[0] = 0;
+				if (!Q_strcasecmp(ctx->mod->name, "models/ftesurf/pg2/v_portalgun.mdl"))
+					Q_strlcpy(skinframe->shadername, "ftesurf/pg2/", sizeof(skinframe->shadername));
+				Q_strlcat(skinframe->shadername, (const char*)mdl+mpath->nameofs, sizeof(skinframe->shadername));
 				Q_strlcat(skinframe->shadername, (const char*)&mtex[m]+mtex[m].nameofs, sizeof(skinframe->shadername));
 				Q_strlcat(skinframe->shadername, ".vmt", sizeof(skinframe->shadername));
 				HL2MDL_FixSlashes(skinframe->shadername);

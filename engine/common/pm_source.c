@@ -2413,9 +2413,22 @@ static void PMSrc_CategorizePosition (void)
 	}
 	else
 	{
+		qboolean overportal = false;
 		pm = PMSrc_TraceHull (pmove.origin, point);
+		if (pms_haveportals && pm.fraction < 1.0f && pmove.physents[pm.entnum].isportal == PM_PORTAL_CONTACT)
+		{	/* P1929: over an open portal there is no ground, and a quarter of the hull reaching past the opening must
+			   not find some.  One whose exit is blocked is the plain surface it is on. */
+			physent_t *pe = &pmove.physents[pm.entnum];
+			overportal = PM_ContactPortalOpen (pe);
+			if (!overportal)
+			{
+				pe->nonsolid = true;
+				pm = PMSrc_TraceHull (pmove.origin, point);
+				pe->nonsolid = false;
+			}
+		}
 
-		if (movevars.groundquadrants && (pm.fraction == 1.0f || pm.plane.normal[2] < standable))
+		if (!overportal && movevars.groundquadrants && (pm.fraction == 1.0f || pm.plane.normal[2] < standable))
 		{
 			/* Try four sub-boxes, in case a shallower slope we COULD stand
 			   on is under one corner of the hull.  cpp:3859.

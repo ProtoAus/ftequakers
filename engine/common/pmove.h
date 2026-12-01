@@ -59,6 +59,15 @@ typedef enum {
 #define PMSLIDE_SKIN_MAX		(-25)
 #define PMSLIDE_FLAGS_FROM_SKIN(s)	(((s) >= PMSLIDE_SKIN_MIN && (s) <= PMSLIDE_SKIN_MAX) ? (PMSLIDE_ACTIVE | ((s) - PMSLIDE_SKIN_MIN)) : 0)
 
+#define PM_PORTAL_CONTACT 2
+#define PM_CONTACT_PLANE	0.125f	//how far in front of the surface the hull meets a contact portal
+#define PM_CONTACT_WALL_LEAN	9.0f	//fallback for an axial wall linked to a non-axial surface
+#define PM_CONTACT_WALL_TIP	0.125f	//wall-facing hull support left at a straight wall-to-wall opening
+#define PM_CONTACT_WALL_AXIAL(f) (fabsf((f)[0]) > 0.99999f || fabsf((f)[1]) > 0.99999f)
+#define PM_CONTACT_BAND		0.1875f	//and how far past that plane a hull resting on the surface (1/32 off it) may start
+#define PM_CONTACT_APERTURE	0.65f	//the part of the drawn oval the hull's centre may enter by
+#define PM_CONTACT_FLOOREXIT	200.0f	//least speed out of an upward exit, as PM_PortalTransform's older floor portals use
+#define PM_CONTACT_UPWARD	0.2f	//from this normal z a surface holds the body on it: entered from along it, and left by that speed
 #define	MAX_PHYSENTS	2048
 typedef struct
 {
@@ -71,7 +80,7 @@ typedef struct
 	qbyte		notouch;		//don't trigger touch events. FIXME: why are these entities even in the list?
 	float		portalhalf[2]; // exact linked-door half-width/height
 	vec3_t		portaltransform[4]; // cached destination origin and forward/right/up
-	qbyte		isportal;		//special portal traversion required
+	qbyte		isportal;		//1: linked aperture; PM_PORTAL_CONTACT: hull contact, no CSG
 	qbyte		slideflags;		//FTESurf Patch 280: PMSLIDE_* of a func_slide brush, 0 for everything else.
 								//Occupies the padding byte after isportal (three qbytes then a 4-aligned
 								//unsigned int), so sizeof(physent_t) and every later offset are unchanged.
@@ -80,6 +89,7 @@ typedef struct
 //	framestate_t framestate;
 #define PE_FRAMESTATE NULLFRAMESTATE	//remove this once we start wanting players to interact with ents in different frames.
 } physent_t;
+qboolean PM_ContactPortalOpen(physent_t *pe);
 
 typedef struct
 {
@@ -221,6 +231,7 @@ typedef struct
 	   static; this survives the call so the caller can publish it.  Zeroed with
 	   ticksrun. */
 	int			portalcrossings;
+	int			gunportalcrossings; // last move only; confirmed traversal, not prediction/probes
 
 	/* FTESurf Patch 882: Momentum's trigger_momentum_limitmovement and
 	   trigger_momentum_slide, as the player stood after the last command's
@@ -434,6 +445,7 @@ qboolean PM_TestPlayerPosition (vec3_t point, qboolean ignoreportals);
 qboolean PM_AnyPortals (void);	//FTESurf Patch 206: pm_source.c's plain trace sites need to know
 #ifndef __cplusplus
 struct trace_s PM_PlayerTrace (vec3_t start, vec3_t stop, unsigned int solidmask);
+struct trace_s PM_PlayerTraceWithContact (vec3_t start, vec3_t stop, unsigned int solidmask, qboolean *contact);
 //FTESurf Patch 203: PM_PlayerTrace, plus "and if that hit a portal, go through it
 //and re-trace from the far side".  Was static to pmove.c because QuakeWorld's
 //PM_SlideMove was its only caller; pm_source.c is now a second one.  *tookportal

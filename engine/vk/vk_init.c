@@ -13,6 +13,8 @@ cvar_t vk_stagingbuffers						= CVARFD ("vk_stagingbuffers",			"", CVAR_RENDERER
 static cvar_t vk_submissionthread				= CVARD	("vk_submissionthread",			"", "Execute submits+presents on a thread dedicated to executing them. This may be a significant speedup on certain drivers.");
 static cvar_t vk_debug							= CVARFD("vk_debug",					"0", CVAR_VIDEOLATCH, "Register a debug handler to display driver/layer messages. 2 enables the standard validation layers.");
 static cvar_t vk_dualqueue						= CVARFD("vk_dualqueue",				"", CVAR_VIDEOLATCH, "Attempt to use a separate queue for presentation. Blank for default.");
+static cvar_t vk_sourceoverlay = CVARD("vk_sourceoverlay", "0", "Experimental HL2 underwater overlay on Vulkan; disabled until the authored path passes validation.");
+static cvar_t vk_sourcewaterfog = CVARD("vk_sourcewaterfog", "0", "Experimental HL2 water-volume fog on Vulkan, independently of the overlay.");
 static cvar_t vk_busywait						= CVARD ("vk_busywait",					"", "Force busy waiting until the GPU finishes doing its thing.");
 static cvar_t vk_waitfence						= CVARD ("vk_waitfence",				"", "Waits on fences, instead of semaphores. This is more likely to result in gpu stalls while the cpu waits.");
 static cvar_t vk_usememorypools					= CVARFD("vk_usememorypools",			"",	CVAR_VIDEOLATCH, "Allocates memory pools for sub allocations. Vulkan has a limit to the number of memory allocations allowed so this should always be enabled, however at this time FTE is unable to reclaim pool memory, and would require periodic vid_restarts to flush them.");
@@ -41,6 +43,8 @@ void VK_RegisterVulkanCvars(void)
 	Cvar_Register (&vk_submissionthread,		VKRENDEREROPTIONS);
 	Cvar_Register (&vk_debug,					VKRENDEREROPTIONS);
 	Cvar_Register (&vk_dualqueue,				VKRENDEREROPTIONS);
+	Cvar_Register (&vk_sourceoverlay, VKRENDEREROPTIONS);
+	Cvar_Register (&vk_sourcewaterfog, VKRENDEREROPTIONS);
 	Cvar_Register (&vk_busywait,				VKRENDEREROPTIONS);
 	Cvar_Register (&vk_waitfence,				VKRENDEREROPTIONS);
 	Cvar_Register (&vk_usememorypools,			VKRENDEREROPTIONS);
@@ -125,6 +129,8 @@ static void VK_Shutdown_PostProc(void);
 struct vulkaninfo_s vk;
 static struct vk_rendertarg postproc[4];
 static unsigned int postproc_buf;
+static char vk_sourceoverlay_name[MAX_QPATH];
+static shader_t *vk_sourceoverlay_shader;
 static struct vk_rendertarg_cube vk_rt_cubemap;
 
 qboolean VK_SCR_GrabBackBuffer(void);
@@ -707,11 +713,19 @@ static qboolean VK_CreateSwapChain(void)
 		presentmode = malloc(sizeof(VkPresentModeKHR)*presentmodes);
 		VkAssert(vkGetPhysicalDeviceSurfacePresentModesKHR(vk.gpu, vk.surface, &presentmodes, presentmode));
 
-		vkGetPhysicalDeviceSurfaceCapabilitiesKHR(vk.gpu, vk.surface, &surfcaps);
+		err = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(vk.gpu, vk.surface, &surfcaps);
+		if (err != VK_SUCCESS || !surfcaps.currentExtent.width || !surfcaps.currentExtent.height)
+		{
+			free(presentmode);
+			free(surffmts);
+			if (err != VK_SUCCESS)
+				Sys_Error("vkGetPhysicalDeviceSurfaceCapabilitiesKHR failed with error %s\n", VK_VKErrorToString(err));
+			return false; // minimized: retry only when the drawable can be presented again
+		}
 
 		swapinfo.surface = vk.surface;
 		swapinfo.minImageCount = surfcaps.minImageCount+vk.triplebuffer;
-		if (swapinfo.minImageCount > surfcaps.maxImageCount)
+		if (surfcaps.maxImageCount && swapinfo.minImageCount > surfcaps.maxImageCount)
 			swapinfo.minImageCount = surfcaps.maxImageCount;
 		if (swapinfo.minImageCount < surfcaps.minImageCount)
 			swapinfo.minImageCount = surfcaps.minImageCount;
@@ -1163,6 +1177,7 @@ static qboolean VK_CreateSwapChain(void)
 
 	vid.pixelwidth = swapinfo.imageExtent.width;
 	vid.pixelheight = swapinfo.imageExtent.height;
+	Con_DPrintf("Vulkan: drawable %ux%u\n", swapinfo.imageExtent.width, swapinfo.imageExtent.height);
 	R2D_Console_Resize();
 
 	return true;
@@ -1976,6 +1991,20 @@ qboolean VK_LoadTextureMips (texid_t tex, const struct pendingtextureinfo *mips)
 	uint32_t blockbytes;
 	uint32_t layers;
 	uint32_t mipcount = mips->mipcount;
+	// Use four-channel images for 24-bit source data (notably Source sky VTFs).
+	// A nominally loaded native BGR8 image sampled black on the tested driver.
+	qboolean expand24 = mips->encoding == PTI_RGB8 || mips->encoding == PTI_BGR8 ||
+		mips->encoding == PTI_RGB8_SRGB || mips->encoding == PTI_BGR8_SRGB;
+	uploadfmt_t encoding = mips->encoding;
+	if (expand24)
+	{
+		if (encoding == PTI_RGB8_SRGB)
+			encoding = PTI_RGBA8_SRGB;
+		else if (encoding == PTI_BGR8_SRGB)
+			encoding = PTI_BGRA8_SRGB;
+		else
+			encoding = encoding == PTI_BGR8 ? PTI_BGRA8 : PTI_RGBA8;
+	}
 	switch(mips->type)
 	{
 	case PTI_2D:
@@ -2010,7 +2039,7 @@ qboolean VK_LoadTextureMips (texid_t tex, const struct pendingtextureinfo *mips)
 		}
 	}
 
-	Image_BlockSizeForEncoding(mips->encoding, &blockbytes, &blockwidth, &blockheight, &blockdepth);
+	Image_BlockSizeForEncoding(encoding, &blockbytes, &blockwidth, &blockheight, &blockdepth);
 
 	fence = VK_FencedBegin(VK_TextureLoaded, sizeof(*fence));
 	fence->mips = mipcount;
@@ -2024,7 +2053,7 @@ qboolean VK_LoadTextureMips (texid_t tex, const struct pendingtextureinfo *mips)
 			tex->vkimage->height != mips->mip[0].height ||
 			tex->vkimage->layers != layers ||
 			tex->vkimage->mipcount != mipcount ||
-			tex->vkimage->encoding != mips->encoding ||
+			tex->vkimage->encoding != encoding ||
 			tex->vkimage->type != mips->type)
 		{
 			VK_AtFrameEnd(VK_DestroyVkTexture_Delayed, tex->vkimage, sizeof(*tex->vkimage));
@@ -2065,7 +2094,7 @@ qboolean VK_LoadTextureMips (texid_t tex, const struct pendingtextureinfo *mips)
 	}
 	else
 	{
-		target = VK_CreateTexture2DArray(mips->mip[0].width, mips->mip[0].height, layers, mipcount, mips->encoding, mips->type, !!(tex->flags&IF_RENDERTARGET), tex->ident);
+		target = VK_CreateTexture2DArray(mips->mip[0].width, mips->mip[0].height, layers, mipcount, encoding, mips->type, !!(tex->flags&IF_RENDERTARGET), tex->ident);
 
 		if (target.mem.memory == VK_NULL_HANDLE)
 		{
@@ -2143,7 +2172,17 @@ qboolean VK_LoadTextureMips (texid_t tex, const struct pendingtextureinfo *mips)
 		//build it in layers...
 		for (z = 0; z < blocksdepth; z++)
 		{
-			if (mips->mip[i].data)
+			if (mips->mip[i].data && expand24)
+			{
+				const qbyte *src = (const qbyte *)mips->mip[i].data + (size_t)z * blockswidth * blocksheight * 3;
+				qbyte *dst = (qbyte *)mapdata + bci.size;
+				size_t n;
+				for (n = (size_t)blockswidth * blocksheight; n; --n, src += 3, dst += 4)
+				{
+					dst[0] = src[0]; dst[1] = src[1]; dst[2] = src[2]; dst[3] = 255;
+				}
+			}
+			else if (mips->mip[i].data)
 				memcpy((char*)mapdata + bci.size, (char*)mips->mip[i].data+mipofs, blockswidth*blockbytes*blocksheight*blockdepth);
 			else
 				memset((char*)mapdata + bci.size, 0, blockswidth*blockbytes*blocksheight*blockdepth);
@@ -2454,6 +2493,10 @@ static void VK_Shutdown_PostProc(void)
 
 	vk.scenepp_waterwarp = NULL;
 	vk.scenepp_antialias = NULL;
+	if (vk_sourceoverlay_shader)
+		R_UnloadShader(vk_sourceoverlay_shader);
+	vk_sourceoverlay_shader = NULL;
+	vk_sourceoverlay_name[0] = '\0';
 }
 static void VK_Init_PostProc(void)
 {
@@ -2924,10 +2967,11 @@ void	VK_R_RenderView				(void)
 {
 	extern unsigned int r_viewcontents;
 	struct vk_rendertarg *rt, *rtscreen = vk.rendertarg;
-	extern cvar_t r_fxaa;
+	extern cvar_t r_fxaa, r_postprocess, r_projection, r_underwateroverlay;
 	extern	cvar_t r_renderscale, r_postprocshader;
 	float renderscale = r_renderscale.value;
-	shader_t *custompostproc;
+	shader_t *custompostproc, *sourceoverlay = NULL;
+	qboolean sourcebsp;
 
 	if (r_norefresh.value || !vid.fbpwidth || !vid.fbpwidth)
 	{
@@ -2953,25 +2997,55 @@ void	VK_R_RenderView				(void)
 		else
 			r_refdef.flags &= ~RDF_UNDERWATER;
 	}
-	// Source views keep the immersion flag for fog, but never use Quake warp.
-	if (cl.worldmodel && (cl.worldmodel->engineflags & MDLF_SOURCEBSP))
+	// Source views keep immersion for fog, but only an authored overlay may warp them.
+	sourcebsp = cl.worldmodel && (cl.worldmodel->engineflags & MDLF_SOURCEBSP);
+	if (sourcebsp)
+	{
 		r_refdef.flags &= ~RDF_WATERWARP;
+		if (vk_sourceoverlay.ival && (r_refdef.flags & (RDF_UNDERWATER | RDF_NOWORLDMODEL)) == RDF_UNDERWATER &&
+				r_postprocess.ival && r_waterwarp.value > 0 && !r_projection.ival &&
+				*r_underwateroverlay.string && strcmp(r_underwateroverlay.string, "none"))
+		{
+			if (strcmp(vk_sourceoverlay_name, r_underwateroverlay.string))
+			{
+				if (vk_sourceoverlay_shader)
+					R_UnloadShader(vk_sourceoverlay_shader);
+				Q_strncpyz(vk_sourceoverlay_name, r_underwateroverlay.string, sizeof(vk_sourceoverlay_name));
+				vk_sourceoverlay_shader = R_RegisterCustom(NULL, vk_sourceoverlay_name, SUF_NONE, NULL, NULL);
+			}
+			if (vk_sourceoverlay_shader && vk_sourceoverlay_shader->prog && vk_sourceoverlay_shader->numpasses &&
+					R2D_ImageReady(vk_sourceoverlay_shader))
+			{
+				sourceoverlay = vk_sourceoverlay_shader;
+				r_refdef.flags |= RDF_WATERWARP;
+			}
+		}
+	}
 	else if (r_refdef.flags & RDF_UNDERWATER)
 	{
-		extern cvar_t r_projection;
 		if (!r_waterwarp.value || r_projection.ival)
 			r_refdef.flags &= ~RDF_UNDERWATER;	//no warp at all
 		else if (r_waterwarp.value > 0)
 			r_refdef.flags |= RDF_WATERWARP;	//try fullscreen warp instead if we can
 	}
 
+	r_refdef.sourcewaterfog = false;
 	if (!r_refdef.globalfog.density)
 	{
-		extern cvar_t r_fog_linear;
-		extern cvar_t r_voidfog;	//FTESurf Patch 329 -- deliberately no render.h change, see the essay in renderer.c
-
-		int fogtype = ((r_refdef.flags & RDF_UNDERWATER) && cl.fog[FOGTYPE_WATER].density)?FOGTYPE_WATER:FOGTYPE_AIR;
+		extern cvar_t r_fog_linear, r_sourcewater;
+		extern cvar_t r_voidfog;	//FTESurf Patch 329
+		qboolean sourcewater = vk_sourcewaterfog.ival && r_sourcewater.ival && sourcebsp && (r_viewcontents & FTECONTENTS_WATER) &&
+			!(r_viewcontents & (FTECONTENTS_LAVA | FTECONTENTS_SLIME));
+		int fogtype = ((sourcewater || (r_refdef.flags & RDF_UNDERWATER)) && cl.fog[FOGTYPE_WATER].density)?FOGTYPE_WATER:FOGTYPE_AIR;
 		CL_BlendFog(&r_refdef.globalfog, &cl.oldfog[fogtype], realtime, &cl.fog[fogtype]);
+		r_refdef.sourcewaterfog = sourcewater && fogtype == FOGTYPE_WATER && r_fog_linear.ival;
+		if (sourcewater && !cl.fog[FOGTYPE_WATER].density && Cvar_VariableValue("vbsp_fog"))
+		{
+			VectorSet(r_refdef.globalfog.colour, 0.055f, 0.18f, 0.20f);
+			r_refdef.globalfog.alpha = 1;
+			r_refdef.globalfog.depthbias = 0;
+			r_refdef.globalfog.density = r_fog_linear.ival ? 1536 : 0.12f;
+		}
 		if (!r_fog_linear.ival)
 			r_refdef.globalfog.density /= 64;	//FIXME
 
@@ -3181,8 +3255,10 @@ void	VK_R_RenderView				(void)
 				rt = rtscreen;
 			if (rt != rtscreen)
 				VKBE_RT_Begin(rt);
-			R2D_Image(r_refdef.vrect.x, r_refdef.vrect.y, r_refdef.vrect.width, r_refdef.vrect.height, 0, 0, 1, 1, vk.scenepp_waterwarp);
-			R2D_Flush();
+			R2D_Image(r_refdef.vrect.x, r_refdef.vrect.y, r_refdef.vrect.width, r_refdef.vrect.height, 0, 0, 1, 1,
+				sourceoverlay ? sourceoverlay : vk.scenepp_waterwarp);
+			if (R2D_Flush)
+				R2D_Flush();
 			if (rt != rtscreen)
 				VKBE_RT_End(rt);
 		}
@@ -3531,25 +3607,30 @@ static void VK_PaintScreen(void)
 
 	vid.numpages = vk.backbuf_count + 1;
 
-	R2D_Font_Changed();
+	extern qboolean scr_loadingpumping, scr_loadingdraw;
+	extern double scr_loadingswap;
+	if (!scr_loadingpumping)
+		R2D_Font_Changed();
 
 	VK_Set2D ();
 
-	Shader_DoReload();
+	if (!scr_loadingpumping)
+		Shader_DoReload();
 
 	if (scr_disabled_for_loading)
 	{
 		extern float scr_disabled_time;
-		if (Sys_DoubleTime() - scr_disabled_time > 60 || !Key_Dest_Has(~kdm_game))
+		if (!scr_loadingpumping && (Sys_DoubleTime() - scr_disabled_time > 60 || !Key_Dest_Has(~kdm_game)))
 		{
 			//FIXME: instead of reenabling the screen, we should just draw the relevent things skipping only the game.
 			scr_disabled_for_loading = false;
 		}
 		else
 		{
-//			scr_drawloading = true;
+			scr_loadingdraw = true;
 			SCR_DrawLoading (true);
-//			scr_drawloading = false;
+			scr_loadingdraw = false;
+			scr_loadingswap = Sys_DoubleTime();
 			return;
 		}
 	}
@@ -4006,7 +4087,9 @@ qboolean	VK_SCR_UpdateScreen			(void)
 #endif
 	}
 
-	if (!VK_SCR_GrabBackBuffer())
+	// A loading callback can be reached from texture work inside a normal draw.
+	// Never acquire/submit a second frame while the current one is being built.
+	if (vk.frame || !VK_SCR_GrabBackBuffer())
 		return false;
 
 	VKBE_Set2D(true);

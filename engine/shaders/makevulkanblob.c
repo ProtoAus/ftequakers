@@ -415,6 +415,12 @@ int generatevulkanblobs(struct blobheader *blob, size_t maxblobsize, const char 
 						fprintf(temp, "layout(constant_id=%u) const int arg_%s = %i;\n", id, name, (int)u[0].u);
 					else if (size == 1 && type == 'F')
 						fprintf(temp, "layout(constant_id=%u) const float arg_%s = %i;\n", id, name, u[0].f);
+					else if (size == 2 && type == 'F')
+					{
+						fprintf(temp, "layout(constant_id=%u) const float arg_%s_x = %f;\n", id, name, u[0].f);
+						fprintf(temp, "layout(constant_id=%u) const float arg_%s_y = %f;\n", id+1, name, u[1].f);
+						fprintf(temp, "vec2 arg_%s = vec2(arg_%s_x, arg_%s_y);\n", name, name, name);
+					}
 					else if (size == 3 && type == 'F')
 					{
 						fprintf(temp, "layout(constant_id=%u) const float arg_%s_x = %f;\n", id+0, name, u[0].f);
@@ -450,6 +456,12 @@ int generatevulkanblobs(struct blobheader *blob, size_t maxblobsize, const char 
 						fprintf(temp, "layout(constant_id=%u) const int arg_%s = %i;\n", id, name, id);//(int)u[0].u);
 					else if (size == 1 && type == 'F')
 						fprintf(temp, "layout(constant_id=%u) const float arg_%s = %i;\n", id, name, id);//u[0].f);
+					else if (size == 2 && type == 'F')
+					{
+						fprintf(temp, "layout(constant_id=%u) const float arg_%s_x = %i;\n", id, name, id);
+						fprintf(temp, "layout(constant_id=%u) const float arg_%s_y = %i;\n", id+1, name, id+1);
+						fprintf(temp, "vec2 arg_%s = vec2(arg_%s_x, arg_%s_y);\n", name, name, name);
+					}
 					else if (size == 3 && type == 'F')
 					{
 						fprintf(temp, "layout(constant_id=%u) const float arg_%s_x = %i;\n", id+0, name, id+0);//u[0].f);

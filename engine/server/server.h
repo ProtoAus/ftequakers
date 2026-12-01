@@ -1511,6 +1511,16 @@ float SV_TASTape(edict_t *e, unsigned int op, float a, float b, const vec3_t mov
 int SV_TASRollout(edict_t *e, float *in, int n, float *out, const float *aim, float aimgain, const float *aimn, float aimlead);
 int SV_TASRolloutBatch(edict_t *e, float *in, int n, float *out, int count, float *params, float aimgain, const float *aimn);	//FTESurf Patch 1467
 void AddAllLinksToPmoveLocal (world_t *w, wedict_t *player, const vec3_t mins, const vec3_t maxs);	//FTESurf Patch 1467	//FTESurf Patch 1443 (P1449: FOLLOW/PITCHV/AIM rows are written back; P1466: WALLBIT rows too, the bit cleared)
+qboolean SV_ContactPortalsAllowed(wedict_t *player);	//FTESurf P1929: portal gun portals, sv_user.c
+qboolean SV_ContactGateSet(wedict_t *ent, wedict_t *player);
+qboolean SV_ContactShareSet(wedict_t *owner, wedict_t *guest, qboolean on);
+wedict_t *SV_ContactShareOwner(wedict_t *guest);
+wedict_t *SV_ContactMoverOwner(wedict_t *player);
+qboolean SV_IsContactGate(world_t *w, wedict_t *ent);
+qboolean SV_ContactGateOwned(wedict_t *gate, wedict_t *player);
+#define SV_MAX_CONTACT_GATES 32
+wedict_t *SV_ContactGateAt(unsigned int slot, wedict_t *player);
+void SV_ContactGateFreed(unsigned int num);
 void SV_FS_ResetFieldCaches(void);	//FTESurf P139: drop the board/ramp evalc_t caches; MUST run on every progs load
 //FTESurf Patch 346: the pin -- one name table, one fill order, one text form.
 extern const char *sv_pmpin_names[SV_PMPIN_COUNT];

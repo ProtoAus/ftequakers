@@ -4662,7 +4662,7 @@ static void Mod_GenerateMeshVBO(model_t *mod, galiasinfo_t *galias)
 	if (galias->ofs_rgbaf)
 		vbospace += sizeof(*galias->ofs_rgbaf) * galias->numverts;
 	else if (galias->ofs_rgbaub)
-		vbospace += sizeof(*galias->ofs_rgbaub) * galias->numverts;
+		vbospace += (qrenderer == QR_VULKAN ? sizeof(vec4_t) : sizeof(*galias->ofs_rgbaub)) * galias->numverts;
 #ifdef SKELETALMODELS
 	if (galias->ofs_skel_xyz)
 		vbospace += sizeof(*galias->ofs_skel_xyz) * galias->numverts;
@@ -4693,7 +4693,21 @@ static void Mod_GenerateMeshVBO(model_t *mod, galiasinfo_t *galias)
 	if (galias->ofs_rgbaf)
 		BE_VBO_Data(&vboctx, galias->ofs_rgbaf, sizeof(*galias->ofs_rgbaf) * galias->numverts, &galias->vborgba);
 	else if (galias->ofs_rgbaub)
-		BE_VBO_Data(&vboctx, galias->ofs_rgbaub, sizeof(*galias->ofs_rgbaub) * galias->numverts, &galias->vborgba);
+	{
+		if (qrenderer == QR_VULKAN)
+		{
+			// VK's mesh layout expects float4, including imported detail sprite bakes.
+			size_t bytes = sizeof(vec4_t) * galias->numverts;
+			vec4_t *colours = BZ_Malloc(bytes);
+			unsigned int i;
+			for (i = 0; i < galias->numverts; ++i)
+				Vector4Scale(galias->ofs_rgbaub[i], 1.0f/255.0f, colours[i]);
+			BE_VBO_Data(&vboctx, colours, bytes, &galias->vborgba);
+			BZ_Free(colours);
+		}
+		else
+			BE_VBO_Data(&vboctx, galias->ofs_rgbaub, sizeof(*galias->ofs_rgbaub) * galias->numverts, &galias->vborgba);
+	}
 #ifdef SKELETALMODELS
 	if (galias->ofs_skel_xyz)
 		BE_VBO_Data(&vboctx, galias->ofs_skel_xyz, sizeof(*galias->ofs_skel_xyz) * galias->numverts, &galias->vbo_skel_verts);
