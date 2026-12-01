@@ -1,5 +1,11 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 1954 - Spend less time predicting movement at high ping
+
+Keep multiple entries per prediction-cache bucket and ignore movement counters that are overwritten at the start of each move. Reuse collision bookkeeping only when the ordered collision list and epoch still match. On changes, check the reached geometry as before. Editable or streaming terrain falls back to ordinary movement; edits also invalidate collision state. Moves that executed portal QuakeC are not cached. Server tick rate, network protocol, and QuakeC hooks are unchanged.
+
+The experimental fast bucket selector is not part of this patch.
+
 ## Patch 1948 - Saved player colours: your pick always wins (game QC only: sv_lobby.qc, cl_avatar.qc)
 
 **Problem.** A lobby gave a requested body swatch only while nobody else wore it, so a saved colour depended on who was
