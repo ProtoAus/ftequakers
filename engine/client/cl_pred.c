@@ -691,7 +691,13 @@ static player_state_t *CL_PredictKeep(playerview_t *pv, player_state_t *s, playe
 	return keep;
 }
 
+// A long replay and the fractional preview compete for the same buckets, even when all their inputs are stable.
+// Keep a few entries per bucket. Hashes only select candidates; neither input comparison is relaxed.
+cvar_t cl_predict_memo_assoc = CVARFD("cl_predict_memo_assoc", "1", CVAR_NOTFROMSERVER|CVAR_NOSAVE, "Use a four-way prediction memo instead of one entry per bucket. 0 selects the original cache for comparison.");
+cvar_t cl_predict_memo_telemetry = CVARFD("cl_predict_memo_telemetry", "1", CVAR_NOTFROMSERVER|CVAR_NOSAVE, "Ignore previous-move tick and portal counters in the prediction memo input. 0 keeps them in the key for comparison.");
+static cvar_t cl_predict_memo_world = CVARFD("cl_predict_memo_world", "1", CVAR_NOTFROMSERVER|CVAR_NOSAVE, "Reuse collision-list work while the ordered physent list and collision epoch are unchanged. 0 disables this shortcut; 2 verifies against the original checks.");
 #define PMMEMO_SLOTS	256
+#define PMMEMO_WAYS	4
 #define PMMEMO_KEYMAX	(32*1024)
 #define PMMEMO_TOUCHMAX	32
 #define PMI_A1	offsetof(playermove_t, physents)
@@ -701,11 +707,12 @@ static player_state_t *CL_PredictKeep(playerview_t *pv, player_state_t *s, playe
 #define PMI_SIZE	(PMI_A1 + (PMI_B1 - PMI_B0) + (sizeof(playermove_t) - PMI_C0))
 typedef struct
 {
-	unsigned int hash;
-	int keylen;
-	qbyte *key;		//PMMEMO_KEYMAX bytes, made on first use
-	int rellen;		//FTESurf Patch 1733: the reached physents' bytes in rel
+	unsigned int hash, used;
+	int keylen, keycap;
+	qbyte *key;
+	int rellen, relcap;	//FTESurf Patch 1733: the reached physents' bytes in rel
 	qbyte *rel;
+	uint64_t worldserial;	//nonzero only after checking this entry against that exact list
 	vec3_t omins, omaxs, bmins, bmaxs;	//the move's query origins and player-box union (pmovetst.c PM_MemoQ)
 	qbyte *img;		//PMI_SIZE: pmove after the move, but the physents and the touch list
 	vec3_t fwd, rt, upv;	//pmove.c's forward/right/up after it (review 1)
@@ -713,8 +720,22 @@ typedef struct
 	int touchindex[PMMEMO_TOUCHMAX];
 	vec3_t touchvel[PMMEMO_TOUCHMAX];
 } pmmemo_t;
-static pmmemo_t pmmemo[PMMEMO_SLOTS];
+static pmmemo_t pmmemo[PMMEMO_SLOTS][PMMEMO_WAYS];
+static unsigned int pmmemo_clock;
 static unsigned int pmmemo_hits, pmmemo_runs, pmmemo_unkeyed, pmmemo_checked, pmmemo_bad;
+static unsigned int pmmemo_relmiss, pmmemo_occupied;
+static unsigned int pmmemo_world_kept, pmmemo_world_changed, pmmemo_world_checked, pmmemo_world_bad;
+static unsigned int pmmemo_timed;
+static double pmmemo_us;
+static struct
+{
+	physent_t physents[MAX_PHYSENTS];
+	int count, epoch, skipent, ownbox;
+	uint64_t serial;
+	qboolean anyslide, unkeyed;
+	qbyte portals[PMMEMO_KEYMAX];
+	int portallen;
+} pmmemo_world;
 extern int cvar_physepoch;			//cvar.c, FTESurf Patch 1720
 extern int BIH_CollisionEpoch(void);	//com_bih.c
 extern cvar_t pm_dispprobe, pm_ladderprobe;
@@ -771,18 +792,105 @@ static int PMMemo_Reached(qbyte *key, const vec3_t omins, const vec3_t omaxs, co
 	}
 	return n;
 }
+static qboolean PMMemo_FallbackModel(const physent_t *pe)
+{
+	return pe->model && (pe->model->terrain ||
+		(pe->model->loadstate == MLS_LOADED && !pe->model->funcs.NativeTrace &&
+		 (!pe->nonsolid || pe->forcecontentsmask)));
+}
+
+// An ordinary solid, box-only self has no effect on anyslide, the portal key, or the fallback-model
+// guard, and the exact reach builder ignores it. Ignore its pose, but never its index or classification.
+static qboolean PMMemo_OwnBox(const physent_t *pe)
+{
+	return pe->info == pmove.skipent && !pe->model && !pe->isportal && !pe->nonsolid && !pe->slideflags;
+}
+
+/* Reaching physents depends on the ordered list, collision epoch and the move's capsule/skipent (both
+   in the input key). Compare the live list's bytes on every call; don't assume QC leaves it alone.
+   Reuse the list's memo eligibility and portal bytes too. A different list/epoch always falls back to
+   the ordinary reach comparison; the own-box exception is exactly a box that contributes nothing. */
+static uint64_t PMMemo_WorldSerial(int epoch)
+{
+	size_t count;
+	int i, n = 0;
+	qbyte *key = pmmemo_world.portals;
+	if (cl_predict_memo_world.ival <= 0 || pmove.numphysent < 0 || pmove.numphysent > MAX_PHYSENTS)
+		return 0;
+	count = pmove.numphysent;
+	if (pmmemo_world.serial && pmmemo_world.count == pmove.numphysent && pmmemo_world.epoch == epoch &&
+		pmmemo_world.skipent == pmove.skipent)
+	{
+		int own = pmmemo_world.ownbox;
+		if (own < 0 ? !memcmp(pmmemo_world.physents, pmove.physents, count * sizeof(physent_t)) :
+			(PMMemo_OwnBox(&pmove.physents[own]) &&
+			 !memcmp(pmmemo_world.physents, pmove.physents, own * sizeof(physent_t)) &&
+			 !memcmp(pmmemo_world.physents + own + 1, pmove.physents + own + 1, (count - own - 1) * sizeof(physent_t))))
+			return pmmemo_world.serial;
+	}
+	memcpy(pmmemo_world.physents, pmove.physents, count * sizeof(physent_t));
+	pmmemo_world.count = pmove.numphysent;
+	pmmemo_world.epoch = epoch;
+	pmmemo_world.skipent = pmove.skipent;
+	pmmemo_world.ownbox = -1;
+	pmmemo_world.anyslide = pmmemo_world.unkeyed = false;
+	for (i = 0; i < pmove.numphysent; ++i)
+	{
+		const physent_t *pe = &pmove.physents[i];
+		if (pe->slideflags)
+			pmmemo_world.anyslide = true;
+		if (PMMemo_FallbackModel(pe))
+			pmmemo_world.unkeyed = true;
+		if (i && pmmemo_world.ownbox < 0 && PMMemo_OwnBox(pe))
+			pmmemo_world.ownbox = i;
+		if (pe->isportal && n >= 0)
+		{
+			if (n + (int)sizeof(i) > PMMEMO_KEYMAX)
+				n = -1;
+			else
+			{
+				memcpy(key + n, &i, sizeof(i));
+				n = PMMemo_Physent(key, n + sizeof(i), pe);
+			}
+		}
+	}
+	pmmemo_world.portallen = n;
+	if (++pmmemo_world.serial == 0) // Never recycle a serial even on counter wrap.
+	{
+		int j;
+		for (i = 0; i < PMMEMO_SLOTS; ++i)
+			for (j = 0; j < PMMEMO_WAYS; ++j)
+				pmmemo[i][j].worldserial = 0;
+		pmmemo_world.serial = 1;
+	}
+	pmmemo_world_changed++;
+	return pmmemo_world.serial;
+}
 //the move's inputs, field by field where padding could differ. P1733: of the physents only the portals (PM_PortalCSG
 //scans every one when a trace starts solid; PM_AnyPortals switches the mover) and whether any is a slide (pm_source.c's
 //pms_anyslide gates a contact probe and the bank-gravity observer); the rest by reach (PMMemo_Reached)
-static int PMMemo_Key(qbyte *key, float gamespeed, qboolean anyslide)
+static int PMMemo_Key(qbyte *key, float gamespeed, qboolean anyslide, int epoch, uint64_t serial)
 {
 	static cvar_t *propcol;
-	int n = PMI_SIZE, i, epoch = BIH_CollisionEpoch(), cm;
+	int n = PMI_SIZE, i, cm;
 	float meshpitch = r_meshpitch.value, meshroll = r_meshroll.value;
+	if (serial && pmmemo_world.unkeyed)
+		return -1;
 	if (!propcol)
 		propcol = Cvar_FindVar("sv_prop_collision");
 	cm = propcol ? propcol->ival : 2;	//review 1: pmovetst.c picks a prop's collision by it
 	PMMemo_Image(key);
+	if (cl_predict_memo_telemetry.ival)
+	{
+		// PM_PlayerMove clears these before either mover can read them, even for zero-tick commands.
+		// They still belong in PMMemo_Image and PMMemo_Restore: the caller reads the new values.
+#define PMMEMO_CLEAR(field) memset(key + (PMI_A1 + (PMI_B1 - PMI_B0) + (offsetof(playermove_t, field) - PMI_C0)), 0, sizeof(pmove.field))
+		PMMEMO_CLEAR(ticksrun);
+		PMMEMO_CLEAR(tickused);
+		PMMEMO_CLEAR(portalcrossings);
+		PMMEMO_CLEAR(gunportalcrossings); // P1929: reset at move entry, preserved in the result image.
+#undef PMMEMO_CLEAR
+	}
 	PMMEMO_PUT(movevars);
 	PMMEMO_PUT(gamespeed);
 	PMMEMO_PUT(epoch);
@@ -791,6 +899,13 @@ static int PMMemo_Key(qbyte *key, float gamespeed, qboolean anyslide)
 	PMMEMO_PUT(meshpitch);	//review 1: AngleVectorsMesh turns a mesh prop's traces by them
 	PMMEMO_PUT(meshroll);
 	PMMEMO_PUT(anyslide);
+	if (serial)
+	{
+		if (pmmemo_world.portallen < 0 || n + pmmemo_world.portallen > PMMEMO_KEYMAX)
+			return -1;
+		memcpy(key + n, pmmemo_world.portals, pmmemo_world.portallen);
+		return n + pmmemo_world.portallen;
+	}
 	for (i = 0; i < pmove.numphysent; i++)
 		if (pmove.physents[i].isportal)
 		{
@@ -815,9 +930,11 @@ static void CL_PredictMemoMove(float gamespeed)
 	static qbyte rel[PMMEMO_KEYMAX];
 	static qbyte img[PMI_SIZE];
 	unsigned int h, w;
-	int len, k, mode = cl_predict_memo.ival, qcruns, rellen = -1;
-	qboolean anyslide = false;
-	pmmemo_t *m;
+	int len, k, mode = cl_predict_memo.ival, qcruns, epoch, rellen = -1;
+	uint64_t serial = 0;
+	int ways = cl_predict_memo_assoc.ival ? PMMEMO_WAYS : 1;
+	qboolean anyslide = false, relmiss = false;
+	pmmemo_t *bucket, *m, *victim;
 
 	//review 1: the Source and AG movers only (QuakeWorld's keeps groundplane across calls); never beside terrain,
 	//which streams in without a collision epoch (com_bih.c's trace cache steps aside for it too), nor under the probes
@@ -831,22 +948,56 @@ static void CL_PredictMemoMove(float gamespeed)
 	//P1733: a slide anywhere is one bit of the key (the trace reads the flags of the physent it hit, which the reach
 	//keys). A traced physent whose model has no NativeTrace traces the box_planes the last PM_HullForBox left -- from
 	//any model-less physent near or far, or from a previous move -- state no key holds (review 1-2; Patch 1720 had the
-	//same hole): then the move is not remembered at all.
-	for (k = 0; k < pmove.numphysent; k++)
+	//same hole): then the move is not remembered. The same applies to any terrain model, not just the world;
+	// terrain sections can stream without an epoch, and live brush edits can attach terrain to a submodel.
+	epoch = BIH_CollisionEpoch();
+	serial = PMMemo_WorldSerial(epoch);
+	if (serial)
+		anyslide = pmmemo_world.anyslide;
+	else
 	{
-		const physent_t *pe = &pmove.physents[k];
-		if (pe->slideflags)
-			anyslide = true;
-		if (pe->model && pe->model->loadstate == MLS_LOADED && !pe->model->funcs.NativeTrace &&
-			(!pe->nonsolid || pe->forcecontentsmask))
+		for (k = 0; k < pmove.numphysent; k++)
+		{
+			const physent_t *pe = &pmove.physents[k];
+			if (pe->slideflags)
+				anyslide = true;
+			if (PMMemo_FallbackModel(pe))
+				break;
+		}
+		if (k < pmove.numphysent)
 		{
 			pmmemo_unkeyed++;
 			PM_PlayerMove(gamespeed);
 			return;
 		}
 	}
-	len = PMMemo_Key(key, gamespeed, anyslide);
-	if (len < 0)
+	len = PMMemo_Key(key, gamespeed, anyslide, epoch, serial);
+	if (serial && cl_predict_memo_world.ival >= 2)
+	{
+		// Verify *both* shortcuts: input key / guard and per-entry reach. Return the slow result on failure.
+		static qbyte ref[PMMEMO_KEYMAX];
+		int ref_len;
+		qboolean ref_slide = false;
+		for (k = 0; k < pmove.numphysent; k++)
+		{
+			const physent_t *pe = &pmove.physents[k];
+			if (pe->slideflags)
+				ref_slide = true;
+			if (PMMemo_FallbackModel(pe))
+				break;
+		}
+		ref_len = k < pmove.numphysent ? -1 : PMMemo_Key(ref, gamespeed, ref_slide, epoch, 0);
+		if (len != ref_len || (len >= 0 && memcmp(key, ref, len)))
+		{
+			if (pmmemo_world_bad++ < 8)
+				Con_Printf(CON_WARNING "prediction memo: unchanged list failed input-key verification\n");
+			len = ref_len;
+			if (len >= 0)
+				memcpy(key, ref, len);
+			serial = 0;
+		}
+	}
+	if (len < 0 || (serial && epoch != BIH_CollisionEpoch()))
 	{
 		pmmemo_unkeyed++;
 		PM_PlayerMove(gamespeed);
@@ -859,10 +1010,35 @@ static void CL_PredictMemoMove(float gamespeed)
 	}
 	for (; k < len; k++)
 		h = (h ^ key[k]) * 16777619u;
-	m = &pmmemo[(h ^ (h >> 15)) & (PMMEMO_SLOTS-1)];
-	if (m->key && m->hash == h && m->keylen == len && !memcmp(m->key, key, len) &&
-		(rellen = PMMemo_Reached(rel, m->omins, m->omaxs, m->bmins, m->bmaxs)) == m->rellen && !memcmp(rel, m->rel, rellen))
+	bucket = pmmemo[(h ^ (h >> 15)) & (PMMEMO_SLOTS-1)];
+	victim = bucket;
+	++pmmemo_clock;
+	for (k = 0; k < ways; ++k)
 	{
+		m = &bucket[k];
+		if (!m->key || (victim->key && pmmemo_clock - m->used > pmmemo_clock - victim->used))
+			victim = m;
+		if (!m->key || m->hash != h || m->keylen != len || memcmp(m->key, key, len))
+			continue;
+		if (serial && serial == m->worldserial && cl_predict_memo_world.ival == 1)
+			pmmemo_world_kept++;
+		else
+		{
+			qboolean fast = serial && serial == m->worldserial;
+			rellen = PMMemo_Reached(rel, m->omins, m->omaxs, m->bmins, m->bmaxs);
+			if (fast)
+				pmmemo_world_checked++;
+			if (rellen != m->rellen || memcmp(rel, m->rel, rellen))
+			{
+				if (fast && pmmemo_world_bad++ < 8)
+					Con_Printf(CON_WARNING "prediction memo: unchanged list failed reach verification\n");
+				m->worldserial = 0;
+				relmiss = true;
+				continue;
+			}
+			m->worldserial = serial;
+		}
+		m->used = pmmemo_clock;
 		if (mode >= 2)
 		{
 			PM_PlayerMove(gamespeed);
@@ -894,6 +1070,9 @@ static void CL_PredictMemoMove(float gamespeed)
 		pmmemo_hits++;
 		return;
 	}
+	m = victim;
+	pmmemo_relmiss += relmiss;
+	pmmemo_occupied += !!m->key;
 	qcruns = pm_portalqc;
 	//P1733: record what the move asks
 	VectorSet(pm_memoq_omins, INFINITY, INFINITY, INFINITY);
@@ -911,12 +1090,15 @@ static void CL_PredictMemoMove(float gamespeed)
 		return;	//too many touches to keep: this move is simply not remembered
 	if ((rellen = PMMemo_Reached(rel, pm_memoq_omins, pm_memoq_omaxs, pm_memoq_bmins, pm_memoq_bmaxs)) < 0)
 		return;	//P1733: reached too much to keep
-	if (!m->key)
-	{
-		m->key = BZ_Malloc(PMMEMO_KEYMAX);
+	if (!m->img)
 		m->img = BZ_Malloc(PMI_SIZE);
-		m->rel = BZ_Malloc(PMMEMO_KEYMAX);
-	}
+	// Grow on demand instead of reserving two 32 KiB buffers per entry.
+	if (len > m->keycap)
+		m->key = BZ_Realloc(m->key, m->keycap = len);
+	if (rellen > m->relcap || !m->rel)
+		m->rel = BZ_Realloc(m->rel, m->relcap = max(rellen, 1));
+	m->used = pmmemo_clock;
+	m->worldserial = 0;	//first hit validates reach before it stamps this entry
 	m->rellen = rellen;
 	memcpy(m->rel, rel, rellen);
 	VectorCopy(pm_memoq_omins, m->omins);
@@ -940,7 +1122,17 @@ static void CL_PredictMemoStats_f(void)
 		cl_predict_memo.ival, pmmemo_hits, pmmemo_runs, pmmemo_unkeyed, pmmemo_checked, pmmemo_bad);
 	Con_Printf("cl_predict_keep %i: %u replays from an agreeing prediction, %u from the server's state\n",
 		cl_predict_keep.ival, pkeep_kept, pkeep_snapped);
+	Con_Printf("prediction memo: %i way(s), %u reaching-key misses, %u misses with a full bucket\n",
+		cl_predict_memo_assoc.ival ? PMMEMO_WAYS : 1, pmmemo_relmiss, pmmemo_occupied);
+	Con_Printf("prediction memo world: %u reach checks saved, %u list changes, %u verified, %u differences (must be 0)\n",
+		pmmemo_world_kept, pmmemo_world_changed, pmmemo_world_checked, pmmemo_world_bad);
+	if (pmmemo_timed)
+		Con_Printf("prediction memo timing: %.0f us in %u calls\n", pmmemo_us, pmmemo_timed);
+	pmmemo_timed = 0;
+	pmmemo_us = 0;
+	pmmemo_world_kept = pmmemo_world_changed = pmmemo_world_checked = pmmemo_world_bad = 0;
 	pmmemo_hits = pmmemo_runs = pmmemo_unkeyed = pmmemo_checked = pmmemo_bad = 0;
+	pmmemo_relmiss = pmmemo_occupied = 0;
 	pkeep_kept = pkeep_snapped = 0;
 }
 
@@ -1075,10 +1267,19 @@ static void CL_PredictUsercmdPart (int pnum, int entnum, player_state_t *from, p
 	preground = pmove.onground;
 	r_spikes_pmoves++;	//FTESurf Patch 1446
 	{
-		double t0 = r_speeds_timing ? Sys_DoubleTime() : 0;
+		qboolean timing = r_speeds_timing;
+		double t0 = timing ? Sys_DoubleTime() : 0;
 		CL_PredictMemoMove (cl.gamespeed);	//FTESurf Patch 1720
-		if (r_speeds_timing)
-			r_spikes_pmus += (Sys_DoubleTime() - t0) * 1e6;
+		if (timing)
+		{
+			double us = (Sys_DoubleTime() - t0) * 1e6;
+			r_spikes_pmus += us;
+			if (Sys_IsMainThread())
+			{
+				pmmemo_us += us;
+				pmmemo_timed++;
+			}
+		}
 	}
 	if (cl_pred_localchain)
 	{
@@ -3424,6 +3625,9 @@ void CL_InitPrediction (void)
 	Cvar_Register (&cl_predict_freshtype,	cl_predictiongroup);	//FTESurf Patch 243
 	Cvar_Register (&cl_predict_qchook,	cl_predictiongroup);	//FTESurf Patch 335
 	Cvar_Register (&cl_predict_memo,	cl_predictiongroup);	//FTESurf Patch 1720
+	Cvar_Register (&cl_predict_memo_assoc, cl_predictiongroup);
+	Cvar_Register (&cl_predict_memo_telemetry, cl_predictiongroup);
+	Cvar_Register (&cl_predict_memo_world, cl_predictiongroup);
 	Cvar_Register (&cl_predict_keep,	cl_predictiongroup);	//FTESurf Patch 1742
 	Cvar_Register (&cl_predict_keep_origin,	cl_predictiongroup);
 	Cvar_Register (&cl_predict_keep_velocity,	cl_predictiongroup);
