@@ -1,5 +1,19 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2093 - Measured upload and download in net_graph
+
+`net_graph` modes 1–3 show client Out/In throughput in bytes/s and bits/s below the packet counts (now labeled `pps`). Decimal prefixes scale each unit independently. The new row uses the same client-socket sample as `cl_status`, not the configured `rate` or `sv_maxrate`, and shows `--` during demo playback rather than counting replay bytes as network traffic. No networking policy or protocol change.
+
+**Verified.** `tools/test_netgraph_bandwidth.py` exercises the production formatter and socket sampler, including a two-second bucket, direction, idle, and demo behavior; the existing choke fixture passes 9/9. A standalone Linux dedicated server and OpenGL client over UDP showed about 2.5 kB/s incoming and 3.8 kB/s outgoing, consistent with `cl_status`, while `cmd rate` still reported a 200000 B/s limit. Modes 1–3 and off checked at right, center, and left; the changed Win64 unit compiles with MinGW, not tested in-game on Windows.
+
+## Patch 2092 - Static-prop pixel fades restore the ahop_coast train
+
+**Problem.** The bridge train is compiled into the Source static-prop lump, not the entity list. The loader dropped the screen-space fade flag and treated the cars' 32/24 pixel thresholds as distances in world units. The models loaded but were culled along the bridge.
+
+**Change.** Retain the fade mode, then use the projected model bounds to fade by size in the current view. A pixel threshold cannot exclude a prop from the world-distance candidate cache. Props with ordinary distance fades or no authored fade retain their existing policy. D3D9 and legacy D3D8 report the real 3D viewport to the fade calculation, including subviews. No map override, collision or protocol change.
+
+**Verified.** Matched OpenGL shots from the save-10 bridge pose on the original map: current-main plugin hides the train; the candidate shows the tanker and freight cars with the candidate cache on and off. The view stayed fixed in a separate FOV 100/150/70 comparison with the same 74-entry candidate list. The production helper passed 91 checks at `-O0`, `-O2` and with ASan/UBSan. Win64 HL2 plugin links and the active D3D9 source compiles with MinGW; no native Windows run. D3D8 is off in the normal Win64 build and fails to compile with the same unrelated errors in both arms when enabled explicitly. The stock Vulkan Wayland control failed at swapchain initialization before loading the map, so Vulkan runtime is unverified.
+
 ## Patch 1954 - Spend less time predicting movement at high ping
 
 Keep multiple entries per prediction-cache bucket and ignore movement counters that are overwritten at the start of each move. Reuse collision bookkeeping only when the ordered collision list and epoch still match. On changes, check the reached geometry as before. Editable or streaming terrain falls back to ordinary movement; edits also invalidate collision state. Moves that executed portal QuakeC are not cached. Server tick rate, network protocol, and QuakeC hooks are unchanged.

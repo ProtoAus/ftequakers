@@ -1262,6 +1262,11 @@ static void D3D9_SetupViewPortProjection(void)
 		Matrix4x4_CM_Projection_Inf(r_refdef.m_projection_std, fov_x, fov_y, r_refdef.mindist, false);
 	}
 
+	// Match the real 3D viewport for screen-size tests in subviews.
+	r_refdef.pxrect.x = x;
+	r_refdef.pxrect.y = y;
+	r_refdef.pxrect.width = w;
+	r_refdef.pxrect.height = h;
 	D3D9BE_SetViewport(x, w, y, h);
 }
 

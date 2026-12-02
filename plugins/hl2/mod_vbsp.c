@@ -48,6 +48,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #ifdef HAVE_CLIENT
 #include "glquake.h"
 #endif
+#include "prop_screen_fade.h"
 #include "com_mesh.h"
 #include "com_bih.h"
 #include "LzmaDec.h"	//nettest: Strata Source (BSP v25) + newer Valve maps LZMA-compress individual lumps
@@ -675,8 +676,7 @@ typedef struct vbspinfo_s
 	size_t	lit_foreign;	//FTESurf Patch 1096: bakes dropped at first light for another model's checksum
 	struct staticprop_s
 	{
-		float fademindist;
-		float fademaxdist;
+		vbsp_prop_fade_t fade;
 		unsigned int *pvsclusters;	//FTESurf Patch 1235: the lump's own clusters, when they overflow pvscache
 		unsigned int numpvsclusters;
 		qboolean solid;
@@ -6546,15 +6546,9 @@ static qboolean VBSP_LoadStaticProps(model_t *mod, qbyte *offset, size_t size, i
 		if (version == 10 && !propextra)
 			propflags = (qbyte)LittleLong(*(unsigned int*)(propbase + i*propsize + 64));
 		ent->skinnum = LittleLong(*(unsigned int*)prop);				prop += sizeof(unsigned int);
-		sent->fademindist = LittleFloat(*(float*)prop);					prop += sizeof(float);
-		sent->fademaxdist = LittleFloat(*(float*)prop);					prop += sizeof(float);
-		if (sent->fademindist > sent->fademaxdist && sent->fademaxdist > 0)
-		{	//FTESurf Patch 1800: Source swaps an inverted pair (UTIL_ComputeEntityFade); unswapped the fade fraction goes past 1
-			//and the prop is invisible at every distance -- bhop_canals' 64 (save 33's driftwood, rebar, cleats), drawn in Momentum
-			float t = sent->fademindist;
-			sent->fademindist = sent->fademaxdist;
-			sent->fademaxdist = t;
-		}
+		sent->fade.start = LittleFloat(*(float*)prop);					prop += sizeof(float);
+		sent->fade.end = LittleFloat(*(float*)prop);					prop += sizeof(float);
+		sent->fade = VBSP_PropFadeLoad(propflags, sent->fade.start, sent->fade.end);
 		sent->lightorg[0] = LittleFloat(*(float*)prop);					prop += sizeof(float);
 		sent->lightorg[1] = LittleFloat(*(float*)prop);					prop += sizeof(float);
 		sent->lightorg[2] = LittleFloat(*(float*)prop);					prop += sizeof(float);
@@ -11506,15 +11500,11 @@ static qboolean VBSP_PropCandidate(model_t *mod, struct staticprop_s *sent, size
 {
 	entity_t *src = &sent->ent;
 	vec3_t disp;
-	float dist, r;
+	float dist, r, limit = VBSP_PropFadeWorldLimit(sent->fade, propdist);
 	VectorSubtract(org, src->origin, disp);
 	dist = VectorLength(disp);
-	if (sent->fademaxdist > 0)
-	{
-		if (dist > sent->fademaxdist + margin + 1)
-			return false;
-	}
-	else if (propdist > 0 && dist > propdist + margin + 1)
+	//Projected size can change at the same eye (e.g. FOV); only cache world-distance exclusions.
+	if (limit > 0 && dist > limit + margin + 1)
 		return false;
 	if (!src->model || src->model->loadstate != MLS_LOADED || src->pvscache.num_leafs == -2)
 		return true;
@@ -12353,21 +12343,18 @@ static void VBSP_PrepareFrame(model_t *mod, refdef_t *r_refdef, int area, int cl
 			if (candbuild && VBSP_PropCandidate(mod, sent, i, memo, surfvis, areas, cand->org, cand->margin, reachon, reachbase, propdist))
 				cand->idx[cand->n++] = i;
 
-			//Patch 990: only a positive FadeMaxDist fades (vbsp staticprop.cpp:650 m_FadesOut); VBSP++ writes
-			//-1 for "never", and bhop_ceaseless's 27 gates were culled at every distance.
-			if (sent->fademaxdist > 0)
 			{
-				VectorSubtract(refdef->vieworg, src->origin, disp);
-				d = VectorLength(disp);
-				if (d > sent->fademaxdist)
+				qboolean loaded = src->model && src->model->loadstate == MLS_LOADED;
+				enum vbsp_prop_fade_cull cull = VBSP_PropFadeEvaluate(sent->fade,
+					src->origin, src->axis, src->scale,
+					loaded ? src->model->mins : NULL, loaded ? src->model->maxs : NULL,
+					r_refdef->vieworg, r_refdef->m_view, r_refdef->m_projection_std,
+					r_refdef->pxrect.width, r_refdef->useperspective, propdist, &d);
+				if (cull != VBSP_PROP_KEEP)
 				{
-					PROP_VERDICT(PROPV_FADED);
-					continue;	//skip it.
+					PROP_VERDICT(cull == VBSP_PROP_FADED ? PROPV_FADED : PROPV_PROPDIST);
+					continue;
 				}
-				d -= sent->fademindist;
-				d /= sent->fademaxdist-sent->fademindist;
-				if (d < 0)
-					d = 0;
 			}
 			/*
 			FTESurf Patch 193: a default draw distance for props that declare none.
@@ -12384,8 +12371,8 @@ static void VBSP_PrepareFrame(model_t *mod, refdef_t *r_refdef, int area, int cl
 			originally proposed fix, would have bought nothing.
 
 			Why they are all drawn: 2350 of surf_demise's props, which is ALL of
-			them, carry FadeMaxDist 0.  The block above is the only distance test
-			there is, so a prop 24,000 units away is submitted at full detail --
+			them, carry FadeMaxDist 0. With no opt-in global limit, a visible prop
+			24,000 units away is submitted at full detail --
 			and the median prop distance from that viewpoint is 24,185 units.
 			Source would not draw them either: a prop with no fade distance of its
 			own falls back to the engine's r_propsmaxdist, so having no limit at
@@ -12401,19 +12388,6 @@ static void VBSP_PrepareFrame(model_t *mod, refdef_t *r_refdef, int area, int cl
 			the view.  Props that set their own fade distance are untouched either
 			way; this only supplies a limit where the map supplied none.
 			*/
-			else if (hl2_propdist && hl2_propdist->value > 0)
-			{
-				VectorSubtract(refdef->vieworg, src->origin, disp);
-				if (VectorLength(disp) > hl2_propdist->value)
-				{
-					PROP_VERDICT(PROPV_PROPDIST);
-					continue;
-				}
-				d = 0;
-			}
-			else
-				d = 0;
-
 			if (!src->model || src->model->loadstate != MLS_LOADED)
 			{
 				if (src->model && src->model->loadstate == MLS_NOTLOADED)
@@ -12506,8 +12480,7 @@ static void VBSP_PrepareFrame(model_t *mod, refdef_t *r_refdef, int area, int cl
 			ent->framestate.g[FS_REG].frametime[1] = refdef->time;
 			if (d && !shadowonly)	//(a shadow-only prop stays opaque: the depth passes skip translucent ones)
 			{
-				ent->shaderRGBAf[3] *= 1-d;
-				ent->flags |= RF_TRANSLUCENT;
+				ent->flags = VBSP_PropFadeApply(d, shadowonly, &ent->shaderRGBAf[3], ent->flags, RF_TRANSLUCENT);
 				//FTESurf Patch 1766: a translucent entity casts nothing (the depth passes skip it), so a prop that began
 				//to fade lost its shadow at a line in front of the player; an opaque shadow-only twin keeps it until
 				//the prop is gone
@@ -15784,8 +15757,8 @@ static void VBSP_PropCensus_f(void)
 			(sent->solid == 6) ? "SOLID_VPHYSICS" : "other -- approximated",
 			sent->nocollide ? "  <-- NOT SOLID: the model ships no .phy" : "");
 		Con_Printf("    fade               : min %g max %g%s\n",
-			sent->fademindist, sent->fademaxdist,
-			sent->fademaxdist > 0 ? "" : " (none; hl2_propdist applies)");
+			sent->fade.start, sent->fade.end,
+			sent->fade.end > 0 ? (sent->fade.screen ? " (screen-space pixels)" : " (world units)") : " (none; hl2_propdist applies)");
 		Con_Printf("    area               : areanum %i, areanum2 %i, headnode %i%s\n",
 			src->pvscache.areanum, src->pvscache.areanum2, src->pvscache.headnode,
 			(sent->nareas > 2) ? "  <-- box spans more areas than the 2 slots hold" : "");
