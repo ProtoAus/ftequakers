@@ -1,5 +1,11 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2096 - Smoother LateWarp 2 handoffs and optional overscan
+
+Wayland OpenGL `r_latewarp 2` eases the visible handoff after capped fast turns without delaying an ordinary uncapped turn. `r_latewarp_overscan` optionally renders from 0 to 25 percent extra on each edge, then crops to the usual displayed FOV. It defaults to 0 and stands aside with the legacy GL motion blur or an oversized texture. Positional disocclusion and large hitches can still produce artifacts. The existing mode-1 fallback, recorded-run declarations, input and movement policy are unchanged.
+
+The presenter keeps its widened scene targets private. After MSAA resolve, the original named scene color and depth receive a centered copy at the ordinary render-scale dimensions; both exposure paths meter the displayed field rather than the guard band. The production handoff test checks unclipped turns, cap and pitch bounds, and monotonic decay: a clipped turn at 144 Hz stepped 0.638 degrees instead of 4 at frame handoff.
+
 ## Patch 2094 - Enable portal Practice in lobbies and stop distant wall flicker (game config, QC and OpenGL materials)
 
 **Problem.** The 0.1.78 portal gun preview required a lobby operator to opt in.
