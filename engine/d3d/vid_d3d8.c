@@ -1248,6 +1248,11 @@ static void D3D8_SetupViewPortProjection(void)
 	w = x2 - x;
 	h = y2 - y;
 
+	// Match the real 3D viewport for screen-size tests in subviews.
+	r_refdef.pxrect.x = x;
+	r_refdef.pxrect.y = y;
+	r_refdef.pxrect.width = w;
+	r_refdef.pxrect.height = h;
 	vport.X = x;
 	vport.Y = y;
 	vport.Width = w;

@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2092 - Static-prop pixel fades restore the ahop_coast train
+
+**Problem.** The bridge train is compiled into the Source static-prop lump, not the entity list. The loader dropped the screen-space fade flag and treated the cars' 32/24 pixel thresholds as distances in world units. The models loaded but were culled along the bridge.
+
+**Change.** Retain the fade mode, then use the projected model bounds to fade by size in the current view. A pixel threshold cannot exclude a prop from the world-distance candidate cache. Props with ordinary distance fades or no authored fade retain their existing policy. D3D9 and legacy D3D8 report the real 3D viewport to the fade calculation, including subviews. No map override, collision or protocol change.
+
+**Verified.** Matched OpenGL shots from the save-10 bridge pose on the original map: current-main plugin hides the train; the candidate shows the tanker and freight cars with the candidate cache on and off. The view stayed fixed in a separate FOV 100/150/70 comparison with the same 74-entry candidate list. The production helper passed 91 checks at `-O0`, `-O2` and with ASan/UBSan. Win64 HL2 plugin links and the active D3D9 source compiles with MinGW; no native Windows run. D3D8 is off in the normal Win64 build and fails to compile with the same unrelated errors in both arms when enabled explicitly. The stock Vulkan Wayland control failed at swapchain initialization before loading the map, so Vulkan runtime is unverified.
+
 ## Patch 2091 - Replay video: hide net_graph and tune the shutter (game menu QC only)
 
 **Problem.** The engine draws `net_graph` outside the replay HUD, so it leaked into videos with HUD set to Hidden.
