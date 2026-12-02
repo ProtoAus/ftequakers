@@ -1,5 +1,26 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2094 - Enable portal Practice in lobbies and stop distant wall flicker (game config, QC and OpenGL materials)
+
+**Problem.** The 0.1.78 portal gun preview required a lobby operator to opt in.
+On OpenGL the visual mesh's fractional world-space lift can round to the same
+buffer depth as its host wall, which overwrites the distant aperture.
+
+**Change.** The standard lobby config enables `sv_portalgun_lobbies`; an operator
+can still override it before loading a map. Reuse the preview engine's server-side
+Practice admission and voluntary, revocable shares without enabling server cheats.
+The gun aperture materials use `depthpush -2`, without changing placement, collision,
+exit clipping or level-authored portals. No new native build or protocol change.
+
+**Verified.** On the 0.1.78 Linux engine, three loopback clients used the normal
+lobby profile. With cheats off only the bystander submitted stage and finish to the
+stub board. A positioning fixture verified accepted traversal, stop and owner-drop
+revocation, and a solid wall for the bystander. The opt-out refused equip at both
+client and server. With `gl_mindist 1` at about 6,400 units in native OpenGL, the
+linked aperture was missing or nearly missing in all five old captures and clear in
+all five new captures; the closed aperture also recovered and the near/exit crops
+matched. Vulkan, Windows and live lobbies were not tested.
+
 ## Patch 2093 - Measured upload and download in net_graph
 
 `net_graph` modes 1–3 show client Out/In throughput in bytes/s and bits/s below the packet counts (now labeled `pps`). Decimal prefixes scale each unit independently. The new row uses the same client-socket sample as `cl_status`, not the configured `rate` or `sv_maxrate`, and shows `--` during demo playback rather than counting replay bytes as network traffic. No networking policy or protocol change.
@@ -13,6 +34,22 @@
 **Change.** Retain the fade mode, then use the projected model bounds to fade by size in the current view. A pixel threshold cannot exclude a prop from the world-distance candidate cache. Props with ordinary distance fades or no authored fade retain their existing policy. D3D9 and legacy D3D8 report the real 3D viewport to the fade calculation, including subviews. No map override, collision or protocol change.
 
 **Verified.** Matched OpenGL shots from the save-10 bridge pose on the original map: current-main plugin hides the train; the candidate shows the tanker and freight cars with the candidate cache on and off. The view stayed fixed in a separate FOV 100/150/70 comparison with the same 74-entry candidate list. The production helper passed 91 checks at `-O0`, `-O2` and with ASan/UBSan. Win64 HL2 plugin links and the active D3D9 source compiles with MinGW; no native Windows run. D3D8 is off in the normal Win64 build and fails to compile with the same unrelated errors in both arms when enabled explicitly. The stock Vulkan Wayland control failed at swapchain initialization before loading the map, so Vulkan runtime is unverified.
+
+## Patch 2091 - Replay video: hide net_graph and tune the shutter (game menu QC only)
+
+**Problem.** The engine draws `net_graph` outside the replay HUD, so it leaked into videos with HUD set to Hidden.
+Film blur averaged only two to four frames, depending on the selected rate, and the presets were the only choices.
+
+**Change.** Suppress and restore `net_graph` as a capture setting for Hidden takes. Light and Film sample up to 8 and
+16 subframes respectively; Custom sets subframes and shutter length separately. The menu caps subframes against the
+existing 1000 Hz engine capture limit so video rate and playback time still agree. The raw PNG fallback captures at the
+output rate without blur. No engine code, engine pin, protocol or qcbuild change.
+
+**Verified.** Linux listen-server control, `p2091-vidrec.cfg`, with a synthetic one-second replay. The old menu exports
+the graph in a Hidden take. The new menu omits it, restores `net_graph 3` after the take, and keeps it for Shown.
+Custom 16/50 sends 480 subframes per second with eight blended; FFprobe reports 59 frames at 30 fps for both the
+blurred and unblurred takes (796x570, 1.966 s including the end hold). With FFmpeg absent, both raw takes save PNGs
+at 30 fps. All three VMs compile without warnings and qcframes passes. Windows and subjective blur review are open.
 
 ## Patch 1954 - Spend less time predicting movement at high ping
 
