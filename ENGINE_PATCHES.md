@@ -1,5 +1,11 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2093 - Measured upload and download in net_graph
+
+`net_graph` modes 1–3 show client Out/In throughput in bytes/s and bits/s below the packet counts (now labeled `pps`). Decimal prefixes scale each unit independently. The new row uses the same client-socket sample as `cl_status`, not the configured `rate` or `sv_maxrate`, and shows `--` during demo playback rather than counting replay bytes as network traffic. No networking policy or protocol change.
+
+**Verified.** `tools/test_netgraph_bandwidth.py` exercises the production formatter and socket sampler, including a two-second bucket, direction, idle, and demo behavior; the existing choke fixture passes 9/9. A standalone Linux dedicated server and OpenGL client over UDP showed about 2.5 kB/s incoming and 3.8 kB/s outgoing, consistent with `cl_status`, while `cmd rate` still reported a 200000 B/s limit. Modes 1–3 and off checked at right, center, and left; the changed Win64 unit compiles with MinGW, not tested in-game on Windows.
+
 ## Patch 2092 - Static-prop pixel fades restore the ahop_coast train
 
 **Problem.** The bridge train is compiled into the Source static-prop lump, not the entity list. The loader dropped the screen-space fade flag and treated the cars' 32/24 pixel thresholds as distances in world units. The models loaded but were culled along the bridge.

@@ -383,7 +383,7 @@ extern shader_t *shader_draw_fill_trans;
 #define NG_RING		512		//power of two; the most columns drawn
 #define NG_GAPMAX	64		//lost/choked columns one gap may add; a longer gap restarts the graph
 enum {NGC_PACKET, NGC_LOST, NGC_CHOKE};
-enum {NG_FPS, NG_TIMING, NG_TRAFFIC, NG_LABEL_NET, NG_LABEL_FRAME, NG_LINES};
+enum {NG_FPS, NG_TIMING, NG_TRAFFIC, NG_BANDWIDTH, NG_LABEL_NET, NG_LABEL_FRAME, NG_LINES};
 typedef struct
 {
 	double at;		//realtime of the read (lost/choked: of the packet that revealed them)
@@ -554,6 +554,45 @@ static void NG_Parse(int line, const char *s)
 	}
 	*o = 0;
 }
+static void NG_FormatSpeed(char *text, size_t size, double rate, const char *unit)
+{
+	static const char *const prefix[] = {"", "k", "M", "G"};
+	size_t i = 0;
+	while (i + 1 < countof(prefix) && rate >= 1000)
+	{
+		rate /= 1000;
+		i++;
+	}
+	Q_snprintfz(text, size, "%.*f %s%s/s", i || (rate > 0 && rate < 1) ? 1 : 0, rate, prefix[i], unit);
+}
+
+static void NG_FormatBandwidth(char *text, size_t size, float bytes)
+{
+	char byte_rate[24], bit_rate[24];
+	if (!(bytes >= 0) || !isfinite(bytes))
+	{
+		Q_snprintfz(text, size, "--");
+		return;
+	}
+	NG_FormatSpeed(byte_rate, sizeof(byte_rate), bytes, "B");
+	NG_FormatSpeed(bit_rate, sizeof(bit_rate), bytes * 8.0, "bit");
+	Q_snprintfz(text, size, "%s (%s)", byte_rate, bit_rate);
+}
+
+static void NG_BuildBandwidth(void)
+{
+	float pi, po, bi, bo;
+	char in[56], out[56];
+
+	//Use the same measured client-socket byte rates as cl_status. During
+	//demo playback these counters include decoded demo bytes, not socket traffic.
+	if (cls.demoplayback || !NET_GetRates(cls.sockets, &pi, &po, &bi, &bo))
+		bi = bo = -1;
+	NG_FormatBandwidth(out, sizeof(out), bo);
+	NG_FormatBandwidth(in, sizeof(in), bi);
+	NG_Parse(NG_BANDWIDTH, va("^xbbbOut: ^xfff%s   ^xbbbIn: ^xfff%s", out, in));
+}
+
 static float NG_Width(int line)
 {
 	int px, py, w;
@@ -653,17 +692,18 @@ static void NG_BuildText(void)
 		else
 			Q_snprintfz(ticks, sizeof(ticks), "^xfff--");
 		if (out >= 0)
-			Q_snprintfz(outs, sizeof(outs), "^xfff%.0f/s", out);
+			Q_snprintfz(outs, sizeof(outs), "^xfff%.0f pps", out);
 		else
 			Q_snprintfz(outs, sizeof(outs), "^xfff--");
 		if (in >= 0 && ng.active)	//fewer replies observed than the nominal tick rate
-			Q_snprintfz(ins, sizeof(ins), "%s%.0f/s", (tick && in < 0.9/tick) ? "^xed4" : "^xfff", in);
+			Q_snprintfz(ins, sizeof(ins), "%s%.0f pps", (tick && in < 0.9/tick) ? "^xed4" : "^xfff", in);
 		else
 			Q_snprintfz(ins, sizeof(ins), "^xfff--");
 		NG_Parse(NG_TIMING, va("^xbbbPing: %s   ^xbbbJitter: %s   ^xbbbTick: %s", pings, jits, ticks));
 		NG_Parse(NG_TRAFFIC, va("^xbbbOut: %s   ^xbbbIn: %s   ^xbbbLoss: %s%.1f%%   ^xbbbChoke: %s%.1f%%",
 			outs, ins, NG_Colour(loss, 0.01, 2), loss, NG_Colour(choke, 0.01, 2), choke));
 	}
+	NG_BuildBandwidth();
 
 	//lane scales: twice the drawn packets' mean round trip; three times the median frame (as r_frametime)
 	ng.netscale = NG_Nice(alln ? max(allping/alln * 2, allping/alln + 20) : 20, netsteps, countof(netsteps));
@@ -680,7 +720,12 @@ static void NG_BuildText(void)
 	NG_Parse(NG_LABEL_FRAME, va("^xbbbframe ^xfff%g ms", ng.framescale));
 
 	//the block's width grows at once and shrinks after 3 s, so the text does not shuffle as digits change
-	w = max(NG_Width(NG_FPS), max(NG_Width(NG_TIMING), NG_Width(NG_TRAFFIC)));
+	w = 0;
+	for (i = NG_FPS; i <= NG_BANDWIDTH; i++)
+	{
+		float width = NG_Width(i);
+		w = max(w, width);
+	}
 	if (w >= ng.textw || realtime - ng.textwat > 3)
 	{
 		ng.textw = w;
@@ -867,9 +912,9 @@ void R_NetGraphOverlay(void)
 	if (mode >= 2)
 		y -= ng.lch * 4 + 4;
 	ng.y[NG_LABEL_NET] = y;
-	ng.y[NG_TRAFFIC] = y - ch - 2;
-	ng.y[NG_TIMING] = ng.y[NG_TRAFFIC] - ch;
-	ng.y[NG_FPS] = ng.y[NG_TIMING] - ch;
+	ng.y[NG_BANDWIDTH] = y - ch - 2;
+	for (i = NG_TRAFFIC; i >= NG_FPS; i--)
+		ng.y[i] = ng.y[i+1] - ch;
 	ng.x = right - blockw;
 
 	if (mode >= 2)
@@ -881,7 +926,7 @@ void R_NetGraphOverlay(void)
 	}
 	ng.dirty = false;
 
-	for (i = NG_FPS; i <= NG_TRAFFIC; i++)
+	for (i = NG_FPS; i <= NG_BANDWIDTH; i++)
 	{
 		Draw_ExpandedString(font_console, ng.x+1, ng.y[i]+1, ng.shadow[i]);
 		Draw_ExpandedString(font_console, ng.x, ng.y[i], ng.text[i]);
