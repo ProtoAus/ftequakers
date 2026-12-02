@@ -1,5 +1,21 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2091 - Replay video: hide net_graph and tune the shutter (game menu QC only)
+
+**Problem.** The engine draws `net_graph` outside the replay HUD, so it leaked into videos with HUD set to Hidden.
+Film blur averaged only two to four frames, depending on the selected rate, and the presets were the only choices.
+
+**Change.** Suppress and restore `net_graph` as a capture setting for Hidden takes. Light and Film sample up to 8 and
+16 subframes respectively; Custom sets subframes and shutter length separately. The menu caps subframes against the
+existing 1000 Hz engine capture limit so video rate and playback time still agree. The raw PNG fallback captures at the
+output rate without blur. No engine code, engine pin, protocol or qcbuild change.
+
+**Verified.** Linux listen-server control, `p2091-vidrec.cfg`, with a synthetic one-second replay. The old menu exports
+the graph in a Hidden take. The new menu omits it, restores `net_graph 3` after the take, and keeps it for Shown.
+Custom 16/50 sends 480 subframes per second with eight blended; FFprobe reports 59 frames at 30 fps for both the
+blurred and unblurred takes (796x570, 1.966 s including the end hold). With FFmpeg absent, both raw takes save PNGs
+at 30 fps. All three VMs compile without warnings and qcframes passes. Windows and subjective blur review are open.
+
 ## Patch 1948 - Saved player colours: your pick always wins (game QC only: sv_lobby.qc, cl_avatar.qc)
 
 **Problem.** A lobby gave a requested body swatch only while nobody else wore it, so a saved colour depended on who was
