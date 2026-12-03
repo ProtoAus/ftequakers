@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2110 - Story/Event search and catalogue editing
+
+**Problem.** Players had to scroll entire ladders, and adding or changing a Story/Event course required editing and publishing a file outside the game.
+
+**Change.** Add per-ladder search and a SUI editor for linked Developer accounts: fill or append slots, unlist/relist, edit Bronze through Platinum, bulk apply a challenge, and change trophy unlocks. Show reserved-slot and missing-rule counts. The native menu signature binds `storyedit` to the exact payload hash and is allowed only while disconnected. surfd checks the linked Developer badge, validates the ladder and publishes atomically against its revision. Editing is opt-in; no new protocol/evidence or QC Build.
+
+**Verified.** Native Linux EGL with rendered menus and loopback-only surfd: Story and Events searches, an unchanged locked result, confirmed map/Platinum publication, unlist/relist, and bulk challenge plus unlock change. The linked Zoner control could not open the editor. Backend tests cover permission, revision and parser behavior; no live catalogue or service changed.
+
 ## Patch 2109 - Source rendering fixes for the Vulkan preview
 
 **Change.** Include built-in Vulkan Source material programs and their reproducible shader generator. Improve water captures and fog, 3D sky rendering, unlit and lightmapped materials, alpha effects, and Source prop vertex data. Supply valid fallback normals and tangents when an imported model omits them. Reduce streaming uniform padding to the device's safe alignment and reuse baked prop colours where supported. Keep the existing renderer default; auto-exposure and other experimental paths remain opt-in. No gameplay, network protocol, or QC Build change.

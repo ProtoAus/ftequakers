@@ -621,7 +621,7 @@ qboolean CL_Receipt_AcctSign(const char *nonce, int kind, qboolean keyed, char *
 }
 
 /* Fixed Friends/menu operations: never account/link consent, receipts or bearer
-   capabilities. Message/tournament targets bind exact payload SHA256. MENU VM only. */
+   capabilities. Message, tournament and story editor targets bind exact payload SHA256. MENU VM only. */
 qboolean IN_RealKeyDown(void);	/*in_generic.c*/
 qboolean CL_FriendsSign(const char *nonce, const char *op, const char *who, char *out, size_t outlen)
 {
@@ -664,7 +664,7 @@ qboolean CL_FriendsSign(const char *nonce, const char *op, const char *who, char
 			if (!((*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'f')))
 				return false;
 	}
-	else if (!strcmp(op, "tournament"))
+	else if (!strcmp(op, "tournament") || !strcmp(op, "storyedit"))
 	{
 		// who is the SHA256 of the exact form payload the backend verifies. The menu
 		// acts only while disconnected, so unlike P1009's ops a loopback game is refused too.
