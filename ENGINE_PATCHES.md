@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2100 - Remove the false [menu] label from global chat (client QC only)
+
+**Problem.** The lobby client treated any room message without a recognized legacy lobby tag as a menu post. Current lobby messages carry a map/course prefix and got mislabeled too.
+
+**Change.** Format other room messages as `Name: body` without guessing their origin. Preserve the stored body, legacy lobby tags and board announcements. No change to sending, storage, protocol, engine code or qcbuild.
+
+**Verified.** Both QC builds had zero warnings and passed qcframes. Headless Linux, isolated dedicated socket: `p2100-roomchat.cfg` reproduced the false label on the old build and checked eight formatted outputs per build, including stage, bonus, spectator, bracketed text, legacy tags and board announcements. Synthetic relay input; no live deployment or rendered HUD test.
+
 ## Patch 2093 - Measured upload and download in net_graph
 
 `net_graph` modes 1–3 show client Out/In throughput in bytes/s and bits/s below the packet counts (now labeled `pps`). Decimal prefixes scale each unit independently. The new row uses the same client-socket sample as `cl_status`, not the configured `rate` or `sv_maxrate`, and shows `--` during demo playback rather than counting replay bytes as network traffic. No networking policy or protocol change.
