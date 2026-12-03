@@ -151,6 +151,9 @@ static cvar_t cl_verify_urischeme = CVARAFD("cl_verify_urischeme", "0", "cl_veri
 //live shader (~633ms on a 197-material map) to correct a handful of water
 //shaders.  Default 1 keeps the water fix; 0 trades it for the load time.
 cvar_t r_shader_reload_afterframe = CVARD("r_shader_reload_afterframe", "0", "Re-finalise shaders once, after a map's first rendered frame: a full shader re-parse per map load, a hitch in play (see developer 1's `shaders NNNms` lines). Once a fix for water that connected see-through; FTESurf Patch 1267 measured it changing no shader at all, so it is off. 1 brings it back.");
+#ifdef LOADERTHREAD
+static cvar_t cl_upload_budget_ms = CVARD("cl_upload_budget_ms", "4", "Client per-frame main-thread loader budget in milliseconds (0: drain as before; one job can exceed it).");
+#endif
 cvar_t cl_fakeframes = CVARD("cl_fakeframes", "0", "Slow GPU? Want to see higher framerates get reported! Unleash the power of the lie to see much higher framerates! Many people said it couldn't be done, that the people wouldn't accept it, but to hell with the neighsayers and non-believers! WE WANT BIGGER NUMBERS AND WE'RE DAMN WELL GONNA GET THEM!... For best results, combine with an external tool like fluid motion frames...");
 
 
@@ -6355,6 +6358,9 @@ void CL_Init (void)
 
 	Cvar_Register (&cl_splitscreen,					cl_controlgroup);
 
+#ifdef LOADERTHREAD
+	Cvar_Register (&cl_upload_budget_ms, cl_controlgroup);
+#endif
 	Cvar_Register (&cl_fakeframes,					cl_controlgroup);
 	Cvar_Register (&r_shader_reload_afterframe,		cl_controlgroup);	//nettest Patch 141
 
@@ -7859,7 +7865,19 @@ double Host_Frame (double time)
 #endif
 		;
 	RSpeedRemark();
+#ifdef LOADERTHREAD
+	{
+		// Pump completed background jobs without turning an entire queue into one
+		// visible frame. Explicit signon/required-resource syncs keep their old semantics.
+		float budget = cl_upload_budget_ms.value;
+		double end = budget > 0 ? Sys_DoubleTime() + min(budget, 100) * 0.001 : 0;
+		while (COM_DoWork(WG_MAIN, false) && worker_flush.ival &&
+			(!end || Sys_DoubleTime() < end))
+			;
+	}
+#else
 	COM_MainThreadWork();
+#endif
 	RSpeedEnd(RSPEED_MAINTHREAD);	//Patch 782
 	if (spike_enabled)
 		spike_work = Sys_DoubleTime();

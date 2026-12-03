@@ -78,6 +78,39 @@
 
 **Verified.** Both QC builds had zero warnings and passed qcframes. Headless Linux, isolated dedicated socket: `p2100-roomchat.cfg` reproduced the false label on the old build and checked eight formatted outputs per build, including stage, bonus, spectator, bracketed text, legacy tags and board announcements. Synthetic relay input; no live deployment or rendered HUD test.
 
+## Patch 2096 - Smoother LateWarp 2 handoffs and optional overscan
+
+Wayland OpenGL `r_latewarp 2` eases the visible handoff after capped fast turns without delaying an ordinary uncapped turn. `r_latewarp_overscan` optionally renders from 0 to 25 percent extra on each edge, then crops to the usual displayed FOV. It defaults to 0 and stands aside with the legacy GL motion blur or an oversized texture. Positional disocclusion and large hitches can still produce artifacts. The existing mode-1 fallback, recorded-run declarations, input and movement policy are unchanged.
+
+The presenter keeps its widened scene targets private. After MSAA resolve, the original named scene color and depth receive a centered copy at the ordinary render-scale dimensions; both exposure paths meter the displayed field rather than the guard band. The production handoff test checks unclipped turns, cap and pitch bounds, and monotonic decay: a clipped turn at 144 Hz stepped 0.638 degrees instead of 4 at frame handoff.
+
+## Patch 2094 - Enable portal Practice in lobbies and stop distant wall flicker (game config, QC and OpenGL materials)
+
+**Problem.** The 0.1.78 portal gun preview required a lobby operator to opt in.
+On OpenGL the visual mesh's fractional world-space lift can round to the same
+buffer depth as its host wall, which overwrites the distant aperture.
+
+**Change.** The standard lobby config enables `sv_portalgun_lobbies`; an operator
+can still override it before loading a map. Reuse the preview engine's server-side
+Practice admission and voluntary, revocable shares without enabling server cheats.
+The gun aperture materials use `depthpush -2`, without changing placement, collision,
+exit clipping or level-authored portals. No new native build or protocol change.
+
+**Verified.** On the 0.1.78 Linux engine, three loopback clients used the normal
+lobby profile. With cheats off only the bystander submitted stage and finish to the
+stub board. A positioning fixture verified accepted traversal, stop and owner-drop
+revocation, and a solid wall for the bystander. The opt-out refused equip at both
+client and server. With `gl_mindist 1` at about 6,400 units in native OpenGL, the
+linked aperture was missing or nearly missing in all five old captures and clear in
+all five new captures; the closed aperture also recovered and the near/exit crops
+matched. Vulkan, Windows and live lobbies were not tested.
+
+## Patch 1954 - Spend less time predicting movement at high ping
+
+Keep multiple entries per prediction-cache bucket and ignore movement counters that are overwritten at the start of each move. Reuse collision bookkeeping only when the ordered collision list and epoch still match. On changes, check the reached geometry as before. Editable or streaming terrain falls back to ordinary movement; edits also invalidate collision state. Moves that executed portal QuakeC are not cached. Server tick rate, network protocol, and QuakeC hooks are unchanged.
+
+The experimental fast bucket selector is not part of this patch.
+
 ## Patch 2093 - Measured upload and download in net_graph
 
 `net_graph` modes 1–3 show client Out/In throughput in bytes/s and bits/s below the packet counts (now labeled `pps`). Decimal prefixes scale each unit independently. The new row uses the same client-socket sample as `cl_status`, not the configured `rate` or `sv_maxrate`, and shows `--` during demo playback rather than counting replay bytes as network traffic. No networking policy or protocol change.

@@ -451,7 +451,7 @@ void R_RotateForEntity (float *m, float *modelview, const entity_t *e, const mod
 R_SetupGL
 =============
 */
-static void R_SetupGL (const float eyematrix[12]/*can be null*/, const vec4_t fovoverrides/*can be null*/, const float projmatrix[16]/*can be null*/, const pxrect_t *viewport/*can be null*/, texid_t fbo/*can be null*/)
+static void R_SetupGL (const float eyematrix[12]/*can be null*/, const vec4_t fovoverrides/*can be null*/, const float projmatrix[16]/*can be null*/, const pxrect_t *viewport/*can be null*/, texid_t fbo/*can be null*/, const vec2_t crop)
 {
 	int		x, x2, y2, y, w, h;
 	vec3_t newa;
@@ -653,6 +653,18 @@ static void R_SetupGL (const float eyematrix[12]/*can be null*/, const vec4_t fo
 			{
 				Matrix4x4_CM_Orthographic(r_refdef.m_projection_std, -fov_x/2, fov_x/2, -fov_y/2, fov_y/2, r_refdef.mindist, r_refdef.maxdist?r_refdef.maxdist:9999);
 				memcpy(r_refdef.m_projection_view, r_refdef.m_projection_std, sizeof(r_refdef.m_projection_view));
+			}
+		}
+		if (crop)
+		{
+			int i;
+			//Expand the frustum, including the viewmodel. In the centered crop the normal FOV is unchanged.
+			for (i = 0; i < 16; i += 4)
+			{
+				r_refdef.m_projection_std[i] *= crop[0];
+				r_refdef.m_projection_std[i+1] *= crop[1];
+				r_refdef.m_projection_view[i] *= crop[0];
+				r_refdef.m_projection_view[i+1] *= crop[1];
 			}
 		}
 		Matrix4x4_CM_ModelViewMatrixFromAxis(r_refdef.m_view, vpn, vright, vup, r_origin);
@@ -886,7 +898,7 @@ static void R_RenderEyeScene (texid_t rendertarget, const pxrect_t *viewport, co
 		vid.fbpheight = rendertarget->height;
 	}
 
-	R_SetupGL (eyematrix, fovoverride, projmatrix, viewport, rendertarget);
+	R_SetupGL (eyematrix, fovoverride, projmatrix, viewport, rendertarget, NULL);
 	R_RenderScene_Internal();
 
 	if (rendertarget)
@@ -900,7 +912,7 @@ static void R_RenderEyeScene (texid_t rendertarget, const pxrect_t *viewport, co
 	vid.fbpwidth = pw;
 	vid.fbpheight = ph;
 }
-static void R_RenderScene (void)
+static void R_RenderScene (const vec2_t crop)
 {
 	float stereooffset[2];
 	int stereoframes = 1;
@@ -945,7 +957,7 @@ static void R_RenderScene (void)
 		GL_ForceDepthWritable();
 		qglClear (GL_DEPTH_BUFFER_BIT);
 
-		R_SetupGL (NULL, NULL, NULL, NULL, NULL);
+		R_SetupGL (NULL, NULL, NULL, NULL, NULL, crop);
 		R_RenderScene_Internal();
 	}
 	else for (i = 0; i < stereoframes; i++)
@@ -1009,7 +1021,7 @@ static void R_RenderScene (void)
 		eyeangorg[0][2] = 0;
 		VectorSet(eyeangorg[1], 0, stereooffset[i], 0);
 		Matrix3x4_RM_FromAngles(eyeangorg[0], eyeangorg[1], eyematrix);
-		R_SetupGL (eyematrix, NULL, NULL, NULL, NULL);
+		R_SetupGL (eyematrix, NULL, NULL, NULL, NULL, NULL);
 		R_RenderScene_Internal ();
 	}
 
@@ -2257,7 +2269,7 @@ qboolean GLR_DrawPortal(batch_t *batch, batch_t **blist, batch_t *depthmasklist[
 	Surf_SetupFrame();
 	//FIXME: just call Surf_DrawWorld instead?
 	if (r_portaldebug.ival != 1)	//P206 bisect: aperture drawn, nothing rendered through it
-		R_RenderScene();
+		R_RenderScene(NULL);
 //	if (qglClipPlane)
 //		qglDisable(GL_CLIP_PLANE0);
 
@@ -2740,7 +2752,7 @@ qboolean R_RenderScene_Cubemap(void)
 		GL_SetShaderState2D(false);
 
 		// render normal view
-		R_RenderScene ();
+		R_RenderScene (NULL);
 
 		if (!usefbo)
 		{
@@ -2820,6 +2832,7 @@ qboolean R_RenderScene_Cubemap(void)
 }
 #endif
 
+void GL_LateWarp2_SceneSize(unsigned int *w, unsigned int *h);
 texid_t R_RenderPostProcess (texid_t sourcetex, texid_t sourcedepth, int type, shader_t *shader, char *restexname)
 {
 	if (r_refdef.flags & type)
@@ -2829,8 +2842,9 @@ texid_t R_RenderPostProcess (texid_t sourcetex, texid_t sourcedepth, int type, s
 		if (r_refdef.flags & RDF_ALLPOSTPROC)
 		{	//there's other post-processing passes that still need to be applied.
 			//thus we need to write this output to a texture.
-			int w = (r_refdef.vrect.width * vid.pixelwidth) / vid.width;
-			int h = (r_refdef.vrect.height * vid.pixelheight) / vid.height;
+			unsigned int w = (r_refdef.vrect.width * vid.pixelwidth) / vid.width;
+			unsigned int h = (r_refdef.vrect.height * vid.pixelheight) / vid.height;
+			GL_LateWarp2_SceneSize(&w, &h);
 			if (R2D_Flush)
 				R2D_Flush();
 			GLBE_FBO_Sources(sourcetex, sourcedepth);
@@ -2935,7 +2949,7 @@ static qboolean GLR_AutoExposureReadDue(qboolean rtview)
 		return false;
 	return Sys_DoubleTime() - ae_lastread >= 0.1;
 }
-static void GLR_AutoExposureFrame(qboolean rtview)
+static void GLR_AutoExposureFrame(qboolean rtview, const float *crop)
 {
 	extern float r_autoexposure_value;
 	double now = Sys_DoubleTime(), dt;
@@ -2982,6 +2996,16 @@ static void GLR_AutoExposureFrame(qboolean rtview)
 		w = r_refdef.vrect.width * vid.fbpwidth / vid.width;
 		h = r_refdef.vrect.height * vid.fbpheight / vid.height;
 		y = vid.fbpheight - (r_refdef.vrect.y * vid.fbpheight / vid.height + h);
+		if (crop)
+		{
+			//Meter only the displayed rectangle, not the rendered guard band.
+			int mx = (int)(w * (1 - crop[0]) * 0.5f + 0.5f);
+			int my = (int)(h * (1 - crop[1]) * 0.5f + 0.5f);
+			x += mx;
+			y += my;
+			w -= 2 * mx;
+			h -= 2 * my;
+		}
 		if (w >= SOURCE_AE_COLS && h >= SOURCE_AE_ROWS)
 		{
 			ae_width = w;
@@ -3027,7 +3051,8 @@ static uploadfmt_t GL_LateWarp_Format(void)
 qboolean GL_LateWarp2_Refresh(void);	//FTESurf Patch 1928: gl_latewarp2.c
 qboolean GL_LateWarp2_Engaged(void);
 void GL_LateWarp2_FrameBegin(void);
-void GL_LateWarp2_SceneBegin(texid_t depth);
+void GL_LateWarp2_CropView(texid_t colour, texid_t depth, unsigned int w, unsigned int h, unsigned int flags);
+void GL_LateWarp2_SceneBegin(texid_t depth, unsigned int w, unsigned int h, const vec2_t crop);
 void GL_LateWarp2_SceneEnd(void);
 void GL_LateWarp2_FrameSnapshot(void);
 void GL_LateWarp2_Shutdown(void);
@@ -3062,12 +3087,12 @@ void GL_LateWarp_FrameBegin(void)
 	qglClearColor(0, 0, 0, 0);
 	qglClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | (stencil?GL_STENCIL_BUFFER_BIT:0));
 }
-static void GL_LateWarp_SceneBegin(texid_t depth)
+static void GL_LateWarp_SceneBegin(texid_t depth, unsigned int w, unsigned int h, const vec2_t crop)
 {	//no clear: the qualifying view covers the whole target, and its first pass is opaque
 	texid_t scene;
 	if (GL_LateWarp2_Engaged())
 	{
-		GL_LateWarp2_SceneBegin(depth);	//Patch 1928: this set's scene target, and a copy of the depth
+		GL_LateWarp2_SceneBegin(depth, w, h, crop);	//this set's scene target, and a copy of the depth
 		return;
 	}
 	scene = R2D_RT_Configure("rt/$latewarpscene", vid.pixelwidth, vid.pixelheight, GL_LateWarp_Format(), RT_IMAGEFLAGS);
@@ -3129,6 +3154,10 @@ void GLR_RenderView (void)
 	qboolean forcedfb = false;
 	qboolean fbdepth = false;
 	qboolean lwcapture = false;	//FTESurf Patch 1914: r_latewarp takes this view's finished picture
+	qboolean lwguard = false, scene_depth_drawn = false;
+	unsigned int lwoutw = vid.pixelwidth, lwouth = vid.pixelheight, vieww = 0, viewh = 0;
+	unsigned int rtflags = IF_NOMIPMAP|IF_CLAMP|IF_RENDERTARGET|IF_NOSRGB;
+	vec2_t lwcrop;
 
 	qboolean rtview = dofbo;	//FTESurf Patch 1230: dofbo is set again below for the post-process target
 
@@ -3448,7 +3477,6 @@ void GLR_RenderView (void)
 	}
 	else if ((r_refdef.flags & (RDF_ALLPOSTPROC)) || forcedfb)
 	{
-		unsigned int rtflags = IF_NOMIPMAP|IF_CLAMP|IF_RENDERTARGET|IF_NOSRGB;
 		enum uploadfmt fmt;
 		unsigned int fboflags = 0;
 		int msaakey;	//FTESurf Patch 1260: the two formats, so a change rebuilds the multisampled target
@@ -3485,6 +3513,29 @@ void GLR_RenderView (void)
 		vid.fbpwidth = bound(1, vid.fbpwidth, sh_config.texture2d_maxsize);
 		vid.fbpheight = bound(1, vid.fbpheight, sh_config.texture2d_maxsize);
 
+		if (lwcapture && GL_LateWarp2_Engaged() && vid.pixelwidth && vid.pixelheight &&
+			!(gl_motionblur.value > 0 && gl_motionblur.value < 1))
+		{
+			unsigned int pct = LateWarp2_Overscan();
+			unsigned int mx = vid.pixelwidth * pct / 100, my = vid.pixelheight * pct / 100;
+			unsigned int w = vid.pixelwidth + 2 * mx, h = vid.pixelheight + 2 * my;
+			unsigned int rw = vid.fbpwidth + 2 * (unsigned int)(vid.fbpwidth * (double)mx / vid.pixelwidth + 0.5);
+			unsigned int rh = vid.fbpheight + 2 * (unsigned int)(vid.fbpheight * (double)my / vid.pixelheight + 0.5);
+			if ((mx || my) && w <= sh_config.texture2d_maxsize && h <= sh_config.texture2d_maxsize &&
+				rw <= sh_config.texture2d_maxsize && rh <= sh_config.texture2d_maxsize)
+			{
+				lwguard = true;
+				lwoutw = w;
+				lwouth = h;
+				lwcrop[0] = (float)vid.pixelwidth / w;
+				lwcrop[1] = (float)vid.pixelheight / h;
+				vieww = vid.fbpwidth;
+				viewh = vid.fbpheight;
+				vid.fbpwidth = rw;
+				vid.fbpheight = rh;
+			}
+		}
+
 		vid.fbvwidth = vid.fbpwidth;
 		vid.fbvheight = vid.fbpheight;
 
@@ -3507,7 +3558,7 @@ void GLR_RenderView (void)
 				fmt = PTI_A2BGR10;
 		}
 
-		sourcetex = R2D_RT_Configure("rt/$lastgameview", vid.fbpwidth, vid.fbpheight, fmt, rtflags);
+		sourcetex = R2D_RT_Configure(lwguard ? "rt/$lw2world" : "rt/$lastgameview", vid.fbpwidth, vid.fbpheight, fmt, rtflags);
 		msaakey = fmt;
 		if (fbdepth)
 		{
@@ -3520,7 +3571,7 @@ void GLR_RenderView (void)
 		}
 		else
 			fmt = PTI_INVALID;
-		sourcedepth = (fmt != PTI_INVALID)?R2D_RT_Configure("rt/$lastgameviewdepth", vid.fbpwidth, vid.fbpheight, fmt, rtflags):r_nulltex;
+		sourcedepth = (fmt != PTI_INVALID)?R2D_RT_Configure(lwguard ? "rt/$lw2worlddepth" : "rt/$lastgameviewdepth", vid.fbpwidth, vid.fbpheight, fmt, rtflags):r_nulltex;
 		if (sourcedepth)
 			fboflags = FBO_TEX_DEPTH;
 		else
@@ -3590,14 +3641,14 @@ void GLR_RenderView (void)
 
 		// render normal view
 		GLBudget_Set(GPUB_WAIT);	//FTESurf Patch 782: the world walk is CPU; the first batch ends the wait
-		R_RenderScene ();
+		R_RenderScene (lwguard ? lwcrop : NULL);
 		if (lwcapture)
 			LateWarp_ViewDrawn();	//FTESurf Patch 1914: the camera it was drawn with
 		//FTESurf Patch 1230: this view's depth is in rt/$lastgameviewdepth -- unless its camera is one a
 		//target view cannot match (the underwater fov wobble above, which target views skip; stereo).
 		if (!rtview && r_scenedepth.ival && TEXVALID(sourcedepth) && r_refdef.stereomethod == STEREO_OFF &&
 			!((r_refdef.flags & RDF_UNDERWATER) && !(r_refdef.flags & RDF_WATERWARP) && !r_uwnowarp))
-			R_SceneDepthDrawn(1);
+			scene_depth_drawn = true;
 	}
 
 //	qglDisable(GL_FOG);
@@ -3632,8 +3683,14 @@ void GLR_RenderView (void)
 		GLBE_SceneMSAA_End();	//FTESurf Patch 1260: into rt/$lastgameview, under this bucket
 		GLBE_FBO_Pop(oldfbo);
 	}
-	if (lwcapture)	//FTESurf Patch 1914: the finished picture, and everything that reads it, goes to the scene target
-		GL_LateWarp_SceneBegin(sourcedepth);
+	//Preserve the named textures (including already cached shader handles)
+	//at the regular render scale; only the presenter sees the wider targets.
+	if (lwguard)
+		GL_LateWarp2_CropView(sourcetex, scene_depth_drawn ? sourcedepth : r_nulltex, vieww, viewh, rtflags);
+	if (scene_depth_drawn)
+		R_SceneDepthDrawn(1);
+	if (lwcapture)	//the finished picture (including post-process) goes to the scene target
+		GL_LateWarp_SceneBegin(sourcedepth, lwoutw, lwouth, lwguard ? lwcrop : NULL);
 
 	GLBE_RenderToTextureUpdate2d(false);
 	GL_Set2D (2);
@@ -3670,7 +3727,7 @@ void GLR_RenderView (void)
 				R2D_Image(r_refdef.vrect.x, r_refdef.vrect.y, r_refdef.vrect.width, r_refdef.vrect.height, 0, 1, 1, 0, scenepp_rescaled);	//draws $sourcecolour
 				if (R2D_Flush)
 					R2D_Flush();
-				GLR_AutoExposureFrame(rtview);
+				GLR_AutoExposureFrame(rtview, lwguard ? lwcrop : NULL);
 			}
 			R_BloomBlend(sourcetex, r_refdef.vrect.x, r_refdef.vrect.y, r_refdef.vrect.width, r_refdef.vrect.height);
 		}
@@ -3690,7 +3747,7 @@ void GLR_RenderView (void)
 
 	RSpeedEnd(RSPEED_POSTPROC);
 	}
-	GLR_AutoExposureFrame(rtview);	//FTESurf Patch 1764: the finished view, before CSQC draws its HUD over it
+	GLR_AutoExposureFrame(rtview, lwguard ? lwcrop : NULL);	//FTESurf Patch 1764: the finished view, before CSQC draws its HUD over it
 	if (lwcapture)
 		GL_LateWarp_SceneEnd();	//FTESurf Patch 1914: back to the HUD layer for CSQC's HUD
 
