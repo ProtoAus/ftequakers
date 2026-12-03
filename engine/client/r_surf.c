@@ -4408,6 +4408,13 @@ void Surf_DeInit(void)
 	//that matters: those buffers are keyed on CPU pointers that the world model's memgroup
 	//is about to free, so a recycled address would otherwise hit a stale entry.
 	R_VertLightBuffers_Flush();
+#ifdef VKQUAKE
+	{
+		extern void VKBE_ClearPropColours(void);
+		if (qrenderer == QR_VULKAN)
+			VKBE_ClearPropColours();
+	}
+#endif
 
 #ifdef THREADEDWORLD
 	webo_blocklightmapupdates = 0;

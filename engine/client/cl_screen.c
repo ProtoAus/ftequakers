@@ -3833,7 +3833,8 @@ void SCR_LoadingPump(void)
 			SCR_LoadingStepSet(step);
 		}
 	}
-	if (scr_loadingdraw || qrenderer != QR_OPENGL || !Sys_IsMainThread() || !SCR_LoadingPumpWanted())
+	if (scr_loadingdraw || scr_loadingpumping || (qrenderer != QR_OPENGL && qrenderer != QR_VULKAN) ||
+		!Sys_IsMainThread() || !SCR_LoadingPumpWanted())
 		return;
 #ifdef MENU_DAT
 	if (MP_Executing())

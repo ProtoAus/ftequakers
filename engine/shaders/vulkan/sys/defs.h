@@ -18,7 +18,7 @@ layout(std140, binding=0) uniform entityblock
 	mat4 m_modelinv;
 	vec3 e_eyepos;
 	float e_time;
-	vec3 e_light_ambient;	float epad1;
+	vec3 e_light_ambient;	float e_unlit_exposure;
 	vec3 e_light_dir;	float epad2;
 	vec3 e_light_mul;	float epad3;
 	vec4 e_lmscales[4];
@@ -28,6 +28,9 @@ layout(std140, binding=0) uniform entityblock
 	vec4 e_colourident;
 	vec4 w_fogcolours;
 	float w_fogdensity;	float w_fogdepthbias;	 vec2 epad7;
+	vec4 snow_settings[6]; // Existing snow blobs own these offsets.
+	vec4 w_source_sunlm; // RGB in linear light; w is the lightmap storage scale
+	vec4 w_fogradial; // eye XY / depth = pixel XY * .xy + .zw; zero for depth fog
 };
 #define e_lmscale (e_lmscales[0])
 

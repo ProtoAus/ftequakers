@@ -1,0 +1,45 @@
+!!samps diffuse
+!!permu FOG
+!!cvarb r_fog_exp2=true
+!!cvarb r_fog_linear=false
+!!argb masklt=false
+!!argf mask=0.5
+!!argb additive=false
+!!argb vertexalpha=false
+!!argb vertexcol=false
+!!argb nofog=false
+!!argf alpha=1.0
+!!arg3f color=1.0 1.0 1.0
+!!arg2f scroll=0.0 0.0
+#include "sys/defs.h"
+#define SOURCE_RADIAL_FOG
+#include "sys/fog.h"
+layout(location=0) varying vec2 tc;
+layout(location=1) varying vec4 vertex;
+#ifdef VERTEX_SHADER
+void main()
+{
+	tc = v_texcoord + e_time * arg_scroll;
+	vertex = v_colour;
+	gl_Position = ftetransform();
+}
+#endif
+#ifdef FRAGMENT_SHADER
+void main()
+{
+	vec4 c = texture2D(s_diffuse, tc);
+	if (arg_masklt && c.a < arg_mask)
+		discard;
+	// Source scales unlit RGB by the exposure before applying fog or blending.
+	c.rgb *= arg_color * e_colourident.rgb * e_unlit_exposure;
+	c.a *= arg_alpha * e_colourident.a;
+	if (arg_vertexcol) c.rgb *= vertex.rgb;
+	if (arg_vertexalpha) c.a *= vertex.a;
+	if (arg_nofog)
+		gl_FragColor = c;
+	else if (arg_additive)
+		gl_FragColor = fog4additive(c);
+	else
+		gl_FragColor = vec4(fog3(c.rgb), c.a);
+}
+#endif

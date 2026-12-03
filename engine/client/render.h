@@ -747,6 +747,12 @@ qboolean R_RegisterVRDriver(void *module, struct plugvrfuncs_s *vrfuncs);
 qboolean R_UnRegisterModule(void *module);
 void R_AnimateLight (void);
 void R_UpdateHDR(vec3_t org);
+#define SOURCE_AE_ROWS 32
+#define SOURCE_AE_COLS 64
+extern cvar_t r_exposure, r_autoexposure, r_autoexposure_rate, r_autoexposure_current, r_autoexposure_sky, r_autoexposure_prebloom;
+extern float r_autoexposure_value;
+void R_ExposedFogColour(vec3_t out);
+float R_SourceExposureMeasure(const qbyte *rows, int width, qboolean bgra, float readexposure);
 void R_UpdateLightStyle(unsigned int style, const char *stylestring, float r, float g, float b);
 void R_BumpLightstyles(unsigned int maxstyle);	//bumps the cl_max_lightstyles array size, if needed.
 qboolean R_CalcModelLighting(entity_t *e, struct model_s *clmodel);

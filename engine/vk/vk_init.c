@@ -13,6 +13,10 @@ cvar_t vk_stagingbuffers						= CVARFD ("vk_stagingbuffers",			"", CVAR_RENDERER
 static cvar_t vk_submissionthread				= CVARD	("vk_submissionthread",			"", "Execute submits+presents on a thread dedicated to executing them. This may be a significant speedup on certain drivers.");
 static cvar_t vk_debug							= CVARFD("vk_debug",					"0", CVAR_VIDEOLATCH, "Register a debug handler to display driver/layer messages. 2 enables the standard validation layers.");
 static cvar_t vk_dualqueue						= CVARFD("vk_dualqueue",				"", CVAR_VIDEOLATCH, "Attempt to use a separate queue for presentation. Blank for default.");
+static cvar_t vk_gpu_profile = CVARD("vk_gpu_profile", "0", "Log completed Vulkan backbuffer, scene and first reflection/refraction spans (every N frames; 0 disables). Excludes acquire/present.");
+static cvar_t vk_sourceoverlay = CVARD("vk_sourceoverlay", "0", "Experimental HL2 underwater overlay on Vulkan; disabled until the authored path passes validation.");
+static cvar_t vk_sourcewaterfog = CVARD("vk_sourcewaterfog", "0", "Experimental HL2 water-volume fog on Vulkan, independently of the overlay.");
+static cvar_t vk_source_autoexposure = CVARD("vk_source_autoexposure", "0", "Experimental Source HDR auto-exposure on Vulkan when r_autoexposure is enabled. Off until Source material and exposure parity is complete.");
 static cvar_t vk_busywait						= CVARD ("vk_busywait",					"", "Force busy waiting until the GPU finishes doing its thing.");
 static cvar_t vk_waitfence						= CVARD ("vk_waitfence",				"", "Waits on fences, instead of semaphores. This is more likely to result in gpu stalls while the cpu waits.");
 static cvar_t vk_usememorypools					= CVARFD("vk_usememorypools",			"",	CVAR_VIDEOLATCH, "Allocates memory pools for sub allocations. Vulkan has a limit to the number of memory allocations allowed so this should always be enabled, however at this time FTE is unable to reclaim pool memory, and would require periodic vid_restarts to flush them.");
@@ -41,6 +45,19 @@ void VK_RegisterVulkanCvars(void)
 	Cvar_Register (&vk_submissionthread,		VKRENDEREROPTIONS);
 	Cvar_Register (&vk_debug,					VKRENDEREROPTIONS);
 	Cvar_Register (&vk_dualqueue,				VKRENDEREROPTIONS);
+	Cvar_Register (&vk_gpu_profile, VKRENDEREROPTIONS);
+	Cvar_Register (&vk_draw_census, VKRENDEREROPTIONS);
+	Cmd_AddCommand("vk_draw_census_dump", VKBE_DrawCensus_f);
+	Cvar_Register (&vk_compact_ubo, VKRENDEREROPTIONS);
+	Cvar_Register (&vk_prop_cache, VKRENDEREROPTIONS);
+	Cvar_Register (&vk_world_index_cache, VKRENDEREROPTIONS);
+	Cvar_Register (&vk_partial_push, VKRENDEREROPTIONS);
+	Cmd_AddCommand("vk_partial_push_stats", VKBE_PushStats_f);
+	Cmd_AddCommand("vk_world_index_stats", VKBE_WorldIndexStats_f);
+	Cmd_AddCommand("vk_prop_cache_stats", VKBE_PropCacheStats_f);
+	Cvar_Register (&vk_sourceoverlay, VKRENDEREROPTIONS);
+	Cvar_Register (&vk_sourcewaterfog, VKRENDEREROPTIONS);
+	Cvar_Register (&vk_source_autoexposure, VKRENDEREROPTIONS);
 	Cvar_Register (&vk_busywait,				VKRENDEREROPTIONS);
 	Cvar_Register (&vk_waitfence,				VKRENDEREROPTIONS);
 	Cvar_Register (&vk_usememorypools,			VKRENDEREROPTIONS);
@@ -121,10 +138,14 @@ static void VK_Submit_DoWork(void);
 static void VK_DestroyRenderPasses(void);
 VkRenderPass VK_GetRenderPass(int pass);
 static void VK_Shutdown_PostProc(void);
+static void VKAE_ReleaseBuffer(void);
+static void VKAE_Reset(void);
 		
 struct vulkaninfo_s vk;
 static struct vk_rendertarg postproc[4];
 static unsigned int postproc_buf;
+static char vk_sourceoverlay_name[MAX_QPATH];
+static shader_t *vk_sourceoverlay_shader;
 static struct vk_rendertarg_cube vk_rt_cubemap;
 
 qboolean VK_SCR_GrabBackBuffer(void);
@@ -464,6 +485,8 @@ static void VK_DestroySwapChain(void)
 		vk.dopresent(NULL);
 	if (vk.device)
 		vkDeviceWaitIdle(vk.device);
+	// Frame callbacks may also be drained for an unsubmitted frame here.
+	VKAE_ReleaseBuffer();
 	/*while (vk.aquirenext < vk.aquirelast)
 	{
 		VkWarnAssert(vkWaitForFences(vk.device, 1, &vk.acquirefences[vk.aquirenext%ACQUIRELIMIT], VK_FALSE, UINT64_MAX));
@@ -529,6 +552,8 @@ static void VK_DestroySwapChain(void)
 		vk.unusedframes = frame->next;
 
 		VKBE_ShutdownFramePools(frame);
+		if (frame->profilepool)
+			vkDestroyQueryPool(vk.device, frame->profilepool, vkallocationcb);
 
 		vkFreeCommandBuffers(vk.device, vk.cmdpool, frame->maxcbufs, frame->cbufs);
 		BZ_Free(frame->cbufs);
@@ -707,11 +732,19 @@ static qboolean VK_CreateSwapChain(void)
 		presentmode = malloc(sizeof(VkPresentModeKHR)*presentmodes);
 		VkAssert(vkGetPhysicalDeviceSurfacePresentModesKHR(vk.gpu, vk.surface, &presentmodes, presentmode));
 
-		vkGetPhysicalDeviceSurfaceCapabilitiesKHR(vk.gpu, vk.surface, &surfcaps);
+		err = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(vk.gpu, vk.surface, &surfcaps);
+		if (err != VK_SUCCESS || !surfcaps.currentExtent.width || !surfcaps.currentExtent.height)
+		{
+			free(presentmode);
+			free(surffmts);
+			if (err != VK_SUCCESS)
+				Sys_Error("vkGetPhysicalDeviceSurfaceCapabilitiesKHR failed with error %s\n", VK_VKErrorToString(err));
+			return false; // minimized: retry only when the drawable can be presented again
+		}
 
 		swapinfo.surface = vk.surface;
 		swapinfo.minImageCount = surfcaps.minImageCount+vk.triplebuffer;
-		if (swapinfo.minImageCount > surfcaps.maxImageCount)
+		if (surfcaps.maxImageCount && swapinfo.minImageCount > surfcaps.maxImageCount)
 			swapinfo.minImageCount = surfcaps.maxImageCount;
 		if (swapinfo.minImageCount < surfcaps.minImageCount)
 			swapinfo.minImageCount = surfcaps.minImageCount;
@@ -1163,6 +1196,7 @@ static qboolean VK_CreateSwapChain(void)
 
 	vid.pixelwidth = swapinfo.imageExtent.width;
 	vid.pixelheight = swapinfo.imageExtent.height;
+	Con_DPrintf("Vulkan: drawable %ux%u\n", swapinfo.imageExtent.width, swapinfo.imageExtent.height);
 	R2D_Console_Resize();
 
 	return true;
@@ -1463,7 +1497,7 @@ qboolean VK_AllocateBindImageMemory(vk_image_t *image, qboolean dedicated)
 }
 
 
-vk_image_t VK_CreateTexture2DArray(uint32_t width, uint32_t height, uint32_t layers, uint32_t mips, uploadfmt_t encoding, unsigned int type, qboolean rendertarget, const char *debugname)
+vk_image_t VK_CreateTexture2DArray(uint32_t width, uint32_t height, uint32_t layers, uint32_t mips, uploadfmt_t encoding, unsigned int type, const char *debugname)
 {
 	vk_image_t ret;
 	VkImageViewCreateInfo viewInfo = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
@@ -1680,7 +1714,8 @@ vk_image_t VK_CreateTexture2DArray(uint32_t width, uint32_t height, uint32_t lay
 	ici.arrayLayers = layers;
 	ici.samples = VK_SAMPLE_COUNT_1_BIT;
 	ici.tiling = VK_IMAGE_TILING_OPTIMAL;
-	ici.usage = VK_IMAGE_USAGE_SAMPLED_BIT|(rendertarget?0:VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+	// Both the texture upload and scene-copy callers transfer data into this image.
+	ici.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 	ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 	ici.queueFamilyIndexCount = 0;
 	ici.pQueueFamilyIndices = NULL;
@@ -1976,6 +2011,20 @@ qboolean VK_LoadTextureMips (texid_t tex, const struct pendingtextureinfo *mips)
 	uint32_t blockbytes;
 	uint32_t layers;
 	uint32_t mipcount = mips->mipcount;
+	// Use four-channel images for 24-bit source data (notably Source sky VTFs).
+	// A nominally loaded native BGR8 image sampled black on the tested driver.
+	qboolean expand24 = mips->encoding == PTI_RGB8 || mips->encoding == PTI_BGR8 ||
+		mips->encoding == PTI_RGB8_SRGB || mips->encoding == PTI_BGR8_SRGB;
+	uploadfmt_t encoding = mips->encoding;
+	if (expand24)
+	{
+		if (encoding == PTI_RGB8_SRGB)
+			encoding = PTI_RGBA8_SRGB;
+		else if (encoding == PTI_BGR8_SRGB)
+			encoding = PTI_BGRA8_SRGB;
+		else
+			encoding = encoding == PTI_BGR8 ? PTI_BGRA8 : PTI_RGBA8;
+	}
 	switch(mips->type)
 	{
 	case PTI_2D:
@@ -2010,7 +2059,7 @@ qboolean VK_LoadTextureMips (texid_t tex, const struct pendingtextureinfo *mips)
 		}
 	}
 
-	Image_BlockSizeForEncoding(mips->encoding, &blockbytes, &blockwidth, &blockheight, &blockdepth);
+	Image_BlockSizeForEncoding(encoding, &blockbytes, &blockwidth, &blockheight, &blockdepth);
 
 	fence = VK_FencedBegin(VK_TextureLoaded, sizeof(*fence));
 	fence->mips = mipcount;
@@ -2024,7 +2073,7 @@ qboolean VK_LoadTextureMips (texid_t tex, const struct pendingtextureinfo *mips)
 			tex->vkimage->height != mips->mip[0].height ||
 			tex->vkimage->layers != layers ||
 			tex->vkimage->mipcount != mipcount ||
-			tex->vkimage->encoding != mips->encoding ||
+			tex->vkimage->encoding != encoding ||
 			tex->vkimage->type != mips->type)
 		{
 			VK_AtFrameEnd(VK_DestroyVkTexture_Delayed, tex->vkimage, sizeof(*tex->vkimage));
@@ -2065,7 +2114,9 @@ qboolean VK_LoadTextureMips (texid_t tex, const struct pendingtextureinfo *mips)
 	}
 	else
 	{
-		target = VK_CreateTexture2DArray(mips->mip[0].width, mips->mip[0].height, layers, mipcount, mips->encoding, mips->type, !!(tex->flags&IF_RENDERTARGET), tex->ident);
+		// This upload path uses a buffer-to-image copy even for textures
+		// carrying IF_RENDERTARGET (for example a renderable UI image).
+		target = VK_CreateTexture2DArray(mips->mip[0].width, mips->mip[0].height, layers, mipcount, encoding, mips->type, tex->ident);
 
 		if (target.mem.memory == VK_NULL_HANDLE)
 		{
@@ -2143,7 +2194,17 @@ qboolean VK_LoadTextureMips (texid_t tex, const struct pendingtextureinfo *mips)
 		//build it in layers...
 		for (z = 0; z < blocksdepth; z++)
 		{
-			if (mips->mip[i].data)
+			if (mips->mip[i].data && expand24)
+			{
+				const qbyte *src = (const qbyte *)mips->mip[i].data + (size_t)z * blockswidth * blocksheight * 3;
+				qbyte *dst = (qbyte *)mapdata + bci.size;
+				size_t n;
+				for (n = (size_t)blockswidth * blocksheight; n; --n, src += 3, dst += 4)
+				{
+					dst[0] = src[0]; dst[1] = src[1]; dst[2] = src[2]; dst[3] = 255;
+				}
+			}
+			else if (mips->mip[i].data)
 				memcpy((char*)mapdata + bci.size, (char*)mips->mip[i].data+mipofs, blockswidth*blockbytes*blocksheight*blockdepth);
 			else
 				memset((char*)mapdata + bci.size, 0, blockswidth*blockbytes*blocksheight*blockdepth);
@@ -2235,14 +2296,14 @@ void	VK_R_DeInit					(void)
 	Surf_DeInit();
 	VK_Shutdown_PostProc();
 	VK_DestroySwapChain();
+	VKAE_Reset();
 	VKBE_Shutdown();
 
 	R2D_Shutdown();
 	Shader_Shutdown();
 	Image_Shutdown();
-	//VK_DestroyTexture defers, so Image_Shutdown queued a job per texture after the
-	//drain above. Nothing is in flight; run them now, not on the next device (Wayland
-	//never reaches VK_Shutdown).
+	// Image_Shutdown queued a job per texture after the drain above. Nothing
+	// is in flight; drain again even on vid_reload, which keeps the device.
 	while (vk.frameendjobs)
 	{
 		struct vk_frameend *job = vk.frameendjobs;
@@ -2452,8 +2513,14 @@ static void VK_Shutdown_PostProc(void)
 		VK_R_BloomShutdown();
 	}
 
+	// The shader registry is freed even when Wayland retains the Vulkan state.
+	vk.scenepp_rescale = NULL;
 	vk.scenepp_waterwarp = NULL;
 	vk.scenepp_antialias = NULL;
+	if (vk_sourceoverlay_shader)
+		R_UnloadShader(vk_sourceoverlay_shader);
+	vk_sourceoverlay_shader = NULL;
+	vk_sourceoverlay_name[0] = '\0';
 }
 static void VK_Init_PostProc(void)
 {
@@ -2920,22 +2987,220 @@ void VK_R_RenderEye(texid_t image, const pxrect_t *viewport, const vec4_t fovove
 	rt->rpassflags &= ~RP_VR;
 }
 
+// Source HDR auto-exposure. One sparse transfer at most every 100 ms, with
+// reuse only after the enclosing frame's fence. No wait or full-frame readback.
+static struct
+{
+	VkBuffer buffer;
+	VkDeviceMemory memory;
+	const qbyte *mapped;
+	VkDeviceSize capacity;
+	const model_t *world;
+	int servercount, framecount;
+	double lastread, lastframe;
+	unsigned int generation;
+	float target;
+	qboolean pending;
+} vkae;
+
+static void VKAE_ReleaseBuffer(void)
+{
+	++vkae.generation;
+	if (vkae.mapped)
+		vkUnmapMemory(vk.device, vkae.memory);
+	if (vkae.buffer)
+		vkDestroyBuffer(vk.device, vkae.buffer, vkallocationcb);
+	if (vkae.memory)
+		vkFreeMemory(vk.device, vkae.memory, vkallocationcb);
+	vkae.buffer = VK_NULL_HANDLE;
+	vkae.memory = VK_NULL_HANDLE;
+	vkae.mapped = NULL;
+	vkae.capacity = 0;
+}
+
+static void VKAE_Reset(void)
+{
+	++vkae.generation;
+	vkae.world = NULL;
+	vkae.framecount = -1;
+	vkae.lastframe = vkae.lastread = 0;
+	r_autoexposure_value = r_autoexposure_sky.value = vkae.target = 1;
+	Cvar_ForceSet(&r_autoexposure_current, "1 (off)");
+}
+
+static qboolean VKAE_Begin(void)
+{
+	double now, dt;
+	float fixed = r_exposure.value > 0 ? r_exposure.value : 1;
+	if (!vk_source_autoexposure.ival || !r_autoexposure.ival || !cl.worldmodel || !(cl.worldmodel->engineflags & MDLF_SOURCEHDR) || vid.vr)
+	{
+		if (vkae.world)
+			VKAE_Reset();
+		return false;
+	}
+	if (r_refdef.recurse || (r_refdef.flags & RDF_NOWORLDMODEL) || !vk.frame || vk.rendertarg != vk.frame->backbuf ||
+		r_refdef.vrect.width < vid.width/2 || r_refdef.vrect.height < vid.height/2)
+		return false;
+	if (cl.worldmodel != vkae.world || cl.servercount != vkae.servercount)
+	{
+		VKAE_Reset();
+		vkae.world = cl.worldmodel;
+		vkae.servercount = cl.servercount;
+	}
+	if (vkae.framecount == host_framecount)
+		return false;
+	vkae.framecount = host_framecount;
+	now = Sys_DoubleTime();
+	dt = bound(0, now - vkae.lastframe, 0.25);
+	vkae.lastframe = now;
+	r_autoexposure_value += (vkae.target - r_autoexposure_value) * (1 - exp(-max(0, r_autoexposure_rate.value) * dt));
+	r_autoexposure_sky.value = pow(r_autoexposure_value * fixed, 1/2.2);
+	return !vkae.pending && now - vkae.lastread >= 0.1;
+}
+
+static qboolean VKAE_EnsureBuffer(VkDeviceSize size)
+{
+	const VkMemoryPropertyFlags host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+	VkBufferCreateInfo bci = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+	VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+	VkMemoryRequirements req;
+	VkBuffer buffer;
+	VkDeviceMemory memory;
+	void *map;
+	if (size <= vkae.capacity)
+		return true;
+	VKAE_ReleaseBuffer();
+	bci.size = size;
+	bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+	if (vkCreateBuffer(vk.device, &bci, vkallocationcb, &buffer) != VK_SUCCESS)
+		return false;
+	vkae.buffer = buffer;
+	vkGetBufferMemoryRequirements(vk.device, buffer, &req);
+	ai.allocationSize = req.size;
+	ai.memoryTypeIndex = vk_find_memory_try(req.memoryTypeBits, host | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+	if (ai.memoryTypeIndex == ~0u)
+		ai.memoryTypeIndex = vk_find_memory_try(req.memoryTypeBits, host);
+	if (ai.memoryTypeIndex == ~0u || vkAllocateMemory(vk.device, &ai, vkallocationcb, &memory) != VK_SUCCESS)
+		goto fail;
+	vkae.memory = memory;
+	if (vkBindBufferMemory(vk.device, buffer, memory, 0) != VK_SUCCESS ||
+		vkMapMemory(vk.device, memory, 0, VK_WHOLE_SIZE, 0, &map) != VK_SUCCESS)
+		goto fail;
+	vkae.mapped = map;
+	vkae.capacity = size;
+	return true;
+fail:
+	VKAE_ReleaseBuffer();
+	return false;
+}
+
+struct vkae_read
+{
+	unsigned int generation;
+	int width;
+	qboolean bgra;
+	float exposure;
+};
+
+static void VKAE_Complete(void *data)
+{
+	const struct vkae_read *read = data;
+	vkae.pending = false;
+	if (read->generation == vkae.generation && vk_source_autoexposure.ival && r_autoexposure.ival &&
+		vkae.world == cl.worldmodel && vkae.servercount == cl.servercount)
+		vkae.target = R_SourceExposureMeasure(vkae.mapped, read->width, read->bgra, read->exposure);
+}
+
+static qboolean VKAE_Copy(struct vk_rendertarg *screen, struct vk_rendertarg *source, int x, int y, int width, int height)
+{
+	const qboolean onscreen = screen == source;
+	const VkAccessFlags srcaccess = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+	const VkPipelineStageFlags attachment = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+	const VkPipelineStageFlags shaders = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT;
+	const VkPipelineStageFlags depth = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+	const VkImageLayout layout = onscreen ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : source->colour.layout;
+	VkCommandBuffer cmd = screen->cbuf;
+	VkBufferImageCopy rows[SOURCE_AE_ROWS] = {0};
+	VkMemoryBarrier tohost = {VK_STRUCTURE_TYPE_MEMORY_BARRIER}, resume = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+	struct vkae_read read;
+	int r;
+
+	if ((source->rpassflags & (RP_FP16 | RP_VR)) || (screen->rpassflags & RP_PRESENTABLE) ||
+		(!onscreen && layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) ||
+		x < 0 || y < 0 || width < SOURCE_AE_COLS || height < SOURCE_AE_ROWS ||
+		x + width > source->width || y + height > source->height)
+		return false;
+	switch (vk.backbufformat)
+	{
+	case VK_FORMAT_B8G8R8A8_UNORM: case VK_FORMAT_B8G8R8A8_SRGB:
+		read.bgra = true;
+		break;
+	case VK_FORMAT_R8G8B8A8_UNORM: case VK_FORMAT_R8G8B8A8_SRGB:
+		read.bgra = false;
+		break;
+	default:
+		return false;
+	}
+	vkae.lastread = vkae.lastframe;
+	if (!VKAE_EnsureBuffer((VkDeviceSize)width * 4 * SOURCE_AE_ROWS))
+		return false;
+	read.generation = vkae.generation;
+	read.width = width;
+	read.exposure = max(r_autoexposure_value * (r_exposure.value > 0 ? r_exposure.value : 1), 0.01f);
+	if (vid.flags & VID_SRGBAWARE)
+		read.exposure = pow(read.exposure, 1/2.2);
+
+	if (R2D_Flush)
+		R2D_Flush();
+	vkCmdEndRenderPass(cmd);
+	set_image_layout(cmd, source->colour.image, VK_IMAGE_ASPECT_COLOR_BIT, layout, srcaccess,
+		attachment, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+	for (r = 0; r < SOURCE_AE_ROWS; ++r)
+	{
+		rows[r].bufferOffset = (VkDeviceSize)r * width * 4;
+		rows[r].imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+		rows[r].imageSubresource.layerCount = 1;
+		rows[r].imageOffset.x = x;
+		rows[r].imageOffset.y = y + height - 1 - (r*2+1) * height / (SOURCE_AE_ROWS*2);
+		rows[r].imageExtent = (VkExtent3D){width, 1, 1};
+	}
+	vkCmdCopyImageToBuffer(cmd, source->colour.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, vkae.buffer, countof(rows), rows);
+	set_image_layout(cmd, source->colour.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+		VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, layout,
+		onscreen ? VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | srcaccess : VK_ACCESS_SHADER_READ_BIT, onscreen ? attachment : shaders);
+	tohost.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+	tohost.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+	vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &tohost, 0, NULL, 0, NULL);
+	// Preserve colour/depth for HUD or the remaining postprocessing passes.
+	resume.srcAccessMask = srcaccess | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+	resume.dstAccessMask = resume.srcAccessMask | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
+	vkCmdPipelineBarrier(cmd, attachment | depth, attachment | depth, 0, 1, &resume, 0, NULL, 0, NULL);
+	vkCmdBeginRenderPass(cmd, &screen->restartinfo, VK_SUBPASS_CONTENTS_INLINE);
+	vkae.pending = true;
+	VK_AtFrameEnd(VKAE_Complete, &read, sizeof(read));
+	return true;
+}
+
 void	VK_R_RenderView				(void)
 {
 	extern unsigned int r_viewcontents;
 	struct vk_rendertarg *rt, *rtscreen = vk.rendertarg;
-	extern cvar_t r_fxaa;
+	pxrect_t screenrect;
+	qboolean sampleexposure;
+	extern cvar_t r_fxaa, r_postprocess, r_projection, r_underwateroverlay;
 	extern	cvar_t r_renderscale, r_postprocshader;
 	float renderscale = r_renderscale.value;
-	shader_t *custompostproc;
+	shader_t *custompostproc, *sourceoverlay = NULL;
+	qboolean sourcebsp;
 
-	if (r_norefresh.value || !vid.fbpwidth || !vid.fbpwidth)
+	if (r_norefresh.value || !vid.fbpwidth || !vid.fbpheight)
 	{
 		VK_Set2D ();
 		return;
 	}
 
 	VKBE_Set2D(false);
+	sampleexposure = VKAE_Begin();
 
 	Surf_SetupFrame();
 
@@ -2953,25 +3218,55 @@ void	VK_R_RenderView				(void)
 		else
 			r_refdef.flags &= ~RDF_UNDERWATER;
 	}
-	// Source views keep the immersion flag for fog, but never use Quake warp.
-	if (cl.worldmodel && (cl.worldmodel->engineflags & MDLF_SOURCEBSP))
+	// Source views keep immersion for fog, but only an authored overlay may warp them.
+	sourcebsp = cl.worldmodel && (cl.worldmodel->engineflags & MDLF_SOURCEBSP);
+	if (sourcebsp)
+	{
 		r_refdef.flags &= ~RDF_WATERWARP;
+		if (vk_sourceoverlay.ival && (r_refdef.flags & (RDF_UNDERWATER | RDF_NOWORLDMODEL)) == RDF_UNDERWATER &&
+				r_postprocess.ival && r_waterwarp.value > 0 && !r_projection.ival &&
+				*r_underwateroverlay.string && strcmp(r_underwateroverlay.string, "none"))
+		{
+			if (strcmp(vk_sourceoverlay_name, r_underwateroverlay.string))
+			{
+				if (vk_sourceoverlay_shader)
+					R_UnloadShader(vk_sourceoverlay_shader);
+				Q_strncpyz(vk_sourceoverlay_name, r_underwateroverlay.string, sizeof(vk_sourceoverlay_name));
+				vk_sourceoverlay_shader = R_RegisterCustom(NULL, vk_sourceoverlay_name, SUF_NONE, NULL, NULL);
+			}
+			if (vk_sourceoverlay_shader && vk_sourceoverlay_shader->prog && vk_sourceoverlay_shader->numpasses &&
+					R2D_ImageReady(vk_sourceoverlay_shader))
+			{
+				sourceoverlay = vk_sourceoverlay_shader;
+				r_refdef.flags |= RDF_WATERWARP;
+			}
+		}
+	}
 	else if (r_refdef.flags & RDF_UNDERWATER)
 	{
-		extern cvar_t r_projection;
 		if (!r_waterwarp.value || r_projection.ival)
 			r_refdef.flags &= ~RDF_UNDERWATER;	//no warp at all
 		else if (r_waterwarp.value > 0)
 			r_refdef.flags |= RDF_WATERWARP;	//try fullscreen warp instead if we can
 	}
 
+	r_refdef.sourcewaterfog = false;
 	if (!r_refdef.globalfog.density)
 	{
-		extern cvar_t r_fog_linear;
-		extern cvar_t r_voidfog;	//FTESurf Patch 329 -- deliberately no render.h change, see the essay in renderer.c
-
-		int fogtype = ((r_refdef.flags & RDF_UNDERWATER) && cl.fog[FOGTYPE_WATER].density)?FOGTYPE_WATER:FOGTYPE_AIR;
+		extern cvar_t r_fog_linear, r_sourcewater;
+		extern cvar_t r_voidfog;	//FTESurf Patch 329
+		qboolean sourcewater = vk_sourcewaterfog.ival && r_sourcewater.ival && sourcebsp && (r_viewcontents & FTECONTENTS_WATER) &&
+			!(r_viewcontents & (FTECONTENTS_LAVA | FTECONTENTS_SLIME));
+		int fogtype = ((sourcewater || (r_refdef.flags & RDF_UNDERWATER)) && cl.fog[FOGTYPE_WATER].density)?FOGTYPE_WATER:FOGTYPE_AIR;
 		CL_BlendFog(&r_refdef.globalfog, &cl.oldfog[fogtype], realtime, &cl.fog[fogtype]);
+		r_refdef.sourcewaterfog = sourcewater && fogtype == FOGTYPE_WATER && r_fog_linear.ival;
+		if (sourcewater && !cl.fog[FOGTYPE_WATER].density && Cvar_VariableValue("vbsp_fog"))
+		{
+			VectorSet(r_refdef.globalfog.colour, 0.055f, 0.18f, 0.20f);
+			r_refdef.globalfog.alpha = 1;
+			r_refdef.globalfog.depthbias = 0;
+			r_refdef.globalfog.density = r_fog_linear.ival ? 1536 : 0.12f;
+		}
 		if (!r_fog_linear.ival)
 			r_refdef.globalfog.density /= 64;	//FIXME
 
@@ -3030,6 +3325,7 @@ void	VK_R_RenderView				(void)
 		r_refdef.pxrect.height = y2 - y;
 		r_refdef.pxrect.maxheight = vid.pixelheight;
 	}
+	screenrect = r_refdef.pxrect;
 
 	if (renderscale != 1.0 || vk.multisamplebits != VK_SAMPLE_COUNT_1_BIT)
 	{
@@ -3071,7 +3367,12 @@ void	VK_R_RenderView				(void)
 		VK_SetupViewPortProjection(false, NULL, NULL, NULL);
 
 		if (rt != rtscreen)
+		{
+			if (vk.frame->profileactive && !vk.frame->profilescenerecorded && !r_refdef.recurse &&
+				!(r_refdef.flags & RDF_NOWORLDMODEL))
+				vk.frame->profiletarget = rt;
 			VKBE_RT_Begin(rt);
+		}
 		else
 		{
 			VkViewport vp[1];
@@ -3117,7 +3418,19 @@ void	VK_R_RenderView				(void)
 //			if (cl.worldmodel)
 //				P_DrawParticles ();
 //		}
-		Surf_DrawWorld();
+		if (vk_draw_census.ival && !r_refdef.recurse && !(r_refdef.flags & RDF_NOWORLDMODEL))
+		{
+			extern unsigned int r_vs_frames, r_vs_views[R_MAX_RECURSE];
+			double vst0;
+			int vsd0;
+			r_vs_frames++;
+			r_vs_views[0]++;
+			R_ViewStatsEnter(0, &vst0, &vsd0);
+			Surf_DrawWorld();
+			R_ViewStatsLeave(0, vst0, vsd0, 0);
+		}
+		else
+			Surf_DrawWorld();
 		RQ_RenderBatchClear();
 
 		vk.rendertarg->depthcleared = false;
@@ -3162,7 +3475,9 @@ void	VK_R_RenderView				(void)
 			R2D_ImageColours (v_gammainverted.ival?v_gamma.value:(1/v_gamma.value), v_contrast.value, v_brightness.value, v_contrastboost.value);
 			R2D_Image(r_refdef.vrect.x, r_refdef.vrect.y, r_refdef.vrect.width, r_refdef.vrect.height, 0, 0, 1, 1, s);
 			R2D_ImageColours (1, 1, 1, 1);
-			R2D_Flush();
+			// An image that is not ready does not queue a 2D batch.
+			if (R2D_Flush)
+				R2D_Flush();
 			if (rt != rtscreen)
 				VKBE_RT_End(rt);
 		}
@@ -3181,8 +3496,10 @@ void	VK_R_RenderView				(void)
 				rt = rtscreen;
 			if (rt != rtscreen)
 				VKBE_RT_Begin(rt);
-			R2D_Image(r_refdef.vrect.x, r_refdef.vrect.y, r_refdef.vrect.width, r_refdef.vrect.height, 0, 0, 1, 1, vk.scenepp_waterwarp);
-			R2D_Flush();
+			R2D_Image(r_refdef.vrect.x, r_refdef.vrect.y, r_refdef.vrect.width, r_refdef.vrect.height, 0, 0, 1, 1,
+				sourceoverlay ? sourceoverlay : vk.scenepp_waterwarp);
+			if (R2D_Flush)
+				R2D_Flush();
 			if (rt != rtscreen)
 				VKBE_RT_End(rt);
 		}
@@ -3201,7 +3518,8 @@ void	VK_R_RenderView				(void)
 			if (rt != rtscreen)
 				VKBE_RT_Begin(rt);
 			R2D_Image(r_refdef.vrect.x, r_refdef.vrect.y, r_refdef.vrect.width, r_refdef.vrect.height, 0, 1, 1, 0, custompostproc);
-			R2D_Flush();
+			if (R2D_Flush)
+				R2D_Flush();
 			if (rt != rtscreen)
 				VKBE_RT_End(rt);
 		}
@@ -3222,12 +3540,15 @@ void	VK_R_RenderView				(void)
 				VKBE_RT_Begin(rt);
 			R2D_Image(r_refdef.vrect.x, r_refdef.vrect.y, r_refdef.vrect.width, r_refdef.vrect.height, 0, 1, 1, 0, vk.scenepp_antialias);
 			R2D_ImageColours(1, 1, 1, 1);
-			R2D_Flush();
+			if (R2D_Flush)
+				R2D_Flush();
 			if (rt != rtscreen)
 				VKBE_RT_End(rt);
 		}
 		if (r_refdef.flags & RDF_BLOOM)
 		{
+			if (sampleexposure && r_autoexposure_prebloom.ival && rt != rtscreen)
+				sampleexposure = !VKAE_Copy(rtscreen, rt, 0, 0, rt->width, rt->height);
 			VK_R_BloomBlend(&rt->q_colour, r_refdef.vrect.x, r_refdef.vrect.y, r_refdef.vrect.width, r_refdef.vrect.height);
 			rt = rtscreen;
 		}
@@ -3246,9 +3567,12 @@ void	VK_R_RenderView				(void)
 		vk.sourcecolour = &rt->q_colour;
 		rt = rtscreen;
 		R2D_Image(r_refdef.vrect.x, r_refdef.vrect.y, r_refdef.vrect.width, r_refdef.vrect.height, 0, 0, 1, 1, vk.scenepp_rescale);
-		R2D_Flush();
+		if (R2D_Flush)
+			R2D_Flush();
 	}
 	vk.sourcecolour = r_nulltex;
+	if (sampleexposure)
+		VKAE_Copy(rtscreen, rtscreen, screenrect.x, screenrect.y, screenrect.width, screenrect.height);
 }
 
 
@@ -3531,25 +3855,30 @@ static void VK_PaintScreen(void)
 
 	vid.numpages = vk.backbuf_count + 1;
 
-	R2D_Font_Changed();
+	extern qboolean scr_loadingpumping, scr_loadingdraw;
+	extern double scr_loadingswap;
+	if (!scr_loadingpumping)
+		R2D_Font_Changed();
 
 	VK_Set2D ();
 
-	Shader_DoReload();
+	if (!scr_loadingpumping)
+		Shader_DoReload();
 
 	if (scr_disabled_for_loading)
 	{
 		extern float scr_disabled_time;
-		if (Sys_DoubleTime() - scr_disabled_time > 60 || !Key_Dest_Has(~kdm_game))
+		if (!scr_loadingpumping && (Sys_DoubleTime() - scr_disabled_time > 60 || !Key_Dest_Has(~kdm_game)))
 		{
 			//FIXME: instead of reenabling the screen, we should just draw the relevent things skipping only the game.
 			scr_disabled_for_loading = false;
 		}
 		else
 		{
-//			scr_drawloading = true;
+			scr_loadingdraw = true;
 			SCR_DrawLoading (true);
-//			scr_drawloading = false;
+			scr_loadingdraw = false;
+			scr_loadingswap = Sys_DoubleTime();
 			return;
 		}
 	}
@@ -3802,11 +4131,35 @@ qboolean VK_SCR_GrabBackBuffer(void)
 		inh.queryFlags = 0;
 		inh.pipelineStatistics = 0;
 		vkBeginCommandBuffer(vk.rendertarg->cbuf, &begininf);
+		VKBE_ResetPushState();
 	}
 
-//	VK_DebugFramerate();
-
-//	vkCmdWriteTimestamp(vk.frame->cbuf, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, querypool, vk.bufferidx*2+0);
+	vk.frame->profileactive = vk.frame->profilescenerecorded = false;
+	vk.frame->profilewatermask = 0;
+	vk.frame->profiletarget = NULL;
+	if (vk.timestampbits && vk_gpu_profile.ival > 0)
+	{
+		if (!vk.frame->profilepool)
+		{
+			VkQueryPoolCreateInfo qi = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+			qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
+			qi.queryCount = 8;
+			if (vkCreateQueryPool(vk.device, &qi, vkallocationcb, &vk.frame->profilepool) != VK_SUCCESS)
+				vk.frame->profilepool = VK_NULL_HANDLE;
+		}
+		if (vk.frame->profilepool)
+		{
+			vk.frame->profileactive = true;
+			vkCmdResetQueryPool(vk.rendertarg->cbuf, vk.frame->profilepool, 0, 2);
+			vkCmdWriteTimestamp(vk.rendertarg->cbuf, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, vk.frame->profilepool, 0);
+		}
+	}
+	else
+	{
+		vk.profilems = vk.profilescenems = 0;
+		vk.profileframes = vk.profilesceneframes = 0;
+		memset(vk.profilewater, 0, sizeof(vk.profilewater));
+	}
 
 	if (!(vk.rendertarg->rpassflags & RP_PRESENTABLE))
 	{
@@ -3908,11 +4261,62 @@ struct vk_presented
 	struct vk_fencework fw;
 	struct vkframe *frame;
 };
+static qboolean VK_ProfileSpan(VkQueryPool pool, unsigned int start, double *ms)
+{
+	uint64_t t[2], delta;
+	// The submission fence already signalled; never add a GPU wait here.
+	if (vkGetQueryPoolResults(vk.device, pool, start, 2, sizeof(t), t,
+		sizeof(t[0]), VK_QUERY_RESULT_64_BIT) != VK_SUCCESS)
+		return false;
+	delta = t[1] - t[0];
+	if (vk.timestampbits < 64)
+		delta &= (1ULL << vk.timestampbits) - 1;
+	*ms += (double)delta * vk.limits.timestampPeriod / 1e6;
+	return true;
+}
+
 void VK_Presented(void *fw)
 {
 	struct vk_presented *pres = fw;
 	struct vkframe *frame = pres->frame;
 	pres->fw.fence = VK_NULL_HANDLE;	//don't allow that to be freed.
+
+	if (frame->profileactive && vk_gpu_profile.ival > 0)
+	{
+		unsigned int i;
+		for (i = 0; i < countof(vk.profilewater); ++i)
+		{
+			if ((frame->profilewatermask & (1u << i)) && VK_ProfileSpan(frame->profilepool, 4 + i*2, &vk.profilewater[i].gpu))
+			{
+				vk.profilewater[i].cpu += frame->profilewatercpu[i];
+				++vk.profilewater[i].samples;
+			}
+		}
+		if (frame->profilescenerecorded && VK_ProfileSpan(frame->profilepool, 2, &vk.profilescenems))
+			++vk.profilesceneframes;
+		if (VK_ProfileSpan(frame->profilepool, 0, &vk.profilems) &&
+			++vk.profileframes >= (unsigned int)vk_gpu_profile.ival)
+		{
+			if (vk.profilesceneframes)
+				Con_Printf("vk_gpu_profile: %.3f ms scene RTT (%u), %.3f ms backbuffer (%u) GPU span\n",
+					vk.profilescenems / vk.profilesceneframes, vk.profilesceneframes,
+					vk.profilems / vk.profileframes, vk.profileframes);
+			else
+				Con_Printf("vk_gpu_profile: %.3f ms backbuffer (%u) GPU span\n",
+					vk.profilems / vk.profileframes, vk.profileframes);
+			for (i = 0; i < countof(vk.profilewater); ++i)
+			{
+				unsigned int n = vk.profilewater[i].samples;
+				if (n)
+					Con_Printf("vk_gpu_profile: first %s %.3f ms GPU span, %.3f ms CPU recording (%u samples)\n",
+						i ? "refraction" : "reflection", vk.profilewater[i].gpu / n, vk.profilewater[i].cpu / n, n);
+			}
+			memset(vk.profilewater, 0, sizeof(vk.profilewater));
+			vk.profilems = vk.profilescenems = 0;
+			vk.profileframes = vk.profilesceneframes = 0;
+		}
+	}
+	frame->profileactive = false;
 
 	while(frame->frameendjobs)
 	{
@@ -4006,7 +4410,9 @@ qboolean	VK_SCR_UpdateScreen			(void)
 #endif
 	}
 
-	if (!VK_SCR_GrabBackBuffer())
+	// A loading callback can be reached from texture work inside a normal draw.
+	// Never acquire/submit a second frame while the current one is being built.
+	if (vk.frame || !VK_SCR_GrabBackBuffer())
 		return false;
 
 	VKBE_Set2D(true);
@@ -4076,7 +4482,8 @@ qboolean	VK_SCR_UpdateScreen			(void)
 		vk.rendertarg->colour.layout = imgbarrier.newLayout;
 	}
 
-//	vkCmdWriteTimestamp(vk.rendertarg->cbuf, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, querypool, vk.bufferidx*2+1);
+	if (vk.frame->profileactive)
+		vkCmdWriteTimestamp(vk.rendertarg->cbuf, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, vk.frame->profilepool, 1);
 	vkEndCommandBuffer(vk.rendertarg->cbuf);
 
 	VKBE_FlushDynamicBuffers();
@@ -4135,6 +4542,22 @@ VkRenderPass VK_GetRenderPass(int pass)
 	static	VkAttachmentDescription attachments[3] = {{0}};
 	static	VkSubpassDescription subpass = {0};
 	static 	VkRenderPassCreateInfo rp_info = {VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
+	// A clear that discards contents still needs to order its implicit layout
+	// transition after an earlier attachment store on the same queue. Use the
+	// same dependency for every compatible clear/resume variant.
+	static const VkSubpassDependency attachmentacquire = {
+		.srcSubpass = VK_SUBPASS_EXTERNAL,
+		.dstSubpass = 0,
+		.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+			VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+		.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+			VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+		.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+		.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+			VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+		.dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT,
+	};
+	VkSubpassDependency dependencies[2] = {attachmentacquire};
 
 //two render passes are compatible for piplines when they match exactly except for:
 //initial and final layouts in attachment descriptions.
@@ -4220,8 +4643,24 @@ VkRenderPass VK_GetRenderPass(int pass)
 	rp_info.pAttachments = attachments;
 	rp_info.subpassCount = 1;
 	rp_info.pSubpasses = &subpass;
-	rp_info.dependencyCount = 0;
-	rp_info.pDependencies = NULL;
+	rp_info.dependencyCount = 1;
+	rp_info.pDependencies = dependencies;
+	if (resolve_reference.attachment != ~(uint32_t)0)
+	{
+		// The offscreen resolve is sampled by a later pass, possibly at a
+		// different pixel. Order both implicit resolve-image transitions.
+		const VkPipelineStageFlags shaders = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+		dependencies[0].srcStageMask |= shaders;
+		dependencies[0].srcAccessMask |= VK_ACCESS_SHADER_READ_BIT;
+		dependencies[0].dependencyFlags = 0;
+		dependencies[1] = (VkSubpassDependency){
+			.srcSubpass = 0, .dstSubpass = VK_SUBPASS_EXTERNAL,
+			.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+			.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+			.dstStageMask = shaders, .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+		};
+		rp_info.dependencyCount = 2;
+	}
 
 	switch(pass&3)
 	{
@@ -4237,9 +4676,12 @@ VkRenderPass VK_GetRenderPass(int pass)
 		attachments[depth_reference.attachment].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
 		break;
 	case RP_FULLCLEAR:
-		//both cleared
-		attachments[color_reference.attachment].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-		attachments[depth_reference.attachment].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+		// Both cleared, optionally after caller-supplied layout transitions.
+		if (!(pass & RP_ATTACHMENTS_READY))
+		{
+			attachments[color_reference.attachment].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+			attachments[depth_reference.attachment].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+		}
 		attachments[color_reference.attachment].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
 		attachments[depth_reference.attachment].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
 		break;
@@ -5311,6 +5753,7 @@ qboolean VK_Init(rendererstate_t *info, const char *const*sysextnames, unsigned 
 				return false;
 			}
 		}
+		vk.timestampbits = queueprops[vk.queuefam[0]].timestampValidBits;
 	}
 
 	{
@@ -5440,8 +5883,9 @@ qboolean VK_Init(rendererstate_t *info, const char *const*sysextnames, unsigned 
 		free(queueprops);
 
 		devinf.pQueueCreateInfos = queueinf;
-		devinf.enabledLayerCount = inst_info.enabledLayerCount;//vklayercount;
-		devinf.ppEnabledLayerNames = vklayerlist;
+		// Validation is enabled at instance creation; device layers are unused.
+		devinf.enabledLayerCount = 0;
+		devinf.ppEnabledLayerNames = NULL;
 		devinf.enabledExtensionCount = numdevextensions;
 		devinf.ppEnabledExtensionNames = devextensions;
 		devinf.pEnabledFeatures = &features;

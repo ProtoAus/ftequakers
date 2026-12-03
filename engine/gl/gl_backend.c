@@ -1310,18 +1310,6 @@ void GLBE_RenderShadowBuffer(unsigned int numverts, int vbo, vecV_t *verts, unsi
 	shaderstate.sourcevbo = NULL;
 }
 
-/*FTESurf Patch 1912: the fog colour takes the auto-exposure, as Source's HDR fog does (its fog colour is scaled by the
-  tonemap scale like every lit pixel).  The sky and unlit surfaces already follow it (r_autoexposure_sky: the exposure's
-  1/2.2 power, a display-value factor like the fog colour); the fog did not, so on an exposed-down outdoor view
-  (bhop_canals 0.67) it drew ~20% brighter than the scene it hazes -- lifted darks and a white distance. 1 off any
-  auto-exposed view.  r_fog_exposure 0 = the unscaled colour, as before.*/
-cvar_t r_fog_exposure = CVARD("r_fog_exposure", "1", "FTESurf Patch 1912: the fog colour follows the auto-exposure (r_autoexposure), as Source scales its HDR fog by the tonemap scale. 0 = the map's fog colour unscaled.");
-static void GLBE_FogColour(vec3_t out)
-{
-	extern cvar_t r_autoexposure_sky;
-	float k = (r_fog_exposure.ival && r_autoexposure_sky.value > 0) ? r_autoexposure_sky.value : 1;
-	VectorScale(r_refdef.globalfog.colour, k, out);
-}
 static void GLBE_FogRadial(float *out);	//FTESurf Patch 1213
 void GL_CullFace(unsigned int sflags)
 {
@@ -4878,7 +4866,7 @@ static void BE_Program_Set_Attributes(const program_t *prog, struct programpermu
 			Vector4Copy(shaderstate.curentity->shaderRGBAf, u_entityinfo.colormod);
 			R_FetchPlayerColour(shaderstate.curentity->topcolour, u_entityinfo.uppercolour);
 			R_FetchPlayerColour(shaderstate.curentity->bottomcolour, u_entityinfo.lowercolour);
-			GLBE_FogColour(u_entityinfo.fogcolours);	//FTESurf Patch 1912
+			R_ExposedFogColour(u_entityinfo.fogcolours);	//FTESurf Patch 1912
 			u_entityinfo.fogalpha = r_refdef.globalfog.alpha;
 			u_entityinfo.fogdensity = r_refdef.globalfog.density;
 			u_entityinfo.fogdepthbias = r_refdef.globalfog.depthbias;
@@ -5296,7 +5284,7 @@ static void BE_Program_Set_Attributes(const program_t *prog, struct programpermu
 			{	//FTESurf Patch 1213: w_fog[0..1] as before, w_fog[2] the radial terms
 				float fog[12];
 				memcpy(fog, r_refdef.globalfog.colour, sizeof(float) * 8);
-				GLBE_FogColour(fog);	//FTESurf Patch 1912
+				R_ExposedFogColour(fog);	//FTESurf Patch 1912
 				GLBE_FogRadial(fog + 8);
 				qglUniform4fvARB(ph, 3, fog);
 			}
@@ -6537,7 +6525,7 @@ static qboolean BE_ProglessFogBegin(void)
 		return false;
 	}
 
-	GLBE_FogColour(col);	//FTESurf Patch 1912
+	R_ExposedFogColour(col);	//FTESurf Patch 1912
 	col[3] = 1;
 	qglFogfv(GL_FOG_COLOR, col);
 
@@ -8157,6 +8145,42 @@ static void GLBE_WaterViewsEnd(void)
 		be_waterview[r_refdef.recurse].helddone = 0;
 	}
 }
+
+#ifdef VKQUAKE
+// The Source water choice is CPU-only. Vulkan records its own captures and
+// never consumes the GL backend's targets or inter-frame capture state.
+void R_SourceWaterViewBegin(batch_t **worldbatches)
+{
+	GLBE_WaterViewsBegin(worldbatches);
+}
+
+void R_SourceWaterViewEnd(void)
+{
+	GLBE_WaterViewsEnd();
+}
+
+qboolean R_SourceWaterViewBatch(batch_t *batch, batch_t **capture, shader_t **shader, unsigned int *need)
+{
+	bewaterview_t *wv = &be_waterview[0];
+	qboolean world = batch->ent == &r_worldentity;
+	shader_t *s = batch->shader;
+	plane_t p;
+	*capture = NULL;
+	if (r_waterviews.ival != 1 || r_refdef.recurse || !(s->flags & SHADER_HASREFRACTDEPTH) ||
+		(!GLBE_WaterCandidate(batch) && !GLBE_WaterEntityShares(batch, s)))
+		return true;
+	if (world && (be_voidoverview || !GLBE_WaterOnScreen(batch)))
+		return false;
+	if (wv->chosen && (wv->chosen->shader->flags & SHADER_HASREFRACTDEPTH) && VectorCompare(wv->eye, r_refdef.vieworg) &&
+		(!world || (GLR_BatchPlane(batch, &p) && (GLBE_WaterFacesEye(&p, wv->under) || GLBE_WaterOtherShares(s, &p)))))
+	{
+		*capture = &wv->combined;
+		*shader = wv->chosen->shader;
+		*need = wv->needall | (s->flags & BE_WATERKINDS);
+	}
+	return true;
+}
+#endif
 
 extern cvar_t r_capturehalfrate, r_capturerate, r_capturestagger;
 extern int host_framecount;

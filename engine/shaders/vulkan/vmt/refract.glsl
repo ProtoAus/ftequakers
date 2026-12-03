@@ -1,0 +1,87 @@
+!!permu FOG
+!!permu REFLECTCUBEMASK
+!!cvarb r_fog_exp2=true
+!!cvarb r_fog_linear=false
+!!samps refr=0 bump=1 tint=2 reflectcube
+!!arg3f refrtint=1.0 1.0 1.0
+!!argf reframount=0.0
+!!arg3f refrsine=0.0 0.0 0.0
+!!arg2f scroll=0.0 0.0
+!!argf animbump=20.0
+!!arg3f envtint=1.0 1.0 1.0
+!!arg3f envsat=1.0 1.0 1.0
+!!argf envcontrast=0.0
+!!argb tinttex=false
+!!argb blur=false
+!!argb nowarp=false
+!!argb additive=false
+!!argb alphatest=false
+!!argb nofog=false
+!!argb opaque=false
+#include "sys/defs.h"
+#include "sys/fog.h"
+layout(location=0) varying vec2 tc;
+layout(location=1) varying vec4 clip;
+layout(location=2) varying vec3 incident;
+layout(location=3) varying mat3 tbn;
+#ifdef VERTEX_SHADER
+void main()
+{
+	gl_Position = clip = ftetransform();
+	tc = v_texcoord + e_time * arg_scroll;
+	incident = v_position - e_eyepos;
+	tbn = mat3(v_svector, v_tvector, v_normal);
+}
+#endif
+#ifdef FRAGMENT_SHADER
+vec3 scene(vec2 uv)
+{
+	return texture2D(s_refr, clamp(uv, vec2(0.0), vec2(1.0))).rgb;
+}
+void main()
+{
+#ifdef VMT_REFRACT_ANIMATED
+	int frames = textureSize(s_bump, 0).z;
+	vec4 nrm = frames > 0 ? texture(s_bump, vec3(tc, floor(mod(e_time * arg_animbump, float(frames))))) : vec4(0.5, 0.5, 1.0, 1.0);
+#else
+	vec4 nrm = texture2D(s_bump, tc);
+#endif
+	if (arg_alphatest && nrm.a < 0.5)
+		discard;
+	vec3 tn = vec3(nrm.r, 1.0 - nrm.g, nrm.b) * 2.0 - 1.0;
+	vec2 uv = clip.xy / clip.w * 0.5 + 0.5;
+	if (!arg_nowarp)
+	{
+		float amount = arg_reframount;
+		if (arg_refrsine.z > 0.0)
+			amount = mix(arg_refrsine.x, arg_refrsine.y, sin(6.2831853 * e_time / arg_refrsine.z) * 0.5 + 0.5);
+		// ftetransform flips clip Y for Vulkan's top-origin scene copy.
+		// Keep the normal in material space for the cubemap; only flip
+		// the screen-space offset that GL applies to its bottom-origin copy.
+		uv += vec2(tn.x, -tn.y) * (nrm.a * amount);
+	}
+	vec3 colour;
+	if (arg_blur)
+	{
+		const float b = 1.0 / 512.0, h = 0.5 / 512.0;
+		colour = scene(uv + vec2(-h, h)) * (4.0 / 9.0)
+		       + (scene(uv + vec2(b, h)) + scene(uv + vec2(-h, -b))) * (2.0 / 9.0)
+		       + scene(uv + vec2(b, -b)) * (1.0 / 9.0);
+	}
+	else
+		colour = scene(uv);
+	colour *= arg_refrtint;
+	if (arg_tinttex)
+		colour *= 1.3703 * texture2D(s_tint, tc).rgb;
+	if (REFLECTCUBEMASK)
+	{
+		vec3 ray = (m_model * vec4(reflect(incident, normalize(tbn * tn)), 0.0)).xyz;
+		vec3 env = textureCube(s_reflectcube, ray).rgb * nrm.a * arg_envtint;
+		env = mix(env, env * env, arg_envcontrast);
+		colour += mix(vec3(dot(env, vec3(0.299, 0.587, 0.114))), env, arg_envsat);
+	}
+	if (!arg_nofog)
+		colour = arg_additive ? fog3additive(colour) : fog3(colour);
+	gl_FragColor = vec4(colour, arg_opaque ? 1.0 : nrm.a);
+}
+#endif

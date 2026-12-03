@@ -113,6 +113,11 @@
 	VKFunc(CmdCopyBufferToImage)		\
 	VKFunc(CmdBlitImage)				\
 	VKFunc(CmdPipelineBarrier)			\
+	VKFunc(CreateQueryPool)				\
+	VKFunc(DestroyQueryPool)			\
+	VKFunc(GetQueryPoolResults)			\
+	VKFunc(CmdResetQueryPool)			\
+	VKFunc(CmdWriteTimestamp)			\
 	VKFunc(CmdSetEvent)					\
 	VKFunc(CmdResetEvent)				\
 	VKFunc(CmdWaitEvents)				\
@@ -328,6 +333,10 @@ extern struct vulkaninfo_s
 	VkPhysicalDeviceMemoryProperties memory_properties;
 	VkCommandPool cmdpool;
 	VkPhysicalDeviceLimits limits;
+	unsigned int timestampbits;
+	double profilems, profilescenems;
+	unsigned int profileframes, profilesceneframes;
+	struct { double gpu, cpu; unsigned int samples; } profilewater[2];
 
 	//we have a ringbuffer for acquires
 #define ACQUIRELIMIT 8
@@ -401,6 +410,11 @@ extern struct vulkaninfo_s
 		size_t			numcbufs;
 		size_t			maxcbufs;
 		VkFence finishedfence;
+		VkQueryPool profilepool;
+		qboolean profileactive, profilescenerecorded;
+		unsigned int profilewatermask;
+		double profilewatercpu[2];
+		struct vk_rendertarg *profiletarget;
 		struct vk_frameend {
 			struct vk_frameend *next;
 			void (*FrameEnded) (void*);
@@ -419,7 +433,8 @@ extern struct vulkaninfo_s
 #define RP_PRESENTABLE	(1u<<3)
 #define RP_FP16			(1u<<4)
 #define RP_VR			(1u<<5)	//potentially a different colour format.
-	VkRenderPass renderpass[1u<<6];
+#define RP_ATTACHMENTS_READY (1u<<6)	// full clear after explicit image barriers
+	VkRenderPass renderpass[1u<<7];
 	VkSwapchainKHR swapchain;
 	uint32_t bufferidx;
 
@@ -469,8 +484,8 @@ extern struct vulkaninfo_s
 struct pipeline_s
 {
 	struct pipeline_s *next;
-	unsigned int permu:16;	//matches the permutation (masked by permutations that are supposed to be supported)
-	unsigned int flags:16;	//matches the shader flags (cull etc)
+	unsigned int permu;	// shader permutation plus backend vertex/attachment state
+	unsigned int flags;	// shader flags (cull etc)
 	unsigned int blendbits; //matches blend state.
 	VkPipeline pipeline;
 };
@@ -502,6 +517,14 @@ void VKBE_FlushDynamicBuffers(void);
 void VKBE_Set2D(qboolean twodee);
 void VKBE_ShutdownFramePools(struct vkframe *frame);
 void VKBE_Shutdown(void);
+extern cvar_t vk_prop_cache, vk_world_index_cache, vk_partial_push;
+void VKBE_ResetPushState(void);
+void VKBE_PushStats_f(void);
+extern cvar_t vk_draw_census, vk_compact_ubo;
+void VKBE_DrawCensus_f(void);
+void VKBE_WorldIndexStats_f(void);
+void VKBE_PropCacheStats_f(void);
+void VKBE_ClearPropColours(void);
 void VKBE_SelectMode(backendmode_t mode);
 void VKBE_DrawMesh_List(shader_t *shader, int nummeshes, mesh_t **mesh, vbo_t *vbo, texnums_t *texnums, unsigned int beflags);
 void VKBE_DrawMesh_Single(shader_t *shader, mesh_t *meshchain, vbo_t *vbo, unsigned int beflags);
@@ -550,7 +573,7 @@ struct stagingbuf
 	size_t size;
 	VkBufferUsageFlags usage;
 };
-vk_image_t VK_CreateTexture2DArray(uint32_t width, uint32_t height, uint32_t layers, uint32_t mips, uploadfmt_t encoding, unsigned int type, qboolean rendertarget, const char *debugname);
+vk_image_t VK_CreateTexture2DArray(uint32_t width, uint32_t height, uint32_t layers, uint32_t mips, uploadfmt_t encoding, unsigned int type, const char *debugname);
 void set_image_layout(VkCommandBuffer cmd, VkImage image, VkImageAspectFlags aspectMask, VkImageLayout old_image_layout, VkAccessFlags srcaccess, VkPipelineStageFlagBits srcstagemask, VkImageLayout new_image_layout, VkAccessFlags dstaccess, VkPipelineStageFlagBits dststagemask);
 void VK_CreateSampler(unsigned int flags, vk_image_t *img);
 void VK_CreateSamplerInfo(VkSamplerCreateInfo *info, vk_image_t *img);

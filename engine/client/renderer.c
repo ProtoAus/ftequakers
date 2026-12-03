@@ -379,7 +379,7 @@ cvar_t r_linearblend						= CVARD("r_linearblend", "1", "FTESurf Patch 1814: Sou
 cvar_t r_hdr_framebuffer					= CVARFCD("r_hdr_framebuffer", "0", CVAR_ARCHIVE, R_HDR_FramebufferFormat_Changed, "If enabled, the map will be rendered into a high-precision image framebuffer. This avoids issues with shaders that contribute more than 1 in any single pass (like overbrights). Can also be set to the name of an image format, to force rendering to that format first - interesting formats are L8, RGB565, B10G11R11F, and others.");
 cvar_t r_hdr_irisadaptation					= CVARF	("r_hdr_irisadaptation", "0", CVAR_ARCHIVE);
 cvar_t r_exposure							= CVARD	("r_exposure", "1", "FTESurf Patch 1732 (test): a fixed exposure, Source's linear tonemap scale -- lightmaps, model light, dynamic lights, scripted particles and sprites are multiplied by its 1/2.2 power (as Source's scale reaches them); the sky and classic particles are not. 1 = off. The game sets it from the map's env_tonemap_controller when vbsp_exposure is 1.");
-//FTESurf Patch 1764: Source's auto-exposure, measured from the drawn frame (gl_rmain.c GLR_AutoExposureFrame)
+//FTESurf Patch 1764: Source's auto-exposure, measured from the drawn frame.
 cvar_t r_autoexposure						= CVARD	("r_autoexposure", "0", "FTESurf Patch 1764: Source's HDR auto-exposure. The brightest pixels of the 3D view (r_autoexposure_bright of them) are brought to r_autoexposure_target of full scale, within r_autoexposure_min..max, easing at r_autoexposure_rate; the result multiplies r_exposure. Applies only on a Source map drawn with its HDR lighting (the game sets it from vbsp_autoexposure); it scales lightmaps, model light, the sky and UnlitGeneric surfaces, as Source does. 0 = off.");
 cvar_t r_autoexposure_min					= CVARD	("r_autoexposure_min", "0.5", "FTESurf Patch 1764: the lowest auto-exposure (Source's mat_autoexposure_min; env_tonemap_controller SetAutoExposureMin).");
 cvar_t r_autoexposure_max					= CVARD	("r_autoexposure_max", "2", "FTESurf Patch 1764: the highest auto-exposure (mat_autoexposure_max; SetAutoExposureMax).");
@@ -392,6 +392,59 @@ cvar_t r_autoexposure_current				= CVARFD	("r_autoexposure_current", "1", CVAR_N
 cvar_t r_dither							= CVARFD	("r_dither", "1", CVAR_ARCHIVE, "FTESurf Patch 1785: render the 3D view into a 16-bit float image and write it to the screen through the scene-gamma pass with a fine, still noise of half a step (interleaved gradient noise), so dark gradients and soft glows never band. Blacks stay black (no noise under 2/255). 0: an 8-bit scene unless gamma/contrast or something else needs the float one.");
 cvar_t r_autoexposure_sky					= CVARFD	("r_autoexposure_sky", "1", CVAR_NOSET|CVAR_NOSAVE, "FTESurf Patch 1764 (internal): what the skybox is multiplied by -- the exposure's 1/2.2 power.");
 float r_autoexposure_value = 1;			//FTESurf Patch 1764: the eased exposure in use (linear)
+cvar_t r_autoexposure_prebloom = CVARD("r_autoexposure_prebloom", "1", "Measure the view before bloom is added (as Source does). 0 = measure the finished view, including bloom.");
+static cvar_t r_fog_exposure = CVARD("r_fog_exposure", "1", "Scale fog colour with Source HDR exposure. 0 = leave the map's fog colour unscaled.");
+
+void R_ExposedFogColour(vec3_t out)
+{
+	float k = (r_fog_exposure.ival && r_autoexposure_sky.value > 0) ? r_autoexposure_sky.value : 1;
+	VectorScale(r_refdef.globalfog.colour, k, out);
+}
+
+static int R_SourceExposureCmp(const void *a, const void *b)
+{
+	float x = *(const float *)a, y = *(const float *)b;
+	return (x > y) - (x < y);
+}
+
+float R_SourceExposureMeasure(const qbyte *rows, int width, qboolean bgra, float readexposure)
+{
+	static float lin[256];
+	float samples[SOURCE_AE_ROWS * SOURCE_AE_COLS];
+	const int n = countof(samples), red = bgra ? 2 : 0, blue = bgra ? 0 : 2;
+	const float sat = r_autoexposure_hdrsat.value;
+	double sum = 0;
+	float bright, target, lo;
+	int r, c;
+
+	if (!lin[255])
+		for (r = 0; r < 256; r++)
+			lin[r] = pow(r / 255.0, 2.2);
+	for (r = 0; r < SOURCE_AE_ROWS; ++r)
+		for (c = 0; c < SOURCE_AE_COLS; ++c)
+		{
+			const qbyte *p = rows + (r * width + (c*2+1) * width / (SOURCE_AE_COLS*2)) * 4;
+			float cr = lin[p[red]] / readexposure, cg = lin[p[1]] / readexposure, cb = lin[p[blue]] / readexposure;
+			float l;
+			// A clamped channel counts at least hdrsat on its own: a saturated red sign isn't white.
+			if (p[red] >= 250 && cr < sat) cr = sat;
+			if (p[1] >= 250 && cg < sat) cg = sat;
+			if (p[blue] >= 250 && cb < sat) cb = sat;
+			l = 0.2126f*cr + 0.7152f*cg + 0.0722f*cb;
+			samples[r * SOURCE_AE_COLS + c] = l;
+			sum += l;
+		}
+	qsort(samples, n, sizeof(*samples), R_SourceExposureCmp);
+	bright = samples[(int)bound(0, (1 - r_autoexposure_bright.value) * (n-1), n-1)];
+	target = r_autoexposure_target.value / max(bright, 1e-4f);
+	if ((sum / n) * target < r_autoexposure_minavg.value)
+		target = r_autoexposure_minavg.value / max(sum / n, 1e-5);
+	lo = max(r_autoexposure_min.value, 0.01f);
+	target = bound(lo, target, max(r_autoexposure_max.value, lo));
+	Cvar_ForceSet(&r_autoexposure_current, va("%.3f %.3f (bright %.3f, average %.3f)", r_autoexposure_value, target, bright, sum / n));
+	return target;
+}
+
 cvar_t r_hdr_irisadaptation_multiplier		= CVAR	("r_hdr_irisadaptation_multiplier", "2");
 cvar_t r_hdr_irisadaptation_minvalue		= CVAR	("r_hdr_irisadaptation_minvalue", "0.5");
 cvar_t r_hdr_irisadaptation_maxvalue		= CVAR	("r_hdr_irisadaptation_maxvalue", "4");
@@ -1062,7 +1115,7 @@ cvar_t r_fog_permutation					= CVARFD ("r_fog_permutation", "1", CVAR_SHADERSYST
 cvar_t r_fog_progless						= CVARFD ("r_fog_progless", "1", CVAR_ARCHIVE, "Fog surfaces whose material has no GLSL program (Source UnlitGeneric, q3 shaders, anything drawn through the fixed-function path) using fixed-function fog. 0 restores the pre-Patch-266 behaviour, in which those surfaces took no distance fog.");
 //FTESurf Patch 1213: Source fogs by distance from the eye (common_fxc.h CalcRangeFogFactorNonFixedFunction:
 //distance(eyePos, worldPos)), FTE by view depth; they part toward the screen edges.
-cvar_t r_fog_radial						= CVARFD ("r_fog_radial", "1", CVAR_ARCHIVE, "Fog distance. 0: view depth (FTE). 1: distance from the eye, as Source, on Source maps only. 2: distance from the eye everywhere. GLSL passes only; a pass with no program keeps view depth.");
+cvar_t r_fog_radial						= CVARFD ("r_fog_radial", "1", CVAR_ARCHIVE, "Fog distance. 0: view depth (FTE). 1: distance from the eye, as Source, on Source maps only. 2: distance from the eye everywhere. Applies to GL shaders and supported Vulkan material programs.");
 
 extern cvar_t gl_dither;
 cvar_t	gl_screenangle = CVAR("gl_screenangle", "0");
@@ -1162,12 +1215,10 @@ void GLRenderer_Init(void)
 	Cvar_Register (&gl_dither, GRAPHICALNICETIES);
 	Cvar_Register (&r_fog_cullentities, GRAPHICALNICETIES);
 	Cvar_Register (&r_fog_linear, GLRENDEREROPTIONS);
-	{ extern cvar_t r_fog_exposure; Cvar_Register (&r_fog_exposure, GLRENDEREROPTIONS); }	//FTESurf Patch 1912
 	Cvar_Register (&r_sourcewater, GLRENDEREROPTIONS);
 	Cvar_Register (&r_fog_exp2, GLRENDEREROPTIONS);
 	Cvar_Register (&r_fog_permutation, GLRENDEREROPTIONS);
 	Cvar_Register (&r_fog_progless, GLRENDEREROPTIONS);	//FTESurf Patch 266
-	Cvar_Register (&r_fog_radial, GLRENDEREROPTIONS);	//FTESurf Patch 1213
 
 	Cvar_Register (&r_tessellation, GRAPHICALNICETIES);
 	Cvar_Register (&gl_ati_truform_type, GRAPHICALNICETIES);
@@ -1640,9 +1691,9 @@ void Renderer_Init(void)
 	Cvar_Register(&r_autoexposure_bright, GRAPHICALNICETIES);
 	Cvar_Register(&r_autoexposure_minavg, GRAPHICALNICETIES);
 	Cvar_Register(&r_autoexposure_hdrsat, GRAPHICALNICETIES);	//FTESurf Patch 1775
-#ifdef GLQUAKE
-	{ extern cvar_t r_autoexposure_prebloom; Cvar_Register(&r_autoexposure_prebloom, GRAPHICALNICETIES); }	//FTESurf Patch 1915
-#endif
+	Cvar_Register(&r_autoexposure_prebloom, GRAPHICALNICETIES);
+	Cvar_Register(&r_fog_exposure, GRAPHICALNICETIES);
+	Cvar_Register(&r_fog_radial, GRAPHICALNICETIES);
 	Cvar_Register(&r_autoexposure_current, GRAPHICALNICETIES);
 	Cvar_Register(&r_autoexposure_sky, GRAPHICALNICETIES);
 	Cvar_Register(&r_dither, GRAPHICALNICETIES);	//FTESurf Patch 1785
@@ -3306,6 +3357,10 @@ void R_RestartRenderer_f (void)
 {
 	double time;
 	rendererstate_t newr;
+	char *requested;
+#if defined(__linux__) && defined(VKQUAKE) && defined(WAYLANDQUAKE)
+	const char *wantvulkan;
+#endif
 
 	if (r_blockvidrestart)
 	{
@@ -3315,9 +3370,16 @@ void R_RestartRenderer_f (void)
 	}
 
 	Cvar_ApplyLatches(CVAR_VIDEOLATCH|CVAR_RENDERERLATCH, false);
-	if (!R_BuildRenderstate(&newr, vid_renderer.string))
+	requested = vid_renderer.string;
+#if defined(__linux__) && defined(VKQUAKE) && defined(WAYLANDQUAKE)
+	// A local launcher opt-in survives vid_restart without archiving a Vulkan setting.
+	wantvulkan = getenv("WOS_VULKAN");
+	if (wantvulkan && !strcmp(wantvulkan, "1") && !COM_CheckParm("-dedicated"))
+		requested = "wlvk";
+#endif
+	if (!R_BuildRenderstate(&newr, requested))
 	{
-		Con_Printf("vid_renderer \"%s\" unsupported. Using default.\n", vid_renderer.string);
+		Con_Printf("vid_renderer \"%s\" unsupported. Using default.\n", requested);
 
 		//gotta do this after main hunk is saved off.
 		Cmd_ExecuteString("setrenderer \"\"\n", RESTRICT_LOCAL);

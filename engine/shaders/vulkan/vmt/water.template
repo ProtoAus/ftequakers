@@ -1,0 +1,157 @@
+!!permu FOG
+!!permu REFLECTCUBEMASK
+!!cvarb r_fog_exp2=1
+!!cvarb r_fog_linear=0
+!!cvarf hl2_waterdebug=0
+!!cvarf hl2_waterrefractfalloff=512
+!!cvarf r_glsl_turbscale_reflect=1
+!!cvarf r_glsl_turbscale_refract=1
+!!argb screen=false
+!!argb lqwater=false
+!!argb underwater=false
+!!argb no_waterfog=false
+!!argb basetex=false
+!!argb blurrefract=false
+!!argb multitexture=false
+!!argf strength_refr=0.25
+!!argf strength_refl=0.25
+!!argf txscale1=1.0
+!!argf animbump=20.0
+!!argf fogrange=1024.0
+!!arg2f bumpscroll=0 0
+!!arg2f scroll1=0 0
+!!arg2f scroll2=0 0
+!!arg3f tint_refr=1.0 1.0 1.0
+!!arg3f tint_refl=1.0 1.0 1.0
+!!arg3f fogtint=0.2 0.3 0.2
+/* WATER_VARIANT */
+// This uses the old entity block's final two padding floats. Existing blobs
+// (including snow) still have the same layout.
+#define epad7 w_depthprojection
+#include "sys/defs.h"
+#undef epad7
+#include "sys/fog.h"
+layout(location=0) varying vec2 tc;
+layout(location=1) varying vec3 eye;
+layout(location=2) varying vec4 clip;
+layout(location=3) varying mat3 tangentToWorld;
+#ifdef VERTEX_SHADER
+void main()
+{
+	tc = v_texcoord * arg_txscale1;
+	eye = (m_model * vec4(e_eyepos - v_position, 0.0)).xyz;
+	tangentToWorld = mat3(normalize((m_model * vec4(v_svector, 0.0)).xyz),
+	                     normalize((m_model * vec4(-v_tvector, 0.0)).xyz),
+	                     normalize((m_model * vec4(v_normal, 0.0)).xyz));
+	clip = ftetransform();
+	gl_Position = clip;
+}
+#endif
+#ifdef FRAGMENT_SHADER
+float eyeDepth(float z)
+{
+	return -w_depthprojection.y / max(w_depthprojection.x - z, 1e-6);
+}
+
+void main()
+{
+#ifdef WATER_ANIM
+	float frame = mod(floor(e_time * arg_animbump), float(max(textureSize(s_bumpanim, 0).z, 1)));
+#define BUMP(uv) texture(s_bumpanim, vec3(uv, frame))
+#else
+#define BUMP(uv) texture2D(s_normalmap, uv)
+#endif
+	vec4 sampleNormal = BUMP(tc + e_time * arg_bumpscroll);
+	if (arg_multitexture)
+	{
+		vec2 rotated = vec2(tc.x + tc.y, tc.y - tc.x) * 0.1;
+		sampleNormal = (sampleNormal + BUMP(rotated + e_time * arg_scroll1) +
+		                BUMP(tc.yx * 0.45 + e_time * arg_scroll2)) / 3.0;
+	}
+	vec3 n = normalize(sampleNormal.rgb * 2.0 - 1.0);
+	vec3 worldNormal = normalize(tangentToWorld * n);
+	vec3 view = normalize(eye);
+	bool topside = tangentToWorld[2].z > -0.5 && !arg_underwater;
+	vec2 uv = clip.xy / clip.w * 0.5 + 0.5;
+	float fres = pow(1.0 - clamp(dot(worldNormal, view), 0.0, 1.0), 5.0);
+	float distortion = sampleNormal.a;
+	float fogw = 1.0;
+	float sceneZ = 1.0;
+	float fogRange = max(arg_fogrange, 1.0);
+	// Keep the screen-copy path independent: there is no Vulkan scene-depth
+	// copy there. The depth attachment below is from a non-oblique water pass.
+	float invs = gl_FragCoord.w;
+	vec2 duv = vec2(dFdx(uv.x), dFdy(uv.y));
+	vec2 invgrad = vec2(dFdx(invs), dFdy(invs)) * duv / max(duv*duv, vec2(1e-12));
+	vec2 rc = clamp(uv, vec2(0.0), vec2(1.0));
+	if (!arg_screen)
+	{
+		sceneZ = texture2D(s_depth, rc).r;
+		if (topside && !arg_basetex && !arg_blurrefract)
+			distortion *= clamp((eyeDepth(sceneZ) - clip.w) / fogRange, 0.0, 1.0);
+	}
+	float falloff = cvar_hl2_waterrefractfalloff > 0.0 ? min(1.0, cvar_hl2_waterrefractfalloff / max(clip.w, 1.0)) : 1.0;
+	vec2 warped = uv + n.xy * (arg_strength_refr * cvar_r_glsl_turbscale_refract * distortion * falloff);
+	if (arg_screen)
+		rc = clamp(warped, vec2(0.0), vec2(1.0));
+	else
+	{
+		// Inverse forward depth is affine on the plane; compare the displaced
+		// texel to the plane on the same ray, not the undisplaced fragment.
+		float invr = invs + dot(warped - uv, invgrad);
+		if (all(greaterThanEqual(warped, vec2(0.0))) && all(lessThanEqual(warped, vec2(1.0))) && invr > 0.0)
+		{
+			float warpedZ = texture2D(s_depth, warped).r;
+			if (eyeDepth(warpedZ) * invr > 1.0)
+			{
+				rc = warped;
+				sceneZ = warpedZ;
+				invs = invr;
+			}
+		}
+		if (topside)
+			fogw = clamp((eyeDepth(sceneZ) - 1.0 / max(invs, 1e-8)) / fogRange, 0.0, 1.0);
+	}
+	vec3 rawRefr = texture2D(s_refr, rc).rgb;
+	vec3 fogged = rawRefr;
+	if (!arg_screen && topside && !arg_no_waterfog)
+		fogged = mix(fogged, arg_fogtint, fogw);
+	if (arg_blurrefract)
+		fogged *= arg_tint_refr;
+	if (!arg_screen && topside && !arg_no_waterfog)
+		fogged = mix(fogged, arg_fogtint, clamp(fogw - 0.05, 0.0, 1.0));
+	if (arg_screen && !arg_no_waterfog)
+		fogged = mix(fogged, arg_fogtint, 0.18);
+	if (!arg_basetex)
+		fres *= clamp((fogw - 0.05) * 20.0, 0.0, 1.0);
+
+	vec3 refl;
+	if (arg_lqwater || arg_screen)
+	{
+		if (REFLECTCUBEMASK)
+			refl = textureCube(s_reflectcube, reflect(-view, worldNormal)).rgb * arg_tint_refl;
+		else
+			refl = arg_fogtint;
+		fres *= 0.65;
+	}
+	else
+	{
+		vec2 lr = clamp(uv - n.xy * (arg_strength_refl * cvar_r_glsl_turbscale_reflect * distortion), vec2(0.0), vec2(1.0));
+		refl = texture2D(s_refl, lr).rgb * arg_tint_refl;
+	}
+
+	vec3 outcol = fog3(mix(fogged, refl, fres));
+	int debugMode = int(cvar_hl2_waterdebug + 0.5);
+	if (debugMode == 1) outcol = rawRefr;
+	else if (debugMode == 2) outcol = fogged;
+	else if (debugMode == 3) outcol = refl;
+	else if (debugMode == 4) outcol = vec3(fres);
+	else if (debugMode == 5) outcol = vec3(fogw);
+	else if (debugMode == 6) outcol = n * 0.5 + 0.5;
+	else if (debugMode == 7) outcol = worldNormal * 0.5 + 0.5;
+	else if (debugMode == 10 && !arg_screen) outcol = vec3(sceneZ);
+	else if (debugMode == 11) outcol = tangentToWorld[2] * 0.5 + 0.5;
+	else if (debugMode == 12) outcol = view * 0.5 + 0.5;
+	gl_FragColor = vec4(outcol, 1.0);
+}
+#endif

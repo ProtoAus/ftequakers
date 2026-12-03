@@ -13,6 +13,7 @@
 #define PERMUTATION_BEM_MULTISAMPLE (1u<<13)
 #define PERMUTATION_BEM_DEPTHONLY (1u<<14)
 #define PERMUTATION_BEM_WIREFRAME (1u<<15)
+#define PERMUTATION_VERTEX_COLOUR_UNORM8 (1u<<16)
 
 #undef BE_Init
 #undef BE_SelectMode
@@ -46,13 +47,369 @@ extern cvar_t vk_stagingbuffers;
 extern cvar_t r_reflectcube;	//FTESurf Patch: see gl_backend.c for why it is not in render.h
 
 static unsigned int vk_usedynamicstaging;
+cvar_t vk_prop_cache = CVARD("vk_prop_cache", "1", "Cache immutable Source baked prop colours in coherent GPU-local vertex buffers when supported. Set 0 to stream them each draw.");
+cvar_t vk_partial_push = CVARD("vk_partial_push", "0", "Vulkan push descriptor trial: 1 sends only changed bindings; -1 measures full updates; 0 uses the original path.");
+cvar_t vk_world_index_cache = CVARD("vk_world_index_cache", "0", "Cache exact nonconsecutive Source world index lists in coherent GPU-local buffers (experimental).");
+cvar_t vk_draw_census = CVARD("vk_draw_census", "0", "Count Vulkan draws and indices by view and geometry kind. Read and reset with vk_draw_census_dump and r_viewstats.");
+cvar_t vk_compact_ubo = CVARD("vk_compact_ubo", "1", "Pack streaming uniform blocks at the device's alignment instead of padding every block to 256 bytes. Takes effect on the next frame.");
+static size_t vk_uniform_align;
+static struct { double draws, indices; } vk_draw_counts[3][3];
+static unsigned int vk_census_views;
+
+// Diagnostic only: test order-preserving runs, not a claim that all draws can instance.
+// This intentionally ignores per-instance transforms, lighting and baked colour addresses.
+typedef struct
+{
+	const void *list, *model, *skin, *envmap, *fog;
+	VkPipeline pipeline;
+	VkBuffer coord, indices, texcoord, normals;
+	VkDeviceSize coordoffset, indexoffset, texcoordoffset, normaloffset;
+	unsigned int firstvertex, firstindex, indexcount, colourformat, flags;
+} vk_prop_run_key_t;
+static struct
+{
+	vk_prop_run_key_t last;
+	unsigned int serial;
+	double rigid, depthwrite, blended, streamed, eligible, repeat, baked;
+} vk_prop_runs[3];
+static unsigned int vk_prop_run_serial;
+static const batch_t *vk_census_list;
+
+void VKBE_DrawCensus_f(void)
+{
+	static const char *const names[] = {"main", "3D sky", "other nested"};
+	const double n = vk_census_views ? vk_census_views : 1;
+	unsigned int v;
+	Con_Printf("vk_draw_census: %u main views; means per main view (draws / indices); streaming UBO alignment %u bytes\n", vk_census_views, (unsigned int)vk_uniform_align);
+	for (v = 0; v < countof(vk_draw_counts); ++v)
+	{
+		Con_Printf("  %s: world %.1f/%.0f alias %.1f/%.0f other %.1f/%.0f\n", names[v],
+			vk_draw_counts[v][0].draws/n, vk_draw_counts[v][0].indices/n,
+			vk_draw_counts[v][1].draws/n, vk_draw_counts[v][1].indices/n,
+			vk_draw_counts[v][2].draws/n, vk_draw_counts[v][2].indices/n);
+		Con_Printf("    Source models: rigid %.1f, blended %.1f, depth-writing %.1f, streamed %.1f; instancing candidates %.1f (baked %.1f), adjacent savings %.1f\n",
+			vk_prop_runs[v].rigid/n, vk_prop_runs[v].blended/n, vk_prop_runs[v].depthwrite/n, vk_prop_runs[v].streamed/n,
+			vk_prop_runs[v].eligible/n, vk_prop_runs[v].baked/n, vk_prop_runs[v].repeat/n);
+	}
+	memset(vk_draw_counts, 0, sizeof(vk_draw_counts));
+	memset(vk_prop_runs, 0, sizeof(vk_prop_runs));
+	vk_census_views = 0;
+}
+
+static void VKBE_ClearWorldIndices(void);
+
+// Small, append-only slabs: never overwrite bytes the GPU might still read.
+// Cache by whole prop instance, so surfaces/LODs share their exact RGBA8 data.
+#define VK_PROP_SLOTS 8192u
+#define VK_PROP_SLAB (1u << 20)
+#define VK_PROP_BUDGET (24u * VK_PROP_SLAB)
+struct vk_prop_slab
+{
+	struct vk_prop_slab *next;
+	VkDeviceMemory memory;
+	VkBuffer buffer;
+	qbyte *mapped;
+	size_t used, size;
+};
+struct vk_prop_colour
+{
+	const qbyte *src;
+	size_t bytes;
+	VkBuffer buffer;
+	VkDeviceSize offset;
+};
+static struct vk_prop_slab *vk_propslabs;
+static struct vk_prop_colour *vk_propcolours;
+static unsigned int vk_propentries;
+static size_t vk_propmemory;
+static uint64_t vk_prophits, vk_propmisses, vk_propstreambytes, vk_propcopiedbytes;
+static qboolean vk_propnoslabs;
+
+static void VKBE_DestroyPropSlab(void *ptr)
+{
+	struct vk_prop_slab *s = ptr;
+	if (s->mapped)
+		vkUnmapMemory(vk.device, s->memory);
+	if (s->buffer)
+		vkDestroyBuffer(vk.device, s->buffer, vkallocationcb);
+	if (s->memory)
+		vkFreeMemory(vk.device, s->memory, vkallocationcb);
+}
+
+void VKBE_ClearPropColours(void)
+{
+	while (vk_propslabs)
+	{
+		struct vk_prop_slab *s = vk_propslabs;
+		vk_propslabs = s->next;
+		VK_AtFrameEnd(VKBE_DestroyPropSlab, s, sizeof(*s));
+		Z_Free(s);
+	}
+	Z_Free(vk_propcolours);
+	vk_propcolours = NULL;
+	vk_propentries = 0;
+	vk_propmemory = 0;
+	vk_prophits = vk_propmisses = vk_propstreambytes = vk_propcopiedbytes = 0;
+	vk_propnoslabs = false;
+	VKBE_ClearWorldIndices();
+}
+
+void VKBE_PropCacheStats_f(void)
+{
+	Con_Printf("vk_prop_cache: %u props, %zu allocated bytes, %llu hits, %llu misses, %llu uploaded bytes, %llu streamed prop bytes\n",
+		vk_propentries, vk_propmemory, (unsigned long long)vk_prophits, (unsigned long long)vk_propmisses,
+		(unsigned long long)vk_propcopiedbytes, (unsigned long long)vk_propstreambytes);
+}
+
+static struct vk_prop_slab *VKBE_AllocResidentSlab(size_t bytes, VkBufferUsageFlags usage,
+	struct vk_prop_slab **list, size_t *allocatedbytes, size_t budget, qboolean *unavailable)
+{
+	VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+	VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+	VkMemoryRequirements req;
+	struct vk_prop_slab s = {0}, *allocated;
+	void *mapped;
+	bi.size = max(VK_PROP_SLAB, bytes);
+	bi.usage = usage;
+	bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	if (*unavailable || bi.size > budget - *allocatedbytes ||
+		vkCreateBuffer(vk.device, &bi, vkallocationcb, &s.buffer) != VK_SUCCESS)
+		return NULL;
+	vkGetBufferMemoryRequirements(vk.device, s.buffer, &req);
+	ai.memoryTypeIndex = vk_find_memory_try(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+	ai.allocationSize = req.size;
+	if (ai.memoryTypeIndex == ~0u || req.size > budget - *allocatedbytes ||
+		vkAllocateMemory(vk.device, &ai, vkallocationcb, &s.memory) != VK_SUCCESS ||
+		vkBindBufferMemory(vk.device, s.buffer, s.memory, 0) != VK_SUCCESS ||
+		vkMapMemory(vk.device, s.memory, 0, VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS)
+	{
+		VKBE_DestroyPropSlab(&s);
+		*unavailable = true;
+		return NULL;
+	}
+	s.mapped = mapped;
+	s.size = bi.size;
+	allocated = Z_Malloc(sizeof(*allocated));
+	*allocated = s;
+	allocated->next = *list;
+	*list = allocated;
+	*allocatedbytes += req.size;
+	return allocated;
+}
+
+static qboolean VKBE_BindPropColours(const entity_t *e, const mesh_t *m, VkBuffer *buffer, VkDeviceSize *offset)
+{
+	const qbyte *src;
+	uintptr_t base, slice;
+	size_t bytes, drawbytes, first;
+	unsigned int i;
+	struct vk_prop_colour *entry;
+	struct vk_prop_slab *slab;
+	if (!e || !e->vertlightbytes || e->vertlightverts <= 0 || !m->numvertexes ||
+		(size_t)e->vertlightverts > VK_PROP_BUDGET / sizeof(*m->colors4b_array) ||
+		m->numvertexes > e->vertlightverts)
+		return false;
+	// The alias draw installed the baked-light slice only after it checked
+	// this entity's lighting and LOD. Never cache unrelated mesh colours.
+	src = e->vertlightbytes;
+	base = (uintptr_t)src;
+	slice = (uintptr_t)m->colors4b_array;
+	bytes = (size_t)e->vertlightverts * sizeof(*m->colors4b_array);
+	drawbytes = (size_t)m->numvertexes * sizeof(*m->colors4b_array);
+	if (slice < base || slice - base > bytes - drawbytes || (slice - base) % sizeof(*m->colors4b_array))
+		return false;
+	first = slice - base;
+	if (!vk_prop_cache.ival)
+		goto stream;
+	if (!vk_propcolours)
+		vk_propcolours = Z_Malloc(VK_PROP_SLOTS * sizeof(*vk_propcolours));
+	i = (unsigned int)((((uint64_t)base >> 4) * UINT64_C(0x9e3779b97f4a7c15)) >> 40);
+	for (;; ++i)
+	{
+		entry = &vk_propcolours[i & (VK_PROP_SLOTS - 1)];
+		if (entry->src == src && entry->bytes == bytes)
+		{
+			++vk_prophits;
+			break;
+		}
+		if (entry->src)
+			continue;
+		++vk_propmisses;
+		if (vk_propentries >= VK_PROP_SLOTS / 2)
+			goto stream;
+		slab = vk_propslabs;
+		if (!slab || bytes > slab->size - slab->used)
+			slab = VKBE_AllocResidentSlab(bytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &vk_propslabs,
+				&vk_propmemory, VK_PROP_BUDGET, &vk_propnoslabs);
+		if (!slab)
+			goto stream;
+		// Coherent host writes precede the draw's queue submission; prior
+		// draws only access the separate, already occupied ranges.
+		memcpy(slab->mapped + slab->used, src, bytes);
+		entry->src = src;
+		entry->bytes = bytes;
+		entry->buffer = slab->buffer;
+		entry->offset = slab->used;
+		slab->used += bytes;
+		++vk_propentries;
+		vk_propcopiedbytes += bytes;
+		break;
+	}
+	*buffer = entry->buffer;
+	*offset = entry->offset + first;
+	return true;
+stream:
+	vk_propstreambytes += drawbytes;
+	return false;
+}
+
+// Source BSP system meshes and their VBO-relative indices are immutable until
+// Surf_DeInit. Both the main view and captures must match the complete key:
+// a hash collision, PVS change, or translucent reordering must never reuse it.
+#define VK_WORLD_INDEX_SLOTS 4096u
+#define VK_WORLD_INDEX_BUDGET (8u * VK_PROP_SLAB)
+struct vk_world_index
+{
+	const batch_t *batch;
+	const vbo_t *vbo;
+	mesh_t **mesh;
+	unsigned int n, count;
+	VkBuffer buffer;
+	VkDeviceSize offset;
+};
+static struct vk_world_index *vk_worldindices;
+static struct vk_prop_slab *vk_worldslabs;
+static qboolean vk_worldnoslabs;
+static unsigned int vk_worldentries;
+static size_t vk_worldmemory;
+static uint64_t vk_worldhits, vk_worldmisses, vk_worldwritten, vk_worldstreamed;
+
+static void VKBE_ClearWorldIndices(void)
+{
+	unsigned int i;
+	while (vk_worldslabs)
+	{
+		struct vk_prop_slab *s = vk_worldslabs;
+		vk_worldslabs = s->next;
+		VK_AtFrameEnd(VKBE_DestroyPropSlab, s, sizeof(*s));
+		Z_Free(s);
+	}
+	if (vk_worldindices)
+	{
+		for (i = 0; i < VK_WORLD_INDEX_SLOTS; ++i)
+			Z_Free(vk_worldindices[i].mesh);
+		Z_Free(vk_worldindices);
+		vk_worldindices = NULL;
+	}
+	vk_worldnoslabs = false;
+	vk_worldentries = vk_worldmemory = 0;
+	vk_worldhits = vk_worldmisses = vk_worldwritten = vk_worldstreamed = 0;
+}
+
+void VKBE_WorldIndexStats_f(void)
+{
+	Con_Printf("vk_world_index_cache: %u lists, %zu allocated bytes, %llu hits, %llu misses, %llu uploaded bytes, %llu streamed world bytes\n",
+		vk_worldentries, vk_worldmemory, (unsigned long long)vk_worldhits, (unsigned long long)vk_worldmisses,
+		(unsigned long long)vk_worldwritten, (unsigned long long)vk_worldstreamed);
+}
+
+static void BE_PackWorldIndices(index_t *dst, mesh_t **meshes, unsigned int n)
+{
+	unsigned int i, j;
+	for (i = 0; i < n; ++i)
+	{
+		const mesh_t *m = meshes[i];
+		for (j = 0; j < m->numindexes; ++j)
+			dst[j] = m->indexes[j] + m->vbofirstvert;
+		dst += m->numindexes;
+	}
+}
+
+static qboolean BE_ReuseWorldIndices(const batch_t *batch, const vbo_t *vbo, mesh_t **meshes,
+	unsigned int n, unsigned int count, VkBuffer *buffer, VkDeviceSize *offset)
+{
+	const size_t bytes = (size_t)count * sizeof(index_t), keybytes = (size_t)n * sizeof(*meshes);
+	uintptr_t key = (uintptr_t)batch >> 4;
+	unsigned int i;
+	struct vk_world_index *e;
+	struct vk_prop_slab *slab;
+	if (!vk_world_index_cache.ival || vk_worldnoslabs || !count || bytes > VK_WORLD_INDEX_BUDGET || n > 4096)
+		goto stream;
+	if (!vk_worldindices)
+		vk_worldindices = Z_Malloc(VK_WORLD_INDEX_SLOTS * sizeof(*vk_worldindices));
+	for (i = 0; i < n; ++i)
+		key = (key ^ ((uintptr_t)meshes[i] >> 4)) * 16777619u;
+	for (i = (unsigned int)(key ^ (key >> 16));; ++i)
+	{
+		e = &vk_worldindices[i & (VK_WORLD_INDEX_SLOTS-1)];
+		if (!e->batch)
+			break;
+		if (e->batch == batch && e->vbo == vbo && e->n == n && e->count == count && !memcmp(e->mesh, meshes, keybytes))
+		{
+			++vk_worldhits;
+			*buffer = e->buffer;
+			*offset = e->offset;
+			return true;
+		}
+	}
+	++vk_worldmisses;
+	if (vk_worldentries >= VK_WORLD_INDEX_SLOTS / 2)
+		goto stream;
+	slab = vk_worldslabs;
+	if (!slab || bytes > slab->size - slab->used)
+		slab = VKBE_AllocResidentSlab(bytes, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, &vk_worldslabs,
+			&vk_worldmemory, VK_WORLD_INDEX_BUDGET, &vk_worldnoslabs);
+	if (!slab)
+		goto stream;
+	BE_PackWorldIndices((index_t *)(slab->mapped + slab->used), meshes, n);
+	e->batch = batch;
+	e->vbo = vbo;
+	e->mesh = Z_Malloc(keybytes);
+	memcpy(e->mesh, meshes, keybytes);
+	e->n = n;
+	e->count = count;
+	*buffer = e->buffer = slab->buffer;
+	*offset = e->offset = slab->used;
+	slab->used += bytes;
+	++vk_worldentries;
+	vk_worldwritten += bytes;
+	return true;
+stream:
+	vk_worldstreamed += bytes;
+	return false;
+}
 
 #ifdef RTLIGHTS
 static void VK_TerminateShadowMap(void);
 #endif
 void VKBE_BeginShadowmapFace(void);
 
-static void R_DrawPortal(batch_t *batch, batch_t **blist, batch_t *depthmasklist[2], int portaltype);
+static void R_DrawPortal(batch_t *batch, batch_t **blist, batch_t *depthmasklist[2], int portaltype, qboolean reflectnoents, qbyte *waterpvs, qboolean sourcewater, qboolean sharedwater);
+
+// Only the latest contents of each shared water target can be reused.
+#ifdef GLQUAKE
+void R_SourceWaterViewBegin(batch_t **worldbatches);
+void R_SourceWaterViewEnd(void);
+qboolean R_SourceRefractIntoAir(const refdef_t *outer, const batch_t *batch, int portaltype, const plane_t *clip);
+qboolean R_SourceWaterViewBatch(batch_t *batch, batch_t **capture, shader_t **shader, unsigned int *need);
+static qboolean sourcewaterview;
+static unsigned int sourcewaterheld;
+#endif
+#define VK_WATER_PVS_BYTES 8192
+struct vk_water_key
+{
+	plane_t plane;
+	int width, height, type, mode, area, cluster, cluster2;
+	unsigned int contents;
+	qboolean noents;
+};
+static struct
+{
+	struct vk_water_key reflect, refract;
+	qboolean reflectvalid, refractvalid;
+	qbyte pvs[VK_WATER_PVS_BYTES], scratch[VK_WATER_PVS_BYTES];
+} waterreuse;
 
 #define MAX_TMUS 32
 
@@ -198,7 +555,7 @@ typedef struct
 	float m_modelinv[16];
 	vec3_t e_eyepos;
 	float e_time;
-	vec3_t e_light_ambient; float pad1;
+	vec3_t e_light_ambient; float e_unlit_exposure; // shares the previously unused std140 padding slot
 	vec3_t e_light_dir;		float pad2;
 	vec3_t e_light_mul;		float pad3;
 	vec4_t e_lmscale[4];
@@ -207,10 +564,16 @@ typedef struct
 	vec3_t e_glowmod;		float pad6;
 	vec4_t e_colourident;
 	vec4_t w_fogcolours;
-	float w_fogdensity;		float w_fogdepthbias;	vec2_t pad7;
+	float w_fogdensity;		float w_fogdepthbias;	vec2_t w_depthprojection;
+	// Extra live uniforms for ftesurf_snow; the shipped blob prefix is unchanged.
+	vec4_t snow_settings[6];
+	vec4_t w_source_sunlm; // linear direct sun RGB; w is the lightmap storage scale
+	vec4_t w_fogradial;
 } vkcbuf_entity_t;
 
-enum 
+#define VK_FALLBACK_VERTICES 65536u
+
+enum
 {
 	VK_BUFF_POS,
 	VK_BUFF_TC,
@@ -241,6 +604,7 @@ typedef struct
 
 	backendmode_t mode;
 	unsigned int modepermutation;
+	qboolean shadowpass;	// active render pass has only a depth attachment
 	unsigned int flags;
 	unsigned int forcebeflags;
 
@@ -447,7 +811,11 @@ static void VK_FinishProg(program_t *prog, const char *name)
 		VkDescriptorSetLayout desclayout;
 		VkDescriptorSetLayoutCreateInfo descSetLayoutCreateInfo = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
 		VkDescriptorSetLayoutBinding dbs[3+MAX_TMUS], *db = dbs;
+		VkShaderStageFlags samplerstages = VK_SHADER_STAGE_FRAGMENT_BIT;
 		uint32_t i;
+		// The snow vertex shader needs its roof-height map before billboarding.
+		if (!strcmp(name, "ftesurf_snow"))
+			samplerstages |= VK_SHADER_STAGE_VERTEX_BIT;
 		//VkSampler samp = VK_GetSampler(0);
 
 		db->binding = db-dbs;
@@ -493,7 +861,7 @@ static void VK_FinishProg(program_t *prog, const char *name)
 			db->binding = db-dbs;
 			db->descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
 			db->descriptorCount = 1;
-			db->stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+			db->stageFlags = samplerstages;
 			db->pImmutableSamplers = NULL;//&samp;
 			db++;
 		}
@@ -652,7 +1020,7 @@ qboolean VK_LoadBlob(program_t *prog, void *blobdata, const char *name)
 	}
 
 	VK_FinishProg(prog, name);
-
+	prog->name = Z_StrDup(name);
 	prog->pipelines = NULL;	//generated as needed, depending on blend states etc.
 	return true;
 }
@@ -806,12 +1174,12 @@ void VKBE_Init(void)
 */
 	{
 		struct stagingbuf lazybuf;
-		void *buffer = VKBE_CreateStagingBuffer(&lazybuf, sizeof(vec4_t)*65536+sizeof(vec3_t)*3*65536, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+		void *buffer = VKBE_CreateStagingBuffer(&lazybuf, (sizeof(vec4_t) + 3*sizeof(vec3_t))*VK_FALLBACK_VERTICES, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
 		vec4_t *col = buffer;
-		vec3_t *norm = (vec3_t*)(col+65536);
-		vec3_t *sdir = norm+65536;
-		vec3_t *tdir = sdir+65536;
-		for (i = 0; i < 65536; i++)
+		vec3_t *norm = (vec3_t*)(col + VK_FALLBACK_VERTICES);
+		vec3_t *sdir = norm + VK_FALLBACK_VERTICES;
+		vec3_t *tdir = sdir + VK_FALLBACK_VERTICES;
+		for (i = 0; i < VK_FALLBACK_VERTICES; i++)
 		{
 			Vector4Set(col[i], 1, 1, 1, 1);
 			VectorSet(norm[i], 1, 0, 0);
@@ -1018,6 +1386,11 @@ static struct dynbuffer *VKBE_AllocNewStreamingBuffer(struct dynbuffer **link, e
 		return n;
 	}
 }
+static size_t VKBE_UniformSpan(size_t bytes)
+{
+	return (bytes + vk_uniform_align - 1) & ~(vk_uniform_align - 1);
+}
+
 static void *fte_restrict VKBE_AllocateStreamingSpace(enum dynbuf_e type, size_t datasize, VkBuffer *buf, VkDeviceSize *offset)
 {	//FIXME: ubos need alignment
 	struct dynbuffer *b = vk.dynbuf[type];
@@ -1485,6 +1858,11 @@ void VKBE_RestartFrame(void)
 	for (i = 0; i < DB_MAX; i++)
 		vk.dynbuf[i] = NULL;
 
+	// Both uniform offsets and noncoherent flush boundaries must align.
+	// Sample the cvar only when starting with empty storage for this frame.
+	vk_uniform_align = max(vk_compact_ubo.ival ? 16 : 256,
+		max(vk.limits.minUniformBufferOffsetAlignment, vk.limits.nonCoherentAtomSize));
+
 	shaderstate.rc.activepipeline = VK_NULL_HANDLE;
 	vk.descpool = vk.frame->descpools;
 	if (vk.descpool)
@@ -1555,6 +1933,11 @@ void VKBE_Shutdown(void)
 
 	vkDestroyBuffer(vk.device, shaderstate.staticbuf, vkallocationcb);
 	VK_ReleasePoolMemory(&shaderstate.staticbufmem);
+
+	// The caller drained the swapchain and the GPU. A restart/reload must
+	// not leave these targets for the next VKBE_Init memset to forget.
+	VKBE_RT_Destroy(&shaderstate.rt_reflection);
+	VKBE_RT_Destroy(&shaderstate.rt_refraction);
 }
 
 static texid_t SelectPassTexture(const shaderpass_t *pass)
@@ -1656,11 +2039,13 @@ static texid_t SelectPassTexture(const shaderpass_t *pass)
 		return shaderstate.currentshadowmap;
 
 	case T_GEN_REFLECTION:	//reflection image (mirror-as-fbo)
-		return &shaderstate.rt_reflection.q_colour;
+		return shaderstate.rt_reflection.colour.layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL ?
+			&shaderstate.rt_reflection.q_colour : r_nulltex;
 	case T_GEN_REFRACTION:	//refraction image (portal-as-fbo)
 		return shaderstate.tex_refraction;
 	case T_GEN_REFRACTIONDEPTH:	//refraction image (portal-as-fbo)
-		return &shaderstate.rt_refraction.q_depth;
+		return shaderstate.rt_refraction.depth.layout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL ?
+			&shaderstate.rt_refraction.q_depth : r_whiteimage;
 	case T_GEN_REFLECTIONDEPTH:	//FTESurf Patch 1475: never captured here; far, as GL's fallback
 		return r_whiteimage;
 	case T_GEN_RIPPLEMAP:	//ripplemap image (water surface distortions-as-fbo)
@@ -1690,31 +2075,69 @@ static texid_t SelectPassTexture(const shaderpass_t *pass)
 	return r_nulltex;
 }
 
-static void T_Gen_CurrentRender(void)
+static qboolean T_Gen_CurrentRender(void)
 {
+	struct vk_rendertarg *targ = vk.rendertarg;
 	vk_image_t *img;
-	/*gah... I pitty the gl drivers*/
+	texid_t tex;
+	VkFormat format;
+	VkImageLayout colourlayout;
+	qboolean resolved;
+	VkImageMemoryBarrier depth = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+	const VkPipelineStageFlags depthstages = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+
+	// Only ordinary scene targets: never read from a shadow, portal or VR view.
+	if (!targ || r_refdef.recurse || targ->externalimage || !targ->colour.image ||
+			!targ->depth.image || !targ->width || !targ->height ||
+			(targ->rpassflags & RP_VR) || (targ->rpassflags & 3) == RP_DEPTHONLY)
+		return false;
+	resolved = !!(targ->rpassflags & RP_MULTISAMPLE);
+	if (resolved && (!targ->mscolour.image || (targ->rpassflags & (RP_PRESENTABLE | RP_FP16))))
+		return false; // Swapchain and mixed-format resolves are separate paths.
+	colourlayout = resolved ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+
+	format = (targ->rpassflags & RP_FP16) ? VK_FORMAT_R16G16B16A16_SFLOAT : vk.backbufformat;
 	if (!shaderstate.tex_currentrender)
+		shaderstate.tex_currentrender = Image_CreateTexture("***$currentrender***", NULL, IF_LINEAR|IF_CLAMP|IF_NOPURGE);
+	tex = shaderstate.tex_currentrender;
+	img = tex->vkimage;
+	if (!img || img->width != targ->width || img->height != targ->height || img->encoding != (uploadfmt_t)-(int)format)
 	{
-		shaderstate.tex_currentrender = Image_CreateTexture("***$currentrender***", NULL, 0);
-		shaderstate.tex_currentrender->vkimage = Z_Malloc(sizeof(*shaderstate.tex_currentrender->vkimage));
-	}
-	img = shaderstate.tex_currentrender->vkimage;
-	if (img->width != vid.fbpwidth || img->height != vid.fbpheight)
-	{
-		//FIXME: free the old image when its safe to do so.
-		*img = VK_CreateTexture2DArray(vid.fbpwidth, vid.fbpheight, 1, 1, -vk.backbufformat, PTI_2D, false, shaderstate.tex_currentrender->ident);
-
+		VK_DestroyTexture(tex); // The previous image can still be in flight after resize.
+		tex->vkimage = img = Z_Malloc(sizeof(*img));
+		*img = VK_CreateTexture2DArray(targ->width, targ->height, 1, 1, -(int)format, PTI_2D, tex->ident);
+		if (!img->view)
+		{
+			VK_DestroyTexture(tex);
+			return false;
+		}
 		if (!img->sampler)
-			VK_CreateSampler(shaderstate.tex_currentrender->flags, img);
+			VK_CreateSampler(tex->flags, img);
+		tex->width = targ->width;
+		tex->height = targ->height;
+		tex->status = TEX_LOADED;
 	}
 
+	vkCmdEndRenderPass(targ->cbuf);
 
-	vkCmdEndRenderPass(vk.rendertarg->cbuf);
-	
-	//submit now?
+	// The resumed render pass LOADs depth; complete the previous depth writes.
+	depth.srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+	depth.dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+	depth.oldLayout = depth.newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+	depth.srcQueueFamilyIndex = depth.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	depth.image = targ->depth.image;
+	depth.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+	if (vk.depthformat == VK_FORMAT_D16_UNORM_S8_UINT || vk.depthformat == VK_FORMAT_D24_UNORM_S8_UINT || vk.depthformat == VK_FORMAT_D32_SFLOAT_S8_UINT)
+		depth.subresourceRange.aspectMask |= VK_IMAGE_ASPECT_STENCIL_BIT;
+	depth.subresourceRange.levelCount = depth.subresourceRange.layerCount = 1;
+	vkCmdPipelineBarrier(targ->cbuf, depthstages, depthstages, 0, 0, NULL, 0, NULL, 1, &depth);
 
-	//copy the backbuffer to our image
+	if (resolved)
+		set_image_layout(targ->cbuf, targ->mscolour.image, VK_IMAGE_ASPECT_COLOR_BIT,
+				VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+				VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+
+	// Copy the active single-sample colour (the resolve image for MSAA).
 	{
 		VkImageCopy region;
 		region.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
@@ -1731,32 +2154,30 @@ static void T_Gen_CurrentRender(void)
 		region.dstOffset.x = 0;
 		region.dstOffset.y = 0;
 		region.dstOffset.z = 0;
-		region.extent.width = vid.fbpwidth;
-		region.extent.height = vid.fbpheight;
+		region.extent.width = targ->width;
+		region.extent.height = targ->height;
 		region.extent.depth = 1;
 
-		set_image_layout(vk.rendertarg->cbuf, vk.frame->backbuf->colour.image, VK_IMAGE_ASPECT_COLOR_BIT,
-				VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,	VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,	VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+		set_image_layout(targ->cbuf, targ->colour.image, VK_IMAGE_ASPECT_COLOR_BIT,
+				colourlayout, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
 				VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,		VK_ACCESS_TRANSFER_READ_BIT,		VK_PIPELINE_STAGE_TRANSFER_BIT);
 		set_image_layout(vk.rendertarg->cbuf, img->image, VK_IMAGE_ASPECT_COLOR_BIT,
-				VK_IMAGE_LAYOUT_UNDEFINED,			0,					VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+				img->layout, img->layout == VK_IMAGE_LAYOUT_UNDEFINED ? 0 : VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
 				VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,		VK_ACCESS_TRANSFER_WRITE_BIT,		VK_PIPELINE_STAGE_TRANSFER_BIT);
-		vkCmdCopyImage(vk.rendertarg->cbuf, vk.frame->backbuf->colour.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, img->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+		vkCmdCopyImage(targ->cbuf, targ->colour.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, img->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
 		set_image_layout(vk.rendertarg->cbuf, img->image, VK_IMAGE_ASPECT_COLOR_BIT,
 				VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,		VK_ACCESS_TRANSFER_WRITE_BIT,		VK_PIPELINE_STAGE_TRANSFER_BIT,
 				VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,	VK_ACCESS_SHADER_READ_BIT,		VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
-		set_image_layout(vk.rendertarg->cbuf, vk.frame->backbuf->colour.image, VK_IMAGE_ASPECT_COLOR_BIT,
+		set_image_layout(targ->cbuf, targ->colour.image, VK_IMAGE_ASPECT_COLOR_BIT,
 				VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,		VK_ACCESS_TRANSFER_READ_BIT,		VK_PIPELINE_STAGE_TRANSFER_BIT,
-				VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,	VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,	VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+				colourlayout, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
 
 		img->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 	}
 
 
-	//submit now?
-	//barrier?
-	vkCmdBeginRenderPass(vk.rendertarg->cbuf, &vk.rendertarg->restartinfo, VK_SUBPASS_CONTENTS_INLINE);
-	//fixme: viewport+scissor?
+	vkCmdBeginRenderPass(targ->cbuf, &targ->restartinfo, VK_SUBPASS_CONTENTS_INLINE);
+	return true;
 }
 
 static void R_FetchPlayerColour(unsigned int cv, vec3_t rgb)
@@ -2123,7 +2544,23 @@ static void alphagen(const shaderpass_t *pass, int cnt, byte_vec4_t *srcb, avec4
 	}
 }
 
-//true if we used an array (flag to use uniforms for it instead if false)
+static void BE_BindWhiteColours(unsigned int vertcount, VkBuffer *buffer, VkDeviceSize *offset)
+{
+	if (vertcount <= VK_FALLBACK_VERTICES)
+	{
+		*buffer = shaderstate.staticbuf;
+		*offset = 0;
+	}
+	else
+	{
+		// Keep oversized draws safe on builds that use 32-bit indices.
+		vec4_t *map = VKBE_AllocateStreamingSpace(DB_VBO, vertcount * sizeof(*map), buffer, offset);
+		unsigned int i;
+		for (i = 0; i < vertcount; ++i)
+			Vector4Set(map[i], 1, 1, 1, 1);
+	}
+}
+
 static void BE_GenerateColourMods(unsigned int vertcount, const shaderpass_t *pass, VkBuffer *buffer, VkDeviceSize *offset)
 {
 	const mesh_t *m = shaderstate.meshlist[0];
@@ -2139,6 +2576,8 @@ static void BE_GenerateColourMods(unsigned int vertcount, const shaderpass_t *pa
 			*buffer = shaderstate.batchvbo->colours[0].vk.buff;
 			*offset = shaderstate.batchvbo->colours[0].vk.offs;
 		}
+		else if (!m->colors4f_array[0] && !m->colors4b_array)
+			BE_BindWhiteColours(vertcount, buffer, offset);
 		else
 		{	//we can't use the vbo due to gaps that we don't want to have to deal with
 			//we can at least ensure that the data is written in one go to aid cpu cache.
@@ -2154,7 +2593,7 @@ static void BE_GenerateColourMods(unsigned int vertcount, const shaderpass_t *pa
 					map += m->numvertexes;
 				}
 			}
-			else if (m->colors4b_array)
+			else
 			{
 				for (mno = 0; mno < shaderstate.nummeshes; mno++)
 				{
@@ -2164,11 +2603,6 @@ static void BE_GenerateColourMods(unsigned int vertcount, const shaderpass_t *pa
 						Vector4Scale(m->colors4b_array[v], 1.0/255, map[v]);
 					map += m->numvertexes;
 				}
-			}
-			else
-			{
-				for (mno = 0; mno < vertcount; mno++)
-					Vector4Set(map[mno], 1, 1, 1, 1);
 			}
 		}
 	}
@@ -2697,11 +3131,11 @@ static void BE_CreatePipeline(program_t *p, unsigned int shaderflags, unsigned i
 	vattrs[VK_BUFF_TC].format = VK_FORMAT_R32G32_SFLOAT;
 	vattrs[VK_BUFF_TC].offset = 0;
 	vbinds[VK_BUFF_COL].binding = VK_BUFF_COL;
-	vbinds[VK_BUFF_COL].stride = sizeof(vec4_t);
+	vbinds[VK_BUFF_COL].stride = (permu & PERMUTATION_VERTEX_COLOUR_UNORM8) ? 4 : sizeof(vec4_t);
 	vbinds[VK_BUFF_COL].inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
 	vattrs[VK_BUFF_COL].binding = vbinds[VK_BUFF_COL].binding;
 	vattrs[VK_BUFF_COL].location = VK_BUFF_COL;
-	vattrs[VK_BUFF_COL].format = VK_FORMAT_R32G32B32A32_SFLOAT;
+	vattrs[VK_BUFF_COL].format = (permu & PERMUTATION_VERTEX_COLOUR_UNORM8) ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_R32G32B32A32_SFLOAT;
 	vattrs[VK_BUFF_COL].offset = 0;
 	vbinds[VK_BUFF_LMTC].binding = VK_BUFF_LMTC;
 	vbinds[VK_BUFF_LMTC].stride = sizeof(vec2_t);
@@ -2857,14 +3291,13 @@ static void BE_CreatePipeline(program_t *p, unsigned int shaderflags, unsigned i
 	specentries[s].offset = offsetof(struct specdata_s, alphamode);
 	specentries[s].size = sizeof(specdata.alphamode);
 	s++;
-	if (blendflags & SBITS_ATEST_GE128)
-		specdata.alphamode = 3;
-	else if (blendflags & SBITS_ATEST_GT0)
-		specdata.alphamode = 2;
-	else if (blendflags & SBITS_ATEST_LT128)
-		specdata.alphamode = 1;
-	else //if (blendflags & SBITS_ATEST_NONE)
-		specdata.alphamode = 0;
+	switch (blendflags & SBITS_ATEST_BITS)
+	{
+	case SBITS_ATEST_GE128: specdata.alphamode = 3; break;
+	case SBITS_ATEST_GT0: specdata.alphamode = 2; break;
+	case SBITS_ATEST_LT128: specdata.alphamode = 1; break;
+	default: specdata.alphamode = 0; break;
+	}
 
 	for (i = 0; i < countof(specdata.permu); i++)
 	{
@@ -3009,7 +3442,13 @@ static void BE_CreatePipeline(program_t *p, unsigned int shaderflags, unsigned i
 	}
 #endif
 
-	err = vkCreateGraphicsPipelines(vk.device, vk.pipelinecache, 1, &pipeCreateInfo, vkallocationcb, &pipe->pipeline);
+	{
+		extern cvar_t r_spikes;
+		double start = r_spikes.ival ? Sys_DoubleTime() : 0;
+		err = vkCreateGraphicsPipelines(vk.device, vk.pipelinecache, 1, &pipeCreateInfo, vkallocationcb, &pipe->pipeline);
+		if (start > 0)
+			Con_Printf("Vulkan first-use pipeline: %.2f ms %s\n", (Sys_DoubleTime() - start) * 1000, p->name ? p->name : "<unnamed>");
+	}
 	DebugSetName(VK_OBJECT_TYPE_PIPELINE, (uint64_t)pipe->pipeline, p->name);
 
 	if (err)
@@ -3035,6 +3474,13 @@ static void BE_BindPipeline(program_t *p, unsigned int shaderflags, unsigned int
 					| SHADER_POLYGONOFFSET
 					;
 	permu |= shaderstate.modepermutation;
+	if (shaderstate.shadowpass)
+	{
+		permu &= ~(PERMUTATION_BEM_MULTISAMPLE | PERMUTATION_BEM_FP16 | PERMUTATION_BEM_VR);
+		permu |= PERMUTATION_BEM_DEPTHONLY;
+	}
+	else if (shaderstate.mode == BEM_DEPTHONLY)
+		blendflags |= SBITS_MASK_BITS;	// depth prepass in a colour-bearing render pass
 
 	if (shaderflags & (SHADER_CULL_FRONT | SHADER_CULL_BACK))
 		shaderflags ^= r_refdef.flipcull;
@@ -3111,7 +3557,89 @@ static void BE_SetupAccelerationDescriptor(VkDescriptorSet set, VkWriteDescripto
 }
 #endif
 
-static qboolean BE_SetupMeshProgram(program_t *p, shaderpass_t *pass, unsigned int shaderbits, unsigned int idxcount)
+#define VK_DRAW_DESCRIPTORS (MAX_TMUS + 3)
+static struct
+{
+	VkCommandBuffer cmd;
+	VkPipelineLayout layout;
+	unsigned int count;
+	VkDescriptorBufferInfo uniform[2];
+	VkDescriptorImageInfo images[MAX_TMUS];
+} vk_pushstate;
+static uint64_t vk_pushdraws, vk_pushcalls, vk_pushbindings, vk_pushpossible;
+
+void VKBE_ResetPushState(void)
+{
+	vk_pushstate.cmd = VK_NULL_HANDLE;
+}
+
+void VKBE_PushStats_f(void)
+{
+	Con_Printf("vk_partial_push: %llu calls/%llu draws, %llu/%llu descriptor writes\n",
+		(unsigned long long)vk_pushcalls, (unsigned long long)vk_pushdraws,
+		(unsigned long long)vk_pushbindings, (unsigned long long)vk_pushpossible);
+	vk_pushdraws = vk_pushcalls = vk_pushbindings = vk_pushpossible = 0;
+}
+
+static void BE_PushDescriptors(program_t *p, unsigned int n, VkWriteDescriptorSet *writes)
+{
+	VkCommandBuffer cmd = vk.rendertarg->cbuf;
+	unsigned int i, out = 0;
+	qboolean changesonly;
+	if (!vk_partial_push.ival)
+	{
+		VKBE_ResetPushState();
+		vkCmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p->layout, 0, n, writes);
+		return;
+	}
+	++vk_pushdraws;
+	vk_pushpossible += n;
+	// Ray-query layouts have an extra binding and use the original full update.
+	if (vk_partial_push.ival > 0 && !p->rayquery)
+	{
+		changesonly = vk_pushstate.cmd == cmd && vk_pushstate.layout == p->layout && vk_pushstate.count == n;
+		for (i = 0; i < n; ++i)
+		{
+			qboolean same;
+			if (i < 2)
+			{
+				const VkDescriptorBufferInfo *value = writes[i].pBufferInfo;
+				VkDescriptorBufferInfo *old = &vk_pushstate.uniform[i];
+				same = old->buffer == value->buffer && old->offset == value->offset && old->range == value->range;
+				*old = *value;
+			}
+			else
+			{
+				const VkDescriptorImageInfo *value = writes[i].pImageInfo;
+				VkDescriptorImageInfo *old = &vk_pushstate.images[i-2];
+				same = old->imageView == value->imageView && old->sampler == value->sampler && old->imageLayout == value->imageLayout;
+				*old = *value;
+			}
+			if (!changesonly || !same)
+			{
+				if (out != i)
+					writes[out] = writes[i]; // dstBinding still addresses the original slot.
+				++out;
+			}
+		}
+		vk_pushstate.cmd = cmd;
+		vk_pushstate.layout = p->layout;
+		vk_pushstate.count = n;
+	}
+	else
+	{
+		out = n;
+		VKBE_ResetPushState();
+	}
+	if (out)
+	{
+		++vk_pushcalls;
+		vk_pushbindings += out;
+		vkCmdPushDescriptorSetKHR(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p->layout, 0, out, writes);
+	}
+}
+
+static qboolean BE_SetupMeshProgram(program_t *p, shaderpass_t *pass, unsigned int shaderbits, unsigned int idxcount, unsigned int vertexpermu)
 {
 	int perm = 0;
 	if (!p)
@@ -3134,7 +3662,7 @@ static qboolean BE_SetupMeshProgram(program_t *p, shaderpass_t *pass, unsigned i
 //		perm |= PERMUTATION_OFFSET;
 	perm &= p->supportedpermutations;
 
-	BE_BindPipeline(p, shaderbits, VKBE_ApplyShaderBits(pass->shaderbits), perm);
+	BE_BindPipeline(p, shaderbits, VKBE_ApplyShaderBits(pass->shaderbits), perm | vertexpermu);
 	if (!shaderstate.rc.activepipeline)
 		return false;	//err, something bad happened.
 
@@ -3142,7 +3670,7 @@ static qboolean BE_SetupMeshProgram(program_t *p, shaderpass_t *pass, unsigned i
 	//that isn't enough for all our textures, so we need to make stuff up as required.
 	{
 		VkDescriptorSet set = shaderstate.rc.descriptorsets[0] = vk.khr_push_descriptor?VK_NULL_HANDLE:VKBE_TempDescriptorSet(p->desclayout);
-		VkWriteDescriptorSet descs[MAX_TMUS], *desc = descs;
+		VkWriteDescriptorSet descs[VK_DRAW_DESCRIPTORS], *desc = descs;
 #ifdef VK_KHR_acceleration_structure
 		VkWriteDescriptorSetAccelerationStructureKHR descas;
 #endif
@@ -3253,13 +3781,20 @@ static qboolean BE_SetupMeshProgram(program_t *p, shaderpass_t *pass, unsigned i
 			}
 		}
 #endif
+		if (p->defaulttextures & (1u<<S_SUNVIS))
+		{
+			unsigned int page = shaderstate.curbatch ? shaderstate.curbatch->lightmap[0] : -1u;
+			texid_t tex = page < numlightmaps && lightmap[page] ? lightmap[page]->sunvis_texture : NULL;
+			// The shader adds (1 - page). No page must add no sun.
+			BE_SetupTextureDescriptor(tex, r_whiteimage, set, descs, desc++, img++);
+		}
 
 		//shader / pass
 		for (i = 0; i < p->numsamplers; i++)
 			BE_SetupTextureDescriptor(SelectPassTexture(pass+i), r_blackimage, set, descs, desc++, img++);
 
 		if (!set)
-			vkCmdPushDescriptorSetKHR(vk.rendertarg->cbuf, VK_PIPELINE_BIND_POINT_GRAPHICS, p->layout, 0, desc-descs, descs);
+			BE_PushDescriptors(p, desc-descs, descs);
 		else
 			vkUpdateDescriptorSets(vk.device, desc-descs, descs, 0, NULL);
 	}
@@ -3268,8 +3803,127 @@ static qboolean BE_SetupMeshProgram(program_t *p, shaderpass_t *pass, unsigned i
 
 	RQuantAdd(RQUANT_PRIMITIVEINDICIES, idxcount);
 	RQuantAdd(RQUANT_DRAWS, 1);
+	if (vk_draw_census.ival && shaderstate.mode == BEM_STANDARD && shaderstate.curbatch &&
+		!(r_refdef.flags & RDF_NOWORLDMODEL) && !(shaderstate.forcebeflags & BEF_FORCENODEPTH))
+	{
+		extern int r_skyroomlevel;
+		unsigned int view = !r_refdef.recurse ? 0 : r_refdef.recurse == r_skyroomlevel ? 1 : 2;
+		unsigned int group = shaderstate.curbatch->ent == &r_worldentity ? 0 :
+			shaderstate.curbatch->buildmeshes == R_GAlias_DrawBatch ? 1 : 2;
+		const batch_t *batch = shaderstate.curbatch;
+		const vbo_t *vbo = shaderstate.batchvbo;
+		const unsigned int bits = VKBE_ApplyShaderBits(pass->shaderbits);
+		const unsigned int serial = ++vk_prop_run_serial;
+		vk_draw_counts[view][group].draws++;
+		vk_draw_counts[view][group].indices += idxcount;
+		if (group == 1 && batch->ent->model && (batch->ent->model->engineflags & MDLF_SOURCEPITCH))
+		{
+			const qboolean blended = (bits & SBITS_BLEND_BITS) &&
+				(bits & SBITS_BLEND_BITS) != (SBITS_SRCBLEND_ONE | SBITS_DSTBLEND_ZERO);
+			const qboolean depthwrite = !blended && (bits & SBITS_MISC_DEPTHWRITE) && !(bits & SBITS_MISC_NODEPTHTEST);
+			const mesh_t *m = shaderstate.meshlist[0];
+			const qboolean rigid = vbo && !vbo->numbones && shaderstate.nummeshes == 1 && !m->numbones;
+			vk_prop_runs[view].rigid += rigid;
+			vk_prop_runs[view].blended += blended;
+			vk_prop_runs[view].depthwrite += depthwrite;
+			vk_prop_runs[view].streamed += vbo == NULL;
+			if (rigid && depthwrite && p->name && !strncmp(p->name, "vmt/vertexlit", 13) &&
+				!p->numsamplers && !p->rayquery && !(bits & SBITS_MASK_BITS) &&
+				!(shaderbits & (SHADER_HASCURRENTRENDER | SHADER_HASREFLECT | SHADER_HASREFRACT)) &&
+				batch->ent == shaderstate.curentity && vk_census_list)
+			{
+				vk_prop_run_key_t key;
+				memset(&key, 0, sizeof(key));
+				key.pipeline = shaderstate.rc.activepipeline;
+				key.list = vk_census_list;
+				key.model = batch->ent->model;
+				key.skin = shaderstate.curtexnums;
+				key.envmap = batch->envmap;
+				key.fog = batch->fog;
+				key.coord = vbo->coord.vk.buff;
+				key.coordoffset = vbo->coord.vk.offs;
+				key.indices = vbo->indicies.vk.buff;
+				key.indexoffset = vbo->indicies.vk.offs;
+				key.texcoord = vbo->texcoord.vk.buff;
+				key.texcoordoffset = vbo->texcoord.vk.offs;
+				key.normals = vbo->normals.vk.buff;
+				key.normaloffset = vbo->normals.vk.offs;
+				key.firstvertex = m->vbofirstvert;
+				key.firstindex = m->vbofirstelement;
+				key.indexcount = idxcount;
+				key.colourformat = vertexpermu | (m->colors4f_array[0] ? 1u : 0u);
+				key.flags = bits;
+				vk_prop_runs[view].eligible++;
+				vk_prop_runs[view].baked += !!m->colors4b_array || !!m->colors4f_array[0];
+				if (vk_prop_runs[view].serial == serial - 1 && !memcmp(&key, &vk_prop_runs[view].last, sizeof(key)))
+					vk_prop_runs[view].repeat++;
+				memcpy(&vk_prop_runs[view].last, &key, sizeof(key));
+				vk_prop_runs[view].serial = serial;
+			}
+		}
+	}
 
 	return true;
+}
+
+// The pipeline declares each basis input even if a material does not need
+// tangents. Some VBOs (e.g. unlit Coast props) have no tangent streams.
+static void BE_BindFallbackBasis(unsigned int attr, unsigned int vertcount, VkBuffer *buffer, VkDeviceSize *offset)
+{
+	const unsigned int axis = attr - VK_BUFF_NORM;
+	if (vertcount <= VK_FALLBACK_VERTICES)
+	{
+		*buffer = shaderstate.staticbuf;
+		*offset = (sizeof(vec4_t) + axis * sizeof(vec3_t)) * VK_FALLBACK_VERTICES;
+	}
+	else
+	{
+		vec3_t *dst = VKBE_AllocateStreamingSpace(DB_VBO, vertcount * sizeof(*dst), buffer, offset);
+		unsigned int i;
+		for (i = 0; i < vertcount; ++i)
+			VectorSet(dst[i], axis == 0, axis == 1, axis == 2);
+	}
+}
+
+// Source Water puts its program on a pass, where the generic fallback streams
+// are not its tangent frame. A merged dynamic pass can have multiple meshes.
+static void BE_BindWaterBasis(unsigned int vertcount, VkBuffer *buffers, VkDeviceSize *offsets)
+{
+	unsigned int attr;
+	for (attr = VK_BUFF_NORM; attr <= VK_BUFF_TDIR; ++attr)
+	{
+		const unsigned int basis = attr - VK_BUFF_NORM;
+		if (shaderstate.batchvbo)
+		{
+			const vboarray_t *stream = basis == 0 ? &shaderstate.batchvbo->normals :
+				basis == 1 ? &shaderstate.batchvbo->svector : &shaderstate.batchvbo->tvector;
+			if (stream->vk.buff)
+			{
+				buffers[attr] = stream->vk.buff;
+				offsets[attr] = stream->vk.offs;
+			}
+		}
+		else
+		{
+			unsigned int i;
+			vec3_t *dst = VKBE_AllocateStreamingSpace(DB_VBO, vertcount * sizeof(*dst), &buffers[attr], &offsets[attr]);
+			for (i = 0; i < shaderstate.nummeshes; ++i)
+			{
+				const mesh_t *m = shaderstate.meshlist[i];
+				const vec3_t *src = basis == 0 ? m->normals_array :
+					basis == 1 ? m->snormals_array : m->tnormals_array;
+				if (src)
+					memcpy(dst, src, m->numvertexes * sizeof(*dst));
+				else
+				{
+					unsigned int v;
+					for (v = 0; v < m->numvertexes; ++v)
+						VectorSet(dst[v], basis == 0, basis == 1, basis == 2);
+				}
+				dst += m->numvertexes;
+			}
+		}
+	}
 }
 
 static void BE_DrawMeshChain_Internal(void)
@@ -3331,8 +3985,8 @@ static void BE_DrawMeshChain_Internal(void)
 		RQuantAdd(RQUANT_ENTBATCHES, 1);
 	}
 
-	if (altshader->flags & SHADER_HASCURRENTRENDER)
-		T_Gen_CurrentRender();	//requires lots of pass-related work...
+	if ((altshader->flags & SHADER_HASCURRENTRENDER) && !T_Gen_CurrentRender())
+		return; // Don't sample a stale copy from another view.
 
 	//if this flag is set, then we have to generate our own arrays. to avoid processing extra verticies this may require that we re-pack the verts
 	if (shaderstate.meshlist[0]->xyz2_array)// && !altshader->prog)
@@ -3363,36 +4017,36 @@ static void BE_DrawMeshChain_Internal(void)
 			vertcount = m->vbofirstvert + m->numvertexes;
 			idxcount = m->numindexes;
 		}
-		else if (0)//shaderstate.nummeshes == shaderstate.curbatch->maxmeshes)
-		{
-			idxfirst = 0;
-			vertcount = shaderstate.batchvbo->vertcount;
-			idxcount = shaderstate.batchvbo->indexcount;
-
-			vkCmdBindIndexBuffer(vk.rendertarg->cbuf, shaderstate.batchvbo->indicies.vk.buff, shaderstate.batchvbo->indicies.vk.offs, VK_INDEX_TYPE);
-		}
 		else
 		{
-			index_t *fte_restrict map;
-			VkBuffer buf;
-			unsigned int i;
-			VkDeviceSize offset;
+			VkBuffer buf = shaderstate.batchvbo->indicies.vk.buff;
+			VkDeviceSize offset = shaderstate.batchvbo->indicies.vk.offs;
+			qboolean contiguous = shaderstate.curbatch && shaderstate.curbatch->ent == &r_worldentity;
 			vertcount = shaderstate.batchvbo->vertcount;
+			idxfirst = shaderstate.meshlist[0]->vbofirstelement;
 			for (mno = 0, idxcount = 0; mno < shaderstate.nummeshes; mno++)
 			{
 				m = shaderstate.meshlist[mno];
+				if (m->vbofirstelement != idxfirst + idxcount)
+					contiguous = false;
 				idxcount += m->numindexes;
 			}
-			map = VKBE_AllocateStreamingSpace(DB_EBO, idxcount * sizeof(*map), &buf, &offset);
-			for (mno = 0; mno < shaderstate.nummeshes; mno++)
+			// Native world VBO indices already include the same base vertex.
+			// PVS gaps or reordered ranges must still use the packed list.
+			if (!contiguous || idxfirst > shaderstate.batchvbo->indexcount ||
+				idxcount > shaderstate.batchvbo->indexcount - idxfirst)
 			{
-				m = shaderstate.meshlist[mno];
-				for (i = 0; i < m->numindexes; i++)
-					map[i] = m->indexes[i]+m->vbofirstvert;
-				map += m->numindexes;
+				const batch_t *batch = shaderstate.curbatch;
+				if (!cl.worldmodel || cl.worldmodel->fromgame != fg_new || !batch || batch->ent != &r_worldentity ||
+					batch->buildmeshes || !batch->user.bmodel.sortsequence || batch->vbo != shaderstate.batchvbo ||
+					!BE_ReuseWorldIndices(batch, shaderstate.batchvbo, shaderstate.meshlist, shaderstate.nummeshes, idxcount, &buf, &offset))
+				{
+					index_t *map = VKBE_AllocateStreamingSpace(DB_EBO, idxcount * sizeof(*map), &buf, &offset);
+					BE_PackWorldIndices(map, shaderstate.meshlist, shaderstate.nummeshes);
+				}
+				idxfirst = 0;
 			}
 			vkCmdBindIndexBuffer(vk.rendertarg->cbuf, buf, offset, VK_INDEX_TYPE);
-			idxfirst = 0;
 		}
 	}
 	else
@@ -3491,6 +4145,7 @@ static void BE_DrawMeshChain_Internal(void)
 
 	if (altshader->prog)
 	{
+		unsigned int vertexpermu = 0;
 		if (shaderstate.batchvbo)
 		{
 			vertexbuffers[VK_BUFF_COL] = shaderstate.batchvbo->colours[0].vk.buff;
@@ -3506,12 +4161,12 @@ static void BE_DrawMeshChain_Internal(void)
 			vertexoffsets[VK_BUFF_SDIR]= shaderstate.batchvbo->svector.vk.offs;
 			vertexbuffers[VK_BUFF_TDIR]= shaderstate.batchvbo->tvector.vk.buff;
 			vertexoffsets[VK_BUFF_TDIR]= shaderstate.batchvbo->tvector.vk.offs;
+			for (mno = VK_BUFF_NORM; mno <= VK_BUFF_TDIR; ++mno)
+				if (!vertexbuffers[mno])
+					BE_BindFallbackBasis(mno, vertcount, &vertexbuffers[mno], &vertexoffsets[mno]);
 
 			if (!vertexbuffers[VK_BUFF_COL])
-			{
-				vertexbuffers[VK_BUFF_COL] = shaderstate.staticbuf;
-				vertexoffsets[VK_BUFF_COL] = 0;
-			}
+				BE_BindWhiteColours(vertcount, &vertexbuffers[VK_BUFF_COL], &vertexoffsets[VK_BUFF_COL]);
 			if (!vertexbuffers[VK_BUFF_LMTC])
 			{
 				vertexbuffers[VK_BUFF_LMTC] = vertexbuffers[VK_BUFF_TC];
@@ -3522,11 +4177,10 @@ static void BE_DrawMeshChain_Internal(void)
 		{
 			const mesh_t *m;
 			unsigned int mno;
-			unsigned int i;
 
 			if (shaderstate.meshlist[0]->normals_array[0])
 			{
-				vec4_t *fte_restrict map = VKBE_AllocateStreamingSpace(DB_VBO, vertcount * sizeof(vec3_t), &vertexbuffers[VK_BUFF_NORM], &vertexoffsets[VK_BUFF_NORM]);
+				vec3_t *fte_restrict map = VKBE_AllocateStreamingSpace(DB_VBO, vertcount * sizeof(vec3_t), &vertexbuffers[VK_BUFF_NORM], &vertexoffsets[VK_BUFF_NORM]);
 				for (mno = 0; mno < shaderstate.nummeshes; mno++)
 				{
 					m = shaderstate.meshlist[mno];
@@ -3536,13 +4190,12 @@ static void BE_DrawMeshChain_Internal(void)
 			}
 			else
 			{
-				vertexbuffers[VK_BUFF_NORM] = shaderstate.staticbuf;
-				vertexoffsets[VK_BUFF_NORM] = sizeof(vec4_t)*65536;
+				BE_BindFallbackBasis(VK_BUFF_NORM, vertcount, &vertexbuffers[VK_BUFF_NORM], &vertexoffsets[VK_BUFF_NORM]);
 			}
 
 			if (shaderstate.meshlist[0]->snormals_array[0])
 			{
-				vec4_t *fte_restrict map = VKBE_AllocateStreamingSpace(DB_VBO, vertcount * sizeof(vec3_t), &vertexbuffers[VK_BUFF_SDIR], &vertexoffsets[VK_BUFF_SDIR]);
+				vec3_t *fte_restrict map = VKBE_AllocateStreamingSpace(DB_VBO, vertcount * sizeof(vec3_t), &vertexbuffers[VK_BUFF_SDIR], &vertexoffsets[VK_BUFF_SDIR]);
 				for (mno = 0; mno < shaderstate.nummeshes; mno++)
 				{
 					m = shaderstate.meshlist[mno];
@@ -3552,13 +4205,12 @@ static void BE_DrawMeshChain_Internal(void)
 			}
 			else
 			{
-				vertexbuffers[VK_BUFF_SDIR] = shaderstate.staticbuf;
-				vertexoffsets[VK_BUFF_SDIR] = sizeof(vec4_t)*65536 + sizeof(vec3_t)*65536;
+				BE_BindFallbackBasis(VK_BUFF_SDIR, vertcount, &vertexbuffers[VK_BUFF_SDIR], &vertexoffsets[VK_BUFF_SDIR]);
 			}
 
 			if (shaderstate.meshlist[0]->tnormals_array[0])
 			{
-				vec4_t *fte_restrict map = VKBE_AllocateStreamingSpace(DB_VBO, vertcount * sizeof(vec3_t), &vertexbuffers[VK_BUFF_TDIR], &vertexoffsets[VK_BUFF_TDIR]);
+				vec3_t *fte_restrict map = VKBE_AllocateStreamingSpace(DB_VBO, vertcount * sizeof(vec3_t), &vertexbuffers[VK_BUFF_TDIR], &vertexoffsets[VK_BUFF_TDIR]);
 				for (mno = 0; mno < shaderstate.nummeshes; mno++)
 				{
 					m = shaderstate.meshlist[mno];
@@ -3568,8 +4220,7 @@ static void BE_DrawMeshChain_Internal(void)
 			}
 			else
 			{
-				vertexbuffers[VK_BUFF_TDIR] = shaderstate.staticbuf;
-				vertexoffsets[VK_BUFF_TDIR] = sizeof(vec4_t)*65536 + sizeof(vec3_t)*65536 + sizeof(vec3_t)*65536;
+				BE_BindFallbackBasis(VK_BUFF_TDIR, vertcount, &vertexbuffers[VK_BUFF_TDIR], &vertexoffsets[VK_BUFF_TDIR]);
 			}
 
 			if (shaderstate.meshlist[0]->colors4f_array[0])
@@ -3584,25 +4235,19 @@ static void BE_DrawMeshChain_Internal(void)
 			}
 			else if (shaderstate.meshlist[0]->colors4b_array)
 			{
-				vec4_t *fte_restrict map = VKBE_AllocateStreamingSpace(DB_VBO, vertcount * sizeof(vec4_t), &vertexbuffers[VK_BUFF_COL], &vertexoffsets[VK_BUFF_COL]);
+				// Preserve the original RGBA8 values. Vertex fetch performs the
+				// same normalization without four CPU conversions per vertex.
+				byte_vec4_t *fte_restrict map = VKBE_AllocateStreamingSpace(DB_VBO, vertcount * sizeof(*map), &vertexbuffers[VK_BUFF_COL], &vertexoffsets[VK_BUFF_COL]);
 				for (mno = 0; mno < shaderstate.nummeshes; mno++)
 				{
 					m = shaderstate.meshlist[mno];
-					for (i = 0; i < m->numvertexes; i++)
-					{
-						Vector4Scale(m->colors4b_array[i], (1/255.0), map[i]);
-					}
+					memcpy(map, m->colors4b_array, m->numvertexes * sizeof(*map));
 					map += m->numvertexes;
 				}
+				vertexpermu = PERMUTATION_VERTEX_COLOUR_UNORM8;
 			}
 			else
-			{	//FIXME: use some predefined buffer
-				vec4_t *fte_restrict map = VKBE_AllocateStreamingSpace(DB_VBO, vertcount * sizeof(vec4_t), &vertexbuffers[VK_BUFF_COL], &vertexoffsets[VK_BUFF_COL]);
-				for (i = 0; i < vertcount; i++)
-				{
-					Vector4Set(map[i], 1, 1, 1, 1);
-				}
-			}
+				BE_BindWhiteColours(vertcount, &vertexbuffers[VK_BUFF_COL], &vertexoffsets[VK_BUFF_COL]);
 
 			if (shaderstate.meshlist[0]->lmst_array[0])
 			{
@@ -3633,7 +4278,7 @@ static void BE_DrawMeshChain_Internal(void)
 		}
 
 		vkCmdBindVertexBuffers(vk.rendertarg->cbuf, 0, VK_BUFF_MAX, vertexbuffers, vertexoffsets);
-		if (BE_SetupMeshProgram(altshader->prog, altshader->passes, altshader->flags, idxcount))
+		if (BE_SetupMeshProgram(altshader->prog, altshader->passes, altshader->flags, idxcount, vertexpermu))
 		{
 //			vkCmdPushConstants(vk.rendertarg->cbuf, altshader->prog->layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(shaderstate.curtexnums->factors), shaderstate.curtexnums->factors);
 			vkCmdDrawIndexed(vk.rendertarg->cbuf, idxcount, 1, idxfirst, 0, 0);
@@ -3658,12 +4303,18 @@ static void BE_DrawMeshChain_Internal(void)
 
 			if (p->prog)
 			{
+				unsigned int vertexpermu = 0;
 				if (shaderstate.batchvbo)
 				{
 					vertexbuffers[VK_BUFF_TC] = shaderstate.batchvbo->texcoord.vk.buff;
 					vertexoffsets[VK_BUFF_TC] = shaderstate.batchvbo->texcoord.vk.offs;
 					vertexbuffers[VK_BUFF_LMTC] = shaderstate.batchvbo->lmcoord[0].vk.buff;
 					vertexoffsets[VK_BUFF_LMTC] = shaderstate.batchvbo->lmcoord[0].vk.offs;
+					if (!vertexbuffers[VK_BUFF_LMTC])
+					{
+						vertexbuffers[VK_BUFF_LMTC] = vertexbuffers[VK_BUFF_TC];
+						vertexoffsets[VK_BUFF_LMTC] = vertexoffsets[VK_BUFF_TC];
+					}
 				}
 				else
 				{
@@ -3675,17 +4326,56 @@ static void BE_DrawMeshChain_Internal(void)
 					vertexoffsets[VK_BUFF_LMTC] = vertexoffsets[VK_BUFF_TC];
 				}
 
-				BE_GenerateColourMods(vertcount, p, &vertexbuffers[VK_BUFF_COL], &vertexoffsets[VK_BUFF_COL]);
+				m = shaderstate.meshlist[0];
+				if (p->prog->name && !strncmp(p->prog->name, "vmt/vertexlit", 13) &&
+					shaderstate.nummeshes == 1 && (!shaderstate.batchvbo || !m->vbofirstvert))
+				{
+					// The VBO can contain more meshes, but this zero-based draw
+					// indexes only the one mesh and its own colour array.
+					if (m->colors4b_array)
+					{
+						if (!VKBE_BindPropColours(shaderstate.curentity, m, &vertexbuffers[VK_BUFF_COL], &vertexoffsets[VK_BUFF_COL]))
+						{
+							size_t bytes = m->numvertexes * sizeof(*m->colors4b_array);
+							void *colours = VKBE_AllocateStreamingSpace(DB_VBO, bytes, &vertexbuffers[VK_BUFF_COL], &vertexoffsets[VK_BUFF_COL]);
+							memcpy(colours, m->colors4b_array, bytes);
+						}
+						vertexpermu = PERMUTATION_VERTEX_COLOUR_UNORM8;
+					}
+					else if (m->colors4f_array[0])
+					{
+						size_t bytes = m->numvertexes * sizeof(*m->colors4f_array[0]);
+						void *colours = VKBE_AllocateStreamingSpace(DB_VBO, bytes, &vertexbuffers[VK_BUFF_COL], &vertexoffsets[VK_BUFF_COL]);
+						memcpy(colours, m->colors4f_array[0], bytes);
+					}
+					else
+						BE_BindWhiteColours(m->numvertexes, &vertexbuffers[VK_BUFF_COL], &vertexoffsets[VK_BUFF_COL]);
+				}
+				else
+					BE_GenerateColourMods(vertcount, p, &vertexbuffers[VK_BUFF_COL], &vertexoffsets[VK_BUFF_COL]);
 
 				vertexbuffers[VK_BUFF_NORM] = shaderstate.staticbuf;
-				vertexoffsets[VK_BUFF_NORM] = sizeof(vec4_t)*65536;
+				vertexoffsets[VK_BUFF_NORM] = sizeof(vec4_t)*VK_FALLBACK_VERTICES;
 				vertexbuffers[VK_BUFF_SDIR] = shaderstate.staticbuf;
-				vertexoffsets[VK_BUFF_SDIR] = vertexoffsets[VK_BUFF_NORM] + sizeof(vec3_t)*65536;
+				vertexoffsets[VK_BUFF_SDIR] = vertexoffsets[VK_BUFF_NORM] + sizeof(vec3_t)*VK_FALLBACK_VERTICES;
 				vertexbuffers[VK_BUFF_TDIR] = shaderstate.staticbuf;
-				vertexoffsets[VK_BUFF_TDIR] = vertexoffsets[VK_BUFF_SDIR] + sizeof(vec3_t)*65536;
+				vertexoffsets[VK_BUFF_TDIR] = vertexoffsets[VK_BUFF_SDIR] + sizeof(vec3_t)*VK_FALLBACK_VERTICES;
+				if ((altshader->flags & (SHADER_HASREFRACTDEPTH | SHADER_HASCURRENTRENDER)) &&
+					p->prog->name && !strncmp(p->prog->name, "vmt/water", 9))
+					BE_BindWaterBasis(vertcount, vertexbuffers, vertexoffsets);
+				else if (shaderstate.batchvbo && shaderstate.batchvbo->normals.vk.buff)
+				{
+					vertexbuffers[VK_BUFF_NORM] = shaderstate.batchvbo->normals.vk.buff;
+					vertexoffsets[VK_BUFF_NORM] = shaderstate.batchvbo->normals.vk.offs;
+				}
+				else if (!shaderstate.batchvbo && m->normals_array && shaderstate.nummeshes == 1)
+				{
+					vec3_t *normals = VKBE_AllocateStreamingSpace(DB_VBO, vertcount * sizeof(*normals), &vertexbuffers[VK_BUFF_NORM], &vertexoffsets[VK_BUFF_NORM]);
+					memcpy(normals, m->normals_array, vertcount * sizeof(*normals));
+				}
 
 				vkCmdBindVertexBuffers(vk.rendertarg->cbuf, 0, VK_BUFF_MAX, vertexbuffers, vertexoffsets);
-				if (BE_SetupMeshProgram(p->prog, p, altshader->flags, idxcount))
+				if (BE_SetupMeshProgram(p->prog, p, altshader->flags, idxcount, vertexpermu))
 					vkCmdDrawIndexed(vk.rendertarg->cbuf, idxcount, 1, idxfirst, 0, 0);
 				continue;
 			}
@@ -3735,7 +4425,7 @@ static void BE_DrawMeshChain_Internal(void)
 				vertexoffsets[VK_BUFF_COL] = 0;
 
 				vkCmdBindVertexBuffers(vk.rendertarg->cbuf, 0, VK_BUFF_MAX, vertexbuffers, vertexoffsets);
-				if (BE_SetupMeshProgram(shaderstate.programfixedemu[1], p, altshader->flags, idxcount))
+				if (BE_SetupMeshProgram(shaderstate.programfixedemu[1], p, altshader->flags, idxcount, 0))
 				{
 					vkCmdPushConstants(vk.rendertarg->cbuf, shaderstate.programfixedemu[1]->layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(passcolour), passcolour);
 					vkCmdDrawIndexed(vk.rendertarg->cbuf, idxcount, 1, idxfirst, 0, 0);
@@ -3745,7 +4435,7 @@ static void BE_DrawMeshChain_Internal(void)
 			{
 				BE_GenerateColourMods(vertcount, p, &vertexbuffers[VK_BUFF_COL], &vertexoffsets[VK_BUFF_COL]);
 				vkCmdBindVertexBuffers(vk.rendertarg->cbuf, 0, VK_BUFF_MAX, vertexbuffers, vertexoffsets);
-				if (BE_SetupMeshProgram(shaderstate.programfixedemu[0], p, altshader->flags, idxcount))
+				if (BE_SetupMeshProgram(shaderstate.programfixedemu[0], p, altshader->flags, idxcount, 0))
 					vkCmdDrawIndexed(vk.rendertarg->cbuf, idxcount, 1, idxfirst, 0, 0);
 			}
 		}
@@ -3767,10 +4457,6 @@ void VKBE_SelectMode(backendmode_t mode)
 	switch(mode)
 	{
 	default:
-		break;
-
-	case BEM_DEPTHONLY:
-		shaderstate.modepermutation |= PERMUTATION_BEM_DEPTHONLY;
 		break;
 
 	case BEM_WIREFRAME:
@@ -4222,6 +4908,34 @@ void VK_UploadLightmap(lightmapinfo_t *lm)
 	lm->rectchange.b = 0;
 	lm->modified = false;
 }
+static void BE_UploadSunPage(lightmapinfo_t *lm, unsigned int page)
+{
+	struct pendingtextureinfo mips = {0};
+	if (!lm->sunvis_pixels || !sh_config.texfmt[PTI_R8] ||
+		(!lm->sunvis_modified && TEXLOADED(lm->sunvis_texture)))
+		return;
+	if (!TEXVALID(lm->sunvis_texture))
+		lm->sunvis_texture = Image_CreateTexture(va("***sunvis %u***", page), NULL, IF_LINEAR | IF_CLAMP | IF_NOMIPMAP);
+	if (!lm->sunvis_texture)
+		return;
+	mips.type = PTI_2D;
+	mips.encoding = PTI_R8;
+	mips.mipcount = 1;
+	mips.mip[0].data = lm->sunvis_pixels;
+	mips.mip[0].width = lm->width;
+	mips.mip[0].height = lm->height;
+	mips.mip[0].depth = 1;
+	if (VK_LoadTextureMips(lm->sunvis_texture, &mips))
+	{
+		lm->sunvis_texture->status = TEX_LOADED;
+		lm->sunvis_texture->width = lm->width;
+		lm->sunvis_texture->height = lm->height;
+		lm->sunvis_texture->depth = 1;
+		lm->sunvis_texture->format = PTI_R8;
+		lm->sunvis_modified = false;
+	}
+}
+
 /*upload all lightmaps at the start to reduce lags*/
 static void BE_UploadLightmaps(qboolean force)
 {
@@ -4232,6 +4946,7 @@ static void BE_UploadLightmaps(qboolean force)
 		if (!lightmap[i])
 			continue;
 
+		BE_UploadSunPage(lightmap[i], i);
 		if (force && !lightmap[i]->external)
 		{
 			lightmap[i]->rectchange.l = 0;
@@ -4299,7 +5014,7 @@ static void VKBE_SetupLightCBuffer(dlight_t *dl, vec3_t colour, vec3_t axis[3])
 #ifdef RTLIGHTS
 	extern cvar_t gl_specular;
 #endif
-	vkcbuf_light_t *cbl = VKBE_AllocateStreamingSpace(DB_UBO, (sizeof(*cbl) + 0x0ff) & ~0xff, &shaderstate.ubo_light.buffer, &shaderstate.ubo_light.offset);
+	vkcbuf_light_t *cbl = VKBE_AllocateStreamingSpace(DB_UBO, VKBE_UniformSpan(sizeof(*cbl)), &shaderstate.ubo_light.buffer, &shaderstate.ubo_light.offset);
 	shaderstate.ubo_light.range = sizeof(*cbl);
 
 	if (!dl)
@@ -4359,14 +5074,52 @@ static void VKBE_SetupLightCBuffer(dlight_t *dl, vec3_t colour, vec3_t axis[3])
 }
 
 
+static void VKBE_SnowUniforms(vec4_t *settings)
+{
+	// Look up the same live controls that the GL program receives, not pipeline constants.
+	// This runs on the procedural seed entity only, never on individual flakes.
+	static const char *names[] = {"r_snow_range", "r_snow_speed", "r_snow_size", "r_snow_density",
+		"r_snow_alpha", "r_snow_sway", "r_snow_debug", "r_snow_wind", "r_snow_colour", "r_snow_maskxy", "r_snow_maskz"};
+	static const float defaults[] = {1024, 70, 3, 1, .85f, 18, 0};
+	unsigned int i;
+	for (i = 0; i < countof(names); i++)
+	{
+		cvar_t *var = Cvar_FindVar(names[i]);
+		if (i < countof(defaults))
+			settings[i >> 2][i & 3] = var ? var->value : defaults[i];
+		else if (var)
+			VectorCopy(var->vec4, settings[i - countof(defaults) + 2]);
+		else if (i == 8)
+			VectorSet(settings[3], 1, 1, 1);
+	}
+}
+
 //also updates the entity constant buffer
+// Recover perspective eye XY / depth from Vulkan's framebuffer coordinates.
+// Like GL the horizontal viewport axis is unchanged, but ftetransform flips Y.
+static void VKBE_FogRadial(vec4_t out)
+{
+	extern cvar_t r_fog_radial;
+	const float *p = r_refdef.m_projection_std;
+	const pxrect_t *v = &r_refdef.pxrect;
+	Vector4Set(out, 0, 0, 0, 0);
+	if (!r_refdef.globalfog.density || !r_fog_radial.ival ||
+		(r_fog_radial.ival == 1 && (!cl.worldmodel || !(cl.worldmodel->engineflags & MDLF_SOURCEBSP))) ||
+		v->width <= 0 || v->height <= 0 || !p[0] || !p[5] || p[11] != -1 || p[15] != 0)
+		return;
+	out[0] = 2.0f / (v->width * p[0]);
+	out[1] = -2.0f / (v->height * p[5]);
+	out[2] = (p[8] - 1.0f - 2.0f * v->x / v->width) / p[0];
+	out[3] = (p[9] + 1.0f + 2.0f * v->y / v->height) / p[5];
+}
+
 static void BE_RotateForEntity (const entity_t *fte_restrict e, const model_t *fte_restrict mod)
 {
 	int i;
 	float modelmatrix[16];
 	float *m = modelmatrix;
 	float *proj;
-	vkcbuf_entity_t *fte_restrict cbe = VKBE_AllocateStreamingSpace(DB_UBO, (sizeof(*cbe) + 0x0ff) & ~0xff, &shaderstate.ubo_entity.buffer, &shaderstate.ubo_entity.offset);
+	vkcbuf_entity_t *fte_restrict cbe = VKBE_AllocateStreamingSpace(DB_UBO, VKBE_UniformSpan(sizeof(*cbe)), &shaderstate.ubo_entity.buffer, &shaderstate.ubo_entity.offset);
 	shaderstate.ubo_entity.range = sizeof(*cbe);
 
 	shaderstate.curentity = e;
@@ -4532,17 +5285,23 @@ static void BE_RotateForEntity (const entity_t *fte_restrict e, const model_t *f
 	}
 
 	{
-		float modelview[16];
+		float modelview[16], modelinverse[16];
 		Matrix4_Multiply(r_refdef.m_view, m, modelview);
 		Matrix4_Multiply(proj, modelview, cbe->m_modelviewproj);
+		memcpy(cbe->m_model, m, sizeof(cbe->m_model));
+
+		// Streaming UBO memory may be uncached on the CPU. Compute the eye
+		// position from the local inverse rather than reading the UBO back.
+		if (!Matrix4_Invert(m, modelinverse))
+			Matrix4x4_Identity(modelinverse);
+		Matrix4x4_CM_Transform3(modelinverse, r_origin, cbe->e_eyepos);
+		memcpy(cbe->m_modelinv, modelinverse, sizeof(modelinverse));
 	}
-	memcpy(cbe->m_model, m, sizeof(cbe->m_model));
-	Matrix4_Invert(modelmatrix, cbe->m_modelinv);
-	Matrix4x4_CM_Transform3(cbe->m_modelinv, r_origin, cbe->e_eyepos);
 
 	cbe->e_time = shaderstate.curtime = r_refdef.time - shaderstate.curentity->shaderTime;
 
-	VectorCopy(e->light_avg, cbe->e_light_ambient);	cbe->pad1 = 0;
+	VectorCopy(e->light_avg, cbe->e_light_ambient);
+	cbe->e_unlit_exposure = (r_refdef.flags & RDF_NOWORLDMODEL) ? 1 : r_autoexposure_sky.value;
 	VectorCopy(e->light_dir, cbe->e_light_dir);		cbe->pad2 = 0;
 	VectorCopy(e->light_range, cbe->e_light_mul);	cbe->pad3 = 0;
 
@@ -4596,12 +5355,28 @@ static void BE_RotateForEntity (const entity_t *fte_restrict e, const model_t *f
 	else
 		Vector4Set(cbe->e_colourident, 1, 1, 1, e->shaderRGBAf[3]);
 
-	VectorCopy(r_refdef.globalfog.colour, cbe->w_fogcolours);
+	R_ExposedFogColour(cbe->w_fogcolours);
 	cbe->w_fogcolours[3] = r_refdef.globalfog.alpha;
 
 	cbe->w_fogdensity = r_refdef.globalfog.density;
 	cbe->w_fogdepthbias = r_refdef.globalfog.depthbias;
-	Vector2Set(cbe->pad7, 0, 0);
+	VKBE_FogRadial(cbe->w_fogradial);
+	// ftetransform maps GL-style clip depth into Vulkan's [0, 1]. For a
+	// non-oblique perspective view, device Z = x + y / forward distance.
+	cbe->w_depthprojection[0] = (1.0f - r_refdef.m_projection_std[10]) * 0.5f;
+	cbe->w_depthprojection[1] = r_refdef.m_projection_std[14] * 0.5f;
+	Vector4Set(cbe->w_source_sunlm, 0, 0, 0, 1);
+#ifdef RTLIGHTS
+	if (cl.worldmodel && cl.worldmodel->fromgame == fg_new)
+	{
+		extern cvar_t r_shadows_sunlm;
+		VectorCopy(r_shadows_sunlm.vec4, cbe->w_source_sunlm);
+		cbe->w_source_sunlm[3] = 1 << bound(0, gl_overbright.ival, 2);
+	}
+#endif
+	memset(cbe->snow_settings, 0, sizeof(cbe->snow_settings));
+	if (mod && (!strcmp(mod->name, "models/christmas/flakes.iqm") || !strcmp(mod->name, "models/snow/flakes.iqm")))
+		VKBE_SnowUniforms(cbe->snow_settings);
 
 	/*ndr = (e->flags & RF_DEPTHHACK)?0.333:1;
 	if (ndr != shaderstate.rc.depthrange)
@@ -4688,6 +5463,9 @@ void VKBE_RT_Destroy(struct vk_rendertarg *targ)
 	{
 		vkDestroyFramebuffer(vk.device, targ->framebuffer, vkallocationcb);
 		VK_DestroyVkTexture(&targ->depth);
+		VK_DestroyVkTexture(&targ->mscolour);
+		if (targ->externalimage)
+			targ->colour.image = VK_NULL_HANDLE; // own the view, not the imported image
 		VK_DestroyVkTexture(&targ->colour);
 	}
 	memset(targ, 0, sizeof(*targ));
@@ -4799,6 +5577,8 @@ void VKBE_RT_Gen(struct vk_rendertarg *targ, vk_image_t *colour, uint32_t width,
 	colour_imginfo.samples = VK_SAMPLE_COUNT_1_BIT;
 	colour_imginfo.tiling = VK_IMAGE_TILING_OPTIMAL;
 	colour_imginfo.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT|VK_IMAGE_USAGE_SAMPLED_BIT;
+	if (!targ->externalimage)
+		colour_imginfo.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
 	colour_imginfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 	colour_imginfo.queueFamilyIndexCount = 0;
 	colour_imginfo.pQueueFamilyIndices = NULL;
@@ -4810,7 +5590,9 @@ void VKBE_RT_Gen(struct vk_rendertarg *targ, vk_image_t *colour, uint32_t width,
 	else
 	{
 		VkAssert(vkCreateImage(vk.device, &colour_imginfo, vkallocationcb, &targ->colour.image));
-		DebugSetName(VK_OBJECT_TYPE_IMAGE, (uint64_t)targ->colour.image, "RT Colour");
+		DebugSetName(VK_OBJECT_TYPE_IMAGE, (uint64_t)targ->colour.image,
+			targ == &shaderstate.rt_reflection ? "Water Reflection Colour" :
+			targ == &shaderstate.rt_refraction ? "Water Refraction Colour" : "RT Colour");
 	}
 
 	depth_imginfo = colour_imginfo;
@@ -4825,7 +5607,9 @@ void VKBE_RT_Gen(struct vk_rendertarg *targ, vk_image_t *colour, uint32_t width,
 		VK_AllocateBindImageMemory(&targ->mscolour, true);
 	}
 	VkAssert(vkCreateImage(vk.device, &depth_imginfo, vkallocationcb, &targ->depth.image));
-	DebugSetName(VK_OBJECT_TYPE_IMAGE, (uint64_t)targ->depth.image, "RT Depth");
+	DebugSetName(VK_OBJECT_TYPE_IMAGE, (uint64_t)targ->depth.image,
+		targ == &shaderstate.rt_reflection ? "Water Reflection Depth" :
+		targ == &shaderstate.rt_refraction ? "Water Refraction Depth" : "RT Depth");
 
 	if (targ->externalimage)	//an external image is assumed to already have memory bound. don't allocate it elsewhere.
 		memset(&targ->colour.mem, 0, sizeof(targ->colour.mem));
@@ -4884,7 +5668,15 @@ void VKBE_RT_Gen(struct vk_rendertarg *targ, vk_image_t *colour, uint32_t width,
 		lmsampinfo.compareEnable = VK_FALSE;
 		VK_CreateSamplerInfo(&lmsampinfo, &targ->colour);
 
-		lmsampinfo.compareEnable = VK_TRUE;
+		if (targ == &shaderstate.rt_refraction)
+		{
+			// Water reads raw depth, not a shadow comparison. Depth formats
+			// are not required to support linear filtering.
+			lmsampinfo.minFilter = lmsampinfo.magFilter = VK_FILTER_NEAREST;
+			lmsampinfo.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+		}
+		else
+			lmsampinfo.compareEnable = VK_TRUE;
 		VK_CreateSamplerInfo(&lmsampinfo, &targ->depth);
 	}
 
@@ -5123,8 +5915,17 @@ void VKBE_RT_Gen_Cube(struct vk_rendertarg_cube *targ, uint32_t size, qboolean c
 	clearvalues[1].depthStencil.depth = 1;
 }
 
+// Ordinary offscreen targets own the colour texture later passes sample.
+// Cube faces, imported VR images and the swapchain are tracked separately.
+static qboolean BE_RTSampledColour(const struct vk_rendertarg *targ)
+{
+	return targ->q_colour.vkimage == &targ->colour &&
+		!(targ->rpassflags & (RP_PRESENTABLE | RP_VR));
+}
+
 void VKBE_RT_Begin(struct vk_rendertarg *targ)
 {
+	VkRenderPassBeginInfo begin;
 	if (vk.rendertarg == targ)
 		return;
 
@@ -5157,6 +5958,7 @@ void VKBE_RT_Begin(struct vk_rendertarg *targ)
 		inh.queryFlags = 0;
 		inh.pipelineStatistics = 0;
 		vkBeginCommandBuffer(targ->cbuf, &begininf);
+		VKBE_ResetPushState();
 	}
 #endif
 
@@ -5165,7 +5967,36 @@ void VKBE_RT_Begin(struct vk_rendertarg *targ)
 
 	VKBE_SelectMode(shaderstate.mode);
 
-	vkCmdBeginRenderPass(vk.rendertarg->cbuf, &targ->restartinfo, VK_SUBPASS_CONTENTS_INLINE);
+	if (vk.frame && vk.frame->profiletarget == targ)
+	{
+		vkCmdResetQueryPool(targ->cbuf, vk.frame->profilepool, 2, 2);
+		vkCmdWriteTimestamp(targ->cbuf, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, vk.frame->profilepool, 2);
+	}
+	begin = targ->restartinfo;
+	if (BE_RTSampledColour(targ) && !(targ->rpassflags & RP_MULTISAMPLE))
+	{
+		const VkPipelineStageFlags attachment = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+		const VkPipelineStageFlags shaders = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+		const VkAccessFlags colouraccess = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+		set_image_layout(targ->cbuf, targ->colour.image, VK_IMAGE_ASPECT_COLOR_BIT, targ->colour.layout,
+			targ->colour.layout == VK_IMAGE_LAYOUT_UNDEFINED ? 0 : VK_ACCESS_SHADER_READ_BIT,
+			shaders, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, colouraccess, attachment);
+		targ->colour.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+		if (begin.renderPass == VK_GetRenderPass(RP_FULLCLEAR | targ->rpassflags))
+		{
+			const VkPipelineStageFlags depthstages = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+			const VkAccessFlags depthaccess = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+			VkImageAspectFlags aspect = VK_IMAGE_ASPECT_DEPTH_BIT;
+			if (vk.depthformat == VK_FORMAT_D16_UNORM_S8_UINT || vk.depthformat == VK_FORMAT_D24_UNORM_S8_UINT || vk.depthformat == VK_FORMAT_D32_SFLOAT_S8_UINT)
+				aspect |= VK_IMAGE_ASPECT_STENCIL_BIT;
+			set_image_layout(targ->cbuf, targ->depth.image, aspect, targ->depth.layout,
+				targ->depth.layout == VK_IMAGE_LAYOUT_UNDEFINED ? 0 : depthaccess, depthstages,
+				VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, depthaccess, depthstages);
+			begin.renderPass = VK_GetRenderPass(RP_FULLCLEAR | RP_ATTACHMENTS_READY | targ->rpassflags);
+		}
+		targ->depth.layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+	}
+	vkCmdBeginRenderPass(targ->cbuf, &begin, VK_SUBPASS_CONTENTS_INLINE);
 	//future reuse shouldn't clear stuff
 	if (targ->restartinfo.clearValueCount)
 	{
@@ -5206,6 +6037,23 @@ void VKBE_RT_End(struct vk_rendertarg *targ)
 #else
 	shaderstate.rc.activepipeline = VK_NULL_HANDLE;
 	vkCmdEndRenderPass(targ->cbuf);
+	if (BE_RTSampledColour(targ))
+	{
+		// MSAA's resolve attachment already has this final layout in the
+		// render pass; track it for the descriptor without transitioning twice.
+		if (!(targ->rpassflags & RP_MULTISAMPLE))
+			set_image_layout(targ->cbuf, targ->colour.image, VK_IMAGE_ASPECT_COLOR_BIT,
+				VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+				VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+				VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+		targ->colour.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+	}
+	if (vk.frame && vk.frame->profiletarget == targ)
+	{
+		vkCmdWriteTimestamp(targ->cbuf, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, vk.frame->profilepool, 3);
+		vk.frame->profilescenerecorded = true;
+		vk.frame->profiletarget = NULL;
+	}
 	vkEndCommandBuffer(targ->cbuf);
 
 	VK_Submit_Work(targ->cbuf, VK_NULL_HANDLE, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_NULL_HANDLE, VK_NULL_HANDLE, NULL, NULL);
@@ -5216,11 +6064,180 @@ void VKBE_RT_End(struct vk_rendertarg *targ)
 	VKBE_SelectMode(shaderstate.mode);
 }
 
+static void BE_WaterViewport(pxrect_t rect)
+{
+	VkViewport viewport = {rect.x, rect.y, rect.width, rect.height, 0, 1};
+	VkRect2D scissor = {{rect.x, rect.y}, {rect.width, rect.height}};
+	vkCmdSetViewport(vk.rendertarg->cbuf, 0, 1, &viewport);
+	vkCmdSetScissor(vk.rendertarg->cbuf, 0, 1, &scissor);
+}
+
+// The scene is paused exactly once around the sampled offscreen targets.
+// Record into its command buffer so draw A reads capture A before B can
+// overwrite it. Leave independent RTT, bloom and cube passes on their own path.
+static void BE_WaterCapture(struct vk_rendertarg *targ, batch_t *batch, int type, qboolean reflectnoents, qbyte *waterpvs, qboolean sourcewater, qboolean sharedwater)
+{
+	struct vk_rendertarg *scene = vk.rendertarg;
+	VkCommandBuffer cmd = scene->cbuf;
+	const VkPipelineStageFlags colourstage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+	const VkPipelineStageFlags depthstages = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+	const VkPipelineStageFlags shaderstages = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+	VkImageAspectFlags depthaspect = VK_IMAGE_ASPECT_DEPTH_BIT;
+	vrect_t viewrect = r_refdef.vrect;
+	pxrect_t pixels = r_refdef.pxrect;
+	VkRenderPassBeginInfo begin = targ->restartinfo;
+	const VkAccessFlags colouraccess = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+	const VkAccessFlags depthaccess = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+	const unsigned int kind = type != 1;
+	const unsigned int query = 4 + kind*2;
+	const qboolean profile = vk.frame && vk.frame->profileactive && !(vk.frame->profilewatermask & (1u << kind));
+	double start = 0;
+
+	if (profile)
+	{
+		start = Sys_DoubleTime();
+		vkCmdResetQueryPool(cmd, vk.frame->profilepool, query, 2);
+		vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, vk.frame->profilepool, query);
+	}
+	// Wait for prior draws sampling the targets, even when clearing both.
+	if (vk.depthformat == VK_FORMAT_D16_UNORM_S8_UINT || vk.depthformat == VK_FORMAT_D24_UNORM_S8_UINT || vk.depthformat == VK_FORMAT_D32_SFLOAT_S8_UINT)
+		depthaspect |= VK_IMAGE_ASPECT_STENCIL_BIT;
+	set_image_layout(cmd, targ->colour.image, VK_IMAGE_ASPECT_COLOR_BIT, targ->colour.layout,
+		targ->colour.layout == VK_IMAGE_LAYOUT_UNDEFINED ? 0 : VK_ACCESS_SHADER_READ_BIT | colouraccess,
+		shaderstages | colourstage, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, colouraccess, colourstage);
+	set_image_layout(cmd, targ->depth.image, depthaspect, targ->depth.layout,
+		targ->depth.layout == VK_IMAGE_LAYOUT_UNDEFINED ? 0 : VK_ACCESS_SHADER_READ_BIT | depthaccess,
+		shaderstages | depthstages, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, depthaccess, depthstages);
+	targ->depth.layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+	begin.renderPass = VK_GetRenderPass(RP_FULLCLEAR | RP_ATTACHMENTS_READY | targ->rpassflags);
+
+	targ->cbuf = cmd;
+	vk.rendertarg = targ;
+	vid.fbpwidth = targ->width;
+	vid.fbpheight = targ->height;
+	r_refdef.vrect = (vrect_t){.width = targ->width, .height = targ->height};
+	r_refdef.pxrect = (pxrect_t){.width = targ->width, .height = targ->height, .maxheight = targ->height};
+	shaderstate.rc.activepipeline = VK_NULL_HANDLE;
+	VKBE_SelectMode(shaderstate.mode);
+	vkCmdBeginRenderPass(cmd, &begin, VK_SUBPASS_CONTENTS_INLINE);
+	BE_WaterViewport(r_refdef.pxrect);
+	R_DrawPortal(batch, cl.worldmodel->batches, NULL, type, reflectnoents, waterpvs, sourcewater, sharedwater);
+	if (R2D_Flush)
+		R2D_Flush();
+	vkCmdEndRenderPass(cmd);
+
+	set_image_layout(cmd, targ->colour.image, VK_IMAGE_ASPECT_COLOR_BIT,
+		VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, colourstage,
+		VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_SHADER_READ_BIT, shaderstages);
+	targ->colour.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+	if (targ == &shaderstate.rt_refraction)
+	{
+		set_image_layout(cmd, targ->depth.image, depthaspect,
+			VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, depthstages,
+			VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, VK_ACCESS_SHADER_READ_BIT, shaderstages);
+		targ->depth.layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+	}
+	if (profile)
+	{
+		vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, vk.frame->profilepool, query+1);
+		vk.frame->profilewatercpu[kind] = (Sys_DoubleTime() - start) * 1000.0;
+		vk.frame->profilewatermask |= 1u << kind;
+	}
+
+	vk.rendertarg = scene;
+	vid.fbpwidth = scene->width;
+	vid.fbpheight = scene->height;
+	r_refdef.vrect = viewrect;
+	r_refdef.pxrect = pixels;
+}
+
+static void BE_WaterMeshCentre(const mesh_t *mesh, vec3_t point)
+{
+	int j;
+	VectorClear(point);
+	for (j = 0; j < mesh->numvertexes; j++)
+		VectorAdd(point, mesh->xyz_array[j], point);
+	VectorScale(point, 1.0f/mesh->numvertexes, point);
+}
+
+static qbyte *BE_WaterPVS(batch_t *batch, const plane_t *plane, pvsbuffer_t *vis, qboolean sourcemesh, qboolean reflect)
+{
+	model_t *world = cl.worldmodel;
+	qbyte *row = NULL;
+	int i;
+	// Source's combined batches can span heights. Offset from each mesh's
+	// own plane and merge each cluster at most once, as the GL view does.
+	qbyte clusters[VK_WATER_PVS_BYTES];
+	const size_t clusterbytes = world->numclusters > 0 ? ((size_t)world->numclusters+7)/8 : 0;
+	const qboolean dedup = sourcemesh && clusterbytes && clusterbytes <= sizeof(clusters);
+	if (dedup)
+		memset(clusters, 0, clusterbytes);
+	for (i = batch->firstmesh; i < batch->meshes; i++)
+	{
+		const mesh_t *mesh = batch->mesh[i];
+		vec3_t point;
+		int cluster;
+		if (!mesh || !mesh->xyz_array || !mesh->numvertexes || (reflect && !mesh->normals_array))
+			continue;
+		BE_WaterMeshCentre(mesh, point);
+		if (sourcemesh && mesh->normals_array)
+			VectorMA(point, reflect ? 0.1f : -0.1f, mesh->normals_array[0], point);
+		else
+		{
+			float push = DotProduct(point, plane->normal) - plane->dist;
+			push += 0.1;
+			VectorMA(point, push, plane->normal, point);
+		}
+		cluster = world->funcs.ClusterForPoint(world, point, NULL);
+		if (dedup && cluster >= 0 && cluster < world->numclusters)
+		{
+			const int idx = cluster >> 3;
+			const int bit = 1 << (cluster & 7);
+			if (clusters[idx] & bit)
+				continue;
+			clusters[idx] |= bit;
+		}
+		row = world->funcs.ClusterPVS(world, cluster, vis, row ? PVM_MERGE : PVM_REPLACE);
+	}
+	return row;
+}
+
+static qboolean BE_WaterSameKey(const struct vk_water_key *a, const struct vk_water_key *b)
+{
+	return VectorCompare(a->plane.normal, b->plane.normal) && a->plane.dist == b->plane.dist &&
+		a->width == b->width && a->height == b->height && a->type == b->type && a->mode == b->mode &&
+		a->area == b->area && a->cluster == b->cluster && a->cluster2 == b->cluster2 &&
+		a->contents == b->contents && a->noents == b->noents;
+}
+
+static qboolean BE_WaterKey(batch_t *batch, struct vk_water_key *key)
+{
+	extern cvar_t r_waterviews;
+	model_t *world = cl.worldmodel;
+	const mesh_t *mesh = batch->mesh[batch->firstmesh];
+	if (!r_waterviews.ival || !world || world->fromgame != fg_new || !world->funcs.InfoForPoint ||
+		batch->ent != &r_worldentity || batch->buildmeshes || (batch->shader->flags & (SHADER_AGEN_PORTAL | SHADER_HASPORTAL)) ||
+		r_refdef.forcevis || r_voidview || !mesh || !mesh->xyz_array || !mesh->numvertexes)
+		return false;
+	if (mesh->normals_array)
+		VectorCopy(mesh->normals_array[0], key->plane.normal);
+	else
+		VectorSet(key->plane.normal, 0, 0, 1);
+	key->plane.dist = DotProduct(mesh->xyz_array[0], key->plane.normal);
+	return DotProduct(r_refdef.vieworg, key->plane.normal) - key->plane.dist >= -r_refdef.mindist;
+}
+
 static qboolean BE_GenerateRefraction(batch_t *batch, shader_t *bs)
 {
+	extern cvar_t r_refract_fbo, r_waterforcereflectentities;
+	struct vk_rendertarg *scene = vk.rendertarg;
+	unsigned int need = bs->flags;
+	qboolean reflection, refraction, texcapture, drawreflect, drawrefract, eligible, noents, sourcewater;
+	struct vk_water_key reflect = {0}, refract = {0};
+	qbyte *waterpvs = NULL;
+	batch_t *shared = NULL;
 	float oldil;
 	int oldbem;
-//	struct vk_rendertarg *targ;
 	//these flags require rendering some view as an fbo
 	if (r_refdef.recurse)
 		return false;
@@ -5230,51 +6247,122 @@ static qboolean BE_GenerateRefraction(batch_t *batch, shader_t *bs)
 		return false;
 	oldbem = shaderstate.mode;
 	oldil = shaderstate.identitylighting;
-//	targ = vk.rendertarg;
 
-	if (bs->flags & SHADER_HASREFLECT)
+#ifdef GLQUAKE
+	if (sourcewaterview && !r_refdef.recurse && !R_SourceWaterViewBatch(batch, &shared, &bs, &need))
+		return false;
+#endif
+	if (shared)
+		batch = shared;
+	sourcewater = cl.worldmodel && cl.worldmodel->fromgame == fg_new &&
+		!!(need & SHADER_HASREFRACTDEPTH) && !(need & (SHADER_HASPORTAL | SHADER_HASRIPPLEMAP));
+	reflection = !!(need & SHADER_HASREFLECT);
+	refraction = !!(need & (SHADER_HASREFRACT | SHADER_HASREFRACTDEPTH));
+	texcapture = refraction && (r_refract_fbo.ival || (need & SHADER_HASREFRACTDEPTH));
+	drawreflect = reflection;
+	drawrefract = texcapture;
+	noents = bs->reflectnoents && !r_waterforcereflectentities.ival;
+#ifdef GLQUAKE
+	if (shared)
 	{
-		vrect_t orect = r_refdef.vrect;
-		pxrect_t oprect = r_refdef.pxrect;
-
-		r_refdef.vrect.x = 0;
-		r_refdef.vrect.y = 0;
-		r_refdef.vrect.width = max(1, vid.fbvwidth*bs->portalfboscale);
-		r_refdef.vrect.height = max(1, vid.fbvheight*bs->portalfboscale);
-		VKBE_RT_Gen(&shaderstate.rt_reflection, NULL, r_refdef.vrect.width, r_refdef.vrect.height, false, RT_IMAGEFLAGS);
-		VKBE_RT_Begin(&shaderstate.rt_reflection);
-		R_DrawPortal(batch, cl.worldmodel->batches, NULL, 1);
-		VKBE_RT_End(&shaderstate.rt_reflection);
-		r_refdef.vrect = orect;
-		r_refdef.pxrect = oprect;
+		drawreflect = reflection && !(sourcewaterheld & SHADER_HASREFLECT);
+		drawrefract = texcapture && !(sourcewaterheld & SHADER_HASREFRACTDEPTH);
 	}
-	if (bs->flags & (SHADER_HASREFRACT|SHADER_HASREFRACTDEPTH))
+#endif
+	eligible = !shared && (reflection || texcapture) && BE_WaterKey(batch, &reflect);
+	if (eligible)
 	{
-		extern cvar_t r_refract_fbo;
-		if (r_refract_fbo.ival || (bs->flags & SHADER_HASREFRACTDEPTH))
+		model_t *world = cl.worldmodel;
+		refract.plane = reflect.plane;
+		if (reflection)
 		{
-			vrect_t ovrect = r_refdef.vrect;
-			pxrect_t oprect = r_refdef.pxrect;
-
-			r_refdef.vrect.x = 0;
-			r_refdef.vrect.y = 0;
-			r_refdef.vrect.width = vid.fbvwidth/2;
-			r_refdef.vrect.height = vid.fbvheight/2;
-			VKBE_RT_Gen(&shaderstate.rt_refraction, NULL, r_refdef.vrect.width, r_refdef.vrect.height, false, RT_IMAGEFLAGS);
-			VKBE_RT_Begin(&shaderstate.rt_refraction);
-			R_DrawPortal(batch, cl.worldmodel->batches, NULL, ((bs->flags & SHADER_HASREFRACTDEPTH)?3:2));	//fixme
-			VKBE_RT_End(&shaderstate.rt_refraction);
-			r_refdef.vrect = ovrect;
-			r_refdef.pxrect = oprect;
-
-			shaderstate.tex_refraction = &shaderstate.rt_refraction.q_colour;
+			vec3_t point;
+			unsigned int contents2;
+			int area2;
+			BE_WaterMeshCentre(batch->mesh[batch->firstmesh], point);
+			world->funcs.InfoForPoint(world, point, &reflect.area, &reflect.cluster, &reflect.contents);
+			point[2] += reflect.contents ? 16 : -16;
+			world->funcs.InfoForPoint(world, point, &area2, &reflect.cluster2, &contents2);
+			if (contents2 & FTECONTENTS_SOLID)
+				reflect.cluster2 = reflect.cluster;
+			reflect.width = max(1, vid.fbvwidth*bs->portalfboscale);
+			reflect.height = max(1, vid.fbvheight*bs->portalfboscale);
+			reflect.mode = oldbem;
+			reflect.noents = noents;
+			drawreflect = !waterreuse.reflectvalid || !BE_WaterSameKey(&reflect, &waterreuse.reflect);
 		}
-		else
+		if (texcapture && world->pvsbytes && world->pvsbytes <= sizeof(waterreuse.scratch) &&
+			world->funcs.ClusterPVS && world->funcs.ClusterForPoint && !r_novis.ival)
 		{
-			R_DrawPortal(batch, cl.worldmodel->batches, NULL, 3);
-			T_Gen_CurrentRender();
-			shaderstate.tex_refraction = shaderstate.tex_currentrender;
+			plane_t flipped;
+			pvsbuffer_t vis;
+			VectorNegate(refract.plane.normal, flipped.normal);
+			flipped.dist = -refract.plane.dist;
+			memset(waterreuse.scratch, 0, world->pvsbytes);
+			vis.buffer = waterreuse.scratch;
+			vis.buffersize = sizeof(waterreuse.scratch);
+			waterpvs = BE_WaterPVS(batch, &flipped, &vis, sourcewater && batch->ent == &r_worldentity, false);
+			refract.width = max(1, vid.fbvwidth/2);
+			refract.height = max(1, vid.fbvheight/2);
+			refract.type = (bs->flags & SHADER_HASREFRACTDEPTH) ? 3 : 2;
+			refract.mode = oldbem;
+			if (waterpvs)
+				drawrefract = !waterreuse.refractvalid || !BE_WaterSameKey(&refract, &waterreuse.refract) ||
+					memcmp(waterpvs, waterreuse.pvs, world->pvsbytes);
 		}
+	}
+	if (developer.ival > 1 && !(host_framecount % 60) && ((reflection && !drawreflect) || (texcapture && !drawrefract)))
+		Con_Printf("[vk water reuse] frame %i reflection %u refraction %u\n", host_framecount, reflection && !drawreflect, texcapture && !drawrefract);
+
+	if (drawreflect || drawrefract)
+	{
+		VkMemoryBarrier resume = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+		const VkPipelineStageFlags stages = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+			VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+		if (R2D_Flush)
+			R2D_Flush();
+		vkCmdEndRenderPass(scene->cbuf);
+		if (drawreflect)
+		{
+			VKBE_RT_Gen(&shaderstate.rt_reflection, NULL, max(1, vid.fbvwidth*bs->portalfboscale),
+				max(1, vid.fbvheight*bs->portalfboscale), true, RT_IMAGEFLAGS);
+			BE_WaterCapture(&shaderstate.rt_reflection, batch, 1, noents, NULL, sourcewater, shared != NULL);
+#ifdef GLQUAKE
+			sourcewaterheld &= ~SHADER_HASREFLECT;
+			if (shared)
+				sourcewaterheld |= SHADER_HASREFLECT;
+#endif
+			waterreuse.reflectvalid = eligible;
+			waterreuse.reflect = reflect;
+		}
+		if (drawrefract)
+		{
+			VKBE_RT_Gen(&shaderstate.rt_refraction, NULL, max(1, vid.fbvwidth/2), max(1, vid.fbvheight/2), true, RT_IMAGEFLAGS);
+			BE_WaterCapture(&shaderstate.rt_refraction, batch, (need & SHADER_HASREFRACTDEPTH) ? 3 : 2, false, waterpvs, sourcewater, shared != NULL);
+#ifdef GLQUAKE
+			sourcewaterheld &= ~SHADER_HASREFRACTDEPTH;
+			if (shared)
+				sourcewaterheld |= SHADER_HASREFRACTDEPTH;
+#endif
+			waterreuse.refractvalid = waterpvs != NULL;
+			waterreuse.refract = refract;
+			if (waterpvs)
+				memcpy(waterreuse.pvs, waterpvs, cl.worldmodel->pvsbytes);
+		}
+		// The resumed scene loads its colour and depth, including MSAA attachments.
+		resume.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+		resume.dstAccessMask = resume.srcAccessMask | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
+		vkCmdPipelineBarrier(scene->cbuf, stages, stages, 0, 1, &resume, 0, NULL, 0, NULL);
+		shaderstate.rc.activepipeline = VK_NULL_HANDLE;
+		vkCmdBeginRenderPass(scene->cbuf, &scene->restartinfo, VK_SUBPASS_CONTENTS_INLINE);
+		BE_WaterViewport(r_refdef.pxrect);
+	}
+	if (texcapture)
+		shaderstate.tex_refraction = &shaderstate.rt_refraction.q_colour;
+	else if (refraction)
+	{
+		R_DrawPortal(batch, cl.worldmodel->batches, NULL, 3, false, NULL, false, false);
+		shaderstate.tex_refraction = T_Gen_CurrentRender() ? shaderstate.tex_currentrender : r_nulltex;
 	}
 	/*
 	if (bs->flags & SHADER_HASRIPPLEMAP)
@@ -5336,6 +6424,10 @@ static qboolean BE_GenerateRefraction(batch_t *batch, shader_t *bs)
 	return true;
 }
 
+// The primary overview clears its own viewport. Nested captures still draw
+// their normal sky and cannot reset the parent's overview decision.
+static qboolean vk_voidoverview;
+
 static void BE_SubmitMeshesSortList(batch_t *sortlist)
 {
 	batch_t *batch;
@@ -5353,6 +6445,8 @@ static void BE_SubmitMeshesSortList(batch_t *sortlist)
 
 		if (batch->shader->flags & SHADER_SKY)
 		{
+			if (vk_voidoverview && !r_refdef.recurse)
+				continue;
 			if (shaderstate.mode == BEM_STANDARD || shaderstate.mode == BEM_DEPTHDARK)
 			{
 				if (R_DrawSkyChain (batch))
@@ -5366,7 +6460,14 @@ static void BE_SubmitMeshesSortList(batch_t *sortlist)
 			if (!BE_GenerateRefraction(batch, batch->shader))
 				continue;
 
-		VKBE_SubmitBatch(batch);
+		if (vk_draw_census.ival)
+		{
+			vk_census_list = sortlist;
+			VKBE_SubmitBatch(batch);
+			vk_census_list = NULL;
+		}
+		else
+			VKBE_SubmitBatch(batch);
 	}
 }
 
@@ -5500,7 +6601,7 @@ static void TransformDir(vec3_t in, vec3_t planea[3], vec3_t viewa[3], vec3_t re
 
 void R_ObliqueNearClip(float *viewmat, mplane_t *wplane);
 void CL_DrawDebugPlane(float *normal, float dist, float r, float g, float b, qboolean enqueue);
-static void R_DrawPortal(batch_t *batch, batch_t **blist, batch_t *depthmasklist[2], int portaltype)
+static void R_DrawPortal(batch_t *batch, batch_t **blist, batch_t *depthmasklist[2], int portaltype, qboolean reflectnoents, qbyte *waterpvs, qboolean sourcewater, qboolean sharedwater)
 {
 	entity_t *view;
 	plane_t plane, oplane;
@@ -5518,7 +6619,7 @@ static void R_DrawPortal(batch_t *batch, batch_t **blist, batch_t *depthmasklist
 	if (r_refdef.recurse >= R_MAX_RECURSE-1)
 		return;
 
-	if (!mesh->xyz_array)
+	if (!mesh || !mesh->xyz_array || !mesh->numvertexes)
 		return;
 
 	if (!mesh->normals_array)
@@ -5564,9 +6665,29 @@ static void R_DrawPortal(batch_t *batch, batch_t **blist, batch_t *depthmasklist
 		return;
 
 	TRACE(("R_DrawPortal: portal type %i\n", portaltype));
+	if (developer.ival > 1 && !(host_framecount % 60) &&
+		(vk.rendertarg == &shaderstate.rt_reflection || vk.rendertarg == &shaderstate.rt_refraction))
+		Con_Printf("[vk water capture] frame %i type %i plane %.3f %.3f %.3f %.3f\n",
+			host_framecount, portaltype, plane.normal[0], plane.normal[1], plane.normal[2], plane.dist);
 
 	oldrefdef = r_refdef;
 	r_refdef.recurse+=1;
+
+	// Capture targets are independent of the primary view's 3D-sky result.
+	if (sourcewater || portaltype == 1)
+		r_refdef.flags &= ~RDF_SKIPSKY;
+	r_refdef.capturekind = portaltype;
+	if (portaltype == 1)
+	{
+		// Source water without $reflectentities draws only world geometry in
+		// the reflection. The VBSP walk skips props, and batching skips the
+		// already-visible entities; the caller's refdef is restored below.
+		if (reflectnoents)
+		{
+			r_refdef.flags |= RDF_NOENTS;
+			r_refdef.firstvisedict = cl_numvisedicts;
+		}
+	}
 
 	r_refdef.externalview = true;
 
@@ -5578,10 +6699,14 @@ static void R_DrawPortal(batch_t *batch, batch_t **blist, batch_t *depthmasklist
 		R_MirrorMatrix(&plane);
 		Matrix4x4_CM_ModelViewMatrixFromAxis(vmat, vpn, vright, vup, r_refdef.vieworg);
 
-		VectorCopy(mesh->xyz_array[0], r_refdef.pvsorigin);
-		for (i = 1; i < mesh->numvertexes; i++)
-			VectorAdd(r_refdef.pvsorigin, mesh->xyz_array[i], r_refdef.pvsorigin);
-		VectorScale(r_refdef.pvsorigin, 1.0/mesh->numvertexes, r_refdef.pvsorigin);
+		BE_WaterMeshCentre(mesh, r_refdef.pvsorigin);
+		if (sharedwater && cl.worldmodel && cl.worldmodel->pvsbytes &&
+			cl.worldmodel->funcs.ClusterPVS && cl.worldmodel->funcs.ClusterForPoint && !r_novis.ival)
+		{
+			newvis.buffer = alloca(newvis.buffersize = cl.worldmodel->pvsbytes);
+			r_refdef.forcedvis = BE_WaterPVS(batch, &plane, &newvis, true, true);
+			r_refdef.forcevis = r_refdef.forcedvis != NULL;
+		}
 		break;
 	
 	case 2:	/*fbo refraction (fucked depth, working clip plane)*/
@@ -5594,34 +6719,25 @@ static void R_DrawPortal(batch_t *batch, batch_t **blist, batch_t *depthmasklist
 		//use the player's origin for r_viewleaf, because there's not much we can do anyway*/
 		VectorCopy(r_origin, r_refdef.pvsorigin);
 
-		if (cl.worldmodel && cl.worldmodel->funcs.ClusterPVS && !r_novis.ival)
+		if (cl.worldmodel && cl.worldmodel->pvsbytes && cl.worldmodel->funcs.ClusterPVS && cl.worldmodel->funcs.ClusterForPoint && !r_novis.ival)
 		{
-			int clust, i, j;
-			float d;
-			vec3_t point;
-			r_refdef.forcevis = true;
-			r_refdef.forcedvis = NULL;
-			newvis.buffer = alloca(newvis.buffersize=cl.worldmodel->pvsbytes);
-			for (i = batch->firstmesh; i < batch->meshes; i++)
+			if (waterpvs)
+				r_refdef.forcedvis = waterpvs;
+			else
 			{
-				mesh = batch->mesh[i];
-				VectorClear(point);
-				for (j = 0; j < mesh->numvertexes; j++)
-					VectorAdd(point, mesh->xyz_array[j], point);
-				VectorScale(point, 1.0f/mesh->numvertexes, point);
-				d = DotProduct(point, plane.normal) - plane.dist;
-				d += 0.1;	//an epsilon on the far side
-				VectorMA(point, d, plane.normal, point);
-
-				clust = cl.worldmodel->funcs.ClusterForPoint(cl.worldmodel, point, NULL);
-				if (i == batch->firstmesh)
-					r_refdef.forcedvis = cl.worldmodel->funcs.ClusterPVS(cl.worldmodel, clust, &newvis, PVM_REPLACE);
-				else
-					r_refdef.forcedvis = cl.worldmodel->funcs.ClusterPVS(cl.worldmodel, clust, &newvis, PVM_MERGE);
+				newvis.buffer = alloca(newvis.buffersize=cl.worldmodel->pvsbytes);
+				r_refdef.forcedvis = BE_WaterPVS(batch, &plane, &newvis, sourcewater && batch->ent == &r_worldentity, false);
 			}
-//			memset(newvis, 0xff, pvsbytes);
+			r_refdef.forcevis = r_refdef.forcedvis != NULL;
 		}
 		Matrix4x4_CM_ModelViewMatrixFromAxis(vmat, vpn, vright, vup, r_refdef.vieworg);
+#ifdef GLQUAKE
+		if (sourcewater && R_SourceRefractIntoAir(&oldrefdef, batch, portaltype, &plane))
+		{
+			CL_BlendFog(&r_refdef.globalfog, &cl.oldfog[FOGTYPE_AIR], realtime, &cl.fog[FOGTYPE_AIR]);
+			r_refdef.sourcewaterfog = false;
+		}
+#endif
 		break;
 
 	case 0:		/*q3 portal*/
@@ -5885,7 +7001,7 @@ static void BE_SubmitMeshesPortals(batch_t **worldlist, batch_t *dynamiclist)
 				}
 				VKBE_SelectMode(BEM_STANDARD);
 
-				R_DrawPortal(batch, worldlist, NULL, 0);
+				R_DrawPortal(batch, worldlist, NULL, 0, false, NULL, false, false);
 
 				{
 					VkClearAttachment clr;
@@ -5912,10 +7028,13 @@ static void BE_SubmitMeshesPortals(batch_t **worldlist, batch_t *dynamiclist)
 
 void VKBE_SubmitMeshes (batch_t **worldbatches, batch_t **blist, int first, int stop)
 {
+	extern void R_SkyboxSortBegin(void);
 	int i;
 
 	for (i = first; i < stop; i++)
 	{
+		if (i == SHADER_SORT_SKY)
+			R_SkyboxSortBegin();
 		if (worldbatches)
 		{
 			if (i == SHADER_SORT_PORTAL  && !r_refdef.recurse)
@@ -6030,7 +7149,7 @@ void VKBE_RenderShadowBuffer(struct vk_shadowbuffer *buf)
 
 	vkCmdBindVertexBuffers(vk.rendertarg->cbuf, 0, 1, &buf->vbuffer, &buf->voffset);
 	vkCmdBindIndexBuffer(vk.rendertarg->cbuf, buf->ibuffer, buf->ioffset, VK_INDEX_TYPE);
-	if (BE_SetupMeshProgram(depthonlyshader->prog, depthonlyshader->passes, 0, buf->numindicies))
+	if (BE_SetupMeshProgram(depthonlyshader->prog, depthonlyshader->passes, 0, buf->numindicies, 0))
 		vkCmdDrawIndexed(vk.rendertarg->cbuf, buf->numindicies, 1, 0, 0, 0);
 }
 
@@ -6187,6 +7306,7 @@ qboolean VKBE_BeginShadowmap(qboolean isspot, uint32_t width, uint32_t height)
 		rpass.pClearValues = &clearval;
 		vkCmdBeginRenderPass(vk.rendertarg->cbuf, &rpass, VK_SUBPASS_CONTENTS_INLINE);
 	}
+	shaderstate.shadowpass = true;
 	shaderstate.currentshadowmap->vkimage->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;	//renderpass should transition it for us.
 
 	//viewport+scissor will be done elsewhere
@@ -6204,6 +7324,7 @@ void VKBE_DoneShadows(void)
 	//we've rendered the shadowmap, but now we need to blit it to the screen
 	//so set stuff back to the main view. FIXME: do these in batches to ease the load on tilers.
 	vkCmdEndRenderPass(vk.rendertarg->cbuf);
+	shaderstate.shadowpass = false;
 
 	/*if (altqueue)
 	{
@@ -6273,11 +7394,24 @@ void VKBE_BeginShadowmapFace(void)
 	wrekt.extent.width = viewport.width;
 	wrekt.extent.height = viewport.height;
 	vkCmdSetScissor(vk.rendertarg->cbuf, 0, 1, &wrekt);
-
-	//shadowmaps never multisample...
-	shaderstate.modepermutation &= ~(PERMUTATION_BEM_MULTISAMPLE|PERMUTATION_BEM_FP16|PERMUTATION_BEM_VR);
 }
 #endif
+
+static void BE_ClearView(qboolean colour)
+{
+	VkClearAttachment clear[2] = {{0}};
+	VkClearRect rect = {0};
+	clear[0].aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+	clear[0].clearValue.depthStencil.depth = 1;
+	clear[1].aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+	clear[1].clearValue.color.float32[3] = 1;
+	rect.rect.offset.x = r_refdef.pxrect.x;
+	rect.rect.offset.y = r_refdef.pxrect.y;
+	rect.rect.extent.width = r_refdef.pxrect.width;
+	rect.rect.extent.height = r_refdef.pxrect.height;
+	rect.layerCount = 1;
+	vkCmdClearAttachments(vk.rendertarg->cbuf, colour ? 2 : 1, clear, 1, &rect);
+}
 
 void VKBE_DrawWorld (batch_t **worldbatches)
 {
@@ -6300,6 +7434,21 @@ void VKBE_DrawWorld (batch_t **worldbatches)
 
 	if (!r_refdef.recurse)
 	{
+		if (vk_draw_census.ival && worldbatches && !(r_refdef.flags & RDF_NOWORLDMODEL))
+		{
+			vk_census_views++;
+			vk_prop_run_serial++;
+		}
+		vk_voidoverview = r_voidview && worldbatches && !r_secondaryview && cl.splitclients <= 1 &&
+			r_refdef.stereomethod == STEREO_OFF && !(r_refdef.flags & RDF_NOWORLDMODEL) &&
+			(!*r_refdef.rt_destcolour[0].texname || !strcmp(r_refdef.rt_destcolour[0].texname, "megascreeny"));
+		if (vk_voidoverview)
+			BE_ClearView(true);
+		waterreuse.reflectvalid = waterreuse.refractvalid = false;
+#ifdef GLQUAKE
+		sourcewaterview = false;
+		sourcewaterheld = 0;
+#endif
 		if (shaderstate.wbatch > shaderstate.maxwbatches)
 		{
 			int newm = shaderstate.wbatch;
@@ -6318,8 +7467,35 @@ void VKBE_DrawWorld (batch_t **worldbatches)
 	BE_GenModelBatches(batches, shaderstate.curdlight, BEM_STANDARD, r_refdef.scenevis, r_refdef.sceneareas);
 
 	BE_UploadLightmaps(false);
+	if (!r_refdef.recurse && !vk_voidoverview && worldbatches && !(r_refdef.flags & RDF_WORLDONLY) &&
+		r_refdef.skyroom_enabled && !r_refdef.skyroom_noleafsky)
+	{
+		extern qboolean R_DrawSkyroom(shader_t *skyshader);
+		batch_t *sky;
+		for (sky = worldbatches[SHADER_SORT_SKY]; sky; sky = sky->next)
+		{
+			if (sky->meshes > sky->firstmesh && R_DrawSkyroom(sky->shader))
+			{
+				BE_ClearView(false);
+				if (developer.ival > 1)
+					Con_Printf("Vulkan: rendered Source sky camera\n");
+				// The nested view left a different entity UBO bound. Let the first
+				// outer batch build its UBO after restoring outer lighting below.
+				shaderstate.curentity = NULL;
+				r_refdef.flags |= RDF_SKIPSKY;
+				break;
+			}
+		}
+	}
 	if (r_refdef.scenevis)
 	{
+#ifdef GLQUAKE
+		if (!r_refdef.recurse && worldbatches && cl.worldmodel && cl.worldmodel->fromgame == fg_new)
+		{
+			R_SourceWaterViewBegin(worldbatches);
+			sourcewaterview = true;
+		}
+#endif
 		//make sure the world draws correctly
 		r_worldentity.shaderRGBAf[0] = 1;
 		r_worldentity.shaderRGBAf[1] = 1;
@@ -6382,6 +7558,13 @@ void VKBE_DrawWorld (batch_t **worldbatches)
 		RSpeedEnd(RSPEED_TRANSPARENTS);
 	}
 
+#ifdef GLQUAKE
+	if (!r_refdef.recurse && sourcewaterview)
+	{
+		R_SourceWaterViewEnd();
+		sourcewaterview = false;
+	}
+#endif
 	R_RenderDlights ();
 
 	shaderstate.identitylighting = 1;
@@ -6429,10 +7612,21 @@ void VKBE_VBO_Finish(vbobctx_t *ctx, void *edata, size_t esize, vboarray_t *earr
 	struct stagingbuf *n;
 	struct stagingbuf ebo;
 	vk_poolmem_t *poolmem;
-	index_t *map = VKBE_CreateStagingBuffer(&ebo, esize, VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
-	memcpy(map, edata, esize);
-	*ebomem = poolmem = Z_Malloc(sizeof(*poolmem));
-	earray->vk.buff = VKBE_FinishStaging(&ebo, poolmem);
+	// A Source model can have a vertex array but no triangles in this surface/LOD.
+	// Vulkan does not allow a zero-byte buffer or copy. Still finish the vertex
+	// upload: another, indexed surface can share these vertices.
+	if (esize)
+	{
+		index_t *map = VKBE_CreateStagingBuffer(&ebo, esize, VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
+		memcpy(map, edata, esize);
+		*ebomem = poolmem = Z_Malloc(sizeof(*poolmem));
+		earray->vk.buff = VKBE_FinishStaging(&ebo, poolmem);
+	}
+	else
+	{
+		*ebomem = NULL;
+		earray->vk.buff = VK_NULL_HANDLE;
+	}
 	earray->vk.offs = 0;
 
 	if (ctx)

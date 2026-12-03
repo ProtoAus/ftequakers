@@ -3016,6 +3016,9 @@ static sgeneric_t *sgenerics;
 static struct sbuiltin_s sbuiltins[] =
 {
 #include "r_bishaders.h"
+#ifdef VKQUAKE
+#include "r_vmtvulkan.h"
+#endif
 	{QR_NONE}
 };
 void Shader_UnloadProg(program_t *prog)

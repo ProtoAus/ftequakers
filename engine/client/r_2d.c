@@ -698,21 +698,28 @@ void R2D_ImageFlush(void)
 	R2D_Flush = NULL;
 	draw_active_shader = NULL;
 }
-//awkward and weird to use
-void R2D_Image(float x, float y, float w, float h, float s1, float t1, float s2, float t2, mpic_t *pic)
+qboolean R2D_ImageReady(const mpic_t *pic)
 {
 	int i;
 	if (!pic)
-		return;
+		return false;
 
-	//don't draw pics if they have an image which is still loading.
+	// Don't queue a draw while its images are still loading.
 	for (i = 0; i < pic->numpasses; i++)
 	{
 		if (pic->passes[i].texgen == T_GEN_SINGLEMAP && pic->passes[i].anim_frames[0] && pic->passes[i].anim_frames[0]->status == TEX_LOADING)
-			return;
+			return false;
 		if (pic->passes[i].texgen == T_GEN_DIFFUSE && pic->defaulttextures->base && pic->defaulttextures->base->status == TEX_LOADING)
-			return;
+			return false;
 	}
+	return true;
+}
+
+//awkward and weird to use
+void R2D_Image(float x, float y, float w, float h, float s1, float t1, float s2, float t2, mpic_t *pic)
+{
+	if (!R2D_ImageReady(pic))
+		return;
 
 	if (draw_active_shader != pic || draw_active_flags != r2d_be_flags || R2D_Flush != R2D_ImageFlush || draw_mesh.numvertexes+4 > DRAW_QUADS)
 	{

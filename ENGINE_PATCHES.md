@@ -1,5 +1,11 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2109 - Source rendering fixes for the Vulkan preview
+
+**Change.** Include built-in Vulkan Source material programs and their reproducible shader generator. Improve water captures and fog, 3D sky rendering, unlit and lightmapped materials, alpha effects, and Source prop vertex data. Supply valid fallback normals and tangents when an imported model omits them. Reduce streaming uniform padding to the device's safe alignment and reuse baked prop colours where supported. Keep the existing renderer default; auto-exposure and other experimental paths remain opt-in. No gameplay, network protocol, or QC Build change.
+
+**Verified.** Linux client and HL2 plugin builds; 21 paired OpenGL/Wayland Vulkan camera captures on surf_tensor2, surf_demise, ahop_coast, and bhop_canals using the embedded shaders and no loose Vulkan blobs. The Coast sweep reported no Vulkan validation errors. The generator validated all 19 shaders with SPIR-V tools. Windows x64 client, dedicated server, and HL2 plugin cross-build and TLS check passed; Windows native runtime was not tested. This is a preview: image and performance parity, particularly in Demise's prop-heavy scenes, is not complete.
+
 ## Patch 2108 - In-game network and FPS reports
 
 **Problem.** Players feeling repeatable stutter had to collect multiple console dumps. A packet sequence gap, late client read, and slow frame could look similar on the graph.

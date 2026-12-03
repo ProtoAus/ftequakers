@@ -669,6 +669,12 @@ static void WL_ApplySize(void)
 	if (bw == w.bufwidth && bh == w.bufheight && scale == w.bufscale120 && w.truewidth == w.destwidth && w.trueheight == w.destheight)
 		return;
 
+#ifdef VKQUAKE
+	// Keep the drawable and the renderer's pixel dimensions in step. Wayland WSI
+	// can keep presenting the old extent without reporting OUT_OF_DATE.
+	if (qrenderer == QR_VULKAN && vk.swapchain && (bw != (int)vid.pixelwidth || bh != (int)vid.pixelheight))
+		vk.neednewswapchain = true;
+#endif
 	if (w.truewidth != w.destwidth || w.trueheight != w.destheight)
 	{	//P1611: the opaque region follows the size. It was set once, at the 640x480 the window was created at, so a
 		//compositor that honours it saw everything past that corner as translucent (only an XRGB buffer hid it).
@@ -2614,6 +2620,9 @@ static void WL_SwapBuffers(void)
 }
 
 #ifdef VKQUAKE
+#ifdef VK_NO_PROTOTYPES
+static void *wlvk_library;
+#endif
 static qboolean WLVK_SetupSurface(void)
 {
 	VkWaylandSurfaceCreateInfoKHR inf = {VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR};
@@ -2629,13 +2638,12 @@ static qboolean WLVK_SetupSurface(void)
 
 extern qboolean (*VID_SetFullscreenLive)(int fullscreen, int width, int height);	//renderer.c, P1611
 extern int VID_WindowMaximizePolicy(void);
-//P1611: F11 / Alt+Enter / vid_toggle on the live window: Wayland fullscreen is a window state, not a video mode,
-//so the compositor's configure resizes us (WL_ApplySize) and nothing restarts. OpenGL only: the Vulkan path never
-//rebuilds its swapchain on a resize. Why and measurements: ENGINE_PATCHES.md Patch 1611.
+// Wayland fullscreen changes the size of the live surface. GL resizes its native
+// window and Vulkan recreates its swapchain, without restarting the renderer.
 static qboolean WL_SetFullscreenLive(int fullscreen, int width, int height)
 {
 #ifdef XDG_SHELL_NAME
-	if (!w.xdg_toplevel || qrenderer != QR_OPENGL)
+	if (!w.xdg_toplevel)
 		return false;
 	w.winwidth = w.winheight = 0;
 	if (fullscreen)
@@ -2718,9 +2726,11 @@ static qboolean WL_Init (rendererstate_t *info, unsigned char *palette)
 				{NULL,							NULL}
 			};
 
-			if (!Sys_LoadLibrary("libvulkan.so.1", func))
+			wlvk_library = Sys_LoadLibrary("libvulkan.so.1", func);
+			if (!wlvk_library)
 			{
-				if (!Sys_LoadLibrary("libvulkan.so", func))
+				wlvk_library = Sys_LoadLibrary("libvulkan.so", func);
+				if (!wlvk_library)
 				{
 					Con_Printf("Couldn't intialise libvulkan.so\nvulkan loader is not installed\n");
 					return false;
@@ -2773,7 +2783,9 @@ static qboolean WL_Init (rendererstate_t *info, unsigned char *palette)
 	}
 	if (w.viewporter)
 		w.viewport = (struct wp_viewport *) pwl_proxy_marshal_constructor((struct wl_proxy *) w.viewporter, WP_VIEWPORTER_GET_VIEWPORT, pwp_viewport_interface, NULL, w.surface);
-	if (w.tearing_control_manager)
+	// Vulkan WSI owns its presentation hints and may create its own tearing control.
+	// The protocol only allows one tearing control object per wl_surface.
+	if (qrenderer == QR_OPENGL && w.tearing_control_manager)
 		w.tearing_control = (struct wp_tearing_control_v1 *) pwl_proxy_marshal_constructor((struct wl_proxy *) w.tearing_control_manager, WP_TEARING_CONTROL_MANAGER_V1_GET_TEARING_CONTROL, pwp_tearing_control_v1_interface, NULL, w.surface);
 	if (w.data_device_manager && w.seat)
 	{
@@ -2852,8 +2864,8 @@ static qboolean WL_Init (rendererstate_t *info, unsigned char *palette)
 	{
 		if (info->fullscreen)
 			xdg_toplevel_set_fullscreen(w.xdg_toplevel, NULL);
-		else if (qrenderer == QR_OPENGL && VID_WindowMaximizePolicy() == 2)
-			xdg_toplevel_set_maximized(w.xdg_toplevel);	//P1611: vid_winmaximize, as Windows does (it opened at 640x480); not Vulkan, which cannot resize
+		else if (VID_WindowMaximizePolicy() == 2)
+			xdg_toplevel_set_maximized(w.xdg_toplevel);
 	}
 #endif
 #ifdef WL_SHELL_NAME
@@ -2884,6 +2896,23 @@ pwl_display_roundtrip(w.display);
 	case QR_VULKAN:
 		{
 			const char *extnames[] = {VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME};
+#ifdef XDG_SHELL_NAME
+			if (w.xdg_surface)
+			{
+				// Request and acknowledge the initial configure before WSI can attach a buffer.
+				double deadline = Sys_DoubleTime() + 2.0;
+				w.wait_for_configure = true;
+				pwl_surface_commit(w.surface);
+				while (w.wait_for_configure)
+				{
+					if (Sys_DoubleTime() >= deadline || !WL_PumpEvents(50))
+					{
+						Con_Printf(CON_ERROR "Wayland did not configure the Vulkan window.\n");
+						return false;
+					}
+				}
+			}
+#endif
 			if (VK_Init(info, extnames, countof(extnames), WLVK_SetupSurface, NULL))
 				return WL_NameAndShame();
 			Con_Printf(CON_ERROR "Unable to initialise vulkan-on-wayland.\n");
@@ -2942,6 +2971,21 @@ static void WL_DeInit(void)
 	GL_LateWarp2_Shutdown();	//FTESurf Patch 1928: the presenter lets go of the window before EGL goes
 #endif
 	VID_SetFullscreenLive = NULL;	//P1611
+#ifdef VKQUAKE
+	// R_DeInit only frees the renderer resources and swapchain (vid_reload
+	// keeps the device). A full restart must also destroy the device and its
+	// render-pass cache before creating another Wayland surface.
+	if (qrenderer == QR_VULKAN && vk.instance)
+		VK_Shutdown();
+#ifdef VK_NO_PROTOTYPES
+	if (wlvk_library)
+	{
+		Sys_CloseLibrary(wlvk_library);
+		wlvk_library = NULL;
+		vkGetInstanceProcAddr = NULL;
+	}
+#endif
+#endif
 	w.cursorfocus = false;	//a pointer.enter the final roundtrip delivers must not set a cursor again
 #if defined(GLQUAKE) && defined(USE_EGL)
 	EGL_Shutdown();

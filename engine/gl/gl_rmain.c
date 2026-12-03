@@ -1686,7 +1686,7 @@ static qboolean GLR_PortalScreenRectAt(batch_t *batch, int level, srect_t *out)
 // in air fog. The water pass still fogs at the interface; keep fog over the full
 // distance for geometry drawn directly underwater. Do not apply this to glass,
 // mirrors or arbitrary portals just because the eye happens to be in water.
-static qboolean GLR_RefractIntoAir(const refdef_t *outer, const batch_t *batch, int portaltype, const plane_t *clip)
+qboolean R_SourceRefractIntoAir(const refdef_t *outer, const batch_t *batch, int portaltype, const plane_t *clip)
 {
 	// As in GLBE_WaterOtherShares, refraction depth distinguishes Source Water
 	// from reflective glass. This also works on a combined capture batch.
@@ -1874,7 +1874,7 @@ qboolean GLR_DrawPortal(batch_t *batch, batch_t **blist, batch_t *depthmasklist[
 //			memset(newvis, 0xff, pvsbytes);
 		}
 		Matrix4x4_CM_ModelViewMatrixFromAxis(vmat, vpn, vright, vup, r_refdef.vieworg);
-		if (GLR_RefractIntoAir(&oldrefdef, batch, portaltype, &plane))
+		if (R_SourceRefractIntoAir(&oldrefdef, batch, portaltype, &plane))
 		{
 			CL_BlendFog(&r_refdef.globalfog, &cl.oldfog[FOGTYPE_AIR], realtime, &cl.fog[FOGTYPE_AIR]);
 			r_refdef.sourcewaterfog = false;
@@ -2873,18 +2873,16 @@ r_refdef must be set before the first call
   1) brings the brightest r_autoexposure_bright of the pixels to r_autoexposure_target, raises a dark frame until its
   average reaches r_autoexposure_minavg, and clamps to the band; the value eases there at r_autoexposure_rate and
   multiplies r_exposure on lightmaps and model light (R_UpdateHDR, BE_ModelExposure).*/
-#define AE_ROWS 32
 #ifndef GL_ALREADY_SIGNALED
 #define GL_ALREADY_SIGNALED 0x911A
 #endif
 #ifndef GL_CONDITION_SATISFIED
 #define GL_CONDITION_SATISFIED 0x911C
 #endif
-#define AE_COLS 64
 static GLuint ae_pbo;
 static size_t ae_pbosize;
 static GLsync ae_fence;
-static int ae_pending, ae_rowbytes, ae_framesout;
+static int ae_pending, ae_width, ae_framesout;
 static float ae_readexp = 1, ae_target = 1, ae_skyvalue = 1;
 static double ae_lastread, ae_lastframe;
 static int ae_framecount = -1;
@@ -2911,65 +2909,22 @@ static void GLR_AutoExposureShutdown(void)
 	ae_pbo = 0;
 	ae_pbosize = 0;
 }
-static int GLR_AutoExposureCmp(const void *a, const void *b)
-{
-	float x = *(const float*)a, y = *(const float*)b;
-	return (x > y) - (x < y);
-}
 static void GLR_AutoExposureRead(void)
 {
-	static float lin[256];
-	static float samp[AE_ROWS*AE_COLS];
 	const qbyte *px;
-	int r, c, n = 0, w = ae_rowbytes / 4;
-	double sum = 0;
-	float bright, target;
-	if (!lin[255])
-		for (r = 0; r < 256; r++)
-			lin[r] = pow(r / 255.0, 2.2);
 	qglBindBufferARB(GL_PIXEL_PACK_BUFFER_ARB, ae_pbo);
 	px = qglMapBufferRange ? qglMapBufferRange(GL_PIXEL_PACK_BUFFER_ARB, 0, ae_pbosize, GL_MAP_READ_BIT) : qglMapBufferARB(GL_PIXEL_PACK_BUFFER_ARB, GL_READ_ONLY_ARB);
 	if (px)
 	{
-		for (r = 0; r < AE_ROWS; r++)
-			for (c = 0; c < AE_COLS; c++)
-			{
-				const qbyte *p = px + r*ae_rowbytes + ((c*2+1) * w / (AE_COLS*2)) * 4;
-				//FTESurf Patch 1775: a clamped channel counts at least r_autoexposure_hdrsat on its own -- a saturated red sign
-				//is not a white one
-				float cr = lin[p[0]] / ae_readexp, cg = lin[p[1]] / ae_readexp, cb = lin[p[2]] / ae_readexp;
-				float l;
-				if (p[0] >= 250 && cr < r_autoexposure_hdrsat.value) cr = r_autoexposure_hdrsat.value;
-				if (p[1] >= 250 && cg < r_autoexposure_hdrsat.value) cg = r_autoexposure_hdrsat.value;
-				if (p[2] >= 250 && cb < r_autoexposure_hdrsat.value) cb = r_autoexposure_hdrsat.value;
-				l = 0.2126f*cr + 0.7152f*cg + 0.0722f*cb;
-				samp[n++] = l;
-				sum += l;
-			}
+		ae_target = R_SourceExposureMeasure(px, ae_width, false, ae_readexp);
 		qglUnmapBufferARB(GL_PIXEL_PACK_BUFFER_ARB);
 	}
 	qglBindBufferARB(GL_PIXEL_PACK_BUFFER_ARB, 0);
-	if (!n)
-		return;
-	qsort(samp, n, sizeof(*samp), GLR_AutoExposureCmp);
-	bright = samp[(int)bound(0, (1 - r_autoexposure_bright.value) * (n-1), n-1)];
-	target = r_autoexposure_target.value / max(bright, 1e-4f);
-	if ((sum / n) * target < r_autoexposure_minavg.value)
-		target = r_autoexposure_minavg.value / max(sum / n, 1e-5);
-	{
-		float lo = max(r_autoexposure_min.value, 0.01f);
-		ae_target = bound(lo, target, max(r_autoexposure_max.value, lo));
-	}
-	{
-		extern float r_autoexposure_value;
-		Cvar_ForceSet(&r_autoexposure_current, va("%.3f %.3f (bright %.3f, average %.3f)", r_autoexposure_value, ae_target, bright, sum / n));
-	}
 }
 /*FTESurf Patch 1915: will this frame's GLR_AutoExposureFrame issue a read?  With bloom on, the view is then blitted
   once before R_BloomBlend so the exposure measures the scene, as Source's histogram does, not the scene plus its bloom
   (which drove the exposure down: bhop_canals save 50 below Momentum's with r_bloom 1).  r_autoexposure_prebloom 0 = read
   the finished, bloomed view as before.*/
-cvar_t r_autoexposure_prebloom = CVARD("r_autoexposure_prebloom", "1", "FTESurf Patch 1915: with r_bloom on, the auto-exposure measures the view before its bloom is added (as Source's does). 0 = the finished view, bloom included.");
 static qboolean GLR_AutoExposureReadDue(qboolean rtview)
 {
 	if (!r_autoexposure_prebloom.ival || !r_autoexposure.ival || !cl.worldmodel || !(cl.worldmodel->engineflags & MDLF_SOURCEHDR) ||
@@ -3027,19 +2982,19 @@ static void GLR_AutoExposureFrame(qboolean rtview)
 		w = r_refdef.vrect.width * vid.fbpwidth / vid.width;
 		h = r_refdef.vrect.height * vid.fbpheight / vid.height;
 		y = vid.fbpheight - (r_refdef.vrect.y * vid.fbpheight / vid.height + h);
-		if (w >= AE_COLS && h >= AE_ROWS)
+		if (w >= SOURCE_AE_COLS && h >= SOURCE_AE_ROWS)
 		{
-			ae_rowbytes = w * 4;
+			ae_width = w;
 			if (!ae_pbo)
 				qglGenBuffersARB(1, &ae_pbo);
 			qglBindBufferARB(GL_PIXEL_PACK_BUFFER_ARB, ae_pbo);
-			if (ae_pbosize != (size_t)ae_rowbytes * AE_ROWS)
+			if (ae_pbosize != (size_t)w * 4 * SOURCE_AE_ROWS)
 			{
-				ae_pbosize = (size_t)ae_rowbytes * AE_ROWS;
+				ae_pbosize = (size_t)w * 4 * SOURCE_AE_ROWS;
 				qglBufferDataARB(GL_PIXEL_PACK_BUFFER_ARB, ae_pbosize, NULL, GL_STREAM_READ_ARB);
 			}
-			for (r = 0; r < AE_ROWS; r++)
-				qglReadPixels(x, y + (r*2+1) * h / (AE_ROWS*2), w, 1, GL_RGBA, GL_UNSIGNED_BYTE, (void*)(size_t)(r * ae_rowbytes));
+			for (r = 0; r < SOURCE_AE_ROWS; r++)
+				qglReadPixels(x, y + (r*2+1) * h / (SOURCE_AE_ROWS*2), w, 1, GL_RGBA, GL_UNSIGNED_BYTE, (void*)((size_t)r * w * 4));
 			qglBindBufferARB(GL_PIXEL_PACK_BUFFER_ARB, 0);
 			ae_fence = qglFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
 			ae_pending = !!ae_fence;
