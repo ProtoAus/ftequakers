@@ -2464,8 +2464,11 @@ static char *VMT_ParseBlock(const char *fname, vmtstate_t *st, char *line)
 	char key[MAX_OSPATH];
 	char value[MAX_OSPATH];
 	char *qmark;
+	const char *pg = fname;
 	qboolean cond, srgbkey, dxtrue;
 	float fogtmp[3];
+	if (!Q_strncasecmp(pg, "materials/", 10)) pg += 10;
+	if (Q_strncasecmp(pg, "ftesurf/pg1/", 12) && Q_strncasecmp(pg, "ftesurf/pg2/", 12)) pg = NULL;
 	for(;line;)
 	{
 		srgbkey = false;
@@ -2473,6 +2476,18 @@ static char *VMT_ParseBlock(const char *fname, vmtstate_t *st, char *line)
 		if (ttype == TTP_RAWTOKEN && !strcmp(key, "}"))
 			break;	//end-of-block
 		line = cmdfuncs->ParseToken(line, value, sizeof(value), &ttype);
+		if (pg)
+		{
+			static const char weapon[] = "models/weapons/v_models/v_portalgun/";
+			char *p;
+			for (p = value; *p; ++p)
+				if (*p == '\\') *p = '/';
+			if (!Q_strncasecmp(value, weapon, sizeof(weapon)-1) && strlen(value) + 12 < sizeof(value))
+			{
+				memmove(value + 12, value, strlen(value) + 1);
+				memcpy(value, pg, 12);
+			}
+		}
 		if (ttype == TTP_RAWTOKEN && !strcmp(value, "{"))
 		{	//sub block. we don't go into details here.
 			//insert and replace blocks do the same thing in practice 

@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2102 - Lobby portal Practice and automatic Portal weapon mounts
+
+**Problem.** Public main lacked the portal Practice implementation from the 0.1.80 release branch. Retail models and materials also required manual setup, and everyone saw the same portal colours.
+
+**Change.** Bring the released portal Practice mover, visibility updates and exit-plane clipping to main. Only the owner and consenting guests can traverse its gates. Both weapon commands request the corresponding fixed Steam VPK, mounted client-side at low priority for the session only. Separate model and material names keep the two retail weapons from colliding. The game keeps a non-retail fallback and uses owner-specific local/remote rim and effect colours. The lobby profile enables Practice without requiring cheats.
+
+**Verified.** Linux engine client, dedicated server and HL2 plugin build; all `pm_selftest` checks pass. Dedicated loopback lobby with `net_enabled 1`, `sv_cheats 0`: both retail models equip and draw without manual mounts, the guest traverses after accepting, and the unshared runner cannot cross. In the timed fixture only the unrelated runner's stage and finish reached the local submission sink. This is not a hosted-lobby deploy or a Windows runtime check.
+
 ## Patch 2101 - Align the net_graph In and Out columns
 
 **Problem.** The bandwidth row used two units and its labels did not line up with the packet-rate row.

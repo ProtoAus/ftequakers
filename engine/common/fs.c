@@ -274,6 +274,9 @@ float fs_accessed_time;	//timestamp of read (does not include flocates, which sh
 char fs_preferhint[MAX_OSPATH];
 static char fs_knife_assets_path[MAX_OSPATH];
 static char fs_css_weapon_assets_path[MAX_OSPATH];
+static char fs_portal_pack[2][MAX_OSPATH];
+static double fs_portal_retry[2];
+static cvar_t fs_portal_mounts = CVARFD("fs_portal_mounts", "0", CVAR_NOSET|CVAR_NOSAVE|CVAR_NOTFROMSERVER, "Bitmask of locally mounted Portal weapon assets (Portal = 1, Portal 2 = 2).");
 #ifndef SERVERONLY
 static cvar_t fs_legacy_viewmodels = CVARFD("fs_legacy_viewmodels", "0", CVAR_NOSET|CVAR_NOSAVE|CVAR_NOTFROMSERVER, "Installed CS:GO Legacy viewmodel aliases ready (local session only).");
 static cvar_t fs_css_weapon_assets = CVARFD("fs_css_weapon_assets", "0", CVAR_NOSET|CVAR_NOSAVE|CVAR_NOTFROMSERVER, "Installed Counter-Strike: Source viewmodel mount: 0 not requested, 1 mounted, -1 unavailable. Session only.");
@@ -3378,6 +3381,50 @@ static int FS_FLocateFilePurpose(const char *filename, unsigned int lflags, floc
 				break;
 			}
 			goto fail;
+		}
+	}
+	// Namespaced Portal assets keep the two Source models and materials apart.
+	// Never consult map packs for these aliases. A prepared local addon can
+	// still supply the original pg2 paths when the Steam pack isn't mounted.
+	{
+		const char *scope = strchr(filename, '/');
+		if (scope && (!Q_strncasecmp(scope, "/ftesurf/pg1/", 13) || !Q_strncasecmp(scope, "/ftesurf/pg2/", 13)))
+		{
+			const char *member = scope + 13;
+			static const char material[] = "models/weapons/v_models/v_portalgun/";
+			const char *ext = COM_GetFileExtension(member, NULL);
+			int game = scope[11] - '1';
+			char asset[MAX_QPATH];
+			*asset = 0;
+			if (scope == filename + 6 && !Q_strncasecmp(filename, "models/", 7) &&
+				!Q_strncasecmp(member, "v_portalgun.", 12) &&
+				(!Q_strcasecmp(ext, ".mdl") || !Q_strcasecmp(ext, ".vvd") ||
+				 !Q_strcasecmp(member + 11, ".dx90.vtx") || !Q_strcasecmp(ext, ".ani")))
+				Q_snprintfz(asset, sizeof(asset), "models/weapons/%s", member);
+			else if (scope == filename + 9 && !Q_strncasecmp(filename, "materials/", 10) &&
+				!Q_strncasecmp(member, material, sizeof(material)-1) &&
+				(!Q_strcasecmp(ext, ".vmt") || !Q_strcasecmp(ext, ".vtf")))
+				Q_snprintfz(asset, sizeof(asset), "materials/%s", member);
+			else if (game == 1 && scope == filename + 5 && !Q_strncasecmp(filename, "sound/", 6) &&
+				(!Q_strcasecmp(member, "portalgun_shoot_blue1.wav") || !Q_strcasecmp(member, "portalgun_shoot_red1.wav") ||
+				 !Q_strcasecmp(member, "portal_open1.wav") || !Q_strcasecmp(member, "portal_exit_01.wav") ||
+				 !Q_strcasecmp(member, "portal_exit_02.wav")))
+				Q_snprintfz(asset, sizeof(asset), "sound/weapons/portalgun/%s", member);
+			if (*asset && *fs_portal_pack[game] && fs_puremode < 2)
+				for (search = com_searchpaths; search; search = search->next)
+				{
+					if ((search->flags & (SPF_TEMPORARY|SPF_UNTRUSTED)) || Q_strcasecmp(search->logicalpath, fs_portal_pack[game]))
+						continue;
+					fs_finds++;
+					if (search->handle->FindFile(search->handle, loc, asset, NULL) == FF_FOUND)
+					{
+						loc->search = search;
+						found = FF_FOUND;
+						lflags |= FSLF_UNCACHED;
+						goto fail;
+					}
+					break;
+				}
 		}
 	}
 	// One fixed read-only alias: never let CSS's same-named diffuse win this lookup.
@@ -11722,6 +11769,9 @@ static void FS_SessionMounts_Forget(void)
 {
 	fs_knife_assets_path[0] = 0;
 	fs_knife_assets_retry = 0;
+	fs_portal_pack[0][0] = fs_portal_pack[1][0] = 0;
+	fs_portal_retry[0] = fs_portal_retry[1] = 0;
+	Cvar_ForceSet(&fs_portal_mounts, "0");
 	fs_css_weapon_assets_path[0] = 0;
 #ifndef SERVERONLY
 	fs_css_weapon_assets_retry = 0;
@@ -12857,7 +12907,8 @@ void FS_AutoUnmountStale(void)
 		}
 
 		if (!Q_strcasecmp(fs_automounted[i], fs_knife_assets_path) ||
-			!Q_strcasecmp(fs_automounted[i], fs_css_weapon_assets_path) || FS_Addon_IsListed(fs_automounted[i]))
+			!Q_strcasecmp(fs_automounted[i], fs_css_weapon_assets_path) ||
+			FS_Addon_IsListed(fs_automounted[i]))
 		{	//Requested viewmodel assets or a listed pack belong to the session now.
 			Con_DPrintf("fs_automount: \"%s\" is retained by this session, leaving it mounted\n", fs_automounted[i]);
 			memmove(fs_automounted[i], fs_automounted[i+1], (fs_numautomounted-i-1)*sizeof(fs_automounted[0]));
@@ -13595,6 +13646,42 @@ static void FS_KnifeMount_f(void)
 		Con_Printf("fs_knife_mount: Legacy assets ready (session only, low priority)\n");
 }
 
+// A fixed client asset request, not a general filesystem console command.
+static void FS_PortalMount_f(void)
+{
+	static const char *const specs[] = { "steam:Portal/portal", "steam:Portal 2/portal2" };
+	static const char *const packs[] = { "portal_pak_dir.vpk", "pak01_dir.vpk" };
+	static const char *const models[] = { "models/ftesurf/pg1/v_portalgun.mdl", "models/ftesurf/pg2/v_portalgun.mdl" };
+	char path[MAX_OSPATH];
+	qboolean mounted;
+	int game;
+	double now;
+
+	if (Cmd_Argc() != 1 || fs_puremode >= 2)
+		return;
+	game = !strcmp(Cmd_Argv(0), "fs_portal2_mount");
+	if ((fs_portal_mounts.ival & (1 << game)) && FS_FLocateFile(models[game], FSLF_IFFOUND, NULL))
+		return;
+	now = Sys_DoubleTime();
+	if (Cmd_IsInsecure() && now < fs_portal_retry[game])
+		return;
+	fs_portal_retry[game] = now + 15;
+	if (!Sys_SteamHasFile(path, sizeof(path), specs[game] + 6, packs[game]))
+		return;
+	if (fs_thread_mutex && !Sys_LockMutex(fs_thread_mutex))
+		return;
+	mounted = FS_Addon_MountSourcePack(specs[game], path, packs[game]);
+	if (mounted)
+		Q_snprintfz(fs_portal_pack[game], sizeof(fs_portal_pack[game]), "%s/%s", path, packs[game]);
+	if (fs_thread_mutex)
+		Sys_UnlockMutex(fs_thread_mutex);
+	if (mounted && FS_FLocateFile(models[game], FSLF_IFFOUND, NULL))
+	{
+		Cvar_ForceSet(&fs_portal_mounts, va("%d", fs_portal_mounts.ival | (1 << game)));
+		Con_Printf("Portal gun: %s assets ready for this session\n", game ? "Portal 2" : "Portal");
+	}
+}
+
 // CSQC cannot use fs_load: that accepts arbitrary paths and saves them. This
 // request is fixed to installed Steam CS:S, doesn't pull in _downloads, and
 // does not purge models or change search order. Already loaded maps stay put.
@@ -14003,6 +14090,9 @@ void COM_InitFilesystem (void)
 	Cmd_AddCommandD("fs_knife_mount", FS_KnifeMount_f, "Request the one installed CS:GO Legacy pack for local viewmodels this session. No paths/arguments; no mount-list write.");
 	Cvar_Register(&fs_knife_texture, "Filesystem");
 	Cvar_Register(&fs_legacy_viewmodels, "Filesystem");
+	Cvar_Register(&fs_portal_mounts, "Filesystem");
+	Cmd_AddCommandD("fs_portal_mount", FS_PortalMount_f, "Mount installed Portal weapon assets for this session.");
+	Cmd_AddCommandD("fs_portal2_mount", FS_PortalMount_f, "Mount installed Portal 2 weapon assets for this session.");
 	Cmd_AddCommandD("fs_css_weapon_mount", FS_CSSWeaponMount_f, "Request the installed Steam CS:S asset pack for this session. No paths/arguments, downloads, or saved mounts.");
 	Cvar_Register(&fs_css_weapon_assets, "Filesystem");
 #endif

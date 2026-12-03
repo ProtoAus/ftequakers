@@ -5504,6 +5504,9 @@ static void R_DrawPortal(batch_t *batch, batch_t **blist, batch_t *depthmasklist
 {
 	entity_t *view;
 	plane_t plane, oplane;
+#ifdef CSQC_DAT
+	plane_t exitclip;
+#endif
 	float vmat[16];
 	refdef_t oldrefdef;
 	vec3_t r;
@@ -5624,18 +5627,22 @@ static void R_DrawPortal(batch_t *batch, batch_t **blist, batch_t *depthmasklist
 	case 0:		/*q3 portal*/
 	default:
 #ifdef CSQC_DAT
-		if (CSQC_SetupToRenderPortal(batch->ent->keynum))
+		if (CSQC_SetupToRenderPortal(batch->ent->keynum, &exitclip))
 		{
-			oplane = plane;
-
-			//transform the old surface plane into the new view matrix
-			Matrix4_Invert(r_refdef.m_view, ivmat);
 			Matrix4x4_CM_ModelViewMatrixFromAxis(vmat, vpn, vright, vup, r_refdef.vieworg);
-			Matrix4_Multiply(ivmat, vmat, trmat);
-			plane.normal[0] = -(oplane.normal[0] * trmat[0] + oplane.normal[1] * trmat[1] + oplane.normal[2] * trmat[2]);
-			plane.normal[1] = -(oplane.normal[0] * trmat[4] + oplane.normal[1] * trmat[5] + oplane.normal[2] * trmat[6]);
-			plane.normal[2] = -(oplane.normal[0] * trmat[8] + oplane.normal[1] * trmat[9] + oplane.normal[2] * trmat[10]);
-			plane.dist = -oplane.dist + trmat[12]*oplane.normal[0] + trmat[13]*oplane.normal[1] + trmat[14]*oplane.normal[2];
+			if (DotProduct(exitclip.normal, exitclip.normal) > 0.99f)
+				plane = exitclip;
+			else
+			{
+				oplane = plane;
+				// Transform the old surface plane into the new view matrix.
+				Matrix4_Invert(r_refdef.m_view, ivmat);
+				Matrix4_Multiply(ivmat, vmat, trmat);
+				plane.normal[0] = -(oplane.normal[0] * trmat[0] + oplane.normal[1] * trmat[1] + oplane.normal[2] * trmat[2]);
+				plane.normal[1] = -(oplane.normal[0] * trmat[4] + oplane.normal[1] * trmat[5] + oplane.normal[2] * trmat[6]);
+				plane.normal[2] = -(oplane.normal[0] * trmat[8] + oplane.normal[1] * trmat[9] + oplane.normal[2] * trmat[10]);
+				plane.dist = -oplane.dist + trmat[12]*oplane.normal[0] + trmat[13]*oplane.normal[1] + trmat[14]*oplane.normal[2];
+			}
 
 			if (Cvar_Get("temp_useplaneclip", "1", 0, "temp")->ival)
 				portaltype = 1;	//make sure the near clipplane is used.

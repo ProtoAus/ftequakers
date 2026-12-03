@@ -8602,7 +8602,7 @@ Two limitations, stated rather than hidden:
 //FTESurf Patch 1905: the six lpd_* field lookups below, cached per CSQC VM (CL_PortalFieldsReset runs in CSQC_Shutdown,
 //which frees the field table the cache points into). By name each was a strcmp walk of every csprogs field, six per
 //portal per frame: ED_FindField was 1.2-1.5% of a bhop_canals main thread.
-static evalc_t cl_lpdcache[6];
+static evalc_t cl_lpdcache[7];
 void CL_PortalFieldsReset(void)
 {
 	memset(cl_lpdcache, 0, sizeof(cl_lpdcache));
@@ -8635,12 +8635,30 @@ static void CL_AddCSQCPortalsToPmove (void)
 		if (!check->v->size[0])
 			continue;	//points are not meant to be solid -- same rule AddEntityToPmove uses
 
+		eval_t *contact = w->progs->GetEdictFieldValue(w->progs, (void*)check, "pg_contact", ev_float, &cl_lpdcache[6]);
+		qboolean practice = contact && contact->_float > 0;
+		if (practice)
+		{
+			if (cl.splitclients != 1 || cl.playerview[0].spectator || !contact || (int)contact->_float != cl.playerview[0].playernum + 1)
+				continue;
+			// In a mixed lobby, CSQC supplies this physent only for the
+			// recipient's current server-issued traversal grant.
+			if (strcmp(InfoBuf_ValueForKey(&cl.serverinfo, "sv_portalgun_stage"), "1") &&
+				strcmp(InfoBuf_ValueForKey(&cl.serverinfo, "sv_portalgun_lobbies"), "1"))
+			{
+#ifdef HAVE_SERVER
+				if (cls.netchan.remote_address.type != NA_LOOPBACK || !SV_ContactPortalsAllowed(
+					(wedict_t*)EDICT_NUM_PB(svprogfuncs, cl.playerview[0].playernum+1)))
+#endif
+					continue;
+			}
+		}
 		if (pmove.numphysent == MAX_PHYSENTS)
 			break;
 		pent = &pmove.physents[pmove.numphysent++];
 		memset(pent, 0, sizeof(*pent));
 		pent->model = NULL;		//ours are point entities sized with setsize
-		pent->isportal = true;
+		pent->isportal = practice ? PM_PORTAL_CONTACT : true;
 		pent->scale = 1;
 		pent->info = NUM_FOR_EDICT(w->progs, (struct edict_s*)check);
 		VectorCopy (check->v->origin, pent->origin);

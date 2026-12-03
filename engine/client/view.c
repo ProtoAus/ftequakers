@@ -1435,8 +1435,10 @@ void V_ApplyAFov(playerview_t *pv)
 
 	if (r_refdef.useperspective)
 	{
+		// An explicit CSQC scene (e.g. a close portal) may need a subunit
+		// near plane. Keep the normal camera's historical 1-unit floor.
 		if (r_refdef.mindist < 1)
-			r_refdef.mindist = 1;
+			r_refdef.mindist = (r_refdef.flags & RDF_EXPLICITMINDIST) && r_refdef.mindist > 0 ? max(1.0f/64, r_refdef.mindist) : 1;
 		if (r_refdef.maxdist && r_refdef.maxdist < 100)
 			r_refdef.maxdist = 0;	//small values should just use infinite.
 	}
@@ -1687,6 +1689,7 @@ static void V_CalcFixedRefDef (playerview_t *pv)
 // refresh position from fixed origin
 	VectorCopy(r_refdef.fixedvieworg, r_refdef.vieworg);
 
+	r_refdef.flags &= ~RDF_EXPLICITMINDIST;
 	r_refdef.useperspective = true;
 	r_refdef.mindist = bound(0.1, gl_mindist.value, 4);
 	r_refdef.maxdist = gl_maxdist.value;
@@ -1772,6 +1775,7 @@ void V_CalcRefdef (playerview_t *pv)
 	if (practiceview)
 		VectorAdd(r_refdef.vieworg, practiceoffset, r_refdef.vieworg);
 
+	r_refdef.flags &= ~RDF_EXPLICITMINDIST;
 	r_refdef.useperspective = true;
 	r_refdef.mindist = bound(0.1, gl_mindist.value, 4);
 	r_refdef.maxdist = gl_maxdist.value;
