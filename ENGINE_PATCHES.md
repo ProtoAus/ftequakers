@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2104 - Search the admin Accounts page and clarify badges (web only)
+
+**Problem.** The admin Accounts table cannot filter its rows, and the distinction between recognition badges and publishing grants is hidden in the badge management dialog.
+
+**Change.** Filter the authenticated list in the browser by player name, SteamID, badge, item, state, or note. Show badge names, keep the filter after actions, and distinguish the Zoner badge, Zone Admin grant, and Mapper Admin's F8 access. No new endpoint, role, permission, or engine change.
+
+**Verified.** Chromium control and subject on an isolated Flask service, including a real targeted badge removal with a filter active. Inventory tests exercise all manual badge grants and revocations through the admin route and check the game/API reads. Signed zone upload denies a Zoner badge on its own, accepts with a separate grant, and denies again after revoke. The full zone suite still has its baseline malformed-history failure on the local Flask/Python stack; the upload suite passes.
+
 ## Patch 2103 - NaissanceE authored lighting and grouped OpenGL prop passes
 
 **Problem.** NaissanceE uses hundreds of Source light entities and per-axis Strata prop scales. Importing all lights with individual additive prop passes makes some views expensive, and a single render scale does not preserve the authored shape.
