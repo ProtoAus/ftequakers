@@ -121,7 +121,10 @@ for the live owner is free.
 Owner 205 is FTESurf's ranked scoreboard table (Patch 605, opt-in from QC): one
 ImGui table inside the inherited clip, a metadata prefix (pin state, message,
 Previous/Next, standing, optional font size) and nine cells per row, at most 24
-rows. Four ProggyClean bakes (13/16/20/24 physical px) share one 512x256 atlas
+rows. An optional text widget `id=7, row=1, label=paint` at the end of that
+prefix selects ten cells per row. Cell 10 is the Add paint action (or an empty
+text cell for rows without a replay). Older providers refuse the new snapshot,
+so QC draws its SUI table; old snapshots still draw the original layout. Four ProggyClean bakes (13/16/20/24 physical px) share one 512x256 atlas
 made at Open. A clip under 150x80, non-finite, or larger than the framebuffer
 returns false and QC draws its own table. Appearance, DPI and device acceptance
 are not claimed. Falsifiers: FTESurf `tools/p603scores.md` and the `p603*` tools

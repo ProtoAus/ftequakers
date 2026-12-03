@@ -4,13 +4,23 @@ static bool ScoresOwner(const pluguiowner_t &o)
 	return o.vm == PLUGUI_VM_CLIENT && o.owner == ScoresClient;
 }
 static constexpr float ScoresFontPixels[] = {13,16,20,24};
+static bool ScoresHasFont(const pluguimodel2_t &m)
+{
+	return m.count >= 6 && m.widgets[5].id == 6;
+}
+static unsigned ScoresMetaBase(const pluguimodel2_t &m) { return ScoresHasFont(m) ? 6 : 5; }
+static unsigned ScoresColumns(const pluguimodel2_t &m)
+{
+	unsigned meta = ScoresMetaBase(m);
+	return m.count > meta && m.widgets[meta].id == 7 ? 10 : 9;
+}
 static unsigned ScoresRowBase(const pluguimodel2_t &m)
 {
-	return m.count >= 6 && m.widgets[5].id == 6 ? 6 : 5;
+	return ScoresMetaBase(m) + (ScoresColumns(m) == 10);
 }
 static int ScoresFontIndex(const pluguimodel2_t &m)
 {
-	if (ScoresRowBase(m) == 5) return 0;
+	if (!ScoresHasFont(m)) return 0;
 	const char *labels[] = {"13","16","20","24"};
 	for (unsigned i = 0; i < 4; i++)
 		if (!std::strcmp(m.widgets[5].label,labels[i])) return int(i);
@@ -18,11 +28,12 @@ static int ScoresFontIndex(const pluguimodel2_t &m)
 }
 static bool ScoresModelValid(const pluguimodel2_t &m)
 {
-	unsigned base = ScoresRowBase(m);
-	//A dense page has at most 24 rows (222 widgets with font metadata).
-	if (m.count < base || (m.count-base)%9 || (m.count-base)/9 > 24) return false;
-	//Optional physical-font metadata; old five-widget snapshots stay at 13px.
-	if (base == 6 && (m.widgets[5].row != 1 || m.widgets[5].type != PLUGUI_WIDGET_TEXT ||
+	unsigned meta = ScoresMetaBase(m), columns = ScoresColumns(m), base = ScoresRowBase(m);
+	//Optional column marker; old QC snapshots retain the nine-cell layout.
+	if (columns == 10 && (m.widgets[meta].row != 1 || m.widgets[meta].type != PLUGUI_WIDGET_TEXT ||
+		std::strcmp(m.widgets[meta].label,"paint"))) return false;
+	if (m.count < base || (m.count-base)%columns || (m.count-base)/columns > 24) return false;
+	if (ScoresHasFont(m) && (m.widgets[5].row != 1 || m.widgets[5].type != PLUGUI_WIDGET_TEXT ||
 		ScoresFontIndex(m) < 0)) return false;
 	for (unsigned i = 0; i < 4; i++)
 	{
@@ -39,11 +50,11 @@ static bool ScoresModelValid(const pluguimodel2_t &m)
 	for (unsigned i = base; i < m.count; i++)
 	{
 		const pluguiwidget_t &w = m.widgets[i];
-		unsigned role = (i-base)%9+1;
-		if (w.row < 16 || w.row > (PLUGUI_MODEL_MAX_ID-9)/16 || w.id != w.row*16+role ||
+		unsigned role = (i-base)%columns+1;
+		if (w.row < 16 || w.row > (PLUGUI_MODEL_MAX_ID-columns)/16 || w.id != w.row*16+role ||
 			w.row != m.widgets[i-role+1].row) return false;
 		if (role == 1 && standing.value && standing.row == w.row) highlighted = true;
-		if (role == 4)
+		if (role == 4 || role == 5 || role == 10)
 		{
 			if (w.type != PLUGUI_WIDGET_TEXT && w.type != PLUGUI_WIDGET_BUTTON) return false;
 		}
@@ -129,7 +140,7 @@ static bool ScoresGallery(Context &c, const pluguiframe_t &f)
 	//not disable their widgets. Passive snapshots must be inert throughout.
 	ImGui::BeginDisabled(!active);
 	ImGui::PushTextWrapPos(0); ImGui::TextUnformatted(c.model.widgets[1].label); ImGui::PopTextWrapPos();
-	unsigned base = ScoresRowBase(c.model);
+	unsigned columns = ScoresColumns(c.model), base = ScoresRowBase(c.model);
 	float scale = ImGui::GetFontSize()/13;
 	float contentwidth = ImGui::GetContentRegionAvail().x;
 	bool stacked = contentwidth < 180*scale + ImGui::GetStyle().ItemSpacing.x;
@@ -143,30 +154,37 @@ static bool ScoresGallery(Context &c, const pluguiframe_t &f)
 		ImGui::EndDisabled(); ImGui::End(); return false;
 	}
 	if (c.scoretop) ImGui::SetNextWindowScroll(ImVec2(-1,0));
-	if (ImGui::BeginTable("runs",9,ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg |
+	if (ImGui::BeginTable("runs",int(columns),ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg |
 		ImGuiTableFlags_ScrollX | ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingFixedFit,
 		ImVec2(0,tableheight)))
 	{
 		c.scoretop = false;
-		const char *heads[] = {"#","time","delta","player","replay","age/date","run","why/tag","line"};
-		float widths[] = {24,78,82,130,140,78,72,78,78};
+		const char *heads[] = {"#","time","delta","player","replay","age/date","run","why/tag","line","paint"};
+		float widths[] = {24,78,82,130,140,78,72,78,78,84};
+		if (columns == 10)
+		{
+			//Keep Lines and Add paint in sight at the default board width. The
+			//table still scrolls on small windows or for a wider replay claim.
+			widths[1] = 68; widths[2] = 68; widths[3] = 104; widths[4] = 104;
+			widths[5] = 70; widths[6] = 50; widths[7] = 60; widths[8] = 55; widths[9] = 74;
+		}
 		//Verification is part of the replay claim, not an expendable suffix.
 		for (float &columnwidth : widths) columnwidth *= scale;
-		for (unsigned i = base+4; i < c.model.count; i += 9)
+		for (unsigned i = base+4; i < c.model.count; i += columns)
 			widths[4] = std::max(widths[4],ImGui::CalcTextSize(c.model.widgets[i].label).x);
-		for (unsigned col = 0; col < 9; col++) ImGui::TableSetupColumn(heads[col],ImGuiTableColumnFlags_WidthFixed,widths[col]);
+		for (unsigned col = 0; col < columns; col++) ImGui::TableSetupColumn(heads[col],ImGuiTableColumnFlags_WidthFixed,widths[col]);
 		ImGui::TableSetupScrollFreeze(0,1);
 		ImGui::PushStyleColor(ImGuiCol_Text,ImVec4(0.651f,0.671f,0.761f,1)); ImGui::TableHeadersRow(); ImGui::PopStyleColor();
-		ImGuiListClipper rows; rows.Begin(int((c.model.count-base)/9));
+		ImGuiListClipper rows; rows.Begin(int((c.model.count-base)/columns));
 		while (rows.Step())
 			for (int row = rows.DisplayStart; row < rows.DisplayEnd; row++)
 			{
 				ImGui::TableNextRow();
-				if (c.model.widgets[4].value && c.model.widgets[4].row == c.model.widgets[base+row*9].row)
+				if (c.model.widgets[4].value && c.model.widgets[4].row == c.model.widgets[base+row*columns].row)
 					ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg0,ImGui::GetColorU32(ImGuiCol_Header));
-				for (unsigned col = 0; col < 9; col++)
+				for (unsigned col = 0; col < columns; col++)
 				{
-					ImGui::TableNextColumn(); ScoresWidget(c,c.model.widgets[base+row*9+col]);
+					ImGui::TableNextColumn(); ScoresWidget(c,c.model.widgets[base+row*columns+col]);
 				}
 			}
 		ImGui::EndTable();

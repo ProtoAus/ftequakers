@@ -9,9 +9,10 @@ static qboolean QDECL SetModel2(const pluguiowner_t *o, const pluguimodel2_t *m)
 	if (ScoresOwner(*o))
 	{
 		unsigned before = ScoresRowBase(c->model), after = ScoresRowBase(*m);
-		unsigned rows = (m->count-after)/9;
-		if (!c->model.revision) c->scoretop = true;
-		else if ((c->model.count-before)/9 != rows) c->scoretop = true;
+		unsigned cols = ScoresColumns(*m), oldcols = ScoresColumns(c->model);
+		unsigned rows = (m->count-after)/cols;
+		if (!c->model.revision || cols != oldcols) c->scoretop = true;
+		else if ((c->model.count-before)/oldcols != rows) c->scoretop = true;
 		else if (rows && c->model.widgets[before].row != m->widgets[after].row) c->scoretop = true;
 		//Page/reorder replacement starts at its first row. Same identities keep
 		//their vertical view through checkbox/font/geometry-only revisions.

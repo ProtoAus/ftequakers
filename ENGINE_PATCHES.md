@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2115 — Paint recorded ramp contacts from the scoreboard
+
+**Problem.** Lines shows a run's trajectory, not where the rider actually touched the map. There was no HUD-free way to reveal a run as paint on its ramps.
+
+**Change.** Add paint reuses the scoreboard's replay acquisition and replay lifetime, without building the scrubber, HUD or line. A bounded sample reader uses recorded contact planes and standing/ducked hull support points, projected onto the visible surface, to mark both floor and overhead ramps. Older/imported runs use local hull/slope traces. The existing local paint brush and limits apply; contact dots arrive about every 10 ms rather than waiting through long gaps in the demo. An approach-side TAS Overview shot reframes on advancing paint, slowly orbits, and pulls clear of obstructions. The HUD and viewmodel are hidden during the cinematic only. The native table supports an optional tenth cell; older providers fall back to the existing SUI table.
+
+**Verified.** Linux NoDeploy fteqcc build: all three QCs, zero warnings. Linux ImGui plugin built with warnings as errors. Isolated dedicated socket and EGL client: Kitsune stage 2 recorded row produced 51 dots; its companion lobby row had no action and the same command put down zero dots. Before/during/after screenshots show the button beside Lines (SUI and native), the painted ramp with no HUD, and HUD restoration. Classics stage 13 saved 528 dots, including 35 with an inverted slope normal; the saved brush was RGB 255/32/152 at size 28. The previous ImGui plugin fell back to SUI and still painted 51 dots. The unchanged replay checker passed its 1,467 checks; its read-only scan of 582 existing files reported 138 corpus faults (including header-only lobby rows). Live online fetch, real mouse/Esc input and owner camera-feel acceptance were not exercised by that smoke test.
+
 ## Patch 2114 - Reserve space for player updates in QuakeWorld snapshots
 
 **Problem.** The replacement-delta budget left room for the entity admission margin but omitted the snapshot framing. When optional stats filled the rest of a datagram, the entity loop could admit no updates after writing the header.
