@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2107 - Zoner is the zone publishing grant (backend only)
+
+**Problem.** Operators could assign the Zoner badge in Accounts but the signed zone upload checked an unrelated service allowlist.
+
+**Change.** Check the stored Zoner badge for the account proven by the signed upload. Keep existing link, ban, client, and payload checks. Removing the badge blocks future submissions; other badges and the legacy role alone do not authorize them. Keep legacy data for rollback, and refuse a legacy cutover that silently removes active access.
+
+**Verified.** Signed upload, inventory and installer tests pass, including badge-only authorization, revocation after challenge, and read-only cutover checks. The full zone suite has its known malformed-history failure on the local stack. No game, engine, or QC Build change; not a live rollout.
+
 ## Patch 2104 - Search the admin Accounts page and clarify badges (web only)
 
 **Problem.** The admin Accounts table cannot filter its rows, and the distinction between recognition badges and publishing grants is hidden in the badge management dialog.
