@@ -391,6 +391,7 @@ void GLR_MarkQ2Lights (dlight_t *light, int bit, mnode_t *node);
 void GLQ3_LightGrid(model_t *mod, const vec3_t point, vec3_t res_diffuse, vec3_t res_ambient, vec3_t res_dir);
 qboolean R_LoadRTLights(void);
 qboolean R_ImportRTLights(const char *entlump, int importmode);
+extern cvar_t r_source_rtlights;
 
 //doom
 #ifdef MAP_DOOM

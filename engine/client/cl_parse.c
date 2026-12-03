@@ -1809,6 +1809,100 @@ void CL_AutoMountForget(void)
 	cl_csprogs_pulled = 0;
 }
 
+#ifndef FTE_TARGET_WEB
+// These comment declarations are data, never a command or a CSQC builtin.
+static const struct { const char *name; int min, max, fallback; } cl_maprender[] = {
+	{"r_source_rtlights", 0, 2, 0},
+	{"r_gl_rt_lightgroups", 0, 1, 0},
+	{"r_gl_rt_groupwidth", -1, 32, -1},
+	{"r_gl_rt_groupcap", 1, 512, 512},
+};
+
+static void CL_ReadMapRenderFile(const char *name, int values[countof(cl_maprender)])
+{
+	const unsigned int blocked = SPF_TEMPORARY | SPF_SERVER | SPF_UNTRUSTED | SPF_ADDON;
+	flocation_t loc;
+	vfsfile_t *file;
+	char text[8193], *line, *next;
+	qofs_t len;
+	qboolean ok;
+
+	if (!FS_FLocateFile(name, FSLF_IGNORELINKS | FSLF_IGNOREPURE | FSLF_SECUREONLY | FSLF_DONTREFERENCE, &loc) ||
+		(loc.search->flags & (SPF_ISDIR | blocked)) != SPF_ISDIR)
+		return;
+	file = FS_OpenReadLocationRaw(name, &loc);
+	if (!file)
+		return;
+	len = VFS_GETLEN(file);
+	ok = len > 0 && len < sizeof(text) && VFSOS_IsWithinMount(file, &loc) &&
+		VFS_READ(file, text, (int)len) == (int)len;
+	VFS_CLOSE(file);
+	if (!ok || memchr(text, 0, (size_t)len))
+		return;
+	text[len] = 0;
+	line = text + (!strncmp(text, "\xef\xbb\xbf", 3) ? 3 : 0);
+	for (; line; line = next)
+	{
+		char *p, *end, *key;
+		size_t keylen, i;
+		long value;
+		next = strchr(line, '\n');
+		if (next) *next++ = 0;
+		p = line + strspn(line, " \t\r");
+		if (!*p) continue;
+		if (strncmp(p, "//", 2)) break; // declarations must be in the comment header
+		p += 2;
+		p += strspn(p, " \t");
+		if (strncmp(p, "render_set", 10) || (p[10] != ' ' && p[10] != '\t')) continue;
+		p += 10;
+		key = p + strspn(p, " \t");
+		keylen = strcspn(key, " \t");
+		p = key + keylen;
+		p += strspn(p, " \t");
+		value = strtol(p, &end, 10);
+		if (p == end) continue;
+		end += strspn(end, " \t\r");
+		if (*end && strncmp(end, "//", 2)) continue;
+		for (i = 0; i < countof(cl_maprender); ++i)
+			if (strlen(cl_maprender[i].name) == keylen && !memcmp(key, cl_maprender[i].name, keylen) &&
+				value >= cl_maprender[i].min && value <= cl_maprender[i].max)
+			{
+				values[i] = (int)value;
+				if (developer.ival)
+					Con_Printf("render cfg: %s %d (%s)\n", cl_maprender[i].name, values[i], name);
+				break;
+			}
+	}
+}
+
+static void CL_LoadMapRenderSettings(const model_t *world)
+{
+	int values[countof(cl_maprender)];
+	char map[MAX_QPATH], path[MAX_QPATH], value[16];
+	size_t i;
+
+	for (i = 0; i < countof(cl_maprender); ++i)
+		values[i] = cl_maprender[i].fallback;
+	CL_ReadMapRenderFile("cfg/maps/render_default.cfg", values);
+	if (world)
+	{
+		COM_FileBase(world->name, map, sizeof(map));
+		if (*map && strcmp(map, "default") && map[strspn(map, "abcdefghijklmnopqrstuvwxyz0123456789_-")] == 0 &&
+			!Q_snprintfz(path, sizeof(path), "cfg/maps/render_%s.cfg", map))
+			CL_ReadMapRenderFile(path, values);
+	}
+	for (i = 0; i < countof(cl_maprender); ++i)
+	{
+		cvar_t *var = Cvar_FindVar(cl_maprender[i].name);
+		if (var && !(var->flags & CVAR_USERCREATED))
+		{
+			Q_snprintfz(value, sizeof(value), "%d", values[i]);
+			Cvar_Set(var, value);
+		}
+	}
+}
+#endif
+
 static int CL_LoadModels(int stage, qboolean dontactuallyload)
 {
 	int i;
@@ -2245,6 +2339,9 @@ static int CL_LoadModels(int stage, qboolean dontactuallyload)
 
 //		if (!cl.worldmodel || cl.worldmodel->type == mod_dummy)
 //			Host_EndGame("No worldmodel was loaded\n");
+#ifndef FTE_TARGET_WEB
+		CL_LoadMapRenderSettings(cl.worldmodel);
+#endif
 		Surf_NewMap (cl.worldmodel);
 
 		pmove.physents[0].model = cl.worldmodel;

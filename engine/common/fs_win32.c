@@ -588,6 +588,36 @@ static vfsfile_t *QDECL VFSW32_OpenVFS(searchpathfuncs_t *handle, flocation_t *l
 	vfsw32path_t *wp = (void*)handle;
 	return VFSW32_OpenInternal(wp, loc->rawname+strlen(wp->rootpath)+1, loc->rawname, mode);
 }
+qboolean VFSOS_IsWithinMount(vfsfile_t *file, const flocation_t *loc)
+{
+	typedef DWORD (WINAPI *finalpathfn)(HANDLE, LPWSTR, DWORD, DWORD);
+	finalpathfn finalpath;
+	const vfsw32path_t *wp;
+	wchar_t native[MAX_OSPATH], root[MAX_OSPATH], path[MAX_OSPATH];
+	HANDLE dir, opened;
+	DWORD nroot, npath;
+
+	if (loc->search->handle->OpenVFS != VFSW32_OpenVFS || file->Close != VFSW32_Close)
+		return false;
+	finalpath = (finalpathfn)GetProcAddress(GetModuleHandleA("kernel32.dll"), "GetFinalPathNameByHandleW");
+	if (!finalpath)
+		return false;
+	wp = (const vfsw32path_t *)loc->search->handle;
+	widen(native, sizeof(native), wp->rootpath);
+	dir = CreateFileW(native, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+		NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+	if (dir == INVALID_HANDLE_VALUE)
+		return false;
+	opened = ((vfsw32file_t *)file)->hand;
+	nroot = finalpath(dir, root, countof(root), 0);
+	npath = finalpath(opened, path, countof(path), 0);
+	CloseHandle(dir);
+	if (!nroot || nroot >= countof(root) || !npath || npath >= countof(path) || GetFileType(opened) != FILE_TYPE_DISK)
+		return false;
+	if (root[nroot-1] == L'\\') --nroot;
+	return npath > nroot && path[nroot] == L'\\' && !wcsncmp(root, path, nroot);
+}
+
 static void QDECL VFSW32_ClosePath(searchpathfuncs_t *handle)
 {
 	vfsw32path_t *wp = (void*)handle;

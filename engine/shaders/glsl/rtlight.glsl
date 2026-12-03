@@ -49,6 +49,10 @@
 #if !defined(TESS_CONTROL_SHADER)
 	varying vec2 tcbase;
 	varying vec3 lightvector;
+#ifdef SOURCEGROUP
+	varying vec3 groupWorld;
+	varying vec3 groupS, groupT, groupN;
+#endif
 	#if defined(VERTEXCOLOURS)
 		varying vec4 vc;
 	#endif
@@ -73,6 +77,34 @@ void main ()
 {
 	vec3 n, s, t, w;
 	gl_Position = skeletaltransform_wnst(w,n,s,t);
+#if defined(SOURCERT) || defined(SOURCEGROUP)
+	mat3 basis = mat3(m_model[0].xyz, m_model[1].xyz, m_model[2].xyz);
+	vec3 lensq = vec3(dot(basis[0], basis[0]), dot(basis[1], basis[1]), dot(basis[2], basis[2]));
+	vec3 wn = normalize(basis * (n / max(lensq, vec3(1e-8))));
+	vec3 ws = normalize(basis * s);
+	vec3 wt = normalize(basis * t);
+#ifdef SOURCEGROUP
+	groupWorld = (m_model * vec4(w, 1.0)).xyz;
+	groupS = ws;
+	groupT = wt;
+	groupN = wn;
+#endif
+	tcbase = v_texcoord;	//pass the texture coords straight through
+#ifdef ORTHO
+	vec3 lightminusvertex = basis * -l_lightdirection;
+#else
+	vec3 lightminusvertex = basis * (l_lightposition - w.xyz);
+#endif
+#ifdef NOBUMP
+	lightvector = lightminusvertex;
+#else
+	lightvector = vec3(dot(lightminusvertex, ws), dot(lightminusvertex, wt), dot(lightminusvertex, wn));
+#endif
+#if defined(SPECULAR)||defined(OFFSETMAPPING) || defined(REFLECTCUBEMASK) || defined(PBR)
+	vec3 eyeminusvertex = basis * (e_eyepos - w.xyz);
+	eyevector = vec3(dot(eyeminusvertex, ws), dot(eyeminusvertex, wt), dot(eyeminusvertex, wn));
+#endif
+#else
 n = normalize(n);
 s = normalize(s);
 t = normalize(t);
@@ -94,14 +126,15 @@ t = normalize(t);
 		lightvector.z = dot(lightminusvertex, n.xyz);
 	#endif
 #endif
-#if defined(VERTEXCOLOURS)
-	vc = v_colour;
-#endif
 #if defined(SPECULAR)||defined(OFFSETMAPPING) || defined(REFLECTCUBEMASK) || defined(PBR)
 	vec3 eyeminusvertex = e_eyepos - w.xyz;
 	eyevector.x = dot(eyeminusvertex, s.xyz);
 	eyevector.y = dot(eyeminusvertex, t.xyz);
 	eyevector.z = dot(eyeminusvertex, n.xyz);
+#endif
+#endif
+#if defined(VERTEXCOLOURS)
+	vc = v_colour;
 #endif
 #ifdef REFLECTCUBEMASK
 	invsurface = mat3(v_svector, v_tvector, v_normal);
@@ -236,6 +269,12 @@ void main()
 
 #include "sys/pbr.h"
 
+#ifdef SOURCEGROUP
+uniform int l_sourcegroup_count;
+uniform vec4 l_sourcegroup_pos[32]; // origin and radius squared
+uniform vec4 l_sourcegroup_rgb[32]; // rgb; w >= 1 carries diffuse plus (w - 1) specular, w < 0 specular only
+#endif
+
 void main ()
 {
 #ifdef ORTHO
@@ -311,7 +350,38 @@ void main ()
 		#define specrgb bases.rgb //vec3(dielectricSpecular)
 	#endif
 
-#ifdef PBR
+#ifdef SOURCEGROUP
+	vec3 diff = vec3(0.0);
+	for (int i = 0; i < l_sourcegroup_count; ++i)
+	{
+		vec3 delta = l_sourcegroup_pos[i].xyz - groupWorld;
+		vec3 lv = vec3(dot(delta, groupS), dot(delta, groupT), dot(delta, groupN));
+		float amt = max(1.0 - dot(lv, lv) / l_sourcegroup_pos[i].w, 0.0);
+		if (amt > 0.0)
+		{
+			vec3 nl = normalize(lv);
+			float channel = l_sourcegroup_rgb[i].w;
+			vec3 lit = vec3(0.0);
+			if (channel >= 1.0)
+			{
+#if defined(NOBUMP)
+				lit = bases.rgb;
+#elif defined(BUMP)
+				lit = bases.rgb * max(dot(bumps, nl), 0.0);
+#else
+				lit = bases.rgb * max(nl.z, 0.0);
+#endif
+			}
+#ifdef SPECULAR
+			float scale = channel >= 1.0 ? channel - 1.0 : -channel;
+			vec3 halfdir = normalize(normalize(eyevector) + nl);
+			float spec = pow(max(dot(halfdir, bumps), 0.0), FTE_SPECULAR_EXPONENT * gloss)*float(SPECMUL);
+			lit += scale * spec * specrgb;
+#endif
+			diff += amt * l_sourcegroup_rgb[i].rgb * lit;
+		}
+	}
+#elif defined(PBR)
 	vec3 diff = DoPBR(bumps, normalize(eyevector), normalize(lightvector), roughness, bases.rgb, specrgb, l_lightcolourscale);
 #else
 	vec3 diff;
@@ -357,7 +427,9 @@ void main ()
 	diff *= vc.rgb * vc.a;
 #endif
 
+#ifndef SOURCEGROUP
 	diff *= colorscale*l_lightcolour;
+#endif
 	gl_FragColor = vec4(fog3additive(diff), 1.0);
 }
 #endif

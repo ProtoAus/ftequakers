@@ -3357,6 +3357,9 @@ struct shader_field_names_s shader_unif_names[] =
 /**/{"l_lightposition",			SP_LIGHTPOSITION},	//light position in modelspace
 	{"l_lightdirection",		SP_LIGHTDIRECTION},	//light direction in modelspace (ortho lights only, instead of position)
 /**/{"l_lightcolourscale",		SP_LIGHTCOLOURSCALE},//ambient/diffuse/specular scalers
+	{"l_sourcegroup_count", SP_SOURCEGROUPCOUNT},
+	{"l_sourcegroup_pos[0]", SP_SOURCEGROUPPOS},
+	{"l_sourcegroup_rgb[0]", SP_SOURCEGROUPRGB},
 /**/{"l_cubematrix",			SP_LIGHTCUBEMATRIX},//matrix used to control the rtlight's cubemap projection
 /**/{"l_cubeworld",				SP_LIGHTCUBEWORLD},	//FTESurf Patch 1732: the projection alone, world space (INSTANCED props)
 /**/{"l_shadowmapproj",			SP_LIGHTSHADOWMAPPROJ},	//compacted projection matrix for shadowmaps

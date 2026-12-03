@@ -919,6 +919,130 @@ static int r_editlights_selected = -1;				//the light closest to the cursor
 static vec3_t r_editlights_cursor;					//the position of the crosshair/cursor (new lights will be spawned here)
 static dlight_t r_editlights_copybuffer;			//written by r_editlights_copyinfo, read by r_editlights_pasteinfo. FIXME: use system clipboard?
 
+cvar_t r_source_rtlights = CVARFD("r_source_rtlights", "0", CVAR_NOTFROMSERVER,
+	"Import Strata light_rt and light_rt_spot on Source maps without an .rtlights override. "
+	"0: off. 1: omit specular-only lights (faster). 2: include all lights with dynamic diffuse or specular. "
+	"Requires realtime dynamic or world lighting. This does not replace baked lightmaps.");
+
+// The FTE light pass approximates Strata's falloff with a bounded sphere and
+// a single spot cone. These are BSP-authored positions, not Source networked
+// entities: this importer does not execute I/O or follow a parent entity.
+static qboolean R_ImportSourceRTLights(const char *ents, infobuf_t *targets)
+{
+	char key[128], val[1024], target[256];
+	int seen = 0, points = 0, spots = 0, skipped = 0;
+	qboolean usehdr = !Cvar_VariableValue("hl2_favour_ldr");
+	const char *p = ents;
+	while ((p = COM_ParseOut(p, key, sizeof(key))) && !strcmp(key, "{"))
+	{
+		int kind = 0, spawnflags = 0, direct = 2, specular = 2, style = -1;
+		float halfdist = 0, zerodist = 0, distance = 0, hardradius = 0, nearz = 0;
+		float cone = 45, pitch = 0, radius, brightness, hdrscale = 1;
+		vec3_t org = {0}, angles = {0};
+		vec4_t light = {255, 255, 255, 200}, hdr = {-1, -1, -1, 1};
+		qboolean origin = false, havepitch = false;
+		dlight_t *dl;
+		*target = 0;
+		while ((p = COM_ParseOut(p, key, sizeof(key))) && strcmp(key, "}"))
+		{
+			p = COM_ParseOut(p, val, sizeof(val));
+			if (!p) break;
+			if (!Q_strcasecmp(key, "classname"))
+				kind = !Q_strcasecmp(val, "light_rt")?1:!Q_strcasecmp(val, "light_rt_spot")?2:0;
+			else if (!Q_strcasecmp(key, "origin"))
+				origin = sscanf(val, "%f %f %f", &org[0], &org[1], &org[2]) == 3;
+			else if (!Q_strcasecmp(key, "angles"))
+				sscanf(val, "%f %f %f", &angles[0], &angles[1], &angles[2]);
+			else if (!Q_strcasecmp(key, "pitch"))
+				havepitch = sscanf(val, "%f", &pitch) == 1;
+			else if (!Q_strcasecmp(key, "target"))
+				Q_strncpyz(target, val, sizeof(target));
+			else if (!Q_strcasecmp(key, "_light"))
+				sscanf(val, "%f %f %f %f", &light[0], &light[1], &light[2], &light[3]);
+			else if (!Q_strcasecmp(key, "_lightHDR"))
+				sscanf(val, "%f %f %f %f", &hdr[0], &hdr[1], &hdr[2], &hdr[3]);
+			else if (!Q_strcasecmp(key, "_lightscaleHDR")) hdrscale = atof(val);
+			else if (!Q_strcasecmp(key, "_fifty_percent_distance")) halfdist = atof(val);
+			else if (!Q_strcasecmp(key, "_zero_percent_distance")) zerodist = atof(val);
+			else if (!Q_strcasecmp(key, "_distance")) distance = atof(val);
+			else if (!Q_strcasecmp(key, "_hard_radius_override")) hardradius = atof(val);
+			else if (!Q_strcasecmp(key, "_cone")) cone = atof(val);
+			else if (!Q_strcasecmp(key, "nearz")) nearz = atof(val);
+			else if (!Q_strcasecmp(key, "spawnflags")) spawnflags = atoi(val);
+			else if (!Q_strcasecmp(key, "style")) style = atoi(val);
+			else if (!Q_strcasecmp(key, "_directmode")) direct = atoi(val);
+			else if (!Q_strcasecmp(key, "_specularmode")) specular = atoi(val);
+		}
+		if (!p || !kind) continue;
+		seen++;
+		if ((spawnflags & 1) || (direct != 2 && (specular != 2 || r_source_rtlights.ival < 2)))
+		{
+			skipped++;
+			continue;
+		}
+		if (!origin || !isfinite(org[0]) || !isfinite(org[1]) || !isfinite(org[2]) ||
+			fabs(org[0]) > 1048576 || fabs(org[1]) > 1048576 || fabs(org[2]) > 1048576 ||
+			points + spots >= 4096)
+		{
+			skipped++;
+			continue;
+		}
+		if (usehdr)
+		{
+			if (hdr[0] >= 0 && hdr[1] >= 0 && hdr[2] >= 0)
+				Vector4Copy(hdr, light);
+			light[3] *= hdrscale;
+		}
+		radius = hardradius > 0?hardradius:distance > 0?distance:
+			(halfdist > 0 && zerodist >= halfdist)?zerodist:halfdist > 0?halfdist * 2:light[3] * 2;
+		if (!isfinite(radius) || !(radius >= 1) || !isfinite(light[3]) || !(light[3] > 0) ||
+			!isfinite(light[0]) || !isfinite(light[1]) || !isfinite(light[2]))
+		{
+			skipped++;
+			continue;
+		}
+		radius = min(radius, 131072);
+		brightness = min(16, light[3] / 255);
+		dl = CL_AllocSlight();
+		VectorCopy(org, dl->origin);
+		dl->radius = radius;
+		VectorSet(dl->color, bound(0, light[0], 255) * brightness / 255,
+			bound(0, light[1], 255) * brightness / 255,
+			bound(0, light[2], 255) * brightness / 255);
+		VectorSet(dl->lightcolourscales, 0, direct == 2, specular == 2);
+		// Spawnflag 2 is the Source shadow toggle, separate from flag 4 (Always Update).
+		dl->flags = LFLAG_NORMALMODE | LFLAG_REALTIMEMODE | LFLAG_SOURCE_RT |
+			((spawnflags & 2)?LFLAG_SHADOWMAP:LFLAG_NOSHADOWS);
+		// Unknown server lightstyles are not guaranteed to have initialized RGB.
+		// Nonzero Source styles are assigned to named lights for entity I/O.
+		dl->style = style > 0 && style < cl_max_lightstyles && cl_lightstyle[style].length?style:-1;
+		if (kind == 2)
+		{
+			const char *to = *target?InfoBuf_ValueForKey(targets, target):"";
+			vec3_t axis;
+			if (havepitch && isfinite(pitch)) angles[0] = -pitch; // FGD angle_negative_pitch
+			if (!isfinite(angles[0]) || !isfinite(angles[1]) || !isfinite(angles[2]))
+				VectorClear(angles);
+			if (*to && sscanf(to, "%f %f %f", &axis[0], &axis[1], &axis[2]) == 3)
+			{
+				VectorSubtract(axis, org, axis);
+				if (isfinite(DotProduct(axis, axis)) && DotProduct(axis, axis) > 0)
+					VectorAngles(axis, NULL, angles, false);
+			}
+			VectorCopy(angles, dl->angles);
+			AngleVectorsFLU(angles, dl->axis[0], dl->axis[1], dl->axis[2]);
+			dl->fov = isfinite(cone)?bound(1, 2 * cone, 178):90;
+			dl->nearclip = isfinite(nearz) && nearz > 0?min(nearz, radius * 0.5f):0;
+			spots++;
+		}
+		else points++;
+	}
+	if (seen)
+		Con_Printf("Source realtime lights: %d point, %d spot (%d in BSP, %d skipped; r_source_rtlights %d)\n",
+			points, spots, seen, skipped, r_source_rtlights.ival);
+	return seen != 0;
+}
+
 qboolean R_ImportRTLights(const char *entlump, int importmode)
 {
 	typedef enum lighttype_e {LIGHTTYPE_MINUSX, LIGHTTYPE_RECIPX, LIGHTTYPE_RECIPXX, LIGHTTYPE_INFINITE, LIGHTTYPE_LOCALMIN, LIGHTTYPE_RECIPXX2, LIGHTTYPE_SUN} lighttype_t;
@@ -1003,6 +1127,14 @@ qboolean R_ImportRTLights(const char *entlump, int importmode)
 		//if we found an ent with a targetname and an origin, then record where it was.
 		if (*targetname && (origin[0] || origin[1] || origin[2]))
 			InfoBuf_SetStarKey(&targets, targetname, va("%f %f %f", origin[0], origin[1], origin[2]));
+	}
+
+	if (r_source_rtlights.ival && (cl.worldmodel->engineflags & MDLF_SOURCEBSP) &&
+		R_ImportSourceRTLights(entlump, &targets))
+	{
+		InfoBuf_Clear(&targets, true);
+		r_shadow_realtime_world_lightmaps_force = 1;
+		return true; // Do not reinterpret a Strata map's baked lights as Quake lights.
 	}
 
 	if (!importmode && !rerelease)
@@ -2501,6 +2633,7 @@ void R_EditLights_RegisterCommands(void)
 {
 	Cmd_AddCommandD ("r_editlights_reload", R_ReloadRTLights_f, "Reload static rtlights. Argument can be rtlights|statics|bsp|none to override the source.");
 	Cmd_AddCommandD ("r_editlights_save", R_SaveRTLights_f, "Saves rtlights to maps/FOO.rtlights");
+	Cvar_Register (&r_source_rtlights,				"Realtime Light editing/importing");
 	Cvar_Register (&r_editlights_import_radius,		"Realtime Light editing/importing");
 	Cvar_Register (&r_editlights_import_ambient,	"Realtime Light editing/importing");
 	Cvar_Register (&r_editlights_import_diffuse,	"Realtime Light editing/importing");

@@ -66,6 +66,8 @@ extern searchpathfuncs_t *(QDECL FSDWD_LoadArchive) (vfsfile_t *file, searchpath
 extern searchpathfuncs_t *(QDECL FSDZ_LoadArchive)	(vfsfile_t *file, searchpathfuncs_t *parent, const char *filename, const char *desc, const char *prefix);
 //The internal "rbn" mode requests binary read-only OS access without memory mapping.
 vfsfile_t *QDECL VFSOS_Open(const char *osname, const char *mode);
+// Confirm that this opened loose file resolves below the selected native mount.
+qboolean VFSOS_IsWithinMount(vfsfile_t *file, const flocation_t *loc);
 vfsfile_t *FS_DecompressGZip(vfsfile_t *infile, vfsfile_t *outfile);
 
 int FS_RegisterFileSystemType(void *module, const char *extension, searchpathfuncs_t *(QDECL *OpenNew)(vfsfile_t *file, searchpathfuncs_t *parent, const char *filename, const char *desc, const char *prefix), qboolean loadscan);

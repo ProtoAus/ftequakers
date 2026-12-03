@@ -309,6 +309,38 @@ static vfsfile_t *QDECL FSSTDIO_OpenVFS(searchpathfuncs_t *handle, flocation_t *
 	return f;
 }
 
+#if !defined(WEBSVONLY)
+qboolean VFSOS_IsWithinMount(vfsfile_t *file, const flocation_t *loc)
+{
+#if _POSIX_C_SOURCE >= 200112L
+	const stdiopath_t *sp;
+	char *root, *path;
+	struct stat opened, resolved;
+	size_t n;
+	qboolean ok = false;
+
+	if (loc->search->handle->OpenVFS != FSSTDIO_OpenVFS || file->Close != VFSSTDIO_Close)
+		return false;
+	sp = (const stdiopath_t *)loc->search->handle;
+	root = realpath(sp->rootpath, NULL);
+	path = realpath(loc->rawname, NULL);
+	if (root && path)
+	{
+		n = strlen(root);
+		if (n && root[n-1] == '/') --n;
+		ok = !strncmp(root, path, n) && path[n] == '/' &&
+			!fstat(fileno(((vfsstdiofile_t *)file)->handle), &opened) && S_ISREG(opened.st_mode) &&
+			!stat(path, &resolved) && opened.st_dev == resolved.st_dev && opened.st_ino == resolved.st_ino;
+	}
+	free(path);
+	free(root);
+	return ok;
+#else
+	return false;
+#endif
+}
+#endif
+
 // Native exporter only: same stdio stream implementation, explicit data purpose.
 vfsfile_t *FSSTDIO_OpenReadOnlyData(searchpathfuncs_t *handle, flocation_t *loc, const char *logical)
 {

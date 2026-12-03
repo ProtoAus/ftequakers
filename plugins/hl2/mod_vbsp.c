@@ -6331,7 +6331,7 @@ ever be right.  What actually varies is a four-byte field VBSP inserts at offset
     72..75  uint  <inserted>             bspver>=21 ONLY -- absent from the 502
                                          canonical v10@72 maps, which must not move
     76..79  float UniformScale           (v11)
-    76..87  vec3  Scale                  (v12/v13, engine takes X)
+    76..87  vec3  Scale                  (v12/v13)
 
 So the stride is MEASURED -- `size / numprops` -- and the version supplies only a
 BASE, meaning "canonical bytes through the scale".  `extra = stride - base` is
@@ -6420,6 +6420,7 @@ static qboolean VBSP_LoadStaticProps(model_t *mod, qbyte *offset, size_t size, i
 	unsigned int leafcount, l;
 	qbyte propflags;
 	unsigned int propflagsex = 0;	//v10+ lump flags. Source domain, NOT entity_t.flags -- see Patch 200 below.
+	unsigned int vectorprops = 0;
 	size_t nolightorg = 0;	//props lit at their own origin because they carry no lighting origin
 
 	qbyte *prop, *propbase;
@@ -6791,7 +6792,7 @@ static qboolean VBSP_LoadStaticProps(model_t *mod, qbyte *offset, size_t size, i
 		prop += propextra;
 
 		if (version >= 12)
-		{	//Strata: non-uniform Vector scale (engine entity_t has a single scale, so take X)
+		{
 			ent->scale = LittleFloat(*(float*)prop);					prop += sizeof(float)*3;
 		}
 		else if (version >= 11)
@@ -6811,8 +6812,13 @@ static qboolean VBSP_LoadStaticProps(model_t *mod, qbyte *offset, size_t size, i
 		the 32k props this patch recovers; the rest are exactly 1.0.  Fixing it
 		means threading a scale through BIH_RecursiveTrace, which is its own job.
 		*/
-		if (ent->scale <= 0 || ent->scale > 64)
+		if (!(ent->scale > 0 && ent->scale <= 64))
 			ent->scale = 1;
+#ifdef HEXEN2
+		// Source scales around the MDL's authored origin, not the center of its bounds.
+		// Using the legacy default pivots a pitched floor out of its corridor.
+		ent->drawflags = (ent->drawflags & ~SCALE_ORIGIN_MASK) | SCALE_ORIGIN_ORIGIN;
+#endif
 
 		//okay, we parsed the prop data now...
 		skip |= modelindex >= nummodels;
@@ -6863,6 +6869,27 @@ static qboolean VBSP_LoadStaticProps(model_t *mod, qbyte *offset, size_t size, i
 		VectorCopy(ent->axis[1], prv->staticprops[i].transform.axis[1]);
 		VectorCopy(ent->axis[2], prv->staticprops[i].transform.axis[2]);
 		VectorCopy(ent->origin, prv->staticprops[i].transform.origin);
+
+		if (version >= 13)
+		{
+			vec3_t scale;
+			const float *authored = (const float *)(prop - 3 * sizeof(float));
+			int j;
+			for (j = 0; j < 3; j++)
+			{
+				float s = LittleFloat(authored[j]);
+				scale[j] = (s >= 1.0f/1024 && s <= 64)?s:1;
+			}
+			if (scale[0] != scale[1] || scale[0] != scale[2])
+			{
+				// Render matrices accept scaled basis vectors. Keep a conservative
+				// scalar radius for the inexpensive distance and shadow culls.
+				ent->scale = max(scale[0], max(scale[1], scale[2]));
+				for (j = 0; j < 3; j++)
+					VectorScale(ent->axis[j], scale[j] / ent->scale, ent->axis[j]);
+				vectorprops++;
+			}
+		}
 
 		//Hack: special value to flag it for linking once we've loaded its model. this needs to go when we make them solid.
 		//The second test is new with Patch 228: a record whose leaf range runs past
@@ -6919,6 +6946,8 @@ static qboolean VBSP_LoadStaticProps(model_t *mod, qbyte *offset, size_t size, i
 		sent++;
 	}
 
+	if (vectorprops)
+		Con_DPrintf("%s: %u static props use their authored non-uniform render scale\n", mod->name, vectorprops);
 	if (nolightorg)
 		Con_DPrintf("%s: %u of %u static props carry no lighting origin -- lit at their own\n",
 			mod->name, (unsigned)nolightorg, (unsigned)prv->numstaticprops);

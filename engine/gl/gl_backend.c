@@ -11,6 +11,12 @@ void DumpGLState(void);
 #include "glquake.h"
 #include "shader.h"
 
+// Match the scalar lighting cull, without changes in FP contraction or NaN handling.
+#if defined(RTLIGHTS) && defined(__x86_64__) && defined(__SSE2__) && !defined(__FMA__) && !defined(__FMA4__) && !defined(__FAST_MATH__)
+#define GL_SOURCE_GROUP_SIMD
+#include <emmintrin.h>
+#endif
+
 #ifdef FORCESTATE
 #pragma warningmsg("FORCESTATE is active")
 #endif
@@ -182,7 +188,7 @@ extern cvar_t r_portalscissor;	//FTESurf Patch 208
 static void BE_SendPassBlendDepthMask(unsigned int sbits);
 void GLBE_SubmitBatch(batch_t *batch);
 #ifdef RTLIGHTS
-static qboolean GLBE_RegisterLightShader(int mode);
+static qboolean GLBE_RegisterLightShader(int mode, qboolean source);
 #endif
 
 static struct {
@@ -193,8 +199,9 @@ static struct {
 //		int vbo_texcoords[SHADER_PASS_MAX];
 //		int vbo_deforms;	//holds verticies... in case you didn't realise.
 
-		const shader_t *shader_light[LSHADER_MODES];
-		qboolean inited_shader_light[LSHADER_MODES];
+		const shader_t *shader_light[2][LSHADER_MODES];
+		qboolean inited_shader_light[2][LSHADER_MODES];
+		qboolean source_light_shader;
 
 		const shader_t *crepskyshader;
 		const shader_t *crepopaqueshader;
@@ -2593,6 +2600,17 @@ void GLBE_DestroyFBOs(void)
 	}
 }
 
+#ifdef RTLIGHTS
+#define GL_SOURCE_MAX_LIGHTS 512
+static struct gl_source_receiver_s
+{
+	const batch_t *batch;
+	unsigned int count;
+	unsigned short hits[GL_SOURCE_MAX_LIGHTS];
+} *gl_source_receivers;
+static size_t gl_source_receivers_cap;
+#endif
+
 void GLBE_Shutdown(void)
 {
 	size_t u;
@@ -2608,6 +2626,11 @@ void GLBE_Shutdown(void)
 	BZ_Free(shaderstate.wbatches);
 	shaderstate.wbatches = NULL;
 	shaderstate.maxwbatches = 0;
+#ifdef RTLIGHTS
+	BZ_Free(gl_source_receivers);
+	gl_source_receivers = NULL;
+	gl_source_receivers_cap = 0;
+#endif
 
 	//on vid_reload, the gl drivers might have various things bound that have since been destroyed/etc
 	//so reset that state to avoid any issues with state
@@ -2620,8 +2643,45 @@ void GLBE_Shutdown(void)
 	GL_SelectTexture(0);
 }
 
+#ifdef RTLIGHTS
+#define GL_SOURCE_GROUP_SIZE 32 // keep in sync with the #SOURCEGROUP uniforms in rtlight.glsl
+static cvar_t r_gl_rt_groupcap = CVARFD("r_gl_rt_groupcap", "512", CVAR_NOTFROMSERVER,
+	"OpenGL Source point lights staged per primary view (1–512). Overflow lights keep the ordinary passes.");
+static int gl_source_groupcap;
+static cvar_t r_gl_rt_groupwidth = CVARFD("r_gl_rt_groupwidth", "-1", CVAR_NOTFROMSERVER,
+	"Source realtime lights per grouped OpenGL prop draw: 1–32 fixed, 0 adaptive per receiver, -1 adaptive only when it saves substantial draws across the view.");
+static cvar_t r_gl_rt_lightgroups = CVARFD("r_gl_rt_lightgroups", "0", CVAR_NOTFROMSERVER,
+	"Combine unshadowed Strata point lights into fewer OpenGL prop passes. 0: off, 1: on for Source maps.");
+static qboolean gl_source_group_view, gl_source_group_draw;
+static qboolean gl_source_group_failed;
+static int gl_source_count;
+static dlight_t *gl_source_lights[GL_SOURCE_MAX_LIGHTS];
+static vec3_t gl_source_colours[countof(gl_source_lights)];
+static vec4_t gl_source_prepared_pos[countof(gl_source_lights)], gl_source_prepared_rgb[countof(gl_source_lights)];
+static shader_t *gl_source_shader;
+#ifdef GL_SOURCE_GROUP_SIMD
+static cvar_t r_gl_rt_simdcull = CVARFD("r_gl_rt_simdcull", "1", CVAR_NOTFROMSERVER,
+	"Use SSE2 for the OpenGL Source grouped-light receiver cull.");
+static float gl_source_cull[4][countof(gl_source_lights)];
+#endif
+static vec4_t gl_source_pos[GL_SOURCE_GROUP_SIZE], gl_source_rgb[GL_SOURCE_GROUP_SIZE];
+static int gl_source_active;
+#endif
+
 void GLBE_Init(void)
 {
+#ifdef RTLIGHTS
+	Cvar_Register(&r_gl_rt_lightgroups, "Realtime Lighting");
+	Cvar_Register(&r_gl_rt_groupwidth, "Realtime Lighting");
+	Cvar_Register(&r_gl_rt_groupcap, "Realtime Lighting");
+#ifdef GL_SOURCE_GROUP_SIMD
+	Cvar_Register(&r_gl_rt_simdcull, "Realtime Lighting");
+#endif
+	gl_source_shader = NULL;
+	gl_source_group_failed = false;
+	gl_source_group_view = gl_source_group_draw = false;
+	gl_source_count = 0;
+#endif
 	int i;
 	double t;
 
@@ -2698,17 +2758,17 @@ void GLBE_Init(void)
 	if ((r_shadow_realtime_dlight.ival && r_shadow_shadowmapping.ival) ||
 		(r_shadow_realtime_world.ival  && r_shadow_shadowmapping.ival) )
 	{	//we expect some lights that will need shadowmapped shadows.
-		GLBE_RegisterLightShader(LSHADER_SMAP);
-		GLBE_RegisterLightShader(LSHADER_SMAP|LSHADER_CUBE);
-		GLBE_RegisterLightShader(LSHADER_SMAP|LSHADER_SPOT);
+		GLBE_RegisterLightShader(LSHADER_SMAP, false);
+		GLBE_RegisterLightShader(LSHADER_SMAP|LSHADER_CUBE, false);
+		GLBE_RegisterLightShader(LSHADER_SMAP|LSHADER_SPOT, false);
 	}
 	if ((r_shadow_realtime_dlight.ival && (!r_shadow_shadowmapping.ival || !r_shadow_realtime_dlight_shadows.ival)) ||
 		(r_shadow_realtime_world.ival  && (!r_shadow_shadowmapping.ival || !r_shadow_realtime_world_shadows.ival )) )
 	{	//these are also used when there's no shadow.
 		//FIXME: should also happen if there's static world lights without shadows. Move elsewhere?
-		GLBE_RegisterLightShader(LSHADER_STANDARD);
-		GLBE_RegisterLightShader(LSHADER_STANDARD|LSHADER_CUBE);
-		GLBE_RegisterLightShader(LSHADER_STANDARD|LSHADER_SPOT);
+		GLBE_RegisterLightShader(LSHADER_STANDARD, false);
+		GLBE_RegisterLightShader(LSHADER_STANDARD|LSHADER_CUBE, false);
+		GLBE_RegisterLightShader(LSHADER_STANDARD|LSHADER_SPOT, false);
 	}
 #endif
 
@@ -5274,6 +5334,17 @@ static void BE_Program_Set_Attributes(const program_t *prog, struct programpermu
 		case SP_LIGHTCOLOURSCALE:
 			qglUniform3fvARB(ph, 1, shaderstate.lightcolourscale);
 			break;
+#ifdef RTLIGHTS
+		case SP_SOURCEGROUPCOUNT:
+			qglUniform1iARB(ph, gl_source_active);
+			break;
+		case SP_SOURCEGROUPPOS:
+			qglUniform4fvARB(ph, gl_source_active, gl_source_pos[0]);
+			break;
+		case SP_SOURCEGROUPRGB:
+			qglUniform4fvARB(ph, gl_source_active, gl_source_rgb[0]);
+			break;
+#endif
 		case SP_LIGHTCUBEMATRIX:
 			/*light's texture projection matrix*/
 			{
@@ -5682,6 +5753,8 @@ static void BE_RenderMeshProgram(const shader_t *shader, const shaderpass_t *pas
 qboolean GLBE_LightCullModel(vec3_t org, model_t *model)
 {
 #ifdef RTLIGHTS
+	if (gl_source_group_draw && shaderstate.mode == BEM_LIGHT)
+		return false;
 	if ((shaderstate.mode == BEM_LIGHT || shaderstate.mode == BEM_STENCIL || shaderstate.mode == BEM_DEPTHONLY))
 	{
 		float dist;
@@ -5927,11 +6000,12 @@ static void BE_SelectFog(vec3_t colour, float alpha, float density)
 }
 #endif
 #ifdef RTLIGHTS
-static qboolean GLBE_RegisterLightShader(int mode)
+static qboolean GLBE_RegisterLightShader(int mode, qboolean source)
 {
-	if (!shaderstate.inited_shader_light[mode])
+	if (!shaderstate.inited_shader_light[source][mode])
 	{
-		char *name = va("rtlight%s%s%s%s%s", 
+		char *name = va("rtlight%s%s%s%s%s%s",
+			source ? "#SOURCERT" : "",
 			(mode & LSHADER_SMAP)?"#PCF":"",
 			(mode & LSHADER_SPOT)?"#SPOT":"",
 			(mode & LSHADER_CUBE)?"#CUBE":"",
@@ -5939,16 +6013,16 @@ static qboolean GLBE_RegisterLightShader(int mode)
 			(gl_config.arb_shadow && (mode & (LSHADER_SMAP|LSHADER_SPOT|LSHADER_CUBE|LSHADER_ORTHO)))?"#USE_ARB_SHADOW":""
 			);
 
-		shaderstate.inited_shader_light[mode] = true;
-		shaderstate.shader_light[mode] = R_RegisterCustom(NULL, name, SUF_NONE, Shader_LightPass, NULL);
+		shaderstate.inited_shader_light[source][mode] = true;
+		shaderstate.shader_light[source][mode] = R_RegisterCustom(NULL, name, SUF_NONE, Shader_LightPass, NULL);
 	}
 
-	if (shaderstate.shader_light[mode])
+	if (shaderstate.shader_light[source][mode])
 	{
 		//make sure it has a program and forget it if it doesn't, to save a compare.
-		if (!shaderstate.shader_light[mode]->prog)
+		if (!shaderstate.shader_light[source][mode]->prog)
 		{
-			shaderstate.shader_light[mode] = NULL;
+			shaderstate.shader_light[source][mode] = NULL;
 			return false;
 		}
 		return true;
@@ -5980,9 +6054,10 @@ qboolean GLBE_SelectDLight(dlight_t *dl, vec3_t colour, vec3_t axis[3], unsigned
 	else
 		shaderstate.lightcubemap = dl->cubetexture;
 
-	if (TEXLOADED(shaderstate.lightcubemap) && GLBE_RegisterLightShader(shaderstate.lightmode | LSHADER_CUBE))
+	if (TEXLOADED(shaderstate.lightcubemap) && GLBE_RegisterLightShader(shaderstate.lightmode | LSHADER_CUBE, false))
 		shaderstate.lightmode |= LSHADER_CUBE;
-	if (!GLBE_RegisterLightShader(shaderstate.lightmode))
+	shaderstate.source_light_shader = (dl->flags & LFLAG_SOURCE_RT) && GLBE_RegisterLightShader(shaderstate.lightmode, true);
+	if (!shaderstate.source_light_shader && !GLBE_RegisterLightShader(shaderstate.lightmode, false))
 		return false;
 
 	/*generate light projection information*/
@@ -6559,9 +6634,12 @@ static void DrawMeshes(void)
 		break;
 #ifdef RTLIGHTS
 	case BEM_LIGHT:
-		altshader = shaderstate.curshader->bemoverrides[shaderstate.lightmode];
+		if (gl_source_group_draw)
+			altshader = gl_source_shader;
+		else
+			altshader = shaderstate.curshader->bemoverrides[shaderstate.lightmode];
 		if (!altshader)
-			altshader = shaderstate.shader_light[shaderstate.lightmode];
+			altshader = shaderstate.shader_light[shaderstate.source_light_shader][shaderstate.lightmode];
 		if (altshader && altshader->prog)
 		{
 			shaderstate.pendingcolourvbo = shaderstate.sourcevbo->colours[0].gl.vbo;
@@ -11680,6 +11758,213 @@ batch_t *GLBE_GetTempBatch(void)
 
 /*called from shadowmapping code*/
 #ifdef RTLIGHTS
+qboolean GLBE_QueueSourceLight(dlight_t *light, const vec3_t colour)
+{
+	extern cvar_t r_ignoreentpvs, r_glsl_pbr;
+	if (!gl_source_group_view || !r_ignoreentpvs.ival || r_glsl_pbr.ival || gl_source_group_failed ||
+		!shaderstate.source_light_shader || shaderstate.lightmode != LSHADER_STANDARD || !(light->flags & LFLAG_NOSHADOWS) ||
+		!(light->flags & LFLAG_SOURCE_RT) || light->fov || light->lightcolourscales[0] ||
+		(!light->lightcolourscales[1] && !light->lightcolourscales[2]))
+		return false;
+	if (gl_source_count >= gl_source_groupcap)
+		return false;
+	if (!gl_source_shader)
+		gl_source_shader = R_RegisterCustom(NULL, "rtlight#SOURCEGROUP", SUF_NONE, Shader_LightPass, NULL);
+	if (!gl_source_shader || !gl_source_shader->prog)
+	{
+		gl_source_group_failed = true;
+		return false;
+	}
+	gl_source_lights[gl_source_count] = light;
+	VectorCopy(colour, gl_source_colours[gl_source_count]);
+	++gl_source_count;
+	return true;
+}
+
+static qboolean GLBE_SourceGroupReceiver(const batch_t *b)
+{
+	const shader_t *s = b->shader;
+	return s && s->remapto == s && s->sort == SHADER_SORT_OPAQUE && b->buildmeshes == R_GAlias_DrawBatch &&
+		b->ent && b->ent->model && (b->ent->model->engineflags & MDLF_SOURCEPITCH) &&
+		!(b->ent->flags & (RF_DEPTHHACK | RF_XFLIP | RF_WEAPONMODEL)) &&
+		!(b->flags & (BEF_FORCENODEPTH | BEF_FORCETRANSPARENT | BEF_FORCEADDITIVE | BEF_NODLIGHT)) &&
+		!s->bemoverrides[LSHADER_STANDARD] &&
+		!(s->flags & (SHADER_NODRAW | SHADER_NODLIGHT | SHADER_HASREFLECT | SHADER_HASREFRACT | SHADER_HASPORTAL | SHADER_HASRIPPLEMAP));
+}
+
+static void GLBE_SubmitSourceReceiver(const batch_t *b)
+{
+	batch_t copy = *b;
+	if (copy.buildmeshes)
+		copy.buildmeshes(&copy);
+	if (copy.shader && !(copy.shader->flags & (SHADER_NODRAW | SHADER_NODLIGHT | SHADER_SKY)) &&
+		copy.meshes > copy.firstmesh && copy.mesh[copy.firstmesh])
+		GLBE_SubmitBatch(&copy);
+	shaderstate.curbatch = NULL;
+}
+
+static void GLBE_DrawSourceGroups(const batch_t *b, const unsigned short *hits, unsigned int count, unsigned int width)
+{
+	unsigned int j;
+	for (j = 0; j < count; )
+	{
+		gl_source_active = 0;
+		do
+		{
+			unsigned int i = hits[j++];
+			Vector4Copy(gl_source_prepared_pos[i], gl_source_pos[gl_source_active]);
+			Vector4Copy(gl_source_prepared_rgb[i], gl_source_rgb[gl_source_active]);
+			++gl_source_active;
+		} while (j < count && gl_source_active < width);
+		gl_source_group_draw = true;
+		shaderstate.lastuniform = 0;
+		GLBE_SubmitSourceReceiver(b);
+		gl_source_group_draw = false;
+	}
+	gl_source_active = 0;
+}
+
+void GLBE_FlushSourceLights(const qbyte *vis)
+{
+	extern cvar_t gl_specular;
+	batch_t *batches[SHADER_SORT_COUNT] = {NULL};
+	int s, i, start = shaderstate.wbatch;
+	int fixedwidth = bound(-1, r_gl_rt_groupwidth.ival, GL_SOURCE_GROUP_SIZE);
+	size_t receivers = 0, used = 0, fixed_draws = 0, saved_draws = 0;
+	batch_t *b;
+#ifdef GL_SOURCE_GROUP_SIMD
+	qboolean simdcull = r_gl_rt_simdcull.ival != 0;
+#endif
+	if (!gl_source_count)
+		return;
+	BE_SelectMode(BEM_LIGHT);
+	BE_Scissor(NULL);
+	GLBE_SelectDLight(gl_source_lights[0], gl_source_colours[0], gl_source_lights[0]->axis, LSHADER_STANDARD);
+	gl_source_group_draw = true;
+	BE_GenModelBatches(batches, shaderstate.curdlight, BEM_LIGHT, vis, NULL);
+	gl_source_group_draw = false;
+	if (shaderstate.wbatch > shaderstate.maxwbatches)
+		return; // the temporary pool grows next frame, as in the individual pass.
+	if (fixedwidth == -1 && gl_source_count <= 8)
+		fixedwidth = 8;
+	for (s = SHADER_SORT_PORTAL; s <= SHADER_SORT_SEETHROUGH+1; ++s)
+	for (b = batches[s]; b; b = b->next)
+	{
+		if (GLBE_SourceGroupReceiver(b))
+		{
+			if (fixedwidth == -1 && b->meshes != b->firstmesh)
+				++receivers;
+			continue;
+		}
+		// Special receive shaders or procedural/non-prop geometry must keep
+		// the original submission path and its material/mesh side effects.
+		if (b->shader && !(b->shader->flags & (SHADER_NODRAW | SHADER_NODLIGHT | SHADER_SKY)) && !(b->flags & BEF_NODLIGHT))
+		{
+			shaderstate.wbatch = start;
+			for (i = 0; i < gl_source_count; ++i)
+			{
+				dlight_t *dl = gl_source_lights[i];
+				GLBE_SelectDLight(dl, gl_source_colours[i], dl->axis, LSHADER_STANDARD);
+				GLBE_BaseEntTextures(vis, NULL); // r_ignoreentpvs makes BEM_LIGHT independent of PVS.
+			}
+			return;
+		}
+	}
+	if (receivers > gl_source_receivers_cap)
+	{
+		gl_source_receivers = BZ_Realloc(gl_source_receivers, receivers * sizeof(*gl_source_receivers));
+		gl_source_receivers_cap = receivers;
+	}
+	for (i = 0; i < gl_source_count; ++i)
+	{
+		const dlight_t *dl = gl_source_lights[i];
+		VectorCopy(dl->origin, gl_source_prepared_pos[i]);
+		gl_source_prepared_pos[i][3] = dl->radius * dl->radius;
+#ifdef GL_SOURCE_GROUP_SIMD
+		if (simdcull)
+		{
+			gl_source_cull[0][i] = dl->origin[0];
+			gl_source_cull[1][i] = dl->origin[1];
+			gl_source_cull[2][i] = dl->origin[2];
+			gl_source_cull[3][i] = gl_source_prepared_pos[i][3];
+		}
+#endif
+		VectorCopy(gl_source_colours[i], gl_source_prepared_rgb[i]);
+		gl_source_prepared_rgb[i][3] = dl->lightcolourscales[1] ?
+			(1 + dl->lightcolourscales[2] * gl_specular.value) : -dl->lightcolourscales[2] * gl_specular.value;
+	}
+	for (s = SHADER_SORT_PORTAL; s <= SHADER_SORT_SEETHROUGH; ++s)
+	for (b = batches[s]; b; b = b->next)
+	{
+		vec3_t org;
+		float r2;
+		unsigned short hits[GL_SOURCE_MAX_LIGHTS];
+		unsigned int n = 0;
+		if (b->meshes == b->firstmesh || !GLBE_SourceGroupReceiver(b))
+			continue;
+		VectorCopy(b->ent->origin, org);
+		r2 = b->ent->model->radius * b->ent->model->radius;
+		i = 0;
+#ifdef GL_SOURCE_GROUP_SIMD
+		if (simdcull)
+		{
+			__m128 x = _mm_set1_ps(org[0]), y = _mm_set1_ps(org[1]), z = _mm_set1_ps(org[2]);
+			__m128 r = _mm_set1_ps(r2);
+			for (; i + 4 <= gl_source_count; i += 4)
+			{
+				__m128 dx = _mm_sub_ps(x, _mm_loadu_ps(&gl_source_cull[0][i]));
+				__m128 dy = _mm_sub_ps(y, _mm_loadu_ps(&gl_source_cull[1][i]));
+				__m128 dz = _mm_sub_ps(z, _mm_loadu_ps(&gl_source_cull[2][i]));
+				__m128 d2 = _mm_add_ps(_mm_add_ps(_mm_mul_ps(dx, dx), _mm_mul_ps(dy, dy)), _mm_mul_ps(dz, dz));
+				// Keep the scalar !(dist > bound) test, even for unordered operands.
+				unsigned mask = 0xf ^ _mm_movemask_ps(_mm_cmpgt_ps(d2, _mm_add_ps(r, _mm_loadu_ps(&gl_source_cull[3][i]))));
+				while (mask) // consume in light order, like the scalar loop
+				{
+					hits[n++] = i + __builtin_ctz(mask);
+					mask &= mask - 1;
+				}
+			}
+		}
+#endif
+		for (; i < gl_source_count; ++i)
+		{
+			const float *pos = gl_source_prepared_pos[i];
+			vec3_t delta;
+			// The ordinary point-light alias cull, without touching backend state.
+			VectorSubtract(org, pos, delta);
+			if (!(DotProduct(delta, delta) > r2 + pos[3]))
+				hits[n++] = i;
+		}
+		if (!n)
+			continue;
+		if (fixedwidth == -1)
+		{
+			struct gl_source_receiver_s *r = &gl_source_receivers[used++];
+			unsigned int narrow = (n + 7) / 8;
+			r->batch = b;
+			r->count = n;
+			memcpy(r->hits, hits, n * sizeof(*hits));
+			fixed_draws += narrow;
+			saved_draws += narrow - (n + GL_SOURCE_GROUP_SIZE - 1) / GL_SOURCE_GROUP_SIZE;
+		}
+		else
+			GLBE_DrawSourceGroups(b, hits, n, fixedwidth ? fixedwidth : (n > 24 ? GL_SOURCE_GROUP_SIZE : 8));
+	}
+	if (used)
+	{
+		size_t j;
+		// A few outlying props aren't worth changing the sparse view's work.
+		// Decide on this frame's exact receiver lists, not a prior frame or a map position.
+		unsigned int width = saved_draws >= 128 && saved_draws >= (fixed_draws + 7) / 8 ? GL_SOURCE_GROUP_SIZE : 8;
+		for (j = 0; j < used; ++j)
+		{
+			const struct gl_source_receiver_s *r = &gl_source_receivers[j];
+			GLBE_DrawSourceGroups(r->batch, r->hits, r->count, width);
+		}
+	}
+	shaderstate.wbatch = start;
+}
+
 void GLBE_BaseEntTextures(const qbyte *worldpvs, const int *worldareas)
 {
 	batch_t *batches[SHADER_SORT_COUNT];
@@ -12637,7 +12922,13 @@ void GLBE_DrawWorld (batch_t **worldbatches)
 				TRACE(("GLBE_DrawWorld: drawing lights\n"));
 				GLBE_SelectEntity(&r_worldentity);
 				budgetprev = GLBudget_Push(GPUB_LIGHTS);
+				gl_source_count = 0;
+				gl_source_groupcap = bound(1, r_gl_rt_groupcap.ival, GL_SOURCE_MAX_LIGHTS);
+				gl_source_group_view = r_gl_rt_lightgroups.ival > 0 && gl_config.glversion >= 3.3 && !gl_config.gles &&
+					!r_secondaryview && !r_refdef.recurse && cl.worldmodel && (cl.worldmodel->engineflags & MDLF_SOURCEBSP);
 				Sh_DrawLights(r_refdef.scenevis);
+				gl_source_count = 0;
+				gl_source_group_view = false;
 				GLBudget_Pop(budgetprev);
 				RSpeedEnd(RSPEED_RTLIGHTS);
 				TRACE(("GLBE_DrawWorld: lights drawn\n"));

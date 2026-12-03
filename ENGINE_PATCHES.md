@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2103 - NaissanceE authored lighting and grouped OpenGL prop passes
+
+**Problem.** NaissanceE uses hundreds of Source light entities and per-axis Strata prop scales. Importing all lights with individual additive prop passes makes some views expensive, and a single render scale does not preserve the authored shape.
+
+**Change.** Opt in to Source realtime light import and OpenGL grouping through the NaissanceE render CFG. Group eligible opaque prop passes without removing lights; unmatched materials, shadowed lights and forced PBR use the ordinary path. The renderer reads the allowlisted integer `// render_set` declarations from trusted loose `cfg/maps/render_*.cfg` headers before loading the client world, independently of script `exec`. Other maps retain the default light importer. Strata props retain their authored render axes, without changing their collision transform. No movement, protocol or qcbuild change.
+
+**Verified.** Linux OpenGL at stock specular settings: 909 lights imported and grouped/ungrouped/grouped snapshots across three stationary views averaged about 10.2/15.9/10.1 ms, 3.3/8.0/3.3 ms and 2.6/7.9/2.6 ms. The ungrouped images were comparable to repeat capture variation. Map transition restored the defaults; a trusted loose declaration applied while a symlink targeting outside the mount did not. Vulkan X11 loaded and presented the map without using OpenGL grouping. Win64 client and HL2 plugin cross-build and TLS object audit passed; no native Windows playthrough or hosted deployment.
+
 ## Patch 2102 - Lobby portal Practice and automatic Portal weapon mounts
 
 **Problem.** Public main lacked the portal Practice implementation from the 0.1.80 release branch. Retail models and materials also required manual setup, and everyone saw the same portal colours.
