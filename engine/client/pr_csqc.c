@@ -10669,6 +10669,19 @@ qboolean CSQC_Gyroscope(float x, float y, float z)
 	return G_FLOAT(OFS_RETURN);
 }
 
+qboolean CSQC_WeaponMouse(void)
+{
+	void *pr_globals;
+	if (!csqcprogs || !csqcg.CSQC_WeaponMouse || csqc_nogameaccess || cls.state != ca_active ||
+	    cls.demoplayback || cl.splitclients != 1)
+		return false;
+
+	CSQC_ChangeLocalPlayer(0);
+	pr_globals = PR_globals(csqcprogs, PR_CURRENT);
+	PR_ExecuteProgram(csqcprogs, csqcg.CSQC_WeaponMouse);
+	return G_FLOAT(OFS_RETURN) == 1;
+}
+
 qboolean CSQC_ConsoleLink(char *text, char *info)
 {
 	void *pr_globals;

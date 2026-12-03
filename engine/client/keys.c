@@ -57,6 +57,10 @@ unsigned int	keydown[K_MAX];	//	bitmask, for each device (to block autorepeat bi
 
 char *releasecommand[K_MAX][MAX_INDEVS];	//this is the console command to be invoked when the key is released. should free it.
 qbyte releasecommandlevel[K_MAX][MAX_INDEVS];	//and this is the cbuf level it is to be run at.
+#ifdef CSQC_DAT
+static qboolean weaponmouseheld[2][MAX_INDEVS];
+qboolean CSQC_WeaponMouse(void);
+#endif
 
 extern cvar_t con_displaypossibilities;
 cvar_t con_echochat = CVAR("con_echochat", "0");
@@ -4807,8 +4811,12 @@ void Key_Event (unsigned int devid, int key, unsigned int unicode, qboolean down
 		!Key_Dest_Has(~kdm_game))
 	{
 #ifdef CSQC_DAT
-		if (CSQC_KeyPress(key, unicode, down, devid))	//give csqc a chance to handle it.
-			return;
+		if (CSQC_KeyPress(key, unicode, down, devid))
+		{
+			// A panel may take the event, but a gameplay press still needs its release.
+			if (down || (key != K_MOUSE1 && key != K_MOUSE2) || !weaponmouseheld[key == K_MOUSE2][devid%MAX_INDEVS])
+				return;
+		}
 #endif
 #ifdef VM_CG
 		if (q3 && q3->cg.KeyPressed(key, unicode, down))
@@ -4918,6 +4926,10 @@ void Key_Event (unsigned int devid, int key, unsigned int unicode, qboolean down
 		if (Key_Dest_Has(kdm_menu|kdm_prompt))
 			Menu_KeyEvent (false, devid, key, unicode);
 
+#ifdef CSQC_DAT
+		if (key == K_MOUSE1 || key == K_MOUSE2)
+			weaponmouseheld[key == K_MOUSE2][devid%MAX_INDEVS] = false;
+#endif
 		uc = releasecommand[key][devid%MAX_INDEVS];
 		if (uc)	//this wasn't down, so don't crash on bad commands.
 		{
@@ -5036,9 +5048,18 @@ void Key_Event (unsigned int devid, int key, unsigned int unicode, qboolean down
 	else
 		*p = 0;
 
-	//assume the worst
+	// A gameplay override, never a write to the user's bind table.
 	dc = NULL;
 	bl = 0;
+#ifdef CSQC_DAT
+	if ((key == K_MOUSE1 || key == K_MOUSE2) && Key_Dest_Has(kdm_game) && !Key_Dest_Has_Higher(kdm_game) &&
+	    !IN_Touch_MouseIsAbs(devid) && CSQC_WeaponMouse())
+	{
+		dc = key == K_MOUSE1 ? "+attack" : "+attack2";
+		bl = RESTRICT_LOCAL;
+		weaponmouseheld[key == K_MOUSE2][devid%MAX_INDEVS] = true;
+	}
+#endif
 	//try bindmaps if they're set
 	if (key_bindmaps[0] && (!dc || !*dc))
 	{
@@ -5200,6 +5221,25 @@ void Key_ClearStates (void)
 	int		i;
 	void IN_RealKeysLost(void);	/*FTESurf Patch 625 (in_generic.c)*/
 
+#ifdef CSQC_DAT
+	int m, key;
+	for (m = 0; m < 2; ++m)
+	{
+		key = m ? K_MOUSE2 : K_MOUSE1;
+		for (i = 0; i < MAX_INDEVS; ++i)
+		{
+			if (!weaponmouseheld[m][i])
+				continue;
+			weaponmouseheld[m][i] = false;
+			if (releasecommand[key][i])
+			{
+				Cbuf_AddText(releasecommand[key][i], releasecommandlevel[key][i]);
+				Z_Free(releasecommand[key][i]);
+				releasecommand[key][i] = NULL;
+			}
+		}
+	}
+#endif
 	for (i=0 ; i<K_MAX ; i++)
 		keydown[i] = 0;
 	IN_RealKeysLost();

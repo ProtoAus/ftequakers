@@ -8089,11 +8089,11 @@ qboolean SV_ContactPortalsAllowed(wedict_t *player)
 #ifndef USEAREAGRID
 	return false;
 #else
-	extern cvar_t sv_cheats, net_enabled, sv_public;
+	extern cvar_t sv_public;
 	unsigned int owner;
 	int i, players = 0;
 	client_t *cl;
-	cvar_t *master, *key;
+	cvar_t *master, *key, *lobby;
 	if (!player || sv.state != ss_active || sv_nqplayerphysics.ival)
 		return false;
 	owner = NUM_FOR_EDICT(svprogfuncs, (edict_t*)player);
@@ -8102,23 +8102,24 @@ qboolean SV_ContactPortalsAllowed(wedict_t *player)
 	cl = &svs.clients[owner-1];
 	if (cl->state != cs_spawned || cl->spectator || cl->protocol == SCP_BAD || cl->controller || cl->controlled)
 		return false;
+	master = Cvar_FindVar("lobby_master");
+	key = Cvar_FindVar("lobby_master_key");
 	if (sv_portalgun_stage.ival == 1)
-	{
-		master = Cvar_FindVar("lobby_master");
-		key = Cvar_FindVar("lobby_master_key");
 		return sv_public.ival == 0 && (!master || !*master->string) && (!key || !*key->string);
-	}
+	lobby = Cvar_FindVar("lobby_enable");
 	if (sv_portalgun_lobbies.ival == 1)
 	{
 #ifdef PEXT_CSQC
-		cvar_t *lobby = Cvar_FindVar("lobby_enable"), *nocollide = Cvar_FindVar("lobby_nocollide");
+		cvar_t *nocollide = Cvar_FindVar("lobby_nocollide");
 		return lobby && lobby->ival && nocollide && nocollide->ival && cl->protocol == SCP_QUAKEWORLD &&
 			(cl->fteprotocolextensions & PEXT_CSQC);
 #else
 		return false;
 #endif
 	}
-	if (isDedicated || net_enabled.ival || !sv_cheats.ival || !SV_MayCheat() || cl->netchan.remote_address.type != NA_LOOPBACK)
+	// Solo listen-server Practice is independent of the network and cheats switches.
+	if (isDedicated || sv_public.ival > 0 || (lobby && lobby->ival) || (master && *master->string) ||
+		(key && *key->string) || cl->netchan.remote_address.type != NA_LOOPBACK)
 		return false;
 	for (i = 0; i < svs.allocated_client_slots; i++)
 	{

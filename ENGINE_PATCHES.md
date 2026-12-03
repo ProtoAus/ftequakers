@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2113 - Chat portal Practice, share feedback, and weapon mouse controls
+
+**Problem.** Solo portal equip required both `net_enabled 0` and cheats. Share could close before sending a portal request, and several rejection or cancellation paths had no feedback. Weapon attacks depended on the user's current mouse binds.
+
+**Change.** Let a solo loopback player use portal Practice without global cheats or a network restart. Keep the existing lobby opt-in and per-attempt Practice rules. Both chat aliases and console commands use the same server equip path. A Share portal request gives the server the final decision, with a reason when refused; share outcomes reach both players. A CSQC opt-in at native gameplay dispatch routes mouse presses through the normal attack and release commands without writing to the binding table. UI mouse handling and old gamecode keep their ordinary path. No protocol or QC build number change.
+
+**Verified.** Linux isolated client/server runs exercised both chat aliases, the linked pair fired by real mouse events with custom binds, switching to USP, disabling the override/viewmodel and dropping. The dedicated two-client run showed the portal offer card and verified F3 accept, Practice for the guest, stop, and offers-off feedback. Separate offers verified a one-mark layout delivered, a position-only save accepted, and F4 declining live paint. Linux client/server and all QC compiled; Win64 client/server cross-build and TLS audit passed. No Windows runtime or hosted deployment.
+
 ## Patch 2112 - Live speed cap and server console readback
 
 **Problem.** The GoldSrc and stock HL2 profiles set `pm_maxvelocity` to a fixed value, so the player and prediction ignored changes to `sv_maxvelocity` even with cheats on.

@@ -1214,6 +1214,7 @@ enum
 	globalfunction(CSQC_RendererRestarted,	"void(string rendererdescription)")	\
 	globalfunction(CSQC_GenerateMaterial,	"string(string shadername)")	\
 	globalfunction(CSQC_ConsoleCommand,		"float(string cmd)")	\
+	globalfunction(CSQC_WeaponMouse,		"float()")						/*opt into gameplay-only mouse attacks*/	\
 	globalfunction(CSQC_ChatSay,			"float(string args, float team)")	/*FTESurf Patch 341: csprogs' own chat draft takes `say`*/	\
 	globalfunction(CSQC_ConsoleLink,		"float(string text, string info)")	\
 	globalfunction(GameCommand,				"void(string cmdtext)")	/*DP extension*/\
