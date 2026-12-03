@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2114 - Reserve space for player updates in QuakeWorld snapshots
+
+**Problem.** The replacement-delta budget left room for the entity admission margin but omitted the snapshot framing. When optional stats filled the rest of a datagram, the entity loop could admit no updates after writing the header.
+
+**Change.** Reserve nine more bytes for the opcode, server time, optional reset index and terminator, ahead of optional stats. This affects QuakeWorld servers using replacement deltas. No wire-format, client, or movement changes.
+
+**Verified.** The delivery fixture uses production framing and admission checks with a representative local-player delta. Both exact-boundary cases (plain and VR with reset) fail without the reserve and pass with it; with spare room, a numeric stat and the entity update both fit. 54 scheduling and 16 delivery checks passed. On `surf_tensor2`, the released 0.1.81 client loaded, held and released a save with both dedicated servers on clean and impaired loopback. That real-client test did not reproduce the reported snap-back or exercise the tight budget. This fix is not a diagnosis of that incident.
+
 ## Patch 2113 - Chat portal Practice, share feedback, and weapon mouse controls
 
 **Problem.** Solo portal equip required both `net_enabled 0` and cheats. Share could close before sending a portal request, and several rejection or cancellation paths had no feedback. Weapon attacks depended on the user's current mouse binds.

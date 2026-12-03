@@ -565,7 +565,9 @@ void SV_EmitCSQCUpdate(client_t *client, sizebuf_t *msg, qbyte svcnumber)
 
 int SV_ReplacementEntityReserve(client_t *client)
 {
-	int bytes = SV_REPLACEMENT_ENTITY_ADMISSION;
+	// The entity loop checks admission after the snapshot header. Leave room
+	// for the opcode, QW time, optional reset index and entity terminator.
+	int bytes = SV_REPLACEMENT_ENTITY_ADMISSION + 1 + 4 + 2 + 2;
 	if (client->fteprotocolextensions2 & PEXT2_VRINPUTS)
 	{
 		client_frame_t *acked = &client->frameunion.frames[client->delta_sequence & UPDATE_MASK];
