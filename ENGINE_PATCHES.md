@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2116 — Time Add paint camera moves and cuts to the brush
+
+**Problem.** The first camera followed the contact it had already painted. It could lag around a bend or swing toward a distant ramp after the brush arrived.
+
+**Change.** The client frames a short lookahead along the current ramp and eases its aim and eye as the brush leaves that framing. The lookahead stops at discontinuities. A large travel gap, opposite face or hidden ramp resets the overview before its first dot is revealed, not during a batch from the old shot. Dolly steps check both the path and the view of the brush, cutting if solid geometry blocks the old view. The paint stream and engine/plugin pin are unchanged.
+
+**Verified.** Zero-warning Linux NoDeploy build, including qcframes. Dedicated QW plus EGL on Classics stage 13: continuous moves on the opening stretch, gap cuts before dots 282, 386, 425, 460, 483 and 518, and an obstruction cut at dot 422. The 528 saved dots (35 inverted) were byte-identical to P2115; normal HUD and view returned after the hold. Captured all 208 frames at 24 fps. Kitsune still painted 51 dots on a demo row and zero on the row without a demo. Gameplay feel and manual input acceptance remain pending.
+
 ## Patch 2115 — Paint recorded ramp contacts from the scoreboard
 
 **Problem.** Lines shows a run's trajectory, not where the rider actually touched the map. There was no HUD-free way to reveal a run as paint on its ramps.
