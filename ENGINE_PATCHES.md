@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2101 - Align the net_graph In and Out columns
+
+**Problem.** The bandwidth row used two units and its labels did not line up with the packet-rate row.
+
+**Change.** Both rows put In before Out and use a shared font-measured column offset. Bandwidth uses decimal kB/s only. Rate sampling, loss, choke, and demo placeholders are unchanged.
+
+**Verified.** Linux OpenGL over real loopback UDP: both columns aligned in modes 1–3, with unequal live rates in kB/s matching `cl_status` after conversion. The off control hid the graph. Bandwidth and choke fixtures passed; the edited source compiled for Win64 with MinGW. No Windows runtime check.
+
 ## Patch 2100 - Remove the false [menu] label from global chat (client QC only)
 
 **Problem.** The lobby client treated any room message without a recognized legacy lobby tag as a menu post. Current lobby messages carry a map/course prefix and got mislabeled too.
