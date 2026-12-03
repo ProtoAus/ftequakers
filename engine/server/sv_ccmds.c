@@ -1304,7 +1304,8 @@ void SV_Map_f (void)
 	stripped above) and immediately BEFORE the cache flush, which is what makes
 	the newly-added searchpath visible to the existence check below it.
 	*/
-	FS_AutoMountForMap(level);
+	// Local test imports never satisfy a dedicated server or a network-sourced command.
+	FS_AutoMountForMapEx(level, !isDedicated && Cmd_ExecLevel == RESTRICT_LOCAL);
 
 	COM_FlushFSCache(false, true);
 

@@ -634,6 +634,10 @@ qboolean FS_GoldSrc_Package(const char *name, char *syspath, size_t syssize, qbo
 qboolean FS_GoldSrc_Involved(const char *map);
 qboolean FS_GoldSrc_Ready(const char *name);	//P1656: the package is here and is the catalogue's bytes
 void FS_GoldSrc_Reverify(void);	//P1656: a package was just written; forget cached verdicts	//P1656: a GoldSrc package is mounted now, or this map has one installed	//P1656: its file, downloads/goldsrc/<map>.pk3
+#define FS_GOLDSRC_LOCAL_INDEX "goldsrc/imported/catalog.txt"
+int FS_GoldSrc_Import(qboolean start);
+qboolean FS_GoldSrc_LocalReady(const char *name);
+void FS_AutoMountForMapEx(const char *mapname, qboolean localimports);
 void FS_AutoMountForMap(const char *mapname);	//ftesurf (P175): mount this map's extra asset pack, per data/mapdeps.txt
 void FS_AutoUnmountStale(void);					//ftesurf (P184): give back packs the map now loading does not want. MUST be called only once the load is committed -- see the essay above FS_AutoUnmountStale
 void FS_LoadStats_Begin(void);					//ftesurf (P180): bracket a map load and report what it cost the filesystem

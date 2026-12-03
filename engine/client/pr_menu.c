@@ -2683,6 +2683,21 @@ static void QCBUILTIN PF_m_downloadmap(pubprogfuncs_t *prinst, struct globalvars
 //matches data/mapdl.txt's own column, so the two are compared as authored.
 //Rounded up the same way tools/mapscan.py rounds: (n + 1023) / 1024.
 //Returns 0 when the map is not present at all.
+static void QCBUILTIN PF_m_goldsrcimport(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	float action = G_FLOAT(OFS_PARM0);
+	if (action == 2 || action == 3)
+	{
+		const char *id = PR_GetStringOfs(prinst, OFS_PARM1);
+		qboolean ready = FS_GoldSrc_LocalReady(id); // also validates the bare map id
+		if (ready && action == 3)
+			Cbuf_AddText(va("sv_public 0\ndeathmatch 1\nmaxclients 2\ncoop 0\nset sv_zones_curated 1\nmap \"%s\"\n", id), RESTRICT_LOCAL);
+		G_FLOAT(OFS_RETURN) = ready;
+	}
+	else
+		G_FLOAT(OFS_RETURN) = FS_GoldSrc_Import(action == 1);
+}
+
 static void QCBUILTIN PF_m_mapfilekb(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
 {
 	const char *name = PR_GetStringOfs(prinst, OFS_PARM0);
@@ -3227,6 +3242,7 @@ static struct {
 	{"gameupdate", PF_m_gameupdate, 0},
 	{"downloadmap",				PF_m_downloadmap,			0},	//FTESurf Patch 465
 	{"mapfilekb",				PF_m_mapfilekb,				0},	//FTESurf Patch 466
+	{"goldsrcimport",			PF_m_goldsrcimport,			0},
 	{"fs_addonstate",			PF_m_fs_addonstate,			0},	//FTESurf Patch 480
 	{"steam_libraryimage",		PF_m_steam_libraryimage,	0},	//FTESurf Patch 1739
 															//gap

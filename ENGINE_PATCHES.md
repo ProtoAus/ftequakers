@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2111 - Import local GoldSrc maps on Linux
+
+**Problem.** Ad-hoc GoldSrc BSPs can collide with Source map names; the official GoldSrc downloader must not accept local packages as catalogue entries.
+
+**Change.** Add an offline Import action in the GoldSrc finder. It scans a local folder and ZIP/RAR inbox with a bounded Python helper shipped under the existing signed asset namespace. The Linux client checks both helper files against its byte pins before execution, passes data paths as arguments, and polls completion without blocking the menu. The importer puts unique per-map PK3s in a separate local index. Local Play checks the PK3, mounts it and its installed GoldSrc dependencies, and retires the mounts at map change. Server-sourced commands and dedicated map loads keep the official catalogue path. Windows keeps the official GoldSrc library without the Linux import action.
+
+**Verified.** Linux and Windows engine builds, QC builds, synthetic archive/folder cases, and a Linux offline finder click/search/play followed by a same-named Source map (GoldSrc mounts retired). Validated the carried helper files and refusal of a mismatched helper. No public deployment in this patch.
+
 ## Patch 2110 - Story/Event search and catalogue editing
 
 **Problem.** Players had to scroll entire ladders, and adding or changing a Story/Event course required editing and publishing a file outside the game.

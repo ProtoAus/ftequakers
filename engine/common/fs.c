@@ -9,6 +9,11 @@
 #ifdef __linux__
 #include <sys/stat.h>
 #include <errno.h>
+#if defined(HAVE_CLIENT) && defined(__linux__) && !defined(ANDROID) && !defined(FTE_TARGET_WEB)
+#include <fcntl.h>
+#include <spawn.h>
+#define FS_LOCAL_GOLDSRC_IMPORT
+#endif
 #elif (defined(__unix__) || defined(__apple__)) && !defined(ANDROID)
 #include <sys/stat.h>	//FTESurf Patch 1739: FS_SteamClientRoot
 #endif
@@ -13189,42 +13194,218 @@ qboolean FS_GoldSrc_Ready(const char *name)
 	return FS_GoldSrc_Package(name, path, sizeof(path), &have) && have && FS_GoldSrc_Row(name, &row) &&
 		   FS_GoldSrc_Verified(path, &row);
 }
-//The mounts a GoldSrc map wants, most specific first; 0 when the map has no package here.
-static int FS_GoldSrc_Wants(const char *map, char specs[][MAX_OSPATH])
+// Local imports have their own on-disk index and never satisfy the network catalogue.
+static const char *const fs_gsgames[] = {"steam:Half-Life/cstrike", "steam:Half-Life/czero", "steam:Half-Life/valve"};
+static qboolean FS_GoldSrc_LocalPackage(const char *name, char *path, size_t pathsize, goldsrcrow_t *row)
 {
-	static const char *const games[] = {"steam:Half-Life/cstrike", "steam:Half-Life/czero", "steam:Half-Life/valve"};
+	char id[64], rid[64], display[64], kind[16], sha[65], extra, line[256];
+	unsigned long bytes;
+	int needs, flags, lines;
+	qboolean found = false;
+	vfsfile_t *f;
+
+	if (!FS_GoldSrc_Id(name, id, sizeof(id)) || strncmp(id, "localgs_", 8))
+		return false;
+	f = FS_OpenVFS(FS_GOLDSRC_LOCAL_INDEX, "rb", FS_GAMEDOWNLOADS);
+	if (!f)
+		return false;
+	if (VFS_GETLEN(f) <= 1024*1024 && VFS_GETS(f, line, sizeof(line)) &&
+		!strcmp(line, "FTESURF-GOLDSRC-LOCAL 1"))
+	{
+		for (lines = 0; lines < 4096 && VFS_GETS(f, line, sizeof(line)); lines++)
+		{
+			if (sscanf(line, "local %63s %63s %15s %lu %64s %d %d %c",
+				rid, display, kind, &bytes, sha, &needs, &flags, &extra) != 7 ||
+				strcmp(rid, id) || strlen(sha) != 64 || !FS_GoldSrc_Hex64(sha) ||
+				!bytes || bytes > 1024ul*1024*1024 || needs < 0 || needs > 7)
+				continue;
+			memset(row, 0, sizeof(*row));
+			Q_strncpyz(row->sha, sha, sizeof(row->sha));
+			row->pk3bytes = bytes;
+			row->needs = needs;
+			found = FS_SystemPath(va("goldsrc/imported/%s.pk3", id), FS_GAMEDOWNLOADS, path, pathsize);
+			break;
+		}
+	}
+	VFS_CLOSE(f);
+	return found;
+}
+qboolean FS_GoldSrc_LocalReady(const char *name)
+{
+	char path[MAX_OSPATH];
+	goldsrcrow_t row;
+	return FS_GoldSrc_LocalPackage(name, path, sizeof(path), &row) && FS_GoldSrc_Verified(path, &row);
+}
+
+#ifdef FS_LOCAL_GOLDSRC_IMPORT
+// Both helpers travel in the existing signed scripts/ namespace. Verify the actual
+// bytes before compiling either file, never import a helper via the game's search path.
+static char fs_gsimport_mainpin[] = "GSIMPORT_MAIN:8eb04829c928867a2d00bec7ff940e688169d7f994783a507b307a3a80c8a696";
+static char fs_gsimport_packpin[] = "GSIMPORT_PACK:9cc9477ecfa404595d0cd1661291a9cb9bec23c96eb515c3c54781bdeccc2919";
+static char fs_gsimport_boot[] =
+	"import hashlib, os, pathlib, stat, sys, types\n"
+	"def verified(path, pin):\n"
+	"    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)\n"
+	"    with os.fdopen(fd, 'rb') as src:\n"
+	"        if not stat.S_ISREG(os.fstat(fd).st_mode):\n"
+	"            sys.exit('GoldSrc: importer files must be regular files')\n"
+	"        code = src.read(131073)\n"
+	"    if len(code) > 131072 or hashlib.sha256(code).hexdigest() != pin.split(':', 1)[1]:\n"
+	"        sys.exit('GoldSrc: importer does not match this engine; update or repair the install')\n"
+	"    return compile(code, str(path), 'exec')\n"
+	"root = pathlib.Path(sys.argv[1])\n"
+	"path = root / 'gsrcimport.py'\n"
+	"main = verified(path, sys.argv[2])\n"
+	"pack = types.ModuleType('gsrcpack')\n"
+	"pack.__file__ = str(root / 'gsrcpack.py')\n"
+	"sys.modules[pack.__name__] = pack\n"
+	"exec(verified(pack.__file__, sys.argv[3]), pack.__dict__)\n"
+	"sys.argv = [str(path), *sys.argv[4:]]\n"
+	"exec(main, {'__name__': '__main__', '__file__': str(path)})\n";
+#endif
+
+// Menu-only launcher. No archive name or console text becomes a command or a script path.
+int FS_GoldSrc_Import(qboolean start)
+{
+#ifdef FS_LOCAL_GOLDSRC_IMPORT
+	// sys_linux's SIGCHLD handler reaps children; receive the result over a pipe.
+	static int job = -1, result;
+	static const char *const options[] = {"--stock-cstrike", "--stock-czero", "--stock-valve"};
+	static char python[] = "/usr/bin/python3", isolated[] = "-I", command[] = "-c";
+	char scripts[MAX_OSPATH], root[MAX_OSPATH], stock[countof(options)][MAX_OSPATH], fdarg[24], status;
+	char *argv[13 + 2*countof(options)];
+	int i, argc, inputparam, fds[2], error;
+	ssize_t got;
+	pid_t pid;
+	posix_spawn_file_actions_t actions;
+	extern char **environ;
+
+	if (job >= 0)
+	{
+		got = read(job, &status, 1);
+		if (got < 0 && (errno == EAGAIN || errno == EINTR))
+			return 1;
+		close(job);
+		job = -1;
+		result = got == 1 && status == '1' ? 2 : -2;
+		FS_GoldSrc_Reverify();
+		Con_Printf("GoldSrc import: %s\n", result == 2 ? "scan finished" : "scan failed (see importer output)");
+	}
+	if (!start)
+		return result;
+	if ((strcmp(gamedirfile, "ftesurf") && strcmp(gamedirfile, "worldofsurf")) ||
+		!FS_SystemPath(va("%s/scripts/goldsrc", gamedirfile), FS_ROOT, scripts, sizeof(scripts)) ||
+		!FS_SystemPath("goldsrc", FS_GAMEDOWNLOADS, root, sizeof(root)))
+	{
+		Con_Printf("GoldSrc import is only available in the World of Surf gamedir.\n");
+		return result = -3;
+	}
+	argc = 0;
+	argv[argc++] = python;
+	argv[argc++] = isolated;
+	argv[argc++] = command;
+	argv[argc++] = fs_gsimport_boot;
+	argv[argc++] = scripts;
+	argv[argc++] = fs_gsimport_mainpin;
+	argv[argc++] = fs_gsimport_packpin;
+	argv[argc++] = root;
+	// An isolated preview may read the user's inputs without writing into that install.
+	inputparam = COM_CheckParm("-goldsrcimportinput");
+	if (inputparam && inputparam + 1 < com_argc && com_argv[inputparam + 1][0] == '/')
+	{
+		argv[argc++] = "--inputs";
+		argv[argc++] = (char *)com_argv[inputparam + 1];
+	}
+	for (i = 0; i < countof(options); i++)
+		if (FS_Addon_ResolveEx(fs_gsgames[i], stock[i], sizeof(stock[i]), true))
+		{
+			argv[argc++] = (char *)options[i];
+			argv[argc++] = stock[i];
+		}
+	if (pipe(fds) != 0)
+		return result = -2;
+	if (fcntl(fds[0], F_SETFL, O_NONBLOCK) < 0 || fcntl(fds[0], F_SETFD, FD_CLOEXEC) < 0 ||
+		fcntl(fds[1], F_SETFD, FD_CLOEXEC) < 0)
+	{
+		close(fds[0]); close(fds[1]);
+		return result = -2;
+	}
+	Q_snprintfz(fdarg, sizeof(fdarg), "%d", fds[1]);
+	argv[argc++] = "--status-fd";
+	argv[argc++] = fdarg;
+	argv[argc] = NULL;
+	error = posix_spawn_file_actions_init(&actions);
+	if (!error)
+	{
+		// dup2(fd, fd) as a spawn action keeps this descriptor open across exec.
+		error = posix_spawn_file_actions_adddup2(&actions, fds[1], fds[1]);
+		if (!error)
+			error = posix_spawn(&pid, python, &actions, NULL, argv, environ);
+		posix_spawn_file_actions_destroy(&actions);
+	}
+	close(fds[1]);
+	if (error)
+	{
+		close(fds[0]);
+		Con_Printf("GoldSrc import could not start %s: %s\n", python, strerror(error));
+		return result = -2;
+	}
+	job = fds[0];
+	Con_Printf("GoldSrc import: scanning %s\n", root);
+	return result = 1;
+#else
+	(void)start;
+	return -1;
+#endif
+}
+
+//The mounts a GoldSrc map wants, most specific first; 0 when the map has no package here.
+static int FS_GoldSrc_Wants(const char *map, char specs[][MAX_OSPATH], qboolean local)
+{
 	static const int bits[] = {2, 4, 1};
 	char path[MAX_OSPATH];
 	goldsrcrow_t row;
 	qboolean have, listed;
 	int needs = 0, n = 0, i;
 
-	if (!FS_GoldSrc_Package(map, specs[0], sizeof(specs[0]), &have) || !have)
-		return 0;
-	listed = FS_GoldSrc_Row(map, &row);
-	if (!listed || !FS_GoldSrc_Verified(specs[0], &row))
-	{	//only the catalogue's bytes mount; a stale or foreign file is left alone (the menu offers the download again)
-		Con_Printf(CON_WARNING"goldsrc/%s: %s, not mounted\n", COM_SkipPath(specs[0]),
-				   listed ? "not the catalogue's package" : "not in the GoldSrc catalogue");
-		return 0;
+	if (local)
+	{
+		if (!FS_GoldSrc_LocalPackage(map, specs[0], sizeof(specs[0]), &row) || !FS_GoldSrc_Verified(specs[0], &row))
+			return 0;
+	}
+	else
+	{
+		if (!FS_GoldSrc_Package(map, specs[0], sizeof(specs[0]), &have) || !have)
+			return 0;
+		listed = FS_GoldSrc_Row(map, &row);
+		if (!listed || !FS_GoldSrc_Verified(specs[0], &row))
+		{	//only the catalogue's bytes mount; a stale or foreign file is left alone (the menu offers the download again)
+			Con_Printf(CON_WARNING"goldsrc/%s: %s, not mounted\n", COM_SkipPath(specs[0]),
+				       listed ? "not the catalogue's package" : "not in the GoldSrc catalogue");
+			return 0;
+		}
 	}
 	n = 1;
 	needs = row.needs;
-	for (i = 0; i < countof(games); i++)
+	for (i = 0; i < countof(fs_gsgames); i++)
 	{	//A game the row names is wanted even when absent, so the miss is reported. Half-Life itself is also
 		//taken whenever installed: door, button and breakable sounds are named by number, not in the catalogue.
 		if (!(needs & bits[i]))
 		{
 			if (bits[i] != 1)
 				continue;
-			if (!FS_Addon_ResolveEx(games[i], path, sizeof(path), true))
+			if (!FS_Addon_ResolveEx(fs_gsgames[i], path, sizeof(path), true))
 				continue;
 		}
-		Q_strncpyz(specs[n++], games[i], sizeof(specs[0]));
+		Q_strncpyz(specs[n++], fs_gsgames[i], sizeof(specs[0]));
 	}
 	return n;
 }
 void FS_AutoMountForMap(const char *mapname)
+{
+	FS_AutoMountForMapEx(mapname, false);
+}
+void FS_AutoMountForMapEx(const char *mapname, qboolean localimports)
 {
 	char gsspec[4][MAX_OSPATH];
 	int numgs, firstgs;
@@ -13256,8 +13437,11 @@ void FS_AutoMountForMap(const char *mapname)
 	Cvar_ForceSet(&fs_automount_state, "4");
 	Cvar_ForceSet(&fs_automount_spec, "");
 
-	if (!fs_automount.ival || !mapname || !*mapname)
+	if ((!fs_automount.ival && !localimports) || !mapname || !*mapname)
+	{
+		fs_numautomountwant = 0;
 		return;
+	}
 
 	//`level` reaches us as a bare name almost always, but `map maps/x.bsp` and
 	//the package-qualified `map x#pak` forms are both legal, so normalise
@@ -13270,11 +13454,19 @@ void FS_AutoMountForMap(const char *mapname)
 	if (!*want)
 		return;
 
-	file = FS_LoadTable(FS_MAPDEPS_FILE);
+	numgs = localimports && !strncmp(want, "localgs_", 8) ? FS_GoldSrc_Wants(want, gsspec, true) : 0;
+	localimports = numgs > 0;
+	// Playing a local package explicitly requests its mount, not general map automount.
+	if (!fs_automount.ival && !localimports)
+	{
+		fs_numautomountwant = 0;
+		return;
+	}
+	file = localimports ? NULL : FS_LoadTable(FS_MAPDEPS_FILE);
 	//ftesurf (P1099): the menu writes the Pi's table beside the shipped one, which the
 	//launcher would put back if edited.  The newer stamp wins.  The menu's copy must start
 	//with the table's header; either table may name only FS_MapDepsNetSpec's games.
-	net = FS_LoadTable(FS_MAPDEPS_NET);
+	net = localimports ? NULL : FS_LoadTable(FS_MAPDEPS_NET);
 	if (net && strncmp(net, "FTESURF-MAPDEPS 1", 17))
 	{
 		BZ_Free(net);
@@ -13293,7 +13485,8 @@ void FS_AutoMountForMap(const char *mapname)
 		else
 			BZ_Free(net);
 	}
-	numgs = FS_GoldSrc_Wants(want, gsspec);	//P1656
+	if (!localimports)
+		numgs = FS_GoldSrc_Wants(want, gsspec, false);
 	if (!file && !numgs)
 	{
 		fs_numautomountwant = 0;	//no table: this map wants nothing, so the last GoldSrc map's mounts go
