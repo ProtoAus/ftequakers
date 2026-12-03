@@ -6840,6 +6840,12 @@ Two things the caller has to get right, neither of them obvious:
     CL_ClearState zeroes the counters on every map change (cl_main.c) -- so
     resolve the index per map, not once at startup.
 */
+static void QCBUILTIN PF_cs_netcapture (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	float action = G_FLOAT(OFS_PARM0);
+	RETURN_TSTRING(CL_NetCapture_Query(action == 1 ? 1 : action == 2 ? 2 : 0));
+}
+
 static void QCBUILTIN PF_cs_getdeltacount (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
 {
 	float mi = G_FLOAT(OFS_PARM0);
@@ -8167,6 +8173,7 @@ static struct {
 //	{"readsingleentitystate",	PF_ReadSingleEntityState,		370},
 	{"deltalisten",				PF_DeltaListen,					371},		// #371 float(string modelname, float flags) deltalisten  (EXT_CSQC_1)
 	{"getdeltacount",			PF_cs_getdeltacount,			0},		//FTESurf Patch 270
+	{"netcapture",				PF_cs_netcapture,			0},		// P2108: string(float action)
 
 	{"dynamiclight_spawnstatic",PF_R_DynamicLight_AddStatic,0},
 	{"dynamiclight_get",		PF_R_DynamicLight_Get,		372},

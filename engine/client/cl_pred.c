@@ -3295,6 +3295,8 @@ void CL_PredictMovePNum (int seat)
 void CL_PredictMove (void)
 {
 	int i;
+	qboolean capture = CL_NetCapture_Active();
+	double start = capture ? Sys_DoubleTime() : 0;
 
 	// Set up prediction for other players
 	CL_SetUpPlayerPrediction(false);
@@ -3305,6 +3307,8 @@ void CL_PredictMove (void)
 
 	// Set up prediction for other players
 	CL_SetUpPlayerPrediction(true);
+	if (capture)
+		CL_NetCapture_Prediction(start, Sys_DoubleTime() - start);
 
 	VALGRIND_MAKE_MEM_UNDEFINED(&pmove.onground, sizeof(pmove.onground));
 }

@@ -2404,6 +2404,7 @@ void CL_ClearState (qboolean gamestart)
 #endif
 
 	CL_ReconfigureCommands(cls.protocol);
+	CL_NetCapture_Clear();
 
 	CL_UpdateWindowTitle();
 
@@ -5354,6 +5355,7 @@ void CL_ReadPacket(void)
 		MSG_ChangePrimitives(cls.netchan.netprim);
 		CLQW_ParseServerMessage ();
 		CL_NetGraph_Packet();	//FTESurf Patch 1901
+		CL_NetCapture_Packet();
 		break;
 	case CP_UNKNOWN:
 		break;

@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2108 - In-game network and FPS reports
+
+**Problem.** Players feeling repeatable stutter had to collect multiple console dumps. A packet sequence gap, late client read, and slow frame could look similar on the graph.
+
+**Change.** F3's report panel and `report net` start a passive, opt-in 30-second capture. Sample accepted QW packets, move-ACK RTT, read timing, unexplained sequence gaps, server-reported choke, bytes, client frames and prediction, in 2-second buckets. Auto-submit via the existing report inbox, show the report number on acknowledgement, retain a failed upload for manual retry, allow discard before send. No screenshot, account hash, address field, or packet contents. No rate, HUD, game protocol, movement, or backend schema change. This is client-read timing, not kernel arrival timing or a paired server trace.
+
+**Verified.** Linux OpenGL over real dedicated UDP with elevated RTT, injected gaps and a low FPS interval, graph/frame HUD disabled. Cancelled run produced no upload. Local unmodified reportd accepted the same diagnostic on retry after the fixture forced a 503, and the client printed its stored report number. Recorder, graph and reportd regression tests passed; Win64 cross-build only (no Windows runtime or hosted rollout).
+
 ## Patch 2107 - Zoner is the zone publishing grant (backend only)
 
 **Problem.** Operators could assign the Zoner badge in Accounts but the signed zone upload checked an unrelated service allowlist.

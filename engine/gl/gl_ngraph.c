@@ -933,3 +933,5 @@ void R_NetGraphOverlay(void)
 	}
 	R2D_ImageColours(1, 1, 1, 1);
 }
+
+#include "../client/cl_netcapture.inc"

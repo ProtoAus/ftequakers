@@ -1235,6 +1235,9 @@ static void R_FrameTime_Sample(void)
 	int b, i;
 	qboolean rebuild = false;
 
+	if (CL_NetCapture_Active())
+		CL_NetCapture_Frame(now, R_FrameTime_Throttled());
+
 	//FTESurf Patch 1901: net_graph's lows come from here too, from frames in a game only, so a map load
 	//(loading-screen frames) starts its window clean; r_frametime keeps every frame as before
 	if (!r_frametime.ival && (!net_graph.ival || cls.state != ca_active))

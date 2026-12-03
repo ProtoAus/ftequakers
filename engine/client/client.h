@@ -1512,6 +1512,13 @@ extern float	packet_latency[NET_TIMINGS];
 int CL_CalcNet (float scale);
 void CL_NetGraph_Packet(void);	//FTESurf Patch 1901
 void CL_NetGraph_Choke(int count);
+qboolean CL_NetCapture_Active(void);
+void CL_NetCapture_Clear(void);
+void CL_NetCapture_Choke(unsigned int count);
+void CL_NetCapture_Packet(void);
+void CL_NetCapture_Frame(double now, qboolean idle);
+void CL_NetCapture_Prediction(double now, double elapsed);
+const char *CL_NetCapture_Query(int action);
 void CL_CalcNet2 (float *pings, float *pings_min, float *pings_max, float *pingms_stddev, float *pingfr, int *pingfr_min, int *pingfr_max, float *dropped, float *choked, float *invalid);
 void CL_ClearParseState(void);
 void CL_Parse_Disconnected(void);

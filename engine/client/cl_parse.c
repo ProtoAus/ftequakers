@@ -9215,6 +9215,8 @@ void CLQW_ParseServerMessage (void)
 			for (j=0 ; j<i ; j++)
 				cl.outframes[(cls.netchan.incoming_acknowledged-1-j)&UPDATE_MASK].latency = -2;
 			CL_NetGraph_Choke(i);	//FTESurf Patch 1901
+			if (i > 0)
+				CL_NetCapture_Choke(i);
 			break;
 
 		case svc_modellist:
