@@ -4344,12 +4344,14 @@ static void SV_ApplyMovementProfile(const char *mapname)
 	Q_snprintfz(tick, sizeof(tick), "%g", p->tick);
 	SV_AGOverride("pm_ticrate", tick); SV_AGOverride("pm_stepheight", "18");
 	SV_AGOverride("sv_friction", "4"); SV_AGOverride("sv_airaccelerate", "10");
+	// Keep the profile's default cap, but let the player follow live sv_maxvelocity.
+	SV_AGOverride("pm_maxvelocity", "0");
 	if (PM_ProfileHL2(p->kind))
 	{	// Stock HL2 (SDK gamemovement + hl2_player speeds) with Momentum's surf fixes off.
 		SV_AGOverride("pm_physicsmode", "1"); SV_AGOverride("sv_gravity", "600");
 		SV_AGOverride("sv_stopspeed", "100"); SV_AGOverride("sv_accelerate", "10");
 		SV_AGOverride("sv_maxspeed", "190"); SV_AGOverride("pm_jumpvelocity", "160");
-		SV_AGOverride("sv_maxvelocity", "3500"); SV_AGOverride("pm_maxvelocity", "3500");
+		SV_AGOverride("sv_maxvelocity", "3500");
 		SV_AGOverride("pm_standheight", "72"); SV_AGOverride("pm_duckheight", "36");
 		SV_AGOverride("pm_viewheight", "64"); SV_AGOverride("pm_duckviewheight", "28");
 		SV_AGOverride("pm_duckspeed", "0.333"); SV_AGOverride("pm_viewscale", "1");
@@ -4373,7 +4375,7 @@ static void SV_ApplyMovementProfile(const char *mapname)
 		SV_AGOverride("pm_physicsmode", "2"); SV_AGOverride("sv_gravity", "800");
 		SV_AGOverride("sv_stopspeed", cs ? "75" : "100"); SV_AGOverride("sv_accelerate", cs ? "5" : "10");
 		SV_AGOverride("pm_edgefriction", "2"); SV_AGOverride("sv_maxspeed", cs ? "250" : "320");
-		SV_AGOverride("sv_maxvelocity", "2000"); SV_AGOverride("pm_maxvelocity", "2000");
+		SV_AGOverride("sv_maxvelocity", "2000");
 		SV_AGOverride("pm_standheight", "72"); SV_AGOverride("pm_duckheight", "36");
 		SV_AGOverride("pm_viewheight", cseye ? "17" : "28"); SV_AGOverride("pm_duckviewheight", "12");
 		InfoBuf_SetValueForKey(&svs.info, "pm_agversion", "1");

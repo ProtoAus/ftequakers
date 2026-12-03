@@ -475,6 +475,7 @@ void CL_UpdateWindowTitle(void)
 void CL_MakeActive(char *gamename)
 {
 	extern int fs_finds;
+	const char *maxvel;
 	if (fs_finds)
 	{
 		Con_DPrintf("%i additional FS searches\n", fs_finds);
@@ -528,6 +529,13 @@ void CL_MakeActive(char *gamename)
 
 	SCR_EndLoadingPlaque();
 	CL_UpdateWindowTitle();
+
+	maxvel = Cvar_ServerValue(Cvar_FindVar("sv_maxvelocity"));
+	if (maxvel)
+	{
+		char quoted[128];
+		Con_Printf("Server sv_maxvelocity: %s\n", COM_QuotedString(maxvel, quoted, sizeof(quoted), true));
+	}
 
 #ifdef MVD_RECORDING
 	if (sv_demoAutoRecord.ival && !sv.mvdrecording && !cls.demorecording && !cls.demoplayback && MVD_CheckSpace(false))

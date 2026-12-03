@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2112 - Live speed cap and server console readback
+
+**Problem.** The GoldSrc and stock HL2 profiles set `pm_maxvelocity` to a fixed value, so the player and prediction ignored changes to `sv_maxvelocity` even with cheats on.
+
+**Change.** Leave `pm_maxvelocity` at its follow-server setting in those profiles while keeping their default `sv_maxvelocity` (2000 for GoldSrc, 3500 for HL2). The existing movement lock still refuses changes with cheats off and restores the profile cap when cheats are turned off. On remote signon, print the server's advertised `sv_maxvelocity` in the console; the bare cvar query continues to read the live server value. No protocol or QC build number change.
+
+**Verified.** Dedicated Linux loopback with a zone-free BSP30 using the automatic AG 250 profile: `sv_maxvelocity 100` limited forward movement to 100 u/s, raising it to 6000 allowed 320 u/s without a map reload, and turning cheats off restored 2000. The client reported 100 on join, 6000 on query after the change, then 2000 after relock. Linux client/server and QuakeC builds, `pm_selftest`, and Win64 client/server cross-build and TLS audit passed. No Windows runtime or hosted deployment.
+
 ## Patch 2111 - Import local GoldSrc maps on Linux
 
 **Problem.** Ad-hoc GoldSrc BSPs can collide with Source map names; the official GoldSrc downloader must not accept local packages as catalogue entries.
