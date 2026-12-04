@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2135 — Open the starting doors on ahop_coast
+
+**Problem.** The two starting `func_door_rotating` leaves accepted the map's `Open` input, but only changed I/O state. Their brushes never moved, so they still blocked the start passage.
+
+**Change.** Admit just the verified map revision's two leaves as angular BSP pushers. Use the authored pivots, directions, speed, angle and return delay. Reverse both leaves if a move is blocked. The same native rotating brush is sent as a solid for client movement prediction; no engine, protocol or QC Build change.
+
+**Verified.** All three QuakeC VMs built warning-free and passed qcframes. Dedicated Linux A/B on the real map reproduced the blocked stock passage and verified both approaches, a repeat crossing after auto-close, explicit mid-swing reversal, player-blocked reversal, and collision restored on close. The `surf_vegetables` sliding gate still passed two full cycles. After excluding the setup teleport, the tested clean approach had no corrections above 0.10 units, including with 115 ms of artificial outgoing delay. Contact with a moving leaf still produced small server corrections (up to 3.87 units in the final instrumented runs). No Windows or live lobby test.
+
 ## Patch 2134 — Let the console key type in chat
 
 **Problem.** The physical backtick key can produce `ё` or `Ё` on a Russian layout. Native dispatch reserved the unshifted key before client QuakeC could see the letter, and menu QuakeC queued the letter but also ran `toggleconsole`.
