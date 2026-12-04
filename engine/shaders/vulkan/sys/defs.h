@@ -38,6 +38,7 @@ layout(std140, binding=0) uniform entityblock
 };
 #define e_lmscale (e_lmscales[0])
 
+#if !defined(SOURCE_RIGID_INSTANCING) && !defined(SOURCE_LIGHT_GROUP) && !defined(SOURCE_SUN_DEBUG)
 layout(std140, binding=1) uniform lightblock
 {
 	mat4 l_cubematrix;
@@ -47,6 +48,7 @@ layout(std140, binding=1) uniform lightblock
 	vec4 l_shadowmapproj;
 	vec2 l_shadowmapscale;	vec2 lpad3;
 };
+#endif
 
 
 #ifdef VERTEX_SHADER

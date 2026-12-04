@@ -751,6 +751,9 @@ void R_UpdateHDR(vec3_t org);
 #define SOURCE_AE_COLS 64
 extern cvar_t r_exposure, r_autoexposure, r_autoexposure_rate, r_autoexposure_current, r_autoexposure_sky, r_autoexposure_prebloom;
 extern float r_autoexposure_value;
+qboolean R_SourceExposureSampleDue(double now, double lastread, const vec3_t sampledorg);
+void R_SourceExposureApply(float *target, float measured, double captured, double integrated);
+void R_SourceExposureTrace(const char *renderer, const char *phase, double sampleclock, float sampledexposure, float target);
 void R_ExposedFogColour(vec3_t out);
 float R_SourceExposureMeasure(const qbyte *rows, int width, qboolean bgra, float readexposure);
 void R_UpdateLightStyle(unsigned int style, const char *stylestring, float r, float g, float b);

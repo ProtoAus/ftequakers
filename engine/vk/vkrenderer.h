@@ -76,6 +76,7 @@
 	VKFunc(GetPhysicalDeviceSurfacePresentModesKHR)	\
 	VKFunc(GetPhysicalDeviceSurfaceCapabilitiesKHR)	\
 	VKFunc(GetPhysicalDeviceMemoryProperties)		\
+	VKFunc(GetPhysicalDeviceImageFormatProperties)	\
 	VKFunc(GetPhysicalDeviceFormatProperties)		\
 	VKFunc(GetPhysicalDeviceFeatures)				\
 	VKFunc(DestroySurfaceKHR)						\
@@ -337,6 +338,10 @@ extern struct vulkaninfo_s
 	double profilems, profilescenems;
 	unsigned int profileframes, profilesceneframes;
 	struct { double gpu, cpu; unsigned int samples; } profilewater[2];
+#define VK_PROFILE_SCENE_FIRST 8
+#define VK_PROFILE_SCENE_STAGES 4
+#define VK_PROFILE_QUERY_COUNT (VK_PROFILE_SCENE_FIRST + 2 * VK_PROFILE_SCENE_STAGES)
+	struct { double ms; unsigned int samples; } profilestages[VK_PROFILE_SCENE_STAGES];
 
 	//we have a ringbuffer for acquires
 #define ACQUIRELIMIT 8
@@ -412,9 +417,13 @@ extern struct vulkaninfo_s
 		VkFence finishedfence;
 		VkQueryPool profilepool;
 		qboolean profileactive, profilescenerecorded;
-		unsigned int profilewatermask;
+		unsigned int profilewatermask, profilestagemask;
 		double profilewatercpu[2];
 		struct vk_rendertarg *profiletarget;
+#ifdef RTLIGHTS
+		struct vk_source_sun_atlas *source_sun_atlas;
+		qboolean source_sun_recorded;
+#endif
 		struct vk_frameend {
 			struct vk_frameend *next;
 			void (*FrameEnded) (void*);
@@ -433,7 +442,7 @@ extern struct vulkaninfo_s
 #define RP_PRESENTABLE	(1u<<3)
 #define RP_FP16			(1u<<4)
 #define RP_VR			(1u<<5)	//potentially a different colour format.
-#define RP_ATTACHMENTS_READY (1u<<6)	// full clear after explicit image barriers
+#define RP_ATTACHMENTS_READY (1u<<6)	// clear after explicit image barriers; depth-only also keeps attachment layout
 	VkRenderPass renderpass[1u<<7];
 	VkSwapchainKHR swapchain;
 	uint32_t bufferidx;
@@ -521,6 +530,9 @@ extern cvar_t vk_prop_cache, vk_world_index_cache, vk_partial_push;
 void VKBE_ResetPushState(void);
 void VKBE_PushStats_f(void);
 extern cvar_t vk_draw_census, vk_compact_ubo;
+#ifdef RTLIGHTS
+extern cvar_t vk_source_sun_debug;
+#endif
 void VKBE_DrawCensus_f(void);
 void VKBE_WorldIndexStats_f(void);
 void VKBE_PropCacheStats_f(void);
@@ -543,6 +555,9 @@ void VKBE_VBO_Finish(vbobctx_t *ctx, void *edata, size_t esize, vboarray_t *earr
 void VKBE_VBO_Destroy(vboarray_t *vearray, void *mem);
 void VKBE_Scissor(srect_t *rect);
 void VKBE_BaseEntTextures(const qbyte *scenepvs, const int *sceneareas);
+void VKBE_SourceLightEntities(dlight_t *light, const vec3_t colour, const qbyte *pvs);
+void VKBE_SourceLightBarrier(void);
+extern cvar_t vk_source_light_groups, vk_source_light_group_stats;
 
 struct vk_shadowbuffer;
 struct vk_shadowbuffer *VKBE_GenerateShadowBuffer(vecV_t *verts, int numverts, index_t *indicies, int numindicies, qboolean istemp);

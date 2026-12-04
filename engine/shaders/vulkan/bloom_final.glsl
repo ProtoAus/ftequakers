@@ -1,5 +1,6 @@
 !!samps 4
 !!cvarf r_bloom=1
+!!cvarf r_bloom_mapscale=1.0
 !!cvarf r_bloom_retain=1.0
 #include "sys/defs.h"
 //add them together
@@ -19,7 +20,7 @@ void main ()
 {
 	gl_FragColor = 
 		cvar_r_bloom_retain * texture2D(s_t0, tc) +
-		cvar_r_bloom*(
+		cvar_r_bloom*cvar_r_bloom_mapscale*(
 			texture2D(s_t1, tc) +
 			texture2D(s_t2, tc) +
 			texture2D(s_t3, tc)

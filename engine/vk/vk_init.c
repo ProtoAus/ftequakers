@@ -47,9 +47,35 @@ void VK_RegisterVulkanCvars(void)
 	Cvar_Register (&vk_dualqueue,				VKRENDEREROPTIONS);
 	Cvar_Register (&vk_gpu_profile, VKRENDEREROPTIONS);
 	Cvar_Register (&vk_draw_census, VKRENDEREROPTIONS);
+#ifdef RTLIGHTS
+	Cvar_Register (&vk_source_light_groups, VKRENDEREROPTIONS);
+	Cvar_Register (&vk_source_light_group_stats, VKRENDEREROPTIONS);
+	{
+		extern cvar_t vk_source_light_receiver_reuse, vk_source_light_batch_cache, vk_source_light_receiver_limit;
+		Cvar_Register(&vk_source_light_receiver_reuse, VKRENDEREROPTIONS);
+		Cvar_Register(&vk_source_light_receiver_limit, VKRENDEREROPTIONS);
+		extern cvar_t vk_source_light_batch_walk;
+		Cvar_Register(&vk_source_light_batch_cache, VKRENDEREROPTIONS);
+		Cvar_Register(&vk_source_light_batch_walk, VKRENDEREROPTIONS);
+	}
+#endif
+#ifdef RTLIGHTS
+	Cvar_Register (&vk_source_sun_debug, VKRENDEREROPTIONS);
+	{
+		extern cvar_t vk_source_prop_shadows, vk_source_sun_flipcull, vk_source_live_sun;
+		Cvar_Register(&vk_source_prop_shadows, VKRENDEREROPTIONS);
+		Cvar_Register(&vk_source_live_sun, VKRENDEREROPTIONS);
+		Cvar_Register(&vk_source_sun_flipcull, VKRENDEREROPTIONS);
+	}
+#endif
 	Cmd_AddCommand("vk_draw_census_dump", VKBE_DrawCensus_f);
 	Cvar_Register (&vk_compact_ubo, VKRENDEREROPTIONS);
 	Cvar_Register (&vk_prop_cache, VKRENDEREROPTIONS);
+	{
+		extern cvar_t vk_rigid_props, vk_source_rt_basis;
+		Cvar_Register(&vk_rigid_props, VKRENDEREROPTIONS);
+		Cvar_Register(&vk_source_rt_basis, VKRENDEREROPTIONS);
+	}
 	Cvar_Register (&vk_world_index_cache, VKRENDEREROPTIONS);
 	Cvar_Register (&vk_partial_push, VKRENDEREROPTIONS);
 	Cmd_AddCommand("vk_partial_push_stats", VKBE_PushStats_f);
@@ -140,6 +166,7 @@ VkRenderPass VK_GetRenderPass(int pass);
 static void VK_Shutdown_PostProc(void);
 static void VKAE_ReleaseBuffer(void);
 static void VKAE_Reset(void);
+static VkSampleCountFlags vk_float_scene_samples;
 		
 struct vulkaninfo_s vk;
 static struct vk_rendertarg postproc[4];
@@ -1020,6 +1047,13 @@ static qboolean VK_CreateSwapChain(void)
 				vk.multisamplebits = (1<<i);
 	}
 
+	{
+		VkImageFormatProperties fp16;
+		VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+		vk_float_scene_samples = vkGetPhysicalDeviceImageFormatProperties(vk.gpu, VK_FORMAT_R16G16B16A16_SFLOAT,
+			VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, usage, 0, &fp16) == VK_SUCCESS ? fp16.sampleCounts : 0;
+	}
+
 	rpassflags = RP_PRESENTABLE;
 
 	//destroy+recreate the renderpass if something changed that prevents them being compatible (this also requires rebuilding all the pipelines too, which sucks).
@@ -1705,13 +1739,13 @@ vk_image_t VK_CreateTexture2DArray(uint32_t width, uint32_t height, uint32_t lay
 		Sys_Error("VK_CreateTexture2DArray: Unsupported image encoding: %u(%s)\n", encoding, Image_FormatName(encoding));
 
 	ici.flags = (ret.type==PTI_CUBE)?VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT:0;
-	ici.imageType = VK_IMAGE_TYPE_2D;
+	ici.imageType = type == PTI_3D ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D;
 	ici.format = format;
 	ici.extent.width = width;
 	ici.extent.height = height;
-	ici.extent.depth = 1;
+	ici.extent.depth = type == PTI_3D ? layers : 1;
 	ici.mipLevels = mips;
-	ici.arrayLayers = layers;
+	ici.arrayLayers = type == PTI_3D ? 1 : layers;
 	ici.samples = VK_SAMPLE_COUNT_1_BIT;
 	ici.tiling = VK_IMAGE_TILING_OPTIMAL;
 	// Both the texture upload and scene-copy callers transfer data into this image.
@@ -1745,6 +1779,9 @@ vk_image_t VK_CreateTexture2DArray(uint32_t width, uint32_t height, uint32_t lay
 		break;
 	case PTI_2D_ARRAY:
 		viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+		break;
+	case PTI_3D:
+		viewInfo.viewType = VK_IMAGE_VIEW_TYPE_3D;
 		break;
 	}
 	viewInfo.format = format;
@@ -1815,7 +1852,7 @@ vk_image_t VK_CreateTexture2DArray(uint32_t width, uint32_t height, uint32_t lay
 	viewInfo.subresourceRange.baseMipLevel = 0;
 	viewInfo.subresourceRange.levelCount = mips;
 	viewInfo.subresourceRange.baseArrayLayer = 0;
-	viewInfo.subresourceRange.layerCount = layers;
+	viewInfo.subresourceRange.layerCount = ici.arrayLayers;
 	VkAssert(vkCreateImageView(vk.device, &viewInfo, NULL, &ret.view));
 
 	return ret;
@@ -2009,7 +2046,9 @@ qboolean VK_LoadTextureMips (texid_t tex, const struct pendingtextureinfo *mips)
 	uint32_t i;
 	uint32_t blockwidth, blockheight, blockdepth;
 	uint32_t blockbytes;
-	uint32_t layers;
+	uint32_t layers, arraylayers;
+	VkDeviceSize copyalign;
+	const qboolean volume = mips->type == PTI_3D;
 	uint32_t mipcount = mips->mipcount;
 	// Use four-channel images for 24-bit source data (notably Source sky VTFs).
 	// A nominally loaded native BGR8 image sampled black on the tested driver.
@@ -2035,6 +2074,12 @@ qboolean VK_LoadTextureMips (texid_t tex, const struct pendingtextureinfo *mips)
 		if (!mipcount || mips->mip[0].width == 0 || mips->mip[0].height == 0 || mips->mip[0].depth == 0)
 			return false;
 		break;
+	case PTI_3D:
+		if (!mipcount || mips->mip[0].width == 0 || mips->mip[0].height == 0 || mips->mip[0].depth == 0 ||
+			mips->mip[0].width > vk.limits.maxImageDimension3D || mips->mip[0].height > vk.limits.maxImageDimension3D ||
+			mips->mip[0].depth > vk.limits.maxImageDimension3D)
+			return false;
+		break;
 	case PTI_CUBE:
 		if (!mipcount || mips->mip[0].width == 0 || mips->mip[0].height == 0 || mips->mip[0].depth != 6)
 			return false;
@@ -2044,14 +2089,16 @@ qboolean VK_LoadTextureMips (texid_t tex, const struct pendingtextureinfo *mips)
 	}
 
 	layers = mips->mip[0].depth;
+	arraylayers = volume ? 1 : layers;
 
-	if (layers == 1 && mipcount > 1)
+	if (mipcount > 1 && (volume || layers == 1))
 	{	//npot mipmapped textures are awkward.
 		//vulkan floors.
 		for (i = 1; i < mipcount; i++)
 		{
 			if (mips->mip[i].width != max(1,(mips->mip[i-1].width>>1)) ||
-				mips->mip[i].height != max(1,(mips->mip[i-1].height>>1)))
+				mips->mip[i].height != max(1,(mips->mip[i-1].height>>1)) ||
+				(volume && mips->mip[i].depth != max(1,(mips->mip[i-1].depth>>1))))
 			{	//okay, this mip looks like it was sized wrongly.
 				mipcount = i;
 				break;
@@ -2060,6 +2107,8 @@ qboolean VK_LoadTextureMips (texid_t tex, const struct pendingtextureinfo *mips)
 	}
 
 	Image_BlockSizeForEncoding(encoding, &blockbytes, &blockwidth, &blockheight, &blockdepth);
+	// Buffer offsets must align both to a texel block and to four bytes.
+	copyalign = (VkDeviceSize)blockbytes * 4;
 
 	fence = VK_FencedBegin(VK_TextureLoaded, sizeof(*fence));
 	fence->mips = mipcount;
@@ -2103,7 +2152,7 @@ qboolean VK_LoadTextureMips (texid_t tex, const struct pendingtextureinfo *mips)
 			imgbarrier.subresourceRange.baseMipLevel = 0;
 			imgbarrier.subresourceRange.levelCount = mipcount;
 			imgbarrier.subresourceRange.baseArrayLayer = 0;
-			imgbarrier.subresourceRange.layerCount = layers;
+			imgbarrier.subresourceRange.layerCount = arraylayers;
 			imgbarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 			imgbarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 
@@ -2135,7 +2184,7 @@ qboolean VK_LoadTextureMips (texid_t tex, const struct pendingtextureinfo *mips)
 			imgbarrier.subresourceRange.baseMipLevel = 0;
 			imgbarrier.subresourceRange.levelCount = mipcount;
 			imgbarrier.subresourceRange.baseArrayLayer = 0;
-			imgbarrier.subresourceRange.layerCount = layers;
+			imgbarrier.subresourceRange.layerCount = arraylayers;
 			imgbarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 			imgbarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 
@@ -2152,7 +2201,8 @@ qboolean VK_LoadTextureMips (texid_t tex, const struct pendingtextureinfo *mips)
 		uint32_t blockswidth = (mips->mip[i].width+blockwidth-1) / blockwidth;
 		uint32_t blocksheight = (mips->mip[i].height+blockheight-1) / blockheight;
 		uint32_t blocksdepth = (mips->mip[i].depth+blockdepth-1) / blockdepth;
-		bci.size += blockswidth*blocksheight*blocksdepth*blockbytes;
+		bci.size = ((bci.size + copyalign - 1) / copyalign) * copyalign;
+		bci.size += (VkDeviceSize)blockswidth * blocksheight * blocksdepth * blockbytes;
 	}
 	bci.flags = 0;
 	bci.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
@@ -2182,52 +2232,40 @@ qboolean VK_LoadTextureMips (texid_t tex, const struct pendingtextureinfo *mips)
 	bci.size = 0;
 	for (i = 0; i < mipcount; i++)
 	{
-		size_t mipofs = 0;
-		VkBufferImageCopy region;
-		//figure out the number of 'blocks' in the image.
-		//for non-compressed formats this is just the width directly.
-		//for compressed formats (ie: s3tc/dxt) we need to round up to deal with npot.
+		VkBufferImageCopy region = {0};
 		uint32_t blockswidth = (mips->mip[i].width+blockwidth-1) / blockwidth;
 		uint32_t blocksheight = (mips->mip[i].height+blockheight-1) / blockheight;
-		uint32_t blocksdepth = (mips->mip[i].depth+blockdepth-1) / blockdepth, z;
+		uint32_t blocksdepth = (mips->mip[i].depth+blockdepth-1) / blockdepth;
+		const size_t blocks = (size_t)blockswidth * blocksheight * blocksdepth;
+		const size_t bytes = blocks * blockbytes;
+		qbyte *dst;
 
-		//build it in layers...
-		for (z = 0; z < blocksdepth; z++)
+		bci.size = ((bci.size + copyalign - 1) / copyalign) * copyalign;
+		dst = (qbyte *)mapdata + bci.size;
+		if (mips->mip[i].data && expand24)
 		{
-			if (mips->mip[i].data && expand24)
+			const qbyte *src = mips->mip[i].data;
+			size_t n;
+			for (n = blocks; n; --n, src += 3, dst += 4)
 			{
-				const qbyte *src = (const qbyte *)mips->mip[i].data + (size_t)z * blockswidth * blocksheight * 3;
-				qbyte *dst = (qbyte *)mapdata + bci.size;
-				size_t n;
-				for (n = (size_t)blockswidth * blocksheight; n; --n, src += 3, dst += 4)
-				{
-					dst[0] = src[0]; dst[1] = src[1]; dst[2] = src[2]; dst[3] = 255;
-				}
+				dst[0] = src[0]; dst[1] = src[1]; dst[2] = src[2]; dst[3] = 255;
 			}
-			else if (mips->mip[i].data)
-				memcpy((char*)mapdata + bci.size, (char*)mips->mip[i].data+mipofs, blockswidth*blockbytes*blocksheight*blockdepth);
-			else
-				memset((char*)mapdata + bci.size, 0, blockswidth*blockbytes*blocksheight*blockdepth);
-
-			//queue up a buffer->image copy for this mip
-			region.bufferOffset = bci.size;
-			region.bufferRowLength = blockswidth*blockwidth;
-			region.bufferImageHeight = blocksheight*blockheight;
-			region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-			region.imageSubresource.mipLevel = i;
-			region.imageSubresource.baseArrayLayer = z*blockdepth;
-			region.imageSubresource.layerCount = blockdepth;
-			region.imageOffset.x = 0;
-			region.imageOffset.y = 0;
-			region.imageOffset.z = 0;
-			region.imageExtent.width = mips->mip[i].width;
-			region.imageExtent.height = mips->mip[i].height;
-			region.imageExtent.depth = blockdepth;
-
-			vkCmdCopyBufferToImage(vkloadcmd, fence->stagingbuffer, target.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
-			bci.size += blockdepth*blockswidth*blocksheight*blockbytes;
-			mipofs += blockdepth*blockswidth*blocksheight*blockbytes;
 		}
+		else if (mips->mip[i].data)
+			memcpy(dst, mips->mip[i].data, bytes);
+		else
+			memset(dst, 0, bytes);
+
+		// A volume has depth slices, not array layers. Both are tightly packed.
+		region.bufferOffset = bci.size;
+		region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+		region.imageSubresource.mipLevel = i;
+		region.imageSubresource.layerCount = arraylayers;
+		region.imageExtent.width = mips->mip[i].width;
+		region.imageExtent.height = mips->mip[i].height;
+		region.imageExtent.depth = volume ? mips->mip[i].depth : 1;
+		vkCmdCopyBufferToImage(vkloadcmd, fence->stagingbuffer, target.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+		bci.size += bytes;
 	}
 	vkUnmapMemory(vk.device, fence->stagingmemory);
 
@@ -2243,7 +2281,7 @@ qboolean VK_LoadTextureMips (texid_t tex, const struct pendingtextureinfo *mips)
 		imgbarrier.subresourceRange.baseMipLevel = 0;
 		imgbarrier.subresourceRange.levelCount = mipcount;
 		imgbarrier.subresourceRange.baseArrayLayer = 0;
-		imgbarrier.subresourceRange.layerCount = layers;
+		imgbarrier.subresourceRange.layerCount = arraylayers;
 		imgbarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 		imgbarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 
@@ -2998,6 +3036,7 @@ static struct
 	const model_t *world;
 	int servercount, framecount;
 	double lastread, lastframe;
+	vec3_t sampledorg;
 	unsigned int generation;
 	float target;
 	qboolean pending;
@@ -3055,7 +3094,7 @@ static qboolean VKAE_Begin(void)
 	vkae.lastframe = now;
 	r_autoexposure_value += (vkae.target - r_autoexposure_value) * (1 - exp(-max(0, r_autoexposure_rate.value) * dt));
 	r_autoexposure_sky.value = pow(r_autoexposure_value * fixed, 1/2.2);
-	return !vkae.pending && now - vkae.lastread >= 0.1;
+	return !vkae.pending && R_SourceExposureSampleDue(now, vkae.lastread, vkae.sampledorg);
 }
 
 static qboolean VKAE_EnsureBuffer(VkDeviceSize size)
@@ -3108,7 +3147,11 @@ static void VKAE_Complete(void *data)
 	vkae.pending = false;
 	if (read->generation == vkae.generation && vk_source_autoexposure.ival && r_autoexposure.ival &&
 		vkae.world == cl.worldmodel && vkae.servercount == cl.servercount)
-		vkae.target = R_SourceExposureMeasure(vkae.mapped, read->width, read->bgra, read->exposure);
+	{
+		float measured = R_SourceExposureMeasure(vkae.mapped, read->width, read->bgra, read->exposure);
+		R_SourceExposureApply(&vkae.target, measured, vkae.lastread, vkae.lastframe);
+		R_SourceExposureTrace("VK", "consume", vkae.lastread, read->exposure, vkae.target);
+	}
 }
 
 static qboolean VKAE_Copy(struct vk_rendertarg *screen, struct vk_rendertarg *source, int x, int y, int width, int height)
@@ -3141,7 +3184,6 @@ static qboolean VKAE_Copy(struct vk_rendertarg *screen, struct vk_rendertarg *so
 	default:
 		return false;
 	}
-	vkae.lastread = vkae.lastframe;
 	if (!VKAE_EnsureBuffer((VkDeviceSize)width * 4 * SOURCE_AE_ROWS))
 		return false;
 	read.generation = vkae.generation;
@@ -3177,8 +3219,32 @@ static qboolean VKAE_Copy(struct vk_rendertarg *screen, struct vk_rendertarg *so
 	vkCmdPipelineBarrier(cmd, attachment | depth, attachment | depth, 0, 1, &resume, 0, NULL, 0, NULL);
 	vkCmdBeginRenderPass(cmd, &screen->restartinfo, VK_SUBPASS_CONTENTS_INLINE);
 	vkae.pending = true;
+	vkae.lastread = vkae.lastframe;
+	VectorCopy(r_refdef.vieworg, vkae.sampledorg);
+	R_SourceExposureTrace("VK", "issue", vkae.lastread, read.exposure, vkae.target);
 	VK_AtFrameEnd(VKAE_Complete, &read, sizeof(read));
 	return true;
+}
+
+static struct vk_rendertarg *VK_PostProcessTarget(struct vk_rendertarg *source,
+	struct vk_rendertarg *screen, const pxrect_t *rect, const char *pass)
+{
+	extern cvar_t r_capturelog;
+	struct vk_rendertarg *target = screen;
+	if (r_refdef.flags & RDF_ALLPOSTPROC)
+	{
+		// Chain at output resolution, never sample the target being written.
+		do
+			target = &postproc[postproc_buf++ % countof(postproc)];
+		while (target == source);
+		// Like GL, keep HDR values through all intermediate post passes.
+		// In particular the following bloom filter must see highlights above 1.
+		target->rpassflags = source->rpassflags & RP_FP16;
+		VKBE_RT_Gen(target, NULL, rect->width, rect->height, false, RT_IMAGEFLAGS);
+	}
+	if (r_capturelog.ival && !r_refdef.recurse)
+		Con_Printf("[capture] VK post %s %ux%u -> %ix%i\n", pass, source->width, source->height, rect->width, rect->height);
+	return target;
 }
 
 void	VK_R_RenderView				(void)
@@ -3190,7 +3256,9 @@ void	VK_R_RenderView				(void)
 	extern cvar_t r_fxaa, r_postprocess, r_projection, r_underwateroverlay;
 	extern	cvar_t r_renderscale, r_postprocshader;
 	float renderscale = r_renderscale.value;
-	shader_t *custompostproc, *sourceoverlay = NULL;
+	shader_t *custompostproc, *colourpostproc = NULL, *sourceoverlay = NULL;
+	extern cvar_t r_dither, v_shadows;
+	qboolean use_scene_gamma;
 	qboolean sourcebsp;
 
 	if (r_norefresh.value || !vid.fbpwidth || !vid.fbpheight)
@@ -3257,7 +3325,11 @@ void	VK_R_RenderView				(void)
 		extern cvar_t r_voidfog;	//FTESurf Patch 329
 		qboolean sourcewater = vk_sourcewaterfog.ival && r_sourcewater.ival && sourcebsp && (r_viewcontents & FTECONTENTS_WATER) &&
 			!(r_viewcontents & (FTECONTENTS_LAVA | FTECONTENTS_SLIME));
-		int fogtype = ((sourcewater || (r_refdef.flags & RDF_UNDERWATER)) && cl.fog[FOGTYPE_WATER].density)?FOGTYPE_WATER:FOGTYPE_AIR;
+		// Keep immersion independent of this opt-in (it still drives overlays
+		// and other underwater behavior), but don't pick water fog via that
+		// flag when the Source water fog opt-in is disabled.
+		qboolean waterfog = (sourcewater || (r_refdef.flags & RDF_UNDERWATER)) && (!sourcebsp || vk_sourcewaterfog.ival);
+		int fogtype = (waterfog && cl.fog[FOGTYPE_WATER].density) ? FOGTYPE_WATER : FOGTYPE_AIR;
 		CL_BlendFog(&r_refdef.globalfog, &cl.oldfog[fogtype], realtime, &cl.fog[fogtype]);
 		r_refdef.sourcewaterfog = sourcewater && fogtype == FOGTYPE_WATER && r_fog_linear.ival;
 		if (sourcewater && !cl.fog[FOGTYPE_WATER].density && Cvar_VariableValue("vbsp_fog"))
@@ -3275,6 +3347,14 @@ void	VK_R_RenderView				(void)
 			r_refdef.globalfog.density = 0;
 	}
 
+	{
+		extern cvar_t r_capturelog;
+		if (r_capturelog.ival && !r_refdef.recurse && !(r_refdef.flags & RDF_NOWORLDMODEL) && sourcebsp)
+			Con_Printf("[capture] VK source-water immersed=%i authored-fog=%i density=%g\n",
+				!!(r_refdef.flags & RDF_UNDERWATER), r_refdef.sourcewaterfog, r_refdef.globalfog.density);
+	}
+
+	use_scene_gamma = V_UseSceneGamma();
 	custompostproc = NULL;
 	if (r_refdef.flags & RDF_NOWORLDMODEL)
 		renderscale = 1;	//with no worldmodel, this is probably meant to be transparent so make sure that there's no post-proc stuff messing up transparencies.
@@ -3287,13 +3367,48 @@ void	VK_R_RenderView				(void)
 				r_refdef.flags |= RDF_CUSTOMPOSTPROC;
 		}
 
+		if (r_postprocess.ival)
+		{
+			extern cvar_t r_colourcorrection;
+			if (*r_colourcorrection.string)
+			{
+				qboolean active = true;
+				int luts = 0;
+				if (!strncmp(r_colourcorrection.string, "ftesurf/cc/", 11))
+				{
+					float hue = Cvar_VariableValue("hl2_colour_hue");
+					luts = bound(0, (int)Cvar_VariableValue("hl2_colour_luts"), 4);
+					if (hue < -360)
+						hue = Cvar_VariableValue("hl2_colour_maphue");
+					active = (luts > 0 && Cvar_VariableValue("hl2_colourcorrection") > 0) ||
+						(hue != 0 && Cvar_VariableValue("hl2_colour_hue_strength") > 0);
+				}
+				if (active)
+					colourpostproc = R_RegisterCustom(NULL, r_colourcorrection.string, SUF_NONE, NULL, NULL);
+				if (colourpostproc && colourpostproc->prog && colourpostproc->numpasses > luts)
+				{
+					int i;
+					// Pass zero is the source scene; never bind the backend's 2D
+					// fallback while an authored sampler3D is still loading or missing.
+					for (i = 1; i <= luts; ++i)
+					{
+						texid_t lut = colourpostproc->passes[i].anim_frames[0];
+						if (!TEXLOADED(lut) || !lut->vkimage || !lut->vkimage->view || lut->vkimage->type != PTI_3D)
+							break;
+					}
+					if (i > luts)
+						r_refdef.flags |= RDF_COLOURCORRECT;
+				}
+			}
+		}
 		if (r_fxaa.ival) //overlays will have problems.
 			r_refdef.flags |= RDF_ANTIALIAS;
 
 		if (R_CanBloom())
 			r_refdef.flags |= RDF_BLOOM;
 
-		if (vid_hardwaregamma.ival == 4 && (v_gamma.value!=1||v_contrast.value!=1||v_contrastboost.value!=1||v_brightness.value!=0))
+		if (r_dither.ival || (use_scene_gamma && (v_gamma.value != 1 || v_contrast.value != 1 ||
+				v_contrastboost.value != 1 || v_brightness.value != 0 || v_shadows.value > 0)))
 			r_refdef.flags |= RDF_SCENEGAMMA;
 	}
 
@@ -3352,12 +3467,19 @@ void	VK_R_RenderView				(void)
 		rt->rpassflags = 0;
 		if (vk.multisamplebits!=VK_SAMPLE_COUNT_1_BIT)
 			rt->rpassflags |= RP_MULTISAMPLE;
-		if (r_refdef.flags&RDF_SCENEGAMMA)	//if we're doing scenegamma here, use an fp16 target for extra precision
+		if ((r_refdef.flags & RDF_SCENEGAMMA) && sh_config.texfmt[PTI_RGBA16F] &&
+				(vk_float_scene_samples & vk.multisamplebits))
 			rt->rpassflags |= RP_FP16;
 		VKBE_RT_Gen(rt, NULL, r_refdef.pxrect.width, r_refdef.pxrect.height, false, (r_renderscale.value < 0)?RT_IMAGEFLAGS-IF_LINEAR+IF_NEAREST:RT_IMAGEFLAGS);
 	}
 	else
 		rt = rtscreen;
+	{
+		extern cvar_t r_capturelog;
+		if (r_capturelog.ival && !r_refdef.recurse && !(r_refdef.flags & RDF_NOWORLDMODEL))
+			Con_Printf("[capture] VK scene-target %ix%i precision=%s\n", r_refdef.pxrect.width, r_refdef.pxrect.height,
+				(rt->rpassflags & RP_FP16) ? "fp16" : "non-fp16");
+	}
 
 	if (!(r_refdef.flags & RDF_NOWORLDMODEL) && VK_R_RenderScene_Cubemap(rt))
 	{
@@ -3445,13 +3567,60 @@ void	VK_R_RenderView				(void)
 	{
 		if (!vk.scenepp_waterwarp)
 			VK_Init_PostProc();
-		//FIXME: chain renderpasses as required.
 
+		if (r_refdef.flags & RDF_WATERWARP)
+		{
+			r_refdef.flags &= ~RDF_WATERWARP;
+			vk.sourcecolour = &rt->q_colour;
+			rt = VK_PostProcessTarget(rt, rtscreen, &screenrect, "water-warp");
+			if (rt != rtscreen)
+				VKBE_RT_Begin(rt);
+			R2D_Image(r_refdef.vrect.x, r_refdef.vrect.y, r_refdef.vrect.width, r_refdef.vrect.height, 0, 0, 1, 1,
+				sourceoverlay ? sourceoverlay : vk.scenepp_waterwarp);
+			if (sourceoverlay && R2D_Flush && !r_refdef.recurse)
+			{
+				extern cvar_t r_capturelog;
+				if (r_capturelog.ival)
+					Con_Printf("[capture] VK source-overlay %s\n", sourceoverlay->name);
+			}
+			if (R2D_Flush)
+				R2D_Flush();
+			if (rt != rtscreen)
+				VKBE_RT_End(rt);
+		}
+		if (r_refdef.flags & RDF_CUSTOMPOSTPROC)
+		{
+			r_refdef.flags &= ~RDF_CUSTOMPOSTPROC;
+			vk.sourcecolour = &rt->q_colour;
+			rt = VK_PostProcessTarget(rt, rtscreen, &screenrect, "custom");
+			if (rt != rtscreen)
+				VKBE_RT_Begin(rt);
+			R2D_Image(r_refdef.vrect.x, r_refdef.vrect.y, r_refdef.vrect.width, r_refdef.vrect.height, 0, 1, 1, 0, custompostproc);
+			if (R2D_Flush)
+				R2D_Flush();
+			if (rt != rtscreen)
+				VKBE_RT_End(rt);
+		}
+		if (r_refdef.flags & RDF_COLOURCORRECT)
+		{
+			r_refdef.flags &= ~RDF_COLOURCORRECT;
+			vk.sourcecolour = &rt->q_colour;
+			rt = VK_PostProcessTarget(rt, rtscreen, &screenrect, "colour-grade");
+			if (rt != rtscreen)
+				VKBE_RT_Begin(rt);
+			R2D_ImageColours(1, 1, 1, 1);
+			R2D_Image(r_refdef.vrect.x, r_refdef.vrect.y, r_refdef.vrect.width, r_refdef.vrect.height, 0, 0, 1, 1, colourpostproc);
+			if (R2D_Flush)
+				R2D_Flush();
+			if (rt != rtscreen)
+				VKBE_RT_End(rt);
+		}
+		// Like GL, apply user display gamma after the authored colour grade.
 		if (r_refdef.flags & RDF_SCENEGAMMA)
 		{
 			shader_t *s = R_RegisterShader("fte_scenegamma", 0,
 				"{\n"
-					"program defaultgammacb\n"
+					"program ftesurf_scenegamma\n"
 					"affine\n"
 					"{\n"
 						"map $sourcecolour\n"
@@ -3462,62 +3631,15 @@ void	VK_R_RenderView				(void)
 
 			r_refdef.flags &= ~RDF_SCENEGAMMA;
 			vk.sourcecolour = &rt->q_colour;
-			if (r_refdef.flags & RDF_ALLPOSTPROC)
-			{
-				rt = &postproc[postproc_buf++];
-				rt->rpassflags = 0;
-				VKBE_RT_Gen(rt, NULL, 320, 200, false, RT_IMAGEFLAGS);
-			}
-			else
-				rt = rtscreen;
+			rt = VK_PostProcessTarget(rt, rtscreen, &screenrect, "scene-gamma");
 			if (rt != rtscreen)
 				VKBE_RT_Begin(rt);
-			R2D_ImageColours (v_gammainverted.ival?v_gamma.value:(1/v_gamma.value), v_contrast.value, v_brightness.value, v_contrastboost.value);
+			if (use_scene_gamma)
+				R2D_ImageColours(v_gammainverted.ival?v_gamma.value:(1/v_gamma.value), v_contrast.value, v_brightness.value, v_contrastboost.value);
+			else
+				R2D_ImageColours(1, 1, 0, 1); // Dither only; leave gamma to the fallback.
 			R2D_Image(r_refdef.vrect.x, r_refdef.vrect.y, r_refdef.vrect.width, r_refdef.vrect.height, 0, 0, 1, 1, s);
 			R2D_ImageColours (1, 1, 1, 1);
-			// An image that is not ready does not queue a 2D batch.
-			if (R2D_Flush)
-				R2D_Flush();
-			if (rt != rtscreen)
-				VKBE_RT_End(rt);
-		}
-
-		if (r_refdef.flags & RDF_WATERWARP)
-		{
-			r_refdef.flags &= ~RDF_WATERWARP;
-			vk.sourcecolour = &rt->q_colour;
-			if (r_refdef.flags & RDF_ALLPOSTPROC)
-			{
-				rt = &postproc[postproc_buf++];
-				rt->rpassflags = 0;
-				VKBE_RT_Gen(rt, NULL, 320, 200, false, RT_IMAGEFLAGS);
-			}
-			else
-				rt = rtscreen;
-			if (rt != rtscreen)
-				VKBE_RT_Begin(rt);
-			R2D_Image(r_refdef.vrect.x, r_refdef.vrect.y, r_refdef.vrect.width, r_refdef.vrect.height, 0, 0, 1, 1,
-				sourceoverlay ? sourceoverlay : vk.scenepp_waterwarp);
-			if (R2D_Flush)
-				R2D_Flush();
-			if (rt != rtscreen)
-				VKBE_RT_End(rt);
-		}
-		if (r_refdef.flags & RDF_CUSTOMPOSTPROC)
-		{
-			r_refdef.flags &= ~RDF_CUSTOMPOSTPROC;
-			vk.sourcecolour = &rt->q_colour;
-			if (r_refdef.flags & RDF_ALLPOSTPROC)
-			{
-				rt = &postproc[postproc_buf++];
-				rt->rpassflags = 0;
-				VKBE_RT_Gen(rt, NULL, 320, 200, false, RT_IMAGEFLAGS);
-			}
-			else
-				rt = rtscreen;
-			if (rt != rtscreen)
-				VKBE_RT_Begin(rt);
-			R2D_Image(r_refdef.vrect.x, r_refdef.vrect.y, r_refdef.vrect.width, r_refdef.vrect.height, 0, 1, 1, 0, custompostproc);
 			if (R2D_Flush)
 				R2D_Flush();
 			if (rt != rtscreen)
@@ -3525,19 +3647,13 @@ void	VK_R_RenderView				(void)
 		}
 		if (r_refdef.flags & RDF_ANTIALIAS)
 		{
+			const unsigned int sourcewidth = rt->width, sourceheight = rt->height;
 			r_refdef.flags &= ~RDF_ANTIALIAS;
-			R2D_ImageColours(rt->width, rt->height, 1, 1);
 			vk.sourcecolour = &rt->q_colour;
-			if (r_refdef.flags & RDF_ALLPOSTPROC)
-			{
-				rt = &postproc[postproc_buf++];
-				rt->rpassflags = 0;
-				VKBE_RT_Gen(rt, NULL, 320, 200, false, RT_IMAGEFLAGS);
-			}
-			else
-				rt = rtscreen;
+			rt = VK_PostProcessTarget(rt, rtscreen, &screenrect, "fxaa");
 			if (rt != rtscreen)
 				VKBE_RT_Begin(rt);
+			R2D_ImageColours(sourcewidth, sourceheight, 1, 1);
 			R2D_Image(r_refdef.vrect.x, r_refdef.vrect.y, r_refdef.vrect.width, r_refdef.vrect.height, 0, 1, 1, 0, vk.scenepp_antialias);
 			R2D_ImageColours(1, 1, 1, 1);
 			if (R2D_Flush)
@@ -3548,7 +3664,26 @@ void	VK_R_RenderView				(void)
 		if (r_refdef.flags & RDF_BLOOM)
 		{
 			if (sampleexposure && r_autoexposure_prebloom.ival && rt != rtscreen)
-				sampleexposure = !VKAE_Copy(rtscreen, rt, 0, 0, rt->width, rt->height);
+			{
+				if (rt->rpassflags & RP_FP16)
+				{
+					// Read the same display-format pre-bloom picture as GL. Do not
+					// round the draw's HDR source merely to feed the 8-bit sampler.
+					shader_t *preview = R_RegisterShader("fte_ae_preview", 0,
+						"{ program default2d { map $sourcecolour nodepthtest } }");
+					vk.sourcecolour = &rt->q_colour;
+					R2D_ImageColours(1, 1, 1, 1);
+					R2D_Image(r_refdef.vrect.x, r_refdef.vrect.y, r_refdef.vrect.width, r_refdef.vrect.height,
+						0, 0, 1, 1, preview);
+					sampleexposure = !VKAE_Copy(rtscreen, rtscreen, screenrect.x, screenrect.y, screenrect.width, screenrect.height);
+				}
+				else
+					sampleexposure = !VKAE_Copy(rtscreen, rt, 0, 0, rt->width, rt->height);
+			}
+			extern cvar_t r_capturelog;
+			if (r_capturelog.ival && !r_refdef.recurse)
+				Con_Printf("[capture] VK post bloom %ux%u -> %ix%i\n",
+					rt->width, rt->height, screenrect.width, screenrect.height);
 			VK_R_BloomBlend(&rt->q_colour, r_refdef.vrect.x, r_refdef.vrect.y, r_refdef.vrect.width, r_refdef.vrect.height);
 			rt = rtscreen;
 		}
@@ -4135,7 +4270,7 @@ qboolean VK_SCR_GrabBackBuffer(void)
 	}
 
 	vk.frame->profileactive = vk.frame->profilescenerecorded = false;
-	vk.frame->profilewatermask = 0;
+	vk.frame->profilewatermask = vk.frame->profilestagemask = 0;
 	vk.frame->profiletarget = NULL;
 	if (vk.timestampbits && vk_gpu_profile.ival > 0)
 	{
@@ -4143,7 +4278,7 @@ qboolean VK_SCR_GrabBackBuffer(void)
 		{
 			VkQueryPoolCreateInfo qi = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
 			qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
-			qi.queryCount = 8;
+			qi.queryCount = VK_PROFILE_QUERY_COUNT;
 			if (vkCreateQueryPool(vk.device, &qi, vkallocationcb, &vk.frame->profilepool) != VK_SUCCESS)
 				vk.frame->profilepool = VK_NULL_HANDLE;
 		}
@@ -4159,6 +4294,7 @@ qboolean VK_SCR_GrabBackBuffer(void)
 		vk.profilems = vk.profilescenems = 0;
 		vk.profileframes = vk.profilesceneframes = 0;
 		memset(vk.profilewater, 0, sizeof(vk.profilewater));
+		memset(vk.profilestages, 0, sizeof(vk.profilestages));
 	}
 
 	if (!(vk.rendertarg->rpassflags & RP_PRESENTABLE))
@@ -4292,6 +4428,12 @@ void VK_Presented(void *fw)
 				++vk.profilewater[i].samples;
 			}
 		}
+		for (i = 0; i < VK_PROFILE_SCENE_STAGES; ++i)
+		{
+			if ((frame->profilestagemask & (1u << i)) &&
+				VK_ProfileSpan(frame->profilepool, VK_PROFILE_SCENE_FIRST + i * 2, &vk.profilestages[i].ms))
+				++vk.profilestages[i].samples;
+		}
 		if (frame->profilescenerecorded && VK_ProfileSpan(frame->profilepool, 2, &vk.profilescenems))
 			++vk.profilesceneframes;
 		if (VK_ProfileSpan(frame->profilepool, 0, &vk.profilems) &&
@@ -4311,7 +4453,18 @@ void VK_Presented(void *fw)
 					Con_Printf("vk_gpu_profile: first %s %.3f ms GPU span, %.3f ms CPU recording (%u samples)\n",
 						i ? "refraction" : "reflection", vk.profilewater[i].gpu / n, vk.profilewater[i].cpu / n, n);
 			}
+			if (frame->profilescenerecorded && frame->profilestagemask)
+			{
+				static const char *const names[VK_PROFILE_SCENE_STAGES] = {"sky", "opaque", "transparent", "realtime lights"};
+				for (i = 0; i < VK_PROFILE_SCENE_STAGES; ++i)
+				{
+					unsigned int n = vk.profilestages[i].samples;
+					if (n)
+						Con_Printf("vk_gpu_profile: stages %s=%.3fms/%u\n", names[i], vk.profilestages[i].ms / n, n);
+				}
+			}
 			memset(vk.profilewater, 0, sizeof(vk.profilewater));
+			memset(vk.profilestages, 0, sizeof(vk.profilestages));
 			vk.profilems = vk.profilescenems = 0;
 			vk.profileframes = vk.profilesceneframes = 0;
 		}
@@ -4618,7 +4771,8 @@ VkRenderPass VK_GetRenderPass(int pass)
 
 	if (resolve_reference.attachment != ~(uint32_t)0)
 	{
-		attachments[resolve_reference.attachment].format = vk.backbufformat;
+		// An MSAA resolve keeps the source format, including offscreen FP16.
+		attachments[resolve_reference.attachment].format = attachments[color_reference.attachment].format;
 		attachments[resolve_reference.attachment].samples = VK_SAMPLE_COUNT_1_BIT;
 		attachments[resolve_reference.attachment].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
 		attachments[resolve_reference.attachment].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
@@ -4686,11 +4840,14 @@ VkRenderPass VK_GetRenderPass(int pass)
 		attachments[depth_reference.attachment].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
 		break;
 	case RP_DEPTHONLY:
-		attachments[depth_reference.attachment].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-//		attachments[color_reference.attachment].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
 		attachments[depth_reference.attachment].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-
-		attachments[depth_reference.attachment].finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+		// Keep the pass compatible with the stock depth pipeline. The Source
+		// diagnostic takes explicit ownership of both layout transitions.
+		if (!(pass & RP_ATTACHMENTS_READY))
+		{
+			attachments[depth_reference.attachment].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+			attachments[depth_reference.attachment].finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+		}
 	}
 
 	VkAssert(vkCreateRenderPass(vk.device, &rp_info, vkallocationcb, &vk.renderpass[pass]));

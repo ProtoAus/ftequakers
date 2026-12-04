@@ -12,10 +12,13 @@
 !!argb additive=false
 !!argb nofog=false
 !!argb masklt=false
+!!argb cutoutcoverage=1
 !!argf mask=0.5
 !!argb vertexalpha=false
 !!argb vertexcol=false
 #include "sys/defs.h"
+#include "sys/source_cutout.h"
+#define SOURCE_RADIAL_FOG
 #include "sys/fog.h"
 layout(location=0) varying vec2 tc;
 layout(location=1) varying vec2 lm;
@@ -32,7 +35,8 @@ void main()
 #ifdef FRAGMENT_SHADER
 void main()
 {
-	float frame = mod(floor(e_time*arg_animrate), float(max(textureSize(s_anim,0).z, 1)));
+	// Pass the fractional layer like GL; array sampling rounds and clamps it.
+	float frame = mod(e_time * arg_animrate, float(max(textureSize(s_anim, 0).z, 1)));
 	vec4 c = texture(s_anim, vec3(tc, frame));
 	if (arg_vertexcol) c.rgb *= vertex.rgb;
 	if (arg_vertexalpha)
@@ -42,8 +46,7 @@ void main()
 		// where the hardware blender does not use the alpha channel.
 		if (arg_additive) c.rgb *= vertex.a;
 	}
-	if (arg_masklt && c.a < arg_mask)
-		discard;
+	float coverage = arg_masklt ? SourceCutoutCoverage(c.a, arg_mask) : -1.0;
 	if (!arg_unlit && !arg_modellit)
 	{
 		c.rgb *= texture2D(s_lightmap, lm).rgb * e_lmscale.rgb;
@@ -51,6 +54,8 @@ void main()
 	}
 	else
 		c.rgb *= arg_color;
+	if (arg_unlit && !arg_modellit)
+		c.rgb *= e_unlit_exposure;
 	c.rgb *= e_colourident.rgb;
 	c.a *= arg_alpha * e_colourident.a;
 	if (arg_nofog)
@@ -59,5 +64,7 @@ void main()
 		gl_FragColor = fog4additive(c);
 	else
 		gl_FragColor = cvar_hl2_fog_alphamul ? fog4(c) : vec4(fog3(c.rgb), c.a);
+	if (coverage >= 0.0)
+		gl_FragColor.a = coverage;
 }
 #endif

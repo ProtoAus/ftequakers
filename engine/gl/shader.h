@@ -610,6 +610,8 @@ typedef struct programshared_s
 	qVkPipelineLayout layout;	//all permutations share the same layout. I'm too lazy not to.
 	qVkDescriptorSetLayout desclayout;
 	struct pipeline_s *pipelines;
+	qboolean sourcecutoutcoverage;	// blob supports A2C and this material has an active cutout
+	qboolean sourcelinearblend;	// blob can remap straight alpha for display-space blending
 #endif
 } program_t;
 

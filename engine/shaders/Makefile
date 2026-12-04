@@ -16,7 +16,7 @@ ALLNAMES:=$(realpath $(ALLNAMES))
 
 VKNAMES=$(realpath $(foreach v,$(NAMES),vulkan/$v.glsl))
 VKNAMES+=postproc_fisheye
-VKNAMES+=rq_rtlight
+VKNAMES+=rq_rtlight rtlight_group
 VKNAMES:=$(foreach v,$(VKNAMES),vulkanblobs/$(notdir $(basename $v)).fvb)
 ALLNAMES+=$(VKNAMES)
 

@@ -190,6 +190,10 @@ struct {
 	int waitframes;		//FTESurf Patch 164: frames still owed by `wait <n>`
 	double waituntil;	//FTESurf Patch 164: realtime deadline owed by `waitms`/`waitmap`
 	int waitmap;		//FTESurf Patch 164: block until the client is in a map
+#ifdef HAVE_CLIENT
+	qboolean waitdemo;
+	double waitdemotime;
+#endif
 } cmd_text[RESTRICT_MAX+3+MAX_SPLITS];	//max is local.
 							//RESTRICT_MAX+1 is the from sever buffer (max+2 is for second player...)
 
@@ -304,6 +308,35 @@ static void Cmd_WaitMap_f (void)
 #endif
 }
 
+#ifdef HAVE_CLIENT
+static void Cmd_WaitDemo_f(void)
+{
+	double target, timeout = 30.0;
+	char *end;
+	if (cmd_blockwait || Cmd_ExecLevel != RESTRICT_LOCAL)
+		return;
+	if ((Cmd_Argc() != 2 && Cmd_Argc() != 3) || !cls.demoplayback || cls.timedemo || !*cls.lastdemoname)
+	{
+		Con_Printf("waitdemo: expected local demo playback and waitdemo <seconds> [timeout]\n");
+		return;
+	}
+	target = strtod(Cmd_Argv(1), &end);
+	if (end == Cmd_Argv(1) || *end || !isfinite(target) || target < 0)
+		return;
+	if (Cmd_Argc() == 3)
+	{
+		timeout = strtod(Cmd_Argv(2), &end);
+		if (end == Cmd_Argv(2) || *end || !isfinite(timeout) || timeout <= 0 || timeout > 120)
+			return;
+	}
+	cmd_didwait = true;
+	cmd_text[Cmd_ExecLevel].waitattime = realtime;
+	cmd_text[Cmd_ExecLevel].waituntil = realtime + timeout;
+	cmd_text[Cmd_ExecLevel].waitdemo = true;
+	cmd_text[Cmd_ExecLevel].waitdemotime = target;
+}
+#endif
+
 /*
 lame timers. :s
 */
@@ -384,6 +417,9 @@ void Cbuf_Init (void)
 		cmd_text[level].waitframes = 0;		//FTESurf Patch 164
 		cmd_text[level].waituntil = 0;
 		cmd_text[level].waitmap = false;
+#ifdef HAVE_CLIENT
+		cmd_text[level].waitdemo = false;
+#endif
 	}
 }
 
@@ -614,6 +650,26 @@ void Cbuf_ExecuteLevel (int level)
 				break;
 			}
 		}
+#ifdef HAVE_CLIENT
+		if (cmd_text[level].waitdemo)
+		{
+			extern float demtime;
+			double target = cmd_text[level].waitdemotime;
+			if (cls.demoplayback && cls.state == ca_active && cls.demoseeking == DEMOSEEK_NOT && demtime >= target)
+				Con_Printf("waitdemo: reached %.3f at %.6f; view %.3f %.3f %.3f %.3f %.3f %.3f\n", target, demtime,
+					r_refdef.vieworg[0], r_refdef.vieworg[1], r_refdef.vieworg[2],
+					r_refdef.viewangles[0], r_refdef.viewangles[1], r_refdef.viewangles[2]);
+			else if (cls.demoplayback && realtime < cmd_text[level].waituntil)
+			{
+				cmd_text[level].waitattime = realtime;
+				break;
+			}
+			else
+				Con_Printf(CON_WARNING "waitdemo: missed %.3f (at %.6f), continuing\n", target, demtime);
+			cmd_text[level].waitdemo = false;
+			cmd_text[level].waituntil = 0;
+		}
+#endif
 		if (cmd_text[level].waituntil > realtime)
 		{
 			cmd_text[level].waitattime = realtime;
@@ -731,6 +787,9 @@ void Cbuf_ExecuteLevel (int level)
 		cmd_text[level].waitframes = 0;
 		cmd_text[level].waituntil = 0;
 		cmd_text[level].waitmap = false;
+#ifdef HAVE_CLIENT
+		cmd_text[level].waitdemo = false;
+#endif
 	}
 }
 
@@ -4953,6 +5012,9 @@ void Cmd_Init (void)
 	//FTESurf Patch 164
 	Cmd_AddCommandD ("waitms", Cmd_WaitMS_f, "Delays the rest of the command buffer by a wall-clock time.\nwaitms <milliseconds>");
 	Cmd_AddCommandD ("waitmap", Cmd_WaitMap_f, "Delays the rest of the command buffer until the client is in a map.\nwaitmap [timeout seconds, default 60] -- gives up with a warning rather than wedging the buffer.");
+#ifdef HAVE_CLIENT
+	Cmd_AddCommandD ("waitdemo", Cmd_WaitDemo_f, "During local demo playback, waits for a demo-clock timestamp without seeking or pausing.\nwaitdemo <seconds> [timeout seconds, default 30]");
+#endif
 #ifdef HAVE_CLIENT
 	Cmd_AddCommand ("cmd", Cmd_ForwardToServer_f);
 	Cmd_AddCommand ("condump", Cmd_Condump_f);

@@ -47,6 +47,7 @@ char shaders[][64] =
 	"terrain",
 	"rtlight",
 	"rq_rtlight",
+	"rtlight_group",
 	""
 };
 

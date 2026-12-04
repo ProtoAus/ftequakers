@@ -1,0 +1,78 @@
+!!argf W0=0
+!!argf W1=0
+!!argf W2=0
+!!argf W3=0
+!!argf MAPHUE=0
+!!argf MAPSAT=1
+!!cvarf hl2_colourcorrection=1
+!!cvarf hl2_colour_hue=-361
+!!cvarf hl2_colour_hue_strength=1
+#include "sys/defs.h"
+
+layout(location=0) varying vec2 tc;
+#ifdef VERTEX_SHADER
+void main()
+{
+	tc = v_texcoord;
+	gl_Position = ftetransform();
+}
+#endif
+#ifdef FRAGMENT_SHADER
+vec3 shiftHue(vec3 rgb, float degrees)
+{
+	vec4 k = vec4(0.0, -1.0/3.0, 2.0/3.0, -1.0);
+	vec4 p = mix(vec4(rgb.bg, k.wz), vec4(rgb.gb, k.xy), step(rgb.b, rgb.g));
+	vec4 q = mix(vec4(p.xyw, rgb.r), vec4(rgb.r, p.yzx), step(p.x, rgb.r));
+	float d = q.x - min(q.w, q.y);
+	float h = abs(q.z + (q.w-q.y)/(6.0*d+1e-10)) + degrees/360.0;
+	float s = d/(q.x+1e-10);
+	vec3 wheel = abs(fract(vec3(h)+vec3(0.0, 2.0/3.0, 1.0/3.0))*6.0-3.0);
+	return q.x * mix(vec3(1.0), clamp(wheel-1.0, 0.0, 1.0), s);
+}
+
+void main()
+{
+	vec4 scene = texture2D(s_screen, tc);
+	vec3 graded = vec3(0.0);
+	float weight = 0.0;
+#if LUT_COUNT > 0
+	vec3 color = clamp(scene.rgb, 0.0, 1.0);
+	float size = float(textureSize(s_lut0, 0).x);
+	vec3 uvw = (color * (size - 1.0) + 0.5) / size;
+	graded += arg_W0 * texture(s_lut0, uvw).rgb;
+	weight += arg_W0;
+#endif
+#if LUT_COUNT > 1
+	size = float(textureSize(s_lut1, 0).x);
+	uvw = (color * (size - 1.0) + 0.5) / size;
+	graded += arg_W1 * texture(s_lut1, uvw).rgb;
+	weight += arg_W1;
+#endif
+#if LUT_COUNT > 2
+	size = float(textureSize(s_lut2, 0).x);
+	uvw = (color * (size - 1.0) + 0.5) / size;
+	graded += arg_W2 * texture(s_lut2, uvw).rgb;
+	weight += arg_W2;
+#endif
+#if LUT_COUNT > 3
+	size = float(textureSize(s_lut3, 0).x);
+	uvw = (color * (size - 1.0) + 0.5) / size;
+	graded += arg_W3 * texture(s_lut3, uvw).rgb;
+	weight += arg_W3;
+#endif
+	graded /= max(1.0, weight);
+	float on = clamp(cvar_hl2_colourcorrection, 0.0, 1.0);
+	vec3 rgb = (1.0 - min(1.0, weight) * on) * scene.rgb + graded * on;
+	bool maphue = cvar_hl2_colour_hue < -360.0;
+	float hue = maphue ? arg_MAPHUE : cvar_hl2_colour_hue;
+	float strength = clamp(cvar_hl2_colour_hue_strength, 0.0, 1.0);
+	if (hue != 0.0 && strength != 0.0)
+	{
+		vec3 shifted = shiftHue(clamp(rgb, 0.0, 1.0), hue);
+		if (maphue)
+			shifted = mix(vec3(max(max(shifted.r, shifted.g), shifted.b)), shifted, arg_MAPSAT);
+		rgb = mix(rgb, shifted, strength);
+	}
+	gl_FragColor = vec4(rgb, scene.a);
+}
+#endif

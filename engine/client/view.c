@@ -417,7 +417,7 @@ qboolean V_UseSceneGamma(void)
 {
 	// Source scenes must not depend on OS gamma ramps (or brighten the HUD).
 	return vid_hardwaregamma.ival == 4 ||
-		(qrenderer == QR_OPENGL && (v_shadows.value > 0 || V_WorldIsSource()));
+		((qrenderer == QR_OPENGL || qrenderer == QR_VULKAN) && (v_shadows.value > 0 || V_WorldIsSource()));
 }
 
 qbyte		gammatable[256];	// palette is sent through this

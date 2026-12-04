@@ -393,6 +393,41 @@ cvar_t r_dither							= CVARFD	("r_dither", "1", CVAR_ARCHIVE, "FTESurf Patch 17
 cvar_t r_autoexposure_sky					= CVARFD	("r_autoexposure_sky", "1", CVAR_NOSET|CVAR_NOSAVE, "FTESurf Patch 1764 (internal): what the skybox is multiplied by -- the exposure's 1/2.2 power.");
 float r_autoexposure_value = 1;			//FTESurf Patch 1764: the eased exposure in use (linear)
 cvar_t r_autoexposure_prebloom = CVARD("r_autoexposure_prebloom", "1", "Measure the view before bloom is added (as Source does). 0 = measure the finished view, including bloom.");
+cvar_t r_autoexposure_trace = CVARD("r_autoexposure_trace", "0", "Log Source exposure samples and their application clocks for renderer comparison.");
+
+qboolean R_SourceExposureSampleDue(double now, double lastread, const vec3_t sampledorg)
+{
+	vec3_t delta;
+	if (now - lastread >= .1)
+		return true;
+	// After a teleport, the old view no longer represents what's on screen.
+	// Meter the first available frame of the new view, without waiting out
+	// the steady-state interval or stalling on an outstanding GPU read.
+	VectorSubtract(r_refdef.vieworg, sampledorg, delta);
+	return DotProduct(delta, delta) >= 256.0f * 256.0f;
+}
+
+void R_SourceExposureApply(float *target, float measured, double captured, double integrated)
+{
+	// The exposure has already eased toward the old target through
+	// 'integrated'. Correct only that elapsed interval, so the new sample
+	// starts influencing exposure at capture, not at GPU readback.
+	double age = bound(0.0, integrated - captured, 0.25);
+	r_autoexposure_value += (measured - *target) * (1 - exp(-max(0, r_autoexposure_rate.value) * age));
+	*target = measured;
+}
+
+void R_SourceExposureTrace(const char *renderer, const char *phase, double sampleclock, float sampledexposure, float target)
+{
+	if (r_autoexposure_trace.ival)
+	{
+		extern float demtime;
+		Con_Printf("[ae] %s %s f=%d demo=%.6f realtime=%.6f sample=%.6f sampled=%.6f current=%.6f target=%.6f fixed=%.6f view=%.1f %.1f %.1f\n",
+			renderer, phase, host_framecount, cls.demoplayback ? demtime : -1.0,
+			realtime, sampleclock, sampledexposure, r_autoexposure_value, target, r_exposure.value,
+			r_refdef.vieworg[0], r_refdef.vieworg[1], r_refdef.vieworg[2]);
+	}
+}
 static cvar_t r_fog_exposure = CVARD("r_fog_exposure", "1", "Scale fog colour with Source HDR exposure. 0 = leave the map's fog colour unscaled.");
 
 void R_ExposedFogColour(vec3_t out)
@@ -1692,6 +1727,7 @@ void Renderer_Init(void)
 	Cvar_Register(&r_autoexposure_minavg, GRAPHICALNICETIES);
 	Cvar_Register(&r_autoexposure_hdrsat, GRAPHICALNICETIES);	//FTESurf Patch 1775
 	Cvar_Register(&r_autoexposure_prebloom, GRAPHICALNICETIES);
+	Cvar_Register(&r_autoexposure_trace, GRAPHICALNICETIES);
 	Cvar_Register(&r_fog_exposure, GRAPHICALNICETIES);
 	Cvar_Register(&r_fog_radial, GRAPHICALNICETIES);
 	Cvar_Register(&r_autoexposure_current, GRAPHICALNICETIES);

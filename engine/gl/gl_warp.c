@@ -254,7 +254,11 @@ static void R_LoadSky(const char *sky)
 			forcedsky = R_RegisterShader(shadername, 0,
 				"{\n"
 					"sort sky\n"
-					"program defaultsky#EQUI\n"
+					"if $vulkan\n"
+						"program vmt/skyequi\n"
+					"else\n"
+						"program defaultsky#EQUI\n"
+					"endif\n"
 					"{\n"
 						"if !$unmaskedsky\n"	/* Q2/HL require the skybox to not draw over geometry, shouldn't we force it? --eukara */
 							"depthwrite\n"
@@ -281,7 +285,11 @@ static void R_LoadSky(const char *sky)
 				forcedsky = R_RegisterShader(shadername, 0,
 					"{\n"
 						"sort sky\n"
-						"program defaultskybox\n"
+						"if $vulkan\n"
+						"program vmt/skycube\n"
+						"else\n"
+							"program defaultskybox\n"
+						"endif\n"
 						"{\n"
 							"if !$unmaskedsky\n"	/* Q2/HL require the skybox to not draw over geometry, shouldn't we force it? --eukara */
 								"depthwrite\n"
@@ -714,6 +722,16 @@ qboolean R_DrawSkyroom(shader_t *skyshader)
 		r_skyroom_boxdrawn = false;
 		Surf_DrawWorld ();
 		R_ViewStatsLeave(r_refdef.recurse, vst0, vsd0, 4);
+		{
+			extern cvar_t r_capturelog;
+			if (r_capturelog.ival && (qrenderer == QR_OPENGL || qrenderer == QR_VULKAN))
+				Con_Printf("[capture] %s skyroom parent=%i kind=%i %ix%i cluster=%i area=%i fog=%s density=%g start=%g alpha=%g rgb=%g,%g,%g\n",
+					qrenderer == QR_VULKAN ? "VK" : "GL", oldrefdef.recurse, oldrefdef.capturekind,
+					(int)r_refdef.pxrect.width, (int)r_refdef.pxrect.height, r_viewcluster, r_viewarea,
+					cl.fog[FOGTYPE_SKYROOM].density ? "authored" : "inherited",
+					r_refdef.globalfog.density, r_refdef.globalfog.depthbias, r_refdef.globalfog.alpha,
+					r_refdef.globalfog.colour[0], r_refdef.globalfog.colour[1], r_refdef.globalfog.colour[2]);
+		}
 	}
 
 	r_viewarea = oldarea;

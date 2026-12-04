@@ -23,6 +23,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 
 #ifdef GLQUAKE
 #include "glquake.h"
+#include "gl_draw.h"
 #include "r_latewarp.h"	//FTESurf Patch 1914
 #include "renderque.h"
 #include "shader.h"
@@ -2824,6 +2825,16 @@ texid_t R_RenderPostProcess (texid_t sourcetex, texid_t sourcedepth, int type, s
 {
 	if (r_refdef.flags & type)
 	{
+		extern cvar_t r_capturelog;
+		if (r_capturelog.ival && !r_refdef.recurse && TEXVALID(sourcetex))
+		{
+			const char *pass = type == RDF_COLOURCORRECT ? "colour-grade" : type == RDF_ANTIALIAS ? "fxaa" :
+				type == RDF_SCENEGAMMA ? "scene-gamma" : type == RDF_WATERWARP ? "water-warp" : "custom";
+			Con_Printf("[capture] GL post %s %ix%i -> %ix%i\n", pass, sourcetex->width, sourcetex->height,
+				(int)((r_refdef.vrect.width * vid.pixelwidth) / vid.width), (int)((r_refdef.vrect.height * vid.pixelheight) / vid.height));
+			if (type == RDF_WATERWARP && shader && !strncmp(shader->name, "ftesurf/uw/", 11) && R2D_ImageReady(shader))
+				Con_Printf("[capture] GL source-overlay %s\n", shader->name);
+		}
 		r_refdef.flags &= ~type;
 
 		if (r_refdef.flags & RDF_ALLPOSTPROC)
@@ -3253,6 +3264,14 @@ void GLR_RenderView (void)
 			r_refdef.globalfog.density = 0;
 	}
 
+	{
+		extern cvar_t r_capturelog;
+		if (r_capturelog.ival && !r_refdef.recurse && !(r_refdef.flags & RDF_NOWORLDMODEL) &&
+			cl.worldmodel && (cl.worldmodel->engineflags & MDLF_SOURCEBSP))
+			Con_Printf("[capture] GL source-water immersed=%i authored-fog=%i density=%g\n",
+				!!(r_refdef.flags & RDF_UNDERWATER), r_refdef.sourcewaterfog, r_refdef.globalfog.density);
+	}
+
 	if (!(r_refdef.flags & RDF_NOWORLDMODEL))
 	{
 		//FTESurf Patch 1459: r_postprocess 0 (the gfx menu's Post-process row) draws the scene as rendered:
@@ -3528,6 +3547,12 @@ void GLR_RenderView (void)
 
 		oldfbo = GLBE_FBO_Update(&fbo_gameview, fboflags, &sourcetex, 1, sourcedepth, vid.fbpwidth, vid.fbpheight, 0);
 		GLBE_SceneMSAA_Begin(sourcetex, sourcedepth, msaakey * 1024 + fmt);
+		{
+			extern cvar_t r_capturelog;
+			if (r_capturelog.ival && !r_refdef.recurse && !(r_refdef.flags & RDF_NOWORLDMODEL) && TEXVALID(sourcetex))
+				Con_Printf("[capture] GL scene-target %ux%u precision=%s\n", sourcetex->width, sourcetex->height,
+					sourcetex->format == PTI_RGBA16F ? "fp16" : "non-fp16");
+		}
 		dofbo = true;
 	}
 	else if (vid.framebuffer)
@@ -3672,6 +3697,10 @@ void GLR_RenderView (void)
 					R2D_Flush();
 				GLR_AutoExposureFrame(rtview);
 			}
+			extern cvar_t r_capturelog;
+			if (r_capturelog.ival && !r_refdef.recurse && TEXVALID(sourcetex))
+				Con_Printf("[capture] GL post bloom %ix%i -> %ix%i\n", sourcetex->width, sourcetex->height,
+					(int)((r_refdef.vrect.width * vid.pixelwidth) / vid.width), (int)((r_refdef.vrect.height * vid.pixelheight) / vid.height));
 			R_BloomBlend(sourcetex, r_refdef.vrect.x, r_refdef.vrect.y, r_refdef.vrect.width, r_refdef.vrect.height);
 		}
 	}

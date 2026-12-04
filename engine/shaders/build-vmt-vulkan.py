@@ -44,12 +44,36 @@ def compile_shader(name, text, directory, packer):
 def main():
     sources = ROOT / 'vulkan'
     programs = {f'vmt/{p.stem}': p.read_text() for p in sorted((sources / 'vmt').glob('*.glsl'))}
+    for name in ('vmt/lightmapped', 'vmt/transition'):
+        programs[f'{name}_propsun'] = programs[name].replace('!!samps ', '!!samps 1 ', 1).replace(
+            '#include "sys/defs.h"', '#define SOURCE_PROP_SUN\n#define SOURCE_SUN_DEBUG\n#include "sys/defs.h"\n#include "sys/source_propsun.h"', 1)
+    programs['vmt/vertexlit_inst'] = programs['vmt/vertexlit'].replace(
+        '#include "sys/defs.h"', '#define SOURCE_RIGID_INSTANCING\n#include "sys/defs.h"', 1)
+    # A specialization constant alone doesn't remove the shadow sampler's
+    # static use. The unshadowed pipeline has no depth-comparison binding.
+    rtlight = (sources / 'rtlight.glsl').read_text()
+    if rtlight.splitlines()[0].split().count('shadowmap') != 1:
+        raise ValueError('Expected one shadowmap sampler in rtlight')
+    unshadowed = rtlight.replace(' shadowmap ', ' ', 1).replace(
+        '#include "sys/defs.h"', '#define NO_SHADOWMAP\n#include "sys/defs.h"', 1)
+    programs['rtlight_unshadowed'] = unshadowed
+    for name, text in (('rtlight_source', unshadowed),
+                       ('rtlight_group_source', (sources / 'rtlight_group.glsl').read_text())):
+        programs[name] = text.replace('#include "sys/defs.h"',
+                                      '#define SOURCE_RT_WORLD_BASIS\n#include "sys/defs.h"', 1)
     template = (sources / 'vmt' / 'water.template').read_text()
     for name, animate in (('water', False), ('wateranim', True)):
         bump = 'bumpanim:2DArray=3' if animate else 'normalmap'
         programs[f'vmt/{name}'] = (f'!!samps refr=0 refl=1 depth=2 {bump} reflectcube\n' +
                                  template.replace('/* WATER_VARIANT */', '#define WATER_ANIM' if animate else ''))
-    for name in ('ftesurf_snow', 'sourcealphadepth', 'ftesurf_paint', 'ftesurf_rampwear_v2'):
+    # Match the number of actual 3D LUTs. An inactive sampler cannot take
+    # the usual 2D fallback; do not declare descriptors for absent LUT passes.
+    ccorrect = (sources / 'vmt' / 'ccorrect.template').read_text()
+    for count in range(5):
+        samplers = ' '.join(['screen=0'] + [f'lut{i}:3D={i + 1}' for i in range(count)])
+        programs[f'vmt/ccorrect{count}'] = f'!!samps {samplers}\n' + ccorrect.replace(
+            '#include "sys/defs.h"', f'#define LUT_COUNT {count}\n#include "sys/defs.h"', 1)
+    for name in ('ftesurf_snow', 'sourcealphadepth', 'ftesurf_paint', 'ftesurf_rampwear_v2', 'ftesurf_scenegamma', 'source_sun_debug'):
         programs[name] = (sources / f'{name}.glsl').read_text()
     with tempfile.TemporaryDirectory(prefix='vk-vmt-') as tmp:
         directory = Path(tmp)

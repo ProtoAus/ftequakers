@@ -8717,6 +8717,9 @@ static qboolean GLBE_GenerateBatchTextures(batch_t *batch, shader_t *bs)
 			else
 			{
 				GLBE_CaptureLog(batch, cs, (cf & SHADER_HASREFRACTDEPTH)?"refract+depth":"refract", cb);
+				if (GLBE_CaptureLogging())
+					Con_Printf("[capture] GL refract target %ix%i, 1 samples, depth=%u\n",
+						r_refdef.pxrect.width, r_refdef.pxrect.height, !!(cf & SHADER_HASREFRACTDEPTH));
 				BE_StampCapture(BE_CAPREFR);
 				if (cf & SHADER_HASREFRACTDEPTH)
 					BE_StampCapture(BE_CAPDEPTH);

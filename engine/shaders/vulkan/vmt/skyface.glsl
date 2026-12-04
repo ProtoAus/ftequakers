@@ -13,6 +13,8 @@ void main()
 #ifdef FRAGMENT_SHADER
 void main()
 {
-	gl_FragColor = vec4(texture2D(s_diffuse, tc).rgb, 1.0);
+	// GL's six-face mesh supplies the same per-view exposure as vertex
+	// colour. Do not add fog here: that GL path draws its faces unfogged.
+	gl_FragColor = vec4(texture2D(s_diffuse, tc).rgb * e_unlit_exposure, 1.0);
 }
 #endif

@@ -77,21 +77,24 @@ void main ()
 	gl_Position = skeletaltransform_wnst(w,n,s,t);
 	tc = v_texcoord;	//pass the texture coords straight through
 	vec3 lightminusvertex = (m_modelinv*vec4(l_lightposition,1.0)).xyz - w.xyz;
-	if (true)//BUMP || SPECULAR)
-	{
-		//the light direction relative to the surface normal, for bumpmapping.
-		lightvector.x = dot(lightminusvertex, s.xyz);
-		lightvector.y = dot(lightminusvertex, t.xyz);
-		lightvector.z = dot(lightminusvertex, n.xyz);
-	}
-	else
-		lightvector = lightminusvertex;
+#ifdef SOURCE_RT_WORLD_BASIS
+	// Match OpenGL's Source realtime path: radius and attenuation are
+	// in world units, including on non-uniformly scaled Source props.
+	mat3 basis = mat3(m_model[0].xyz, m_model[1].xyz, m_model[2].xyz);
+	vec3 lensq = vec3(dot(basis[0], basis[0]), dot(basis[1], basis[1]), dot(basis[2], basis[2]));
+	n = normalize(basis * (n / max(lensq, vec3(1e-8))));
+	s = normalize(basis * s);
+	t = normalize(basis * t);
+	lightminusvertex = basis * lightminusvertex;
+#endif
+	lightvector = vec3(dot(lightminusvertex, s), dot(lightminusvertex, t), dot(lightminusvertex, n));
 	if (SPECULAR || OFFSETMAPPING || REFLECTCUBEMASK)
 	{
-		vec3 eyeminusvertex = e_eyepos - w.xyz;
-		eyevector.x = dot(eyeminusvertex, s.xyz);
-		eyevector.y = dot(eyeminusvertex, t.xyz);
-		eyevector.z = dot(eyeminusvertex, n.xyz);
+		vec3 ev = e_eyepos - w.xyz;
+#ifdef SOURCE_RT_WORLD_BASIS
+		ev = basis * ev;
+#endif
+		eyevector = vec3(dot(ev, s), dot(ev, t), dot(ev, n));
 	}
 	if (REFLECTCUBEMASK)
 	{
@@ -100,7 +103,11 @@ void main ()
 		invsurface[2] = v_normal;
 	}
 
-	if (arg_pcf || arg_spot || arg_cube)
+	if (arg_spot || arg_cube
+#ifndef NO_SHADOWMAP
+		|| arg_pcf
+#endif
+	)
 	{
 		//for texture projections/shadowmapping on dlights
 		vtexprojcoord = l_cubematrix*m_model*vec4(w.xyz, 1.0);
@@ -128,7 +135,7 @@ float RayQueryFilter(void)
 //TODO: filter it through blended stuff, and alpha-tested stuff.
 	return float(rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT);
 }
-#else
+#elif !defined(NO_SHADOWMAP)
 //uniform vec4 l_shadowmapproj; //light projection matrix info
 //uniform vec2 l_shadowmapscale;	//xy are the texture scale, z is 1, w is the scale.
 vec3 ShadowmapCoord(void)
@@ -317,7 +324,7 @@ void main ()
 
 #ifdef RAY_QUERY
 	colorscale *= RayQueryFilter();
-#else
+#elif !defined(NO_SHADOWMAP)
 	if (arg_pcf)
 	{
 		/*filter the light by the shadowmap. logically a boolean, but we allow fractions for softer shadows*/

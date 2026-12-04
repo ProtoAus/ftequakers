@@ -1,4 +1,5 @@
 #include "quakedef.h"
+#include "r_suncascade.h"
 
 /*
 room for improvement:
@@ -177,7 +178,7 @@ static cvar_t r_shadows_slots_debug			= CVARD("r_shadows_slots_debug", "0", "Pri
 //and they can't both own the cells.  slots > 1 wins (lamp shadows were the opt-in feature); cascades
 //apply only at slots == 1.  cascades == 1 is the legacy single map, bit-identical.
 //CVAR_SHADERSYSTEM for the same reason as r_shadows_slots: it sets FAKESHADOWS_COUNT (array sizes).
-#define SH_MAX_CASCADES 4	/*the sun-cascade cell grid (Sh_CascadeCellRect) is 2x2 = four cells*/
+#define SH_MAX_CASCADES R_SUN_MAX_CASCADES
 cvar_t r_shadows_cascades					= CVARFD("r_shadows_cascades", "4", CVAR_SHADERSYSTEM, "r_shadows 2 sun cascade count (only when r_shadows_slots is 1; FTESurf Patch 1762: default 4, and on a Source map the only atlas that runs). 1 = classic single map. 2-4 = sharp near shadows AND long range; the near cascade packs many more texels per qu than the single map. Ignored while r_shadows_slots > 1.");
 static cvar_t r_shadows_cascade_dist		= CVARD("r_shadows_cascade_dist", "2048", "Radius (qu) of the OUTERMOST sun cascade around the camera. Inner cascades are r_shadows_cascade_ratio smaller each; bigger = longer shadow range but each cascade covers more ground (less dense).");
 static cvar_t r_shadows_cascade_ratio		= CVARD("r_shadows_cascade_ratio", "3", "Size step between adjacent sun cascades: each inner cascade is 1/this the radius of the next one out. Higher = a tighter/denser near cascade but a bigger jump in resolution between cascades.");
@@ -244,7 +245,7 @@ static cvar_t r_shadows_propshadows_suncast	= CVARD("r_shadows_propshadows_sunca
 static cvar_t r_shadows_propshadows_suntrace	= CVARD("r_shadows_propshadows_suntrace", "1", "r_shadows 2 propshadows: classify a caster as in-shade by TRACING toward the sun when the map has no SUNVIS/deluxemap bake to answer with. Costs one extra world trace per caster per frame and needs no compile flags. 0 = old behaviour (an unbaked map cannot classify, so casters keep both a sun shadow and a lamp shadow).");
 //---------------------------------------------------------------------------------------------------
 
-static void Sh_DrawEntLighting(dlight_t *light, vec3_t colour, qbyte *pvs);
+static void Sh_DrawEntLighting(dlight_t *light, vec3_t colour, qbyte *pvs, qboolean shadowless);
 
 static pvsbuffer_t	lvisb, lvisb2;
 
@@ -3155,20 +3156,7 @@ static qboolean fs_slotsmooth[MAX_FAKESHADOW_SLOTS];/*false = no previous value 
 //keeps shadow edges from crawling: a world point must hash to the same texel every frame.
 static void Sh_OrthoAlignToPoint(dlight_t *dl, const vec3_t centre, int smsize)
 {
-	vec3_t neworg;
-	double dot, scale;
-	int i;
-	VectorCopy(centre, neworg);
-	scale = 2.0*dl->radius/smsize;
-	for (i = 0; i < 3; i++)
-	{
-		dot = DotProduct_Double(neworg, dl->axis[i]);
-		dot /= scale;
-		dot = round(dot)-dot;
-		dot *= scale;
-		VectorMA(neworg, dot, dl->axis[i], neworg);
-	}
-	VectorCopy(neworg, dl->origin);
+	R_SnapShadowOrigin(dl->origin, centre, dl->axis, dl->radius, smsize);
 }
 
 static int Sh_DirBucketId(const vec3_t d)
@@ -3698,17 +3686,8 @@ static void Sh_GenerateFakeShadowsAtlas(dlight_t *l, int slots, int txsize)
 }
 
 //nettest P114: sun cascades =========================================================================
-//Equal cells in a 2x2 grid (each half the texture).  Cascades get EQUAL texels on purpose: the near
-//cascade's density comes from its ortho box SHRINKING to a few hundred units, not from a bigger cell.
-static void Sh_CascadeCellRect(int idx, int n, int txsize, int *ox, int *oy, int *osize)
-{
-	int h = txsize/2;
-	if (n <= 1)
-		{ *ox = 0; *oy = 0; *osize = txsize; return; }
-	*osize = h;
-	*ox = (idx & 1) ? h : 0;
-	*oy = (idx & 2) ? h : 0;
-}
+// Equal texels per cell; each smaller box improves density instead of getting a larger quadrant.
+#define Sh_CascadeCellRect R_SunCascadeCellRect
 
 //Render N nested SUN cascades into cells of ONE texture.  Built on the same one-Begin, per-cell-viewport
 //skeleton as Sh_GenerateFakeShadowsAtlas (BeginShadowMap clears the whole texture, so it must be called
@@ -4113,7 +4092,7 @@ static void Sh_CascadeClip(dlight_t *l, const vec3_t org, float radius, float od
 	vec3_t t3;
 	VectorNegate(l->axis[0], t3);
 	Matrix4x4_CM_LightMatrixFromAxis(view, l->axis[2], l->axis[1], t3, org);
-	Matrix4x4_CM_Orthographic(proj, -radius, radius, radius, -radius, -odepth, odepth);
+	R_SunCascadeProjection(proj, radius, odepth);
 	Matrix4_Multiply(proj, view, mvp);
 	VectorCopy(x, v);
 	v[3] = 1;
@@ -4178,7 +4157,7 @@ static qboolean Sh_GenerateCascadeAtlas(dlight_t *l, int cascades, int txsize, i
 		due = 0;
 		for (s = 0; s < cascades; s++)
 		{
-			float radius = max(16.0f, outer / (float)pow(ratio, (double)(cascades-1-s)));
+			float radius = R_SunCascadeRadius(outer, ratio, cascades, s);
 			vec3_t d;
 			VectorSubtract(r_origin, sh_maincascades.eye[s], d);
 			if (s < nfar || s - nfar == turn || DotProduct(d, d) > radius*radius*mv*mv)
@@ -4214,7 +4193,7 @@ static qboolean Sh_GenerateCascadeAtlas(dlight_t *l, int cascades, int txsize, i
 		for (s = max(0, r_shadows_staticworld_first.ival); s < cascades; s++)
 		{
 			shstaticworld_t *w = &sh_staticworld[s];
-			float radius = max(16.0f, outer / (float)pow(ratio, (double)(cascades-1-s)));
+			float radius = R_SunCascadeRadius(outer, ratio, cascades, s);
 			float odepth = max(radius, r_shadows_distance.value), clip[2], f[2];
 			int sm, size, k;
 			qboolean fits = false;
@@ -4263,7 +4242,7 @@ static qboolean Sh_GenerateCascadeAtlas(dlight_t *l, int cascades, int txsize, i
 				l->radius = radius * size / (float)sm;
 				VectorCopy(org, l->origin);	//the new anchor (Sh_OrthoAlignToPoint's centre)
 				r_shadow_orthodepth = odepth;
-				Matrix4x4_CM_Orthographic(cproj, -l->radius, l->radius, l->radius, -l->radius, -odepth, odepth);
+				R_SunCascadeProjection(cproj, l->radius, odepth);
 				memcpy(r_refdef.m_projection_std, cproj, sizeof(cproj));
 				memcpy(r_refdef.m_projection_view, cproj, sizeof(cproj));
 				if (!GLBE_BeginShadowMap(4+s, size, size, fmt, &rfbo))
@@ -4353,8 +4332,7 @@ static qboolean Sh_GenerateCascadeAtlas(dlight_t *l, int cascades, int txsize, i
 
 		//concentric radius: the last cascade is `outer`, each inner one 1/ratio of the next.  So cascade
 		//s has radius outer / ratio^(cascades-1-s) -- geometric from a tight near box to the full reach.
-		radius = outer / (float)pow(ratio, (double)(cascades-1-s));
-		if (radius < 16.0f) radius = 16.0f;
+		radius = R_SunCascadeRadius(outer, ratio, cascades, s);
 
 		l->radius = radius;
 		//CENTRE ON THE CAMERA, not ahead of it: the box then does not move when the view rotates (only when
@@ -4370,7 +4348,7 @@ static qboolean Sh_GenerateCascadeAtlas(dlight_t *l, int cascades, int txsize, i
 		//receiver is not pancaked onto it in the tight cascades and r_shadows_throwfade can fade its long throw there too;
 		//GLBE_SelectDLight builds the receiver's matrix from the same r_shadow_orthodepth.
 		r_shadow_orthodepth = max(radius, r_shadows_distance.value);
-		Matrix4x4_CM_Orthographic(r_refdef.m_projection_std, -l->radius, l->radius, l->radius, -l->radius, -r_shadow_orthodepth, r_shadow_orthodepth);
+		R_SunCascadeProjection(r_refdef.m_projection_std, l->radius, r_shadow_orthodepth);
 		memcpy(r_refdef.m_projection_view, r_refdef.m_projection_std, sizeof(r_refdef.m_projection_view));
 
 		sh_fakecell_active = true;
@@ -4449,6 +4427,11 @@ static qboolean Sh_GenerateCascadeAtlas(dlight_t *l, int cascades, int txsize, i
 	GL_ViewportUpdate();
 
 	Sh_CascadeEpilogue(l, sundir, txsize);
+	{
+		extern cvar_t r_capturelog;
+		if (r_capturelog.ival && !r_refdef.recurse)
+			Con_Printf("[capture] GL shadow cascades=%i atlas=%i redraw=%x\n", cascades, txsize, due);
+	}
 	return true;
 }
 
@@ -4485,7 +4468,7 @@ static void Sh_SkyroomCascades(dlight_t *l, int cascades, int txsize)
 	qboolean worldcast = nothrowfade && Sh_SunWorldMesh();
 	float outer = max(64.0f, r_shadows_cascade_dist.value);
 	float ratio = bound(1.5f, r_shadows_cascade_ratio.value, 8.0f);
-	float nearest = max(16.0f, outer / (float)pow(ratio, (double)(cascades-1)));
+	float nearest = R_SunCascadeRadius(outer, ratio, cascades, 0);
 	uploadfmt_t fmt = Sh_ShadowDepthFormat();
 	vec3_t sundir, d;
 	int cx, cy, csize;
@@ -6173,7 +6156,7 @@ static void Sh_DrawShadowMapLight(dlight_t *l, vec3_t colour, vec3_t axis[3], qb
 	BE_SelectEntity(&r_worldentity);
 
 	BE_SelectMode(BEM_LIGHT);
-	Sh_DrawEntLighting(l, colour, vvis);
+	Sh_DrawEntLighting(l, colour, vvis, false);
 
 }
 
@@ -6187,7 +6170,7 @@ qboolean GLBE_QueueSourceLight(dlight_t *light, const vec3_t colour);
 void GLBE_FlushSourceLights(const qbyte *vis);
 #endif
 
-static void Sh_DrawEntLighting(dlight_t *light, vec3_t colour, qbyte *pvs)
+static void Sh_DrawEntLighting(dlight_t *light, vec3_t colour, qbyte *pvs, qboolean shadowless)
 {
 	int tno;
 	texture_t *tex;
@@ -6244,7 +6227,10 @@ static void Sh_DrawEntLighting(dlight_t *light, vec3_t colour, qbyte *pvs)
 #endif
 #ifdef VKQUAKE
 		case QR_VULKAN:
-			VKBE_BaseEntTextures(pvs, NULL);
+			if (shadowless)
+				VKBE_SourceLightEntities(light, colour, pvs);
+			else
+				VKBE_BaseEntTextures(pvs, NULL);
 			break;
 #endif
 #ifdef D3D9QUAKE
@@ -6696,7 +6682,7 @@ static qboolean Sh_DrawStencilLight(dlight_t *dl, vec3_t colour, vec3_t axis[3],
 			//end stencil writing.
 
 			BE_SelectMode(BEM_LIGHT);
-			Sh_DrawEntLighting(dl, colour, vvis);
+			Sh_DrawEntLighting(dl, colour, vvis, false);
 			qglDisable(GL_STENCIL_TEST);
 			qglStencilFunc( GL_ALWAYS, 0, ~0 );
 		}
@@ -6735,7 +6721,7 @@ static qboolean Sh_DrawStencilLight(dlight_t *dl, vec3_t colour, vec3_t axis[3],
 
 		/*draw the light*/
 		BE_SelectMode(BEM_LIGHT);
-		Sh_DrawEntLighting(dl, colour, vvis);
+		Sh_DrawEntLighting(dl, colour, vvis, false);
 
 		/*okay, no more stencil stuff*/
 		IDirect3DDevice9_SetRenderState(pD3DDev9, D3DRS_STENCILENABLE, false);
@@ -6854,7 +6840,7 @@ static void Sh_DrawShadowlessLight(dlight_t *dl, vec3_t colour, vec3_t axis[3], 
 		lshaderflags |= LSHADER_SPOT;
 	BE_SelectDLight(dl, colour, axis, lshaderflags);
 	BE_SelectMode(BEM_LIGHT);
-	Sh_DrawEntLighting(dl, colour, vvis);
+	Sh_DrawEntLighting(dl, colour, vvis, lshaderflags == LSHADER_STANDARD);
 }
 
 void Sh_DrawCrepuscularLight(dlight_t *dl, float *colours)
@@ -7446,6 +7432,13 @@ void Sh_DrawLights(qbyte *vis)
 		else
 			axis = dl->axis;
 
+#ifdef VKQUAKE
+		// A projected, shadowed or special light may change render pass, stencil or scissor.
+		if (qrenderer == QR_VULKAN && ((dl->flags & (LFLAG_ORTHO | LFLAG_CREPUSCULAR)) ||
+			(dl->flags & (LFLAG_SOURCE_RT | LFLAG_NOSHADOWS)) != (LFLAG_SOURCE_RT | LFLAG_NOSHADOWS) ||
+			dl->fov || TEXLOADED(dl->cubetexture)))
+			VKBE_SourceLightBarrier();
+#endif
 		if (dl->flags & LFLAG_ORTHO)
 		{
 			vec3_t saveorg = {dl->origin[0], dl->origin[1], dl->origin[2]};

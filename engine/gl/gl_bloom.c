@@ -50,6 +50,7 @@ cvar_t		r_bloom = CVARAFD("r_bloom", "0", "gl_bloom", CVAR_ARCHIVE, "Enables blo
 cvar_t		r_bloom_mapscale = CVARD("r_bloom_mapscale", "1", "FTESurf Patch 1723: the map's own bloom scale (Source env_tonemap_controller SetBloomScale), set by the game at map load; multiplies r_bloom.");
 cvar_t		r_bloom_retain = CVARD("r_bloom_retain", "1", "How much of the regular scene to retain when bloom is active.");
 cvar_t		r_bloom_filter = CVARD("r_bloom_filter", "0.7 0.7 0.7", "Controls how bright the image must get before it will bloom (3 separate values, in RGB order).");
+static cvar_t	r_bloom_luma = CVARD("r_bloom_luma", "1", "Filter bloom by luminance to preserve hue. 0 uses the legacy per-channel cut.");
 cvar_t		r_bloom_size = CVARD("r_bloom_size", "4", "Target bloom kernel size (assuming a video width of 320).");
 cvar_t		r_bloom_downsize = CVARD("r_bloom_downsize", "0", "Technically more correct with a value of 1, but you probably won't notice.");
 cvar_t		r_bloom_initialscale = CVARD("r_bloom_initialscale", "1", "Initial scaling factor for bloom. should be either 1 or 0.5");
@@ -87,6 +88,7 @@ void R_BloomRegister(void)
 	Cvar_Register (&r_bloom_mapscale, "bloom");	//FTESurf Patch 1723
 	Cvar_Register (&r_bloom_retain, "bloom");
 	Cvar_Register (&r_bloom_filter, "bloom");
+	Cvar_Register (&r_bloom_luma, "bloom");
 	Cvar_Register (&r_bloom_size, "bloom");
 	Cvar_Register (&r_bloom_downsize, "bloom");
 	Cvar_Register (&r_bloom_initialscale, "bloom");
@@ -201,6 +203,7 @@ qboolean R_CanBloom(void)
 #ifdef VKQUAKE
 #include "../vk/vkrenderer.h"
 struct vk_rendertarg vk_rt_bloom[2][MAXLEVELS], vk_rt_filter;
+static struct vk_rendertarg vk_rt_bloom_downsample[MAXLEVELS];
 void VK_R_BloomBlend (texid_t source, int x, int y, int w, int h)
 {
 	int i;
@@ -215,8 +218,8 @@ void VK_R_BloomBlend (texid_t source, int x, int y, int w, int h)
 	if (!w || !h)
 		return;
 
-	/*update textures if we need to resize them*/
-	R_SetupBloomTextures(w, h);
+	/*Bloom resolution is based on scene pixels, not the logical 2D rect.*/
+	R_SetupBloomTextures(source->width, source->height);
 
 	if (R2D_Flush)
 		R2D_Flush();
@@ -234,21 +237,19 @@ void VK_R_BloomBlend (texid_t source, int x, int y, int w, int h)
 
 	for (pixels = 1, i = 0; pixels < targetpixels && i < MAXLEVELS; i++, pixels <<= 1)
 	{
-		//downsize the blur, for added accuracy
-		/*if (i > 0 && r_bloom_downsize.ival)
+		// Match the optional GL downsample of the preceding blurred level.
+		if (i > 0 && r_bloom_downsize.ival)
 		{
-			//simple downscale that multiple times
-			VKBE_RT_Gen(&vk_rt_bloom[0][i], texwidth[i], texheight[i], false);
-			VKBE_RT_Begin(&vk_rt_bloom[0][i]);
-			vk.sourcecolour = source;
-
-			R2D_ScalePic(0, vid.height, vid.width, -(int)vid.height, bloomrescale);
-			if (R2D_Flush)
-				R2D_Flush();
-			intex = &vk_rt_bloom[0][i];
+			struct vk_rendertarg *downsample = &vk_rt_bloom_downsample[i];
+			VKBE_RT_Gen(downsample, NULL, texwidth[i], texheight[i], false, RT_IMAGEFLAGS);
+			VKBE_RT_Begin(downsample);
+			vk.sourcecolour = intex;
+			R2D_ScalePic(0, 0, vid.width, vid.height, bloomrescale);
+			VKBE_RT_End(downsample);
+			intex = &downsample->q_colour;
 			r_worldentity.glowmod[0] = 1.0 / intex->width;
 		}
-		else*/
+		else
 			r_worldentity.glowmod[0] = 2.0 / intex->width;
 
 		r_worldentity.glowmod[1] = 0;
@@ -290,6 +291,7 @@ void VK_R_BloomShutdown(void)
 	{
 		VKBE_RT_Gen(&vk_rt_bloom[0][i], NULL, 0, 0, false, RT_IMAGEFLAGS);
 		VKBE_RT_Gen(&vk_rt_bloom[1][i], NULL, 0, 0, false, RT_IMAGEFLAGS);
+		VKBE_RT_Gen(&vk_rt_bloom_downsample[i], NULL, 0, 0, false, RT_IMAGEFLAGS);
 	}
 	VKBE_RT_Gen(&vk_rt_filter, NULL, 0, 0, false, RT_IMAGEFLAGS);
 

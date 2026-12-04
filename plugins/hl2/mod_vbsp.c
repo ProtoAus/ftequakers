@@ -2381,11 +2381,15 @@ static void VBSP_LoadColourCorrection(model_t *loadmodel, const qbyte *entdata, 
 		different on screen with the grade "on".
 		*/
 		Q_snprintfz(cc_script, sizeof(cc_script),
-			"\tprogram \"vmt/ccorrect%s\"\n"
+			"\tif $vulkan\n"
+			"\t\tprogram \"vmt/ccorrect%d%s\"\n"
+			"\telse\n"
+			"\t\tprogram \"vmt/ccorrect%s\"\n"
+			"\tendif\n"
 			"\t{\n\t\tmap $sourcecolour\n\t\tnodepthtest\n\t}\n"
 			"%s"
 			"}\n",
-			args, passes);
+			cc_n, args, args, passes);
 	}
 
 	cvarfuncs->ForceSetString("r_colourcorrection", cc_shader);

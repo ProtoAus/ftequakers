@@ -45,6 +45,9 @@ extern cvar_t r_noaliasshadows;
 extern cvar_t r_lodscale, r_lodbias;
 extern cvar_t r_model_mincoverage;	//nettest Patch 100: screen-coverage entity cull
 extern cvar_t r_batchsort;	//FTESurf Patch 831
+#if defined(VKQUAKE) && defined(RTLIGHTS)
+extern qboolean VKBE_SourceAliasBatches(unsigned int entindex, entity_t *ent, batch_t **batches);
+#endif
 
 extern cvar_t gl_ati_truform;
 extern cvar_t r_vertexdlights;
@@ -4401,6 +4404,10 @@ void BE_GenModelBatches(batch_t **batches, const dlight_t *dl, unsigned int bemo
 			case mod_alias:
 				if (r_drawentities.ival == 3)
 					continue;
+#if defined(VKQUAKE) && defined(RTLIGHTS)
+				if (bemode == BEM_LIGHT && qrenderer == QR_VULKAN && VKBE_SourceAliasBatches(i, ent, batches))
+					break;
+#endif
 				R_GAlias_GenerateBatches(ent, batches);
 				break;
 			case mod_sprite:
