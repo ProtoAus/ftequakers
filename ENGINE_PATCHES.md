@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2126 — Load Source maps faster
+
+**Problem.** Native release builds omitted optimization flags for the HL2 plugin. Lightmap loading also applied the same transfer function independently to millions of RGBExp32 samples.
+
+**Change.** Optimize the release HL2 plugin. Large light lumps reuse a loader-owned channel table across ordinary conversion, face repacking and lighting-page conversion. Small lumps and targets with excess float precision use the scalar path. No map, rendering options, shader policy, mover, protocol or QC Build change.
+
+**Verified.** In matched Linux OpenGL listen runs, Canals loaded in 23.5 instead of 28.8 s, Fairy in 23.1 instead of 29.5 s, Coast in 14.0 instead of 15.8 s, and a Tensor2 cached restart in 5.4 instead of 6.9 s. The first 15 seconds of the Fairy replay triggered no additional shader compiles on either build. Packed lightmap words matched on 117 million samples from seven BSPs and 18.7 million synthetic cases. Linux and Win64 HL2 builds passed, and the dedicated collision fixtures matched with and without optimization. Windows runtime and public lobbies were not timed.
+
 ## Patch 2125 — Optional Canals shader preparation on OpenGL
 
 **Problem.** On a first visit to Canals the ordinary OpenGL warm-up leaves many route variants to compile during play, where a cold driver compile hitches.
