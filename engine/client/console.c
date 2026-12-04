@@ -1210,6 +1210,8 @@ void Con_ToggleConsole_Force(void)
 
 	if (con->flags & CONF_ISWINDOW)
 	{
+		if (con->buttonsdown == CB_CLOSE)
+			con->buttonsdown = CB_NONE;
 		if (con_curwindow == con && Key_Dest_Has(kdm_cwindows))
 		{
 			con_curwindow = NULL;
@@ -1248,6 +1250,8 @@ void Con_ToggleConsole_f (void)
 
 	if (con_curwindow && !Key_Dest_Has(kdm_cwindows|kdm_console))
 	{
+		if (con_curwindow->buttonsdown == CB_CLOSE)
+			con_curwindow->buttonsdown = CB_NONE;
 		Key_Dest_Add(kdm_cwindows);
 		return;
 	}

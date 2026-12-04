@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2133 — Keep the floating console open on backtick release
+
+**Problem.** The X hid the main console but left its close gesture armed. Reopening with backtick could then trigger the X on keyboard release if the pointer was still over it.
+
+**Change.** Only the pointer key that armed the X can complete the click. Consume it before hiding the window, and cancel it on keyboard hide or reopen. No mover, protocol or QC Build change.
+
+**Verified.** The isolated Linux client built. A focused harness reproduced the flash on the old code and passed all eleven checks on the fix, including reopening without moving the pointer, unrelated releases, normal mouse and touch close, and cancellation. The harness does not exercise a real desktop input backend.
+
 ## Patch 2132 — Make it clear when F3 sends your report
 
 **Problem.** F3 sent network timing separately from the written report and showed only a brief HUD confirmation. Players could not tell what had been sent or whether to press Send afterward.

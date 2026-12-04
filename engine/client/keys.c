@@ -1980,16 +1980,21 @@ void Key_ConsoleRelease(console_t *con, int key, unsigned int unicode)
 
 		Spelled here the way the PRESS spells it, not the way the draw does, so
 		the arm and the release can never disagree about the same click.*/
-		int wtop = Con_WindowTitleHeight();
-		if (con->mousecursor[0] > con->wnd_w-CON_WNDBORDER-wtop && con->mousecursor[1] < wtop)
+		if (key == con->closekey)
 		{
-			if (con->close && !con->close(con, false))
+			int wtop = Con_WindowTitleHeight();
+			// Consume the click before the main console's close callback hides it.
+			con->buttonsdown = CB_NONE;
+			if (con->mousecursor[0] > con->wnd_w-CON_WNDBORDER-wtop && con->mousecursor[1] < wtop)
+			{
+				if (con->close && !con->close(con, false))
+					return;
+				Con_Destroy (con);
 				return;
-			Con_Destroy (con);
-			return;
+			}
 		}
 	}
-	if (con->buttonsdown == CB_SELECTED || con->buttonsdown == CB_TAPPED ||
+	else if (con->buttonsdown == CB_SELECTED || con->buttonsdown == CB_TAPPED ||
 		con->buttonsdown == CB_INPUTSEL || con->buttonsdown == CB_INPUTUP || con->buttonsdown == CB_INPUTWORD)	//FTESurf Patch 1642: a Shift or key release does not end a drag
 		;	//will time out in the drawing code.
 	else
@@ -2942,8 +2947,12 @@ static qboolean Key_ConsoleKey (console_t *con, int key, unsigned int unicode)
 			{
 				Con_SetActive(con);
 				//FTESurf Patch 211: the X is drawn wtop wide at the bar's right end
-				if ((con->flags & CONF_ISWINDOW))
+				if (con->flags & CONF_ISWINDOW)
+				{
 					con->buttonsdown = (con->mousedown[0] > con->wnd_w-CON_WNDBORDER-wtop)?CB_CLOSE:CB_MOVE;
+					if (con->buttonsdown == CB_CLOSE)
+						con->closekey = key;
+				}
 			}
 		}
 		/*FTESurf Patch 213: the action bar must not claim a click that is inside a
@@ -4876,6 +4885,8 @@ void Key_Event (unsigned int devid, int key, unsigned int unicode, qboolean down
 		}
 		else if (Key_Dest_Has(kdm_cwindows))
 		{
+			if (con_curwindow && con_curwindow->buttonsdown == CB_CLOSE)
+				con_curwindow->buttonsdown = CB_NONE;
 			Key_Dest_Remove(kdm_cwindows);
 			if (!cls.state && !Key_Dest_Has(~kdm_game))
 				M_ToggleMenu_f ();

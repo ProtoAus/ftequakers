@@ -217,6 +217,7 @@ typedef struct console_s
 	unsigned int	selstartoffset, selendoffset;
 	float mousedown[2];	//x,y position that the current buttons were clicked.
 	unsigned int buttonsdown;
+	int closekey;		//pointer key that armed CB_CLOSE
 	float mousecursor[2];	//x,y
 	float mousedowntime;	//time mouse1 last went down, to detect double-clicks
 	qboolean mouseoninput;	//FTESurf Patch 1642: the last draw put the input line under the mouse
