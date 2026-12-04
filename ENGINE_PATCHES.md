@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2121 — Restore bidirectional portals on bhop_2006isback
+
+**Problem.** The World of Surf and Momentum downloads are byte-identical. The BSP's six active `linked_portal_door` entities include two that omit `partnername`: `startstage3` and `exitstage3`. Both are valid destinations but neither side rendered or crossed in the missing direction.
+
+**Change.** The shared BSP load fix supplies those two missing links, keyed by map, door name and origin in server and client QC. Explicit partners and later server `SetPartner`/activation/size updates stay authoritative. Other maps' intentionally one-way doors are unchanged. This reuses the existing portal renderer, native prediction and portal-state messages; no native pin, protocol or QC Build change.
+
+**Verified.** Linux NoDeploy built three VMs with zero warnings and passed qcframes. In a rendered dedicated 0.1.81 loopback the control had four apertures; the patch had six, rendered the two previously missing views and traversed all six directions. With 500 ms outgoing move delay, both restored directions crossed locally before the server could receive the move; with prediction disabled they waited for the server. Matched crossing positions agreed to the prediction dump's 0.01-unit precision on the initial pass. The final build also served its exact CSQC to a stock 0.1.81 client and crossed all six ways; under software rendering one crossing had a 2.22-unit offset on the first ACK, then 0.02 units. Windows and hosted lobbies were not exercised.
+
 ## Patch 2119 — Restore the moving brushes in surf_funhouse_v1
 
 **Problem.** Four solid linear brushes and three solid rotators were frozen by default; the non-solid rotating teleport carrier was excluded from the decorative clock because its child has gameplay collision.
