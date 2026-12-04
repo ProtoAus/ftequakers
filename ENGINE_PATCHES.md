@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2128 — Keep torches lit when the flame texture fails
+
+**Problem.** Client QuakeC checked that the Source `env_fire` atlas existed, but started the flame effect without checking that its texture had loaded. A failed upload left the alpha-blended sprites drawing black quads.
+
+**Change.** Query the atlas's nonblocking texture status before using the sheet. While it is unavailable, use the existing built-in fire effect, which does not require Source assets. The normal flame, ember and smoke selection is unchanged when the atlas loads. `emit_list` distinguishes a pending or failed atlas from a missing file. No native, protocol or QC Build change.
+
+**Verified.** In Linux OpenGL at the reported `surf_antagonist` torch, the released client drew black quads with an unreadable atlas override. The patched client drew the built-in fire without black quads. With a valid atlas it drew the animated sheet. Both patched paths survived `vid_reload` and `vid_restart`; restoring the valid atlas and restarting the renderer switched back to the sheet. `vbsp_emit_fire 0` removed the particles in the same view.
+
 ## Patch 2126 — Load Source maps faster
 
 **Problem.** Native release builds omitted optimization flags for the HL2 plugin. Lightmap loading also applied the same transfer function independently to millions of RGBExp32 samples.
