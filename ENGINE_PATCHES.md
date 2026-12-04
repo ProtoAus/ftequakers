@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2119 — Restore the moving brushes in surf_funhouse_v1
+
+**Problem.** Four solid linear brushes and three solid rotators were frozen by default; the non-solid rotating teleport carrier was excluded from the decorative clock because its child has gameplay collision.
+
+**Change.** The verified Funhouse BSP opts four sliders into the existing solid pusher path. The map's `Open`, `Close` and `OnFully*` wiring runs against the pusher's accepted position. Four rotators use the authored angular speeds and timer reversals. Two teleport hulls and a button follow their parent; the client stops predicting those teleports at the static lump positions. Net brush transforms use existing delta snapshots and interpolation. A definition sent once cannot predict solid pusher blocking or the exact time of a server touch. The decorative logos and other maps keep their existing motion paths. No engine pin, protocol or QC Build change.
+
+**Verified.** Zero-warning Linux NoDeploy QC build and qcframes. Dedicated QW and rendered EGL on the map (entity visibility held open for the probe): all eight brushes static in the control, active in the candidate. The four sliders cycled over their authored travel and the three timers reversed their rotators. The sliding teleport and button kept their offsets and traces hit the rotating teleport's moving hull while missing its vacated position. Client telemetry sampled sub-snapshot slider coordinates; predicted static teleports fell from 24 to 22. Windows, full-route play and hosted deployment were not exercised.
+
 ## Patch 2118 — Send bhop_anomalous brush walls to lobby clients
 
 **Problem.** `bhop_anomalous` has no VIS lump and its playable leaves all use area zero. The server's area filter can omit its `func_wall` brush models from snapshots even though the server still collides with them. The client cannot draw or predict collision with models it hasn't received.
