@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2118 — Send bhop_anomalous brush walls to lobby clients
+
+**Problem.** `bhop_anomalous` has no VIS lump and its playable leaves all use area zero. The server's area filter can omit its `func_wall` brush models from snapshots even though the server still collides with them. The client cannot draw or predict collision with models it hasn't received.
+
+**Change.** Bypass the server visibility filter for inline `func_wall` models on this map only. Keep the original brush solidity, render modes and map bytes. The stock client already knows how to draw and collide with the ordinary solid brush entities. No engine, protocol or client update.
+
+**Verified.** Zero-warning Linux NoDeploy build including qcframes. With the published 0.1.81 client on a dedicated loopback lobby, the reported save pose shows the missing brush again. A controlled drop at that brush went from server-only grounding to matching client/server grounding, height and vertical speed. The same map also booted in an isolated copy of the live ARM64 server with the server-only build and unchanged client VM.
+
 ## Patch 2116 — Time Add paint camera moves and cuts to the brush
 
 **Problem.** The first camera followed the contact it had already painted. It could lag around a bend or swing toward a distant ramp after the brush arrived.
