@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2132 — Make it clear when F3 sends your report
+
+**Problem.** F3 sent network timing separately from the written report and showed only a brief HUD confirmation. Players could not tell what had been sent or whether to press Send afterward.
+
+**Change.** Offer two ways to send one draft: send immediately, or play for 30 seconds and send automatically with network timing. F3 retains a report number; if none arrives, retry with the same recording or return to the draft. Canceling the recording keeps the text without submitting. Client QuakeC only; no native engine pin, protocol, report service schema or QC Build change.
+
+**Verified.** Three QuakeC VMs compiled without warnings and passed qcframes. Isolated Linux OpenGL/Wayland with real loopback QW and reportd verified ordinary send, cancel, automatic send, refusal and identical retry, and the F3 receipt after the HUD toast faded. Layout inspected at 1280x720 and 320x200 virtual coordinates. No Windows runtime, public submission or deployment.
+
 ## Patch 2131 — Find valid Steam content across libraries
 
 **Problem.** A leftover Source game folder could satisfy an automatic Steam mount with only `gameinfo.txt` present. It hid a usable copy in a later library and could report a successful mount while game assets were missing.
