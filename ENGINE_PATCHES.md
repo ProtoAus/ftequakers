@@ -1,5 +1,11 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2124 — Compare runs from the leaderboard
+
+**Change.** Client QuakeC adds a Compare button beside Line. Only one leaderboard replay can hold the Comparison HUD reference; changing or clearing that reference leaves separately checked lines alone. The default comparison still works with no selected row. This reuses the existing replay endpoints and recording format. No native change, engine repin, protocol change or QC Build bump.
+
+**Verified.** A rendered Linux client on a dedicated loopback used the leaderboard's real mouse handler to select two rows. Both recordings were fetched over HTTP and became comparison references; the active button turned the HUD off without clearing the checked line. A separate runtime probe exercised the selected recording anchors and the existing default fallback. Live services and Windows were not exercised.
+
 ## Patch 2123 — Keep speed through Source ramp seams
 
 **Problem.** On surf_skatelife Bonus 1, epsilon-adjusted brush entry could pick a bevel instead of a steep ramp face. On two seams it falsely grounded the player and removed downward velocity; on a third it clipped the airborne player against the wrong plane.
