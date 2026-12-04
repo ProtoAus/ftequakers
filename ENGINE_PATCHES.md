@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2143 — Shader route lists for surf_tensor2 and surf_demise
+
+**Problem.** On a cold first visit `surf_tensor2` compiled two shaders mid-run (up to 100 ms) and `surf_demise` compiled five (46-96 ms) as the player spawned. Both maps' activation is budget-bound at 6 s.
+
+**Change.** Data only: the game ships census-built `glsl/maproute/surf_tensor2.txt` (25 variants) and `glsl/maproute/surf_demise.txt` (30), which Patch 2141's default route preparation reads.
+
+**Verified.** Same Linux OpenGL rig as Patch 2141, cold caches, current local map files, one run per arm. Tensor2: 0.1% low 80 to 157 FPS, worst frame 100 to 8 ms, in-play compiles 2 to 0. Demise: the spawn compiles move into activation; 0.1% low 106 vs 113, no in-play compiles either way. Activation (6.0 s) and launch to ready unchanged on both; mean FPS within noise. Only programs registered after activation (perm 0) still compile, during the loading tail.
+
 ## Patch 2142 — Shader route lists for surf_pantheon and surf_boreas
 
 **Problem.** On a first visit with an empty driver cache, `surf_pantheon` compiled 4-5 shaders mid-run (up to 144 ms) and about ten more (70-93 ms each) in the first second after loading; its activation is budget-bound at 6 s. `surf_boreas` compiled six (47-94 ms) in the first half second.
