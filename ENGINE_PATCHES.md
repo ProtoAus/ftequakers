@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2142 — Shader route lists for surf_pantheon and surf_boreas
+
+**Problem.** On a first visit with an empty driver cache, `surf_pantheon` compiled 4-5 shaders mid-run (up to 144 ms) and about ten more (70-93 ms each) in the first second after loading; its activation is budget-bound at 6 s. `surf_boreas` compiled six (47-94 ms) in the first half second.
+
+**Change.** Data only, using Patch 2141's default route preparation: the game ships `glsl/maproute/surf_pantheon.txt` (40 variants, from a draw-use census of a full board replay) and `glsl/maproute/surf_boreas.txt` (6 variants, from its cold late compiles). Pantheon's list had to be a census: lists built only from late compiles kept displacing other variants out of the shared general budget, so new ones compiled late on each pass. No engine code, defaults or format change.
+
+**Verified.** Same Linux OpenGL rig and candidate binary as Patch 2141, cold caches, cvar 0 vs default. Pantheon, two runs each: 0.1% low FPS 81/75 and 73/45 to 102/176 and 110/226 (by replay segment), worst frame 95 and 144 ms to 14 ms, in-play compiles 4-5 to one 3.9 ms compile of a program registered after activation (cannot be listed); activation 6.0 s and launch to ready about 13.4 s either way. Mean FPS 441 and 410 off vs 409 and 414 on, i.e. within run-to-run noise. Boreas: the six after-load compiles move into activation (3.59 to 4.05 s), no in-play compiles either way.
+
 ## Patch 2141 — Canals shader warm-up on by default
 
 **Problem.** Patch 2125's Canals route list only helped players who typed `r_mapready_routeprepare 18` before loading. Everyone else's first visit (or first after a driver or game update) still compiled dozens of shaders mid-run: the normal 6-second activation budget, shared with props, reached 60 of the map list's 144 variants on a cold driver cache. The map list already names nearly all of them; the budget, not the list, was short.
