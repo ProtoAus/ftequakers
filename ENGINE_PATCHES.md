@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2131 — Find valid Steam content across libraries
+
+**Problem.** A leftover Source game folder could satisfy an automatic Steam mount with only `gameinfo.txt` present. It hid a usable copy in a later library and could report a successful mount while game assets were missing.
+
+**Change.** Check the expected VPK index for known Source dependencies. Prefer Steam's registered AppID and install directory, skip missing or truncated indexes, and retain readable copied installs as fallbacks. An explicit library override still wins when it supplies the pack. The CS:GO beta and separate Legacy app can satisfy the same Source 1 dependency; CS2 alone cannot. No configuration migration, mover, protocol or QC Build change.
+
+**Verified.** The 0.1.83 control could not locate the test asset behind a stale directory. Nine Linux runtime cases passed with the fix, including config-free CS:S and CS:GO Legacy discovery. Linux and Win64 clients built on CachyOS. Under Wine the Win64 client read Steam's registry and selected a registered, renamed CS:S install on D: over a stale folder on C:, then located its VPK asset. A native Windows desktop and the reported map's rendering were not exercised.
+
 ## Patch 2129 — Fix pasting into F3 reports
 
 **Problem.** Pasting into either report field doubled every character. QuakeC evaluated the report handler in the newline check even for printable characters, then called it again on the normal paste path.

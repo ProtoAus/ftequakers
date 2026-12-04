@@ -403,7 +403,7 @@ static void FS_AutoMount_Forget(void);					//ftesurf (P184): drop the automount 
 static void FS_Cache_Note(const char *fname, searchpath_t *sp);	//ftesurf (P186): record a file the asset cache should copy. Called from FS_FLocateFile, so it is declared here and defined next to the rest of the cache, far below.
 static void FS_Cache_Forget(void);						//ftesurf (P186): abandon an in-flight harvest; the searchpaths it was reading from are about to stop existing
 void FS_IndexAddonMaps(void);							//nettest (P25): offline maps_index.txt for the lazy-mount menu
-static qboolean Sys_SteamHasFile(char *steambasedir,size_t steambasedirsize, char *steamdir, char *fname);
+static qboolean Sys_SteamHasFile(char *steambasedir,size_t steambasedirsize, const char *steamdir, const char *fname);
 
 static void QDECL fs_game_callback(cvar_t *var, char *oldvalue)
 {
@@ -7619,6 +7619,12 @@ static void FS_ReloadPackFiles_f(void)
 //                A directory cannot be VFSOS_Open'd as a file on Windows, so that
 //                case uses the same cancel-on-first-entry Sys_EnumerateFiles trick
 //                as FS_Addon_MountHD and the _downloads sibling probe.
+// Keep the first readable unregistered pack as a fallback while looking for Steam's registered install.
+typedef struct {
+	unsigned int appid;
+	char fallback[MAX_OSPATH];
+} steam_install_search_t;
+
 //The guard must match the arms that actually CALL this, not merely "has stdio": the
 //bare #else fallback below (Android, SDL-on-Windows, WinRT, Xbox) has a stub
 //Sys_SteamDirsWithFile that never touches the parser, and a static function nobody
@@ -7656,25 +7662,102 @@ static qboolean Sys_SteamRootHasFile(char *basepath, int basepathlen, const char
 
 	if (*fname)
 	{
+		qboolean ok = true;
 		f = VFSOS_Open(va("%s/%s", basepath, fname), "rb");
 		if (!f)
 			return false;
+		if (!Q_strcasecmp(COM_GetFileExtension(fname, NULL), ".vpk"))
+		{
+			// Reject an empty or truncated index without reading the full tree at discovery.
+			unsigned int header[3], version, treesize, headersize;
+			ok = false;
+			if (VFS_READ(f, header, sizeof(header)) == sizeof(header) && LittleLong(header[0]) == 0x55aa1234)
+			{
+				version = LittleLong(header[1]);
+				treesize = LittleLong(header[2]);
+				headersize = version == 2 ? 28 : 12;
+				ok = (version == 1 || version == 2) && treesize > 1 &&
+					VFS_GETLEN(f) >= (qofs_t)headersize + treesize;
+			}
+		}
 		VFS_CLOSE(f);
-		return true;
+		return ok;
 	}
 	//false => the callback cancelled the walk => the directory has >=1 entry => it is there.
 	return !Sys_EnumerateFiles(basepath, "*", FS_DirDoesHaveGame, NULL, NULL);
 }
-static qboolean Sys_SteamLibraryHasFile(char *basepath, int basepathlen, char *librarypath, char *steamdir, char *fname)	//fills in the base system path
+
+static qboolean Sys_SteamManifestDir(const char *library, unsigned int appid, char *dir, size_t dirsize)
 {
-	char clean[MAX_OSPATH];
-	char common[MAX_OSPATH];
+	char path[MAX_OSPATH], text[8192], key[128], value[MAX_OSPATH], id[32];
+	const char *p, *c;
+	int len, depth = 1;
+	qboolean matches = false;
+	vfsfile_t *f;
+
+	Q_snprintfz(path, sizeof(path), "%s/steamapps/appmanifest_%u.acf", library, appid);
+	f = VFSOS_Open(path, "rb");
+	if (!f)
+		return false;
+	len = VFS_READ(f, text, sizeof(text) - 1);
+	VFS_CLOSE(f);
+	if (len <= 0 || len == sizeof(text) - 1)
+		return false;
+	text[len] = 0;
+	*dir = 0;
+	Q_snprintfz(id, sizeof(id), "%u", appid);
+	p = COM_ParseCString(text, key, sizeof(key), NULL);
+	p = COM_ParseCString(p, value, sizeof(value), NULL);
+	if (Q_strcasecmp(key, "AppState") || strcmp(value, "{"))
+		return false;
+	while (p && depth)
+	{
+		p = COM_ParseCString(p, key, sizeof(key), NULL);
+		if (!strcmp(key, "}"))
+		{
+			depth--;
+			continue;
+		}
+		p = COM_ParseCString(p, value, sizeof(value), NULL);
+		if (!strcmp(value, "{"))
+			depth++;
+		else if (depth == 1 && !Q_strcasecmp(key, "appid"))
+			matches = !strcmp(value, id);
+		else if (depth == 1 && !Q_strcasecmp(key, "installdir"))
+			Q_strncpyz(dir, value, dirsize);
+	}
+	// The manifest names a single directory below steamapps/common, not a path.
+	if (depth || !matches || !*dir || dir[strlen(dir)-1] == '.' || dir[strlen(dir)-1] == ' ')
+		return false;
+	for (c = dir; *c; c++)
+		if (*c == '/' || *c == '\\' || *c == ':' || (unsigned char)*c < ' ')
+			return false;
+	return true;
+}
+
+static qboolean Sys_SteamLibraryHasFile(char *basepath, int basepathlen, const char *librarypath, const char *steamdir, const char *fname, steam_install_search_t *search)
+{
+	char clean[MAX_OSPATH], common[MAX_OSPATH];
 
 	Sys_SteamCleanRoot(clean, sizeof(clean), librarypath);
 	Q_snprintfz(common, sizeof(common), "%s/steamapps/common", clean);
+	if (search)
+	{
+		char install[MAX_OSPATH], gamedir[MAX_OSPATH];
+		const char *subdir = strchr(steamdir, '/');
+		if (subdir && Sys_SteamManifestDir(clean, search->appid, install, sizeof(install)))
+		{
+			Q_snprintfz(gamedir, sizeof(gamedir), "%s%s", install, subdir);
+			if (Sys_SteamRootHasFile(basepath, basepathlen, common, gamedir, fname))
+				return true;
+		}
+		if (!*search->fallback && Sys_SteamRootHasFile(basepath, basepathlen, common, steamdir, fname))
+			Q_strncpyz(search->fallback, basepath, sizeof(search->fallback));
+		return false;
+	}
 	return Sys_SteamRootHasFile(basepath, basepathlen, common, steamdir, fname);
 }
-static qboolean Sys_SteamParseLibraries(void(*callback)(void*ctx,const char*basepath),void*ctx, char *libraryfile, char *steamdir, char *fname)	//returns the base system path
+static qboolean Sys_SteamParseLibraries(void(*callback)(void*ctx,const char*basepath),void*ctx, char *libraryfile, const char *steamdir, const char *fname, steam_install_search_t *search)
 {
 	qboolean success = false;
 	char key[1024], *end;
@@ -7708,13 +7791,13 @@ static qboolean Sys_SteamParseLibraries(void(*callback)(void*ctx,const char*base
 				if (!*end)
 				{
 					//okay, its strictly base10
-					if (Sys_SteamLibraryHasFile(basepath,sizeof(basepath), value, steamdir,fname))
+					if (Sys_SteamLibraryHasFile(basepath,sizeof(basepath), value, steamdir,fname,search))
 						success = true, callback(ctx, basepath);
 				}
 			}
 			else if (depth == 2 && !strcmp(key, "path"))
 			{	//newer format...
-				if (Sys_SteamLibraryHasFile(basepath,sizeof(basepath), value, steamdir,fname))
+				if (Sys_SteamLibraryHasFile(basepath,sizeof(basepath), value, steamdir,fname,search))
 					success = true, callback(ctx, basepath);
 			}
 		}
@@ -7765,7 +7848,6 @@ static qboolean Sys_SteamParseLibraries(void(*callback)(void*ctx,const char*base
 
 //FTESurf Patch 1636: a listed root that is gone, or one that beats Steam's own copy of a game (Lex, 17 Nov:
 //a Windows library on a dirty NTFS drive supplied CS:S over Linux Steam's), warned once per process each.
-static qboolean Sys_SteamDirsWithFile(char *steamdir, char *fname, void(*callback)(void*ctx,const char*basepath),void*ctx);
 static qboolean FS_SteamRootLooksReal(const char *root, char *out, size_t outsize);
 static qboolean fs_steamlibs_steamonly;	//Sys_SteamExtraRoots answers false: probe Steam's own libraries
 static qboolean FS_SteamLibs_FirstTime(const char *kind, const char *key)
@@ -7823,12 +7905,6 @@ static qboolean FS_SteamSameDir(const char *a, const char *b)
 	Sys_SteamCleanRoot(cb, sizeof(cb), b);
 	return !Q_strcasecmp(ca, cb);
 }
-static void FS_SteamLibs_FirstDir(void *vctx, const char *basepath)
-{
-	char *out = vctx;
-	if (!*out)
-		Q_strncpyz(out, basepath, MAX_OSPATH);
-}
 static void FS_SteamLibs_CheckRoot(const char *root)
 {
 	char probe[MAX_OSPATH], shown[MAX_OSPATH];
@@ -7840,19 +7916,15 @@ static void FS_SteamLibs_CheckRoot(const char *root)
 		"^2fs_steamlibs remove %s^7 drops the line.\n", FS_STEAMLIBS_FILE, s, s);
 	FS_SteamLibs_Note(va("%s lists %s, which is missing. Console: fs_steamlibs", FS_STEAMLIBS_FILE, s));
 }
-static void FS_SteamLibs_CheckShadow(const char *root, const char *gamedir, char *steamdir, char *fname)
+static void FS_SteamLibs_CheckShadow(const char *root, const char *gamedir, const char *steamdir, const char *fname)
 {
 	char own[MAX_OSPATH], shown[3][MAX_OSPATH];
 	const char *sroot;
 	if (fs_steamlibs_steamonly || !FS_SteamLibs_FirstTime("game", steamdir))
 		return;
-	*own = 0;
 	fs_steamlibs_steamonly = true;
-	Sys_SteamDirsWithFile(steamdir, fname, FS_SteamLibs_FirstDir, own);
-	if (!*own && !Q_strcasecmp(steamdir, "csgo legacy/csgo"))	//Sys_SteamHasFile's CS:GO aliases
-		Sys_SteamDirsWithFile("Counter-Strike Global Offensive/csgo", fname, FS_SteamLibs_FirstDir, own);
-	else if (!*own && !Q_strcasecmp(steamdir, "Counter-Strike Global Offensive/csgo"))
-		Sys_SteamDirsWithFile("csgo legacy/csgo", fname, FS_SteamLibs_FirstDir, own);
+	*own = 0;
+	Sys_SteamHasFile(own, sizeof(own), steamdir, fname);
 	fs_steamlibs_steamonly = false;
 	if (!*own || FS_SteamSameDir(own, gamedir))
 		return;
@@ -7872,13 +7944,13 @@ static qboolean Sys_SteamRootHasGame(char *basepath, int basepathlen, const char
 {
 	char clean[MAX_OSPATH];
 
-	if (Sys_SteamLibraryHasFile(basepath, basepathlen, (char*)root, (char*)steamdir, (char*)fname))
+	if (Sys_SteamLibraryHasFile(basepath, basepathlen, root, steamdir, fname, NULL))
 		return true;
 
 	Sys_SteamCleanRoot(clean, sizeof(clean), root);
 	return Sys_SteamRootHasFile(basepath, basepathlen, clean, steamdir, fname);
 }
-static qboolean Sys_SteamExtraRootsFile(void(*callback)(void*ctx,const char*basepath),void*ctx, char *listfile, char *steamdir, char *fname)
+static qboolean Sys_SteamExtraRootsFile(void(*callback)(void*ctx,const char*basepath),void*ctx, char *listfile, const char *steamdir, const char *fname)
 {
 	char basepath[MAX_OSPATH];
 	char *line, *nl, *e;
@@ -7929,7 +8001,7 @@ static qboolean FS_SteamLibsFilePath(char *out, size_t outsize, int idx)
 	Q_strncatz(out, FS_STEAMLIBS_FILE, outsize);
 	return true;
 }
-static qboolean Sys_SteamExtraRoots(void(*callback)(void*ctx,const char*basepath),void*ctx, char *steamdir, char *fname)
+static qboolean Sys_SteamExtraRoots(void(*callback)(void*ctx,const char*basepath),void*ctx, const char *steamdir, const char *fname)
 {
 	char p[MAX_OSPATH], prev[MAX_OSPATH];
 	int idx;
@@ -7951,6 +8023,12 @@ static qboolean Sys_SteamExtraRoots(void(*callback)(void*ctx,const char*basepath
 }
 #endif
 
+static qboolean Sys_SteamDirsWithFileEx(const char *steamdir, const char *fname, void(*callback)(void*ctx,const char*basepath),void*ctx, steam_install_search_t *search);
+static qboolean Sys_SteamDirsWithFile(const char *steamdir, const char *fname, void(*callback)(void*ctx,const char*basepath),void*ctx)
+{
+	return Sys_SteamDirsWithFileEx(steamdir, fname, callback, ctx, NULL);
+}
+
 #ifdef NOSTDIO
 static qboolean Sys_DoDirectoryPrompt(char *basepath, size_t basepathsize, const char *poshname, const char *savedname)
 {
@@ -7959,7 +8037,7 @@ static qboolean Sys_DoDirectoryPrompt(char *basepath, size_t basepathsize, const
 static void Sys_FindBaseDirs(const char *poshname, const char *gamename, void (*callback) (void *ctx, const char *basepath), void *ctx)
 {
 }
-static qboolean Sys_SteamDirsWithFile(char *steamdir, char *fname, void(*callback)(void*ctx,const char*basepath),void*ctx)
+static qboolean Sys_SteamDirsWithFileEx(const char *steamdir, const char *fname, void(*callback)(void*ctx,const char*basepath),void*ctx, steam_install_search_t *search)
 {
 	return false;
 }
@@ -7968,95 +8046,26 @@ static qboolean Sys_SteamDirsWithFile(char *steamdir, char *fname, void(*callbac
 #ifdef MINGW
 #define byte BYTE	//some versions of mingw headers are broken slightly. this lets it compile.
 #endif
-DWORD GetFileAttributesU(const char * lpFileName);	//nettest: defined further down; used by the steam: gamedir directory-existence check below
-static qboolean Sys_SteamDirsWithFile(char *steamdir, char *fname, void(*callback)(void*ctx,const char*basepath),void*ctx)
+static qboolean Sys_SteamDirsWithFileEx(const char *steamdir, const char *fname, void(*callback)(void*ctx,const char*basepath),void*ctx, steam_install_search_t *search)
 {
-	/*
-	Find where Valve's Steam distribution platform is installed.
-	Then take a look at that location for the relevent installed app.
-	*/
-	vfsfile_t *f;
-	DWORD resultlen;
-	HKEY key = NULL;
-	wchar_t suckysucksuck[MAX_OSPATH];
-	char steampath[MAX_OSPATH];
-	char basepath[MAX_OSPATH];
-	char libdirs[MAX_OSPATH];	//ftesurf (P182)
+	char steampath[MAX_OSPATH], basepath[MAX_OSPATH], libdirs[MAX_OSPATH];
 
-	//0. ftesurf (P276): the user's own steam_libraries.txt, ahead of anything
-	//   auto-detected.  That file only ever exists because somebody put it there,
-	//   so it outranks a registry key that may point at a Steam they no longer use
-	//   -- and it is the ONLY arm that works when there is no Steam here at all.
-	if (Sys_SteamExtraRoots(callback,ctx, steamdir, fname))
+	if (!search && Sys_SteamExtraRoots(callback, ctx, steamdir, fname))
 		return true;
-
-	//ftesurf (P276): this read USED TO `return false` on failure, which took the
-	//libraryfolders parse below down with it -- one missing registry value and the
-	//whole resolver was dead, including for games on drives the vdf lists.  Both
-	//reads are now advisory.  HKCU\...\SteamPath is where a running Steam records
-	//itself; HKLM\...\InstallPath is what the INSTALLER writes machine-wide, and is
-	//the fallback when the current user's hive has no Steam in it (games installed
-	//under another Windows account, or a Steam never launched by this user).
-	//Steam is a 32-bit process, so on 64-bit Windows its HKLM key really lives under
-	//WOW6432Node -- KEY_WOW64_32KEY is what makes a 64-bit engine see it.
-	*steampath = 0;
-	if (RegOpenKeyExW(HKEY_CURRENT_USER, L"SOFTWARE\\Valve\\Steam", 0, STANDARD_RIGHTS_READ|KEY_QUERY_VALUE, &key) == ERROR_SUCCESS)
-	{
-		resultlen = sizeof(suckysucksuck);
-		suckysucksuck[0] = 0;
-		RegQueryValueExW(key, L"SteamPath", NULL, NULL, (void*)suckysucksuck, &resultlen);
-		RegCloseKey(key);
-		narrowen(steampath,sizeof(steampath), suckysucksuck);
-	}
-	if (!*steampath)
-	{
-		key = NULL;
-		if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Valve\\Steam", 0, STANDARD_RIGHTS_READ|KEY_QUERY_VALUE|KEY_WOW64_32KEY, &key) == ERROR_SUCCESS)
-		{
-			resultlen = sizeof(suckysucksuck);
-			suckysucksuck[0] = 0;
-			RegQueryValueExW(key, L"InstallPath", NULL, NULL, (void*)suckysucksuck, &resultlen);
-			RegCloseKey(key);
-			narrowen(steampath,sizeof(steampath), suckysucksuck);
-		}
-	}
-	if (!*steampath)
+	if (!FS_SteamClientRoot(steampath, sizeof(steampath)))
 		return false;
-
-	//1. the library Steam itself was installed into.  This is the only place the
-	//   engine used to look, and for most people it is still the right answer.
-	Q_strncpyz(basepath, steampath, sizeof(basepath));
-	Q_strncatz(basepath, va("/SteamApps/common/%s", steamdir), sizeof(basepath));
-	if (!*fname)
-	{	//nettest: empty filename = verify the GAMEDIR ITSELF exists (manifest "steam:Subdir/gamedir",
-		//e.g. "steam:Half-Life/cstrike").  A directory can't be VFSOS_Open'd as a file (that always
-		//failed on Windows, so steam: gamedirs never mounted), so check its attributes instead — and
-		//hand the RESOLVED ABSOLUTE PATH (not the empty fname) to the callback so it actually mounts.
-		if (GetFileAttributesU(basepath) != INVALID_FILE_ATTRIBUTES)
-		{
-			callback(ctx, basepath);
-			return true;
-		}
-	}
-	else if ((f = VFSOS_Open(va("%s/%s", basepath, fname), "rb")))
+	if (Sys_SteamLibraryHasFile(basepath, sizeof(basepath), steampath, steamdir, fname, search))
 	{
-		VFS_CLOSE(f);
 		callback(ctx, basepath);
 		return true;
 	}
 
-	//2. ftesurf (P182): every OTHER library folder the user has added.  Steam writes
-	//   this file in two places depending on its vintage and keeps both current, so
-	//   probe both rather than pick.  Sys_SteamParseLibraries handles the old numeric-
-	//   key form and the newer nested "path" form, frees the buffer either way, and
-	//   hands the callback a resolved ABSOLUTE game directory, like branch 1 above.
+	// Both layouts are in use. The default library above is only one candidate.
 	Q_snprintfz(libdirs, sizeof(libdirs), "%s/steamapps/libraryfolders.vdf", steampath);
-	if (Sys_SteamParseLibraries(callback,ctx, FS_MallocFile(libdirs, FS_SYSTEM, NULL), steamdir, fname))
+	if (Sys_SteamParseLibraries(callback, ctx, FS_MallocFile(libdirs, FS_SYSTEM, NULL), steamdir, fname, search))
 		return true;
 	Q_snprintfz(libdirs, sizeof(libdirs), "%s/config/libraryfolders.vdf", steampath);
-	if (Sys_SteamParseLibraries(callback,ctx, FS_MallocFile(libdirs, FS_SYSTEM, NULL), steamdir, fname))
-		return true;
-	return false;
+	return Sys_SteamParseLibraries(callback, ctx, FS_MallocFile(libdirs, FS_SYSTEM, NULL), steamdir, fname, search);
 }
 
 #ifdef HAVE_CLIENT
@@ -8350,27 +8359,22 @@ static int Sys_SteamVdfPath(unsigned int idx, char *out, size_t outsize)
 	return -1;
 }
 #define FTESURF_STEAMVDF 1	//fs_steamlibs lists these candidates
-static qboolean Sys_SteamDirsWithFile(char *steamdir, char *fname, void(*callback)(void*ctx,const char*basepath),void*ctx)	//returns the base system path
+static qboolean Sys_SteamDirsWithFileEx(const char *steamdir, const char *fname, void(*callback)(void*ctx,const char*basepath),void*ctx, steam_install_search_t *search)
 {
-	/*
-	Find where Valve's Steam distribution platform is installed.
-	Then take a look at that location for the relevent installed app.
-	*/
 	char libdirs[MAX_OSPATH];
 	unsigned int i;
 	int r;
 
-	//ftesurf (P276): the user's own list first.  See the FS_STEAMLIBS_FILE block.
-	if (Sys_SteamExtraRoots(callback,ctx, steamdir, fname))
+	if (!search && Sys_SteamExtraRoots(callback, ctx, steamdir, fname))
 		return true;
 
 	for (i = 0; (r = Sys_SteamVdfPath(i, libdirs, sizeof(libdirs))) >= 0; i++)
-		if (r && Sys_SteamParseLibraries(callback,ctx, FS_MallocFile(libdirs, FS_SYSTEM, NULL), steamdir, fname))
+		if (r && Sys_SteamParseLibraries(callback, ctx, FS_MallocFile(libdirs, FS_SYSTEM, NULL), steamdir, fname, search))
 			return true;
 	return false;
 }
 #else
-static qboolean Sys_SteamDirsWithFile(char *steamdir, char *fname, void(*callback)(void*ctx,const char*basepath),void*ctx)	//returns the base system path
+static qboolean Sys_SteamDirsWithFileEx(const char *steamdir, const char *fname, void(*callback)(void*ctx,const char*basepath),void*ctx, steam_install_search_t *search)
 {
 	return false;
 }
@@ -8503,39 +8507,57 @@ static qboolean Sys_FindGameData(const char *poshname, const char *gamename, cha
 #endif
 	return ctx.found;
 }
-static qboolean Sys_SteamHasFile(char *steambasedir,size_t steambasedirsize, char *steamdir, char *fname)
+static qboolean Sys_SteamHasFile(char *steambasedir,size_t steambasedirsize, const char *steamdir, const char *fname)
 {
 	struct sys_findgamedata_ctx_s ctx = {steambasedir, steambasedirsize, false};
-	char *alternate = NULL;
-
-	//P679: both Source 1 layouts satisfy existing mapdeps/mount specs. A CS2
-	//install directory alone is not enough: require the legacy content pack.
-	if (!*fname)
+	enum { CSGO_BETA, CSGO_LEGACY };
+	static const struct {
+		const char *dir, *pack;
+		unsigned int appid;
+	} games[] = {
+		[CSGO_BETA] = {"Counter-Strike Global Offensive/csgo", "pak01_dir.vpk", 730},
+		[CSGO_LEGACY] = {"csgo legacy/csgo", "pak01_dir.vpk", 4465480},
+		{"Counter-Strike Source/cstrike", "cstrike_pak_dir.vpk", 240},
+		{"Team Fortress 2/tf", "tf2_misc_dir.vpk", 440},
+		{"Portal/portal", "portal_pak_dir.vpk", 400},
+		{"Portal 2/portal2", "pak01_dir.vpk", 620},
+		{"Momentum Mod Playtest/mount", "hl2_dir.vpk", 1802710},
+	};
+	size_t i;
+	for (i = 0; i < countof(games); i++)
 	{
-		if (!Q_strcasecmp(steamdir, "Counter-Strike Global Offensive/csgo"))
-			alternate = "csgo legacy/csgo";
-		else if (!Q_strcasecmp(steamdir, "csgo legacy/csgo"))
-			alternate = "Counter-Strike Global Offensive/csgo";
-	}
-	if (alternate)
-	{
+		int other;
+		const char *pack = games[i].pack;
+		if (Q_strcasecmp(steamdir, games[i].dir) || (*fname && Q_strcasecmp(fname, pack)))
+			continue;
+		steam_install_search_t search = {games[i].appid, ""};
+		other = i == CSGO_BETA ? CSGO_LEGACY : i == CSGO_LEGACY ? CSGO_BETA : -1;
 #ifdef FTESURF_STEAMLIBS
-		//Keep explicit library overrides ahead of registry/VDF installs for BOTH aliases.
-		if (Sys_SteamExtraRoots(Sys_FoundGameData, &ctx, steamdir, "pak01_dir.vpk") ||
-			Sys_SteamExtraRoots(Sys_FoundGameData, &ctx, alternate, "pak01_dir.vpk"))
+		// Deliberate library overrides still win, but must contain the requested pack.
+		if (Sys_SteamExtraRoots(Sys_FoundGameData, &ctx, games[i].dir, pack) ||
+			(other >= 0 && Sys_SteamExtraRoots(Sys_FoundGameData, &ctx, games[other].dir, pack)))
 			return ctx.found;
 #endif
-		if (Sys_SteamDirsWithFile(steamdir, "pak01_dir.vpk", Sys_FoundGameData, &ctx) ||
-			Sys_SteamDirsWithFile(alternate, "pak01_dir.vpk", Sys_FoundGameData, &ctx))
+		if (Sys_SteamDirsWithFileEx(games[i].dir, pack, Sys_FoundGameData, &ctx, &search))
 			return ctx.found;
-		return false;
+		if (other >= 0)
+		{
+			// Both legacy layouts satisfy the same map dependency. Look for either
+			// registered install before falling back to a copied folder.
+			search.appid = games[other].appid;
+			if (Sys_SteamDirsWithFileEx(games[other].dir, pack, Sys_FoundGameData, &ctx, &search))
+				return ctx.found;
+		}
+		if (*search.fallback)
+			Sys_FoundGameData(&ctx, search.fallback);
+		return ctx.found;
 	}
 	//FTESurf Patch 1625: a game folder left by an uninstall or a library move (cfg/, download/, custom/) passed the
 	//bare-folder test and beat the real install in a later library. First ask for the game's own gameinfo.txt
 	//(Source) or liblist.gam (GoldSrc); the bare folder stays the fallback.
 	if (!*fname)
 	{
-		static char *markers[] = {"gameinfo.txt", "liblist.gam"};
+		static const char *markers[] = {"gameinfo.txt", "liblist.gam"};
 		size_t m;
 		for (m = 0; m < countof(markers); m++)
 			if (Sys_SteamDirsWithFile(steamdir, markers[m], Sys_FoundGameData, &ctx))
