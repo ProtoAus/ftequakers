@@ -12,6 +12,7 @@ See gl_terrain.h for terminology, networking notes, etc.
 #include "glquake.h"
 #include "shader.h"
 #include "com_mesh.h"
+#include "com_bih.h"
 
 #include "pr_common.h"
 
@@ -6454,6 +6455,7 @@ static brushes_t *Terr_Brush_Insert(model_t *model, heightmap_t *hm, brushes_t *
 	if (out->patch && (out->patch->subdiv[0] || out->patch->subdiv[1]))
 		out->patch->tessvert = PatchInfo_Evaluate(out->patch->cp, out->patch->numcp, out->patch->subdiv, out->patch->tesssize);
 
+	BIH_CollisionChanged(); // The brush/patch and the containing model's reach changed in place.
 	return out;
 }
 
@@ -6519,6 +6521,7 @@ static void Terr_Brush_DeleteIdx(heightmap_t *hm, size_t idx)
 	//plug the hole with some other brush.
 	if (idx < hm->numbrushes)
 		hm->wbrushes[idx] = hm->wbrushes[hm->numbrushes];
+	BIH_CollisionChanged();
 }
 static qboolean Terr_Brush_DeleteId(heightmap_t *hm, unsigned int brushid)
 {
@@ -8786,6 +8789,8 @@ void *Mod_LoadTerrainInfo(model_t *mod, char *loadname, qboolean force)
 
 	hm->exteriorcontents = FTECONTENTS_EMPTY;	//bsp geometry outside the heightmap
 
+	// A live editor can attach this to an already-loaded model. Prediction must drop its old static-list stamp.
+	BIH_CollisionChanged();
 	return hm;
 }
 

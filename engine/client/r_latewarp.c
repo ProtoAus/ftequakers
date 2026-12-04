@@ -8,12 +8,14 @@
 static cvar_t r_latewarp = CVARFD("r_latewarp", "0", CVAR_ARCHIVE|CVAR_NOTFROMSERVER,
 	"FTESurf Patch 1914: late camera warp (OpenGL). Just before each buffer swap the mouse is read again and the finished 3D "
 	"picture is turned to that newer angle, with the HUD and the viewmodel left where they are, so what you see is up to a "
-	"frame's render time fresher. Display only: input, movement and recordings are unchanged. Stands aside while a run "
-	"records, in menus and wherever the mouse does not turn the view. r_latewarp_stats reports what it did.\n"
-	"2 (Patch 1928, Wayland, servers with cheats on only): a presenter thread shows the newest frame re-turned to the mouse at "
+	"frame's render time fresher. Display only: does not change input or movement. Stands aside in menus and wherever the mouse "
+	"does not turn the view. Recorded runs must declare it. r_latewarp_stats reports what it did.\n"
+	"2 (Wayland OpenGL): a presenter thread shows the newest frame re-turned to the mouse at "
 	"the display's refresh rate, however fast the game draws; elsewhere 2 acts as 1.");
 static cvar_t r_latewarp_max = CVARFD("r_latewarp_max", "6", CVAR_ARCHIVE|CVAR_NOTFROMSERVER,
 	"FTESurf Patch 1914: the largest turn in degrees one warp applies; a bigger pending turn is applied this far and the next frame draws the rest.");
+static cvar_t r_latewarp_overscan = CVARFD("r_latewarp_overscan", "0", CVAR_ARCHIVE|CVAR_NOTFROMSERVER,
+	"Mode 2 (Wayland OpenGL): render this percent of the screen's width/height extra on EACH edge (0-25). The visible FOV and HUD stay the same. More margin reduces edge smearing but costs GPU time.");
 static cvar_t r_latewarp_viewmodel = CVARFD("r_latewarp_viewmodel", "1", CVAR_ARCHIVE|CVAR_NOTFROMSERVER,
 	"FTESurf Patch 1914: 1 keeps the viewmodel where it was drawn while the world turns under it (it turns with the camera in the game too). 0 turns everything.");
 static cvar_t r_latewarp_debugspin = CVARFD("r_latewarp_debugspin", "0", CVAR_NOTFROMSERVER,
@@ -289,9 +291,9 @@ int LateWarp2_SwapInterval(void)
 {
 	return r_latewarp_vsync.ival;
 }
-int LateWarp2_PosGrid(void)
+int LateWarp2_Overscan(void)
 {
-	return bound(2, r_latewarp_posgrid.ival, 32);
+	return LW_Mode() == 2 ? bound(0, r_latewarp_overscan.ival, 25) : 0;
 }
 /*What the presenter needs of this frame, taken on the main thread before the swap. The angles here are the SIMULATED ones
   the frame was drawn at; the presenter's display angles are never written back anywhere.*/
@@ -724,6 +726,7 @@ void LateWarp_Init(void)
 {
 	Cvar_Register(&r_latewarp, LW_CVARGROUP);
 	Cvar_Register(&r_latewarp_max, LW_CVARGROUP);
+	Cvar_Register(&r_latewarp_overscan, LW_CVARGROUP);
 	Cvar_Register(&r_latewarp_viewmodel, LW_CVARGROUP);
 	Cvar_Register(&r_latewarp_debugturn, LW_CVARGROUP);
 	Cvar_Register(&r_latewarp_debugspin, LW_CVARGROUP);	//Patch 1928

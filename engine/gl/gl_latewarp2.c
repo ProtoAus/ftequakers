@@ -1,14 +1,13 @@
 /*FTESurf Patch 1928: r_latewarp 2 on GL/EGL/Wayland -- display-rate reprojection. client/r_latewarp.h has the core;
   ENGINE_PATCHES.md the reasoning and measurements.
 
-  While engaged (cheats-only, LateWarp2_Gate) a presenter thread owns the window through a second EGL context in the main
+  While engaged a presenter thread owns the window through a second EGL context in the main
   context's share group, and swaps at the display rate. The main thread renders every refresh into FBOs only: P1914's HUD
   layer and scene target, one of three sets. At its swap (WL_SwapBuffers) it publishes the set instead of swapping. The
   presenter shows the newest published set, re-turned by the mouse counts that arrived after that frame's input was read.
   It reads them itself: the relative pointer is dispatched on its thread (gl_vidwayland.c) and each report is forwarded
   here, in order, to the main thread's IN_MouseMove, so the game consumes exactly the counts the presenter turned by.
-  Nothing the presenter computes is written back: .view, usercmds, receipts and the journal keep the simulated angles
-  (and the gate keeps mode 2 off whenever a run records or the journal is open).
+  Nothing the presenter computes is written back: .view, usercmds, receipts and the journal keep the simulated angles.
 
   Sets: a triple buffer through one "middle" slot, swapped under lw2.lock, so each set belongs to one side at a time.
   framefence: the main thread's drawing into a set is done (made at publish; the presenter tests it before taking the
@@ -42,6 +41,7 @@ typedef struct
 	char hudname[24], scenename[24], depthname[24];
 	texid_t hud, scene, depth;
 	qboolean hasdepth;
+	vec2_t crop;		//visible fraction of the scene (both color and depth), centered
 	latewarp_snap_t snap;
 	double counts[2];		//forwarded mouse counts this frame's IN_Commands consumed (cumulative, LW2_MarkFrameStart)
 	double framewall;		//Patch 1937: Sys_DoubleTime when this frame read its input (r_latewarp_pos extrapolates from it)
@@ -62,7 +62,8 @@ static struct
 	latewarp_why_t lastwhy;
 	qboolean vsync;			//r_latewarp_vsync at engage: pace on the compositor's frame callbacks
 	qboolean srgb;
-	fbostate_t srcdepthfbo;	//reads the game view's depth for the per-set copy
+	fbostate_t srcdepthfbo, cropsrcfbo, cropdstfbo;
+	unsigned int scenew, sceneh;	//set only while post-processing this set's scene target
 
 	//shared
 	void *lock;				//middle, and each set's ownership changes with it
@@ -84,9 +85,12 @@ static struct
 	int front;
 	double total[2];		//every count received (and every debugspin count made)
 	double carry[2];		//counts a full forward queue could not take yet
+	vec2_t handoff, lookerror;	//display-only pitch/yaw correction and most recently unshown turn
+	double lastlook;
 
 	//presenter figures (written there, read here for r_latewarp_stats)
 	unsigned int presents, taken, late, turned;
+	unsigned int capped, smoothed, edgeclamped;
 	double sumint, maxint, minint, sumdeg, maxdeg;
 	unsigned int moved;		//Patch 1937: presents r_latewarp_pos moved
 	double summove, maxmove;
@@ -185,13 +189,13 @@ static const char *lw2_vs =
 	"attribute vec2 v_pos;\n"
 	"varying vec2 uv;\n"
 	"void main() { uv = v_pos * 0.5 + 0.5; gl_Position = vec4(v_pos, 0.0, 1.0); }\n";
-/*latewarp.glsl per pixel: the view covers the window (LateWarp_ViewQualifies), so uv*2-1 is the view's NDC; m_warp takes it
-  to where the drawn picture holds that direction (r_latewarp.c's LW_BuildMesh clamps); the viewmodel (depth < 1/3) holds;
-  the premultiplied HUD layer goes over it*/
+/*Map the display's NDC into the wider projection before warping. The viewmodel holds in the unwarped crop;
+  the premultiplied HUD is sampled in display coordinates.*/
 static const char *lw2_fs =
 	"#version 120\n"
 	"uniform sampler2D s_scene, s_depth, s_hud;\n"
 	"uniform mat3 m_warp;\n"
+	"uniform vec2 u_crop;\n"
 	"uniform vec4 u_has;\n"
 	"varying vec2 uv;\n"
 	"void main()\n"
@@ -199,12 +203,13 @@ static const char *lw2_fs =
 	"	vec3 col = vec3(0.0);\n"
 	"	if (u_has.x > 0.5)\n"
 	"	{\n"
-	"		vec3 h = m_warp * vec3(uv * 2.0 - 1.0, 1.0);\n"
+	"		vec2 center = (uv - 0.5) * u_crop + 0.5;\n"
+	"		vec3 h = m_warp * vec3(center * 2.0 - 1.0, 1.0);\n"
 	"		vec2 suv = clamp(h.xy / max(h.z, 0.001), -3.0, 3.0) * 0.5 + 0.5;\n"
 	"		if (u_has.y > 0.5)\n"
 	"		{\n"
-	"			if (texture2D(s_depth, uv).r < 0.3333) suv = uv;\n"
-	"			else if (texture2D(s_depth, suv).r < 0.3333) suv = suv + (suv - uv);\n"
+	"			if (texture2D(s_depth, center).r < 0.3333) suv = center;\n"
+	"			else if (texture2D(s_depth, suv).r < 0.3333) suv = suv + (suv - center);\n"
 	"		}\n"
 	"		col = texture2D(s_scene, suv).rgb;\n"
 	"	}\n"
@@ -240,20 +245,23 @@ static const char *lw2_posfs =
 	"void main()\n"
 	"{\n"
 	"	vec2 c = uv;\n"
-	"	if (texture2D(s_depth, uv).r < 0.3333) c = uv + (uv - gl_FragCoord.xy * u_pixel.xy);\n"
+	"	vec2 center = (gl_FragCoord.xy * u_pixel.xy - 0.5) * u_pixel.zw + 0.5;\n"
+	"	if (texture2D(s_depth, uv).r < 0.3333) c = uv + (uv - center);\n"
 	"	gl_FragColor = vec4(texture2D(s_scene, c).rgb, 1.0);\n"
 	"}\n";
 //over it, blended premultiplied: the held viewmodel opaque, the HUD layer as coverage
 static const char *lw2_overfs =
 	"#version 120\n"
 	"uniform sampler2D s_scene, s_depth, s_hud;\n"
+	"uniform vec2 u_crop;\n"
 	"uniform vec4 u_has;\n"
 	"varying vec2 uv;\n"
 	"void main()\n"
 	"{\n"
+	"	vec2 center = (uv - 0.5) * u_crop + 0.5;\n"
 	"	vec4 hud = texture2D(s_hud, uv);\n"
-	"	if (u_has.y > 0.5 && texture2D(s_depth, uv).r < 0.3333)\n"
-	"		gl_FragColor = vec4(hud.rgb + texture2D(s_scene, uv).rgb * (1.0 - hud.a), 1.0);\n"
+	"	if (u_has.y > 0.5 && texture2D(s_depth, center).r < 0.3333)\n"
+	"		gl_FragColor = vec4(hud.rgb + texture2D(s_scene, center).rgb * (1.0 - hud.a), 1.0);\n"
 	"	else\n"
 	"		gl_FragColor = hud;\n"
 	"}\n";
@@ -277,7 +285,7 @@ static GLuint LW2_Shader(GLenum type, const char *src)
 static struct
 {
 	GLuint main, pos, over;
-	GLint mWarp, mHas, pReproj, pPixel, oHas;
+	GLint mWarp, mHas, mCrop, pReproj, pPixel, oHas, oCrop;
 	float *gridv;
 	unsigned int *gridi;
 	int gridw, gridh, gridcell, gridn;
@@ -288,7 +296,7 @@ static qboolean LW2_Grid(int w, int h, int cell)
 	int gw = (w + cell - 1) / cell, gh = (h + cell - 1) / cell, x, y;
 	float *v;
 	unsigned int *i;
-	if (gw == lw2gl.gridw && gh == lw2gl.gridh && lw2gl.gridv)
+	if (w == lw2gl.gridw && h == lw2gl.gridh && cell == lw2gl.gridcell && lw2gl.gridv)
 		return true;
 	BZ_Free(lw2gl.gridv);
 	BZ_Free(lw2gl.gridi);
@@ -312,13 +320,55 @@ static qboolean LW2_Grid(int w, int h, int cell)
 			*i++ = a; *i++ = b; *i++ = d;
 			*i++ = a; *i++ = d; *i++ = c;
 		}
-	lw2gl.gridw = gw;
-	lw2gl.gridh = gh;
+	lw2gl.gridw = w;
+	lw2gl.gridh = h;
+	lw2gl.gridcell = cell;
 	lw2gl.gridn = 6 * gw * gh;
 	return true;
 }
 
-static void LW2_Draw(const lw2set_t *s, double now)
+/*Do not filter ordinary mouse movement. Only carry the unshown part of a turn across a frame
+  handoff, then pay it back over multiple presents instead of snapping on arrival of the new frame.*/
+static float LW2_Look(const latewarp_snap_t *sn, qboolean fresh, double now, float pitch, float yaw, float *dpitch, float *dyaw)
+{
+	float dt = bound(0, now - lw2.lastlook, 0.05);
+	float scale = 1 - expf(-dt / 0.040f);
+	float lag, mag;
+
+	if (fresh)
+	{
+		lw2.handoff[0] = lw2.lookerror[0];
+		lw2.handoff[1] = lw2.lookerror[1];
+	}
+	lw2.lastlook = now;
+	lag = hypotf(lw2.handoff[0], lw2.handoff[1]);
+	if (lag > 0.01f)
+	{
+		scale = min(scale, 400 * dt / lag);
+		lw2.handoff[0] *= 1 - scale;
+		lw2.handoff[1] *= 1 - scale;
+		__atomic_fetch_add(&lw2.smoothed, 1, __ATOMIC_RELAXED);
+	}
+	else
+		lw2.handoff[0] = lw2.handoff[1] = 0;
+
+	*dpitch = bound(sn->minpitch, sn->viewpitch + pitch + lw2.handoff[0], sn->maxpitch) - sn->viewpitch;
+	*dyaw = yaw + lw2.handoff[1];
+	mag = hypotf(*dpitch, *dyaw);
+	if (mag > sn->maxdeg)
+	{
+		scale = sn->maxdeg / mag;
+		*dpitch *= scale;
+		*dyaw *= scale;
+		mag = sn->maxdeg;
+		__atomic_fetch_add(&lw2.capped, 1, __ATOMIC_RELAXED);
+	}
+	lw2.lookerror[0] = *dpitch - pitch;
+	lw2.lookerror[1] = *dyaw - yaw;
+	return mag;
+}
+
+static void LW2_Draw(const lw2set_t *s, double now, qboolean fresh)
 {
 	static const float tri[6] = {-1,-1, 3,-1, -1,3};
 	float H[9] = {1,0,0, 0,1,0, 0,0,1}, M[16];
@@ -331,32 +381,40 @@ static void LW2_Draw(const lw2set_t *s, double now)
 
 	if (scene && sn->warp)
 	{	//the counts that arrived after this frame read its input, turned as IN_MoveMouse will turn them
-		float np;
-		dyaw = sn->yawpercount * (lw2.total[0] - s->counts[0]);
-		dpitch = sn->pitchpercount * (lw2.total[1] - s->counts[1]);
-		np = bound(sn->minpitch, sn->viewpitch + dpitch, sn->maxpitch);
-		dpitch = np - sn->viewpitch;
-		mag = sqrt(dpitch*dpitch + dyaw*dyaw);
-		if (mag > sn->maxdeg)
-		{
-			if (sn->maxdeg > 0)
-			{
-				dpitch *= sn->maxdeg / mag;
-				dyaw *= sn->maxdeg / mag;
-			}
-			else
-				dpitch = dyaw = 0;
-			mag = sn->maxdeg;
-		}
+		float yaw = sn->yawpercount * (lw2.total[0] - s->counts[0]);
+		float pitch = sn->pitchpercount * (lw2.total[1] - s->counts[1]);
+		pitch = bound(sn->minpitch, sn->viewpitch + pitch, sn->maxpitch) - sn->viewpitch;
+		if (sn->maxdeg > 0)
+			mag = LW2_Look(sn, fresh, now, pitch, yaw, &dpitch, &dyaw);
 		if (mag > 0 && !LateWarp_Homography(sn->proj, sn->view, sn->angles, dpitch, dyaw, H))
-			mag = 0;
+		{
+			dpitch = dyaw = mag = 0;
+			lw2.handoff[0] = lw2.handoff[1] = lw2.lookerror[0] = lw2.lookerror[1] = 0;
+		}
 		if (mag > 0)
 		{
+			int i;
 			lw2.turned++;
 			lw2.sumdeg += mag;
 			if (mag > lw2.maxdeg)
 				lw2.maxdeg = mag;
+			for (i = 0; i < 4; i++)
+			{
+				float x = (i & 1) ? s->crop[0] : -s->crop[0];
+				float y = (i & 2) ? s->crop[1] : -s->crop[1];
+				float z = H[6]*x + H[7]*y + H[8];
+				if (z <= 0 || fabsf(H[0]*x + H[1]*y + H[2]) > z || fabsf(H[3]*x + H[4]*y + H[5]) > z)
+				{
+					__atomic_fetch_add(&lw2.edgeclamped, 1, __ATOMIC_RELAXED);
+					break;
+				}
+			}
 		}
+	}
+	if (!scene || !sn->warp || sn->maxdeg <= 0)
+	{
+		lw2.handoff[0] = lw2.handoff[1] = lw2.lookerror[0] = lw2.lookerror[1] = 0;
+		lw2.lastlook = now;
 	}
 
 	EGL_PresenterSize(&w, &h);
@@ -391,10 +449,18 @@ static void LW2_Draw(const lw2set_t *s, double now)
 			dpitch = dyaw = 0;
 		VectorAdd(sn->origin, move, eye);
 		if (LateWarp_Reprojection(sn->proj, sn->angles, sn->origin, dpitch, dyaw, eye, M) &&
-			LW2_Grid(w, h, sn->posgrid))
-		{	//behind it, the picture only turned: what moving reveals past the frame's edges is never black
+			LW2_Grid(s->scene->width, s->scene->height, sn->posgrid))
+		{	//Crop destination clip space; the source grid and depth still cover the entire captured view.
+			int i;
+			for (i = 0; i < 16; i += 4)
+			{
+				M[i] /= s->crop[0];
+				M[i+1] /= s->crop[1];
+			}
+			//Behind the mesh, the picture only turned: uncovered edges are never black.
 			qglUseProgramObjectARB(lw2gl.main);
 			qglUniformMatrix3fvARB(lw2gl.mWarp, 1, GL_TRUE, H);
+			qglUniform2fvARB(lw2gl.mCrop, 1, s->crop);
 			qglUniform4fARB(lw2gl.mHas, 1, 0, 0, 0);
 			qglVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, tri);
 			qglDrawArrays(GL_TRIANGLES, 0, 3);
@@ -404,7 +470,7 @@ static void LW2_Draw(const lw2set_t *s, double now)
 			qglDepthMask(GL_TRUE);
 			qglUseProgramObjectARB(lw2gl.pos);
 			qglUniformMatrix4fvARB(lw2gl.pReproj, 1, GL_FALSE, M);
-			qglUniform4fARB(lw2gl.pPixel, 1.0f / w, 1.0f / h, 0, 0);
+			qglUniform4fARB(lw2gl.pPixel, 1.0f / w, 1.0f / h, s->crop[0], s->crop[1]);
 			qglVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, lw2gl.gridv);
 			qglDrawElements(GL_TRIANGLES, lw2gl.gridn, GL_UNSIGNED_INT, lw2gl.gridi);
 			qglDisable(GL_DEPTH_TEST);
@@ -412,6 +478,7 @@ static void LW2_Draw(const lw2set_t *s, double now)
 			qglEnable(GL_BLEND);	//the held viewmodel and the HUD layer over it
 			qglBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
 			qglUseProgramObjectARB(lw2gl.over);
+			qglUniform2fvARB(lw2gl.oCrop, 1, s->crop);
 			qglUniform4fARB(lw2gl.oHas, 1, depth ? 1 : 0, 0, 0);
 			qglVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, tri);
 			qglDrawArrays(GL_TRIANGLES, 0, 3);
@@ -429,6 +496,7 @@ static void LW2_Draw(const lw2set_t *s, double now)
 
 	qglUseProgramObjectARB(lw2gl.main);
 	qglUniformMatrix3fvARB(lw2gl.mWarp, 1, GL_TRUE, H);
+	qglUniform2fvARB(lw2gl.mCrop, 1, s->crop);
 	qglUniform4fARB(lw2gl.mHas, scene ? 1 : 0, depth ? 1 : 0, 1, 0);
 	qglVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, tri);
 	qglDrawArrays(GL_TRIANGLES, 0, 3);
@@ -519,6 +587,7 @@ static int LW2_Thread(void *arg)
 	}
 	lw2gl.mWarp = qglGetUniformLocationARB(lw2gl.main, "m_warp");
 	lw2gl.mHas = qglGetUniformLocationARB(lw2gl.main, "u_has");
+	lw2gl.mCrop = qglGetUniformLocationARB(lw2gl.main, "u_crop");
 	lw2gl.pos = LW2_Program(lw2_posvs, lw2_posfs);	//Patch 1937; without it r_latewarp_pos only turns
 	lw2gl.over = lw2gl.pos ? LW2_Program(lw2_vs, lw2_overfs) : 0;
 	if (!lw2gl.over && lw2gl.pos)
@@ -531,6 +600,7 @@ static int LW2_Thread(void *arg)
 		lw2gl.pReproj = qglGetUniformLocationARB(lw2gl.pos, "m_reproj");
 		lw2gl.pPixel = qglGetUniformLocationARB(lw2gl.pos, "u_pixel");
 		lw2gl.oHas = qglGetUniformLocationARB(lw2gl.over, "u_has");
+		lw2gl.oCrop = qglGetUniformLocationARB(lw2gl.over, "u_crop");
 	}
 	qglDisable(GL_DEPTH_TEST);
 	qglDisable(GL_BLEND);
@@ -543,6 +613,7 @@ static int LW2_Thread(void *arg)
 	while (!__atomic_load_n(&lw2.quit, __ATOMIC_ACQUIRE))
 	{
 		double now;
+		unsigned int taken = lw2.taken;
 		lw2set_t *s;
 
 		WL_PresenterPumpInput();
@@ -559,7 +630,7 @@ static int LW2_Thread(void *arg)
 		if (s->snap.spin && s->snap.warp && s->snap.yawpercount && lastspin > 0)
 			LW2_ForwardSynth(s->snap.spin * (now - lastspin) / s->snap.yawpercount, 0);	//r_latewarp_debugspin
 		lastspin = now;
-		LW2_Draw(s, now);
+		LW2_Draw(s, now, taken != lw2.taken);
 		if (lw2.vsync)
 			WL_PresenterFrameRequest();
 		EGL_PresenterSwap();
@@ -650,6 +721,9 @@ static void LW2_Stats(void)
 		lw2.published, lw2.taken, lw2.taken ? (double)lw2.presents / lw2.taken : 0);
 	Con_Printf("  turned %u presents: mean %.3f deg, max %.3f deg; forwarded counts %.0f, %.0f\n", lw2.turned,
 		lw2.turned ? lw2.sumdeg / lw2.turned : 0, lw2.maxdeg, lw2.drained[0], lw2.drained[1]);
+	Con_Printf("  turn capped %u, smoothing handoff %u, rotation hit scene edges %u presents\n",
+		__atomic_load_n(&lw2.capped, __ATOMIC_RELAXED), __atomic_load_n(&lw2.smoothed, __ATOMIC_RELAXED),
+		__atomic_load_n(&lw2.edgeclamped, __ATOMIC_RELAXED));
 	if (lw2.moved)	//Patch 1937
 		Con_Printf("  r_latewarp_pos moved %u presents: mean %.2f units, max %.2f\n", lw2.moved, lw2.summove / lw2.moved, lw2.maxmove);
 }
@@ -693,6 +767,9 @@ static void LW2_Engage(void)
 	lw2.total[0] = lw2.total[1] = lw2.carry[0] = lw2.carry[1] = 0;
 	lw2.drained[0] = lw2.drained[1] = lw2.framestart[0] = lw2.framestart[1] = 0;
 	lw2.presents = lw2.taken = lw2.late = lw2.turned = lw2.published = 0;
+	lw2.capped = lw2.smoothed = lw2.edgeclamped = 0;
+	lw2.handoff[0] = lw2.handoff[1] = lw2.lookerror[0] = lw2.lookerror[1] = 0;
+	lw2.lastlook = 0;
 	lw2.sumint = lw2.maxint = lw2.minint = lw2.sumdeg = lw2.maxdeg = 0;
 	lw2.moved = 0;
 	lw2.summove = lw2.maxmove = 0;
@@ -750,6 +827,8 @@ static void LW2_BindBack(void)
 	}
 	memset(&s->snap, 0, sizeof(s->snap));
 	s->hasdepth = false;
+	s->crop[0] = s->crop[1] = 1;
+	lw2.scenew = lw2.sceneh = 0;
 	hud = R2D_RT_Configure(s->hudname, vid.pixelwidth, vid.pixelheight, LW2_Format(), RT_IMAGEFLAGS);
 	s->hud = hud;
 	GLBE_FBO_Update(&s->hudfbo, FBO_RB_DEPTH|(stencil?FBO_RB_STENCIL:0), &hud, 1, r_nulltex, vid.pixelwidth, vid.pixelheight, 0);
@@ -783,6 +862,7 @@ qboolean GL_LateWarp2_Refresh(void)
 		BZ_Free(shot);
 	}
 
+	lw2.scenew = lw2.sceneh = 0;	//an aborted scene must not leave GL_Set2D using its dimensions
 	latewarp2_stats = LW2_Stats;	//r_latewarp_stats says why 2 stands aside too
 	latewarp2_shot = LW2_Shot;
 	lw2.lastwhy = LateWarp2_Gate(LW2_Supported());
@@ -805,24 +885,50 @@ void GL_LateWarp2_FrameBegin(void)
 
 /*The main view's finished passes go to this set's scene target; its depth (the viewmodel hold reads it) is copied into
   the set, since rt/$lastgameviewdepth is drawn over by the next frame while the presenter may still show this one.*/
-void GL_LateWarp2_SceneBegin(texid_t depth)
+void GL_LateWarp2_SceneSize(unsigned int *w, unsigned int *h)
+{
+	if (lw2.scenew && lw2.sceneh)
+	{
+		*w = lw2.scenew;
+		*h = lw2.sceneh;
+	}
+}
+
+void GL_LateWarp2_CropView(texid_t colour, texid_t depth, unsigned int w, unsigned int h, unsigned int flags)
+{
+	int mx = (colour->width - w) / 2, my = (colour->height - h) / 2;
+	texid_t center = R2D_RT_Configure("rt/$lastgameview", w, h, colour->format, flags);
+	texid_t centerdepth = TEXVALID(depth) ? R2D_RT_Configure("rt/$lastgameviewdepth", w, h, depth->format, flags) : r_nulltex;
+	int old = GLBE_FBO_Update(&lw2.cropsrcfbo, 0, &colour, 1, depth, colour->width, colour->height, 0);
+	GLBE_FBO_Update(&lw2.cropdstfbo, 0, &center, 1, centerdepth, w, h, 0);
+	qglBindFramebufferEXT(GL_READ_FRAMEBUFFER, lw2.cropsrcfbo.fbo);
+	qglBlitFramebufferEXT(mx, my, mx + w, my + h, 0, 0, w, h,
+		GL_COLOR_BUFFER_BIT | (TEXVALID(centerdepth) ? GL_DEPTH_BUFFER_BIT : 0), GL_NEAREST);
+	GLBE_FBO_Pop(old);
+}
+
+void GL_LateWarp2_SceneBegin(texid_t depth, unsigned int w, unsigned int h, const vec2_t crop)
 {
 	lw2set_t *s = &lw2.set[lw2.back];
-	s->scene = R2D_RT_Configure(s->scenename, vid.pixelwidth, vid.pixelheight, LW2_Format(), RT_IMAGEFLAGS);
+	lw2.scenew = w;
+	lw2.sceneh = h;
+	s->crop[0] = crop ? crop[0] : 1;
+	s->crop[1] = crop ? crop[1] : 1;
+	s->scene = R2D_RT_Configure(s->scenename, w, h, LW2_Format(), RT_IMAGEFLAGS);
 	s->depth = r_nulltex;
 	s->hasdepth = false;
 	if (TEXVALID(depth))
 	{	//same format both ends; NEAREST scales it when r_renderscale drew the view at another size
 		int old;
-		s->depth = R2D_RT_Configure(s->depthname, vid.pixelwidth, vid.pixelheight, depth->format, IF_NOMIPMAP|IF_CLAMP|IF_NEAREST|IF_RENDERTARGET);
+		s->depth = R2D_RT_Configure(s->depthname, w, h, depth->format, IF_NOMIPMAP|IF_CLAMP|IF_NEAREST|IF_RENDERTARGET);
 		old = GLBE_FBO_Update(&lw2.srcdepthfbo, 0, NULL, 0, depth, depth->width, depth->height, 0);
-		GLBE_FBO_Update(&s->depthfbo, 0, NULL, 0, s->depth, vid.pixelwidth, vid.pixelheight, 0);
+		GLBE_FBO_Update(&s->depthfbo, 0, NULL, 0, s->depth, w, h, 0);
 		qglBindFramebufferEXT(GL_READ_FRAMEBUFFER, lw2.srcdepthfbo.fbo);
-		qglBlitFramebufferEXT(0, 0, depth->width, depth->height, 0, 0, vid.pixelwidth, vid.pixelheight, GL_DEPTH_BUFFER_BIT, GL_NEAREST);
+		qglBlitFramebufferEXT(0, 0, depth->width, depth->height, 0, 0, w, h, GL_DEPTH_BUFFER_BIT, GL_NEAREST);
 		GLBE_FBO_Pop(old);	//both binding points back to what was bound
 		s->hasdepth = true;
 	}
-	GLBE_FBO_Update(&s->scenefbo, 0, &s->scene, 1, r_nulltex, vid.pixelwidth, vid.pixelheight, 0);
+	GLBE_FBO_Update(&s->scenefbo, 0, &s->scene, 1, r_nulltex, w, h, 0);
 	GLBE_FBO_SetWindow(&s->scenefbo, false);
 	GLBE_FBO_Push(NULL);
 }
@@ -833,6 +939,9 @@ void GL_LateWarp2_SceneEnd(void)
 		R2D_Flush();
 	GLBE_FBO_SetWindow(&s->hudfbo, true);
 	GLBE_FBO_Push(NULL);	//bound whatever the post-process chain left bound
+	lw2.scenew = lw2.sceneh = 0;
+	if (s->crop[0] < 1 || s->crop[1] < 1)
+		GL_Set2D(false);	//the HUD has no guard band
 }
 //before the swap (gl_rmain.c GL_LateWarp_Composite): what the presenter needs of this frame
 void GL_LateWarp2_FrameSnapshot(void)
@@ -873,6 +982,10 @@ void GL_LateWarp2_Shutdown(void)
 	}
 	if (lw2.srcdepthfbo.fbo)
 		GLBE_FBO_Destroy(&lw2.srcdepthfbo);
+	if (lw2.cropsrcfbo.fbo)
+		GLBE_FBO_Destroy(&lw2.cropsrcfbo);
+	if (lw2.cropdstfbo.fbo)
+		GLBE_FBO_Destroy(&lw2.cropdstfbo);
 }
 #else
 //builds without the GL/EGL/Wayland trio: r_latewarp 2 acts as 1
@@ -880,7 +993,9 @@ qboolean GL_LateWarp2_Refresh(void) { return false; }
 qboolean GL_LateWarp2_Engaged(void) { return false; }
 qboolean GL_LateWarp2_OwnsSwap(void) { return false; }
 void GL_LateWarp2_FrameBegin(void) {}
-void GL_LateWarp2_SceneBegin(texid_t depth) {}
+void GL_LateWarp2_SceneSize(unsigned int *w, unsigned int *h) {}
+void GL_LateWarp2_CropView(texid_t colour, texid_t depth, unsigned int w, unsigned int h, unsigned int flags) {}
+void GL_LateWarp2_SceneBegin(texid_t depth, unsigned int w, unsigned int h, const vec2_t crop) {}
 void GL_LateWarp2_SceneEnd(void) {}
 void GL_LateWarp2_FrameSnapshot(void) {}
 void GL_LateWarp2_Publish(void) {}
