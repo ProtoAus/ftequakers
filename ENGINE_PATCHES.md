@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2141 — Canals shader warm-up on by default
+
+**Problem.** Patch 2125's Canals route list only helped players who typed `r_mapready_routeprepare 18` before loading. Everyone else's first visit (or first after a driver or game update) still compiled dozens of shaders mid-run: the normal 6-second activation budget, shared with props, reached 60 of the map list's 144 variants on a cold driver cache. The map list already names nearly all of them; the budget, not the list, was short.
+
+**Change.** `r_mapready_routeprepare` now defaults to 18 (still never from a server and not saved). A map that ships `glsl/maproute/<map>.txt` (only `bhop_canals`) prepares that list first with its own soft deadline, then the normal map list runs under the general budget instead of being skipped, so its extra entries still compile when time allows. Each list's duplicate check is now its own; it was indexed by the shared priority counter, which a second list would have read past. `r_mapready_info` reports the route's own entries, compiled and pending counts. 0 restores the previous loading. Vulkan, other maps and the general budgets are unchanged.
+
+**Verified.** Linux OpenGL, RTX 2080 SUPER, NVIDIA 620.85.02, i9-9900K; the same candidate binary with the cvar forced to 0 vs left at its default; same max-effects 161.5-second Canals replay, 1920x1200, released 0.1.81 VMs. Empty driver and learned caches: 58 to 0 in-play compiles (3.33 s to 0), 0.1% low FPS 12/15/10 to 69/121/104 over the three replay thirds, worst frame 331 to 28 ms, mean 292.7 to 309.2 FPS; activation 6.07 to 8.20 s, launch to ready 25.3 to 26.9 s. Cached return (each arm's own driver cache): activation 6.01 vs 6.00 s, launch to ready 19.9 vs 19.4 s, no in-play compiles either way, mean 313 vs 315 FPS, so the default costs nothing once the shaders are cached. One run per arm. Win64 cross-build clean.
+
 ## Patch 2140 — Ease small camera snaps next to rotating Source brushes
 
 **Problem.** A rotating BSP pusher can move the player on the server before the new pose is available on the client. The movement correction is necessary, but snapping the camera by the full amount in one frame is jarring at the `ahop_coast` starting doors.
