@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2122 — Fix Vulkan paint, rampwear and streaming allocation
+
+**Problem.** Vulkan drew paint as squares and displayed raw rampwear atlas colours. Under heavy draw loads a failed Vulkan streaming allocation could also reach the driver as a buffer bind.
+
+**Change.** Embed a Vulkan circular paint program and a matching rampwear atlas decoder. The client selects the paint shader on Vulkan, leaving OpenGL unchanged. Check streaming allocation, bind and map results and retry another compatible host-visible type when direct streaming runs out of device memory. This does not change renderer defaults or claim Vulkan performance or shadow parity.
+
+**Verified.** Paired Linux OpenGL/Vulkan captures on the RTX 2080 SUPER measured a matching circular paint mask and reduced rampwear effect error from 36.59 to 1.16 on a 0–255 scale. The Vulkan candidate passed the same control with the Vulkan validation layer and completed the Coast no-visibility stress case that previously crashed. These are GPU results from the source candidate before integration onto current main; current main was built separately. Windows was not tested.
+
 ## Patch 2121 — Restore bidirectional portals on bhop_2006isback
 
 **Problem.** The World of Surf and Momentum downloads are byte-identical. The BSP's six active `linked_portal_door` entities include two that omit `partnername`: `startstage3` and `exitstage3`. Both are valid destinations but neither side rendered or crossed in the missing direction.

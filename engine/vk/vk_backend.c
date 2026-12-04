@@ -569,6 +569,8 @@ typedef struct
 	vec4_t snow_settings[6];
 	vec4_t w_source_sunlm; // linear direct sun RGB; w is the lightmap storage scale
 	vec4_t w_fogradial;
+	vec4_t rampwear_settings;
+	vec4_t rampwear_debug;
 } vkcbuf_entity_t;
 
 #define VK_FALLBACK_VERTICES 65536u
@@ -1288,7 +1290,15 @@ static const struct
 	{"DB_ACCELERATIONINSTANCE",	VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT},
 #endif
 };
-//creates a new dynamic buffer for us to use while streaming. because spoons.
+// Streaming memory can exhaust the small host-visible device-local heap on
+// discrete GPUs. If it does, keep direct streaming with ordinary host memory.
+static void VKBE_CheckStreamingResult(VkResult result, const char *operation, enum dynbuf_e type, VkDeviceSize size)
+{
+	if (result != VK_SUCCESS)
+		Sys_Error("Vulkan streaming %s for %s (%llu bytes): %s", operation, dynbuf_info[type].name,
+			(unsigned long long)size, VK_VKErrorToString(result));
+}
+
 static struct dynbuffer *VKBE_AllocNewStreamingBuffer(struct dynbuffer **link, enum dynbuf_e type, VkDeviceSize minsize)
 {
 	VkBufferCreateInfo bufinf = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
@@ -1296,6 +1306,7 @@ static struct dynbuffer *VKBE_AllocNewStreamingBuffer(struct dynbuffer **link, e
 	VkMemoryAllocateInfo memAllocInfo = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
 	VkMemoryAllocateFlagsInfo memAllocFlagsInfo = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
 	struct dynbuffer *n = Z_Malloc(sizeof(*n));
+	VkResult result;
 	qboolean usestaging = (vk_usedynamicstaging & (1u<<type))!=0;
 
 	while(1)
@@ -1316,25 +1327,30 @@ static struct dynbuffer *VKBE_AllocNewStreamingBuffer(struct dynbuffer **link, e
 		{
 			//create two buffers, one staging/host buffer and one device buffer
 			bufinf.usage |= VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-			vkCreateBuffer(vk.device, &bufinf, vkallocationcb, &n->devicebuf);
+			VKBE_CheckStreamingResult(vkCreateBuffer(vk.device, &bufinf, vkallocationcb, &n->devicebuf),
+				"create device buffer", type, bufinf.size);
 			DebugSetName(VK_OBJECT_TYPE_BUFFER, (uint64_t)n->devicebuf, dynbuf_info[type].name);
 			bufinf.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
-			vkCreateBuffer(vk.device, &bufinf, vkallocationcb, &n->stagingbuf);
-			DebugSetName(VK_OBJECT_TYPE_BUFFER, (uint64_t)n->devicebuf, "DB_AUTOSTAGING");
+			VKBE_CheckStreamingResult(vkCreateBuffer(vk.device, &bufinf, vkallocationcb, &n->stagingbuf),
+				"create staging buffer", type, bufinf.size);
+			DebugSetName(VK_OBJECT_TYPE_BUFFER, (uint64_t)n->stagingbuf, "DB_AUTOSTAGING");
 
 			vkGetBufferMemoryRequirements(vk.device, n->devicebuf, &mem_reqs);
 			n->align = mem_reqs.alignment-1;
 			memAllocInfo.allocationSize = mem_reqs.size;
 			memAllocInfo.memoryTypeIndex = vk_find_memory_require(mem_reqs.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-			VkAssert(vkAllocateMemory(vk.device, &memAllocInfo, vkallocationcb, &n->devicememory));
+			VKBE_CheckStreamingResult(vkAllocateMemory(vk.device, &memAllocInfo, vkallocationcb, &n->devicememory),
+				"allocate device memory", type, memAllocInfo.allocationSize);
 			DebugSetName(VK_OBJECT_TYPE_DEVICE_MEMORY, (uint64_t)n->devicememory, "DB_AUTOSTAGING");
-			VkAssert(vkBindBufferMemory(vk.device, n->devicebuf, n->devicememory, 0));
+			VKBE_CheckStreamingResult(vkBindBufferMemory(vk.device, n->devicebuf, n->devicememory, 0),
+				"bind device memory", type, memAllocInfo.allocationSize);
 
 			n->renderbuf = n->devicebuf;
 		}
 		else
 		{	//single buffer. we'll write directly to the buffer.
-			vkCreateBuffer(vk.device, &bufinf, vkallocationcb, &n->stagingbuf);
+			VKBE_CheckStreamingResult(vkCreateBuffer(vk.device, &bufinf, vkallocationcb, &n->stagingbuf),
+				"create streaming buffer", type, bufinf.size);
 			DebugSetName(VK_OBJECT_TYPE_BUFFER, (uint64_t)n->stagingbuf, dynbuf_info[type].name);
 
 			n->renderbuf = n->stagingbuf;
@@ -1366,9 +1382,27 @@ static struct dynbuffer *VKBE_AllocNewStreamingBuffer(struct dynbuffer **link, e
 			memAllocFlagsInfo.flags |= VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
 		if (memAllocFlagsInfo.flags)
 			memAllocInfo.pNext = &memAllocFlagsInfo;
-		VkAssert(vkAllocateMemory(vk.device, &memAllocInfo, vkallocationcb, &n->stagingmemory));
+		result = vkAllocateMemory(vk.device, &memAllocInfo, vkallocationcb, &n->stagingmemory);
+		if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY && !dynbuf_info[type].nomap)
+		{
+			// The first host-visible type can also be the preferred type. Exclude
+			// any failed type explicitly and try the other host-visible choices.
+			uint32_t types = mem_reqs.memoryTypeBits;
+			while (result == VK_ERROR_OUT_OF_DEVICE_MEMORY)
+			{
+				uint32_t next;
+				types &= ~(1u << memAllocInfo.memoryTypeIndex);
+				next = vk_find_memory_try(types, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+				if (next == ~0u)
+					break;
+				memAllocInfo.memoryTypeIndex = next;
+				result = vkAllocateMemory(vk.device, &memAllocInfo, vkallocationcb, &n->stagingmemory);
+			}
+		}
+		VKBE_CheckStreamingResult(result, "allocate streaming memory", type, memAllocInfo.allocationSize);
 		DebugSetName(VK_OBJECT_TYPE_DEVICE_MEMORY, (uint64_t)n->stagingmemory, dynbuf_info[type].name);
-		VkAssert(vkBindBufferMemory(vk.device, n->stagingbuf, n->stagingmemory, 0));
+		VKBE_CheckStreamingResult(vkBindBufferMemory(vk.device, n->stagingbuf, n->stagingmemory, 0),
+			"bind streaming memory", type, memAllocInfo.allocationSize);
 
 		if (dynbuf_info[type].nomap)
 		{
@@ -1377,7 +1411,8 @@ static struct dynbuffer *VKBE_AllocNewStreamingBuffer(struct dynbuffer **link, e
 		}
 		else
 		{
-			VkAssert(vkMapMemory(vk.device, n->stagingmemory, 0, n->size, 0, &n->ptr));	//persistent-mapped.
+			VKBE_CheckStreamingResult(vkMapMemory(vk.device, n->stagingmemory, 0, n->size, 0, &n->ptr),
+				"map streaming memory", type, n->size);
 
 			n->stagingcoherent = !!(vk.memory_properties.memoryTypes[memAllocInfo.memoryTypeIndex].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
 		}
@@ -5094,7 +5129,33 @@ static void VKBE_SnowUniforms(vec4_t *settings)
 	}
 }
 
-//also updates the entity constant buffer
+// QC owns these cvars and can register them again after a VM reload. Resolve
+// by name once per frame, not in each draw and not when compiling a pipeline.
+static void VKBE_RampwearUniforms(vkcbuf_entity_t *cbe)
+{
+	static unsigned int frame = ~0u;
+	static vec4_t settings, debug;
+	if (frame != (unsigned int)host_framecount)
+	{
+		static const char *const names[] = {
+			"r_rampwear_dirt", "r_rampwear_scratch", "r_rampwear_distance", "r_rampwear_shine"
+		};
+		static const float defaults[] = {0, 1.5f, 12000, 0.15f};
+		unsigned int i;
+		cvar_t *var;
+		frame = host_framecount;
+		for (i = 0; i < countof(names); ++i)
+		{
+			var = Cvar_FindVar(names[i]);
+			settings[i] = var ? var->value : defaults[i];
+		}
+		var = Cvar_FindVar("r_rampwear_debug");
+		debug[0] = var ? var->value : 0;
+	}
+	Vector4Copy(settings, cbe->rampwear_settings);
+	Vector4Copy(debug, cbe->rampwear_debug);
+}
+
 // Recover perspective eye XY / depth from Vulkan's framebuffer coordinates.
 // Like GL the horizontal viewport axis is unchanged, but ftetransform flips Y.
 static void VKBE_FogRadial(vec4_t out)
@@ -5361,6 +5422,7 @@ static void BE_RotateForEntity (const entity_t *fte_restrict e, const model_t *f
 	cbe->w_fogdensity = r_refdef.globalfog.density;
 	cbe->w_fogdepthbias = r_refdef.globalfog.depthbias;
 	VKBE_FogRadial(cbe->w_fogradial);
+	VKBE_RampwearUniforms(cbe);
 	// ftetransform maps GL-style clip depth into Vulkan's [0, 1]. For a
 	// non-oblique perspective view, device Z = x + y / forward distance.
 	cbe->w_depthprojection[0] = (1.0f - r_refdef.m_projection_std[10]) * 0.5f;

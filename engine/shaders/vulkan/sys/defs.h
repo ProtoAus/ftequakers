@@ -31,6 +31,10 @@ layout(std140, binding=0) uniform entityblock
 	vec4 snow_settings[6]; // Existing snow blobs own these offsets.
 	vec4 w_source_sunlm; // RGB in linear light; w is the lightmap storage scale
 	vec4 w_fogradial; // eye XY / depth = pixel XY * .xy + .zw; zero for depth fog
+#ifdef RAMPWEAR_SETTINGS
+	vec4 rampwear_settings; // dirt, scratch, distance, shine
+	vec4 rampwear_debug; // x: visualise atlas coverage
+#endif
 };
 #define e_lmscale (e_lmscales[0])
 

@@ -25,8 +25,8 @@ def compile_shader(name, text, directory, packer):
     (work / 'sys').symlink_to(ROOT / 'vulkan' / 'sys', target_is_directory=True)
     (work / 'source.glsl').write_text(text)
     result = subprocess.run((packer, './source.glsl', 'program.fvb'), cwd=work,
-                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=True)
-    if 'error:' in result.stdout.lower() or 'not generated' in result.stdout.lower():
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    if result.returncode or 'error:' in result.stdout.lower() or 'not generated' in result.stdout.lower():
         raise RuntimeError(f'{name}: {result.stdout}')
     blob = (work / 'program.fvb').read_bytes()
     v, nv, f, nf = struct.unpack_from('<4I', blob, 28)
@@ -49,8 +49,8 @@ def main():
         bump = 'bumpanim:2DArray=3' if animate else 'normalmap'
         programs[f'vmt/{name}'] = (f'!!samps refr=0 refl=1 depth=2 {bump} reflectcube\n' +
                                  template.replace('/* WATER_VARIANT */', '#define WATER_ANIM' if animate else ''))
-    programs['ftesurf_snow'] = (sources / 'ftesurf_snow.glsl').read_text()
-    programs['sourcealphadepth'] = (sources / 'sourcealphadepth.glsl').read_text()
+    for name in ('ftesurf_snow', 'sourcealphadepth', 'ftesurf_paint', 'ftesurf_rampwear_v2'):
+        programs[name] = (sources / f'{name}.glsl').read_text()
     with tempfile.TemporaryDirectory(prefix='vk-vmt-') as tmp:
         directory = Path(tmp)
         packer_source = (ROOT / 'makevulkanblob.c').read_text()
