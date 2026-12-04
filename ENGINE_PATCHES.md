@@ -8,6 +8,14 @@
 
 **Verified.** Zero-warning Linux NoDeploy build including qcframes. With the published 0.1.81 client on a dedicated loopback lobby, the reported save pose shows the missing brush again. A controlled drop at that brush went from server-only grounding to matching client/server grounding, height and vertical speed. The same map also booted in an isolated copy of the live ARM64 server with the server-only build and unchanged client VM.
 
+## Patch 2117 — Open the stage 8 gate on surf_vegetables
+
+**Problem.** The floor trigger fired `Open`, but the solid `func_movelinear` was frozen. It blocked the authored teleport to stage 9.
+
+**Change.** Admit just the matching stage 8 brush to the existing solid BSP pusher path. It rises 257 units at 100 units per second and fires `OnFullyOpen` on arrival; the map's existing output closes it after five seconds. Other brushes keep their existing behavior. No engine, client QC, protocol or QC Build change.
+
+**Verified.** Linux NoDeploy compiled all three VMs with zero warnings and passed qcframes. On the actual BSP with the released 0.1.81 engine and a dedicated loopback client, the unpatched control touched the trigger but stopped at the door. The patched client reached the stage 9 teleport twice; the door took the authored path, waited five seconds, and reblocked the same player hull each time. The uninstrumented build also loaded the reported slot 004 and reached stage 9. No live deployment.
+
 ## Patch 2116 — Time Add paint camera moves and cuts to the brush
 
 **Problem.** The first camera followed the contact it had already painted. It could lag around a bend or swing toward a distant ramp after the brush arrived.
