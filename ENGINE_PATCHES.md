@@ -8,6 +8,14 @@
 
 **Verified.** In Linux OpenGL at the reported `surf_antagonist` torch, the released client drew black quads with an unreadable atlas override. The patched client drew the built-in fire without black quads. With a valid atlas it drew the animated sheet. Both patched paths survived `vid_reload` and `vid_restart`; restoring the valid atlas and restarting the renderer switched back to the sheet. `vbsp_emit_fire 0` removed the particles in the same view.
 
+## Patch 2127 — Name the required games on Maps cards
+
+**Problem.** Hovering a dependency icon showed the card's generic records tooltip, leaving the game represented by the icon unidentified.
+
+**Change.** Give each drawn dependency icon a mouse-only tooltip within the card's clipping bounds. It uses the full game title and takes precedence over the records tooltip without adding a click target or a keyboard stop. Missing icon art still uses the existing text-only dependency line. Menu QC only; no native pin, protocol or QC Build change.
+
+**Verified.** Linux NoDeploy built all three VMs with zero warnings and passed qcframes. In an offline rendered Linux fixture, the control showed the records tip on both icons; the patch showed the correct full title on each. The gap and a card without icon art retained the records tip, moving away cleared the tooltip, keyboard mode stayed quiet, and clicking the icon still selected the map. Used synthetic icon art on the 0.1.83 engine; live Steam art and Windows manual input were not tested.
+
 ## Patch 2126 — Load Source maps faster
 
 **Problem.** Native release builds omitted optimization flags for the HL2 plugin. Lightmap loading also applied the same transfer function independently to millions of RGBExp32 samples.
