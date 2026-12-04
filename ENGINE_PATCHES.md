@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2138 — Fix the Cook’s Assistant and agtricks checkpoint routes
+
+**Problem.** `bhop_cooksassistant` uses a collectible filter on the castle’s reset teleports and soft barriers. WoS didn’t support that filter or the barriers. On `agtricks`, the finish lies inside the start room, and the timer didn’t enforce the required checkpoint sequence.
+
+**Change.** Track the cook’s four unique ingredients per player, preserving the map’s Wheat prerequisite for Flour. Keep the castle’s reset teleports and directional braking active only for players missing ingredients. For `agtricks` main, require the four ordered checks after leaving START and let the valid return finish without re-arming. Both compatibility rules are map-scoped. Server and client QuakeC only; no native pin, protocol, or QC Build change.
+
+**Verified.** Linux NoDeploy built all three VMs with zero warnings. Dedicated Linux control/subject probes on both real BSPs and zone exports reproduced the original failures and passed 26 checks with the fix. These included incomplete and duplicate pickups, two-player isolation, both castle barriers, the `agtricks` start-room shortcut and incomplete return, and valid finishes on both maps. No full client playthrough or live rollout.
+
 ## Patch 2137 — Draw a soft glow when a light sprite cannot load
 
 **Problem.** On surf_tensor2, a readable glow material with a failed texture could draw a large translucent purple checkerboard instead of light. A material handle or image size does not establish that its texture decoded.
