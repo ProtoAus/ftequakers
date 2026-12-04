@@ -98,10 +98,12 @@ cvar_t r_glsl_warm = CVARFD("r_glsl_warm", "1", CVAR_ARCHIVE, "FTESurf Patch 127
 #define GLSLWARM_BYTES (4*1024*1024)		//written and read, at most
 #define GLSLWARM_SEED "glsl/warmseed.txt"	//FTESurf Patch 1282: the release's starter list, read beside this PC's
 #define GLSLWARM_MAX 65536					//permutations kept, all programs together
+cvar_t r_mapready_routeprepare = CVARFD("r_mapready_routeprepare", "0", CVAR_NOTFROMSERVER|CVAR_NOSAVE,
+	"Optional local OpenGL warm-up (0..20 soft seconds from activation). Set 18 before joining bhop_canals to precompile a measured route's shaders. May extend loading; 0 keeps normal loading. One driver compile cannot be interrupted.");
 cvar_t r_mapready_budget = CVARFD("r_mapready_budget", "6", CVAR_ARCHIVE, "Soft seconds (0..10) for registered models/images and remembered active GLSL permutations at activation, then every permutation of the small programs (Patch 1574), then where fog can be drawn the other fog variant of the listed ones (Patch 1578). A single upload/driver compile cannot be preempted. Expiry is incomplete, NOT server timer admission; see r_mapready_info. (FTESurf Patch 1442: 6, was 2; the window stays responsive meanwhile.)");
 static struct
 {
-	qboolean observing, warming, invalidated, budgethit, overflow, trace;
+	qboolean observing, warming, invalidated, budgethit, overflow, trace, routepriority;
 	int programs, eligible, available, compiled, failed, pending, unavailable;
 	int priority, prioritymissing, priorityavailable, prioritycompiled, priorityfailed, prioritypending;
 	int whole, wholeeligible, wholeavailable, wholecompiled, wholefailed, wholepending;	//FTESurf Patch 1574: small programs warmed whole, after the list
@@ -5868,6 +5870,8 @@ void R_MapReadyInfo_f(void)
 		mapready.seconds, mapready.budgethit, mapready.overflow);
 	Con_Printf("mapready: programs %i unavailable %i eligible %i available %i compiled %i failed %i pending %i\n",
 		mapready.programs, mapready.unavailable, mapready.eligible, mapready.available, mapready.compiled, mapready.failed, mapready.pending);
+	if (mapready.routepriority)
+		Con_Printf("mapready: route preparation entries %u (see priority counters)\n", (unsigned int)mapready.priority);
 	if (mapready.priority)
 		Con_Printf("mapready: map priority %i missing %i available %i compiled %i failed %i pending %i\n",
 			mapready.priority, mapready.prioritymissing, mapready.priorityavailable, mapready.prioritycompiled,
@@ -5961,7 +5965,41 @@ static qboolean MapReady_PriorityTry(program_t *prog, unsigned int p)
 	prog->permu[p] = variant;
 	return true;
 }
-static void MapReady_Priority(program_t **programs, unsigned int count, double deadline)
+// Reject a malformed route list before letting it replace ordinary map priority.
+static qboolean MapReady_ValidRoute(const char *line, const char *header)
+{
+	const char *nl, *last, *name;
+	char *end;
+	unsigned int entries = 0;
+	unsigned long value;
+	size_t len = strlen(header);
+	if (strncmp(line, header, len))
+		return false;
+	line += len;
+	if (*line == '\r')
+		line++;
+	if (*line++ != '\n')
+		return false;
+	for (; *line; line = nl + 1)
+	{
+		nl = strchr(line, '\n');
+		if (!nl || ++entries > MAPREADY_PRIORITY_ENTRIES || !isxdigit((unsigned char)*line))
+			return false;
+		value = strtoul(line, &end, 16);
+		if (end >= nl || *end != ' ' || !value || value >= PERMUTATIONS)
+			return false;
+		last = nl[-1] == '\r' ? nl - 1 : nl;
+		name = end + 1;
+		if (name >= last || last - name > 511)
+			return false;
+		for (; name < last; name++)
+			if ((unsigned char)*name < '!' || (unsigned char)*name > '~')
+				return false;
+	}
+	return entries != 0;
+}
+
+static qboolean MapReady_Priority(program_t **programs, unsigned int count, double deadline, qboolean route)
 {
 	struct { unsigned int perm; const char *name; } tried[MAPREADY_PRIORITY_ENTRIES];
 	char stem[MAX_QPATH], path[MAX_QPATH+32], header[128], *buf, *line, *nl, *name, *end;
@@ -5972,34 +6010,43 @@ static void MapReady_Priority(program_t **programs, unsigned int count, double d
 	program_t *prog;
 	double now = Sys_DoubleTime();
 	if (!cl.worldmodel || now >= deadline)
-		return;
+		return false;
 	COM_FileBase(cl.worldmodel->name, stem, sizeof(stem));
 	if (!*stem || strspn(stem, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") != strlen(stem))
-		return;
+		return false;
 	Q_snprintfz(path, sizeof(path), "maps/%s.bsp", stem);
 	if (strcmp(path, cl.worldmodel->name))
-		return; // avoid same-stem entries for a model or BSP in another directory
-	Q_snprintfz(path, sizeof(path), "glsl/mapwarm/%s.txt", stem);
+		return false; // avoid same-stem entries for a model or BSP in another directory
+	Q_snprintfz(path, sizeof(path), "glsl/%s/%s.txt", route ? "maproute" : "mapwarm", stem);
 	f = FS_OpenVFS(path, "rb", FS_GAMEONLY);
 	if (!f)
-		return;
+		return false;
 	len = VFS_GETLEN(f);
 	if (len <= 0 || len > MAPREADY_PRIORITY_BYTES)
 	{
 		VFS_CLOSE(f);
-		return;
+		return false;
 	}
 	buf = BZ_Malloc(len + 1);
 	if (VFS_READ(f, buf, len) != (int)len || memchr(buf, 0, len))
 	{
 		VFS_CLOSE(f);
 		BZ_Free(buf);
-		return;
+		return false;
 	}
 	VFS_CLOSE(f);
 	buf[len] = 0;
 	GLSLWarm_Header(header, sizeof(header));
-	deadline = now + (deadline - now) * 0.6;
+	if (route)
+	{
+		if (!MapReady_ValidRoute(buf, header) || Sys_DoubleTime() >= deadline)
+		{
+			BZ_Free(buf);
+			return false;
+		}
+	}
+	else
+		deadline = now + (deadline - now) * 0.6;
 	for (line = buf; mapready.priority < MAPREADY_PRIORITY_ENTRIES && (nl = strchr(line, '\n')); line = nl)
 	{
 		if (nl > line && nl[-1] == '\r') nl[-1] = 0;
@@ -6040,6 +6087,7 @@ static void MapReady_Priority(program_t **programs, unsigned int count, double d
 			mapready.priorityfailed++;
 	}
 	BZ_Free(buf);
+	return mapready.priority != 0;
 }
 //FTESurf Patch 1578: whether this map can draw PERMUTATION_FOG (one site, gl_backend.c). A Source world always can: its
 //fog controllers switch on later (SetFogController; 26 maps start on a disabled one) and its water fogs the view without
@@ -6106,7 +6154,12 @@ void GLSLWarm_MapActive(void)
 					break;
 			}
 			qsort(programs, count, sizeof(*programs), MapReady_ComparePrograms);
-			MapReady_Priority(programs, count, deadline);
+			// P2125: extra time applies only to the opt-in route list, not the general sweeps.
+			if (r_mapready_routeprepare.value > 0)
+				mapready.routepriority = MapReady_Priority(programs, count,
+					start + bound(0, r_mapready_routeprepare.value, 20), true);
+			if (!mapready.routepriority)
+				MapReady_Priority(programs, count, deadline, false);
 			if (!glslwarm_mem)	//no list: nothing known to close over; set after the walk above, which stops at overflow
 				mapready.overflow = true;
 			for (i = 0; i < (unsigned int)count; i++)

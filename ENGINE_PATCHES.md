@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2125 — Optional Canals shader preparation on OpenGL
+
+**Problem.** On a first visit to Canals the ordinary OpenGL warm-up leaves many route variants to compile during play, where a cold driver compile hitches.
+
+**Change.** Set `r_mapready_routeprepare 18` locally before loading `bhop_canals` to precompile the known route variants during activation. The default is `0`; normal loading, the learned list and the general shader budget are unchanged. This is a soft deadline from the start of activation; an in-flight driver compile cannot be interrupted. The route list is bounded, checked in full before use and separate from the normal per-map list. Missing or incompatible data falls back to normal priority. The list can only ask for supported permutations of already registered programs, and the ordinary lazy path still handles anything it misses.
+
+**Verified.** This shifts shader stutter from a first visit into loading; it is not a warm-cache or average-FPS optimization. Linux OpenGL on an RTX 2080 SUPER, empty driver and learned caches, same max-effects Canals replay: 144 variants prepared, 61 to 0 in-play compiles, 0.1% low FPS of 12/16/13 to 65/84/83 over the three replay windows, and 312.58 to 312.86 average FPS. Activation took 6.02 vs 7.78 s. Default-off, missing-list and malformed-list controls all used the normal map list. No changes to Vulkan, gameplay, server protocol or asset formats.
+
 ## Patch 2124 — Compare runs from the leaderboard
 
 **Change.** Client QuakeC adds a Compare button beside Line. Only one leaderboard replay can hold the Comparison HUD reference; changing or clearing that reference leaves separately checked lines alone. The default comparison still works with no selected row. This reuses the existing replay endpoints and recording format. No native change, engine repin, protocol change or QC Build bump.
