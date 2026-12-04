@@ -1824,6 +1824,8 @@ void V_CalcRefdef (playerview_t *pv)
 	VectorMA(r_refdef.vieworg, -viewheight, pv->gravitydir, r_refdef.vieworg);
 	if (!pv->spectator && (pv->portalpmtype == PM_NORMAL || pv->portalpmtype == PM_DEAD))
 		VectorAdd(r_refdef.vieworg, pv->portaloffset, r_refdef.vieworg);
+	if (!practiceview && !(chase_active.ival && cls.allow_cheats))
+		CL_ApplyRotatingBrushView(pv, r_refdef.vieworg);
 
 // set up gun position
 	V_CalcGunPositionAngle (pv, bob);

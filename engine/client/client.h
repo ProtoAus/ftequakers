@@ -768,6 +768,13 @@ struct playerview_s
 	vec3_t		portaloffset; // predicted rotated-eye correction
 	vec3_t		portalcentre; // local hull, independent of later remote prediction
 	int			portalpmtype;
+	struct {
+		vec3_t offset, origin;
+		double start;
+		int ack, offsetack, player, servercount;
+		float saveseq;
+		qboolean active;
+	} rotatingbrushview; // render reconciliation only; not an input to pmove
 	float		viewheight;
 	int			waterlevel;		//for smartjump
 
@@ -1729,6 +1736,7 @@ void CL_InitPrediction (void);
 qboolean CL_SourcePracticePredictReset(int seat, float request, float seedframe);
 void CL_CacheSourcePhase(int seat, const char *text); // P924: packet-time phase history
 qboolean CL_GetSourcePracticeViewOffset(const playerview_t *pv, vec3_t out, float *viewheight); // camera-only paired feet/eye
+void CL_ApplyRotatingBrushView(playerview_t *pv, vec3_t eye);
 void CL_PredictMove (void);
 void CL_PredictUsercmd (int seat, int entnum, player_state_t *from, player_state_t *to, usercmd_t *u);
 #ifdef Q2CLIENT

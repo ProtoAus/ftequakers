@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2140 — Ease small camera snaps next to rotating Source brushes
+
+**Problem.** A rotating BSP pusher can move the player on the server before the new pose is available on the client. The movement correction is necessary, but snapping the camera by the full amount in one frame is jarring at the `ahop_coast` starting doors.
+
+**Change.** Ease a small horizontal snap over 80 ms if an acknowledged prediction error agrees with the actual visible step and the player's hull is near a recently rotated inline BSP solid. Trace the eased eye against the scene and discard the offset if blocked. This is camera-only: no changes to the simulation, player hull, aim, protocol or raw `cl_prederror` reporting. `cl_pred_mover_view 0` disables it; `2` logs the easing. Large and vertical corrections, view changes and practice/portal offsets are not blended into the door ease.
+
+**Verified.** Linux client on a dedicated server, real `ahop_coast`: at 100 FPS and 115 ms added outbound delay, both arms reported the same 6.28-unit correction and server position. The maximum single-frame camera step fell from 6.281 to 0.786 units. Also exercised contact without added delay, a clean repeat crossing, and the large setup warp (no smoothing). Not a change to mover prediction accuracy; no live lobby or Windows runtime test.
+
 ## Patch 2138 — Fix the Cook’s Assistant and agtricks checkpoint routes
 
 **Problem.** `bhop_cooksassistant` uses a collectible filter on the castle’s reset teleports and soft barriers. WoS didn’t support that filter or the barriers. On `agtricks`, the finish lies inside the start room, and the timer didn’t enforce the required checkpoint sequence.

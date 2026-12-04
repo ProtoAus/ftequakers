@@ -95,6 +95,8 @@ cvar_t	cl_predict_angleexact = CVARD("cl_predict_angleexact","1", "Reconcile a p
 cvar_t	cl_predict_angledebug = CVARD("cl_predict_angledebug","0", "FTESurf Patch 396: 1 records every predicted-snap and setangle decision into a memory log; 2 also each sent command's yaw and the view yaw for 1 s after each. predangle_dump prints and clears it. Nothing prints while recording.");
 static cvar_t	cl_prederror = CVARD("cl_prederror","4", "Print one line per acked command whose server origin differs from what this client predicted for it by more than this many units (FTESurf Patch 335). 0 disables. The line IS the snap-back report: it names the sequence and both origins, so a disagreement between the client's trigger mirror and the server's is a quotable number instead of a feeling.");
 //FTESurf Patch 1195: the prederror report.  QC watches the count; prederr_dump writes the ring.
+static cvar_t cl_pred_mover_view = CVARFD("cl_pred_mover_view", "1", CVAR_ARCHIVE,
+	"Ease small camera corrections next to rotating Source brush movers. Does not change player movement or collision. 0 disables; 2 logs each eased correction.");
 static cvar_t	cl_prederror_count = CVARFD("cl_prederror_count","0", CVAR_NOSAVE|CVAR_NOSET, "How many cl_prederror lines this session has printed, so QC can see one happen (FTESurf Patch 1195). Read-only.");
 static cvar_t	cl_prederror_last = CVARFD("cl_prederror_last","", CVAR_NOSAVE|CVAR_NOSET, "The last cl_prederror line as numbers: seat seq error predicted-xyz server-xyz (FTESurf Patch 1195). Read-only.");
 #define PRING_MAX 512		//about 7 s of acks at 72 server frames a second
@@ -2197,6 +2199,197 @@ qboolean CL_SourcePracticePredictReset(int seat, float request, float seedframe)
 	return true;
 }
 
+#define ROTATING_VIEW_TIME 0.080
+#define ROTATING_VIEW_MAX 8.0f
+
+static qboolean CL_RotatingBrushViewContext(const playerview_t *pv)
+{
+	return cl_pred_mover_view.ival && !cl_nopred.ival && cls.state == ca_active && cl.validsequence &&
+		!cls.demoplayback && cl.intermissionmode == IM_NONE && !cl.paused &&
+		!pv->spectator && pv->cam_state == CAM_FREECAM && pv->viewentity == pv->playernum + 1 &&
+		pv->pmovetype == PM_NORMAL && movevars.physicsmode == PHYSMODE_SOURCE &&
+		cl.worldmodel && cl.worldmodel->fromgame == fg_new &&
+		pv->statsf[STAT_FS_TASPAUSE] == 0 && pv->statsf[STAT_FS_TIMESCALE] == 1;
+}
+
+static float CL_RotatingBrushViewWeight(const playerview_t *pv)
+{
+	double life = realtime - pv->rotatingbrushview.start;
+	return pv->rotatingbrushview.active && life >= 0 && life < ROTATING_VIEW_TIME ?
+		1 - life / ROTATING_VIEW_TIME : 0;
+}
+
+static const entity_state_t *CL_BrushPacketEntity(const packet_entities_t *pack, int num)
+{
+	int lo = 0, hi = pack->num_entities;
+	while (lo < hi)
+	{
+		int mid = lo + (hi - lo) / 2;
+		if (pack->entities[mid].number < num)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	return lo < pack->num_entities && pack->entities[lo].number == num ? &pack->entities[lo] : NULL;
+}
+
+static qboolean CL_RotatingBrushTouches(const physent_t *pe, const vec3_t angles, vec3_t start, vec3_t end, vec3_t lo, vec3_t hi)
+{
+	vec3_t axis[3];
+	trace_t tr;
+	AngleVectors(angles, axis[0], axis[1], axis[2]);
+	VectorNegate(axis[1], axis[1]);
+	pe->model->funcs.NativeTrace(pe->model, 0, PE_FRAMESTATE, axis, start, end, lo, hi, false, MASK_WORLDSOLID, &tr);
+	return tr.startsolid || tr.allsolid || tr.fraction < 1;
+}
+
+static qboolean CL_IsRotatingBrushContact(const player_state_t *state, const vec3_t predicted)
+{
+	const inframe_t *latest = &cl.inframes[cl.validsequence & UPDATE_MASK];
+	const packet_entities_t *history[8];
+	int i, seq, samples = 0;
+	vec3_t lo, hi;
+
+	if (latest->frameid != cl.validsequence || latest->invalid)
+		return false;
+	// An angular reversal or a repeated packet can leave adjacent snapshots
+	// at the same angle. Look back briefly, but not into stale PVS history.
+	for (seq = cl.validsequence - 1; seq > 0 && seq > cl.validsequence - UPDATE_BACKUP; seq--)
+	{
+		const inframe_t *old = &cl.inframes[seq & UPDATE_MASK];
+		if (old->frameid != seq || old->invalid)
+			continue;
+		if (latest->packet_entities.servertime - old->packet_entities.servertime > 0.10)
+			break;
+		history[samples++] = &old->packet_entities;
+		if (samples == countof(history))
+			break;
+	}
+	if (!samples)
+		return false;
+
+	VectorCopy(state->szmins, lo);
+	VectorCopy(state->szmaxs, hi);
+	// Include the contact clearance and modest separation as the brush swings away.
+	lo[0] -= 4; lo[1] -= 4;
+	hi[0] += 4; hi[1] += 4;
+	for (i = 1; i < pmove.numphysent; i++)
+	{
+		const physent_t *pe = &pmove.physents[i];
+		const entity_state_t *a, *b;
+		model_t *model = pe->model;
+		vec3_t start, end;
+		float reach;
+		int h;
+
+		if (pe->nonsolid || !model || model->name[0] != '*' || model->type != mod_brush ||
+			model->loadstate != MLS_LOADED || !model->funcs.NativeTrace)
+			continue;
+		VectorSubtract(state->origin, pe->origin, start);
+		reach = model->radius + 96;
+		if (DotProduct(start, start) > reach * reach)
+			continue;
+		a = CL_BrushPacketEntity(&latest->packet_entities, pe->info);
+		if (!a || a->solidsize != ES_SOLID_BSP)
+			continue;
+		VectorSubtract(predicted, pe->origin, end);
+		for (h = 0; h < samples; h++)
+		{
+			b = CL_BrushPacketEntity(history[h], pe->info);
+			if (!b || b->solidsize != ES_SOLID_BSP || a->modelindex != b->modelindex || !VectorEquals(a->origin, b->origin))
+				break;
+			if (!VectorEquals(a->angles, b->angles))
+			{
+				// Check both the current and recent rotated shape. After a push,
+				// the new client hull can already be beyond the swinging edge.
+				if (CL_RotatingBrushTouches(pe, pe->angles, start, end, lo, hi) ||
+					CL_RotatingBrushTouches(pe, b->angles, start, end, lo, hi))
+					return true;
+				break;
+			}
+		}
+	}
+	return false;
+}
+
+static void CL_RecordRotatingBrushView(playerview_t *pv, const player_state_t *state, int ack, vec3_t error)
+{
+	vec3_t delta;
+	float len;
+
+	if (state->pm_type != PM_NORMAL || ack <= pv->rotatingbrushview.ack)
+		return;
+	pv->rotatingbrushview.ack = ack;
+	VectorSubtract(pv->prop.origin, state->origin, delta);
+	len = DotProduct(delta, delta);
+	if (len > ROTATING_VIEW_MAX * ROTATING_VIEW_MAX || fabsf(delta[2]) > 0.5f)
+	{
+		pv->rotatingbrushview.active = false;
+		VectorClear(error);
+		return;
+	}
+	if (len < 0.25f * 0.25f || !CL_IsRotatingBrushContact(state, pv->prop.origin))
+		return;
+	delta[2] = 0;
+	VectorCopy(delta, error);
+}
+
+static void CL_UpdateRotatingBrushView(playerview_t *pv, qboolean nopred, const vec3_t error)
+{
+	vec3_t step, delta;
+	float match, size = DotProduct(error, error);
+
+	VectorSubtract(pv->rotatingbrushview.origin, pv->simorg, step);
+	VectorCopy(pv->simorg, pv->rotatingbrushview.origin);
+	if (nopred || pv->portalpmtype != PM_NORMAL || DotProduct(step, step) > 48*48 ||
+		DotProduct(pv->portaloffset, pv->portaloffset) > 0)
+	{
+		pv->rotatingbrushview.active = false;
+		return;
+	}
+	if (!CL_RotatingBrushViewWeight(pv))
+		pv->rotatingbrushview.active = false;
+	// The ack error and the visible step need not match: replay can already
+	// have corrected it, or moved the opposite way. Never add a second kick.
+	if (!size || (match = DotProduct(error, step)) <= 0)
+		return;
+	VectorScale(error, min(1, match / size), delta);
+	VectorMA(delta, CL_RotatingBrushViewWeight(pv), pv->rotatingbrushview.offset, delta);
+	if (DotProduct(delta, delta) > ROTATING_VIEW_MAX * ROTATING_VIEW_MAX)
+		VectorScale(delta, ROTATING_VIEW_MAX / VectorLength(delta), delta);
+	VectorCopy(delta, pv->rotatingbrushview.offset);
+	pv->rotatingbrushview.offsetack = pv->rotatingbrushview.ack;
+	pv->rotatingbrushview.start = realtime;
+	pv->rotatingbrushview.active = true;
+	if (cl_pred_mover_view.ival == 2)
+		Con_Printf("moverview start ack %i rawstep %.3f %.3f offset %.3f %.3f\n",
+			pv->rotatingbrushview.offsetack, -step[0], -step[1], delta[0], delta[1]);
+}
+
+void CL_ApplyRotatingBrushView(playerview_t *pv, vec3_t eye)
+{
+#ifdef CSQC_DAT
+	extern world_t csqc_world;
+	vec3_t end;
+	trace_t tr;
+	float weight = CL_RotatingBrushViewWeight(pv);
+
+	if (!weight || !CL_RotatingBrushViewContext(pv) || !csqc_world.progs)
+		return;
+	VectorMA(eye, weight, pv->rotatingbrushview.offset, end);
+	// Cut the ease immediately if a door edge or wall enters the short eye path.
+	tr = World_Move(&csqc_world, eye, vec3_origin, vec3_origin, end, MOVE_NOMONSTERS, csqc_world.edicts);
+	if (!tr.startsolid && !tr.allsolid && tr.fraction == 1)
+	{
+		if (cl_pred_mover_view.ival == 2)
+			Con_Printf("moverview ack %i t %.3f eye %.3f %.3f display %.3f %.3f\n", pv->rotatingbrushview.offsetack, realtime, eye[0], eye[1], end[0], end[1]);
+		VectorCopy(end, eye);
+	}
+	else
+		pv->rotatingbrushview.active = false;
+#endif
+}
+
 void CL_PredictMovePNum (int seat)
 {
 	//when this is called, the entity states have been interpolated.
@@ -2240,6 +2433,20 @@ void CL_PredictMovePNum (int seat)
 	int			pt_rec = -1;		/*P1301: this frame's cl_predtrace record, if any*/
 	qboolean diag_phasehit;
 	pred_diag_seed_t diag = {0};
+	qboolean rotatingview = CL_RotatingBrushViewContext(pv);
+	vec3_t rotatingerror = {0, 0, 0};
+
+	if (!rotatingview || pv->rotatingbrushview.player != pv->playernum ||
+		pv->rotatingbrushview.servercount != cl.servercount ||
+		pv->rotatingbrushview.saveseq != pv->statsf[STAT_FS_SLSEQ] ||
+		(cl.currentpackentities && cl.currentpackentities->fixangles[seat]))
+	{
+		memset(&pv->rotatingbrushview, 0, sizeof(pv->rotatingbrushview));
+		pv->rotatingbrushview.player = pv->playernum;
+		pv->rotatingbrushview.servercount = cl.servercount;
+		pv->rotatingbrushview.saveseq = pv->statsf[STAT_FS_SLSEQ];
+		rotatingview = false;
+	}
 
 	/* Clear even on the early-return paths (disconnect/demo/pause/seat swap). */
 	if (!CL_SourcePracticeContext(pv))
@@ -2676,6 +2883,8 @@ void CL_PredictMovePNum (int seat)
 						r->buttons = 0;
 					}
 				}
+				if (rotatingview && from.state != &framebuf[0] && from.state != &framebuf[1])
+					CL_RecordRotatingBrushView(pv, from.state, from.frame, rotatingerror);
 				static float pt_ncspeed;
 				static double pt_ncchanged = -1;
 				if (movevars.noclipspeed != pt_ncspeed)
@@ -3248,6 +3457,8 @@ void CL_PredictMovePNum (int seat)
 	/* P1138: entry must see this frame's final classic stair correction. */
 	CL_UpdateSourcePracticeView(seat, pv, nopred);
 
+	CL_UpdateRotatingBrushView(pv, nopred, rotatingerror);
+
 	if (cl.intermissionmode != IM_NONE && le)
 	{
 		VectorCopy(le->angles, pv->simangles);
@@ -3434,6 +3645,7 @@ void CL_InitPrediction (void)
 	Cmd_AddCommandD ("cl_predict_memostats", CL_PredictMemoStats_f, "FTESurf Patch 1720: print cl_predict_memo's counters since the last call, then reset them.");
 	Cvar_Register (&cl_predict_listen,	cl_predictiongroup);	//FTESurf Patch 862
 	Cvar_Register (&cl_predict_listenops,	cl_predictiongroup);	//FTESurf Patch 1588
+	Cvar_Register (&cl_pred_mover_view, cl_predictiongroup);
 	Cvar_Register (&cl_prederror,	cl_predictiongroup);	//FTESurf Patch 335
 	Cvar_Register (&cl_predict_angleexact,	cl_predictiongroup);	//FTESurf Patch 396
 	Cvar_Register (&cl_predict_angledebug,	cl_predictiongroup);	//FTESurf Patch 396
