@@ -1,5 +1,27 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2126 — Load Source maps faster
+
+**Problem.** Native release builds omitted optimization flags for the HL2 plugin. Lightmap loading also applied the same transfer function independently to millions of RGBExp32 samples.
+
+**Change.** Optimize the release HL2 plugin. Large light lumps reuse a loader-owned channel table across ordinary conversion, face repacking and lighting-page conversion. Small lumps and targets with excess float precision use the scalar path. No map, rendering options, shader policy, mover, protocol or QC Build change.
+
+**Verified.** In matched Linux OpenGL listen runs, Canals loaded in 23.5 instead of 28.8 s, Fairy in 23.1 instead of 29.5 s, Coast in 14.0 instead of 15.8 s, and a Tensor2 cached restart in 5.4 instead of 6.9 s. The first 15 seconds of the Fairy replay triggered no additional shader compiles on either build. Packed lightmap words matched on 117 million samples from seven BSPs and 18.7 million synthetic cases. Linux and Win64 HL2 builds passed, and the dedicated collision fixtures matched with and without optimization. Windows runtime and public lobbies were not timed.
+
+## Patch 2125 — Optional Canals shader preparation on OpenGL
+
+**Problem.** On a first visit to Canals the ordinary OpenGL warm-up leaves many route variants to compile during play, where a cold driver compile hitches.
+
+**Change.** Set `r_mapready_routeprepare 18` locally before loading `bhop_canals` to precompile the known route variants during activation. The default is `0`; normal loading, the learned list and the general shader budget are unchanged. This is a soft deadline from the start of activation; an in-flight driver compile cannot be interrupted. The route list is bounded, checked in full before use and separate from the normal per-map list. Missing or incompatible data falls back to normal priority. The list can only ask for supported permutations of already registered programs, and the ordinary lazy path still handles anything it misses.
+
+**Verified.** This shifts shader stutter from a first visit into loading; it is not a warm-cache or average-FPS optimization. Linux OpenGL on an RTX 2080 SUPER, empty driver and learned caches, same max-effects Canals replay: 144 variants prepared, 61 to 0 in-play compiles, 0.1% low FPS of 12/16/13 to 65/84/83 over the three replay windows, and 312.58 to 312.86 average FPS. Activation took 6.02 vs 7.78 s. Default-off, missing-list and malformed-list controls all used the normal map list. No changes to Vulkan, gameplay, server protocol or asset formats.
+
+## Patch 2124 — Compare runs from the leaderboard
+
+**Change.** Client QuakeC adds a Compare button beside Line. Only one leaderboard replay can hold the Comparison HUD reference; changing or clearing that reference leaves separately checked lines alone. The default comparison still works with no selected row. This reuses the existing replay endpoints and recording format. No native change, engine repin, protocol change or QC Build bump.
+
+**Verified.** A rendered Linux client on a dedicated loopback used the leaderboard's real mouse handler to select two rows. Both recordings were fetched over HTTP and became comparison references; the active button turned the HUD off without clearing the checked line. A separate runtime probe exercised the selected recording anchors and the existing default fallback. Live services and Windows were not exercised.
+
 ## Patch 2123 — Keep speed through Source ramp seams
 
 **Problem.** On surf_skatelife Bonus 1, epsilon-adjusted brush entry could pick a bevel instead of a steep ramp face. On two seams it falsely grounded the player and removed downward velocity; on a third it clipped the airborne player against the wrong plane.

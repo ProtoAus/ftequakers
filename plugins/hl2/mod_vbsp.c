@@ -52,6 +52,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #include "com_mesh.h"
 #include "com_bih.h"
 #include "LzmaDec.h"	//nettest: Strata Source (BSP v25) + newer Valve maps LZMA-compress individual lumps
+#include <float.h>
 extern qboolean hl2_bodyparts;	//FTESurf Patch 1440 (mod_hl2.c): model_t's bodypart arrays exist
 
 static plugfsfuncs_t		*filefuncs;
@@ -4455,6 +4456,8 @@ static qboolean VBSP_LoadFaces_Vampire (model_t *mod, qbyte *mod_base, vlump_t *
 	return true;
 }
 
+typedef struct vbsp_luxeltable_s vbsp_luxeltable_t;
+
 #ifdef HAVE_CLIENT
 /*
 FTESurf Patch 281 -- one luxel, from Source's linear ColorRGBExp32 to the sRGB
@@ -4462,7 +4465,39 @@ E5BGR9 the renderer wants.  This is VBSP_LoadLighting's loop body, lifted out
 unchanged so VBSP_RepackLighting can run the identical conversion a face at a
 time.
 */
-static unsigned int VBSP_ConvertLuxel(const qbyte *src)
+struct vbsp_luxeltable_s
+{
+	float channel[256][256];
+	float scale[30];
+};
+
+static float VBSP_LuxelChannel(float m, unsigned int channel)
+{
+	float linear = m * channel;
+	return M_LinearToSRGB(linear, 1.0);
+}
+
+static vbsp_luxeltable_t *VBSP_LuxelTable(size_t words)
+{
+	vbsp_luxeltable_t *table;
+	int exp, channel;
+
+	// Use the scalar path on small lumps (setup costs more) or targets
+	// that can keep intermediates at greater than float precision.
+	if (FLT_EVAL_METHOD != 0 || words < 256 * 256 || !(table = malloc(sizeof(*table))))
+		return NULL;
+	for (exp = 0; exp < 256; exp++)
+	{
+		float m = pow(2, (signed char)exp)/255.0;
+		for (channel = 0; channel < 256; channel++)
+			table->channel[exp][channel] = VBSP_LuxelChannel(m, channel);
+	}
+	for (exp = -14; exp <= 15; exp++)
+		table->scale[exp+14] = pow(2, exp-9);
+	return table;
+}
+
+static unsigned int VBSP_ConvertLuxel(const qbyte *src, const vbsp_luxeltable_t *table)
 {
 	int e = 0;
 	float m;
@@ -4470,16 +4505,25 @@ static unsigned int VBSP_ConvertLuxel(const qbyte *src)
 	unsigned int hdr;
 	vec3_t rgb;
 
-	//decode input
-	m = pow(2, (signed char)src[3])/255.0;
-	rgb[0] = m * src[0];
-	rgb[1] = m * src[1];
-	rgb[2] = m * src[2];
-
-	//rescale its gamma ramp to something we can actually use properly
-	rgb[0] = M_LinearToSRGB(rgb[0], 1.0);
-	rgb[1] = M_LinearToSRGB(rgb[1], 1.0);
-	rgb[2] = M_LinearToSRGB(rgb[2], 1.0);
+	// Very large positive exponents can overflow the legacy packer's
+	// float-to-int cast. Keep those inputs on the original scalar path.
+	if (table && (src[3] <= 60 || src[3] >= 128))
+	{
+		const float *row = table->channel[src[3]];
+		rgb[0] = row[src[0]];
+		rgb[1] = row[src[1]];
+		rgb[2] = row[src[2]];
+	}
+	else
+	{
+		m = pow(2, (signed char)src[3])/255.0;
+		rgb[0] = m * src[0];
+		rgb[1] = m * src[1];
+		rgb[2] = m * src[2];
+		rgb[0] = M_LinearToSRGB(rgb[0], 1.0);
+		rgb[1] = M_LinearToSRGB(rgb[1], 1.0);
+		rgb[2] = M_LinearToSRGB(rgb[2], 1.0);
+	}
 
 	//encode output
 	m = max(max(rgb[0], rgb[1]), rgb[2]);
@@ -4497,8 +4541,8 @@ static unsigned int VBSP_ConvertLuxel(const qbyte *src)
 			e--;
 	}
 
-	scale = pow(2, e-9);
-	hdr = ((e+15)<<27);
+	scale = table ? table->scale[e+14] : pow(2, e-9);
+	hdr = (unsigned int)(e+15) << 27;
 	hdr |= bound(0, (int)(rgb[0]/scale + 0.5), 0x1ff)<<0;
 	hdr |= bound(0, (int)(rgb[1]/scale + 0.5), 0x1ff)<<9;
 	hdr |= bound(0, (int)(rgb[2]/scale + 0.5), 0x1ff)<<18;
@@ -4590,7 +4634,7 @@ static int VBSP_RepackLuxels(const msurface_t *surf)
 	return (smax > 0 && tmax > 0) ? smax*tmax : 0;
 }
 
-static void VBSP_RepackLighting(model_t *mod, qbyte *mod_base, vlump_t *lumps)
+static void VBSP_RepackLighting(model_t *mod, qbyte *mod_base, vlump_t *lumps, const vbsp_luxeltable_t *table)
 {
 	vbspinfo_t	*prv = (vbspinfo_t*)mod->meshinfo;
 	const hltexinfo_t *tin = (const hltexinfo_t*)(mod_base + lumps[VLUMP_TEXINFO].fileofs);
@@ -4649,7 +4693,7 @@ static void VBSP_RepackLighting(model_t *mod, qbyte *mod_base, vlump_t *lumps)
 				continue;
 			}
 			for (i = 0; i < luxels; i++)
-				dst[i] = VBSP_ConvertLuxel(src + 4*i);
+				dst[i] = VBSP_ConvertLuxel(src + 4*i, table);
 		}
 		surf->samples = (qbyte*)(newdata + cursor);
 		cursor += (size_t)nst * luxels;
@@ -4761,7 +4805,7 @@ static void VBSP_FacePrims (vbspinfo_t *prv, model_t *mod, qbyte *mod_base, vlum
 	prv->surfprimidx[surfnum] = out;
 }
 
-static qboolean VBSP_LoadFaces (model_t *mod, qbyte *mod_base, vlump_t *lumps, int version)
+static qboolean VBSP_LoadFaces (model_t *mod, qbyte *mod_base, vlump_t *lumps, int version, const vbsp_luxeltable_t *table)
 {
 	vbspinfo_t	*prv = (vbspinfo_t*)mod->meshinfo;
 	vlump_t *l = &lumps[VLUMP_FACES_LDR];
@@ -4927,7 +4971,7 @@ static qboolean VBSP_LoadFaces (model_t *mod, qbyte *mod_base, vlump_t *lumps, i
 	}
 
 #ifdef HAVE_CLIENT
-	VBSP_RepackLighting(mod, mod_base, lumps);	//FTESurf Patch 281: after every surf->samples is set, before anything reads one
+	VBSP_RepackLighting(mod, mod_base, lumps, table);	//FTESurf Patch 281: after every surf->samples is set, before anything reads one
 #endif
 
 	/*
@@ -5195,7 +5239,7 @@ static void VBSP_BuildSunPage(model_t *mod)
   filters in sRGB and the page linearly: a subtraction after filtering overshot across a baked edge (a teal ring round
   every sun patch).  A bumped face's style 0 is its basis maps' mean (VBSP_BuildRNM): its sun share is scaled by
   mean/flat, and the page carries what was removed, so with no cascades the shaders rebuild the bake exactly.*/
-static void VBSP_SunPageToIndirect(model_t *mod)
+static void VBSP_SunPageToIndirect(model_t *mod, const vbsp_luxeltable_t *table)
 {
 	vbspinfo_t	*prv = (vbspinfo_t*)mod->meshinfo;
 	size_t		si, i, faces = 0;
@@ -5249,7 +5293,7 @@ static void VBSP_SunPageToIndirect(model_t *mod)
 			for (c = 0; c < 3; c++)
 				cur[c] = (cur[c] - d[c]*k) * 255.0f;
 			VBSP_EncodeRGBE(cur, rgbe);
-			lm[i] = VBSP_ConvertLuxel(rgbe);
+			lm[i] = VBSP_ConvertLuxel(rgbe, table);
 			sv[i] = (qbyte)bound(0, (int)(sv[i] * q * k + 0.5f), 255);	//exactly what came out
 		}
 		faces++;
@@ -5257,7 +5301,7 @@ static void VBSP_SunPageToIndirect(model_t *mod)
 	Con_DPrintf("VBSP: %s: style 0 is the indirect light on %u faces (Strata sun page)\n", mod->name, (unsigned)faces);
 }
 
-static void VBSP_BuildRNM(model_t *mod)
+static void VBSP_BuildRNM(model_t *mod, const vbsp_luxeltable_t *table)
 {
 	vbspinfo_t	*prv = (vbspinfo_t*)mod->meshinfo;
 	size_t		words, si, faces = 0, i;
@@ -5315,7 +5359,7 @@ static void VBSP_BuildRNM(model_t *mod)
 				for (c = 0; c < 3; c++)
 					mean[c] = (col[0][c] + col[1][c] + col[2][c]) * (1.0f/3);
 				VBSP_EncodeRGBE(mean, rgbe);
-				((unsigned int*)(mod->lightdata + blk))[i] = VBSP_ConvertLuxel(rgbe);
+				((unsigned int*)(mod->lightdata + blk))[i] = VBSP_ConvertLuxel(rgbe, table);
 				len = sqrt(d[0]*d[0] + d[1]*d[1] + d[2]*d[2]);
 				if (len > 0)
 					for (c = 0; c < 3; c++)
@@ -5587,11 +5631,12 @@ static void VBSP_BuildSurfMesh(model_t *mod, msurface_t *surf, builddata_t *bd)
 }
 
 
-static void VBSP_LoadLighting (model_t *mod, qbyte *mod_base, vlump_t *ldr, vlump_t *hdr)
+static vbsp_luxeltable_t *VBSP_LoadLighting (model_t *mod, qbyte *mod_base, vlump_t *ldr, vlump_t *hdr)
 {
 	vbspinfo_t	*prv = (vbspinfo_t*)mod->meshinfo;
 	qbyte *src;
 	unsigned int *out;
+	vbsp_luxeltable_t *table;
 	size_t count;
 	if (hdr->filelen && !(hl2_favour_ldr->ival && ldr->filelen))
 	{
@@ -5604,7 +5649,7 @@ static void VBSP_LoadLighting (model_t *mod, qbyte *mod_base, vlump_t *ldr, vlum
 		src = (mod_base + ldr->fileofs);
 	}
 	else
-		return;
+		return NULL;
 
 	mod->lightmaps.fmt = LM_E5BGR9;
 	mod->lightdata = (qbyte*)(out = plugfuncs->GMalloc(&mod->memgroup, mod->lightdatasize));
@@ -5616,9 +5661,16 @@ static void VBSP_LoadLighting (model_t *mod, qbyte *mod_base, vlump_t *ldr, vlum
 	prv->lightraw = src;
 	prv->lightrawsize = mod->lightdatasize;
 
-	//convert from linear e8bgr8 to srgb e5bgr9
-	for (count = mod->lightdatasize/4; count --> 0; src+=4)
-		*out++ = VBSP_ConvertLuxel(src);
+	// RGBExp32 has just 256 exponents and 256 channel values. Reuse the
+	// exact transfer function results rather than calling pow per channel.
+	count = mod->lightdatasize/4;
+	table = VBSP_LuxelTable(count);
+	while (count-- > 0)
+	{
+		*out++ = VBSP_ConvertLuxel(src, table);
+		src += 4;
+	}
+	return table;
 }
 #endif
 
@@ -15148,6 +15200,7 @@ static qboolean VBSP_LoadModel(model_t *mod, qbyte *mod_base, size_t filelen, ch
 #endif
 	qboolean usehdr;						//Patch 298: hoisted above VBSP_DecompressLumps, see below
 	qboolean lumpskip[HL2_MAXLUMPS];
+	vbsp_luxeltable_t *luxtable = NULL;
 
 	VBSP_TranslateContentBits_Setup(prv);
 
@@ -15253,21 +15306,21 @@ static qboolean VBSP_LoadModel(model_t *mod, qbyte *mod_base, size_t filelen, ch
 	noerrors = noerrors && VBSP_LoadSurfedges		(mod, mod_base, &header.lumps[VLUMP_SURFEDGES]);
 #ifdef HAVE_CLIENT
 	if (noerrors && haverenderer)
-		VBSP_LoadLighting							(mod, mod_base, &header.lumps[VLUMP_LIGHTING_LDR], &header.lumps[VLUMP_LIGHTING_HDR]);
+		luxtable = VBSP_LoadLighting				(mod, mod_base, &header.lumps[VLUMP_LIGHTING_LDR], &header.lumps[VLUMP_LIGHTING_HDR]);
 #endif
 	noerrors = noerrors && VBSP_LoadSurfaces		(mod, mod_base, &header.lumps[VLUMP_TEXINFO]);
 	noerrors = noerrors && VBSP_LoadPlanes			(mod, mod_base, &header.lumps[VLUMP_PLANES]);
 	noerrors = noerrors && VBSP_LoadTexInfo			(mod, mod_base, header.lumps, loadname);
 	if (noerrors)	//takes the whole lump table: it also reads VLUMP_OVERLAYS, and it must run after
 		VBSP_LoadEntities							(mod, mod_base, header.lumps);	//VBSP_LoadTexInfo so nTexInfo resolves to a material name
-	noerrors = noerrors && VBSP_LoadFaces			(mod, mod_base, header.lumps, header.version);
+	noerrors = noerrors && VBSP_LoadFaces			(mod, mod_base, header.lumps, header.version, luxtable);
 #ifdef HAVE_CLIENT
 	if (noerrors && haverenderer && header.version != 17)	//Patch 1023; v17 faces are another layout
 		VBSP_LoadVertNormals					(mod, mod_base, header.lumps);
 	if (noerrors && haverenderer)	//FTESurf Patch 268 D1: needs texinfo, faces and the lighting lump; before displacements only because nothing later moves samples or extents
 		VBSP_ProbeLightmapStride				(mod);
 	if (noerrors && haverenderer)	//FTESurf Patch 1264: after the stride tags it reads, before anything allocates lightmaps
-		VBSP_BuildRNM							(mod);
+		VBSP_BuildRNM							(mod, luxtable);
 	if (noerrors && haverenderer)	//FTESurf Patch 1781: likewise
 		VBSP_BuildSunPage						(mod);
 #endif
@@ -15327,7 +15380,7 @@ static qboolean VBSP_LoadModel(model_t *mod, qbyte *mod_base, size_t filelen, ch
 		{	//FTESurf Patch 1781: the sun the sun page is in units of (lightmapped.glsl); 0 = the shaders keep the bake
 			char sunlm[96] = "0 0 0", sundir[96] = "0 0 -1";
 #ifdef HAVE_CLIENT
-			VBSP_SunPageToIndirect(mod);
+			VBSP_SunPageToIndirect(mod, luxtable);
 #endif
 			if (mod->sunvisdata && prv->sun_have)
 			{
@@ -15342,6 +15395,7 @@ static qboolean VBSP_LoadModel(model_t *mod, qbyte *mod_base, size_t filelen, ch
 		//(needs surfdisp), before the batch builder reads surf->envmap.
 		VBSP_LoadCubemaps							(mod, mod_base, &header.lumps[VLUMP_CUBEMAPS]);
 	}
+	free(luxtable);
 #endif
 	noerrors = noerrors && VBSP_LoadGameLump		(mod, mod_base, &header.lumps[VLUMP_GAMELUMP]);
 
