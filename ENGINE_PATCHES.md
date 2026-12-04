@@ -16,6 +16,14 @@
 
 **Verified.** Linux NoDeploy built three VMs with zero warnings and passed qcframes. In a rendered dedicated 0.1.81 loopback the control had four apertures; the patch had six, rendered the two previously missing views and traversed all six directions. With 500 ms outgoing move delay, both restored directions crossed locally before the server could receive the move; with prediction disabled they waited for the server. Matched crossing positions agreed to the prediction dump's 0.01-unit precision on the initial pass. The final build also served its exact CSQC to a stock 0.1.81 client and crossed all six ways; under software rendering one crossing had a 2.22-unit offset on the first ACK, then 0.02 units. Windows and hosted lobbies were not exercised.
 
+## Patch 2120 — Predict the Chaos rings and Deadline final-stage key
+
+**Problem.** `surf_chaos` changes the activator's targetname at each ring (`*144..148`); `surf_deadline` does the same at the stage-four key (`*175`). These are immediate `OnStartTouch` outputs, not delayed map I/O. The failure teleports use negated name filters. The old prediction judged those against separately delivered player userinfo and could send a valid run back until the server corrected it.
+
+**Change.** On the two audited BSPs, seed the route name from the local player's snapshot stat and replay the existing immediate route-name rows at their brush touch edges, including the route entry/reset rows. Later commands in that replay use the new name for the named ring/key filters. Replaying starts again from the server seed; speculation never writes server name, time or run state. Legacy servers retain their prior name path. This is server and client QC over the existing stat-delta format; no BSP or engine-pin change.
+
+**Verified.** Linux NoDeploy compiled all three VMs with no warnings and passed qcframes. On the published maps with the rendered 0.1.81 client and dedicated QW, the old Deadline control falsely predicted `*184` after collecting the key. With the patch, valid key crossings did not predict that teleport at 180 or 700 ms added outgoing delay. Chaos ring-one and ring-two probes crossed the matching fail volumes without a false teleport; intentionally missing the first ring or Deadline key still predicted the fail teleport. Probes covered those interactions, not full runs or other high-latency corrections. Windows and real WAN play remain untested.
+
 ## Patch 2119 — Restore the moving brushes in surf_funhouse_v1
 
 **Problem.** Four solid linear brushes and three solid rotators were frozen by default; the non-solid rotating teleport carrier was excluded from the decorative clock because its child has gameplay collision.
