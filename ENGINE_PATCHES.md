@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2136 — Pace bulk save deletion across the lobby
+
+**Problem.** A bulk-delete command could remove its first two saves during packet processing, outside the shared per-frame scheduler. Synchronous file operations from concurrent sweeps could delay ordinary updates even for players who were not deleting anything.
+
+**Change.** Queue every step in the existing round-robin scheduler. Remove one save per turn across the lobby and leave two ordinary server frames between turns. Keep the same confirmation, per-player/map scope, and in-flight save refusal. The client now tolerates acknowledgement before the first removal and keeps a shrinking list busy even if cleanup takes more than ten seconds. No native pin, protocol, or QC Build change. A single slow filesystem operation can still block a frame.
+
+**Verified.** Linux NoDeploy built all three VMs with zero warnings. On a loopback dedicated lobby, two players each removed 110 saves under a test-only 12 ms delay per save state unlink. The first confirmation removed nothing. Both sweeps completed in about ten seconds, and a subsequent save appeared only under its own player. The worst update gap for a third player was about 35 ms, versus 211 ms on shipped 0.1.83 under the same injected delay. This does not establish the cause or duration of any live lobby hitch.
+
 ## Patch 2135 — Open the starting doors on ahop_coast
 
 **Problem.** The two starting `func_door_rotating` leaves accepted the map's `Open` input, but only changed I/O state. Their brushes never moved, so they still blocked the start passage.
