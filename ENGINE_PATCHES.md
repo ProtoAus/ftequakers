@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2123 — Keep speed through Source ramp seams
+
+**Problem.** On surf_skatelife Bonus 1, epsilon-adjusted brush entry could pick a bevel instead of a steep ramp face. On two seams it falsely grounded the player and removed downward velocity; on a third it clipped the airborne player against the wrong plane.
+
+**Change.** Source mover 18 selects the limiting plane of VBSP box sweeps by geometric entry, then backs off from that plane by the existing epsilon. Bevels that actually limit entry still count. Point/non-VBSP traces and the prop physics trace rules are unchanged. The trace cache keys the new mode; old mover pins retain their existing behavior. Updated predicting clients are needed for a mover 18 server. No wire format or QuakeC Build change.
+
+**Verified.** Same-hull casts in Momentum selected the steep ramp at all three repro spots. The updated Linux client and server cleared all three in a real save load and agreed to within 0.06 units after the initial warp. The hands-off line still reaches the map's normal fail trigger. Old v17 recordings on two maps replayed exactly; a supported bevel landing and a concave V-trough had identical v17/v18 trajectories. Lex accepted the local movement preview.
+
 ## Patch 2122 — Fix Vulkan paint, rampwear and streaming allocation
 
 **Problem.** Vulkan drew paint as squares and displayed raw rampwear atlas colours. Under heavy draw loads a failed Vulkan streaming allocation could also reach the driver as a buffer bind.

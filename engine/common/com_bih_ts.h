@@ -20,6 +20,7 @@ typedef struct
 	int vphys;					//Patch 1713: 1 = boxes meet a submodel's vphysalt (Source movers from 15); appended for the same reason
 	int oldbevel;				//Patch 1748: 1 = a BIH_BRUSHPAIR traces its old brush (Source movers below 16); appended likewise
 	int vphysmdl;				//Patch 1812: 1 = boxes meet a Source MODEL's vphysalt too (its .phy as brushes; Source movers from 17)
+	int vbspgeopick;			//Mover 18: pick a VBSP box sweep's plane by unadjusted entry.
 } bih_tstate_t;
 extern FTE_TLS bih_tstate_t *bih_ts;
 size_t BIH_ThreadStateSize(void);
@@ -32,6 +33,7 @@ void BIH_ThreadState(void *state);	//NULL: the main one
 #define bih_vphys			(bih_ts->vphys)
 #define bih_oldbevel		(bih_ts->oldbevel)
 #define bih_vphysmdl		(bih_ts->vphysmdl)
+#define bih_vbspgeopick		(bih_ts->vbspgeopick)
 #define bih_probe_plane		(bih_ts->probe_plane)
 #define bih_probe_kind		(bih_ts->probe_kind)
 #define bih_probe_idx		(bih_ts->probe_idx)

@@ -80,6 +80,7 @@ struct bihtrace_s
 	vec3_t totalmove;
 	vec3_t endpos;	//bounds.[min|max]
 	qboolean inphy;	//FTESurf Patch 1248: BIH_ClipBoxToBrush is clipping a .phy piece (set round the piece loop)
+	qboolean vbsp;	//The sweep's model was loaded by the Source BSP plugin.
 	trace_t trace;
 };
 
@@ -1057,7 +1058,14 @@ static void BIH_ClipBoxToBrush (struct bihtrace_s *fte_restrict tr, const q2cbru
 	  left a grazed reported plane closer than eps, re-hit at fraction 0 (review 2); the earlier stop
 	  as the cross-brush key beat the brush the box meets first (review 3). Reporting the plane only
 	  past a clearance floor kept exactly the snags (simulator rule D: pantheon save 13 lost 1523).*/
-	geopick = bih_sourceclip && tr->inphy && bih_phypick;
+	/* Mover 18 applies the same separation to VBSP box sweeps. On a surf
+	   seam the next ramp face is crossed last, but epsilon backs its entry
+	   up more than the bevel's because the motion grazes the ramp. Using
+	   the adjusted entry to pick the normal can turn the bevel into a floor
+	   or kick an airborne player sideways. Keep the bevel in the sweep: it
+	   must still win when it really limits entry. Do not reorder brush hits
+	   or change the tree's pruning key. */
+	geopick = bih_sourceclip && (tr->inphy ? bih_phypick : (bih_vbspgeopick && tr->vbsp && tr->shape == shape_isbox));
 	entergeo = -1;
 	geofrac = 0;
 	leadside = NULL;
@@ -1990,7 +1998,7 @@ static qboolean BIH_Trace(model_t *model, int forcehullnum, const framestate_t *
 	key.nodes = m->cnodes;
 	key.contents = contents;
 	key.forcehullnum = forcehullnum;
-	key.flags = (capsule?1u:0u) | (axis?2u:0u) | (bih_sourceclip?4u:0u) | (bih_phybrushes?8u:0u) | (bih_phyfix?16u:0u) | (bih_phypick?32u:0u) | (bih_oldwind?64u:0u) | (bih_vphys?128u:0u) | (bih_oldbevel?256u:0u) | (bih_vphysmdl?512u:0u);
+	key.flags = (capsule?1u:0u) | (axis?2u:0u) | (bih_sourceclip?4u:0u) | (bih_phybrushes?8u:0u) | (bih_phyfix?16u:0u) | (bih_phypick?32u:0u) | (bih_oldwind?64u:0u) | (bih_vphys?128u:0u) | (bih_oldbevel?256u:0u) | (bih_vphysmdl?512u:0u) | (bih_vbspgeopick?1024u:0u);
 	key.bevels = pm_trisoup_bevels.ival;
 	key.rotated = pm_rotatedboxhulls.ival;
 	VectorCopy(start, key.v+0);
@@ -2097,6 +2105,7 @@ static qboolean BIH_TraceUncached(model_t *model, int forcehullnum, const frames
 
 	// fill in a default trace
 	memset (&tr.trace, 0, sizeof(tr.trace));
+	tr.vbsp = !!(model->engineflags & MDLF_SOURCEBSP);
 	tr.inphy = isvphys;	//Patch 1248: the prop-piece loop sets it, and a vphysalt sweep (Patch 1713)
 	tr.trace.fraction = tr.trace.truefraction = 1;
 	tr.trace.surface = &(nullsurface.c);
