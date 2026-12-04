@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2129 — Fix pasting into F3 reports
+
+**Problem.** Pasting into either report field doubled every character. QuakeC evaluated the report handler in the newline check even for printable characters, then called it again on the normal paste path.
+
+**Change.** Route newlines to the report from the control-character branch. Printable characters reach the report only through the normal paste path. Client QC only; no native pin, protocol or QC Build change.
+
+**Verified.** The published 0.1.83 Linux/Wayland client turned a 15-character clipboard string into 30 characters in both fields. With the fix, each field contained the original text, including its intentional repeated letters, and normal typing remained unchanged. Linux NoDeploy compiled all three VMs with zero warnings and passed qcframes. Windows was not tested.
+
 ## Patch 2128 — Keep torches lit when the flame texture fails
 
 **Problem.** Client QuakeC checked that the Source `env_fire` atlas existed, but started the flame effect without checking that its texture had loaded. A failed upload left the alpha-blended sprites drawing black quads.
