@@ -60,6 +60,7 @@ qbyte releasecommandlevel[K_MAX][MAX_INDEVS];	//and this is the cbuf level it is
 #ifdef CSQC_DAT
 static qboolean weaponmouseheld[2][MAX_INDEVS];
 qboolean CSQC_WeaponMouse(void);
+qboolean CSQC_ConsoleKeyText(void);
 #endif
 
 extern cvar_t con_displaypossibilities;
@@ -4729,6 +4730,7 @@ void Key_Event (unsigned int devid, int key, unsigned int unicode, qboolean down
 	char	*uc;
 	char	p[16];
 	int modifierstate;
+	qboolean reservedgrave;
 	int conkey = consolekeys[key] || ((unicode || key == '`') && (key != '`' || key_linepos>0));	//if the input line is empty, allow ` to toggle the console, otherwise enter it as actual text.
 	qboolean wasdown = !!(keydown[key]&devbit);
 
@@ -4814,10 +4816,15 @@ void Key_Event (unsigned int devid, int key, unsigned int unicode, qboolean down
 		}
 	}
 
-	//yes, csqc is allowed to steal the escape key (unless shift).
-	//it is blocked from blocking backtick (unless shift).
-	if ((key != '`'||shift_down) && (!down || key != K_ESCAPE || (!Key_Dest_Has(~kdm_game) && !shift_down)) &&
-		!Key_Dest_Has(~kdm_game))
+	// Keep unshifted grave reserved unless CSQC has an active text field that claims it.
+	// The physical grave key can carry a letter, e.g. Russian yo. Shift+Escape still forces the console.
+	reservedgrave = (key == '`' && !shift_down);
+	if (!Key_Dest_Has(~kdm_game) && (!down || key != K_ESCAPE || !shift_down) &&
+		(!reservedgrave
+#ifdef CSQC_DAT
+		 || (down && CSQC_ConsoleKeyText())
+#endif
+		))
 	{
 #ifdef CSQC_DAT
 		if (CSQC_KeyPress(key, unicode, down, devid))
@@ -4828,7 +4835,7 @@ void Key_Event (unsigned int devid, int key, unsigned int unicode, qboolean down
 		}
 #endif
 #ifdef VM_CG
-		if (q3 && q3->cg.KeyPressed(key, unicode, down))
+		if (!reservedgrave && q3 && q3->cg.KeyPressed(key, unicode, down))
 			return;
 #endif
 	}

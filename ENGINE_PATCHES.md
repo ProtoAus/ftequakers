@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2134 — Let the console key type in chat
+
+**Problem.** The physical backtick key can produce `ё` or `Ё` on a Russian layout. Native dispatch reserved the unshifted key before client QuakeC could see the letter, and menu QuakeC queued the letter but also ran `toggleconsole`.
+
+**Change.** An optional client QuakeC callback gives the active chat draft first chance at the reserved key, without changing binds or the Shift+Escape override. Menu chat fields keep SUI's queued text and skip the console bind while focused. Outside chat, or with older client QuakeC that lacks the callback, the native key path is unchanged. Client-only; no server QuakeC, protocol, or QC Build change.
+
+**Verified.** On Linux OpenGL/Wayland, the P2133 control opened the console from both drafts on the Russian-layout key. With the fix, the same physical key inserted `ё` unshifted and `Ё` with Shift in both drafts without opening the console. The console opened again after leaving chat, and Shift+Escape still opened it in-game. Linux native build and all three QuakeC compiles passed; server QuakeC was byte-identical. No Windows runtime or deployment.
+
 ## Patch 2133 — Keep the floating console open on backtick release
 
 **Problem.** The X hid the main console but left its close gesture armed. Reopening with backtick could then trigger the X on keyboard release if the pointer was still over it.
