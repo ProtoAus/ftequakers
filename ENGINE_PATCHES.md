@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2137 — Draw a soft glow when a light sprite cannot load
+
+**Problem.** On surf_tensor2, a readable glow material with a failed texture could draw a large translucent purple checkerboard instead of light. A material handle or image size does not establish that its texture decoded.
+
+**Change.** Check the original textures for the two stock glow materials. While either is unavailable, draw its sprite with an additive shader using the engine's generated radial texture; skip the decoration if the fallback cannot be registered. A valid original still wins. No supplied Source artwork, map, world-material replacement, native pin, or QC Build change.
+
+**Verified.** On Linux OpenGL using the pinned client and the Tensor2 map, mounted valid assets selected both native materials. Missing assets and synthetic corrupt texture overrides selected the generated shader. A fixed scene crop that contained the shipped control's purple checkerboard contained no checker-coloured pixels with the fallback. All three QuakeC VMs built warning-free; server QuakeC was byte-identical. No Windows or fleet runtime test.
+
 ## Patch 2136 — Pace bulk save deletion across the lobby
 
 **Problem.** A bulk-delete command could remove its first two saves during packet processing, outside the shared per-frame scheduler. Synchronous file operations from concurrent sweeps could delay ordinary updates even for players who were not deleting anything.
