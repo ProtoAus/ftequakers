@@ -1,5 +1,34 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2179 — Area 0 is where you play on a map with no areas (bhop_anomalous's ladders reach prediction)
+
+**Problem.** Lex: a 300 ms player found the bhop_anomalous ladder "lowering his performance and/or lagging his game", "ensure the ladder is client sided". Measured on a real dedicated server with a remote client and 300 ms of round-trip time: climbing dropped the client from about 440 fps standing beside the ladder to 133-208. Client prediction took 3.2-5.4 ms a frame, and 67-71% of snapshots disagreed with the prediction.
+
+**Cause.**
+- The only brushes on the map with the ladder contents belong to three func_brush entities (*179, *180, *239), left by the HL1 conversion of its func_ladders. None of them is part of the world.
+- vbsp puts solid and outside leaves in area 0 and playable space in areas 1+. So `VBSP_EdictInFatPVS` reads an entity in area 0, seen from area 0, as "fully outside the world, invisible to all".
+- bhop_anomalous was compiled without vis or flooded areas: all 7,559 leaves are in area 0. So no area-tested entity is ever sent to anyone. P2118 forced its func_walls in QC; the ladders, its func_illusionary and its func_rotating models were still never sent.
+- Client prediction therefore had no ladder. Every climbing tick mispredicted, and the server's position sat 0.13-0.30 units further from the rungs. Each snapshot then disagreed (Patch 1742's tolerance is 0.03), so prediction restarted from the server's state. That gave Patch 1720's memo new inputs, and it re-ran every unacknowledged command: about 30 a frame at 300 ms on a 100-tick map.
+
+**Change.**
+- Plugin (mod_vbsp.c): `VBSP_LoadLeafs` notes a map whose every leaf is in area 0, and `VBSP_EdictInFatPVS` skips the area test there. With no second area there is nothing for it to separate. The PVS test stays.
+- Source never culls area 0 when it draws either (`R_CullNode`; Patch 1271 here).
+- Server and client both use the test, so the server sends those entities and the client's own entity culling agrees.
+- Game QC (P2179, src/server/sv_entities.qc + sv_main.qc): `SV_AreaZeroSendAll` sends every brush entity on bhop_anomalous (`PVSF_IGNOREPVS`, as P2118 did for its func_walls). That covers the lobbies until they run an engine with this plugin.
+
+**Verified.**
+- Census of the 84 installed maps with classic leaves: two have every leaf in area 0, bhop_anomalous and ab_baume, and both have no vis lump. No other map changes.
+- Ladder rig: the 0.1.84 game code with this plugin, a real dedicated server (lobby.cfg) and a remote client in an owned loopback-only network namespace, with tc netem adding 300 ms and 0 ms of RTT. Standing, climbing up and climbing down for 4 s each.
+
+| 300 ms | Before | Plugin fix | QC fix (lobby VM) |
+|---|---|---|---|
+| Climbing up | 172-208 fps, prediction 3.2-3.8 ms | 441 fps, 0.57 ms | 417-420 fps, 0.58 ms |
+| Climbing down | 133-153 fps, prediction 4.5-5.4 ms | 481 fps, 0.29 ms | 483-534 fps, 0.24-0.27 ms |
+| Snapshots disagreeing | 67-71% | 0 | 0 |
+
+- At 0 ms the climb disagreed on 84-98% of snapshots before, and on none after.
+- The QC pass logs `area 0: 15 brush entities sent to every client` (3 ladders, 7 func_illusionary, 5 func_rotating).
+
 ## Patch 2172 — A map with no vis data still frustum-culls its world
 
 **Problem.** Lex: bhop_anomalous (an HL1 map converted to Source) runs badly and "feels like we're rendering it incorrectly". The map has no visibility lump; 49 library maps ship that way (Patch 209b's census). For those, `VBSP_MarkLeaves` returns NULL and Patch 1271's unvised walk marks the faces of every leaf in a visible area. Nothing else culls them: there is no frustum test, so the whole map behind the camera is drawn too. On bhop_anomalous that is all 9,661 world faces every frame, whichever way you look, because every leaf is in area 0, which is never culled. Source walks the same tree with its frustum (`R_RecursiveWorldNode` culls by node box whatever the PVS says), and so does `VBSP_RecursiveWorldNode` here for a vised map.

@@ -568,6 +568,7 @@ typedef struct vbspinfo_s
 	char			(*wateroverlay)[MAX_QPATH+16];	//...per volume: "none" or ftesurf/uw/<overlay> (VBSP_LoadLeafWater)
 	int				numwater;
 	int				numareas;
+	qboolean		area0only;			//FTESurf Patch 2179: no leaf is in any area but 0 (VBSP_LoadLeafs)
 	int				floodvalid;
 	int				lastreportedarea;	//FTESurf Build 8: edge-detects the area print in VBSP_PrepareFrame
 	int				areastatframes;		//...and one-shots the area-cull cost report
@@ -3951,6 +3952,26 @@ static qboolean VBSP_LoadLeafs (model_t *mod, qbyte *mod_base, vlump_t *l, int v
 	}
 	mod->pvsbytes = ((mod->numclusters + 31)>>3)&~3;
 
+	/*FTESurf Patch 2179: A MAP WHOSE EVERY LEAF IS IN AREA 0 HAS NO AREAS, AND AREA 0 IS WHERE YOU PLAY.
+
+	  vbsp puts solid and outside leaves in area 0 and playable space in areas 1+, so VBSP_EdictInFatPVS reads an
+	  entity in area 0 seen from area 0 as "fully outside the world, invisible to all". A map compiled without its
+	  areas flooded (bhop_anomalous, an HL1 conversion with no vis: all 7559 leaves in area 0) then sends NO
+	  area-tested entity to anyone: its func_walls had to be forced by QC (P2118), and its ladders -- func_brush
+	  entities, the only brushes on the map with the ladder contents -- never reached client prediction, so every
+	  climb mispredicted every tick (at 300 ms the corrections forced a full replay each frame: 4-5 ms of prediction,
+	  under 180 fps). Source never culls area 0 when it draws either (R_CullNode; Patch 1271 here). With no second
+	  area there is nothing for an area test to separate, so such a map skips it; the PVS test stays.*/
+	{
+		int k;
+		prv->area0only = true;
+		for (k = 0; k < count; k++)
+			if (mod->leafs[k].area != 0)
+			{
+				prv->area0only = false;
+				break;
+			}
+	}
 	if (badclusters)	//FTESurf Patch 277(b): one line per map, never per leaf
 		Con_Printf(CON_WARNING "%s: %i of %i leafs have a cluster outside 0..%i (first: leaf %i = %i) -- treated as -1 (no cluster)\n",
 			mod->name, badclusters, count, clusterbound - 1, badleaf, badvalue);
@@ -8961,7 +8982,7 @@ static qboolean VBSP_EdictInFatPVS(model_t *mod, const pvscache_t *ent, const qb
 	They are still culled by the PVS -- VBSP_HeadnodeVisible below -- and by the
 	frustum test in the caller.  This removes one unsound test, not all of them.
 	*/
-	if (areas && ent->num_leafs != -1)
+	if (areas && ent->num_leafs != -1 && !((vbspinfo_t*)mod->meshinfo)->area0only)	//FTESurf Patch 2179
 	{
 		for (i = 1; ; i++)
 		{
