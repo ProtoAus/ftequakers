@@ -128,20 +128,27 @@ float SourceSunNear()
 	return 1.0;
 }
 
-float SourceSunBakedWeight(float baked)
+// rnm weighs the baked share only: GL multiplies its baked sun by the radiosity
+// weight before mixing in the live one, and gates by the unweighted bake.
+float SourceSunBakedWeight(float baked, float rnm)
 {
 	if (sun_colour.w < 0.5)
-		return baked;
+		return baked * rnm;
 	vec4 clip = sun_clip[3] * vec4(prop_sun_worldpos, 1.0);
 	vec3 edge = abs(clip.xyz / (2.0 * clip.w));
 	float live = 1.0 - clamp((max(edge.x, max(edge.y, edge.z)) - 0.30) / 0.05, 0.0, 1.0);
 	float lit = PropSunVisibility();
 	if (live <= 0.0 || lit <= 0.0)
-		return baked * lit;
+		return baked * rnm * lit;
 	float fullsun = 0.984 * pow(max(prop_sun_ndl, 0.0), 1.4);
 	float gate = sun_direct.w > 0.0 ? clamp(baked * sun_direct.w / max(fullsun, 0.05), 0.0, 1.0) : 1.0;
 	if (gate < 1.0)
 		gate = mix(gate, 1.0, SourceSunNear());
-	return mix(baked * lit, fullsun * lit * gate, live);
+	return mix(baked * rnm * lit, fullsun * lit * gate, live);
+}
+
+float SourceSunBakedWeight(float baked)
+{
+	return SourceSunBakedWeight(baked, 1.0);
 }
 #endif

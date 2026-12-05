@@ -61,6 +61,12 @@ def main():
                        ('rtlight_group_source', (sources / 'rtlight_group.glsl').read_text())):
         programs[name] = text.replace('#include "sys/defs.h"',
                                       '#define SOURCE_RT_WORLD_BASIS\n#include "sys/defs.h"', 1)
+    # refractanim = refract's animated branch over a 2D-array normal map, as GL's vmt/refractanim.
+    refract = programs['vmt/refract']
+    if refract.count(' bump=1 ') != 1 or 'VMT_REFRACT_ANIMATED' not in refract:
+        raise ValueError('Expected one bump=1 sampler and the animated branch in vmt/refract')
+    programs['vmt/refractanim'] = refract.replace(' bump=1 ', ' bump:2DArray=1 ', 1).replace(
+        '#include "sys/defs.h"', '#define VMT_REFRACT_ANIMATED\n#include "sys/defs.h"', 1)
     template = (sources / 'vmt' / 'water.template').read_text()
     for name, animate in (('water', False), ('wateranim', True)):
         bump = 'bumpanim:2DArray=3' if animate else 'normalmap'
@@ -73,7 +79,11 @@ def main():
         samplers = ' '.join(['screen=0'] + [f'lut{i}:3D={i + 1}' for i in range(count)])
         programs[f'vmt/ccorrect{count}'] = f'!!samps {samplers}\n' + ccorrect.replace(
             '#include "sys/defs.h"', f'#define LUT_COUNT {count}\n#include "sys/defs.h"', 1)
-    for name in ('ftesurf_snow', 'sourcealphadepth', 'ftesurf_paint', 'ftesurf_rampwear_v2', 'ftesurf_scenegamma', 'source_sun_debug'):
+    # Game programs (WOS/ftesurf/glsl has the GL versions). knife_finish stays GL-only: its slider cvars would be
+    # Vulkan pipeline constants, so every slider step or spectated player would reload all shaders.
+    for name in ('ftesurf_snow', 'sourcealphadepth', 'ftesurf_paint', 'ftesurf_rampwear_v2', 'ftesurf_scenegamma', 'source_sun_debug',
+                 'ftesurf_portal', 'ftesurf_portalgun', 'ftesurf_pg_particle', 'ftesurf_ditherfill', 'ftesurf_ice_v1',
+                 'ftesurf_weather_sky_v3', 'ftesurf_mist', 'ftesurf_snowcover_v3', 'ftesurf_lgcache', 'knife_glove'):
         programs[name] = (sources / f'{name}.glsl').read_text()
     with tempfile.TemporaryDirectory(prefix='vk-vmt-') as tmp:
         directory = Path(tmp)

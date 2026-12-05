@@ -478,6 +478,12 @@ int generatevulkanblobs(struct blobheader *blob, size_t maxblobsize, const char 
 						fprintf(temp, "layout(constant_id=%u) const float arg_%s_z = %i;\n", id+2, name, id+2);//u[2].f);
 						fprintf(temp, "vec3 arg_%s = vec3(arg_%s_x, arg_%s_y, arg_%s_z);\n", name, name, name, name);
 					}
+					else if (size == 4 && type == 'F')
+					{
+						for (i = 0; i < 4; i++)
+							fprintf(temp, "layout(constant_id=%u) const float arg_%s_%c = %u;\n", id+i, name, "xyzw"[i], id+i);
+						fprintf(temp, "vec4 arg_%s = vec4(arg_%s_x, arg_%s_y, arg_%s_z, arg_%s_w);\n", name, name, name, name, name);
+					}
 #endif
 				}
 			}

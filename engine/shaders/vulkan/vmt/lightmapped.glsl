@@ -1,8 +1,14 @@
 !!permu FOG
+!!permu BUMP
+!!permu FULLBRIGHT
+!!permu REFLECTCUBEMASK
 !!cvarb r_fog_exp2=1
 !!cvarb r_fog_linear=0
 !!cvarb hl2_fog_alphamul=0
+!!cvarb r_lightmap_bicubic_world=0
+!!cvarf r_renderscale=1
 !!samps diffuse lightmap sunvis
+!!samps normalmap deluxemap fullbright reflectmask reflectcube
 !!argb nofog=false
 !!argb linearblend=0
 !!argf seamless=0.0
@@ -13,12 +19,31 @@
 !!arg3f color=1.0 1.0 1.0
 !!argb vertexalpha=false
 !!argb vertexcol=false
+!!arg2f scroll=0.0 0.0
+!!argb mipfade=false
+!!argb ssbump=false
+!!arg3f envtint=1.0 1.0 1.0
+!!argf envsat=1.0
+!!argf envcontrast=0.0
+!!argb envfrombase=false
+!!argb envfrommask=false
+!!argb envfromnorm=false
+!!argb envsrcmask=false
+!!argb envsrcspec=false
 
+// GL arguments not here: LIGHTSTYLED (VK has no v_lmcoord2-4 or per-style
+// e_lmscale and never sets the permutation; see defaultwall.glsl), FAKESHADOWS
+// (VK's live sun is the _propsun variant), DELUXE (inferred from the bound
+// deluxemap, sys/source_world_bump.h). #ENVSAT=r,g,b: GL reads only r.
+
+#define SOURCE_LM_BICUBIC
 #include "sys/defs.h"
 #include "sys/source_baked_light.h"
 #include "sys/source_cutout.h"
 #include "sys/source_linearblend.h"
 #include "sys/source_seamless.h"
+#include "sys/source_world_bump.h"
+#include "sys/source_world_env.h"
 #define SOURCE_RADIAL_FOG
 #include "sys/fog.h"
 
@@ -31,10 +56,11 @@ void main()
 {
 	gl_Position = ftetransform();
 	SourceSeamlessVertex();
+	SourceEnvVertex();
 #ifdef SOURCE_PROP_SUN
 	SourceSunVertex();
 #endif
-	basetc = v_texcoord;
+	basetc = v_texcoord + e_time * arg_scroll;
 	lmtc = v_lmcoord;
 	vertex = v_colour;
 }
@@ -43,17 +69,33 @@ void main()
 #ifdef FRAGMENT_SHADER
 void main()
 {
-	vec4 base = SourceBaseSample(s_diffuse, basetc);
+	vec4 base;
+	if (arg_mipfade)	// P1218: the mip r_renderscale 1 would pick (never with seamless)
+		base = texture2D(s_diffuse, basetc, log2(max(abs(cvar_r_renderscale), 1.0)));
+	else
+		base = SourceBaseSample(s_diffuse, basetc);
 	float coverage = arg_masklt ? SourceCutoutCoverage(base.a, arg_mask) : -1.0;
 	if (arg_vertexcol)
 		base.rgb *= vertex.rgb;
 	if (arg_vertexalpha)
 		base.a *= vertex.a;
-	vec3 rgb = base.rgb * SourceBakedLight(lmtc) * e_colourident.rgb * pow(max(arg_color, vec3(0.0)), vec3(1.0 / 2.2));
+	vec4 bump = BUMP ? SourceBaseSample(s_normalmap, basetc) : vec4(0.5, 0.5, 1.0, 1.0);
+	float rnm = BUMP ? SourceRNMLinear(texture2D(s_deluxemap, lmtc).rgb, bump.rgb, arg_ssbump) : 1.0;
+	vec3 rgb = base.rgb * SourceBakedLight(lmtc, rnm) * e_colourident.rgb * pow(max(arg_color, vec3(0.0)), vec3(1.0 / 2.2));
 #ifdef SOURCE_PROP_SUN
 	rgb *= PropSunMultiplier();
 #endif
-	vec4 col = vec4(rgb, base.a * e_colourident.a * arg_alpha);
+	if (REFLECTCUBEMASK)
+		rgb = SourceEnvAdd(rgb, SourceBumpNormal(bump, BUMP, arg_ssbump), SourceEnvMask(base.a, bump.a, basetc));
+	if (FULLBRIGHT)
+	{
+		vec4 glow = texture2D(s_fullbright, basetc);
+		rgb += glow.rgb * glow.a;
+	}
+	// P844: under $basealphaenvmapmask the base alpha is the mask, so a faded
+	// entity takes its renderamt alone.
+	float alpha = (arg_envfrombase && e_colourident.a < 1.0) ? 1.0 : base.a;
+	vec4 col = vec4(rgb, alpha * e_colourident.a * arg_alpha);
 	if (!arg_nofog && cvar_hl2_fog_alphamul)
 		col = fog4(col);
 	if (coverage >= 0.0)

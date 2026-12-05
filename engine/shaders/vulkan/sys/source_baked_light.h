@@ -1,9 +1,37 @@
 #ifdef FRAGMENT_SHADER
-vec3 SourceBakedLight(vec2 lightmap_uv)
+// A program that declares !!cvarb r_lightmap_bicubic_world defines
+// SOURCE_LM_BICUBIC before including this.
+vec3 SourceLightmapTexel(sampler2D s, vec2 c)
 {
-	vec3 baked = texture2D(s_lightmap, lightmap_uv).rgb * e_lmscale.rgb;
+#ifdef SOURCE_LM_BICUBIC
+	if (cvar_r_lightmap_bicubic_world)
+	{	// GL lm_bicubic (P1275): a cubic B-spline in four bilinear taps over the
+		// padded blocks. textureSize stands in for GL's e_lmsize.
+		vec2 size = vec2(textureSize(s, 0));
+		vec2 p = c * size - 0.5;
+		vec2 f = fract(p);
+		vec2 f2 = f * f, f3 = f2 * f;
+		vec2 w0 = (1.0 - 3.0*f + 3.0*f2 - f3) / 6.0;
+		vec2 w1 = (4.0 - 6.0*f2 + 3.0*f3) / 6.0;
+		vec2 w3 = f3 / 6.0;
+		vec2 g0 = w0 + w1, g1 = 1.0 - g0;
+		vec2 b = p - f + 0.5;
+		vec2 h0 = (b - 1.0 + w1 / g0) / size, h1 = (b + 1.0 + w3 / g1) / size;
+		return g0.y * (g0.x * texture2D(s, h0).rgb + g1.x * texture2D(s, vec2(h1.x, h0.y)).rgb) +
+			g1.y * (g0.x * texture2D(s, vec2(h0.x, h1.y)).rgb + g1.x * texture2D(s, h1).rgb);
+	}
+#endif
+	return texture2D(s, c).rgb;
+}
+
+// rnm: the radiosity normal mapping weight in linear light (1 = flat). As GL, it
+// scales the linear lightmap and baked sun on a Strata map, else the display
+// value by rnm^(1/2.2).
+vec3 SourceBakedLight(vec2 lightmap_uv, float rnm)
+{
+	vec3 baked = SourceLightmapTexel(s_lightmap, lightmap_uv) * e_lmscale.rgb;
 	if (dot(w_source_sunlm.rgb, vec3(1.0)) <= 0.0)
-		return baked;
+		return baked * pow(rnm, 1.0 / 2.2);
 
 	// The Strata lightmap holds indirect light; the companion page stores
 	// occlusion of the baked sun (white/no page adds nothing). As in GL,
@@ -11,12 +39,20 @@ vec3 SourceBakedLight(vec2 lightmap_uv)
 	vec3 k = max(e_lmscale.rgb / w_source_sunlm.w, vec3(1e-4));
 	vec3 s = max(baked, vec3(0.0)) / k;
 	vec3 linearLM = mix(s / 12.92, pow((s + 0.055) / 1.055, vec3(2.4)), step(0.04045, s));
-	float sunlight = 1.0 - texture2D(s_sunvis, lightmap_uv).r;
+	linearLM *= rnm;
+	float sunlight = 1.0 - SourceLightmapTexel(s_sunvis, lightmap_uv).r;
 #ifdef SOURCE_PROP_SUN
-	sunlight = SourceSunBakedWeight(sunlight);
+	sunlight = SourceSunBakedWeight(sunlight, rnm);
+#else
+	sunlight *= rnm;
 #endif
 	linearLM += w_source_sunlm.rgb * sunlight;
 	return k * mix(12.92 * linearLM, 1.055 * pow(linearLM, vec3(1.0 / 2.4)) - 0.055,
 			step(0.0031308, linearLM));
+}
+
+vec3 SourceBakedLight(vec2 lightmap_uv)
+{
+	return SourceBakedLight(lightmap_uv, 1.0);
 }
 #endif

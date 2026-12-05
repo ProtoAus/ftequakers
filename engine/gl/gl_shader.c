@@ -642,11 +642,14 @@ qboolean R_HL2WaterScreenSupported(void)
 	}
 	return false;
 }
+static qboolean Shader_HasBuiltin(int qrtype, const char *name);
 qboolean R_HL2WaterBudgetSupported(void)
 {
 	size_t l;
 	const struct sbuiltin_s *progs;
 
+	if (qrenderer == QR_VULKAN && sh_config.progs_supported)
+		return Shader_HasBuiltin(QR_VULKAN, "vmt/waterbudget");	//r_vmtvulkan.h
 	if (qrenderer != QR_OPENGL || !sh_config.progs_supported)
 		return false;
 	for (l = 0; l < materialloader_count; l++)
@@ -3024,6 +3027,14 @@ static struct sbuiltin_s sbuiltins[] =
 #endif
 	{QR_NONE}
 };
+static qboolean Shader_HasBuiltin(int qrtype, const char *name)
+{
+	const struct sbuiltin_s *progs;
+	for (progs = sbuiltins; *progs->name; progs++)
+		if (progs->qrtype == qrtype && !strcmp(progs->name, name))
+			return true;
+	return false;
+}
 void Shader_UnloadProg(program_t *prog)
 {
 	if (sh_config.pDeleteProg)
@@ -3195,6 +3206,23 @@ program_t *Shader_FindGeneric(char *name, int qrtype)
 		return NULL;
 	g->prog.refs++;
 	return &g->prog;
+}
+// A program the renderer cannot load is dropped silently (Shader_FindGeneric returns NULL); list them.
+void Shader_ProgramList_f(void)
+{
+	sgeneric_t *g;
+	qboolean all = !Q_strcasecmp(Cmd_Argv(1), "all");
+	int loaded = 0, failed = 0;
+	for (g = sgenerics; g; g = g->next)
+	{
+		if (g->failed)
+			failed++;
+		else
+			loaded++;
+		if (all || g->failed)
+			Con_Printf("%s %s\n", g->failed ? "unavailable" : "loaded     ", g->name);
+	}
+	Con_Printf("programs: %i loaded, %i unavailable on this renderer\n", loaded, failed);
 }
 static void Shader_ReloadGenerics(void)
 {

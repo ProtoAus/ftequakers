@@ -1593,6 +1593,10 @@ void Renderer_Init(void)
 	Cmd_AddCommand("r_remapshader", Shader_RemapShader_f);
 	Cmd_AddCommand("r_showshader", Shader_ShowShader_f);
 	Cmd_AddCommandD("r_shaderlist", Shader_ShaderList_f, "Prints out a list of the currently-loaded shaders.");
+	{
+		extern void Shader_ProgramList_f(void);
+		Cmd_AddCommandD("r_programlist", Shader_ProgramList_f, "Lists shader programs this renderer could not load (\"all\": every program), with a count.");
+	}
 	{	//nettest: the RESOLVED passes (texgen/tcgen) of a shader, for diffing a masked
 		//'{' bsp shader against the ordinary wall beside it.  See Shader_ShaderPasses_f.
 		extern void Shader_ShaderPasses_f(void);

@@ -1,8 +1,12 @@
 !!permu FOG
+!!permu BUMP
+!!permu REFLECTCUBEMASK
 !!cvarb r_fog_exp2=true
 !!cvarb r_fog_linear=false
 !!cvarb hl2_fog_alphamul=0
+!!cvarb r_lightmap_bicubic_world=0
 !!samps diffuse upper lower lightmap sunvis
+!!samps normalmap specular reflectmask reflectcube
 !!argb noblend=false
 !!argb blendmod=false
 !!argb nofog=0
@@ -14,10 +18,27 @@
 !!argb vertexcol=false
 !!argb vertexalpha=false
 !!argf alpha=1.0
+!!arg2f scroll=0.0 0.0
+!!argb bump2=false
+!!arg3f envtint=1.0 1.0 1.0
+!!argf envsat=1.0
+!!argf envcontrast=0.0
+!!argb envfrombase=false
+!!argb envfrommask=false
+!!argb envfromnorm=false
+!!argb envsrcmask=false
+!!argb envsrcspec=false
+
+// $bumpmap2 rides s_specular, as in GL. Not here: LIGHTSTYLED and FAKESHADOWS
+// (see lightmapped.glsl); GL's transition has no radiosity normal mapping.
+
+#define SOURCE_LM_BICUBIC
 #include "sys/defs.h"
 #include "sys/source_baked_light.h"
 #include "sys/source_cutout.h"
 #include "sys/source_seamless.h"
+#include "sys/source_world_bump.h"
+#include "sys/source_world_env.h"
 #define SOURCE_RADIAL_FOG
 #include "sys/fog.h"
 
@@ -27,11 +48,12 @@ layout(location=2) varying vec4 vertex;
 #ifdef VERTEX_SHADER
 void main()
 {
-	tc = v_texcoord;
+	tc = v_texcoord + e_time * arg_scroll;
 	lm = v_lmcoord;
 	vertex = v_colour;
 	gl_Position = ftetransform();
 	SourceSeamlessVertex();
+	SourceEnvVertex();
 #ifdef SOURCE_PROP_SUN
 	SourceSunVertex();
 #endif
@@ -41,9 +63,10 @@ void main()
 void main()
 {
 	vec4 base = SourceBaseSample(s_diffuse, tc);
+	float blend = 0.0;
 	if (!arg_noblend)
 	{
-		float blend = vertex.a;
+		blend = vertex.a;
 		if (arg_blendmod)
 		{
 			vec2 shape = texture2D(s_lower, tc).rg;
@@ -62,6 +85,19 @@ void main()
 #ifdef SOURCE_PROP_SUN
 	base.rgb *= PropSunMultiplier();
 #endif
+	if (REFLECTCUBEMASK)
+	{
+		vec4 bump = vec4(0.5, 0.5, 1.0, 1.0);
+		if (BUMP)
+		{
+			bump = SourceBaseSample(s_normalmap, tc);
+			// P251: lerp the texels by the diffuse's (reshaped) blend before
+			// unpacking, as lightmappedgeneric_ps2_3_x.h:378-382.
+			if (arg_bump2 && !arg_noblend)
+				bump = mix(bump, SourceBaseSample(s_specular, tc), blend);
+		}
+		base.rgb = SourceEnvAdd(base.rgb, SourceBumpNormal(bump, BUMP, false), SourceEnvMask(base.a, bump.a, tc));
+	}
 	vec4 col = vec4(base.rgb, base.a * e_colourident.a * arg_alpha);
 	// Source uses straight alpha; only the legacy fog mode premultiplies.
 	if (!arg_nofog)

@@ -3858,6 +3858,26 @@ static qboolean BE_TrySetupMeshProgram(program_t *p, shaderpass_t *pass, unsigne
 	if (!p)
 		return false;
 
+	// GL draws #FRAMES with vmt/twotexture itself; Vulkan's needs the variant whose one sampler is the pass's 2D array.
+	if (p->name && !strncmp(p->name, "vmt/twotexture#", 15) && Q_strcasestr(p->name, "#FRAMES"))
+	{
+		// Only when the pass's "$2darray:" really loaded as an array (surf_tensor2's did not: a 2D view on the
+		// array sampler is a validation error); otherwise vmt/twotexture discards the surface.
+		texid_t frames = SelectPassTexture(pass);
+		char name[512];
+		program_t *variant = NULL;
+		if (frames && frames->vkimage && frames->vkimage->type == PTI_2D_ARRAY && strlen(p->name) < sizeof(name) - 6)
+		{
+			Q_snprintfz(name, sizeof(name), "vmt/twotextureframes%s", p->name + 14);
+			variant = Shader_FindGeneric(name, QR_VULKAN);
+		}
+		if (variant)
+		{
+			p = variant;
+			Shader_ReleaseGeneric(variant);
+		}
+	}
+
 #ifdef RTLIGHTS
 	if (sun && shaderstate.mode == BEM_STANDARD && !shaderstate.shadowpass &&
 		!r_refdef.recurse && !r_refdef.capturekind && !r_refdef.insideportal &&
@@ -4244,10 +4264,11 @@ static void BE_DrawMeshChain_Internal(void)
 			altshader = shaderstate.depthonly;
 		break;
 	case BEM_WIREFRAME:
-		altshader = R_RegisterShader("wireframe", SUF_NONE, 
+		altshader = R_RegisterShader("wireframe", SUF_NONE,	//as gl_backend.c's BEM_WIREFRAME
 			"{\n"
+				"program wireframe\n"
 				"{\n"
-					"map $whiteimage\n"
+					"nodepthtest\n"
 				"}\n"
 			"}\n"
 			);
@@ -4672,8 +4693,9 @@ static void BE_DrawMeshChain_Internal(void)
 				vertexoffsets[VK_BUFF_SDIR] = vertexoffsets[VK_BUFF_NORM] + sizeof(vec3_t)*VK_FALLBACK_VERTICES;
 				vertexbuffers[VK_BUFF_TDIR] = shaderstate.staticbuf;
 				vertexoffsets[VK_BUFF_TDIR] = vertexoffsets[VK_BUFF_SDIR] + sizeof(vec3_t)*VK_FALLBACK_VERTICES;
-				if ((altshader->flags & (SHADER_HASREFRACTDEPTH | SHADER_HASCURRENTRENDER)) &&
-					p->prog->name && !strncmp(p->prog->name, "vmt/water", 9))
+				// Programs that bend or reflect through a normal map need the real tangent basis.
+				if (p->prog->name && (!strncmp(p->prog->name, "vmt/water", 9) || !strncmp(p->prog->name, "vmt/refract", 11) ||
+					!strncmp(p->prog->name, "vmt/lmreflect", 13)))
 					BE_BindWaterBasis(vertcount, vertexbuffers, vertexoffsets);
 				else if (shaderstate.batchvbo && shaderstate.batchvbo->normals.vk.buff)
 				{
@@ -4684,6 +4706,24 @@ static void BE_DrawMeshChain_Internal(void)
 				{
 					vec3_t *normals = VKBE_AllocateStreamingSpace(DB_VBO, vertcount * sizeof(*normals), &vertexbuffers[VK_BUFF_NORM], &vertexoffsets[VK_BUFF_NORM]);
 					memcpy(normals, m->normals_array, vertcount * sizeof(*normals));
+				}
+				// vertexlit bump-maps and reflects in tangent space: the model's s/t directions, not the fallback.
+				if (p->prog->name && !strncmp(p->prog->name, "vmt/vertexlit", 13))
+				{
+					if (shaderstate.batchvbo && shaderstate.batchvbo->svector.vk.buff && shaderstate.batchvbo->tvector.vk.buff)
+					{
+						vertexbuffers[VK_BUFF_SDIR] = shaderstate.batchvbo->svector.vk.buff;
+						vertexoffsets[VK_BUFF_SDIR] = shaderstate.batchvbo->svector.vk.offs;
+						vertexbuffers[VK_BUFF_TDIR] = shaderstate.batchvbo->tvector.vk.buff;
+						vertexoffsets[VK_BUFF_TDIR] = shaderstate.batchvbo->tvector.vk.offs;
+					}
+					else if (!shaderstate.batchvbo && shaderstate.nummeshes == 1 && m->snormals_array && m->tnormals_array)
+					{
+						vec3_t *sdir = VKBE_AllocateStreamingSpace(DB_VBO, vertcount * sizeof(*sdir), &vertexbuffers[VK_BUFF_SDIR], &vertexoffsets[VK_BUFF_SDIR]);
+						vec3_t *tdir = VKBE_AllocateStreamingSpace(DB_VBO, vertcount * sizeof(*tdir), &vertexbuffers[VK_BUFF_TDIR], &vertexoffsets[VK_BUFF_TDIR]);
+						memcpy(sdir, m->snormals_array, vertcount * sizeof(*sdir));
+						memcpy(tdir, m->tnormals_array, vertcount * sizeof(*tdir));
+					}
 				}
 
 				vkCmdBindVertexBuffers(vk.rendertarg->cbuf, 0, VK_BUFF_MAX, vertexbuffers, vertexoffsets);
