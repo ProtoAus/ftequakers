@@ -1233,6 +1233,15 @@ typedef struct model_s
 	//leaves the sun to the live cascades.  false = no state there.  NULL = none.  APPEND-ONLY like the fields above;
 	//the plugin sets it only on an exe answering plugmodeltail1919_name.
 	qboolean		(*LightPointSource)(struct model_s *model, const vec3_t point, qboolean nosun, float *out);
+	//FTESurf Patch 2150: static props the hl2 plugin gave a scaled hull for mover 19; 0 = the map moves as mover 18, and the
+	//server records 18 there (SV_SourceVersion).  scaledknown: a plugin answering plugmodeltail2150_name counted them (an
+	//older one leaves both 0, and its props keep colliding at scale 1).  scaledtree: those hulls, as a second tree (its
+	//cnodes, bounded by its mins/maxs) that com_bih.c walks after this model's own whenever bih_oldscale is clear; the
+	//props' scale-1 leaves stay in this model's tree, unmoved (BIH_MODELSCALED), so older pins replay on the same tree.
+	//Lives in this model's memgroup.  APPEND-ONLY like the fields above.
+	unsigned int	scaledprops;
+	qboolean		scaledknown;
+	struct model_s	*scaledtree;
 } model_t;
 
 //FTESurf Patch 1911: a world batch about to take its first mesh of this view; lists it once per top-level view.

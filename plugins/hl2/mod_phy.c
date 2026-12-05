@@ -1008,11 +1008,15 @@ galiasinfo_t *Mod_PHY_CollisionMesh(model_t *mod, int mode, int winding,
   describe the model loads.
   Patch 888: fixed 0 is the old layout, pin 7/8's pieces, and *wrapped says
   whether its indices wrapped; fixed 1 is mover 9's, each point array once.
+  Patch 2150: winding is hl2_phywinding's, as Mod_PHY_CollisionMesh takes it: the
+  triangles come out in the order the model's own trace tree has them, for a
+  scaled static prop's triangle tree.  Mod_PHY_ConvexPieces passes 0 (the file's
+  order), which the convex brushes were always built from.
 */
-qboolean Mod_PHY_ConvexPieces (model_t *mod, plugfsfuncs_t *phy_filefuncs,
-                               plugmodfuncs_t *phy_modfuncs, vecV_t **xyz,
-                               index_t **idx, size_t **ledgestart, size_t *numledges,
-                               int fixed, qboolean *wrapped)
+qboolean Mod_PHY_ConvexPiecesWound (model_t *mod, plugfsfuncs_t *phy_filefuncs,
+                                    plugmodfuncs_t *phy_modfuncs, vecV_t **xyz,
+                                    index_t **idx, size_t **ledgestart, size_t *numledges,
+                                    int fixed, int winding, qboolean *wrapped)
 {
 	char          name[MAX_QPATH];
 	void         *file;
@@ -1032,6 +1036,7 @@ qboolean Mod_PHY_ConvexPieces (model_t *mod, plugfsfuncs_t *phy_filefuncs,
 	ctx.filelen = filelen;
 	ctx.nostats = true;
 	ctx.fixed   = fixed;
+	ctx.winding = winding;
 	ok = PHY_Parse(&ctx, mod->name) && PHY_HullInsideModel(&ctx, mod);
 	*wrapped = ok && !fixed && ctx.numverts > PHY_OLD_KEEP;
 	plugfuncs->Free(file);
@@ -1055,6 +1060,15 @@ qboolean Mod_PHY_ConvexPieces (model_t *mod, plugfsfuncs_t *phy_filefuncs,
 	*ledgestart = ctx.ledgestart;
 	*numledges = ctx.numledges;
 	return true;
+}
+
+qboolean Mod_PHY_ConvexPieces (model_t *mod, plugfsfuncs_t *phy_filefuncs,
+                               plugmodfuncs_t *phy_modfuncs, vecV_t **xyz,
+                               index_t **idx, size_t **ledgestart, size_t *numledges,
+                               int fixed, qboolean *wrapped)
+{
+	return Mod_PHY_ConvexPiecesWound(mod, phy_filefuncs, phy_modfuncs, xyz, idx, ledgestart,
+		numledges, fixed, 0, wrapped);
 }
 
 /*

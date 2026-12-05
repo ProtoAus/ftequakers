@@ -324,7 +324,11 @@ int SV_PMSrcVer(const float *pin)
 		return 13;
 	if (pin[0] == 16 && !(sv.world.worldmodel && sv.world.worldmodel->farfixbrushes))
 		return 15;
-	if (pin[0] == 3 || pin[0] == 4 || pin[0] == 5 || pin[0] == 6 || pin[0] == 7 || pin[0] == 8 || pin[0] == 9 || pin[0] == 10 || pin[0] == 11 || pin[0] == 12 || pin[0] == 13 || pin[0] == 14 || pin[0] == 15 || pin[0] == 16 || pin[0] == 17 || pin[0] == 18)
+	//Patch 2150: v19 collides scaled static props at their scale; a server records 18 on a map without any
+	//(SV_SourceVersion), and a 19 pin there (hand-made, or a plugin mismatch) moves as 18.
+	if (pin[0] == 19 && !(sv.world.worldmodel && sv.world.worldmodel->scaledprops))
+		return 18;
+	if (pin[0] == 3 || pin[0] == 4 || pin[0] == 5 || pin[0] == 6 || pin[0] == 7 || pin[0] == 8 || pin[0] == 9 || pin[0] == 10 || pin[0] == 11 || pin[0] == 12 || pin[0] == 13 || pin[0] == 14 || pin[0] == 15 || pin[0] == 16 || pin[0] == 17 || pin[0] == 18 || pin[0] == 19)
 		return pin[0];
 	return f >= 2 ? 2 : f < 2 ? 1 : 0;
 }

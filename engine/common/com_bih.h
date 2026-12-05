@@ -76,6 +76,11 @@ enum bihtype_e
 							//unless bih_oldwind (Source movers below 13). Appended: the hl2 plugin bakes these values.
 	BIH_BRUSHPAIR,			//FTESurf Patch 1748: data.brushpair; traced as its farfix brush unless bih_oldbevel (Source
 							//movers below 16). Appended likewise.
+	BIH_MODELSCALED,		//FTESurf Patch 2150: data.mesh, a static prop the map places at a scale, in the shape and box it
+							//always had (scale 1): traced as BIH_MODEL only while bih_oldscale (Source movers below 19),
+							//and skipped otherwise -- its scaled shape is in the world's scaledtree (gl_model.h), which
+							//is walked only then.  Appended likewise; the plugin emits it only on an exe answering
+							//plugmodeltail2150_name.
 };
 struct bihdata_s
 {

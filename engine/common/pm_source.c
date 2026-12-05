@@ -4585,6 +4585,7 @@ void PMSrc_PlayerMove (float gamespeed)
 	bih_oldbevel = (movevars.sourceversion < 16);	//Patch 1748: likewise (far brushes keep the bevels built about the origin)
 	bih_vphysmdl = (movevars.sourceversion >= 17);	//Patch 1812: likewise (prop models' .phy pieces as brushes)
 	bih_vbspgeopick = (movevars.sourceversion >= 18);
+	bih_oldscale = (movevars.sourceversion < 19);	//Patch 2150: likewise (scaled static props keep their scale-1 hull)
 
 	/* FTESurf Patch 280: once per command -- the physent set does not change
 	   inside a move.  With pm_slide 0, or on a map with no func_slide, this is
@@ -4724,6 +4725,7 @@ void PMSrc_PlayerMove (float gamespeed)
 	bih_oldbevel = 0;
 	bih_vphysmdl = 0;
 	bih_vbspgeopick = 0;
+	bih_oldscale = 0;
 }
 
 /*

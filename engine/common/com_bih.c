@@ -166,6 +166,18 @@ static unsigned int BIH_PropBrushes (const struct bihtransform_s *trn, q2cbrush_
 	return trn->numphybrushes;
 }
 #endif
+/*FTESurf Patch 2150: the model and transform a prop leaf traces; NULL = none.  A BIH_MODELSCALED leaf is a scaled
+  prop's scale-1 shape, which only a Source mover below 19 meets (bih_oldscale): everywhere else -- mover 19, and every
+  trace outside the mover -- it is skipped, and the world's scaledtree (BIH_SCALEDTREE) holds the prop at its scale.*/
+static model_t *BIH_LeafModel (const struct bihdata_s *d, enum bihtype_e type, const struct bihtransform_s **trn)
+{
+	*trn = d->mesh.tr;
+	if (type == BIH_MODELSCALED && !bih_oldscale)
+		return NULL;
+	return d->mesh.model;
+}
+//FTESurf Patch 2150: the second tree a model's trace walks after its own, or NULL (gl_model.h, scaledtree).
+#define BIH_SCALEDTREE(m)	((!bih_oldscale && (m)->scaledtree && (m)->scaledtree->cnodes) ? (m)->scaledtree : NULL)
 #define NEVER_UPDATED	-9999	//Patch 492: Source's "no enter plane yet", where Quake 2 has -1
 /*static void BIH_ClipBoxToPlanes (struct bihtrace_s *fte_restrict tr, vec3_t plmins, vec3_t plmaxs, const mplane_t *plane, int numplanes, const q2csurface_t *surf)
 {
@@ -1450,6 +1462,7 @@ static void BIH_RecursiveTrace (struct bihtrace_s *fte_restrict tr, const struct
 			BIH_ClipToTriangle(tr, &d);
 		}
 		return;
+	case BIH_MODELSCALED:	//Patch 2150: as BIH_MODEL, on the model and transform BIH_LeafModel picks
 	case BIH_MODEL:
 		{
 			trace_t sub;
@@ -1458,15 +1471,18 @@ static void BIH_RecursiveTrace (struct bihtrace_s *fte_restrict tr, const struct
 			struct bihproberec_s probesave;	//Patch 317
 			unsigned int probeseq;
 
-			model_t *submod = node->data.mesh.model;
+			const struct bihtransform_s *ltr;
+			model_t *submod = BIH_LeafModel(&node->data, node->type, &ltr);
 
 #if defined(Q2BSPS) || defined(Q3BSPS)
 			q2cbrush_t *brushes;
 			unsigned int nb;
-			if (bih_phybrushes && (nb = BIH_PropBrushes(node->data.mesh.tr, &brushes)))
+			if (!submod)
+				return;	//Patch 2150
+			if (bih_phybrushes && (nb = BIH_PropBrushes(ltr, &brushes)))
 			{	//Patch 764: Source sweeps each convex piece of the hull, so the walls
 				//between pieces are inside the solid and no box outside it meets them.
-				const struct bihtransform_s *trn = node->data.mesh.tr;
+				const struct bihtransform_s *trn = ltr;
 				unsigned int i;
 				probeseq = bih_probe_seq;
 				tr->inphy = true;	//Patch 1248
@@ -1508,11 +1524,11 @@ static void BIH_RecursiveTrace (struct bihtrace_s *fte_restrict tr, const struct
 				Con_DPrintf("BIH: embedded model ^[%s\\modelviewer\\%s^] now loading\n", submod->name,submod->name);
 			}
 
-			VectorSubtract (tr->startpos, node->data.mesh.tr->origin, start_l);
-			VectorSubtract (tr->endpos, node->data.mesh.tr->origin, end_l);
+			VectorSubtract (tr->startpos, ltr->origin, start_l);
+			VectorSubtract (tr->endpos, ltr->origin, end_l);
 			BIH_ProbeSave(&probesave);	//Patch 317
 			probeseq = bih_probe_seq;
-			submod->funcs.NativeTrace(submod, 0, NULLFRAMESTATE, node->data.mesh.tr->axis, start_l, end_l, tr->size.min, tr->size.max, tr->shape==shape_iscapsule, tr->hitcontents, &sub);
+			submod->funcs.NativeTrace(submod, 0, NULLFRAMESTATE, ltr->axis, start_l, end_l, tr->size.min, tr->size.max, tr->shape==shape_iscapsule, tr->hitcontents, &sub);
 
 			if (sub.truefraction < tr->trace.truefraction)
 			{
@@ -1524,7 +1540,7 @@ static void BIH_RecursiveTrace (struct bihtrace_s *fte_restrict tr, const struct
 				tr->trace.contents = sub.contents;
 				tr->trace.startsolid |= sub.startsolid;
 				tr->trace.allsolid = sub.allsolid;
-				VectorAdd (sub.endpos, node->data.mesh.tr->origin, tr->trace.endpos);
+				VectorAdd (sub.endpos, ltr->origin, tr->trace.endpos);
 
 				/*Patch 317: the submodel WON, so its record is the live one --
 				  but it is in model space.  If the seq did not move, the
@@ -1536,10 +1552,10 @@ static void BIH_RecursiveTrace (struct bihtrace_s *fte_restrict tr, const struct
 					bih_probe_kind = 0;
 					bih_probe_plane = -1;
 					bih_probe_model = submod;
-					VectorCopy(node->data.mesh.tr->origin, bih_probe_modelorg);
+					VectorCopy(ltr->origin, bih_probe_modelorg);
 				}
 				else
-					BIH_ProbeToWorld(submod, node->data.mesh.tr);
+					BIH_ProbeToWorld(submod, ltr);
 			}
 			else
 			{
@@ -1816,16 +1832,21 @@ static void BIH_RecursiveTest (struct bihtrace_s *fte_restrict tr, const struct 
 			BIH_TestToTriangle(tr, &d);
 		}
 		return;
+	case BIH_MODELSCALED:	//Patch 2150
 	case BIH_MODEL:
 		{	//lame...
 			trace_t sub;
 			vec3_t start_l;
 			vec3_t end_l;
+			const struct bihtransform_s *ltr;
+			model_t *submod = BIH_LeafModel(&node->data, node->type, &ltr);
 
 #if defined(Q2BSPS) || defined(Q3BSPS)
 			q2cbrush_t *brushes;
 			unsigned int nb;
-			if (bih_phybrushes && (nb = BIH_PropBrushes(node->data.mesh.tr, &brushes)))
+			if (!submod)
+				return;	//Patch 2150
+			if (bih_phybrushes && (nb = BIH_PropBrushes(ltr, &brushes)))
 			{	//Patch 764: must agree with BIH_RecursiveTrace about what is solid
 				unsigned int i;
 				for (i = 0; i < nb && !tr->trace.allsolid; i++)
@@ -1838,11 +1859,11 @@ static void BIH_RecursiveTest (struct bihtrace_s *fte_restrict tr, const struct 
 			}
 #endif
 
-			if (!node->data.mesh.model || node->data.mesh.model->loadstate != MLS_LOADED || !node->data.mesh.model->funcs.NativeTrace)
+			if (!submod || submod->loadstate != MLS_LOADED || !submod->funcs.NativeTrace)
 				return;	//nettest: a flushed/non-collidable static prop (model not loaded / no NativeTrace fn) — skip it instead of calling a NULL fn pointer. The sibling BIH_RecursiveTrace already guards loadstate; this Test variant didn't.
-			VectorSubtract (tr->startpos, node->data.mesh.tr->origin, start_l);
-			VectorSubtract (tr->endpos, node->data.mesh.tr->origin, end_l);
-			node->data.mesh.model->funcs.NativeTrace(node->data.mesh.model, 0, NULLFRAMESTATE, node->data.mesh.tr->axis, start_l, end_l, tr->size.min, tr->size.max, tr->shape==shape_iscapsule, tr->hitcontents, &sub);
+			VectorSubtract (tr->startpos, ltr->origin, start_l);
+			VectorSubtract (tr->endpos, ltr->origin, end_l);
+			submod->funcs.NativeTrace(submod, 0, NULLFRAMESTATE, ltr->axis, start_l, end_l, tr->size.min, tr->size.max, tr->shape==shape_iscapsule, tr->hitcontents, &sub);
 
 			if (sub.truefraction < tr->trace.truefraction)
 			{
@@ -1854,7 +1875,7 @@ static void BIH_RecursiveTest (struct bihtrace_s *fte_restrict tr, const struct 
 				tr->trace.contents = sub.contents;
 				tr->trace.startsolid |= sub.startsolid;
 				tr->trace.allsolid = sub.allsolid;
-				VectorAdd (sub.endpos, node->data.mesh.tr->origin, tr->trace.endpos);
+				VectorAdd (sub.endpos, ltr->origin, tr->trace.endpos);
 			}
 			else
 			{
@@ -1998,7 +2019,7 @@ static qboolean BIH_Trace(model_t *model, int forcehullnum, const framestate_t *
 	key.nodes = m->cnodes;
 	key.contents = contents;
 	key.forcehullnum = forcehullnum;
-	key.flags = (capsule?1u:0u) | (axis?2u:0u) | (bih_sourceclip?4u:0u) | (bih_phybrushes?8u:0u) | (bih_phyfix?16u:0u) | (bih_phypick?32u:0u) | (bih_oldwind?64u:0u) | (bih_vphys?128u:0u) | (bih_oldbevel?256u:0u) | (bih_vphysmdl?512u:0u) | (bih_vbspgeopick?1024u:0u);
+	key.flags = (capsule?1u:0u) | (axis?2u:0u) | (bih_sourceclip?4u:0u) | (bih_phybrushes?8u:0u) | (bih_phyfix?16u:0u) | (bih_phypick?32u:0u) | (bih_oldwind?64u:0u) | (bih_vphys?128u:0u) | (bih_oldbevel?256u:0u) | (bih_vphysmdl?512u:0u) | (bih_vbspgeopick?1024u:0u) | (bih_oldscale?2048u:0u);
 	key.bevels = pm_trisoup_bevels.ival;
 	key.rotated = pm_rotatedboxhulls.ival;
 	VectorCopy(start, key.v+0);
@@ -2236,13 +2257,23 @@ static qboolean BIH_TraceUncached(model_t *model, int forcehullnum, const frames
 			tr.negativedir[i] = (tr.endpos[i] - tr.startpos[i]) < 0;
 		VectorSubtract(tr.endpos, tr.startpos, tr.totalmove);
 		if (tr.startpos[0] == tr.endpos[0] && tr.startpos[1] == tr.endpos[1] && tr.startpos[2] == tr.endpos[2])
+		{
 			BIH_RecursiveTest(&tr, model->cnodes);
+			if (BIH_SCALEDTREE(model) && !tr.trace.allsolid)
+				BIH_RecursiveTest(&tr, model->scaledtree->cnodes);	//Patch 2150
+		}
 		else
 		{
 			struct bihbox_s worldsize;
 			VectorCopy(model->mins, worldsize.min);
 			VectorCopy(model->maxs, worldsize.max);
 			BIH_RecursiveTrace(&tr, model->cnodes, &tr.bounds, &worldsize);
+			if (BIH_SCALEDTREE(model))
+			{	//Patch 2150: after the model's own tree, so a tie keeps what that tree found
+				VectorCopy(model->scaledtree->mins, worldsize.min);
+				VectorCopy(model->scaledtree->maxs, worldsize.max);
+				BIH_RecursiveTrace(&tr, model->scaledtree->cnodes, &tr.bounds, &worldsize);
+			}
 		}
 
 		if (tr.trace.fraction<0)
@@ -2322,11 +2353,16 @@ restart:
 	case BIH_TRIANGLE:
 	case BIH_TRIANGLE_REWOUND:	//FTESurf Patch 1630
 		return 0;
+	case BIH_MODELSCALED:	//Patch 2150
 	case BIH_MODEL:
 		{
 			vec3_t pos;
-			VectorSubtract (p, node->data.mesh.tr->origin, pos);
-			return node->data.mesh.model->funcs.PointContents(node->data.mesh.model, node->data.mesh.tr->axis, pos);
+			const struct bihtransform_s *ltr;
+			model_t *submod = BIH_LeafModel(&node->data, node->type, &ltr);
+			if (!submod)
+				return 0;	//Patch 2150
+			VectorSubtract (p, ltr->origin, pos);
+			return submod->funcs.PointContents(submod, ltr->axis, pos);
 		}
 	case BIH_GROUP:
 		{
@@ -2406,6 +2442,8 @@ static unsigned int BIH_PointContents(struct model_s *mod, const vec3_t axis[3],
 		p = n;
 	}
 	contents = BIH_TestContents (mod->cnodes, p);
+	if (BIH_SCALEDTREE(mod))
+		contents |= BIH_TestContents (mod->scaledtree->cnodes, p);	//Patch 2150
 #ifdef TERRAIN
 	if (mod->terrain)
 		contents |= Heightmap_PointContents(mod, NULL, p);
@@ -2425,6 +2463,8 @@ static unsigned int BIH_NativeContents(struct model_s *mod, int hulloverride, co
 		p = n;
 	}
 	contents = BIH_TestContents (mod->cnodes, p);
+	if (BIH_SCALEDTREE(mod))
+		contents |= BIH_TestContents (mod->scaledtree->cnodes, p);	//Patch 2150
 #ifdef TERRAIN
 	if (mod->terrain)
 		contents |= Heightmap_PointContents(mod, NULL, p);
@@ -2922,9 +2962,11 @@ static void BIH_EnumCollision_r (struct bihnode_s *node, const vec3_t mins, cons
 		if (BIH_BoundsIntersect (tmins, tmaxs, mins, maxs))
 			en->tri (en->ctx, a, b, c, node->data.contents);
 		break;
+	case BIH_MODELSCALED:	//Patch 2150: what the live mover meets, as below; the scaled shape comes from scaledtree
 	case BIH_MODEL:
+		if (!BIH_LeafModel(&node->data, node->type, &trn))
+			break;
 		en->props++;
-		trn = node->data.mesh.tr;
 		{	//Patch 888: what the live mover sweeps -- the unwrapped pieces where there are any
 			q2cbrush_t *brushes = trn ? (trn->phyfix ? trn->phyfixbrushes : trn->phybrushes) : NULL;
 			unsigned int nb = trn ? (trn->phyfix ? trn->numphyfixbrushes : trn->numphybrushes) : 0;
@@ -2948,6 +2990,8 @@ void BIH_EnumCollision (model_t *mod, const vec3_t mins, const vec3_t maxs, stru
 	if (!mod || !mod->cnodes || !en)
 		return;
 	BIH_EnumCollision_r ((struct bihnode_s*)mod->cnodes, mins, maxs, en);
+	if (BIH_SCALEDTREE(mod))
+		BIH_EnumCollision_r ((struct bihnode_s*)mod->scaledtree->cnodes, mins, maxs, en);	//Patch 2150
 }
 
 static qboolean BIH_HeldFinite(float value)

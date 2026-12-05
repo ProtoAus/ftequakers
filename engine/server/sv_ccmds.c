@@ -6582,6 +6582,10 @@ static void SV_RecSim_Run (const char *fname, int stopat, qboolean verify, const
 			Con_Printf("  ^3mover %g on a map with %i prop model(s) mover 17 sweeps as .phy pieces: replayed on their"
 			           " pre-1812 triangle collision^7\n", hdrpin[0], n);
 	}
+	//FTESurf Patch 2150: likewise -- a run below 19 met the map's scaled static props at scale 1
+	if (exact && pinfound && !pinbad && hdrpin[1] == PHYSMODE_SOURCE && SV_PMSrcVer(hdrpin) < 19 && sv.world.worldmodel && sv.world.worldmodel->scaledprops)
+		Con_Printf("  ^3mover %g on a map with %u static props placed at a scale: replayed on their pre-2150 scale-1 collision^7\n",
+		           hdrpin[0], sv.world.worldmodel->scaledprops);
 	if (nlong)
 		Con_Printf("  ^1%i line(s) over %i bytes were truncated^7\n", nlong, (int)sizeof(line)-1);
 
@@ -7818,6 +7822,8 @@ static void SV_RecSim_f (void)
 
    `pm_stepsim <in> <out> chain` runs open loop instead: the first line seeds, later lines give
    only the command, and the state carries.
+   Patch 2150: `mover N` (after chain, or in its place) runs Source mover N instead of the live one
+   (3..PMSRC_VERSION), so one build can hold a map's older collision against its newer.
    in, one tick per line (# comments):
      tick ox oy oz vx vy vz onground ducked ducking ducktime surffric oldbuttons
      fwd side up buttons pitch yaw          (oldbuttons, buttons: 1 jump 2 duck; buttons 4 speed)
@@ -7836,11 +7842,20 @@ static void SV_StepSim_f (void)
 	qboolean chain = !strcmp(Cmd_Argv(3), "chain"), seeded = false;
 	movevars_t savemv = movevars;
 	playermove_t *savepm;
+	int mover = 0, a;	//Patch 2150
 
 	if (sv.state != ss_active || !sv.world.worldmodel)
 		{ Con_Printf("pm_stepsim: needs a running map\n"); return; }
 	if (Cmd_Argc() < 3)
-		{ Con_Printf("pm_stepsim <in> <out> [chain]\n"); return; }
+		{ Con_Printf("pm_stepsim <in> <out> [chain] [mover N]\n"); return; }
+	for (a = chain ? 4 : 3; a < Cmd_Argc(); a++)
+	{	//Patch 2150
+		if (strcmp(Cmd_Argv(a), "mover") || a + 1 >= Cmd_Argc())
+			{ Con_Printf("pm_stepsim <in> <out> [chain] [mover N]\n"); return; }
+		mover = atoi(Cmd_Argv(++a));
+		if (mover < 3 || mover > PMSRC_VERSION)
+			{ Con_Printf("pm_stepsim: mover %i is not a Source mover this build runs (3..%i)\n", mover, PMSRC_VERSION); return; }
+	}
 	len = strlen(Cmd_Argv(2));
 	if (strncmp(Cmd_Argv(2), "momstep/", 8) || len < 13 || strcmp(Cmd_Argv(2) + len - 4, ".txt"))
 		{ Con_Printf("pm_stepsim: the output is momstep/<name>.txt\n"); return; }
@@ -7872,6 +7887,8 @@ static void SV_StepSim_f (void)
 	movevars.maxspeed = sv_maxspeed.value;
 	movevars.autobunny = (pm_autobunny.value != 0);
 	SV_SetSourceMoveVars();
+	if (mover && movevars.physicsmode == PHYSMODE_SOURCE)
+		movevars.sourceversion = mover;	//Patch 2150
 	VFS_PRINTF(out, "# pm_stepsim map %s mode %i src %i profile %i grav %g acc %g airacc %g maxair %g fric %g stop %g"
 	           " maxspd %g walk %g jump %g tic %g maxvel %g hull %g/%g autobunny %i\n",
 	           svs.name, movevars.physicsmode, movevars.sourceversion, movevars.profilekind, movevars.gravity,

@@ -207,6 +207,10 @@ qboolean Mod_PHY_ConvexPieces (model_t *mod, plugfsfuncs_t *phy_filefuncs,
                                plugmodfuncs_t *phy_modfuncs, vecV_t **xyz,
                                index_t **idx, size_t **ledgestart, size_t *numledges,
                                int fixed, qboolean *wrapped);	//FTESurf Patch 764, 888
+qboolean Mod_PHY_ConvexPiecesWound (model_t *mod, plugfsfuncs_t *phy_filefuncs,
+                                    plugmodfuncs_t *phy_modfuncs, vecV_t **xyz,
+                                    index_t **idx, size_t **ledgestart, size_t *numledges,
+                                    int fixed, int winding, qboolean *wrapped);	//FTESurf Patch 2150
 qboolean Mod_PHY_SolidPieces (const qbyte *solid, size_t len, vecV_t **xyz, index_t **idx,
                               size_t **ledgestart, size_t *numledges, int **ledgedata);	//FTESurf Patch 1713
 extern volatile int phy_stat_unwrapped;	//FTESurf Patch 888
@@ -682,6 +686,7 @@ typedef struct vbspinfo_s
 		unsigned int numpvsclusters;
 		qboolean solid;
 		struct bihtransform_s transform;
+		vec3_t	authscale;	//FTESurf Patch 2150: the scale the map places it at, per axis (1 1 1 before sprp v11); collision only
 		vec3_t	lightorg;
 		qboolean authoredlight;	//FTESurf Patch 780: lightorg is the map's own, not the origin fallback
 		//FTESurf Patch 163: the mean of VRAD's own baked per-vertex lighting for
@@ -1125,6 +1130,168 @@ static qboolean VBSP_PhyBrushes(model_t *mod, struct staticprop_s *sp, const str
 }
 
 /*
+FTESurf Patch 2150 (mover 19).  A static prop the map places at a scale -- sprp v11's one
+float, Strata v12/v13's three -- has always been DRAWN at it (Patch 228, P2103) and
+COLLIDED at 1: bihtransform_s has no scale, and a leaf was bounded by the unscaled
+radius.  Source scales a scaled static prop's vcollide (CS:GO), and so does Strata, per
+axis.  On bhop_naissancee_act1ab 11,032 of 15,363 props are scaled: the floor you see
+was not the floor you stood on, and runs fell through it.  49 of the server's 2,335 maps
+have at least one scaled solid prop.
+
+Each such prop becomes a BIH_MODELSCALED leaf that keeps its scale-1 shape for pins
+below 19 (bih_oldscale) and adds its scaled one: the convex pieces built by the same
+VBSP_PhyBrushesT from points scaled in model space, and a triangle tree of the .phy
+scaled, wound as hl2_phywinding winds the model's own (the fallback for refused pieces,
+and what traces outside the mover meet).  Shared per (model, scale); built into the
+world's memgroup, so it goes with the map.  The scale-1 shape is untouched: its pieces,
+model and transform are what they were, and older pins replay on them.
+*/
+struct vbsp_woundhull_s
+{	//one model's .phy triangles in its own trace tree's winding, read once for all its scales
+	model_t *m;
+	qboolean ok, wrapped;
+	struct vbsp_phypieceset_s old, fix;
+};
+struct vbsp_scaledhull_s
+{	//one model at one scale
+	model_t *m;
+	vec3_t scale;
+	struct vbsp_phypieceset_s old, fix;	//xyz scaled and owned here; idx/ledgestart borrowed from the scale-1 pieces
+	model_t *twin;						//the scaled triangle tree; NULL: unreadable, and the prop keeps scale 1
+	vec3_t mins, maxs;					//the scaled triangles, model space
+};
+
+static struct vbsp_woundhull_s *VBSP_WoundHull(struct vbsp_woundhull_s *cache, size_t *count, model_t *m, int winding)
+{
+	size_t j;
+	struct vbsp_woundhull_s *w;
+	for (j = 0; j < *count; j++)
+		if (cache[j].m == m)
+			return &cache[j];
+	w = &cache[(*count)++];
+	memset(w, 0, sizeof(*w));
+	w->m = m;
+	w->ok = Mod_PHY_ConvexPiecesWound(m, filefuncs, modfuncs, &w->old.xyz, &w->old.idx, &w->old.ledgestart,
+	                                  &w->old.numledges, 0, winding, &w->wrapped);
+	if (w->ok && w->wrapped)
+	{	//as mod_hl2.c's phyfixed twin: the hull read again with each point array once, for movers from 9
+		qboolean dummy;
+		if (!Mod_PHY_ConvexPiecesWound(m, filefuncs, modfuncs, &w->fix.xyz, &w->fix.idx, &w->fix.ledgestart,
+		                               &w->fix.numledges, 1, winding, &dummy))
+			memset(&w->fix, 0, sizeof(w->fix));
+	}
+	return w;
+}
+
+static qboolean VBSP_ScalePieces(struct vbsp_phypieceset_s *out, const struct vbsp_phypieceset_s *in, const vec3_t scale)
+{
+	size_t i, n = 0;
+	memset(out, 0, sizeof(*out));
+	if (!in->numledges)
+		return true;
+	for (i = 0; i < in->ledgestart[in->numledges]; i++)
+		n = max(n, (size_t)in->idx[i] + 1);
+	out->xyz = plugfuncs->Malloc(sizeof(*out->xyz) * n);
+	if (!out->xyz)
+		return false;
+	for (i = 0; i < n; i++)
+	{
+		out->xyz[i][0] = in->xyz[i][0] * scale[0];
+		out->xyz[i][1] = in->xyz[i][1] * scale[1];
+		out->xyz[i][2] = in->xyz[i][2] * scale[2];
+	}
+	out->idx = in->idx;
+	out->ledgestart = in->ledgestart;
+	out->numledges = in->numledges;
+	return true;
+}
+
+//The world's memgroup is lent to the twin for the build, so its tree is freed with the map.  ZG_Malloc takes no lock,
+//and nothing else allocates into the world's group here: VBSP_BuildBIHMain runs on the main thread, and neither this
+//nor BIH_BuildAlias pumps.
+static void VBSP_ScaledTwinTree(model_t *world, model_t *twin, const struct vbsp_phypieceset_s *pc, const vec3_t scale,
+                                vec3_t mins, vec3_t maxs)
+{
+	galiasinfo_t mesh;
+	size_t i, nverts = 0, nidx = pc->ledgestart[pc->numledges];
+	for (i = 0; i < nidx; i++)
+		nverts = max(nverts, (size_t)pc->idx[i] + 1);
+	memset(&mesh, 0, sizeof(mesh));
+	twin->memgroup = world->memgroup;
+	mesh.ofs_skel_xyz = plugfuncs->GMalloc(&twin->memgroup, sizeof(*mesh.ofs_skel_xyz) * nverts);
+	mesh.ofs_indexes = plugfuncs->GMalloc(&twin->memgroup, sizeof(*mesh.ofs_indexes) * nidx);
+	for (i = 0; i < nverts; i++)
+	{
+		mesh.ofs_skel_xyz[i][0] = pc->xyz[i][0] * scale[0];
+		mesh.ofs_skel_xyz[i][1] = pc->xyz[i][1] * scale[1];
+		mesh.ofs_skel_xyz[i][2] = pc->xyz[i][2] * scale[2];
+	}
+	memcpy(mesh.ofs_indexes, pc->idx, sizeof(*mesh.ofs_indexes) * nidx);
+	for (i = 0; i < nidx; i++)
+		AddPointToBounds(mesh.ofs_skel_xyz[mesh.ofs_indexes[i]], mins, maxs);
+	mesh.numverts = nverts;
+	mesh.numindexes = nidx;
+	Q_strlcpy(mesh.surfacename, "phy_hull", sizeof(mesh.surfacename));	//as PHY_MeshOut
+	mesh.contents = FTECONTENTS_BODY;
+	mesh.shares_verts = -1;
+	mesh.shares_bones = -1;
+	modfuncs->BIH_BuildAlias(twin, &mesh);
+	world->memgroup = twin->memgroup;
+	memset(&twin->memgroup, 0, sizeof(twin->memgroup));
+}
+
+static model_t *VBSP_ScaledTwin(model_t *world, model_t *m, const struct vbsp_phypieceset_s *pc, const vec3_t scale,
+                                vec3_t mins, vec3_t maxs)
+{
+	int a;
+	model_t *twin = plugfuncs->GMalloc(&world->memgroup, sizeof(*twin));
+	memset(twin, 0, sizeof(*twin));
+	Q_strlcpy(twin->name, m->name, sizeof(twin->name));
+	twin->type = m->type;
+	twin->loadstate = MLS_LOADED;
+	VBSP_ScaledTwinTree(world, twin, pc, scale, mins, maxs);
+	for (a = 0; a < 3; a++)
+	{	//the MDL's own bounds, scaled, and whatever of the hull reaches past them
+		twin->mins[a] = min(m->mins[a] * scale[a], mins[a]);
+		twin->maxs[a] = max(m->maxs[a] * scale[a], maxs[a]);
+	}
+	twin->radius = RadiusFromBounds(twin->mins, twin->maxs);
+	return twin;
+}
+
+static struct vbsp_scaledhull_s *VBSP_ScaledHull(model_t *world, struct vbsp_scaledhull_s *cache, size_t *count,
+                                                 struct vbsp_woundhull_s *wound, size_t *nwound, int winding,
+                                                 const struct vbsp_phypieces_s *pc, const vec3_t scale)
+{
+	size_t j;
+	struct vbsp_scaledhull_s *h;
+	struct vbsp_woundhull_s *w;
+	for (j = 0; j < *count; j++)
+		if (cache[j].m == pc->m && VectorEquals(cache[j].scale, scale))
+			return &cache[j];
+	h = &cache[(*count)++];
+	memset(h, 0, sizeof(*h));
+	h->m = pc->m;
+	VectorCopy(scale, h->scale);
+	if (!VBSP_ScalePieces(&h->old, &pc->old, scale) || !VBSP_ScalePieces(&h->fix, &pc->fix, scale))
+		return h;	//out of memory: no twin, so the prop keeps scale 1
+	w = VBSP_WoundHull(wound, nwound, pc->m, winding);
+	if (!w->ok || !w->old.numledges)
+		return h;
+	ClearBounds(h->mins, h->maxs);
+	h->twin = VBSP_ScaledTwin(world, pc->m, &w->old, scale, h->mins, h->maxs);
+	if (w->wrapped && w->fix.numledges)
+	{	//mod_hl2.c's phyfixed, scaled (the render mesh it falls back to is not, so a hull with no unwrapped copy has none)
+		vec3_t fmins, fmaxs;
+		ClearBounds(fmins, fmaxs);
+		h->twin->phyfixed = VBSP_ScaledTwin(world, pc->m, &w->fix, scale, fmins, fmaxs);
+		AddPointToBounds(fmins, h->mins, h->maxs);
+		AddPointToBounds(fmaxs, h->mins, h->maxs);
+	}
+	return h;
+}
+
+/*
 ==================
 FTESurf Patch 1713: brush entities Source collides through their vcollide
 
@@ -1167,6 +1334,7 @@ static qboolean vbsp_tail1748;	//FTESurf Patch 1748: ...plugmodeltail1748_name: 
 static qboolean vbsp_tail1713;	//the exe answers plugmodeltail1713_name: its model_t has vphysalt (com_mesh.h)
 static qboolean vbsp_tail1812;	//FTESurf Patch 1812: ...plugmodeltail1812_name: it sweeps a model's vphysalt only from mover 17
 static qboolean vbsp_tail1919;	//FTESurf Patch 1919: ...plugmodeltail1919_name: model_t has LightPointSource, entity_t srclight
+static qboolean vbsp_tail2150;	//FTESurf Patch 2150: ...plugmodeltail2150_name: model_t has scaledprops/scaledknown, BIH_MODELSCALED
 static unsigned int vbsp_stat_vphysmodels, vbsp_stat_vphysrefused, vbsp_stat_vphyspieces;
 
 typedef struct
@@ -6925,6 +7093,8 @@ static qboolean VBSP_LoadStaticProps(model_t *mod, qbyte *offset, size_t size, i
 		VectorCopy(ent->axis[1], prv->staticprops[i].transform.axis[1]);
 		VectorCopy(ent->axis[2], prv->staticprops[i].transform.axis[2]);
 		VectorCopy(ent->origin, prv->staticprops[i].transform.origin);
+		//FTESurf Patch 2150: what it is drawn at, which mover 19 collides it at; the per-axis case below overrides
+		VectorSet(prv->staticprops[i].authscale, ent->scale, ent->scale, ent->scale);
 
 		if (version >= 13)
 		{
@@ -6943,6 +7113,7 @@ static qboolean VBSP_LoadStaticProps(model_t *mod, qbyte *offset, size_t size, i
 				ent->scale = max(scale[0], max(scale[1], scale[2]));
 				for (j = 0; j < 3; j++)
 					VectorScale(ent->axis[j], scale[j] / ent->scale, ent->axis[j]);
+				VectorCopy(scale, prv->staticprops[i].authscale);	//FTESurf Patch 2150
 				vectorprops++;
 			}
 		}
@@ -9468,6 +9639,13 @@ static void VBSP_BuildBIHMain(void *ctx, void *unusedp, size_t unuseda, size_t u
 	size_t phyprobes = 0;
 	struct vbsp_phypieces_s *phypiece = NULL;	//FTESurf Patch 764
 	size_t phypieces = 0;
+	struct vbsp_scaledhull_s *scaledhull = NULL;	//FTESurf Patch 2150, sized as phyprobe is
+	struct vbsp_woundhull_s *woundhull = NULL;
+	size_t scaledhulls = 0, woundhulls = 0;
+	unsigned int scaledprops = 0, scaledkept = 0;
+	int scaledwinding = 1;
+	struct bihleaf_s *sleaf = NULL;	//FTESurf Patch 2150: the second tree's leaves, one per scaled prop at most
+	size_t sleafs = 0;
 	model_t **sprpmiss;	//FTESurf Patch 1604, one slot per prop like phyprobe
 	size_t sprpmisses = 0;
 	qboolean vbsp_dispwindtype = cvarfuncs->GetFloat("pm_sourceversion") >= 13;	//FTESurf Patch 1630: the exe knows BIH_TRIANGLE_REWOUND
@@ -9623,6 +9801,24 @@ static void VBSP_BuildBIHMain(void *ctx, void *unusedp, size_t unuseda, size_t u
 	phyprobe = prv->numstaticprops ? plugfuncs->Malloc(sizeof(*phyprobe)*prv->numstaticprops) : NULL;
 	phypieces = 0;	//FTESurf Patch 764, sized as phyprobe is
 	phypiece = prv->numstaticprops ? plugfuncs->Malloc(sizeof(*phypiece)*prv->numstaticprops) : NULL;
+	//FTESurf Patch 2150: scaled hulls only on an exe that traces BIH_MODELSCALED, and only for .phy hulls (mode 1;
+	//2 and 3 are global overrides that never read the .phy's pieces)
+	if (vbsp_tail2150 && hl2_propcollision->ival == 1 && phypiece)
+	{
+		scaledhull = plugfuncs->Malloc(sizeof(*scaledhull)*prv->numstaticprops);
+		woundhull = plugfuncs->Malloc(sizeof(*woundhull)*prv->numstaticprops);
+		sleaf = plugfuncs->Malloc(sizeof(*sleaf)*prv->numstaticprops);
+		scaledwinding = hl2_phywinding ? hl2_phywinding->ival : 1;	//as mod_hl2.c reads it for the model's own tree
+		if (!scaledhull || !woundhull || !sleaf)
+		{
+			plugfuncs->Free(scaledhull);
+			plugfuncs->Free(woundhull);
+			plugfuncs->Free(sleaf);
+			scaledhull = NULL;
+			woundhull = NULL;
+			sleaf = NULL;
+		}
+	}
 	sprpmiss = prv->numstaticprops ? plugfuncs->Malloc(sizeof(*sprpmiss)*prv->numstaticprops) : NULL;
 	vbsp_stat_phyprops = vbsp_stat_phypieces = vbsp_stat_phyrefused = vbsp_stat_phyplanes = 0;
 	vbsp_stat_phyfixprops = vbsp_stat_phyfixrefused = 0;	//Patch 888
@@ -9798,6 +9994,70 @@ static void VBSP_BuildBIHMain(void *ctx, void *unusedp, size_t unuseda, size_t u
 				else
 					vbsp_stat_phyfixrefused++;
 			}
+			if (scaledhull)
+			{	//FTESurf Patch 2150: a prop placed at a scale also gets that scale's hull (a solid-6 prop asks for its .phy)
+				const float *s = prv->staticprops[i].authscale;
+				int a;
+				qboolean scaled = prv->staticprops[i].solid == 6;
+				for (a = 0; a < 3 && scaled; a++)
+					scaled = s[a] >= 1.0f/1024 && s[a] <= 64;
+				if (scaled && !(s[0] == 1 && s[1] == 1 && s[2] == 1))
+				{
+					struct vbsp_scaledhull_s *h = pc->ok ? VBSP_ScaledHull(mod, scaledhull, &scaledhulls, woundhull, &woundhulls,
+					                                                      scaledwinding, pc, s) : NULL;
+					struct bihtransform_s *st = (h && h->twin) ? plugfuncs->GMalloc(&mod->memgroup, sizeof(*st)) : NULL;
+					if (st)
+					{	//this leaf keeps its scale-1 shape and box, retagged; the scaled one goes in the second tree
+						struct bihleaf_s *sl = &sleaf[sleafs++];
+						const vec3_t slab = {4.125f, 4.125f, 4.125f};	//com_bih.c's 4-unit back slab behind a face, and a little
+						unsigned int j;
+						memset(st, 0, sizeof(*st));
+						memcpy(st->axis, trn->axis, sizeof(st->axis));
+						VectorCopy(trn->origin, st->origin);
+						//the scale-1 pieces' statistics count these too: VBSP_PhyBrushesT adds to vbsp_stat_phypieces either way
+						VBSP_PhyBrushesT(mod, st, &h->old, 0, NULL, &st->phybrushes, &st->numphybrushes);
+						if (pc->wrapped)
+						{
+							st->phyfix = true;
+							if (h->fix.numledges)
+								VBSP_PhyBrushesT(mod, st, &h->fix, 0, NULL, &st->phyfixbrushes, &st->numphyfixbrushes);
+						}
+						l->type = BIH_MODELSCALED;
+						sl->type = BIH_MODEL;
+						sl->data.mesh.model = h->twin;
+						sl->data.mesh.tr = st;
+						sl->data.contents = ~0u;	//as the prop leaves below
+						//its box: the scaled triangles' box turned into place and grown by the slab, and every scaled piece's
+						ClearBounds(sl->mins, sl->maxs);
+						for (j = 0; j < 8; j++)
+						{
+							vec3_t pt, w;
+							VectorSet(pt, (j&1) ? h->twin->maxs[0] : h->twin->mins[0],
+							              (j&2) ? h->twin->maxs[1] : h->twin->mins[1],
+							              (j&4) ? h->twin->maxs[2] : h->twin->mins[2]);
+							VBSP_PhyRotate(st, pt, w);
+							VectorAdd(w, st->origin, w);
+							VectorSubtract(w, slab, pt);
+							AddPointToBounds(pt, sl->mins, sl->maxs);
+							VectorAdd(w, slab, pt);
+							AddPointToBounds(pt, sl->mins, sl->maxs);
+						}
+						for (j = 0; j < st->numphybrushes; j++)
+						{
+							AddPointToBounds(st->phybrushes[j].absmins, sl->mins, sl->maxs);
+							AddPointToBounds(st->phybrushes[j].absmaxs, sl->mins, sl->maxs);
+						}
+						for (j = 0; j < st->numphyfixbrushes; j++)
+						{
+							AddPointToBounds(st->phyfixbrushes[j].absmins, sl->mins, sl->maxs);
+							AddPointToBounds(st->phyfixbrushes[j].absmaxs, sl->mins, sl->maxs);
+						}
+						scaledprops++;
+					}
+					else
+						scaledkept++;	//no readable hull at that scale: it collides at 1, as before
+				}
+			}
 		}
 
 		l->data.contents = ~0u; //yuck!
@@ -9813,6 +10073,37 @@ static void VBSP_BuildBIHMain(void *ctx, void *unusedp, size_t unuseda, size_t u
 	}
 
 	modfuncs->BIH_Build(mod, bihleaf, l-bihleaf);
+	if (vbsp_tail2150)
+	{	//FTESurf Patch 2150: counted here, from this load's own leaves (SV_SourceVersion reads them)
+		mod->scaledprops = scaledprops;
+		mod->scaledknown = true;
+		mod->scaledtree = NULL;
+		if (sleafs)
+		{	//the scaled hulls as a tree of their own, so the world's tree keeps its old shape for older pins; in the
+			//world's memgroup, lent as VBSP_ScaledTwinTree does
+			model_t *tree = plugfuncs->GMalloc(&mod->memgroup, sizeof(*tree));
+			memset(tree, 0, sizeof(*tree));
+			Q_snprintfz(tree->name, sizeof(tree->name), "%s:scaledprops", mod->name);
+			tree->type = mod->type;
+			tree->loadstate = MLS_LOADED;
+			ClearBounds(tree->mins, tree->maxs);
+			for (i = 0; i < sleafs; i++)
+			{
+				AddPointToBounds(sleaf[i].mins, tree->mins, tree->maxs);
+				AddPointToBounds(sleaf[i].maxs, tree->mins, tree->maxs);
+			}
+			tree->memgroup = mod->memgroup;
+			modfuncs->BIH_Build(tree, sleaf, sleafs);
+			mod->memgroup = tree->memgroup;
+			memset(&tree->memgroup, 0, sizeof(tree->memgroup));
+			mod->scaledtree = tree;
+		}
+	}
+	plugfuncs->Free(sleaf);
+	if (scaledprops || scaledkept)
+		Con_Printf("%s: %u static props placed at a scale collide at it from mover 19 (%u model/scale hulls)%s\n",
+			mod->name, scaledprops, (unsigned int)scaledhulls,
+			scaledkept ? va("; %u with no readable hull stay at scale 1", scaledkept) : "");
 	VBSP_PublishStaticMissing(mod, sprpmiss, sprpmisses);	//FTESurf Patch 1604
 	plugfuncs->Free(sprpmiss);
 	VBSP_BuildLightBIH(mod);
@@ -9834,6 +10125,22 @@ static void VBSP_BuildBIHMain(void *ctx, void *unusedp, size_t unuseda, size_t u
 	}
 	plugfuncs->Free(phypiece);
 	phypiece = NULL;
+	for (i = 0; i < scaledhulls; i++)
+	{	//FTESurf Patch 2150: the scaled points (the indices were the scale-1 pieces', freed above); twins stay with the map
+		plugfuncs->Free(scaledhull[i].old.xyz);
+		plugfuncs->Free(scaledhull[i].fix.xyz);
+	}
+	for (i = 0; i < woundhulls; i++)
+	{
+		plugfuncs->Free(woundhull[i].old.xyz);
+		plugfuncs->Free(woundhull[i].old.idx);
+		plugfuncs->Free(woundhull[i].old.ledgestart);
+		plugfuncs->Free(woundhull[i].fix.xyz);
+		plugfuncs->Free(woundhull[i].fix.idx);
+		plugfuncs->Free(woundhull[i].fix.ledgestart);
+	}
+	plugfuncs->Free(scaledhull);
+	plugfuncs->Free(woundhull);
 
 	/*
 	FTESurf Build 8: what the props are actually colliding against.
@@ -15608,7 +15915,8 @@ static qboolean VBSP_LoadMap (model_t *mod, void *filein, size_t filelen)
 		mod = modfuncs->BeginSubmodelLoad(name);
 		//FTESurf Patch 1717: only as much of model_t as the exe has (its tails, com_mesh.h); a whole-struct copy
 		//on an older exe ran past this slot into the next model's name
-		memcpy(mod, wmod, vbsp_tail1919 ? sizeof(*mod) : vbsp_tail1748 ? offsetof(model_t, LightPointSource) :
+		memcpy(mod, wmod, vbsp_tail2150 ? sizeof(*mod) : vbsp_tail1919 ? offsetof(model_t, scaledprops) :
+			vbsp_tail1748 ? offsetof(model_t, LightPointSource) :
 			vbsp_tail1717 ? offsetof(model_t, farfixbrushes) :
 			vbsp_tail1713 ? offsetof(model_t, LightPointFold) :
 			hl2_bodyparts ? offsetof(model_t, vphysalt) : offsetof(model_t, geombase));
@@ -16007,6 +16315,7 @@ qboolean VBSP_Init(void)
 	vbsp_tail1748 = plugfuncs->GetEngineInterface(plugmodeltail1748_name, sizeof(int)) != NULL;	//FTESurf Patch 1748
 	vbsp_tail1812 = plugfuncs->GetEngineInterface(plugmodeltail1812_name, sizeof(int)) != NULL;	//FTESurf Patch 1812
 	vbsp_tail1919 = plugfuncs->GetEngineInterface(plugmodeltail1919_name, sizeof(int)) != NULL;	//FTESurf Patch 1919
+	vbsp_tail2150 = plugfuncs->GetEngineInterface(plugmodeltail2150_name, sizeof(int)) != NULL;	//FTESurf Patch 2150
 
 	//nettest: a dedicated/headless server has no client Image/renderer interface (the same condition the
 	//"hl2: VTF/VMT/TTH support unavailable" banners report).  Mark qrenderer QR_NONE so the renderer-only

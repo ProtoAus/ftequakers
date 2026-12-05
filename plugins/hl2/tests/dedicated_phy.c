@@ -64,6 +64,17 @@ int main(void) {
     assert(!memcmp(control->ofs_skel_xyz,traced->ofs_skel_xyz,3*sizeof(vecV_t)));
     assert(!memcmp(control->ofs_indexes,traced->ofs_indexes,3*sizeof(index_t)));
     assert(traced->ofs_indexes[0]==0 && traced->ofs_indexes[1]==2 && traced->ofs_indexes[2]==1);
+    for(int fixed=0;fixed<=1;fixed++) {
+        vecV_t *v; index_t *idx; size_t *ledges,n; qboolean wrapped;
+        assert(Mod_PHY_ConvexPieces(&b,&fs,&mf,&v,&idx,&ledges,&n,fixed,&wrapped));
+        assert(n==1 && idx[0]==0 && idx[1]==1 && idx[2]==2);
+        free(v); free(idx); free(ledges);
+        assert(Mod_PHY_ConvexPiecesWound(&b,&fs,&mf,&v,&idx,&ledges,&n,fixed,1,&wrapped));
+        assert(n==1 && !wrapped && ledges[0]==0 && ledges[1]==3);
+        assert(!memcmp(idx,traced->ofs_indexes,3*sizeof(index_t)));
+        free(v); free(idx); free(ledges);
+    }
+    puts("PASS scaled fallback inputs: raw convex-piece order preserved; wound pieces match production BIH order");
     assert(fabs(traced->ofs_skel_xyz[1][0]-1)<1e-6 && fabs(traced->ofs_skel_xyz[2][1]-1)<1e-6);
     assert(!memcmp(a.mins,b.mins,sizeof(a.mins)) && !memcmp(a.maxs,b.maxs,sizeof(a.maxs)) && a.radius==b.radius);
     assert(!memcmp(((galiasinfo_t*)a.meshinfo)->baseframeofs,((galiasinfo_t*)b.meshinfo)->baseframeofs,12*sizeof(float)));

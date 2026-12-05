@@ -796,6 +796,9 @@ qboolean Mod_PurgeModel(model_t	*mod, enum mod_purge_e ptype)
 	}
 	mod->farfixbrushes = 0;		//FTESurf Patch 1748: a reload by another loader must not inherit them
 	mod->farfixknown = false;
+	mod->scaledprops = 0;		//FTESurf Patch 2150: likewise (the tree went with memgroup)
+	mod->scaledknown = false;
+	mod->scaledtree = NULL;
 	mod->LightPointFold = NULL;	//FTESurf Patch 1717: the plugin's
 	if (mod->archive)
 	{

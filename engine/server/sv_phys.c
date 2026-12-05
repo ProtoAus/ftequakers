@@ -64,7 +64,7 @@ static cvar_t sv_movementprofile = CVARFD("sv_movementprofile", "", CVAR_NOTFROM
 static cvar_t sv_goldsrcprofile = CVARFD("sv_goldsrcprofile", "ag-250", CVAR_NOTFROMSERVER|CVAR_MAPLATCH, "Patch 1659: the movement a GoldSrc (BSP 30) map runs while sv_movementprofile is default: ag-100, ag-250, ag-1000 or cs16 (anything else: ag-250). Never applied on a tournament server.");
 static cvar_t sv_goldsrcview = CVARFD("sv_goldsrcview", "auto", CVAR_NOTFROMSERVER|CVAR_MAPLATCH, "Patch 1665/1687: the eye height on a GoldSrc (BSP 30) map. auto: the mode's own, Counter-Strike's (17 above the body's centre) under cs16 and Half-Life's (28) under ag-*; hl: always 28; cs: always 17. The camera and what aims from the eye (+use) move; movement and the water test keep the profile's eye.");
 
-static cvar_t pm_sourceversion = CVARFD("pm_sourceversion", STRINGIFY(PMSRC_VERSION), CVAR_SERVERINFO|CVAR_NOSET, "Source mover version used by this server (read-only). 3 adds swimming; 4 linked portals; 5 keeps a linked portal landing exact; 6 keeps moving as the hull clears a linked door; 7 traces a static prop's collision hull as its convex pieces; 8 recovers a surfer pinned to the face it is sliding along; 9 traces a prop hull whose indices overflowed as it really is; 10 honours Momentum's limitmovement and slide triggers; 11 adds Source's ceiling eye clearance and water-lip assist; 12 meets a prop hull's pieces where they really are, so a crease between two pieces no longer snags a surfer; 13 collides the displacements Patch 256 re-wound on their visible side, not four units in front of it; 14 reads pm_fixslopes 2 and 3 (Momentum 0.10's RNGFix and ahop); 15 zeroes vertical speed on landing as Source does, so a jump on the tick a teleport sets you down goes at full height; 16 collides brushes more than 32000 units from the origin as they are (Strata maps; a map without any records 15); 17 collides solid Source props (prop_dynamic) through their .phy pieces as brushes, as static props; 18 picks the VBSP box-sweep contact plane before backing off by the collision epsilon. Old clients need updating to predict these collisions correctly.");
+static cvar_t pm_sourceversion = CVARFD("pm_sourceversion", STRINGIFY(PMSRC_VERSION), CVAR_SERVERINFO|CVAR_NOSET, "Source mover version used by this server (read-only). 3 adds swimming; 4 linked portals; 5 keeps a linked portal landing exact; 6 keeps moving as the hull clears a linked door; 7 traces a static prop's collision hull as its convex pieces; 8 recovers a surfer pinned to the face it is sliding along; 9 traces a prop hull whose indices overflowed as it really is; 10 honours Momentum's limitmovement and slide triggers; 11 adds Source's ceiling eye clearance and water-lip assist; 12 meets a prop hull's pieces where they really are, so a crease between two pieces no longer snags a surfer; 13 collides the displacements Patch 256 re-wound on their visible side, not four units in front of it; 14 reads pm_fixslopes 2 and 3 (Momentum 0.10's RNGFix and ahop); 15 zeroes vertical speed on landing as Source does, so a jump on the tick a teleport sets you down goes at full height; 16 collides brushes more than 32000 units from the origin as they are (Strata maps; a map without any records 15); 17 collides solid Source props (prop_dynamic) through their .phy pieces as brushes, as static props; 18 picks the VBSP box-sweep contact plane before backing off by the collision epsilon; 19 collides static props the map places at a scale at that scale (a map without any records 18). Old clients need updating to predict these collisions correctly.");
 cvar_t	sv_friction			 = CVAR( "sv_friction", "4");
 cvar_t	sv_waterfriction	 = CVAR( "sv_waterfriction", "4");
 cvar_t	sv_wallfriction		 = CVARD( "sv_wallfriction", "1", "Additional friction when running into walls");
@@ -2977,6 +2977,16 @@ void SV_ReportMoveVars(void)
 //refresh movevars per-command (sv_user.c) can share one definition of what
 //"the Source parameters" are.  Every value here is CVAR_SERVERINFO, so the
 //client parses the same numbers in CL_ParseServerinfo and predicts with them.
+/*FTESurf Patch 2150: the Source mover this map runs.  Mover 19 changes only static props placed at a scale, so on a map
+  the plugin found none in (or an older plugin that did not count) it is mover 18 exactly, and the pins say 18: runs there
+  stay on one board with older 18 runs, and readers that know 18 keep vouching for them.  The world's static props are
+  fixed by the BSP, unlike entity props (mover 17's review 1), so the run and its replay agree on which.*/
+int SV_SourceVersion(void)
+{
+	if (PMSRC_VERSION == 19 && !(sv.world.worldmodel && sv.world.worldmodel->scaledprops))
+		return 18;
+	return PMSRC_VERSION;
+}
 void SV_SetSourceMoveVars(void)
 {
 	movevars.physicsmode		= pm_physicsmode.ival;
@@ -3012,7 +3022,7 @@ void SV_SetSourceMoveVars(void)
 	movevars.fixslopes			= pm_fixslopes.value;
 	movevars.fixedges			= pm_fixedges.value;
 	movevars.fixrampbugs		= pm_fixrampbugs.value;
-	movevars.sourceversion	= movevars.physicsmode == PHYSMODE_AG ? atoi(InfoBuf_ValueForKey(&svs.info, "pm_agversion")) : PMSRC_VERSION;
+	movevars.sourceversion	= movevars.physicsmode == PHYSMODE_AG ? atoi(InfoBuf_ValueForKey(&svs.info, "pm_agversion")) : SV_SourceVersion();
 	movevars.rampretrace		= pm_rampretrace.value;
 	movevars.ladders			= pm_ladders.value;					//Patch 260
 	movevars.ladderdampen		= pm_ladderdampen.value > 0 ? pm_ladderdampen.value : 0.2;

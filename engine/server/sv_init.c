@@ -1201,6 +1201,9 @@ void SV_SpawnServer (const char *server, const char *startspot, qboolean noents,
 		//FTESurf Patch 1748: a mismatched plugin would silently record 15 on far brushes (review)
 		if ((sv.world.worldmodel->engineflags & MDLF_SOURCEBSP) && !sv.world.worldmodel->farfixknown)
 			Con_Printf(CON_WARNING "%s: the hl2 plugin predates mover 16 -- brushes far from the origin collide and record as mover 15; ship the plugin with this engine\n", sv.modelname);
+		//FTESurf Patch 2150: likewise, scaled static props would collide at scale 1 and the map record mover 18
+		else if ((sv.world.worldmodel->engineflags & MDLF_SOURCEBSP) && !sv.world.worldmodel->scaledknown)
+			Con_Printf(CON_WARNING "%s: the hl2 plugin predates mover 19 -- static props placed at a scale collide at scale 1 and record as mover 18; ship the plugin with this engine\n", sv.modelname);
 	}
 
 	FS_LoadStats_Phase("world model");

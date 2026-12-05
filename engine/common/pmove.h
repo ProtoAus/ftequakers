@@ -275,8 +275,11 @@ typedef struct
    Patch 1748: version 16 traces a far brush's bevels rebuilt about itself (BIH_BRUSHPAIR); a map with none pins 15.
    Patch 1812: version 17 sweeps a box against a Source prop model's .phy convex pieces as brushes (its vphysalt, as
    static props since 7), not the hull's triangle prisms (before Patch 888's twin); it pins 17 on every map.
-   Version 18 picks the normal of a Source BSP brush box sweep before applying the collision epsilon. */
-#define PMSRC_VERSION 18
+   Version 18 picks the normal of a Source BSP brush box sweep before applying the collision epsilon.
+   Patch 2150: version 19 collides a static prop the map places at a scale (sprp v11+) at that scale, as Source and
+   Strata do (BIH_MODELSCALED); before it such a prop was drawn scaled and collided at 1.  A map with none moves as 18
+   and the server records 18 there (SV_SourceVersion), so its runs stay comparable and older readers keep reading them. */
+#define PMSRC_VERSION 19
 
 typedef struct {
 	//standard quakeworld
