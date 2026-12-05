@@ -922,17 +922,21 @@ static dlight_t r_editlights_copybuffer;			//written by r_editlights_copyinfo, r
 cvar_t r_source_rtlights = CVARFD("r_source_rtlights", "0", CVAR_NOTFROMSERVER,
 	"Import Strata light_rt and light_rt_spot on Source maps without an .rtlights override. "
 	"0: off. 1: omit specular-only lights (faster). 2: include all lights with dynamic diffuse or specular. "
-	"Requires realtime dynamic or world lighting. This does not replace baked lightmaps.");
+	"Requires realtime dynamic or world lighting. This does not replace baked lightmaps. "
+	"FTESurf Patch 2171: specular-only lights are imported at any value where the renderer sums them per pixel (r_strata_inpass).");
 
 // The FTE light pass approximates Strata's falloff with a bounded sphere and
 // a single spot cone. These are BSP-authored positions, not Source networked
 // entities: this importer does not execute I/O or follow a parent entity.
+static qboolean r_source_import_fillonly;	//FTESurf Patch 2171: R_ImportSourceFillLights
+static int r_source_import_filelights;	//its end of the lights the .rtlights file loaded
 static qboolean R_ImportSourceRTLights(const char *ents, infobuf_t *targets)
 {
 	char key[128], val[1024], target[256];
 	int seen = 0, points = 0, spots = 0, skipped = 0, bakedskip = 0;
 	qboolean usehdr = !Cvar_VariableValue("hl2_favour_ldr");
 	qboolean baked = Cvar_VariableValue("hl2_lt_strata_baked") > 0;	//FTESurf Patch 2162
+	qboolean inpass = Cvar_VariableValue("r_strata_inpass") > 0;	//FTESurf Patch 2171: the plugin did not bake them; they are cheap
 	const char *p = ents;
 	while ((p = COM_ParseOut(p, key, sizeof(key))) && !strcmp(key, "{"))
 	{
@@ -941,7 +945,7 @@ static qboolean R_ImportSourceRTLights(const char *ents, infobuf_t *targets)
 		float cone = 45, pitch = 0, radius, brightness, hdrscale = 1;
 		vec3_t org = {0}, angles = {0};
 		vec4_t light = {255, 255, 255, 200}, hdr = {-1, -1, -1, 1};
-		qboolean origin = false, havepitch = false;
+		qboolean origin = false, havepitch = false, perpixel, unshadow;
 		dlight_t *dl;
 		*target = 0;
 		while ((p = COM_ParseOut(p, key, sizeof(key))) && strcmp(key, "}"))
@@ -976,7 +980,12 @@ static qboolean R_ImportSourceRTLights(const char *ents, infobuf_t *targets)
 		}
 		if (!p || !kind) continue;
 		seen++;
-		if ((spawnflags & 1) || (direct != 2 && (specular != 2 || r_source_rtlights.ival < 2)))
+		//FTESurf Patch 2171: where the renderer sums specular-only lights per pixel the plugin did not bake them, so they are
+		//imported at any r_source_rtlights; below 2 a shadowed one comes without its shadows (summed per pixel, no shadow maps)
+		perpixel = inpass && direct != 2 && specular == 2;
+		unshadow = perpixel && (spawnflags & 2) && r_source_rtlights.ival < 2;
+		if ((spawnflags & 1) || (r_source_import_fillonly && !perpixel) || (direct == 2 && !r_source_rtlights.ival) ||
+			(direct != 2 && (specular != 2 || (r_source_rtlights.ival < 2 && !perpixel))))
 		{
 			skipped++;
 			continue;
@@ -1009,6 +1018,27 @@ static qboolean R_ImportSourceRTLights(const char *ents, infobuf_t *targets)
 		}
 		radius = min(radius, 131072);
 		brightness = min(16, light[3] / 255);
+		if (r_source_import_fillonly)
+		{	//an .rtlights file saved after an import holds it already, without the Source flag (r_editlights_save): that copy is
+			//this light, so it gets the flag back rather than a twin.  The same spot, radius, cone and specular-only scales,
+			//and not claimed yet.  (A file cannot move or delete one: the map's copy comes back.)
+			int k;
+			float wantfov = kind == 2 ? (isfinite(cone) ? bound(1, 2 * cone, 178) : 90) : 0;
+			for (k = rtlights_first; k < r_source_import_filelights; k++)
+			{
+				dlight_t *f = &cl_dlights[k];
+				if (f->radius && !(f->flags & LFLAG_SOURCE_RT) && !f->lightcolourscales[0] && !f->lightcolourscales[1] &&
+					f->lightcolourscales[2] && fabs(f->radius - radius) < 1 && fabs(f->fov - wantfov) < 0.5f &&
+					fabs(f->origin[0] - org[0]) < 1 && fabs(f->origin[1] - org[1]) < 1 && fabs(f->origin[2] - org[2]) < 1)
+					break;
+			}
+			if (k < r_source_import_filelights)
+			{
+				cl_dlights[k].flags |= LFLAG_SOURCE_RT;
+				skipped++;
+				continue;
+			}
+		}
 		dl = CL_AllocSlight();
 		VectorCopy(org, dl->origin);
 		dl->radius = radius;
@@ -1018,7 +1048,7 @@ static qboolean R_ImportSourceRTLights(const char *ents, infobuf_t *targets)
 		VectorSet(dl->lightcolourscales, 0, direct == 2, specular == 2);
 		// Spawnflag 2 is the Source shadow toggle, separate from flag 4 (Always Update).
 		dl->flags = LFLAG_NORMALMODE | LFLAG_REALTIMEMODE | LFLAG_SOURCE_RT |
-			((spawnflags & 2)?LFLAG_SHADOWMAP:LFLAG_NOSHADOWS);
+			(((spawnflags & 2) && !unshadow)?LFLAG_SHADOWMAP:LFLAG_NOSHADOWS);
 		// Unknown server lightstyles are not guaranteed to have initialized RGB.
 		// Nonzero Source styles are assigned to named lights for entity I/O.
 		dl->style = style > 0 && style < cl_max_lightstyles && cl_lightstyle[style].length?style:-1;
@@ -1046,7 +1076,43 @@ static qboolean R_ImportSourceRTLights(const char *ents, infobuf_t *targets)
 	if (seen)
 		Con_Printf("Source realtime lights: %d point, %d spot (%d in BSP, %d skipped, %d baked as fill; r_source_rtlights %d)\n",
 			points, spots, seen, skipped, bakedskip, r_source_rtlights.ival);
-	return seen != 0;
+	return r_source_rtlights.ival ? seen != 0 : points + spots != 0;	//off: only Patch 2171's, and nothing else changes
+}
+
+//FTESurf Patch 2171: an .rtlights file stands in for a Source map's light_rt, but the hl2 plugin left the specular-only
+//ones to the per-pixel path (r_strata_inpass): import just those, and change nothing else
+void R_ImportSourceFillLights(const char *entlump)
+{
+	infobuf_t targets;
+	char key[256], value[1024], targetname[256];
+	vec3_t origin;
+	const char *p;
+	if (!cl.worldmodel || !(cl.worldmodel->engineflags & MDLF_SOURCEBSP) || Cvar_VariableValue("r_strata_inpass") <= 0 || !entlump)
+		return;
+	memset(&targets, 0, sizeof(targets));
+	for (p = entlump; (p = COM_ParseOut(p, key, sizeof(key))) && !strcmp(key, "{"); )
+	{	//spotlights' targets, as R_ImportRTLights collects them
+		*targetname = 0;
+		VectorClear(origin);
+		while ((p = COM_ParseOut(p, key, sizeof(key))) && strcmp(key, "}"))
+		{
+			if (!(p = COM_ParseOut(p, value, sizeof(value))))
+				break;
+			if (!strcmp(key, "targetname"))
+				Q_strncpyz(targetname, value, sizeof(targetname));
+			else if (!strcmp(key, "origin"))
+				sscanf(value, "%f %f %f", &origin[0], &origin[1], &origin[2]);
+		}
+		if (*targetname && (origin[0] || origin[1] || origin[2]))
+			InfoBuf_SetStarKey(&targets, targetname, va("%f %f %f", origin[0], origin[1], origin[2]));
+		if (!p)
+			break;
+	}
+	r_source_import_fillonly = true;
+	r_source_import_filelights = rtlights_max;
+	R_ImportSourceRTLights(entlump, &targets);
+	r_source_import_fillonly = false;
+	InfoBuf_Clear(&targets, true);
 }
 
 qboolean R_ImportRTLights(const char *entlump, int importmode)
@@ -1135,7 +1201,7 @@ qboolean R_ImportRTLights(const char *entlump, int importmode)
 			InfoBuf_SetStarKey(&targets, targetname, va("%f %f %f", origin[0], origin[1], origin[2]));
 	}
 
-	if (r_source_rtlights.ival && (cl.worldmodel->engineflags & MDLF_SOURCEBSP) &&
+	if ((r_source_rtlights.ival || Cvar_VariableValue("r_strata_inpass") > 0) && (cl.worldmodel->engineflags & MDLF_SOURCEBSP) &&
 		R_ImportSourceRTLights(entlump, &targets))
 	{
 		InfoBuf_Clear(&targets, true);
@@ -1871,7 +1937,10 @@ static void R_ReloadRTLights_f(void)
 	if (!strcmp(Cmd_Argv(1), "bsp"))
 		R_ImportRTLights(Mod_GetEntitiesString(cl.worldmodel), 1);
 	else if (!strcmp(Cmd_Argv(1), "rtlights"))
+	{
 		R_LoadRTLights();
+		R_ImportSourceFillLights(Mod_GetEntitiesString(cl.worldmodel));	//FTESurf Patch 2171
+	}
 	else if (!strcmp(Cmd_Argv(1), "statics"))
 	{
 		for (i = 0; i < cl.num_statics; i++)
@@ -1882,8 +1951,8 @@ static void R_ReloadRTLights_f(void)
 	else
 	{
 		//try to load .rtlights file
-		if (rtlights_first == rtlights_max)
-			R_LoadRTLights();
+		if (rtlights_first == rtlights_max && R_LoadRTLights())
+			R_ImportSourceFillLights(Mod_GetEntitiesString(cl.worldmodel));	//FTESurf Patch 2171
 		//if there's a static entity with rtlights set, then assume the mod is taking care of it for us.
 		if (rtlights_first == rtlights_max)
 			for (i = 0; i < cl.num_statics; i++)

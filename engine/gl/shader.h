@@ -568,7 +568,7 @@ struct programpermu_s
 #ifdef GLQUAKE
 	int factorsuniform;
 	int instuniform[3];	//FTESurf Patch 831: s_instdata, s_instvc, e_instbase
-	int lampuniform[4];	//FTESurf Patch 2166: s_lamptable, e_lampcount, e_lampidx, e_instlampbase (gl_backend.c GLBE_BindLamps)
+	int lampuniform[5];	//FTESurf Patch 2166: s_lamptable, e_lampcount, e_lampidx, e_instlampbase; 2171: e_lampfill (gl_backend.c GLBE_BindLamps)
 	int a2cuniform;		//FTESurf Patch 1262: e_alphacoverage, for an alpha-testing program (GLSlang_ProgAutoFields)
 	int a2cval;			//the value last written to it, -1 none
 	int lmsizeuniform;	//FTESurf Patch 1275: e_lmsize, the batch's lightmap page (w, h, 1/w, 1/h)
@@ -760,6 +760,7 @@ struct shader_s
 	float decalsize[2];		//FTESurf Patch 1721: `decalsize W H` -- a Source decal material's world size (texture x $decalscale). Appended.
 	float waterlodend;		//FTESurf Patch 1729: `fte_waterlod <start> <end>` (stored max(start,end)) or `fte_waterlod map` (-1: r_cheapwaterstart/end); 0 none. GLBE_WaterLodCheap. Appended.
 	qboolean nonameguess;	//FTESurf Patch 1779: `fte_nonameguess` -- the material names every texture it uses: R_BuildDefaultTexnums does not look for <name>_luma/_glow. Appended.
+	unsigned int fillgood, fillbad;	//FTESurf Patch 2171: the main view whose world draws of it summed Strata's specular-only lights / did not (GLBE_FillWorldSkip). Appended.
 
 	//arranged as a series of vec4s
 /*	struct

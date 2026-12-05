@@ -246,6 +246,10 @@ static cvar_t r_shadows_propshadows_suntrace	= CVARD("r_shadows_propshadows_sunt
 //---------------------------------------------------------------------------------------------------
 
 static void Sh_DrawEntLighting(dlight_t *light, vec3_t colour, qbyte *pvs, qboolean shadowless);
+#ifdef GLQUAKE
+qboolean GLBE_FillWorldSkip(const shader_t *shader, const dlight_t *dl);	//FTESurf Patch 2171 (gl_backend.c)
+qboolean GLBE_FillLightSkip(const dlight_t *dl);
+#endif
 
 static pvsbuffer_t	lvisb, lvisb2;
 
@@ -6228,6 +6232,10 @@ static void Sh_DrawEntLighting(dlight_t *light, vec3_t colour, qbyte *pvs, qbool
 				shader = R_TextureAnimation(false, tex)->shader;
 			if (shader->flags & (SHADER_NODLIGHT|SHADER_NODRAW|SHADER_SKY))
 				continue;
+#ifdef GLQUAKE
+			if (qrenderer == QR_OPENGL && GLBE_FillWorldSkip(shader, light))
+				continue;	//FTESurf Patch 2171: this material's world draws summed the light (vmt/lightmapped)
+#endif
 			//FIXME: it should be worth building a dedicated ebo, for static ones
 #ifdef GLQUAKE
 			if (qrenderer == QR_OPENGL && sm->batches[tno].faceidxcount && !(shader->flags & SHADER_NEEDSARRAYS) && sm->havefaceebo)
@@ -6818,6 +6826,10 @@ static void Sh_DrawShadowlessLight(dlight_t *dl, vec3_t colour, vec3_t axis[3], 
 		RQuantAdd(RQUANT_RTLIGHT_CULL_FRUSTUM, 1);
 		return;	//this should be the more common case
 	}
+#ifdef GLQUAKE
+	if (qrenderer == QR_OPENGL && GLBE_FillLightSkip(dl))
+		return;	//FTESurf Patch 2171: every lit draw of this view summed it
+#endif
 
 	if (!dl->rebuildcache)
 	{
@@ -7056,7 +7068,11 @@ void Sh_PreGenerateLights(void)
 		qboolean okay = false;
 		r_shadow_realtime_world_lightmaps_force = -1;
 		if (!okay && r_shadow_realtime_world_importlightentitiesfrommap.ival <= 1)
+		{
 			okay |= R_LoadRTLights();
+			if (okay)
+				R_ImportSourceFillLights(Mod_GetEntitiesString(cl.worldmodel));	//FTESurf Patch 2171: file or no file
+		}
 		if (!okay)
 		{
 			for (i = 0; i < cl.num_statics; i++)

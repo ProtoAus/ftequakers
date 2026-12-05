@@ -213,6 +213,7 @@ uniform float cvar_r_autoexposure_sky;	//FTESurf Patch 1811: Source exposes the 
 		#define LAMP_ORIGIN (m_model[3].xyz)
 	#endif
 	varying vec3 lamp_w, lamp_n;
+	uniform vec2 e_lampfill;	//FTESurf Patch 2171: Strata's specular-only lights, from texel x, y of them (GLBE_PrepareLamps)
 #endif
 #ifdef REFLECTCUBEMASK
 	varying vec3 eyevector;
@@ -859,7 +860,7 @@ uniform float cvar_r_autoexposure_sky;	//FTESurf Patch 1811: Source exposes the 
 #endif
 #ifdef LAMPS
 	float lcount = LAMP_COUNT;
-	if (lcount > 0.5)
+	if (lcount > 0.5 || e_lampfill.y > 0.5)
 	{	//added after the fog, as the additive light pass is (fog3additive)
 		vec3 lbase = texture2D(s_diffuse, tex_c).rgb;	//rtlight's bases: no $color2, no colour mod
 		float ln2 = dot(lamp_n, lamp_n);
@@ -884,14 +885,61 @@ uniform float cvar_r_autoexposure_sky;	//FTESurf Patch 1811: Source exposes the 
 				vec3 lit = vec3(0.0);
 				if (lc.w >= 1.0)
 					lit = lbase * max(dot(ln, nl), 0.0);
+				if (lc.w < 1.0)
+				{	//FTESurf Patch 2171: a specular-only light (w = -strength, -0 at 0), as rtlight.glsl draws it
+					float lnl = dot(ln, nl);
+					if (lnl > 0.0)
+					{
+						vec3 lh = leye + nl;
+						float lh2 = dot(lh, lh);
+						float lq = 1.0 - (lh2 > 0.0 ? max(dot(leye, lh), 0.0) * inversesqrt(lh2) : 0.0);
+						float lnv = max(dot(ln, leye), 1e-4);
+						lit = vec3(max(-lc.w, 0.0) * (0.04 + 0.96 * lq * lq * lq * lq * lq) * lnl * 0.5 / (lnl + lnv));
+					}
+				}
 			#ifdef SPECULAR
-				float scale = lc.w >= 1.0 ? lc.w - 1.0 : -lc.w;
-				vec3 lh = leye + nl;
-				float lhd = dot(lh, ln);
-				float spec = (lhd > 0.0 && lspecs.a > 0.0) ? pow(lhd * inversesqrt(dot(lh, lh)), FTE_SPECULAR_EXPONENT * lspecs.a) * float(SPECMUL) : 0.0;
-				lit += scale * spec * lspecs.rgb;
+				else
+				{
+					float scale = lc.w - 1.0;
+					vec3 lh = leye + nl;
+					float lhd = dot(lh, ln);
+					float spec = (lhd > 0.0 && lspecs.a > 0.0) ? pow(lhd * inversesqrt(dot(lh, lh)), FTE_SPECULAR_EXPONENT * lspecs.a) * float(SPECMUL) : 0.0;
+					lit += scale * spec * lspecs.rgb;
+				}
 			#endif
 				lsum += amt * lc.rgb * lit;
+			}
+		}
+		//FTESurf Patch 2171: Strata's specular-only lights, every one (gl_backend.c GLBE_PrepareLamps): three texels each,
+		//origin and r^2, colour and the spot's 1/tan^2(half cone) (0 a point light), the spot's axis.  Strata gives a material
+		//with no specular map a rough dielectric response: GGX at roughness 1 (pi*D = 1, V = 0.5/(N.L+N.V)) with F0 0.04.
+		float lnv = max(dot(ln, leye), 1e-4);
+		for (int i = 0; i < 256; ++i)
+		{
+			if (float(i) >= e_lampfill.y)
+				break;
+			int fi = int(e_lampfill.x) + i * 3;
+			vec4 fp = texelFetch(s_lamptable, fi);
+			vec3 fd = fp.xyz - lamp_w;
+			float fd2 = dot(fd, fd);
+			float famt = max(1.0 - fd2 / fp.w, 0.0);
+			if (famt > 0.0 && fd2 > 0.0)
+			{
+				vec4 fc = texelFetch(s_lamptable, fi + 1);
+				vec3 fl = fd * inversesqrt(fd2);
+				float fnl = dot(ln, fl);
+				if (fc.w > 0.0)
+				{	//rtlight's #SPOT: 1 - tan^2 of the angle off the axis, over tan^2 of the half cone
+					float c = -dot(fl, texelFetch(s_lamptable, fi + 2).xyz);
+					famt = c > 0.0 ? famt * max(1.0 - (1.0 - c * c) / (c * c) * fc.w, 0.0) : 0.0;
+				}
+				if (fnl > 0.0 && famt > 0.0)
+				{
+					vec3 fh = fl + leye;
+					float fh2 = dot(fh, fh);
+					float fq = 1.0 - (fh2 > 0.0 ? max(dot(leye, fh), 0.0) * inversesqrt(fh2) : 0.0);
+					lsum += fc.rgb * (famt * (0.04 + 0.96 * fq * fq * fq * fq * fq) * fnl * 0.5 / (fnl + lnv));
+				}
 			}
 		}
 		outcol.rgb += fog3additive(lsum);

@@ -1,4 +1,4 @@
-!!ver 110
+!!ver 110 150
 !!permu FOG
 !!permu BUMP
 !!permu LIGHTSTYLED
@@ -130,6 +130,17 @@ varying vec4 vex_color;
 
 varying vec2 lm0;
 
+//FTESurf Patch 2171: Strata's specular-only lights summed here, as vertexlit.glsl sums them (the same terms), instead of in
+//light passes.  gl_backend.c GLBE_BindLamps sets e_lampfill only for an opaque main-view draw of the world.
+#if __VERSION__ >= 140 && !defined(GL_ES) && !defined(BUMP)	//GLSL ES 3.00 has no samplerBuffer
+	#define FILLW
+	varying vec3 fillw_w, fillw_n;
+	#ifdef FRAGMENT_SHADER
+		uniform samplerBuffer s_lamptable;	//three texels a light from e_lampfill.x (GLBE_PrepareLamps)
+		uniform vec2 e_lampfill;
+	#endif
+#endif
+
 #ifdef LIGHTSTYLED
 varying vec2 lm1, lm2, lm3;
 #endif
@@ -165,6 +176,10 @@ varying vec2 lm1, lm2, lm3;
 		lightmapped_init();
 		tex_c = v_texcoord + e_time * vec2(SCROLL);
 		gl_Position = ftetransform();
+	#ifdef FILLW
+		fillw_w = (m_model * vec4(v_position.xyz, 1.0)).xyz;
+		fillw_n = (m_model * vec4(v_normal, 0.0)).xyz;
+	#endif
 	#if defined(VERTEXCOL) || defined(VERTEXALPHA)
 		vex_color = v_colour;
 	#endif
@@ -640,6 +655,47 @@ uniform float cvar_r_renderscale;
 	// Fog the blend result, not its inputs: at full fog the pass must blend
 	// the fog colour over itself, never brighten the receiving surface.
 	outcol.rgb = fog3(outcol.rgb);
+#endif
+#ifdef FILLW
+	if (e_lampfill.y > 0.5)
+	{	//added after the fog, as the additive light pass is (fog3additive)
+		float fn2 = dot(fillw_n, fillw_n);
+		vec3 fn = fn2 > 0.0 ? fillw_n * inversesqrt(fn2) : vec3(0.0);	//never a NaN: it would turn the whole pixel black
+		vec3 fe = (m_model * vec4(e_eyepos, 1.0)).xyz - fillw_w;
+		float fe2 = dot(fe, fe);
+		fe = fe2 > 0.0 ? fe * inversesqrt(fe2) : fn;
+		float fnv = max(dot(fn, fe), 1e-4);
+		vec3 fsum = vec3(0.0);
+		for (int i = 0; i < 256; ++i)
+		{
+			if (float(i) >= e_lampfill.y)
+				break;
+			int fi = int(e_lampfill.x) + i * 3;
+			vec4 fp = texelFetch(s_lamptable, fi);
+			vec3 fd = fp.xyz - fillw_w;
+			float fd2 = dot(fd, fd);
+			float famt = max(1.0 - fd2 / fp.w, 0.0);
+			if (famt > 0.0 && fd2 > 0.0)
+			{
+				vec4 fc = texelFetch(s_lamptable, fi + 1);
+				vec3 fl = fd * inversesqrt(fd2);
+				float fnl = dot(fn, fl);
+				if (fc.w > 0.0)
+				{
+					float c = -dot(fl, texelFetch(s_lamptable, fi + 2).xyz);
+					famt = c > 0.0 ? famt * max(1.0 - (1.0 - c * c) / (c * c) * fc.w, 0.0) : 0.0;
+				}
+				if (fnl > 0.0 && famt > 0.0)
+				{
+					vec3 fh = fl + fe;
+					float fh2 = dot(fh, fh);
+					float fq = 1.0 - (fh2 > 0.0 ? max(dot(fe, fh), 0.0) * inversesqrt(fh2) : 0.0);
+					fsum += fc.rgb * (famt * (0.04 + 0.96 * fq * fq * fq * fq * fq) * fnl * 0.5 / (fnl + fnv));
+				}
+			}
+		}
+		outcol.rgb += fog3additive(fsum);
+	}
 #endif
 	gl_FragColor = outcol;
 	}

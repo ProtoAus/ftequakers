@@ -641,6 +641,8 @@ typedef struct vbspinfo_s
 		qboolean spot;
 	} *strfill;
 	size_t		numstrfill;
+	qboolean	strbake;	//FTESurf Patch 2171: baked here, as the renderer does not sum them per pixel (r_strata_inpass)
+	qboolean	strinpass;	//the renderer sums them per pixel
 	qboolean	strblack;	//the map's own lightmap is entirely black (VBSP_StrataFillLightmap): the ambient applies
 	//FTESurf Patch 1722: the map's emit_skylight, kept out of worldlights[]: it reaches a point only by a trace that
 	//ends on sky (VBSP_SunVisible), Source's light-cache rule for it
@@ -9126,6 +9128,7 @@ static cvar_t *hl2_lt_baked_dir;	//FTESurf Patch 296
 //static-prop light cache invalidation; registered in VBSP_Init.
 static cvar_t *hl2_lt_worldlight;
 static cvar_t *hl2_lt_strata_fill, *hl2_lt_strata_ambient, *hl2_lt_strata_fillmax, *hl2_lt_strata_fillsat;	//FTESurf Patch 2162
+static cvar_t *hl2_lt_strata_ambientpx;	//FTESurf Patch 2171
 static cvar_t *hl2_lt_sun;	//FTESurf Patch 1722
 static cvar_t *hl2_lt_reusecube;
 #ifdef HAVE_CLIENT
@@ -13629,8 +13632,13 @@ static void VBSP_LoadStrataFill(model_t *mod, qbyte *mod_base, vlump_t *l)
 {
 	vbspinfo_t *prv = (vbspinfo_t*)mod->meshinfo;
 	size_t i, n;
-	if (!hl2_lt_strata_fill || hl2_lt_strata_fill->value <= 0 || sizeof(dworldlight21_t) != 100 || l->filelen % 100)
+	float scale = hl2_lt_strata_fill ? hl2_lt_strata_fill->value : 0;
+	if (sizeof(dworldlight21_t) != 100 || l->filelen % 100)
 		return;
+	//FTESurf Patch 2171: kept for the ambient either way, and baked only where the renderer does not sum them per pixel
+	//(OpenGL 3.3 with r_gl_rt_fill).  r_source_rtlights is not read: the map's render_set arrives after this load.
+	prv->strinpass = cvarfuncs->GetFloat("r_strata_inpass") > 0;
+	prv->strbake = scale > 0 && !prv->strinpass;
 	n = l->filelen / 100;
 	prv->strfill = n ? plugfuncs->GMalloc(&mod->memgroup, sizeof(*prv->strfill) * n) : NULL;
 	for (i = 0; prv->strfill && i < n; i++)
@@ -13648,7 +13656,7 @@ static void VBSP_LoadStrataFill(model_t *mod, qbyte *mod_base, vlump_t *l)
 		for (j = 0; j < 3; j++)
 		{
 			f->origin[j] = LittleFloat(rec.origin[j]);
-			f->intensity[j] = LittleFloat(rec.intensity[j]) * hl2_lt_strata_fill->value;
+			f->intensity[j] = LittleFloat(rec.intensity[j]) * scale;
 			f->normal[j] = LittleFloat(rec.normal[j]);
 		}
 		f->stopdot = LittleFloat(rec.stopdot);
@@ -13658,9 +13666,12 @@ static void VBSP_LoadStrataFill(model_t *mod, qbyte *mod_base, vlump_t *l)
 		f->quadratic_attn = LittleFloat(rec.quadratic_attn);
 		f->spot = emit == VWL_SPOTLIGHT;
 	}
-	if (prv->numstrfill)
+	if (prv->numstrfill && prv->strbake)
 		Con_Printf("%s: %u Strata specular-only lights baked as fill (hl2_lt_strata_fill %g)\n", mod->name,
-			(unsigned int)prv->numstrfill, hl2_lt_strata_fill->value);
+			(unsigned int)prv->numstrfill, scale);
+	else if (prv->numstrfill)
+		Con_Printf("%s: %u Strata specular-only lights left to the renderer, which sums them per pixel (r_strata_inpass)\n",
+			mod->name, (unsigned int)prv->numstrfill);
 }
 
 //FTESurf Patch 2162: one fill light's colour at a point, and the unit direction to it; false = none reaches.
@@ -13699,6 +13710,14 @@ static void VBSP_StrataFillCompress(vec3_t v)
 			v[c] = cap * v[c] / (cap + v[c]);
 }
 
+//FTESurf Patch 2171: the neutral ambient beside the bake, or beside the renderer's per-pixel lights (fitted apart); neither
+//with neither (hl2_lt_strata_fill 0 where the renderer cannot)
+static float VBSP_StrataAmbient(const vbspinfo_t *prv)
+{
+	cvar_t *c = prv->strbake ? hl2_lt_strata_ambient : prv->strinpass ? hl2_lt_strata_ambientpx : NULL;
+	return c ? max(0, c->value) : 0;
+}
+
 //FTESurf Patch 2162: the fill and ambient into a model's ambient cube (Source's six axes, VBSP_CubeAlongDir).
 static void VBSP_StrataFillCube(const vbspinfo_t *prv, const vec3_t point, vec3_t cube[6])
 {
@@ -13708,7 +13727,7 @@ static void VBSP_StrataFillCube(const vbspinfo_t *prv, const vec3_t point, vec3_
 	vec3_t fill[6] = {{0}};
 	if (!prv->numstrfill)
 		return;
-	for (i = 0; i < prv->numstrfill; i++)
+	for (i = 0; prv->strbake && i < prv->numstrfill; i++)
 	{
 		vec3_t colour, dir;
 		if (!VBSP_StrataFillAt(&prv->strfill[i], point, colour, dir))
@@ -13720,18 +13739,21 @@ static void VBSP_StrataFillCube(const vbspinfo_t *prv, const vec3_t point, vec3_
 				VectorMA(fill[k], w, colour, fill[k]);
 		}
 	}
-	for (k = 0; k < 6; k++)
+	for (k = 0; prv->strbake && k < 6; k++)
 	{
 		VBSP_StrataFillCompress(fill[k]);
 		VectorAdd(cube[k], fill[k], cube[k]);
 	}
-	if (prv->strblack && hl2_lt_strata_ambient && hl2_lt_strata_ambient->value > 0)
-		for (k = 0; k < 6; k++)
+	if (prv->strblack)
+	{
+		float amb = VBSP_StrataAmbient(prv);
+		for (k = 0; amb > 0 && k < 6; k++)
 		{
-			cube[k][0] += hl2_lt_strata_ambient->value;
-			cube[k][1] += hl2_lt_strata_ambient->value;
-			cube[k][2] += hl2_lt_strata_ambient->value;
+			cube[k][0] += amb;
+			cube[k][1] += amb;
+			cube[k][2] += amb;
 		}
+	}
 }
 
 #ifdef HAVE_CLIENT
@@ -13767,7 +13789,9 @@ static void VBSP_StrataFillLightmap(model_t *mod, const vbsp_luxeltable_t *table
 	for (k = 0; k + 4 <= prv->lightrawsize && prv->strblack; k += 4)
 		if (prv->lightraw[k] | prv->lightraw[k+1] | prv->lightraw[k+2])
 			prv->strblack = false;
-	amb = (prv->strblack && hl2_lt_strata_ambient) ? max(0, hl2_lt_strata_ambient->value) : 0;
+	amb = prv->strblack ? VBSP_StrataAmbient(prv) : 0;
+	if (!prv->strbake && !(amb > 0))
+		return;
 	for (si = 0; si < mod->numsurfaces; si++)
 	{
 		msurface_t *surf = mod->surfaces + si;
@@ -13819,7 +13843,7 @@ static void VBSP_StrataFillLightmap(model_t *mod, const vbsp_luxeltable_t *table
 				for (k = 0; k < 3; k++)
 					p[k] = inv[k][0]*rhs[0] + inv[k][1]*rhs[1] + inv[k][2]*rhs[2];
 				VectorMA(p, 1, nrm, p);	//a unit off the face, as VRAD samples
-				for (i = 0; i < prv->numstrfill; i++)
+				for (i = 0; prv->strbake && i < prv->numstrfill; i++)
 				{
 					float d;
 					if (VBSP_StrataFillAt(&prv->strfill[i], p, c, dir) && (d = DotProduct(dir, nrm)) > 0)
@@ -16045,7 +16069,7 @@ static qboolean VBSP_LoadModel(model_t *mod, qbyte *mod_base, size_t filelen, ch
 		//lump must leave props on bounce-only light, never fail the map load.
 		VBSP_LoadWorldLights						(mod, mod_base, &header.lumps[VLUMP_WORLDLIGHTS_HDR], &header.lumps[VLUMP_WORLDLIGHTS_LDR], usehdr, header.version);
 		//FTESurf Patch 2162: the engine's light_rt import leaves out the lights baked here (gl_rlight.c)
-		cvarfuncs->ForceSetString("hl2_lt_strata_baked", va("%u", (unsigned int)prv->numstrfill));
+		cvarfuncs->ForceSetString("hl2_lt_strata_baked", va("%u", prv->strbake ? (unsigned int)prv->numstrfill : 0u));
 		{	//FTESurf Patch 1781: the sun the sun page is in units of (lightmapped.glsl); 0 = the shaders keep the bake
 			char sunlm[96] = "0 0 0", sundir[96] = "0 0 -1";
 #ifdef HAVE_CLIENT
@@ -17141,11 +17165,12 @@ qboolean VBSP_Init(void)
 		cmdfuncs->AddCommand("hl2_lt_prewarm_info", VBSP_PropLightWarmInfo_f, "FTESurf Patch 1364: what the last hl2_lt_prewarm pass solved.");
 		hl2_lt_reusecube = cvarfuncs->GetNVFDG("hl2_lt_reusecube", "1", 0, "Reuse the exact unbaked static-prop lighting cube instead of tracing it twice. 0 keeps the original two queries. Dynamic/approximate, baked and other lighting functions retain their original paths.", "");
 		hl2_lt_sun = cvarfuncs->GetNVFDG("hl2_lt_sun", "1", 0, "FTESurf Patch 1722: light models with no VRAD bake from the map's sun (emit_skylight) where a trace toward it ends on sky, as Source's light cache does. 0: no sun on models (the pre-1722 picture).", MAPOPTIONS);
-		hl2_lt_strata_fill = cvarfuncs->GetNVFDG("hl2_lt_strata_fill", "0.0001", CVAR_MAPLATCH, "FTESurf Patch 2162: Strata light_rt that have no direct light and dynamic specular only (NaissanceE's huge fill lights) are baked into models' ambient cubes and the world lightmap at load, scaled by this, instead of drawn as realtime light passes. 0: drawn as realtime passes again (r_source_rtlights 2).", MAPOPTIONS);
+		hl2_lt_strata_fill = cvarfuncs->GetNVFDG("hl2_lt_strata_fill", "0.0001", CVAR_MAPLATCH, "FTESurf Patch 2162: Strata light_rt that have no direct light and dynamic specular only (NaissanceE's huge fill lights) are baked into models' ambient cubes and the world lightmap at load, scaled by this, instead of drawn as realtime light passes. Since Patch 2171 only where the renderer does not sum them per pixel (r_strata_inpass 0: Vulkan, older OpenGL, r_gl_rt_fill 0); there r_source_rtlights 2 draws them. 0: never baked.", MAPOPTIONS);
 		hl2_lt_strata_fillsat = cvarfuncs->GetNVFDG("hl2_lt_strata_fillsat", "0.3", CVAR_MAPLATCH, "FTESurf Patch 2162: the baked fill's colour saturation (0 grey .. 1 as authored). NaissanceE's 183 fill lights are pink and Momentum shows its fill nearly neutral.", MAPOPTIONS);
 		hl2_lt_strata_fillmax = cvarfuncs->GetNVFDG("hl2_lt_strata_fillmax", "0.25", CVAR_MAPLATCH, "FTESurf Patch 2162: the baked fill levels off toward this linear value (cap*x/(cap+x)): the lights are hundreds of times brighter near their origins than across the level, and Momentum shows them compressed.", MAPOPTIONS);
 		cvarfuncs->GetNVFDG("hl2_lt_strata_baked", "0", 0, "FTESurf Patch 2162: read-only report, set at each Source map load: how many Strata light_rt the hl2 plugin baked (hl2_lt_strata_fill); the engine's realtime import leaves those out.", MAPOPTIONS);
 		hl2_lt_strata_ambient = cvarfuncs->GetNVFDG("hl2_lt_strata_ambient", "0.02", CVAR_MAPLATCH, "FTESurf Patch 2162: with that bake, a neutral linear ambient added beside it on a map whose own baked lighting is black (Momentum lights such maps evenly where our cube would be zero).", MAPOPTIONS);
+		hl2_lt_strata_ambientpx = cvarfuncs->GetNVFDG("hl2_lt_strata_ambientpx", "0.08", CVAR_MAPLATCH, "FTESurf Patch 2171: hl2_lt_strata_ambient where the renderer lights the specular-only lights per pixel instead of the bake (r_strata_inpass): fitted with r_source_specularonly 1 to Lex's Momentum screenshots of bhop_naissancee_act1ab, whose shadowed walls are neutral grey.", MAPOPTIONS);
 		hl2_lt_worldlight = cvarfuncs->GetNVFDG("hl2_lt_worldlight", "1", 0, "Light models with no VRAD bake from the map's worldlights as well as the leaf ambient cube, as Source's light cache does.\n0: the leaf ambient cube alone, which VRAD fills with BOUNCE ONLY, so a prop with no .vhv draws at roughly a fifth of its Source brightness. This is the falsifier -- it is bit-for-bit the pre-302 behaviour.\n1: default. Add the direct contribution of every emit_surface/point/spotlight whose cluster is in the sample point's PVS. The sun (emit_skylight) comes in through hl2_lt_sun where a trace reaches sky (Patch 1722); 0 here drops it too. Does nothing to props that DO have a .vhv bake; their direct light is already in it.", MAPOPTIONS);
 		//FTESurf Patch 308.  Registered here, beside the term it feeds, and NOT
 		//latched: VBSP_LoadWorldLights reads it once per map load, so changing it

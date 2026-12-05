@@ -1,5 +1,29 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2171 — Strata specular-only lights summed per pixel (NaissanceE lit as Momentum lights it)
+
+**Problem.** Lex reported NaissanceE's lighting looked wrong in 0.1.84, and it was. Patch 2162 baked the map's 187 specular-only lights (light_rt with direct mode none) into lightmaps and ambient cubes as compressed Lambert fill, which drew every surface the same pink-grey. Strata gives a material with no specular map a rough dielectric response to such lights. A light-pass prototype using GGX at roughness 1 with F0 0.04 reproduced his Momentum screenshots: the spawn floor brightens toward the far end, the right wall is lit against a dark left one, and faces are shaded by direction. As light passes, though, it cost 18 -> 63 ms at the shaft.
+
+**Change.**
+- **Table.** Those lights follow the lamps in Patch 2166's texture buffer, three texels each: origin and r², colour and the spot's 1/tan²(half cone), the spot's axis. vmt/vertexlit and vmt/lightmapped (now GLSL 1.50 where available) sum them in their own pass with that term (`e_lampfill`: first texel, count).
+- **Ordering and counts.** The table is ordered by how far short of the world's lit surfaces each light falls; the world's box takes in drawn mesh vertices, displacements included. A world draw sums the lights that reach those surfaces. A prop sums up to the last light that reaches its box; that count is cached with its lamp list and keyed by model, origin, axes and scale. NaissanceE's props sum 4. Its building facades reach 200k units down to the 183 pink lights under the map, so they sum all 187.
+- **Skipping light passes.** A prop's pass is skipped where its material is marked as for its lamps. A world material's pass is skipped where every main-view draw of it summed the light. A whole light is skipped when some lit draw this view summed it and none failed to. Every base draw reports this through DrawMeshes; a different mode or no program counts as a failure. Without the whole-light skip, the CPU spent ~50 ms walking batches only to skip them.
+- **Shaders and exceptions.** rtlight.glsl gives these lights the same term wherever a pass still draws them; this includes materials with a specular map, where Strata's choice is unknown. Materials drawn with no GLSL program, such as vmt UnlitGeneric's flat colours, never take these lights.
+- **Controls.**
+  - `r_source_specularonly` (default 1) is their strength.
+  - `r_gl_rt_fill 0` turns this off.
+  - `r_strata_inpass` (read-only) is 1 where the renderer sums them: OpenGL 3.3 with realtime lights on.
+  - Where the renderer sums them, the light_rt import keeps the unshadowed ones at any `r_source_rtlights`, also after an .rtlights file.
+  - Elsewhere (Vulkan, older GL, realtime lights off), the hl2 plugin bakes them as before.
+- **Ambient.** The plugin adds `hl2_lt_strata_ambientpx` (0.08) beside the per-pixel path on a map whose own lightmap is black. It reads `r_strata_inpass` at map load, so changing realtime lighting needs a map reload.
+
+**Verified.**
+- **Look.** Linux GL, RTX 2080 SUPER, 1920x1080, Lex's four NaissanceE views against his Momentum shots: the spawn and slot 2 views match his lighting's structure. Region means are within ~10 levels, except the spawn floor at ~20 brighter. The defaults were fitted on those regions.
+- **Speed.** Alternating runs against the 0.1.84 build: spawn equal, slot 2 2.7 -> 3.2 ms, shaft 17 -> 19 ms (the facades' pixels).
+- **Other maps.** bhop_factory is pixel-identical. surf_interloper differs only in its missing-model list and an animated prop.
+- **Settings.** `r_source_rtlights` 1 and 0 keep the 187 lights. Realtime lights off bakes them.
+- **Review.** Independent review with two lenses, then three fix rounds re-reviewed: lights reaching nothing, displacements, the cache key, the bake when lights are not imported, the fog's additive factor, the -0 channel, a NOBUMP guard, the ambient choice, shadowed lights, .rtlights maps, and unlit materials.
+
 ## Patch 2179 — Area 0 is where you play on a map with no areas (bhop_anomalous's ladders reach prediction)
 
 **Problem.** Lex: a 300 ms player found the bhop_anomalous ladder "lowering his performance and/or lagging his game", "ensure the ladder is client sided". Measured on a real dedicated server with a remote client and 300 ms of round-trip time: climbing dropped the client from about 440 fps standing beside the ladder to 133-208. Client prediction took 3.2-5.4 ms a frame, and 67-71% of snapshots disagreed with the prediction.

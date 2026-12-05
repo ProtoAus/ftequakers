@@ -18,6 +18,11 @@
 #endif
 
 #include "sys/defs.h"
+//FTESurf Patch 2171: a Strata specular-only light (no diffuse channel) gets Strata's rough dielectric response, which needs
+//the eye vector whatever the material's textures
+#if (defined(SOURCERT) || defined(SOURCEGROUP)) && !defined(NOBUMP)
+#define STRATASPEC
+#endif
 
 //this is the main shader responsible for realtime dlights.
 
@@ -56,7 +61,7 @@
 	#if defined(VERTEXCOLOURS)
 		varying vec4 vc;
 	#endif
-	#if defined(SPECULAR) || defined(OFFSETMAPPING) || defined(REFLECTCUBEMASK) || defined(PBR)
+	#if defined(SPECULAR) || defined(OFFSETMAPPING) || defined(REFLECTCUBEMASK) || defined(PBR) || defined(STRATASPEC)
 		varying vec3 eyevector;
 	#endif
 	#ifdef REFLECTCUBEMASK
@@ -100,7 +105,7 @@ void main ()
 #else
 	lightvector = vec3(dot(lightminusvertex, ws), dot(lightminusvertex, wt), dot(lightminusvertex, wn));
 #endif
-#if defined(SPECULAR)||defined(OFFSETMAPPING) || defined(REFLECTCUBEMASK) || defined(PBR)
+#if defined(SPECULAR)||defined(OFFSETMAPPING) || defined(REFLECTCUBEMASK) || defined(PBR) || defined(STRATASPEC)
 	vec3 eyeminusvertex = basis * (e_eyepos - w.xyz);
 	eyevector = vec3(dot(eyeminusvertex, ws), dot(eyeminusvertex, wt), dot(eyeminusvertex, wn));
 #endif
@@ -126,7 +131,7 @@ t = normalize(t);
 		lightvector.z = dot(lightminusvertex, n.xyz);
 	#endif
 #endif
-#if defined(SPECULAR)||defined(OFFSETMAPPING) || defined(REFLECTCUBEMASK) || defined(PBR)
+#if defined(SPECULAR)||defined(OFFSETMAPPING) || defined(REFLECTCUBEMASK) || defined(PBR) || defined(STRATASPEC)
 	vec3 eyeminusvertex = e_eyepos - w.xyz;
 	eyevector.x = dot(eyeminusvertex, s.xyz);
 	eyevector.y = dot(eyeminusvertex, t.xyz);
@@ -171,7 +176,7 @@ out vec3 t_lightvector[];
 in vec4 vc[];
 out vec4 t_vc[];
 #endif
-#if defined(SPECULAR) || defined(OFFSETMAPPING) || defined(REFLECTCUBEMASK) || defined(PBR)
+#if defined(SPECULAR) || defined(OFFSETMAPPING) || defined(REFLECTCUBEMASK) || defined(PBR) || defined(STRATASPEC)
 in vec3 eyevector[];
 out vec3 t_eyevector[];
 #endif
@@ -186,7 +191,7 @@ void main()
 #if defined(VERTEXCOLOURS)
 	t_vc[id] = vc[id];
 #endif
-#if defined(SPECULAR) || defined(OFFSETMAPPING) || defined(REFLECTCUBEMASK) || defined(PBR)
+#if defined(SPECULAR) || defined(OFFSETMAPPING) || defined(REFLECTCUBEMASK) || defined(PBR) || defined(STRATASPEC)
 	t_eyevector[id] = eyevector[id];
 #endif
 
@@ -215,7 +220,7 @@ in vec3 t_lightvector[];
 #if defined(VERTEXCOLOURS)
 in vec4 t_vc[];
 #endif
-#if defined(SPECULAR) || defined(OFFSETMAPPING) || defined(REFLECTCUBEMASK) || defined(PBR)
+#if defined(SPECULAR) || defined(OFFSETMAPPING) || defined(REFLECTCUBEMASK) || defined(PBR) || defined(STRATASPEC)
 in vec3 t_eyevector[];
 #endif
 
@@ -241,7 +246,7 @@ void main()
 #if defined(VERTEXCOLOURS)
 	vc = LERP(t_vc);
 #endif
-#if defined(SPECULAR) || defined(OFFSETMAPPING) || defined(REFLECTCUBEMASK) || defined(PBR)
+#if defined(SPECULAR) || defined(OFFSETMAPPING) || defined(REFLECTCUBEMASK) || defined(PBR) || defined(STRATASPEC)
 	eyevector = LERP(t_eyevector);
 #endif
 
@@ -269,6 +274,19 @@ void main()
 
 #include "sys/pbr.h"
 
+#ifdef STRATASPEC
+//FTESurf Patch 2171: GGX at roughness 1 (pi*D = 1, V = 0.5/(N.L+N.V)) with F0 0.04, times N.L; unit vectors
+float StrataSpec(vec3 n, vec3 l, vec3 v)
+{
+	float nl = dot(n, l);
+	if (nl <= 0.0)
+		return 0.0;
+	vec3 h = l + v;
+	float h2 = dot(h, h);
+	float q = 1.0 - (h2 > 0.0 ? max(dot(v, h), 0.0) * inversesqrt(h2) : 0.0);
+	return (0.04 + 0.96 * q * q * q * q * q) * nl * 0.5 / (nl + max(dot(n, v), 1e-4));
+}
+#endif
 #ifdef SOURCEGROUP
 uniform int l_sourcegroup_count;
 uniform vec4 l_sourcegroup_pos[32]; // origin and radius squared
@@ -372,11 +390,23 @@ void main ()
 				lit = bases.rgb * max(nl.z, 0.0);
 #endif
 			}
-#ifdef SPECULAR
-			float scale = channel >= 1.0 ? channel - 1.0 : -channel;
-			vec3 halfdir = normalize(normalize(eyevector) + nl);
-			float spec = pow(max(dot(halfdir, bumps), 0.0), FTE_SPECULAR_EXPONENT * gloss)*float(SPECMUL);
-			lit += scale * spec * specrgb;
+#ifdef STRATASPEC
+			if (channel < 1.0)
+			{	//specular only (-0 when its strength is 0)
+	#ifdef BUMP
+				lit = vec3(max(-channel, 0.0) * StrataSpec(bumps, nl, normalize(eyevector)));
+	#else
+				lit = vec3(max(-channel, 0.0) * StrataSpec(vec3(0.0, 0.0, 1.0), nl, normalize(eyevector)));
+	#endif
+			}
+	#ifdef SPECULAR
+			else
+			{
+				vec3 halfdir = normalize(normalize(eyevector) + nl);
+				float spec = pow(max(dot(halfdir, bumps), 0.0), FTE_SPECULAR_EXPONENT * gloss)*float(SPECMUL);
+				lit += (channel - 1.0) * spec * specrgb;
+			}
+	#endif
 #endif
 			diff += amt * l_sourcegroup_rgb[i].rgb * lit;
 		}
@@ -397,11 +427,22 @@ void main ()
 			diff = bases.rgb * (l_lightcolourscale.x + l_lightcolourscale.y * max(dot(vec3(0.0, 0.0, 1.0), nl), 0.0));
 		#endif
 	#endif
+	#ifdef STRATASPEC
+	if (l_lightcolourscale.y == 0.0)
+	#ifdef BUMP
+		diff += vec3(l_lightcolourscale.z * StrataSpec(bumps, nl, normalize(eyevector)));
+	#else
+		diff += vec3(l_lightcolourscale.z * StrataSpec(vec3(0.0, 0.0, 1.0), nl, normalize(eyevector)));
+	#endif
+	else
+	#endif
+	{
 	#ifdef SPECULAR
 		vec3 halfdir = normalize(normalize(eyevector) + nl);
 		float spec = pow(max(dot(halfdir, bumps), 0.0), FTE_SPECULAR_EXPONENT * gloss)*float(SPECMUL);
 		diff += l_lightcolourscale.z * spec * specrgb;
 	#endif
+	}
 #endif
 
 #ifdef REFLECTCUBEMASK
