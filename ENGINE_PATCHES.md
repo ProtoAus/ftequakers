@@ -1,5 +1,24 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2169 — Vulkan draws Source exposure, water fog and underwater overlays as OpenGL does
+
+**Problem.** Three Source paths that OpenGL always draws were behind Vulkan-only switches that were off by default. The checks never caught this because they turned the switches on themselves.
+- `vk_source_autoexposure` (Patch 2109): a Source map with HDR lighting stayed at exposure 1, where OpenGL meters it (Patch 1764). surf_dragonfall's floor averaged 38 on Vulkan and 51 on OpenGL; surf_thesteve and bhop_eazy were darker the same way.
+- `vk_sourcewaterfog` and `vk_sourceoverlay`: with the eye in Source water, Vulkan showed clear water, where OpenGL draws the volume's fog and its `$underwateroverlay` (Patch 1013).
+
+**Change.** All three default to 1. Their help text says what 0 does. No code path changed.
+
+**Verified.**
+- Linux, RTX 2080 SUPER, 1280x720, MSAA 4. Fixed cameras, OpenGL and Vulkan clients built from this tree (test-bisect.sh).
+- surf_dragonfall floor (bottom half): OpenGL 51.2, Vulkan 50.9, mean difference 1.97 (13.18 before). The exposure samples every 0.1 s and settles at 2.0, OpenGL's value.
+  - With `r_autoexposure 0` both read 38.4 (difference 1.48). Exposure is the whole gap.
+  - Vulkan still meters with MSAA, bloom or r_dither off (floor 50.9 to 51.4).
+  - The lightmap format was ruled out: both renderers store these maps as E5BGR9, and `r_lightmap_format bgrx8` or `e5bgr9` changes nothing.
+- surf_tensor2, eye in its largest water volume, defaults only: bottom-half difference 0.38 against OpenGL (12.15 with the old defaults). `r_underwateroverlay` is `ftesurf/uw/effects/water_warp01`, and Vulkan draws its water-warp pass.
+- The Khronos validation layer on that underwater view with both switches on reports no messages.
+
+**Not changed.** surf_thesteve's `$envmap` still reads brighter on Vulkan with exposure off on both renderers. That is a separate fault.
+
 ## Patch 2168 — Strata worldlights version 2: static lights and the sun
 
 **Problem.** 111 of the library's 2,335 maps ship a version-2 worldlights lump (newer Strata compiles). The hl2 plugin skipped it whole apart from Patch 2162's fill lights, so on those maps props had no worldlight lighting (bounce-only) and there was no sun: no sun term on models and no Strata sun page on the world.

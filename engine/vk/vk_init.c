@@ -14,9 +14,13 @@ static cvar_t vk_submissionthread				= CVARD	("vk_submissionthread",			"", "Exec
 static cvar_t vk_debug							= CVARFD("vk_debug",					"0", CVAR_VIDEOLATCH, "Register a debug handler to display driver/layer messages. 2 enables the standard validation layers.");
 static cvar_t vk_dualqueue						= CVARFD("vk_dualqueue",				"", CVAR_VIDEOLATCH, "Attempt to use a separate queue for presentation. Blank for default.");
 static cvar_t vk_gpu_profile = CVARD("vk_gpu_profile", "0", "Log completed Vulkan backbuffer, scene and first reflection/refraction spans (every N frames; 0 disables). Excludes acquire/present.");
-static cvar_t vk_sourceoverlay = CVARD("vk_sourceoverlay", "0", "Experimental HL2 underwater overlay on Vulkan; disabled until the authored path passes validation.");
-static cvar_t vk_sourcewaterfog = CVARD("vk_sourcewaterfog", "0", "Experimental HL2 water-volume fog on Vulkan, independently of the overlay.");
-static cvar_t vk_source_autoexposure = CVARD("vk_source_autoexposure", "0", "Experimental Source HDR auto-exposure on Vulkan when r_autoexposure is enabled. Off until Source material and exposure parity is complete.");
+/*FTESurf Patch 2169: the three Source paths GL always draws, on.  Off, a Source map with HDR lighting stayed at exposure 1
+  where GL meters it (surf_dragonfall's floor 38 against GL's 51; 51 with this on; MSAA, bloom and r_dither each off still
+  meter), and the eye in Source water saw clear water where GL draws the volume's fog and $underwateroverlay (surf_tensor2:
+  a frame difference of 12.15 against GL, 0.40 with both on, no validation message).*/
+static cvar_t vk_sourceoverlay = CVARD("vk_sourceoverlay", "1", "Source's $underwateroverlay drawn on Vulkan while the eye is in a Source water volume, as on OpenGL (Patch 2169). 0: no overlay and no warp.");
+static cvar_t vk_sourcewaterfog = CVARD("vk_sourcewaterfog", "1", "Source water-volume fog on Vulkan, independently of the overlay, as on OpenGL (Patch 2169). 0: the air fog underwater.");
+static cvar_t vk_source_autoexposure = CVARD("vk_source_autoexposure", "1", "Source HDR auto-exposure on Vulkan when r_autoexposure is enabled, as on OpenGL (Patch 2169). 0: a Source HDR map stays at exposure 1.");
 static cvar_t vk_busywait						= CVARD ("vk_busywait",					"", "Force busy waiting until the GPU finishes doing its thing.");
 static cvar_t vk_waitfence						= CVARD ("vk_waitfence",				"", "Waits on fences, instead of semaphores. This is more likely to result in gpu stalls while the cpu waits.");
 static cvar_t vk_usememorypools					= CVARFD("vk_usememorypools",			"",	CVAR_VIDEOLATCH, "Allocates memory pools for sub allocations. Vulkan has a limit to the number of memory allocations allowed so this should always be enabled, however at this time FTE is unable to reclaim pool memory, and would require periodic vid_restarts to flush them.");
