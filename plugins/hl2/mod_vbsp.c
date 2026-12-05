@@ -9113,6 +9113,7 @@ static void VBSP_LightPointValuesCube(struct model_s *model, const vec3_t point,
 //Read at LOAD, inside VBSP_LoadWorldLights, so an A/B needs a map change or a
 //second process -- there is no live arm and the description says so.
 static cvar_t *hl2_lt_wl21;
+static cvar_t *hl2_lt_wlv2;	//FTESurf Patch 2168
 static cvar_t *hl2_lt_wlv25;	//FTESurf Patch 1777
 /*
 FTESurf Patch 304: how the cube is folded into the shader's two slots.
@@ -13774,8 +13775,8 @@ static void VBSP_LoadWorldLights (model_t *mod, qbyte *mod_base, vlump_t *hdr, v
 	vlump_t		*l;
 	dworldlight_t *in;
 	size_t		i, count, kept = 0, stride;
-	size_t		drop_sky = 0, drop_style = 0, drop_cube = 0, drop_cluster = 0, drop_v25 = 0;
-	qboolean	v21;
+	size_t		drop_sky = 0, drop_style = 0, drop_cube = 0, drop_cluster = 0, drop_v25 = 0, drop_rt = 0;
+	qboolean	v21, v2;
 	//FTESurf Patch 1777: Strata (BSP v25) keeps a map's local lights off unbaked models -- see hl2_lt_wlv25
 	qboolean	v25drop = bspversion >= 25 && hl2_lt_wlv25 && hl2_lt_wlv25->ival;
 
@@ -13802,8 +13803,11 @@ static void VBSP_LoadWorldLights (model_t *mod, qbyte *mod_base, vlump_t *hdr, v
 	//it does not accept "whatever stride divides the lump", which is how a wrong
 	//guess would look from here.
 	if (l->version == 2)
-		VBSP_LoadStrataFill(mod, mod_base, l);	//FTESurf Patch 2162: its fill lights; the rest of a v2 lump stays skipped
-	v21 = (l->version == 1) && hl2_lt_wl21 && hl2_lt_wl21->ival;
+		VBSP_LoadStrataFill(mod, mod_base, l);	//FTESurf Patch 2162: its fill lights
+	//FTESurf Patch 2168: version 2 is version 1's record with the light's modes packed above the emit type
+	//(VBSP_LoadStrataFill); its static lights are read as version 1's are
+	v2 = (l->version == 2) && hl2_lt_wlv2 && hl2_lt_wlv2->ival;
+	v21 = ((l->version == 1) && hl2_lt_wl21 && hl2_lt_wl21->ival) || v2;
 	if (l->version != 0 && !v21)
 	{	//Two different reasons land here and they want different words: a version
 		//nobody has a layout for, versus Strata's version 1 turned off by hand.
@@ -13812,6 +13816,9 @@ static void VBSP_LoadWorldLights (model_t *mod, qbyte *mod_base, vlump_t *hdr, v
 		if (l->version == 1)
 			Con_DPrintf("%s: worldlights lump is Strata's version 1 -- skipped by hl2_lt_wl21 0"
 				CON_WARNING " (models fall back to bounce-only lighting)\n", mod->name);
+		else if (l->version == 2)
+			Con_DPrintf("%s: worldlights lump is Strata's version 2 -- skipped by hl2_lt_wlv2 0"
+				CON_WARNING " (models fall back to bounce-only lighting, and no sun)\n", mod->name);
 		else
 			Con_DPrintf("%s: worldlights lump is version %i -- skipped" CON_WARNING
 				" (only 0 and Strata's 1 have a known layout; models keep bounce-only lighting)\n",
@@ -13849,6 +13856,17 @@ static void VBSP_LoadWorldLights (model_t *mod, qbyte *mod_base, vlump_t *hdr, v
 		style = LittleLong(rec.style);
 		flags = LittleLong(rec.flags);
 		cluster = LittleLong(rec.cluster);
+		if (v2)
+		{	//FTESurf Patch 2168: emit | specular<<8 | direct<<16 | indirect<<24.  A static light (direct 1), or one with
+			//no modes at all (an older Strata compile: 48,000 of the library's records), is VRAD's light as in version 1.
+			//Direct 2 is drawn in realtime (the light_rt import) and direct 0 with a mode is specular-only (P2162's
+			//fill): adding either to models' light would count it twice or light what Strata does not.
+			unsigned int t = (unsigned int)type;
+			unsigned int spec = (t >> 8) & 0xff, direct = (t >> 16) & 0xff, indirect = (t >> 24) & 0xff;
+			if (!(direct == 1 || (!spec && !direct && !indirect)))
+				{ drop_rt++; continue; }
+			type = t & 0xff;
+		}
 
 		if (type == VWL_SKYLIGHT && style == 0 && !(flags & DWL_FLAGS_INAMBIENTCUBE) && !prv->sun_have)
 		{	//FTESurf Patch 1722
@@ -13895,11 +13913,11 @@ static void VBSP_LoadWorldLights (model_t *mod, qbyte *mod_base, vlump_t *hdr, v
 	//FTESurf Patch 308 adds the layout to it, because "v21 accepted" and "v21
 	//still refused" were previously distinguishable only by the ABSENCE of this
 	//line, and an absent line reads as "the map has no worldlights".
-	Con_DPrintf("%s: worldlights %s v%i (%u-byte%s), %u of %u usable (%u sky, %u styled, %u already in cube, %u clusterless, %u Strata v25 hl2_lt_wlv25)%s\n",
+	Con_DPrintf("%s: worldlights %s v%i (%u-byte%s), %u of %u usable (%u sky, %u styled, %u already in cube, %u clusterless, %u Strata v25 hl2_lt_wlv25, %u realtime or specular-only)%s\n",
 		mod->name, (l == hdr) ? "HDR" : "LDR", l->version,
 		(unsigned)stride, v21 ? ", Strata" : "",
 		(unsigned)kept, (unsigned)count, (unsigned)drop_sky, (unsigned)drop_style,
-		(unsigned)drop_cube, (unsigned)drop_cluster, (unsigned)drop_v25,
+		(unsigned)drop_cube, (unsigned)drop_cluster, (unsigned)drop_v25, (unsigned)drop_rt,
 		(kept || drop_v25) ? "" : CON_WARNING" -- hl2_lt_worldlight can do nothing on this map");
 }
 
@@ -17047,6 +17065,7 @@ qboolean VBSP_Init(void)
 		//needs a map change to take effect and the description has to say so.
 		cvarfuncs->GetNVFDG("hl2_bspversion", "0", 0, "FTESurf Patch 1780: set at each Source map load to its BSP version (25: Strata). Read by the game; setting it does nothing.", MAPOPTIONS);
 		hl2_lt_wlv25 = cvarfuncs->GetNVFDG("hl2_lt_wlv25", "0", 0, "FTESurf Patch 1777 (default 0 since Patch 1805): on a Strata (BSP v25) map, light models that have no VRAD bake from the leaf ambient cube and the sun only, not the map's point/spot/surface lights.\n0: default since Patch 1805 -- Momentum does light them: bhop_canals save 39/0025 (the same room as save 28) shows the cans and the rusty barrel lit by the fluorescent and the cyan spot, 0013 the red toolbox; with 1 they drew black.\n1: Patch 1777's rule. Measured on bhop_canals (save 28): Momentum lights the floor under the barrels, jerry cans and crates with the room's fluorescent and an outdoor spot (lightmap 0.9-1.4 linear) but draws those prop_dynamics at roughly the leaf cube alone; adding the two lights drew them 2-18x too bright beside the walls.\nRead at map load.", MAPOPTIONS);
+		hl2_lt_wlv2 = cvarfuncs->GetNVFDG("hl2_lt_wlv2", "1", 0, "FTESurf Patch 2168: read the worldlights lump of a newer Strata map (lump version 2: version 1's record with the light's modes above the emit type; 111 of the library's 2,335 maps).\n1: default. Its static lights (direct mode 1, or no modes at all) light models and give the sun, as on a version-1 map. Realtime (direct 2) and specular-only lights stay out: the light_rt import draws them, or Patch 2162 bakes them.\n0: skip it, the pre-2168 behaviour (models bounce-only, no sun).\nRead at map load.", MAPOPTIONS);
 		hl2_lt_wl21 = cvarfuncs->GetNVFDG("hl2_lt_wl21", "1", 0, "Read the worldlights lump of a v21 (Strata) map, whose record is 100 bytes rather than 88.\n0: refuse it, the pre-308 behaviour. 123 of the 1314 installed maps ship this lump version, so hl2_lt_worldlight -- and with it Patch 304's fold -- silently did nothing on any of them, including surf_fantasy.\n1: default. The layout is a single 12-byte insertion after `normal` (Strata's shadow_cast_offset, zero on all 39,641 lights measured), derived by pairing the CS:S and Momentum builds of surf_fantasy light-for-light rather than guessed: every field that must survive a recompile agrees on 777 of 777, and across all 123 maps every light yields a valid type, a valid style and a unit normal.\nRead at map load -- an A/B needs a map change or a second process.", MAPOPTIONS);
 
 		/*

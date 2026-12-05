@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2168 — Strata worldlights version 2: static lights and the sun
+
+**Problem.** 111 of the library's 2,335 maps ship a version-2 worldlights lump (newer Strata compiles). The hl2 plugin skipped it whole apart from Patch 2162's fill lights, so on those maps props had no worldlight lighting (bounce-only) and there was no sun: no sun term on models and no Strata sun page on the world.
+
+**Change.** `VBSP_LoadWorldLights` reads version 2 as version 1 (same 100-byte record), with the light's modes unpacked from the emit type (`emit | specular<<8 | direct<<16 | indirect<<24`). Static lights (direct 1) and lights with no modes (older compiles, about 48,000 of the library's records) are kept as VRAD's lights. Realtime lights (direct 2, drawn by the `light_rt` import) and specular-only lights (Patch 2162's fill) are dropped, so nothing is counted twice; the load line counts them. `hl2_lt_wlv2` 0 restores the old skip; read at map load.
+
+**Verified.** Linux GL, fixed-camera off/on screenshots in separate processes on 8 maps: surf_kitsune, ztricks, bhop_rockthevote4, bhop_naissancee_act1ab (all 909 records realtime or specular-only, so unchanged) and bhop_canals (version 1) match within 0.004% of pixels. surf_interloper's 1.6% is the missing-model list's order and an animated prop. surf_offskill and bhop_factory shift by up to 17 of 255 levels (mean under 0.5) where the sun page now splits the lightmap, as on version-1 maps; the same with `r_shadows 0`; side by side no visible change. Independent review clean.
+
 ## Patch 2167 — Source light passes: skip props that lit themselves
 
 **Problem.** After Patch 2166 the grouped light pass (`GLBE_FlushSourceLights`) still tested every receiver prop against every queued lamp (about 9,000 props by hundreds of lamps a frame on bhop_naissancee_act1ab's shaft view) and then dropped almost every hit, because the prop's own pass had already summed it. That bookkeeping was most of the remaining light-pass CPU.
