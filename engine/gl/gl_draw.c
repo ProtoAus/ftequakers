@@ -623,6 +623,7 @@ GL_Set2D
 Setup as if the screen was 320*200
 ================
 */
+void GL_LateWarp2_SceneSize(unsigned int *w, unsigned int *h);
 void GL_Set2D (unsigned int flags)
 {
 	extern cvar_t gl_screenangle;
@@ -655,6 +656,7 @@ void GL_Set2D (unsigned int flags)
 		vid.fbvheight = vid.height;
 		vid.fbpwidth = vid.pixelwidth;
 		vid.fbpheight = vid.pixelheight;
+		GL_LateWarp2_SceneSize(&vid.fbpwidth, &vid.fbpheight);
 	}
 
 	ang = (gl_screenangle.value>0?(gl_screenangle.value+45):(gl_screenangle.value-45))/90;
