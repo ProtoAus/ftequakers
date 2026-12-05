@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2164 — Lobby takedowns keep runs: the dedicated server quits cleanly on SIGTERM and a lobby restarts on its map
+
+**Problem.** Players lost their runs whenever the lobbies were stopped for an update. systemd stops a lobby with SIGTERM (`surfd/server/ftesurf@.service`), but the dedicated server caught no SIGTERM, SIGINT or SIGHUP (live lobbies 1–3 on 5 Dec 2026: SigCgt `0x1000204e8`, crash signals and SIGCONT only). The default action killed the process before `SV_Shutdown` → `PR_PreShutdown` ran the QC that parks runs for resume (`sv_resume.qc` `SV_MsShutdown`), so only players who disconnected during the warning were parked. A restarted lobby also began on its rotation's first map, and resume slots are per map, so even a parked run was not offered on return.
+
+**Change.** `sv_sys_unix.c` installs a SIGTERM/SIGINT/SIGHUP handler after `SV_Init` that only sets a flag; the main loop then runs `Sys_Quit` exactly like the console `quit` (parks runs, flushes, drops clients). In WorldofSurf, a lobby writes `data/lobby/lastmap.p<port>.txt` at each map load and `surfd/server/run.sh` restarts on that map when the file is fresh (6 h), a plain map name and an installed BSP; otherwise the rotation's first map, as before.
+
+**Verified.** Isolated dedicated server on a generated test map, SIGTERM to the server process itself: the unpatched build died with no shutdown ("Server ended" absent); the patched build printed its handler line, `signal 15: shutting down (runs are parked)` and `Server ended`, and exited 0. Both arms, as lobbies, wrote `data/lobby/lastmap.p<port>.txt` with the loaded map. The QC park path that this now reaches is the same as the console `quit` covered by the Multi-Session `ms1quit` arms. `run.sh` map choice in a scratch copy: no file, fresh valid, bad characters, stale, not installed and an explicit argument each gave the expected map. Not live: the lobby engine is a private lineage that needs this patch, and `run.sh` and the QC ship with the next lobby update.
+
 ## Patch 2159 — Faster tournament rooms and a server-timed round clock (game QC and surfd)
 
 **Problem.** Every tournament room click waited for a signed round trip before anything changed on screen, other players' changes arrived only with the 3–6 s signed poll, and the round clock was "seconds left when this line arrived", so a delayed client sat at 0 before GO and going live waited for the GO request's round trip.
