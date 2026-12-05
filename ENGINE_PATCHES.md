@@ -1,5 +1,38 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 1903 — Developers switch a lobby's movement mode for one map
+
+**Problem.** Lobbies could only run their configured movement. Developers wanted to try the experimental modes (HL2 pre/post, AG 100/250/1000, CS 1.6) on a live lobby with other players, without editing server configs and without those runs counting or being recorded.
+
+**Change.** A new SVQC-only builtin `lobbymode_switch` (`pr_cmds.c`) calls `SV_MovementProfileSwitch` through `SV_LobbyModeSwitch` (`sv_phys.c`). Only the hosting server's game code can call it, after its own check: each request gets a fresh surfd inventory reply for the connection's verified account, and the Developer badge is required (Lex, 5 Dec 2026: every Developer). The mode lasts one map: the engine keeps the bare map name and the chosen mode, and when a different map loads it resets `sv_movementprofile` if the cvar still holds that mode (an operator's own later setting stays). A reload of the same map keeps the mode. The console command and csprogs clear the pin.
+
+The QC side (`sv_lobbymode.qc`):
+- warns in chat 10 s before the reload;
+- allows one switch away from Default per map (switching back to Default is always allowed);
+- keeps a lobby-wide 120 s spacing in a wall-clock cvar, so it survives the reload, and refunds it when a switch does not happen;
+- carries the rotation time left across the reload, so a re-joiner does not get a fresh period;
+- refuses during votes, forced changes and holds, after an extension or the end-of-map vote, with under 90 s of rotation left, during a tournament, and while a retry is restarting the map;
+- waits up to 20 s for a finished run's post or receipt, then cancels rather than lose it;
+- tells the player why on every refusal and logs the switching account to the server console.
+
+Runs in a non-default mode stay unranked. On lobbies they are not recorded either, which by Lex's decision also covers a GoldSrc map's automatic profile until those modes have leaderboards. `fs_lobbyover` shows the override in the picker.
+
+**Verified.**
+- Reviews: five rounds of independent review (control flow, recorded evidence, abuse). None found a way to record, submit or resume a run across movement profiles. The map-holding, vote-reset, finish-loss and repeated-reload findings were fixed, and the fixes were reviewed again.
+- `tools/p1903lobbymode.py`, run on a loopback dedicated server with two headless clients, a fake backend and a zoned course:
+  - denials (unlinked, ordinary, revoked, unknown selector);
+  - a warned switch;
+  - a Default run submitted with its recording;
+  - a Default run parked by the switch;
+  - an hl2-pre run that finishes and is neither recorded nor submitted;
+  - the rotation time carried across the reload;
+  - spacing across the reload;
+  - Default restore, with the parked run resumed, finished and submitted;
+  - a second switch away refused on the same map;
+  - the mode ending when another map loads.
+- `surfd test_inventory`: 20/20.
+- Developed by NiceYak; finished and landed 5 Dec 2026 (worldofsurf-47).
+
 ## Patch 2165 — NVIDIA on Wayland: more flush points while the GPU is behind
 
 **Problem.** Patch 2147 flushes after the main view's shadow, opaque and transparent passes, because NVIDIA's egl-wayland2 finishes every frame on the CPU at the swap. The GPU still sat idle inside those passes (surf_fairy: 0.25-0.45 ms a frame of r_budget's "waiting on the CPU") while the swap waited up to 1.3 ms: the opaque pass is one long submission, and a water reflection or refraction, a portal door or the 3D sky is a whole scene drawn from inside it.

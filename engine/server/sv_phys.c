@@ -147,9 +147,16 @@ cvar_t	pm_lockmovement		 = CVARFD("pm_lockmovement", "0", CVAR_NOTFROMSERVER, "L
 /*
   Patch 1598: switch the movement profile of a game this process hosts, then reload the map.  NULL when it
   switched, else why not.  sv_movementprofile is CVAR_NOTFROMSERVER and every QC localcmd is insecure, so no
-  QC can set it; the two ways in are the console command below and csprogs' movementprofile_switch
-  (pr_csqc.c).  ForceSet also clears a pending latch, so the reload applies it on any build.
+  QC can set it through cvars; the ways in are the console command below, csprogs' movementprofile_switch
+  (pr_csqc.c) and, since Patch 1903, the hosting server's own SVQC through lobbymode_switch (pr_cmds.c), which
+  does its own account check first and lasts one map (SV_LobbyModeSwitch).  ForceSet also clears a pending
+  latch, so the reload applies it on any build.
 */
+// Patch 1903 (Lex, 5 Dec 2026): a lobby's Developer-chosen mode lasts one map. The bare name of the map it was
+// chosen on and the mode chosen; SV_ApplyMovementProfile clears the override when a different map loads, but only if
+// the cvar still holds that mode (an operator's own later setting stays). The console command and csprogs clear the
+// pin first, so only the SVQC lobby path pins.
+static char sv_lobbymode_map[64], sv_lobbymode_sel[32];
 const char *SV_MovementProfileSwitch(const char *sel)
 {
 	if (sv.state != ss_active)
@@ -159,9 +166,27 @@ const char *SV_MovementProfileSwitch(const char *sel)
 	if (!sel || (strcmp(sel, "default") && !PM_ProfileBySelector(sel)))
 		return "unknown mode";
 	Con_Printf("movementprofile: %s, reloading the map\n", sel);
+	*sv_lobbymode_map = 0;
 	Cvar_ForceSet(&sv_movementprofile, strcmp(sel, "default") ? sel : "");
 	Cbuf_AddText("map_restart\n", RESTRICT_LOCAL);
 	return NULL;
+}
+
+static void SV_BareMapName(const char *mapname, char *out, size_t outsize);
+const char *SV_LobbyModeSwitch(const char *sel)
+{
+	const char *why = SV_MovementProfileSwitch(sel);
+	if (!why)
+	{
+		if (strcmp(sel, "default"))
+		{
+			SV_BareMapName(svs.name, sv_lobbymode_map, sizeof(sv_lobbymode_map));
+			Q_strncpyz(sv_lobbymode_sel, sel, sizeof(sv_lobbymode_sel));
+		}
+		else
+			*sv_lobbymode_map = 0;
+	}
+	return why;
 }
 
 /*
@@ -4323,8 +4348,19 @@ static qboolean SV_MapIsGoldSrc(const char *name)
 static void SV_ApplyMovementProfile(const char *mapname)
 {
 	const pmprofile_t *p;
-	const char *sel = sv_movementprofile.string;
+	const char *sel;
 	char tick[16];
+	if (*sv_lobbymode_map && Q_strcasecmp(mapname, sv_lobbymode_map))
+	{	// Patch 1903: the lobby mode ends with its map (a reload of the same map keeps it)
+		if (!strcmp(sv_movementprofile.string, sv_lobbymode_sel))
+		{
+			Con_Printf("movementprofile: lobby mode %s ended with %s; %s loads in Default\n",
+				sv_movementprofile.string, sv_lobbymode_map, mapname);
+			Cvar_ForceSet(&sv_movementprofile, "");
+		}
+		*sv_lobbymode_map = 0;
+	}
+	sel = sv_movementprofile.string;
 	sv_agprofile = 0;
 	sv_profilekind = 0;
 	InfoBuf_SetValueForStarKey(&svs.info, "*movementprofile", "");

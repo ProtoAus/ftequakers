@@ -6913,6 +6913,17 @@ static void QCBUILTIN PF_infokey_blob (pubprogfuncs_t *prinst, struct globalvars
 }
 
 
+/* Only the hosting game's SVQC can request a lobby switch. Its account command
+   owns authorization; never expose this builtin to CSQC, menus or console text. */
+static void QCBUILTIN PF_sv_lobbymode_switch (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	extern const char *SV_LobbyModeSwitch(const char *sel);
+	const char *why = (prinst == sv.world.progs) ? SV_LobbyModeSwitch(PR_GetStringOfs(prinst, OFS_PARM0)) : "not the server's game code";
+	if (why)
+		Con_Printf("lobbymode_switch refused: %s\n", why);
+	G_FLOAT(OFS_RETURN) = !why;
+}
+
 static void QCBUILTIN PF_sv_serverkeystring (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
 {
 	const char	*key = PR_GetStringOfs(prinst, OFS_PARM0);
@@ -12582,6 +12593,7 @@ static BuiltinList_t BuiltinList[] = {				//nq	qw		h2		ebfs
 	{"getqueuedaudio",PF_Fixme,	0,		0,		0,		0,		D("float()", "Returns the number of seconds of audio that is still pending.")},
 	{"registercommand",	PF_sv_registercommand,0,0,	0,		352,	D("void(string cmdname, optional string desc)", "Register the given console command, for easy console use.\nConsole commands that are later used will invoke CSQC_ConsoleCommand/m_consolecommand/ConsoleCmd according to module.")},//(EXT_CSQC)
 	{"wasfreed",		PF_WasFreed,0,		0,		0,		353,	D("float(entity ent)", "Quickly check to see if the entity is currently free. This function is only valid during the half-second non-reuse window, after that it may give bad results. Try one second to make it more robust.")},//(EXT_CSQC) (should be availabe on server too)
+	{"lobbymode_switch", PF_sv_lobbymode_switch, 0, 0, 0, 0, D("float(string mode)", "SVQC only: select a known movement profile and reload the current map. The server game code must authorize the request first.")},
 	{"serverkey",		PF_sv_serverkeystring,0,0,	0,		354,	D("string(string key)", "Look up a key in the server's public serverinfo string. If the key contains binary data then it will be truncated at the first null.")},//
 	{"serverkeyfloat",	PF_sv_serverkeyfloat,0,0,	0,		0,		D("float(string key, optional float assumevalue)", "Version of serverkey that returns the value as a float (which avoids tempstrings).")},//
 	{"serverkeyblob",	PF_sv_serverkeyblob,0,0,	0,		0,		D("int(string key, optional void *ptr, int maxsize)", "Version of serverkey that returns data as a blob (ie: binary data that may contain nulls). Returns the full blob size, even if truncated (pass maxsize=0 to query required storage).")},//
