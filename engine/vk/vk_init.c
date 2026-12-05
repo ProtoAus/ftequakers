@@ -2035,6 +2035,102 @@ static void VK_TextureLoaded(void *ctx)
 	vkDestroyBuffer(vk.device, w->stagingbuffer, vkallocationcb);
 	vkFreeMemory(vk.device, w->stagingmemory, vkallocationcb);
 }
+//FTESURF_RENDERTARGETS_3D (pr_bgcmd.c): r_scenedepth's copy needs single-sampled scene depth
+qboolean VK_RenderTargets3DSupported(void)
+{
+	VkFormatProperties props;
+	if (!vk.device || vk.multisamplebits != VK_SAMPLE_COUNT_1_BIT)
+		return false;
+	vkGetPhysicalDeviceFormatProperties(vk.gpu, vk.depthformat, &props);
+	return !!(props.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT);
+}
+
+/*CSQC VF_RT_DEPTH targets and rt/$lastgameviewdepth (VK_SceneDepthKeep). Always vk.depthformat, the render passes'
+  depth, whatever depth encoding was asked for. Sampled through a depth view with an unfiltered sampler (depth formats
+  need not filter linearly); DEPTH_STENCIL_READ_ONLY_OPTIMAL whenever no pass holds it. Starts at the far plane.*/
+static qboolean VK_LoadDepthTarget(texid_t tex, uint32_t width, uint32_t height, uploadfmt_t encoding)
+{
+	const vk_image_t *old = tex->vkimage;
+	vk_image_t img = {0};
+	VkImageCreateInfo ici = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+	VkImageViewCreateInfo ivci = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+	const VkClearDepthStencilValue farplane = {1, 0};
+	VkImageSubresourceRange range = {0};
+	VkFormatProperties props;
+	struct vk_fencework *fw;
+
+	if (old && old->vkformat == vk.depthformat && old->width == width && old->height == height &&
+		old->encoding == encoding && (old->usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT))
+		return true;	//a same-size re-configure (a filter change) keeps the image; its sampler is unfiltered anyway
+	VK_DestroyTexture(tex);	//forgets its render target framebuffers; the image goes at frame end
+	vkGetPhysicalDeviceFormatProperties(vk.gpu, vk.depthformat, &props);
+	if (!(props.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT))
+		return false;
+
+	ici.imageType = VK_IMAGE_TYPE_2D;
+	ici.format = vk.depthformat;
+	ici.extent.width = width;
+	ici.extent.height = height;
+	ici.extent.depth = 1;
+	ici.mipLevels = 1;
+	ici.arrayLayers = 1;
+	ici.samples = VK_SAMPLE_COUNT_1_BIT;
+	ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+	ici.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+	ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+	if (vkCreateImage(vk.device, &ici, vkallocationcb, &img.image) != VK_SUCCESS)
+		return false;
+	DebugSetName(VK_OBJECT_TYPE_IMAGE, (uint64_t)img.image, tex->ident);
+	if (!VK_AllocateBindImageMemory(&img, true))
+	{
+		VK_DestroyVkTexture(&img);
+		return false;
+	}
+	ivci.image = img.image;
+	ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+	ivci.format = vk.depthformat;
+	ivci.components.r = VK_COMPONENT_SWIZZLE_R;
+	ivci.components.g = VK_COMPONENT_SWIZZLE_G;
+	ivci.components.b = VK_COMPONENT_SWIZZLE_B;
+	ivci.components.a = VK_COMPONENT_SWIZZLE_A;
+	ivci.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;	//a sampled view names one aspect
+	ivci.subresourceRange.levelCount = 1;
+	ivci.subresourceRange.layerCount = 1;
+	if (vkCreateImageView(vk.device, &ivci, vkallocationcb, &img.view) != VK_SUCCESS)
+	{
+		img.view = VK_NULL_HANDLE;
+		VK_DestroyVkTexture(&img);
+		return false;
+	}
+	img.vkformat = vk.depthformat;
+	img.usage = ici.usage;
+	img.width = width;
+	img.height = height;
+	img.layers = img.mipcount = 1;
+	img.encoding = encoding;
+	img.type = PTI_2D;
+	VK_CreateSampler((tex->flags & ~IF_LINEAR) | IF_NEAREST, &img);
+
+	range.aspectMask = VKBE_DepthAspect();
+	range.levelCount = 1;
+	range.layerCount = 1;
+	fw = VK_FencedBegin(NULL, 0);
+	set_image_layout(fw->cbuf, img.image, range.aspectMask, VK_IMAGE_LAYOUT_UNDEFINED, 0, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+		VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+	vkCmdClearDepthStencilImage(fw->cbuf, img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &farplane, 1, &range);
+	set_image_layout(fw->cbuf, img.image, range.aspectMask, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
+		VK_PIPELINE_STAGE_TRANSFER_BIT, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, VK_ACCESS_SHADER_READ_BIT,
+		VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+	VK_FencedSubmit(fw);
+	img.layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+
+	tex->vkimage = Z_Malloc(sizeof(*tex->vkimage));
+	*tex->vkimage = img;
+	tex->vkdescriptor = VK_NULL_HANDLE;
+	return true;
+}
+
 qboolean VK_LoadTextureMips (texid_t tex, const struct pendingtextureinfo *mips)
 {
 	VkBufferCreateInfo bci = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
@@ -2096,8 +2192,9 @@ qboolean VK_LoadTextureMips (texid_t tex, const struct pendingtextureinfo *mips)
 	case PTI_DEPTH24:
 	case PTI_DEPTH32:
 	case PTI_DEPTH24_8:
-		// CSQC VF_RT_DEPTH targets: this path would make a colour-aspect view of, and copy into, a depth image.
-		// Vulkan has no CSQC depth targets, so leave none (samplers fall back).
+		// This path would make a colour-aspect view of, and copy into, a depth image: only data-less targets.
+		if ((tex->flags & IF_RENDERTARGET) && mips->type == PTI_2D && mipcount == 1 && !mips->mip[0].data)
+			return VK_LoadDepthTarget(tex, mips->mip[0].width, mips->mip[0].height, encoding);
 		VK_DestroyTexture(tex);
 		return false;
 	default:
@@ -2456,8 +2553,9 @@ void VK_SetupViewPortProjection(qboolean flipy, const float eyematrix[12], const
 		fov_y = r_refdef.fov_y;//-sin(cl.time+1)*5;
 		fovv_x = r_refdef.fovv_x;
 		fovv_y = r_refdef.fovv_y;
+		//not in a CSQC target's 3D view, as GL (which flips those instead)
 		if ((r_refdef.flags & RDF_UNDERWATER) && !(r_refdef.flags & RDF_WATERWARP) &&
-			!(cl.worldmodel && (cl.worldmodel->engineflags & MDLF_SOURCEBSP)))
+			!(cl.worldmodel && (cl.worldmodel->engineflags & MDLF_SOURCEBSP)) && !VKBE_RT2D_Bound())
 		{
 			fov_x *= 1 + (((sin(cl.time * 4.7) + 1) * 0.015) * r_waterwarp.value);
 			fov_y *= 1 + (((sin(cl.time * 3.0) + 1) * 0.015) * r_waterwarp.value);
@@ -2498,6 +2596,7 @@ void VK_SetupViewPortProjection(qboolean flipy, const float eyematrix[12], const
 		Matrix4x4_CM_Projection_Offset(r_refdef.m_projection_std, fov_l, fov_r, fov_d, fov_u, r_refdef.mindist, r_refdef.maxdist, false);
 		Matrix4x4_CM_Projection_Offset(r_refdef.m_projection_view, -fovv_x/2, fovv_x/2, -fovv_y/2, fovv_y/2, r_refdef.mindist, r_refdef.maxdist, false);
 	}
+	memcpy(r_refdef.m_projection_noclip, r_refdef.m_projection_std, sizeof(r_refdef.m_projection_noclip));	//GL Patch 771: a portal view's 3D sky ignores the door's oblique near plane
 
 	r_refdef.m_projection_view[2+4*0] *= 0.333;
 	r_refdef.m_projection_view[2+4*1] *= 0.333;
@@ -3295,10 +3394,73 @@ static struct vk_rendertarg *VK_PostProcessTarget(struct vk_rendertarg *source,
 	return target;
 }
 
+extern cvar_t r_scenedepth, r_scenedepth_drawn;	//FTESurf Patch 1230
+static void VK_SceneDepthDrawn(int v)
+{	//only on change: this runs every screen view
+	if (r_scenedepth_drawn.ival != v)
+		Cvar_ForceSetValue(&r_scenedepth_drawn, v);
+}
+
+/*FTESurf Patch 1230 (gl_rmain.c): rt/$lastgameviewdepth for CSQC passes after this view (cl_inventory.qc's aura).
+  GL renders the scene into it; here the scene target's own depth is copied into it, by a command buffer submitted
+  right after the scene's and so ahead of any CSQC target that samples it. False: nothing copied.*/
+static qboolean VK_SceneDepthKeep(const struct vk_rendertarg *rt)
+{
+	const VkPipelineStageFlags depthstages = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+	const VkPipelineStageFlags shaders = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+	const VkImageAspectFlags aspect = VKBE_DepthAspect();
+	VkCommandBufferBeginInfo begin = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+	VkImageCopy region = {{0}};
+	VkCommandBuffer cbuf;
+	uploadfmt_t fmt;
+	texid_t tex;
+	vk_image_t *dst;
+
+	switch (vk.depthformat)
+	{
+	case VK_FORMAT_D16_UNORM:			fmt = PTI_DEPTH16;		break;
+	case VK_FORMAT_X8_D24_UNORM_PACK32:	fmt = PTI_DEPTH24;		break;
+	case VK_FORMAT_D24_UNORM_S8_UINT:	fmt = PTI_DEPTH24_8;	break;
+	case VK_FORMAT_D32_SFLOAT:			fmt = PTI_DEPTH32;		break;
+	default:							return false;
+	}
+	//multisampled depth cannot be copied into a single-sampled texture
+	if ((rt->rpassflags & RP_MULTISAMPLE) || !rt->depth.image || rt->depth.layout != VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+		return false;
+	tex = R2D_RT_Configure("rt/$lastgameviewdepth", rt->width, rt->height, fmt, IF_NOMIPMAP|IF_CLAMP|IF_RENDERTARGET|IF_NOSRGB|IF_LINEAR);
+	dst = tex ? tex->vkimage : NULL;
+	if (!dst || dst->vkformat != vk.depthformat || dst->width != rt->width || dst->height != rt->height)
+		return false;
+
+	cbuf = VK_AllocFrameCBuf();
+	begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+	vkBeginCommandBuffer(cbuf, &begin);
+	set_image_layout(cbuf, rt->depth.image, aspect, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+		VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, depthstages,
+		VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+	set_image_layout(cbuf, dst->image, aspect, dst->layout, dst->layout == VK_IMAGE_LAYOUT_UNDEFINED ? 0 : VK_ACCESS_SHADER_READ_BIT,
+		shaders, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+	region.srcSubresource.aspectMask = region.dstSubresource.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+	region.srcSubresource.layerCount = region.dstSubresource.layerCount = 1;
+	region.extent.width = rt->width;
+	region.extent.height = rt->height;
+	region.extent.depth = 1;
+	vkCmdCopyImage(cbuf, rt->depth.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+	set_image_layout(cbuf, rt->depth.image, aspect, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT,
+		VK_PIPELINE_STAGE_TRANSFER_BIT, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+		VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, depthstages);
+	set_image_layout(cbuf, dst->image, aspect, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
+		VK_PIPELINE_STAGE_TRANSFER_BIT, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, VK_ACCESS_SHADER_READ_BIT, shaders);
+	dst->layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+	vkEndCommandBuffer(cbuf);
+	VK_Submit_Work(cbuf, VK_NULL_HANDLE, 0, VK_NULL_HANDLE, VK_NULL_HANDLE, NULL, NULL);
+	return true;
+}
+
 void	VK_R_RenderView				(void)
 {
 	extern unsigned int r_viewcontents;
-	struct vk_rendertarg *rt, *rtscreen = vk.rendertarg;
+	struct vk_rendertarg *rt, *rtscreen;
 	pxrect_t screenrect;
 	qboolean sampleexposure;
 	extern cvar_t r_fxaa, r_postprocess, r_projection, r_underwateroverlay;
@@ -3308,27 +3470,33 @@ void	VK_R_RenderView				(void)
 	extern cvar_t r_dither, v_shadows;
 	qboolean use_scene_gamma;
 	qboolean sourcebsp;
+	//GLR_RenderView's dofbo, a 3D view into a CSQC target; screenshot_mega's "megascreeny" is never one here
+	const char *dest = r_refdef.rt_destcolour[0].texname;
+	const qboolean rtview = *dest ? strcmp(dest, "megascreeny") != 0 : *r_refdef.rt_depth.texname != 0;
+	qboolean scenedepth, forcedtarget;
 
+	if (!rtview)
+		VK_SceneDepthDrawn(0);	//FTESurf Patch 1230: every screen view starts as "depth not written"
 	if (r_norefresh.value || !vid.fbpwidth || !vid.fbpheight)
 	{
 		VK_Set2D ();
 		return;
 	}
-	// A 3D view into a CSQC target (renderscene after VF_RT_DESTCOLOUR) is not implemented on Vulkan.
-	// Draw none rather than onto the screen; any 2D target stays bound.
-	if (*r_refdef.rt_destcolour[0].texname && strcmp(r_refdef.rt_destcolour[0].texname, "megascreeny"))
+	if (!rtview)
+		VKBE_RT2D_Release();	//one whose name was cleared without the backend call
+	else if (!VKBE_RT3D_Bind())
 	{
 		VK_Set2D ();
 		return;
 	}
-	VKBE_RT2D_Release();	//one whose name was cleared without the backend call
+	rtscreen = vk.rendertarg;
 
 	VKBE_Set2D(false);
-	sampleexposure = VKAE_Begin();
+	sampleexposure = !rtview && VKAE_Begin();
 
 	Surf_SetupFrame();
 
-	if (vid.vr && vid.vr->Render(VK_R_RenderEye))
+	if (!rtview && vid.vr && vid.vr->Render(VK_R_RenderEye))
 	{
 		VK_Set2D ();
 		return;
@@ -3412,7 +3580,12 @@ void	VK_R_RenderView				(void)
 
 	use_scene_gamma = V_UseSceneGamma();
 	custompostproc = NULL;
-	if (r_refdef.flags & RDF_NOWORLDMODEL)
+	if (rtview)
+	{	//GL draws these without post-processing, straight into the target
+		renderscale = 1;
+		r_refdef.flags &= ~(RDF_ALLPOSTPROC|RDF_RENDERSCALE);
+	}
+	else if (r_refdef.flags & RDF_NOWORLDMODEL)
 		renderscale = 1;	//with no worldmodel, this is probably meant to be transparent so make sure that there's no post-proc stuff messing up transparencies.
 	else
 	{
@@ -3498,7 +3671,18 @@ void	VK_R_RenderView				(void)
 	}
 	screenrect = r_refdef.pxrect;
 
-	if (renderscale != 1.0 || vk.multisamplebits != VK_SAMPLE_COUNT_1_BIT)
+	if (rtview)
+	{	//vrect is in the target's pixels (VK_Set2D gave CSQC its size)
+		const int w = rtscreen->width, h = rtscreen->height;
+		const int x = bound(0, (int)r_refdef.vrect.x, w), y = bound(0, (int)r_refdef.vrect.y, h);
+		r_refdef.pxrect.x = x;
+		r_refdef.pxrect.y = y;
+		r_refdef.pxrect.width = bound(0, (int)(r_refdef.vrect.x + r_refdef.vrect.width), w) - x;
+		r_refdef.pxrect.height = bound(0, (int)(r_refdef.vrect.y + r_refdef.vrect.height), h) - y;
+		r_refdef.pxrect.maxheight = h;
+		screenrect = r_refdef.pxrect;
+	}
+	else if (renderscale != 1.0 || vk.multisamplebits != VK_SAMPLE_COUNT_1_BIT)
 	{
 		r_refdef.flags |= RDF_RENDERSCALE;
 		if (renderscale < 0)
@@ -3511,8 +3695,14 @@ void	VK_R_RenderView				(void)
 	if (r_refdef.pxrect.width <= 0 || r_refdef.pxrect.height <= 0)
 		return;	//you're not allowed to do that, dude.
 
-	//FIXME: VF_RT_*
 	//FIXME: if we're meant to be using msaa, render the scene to an msaa target and then resolve.
+
+	//FTESurf Patch 1230 (gl_rmain.c's fbdepth): r_scenedepth keeps this view's depth, so it goes through a target
+	//even when nothing else needs one. Not with MSAA: VK_SceneDepthKeep cannot copy multisampled depth.
+	scenedepth = !rtview && r_scenedepth.ival && !(r_refdef.flags & RDF_NOWORLDMODEL) && vk.multisamplebits == VK_SAMPLE_COUNT_1_BIT;
+	forcedtarget = scenedepth && !(r_refdef.flags & RDF_RENDERSCALE);
+	if (forcedtarget)
+		r_refdef.flags |= RDF_RENDERSCALE;
 
 	postproc_buf = 0;
 	if (r_refdef.flags & (RDF_ALLPOSTPROC|RDF_RENDERSCALE|RDF_SCENEGAMMA))
@@ -3537,7 +3727,7 @@ void	VK_R_RenderView				(void)
 				(rt->rpassflags & RP_FP16) ? "fp16" : "non-fp16");
 	}
 
-	if (!(r_refdef.flags & RDF_NOWORLDMODEL) && VK_R_RenderScene_Cubemap(rt))
+	if (!rtview && !(r_refdef.flags & RDF_NOWORLDMODEL) && VK_R_RenderScene_Cubemap(rt))
 	{
 	}
 	else
@@ -3569,7 +3759,14 @@ void	VK_R_RenderView				(void)
 			vkCmdSetScissor(vk.rendertarg->cbuf, 0, countof(scissor), scissor);
 		}
 
-		if (!vk.rendertarg->depthcleared)
+		if (rtview)
+		{	//GL's R_Clear(fbo): all of the target's depth, and its colour too under r_clear
+			VkClearAttachment clr[2] = {{VK_IMAGE_ASPECT_DEPTH_BIT, 0, {.depthStencil = {1, 0}}},
+										{VK_IMAGE_ASPECT_COLOR_BIT, 0, {.color = {.float32 = {0, 0, 0, 1}}}}};
+			VkClearRect rect = {{{0, 0}, {rtscreen->width, rtscreen->height}}, 0, 1};
+			vkCmdClearAttachments(vk.rendertarg->cbuf, r_clear.ival ? 2 : 1, clr, 1, &rect);
+		}
+		else if (!vk.rendertarg->depthcleared)
 		{
 			VkClearAttachment clr;
 			VkClearRect rect;
@@ -3596,7 +3793,7 @@ void	VK_R_RenderView				(void)
 //			if (cl.worldmodel)
 //				P_DrawParticles ();
 //		}
-		if (vk_draw_census.ival && !r_refdef.recurse && !(r_refdef.flags & RDF_NOWORLDMODEL))
+		if (vk_draw_census.ival && !rtview && !r_refdef.recurse && !(r_refdef.flags & RDF_NOWORLDMODEL))
 		{
 			extern unsigned int r_vs_frames, r_vs_views[R_MAX_RECURSE];
 			double vst0;
@@ -3617,6 +3814,10 @@ void	VK_R_RenderView				(void)
 
 		if (rt != rtscreen)
 			VKBE_RT_End(rt);
+		//as GL, not when target views could not match this camera (the underwater wobble)
+		if (scenedepth && rt != rtscreen && !((r_refdef.flags & RDF_UNDERWATER) && !(r_refdef.flags & RDF_WATERWARP) && !sourcebsp) &&
+			VK_SceneDepthKeep(rt))
+			VK_SceneDepthDrawn(1);
 	}
 
 	if (r_refdef.flags & RDF_ALLPOSTPROC)
@@ -3761,6 +3962,8 @@ void	VK_R_RenderView				(void)
 		if (R2D_Flush)
 			R2D_Flush();
 	}
+	if (forcedtarget)
+		r_refdef.flags &= ~RDF_RENDERSCALE;	//a second renderscene without clearscene decides afresh
 	VKBE_RenderToTextureUpdate2d(false);	// $sourcecolour back to CSQC's VF_RT_SOURCECOLOUR, or none
 	if (sampleexposure)
 		VKAE_Copy(rtscreen, rtscreen, screenrect.x, screenrect.y, screenrect.width, screenrect.height);

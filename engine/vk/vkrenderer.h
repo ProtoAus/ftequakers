@@ -281,6 +281,7 @@ struct vk_rendertarg
 	VkSemaphore presentsemaphore;
 	qboolean firstuse;
 	qboolean externalimage;
+	qboolean sampleddepth;	//depth is a CSQC texture's: DEPTH_STENCIL_READ_ONLY_OPTIMAL outside the pass (VKBE_RT_Begin/End)
 
 	struct vk_rendertarg *prevtarg;
 };
@@ -624,6 +625,8 @@ void	VKBE_RenderToTextureUpdate2d(qboolean destchanged);
 struct vk_rendertarg *VKBE_RT2D_Bound(void);	//the CSQC 2D target being drawn into, or NULL
 void	VKBE_RT2D_Release(void);			//end a CSQC 2D target QC left bound (frame end)
 void	VKBE_RT2D_Forget(texid_t tex);		//tex's image is being replaced or destroyed
+qboolean VKBE_RT3D_Bind(void);			//bind rt_destcolour[0] (+rt_depth) for a 3D view; false: draw none
+VkImageAspectFlags VKBE_DepthAspect(void);	//vk.depthformat's aspects, for layout barriers
 void	VK_Set2D(void);
 VkRenderPass VK_GetRenderPass(int pass);
 

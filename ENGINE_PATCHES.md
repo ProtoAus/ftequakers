@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2155 — Vulkan: portal views and 3D views into render targets
+
+**Problem.** Vulkan filled `$refraction` with an ordinary refraction capture for portal surfaces instead of the view through the linked portal, and a CSQC 3D view into a named render target drew nothing, so the inventory aura could not work on Vulkan.
+
+**Change.** Render the view through the linked portal into a per-recursion target (OpenGL's budget, recursion limit and portal-door fixes: mesh rebuild, far-side areas, portal 3D skies), and skip those portals in the legacy paint-over loop. Implement 3D views into named targets with sampled depth targets and `r_scenedepth` / `r_scenedepth_drawn`; embed the aura programs; report `FTESURF_RENDERTARGETS_3D` (true on Vulkan without MSAA). The game's aura asks for it (WOS commit with this patch).
+
+**Verified.** The aura draws on Vulkan in the player editor's preview, 0.61/255 from GL, validation clean; the 2D render-target sequence still matches GL (HUD cache 534/3980 redraws/pastes against GL's 538/4010). Linked portal doors on surf_kitsune and bhop_canals look as before and as GL at the tested poses (the old paint-over already drew those acceptably); a pose where only the new path differs was not found, so the portal half is shown not to regress rather than shown to fix a scene.
+
 ## Patch 2154 — Vulkan: FTE's stock programs at OpenGL parity; wireframe materials
 
 **Problem.** FTE's stock Vulkan programs (GoldSrc/Quake world and models, sprites, skies, 2D, water styles, shadow depth) ignored OpenGL arguments: masked model textures, flowing textures, team and vertex colours, sprite doubling, sky fog/rotation/exposure, `r_waterstyle` 2/3. Source `$wireframe` materials drew filled on Vulkan (surf_666's grid covered the sky in flat grey).

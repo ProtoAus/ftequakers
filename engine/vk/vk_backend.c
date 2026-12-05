@@ -48,6 +48,7 @@
 extern cvar_t r_shadow_realtime_world_lightmaps;
 extern cvar_t gl_overbright;
 extern cvar_t r_portalrecursion;
+extern cvar_t r_portalareas;
 
 extern cvar_t r_polygonoffset_shadowmap_offset, r_polygonoffset_shadowmap_factor;
 extern cvar_t r_wireframe;
@@ -675,6 +676,7 @@ typedef struct
 
 	struct vk_rendertarg rt_reflection;
 	struct vk_rendertarg rt_refraction;
+	struct vk_rendertarg rt_portal[R_MAX_RECURSE];	//the view through a `portalfbo` portal, per level of the view holding it
 	texid_t tex_refraction;	//separate from rt_reflection, because $reasons
 	texid_t tex_ripplemap;
 
@@ -2084,6 +2086,11 @@ void VKBE_Shutdown(void)
 	// not leave these targets for the next VKBE_Init memset to forget.
 	VKBE_RT_Destroy(&shaderstate.rt_reflection);
 	VKBE_RT_Destroy(&shaderstate.rt_refraction);
+	{
+		int i;
+		for (i = 0; i < R_MAX_RECURSE; i++)
+			VKBE_RT_Destroy(&shaderstate.rt_portal[i]);
+	}
 }
 
 static texid_t SelectPassTexture(const shaderpass_t *pass)
@@ -6066,6 +6073,8 @@ void VKBE_RT_Gen(struct vk_rendertarg *targ, vk_image_t *colour, uint32_t width,
 		DebugSetName(VK_OBJECT_TYPE_IMAGE, (uint64_t)targ->mscolour.image, "RT MS Colour");
 		VK_AllocateBindImageMemory(&targ->mscolour, true);
 	}
+	else
+		depth_imginfo.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;	//vk_init.c VK_SceneDepthKeep copies the scene's
 	VkAssert(vkCreateImage(vk.device, &depth_imginfo, vkallocationcb, &targ->depth.image));
 	DebugSetName(VK_OBJECT_TYPE_IMAGE, (uint64_t)targ->depth.image,
 		targ == &shaderstate.rt_reflection ? "Water Reflection Depth" :
@@ -6375,6 +6384,13 @@ void VKBE_RT_Gen_Cube(struct vk_rendertarg_cube *targ, uint32_t size, qboolean c
 	clearvalues[1].depthStencil.depth = 1;
 }
 
+VkImageAspectFlags VKBE_DepthAspect(void)
+{	//layout barriers on a combined depth/stencil image name both aspects
+	if (vk.depthformat == VK_FORMAT_D16_UNORM_S8_UINT || vk.depthformat == VK_FORMAT_D24_UNORM_S8_UINT || vk.depthformat == VK_FORMAT_D32_SFLOAT_S8_UINT)
+		return VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+	return VK_IMAGE_ASPECT_DEPTH_BIT;
+}
+
 // Ordinary offscreen targets own the colour texture later passes sample.
 // Cube faces, imported VR images and the swapchain are tracked separately.
 static qboolean BE_RTSampledColour(const struct vk_rendertarg *targ)
@@ -6439,14 +6455,14 @@ void VKBE_RT_Begin(struct vk_rendertarg *targ)
 		const VkPipelineStageFlags attachment = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
 		const VkPipelineStageFlags shaders = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
 		const VkAccessFlags colouraccess = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+		const VkPipelineStageFlags depthstages = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+		const VkAccessFlags depthaccess = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
 		set_image_layout(targ->cbuf, targ->colour.image, VK_IMAGE_ASPECT_COLOR_BIT, targ->colour.layout,
 			targ->colour.layout == VK_IMAGE_LAYOUT_UNDEFINED ? 0 : VK_ACCESS_SHADER_READ_BIT,
 			shaders, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, colouraccess, attachment);
 		targ->colour.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
 		if (begin.renderPass == VK_GetRenderPass(RP_FULLCLEAR | targ->rpassflags))
 		{
-			const VkPipelineStageFlags depthstages = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
-			const VkAccessFlags depthaccess = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
 			VkImageAspectFlags aspect = VK_IMAGE_ASPECT_DEPTH_BIT;
 			if (vk.depthformat == VK_FORMAT_D16_UNORM_S8_UINT || vk.depthformat == VK_FORMAT_D24_UNORM_S8_UINT || vk.depthformat == VK_FORMAT_D32_SFLOAT_S8_UINT)
 				aspect |= VK_IMAGE_ASPECT_STENCIL_BIT;
@@ -6455,6 +6471,10 @@ void VKBE_RT_Begin(struct vk_rendertarg *targ)
 				VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, depthaccess, depthstages);
 			begin.renderPass = VK_GetRenderPass(RP_FULLCLEAR | RP_ATTACHMENTS_READY | targ->rpassflags);
 		}
+		else if (targ->sampleddepth && targ->depth.layout != VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+			set_image_layout(targ->cbuf, targ->depth.image, VKBE_DepthAspect(), targ->depth.layout,
+				targ->depth.layout == VK_IMAGE_LAYOUT_UNDEFINED ? 0 : VK_ACCESS_SHADER_READ_BIT, shaders | depthstages,
+				VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, depthaccess, depthstages);	//the resumed pass loads it there
 		targ->depth.layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
 	}
 	vkCmdBeginRenderPass(targ->cbuf, &begin, VK_SUBPASS_CONTENTS_INLINE);
@@ -6509,6 +6529,15 @@ void VKBE_RT_End(struct vk_rendertarg *targ)
 				VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
 		targ->colour.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 	}
+	if (targ->sampleddepth)
+	{
+		set_image_layout(targ->cbuf, targ->depth.image, VKBE_DepthAspect(),
+			VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+			VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+			VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+			VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+		targ->depth.layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+	}
 	if (vk.frame && vk.frame->profiletarget == targ)
 	{
 		vkCmdWriteTimestamp(targ->cbuf, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, vk.frame->profilepool, 3);
@@ -6529,15 +6558,20 @@ void VKBE_RT_End(struct vk_rendertarg *targ)
   the 2D goes into texture `name` (R2D_RT_Configure). Each such texture gets a cached framebuffer around its own
   image, loaded and never cleared (feedback effects keep what they drew). All share one depth image as large as the
   largest; 2D never tests or writes depth. Like the post-process targets, a target records into its own command
-  buffer, submitted when it ends: ahead of the frame's main buffer, so a chain may read only its own earlier targets
-  and finished textures, never this frame's scene.*/
+  buffer, submitted when it ends: ahead of the frame's main buffer, so a chain may read its own earlier targets,
+  finished textures and what earlier-submitted buffers drew (this frame's scene target and rt/$lastgameviewdepth),
+  never what the main buffer recorded.
+  A 3D view into a target (VKBE_RT3D_Bind, GLR_RenderView's dofbo) draws into the same kind of entry, keyed also by
+  its VF_RT_DEPTH texture, which then is the framebuffer's depth (rt.sampleddepth); 2D carries on into that entry.*/
 struct vk_rt2d_s
 {
 	struct vk_rt2d_s *next;
 	texid_t tex;		//NULL: free. Cleared by VKBE_RT2D_Forget before the texture's image goes, so never stale
+	texid_t depthtex;	//NULL: the shared depth. Forgotten like tex
 	VkImage image;		//the tex->vkimage->image the framebuffer wraps
+	VkImage depthimage;	//and depthtex's
 	unsigned int depthgen;
-	struct vk_rendertarg rt;	//rt.depth stays empty: the shared depth is not the target's
+	struct vk_rendertarg rt;	//rt.depth: depthtex's image through a view of its own, else empty
 };
 static struct
 {
@@ -6555,16 +6589,18 @@ struct vk_rendertarg *VKBE_RT2D_Bound(void)
 static void VKBE_RT2D_Purge(struct vk_rt2d_s *e)
 {
 	struct vkbe_rtpurge *purge;
-	if (e->rt.framebuffer || e->rt.colour.view)
+	if (e->rt.framebuffer || e->rt.colour.view || e->rt.depth.view)
 	{	//a command buffer of this frame may still use them
 		purge = VK_AtFrameEnd(VKBE_RT_Purge, NULL, sizeof(*purge));
 		memset(purge, 0, sizeof(*purge));
 		purge->framebuffer = e->rt.framebuffer;
-		purge->colour.view = e->rt.colour.view;	//the image is the texture's
+		purge->colour.view = e->rt.colour.view;	//the images are the textures'
+		purge->depth.view = e->rt.depth.view;
 	}
 	e->rt.framebuffer = VK_NULL_HANDLE;
 	e->rt.colour.view = VK_NULL_HANDLE;
-	e->image = VK_NULL_HANDLE;
+	e->rt.depth.view = VK_NULL_HANDLE;
+	e->image = e->depthimage = VK_NULL_HANDLE;
 }
 
 static void VKBE_RT2D_End(void)
@@ -6579,6 +6615,22 @@ static void VKBE_RT2D_End(void)
 	VKBE_RT_End(&e->rt);
 	if (e->tex && e->tex->vkimage && e->tex->vkimage->image == e->image)
 		e->tex->vkimage->layout = e->rt.colour.layout;	//SHADER_READ_ONLY_OPTIMAL, for the descriptors
+	if (e->depthtex && e->depthtex->vkimage && e->depthtex->vkimage->image == e->depthimage)
+		e->depthtex->vkimage->layout = e->rt.depth.layout;	//DEPTH_STENCIL_READ_ONLY_OPTIMAL
+}
+
+static void VKBE_RT2D_Begin(struct vk_rt2d_s *e)
+{
+	VKBE_RT2D_End();
+	e->rt.colour.layout = e->tex->vkimage->layout;
+	if (e->depthtex)
+		e->rt.depth.layout = e->depthtex->vkimage->layout;
+	e->rt.restartinfo.renderPass = VK_GetRenderPass(RP_RESUME | e->rt.rpassflags);	//looked up each time: passes are rebuilt with the swapchain
+	VKBE_RT_Begin(&e->rt);
+	e->tex->vkimage->layout = e->rt.colour.layout;	//COLOR_ATTACHMENT_OPTIMAL until the target ends
+	if (e->depthtex)
+		e->depthtex->vkimage->layout = e->rt.depth.layout;
+	vk_rt2d.active = e;
 }
 
 static qboolean VKBE_RT2D_Depth(uint32_t width, uint32_t height)
@@ -6669,9 +6721,11 @@ static qboolean VKBE_RT2D_Depth(uint32_t width, uint32_t height)
 }
 
 //NULL refuses the switch: no texture or image yet, not made renderable (VK_LoadTextureMips), or no render pass for it.
-static struct vk_rt2d_s *VKBE_RT2D_Prepare(texid_t tex)
+//depthtex, a depth target (vk_init.c VK_LoadDepthTarget) of tex's size, becomes the depth; else the shared one.
+static struct vk_rt2d_s *VKBE_RT2D_Prepare(texid_t tex, texid_t depthtex)
 {
 	vk_image_t *img = tex ? tex->vkimage : NULL;
+	vk_image_t *dimg = depthtex ? depthtex->vkimage : NULL;
 	struct vk_rt2d_s *e, *spare = NULL;
 	uint32_t flags;
 	VkImageViewCreateInfo ivci = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
@@ -6687,18 +6741,22 @@ static struct vk_rt2d_s *VKBE_RT2D_Prepare(texid_t tex)
 		flags = RP_FP16;
 	else
 		return NULL;
-	if (!VKBE_RT2D_Depth(img->width, img->height))
+	if (dimg && (!dimg->image || !(dimg->usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) ||
+		dimg->vkformat != vk.depthformat || dimg->width != img->width || dimg->height != img->height))
+		depthtex = NULL, dimg = NULL;	//as GL's depth renderbuffer fallback
+	if (!dimg && !VKBE_RT2D_Depth(img->width, img->height))
 		return NULL;
 
 	for (e = vk_rt2d.list; e; e = e->next)
 	{
-		if (e->tex == tex)
+		if (e->tex == tex && e->depthtex == depthtex)
 			break;
 		if (!e->tex && !spare)
 			spare = e;
 	}
-	if (e && e->rt.framebuffer && e->image == img->image && e->depthgen == vk_rt2d.depthgen &&
-		e->rt.rpassflags == flags && e->rt.width == img->width && e->rt.height == img->height)
+	if (e && e->rt.framebuffer && e->image == img->image && e->rt.rpassflags == flags &&
+		e->rt.width == img->width && e->rt.height == img->height &&
+		(dimg ? e->depthimage == dimg->image : e->depthgen == vk_rt2d.depthgen))
 		return e;
 	if (!e)
 	{
@@ -6713,7 +6771,7 @@ static struct vk_rt2d_s *VKBE_RT2D_Prepare(texid_t tex)
 	else if (e == vk_rt2d.active)
 		VKBE_RT2D_End();	//rebuilt below (its depth was replaced): the caller begins it again
 	VKBE_RT2D_Purge(e);
-	e->tex = NULL;
+	e->tex = e->depthtex = NULL;
 	memset(&e->rt, 0, sizeof(e->rt));
 
 	ivci.image = img->image;
@@ -6731,9 +6789,21 @@ static struct vk_rt2d_s *VKBE_RT2D_Prepare(texid_t tex)
 		e->rt.colour.view = VK_NULL_HANDLE;
 		return NULL;
 	}
+	if (dimg)
+	{
+		ivci.image = dimg->image;
+		ivci.format = dimg->vkformat;
+		ivci.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;	//as VKBE_RT_Gen's depth views
+		if (vkCreateImageView(vk.device, &ivci, vkallocationcb, &e->rt.depth.view) != VK_SUCCESS)
+		{
+			e->rt.depth.view = VK_NULL_HANDLE;
+			VKBE_RT2D_Purge(e);
+			return NULL;
+		}
+	}
 
 	attachments[0] = e->rt.colour.view;
-	attachments[1] = vk_rt2d.depth.view;	//may be larger than the target, which framebuffers allow
+	attachments[1] = dimg ? e->rt.depth.view : vk_rt2d.depth.view;	//the shared one may be larger, which framebuffers allow
 	fbinfo.renderPass = VK_GetRenderPass(RP_RESUME | flags);
 	fbinfo.attachmentCount = countof(attachments);
 	fbinfo.pAttachments = attachments;
@@ -6750,6 +6820,18 @@ static struct vk_rt2d_s *VKBE_RT2D_Prepare(texid_t tex)
 	e->tex = tex;
 	e->image = img->image;
 	e->depthgen = vk_rt2d.depthgen;
+	if (dimg)
+	{
+		e->depthtex = depthtex;
+		e->depthimage = dimg->image;
+		e->rt.sampleddepth = true;	//VKBE_RT_Begin/End do its layouts
+		e->rt.depth.image = dimg->image;
+		e->rt.depth.vkformat = dimg->vkformat;
+		e->rt.depth.width = dimg->width;
+		e->rt.depth.height = dimg->height;
+		e->rt.depth.layers = e->rt.depth.mipcount = 1;
+		e->rt.depth.type = PTI_2D;
+	}
 	e->rt.width = img->width;
 	e->rt.height = img->height;
 	e->rt.rpassflags = flags;
@@ -6773,6 +6855,7 @@ void VKBE_RenderToTextureUpdate2d(qboolean destchanged)
 	const char *name = r_refdef.rt_destcolour[0].texname;
 	unsigned int width, height;
 	struct vk_rt2d_s *e, *was = vk_rt2d.active;
+	texid_t tex;
 
 	if (!destchanged)
 	{	//GL also points its reflectcube at the default envmap here; this backend has no such state
@@ -6793,7 +6876,9 @@ void VKBE_RenderToTextureUpdate2d(qboolean destchanged)
 	//e.g. CSQC_RendererRestarted). A refused switch leaves the draws where they were going.
 	if (!vk.frame || (vk.rendertarg != vk.frame->backbuf && !VKBE_RT2D_Bound()))
 		return;
-	e = VKBE_RT2D_Prepare(R2D_RT_GetTexture(name, &width, &height));
+	tex = R2D_RT_GetTexture(name, &width, &height);
+	//2D ignores depth, so it stays in the entry a 3D view into the same texture left bound
+	e = VKBE_RT2D_Prepare(tex, (was && was->tex == tex) ? was->depthtex : NULL);
 	if (!e)
 	{
 		static qboolean warned;
@@ -6807,15 +6892,44 @@ void VKBE_RenderToTextureUpdate2d(qboolean destchanged)
 		return;
 	}
 	if (e != vk_rt2d.active)
-	{
-		VKBE_RT2D_End();
-		e->rt.colour.layout = e->tex->vkimage->layout;
-		e->rt.restartinfo.renderPass = VK_GetRenderPass(RP_RESUME | e->rt.rpassflags);	//looked up each time: passes are rebuilt with the swapchain
-		VKBE_RT_Begin(&e->rt);
-		e->tex->vkimage->layout = e->rt.colour.layout;	//COLOR_ATTACHMENT_OPTIMAL until the target ends
-		vk_rt2d.active = e;
-	}
+		VKBE_RT2D_Begin(e);
 	VK_Set2D();
+}
+
+qboolean VKBE_RT3D_Bind(void)
+{
+	const char *name = r_refdef.rt_destcolour[0].texname;
+	unsigned int cw, ch, dw, dh;
+	texid_t col, depth = NULL;
+	struct vk_rt2d_s *e;
+	static qboolean warned;
+
+	if (!vk.frame || (vk.rendertarg != vk.frame->backbuf && !VKBE_RT2D_Bound()))
+		return false;
+	col = *name ? R2D_RT_GetTexture(name, &cw, &ch) : NULL;
+	if (col && *r_refdef.rt_depth.texname)
+	{
+		depth = R2D_RT_GetTexture(r_refdef.rt_depth.texname, &dw, &dh);
+		if (depth && (dw != cw || dh != ch))
+		{
+			Con_Printf("RT: destcolour and depth render targets are of different sizes\n");	//GLR_RenderView's
+			depth = NULL;
+		}
+	}
+	e = col ? VKBE_RT2D_Prepare(col, depth) : NULL;
+	if (!e)
+	{
+		if (!warned)
+		{
+			warned = true;
+			Con_Printf(CON_WARNING "Vulkan: cannot draw a 3D view into render target \"%s\" (only configured RGBA8 and RGBA16F targets, not depth alone)\n",
+				*name ? name : r_refdef.rt_depth.texname);
+		}
+		return false;
+	}
+	if (e != vk_rt2d.active)
+		VKBE_RT2D_Begin(e);
+	return true;
 }
 
 void VKBE_RT2D_Release(void)
@@ -6831,13 +6945,12 @@ void VKBE_RT2D_Forget(texid_t tex)
 	struct vk_rt2d_s *e;
 	for (e = vk_rt2d.list; e; e = e->next)
 	{
-		if (e->tex != tex)
+		if (e->tex != tex && e->depthtex != tex)
 			continue;
 		if (e == vk_rt2d.active)
 			VKBE_RT2D_Release();
 		VKBE_RT2D_Purge(e);
-		e->tex = NULL;
-		return;
+		e->tex = e->depthtex = NULL;
 	}
 }
 
@@ -6853,6 +6966,8 @@ static void VKBE_RT2D_Shutdown(void)
 			vkDestroyFramebuffer(vk.device, e->rt.framebuffer, vkallocationcb);
 		if (e->rt.colour.view)
 			vkDestroyImageView(vk.device, e->rt.colour.view, vkallocationcb);
+		if (e->rt.depth.view)
+			vkDestroyImageView(vk.device, e->rt.depth.view, vkallocationcb);
 		Z_Free(e);
 	}
 	VK_DestroyVkTexture(&vk_rt2d.depth);
@@ -6870,6 +6985,7 @@ static void BE_WaterViewport(pxrect_t rect)
 // The scene is paused exactly once around the sampled offscreen targets.
 // Record into its command buffer so draw A reads capture A before B can
 // overwrite it. Leave independent RTT, bloom and cube passes on their own path.
+// Type 0 is a portal's view (BE_GeneratePortalView), which may nest inside another capture.
 static void BE_WaterCapture(struct vk_rendertarg *targ, batch_t *batch, int type, qboolean reflectnoents, qbyte *waterpvs, qboolean sourcewater, qboolean sharedwater)
 {
 	struct vk_rendertarg *scene = vk.rendertarg;
@@ -6887,7 +7003,7 @@ static void BE_WaterCapture(struct vk_rendertarg *targ, batch_t *batch, int type
 	const qboolean msaa = (targ->rpassflags & RP_MULTISAMPLE) != 0;
 	const unsigned int kind = type != 1;
 	const unsigned int query = 4 + kind*2;
-	const qboolean profile = vk.frame && vk.frame->profileactive && !(vk.frame->profilewatermask & (1u << kind));
+	const qboolean profile = type && vk.frame && vk.frame->profileactive && !(vk.frame->profilewatermask & (1u << kind));
 	double start = 0;
 
 	if (profile)
@@ -6898,7 +7014,7 @@ static void BE_WaterCapture(struct vk_rendertarg *targ, batch_t *batch, int type
 	}
 	if (r_capturelog.ival && !r_refdef.recurse)
 		Con_Printf("[capture] VK %s target %ux%u, %u samples, depth=%u\n",
-			kind ? "refract" : "reflect", targ->width, targ->height,
+			!type ? "portal" : kind ? "refract" : "reflect", targ->width, targ->height,
 			msaa ? (unsigned int)vk.multisamplebits : 1, type == 3);
 	// Wait for prior draws sampling the targets, even when clearing both.
 	if (vk.depthformat == VK_FORMAT_D16_UNORM_S8_UINT || vk.depthformat == VK_FORMAT_D24_UNORM_S8_UINT || vk.depthformat == VK_FORMAT_D32_SFLOAT_S8_UINT)
@@ -6924,6 +7040,9 @@ static void BE_WaterCapture(struct vk_rendertarg *targ, batch_t *batch, int type
 	shaderstate.rc.activepipeline = VK_NULL_HANDLE;
 	VKBE_SelectMode(shaderstate.mode);
 	vkCmdBeginRenderPass(cmd, &begin, VK_SUBPASS_CONTENTS_INLINE);
+	// A portal inside this view pauses it and resumes with restartinfo, which VKBE_RT_Gen left clearing
+	targ->restartinfo.renderPass = VK_GetRenderPass(RP_RESUME | targ->rpassflags);
+	targ->restartinfo.clearValueCount = 0;
 	BE_WaterViewport(r_refdef.pxrect);
 	R_DrawPortal(batch, cl.worldmodel->batches, NULL, type, reflectnoents, waterpvs, sourcewater, sharedwater);
 	if (R2D_Flush)
@@ -7032,6 +7151,53 @@ static qboolean BE_WaterKey(batch_t *batch, struct vk_water_key *key)
 	return DotProduct(r_refdef.vieworg, key->plane.normal) - key->plane.dist >= -r_refdef.mindist;
 }
 
+/* GLBE_GenerateBatchTextures' SHADER_HASPORTAL branch: $refraction is the view through the link, rendered into
+   this level's own target, recorded into the current command buffer, which may be another capture's. False skips
+   the batch, as GL does for a portal over the recursion limit or outside the budget (it renders closed). */
+static qboolean BE_GeneratePortalView(batch_t *batch, shader_t *bs)
+{
+	struct vk_rendertarg *scene = vk.rendertarg;
+	struct vk_rendertarg *targ;
+	const int level = r_refdef.recurse;
+	const float scale = min(1, bs->portalfboscale);
+	VkMemoryBarrier resume = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+	const VkPipelineStageFlags stages = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+		VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+	float oldil;
+	int oldbem;
+
+	if (level >= r_portalrecursion.ival || level >= R_MAX_RECURSE-1 || !cl.worldmodel)
+		return false;
+	if (shaderstate.mode != BEM_STANDARD && shaderstate.mode != BEM_DEPTHDARK)
+		return false;
+#ifdef GLQUAKE	//the budget (gl_rmain.c) also refuses a portal behind the eye, past its fade or outside the PVS
+	if (!GLR_PortalWouldDraw(batch))
+		return false;
+#endif
+	if (!batch->mesh || batch->meshes == batch->firstmesh || !batch->mesh[batch->firstmesh])
+		return false;
+	oldbem = shaderstate.mode;
+	oldil = shaderstate.identitylighting;
+	targ = &shaderstate.rt_portal[level];
+
+	if (R2D_Flush)
+		R2D_Flush();
+	vkCmdEndRenderPass(scene->cbuf);
+	VKBE_RT_Gen(targ, NULL, max(1, (int)(vid.fbpwidth * scale)), max(1, (int)(vid.fbpheight * scale)), true, RT_IMAGEFLAGS);
+	BE_WaterCapture(targ, batch, 0, false, NULL, false, false);
+	resume.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+	resume.dstAccessMask = resume.srcAccessMask | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
+	vkCmdPipelineBarrier(scene->cbuf, stages, stages, 0, 1, &resume, 0, NULL, 0, NULL);
+	shaderstate.rc.activepipeline = VK_NULL_HANDLE;
+	vkCmdBeginRenderPass(scene->cbuf, &scene->restartinfo, VK_SUBPASS_CONTENTS_INLINE);
+	BE_WaterViewport(r_refdef.pxrect);
+
+	shaderstate.tex_refraction = &targ->q_colour;
+	VKBE_SelectMode(oldbem);
+	shaderstate.identitylighting = oldil;
+	return true;
+}
+
 static qboolean BE_GenerateRefraction(batch_t *batch, shader_t *bs)
 {
 	extern cvar_t r_refract_fbo, r_waterforcereflectentities, r_reflectmultisample, r_watertargetsize;
@@ -7044,6 +7210,8 @@ static qboolean BE_GenerateRefraction(batch_t *batch, shader_t *bs)
 	batch_t *shared = NULL;
 	float oldil;
 	int oldbem;
+	if (bs->flags & SHADER_HASPORTAL)
+		return BE_GeneratePortalView(batch, bs);
 	//these flags require rendering some view as an fbo
 	if (r_refdef.recurse)
 		return false;
@@ -7303,8 +7471,17 @@ static void BE_SubmitMeshesSortList(batch_t *sortlist)
 		}
 
 		if ((batch->shader->flags & (SHADER_HASREFLECT | SHADER_HASREFRACT | SHADER_HASRIPPLEMAP)) && shaderstate.mode != BEM_WIREFRAME)
+		{
 			if (!BE_GenerateRefraction(batch, batch->shader))
 				continue;
+			//GL Patch 220: a capture's scene refilled the mesh alias batches share (a portal door is one)
+			if (batch->buildmeshes)
+			{
+				batch->buildmeshes(batch);
+				if (!batch->mesh || batch->meshes == batch->firstmesh)
+					continue;
+			}
+		}
 
 		if (rigid && batch->buildmeshes == R_GAlias_DrawBatch && batch->meshes - batch->firstmesh == 1 &&
 			batch->ent && batch->ent->model && (batch->ent->model->engineflags & MDLF_SOURCEPITCH) &&
@@ -7470,12 +7647,16 @@ static void R_DrawPortal(batch_t *batch, batch_t **blist, batch_t *depthmasklist
 	refdef_t oldrefdef;
 	vec3_t r;
 	int i;
-	mesh_t *mesh = batch->mesh[batch->firstmesh];
+	mesh_t *mesh = batch->mesh ? batch->mesh[batch->firstmesh] : NULL;	//an alias batch that built nothing has none
 	pvsbuffer_t newvis;
 	float ivmat[16], trmat[16];
+	const qboolean portal = !portaltype;
+	qboolean portalview;
 
 	if (r_refdef.recurse >= R_MAX_RECURSE-1)
 		return;
+	//BE_GeneratePortalView's own target, not the legacy loop's paint-over into the scene
+	portalview = portal && vk.rendertarg == &shaderstate.rt_portal[r_refdef.recurse];
 
 	if (!mesh || !mesh->xyz_array || !mesh->numvertexes)
 		return;
@@ -7531,10 +7712,13 @@ static void R_DrawPortal(batch_t *batch, batch_t **blist, batch_t *depthmasklist
 	oldrefdef = r_refdef;
 	r_refdef.recurse+=1;
 
-	// Capture targets are independent of the primary view's 3D-sky result.
-	if (sourcewater || portaltype == 1)
+	// Capture targets are independent of the primary view's 3D-sky result;
+	// a portal's view draws its own 3D sky (VKBE_DrawWorld), as on GL.
+	if (sourcewater || portaltype == 1 || portalview)
 		r_refdef.flags &= ~RDF_SKIPSKY;
 	r_refdef.capturekind = portaltype;
+	if (portalview)
+		r_refdef.insideportal = true;
 	if (portaltype == 1)
 	{
 		// Source water without $reflectentities draws only world geometry in
@@ -7790,6 +7974,9 @@ static void R_DrawPortal(batch_t *batch, batch_t **blist, batch_t *depthmasklist
 
 	VKBE_SelectEntity(&r_worldentity);
 
+	//GL Patch 287: the far side's areas, not the near view's latched ones (restored with oldrefdef)
+	if (portal && r_portalareas.ival)
+		r_refdef.areabitsknown = false;
 	Surf_SetupFrame();
 	Surf_DrawWorld();
 	//FIXME: just call Surf_DrawWorld instead?
@@ -7835,6 +8022,9 @@ static void BE_SubmitMeshesPortals(batch_t **worldlist, batch_t *dynamiclist)
 			for (batch = i?dynamiclist:worldlist[SHADER_SORT_PORTAL]; batch; batch = batch->next)
 			{
 				if (batch->meshes == batch->firstmesh)
+					continue;
+				//paints itself from the sort list (BE_GeneratePortalView), as GL Patch 210
+				if (batch->shader && (batch->shader->flags & SHADER_HASPORTAL))
 					continue;
 
 				if (batch->buildmeshes)
@@ -7895,6 +8085,12 @@ void VKBE_SubmitMeshes (batch_t **worldbatches, batch_t **blist, int first, int 
 			R_SkyboxSortBegin();
 		if (worldbatches)
 		{
+#ifdef GLQUAKE
+			//GLBE_SubmitMeshes: this level's portal budget, before its sort lists ask GLR_PortalWouldDraw
+			if (i == SHADER_SORT_PORTAL && shaderstate.mode == BEM_STANDARD && r_refdef.recurse < r_portalrecursion.ival &&
+				(worldbatches[i] || blist[i]))
+				GLR_PortalBudgetBegin(worldbatches, blist[i]);
+#endif
 			if (i == SHADER_SORT_PORTAL  && !r_refdef.recurse)
 				BE_SubmitMeshesPortals(worldbatches, blist[i]);
 
@@ -8910,8 +9106,9 @@ void VKBE_DrawWorld (batch_t **worldbatches)
 	BE_UploadLightmaps(false);
 	if (profilestages)
 		VKBE_ProfileWorldStage(0, false);
-	if (!r_refdef.recurse && !vk_voidoverview && worldbatches && !(r_refdef.flags & RDF_WORLDONLY) &&
-		r_refdef.skyroom_enabled && !r_refdef.skyroom_noleafsky)
+	//a portal's view draws the 3D sky from its own eye too (GL draws it in every view but water captures)
+	if ((!r_refdef.recurse || (r_refdef.insideportal && !r_refdef.capturekind)) && !vk_voidoverview && worldbatches &&
+		!(r_refdef.flags & RDF_WORLDONLY) && r_refdef.skyroom_enabled && !r_refdef.skyroom_noleafsky)
 	{
 		extern qboolean R_DrawSkyroom(shader_t *skyshader);
 		batch_t *sky;

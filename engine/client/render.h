@@ -1015,6 +1015,9 @@ extern int r2d_coverage;	//FTESurf Patch 871: CSQC's VF_RT_COVERAGE, set only wh
 #ifdef GLQUAKE
 qboolean GLBE_CoverageSupported(void);	//FTESurf Patch 871: FTESURF_2D_COVERAGE
 #endif
+#ifdef VKQUAKE
+qboolean VK_RenderTargets3DSupported(void);	//FTESURF_RENDERTARGETS_3D on Vulkan
+#endif
 extern int r_speeds_timing;	//Patch 782: r_speeds >= 2 or r_budget, latched once per host frame
 
 enum {
