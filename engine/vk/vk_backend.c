@@ -19,6 +19,8 @@
 #define PERMUTATION_VERTEX_COLOUR_UNORM8 (1u<<16)
 #define PERMUTATION_SOURCE_CUTOUT_COVERAGE (1u<<17)
 #define PERMUTATION_SOURCE_LINEAR_BLEND (1u<<18)
+#define PERMUTATION_BEM_RGBA8 (1u<<19)	// RP_RGBA8 render pass (CSQC render targets)
+#define PERMUTATION_BEM_COVERAGE (1u<<20)	// FTESurf Patch 871's coverage blends (VF_RT_COVERAGE)
 
 #undef BE_Init
 #undef BE_SelectMode
@@ -593,6 +595,7 @@ typedef struct
 	vec4_t w_fogradial;
 	vec4_t rampwear_settings;
 	vec4_t rampwear_debug;
+	vec4_t w_user[16];	// r_refdef.userdata (CSQC VF_USERDATA)
 } vkcbuf_entity_t;
 
 #define VK_FALLBACK_VERTICES 65536u
@@ -2051,8 +2054,10 @@ void VKBE_ShutdownFramePools(struct vkframe *frame)
 static void VKBE_ClearSourceBatchCache(void);
 #endif
 
+static void VKBE_RT2D_Shutdown(void);
 void VKBE_Shutdown(void)
 {
+	VKBE_RT2D_Shutdown();
 	if (!shaderstate.inited)
 		return;
 
@@ -2247,7 +2252,7 @@ static qboolean T_Gen_CurrentRender(void)
 	{
 		VK_DestroyTexture(tex); // The previous image can still be in flight after resize.
 		tex->vkimage = img = Z_Malloc(sizeof(*img));
-		*img = VK_CreateTexture2DArray(targ->width, targ->height, 1, 1, -(int)format, PTI_2D, tex->ident);
+		*img = VK_CreateTexture2DArray(targ->width, targ->height, 1, 1, -(int)format, PTI_2D, 0, tex->ident);
 		if (!img->view)
 		{
 			VK_DestroyTexture(tex);
@@ -3420,6 +3425,21 @@ static void BE_CreatePipeline(program_t *p, unsigned int shaderflags, unsigned i
 		att_state[0].colorBlendOp = VK_BLEND_OP_ADD;
 		att_state[0].alphaBlendOp = VK_BLEND_OP_ADD;
 		att_state[0].blendEnable = VK_TRUE;
+		// FTESurf Patch 871 (gl_backend.c BE_SendPassBlendDepthMask): in a coverage target alpha is coverage --
+		// a blend over the target adds to it, an additive one leaves it -- so the target composites premultiplied.
+		if (permu & PERMUTATION_BEM_COVERAGE)
+		{
+			if (att_state[0].dstColorBlendFactor == VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA)
+			{
+				att_state[0].srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+				att_state[0].dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+			}
+			else if (att_state[0].dstColorBlendFactor == VK_BLEND_FACTOR_ONE)
+			{
+				att_state[0].srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+				att_state[0].dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+			}
+		}
 	}
 	else
 	{
@@ -3572,6 +3592,8 @@ static void BE_CreatePipeline(program_t *p, unsigned int shaderflags, unsigned i
 		i |= RP_FP16;
 	if (permu&PERMUTATION_BEM_VR)
 		i |= RP_VR;
+	if (permu&PERMUTATION_BEM_RGBA8)
+		i |= RP_RGBA8;
 	pipeCreateInfo.renderPass			= VK_GetRenderPass(i);
 	pipeCreateInfo.subpass				= 0;
 	pipeCreateInfo.basePipelineHandle	= VK_NULL_HANDLE;
@@ -3641,11 +3663,16 @@ static void BE_BindPipeline(program_t *p, unsigned int shaderflags, unsigned int
 	permu |= shaderstate.modepermutation;
 	if (shaderstate.shadowpass)
 	{
-		permu &= ~(PERMUTATION_BEM_MULTISAMPLE | PERMUTATION_BEM_FP16 | PERMUTATION_BEM_VR);
+		permu &= ~(PERMUTATION_BEM_MULTISAMPLE | PERMUTATION_BEM_FP16 | PERMUTATION_BEM_VR | PERMUTATION_BEM_RGBA8);
 		permu |= PERMUTATION_BEM_DEPTHONLY;
 	}
 	else if (shaderstate.mode == BEM_DEPTHONLY)
 		blendflags |= SBITS_MASK_BITS;	// depth prepass in a colour-bearing render pass
+	else if (r2d_coverage && (shaderstate.forcebeflags & BEF_FORCENODEPTH))
+	{	// FTESurf Patch 871: 2D (VKBE_Set2D) writes a coverage target's alpha whatever the pass masks
+		blendflags &= ~SBITS_MASK_ALPHA;
+		permu |= PERMUTATION_BEM_COVERAGE;
+	}
 
 	if (shaderflags & (SHADER_CULL_FRONT | SHADER_CULL_BACK))
 		shaderflags ^= r_refdef.flipcull;
@@ -4809,6 +4836,8 @@ void VKBE_SelectMode(backendmode_t mode)
 		shaderstate.modepermutation |= PERMUTATION_BEM_FP16;
 	if (vk.rendertarg->rpassflags & RP_VR)
 		shaderstate.modepermutation |= PERMUTATION_BEM_VR;
+	if (vk.rendertarg->rpassflags & RP_RGBA8)
+		shaderstate.modepermutation |= PERMUTATION_BEM_RGBA8;
 
 	switch(mode)
 	{
@@ -5763,6 +5792,7 @@ static void BE_RotateForEntity (const entity_t *fte_restrict e, const model_t *f
 	cbe->w_fogdepthbias = r_refdef.globalfog.depthbias;
 	VKBE_FogRadial(cbe->w_fogradial);
 	VKBE_RampwearUniforms(cbe);
+	memcpy(cbe->w_user, r_refdef.userdata, sizeof(cbe->w_user));
 	// ftetransform maps GL-style clip depth into Vulkan's [0, 1]. For a
 	// non-oblique perspective view, device Z = x + y / forward distance.
 	cbe->w_depthprojection[0] = (1.0f - r_refdef.m_projection_std[10]) * 0.5f;
@@ -6473,6 +6503,340 @@ void VKBE_RT_End(struct vk_rendertarg *targ)
 #endif
 
 	VKBE_SelectMode(shaderstate.mode);
+}
+
+/*CSQC 2D render targets (GLBE_RenderToTextureUpdate2d in gl_backend.c). After setproperty(VF_RT_DESTCOLOUR, name)
+  the 2D goes into texture `name` (R2D_RT_Configure). Each such texture gets a cached framebuffer around its own
+  image, loaded and never cleared (feedback effects keep what they drew). All share one depth image as large as the
+  largest; 2D never tests or writes depth. Like the post-process targets, a target records into its own command
+  buffer, submitted when it ends: ahead of the frame's main buffer, so a chain may read only its own earlier targets
+  and finished textures, never this frame's scene.*/
+struct vk_rt2d_s
+{
+	struct vk_rt2d_s *next;
+	texid_t tex;		//NULL: free. Cleared by VKBE_RT2D_Forget before the texture's image goes, so never stale
+	VkImage image;		//the tex->vkimage->image the framebuffer wraps
+	unsigned int depthgen;
+	struct vk_rendertarg rt;	//rt.depth stays empty: the shared depth is not the target's
+};
+static struct
+{
+	struct vk_rt2d_s *list;
+	struct vk_rt2d_s *active;
+	vk_image_t depth;
+	unsigned int depthgen;	//bumped when the shared depth is replaced; older framebuffers are rebuilt
+} vk_rt2d;
+
+struct vk_rendertarg *VKBE_RT2D_Bound(void)
+{
+	return (vk_rt2d.active && vk.rendertarg == &vk_rt2d.active->rt) ? &vk_rt2d.active->rt : NULL;
+}
+
+static void VKBE_RT2D_Purge(struct vk_rt2d_s *e)
+{
+	struct vkbe_rtpurge *purge;
+	if (e->rt.framebuffer || e->rt.colour.view)
+	{	//a command buffer of this frame may still use them
+		purge = VK_AtFrameEnd(VKBE_RT_Purge, NULL, sizeof(*purge));
+		memset(purge, 0, sizeof(*purge));
+		purge->framebuffer = e->rt.framebuffer;
+		purge->colour.view = e->rt.colour.view;	//the image is the texture's
+	}
+	e->rt.framebuffer = VK_NULL_HANDLE;
+	e->rt.colour.view = VK_NULL_HANDLE;
+	e->image = VK_NULL_HANDLE;
+}
+
+static void VKBE_RT2D_End(void)
+{
+	struct vk_rt2d_s *e = vk_rt2d.active;
+	if (!e)
+		return;
+	vk_rt2d.active = NULL;	//first: a texture forgotten during the flush must not end it twice
+	if (R2D_Flush)
+		R2D_Flush();
+	VKBE_FlushDynamicBuffers();	//VKBE_RT_End submits now, ahead of the frame-end flush of this 2D's vertices
+	VKBE_RT_End(&e->rt);
+	if (e->tex && e->tex->vkimage && e->tex->vkimage->image == e->image)
+		e->tex->vkimage->layout = e->rt.colour.layout;	//SHADER_READ_ONLY_OPTIMAL, for the descriptors
+}
+
+static qboolean VKBE_RT2D_Depth(uint32_t width, uint32_t height)
+{
+	vk_image_t *d = &vk_rt2d.depth;
+	VkImageCreateInfo ici = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+	VkImageViewCreateInfo ivci = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+	VkImageAspectFlags aspect = VK_IMAGE_ASPECT_DEPTH_BIT;
+	struct vkbe_rtpurge *purge;
+	struct vk_fencework *fw;
+
+	if (d->image && d->vkformat == vk.depthformat && d->width >= width && d->height >= height)
+		return true;
+	if (d->image)
+	{
+		if (d->vkformat == vk.depthformat)
+		{
+			width = max(width, d->width);
+			height = max(height, d->height);
+		}
+		purge = VK_AtFrameEnd(VKBE_RT_Purge, NULL, sizeof(*purge));
+		memset(purge, 0, sizeof(*purge));
+		purge->depth = *d;
+		memset(d, 0, sizeof(*d));
+	}
+	vk_rt2d.depthgen++;
+
+	ici.imageType = VK_IMAGE_TYPE_2D;
+	ici.format = vk.depthformat;
+	ici.extent.width = width;
+	ici.extent.height = height;
+	ici.extent.depth = 1;
+	ici.mipLevels = 1;
+	ici.arrayLayers = 1;
+	ici.samples = VK_SAMPLE_COUNT_1_BIT;
+	ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+	ici.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+	ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+	if (vkCreateImage(vk.device, &ici, vkallocationcb, &d->image) != VK_SUCCESS)
+	{
+		d->image = VK_NULL_HANDLE;
+		return false;
+	}
+	DebugSetName(VK_OBJECT_TYPE_IMAGE, (uint64_t)d->image, "CSQC RT Depth");
+	if (!VK_AllocateBindImageMemory(d, true))
+	{
+		VK_DestroyVkTexture(d);
+		memset(d, 0, sizeof(*d));
+		return false;
+	}
+	d->vkformat = vk.depthformat;
+	d->usage = ici.usage;
+	d->width = width;
+	d->height = height;
+	d->layers = d->mipcount = 1;
+	d->type = PTI_2D;
+
+	ivci.image = d->image;
+	ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+	ivci.format = vk.depthformat;
+	ivci.components.r = VK_COMPONENT_SWIZZLE_R;
+	ivci.components.g = VK_COMPONENT_SWIZZLE_G;
+	ivci.components.b = VK_COMPONENT_SWIZZLE_B;
+	ivci.components.a = VK_COMPONENT_SWIZZLE_A;
+	ivci.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;	//as VKBE_RT_Gen's depth views
+	ivci.subresourceRange.levelCount = 1;
+	ivci.subresourceRange.layerCount = 1;
+	if (vkCreateImageView(vk.device, &ivci, vkallocationcb, &d->view) != VK_SUCCESS)
+	{
+		d->view = VK_NULL_HANDLE;
+		VK_DestroyVkTexture(d);
+		memset(d, 0, sizeof(*d));
+		return false;
+	}
+
+	//RP_RESUME passes load depth in attachment layout. Submitted now, so ahead of every target's command buffer.
+	if (vk.depthformat == VK_FORMAT_D16_UNORM_S8_UINT || vk.depthformat == VK_FORMAT_D24_UNORM_S8_UINT || vk.depthformat == VK_FORMAT_D32_SFLOAT_S8_UINT)
+		aspect |= VK_IMAGE_ASPECT_STENCIL_BIT;
+	fw = VK_FencedBegin(NULL, 0);
+	set_image_layout(fw->cbuf, d->image, aspect, VK_IMAGE_LAYOUT_UNDEFINED, 0, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+		VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+		VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+		VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT);
+	VK_FencedSubmit(fw);
+	d->layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+	return true;
+}
+
+//NULL refuses the switch: no texture or image yet, not made renderable (VK_LoadTextureMips), or no render pass for it.
+static struct vk_rt2d_s *VKBE_RT2D_Prepare(texid_t tex)
+{
+	vk_image_t *img = tex ? tex->vkimage : NULL;
+	struct vk_rt2d_s *e, *spare = NULL;
+	uint32_t flags;
+	VkImageViewCreateInfo ivci = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+	VkFramebufferCreateInfo fbinfo = {VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+	VkImageView attachments[2];
+
+	if (!img || !img->image || !(img->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) ||
+		img->type != PTI_2D || img->layers != 1 || img->mipcount != 1 || !img->width || !img->height)
+		return NULL;
+	if (img->vkformat == VK_FORMAT_R8G8B8A8_UNORM)
+		flags = RP_RGBA8;
+	else if (img->vkformat == VK_FORMAT_R16G16B16A16_SFLOAT)
+		flags = RP_FP16;
+	else
+		return NULL;
+	if (!VKBE_RT2D_Depth(img->width, img->height))
+		return NULL;
+
+	for (e = vk_rt2d.list; e; e = e->next)
+	{
+		if (e->tex == tex)
+			break;
+		if (!e->tex && !spare)
+			spare = e;
+	}
+	if (e && e->rt.framebuffer && e->image == img->image && e->depthgen == vk_rt2d.depthgen &&
+		e->rt.rpassflags == flags && e->rt.width == img->width && e->rt.height == img->height)
+		return e;
+	if (!e)
+	{
+		e = spare;
+		if (!e)
+		{
+			e = Z_Malloc(sizeof(*e));
+			e->next = vk_rt2d.list;
+			vk_rt2d.list = e;
+		}
+	}
+	else if (e == vk_rt2d.active)
+		VKBE_RT2D_End();	//rebuilt below (its depth was replaced): the caller begins it again
+	VKBE_RT2D_Purge(e);
+	e->tex = NULL;
+	memset(&e->rt, 0, sizeof(e->rt));
+
+	ivci.image = img->image;
+	ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+	ivci.format = img->vkformat;
+	ivci.components.r = VK_COMPONENT_SWIZZLE_R;
+	ivci.components.g = VK_COMPONENT_SWIZZLE_G;
+	ivci.components.b = VK_COMPONENT_SWIZZLE_B;
+	ivci.components.a = VK_COMPONENT_SWIZZLE_A;
+	ivci.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+	ivci.subresourceRange.levelCount = 1;
+	ivci.subresourceRange.layerCount = 1;
+	if (vkCreateImageView(vk.device, &ivci, vkallocationcb, &e->rt.colour.view) != VK_SUCCESS)
+	{
+		e->rt.colour.view = VK_NULL_HANDLE;
+		return NULL;
+	}
+
+	attachments[0] = e->rt.colour.view;
+	attachments[1] = vk_rt2d.depth.view;	//may be larger than the target, which framebuffers allow
+	fbinfo.renderPass = VK_GetRenderPass(RP_RESUME | flags);
+	fbinfo.attachmentCount = countof(attachments);
+	fbinfo.pAttachments = attachments;
+	fbinfo.width = img->width;
+	fbinfo.height = img->height;
+	fbinfo.layers = 1;
+	if (vkCreateFramebuffer(vk.device, &fbinfo, vkallocationcb, &e->rt.framebuffer) != VK_SUCCESS)
+	{
+		e->rt.framebuffer = VK_NULL_HANDLE;
+		VKBE_RT2D_Purge(e);
+		return NULL;
+	}
+
+	e->tex = tex;
+	e->image = img->image;
+	e->depthgen = vk_rt2d.depthgen;
+	e->rt.width = img->width;
+	e->rt.height = img->height;
+	e->rt.rpassflags = flags;
+	e->rt.externalimage = true;	//T_Gen_CurrentRender: never copied as $currentrender
+	e->rt.colour.image = img->image;
+	e->rt.colour.vkformat = img->vkformat;
+	e->rt.colour.width = img->width;
+	e->rt.colour.height = img->height;
+	e->rt.colour.layers = e->rt.colour.mipcount = 1;
+	e->rt.colour.type = PTI_2D;
+	e->rt.q_colour.vkimage = &e->rt.colour;	//BE_RTSampledColour: VKBE_RT_Begin/End do the colour layouts
+	e->rt.restartinfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+	e->rt.restartinfo.framebuffer = e->rt.framebuffer;
+	e->rt.restartinfo.renderArea.extent.width = img->width;
+	e->rt.restartinfo.renderArea.extent.height = img->height;
+	return e;
+}
+
+void VKBE_RenderToTextureUpdate2d(qboolean destchanged)
+{
+	const char *name = r_refdef.rt_destcolour[0].texname;
+	unsigned int width, height;
+	struct vk_rt2d_s *e, *was = vk_rt2d.active;
+
+	if (!destchanged)
+	{	//GL also points its reflectcube at the default envmap here; this backend has no such state
+		if (vk.frame && shaderstate.curentity)	//VF_USERDATA: w_user lives in the entity block, so re-upload it
+			BE_RotateForEntity(shaderstate.curentity, shaderstate.curentity->model);
+		vk.sourcecolour = *r_refdef.rt_sourcecolour.texname ? R2D_RT_GetTexture(r_refdef.rt_sourcecolour.texname, &width, &height) : r_nulltex;
+		vk.sourcedepth = *r_refdef.rt_depth.texname ? R2D_RT_GetTexture(r_refdef.rt_depth.texname, &width, &height) : r_nulltex;
+		return;
+	}
+	if (!strcmp(name, "megascreeny"))
+		return;	//SCR_ScreenShot_Capture's; it never uses one on Vulkan
+	if (!*name)
+	{
+		VKBE_RT2D_Release();
+		return;
+	}
+	//only from the frame's own 2D, where VKBE_RT_Begin may pause the backbuffer's pass (not outside a frame,
+	//e.g. CSQC_RendererRestarted). A refused switch leaves the draws where they were going.
+	if (!vk.frame || (vk.rendertarg != vk.frame->backbuf && !VKBE_RT2D_Bound()))
+		return;
+	e = VKBE_RT2D_Prepare(R2D_RT_GetTexture(name, &width, &height));
+	if (!e)
+	{
+		static qboolean warned;
+		if (was && !vk_rt2d.active)
+			VK_Set2D();	//Prepare ended it for a rebuild that failed
+		if (!warned)
+		{
+			warned = true;
+			Con_Printf(CON_WARNING "Vulkan: cannot draw into render target \"%s\" (only configured RGBA8 and RGBA16F targets)\n", name);
+		}
+		return;
+	}
+	if (e != vk_rt2d.active)
+	{
+		VKBE_RT2D_End();
+		e->rt.colour.layout = e->tex->vkimage->layout;
+		e->rt.restartinfo.renderPass = VK_GetRenderPass(RP_RESUME | e->rt.rpassflags);	//looked up each time: passes are rebuilt with the swapchain
+		VKBE_RT_Begin(&e->rt);
+		e->tex->vkimage->layout = e->rt.colour.layout;	//COLOR_ATTACHMENT_OPTIMAL until the target ends
+		vk_rt2d.active = e;
+	}
+	VK_Set2D();
+}
+
+void VKBE_RT2D_Release(void)
+{
+	if (!vk_rt2d.active)
+		return;
+	VKBE_RT2D_End();
+	VK_Set2D();
+}
+
+void VKBE_RT2D_Forget(texid_t tex)
+{
+	struct vk_rt2d_s *e;
+	for (e = vk_rt2d.list; e; e = e->next)
+	{
+		if (e->tex != tex)
+			continue;
+		if (e == vk_rt2d.active)
+			VKBE_RT2D_Release();
+		VKBE_RT2D_Purge(e);
+		e->tex = NULL;
+		return;
+	}
+}
+
+//the caller drained the GPU
+static void VKBE_RT2D_Shutdown(void)
+{
+	struct vk_rt2d_s *e;
+	vk_rt2d.active = NULL;
+	while ((e = vk_rt2d.list))
+	{
+		vk_rt2d.list = e->next;
+		if (e->rt.framebuffer)
+			vkDestroyFramebuffer(vk.device, e->rt.framebuffer, vkallocationcb);
+		if (e->rt.colour.view)
+			vkDestroyImageView(vk.device, e->rt.colour.view, vkallocationcb);
+		Z_Free(e);
+	}
+	VK_DestroyVkTexture(&vk_rt2d.depth);
+	memset(&vk_rt2d.depth, 0, sizeof(vk_rt2d.depth));
 }
 
 static void BE_WaterViewport(pxrect_t rect)
@@ -8745,7 +9109,10 @@ void VKBE_Scissor(srect_t *rect)
 	if (rect)
 	{
 		wrekt.offset.x = rect->x * vid.fbpwidth;
-		wrekt.offset.y = (1 - (rect->height + rect->y))*vid.fbpheight;  //our api was made for gl. :(
+		if (VKBE_RT2D_Bound())	// as GL's scissor in its target: QC's top row is the target's row 0 (pr_menu.c drawsetcliparea)
+			wrekt.offset.y = rect->y * vid.fbpheight;
+		else
+			wrekt.offset.y = (1 - (rect->height + rect->y))*vid.fbpheight;  //our api was made for gl. :(
 		wrekt.extent.width = rect->width * vid.fbpwidth;
 		wrekt.extent.height = rect->height * vid.fbpheight;
 

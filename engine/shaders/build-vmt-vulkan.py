@@ -81,9 +81,13 @@ def main():
             '#include "sys/defs.h"', f'#define LUT_COUNT {count}\n#include "sys/defs.h"', 1)
     # Game programs (WOS/ftesurf/glsl has the GL versions). knife_finish stays GL-only: its slider cvars would be
     # Vulkan pipeline constants, so every slider step or spectated player would reload all shaders.
+    # milk_* read VF_USERDATA (w_user), which Vulkan does not supply yet: see sys/milk_common.h.
     for name in ('ftesurf_snow', 'sourcealphadepth', 'ftesurf_paint', 'ftesurf_rampwear_v2', 'ftesurf_scenegamma', 'source_sun_debug',
                  'ftesurf_portal', 'ftesurf_portalgun', 'ftesurf_pg_particle', 'ftesurf_ditherfill', 'ftesurf_ice_v1',
-                 'ftesurf_weather_sky_v3', 'ftesurf_mist', 'ftesurf_snowcover_v3', 'ftesurf_lgcache', 'knife_glove'):
+                 'ftesurf_weather_sky_v3', 'ftesurf_mist', 'ftesurf_snowcover_v3', 'ftesurf_lgcache', 'knife_glove',
+                 'milk_blur', 'milk_bright', 'milk_comp', 'milk_dot', 'milk_fractal', 'milk_fsr', 'milk_monolith',
+                 'milk_present', 'milk_resolve', 'milk_scene', 'milk_shafts', 'milk_sky', 'milk_skygen', 'milk_specview',
+                 'milk_vessel', 'milk_warp', 'milk_wave'):
         programs[name] = (sources / f'{name}.glsl').read_text()
     with tempfile.TemporaryDirectory(prefix='vk-vmt-') as tmp:
         directory = Path(tmp)

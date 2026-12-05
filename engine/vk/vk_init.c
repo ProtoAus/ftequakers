@@ -1531,7 +1531,7 @@ qboolean VK_AllocateBindImageMemory(vk_image_t *image, qboolean dedicated)
 }
 
 
-vk_image_t VK_CreateTexture2DArray(uint32_t width, uint32_t height, uint32_t layers, uint32_t mips, uploadfmt_t encoding, unsigned int type, const char *debugname)
+vk_image_t VK_CreateTexture2DArray(uint32_t width, uint32_t height, uint32_t layers, uint32_t mips, uploadfmt_t encoding, unsigned int type, VkImageUsageFlags extrausage, const char *debugname)
 {
 	vk_image_t ret;
 	VkImageViewCreateInfo viewInfo = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
@@ -1749,7 +1749,9 @@ vk_image_t VK_CreateTexture2DArray(uint32_t width, uint32_t height, uint32_t lay
 	ici.samples = VK_SAMPLE_COUNT_1_BIT;
 	ici.tiling = VK_IMAGE_TILING_OPTIMAL;
 	// Both the texture upload and scene-copy callers transfer data into this image.
-	ici.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+	ici.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | extrausage;
+	ret.vkformat = format;
+	ret.usage = ici.usage;
 	ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 	ici.queueFamilyIndexCount = 0;
 	ici.pQueueFamilyIndices = NULL;
@@ -2055,6 +2057,7 @@ qboolean VK_LoadTextureMips (texid_t tex, const struct pendingtextureinfo *mips)
 	qboolean expand24 = mips->encoding == PTI_RGB8 || mips->encoding == PTI_BGR8 ||
 		mips->encoding == PTI_RGB8_SRGB || mips->encoding == PTI_BGR8_SRGB;
 	uploadfmt_t encoding = mips->encoding;
+	VkImageUsageFlags rtusage = 0;
 	if (expand24)
 	{
 		if (encoding == PTI_RGB8_SRGB)
@@ -2087,6 +2090,19 @@ qboolean VK_LoadTextureMips (texid_t tex, const struct pendingtextureinfo *mips)
 	default:
 		return false;
 	}
+	switch(encoding)
+	{
+	case PTI_DEPTH16:
+	case PTI_DEPTH24:
+	case PTI_DEPTH32:
+	case PTI_DEPTH24_8:
+		// CSQC VF_RT_DEPTH targets: this path would make a colour-aspect view of, and copy into, a depth image.
+		// Vulkan has no CSQC depth targets, so leave none (samplers fall back).
+		VK_DestroyTexture(tex);
+		return false;
+	default:
+		break;
+	}
 
 	layers = mips->mip[0].depth;
 	arraylayers = volume ? 1 : layers;
@@ -2110,6 +2126,27 @@ qboolean VK_LoadTextureMips (texid_t tex, const struct pendingtextureinfo *mips)
 	// Buffer offsets must align both to a texel block and to four bytes.
 	copyalign = (VkDeviceSize)blockbytes * 4;
 
+	// CSQC render targets (R2D_RT_Configure) can be drawn into in the formats VK_GetRenderPass has passes for.
+	if ((tex->flags & IF_RENDERTARGET) && mips->type == PTI_2D && layers == 1 && mipcount == 1 &&
+		(encoding == PTI_RGBA8 || encoding == PTI_RGBA16F))
+		rtusage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+	if (rtusage && !mips->mip[0].data && tex->vkimage &&
+		tex->vkimage->width == mips->mip[0].width && tex->vkimage->height == mips->mip[0].height &&
+		tex->vkimage->layers == layers && tex->vkimage->mipcount == mipcount && tex->vkimage->encoding == encoding &&
+		tex->vkimage->type == mips->type && (tex->vkimage->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT))
+	{	// A same-size re-configure keeps the target's image and contents (image.c's Image_Upload already
+		// returns early unless R2D_RT_Configure changed the filter), so only the sampler changes.
+		if (tex->vkimage->sampler)
+		{
+			VK_AtFrameEnd(VK_DestroySampler_FrameEnd, &tex->vkimage->sampler, sizeof(tex->vkimage->sampler));
+			tex->vkimage->sampler = VK_NULL_HANDLE;
+		}
+		VK_CreateSampler(tex->flags, tex->vkimage);
+		tex->vkdescriptor = VK_NULL_HANDLE;
+		return true;
+	}
+	VKBE_RT2D_Forget(tex);
+
 	fence = VK_FencedBegin(VK_TextureLoaded, sizeof(*fence));
 	fence->mips = mipcount;
 	vkloadcmd = fence->w.cbuf;
@@ -2123,7 +2160,8 @@ qboolean VK_LoadTextureMips (texid_t tex, const struct pendingtextureinfo *mips)
 			tex->vkimage->layers != layers ||
 			tex->vkimage->mipcount != mipcount ||
 			tex->vkimage->encoding != encoding ||
-			tex->vkimage->type != mips->type)
+			tex->vkimage->type != mips->type ||
+			(tex->vkimage->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != rtusage)
 		{
 			VK_AtFrameEnd(VK_DestroyVkTexture_Delayed, tex->vkimage, sizeof(*tex->vkimage));
 //			vkDeviceWaitIdle(vk.device);	//erk, we can't cope with a commandbuffer poking the texture while things happen
@@ -2165,7 +2203,7 @@ qboolean VK_LoadTextureMips (texid_t tex, const struct pendingtextureinfo *mips)
 	{
 		// This upload path uses a buffer-to-image copy even for textures
 		// carrying IF_RENDERTARGET (for example a renderable UI image).
-		target = VK_CreateTexture2DArray(mips->mip[0].width, mips->mip[0].height, layers, mipcount, encoding, mips->type, tex->ident);
+		target = VK_CreateTexture2DArray(mips->mip[0].width, mips->mip[0].height, layers, mipcount, encoding, mips->type, rtusage, tex->ident);
 
 		if (target.mem.memory == VK_NULL_HANDLE)
 		{
@@ -2305,6 +2343,7 @@ qboolean VK_LoadTextureMips (texid_t tex, const struct pendingtextureinfo *mips)
 }
 void    VK_DestroyTexture			(texid_t tex)
 {
+	VKBE_RT2D_Forget(tex);
 	if (tex->vkimage)
 	{
 		//An owned UI atlas can close during action polling, after this frame's
@@ -2468,16 +2507,25 @@ void VK_SetupViewPortProjection(qboolean flipy, const float eyematrix[12], const
 
 void VK_Set2D(void)
 {
-	vid.fbvwidth = vid.width;
-	vid.fbvheight = vid.height;
-	vid.fbpwidth = vid.pixelwidth;
-	vid.fbpheight = vid.pixelheight;
+	const struct vk_rendertarg *t2d = VKBE_RT2D_Bound();
+	if (t2d)
+	{	// GL_Set2D's fbo case (gl_draw.c), without its flip: Vulkan's framebuffer and texture rows both start at the top
+		vid.fbvwidth = vid.fbpwidth = t2d->width;
+		vid.fbvheight = vid.fbpheight = t2d->height;
+	}
+	else
+	{
+		vid.fbvwidth = vid.width;
+		vid.fbvheight = vid.height;
+		vid.fbpwidth = vid.pixelwidth;
+		vid.fbpheight = vid.pixelheight;
+	}
 
 	r_refdef.pxrect.x = 0;
 	r_refdef.pxrect.y = 0;
 	r_refdef.pxrect.width = vid.fbpwidth;
 	r_refdef.pxrect.height = vid.fbpheight;
-	r_refdef.pxrect.maxheight = vid.pixelheight;
+	r_refdef.pxrect.maxheight = t2d ? t2d->height : vid.pixelheight;
 
 /*
 	{
@@ -3266,6 +3314,14 @@ void	VK_R_RenderView				(void)
 		VK_Set2D ();
 		return;
 	}
+	// A 3D view into a CSQC target (renderscene after VF_RT_DESTCOLOUR) is not implemented on Vulkan.
+	// Draw none rather than onto the screen; any 2D target stays bound.
+	if (*r_refdef.rt_destcolour[0].texname && strcmp(r_refdef.rt_destcolour[0].texname, "megascreeny"))
+	{
+		VK_Set2D ();
+		return;
+	}
+	VKBE_RT2D_Release();	//one whose name was cleared without the backend call
 
 	VKBE_Set2D(false);
 	sampleexposure = VKAE_Begin();
@@ -3705,7 +3761,7 @@ void	VK_R_RenderView				(void)
 		if (R2D_Flush)
 			R2D_Flush();
 	}
-	vk.sourcecolour = r_nulltex;
+	VKBE_RenderToTextureUpdate2d(false);	// $sourcecolour back to CSQC's VF_RT_SOURCECOLOUR, or none
 	if (sampleexposure)
 		VKAE_Copy(rtscreen, rtscreen, screenrect.x, screenrect.y, screenrect.width, screenrect.height);
 }
@@ -4572,6 +4628,7 @@ qboolean	VK_SCR_UpdateScreen			(void)
 	VKBE_SelectDLight(NULL, vec3_origin, NULL, 0);
 
 	VK_PaintScreen();
+	VKBE_RT2D_Release();
 
 	if (R2D_Flush)
 		R2D_Flush();
@@ -4670,10 +4727,6 @@ qboolean	VK_SCR_UpdateScreen			(void)
 	return true;
 }
 
-void	VKBE_RenderToTextureUpdate2d(qboolean destchanged)
-{
-}
-
 static void VK_DestroyRenderPasses(void)
 {
 	int i;
@@ -4744,6 +4797,8 @@ VkRenderPass VK_GetRenderPass(int pass)
 	{
 		if (pass&RP_FP16)
 			attachments[color_reference.attachment].format = VK_FORMAT_R16G16B16A16_SFLOAT;
+		else if (pass&RP_RGBA8)
+			attachments[color_reference.attachment].format = VK_FORMAT_R8G8B8A8_UNORM;
 		else if (pass&RP_VR)
 			attachments[color_reference.attachment].format = vk.backbufformat;	//FIXME
 		else

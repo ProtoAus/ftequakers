@@ -3353,6 +3353,8 @@ void QCBUILTIN PF_R_SetViewFlag(pubprogfuncs_t *prinst, struct globalvars_s *pr_
 			}
 			ptr = (prinst->stringtable + qcptr);
 			memcpy(r_refdef.userdata, ptr, size);
+			if (qrenderer == QR_VULKAN)
+				BE_RenderToTextureUpdate2d(false);	//its w_user is in the entity block; GL sets the uniform per draw
 		}
 		break;
 

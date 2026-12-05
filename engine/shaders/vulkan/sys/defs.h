@@ -34,8 +34,12 @@ layout(std140, binding=0) uniform entityblock
 #ifdef RAMPWEAR_SETTINGS
 	vec4 rampwear_settings; // dirt, scratch, distance, shine
 	vec4 rampwear_debug; // x: visualise atlas coverage
+#else
+	vec4 rampwear_pad[2]; // the C struct always has them: keeps w_user at its offset
 #endif
+	vec4 w_user[16]; // CSQC VF_USERDATA, GL's uniform of the same name
 };
+#define W_USER
 #define e_lmscale (e_lmscales[0])
 
 #if !defined(SOURCE_RIGID_INSTANCING) && !defined(SOURCE_LIGHT_GROUP) && !defined(SOURCE_SUN_DEBUG)

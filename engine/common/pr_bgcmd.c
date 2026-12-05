@@ -9001,11 +9001,20 @@ static qboolean check_notrerelease		(extcheck_t *extcheck) {return !extcheck->wo
 static qboolean check_2d_coverage(extcheck_t *extcheck)
 {
 	(void)extcheck;
+#ifdef VKQUAKE
+	if (qrenderer == QR_VULKAN)
+		return true;	//vk_backend.c PERMUTATION_BEM_COVERAGE, with its CSQC 2D targets
+#endif
 #ifdef GLQUAKE
 	return GLBE_CoverageSupported();
 #else
 	return false;
 #endif
+}
+static qboolean check_rendertargets_2d(extcheck_t *extcheck)
+{	//OpenGL has always had them; Vulkan since vk_backend.c's VKBE_RenderToTextureUpdate2d
+	(void)extcheck;
+	return qrenderer == QR_OPENGL || qrenderer == QR_VULKAN;
 }
 static qboolean check_hl2_waterbudget(extcheck_t *extcheck)
 {
@@ -9190,6 +9199,7 @@ qc_extension_t QSG_Extensions[] = {
 	{"FTESURF_HID_HTTP", NULL, 0,{NULL}, "Armed raw input journals use fixed-origin HTTPS only with separate default-off rec_hid_upload consent. Legacy raw uploads are disabled (FTESurf Patch 774)."},
 #endif
 #ifdef HAVE_CLIENT
+	{"FTESURF_RENDERTARGETS_2D", check_rendertargets_2d, 0,{NULL}, "setproperty(VF_RT_DESTCOLOUR, ...) works for 2D drawing on the active renderer (OpenGL, and Vulkan since FTESurf's Vulkan render targets). 3D views into a target remain OpenGL-only."},
 	{"FTESURF_2D_COVERAGE", check_2d_coverage, 0,{NULL}, "setproperty(VF_RT_COVERAGE (226), 1) while a 2D render target is bound: a blend over the target adds to its alpha and an additive one leaves it, and drawsetcliparea is not mirrored there, so the target composites exactly with blendfunc gl_one gl_one_minus_src_alpha (FTESurf Patch 871)."},
 	{"FTESURF_VIEWMODEL_FOV", NULL, 0,{NULL}, "setproperty(VF_VIEWMODEL_AFOV (227), degrees) changes only this scene's weapon projection: 0 restores normal settings, -1 inherits world FOV. No archived cvar or input change (FTESurf P970)."},
 	{"FTE_CSQC_HL2_WATER_BUDGET", check_hl2_waterbudget, 0,{NULL}, "Local programmable OpenGL renderer has the live hl2_water policy and a loaded material loader providing vmt/waterbudget. Mode 4 needs no scene captures; availability is not a driver-compilation guarantee."},

@@ -241,6 +241,7 @@ typedef struct vk_image_s
 	VkImageLayout layout;
 
 	VkFormat vkformat;
+	VkImageUsageFlags usage;	//set by VK_CreateTexture2DArray; CSQC 2D targets need COLOR_ATTACHMENT
 	uint32_t width;
 	uint32_t height;
 	uint32_t layers;
@@ -443,7 +444,8 @@ extern struct vulkaninfo_s
 #define RP_FP16			(1u<<4)
 #define RP_VR			(1u<<5)	//potentially a different colour format.
 #define RP_ATTACHMENTS_READY (1u<<6)	// clear after explicit image barriers; depth-only also keeps attachment layout
-	VkRenderPass renderpass[1u<<7];
+#define RP_RGBA8		(1u<<7)	// R8G8B8A8_UNORM colour (CSQC render targets), whatever the backbuffer is
+	VkRenderPass renderpass[1u<<8];
 	VkSwapchainKHR swapchain;
 	uint32_t bufferidx;
 
@@ -588,7 +590,7 @@ struct stagingbuf
 	size_t size;
 	VkBufferUsageFlags usage;
 };
-vk_image_t VK_CreateTexture2DArray(uint32_t width, uint32_t height, uint32_t layers, uint32_t mips, uploadfmt_t encoding, unsigned int type, const char *debugname);
+vk_image_t VK_CreateTexture2DArray(uint32_t width, uint32_t height, uint32_t layers, uint32_t mips, uploadfmt_t encoding, unsigned int type, VkImageUsageFlags extrausage, const char *debugname);
 void set_image_layout(VkCommandBuffer cmd, VkImage image, VkImageAspectFlags aspectMask, VkImageLayout old_image_layout, VkAccessFlags srcaccess, VkPipelineStageFlagBits srcstagemask, VkImageLayout new_image_layout, VkAccessFlags dstaccess, VkPipelineStageFlagBits dststagemask);
 void VK_CreateSampler(unsigned int flags, vk_image_t *img);
 void VK_CreateSamplerInfo(VkSamplerCreateInfo *info, vk_image_t *img);
@@ -618,6 +620,10 @@ char	*VKVID_GetRGBInfo			(int *bytestride, int *truevidwidth, int *truevidheight
 qboolean	VK_SCR_UpdateScreen			(void);
 
 void	VKBE_RenderToTextureUpdate2d(qboolean destchanged);
+struct vk_rendertarg *VKBE_RT2D_Bound(void);	//the CSQC 2D target being drawn into, or NULL
+void	VKBE_RT2D_Release(void);			//end a CSQC 2D target QC left bound (frame end)
+void	VKBE_RT2D_Forget(texid_t tex);		//tex's image is being replaced or destroyed
+void	VK_Set2D(void);
 VkRenderPass VK_GetRenderPass(int pass);
 
 //improved rgb get that calls the callback when the data is actually available. used for video capture.
