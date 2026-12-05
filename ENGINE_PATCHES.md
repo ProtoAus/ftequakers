@@ -1,5 +1,21 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2167 — Source light passes: skip props that lit themselves
+
+**Problem.** After Patch 2166 the grouped light pass (`GLBE_FlushSourceLights`) still tested every receiver prop against every queued lamp (about 9,000 props by hundreds of lamps a frame on bhop_naissancee_act1ab's shaft view) and then dropped almost every hit, because the prop's own pass had already summed it. That bookkeeping was most of the remaining light-pass CPU.
+
+**Change.** `GLBE_LampAllDrawn` skips a receiver before the hit test when every light this frame is a lamp (`gl_lamp_allcovered`) and either no lamp reaches it, or its base pass recorded summing its whole list (marked for this material in this view, no overflow). The list is the same sphere test over every lamp, so such a receiver could have no surviving hit: the output is unchanged.
+
+**Verified.** Linux GL, RTX 2080 SUPER, 1920x1080, Lex's four NaissanceE save views, `r_gl_rt_lamps` 0/1/0/1 in one client (OBS was loading the GPU, so absolute times read high): shaft light-pass CPU 8.2 -> 5.1 ms against Patch 2166 under the same load, frame CPU about 21 -> 17 ms. Off/on screenshots differ no more than two "on" captures. Independent review clean. A world-surface version (a static lamp grid read by vmt/lightmapped) measured no gain on NaissanceE, whose world is a few grey brushes, and was not landed.
+
+## Patch 2166 — Source lamps lit in the props' own pass
+
+**Problem.** bhop_naissancee_act1ab has 722 small unshadowed Strata lamps (`light_rt`). Each cost an additive light pass on every static prop it reached (15,000 draws on the shaft view, about 10 ms CPU and 11 ms GPU), and those passes turned prop instancing off for the whole frame, because they depth-test EQUAL against the props.
+
+**Change.** Each frame `GLBE_PrepareLamps` builds a table of every such light (a texture buffer: origin and r^2, colour and the grouped pass's channel; colours from `Sh_LightFrameColour`, Sh_DrawLights' own code, extracted). Each static prop gets a cached list of up to 16 lamps from the grouped pass's own sphere test, and `vmt/vertexlit` (GLSL 1.40+, not BUMP) sums them after the fog with rtlight.glsl's `#SOURCEGROUP` terms; specular reads the same `s_specular`. The base pass records which materials of each prop summed lamps in this view, and the light passes (per-light and grouped) skip exactly those (light, prop) pairs. Overflow props, world surfaces, nested and secondary views keep their light passes. When every light is a lamp, props whose lamps all fit are instanced again (counts and indices in the run's texture buffer). `r_gl_rt_lamps` 0 turns it off; 2 prints counts. OpenGL 3.3 desktop only.
+
+**Verified.** Lex's four NaissanceE views, ABAB in one client: shaft 30.6 -> 17.2 ms (GPU 24.8 -> 10.9, draws 15,041 -> 1,714), spawn 5.4 -> 3.8 ms, the others 3-10% faster. Off/on screenshots differ no more than two "on" captures (0.15% of pixels by more than 16 levels, no mean shift); Canals, Underground and Factory (no lamps) pixel-identical. Two independent review rounds (a third material lit twice, vid_restart reset, stale instanced texels, no-world views, a full prop cache, the sampler unit, GLES): all fixed and re-reviewed clean.
+
 ## Patch 1903 — Developers switch a lobby's movement mode for one map
 
 **Problem.** Lobbies could only run their configured movement. Developers wanted to try the experimental modes (HL2 pre/post, AG 100/250/1000, CS 1.6) on a live lobby with other players, without editing server configs and without those runs counting or being recorded.
