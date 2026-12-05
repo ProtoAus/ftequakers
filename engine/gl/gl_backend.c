@@ -2681,23 +2681,57 @@ static int gl_source_active;
   NVIDIA's egl-wayland2 finishes every frame on the CPU at its swap (eplWlSwapChainSyncRendering -> Finish) unless the
   compositor offers linux-drm-syncobj or the swapchain is PRIME; labwc offers neither, so the CPU waited at every swap for
   the GPU's whole frame, and the GPU had little of it before then (bhop_canals: swap 0.8 ms of a 3.1 ms frame, about 0.7
-  times the GPU's own time; surf_fairy 1.2 of 3.1). A glFlush after the main view's shadows opaque transparent pass(es) starts the
-  GPU on them while the CPU builds the rest, so less is left when the finish comes. Nothing drawn changes.*/
+  times the GPU's own time; surf_fairy 1.2 of 3.1). A glFlush after the main view's shadow, opaque and transparent
+  passes starts the GPU on them while the CPU builds the rest, so less is left when the finish comes. Nothing drawn
+  changes.
+  FTESurf Patch 2165: the GPU still sat idle waiting for work inside those passes (surf_fairy: 0.25-0.45 ms a frame by
+  r_budget's "waiting on the CPU") while the swap waited 1.3 ms: the opaque pass is one long submission, and a water
+  reflection or refraction, a portal door or the 3D sky is a whole scene drawn from inside it. So the main view also
+  flushes after each of those nested views (8) and every r_gl_midframeflush_batches batches of its own passes (16).
+  Those two only pay while the GPU is well behind: each costs the CPU a few microseconds (surf_tensor2, CPU-bound at
+  ~650 fps with a 0.3 ms swap: -1.3% with them always on), while surf_fairy, whose swap waits 0.6-1.3 ms, gains ~5%. So
+  the default turns them on while the swap's smoothed wait is over 0.5 ms and off again below 0.35 ms.*/
 static cvar_t r_gl_midframeflush = CVARFD("r_gl_midframeflush", "-1", CVAR_NOTFROMSERVER|CVAR_NOSAVE,
-	"FTESurf Patch 2147: glFlush inside the main view so the GPU starts on it before the swap. -1 = on (shadows, opaque, "
-	"transparent as 7) when NVIDIA's driver presents through Wayland, whose swap waits for the whole frame on the CPU; "
-	"0 = off; 1-7 = a mask: 1 after the shadows, 2 after the opaque pass, 4 after the transparent pass. Not saved: put it "
-	"in autoexec.cfg to keep it.");
+	"FTESurf Patch 2147/2165: glFlush inside the main view so the GPU starts on it before the swap. -1 = on when NVIDIA's "
+	"driver presents through Wayland, whose swap waits for the whole frame on the CPU: 7, and 31 while the swap waits over "
+	"0.5 ms (the GPU is well behind; r_gl_midframeflush_stats); 0 = off; 1-31 = "
+	"a mask: 1 after the shadows, 2 after the opaque pass, 4 after the transparent pass, 8 after each nested view (water, "
+	"portal door, 3D sky), 16 every r_gl_midframeflush_batches batches (7 = Patch 2147). Not saved: put it in "
+	"autoexec.cfg to keep it.");
+static cvar_t r_gl_midframeflush_batches = CVARFD("r_gl_midframeflush_batches", "48", CVAR_NOTFROMSERVER|CVAR_NOSAVE,
+	"FTESurf Patch 2165: with r_gl_midframeflush bit 16, the main view flushes after this many batches of each pass.");
+static int be_midflush;		//FTESurf Patch 2165: the main view's mask (its points skip nested views by r_refdef.recurse)
+static int be_midflushbatches;
+static float be_swapshare, be_swapms;	//FTESurf Patch 2165: the swap's smoothed share of the frame, and its wait
+static qboolean be_gpubehind;
+static unsigned int be_flushframes[2];	//frames without and with the extra points, for r_gl_midframeflush_stats
+void GLBE_NoteSwap(double swap, double frame)
+{
+	if (frame <= 0 || frame > 0.25)
+		return;	//the first frame, or a hitch/load: no reading
+	be_swapshare += (min(1, swap / frame) - be_swapshare) * 0.02f;	//~50 frames
+	be_swapms += (min(250, swap * 1000) - be_swapms) * 0.02f;
+	if (be_swapms > 0.5f)
+		be_gpubehind = true;
+	else if (be_swapms < 0.35f)
+		be_gpubehind = false;
+}
+static void BE_MidFrameFlushStats_f(void)
+{
+	Con_Printf("r_gl_midframeflush %s: swap %.2f ms, %.0f%% of the frame (smoothed); extra flush points on in %u of %u frames\n",
+		r_gl_midframeflush.string, be_swapms, 100 * be_swapshare, be_flushframes[1], be_flushframes[0] + be_flushframes[1]);
+	be_flushframes[0] = be_flushframes[1] = 0;
+}
 static int BE_MidFrameFlushMask(void)
 {
 	int m = r_gl_midframeflush.ival;
 	if (m >= 0)
-		return m & 7;
+		return m & 31;
 #if defined(WAYLANDQUAKE) && defined(USE_EGL)
 	{
 		extern rendererinfo_t rendererinfo_wayland_gl;
 		if (currentrendererstate.renderer == &rendererinfo_wayland_gl && gl_vendor && strstr(gl_vendor, "NVIDIA"))
-			return 7;
+			return be_gpubehind ? 31 : 7;	//Patch 2165: the nested-view and batch points while the GPU is behind
 	}
 #endif
 	return 0;
@@ -2705,6 +2739,8 @@ static int BE_MidFrameFlushMask(void)
 void GLBE_Init(void)
 {
 	Cvar_Register(&r_gl_midframeflush, "Graphical Nicaties");	//FTESurf Patch 2147
+	Cvar_Register(&r_gl_midframeflush_batches, "Graphical Nicaties");	//FTESurf Patch 2165
+	Cmd_AddCommand("r_gl_midframeflush_stats", BE_MidFrameFlushStats_f);
 #ifdef RTLIGHTS
 	Cvar_Register(&r_gl_rt_lightgroups, "Realtime Lighting");
 	Cvar_Register(&r_gl_rt_lamps, "Realtime Lighting");	//FTESurf Patch 2166
@@ -9420,6 +9456,8 @@ static void GLBE_SubmitMeshesSortRange(batch_t *sortlist, batch_t *end)
 				if (R_DrawSkyChain(batch))
 				{
 					shaderstate.identitylighting = il;
+					if (!r_refdef.recurse && (be_midflush & 8))
+						qglFlush();	//FTESurf Patch 2165: and on the 3D sky
 					continue;
 				}
 				shaderstate.identitylighting = il;
@@ -9432,6 +9470,8 @@ static void GLBE_SubmitMeshesSortRange(batch_t *sortlist, batch_t *end)
 		{
 			if (!GLBE_GenerateBatchTextures(batch, bs))
 				continue;
+			if (!r_refdef.recurse && (be_midflush & 8))
+				qglFlush();	//FTESurf Patch 2165: the GPU starts on the nested view (water, portal door) at once
 
 			/* FTESurf Patch 220: REBUILD BEFORE SUBMITTING.  This is the black doorway.
 
@@ -9508,6 +9548,12 @@ static void GLBE_SubmitMeshesSortRange(batch_t *sortlist, batch_t *end)
 		}
 
 		GLBE_SubmitBatch(batch);
+		if (!r_refdef.recurse && (be_midflush & 16) && shaderstate.mode == BEM_STANDARD &&
+			++be_midflushbatches >= max(4, r_gl_midframeflush_batches.ival))
+		{
+			be_midflushbatches = 0;
+			qglFlush();	//FTESurf Patch 2165: a long pass reaches the GPU in pieces
+		}
 	}
 	if (inst_report == host_framecount && nalias)
 		Con_Printf("r_instancing: list: %i alias batches, %i candidates, %i runs of 2+\n", nalias, ncand, nruns);
@@ -13253,6 +13299,12 @@ static qboolean GLBE_DrawSkyroomScaled(shader_t *skyshader)
 void GLBE_DrawWorld (batch_t **worldbatches)
 {
 	int midflush = r_refdef.recurse ? 0 : BE_MidFrameFlushMask();	//FTESurf Patch 2147: the main view only
+	if (!r_refdef.recurse)
+	{
+		be_midflush = midflush;	//FTESurf Patch 2165: for the nested-view and batch-count points below
+		be_midflushbatches = 0;
+		be_flushframes[(midflush & 24) != 0]++;
+	}
 #ifdef RTLIGHTS
 	extern cvar_t r_shadow_realtime_world, r_shadow_realtime_world_lightmaps;
 #endif

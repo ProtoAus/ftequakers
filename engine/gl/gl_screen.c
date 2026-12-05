@@ -360,7 +360,15 @@ qboolean GLSCR_UpdateScreen (void)
 		GL_LateWarp_Composite();
 		LateWarp_FrameEnd();
 		RSpeedRemark();
-		VID_SwapBuffers();
+		{	//FTESurf Patch 2165: the swap's wait decides r_gl_midframeflush's extra points
+			extern void GLBE_NoteSwap(double swap, double frame);
+			static double lastswapend;
+			double swapstart = Sys_DoubleTime(), swapend;
+			VID_SwapBuffers();
+			swapend = Sys_DoubleTime();
+			GLBE_NoteSwap(swapend - swapstart, lastswapend ? swapend - lastswapend : 0);
+			lastswapend = swapend;
+		}
 		RSpeedEnd(RSPEED_PRESENT);
 #if (defined(_WIN32) || (defined(__linux__) && !defined(ANDROID))) && !defined(FTE_SDL)
 		RSpeedRemark();
