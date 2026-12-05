@@ -930,8 +930,9 @@ cvar_t r_source_rtlights = CVARFD("r_source_rtlights", "0", CVAR_NOTFROMSERVER,
 static qboolean R_ImportSourceRTLights(const char *ents, infobuf_t *targets)
 {
 	char key[128], val[1024], target[256];
-	int seen = 0, points = 0, spots = 0, skipped = 0;
+	int seen = 0, points = 0, spots = 0, skipped = 0, bakedskip = 0;
 	qboolean usehdr = !Cvar_VariableValue("hl2_favour_ldr");
+	qboolean baked = Cvar_VariableValue("hl2_lt_strata_baked") > 0;	//FTESurf Patch 2162
 	const char *p = ents;
 	while ((p = COM_ParseOut(p, key, sizeof(key))) && !strcmp(key, "{"))
 	{
@@ -978,6 +979,11 @@ static qboolean R_ImportSourceRTLights(const char *ents, infobuf_t *targets)
 		if ((spawnflags & 1) || (direct != 2 && (specular != 2 || r_source_rtlights.ival < 2)))
 		{
 			skipped++;
+			continue;
+		}
+		if (direct != 2 && specular == 2 && baked)
+		{	//FTESurf Patch 2162: the hl2 plugin baked these specular-only lights as fill (hl2_lt_strata_baked)
+			bakedskip++;
 			continue;
 		}
 		if (!origin || !isfinite(org[0]) || !isfinite(org[1]) || !isfinite(org[2]) ||
@@ -1038,8 +1044,8 @@ static qboolean R_ImportSourceRTLights(const char *ents, infobuf_t *targets)
 		else points++;
 	}
 	if (seen)
-		Con_Printf("Source realtime lights: %d point, %d spot (%d in BSP, %d skipped; r_source_rtlights %d)\n",
-			points, spots, seen, skipped, r_source_rtlights.ival);
+		Con_Printf("Source realtime lights: %d point, %d spot (%d in BSP, %d skipped, %d baked as fill; r_source_rtlights %d)\n",
+			points, spots, seen, skipped, bakedskip, r_source_rtlights.ival);
 	return seen != 0;
 }
 

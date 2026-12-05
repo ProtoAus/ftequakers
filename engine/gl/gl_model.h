@@ -1238,7 +1238,7 @@ typedef struct model_s
 	//older one leaves both 0, and its props keep colliding at scale 1).  scaledtree: those hulls, as a second tree (its
 	//cnodes, bounded by its mins/maxs) that com_bih.c walks after this model's own whenever bih_oldscale is clear; the
 	//props' scale-1 leaves stay in this model's tree, unmoved (BIH_MODELSCALED), so older pins replay on the same tree.
-	//Lives in this model's memgroup.  APPEND-ONLY like the fields above.
+	//Its struct is in this model's memgroup, its nodes and twins in its own (Mod_PurgeModel frees both).  APPEND-ONLY.
 	unsigned int	scaledprops;
 	qboolean		scaledknown;
 	struct model_s	*scaledtree;
