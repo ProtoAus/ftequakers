@@ -27,6 +27,7 @@ void main ()
 void main ()
 {
 	vec4 col = texture2D(s_t0, tc);
+	col.rgb *= e_vlscale.rgb;	// GL's e_vlscale: r_lightmap_scale and the exposure, 1 under nodlight
 	if (arg_MASK!=0.0 && col.a < float(arg_MASK))
 		discard;
 	col = fog4blend(col * vc * e_colourident);

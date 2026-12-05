@@ -38,6 +38,10 @@ layout(std140, binding=0) uniform entityblock
 	vec4 rampwear_pad[2]; // the C struct always has them: keeps w_user at its offset
 #endif
 	vec4 w_user[16]; // CSQC VF_USERDATA, GL's uniform of the same name
+	// Appended: blobs built before these stop at w_user.
+	vec4 e_light_ambientcube[6]; // GL's (P268 C): linear, world axes, +x -x +y -y +z -z
+	vec4 e_srclight[22]; // GL's (P1919), SRCLIGHT_VEC4S, layout at entity_t::srclight
+	vec4 e_vlscale; // GL's: sprite light scale
 #ifdef KNIFE_SETTINGS
 	vec4 knife_settings[3]; // cl_knife_ seed/scale/rotation/fade, cl_vm_ same, wear (knife, vm)
 #endif

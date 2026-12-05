@@ -29,8 +29,9 @@
 !!argb envsrcmask=false
 !!argb envsrcspec=false
 
-// $bumpmap2 rides s_specular, as in GL. Not here: LIGHTSTYLED and FAKESHADOWS
-// (see lightmapped.glsl); GL's transition has no radiosity normal mapping.
+// $bumpmap2 rides s_specular, as in GL. Not here: LIGHTSTYLED (never set for a
+// Source BSP) and FAKESHADOWS (see lightmapped.glsl); GL's transition has no
+// radiosity normal mapping.
 
 #define SOURCE_LM_BICUBIC
 #include "sys/defs.h"

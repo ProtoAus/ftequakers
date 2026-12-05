@@ -2,6 +2,7 @@
 !!permu BUMP
 !!permu FULLBRIGHT
 !!permu REFLECTCUBEMASK
+!!permu VC
 !!cvarb r_fog_exp2=true
 !!cvarb r_fog_linear=false
 !!cvarb hl2_fog_alphamul=false
@@ -28,13 +29,17 @@
 !!argb envsrcmask=0
 !!argb envsrcspec=0
 !!argb envsrcpost=0
+!!argb bumpcube=0
+!!argb ambientcube=0
 
 // Source VertexLitGeneric after GL plugins/hl2/glsl/vmt/vertexlit.glsl: diffuse,
-// static instance bake, directional light on the half-Lambert fold, per-pixel
-// bump (P1763), $envmap (P268 B, P1811), self-illum, scroll, missing-image
-// pattern, cutout, fog. GL-only inputs are not here: the ambient cube
-// (#BUMPCUBE, AMBIENTCUBE), e_srclight (P1919), the GL cascade/live sun and
-// the Strata .vhv sun share, r_glsl_rtenvsphere and GPU skinning.
+// static instance bake (VC), directional light on the half-Lambert fold,
+// per-pixel bump (P1763), ambient-cube relief (#BUMPCUBE, #AMBIENTCUBE, P268 C),
+// Source's lighting state (e_srclight, P1919), $envmap (P268 B, P1811),
+// self-illum, scroll, missing-image pattern, cutout, fog. GL-only: the cascade
+// live sun (and the fold or state that leaves the sun to it, Sh_LiveSunCascades),
+// the Strata .vhv sun share (VC alpha), r_glsl_rtenvsphere, GPU skinning; the
+// rigid instanced variant has no per-prop cube or state.
 #include "sys/defs.h"
 #include "sys/source_cutout.h"
 #include "sys/source_linearblend.h"
@@ -72,7 +77,69 @@ layout(std430, binding=SOURCE_RIGID_BAKE_BINDING) readonly buffer rigid_bake { u
 #else
 #define instance_colour e_colourident
 #define instance_lightdir e_light_dir
+// P1919: unbumped, the linear light; bumped, the four lights' attenuation. Per vertex, as GL.
+layout(location=14) varying vec4 src_v;
 #endif
+
+// Source's six-face cube by a unit normal (common_vertexlitgeneric_dx9.h AmbientLight).
+vec3 SourceCube(vec4 face[6], vec3 n)
+{
+	vec3 n2 = n * n;
+	return n2.x * ((n.x < 0.0) ? face[1].rgb : face[0].rgb) +
+		n2.y * ((n.y < 0.0) ? face[3].rgb : face[2].rgb) +
+		n2.z * ((n.z < 0.0) ? face[5].rgb : face[4].rgb);
+}
+
+// P1919, GL's SRCLIGHT helpers. A light at 6+4i: (rgb, type 0 point 1 spot 2 directional), (origin, spot exponent),
+// (direction it shines, stopdot2), (constant, linear, quadratic attenuation, 1/(stopdot-stopdot2)).
+bool SourceSrcOn()
+{
+	return !VC && !arg_ambientcube && e_srclight[0].w > 0.5;
+}
+vec3 SrcAmbient(vec3 n)
+{
+	return SourceCube(vec4[6](e_srclight[0], e_srclight[1], e_srclight[2], e_srclight[3], e_srclight[4], e_srclight[5]), n);
+}
+float SrcAtten(int i, vec3 wp)
+{
+	vec4 l0 = e_srclight[6+4*i], l1 = e_srclight[7+4*i], l2 = e_srclight[8+4*i], l3 = e_srclight[9+4*i];
+	if (l0.w > 1.5)
+		return 1.0;
+	vec3 ld = l1.xyz - wp;
+	float d2 = dot(ld, ld);
+	float ood = inversesqrt(max(d2, 1e-8));
+	float att = 1.0 / max(dot(l3.xyz, vec3(1.0, d2 * ood, d2)), 1e-6);
+	if (l0.w > 0.5)
+		att *= clamp(pow(max(0.0001, (dot(l2.xyz, -ld * ood) - l2.w) * l3.w), l1.w), 0.0, 1.0);
+	return att;
+}
+vec3 SrcToLight(int i, vec3 wp)
+{
+	return (e_srclight[6+4*i].w > 1.5) ? -e_srclight[8+4*i].xyz : normalize(e_srclight[7+4*i].xyz - wp);
+}
+float SrcDiffuse(vec3 n, vec3 tl)
+{
+	float ndl = dot(n, tl);
+	if (arg_halflambert)
+	{
+		ndl = clamp(ndl * 0.5 + 0.5, 0.0, 1.0);
+		return ndl * ndl;
+	}
+	return max(ndl, 0.0);
+}
+// The four lights at world normal n and position wp, each scaled by att.
+vec3 SrcLights(vec3 n, vec3 wp, vec4 att)
+{
+	return e_srclight[6].rgb * (att.x * SrcDiffuse(n, SrcToLight(0, wp))) +
+		e_srclight[10].rgb * (att.y * SrcDiffuse(n, SrcToLight(1, wp))) +
+		e_srclight[14].rgb * (att.z * SrcDiffuse(n, SrcToLight(2, wp))) +
+		e_srclight[18].rgb * (att.w * SrcDiffuse(n, SrcToLight(3, wp)));
+}
+vec3 SrcEncode(vec3 l)	// linear to display, the sRGB curve
+{
+	l = max(l, vec3(0.0));
+	return mix(l * 12.92, 1.055 * pow(l, vec3(1.0/2.4)) - 0.055, step(0.0031308, l));
+}
 #ifdef VMT_SOURCE_SHADOW
 #include "sys/sourceshadow.h"
 layout(location=2) varying vec3 shadowpos;
@@ -115,7 +182,8 @@ void main()
 	vec3 ambient = prop.ambient.rgb, direction = prop.direction.rgb, direct = prop.direct.rgb;
 #else
 	gl_Position = ftetransform();
-	vec3 vertex_light = v_colour.rgb;
+	// GL's VC (P259): only the entity's own bake, not whatever colours the draw has
+	vec3 vertex_light = VC ? v_colour.rgb : vec3(1.0);
 	vec3 ambient = e_light_ambient, direction = e_light_dir, direct = e_light_mul;
 #endif
 #ifdef SOURCE_PROP_SUN
@@ -127,6 +195,26 @@ void main()
 	mnorm = n;
 	vec3 directed = SourcePropRamp(dot(n, direction)) * direct;
 	lighting = max(vec3(0.0), ambient + directed) * vertex_light;
+#ifndef SOURCE_RIGID_INSTANCING
+	if (arg_ambientcube)
+	{	// GL's #AMBIENTCUBE: the cube alone, by the model-space normal as GL takes it (its FIXME)
+		directed = vec3(0.0);
+		lighting = SourceCube(e_light_ambientcube, n) * vertex_light;
+	}
+	src_v = vec4(0.0);
+	if (SourceSrcOn())
+	{
+		vec3 sw = (m_model * vec4(v_position, 1.0)).xyz;
+		vec4 att = vec4(SrcAtten(0, sw), SrcAtten(1, sw), SrcAtten(2, sw), SrcAtten(3, sw));
+		if (BUMP)
+			src_v = att;
+		else
+		{
+			vec3 sn = normalize((m_model * vec4(n, 0.0)).xyz);
+			src_v.rgb = SrcAmbient(sn) + SrcLights(sn, sw, att);
+		}
+	}
+#endif
 	if (BUMP)
 	{
 		SourcePropFrame(n, v_svector, v_tvector);
@@ -135,7 +223,7 @@ void main()
 	}
 #ifdef VMT_SOURCE_SHADOW
 	shadowpos = SourceShadowPosition(v_position);
-	directional = min(lighting, max(directed, vec3(0.0)) * v_colour.rgb);
+	directional = min(lighting, max(directed, vec3(0.0)) * vertex_light);
 #endif
 }
 #endif
@@ -201,22 +289,49 @@ void main()
 	float coverage = arg_masklt ? SourceCutoutCoverage(base.a, arg_mask) : -1.0;
 
 	vec3 shaded = lighting;
-	vec3 n_refl = normalize(mnorm);
+	vec3 n_refl = normalize(mnorm), n_light = n_refl;
 	if (BUMP)
 	{
 		vec3 n = n_refl, tn = normalize(texture2D(s_normalmap, basetc).rgb - 0.5);
 		// GL lights from the texel as Source reads it (vertexlit.glsl:692) but
 		// flips green for the reflection unless #BUMPGREENFIX (:461-463).
-		vec3 n_light = normalize(tn.x * frame_s + tn.y * frame_t + tn.z * n);
+		n_light = normalize(tn.x * frame_s + tn.y * frame_t + tn.z * n);
 		if (!arg_bumpgreenfix)
 			n_refl = normalize(tn.x * frame_s - tn.y * frame_t + tn.z * n);
 		else
 			n_refl = n_light;
-		// P1763: the directional term per pixel; a VRAD-baked prop has no
-		// directional half, so this leaves its bake as it was.
-		vec3 l = instance_lightdir * inversesqrt(max(dot(instance_lightdir, instance_lightdir), 1e-8));
-		shaded = max(vec3(0.0), ambient_v + SourcePropRamp(dot(n_light, l)) * direct_v);
+		// #BUMPCUBE (P268 C): cube(bumped normal) / cube(vertex normal) in linear light, to display with the
+		// vertex light's 2.2. A flat normal or no cube (r_cubelight 0 sends zeros) gives exactly 1.
+		vec3 relief = vec3(1.0);
+#ifndef SOURCE_RIGID_INSTANCING
+		if (arg_bumpcube)
+		{
+			vec3 nb = normalize((m_model * vec4(n_refl, 0.0)).xyz);	// GL's normal_f, green as above
+			vec3 ng = normalize((m_model * vec4(n, 0.0)).xyz);
+			relief = clamp(pow((SourceCube(e_light_ambientcube, nb) + vec3(0.0005)) /
+				(SourceCube(e_light_ambientcube, ng) + vec3(0.0005)), vec3(1.0 / 2.2)), 0.0, 4.0);
+		}
+#endif
+		if (!VC && !arg_ambientcube)
+		{	// P1763 (GL's BUMPSUN): the directional term per pixel over the relieved ambient part
+			vec3 l = instance_lightdir * inversesqrt(max(dot(instance_lightdir, instance_lightdir), 1e-8));
+			shaded = max(vec3(0.0), max(ambient_v, vec3(0.0)) * relief + SourcePropRamp(dot(n_light, l)) * direct_v);
+		}
+		else	// a bake or the cube alone: no directional term, the relief over all of it
+			shaded = lighting * relief;
 	}
+#ifndef SOURCE_RIGID_INSTANCING
+	if (SourceSrcOn())
+	{	// P1919: Source's lighting state replaces the fold, its directional term and the relief
+		vec3 src = src_v.rgb;
+		if (BUMP)
+		{
+			vec3 snw = normalize((m_model * vec4(n_light, 0.0)).xyz);
+			src = SrcAmbient(snw) + SrcLights(snw, (m_model * vec4(mpos, 1.0)).xyz, src_v);
+		}
+		shaded = SrcEncode(src);
+	}
+#endif
 #ifdef SOURCE_PROP_SUN
 	shaded *= PropSunMultiplier();
 #endif

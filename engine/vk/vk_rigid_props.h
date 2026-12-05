@@ -89,7 +89,7 @@ static void VKBE_DrawRigidRun(vk_rigid_run_t *run)
 		vk_rigid_bake.range = VK_WHOLE_SIZE;
 		offsets[VK_BUFF_COL] = 0; // unused by the variant; needed by shared pipeline binding
 		vkCmdBindVertexBuffers(cmd, 0, VK_BUFF_MAX, buffers, offsets);
-		if (BE_SetupMeshProgram(p, k->pass, k->shader->flags, k->indices * run->count, PERMUTATION_VERTEX_COLOUR_UNORM8))
+		if (BE_SetupMeshProgram(p, k->pass, k->shader->flags, k->indices * run->count, PERMUTATION_VERTEX_COLOUR_UNORM8 | PERMUTATION_VC))
 		{
 			vkCmdDrawIndexed(cmd, k->indices, run->count, k->first, 0, 0);
 			if (vk_draw_census.ival)
@@ -110,7 +110,7 @@ static void VKBE_DrawRigidRun(vk_rigid_run_t *run)
 			shaderstate.ubo_entity = run->entities[i];
 			offsets[VK_BUFF_COL] = (VkDeviceSize)run->instance[i].bake[0] * sizeof(uint32_t);
 			vkCmdBindVertexBuffers(cmd, 0, VK_BUFF_MAX, buffers, offsets);
-			if (BE_SetupMeshProgram(k->pass->prog, k->pass, k->shader->flags, k->indices, PERMUTATION_VERTEX_COLOUR_UNORM8))
+			if (BE_SetupMeshProgram(k->pass->prog, k->pass, k->shader->flags, k->indices, PERMUTATION_VERTEX_COLOUR_UNORM8 | PERMUTATION_VC))
 				vkCmdDrawIndexed(cmd, k->indices, 1, k->first, 0, 0);
 		}
 	}
@@ -134,6 +134,7 @@ static qboolean VKBE_QueueRigidProp(vk_rigid_run_t *run, batch_t *batch)
 	VkDeviceSize bakeoffset;
 	const char *name;
 	unsigned int bits;
+	float exposure;
 	const size_t prefix = sizeof("vmt/vertexlit") - 1;
 
 	if (!vbo || vbo->numbones || m->numbones || m->xyz2_array || m->vbofirstvert ||
@@ -182,9 +183,10 @@ static qboolean VKBE_QueueRigidProp(vk_rigid_run_t *run, batch_t *batch)
 	}
 	out = &run->instance[run->count];
 	memcpy(out->mvp, vk_rigid_mvp, sizeof(out->mvp));
-	Vector4Set(out->ambient, e->light_avg[0], e->light_avg[1], e->light_avg[2], 0);
+	exposure = VKBE_ModelExposure();	// as the entity block's e_light_ambient/e_light_mul
+	Vector4Set(out->ambient, e->light_avg[0]*exposure, e->light_avg[1]*exposure, e->light_avg[2]*exposure, 0);
 	Vector4Set(out->direction, e->light_dir[0], e->light_dir[1], e->light_dir[2], 0);
-	Vector4Set(out->direct, e->light_range[0], e->light_range[1], e->light_range[2], 0);
+	Vector4Set(out->direct, e->light_range[0]*exposure, e->light_range[1]*exposure, e->light_range[2]*exposure, 0);
 	if (key.flags & BEF_FORCECOLOURMOD)
 		Vector4Copy(e->shaderRGBAf, out->colour);
 	else

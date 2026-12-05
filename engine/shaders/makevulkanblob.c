@@ -95,6 +95,7 @@ int generatevulkanblobs(struct blobheader *blob, size_t maxblobsize, const char 
 		"FOG",
 		"FRAMEBLEND",
 		"LIGHTSTYLED",
+		"VC",	// PERMUTATION_BIT_VC: bit i is shader.h's PERMUTATION_BIT_*
 		NULL
 	};
 

@@ -31,8 +31,10 @@
 !!argb envsrcmask=false
 !!argb envsrcspec=false
 
-// GL arguments not here: LIGHTSTYLED (VK has no v_lmcoord2-4 or per-style
-// e_lmscale and never sets the permutation; see defaultwall.glsl), FAKESHADOWS
+// GL arguments not here: LIGHTSTYLED, which GL sets only for a batch with
+// lightmap[1] (gl_backend.c); a Source BSP builds its batches with
+// paintlightmaps (mod_vbsp.c), so Mod_Batches_AllocLightmaps gives one page
+// and Surf_BuildLightMap mixes the styles into it. FAKESHADOWS
 // (VK's live sun is the _propsun variant), DELUXE (inferred from the bound
 // deluxemap, sys/source_world_bump.h). #ENVSAT=r,g,b: GL reads only r.
 

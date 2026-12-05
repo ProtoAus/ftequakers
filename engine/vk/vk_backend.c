@@ -598,6 +598,9 @@ typedef struct
 	vec4_t rampwear_settings;
 	vec4_t rampwear_debug;
 	vec4_t w_user[16];	// r_refdef.userdata (CSQC VF_USERDATA)
+	vec4_t e_light_ambientcube[6];	// shaders/vulkan/sys/defs.h: append only
+	vec4_t e_srclight[SRCLIGHT_VEC4S];
+	vec4_t e_vlscale;
 	vec4_t knife_settings[3];	// knife_finish's live cvars (VKBE_KnifeUniforms)
 } vkcbuf_entity_t;
 
@@ -2697,6 +2700,31 @@ static void BE_BindWhiteColours(unsigned int vertcount, VkBuffer *buffer, VkDevi
 	}
 }
 
+// GL's VC test (gl_backend.c, PERMUTATION_VC): the one mesh's colours are the drawn entity's own per-vertex bake, the
+// slice gl_alias.c installs after its bounds checks. 1: RGBA8 (vertlightbytes), 2: float (vertlightcolors), 0: not.
+static int VKBE_EntityBake(void)
+{
+	const entity_t *e = shaderstate.curbatch ? shaderstate.curbatch->ent : NULL;
+	const mesh_t *m = shaderstate.meshlist[0];
+	uintptr_t p, base;
+	if (!e || shaderstate.nummeshes != 1 || e->vertlightverts <= 0 || !m->numvertexes || m->numvertexes > e->vertlightverts)
+		return 0;
+	if (e->vertlightbytes && m->colors4b_array)
+	{
+		p = (uintptr_t)m->colors4b_array;
+		base = (uintptr_t)e->vertlightbytes;
+		return (p >= base && (p - base) % 4 == 0 && (p - base) / 4 <= (size_t)(e->vertlightverts - m->numvertexes)) ? 1 : 0;
+	}
+	if (e->vertlightcolors && m->colors4f_array[0])
+	{
+		p = (uintptr_t)m->colors4f_array[0];
+		base = (uintptr_t)e->vertlightcolors;
+		return (p >= base && (p - base) % sizeof(vec4_t) == 0 &&
+			(p - base) / sizeof(vec4_t) <= (size_t)(e->vertlightverts - m->numvertexes)) ? 2 : 0;
+	}
+	return 0;
+}
+
 static void BE_GenerateColourMods(unsigned int vertcount, const shaderpass_t *pass, VkBuffer *buffer, VkDeviceSize *offset)
 {
 	const mesh_t *m = shaderstate.meshlist[0];
@@ -3948,6 +3976,10 @@ static qboolean BE_TrySetupMeshProgram(program_t *p, shaderpass_t *pass, unsigne
 		perm |= PERMUTATION_FOG;
 //	if (r_glsl_offsetmapping.ival && TEXLOADED(shaderstate.curtexnums->bump))
 //		perm |= PERMUTATION_OFFSET;
+	// GL's VC: the draw bound the entity's own bake as the colours (VKBE_EntityBake). Rides in vertexpermu so a
+	// deferred replay keeps it, but it selects the program's permutation, not the vertex format.
+	perm |= vertexpermu & PERMUTATION_VC;
+	vertexpermu &= ~PERMUTATION_VC;
 	perm &= p->supportedpermutations;
 
 	{
@@ -4632,6 +4664,29 @@ static void BE_DrawMeshChain_Internal(void)
 				vertexoffsets[VK_BUFF_LMTC] = vertexoffsets[VK_BUFF_TC];
 			}
 		}
+		// The entity's bake as the colours, for a program that reads it (vertexlit's VC). A VBO's own colours are not
+		// it, so bind it for a zero-based draw of the one mesh; the streamed arrays above already are it.
+		if (altshader->prog->supportedpermutations & PERMUTATION_VC)
+		{
+			const mesh_t *bm = shaderstate.meshlist[0];
+			int bake = VKBE_EntityBake();
+			if (bake && shaderstate.batchvbo && !bm->vbofirstvert)
+			{
+				if (bake == 1)
+				{
+					if (!VKBE_BindPropColours(shaderstate.curbatch->ent, bm, &vertexbuffers[VK_BUFF_COL], &vertexoffsets[VK_BUFF_COL]))
+						memcpy(VKBE_AllocateStreamingSpace(DB_VBO, bm->numvertexes * sizeof(*bm->colors4b_array), &vertexbuffers[VK_BUFF_COL], &vertexoffsets[VK_BUFF_COL]),
+							bm->colors4b_array, bm->numvertexes * sizeof(*bm->colors4b_array));
+					vertexpermu |= PERMUTATION_VERTEX_COLOUR_UNORM8;
+				}
+				else
+					memcpy(VKBE_AllocateStreamingSpace(DB_VBO, bm->numvertexes * sizeof(vec4_t), &vertexbuffers[VK_BUFF_COL], &vertexoffsets[VK_BUFF_COL]),
+						bm->colors4f_array[0], bm->numvertexes * sizeof(vec4_t));
+				vertexpermu |= PERMUTATION_VC;
+			}
+			else if (bake && !shaderstate.batchvbo)
+				vertexpermu |= PERMUTATION_VC;
+		}
 
 #ifdef RTLIGHTS
 		const qboolean source_receiver = vk_source_groups.entitylight && vk_source_groups.eligible &&
@@ -4715,6 +4770,8 @@ static void BE_DrawMeshChain_Internal(void)
 					}
 					else
 						BE_BindWhiteColours(m->numvertexes, &vertexbuffers[VK_BUFF_COL], &vertexoffsets[VK_BUFF_COL]);
+					if (VKBE_EntityBake())
+						vertexpermu |= PERMUTATION_VC;
 				}
 				else if (p->prog->name && !strncmp(p->prog->name, "vmt/animated", 12) &&
 					(!p->prog->name[12] || p->prog->name[12] == '#'))
@@ -5596,6 +5653,61 @@ static void VKBE_FogRadial(vec4_t out)
 	out[3] = (p[9] + 1.0f + 2.0f * v->y / v->height) / p[5];
 }
 
+// gl_backend.c BE_ModelExposureLinear/BE_ModelExposure: r_exposure reaches model light as R_UpdateHDR puts it on the lightmap.
+static float VKBE_ModelExposureLinear(void)
+{
+	extern cvar_t r_exposure;
+	return ((r_exposure.value > 0) ? r_exposure.value : 1) * ((r_refdef.flags & RDF_NOWORLDMODEL) ? 1 : r_autoexposure_value);
+}
+static float VKBE_ModelExposure(void)
+{
+	float e = VKBE_ModelExposureLinear();
+	return (e != 1) ? pow(e, 1/2.2) : 1;
+}
+
+// GL's SP_E_L_AMBIENT, SP_E_L_MUL, SP_E_L_AMBIENTCUBE, SP_E_SRCLIGHT and SP_E_VLSCALE (gl_backend.c). Write-only: the
+// streaming UBO may be uncached.
+static void VKBE_EntityLightUniforms(vkcbuf_entity_t *fte_restrict cbe, const entity_t *fte_restrict e)
+{
+	extern cvar_t r_cubelight;
+	static const float zerocube[6*3];
+	static const float testcube[6*3] = {	// r_cubelight 2, as BE_EntityAmbientCube
+		0.30f,0.30f,0.30f,	0.30f,0.30f,0.30f,
+		0.30f,0.30f,0.30f,	0.30f,0.30f,0.30f,
+		1.00f,1.00f,1.00f,	0.02f,0.02f,0.02f};
+	const float *cube = (const float*)e->light_cube;
+	float xl = VKBE_ModelExposureLinear(), x = VKBE_ModelExposure(), s;
+	int k;
+
+	VectorScale(e->light_avg, x, cbe->e_light_ambient);
+	VectorScale(e->light_range, x, cbe->e_light_mul);
+
+	// An all-zero cube is "none" (ratio 1). r_cubelight 0 sends zeros for a real one.
+	for (k = 0; k < 6*3 && !cube[k]; k++)
+		;
+	if (k < 6*3 && !r_cubelight.ival)
+		cube = zerocube;
+	else if (k < 6*3 && r_cubelight.ival == 2)
+		cube = testcube;
+	for (k = 0; k < 6; k++)
+		Vector4Set(cbe->e_light_ambientcube[k], cube[k*3+0], cube[k*3+1], cube[k*3+2], 0);
+
+	// The cube and light colours take the exposure linear, as Source's tonemap scale.
+	if (e->srclight[0][3] > 0.5)
+	{
+		for (k = 0; k < SRCLIGHT_VEC4S; k++)
+		{
+			s = (k < 6 || !((k - 6) & 3)) ? xl : 1;
+			Vector4Set(cbe->e_srclight[k], e->srclight[k][0]*s, e->srclight[k][1]*s, e->srclight[k][2]*s, e->srclight[k][3]);
+		}
+	}
+	else
+		memset(cbe->e_srclight, 0, sizeof(cbe->e_srclight));
+
+	s = (shaderstate.flags & BEF_NODLIGHT) ? 1 : shaderstate.identitylighting;
+	Vector4Set(cbe->e_vlscale, s, s, s, 1);
+}
+
 static void BE_RotateForEntity (const entity_t *fte_restrict e, const model_t *fte_restrict mod)
 {
 	int i;
@@ -5789,10 +5901,10 @@ static void BE_RotateForEntity (const entity_t *fte_restrict e, const model_t *f
 
 	cbe->e_time = shaderstate.curtime = r_refdef.time - shaderstate.curentity->shaderTime;
 
-	VectorCopy(e->light_avg, cbe->e_light_ambient);
 	cbe->e_unlit_exposure = (r_refdef.flags & RDF_NOWORLDMODEL) ? 1 : r_autoexposure_sky.value;
 	VectorCopy(e->light_dir, cbe->e_light_dir);		cbe->pad2 = 0;
-	VectorCopy(e->light_range, cbe->e_light_mul);	cbe->pad3 = 0;
+	cbe->pad3 = 0;
+	VKBE_EntityLightUniforms(cbe, e);
 
 	for (i = 0; i < MAXRLIGHTMAPS ; i++)
 	{

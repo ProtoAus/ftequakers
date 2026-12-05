@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2161 — Vulkan: OpenGL's lighting inputs for Source props
+
+**Problem.** On Vulkan, VertexLitGeneric props drawn from a vertex buffer (the normal case) read the buffer's empty colours, i.e. white, instead of their `.vhv` bake, so baked props drew flat at full brightness. Prop ambient cubes (`#BUMPCUBE`, `r_cubelight`), GL's Source model lighting (`e_srclight`, P1919), sprite light scale (`e_vlscale`) and exposure on prop light were also missing, so props sat brighter or flatter than the world around them.
+
+**Change.** Bind the prop's bake, with GL's vertex-colour rule (a prop's colours multiply light only when they are its own bake). Append `e_light_ambientcube`, `e_srclight` and `e_vlscale` to the Vulkan entity block, filled as GL fills them, and port `#BUMPCUBE`, P1919 lighting (per vertex unbumped, per pixel bumped) and `e_vlscale` to the Vulkan programs. Prop ambient and directional light follow `r_exposure` and auto-exposure as on GL. Lightstyled world lightmaps needed nothing: every map World of Surf loads has its styles mixed into one lightmap page on the CPU. Still open: the Strata cascade sun on props with `r_shadows 2`, the `.vhv` baked-sun share, `defaultskin` VC, and the experimental instanced-prop path.
+
+**Verified.** See Patch 2154's shared verification. With world realtime lights and Source light entities on (12 maps), Vulkan-vs-GL fell on surf_botanica 9.26 -> 0.54, surf_borderlands_h 7.28 -> 0.33 and surf_bikini_bottom 3.05 -> 0.19/255; the other nine stayed within 0.1.
+
 ## Patch 2160 — Vulkan: realtime lights pick and draw surfaces as OpenGL does
 
 **Problem.** Vulkan ignored each surface's own light-pass shader, so per-surface options (`#NOBUMP` lit sprites, `#VERTEXCOLOURS` rtsmoke, mask overrides) did nothing; it took culling and polygon offset from the stock light shader, never added `#FLAT`, used 5 PCF taps where GL defaults to 9, and switched shadow maps off under MSAA.
