@@ -144,7 +144,7 @@ int r_cubelight_used;
 int r_cubelight_gated;
 
 #ifdef GLQUAKE
-static texid_t shadowmap[4+4];	//FTESurf Patch 1880: [3] = the 3D sky room's sun cascades, kept between frames; Patch 1885: [4..7] = each cascade's kept world depth
+static texid_t shadowmap[4+4+2];	//FTESurf Patch 1880: [3] = the 3D sky room's sun cascades, kept between frames; Patch 1885: [4..7] = each cascade's kept world depth; Patch 2145: [8] a portal's view's cascades, [9] its sky room's, kept
 static int shadow_fbo_id;
 static int shadow_fbo_depth_num;
 #endif

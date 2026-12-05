@@ -2287,6 +2287,13 @@ qboolean GLR_DrawPortal(batch_t *batch, batch_t **blist, batch_t *depthmasklist[
 	/*broken stuff*/
 	AngleVectors (r_refdef.viewangles, vpn, vright, vup);
 	VectorCopy (r_refdef.vieworg, r_origin);
+#ifdef RTLIGHTS
+	{
+		extern qboolean r_fakeshadows;
+		if (r_fakeshadows)
+			Sh_NestedViewDone();	//FTESurf Patch 2145: the main view's sun cascades again, not the portal's (needs r_origin/vpn back)
+	}
+#endif
 
 	GLBE_SelectEntity(&r_worldentity);
 

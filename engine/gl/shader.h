@@ -1183,6 +1183,7 @@ void Sh_PreGenerateLights(void);
 //Draws lights, called from the backend
 void Sh_DrawLights(qbyte *vis);
 void Sh_GenerateFakeShadows(void);
+void Sh_NestedViewDone(void);	//FTESurf Patch 2145: the main view's sun cascades again after a portal's view
 int Sh_FakeShadowFilter(int visedictindex);	//nettest P110: 1 = this visedict casts into the atlas cell currently being rendered. Always 1 outside the fake-shadow pass.
 #ifdef RTLIGHTS
 void Sh_CheckSettings(void);

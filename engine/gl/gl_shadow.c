@@ -4435,6 +4435,21 @@ static qboolean Sh_GenerateCascadeAtlas(dlight_t *l, int cascades, int txsize, i
 	return true;
 }
 
+/*FTESurf Patch 2145: a portal door's view keeps its sun cascades out of the main view's atlases.
+  A portal (linked_portal_door, `portalfbo`) sorts first, so its far view is a whole R_RenderScene drawn from inside the
+  main view's opaque pass, after the main view's cascades: it drew four cascades of its own around its far eye into the
+  views' atlas (shadowmap 2), so every surface the main view drew after it that frame sampled the portal's cascades with
+  the portal's slot matrices, and the main view's kept outer cells (Patch 1883) were spoiled, so its next frame drew all
+  four again.  Its 3D sky likewise redrew the sky room's kept cascades (Patch 1880) around its own sky camera, so the
+  main view's sky room drew them again on its next frame (bhop_canals t=148-156 s: ~5% of the slowest frames).  Now a
+  view inside a portal draws its cascades into shadowmap 8 and its sky room keeps its own in shadowmap 9, and the main
+  view's slots, atlas and sun are restored when the portal returns (Sh_NestedViewDone), as a water capture's are.*/
+static cvar_t r_shadows_portalatlas = CVARD("r_shadows_portalatlas", "1", "FTESurf Patch 2145: 1 = a portal door's view (and its 3D sky) draws its sun cascades into shadow atlases of its own, and the main view's cascades are restored after it, so the main view keeps its own shadows (and its kept cascades) in frames that draw a portal. 0 = into the main view's atlases, as before Patch 2145: the main view's surfaces drawn after a portal sampled the portal's cascades for the rest of that frame.");
+static int Sh_PortalTree(void)	//1 = this view is a portal's far view or nested inside one
+{
+	return r_refdef.insideportal && r_shadows_portalatlas.ival;
+}
+
 /*FTESurf Patch 1880: the 3D sky room's sun cascades, kept between frames.
   GLBE_DrawWorld runs Sh_GenerateFakeShadows for every view it draws, and the sky room's view is drawn first, from inside
   the main view's sky batches: it drew four cascades around the sky camera every frame, then the main view drew its own
@@ -4447,7 +4462,7 @@ static qboolean Sh_GenerateCascadeAtlas(dlight_t *l, int cascades, int txsize, i
   the sky camera by at most that fraction of the nearest one.*/
 static cvar_t r_shadows_skyroomrate = CVARD("r_shadows_skyroomrate", "10", "FTESurf Patch 1880: on a Source map with sun cascades, how many times a second at most the 3D sky room's own cascades are drawn again (they are kept, with their matrices, in an atlas of their own between); they are also drawn again when a setting they use changes or the sky camera moves r_shadows_skyroommove of the nearest cascade's radius. 0: every frame, as before Patch 1880 (the sky room then draws into the views' atlas).");
 static cvar_t r_shadows_skyroommove = CVARD("r_shadows_skyroommove", "0.125", "FTESurf Patch 1880: the share of the 3D sky room's nearest sun cascade radius its camera may move before its kept cascades are drawn again.");
-static struct
+typedef struct
 {
 	qboolean valid;
 	model_t *model;
@@ -4461,9 +4476,12 @@ static struct
 	double time;
 	unsigned int draws, kept;	//r_shadows_cascade_debug
 	fakeshadowstate_t st;
-} sh_skycascades;
+} shskycascades_t;
+static shskycascades_t sh_skycascadeset[2];	//FTESurf Patch 2145: [1] = the sky room seen through a portal (shadowmap 9)
 static void Sh_SkyroomCascades(dlight_t *l, int cascades, int txsize)
 {
+	shskycascades_t *sc = &sh_skycascadeset[Sh_PortalTree()];
+	int atlas = sc == sh_skycascadeset ? 3 : 9;
 	qboolean nothrowfade = (r_shadows_sunfloor.vec4[0] + r_shadows_sunfloor.vec4[1] + r_shadows_sunfloor.vec4[2] > 0);
 	qboolean worldcast = nothrowfade && Sh_SunWorldMesh();
 	float outer = max(64.0f, r_shadows_cascade_dist.value);
@@ -4473,45 +4491,45 @@ static void Sh_SkyroomCascades(dlight_t *l, int cascades, int txsize)
 	vec3_t sundir, d;
 	int cx, cy, csize;
 	VectorCopy(l->axis[0], sundir);
-	VectorSubtract(r_origin, sh_skycascades.eye, d);
-	if (sh_skycascades.valid && sh_skycascades.model == cl.worldmodel && sh_skycascades.world == sh_skycascadesworld && sh_skycascades.cascades == cascades &&
-		sh_skycascades.txsize == txsize && sh_skycascades.fmt == fmt && sh_skycascades.outer == outer &&
-		sh_skycascades.ratio == ratio && sh_skycascades.distance == r_shadows_distance.value &&
-		sh_skycascades.bias == r_shadows_bias.value && VectorCompare(sh_skycascades.sundir, sundir) &&
-		sh_skycascades.worldcast == worldcast && sh_skycascades.nothrowfade == nothrowfade &&
-		realtime >= sh_skycascades.time && realtime - sh_skycascades.time < 1.0 / r_shadows_skyroomrate.value &&
+	VectorSubtract(r_origin, sc->eye, d);
+	if (sc->valid && sc->model == cl.worldmodel && sc->world == sh_skycascadesworld && sc->cascades == cascades &&
+		sc->txsize == txsize && sc->fmt == fmt && sc->outer == outer &&
+		sc->ratio == ratio && sc->distance == r_shadows_distance.value &&
+		sc->bias == r_shadows_bias.value && VectorCompare(sc->sundir, sundir) &&
+		sc->worldcast == worldcast && sc->nothrowfade == nothrowfade &&
+		realtime >= sc->time && realtime - sc->time < 1.0 / r_shadows_skyroomrate.value &&
 		DotProduct(d, d) <= nearest*nearest * r_shadows_skyroommove.value*r_shadows_skyroommove.value &&
-		GLBE_ShadowAtlasKept(3, txsize, txsize, fmt))
+		GLBE_ShadowAtlasKept(atlas, txsize, txsize, fmt))
 	{	//as the draw below leaves it: the receivers' slots and atlas, the shadow-map scale, and the sun selected
 		Sh_CascadeCellRect(0, cascades, txsize, &cx, &cy, &csize);
-		GLBE_RestoreFakeShadowState(&sh_skycascades.st, 3);
+		GLBE_RestoreFakeShadowState(&sc->st, atlas);
 		GLBE_SetupForShadowMap(l, txsize, txsize, (csize-2*16)/(float)txsize);
 		Sh_CascadeEpilogue(l, sundir, txsize);
-		sh_skycascades.kept++;
+		sc->kept++;
 		return;
 	}
-	sh_skycascades.valid = false;
-	if (!Sh_GenerateCascadeAtlas(l, cascades, txsize, 3))
+	sc->valid = false;
+	if (!Sh_GenerateCascadeAtlas(l, cascades, txsize, atlas))
 		return;
-	sh_skycascades.model = cl.worldmodel;
-	sh_skycascades.world = sh_skycascadesworld;
-	sh_skycascades.cascades = cascades;
-	sh_skycascades.txsize = txsize;
-	sh_skycascades.fmt = fmt;
-	sh_skycascades.outer = outer;
-	sh_skycascades.ratio = ratio;
-	sh_skycascades.distance = r_shadows_distance.value;
-	sh_skycascades.bias = r_shadows_bias.value;
-	VectorCopy(sundir, sh_skycascades.sundir);
-	sh_skycascades.worldcast = worldcast;
-	sh_skycascades.nothrowfade = nothrowfade;
-	VectorCopy(r_origin, sh_skycascades.eye);
-	sh_skycascades.time = realtime;
-	GLBE_SaveFakeShadowState(&sh_skycascades.st);
-	sh_skycascades.valid = true;
+	sc->model = cl.worldmodel;
+	sc->world = sh_skycascadesworld;
+	sc->cascades = cascades;
+	sc->txsize = txsize;
+	sc->fmt = fmt;
+	sc->outer = outer;
+	sc->ratio = ratio;
+	sc->distance = r_shadows_distance.value;
+	sc->bias = r_shadows_bias.value;
+	VectorCopy(sundir, sc->sundir);
+	sc->worldcast = worldcast;
+	sc->nothrowfade = nothrowfade;
+	VectorCopy(r_origin, sc->eye);
+	sc->time = realtime;
+	GLBE_SaveFakeShadowState(&sc->st);
+	sc->valid = true;
 	if (r_shadows_cascade_debug.ival)
-		Con_Printf("^5sky room cascades drawn (%u draws, %u kept since the last)\n", ++sh_skycascades.draws, sh_skycascades.kept);
-	sh_skycascades.kept = 0;
+		Con_Printf("^5sky room cascades drawn (%u draws, %u kept since the last)\n", ++sc->draws, sc->kept);
+	sc->kept = 0;
 }
 
 /*FTESurf Patch 1882: a water capture shades with the cascades its view has just drawn.
@@ -5881,7 +5899,7 @@ void Sh_GenerateFakeShadows(void)	//generates shadowmaps and selects the dlight,
 	if (!r_refdef.recurse)
 		sh_viewcascades.valid = false;	//FTESurf Patch 1882: a new frame's view; its captures wait for its cascades
 	if (!(r_skyroomlevel >= 0 && r_refdef.recurse == r_skyroomlevel))
-		GLBE_UseShadowAtlas(2);	//FTESurf Patch 1880: not the sky room's kept atlas, whatever drew last
+		GLBE_UseShadowAtlas(Sh_PortalTree() ? 8 : 2);	//FTESurf Patch 1880: not the sky room's kept atlas, whatever drew last (Patch 2145: a portal's own)
 	if (*r_shadows_throwdirection.string)
 		VectorCopy(r_shadows_throwdirection.vec4, l->axis[0]);
 	else
@@ -6003,7 +6021,7 @@ void Sh_GenerateFakeShadows(void)	//generates shadowmaps and selects the dlight,
 				Sh_SkyroomCascades(l, cascades, csize);	//FTESurf Patch 1880: kept between frames
 			else if (r_refdef.recurse && r_refdef.capturekind >= 1 && r_shadows_capturecascades.ival && Sh_ViewCascadesReuse(l, cascades, csize))
 				;	//FTESurf Patch 1882: a water capture, shaded with its view's
-			else if (Sh_GenerateCascadeAtlas(l, cascades, csize, 2) && !r_refdef.recurse)
+			else if (Sh_GenerateCascadeAtlas(l, cascades, csize, Sh_PortalTree() ? 8 : 2) && !r_refdef.recurse)	//Patch 2145: a portal's into its own
 			{	//FTESurf Patch 1882: the main view's, for its captures
 				sh_viewcascades.cascades = cascades;
 				sh_viewcascades.txsize = csize;
@@ -6020,6 +6038,23 @@ void Sh_GenerateFakeShadows(void)	//generates shadowmaps and selects the dlight,
 	if (BE_SelectDLight(l, vec3_origin, l->axis, LSHADER_SMAP|LSHADER_ORTHO))
 		Sh_GenShadowMap(l, LSHADER_SMAP|LSHADER_ORTHO|LSHADER_FAKESHADOWS, l->axis, NULL, smsize, texwidth);
 	fs_sunpass = false;
+}
+
+/*FTESurf Patch 2145: back in the main view after a nested one (GLR_DrawPortal): its own sun cascades again.  A portal's
+  view drew into shadowmap 8 and left its slots, atlas and sun selected; restore the main view's, as Sh_ViewCascadesReuse
+  gives a water capture the same ones.  Nothing to do if the main view drew none this frame or its atlas was spoiled.*/
+void Sh_NestedViewDone(void)
+{
+	int cx, cy, csize, txsize = sh_viewcascades.txsize;
+	vec3_t sundir;
+	if (r_refdef.recurse || !r_shadows_portalatlas.ival || !sh_viewcascades.valid ||
+		!GLBE_ShadowAtlasKept(2, txsize, txsize, sh_viewcascades.fmt))
+		return;
+	VectorCopy(r_fakelight.axis[0], sundir);
+	Sh_CascadeCellRect(0, sh_viewcascades.cascades, txsize, &cx, &cy, &csize);
+	GLBE_RestoreFakeShadowState(&sh_viewcascades.st, 2);
+	GLBE_SetupForShadowMap(&r_fakelight, txsize, txsize, (csize-2*16)/(float)txsize);
+	Sh_CascadeEpilogue(&r_fakelight, sundir, txsize);
 }
 
 static void Sh_DrawShadowMapLight(dlight_t *l, vec3_t colour, vec3_t axis[3], qbyte *vvis)
@@ -7573,6 +7608,7 @@ void Sh_RegisterCvars(void)
 	Cvar_Register (&r_shadows_skyroomrate,				REALTIMELIGHTING);	//FTESurf Patch 1880
 	Cvar_Register (&r_shadows_skyroommove,				REALTIMELIGHTING);	//FTESurf Patch 1880
 	Cvar_Register (&r_shadows_capturecascades,			REALTIMELIGHTING);	//FTESurf Patch 1882
+	Cvar_Register (&r_shadows_portalatlas,				REALTIMELIGHTING);	//FTESurf Patch 2145
 	Cvar_Register (&r_shadows_cascadestagger,			REALTIMELIGHTING);	//FTESurf Patch 1883
 	Cvar_Register (&r_shadows_cascadestagger_move,		REALTIMELIGHTING);	//FTESurf Patch 1883
 	Cvar_Register (&r_shadows_staticworld,				REALTIMELIGHTING);	//FTESurf Patch 1885
