@@ -21,6 +21,7 @@
 #define PERMUTATION_SOURCE_LINEAR_BLEND (1u<<18)
 #define PERMUTATION_BEM_RGBA8 (1u<<19)	// RP_RGBA8 render pass (CSQC render targets)
 #define PERMUTATION_BEM_COVERAGE (1u<<20)	// FTESurf Patch 871's coverage blends (VF_RT_COVERAGE)
+#define PERMUTATION_MATERIAL_LINES (1u<<21)	// `fte_wireframe` material: triangles as lines, depth test kept (GL Patch 780)
 
 #undef BE_Init
 #undef BE_SelectMode
@@ -3328,8 +3329,7 @@ static void BE_CreatePipeline(program_t *p, unsigned int shaderflags, unsigned i
 	dynamicStateEnables[dyn.dynamicStateCount++] =	VK_DYNAMIC_STATE_VIEWPORT;
 	vp.scissorCount = 1;
 	dynamicStateEnables[dyn.dynamicStateCount++] =	VK_DYNAMIC_STATE_SCISSOR;
-	//FIXME: fillModeNonSolid might mean mode_line is not supported.
-	rs.polygonMode = (permu&PERMUTATION_BEM_WIREFRAME)?VK_POLYGON_MODE_LINE:VK_POLYGON_MODE_FILL;
+	rs.polygonMode = ((permu & (PERMUTATION_BEM_WIREFRAME | PERMUTATION_MATERIAL_LINES)) && vk.fillmodenonsolid) ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL;
 	rs.lineWidth = 1;
 	rs.cullMode = ((shaderflags&SHADER_CULL_FRONT)?VK_CULL_MODE_FRONT_BIT:0) | ((shaderflags&SHADER_CULL_BACK)?VK_CULL_MODE_BACK_BIT:0);
 	rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
@@ -3661,6 +3661,8 @@ static void BE_BindPipeline(program_t *p, unsigned int shaderflags, unsigned int
 					| SHADER_POLYGONOFFSET
 					;
 	permu |= shaderstate.modepermutation;
+	if (!shaderstate.shadowpass && shaderstate.curshader && shaderstate.curshader->wireframe && vk.fillmodenonsolid)
+		permu |= PERMUTATION_MATERIAL_LINES;	// GL draws shadow-map casters filled, as here
 	if (shaderstate.shadowpass)
 	{
 		permu &= ~(PERMUTATION_BEM_MULTISAMPLE | PERMUTATION_BEM_FP16 | PERMUTATION_BEM_VR | PERMUTATION_BEM_RGBA8);
@@ -8175,6 +8177,8 @@ void VKBE_RenderShadowBuffer(struct vk_shadowbuffer *buf)
 
 	vkCmdBindVertexBuffers(vk.rendertarg->cbuf, 0, 1, &buf->vbuffer, &buf->voffset);
 	vkCmdBindIndexBuffer(vk.rendertarg->cbuf, buf->ibuffer, buf->ioffset, VK_INDEX_TYPE);
+	//depthonly binds s_diffuse from curtexnums, which may still point at a freed shader's textures here.
+	shaderstate.curtexnums = depthonlyshader->defaulttextures;
 	if (BE_SetupMeshProgram(depthonlyshader->prog, depthonlyshader->passes, 0, buf->numindicies, 0))
 		vkCmdDrawIndexed(vk.rendertarg->cbuf, buf->numindicies, 1, 0, 0, 0);
 }

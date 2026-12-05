@@ -1,4 +1,5 @@
 !!argb PREMUL=false
+!!argb declamp=false	//repeat the texture across the quad
 !!samps 1
 #include "sys/defs.h"
 
@@ -24,7 +25,7 @@ void main ()
 	vec4 f = vc;
 	if (arg_PREMUL)
 		f.rgb *= f.a;
-	f *= texture2D(s_t0, tc);
+	f *= texture2D(s_t0, arg_declamp ? fract(tc) : tc);
 	gl_FragColor = f;
 }
 #endif

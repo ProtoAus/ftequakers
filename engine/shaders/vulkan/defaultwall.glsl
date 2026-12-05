@@ -13,6 +13,9 @@
 //!!argb eightbit=0
 !!argf mask=1.0
 !!argb masklt=false
+!!argb flow=false		//Q2 SURF_FLOWING
+!!arg2f flowv=0,0		//Q2 N64 scroll, texture units per second
+!!cvarf r_glsl_emissive=1
 !!permu FOG
 //!!permu DELUXE
 //!!permu LIGHTSTYLED //this seems to be breaking nvidia drivers if set from the engine, despite us not using it...
@@ -54,7 +57,9 @@ void main ()
 		invsurface[1] = v_tvector;
 		invsurface[2] = v_normal;
 	}
-	basetc = v_texcoord;
+	basetc = v_texcoord + e_time * arg_flowv;
+	if (arg_flow)
+		basetc.s += e_time * -0.5;
 	lm0 = v_lmcoord;
 #ifdef LIGHTSTYLED
 	lm1 = v_lmcoord2;
@@ -179,11 +184,16 @@ void main ()
 	else*/
 	{
 		//now we have our diffuse+specular terms, modulate by lightmap values.
-		gl_FragColor.rgb *= lightmaps.rgb;
-
-		//add on the fullbright
 		if (FULLBRIGHT)
-			gl_FragColor.rgb += texture2D(s_fullbright, tc).rgb;
+		{
+			vec4 fb = texture2D(s_fullbright, tc);
+			if (cvar_r_glsl_emissive == 0.0)	//q2e-like mask that gets darker when lights get overbright.
+				gl_FragColor.rgb *= mix(lightmaps.rgb, vec3(1.0), fb.rgb*fb.a);
+			else	//actually emissive layer
+				gl_FragColor.rgb = gl_FragColor.rgb * lightmaps.rgb + fb.rgb*fb.a;
+		}
+		else
+			gl_FragColor.rgb *= lightmaps.rgb;
 	}
 
 //entity modifiers

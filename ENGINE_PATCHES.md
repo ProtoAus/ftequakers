@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2154 — Vulkan: FTE's stock programs at OpenGL parity; wireframe materials
+
+**Problem.** FTE's stock Vulkan programs (GoldSrc/Quake world and models, sprites, skies, 2D, water styles, shadow depth) ignored OpenGL arguments: masked model textures, flowing textures, team and vertex colours, sprite doubling, sky fog/rotation/exposure, `r_waterstyle` 2/3. Source `$wireframe` materials drew filled on Vulkan (surf_666's grid covered the sky in flat grey).
+
+**Change.** Port the missing arguments to defaultskin, defaultwall, depthonly, defaultsprite, defaultsky/defaultskybox, default2d, drawflat_wall, altwater and defaultwarp; only those Vulkan entries of `r_bishaders.h` change. Enable `fillModeNonSolid` and draw `fte_wireframe` materials as lines with depth testing kept (`PERMUTATION_MATERIAL_LINES`), as GL Patch 780 does.
+
+**Verified (shared by Patches 2154-2161, tested as one tree).** Linux, RTX 2080 SUPER, NVIDIA 620.85.02, this tree's client with its own HL2 plugin. Vulkan validation layer: no diagnostics over eight Source maps (surf_tensor2, surf_boreas, bhop_canals, ahop_coast, surf_demise, bhop_naissancee_act1ab, surf_papertown, surf_beginner), four GoldSrc maps, the title menu/HUD render-target sequence, the inventory aura and a sun-ray scene. surf_666's wireframe grid 25.34 -> 0.33/255. Camera-locked sweep of the landing tip, 72 of 100 maps (66 with matching cameras) at landing time: Vulkan-vs-GL mean 3.10/255, median 0.84, 38 within 1.0; the two worst (surf_colin_blaster_69000 62.2, bhop_ancientcanals 27.0) are OpenGL drawing red missing-texture panels in the sky where Vulkan draws the stand-in. Each commit builds alone (Linux, no new warnings); Win64 client and plugin cross-build clean before the rebase onto Patch 2166 (GL-only). Limits: one Linux/NVIDIA machine; Windows runtime untested; Vulkan stays a preview.
+
 ## Patch 2162 — NaissanceE's huge fill lights baked at load instead of drawn every frame
 
 **Problem.** bhop_naissancee_act1ab has 909 Strata `light_rt`. 722 are small lamps; 187 are huge lights (50% falloff 30,000+ units) whose modes are `_directmode 0`, `_specularmode 2`: specular only (momentum.fgd BaseClusteredLight). The map's own baked lighting is entirely black (lightmap and ambient cubes are all zero). P2103 imported all 909 as realtime lights. The 187 cost a light pass over nearly every prop in view (shaft view: 37.7 ms GPU light passes, 40 ms CPU submission, 60.5 ms frames) but rendered almost nothing on its matte grey materials, while Momentum shows an even, warm fill. Strata's worldlights lump is version 2, which our loader skipped, so props had no lighting state at all.

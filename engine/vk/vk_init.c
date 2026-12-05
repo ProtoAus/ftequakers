@@ -6037,6 +6037,8 @@ qboolean VK_Init(rendererstate_t *info, const char *const*sysextnames, unsigned 
 		features.samplerAnisotropy			= avail.samplerAnisotropy;
 		features.geometryShader				= avail.geometryShader;
 		features.tessellationShader			= avail.tessellationShader;
+		features.fillModeNonSolid			= avail.fillModeNonSolid;
+		vk.fillmodenonsolid = !!avail.fillModeNonSolid;
 
 		//Add in the extensions we support
 		for (e = 0; e < countof(knowndevexts); e++)

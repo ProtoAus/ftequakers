@@ -316,6 +316,7 @@ extern struct vulkaninfo_s
 #endif
 #ifdef VK_KHR_ray_query
 	qboolean		khr_ray_query;
+	qboolean		fillmodenonsolid;	// VK_POLYGON_MODE_LINE allowed (r_wireframe, `fte_wireframe` materials)
 #endif
 #ifdef VK_KHR_acceleration_structure
 	qboolean		khr_acceleration_structure;
