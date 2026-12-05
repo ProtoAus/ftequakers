@@ -561,6 +561,7 @@ void VKBE_Scissor(srect_t *rect);
 void VKBE_BaseEntTextures(const qbyte *scenepvs, const int *sceneareas);
 void VKBE_SourceLightEntities(dlight_t *light, const vec3_t colour, const qbyte *pvs);
 void VKBE_SourceLightBarrier(void);
+void VKBE_DrawCrepuscularLight(dlight_t *dl, float *colour);
 extern cvar_t vk_source_light_groups, vk_source_light_group_stats;
 
 struct vk_shadowbuffer;

@@ -2,26 +2,17 @@
 !!argi STYLE=0
 !!argi FAMILY=0
 !!argb WATCHED=false
-!!cvarf cl_knife_seed=0
-!!cvarf cl_knife_scale=1
-!!cvarf cl_knife_rotation=0
-!!cvarf cl_knife_fade=1
-!!cvarf cl_knife_wear=0
-!!cvarf cl_vm_seed=0
-!!cvarf cl_vm_scale=1
-!!cvarf cl_vm_rotation=0
-!!cvarf cl_vm_fade=1
-!!cvarf cl_vm_wear=0
 !!cvarb r_fog_exp2=true
 !!cvarb r_fog_linear=false
 !!samps t0=0 t1=1 t2=2
+#define KNIFE_SETTINGS
 #include "sys/defs.h"
 #include "sys/fog.h"
 
 // Knife paint finish (WOS ftesurf/glsl/knife_finish.glsl); cl_weaponui.qc names it
 // knife_finish#STYLE=n#FAMILY=n[#WATCHED]. s_t0 base, s_t1 pattern, s_t2 paint mask.
-// The cl_knife_*/cl_vm_* cvars are pipeline constants on VK: each change reloads every
-// shader (cvar.c CVAR_SHADERSYSTEM) instead of updating a uniform. No SKELETAL/FRAMEBLEND.
+// The cl_knife_*/cl_vm_* cvars arrive live in knife_settings (vk_backend.c VKBE_KnifeUniforms),
+// not as pipeline constants, so changing them reloads no shaders. No SKELETAL/FRAMEBLEND.
 
 layout(location=0) varying vec2 knife_uv;
 layout(location=1) varying vec3 knife_light;
@@ -53,11 +44,12 @@ float knife_noise(vec2 p)
 void main()
 {
 	// GL swaps the cvar names with #defines under WATCHED.
-	float in_seed = arg_WATCHED ? cvar_cl_vm_seed : cvar_cl_knife_seed;
-	float in_scale = arg_WATCHED ? cvar_cl_vm_scale : cvar_cl_knife_scale;
-	float in_rotation = arg_WATCHED ? cvar_cl_vm_rotation : cvar_cl_knife_rotation;
-	float in_fade = arg_WATCHED ? cvar_cl_vm_fade : cvar_cl_knife_fade;
-	float in_wear = arg_WATCHED ? cvar_cl_vm_wear : cvar_cl_knife_wear;
+	vec4 knife = arg_WATCHED ? knife_settings[1] : knife_settings[0];
+	float in_seed = knife.x;
+	float in_scale = knife.y;
+	float in_rotation = knife.z;
+	float in_fade = knife.w;
+	float in_wear = arg_WATCHED ? knife_settings[2].y : knife_settings[2].x;
 
 	vec4 base = texture2D(s_t0, knife_uv);
 	float mask = texture2D(s_t2, knife_uv).r;

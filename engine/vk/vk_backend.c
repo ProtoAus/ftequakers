@@ -598,6 +598,7 @@ typedef struct
 	vec4_t rampwear_settings;
 	vec4_t rampwear_debug;
 	vec4_t w_user[16];	// r_refdef.userdata (CSQC VF_USERDATA)
+	vec4_t knife_settings[3];	// knife_finish's live cvars (VKBE_KnifeUniforms)
 } vkcbuf_entity_t;
 
 #define VK_FALLBACK_VERTICES 65536u
@@ -677,6 +678,8 @@ typedef struct
 	struct vk_rendertarg rt_reflection;
 	struct vk_rendertarg rt_refraction;
 	struct vk_rendertarg rt_portal[R_MAX_RECURSE];	//the view through a `portalfbo` portal, per level of the view holding it
+	struct vk_rendertarg rt_crepuscular;	// sun-ray mask (VKBE_DrawCrepuscularLight)
+	shader_t *crepopaque, *crepsky, *crepscreen;
 	texid_t tex_refraction;	//separate from rt_reflection, because $reasons
 	texid_t tex_ripplemap;
 
@@ -2091,6 +2094,7 @@ void VKBE_Shutdown(void)
 		for (i = 0; i < R_MAX_RECURSE; i++)
 			VKBE_RT_Destroy(&shaderstate.rt_portal[i]);
 	}
+	VKBE_RT_Destroy(&shaderstate.rt_crepuscular);
 }
 
 static texid_t SelectPassTexture(const shaderpass_t *pass)
@@ -4299,6 +4303,16 @@ static void BE_DrawMeshChain_Internal(void)
 		if (!altshader)
 			altshader = shaderstate.depthonly;
 		break;
+	case BEM_CREPUSCULAR:	// as gl_backend.c: sky through crepuscular_sky, everything else black
+		// A depth-hacked viewmodel would land at the wrong place in the mask.
+		if (shaderstate.curentity && (shaderstate.curentity->flags & RF_DEPTHHACK))
+			return;
+		altshader = shaderstate.curshader->bemoverrides[bemoverride_crepuscular];
+		if (!altshader && (shaderstate.curshader->flags & SHADER_SKY))
+			altshader = shaderstate.crepsky;
+		if (!altshader)
+			altshader = shaderstate.crepopaque;
+		break;
 	case BEM_WIREFRAME:
 		altshader = R_RegisterShader("wireframe", SUF_NONE,	//as gl_backend.c's BEM_WIREFRAME
 			"{\n"
@@ -5546,6 +5560,33 @@ static void VKBE_RampwearUniforms(vkcbuf_entity_t *cbe)
 	Vector4Copy(debug, cbe->rampwear_debug);
 }
 
+// knife_finish's cvars as live uniforms: as pipeline constants every knife-menu slider step or
+// spectated finish would reload all shaders. Layout as defs.h knife_settings; values cached per
+// frame like rampwear's, since QC owns these cvars.
+static void VKBE_KnifeUniforms(vkcbuf_entity_t *cbe)
+{
+	static unsigned int frame = ~0u;
+	static float settings[12];
+	if (frame != (unsigned int)host_framecount)
+	{
+		static const char *const names[] = {
+			"cl_knife_seed", "cl_knife_scale", "cl_knife_rotation", "cl_knife_fade",
+			"cl_vm_seed", "cl_vm_scale", "cl_vm_rotation", "cl_vm_fade",
+			"cl_knife_wear", "cl_vm_wear"
+		};
+		static const float defaults[] = {0, 1, 0, 1, 0, 1, 0, 1, 0, 0};
+		unsigned int i;
+		cvar_t *var;
+		frame = host_framecount;
+		for (i = 0; i < countof(names); ++i)
+		{
+			var = Cvar_FindVar(names[i]);
+			settings[i] = var ? var->value : defaults[i];
+		}
+	}
+	memcpy(cbe->knife_settings, settings, sizeof(cbe->knife_settings));
+}
+
 // Recover perspective eye XY / depth from Vulkan's framebuffer coordinates.
 // Like GL the horizontal viewport axis is unchanged, but ftetransform flips Y.
 static void VKBE_FogRadial(vec4_t out)
@@ -5819,6 +5860,7 @@ static void BE_RotateForEntity (const entity_t *fte_restrict e, const model_t *f
 	cbe->w_fogdepthbias = r_refdef.globalfog.depthbias;
 	VKBE_FogRadial(cbe->w_fogradial);
 	VKBE_RampwearUniforms(cbe);
+	VKBE_KnifeUniforms(cbe);
 	memcpy(cbe->w_user, r_refdef.userdata, sizeof(cbe->w_user));
 	// ftetransform maps GL-style clip depth into Vulkan's [0, 1]. For a
 	// non-oblique perspective view, device Z = x + y / forward distance.
@@ -8101,6 +8143,133 @@ void VKBE_SubmitMeshes (batch_t **worldbatches, batch_t **blist, int first, int 
 }
 
 #ifdef RTLIGHTS
+static batch_t **vk_crep_world, **vk_crep_ents;	// this view's lists, while Sh_DrawLights runs
+
+/*Crepuscular rays, GL's Sh_DrawCrepuscularLight: the view's sky drawn with crepuscular_sky and all else black into a
+  single-sample mask of the view's size, recorded into the scene's command buffer around a paused scene pass (as
+  BE_WaterCapture); then crepuscular_rays smears it additively over the view, depth-tested at r_sun_occludedepth so
+  the viewmodel blocks it. Top-level views only: a nested target has no resumable pass.*/
+void VKBE_DrawCrepuscularLight(dlight_t *dl, float *colour)
+{
+	extern cvar_t r_sun_occludedepth;
+	static vecV_t xyz[4] = {{-1,-1,0}, {-1,1,0}, {1,1,0}, {1,-1,0}};
+	static vec2_t tc[4] = {{0,0}, {0,1}, {1,1}, {1,0}};
+	// GL's quad wound the other way: its clip-space corners skip ftetransform's Y flip, so GL's order is culled here.
+	static index_t idx[6] = {0,2,1, 0,3,2};
+	static mesh_t mesh;
+	struct vk_rendertarg *scene = vk.rendertarg, *targ = &shaderstate.rt_crepuscular;
+	VkCommandBuffer cmd = scene->cbuf;
+	const VkPipelineStageFlags colourstage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+	const VkPipelineStageFlags depthstages = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+	const VkPipelineStageFlags shaderstages = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+	const VkAccessFlags colouraccess = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+	const VkAccessFlags depthaccess = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+	VkImageAspectFlags depthaspect = VK_IMAGE_ASPECT_DEPTH_BIT;
+	VkMemoryBarrier resume = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+	VkRenderPassBeginInfo begin;
+	const pxrect_t pixels = r_refdef.pxrect;
+	const int fbpwidth = vid.fbpwidth, fbpheight = vid.fbpheight;
+	texid_t oldsource;
+	float z;
+
+	if (r_refdef.recurse || !vk_crep_ents || shaderstate.shadowpass || (scene->rpassflags & RP_VR) ||
+		!scene->restartinfo.renderPass || scene->restartinfo.clearValueCount || pixels.width <= 0 || pixels.height <= 0 ||
+		((*r_refdef.rt_destcolour[0].texname || *r_refdef.rt_depth.texname) && strcmp(r_refdef.rt_destcolour[0].texname, "megascreeny")))
+		return;
+	if (!shaderstate.crepscreen)
+	{	// the same shaders as gl_backend.c and gl_shadow.c
+		shaderstate.crepopaque = R_RegisterShader("crepuscular_opaque", SUF_NONE,
+			"{\n"
+				"program crepuscular_opaque\n"
+			"}\n");
+		shaderstate.crepsky = R_RegisterShader("crepuscular_sky", SUF_NONE,
+			"{\n"
+				"program crepuscular_sky\n"
+				"{\n"
+					"map $diffuse\n"
+				"}\n"
+				"{\n"
+					"map $fullbright\n"
+				"}\n"
+			"}\n");
+		shaderstate.crepscreen = R_RegisterShader("crepuscular_screen", SUF_NONE,
+			"{\n"
+				"program crepuscular_rays\n"
+				"{\n"
+					"map $sourcecolour\n"
+					"blend add\n"
+				"}\n"
+			"}\n");
+	}
+	if (!shaderstate.crepscreen || !shaderstate.crepscreen->prog)
+		return;
+
+	VKBE_SourceLightBarrier();	// pending grouped light draws belong to the scene pass
+	if (R2D_Flush)
+		R2D_Flush();
+	VKBE_SelectDLight(dl, colour, dl->axis, LSHADER_STANDARD);	// the rays read l_lightposition/l_lightcolour
+
+	targ->rpassflags = 0;	// single sample, backbuffer format, as GL's RGBA8 mask
+	VKBE_RT_Gen(targ, NULL, pixels.width, pixels.height, true, RT_IMAGEFLAGS);
+	if (vk.depthformat == VK_FORMAT_D16_UNORM_S8_UINT || vk.depthformat == VK_FORMAT_D24_UNORM_S8_UINT || vk.depthformat == VK_FORMAT_D32_SFLOAT_S8_UINT)
+		depthaspect |= VK_IMAGE_ASPECT_STENCIL_BIT;
+	vkCmdEndRenderPass(cmd);
+	// The previous composite sampled the mask.
+	set_image_layout(cmd, targ->colour.image, VK_IMAGE_ASPECT_COLOR_BIT, targ->colour.layout,
+		targ->colour.layout == VK_IMAGE_LAYOUT_UNDEFINED ? 0 : VK_ACCESS_SHADER_READ_BIT | colouraccess,
+		shaderstages | colourstage, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, colouraccess, colourstage);
+	targ->colour.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+	set_image_layout(cmd, targ->depth.image, depthaspect, targ->depth.layout,
+		targ->depth.layout == VK_IMAGE_LAYOUT_UNDEFINED ? 0 : depthaccess,
+		depthstages, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, depthaccess, depthstages);
+	targ->depth.layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+	begin = targ->restartinfo;
+	begin.renderPass = VK_GetRenderPass(RP_FULLCLEAR | RP_ATTACHMENTS_READY | targ->rpassflags);
+
+	targ->cbuf = cmd;
+	vk.rendertarg = targ;
+	vid.fbpwidth = targ->width;
+	vid.fbpheight = targ->height;
+	r_refdef.pxrect = (pxrect_t){.width = targ->width, .height = targ->height, .maxheight = targ->height};
+	shaderstate.rc.activepipeline = VK_NULL_HANDLE;
+	VKBE_SelectMode(BEM_CREPUSCULAR);
+	vkCmdBeginRenderPass(cmd, &begin, VK_SUBPASS_CONTENTS_INLINE);
+	BE_WaterViewport(r_refdef.pxrect);
+	VKBE_SubmitMeshes(vk_crep_world, vk_crep_ents, SHADER_SORT_PORTAL, SHADER_SORT_BLEND+1);
+	vkCmdEndRenderPass(cmd);
+	set_image_layout(cmd, targ->colour.image, VK_IMAGE_ASPECT_COLOR_BIT,
+		VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, colourstage,
+		VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_SHADER_READ_BIT, shaderstages);
+	targ->colour.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+	vk.rendertarg = scene;
+	vid.fbpwidth = fbpwidth;
+	vid.fbpheight = fbpheight;
+	r_refdef.pxrect = pixels;
+	// The resumed scene loads its colour and depth, including MSAA attachments.
+	resume.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+	resume.dstAccessMask = resume.srcAccessMask | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
+	vkCmdPipelineBarrier(cmd, colourstage | depthstages, colourstage | depthstages, 0, 1, &resume, 0, NULL, 0, NULL);
+	shaderstate.rc.activepipeline = VK_NULL_HANDLE;
+	vkCmdBeginRenderPass(cmd, &scene->restartinfo, VK_SUBPASS_CONTENTS_INLINE);
+	BE_WaterViewport(pixels);
+
+	VKBE_SelectMode(BEM_STANDARD);
+	VKBE_SelectEntity(&r_worldentity);	// the rays project l_lightposition with the world's m_modelviewproj
+	z = r_sun_occludedepth.value * 2 - 1;	// GL's clip z; the shader maps it to Vulkan's 0..1
+	xyz[0][2] = xyz[1][2] = xyz[2][2] = xyz[3][2] = z;
+	mesh.numindexes = 6;
+	mesh.numvertexes = 4;
+	mesh.xyz_array = xyz;
+	mesh.st_array = tc;
+	mesh.indexes = idx;
+	oldsource = vk.sourcecolour;
+	vk.sourcecolour = &targ->q_colour;
+	VKBE_DrawMesh_Single(shaderstate.crepscreen, &mesh, NULL, BEF_FORCEDEPTHTEST);
+	vk.sourcecolour = oldsource;
+	shaderstate.curdlight = NULL;	// the sun is Sh_DrawLights' stack copy
+}
+
 static qboolean VKBE_SourceBatchWalkScene(void)
 {
 	unsigned int i;
@@ -9198,7 +9367,14 @@ void VKBE_DrawWorld (batch_t **worldbatches)
 				VKBE_ProfileWorldStage(3, false);
 			VKBE_SelectEntity(&r_worldentity);
 			VKBE_BeginSourceLightGroups();
-			Sh_DrawLights(r_refdef.scenevis);
+			{
+				batch_t **oldworld = vk_crep_world, **oldents = vk_crep_ents;
+				vk_crep_world = worldbatches;
+				vk_crep_ents = batches;
+				Sh_DrawLights(r_refdef.scenevis);
+				vk_crep_world = oldworld;
+				vk_crep_ents = oldents;
+			}
 			VKBE_EndSourceLightGroups();
 			if (profilestages)
 				VKBE_ProfileWorldStage(3, true);

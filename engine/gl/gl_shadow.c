@@ -6880,7 +6880,15 @@ static void Sh_DrawShadowlessLight(dlight_t *dl, vec3_t colour, vec3_t axis[3], 
 
 void Sh_DrawCrepuscularLight(dlight_t *dl, float *colours)
 {
+#ifdef VKQUAKE
+	if (qrenderer == QR_VULKAN)
+	{
+		VKBE_DrawCrepuscularLight(dl, colours);
+		return;
+	}
+#endif
 #ifdef GLQUAKE
+	{
 	int oldfbo;
 	int cwidth, cheight;
 	static int crep_w = 0, crep_h = 0;
@@ -6997,6 +7005,7 @@ void Sh_DrawCrepuscularLight(dlight_t *dl, float *colours)
 	BE_DrawMesh_Single(crepuscular_shader, &mesh, NULL, BEF_FORCEDEPTHTEST);
 
 	GLBE_FBO_Sources(oldsrccol, NULL);
+	}
 #endif
 }
 
@@ -7527,7 +7536,7 @@ void Sh_DrawLights(qbyte *vis)
 #ifdef GLQUAKE
 	if (qrenderer == QR_OPENGL)
 		GLBE_FlushSourceLights(vis);
-	if (gl_config.arb_shader_objects)
+	if (gl_config.arb_shader_objects || qrenderer == QR_VULKAN)	//Vulkan: VKBE_DrawCrepuscularLight
 	{
 		dlight_t sun = {0};
 		vec3_t sundir;

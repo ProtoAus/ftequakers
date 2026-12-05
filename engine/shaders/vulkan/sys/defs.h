@@ -38,6 +38,9 @@ layout(std140, binding=0) uniform entityblock
 	vec4 rampwear_pad[2]; // the C struct always has them: keeps w_user at its offset
 #endif
 	vec4 w_user[16]; // CSQC VF_USERDATA, GL's uniform of the same name
+#ifdef KNIFE_SETTINGS
+	vec4 knife_settings[3]; // cl_knife_ seed/scale/rotation/fade, cl_vm_ same, wear (knife, vm)
+#endif
 };
 #define W_USER
 #define e_lmscale (e_lmscales[0])

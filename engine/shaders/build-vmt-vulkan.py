@@ -79,13 +79,13 @@ def main():
         samplers = ' '.join(['screen=0'] + [f'lut{i}:3D={i + 1}' for i in range(count)])
         programs[f'vmt/ccorrect{count}'] = f'!!samps {samplers}\n' + ccorrect.replace(
             '#include "sys/defs.h"', f'#define LUT_COUNT {count}\n#include "sys/defs.h"', 1)
-    # Game programs (WOS/ftesurf/glsl has the GL versions). knife_finish stays GL-only: its slider cvars would be
-    # Vulkan pipeline constants, so every slider step or spectated player would reload all shaders.
+    # Game programs (WOS/ftesurf/glsl has the GL versions). knife_finish reads its slider cvars from the entity
+    # block (VKBE_KnifeUniforms), not pipeline constants, so slider steps and spectating reload no shaders.
     # milk_* read VF_USERDATA (w_user), which Vulkan does not supply yet: see sys/milk_common.h.
     # ftesurf_aura_* stand in for cl_inventory.qc's inline glslprogram blocks, which only OpenGL compiles.
     for name in ('ftesurf_snow', 'sourcealphadepth', 'ftesurf_paint', 'ftesurf_rampwear_v2', 'ftesurf_scenegamma', 'source_sun_debug',
                  'ftesurf_portal', 'ftesurf_portalgun', 'ftesurf_pg_particle', 'ftesurf_ditherfill', 'ftesurf_ice_v1',
-                 'ftesurf_weather_sky_v3', 'ftesurf_mist', 'ftesurf_snowcover_v3', 'ftesurf_lgcache', 'knife_glove',
+                 'ftesurf_weather_sky_v3', 'ftesurf_mist', 'ftesurf_snowcover_v3', 'ftesurf_lgcache', 'knife_finish', 'knife_glove',
                  'milk_blur', 'milk_bright', 'milk_comp', 'milk_dot', 'milk_fractal', 'milk_fsr', 'milk_monolith',
                  'milk_present', 'milk_resolve', 'milk_scene', 'milk_shafts', 'milk_sky', 'milk_skygen', 'milk_specview',
                  'milk_vessel', 'milk_warp', 'milk_wave', 'ftesurf_aura_mask', 'ftesurf_aura_comp'):

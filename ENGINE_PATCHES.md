@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2156 — Vulkan: knife finish with live inputs; sun rays
+
+**Problem.** The knife/weapon finish program stayed OpenGL-only because its ten slider cvars would have been Vulkan pipeline constants, reloading every shader on each slider step or spectated player. Crepuscular sun rays never ran on Vulkan (gl_shadow.c returned early).
+
+**Change.** `knife_finish` reads its settings from `knife_settings[]` appended to the Vulkan entity block, filled once a frame from the cvars, and is embedded. Vulkan draws sun rays: it pauses the scene pass, renders the sky/occluder mask, resumes and blends the rays with GL's `r_sun_occludedepth` test (top-level view only). World of Surf content does not turn sun rays on by default (`r_sun_colour` 0 0 0).
+
+**Verified.** Builds alone and is validation clean, including a scene with sun rays switched on. That scene drew no rays on either renderer, so the ray pass's image is not compared, and the knife menu was not driven: shown not to break, not shown to match.
+
 ## Patch 2155 — Vulkan: portal views and 3D views into render targets
 
 **Problem.** Vulkan filled `$refraction` with an ordinary refraction capture for portal surfaces instead of the view through the linked portal, and a CSQC 3D view into a named render target drew nothing, so the inventory aura could not work on Vulkan.
