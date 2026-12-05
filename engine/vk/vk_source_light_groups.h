@@ -456,7 +456,7 @@ void VKBE_SourceLightEntities(dlight_t *light, const vec3_t colour, const qbyte 
 	}
 	++vk_source_groups.stats.callbacks;
 	radius2 = light->radius * light->radius;
-	spec = light->lightcolourscales[2] * gl_specular.value;
+	spec = light->lightcolourscales[2] * VKBE_SpecScale(light);	//FTESurf Patch 2184
 	vk_source_groups.eligible = shaderstate.mode == BEM_LIGHT && shaderstate.curdlight == light &&
 		shaderstate.curlmode == LSHADER_STANDARD && !!shaderstate.active_rtlight == vk_source_groups.worldbasis &&
 		shaderstate.shader_rtlight[LSHADER_STANDARD] &&

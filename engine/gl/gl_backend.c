@@ -2679,13 +2679,8 @@ static cvar_t r_gl_rt_fill = CVARFD("r_gl_rt_fill", "1", CVAR_NOTFROMSERVER,
 	"FTESurf Patch 2171: Strata's unshadowed specular-only lights (light_rt with no direct light: NaissanceE's 187) are summed in "
 	"the props' and world's own passes (vmt/vertexlit, vmt/lightmapped), every one, instead of in light passes. "
 	"0: they are lamps (r_gl_rt_lamps) again. OpenGL 3.3 desktop; elsewhere the hl2 plugin bakes them (hl2_lt_strata_fill).");
-cvar_t r_source_specularonly = CVARFD("r_source_specularonly", "1", CVAR_NOTFROMSERVER,
-	"FTESurf Patch 2171: the strength of a Strata specular-only light. Strata gives a material with no specular map a rough "
-	"dielectric response (GGX at roughness 1, F0 0.04); 1 fits Lex's Momentum screenshots of bhop_naissancee_act1ab with "
-	"hl2_lt_strata_ambient 0.08. Other lights keep gl_specular.");
-static cvar_t r_strata_inpass = CVARFD("r_strata_inpass", "0", CVAR_NOSET,
-	"FTESurf Patch 2171: set by the renderer: 1 when it sums Strata's specular-only lights per pixel (r_gl_rt_fill, realtime "
-	"lights on), so the hl2 plugin does not bake them and the light_rt import keeps them at any r_source_rtlights. Read at map load.");
+extern cvar_t r_source_specularonly;	//FTESurf Patch 2184: client/renderer.c, shared with Vulkan
+extern cvar_t r_strata_inpass;	//FTESurf Patch 2184: client/renderer.c, so Vulkan sets it too
 static cvar_t r_gl_rt_lightgroups = CVARFD("r_gl_rt_lightgroups", "0", CVAR_NOTFROMSERVER,
 	"Combine unshadowed Strata point lights into fewer OpenGL prop passes. 0: off, 1: on for Source maps.");
 static qboolean gl_source_group_view, gl_source_group_draw;
@@ -2772,8 +2767,6 @@ void GLBE_Init(void)
 	Cvar_Register(&r_gl_rt_lightgroups, "Realtime Lighting");
 	Cvar_Register(&r_gl_rt_lamps, "Realtime Lighting");	//FTESurf Patch 2166
 	Cvar_Register(&r_gl_rt_fill, "Realtime Lighting");	//FTESurf Patch 2171
-	Cvar_Register(&r_source_specularonly, "Realtime Lighting");
-	Cvar_Register(&r_strata_inpass, "Realtime Lighting");
 	Cvar_Register(&r_gl_rt_groupwidth, "Realtime Lighting");
 	Cvar_Register(&r_gl_rt_groupcap, "Realtime Lighting");
 #ifdef GL_SOURCE_GROUP_SIMD

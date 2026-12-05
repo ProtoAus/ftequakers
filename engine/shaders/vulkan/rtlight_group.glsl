@@ -60,14 +60,15 @@ void main()
 	tangentN = inverseTranspose * n;
 #endif
 	lightBias = -vec3(dot(w,s), dot(w,t), dot(w,n));
-	if (SPECULAR || OFFSETMAPPING)
-		eyevector = vec3(dot(eye,s), dot(eye,t), dot(eye,n));
+	// P2184: always, for GL's P2171 term on Strata specular-only lights (SOURCEGROUP)
+	eyevector = vec3(dot(eye,s), dot(eye,t), dot(eye,n));
 }
 #endif
 
 #ifdef FRAGMENT_SHADER
 #include "sys/fog.h"
 #include "sys/offsetmapping.h"
+#include "sys/strataspec.h"
 void main()
 {
 	vec2 tcbase = OFFSETMAPPING ? offsetmap(s_normalmap, tc, eyevector) : tc;
@@ -81,12 +82,9 @@ void main()
 	}
 	vec3 bumps = BUMP ? normalize(vec3(texture2D(s_normalmap, tcbase)) - 0.5) : vec3(0.0,0.0,1.0);
 	vec4 specs;
-	vec3 eye;
+	vec3 eye = normalize(eyevector);
 	if (SPECULAR)
-	{
 		specs = texture2D(s_specular, tcbase);
-		eye = normalize(eyevector);
-	}
 
 	vec3 sum = vec3(0.0);
 	for (int i = 0; i < header.x; ++i)
@@ -96,7 +94,9 @@ void main()
 		float colorscale = max(1.0 - (dot(light, light)/lights[i].positionRadius2.w), 0.0);
 		vec3 nl = normalize(light);
 		vec3 diff = bases * (0.0 + lights[i].colourDiffuse.w * max(dot(bumps, nl), 0.0));
-		if (SPECULAR)
+		if (lights[i].colourDiffuse.w == 0.0)	// P2184: a Strata specular-only light, as GL's P2171
+			diff = vec3(lights[i].specular.x * StrataSpec(bumps, nl, eye));
+		else if (SPECULAR)
 		{
 			vec3 halfdir = normalize(eye + nl);
 			float spec = pow(max(dot(halfdir, bumps), 0.0), 32.0 * specs.a);

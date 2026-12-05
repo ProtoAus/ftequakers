@@ -33,6 +33,9 @@
 #else
 #define WORLD_BASIS arg_sourcert
 #endif
+// FTESurf Patch 2184: GL's P2171 STRATASPEC (SOURCERT and not NOBUMP): a Strata specular-only light gets Strata's rough
+// dielectric response, which needs the eye vector whatever the material's textures.
+#define RT_STRATASPEC (WORLD_BASIS && !arg_nobump)
 //const bool UPPERLOWER = false;
 //const bool REFLECTCUBEMASK = false;
 //const bool BUMP = true;
@@ -110,7 +113,7 @@ void main ()
 		lightvector = lightminusvertex;	// only the distance matters
 	else
 		lightvector = vec3(dot(lightminusvertex, s), dot(lightminusvertex, t), dot(lightminusvertex, n));
-	if (RT_SPECULAR || RT_OFFSETMAPPING || REFLECTCUBEMASK)
+	if (RT_SPECULAR || RT_OFFSETMAPPING || REFLECTCUBEMASK || RT_STRATASPEC)
 		eyevector = vec3(dot(ev, s), dot(ev, t), dot(ev, n));
 	vc = v_colour;
 	if (REFLECTCUBEMASK)
@@ -265,6 +268,7 @@ float ShadowmapFilter(void)
 
 
 #include "sys/offsetmapping.h"
+#include "sys/strataspec.h"
 
 void main ()
 {
@@ -315,7 +319,9 @@ void main ()
 	}
 
 
-	if (RT_SPECULAR)
+	if (RT_STRATASPEC && l_lightcolourscale.y == 0.0)	// P2184: as GL's P2171; bumps is (0,0,1) without BUMP
+		diff += vec3(l_lightcolourscale.z * StrataSpec(bumps, nl, normalize(eyevector)));
+	else if (RT_SPECULAR)
 	{
 		vec4 specs = texture2D(s_specular, tcbase);
 		vec3 halfdir = normalize(normalize(eyevector) + nl);

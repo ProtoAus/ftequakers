@@ -1,5 +1,28 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2184 — Vulkan lights NaissanceE as OpenGL does (Patch 2171 on Vulkan)
+
+**Problem.** Patch 2171 lets OpenGL light Strata's specular-only lights per pixel (187 on bhop_naissancee_act1ab). On Vulkan the hl2 plugin still baked them as Patch 2162's flat pink-grey fill, because `r_strata_inpass` existed only on OpenGL. Vulkan also drew Source realtime lights with its own basis (`vk_source_rt_basis 0`), where OpenGL always uses `rtlight#SOURCERT`. NaissanceE's spawn view differed by 25.96 (frame means 91.4 / 74.6).
+
+**Change.**
+- `r_strata_inpass` and `r_source_specularonly` move to client/renderer.c, so every renderer registers them.
+- Vulkan sets `r_strata_inpass` at init and each frame when lights are drawn, by OpenGL's rule (`Sh_LightIgnoreFlags`), and clears it at shutdown. The plugin then leaves these lights to the renderer.
+- Vulkan's light shaders get Patch 2171's term (GGX at roughness 1, F0 0.04), shared in `sys/strataspec.h`:
+  - rtlight.glsl: Source lights without NOBUMP, when the diffuse scale is 0;
+  - rtlight_group.glsl: grouped lights with diffuse 0.
+- A specular-only light's strength is `r_source_specularonly`, not `gl_specular` (OpenGL's GLBE_SpecScale), on single and grouped lights.
+- Materials with no GLSL program never take these lights (OpenGL's GLBE_FillUnlit).
+- `vk_source_rt_basis` defaults to 1: OpenGL's world-space Source light basis, which carries the term.
+- Regenerated: the three rtlight variants in r_vmtvulkan.h, and the Vulkan rtlight and rtlight_group blobs in r_bishaders.h (same entry list, nothing else changed).
+
+**Verified.**
+- Linux, RTX 2080 SUPER, 1280x720, NaissanceE spawn view (sweep camera): OpenGL against Vulkan 0.40, frame means 91.4 / 91.4, from 25.96.
+- Without the basis default (`vk_source_rt_basis 0`) the same build reads 22.20: the lights drew without the term and spots looked like a bright blob.
+- Both renderers' consoles show "187 Strata specular-only lights left to the renderer".
+- Regression list (11 spawn views, OpenGL against Vulkan): bhop_naissancee_act1ab 0.43; surf_beginner 0.39; bhop_canals 0.84; ahop_coast 0.88; surf_kitsune 0.92; surf_dragonfall 1.2; surf_boreas 1.2; surf_tensor2 4.22; bhop_ancientcanals 27.5 (OpenGL's own red sky panels).
+  - bhop_eazy reads 25.4. Its Vulkan frame is pixel-identical to the previous build; OpenGL's exposure on that map dropped about 15% with the GL changes merged in between (reported to the session that owns them).
+- After rebasing onto Patch 2185/2186: NaissanceE 0.40, surf_kitsune 0.61, bhop_canals 0.83.
+
 ## Patch 2187 — Movement sounds on by default
 
 **Problem.** The Audio slider from P2186 exposed the feature but still left it silent on fresh installs and on players' saved off defaults.

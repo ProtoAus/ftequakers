@@ -1151,6 +1151,15 @@ cvar_t r_fog_permutation					= CVARFD ("r_fog_permutation", "1", CVAR_SHADERSYST
 cvar_t r_fog_progless						= CVARFD ("r_fog_progless", "1", CVAR_ARCHIVE, "Fog surfaces whose material has no GLSL program (Source UnlitGeneric, q3 shaders, anything drawn through the fixed-function path) using fixed-function fog. 0 restores the pre-Patch-266 behaviour, in which those surfaces took no distance fog.");
 //FTESurf Patch 1213: Source fogs by distance from the eye (common_fxc.h CalcRangeFogFactorNonFixedFunction:
 //distance(eyePos, worldPos)), FTE by view depth; they part toward the screen edges.
+//FTESurf Patch 2171 (OpenGL), Patch 2184: here so every renderer registers it
+cvar_t r_source_specularonly = CVARFD("r_source_specularonly", "1", CVAR_NOTFROMSERVER,
+	"FTESurf Patch 2171: the strength of a Strata specular-only light. Strata gives a material with no specular map a rough "
+	"dielectric response (GGX at roughness 1, F0 0.04); 1 fits Lex's Momentum screenshots of bhop_naissancee_act1ab with "
+	"hl2_lt_strata_ambient 0.08. Other lights keep gl_specular.");
+//FTESurf Patch 2171 (OpenGL), Patch 2184: here so every renderer registers it (r_strata_inpass); Vulkan draws them in its light passes
+cvar_t r_strata_inpass = CVARFD("r_strata_inpass", "0", CVAR_NOSET,
+	"FTESurf Patch 2171: set by the renderer: 1 when it sums Strata's specular-only lights per pixel (r_gl_rt_fill, realtime "
+	"lights on; on Vulkan, realtime lights on: its light passes draw them), so the hl2 plugin does not bake them and the light_rt import keeps them at any r_source_rtlights. Read at map load.");
 //FTESurf Patch 2173 (OpenGL), Patch 2181: moved here from gl_backend.c so every renderer registers it
 cvar_t r_fog_source = CVARFD("r_fog_source", "1", CVAR_ARCHIVE,
 	"FTESurf Patch 2173: on a Source map with linear fog (r_fog_linear 1), blend the fog as Source does: by the fog factor "
@@ -1748,6 +1757,8 @@ void Renderer_Init(void)
 	Cvar_Register(&r_fog_exposure, GRAPHICALNICETIES);
 	Cvar_Register(&r_fog_radial, GRAPHICALNICETIES);
 	Cvar_Register(&r_fog_source, GRAPHICALNICETIES);	//FTESurf Patch 2173/2181
+	Cvar_Register(&r_strata_inpass, "Realtime Lighting");	//FTESurf Patch 2171/2184
+	Cvar_Register(&r_source_specularonly, "Realtime Lighting");	//FTESurf Patch 2171/2184
 	Cvar_Register(&r_autoexposure_current, GRAPHICALNICETIES);
 	Cvar_Register(&r_autoexposure_sky, GRAPHICALNICETIES);
 	Cvar_Register(&r_dither, GRAPHICALNICETIES);	//FTESurf Patch 1785

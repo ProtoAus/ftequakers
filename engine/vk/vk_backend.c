@@ -58,8 +58,9 @@ extern cvar_t r_reflectcube;	//FTESurf Patch: see gl_backend.c for why it is not
 static unsigned int vk_usedynamicstaging;
 cvar_t vk_prop_cache = CVARD("vk_prop_cache", "1", "Cache immutable Source baked prop colours in coherent GPU-local vertex buffers when supported. Set 0 to stream them each draw.");
 cvar_t vk_rigid_props = CVARD("vk_rigid_props", "0", "Experimental: instance adjacent opaque Source props with resident RGBA8 light. Off by default.");
-cvar_t vk_source_rt_basis = CVARFD("vk_source_rt_basis", "0", CVAR_NOTFROMSERVER,
-	"Experimental Source realtime point lights: evaluate the OpenGL world-space lighting basis. Off by default.");
+//FTESurf Patch 2184: on, as GL, which draws every Source light with rtlight#SOURCERT; it also carries P2171's Strata term
+cvar_t vk_source_rt_basis = CVARFD("vk_source_rt_basis", "1", CVAR_NOTFROMSERVER,
+	"Source realtime lights: evaluate OpenGL's world-space lighting basis (rtlight#SOURCERT), with Strata's specular-only term (Patch 2184). 0: Vulkan's older basis, without that term.");
 #define VK_RIGID_PROGRAM "vmt/vertexlit_inst"
 #define VK_RIGID_BATCH 32 // std140 array count in vertexlit.glsl
 static float vk_rigid_mvp[16];
@@ -1189,6 +1190,29 @@ static void VKBE_LightPassShader(struct shaderparsestate_s *ps, const char *shor
 	Shader_DefaultScript(ps, shortname, script);
 }
 
+#ifdef RTLIGHTS
+/*FTESurf Patch 2184: GL sets r_strata_inpass where it sums those lights per pixel; Vulkan draws them in its light passes
+  with GL's term (rtlight.glsl STRATASPEC), so it is 1 here too whenever lights are drawn. The hl2 plugin reads it at map
+  load: 1 leaves them to the renderer, 0 bakes them as before.*/
+static int vk_strata_inpass = -1;
+//FTESurf Patch 2184: GL's GLBE_SpecScale (P2171): a Strata specular-only light has its own strength; other lights keep gl_specular
+static float VKBE_SpecScale(const dlight_t *dl)
+{
+	extern cvar_t gl_specular, r_source_specularonly;
+	return (dl && (dl->flags & LFLAG_SOURCE_RT) && !dl->lightcolourscales[0] && !dl->lightcolourscales[1]) ?
+		r_source_specularonly.value : gl_specular.value;
+}
+static void VKBE_StrataInpass(int on)
+{
+	extern cvar_t r_strata_inpass;
+	if (on != vk_strata_inpass)
+	{
+		vk_strata_inpass = on;
+		Cvar_ForceSet(&r_strata_inpass, on ? "1" : "0");
+	}
+}
+#endif
+
 void VKBE_Init(void)
 {
 	int i;
@@ -1204,6 +1228,13 @@ void VKBE_Init(void)
 
 	shaderstate.identitylighting = 1;
 	shaderstate.identitylightmap = 1;
+#ifdef RTLIGHTS
+	{	//FTESurf Patch 2184: before the first map loads, as GL's (P2171), so the hl2 plugin knows not to bake the fill lights
+		unsigned int Sh_LightIgnoreFlags(void);
+		vk_strata_inpass = -1;
+		VKBE_StrataInpass(!!(Sh_LightIgnoreFlags() & (LFLAG_REALTIMEMODE|LFLAG_NORMALMODE)));
+	}
+#endif
 
 	//make sure the world draws correctly
 	r_worldentity.shaderRGBAf[0] = 1;
@@ -2045,6 +2076,10 @@ static void VKBE_RT2D_Shutdown(void);
 void VKBE_Shutdown(void)
 {
 	VKBE_RT2D_Shutdown();
+#ifdef RTLIGHTS
+	if (vk_strata_inpass != -1)
+		VKBE_StrataInpass(0);	//FTESurf Patch 2184: another renderer may follow
+#endif
 	if (!shaderstate.inited)
 		return;
 
@@ -4291,6 +4326,26 @@ static unsigned int VKBE_PassShaderFlags(const shader_t *pass, const shader_t *m
 #include "vk_source_light_groups.h"
 #endif
 
+#ifdef RTLIGHTS
+/*FTESurf Patch 2184: GL's GLBE_FillUnlit (P2171). A Strata specular-only light (LFLAG_SOURCE_RT, no ambient or diffuse) never
+  lights a material drawn with no GLSL program (vmt UnlitGeneric's flat colours, for one).*/
+static qboolean VKBE_FillUnlit(const shader_t *sh, const dlight_t *dl)
+{
+	int i;
+	if (!sh || !dl || !(dl->flags & LFLAG_SOURCE_RT) || dl->lightcolourscales[0] || dl->lightcolourscales[1])
+		return false;
+	if (sh->remapto)
+		sh = sh->remapto;
+	if (sh->prog)
+		return false;
+	for (i = 0; i < sh->numpasses; i++)
+		if (sh->passes[i].prog)
+			return false;
+	return sh->numpasses > 0;
+}
+
+#endif
+
 static void BE_DrawMeshChain_Internal(void)
 {
 	shader_t *altshader;
@@ -4314,6 +4369,10 @@ static void BE_DrawMeshChain_Internal(void)
 	switch (shaderstate.mode)
 	{
 	case BEM_LIGHT:
+#ifdef RTLIGHTS
+		if (VKBE_FillUnlit(shaderstate.curshader, shaderstate.curdlight))
+			return;	//FTESurf Patch 2184
+#endif
 		// As GL: the surface's own light program first (lit sprites' NOBUMP, rtsmoke's VERTEXCOLOURS, MASK, TESS).
 		// Ray query has no per-surface variants; a programless override falls back to the stock light.
 		altshader = (shaderstate.curlmode & LSHADER_RAYQUERY) ? NULL : shaderstate.curshader->bemoverrides[shaderstate.curlmode];
@@ -5551,7 +5610,7 @@ static void VKBE_SetupLightCBuffer(dlight_t *dl, vec3_t colour, vec3_t axis[3])
 	VectorCopy(dl->lightcolourscales, cbl->l_lightcolourscale);
 	cbl->l_lightcolourscale[0] = dl->lightcolourscales[0];
 	cbl->l_lightcolourscale[1] = dl->lightcolourscales[1];
-	cbl->l_lightcolourscale[2] = dl->lightcolourscales[2] * gl_specular.value;
+	cbl->l_lightcolourscale[2] = dl->lightcolourscales[2] * VKBE_SpecScale(dl);	//FTESurf Patch 2184: GL's GLBE_SpecScale
 #endif
 	cbl->l_lightradius = dl->radius;
 	Vector4Copy(shaderstate.lightshadowmapproj, cbl->l_shadowmapproj);
@@ -9332,6 +9391,13 @@ void VKBE_DrawWorld (batch_t **worldbatches)
 	const qboolean profilestages = vk.frame && vk.frame->profileactive && !r_refdef.recurse &&
 		worldbatches && !(r_refdef.flags & RDF_NOWORLDMODEL) && vk.frame->profiletarget == vk.rendertarg;
 	RSpeedLocals();
+#ifdef RTLIGHTS
+	{
+		unsigned int Sh_LightIgnoreFlags(void);
+		if (!r_refdef.recurse)
+			VKBE_StrataInpass(!!(Sh_LightIgnoreFlags() & (LFLAG_REALTIMEMODE|LFLAG_NORMALMODE)));	//FTESurf Patch 2184
+	}
+#endif
 
 	shaderstate.curentity = NULL;
 
