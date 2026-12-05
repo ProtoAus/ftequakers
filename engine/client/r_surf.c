@@ -3042,6 +3042,15 @@ static void Surf_BuildBrushBatch(batch_t *batch)
 }
 */
 
+/*FTESurf Patch 2174: Vulkan draws such a shader from each mesh's own arrays, not the VBO (vk_backend.c, batchvbo NULL);
+  r_remapshader's target is the one drawn.*/
+static qboolean Surf_ShaderNeedsArrays(const shader_t *s)
+{
+	if (s->remapto)
+		s = s->remapto;
+	return (s->flags & SHADER_NEEDSARRAYS) || s->numdeforms;
+}
+
 void Surf_GenBrushBatches(batch_t **batches, entity_t *ent)
 {
 	int i;
@@ -3221,10 +3230,14 @@ void Surf_GenBrushBatches(batch_t **batches, entity_t *ent)
 		if (qrenderer == QR_OPENGL && r_blendsort.ival == 2 && !b->shader)
 			b->shader = R_TextureAnimation(ent->framestate.g[FS_REG].frame[0], b->texture)->shader;
 		// Mode 2 needs the original face descriptors, not a single contiguous span.
+		// FTESurf Patch 2174: so does Vulkan for a shader it draws from the meshes' own arrays (SHADER_NEEDSARRAYS or
+		// deforms, vk_backend.c): the span keeps only the VBO's element range, and its CPU indices are still each face's
+		// own, so every face drew onto the first one's vertices (surf_thesteve's start glass: no tint, or three).
 		if (b->vbo && b->maxmeshes && !(qrenderer == QR_OPENGL && r_blendsort.ival == 2 &&
 			(b->buildmeshes || b->shader->sort == SHADER_SORT_BLEND ||
 			(b->shader->remapto && b->shader->remapto->sort == SHADER_SORT_BLEND) ||
-			((bef & BEF_FORCETRANSPARENT) && !(bef & BEF_FORCEADDITIVE)))))
+			((bef & BEF_FORCETRANSPARENT) && !(bef & BEF_FORCEADDITIVE)))) &&
+			!(qrenderer == QR_VULKAN && b->shader && Surf_ShaderNeedsArrays(b->shader)))
 		{
 			b->user.meshbuf = *b->mesh[0];
 			b->user.meshbuf.numindexes = b->mesh[b->maxmeshes-1]->indexes+b->mesh[b->maxmeshes-1]->numindexes-b->mesh[0]->indexes;

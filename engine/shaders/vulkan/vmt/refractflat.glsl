@@ -1,4 +1,5 @@
 !!permu FOG
+!!permu REFLECTCUBEMASK
 !!cvarb r_fog_exp2=true
 !!cvarb r_fog_linear=false
 !!samps bump=0 tint=1 reflectcube
@@ -36,6 +37,10 @@ void main()
 		discard;
 	if (arg_envpass)
 	{
+		// GL refractflat.glsl: only under REFLECTCUBEMASK, the engine's gate (r_reflectcube, and the
+		// material's own cube or mask loaded); the named sampler binds the batch's cube regardless.
+		if (!REFLECTCUBEMASK)
+			discard;
 		vec3 tn = normalize(vec3(n.r, 1.0 - n.g, n.b) - 0.5);
 		vec3 ray = (m_model * vec4(reflect(incident, normalize(tbn * tn)), 0.0)).xyz;
 		vec3 spec = textureCube(s_reflectcube, ray).rgb * n.a * arg_envtint;

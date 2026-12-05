@@ -1,5 +1,29 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2174 — Vulkan draws brush-entity glass as OpenGL does
+
+**Problem.** surf_thesteve's start platform is a func_brush with red glass (`patriot/glass/glass004a`, Refract drawn as `vmt/refractflat`). On Vulkan the glass tinted nothing over part of the floor and about three times over the rest. Per pixel, glass shown against glass hidden: OpenGL applies the tint once, (0.92, 0.29, 0.29); Vulkan applied it 0 times or about 0.92³, 0.29³. My earlier notes blamed this map's "envmap 3× on Vulkan" on the reflection; it was this.
+
+**Cause.** `Surf_GenBrushBatches` collapses a brush entity's VBO batch into one mesh spanning all its faces. Only the span's VBO element range is valid; its CPU index list still restarts at 0 for every face. OpenGL draws such a batch from the VBO's own indices. Vulkan draws a shader with `SHADER_NEEDSARRAYS` or deforms (this glass) from the meshes' arrays, so each face drew onto the first face's vertices.
+
+**Change.**
+- On Vulkan, a brush-entity batch whose drawn shader (its `r_remapshader` target) needs arrays keeps its separate face meshes. The array path already packs those correctly.
+- Vulkan's `vmt/refractflat` env pass now discards without REFLECTCUBEMASK, as OpenGL's does. Before, its named `s_reflectcube` sampler bound the batch's cube even with `r_reflectcube 0`.
+- OpenGL is unchanged.
+
+**Verified.**
+- Linux, RTX 2080 SUPER, 1280x720, MSAA 4, fixed cameras, defaults.
+- surf_thesteve start area, frame difference OpenGL against Vulkan:
+  - low view: 10.0 → 3.46
+  - from above: 9.1 → 1.61
+  - the old floor probe inside the start zone: 12.84 → 1.97
+- How it was isolated:
+  - Hiding the glass made the renderers match (2.65).
+  - So did an opaque red, or a programless red multiply with the same blend (0.48 / 0.77).
+  - Every refractflat variant differed. Variants tried: no tint texture, default culling, `sort additive`, one map and `#NOFOG`.
+  - A per-draw log showed both renderers get the same span meshes: 17 and 27 vertices, CPU indices restarting at 0 per face.
+- The Khronos validation layer on these views reports no messages.
+
 ## Patch 2169 — Vulkan draws Source exposure, water fog and underwater overlays as OpenGL does
 
 **Problem.** Three Source paths that OpenGL always draws were behind Vulkan-only switches that were off by default. The checks never caught this because they turned the switches on themselves.
