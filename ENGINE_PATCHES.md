@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2188 — Click to spectate and shared player nameplates
+
+**Problem.** The scoreboard's right-hand player list was display-only. The in-game lobby HUD counted a client as soon as its name arrived, before it had finished loading, and used different styling from the scoreboard and tournament HUD.
+
+**Change.** Hold Tab and right-click to pin the board, then click a player in the right-hand list to use the existing spectate hand-off. A held peek stays non-interactive. The scoreboard, lobby HUD and tournament HUD share rounded nameplates and a persistent highlight for your own row. For the lobby HUD, the server publishes a per-map, per-userid readiness marker after player spawn or spectator signon. Update the client and server QC together; no engine binary or qcbuild change.
+
+**Verified.** Linux no-deploy QC build with zero warnings and clean qcframes. Loopback tests held a named client before QW begin and checked its readiness before and after release, on spectator join, on disconnect and across a map change. Injected mouse events through the CSQC input chain covered pin, hover, release outside and successful spectate entry. Lobby and tournament plates rendered, the latter with fixture standings. Physical mouse and live lobby rollout were not tested.
+
 ## Patch 2184 — Vulkan lights NaissanceE as OpenGL does (Patch 2171 on Vulkan)
 
 **Problem.** Patch 2171 lets OpenGL light Strata's specular-only lights per pixel (187 on bhop_naissancee_act1ab). On Vulkan the hl2 plugin still baked them as Patch 2162's flat pink-grey fill, because `r_strata_inpass` existed only on OpenGL. Vulkan also drew Source realtime lights with its own basis (`vk_source_rt_basis 0`), where OpenGL always uses `rtlight#SOURCERT`. NaissanceE's spawn view differed by 25.96 (frame means 91.4 / 74.6).
