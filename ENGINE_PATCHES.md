@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2173 — Source fog blended as Source blends it
+
+**Problem.** On Source maps with linear fog our GLSL fog mixed by the fog factor in display values. Source mixes by the factor squared, in linear light (common_ps_fxc.h BlendPixelFog). Half way to the fog end ours was 50% fog colour against Source's 25% in linear light, so mid-range scenery washed into the fog colour. On bhop_naissancee_act1ab (fog colour 20,0,0 looking level) everything past a few thousand units turned murky red-brown, where Lex's Momentum shots stay clear.
+
+**Change.** `sys/fog.h`'s fog3 blends by f² in linear light when `w_fog[1].z` is set. fog3additive, fog4additive and fog4blend keep (1 - f²)^(1/2.2) of their light, which is fog3's blend over black. `GLBE_FogSource` sets the flag on a Source map with `r_fog_linear 1` and `r_fog_source 1` (default; 0 restores the old blend). OpenGL GLSL only: passes with no program keep GL fog, and Vulkan, which P2169 matched to the old OpenGL blend, still blends the old way.
+
+**Verified.** Linux GL, Lex's NaissanceE save views: the mid-range red murk is gone and distance reads neutral as in his Momentum shots; looking up the shaft the sky is still the fog colour. bhop_canals, surf_kitsune and bhop_rockthevote4 spawn views: no pixel moves more than 16 levels (their fog is distant). Independent review (two lenses, then re-reviews of each fix round).
+
 ## Patch 2171 — Strata specular-only lights summed per pixel (NaissanceE lit as Momentum lights it)
 
 **Problem.** Lex reported NaissanceE's lighting looked wrong in 0.1.84, and it was. Patch 2162 baked the map's 187 specular-only lights (light_rt with direct mode none) into lightmaps and ambient cubes as compressed Lambert fill, which drew every surface the same pink-grey. Strata gives a material with no specular map a rough dielectric response to such lights. A light-pass prototype using GGX at roughness 1 with F0 0.04 reproduced his Momentum screenshots: the spawn floor brightens toward the far end, the right wall is lit against a dark left one, and faces are shaded by direction. As light passes, though, it cost 18 -> 63 ms at the shaft.

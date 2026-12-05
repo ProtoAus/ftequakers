@@ -1915,6 +1915,13 @@ static const char *glsl_hdrs[] =
 							"fac = exp2(-(z * 1.442695));\n"
 						"#endif\n"
 						"fac = (1.0-w_fogalpha) + (clamp(fac, 0.0, 1.0)*w_fogalpha);\n"
+						//FTESurf Patch 2173: on a Source map (w_fog[1].z, GLBE r_fog_source) Source's blend, by the factor squared
+						//in linear light (common_ps_fxc.h BlendPixelFog), not by the factor in display values
+						"if (w_fog[1].z > 0.5)\n"
+						"{\n"
+							"float f = 1.0 - fac;\n"
+							"return pow(mix(pow(max(regularcolour, vec3(0.0)), vec3(2.2)), pow(w_fogcolour, vec3(2.2)), f * f), vec3(1.0/2.2));\n"
+						"}\n"
 						"return mix(w_fogcolour, regularcolour, fac);\n"
 					"}\n"
 					"vec3 fog3additive(in vec3 regularcolour)"
@@ -1932,6 +1939,8 @@ static const char *glsl_hdrs[] =
 							"fac = exp2(-(z * 1.442695));\n"
 						"#endif\n"
 						"fac = (1.0-w_fogalpha) + (clamp(fac, 0.0, 1.0)*w_fogalpha);\n"
+						"if (w_fog[1].z > 0.5)\n"
+							"fac = pow(1.0 - (1.0 - fac) * (1.0 - fac), 1.0/2.2);\n"	//FTESurf Patch 2173: fog3's blend over black
 						"return regularcolour * fac;\n"
 					"}\n"
 					"vec4 fog4(in vec4 regularcolour)"
@@ -1953,6 +1962,8 @@ static const char *glsl_hdrs[] =
 							"fac = exp2(-(z * 1.442695));\n"
 						"#endif\n"
 						"fac = (1.0-w_fogalpha) + (clamp(fac, 0.0, 1.0)*w_fogalpha);\n"
+						"if (w_fog[1].z > 0.5)\n"
+							"fac = pow(1.0 - (1.0 - fac) * (1.0 - fac), 1.0/2.2);\n"	//FTESurf Patch 2173: fog3's blend over black
 						"return regularcolour * vec4(fac, fac, fac, 1.0);\n"
 					"}\n"
 					"vec4 fog4blend(in vec4 regularcolour)"
@@ -1970,6 +1981,8 @@ static const char *glsl_hdrs[] =
 							"fac = exp2(-(z * 1.442695));\n"
 						"#endif\n"
 						"fac = (1.0-w_fogalpha) + (clamp(fac, 0.0, 1.0)*w_fogalpha);\n"
+						"if (w_fog[1].z > 0.5)\n"
+							"fac = pow(1.0 - (1.0 - fac) * (1.0 - fac), 1.0/2.2);\n"	//FTESurf Patch 2173: fog3's blend over black
 						"return regularcolour * vec4(1.0, 1.0, 1.0, fac);\n"
 					"}\n"
 				"#else\n"
