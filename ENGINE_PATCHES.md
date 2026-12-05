@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2187 — Movement sounds on by default
+
+**Problem.** The Audio slider from P2186 exposed the feature but still left it silent on fresh installs and on players' saved off defaults.
+
+**Change.** MenuQC and CSQC share a default of `1` and one archived migration marker. A legacy zero is indistinguishable from the old auto-saved default, so it becomes `1` once. Keep existing nonzero levels and respect an Off choice after migration. Mounted audio and Effects volume still apply. No engine, server QC, protocol or qcbuild change.
+
+**Verified.** Zero-warning QC build, qcframes clean. Linux 0.1.84 engine with a dedicated loopback `surf_beginner`: fresh menu `1`, legacy `0` moves to `1`, custom `0.35` stays, and the new menu with old CSQC queues a wood footstep. New CSQC with the old menu independently migrates `0` and queues a wood step. With both VMs updated, a migrated config at `0` stays silent while the same run moves about 158 units. Dummy audio; listening remains a manual check.
+
 ## Patch 2186 — Movement sounds in Audio settings
 
 **Problem.** Material footsteps existed but the archived `cl_game_sfx` level defaulted to `0` and had no menu control. Turning up Effects volume alone could not enable them.
