@@ -2656,8 +2656,34 @@ static vec4_t gl_source_pos[GL_SOURCE_GROUP_SIZE], gl_source_rgb[GL_SOURCE_GROUP
 static int gl_source_active;
 #endif
 
+/*FTESurf Patch 2147: hand the GPU the main view's work in pieces.
+  NVIDIA's egl-wayland2 finishes every frame on the CPU at its swap (eplWlSwapChainSyncRendering -> Finish) unless the
+  compositor offers linux-drm-syncobj or the swapchain is PRIME; labwc offers neither, so the CPU waited at every swap for
+  the GPU's whole frame, and the GPU had little of it before then (bhop_canals: swap 0.8 ms of a 3.1 ms frame, about 0.7
+  times the GPU's own time; surf_fairy 1.2 of 3.1). A glFlush after the main view's shadows opaque transparent pass(es) starts the
+  GPU on them while the CPU builds the rest, so less is left when the finish comes. Nothing drawn changes.*/
+static cvar_t r_gl_midframeflush = CVARFD("r_gl_midframeflush", "-1", CVAR_NOTFROMSERVER|CVAR_NOSAVE,
+	"FTESurf Patch 2147: glFlush inside the main view so the GPU starts on it before the swap. -1 = on (shadows, opaque, "
+	"transparent as 7) when NVIDIA's driver presents through Wayland, whose swap waits for the whole frame on the CPU; "
+	"0 = off; 1-7 = a mask: 1 after the shadows, 2 after the opaque pass, 4 after the transparent pass. Not saved: put it "
+	"in autoexec.cfg to keep it.");
+static int BE_MidFrameFlushMask(void)
+{
+	int m = r_gl_midframeflush.ival;
+	if (m >= 0)
+		return m & 7;
+#if defined(WAYLANDQUAKE) && defined(USE_EGL)
+	{
+		extern rendererinfo_t rendererinfo_wayland_gl;
+		if (currentrendererstate.renderer == &rendererinfo_wayland_gl && gl_vendor && strstr(gl_vendor, "NVIDIA"))
+			return 7;
+	}
+#endif
+	return 0;
+}
 void GLBE_Init(void)
 {
+	Cvar_Register(&r_gl_midframeflush, "Graphical Nicaties");	//FTESurf Patch 2147
 #ifdef RTLIGHTS
 	Cvar_Register(&r_gl_rt_lightgroups, "Realtime Lighting");
 	Cvar_Register(&r_gl_rt_groupwidth, "Realtime Lighting");
@@ -12781,6 +12807,7 @@ static qboolean GLBE_DrawSkyroomScaled(shader_t *skyshader)
 
 void GLBE_DrawWorld (batch_t **worldbatches)
 {
+	int midflush = r_refdef.recurse ? 0 : BE_MidFrameFlushMask();	//FTESurf Patch 2147: the main view only
 #ifdef RTLIGHTS
 	extern cvar_t r_shadow_realtime_world, r_shadow_realtime_world_lightmaps;
 #endif
@@ -12926,6 +12953,8 @@ void GLBE_DrawWorld (batch_t **worldbatches)
 				Sh_GenerateFakeShadows();
 				GLBudget_Pop(budgetprev);
 				RSpeedEnd(RSPEED_FAKESHADOWS);
+				if (midflush & 1)
+					qglFlush();	//FTESurf Patch 2147: the GPU starts on the shadow passes
 			}
 #endif
 			GLBE_SelectEntity(&r_worldentity);
@@ -12941,6 +12970,8 @@ void GLBE_DrawWorld (batch_t **worldbatches)
 			//shaders sort, was drawn here and again after the lights: every such particle blended twice.
 			GLBE_SubmitMeshes(worldbatches, SHADER_SORT_PORTAL, SHADER_SORT_SEETHROUGH);
 			RSpeedEnd(RSPEED_OPAQUE);
+			if (midflush & 2)
+				qglFlush();	//FTESurf Patch 2147: and the opaque pass
 
 #ifdef RTLIGHTS
 			if (worldbatches && !(r_refdef.flags & RDF_WORLDONLY))
@@ -12994,6 +13025,8 @@ void GLBE_DrawWorld (batch_t **worldbatches)
 		RSpeedRemark();
 		GLBE_SubmitMeshes(worldbatches, SHADER_SORT_SEETHROUGH+1, SHADER_SORT_NEAREST);
 		RSpeedEnd(RSPEED_TRANSPARENTS);
+		if (midflush & 4)
+			qglFlush();	//FTESurf Patch 2147: and the transparent pass, before post-processing and the HUD
 
 #ifndef GLSLONLY
 		if (r_refdef.globalfog.density && (!gl_config.arb_shader_objects || !r_fog_permutation.ival))
