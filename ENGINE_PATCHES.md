@@ -1,5 +1,22 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2172 — A map with no vis data still frustum-culls its world
+
+**Problem.** Lex: bhop_anomalous (an HL1 map converted to Source) runs badly and "feels like we're rendering it incorrectly". The map has no visibility lump; 49 library maps ship that way (Patch 209b's census). For those, `VBSP_MarkLeaves` returns NULL and Patch 1271's unvised walk marks the faces of every leaf in a visible area. Nothing else culls them: there is no frustum test, so the whole map behind the camera is drawn too. On bhop_anomalous that is all 9,661 world faces every frame, whichever way you look, because every leaf is in area 0, which is never culled. Source walks the same tree with its frustum (`R_RecursiveWorldNode` culls by node box whatever the PVS says), and so does `VBSP_RecursiveWorldNode` here for a vised map.
+
+**Change.**
+- `VBSP_UnvisedWorldNode` (plugin mod_vbsp.c) is that walk: the same per-node box test against the view's frustum planes as `VBSP_RecursiveWorldNode` (and `hl2_clipflags`). At the leaves it applies Patch 1271's area rule unchanged: area 0, and areas past numareas, are never culled.
+- The faces are only marked, so the caller still emits them in surface order, as Patch 1271's batching note requires.
+- Displacements are tested by their boxes against the same planes.
+- `hl2_unvisedcull 0` restores the old loop.
+- Vised maps are untouched: the walk runs only where Patch 1271's did.
+
+**Verified.**
+- Linux OpenGL, RTX 2080 SUPER, NVIDIA 620.85.02, 1920x1200, max effects. bhop_anomalous, 40 s noclip flight from spawn.
+- GPU time of all world batches, per shader by timestamp queries: 0.280 → 0.218 ms a frame.
+- FPS, with the setting switched inside one run and the run repeated with the order swapped (route-matched): +8.7% ± 13.4% (95%), not significant. The map is only about 10k triangles, so on this GPU drawing all of it costs little; the waste grows with map size and slower hardware.
+- Five fixed views, `hl2_unvisedcull` 1 against 0: the 3D view is pixel-identical. Only the HUD's live counters differ.
+
 ## Patch 2174 — Vulkan draws brush-entity glass as OpenGL does
 
 **Problem.** surf_thesteve's start platform is a func_brush with red glass (`patriot/glass/glass004a`, Refract drawn as `vmt/refractflat`). On Vulkan the glass tinted nothing over part of the floor and about three times over the rest. Per pixel, glass shown against glass hidden: OpenGL applies the tint once, (0.92, 0.29, 0.29); Vulkan applied it 0 times or about 0.92³, 0.29³. My earlier notes blamed this map's "envmap 3× on Vulkan" on the reflection; it was this.

@@ -95,6 +95,7 @@ r_qrenderer_t qrenderer = QR_OPENGL;
 
 static cvar_t *hl2_novis;
 static cvar_t *hl2_clipflags;	//FTESurf Patch 831
+static cvar_t *hl2_unvisedcull;	//FTESurf Patch 2172
 static cvar_t *hl2_visdebug;	//Opt-in area/leaf-walk statistics, not visibility behavior.
 static cvar_t *hl2_pvscache;	//FTESurf Patch 273: memoise the headnode descent
 static cvar_t *hl2_pvsmemo;		//FTESurf Patch 1261: keep each level's prop and displacement PVS verdicts
@@ -11877,6 +11878,64 @@ static qboolean VBSP_UnvisedPairVisible(const vbspinfo_t *prv, const qbyte *area
 	return pc->num_leafs < 0 || VBSP_UnvisedAreaVisible(prv, areabits, pc->areanum) ||
 		(pc->areanum2 != none && VBSP_UnvisedAreaVisible(prv, areabits, pc->areanum2));
 }
+/*FTESurf Patch 2172: AN UNVISED MAP DREW EVERY FACE IN THE WORLD, EVERY FRAME.
+
+  With no visibility lump (49 of the library's maps; bhop_anomalous is an HL1 map converted without vvis) VBSP_MarkLeaves
+  returns NULL and Patch 1271's loop above marked the faces of every leaf in a visible area -- and nothing else culls
+  them: no frustum test, so the whole map behind the camera was drawn too (bhop_anomalous: 9,661 world faces a frame
+  whichever way you look; every leaf is in area 0, which is never culled). Source does the same walk with its frustum
+  (R_RecursiveWorldNode culls by node box whatever the PVS says), and so does VBSP_RecursiveWorldNode for a vised map.
+
+  So this is that walk: the same per-node box test against the view's frustum planes, at the leaves Patch 1271's area
+  rule (area 0 and areas past numareas never culled), and the faces only MARKED, so the caller still emits them in
+  surface order (Patch 1271's batching note). No vis test: there is no vis. hl2_unvisedcull 0 is the old loop.*/
+static void VBSP_UnvisedWorldNode(const vbspinfo_t *prv, mnode_t *node, unsigned int clipflags)
+{
+	for (;;)
+	{
+		if (node->contents == FTECONTENTS_SOLID)
+			return;
+		if (clipflags)
+		{
+			int i;
+			for (i = 0; i < refdef->frustum_numplanes; i++)
+			{
+				if (!(clipflags & (1u<<i)))
+					continue;
+				switch (BOX_ON_PLANE_SIDE (node->minmaxs, node->minmaxs+3, &refdef->frustum[i]))
+				{
+				case 2:
+					return;
+				case 1:
+					if (hl2_clipflags->ival)
+						clipflags &= ~(1u<<i);
+					break;
+				}
+			}
+		}
+		if (node->contents != -1)
+		{	//a leaf
+			mleaf_t *leaf = (mleaf_t *)node;
+			msurface_t **mark;
+			int k;
+			if (!VBSP_UnvisedAreaVisible(prv, refdef->areabits, leaf->area))
+				return;
+			for (mark = leaf->firstmarksurface, k = leaf->nummarksurfaces; k > 0; k--)
+				(*mark++)->visframe = vbsp_surfsequence;
+			return;
+		}
+		VBSP_UnvisedWorldNode(prv, node->children[0], clipflags);
+		node = node->children[1];
+	}
+}
+static qboolean VBSP_UnvisedBoxInFrustum(vec3_t mins, vec3_t maxs)
+{
+	int i;
+	for (i = 0; i < refdef->frustum_numplanes; i++)
+		if (BOX_ON_PLANE_SIDE (mins, maxs, &refdef->frustum[i]) == 2)
+			return false;
+	return true;
+}
 
 //its verdict for one object, or the test's (kept); vbsp_pvs_why as the test leaves it
 //cl: the object's own cluster list (P1235 props, P1626 displacements), or NULL for the pvscache test
@@ -12349,8 +12408,11 @@ static void VBSP_PrepareFrame(model_t *mod, refdef_t *r_refdef, int area, int cl
 		size_t i;
 		int k;
 		msurface_t *surf, **mark;
+		qboolean cull = hl2_unvisedcull->ival != 0;	//FTESurf Patch 2172
 		vbsp_surfsequence++;
-		for (i = 0; i < (size_t)mod->numleafs; i++)
+		if (cull)
+			VBSP_UnvisedWorldNode(prv, mod->nodes, (1u<<refdef->frustum_numplanes)-1);
+		else for (i = 0; i < (size_t)mod->numleafs; i++)
 		{
 			mleaf_t *leaf = &mod->leafs[i];
 			if (leaf->contents == FTECONTENTS_SOLID)
@@ -12363,7 +12425,10 @@ static void VBSP_PrepareFrame(model_t *mod, refdef_t *r_refdef, int area, int cl
 		for (i = 0; i < prv->numdisplacements; i++)
 		{
 			dispinfo_t *d = &prv->displacements[i];
-			qboolean vis = !d->pvsclusters && VBSP_UnvisedPairVisible(prv, r_refdef->areabits, &d->pvs, 0);
+			qboolean vis;
+			if (cull && !VBSP_UnvisedBoxInFrustum(d->aamin, d->aamax))
+				continue;	//Patch 2172: off screen
+			vis = !d->pvsclusters && VBSP_UnvisedPairVisible(prv, r_refdef->areabits, &d->pvs, 0);
 			unsigned int a;
 			for (a = 0; !vis && d->pvsclusters && a < d->numpvsareas; a++)	//FTESurf Patch 1626: its own areas, not "overflowed, draw"
 				vis = VBSP_UnvisedAreaVisible(prv, r_refdef->areabits, d->pvsareas[a]);
@@ -16642,6 +16707,7 @@ qboolean VBSP_Init(void)
 		hl2_visdebug = cvarfuncs->GetNVFDG("hl2_visdebug", "0", 0, "Print Source area visibility and 300-frame leaf-walk statistics (also requires developer). Does not change visibility.", MAPOPTIONS);
 		hl2_novis = cvarfuncs->GetNVFDG("r_novis", "0", 0, "Draw every leaf, ignoring the PVS. Diagnostic: makes a vis problem visible by removing vis.", MAPOPTIONS);
 		hl2_clipflags = cvarfuncs->GetNVFDG("hl2_clipflags", "1", 0, "FTESurf Patch 831: the world walk stops testing a frustum plane below a node wholly in front of it. 0 tests every plane at every node (the A/B).", MAPOPTIONS);
+		hl2_unvisedcull = cvarfuncs->GetNVFDG("hl2_unvisedcull", "1", 0, "FTESurf Patch 2172: a map with no visibility data still frustum-culls its world faces and displacements (Patch 1271's area rule unchanged). 0 draws every face of every visible area, as before (the A/B).", MAPOPTIONS);
 		hl2_propcand = cvarfuncs->GetNVFDG("hl2_propcand", "256", 0, "FTESurf Patch 1889: each view level keeps the list of static props it could draw while its PVS memo (hl2_pvsmemo) stands and its eye stays within this many units of where the list was made; the frames between walk only that list. Exact: a prop is left off only when its fade distance, the PVS and the sun shadow's reach rule it out for any eye in that ball. 0 walks every prop every frame (the A/B).", MAPOPTIONS);
 		hl2_pvsmemo = cvarfuncs->GetNVFDG("hl2_pvsmemo", "1", 0, "FTESurf Patch 1261: keep each view level's static-prop and displacement PVS verdicts while its clusters, area and area connections are unchanged, instead of testing every one each frame. 0 tests every frame (the A/B).", MAPOPTIONS);
 		hl2_pvscache = cvarfuncs->GetNVFDG("hl2_pvscache", "1", 0, "FTESurf (P273): reuse the answer to the whole-tree entity-visibility descent when the same node is asked about the same PVS. Exact, not approximate -- the test is a pure function of those two. Measured on surf_tensor2 it was 98% of the listen server's per-frame cost. 0 restores the old recompute-every-time behaviour, so a suspected culling bug is a one-command A/B.", MAPOPTIONS);
