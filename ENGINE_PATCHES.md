@@ -364,11 +364,27 @@
 
 **Verified.** Both QC builds had zero warnings and passed qcframes. Headless Linux, isolated dedicated socket: `p2100-roomchat.cfg` reproduced the false label on the old build and checked eight formatted outputs per build, including stage, bonus, spectator, bracketed text, legacy tags and board announcements. Synthetic relay input; no live deployment or rendered HUD test.
 
+## Patch 2097 - CS:S times for two verified reference map builds (backend only)
+
+**Problem.** surf_and_subscribe and surf_vertigo are installed byte-identical to the KSF builds but have no local tier or timed zones, so the P2095 inbox held every staged CS:S time for them.
+
+**Change.** `surfd/ksfimport.py --inbox-reference <map>:<sha256>:<course>` admits KSF-only rows for an explicitly sealed map digest and course. A changed or missing BSP, another digest or an unlisted course is still held. No zones or tier are invented, no reference replay is linked, and native ranked rows are untouched.
+
+**Verified.** 15 inbox tests against a fixture database, including both board endpoints, changed BSPs and replay exclusion. Live on the backend since 2 Dec 2026 17:15 UTC: 1,035 And Subscribe main and 455 Vertigo main and bonus times; native rows unchanged. Landed on main 5 Dec 2026 from the live source.
+
 ## Patch 2096 - Smoother LateWarp 2 handoffs and optional overscan
 
 Wayland OpenGL `r_latewarp 2` eases the visible handoff after capped fast turns without delaying an ordinary uncapped turn. `r_latewarp_overscan` optionally renders from 0 to 25 percent extra on each edge, then crops to the usual displayed FOV. It defaults to 0 and stands aside with the legacy GL motion blur or an oversized texture. Positional disocclusion and large hitches can still produce artifacts. The existing mode-1 fallback, recorded-run declarations, input and movement policy are unchanged.
 
 The presenter keeps its widened scene targets private. After MSAA resolve, the original named scene color and depth receive a centered copy at the ordinary render-scale dimensions; both exposure paths meter the displayed field rather than the guard band. The production handoff test checks unclipped turns, cap and pitch bounds, and monotonic decay: a clipped turn at 144 Hz stepped 0.638 degrees instead of 4 at frame handoff.
+
+## Patch 2095 - Publish staged CS:S (KSF) times to the leaderboard (backend only)
+
+**Problem.** CS:S (KSF) times collected through browser staging had no path onto the imported KSF board.
+
+**Change.** `surfd/ksfimport.py` gains an inbox-only mode: it validates stored staged records for eligible exact maps and files bounded batches on the KSF board. Native personal bests and the upstream fetcher stay separate. A KSF inbox worker opens the database read-only for its schema check and never runs surfd's migrations.
+
+**Verified.** Focused inbox tests and a rehearsal on the serving runtime. Live on the backend since 2 Dec 2026: the pilot and backfill added 1,417 KSF personal bests (Hallow, Insomnia, Nightingale), then a five-minute schedule. Landed on main 5 Dec 2026 from the live source.
 
 ## Patch 2094 - Enable portal Practice in lobbies and stop distant wall flicker (game config, QC and OpenGL materials)
 
