@@ -655,7 +655,7 @@ typedef struct
 	unsigned int curlmode;
 	shader_t	*shader_rtlight[LSHADER_MODES];
 	shader_t	*shader_rtlight_group[2];
-	shader_t	*shader_rtlight_source, *active_rtlight;
+	shader_t	*shader_rtlight_source[LSHADER_MODES], *active_rtlight;
 
 	program_t			*programfixedemu[2];
 
@@ -1175,38 +1175,15 @@ static unsigned int VKBE_ApplyShaderBits(unsigned int bits)
 	return bits;
 }
 
-static const char LIGHTPASS_SHADER[] = "\
-{\n\
-	program rtlight\n\
-	{\n\
-		nodepth\n\
-		blendfunc add\n\
-	}\n\
-}";
-static const char LIGHTPASS_SHADER_UNSHADOWED[] = "\
-{\n\
-	program rtlight_unshadowed\n\
-	{\n\
-		nodepth\n\
-		blendfunc add\n\
-	}\n\
-}";
-static const char LIGHTPASS_SHADER_SOURCE[] = "\
-{\n\
-	program rtlight_source\n\
-	{\n\
-		nodepth\n\
-		blendfunc add\n\
-	}\n\
-}";
-static const char LIGHTPASS_SHADER_RQ[] = "\
-{\n\
-	program rq_rtlight\n\
-	{\n\
-		nodepth\n\
-		blendfunc add\n\
-	}\n\
-}";
+// As gl_backend.c's Shader_LightPass: r_lightmap and r_drawflat light flat white. args = the program.
+static void VKBE_LightPassShader(struct shaderparsestate_s *ps, const char *shortname, const void *args)
+{
+	extern cvar_t r_drawflat;
+	char script[256];
+	Q_snprintfz(script, sizeof(script), "{\nprogram %s%s\n{\nnodepth\nblendfunc add\n}\n}",
+		(const char *)args, (r_lightmap.ival || r_drawflat.ival) ? "#FLAT=1.0" : "");
+	Shader_DefaultScript(ps, shortname, script);
+}
 
 void VKBE_Init(void)
 {
@@ -4270,6 +4247,13 @@ static qboolean BE_SetupMeshProgram(program_t *p, shaderpass_t *pass, unsigned i
 	return BE_TrySetupMeshProgram(p, pass, shaderbits, idxcount, vertexpermu, false);
 }
 
+// As GL (GL_CullFace, BE_PolyOffset): light and depth passes keep the material's culling and polygon offset.
+static unsigned int VKBE_PassShaderFlags(const shader_t *pass, const shader_t *material)
+{
+	const unsigned int keep = SHADER_CULL_FRONT | SHADER_CULL_BACK | SHADER_POLYGONOFFSET;
+	return (pass->flags & ~keep) | (material->flags & keep);
+}
+
 #ifdef RTLIGHTS
 #include "vk_source_light_groups.h"
 #endif
@@ -4277,6 +4261,7 @@ static qboolean BE_SetupMeshProgram(program_t *p, shaderpass_t *pass, unsigned i
 static void BE_DrawMeshChain_Internal(void)
 {
 	shader_t *altshader;
+	unsigned int shaderflags;
 	unsigned int vertcount, idxcount, idxfirst;
 	mesh_t *m;
 	qboolean vblends;	//software
@@ -4296,7 +4281,11 @@ static void BE_DrawMeshChain_Internal(void)
 	switch (shaderstate.mode)
 	{
 	case BEM_LIGHT:
-		altshader = shaderstate.active_rtlight ? shaderstate.active_rtlight : shaderstate.shader_rtlight[shaderstate.curlmode];
+		// As GL: the surface's own light program first (lit sprites' NOBUMP, rtsmoke's VERTEXCOLOURS, MASK, TESS).
+		// Ray query has no per-surface variants; a programless override falls back to the stock light.
+		altshader = (shaderstate.curlmode & LSHADER_RAYQUERY) ? NULL : shaderstate.curshader->bemoverrides[shaderstate.curlmode];
+		if (!altshader || !altshader->prog)
+			altshader = shaderstate.active_rtlight ? shaderstate.active_rtlight : shaderstate.shader_rtlight[shaderstate.curlmode];
 		break;
 	case BEM_DEPTHONLY:
 		altshader = shaderstate.curshader->bemoverrides[bemoverride_depthonly];
@@ -4330,6 +4319,8 @@ static void BE_DrawMeshChain_Internal(void)
 	}
 	if (!altshader)
 		return;
+	shaderflags = (shaderstate.mode == BEM_LIGHT || shaderstate.mode == BEM_DEPTHONLY) ?
+		VKBE_PassShaderFlags(altshader, shaderstate.curshader) : altshader->flags;
 
 #ifdef RTLIGHTS
 	if (vk_source_groups.receivers && ((altshader->flags & SHADER_HASCURRENTRENDER) ||
@@ -4649,7 +4640,7 @@ static void BE_DrawMeshChain_Internal(void)
 			return;
 #endif
 		vkCmdBindVertexBuffers(vk.rendertarg->cbuf, 0, VK_BUFF_MAX, vertexbuffers, vertexoffsets);
-		if (BE_SetupMeshProgram(altshader->prog, altshader->passes, altshader->flags, idxcount, vertexpermu))
+		if (BE_SetupMeshProgram(altshader->prog, altshader->passes, shaderflags, idxcount, vertexpermu))
 		{
 //			vkCmdPushConstants(vk.rendertarg->cbuf, altshader->prog->layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(shaderstate.curtexnums->factors), shaderstate.curtexnums->factors);
 			vkCmdDrawIndexed(vk.rendertarg->cbuf, idxcount, 1, idxfirst, 0, 0);
@@ -4777,7 +4768,7 @@ static void BE_DrawMeshChain_Internal(void)
 				}
 
 				vkCmdBindVertexBuffers(vk.rendertarg->cbuf, 0, VK_BUFF_MAX, vertexbuffers, vertexoffsets);
-				if (BE_SetupMeshProgram(p->prog, p, altshader->flags, idxcount, vertexpermu))
+				if (BE_SetupMeshProgram(p->prog, p, shaderflags, idxcount, vertexpermu))
 					vkCmdDrawIndexed(vk.rendertarg->cbuf, idxcount, 1, idxfirst, 0, 0);
 				continue;
 			}
@@ -4827,7 +4818,7 @@ static void BE_DrawMeshChain_Internal(void)
 				vertexoffsets[VK_BUFF_COL] = 0;
 
 				vkCmdBindVertexBuffers(vk.rendertarg->cbuf, 0, VK_BUFF_MAX, vertexbuffers, vertexoffsets);
-				if (BE_SetupMeshProgram(shaderstate.programfixedemu[1], p, altshader->flags, idxcount, 0))
+				if (BE_SetupMeshProgram(shaderstate.programfixedemu[1], p, shaderflags, idxcount, 0))
 				{
 					vkCmdPushConstants(vk.rendertarg->cbuf, shaderstate.programfixedemu[1]->layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(passcolour), passcolour);
 					vkCmdDrawIndexed(vk.rendertarg->cbuf, idxcount, 1, idxfirst, 0, 0);
@@ -4837,7 +4828,7 @@ static void BE_DrawMeshChain_Internal(void)
 			{
 				BE_GenerateColourMods(vertcount, p, &vertexbuffers[VK_BUFF_COL], &vertexoffsets[VK_BUFF_COL]);
 				vkCmdBindVertexBuffers(vk.rendertarg->cbuf, 0, VK_BUFF_MAX, vertexbuffers, vertexoffsets);
-				if (BE_SetupMeshProgram(shaderstate.programfixedemu[0], p, altshader->flags, idxcount, 0))
+				if (BE_SetupMeshProgram(shaderstate.programfixedemu[0], p, shaderflags, idxcount, 0))
 					vkCmdDrawIndexed(vk.rendertarg->cbuf, idxcount, 1, idxfirst, 0, 0);
 			}
 		}
@@ -4877,33 +4868,32 @@ void VKBE_SelectMode(backendmode_t mode)
 		break;
 	}
 }
+// source: GL's rtlight#SOURCERT (world-space basis for authored Source lights).
+static shader_t *VKBE_RegisterLightShader(unsigned int lmode, qboolean source)
+{
+	const char *prog = (lmode & LSHADER_SMAP) ? "rtlight" : source ? "rtlight_source" : "rtlight_unshadowed";
+	char name[64];
+#ifdef VK_KHR_acceleration_structure
+	if (lmode & LSHADER_RAYQUERY)
+		prog = "rq_rtlight";
+#endif
+	Q_snprintfz(name, sizeof(name), "%s%s#SPOT=%i#CUBE=%i%s", prog, (lmode & LSHADER_SMAP) ? "#PCF=1" : "",
+		!!(lmode & LSHADER_SPOT), !!(lmode & LSHADER_CUBE), (source && (lmode & LSHADER_SMAP)) ? "#SOURCERT=1" : "");
+	return R_RegisterCustom(NULL, name, SUF_NONE, VKBE_LightPassShader, prog);
+}
 qboolean VKBE_GenerateRTLightShader(unsigned int lmode)
 {
 	if (!shaderstate.shader_rtlight[lmode])
-	{
-#ifdef VK_KHR_acceleration_structure
-		if (lmode & LSHADER_RAYQUERY)
-			shaderstate.shader_rtlight[lmode] = R_RegisterShader(va("rq_rtlight%s%s",
-															(lmode & LSHADER_SPOT)?"#SPOT=1":"#SPOT=0",
-															(lmode & LSHADER_CUBE)?"#CUBE=1":"#CUBE=0")
-														, SUF_NONE, LIGHTPASS_SHADER_RQ);
-		else
-#endif
-			shaderstate.shader_rtlight[lmode] = R_RegisterShader(va("%s%s%s",
-															(lmode & LSHADER_SMAP)?"rtlight#PCF=1":"rtlight_unshadowed",
-															(lmode & LSHADER_SPOT)?"#SPOT=1":"#SPOT=0",
-															(lmode & LSHADER_CUBE)?"#CUBE=1":"#CUBE=0")
-														, SUF_NONE, (lmode & LSHADER_SMAP)?LIGHTPASS_SHADER:LIGHTPASS_SHADER_UNSHADOWED);
-	}
-	if (shaderstate.shader_rtlight[lmode]->flags & SHADER_NODRAW)
+		shaderstate.shader_rtlight[lmode] = VKBE_RegisterLightShader(lmode, false);
+	if (!shaderstate.shader_rtlight[lmode] || (shaderstate.shader_rtlight[lmode]->flags & SHADER_NODRAW))
 		return false;
 	return true;
 }
 qboolean VKBE_SelectDLight(dlight_t *dl, vec3_t colour, vec3_t axis[3], unsigned int lmode)
 {
-	const unsigned int requestedmode = lmode;
 	shaderstate.active_rtlight = NULL;
-	if (dl && TEXLOADED(dl->cubetexture))
+	// As GL: a cube filter only on point lights.
+	if (dl && TEXLOADED(dl->cubetexture) && !(lmode & (LSHADER_SPOT|LSHADER_ORTHO)))
 		lmode |= LSHADER_CUBE;
 
 	if (!VKBE_GenerateRTLightShader(lmode))
@@ -4917,14 +4907,15 @@ qboolean VKBE_SelectDLight(dlight_t *dl, vec3_t colour, vec3_t axis[3], unsigned
 	}
 	shaderstate.curdlight = dl;
 	shaderstate.curlmode = lmode;
-	if (vk_source_rt_basis.ival && dl && (dl->flags & LFLAG_SOURCE_RT) && !dl->fov && !TEXLOADED(dl->cubetexture) &&
-		requestedmode == LSHADER_STANDARD && lmode == LSHADER_STANDARD && cl.worldmodel &&
-		(cl.worldmodel->engineflags & MDLF_SOURCEBSP))
+	// GL uses rtlight#SOURCERT for Source lights in every mode (shadowed, spot, cube) too.
+	if (vk_source_rt_basis.ival && dl && (dl->flags & LFLAG_SOURCE_RT) && !(lmode & LSHADER_RAYQUERY) &&
+		cl.worldmodel && (cl.worldmodel->engineflags & MDLF_SOURCEBSP))
 	{
-		if (!shaderstate.shader_rtlight_source)
-			shaderstate.shader_rtlight_source = R_RegisterShader("rtlight_source", SUF_NONE, LIGHTPASS_SHADER_SOURCE);
-		if (shaderstate.shader_rtlight_source->prog && !(shaderstate.shader_rtlight_source->flags & SHADER_NODRAW))
-			shaderstate.active_rtlight = shaderstate.shader_rtlight_source;
+		shader_t **s = &shaderstate.shader_rtlight_source[lmode];
+		if (!*s)
+			*s = VKBE_RegisterLightShader(lmode, true);
+		if (*s && (*s)->prog && !((*s)->flags & SHADER_NODRAW))
+			shaderstate.active_rtlight = *s;
 	}
 
 	VKBE_SetupLightCBuffer(dl, colour, axis);
@@ -8752,7 +8743,6 @@ void VKBE_DoneShadows(void)
 
 void VKBE_SetupForShadowMap(dlight_t *dl, int texwidth, int texheight, float shadowscale)
 {
-#define SHADOWMAP_SIZE 512
 	extern cvar_t r_shadow_shadowmapping_nearclip, r_shadow_shadowmapping_bias;
 	float nc = dl->nearclip?dl->nearclip:r_shadow_shadowmapping_nearclip.value;
 	float bias = r_shadow_shadowmapping_bias.value;
@@ -8766,8 +8756,9 @@ void VKBE_SetupForShadowMap(dlight_t *dl, int texwidth, int texheight, float sha
 	shaderstate.lightshadowmapproj[2] = 0.5*(dl->radius+nc)/(nc-dl->radius);	//proj matrix 10
 	shaderstate.lightshadowmapproj[3] = (dl->radius*nc)/(nc-dl->radius) - bias*nc*(1024/texheight);	//proj matrix 14	
 
-	shaderstate.lightshadowmapscale[0] = 1.0/(SHADOWMAP_SIZE*3);
-	shaderstate.lightshadowmapscale[1] = -1.0/(SHADOWMAP_SIZE*2);
+	// PCF taps as GL: one texel at the size this light renders (cube faces scale with distance).
+	shaderstate.lightshadowmapscale[0] = 1.0/texwidth;
+	shaderstate.lightshadowmapscale[1] = -1.0/texheight;
 }
 
 //FIXME: needs context for threading

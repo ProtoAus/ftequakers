@@ -3083,6 +3083,11 @@ static void Shader_LoadGeneric(sgeneric_t *g, int qrtype)
 	if (h)
 		*h = '\0';
 
+	//Vulkan's rtlight always binds a depth-compare shadow map. Light programs without #PCF (surface overrides
+	//such as rtlight#NOBUMP or rtlight#MASK) use its variant without that binding.
+	if (qrtype == QR_VULKAN && !strcmp(basicname, "rtlight") && !Com_FloatArgument(g->name, "PCF", 3, 0))
+		Q_strncpyz(basicname, "rtlight_unshadowed", sizeof(basicname));
+
 	if (strchr(basicname, '/') || strchr(basicname, '.'))
 	{	//explicit path
 		FS_LoadFile(basicname, &file);

@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2160 — Vulkan: realtime lights pick and draw surfaces as OpenGL does
+
+**Problem.** Vulkan ignored each surface's own light-pass shader, so per-surface options (`#NOBUMP` lit sprites, `#VERTEXCOLOURS` rtsmoke, mask overrides) did nothing; it took culling and polygon offset from the stock light shader, never added `#FLAT`, used 5 PCF taps where GL defaults to 9, and switched shadow maps off under MSAA.
+
+**Change.** Use the surface's light shader first (falling back to the stock one when it has no Vulkan program), take culling and polygon offset from the material, generate the stock light shaders with `#FLAT` under `r_lightmap`/`r_drawflat`, port NOBUMP, VERTEXCOLOURS, FLAT, UPPER, LOWER, SOURCERT, SPECEXP and SPECMUL to the Vulkan rtlight program, treat `r_glsl_pcf` like GL with tap spacing from each light's map size, load `rtlight_unshadowed` for shadowless overrides (a colour image was bound to the compare sampler), and allow shadow maps with MSAA. ORTHO lights, PBR/ORM/SG and TESS stay GL-only.
+
+**Verified.** See Patch 2154's shared verification (validation and the 12-map realtime-light sweep above).
+
 ## Patch 2156 — Vulkan: knife finish with live inputs; sun rays
 
 **Problem.** The knife/weapon finish program stayed OpenGL-only because its ten slider cvars would have been Vulkan pipeline constants, reloading every shader on each slider step or spectated player. Crepuscular sun rays never ran on Vulkan (gl_shadow.c returned early).
