@@ -775,6 +775,13 @@ qboolean Mod_PurgeModel(model_t	*mod, enum mod_purge_e ptype)
 		Mod_DestroyMesh(mod->meshinfo);
 		mod->meshinfo = NULL;
 	}
+#if defined(HALFLIFEMODELS) && !defined(SERVERONLY)
+	if (mod->type == mod_halflife && mod->meshinfo)
+	{
+		extern void R_HalfLife_DestroyStaticVBOs(void *extradata);
+		R_HalfLife_DestroyStaticVBOs(mod->meshinfo);
+	}
+#endif
 
 	Mod_SetEntitiesString(mod, NULL, false);
 
@@ -1514,7 +1521,7 @@ static void Mod_LoadModelWorker (void *ctx, void *data, size_t a, size_t b)
 
 	//clear out any old state.
 	memset(&mod->loadstate+1, 0, sizeof(*mod) - (qintptr_t)(&((model_t*)NULL)->loadstate+1));
-	mod->engineflags &= ~(MDLF_SOURCEPITCH|MDLF_SOURCEHDR);	//FTESurf Patch 1027: engineflags sits before loadstate; a reload may not be Source (Patch 1764: or HDR)
+	mod->engineflags &= ~(MDLF_SOURCEPITCH|MDLF_SOURCEHDR|MDLF_GOLDSRCBSP);	//FTESurf Patch 1027: engineflags sits before loadstate; a reload may not be Source (Patch 1764: or HDR)
 
 	if (!*mod->publicname)
 	{
@@ -7336,6 +7343,7 @@ static qboolean QDECL Mod_LoadBrushModel (model_t *mod, void *buffer, size_t fsi
 	{
 		char tmp[64];
 		mod->fromgame = fg_halflife;
+		mod->engineflags |= MDLF_GOLDSRCBSP;
 
 		//special hack to work around blueshit bugs - we need to swap LUMP_ENTITIES and LUMP_PLANES over
 		if (COM_ParseOut(mod_base + header.lumps[LUMP_PLANES].fileofs, tmp, sizeof(tmp)) && !strcmp(tmp, "{"))

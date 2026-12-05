@@ -4191,6 +4191,21 @@ void BE_GenModelBatches(batch_t **batches, const dlight_t *dl, unsigned int bemo
 	extern int r_entpvs_culled, r_entpvs_norecord, r_entpvs_split, r_entpvs_splitq;
 	extern cvar_t r_entpvs_exact;
 	qboolean recordsonly = false;
+#ifdef HALFLIFEMODELS
+	extern qboolean R_HalfLife_CullStaticModel(const entity_t *rent);
+	extern void R_HalfLife_GenerateMainBatches(entity_t *rent, batch_t **batches);
+	extern cvar_t r_wireframe, r_outline;
+	qboolean goldsrcmain = bemode == BEM_STANDARD && !r_refdef.recurse && !r_secondaryview &&
+		!(r_refdef.flags & RDF_NOWORLDMODEL) && r_refdef.stereomethod == STEREO_OFF &&
+		(qrenderer == QR_OPENGL || qrenderer == QR_VULKAN) && cl.worldmodel &&
+		cl.worldmodel->type == mod_brush && (cl.worldmodel->engineflags & MDLF_GOLDSRCBSP);
+	qboolean cullstudio = goldsrcmain && !(r_novis.ival & 4);
+	qboolean cachestudio = goldsrcmain && !r_lightprepass && !r_wireframe.ival && !r_outline.ival &&
+		!r_refdef.globalfog.density && r_lightmap_scale.value && r_refdef.hdr_value;
+#ifdef RTLIGHTS
+	cachestudio = cachestudio && (!r_shadow_realtime_world.ival || r_shadow_realtime_world_lightmaps.value);
+#endif
+#endif
 
 	if (r_ignoreentpvs.ival)
 	{	//FTESurf Patch 1698: a Source map still culls each entity that has a leaf record (renderer.c r_entpvs_source),
@@ -4415,7 +4430,12 @@ void BE_GenModelBatches(batch_t **batches, const dlight_t *dl, unsigned int bemo
 				break;
 			case mod_halflife:
 #ifdef HALFLIFEMODELS
-				R_HalfLife_GenerateBatches(ent, batches);
+				if (cullstudio && !r_showhitboxes.ival && R_HalfLife_CullStaticModel(ent))
+					break;
+				if (cachestudio)
+					R_HalfLife_GenerateMainBatches(ent, batches);
+				else
+					R_HalfLife_GenerateBatches(ent, batches);
 				//nettest: r_showhitboxes - overlay this model's own per-bone
 				//hitboxes.  HLMDL_DrawHitBoxes already existed and already did
 				//exactly the right thing (it builds the bone matrices from

@@ -4961,7 +4961,7 @@ static void VKBE_DoneBufferStaging(void *staging)
 	vkDestroyBuffer(vk.device, n->buf, vkallocationcb);
 	VK_ReleasePoolMemory(&n->mem);
 }
-VkBuffer VKBE_FinishStaging(struct stagingbuf *n, vk_poolmem_t *mem)
+static VkBuffer VKBE_FinishStagingInternal(struct stagingbuf *n, vk_poolmem_t *mem, VkAccessFlags readaccess)
 {
 	struct fencedbufferwork *fence;
 	VkBuffer retbuf;
@@ -5033,11 +5033,29 @@ VkBuffer VKBE_FinishStaging(struct stagingbuf *n, vk_poolmem_t *mem)
 		vkCmdCopyBuffer(fence->fw.cbuf, n->buf, retbuf, 1, &bcr);
 	}
 
-	//FIXME: barrier?
+	if (readaccess)
+	{
+		// Studio can draw this freshly uploaded buffer in the current frame.
+		// VK_FencedSubmit and the frame submit use the same render queue.
+		VkBufferMemoryBarrier barrier = {VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+		barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+		barrier.dstAccessMask = readaccess;
+		barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		barrier.buffer = retbuf;
+		barrier.size = VK_WHOLE_SIZE;
+		vkCmdPipelineBarrier(fence->fw.cbuf, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT,
+			0, 0, NULL, 1, &barrier, 0, NULL);
+	}
 
 	VK_FencedSubmit(fence);
 
 	return retbuf;
+}
+
+VkBuffer VKBE_FinishStaging(struct stagingbuf *n, vk_poolmem_t *mem)
+{
+	return VKBE_FinishStagingInternal(n, mem, 0);
 }
 
 void VKBE_GenBatchVBOs(vbo_t **vbochain, batch_t *firstbatch, batch_t *stopbatch)
@@ -9059,7 +9077,7 @@ void VKBE_VBO_Data(vbobctx_t *ctx, void *data, size_t size, vboarray_t *varray)
 
 	memcpy((char*)ctx->fallback + varray->vk.offs, data, size);
 }
-void VKBE_VBO_Finish(vbobctx_t *ctx, void *edata, size_t esize, vboarray_t *earray, void **vbomem, void **ebomem)
+static void VKBE_VBO_FinishInternal(vbobctx_t *ctx, void *edata, size_t esize, vboarray_t *earray, void **vbomem, void **ebomem, qboolean drawthisframe)
 {
 	struct stagingbuf *n;
 	struct stagingbuf ebo;
@@ -9072,7 +9090,7 @@ void VKBE_VBO_Finish(vbobctx_t *ctx, void *edata, size_t esize, vboarray_t *earr
 		index_t *map = VKBE_CreateStagingBuffer(&ebo, esize, VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
 		memcpy(map, edata, esize);
 		*ebomem = poolmem = Z_Malloc(sizeof(*poolmem));
-		earray->vk.buff = VKBE_FinishStaging(&ebo, poolmem);
+		earray->vk.buff = VKBE_FinishStagingInternal(&ebo, poolmem, drawthisframe ? VK_ACCESS_INDEX_READ_BIT : 0);
 	}
 	else
 	{
@@ -9085,10 +9103,20 @@ void VKBE_VBO_Finish(vbobctx_t *ctx, void *edata, size_t esize, vboarray_t *earr
 	{
 		n = ctx->vboptr[0];
 		*vbomem = poolmem = Z_Malloc(sizeof(*poolmem));
-		/*buffer was pre-created*/VKBE_FinishStaging(n, poolmem);
+		/*buffer was pre-created*/VKBE_FinishStagingInternal(n, poolmem, drawthisframe ? VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT : 0);
 		Z_Free(n);
 	}
 }
+void VKBE_VBO_Finish(vbobctx_t *ctx, void *edata, size_t esize, vboarray_t *earray, void **vbomem, void **ebomem)
+{
+	VKBE_VBO_FinishInternal(ctx, edata, esize, earray, vbomem, ebomem, false);
+}
+
+void VKBE_VBO_FinishForDraw(vbobctx_t *ctx, void *edata, size_t esize, vboarray_t *earray, void **vbomem, void **ebomem)
+{
+	VKBE_VBO_FinishInternal(ctx, edata, esize, earray, vbomem, ebomem, true);
+}
+
 void VKBE_VBO_Destroy(vboarray_t *vearray, void *mem)
 {
 	vk_poolmem_t *poolmem = mem;

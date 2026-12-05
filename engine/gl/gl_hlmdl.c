@@ -4,6 +4,13 @@
 
 #include "shader.h"
 #include "com_mesh.h"
+#ifdef GLQUAKE
+#include "glquake.h"
+#ifndef GL_CONTEXT_PROFILE_MASK
+#define GL_CONTEXT_PROFILE_MASK 0x9126
+#define GL_CONTEXT_CORE_PROFILE_BIT 0x00000001
+#endif
+#endif
 /*
  +++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
 	Half-Life Model Renderer (Experimental) Copyright (C) 2001 James 'Ender' Brown [ender@quakesrc.org] This program is
@@ -73,6 +80,25 @@ void QuaternionGLAngle(const vec3_t angles, vec4_t quaternion)
 matrix3x4 transform_matrix[MAX_BONES];	/* Vertex transformation matrix */
 
 #ifndef SERVERONLY
+typedef struct hlstaticbatch_s
+{
+	struct hlstaticbatch_s *next;
+	unsigned int numsurfaces;
+	unsigned short surfrefs[countof(((batch_t *)0)->user.alias.surfrefs)];
+	unsigned int width, height;
+	mesh_t mesh, *meshptr;
+	vbo_t vbo;
+	matrix3x4 pose;
+} hlstaticbatch_t;
+
+typedef struct
+{
+	hlmodel_t model; // first member, also the model's public extradata
+	hlstaticbatch_t *staticbatches;
+	qboolean boundschecked, hasstaticbounds;
+	vec3_t staticmins, staticmaxs;
+} hlrendermodel_t;
+
 void GL_Draw_HL_AliasFrame(short *order, vec3_t *transformed, float tex_w, float tex_h);
 
 struct hlvremaps
@@ -397,7 +423,14 @@ qboolean QDECL Mod_LoadHLModel (model_t *mod, void *buffer, size_t fsize)
 
 
 	//load the model into hunk
-	model = ZG_Malloc(&mod->memgroup, sizeof(hlmodel_t));
+#ifdef SERVERONLY
+	model = ZG_Malloc(&mod->memgroup, sizeof(*model));
+#else
+	{
+		hlrendermodel_t *render = ZG_Malloc(&mod->memgroup, sizeof(*render));
+		model = &render->model;
+	}
+#endif
 	model->memgroup = &mod->memgroup;
 
 	header = ZG_Malloc(&mod->memgroup, fsize);
@@ -1951,6 +1984,128 @@ unsigned int HLMDL_Contents	(model_t *model, int hulloverride, const framestate_
 
 
 #ifndef SERVERONLY
+static void R_HL_CacheStaticBounds(hlrendermodel_t *render)
+{
+	hlmodel_t *model = &render->model;
+	hlmdl_header_t *header = model->header;
+	hlmdl_sequencelist_t *seq = (void *)((qbyte *)header + header->seqindex);
+	hlmdl_sequencedata_t *group = (void *)((qbyte *)header + header->seqgroups);
+	matrix3x4 pose;
+	int i, j;
+
+	render->boundschecked = true;
+	if (header->numbones != 1 || model->bones[0].parent != -1 || header->numcontrollers ||
+		header->numseq != 1 || seq->numframes != 1 || seq->hasblendseq != 1 ||
+		seq->seqindex != 0 || !header->unknown6 || group->name[32] || !model->mesh.numvertexes)
+		return;
+	for (i = 0; i < 6; i++)
+		if (model->bones[0].bonecontroller[i] != -1)
+			return;
+
+	// Use the draw pose, not the Studio header/sequence box (or the unposed vertices).
+	// The prepared vertex array includes every bodygroup alternative and skin UV split.
+	HL_SetupBones(model, 0, 0, 1, 0, 0, 0, pose[0]);
+	for (i = 0; i < model->mesh.numvertexes; i++)
+	{
+		const vec_t *v = model->mesh.xyz_array[i];
+		vec3_t p;
+		if (model->mesh.bonenums[i][0] != 0)
+			return;
+		VectorTransform(v, pose, p);
+		for (j = 0; j < 3; j++)
+		{
+			// Allow for CPU/GPU differences in multiply/add ordering at the edge.
+			const float *r = pose[j];
+			float pad = 1e-5f * (fabsf(r[0]*v[0]) + fabsf(r[1]*v[1]) + fabsf(r[2]*v[2]) + fabsf(r[3]));
+			if (!isfinite(p[j]) || !isfinite(pad))
+				return;
+			if (!i || p[j] - pad < render->staticmins[j])
+				render->staticmins[j] = p[j] - pad;
+			if (!i || p[j] + pad > render->staticmaxs[j])
+				render->staticmaxs[j] = p[j] + pad;
+		}
+	}
+	render->hasstaticbounds = true;
+}
+
+static qboolean R_HL_StaticBoundsMatchShader(const shader_t *shader)
+{
+	int i;
+	if (!shader || shader->remapto != shader || shader->numdeforms || shader->sort == SHADER_SORT_PORTAL ||
+		shader->bemoverrides[bemoverride_depthdark] || shader->bemoverrides[bemoverride_crepuscular] ||
+		shader->bemoverrides[bemoverride_gbuffer] || shader->bemoverrides[bemoverride_fog] ||
+		(shader->flags & (SHADER_HASPORTAL | SHADER_HASREFLECT | SHADER_HASREFRACT | SHADER_HASRIPPLEMAP |
+		                 SHADER_SKY | SHADER_FLARE | SHADER_HASDISPLACEMENT)))
+		return false;
+	if (shader->prog && (!shader->prog->name || strncmp(shader->prog->name, "defaultskin", 11) ||
+		(shader->prog->name[11] && shader->prog->name[11] != '#') || shader->prog->tess || shader->prog->geom))
+		return false;
+	for (i = 0; i < shader->numpasses; i++)
+		if (shader->passes[i].prog)
+			return false;
+	return true;
+}
+
+static qboolean R_HL_StaticEntityPose(const entity_t *rent)
+{
+	int i;
+
+	if (rent->framestate.bonestate || rent->framestate.bonecount || rent->fatness || rent->customskin || rent->forcedshader ||
+		(rent->flags & (RF_WEAPONMODEL | RF_DEPTHHACK | RF_XFLIP | RF_NODEPTHTEST)) ||
+		(rent->scale != 0 && rent->scale != 1) || !strcmp(rent->model->name, "progs/eyes.mdl") ||
+		(qrenderer == QR_VULKAN && !ruleset_allow_larger_models.ival && rent->model->clampscale != 1))
+		return false;
+	for (i = 0; i < FS_COUNT; i++)
+		if ((rent->framestate.g[i].frame[0] & ~0x8000) || (rent->framestate.g[i].frame[1] & ~0x8000))
+			return false;
+
+	return true;
+}
+
+qboolean R_HalfLife_CullStaticModel(const entity_t *rent)
+{
+	hlmodel_t *model;
+	hlrendermodel_t *render;
+	int i, j;
+
+	if (!R_HL_StaticEntityPose(rent))
+		return false;
+	model = Mod_Extradata(rent->model);
+	render = (hlrendermodel_t *)model;
+	if (!render->boundschecked)
+		R_HL_CacheStaticBounds(render);
+	if (!render->hasstaticbounds)
+		return false;
+
+	// Use the submitted basis, including any pitch/roll convention already applied
+	// by the entity producer. Test only the geometric side planes, never fog or Z.
+	for (i = 0; i < min(4, r_refdef.frustum_numplanes); i++)
+	{
+		const mplane_t *p = &r_refdef.frustum[i];
+		float front = DotProduct(rent->origin, p->normal) - p->dist;
+		float magnitude = fabsf(p->dist) + fabsf(rent->origin[0]*p->normal[0]) +
+			fabsf(rent->origin[1]*p->normal[1]) + fabsf(rent->origin[2]*p->normal[2]);
+		for (j = 0; j < 3; j++)
+		{
+			float d = DotProduct(rent->axis[j], p->normal);
+			front += d * (d < 0 ? render->staticmins[j] : render->staticmaxs[j]);
+			magnitude += max(fabsf(render->staticmins[j]), fabsf(render->staticmaxs[j])) *
+				(fabsf(rent->axis[j][0]*p->normal[0]) + fabsf(rent->axis[j][1]*p->normal[1]) +
+				 fabsf(rent->axis[j][2]*p->normal[2]));
+		}
+		if (front < -(0.125f + 1e-5f * magnitude))
+		{
+			// The first draw registers the shaders; unknown or vertex-displacing
+			// shaders keep the old path rather than relying on Studio mesh bounds.
+			for (j = 0; j < model->numshaders; j++)
+				if (!R_HL_StaticBoundsMatchShader(model->shaders[j].shader))
+					return false;
+			return true;
+		}
+	}
+	return false;
+}
+
 static void R_HL_BuildFrame(hlmodel_t *model, int bodypart, int bodyidx, int meshidx, struct hlmodelshaders_s *texinfo, mesh_t *outmesh, float fatness)
 {
 	int v;
@@ -2026,6 +2181,12 @@ static void R_HL_BuildFrame(hlmodel_t *model, int bodypart, int bodyidx, int mes
 	}
 }
 
+static qboolean R_HL_UseGPUBones(const batch_t *b, const hlmodel_t *model)
+{
+	return b->shader->prog && (b->shader->prog->supportedpermutations & PERMUTATION_SKELETAL) &&
+		model->header->numbones < sh_config.max_gpu_bones && !b->ent->fatness;
+}
+
 static void R_HL_BuildMeshes(batch_t *b)
 {
 	entity_t *rent = b->ent;
@@ -2046,7 +2207,7 @@ static void R_HL_BuildMeshes(batch_t *b)
 	float *bones;
 	int numbones;
 
-	if (b->shader->prog && (b->shader->prog->supportedpermutations & PERMUTATION_SKELETAL) && model->header->numbones < sh_config.max_gpu_bones && !b->ent->fatness)
+	if (R_HL_UseGPUBones(b, model))
 	{	//okay, we can use gpu gones. yay.
 		b->mesh = mptr;
 		*b->mesh = &model->mesh;
@@ -2155,6 +2316,189 @@ static void R_HL_BuildMeshes(batch_t *b)
 	}
 	b->meshes = 1;
 }
+static void R_HL_UploadStaticBatch(hlstaticbatch_t *cached)
+{
+	mesh_t *mesh = &cached->mesh;
+	vbo_t *vbo = &cached->vbo;
+	vbobctx_t ctx;
+	size_t bytes = 0;
+	unsigned int i;
+	struct {
+		void *data;
+		size_t stride;
+		vboarray_t *array;
+	} streams[] = {
+		{mesh->xyz_array, sizeof(*mesh->xyz_array), &vbo->coord},
+		{mesh->st_array, sizeof(*mesh->st_array), &vbo->texcoord},
+		{mesh->lmst_array[0], sizeof(*mesh->lmst_array[0]), &vbo->lmcoord[0]},
+		{mesh->normals_array, sizeof(*mesh->normals_array), &vbo->normals},
+		{mesh->snormals_array, sizeof(*mesh->snormals_array), &vbo->svector},
+		{mesh->tnormals_array, sizeof(*mesh->tnormals_array), &vbo->tvector},
+		{mesh->bonenums, sizeof(*mesh->bonenums), &vbo->bonenums},
+		{mesh->boneweights, sizeof(*mesh->boneweights), &vbo->boneweights},
+		// Vulkan's static path supplies its own float white stream for an absent colour buffer.
+		{qrenderer == QR_OPENGL ? mesh->colors4b_array : NULL, sizeof(*mesh->colors4b_array), &vbo->colours[0]},
+	};
+
+#ifdef GLQUAKE
+	if (qrenderer == QR_OPENGL)
+		GL_DeselectVAO();
+#endif
+	for (i = 0; i < countof(streams); i++)
+		if (streams[i].data)
+			bytes += streams[i].stride * mesh->numvertexes;
+	BE_VBO_Begin(&ctx, bytes);
+	for (i = 0; i < countof(streams); i++)
+		if (streams[i].data)
+			BE_VBO_Data(&ctx, streams[i].data, streams[i].stride * mesh->numvertexes, streams[i].array);
+#ifdef VKQUAKE
+	if (qrenderer == QR_VULKAN)
+	{
+		extern void VKBE_VBO_FinishForDraw(vbobctx_t *ctx, void *edata, size_t esize, vboarray_t *earray, void **vbomem, void **ebomem);
+		VKBE_VBO_FinishForDraw(&ctx, mesh->indexes, sizeof(*mesh->indexes) * mesh->numindexes,
+			&vbo->indicies, &vbo->vbomem, &vbo->ebomem);
+	}
+	else
+#endif
+		BE_VBO_Finish(&ctx, mesh->indexes, sizeof(*mesh->indexes) * mesh->numindexes,
+			&vbo->indicies, &vbo->vbomem, &vbo->ebomem);
+	vbo->colours_bytes = qrenderer == QR_OPENGL;
+	vbo->vertcount = mesh->numvertexes;
+	vbo->indexcount = mesh->numindexes;
+	vbo->bones = mesh->bones;
+	vbo->numbones = mesh->numbones;
+}
+
+static void R_HL_UseStaticBatch(hlrendermodel_t *render, batch_t *b)
+{
+	hlstaticbatch_t *cached;
+	texid_t base = b->skin->base;
+	qboolean gpubones;
+
+	if (!R_HL_StaticBoundsMatchShader(b->shader) || !b->shader->prog || b->shader->prog->calcgens ||
+		(b->shader->flags & (SHADER_NEEDSARRAYS | SHADER_HASCURRENTRENDER | SHADER_NODRAW)) ||
+		b->shader->sort < SHADER_SORT_OPAQUE || b->shader->sort > SHADER_SORT_SEETHROUGH ||
+		(b->flags & (BEF_FORCETRANSPARENT | BEF_FORCEADDITIVE)) ||
+		!TEXLOADED(base) || !base->width || !base->height)
+		return;
+
+	gpubones = R_HL_UseGPUBones(b, &render->model);
+	// For default body/skin the walker visits a fixed sequence of surfaces; a
+	// batch is a consecutive run in that sequence, grouped exactly as before.
+	for (cached = render->staticbatches; cached; cached = cached->next)
+		if (cached->numsurfaces == b->meshes && !!cached->mesh.numbones == gpubones &&
+			!memcmp(cached->surfrefs, b->user.alias.surfrefs, b->meshes * sizeof(*cached->surfrefs)))
+			break;
+
+	if (!cached)
+	{
+		batch_t build = *b;
+		const mesh_t *src;
+		mesh_t *mesh;
+		unsigned int first, last;
+		int i;
+		zonegroup_t *group = render->model.memgroup;
+
+#ifdef GLQUAKE
+		// The GL upload API binds the element buffer on VAO 0. Desktop core does
+		// not allow that; use the original streaming draw there.
+		if (qrenderer == QR_OPENGL && !gl_config.gles && gl_config.glversion >= 3.2)
+		{
+			GLint profile = 0;
+			qglGetIntegerv(GL_CONTEXT_PROFILE_MASK, &profile);
+			if (profile & GL_CONTEXT_CORE_PROFILE_BIT)
+				return;
+		}
+#endif
+		// Snapshot the legacy builder rather than recomputing its pose, alpha-mask
+		// UV clamping, or shader-specific CPU/GPU choice in a second implementation.
+		R_HL_BuildMeshes(&build);
+		src = build.mesh[0];
+		if (!src->numindexes)
+			return;
+		first = last = src->indexes[0];
+		for (i = 1; i < src->numindexes; i++)
+		{
+			first = min(first, src->indexes[i]);
+			last = max(last, src->indexes[i]);
+		}
+		if (last >= (unsigned int)src->numvertexes)
+			return;
+
+		cached = ZG_Malloc(group, sizeof(*cached));
+		cached->numsurfaces = b->meshes;
+		memcpy(cached->surfrefs, b->user.alias.surfrefs, b->meshes * sizeof(*cached->surfrefs));
+		cached->width = base->width;
+		cached->height = base->height;
+		mesh = &cached->mesh;
+		*mesh = *src;
+		mesh->numvertexes = last - first + 1;
+		mesh->indexes = ZG_Malloc(group, sizeof(*mesh->indexes) * mesh->numindexes);
+		for (i = 0; i < mesh->numindexes; i++)
+			mesh->indexes[i] = src->indexes[i] - first;
+		mesh->st_array = ZG_Malloc(group, sizeof(*mesh->st_array) * mesh->numvertexes);
+		memcpy(mesh->st_array, src->st_array + first, sizeof(*mesh->st_array) * mesh->numvertexes);
+		mesh->xyz_array += first;
+		mesh->normals_array += first;
+		mesh->lmst_array[0] += first;
+		mesh->colors4b_array += first;
+		if (mesh->snormals_array)
+			mesh->snormals_array += first;
+		if (mesh->tnormals_array)
+			mesh->tnormals_array += first;
+		if (gpubones)
+		{
+			memcpy(cached->pose, src->bones, sizeof(cached->pose));
+			mesh->bones = cached->pose[0];
+			mesh->bonenums += first;
+			mesh->boneweights += first;
+		}
+		else
+		{
+			mesh->xyz_array = ZG_Malloc(group, sizeof(*mesh->xyz_array) * mesh->numvertexes);
+			mesh->normals_array = ZG_Malloc(group, sizeof(*mesh->normals_array) * mesh->numvertexes);
+			memcpy(mesh->xyz_array, src->xyz_array + first, sizeof(*mesh->xyz_array) * mesh->numvertexes);
+			memcpy(mesh->normals_array, src->normals_array + first, sizeof(*mesh->normals_array) * mesh->numvertexes);
+		}
+		cached->meshptr = mesh;
+		R_HL_UploadStaticBatch(cached);
+		cached->next = render->staticbatches;
+		render->staticbatches = cached;
+		Con_DLPrintf(2, "Studio VBO: %s %s (%d vertices, %d indices)\n",
+			b->ent->model->name, b->shader->name, mesh->numvertexes, mesh->numindexes);
+	}
+	else if (cached->width != base->width || cached->height != base->height)
+		return; // Keep the live UV builder if the atlas image changed dimensions.
+
+	b->mesh = &cached->meshptr;
+	b->meshes = 1;
+	b->vbo = &cached->vbo;
+	b->buildmeshes = NULL;
+}
+
+void R_HalfLife_DestroyStaticVBOs(void *extradata)
+{
+	hlrendermodel_t *render = extradata;
+	hlstaticbatch_t *cached = render->staticbatches;
+
+	if (!cached || !rf || !BE_VBO_Destroy)
+		return;
+#ifdef GLQUAKE
+	if (qrenderer == QR_OPENGL)
+	{
+		GL_DeselectVAO();
+		GL_SelectEBO(0);
+		GL_SelectVBO(0);
+	}
+#endif
+	for (; cached; cached = cached->next)
+	{
+		BE_VBO_Destroy(&cached->vbo.coord, cached->vbo.vbomem);
+		BE_VBO_Destroy(&cached->vbo.indicies, cached->vbo.ebomem);
+	}
+	render->staticbatches = NULL;
+}
+
 qboolean R_CalcModelLighting(entity_t *e, model_t *clmodel);
 
 void R_HalfLife_TouchTextures(model_t *mod)
@@ -2164,7 +2508,7 @@ void R_HalfLife_TouchTextures(model_t *mod)
 	for (t = 0; t < model->header->numtextures; t++)
 		Shader_TouchTexnums(&model->shaders[t].defaulttex);
 }
-void R_HalfLife_GenerateBatches(entity_t *rent, batch_t **batches)
+static void R_HL_GenerateBatches(entity_t *rent, batch_t **batches, qboolean staticmain)
 {
 	hlmodel_t *model = Mod_Extradata(rent->model);
 	int						body, m;
@@ -2179,40 +2523,19 @@ void R_HalfLife_GenerateBatches(entity_t *rent, batch_t **batches)
 	const unsigned int entity_body = rent->body;
 	batch_t *b = NULL;
 
-	unsigned int surfidx = 0;
+	hlrendermodel_t *render = (hlrendermodel_t *)model;
 
-	R_CalcModelLighting(rent, rent->model);	//make sure the ent's lighting is right.
+	R_CalcModelLighting(rent, rent->model);
 
-	/*if (!model->vbobuilt)
-	{
-		mesh_t *mesh = &model->mesh;
-		vbo_t *vbo = &model->vbo;
-		vbobctx_t ctx;
-
-		model->vbobuilt = true;
-
-		BE_VBO_Begin(&ctx, (sizeof(*mesh->xyz_array)+
-							sizeof(*mesh->colors4b_array)+
-							sizeof(*mesh->st_array)+
-							sizeof(*mesh->lmst_array[0])+
-							sizeof(*mesh->normals_array)+
-							sizeof(*mesh->bonenums)+
-							sizeof(*mesh->boneweights)+
-							sizeof(*mesh->snormals_array)+
-							sizeof(*mesh->tnormals_array))*mesh->numvertexes);
-		BE_VBO_Data(&ctx, mesh->xyz_array, sizeof(*mesh->xyz_array)*mesh->numvertexes, &vbo->coord);
-		BE_VBO_Data(&ctx, mesh->colors4b_array, sizeof(*mesh->colors4b_array)*mesh->numvertexes, &vbo->colours[0]);vbo->colours_bytes = true;
-		BE_VBO_Data(&ctx, mesh->st_array, sizeof(*mesh->st_array)*mesh->numvertexes, &vbo->texcoord);
-		BE_VBO_Data(&ctx, mesh->lmst_array[0], sizeof(*mesh->lmst_array[0])*mesh->numvertexes, &vbo->lmcoord[0]);
-		BE_VBO_Data(&ctx, mesh->normals_array, sizeof(*mesh->normals_array)*mesh->numvertexes, &vbo->normals);
-		BE_VBO_Data(&ctx, mesh->bonenums, sizeof(*mesh->bonenums)*mesh->numvertexes, &vbo->bonenums);
-		BE_VBO_Data(&ctx, mesh->boneweights, sizeof(*mesh->boneweights)*mesh->numvertexes, &vbo->boneweights);
-#if defined(RTLIGHTS)
-		BE_VBO_Data(&ctx, mesh->snormals_array, sizeof(*mesh->snormals_array)*mesh->numvertexes, &vbo->tvector);
-		BE_VBO_Data(&ctx, mesh->tnormals_array, sizeof(*mesh->tnormals_array)*mesh->numvertexes, &vbo->svector);
+	staticmain = staticmain && !entity_body && !rent->skinnum && R_HL_StaticEntityPose(rent) &&
+		rf && BE_VBO_Begin && BE_VBO_Data && BE_VBO_Finish && BE_VBO_Destroy;
+#ifdef GLQUAKE
+	if (qrenderer == QR_OPENGL && (!qglGenBuffersARB || !qglBufferDataARB))
+		staticmain = false;
 #endif
-		BE_VBO_Finish(&ctx, mesh->indexes, mesh->numindexes, &vbo->indicies, &vbo->vbomem, &vbo->ebomem);
-	}*/
+	if (staticmain && !render->boundschecked)
+		R_HL_CacheStaticBounds(render);
+	staticmain = staticmain && render->hasstaticbounds;
 
 	for (body = 0; body < model->numgeomsets; body++)
 	{
@@ -2224,7 +2547,7 @@ void R_HalfLife_GenerateBatches(entity_t *rent, batch_t **batches)
 
 
 		/* Draw each mesh */
-		for(m = 0; m < amodel->nummesh; m++, surfidx++)
+		for(m = 0; m < amodel->nummesh; m++)
 		{
 			/*~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~*/
 			hlmdl_mesh_t	*mesh = (hlmdl_mesh_t *) ((qbyte *) model->header + amodel->meshindex) + m;
@@ -2275,6 +2598,8 @@ void R_HalfLife_GenerateBatches(entity_t *rent, batch_t **batches)
 				;	//merging it.
 			else
 			{
+				if (staticmain && b)
+					R_HL_UseStaticBatch(render, b);
 				b = BE_GetTempBatch();
 				if (!b)
 					return;
@@ -2317,7 +2642,7 @@ void R_HalfLife_GenerateBatches(entity_t *rent, batch_t **batches)
 				}
 				if (rent->flags & RF_NOSHADOW)
 					b->flags |= BEF_NOSHADOWS;
-				b->vbo = NULL;//&model->vbo;
+				b->vbo = NULL;
 				b->next = batches[sort];
 				batches[sort] = b;
 			}
@@ -2325,6 +2650,18 @@ void R_HalfLife_GenerateBatches(entity_t *rent, batch_t **batches)
 			b->user.alias.surfrefs[b->meshes++] = (body<<8)|(m&0xff);
 		}
 	}
+	if (staticmain && b)
+		R_HL_UseStaticBatch(render, b);
+}
+
+void R_HalfLife_GenerateBatches(entity_t *rent, batch_t **batches)
+{
+	R_HL_GenerateBatches(rent, batches, false);
+}
+
+void R_HalfLife_GenerateMainBatches(entity_t *rent, batch_t **batches)
+{
+	R_HL_GenerateBatches(rent, batches, true);
 }
 
 void HLMDL_DrawHitBoxes(entity_t *rent)
