@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2186 — Movement sounds in Audio settings
+
+**Problem.** Material footsteps existed but the archived `cl_game_sfx` level defaulted to `0` and had no menu control. Turning up Effects volume alone could not enable them.
+
+**Change.** Register the same archived level at menu startup so it is available before joining a map. Settings > Audio > Movement sounds adjusts footsteps, landings and water sounds from Off to 100%, and explains the mounted Counter-Strike: Source audio requirement and Effects volume scaling. Keep the opt-in default and existing preferences; no engine, CSQC or server changes are needed.
+
+**Verified.** Released 0.1.84 Linux client on a local dedicated `surf_beginner` server: the same run queued no steps at `0`; at `1` it resolved the wood floor and queued a wood step. The built menu kept the fresh and saved levels, handled +/- and slider drags to both endpoints, archived the chosen level, and enabled a wood step upon joining. Linux headless with dummy audio; audible acceptance is pending.
+
 ## Patch 2185 — NaissanceE's new lighting without the frame-time cost at the shaft
 
 **Problem.** After Patch 2171 the bhop_naissancee_act1ab shaft view cost about 1.3 ms more than 0.1.84 (alternating runs 15.0 -> 16.2 ms): props' GPU time 8.1 -> 10.2 ms, opaque draw CPU +0.8 ms, light-pass CPU +0.5 ms. A CPU profile (perf, inside the rig's namespace) put 14% of the frame in GLBE_EntityList, the per-prop lamp and fill list cache, and 13% in sorting draw batches (R_BatchSortCompare chasing ten pointers per comparison).
