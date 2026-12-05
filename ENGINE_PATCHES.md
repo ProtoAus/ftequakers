@@ -1,5 +1,52 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2177 — Checking gaps rank, marked; admin can Rank a community run
+
+**Problem.** Lex, 6 Dec 2026, on run 89783 (Markbeaton54, surf_subway, "community clean (input mode)"): the player did not cheat, the run disappears at random, "can we accept the runs and just mark them on the back end instead?" and "remove the community board". surfd's `certifiable()` sent every certification hole to the community tier, which no board has listed since Patch 355 (the game's Community chip is gone too). So those runs were on no board a player sees, on no profile, and not counted as completions. Approving one in admin only adds the VERIFIED badge; nothing moved a run between tiers.
+
+**Change.** Lex's ruling: a hole in the checking ranks with its reason shown; banned input does not. Three review rounds narrowed what ranks without a person to the holes a player cannot open.
+- `certifiable()` ranks TF_NORULESET (the server's; no player path on a lobby) and TF_NOMAP (the client's own map checksum, so an out-of-date or a modified file; the lobby owns collision and the zones, so it buys a desynchronised prediction, not faster physics), each marked.
+- Off the ranked board, stored in the community tier with their reasons: TF_NOCLOCK (sampled wall clock, which a lag switch at the start shortens; the replay check refuses it; a lobby should never make one), TF_NOJOURNAL (`rec_hid 0` is one console line that drops the aim evidence; Lex's 20 Nov tournament note "not on the board") and every TF_NOPROFILE reason. Rounds 1-2 showed each input reason that could rank is also a way to inject input the engine's counters cannot tell from an honest alt-tab: `changed`'s guard lapses (injected key releases, UIAccess presses, piped commands), its raw-mouse edge (Build 77's grant bypass) and its key-guard edge (`in_keyguard 0`), `silent` (`cl_nocsqc 1`), `keyguard` (8 injected keys suspend it). `platform`, `scriptguard` and `padcount` fire only where the lobby's own sv_rank_* says not to rank. Also off: TAS and inherited cheats (their own boards), TF_NOCOUNTS, TF_SLOWCLOCK, players with no linked account.
+- runs/replays `marks` (TEXT, '' default; `runs_marks`): every hole as words (`nomap`, `in:changed`, `lapse:s,g,c,m`, ...), filed on every write (`_set_marks` after `_UPSERT_RUN`, whose column list tasindex pins) and from the recording's `inprof`/`prof` verdicts when a post names none; none on TAS rows. `/api/board` rows and the maps list's WR carry them without the lapse counts (`public_marks`); the site and the game board show "unchecked" with the reasons; admin shows everything in words.
+- Admin's **Rank** (`rank_run`, review action `rank`): a person moves one community run (an account's, not rejected, not TAS, slow motion or cursor input, with a PASS from the replay check or the admin's Approve) to ranked through `restand`/`_stage_move`, which keep the faster time. Its stage rows move only when their own holes and input reasons are the run's (a stage row with no recorded reason moves only on the admin's second confirm; parked `community@<runid>` and set-aside `community^<runid>` rows keep their slot kind); each row keeps its marks plus `admin:ranked`; the log names every row moved, kept or dropped behind a faster ranked time, and the admin's note. The run page shows a pre-marks run's reasons from its file before the click (first failure only), and the confirm names them and the replay check. Community rows publish no input reasons; the admin words give both readings of each lapse kind. This replaced a bulk back-fill: old recordings carry only first-match verdict words and no lapse kinds.
+
+**Verified.**
+- test_board: other map and no ruleset rank marked; old clock, no journal, `changed` (guard lapses, key edge, script press, accel edge, no lapse kinds), `platform`, `silent`, `keyguard`, `m_accel`, `prefix`, an unknown word, no word and slow clock stay off, each stored with its marks; the board drops the lapse counts. The older demotion tests now use bits that still demote.
+- test_rank_run: Rank moves a run and its parked and set-aside stage rows, keeps stage rows with a hole or reason of their own (marks kept), keeps one with no recorded reason unless the admin's second confirm says to move it (then `in:? admin:ranked`), reports one dropped behind a faster ranked time, leaves the player's next community run standing, keeps a faster ranked time; refuses ranked, rejected, TAS, slow-motion, unchecked, REFUSE, unapproved-HOLD and non-account runs (a SteamID with no account too), ignores a stale HOLD and refuses on a stale PASS or Approve; the admin route answers ok, then 400 on a repeat.
+- test_ranked, test_tasindex, test_admin and 17 more suites pass. test_plat and test_replays fail identically on unmodified main; test_ranked's one remaining failure is main's.
+- Independent review, three lenses (predicate and control flow, recorded evidence, what a cheater gains): round 1 found banned input ranking through `changed`/`silent`/`keyguard` and an unsafe bulk back-fill; round 2 the remaining injection routes behind `changed` and opener-only reason bits; round 3 no blockers (should-fix items applied); round 4 confirmed the fixes (its nits applied).
+- Not live until the backend generation after gen2170 (a hand ALTER step for the column).
+
+## Patch 2176 — The save/load verifier compares jump_held only where the mover reads it
+
+**Problem.** Since Patch 1827 the sweep held about two in three segmented runs with "snapshot session N: saved native state differs from the retained endpoint": 155 HOLDs, 106 of them Lex's own, and 154 of the 157 runs in admin's review queue.
+
+**Cause.** Every held file differed only in `jump_held`: replay 0, saved 1. The Source mover never reads it. `PMSrc_CheckJumpButton` only latches it true and nothing clears it, so on a lobby it means "this connection has jumped at some point". The recording does not carry the value it had before the run began (the replay seeds it from `oldbuttons`). A surf player who had jumped earlier on the connection, but not between the run's start and the save, was held. Bhop players jump inside the run, so both sides read 1 and passed.
+
+**Change.**
+- `SV_PMSnapshotJumpIsState`: `jump_held` is mover state for the AG mover only, which rewrites it from the held button every tick and reads it.
+- `SV_RecSim_CheckSaveJoin` compares it for AG snapshots only. Every other field and check is unchanged, and the moves after the join are still compared packet by packet. No recorder or QC change.
+
+**Verified.**
+- Local Linux dedicated server, the sweep's exact command line, the Pi's 0.1.84 qwprogs (e232fe85), zone files and maps byte-identical to the Pi's. The unmodified build agrees with the Pi on all 229 files.
+- Fixed build: the 155 held segmented runs PASS; 67 passing segmented runs and 7 ordinary runs still PASS; every PASS replays to the run's own finish tick.
+- Tampered copies of a held run (boardcount in the snapshot, in snapshot and seed, velocity, landticks, rampoff) are still held; only a copy that changes nothing but `jump_held` passes.
+- `pm_snapshot_test`: 216 checks, 0 failures (one new). The verifier refuses AG recordings outright, so the AG branch is covered by the self-test only.
+
+## Patch 2175 — Record why an input-mode run reads `changed`; post its reasons
+
+**Problem.** `changed` (PW_CHANGED) says only that CSQC's `bad` counter moved during the run. It steps on a setting or guard edge, an `in_guard_lapses` rise or an `in_script_lapses` rise, and nothing recorded which, so a demoted player could not be told why and an admin could not tell an honest player from a script user. surfd could not tell `changed` from a banned setting either: both arrive as TF_NOPROFILE.
+
+**Change.**
+- CSQC (`Rec_ProfileReport`) counts `bad`'s steps by kind and sends them as `inlapse` before `inprof`, with the bits of every test failing while the profile is bad (FS_ProfileBits/FS_GuardBits; cleared once sent). The key guard pausing itself after a held key's release while `in_keyguard` reads 1 reports as its own bit, `keytaint` (PW_KEYTAINT 15), apart from `keys`.
+- The server latches the counts beside `bad` (start, resume, load; an arm samples nothing) and ORs the edge bits from that latch, so a reason repeated mid-run is not lost. It keeps every PW_* its latches saw (`run_t_pwmask`); `SV_ProfileMaskNow` tests the reported settings, the guard, the move size and the counter on their own, since SV_ProfileWhy's first match can hide them behind a gap word.
+- Run and stage posts with TF_NOPROFILE carry `inwhy=<words>` (latched and live reasons) and `inlapse=setting,guard,script,edgebits`. A load or resume that brings TF_NOPROFILE from a file posts `prefix` (its reasons are not kept).
+- Flags and the `.rec` are unchanged: reccheck faults a non-ok verdict without the bit, and an unknown body record stops its clock rebuild. `cmd timer` prints `inlapse:` and `inpost:` lines.
+
+**Verified.**
+- fteqcc 0 warnings; qcframes clean.
+- Headless local-game rig (worktree root p2175/rig.py, labwc headless in a private network namespace; server and client VMs built with the rig's missing raw mouse ignored): an `m_filter` toggle before the run, then the start latch (run bits 0), then mid-run `m_filter 1`, `m_accel 1` while still bad, both reverted, and a typed `+jump` -> `inpost "&inwhy=changed&inlapse=1,0,1,12"` (one setting stretch, one script press, filter|accel), the run still recording.
+
 ## Patch 2181 — Vulkan blends Source fog as OpenGL now does (Patch 2173)
 
 **Problem.** Patch 2173 made OpenGL blend linear fog on Source maps as Source does: by the fog factor squared, in linear light. Vulkan still used the old blend. On surf_tensor2, looking across the map, the frames differed by 3.17 where they had matched (2.11 with both renderers on the old blend).
