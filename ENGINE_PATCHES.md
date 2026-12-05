@@ -28,7 +28,7 @@
 - Without the basis default (`vk_source_rt_basis 0`) the same build reads 22.20: the lights drew without the term and spots looked like a bright blob.
 - Both renderers' consoles show "187 Strata specular-only lights left to the renderer".
 - Regression list (11 spawn views, OpenGL against Vulkan): bhop_naissancee_act1ab 0.43; surf_beginner 0.39; bhop_canals 0.84; ahop_coast 0.88; surf_kitsune 0.92; surf_dragonfall 1.2; surf_boreas 1.2; surf_tensor2 4.22; bhop_ancientcanals 27.5 (OpenGL's own red sky panels).
-  - bhop_eazy reads 25.4. Its Vulkan frame is pixel-identical to the previous build; OpenGL's exposure on that map dropped about 15% with the GL changes merged in between (reported to the session that owns them).
+  - bhop_eazy read 25.4 in this sweep: OpenGL's auto-exposure was caught mid-ease (r_autoexposure_rate 1). With `r_autoexposure_rate 100` both builds' OpenGL frames are identical (0.14) and OpenGL against Vulkan reads 10.06, as before.
 - After rebasing onto Patch 2185/2186: NaissanceE 0.40, surf_kitsune 0.61, bhop_canals 0.83.
 
 ## Patch 2187 — Movement sounds on by default
