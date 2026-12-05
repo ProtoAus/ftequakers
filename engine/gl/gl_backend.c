@@ -12073,7 +12073,15 @@ static size_t gl_lamp_cachesize;	//a power of two
 static unsigned int gl_lamp_view;
 static unsigned int gl_lamp_st[7];	//r_gl_rt_lamps 2: binds, receiver draws, summing, overflowing, skipped pairs, instanced members, cache rebuilds
 #define GL_LAMP_MARKS	4	//materials of one prop whose lamps its base passes may sum; the rest keep their light passes
-static struct gl_lampmark_s { unsigned int view; const shader_t *shader[GL_LAMP_MARKS]; unsigned char fill; } *gl_lamp_marks;	//fill: the slots that also summed Patch 2171's lights
+static struct gl_lampmark_s
+{
+	unsigned int view;
+	const shader_t *shader[GL_LAMP_MARKS];
+	unsigned char fill;	//the slots that also summed Patch 2171's lights
+	const struct gl_lamplist_s *list;	//FTESurf Patch 2180: GLBE_EntityList's answer this view (listgen: its gl_lamp_gen)
+	unsigned int listgen;
+} *gl_lamp_marks;
+static struct gl_lampmark_s *GLBE_LampMarks(const entity_t *e);
 static size_t gl_lamp_nmarks;
 
 /*FTESurf Patch 2171: Strata's specular-only lights (light_rt with direct mode none: NaissanceE's 187, a shell of huge lights
@@ -12212,12 +12220,14 @@ static float GLBE_BoxDist2(const float *b, const vec3_t p)
 }
 
 static int gl_fill_world;	//the table's first lights, the ones that reach the world's lit surfaces (its order: GLBE_PrepareLamps)
+static float gl_fill_outerbox[8];	//FTESurf Patch 2180: the box the rest can reach (min, max; vec4s for e_lampfillbox)
 static int GLBE_FillCountFor(const entity_t *e);
 
 static qboolean GLBE_FillEligible(const dlight_t *dl, unsigned int ignoreflags)
 {
 	return r_gl_rt_fill.ival && dl->radius > 0 && (dl->flags & ignoreflags) && (dl->flags & LFLAG_SOURCE_RT) &&
-		(dl->flags & LFLAG_NOSHADOWS) && !dl->lightcolourscales[0] && !dl->lightcolourscales[1] && dl->lightcolourscales[2] &&
+		(dl->flags & LFLAG_NOSHADOWS) && !(dl->flags & (LFLAG_ORTHO | LFLAG_CREPUSCULAR)) &&	//(an upgraded .rtlights light's own kind)
+		!dl->lightcolourscales[0] && !dl->lightcolourscales[1] && dl->lightcolourscales[2] &&
 		!dl->rotation[0] && !dl->rotation[1] && !dl->rotation[2];
 }
 
@@ -12265,6 +12275,7 @@ static void GLBE_FillInpass(int on)
 static qboolean GLBE_LampEligible(const dlight_t *dl, unsigned int ignoreflags)
 {	//GLBE_QueueSourceLight's light test, without the per-view state
 	return dl->radius > 0 && (dl->flags & ignoreflags) && (dl->flags & LFLAG_SOURCE_RT) && (dl->flags & LFLAG_NOSHADOWS) &&
+		!(dl->flags & (LFLAG_ORTHO | LFLAG_CREPUSCULAR)) &&	//FTESurf Patch 2185: those keep their own passes
 		!dl->fov && !dl->lightcolourscales[0] && (dl->lightcolourscales[1] || dl->lightcolourscales[2]) &&
 		!dl->rotation[0] && !dl->rotation[1] && !dl->rotation[2];
 }
@@ -12364,6 +12375,21 @@ static void GLBE_PrepareLamps(void)
 			gl_fill_world = i + 1;
 		sig = (sig ^ (unsigned int)(gl_fill_stage[i].d[0]*7 + gl_fill_stage[i].d[1]*13 + gl_fill_stage[i].d[2]*29 + gl_fill_stage[i].d[3])) * 16777619u;
 	}
+	{	//FTESurf Patch 2180: where the lights past the world's can reach (empty when there are none)
+		int k;
+		for (k = 0; k < 3; k++)
+			gl_fill_outerbox[k] = 1e30f, gl_fill_outerbox[4+k] = -1e30f;
+		gl_fill_outerbox[3] = gl_fill_outerbox[7] = 0;
+		for (i = gl_fill_world; i < m; i++)
+		{
+			float r = sqrt(gl_fill_data[i*12+3]);
+			for (k = 0; k < 3; k++)
+			{
+				gl_fill_outerbox[k] = min(gl_fill_outerbox[k], gl_fill_data[i*12+k] - r);
+				gl_fill_outerbox[4+k] = max(gl_fill_outerbox[4+k], gl_fill_data[i*12+k] + r);
+			}
+		}
+	}
 	if (!n && !m)
 	{
 		gl_lamp_allcovered = false;
@@ -12395,14 +12421,29 @@ static void GLBE_PrepareLamps(void)
 }
 
 //the prop's lamps (rows of gl_lamp_dl), as GLBE_FlushSourceLights' receiver test picks them, and its fill count
+static const struct gl_lamplist_s *GLBE_EntityListLookup(const entity_t *e);
 static const struct gl_lamplist_s *GLBE_EntityList(const entity_t *e)
+{	//FTESurf Patch 2180: a prop is asked for several times a frame (its base pass, instancing, the receiver skip, each light's
+	//pass): hashed once a view (14% of the shaft's CPU before)
+	struct gl_lampmark_s *m;
+	const struct gl_lamplist_s *l;
+	if (!gl_lamp_active || !e || !e->model)
+		return NULL;
+	if (r_refdef.recurse || r_secondaryview || !(m = GLBE_LampMarks(e)))
+		return GLBE_EntityListLookup(e);
+	if (m->list && m->listgen == gl_lamp_gen && m->list->gen == gl_lamp_gen)
+		return m->list;
+	l = GLBE_EntityListLookup(e);
+	m->list = l;
+	m->listgen = gl_lamp_gen;
+	return l;
+}
+static const struct gl_lamplist_s *GLBE_EntityListLookup(const entity_t *e)
 {
 	struct gl_lamplist_s *l;
 	size_t h, k;
 	float r2;
 	int i;
-	if (!gl_lamp_active || !e || !e->model)
-		return NULL;
 	if (!gl_lamp_cache)
 	{
 		gl_lamp_cachesize = 32768;
@@ -12595,14 +12636,22 @@ static void GLBE_LampPackRun(float *dst, batch_t *first, int count)
 	}
 }
 
-//FTESurf Patch 2171: the material slot also summed the fill lights
-static void GLBE_LampMarkFill(const entity_t *e, const shader_t *shader)
+//record that this material's base pass summed its lamps, and (Patch 2171) the fill lights; false: no room, so it must not
+static qboolean GLBE_LampMarkSum(const entity_t *e, const shader_t *shader, qboolean fill)
 {
 	struct gl_lampmark_s *m = GLBE_LampMarks(e);
 	int i;
-	for (i = 0; m && i < GL_LAMP_MARKS; i++)
-		if (m->shader[i] == shader)
-			m->fill |= 1u << i;
+	if (!m)
+		return false;
+	for (i = 0; i < GL_LAMP_MARKS; i++)
+		if (m->shader[i] == shader || !m->shader[i])
+		{
+			m->shader[i] = shader;
+			if (fill)
+				m->fill |= 1u << i;
+			return true;
+		}
+	return false;
 }
 
 //FTESurf Patch 2171: one draw for vmt/lightmapped, whose program is the material's own
@@ -12627,13 +12676,25 @@ static void GLBE_FillWorldMark(const batch_t *b, qboolean summed)
 	gl_fill_st[summed ? 0 : 1]++;
 }
 
+//FTESurf Patch 2180: e_lampfill (first texel, the draw's count, how many of those reach the world) and, when the draw's
+//count goes past the world's, e_lampfillbox: the box the rest can reach (a pixel outside it sums only the world's)
+static void GLBE_FillUniforms(const struct programpermu_s *permu, int count)
+{
+	float f[4] = {gl_fill_first, count, min(count, gl_fill_world), 0};
+	if (permu->lampuniform[4] == -1)
+		return;
+	qglUniform4fvARB(permu->lampuniform[4], 1, f);
+	if (count > gl_fill_world && permu->lampuniform[5] != -1)
+		qglUniform4fvARB(permu->lampuniform[5], 2, gl_fill_outerbox);
+}
+
 static qboolean GLBE_BindLamps(const struct programpermu_s *permu)
 {
-	const struct gl_lamplist_s *l = NULL;
+	const struct gl_lamplist_s *l = NULL, *el;
 	const batch_t *cb = shaderstate.curbatch;
 	float idx[GL_LAMP_PERENT];
 	qboolean fill = false;
-	int i;
+	int i, fillcount = 0;
 	gl_lamp_st[0]++;
 	if (gl_lamp_tex)
 	{
@@ -12644,53 +12705,44 @@ static qboolean GLBE_BindLamps(const struct programpermu_s *permu)
 	if (be_instdraw)
 	{	//the counts and indices are in the run's texels (GLBE_LampPackRun); record what each member's pass sums
 		const batch_t *b;
-		qboolean fill = false;
-		int fillcount = 0;
 		if (shaderstate.mode == BEM_STANDARD && gl_lamp_active && be_instfirst && GLBE_LampOneDraw(be_instfirst->shader))
 		{
 			fill = gl_fill_count && permu->lampuniform[4] != -1;
 			for (i = 0, b = be_instfirst; i < be_instcount && b; i++, b = b->next)
-				if (GLBE_LampReceiver(b) && (fill || GLBE_EntityLamps(b->ent)))
+				if (GLBE_LampReceiver(b))
 				{
-					GLBE_LampMark(b->ent, b->shader, true);	//there is room: GLBE_LampInstanceOK
+					el = GLBE_EntityList(b->ent);
+					if (!fill && !(el && el->count))
+						continue;
+					GLBE_LampMarkSum(b->ent, b->shader, fill);	//there is room: GLBE_LampInstanceOK
 					if (fill)
-					{
-						GLBE_LampMarkFill(b->ent, b->shader);
-						fillcount = max(fillcount, GLBE_FillCountFor(b->ent));
-					}
+						fillcount = max(fillcount, el ? el->fillcount : gl_fill_count);
 					gl_lamp_st[5]++;
 				}
 		}
-		if (permu->lampuniform[4] != -1)
-		{
-			float f[2] = {gl_fill_first, fill ? fillcount : 0};
-			qglUniform2fvARB(permu->lampuniform[4], 1, f);
-		}
+		GLBE_FillUniforms(permu, fill ? fillcount : 0);
 		return fill;
 	}
 	if (shaderstate.mode == BEM_STANDARD && permu->lampuniform[1] != -1 && permu->lampuniform[2] != -1 &&
 		GLBE_LampReceiver(cb) && GLBE_LampOneDraw(cb->shader))
 	{
 		gl_lamp_st[1]++;
-		l = GLBE_EntityLamps(cb->ent);
+		el = GLBE_EntityList(cb->ent);
+		l = (el && el->count) ? el : NULL;
 		fill = gl_fill_count && permu->lampuniform[4] != -1;
+		fillcount = el ? el->fillcount : gl_fill_count;
 		if (l && l->total > l->count)
 			gl_lamp_st[3]++;
-		if ((l || fill) && !GLBE_LampMark(cb->ent, cb->shader, true))
+		if ((l || fill) && !GLBE_LampMarkSum(cb->ent, cb->shader, fill))
 			l = NULL, fill = false;	//the prop's material record is full: this material's light passes draw them
-		if (fill)
-			GLBE_LampMarkFill(cb->ent, cb->shader);
 	}
 	else if (GLBE_FillWorldView(cb))
 	{	//FTESurf Patch 2171: the world (vmt/lightmapped) sums the fill lights
 		fill = permu->lampuniform[4] != -1 && GLBE_FillOneDraw(cb->shader);
+		fillcount = gl_fill_world;
 		GLBE_FillWorldMark(cb, fill);
 	}
-	if (permu->lampuniform[4] != -1)
-	{
-		float f[2] = {gl_fill_first, fill ? GLBE_FillCountFor(cb ? cb->ent : NULL) : 0};
-		qglUniform2fvARB(permu->lampuniform[4], 1, f);
-	}
+	GLBE_FillUniforms(permu, fill ? fillcount : 0);
 	if (permu->lampuniform[1] != -1)
 		qglUniform1fARB(permu->lampuniform[1], l ? l->count : 0);
 	if (l)

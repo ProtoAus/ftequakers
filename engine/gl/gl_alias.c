@@ -3973,34 +3973,39 @@ meets other entities.
 */
 typedef struct
 {
+	unsigned long long key;	//FTESurf Patch 2185: the comparison below, precomputed: the batches are not touched while sorting
 	batch_t *b;
 	unsigned int seq;
-	unsigned int late;
 } batchsort_t;
+//Patch 831's order: blended (late) last as they came; then non-alias as they came; then alias batches by shader, model,
+//surface and the rest.  A pointer's 64 bits hashed to a field: the fields only have to group equal values (a collision
+//merely splits a group), and comparing the key alone kept the qsort off the batches (13% of NaissanceE's shaft CPU before)
+static unsigned long long R_BatchSortHash(unsigned long long x, int bits)
+{
+	x *= 0x9e3779b97f4a7c15ull;
+	return (x ^ (x >> 29)) >> (64 - bits);
+}
+static unsigned long long R_BatchSortKey(const batch_t *b, qboolean late)
+{
+	unsigned long long rest;
+	if (late)
+		return 1ull << 63;
+	if (b->buildmeshes != R_GAlias_DrawBatch)
+		return 0;
+	rest = (unsigned long long)b->user.alias.surfrefs[0];
+	rest = rest * 0x100000001b3ull ^ (uintptr_t)b->skin;
+	rest = rest * 0x100000001b3ull ^ (uintptr_t)b->envmap;
+	rest = rest * 0x100000001b3ull ^ (uintptr_t)b->fog;
+	rest = rest * 0x100000001b3ull ^ b->flags;
+	return (1ull << 62) | (R_BatchSortHash((uintptr_t)b->shader, 24) << 38) | (R_BatchSortHash((uintptr_t)b->ent->model, 20) << 18) |
+		R_BatchSortHash(rest, 18);
+}
 static int QDECL R_BatchSortCompare(const void *va, const void *vb)
 {
 	const batchsort_t *sa = va, *sb = vb;
-	const batch_t *a = sa->b, *b = sb->b;
-	int ma = a->buildmeshes == R_GAlias_DrawBatch, mb = b->buildmeshes == R_GAlias_DrawBatch;
-#define BSCMP(x,y) if ((x) != (y)) return ((x) < (y))?-1:1
-	BSCMP(sa->late, sb->late);
-	if (!sa->late)
-	{
-		BSCMP(ma, mb);
-		if (ma)
-		{
-			BSCMP((uintptr_t)a->shader, (uintptr_t)b->shader);
-			BSCMP((uintptr_t)a->ent->model, (uintptr_t)b->ent->model);
-			BSCMP(a->user.alias.surfrefs[0], b->user.alias.surfrefs[0]);
-			BSCMP((uintptr_t)a->skin, (uintptr_t)b->skin);
-			BSCMP((uintptr_t)a->envmap, (uintptr_t)b->envmap);
-			BSCMP((uintptr_t)a->fog, (uintptr_t)b->fog);
-			BSCMP(a->flags, b->flags);
-		}
-	}
-	BSCMP(sa->seq, sb->seq);
-#undef BSCMP
-	return 0;
+	if (sa->key != sb->key)
+		return (sa->key < sb->key) ? -1 : 1;
+	return (sa->seq < sb->seq) ? -1 : (sa->seq > sb->seq);
 }
 static int r_batchsort_report = -1;	//host_framecount whose sorts print (r_batchsort 2)
 static void R_SortModelBatches(batch_t **list, const char *what)
@@ -4022,14 +4027,16 @@ static void R_SortModelBatches(batch_t **list, const char *what)
 	}
 	for (i = 0, b = *list; b; b = b->next, i++)
 	{
+		qboolean islate;
 		buf[i].b = b;
 		buf[i].seq = i;
 		sh = b->shader->remapto ? b->shader->remapto : b->shader;
 		bits = sh->numpasses ? sh->passes[0].shaderbits : 0;
-		buf[i].late = (b->flags & (BEF_FORCETRANSPARENT|BEF_FORCEADDITIVE|BEF_FORCENODEPTH)) ||
+		islate = (b->flags & (BEF_FORCETRANSPARENT|BEF_FORCEADDITIVE|BEF_FORCENODEPTH)) ||
 			(bits & (SBITS_BLEND_BITS|SBITS_MISC_NODEPTHTEST)) || !(bits & SBITS_MISC_DEPTHWRITE) ||
 			(bits & SBITS_DEPTHFUNC_BITS) == SBITS_DEPTHFUNC_EQUAL;
-		late += buf[i].late;
+		buf[i].key = R_BatchSortKey(b, islate);
+		late += islate;
 	}
 	if (r_batchsort_report == host_framecount)
 	{

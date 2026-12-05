@@ -1,5 +1,22 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2185 — NaissanceE's new lighting without the frame-time cost at the shaft
+
+**Problem.** After Patch 2171 the bhop_naissancee_act1ab shaft view cost about 1.3 ms more than 0.1.84 (alternating runs 15.0 -> 16.2 ms): props' GPU time 8.1 -> 10.2 ms, opaque draw CPU +0.8 ms, light-pass CPU +0.5 ms. A CPU profile (perf, inside the rig's namespace) put 14% of the frame in GLBE_EntityList, the per-prop lamp and fill list cache, and 13% in sorting draw batches (R_BatchSortCompare chasing ten pointers per comparison).
+
+**Change.**
+- **Per-prop lists.** GLBE_EntityList is hashed once a main view per prop: its answer is kept beside the prop's lamp marks, with its gl_lamp_gen. GLBE_BindLamps takes the list once for lamps and the fill count, and records both in one mark (GLBE_LampMarkSum).
+- **Per-pixel reach.** `e_lampfill` is now a vec4 (first texel, count, how many of those reach the world). A prop whose count goes past the world's also gets `e_lampfillbox`, the box the rest can reach, and vmt/vertexlit sums only the world's lights at a pixel outside it. NaissanceE's facade pixels above the abyss loop 4 lights, not 187. This is exact: the rest's spheres cannot reach those pixels.
+- **Whole-light skip.** The fill light skip now runs at the top of Sh_DrawLights' loop, before any per-light work.
+- **Batch sort.** R_SortModelBatches sorts {64-bit key, batch, sequence}. The key is: blended last in arrival order, then non-alias batches in arrival order, then alias batches grouped by hashed shader, model and the rest. A hash collision can only split a group.
+- **Light kinds.** Lamps and fill lights exclude ortho and crepuscular lights, which keep their own passes.
+
+**Verified.** Linux GL, RTX 2080 SUPER, 1920x1080, Lex's NaissanceE views, alternating runs (0.1.84 / P2173 / this):
+- shaft 15.0 / 16.2 / 14.7 ms, props' GPU 8.1 / 10.2 / 7.8 ms, light-pass CPU 4.1 / 4.6 / 3.6 ms;
+- spawn 3.4 / 3.8 / 3.9 ms, slot 2 2.2 / 2.7 / 2.6 ms, slot 3 1.3 / 1.5 / 1.4 ms (GPU-bound views, where the 4 lights' per-pixel cost stays).
+
+Screenshots are identical to Patch 2173's at all four views, apart from save loads landing at another eye height. Independent review: two lenses, then the ortho/crepuscular follow-up, clean.
+
 ## Patch 2177 — Checking gaps rank, marked; admin can Rank a community run
 
 **Problem.** Lex, 6 Dec 2026, on run 89783 (Markbeaton54, surf_subway, "community clean (input mode)"): the player did not cheat, the run disappears at random, "can we accept the runs and just mark them on the back end instead?" and "remove the community board". surfd's `certifiable()` sent every certification hole to the community tier, which no board has listed since Patch 355 (the game's Community chip is gone too). So those runs were on no board a player sees, on no profile, and not counted as completions. Approving one in admin only adds the VERIFIED badge; nothing moved a run between tiers.

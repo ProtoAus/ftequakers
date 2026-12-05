@@ -137,7 +137,7 @@ varying vec2 lm0;
 	varying vec3 fillw_w, fillw_n;
 	#ifdef FRAGMENT_SHADER
 		uniform samplerBuffer s_lamptable;	//three texels a light from e_lampfill.x (GLBE_PrepareLamps)
-		uniform vec2 e_lampfill;
+		uniform vec4 e_lampfill;	//first texel, count, how many of those reach the world (all, for the world)
 	#endif
 #endif
 

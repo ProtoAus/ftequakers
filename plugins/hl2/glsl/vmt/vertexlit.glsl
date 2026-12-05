@@ -213,7 +213,8 @@ uniform float cvar_r_autoexposure_sky;	//FTESurf Patch 1811: Source exposes the 
 		#define LAMP_ORIGIN (m_model[3].xyz)
 	#endif
 	varying vec3 lamp_w, lamp_n;
-	uniform vec2 e_lampfill;	//FTESurf Patch 2171: Strata's specular-only lights, from texel x, y of them (GLBE_PrepareLamps)
+	uniform vec4 e_lampfill;	//FTESurf Patch 2171: Strata's specular-only lights, from texel x, y of them; z of those reach the world
+	uniform vec4 e_lampfillbox[2];	//FTESurf Patch 2180: where the rest can reach (gl_backend.c GLBE_FillUniforms)
 #endif
 #ifdef REFLECTCUBEMASK
 	varying vec3 eyevector;
@@ -914,9 +915,12 @@ uniform float cvar_r_autoexposure_sky;	//FTESurf Patch 1811: Source exposes the 
 		//origin and r^2, colour and the spot's 1/tan^2(half cone) (0 a point light), the spot's axis.  Strata gives a material
 		//with no specular map a rough dielectric response: GGX at roughness 1 (pi*D = 1, V = 0.5/(N.L+N.V)) with F0 0.04.
 		float lnv = max(dot(ln, leye), 1e-4);
+		float fcount = e_lampfill.y;
+		if (fcount > e_lampfill.z && (any(lessThan(lamp_w, e_lampfillbox[0].xyz)) || any(greaterThan(lamp_w, e_lampfillbox[1].xyz))))
+			fcount = e_lampfill.z;	//FTESurf Patch 2180: out of reach of the lights past the world's
 		for (int i = 0; i < 256; ++i)
 		{
-			if (float(i) >= e_lampfill.y)
+			if (float(i) >= fcount)
 				break;
 			int fi = int(e_lampfill.x) + i * 3;
 			vec4 fp = texelFetch(s_lamptable, fi);

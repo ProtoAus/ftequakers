@@ -3178,6 +3178,9 @@ static void GLSlang_ProgAutoFields(program_t *prog, struct programpermu_s *pp, c
 		pp->lampuniform[2] = qglGetUniformLocationARB(pp->h.glsl.handle, "e_lampidx[0]");
 	pp->lampuniform[3] = qglGetUniformLocationARB(pp->h.glsl.handle, "e_instlampbase");
 	pp->lampuniform[4] = qglGetUniformLocationARB(pp->h.glsl.handle, "e_lampfill");	//FTESurf Patch 2171
+	pp->lampuniform[5] = qglGetUniformLocationARB(pp->h.glsl.handle, "e_lampfillbox");	//FTESurf Patch 2180
+	if (pp->lampuniform[5] == -1)
+		pp->lampuniform[5] = qglGetUniformLocationARB(pp->h.glsl.handle, "e_lampfillbox[0]");
 	//FTESurf Patch 1262: only a program whose arguments ask for the alpha test (vmt/detail always does) turns its
 	//output alpha into coverage; a driver may report an unused uniform as active
 	pp->a2cuniform = (prog && prog->name && (strstr(prog->name, "#MASKLT") || !strncmp(prog->name, "vmt/detail", 10))) ?

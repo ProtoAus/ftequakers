@@ -144,7 +144,7 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "varying vec3 fillw_w, fillw_n;\n"
 "#ifdef FRAGMENT_SHADER\n"
 "uniform samplerBuffer s_lamptable; //three texels a light from e_lampfill.x (GLBE_PrepareLamps)\n"
-"uniform vec2 e_lampfill;\n"
+"uniform vec4 e_lampfill; //first texel, count, how many of those reach the world (all, for the world)\n"
 "#endif\n"
 "#endif\n"
 
@@ -1787,7 +1787,8 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "#define LAMP_ORIGIN (m_model[3].xyz)\n"
 "#endif\n"
 "varying vec3 lamp_w, lamp_n;\n"
-"uniform vec2 e_lampfill; //FTESurf Patch 2171: Strata's specular-only lights, from texel x, y of them (GLBE_PrepareLamps)\n"
+"uniform vec4 e_lampfill; //FTESurf Patch 2171: Strata's specular-only lights, from texel x, y of them; z of those reach the world\n"
+"uniform vec4 e_lampfillbox[2]; //FTESurf Patch 2180: where the rest can reach (gl_backend.c GLBE_FillUniforms)\n"
 "#endif\n"
 "#ifdef REFLECTCUBEMASK\n"
 "varying vec3 eyevector;\n"
@@ -2488,9 +2489,12 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 //origin and r^2, colour and the spot's 1/tan^2(half cone) (0 a point light), the spot's axis.  Strata gives a material
 //with no specular map a rough dielectric response: GGX at roughness 1 (pi*D = 1, V = 0.5/(N.L+N.V)) with F0 0.04.
 "float lnv = max(dot(ln, leye), 1e-4);\n"
+"float fcount = e_lampfill.y;\n"
+"if (fcount > e_lampfill.z && (any(lessThan(lamp_w, e_lampfillbox[0].xyz)) || any(greaterThan(lamp_w, e_lampfillbox[1].xyz))))\n"
+"fcount = e_lampfill.z; //FTESurf Patch 2180: out of reach of the lights past the world's\n"
 "for (int i = 0; i < 256; ++i)\n"
 "{\n"
-"if (float(i) >= e_lampfill.y)\n"
+"if (float(i) >= fcount)\n"
 "break;\n"
 "int fi = int(e_lampfill.x) + i * 3;\n"
 "vec4 fp = texelFetch(s_lamptable, fi);\n"

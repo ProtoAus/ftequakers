@@ -6826,11 +6826,6 @@ static void Sh_DrawShadowlessLight(dlight_t *dl, vec3_t colour, vec3_t axis[3], 
 		RQuantAdd(RQUANT_RTLIGHT_CULL_FRUSTUM, 1);
 		return;	//this should be the more common case
 	}
-#ifdef GLQUAKE
-	if (qrenderer == QR_OPENGL && GLBE_FillLightSkip(dl))
-		return;	//FTESurf Patch 2171: every lit draw of this view summed it
-#endif
-
 	if (!dl->rebuildcache)
 	{
 		//fixme: check head node first?
@@ -7496,6 +7491,10 @@ void Sh_DrawLights(qbyte *vis)
 
 		if (!(dl->flags & ignoreflags))
 			continue;
+#ifdef GLQUAKE
+		if (qrenderer == QR_OPENGL && GLBE_FillLightSkip(dl))
+			continue;	//FTESurf Patch 2171: every lit draw of this view summed it (before any per-light work)
+#endif
 
 		if (!Sh_LightFrameColour(dl, i, colour))
 			continue;
