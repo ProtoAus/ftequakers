@@ -1890,6 +1890,7 @@ void Renderer_Init(void)
 
 	Cvar_Register (&r_temporalscenecache, GRAPHICALNICETIES);
 	{ extern cvar_t r_chainlist; Cvar_Register (&r_chainlist, GRAPHICALNICETIES); }	//FTESurf Patch 1911
+	{ extern void Surf_ChainRegister(void); Surf_ChainRegister(); }	//FTESurf Patch 2146
 	Cvar_Register (&r_dynamic, GRAPHICALNICETIES);
 	Cvar_Register (&r_lightmap_saturation, GRAPHICALNICETIES);
 

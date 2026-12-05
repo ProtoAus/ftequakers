@@ -2240,29 +2240,78 @@ dynamic:
   (chainnoted) and nothing overflowed; otherwise the whole walk runs, as before.  r_chainlist 0 = always the whole walk.*/
 //FTESurf Patch 1926: off by default -- 0.1.74/0.1.75 drew surf_cement's corridor half missing and surf_kitsune2's other stages
 //through walls after a map load (a batch filled outside the list kept its meshes; a full walk cleared it), and stage 1 at 50 fps.
-cvar_t r_chainlist = CVARD("r_chainlist", "0", "FTESurf Patch 1911: a view resets only the world batches it filled (listed as the hl2 plugin fills them) instead of walking every batch of the world twice. 0 = every batch, as before (default since Patch 1926: 1 left stale surfaces drawn and real ones missing after a map load).");
+//FTESurf Patch 2146: that batch was a lightmap split's child, listed under its parent's sortsequence (Surf_ChainNote); keyed
+//by ebobatch now, and on again (r_chainlist_verify found none missed on canals, fairy, cement or kitsune2).
+cvar_t r_chainlist = CVARD("r_chainlist", "1", "FTESurf Patch 1911: a view resets only the world batches it filled (listed as the hl2 plugin fills them) instead of walking every batch of the world twice. 0 = every batch, as before. (Patch 1926 turned it off: a lightmap-split batch shared its parent's key and kept stale surfaces; Patch 2146 fixed that and turned it back on.)");
+//FTESurf Patch 2146: 1 = after every top-level pop that used the list, walk every batch anyway and count (and clear) any the list
+//missed; r_chainlist_stats prints the counts. A check for this patch, not for play: it costs the walk the list saves.
+static cvar_t r_chainlist_verify = CVARD("r_chainlist_verify", "0", "FTESurf Patch 2146: 1 = after each listed reset, walk every world batch and count (then clear) any still holding meshes; r_chainlist_stats prints them. Costs what r_chainlist saves: a check, not a setting.");
+static struct { unsigned int pops, listed, missed, missedbatches, overflows, renumbers, sharedseq; } surf_chainstats;
+static void Surf_ChainStats_f(void)
+{
+	unsigned int shared = surf_chainstats.sharedseq;
+	Con_Printf("r_chainlist: %u listed pops, %u listed batches, %u missed batches in %u pops, %u overflow frames, %u renumbers; %u batches share a sortsequence (the old key)\n",
+		surf_chainstats.pops, surf_chainstats.listed, surf_chainstats.missedbatches, surf_chainstats.missed, surf_chainstats.overflows, surf_chainstats.renumbers, shared);
+	memset(&surf_chainstats, 0, sizeof(surf_chainstats));
+	surf_chainstats.sharedseq = shared;
+}
+void Surf_ChainRegister(void)
+{
+	Cvar_Register(&r_chainlist_verify, "Graphical Nicaties");	//renderer.c GRAPHICALNICETIES
+	Cmd_AddCommandD("r_chainlist_stats", Surf_ChainStats_f, "FTESurf Patch 2146: r_chainlist_verify's counts since the last call.");
+}
 static int surf_chainfull;	//this top-level view walks every batch (decided at its push, kept to its pop)
 static qboolean Surf_ChainPrepare(model_t *m)
 {	//top-level push: size the list for this world, once; false = whole walks this view
+	batch_t *b;
+	unsigned int n;
+	int i;
 	if (!r_chainlist.ival || !m || m->type != mod_brush || !m->funcs.PrepareFrame)
 		return false;
 	if (!m->chainbatches)
 	{
-		batch_t *b;
-		unsigned int n = 0;
-		int i;
+		n = 0;
 		for (i = 0; i < SHADER_SORT_COUNT; i++)
 			for (b = m->batches[i]; b; b = b->next)
 				n++;
 		if (!n || m->numsurfaces <= 0)
 			return false;
 		m->chainbatches = ZG_Malloc(&m->memgroup, sizeof(*m->chainbatches) * n);
-		m->chainmark = ZG_Malloc(&m->memgroup, sizeof(*m->chainmark) * m->numsurfaces);	//zeroed
+		m->chainmark = ZG_Malloc(&m->memgroup, sizeof(*m->chainmark) * n);	//zeroed
 		m->maxchainbatches = n;
-		m->chainmarks = m->numsurfaces;
+		m->chainmarks = 0;	//Patch 2146: the old inline's bound; 0 sends an old plugin's notes to overflow (whole walks)
 		m->numchainbatches = 0;
 		m->chaingen = 1;
 		m->chainoverflow = false;
+		m->numbatches = 0;	//number them below (Mod_ResortShaders clears it too)
+	}
+	if (!m->numbatches && !m->numchainbatches)
+	{	//Patch 2146: each world batch a unique key, in walk order -- the numbering the temporal scene cache gives
+		//(Surf_DrawWorld's webo path keeps it while numbatches is set). A split batch copied its parent's sortsequence.
+		n = 0;
+		for (i = 0; i < SHADER_SORT_COUNT; i++)
+			for (b = m->batches[i]; b; b = b->next)
+				b->user.bmodel.ebobatch = n++;
+		if (n != m->maxchainbatches)
+		{	//not the batches the arrays were sized for: whole walks, keys out of range
+			for (i = 0; i < SHADER_SORT_COUNT; i++)
+				for (b = m->batches[i]; b; b = b->next)
+					b->user.bmodel.ebobatch = ~0u;
+			return false;
+		}
+		m->numbatches = n;
+		{	//Patch 2146 (r_chainlist_stats): how many batches the old sortsequence key could not tell apart
+			unsigned char *seen = Z_Malloc(m->numsurfaces + 1);
+			surf_chainstats.sharedseq = 0;
+			for (i = 0; i < SHADER_SORT_COUNT; i++)
+				for (b = m->batches[i]; b; b = b->next)
+					if (b->user.bmodel.sortsequence <= (unsigned int)m->numsurfaces && seen[b->user.bmodel.sortsequence]++)
+						surf_chainstats.sharedseq++;
+			Z_Free(seen);
+		}
+		memset(m->chainmark, 0, sizeof(*m->chainmark) * m->maxchainbatches);
+		m->chaingen = 1;
+		surf_chainstats.renumbers++;
 	}
 	return m->chainnoted && !m->chainoverflow && !m->numchainbatches;
 }
@@ -2272,7 +2321,7 @@ static void Surf_ChainReset(model_t *m)
 	m->chainoverflow = false;
 	if (!++m->chaingen)
 	{
-		memset(m->chainmark, 0, sizeof(*m->chainmark) * m->chainmarks);
+		memset(m->chainmark, 0, sizeof(*m->chainmark) * m->maxchainbatches);
 		m->chaingen = 1;
 	}
 }
@@ -2361,7 +2410,10 @@ static void Surf_PopChains(batch_t **batches)
 	model_t *m = cl.worldmodel;	//FTESurf Patch 1911
 
 	if (!surf_chainfull && m->chainoverflow)
+	{
 		surf_chainfull = true;	//a batch this frame filled is not listed: every batch from here to the top-level pop
+		surf_chainstats.overflows++;
+	}
 	if (!surf_chainfull)
 	{
 		unsigned int j;
@@ -2369,6 +2421,24 @@ static void Surf_PopChains(batch_t **batches)
 		{
 			for (j = 0; j < m->numchainbatches; j++)
 				m->chainbatches[j]->meshes = 0;
+			surf_chainstats.pops++;
+			surf_chainstats.listed += m->numchainbatches;
+			if (r_chainlist_verify.ival)
+			{	//Patch 2146: anything the list missed still holds meshes here
+				unsigned int missed = 0;
+				for (i = 0; i < SHADER_SORT_COUNT; i++)
+					for (batch = batches[i]; batch; batch = batch->next)
+						if (batch->meshes || batch->firstmesh)
+						{
+							missed++;
+							batch->meshes = batch->firstmesh = 0;
+						}
+				if (missed)
+				{
+					surf_chainstats.missed++;
+					surf_chainstats.missedbatches += missed;
+				}
+			}
 			Surf_ChainReset(m);
 		}
 #if R_MAX_RECURSE > 2

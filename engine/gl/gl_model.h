@@ -1217,8 +1217,9 @@ typedef struct model_s
 	//FTESurf Patch 1911: the world batches given a mesh since the last top-level Surf_PopChains.  A loader that notes them
 	//(the hl2 plugin's VBSP_EMIT_SURF, through Surf_ChainNote) sets chainnoted, and a view's push/pop then resets those
 	//batches alone instead of walking every batch of the world (bhop_canals: 4-5% of the main thread, all cache misses).
-	//The engine sizes the arrays in memgroup (Surf_PushChains); chainmark is indexed by a batch's sortsequence-1 and holds
-	//chaingen while it is listed; chainoverflow sends the frame back to whole walks.  APPEND-ONLY like the fields above.
+	//The engine sizes the arrays in memgroup (Surf_PushChains); chainmark is indexed by a batch's ebobatch (Patch 2146, was
+	//sortsequence-1; chainmarks, the old bound, is kept 0) and holds chaingen while it is listed; chainoverflow sends the
+	//frame back to whole walks.  APPEND-ONLY like the fields above.
 	struct batch_s	**chainbatches;
 	unsigned int	*chainmark;
 	unsigned int	numchainbatches, maxchainbatches, chainmarks, chaingen;
@@ -1234,11 +1235,16 @@ typedef struct model_s
 	qboolean		(*LightPointSource)(struct model_s *model, const vec3_t point, qboolean nosun, float *out);
 } model_t;
 
-//FTESurf Patch 1911: a world batch about to take its first mesh of this view; lists it once per top-level view
+//FTESurf Patch 1911: a world batch about to take its first mesh of this view; lists it once per top-level view.
+//FTESurf Patch 2146: keyed by ebobatch, which the engine numbers 0..maxchainbatches-1 (Surf_ChainPrepare). It was keyed by
+//sortsequence, which a lightmap split copies into the new batch (Mod_Batches_SplitLightmaps' `*nb = *batch`), so of a parent
+//and child filled in one view only the first was listed: the other kept its meshes past the pop and grew every frame up to
+//its guard (stale surfaces through walls, real ones dropped: Patch 1926).  chainmarks stays 0 for a plugin with the old
+//inline, whose notes then overflow (whole walks); a new plugin on an older engine sees ebobatch -1 and overflows too.
 static inline void Surf_ChainNote(model_t *m, struct batch_s *b)
 {
-	unsigned int k = b->user.bmodel.sortsequence - 1;
-	if (k >= m->chainmarks)
+	unsigned int k = b->user.bmodel.ebobatch;
+	if (k >= m->maxchainbatches)
 		m->chainoverflow = qtrue;	//not a world batch Mod_Batches made: whole walks this frame (qtrue: C++ plugins include this)
 	else if (m->chainmark[k] != m->chaingen)
 	{
