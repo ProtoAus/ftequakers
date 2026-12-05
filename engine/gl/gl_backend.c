@@ -97,6 +97,7 @@ static void GLBE_LampView(qboolean world);
 static void GLBE_LampReset(void);
 static qboolean GLBE_LampInstanceOK(const batch_t *b);
 static qboolean GLBE_LampMark(const entity_t *e, const shader_t *shader, qboolean add);
+static qboolean GLBE_LampAllDrawn(const batch_t *b);	//FTESurf Patch 2167
 static void GLBE_LampPackRun(float *dst, batch_t *first, int count);
 static qboolean gl_lamp_allcovered;	//every light drawn this frame is a lamp (GLBE_PrepareLamps)
 static qboolean gl_lamp_active;		//the lamp table is filled this frame
@@ -12360,6 +12361,31 @@ static qboolean GLBE_LampDrawn(const batch_t *b, const dlight_t *dl)
 	return false;
 }
 
+/*FTESurf Patch 2167: the grouped pass tested every receiver against every queued light and then dropped the pairs its
+  own pass had summed (P2166), ~9,000 props by hundreds of lamps a frame on NaissanceE's shaft.  A receiver whose base pass
+  summed its whole lamp list, in a frame whose lights are all lamps, can have no surviving hit (the list is the same
+  sphere test over every lamp), and one with no lamp in reach has none either: skip it before the test.*/
+static qboolean GLBE_LampAllDrawn(const batch_t *b)
+{
+	const struct gl_lamplist_s *l;
+	const struct gl_lampmark_s *m;
+	int i;
+	if (!gl_lamp_active || !gl_lamp_allcovered || r_refdef.recurse || r_secondaryview || !b->ent || !b->shader ||
+		b->ent < cl_visedicts || b->ent >= cl_visedicts + cl_maxvisedicts)
+		return false;
+	if (!(l = GLBE_EntityLamps(b->ent)))
+		return true;
+	if (l->total > l->count || (size_t)(b->ent - cl_visedicts) >= gl_lamp_nmarks)
+		return false;
+	m = &gl_lamp_marks[b->ent - cl_visedicts];
+	if (m->view != gl_lamp_view)
+		return false;
+	for (i = 0; i < GL_LAMP_MARKS; i++)
+		if (m->shader[i] == b->shader)
+			return true;
+	return false;
+}
+
 void GLBE_FlushSourceLights(const qbyte *vis)
 {
 	extern cvar_t gl_specular;
@@ -12438,6 +12464,8 @@ void GLBE_FlushSourceLights(const qbyte *vis)
 		unsigned int n = 0;
 		if (b->meshes == b->firstmesh || !GLBE_SourceGroupReceiver(b))
 			continue;
+		if (GLBE_LampAllDrawn(b))
+			continue;	//FTESurf Patch 2167: its own pass summed every light that reaches it, so none of its hits would survive
 		VectorCopy(b->ent->origin, org);
 		r2 = b->ent->model->radius * b->ent->model->radius;
 		i = 0;
