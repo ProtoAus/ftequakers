@@ -7318,6 +7318,108 @@ qboolean Sh_AnyLightToDraw(void)
 	return false;
 }
 
+//FTESurf Patch 2166: a light's colour this frame (custom style, lightstyle, fade, hdr), Sh_DrawLights' own; false = not drawn.
+//Shared with gl_backend.c's lamp table (lights evaluated in a static prop's base pass), so the two cannot drift.
+qboolean Sh_LightFrameColour(dlight_t *dl, int i, vec3_t colour)
+{
+	colour[0] = dl->color[0];
+	colour[1] = dl->color[1];
+	colour[2] = dl->color[2];
+	if (dl->customstyle)
+	{
+		const char *map = dl->customstyle;
+		int maplen = strlen(map);
+
+		int idx, v1, v2, vd;
+		float frac, strength;
+
+		if (!maplen)
+		{
+			strength = ('m'-'a')*22 * r_lightstylescale.value/255.0;
+		}
+		else if (map[0] == '=')
+		{
+			strength = atof(map+1)*r_lightstylescale.value;
+		}
+		else
+		{
+			frac = (cl.time*r_lightstylespeed.value);
+			if (*map == '?' && maplen>1)
+			{
+				map++;
+				maplen--;
+				frac += i*M_PI;
+			}
+			frac += i*M_PI;
+			if (frac < 0)
+				frac = 0;
+			idx = (int)frac;
+			frac -= idx;	//this can require updates at 1000 times a second.. Depends on your framerate of course
+
+			v1 = idx % maplen;
+			v1 = map[v1] - 'a';
+
+			v2 = (idx+1) % maplen;
+			v2 = map[v2] - 'a';
+
+			vd = v1 - v2;
+			if (/*!r_lightstylesmooth.ival ||*/ vd < -r_lightstylesmooth_limit.ival || vd > r_lightstylesmooth_limit.ival)
+				strength = v1*(22/255.0)*r_lightstylescale.value;
+			else
+				strength = (v1*(1-frac) + v2*(frac))*(22/255.0)*r_lightstylescale.value;
+		}
+		strength *= d_lightstylevalue[0]/256.0f;	//a lot of QW mods use lightstyle 0 for a global darkening fade-in thing, so be sure to respect that.
+		colour[0] *= strength;
+		colour[1] *= strength;
+		colour[2] *= strength;
+	}
+	if (dl->style>=0 && dl->style < cl_max_lightstyles)
+	{
+		colour[0] *= cl_lightstyle[dl->style].colours[0] * d_lightstylevalue[dl->style]/255.0f;
+		colour[1] *= cl_lightstyle[dl->style].colours[1] * d_lightstylevalue[dl->style]/255.0f;
+		colour[2] *= cl_lightstyle[dl->style].colours[2] * d_lightstylevalue[dl->style]/255.0f;
+	}
+	else
+	{
+		colour[0] *= r_lightstylescale.value;
+		colour[1] *= r_lightstylescale.value;
+		colour[2] *= r_lightstylescale.value;
+	}
+	if (dl->fade[1])
+	{
+		vec3_t dir;
+		float dist;
+		VectorSubtract(dl->origin, r_origin, dir);
+		dist = VectorLength(dir);
+		if (dist > dl->fade[1])
+			return false;
+		if (dist > dl->fade[0])
+		{
+			dist = 1-((dist-dl->fade[0]) / (dl->fade[1]-dl->fade[0]));
+			VectorScale(colour, dist, colour);
+		}
+	}
+	colour[0] *= r_refdef.hdr_value;
+	colour[1] *= r_refdef.hdr_value;
+	colour[2] *= r_refdef.hdr_value;
+
+	if (colour[0] < 0.001 && colour[1] < 0.001 && colour[2] < 0.001)
+		return false;	//just switch these off.
+
+	if (!dl->lightcolourscales[0] && !dl->lightcolourscales[1] && !dl->lightcolourscales[2])
+		return false;	//these lights are just coronas.
+	return true;
+}
+//FTESurf Patch 2166: the light flags Sh_DrawLights draws this frame (0 = none)
+unsigned int Sh_LightIgnoreFlags(void)
+{
+	if (r_lightprepass)
+		return 0;
+	return (r_shadow_realtime_world.ival?LFLAG_REALTIMEMODE:0)
+		| (r_shadow_realtime_dlight.ival?LFLAG_NORMALMODE:0)
+		| ((r_dynamic.ival&&!r_dlightlightmaps)?LFLAG_LIGHTMAP:0);
+}
+
 void Sh_DrawLights(qbyte *vis)
 {
 	vec3_t rotated[3];
@@ -7368,92 +7470,8 @@ void Sh_DrawLights(qbyte *vis)
 		if (!(dl->flags & ignoreflags))
 			continue;
 
-		colour[0] = dl->color[0];
-		colour[1] = dl->color[1];
-		colour[2] = dl->color[2];
-		if (dl->customstyle)
-		{
-			const char *map = dl->customstyle;
-			int maplen = strlen(map);
-
-			int idx, v1, v2, vd;
-			float frac, strength;
-
-			if (!maplen)
-			{
-				strength = ('m'-'a')*22 * r_lightstylescale.value/255.0;
-			}
-			else if (map[0] == '=')
-			{
-				strength = atof(map+1)*r_lightstylescale.value;
-			}
-			else
-			{
-				frac = (cl.time*r_lightstylespeed.value);
-				if (*map == '?' && maplen>1)
-				{
-					map++;
-					maplen--;
-					frac += i*M_PI;
-				}
-				frac += i*M_PI;
-				if (frac < 0)
-					frac = 0;
-				idx = (int)frac;
-				frac -= idx;	//this can require updates at 1000 times a second.. Depends on your framerate of course
-
-				v1 = idx % maplen;
-				v1 = map[v1] - 'a';
-
-				v2 = (idx+1) % maplen;
-				v2 = map[v2] - 'a';
-
-				vd = v1 - v2;
-				if (/*!r_lightstylesmooth.ival ||*/ vd < -r_lightstylesmooth_limit.ival || vd > r_lightstylesmooth_limit.ival)
-					strength = v1*(22/255.0)*r_lightstylescale.value;
-				else
-					strength = (v1*(1-frac) + v2*(frac))*(22/255.0)*r_lightstylescale.value;
-			}
-			strength *= d_lightstylevalue[0]/256.0f;	//a lot of QW mods use lightstyle 0 for a global darkening fade-in thing, so be sure to respect that.
-			colour[0] *= strength;
-			colour[1] *= strength;
-			colour[2] *= strength;
-		}
-		if (dl->style>=0 && dl->style < cl_max_lightstyles)
-		{
-			colour[0] *= cl_lightstyle[dl->style].colours[0] * d_lightstylevalue[dl->style]/255.0f;
-			colour[1] *= cl_lightstyle[dl->style].colours[1] * d_lightstylevalue[dl->style]/255.0f;
-			colour[2] *= cl_lightstyle[dl->style].colours[2] * d_lightstylevalue[dl->style]/255.0f;
-		}
-		else
-		{
-			colour[0] *= r_lightstylescale.value;
-			colour[1] *= r_lightstylescale.value;
-			colour[2] *= r_lightstylescale.value;
-		}
-		if (dl->fade[1])
-		{
-			vec3_t dir;
-			float dist;
-			VectorSubtract(dl->origin, r_origin, dir);
-			dist = VectorLength(dir);
-			if (dist > dl->fade[1])
-				continue;
-			if (dist > dl->fade[0])
-			{
-				dist = 1-((dist-dl->fade[0]) / (dl->fade[1]-dl->fade[0]));
-				VectorScale(colour, dist, colour);
-			}
-		}
-		colour[0] *= r_refdef.hdr_value;
-		colour[1] *= r_refdef.hdr_value;
-		colour[2] *= r_refdef.hdr_value;
-
-		if (colour[0] < 0.001 && colour[1] < 0.001 && colour[2] < 0.001)
-			continue;	//just switch these off.
-
-		if (!dl->lightcolourscales[0] && !dl->lightcolourscales[1] && !dl->lightcolourscales[2])
-			continue;	//these lights are just coronas.
+		if (!Sh_LightFrameColour(dl, i, colour))
+			continue;
 
 		if (dl->rotation[0] || dl->rotation[1] || dl->rotation[2])
 		{	//auto-rotating (static) rtlights

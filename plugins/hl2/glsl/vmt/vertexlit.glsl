@@ -32,6 +32,8 @@
 
 // envmaps only
 !!samps =REFLECTCUBEMASK reflectmask reflectcube
+// FTESurf Patch 2166: the lamps' specular (gloss in alpha), the texture rtlight.glsl's light pass reads
+!!samps =SPECULAR specular
 !!cvardf r_skipDiffuse
 
 #include "sys/defs.h"
@@ -192,6 +194,26 @@ uniform float cvar_r_autoexposure_sky;	//FTESurf Patch 1811: Source exposes the 
 #endif
 
 /* CUBEMAPS ONLY */
+//FTESurf Patch 2166: up to LAMP_PER of the map's unshadowed Strata point lights, summed here instead of in light passes.
+//gl_backend.c GLBE_BindLamps fills them; the terms are rtlight.glsl's #SOURCEGROUP loop, in world space.
+#if __VERSION__ >= 140 && !defined(GL_ES) && !defined(BUMP)	//GLSL ES 3.00 has no samplerBuffer
+	#define LAMPS
+	#define LAMP_PER 16	//gl_backend.c GL_LAMP_PERENT
+	uniform samplerBuffer s_lamptable;	//two texels a light: origin and r^2, colour and channel
+	#ifdef INSTANCED	//each prop's count and indices: 1 + LAMP_PER/4 texels from e_instlampbase (GLBE_SubmitInstancedRun)
+		uniform int e_instlampbase;
+		#define LAMP_COUNT (texelFetch(s_instdata, e_instlampbase + INST_ID*(1 + LAMP_PER/4)).x)
+		#define LAMP_IDX(k) (texelFetch(s_instdata, e_instlampbase + INST_ID*(1 + LAMP_PER/4) + 1 + (k)))
+		#define LAMP_ORIGIN inst_origin
+	#else
+		uniform float e_lampcount;
+		uniform vec4 e_lampidx[LAMP_PER/4];
+		#define LAMP_COUNT e_lampcount
+		#define LAMP_IDX(k) (e_lampidx[k])
+		#define LAMP_ORIGIN (m_model[3].xyz)
+	#endif
+	varying vec3 lamp_w, lamp_n;
+#endif
 #ifdef REFLECTCUBEMASK
 	varying vec3 eyevector;
 #endif
@@ -279,6 +301,13 @@ uniform float cvar_r_autoexposure_sky;	//FTESurf Patch 1811: Source exposes the 
 		#endif
 	#endif
 		norm = n = normalize(n);
+	#ifdef LAMPS
+		{	//world position, and the normal through the inverse of the prop's scale (rtlight.glsl #SOURCERT)
+			vec3 c0 = m_model[0].xyz, c1 = m_model[1].xyz, c2 = m_model[2].xyz;
+			lamp_w = (m_model * vec4(w, 0.0)).xyz + LAMP_ORIGIN;
+			lamp_n = c0 * (n.x / dot(c0, c0)) + c1 * (n.y / dot(c1, c1)) + c2 * (n.z / dot(c2, c2));
+		}
+	#endif
 	#ifdef MISSPAT
 		mp_pos = w * float(MISSPAT);
 	#endif
@@ -827,6 +856,46 @@ uniform float cvar_r_autoexposure_sky;	//FTESurf Patch 1811: Source exposes the 
 #if !defined(NOFOG) && !defined(VMT_LEGACY_FOG_ALPHA)
 	// Keep fully fogged translucent props neutral against a fogged backdrop.
 	outcol.rgb = fog3(outcol.rgb);
+#endif
+#ifdef LAMPS
+	float lcount = LAMP_COUNT;
+	if (lcount > 0.5)
+	{	//added after the fog, as the additive light pass is (fog3additive)
+		vec3 lbase = texture2D(s_diffuse, tex_c).rgb;	//rtlight's bases: no $color2, no colour mod
+		float ln2 = dot(lamp_n, lamp_n);
+		vec3 ln = ln2 > 0.0 ? lamp_n * inversesqrt(ln2) : vec3(0.0);	//never a NaN: it would turn the whole pixel black
+		vec3 leye = normalize((m_model * vec4(e_eyepos, 0.0)).xyz + LAMP_ORIGIN - lamp_w);
+		vec3 lsum = vec3(0.0);
+	#ifdef SPECULAR
+		vec4 lspecs = texture2D(s_specular, tex_c);	//specrgb and gloss as rtlight.glsl's blinn-phong has them
+	#endif
+		for (int i = 0; i < LAMP_PER; ++i)
+		{
+			if (float(i) >= lcount)
+				break;
+			int li = int(LAMP_IDX(i / 4)[i - (i / 4) * 4]);
+			vec4 lp = texelFetch(s_lamptable, li * 2);
+			vec4 lc = texelFetch(s_lamptable, li * 2 + 1);
+			vec3 delta = lp.xyz - lamp_w;
+			float amt = lp.w > 0.0 ? max(1.0 - dot(delta, delta) / lp.w, 0.0) : 0.0;
+			if (amt > 0.0)
+			{
+				vec3 nl = normalize(delta);
+				vec3 lit = vec3(0.0);
+				if (lc.w >= 1.0)
+					lit = lbase * max(dot(ln, nl), 0.0);
+			#ifdef SPECULAR
+				float scale = lc.w >= 1.0 ? lc.w - 1.0 : -lc.w;
+				vec3 lh = leye + nl;
+				float lhd = dot(lh, ln);
+				float spec = (lhd > 0.0 && lspecs.a > 0.0) ? pow(lhd * inversesqrt(dot(lh, lh)), FTE_SPECULAR_EXPONENT * lspecs.a) * float(SPECMUL) : 0.0;
+				lit += scale * spec * lspecs.rgb;
+			#endif
+				lsum += amt * lc.rgb * lit;
+			}
+		}
+		outcol.rgb += fog3additive(lsum);
+	}
 #endif
 	gl_FragColor = outcol;
 	}

@@ -568,6 +568,7 @@ struct programpermu_s
 #ifdef GLQUAKE
 	int factorsuniform;
 	int instuniform[3];	//FTESurf Patch 831: s_instdata, s_instvc, e_instbase
+	int lampuniform[4];	//FTESurf Patch 2166: s_lamptable, e_lampcount, e_lampidx, e_instlampbase (gl_backend.c GLBE_BindLamps)
 	int a2cuniform;		//FTESurf Patch 1262: e_alphacoverage, for an alpha-testing program (GLSlang_ProgAutoFields)
 	int a2cval;			//the value last written to it, -1 none
 	int lmsizeuniform;	//FTESurf Patch 1275: e_lmsize, the batch's lightmap page (w, h, 1/w, 1/h)
@@ -601,6 +602,7 @@ typedef struct programshared_s
 	int shaderver;				//glsl version
 	char *preshade;		//general prefixed #defines
 	char *shadertext;		//the glsl text
+	signed char haslamps;	//FTESurf Patch 2166: 0 not yet known, 1 its non-BUMP permutations sum lamps, -1 none
 	unsigned char failed[(PERMUTATIONS+7)/8];		//so we don't try recompiling endlessly
 	struct programpermu_s *permu[PERMUTATIONS];	//set once compiled.
 
