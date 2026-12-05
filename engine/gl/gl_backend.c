@@ -5089,6 +5089,24 @@ static void BE_Program_Set_Attributes(const program_t *prog, struct programpermu
 		case SP_M_CAPTURESHIFTREFL:
 			qglUniform4fvARB(ph, 1, BE_CaptureShift(1));
 			break;
+		case SP_M_TAAREPROJ:	//FTESurf Patch 2183
+			{
+				extern float r_taa_reproj[16];
+				qglUniformMatrix4fvARB(ph, 1, false, r_taa_reproj);
+			}
+			break;
+		case SP_M_TAAREPROJFAR:
+			{
+				extern float r_taa_reprojfar[16];
+				qglUniformMatrix4fvARB(ph, 1, false, r_taa_reprojfar);
+			}
+			break;
+		case SP_E_TAAPARAMS:
+			{
+				extern float r_taa_params[4];
+				qglUniform4fvARB(ph, 1, r_taa_params);
+			}
+			break;
 		case SP_M_CAPTUREDEPTHREFL:
 			qglUniformMatrix4fvARB(ph, 1, false, be_capkeep.g[1].hasdepth ? be_capkeep.g[1].depthinv : be_identity16);
 			break;

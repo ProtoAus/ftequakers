@@ -680,6 +680,14 @@ cvar_t r_stains								= CVARFC("r_stains", IFMINIMAL("0","0"),
 												Cvar_Limiter_ZeroToOne_Callback);
 cvar_t r_renderscale						= CVARFD("r_renderscale", "1", CVAR_ARCHIVE, "Provides a way to enable subsampling or super-sampling");
 cvar_t r_fxaa								= CVARFD("r_fxaa", "0", CVAR_ARCHIVE, "Runs a post-procesing pass to strip the jaggies.");
+//FTESurf Patch 2183: temporal anti-aliasing (OpenGL)
+cvar_t r_taa								= CVARFD("r_taa", "0", CVAR_ARCHIVE, "FTESurf Patch 2183: temporal anti-aliasing (OpenGL). The camera moves by a fraction of a pixel each frame and the frames are blended, found again by depth as you move, so edges, thin lines and shimmering textures smooth out over a few frames. Works with or without vid_multisample (with it, it is like NVIDIA's TXAA). Replaces r_fxaa while on.");
+cvar_t r_taa_blend							= CVARFD("r_taa_blend", "0.1", CVAR_ARCHIVE, "FTESurf Patch 2183: r_taa's weight of the newest frame (0.02-1). Lower is smoother and slower to react; 1 is no blending.");
+cvar_t r_taa_sharpen						= CVARFD("r_taa_sharpen", "0", CVAR_ARCHIVE, "FTESurf Patch 2183: r_taa gives back this much of the newest frame's detail (0-1).");
+cvar_t r_taa_clip							= CVARFD("r_taa_clip", "1.25", CVAR_ARCHIVE, "FTESurf Patch 2183: how far (in standard deviations of the colours around a pixel) the blended history may stray from this frame. Lower ghosts less and flickers more.");
+cvar_t r_taa_jitter							= CVARFD("r_taa_jitter", "1", CVAR_ARCHIVE, "FTESurf Patch 2183: r_taa's camera offset per frame, in pixels of a one-pixel pattern (0 = no offset: only blending).");
+cvar_t r_taa_reset							= CVARFD("r_taa_reset", "64", CVAR_ARCHIVE, "FTESurf Patch 2183: a camera that moves further than this in one frame (a teleport) starts r_taa's blend again.");
+cvar_t r_taa_motion							= CVARFD("r_taa_motion", "8", CVAR_ARCHIVE, "FTESurf Patch 2183: r_taa keeps less history where the picture moves fast: full blending up to 1 pixel of motion a frame, none at this many (fast surfing is mostly motion). 0 blends whatever the motion.");
 cvar_t r_graphics							= CVARFD("r_graphics", "1", CVAR_ARCHIVE, "Turning this off will result in ascii-style rendering.");
 cvar_t r_postprocshader						= CVARD("r_postprocshader", "", "Specifies a custom shader to use as a post-processing shader");
 //FTESurf Patch 1230: machine-set by CSQC while a pass tests against the scene (the aura glow).
@@ -1842,6 +1850,13 @@ void Renderer_Init(void)
 	LateWarp_Init();	//FTESurf Patch 1914: r_latewarp
 	Cvar_Register (&r_underwateroverlay, GRAPHICALNICETIES);	//FTESurf Patch 1013
 	Cvar_Register (&r_fxaa, GRAPHICALNICETIES);
+	Cvar_Register (&r_taa, GRAPHICALNICETIES);	//FTESurf Patch 2183
+	Cvar_Register (&r_taa_blend, GRAPHICALNICETIES);
+	Cvar_Register (&r_taa_sharpen, GRAPHICALNICETIES);
+	Cvar_Register (&r_taa_clip, GRAPHICALNICETIES);
+	Cvar_Register (&r_taa_jitter, GRAPHICALNICETIES);
+	Cvar_Register (&r_taa_reset, GRAPHICALNICETIES);
+	Cvar_Register (&r_taa_motion, GRAPHICALNICETIES);
 	Cvar_Register (&r_graphics, GRAPHICALNICETIES);
 	Cvar_Register (&r_renderscale, GRAPHICALNICETIES);
 	Cvar_Register (&r_stereo_separation, GRAPHICALNICETIES);

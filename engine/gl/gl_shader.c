@@ -3341,6 +3341,9 @@ struct shader_field_names_s shader_unif_names[] =
 	{"m_captureshift",		SP_M_CAPTURESHIFT},//FTESurf Patch 1475
 	{"m_captureshiftrefl",		SP_M_CAPTURESHIFTREFL},
 	{"m_capturedepthrefl",		SP_M_CAPTUREDEPTHREFL},
+	{"m_taareproj",			SP_M_TAAREPROJ},	//FTESurf Patch 2183
+	{"e_taaparams",			SP_E_TAAPARAMS},
+	{"m_taareprojfar",		SP_M_TAAREPROJFAR},
 /**///m_modelinv
 
 	/*viewer properties*/

@@ -1,5 +1,31 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2183 — Temporal anti-aliasing to try: r_taa (OpenGL)
+
+**Problem.** Lex asked for TXAA "or a version of it" to play with: the game runs fast enough to afford one. TXAA is NVIDIA's own, closed technique (MSAA plus a temporal filter); this is the open, generic form of the same thing.
+
+**Change.**
+- `r_taa 1` (off by default, saved).
+- Each frame the main view's projection is offset by a sub-pixel amount: an 8-step Halton pattern, `r_taa_jitter` pixels. Portal, water and 3D-sky views inherit the offset.
+- A pass right after the scene resolve blends the new frame into the previous output. The output alternates between two RGBA16F targets; program `ftesurf_taa`.
+- **Finding last frame's pixel.** Each pixel's depth is reprojected with last frame's camera. One matrix (this frame's unjittered clip space to last frame's) is built in double from the two cameras, so a map 16k units across reprojects exactly.
+- **The skybox.** Pixels more than 1,024 units away also try the point-at-infinity answer (the camera's turn alone) and keep whichever history matches. The 3D sky and skybox are drawn on sky surfaces much nearer than what they show.
+- **Ghosting.** The history is clipped to this frame's colours around the pixel: 3x3 variance clipping in YCoCg, `r_taa_clip` standard deviations. It is read with a five-tap Catmull-Rom filter, because at hundreds of frames a second a bilinear read would blur it a little more every frame. Luminance-weighted blending, `r_taa_blend` (0.1) for the new frame.
+- **Fast motion.** History fades with screen motion: full up to 1 pixel a frame, none at `r_taa_motion` (8). At surf speed nearby ground moves 10-40 pixels a frame even at 400 fps, and history from that far away smears; MSAA still covers geometry edges there.
+- **The viewmodel.** It is recognised by its depth range (the near third) and assumed not to move on screen. It keeps at least 30% of each new frame, because its bob and sway are in no camera.
+- **Resets.** A teleport (`r_taa_reset`, 64 units in a frame), a new map, a size change or a frame without the pass starts the blend again. The history is never read on such a frame.
+- **Limits.** Only the first world view of a frame. CSQC render-target views, stereo, `r_latewarp` and `r_renderscale` views draw as before. FXAA is off while it is on.
+- `r_taa_sharpen` gives back some of the newest frame's detail (0).
+- `r_taa_debug 1/2` shows the reprojection error and the motion.
+- Two new uniforms: `m_taareproj` / `m_taareprojfar` and `e_taaparams`.
+- New builtin `ftesurf_taa` (generatebuiltinsl list and r_bishaders.h GL entry, in the generator's format). OpenGL only: a Vulkan port is a parity item.
+
+**Verified.**
+- Linux OpenGL, RTX 2080 SUPER, 1920x1200, 4x MSAA, max effects; bhop_canals and surf_fairy replays.
+- **Paused views, on against off:** the same brightness; edge energy 4-11% lower (smoother shading and texture detail; MSAA already handles geometry edges); no black or invalid pixels; no errors.
+- **Moving frames at the same replay moment, off and on.** The first version smeared thin branches and grass (edge energy 71-75% of off). The debug views showed why: real motion of 10-40 px a frame on near ground, and the far answer chosen by chance on grass. With the motion fade and the distance gate: 99% and 93% of off, by eye as crisp as off.
+- **Cost** (switched inside one surf_fairy replay, route-matched): -6.9% ± 9.4% FPS. One full-screen pass plus a depth resolve, about 0.2 ms a frame.
+
 ## Patch 2188 — Click to spectate and shared player nameplates
 
 **Problem.** The scoreboard's right-hand player list was display-only. The in-game lobby HUD counted a client as soon as its name arrived, before it had finished loading, and used different styling from the scoreboard and tournament HUD.

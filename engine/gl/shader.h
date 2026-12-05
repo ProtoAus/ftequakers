@@ -484,6 +484,9 @@ typedef struct {
 		SP_M_CAPTURESHIFT,		//FTESurf Patch 1475: the eye's travel since the reused refraction rendered, in its clip space (0 fresh)
 		SP_M_CAPTURESHIFTREFL,	//and since the reused reflection did
 		SP_M_CAPTUREDEPTHREFL,	//the inverse of the projection the reflection rendered with (oblique), to read its depth
+		SP_M_TAAREPROJ,			//FTESurf Patch 2183: r_taa's unjittered clip space to last frame's
+		SP_E_TAAPARAMS,			//FTESurf Patch 2183: r_taa's x new-frame weight, y viewmodel depth limit
+		SP_M_TAAREPROJFAR,		//FTESurf Patch 2183: the same for a point infinitely far away (the cameras' turn only)
 
 		SP_RENDERTEXTURESCALE,	/*multiplier for currentrender->texcoord*/
 		SP_SOURCESIZE,			/*size of $sourcecolour*/

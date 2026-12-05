@@ -42,6 +42,7 @@ char shaders[][64] =
 	"postproc_ascii",
 	"latewarp",	//FTESurf Patch 1914
 	"fxaa",
+	"ftesurf_taa",	//FTESurf Patch 2183
 	"underwaterwarp",
 	"menutint",
 	"terrain",
