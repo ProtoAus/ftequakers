@@ -4986,7 +4986,18 @@ static const char *SV_RecSim_CheckSaveJoin(const recsim_sess_t *s, const float *
      !SV_PMSnapshotNear(s->vel[k],p->v[PMS_VEL+k],RECSIM_SESS_TOL))
    return "restored seed differs from the saved body";
  }
- if(!SV_PMSnapshotStateEqual(&actual,&p->state) || !(actual.msec_carry<p->v[PMS_TICK]) || pmove.jump_held!=(int)p->v[PMS_JUMP])
+ /* P2176: jump_held is mover state only where the mover reads it. The AG mover
+  * rewrites it from the held button every tick (pm_ag.c), so a replay reproduces
+  * it and it must match. The Source mover never reads it: PMSrc_CheckJumpButton
+  * only latches it true (only a practice reset or a state load sets it again),
+  * and the recording does not carry the value it had before the run began.
+  * Comparing it there held every surf run whose player had jumped earlier on the
+  * connection but not before the save (155 false HOLDs). A saved value cannot
+  * change Source movement, and the moves after the join are still compared
+  * packet by packet. Recsim replays Source only, so the AG branch is for
+  * completeness (pm_snapshot_test covers it). */
+ if(!SV_PMSnapshotStateEqual(&actual,&p->state) || !(actual.msec_carry<p->v[PMS_TICK]) ||
+    (SV_PMSnapshotJumpIsState(p->v[PMS_MODEL]) && pmove.jump_held!=(int)p->v[PMS_JUMP]))
   return "saved native state differs from the retained endpoint";
  if(ground!=(int)p->v[PMS_GROUND]) return "saved ground relationship differs from the retained endpoint";
  if(((s->ground&1)!=0) != (ground==1)) return "restored ground does not follow snapshot normalization";

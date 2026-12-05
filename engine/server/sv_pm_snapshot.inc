@@ -197,6 +197,15 @@ qboolean SV_PMSnapshotStateEqual(const pmsourcestate_t *a, const pmsourcestate_t
  return true;
 }
 
+/* P2176: is the saved jump_held native mover state for this model? AG rewrites it
+ * from the held button every tick and reads it for the next jump; the Source mover
+ * only latches it (never reads it), so it carries connection history the recording
+ * cannot reproduce. See SV_RecSim_CheckSaveJoin. */
+qboolean SV_PMSnapshotJumpIsState(double model)
+{
+ return model==PHYSMODE_AG;
+}
+
 qboolean SV_PMSnapshotGravity(float entity, float world, float *cached, float *multiplier)
 {
  volatile float g=entity*world;
@@ -359,6 +368,7 @@ unsigned int SV_PMSnapshotTest(unsigned int *checks)
    PS_CHECK(SV_PMSnapshotTestScalar(text,integerfloats[i],"2147483647",bad,sizeof(bad)) &&
             !SV_PMSnapshotParse(bad,&p)); /* native float must remain in int domain */
  }
+ PS_CHECK(SV_PMSnapshotJumpIsState(PHYSMODE_AG) && !SV_PMSnapshotJumpIsState(PHYSMODE_SOURCE)); /* P2176 */
  p=s; p.state.portaloffset[2]+=1; PS_CHECK(!SV_PMSnapshotStateEqual(&s.state,&p.state));
  p=s; p.state.stamina+=1; PS_CHECK(!SV_PMSnapshotStateEqual(&s.state,&p.state));
  {

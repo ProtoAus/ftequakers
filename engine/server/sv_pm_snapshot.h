@@ -22,6 +22,7 @@ qboolean SV_PMSnapshotClock(int base, int counter, int origin, int *ticks);
 qboolean SV_PMSnapshotHorizon(int mt, float carry, int next, float nextcarry, float rate, float *duration);
 qboolean SV_PMSnapshotInput(const char *args, float rate);
 qboolean SV_PMSnapshotGravity(float entity, float world, float *cached, float *multiplier);
+qboolean SV_PMSnapshotJumpIsState(double model);
 qboolean SV_PMSnapshotParse(const char *text, sv_pm_snapshot_t *snapshot);
 qboolean SV_PMSnapshotText(const sv_pm_snapshot_t *snapshot, char *out, size_t size);
 qboolean SV_PMSnapshot(edict_t *e, const char *text, int operation, char *out, size_t size);
