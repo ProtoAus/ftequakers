@@ -602,6 +602,7 @@ typedef struct
 	vec4_t e_srclight[SRCLIGHT_VEC4S];
 	vec4_t e_vlscale;
 	vec4_t knife_settings[3];	// knife_finish's live cvars (VKBE_KnifeUniforms)
+	vec4_t w_fogsource;	// FTESurf Patch 2181: x 1 = Source's fog blend (GL's w_fog[1].z, P2173)
 } vkcbuf_entity_t;
 
 #define VK_FALLBACK_VERTICES 65536u
@@ -5962,6 +5963,11 @@ static void BE_RotateForEntity (const entity_t *fte_restrict e, const model_t *f
 	cbe->w_fogdensity = r_refdef.globalfog.density;
 	cbe->w_fogdepthbias = r_refdef.globalfog.depthbias;
 	VKBE_FogRadial(cbe->w_fogradial);
+	{	//FTESurf Patch 2181: GL's GLBE_FogSource (P2173)
+		extern cvar_t r_fog_source, r_fog_linear;
+		Vector4Set(cbe->w_fogsource, (r_fog_source.ival && r_fog_linear.ival && r_worldentity.model &&
+			(r_worldentity.model->engineflags & MDLF_SOURCEBSP)) ? 1 : 0, 0, 0, 0);
+	}
 	VKBE_RampwearUniforms(cbe);
 	VKBE_KnifeUniforms(cbe);
 	memcpy(cbe->w_user, r_refdef.userdata, sizeof(cbe->w_user));

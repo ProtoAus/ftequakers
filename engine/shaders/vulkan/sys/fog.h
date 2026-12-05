@@ -28,17 +28,35 @@
 		return (1.0-w_fogalpha) + (clamp(fac, 0.0, 1.0)*w_fogalpha);
 	}
 
+	// P2181: on a Source map (w_fogsource.x, r_fog_source) Source's blend, by the factor squared in linear light
+	// (common_ps_fxc.h BlendPixelFog), as GL's sys/fog.h (P2173); additive and blended passes take that blend over black.
+	float fogfactorover()
+	{
+		float fac = fogfactor();
+#ifndef FOG_PROGLESS
+		if (w_fogsource.x > 0.5)
+			fac = pow(1.0 - (1.0 - fac) * (1.0 - fac), 1.0/2.2);
+#endif
+		return fac;
+	}
 	vec3 fog3(in vec3 regularcolour)
 	{
 		if (!FOG)
 			return regularcolour;
+#ifndef FOG_PROGLESS	// fixedemu stands in for GL's fixed-function GL_FOG, which P2173 left as it was
+		if (w_fogsource.x > 0.5)
+		{
+			float f = 1.0 - fogfactor();
+			return pow(mix(pow(max(regularcolour, vec3(0.0)), vec3(2.2)), pow(w_fogcolour, vec3(2.2)), f * f), vec3(1.0/2.2));
+		}
+#endif
 		return mix(w_fogcolour, regularcolour, fogfactor());
 	}
 	vec3 fog3additive(in vec3 regularcolour)
 	{
 		if (!FOG)
 			return regularcolour;
-		return regularcolour * fogfactor();
+		return regularcolour * fogfactorover();
 	}
 	vec4 fog4(in vec4 regularcolour)
 	{
@@ -50,12 +68,12 @@
 	{
 		if (!FOG)
 			return regularcolour;
-		return regularcolour * vec4(vec3(fogfactor()), 1.0);
+		return regularcolour * vec4(vec3(fogfactorover()), 1.0);
 	}
 	vec4 fog4blend(in vec4 regularcolour)
 	{
 		if (!FOG)
 			return regularcolour;
-		return regularcolour * vec4(1.0, 1.0, 1.0, fogfactor());
+		return regularcolour * vec4(1.0, 1.0, 1.0, fogfactorover());
 	}
 #endif

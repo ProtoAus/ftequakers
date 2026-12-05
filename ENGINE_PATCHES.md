@@ -1,5 +1,31 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2181 — Vulkan blends Source fog as OpenGL now does (Patch 2173)
+
+**Problem.** Patch 2173 made OpenGL blend linear fog on Source maps as Source does: by the fog factor squared, in linear light. Vulkan still used the old blend. On surf_tensor2, looking across the map, the frames differed by 3.17 where they had matched (2.11 with both renderers on the old blend).
+
+**Change.**
+- Vulkan's `sys/fog.h` uses Patch 2173's blend when `w_fogsource.x` is set:
+  - fog3 blends by f² in linear light;
+  - fog3additive, fog4additive and fog4blend keep (1 − f²)^(1/2.2).
+- `w_fogsource` is appended to the entity uniform block, so existing offsets are unchanged and the knife fields reserve their space either way.
+- It is set from GL's rule: Source map, `r_fog_linear 1`, `r_fog_source 1`.
+- `r_fog_source` moves from gl_backend.c to client/renderer.c so Vulkan registers it too.
+- `fixedemu` and `fixedemu_flat` keep the old blend (`FOG_PROGLESS`), because they stand in for OpenGL's fixed-function fog, which Patch 2173 left alone.
+- Regenerated:
+  - r_vmtvulkan.h: 73 programs.
+  - r_bishaders.h: the 14 built-ins that include sys/fog.h, Vulkan blobs only. The entry list is unchanged and no GL/D3D entry changed.
+
+**Verified.**
+- Linux, RTX 2080 SUPER, 1280x720, fixed camera, surf_tensor2 looking across the map:
+  - OpenGL against Vulkan 1.29, from 3.17;
+  - turning `r_fog_source` off moves OpenGL by 4.92 and Vulkan by 4.11;
+  - with it off on both they differ by 2.11, the old match.
+- The Khronos validation layer reports no messages.
+- bhop_naissancee_act1ab still differs by about 26 between the renderers. Most of that is the GL-only lamp and light work (Patch 2166, Patch 2171), not fog.
+
+**Tool fix (vk-integrate root).** tools/add-bishader-vk.py ended a Vulkan entry at the first `"},\n#endif`. generatebuiltinsl's entries end in `\n},\n#endif`, so for those the match ran on and swallowed the entries after it: D3D11 `fixedemu` and Vulkan `fixedemu_flat` went missing on the first try. It now ends each entry at its own first `#endif`, and refuses to write if the entry list changed beyond the named programs.
+
 ## Patch 2173 — Source fog blended as Source blends it
 
 **Problem.** On Source maps with linear fog our GLSL fog mixed by the fog factor in display values. Source mixes by the factor squared, in linear light (common_ps_fxc.h BlendPixelFog). Half way to the fog end ours was 50% fog colour against Source's 25% in linear light, so mid-range scenery washed into the fog colour. On bhop_naissancee_act1ab (fog colour 20,0,0 looking level) everything past a few thousand units turned murky red-brown, where Lex's Momentum shots stay clear.

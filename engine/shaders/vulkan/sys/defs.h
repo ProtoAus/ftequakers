@@ -44,7 +44,10 @@ layout(std140, binding=0) uniform entityblock
 	vec4 e_vlscale; // GL's: sprite light scale
 #ifdef KNIFE_SETTINGS
 	vec4 knife_settings[3]; // cl_knife_ seed/scale/rotation/fade, cl_vm_ same, wear (knife, vm)
+#else
+	vec4 knife_pad[3]; // the C struct always has them: keeps w_fogsource at its offset
 #endif
+	vec4 w_fogsource; // P2181: x 1 = Source's fog blend (GL's w_fog[1].z, P2173)
 };
 #define W_USER
 #define e_lmscale (e_lmscales[0])

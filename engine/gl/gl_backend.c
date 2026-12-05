@@ -1338,10 +1338,7 @@ void GLBE_RenderShadowBuffer(unsigned int numverts, int vbo, vecV_t *verts, unsi
 
 static void GLBE_FogRadial(float *out);	//FTESurf Patch 1213
 //FTESurf Patch 2173: 1 when sys/fog.h blends as Source does (the factor squared, in linear light): linear fog on a Source map
-static cvar_t r_fog_source = CVARFD("r_fog_source", "1", CVAR_ARCHIVE,
-	"FTESurf Patch 2173: on a Source map with linear fog (r_fog_linear 1), blend the fog as Source does: by the fog factor "
-	"squared, in linear light (common_ps_fxc.h BlendPixelFog). Mid-range fog is lighter: half way to the fog end it is 25%, "
-	"not 50% of display value. 0: the factor itself in display values, the pre-2173 blend. OpenGL GLSL only.");
+extern cvar_t r_fog_source;	//FTESurf Patch 2181: client/renderer.c, shared with Vulkan
 static float GLBE_FogSource(void);
 void GL_CullFace(unsigned int sflags)
 {
@@ -2769,7 +2766,6 @@ static int BE_MidFrameFlushMask(void)
 void GLBE_Init(void)
 {
 	Cvar_Register(&r_gl_midframeflush, "Graphical Nicaties");	//FTESurf Patch 2147
-	Cvar_Register(&r_fog_source, "Graphical Nicaties");	//FTESurf Patch 2173
 	Cvar_Register(&r_gl_midframeflush_batches, "Graphical Nicaties");	//FTESurf Patch 2165
 	Cmd_AddCommand("r_gl_midframeflush_stats", BE_MidFrameFlushStats_f);
 #ifdef RTLIGHTS

@@ -11,6 +11,7 @@ layout(constant_id = 0) const int alphatest = 4;
 //its really not meant to do anything special.
 
 #include "sys/defs.h"
+#define FOG_PROGLESS	// P2181: GL draws these passes with fixed-function fog
 #include "sys/fog.h"
 
 layout(location=0) varying vec2 tc;
