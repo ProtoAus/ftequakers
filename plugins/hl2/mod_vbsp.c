@@ -1142,8 +1142,8 @@ Each such prop becomes a BIH_MODELSCALED leaf that keeps its scale-1 shape for p
 below 19 (bih_oldscale) and adds its scaled one: the convex pieces built by the same
 VBSP_PhyBrushesT from points scaled in model space, and a triangle tree of the .phy
 scaled, wound as hl2_phywinding winds the model's own (the fallback for refused pieces,
-and what traces outside the mover meet).  Shared per (model, scale); built into the
-world's memgroup, so it goes with the map.  The scale-1 shape is untouched: its pieces,
+and what traces outside the mover meet).  Shared per (model, scale).  The twins and the
+second tree live in that tree model's own memgroup, freed with the world (Mod_PurgeModel).  The scale-1 shape is untouched: its pieces,
 model and transform are what they were, and older pins replay on them.
 */
 struct vbsp_woundhull_s
@@ -1206,10 +1206,9 @@ static qboolean VBSP_ScalePieces(struct vbsp_phypieceset_s *out, const struct vb
 	return true;
 }
 
-//The world's memgroup is lent to the twin for the build, so its tree is freed with the map.  ZG_Malloc takes no lock,
-//and nothing else allocates into the world's group here: VBSP_BuildBIHMain runs on the main thread, and neither this
-//nor BIH_BuildAlias pumps.
-static void VBSP_ScaledTwinTree(model_t *world, model_t *twin, const struct vbsp_phypieceset_s *pc, const vec3_t scale,
+//The scaled tree's group (`owner`, known to nothing else) is lent to the twin for its build, so the twin's tree goes
+//with it.  BIH_BuildAlias can pump the loading screen, which is why it is not the world's group.
+static void VBSP_ScaledTwinTree(model_t *owner, model_t *twin, const struct vbsp_phypieceset_s *pc, const vec3_t scale,
                                 vec3_t mins, vec3_t maxs)
 {
 	galiasinfo_t mesh;
@@ -1217,7 +1216,7 @@ static void VBSP_ScaledTwinTree(model_t *world, model_t *twin, const struct vbsp
 	for (i = 0; i < nidx; i++)
 		nverts = max(nverts, (size_t)pc->idx[i] + 1);
 	memset(&mesh, 0, sizeof(mesh));
-	twin->memgroup = world->memgroup;
+	twin->memgroup = owner->memgroup;
 	mesh.ofs_skel_xyz = plugfuncs->GMalloc(&twin->memgroup, sizeof(*mesh.ofs_skel_xyz) * nverts);
 	mesh.ofs_indexes = plugfuncs->GMalloc(&twin->memgroup, sizeof(*mesh.ofs_indexes) * nidx);
 	for (i = 0; i < nverts; i++)
@@ -1236,20 +1235,20 @@ static void VBSP_ScaledTwinTree(model_t *world, model_t *twin, const struct vbsp
 	mesh.shares_verts = -1;
 	mesh.shares_bones = -1;
 	modfuncs->BIH_BuildAlias(twin, &mesh);
-	world->memgroup = twin->memgroup;
+	owner->memgroup = twin->memgroup;
 	memset(&twin->memgroup, 0, sizeof(twin->memgroup));
 }
 
-static model_t *VBSP_ScaledTwin(model_t *world, model_t *m, const struct vbsp_phypieceset_s *pc, const vec3_t scale,
+static model_t *VBSP_ScaledTwin(model_t *owner, model_t *m, const struct vbsp_phypieceset_s *pc, const vec3_t scale,
                                 vec3_t mins, vec3_t maxs)
 {
 	int a;
-	model_t *twin = plugfuncs->GMalloc(&world->memgroup, sizeof(*twin));
+	model_t *twin = plugfuncs->GMalloc(&owner->memgroup, sizeof(*twin));
 	memset(twin, 0, sizeof(*twin));
 	Q_strlcpy(twin->name, m->name, sizeof(twin->name));
 	twin->type = m->type;
 	twin->loadstate = MLS_LOADED;
-	VBSP_ScaledTwinTree(world, twin, pc, scale, mins, maxs);
+	VBSP_ScaledTwinTree(owner, twin, pc, scale, mins, maxs);
 	for (a = 0; a < 3; a++)
 	{	//the MDL's own bounds, scaled, and whatever of the hull reaches past them
 		twin->mins[a] = min(m->mins[a] * scale[a], mins[a]);
@@ -1259,7 +1258,7 @@ static model_t *VBSP_ScaledTwin(model_t *world, model_t *m, const struct vbsp_ph
 	return twin;
 }
 
-static struct vbsp_scaledhull_s *VBSP_ScaledHull(model_t *world, struct vbsp_scaledhull_s *cache, size_t *count,
+static struct vbsp_scaledhull_s *VBSP_ScaledHull(model_t *owner, struct vbsp_scaledhull_s *cache, size_t *count,
                                                  struct vbsp_woundhull_s *wound, size_t *nwound, int winding,
                                                  const struct vbsp_phypieces_s *pc, const vec3_t scale)
 {
@@ -1279,12 +1278,12 @@ static struct vbsp_scaledhull_s *VBSP_ScaledHull(model_t *world, struct vbsp_sca
 	if (!w->ok || !w->old.numledges)
 		return h;
 	ClearBounds(h->mins, h->maxs);
-	h->twin = VBSP_ScaledTwin(world, pc->m, &w->old, scale, h->mins, h->maxs);
+	h->twin = VBSP_ScaledTwin(owner, pc->m, &w->old, scale, h->mins, h->maxs);
 	if (w->wrapped && w->fix.numledges)
 	{	//mod_hl2.c's phyfixed, scaled (the render mesh it falls back to is not, so a hull with no unwrapped copy has none)
 		vec3_t fmins, fmaxs;
 		ClearBounds(fmins, fmaxs);
-		h->twin->phyfixed = VBSP_ScaledTwin(world, pc->m, &w->fix, scale, fmins, fmaxs);
+		h->twin->phyfixed = VBSP_ScaledTwin(owner, pc->m, &w->fix, scale, fmins, fmaxs);
 		AddPointToBounds(fmins, h->mins, h->maxs);
 		AddPointToBounds(fmaxs, h->mins, h->maxs);
 	}
@@ -9646,6 +9645,7 @@ static void VBSP_BuildBIHMain(void *ctx, void *unusedp, size_t unuseda, size_t u
 	int scaledwinding = 1;
 	struct bihleaf_s *sleaf = NULL;	//FTESurf Patch 2150: the second tree's leaves, one per scaled prop at most
 	size_t sleafs = 0;
+	model_t *stree = NULL;			//...and its model, whose own memgroup holds the twins and the tree
 	model_t **sprpmiss;	//FTESurf Patch 1604, one slot per prop like phyprobe
 	size_t sprpmisses = 0;
 	qboolean vbsp_dispwindtype = cvarfuncs->GetFloat("pm_sourceversion") >= 13;	//FTESurf Patch 1630: the exe knows BIH_TRIANGLE_REWOUND
@@ -9808,8 +9808,9 @@ static void VBSP_BuildBIHMain(void *ctx, void *unusedp, size_t unuseda, size_t u
 		scaledhull = plugfuncs->Malloc(sizeof(*scaledhull)*prv->numstaticprops);
 		woundhull = plugfuncs->Malloc(sizeof(*woundhull)*prv->numstaticprops);
 		sleaf = plugfuncs->Malloc(sizeof(*sleaf)*prv->numstaticprops);
+		stree = plugfuncs->GMalloc(&mod->memgroup, sizeof(*stree));
 		scaledwinding = hl2_phywinding ? hl2_phywinding->ival : 1;	//as mod_hl2.c reads it for the model's own tree
-		if (!scaledhull || !woundhull || !sleaf)
+		if (!scaledhull || !woundhull || !sleaf || !stree)
 		{
 			plugfuncs->Free(scaledhull);
 			plugfuncs->Free(woundhull);
@@ -9817,6 +9818,14 @@ static void VBSP_BuildBIHMain(void *ctx, void *unusedp, size_t unuseda, size_t u
 			scaledhull = NULL;
 			woundhull = NULL;
 			sleaf = NULL;
+			stree = NULL;
+		}
+		else
+		{
+			memset(stree, 0, sizeof(*stree));
+			Q_snprintfz(stree->name, sizeof(stree->name), "%s:scaledprops", mod->name);
+			stree->type = mod->type;
+			stree->loadstate = MLS_LOADED;
 		}
 	}
 	sprpmiss = prv->numstaticprops ? plugfuncs->Malloc(sizeof(*sprpmiss)*prv->numstaticprops) : NULL;
@@ -10000,10 +10009,10 @@ static void VBSP_BuildBIHMain(void *ctx, void *unusedp, size_t unuseda, size_t u
 				int a;
 				qboolean scaled = prv->staticprops[i].solid == 6;
 				for (a = 0; a < 3 && scaled; a++)
-					scaled = s[a] >= 1.0f/1024 && s[a] <= 64;
+					scaled = s[a] > 0 && s[a] <= 64;	//what VBSP_LoadStaticProps let the render use
 				if (scaled && !(s[0] == 1 && s[1] == 1 && s[2] == 1))
 				{
-					struct vbsp_scaledhull_s *h = pc->ok ? VBSP_ScaledHull(mod, scaledhull, &scaledhulls, woundhull, &woundhulls,
+					struct vbsp_scaledhull_s *h = pc->ok ? VBSP_ScaledHull(stree, scaledhull, &scaledhulls, woundhull, &woundhulls,
 					                                                      scaledwinding, pc, s) : NULL;
 					struct bihtransform_s *st = (h && h->twin) ? plugfuncs->GMalloc(&mod->memgroup, sizeof(*st)) : NULL;
 					if (st)
@@ -10079,26 +10088,19 @@ static void VBSP_BuildBIHMain(void *ctx, void *unusedp, size_t unuseda, size_t u
 		mod->scaledknown = true;
 		mod->scaledtree = NULL;
 		if (sleafs)
-		{	//the scaled hulls as a tree of their own, so the world's tree keeps its old shape for older pins; in the
-			//world's memgroup, lent as VBSP_ScaledTwinTree does
-			model_t *tree = plugfuncs->GMalloc(&mod->memgroup, sizeof(*tree));
-			memset(tree, 0, sizeof(*tree));
-			Q_snprintfz(tree->name, sizeof(tree->name), "%s:scaledprops", mod->name);
-			tree->type = mod->type;
-			tree->loadstate = MLS_LOADED;
-			ClearBounds(tree->mins, tree->maxs);
+		{	//the scaled hulls as a tree of their own, so the world's tree keeps its old shape for older pins
+			ClearBounds(stree->mins, stree->maxs);
 			for (i = 0; i < sleafs; i++)
 			{
-				AddPointToBounds(sleaf[i].mins, tree->mins, tree->maxs);
-				AddPointToBounds(sleaf[i].maxs, tree->mins, tree->maxs);
+				AddPointToBounds(sleaf[i].mins, stree->mins, stree->maxs);
+				AddPointToBounds(sleaf[i].maxs, stree->mins, stree->maxs);
 			}
-			tree->memgroup = mod->memgroup;
-			modfuncs->BIH_Build(tree, sleaf, sleafs);
-			mod->memgroup = tree->memgroup;
-			memset(&tree->memgroup, 0, sizeof(tree->memgroup));
-			mod->scaledtree = tree;
+			modfuncs->BIH_Build(stree, sleaf, sleafs);
+			mod->scaledtree = stree;
 		}
 	}
+	if (stree && mod->scaledtree != stree)
+		plugfuncs->GFreeAll(&stree->memgroup);	//nothing to publish (or an older exe): drop any twins built
 	plugfuncs->Free(sleaf);
 	if (scaledprops || scaledkept)
 		Con_Printf("%s: %u static props placed at a scale collide at it from mover 19 (%u model/scale hulls)%s\n",
@@ -15922,6 +15924,12 @@ static qboolean VBSP_LoadMap (model_t *mod, void *filein, size_t filelen)
 			hl2_bodyparts ? offsetof(model_t, vphysalt) : offsetof(model_t, geombase));
 		mod->archive = NULL;
 		mod->entities_raw = NULL;
+		if (vbsp_tail2150)
+		{	//FTESurf Patch 2150: the world's, not this submodel's (they are filled in later, but not by this copy)
+			mod->scaledtree = NULL;
+			mod->scaledprops = 0;
+			mod->scaledknown = false;
+		}
 		mod->submodelof = wmod;
 		Q_strncpyz(mod->publicname, name, sizeof(mod->publicname));
 		Q_snprintfz (mod->name, sizeof(mod->name), "*%i:%s", i, wmod->name);

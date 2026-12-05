@@ -803,9 +803,13 @@ qboolean Mod_PurgeModel(model_t	*mod, enum mod_purge_e ptype)
 	}
 	mod->farfixbrushes = 0;		//FTESurf Patch 1748: a reload by another loader must not inherit them
 	mod->farfixknown = false;
-	mod->scaledprops = 0;		//FTESurf Patch 2150: likewise (the tree went with memgroup)
+	if (mod->scaledtree)
+	{	//FTESurf Patch 2150: the struct is in memgroup; the tree, its twins and their trees in its own group
+		ZG_FreeGroup(&mod->scaledtree->memgroup);
+		mod->scaledtree = NULL;
+	}
+	mod->scaledprops = 0;		//likewise
 	mod->scaledknown = false;
-	mod->scaledtree = NULL;
 	mod->LightPointFold = NULL;	//FTESurf Patch 1717: the plugin's
 	if (mod->archive)
 	{

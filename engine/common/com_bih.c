@@ -176,8 +176,9 @@ static model_t *BIH_LeafModel (const struct bihdata_s *d, enum bihtype_e type, c
 		return NULL;
 	return d->mesh.model;
 }
-//FTESurf Patch 2150: the second tree a model's trace walks after its own, or NULL (gl_model.h, scaledtree).
-#define BIH_SCALEDTREE(m)	((!bih_oldscale && (m)->scaledtree && (m)->scaledtree->cnodes) ? (m)->scaledtree : NULL)
+//FTESurf Patch 2150: the second tree a model's trace walks after its own, or NULL (gl_model.h, scaledtree).  Only a
+//Source BSP's own model_t (the world, its submodels) is read: plugin-built twins may be an older plugin's shorter struct.
+#define BIH_SCALEDTREE(m)	((!bih_oldscale && ((m)->engineflags & MDLF_SOURCEBSP) && (m)->scaledtree && (m)->scaledtree->cnodes) ? (m)->scaledtree : NULL)
 #define NEVER_UPDATED	-9999	//Patch 492: Source's "no enter plane yet", where Quake 2 has -1
 /*static void BIH_ClipBoxToPlanes (struct bihtrace_s *fte_restrict tr, vec3_t plmins, vec3_t plmaxs, const mplane_t *plane, int numplanes, const q2csurface_t *surf)
 {
@@ -1473,12 +1474,13 @@ static void BIH_RecursiveTrace (struct bihtrace_s *fte_restrict tr, const struct
 
 			const struct bihtransform_s *ltr;
 			model_t *submod = BIH_LeafModel(&node->data, node->type, &ltr);
-
 #if defined(Q2BSPS) || defined(Q3BSPS)
 			q2cbrush_t *brushes;
 			unsigned int nb;
+#endif
 			if (!submod)
 				return;	//Patch 2150
+#if defined(Q2BSPS) || defined(Q3BSPS)
 			if (bih_phybrushes && (nb = BIH_PropBrushes(ltr, &brushes)))
 			{	//Patch 764: Source sweeps each convex piece of the hull, so the walls
 				//between pieces are inside the solid and no box outside it meets them.
@@ -1840,12 +1842,13 @@ static void BIH_RecursiveTest (struct bihtrace_s *fte_restrict tr, const struct 
 			vec3_t end_l;
 			const struct bihtransform_s *ltr;
 			model_t *submod = BIH_LeafModel(&node->data, node->type, &ltr);
-
 #if defined(Q2BSPS) || defined(Q3BSPS)
 			q2cbrush_t *brushes;
 			unsigned int nb;
+#endif
 			if (!submod)
 				return;	//Patch 2150
+#if defined(Q2BSPS) || defined(Q3BSPS)
 			if (bih_phybrushes && (nb = BIH_PropBrushes(ltr, &brushes)))
 			{	//Patch 764: must agree with BIH_RecursiveTrace about what is solid
 				unsigned int i;
@@ -3076,6 +3079,8 @@ qboolean BIH_HeldAirBoxEmpty(model_t *mod, const vec3_t mins, const vec3_t maxs)
 	int i;
 	if (!mod || mod->loadstate != MLS_LOADED || !(mod->engineflags & MDLF_SOURCEBSP) || !mod->cnodes)
 		return false;
+	if (mod->scaledtree)
+		return false;	//FTESurf Patch 2150: its scale-1 leaves do not bound the scaled hulls; no air claim on such a map
 #ifdef TERRAIN
 	if (mod->terrain)
 		return false;
@@ -3362,5 +3367,6 @@ void BIH_BuildAlias (model_t *mod, galiasinfo_t *meshes)
 		}
 	}
 	BIH_Build(mod, leafs, leaf-leafs);
+	BZ_Free(leafs);	//FTESurf Patch 2150: BIH_Build copies the leaves into its nodes; this leaked once per model load
 }
 #endif
