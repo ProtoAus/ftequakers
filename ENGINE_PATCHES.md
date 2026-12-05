@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2157 — Web replays: maps load through the map CDN, playback starts before the map (website only)
+
+**Problem.** The website's 3D replay page could not load maps served through the map CDN: the watch page's Content-Security-Policy did not list the redirect's final origin, so the browser blocked the BSP fetch and fell back to a folder prompt (public run 87367 on surf_centipedes). Playback also waited for the whole map, and missing textures were hard to read.
+
+**Change.** The static and Flask watch-page policies allow the map CDN beside the existing download origin and R2 endpoint; other routes keep their policy. The run and its track load alongside the map: the overhead route, speed and HUD readouts and seeking work before the BSP arrives, after a failed BSP or without WebGL, and the time and camera carry over when 3D starts. A viewer can choose a World of Surf install, gamedir or maps folder, or the matching `.bsp`, and optionally Steam texture folders; nothing is uploaded or scanned. Missing materials draw as patterned tiles coloured from the BSP's reflectivity or WOS's `scripts/matcolours.txt`.
+
+**Verified.** Viewer typecheck and build; content check (Steam library paths, WOS override, filename matching, VTF patterns, stand-ins without Steam assets); `surfd/test_web.py` 0 failures; `tools/test_site_routes.py` 9/9; Chromium and Firefox audits against the live map CDN: route playback and seek with the map held, then 3D with 6 zones and the chase camera at the same time. `surfd/test_web.py` rerun on main 5 Dec 2026: 0 failures. Not live: the site needs a backend generation and the authenticated nginx snippet. Developed by ZenWolf on WorldofSurf 6db21104; landed 5 Dec 2026 (worldofsurf-47).
+
 ## Patch 2153 — GoldSrc Studio models draw as models; faster Cyberwave
 
 **Problem.** Imported GoldSrc maps place most props, including the ramps on Demise and Cyberwave, as `env_sprite` entities that name a `.mdl` Studio model. CSQC treated them as Source sprite materials and drew none of them (0 of 210 on Demise, 0 of 250 on Cyberwave). Cyberwave's 49 Studio-model `func_train`s were never precached or moved. Studio models were also rebuilt every frame, so Cyberwave's start view spent about 21 ms per frame in opaque draws.
