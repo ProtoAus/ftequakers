@@ -1027,6 +1027,7 @@ cvar_t r_portalmaxviews						= CVARFD ("r_portalmaxviews", "2", CVAR_ARCHIVE, "H
    responsible for a wrong PICTURE is the same as for a crash: remove one stage
    at a time and look.  This found the answer in one launch after four spent
    reading the code, and it is kept for the next time a backend disagrees. */
+cvar_t r_portal_aperturecull				= CVARD  ("r_portal_aperturecull", "8", "FTESurf Patch 2151: a portal door's far view culls to the door's rectangle on screen, grown by this many pixels: only that part of its image is ever seen. 0 = the whole screen, as before Patch 2151.");
 cvar_t r_portaldebug						= CVARD  ("r_portaldebug", "0", "Portal rendering bisect. 0 normal. 1 skip the recursed scene (aperture drawn but empty). 2 skip the depth mask that protects a portal's contents. 3 skip the inner mask that hides other portals from this one's scene. 4 skip Patch 220's rebuild-after-recursion, restoring the pre-220 submit.");
 /* FTESurf Patch 208.  FTE paints a portal's far scene over the whole screen and
    trusts the world to repaint everywhere but the hole; where that repaint fails,
@@ -1214,6 +1215,13 @@ void GLRenderer_Init(void)
 	Cvar_Register (&r_portalonly, GLRENDEREROPTIONS);
 	Cvar_Register (&r_portalmaxviews, GLRENDEREROPTIONS);
 	Cvar_Register (&r_portaldebug, GLRENDEREROPTIONS);
+	Cvar_Register (&r_portal_aperturecull, GLRENDEREROPTIONS);	//FTESurf Patch 2151
+#ifdef GLQUAKE
+	{
+		extern void R_PortalApertureStats_f(void);
+		Cmd_AddCommand ("r_portal_aperturestats", R_PortalApertureStats_f);
+	}
+#endif
 	Cvar_Register (&r_portalscissor, GLRENDEREROPTIONS);
 	Cvar_Register (&r_portalfbo, GLRENDEREROPTIONS);	//FTESurf Patch 210
 	Cvar_Register (&r_portalareas, GLRENDEREROPTIONS);	//FTESurf Patch 287

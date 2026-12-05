@@ -1709,6 +1709,100 @@ qboolean R_SourceRefractIntoAir(const refdef_t *outer, const batch_t *batch, int
 		(flags & SHADER_HASREFRACTDEPTH) && !(flags & (SHADER_HASPORTAL|SHADER_HASRIPPLEMAP));
 }
 
+/*FTESurf Patch 2151: a portal door's far view culls to the door's rectangle on screen.
+  The far view drew everything in the far eye's whole frustum (upstream's "we can probably scissor a smaller frusum"),
+  but its image is only ever seen through the aperture: it is drawn into a screen-sized target the door samples at its
+  own screen position (or straight into the framebuffer behind the door's depth mask), with the outer view's projection.
+  So its four side planes are rebuilt through the aperture's screen rectangle (every mesh vertex, grown by
+  r_portal_aperturecull pixels), which the world walk, the HL2 plugin's leaf/prop culls and the entity culls all read.
+  Left alone when a vertex is at or behind the outer eye, the far view has a projection of its own, or the rectangle is
+  the whole screen.*/
+extern cvar_t r_portal_aperturecull;
+extern int SignbitsForPlane (mplane_t *out);
+static struct
+{
+	unsigned int views, culled, off, mesh, proj, behind, whole;
+	double area;	//sum of the culled rectangles' share of the screen
+} r_apstats;
+void R_PortalApertureStats_f(void)
+{
+	Con_Printf("r_portal_aperturecull %g: %u door views, %u culled (mean rectangle %.1f%% of the screen); kept whole: %u off, %u no mesh, %u other projection, %u vertex behind the eye, %u rectangle is the screen\n",
+		r_portal_aperturecull.value, r_apstats.views, r_apstats.culled, r_apstats.culled ? 100 * r_apstats.area / r_apstats.culled : 0,
+		r_apstats.off, r_apstats.mesh, r_apstats.proj, r_apstats.behind, r_apstats.whole);
+	memset(&r_apstats, 0, sizeof(r_apstats));
+}
+static void R_PortalApertureFrustum(batch_t *batch, const refdef_t *outer, float *vmat)
+{
+	float mvp[16], v[4], c[4], k[4], scale, mx, my;
+	float x0 = 1, x1 = -1, y0 = 1, y1 = -1;
+	int m, i, j;
+	mesh_t *mesh;
+	entity_t *e = batch->ent;
+	mplane_t *p;
+
+	r_apstats.views++;
+	if (r_portal_aperturecull.value <= 0 || (r_novis.ival & 4) || r_refdef.frustum_numplanes < 4)
+		{ r_apstats.off++; return; }
+	if (!batch->mesh || batch->meshes <= batch->firstmesh || outer->pxrect.width < 2 || outer->pxrect.height < 2)
+		{ r_apstats.mesh++; return; }
+	if (memcmp(outer->m_projection_std, r_refdef.m_projection_std, sizeof(outer->m_projection_std)))
+		{ r_apstats.proj++; return; }
+	scale = (e && e != &r_worldentity && e->scale > 0) ? e->scale : 1;
+	Matrix4_Multiply(outer->m_projection_std, outer->m_view, mvp);
+	for (m = batch->firstmesh; m < batch->meshes; m++)
+	{
+		mesh = batch->mesh[m];
+		if (!mesh || !mesh->xyz_array || !mesh->numvertexes)
+			{ r_apstats.mesh++; return; }
+		for (i = 0; i < mesh->numvertexes; i++)
+		{
+			if (!e || e == &r_worldentity)
+				VectorCopy(mesh->xyz_array[i], v);
+			else
+				for (j = 0; j < 3; j++)
+					v[j] = e->origin[j] + scale * (mesh->xyz_array[i][0]*e->axis[0][j] + mesh->xyz_array[i][1]*e->axis[1][j] + mesh->xyz_array[i][2]*e->axis[2][j]);
+			v[3] = 1;
+			Matrix4x4_CM_Transform4(mvp, v, c);
+			if (c[3] < 1)
+				{ r_apstats.behind++; return; }	//at or behind the outer eye: the aperture may fill the screen
+			x0 = min(x0, c[0] / c[3]);
+			x1 = max(x1, c[0] / c[3]);
+			y0 = min(y0, c[1] / c[3]);
+			y1 = max(y1, c[1] / c[3]);
+		}
+	}
+	mx = 2 * r_portal_aperturecull.value / outer->pxrect.width;
+	my = 2 * r_portal_aperturecull.value / outer->pxrect.height;
+	x0 = max(-1, x0 - mx);
+	x1 = min(1, x1 + mx);
+	y0 = max(-1, y0 - my);
+	y1 = min(1, y1 + my);
+	if (x0 >= x1 || y0 >= y1 || (x0 <= -1 && x1 >= 1 && y0 <= -1 && y1 >= 1))
+		{ r_apstats.whole++; return; }
+	r_apstats.culled++;
+	r_apstats.area += (x1 - x0) * (y1 - y0) / 4;
+
+	//R_SetFrustum's planes 0-3 (x <= w, x >= -w, y <= w, y >= -w) through the rectangle, for the far view's matrices
+	Matrix4_Multiply(r_refdef.m_projection_std, vmat, mvp);
+	for (i = 0; i < 4; i++)
+	{
+		float b = (i == 0) ? x1 : (i == 1) ? x0 : (i == 2) ? y1 : y0;
+		float sgn = (i & 1) ? -1 : 1;	//right/top: b*w - x;  left/bottom: x - b*w
+		int r = i / 2;
+		for (j = 0; j < 4; j++)
+			k[j] = sgn * (b * mvp[j*4+3] - mvp[j*4+r]);
+		p = &r_refdef.frustum[i];
+		scale = DotProduct(k, k);
+		if (scale <= 0)
+			continue;
+		scale = 1 / sqrt(scale);
+		VectorScale(k, scale, p->normal);
+		p->dist = -k[3] * scale;
+		p->type = PLANE_ANYZ;
+		p->signbits = SignbitsForPlane(p);
+	}
+}
+
 float r_portalproj[16];	//FTESurf Patch 1475: the projection the last portal view rendered with (a mirror's is oblique)
 qboolean GLR_DrawPortal(batch_t *batch, batch_t **blist, batch_t *depthmasklist[2], int portaltype)
 {
@@ -1722,6 +1816,7 @@ qboolean GLR_DrawPortal(batch_t *batch, batch_t **blist, batch_t *depthmasklist[
 	mesh_t *mesh;
 	pvsbuffer_t newvis;
 	float ivmat[16], trmat[16];
+	qboolean seamless = false;	//FTESurf Patch 2151: a door's far view, seen only through the door
 
 	if (!GLR_PortalPlane(batch, &plane, &mesh))
 		return false;
@@ -1918,6 +2013,7 @@ qboolean GLR_DrawPortal(batch_t *batch, batch_t **blist, batch_t *depthmasklist[
 
 				if (Cvar_Get("temp_useplaneclip", "1", 0, "temp")->ival)
 					portaltype = 1;	//make sure the near clipplane is used.
+				seamless = true;
 				break;
 			}
 		}
@@ -1959,6 +2055,7 @@ qboolean GLR_DrawPortal(batch_t *batch, batch_t **blist, batch_t *depthmasklist[
 			plane.dist = -oplane.dist + trmat[12]*oplane.normal[0] + trmat[13]*oplane.normal[1] + trmat[14]*oplane.normal[2];
 
 			portaltype = 1;	//make sure the near clipplane is used.
+			seamless = true;
 			break;
 		}
 
@@ -2020,6 +2117,7 @@ qboolean GLR_DrawPortal(batch_t *batch, batch_t **blist, batch_t *depthmasklist[
 				plane.dist = -oplane.dist + trmat[12]*oplane.normal[0] + trmat[13]*oplane.normal[1] + trmat[14]*oplane.normal[2];
 				portaltype = 1;
 			}
+			seamless = true;
 			break;
 		}
 		//fixme: q3 gamecode has explicit mirrors. we 'should' just ignore the surface if we've not seen it yet.
@@ -2051,6 +2149,8 @@ qboolean GLR_DrawPortal(batch_t *batch, batch_t **blist, batch_t *depthmasklist[
 	}
 */	//fixme: we can probably scissor a smaller frusum
 	R_SetFrustum (r_refdef.m_projection_std, vmat);
+	if (seamless)
+		R_PortalApertureFrustum(batch, &oldrefdef, vmat);	//FTESurf Patch 2151
 	if (r_refdef.frustum_numplanes < MAXFRUSTUMPLANES)
 	{
 		extern int SignbitsForPlane (mplane_t *out);
