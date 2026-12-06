@@ -2049,6 +2049,91 @@ static int GLBE_ReflectMSAA_Samples(void)
 #endif
 }
 
+/*FTESurf Patch 2198: a refractive model pane copies only what it can sample. The plugin's vmt/refract reads the copy at
+  its own screen position plus at most $refractamount (REFRAMOUNT, or REFRSINE's largest; 0 with NOWARP) in each axis, and
+  BLUR adds 1.5/512, so the pane's projected bounds grown by that (and 2 px) hold every texel it reads; the rest of the
+  copy may be stale. surf_pantheon's glass props (refractamount 0.01) took a whole-screen MSAA resolve and copy each,
+  half the map's batch GPU time. Anything else, a vertex at or behind the eye, or a rectangle near the screen's size
+  copies the whole screen as before.*/
+static cvar_t r_refract_copyrect = CVARFD("r_refract_copyrect", "1", CVAR_NOTFROMSERVER,
+	"FTESurf Patch 2198: a refractive model pane (Source's Refract on a prop) copies and resolves only the part of the screen its refraction can read. 0 copies the whole screen for every pane.");
+static qboolean GLBE_PaneCopyRect(int vwidth, int vheight, int *rx, int *ry, int *rw, int *rh)
+{
+	const batch_t *b = shaderstate.curbatch;
+	const shader_t *sh = shaderstate.curshader;
+	const program_t *prog;
+	const entity_t *e;
+	const char *n, *a;
+	char *end;
+	float amount, mvp[16], v[4], c[4], x0 = 1, x1 = -1, y0 = 1, y1 = -1, mx, my, scale, lo, hi;
+	int i, j, px0, px1, py0, py1;
+
+	if (!r_refract_copyrect.ival || !b || b == &shaderstate.dummybatch || !sh || !sh->numpasses || shaderstate.force2d)
+		return false;
+	e = b->ent;
+	if (!e || e == &r_worldentity || !e->model || e->model->type == mod_brush)
+		return false;	//model panes only: world and brush panes share one copy per view (Patch 895)
+	if (e->flags & (RF_WEAPONMODEL|RF_DEPTHHACK))
+		return false;	//a viewmodel is drawn with its own projection: its world bounds say nothing about the screen
+	if (VectorCompare(e->model->mins, e->model->maxs))
+		return false;
+	prog = sh->prog ? sh->prog : sh->passes[0].prog;
+	if (!prog || !prog->name || strncmp(prog->name, "vmt/refract", 11))
+		return false;
+	n = prog->name + 11;
+	if (!strncmp(n, "anim", 4))
+		n += 4;
+	if (*n && *n != '#')
+		return false;	//vmt/refractflat and the rest: not this sampling
+	if (strstr(n, "#NOWARP"))
+		amount = 0;
+	else if ((a = strstr(n, "#REFRSINE=")))
+	{
+		lo = strtod(a + 10, &end);
+		hi = (*end == ',') ? strtod(end + 1, NULL) : lo;
+		amount = max(fabs(lo), fabs(hi));
+	}
+	else if ((a = strstr(n, "#REFRAMOUNT=")))
+		amount = fabs(strtod(a + 12, NULL));
+	else
+		amount = 2;	//refract.glsl's default
+	if (!(amount < 0.25))
+		return false;
+
+	scale = (e->scale > 0) ? e->scale : 1;
+	Matrix4_Multiply(r_refdef.m_projection_std, r_refdef.m_view, mvp);
+	for (i = 0; i < 8; i++)
+	{
+		vec3_t p = {(i&1) ? e->model->maxs[0] : e->model->mins[0], (i&2) ? e->model->maxs[1] : e->model->mins[1], (i&4) ? e->model->maxs[2] : e->model->mins[2]};
+		for (j = 0; j < 3; j++)
+			v[j] = e->origin[j] + scale * (p[0]*e->axis[0][j] + p[1]*e->axis[1][j] + p[2]*e->axis[2][j]);
+		v[3] = 1;
+		Matrix4x4_CM_Transform4(mvp, v, c);
+		if (c[3] < 1)
+			return false;	//at or behind the eye: the pane may fill the screen
+		x0 = min(x0, c[0] / c[3]);
+		x1 = max(x1, c[0] / c[3]);
+		y0 = min(y0, c[1] / c[3]);
+		y1 = max(y1, c[1] / c[3]);
+	}
+	//refract.glsl samples at (1 + ndc) / 2 of the copy, so its pixels are the framebuffer's
+	mx = (amount + 2.0f/512) * vwidth + 2;
+	my = (amount + 2.0f/512) * vheight + 2;
+	px0 = bound(0, (int)floor((x0 + 1) * 0.5f * vwidth - mx), vwidth);
+	px1 = bound(0, (int)ceil((x1 + 1) * 0.5f * vwidth + mx), vwidth);
+	py0 = bound(0, (int)floor((y0 + 1) * 0.5f * vheight - my), vheight);
+	py1 = bound(0, (int)ceil((y1 + 1) * 0.5f * vheight + my), vheight);
+	if (px1 <= px0 || py1 <= py0)
+		return false;
+	if ((double)(px1 - px0) * (py1 - py0) > 0.85 * vwidth * vheight)
+		return false;	//nearly the screen: one copy call either way
+	*rx = px0;
+	*ry = py0;
+	*rw = px1 - px0;
+	*rh = py1 - py0;
+	return true;
+}
+
 static void T_Gen_CurrentRender(int tmu, qboolean pane)
 {
 	int vwidth, vheight;
@@ -2056,6 +2141,7 @@ static void T_Gen_CurrentRender(int tmu, qboolean pane)
 	int pheight = vid.fbpheight;
 	GLenum fmt;
 	qboolean msread;
+	int rx, ry, rw, rh;	//FTESurf Patch 2198
 	//FTESurf Patch 866: bind the last copy rather than leave the unit holding whatever it had.
 	if (r_refdef.recurse)
 	{
@@ -2109,6 +2195,17 @@ static void T_Gen_CurrentRender(int tmu, qboolean pane)
 		qglGenTextures(1, &shaderstate.temptexture->num);
 	}
 	GL_MTBind(tmu, GL_TEXTURE_2D, shaderstate.temptexture);
+	if (be_currentw == vwidth && be_currenth == vheight && be_currentfmt == fmt &&
+		GLBE_PaneCopyRect(vwidth, vheight, &rx, &ry, &rw, &rh))
+	{	//FTESurf Patch 2198: a refractive model pane's own rectangle, into the storage already there
+		if (!shaderstate.force2d)
+			r_vs_copies++, r_vs_copypixels += (double)rw * rh;
+		msread = GLBE_SceneMSAA_ReadBegin(rx, ry, rw, rh, false);
+		qglCopyTexSubImage2D(GL_TEXTURE_2D, 0, rx, ry, rx, ry, rw, rh);
+		if (msread)
+			GLBE_SceneMSAA_ReadEnd();
+		return;
+	}
 	if (!shaderstate.force2d)	//FTESurf Patch 878: r_viewstats counts the scene's
 		r_vs_copies++, r_vs_copypixels += (double)vwidth * vheight;
 	msread = GLBE_SceneMSAA_ReadBegin(0, 0, vwidth, vheight, false);	//FTESurf Patch 1260
@@ -2777,6 +2874,7 @@ void GLBE_Init(void)
 {
 	Cvar_Register(&r_gl_midframeflush, "Graphical Nicaties");	//FTESurf Patch 2147
 	Cvar_Register(&r_gl_midframeflush_batches, "Graphical Nicaties");	//FTESurf Patch 2165
+	Cvar_Register(&r_refract_copyrect, "Graphical Nicaties");	//FTESurf Patch 2198
 	Cmd_AddCommand("r_gl_midframeflush_stats", BE_MidFrameFlushStats_f);
 #ifdef RTLIGHTS
 	Cvar_Register(&r_gl_rt_lightgroups, "Realtime Lighting");

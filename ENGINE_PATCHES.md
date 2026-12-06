@@ -1,5 +1,28 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2198 — A refractive prop copies only the part of the screen it can refract (OpenGL)
+
+**Problem.** Round 5's per-shader GPU census (local timers) of surf_pantheon. Its Refract glass props (`models/props/surf_pantheon/glass.vmt`, `$refractamount 0.01`) took 0.49 ms of GPU a frame for under 4 draws: 53% of the map's whole batch GPU time, up to 1.7 ms in its heaviest stretch. Each model pane takes a fresh copy of the screen before it draws, as Source's do (Patch 1268/895). That is a whole-screen MSAA resolve plus a whole-screen copy: 4.3 copies a frame, 9.95 Mpx.
+
+**Change.**
+- The plugin's `vmt/refract` (and `refractanim`) reads the copy at its own screen position plus at most `$refractamount` in each axis (`refract.glsl`: `rc = sc + tn.xy * nrm.a * amount`, `|tn.xy| <= 1`, `nrm.a <= 1`). REFRSINE reads at most its larger end, NOWARP nothing more, and BLUR adds 1.5/512.
+- So `T_Gen_CurrentRender` now resolves and copies, for a model pane drawn with it, only the pane's projected bounds grown by that margin plus 2/512 and 2 px. The amount comes from the program's own `#REFRAMOUNT=` / `#REFRSINE=` / `#NOWARP`.
+- The rest of the copy may hold an earlier picture, which this draw never reads.
+- These keep the whole-screen copy:
+  - world and brush panes (they share one copy per view);
+  - every other `$currentrender` user (water, particles, scripted shaders);
+  - viewmodels, which have their own projection;
+  - a bounds corner at or behind the eye;
+  - a rectangle over 85% of the screen;
+  - the first copy after a size or format change.
+- `r_refract_copyrect 0` restores the whole-screen copy (not saved). r_viewstats' copy megapixels count the rectangles.
+
+**Verified.**
+- Rig: surf_pantheon, max effects, 1920x1200, 4x MSAA, RTX 2080 SUPER, NVIDIA 620.85.02.
+- Paused at 6 replay times, rectangles off / on / off again. On against off differs in 0.49-0.95% of pixels (6.8% at 24 s, where water and particles animate), inside off against off at every pose (0.59-0.87%, 7.5%).
+- During the on periods: 8.29 Mpx for 9 copies at 12 s (20.7 whole), 2.75 for 6 at 24 s (13.8), 0.21 for 1 at 48 s (2.3). Poses where the glass fills the screen copy it whole, as before.
+- Timing: r_refract_copyrect switched 0/1 every second inside one surf_pantheon replay, two runs with the order swapped, route-matched: **+9.9% +- 2.2% FPS** (95%, 68 windows).
+
 ## Patch 2197 — r_pipelinehud: how frames reach the screen, and where their time goes (engine)
 
 **Problem.** Lex: "some sort of hud/overlay telling us exactly which rendering/pipeline/mode opengl/vk explicit mode on/off, calculated input latency / refresh delay / sync delay ... anything we could use to diagnose these problems in the future". Round 5 had just found a cause that nothing on screen could show: his labwc ran with `WLR_RENDER_NO_EXPLICIT_SYNC=1`, an old NVIDIA leak workaround. Without explicit sync, NVIDIA's egl-wayland2 waits for the GPU at every swap, and on surf_fairy that cost 23% of the frame rate.
