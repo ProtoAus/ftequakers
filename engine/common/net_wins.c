@@ -82,7 +82,20 @@ FTE_ALIGN(4) qbyte		net_message_buffer[MAX_OVERALLMSGLEN];
 #ifdef HAVE_SERVER
 static cvar_t	net_enable_kexlobby			= CVARD("net_enable_"KEXLOBBY,			"0", "If enabled, accept connection requests from the quake2-remaster engine on our listening udp ports.\nNote that this defaults to disabled due to it being highly vulnerable to applification attacks.");
 #endif
+#ifdef HAVE_CLIENT
+//FTESurf Patch 2089: the client side of the same transport, off until the player turns it on. Servers, maps and gamecode cannot set it.
+static cvar_t	cl_q2e_enable				= CVARFD("cl_q2e_enable",				"0", CVAR_ARCHIVE|CVAR_NOTFROMSERVER, "Allows connections to Quake II rerelease LAN servers: the connectq2e command, "KEXLOBBY":// addresses, a redirect to one, and the "KEXLOBBY" probe on Quake II connects.\n0: off (default); such connections are refused, never tried as plain udp. 1: on.\nOnly you can set this.");
 #endif
+#endif
+
+qboolean CL_Q2EAllowed(void)
+{	//FTESurf Patch 2089
+#if defined(HAVE_CLIENT) && defined(KEXLOBBY)
+	return !!cl_q2e_enable.ival;
+#else
+	return false;
+#endif
+}
 
 //#if !defined(HAVE_SERVER) && !defined(MASTERONLY)
 //	#undef HAVE_HTTPSV
@@ -5179,6 +5192,8 @@ static struct dtlspeer_s *NET_KexLobby_Create(ftenet_connections_t *col, netadr_
 	struct dtlspeer_s *peer;
 	if (to->prot != NP_DGRAM || to->type==NA_LOOPBACK)	//FIXME: allow this to be layered over dtls...
 		return NULL;
+	if (!col->islisten && !CL_Q2EAllowed())	//FTESurf Patch 2089: the client makes no q2e peer unless the player turned q2e on
+		return NULL;
 	for (peer = col->dtls; peer; peer = peer->next)
 	{
 		if (NET_CompareAdr(&peer->addr, to))
@@ -5244,7 +5259,7 @@ qboolean NET_KexLobby_CheckInbound(ftenet_connections_t *col)
 	}
 #endif
 #ifdef HAVE_CLIENT
-	if (!col->islisten)
+	if (!col->islisten && CL_Q2EAllowed())	//FTESurf Patch 2089: with q2e off, the client reads these as any other packet and never switches to q2e
 	{
 		if (((buf[0]<<4)|(buf[1]>>4)) == net_message.cursize && (buf[1]&15)==0 && buf[2] == KEXLAN_NEWCONNECTION && net_message.cursize == 3+strlen(KEXLAN_SHAMELESSSELFPROMOMAGIC)+1)
 		if (!memcmp(buf+3, KEXLAN_SHAMELESSSELFPROMOMAGIC, strlen(KEXLAN_SHAMELESSSELFPROMOMAGIC)))
@@ -9630,6 +9645,11 @@ qboolean NET_EnsureRoute(ftenet_connections_t *collection, char *routename, cons
 		return false;
 #ifdef KEXLOBBY
 	case NP_KEXLAN:
+		if (collection && !collection->islisten && !CL_Q2EAllowed())
+		{	//FTESurf Patch 2089: no q2e route from the client unless the player turned q2e on (callers report it)
+			Con_DPrintf("%s: "CL_Q2E_OFF_TEXT"\n", routename?routename:"route");
+			return false;
+		}
 		adr->prot = NP_DGRAM;
 		if (NET_EnsureRoute(collection, routename, peerinfo, adrstring, adr, outgoing))
 		{
@@ -10518,6 +10538,9 @@ void NET_Init (void)
 #endif
 #if defined(HAVE_SERVER) && defined(KEXLOBBY)
 	Cvar_Register(&net_enable_kexlobby, "networking");
+#endif
+#if defined(HAVE_CLIENT) && defined(KEXLOBBY)
+	Cvar_Register(&cl_q2e_enable, "networking");
 #endif
 
 

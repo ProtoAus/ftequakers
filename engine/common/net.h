@@ -156,6 +156,10 @@ struct dtlspeercred_s;
 qboolean	NET_EnsureRoute(struct ftenet_connections_s *collection, char *routename, const struct dtlspeercred_s *peerinfo, const char *adrstring, netadr_t *adr, qboolean outgoing);
 void		NET_TerminateRoute(struct ftenet_connections_s *collection, netadr_t *adr);
 void		NET_PrintConnectionsStatus(struct ftenet_connections_s *collection);
+//FTESurf Patch 2089: the client uses the Quake II rerelease LAN transport (q2e://, connectq2e, NP_KEXLAN) only when the player
+//sets cl_q2e_enable 1. Always false in a build without client q2e support. A server's own net_enable_q2e is separate.
+qboolean	CL_Q2EAllowed(void);
+#define CL_Q2E_OFF_TEXT "q2e connections are off; set cl_q2e_enable 1 to allow"
 
 enum addressscope_e
 {
