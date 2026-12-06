@@ -52,6 +52,7 @@ typedef struct vpk_s
 
 	void		*mutex;
 	vfsfile_t	*handle;
+	qofs_t rawsize;
 	unsigned int filepos;	//the pos the subfiles left it at (to optimize calls to vfs_seek)
 	int references;	//seeing as all vfiles from a pak file use the parent's vfsfile, we need to keep the parent open until all subfiles are closed.
 
@@ -115,7 +116,8 @@ static void QDECL FSVPK_ClosePath(searchpathfuncs_t *handle)
 		return;	//not free yet
 
 
-	VFS_CLOSE (pak->handle);
+	if (pak->handle)
+		VFS_CLOSE(pak->handle);
 
 	Sys_DestroyMutex(pak->mutex);
 	for (i = 0; i < pak->numfragments; i++)
@@ -390,7 +392,7 @@ static void QDECL FSVPK_ReadFile(searchpathfuncs_t *handle, flocation_t *loc, ch
 	VFS_CLOSE(f);
 }
 
-static unsigned int FSVPK_WalkTree(vpk_t *vpk, const char *start, const char *end)
+static unsigned int FSVPK_WalkTree(vpk_t *vpk, const char *start, const char *end, qboolean visualonly)
 {	//the weird arrangement of these files is presumably an indicator of how source handles its file types.
 	const char *ext, *path, *name;
 	const dvpkfile_t *file;
@@ -401,12 +403,14 @@ static unsigned int FSVPK_WalkTree(vpk_t *vpk, const char *start, const char *en
 		ext = start;
 		if (!*ext)
 		{
-			start++;
-			break;
+			return !visualonly || start + 1 == end ? files : 0;
 		}
-		if (ext[0] == ' ' && !ext[1])
+		start = memchr(start, 0, end - start);
+		if (!start)
+			return 0;
+		if (start - ext == 1 && *ext == ' ')
 			ext = "";
-		start += strlen(start)+1;
+		start++;
 		while(start < end)
 		{	//paths
 			path = start;
@@ -415,9 +419,12 @@ static unsigned int FSVPK_WalkTree(vpk_t *vpk, const char *start, const char *en
 				start++;
 				break;
 			}
-			if (path[0] == ' ' && !path[1])
+			start = memchr(start, 0, end - start);
+			if (!start)
+				return 0;
+			if (start - path == 1 && *path == ' ')
 				path = "";
-			start += strlen(start)+1;
+			start++;
 			while(start < end)
 			{	//names
 				name = start;
@@ -426,18 +433,27 @@ static unsigned int FSVPK_WalkTree(vpk_t *vpk, const char *start, const char *en
 					start++;
 					break;
 				}
-				if (name[0] == ' ' && !name[1])
+				start = memchr(start, 0, end - start);
+				if (!start)
+					return 0;
+				if (start - name == 1 && *name == ' ')
 					name = "";
-				start += strlen(start)+1;
+				if ((size_t)(end - ++start) < sizeof(*file))
+					return 0;
 
 				file = (const dvpkfile_t*)start;
 				preloadsize = (file->preloadsize[0]<<0) | (file->preloadsize[1]<<8);
-				start += sizeof(*file)+preloadsize;
-				if (start > end)
-					return 0;	//truncated...
+				if ((size_t)(end - start) < sizeof(*file) + preloadsize)
+					return 0;
+				start += sizeof(*file) + preloadsize;
 				if (file->sentinel[0] != 0xff || file->sentinel[1] != 0xff)
 					return 0;	//sentinel failure
-//				Con_Printf("Found file %s%s%s%s%s\n", path, *path?"/":"", name, *ext?".":"", ext);
+				// Sibling-game packs are visual fallbacks, not a source of maps, models,
+				// scripts or collision. Only expose VMT/VTF files below materials/.
+				if (visualonly && ((Q_strcasecmp(path, "materials") && Q_strncasecmp(path, "materials/", 10)) ||
+					(Q_strcasecmp(ext, "vmt") && Q_strcasecmp(ext, "vtf")) ||
+					strstr(path, "..") || strchr(path, '\\') || strpbrk(name, "/\\")))
+					continue;
 				if (!vpk)
 					files++;
 				else if (files < vpk->numfiles)
@@ -456,7 +472,25 @@ static unsigned int FSVPK_WalkTree(vpk_t *vpk, const char *start, const char *en
 			}
 		}
 	}
-	return files;
+	return visualonly ? 0 : files;
+}
+
+static qboolean FSVPK_HasVisualPayload(const vpk_t *pak, const dvpkfile_t *file)
+{
+	unsigned int frag = file->archiveindex[0] | (file->archiveindex[1] << 8);
+	qofs_t offset = (unsigned int)file->archiveoffset[0] | ((unsigned int)file->archiveoffset[1] << 8) |
+		((unsigned int)file->archiveoffset[2] << 16) | ((unsigned int)file->archiveoffset[3] << 24);
+	qofs_t bytes = (unsigned int)file->archivesize[0] | ((unsigned int)file->archivesize[1] << 8) |
+		((unsigned int)file->archivesize[2] << 16) | ((unsigned int)file->archivesize[3] << 24);
+	qofs_t size;
+
+	if (frag == 0x7fff)
+		size = pak->rawsize;
+	else if (frag < pak->numfragments && pak->fragments[frag])
+		size = pak->fragments[frag]->rawsize;
+	else
+		return false;
+	return bytes ? offset <= size && bytes <= size - offset : file->preloadsize[0] || file->preloadsize[1];
 }
 
 searchpathfuncs_t *QDECL FSVVPK_LoadArchive(vfsfile_t *file, searchpathfuncs_t *parent, const char *filename, const char *desc, const char *prefix);
@@ -483,18 +517,22 @@ static searchpathfuncs_t *QDECL FSVPK_LoadArchive (vfsfile_t *file, searchpathfu
 	unsigned int	frag;
 	unsigned int tablesize;
 	size_t			treestart = 0;	//FTESurf Patch 181: where the tree begins, so the data section after it can be located
+	// Private mode used by the native HL2 sibling fallback; an older plugin refuses it.
+	qboolean visualonly = prefix && !strcmp(prefix, ":ftesurf-hl2-visual:");
 
 	packhandle = file;
 	if (packhandle == NULL)
 		return NULL;
 
-	if (prefix && *prefix)
-		return NULL;	//not supported at this time
+	if ((prefix && *prefix && !visualonly) || (visualonly && !parent))
+		return NULL;
 
+	memset(&header, 0, sizeof(header));
 	read = VFS_READ(packhandle, &header, sizeof(header));
 	header.magic = LittleLong(header.magic);
 	header.version = LittleLong(header.version);
 	header.tablesize = LittleLong(header.tablesize);
+	header.filedatasize = LittleLong(header.filedatasize);
 
 	header.filedatasize = LittleLong(header.filedatasize);
 	header.archivemd5size = LittleLong(header.archivemd5size);
@@ -504,6 +542,9 @@ static searchpathfuncs_t *QDECL FSVPK_LoadArchive (vfsfile_t *file, searchpathfu
 	if (read < 12 || header.magic != 0x55aa1234 || header.tablesize <= 0)
 	{	//this will include the non-dir files too.
 //		Con_Printf("%s is not a vpk\n", desc);
+
+		if (visualonly)
+			return NULL;
 
 		/* HACK: pre 2009 Left4Dead */
 		if (header.magic == 7630198) {
@@ -515,7 +556,7 @@ static searchpathfuncs_t *QDECL FSVPK_LoadArchive (vfsfile_t *file, searchpathfu
 			return FSVVPK_LoadArchive(file, parent, filename, desc, prefix);
 		}
 	} else {
-		i = LittleLong(header.version);
+		i = header.version;
 		if (i == 2)
 			treestart = 7*sizeof(int);	//already there -- the header read above consumed exactly this much
 		else if (i == 1)
@@ -528,10 +569,17 @@ static searchpathfuncs_t *QDECL FSVPK_LoadArchive (vfsfile_t *file, searchpathfu
 		tablesize = header.tablesize;
 	}
 	
+	if (visualonly && (tablesize > 64*1024*1024 || (qofs_t)treestart + tablesize > VFS_GETLEN(file) ||
+		(header.version == 2 && read != sizeof(header))))
+		return NULL;
 	tree = plugfuncs->Malloc(tablesize);
 	read = VFS_READ(packhandle, tree, tablesize);
-
-	numpackfiles = FSVPK_WalkTree(NULL, tree, tree+read);
+	if (read <= 0 || (visualonly && (unsigned int)read != tablesize) ||
+		!(numpackfiles = FSVPK_WalkTree(NULL, tree, tree + read, visualonly)))
+	{
+		plugfuncs->Free(tree);
+		return NULL;
+	}
 
 	vpk = (vpk_t*)plugfuncs->Malloc (sizeof (*vpk) + sizeof(*vpk->files)*(numpackfiles-1));
 	vpk->treedata = tree;
@@ -539,7 +587,10 @@ static searchpathfuncs_t *QDECL FSVPK_LoadArchive (vfsfile_t *file, searchpathfu
 	vpk->databaseofs = treestart + tablesize;	//FTESurf Patch 181
 	vpk->numfiles = numpackfiles;
 	vpk->numfragments = 0;
-	vpk->numfiles = FSVPK_WalkTree(vpk, tree, tree+read);
+	vpk->numfiles = FSVPK_WalkTree(vpk, tree, tree + read, visualonly);
+	vpk->rawsize = VFS_GETLEN(file) - vpk->databaseofs;
+	if (visualonly && header.version == 2 && header.filedatasize < vpk->rawsize)
+		vpk->rawsize = header.filedatasize;
 
 	strcpy (vpk->descname, desc);
 	vpk->handle = packhandle;
@@ -549,8 +600,6 @@ static searchpathfuncs_t *QDECL FSVPK_LoadArchive (vfsfile_t *file, searchpathfu
 	vpk->references++;
 
 	vpk->mutex = Sys_CreateMutex();
-
-	Con_Printf ("Added vpkfile %s (%i files)\n", desc, numpackfiles);
 
 	vpk->pub.fsver			= FSVER;
 	vpk->pub.GetPathDetails = FSVPK_GetPathDetails;
@@ -583,11 +632,24 @@ static searchpathfuncs_t *QDECL FSVPK_LoadArchive (vfsfile_t *file, searchpathfu
 		vpk->fragments[frag] = f = (vpk_t*)plugfuncs->Malloc(sizeof(*f));
 //		Q_strncpyz(f->descname, splitname, sizeof(f->descname));
 		f->handle = packhandle;
-//		f->rawsize = VFS_GETLEN(f->raw);
+		f->rawsize = VFS_GETLEN(packhandle);
 		f->references = 1;
 		f->mutex = Sys_CreateMutex();
 		f->pub.ClosePath			= FSVPK_ClosePath;
 	}
+	if (visualonly)
+	{
+		for (i = 0; i < vpk->numfiles; i++)
+			if (!FSVPK_HasVisualPayload(vpk, vpk->files[i].file))
+			{
+				// The caller owns the directory file on failure; free everything else.
+				vpk->handle = NULL;
+				FSVPK_ClosePath(&vpk->pub);
+				return NULL;
+			}
+		return &vpk->pub;
+	}
+	Con_Printf("Added vpkfile %s (%i files)\n", desc, numpackfiles);
 	//FTESurf Patch 1625: say so when archives are gone -- a half-moved or half-deleted Steam install on another drive
 	//(Lex, 20 Nov: CS:S read from a dirty Windows volume) used to mount "found" and then fail every open.
 	{

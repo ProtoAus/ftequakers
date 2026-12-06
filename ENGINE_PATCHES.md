@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2193 — Optional HL2 material fallback from installed Steam games
+
+**Problem.** A client without mounted Half-Life 2 or Momentum base content could be missing HL2 textures even when another installed Source game had the stock material and texture packs.
+
+**Change.** `fs_hl2_fallback 1` then `fs_restart` tries the known HL2 split VPKs in Portal, CS:S, TF2, and Garry's Mod in that order. `fs_hl2_provider` reports the selected fallback. Default off. A mounted stock or Momentum base keeps precedence. Both fallback archives must have valid indexes and available payload spans. The HL2 plugin only exposes VMT/VTF files under `materials/`, below normal mounts. No maps, models, collisions, weapons, or whole-game aliases; no change to dedicated-server mount policy, protocol, or QC build.
+
+**Verified.** Linux native baseline/candidate: 19 fallback controls and 9 Steam discovery regressions. Real installed VPK reads and SHA-256 checks covered all four providers. In the `surf_beginner` offscreen run, the HL2 material was absent with fallback off and read from GMod with it on. Win64 client and HL2 plugin cross-built; native Windows runtime and broader map/weapon substitution are not qualified by this patch.
+
 ## Patch 2192 — Mode-scoped Maps lobby assignments
 
 The dedicated server accepts one validated map-and-mode request from server QC. At spawn it consumes that request and reports the applied identity in `*lobbyrace`. GoldSrc 250fps uses the existing 4 ms AG profile, CS 1.6 uses the existing CS 1.6 profile with air accelerate 100, and Ahop selects Momentum mode 9 independently of the map's default ruleset. The next unassigned map restores ordinary movement. Local movement selection and tournament reservations remain separate. No network protocol or mover changes.

@@ -355,6 +355,8 @@ Published on EVERY path out of FS_AutoMountForMap, early returns included.  Stat
 initial value for exactly that reason: leave it unset on a path and the previous map's answer
 is what the next map's warning quotes, which is the failure this cvar exists to end. */
 static cvar_t fs_automount_state	= CVARFD	("fs_automount_state", "4", CVAR_NOSAVE, "ftesurf (P231): what fs_automount did for the loaded map. 0=it needs no pack, 1=its pack is mounted, 2=its pack is served from the asset cache, 3=it names a pack that is not installed, 4=unknown (fs_automount off, or no data/mapdeps.txt). Read by the missing-material warning to pick its advice; setting it by hand only lies to that warning.");
+static cvar_t fs_hl2_fallback = CVARFD("fs_hl2_fallback", "0", CVAR_ARCHIVE|CVAR_NOTFROMSERVER, "Opt in to stock HL2 material/texture fallback from supported installed Steam games. Client only. Takes effect at fs_restart.");
+static cvar_t fs_hl2_provider = CVARFD("fs_hl2_provider", "", CVAR_NOSAVE|CVAR_NOSET|CVAR_NOTFROMSERVER, "Selected HL2 visual fallback, or empty when not used. Does not supply models or weapons.");
 //FTESurf Patch 1382: the fs_addons.txt games FS_RemountAddons could not mount, so the material
 //census stops saying "never shipped" when the game the map was checked against is just not found.
 static cvar_t fs_addons_missing		= CVARFD	("fs_addons_missing", "", CVAR_NOSAVE, "ftesurf (P1382): the steam: lines of fs_addons.txt that did not mount at the last filesystem build, comma-separated (Steam folder/game dir). Read by the missing-material warning; setting it by hand only lies to that warning.");
@@ -3022,15 +3024,15 @@ static void FS_FlushFSHashReally(qboolean domutexes)
 	}
 }
 
-//FTESurf Patch 889: one of Momentum's mount/<game>_placeholder.vpk stand-ins (FS_Addon_AutoSourceBase,
-//or an fs_addons.txt dir holding them, as the lobbies do).  They stay below every other path, and
-//their hash depth is offset so a pack mounted later above them (a map's own pakfile) can still be
-//inserted incrementally at the tail's depth instead of leaving the hash stale.
+//FTESurf Patch 889: Momentum's mount/<game>_placeholder.vpk stand-ins and the filtered HL2 visual
+//fallback stay below ordinary mounts. Their hash depth is offset so a later pack (such as a map's
+//own pakfile) can be inserted incrementally above them instead of leaving the hash stale.
 #define FS_STANDIN_DEPTH 0x100000
+#define SPF_HL2_VISUAL 16384u // Local to this file: only the filtered HL2 fallback mounts carry it.
 static qboolean FS_IsStandInPack(const char *logicalpath, unsigned int flags)
 {
 	size_t l = strlen(logicalpath), s = strlen("_placeholder.vpk");
-	return (flags & SPF_ADDON) && !(flags & SPF_ISDIR) && l > s && !Q_strcasecmp(logicalpath + l - s, "_placeholder.vpk");
+	return (flags & SPF_HL2_VISUAL) || ((flags & SPF_ADDON) && !(flags & SPF_ISDIR) && l > s && !Q_strcasecmp(logicalpath + l - s, "_placeholder.vpk"));
 }
 static int FS_HashDepth(const searchpath_t *sp, int depth)
 {
@@ -11103,6 +11105,73 @@ static qboolean FS_Addon_AutoSourceBase(void)
 	return base;
 }
 
+// The stock split packs have the same names in these games. Order by measured
+// stock texture coverage, breaking ties explicitly; do not scan other games.
+static const char *const fs_hl2_visual_games[] = {"Portal/hl2", "Counter-Strike Source/hl2", "Team Fortress 2/hl2", "GarrysMod/sourceengine"};
+static const char *const fs_hl2_visual_paks[] = {"hl2_misc_dir.vpk", "hl2_textures_dir.vpk"};
+
+static qboolean FS_Addon_HasHL2Visuals(void)
+{
+	searchpath_t *s;
+	unsigned int seen = 0;
+	int i;
+	// Leave pre-existing stock mounts alone, including explicit absolute paths.
+	for (s = com_searchpaths; s; s = s->next)
+		if (!(s->flags & (SPF_ISDIR|SPF_HL2_VISUAL)))
+			for (i = 0; i < countof(fs_hl2_visual_paks); i++)
+				if (!Q_strcasecmp(COM_SkipPath(s->logicalpath), fs_hl2_visual_paks[i]))
+					seen |= 1u << i;
+	return seen == (1u << countof(fs_hl2_visual_paks)) - 1;
+}
+
+static qboolean FS_Addon_TryHL2Visuals(const char *game)
+{
+	char dir[MAX_OSPATH], paths[countof(fs_hl2_visual_paks)][MAX_OSPATH];
+	searchpathfuncs_t *parent, *paks[countof(fs_hl2_visual_paks)];
+	searchpath_t *oldpaths = NULL;
+	int i;
+
+	if (!Sys_SteamHasFile(dir, sizeof(dir), game, fs_hl2_visual_paks[1]))
+		return false;
+	parent = VFSOS_OpenPath(NULL, NULL, dir, dir, "");
+	if (!parent)
+		return false;
+	for (i = 0; i < countof(paks); i++)
+	{
+		const char *name = fs_hl2_visual_paks[i];
+		Q_snprintfz(paths[i], sizeof(paths[i]), "%s/%s", dir, name);
+		// This private loader mode admits only materials; a stock/old plugin
+		// refuses it. Never index the directory, configs or unrelated VPKs.
+		paks[i] = FS_OpenPackByExtension(VFSOS_Open(paths[i], "rb"), parent, name, paths[i], ":ftesurf-hl2-visual:");
+		if (!paks[i])
+			break;
+	}
+	parent->ClosePath(parent);
+	if (i != countof(paks))
+	{
+		while (i-- > 0)
+			paks[i]->ClosePath(paks[i]);
+		return false;
+	}
+	for (i = 0; i < countof(paks); i++)
+		FS_AddPathHandleOrigin(&oldpaths, va("steam:%s/%s", game, fs_hl2_visual_paks[i]), paths[i], paks[i], "",
+			SPF_ADDON|SPF_COPYPROTECTED|SPF_PRIVATE|SPF_UNTRUSTED|SPF_HL2_VISUAL, 0, FSORIGIN_OSFILE, 0, 0, paths[i], dir);
+	Cvar_ForceSet(&fs_hl2_provider, game);
+	Con_Printf("HL2 visual fallback: %s (materials only)\n", game);
+	return true;
+}
+
+static void FS_Addon_AutoHL2Visuals(qboolean momentum)
+{
+	int i;
+	Cvar_ForceSet(&fs_hl2_provider, "");
+	if (!fs_hl2_fallback.ival || isDedicated || momentum || FS_Addon_HasHL2Visuals())
+		return;
+	for (i = 0; i < countof(fs_hl2_visual_games); i++)
+		if (FS_Addon_TryHL2Visuals(fs_hl2_visual_games[i]))
+			break;
+}
+
 static qboolean fs_addon_nosiblings;	//P1656: set around a GoldSrc map's Half-Life mounts
 static qboolean FS_Addon_Mount(const char *arg, unsigned int loadstuff)
 {
@@ -11453,7 +11522,7 @@ static void FS_RemountAddons(unsigned int loadstuff)
 	char *file, *line, *nl, *e;
 	int steamfails = 0;	//ftesurf (P276)
 	char missing[1024];	//FTESurf Patch 1382
-	qboolean hl2missing = false;
+	qboolean hl2missing = false, momentum;
 
 	*missing = 0;
 
@@ -11461,7 +11530,7 @@ static void FS_RemountAddons(unsigned int loadstuff)
 	if (!file)
 	{
 		Cvar_ForceSet(&fs_addons_missing, "");
-		FS_Addon_AutoSourceBase();
+		FS_Addon_AutoHL2Visuals(FS_Addon_AutoSourceBase());
 		return;
 	}
 	for (line = file; line && *line; line = nl)
@@ -11496,7 +11565,10 @@ static void FS_RemountAddons(unsigned int loadstuff)
 		FS_SteamHint();
 	//below user-ordered games, before any map asset loads.  P1382 reviews 2-3: when its hl2_dir.vpk
 	//mounts, a missing HL2 is not news.
-	if (!FS_Addon_AutoSourceBase() && hl2missing)
+	momentum = FS_Addon_AutoSourceBase();
+	FS_Addon_AutoHL2Visuals(momentum);
+	// A visual fallback does not satisfy a full game (models/physics remain absent).
+	if (!momentum && hl2missing)
 	{
 		if (*missing)
 			Q_strncatz(missing, ", ", sizeof(missing));
@@ -14359,6 +14431,8 @@ void COM_InitFilesystem (void)
 	Cvar_Register(&fs_assetcache, "Filesystem");	//ftesurf (P186)
 	Cvar_Register(&fs_automount_state, "Filesystem");	//ftesurf (P231)
 	Cvar_Register(&fs_automount_spec, "Filesystem");	//ftesurf (P231)
+	Cvar_Register(&fs_hl2_fallback, "Filesystem");
+	Cvar_Register(&fs_hl2_provider, "Filesystem");
 	Cvar_Register(&fs_addons_missing, "Filesystem");	//FTESurf Patch 1382
 	Cvar_Register(&fs_steamlibs_note, "Filesystem");	//FTESurf Patch 1636
 	Cvar_Register(&fs_loadstats, "Filesystem");		//ftesurf (P180)
