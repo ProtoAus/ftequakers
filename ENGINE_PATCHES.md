@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2194 — Map-authored checkpoint requirements (QuakeC)
+
+**Problem.** The zone importer ignored `checkpointsRequired` and `checkpointsOrdered`. `agtricks` had a one-off rule, while `bhop_anomalous` and other maps could finish without their required checkpoints.
+
+**Change.** Track logical checkpoints per attempt and enforce the authored policy at stage and finish boundaries. Ordered routes require the preceding checkpoint; unordered routes accept any sequence. Overlapping regions do not count twice. Save/load and rewind carry progress, the zone editor preserves the policy, and replay verification uses the same checkpoint test. Maps with required gates get a new zone signature. No native engine, engine pin, protocol or qcbuild change. Cook's Assistant's ingredient filter and soft barrier remain the separate P2138 map logic.
+
+**Verified.** Linux `-NoDeploy` compile, standalone server and headless client: ordered and unordered routes, optional splits, stage restart and isolation, overlapping finishes, 36 gates and save/load. The actual Anomalous and agtricks BSPs reject incomplete routes and accept all post-start gates. Cook's Assistant's real BSP rejects a missing Flour, accepts Wheat then Flour with Eggs/Milk, and slows inbound motion only until all four pickups are collected. These are timer/trigger probes, not ranked map playthroughs.
+
 ## Patch 2189 — NaissanceE: Strata's lamp falloff, and less CPU at the shaft (OpenGL)
 
 **Problem.** Imported Strata lights (bhop_naissancee_act1ab's 722 lamps) faded as FTE's 1-d^2/r^2 over their 0% distance:
