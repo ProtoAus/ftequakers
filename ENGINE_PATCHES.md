@@ -1,5 +1,21 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2196 — OpenGL auto-exposure never measures the bloomed picture
+
+**Problem.** Found by worldofsurf-97 in Vulkan parity testing: on bhop_eazy's spawn with r_bloom 1 and
+r_autoexposure_rate 100, OpenGL's exposure target bounced between 1.00 and 0.75, so the frame flipped between two
+brightnesses. Patch 1915 reads the exposure just before R_BloomBlend, but only when a read was due at that moment; the
+end-of-view call always ran, and issued its own read on the finished, bloomed view when a read in flight at the bloom
+point was collected there, or when the 0.1 s interval came due during the bloom ("bright 1.000" on those reads).
+
+**Change.** GLR_AutoExposureFrame takes `mayread`. After a bloom that Patch 1915 could have metered before
+(r_autoexposure_prebloom on, the scene texture there), the end-of-view call only collects a read and eases; the next
+frame's pre-bloom call issues it. r_autoexposure_prebloom 0 and views without bloom are unchanged.
+
+**Verified.** bhop_eazy spawn (97's pose), r_bloom 1, r_autoexposure_rate 100, 25 samples of r_autoexposure_current every
+160 ms per arm, uncapped and at 250 and 120 fps: before, 16 of 150 reads saw the bloomed view (target 0.75); after, 0 of
+150, with reads still landing (targets 1.0-1.07). Bloom off: 0 of 25 in both. Independent review.
+
 ## Patch 2195 - Enable the HL2 material fallback by default
 
 P2193's `fs_hl2_fallback` now defaults to 1. Stock HL2 or Momentum still wins when available; mount eligibility, priority, and the materials-only filter are unchanged. `fs_hl2_fallback 0` then `fs_restart` disables it. Linux controls cover untouched defaults, explicit off, canonical precedence, incomplete archives, and the existing Steam mounts; Windows client and plugin cross-built. No program, protocol, or dedicated-server policy change.

@@ -3266,7 +3266,7 @@ static qboolean GLR_AutoExposureReadDue(qboolean rtview)
 		return false;
 	return Sys_DoubleTime() - ae_lastread >= 0.1;
 }
-static void GLR_AutoExposureFrame(qboolean rtview, const float *crop)
+static void GLR_AutoExposureFrame(qboolean rtview, const float *crop, qboolean mayread)
 {
 	extern float r_autoexposure_value;
 	double now = Sys_DoubleTime(), dt;
@@ -3307,7 +3307,7 @@ static void GLR_AutoExposureFrame(qboolean rtview, const float *crop)
 			ae_pending = false;
 		}
 	}
-	if (!ae_pending && now - ae_lastread >= 0.1)
+	if (mayread && !ae_pending && now - ae_lastread >= 0.1)
 	{
 		x = r_refdef.vrect.x * vid.fbpwidth / vid.width;
 		w = r_refdef.vrect.width * vid.fbpwidth / vid.width;
@@ -3473,6 +3473,7 @@ void GLR_RenderView (void)
 	qboolean fbdepth = false;
 	qboolean lwcapture = false;	//FTESurf Patch 1914: r_latewarp takes this view's finished picture
 	qboolean lwguard = false, scene_depth_drawn = false;
+	qboolean aebloomed = false;	//FTESurf Patch 2196: bloom drew over this view where the exposure could read before it
 	unsigned int lwoutw = vid.pixelwidth, lwouth = vid.pixelheight, vieww = 0, viewh = 0;
 	unsigned int rtflags = IF_NOMIPMAP|IF_CLAMP|IF_RENDERTARGET|IF_NOSRGB;
 	vec2_t lwcrop;
@@ -4079,8 +4080,9 @@ void GLR_RenderView (void)
 				R2D_Image(r_refdef.vrect.x, r_refdef.vrect.y, r_refdef.vrect.width, r_refdef.vrect.height, 0, 1, 1, 0, scenepp_rescaled);	//draws $sourcecolour
 				if (R2D_Flush)
 					R2D_Flush();
-				GLR_AutoExposureFrame(rtview, lwguard ? lwcrop : NULL);
+				GLR_AutoExposureFrame(rtview, lwguard ? lwcrop : NULL, true);
 			}
+			aebloomed = r_autoexposure_prebloom.ival && TEXVALID(sourcetex) && scenepp_rescaled;
 			extern cvar_t r_capturelog;
 			if (r_capturelog.ival && !r_refdef.recurse && TEXVALID(sourcetex))
 				Con_Printf("[capture] GL post bloom %ix%i -> %ix%i\n", sourcetex->width, sourcetex->height,
@@ -4103,7 +4105,11 @@ void GLR_RenderView (void)
 
 	RSpeedEnd(RSPEED_POSTPROC);
 	}
-	GLR_AutoExposureFrame(rtview, lwguard ? lwcrop : NULL);	//FTESurf Patch 1764: the finished view, before CSQC draws its HUD over it
+	//FTESurf Patch 1764: the finished view, before CSQC draws its HUD over it.  FTESurf Patch 2196: after a bloom that
+	//Patch 1915 could meter before, this call only collects a read and eases: one in flight at the bloom, or the 0.1 s
+	//coming due during it, issued a read here on the bloomed view (bhop_eazy, r_bloom 1: 4 reads in 75 saw "bright 1.0"
+	//and pulled the exposure to 0.75)
+	GLR_AutoExposureFrame(rtview, lwguard ? lwcrop : NULL, !aebloomed);
 	if (lwcapture)
 		GL_LateWarp_SceneEnd();	//FTESurf Patch 1914: back to the HUD layer for CSQC's HUD
 
