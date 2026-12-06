@@ -2785,11 +2785,7 @@ static cvar_t r_gl_rt_fill = CVARFD("r_gl_rt_fill", "1", CVAR_NOTFROMSERVER,
 	"FTESurf Patch 2171: Strata's unshadowed specular-only lights (light_rt with no direct light: NaissanceE's 187) are summed in "
 	"the props' and world's own passes (vmt/vertexlit, vmt/lightmapped), every one, instead of in light passes. "
 	"0: they are lamps (r_gl_rt_lamps) again. OpenGL 3.3 desktop; elsewhere the hl2 plugin bakes them (hl2_lt_strata_fill).");
-static cvar_t r_source_falloff = CVARFD("r_source_falloff", "1", CVAR_NOTFROMSERVER,
-	"FTESurf Patch 2189: imported Strata lights with a 50% distance fall off as Source's engine computes it: "
-	"1/(c + l*d + q*d^2) from the 50% and 0% distances (half the light's brightness at the first, many times it close in), "
-	"faded out over the last quarter of the 0% distance. 1: lights with direct light (lamps). 2: specular-only lights too. "
-	"0: FTE's 1-d^2/r^2 for all. OpenGL.");
+extern cvar_t r_source_falloff;	//FTESurf Patch 2189: client/renderer.c, shared with Vulkan (Patch 2201)
 extern cvar_t r_source_specularonly;	//FTESurf Patch 2184: client/renderer.c, shared with Vulkan
 extern cvar_t r_strata_inpass;	//FTESurf Patch 2184: client/renderer.c, so Vulkan sets it too
 static cvar_t r_gl_rt_lightgroups = CVARFD("r_gl_rt_lightgroups", "0", CVAR_NOTFROMSERVER,
@@ -2880,7 +2876,6 @@ void GLBE_Init(void)
 	Cvar_Register(&r_gl_rt_lightgroups, "Realtime Lighting");
 	Cvar_Register(&r_gl_rt_lamps, "Realtime Lighting");	//FTESurf Patch 2166
 	Cvar_Register(&r_gl_rt_fill, "Realtime Lighting");	//FTESurf Patch 2171
-	Cvar_Register(&r_source_falloff, "Realtime Lighting");	//FTESurf Patch 2189
 	Cvar_Register(&r_gl_rt_groupwidth, "Realtime Lighting");
 	Cvar_Register(&r_gl_rt_groupcap, "Realtime Lighting");
 #ifdef GL_SOURCE_GROUP_SIMD

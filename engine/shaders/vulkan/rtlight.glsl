@@ -303,6 +303,11 @@ void main ()
 		bumps = vec3(0.0,0.0,1.0);
 
 	float colorscale = max(1.0 - (dot(lightvector, lightvector)/(l_lightradius*l_lightradius)), 0.0);
+	if (l_sourceattn.x > 0.0 && colorscale > 0.0)
+	{	// P2201, GL's P2189: Source's 1/(c + l*d + q*d^2), faded out over the last quarter of the radius (.w = 4/r)
+		float ld = sqrt(dot(lightvector, lightvector));
+		colorscale = clamp(4.0 - ld * l_sourceattn.w, 0.0, 1.0) / max(l_sourceattn.x + ld * (l_sourceattn.y + ld * l_sourceattn.z), 1e-6);
+	}
 	vec3 diff;
 	vec3 nl = normalize(lightvector);
 	if (arg_nobump)

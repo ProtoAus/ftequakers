@@ -1,5 +1,24 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2201 — Vulkan: NaissanceE's lamps fall off as on OpenGL (Patch 2189 on Vulkan)
+
+**Problem.** Patch 2189 gave imported Strata light_rt with a 50% distance Source's falloff on OpenGL: `clamp(4 - d*4/r, 0, 1) / (c + l*d + q*d^2)`, from `dlight_t.sourceattn`, in place of `1 - d^2/r^2`. Vulkan kept `1 - d^2/r^2` for every light. NaissanceE's lamps then had OpenGL's hot spots near the lamp and darker tail only on OpenGL.
+
+**Change.**
+- `r_source_falloff` moves to client/renderer.c so both renderers register it; gl_backend.c keeps an extern.
+- Vulkan's light block appends `l_sourceattn` (vk_backend.c and sys/defs.h). VKBE_LampFalloff fills it by OpenGL's GLBE_LampFalloff rule: lights with direct light at 1, specular-only too at 2, and only a curve that stays positive out to the light's current radius.
+- Vulkan's rtlight applies the falloff. A light that has it skips the grouped pass (vk_source_light_groups, off by default) and takes the single-light pass.
+- Regenerated: r_bishaders.h's Vulkan rtlight and r_vmtvulkan.h's rtlight_unshadowed and rtlight_source; every other entry is unchanged.
+
+**Verified.**
+- Linux, RTX 2080 SUPER, 1280x720, bhop_naissancee_act1ab, player defaults (`r_autoexposure_rate 100`), OpenGL against Vulkan, at 7d's lamp poses:
+  - -22529 30737 21144: 5.06 -> 0.85;
+  - -22596 34419 20657 (looking down): 17.25 -> 0.79 (Vulkan 67.5 / OpenGL 83.8 -> 83.5 / 83.8);
+  - the shaft, -24708 36817 14591: 0.80 -> 0.77;
+  - spawn: 0.43 both.
+- `r_source_falloff 0` returns both renderers to 1 - d^2/r^2 together (0.77 at the shaft).
+- Regression lists (11 spawn views, OpenGL against Vulkan): sweep settings and player defaults unchanged within noise (all at or under 1.64; bhop_ancientcanals is OpenGL's red sky panels after other maps).
+
 ## Patch 2198 — A refractive prop copies only the part of the screen it can refract (OpenGL)
 
 **Problem.** Round 5's per-shader GPU census (local timers) of surf_pantheon. Its Refract glass props (`models/props/surf_pantheon/glass.vmt`, `$refractamount 0.01`) took 0.49 ms of GPU a frame for under 4 draws: 53% of the map's whole batch GPU time, up to 1.7 ms in its heaviest stretch. Each model pane takes a fresh copy of the screen before it draws, as Source's do (Patch 1268/895). That is a whole-screen MSAA resolve plus a whole-screen copy: 4.3 copies a frame, 9.95 Mpx.

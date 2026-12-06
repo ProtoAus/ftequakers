@@ -572,6 +572,7 @@ typedef struct
 	vec3_t l_lightcolourscale; float l_lightradius;
 	vec4_t l_shadowmapproj;
 	vec2_t l_shadowmapscale; vec2_t pad3;
+	vec4_t l_sourceattn;	// FTESurf Patch 2201: GL's P2189 Source falloff c, l, q, 4/r (0: 1-d^2/r^2)
 } vkcbuf_light_t;
 
 //entity-specific constant-buffer
@@ -4326,6 +4327,7 @@ static unsigned int VKBE_PassShaderFlags(const shader_t *pass, const shader_t *m
 }
 
 #ifdef RTLIGHTS
+static qboolean VKBE_LampFalloff(const dlight_t *dl, float *o);	//FTESurf Patch 2201
 #include "vk_source_light_groups.h"
 #endif
 
@@ -5559,6 +5561,26 @@ batch_t *VKBE_GetTempBatch(void)
 	return &shaderstate.wbatches[shaderstate.wbatch++];
 }
 
+
+#ifdef RTLIGHTS
+/*FTESurf Patch 2201: GL's GLBE_LampFalloff (Patch 2189), for rtlight's l_sourceattn: an imported Strata light's Source falloff,
+  c + l*d + q*d^2 with the fade over the last quarter of the radius (4/r), when r_source_falloff covers it and the curve stays
+  positive out to the radius it has now; otherwise zero, FTE's 1-d^2/r^2.*/
+static qboolean VKBE_LampFalloff(const dlight_t *dl, float *o)
+{
+	extern cvar_t r_source_falloff;
+	float c = dl->sourceattn[0], l = dl->sourceattn[1], q = dl->sourceattn[2], r = dl->radius;
+	if (c > 0 && r > 0 && (r_source_falloff.ival >= 2 || (r_source_falloff.ival == 1 && dl->lightcolourscales[1])) &&
+		c + r * (l + r * q) > 0 && !(q > 0 && l < 0 && -l < 2 * q * r && c - l * l / (4 * q) <= 0))
+	{
+		Vector4Set(o, c, l, q, 4 / r);
+		return true;
+	}
+	Vector4Set(o, 0, 0, 0, 0);
+	return false;
+}
+#endif
+
 static void VKBE_SetupLightCBuffer(dlight_t *dl, vec3_t colour, vec3_t axis[3])
 {
 #ifdef RTLIGHTS
@@ -5614,6 +5636,9 @@ static void VKBE_SetupLightCBuffer(dlight_t *dl, vec3_t colour, vec3_t axis[3])
 	cbl->l_lightcolourscale[0] = dl->lightcolourscales[0];
 	cbl->l_lightcolourscale[1] = dl->lightcolourscales[1];
 	cbl->l_lightcolourscale[2] = dl->lightcolourscales[2] * VKBE_SpecScale(dl);	//FTESurf Patch 2184: GL's GLBE_SpecScale
+	VKBE_LampFalloff(dl, cbl->l_sourceattn);	//FTESurf Patch 2201
+#else
+	Vector4Set(cbl->l_sourceattn, 0, 0, 0, 0);
 #endif
 	cbl->l_lightradius = dl->radius;
 	Vector4Copy(shaderstate.lightshadowmapproj, cbl->l_shadowmapproj);

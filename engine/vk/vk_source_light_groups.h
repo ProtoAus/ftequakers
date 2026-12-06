@@ -466,6 +466,11 @@ void VKBE_SourceLightEntities(dlight_t *light, const vec3_t colour, const qbyte 
 		!light->fov && !TEXLOADED(light->cubetexture) && light->radius > 0 && radius2 > 0 && isfinite(radius2) &&
 		!light->lightcolourscales[0] && isfinite(light->lightcolourscales[1]) && light->lightcolourscales[1] >= 0 &&
 		isfinite(spec) && spec >= 0 && (light->lightcolourscales[1] || spec);
+	{	//FTESurf Patch 2201: a light with Source's falloff (GL's P2189) takes the single-light pass, which applies it
+		vec4_t attn;
+		if (vk_source_groups.eligible && VKBE_LampFalloff(light, attn))
+			vk_source_groups.eligible = false;
+	}
 	for (i = 0; i < 3 && vk_source_groups.eligible; ++i)
 		vk_source_groups.eligible = isfinite(light->origin[i]) && isfinite(colour[i]) && colour[i] >= 0;
 	if (vk_source_groups.eligible)

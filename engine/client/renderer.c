@@ -1169,6 +1169,12 @@ cvar_t r_source_specularonly = CVARFD("r_source_specularonly", "1", CVAR_NOTFROM
 cvar_t r_strata_inpass = CVARFD("r_strata_inpass", "0", CVAR_NOSET,
 	"FTESurf Patch 2171: set by the renderer: 1 when it sums Strata's specular-only lights per pixel (r_gl_rt_fill, realtime "
 	"lights on; on Vulkan, realtime lights on: its light passes draw them), so the hl2 plugin does not bake them and the light_rt import keeps them at any r_source_rtlights. Read at map load.");
+//FTESurf Patch 2189 (OpenGL), Patch 2201: here so every renderer registers it (Vulkan applies it in its light passes)
+cvar_t r_source_falloff = CVARFD("r_source_falloff", "1", CVAR_NOTFROMSERVER,
+	"FTESurf Patch 2189: imported Strata lights with a 50% distance fall off as Source's engine computes it: "
+	"1/(c + l*d + q*d^2) from the 50% and 0% distances (half the light's brightness at the first, many times it close in), "
+	"faded out over the last quarter of the 0% distance. 1: lights with direct light (lamps). 2: specular-only lights too. "
+	"0: FTE's 1-d^2/r^2 for all. OpenGL and Vulkan (Patch 2201).");
 //FTESurf Patch 2173 (OpenGL), Patch 2181: moved here from gl_backend.c so every renderer registers it
 cvar_t r_fog_source = CVARFD("r_fog_source", "1", CVAR_ARCHIVE,
 	"FTESurf Patch 2173: on a Source map with linear fog (r_fog_linear 1), blend the fog as Source does: by the fog factor "
@@ -1767,6 +1773,7 @@ void Renderer_Init(void)
 	Cvar_Register(&r_fog_radial, GRAPHICALNICETIES);
 	Cvar_Register(&r_fog_source, GRAPHICALNICETIES);	//FTESurf Patch 2173/2181
 	Cvar_Register(&r_strata_inpass, "Realtime Lighting");	//FTESurf Patch 2171/2184
+	Cvar_Register(&r_source_falloff, "Realtime Lighting");	//FTESurf Patch 2189/2201
 	Cvar_Register(&r_source_specularonly, "Realtime Lighting");	//FTESurf Patch 2171/2184
 	Cvar_Register(&r_autoexposure_current, GRAPHICALNICETIES);
 	Cvar_Register(&r_autoexposure_sky, GRAPHICALNICETIES);

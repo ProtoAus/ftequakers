@@ -62,6 +62,7 @@ layout(std140, binding=1) uniform lightblock
 	vec3 l_lightcolourscale; 	float l_lightradius;
 	vec4 l_shadowmapproj;
 	vec2 l_shadowmapscale;	vec2 lpad3;
+	vec4 l_sourceattn;	// P2201: GL's P2189 Source falloff c, l, q, 4/r (0: 1-d^2/r^2)
 };
 #endif
 
