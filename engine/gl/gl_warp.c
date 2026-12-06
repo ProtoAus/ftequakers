@@ -1686,9 +1686,11 @@ static void GL_DrawSkyBox (texid_t *texnums, const float *tscale, batch_t *s)
 	skyfacemesh.numindexes = 6;
 	skyfacemesh.numvertexes = 4;
 
+	//FTESurf Patch 2180: tested but not written, as GL's nodepth skybox: written at the program's 0.9999 (about 20,000
+	//units with the infinite projection) it hid farther depth-tested draws, bhop_eazy's sun glow sprite at 59,000.
 	if (!skyboxface && qrenderer == QR_VULKAN)
 		skyboxface = R_RegisterShader("skyboxface_vk", SUF_NONE,
-			"{\n cull disable\n program vmt/skyface\n {\n map $diffuse\n depthfunc lequal\n }\n }\n");
+			"{\n cull disable\n program vmt/skyface\n {\n map $diffuse\n depthfunc lequal\n nodepth\n }\n }\n");
 	if (!skyboxface)
 		skyboxface = R_RegisterShader("skyboxface", SUF_NONE,
 				"{\n"
