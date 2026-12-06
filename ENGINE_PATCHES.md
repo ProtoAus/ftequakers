@@ -1,5 +1,20 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2206 — Vulkan with vsync on Wayland: input as fresh as OpenGL's (frame-callback pacing)
+
+**Problem.** Patch 2204's panel showed Vulkan with vsync taking 47-63 ms from input to screen, against OpenGL's 14 ms. With vsync, OpenGL on Wayland asks for a frame callback before each swap (P1602). WL_MayRefresh then holds the next drawn frame until the compositor says one is due, so that frame's input is fresh. Vulkan never asked, and its Wayland renderer table had no WL_MayRefresh at all. So it drew ahead into every swapchain image and showed input one refresh per image late: 3 images 47 ms, 4 images 63 ms.
+
+**Change.**
+- gl_vidwayland.c: the Vulkan renderer table gains WL_MayRefresh. This also makes Vulkan wait for the first configure, as OpenGL does.
+- With vsync (OpenGL's condition), WL_SwapBuffers sets the same block for Vulkan. VK_DoPresent asks for the frame callback just before vkQueuePresentKHR (WL_VKFrameCallback), because the driver commits our surface inside it. The callback slot takes Patch 2204's lock, since the request comes from the submission thread.
+- Vsync off is untouched. A hidden window still draws at about 10 fps after WL_MayRefresh's 100 ms timeout, as OpenGL's.
+
+**Verified.** Linux, RTX 2080 SUPER, NVIDIA 620.85.02, headless labwc at 60 Hz, surf_kitsune, `r_pipelinehud 2`:
+- vsync on: Vulkan input to shown 47.4 -> 15.9 ms (swap waits 15.2 -> 0.0 ms); OpenGL 14.3 ms. With vid_triplebuffer 0: 47.2 -> 14.0 ms.
+- vsync off: unchanged (Vulkan 2.2 ms, 250 fps, dropped 187/s as before).
+- Swapchain rebuilds in a row (vsync on, triple buffer off, both back) run clean.
+- The build is clean.
+
 ## Patch 2204 — Vulkan: r_pipelinehud shows where frames' time goes, as on OpenGL (Patch 2197 on Vulkan)
 
 **Problem.** Patch 2197's panel took its timings from OpenGL's swap and its latency from OpenGL's Wayland swap. On Vulkan it stopped after the fps line: no GPU name, no cpu/gpu/swap figures, no input-to-shown latency.

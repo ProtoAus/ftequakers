@@ -5523,7 +5523,9 @@ void VK_DoPresent(struct vkframe *theframe)
 #ifdef WAYLANDQUAKE
 	{	//FTESurf Patch 2204: r_pipelinehud's presentation feedback rides on the driver's commit, the next on our surface
 		extern void WL_PipelineHud_VKFeedback(unsigned int frame);
+		extern void WL_VKFrameCallback(void);
 		WL_PipelineHud_VKFeedback(theframe->phframe);
+		WL_VKFrameCallback();	//FTESurf Patch 2206: with vsync, the next frame waits for the compositor's call (as GL)
 	}
 #endif
 	{

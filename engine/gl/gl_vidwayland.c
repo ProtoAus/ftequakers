@@ -476,6 +476,7 @@ static struct wdisplay_s
 	qboolean wait_for_configure;	//WL is being slow and won't let us redraw yet.
 	qboolean waylandisblocking;
 	struct wl_callback *framecb;	//P1602: at most one outstanding frame callback
+	qboolean vkframepacing;		//FTESurf Patch 2206: Vulkan with vsync waits for frame callbacks too
 	double frameasked;
 
 	//belated sanity stuff
@@ -2636,14 +2637,35 @@ qboolean WL_MayRefresh(void)
 }
 static void frame_handle_done(void *data, struct wl_callback *callback, uint32_t time)
 {
-	pwl_proxy_destroy((struct wl_proxy *)callback);
+	pthread_mutex_lock(&wl_feedbacklock);	//FTESurf Patch 2206: Vulkan asks for it from its submission thread
 	if (w.framecb == callback)
 		w.framecb = NULL;
+	pthread_mutex_unlock(&wl_feedbacklock);
+	pwl_proxy_destroy((struct wl_proxy *)callback);
 	w.waylandisblocking = false;
 }
 static const struct wl_callback_listener frame_listener = {
 	.done = frame_handle_done,
 };
+/*FTESurf Patch 2206: the Vulkan renderer's half of P1602's vsync pacing. GL asks for a frame callback before its swap
+  and WL_MayRefresh holds the next drawn frame until the compositor says one is due, so its input is fresh. Vulkan never
+  did (and its renderer table had no WL_MayRefresh), so with vsync it drew ahead into every swapchain image: input was
+  3-4 refreshes old when shown (Patch 2204's panel: 47-63 ms against GL's 14). The driver commits our surface inside
+  vkQueuePresentKHR, so VK_DoPresent asks just before it (the next commit is that frame's); WL_SwapBuffers sets the
+  block on the main thread as GL does.*/
+void WL_VKFrameCallback(void)
+{
+	if (qrenderer != QR_VULKAN || !w.surface || !w.vkframepacing)
+		return;
+	pthread_mutex_lock(&wl_feedbacklock);
+	if (!w.framecb)	//a hidden surface would otherwise queue one per frame
+	{
+		w.framecb = pwl_surface_frame(w.surface);
+		if (w.framecb)
+			pwl_callback_add_listener(w.framecb, &frame_listener, NULL);
+	}
+	pthread_mutex_unlock(&wl_feedbacklock);
+}
 
 static void WL_SwapBuffers(void)
 {
@@ -2738,6 +2760,12 @@ static void WL_SwapBuffers(void)
 	case QR_VULKAN:
 		WL_PipelineInfo();	//FTESurf Patch 2197; feedback is asked for by VK_DoPresent (Patch 2204)
 		pipelineinfo.tearing = -1;	//FTESurf Patch 2204: not asked here; the swapchain's present mode decides
+		w.vkframepacing = !*vid_vsync.string || vid_vsync.ival > 0;	//FTESurf Patch 2206: GL's P1602 condition
+		if (w.vkframepacing)
+		{	//VK_DoPresent asks for the callback (WL_VKFrameCallback); the next frame waits for it in WL_MayRefresh
+			w.waylandisblocking = true;
+			w.frameasked = Sys_DoubleTime();
+		}
 		if (!WL_PumpEvents(0))
 		{
 			Con_Printf(CON_ERROR "wayland connection was lost. Restarting video\n");
@@ -3390,7 +3418,8 @@ rendererinfo_t rendererinfo_wayland_vk =
     "",
 	WL_GetPriority,
 	NULL,
-	WLVK_EnumerateDevices
+	WLVK_EnumerateDevices,
+	WL_MayRefresh	//FTESurf Patch 2206: Vulkan waited for neither the first configure nor (with vsync) frame callbacks
 };
 #endif
 
