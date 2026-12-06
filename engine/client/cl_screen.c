@@ -1625,6 +1625,12 @@ static int R_PipelineHud_Lines(char lines[][256], int maxlines, qboolean full)
 			(pipelineinfo.winsys && desk && *desk)?"  ^3desktop^7 ":"", (pipelineinfo.winsys && desk)?desk:"");
 	else
 #endif
+	if (qrenderer == QR_VULKAN && pipelineinfo.vkdevice)	//FTESurf Patch 2204: the GPU, as GL's line
+		Q_snprintfz(lines[n++], 256, "^3Vulkan^7 %s  ^3via^7 %s%s%s%s%s", pipelineinfo.vkdevice,
+			currentrendererstate.renderer?currentrendererstate.renderer->description:"?",
+			(pipelineinfo.winsys && desk && *desk)?"  ^3desktop^7 ":"", (pipelineinfo.winsys && desk)?desk:"",
+			pipelineinfo.vkpresent?"  ^3present mode^7 ":"", pipelineinfo.vkpresent?pipelineinfo.vkpresent:"");
+	else
 		Q_snprintfz(lines[n++], 256, "^3%s^7%s%s", currentrendererstate.renderer?currentrendererstate.renderer->description:"?",
 			pipelineinfo.vkpresent?"  ^3present mode^7 ":"", pipelineinfo.vkpresent?pipelineinfo.vkpresent:"");
 	if (n < maxlines)
@@ -1679,6 +1685,8 @@ static int R_PipelineHud_Lines(char lines[][256], int maxlines, qboolean full)
 		if (qrenderer == QR_OPENGL && n < maxlines)
 			Q_snprintfz(lines[n++], 256, "^3GL^7 %s  ^3vendor^7 %s", gl_version?gl_version:"?", gl_vendor?gl_vendor:"?");
 #endif
+		if (qrenderer == QR_VULKAN && pipelineinfo.vkdriver && n < maxlines)	//FTESurf Patch 2204
+			Q_snprintfz(lines[n++], 256, "^3Vulkan driver^7 %s", pipelineinfo.vkdriver);
 		if (n < maxlines)
 			Q_snprintfz(lines[n++], 256, "^3renderscale^7 %s  ^3gpu behind max^7 %.0f  ^3gpu done after swap^7 %s ms  ^3presentation clock^7 %s%%",
 				r_renderscale.string, ph.pub.behindmax, ph.pub.havegpu?va("%.2f", ph.pub.gpulag):"?", ph.pub.havepresent?va("%.0f", ph.pub.hwclock):"-");

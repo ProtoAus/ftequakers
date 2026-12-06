@@ -25,6 +25,7 @@ kwin unstable protocools:
 #include <sys/mman.h>
 #include <poll.h>
 #include <time.h>	//FTESurf Patch 2197: clock_gettime, for presentation feedback
+#include <pthread.h>	//FTESurf Patch 2204: w.feedback[]'s lock
 #include <errno.h>
 #if defined(__has_include)
 #if __has_include(<sys/random.h>)
@@ -647,13 +648,17 @@ static void WL_BindPresentation(struct wl_registry *registry, uint32_t id)
 	if (w.presentation)
 		pwl_proxy_add_listener((struct wl_proxy *) w.presentation, (void (**)(void)) &presentation_listener, NULL);
 }
+//FTESurf Patch 2204: Vulkan asks for feedback from its submission thread (VK_DoPresent), so w.feedback[] is locked
+static pthread_mutex_t wl_feedbacklock = PTHREAD_MUTEX_INITIALIZER;
 static void WL_FeedbackDone(struct wp_presentation_feedback *fb)
 {
 	int i;
+	pthread_mutex_lock(&wl_feedbacklock);
 	for (i = 0; i < countof(w.feedback); i++)
 		if (w.feedback[i] == fb)
 			w.feedback[i] = NULL;
-	pwl_proxy_destroy((struct wl_proxy *) fb);
+	pthread_mutex_unlock(&wl_feedbacklock);
+	pwl_proxy_destroy((struct wl_proxy *) fb);	//outside the lock: it takes the display's
 }
 static void WL_feedback_sync_output(void *data, struct wp_presentation_feedback *fb, struct wl_output *output)
 {
@@ -681,21 +686,37 @@ static const struct
 	void (*discarded)(void *data, struct wp_presentation_feedback *fb);
 } feedback_listener = {WL_feedback_sync_output, WL_feedback_presented, WL_feedback_discarded};
 //before the swap: the next commit's feedback, tagged with the frame
-static void WL_AskFeedback(void)
+static void WL_AskFeedbackFor(unsigned int frame)
 {
 	struct wp_presentation_feedback *fb;
 	int i;
 	if (!w.presentation || !w.surface || !R_PipelineHud_Active())
 		return;
+	pthread_mutex_lock(&wl_feedbacklock);
 	for (i = 0; i < countof(w.feedback) && w.feedback[i]; i++)
 		;
-	if (i == countof(w.feedback))
-		return;	//32 unanswered: the compositor is not presenting this surface (hidden), ask again once it does
-	fb = (struct wp_presentation_feedback *) pwl_proxy_marshal_constructor((struct wl_proxy *) w.presentation, 1, pwp_presentation_feedback_interface, w.surface, NULL);
-	if (!fb)
-		return;
-	w.feedback[i] = fb;
-	pwl_proxy_add_listener((struct wl_proxy *) fb, (void (**)(void)) &feedback_listener, (void *)(uintptr_t)R_PipelineHud_Frame());
+	if (i < countof(w.feedback))	//else 32 unanswered: the compositor is not presenting this surface (hidden), ask again once it does
+	{
+		fb = (struct wp_presentation_feedback *) pwl_proxy_marshal_constructor((struct wl_proxy *) w.presentation, 1, pwp_presentation_feedback_interface, w.surface, NULL);
+		if (fb)
+		{
+			w.feedback[i] = fb;
+			pwl_proxy_add_listener((struct wl_proxy *) fb, (void (**)(void)) &feedback_listener, (void *)(uintptr_t)frame);
+		}
+	}
+	pthread_mutex_unlock(&wl_feedbacklock);
+}
+static void WL_AskFeedback(void)
+{
+	WL_AskFeedbackFor(R_PipelineHud_Frame());
+}
+/*FTESurf Patch 2204: the Vulkan renderer's (vk_init.c VK_DoPresent), just before vkQueuePresentKHR: the driver's commit
+  on our wl_surface is the next one, so the feedback is that frame's. frame: the HUD's tag stored when it was submitted
+  (the submission thread may present a frame behind the main thread). Its events dispatch on the main thread.*/
+void WL_PipelineHud_VKFeedback(unsigned int frame)
+{
+	if (qrenderer == QR_VULKAN && frame)
+		WL_AskFeedbackFor(frame);
 }
 //what r_pipelinehud says about the present path; once a frame, cheap
 static void WL_PipelineInfo(void)
@@ -2715,7 +2736,8 @@ static void WL_SwapBuffers(void)
 		break;
 #endif
 	case QR_VULKAN:
-		WL_PipelineInfo();	//FTESurf Patch 2197 (no presentation feedback: the Vulkan driver commits)
+		WL_PipelineInfo();	//FTESurf Patch 2197; feedback is asked for by VK_DoPresent (Patch 2204)
+		pipelineinfo.tearing = -1;	//FTESurf Patch 2204: not asked here; the swapchain's present mode decides
 		if (!WL_PumpEvents(0))
 		{
 			Con_Printf(CON_ERROR "wayland connection was lost. Restarting video\n");
@@ -3139,9 +3161,14 @@ static void WL_DeInit(void)
 	WL_DestroyObject(w.tearing_control, 1);	//wp_tearing_control_v1.destroy is opcode 1
 	{	//FTESurf Patch 2197: unanswered feedback, then the global
 		int i;
+		pthread_mutex_lock(&wl_feedbacklock);	//FTESurf Patch 2204
 		for (i = 0; i < countof(w.feedback); i++)
 			if (w.feedback[i])
+			{
 				pwl_proxy_destroy((struct wl_proxy *) w.feedback[i]);
+				w.feedback[i] = NULL;
+			}
+		pthread_mutex_unlock(&wl_feedbacklock);
 	}
 	WL_DestroyObject(w.presentation, 0);	//wp_presentation.destroy is opcode 0
 	WL_DestroyObject(w.fractional_scale, 0);

@@ -28,6 +28,7 @@ static cvar_t vk_khr_get_memory_requirements2	= CVARFD("vk_khr_get_memory_requir
 static cvar_t vk_khr_dedicated_allocation		= CVARFD("vk_khr_dedicated_allocation",	"", CVAR_VIDEOLATCH, "Flag vulkan memory allocations as dedicated, where applicable.");
 static cvar_t vk_khr_push_descriptor			= CVARFD("vk_khr_push_descriptor",		"", CVAR_VIDEOLATCH, "Enables better descriptor streaming.");
 static cvar_t vk_amd_rasterization_order		= CVARFD("vk_amd_rasterization_order",	"",	CVAR_VIDEOLATCH, "Enables the use of relaxed rasterization ordering, for a small speedup at the minor risk of a little zfighting.");
+static cvar_t vk_ext_calibrated_timestamps	= CVARFD("vk_ext_calibrated_timestamps",	"",	CVAR_VIDEOLATCH, "FTESurf Patch 2204: reads the GPU's clock against the CPU's, so r_pipelinehud can say when each frame's GPU work finished.");
 #ifdef VK_KHR_fragment_shading_rate
 static cvar_t vK_khr_fragment_shading_rate		= CVARFD("vK_khr_fragment_shading_rate","",	CVAR_VIDEOLATCH, "Enables the use of variable shading rates.");
 #endif
@@ -96,6 +97,7 @@ void VK_RegisterVulkanCvars(void)
 	Cvar_Register (&vk_khr_dedicated_allocation,	VKRENDEREROPTIONS);
 	Cvar_Register (&vk_khr_push_descriptor,			VKRENDEREROPTIONS);
 	Cvar_Register (&vk_amd_rasterization_order,		VKRENDEREROPTIONS);
+	Cvar_Register (&vk_ext_calibrated_timestamps,	VKRENDEREROPTIONS);	//FTESurf Patch 2204
 #ifdef VK_KHR_fragment_shading_rate
 	Cvar_Register (&vK_khr_fragment_shading_rate,	VKRENDEREROPTIONS);
 #endif
@@ -585,6 +587,8 @@ static void VK_DestroySwapChain(void)
 		VKBE_ShutdownFramePools(frame);
 		if (frame->profilepool)
 			vkDestroyQueryPool(vk.device, frame->profilepool, vkallocationcb);
+		if (frame->phpool)	//FTESurf Patch 2204
+			vkDestroyQueryPool(vk.device, frame->phpool, vkallocationcb);
 
 		vkFreeCommandBuffers(vk.device, vk.cmdpool, frame->maxcbufs, frame->cbufs);
 		BZ_Free(frame->cbufs);
@@ -4642,6 +4646,124 @@ VkCommandBuffer VK_AllocFrameCBuf(void)
 	return frame->cbufs[frame->numcbufs++];
 }
 
+/*FTESurf Patch 2204: r_pipelinehud's Vulkan half (P2197 has the GL half in gl_screen.c and gl_vidwayland.c).
+  - GPU span: a timestamp in a command buffer submitted as the frame starts (so it runs ahead of the frame's own target
+    passes) and one at the end of the main buffer, read when the frame's fence has passed; put on the CPU's clock by
+    VK_EXT_calibrated_timestamps once a second (without it, no GPU figures, as GL without GL_TIMESTAMP).
+  - Swap waits: Vulkan blocks where it takes the next swapchain image (VK_SCR_GrabBackBuffer), not at the present.
+    That wait is reported as the swap's, so cpu stays the work done and the latency's parts still add up.
+  - GPU behind: frames submitted earlier whose fence has not signalled.
+  - Input to shown: VK_DoPresent asks Wayland for presentation feedback just before vkQueuePresentKHR (the driver's
+    commit is the next on our surface), tagged with the frame's phframe.*/
+#ifdef VK_EXT_calibrated_timestamps
+static PFN_vkGetCalibratedTimestampsEXT vkph_calibrate;
+#endif
+static struct
+{
+	double waitstart, wait;		//this frame's wait for a swapchain image
+	double offset, nextcal;		//CPU seconds = GPU seconds + offset; nextcal 0: not calibrated
+	struct
+	{
+		struct vkframe *f;
+		unsigned int tag;
+	} inflight[8];				//frames submitted while the HUD is on
+} vkph;
+static double VK_PipelineHud_GPUSeconds(uint64_t ticks)
+{
+	if (vk.timestampbits < 64)
+		ticks &= (1ULL << vk.timestampbits) - 1;
+	return (double)ticks * vk.limits.timestampPeriod / 1e9;
+}
+//end of VK_SCR_GrabBackBuffer: the frame's first GPU timestamp, ahead of everything the frame submits
+static void VK_PipelineHud_FrameStart(void)
+{
+	VkCommandBufferBeginInfo begin = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+	VkCommandBuffer cbuf;
+	double now;
+	vk.frame->phframe = 0;
+	vk.frame->phtimed = false;
+	if (!R_PipelineHud_Active() || !vk.timestampbits)
+		return;
+#ifdef VK_EXT_calibrated_timestamps
+	now = Sys_DoubleTime();
+	if (vkph_calibrate && now >= vkph.nextcal)
+	{
+		VkCalibratedTimestampInfoEXT info = {VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_EXT, NULL, VK_TIME_DOMAIN_DEVICE_EXT};
+		uint64_t ts = 0, deviation = 0;
+		if (vkph_calibrate(vk.device, 1, &info, &ts, &deviation) == VK_SUCCESS && ts)
+		{
+			vkph.offset = Sys_DoubleTime() - VK_PipelineHud_GPUSeconds(ts);
+			vkph.nextcal = now + 1;
+		}
+	}
+#else
+	(void)now;
+#endif
+	if (!vk.frame->phpool)
+	{
+		VkQueryPoolCreateInfo qi = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+		qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
+		qi.queryCount = 2;
+		if (vkCreateQueryPool(vk.device, &qi, vkallocationcb, &vk.frame->phpool) != VK_SUCCESS)
+		{
+			vk.frame->phpool = VK_NULL_HANDLE;
+			return;
+		}
+	}
+	cbuf = VK_AllocFrameCBuf();
+	begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+	vkBeginCommandBuffer(cbuf, &begin);
+	vkCmdResetQueryPool(cbuf, vk.frame->phpool, 0, 2);
+	vkCmdWriteTimestamp(cbuf, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, vk.frame->phpool, 0);
+	vkEndCommandBuffer(cbuf);
+	VK_Submit_Work(cbuf, VK_NULL_HANDLE, 0, VK_NULL_HANDLE, VK_NULL_HANDLE, NULL, NULL);
+	vk.frame->phtimed = true;
+}
+//just before the main buffer ends: its last timestamp, the frame's tag, and how many earlier frames the GPU has not finished
+static float VK_PipelineHud_FrameEnd(void)
+{
+	int i, behind = 0, slot = -1;
+	if (!R_PipelineHud_Active())
+		return 0;
+	if (vk.frame->phtimed)
+		vkCmdWriteTimestamp(vk.rendertarg->cbuf, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, vk.frame->phpool, 1);
+	for (i = 0; i < countof(vkph.inflight); i++)
+	{
+		struct vkframe *f = vkph.inflight[i].f;
+		//a frame struct reused since (this one, or one VK_Presented has handed back) finished long ago
+		if (f && f != vk.frame && f->phframe == vkph.inflight[i].tag && vkGetFenceStatus(vk.device, f->finishedfence) == VK_NOT_READY)
+			behind++;
+		else
+			vkph.inflight[i].f = NULL;
+		if (!vkph.inflight[i].f && slot < 0)
+			slot = i;
+	}
+	vk.frame->phframe = R_PipelineHud_Frame();
+	if (slot >= 0 && vk.frame->phframe)
+	{
+		vkph.inflight[slot].f = vk.frame;
+		vkph.inflight[slot].tag = vk.frame->phframe;
+	}
+	return behind;
+}
+//VK_Presented: the frame's fence passed, so its timestamps are written
+static void VK_PipelineHud_FrameDone(struct vkframe *frame)
+{
+	uint64_t t[2];
+	if (!frame->phtimed || !frame->phframe)
+		return;
+	frame->phtimed = false;
+	if (vkph.nextcal <= 0)
+		return;	//no clock to put the GPU's finish on
+	if (vkGetQueryPoolResults(vk.device, frame->phpool, 0, 2, sizeof(t), t, sizeof(t[0]), VK_QUERY_RESULT_64_BIT) != VK_SUCCESS)
+		return;
+	{
+		double t0 = VK_PipelineHud_GPUSeconds(t[0]), t1 = VK_PipelineHud_GPUSeconds(t[1]);
+		if (t1 >= t0)
+			R_PipelineHud_GPUDone(frame->phframe, t1 + vkph.offset, t1 - t0);
+	}
+}
+
 qboolean VK_SCR_GrabBackBuffer(void)
 {
 	VkSemaphore sem;
@@ -4650,7 +4772,7 @@ qboolean VK_SCR_GrabBackBuffer(void)
 	if (vk.frame)	//erk, we already have one...
 		return true;
 
-
+	vkph.waitstart = Sys_DoubleTime();	//FTESurf Patch 2204: this frame's wait for an image, for r_pipelinehud
 	RSpeedRemark();
 
 	VK_FencedCheck();
@@ -4738,6 +4860,7 @@ qboolean VK_SCR_GrabBackBuffer(void)
 		VkAssert(vkResetFences(vk.device, 1, &vk.acquirefences[vk.acquirenext%ACQUIRELIMIT]));
 	}
 	vk.bufferidx = vk.acquirebufferidx[vk.acquirenext%ACQUIRELIMIT];
+	vkph.wait = Sys_DoubleTime() - vkph.waitstart;	//FTESurf Patch 2204
 
 	sem = vk.acquiresemaphores[vk.acquirenext%ACQUIRELIMIT];
 	vk.acquirenext++;
@@ -4807,6 +4930,7 @@ qboolean VK_SCR_GrabBackBuffer(void)
 		memset(vk.profilewater, 0, sizeof(vk.profilewater));
 		memset(vk.profilestages, 0, sizeof(vk.profilestages));
 	}
+	VK_PipelineHud_FrameStart();	//FTESurf Patch 2204
 
 	if (!(vk.rendertarg->rpassflags & RP_PRESENTABLE))
 	{
@@ -4981,6 +5105,7 @@ void VK_Presented(void *fw)
 		}
 	}
 	frame->profileactive = false;
+	VK_PipelineHud_FrameDone(frame);	//FTESurf Patch 2204
 
 	while(frame->frameendjobs)
 	{
@@ -5022,6 +5147,8 @@ void VK_DebugFramerate(void)
 qboolean	VK_SCR_UpdateScreen			(void)
 {
 	VkImageLayout fblayout;
+	float phbehind = 0;	//FTESurf Patch 2204: r_pipelinehud
+	double phsubmit = 0;
 
 	VK_FencedCheck();
 
@@ -5149,6 +5276,7 @@ qboolean	VK_SCR_UpdateScreen			(void)
 
 	if (vk.frame->profileactive)
 		vkCmdWriteTimestamp(vk.rendertarg->cbuf, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, vk.frame->profilepool, 1);
+	phbehind = VK_PipelineHud_FrameEnd();	//FTESurf Patch 2204
 	vkEndCommandBuffer(vk.rendertarg->cbuf);
 
 	VKBE_FlushDynamicBuffers();
@@ -5162,6 +5290,7 @@ qboolean	VK_SCR_UpdateScreen			(void)
 		vk.frame->frameendjobs = vk.frameendjobs;
 		vk.frameendjobs = NULL;
 
+		phsubmit = Sys_DoubleTime();	//FTESurf Patch 2204: the frame's CPU work ends here (GL: the swap starts)
 		VK_Submit_Work(vk.rendertarg->cbuf, vk.frame->acquiresemaphore, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, vk.frame->backbuf->presentsemaphore, vk.frame->finishedfence, vk.frame, &fw->fw);
 	}
 
@@ -5172,6 +5301,11 @@ qboolean	VK_SCR_UpdateScreen			(void)
 	VK_FencedCheck();
 
 	VID_SwapBuffers();
+	if (R_PipelineHud_Active())
+	{	//FTESurf Patch 2204: the image wait at the frame's start is its swap wait (VK_PipelineHud_FrameStart's comment)
+		double now = Sys_DoubleTime();
+		R_PipelineHud_Swap(phsubmit - vkph.wait, now, phbehind);
+	}
 
 #ifdef TEXTEDITOR
 	if (editormodal)
@@ -5379,6 +5513,12 @@ void VK_DoPresent(struct vkframe *theframe)
 	presinfo.pSwapchains = &vk.swapchain;
 	presinfo.pImageIndices = &framenum;
 
+#ifdef WAYLANDQUAKE
+	{	//FTESurf Patch 2204: r_pipelinehud's presentation feedback rides on the driver's commit, the next on our surface
+		extern void WL_PipelineHud_VKFeedback(unsigned int frame);
+		WL_PipelineHud_VKFeedback(theframe->phframe);
+	}
+#endif
 	{
 		RSpeedMark();
 		err = vkQueuePresentKHR(vk.queue_present, &presinfo);
@@ -5921,6 +6061,9 @@ qboolean VK_Init(rendererstate_t *info, const char *const*sysextnames, unsigned 
 		{&vk.khr_dedicated_allocation,		VK_KHR_DEDICATED_ALLOCATION_EXTENSION_NAME,		&vk_khr_dedicated_allocation,	true, NULL, NULL},
 		{&vk.khr_push_descriptor,			VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME,			&vk_khr_push_descriptor,		true, NULL, NULL},
 		{&vk.amd_rasterization_order,		VK_AMD_RASTERIZATION_ORDER_EXTENSION_NAME,		&vk_amd_rasterization_order,	false, NULL, NULL},
+#ifdef VK_EXT_calibrated_timestamps
+		{&vk.ext_calibrated_timestamps,		VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME,	&vk_ext_calibrated_timestamps,	true, NULL, NULL},	//FTESurf Patch 2204
+#endif
 #ifdef VK_KHR_fragment_shading_rate
 		{&vk.khr_fragment_shading_rate,		VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME,	&vK_khr_fragment_shading_rate,	true, NULL, NULL},
 #endif
@@ -6316,6 +6459,18 @@ qboolean VK_Init(rendererstate_t *info, const char *const*sysextnames, unsigned 
 		default:	vendor = va("VEND_%x", props.properties.vendorID); break;
 		}
 
+		{	//FTESurf Patch 2204: r_pipelinehud's renderer line
+			static char device[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE], driver[64 + VK_MAX_DRIVER_INFO_SIZE];
+			Q_strncpyz(device, props.properties.deviceName, sizeof(device));
+#ifdef VK_API_VERSION_1_2
+			if (*props12.driverInfo)
+				Q_snprintfz(driver, sizeof(driver), "%s %s", vendor, props12.driverInfo);
+			else
+#endif
+				Q_snprintfz(driver, sizeof(driver), "%s 0x%x", vendor, props.properties.driverVersion);
+			pipelineinfo.vkdevice = device;
+			pipelineinfo.vkdriver = driver;
+		}
 		switch(props.properties.deviceType)
 		{
 		default:
@@ -6666,6 +6821,9 @@ qboolean VK_Init(rendererstate_t *info, const char *const*sysextnames, unsigned 
 	if (vk.khr_acceleration_structure) { VKAccelStructFuncs }
 #endif
 #undef VKFunc
+#endif
+#ifdef VK_EXT_calibrated_timestamps
+	vkph_calibrate = vk.ext_calibrated_timestamps ? (PFN_vkGetCalibratedTimestampsEXT)vkGetDeviceProcAddr(vk.device, "vkGetCalibratedTimestampsEXT") : NULL;	//FTESurf Patch 2204
 #endif
 
 	vkGetDeviceQueue(vk.device, vk.queuefam[0], vk.queuenum[0], &vk.queue_render);

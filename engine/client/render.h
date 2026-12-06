@@ -897,6 +897,8 @@ typedef struct
 	int fullscreen;
 	float outputhz;			//the output's current mode, 0 unknown
 	const char *vkpresent;	//Vulkan: the swapchain's present mode
+	const char *vkdevice;	//FTESurf Patch 2204: Vulkan: the GPU
+	const char *vkdriver;	//and its driver and version
 } pipelineinfo_t;
 extern pipelineinfo_t pipelineinfo;
 qboolean R_PipelineHud_Active(void);

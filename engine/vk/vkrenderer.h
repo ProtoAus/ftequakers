@@ -309,6 +309,7 @@ extern struct vulkaninfo_s
 	qboolean		khr_dedicated_allocation;		//standardised version of the above where the driver decides whether a resource is worth a dedicated allocation.
 	qboolean		khr_push_descriptor;			//more efficient descriptor streaming
 	qboolean		amd_rasterization_order;		//allows primitives to draw in any order
+	qboolean		ext_calibrated_timestamps;		//FTESurf Patch 2204: GPU timestamps on the CPU's clock (r_pipelinehud)
 #ifdef VK_EXT_astc_decode_mode
 	qboolean		ext_astc_decode_mode;			//small perf boost
 #endif
@@ -423,6 +424,9 @@ extern struct vulkaninfo_s
 		unsigned int profilewatermask, profilestagemask;
 		double profilewatercpu[2];
 		struct vk_rendertarg *profiletarget;
+		unsigned int phframe;	//FTESurf Patch 2204: r_pipelinehud's tag for this frame (R_PipelineHud_Frame at submit), 0 none
+		VkQueryPool phpool;		//its GPU timestamps: at the frame's first submit, at the end of the main buffer
+		qboolean phtimed;
 #ifdef RTLIGHTS
 		struct vk_source_sun_atlas *source_sun_atlas;
 		qboolean source_sun_recorded;

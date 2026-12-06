@@ -1,5 +1,25 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2204 — Vulkan: r_pipelinehud shows where frames' time goes, as on OpenGL (Patch 2197 on Vulkan)
+
+**Problem.** Patch 2197's panel took its timings from OpenGL's swap and its latency from OpenGL's Wayland swap. On Vulkan it stopped after the fps line: no GPU name, no cpu/gpu/swap figures, no input-to-shown latency.
+
+**Change.**
+- **GPU span.** One timestamp is in a small command buffer submitted when the frame takes its swapchain image, so it runs ahead of the frame's own target passes. Another is at the end of the main buffer. Both are read when the frame's fence has passed. VK_EXT_calibrated_timestamps (new optional device extension, `vk_ext_calibrated_timestamps`, on when available) puts them on the CPU's clock once a second. Without it, no GPU figures, as GL without GL_TIMESTAMP.
+- **Swap waits.** Vulkan blocks where it takes the next image (VK_SCR_GrabBackBuffer), at the frame's start. That wait is reported as the swap's, so `cpu` stays the work done and the latency's parts still add up.
+- **GPU behind.** Earlier frames whose fence has not signalled.
+- **Input to shown.** VK_DoPresent asks Wayland for presentation feedback just before vkQueuePresentKHR. The driver's commit is the next one on our wl_surface, so the feedback is that frame's. It is tagged with the frame's number, stored in `vkframe` at submit, because the submission thread can present a frame behind. gl_vidwayland.c's feedback slots take a lock, since requests now come from that thread.
+- **Lines.** "Vulkan <GPU> via ... present mode ..." as GL's renderer line, and a "Vulkan driver" line at `r_pipelinehud 2`. Tearing shows "n/a": the present mode decides it, and the panel already shows that.
+- Off by default and idle while off, as Patch 2197.
+
+**Verified.** Linux, RTX 2080 SUPER, NVIDIA 620.85.02, headless labwc 60 Hz, surf_kitsune, `r_pipelinehud 2` and `r_pipelinehud_dump`; OpenGL against Vulkan:
+- vsync off, submission thread on:
+  - OpenGL: cpu 1.56 / gpu 1.16 / swap waits 0.08 ms; input to shown 3.4 ms; shown 64/s, dropped 187/s.
+  - Vulkan: cpu 0.63 / gpu 0.47 / swap waits 0.00 ms; input to shown 3.7 ms; shown 62/s, dropped 188/s.
+- `vk_submissionthread 0`: swap waits 0.18 ms, input to shown 3.6 ms.
+- vsync on (FIFO): OpenGL input to shown 15.6 ms, swap waits 0.39 ms. Vulkan 32.0 ms, swap waits 15.28 ms: its vsync runs one refresh behind OpenGL's. That is the panel's first finding; nothing here changes it.
+- The build is clean.
+
 ## Patch 2203 — Vulkan: r_taa, temporal anti-aliasing, as on OpenGL (Patch 2183 on Vulkan)
 
 **Problem.** Patch 2183 added `r_taa` (off by default) to OpenGL only. On Vulkan the cvar did nothing, so a player who turned it on kept FXAA's or MSAA's edges.
