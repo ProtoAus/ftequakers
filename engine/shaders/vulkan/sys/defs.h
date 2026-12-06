@@ -49,6 +49,10 @@ layout(std140, binding=0) uniform entityblock
 #endif
 	vec4 w_fogsource; // P2181: x 1 = Source's fog blend (GL's w_fog[1].z, P2173)
 	vec4 w_vhvsun; // P2200: r_shadows_vhvsun, linear sun per unit of a Strata .vhv alpha (GL's P1780)
+	mat4 m_taareproj; // P2203: r_taa's pass only (GL's P2183 uniforms of the same names)
+	mat4 m_taareprojfar;
+	vec4 e_taaparams;
+	vec4 e_taasize; // xy: the scene's size in pixels (GL's e_sourcesize there)
 };
 #define W_USER
 #define e_lmscale (e_lmscales[0])

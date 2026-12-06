@@ -1,5 +1,29 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2203 — Vulkan: r_taa, temporal anti-aliasing, as on OpenGL (Patch 2183 on Vulkan)
+
+**Problem.** Patch 2183 added `r_taa` (off by default) to OpenGL only. On Vulkan the cvar did nothing, so a player who turned it on kept FXAA's or MSAA's edges.
+
+**Change.**
+- vk_init.c ports Patch 2183's frame side unchanged:
+  - the 8-step Halton jitter on the main view's projection (before the noclip copy, so portal and water views share it);
+  - the reprojection matrices built in double from the unjittered cameras, including the far answer for the 3D sky;
+  - the same resets (teleport, map, size, a frame without the pass) and the first-world-view-only rule. It also replaces FXAA.
+- The pass draws into rt/$taa0/1 (RGBA16F) through the CSQC 2D target path (new VKBE_RT2D_BindTexture). It reads the scene target's own depth: its layout is DEPTH_STENCIL_READ_ONLY during the pass and goes back after.
+- With vid_multisample, the derived program ftesurf_taa_ms reads the multisampled depth's sample 0 with texelFetch, as OpenGL's depth blit resolves it, so there is no resolve pass. build-vmt-vulkan.py derives it from ftesurf_taa.glsl.
+- shaders/vulkan/ftesurf_taa.glsl is OpenGL's shader with Vulkan's conventions: rows start at the top, so a pixel's clip y is 1 - 2 tc.y. Its uniforms are appended to the entity block (m_taareproj, m_taareprojfar, e_taaparams, e_taasize; filled only during the pass). VKBE_TAAUniforms rebuilds the current block at once, because 2D draws reuse the last one.
+- VKBE_RT_Gen targets' depth samplers are now raw and nearest, no longer comparing: only water's refraction depth was ever sampled, and it already was raw.
+- r_vmtvulkan.h gains ftesurf_taa and ftesurf_taa_ms; every other entry is unchanged.
+
+**Verified.** Linux, RTX 2080 SUPER, 1280x720, OpenGL against Vulkan; mean absolute difference with r_taa off -> on:
+- surf_kitsune, 4x MSAA: 0.43 -> 0.38.
+- surf_kitsune, no MSAA: 0.35 -> 0.39. Edge energy 3.07 -> 3.02 on OpenGL, 3.01 -> 2.96 on Vulkan.
+- bhop_canals, no MSAA: each region matches as well with r_taa as without (0.3-1.0) and loses the same edge energy (for example 4.48 -> 3.40 against 4.12 -> 3.20). The only regions apart are the game's "4 models did not load" HUD message, which fades a few seconds sooner on OpenGL with r_taa off too.
+- Zoomed stair-stepped edges are smoothed alike with and without MSAA (0.56 and 0.63 on the crop).
+- While the camera pitches, the frames match (0.23), with no ghosting on surf_kitsune's thin lines. This is the test that would show a wrong reprojection; a still camera cannot.
+- r_taa_debug views agree (means 49.4 and 51.1).
+- The build is clean, and both programs pass spirv-val. Not measured: the pass's cost on Vulkan.
+
 ## Patch 2201 — Vulkan: NaissanceE's lamps fall off as on OpenGL (Patch 2189 on Vulkan)
 
 **Problem.** Patch 2189 gave imported Strata light_rt with a 50% distance Source's falloff on OpenGL: `clamp(4 - d*4/r, 0, 1) / (c + l*d + q*d^2)`, from `dlight_t.sourceattn`, in place of `1 - d^2/r^2`. Vulkan kept `1 - d^2/r^2` for every light. NaissanceE's lamps then had OpenGL's hot spots near the lamp and darker tail only on OpenGL.

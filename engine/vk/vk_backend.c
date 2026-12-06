@@ -606,7 +606,20 @@ typedef struct
 	vec4_t knife_settings[3];	// knife_finish's live cvars (VKBE_KnifeUniforms)
 	vec4_t w_fogsource;	// FTESurf Patch 2181: x 1 = Source's fog blend (GL's w_fog[1].z, P2173)
 	vec4_t w_vhvsun;	// FTESurf Patch 2200: r_shadows_vhvsun (GL's P1780 Strata .vhv sun), w unused
+	float m_taareproj[16];	// FTESurf Patch 2203: r_taa's pass only (VKBE_TAAUniforms); GL's uniforms of the same names
+	float m_taareprojfar[16];
+	vec4_t e_taaparams;
+	vec4_t e_taasize;	// xy: the scene's size in pixels (GL's e_sourcesize)
 } vkcbuf_entity_t;
+
+/*FTESurf Patch 2203: r_taa's uniforms (vk_init.c VK_TAA_Pass), copied into the entity block only while its pass draws;
+  other programs never read them.*/
+static struct
+{
+	qboolean active;
+	float reproj[16], reprojfar[16];
+	vec4_t params, size;
+} vkbe_taa;
 
 #define VK_FALLBACK_VERTICES 65536u
 
@@ -6066,6 +6079,13 @@ static void BE_RotateForEntity (const entity_t *fte_restrict e, const model_t *f
 		extern cvar_t r_shadows_vhvsun;
 		Vector4Set(cbe->w_vhvsun, r_shadows_vhvsun.vec4[0], r_shadows_vhvsun.vec4[1], r_shadows_vhvsun.vec4[2], 0);
 	}
+	if (vkbe_taa.active)
+	{	//FTESurf Patch 2203
+		memcpy(cbe->m_taareproj, vkbe_taa.reproj, sizeof(cbe->m_taareproj));
+		memcpy(cbe->m_taareprojfar, vkbe_taa.reprojfar, sizeof(cbe->m_taareprojfar));
+		Vector4Copy(vkbe_taa.params, cbe->e_taaparams);
+		Vector4Copy(vkbe_taa.size, cbe->e_taasize);
+	}
 	Vector4Set(cbe->w_source_sunlm, 0, 0, 0, 1);
 #ifdef RTLIGHTS
 	if (cl.worldmodel && cl.worldmodel->fromgame == fg_new)
@@ -6379,15 +6399,11 @@ void VKBE_RT_Gen(struct vk_rendertarg *targ, vk_image_t *colour, uint32_t width,
 		lmsampinfo.compareEnable = VK_FALSE;
 		VK_CreateSamplerInfo(&lmsampinfo, &targ->colour);
 
-		if (targ == &shaderstate.rt_refraction)
-		{
-			// Water reads raw depth, not a shadow comparison. Depth formats
-			// are not required to support linear filtering.
-			lmsampinfo.minFilter = lmsampinfo.magFilter = VK_FILTER_NEAREST;
-			lmsampinfo.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
-		}
-		else
-			lmsampinfo.compareEnable = VK_TRUE;
+		// Water and r_taa (FTESurf Patch 2203, the scene target's) read raw depth, not a shadow comparison; no
+		// VKBE_RT_Gen target's depth feeds a sampler2DShadow (shadow maps make their own). Depth formats are not
+		// required to support linear filtering.
+		lmsampinfo.minFilter = lmsampinfo.magFilter = VK_FILTER_NEAREST;
+		lmsampinfo.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
 		VK_CreateSamplerInfo(&lmsampinfo, &targ->depth);
 	}
 
@@ -7180,6 +7196,39 @@ void VKBE_RT2D_Release(void)
 		return;
 	VKBE_RT2D_End();
 	VK_Set2D();
+}
+
+/*FTESurf Patch 2203: r_taa (vk_init.c) draws its pass into a texture of R2D_RT_Configure's, as GL does into an FBO
+  around it, the same way a CSQC VF_RT_DESTCOLOUR target is drawn into. Only from the frame's own 2D (the backbuffer
+  bound); VKBE_RT2D_Release ends it.*/
+qboolean VKBE_RT2D_BindTexture(texid_t tex)
+{
+	struct vk_rt2d_s *e;
+	if (!vk.frame || (vk.rendertarg != vk.frame->backbuf && !VKBE_RT2D_Bound()))
+		return false;
+	e = VKBE_RT2D_Prepare(tex, NULL);
+	if (!e)
+		return false;
+	if (e != vk_rt2d.active)
+		VKBE_RT2D_Begin(e);
+	VK_Set2D();
+	return true;
+}
+//NULL: off (after the pass's draws are flushed). On: the current entity block is rebuilt with them at once, since 2D
+//draws (VKBE_DrawMesh_Single) use whichever block was built last, as VKBE_RenderToTextureUpdate2d does for w_user
+void VKBE_TAAUniforms(const float *reproj, const float *reprojfar, const float *params, const float *size)
+{
+	vkbe_taa.active = reproj != NULL;
+	if (reproj)
+	{
+		const entity_t *e = shaderstate.curentity ? shaderstate.curentity : &r_worldentity;
+		memcpy(vkbe_taa.reproj, reproj, sizeof(vkbe_taa.reproj));
+		memcpy(vkbe_taa.reprojfar, reprojfar, sizeof(vkbe_taa.reprojfar));
+		Vector4Copy(params, vkbe_taa.params);
+		Vector4Copy(size, vkbe_taa.size);
+		if (vk.frame)
+			BE_RotateForEntity(e, e->model);
+	}
 }
 
 void VKBE_RT2D_Forget(texid_t tex)

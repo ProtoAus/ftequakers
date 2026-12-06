@@ -2495,6 +2495,228 @@ void	VK_R_DeInit					(void)
 	}
 }
 
+/*FTESurf Patch 2203: r_taa on Vulkan, GL's Patch 2183 (gl_rmain.c R_TAA_*: read its comment). The same Halton jitter,
+  the same matrices from the unjittered camera, the same resets and the same shader (shaders/vulkan/sys/taa.h), with:
+  - the pass drawn into rt/$taa0/1 through VKBE_RT2D_BindTexture (GL: an FBO around them);
+  - the scene target's own depth read in place (DEPTH_STENCIL_READ_ONLY_OPTIMAL around the pass) rather than a resolved
+    copy; with vid_multisample ftesurf_taa_ms reads the multisampled depth's sample 0 (GL resolves depth by a blit);
+  - its uniforms in the entity block (VKBE_TAAUniforms).
+  Only the frame's first world view, never a CSQC target view, VR, stereo, r_renderscale or an r_projection view.*/
+extern cvar_t r_taa, r_taa_blend, r_taa_jitter, r_taa_reset, r_taa_motion;
+static struct
+{
+	qboolean jitter;			//the view being set up takes the offset (VK_SetupViewPortProjection)
+	float jx, jy;				//this frame's offset, in clip units
+	double curpv[16];			//this view's unjittered projection * view
+	double curpvfar[16];		//and with the view's translation removed: a point infinitely far away
+	float fardepth;				//window depth 1024 units ahead (the far answer is tried beyond it)
+	double prevpvfar[16];
+	qboolean curpvset;
+	double prevpv[16];			//last frame's
+	vec3_t prevorg;
+	int lastframe;				//host_framecount of the last pass
+	int w, h;
+	const model_t *world;
+	qboolean valid;
+	unsigned int seq, parity;
+	struct vk_rendertarg out;	//the output texture, as the source of the post-processing after it
+} vktaa;
+static void VK_TAA_MatMul(const double *a, const double *b, double *out)
+{	//column major, as Matrix4_Multiply
+	int i, j, k;
+	for (i = 0; i < 4; i++)
+		for (j = 0; j < 4; j++)
+		{
+			double v = 0;
+			for (k = 0; k < 4; k++)
+				v += a[k*4+j] * b[i*4+k];
+			out[i*4+j] = v;
+		}
+}
+static qboolean VK_TAA_MatInvert(const double *m, double *out)
+{
+	double inv[16], det;
+	int i;
+	inv[0] = m[5]*m[10]*m[15] - m[5]*m[11]*m[14] - m[9]*m[6]*m[15] + m[9]*m[7]*m[14] + m[13]*m[6]*m[11] - m[13]*m[7]*m[10];
+	inv[4] = -m[4]*m[10]*m[15] + m[4]*m[11]*m[14] + m[8]*m[6]*m[15] - m[8]*m[7]*m[14] - m[12]*m[6]*m[11] + m[12]*m[7]*m[10];
+	inv[8] = m[4]*m[9]*m[15] - m[4]*m[11]*m[13] - m[8]*m[5]*m[15] + m[8]*m[7]*m[13] + m[12]*m[5]*m[11] - m[12]*m[7]*m[9];
+	inv[12] = -m[4]*m[9]*m[14] + m[4]*m[10]*m[13] + m[8]*m[5]*m[14] - m[8]*m[6]*m[13] - m[12]*m[5]*m[10] + m[12]*m[6]*m[9];
+	inv[1] = -m[1]*m[10]*m[15] + m[1]*m[11]*m[14] + m[9]*m[2]*m[15] - m[9]*m[3]*m[14] - m[13]*m[2]*m[11] + m[13]*m[3]*m[10];
+	inv[5] = m[0]*m[10]*m[15] - m[0]*m[11]*m[14] - m[8]*m[2]*m[15] + m[8]*m[3]*m[14] + m[12]*m[2]*m[11] - m[12]*m[3]*m[10];
+	inv[9] = -m[0]*m[9]*m[15] + m[0]*m[11]*m[13] + m[8]*m[1]*m[15] - m[8]*m[3]*m[13] - m[12]*m[1]*m[11] + m[12]*m[3]*m[9];
+	inv[13] = m[0]*m[9]*m[14] - m[0]*m[10]*m[13] - m[8]*m[1]*m[14] + m[8]*m[2]*m[13] + m[12]*m[1]*m[10] - m[12]*m[2]*m[9];
+	inv[2] = m[1]*m[6]*m[15] - m[1]*m[7]*m[14] - m[5]*m[2]*m[15] + m[5]*m[3]*m[14] + m[13]*m[2]*m[7] - m[13]*m[3]*m[6];
+	inv[6] = -m[0]*m[6]*m[15] + m[0]*m[7]*m[14] + m[4]*m[2]*m[15] - m[4]*m[3]*m[14] - m[12]*m[2]*m[7] + m[12]*m[3]*m[6];
+	inv[10] = m[0]*m[5]*m[15] - m[0]*m[7]*m[13] - m[4]*m[1]*m[15] + m[4]*m[3]*m[13] + m[12]*m[1]*m[7] - m[12]*m[3]*m[5];
+	inv[14] = -m[0]*m[5]*m[14] + m[0]*m[6]*m[13] + m[4]*m[1]*m[14] - m[4]*m[2]*m[13] - m[12]*m[1]*m[6] + m[12]*m[2]*m[5];
+	inv[3] = -m[1]*m[6]*m[11] + m[1]*m[7]*m[10] + m[5]*m[2]*m[11] - m[5]*m[3]*m[10] - m[9]*m[2]*m[7] + m[9]*m[3]*m[6];
+	inv[7] = m[0]*m[6]*m[11] - m[0]*m[7]*m[10] - m[4]*m[2]*m[11] + m[4]*m[3]*m[10] + m[8]*m[2]*m[7] - m[8]*m[3]*m[6];
+	inv[11] = -m[0]*m[5]*m[11] + m[0]*m[7]*m[9] + m[4]*m[1]*m[11] - m[4]*m[3]*m[9] - m[8]*m[1]*m[7] + m[8]*m[3]*m[5];
+	inv[15] = m[0]*m[5]*m[10] - m[0]*m[6]*m[9] - m[4]*m[1]*m[10] + m[4]*m[2]*m[9] + m[8]*m[1]*m[6] - m[8]*m[2]*m[5];
+	det = m[0]*inv[0] + m[1]*inv[4] + m[2]*inv[8] + m[3]*inv[12];
+	if (!det || !isfinite(det))
+		return false;
+	det = 1.0 / det;
+	for (i = 0; i < 16; i++)
+		out[i] = inv[i] * det;
+	return true;
+}
+static float VK_TAA_Halton(unsigned int i, unsigned int base)
+{
+	float f = 1, r = 0;
+	while (i)
+	{
+		f /= base;
+		r += f * (i % base);
+		i /= base;
+	}
+	return r;
+}
+//the main view: keep the unjittered camera for the reprojection, then offset the projection (GL's R_TAA_SetupView)
+static void VK_TAA_SetupView(void)
+{
+	double p[16], v[16];
+	int i;
+	for (i = 0; i < 16; i++)
+	{
+		p[i] = r_refdef.m_projection_std[i];
+		v[i] = r_refdef.m_view[i];
+	}
+	VK_TAA_MatMul(p, v, vktaa.curpv);
+	{	//the window depth of a point 1024 units ahead, by this projection (ftetransform keeps GL's window depth)
+		double cz = p[10] * -1024.0 + p[14], cw = p[11] * -1024.0 + p[15];
+		vktaa.fardepth = (cw > 0) ? 0.5 * (cz / cw) + 0.5 : 2;
+	}
+	v[12] = v[13] = v[14] = 0;
+	VK_TAA_MatMul(p, v, vktaa.curpvfar);
+	vktaa.curpvset = true;
+	//column 2 rows 0/1: a constant clip-space shift (sign does not matter for a symmetric pattern)
+	r_refdef.m_projection_std[8] += vktaa.jx;
+	r_refdef.m_projection_std[9] += vktaa.jy;
+	r_refdef.m_projection_view[8] += vktaa.jx;
+	r_refdef.m_projection_view[9] += vktaa.jy;
+}
+//the scene target's depth between its pass and r_taa's (both layouts as the render passes leave and expect them)
+static void VK_TAA_DepthLayout(struct vk_rendertarg *rt, qboolean read)
+{
+	const VkPipelineStageFlags depthstages = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+	const VkAccessFlags depthaccess = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+	VkCommandBufferBeginInfo begin = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+	VkCommandBuffer cbuf = VK_AllocFrameCBuf();
+	begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+	vkBeginCommandBuffer(cbuf, &begin);
+	if (read)
+		set_image_layout(cbuf, rt->depth.image, VKBE_DepthAspect(), VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, depthaccess,
+			depthstages, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+	else
+		set_image_layout(cbuf, rt->depth.image, VKBE_DepthAspect(), VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, VK_ACCESS_SHADER_READ_BIT,
+			VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, depthaccess, depthstages);
+	rt->depth.layout = read ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+	vkEndCommandBuffer(cbuf);
+	VK_Submit_Work(cbuf, VK_NULL_HANDLE, 0, VK_NULL_HANDLE, VK_NULL_HANDLE, NULL, NULL);
+}
+//the pass: right after the scene target ends, before any other post-processing. Returns the blended frame's target.
+static struct vk_rendertarg *VK_TAA_Pass(struct vk_rendertarg *scene)
+{
+	unsigned int w = scene->width, h = scene->height, parity = vktaa.parity & 1;
+	const qboolean ms = !!(scene->rpassflags & RP_MULTISAMPLE);
+	float reproj[16], reprojfar[16], params[4], size[4];
+	shader_t *sh;
+	texid_t out, olddepth;
+	vec3_t moved;
+	qboolean reset;
+	double inv[16], r[16];
+	int i;
+	VkFormatProperties props;
+	vkGetPhysicalDeviceFormatProperties(vk.gpu, vk.depthformat, &props);	//shader-readable depth (VK_RenderTargets3DSupported's test)
+	if (!vktaa.curpvset || !(props.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) || !scene->depth.image || !scene->depth.view || !sh_config.texfmt[PTI_RGBA16F])
+		return scene;
+	//both targets first: the shader maps the other one by name
+	R2D_RT_Configure(parity ? "rt/$taa0" : "rt/$taa1", w, h, PTI_RGBA16F, RT_IMAGEFLAGS);
+	out = R2D_RT_Configure(parity ? "rt/$taa1" : "rt/$taa0", w, h, PTI_RGBA16F, RT_IMAGEFLAGS);
+	sh = R_RegisterShader(va(ms ? "fte_taams%u" : "fte_taa%u", parity), SUF_NONE, va(
+		"{\n"
+			"program %s\n"
+			"affine\n"
+			"{\n"
+				"map $sourcecolour\n"
+				"nodepthtest\n"
+			"}\n"
+			"{\n"
+				"map $sourcedepth\n"
+			"}\n"
+			"{\n"
+				"map $rt:rt/$taa%u\n"
+			"}\n"
+		"}\n", ms ? "ftesurf_taa_ms" : "ftesurf_taa", !parity));
+	if (!TEXVALID(out) || !out->vkimage || !sh || !sh->prog)
+		return scene;
+	VectorSubtract(r_refdef.vieworg, vktaa.prevorg, moved);
+	reset = !vktaa.valid || vktaa.w != (int)w || vktaa.h != (int)h || vktaa.world != cl.worldmodel || vktaa.lastframe != host_framecount - 1 ||
+		DotProduct(moved, moved) > r_taa_reset.value * r_taa_reset.value;
+	for (i = 0; i < 16; i++)
+		reproj[i] = reprojfar[i] = (i % 5) ? 0 : 1;
+	if (!reset && VK_TAA_MatInvert(vktaa.curpv, inv))
+	{
+		VK_TAA_MatMul(vktaa.prevpv, inv, r);
+		for (i = 0; i < 16; i++)
+			reproj[i] = r[i];
+		//the 3D sky and the skybox: the shader also tries the far answer and keeps the history that matches
+		if (VK_TAA_MatInvert(vktaa.curpvfar, inv))
+		{
+			VK_TAA_MatMul(vktaa.prevpvfar, inv, r);
+			for (i = 0; i < 16; i++)
+				reprojfar[i] = r[i];
+		}
+		else
+			memcpy(reprojfar, reproj, sizeof(reprojfar));
+	}
+	else
+		reset = true;
+	params[0] = reset ? 1 : bound(0.02, r_taa_blend.value, 1);
+	params[1] = 0.3333;	//GL's viewmodel depth range: window depth 0..1/3
+	params[2] = vktaa.fardepth;
+	params[3] = max(0, r_taa_motion.value);
+	Vector4Set(size, w, h, 0, 0);
+
+	if (!VKBE_RT2D_BindTexture(out))
+		return scene;
+	VK_TAA_DepthLayout(scene, true);
+	VKBE_TAAUniforms(reproj, reprojfar, params, size);
+	olddepth = vk.sourcedepth;
+	vk.sourcecolour = &scene->q_colour;
+	vk.sourcedepth = &scene->q_depth;
+	R2D_ImageColours(1, 1, 1, 1);
+	R2D_ScalePic(0, 0, vid.fbvwidth, vid.fbvheight, sh);
+	if (R2D_Flush)
+		R2D_Flush();
+	VKBE_RT2D_Release();
+	VKBE_TAAUniforms(NULL, NULL, NULL, NULL);
+	vk.sourcedepth = olddepth;
+	VK_TAA_DepthLayout(scene, false);
+
+	memcpy(vktaa.prevpv, vktaa.curpv, sizeof(vktaa.prevpv));
+	memcpy(vktaa.prevpvfar, vktaa.curpvfar, sizeof(vktaa.prevpvfar));
+	VectorCopy(r_refdef.vieworg, vktaa.prevorg);
+	vktaa.lastframe = host_framecount;
+	vktaa.w = w;
+	vktaa.h = h;
+	vktaa.world = cl.worldmodel;
+	vktaa.valid = true;
+	vktaa.parity ^= 1;
+
+	//the rest of the chain reads it as a target's colour
+	vktaa.out.width = w;
+	vktaa.out.height = h;
+	vktaa.out.rpassflags = RP_FP16;
+	vktaa.out.q_colour.vkimage = out->vkimage;
+	vktaa.out.q_colour.width = w;
+	vktaa.out.q_colour.height = h;
+	vktaa.out.q_colour.status = TEX_LOADED;
+	vktaa.out.q_colour.flags = out->flags;
+	return &vktaa.out;
+}
+
 void VK_SetupViewPortProjection(qboolean flipy, const float eyematrix[12], const float fovoverrides[4], const float projmatrix[16])
 {
 	float fov_x, fov_y;
@@ -2604,6 +2826,8 @@ void VK_SetupViewPortProjection(qboolean flipy, const float eyematrix[12], const
 		Matrix4x4_CM_Projection_Offset(r_refdef.m_projection_std, fov_l, fov_r, fov_d, fov_u, r_refdef.mindist, r_refdef.maxdist, false);
 		Matrix4x4_CM_Projection_Offset(r_refdef.m_projection_view, -fovv_x/2, fovv_x/2, -fovv_y/2, fovv_y/2, r_refdef.mindist, r_refdef.maxdist, false);
 	}
+	if (vktaa.jitter && !flipy && !eyematrix && !projmatrix && r_refdef.useperspective)
+		VK_TAA_SetupView();	//FTESurf Patch 2203: before the copy, so portal and water views share the offset (as GL)
 	memcpy(r_refdef.m_projection_noclip, r_refdef.m_projection_std, sizeof(r_refdef.m_projection_noclip));	//GL Patch 771: a portal view's 3D sky ignores the door's oblique near plane
 
 	r_refdef.m_projection_view[2+4*0] *= 0.333;
@@ -2710,6 +2934,7 @@ static void VK_Shutdown_PostProc(void)
 	vk.scenepp_rescale = NULL;
 	vk.scenepp_waterwarp = NULL;
 	vk.scenepp_antialias = NULL;
+	vktaa.valid = false;	//FTESurf Patch 2203: rt/$taa0/1 go with the textures
 	if (vk_sourceoverlay_shader)
 		R_UnloadShader(vk_sourceoverlay_shader);
 	vk_sourceoverlay_shader = NULL;
@@ -3482,6 +3707,7 @@ void	VK_R_RenderView				(void)
 	const char *dest = r_refdef.rt_destcolour[0].texname;
 	const qboolean rtview = *dest ? strcmp(dest, "megascreeny") != 0 : *r_refdef.rt_depth.texname != 0;
 	qboolean scenedepth, forcedtarget;
+	qboolean taaview = false;	//FTESurf Patch 2203: r_taa jitters and blends this view
 
 	if (!rtview)
 		VK_SceneDepthDrawn(0);	//FTESurf Patch 1230: every screen view starts as "depth not written"
@@ -3652,6 +3878,21 @@ void	VK_R_RenderView				(void)
 //	if (vk.multisamplebits != VK_SAMPLE_COUNT_1_BIT)	//these are unsupported right now.
 //		r_refdef.flags &= ~(RDF_CUSTOMPOSTPROC|RDF_ANTIALIAS|RDF_BLOOM);
 
+	//FTESurf Patch 2203: r_taa (GL's taaview) needs the scene and its depth in a target; the first world view only
+	taaview = r_taa.ival && !rtview && !(r_refdef.flags & RDF_NOWORLDMODEL) && r_refdef.stereomethod == STEREO_OFF &&
+		renderscale == 1 && r_refdef.useperspective && !vid.vr && vktaa.lastframe != host_framecount;
+	if (taaview)
+	{
+		unsigned int k = (vktaa.seq++ % 8) + 1;
+		float pw = max(1, (r_refdef.vrect.width * vid.pixelwidth) / vid.width);
+		float ph = max(1, (r_refdef.vrect.height * vid.pixelheight) / vid.height);
+		r_refdef.flags &= ~RDF_ANTIALIAS;	//it replaces FXAA
+		vktaa.jx = (VK_TAA_Halton(k, 2) - 0.5f) * 2.0f / pw * r_taa_jitter.value;
+		vktaa.jy = (VK_TAA_Halton(k, 3) - 0.5f) * 2.0f / ph * r_taa_jitter.value;
+		vktaa.jitter = true;
+		vktaa.curpvset = false;
+	}
+
 	//
 	// figure out the viewport
 	//
@@ -3708,7 +3949,7 @@ void	VK_R_RenderView				(void)
 	//FTESurf Patch 1230 (gl_rmain.c's fbdepth): r_scenedepth keeps this view's depth, so it goes through a target
 	//even when nothing else needs one. Not with MSAA: VK_SceneDepthKeep cannot copy multisampled depth.
 	scenedepth = !rtview && r_scenedepth.ival && !(r_refdef.flags & RDF_NOWORLDMODEL) && vk.multisamplebits == VK_SAMPLE_COUNT_1_BIT;
-	forcedtarget = scenedepth && !(r_refdef.flags & RDF_RENDERSCALE);
+	forcedtarget = (scenedepth || taaview) && !(r_refdef.flags & RDF_RENDERSCALE);
 	if (forcedtarget)
 		r_refdef.flags |= RDF_RENDERSCALE;
 
@@ -3827,6 +4068,9 @@ void	VK_R_RenderView				(void)
 			VK_SceneDepthKeep(rt))
 			VK_SceneDepthDrawn(1);
 	}
+	vktaa.jitter = false;	//FTESurf Patch 2203
+	if (taaview && rt != rtscreen)
+		rt = VK_TAA_Pass(rt);	//first, on the scene as drawn (as GL)
 
 	if (r_refdef.flags & RDF_ALLPOSTPROC)
 	{

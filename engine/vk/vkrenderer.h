@@ -625,6 +625,8 @@ qboolean	VK_SCR_UpdateScreen			(void);
 void	VKBE_RenderToTextureUpdate2d(qboolean destchanged);
 struct vk_rendertarg *VKBE_RT2D_Bound(void);	//the CSQC 2D target being drawn into, or NULL
 void	VKBE_RT2D_Release(void);			//end a CSQC 2D target QC left bound (frame end)
+qboolean VKBE_RT2D_BindTexture(texid_t tex);	//FTESurf Patch 2203: draw the 2D into an R2D_RT_Configure texture
+void	VKBE_TAAUniforms(const float *reproj, const float *reprojfar, const float *params, const float *size);	//FTESurf Patch 2203
 void	VKBE_RT2D_Forget(texid_t tex);		//tex's image is being replaced or destroyed
 qboolean VKBE_RT3D_Bind(void);			//bind rt_destcolour[0] (+rt_depth) for a 3D view; false: draw none
 VkImageAspectFlags VKBE_DepthAspect(void);	//vk.depthformat's aspects, for layout barriers
