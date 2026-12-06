@@ -1,5 +1,25 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2191 — Vulkan: faded brush entities blend as on OpenGL
+
+**Problem.** Patch 1814 blends Source's alpha-blended surfaces as if in linear light. OpenGL chooses that from the material pass's own blend (GLBE_LinearBlend reads `pass->shaderbits`). Vulkan tested the blend after BEF_FORCETRANSPARENT, so a brush entity faded by `renderamt` with an opaque material also took the linear blend on Vulkan. bhop_eazy's glass walls are such entities (func_wall, rendermode 2, renderamt 50-120, a plain LightmappedGeneric DXT1 texture): on Vulkan they read milky cyan where OpenGL shows the room behind tinted. The panel at the spawn view read 31.3 apart.
+
+**Change.** Vulkan's linear-blend permutation reads the pass's own blend bits, as OpenGL does (vk_backend.c only). Whether faded entities should blend in linear light (Source's sRGB blend covers them too) is Patch 1814's question; if OpenGL changes, Vulkan should follow.
+
+**Verified.**
+- Linux, RTX 2080 SUPER, 1280x720, bhop_eazy spawn view, player defaults (`r_autoexposure_rate 100`), OpenGL against Vulkan: 7.33 -> 0.99; the glass panel 31.3 -> 0.98. With entities hidden both read 1.2-1.4 before and after (the difference was the entities).
+- Ruled out on the way: lighting (fullbright still differed), overbright (`gl_overbright 0` changed nothing), culling (from inside a slab both draw no faces).
+
+## Patch 2180 — Vulkan: the skybox no longer hides far draws (bhop_eazy's sun glow)
+
+**Problem.** bhop_eazy's sun glow (a depth-tested glow sprite about 59,000 units out) drew on OpenGL and not on Vulkan. Vulkan's skybox face shader (`skyboxface_vk`: vmt/skyface at 0.9999 w, `depthfunc lequal`) had depth writes forced on by the shader loader, which gives a depth write to any non-sky shader whose passes write none. It wrote depth at about 20,000 units (the infinite projection's 0.9999) over the sky, and the sprite failed its depth test. OpenGL's skybox face shader is `nodepth`.
+
+**Change.** `skyboxface_vk` is `nodepth` too: depth-tested, not written (gl_warp.c, Vulkan's shader string only; OpenGL unchanged).
+
+**Verified.**
+- Linux, RTX 2080 SUPER, 1280x720, bhop_eazy spawn view, player defaults: the sun area reads 7.5 -> 0.81 and the whole view 0.99 -> 0.84 (from 7.33 before Patch 2191).
+- Regression lists after both patches (11 spawn views, OpenGL against Vulkan). Sweep settings: bhop_eazy 10.29 -> 1.71, surf_boreas 1.21 -> 0.46, surf_tensor2 1.39, surf_dragonfall 1.3, bhop_canals 0.9, ahop_coast 0.88, surf_kitsune 0.57, bhop_naissancee_act1ab 0.43, surf_beginner 0.39. Player defaults (new SWEEP_DEFAULTS run): all at or under 1.59 (bhop_eazy 1.06), except bhop_ancientcanals 18.2, which is OpenGL's red sky panels after other maps have loaded (both renderers then draw its sky black). Loaded alone at defaults, its sky reads 0.86 with clouds on both.
+
 ## Patch 2190 — Vulkan: world surfaces keep auto-exposure after a water or portal view
 
 **Problem.** On Vulkan, a Source HDR map's walls and floors did not follow auto-exposure (nor `r_exposure`) whenever a water, refract or portal capture view was drawn that frame (`hl2_water` 1, 2 or 5, refract glass, portals). The nested view ends on `BE_RotateForEntity(&r_worldentity)` at identity lighting 1. The next world batch has the same entity, so VKBE_PrepareBatch kept that lighting block: every world surface drawn after the capture had `e_lmscale` without the exposure. OpenGL reads identity lighting at each draw. On bhop_ancientcanals (exposure 1.81) exposure brightened OpenGL's walls x1.31 and Vulkan's x1.000; the sky, water and lamps followed it on both.
