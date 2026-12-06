@@ -1,5 +1,29 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2089 — q2e and KEX connections only when the player turns them on
+
+**Problem.** World of Surf never uses the Quake II rerelease LAN transport (q2e, KEX). The client still took it whenever something named it: `connectq2e`, a `q2e://` address given to connect, join, observe or cl_transfer, a redirect or reconnect to such an address, a server answering a connect in that transport's framing, and the probe ordinary Quake II connects send after four tries.
+
+**Change.**
+- New client cvar `cl_q2e_enable`, default 0, saved with the config and `CVAR_NOTFROMSERVER`: servers, maps and gamecode cannot set it. `CL_Q2EAllowed()` (net.h) reads it, and is false in a build without client q2e support.
+- With it 0:
+  - CL_BeginServerConnect refuses `connectq2e` and any target naming `q2e://` before any lookup, route or packet: "q2e connections are off; set cl_q2e_enable 1 to allow". The host is never tried as plain udp instead.
+  - CL_ResolvedServer and CL_CheckForResend stop a q2e address that arrives another way (cl_transfer, reconnect, a proxy setting) with the same line.
+  - A redirect to a q2e address is not followed, and not rewritten to udp; the client keeps trying the server it asked.
+  - Ordinary Quake II connects skip the q2e probe.
+  - NET_KexLobby_CheckInbound no longer moves a pending connection to q2e when the server answers in its framing; the packet is read as any other.
+  - NET_EnsureRoute and NET_KexLobby_Create make no q2e route or peer on the client's sockets, behind the checks above.
+- With it 1, everything is as before. The server's `net_enable_q2e` (default 0) is unchanged, as are ordinary QuakeWorld/FTE connects, DTLS, ICE and NAT-PMP. specs/hosting.txt describes both settings.
+
+**Verified.** Linux, offline: every run in its own loopback-only network namespace, with a fresh synthetic basedir (a manifest and a generated terrain map, no gamecode) and the headless client:
+- Ordinary QuakeWorld connects, client to dedicated server, reach `begin` in all four pairings of patched and unpatched client and server.
+- Default setting: `connect`, `join` and `observe` to `q2e://`, `qw:q2e://` and `Q2E://`, `connectq2e` and `cl_transfer q2e://` each print the line and send nothing to the target. With `cl_q2e_enable 1` each sends exactly what the unpatched client sends.
+- A server answering with a redirect to `q2e://`: refused, nothing sent to that address, the client keeps asking the first server. With 1, and unpatched: followed.
+- A server answering in q2e framing: the client stays on QuakeWorld. With 1, and unpatched: it moves to q2e.
+- Quake II protocol name, server silent: no q2e probe in 30 s. With 1, and unpatched: the probe from about 16 s.
+- The server's `stuffcmd` of `cl_q2e_enable 1`, `set`, `seta` and `toggle` each print "Server tried setting cl_q2e_enable cvar". The value stays 0, and a stuffed `connect q2e://` is refused.
+- Client and server build clean, with the base's warning counts (86 and 51) and none in the changed lines.
+
 ## Patch 2207 — Skies no longer go missing a few maps into a session
 
 **Problem.** After several map changes in one session, a map's sky could draw as the missing-texture checker on OpenGL or black on Vulkan, while the same map loaded alone was fine. Lobbies change maps all session, so players saw it. The sky shader was registered on an earlier map and is found again by R_RegisterShader. Image_Purge had unloaded its six face images when a map in between did not use that sky (Patch 1548 keeps only the sky in use). The faces are still the same image_t, so R_LoadSky's "even one face present" test passed, and nothing loaded them again.
