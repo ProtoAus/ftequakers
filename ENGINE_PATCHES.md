@@ -1,5 +1,9 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2195 - Enable the HL2 material fallback by default
+
+P2193's `fs_hl2_fallback` now defaults to 1. Stock HL2 or Momentum still wins when available; mount eligibility, priority, and the materials-only filter are unchanged. `fs_hl2_fallback 0` then `fs_restart` disables it. Linux controls cover untouched defaults, explicit off, canonical precedence, incomplete archives, and the existing Steam mounts; Windows client and plugin cross-built. No program, protocol, or dedicated-server policy change.
+
 ## Patch 2194 — Map-authored checkpoint requirements (QuakeC)
 
 **Problem.** The zone importer ignored `checkpointsRequired` and `checkpointsOrdered`. `agtricks` had a one-off rule, while `bhop_anomalous` and other maps could finish without their required checkpoints.

@@ -355,7 +355,7 @@ Published on EVERY path out of FS_AutoMountForMap, early returns included.  Stat
 initial value for exactly that reason: leave it unset on a path and the previous map's answer
 is what the next map's warning quotes, which is the failure this cvar exists to end. */
 static cvar_t fs_automount_state	= CVARFD	("fs_automount_state", "4", CVAR_NOSAVE, "ftesurf (P231): what fs_automount did for the loaded map. 0=it needs no pack, 1=its pack is mounted, 2=its pack is served from the asset cache, 3=it names a pack that is not installed, 4=unknown (fs_automount off, or no data/mapdeps.txt). Read by the missing-material warning to pick its advice; setting it by hand only lies to that warning.");
-static cvar_t fs_hl2_fallback = CVARFD("fs_hl2_fallback", "0", CVAR_ARCHIVE|CVAR_NOTFROMSERVER, "Opt in to stock HL2 material/texture fallback from supported installed Steam games. Client only. Takes effect at fs_restart.");
+static cvar_t fs_hl2_fallback = CVARFD("fs_hl2_fallback", "1", CVAR_ARCHIVE|CVAR_NOTFROMSERVER, "Use stock HL2 materials/textures from supported installed Steam games when HL2 base content is missing. Client only; set 0 to disable. Takes effect at fs_restart.");
 static cvar_t fs_hl2_provider = CVARFD("fs_hl2_provider", "", CVAR_NOSAVE|CVAR_NOSET|CVAR_NOTFROMSERVER, "Selected HL2 visual fallback, or empty when not used. Does not supply models or weapons.");
 //FTESurf Patch 1382: the fs_addons.txt games FS_RemountAddons could not mount, so the material
 //census stops saying "never shipped" when the game the map was checked against is just not found.

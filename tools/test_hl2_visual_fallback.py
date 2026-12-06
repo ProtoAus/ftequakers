@@ -68,7 +68,7 @@ def install(common, provider, mode='complete'):
             (path / 'hl2_textures_dir.vpk').write_bytes(struct.pack('<III', 0x55aa1234, 1, 1) + b' ')
 
 
-def run(root, name, client, plugin, *, setup, source, expected, enabled=True,
+def run(root, name, client, plugin, *, setup, source, expected, enabled=None,
         addons='', late=False, probes=None, weapon_ready=None):
     run = root / name
     home = run / 'home'
@@ -146,10 +146,10 @@ def main():
     subject = args.candidate.resolve(strict=True), args.candidate_plugin.resolve(strict=True)
     portal = lambda p, s: install(s, PORTAL)
     run(root, 'baseline-sibling', *base, setup=portal, source=None, expected={})
-    run(root, 'default-off', *subject, setup=portal, source=None, expected={}, enabled=None)
+    run(root, 'default-on', *subject, setup=portal, source=PORTAL, expected=expected(PORTAL))
     run(root, 'disabled', *subject, setup=portal, source=None, expected={}, enabled=False)
     run(root, 'no-provider', *subject, setup=lambda p, s: None, source=None, expected={})
-    run(root, 'portal-second-library', *subject, setup=portal, source=PORTAL, expected=expected(PORTAL))
+    run(root, 'explicit-on', *subject, setup=portal, source=PORTAL, expected=expected(PORTAL), enabled=True)
     run(root, 'old-plugin', subject[0], base[1], setup=portal, source=None, expected={})
     for game, label in [(CSS, 'css'), (TF2, 'tf2'), (GMOD, 'gmod')]:
         run(root, label, *subject, setup=lambda p, s: install(p, game), source=game, expected=expected(game))
