@@ -930,6 +930,47 @@ cvar_t r_source_rtlights = CVARFD("r_source_rtlights", "0", CVAR_NOTFROMSERVER,
 // entities: this importer does not execute I/O or follow a parent entity.
 static qboolean r_source_import_fillonly;	//FTESurf Patch 2171: R_ImportSourceFillLights
 static int r_source_import_filelights;	//its end of the lights the .rtlights file loaded
+
+/*FTESurf Patch 2189: a light with a 50% distance falls off as Source's 1/(c + l*d + q*d^2), the quadratic through 1, 2 and
+  256 at 0, d50 and d0, its middle point eased toward the straight line until the curve rises at d = 1 (mathlib's
+  SolveInverseQuadraticMonotonic, as VRAD and Strata's engine call it), then scaled so it is 2 at d50: half the light's
+  brightness there, and far more than its brightness close in.  This reproduces the c/l/q VRAD compiled into NaissanceE's
+  worldlights for all 12 of its 50%/0% pairs.  Strata's light_rt reaches d0 (its server's radius when d50 is set).*/
+static qboolean R_SourceSolveInverseQuadratic(float x2, float y2, float x3, float *a, float *b, float *c)
+{	//through (0, 1), (x2, y2), (x3, 256)
+	float det = -x2 * -x3 * (x2 - x3);
+	if (det == 0)
+		return false;
+	*a = (x3 * (-1 + y2) + x2 * (1 - 256)) / det;
+	*b = (x2 * x2 * (-1 + 256) + x3 * x3 * (1 - y2)) / det;
+	*c = (x2 * x2 * x3 + x2 * -(x3 * x3)) / det;
+	return true;
+}
+static void R_SourceFalloff(float d50, float d0, float radius, vec3_t attn)
+{
+	float a = 0, b = 1, c = 0, blend, v50;
+	if (d0 < d50)
+		d0 = 2 * d50;	//VRAD's fallback
+	for (blend = 0; blend <= 1; blend += 0.05f)
+	{
+		if (!R_SourceSolveInverseQuadratic(d50, (1 - blend) * 2 + blend * (1 + 255 * d50 / d0), d0, &a, &b, &c))
+		{
+			a = 0, b = 1, c = 0;
+			break;
+		}
+		if (2 * a + b >= 0)
+			break;
+	}
+	v50 = c + d50 * (b + d50 * a);
+	if (!(v50 > 0) || !isfinite(v50) || !(c > 0) ||	//no usable curve: 1-d^2/r^2
+		!(c + radius * (b + radius * a) > 0) ||	//it must stay positive out to the radius (a tiny light, or d0 past 255 d50,
+		(a > 0 && b < 0 && -b < 2 * a * radius && c - b * b / (4 * a) <= 0))	//bends it through 0 there)
+	{
+		VectorClear(attn);
+		return;
+	}
+	VectorSet(attn, c * 2 / v50, b * 2 / v50, a * 2 / v50);
+}
 static qboolean R_ImportSourceRTLights(const char *ents, infobuf_t *targets)
 {
 	char key[128], val[1024], target[256];
@@ -943,7 +984,7 @@ static qboolean R_ImportSourceRTLights(const char *ents, infobuf_t *targets)
 		int kind = 0, spawnflags = 0, direct = 2, specular = 2, style = -1;
 		float halfdist = 0, zerodist = 0, distance = 0, hardradius = 0, nearz = 0;
 		float cone = 45, pitch = 0, radius, brightness, hdrscale = 1;
-		vec3_t org = {0}, angles = {0};
+		vec3_t org = {0}, angles = {0}, attn;
 		vec4_t light = {255, 255, 255, 200}, hdr = {-1, -1, -1, 1};
 		qboolean origin = false, havepitch = false, perpixel, unshadow;
 		dlight_t *dl;
@@ -1018,6 +1059,10 @@ static qboolean R_ImportSourceRTLights(const char *ents, infobuf_t *targets)
 		}
 		radius = min(radius, 131072);
 		brightness = min(16, light[3] / 255);
+		if (halfdist > 0 && isfinite(halfdist) && isfinite(zerodist))
+			R_SourceFalloff(halfdist, zerodist, radius, attn);	//FTESurf Patch 2189
+		else
+			VectorClear(attn);
 		if (r_source_import_fillonly)
 		{	//an .rtlights file saved after an import holds it already, without the Source flag (r_editlights_save): that copy is
 			//this light, so it gets the flag back rather than a twin.  The same spot, radius, cone and specular-only scales,
@@ -1035,6 +1080,7 @@ static qboolean R_ImportSourceRTLights(const char *ents, infobuf_t *targets)
 			if (k < r_source_import_filelights)
 			{
 				cl_dlights[k].flags |= LFLAG_SOURCE_RT;
+				VectorCopy(attn, cl_dlights[k].sourceattn);	//FTESurf Patch 2189: the file does not carry it
 				skipped++;
 				continue;
 			}
@@ -1046,6 +1092,7 @@ static qboolean R_ImportSourceRTLights(const char *ents, infobuf_t *targets)
 			bound(0, light[1], 255) * brightness / 255,
 			bound(0, light[2], 255) * brightness / 255);
 		VectorSet(dl->lightcolourscales, 0, direct == 2, specular == 2);
+		VectorCopy(attn, dl->sourceattn);
 		// Spawnflag 2 is the Source shadow toggle, separate from flag 4 (Always Update).
 		dl->flags = LFLAG_NORMALMODE | LFLAG_REALTIMEMODE | LFLAG_SOURCE_RT |
 			(((spawnflags & 2) && !unshadow)?LFLAG_SHADOWMAP:LFLAG_NOSHADOWS);

@@ -496,9 +496,11 @@ typedef struct {
 		SP_LIGHTRADIUS, /*these light values are realtime lighting*/
 		SP_LIGHTCOLOUR,
 		SP_LIGHTCOLOURSCALE,
+		SP_LIGHTSOURCEATTN,		//FTESurf Patch 2189: a Strata light's Source falloff (c, l, q, 4/r)
 		SP_SOURCEGROUPCOUNT,
 		SP_SOURCEGROUPPOS,
 		SP_SOURCEGROUPRGB,
+		SP_SOURCEGROUPATTN,		//FTESurf Patch 2189: each grouped light's Source falloff
 		SP_LIGHTPOSITION,
 		SP_LIGHTDIRECTION,
 		SP_LIGHTSCREEN,

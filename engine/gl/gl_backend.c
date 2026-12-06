@@ -62,9 +62,16 @@ static float BE_ModelExposureLinear(void)
 	return ((r_exposure.value > 0) ? r_exposure.value : 1) * ((r_refdef.flags & RDF_NOWORLDMODEL) ? 1 : r_autoexposure_value);	//a model preview keeps the fixed one
 }
 static float BE_ModelExposure(void)
-{
+{	//FTESurf Patch 2189: asked for twice a prop a frame, and its input changes at most once a frame (3.7% of NaissanceE's
+	//shaft CPU was pow)
+	static float lin = 1, out = 1;
 	float e = BE_ModelExposureLinear();
-	return (e != 1) ? pow(e, 1/2.2) : 1;
+	if (e != lin)
+	{
+		lin = e;
+		out = (e != 1) ? pow(e, 1/2.2) : 1;
+	}
+	return out;
 }
 //1 = this entity must not receive the r_shadows 2 shadow map: RF_NOSHADOWRECV, the viewmodel, and (Patch 1732) a Source
 //model that casts -- Source never lays a prop's shadow on itself, and a depth map cannot tell itself apart.  Static
@@ -104,6 +111,7 @@ static qboolean gl_lamp_active;		//the lamp table is filled this frame
 static int gl_fill_count;			//FTESurf Patch 2171: Strata specular-only lights in this frame's table
 static int gl_fill_inpass;
 static float GLBE_SpecScale(const struct dlight_s *dl);
+static void GLBE_LampFalloff(const struct dlight_s *dl, float *o);
 static void GLBE_FillInpass(int on);
 static qboolean GLBE_FillWorldView(const batch_t *b);
 static void GLBE_FillWorldMark(const batch_t *b, qboolean summed);
@@ -350,6 +358,7 @@ static struct {
 		const texnums_t *curtexnums;
 		const mfog_t *fog;
 		const dlight_t *curdlight;
+		float lightsourceattn[4];	//FTESurf Patch 2189: GLBE_LampFalloff's, for rtlight.glsl's l_sourceattn
 
 		float curtime;
 		float updatetime;
@@ -2679,6 +2688,11 @@ static cvar_t r_gl_rt_fill = CVARFD("r_gl_rt_fill", "1", CVAR_NOTFROMSERVER,
 	"FTESurf Patch 2171: Strata's unshadowed specular-only lights (light_rt with no direct light: NaissanceE's 187) are summed in "
 	"the props' and world's own passes (vmt/vertexlit, vmt/lightmapped), every one, instead of in light passes. "
 	"0: they are lamps (r_gl_rt_lamps) again. OpenGL 3.3 desktop; elsewhere the hl2 plugin bakes them (hl2_lt_strata_fill).");
+static cvar_t r_source_falloff = CVARFD("r_source_falloff", "1", CVAR_NOTFROMSERVER,
+	"FTESurf Patch 2189: imported Strata lights with a 50% distance fall off as Source's engine computes it: "
+	"1/(c + l*d + q*d^2) from the 50% and 0% distances (half the light's brightness at the first, many times it close in), "
+	"faded out over the last quarter of the 0% distance. 1: lights with direct light (lamps). 2: specular-only lights too. "
+	"0: FTE's 1-d^2/r^2 for all. OpenGL.");
 extern cvar_t r_source_specularonly;	//FTESurf Patch 2184: client/renderer.c, shared with Vulkan
 extern cvar_t r_strata_inpass;	//FTESurf Patch 2184: client/renderer.c, so Vulkan sets it too
 static cvar_t r_gl_rt_lightgroups = CVARFD("r_gl_rt_lightgroups", "0", CVAR_NOTFROMSERVER,
@@ -2689,13 +2703,14 @@ static int gl_source_count;
 static dlight_t *gl_source_lights[GL_SOURCE_MAX_LIGHTS];
 static vec3_t gl_source_colours[countof(gl_source_lights)];
 static vec4_t gl_source_prepared_pos[countof(gl_source_lights)], gl_source_prepared_rgb[countof(gl_source_lights)];
+static vec4_t gl_source_prepared_attn[countof(gl_source_lights)];	//FTESurf Patch 2189: GLBE_LampFalloff's
 static shader_t *gl_source_shader;
 #ifdef GL_SOURCE_GROUP_SIMD
 static cvar_t r_gl_rt_simdcull = CVARFD("r_gl_rt_simdcull", "1", CVAR_NOTFROMSERVER,
 	"Use SSE2 for the OpenGL Source grouped-light receiver cull.");
 static float gl_source_cull[4][countof(gl_source_lights)];
 #endif
-static vec4_t gl_source_pos[GL_SOURCE_GROUP_SIZE], gl_source_rgb[GL_SOURCE_GROUP_SIZE];
+static vec4_t gl_source_pos[GL_SOURCE_GROUP_SIZE], gl_source_rgb[GL_SOURCE_GROUP_SIZE], gl_source_attn[GL_SOURCE_GROUP_SIZE];
 static int gl_source_active;
 #endif
 
@@ -2767,6 +2782,7 @@ void GLBE_Init(void)
 	Cvar_Register(&r_gl_rt_lightgroups, "Realtime Lighting");
 	Cvar_Register(&r_gl_rt_lamps, "Realtime Lighting");	//FTESurf Patch 2166
 	Cvar_Register(&r_gl_rt_fill, "Realtime Lighting");	//FTESurf Patch 2171
+	Cvar_Register(&r_source_falloff, "Realtime Lighting");	//FTESurf Patch 2189
 	Cvar_Register(&r_gl_rt_groupwidth, "Realtime Lighting");
 	Cvar_Register(&r_gl_rt_groupcap, "Realtime Lighting");
 #ifdef GL_SOURCE_GROUP_SIMD
@@ -5457,6 +5473,9 @@ static void BE_Program_Set_Attributes(const program_t *prog, struct programpermu
 		case SP_LIGHTCOLOURSCALE:
 			qglUniform3fvARB(ph, 1, shaderstate.lightcolourscale);
 			break;
+		case SP_LIGHTSOURCEATTN:
+			qglUniform4fvARB(ph, 1, shaderstate.lightsourceattn);
+			break;
 #ifdef RTLIGHTS
 		case SP_SOURCEGROUPCOUNT:
 			qglUniform1iARB(ph, gl_source_active);
@@ -5466,6 +5485,9 @@ static void BE_Program_Set_Attributes(const program_t *prog, struct programpermu
 			break;
 		case SP_SOURCEGROUPRGB:
 			qglUniform4fvARB(ph, gl_source_active, gl_source_rgb[0]);
+			break;
+		case SP_SOURCEGROUPATTN:
+			qglUniform4fvARB(ph, gl_source_active, gl_source_attn[0]);
 			break;
 #endif
 		case SP_LIGHTCUBEMATRIX:
@@ -6178,6 +6200,7 @@ qboolean GLBE_SelectDLight(dlight_t *dl, vec3_t colour, vec3_t axis[3], unsigned
 #ifdef RTLIGHTS
 	VectorCopy(dl->lightcolourscales, shaderstate.lightcolourscale);
 	shaderstate.lightcolourscale[2] *= GLBE_SpecScale(dl);	//FTESurf Patch 2171
+	GLBE_LampFalloff(dl, shaderstate.lightsourceattn);	//FTESurf Patch 2189
 	if (lmode & (LSHADER_SPOT|LSHADER_ORTHO))
 		shaderstate.lightcubemap = r_nulltex;
 	else
@@ -12044,6 +12067,7 @@ static void GLBE_DrawSourceGroups(const batch_t *b, const unsigned short *hits, 
 			unsigned int i = hits[j++];
 			Vector4Copy(gl_source_prepared_pos[i], gl_source_pos[gl_source_active]);
 			Vector4Copy(gl_source_prepared_rgb[i], gl_source_rgb[gl_source_active]);
+			Vector4Copy(gl_source_prepared_attn[i], gl_source_attn[gl_source_active]);
 			++gl_source_active;
 		} while (j < count && gl_source_active < width);
 		gl_source_group_draw = true;
@@ -12056,14 +12080,16 @@ static void GLBE_DrawSourceGroups(const batch_t *b, const unsigned short *hits, 
 
 /*FTESurf Patch 2166: lamps.  NaissanceE's 722 light_rt lamps cost a light pass per prop they touch (15k draws on its
   shaft view, ~24 ms of CPU).  They never move, so each static prop's base pass (vmt/vertexlit) evaluates up to
-  GL_LAMP_PERENT of them itself, from a table of every eligible light this frame (s_lamptable, two texels a light:
-  origin and r^2, colour and the grouped pass's channel) and the prop's indices into it (e_lampidx/e_lampcount).
+  GL_LAMP_PERENT of them itself, from a table of every eligible light this frame (s_lamptable, three texels a light:
+  origin and r^2, colour and the grouped pass's channel, Patch 2189's falloff) and the prop's indices into it
+  (e_lampidx/e_lampcount).
   The prop's list is the grouped pass's own receiver test (GLBE_FlushSourceLights), cached by model and origin.
   The light passes then skip exactly those (light, prop) pairs (GLBE_LampDrawn); the overflow and world surfaces
   keep their passes.  OpenGL 3.3 desktop only; a program without s_lamptable is never skipped.*/
 #define GL_LAMP_MAX		4096
+#define GL_LAMP_STRIDE	12	//FTESurf Patch 2189: floats a lamp, three texels (the third its Source falloff: GLBE_LampFalloff)
 static dlight_t *gl_lamp_dl[GL_LAMP_MAX];
-static float gl_lamp_data[GL_LAMP_MAX*8];
+static float gl_lamp_data[GL_LAMP_MAX*GL_LAMP_STRIDE];
 static int gl_lamp_count;
 static unsigned int gl_lamp_gen, gl_lamp_sig;
 static GLuint gl_lamp_buf, gl_lamp_tex;
@@ -12097,13 +12123,14 @@ static size_t gl_lamp_nmarks;
 
 /*FTESurf Patch 2171: Strata's specular-only lights (light_rt with direct mode none: NaissanceE's 187, a shell of huge lights
   round the level).  Strata lights a material with no specular map by them as a rough dielectric, so they are most of that
-  map's light, and every one reaches nearly every surface.  So all of them follow the lamps in the table (three texels:
-  origin and r^2, colour (r_source_specularonly in it) and the spot's 1/tan^2(half cone), the spot's axis), and the props'
-  and the world's passes sum them all (e_lampfill).  A prop's light pass skips them where its material is marked as for its
+  map's light, and every one reaches nearly every surface.  So all of them follow the lamps in the table (four texels:
+  origin and r^2, colour (r_source_specularonly in it) and the spot's 1/tan^2(half cone), the spot's axis, Patch 2189's
+  falloff), and the props' and the world's passes sum them all (e_lampfill).  A prop's light pass skips them where its material is marked as for its
   lamps (GLBE_LampMark); a world material's where every main-view draw of it summed them (shader_t fillgood/fillbad).*/
 #define GL_FILL_MAX	256	//the shaders' loops stop there
-static float gl_fill_data[GL_FILL_MAX*12];
-static struct gl_fillstage_s { float key; int dl; float d[12]; } gl_fill_stage[GL_FILL_MAX];	//the table, before it is sorted
+#define GL_FILL_STRIDE	16	//FTESurf Patch 2189: floats a light, four texels (the fourth its Source falloff)
+static float gl_fill_data[GL_FILL_MAX*GL_FILL_STRIDE];
+static struct gl_fillstage_s { float key; int dl; float d[GL_FILL_STRIDE]; } gl_fill_stage[GL_FILL_MAX];	//the table, before it is sorted
 static int GLBE_FillStageOrder(const void *a, const void *b)
 {
 	float ka = ((const struct gl_fillstage_s*)a)->key, kb = ((const struct gl_fillstage_s*)b)->key;
@@ -12291,6 +12318,22 @@ static qboolean GLBE_LampEligible(const dlight_t *dl, unsigned int ignoreflags)
 		!dl->rotation[0] && !dl->rotation[1] && !dl->rotation[2];
 }
 
+//FTESurf Patch 2189: an imported Strata light's Source falloff for the shaders: c, l, q and 4/r (rtlight.glsl's l_sourceattn,
+//the tables' falloff texel): 1/(c + l*d + q*d^2), faded out over the last quarter of r; all 0 for 1-d^2/r^2.  By default
+//only lights with direct light: Lex's Momentum shots show the lamps' hot spots, while the spawn corridor, lit only by
+//specular-only lights, keeps its wall-to-floor ratio (linear 0.41 in Momentum) at 0.30 with 1-d^2/r^2 and 0.10 with it.
+static void GLBE_LampFalloff(const dlight_t *dl, float *o)
+{
+	float c = dl->sourceattn[0], l = dl->sourceattn[1], q = dl->sourceattn[2], r = dl->radius;
+	if (c > 0 && r > 0 && (r_source_falloff.ival >= 2 || (r_source_falloff.ival == 1 && dl->lightcolourscales[1])) &&
+		c + r * (l + r * q) > 0 && !(q > 0 && l < 0 && -l < 2 * q * r && c - l * l / (4 * q) <= 0))
+	{	//(positive out to the radius it has now: an edited or file light's may not be the import's)
+		Vector4Set(o, c, l, q, 4 / r);
+	}
+	else
+		Vector4Set(o, 0, 0, 0, 0);
+}
+
 static void GLBE_PrepareLamps(void)
 {
 	extern cvar_t gl_specular, r_ignoreentpvs, r_glsl_pbr;
@@ -12336,6 +12379,7 @@ static void GLBE_PrepareLamps(void)
 				d[7] = 1 / max(t*t, 1e-6f);
 				VectorCopy(dl->axis[0], d+8);
 			}
+			GLBE_LampFalloff(dl, d+12);
 			if ((size_t)i >= gl_fill_nisl)
 			{
 				size_t grow = max((size_t)i+1, gl_fill_nisl*2);
@@ -12363,24 +12407,25 @@ static void GLBE_PrepareLamps(void)
 		if (!Sh_LightFrameColour(dl, i, colour))
 			VectorClear(colour);	//off this frame: kept, so the table's order (and the cached lists) stay put
 		gl_lamp_dl[n] = dl;
-		d = gl_lamp_data + n*8;
+		d = gl_lamp_data + n*GL_LAMP_STRIDE;
 		VectorCopy(dl->origin, d);
 		d[3] = dl->radius * dl->radius;
 		VectorCopy(colour, d+4);
 		d[7] = dl->lightcolourscales[1] ? (1 + dl->lightcolourscales[2] * gl_specular.value) : -dl->lightcolourscales[2] * GLBE_SpecScale(dl);
+		GLBE_LampFalloff(dl, d+8);
 		sig = (sig ^ (unsigned int)(size_t)dl) * 16777619u;
 		sig = (sig ^ (unsigned int)(d[0]*7 + d[1]*13 + d[2]*29 + d[3])) * 16777619u;
 		n++;
 	}
 	gl_lamp_count = n;
 	gl_fill_count = m;
-	gl_fill_first = n * 2;
+	gl_fill_first = n * (GL_LAMP_STRIDE/4);
 	//the lights by how far short of the world's lit surfaces they fall: those reaching it first (a world draw sums just
 	//those), and a prop sums up to the last that reaches its box (GLBE_FillCountFor: NaissanceE's props 4, its facades 187)
 	qsort(gl_fill_stage, m, sizeof(*gl_fill_stage), GLBE_FillStageOrder);
 	for (gl_fill_world = 0, i = 0; i < m; i++)
 	{
-		memcpy(gl_fill_data + i*12, gl_fill_stage[i].d, sizeof(gl_fill_stage[i].d));
+		memcpy(gl_fill_data + i*GL_FILL_STRIDE, gl_fill_stage[i].d, sizeof(gl_fill_stage[i].d));
 		gl_fill_pos[gl_fill_stage[i].dl] = i;
 		if (gl_fill_stage[i].key < 0)
 			gl_fill_world = i + 1;
@@ -12393,11 +12438,11 @@ static void GLBE_PrepareLamps(void)
 		gl_fill_outerbox[3] = gl_fill_outerbox[7] = 0;
 		for (i = gl_fill_world; i < m; i++)
 		{
-			float r = sqrt(gl_fill_data[i*12+3]);
+			float r = sqrt(gl_fill_data[i*GL_FILL_STRIDE+3]);
 			for (k = 0; k < 3; k++)
 			{
-				gl_fill_outerbox[k] = min(gl_fill_outerbox[k], gl_fill_data[i*12+k] - r);
-				gl_fill_outerbox[4+k] = max(gl_fill_outerbox[4+k], gl_fill_data[i*12+k] + r);
+				gl_fill_outerbox[k] = min(gl_fill_outerbox[k], gl_fill_data[i*GL_FILL_STRIDE+k] - r);
+				gl_fill_outerbox[4+k] = max(gl_fill_outerbox[4+k], gl_fill_data[i*GL_FILL_STRIDE+k] + r);
 			}
 		}
 	}
@@ -12424,9 +12469,9 @@ static void GLBE_PrepareLamps(void)
 	else
 		qglBindBufferARB(GL_TEXTURE_BUFFER_FTE, gl_lamp_buf);
 	if (n)
-		qglBufferSubDataARB(GL_TEXTURE_BUFFER_FTE, 0, n*8*sizeof(float), gl_lamp_data);
+		qglBufferSubDataARB(GL_TEXTURE_BUFFER_FTE, 0, n*GL_LAMP_STRIDE*sizeof(float), gl_lamp_data);
 	if (m)
-		qglBufferSubDataARB(GL_TEXTURE_BUFFER_FTE, n*8*sizeof(float), m*12*sizeof(float), gl_fill_data);
+		qglBufferSubDataARB(GL_TEXTURE_BUFFER_FTE, n*GL_LAMP_STRIDE*sizeof(float), m*GL_FILL_STRIDE*sizeof(float), gl_fill_data);
 	qglBindBufferARB(GL_TEXTURE_BUFFER_FTE, 0);
 	gl_lamp_active = true;
 }
@@ -12435,15 +12480,21 @@ static void GLBE_PrepareLamps(void)
 static const struct gl_lamplist_s *GLBE_EntityListLookup(const entity_t *e);
 static const struct gl_lamplist_s *GLBE_EntityList(const entity_t *e)
 {	//FTESurf Patch 2180: a prop is asked for several times a frame (its base pass, instancing, the receiver skip, each light's
-	//pass): hashed once a view (14% of the shaft's CPU before)
+	//pass): hashed once a view (14% of the shaft's CPU before).  FTESurf Patch 2189: and kept across views, while its slot
+	//still holds this prop (the hash was still 6% of the shaft's CPU)
 	struct gl_lampmark_s *m;
 	const struct gl_lamplist_s *l;
 	if (!gl_lamp_active || !e || !e->model)
 		return NULL;
 	if (r_refdef.recurse || r_secondaryview || !(m = GLBE_LampMarks(e)))
 		return GLBE_EntityListLookup(e);
-	if (m->list && m->listgen == gl_lamp_gen && m->list->gen == gl_lamp_gen)
-		return m->list;
+	if (m->list && m->listgen == gl_lamp_gen)
+	{	//(a cache that grew bumped gl_lamp_gen first, so a freed list is never read)
+		l = m->list;
+		if (l->gen == gl_lamp_gen && l->model == e->model && VectorEquals(l->org, e->origin) &&
+			!memcmp(l->axis, e->axis, sizeof(l->axis)) && l->scale == e->scale)
+			return l;
+	}
 	l = GLBE_EntityListLookup(e);
 	m->list = l;
 	m->listgen = gl_lamp_gen;
@@ -12506,7 +12557,7 @@ static const struct gl_lamplist_s *GLBE_EntityListLookup(const entity_t *e)
 	r2 = e->model->radius * e->model->radius;
 	for (i = 0; i < gl_lamp_count; i++)
 	{
-		const float *pos = gl_lamp_data + i*8;
+		const float *pos = gl_lamp_data + i*GL_LAMP_STRIDE;
 		vec3_t delta;
 		VectorSubtract(e->origin, pos, delta);
 		if (!(DotProduct(delta, delta) > r2 + pos[3]))
@@ -12522,7 +12573,7 @@ static const struct gl_lamplist_s *GLBE_EntityListLookup(const entity_t *e)
 		float b[6];
 		GLBE_FillEntBox(e, b);
 		for (i = gl_fill_count; i-- > 0; )
-			if (GLBE_BoxDist2(b, gl_fill_data + i*12) < gl_fill_data[i*12+3])
+			if (GLBE_BoxDist2(b, gl_fill_data + i*GL_FILL_STRIDE) < gl_fill_data[i*GL_FILL_STRIDE+3])
 			{
 				l->fillcount = i + 1;
 				break;
@@ -12602,8 +12653,12 @@ static struct gl_lampmark_s *GLBE_LampMarks(const entity_t *e)
 	m = &gl_lamp_marks[n];
 	if (m->view != gl_lamp_view)
 	{
+		const struct gl_lamplist_s *list = m->list;	//FTESurf Patch 2189: GLBE_EntityList checks it is still this slot's prop
+		unsigned int listgen = m->listgen;
 		memset(m, 0, sizeof(*m));
 		m->view = gl_lamp_view;
+		m->list = list;
+		m->listgen = listgen;
 	}
 	return m;
 }
@@ -12984,6 +13039,7 @@ void GLBE_FlushSourceLights(const qbyte *vis)
 		VectorCopy(gl_source_colours[i], gl_source_prepared_rgb[i]);
 		gl_source_prepared_rgb[i][3] = dl->lightcolourscales[1] ?
 			(1 + dl->lightcolourscales[2] * gl_specular.value) : -dl->lightcolourscales[2] * GLBE_SpecScale(dl);
+		GLBE_LampFalloff(dl, gl_source_prepared_attn[i]);
 	}
 	for (s = SHADER_SORT_PORTAL; s <= SHADER_SORT_SEETHROUGH; ++s)
 	for (b = batches[s]; b; b = b->next)

@@ -3973,9 +3973,8 @@ meets other entities.
 */
 typedef struct
 {
-	unsigned long long key;	//FTESurf Patch 2185: the comparison below, precomputed: the batches are not touched while sorting
+	unsigned long long key;	//FTESurf Patch 2185: the order, precomputed: the batches are not touched while sorting
 	batch_t *b;
-	unsigned int seq;
 } batchsort_t;
 //Patch 831's order: blended (late) last as they came; then non-alias as they came; then alias batches by shader, model,
 //surface and the rest.  A pointer's 64 bits hashed to a field: the fields only have to group equal values (a collision
@@ -4000,18 +3999,41 @@ static unsigned long long R_BatchSortKey(const batch_t *b, qboolean late)
 	return (1ull << 62) | (R_BatchSortHash((uintptr_t)b->shader, 24) << 38) | (R_BatchSortHash((uintptr_t)b->ent->model, 20) << 18) |
 		R_BatchSortHash(rest, 18);
 }
-static int QDECL R_BatchSortCompare(const void *va, const void *vb)
+//FTESurf Patch 2189: a stable radix sort on the key, a byte a pass (passes where every key has the same byte skipped):
+//equal keys keep the order they came in, exactly what Patch 2185's qsort did with its sequence tie-break.  glibc's qsort
+//moved each record with a memcpy call (with its compares, 7% of NaissanceE's shaft CPU)
+static batchsort_t *R_BatchRadixSort(batchsort_t *a, batchsort_t *tmp, size_t n)
 {
-	const batchsort_t *sa = va, *sb = vb;
-	if (sa->key != sb->key)
-		return (sa->key < sb->key) ? -1 : 1;
-	return (sa->seq < sb->seq) ? -1 : (sa->seq > sb->seq);
+	static size_t count[8][256];
+	batchsort_t *src = a, *dst = tmp, *swap;
+	size_t i, sum, c;
+	int d;
+	memset(count, 0, sizeof(count));
+	for (i = 0; i < n; i++)
+		for (d = 0; d < 8; d++)
+			count[d][(a[i].key >> (d*8)) & 255]++;
+	for (d = 0; d < 8; d++)
+	{
+		if (count[d][(a[0].key >> (d*8)) & 255] == n)
+			continue;
+		for (sum = 0, i = 0; i < 256; i++)
+		{
+			c = count[d][i];
+			count[d][i] = sum;
+			sum += c;
+		}
+		for (i = 0; i < n; i++)
+			dst[count[d][(src[i].key >> (d*8)) & 255]++] = src[i];
+		swap = src, src = dst, dst = swap;
+	}
+	return src;
 }
 static int r_batchsort_report = -1;	//host_framecount whose sorts print (r_batchsort 2)
 static void R_SortModelBatches(batch_t **list, const char *what)
 {
-	static batchsort_t *buf;
+	static batchsort_t *buf, *tmp;
 	static size_t bufsize;
+	batchsort_t *sorted;
 	batch_t *b;
 	size_t n = 0, late = 0, i, runs;
 	const shader_t *sh;
@@ -4024,12 +4046,12 @@ static void R_SortModelBatches(batch_t **list, const char *what)
 	{
 		bufsize = n * 2;
 		buf = BZ_Realloc(buf, sizeof(*buf) * bufsize);
+		tmp = BZ_Realloc(tmp, sizeof(*tmp) * bufsize);
 	}
 	for (i = 0, b = *list; b; b = b->next, i++)
 	{
 		qboolean islate;
 		buf[i].b = b;
-		buf[i].seq = i;
 		sh = b->shader->remapto ? b->shader->remapto : b->shader;
 		bits = sh->numpasses ? sh->passes[0].shaderbits : 0;
 		islate = (b->flags & (BEF_FORCETRANSPARENT|BEF_FORCEADDITIVE|BEF_FORCENODEPTH)) ||
@@ -4044,16 +4066,16 @@ static void R_SortModelBatches(batch_t **list, const char *what)
 			runs += buf[i].b->shader != buf[i-1].b->shader;
 		Con_Printf("r_batchsort: %s %u batches (%u blend, kept last), %u shader runs before", what, (unsigned)n, (unsigned)late, (unsigned)runs);
 	}
-	qsort(buf, n, sizeof(*buf), R_BatchSortCompare);
+	sorted = R_BatchRadixSort(buf, tmp, n);
 	for (i = 0; i < n; i++)
-		buf[i].b->next = (i+1 < n) ? buf[i+1].b : NULL;
-	*list = buf[0].b;
+		sorted[i].b->next = (i+1 < n) ? sorted[i+1].b : NULL;
+	*list = sorted[0].b;
 	if (r_batchsort_report == host_framecount)
 	{
 		size_t same;
 		for (runs = 1, same = 1, i = 1; i < n; i++)
 		{
-			const batch_t *x = buf[i].b, *y = buf[i-1].b;
+			const batch_t *x = sorted[i].b, *y = sorted[i-1].b;
 			runs += x->shader != y->shader;
 			same += !(x->shader == y->shader && x->buildmeshes == R_GAlias_DrawBatch && y->buildmeshes == R_GAlias_DrawBatch &&
 				x->ent->model == y->ent->model && x->user.alias.surfrefs[0] == y->user.alias.surfrefs[0] &&

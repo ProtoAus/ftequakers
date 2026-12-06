@@ -136,7 +136,7 @@ varying vec2 lm0;
 	#define FILLW
 	varying vec3 fillw_w, fillw_n;
 	#ifdef FRAGMENT_SHADER
-		uniform samplerBuffer s_lamptable;	//three texels a light from e_lampfill.x (GLBE_PrepareLamps)
+		uniform samplerBuffer s_lamptable;	//four texels a light from e_lampfill.x (GLBE_PrepareLamps, Patch 2189)
 		uniform vec4 e_lampfill;	//first texel, count, how many of those reach the world (all, for the world)
 	#endif
 #endif
@@ -670,7 +670,7 @@ uniform float cvar_r_renderscale;
 		{
 			if (float(i) >= e_lampfill.y)
 				break;
-			int fi = int(e_lampfill.x) + i * 3;
+			int fi = int(e_lampfill.x) + i * 4;
 			vec4 fp = texelFetch(s_lamptable, fi);
 			vec3 fd = fp.xyz - fillw_w;
 			float fd2 = dot(fd, fd);
@@ -678,6 +678,12 @@ uniform float cvar_r_renderscale;
 			if (famt > 0.0 && fd2 > 0.0)
 			{
 				vec4 fc = texelFetch(s_lamptable, fi + 1);
+				vec4 fa = texelFetch(s_lamptable, fi + 3);
+				if (fa.x > 0.0)
+				{	//FTESurf Patch 2189: Source's falloff (gl_backend.c GLBE_LampFalloff)
+					float fdd = sqrt(fd2);
+					famt = clamp(4.0 - fdd * fa.w, 0.0, 1.0) / max(fa.x + fdd * (fa.y + fdd * fa.z), 1e-6);
+				}
 				vec3 fl = fd * inversesqrt(fd2);
 				float fnl = dot(fn, fl);
 				if (fc.w > 0.0)

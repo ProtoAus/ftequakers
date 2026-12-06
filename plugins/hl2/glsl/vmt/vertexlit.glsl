@@ -199,7 +199,7 @@ uniform float cvar_r_autoexposure_sky;	//FTESurf Patch 1811: Source exposes the 
 #if __VERSION__ >= 140 && !defined(GL_ES) && !defined(BUMP)	//GLSL ES 3.00 has no samplerBuffer
 	#define LAMPS
 	#define LAMP_PER 16	//gl_backend.c GL_LAMP_PERENT
-	uniform samplerBuffer s_lamptable;	//two texels a light: origin and r^2, colour and channel
+	uniform samplerBuffer s_lamptable;	//three texels a light: origin and r^2, colour and channel, Source falloff (Patch 2189)
 	#ifdef INSTANCED	//each prop's count and indices: 1 + LAMP_PER/4 texels from e_instlampbase (GLBE_SubmitInstancedRun)
 		uniform int e_instlampbase;
 		#define LAMP_COUNT (texelFetch(s_instdata, e_instlampbase + INST_ID*(1 + LAMP_PER/4)).x)
@@ -876,12 +876,19 @@ uniform float cvar_r_autoexposure_sky;	//FTESurf Patch 1811: Source exposes the 
 			if (float(i) >= lcount)
 				break;
 			int li = int(LAMP_IDX(i / 4)[i - (i / 4) * 4]);
-			vec4 lp = texelFetch(s_lamptable, li * 2);
-			vec4 lc = texelFetch(s_lamptable, li * 2 + 1);
+			vec4 lp = texelFetch(s_lamptable, li * 3);
 			vec3 delta = lp.xyz - lamp_w;
-			float amt = lp.w > 0.0 ? max(1.0 - dot(delta, delta) / lp.w, 0.0) : 0.0;
+			float ld2 = dot(delta, delta);
+			float amt = lp.w > 0.0 ? max(1.0 - ld2 / lp.w, 0.0) : 0.0;
 			if (amt > 0.0)
 			{
+				vec4 lc = texelFetch(s_lamptable, li * 3 + 1);
+				vec4 la = texelFetch(s_lamptable, li * 3 + 2);
+				if (la.x > 0.0)
+				{	//FTESurf Patch 2189: Source's falloff, as rtlight.glsl's l_sourceattn (gl_backend.c GLBE_LampFalloff)
+					float ld = sqrt(ld2);
+					amt = clamp(4.0 - ld * la.w, 0.0, 1.0) / max(la.x + ld * (la.y + ld * la.z), 1e-6);
+				}
 				vec3 nl = normalize(delta);
 				vec3 lit = vec3(0.0);
 				if (lc.w >= 1.0)
@@ -911,8 +918,8 @@ uniform float cvar_r_autoexposure_sky;	//FTESurf Patch 1811: Source exposes the 
 				lsum += amt * lc.rgb * lit;
 			}
 		}
-		//FTESurf Patch 2171: Strata's specular-only lights, every one (gl_backend.c GLBE_PrepareLamps): three texels each,
-		//origin and r^2, colour and the spot's 1/tan^2(half cone) (0 a point light), the spot's axis.  Strata gives a material
+		//FTESurf Patch 2171: Strata's specular-only lights, every one (gl_backend.c GLBE_PrepareLamps): four texels each,
+		//origin and r^2, colour and the spot's 1/tan^2(half cone) (0 a point light), the spot's axis, Source falloff (2189).  Strata gives a material
 		//with no specular map a rough dielectric response: GGX at roughness 1 (pi*D = 1, V = 0.5/(N.L+N.V)) with F0 0.04.
 		float lnv = max(dot(ln, leye), 1e-4);
 		float fcount = e_lampfill.y;
@@ -922,7 +929,7 @@ uniform float cvar_r_autoexposure_sky;	//FTESurf Patch 1811: Source exposes the 
 		{
 			if (float(i) >= fcount)
 				break;
-			int fi = int(e_lampfill.x) + i * 3;
+			int fi = int(e_lampfill.x) + i * 4;
 			vec4 fp = texelFetch(s_lamptable, fi);
 			vec3 fd = fp.xyz - lamp_w;
 			float fd2 = dot(fd, fd);
@@ -930,6 +937,12 @@ uniform float cvar_r_autoexposure_sky;	//FTESurf Patch 1811: Source exposes the 
 			if (famt > 0.0 && fd2 > 0.0)
 			{
 				vec4 fc = texelFetch(s_lamptable, fi + 1);
+				vec4 fa = texelFetch(s_lamptable, fi + 3);
+				if (fa.x > 0.0)
+				{	//FTESurf Patch 2189
+					float fdd = sqrt(fd2);
+					famt = clamp(4.0 - fdd * fa.w, 0.0, 1.0) / max(fa.x + fdd * (fa.y + fdd * fa.z), 1e-6);
+				}
 				vec3 fl = fd * inversesqrt(fd2);
 				float fnl = dot(ln, fl);
 				if (fc.w > 0.0)

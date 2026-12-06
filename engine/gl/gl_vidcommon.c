@@ -1672,6 +1672,7 @@ static const char *glsl_hdrs[] =
 				"uniform vec3	l_lightposition;"
 				"uniform vec3	l_lightdirection;"
 				"uniform vec3	l_lightcolourscale;"
+				"uniform vec4	l_sourceattn;"	//FTESurf Patch 2189
 				"uniform mat4	l_cubematrix;"
 				"uniform vec4	l_shadowmapproj;"
 				"uniform vec2	l_shadowmapscale;"

@@ -1,5 +1,46 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2189 — NaissanceE: Strata's lamp falloff, and less CPU at the shaft (OpenGL)
+
+**Problem.** Imported Strata lights (bhop_naissancee_act1ab's 722 lamps) faded as FTE's 1-d^2/r^2 over their 0% distance:
+86% of their brightness at the 50% distance, never brighter than nominal. Lex's Momentum shots show hot spots at the lamps
+(saturated walls with bloom on the arches, small bright pools at slot 2) where ours drew broad flat patches. Lex: "continue on
+the performance and visuals"; this is the only map with Strata realtime lights.
+
+**What Strata does.** Momentum's light_rt keeps Source's falloff keys (momentum.fgd BaseLightFalloff). Its engine.so carries
+Source's LightDesc_t::SetupNewStyleAttenuation (SolveInverseQuadraticMonotonic through 1, 2, 256 at 0, d50, d0, scaled to 2 at
+d50) and its server sets the light's radius to d0 when d50 is set. Ported, this reproduces the c/l/q VRAD compiled into
+NaissanceE's worldlights for all 12 of its 50%/0% pairs. For its 300/800 lamps: 20x the light's brightness at the lamp, 50%
+at 300 units, 8% at 800.
+
+**Change.**
+- **Importer** (gl_rlight.c R_SourceFalloff): a light with a 50% distance gets c/l/q in `dlight_t.sourceattn`; a curve that
+  is not positive out to the radius (tiny lights, d0 past 255 d50) keeps 1-d^2/r^2. GLBE_LampFalloff checks it again
+  against the light's current radius.
+- **Shaders**: 1/(c + l*d + q*d^2), faded out over the last quarter of the radius, in rtlight.glsl's #SOURCERT pass
+  (`l_sourceattn`) and #SOURCEGROUP loop (`l_sourcegroup_attn`), and vmt/vertexlit's lamp and fill loops and
+  vmt/lightmapped's fill loop. Patch 2166's lamp table is now three texels a lamp, Patch 2171's fill table four.
+- **`r_source_falloff`** (OpenGL): 1 (default) lamps only, 2 also specular-only lights, 0 none. The specular-only lights
+  keep 1-d^2/r^2 by default: the spawn corridor, lit by nothing else, keeps Momentum's wall-to-far-floor ratio (linear
+  0.41) at 0.30 with 1-d^2/r^2 and drops to 0.10 with Source's curve.
+- **Shaft CPU** (a perf profile at the shaft, identical pictures): BE_ModelExposure caches its pow (3.7% of the frame); a
+  prop's lamp list is kept across frames while its visedict slot still holds that prop (the hash was 6%); the model
+  batches are sorted by a stable radix sort on Patch 2185's keys, the same order as its qsort (glibc's qsort moved each
+  record with a memcpy call: 7% with the compares).
+
+**Verified.**
+- Against Lex's Momentum shots (calscore.py, matched views): slot 2 error 20.3 -> 13.5, lamp hot spots as in Momentum;
+  spawn unchanged (no lamps within 8,000 units).
+- Alternating runs, before -> after the CPU changes: shaft 14.9 -> 14.1 ms (CPU 14.3 -> 12.7), spawn 3.95 -> 3.7 ms, slot 2
+  equal; pictures identical to run noise.
+- The falloff itself costs nothing measurable (shaft 15.1 vs 15.3 ms, same draws) once grouped passes carry it: a first
+  build that kept falloff lamps out of the groups drew 248 ms at the shaft (NaissanceE's render cfg turns groups on).
+- Radix sort equal to the qsort on 300 random lists with heavy key ties.
+- Two independent reviews (falloff paths and strides; the CPU changes); their findings are fixed: the curve's positivity
+  guard, checked against the live radius.
+
+Vulkan keeps 1-d^2/r^2 (97 told). An .rtlights-saved lamp reloads without the Source flag, so without the falloff.
+
 ## Patch 2193 — Optional HL2 material fallback from installed Steam games
 
 **Problem.** A client without mounted Half-Life 2 or Momentum base content could be missing HL2 textures even when another installed Source game had the stock material and texture packs.

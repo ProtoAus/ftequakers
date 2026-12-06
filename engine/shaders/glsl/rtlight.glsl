@@ -291,6 +291,7 @@ float StrataSpec(vec3 n, vec3 l, vec3 v)
 uniform int l_sourcegroup_count;
 uniform vec4 l_sourcegroup_pos[32]; // origin and radius squared
 uniform vec4 l_sourcegroup_rgb[32]; // rgb; w >= 1 carries diffuse plus (w - 1) specular, w < 0 specular only
+uniform vec4 l_sourcegroup_attn[32]; // FTESurf Patch 2189: l_sourceattn's, per light
 #endif
 
 void main ()
@@ -299,6 +300,13 @@ void main ()
 	float colorscale = 1.0;
 #else
 	float colorscale = max(1.0 - (dot(lightvector, lightvector)/(l_lightradius*l_lightradius)), 0.0);
+#ifdef SOURCERT
+	if (l_sourceattn.x > 0.0 && colorscale > 0.0)
+	{	//FTESurf Patch 2189: Source's 1/(c + l*d + q*d^2), faded out over the last quarter of the radius (l_sourceattn.w = 4/r)
+		float ld2 = dot(lightvector, lightvector), ld = sqrt(ld2);
+		colorscale = clamp(4.0 - ld * l_sourceattn.w, 0.0, 1.0) / max(l_sourceattn.x + ld * (l_sourceattn.y + ld * l_sourceattn.z), 1e-6);
+	}
+#endif
 #endif
 #ifdef PCF
 	/*filter the light by the shadowmap. logically a boolean, but we allow fractions for softer shadows*/
@@ -375,6 +383,12 @@ void main ()
 		vec3 delta = l_sourcegroup_pos[i].xyz - groupWorld;
 		vec3 lv = vec3(dot(delta, groupS), dot(delta, groupT), dot(delta, groupN));
 		float amt = max(1.0 - dot(lv, lv) / l_sourcegroup_pos[i].w, 0.0);
+		if (amt > 0.0 && l_sourcegroup_attn[i].x > 0.0)
+		{	//FTESurf Patch 2189: as l_sourceattn
+			float gd2 = dot(delta, delta), gd = sqrt(gd2);
+			vec4 ga = l_sourcegroup_attn[i];
+			amt = clamp(4.0 - gd * ga.w, 0.0, 1.0) / max(ga.x + gd * (ga.y + gd * ga.z), 1e-6);
+		}
 		if (amt > 0.0)
 		{
 			vec3 nl = normalize(lv);

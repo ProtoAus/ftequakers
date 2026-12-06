@@ -339,6 +339,7 @@ typedef struct dlight_s
 	float	channelfade[3];
 #ifdef RTLIGHTS
 	vec3_t lightcolourscales; //ambient, diffuse, specular
+	vec3_t sourceattn;	//FTESurf Patch 2189: Source's constant, linear, quadratic falloff (an imported Strata light); 0: 1-d^2/r^2
 #endif
 	float	corona;
 	float	coronascale;
