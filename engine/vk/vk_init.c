@@ -166,6 +166,7 @@ void VK_Submit_Work(VkCommandBuffer cmdbuf, VkSemaphore semwait, VkPipelineStage
 static int VK_Submit_Thread(void *arg);
 #endif
 static void VK_Submit_DoWork(void);
+static void VK_PipelineHud_Forget(void);	//FTESurf Patch 2204
 
 static void VK_DestroyRenderPasses(void);
 VkRenderPass VK_GetRenderPass(int pass);
@@ -579,6 +580,7 @@ static void VK_DestroySwapChain(void)
 		vkDestroySemaphore(vk.device, vk.backbufs[i].presentsemaphore, vkallocationcb);
 	}
 
+	VK_PipelineHud_Forget();	//FTESurf Patch 2204: before the frames it points at are freed
 	while(vk.unusedframes)
 	{
 		struct vkframe *frame = vk.unusedframes;
@@ -4668,6 +4670,11 @@ static struct
 		unsigned int tag;
 	} inflight[8];				//frames submitted while the HUD is on
 } vkph;
+//VK_DestroySwapChain frees the frames (and their fences) that inflight[] points at
+static void VK_PipelineHud_Forget(void)
+{
+	memset(vkph.inflight, 0, sizeof(vkph.inflight));
+}
 static double VK_PipelineHud_GPUSeconds(uint64_t ticks)
 {
 	if (vk.timestampbits < 64)

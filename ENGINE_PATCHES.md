@@ -13,6 +13,7 @@
 - Off by default and idle while off, as Patch 2197.
 
 **Verified.** Linux, RTX 2080 SUPER, NVIDIA 620.85.02, headless labwc 60 Hz, surf_kitsune, `r_pipelinehud 2` and `r_pipelinehud_dump`; OpenGL against Vulkan:
+- Follow-up: the frames-in-flight list is cleared when a swapchain rebuild frees its frames. The first push read their destroyed fences, and with the panel on, a vsync or vid_triplebuffer change crashed in NVIDIA's driver. Two rebuilds in a row now run clean.
 - vsync off, submission thread on:
   - OpenGL: cpu 1.56 / gpu 1.16 / swap waits 0.08 ms; input to shown 3.4 ms; shown 64/s, dropped 187/s.
   - Vulkan: cpu 0.63 / gpu 0.47 / swap waits 0.00 ms; input to shown 3.7 ms; shown 62/s, dropped 188/s.
