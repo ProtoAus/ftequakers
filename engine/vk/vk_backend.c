@@ -4021,9 +4021,11 @@ static qboolean BE_TrySetupMeshProgram(program_t *p, shaderpass_t *pass, unsigne
 	{
 		extern cvar_t r_alphacoverage, r_linearblend;
 		unsigned int bits = VKBE_ApplyShaderBits(pass->shaderbits);
+		//FTESurf Patch 2191: the material pass's own blend, as GLBE_LinearBlend reads pass->shaderbits: an entity
+		//faded by renderamt (BEF_FORCETRANSPARENT, bhop_eazy's glass walls) blends in display values on GL.
 		if (p->sourcelinearblend && r_linearblend.ival && shaderstate.mode == BEM_STANDARD &&
 			!shaderstate.shadowpass && !(shaderstate.forcebeflags & BEF_FORCENODEPTH) &&
-			(bits & SBITS_BLEND_BITS) == (SBITS_SRCBLEND_SRC_ALPHA | SBITS_DSTBLEND_ONE_MINUS_SRC_ALPHA))
+			(pass->shaderbits & SBITS_BLEND_BITS) == (SBITS_SRCBLEND_SRC_ALPHA | SBITS_DSTBLEND_ONE_MINUS_SRC_ALPHA))
 			perm |= PERMUTATION_SOURCE_LINEAR_BLEND;
 		if (p->sourcecutoutcoverage && r_alphacoverage.ival && shaderstate.mode == BEM_STANDARD &&
 			!shaderstate.shadowpass && !(shaderstate.flags & BEF_FORCENODEPTH) &&
