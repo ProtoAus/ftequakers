@@ -1,5 +1,9 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2192 — Mode-scoped Maps lobby assignments
+
+The dedicated server accepts one validated map-and-mode request from server QC. At spawn it consumes that request and reports the applied identity in `*lobbyrace`. GoldSrc 250fps uses the existing 4 ms AG profile, CS 1.6 uses the existing CS 1.6 profile with air accelerate 100, and Ahop selects Momentum mode 9 independently of the map's default ruleset. The next unassigned map restores ordinary movement. Local movement selection and tournament reservations remain separate. No network protocol or mover changes.
+
 ## Patch 2191 — Vulkan: faded brush entities blend as on OpenGL
 
 **Problem.** Patch 1814 blends Source's alpha-blended surfaces as if in linear light. OpenGL chooses that from the material pass's own blend (GLBE_LinearBlend reads `pass->shaderbits`). Vulkan tested the blend after BEF_FORCETRANSPARENT, so a brush entity faded by `renderamt` with an opaque material also took the linear blend on Vulkan. bhop_eazy's glass walls are such entities (func_wall, rendermode 2, renderamt 50-120, a plain LightmappedGeneric DXT1 texture): on Vulkan they read milky cyan where OpenGL shows the room behind tinted. The panel at the spawn view read 31.3 apart.

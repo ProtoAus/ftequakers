@@ -6924,6 +6924,13 @@ static void QCBUILTIN PF_sv_lobbymode_switch (pubprogfuncs_t *prinst, struct glo
 	G_FLOAT(OFS_RETURN) = !why;
 }
 
+static void QCBUILTIN PF_sv_lobbyrace_change (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	extern qboolean SV_LobbyRaceChange(const char *race, const char *map);
+	G_FLOAT(OFS_RETURN) = (prinst == sv.world.progs) &&
+		SV_LobbyRaceChange(PR_GetStringOfs(prinst, OFS_PARM0), PR_GetStringOfs(prinst, OFS_PARM1));
+}
+
 static void QCBUILTIN PF_sv_serverkeystring (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
 {
 	const char	*key = PR_GetStringOfs(prinst, OFS_PARM0);
@@ -12594,6 +12601,7 @@ static BuiltinList_t BuiltinList[] = {				//nq	qw		h2		ebfs
 	{"registercommand",	PF_sv_registercommand,0,0,	0,		352,	D("void(string cmdname, optional string desc)", "Register the given console command, for easy console use.\nConsole commands that are later used will invoke CSQC_ConsoleCommand/m_consolecommand/ConsoleCmd according to module.")},//(EXT_CSQC)
 	{"wasfreed",		PF_WasFreed,0,		0,		0,		353,	D("float(entity ent)", "Quickly check to see if the entity is currently free. This function is only valid during the half-second non-reuse window, after that it may give bad results. Try one second to make it more robust.")},//(EXT_CSQC) (should be availabe on server too)
 	{"lobbymode_switch", PF_sv_lobbymode_switch, 0, 0, 0, 0, D("float(string mode)", "SVQC only: select a known movement profile and reload the current map. The server game code must authorize the request first.")},
+	{"lobbyrace_change", PF_sv_lobbyrace_change, 0, 0, 0, 0, D("float(string mode, string map)", "SVQC only: queue one public lobby map with the named ruleset.")},
 	{"serverkey",		PF_sv_serverkeystring,0,0,	0,		354,	D("string(string key)", "Look up a key in the server's public serverinfo string. If the key contains binary data then it will be truncated at the first null.")},//
 	{"serverkeyfloat",	PF_sv_serverkeyfloat,0,0,	0,		0,		D("float(string key, optional float assumevalue)", "Version of serverkey that returns the value as a float (which avoids tempstrings).")},//
 	{"serverkeyblob",	PF_sv_serverkeyblob,0,0,	0,		0,		D("int(string key, optional void *ptr, int maxsize)", "Version of serverkey that returns data as a blob (ie: binary data that may contain nulls). Returns the full blob size, even if truncated (pass maxsize=0 to query required storage).")},//

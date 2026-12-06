@@ -61,6 +61,7 @@ cvar_t	sv_wateraccelerate	 = CVAR( "sv_wateraccelerate", "10");
 static int sv_agprofile; //map-spawn authority, never derived from raw pm_physicsmode
 static int sv_profilekind; //Patch 1589: PMPROFILE_* applied at map spawn
 static cvar_t sv_movementprofile = CVARFD("sv_movementprofile", "", CVAR_NOTFROMSERVER|CVAR_MAPLATCH, "Experimental unranked movement, applied only on map spawn: default (or empty); ag-100, ag-250, ag-1000 and cs16 (GoldSrc-style, CS 1.6 with its jump stamina and bhop cap); hl2-pre and hl2-post (Source mover with HL2 settings and its jump boost before/after the limiter; +speed sprints). Every profile but cs16 autohops under pm_autobunny (Patch 1687). Ladder intent uses analog signs; no longjump equipment.");
+static cvar_t sv_lobby_race_next = CVARFD("sv_lobby_race_next", "", CVAR_NOTFROMSERVER, "One-shot public lobby assignment (mode:map), consumed at map spawn.");
 static cvar_t sv_goldsrcprofile = CVARFD("sv_goldsrcprofile", "ag-250", CVAR_NOTFROMSERVER|CVAR_MAPLATCH, "Patch 1659: the movement a GoldSrc (BSP 30) map runs while sv_movementprofile is default: ag-100, ag-250, ag-1000 or cs16 (anything else: ag-250). Never applied on a tournament server.");
 static cvar_t sv_goldsrcview = CVARFD("sv_goldsrcview", "auto", CVAR_NOTFROMSERVER|CVAR_MAPLATCH, "Patch 1665/1687: the eye height on a GoldSrc (BSP 30) map. auto: the mode's own, Counter-Strike's (17 above the body's centre) under cs16 and Half-Life's (28) under ag-*; hl: always 28; cs: always 17. The camera and what aims from the eye (+use) move; movement and the water test keep the profile's eye.");
 
@@ -229,6 +230,7 @@ void WPhys_Init(void)
 	Cvar_Register (&sv_wateraccelerate,					cvargroup_serverphysics);
 	Cvar_Register (&sv_movementprofile, cvargroup_serverphysics);
 	Cvar_Register (&sv_goldsrcprofile, cvargroup_serverphysics);
+	Cvar_Register (&sv_lobby_race_next, cvargroup_serverphysics);
 	Cvar_Register (&sv_goldsrcview, cvargroup_serverphysics);
 	Cmd_AddCommandD ("movementprofile", SV_MovementProfile_f, "Patch 1598: set sv_movementprofile for a game you host and reload the map (the hud_gamemode picker). Not hosting: refused.");
 	Cvar_Register (&pm_sourceversion,					cvargroup_serverphysics);
@@ -4143,7 +4145,7 @@ static void SV_BareMapName(const char *in, char *out, size_t sz)
 		out[l-4] = 0;
 }
 
-static void SV_ApplyGamemodeModes(const char *mapname)
+static void SV_ApplyGamemodeModes(const char *mapname, qboolean race_ahop)
 {
 	char name[MAX_QPATH];
 	int mode = 0;
@@ -4197,7 +4199,12 @@ static void SV_ApplyGamemodeModes(const char *mapname)
 			InfoBuf_SetValueForKey(&svs.info, "maptiersrc", meta.tsrc);
 	}
 
-	if (SV_ReadEditorRuleset(mapname, &editor, false))
+	if (race_ahop)
+	{
+		mode = 9; // Momentum Ahop
+		src = "lobby";
+	}
+	else if (SV_ReadEditorRuleset(mapname, &editor, false))
 	{
 		if (editor.mode)
 		{
@@ -4345,7 +4352,30 @@ static qboolean SV_MapIsGoldSrc(const char *name)
 	VFS_CLOSE(f);
 	return LittleLong(ver) == 30;	//bspfile.h BSPVERSIONHL
 }
-static void SV_ApplyMovementProfile(const char *mapname)
+qboolean SV_LobbyRaceChange(const char *race, const char *map)
+{
+	const char *p;
+	cvar_t *lobby = Cvar_FindVar("lobby_enable"), *te = Cvar_FindVar("tournament_enable");
+	cvar_t *tr = Cvar_FindVar("tournament_reserved");
+
+	if (!isDedicated || !lobby || !lobby->value || (te && te->value) || (tr && *tr->string))
+		return false;
+	if (strcmp(race, "goldsrc250") && strcmp(race, "cs16") && strcmp(race, "ahop"))
+		return false;
+	if (!*map || *map == '.' || strlen(map) >= MAX_QPATH)
+		return false;
+	for (p = map; *p; ++p)
+		if (!((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
+		      (*p >= '0' && *p <= '9') || *p == '-' || *p == '_' || *p == '.'))
+			return false;
+	// QC's localcmd cannot set protected cvars. Queue the validated operation
+	// here, including cleanup if changelevel fails before the spawn hook.
+	Cbuf_AddText(va("set sv_lobby_race_next %s:%s\nchangelevel %s\nset sv_lobby_race_next \"\"\n",
+	               race, map, map), RESTRICT_LOCAL);
+	return true;
+}
+
+static void SV_ApplyMovementProfile(const char *mapname, const char *race)
 {
 	const pmprofile_t *p;
 	const char *sel;
@@ -4360,7 +4390,8 @@ static void SV_ApplyMovementProfile(const char *mapname)
 		}
 		*sv_lobbymode_map = 0;
 	}
-	sel = sv_movementprofile.string;
+	sel = !strcmp(race, "goldsrc250") ? "ag-250" : !strcmp(race, "cs16") ? "cs16" :
+		  !strcmp(race, "ahop") ? "" : sv_movementprofile.string;
 	sv_agprofile = 0;
 	sv_profilekind = 0;
 	InfoBuf_SetValueForStarKey(&svs.info, "*movementprofile", "");
@@ -4389,7 +4420,7 @@ static void SV_ApplyMovementProfile(const char *mapname)
 	}
 	Q_snprintfz(tick, sizeof(tick), "%g", p->tick);
 	SV_AGOverride("pm_ticrate", tick); SV_AGOverride("pm_stepheight", "18");
-	SV_AGOverride("sv_friction", "4"); SV_AGOverride("sv_airaccelerate", "10");
+	SV_AGOverride("sv_friction", "4"); SV_AGOverride("sv_airaccelerate", !strcmp(race, "cs16") ? "100" : "10");
 	// Keep the profile's default cap, but let the player follow live sv_maxvelocity.
 	SV_AGOverride("pm_maxvelocity", "0");
 	if (PM_ProfileHL2(p->kind))
@@ -4436,14 +4467,33 @@ static void SV_ApplyMovementProfile(const char *mapname)
 void SV_ApplyGamemode(const char *mapname)
 {
 	char name[MAX_QPATH];
-
-	SV_ApplyGamemodeModes(mapname);
+	const char *race = "", *next = sv_lobby_race_next.string;
+	cvar_t *te = Cvar_FindVar("tournament_enable"), *tr = Cvar_FindVar("tournament_reserved");
+	qboolean goldsrc = false;
 
 	if (!mapname || !*mapname)
 		return;
 	SV_BareMapName(mapname, name, sizeof(name));
+	if (*next && !(te && te->value) && !(tr && *tr->string))
+	{
+		goldsrc = SV_MapIsGoldSrc(name);
+		if (!Q_strcasecmp(next, va("goldsrc250:%s", name)) &&
+			(goldsrc || !Q_strncasecmp(name, "bhop_", 5) || !Q_strcasecmp(name, "agtricks")))
+			race = "goldsrc250";
+		else if (!Q_strcasecmp(next, va("cs16:%s", name)) && goldsrc)
+			race = "cs16";
+		else if (!Q_strcasecmp(next, va("ahop:%s", name)) && !goldsrc)
+			race = "ahop";
+	}
+	// Consume even on a mismatch. Votes, cycle, console maps and restarts
+	// have no assignment of their own and must not inherit this one.
+	Cvar_ForceSet(&sv_lobby_race_next, "");
+	SV_ApplyGamemodeModes(mapname, !strcmp(race, "ahop"));
 	SV_LoadMapRuleset(name);
-	SV_ApplyMovementProfile(name);
+	SV_ApplyMovementProfile(name, race);
+	if (!strcmp(race, "ahop") && strcmp(pms_appliedfile, "cfg/lobby/mode_ahop.cfg"))
+		race = "";
+	InfoBuf_SetValueForStarKey(&svs.info, "*lobbyrace", *race ? race : "default");
 
 	if (pms_mapover)
 		Con_Printf("^5movement^7: %s adds %i cvar%s from %s\n",
