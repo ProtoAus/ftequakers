@@ -7373,7 +7373,7 @@ static qboolean BE_GeneratePortalView(batch_t *batch, shader_t *bs)
 	VkMemoryBarrier resume = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
 	const VkPipelineStageFlags stages = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
 		VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
-	float oldil;
+	float oldil, oldilm;
 	int oldbem;
 
 	if (level >= r_portalrecursion.ival || level >= R_MAX_RECURSE-1 || !cl.worldmodel)
@@ -7388,6 +7388,7 @@ static qboolean BE_GeneratePortalView(batch_t *batch, shader_t *bs)
 		return false;
 	oldbem = shaderstate.mode;
 	oldil = shaderstate.identitylighting;
+	oldilm = shaderstate.identitylightmap;
 	targ = &shaderstate.rt_portal[level];
 
 	if (R2D_Flush)
@@ -7405,6 +7406,11 @@ static qboolean BE_GeneratePortalView(batch_t *batch, shader_t *bs)
 	shaderstate.tex_refraction = &targ->q_colour;
 	VKBE_SelectMode(oldbem);
 	shaderstate.identitylighting = oldil;
+	//FTESurf Patch 2190: the nested view ended on BE_RotateForEntity(&r_worldentity) at identity lighting 1, and the
+	//next world batch has the same entity, so VKBE_PrepareBatch kept that block: every world surface drawn after a
+	//water/refract/portal capture lost exposure (GL reads identitylighting at each draw). Rebuild it with the outer view's.
+	shaderstate.identitylightmap = oldilm;
+	shaderstate.curentity = NULL;
 	return true;
 }
 
@@ -7418,7 +7424,7 @@ static qboolean BE_GenerateRefraction(batch_t *batch, shader_t *bs)
 	struct vk_water_key reflect = {0}, refract = {0};
 	qbyte *waterpvs = NULL;
 	batch_t *shared = NULL;
-	float oldil;
+	float oldil, oldilm;
 	int oldbem;
 	if (bs->flags & SHADER_HASPORTAL)
 		return BE_GeneratePortalView(batch, bs);
@@ -7431,6 +7437,7 @@ static qboolean BE_GenerateRefraction(batch_t *batch, shader_t *bs)
 		return false;
 	oldbem = shaderstate.mode;
 	oldil = shaderstate.identitylighting;
+	oldilm = shaderstate.identitylightmap;
 
 #ifdef GLQUAKE
 	if (sourcewaterview && !r_refdef.recurse && !R_SourceWaterViewBatch(batch, &shared, &bs, &need))
@@ -7624,6 +7631,11 @@ static qboolean BE_GenerateRefraction(batch_t *batch, shader_t *bs)
 	*/
 	VKBE_SelectMode(oldbem);
 	shaderstate.identitylighting = oldil;
+	//FTESurf Patch 2190: the nested view ended on BE_RotateForEntity(&r_worldentity) at identity lighting 1, and the
+	//next world batch has the same entity, so VKBE_PrepareBatch kept that block: every world surface drawn after a
+	//water/refract/portal capture lost exposure (GL reads identitylighting at each draw). Rebuild it with the outer view's.
+	shaderstate.identitylightmap = oldilm;
+	shaderstate.curentity = NULL;
 
 	return true;
 }

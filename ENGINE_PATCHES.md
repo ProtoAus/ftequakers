@@ -1,5 +1,15 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2190 — Vulkan: world surfaces keep auto-exposure after a water or portal view
+
+**Problem.** On Vulkan, a Source HDR map's walls and floors did not follow auto-exposure (nor `r_exposure`) whenever a water, refract or portal capture view was drawn that frame (`hl2_water` 1, 2 or 5, refract glass, portals). The nested view ends on `BE_RotateForEntity(&r_worldentity)` at identity lighting 1. The next world batch has the same entity, so VKBE_PrepareBatch kept that lighting block: every world surface drawn after the capture had `e_lmscale` without the exposure. OpenGL reads identity lighting at each draw. On bhop_ancientcanals (exposure 1.81) exposure brightened OpenGL's walls x1.31 and Vulkan's x1.000; the sky, water and lamps followed it on both.
+
+**Change.** BE_GenerateRefraction and BE_GeneratePortalView restore the outer view's identity lightmap as well as its identity lighting, and clear the current entity, so the next batch rebuilds its lighting block with the outer view's exposure (vk_backend.c only).
+
+**Verified.**
+- Linux, RTX 2080 SUPER, 1280x720, bhop_ancientcanals sweep camera, sweep settings (`hl2_water 2`, `r_autoexposure_rate 100`), OpenGL against Vulkan with exposure settled: 6.09 -> 1.45 (frame means 66.2 / 60.3 -> 66.2 / 65.0). Walls now brighten x1.31 on both. With `r_autoexposure 0` it reads 1.14, as before.
+- Regression list (11 spawn views, OpenGL against Vulkan): surf_tensor2 4.22 -> 1.58 (water); surf_kitsune 0.92 -> 0.55; bhop_naissancee_act1ab 0.43; surf_beginner 0.39; bhop_canals 0.93; ahop_coast 0.88; surf_dragonfall 1.2; surf_boreas 1.21; bhop_eazy 10.29 (unchanged: the far sun glow). bhop_ancientcanals reads 24.5 in the multi-map sweep: OpenGL draws red sky panels and different water there only after other maps have loaded (OpenGL state, not this change); its walls now match.
+
 ## Patch 2170 - Journal reader: late angle operations, counts join tiers and shapes that never read clean (readers only, game 1f23d8b9)
 
 **Problem.** The journal reader called some journals clean that it could not fully join to their counts (a scale or sign
