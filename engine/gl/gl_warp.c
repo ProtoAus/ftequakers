@@ -171,6 +171,28 @@ void R_TouchForcedSky(void)
 }
 
 static void R_LoadSky(const char *sky);
+/*FTESurf Patch 2207: skies went missing a few maps into a session (GL drew the missing image, Vulkan black): a sky shader
+  registered for an earlier map is found again by R_RegisterShader, but Image_Purge unloaded its faces when a map in
+  between did not use it (P1548 keeps only the sky in use). The faces are still the same image_t, so the "even one face"
+  test passed, and nothing loaded them again. Image_GetTexture reloads an unloaded image in place.
+  Repro: surf_rampbug (sky_day01_01), surf_sketchy, then surfcatch_collision (its missing GoldSrc sky falls through to
+  sky_day01_01).*/
+static void R_ReloadSkyFaces(shader_t *s)
+{
+	int i, j;
+	if (!s || !s->skydome)
+		return;
+	for (i = 0; i < 6; i++)
+		for (j = 0; j < 2; j++)
+		{
+			texid_t t = j ? s->skydome->nearbox_textures[i] : s->skydome->farbox_textures[i];
+			if (!t || t->status != TEX_NOTLOADED || !*t->ident)
+				continue;
+			t = Image_GetTexture(t->ident, t->subpath, t->flags | IF_LOADNOW, NULL, NULL, 0, 0, TF_INVALID);
+			if (t && t->status == TEX_LOADING)
+				COM_WorkerPartialSync(t, &t->status, TEX_LOADING);
+		}
+}
 //no forced sky, or a six-face one where every face is missing (Shader_ParseSkySides fills
 //each with r_blackimage, so the "even one face" test in R_LoadSky keeps it)
 static qboolean R_ForcedSkyEmpty(void)
@@ -308,6 +330,7 @@ static void R_LoadSky(const char *sky)
 		//crappy old path that I still need to fix up a bit
 		//unlike cubemaps, this works on gl1.1/gles1, and also works with the different faces as different sizes.
 		forcedsky = R_RegisterShader(shadername, 0, va("{\nsort sky\nskyparms \"%s\" 512 -\nsurfaceparm nodlight\n}", sky));
+		R_ReloadSkyFaces(forcedsky);	//FTESurf Patch 2207: an earlier map's, with its faces purged since
 		//check that we actually got some textures.
 		//we accept the skybox if even 1 face is valid.
 		//we ignore the replacement only request if all are invalid.

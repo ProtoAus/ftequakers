@@ -1,5 +1,17 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2207 — Skies no longer go missing a few maps into a session
+
+**Problem.** After several map changes in one session, a map's sky could draw as the missing-texture checker on OpenGL or black on Vulkan, while the same map loaded alone was fine. Lobbies change maps all session, so players saw it. The sky shader was registered on an earlier map and is found again by R_RegisterShader. Image_Purge had unloaded its six face images when a map in between did not use that sky (Patch 1548 keeps only the sky in use). The faces are still the same image_t, so R_LoadSky's "even one face present" test passed, and nothing loaded them again.
+
+**Change.** gl_warp.c R_ReloadSkyFaces: when R_LoadSky gets a skybox shader, any face whose image is unloaded is requested again. Image_GetTexture reloads an unloaded image in place. A fresh sky and the sky in use (kept by R_TouchForcedSky) are unaffected.
+
+**Verified.** Linux, RTX 2080 SUPER, player defaults, OpenGL against Vulkan:
+- Repro: surf_rampbug (sky_day01_01), surf_sketchy, then surfcatch_collision. Its missing GoldSrc sky "morningdew" falls through to sky_day01_01.
+  - Before: the sky region read 87.6/54.3/47.9 on OpenGL (red checker) and 10.8/10.3/7.8 on Vulkan (black); GL against Vulkan 44.62.
+  - After: 148.4/151.5/152.6 on both, exactly the sky of surfcatch_collision loaded alone; GL against Vulkan 0.46.
+- The build is clean.
+
 ## Patch 2206 — Vulkan with vsync on Wayland: input as fresh as OpenGL's (frame-callback pacing)
 
 **Problem.** Patch 2204's panel showed Vulkan with vsync taking 47-63 ms from input to screen, against OpenGL's 14 ms. With vsync, OpenGL on Wayland asks for a frame callback before each swap (P1602). WL_MayRefresh then holds the next drawn frame until the compositor says one is due, so that frame's input is fresh. Vulkan never asked, and its Wayland renderer table had no WL_MayRefresh at all. So it drew ahead into every swapchain image and showed input one refresh per image late: 3 images 47 ms, 4 images 63 ms.
