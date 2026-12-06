@@ -1,5 +1,23 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2200 — Vulkan: Strata props take their baked sun (bhop_canals)
+
+**Problem.** Lex: on Vulkan, "big patches of bhop_canals were unlit by the sun". The world matched OpenGL once Patches 2169 and 2190 were in, but baked static props on Strata maps were still too dark and too cool. canals' rock cliffs at one view read 46.5 on Vulkan against 60.9 on OpenGL. Strata's VRAD keeps a prop's direct sun out of its .vhv colours and stores its share in the alpha. OpenGL's vertexlit adds `r_shadows_vhvsun` × that alpha in linear light (Patch 1780; the game sets the cvar per Strata map). Vulkan's vertexlit read the bake's RGB and ignored the alpha.
+
+**Change.**
+- The entity block appends `w_vhvsun` (sys/defs.h and vk_backend.c, after `w_fogsource`), filled from `r_shadows_vhvsun` every draw. A uniform, not a `!!cvar`: a specialization constant would keep the value from before the map set it.
+- vmt/vertexlit hands the bake's alpha to the fragment stage, from the vertex colours or from the rigid instancing bake, and adds the sun in linear light at the light's storage scale, after the prop shadow term, as OpenGL does.
+- Vulkan has no cascades for this sun, so all of it lands, as on OpenGL without FAKESHADOWS (`r_shadows` below 2).
+- r_vmtvulkan.h: only the vmt/vertexlit and vmt/vertexlit_inst entries are regenerated (build-vmt-vulkan.py; the other 71 are unchanged).
+
+**Verified.**
+- Linux, RTX 2080 SUPER, 1280x720, bhop_canals, player defaults (`r_autoexposure_rate 100`), OpenGL against Vulkan:
+  - canals' rocks at the view: 15.09 -> 1.16 (60.9 / 46.5 -> 60.7 / 60.9);
+  - nine views across the map: all at or under 1.7, except one view of an animated smoke volume, which differs as much between two runs of the same renderer (14.6).
+- On the way, ruled out: model LODs (`r_lodscale 0`), the prop colour cache (`vk_prop_cache 0`), instancing, ambient cubes, realtime lights, `r_srclight`, exposure. A debug log showed both renderers bind the same bake bytes and light values; OpenGL/Vulkan per channel was 1.38 / 1.32 / 1.26, the warm `r_shadows_vhvsun` (8.85 7.72 4.70).
+- Against a build near 0.1.84, the same nine views read 3.7-34.9 (Vulkan darker in most), now 0.4-1.7.
+- Regression lists (11 spawn views, OpenGL against Vulkan): sweep settings unchanged within noise (bhop_eazy 1.82, surf_tensor2 1.56, surf_dragonfall 1.2, surf_boreas 1.19, ahop_coast 0.88, bhop_canals 0.84, surf_kitsune 0.57, bhop_naissancee_act1ab 0.43, surf_beginner 0.39). Player defaults: all under 1.6 except surf_tensor2 2.94 (rain particles; one streak near the camera) and bhop_ancientcanals (OpenGL's red sky panels after other maps).
+
 ## Patch 2196 — OpenGL auto-exposure never measures the bloomed picture
 
 **Problem.** Found by worldofsurf-97 in Vulkan parity testing: on bhop_eazy's spawn with r_bloom 1 and

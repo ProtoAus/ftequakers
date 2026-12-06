@@ -604,6 +604,7 @@ typedef struct
 	vec4_t e_vlscale;
 	vec4_t knife_settings[3];	// knife_finish's live cvars (VKBE_KnifeUniforms)
 	vec4_t w_fogsource;	// FTESurf Patch 2181: x 1 = Source's fog blend (GL's w_fog[1].z, P2173)
+	vec4_t w_vhvsun;	// FTESurf Patch 2200: r_shadows_vhvsun (GL's P1780 Strata .vhv sun), w unused
 } vkcbuf_entity_t;
 
 #define VK_FALLBACK_VERTICES 65536u
@@ -6036,6 +6037,10 @@ static void BE_RotateForEntity (const entity_t *fte_restrict e, const model_t *f
 	// non-oblique perspective view, device Z = x + y / forward distance.
 	cbe->w_depthprojection[0] = (1.0f - r_refdef.m_projection_std[10]) * 0.5f;
 	cbe->w_depthprojection[1] = r_refdef.m_projection_std[14] * 0.5f;
+	{	//FTESurf Patch 2200: GL vertexlit reads the cvar as a uniform, the game sets it per map
+		extern cvar_t r_shadows_vhvsun;
+		Vector4Set(cbe->w_vhvsun, r_shadows_vhvsun.vec4[0], r_shadows_vhvsun.vec4[1], r_shadows_vhvsun.vec4[2], 0);
+	}
 	Vector4Set(cbe->w_source_sunlm, 0, 0, 0, 1);
 #ifdef RTLIGHTS
 	if (cl.worldmodel && cl.worldmodel->fromgame == fg_new)

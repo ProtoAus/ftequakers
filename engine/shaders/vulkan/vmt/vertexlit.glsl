@@ -80,6 +80,8 @@ layout(std430, binding=SOURCE_RIGID_BAKE_BINDING) readonly buffer rigid_bake { u
 // P1919: unbumped, the linear light; bumped, the four lights' attenuation. Per vertex, as GL.
 layout(location=14) varying vec4 src_v;
 #endif
+// P2200: Strata's baked direct sun share, the .vhv alpha (GL's light.a, P1780); 0 without a bake.
+layout(location=15) varying float vhv_sun;
 
 // Source's six-face cube by a unit normal (common_vertexlitgeneric_dx9.h AmbientLight).
 vec3 SourceCube(vec4 face[6], vec3 n)
@@ -178,12 +180,15 @@ void main()
 	gl_Position = clip;
 	instance_colour = prop.colour;
 	instance_lightdir = prop.direction.xyz;
-	vec3 vertex_light = unpackUnorm4x8(baked_rgba[prop.bake.x + gl_VertexIndex]).rgb;
+	vec4 vertex_bake = unpackUnorm4x8(baked_rgba[prop.bake.x + gl_VertexIndex]);
+	vec3 vertex_light = vertex_bake.rgb;
+	vhv_sun = vertex_bake.a;
 	vec3 ambient = prop.ambient.rgb, direction = prop.direction.rgb, direct = prop.direct.rgb;
 #else
 	gl_Position = ftetransform();
 	// GL's VC (P259): only the entity's own bake, not whatever colours the draw has
 	vec3 vertex_light = VC ? v_colour.rgb : vec3(1.0);
+	vhv_sun = VC ? v_colour.a : 0.0;
 	vec3 ambient = e_light_ambient, direction = e_light_dir, direct = e_light_mul;
 #endif
 #ifdef SOURCE_PROP_SUN
@@ -349,6 +354,10 @@ void main()
 		shaded -= directional * (1.0 - lit);
 	}
 #endif
+	// P2200, GL's P1780: Strata's baked direct sun (r_shadows_vhvsun per unit of the .vhv alpha), added in linear light
+	// at the light's storage scale. Vulkan has no cascades for it, so it all lands (GL's shsun without FAKESHADOWS).
+	if (vhv_sun > 0.0 && dot(w_vhvsun.rgb, vec3(1.0)) > 0.0)
+		shaded = pow(pow(max(shaded, vec3(0.0)), vec3(2.2)) + w_vhvsun.rgb * vhv_sun * pow(e_lmscale.rgb, vec3(2.2)), vec3(1.0 / 2.2));
 
 	// VertexLitGeneric authors its diffuse tint as a display-space multiplier.
 	// Unlike LightmappedGeneric, this tint must not get another gamma conversion.

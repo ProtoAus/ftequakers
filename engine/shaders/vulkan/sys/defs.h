@@ -48,6 +48,7 @@ layout(std140, binding=0) uniform entityblock
 	vec4 knife_pad[3]; // the C struct always has them: keeps w_fogsource at its offset
 #endif
 	vec4 w_fogsource; // P2181: x 1 = Source's fog blend (GL's w_fog[1].z, P2173)
+	vec4 w_vhvsun; // P2200: r_shadows_vhvsun, linear sun per unit of a Strata .vhv alpha (GL's P1780)
 };
 #define W_USER
 #define e_lmscale (e_lmscales[0])
