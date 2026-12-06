@@ -1,5 +1,39 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2170 - Journal reader: late angle operations, counts join tiers and shapes that never read clean (readers only, game 1f23d8b9)
+
+**Problem.** The journal reader called some journals clean that it could not fully join to their counts (a scale or sign
+change around a frame, views past pitch 90, views that moved on frames the counts do not govern, transformed or absolute
+input that fed the view), read a re-sent older angle operation as a fault, and judged fractional count reports with one
+fixed allowance that was both too wide for small frames and too narrow for honest reports of both signs.
+
+**Change.** tools/hidcheck.py; no format change. A late angle operation (an id below one already seen for its nonce)
+binds nothing: its frame is unresolved, never a fault; annotation poses must be in the views' range before they become a
+baseline; relative sets stay held. Counts join: whole reports under 1e6 compare exactly; with fractional reports a frame
+reads clean within what the window's net sum can carry, reads never clean within what %g can have rounded off each printed
+report and the delta, and is broken past that; counts must be in the engine's %g form. The listed shapes set
+identity_blind (every fault still stands); a clamped pitch abstains only on a signed bound on the side the counts push
+toward. Details: game AGENT_NOTES "P2170".
+
+**Verified.** test_hidcheck 1687/0, test_anglecause 47, test_journal_neverclean 31 (new), test_journal_diagnostics 32,
+test_rcptcheck 924/0, receipt suites OK; two independent reviews over five rounds (predicates and evidence; what a forged
+journal gains), clear. Live journals (537): no new fault; 3 read never clean. Live in surfd generation gen2170 (5 Dec).
+
+## Patch 1927b - Every piece of a restored run judged on its own (readers only, game 1f23d8b9; follows Patch 1927)
+
+**Problem.** Patch 1927 judged only the attempt after a recording's last restore; moves before it kept a restored run
+from clearing but were never judged themselves.
+
+**Change.** tools/reccheck.py; no format change. Each stretch before a restore is a piece with its own clock origin,
+commands and abstentions; earlier_attempts() joins it with final_attempt's frame rule on the frames numbered within its
+own commands and drawn before the next restore's landing. A piece whose delay is not established is convicted only by the
+command rule. The journal anchor holds a piece only when no pause row follows it and the recording's own command count
+does not restart after it (both server-written). Piece faults name where they are; the run's anchor word is the worst.
+
+**Verified.** test_reccheck 1504/0 (case_earlier_pieces and review cases); corpus of 583 local recordings: faults
+unchanged (138); live restore receipts (27): no word change; two independent reviews over four rounds, clear. Live in
+surfd generation gen2170 (5 Dec).
+
 ## Patch 2183 — Temporal anti-aliasing to try: r_taa (OpenGL)
 
 **Problem.** Lex asked for TXAA "or a version of it" to play with: the game runs fast enough to afford one. TXAA is NVIDIA's own, closed technique (MSAA plus a temporal filter); this is the open, generic form of the same thing.
