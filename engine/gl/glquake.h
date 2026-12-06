@@ -775,6 +775,8 @@ extern void (APIENTRY *qglGetQueryObjectuivARB)(GLuint id, GLenum pname, GLuint 
 //FTESurf Patch 782: ARB_timer_query (core in GL 3.3), for r_budget's GPU half
 extern void (APIENTRY *qglQueryCounter)(GLuint id, GLenum target);
 extern void (APIENTRY *qglGetQueryObjectui64v)(GLuint id, GLenum pname, unsigned long long *params);
+extern void (APIENTRY *qglGetInteger64v)(GLenum pname, long long *data);	//FTESurf Patch 2197
+void GL_PipelineHud_Reset(void);	//FTESurf Patch 2197 (gl_screen.c)
 #ifndef GL_TIMESTAMP
 #define GL_TIMESTAMP 0x8E28
 #endif

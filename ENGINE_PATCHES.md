@@ -1,5 +1,42 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2197 — r_pipelinehud: how frames reach the screen, and where their time goes (engine)
+
+**Problem.** Lex: "some sort of hud/overlay telling us exactly which rendering/pipeline/mode opengl/vk explicit mode on/off, calculated input latency / refresh delay / sync delay ... anything we could use to diagnose these problems in the future". Round 5 had just found a cause that nothing on screen could show: his labwc ran with `WLR_RENDER_NO_EXPLICIT_SYNC=1`, an old NVIDIA leak workaround. Without explicit sync, NVIDIA's egl-wayland2 waits for the GPU at every swap, and on surf_fairy that cost 23% of the frame rate.
+
+**Change.** `r_pipelinehud 1` (saved, off by default) draws a panel at the top left, below r_budget's panel when that is on; `2` adds detail. `r_pipelinehud_dump` prints the same lines to the console and log, for bug reports.
+- **What draws and where it goes.**
+  - Renderer and GPU string; the window system backend and desktop (XDG_CURRENT_DESKTOP).
+  - Resolution, fullscreen and the output's refresh; MSAA, vsync and the frame cap.
+  - sys_framepacing's mode, what it is doing (planning starts, standing aside because the swap waits, or idle) and the GPU queue bound its drain gives.
+  - On Wayland: whether the compositor offers explicit sync (`wp_linux_drm_syncobj_manager_v1`, noted, not bound: EGL binds its own). On NVIDIA, "off" is flagged red with "the driver waits for the GPU at every swap".
+  - On Wayland: the tearing hint sent, whether presentation feedback is available, and r_latewarp.
+  - On Vulkan: the swapchain's present mode.
+- **Where a frame's time goes.**
+  - fps with the 1% and 0.1% lows (r_frametime's window, as net_graph).
+  - CPU (input read to swap), GPU span (GL timestamps where the frame's GL work starts and just before the swap, read back up to 8 frames later without waiting), how long the swap blocks.
+  - How many frames the GPU is behind: unsignalled fences from earlier swaps.
+- **Input to shown (Wayland, OpenGL).**
+  - Each swap asks `wp_presentation` for feedback, tagged with the frame. The presented time is moved onto Sys_DoubleTime's clock by reading the compositor's clock_id clock at the event.
+  - The delay from the frame's input read to its presentation is split into CPU (input to swap), GPU (swap to GPU done; GPU time put on the CPU clock by a `glGetInteger64v(GL_TIMESTAMP)` reading once a second) and display (GPU done to shown).
+  - Also: frames shown and dropped a second; the refresh interval, "not constant" when the compositor reports 0 (adaptive sync, or a virtual output); the interval between shown frames; how many were shown at a vsync, scanned out directly (zero copy), or timed by the hardware clock.
+  - A frame is folded into the averages once it is 24 frames old, so late feedback still counts. Averages are published twice a second.
+- New: `glGetInteger64v` in the GL loader (with ARB_timer_query); `GL_PipelineHud_Reset` when the context goes; `Sys_FramePacing_Describe` in sys_linux.c and sys_win.c.
+- Nothing runs while it is off. The input stamp is one Sys_DoubleTime a frame and returns at once when off; no queries, fences or feedback are made.
+
+**Verified.**
+- linux64 m-rel: no new warnings. The changed files compiled with the win64 command line (x86_64-w64-mingw32, `make -n FTE_TARGET=win64`). It caught `GL_TIMEOUT_EXPIRED` missing from Windows' gl.h, now defined.
+- Rig: headless labwc 0.20.3 (wlroots 0.20), RTX 2080 SUPER, NVIDIA 620.85.02, surf_fairy paused at 20 s, `r_pipelinehud 2`, screenshot + dump.
+- **As on Lex's desktop** (Vulkan renderer, explicit sync off):
+  - "explicit sync off (the driver waits for the GPU at every swap)"; pacing 5 standing aside because the swap waits.
+  - cpu 2.41 / gpu 2.85 / swap waits 1.61 ms.
+  - Input to shown 6.2 ms (max 9.9); shown 62/s, dropped 182/s at the headless output's 60 Hz.
+- **Explicit sync on:**
+  - "explicit sync on"; pacing planning starts with the GPU queue <= 1.
+  - swap waits 0.06 ms; input to shown 3.6 ms (max 5.2).
+- Those runs added the latency's parts over all frames but the total over the shown ones, so the parts summed past the total. Now all four come from the same shown frames, and the finish time is held between the swap and the showing.
+- Not seen on real hardware yet: what Lex's 360 Hz panel reports for the refresh with adaptive sync on, and the vsync, zero-copy and hardware-clock flags. The headless output reports none of them.
+
 ## Patch 2200 — Vulkan: Strata props take their baked sun (bhop_canals)
 
 **Problem.** Lex: on Vulkan, "big patches of bhop_canals were unlit by the sun". The world matched OpenGL once Patches 2169 and 2190 were in, but baked static props on Strata maps were still too dark and too cool. canals' rock cliffs at one view read 46.5 on Vulkan against 60.9 on OpenGL. Strata's VRAD keeps a prop's direct sun out of its .vhv colours and stores its share in the alpha. OpenGL's vertexlit adds `r_shadows_vhvsun` × that alpha in linear light (Patch 1780; the game sets the cvar per Strata map). Vulkan's vertexlit read the bake's RGB and ignored the alpha.

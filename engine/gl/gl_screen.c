@@ -61,6 +61,109 @@ needs almost the entire 256k of stack space!
 ==================
 */
 void SCR_DrawCursor(void);
+
+/*FTESurf Patch 2197: r_pipelinehud's GL half. A timestamp where the frame's GL work starts and one just before the
+  swap, read back up to PHG_RING frames later without waiting, put on the CPU's clock by a GL_TIMESTAMP reading once
+  a second; and a fence per swap, whose unsignalled count at the next swap is how many frames the GPU is behind.*/
+#define PHG_RING 8
+#ifndef GL_TIMEOUT_EXPIRED
+#define GL_TIMEOUT_EXPIRED 0x911B	//GL 3.2 / ARB_sync; older gl.h (Windows) lacks it
+#endif
+static struct
+{
+	qboolean made;
+	GLuint q[PHG_RING][2];
+	GLsync fence[PHG_RING];
+	unsigned int frame[PHG_RING];
+	qboolean pending[PHG_RING];
+	double offset, nextcal;	//CPU seconds = GPU seconds + offset
+	int slot;				//this frame's, -1 when not measuring
+} phg = {false, {{0}}, {0}, {0}, {0}, 0, 0, -1};
+void GL_PipelineHud_Reset(void)
+{	//the context went away with its queries and fences: forget the names, do not delete them
+	memset(&phg, 0, sizeof(phg));
+	phg.slot = -1;
+}
+static void GL_PipelineHud_Read(void)
+{
+	unsigned long long t0, t1;
+	GLuint avail;
+	int s;
+	for (s = 0; s < PHG_RING; s++)
+	{
+		if (!phg.pending[s])
+			continue;
+		avail = 0;
+		qglGetQueryObjectuivARB(phg.q[s][1], GL_QUERY_RESULT_AVAILABLE_ARB, &avail);
+		if (!avail)
+			continue;
+		qglGetQueryObjectui64v(phg.q[s][0], GL_QUERY_RESULT_ARB, &t0);
+		qglGetQueryObjectui64v(phg.q[s][1], GL_QUERY_RESULT_ARB, &t1);
+		phg.pending[s] = false;
+		if (phg.nextcal > 0 && t1 >= t0)
+			R_PipelineHud_GPUDone(phg.frame[s], t1 / 1e9 + phg.offset, (t1 - t0) / 1e9);
+	}
+}
+static void GL_PipelineHud_Begin(void)
+{
+	int s;
+	double now;
+	phg.slot = -1;
+	if (!R_PipelineHud_Active() || !qglQueryCounter || !qglGetQueryObjectui64v || !qglGetQueryObjectuivARB || !qglGenQueriesARB)
+		return;
+	if (!phg.made)
+	{
+		qglGenQueriesARB(PHG_RING*2, &phg.q[0][0]);
+		phg.made = true;
+	}
+	now = Sys_DoubleTime();
+	if (qglGetInteger64v && now >= phg.nextcal)
+	{
+		long long g = 0;
+		qglGetInteger64v(GL_TIMESTAMP, &g);
+		if (g > 0)
+		{
+			phg.offset = Sys_DoubleTime() - g / 1e9;
+			phg.nextcal = now + 1;
+		}
+	}
+	GL_PipelineHud_Read();
+	s = R_PipelineHud_Frame() % PHG_RING;
+	phg.pending[s] = false;	//never read in PHG_RING frames: dropped
+	phg.frame[s] = R_PipelineHud_Frame();
+	qglQueryCounter(phg.q[s][0], GL_TIMESTAMP);
+	phg.slot = s;
+}
+//just before the swap: the frame's last GPU work, and how many earlier frames the GPU has still not finished
+static float GL_PipelineHud_End(void)
+{
+	int s = phg.slot, i, behind = 0;
+	if (s < 0)
+		return 0;
+	qglQueryCounter(phg.q[s][1], GL_TIMESTAMP);
+	phg.pending[s] = true;
+	if (qglFenceSync && qglClientWaitSync && qglDeleteSync)
+	{
+		for (i = 0; i < PHG_RING; i++)
+		{
+			if (!phg.fence[i])
+				continue;
+			if (qglClientWaitSync(phg.fence[i], 0, 0) == GL_TIMEOUT_EXPIRED)
+				behind++;
+			else
+			{
+				qglDeleteSync(phg.fence[i]);
+				phg.fence[i] = NULL;
+			}
+		}
+		if (phg.fence[s])
+			qglDeleteSync(phg.fence[s]);
+		phg.fence[s] = qglFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+	}
+	phg.slot = -1;
+	return behind;
+}
+
 qboolean GLSCR_UpdateScreen (void)
 {
 	qboolean nohud;
@@ -154,6 +257,7 @@ qboolean GLSCR_UpdateScreen (void)
 	Shader_DoReload();
 
 	GLBudget_FrameBegin();	//FTESurf Patch 782: past the early returns; ended just before the swap
+	GL_PipelineHud_Begin();	//FTESurf Patch 2197
 	qglDisable(GL_SCISSOR_TEST);
 
 #ifdef TEXTEDITOR
@@ -363,10 +467,12 @@ qboolean GLSCR_UpdateScreen (void)
 		{	//FTESurf Patch 2165: the swap's wait decides r_gl_midframeflush's extra points
 			extern void GLBE_NoteSwap(double swap, double frame);
 			static double lastswapend;
+			float behind = GL_PipelineHud_End();	//FTESurf Patch 2197
 			double swapstart = Sys_DoubleTime(), swapend;
 			VID_SwapBuffers();
 			swapend = Sys_DoubleTime();
 			GLBE_NoteSwap(swapend - swapstart, lastswapend ? swapend - lastswapend : 0);
+			R_PipelineHud_Swap(swapstart, swapend, behind);
 			lastswapend = swapend;
 		}
 		RSpeedEnd(RSPEED_PRESENT);

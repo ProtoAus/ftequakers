@@ -2233,6 +2233,21 @@ qboolean Sys_FramePaceDrainActive(void)
 {
 	return Sys_FramePacePresentActive() || (sys_framepacing.ival == 5 && qrenderer == QR_OPENGL && g_pred_start > 0);
 }
+//FTESurf Patch 2197: r_pipelinehud's pacing column (sys_linux.c and sys_win.c alike)
+const char *Sys_FramePacing_Describe(void)
+{
+	static char out[96];
+	const char *state = "";
+	if (sys_framepacing.ival == 5)
+		state = g_swap_blocks ? " (aside: the swap waits)" : Sys_FramePacePredictActive() ? " (planning starts)" : " (idle)";
+	if (Sys_FramePaceDrainActive() && Sys_FramePaceDrainDepth() > 0)	//drain 1 waits for this frame, 2 the one before, ...
+		Q_snprintfz(out, sizeof(out), "%i%s, gpu queue <= %i", sys_framepacing.ival, state, Sys_FramePaceDrainDepth() - 1);
+	else if (g_swap_blocks)
+		Q_snprintfz(out, sizeof(out), "%i%s", sys_framepacing.ival, state);	//the swap itself waits for the GPU: no queue to bound
+	else
+		Q_snprintfz(out, sizeof(out), "%i%s, gpu queue not bounded", sys_framepacing.ival, state);
+	return out;
+}
 static int QDECL Sys_FramePace_CmpD(const void *a, const void *b)
 {
 	double x = *(const double *)a, y = *(const double *)b;

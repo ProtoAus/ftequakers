@@ -884,6 +884,28 @@ extern	int	r_voidvis_brush;
 extern	int	r_voidvis_dropped;
 extern	cvar_t	r_netgraph;
 extern	cvar_t	net_graph, net_graphpos, net_graphheight;	//FTESurf Patch 1901
+extern	cvar_t	r_pipelinehud;	//FTESurf Patch 2197
+
+/*FTESurf Patch 2197: r_pipelinehud's readings. The window system fills the present path, the renderer the frame
+  timings; cl_screen.c averages and draws them. Times are Sys_DoubleTime seconds; -1 = not known on this path.*/
+typedef struct
+{
+	const char *winsys;		//"Wayland", "X11", "Windows", ...
+	int syncobj;			//Wayland: the compositor offers explicit sync (wp_linux_drm_syncobj_manager_v1); -1 n/a
+	int tearing;			//Wayland: -1 n/a, 0 no tearing-control protocol, 1 asked for vsync, 2 asked to tear
+	int presentation;		//1: the compositor reports when frames are shown (wp_presentation)
+	int fullscreen;
+	float outputhz;			//the output's current mode, 0 unknown
+	const char *vkpresent;	//Vulkan: the swapchain's present mode
+} pipelineinfo_t;
+extern pipelineinfo_t pipelineinfo;
+qboolean R_PipelineHud_Active(void);
+void R_PipelineHud_FrameInput(void);	//the frame reads its input (cl_main.c)
+void R_PipelineHud_Swap(double swapstart, double swapend, float gpubehind);	//the frame's swap (gl_screen.c)
+void R_PipelineHud_GPUDone(unsigned int frame, double cpudone, double gpuspan);	//its GPU work finished (cpudone: CPU clock)
+void R_PipelineHud_Presented(unsigned int frame, double shown, double refresh, unsigned int flags);	//Wayland feedback
+void R_PipelineHud_Discarded(unsigned int frame);
+unsigned int R_PipelineHud_Frame(void);	//the frame being built, for tagging GPU queries and feedback
 extern	cvar_t	r_deluxemapping_cvar;
 extern	qboolean r_deluxemapping;
 #ifdef RTLIGHTS

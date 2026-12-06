@@ -7900,6 +7900,7 @@ double Host_Frame (double time)
 		extern double r_spikes_inus[3];
 		extern qboolean cmd_spikes;
 		double t0 = Sys_DoubleTime(), t1, t2;
+		R_PipelineHud_FrameInput();	//FTESurf Patch 2197
 		Sys_SendKeyEvents ();	//from windowing system (sys_win.c splits pipe and pump)
 		t1 = Sys_DoubleTime();
 		INS_Move();
@@ -7914,6 +7915,7 @@ double Host_Frame (double time)
 	}
 	else
 	{
+	R_PipelineHud_FrameInput();	//FTESurf Patch 2197: the frame's input read starts now
 	Sys_SendKeyEvents ();	//from windowing system
 	INS_Move();				//from things that need special polling
 

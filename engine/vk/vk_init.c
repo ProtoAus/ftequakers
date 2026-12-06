@@ -849,6 +849,10 @@ static qboolean VK_CreateSwapChain(void)
 			}
 		}
 
+		pipelineinfo.vkpresent =	//FTESurf Patch 2197: for r_pipelinehud
+			swapinfo.presentMode == VK_PRESENT_MODE_IMMEDIATE_KHR ? "immediate (tears)" :
+			swapinfo.presentMode == VK_PRESENT_MODE_MAILBOX_KHR ? "mailbox (newest frame at each refresh)" :
+			swapinfo.presentMode == VK_PRESENT_MODE_FIFO_RELAXED_KHR ? "fifo relaxed (vsync, tears when late)" : "fifo (vsync)";
 		if (!vk.vsync && swapinfo.presentMode != VK_PRESENT_MODE_IMMEDIATE_KHR)
 			if (!vk.swapchain)	//only warn on vid_restart, otherwise its annoying when resizing.
 				Con_Printf("Warning: vulkan graphics driver does not support VK_PRESENT_MODE_IMMEDIATE_KHR.\n");

@@ -734,6 +734,7 @@ static void R_Budget_Text(float x, float y, const char *s, float w, qboolean rig
 #define BUDGET_LABEL 32		//characters: the longest group name
 #define BUDGET_COLS (BUDGET_LABEL + 12)	//label, "%6.2f %3.0f%%", a space
 static float budget_adv, budget_w;	//per draw: the console font's advance (its glyphs are narrower than con_textsize, the line height), the panel width
+static float budget_bottom;	//FTESurf Patch 2197: where the panel drawn this frame ends
 static void R_Budget_Row(float x, float y, float cw, float ms, float scale, const float *col, const char *label, qboolean indent)
 {
 	float barx = x + BUDGET_COLS*budget_adv, barw = budget_w - BUDGET_COLS*budget_adv, w;
@@ -848,6 +849,7 @@ static void R_Budget_Draw(void)
 	}
 	R2D_ImageColours(0, 0, 0, 0.6);
 	R2D_FillBlock(x - 4, y - 4, w + 8, lines*cw + 8);
+	budget_bottom = y + lines*cw + 8;	//FTESurf Patch 2197: r_pipelinehud goes under it
 
 	R_Budget_Text(x, y, va("^3frame %.2f ms  %.0f fps^7   cpu busy %.2f   gpu %s   idle %.2f   ^5panel %.2f",
 		budget.frame, budget.frame > 0 ? 1000/budget.frame : 0, R_Budget_Busy(work),
@@ -1240,7 +1242,7 @@ static void R_FrameTime_Sample(void)
 
 	//FTESurf Patch 1901: net_graph's lows come from here too, from frames in a game only, so a map load
 	//(loading-screen frames) starts its window clean; r_frametime keeps every frame as before
-	if (!r_frametime.ival && (!net_graph.ival || cls.state != ca_active))
+	if (!r_frametime.ival && ((!net_graph.ival && !r_pipelinehud.ival) || cls.state != ca_active))	//P2197: r_pipelinehud's too
 	{
 		ft.on = false;
 		return;
@@ -1388,6 +1390,345 @@ qboolean R_FrameTime_Lows(float *fps1, float *low1, float *low01, float *median)
 	*median = ft.median;
 	return true;
 }
+/*
+FTESurf Patch 2197: r_pipelinehud. Each frame is followed from its input read to the moment the compositor showed it:
+cl_main.c stamps the input read, gl_screen.c the swap and (from GL timestamp queries, read back late) when the GPU
+finished the frame, and the Wayland backend the presentation feedback (shown, discarded, refresh, flags). A frame is
+folded into the averages once it is PH_SETTLE frames old, so late feedback still lands; the averages are published
+twice a second.
+*/
+#define PH_RING		64
+#define PH_SETTLE	24
+pipelineinfo_t pipelineinfo = {NULL, -1, -1, 0, 0, 0, NULL};
+static struct
+{
+	struct
+	{
+		unsigned int frame;
+		double input, swapstart, swapend, gpudone, gpuspan, shown, refresh;
+		float behind;
+		unsigned int flags;
+		int state;	//0 waiting, 1 shown, 2 discarded
+	} f[PH_RING];
+	unsigned int frame;		//the frame being built
+	qboolean on;
+	double nextpub, lastshown;
+	//this window's sums
+	int n, ngpu, nshown, ndiscard, nzerocopy, nvsync, nhwclock, nlat, nrefresh, nvarrefresh, ninterval;
+	double cpu, swap, gpuspan, gpulag, display, lat, latmax, refresh, interval, intervalmax, behind, behindmax, span;
+	double lcpu, lgpu;	//the shown frames' own parts, so the split adds up to their latency
+	//the published averages
+	struct
+	{
+		qboolean have, havegpu, havepresent;
+		float cpu, swap, gpuspan, gpulag, display, lat, latmax, refreshms, interval, intervalmax, behind, behindmax;
+		float lcpu, lgpu;
+		float shownps, discardps, zerocopy, vsync, hwclock;
+		qboolean varrefresh;
+	} pub;
+} ph;
+
+qboolean R_PipelineHud_Active(void)
+{
+	return ph.on;
+}
+unsigned int R_PipelineHud_Frame(void)
+{
+	return ph.frame;
+}
+static void R_PipelineHud_Fold(unsigned int frame)
+{
+	int s = frame % PH_RING;
+	double end;
+	if (ph.f[s].frame != frame || ph.f[s].swapstart <= 0 || ph.f[s].input <= 0)
+		return;
+	ph.n++;
+	ph.cpu += max(0, ph.f[s].swapstart - ph.f[s].input);
+	ph.swap += max(0, ph.f[s].swapend - ph.f[s].swapstart);
+	ph.behind += ph.f[s].behind;
+	ph.behindmax = max(ph.behindmax, ph.f[s].behind);
+	end = ph.f[s].swapend;
+	if (ph.f[s].gpudone > 0)
+	{
+		ph.ngpu++;
+		ph.gpuspan += ph.f[s].gpuspan;
+		ph.gpulag += max(0, ph.f[s].gpudone - ph.f[s].swapstart);
+		end = max(end, ph.f[s].gpudone);
+	}
+	if (ph.f[s].state == 1)
+	{
+		ph.nshown++;
+		ph.nzerocopy += !!(ph.f[s].flags & 8);	//wp_presentation_feedback kind: zero_copy (scanned out from our buffer)
+		ph.nvsync += !!(ph.f[s].flags & 1);		//vsync: shown at a refresh, not torn
+		ph.nhwclock += !!(ph.f[s].flags & 2);
+		if (ph.f[s].refresh > 0)
+			ph.nrefresh++, ph.refresh += ph.f[s].refresh;
+		else
+			ph.nvarrefresh++;	//the protocol sends 0 when the output has no constant refresh (adaptive sync)
+		if (ph.f[s].shown >= ph.f[s].swapstart)
+		{	//input -> swap (cpu) -> the frame finished, swap or GPU, whichever came last (gpu) -> shown (display);
+			//the finish is held between the swap and the showing, which GPU-clock calibration error could cross
+			double fin = bound(ph.f[s].swapstart, end, ph.f[s].shown);
+			ph.nlat++;
+			ph.lat += ph.f[s].shown - ph.f[s].input;
+			ph.latmax = max(ph.latmax, ph.f[s].shown - ph.f[s].input);
+			ph.lcpu += ph.f[s].swapstart - ph.f[s].input;
+			ph.lgpu += fin - ph.f[s].swapstart;
+			ph.display += ph.f[s].shown - fin;
+		}
+		if (ph.lastshown > 0 && ph.f[s].shown > ph.lastshown && ph.f[s].shown - ph.lastshown < 0.5)
+		{
+			ph.ninterval++;
+			ph.interval += ph.f[s].shown - ph.lastshown;
+			ph.intervalmax = max(ph.intervalmax, ph.f[s].shown - ph.lastshown);
+		}
+		if (ph.f[s].shown > ph.lastshown)
+			ph.lastshown = ph.f[s].shown;
+	}
+	else if (ph.f[s].state == 2)
+		ph.ndiscard++;
+}
+static void R_PipelineHud_Publish(double now)
+{
+	double span = now - (ph.nextpub - 0.5);
+	memset(&ph.pub, 0, sizeof(ph.pub));
+	if (ph.n)
+	{
+		ph.pub.have = true;
+		ph.pub.cpu = ph.cpu * 1000 / ph.n;
+		ph.pub.swap = ph.swap * 1000 / ph.n;
+		ph.pub.behind = ph.behind / ph.n;
+		ph.pub.behindmax = ph.behindmax;
+	}
+	if (ph.ngpu)
+	{
+		ph.pub.havegpu = true;
+		ph.pub.gpuspan = ph.gpuspan * 1000 / ph.ngpu;
+		ph.pub.gpulag = ph.gpulag * 1000 / ph.ngpu;
+	}
+	if (ph.nshown + ph.ndiscard && span > 0)
+	{
+		ph.pub.havepresent = true;
+		ph.pub.shownps = ph.nshown / span;
+		ph.pub.discardps = ph.ndiscard / span;
+		if (ph.nshown)
+		{
+			ph.pub.zerocopy = ph.nzerocopy * 100.0 / ph.nshown;
+			ph.pub.vsync = ph.nvsync * 100.0 / ph.nshown;
+			ph.pub.hwclock = ph.nhwclock * 100.0 / ph.nshown;
+		}
+		ph.pub.refreshms = ph.nrefresh ? ph.refresh * 1000 / ph.nrefresh : 0;
+		ph.pub.varrefresh = ph.nvarrefresh > ph.nrefresh;
+		if (ph.nlat)
+		{
+			ph.pub.lat = ph.lat * 1000 / ph.nlat;
+			ph.pub.latmax = ph.latmax * 1000;
+			ph.pub.display = ph.display * 1000 / ph.nlat;
+			ph.pub.lcpu = ph.lcpu * 1000 / ph.nlat;
+			ph.pub.lgpu = ph.lgpu * 1000 / ph.nlat;
+		}
+		if (ph.ninterval)
+		{
+			ph.pub.interval = ph.interval * 1000 / ph.ninterval;
+			ph.pub.intervalmax = ph.intervalmax * 1000;
+		}
+	}
+	ph.n = ph.ngpu = ph.nshown = ph.ndiscard = ph.nzerocopy = ph.nvsync = ph.nhwclock = ph.nlat = ph.nrefresh = ph.nvarrefresh = ph.ninterval = 0;
+	ph.cpu = ph.swap = ph.gpuspan = ph.gpulag = ph.display = ph.lat = ph.latmax = ph.refresh = ph.interval = ph.intervalmax = ph.behind = ph.behindmax = 0;
+	ph.lcpu = ph.lgpu = 0;
+}
+void R_PipelineHud_FrameInput(void)
+{
+	double now;
+	int s;
+	ph.on = !!r_pipelinehud.ival;
+	if (!ph.on)
+		return;
+	now = Sys_DoubleTime();
+	if (ph.frame >= PH_SETTLE)
+		R_PipelineHud_Fold(ph.frame - PH_SETTLE);
+	if (now >= ph.nextpub)
+	{
+		if (ph.nextpub > 0)
+			R_PipelineHud_Publish(now);
+		ph.nextpub = now + 0.5;
+	}
+	ph.frame++;
+	s = ph.frame % PH_RING;
+	memset(&ph.f[s], 0, sizeof(ph.f[s]));
+	ph.f[s].frame = ph.frame;
+	ph.f[s].input = now;
+}
+void R_PipelineHud_Swap(double swapstart, double swapend, float gpubehind)
+{
+	int s = ph.frame % PH_RING;
+	if (!ph.on || ph.f[s].frame != ph.frame)
+		return;
+	ph.f[s].swapstart = swapstart;
+	ph.f[s].swapend = swapend;
+	ph.f[s].behind = gpubehind;
+}
+void R_PipelineHud_GPUDone(unsigned int frame, double cpudone, double gpuspan)
+{
+	int s = frame % PH_RING;
+	if (ph.f[s].frame != frame)
+		return;
+	ph.f[s].gpudone = cpudone;
+	ph.f[s].gpuspan = gpuspan;
+}
+void R_PipelineHud_Presented(unsigned int frame, double shown, double refresh, unsigned int flags)
+{
+	int s = frame % PH_RING;
+	if (ph.f[s].frame != frame)
+		return;
+	ph.f[s].state = 1;
+	ph.f[s].shown = shown;
+	ph.f[s].refresh = refresh;
+	ph.f[s].flags = flags;
+}
+void R_PipelineHud_Discarded(unsigned int frame)
+{
+	int s = frame % PH_RING;
+	if (ph.f[s].frame == frame)
+		ph.f[s].state = 2;
+}
+
+#if (defined(_WIN32) || (defined(__linux__) && !defined(ANDROID))) && !defined(FTE_SDL)
+const char *Sys_FramePacing_Describe(void);	//sys_linux.c / sys_win.c
+#endif
+//the HUD's lines; also r_pipelinehud_dump's text
+static int R_PipelineHud_Lines(char lines[][256], int maxlines, qboolean full)
+{
+	extern cvar_t vid_vsync, cl_maxfps, vid_multisample, r_renderscale;
+	static cvar_t *latewarp;
+	float fps1, low1, low01, median;
+	int n = 0;
+	const char *desk = getenv("XDG_CURRENT_DESKTOP");
+	const char *pacing = "";
+	qboolean nvidia = false;
+#ifdef GLQUAKE
+	extern const char *gl_vendor, *gl_renderer, *gl_version;
+	if (qrenderer == QR_OPENGL && gl_vendor)
+		nvidia = !!strstr(gl_vendor, "NVIDIA");
+#endif
+#if (defined(_WIN32) || (defined(__linux__) && !defined(ANDROID))) && !defined(FTE_SDL)
+	pacing = Sys_FramePacing_Describe();
+#endif
+	if (!latewarp)
+		latewarp = Cvar_FindVar("r_latewarp");
+
+	//what draws, and where it goes
+#ifdef GLQUAKE
+	if (qrenderer == QR_OPENGL)
+		Q_snprintfz(lines[n++], 256, "^3OpenGL^7 %s  ^3via^7 %s%s%s", gl_renderer?gl_renderer:"?",
+			currentrendererstate.renderer?currentrendererstate.renderer->description:"?",
+			(pipelineinfo.winsys && desk && *desk)?"  ^3desktop^7 ":"", (pipelineinfo.winsys && desk)?desk:"");
+	else
+#endif
+		Q_snprintfz(lines[n++], 256, "^3%s^7%s%s", currentrendererstate.renderer?currentrendererstate.renderer->description:"?",
+			pipelineinfo.vkpresent?"  ^3present mode^7 ":"", pipelineinfo.vkpresent?pipelineinfo.vkpresent:"");
+	if (n < maxlines)
+		Q_snprintfz(lines[n++], 256, "^3%ix%i^7 %s%s  ^3msaa^7 %s  ^3vsync^7 %s  ^3cap^7 %s  ^3pacing^7 %s",
+			vid.pixelwidth, vid.pixelheight, pipelineinfo.fullscreen?"fullscreen":"windowed",
+			pipelineinfo.outputhz > 0?va(" %.0f Hz", pipelineinfo.outputhz):"",
+			vid_multisample.string, (vid_vsync.ival > 0)?"on":"off", cl_maxfps.string, *pacing?pacing:"n/a");
+	if (pipelineinfo.winsys && n < maxlines)
+	{	//the present path: explicit sync decides whether NVIDIA's driver waits for the GPU at every swap
+		const char *sync;
+		if (pipelineinfo.syncobj > 0)
+			sync = "^2explicit sync on^7";
+		else if (pipelineinfo.syncobj == 0 && nvidia)
+			sync = "^1explicit sync off^7 (the driver waits for the GPU at every swap)";
+		else if (pipelineinfo.syncobj == 0)
+			sync = "explicit sync off (implicit sync)";
+		else
+			sync = "explicit sync n/a";
+		Q_snprintfz(lines[n++], 256, "^3%s^7 %s  ^3tearing^7 %s  ^3feedback^7 %s%s", pipelineinfo.winsys, sync,
+			pipelineinfo.tearing==2?"asked":pipelineinfo.tearing==1?"vsync asked":pipelineinfo.tearing==0?"no protocol":"n/a",
+			pipelineinfo.presentation?"yes":"no", (latewarp && latewarp->ival)?va("  ^3latewarp^7 %s", latewarp->string):"");
+	}
+
+	//how fast, and where the frame's time goes
+	if (n < maxlines)
+	{
+		if (R_FrameTime_Lows(&fps1, &low1, &low01, &median))
+			Q_snprintfz(lines[n], 256, "^3fps^7 %.0f  ^31%%^7 %.0f  ^30.1%%^7 %.0f  ^3median^7 %.2f ms", fps1, low1, low01, median);
+		else
+			Q_snprintfz(lines[n], 256, "^3fps^7 (collecting)");
+		if (ph.pub.have)
+			Q_strncatz(lines[n], va("  ^3|  cpu^7 %.2f  ^3gpu^7 %s  ^3swap waits^7 %.2f ms  ^3gpu behind^7 %.1f frames", ph.pub.cpu,
+				ph.pub.havegpu?va("%.2f", ph.pub.gpuspan):"?", ph.pub.swap, ph.pub.behind), 256);
+		n++;
+	}
+	if (n < maxlines)
+	{
+		if (ph.pub.havepresent && ph.pub.lat > 0)
+			Q_snprintfz(lines[n++], 256, "^3input to shown^7 %.1f ms (max %.1f) ^3= cpu^7 %.1f ^3+ gpu^7 %.1f ^3+ display^7 %.1f  ^3|  shown^7 %.0f/s  ^3dropped^7 %.0f/s",
+				ph.pub.lat, ph.pub.latmax, ph.pub.lcpu, ph.pub.lgpu, ph.pub.display, ph.pub.shownps, ph.pub.discardps);
+		else if (ph.pub.have)
+			Q_snprintfz(lines[n++], 256, "^3input to swap^7 %.1f ms%s  ^3(no presentation feedback here: the display's part is not measured)",
+				ph.pub.cpu, ph.pub.havegpu?va("  ^3gpu done^7 %.1f ms after the swap", ph.pub.gpulag):"");
+	}
+	if (ph.pub.havepresent && n < maxlines)
+		Q_snprintfz(lines[n++], 256, "^3refresh^7 %s  ^3shown every^7 %.2f ms (max %.1f)  ^3vsynced^7 %.0f%%  ^3direct scanout^7 %.0f%%",
+			ph.pub.varrefresh?"not constant (adaptive sync, or none reported)":ph.pub.refreshms>0?va("%.2f ms (%.0f Hz)", ph.pub.refreshms, 1000/ph.pub.refreshms):"?",
+			ph.pub.interval, ph.pub.intervalmax, ph.pub.vsync, ph.pub.zerocopy);
+	if (full)
+	{
+#ifdef GLQUAKE
+		if (qrenderer == QR_OPENGL && n < maxlines)
+			Q_snprintfz(lines[n++], 256, "^3GL^7 %s  ^3vendor^7 %s", gl_version?gl_version:"?", gl_vendor?gl_vendor:"?");
+#endif
+		if (n < maxlines)
+			Q_snprintfz(lines[n++], 256, "^3renderscale^7 %s  ^3gpu behind max^7 %.0f  ^3gpu done after swap^7 %s ms  ^3presentation clock^7 %s%%",
+				r_renderscale.string, ph.pub.behindmax, ph.pub.havegpu?va("%.2f", ph.pub.gpulag):"?", ph.pub.havepresent?va("%.0f", ph.pub.hwclock):"-");
+	}
+	return n;
+}
+static void R_PipelineHud_Draw(void)
+{
+	char lines[10][256];
+	const char *c;
+	int n, i, k, px, py;
+	float cw, adv, w = 0, x = 8, y = 8;
+	n = R_PipelineHud_Lines(lines, countof(lines), r_pipelinehud.ival >= 2);
+	if (r_budget.ival && budget_bottom > 0)
+		y = budget_bottom + 8;	//r_budget's panel holds the top left
+	cw = (con_textsize.value < 0) ? (-con_textsize.value * vid.height) / vid.pixelheight : con_textsize.value;
+	if (!cw)
+		cw = 8;
+	Font_BeginString(font_console, 0, 0, &px, &py);	//r_budget's way: the console font's advance, its glyphs narrower than the line
+	adv = Font_CharWidth(CON_WHITEMASK, '0') * (float)vid.width / vid.rotpixelwidth;
+	Font_EndString(font_console);
+	if (adv <= 0)
+		adv = cw;
+	for (i = 0; i < n; i++)
+	{	//visible characters: colour codes take no room
+		for (k = 0, c = lines[i]; *c; c++)
+			if (*c == '^' && c[1] >= '0' && c[1] <= '9')
+				c++;
+			else
+				k++;
+		w = max(w, k * adv);
+	}
+	w = min(w, vid.width - 16);
+	R2D_ImageColours(0, 0, 0, 0.8);
+	R2D_FillBlock(x - 4, y - 4, w + 8, n * cw + 8);
+	R2D_ImageColours(1, 1, 1, 1);
+	for (i = 0; i < n; i++)
+		Draw_FunStringWidthFont(font_console, x, y + i*cw, lines[i], w, false, false);
+}
+static void R_PipelineHud_Dump_f(void)
+{
+	char lines[10][256];
+	int n, i;
+	n = R_PipelineHud_Lines(lines, countof(lines), true);
+	if (!ph.on)
+		Con_Printf("r_pipelinehud is off: the timings below are empty (set r_pipelinehud 1 for a second first)\n");
+	for (i = 0; i < n; i++)
+		Con_Printf("%s\n", lines[i]);
+}
+
 //a dump stalled its own frame by 0.3 s in the P801 arm: asking must not add a stutter
 static void R_FrameTime_AfterDump(void)
 {
@@ -1506,6 +1847,8 @@ void RSpeedShow(void)
 		R_FrameTime_Sample();	//FTESurf Patch 801
 	if (r_frametime.ival)
 		R_FrameTime_Draw();
+	if (r_pipelinehud.ival)
+		R_PipelineHud_Draw();	//FTESurf Patch 2197
 	if (!r_speeds.ival)
 	{
 		R_Budget_Rebase();
@@ -5503,6 +5846,7 @@ void SCR_Init (void)
 	Cmd_AddCommand ("screenshot",SCR_ScreenShot_f);
 	Cmd_AddCommandD ("r_frametime_dump", R_FrameTime_Dump_f, "FTESurf Patch 801. Sorts retained raw frame times for exact tail means and nearest-rank percentiles, lists slowest frames (with a setpos for each), and copies the report to the clipboard. The live HUD remains estimated.");
 	Cmd_AddCommandD ("r_frametime_reset", R_FrameTime_Reset_f, "FTESurf Patch 801. Starts r_frametime's window again.");
+	Cmd_AddCommandD ("r_pipelinehud_dump", R_PipelineHud_Dump_f, "FTESurf Patch 2197. Prints r_pipelinehud's lines to the console (and the log), for a bug report.");
 	Cmd_AddCommandD ("r_budget_dump", R_Budget_Dump_f, "FTESurf Patch 782. Prints r_budget's breakdown as text and copies it to the clipboard.");
 	Cmd_AddCommandD ("r_speeds_dump", RSpeed_Dump_f, "Prints the current r_speeds 2 sample table to the console as text, so it can be logged with -condebug and reconciled arithmetically instead of read off a screenshot.");
 

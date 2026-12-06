@@ -150,6 +150,7 @@ void (APIENTRY *qglEndQueryARB)(GLenum target);
 void (APIENTRY *qglGetQueryObjectuivARB)(GLuint id, GLenum pname, GLuint *params);
 void (APIENTRY *qglQueryCounter)(GLuint id, GLenum target);	//FTESurf Patch 782
 void (APIENTRY *qglGetQueryObjectui64v)(GLuint id, GLenum pname, unsigned long long *params);
+void (APIENTRY *qglGetInteger64v)(GLenum pname, long long *data);	//FTESurf Patch 2197: GL_TIMESTAMP now, to put GPU times on the CPU's clock
 
 
 //GL_OES_get_program_binary
@@ -1432,11 +1433,13 @@ static qboolean GL_CheckExtensions (void *(*getglfunction) (char *name))
 	{
 		qglQueryCounter			= (void *)getglext("glQueryCounter");
 		qglGetQueryObjectui64v	= (void *)getglext("glGetQueryObjectui64v");
+		qglGetInteger64v		= (void *)getglext("glGetInteger64v");
 	}
 	else
 	{
 		qglQueryCounter			= NULL;
 		qglGetQueryObjectui64v	= NULL;
+		qglGetInteger64v		= NULL;
 	}
 
 	if (!gl_config.gles && gl_config_nofixedfunc)
@@ -3582,7 +3585,9 @@ void GL_ForgetPointers(void)
 	qglGetQueryObjectuivARB	= NULL;
 	qglQueryCounter			= NULL;	//FTESurf Patch 782
 	qglGetQueryObjectui64v	= NULL;
+	qglGetInteger64v		= NULL;
 	GLBudget_Reset();
+	GL_PipelineHud_Reset();	//FTESurf Patch 2197: its queries and fences went with the context
 
 	qglGenVertexArrays = NULL;
 	qglBindVertexArray = NULL;

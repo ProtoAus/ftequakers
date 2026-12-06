@@ -495,6 +495,7 @@ cvar_t r_menutint							= CVARF	("r_menutint", "0.68 0.4 0.13",
 cvar_t r_netgraph							= CVARD	("r_netgraph", "0", "Displays a graph of packet latency. A value of 2 will give additional info about what sort of data is being received from the server.");
 //FTESurf Patch 1901: the Counter-Strike: Source style overlay (gl_ngraph.c, R_NetGraphOverlay)
 cvar_t net_graph							= CVARFD("net_graph", "0", CVAR_ARCHIVE, "FTESurf Patch 1901. A network and framerate overlay in the style of Counter-Strike: Source's, with no backdrop.\n1: two lines: FPS (the last second) with the 1% and 0.1% lows (over r_frametime_window), then ping, jitter (RFC 3550, from the server's packet time stamps), the server tick, packets sent and received a second, and packet loss.\n2: also a dot for every server packet, its round trip time, moving left one step per packet: cyan steady, yellow off by more than a frame or a quarter tick, orange more than a tick early or late, red off the top; red bars are packets that never arrived, yellow ones the server held back (choke).\n3: also a bar per packet for the slowest frame since the previous packet: green, yellow over 1.5x the typical bar, red over 2.5x (a stutter).");
+cvar_t r_pipelinehud						= CVARFD("r_pipelinehud", "0", CVAR_ARCHIVE, "FTESurf Patch 2197. A panel at the top left that says how frames reach the screen and where their time goes, to diagnose frame-time and latency problems.\n1: the renderer, GPU and window system; resolution, MSAA, vsync, the frame cap and frame pacing; on Wayland whether the compositor offers explicit sync (without it NVIDIA's driver waits for the GPU at every swap) and asks for tearing; fps with the 1% and 0.1% lows; the CPU's part of a frame, the GPU's, how long the swap waits and how many frames the GPU is behind; and, where the compositor reports when frames are shown (Wayland presentation time), the delay from reading your input to the frame being shown, split into CPU, GPU and display, frames shown and dropped a second, the refresh (variable under adaptive sync), and how often frames went straight to the display.\n2: also the GL version and vendor and a few extremes.\nr_pipelinehud_dump prints the same lines to the console.");
 cvar_t net_graphpos							= CVARFD("net_graphpos", "1", CVAR_ARCHIVE, "FTESurf Patch 1901. Where net_graph sits along the bottom: 1 right, 2 centre, 3 left.");
 cvar_t net_graphheight						= CVARFD("net_graphheight", "8", CVAR_ARCHIVE, "FTESurf Patch 1901. How far net_graph's bottom edge is above the bottom of the screen, in virtual pixels.");
 extern cvar_t r_lerpmuzzlehack;
@@ -1930,6 +1931,7 @@ void Renderer_Init(void)
 	Cvar_Register (&r_netgraph, SCREENOPTIONS);
 	Cvar_Register (&net_graph, SCREENOPTIONS);	//FTESurf Patch 1901
 	Cvar_Register (&net_graphpos, SCREENOPTIONS);
+	Cvar_Register (&r_pipelinehud, SCREENOPTIONS);	//FTESurf Patch 2197
 	Cvar_Register (&net_graphheight, SCREENOPTIONS);
 
 	Cvar_Register (&r_temporalscenecache, GRAPHICALNICETIES);
