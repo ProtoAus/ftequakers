@@ -3191,8 +3191,9 @@ static float TP_RankPoint(item_vis_t *visitem)
 
 static char *Utils_TF_ColorToTeam_Failsafe(int color)
 {
-	int i, j, teamcounts[8], numteamsseen = 0, best = -1;
+	int i, j, numteamsseen = 0, best = -1;
 	char *teams[MAX_CLIENTS];
+	int teamcounts[MAX_CLIENTS];	//as many as teams: every player can name a different team
 
 	memset(teams, 0, sizeof(teams));
 	memset(teamcounts, 0, sizeof(teamcounts));
