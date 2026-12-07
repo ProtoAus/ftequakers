@@ -274,6 +274,7 @@ struct http_dl_ctx_s {
 
 	struct vfsfile_s *file;	//if gzipping, this is a temporary file. we'll write to the real file from this after the transfer is complete.
 	qboolean gzip;
+	struct httpdecodelimit_s *decodelimit;	//FTESurf: between the gzip decoder and dl->file
 	qboolean chunking;
 	qboolean lastchunk;	//FTESurf Patch 1965: the zero-size chunk arrived
 	size_t chunksize;
@@ -286,6 +287,33 @@ struct http_dl_ctx_s {
 #define HTTP_MAXHEADERS (256*1024)	//FTESurf Patch 1965: when dl->headerlimit is 0 (Chromium's limit)
 #define HTTP_MAXCHUNKLINE 4096		//FTESurf Patch 1965: chunk-size line, or text between a chunk and its \n
 
+//FTESurf: a gzip reply's decoded bytes count against dl->sizelimit as its wire bytes do: past it the write fails and
+//the download with it (was unlimited: a small reply could decode to any size).
+typedef struct httpdecodelimit_s
+{
+	vfsfile_t pub;
+	vfsfile_t *out;
+	size_t written, limit;
+	qboolean over;
+} httpdecodelimit_t;
+#ifdef AVAIL_GZDEC
+static int QDECL HTTP_DecodeLimit_Write(vfsfile_t *f, const void *buffer, int len)
+{
+	httpdecodelimit_t *l = (httpdecodelimit_t*)f;
+	if (len < 0 || l->over || (size_t)len > l->limit - l->written)
+	{
+		l->over = true;
+		return -1;
+	}
+	l->written += len;
+	return VFS_WRITE(l->out, buffer, len);
+}
+static qboolean QDECL HTTP_DecodeLimit_Close(vfsfile_t *f)
+{	//the connection frees it; never closes dl->file
+	return true;
+}
+#endif
+
 void HTTP_Cleanup(struct dl_download *dl)
 {
 	struct http_dl_ctx_s *con = dl->ctx;
@@ -296,6 +324,10 @@ void HTTP_Cleanup(struct dl_download *dl)
 		if (con->stream)
 			VFS_CLOSE(con->stream);
 		con->stream = NULL;
+		if (con->file && con->file != dl->file)
+			VFS_CLOSE(con->file);	//FTESurf: a gzip decoder left open by a failed download (it leaked)
+		con->file = NULL;
+		free(con->decodelimit);
 		free(con->buffer);
 		free(con);
 	}
@@ -782,7 +814,18 @@ static qboolean HTTP_DL_Work(struct dl_download *dl)
 		if (con->gzip)
 		{
 #ifdef AVAIL_GZDEC
-			con->file = FS_GZ_WriteFilter(dl->file, false, false);
+			con->decodelimit = calloc(1, sizeof(*con->decodelimit));
+			if (!con->decodelimit)
+			{
+				dl->status = DL_FAILED;
+				return false;
+			}
+			con->decodelimit->pub.WriteBytes = HTTP_DecodeLimit_Write;
+			con->decodelimit->pub.Close = HTTP_DecodeLimit_Close;
+			con->decodelimit->pub.seekstyle = SS_UNSEEKABLE;
+			con->decodelimit->out = dl->file;
+			con->decodelimit->limit = dl->sizelimit;
+			con->file = FS_GZ_WriteFilter(&con->decodelimit->pub, false, false);
 #else
 			Con_Printf("HTTP: no support for gzipped files \"%s\"\n", dl->localname);
 			dl->status = DL_FAILED;
@@ -900,7 +943,13 @@ firstread:
 			{	//write it
 				if (VFS_WRITE(con->file, con->buffer, con->chunked) != con->chunked)
 				{
-					Con_Printf("Write error whilst downloading %s\nDisk full?\n", dl->localname);
+					if (con->decodelimit && con->decodelimit->over)
+					{
+						dl->replycode = 413;
+						Con_Printf(CON_WARNING"Request exceeds size limit once decoded - %s\n", dl->url);
+					}
+					else
+						Con_Printf("Write error whilst downloading %s\nDisk full?\n", dl->localname);
 					return false;
 				}
 
@@ -928,7 +977,13 @@ firstread:
 			{	//write it
 				if (VFS_WRITE(con->file, con->buffer, chunk) != chunk)
 				{
-					Con_Printf("Write error whilst downloading %s\nDisk full?\n", dl->localname);
+					if (con->decodelimit && con->decodelimit->over)
+					{
+						dl->replycode = 413;
+						Con_Printf(CON_WARNING"Request exceeds size limit once decoded - %s\n", dl->url);
+					}
+					else
+						Con_Printf("Write error whilst downloading %s\nDisk full?\n", dl->localname);
 					return false;
 				}
 
@@ -954,7 +1009,12 @@ firstread:
 					con->file = NULL;
 				}
 #endif
-				if (con->contentlength != -1 && con->totalreceived != con->contentlength)
+				if (con->decodelimit && con->decodelimit->over)
+				{	//FTESurf: its last output went past the limit as the decoder closed
+					dl->replycode = 413;
+					dl->status = DL_FAILED;
+				}
+				else if (con->contentlength != -1 && con->totalreceived != con->contentlength)
 					dl->status = DL_FAILED;	//file was truncated
 				else
 					dl->status = (dl->replycode == 200)?DL_FINISHED:DL_FAILED; 
