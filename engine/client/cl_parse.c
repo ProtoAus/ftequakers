@@ -734,6 +734,14 @@ qboolean CL_EnqueDownload(const char *filename, const char *localname, unsigned 
 	downloadlist_t *dl;
 	qboolean webdl = false;
 	char ext[8];
+	//FTESurf: before any check, a name that does not fit its queue entry is refused: the entry's cut copy is what
+	//would be fetched (rname) and written, renamed and placed (localname)
+	if (strlen(filename) >= sizeof(dl->rname) || (localname && strlen(localname) >= sizeof(dl->localname)))
+	{
+		CL_DownloadFailed(filename, NULL, DLFAIL_UNTRIED);
+		Con_Printf("Denying download of \"%.64s\"... (name too long)\n", filename);
+		return false;
+	}
 	//FTESurf Patch 1656: downloads/goldsrc/ holds only packages checked against the catalogue; nothing else may write
 	//there (a server-named file, a package/ local name, the download command). Every enqueue comes through here.
 	if (CL_GoldSrc_InDir(localname ? localname : filename) && !CL_GoldSrc_Canonical(filename, localname))
@@ -1129,7 +1137,7 @@ static void CL_SendDownloadStartRequest(downloadlist_t *pending)
 		  DL_Abort a tempname, because DL_Abort's QDL_COMPLETED arm also does
 		  FS_Remove(dl->dclname) and dclname/prefixbytes are set only on the
 		  netchan path -- a web qdownload carries "" there.*/
-		char webtmp[MAX_QPATH];
+		char webtmp[MAX_OSPATH];	//FTESurf: was MAX_QPATH, which cut a long name's stem before adding ".tmp"
 		COM_StripExtension(localname, webtmp, sizeof(webtmp)-5);
 		Q_strncatz(webtmp, ".tmp", sizeof(webtmp));
 
@@ -1561,6 +1569,12 @@ qboolean	CL_CheckOrEnqueDownloadFile (const char *filename, const char *localnam
 				Q_snprintfz(weburl, sizeof(weburl), "%s%s", cl_download_mapsrc.string, filename+5);
 			filename = weburl;
 			flags |= DLLF_TRYWEB|DLLF_ALLOWWEB;
+		}
+		if ((flags & DLLF_TRYWEB) && strlen(filename) >= sizeof(((downloadlist_t*)NULL)->rname))
+		{	//FTESurf: a web address too long for the queue entry (CL_EnqueDownload refuses it): over the game
+			//connection, as a failed web fetch of its cut copy did before
+			filename = fname;
+			flags &= ~(DLLF_TRYWEB|DLLF_ALLOWWEB);
 		}
 	}
 
