@@ -3170,7 +3170,7 @@ qboolean SV_SendClientDatagram (client_t *client)
 		}
 	}
 
-	if (client->datagram.cursize)
+	if (client->datagram.cursize || client->datagram.overflowed)	//FTESurf P2027: a write bigger than the whole buffer leaves it empty but overflowed
 	{
 		Con_Printf ("WARNING: datagram overflowed for %s\n", client->name);
 		SZ_Clear (&client->datagram);
