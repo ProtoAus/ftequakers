@@ -3405,7 +3405,9 @@ void SV_DarkPlacesDownloadAck(client_t *cl)
 	if (!cl->download)
 		return;
 
-	if (start == cl->downloadsize && !size)
+	//FTESurf P2025: finishing hashes the whole file, so only once the client has asked for the data (sv_startdownload)
+	//and acknowledged all of it; an early "all done" is handled as packet loss below.
+	if (start == cl->downloadsize && !size && cl->downloadstarted && cl->downloadacked == cl->downloadsize)
 	{
 		char *s;
 		const hashfunc_t *hfunc = &hash_crc16;
