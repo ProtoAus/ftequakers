@@ -73,6 +73,7 @@ typedef struct laggedpacket_s
 	double time;
 	struct laggedpacket_s *next;
 	int length;
+	unsigned short port;	//FTESurf P2071: the source port; the client's port moves only once the netchan accepts it
 	unsigned char data[MAX_QWMSGLEN+10];
 } laggedpacket_t;
 
@@ -478,6 +479,14 @@ typedef struct client_s
 
 	unsigned int	prespawn_stage;
 	unsigned int	prespawn_idx;
+	qboolean		spawnfinished;		//qw's 'spawn' command finished, so 'begin' can start them.
+	int				spawnfinishedcount;	//svs.spawncount when it did.
+	qboolean		qcadmit_warned;		//FTESurf P2080: SV_ClientQCAdmit reported an over-length message (once per connection)
+	unsigned int	readcycle, readcyclepackets;	//FTESurf P2080: packets handled in SV_ReadPacket's current read cycle
+	qboolean		readcyclereliable;	//FTESurf P2080: ...and whether one past the cap was let through for its reliable
+	qboolean		qcacct_open;		//FTESurf P2080 D2: SV_QCAcct* (sv_user.c), kept on the controller: started,
+	double			qcacct_time, qcacct_told;	//...last decay, last skip report,
+	double			qcacct_bytes, qcacct_temps, qcacct_ms, qcacct_skips;	//...and what its QC messages owe
 	unsigned int	prespawn_idx2;
 	qboolean		prespawn_allow_modellist;
 	qboolean		prespawn_allow_soundlist;
@@ -1260,6 +1269,7 @@ NORETURN void VARGS SV_Error (const char *error, ...) LIKEPRINTF(1);
 void SV_Shutdown (void);
 float SV_Frame (void);
 void SV_ReadPacket(void);
+qboolean SV_PauseReads(void);	//FTESurf P2080: the server's sockets stop being read for this pass (sv_main.c)
 void SV_FinalMessage (char *message);
 void SV_DropClient (client_t *drop);
 void SV_UploadCancel (client_t *cl);	//FTESurf Patch 418: close, delete the partial, clear the destination

@@ -259,8 +259,16 @@ struct pubprogfuncs_s
 	// One idle recorder callback: bounded GC-visible save, then restore and clear.
 	pbool (PDECL *SaveReserved)(pubprogfuncs_t *progfuncs);
 	void (PDECL *RestoreReserved)(pubprogfuncs_t *progfuncs);
+	//FTESurf P2080, appended: run the collector's start/finish check now if no QC is running (PR_RunGC's own rules)
+	void (PDECL *GCPoll)(pubprogfuncs_t *progfuncs);
 };
 
+typedef struct qcgcstats_s
+{	//FTESurf P2080: kept by qclib for the engine (main thread only); see progexterns_t.gcstats
+	size_t totalbytes, totalallocs;		//temp bytes (header and rounding included) and allocations ever made: never reset
+	size_t windowbytes, windowallocs;	//...since the last collection started
+	pbool collecting;					//a threaded collection is running (it finishes on the main thread)
+} qcgcstats_t;
 typedef struct progexterns_s {
 	int progsversion;	//PROGSTRUCT_VERSION
 
@@ -307,6 +315,9 @@ typedef struct progexterns_s {
 
 	void *user;	/*contains the owner's world reference in FTE*/
 	int gcwritewatch;	//FTESurf Patch 1481: pr_gc_writewatch (initlib.c PR_QCGC_Snapshot)
+	size_t gcbytetrigger;	//FTESurf P2080: also start a collection once this many temp bytes are new (0: off; the server's only)
+	size_t gcalloctrigger;	//FTESurf P2080: ...or once this many temps are new (0: off)
+	qcgcstats_t *gcstats;	//FTESurf P2080: if set, qclib keeps it up to date
 } progparms_t, progexterns_t;
 
 #if defined(QCLIBDLL_EXPORTS)

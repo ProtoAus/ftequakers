@@ -426,6 +426,7 @@ typedef struct ftenet_connections_s
 	ftenet_generic_connection_t *conn[MAX_CONNECTIONS];
 
 	void (*ReadGamePacket) (void);
+	qboolean (*PauseReads) (void);	//FTESurf P2080: if set and true, leave the rest in the sockets until the next pass
 
 #ifdef HAVE_DTLS
 	struct dtlspeer_s *dtls;	//linked list. linked lists are shit, but at least it keeps pointers valid when things are resized.

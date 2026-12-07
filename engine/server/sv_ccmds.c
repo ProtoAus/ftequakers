@@ -3135,6 +3135,15 @@ void SV_Serverinfo_f (void)
 		return;
 	}
 
+	//FTESurf: the key also sets the cvar of that name (below), so honour its restriction as `set` does (Cmd_Set_f),
+	//so a cvar a lower level may not set cannot be changed through serverinfo either.
+	var = Cvar_FindVar (Cmd_Argv(1));
+	if (var && var->restriction && var->restriction > Cmd_ExecLevel)
+	{
+		Con_TPrintf ("You do not have the priveledges for %s\n", var->name);
+		return;
+	}
+
 	if (!strcmp(Cmd_Argv(0), "serverinfoblob"))
 	{
 		qofs_t fsize;
@@ -3149,6 +3158,7 @@ void SV_Serverinfo_f (void)
 		else
 			InfoBuf_SetStarBlobKey(&svs.info, Cmd_Argv(1), data, fsize);
 		FS_FreeFile(data);
+		return;	//FTESurf: a blob is not a cvar value (`value` below was never set on this path)
 	}
 	else
 	{

@@ -1416,6 +1416,40 @@ eval_t *PR_GetReadTempStringPtr(progfuncs_t *progfuncs, string_t str, size_t off
 	}
 	return NULL;
 }
+#ifdef QCGC
+//FTESurf P2080: PR_RunGC's byte trigger counts every allocation and resize, header and rounding included.
+static void PR_GCCountBytes(progfuncs_t *progfuncs, size_t n)
+{
+	size_t m = prinst.gcnewbytes + n;
+	prinst.gcnewbytes = (m < prinst.gcnewbytes) ? (size_t)-1 : m;
+	if (externs->gcstats)
+	{
+		m = externs->gcstats->totalbytes + n;
+		externs->gcstats->totalbytes = (m < externs->gcstats->totalbytes) ? (size_t)-1 : m;
+		externs->gcstats->windowbytes = prinst.gcnewbytes;
+	}
+}
+static void PR_GCCountAlloc(progfuncs_t *progfuncs)
+{
+	if (prinst.gcnewallocs != (size_t)-1)
+		prinst.gcnewallocs++;
+	if (externs->gcstats)
+	{
+		if (externs->gcstats->totalallocs != (size_t)-1)
+			externs->gcstats->totalallocs++;
+		externs->gcstats->windowallocs = prinst.gcnewallocs;
+	}
+}
+static void PR_GCWindowReset(progfuncs_t *progfuncs)
+{	//a collection starts (or every temp goes): the triggers and the engine's window count from here
+	prinst.gcnewbytes = prinst.gcnewallocs = 0;
+	if (externs->gcstats)
+		externs->gcstats->windowbytes = externs->gcstats->windowallocs = 0;
+}
+#define PR_GCCOUNTBYTES(n) PR_GCCountBytes(progfuncs, n)
+#else
+#define PR_GCCOUNTBYTES(n)
+#endif
 eval_t *PR_GetWriteTempStringPtr(progfuncs_t *progfuncs, string_t str, size_t offset, size_t datasize)
 {
 	if (((unsigned int)str & STRING_SPECMASK) == STRING_TEMP)
@@ -1440,6 +1474,7 @@ eval_t *PR_GetWriteTempStringPtr(progfuncs_t *progfuncs, string_t str, size_t of
 				memset(newtemp->value+temp->size, 0, newsize-temp->size);
 				progfuncs->funcs.parms->memfree(temp);
 				prinst.tempstrings[i] = temp = newtemp;
+				PR_GCCOUNTBYTES(sizeof(tempstr_t) - sizeof(((tempstr_t*)NULL)->value) + newsize);
 			}
 			return (eval_t*)(temp->value + offset);
 		}
@@ -1473,6 +1508,7 @@ void *PR_PointerToNative_Resize(pubprogfuncs_t *inst, pint_t ptr, size_t offset,
 				memset(newtemp->value+temp->size, 0, newsize-temp->size);
 				progfuncs->funcs.parms->memfree(temp);
 				prinst.tempstrings[i] = temp = newtemp;
+				PR_GCCOUNTBYTES(sizeof(tempstr_t) - sizeof(((tempstr_t*)NULL)->value) + newsize);
 			}
 			return (eval_t*)(temp->value + offset);
 		}
@@ -1828,6 +1864,8 @@ static string_t PDECL PR_AllocTempStringLen			(pubprogfuncs_t *ppf, char **str, 
 	prinst.tempstrings[i] = progfuncs->funcs.parms->memalloc(sizeof(tempstr_t) - sizeof(((tempstr_t*)NULL)->value) + len);
 	prinst.tempstrings[i]->size = len;
 	*str = prinst.tempstrings[i]->value;
+	PR_GCCountBytes(progfuncs, sizeof(tempstr_t) - sizeof(((tempstr_t*)NULL)->value) + len);
+	PR_GCCountAlloc(progfuncs);
 
 	return (string_t)((unsigned int)i | STRING_TEMP);
 }
@@ -1885,6 +1923,8 @@ static void PR_QCGC_Finish(progfuncs_t *progfuncs)
 	free(prinst.gcspare);
 	prinst.gcspare = gc;	//kept for the next collection
 	prinst.gccontext = NULL;
+	if (externs->gcstats)
+		externs->gcstats->collecting = false;	//FTESurf P2080
 #ifdef QCGC_WATCHABLE
 	prinst.gclivebase = prinst.livetemps;	//FTESurf Patch 1481
 #endif
@@ -2135,15 +2175,23 @@ void PR_RunGC (progfuncs_t *progfuncs)
 	{
 		if (prinst.livetemps < prinst.maxtempstrings/2 || prinst.nexttempstring < prinst.maxtempstrings/2)
 		{	//don't bother yet
+			//FTESurf P2080: ...unless many bytes are new (the counts above never see a few big strings), or many
+			//temps since the last start (a table a burst grew waits for half of it live; the engine's read pause
+			//(sv_main.c SV_PauseReads) is lifted only by a start)
+			pbool bytes = (externs->gcbytetrigger && prinst.gcnewbytes >= externs->gcbytetrigger)
+				|| (externs->gcalloctrigger && prinst.gcnewallocs >= externs->gcalloctrigger);
 #if defined(THREADEDGC) && defined(QCGC_WATCHABLE)
 			//FTESurf Patch 1481: a table a burst grew (a replay loading: 2M slots, ~700 live after) would wait for a
 			//million new temps and clear them in one frame. With both copies incremental, collect every
 			//PR_GC_MINTEMPS/2 new ones instead.
-			if (!(prinst.maxtempstrings > PR_GC_MINTEMPS && prinst.livetemps >= prinst.gclivebase + PR_GC_MINTEMPS/2
+			if (!bytes && !(prinst.maxtempstrings > PR_GC_MINTEMPS && prinst.livetemps >= prinst.gclivebase + PR_GC_MINTEMPS/2
 				&& externs->usethreadedgc == 1 && externs->gcwritewatch > 0 && prinst.hunkwatch && prinst.tablewatch))
+#else
+			if (!bytes)
 #endif
 				return;
 		}
+		PR_GCWindowReset(progfuncs);	//FTESurf P2080: a collection starts now (threaded or same-thread, below)
 #ifdef THREADEDGC
 		if (externs->usethreadedgc)
 		{
@@ -2215,6 +2263,8 @@ void PR_RunGC (progfuncs_t *progfuncs)
 			}
 
 			COM_InsertWork(WG_LOADER, PR_QCGC_Thread, gc, NULL, 0, 0);
+			if (externs->gcstats)
+				externs->gcstats->collecting = true;	//FTESurf P2080: until PR_QCGC_Finish
 			pr_gc_mainus += (Sys_DoubleTime() - gc_t0) * 1e6;
 			pr_gc_starts++;
 			pr_gc_bytes = padded + (tabled ? 0 : sizeof(*gc->tempstrings)*gc->maxtemps);
@@ -2287,6 +2337,9 @@ static void PR_FreeAllTemps			(progfuncs_t *progfuncs)
 	prinst.gclivebase = 0;
 #endif
 #endif
+	PR_GCWindowReset(progfuncs);	//FTESurf P2080: every temp goes below
+	if (externs->gcstats)
+		externs->gcstats->collecting = false;
 	for (i = 0; i < prinst.maxtempstrings; i++)
 	{
 		externs->memfree(prinst.tempstrings[i]);
@@ -2440,6 +2493,25 @@ static pbool PDECL PR_DumpProfiles (pubprogfuncs_t *ppf, pbool resetprofiles)
 	return true;
 }
 
+#ifdef QCGC
+//FTESurf P2080: the engine's poll between frames' QC calls, so a finished collection is finished, and a due one
+//started, even when no QC returns (a read pause waits on it). PR_RunGC's own rules; nothing while QC runs.
+static void PDECL PR_GCPoll(pubprogfuncs_t *ppf)
+{
+	progfuncs_t *progfuncs = (progfuncs_t*)ppf;
+	if (!prinst.pr_depth && prinst.maxtempstrings)
+	{
+#ifdef THREADEDGC
+		pbool wasrunning = prinst.gccontext != NULL;
+#endif
+		PR_RunGC(progfuncs);
+#ifdef THREADEDGC
+		if (wasrunning && !prinst.gccontext)
+			PR_RunGC(progfuncs);	//it finished one; the next may be due already (a paused server waits on that start)
+#endif
+	}
+}
+#endif
 static pbool PDECL PR_IsRunning(pubprogfuncs_t *ppf)
 {
 	progfuncs_t *progfuncs = (progfuncs_t*)ppf;
@@ -2776,6 +2848,9 @@ pubprogfuncs_t * PDECL InitProgs(progexterns_t *ext)
 	funcs->funcs.PrewarmGC = PR_PrewarmGC;	//FTESurf Patch 1451
 #endif
 	funcs->funcs.IsRunning = PR_IsRunning;
+#ifdef QCGC
+	funcs->funcs.GCPoll = PR_GCPoll;	//FTESurf P2080
+#endif
 	funcs->funcs.SaveReserved = PR_SaveReserved;
 	funcs->funcs.RestoreReserved = PR_RestoreReserved;
 

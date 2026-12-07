@@ -127,6 +127,8 @@ typedef struct prinst_s
 #if defined(QCGC)
 	unsigned int nexttempstring;
 	unsigned int livetemps;	//increased on alloc, decremented after sweep
+	size_t gcnewbytes;		//FTESurf P2080: temp bytes allocated or resized since the last collection started (saturates)
+	size_t gcnewallocs;		//FTESurf P2080: ...and temps allocated
 	#ifdef THREADEDGC
 		struct qcgccontext_s *gccontext;
 		struct qcgccontext_s *gcspare;	//FTESurf Patch 1446: the last collection's block, kept with its pages committed

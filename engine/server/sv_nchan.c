@@ -127,7 +127,7 @@ void ClientReliable_FinishWrite(client_t *cl)
 		cl = cl->controller;
 	if (cl->num_backbuf)
 	{
-		cl->backbuf_size[cl->num_backbuf - 1] = cl->backbuf.cursize;
+		cl->backbuf_size[cl->num_backbuf - 1] = min(cl->backbuf.cursize, cl->backbuf.maxsize);
 
 		if (cl->backbuf.overflowed)
 		{

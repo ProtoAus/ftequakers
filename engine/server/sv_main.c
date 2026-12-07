@@ -1371,6 +1371,7 @@ const char *SV_GetProtocolVersionString(void)
 void SV_GeneratePublicServerinfo(char *info, const char *endinfo)
 {
 	char *resp = info;
+	size_t needed;
 	const char *ignorekeys[] = {
 		"maxclients", "map", "*gamedir", "*z_ext",	//this is a DP protocol query, so some QW fields are not needed
 		"gamename", "modname", "protocol", "clients", "sv_maxclients", "mapname", "qcstatus", "challenge", NULL};	//and we need to add some
@@ -1382,6 +1383,8 @@ void SV_GeneratePublicServerinfo(char *info, const char *endinfo)
 	int i;
 	client_t *cl;
 	int numclients = 0;
+	if (info >= endinfo)
+		return;	//no room for even a null
 	for (i=0 ; i<svs.allocated_client_slots ; i++)
 	{
 		cl = &svs.clients[i];
@@ -1411,10 +1414,16 @@ void SV_GeneratePublicServerinfo(char *info, const char *endinfo)
 	Info_SetValueForKey(resp, "mapname", InfoBuf_ValueForKey(&svs.info, "map"), endinfo - resp);
 	resp += strlen(resp);
 	//now include the full/regular serverinfo
-	resp += InfoBuf_ToString(&svs.info, resp, endinfo - resp, prioritykeys, ignorekeys, NULL, NULL, NULL);
+	needed = InfoBuf_ToString(&svs.info, resp, endinfo - resp, prioritykeys, ignorekeys, NULL, NULL, NULL);
+	if (needed > (size_t)(endinfo - resp) - 1)
+		needed = endinfo - resp - 1;	//it returns what it needed, even if there wasn't room: keep the last byte for our null
+	resp += needed;
 	*resp = 0;
 	//and any possibly-long qc status string
-	if (*gamestatus)
+	needed = strlen("\\qcstatus\\")+strlen(gamestatus);
+	if (needed > 1023)
+		needed = 1023;	//Info_SetValueForKey's own limit
+	if (*gamestatus && needed < (size_t)(endinfo - resp))	//it would print a warning for every request otherwise
 		Info_SetValueForKey(resp, "qcstatus", gamestatus, endinfo - resp);
 	resp += strlen(resp);
 	*resp++ = 0;
@@ -2232,7 +2241,7 @@ void SV_ClientProtocolExtensionsChanged(client_t *client)
 	//never set the value, the delta never flagged it, or the extension was simply
 	//never agreed.  One line under `developer 1` collapses all three.
 	Con_DPrintf("client %s: pext2=%#x bonecontrols=%s deltas=%s\n",
-				client->name[0]?client->name:"(connecting)",
+				(client->name && client->name[0])?client->name:"(connecting)",	//the MVD recorder has no name
 				client->fteprotocolextensions2,
 				(client->fteprotocolextensions2 & PEXT2_BONECONTROLS)?"YES":"no",
 				(client->fteprotocolextensions2 & PEXT2_REPLACEMENTDELTAS)?"YES":"no");
@@ -2687,6 +2696,59 @@ client_t *SV_AddSplit(client_t *controller, char *info, int id)
 	return cl;
 }
 
+/*FTESurf P2080: at most sv_connect_peraddress new connections from one address within sv_connect_peraddress_secs. Each
+  one starts a fresh QC cost account and a slot setup. Counted here, after the
+  challenge round trip, so a forged source address cannot use up someone else's.*/
+static cvar_t sv_connect_peraddress = CVARD("sv_connect_peraddress", "6", "FTESurf P2080: new connections one address may make within sv_connect_peraddress_secs (at most 8). 0: no limit.");
+static cvar_t sv_connect_peraddress_secs = CVARD("sv_connect_peraddress_secs", "10", "FTESurf P2080: ...in this many seconds.");
+//the same address, or the same IPv6 /64 (one subscriber's block). A hybrid socket gives IPv4 players ::ffff:a.b.c.d,
+//whose first 64 bits are all zero: those are compared whole.
+static qboolean SV_SameConnectSource(netadr_t *a, netadr_t *b)
+{
+#ifdef HAVE_IPV6
+	static const qbyte v4mapped[12] = {0,0,0,0,0,0,0,0,0,0,0xff,0xff};
+	if (a->type == NA_IPV6 && b->type == NA_IPV6 && memcmp(a->address.ip6, v4mapped, 12) && memcmp(b->address.ip6, v4mapped, 12))
+		return !memcmp(a->address.ip6, b->address.ip6, 8);
+#endif
+	return NET_CompareBaseAdr(a, b);
+}
+static qboolean SV_ConnectRateOK(netadr_t *adr)
+{
+	static struct
+	{
+		netadr_t adr;
+		double t[8];
+		unsigned int n;
+	} tab[64];
+	static unsigned int next;
+	int lim = bound(0, sv_connect_peraddress.ival, 8), i, k, e = -1;
+	double win = sv_connect_peraddress_secs.value;
+
+	if (lim <= 0 || !(win > 0))
+		return true;
+	for (i = 0; i < countof(tab); i++)
+		if (tab[i].n && SV_SameConnectSource(&tab[i].adr, adr))
+		{
+			e = i;
+			break;
+		}
+	if (e < 0)
+	{	//round robin: an address needs a full challenge round trip to get here
+		e = next++ % countof(tab);
+		tab[e].adr = *adr;
+		tab[e].n = 0;
+	}
+	for (i = 0, k = 0; i < countof(tab[e].t) && i < (int)tab[e].n; i++)
+		if (realtime - tab[e].t[i] < win)
+			k++;
+	if (k >= lim)
+		return false;
+	tab[e].t[tab[e].n++ % countof(tab[e].t)] = realtime;
+	if (tab[e].n >= 2*countof(tab[e].t))
+		tab[e].n -= countof(tab[e].t);	//keep it nonzero and the ring index the same
+	return true;
+}
+
 void SV_DoDirectConnect(svconnectinfo_t *fte_restrict info)
 {
 	int			i;
@@ -2714,6 +2776,13 @@ void SV_DoDirectConnect(svconnectinfo_t *fte_restrict info)
 	char adrbuf[MAX_ADR_SIZE];
 
 	net_from = info->adr; //SV_AcceptMessage+SV_RejectMessage are lame.
+
+	if (!NET_IsLoopBackAddress(&info->adr) && !SV_ConnectRateOK(&info->adr))	//FTESurf P2080
+	{
+		Con_DPrintf ("%s:connect refused: too many from this address\n", NET_AdrToString (adrbuf, sizeof(adrbuf), &info->adr));
+		SV_RejectMessage (info->protocol, "Too many connections from your address. Wait a few seconds and try again.\n");
+		return;
+	}
 
 
 	// check for password or spectator_password
@@ -3096,7 +3165,7 @@ void SV_DoDirectConnect(svconnectinfo_t *fte_restrict info)
 	case GT_LUA:
 #endif
 	case GT_PROGS:
-		if (info->protocol == SCP_QUAKE2)
+		if (info->protocol == SCP_QUAKE2 || info->protocol == SCP_QUAKE2EX)
 		{
 			SV_RejectMessage(info->protocol, "This is a %s server.", fs_manifest->formalname);
 			Con_DPrintf ("* Rejected q2 client.\n");
@@ -3384,7 +3453,7 @@ void SV_DoDirectConnect(svconnectinfo_t *fte_restrict info)
 		if (spectators >= maxspectators.ival)
 			newcl->drop = true;	//oops.
 		newcl->spectator = spectator = true;
-		InfoBuf_SetValueForStarKey (&cl->userinfo, "*spectator", "1");
+		InfoBuf_SetValueForStarKey (&newcl->userinfo, "*spectator", "1");
 	}
 
 	//only advertise PEXT_SPLITSCREEN when splitscreen is allowed, to avoid spam. this might mean people need to reconnect after its enabled. oh well.
@@ -3446,7 +3515,7 @@ void Q2EFixupInfo(void *vctx, const char *key, const char *value)
 		for(seat = 0; seat < ctx->seats; seat++)
 			Info_SetValueForStarKey(ctx->seat[seat].info, key, value, sizeof(ctx->seat[seat].info));
 	}
-	else
+	else if (seat < ctx->seats)	//other seats weren't asked for, and nothing uses them
 		Info_SetValueForStarKey(ctx->seat[seat].info, key, value, sizeof(ctx->seat[seat].info));
 }
 #endif
@@ -3475,6 +3544,9 @@ void SVC_DirectConnect(int expectedreliablesequence)
 	svconnectinfo_t info;
 #ifdef NQPROT
 	extern cvar_t sv_protocol_nq;
+#endif
+	memset(&info, 0, sizeof(info));
+#ifdef NQPROT
 	info.proquakeanglehack = false;
 	info.isqex = false;
 	info.supportedprotocols = 0;
@@ -3635,14 +3707,23 @@ void SVC_DirectConnect(int expectedreliablesequence)
 	}
 #endif
 #ifdef Q2SERVER
+	else if (atoi(Cmd_Argv(1)) == PROTOCOL_VERSION_Q2EX && svs.gametype != GT_QUAKE2)
+		return;	//only quake2 servers offer this protocol. don't read or print anything, as the sender hasn't been checked yet.
 	else if (atoi(Cmd_Argv(1)) == PROTOCOL_VERSION_Q2EX)
 	{
 		int i, numseats;
-		info.seats = numseats = atoi(Cmd_Argv(2));
+		char *end;
+		long seats = strtol(Cmd_Argv(2), &end, 10);
 		version = atoi(Cmd_Argv(1));
 		info.protocol = SCP_QUAKE2EX;
-		info.seats = bound(1, numseats, countof(info.seat));
-		if (info.seats < 1 || info.seats > MAX_SPLITS)
+		//the count also says which argument the userinfo is in, so it must be a real number with that many arguments.
+		//asking for more seats than we have is okay, we only use the ones we have.
+		if (end == Cmd_Argv(2) || *end || seats < 0 || seats >= Cmd_Argc()-3)
+			numseats = -1;
+		else
+			numseats = seats;
+		info.seats = bound(1, numseats, (int)countof(info.seat));
+		if (numseats < 0)
 		{	//no splitscreen(yet)
 			SV_RejectMessage (info.protocol, "bad number of seats\n", PROTOCOL_VERSION_Q2, version);
 			Con_TPrintf ("* rejected connect from version %i\n", version);
@@ -3682,6 +3763,8 @@ void SVC_DirectConnect(int expectedreliablesequence)
 		if (version >= PROTOCOL_VERSION_Q2_MIN && version <= PROTOCOL_VERSION_Q2)
 			info.protocol = SCP_QUAKE2;
 #ifdef NQPROT
+		else if ((version == NQ_NETCHAN_VERSION || version == NQ_NETCHAN_VERSION_QEX) && !sv_listen_nq.value && net_from.type != NA_LOOPBACK)
+			return;	//we don't let these connect any other way, either. the sender hasn't been checked yet, so don't reply.
 		else if (version == NQ_NETCHAN_VERSION)
 		{
 			info.protocol = SCP_NETQUAKE; //because we can
@@ -3870,6 +3953,27 @@ static int dehex(int i)
 	else
 		return (i-'a'+10);
 }
+//FTESurf P2083: the hashed rcon time limit in seconds. Only an exact whole number 1..60 is a limit; anything else (blank, 0,
+//a sign, junk, a bigger number) means 60, never "no limit". Warned once per change, without echoing the value.
+static quint64_t SV_RconClockSkew(void)
+{
+	static int warnedcount = -1;
+	const char *s = sv_crypt_rcon_clockskew.string;
+	unsigned int v = 0;
+	if (s && *s)
+	{
+		for (; *s >= '0' && *s <= '9' && v <= 60; s++)
+			v = v*10 + (unsigned int)(*s-'0');
+		if (!*s && v >= 1 && v <= 60)
+			return v;
+	}
+	if (warnedcount != sv_crypt_rcon_clockskew.modifiedcount)
+	{
+		warnedcount = sv_crypt_rcon_clockskew.modifiedcount;
+		Con_Printf("%s is not a whole number from 1 to 60: using 60\n", sv_crypt_rcon_clockskew.name);
+	}
+	return 60;
+}
 static qboolean Rcon_Validate (void)
 {
 	/*
@@ -3893,7 +3997,7 @@ static qboolean Rcon_Validate (void)
 		//the password arg is "[SHA1Digest][unixtime-in-hex]" where the digest is "[arg0] password[unixtime] arg0 arg1 argn "
 		time_t clienttime = 0;
 		time_t servertime = 0;
-		intptr_t timediff;
+		quint64_t st, ct;
 		qbyte b;
 
 		const hashfunc_t *hashfunc = &hash_sha1;
@@ -3908,14 +4012,16 @@ static qboolean Rcon_Validate (void)
 			for (i = 0; pass[digestsize*2+i] && i < sizeof(time_t)*2; i++)
 			{	//mixed endian for compat with ezquake
 				if (!(i & 1))
-					clienttime |= dehex(pass[digestsize*2+i]) << (((i/2)*8)+4);
+					clienttime |= (quint64_t)dehex(pass[digestsize*2+i]) << (((i/2)*8)+4);
 				else
-					clienttime |= dehex(pass[digestsize*2+i]) << (((i/2)*8)+0);
+					clienttime |= (quint64_t)dehex(pass[digestsize*2+i]) << (((i/2)*8)+0);
 			}
 			time(&servertime);
-			timediff = servertime-clienttime;
 			//make sure the client's time is within our allowed bounds, to prevent (extreme) replay attacks.
-			if (!sv_crypt_rcon_clockskew.value || (timediff >= -sv_crypt_rcon_clockskew.ival && timediff <= sv_crypt_rcon_clockskew.ival))
+			//FTESurf P2083: an unsigned 64-bit distance (no overflow for any 16-digit time), and always a limit.
+			st = (quint64_t)servertime;
+			ct = (quint64_t)clienttime;
+			if ((st >= ct ? st - ct : ct - st) <= SV_RconClockSkew())
 			{
 				tokens[0] = Cmd_Argv(0);
 				tokens[1] = " ";
@@ -4174,7 +4280,7 @@ void SVC_ACK (void)
 			}
 		}
 	}
-	Con_TPrintf (S_COLOR_GRAY"A2A_ACK from %s\n", NET_AdrToString (adr, sizeof(adr), &net_from));
+	Con_DPrintf (S_COLOR_GRAY"A2A_ACK from %s\n", NET_AdrToString (adr, sizeof(adr), &net_from));	//FTESurf: developer only, any (forged) sender
 }
 
 #ifdef SUPPORT_ICE
@@ -4319,7 +4425,7 @@ qboolean SV_ConnectionlessPacket (void)
 
 	if (net_message.cursize >= MAX_QWMSGLEN)	//add a null term in message space
 	{
-		Con_TPrintf("Oversized packet from %s\n", NET_AdrToString (adr, sizeof(adr), &net_from));
+		Con_DPrintf("Oversized packet from %s\n", NET_AdrToString (adr, sizeof(adr), &net_from));	//FTESurf: developer only, any (forged) sender
 		net_message.cursize=MAX_QWMSGLEN-1;
 	}
 	net_message.data[net_message.cursize] = '\0';	//terminate it properly. Just in case.
@@ -4945,12 +5051,96 @@ void SV_OpenRoute_f(void)
 
 //============================================================================
 static int inboundsequence;	//so we can detect frames when we didn't get any packets, even when packets come from epoll
+/*FTESurf P2080 D1: the server stops reading its sockets for the rest of a read cycle (one
+  SV_Frame and the sleep after it) once uncollected QC temp text since the last collection start passes
+  sv_readpause_bytes / sv_readpause_temps (only while the collector can start one: the window resets at each start),
+  or the cycle has handled sv_readpause_packets packets or sv_readpause_ms of them. What is left waits in the kernel
+  for the next cycle, which first finishes a collection that is done (SV_NewReadCycle). Honest play stays far below
+  every threshold: 0.7-1.65 MB / ~65,000 temps between collections, ~20 packets and a few ms a frame.*/
+static cvar_t sv_readpause_bytes = CVARD("sv_readpause_bytes", "33554432", "FTESurf P2080: stop reading packets until the next frame once this many bytes of QC temp strings are new since the last collection started. 0: off.");
+static cvar_t sv_readpause_temps = CVARD("sv_readpause_temps", "524288", "FTESurf P2080: ...or this many temp strings. 0: off.");
+static cvar_t sv_readpause_packets = CVARD("sv_readpause_packets", "1024", "FTESurf P2080: ...or once a frame has handled this many packets. 0: off.");
+static cvar_t sv_readpause_ms = CVARD("sv_readpause_ms", "25", "FTESurf P2080: ...or this many milliseconds handling packets. 0: off.");
+static cvar_t sv_clientpackets_perframe = CVARD("sv_clientpackets_perframe", "64", "FTESurf P2080: accepted packets of one connection handled per frame; the rest are dropped. 0: no limit.");
+static cvar_t sv_connectionless_perframe = CVARD("sv_connectionless_perframe", "256", "FTESurf P2080: connectionless packets handled per frame; the rest are discarded. 0: no limit.");
+static struct
+{
+	unsigned int id;					//client_t.readcycle compares with it
+	unsigned int packets, connectionless;
+	double secs;						//spent in SV_ReadPacket this cycle
+} sv_readcycle;
+static void SV_ReadPacketBody(void);
+
+static qboolean SV_GCCanStart(void)
+{
+	return svprogfuncs && svprogparms.usethreadedgc != 2 && (svprogparms.gcbytetrigger || svprogparms.gcalloctrigger);
+}
+qboolean SV_PauseReads(void)
+{
+	if (sv_readpause_packets.ival > 0 && sv_readcycle.packets >= (unsigned int)sv_readpause_packets.ival)
+		return true;
+	if (sv_readpause_ms.value > 0 && sv_readcycle.secs*1000 >= sv_readpause_ms.value)
+		return true;
+	if (SV_GCCanStart())
+	{	//each only while its threshold is at or above a trigger that can start (reset) the window, or it never clears
+		if (sv_readpause_bytes.ival > 0 && svprogparms.gcbytetrigger && (size_t)sv_readpause_bytes.ival >= svprogparms.gcbytetrigger
+			&& sv_qcgcstats.windowbytes >= (size_t)sv_readpause_bytes.ival)
+			return true;
+		if (sv_readpause_temps.ival > 0 && svprogparms.gcalloctrigger && (size_t)sv_readpause_temps.ival >= svprogparms.gcalloctrigger
+			&& sv_qcgcstats.windowallocs >= (size_t)sv_readpause_temps.ival)
+			return true;
+	}
+	return false;
+}
+static void SV_NewReadCycle(void)
+{
+	if (svprogfuncs && svprogfuncs->GCPoll)
+		svprogfuncs->GCPoll(svprogfuncs);	//finish a done collection, and start the next if one is due
+	sv_readcycle.id++;
+	sv_readcycle.packets = sv_readcycle.connectionless = 0;
+	sv_readcycle.secs = 0;
+}
 void SV_ReadPacket(void)
+{
+	double t0 = Sys_DoubleTime();
+
+	sv_readcycle.packets++;
+	if (net_message.cursize >= 4 && *(unsigned int *)net_message.data == ~0 && sv_connectionless_perframe.ival > 0
+		&& ++sv_readcycle.connectionless > (unsigned int)sv_connectionless_perframe.ival)
+		;	//discarded: a spoofed flood must not use up the cycle's budget for connected players
+	else
+		SV_ReadPacketBody();
+	sv_readcycle.secs += Sys_DoubleTime() - t0;
+}
+
+//FTESurf P2071: Netchan_Process compares the whole address, so a client whose NAT moved its port gets the packet's
+//port for that check and keeps it only if the netchan accepts the packet. Anything it refuses (stale, an ack of a
+//packet we never sent, a lost fragment) leaves the client's port where it was.
+static qboolean SV_NetchanProcessFrom(client_t *cl, unsigned short port)
+{
+	unsigned short oldport = cl->netchan.remote_address.port;
+
+	cl->netchan.remote_address.port = port;
+	if (!Netchan_Process(&cl->netchan))
+	{
+		cl->netchan.remote_address.port = oldport;
+		return false;
+	}
+	if (oldport != port)
+		Con_DPrintf ("SV_ReadPackets: fixing up a translated port\n");
+	return true;
+}
+
+static void SV_ReadPacketBody(void)
 {
 	int			i;
 	client_t	*cl;
 	int			qport;
 	char		*banreason;
+	int			relseq;
+
+	if (net_message.cursize < 4)
+		return;	//too short for a header, so what's there is from an older packet.
 
 	// check for connectionless packet (0xffffffff) first
 	if (*(unsigned int *)net_message.data == ~0)
@@ -4980,7 +5170,7 @@ void SV_ReadPacket(void)
 	{
 		if (NET_DTLS_Decode(svs.sockets))
 		{
-			if (!net_message.cursize)
+			if (net_message.cursize < 4)
 				return;
 			if (*(unsigned int *)net_message.data == ~0)
 			{
@@ -5051,6 +5241,11 @@ void SV_ReadPacket(void)
 			continue;
 #endif
 
+		//FTESurf P2071: too short for this client's header (two sequences + qport). Its qport above is junk, and it
+		//must neither move the client's port nor reach Netchan_Process (whose bad read then dropped the client).
+		if (net_message.cursize < 8 + cl->netchan.qportsize)
+			continue;
+
 		if (cl->netchan.qportsize == 0)
 		{	//no qports... use the actual port.
 			if (cl->netchan.remote_address.port != net_from.port)
@@ -5060,11 +5255,6 @@ void SV_ReadPacket(void)
 		{
 			if (cl->netchan.qport != qport)
 				continue;
-		}
-		if (cl->netchan.remote_address.port != net_from.port)
-		{
-			Con_DPrintf ("SV_ReadPackets: fixing up a translated port\n");
-			cl->netchan.remote_address.port = net_from.port;
 		}
 
 		if (cl->delay > 0)
@@ -5097,12 +5287,29 @@ dominping:
 			cl->laggedpacket_last->time = realtime + cl->delay;
 			memcpy(cl->laggedpacket_last->data, net_message.data, net_message.cursize);
 			cl->laggedpacket_last->length = net_message.cursize;
+			cl->laggedpacket_last->port = net_from.port;
 			break;
 		}
 
 
-		if (Netchan_Process(&cl->netchan))
+		relseq = cl->netchan.incoming_reliable_sequence;
+		if (SV_NetchanProcessFrom(cl, net_from.port))
 		{	// this is a valid, sequenced packet, so process it
+			//FTESurf P2080: at most sv_clientpackets_perframe of a connection's ACCEPTED packets are handled in one read
+			//cycle (counted after the netchan, so a spoofer cannot use up someone else's); past that, a packet is dropped
+			//unread unless it carried a reliable message, which the netchan has now acknowledged and would be lost
+			if (cl->readcycle != sv_readcycle.id)
+			{
+				cl->readcycle = sv_readcycle.id;
+				cl->readcyclepackets = 0;
+				cl->readcyclereliable = false;
+			}
+			if (sv_clientpackets_perframe.ival > 0 && ++cl->readcyclepackets > (unsigned int)sv_clientpackets_perframe.ival)
+			{	//one reliable past the cap a cycle (an honest client has one in flight), or the bit on every packet beats it
+				if (cl->netchan.incoming_reliable_sequence == relseq || cl->readcyclereliable)
+					break;
+				cl->readcyclereliable = true;
+			}
 			inboundsequence++;
 			svs.stats.packets++;
 			if (cl->state >= cs_connected)
@@ -5172,7 +5379,7 @@ qboolean SV_ReadPackets (float *delay)
 	for (i = 0; i < svs.allocated_client_slots; i++)	//fixme: shouldn't we be using svs.allocated_client_slots ?
 	{
 		cl = &svs.clients[i];
-		while (cl->laggedpacket)
+		while (cl->laggedpacket && !SV_PauseReads())	//FTESurf P2080
 		{
 			//schedule a wakeup so minping is more consistant
 			if (cl->laggedpacket->time > realtime)
@@ -5196,6 +5403,7 @@ qboolean SV_ReadPackets (float *delay)
 				net_message.cursize = lp->length;
 
 				net_from = cl->netchan.remote_address;	//not sure if anything depends on this, but lets not screw them up willynilly
+				net_from.port = lp->port;	//FTESurf P2071: where it really came from (NQ queues only its own port)
 
 #ifdef NQPROT
 				if (ISNQCLIENT(cl))
@@ -5214,7 +5422,7 @@ qboolean SV_ReadPackets (float *delay)
 #endif
 				{
 					/*QW*/
-					if (Netchan_Process(&cl->netchan))
+					if (SV_NetchanProcessFrom(cl, lp->port))
 					{	// this is a valid, sequenced packet, so process it
 						inboundsequence++;
 						svs.stats.packets++;
@@ -5626,6 +5834,7 @@ float SV_Frame (void)
 	end = start;
 
 	COM_MainThreadWork();
+	SV_NewReadCycle();	//FTESurf P2080: after the work that marks a collection done
 
 	/*
 	  nettest Patch 140.  THE OTHER HALF OF Cmd_Wait_f's DIAGNOSTIC.
@@ -6063,6 +6272,8 @@ void SV_InitLocal (void)
 	rcon_password.restriction = RESTRICT_MAX;	//no cheatie rconers changing rcon passwords...
 	Cvar_Register (&sv_rconlim,	cvargroup_servercontrol);
 	Cvar_Register (&sv_crypt_rcon,	cvargroup_servercontrol);
+	Cvar_Register (&sv_crypt_rcon_clockskew,	cvargroup_servercontrol);	//its value is 0 (no limit) until it's registered.
+	sv_crypt_rcon_clockskew.restriction = RESTRICT_MAX;	//FTESurf P2083: like rcon_password, not changed over rcon
 	Cvar_Register (&spectator_password,	cvargroup_servercontrol);
 
 	Cvar_Register (&sv_mintic,	cvargroup_servercontrol);
@@ -6187,6 +6398,14 @@ void SV_InitLocal (void)
 #endif
 	sv_listen_qw.restriction = RESTRICT_MAX;	//no disabling this over rcon.
 	Cvar_Register (&sv_reconnectlimit,	cvargroup_servercontrol);
+	Cvar_Register (&sv_readpause_bytes, cvargroup_servercontrol);	//FTESurf P2080
+	Cvar_Register (&sv_readpause_temps, cvargroup_servercontrol);	//FTESurf P2080
+	Cvar_Register (&sv_readpause_packets, cvargroup_servercontrol);	//FTESurf P2080
+	Cvar_Register (&sv_readpause_ms, cvargroup_servercontrol);	//FTESurf P2080
+	Cvar_Register (&sv_clientpackets_perframe, cvargroup_servercontrol);	//FTESurf P2080
+	Cvar_Register (&sv_connectionless_perframe, cvargroup_servercontrol);	//FTESurf P2080
+	Cvar_Register (&sv_connect_peraddress, cvargroup_servercontrol);	//FTESurf P2080
+	Cvar_Register (&sv_connect_peraddress_secs, cvargroup_servercontrol);	//FTESurf P2080
 	Cvar_Register (&sv_use_dns, cvargroup_servercontrol);
 	Cvar_Register (&fraglog_public,	cvargroup_servercontrol);
 

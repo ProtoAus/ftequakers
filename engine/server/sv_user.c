@@ -951,13 +951,14 @@ void SV_New_f (void)
 		SV_DropClient(host_client);
 		return;
 	}
+	if (host_client->state == cs_spawned)
+		return;	//they're already playing, so don't change anything.
+
 	host_client->prespawn_stage = PRESPAWN_INVALID;
 	host_client->prespawn_idx = 0;
+	host_client->spawnfinished = false;
 
 	host_client->isindependant = false;
-
-	if (host_client->state == cs_spawned)
-		return;
 
 	if (host_client->redirect)
 	{
@@ -1250,8 +1251,12 @@ void SVNQ_New_f (void)
 	unsigned int modelcount, soundcount;
 	extern cvar_t allow_download;
 
+	if (host_client->state == cs_spawned)
+		return;	//FTESurf: they're already playing, so don't change anything (as SV_New_f).
+
 	host_client->prespawn_stage = PRESPAWN_INVALID;
 	host_client->prespawn_idx = 0;
+	host_client->spawnfinished = false;
 
 	host_client->isindependant = false;
 
@@ -2902,6 +2907,12 @@ void SVQW_Spawn_f (void)
 //				SV_PrintToClient(host_client, PRINT_LOW, CON_NOTICE"Movement prediction works, yay this server is awesome and good and all that is right with the world\n");
 		}
 	}
+
+	if (!host_client->controller)
+	{	//'begin' can start them now.
+		host_client->spawnfinished = true;
+		host_client->spawnfinishedcount = svs.spawncount;
+	}
 }
 
 /*
@@ -3219,6 +3230,7 @@ SV_Begin_f
 void SV_Begin_f (void)
 {
 	client_t	*split;
+	client_t	*controller = host_client->controller?host_client->controller:host_client;
 	unsigned pmodel = 0, emodel = 0;
 
 	if (!SV_CheckRealIP(host_client, true))
@@ -3234,16 +3246,27 @@ void SV_Begin_f (void)
 	if (host_client->state == cs_spawned)
 		return; // don't begin again
 
-	for (split = host_client; split; split = split->controlled)
-		split->state = cs_spawned;
-
 	// handle the case of a level changing while a client was connecting
 	if ( atoi(Cmd_Argv(1)) != svs.spawncount)
-	{
+	{	//check this first, because SV_New_f does nothing for a client that's already spawned.
 		Con_Printf ("SV_Begin_f from different level\n");
 		SV_New_f ();
 		return;
 	}
+
+	//'spawn' sets up their entity, so don't start them without it. q2 doesn't have that command.
+	if (!ISQ2CLIENT(host_client) && (!controller->spawnfinished || controller->spawnfinishedcount != svs.spawncount))
+	{
+		Con_DPrintf ("%s sent begin without spawn\n", host_client->name);
+		if (host_client == controller && host_client->prespawn_stage == PRESPAWN_INVALID)
+			SV_New_f ();	//they haven't started joining. otherwise let them carry on.
+		return;
+	}
+	if (host_client == controller)
+		host_client->spawnfinished = false;
+
+	for (split = host_client; split; split = split->controlled)
+		split->state = cs_spawned;
 
 	for (split = host_client; split; split = split->controlled)
 	{	//tell the gamecode they're ready
@@ -3312,7 +3335,9 @@ void SV_DarkPlacesDownloadChunk(client_t *cl, sizebuf_t *msg)
 		size = MAXDPDOWNLOADCHUNK;
 
 	start = VFS_TELL(cl->download);
-	if (start+size > cl->downloadsize)	//clamp to the size of the file.
+	if (start < 0 || start >= cl->downloadsize)
+		size = 0;	//their acks can put us past the end.
+	else if (size > cl->downloadsize - start)	//clamp to the size of the file.
 		size = cl->downloadsize - start;
 
 	size = VFS_READ(cl->download, buffer, size);
@@ -3518,7 +3543,13 @@ void SV_NextDownload_f (void)
 	}
 #endif
 
-	r = host_client->downloadsize - host_client->downloadcount;
+	//limit it before storing it, as what's left of a big file won't fit in an int.
+	if (host_client->downloadcount >= host_client->downloadsize)
+		r = 0;
+	else if (host_client->downloadsize - host_client->downloadcount > 768)
+		r = 768;
+	else
+		r = host_client->downloadsize - host_client->downloadcount;
 	/*
 #ifdef PEXT_ZLIBDL
 	if (host_client->protocolextensions & PEXT_ZLIBDL)
@@ -3532,6 +3563,8 @@ void SV_NextDownload_f (void)
 	if (r > 768)
 		r = 768;
 	r = VFS_READ (host_client->download, buffer, r);
+	if (r < 0)
+		r = 0;	//read error
 	ClientReliableWrite_Begin (host_client, ISQ2CLIENT(host_client)?svcq2_download:svc_download, 6+r);
 	ClientReliableWrite_Short (host_client, r);
 
@@ -4373,9 +4406,12 @@ int SV_FindRemotePackage(const char *package, char *url, size_t urlsize)
 
 	if (*fs_dlURL.string)
 	{	//a fallback, though the above mechanism allows for a wildcard for all.
-		Q_strncatz(fs_dlURL.string, package, urlsize);
-		Q_strncatz(url, package, urlsize);
-		return DLERR_SV_REDIRECTPACK;
+		if (strlen(fs_dlURL.string)+strlen(package) < urlsize)
+		{
+			Q_snprintfz(url, urlsize, "%s%s", fs_dlURL.string, package);
+			return DLERR_SV_REDIRECTPACK;
+		}
+		//too long for the reply, so look for the package itself instead.
 	}
 	return DLERR_FILENOTFOUND;
 }
@@ -4746,6 +4782,9 @@ void SV_DownloadSize_f(void)
 	char *name = Cmd_Argv(1);
 	char *redirected = "";
 
+	if (strlen(name) >= MAX_OSPATH)
+		return;	//our reply repeats the name, so it has to fit.
+
 	switch(SV_LocateDownload(name, &loc, &redirected, true))
 	{
 	case DLERR_SV_REDIRECTPACK: /*redirect (the containing package)*/
@@ -4928,6 +4967,9 @@ void SV_BeginDownload_f(void)
 		name = joined;
 	}
 
+	if (strlen(name) >= MAX_OSPATH)
+		return;	//our reply repeats the name, so it has to fit.
+
 	/*if (ISNQCLIENT(host_client) && host_client->protocol != SCP_DARKPLACES7)
 	{
 		SV_PrintToClient(host_client, PRINT_HIGH, "Your client isn't meant to support downloads\n");
@@ -4996,7 +5038,7 @@ void SV_BeginDownload_f(void)
 //				ClientReliableWrite_Begin (host_client, svc_stufftext, 2+strlen(s));
 //				ClientReliableWrite_String (host_client, s);
 
-				ClientReliableWrite_Begin (host_client, svc_download, 10+strlen(name));
+				ClientReliableWrite_Begin (host_client, svc_download, 10+strlen(redirection));
 				ClientReliableWrite_Long (host_client, -1);
 				ClientReliableWrite_Long (host_client, DLERR_REDIRECTFILE);
 				ClientReliableWrite_String (host_client, redirection);
@@ -7260,6 +7302,10 @@ static void SVNQ_Spawn_f (void)
 	ClientReliableWrite_Byte (host_client, 3);
 
 	host_client->send_message = true;
+
+	//FTESurf: 'begin' can start them now (as SVQW_Spawn_f).
+	host_client->spawnfinished = true;
+	host_client->spawnfinishedcount = svs.spawncount;
 }
 static void SVNQ_Begin_f (void)
 {
@@ -7267,6 +7313,14 @@ static void SVNQ_Begin_f (void)
 
 	if (host_client->state == cs_spawned)
 		return; // don't begin again
+
+	//FTESurf: nq sets up the entity in 'spawn', so don't start them without it (as SV_Begin_f).
+	if (!host_client->spawnfinished || host_client->spawnfinishedcount != svs.spawncount)
+	{
+		Con_DPrintf ("%s sent begin without spawn\n", host_client->name);
+		return;
+	}
+	host_client->spawnfinished = false;
 
 	host_client->state = cs_spawned;
 
@@ -7863,17 +7917,178 @@ ucmd_t nqucmds[] =
 SV_ExecuteUserCommand
 ==================
 */
+/*FTESurf P2080 part A: a client command QC parses, or a csqc request, longer than
+  sv_clientqc_maxlen (honest max 812 bytes) is not run, and a request's text past it is never made into QC strings.
+  QC tokenizes without the engine's 80-argument cap, so length bounds what one command can make QC copy.*/
+static cvar_t sv_clientqc_maxlen = CVARD("sv_clientqc_maxlen", "4096", "FTESurf P2080: longest client command or csqc request (bytes) that reaches the server QC; longer ones are not run. 0: no limit.");
+/*FTESurf P2080: each connection owes what its QC messages measurably cost -- temp bytes and temps
+  made (sv_qcgcstats, kept by qclib) and time -- decaying at a rate a second. A new connection starts owing most of each
+  burst, so reconnecting does not refill one. While owing more than a burst, its QC-bound messages are skipped before
+  they are tokenized or any QC text is made; a connection that keeps sending while skipped is dropped. Honest worst
+  case (a full save-sync listing) ~1.2 MB / ~70K temps in ~3 s; slowest honest message ~9 ms on x86.*/
+static cvar_t sv_clientqc_bytes = CVARD("sv_clientqc_bytes", "4194304", "FTESurf P2080: QC temp bytes a connection's messages may cost at once before its further QC messages are skipped. 0: no limit.");
+static cvar_t sv_clientqc_bytesrate = CVARD("sv_clientqc_bytesrate", "1048576", "FTESurf P2080: ...earned back a second.");
+static cvar_t sv_clientqc_temps = CVARD("sv_clientqc_temps", "131072", "FTESurf P2080: QC temp strings a connection's messages may make at once. 0: no limit.");
+static cvar_t sv_clientqc_tempsrate = CVARD("sv_clientqc_tempsrate", "32768", "FTESurf P2080: ...earned back a second.");
+static cvar_t sv_clientqc_ms = CVARD("sv_clientqc_ms", "500", "FTESurf P2080: milliseconds of server time a connection's QC messages may take at once. 0: no limit.");
+static cvar_t sv_clientqc_msrate = CVARD("sv_clientqc_msrate", "150", "FTESurf P2080: ...earned back a second.");
+static cvar_t sv_clientqc_startshare = CVARD("sv_clientqc_startshare", "0.6", "FTESurf P2080: share of each of those a new connection starts with.");
+static cvar_t sv_clientqc_skips = CVARD("sv_clientqc_skips", "4000", "FTESurf P2080: skipped QC messages (decaying at sv_clientqc_skipsrate a second) after which the connection is dropped. 0: never.");
+static cvar_t sv_clientqc_skipsrate = CVARD("sv_clientqc_skipsrate", "1600", "FTESurf P2080: ...a second.");
+typedef struct
+{
+	client_t *c;
+	size_t bytes, temps;
+	double t;
+} qcacctmark_t;
+static client_t *SV_QCOwner(void)
+{
+	return host_client->controller ? host_client->controller : host_client;
+}
+static void SV_QCAcctDecay(client_t *c)
+{
+	double now = Sys_DoubleTime(), dt;
+	if (!c->qcacct_open)
+	{
+		double owe = 1 - bound(0, sv_clientqc_startshare.value, 1);
+		c->qcacct_open = true;
+		c->qcacct_time = now;
+		c->qcacct_bytes = owe * max(0, sv_clientqc_bytes.value);
+		c->qcacct_temps = owe * max(0, sv_clientqc_temps.value);
+		c->qcacct_ms = owe * max(0, sv_clientqc_ms.value);
+		c->qcacct_skips = 0;
+		return;
+	}
+	dt = now - c->qcacct_time;
+	if (!(dt >= 0))
+		dt = 0;
+	else if (dt > 3600)
+		dt = 3600;
+	c->qcacct_time = now;
+	c->qcacct_bytes = max(0, c->qcacct_bytes - dt*max(0, sv_clientqc_bytesrate.value));
+	c->qcacct_temps = max(0, c->qcacct_temps - dt*max(0, sv_clientqc_tempsrate.value));
+	c->qcacct_ms = max(0, c->qcacct_ms - dt*max(0, sv_clientqc_msrate.value));
+	c->qcacct_skips = max(0, c->qcacct_skips - dt*max(0, sv_clientqc_skipsrate.value));
+}
+static qboolean SV_QCAcctInDebt(client_t *c)
+{
+	SV_QCAcctDecay(c);
+	return (sv_clientqc_bytes.value > 0 && c->qcacct_bytes > sv_clientqc_bytes.value)
+		|| (sv_clientqc_temps.value > 0 && c->qcacct_temps > sv_clientqc_temps.value)
+		|| (sv_clientqc_ms.value > 0 && c->qcacct_ms > sv_clientqc_ms.value);
+}
+static void SV_QCAcctSkip(client_t *c)
+{
+	double now = Sys_DoubleTime();
+	c->qcacct_skips += 1;
+	if (now - c->qcacct_told >= 1)
+	{
+		c->qcacct_told = now;
+		Con_DPrintf("%s: QC messages skipped, over its budget\n", c->name);
+	}
+	if (sv_clientqc_skips.value > 0 && c->qcacct_skips > sv_clientqc_skips.value)
+	{
+		if (!c->drop)
+			Con_Printf("%s kept sending commands past this server's limits, dropped\n", c->name);
+		c->drop = true;
+		msg_badread = true;	//every client message loop stops reading this packet and drops them
+	}
+}
+static void SV_QCAcctBegin(qcacctmark_t *m)
+{
+	m->c = SV_QCOwner();
+	m->bytes = sv_qcgcstats.totalbytes;
+	m->temps = sv_qcgcstats.totalallocs;
+	m->t = Sys_DoubleTime();
+}
+static void SV_QCAcctEnd(qcacctmark_t *m)
+{
+	client_t *c = m->c;
+	SV_QCAcctDecay(c);
+	c->qcacct_bytes += (double)(sv_qcgcstats.totalbytes - m->bytes);
+	c->qcacct_temps += (double)(sv_qcgcstats.totalallocs - m->temps);
+	c->qcacct_ms += (Sys_DoubleTime() - m->t) * 1000;
+}
+static ucmd_t *SV_UCmds(void)
+{
+#ifdef Q2SERVER
+	if (ISQ2CLIENT(host_client))
+		return ucmdsq2;
+#endif
+#ifdef NQPROT
+	if (ISNQCLIENT(host_client))
+		return nqucmds;
+#endif
+	return ucmds;
+}
+static qboolean SV_IsEngineOnly(const char *name)
+{
+	ucmd_t *u;
+	for (u = SV_UCmds(); u->name; u++)
+		if (!strcmp(name, u->name))
+			return u->noqchandling == 1;
+	return false;
+}
+//cheap, before tokenizing: only text that STARTS with an engine-only (noqchandling 1) name ended by a space, a tab or the
+//end is passed; anything else (leading whitespace, or a name followed by punctuation) is treated as if it may reach QC.
+//SV_ExecuteUserCommandBody checks Cmd_Argv(0) again after tokenizing.
+static qboolean SV_CommandMayReachQC(const char *s)
+{
+	char name[64];
+	size_t n = 0;
+	while (*s && *s != ' ' && *s != '\t' && n < sizeof(name)-1)
+	{
+		if ((unsigned char)*s <= ' ')
+			return true;
+		name[n++] = *s++;
+	}
+	name[n] = 0;
+	if (*s && *s != ' ' && *s != '\t')
+		return true;	//longer than any command name
+	return !SV_IsEngineOnly(name);
+}
+
+static qboolean SV_ClientQCAdmit(size_t bytes)
+{
+	client_t *c = host_client->controller ? host_client->controller : host_client;
+
+	if (sv_clientqc_maxlen.ival > 0 && bytes > (size_t)sv_clientqc_maxlen.ival)
+	{
+		if (!c->qcadmit_warned)
+			Con_DPrintf("%s sent a %u-byte command, over sv_clientqc_maxlen: not run\n", c->name, (unsigned int)bytes);
+		c->qcadmit_warned = true;
+		return false;
+	}
+	return true;
+}
+
 static void SV_ExecuteUserCommandBody (const char *s, qboolean fromQC)
 {
 	ucmd_t	*u;
 	client_t *oldhost = host_client;
+	qboolean indebt;
 
 	if (host_client->state < cs_connected)
 		return;
 
+	//FTESurf P2080 D2: in debt, its QC-bound commands are skipped before they are even tokenized...
+	indebt = !fromQC && SV_QCAcctInDebt(SV_QCOwner());
+	if (indebt && !strcmp(s, "drop"))
+		indebt = false;	//leaving is always allowed (or it stays a ghost until the timeout)
+	if (indebt && SV_CommandMayReachQC(s))
+	{
+		SV_QCAcctSkip(SV_QCOwner());
+		return;
+	}
+
 	Con_DLPrintf((host_client->netchan.remote_address.type==NA_LOOPBACK)?2:1, "Client command: %s\n", s);
 
 	Cmd_TokenizeString (s, false, false);
+	if (indebt && !SV_IsEngineOnly(Cmd_Argv(0)))
+	{	//...and checked again on the name the tokenizer really read
+		SV_QCAcctSkip(SV_QCOwner());
+		return;
+	}
 	sv_player = host_client->edict;
 
 	Cmd_ExecLevel=1;
@@ -7895,22 +8110,42 @@ static void SV_ExecuteUserCommandBody (const char *s, qboolean fromQC)
 		{
 			if (u->noqchandling==2)
 			{	//issue the command then let the QC handle it too
-				if (!fromQC)
-				{
-					if (u->func)
-						u->func();
-					if (host_client->spawned)
-						PR_KrimzonParseCommand(s);
-				}
-				host_client = oldhost;
-				return;
-			}
-			if (!fromQC && !u->noqchandling)
-				if (PR_KrimzonParseCommand(s))	//KRIMZON_SV_PARSECLIENTCOMMAND has the opportunity to parse out certain commands.
+				if (!fromQC && !SV_ClientQCAdmit(strlen(s)))	//FTESurf P2080
 				{
 					host_client = oldhost;
 					return;
 				}
+				if (!fromQC)
+				{
+					qcacctmark_t m;	//FTESurf P2080 D2
+					SV_QCAcctBegin(&m);
+					if (u->func)
+						u->func();
+					if (host_client->spawned)
+						PR_KrimzonParseCommand(s);
+					SV_QCAcctEnd(&m);
+				}
+				host_client = oldhost;
+				return;
+			}
+			if (!fromQC && !u->noqchandling && !SV_ClientQCAdmit(strlen(s)))	//FTESurf P2080
+			{
+				host_client = oldhost;
+				return;
+			}
+			if (!fromQC && !u->noqchandling)
+			{
+				qcacctmark_t m;	//FTESurf P2080 D2
+				qboolean parsed;
+				SV_QCAcctBegin(&m);
+				parsed = PR_KrimzonParseCommand(s);	//KRIMZON_SV_PARSECLIENTCOMMAND has the opportunity to parse out certain commands.
+				SV_QCAcctEnd(&m);
+				if (parsed)
+				{
+					host_client = oldhost;
+					return;
+				}
+			}
 //			SV_BeginRedirect (RD_CLIENT, host_client->language);
 			if (u->func)
 				u->func();
@@ -7929,12 +8164,24 @@ static void SV_ExecuteUserCommandBody (const char *s, qboolean fromQC)
 		}
 #endif
 
+		if (!fromQC && !SV_ClientQCAdmit(strlen(s)))	//FTESurf P2080
+		{
+			host_client = oldhost;
+			return;
+		}
 		if (!fromQC)
-			if (PR_UserCmd(s))			//Q2 and MVDSV command handling only happens if the engine didn't recognise it.
+		{
+			qcacctmark_t m;	//FTESurf P2080 D2
+			qboolean parsed;
+			SV_QCAcctBegin(&m);
+			parsed = PR_UserCmd(s);			//Q2 and MVDSV command handling only happens if the engine didn't recognise it.
+			SV_QCAcctEnd(&m);
+			if (parsed)
 			{
 				host_client = oldhost;
 				return;
 			}
+		}
 #ifdef SVRANKING
 		if (sv_cmdlikercon.value && host_client->rankid)
 		{
@@ -7980,7 +8227,7 @@ static void SV_ExecuteUserCommandBody (const char *s, qboolean fromQC)
 			return;
 		}
 #endif
-		Con_TPrintf ("Bad user command: %s\n", Cmd_Argv(0));
+		Con_DPrintf ("Bad user command: %s\n", Cmd_Argv(0));	//FTESurf: developer only, a packet can hold 20,000 of them
 	}
 
 	host_client = oldhost;
@@ -10233,6 +10480,7 @@ void SV_PostRunCmd(void)
 static void SV_ReadPrydonCursor(usercmd_t *cmd)
 {
 	eval_t *cursor_screen, *cursor_start, *cursor_impact, *cursor_entitynumber;
+	usercmd_t oldcmd = *cmd;
 
 	cmd->cursor_screen[0] = MSG_ReadShort() * (1.0f / 32767.0f);
 	cmd->cursor_screen[1] = MSG_ReadShort() * (1.0f / 32767.0f);
@@ -10243,6 +10491,13 @@ static void SV_ReadPrydonCursor(usercmd_t *cmd)
 	cmd->cursor_impact[1] = MSG_ReadFloat();
 	cmd->cursor_impact[2] = MSG_ReadFloat();
 	cmd->cursor_entitynumber = MSGSV_ReadEntity(host_client);
+
+	if (msg_badread)
+	{	//it's incomplete, so don't save or use any of it.
+		Con_Printf("SV_ReadPrydonCursor: badread at %s:%i\n", __FILE__, __LINE__);
+		*cmd = oldcmd;
+		return;
+	}
 
 	/* client is sending junk or trying to crash us -eukara */
 	if (cmd->cursor_entitynumber < 0 || cmd->cursor_entitynumber >= sv.world.num_edicts) {
@@ -10290,12 +10545,17 @@ void SV_ReadQCRequest(void)
 	client_t *cl = host_client;
 	edict_t *ed;
 	char *p;
+	size_t qcbytes = 0, cap = sv_clientqc_maxlen.ival > 0 ? (size_t)sv_clientqc_maxlen.ival : 0;	//FTESurf P2080
+	qboolean skip;
+	qcacctmark_t m;
 
 	if (!svprogfuncs)
 	{
 		msg_badread = true;
 		return;
 	}
+	skip = SV_QCAcctInDebt(SV_QCOwner());	//FTESurf P2080 D2: in debt: read it without QC strings, then skip it
+	SV_QCAcctBegin(&m);
 
 	pr_globals = PR_globals(svprogfuncs, PR_CURRENT);
 
@@ -10358,7 +10618,11 @@ void SV_ReadQCRequest(void)
 			break;
 		case ev_string:
 			args[i] = 's';
-			G_INT(OFS_PARM0+i*3) = PR_TempString(svprogfuncs, MSG_ReadString());
+			{	//FTESurf P2080: past sv_clientqc_maxlen the text stays in the read buffer (SV_ClientQCAdmit refuses the request)
+				const char *str = MSG_ReadString();
+				qcbytes += strlen(str);
+				G_INT(OFS_PARM0+i*3) = (skip || (cap && qcbytes > cap)) ? 0 : PR_TempString(svprogfuncs, str);
+			}
 			break;
 		case ev_pointer:
 			args[i] = 'p';
@@ -10367,7 +10631,25 @@ void SV_ReadQCRequest(void)
 			e = G_UINT(OFS_PARM0+(i-1)*3);
 			if (e < 0 || e > 1<<16)
 				break;	//and not excessive
+			if (e > net_message.cursize - MSG_GetReadCount())
+			{	//don't allocate anything for data that isn't there.
+				msg_badread = true;
+				return;
+			}
+			qcbytes += e;
+			if (skip || (cap && qcbytes > cap))
+			{	//FTESurf P2080: as ev_string
+				MSG_ReadSkip(e);
+				G_INT(OFS_PARM0+i*3) = 0;
+				break;
+			}
+			p = NULL;
 			G_INT(OFS_PARM0+i*3) = svprogfuncs->AllocTempString(svprogfuncs, &p, e+1);
+			if (!G_INT(OFS_PARM0+i*3) || !p)
+			{	//FTESurf: the table can refuse ("panic!" in PR_AllocTempStringLen) and leave p unset
+				msg_badread = true;
+				return;
+			}
 			p[e] = 0; //always null terminate. because we can.
 			MSG_ReadData(p, e);
 			break;
@@ -10386,12 +10668,26 @@ void SV_ReadQCRequest(void)
 			G_INT(OFS_PARM0+i*3) = EDICT_TO_PROG(svprogfuncs, ed);
 			break;
 		}
+		if (msg_badread)
+			return;	//it's incomplete, so don't look for a function or run it.
 		i++;
 	}
 
 done:
 	args[i] = 0;
 	rname = MSG_ReadString();
+	if (msg_badread)
+		return;
+	if (skip)
+	{
+		SV_QCAcctSkip(SV_QCOwner());
+		return;
+	}
+	if (!SV_ClientQCAdmit(qcbytes))	//FTESurf P2080: over the length cap: not run
+	{
+		SV_QCAcctEnd(&m);
+		return;
+	}
 	//We used to use Cmd_foo_args, but that conflicts with a zquake extension and would cause [e]zquake mods that use it to be remotely exploitable (mostly crashes from uninitialised args though).
 	//Instead, we've switched to some more weird prefix that's much less likly to conflict.
 	if (i)
@@ -10427,6 +10723,7 @@ done:
 	}
 	else
 		SV_ClientPrintf(host_client, PRINT_HIGH, "qcrequest \"%s\" not supported\n", fname);
+	SV_QCAcctEnd(&m);	//FTESurf P2080 D2: what reading it and running it cost
 }
 
 static double SVFTE_ExecuteClientMove(client_t *controller, unsigned int moveseq)
@@ -10453,9 +10750,20 @@ static double SVFTE_ExecuteClientMove(client_t *controller, unsigned int moveseq
 		return 0;
 	}
 
+	//nothing here may depend on a count alone, as these can be far bigger than the message.
+	if (msg_badread || seats > MAX_SPLITS || frames > UPDATE_BACKUP || numacks > (unsigned int)net_message.cursize/4)
+	{
+		msg_badread = true;
+		return 0;
+	}
+	memset(&newcmd, 0, sizeof(newcmd));
+
 	for (a = 0; a < numacks; a++)
 	{
-		controller->delta_sequence = MSG_ReadLong();
+		int ack = MSG_ReadLong();
+		if (msg_badread)
+			return 0;
+		controller->delta_sequence = ack;
 		if (controller->delta_sequence == -1)
 		{
 			unsigned int e;
@@ -10469,11 +10777,11 @@ static double SVFTE_ExecuteClientMove(client_t *controller, unsigned int moveseq
 		SV_AckEntityFrame(controller, controller->delta_sequence);
 	}
 
-	for (seat = 0; seat < seats; seat++)
+	for (seat = 0; seat < seats && !msg_badread; seat++)
 	{
 		if (!split)
 		{	//err, they sent too many seats... assume we kicked one. swallow the extra data.
-			for (frame = 0; frame < frames; frame++)
+			for (frame = 0; frame < frames && !msg_badread; frame++)
 				MSGFTE_ReadDeltaUsercmd(&nullcmd, &newcmd);
 			continue;
 		}
@@ -10492,6 +10800,8 @@ static double SVFTE_ExecuteClientMove(client_t *controller, unsigned int moveseq
 		for (frame = 0; frame < frames; frame++)
 		{
 			MSGFTE_ReadDeltaUsercmd(&oldcmd, &newcmd);
+			if (msg_badread)
+				break;	//it's incomplete, so don't save or run it.
 			newcmd.sequence = moveseq - (frames-frame-1);
 			oldcmd = newcmd;
 
@@ -10591,6 +10901,7 @@ static void SV_ExecuteClientMessageBody (client_t *cl)
 	char	*s;
 	usercmd_t	oldest, oldcmd, newcmd;
 	client_frame_t	*frame;
+	unsigned int frameidx;
 	vec3_t o;
 	int		checksumIndex;
 	qbyte	checksum, calculatedChecksum;
@@ -10604,7 +10915,8 @@ static void SV_ExecuteClientMessageBody (client_t *cl)
 	}
 
 // calc ping time
-	frame = &cl->frameunion.frames[cl->netchan.incoming_acknowledged & UPDATE_MASK];
+	frameidx = cl->netchan.incoming_acknowledged & UPDATE_MASK;
+	frame = &cl->frameunion.frames[frameidx];
 
 	if (cl->lastsequence_acknowledged + UPDATE_BACKUP > cl->netchan.incoming_acknowledged && cl->netchan.incoming_sequence-cl->netchan.incoming_acknowledged<UPDATE_BACKUP)
 	{
@@ -10706,7 +11018,18 @@ static void SV_ExecuteClientMessageBody (client_t *cl)
 			break;
 
 		case clcfte_move:
-			frame->ping_time -= SVFTE_ExecuteClientMove(cl, host_client->netchan.incoming_sequence);
+			if (!(cl->fteprotocolextensions2 & PEXT2_VRINPUTS))
+			{	//we never agreed to use these.
+				msg_badread = true;
+				break;
+			}
+			{
+				double delay = SVFTE_ExecuteClientMove(cl, host_client->netchan.incoming_sequence);
+				if (cl->state < cs_connected || !cl->frameunion.frames)
+					return;
+				frame = &cl->frameunion.frames[frameidx];	//the frames may have been replaced since the start of the message.
+				frame->ping_time -= delay;
+			}
 			break;
 		case clc_move:
 			if (split == cl)
@@ -10725,6 +11048,9 @@ static void SV_ExecuteClientMessageBody (client_t *cl)
 					split->lossage = cl->lossage;
 			}
 			MSGQW_ReadDeltaUsercmd (&nullcmd, &oldest, PROTOCOL_VERSION_QW);
+			if (cl->state < cs_connected || !cl->frameunion.frames)
+				return;
+			frame = &cl->frameunion.frames[frameidx];	//the frames may have been replaced since the start of the message.
 			oldest.fservertime = frame->laggedtime;	//not very accurate, but our best guess.
 			oldest.servertime = frame->laggedtime*1000;	//not very accurate
 			if (split)
@@ -10736,6 +11062,8 @@ static void SV_ExecuteClientMessageBody (client_t *cl)
 			}
 			MSGQW_ReadDeltaUsercmd (&oldest, &oldcmd, PROTOCOL_VERSION_QW);
 			MSGQW_ReadDeltaUsercmd (&oldcmd, &newcmd, PROTOCOL_VERSION_QW);
+			if (msg_badread)
+				break;	//they're incomplete, so don't save or run any of them.
 			oldest.sequence = cl->netchan.incoming_sequence-2;
 			oldcmd.sequence = cl->netchan.incoming_sequence-1;
 			newcmd.sequence = cl->netchan.incoming_sequence;
@@ -10887,7 +11215,8 @@ static void SV_ExecuteClientMessageBody (client_t *cl)
 			//fall through
 		case clc_stringcmd:
 			s = MSG_ReadString ();
-			SV_ExecuteUserCommand (s, false);
+			if (!msg_badread)	//if it's incomplete then don't run it. they're about to be dropped.
+				SV_ExecuteUserCommand (s, false);
 #ifdef NETPREPARSE
 			NPP_Flush();	//flush it just in case there was an error and we stopped preparsing. This is only really needed while debugging.
 #endif
@@ -10899,6 +11228,9 @@ static void SV_ExecuteClientMessageBody (client_t *cl)
 			o[0] = MSG_ReadCoord();
 			o[1] = MSG_ReadCoord();
 			o[2] = MSG_ReadCoord();
+			//don't use a position that's cut off or too far away for any map. this form also refuses nans and infinities.
+			if (msg_badread || !(fabs(o[0]) <= 1048576) || !(fabs(o[1]) <= 1048576) || !(fabs(o[2]) <= 1048576))
+				break;
 			// only allowed by spectators
 #ifdef SERVER_DEMO_PLAYBACK
 			if (sv.mvdplayback)
@@ -11052,6 +11384,7 @@ void SVQ2_ExecuteClientMessage (client_t *cl)
 	{
 		Con_Printf("Q2 client without Q2 server\n");
 		SV_DropClient(cl);
+		return;
 	}
 
 	// make sure the reply sequence number matches the incoming
@@ -11232,6 +11565,8 @@ nextseat:
 		case clcq2_userinfo:
 			//FIXME: allows the client to set * keys mid-game.
 			s = MSG_ReadString();
+			if (msg_badread)
+				break;	//FTESurf: cut off, as the stringcmd readers: don't apply part of it, they're about to be dropped
 			if (cl->protocol == SCP_QUAKE2EX)
 			{
 				int seat;
@@ -11268,7 +11603,8 @@ nextseat:
 
 			//regular stringcmd
 			s = MSG_ReadString ();
-			SV_ExecuteUserCommand (s, false);
+			if (!msg_badread)	//if it's incomplete then don't run it. they're about to be dropped.
+				SV_ExecuteUserCommand (s, false);
 
 			host_client = cl;
 			sv_player = cl->edict;
@@ -11379,9 +11715,14 @@ void SVNQ_ReadClientMove (qboolean forceangle16, qboolean quakeex)
 	else
 		cmd.weapon = 0;
 
+	if (msg_badread)
+		return;	//it's incomplete, so don't save or use it.
+
 	//cursor extension
 	if (cmd.buttons & (1u<<31))
 		SV_ReadPrydonCursor(&cmd);
+	if (msg_badread)
+		return;
 
 	//clear out extension buttons that are part of the protocol rather than actual buttons..
 	cmd.buttons &= ~((1u<<30)|(1u<<31));
@@ -11570,6 +11911,11 @@ void SVNQ_ExecuteClientMessage (client_t *cl)
 //			break;
 
 		case clcfte_move:
+			if (!(cl->fteprotocolextensions2 & PEXT2_VRINPUTS))
+			{	//we never agreed to use these.
+				msg_badread = true;
+				break;
+			}
 			{
 				int seq = (unsigned short)MSG_ReadShort ();
 
@@ -11658,7 +12004,8 @@ void SVNQ_ExecuteClientMessage (client_t *cl)
 
 		case clc_stringcmd:
 			s = MSG_ReadString ();
-			SV_ExecuteUserCommand (s, false);
+			if (!msg_badread)	//if it's incomplete then don't run it. they're about to be dropped.
+				SV_ExecuteUserCommand (s, false);
 #ifdef NETPREPARSE
 			NPP_Flush();	//flush it just in case there was an error and we stopped preparsing. This is only really needed while debugging.
 #endif
@@ -11774,6 +12121,16 @@ void SV_UserInit (void)
 	Cvar_Register (&sv_floodprotect, cvargroup_servercontrol);
 	Cvar_Register (&sv_floodprotect_interval, cvargroup_servercontrol);
 	Cvar_Register (&sv_floodprotect_messages, cvargroup_servercontrol);
+	Cvar_Register (&sv_clientqc_maxlen, cvargroup_servercontrol);	//FTESurf P2080
+	Cvar_Register (&sv_clientqc_bytes, cvargroup_servercontrol);	//FTESurf P2080
+	Cvar_Register (&sv_clientqc_bytesrate, cvargroup_servercontrol);	//FTESurf P2080
+	Cvar_Register (&sv_clientqc_temps, cvargroup_servercontrol);	//FTESurf P2080
+	Cvar_Register (&sv_clientqc_tempsrate, cvargroup_servercontrol);	//FTESurf P2080
+	Cvar_Register (&sv_clientqc_ms, cvargroup_servercontrol);	//FTESurf P2080
+	Cvar_Register (&sv_clientqc_msrate, cvargroup_servercontrol);	//FTESurf P2080
+	Cvar_Register (&sv_clientqc_startshare, cvargroup_servercontrol);	//FTESurf P2080
+	Cvar_Register (&sv_clientqc_skips, cvargroup_servercontrol);	//FTESurf P2080
+	Cvar_Register (&sv_clientqc_skipsrate, cvargroup_servercontrol);	//FTESurf P2080
 	Cvar_Register (&sv_floodprotect_silencetime, cvargroup_servercontrol);
 	Cvar_Register (&sv_floodprotect_suicide, cvargroup_servercontrol);
 	Cvar_Register (&sv_floodprotect_sendmessage, cvargroup_servercontrol);

@@ -2327,11 +2327,15 @@ static qboolean QDECL ICE_Set(struct icestate_s *con, const char *prop, const ch
 	}
 	else if (!strcmp(prop, "rufrag"))
 	{
+		if (strlen(value) > 256)
+			return false;	//the standard's limit, and it has to fit in our messages
 		Z_Free(con->rufrag);
 		con->rufrag = Z_StrDup(value);
 	}
 	else if (!strcmp(prop, "rpwd"))
 	{
+		if (strlen(value) > 256)
+			return false;	//the standard's limit
 		Z_Free(con->rpwd);
 		con->rpwd = Z_StrDup(value);
 	}
@@ -3588,8 +3592,8 @@ static void SCTP_ErrorChunk(sctp_t *sctp, const char *errortype, struct sctp_err
 			return;	//that's an error in its own right
 		cc = BigShort(s->cause);
 		cl = BigShort(s->length);
-		if (totallen < cl)
-			return;	//err..
+		if (cl < sizeof(*s) || totallen < cl)
+			return;	//err.. (too short to even include its own header, or too long)
 
 		if (net_ice_debug.ival >= 1) switch(cc)
 		{
@@ -3763,6 +3767,20 @@ void SCTP_Decode(sctp_t *sctp, ftenet_connections_t *col)
 						quint16_t ptype;
 						quint16_t plen;
 				} *p = (void*)(init+1);
+
+				//make sure every parameter fits before we act on any of them.
+				while ((qbyte*)p+sizeof(*p) <= (qbyte*)c+clen)
+				{
+					unsigned short plen = BigShort(p->plen);
+					if (plen < sizeof(*p) || plen > (size_t)((qbyte*)c+clen - (qbyte*)p))
+					{
+						if (net_ice_debug.ival >= 1)
+							Con_Printf(S_COLOR_GRAY"[%s]: SCTP: corrupt init parameter\n", sctp->friendlyname);
+						return;
+					}
+					p = (void*)((qbyte*)p + ((plen+3)&~3));
+				}
+				p = (void*)(init+1);
 
 				sctp->i.ctsn = BigLong(init->tsn)-1;
 				sctp->i.htsn = 0;
@@ -4192,6 +4210,8 @@ qboolean ICE_WasStun(ftenet_connections_t *col)
 			adr.type = NA_INVALID;
 			while(stunlen)
 			{
+				if (stunlen < (int)sizeof(*attr))
+					return false;
 				stunlen -= sizeof(*attr);
 				alen = (unsigned short)BigShort(attr->attrlen);
 				if (alen > stunlen)
@@ -4240,7 +4260,9 @@ qboolean ICE_WasStun(ftenet_connections_t *col)
 					break;
 				case STUNATTR_ERROR_CODE:
 					{
-						unsigned short len = BigShort(attr->attrlen)-4;
+						unsigned short len = alen-4;
+						if (alen < 4)
+							break;
 						if (len > sizeof(errmsg)-1)
 							len = sizeof(errmsg)-1;
 						memcpy(errmsg, &((qbyte*)attr)[8], len);
@@ -4399,6 +4421,8 @@ qboolean ICE_WasStun(ftenet_connections_t *col)
 			adr.type = NA_INVALID;
 			while(stunlen>0)
 			{
+				if (stunlen < (int)sizeof(*attr))
+					return false;
 				stunlen -= sizeof(*attr);
 				alen = (unsigned short)BigShort(attr->attrlen);
 				if (alen > stunlen)
@@ -4470,6 +4494,8 @@ qboolean ICE_WasStun(ftenet_connections_t *col)
 			//make sure it makes sense.
 			while(stunlen>0)
 			{
+				if (stunlen < (int)sizeof(*attr))
+					return false;
 				stunlen -= sizeof(*attr);
 				alen = (unsigned short)BigShort(attr->attrlen);
 				if (alen > stunlen)
@@ -4490,7 +4516,9 @@ qboolean ICE_WasStun(ftenet_connections_t *col)
 					break;
 				case STUNATTR_ERROR_CODE:
 					{
-						unsigned short len = BigShort(attr->attrlen)-4;
+						unsigned short len = alen-4;
+						if (alen < 4)
+							break;
 						if (len > sizeof(errmsg)-1)
 							len = sizeof(errmsg)-1;
 						memcpy(errmsg, &((qbyte*)attr)[8], len);
@@ -4523,13 +4551,13 @@ qboolean ICE_WasStun(ftenet_connections_t *col)
 								{
 									if (err == 438 && realm && nonce)
 									{
-										alen = BigShort(nonce->attrlen);
+										alen = (unsigned short)BigShort(nonce->attrlen);
 										Z_Free(s->nonce);
 										s->nonce = Z_Malloc(alen+1);
 										memcpy(s->nonce, nonce+1, alen);
 										s->nonce[alen] = 0;
 
-										alen = BigShort(realm->attrlen);
+										alen = (unsigned short)BigShort(realm->attrlen);
 										Z_Free(s->realm);
 										s->realm = Z_Malloc(alen+1);
 										memcpy(s->realm, realm+1, alen);
@@ -4607,6 +4635,8 @@ qboolean ICE_WasStun(ftenet_connections_t *col)
 
 			while(stunlen>0)
 			{
+				if (stunlen < (int)sizeof(*attr))
+					return false;
 				stunlen -= sizeof(*attr);
 				alen = (unsigned short)BigShort(attr->attrlen);
 				if (alen > stunlen)
@@ -4672,7 +4702,9 @@ qboolean ICE_WasStun(ftenet_connections_t *col)
 					break;
 				case STUNATTR_ERROR_CODE:
 					{
-						unsigned short len = BigShort(attr->attrlen)-4;
+						unsigned short len = alen-4;
+						if (alen < 4)
+							break;
 						if (len > sizeof(errmsg)-1)
 							len = sizeof(errmsg)-1;
 						memcpy(errmsg, &((qbyte*)attr)[8], len);
@@ -4802,10 +4834,14 @@ qboolean ICE_WasStun(ftenet_connections_t *col)
 			//binding request
 			stunattr_t *attr = (stunattr_t*)(stun+1);
 			*username = 0;
+			if (stunlen & 3)
+				return false;	//attributes are padded to 4 bytes
 			while(stunlen)
 			{
+				if (stunlen < (int)sizeof(*attr))
+					return false;
 				alen = (unsigned short)BigShort(attr->attrlen);
-				if (alen+sizeof(*attr) > stunlen)
+				if (((alen+3)&~3) > stunlen-(int)sizeof(*attr))
 					return false;
 				switch((unsigned short)BigShort(attr->attrtype))
 				{				case 0xc057: /*'network cost'*/ break;
@@ -4824,12 +4860,16 @@ qboolean ICE_WasStun(ftenet_connections_t *col)
 					}
 					break;
 				case STUNATTR_MSGINTEGRITIY_SHA1:
+					if (alen != sizeof(integrity))
+						return false;
 					memcpy(integrity, attr+1, sizeof(integrity));
 					integritypos = (char*)(attr+1);
 					break;
 #ifdef SUPPORT_ICE
 				case STUNATTR_ICE_PRIORITY:
 //					Con_Printf("priority = \"%i\"\n", priority);
+					if (alen < 4)
+						return false;
 					priority = BigLong(*(int*)(attr+1));
 					break;
 				case STUNATTR_ICE_USE_CANDIDATE:
@@ -4842,6 +4882,8 @@ qboolean ICE_WasStun(ftenet_connections_t *col)
 #ifdef SUPPORT_ICE
 				case STUNATTR_ICE_CONTROLLED:
 				case STUNATTR_ICE_CONTROLLING:
+					if (alen < 8)
+						return false;
 					role = (unsigned short)BigShort(attr->attrtype);
 					tiehigh = BigLong(((int*)(attr+1))[0]);
 					tielow = BigLong(((int*)(attr+1))[1]);
@@ -5929,6 +5971,9 @@ void SVC_ICE_Offer(void)
 		return;
 	}
 
+	if (strlen(brokerid) > 256)
+		return;	//far longer than any broker uses. it has to fit in our reply
+
 	if (!NET_StringToAdr_NoDNS(clientaddr, 0, &adr))	//no dns-resolution denial-of-service attacks please.
 	{
 		Con_ThrottlePrintf(&throttletimer, 0, CON_WARNING"%s: ice handshake specifies bad client address: %s\n", NET_AdrToString (buf, sizeof(buf), &net_from), clientaddr);
@@ -5961,7 +6006,7 @@ void SVC_ICE_Offer(void)
 
 		Q_snprintfz(buf, sizeof(buf), "\xff\xff\xff\xff""ice_answer %s", brokerid);
 		sz = strlen(buf)+1;
-		if (iceapi.Get(ice, "sdpanswer", buf+sz, sizeof(buf)-sz))
+		if (sz < sizeof(buf) && iceapi.Get(ice, "sdpanswer", buf+sz, sizeof(buf)-sz))
 		{
 			sz += strlen(buf+sz);
 
@@ -6014,7 +6059,7 @@ void SVC_ICE_Candidate(void)
 
 	while (ack > ice->u.outseq)
 	{	//drop an outgoing candidate line
-		char *nl = strchr(ice->u.text, '\n');
+		char *nl = ice->u.text?strchr(ice->u.text, '\n'):NULL;	//null until we've had something to send
 		if (nl)
 		{
 			nl++;

@@ -2476,6 +2476,7 @@ char *MSG_ReadStringBuffer (char *out, size_t outsize)
 char *MSG_ReadString (void)
 {
 	static char	string[65536];
+	static int	used;	//how much of it the last one used.
 	int		l,c;
 
 	l = 0;
@@ -2491,6 +2492,9 @@ char *MSG_ReadString (void)
 	}
 
 	string[l] = 0;
+	if (used > l)
+		memset(string+l, 0, used-l);	//don't leave someone else's text after this one.
+	used = l;
 
 	return string;
 }
@@ -2498,6 +2502,7 @@ char *MSG_ReadString (void)
 char *MSG_ReadStringLine (void)
 {
 	static char	string[2048];
+	static int	used;	//how much of it the last one used.
 	int		l,c;
 
 	l = 0;
@@ -2511,6 +2516,9 @@ char *MSG_ReadStringLine (void)
 	} while (l < sizeof(string)-1);
 
 	string[l] = 0;
+	if (used > l)
+		memset(string+l, 0, used-l);	//don't leave someone else's text after this one.
+	used = l;
 
 	return string;
 }
@@ -2808,9 +2816,32 @@ void SZ_Clear (sizebuf_t *buf)
 	buf->overflowed = false;
 }
 
+//something bigger than the whole buffer can't fit even after clearing it. it's an overflow like any other, but nothing may be written.
+static qboolean SZ_CanEverFit (sizebuf_t *buf, int length)
+{
+	if (length >= 0 && length <= buf->maxsize)
+		return true;
+
+	if (!buf->allowoverflow)
+		Sys_Error ("SZ_GetSpace: overflow without allowoverflow set (%d)", buf->maxsize);
+
+	Sys_Printf ("SZ_GetSpace: overflow (%i+%i bytes of %i)\n", buf->cursize, length, buf->maxsize);	// because Con_Printf may be redirected
+	SZ_Clear (buf);
+	buf->overflowed = true;
+	return false;
+}
+
 void *SZ_GetSpace (sizebuf_t *buf, int length)
 {
+	static qbyte discard[16];	//the MSG_Write functions ask for up to 9 bytes, then always write them.
 	void	*data;
+
+	if (!SZ_CanEverFit(buf, length))
+	{
+		if (length < 0 || length > (int)sizeof(discard))
+			Sys_Error ("SZ_GetSpace: %i bytes can't fit in %i", length, buf->maxsize);
+		return discard;
+	}
 
 	if (buf->cursize + length > buf->maxsize)
 	{
@@ -2830,6 +2861,8 @@ void *SZ_GetSpace (sizebuf_t *buf, int length)
 
 void SZ_Write (sizebuf_t *buf, const void *data, int length)
 {
+	if (!SZ_CanEverFit(buf, length))
+		return;
 	Q_memcpy (SZ_GetSpace(buf,length),data,length);
 }
 
@@ -2839,6 +2872,8 @@ void SZ_Print (sizebuf_t *buf, const char *data)
 
 	len = Q_strlen(data)+1;
 
+	if (!SZ_CanEverFit(buf, len))
+		return;
 	if (!buf->cursize || buf->data[buf->cursize-1])
 		Q_memcpy ((qbyte *)SZ_GetSpace(buf, len),data,len); // no trailing 0
 	else
@@ -3385,7 +3420,7 @@ unsigned int utf8_encode(void *out, unsigned int unicode, int maxlen)
 	}
 
 	//error if needed
-	if (maxlen < bcount)
+	if (maxlen <= 0 || (unsigned int)maxlen < bcount)
 		return 0;
 
 	//output it.
@@ -4707,7 +4742,7 @@ skipwhite:
 			if (c=='\"' || !c)
 			{
 				com_token[len] = 0;
-				return (char*)data;
+				return (char*)(c?data:data-1);	//stop at the end of the string, not after it.
 			}
 			com_token[len] = c;
 			len++;
@@ -4850,7 +4885,7 @@ skipwhite:
 			if (c=='\"' || !c)
 			{
 				out[len] = 0;
-				return (char*)data;
+				return (char*)(c?data:data-1);	//stop at the end of the string, not after it.
 			}
 			out[len] = c;
 			len++;
@@ -5033,16 +5068,23 @@ skipwhite:
 				}
 				while (c=='\'')
 				{
+					if (len >= tokenlen-1)
+						break;
 					token[len] = c;
 					len++;
 					data++;
-					c = *(data+1);
+					c = *data?*(data+1):0;	//don't look past the end of the string.
+				}
+				if (!c || len >= tokenlen-1)
+				{	//data isn't past the end here.
+					token[len] = 0;
+					return (char*)data;
 				}
 			}
 			if (!c)
 			{
 				token[len] = 0;
-				return (char*)data;
+				return (char*)data-1;	//stop at the end of the string, not after it.
 			}
 			token[len] = c;
 			len++;
@@ -5203,7 +5245,7 @@ skipwhite:
 			if (c=='\"' || !c)
 			{
 				token[len] = 0;
-				return (char*)data;
+				return (char*)(c?data:data-1);	//stop at the end of the string, not after it.
 			}
 			token[len] = c;
 			len++;
@@ -5413,6 +5455,13 @@ skipwhite:
 			if (c == '\\')
 			{
 				c = *data++;
+				if (!c)
+				{	//the string ended just after the backslash.
+					token[len] = 0;
+					if (lengthwritten)
+						*lengthwritten = len;
+					return (char*)data-1;
+				}
 				switch(c)
 				{
 				case '\r':
@@ -8339,9 +8388,9 @@ char *Info_KeyForNumber (const char *s, int num)
 void Info_RemoveKey (char *s, const char *key)
 {
 	char	*start;
-	char	pkey[1024];
-	char	value[1024];
-	char	*o;
+	char	*pkey;
+	size_t	keylen = strlen(key);
+	size_t	len;
 
 	if (strstr (key, "\\"))
 	{
@@ -8354,26 +8403,21 @@ void Info_RemoveKey (char *s, const char *key)
 		start = s;
 		if (*s == '\\')
 			s++;
-		o = pkey;
+		//compare in place: keys and values can be any length
+		pkey = s;
 		while (*s != '\\')
 		{
 			if (!*s)
 				return;
-			*o++ = *s++;
+			s++;
 		}
-		*o = 0;
+		len = s - pkey;
 		s++;
 
-		o = value;
 		while (*s != '\\' && *s)
-		{
-			if (!*s)
-				return;
-			*o++ = *s++;
-		}
-		*o = 0;
+			s++;
 
-		if (!strcmp (key, pkey) )
+		if (len == keylen && !memcmp (key, pkey, len))
 		{
 			//strip out the value by copying the next string over the top of this one
 			//(we were using strcpy, but valgrind moaned)
@@ -8392,38 +8436,36 @@ void Info_RemoveKey (char *s, const char *key)
 void Info_RemovePrefixedKeys (char *start, char prefix)
 {
 	char	*s;
-	char	pkey[1024];
-	char	value[1024];
-	char	*o;
+	char	*pair;
+	char	*pkey;
+	char	first;
 
 	s = start;
 
 	while (1)
 	{
+		pair = s;
 		if (*s == '\\')
 			s++;
-		o = pkey;
+		pkey = s;
 		while (*s != '\\')
 		{
 			if (!*s)
 				return;
-			*o++ = *s++;
+			s++;
 		}
-		*o = 0;
+		first = (s == pkey)?0:*pkey;
 		s++;
 
-		o = value;
 		while (*s != '\\' && *s)
-		{
-			if (!*s)
-				return;
-			*o++ = *s++;
-		}
-		*o = 0;
+			s++;
 
-		if (pkey[0] == prefix)
+		if (first == prefix)
 		{
-			Info_RemoveKey (start, pkey);
+			//strip this pair out, then start again
+			while(*s)
+				*pair++ = *s++;
+			*pair = 0;
 			s = start;
 		}
 

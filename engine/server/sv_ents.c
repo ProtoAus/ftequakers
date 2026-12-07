@@ -90,7 +90,8 @@ void SV_ExpandNackFrames(client_t *client, int require, client_frame_t **current
 	ptr = Z_Malloc(	round64(sizeof(client_frame_t)*UPDATE_BACKUP)+
 					round64(sizeof(*client->pendingdeltabits)*client->max_net_ents)+
 					round64(sizeof(*client->pendingcsqcbits)*client->max_net_ents)+
-					round64(sizeof(newframes[i].resend)*maxlog)*UPDATE_BACKUP);
+					round64(sizeof(*newframes[i].resend)*maxlog)*UPDATE_BACKUP);
+	(*currentframeptr)->numresend = require-1;	//the caller only stores this once it's done, but we need to copy what it has so far.
 	newframes = (void*)ptr;
 	memcpy(newframes, client->frameunion.frames, sizeof(client_frame_t)*UPDATE_BACKUP);
 	ptr += round64(sizeof(client_frame_t)*UPDATE_BACKUP);
@@ -105,9 +106,9 @@ void SV_ExpandNackFrames(client_t *client, int require, client_frame_t **current
 		newframes[i].maxresend = maxlog;
 		newframes[i].qwentities.max_entities = 0;
 		newframes[i].resend = (void*)ptr;
-		ptr += round64(sizeof(newframes[i].resend)*maxlog);
+		ptr += round64(sizeof(*newframes[i].resend)*maxlog);
 		newframes[i].numresend = client->frameunion.frames[i].numresend;
-		memcpy(newframes[i].resend, client->frameunion.frames[i].resend, sizeof(newframes[i].resend)*newframes[i].numresend);
+		memcpy(newframes[i].resend, client->frameunion.frames[i].resend, sizeof(*newframes[i].resend)*newframes[i].numresend);
 		newframes[i].senttime = realtime;
 	}
 	Z_Free(client->frameunion.frames);
@@ -360,7 +361,7 @@ void SV_EmitCSQCUpdate(client_t *client, sizebuf_t *msg, qbyte svcnumber)
 				if (msg->cursize + 5 >= msg->maxsize)
 					break;	//we're overflowing, try removing next frame instead.
 
-				if (lognum > maxlog)
+				if (lognum >= maxlog)
 				{
 					if (maxlog == client->max_net_ents)
 						break;
@@ -439,7 +440,7 @@ void SV_EmitCSQCUpdate(client_t *client, sizebuf_t *msg, qbyte svcnumber)
 				continue;	//might be able to fit a different ent in there.
 			}
 
-			if (lognum > maxlog)
+			if (lognum >= maxlog)
 			{
 				if (maxlog == client->max_net_ents)
 				{
@@ -482,7 +483,7 @@ void SV_EmitCSQCUpdate(client_t *client, sizebuf_t *msg, qbyte svcnumber)
 				break;	//we're overflowing, try removing next frame instead.
 			}
 
-			if (lognum > maxlog)
+			if (lognum >= maxlog)
 			{
 				if (maxlog == client->max_net_ents)
 				{
@@ -524,7 +525,7 @@ void SV_EmitCSQCUpdate(client_t *client, sizebuf_t *msg, qbyte svcnumber)
 			if (msg->cursize + 5 >= msg->maxsize)
 				break;	//we're overflowing, try removing next frame instead.
 
-			if (lognum > maxlog)
+			if (lognum >= maxlog)
 			{
 				if (maxlog == client->max_net_ents)
 					break;

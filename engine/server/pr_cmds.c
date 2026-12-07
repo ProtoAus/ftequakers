@@ -52,6 +52,9 @@ int PR_CSQC_BuiltinValid(const char *name, int num);
 
 /*cvars for the gamecode only*/
 cvar_t	nomonsters = CVAR("nomonsters", "0");
+static cvar_t pr_gc_alloctrigger = CVARFD("pr_gc_alloctrigger", "131072", CVAR_NOSAVE, "FTESurf P2080: ...or once this many temp strings are new since the last one (honest: ~65,000 between collections). 0: off. Read when the progs load.");
+qcgcstats_t sv_qcgcstats;	//FTESurf P2080: qclib keeps it (SV_PauseReads, SV_ClientQCAdmit)
+static cvar_t pr_gc_bytetrigger = CVARFD("pr_gc_bytetrigger", "16777216", CVAR_NOSAVE, "FTESurf P2080: the server VM also starts a tempstring collection once this many bytes of temp strings are new since the last one (honest play: 0.7-1.65 MB between collections). 0: count trigger only. Read when the progs load.");
 cvar_t	gamecfg = CVAR("gamecfg", "0");
 cvar_t	scratch1 = CVAR("scratch1", "0");
 cvar_t	scratch2 = CVAR("scratch2", "0");
@@ -861,6 +864,9 @@ void Q_SetProgsParms(qboolean forcompiler)
 	svprogparms.autocompile = PR_COMPILEIGNORE;//PR_COMPILECHANGED;//enum {PR_NOCOMPILE, PR_COMPILENEXIST, PR_COMPILECHANGED, PR_COMPILEALWAYS} autocompile;
 
 	svprogparms.gametime = &sv.time;
+	svprogparms.gcbytetrigger = pr_gc_bytetrigger.ival > 0 ? (size_t)pr_gc_bytetrigger.ival : 0;	//FTESurf P2080
+	svprogparms.gcalloctrigger = pr_gc_alloctrigger.ival > 0 ? (size_t)pr_gc_alloctrigger.ival : 0;
+	svprogparms.gcstats = &sv_qcgcstats;
 #ifdef MULTITHREAD
 	svprogparms.usethreadedgc = pr_gc_threaded.ival;
 	svprogparms.gcwritewatch = pr_gc_writewatch.ival;
@@ -1766,6 +1772,8 @@ void PR_Init(void)
 	Cvar_Register(&pr_imitatemvdsv, cvargroup_progs);
 
 	Cvar_Register(&pr_maxedicts, cvargroup_progs);
+	Cvar_Register(&pr_gc_bytetrigger, cvargroup_progs);	//FTESurf P2080
+	Cvar_Register(&pr_gc_alloctrigger, cvargroup_progs);
 	Cvar_Register(&pr_no_playerphysics, cvargroup_progs);
 	Cvar_Register(&pr_no_parsecommand, cvargroup_progs);
 
@@ -1894,7 +1902,8 @@ struct spawnents_s
 	func_t SV_OnEntityPreSpawnFunction;		//dp's more clumsy crap
 	func_t SV_OnEntityNoSpawnFunction;	//dp's more clumsy crap
 	func_t SV_OnEntityPostSpawnFunction;	//dp's more clumsy crap
-	const char *spawnwarned[32];
+	char spawnwarned[32][64];	//FTESurf: own copies (cut to 63 bytes), never pointers into entity text that ED_Free can release
+	unsigned int nspawnwarned;
 };
 static void PDECL PR_DoSpawnInitialEntity(pubprogfuncs_t *progfuncs, struct edict_s *ed, void *vctx, const char *start, const char *end)
 {
@@ -2015,19 +2024,21 @@ static void PDECL PR_DoSpawnInitialEntity(pubprogfuncs_t *progfuncs, struct edic
 		else
 		{
 			//only warn on the first occurence of the classname, don't spam.
-			int i;
+			unsigned int i;
+			char cn[sizeof(ctx->spawnwarned[0])];
+			Q_strncpyz(cn, eclassname, sizeof(cn));	//FTESurf: a map's classname, kept and printed at most 63 bytes
 			if (svs.numprogs)
-				for (i = 0; i < countof(ctx->spawnwarned); i++)
+			{
+				for (i = 0; i < ctx->nspawnwarned; i++)
+					if (!strcmp(ctx->spawnwarned[i], cn))
+						break;
+				if (i == ctx->nspawnwarned && i < countof(ctx->spawnwarned))
 				{
-					if (!ctx->spawnwarned[i])
-					{
-						Con_Printf("Couldn't find spawn function for %s\n", eclassname);
-						ctx->spawnwarned[i] = eclassname;
-						break;
-					}
-					else if (!strcmp(ctx->spawnwarned[i], eclassname))
-						break;
+					Con_Printf("Couldn't find spawn function for %s\n", cn);
+					Q_strncpyz(ctx->spawnwarned[i], cn, sizeof(ctx->spawnwarned[i]));
+					ctx->nspawnwarned++;
 				}
+			}
 			ED_Free(progfuncs, ed);
 		}
 	}

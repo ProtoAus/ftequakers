@@ -6960,6 +6960,11 @@ qboolean SV_Parse_BrushEdit(void)
 	{
 		brushes_t brush;
 		size_t tempmemsize;
+		if (!authorise)
+		{	//don't parse or allocate anything for them. we can't skip it safely, so the rest of the message is ignored too.
+			SV_PrintToClient(host_client, PRINT_MEDIUM, "Brush editing ignored: you are not a mapper\n");
+			return false;
+		}
 		memset(&brush, 0, sizeof(brush));
 		brush.ispatch = (cmd == hmcmd_patch_insert);
 
@@ -7001,7 +7006,7 @@ qboolean SV_Parse_BrushEdit(void)
 	{
 		unsigned int entid = MSG_ReadLong();
 		char *keyvals = (cmd == hmcmd_ent_edit)?MSG_ReadString():NULL;
-		if (mod->submodelof != mod)
+		if (!mod || mod->submodelof != mod)
 			return true;
 		if (!authorise)
 		{

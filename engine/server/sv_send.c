@@ -2354,6 +2354,29 @@ void SV_UpdateQCStats(edict_t	*ent, int *statsi, char const** statss, float *sta
 	}
 }
 
+//FTESurf P2087: the save root (QC string stat STAT_FS_SAVEROOT) names the player's own save folder, which is theirs
+//alone. A spectator takes the tracked player's stats so its status bar shows them; never this one. It keeps its own
+//(its edict's value), else "". Demos and QTV streams never carry it.
+static void SV_OwnSaveRootStat(edict_t *own, const char **statss)
+{
+	unsigned int i;
+	statss[STAT_FS_SAVEROOT] = "";
+	if (!own)
+		return;
+	for (i = 0; i < numqcstats; i++)
+	{
+		eval_t *eval;
+		const char *s;
+		if (qcstats[i].statnum != STAT_FS_SAVEROOT || qcstats[i].type != ev_string)
+			continue;
+		eval = svprogfuncs->GetEdictFieldValue(svprogfuncs, own, qcstats[i].name, 0, &qcstats[i].eval.c);
+		if (!eval)
+			continue;
+		s = PR_GetString(svprogfuncs, eval->string);
+		statss[STAT_FS_SAVEROOT] = s?s:"";
+	}
+}
+
 /*this function calculates the current stat values for the given client*/
 static unsigned int SV_CalcClientStats(client_t *client, int statsi[MAX_CL_STATS], float statsf[MAX_CL_STATS], const char **statss)
 {
@@ -2495,6 +2518,8 @@ static unsigned int SV_CalcClientStats(client_t *client, int statsi[MAX_CL_STATS
 #endif
 
 		SV_UpdateQCStats(ent, statsi, statss, statsf);
+		if (ent != client->edict)
+			SV_OwnSaveRootStat(client->edict, statss);
 	}
 	return m;
 }
@@ -3917,7 +3942,7 @@ void SV_SendClientMessages (void)
 #endif
 
 		// check to see if we have a backbuf to stick in the reliable
-		if (c->num_backbuf)
+		if (c->num_backbuf && !c->netchan.message.overflowed)	//(if it overflowed then we're about to drop them)
 		{
 			// will it fit?
 			if (c->netchan.message.cursize + c->backbuf_size[0] <=
@@ -3944,6 +3969,7 @@ void SV_SendClientMessages (void)
 				{
 					memset(&c->backbuf, 0, sizeof(c->backbuf));
 					c->backbuf.prim = c->netchan.message.prim;
+					c->backbuf.allowoverflow = true;	//drops the client, like the other backbufs.
 					c->backbuf.data = c->backbuf_data[c->num_backbuf - 1];
 					c->backbuf.cursize = c->backbuf_size[c->num_backbuf - 1];
 					c->backbuf.maxsize = min(c->netchan.message.maxsize, sizeof(c->backbuf_data[c->num_backbuf-1]));
@@ -4169,6 +4195,7 @@ void SV_SendMVDMessage(void)
 
 		/*figure out what the stat values should be*/
 		m = SV_CalcClientStats(c, statsi, statsf, statss);
+		statss[STAT_FS_SAVEROOT] = "";	//FTESurf P2087: never in a demo or QTV stream
 		if (demo.recorder.fteprotocolextensions & (PEXT_HEXEN2|PEXT_CSQC))
 			m = min(m,MAX_CL_STATS);
 		else

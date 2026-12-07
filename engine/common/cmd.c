@@ -1983,7 +1983,7 @@ Cmd_Argv
 */
 char	*VARGS Cmd_Argv (int arg)
 {
-	if ( arg >= cmd_argc )
+	if ( arg < 0 || arg >= cmd_argc )
 		return cmd_null_string;
 	return cmd_argv[arg];
 }
@@ -4315,6 +4315,18 @@ static void Cmd_Vstr_f( void )
 	Cbuf_InsertText(v, Cmd_ExecLevel, true);
 }
 
+//FTESurf: set/toggle/inc honour a cvar's explicit restriction, as typing its name does (Cvar_Command).
+//Unrestricted cvars keep their old rule here, so configs and binds are unchanged.
+static qboolean Cmd_CvarRestricted(cvar_t *v)
+{
+	if (v && v->restriction && v->restriction > Cmd_ExecLevel)
+	{
+		Con_TPrintf ("You do not have the priveledges for %s\n", v->name);
+		return true;
+	}
+	return false;
+}
+
 static void Cmd_toggle_f(void)
 {
 	cvar_t *v;
@@ -4325,6 +4337,8 @@ static void Cmd_toggle_f(void)
 	}
 	v = Cvar_Get(Cmd_Argv(1), "0", 0, "Custom variables");
 	if (!v)
+		return;
+	if (Cmd_CvarRestricted(v))
 		return;
 	//Patch 494: the checks `set` and `inc` make; toggle had neither.
 	if (v->flags & CVAR_NOTFROMSERVER && Cmd_IsInsecure())
@@ -4510,6 +4524,8 @@ static void Cmd_set_f(void)
 			Con_Printf ("Server tried setting %s cvar\n", was->name);
 			return;
 		}
+		if (Cmd_CvarRestricted(was))
+			return;
 	}
 	var = Cvar_Get2 (name, text, CVAR_TEAMPLAYTAINT|forceflags, desc, "Custom variables");
 
@@ -4594,6 +4610,8 @@ static void Cvar_Inc_f (void)
 		Con_Printf ("Server tried setting %s cvar\n", var->name);
 		return;
 	}
+	if (Cmd_CvarRestricted(var))
+		return;
 
 
 	delta = (c == 3) ? atof (Cmd_Argv(2)) : 1;
@@ -4808,7 +4826,8 @@ static void Cmd_Reset_f(void)
 		return;
 	}
 	//FIXME: this should reset to _engine_ defaults (with fmf overrides)
-	Cbuf_InsertText("cvarreset *\n", RESTRICT_LOCAL, false);
+	//FTESurf: at the caller's level, so cvarreset keeps each cvar's restriction (a lower level cannot reset restricted cvars)
+	Cbuf_InsertText("cvarreset *\n", Cmd_ExecLevel, false);
 	//FIXME: wipe aliases
 	//FIXME: reset + commands
 	//FIXME: destroy custom cvars (unless there's a live pointer still... which is not tracked properly, bah)

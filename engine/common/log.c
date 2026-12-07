@@ -122,11 +122,14 @@ void Log_String (logtype_t lognum, const char *s)
 			if (log_timestamps.ival)
 			{
 				time_t unixtime = time(NULL);
-				int bufferspace = utf8+sizeof(utf8)-1-t;
-				if (bufferspace > 0)
+				struct tm *tm = localtime(&unixtime);
+				char stamp[64];
+				size_t stamplen = tm?strftime(stamp, sizeof(stamp), "%Y-%m-%d %H:%M:%S ", tm):0;
+				//all of it or none of it: a failed strftime's output isn't terminated, so never measure it
+				if (stamplen && stamplen < (size_t)(utf8+sizeof(utf8)-1-t))
 				{
-					strftime(t, bufferspace, "%Y-%m-%d %H:%M:%S ", localtime(&unixtime));
-					t += strlen(t);
+					memcpy(t, stamp, stamplen);
+					t += stamplen;
 				}
 			}
 			log_newline[lognum] = false;

@@ -2931,6 +2931,10 @@ ftenet_connections_t *FTENET_CreateCollection(qboolean listen, void(*ReadPacket)
 	col = Z_Malloc(sizeof(*col));
 	col->islisten = listen;
 	col->ReadGamePacket = ReadPacket;
+#ifdef HAVE_SERVER
+	if (ReadPacket == SV_ReadPacket)
+		col->PauseReads = SV_PauseReads;	//FTESurf P2080 (sv_main.c)
+#endif
 	return col;
 }
 #if defined(HAVE_CLIENT) && defined(HAVE_SERVER)
@@ -3232,6 +3236,7 @@ struct dtlspeer_s
 	struct dtlspeer_s **link;
 };
 
+static void NET_DTLS_DisconnectPeer(ftenet_connections_t *col, struct dtlspeer_s *peer);
 static void NET_DTLS_Timeouts(ftenet_connections_t *col)
 {
 	struct dtlspeer_s *peer, **link;
@@ -3241,8 +3246,7 @@ static void NET_DTLS_Timeouts(ftenet_connections_t *col)
 	{
 		if (peer->timeout < realtime)
 		{
-			peer->funcs->DestroyContext(peer->dtlsstate);
-			*link = peer->next;
+			NET_DTLS_DisconnectPeer(col, peer);	//also updates the next one's link, and frees this one. *link is now the next one.
 			continue;
 		}
 
@@ -3449,6 +3453,7 @@ qboolean NET_DTLS_Decode(ftenet_connections_t *col)
 	struct dtlspeer_s *peer = FTENET_DTLS_FindPeer(col, &net_from);
 	if (peer)
 	{
+		netproto_t prot = peer->prot;	//the peer might be freed below.
 		peer->timeout = realtime+timeout.value;	//refresh the timeout if our peer is still alive.
 		switch(peer->funcs->Received(peer->dtlsstate, &net_message))
 		{
@@ -3466,10 +3471,9 @@ qboolean NET_DTLS_Decode(ftenet_connections_t *col)
 			break;
 		case NETERR_SENT:
 			//we decoded it properly
-			net_from.prot = peer->prot;
 			break;
 		}
-		net_from.prot = peer->prot;
+		net_from.prot = prot;
 		return true;
 	}
 	return false;
@@ -4179,7 +4183,9 @@ static void FTENET_Datagram_Polled(epollctx_t *ctx, unsigned int events)
 {
 	ftenet_generic_connection_t *con = NULL;
 	con = (ftenet_generic_connection_t *)((qbyte*)ctx - ((qbyte*)&con->epoll-(qbyte*)con));
-	while (con->GetPacket(con))
+	//FTESurf P2080: a paused server leaves the rest for its next read pass (NET_ReadPackets in SV_ReadPackets); this
+	//socket is edge-triggered, so that pass, not another event, picks them up
+	while (!(con->owner->PauseReads && con->owner->PauseReads()) && con->GetPacket(con))
 	{
 		net_from.connum = con->connum;
 		net_from_connection = con;
@@ -9442,7 +9448,8 @@ qboolean NET_UpdateRates(ftenet_connections_t *collection, qboolean inbound, siz
 void NET_ReadPackets (ftenet_connections_t *collection)
 {
 	struct ftenet_delayed_packet_s *p;
-	size_t c = 0;
+	size_t c = 0, k;
+	static size_t first;
 
 	if (!collection)
 		return;
@@ -9464,11 +9471,12 @@ void NET_ReadPackets (ftenet_connections_t *collection)
 		Z_Free(p);
 	}
 
-	for (c = 0; c < MAX_CONNECTIONS; c++)
+	for (k = 0; k < MAX_CONNECTIONS; k++)
 	{
+		c = (first + k) % MAX_CONNECTIONS;	//FTESurf P2080: rotate, so a pause does not always cut the same socket short
 		if (collection->conn[c])
 		{
-			while (collection->conn[c] && collection->conn[c]->GetPacket(collection->conn[c]))
+			while (collection->conn[c] && !(collection->PauseReads && collection->PauseReads()) && collection->conn[c]->GetPacket(collection->conn[c]))
 			{
 				if (net_fakeloss.value)
 				{
@@ -9488,6 +9496,7 @@ void NET_ReadPackets (ftenet_connections_t *collection)
 			}
 		}
 	}
+	first++;
 
 	NET_RollRates(collection);
 
