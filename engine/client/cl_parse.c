@@ -3969,6 +3969,11 @@ static void CLDP_ParseDownloadData(void)
 		}
 		else if (start+size < dl->completedbytes)
 			;	//already completed this data
+		else if (start+size > dl->size)
+		{	//FTESurf: past the size it began with (that stopped nowhere)
+			CL_DownloadFailed(dl->remotename, dl, DLFAIL_CORRUPTED);
+			return;
+		}
 		else
 		{
 			int offset = dl->completedbytes-start;	//we may already have completed some chunk already
@@ -3992,8 +3997,7 @@ static void CLDP_ParseDownloadData(void)
 static void CLDP_ParseDownloadBegin(char *s)
 {
 	qdownload_t *dl = cls.download;
-	char buffer[8192];
-	qofs_t size, pos, chunk;
+	qofs_t size;
 	char *fname;
 	Cmd_TokenizeString(s, false, false);
 	size = (qofs_t)strtoull(Cmd_Argv(1), NULL, 0);
@@ -4054,6 +4058,12 @@ static void CLDP_ParseDownloadBegin(char *s)
 		return;
 	}
 
+	if (size > 0x7fffffff)
+	{	//FTESurf: the server's word for the size; past 2 GiB is refused
+		Con_Printf("Download of %s refused: %"PRIu64" bytes\n", fname, (quint64_t)size);
+		CL_DownloadFailed(dl->remotename, dl, DLFAIL_SERVERFILE);
+		return;
+	}
 	dl->sizeunknown = false;
 	dl->size = size;
 	if (!DL_Begun(dl))
@@ -4063,17 +4073,8 @@ static void CLDP_ParseDownloadBegin(char *s)
 	}
 
 	CL_SendClientCommand(true, "sv_startdownload");
-
-	//fill the file with 0 bytes, for some reason
-	memset(buffer, 0, sizeof(buffer));
-	for (pos = 0, chunk = 1; chunk; pos += chunk)
-	{
-		chunk = size - pos;
-		if (chunk > sizeof(buffer))
-			chunk = sizeof(buffer);
-		VFS_WRITE(dl->file, buffer, chunk);
-	}
-	VFS_SEEK(dl->file, 0);
+	//FTESurf: no zero-fill of `size` bytes first (on the main thread, write errors ignored): the data comes in order
+	//from the start (CLDP_ParseDownloadData never writes past a gap), and CLDP_ParseDownloadFinished checks what came.
 }
 
 static void CLDP_ParseDownloadFinished(char *s)
