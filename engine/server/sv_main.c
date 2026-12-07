@@ -2785,9 +2785,12 @@ client_t *SV_AddSplit(client_t *controller, char *info, int id)
 
 	InfoBuf_FromString(&cl->userinfo, info, false);
 	InfoBuf_RemoveKey (&cl->userinfo, "spectator");
+	InfoBuf_RemoveKey (&cl->userinfo, "password");	//FTESurf P2002
 	//this is a hint rather than a game breaker should it fail.
 	if (cl->spectator)
 		InfoBuf_SetValueForStarKey (&cl->userinfo, "*spectator", va("%i", cl->spectator));
+	else
+		InfoBuf_RemoveKey (&cl->userinfo, "*spectator");	//FTESurf P2002: never the seat's own text
 	cl->state = controller->state;
 	cl->connection_started = realtime;
 
@@ -3354,6 +3357,18 @@ void SV_DoDirectConnect(svconnectinfo_t *fte_restrict info)
 	newcl->userinfo.ChangeCB = svs.info.ChangeCB;
 	newcl->userinfo.ChangeCTX = &newcl->userinfo;
 	InfoBuf_FromString(&newcl->userinfo, info->seat[0].info, false);
+	if (svprogfuncs)
+	{	//FTESurf P2002: the removals above work on the connect text, where a key can be repeated or encoded. On the
+		//decoded info: no password is kept, and *spectator is only ever the server's own decision.
+		InfoBuf_RemoveKey(&newcl->userinfo, "password");
+		if (spectator)
+		{
+			InfoBuf_RemoveKey(&newcl->userinfo, "spectator");
+			InfoBuf_SetStarKey(&newcl->userinfo, "*spectator", "1");
+		}
+		else
+			InfoBuf_RemoveKey(&newcl->userinfo, "*spectator");
+	}
 
 	newcl->challenge = info->challenge;
 	newcl->zquake_extensions = atoi(InfoBuf_ValueForKey(&newcl->userinfo, "*z_ext"));
