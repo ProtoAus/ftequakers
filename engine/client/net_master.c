@@ -3354,6 +3354,15 @@ static void CL_ReadPingListEntry(serverinfo_t *info, netadrtype_t type, size_t *
 	if (NET_ClassifyAddress(&pa, NULL) >= ASCOPE_NET)
 	{
 		peer = Master_InfoForServer(&pa, NULL);
+		for (i = 0; peer && i < info->numpeers; i++)
+		{
+			if (info->peers[i].peer == peer)
+				break;
+		}
+		if (!peer)
+			i = info->numpeers;
+		if (i == *maxpeers && i+1+64 > (unsigned short)~0)
+			return;	//numpeers is 16-bit, and a proxy reply stores the 64 spare entries in it too
 		if (!peer)
 		{
 			//generate some lame peer node that we can use.
@@ -3368,11 +3377,6 @@ static void CL_ReadPingListEntry(serverinfo_t *info, netadrtype_t type, size_t *
 			firstserver = peer;
 		}
 
-		for (i = 0; i < info->numpeers; i++)
-		{
-			if (info->peers[i].peer == peer)
-				break;
-		}
 		if (i == *maxpeers)
 		{	//need a new one
 			info->numpeers = i+1;
@@ -3385,7 +3389,10 @@ static void CL_ReadPingListEntry(serverinfo_t *info, netadrtype_t type, size_t *
 static void CL_ReadPingList(void)
 {
 	serverinfo_t *info = Master_InfoForServer(&net_from, NULL);
-	size_t count = info->numpeers;
+	size_t count;
+	if (!info)
+		return;	//not a server we know
+	count = info->numpeers;
 	for(;;)
 	{
 		int type = MSG_ReadByte();
