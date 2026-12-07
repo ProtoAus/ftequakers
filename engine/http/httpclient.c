@@ -760,6 +760,11 @@ static qboolean HTTP_DL_Work(struct dl_download *dl)
 						return false;
 					}
 					HTTP_Cleanup(dl);
+					if (!strnicmp(*dl->redir?dl->redir:dl->url, "https://", 8) && !strnicmp(Location, "http://", 7))
+					{	//FTESurf: a download that began encrypted stays so
+						Con_Printf("HTTP: refusing a redirect from https to http\n");
+						return false;
+					}
 					if (!HTTP_RedirectAddress(dl->redir, sizeof(dl->redir), *dl->redir?dl->redir:dl->url, Location))
 					{
 						Con_Printf("HTTP: redirect address too long\n");
