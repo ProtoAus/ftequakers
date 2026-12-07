@@ -1100,6 +1100,52 @@ static void Mod_QueueMapFog(const char *command, const char *text)
 	}
 }
 
+/*FTESurf P1976: the only settings a map may change: how sky fog and the liquids draw (what its
+  skyfog/wateralpha/.. keys set), each from one number, kept in range. Cvar_LockFromServer keeps
+  the player's own value, which a saved config writes and CL_ClearState puts back, so none of
+  these may carry CVAR_NOSET, a latch or a cheat flag (Cvar_Set could not restore them).*/
+static const struct
+{
+	const char *name;
+	float min, max;
+	qboolean integer;
+} mod_mapcvars[] =
+{
+	{"r_skyfog", 0, 1},
+	{"r_wateralpha", 0, 1}, {"r_slimealpha", 0, 1}, {"r_lavaalpha", 0, 1}, {"r_telealpha", 0, 1},
+	{"r_waterstyle", 0, 3, true}, {"r_slimestyle", 0, 3, true}, {"r_lavastyle", 0, 3, true}, {"r_telestyle", 0, 3, true},
+};
+#define MAPCVAR_REFUSE (CVAR_NOSET|CVAR_NOTFROMSERVER|CVAR_CHEAT|CVAR_SEMICHEAT|CVAR_MAPLATCH|CVAR_VIDEOLATCH|CVAR_RENDERERLATCH|CVAR_RULESETLATCH|CVAR_USERINFO|CVAR_SERVERINFO)
+static void Mod_SetMapCvar(const char *name, const char *text)
+{
+	cvar_t *var;
+	char *end;
+	double v;
+	size_t i;
+
+	for (i = 0; i < countof(mod_mapcvars); i++)
+		if (!Q_strcasecmp(name, mod_mapcvars[i].name))
+			break;
+	var = (i < countof(mod_mapcvars))?Cvar_FindVar(mod_mapcvars[i].name):NULL;
+	if (!var || (var->flags & MAPCVAR_REFUSE))
+	{
+		Con_DPrintf("ignoring the map's setting for %s: maps may not change it\n", name);
+		return;
+	}
+	v = strtod(text, &end);
+	while (*end == ' ' || *end == '\t')
+		end++;
+	if (end == text || *end || !(v >= -1e6 && v <= 1e6))
+	{
+		Con_DPrintf("ignoring the map's setting for %s: it is not a number\n", name);
+		return;
+	}
+	v = bound(mod_mapcvars[i].min, v, mod_mapcvars[i].max);
+	if (mod_mapcvars[i].integer)
+		v = (int)v;
+	Cvar_LockFromServer(var, va("%g", v));
+}
+
 void Mod_ParseInfoFromEntityLump(model_t *wmodel)	//actually, this should be in the model code.
 {
 	char token[4096];
@@ -1155,7 +1201,7 @@ void Mod_ParseInfoFromEntityLump(model_t *wmodel)	//actually, this should be in 
 #endif
 		}
 		else if (!strcmp("skyfog", key)) //override cvars so mappers don't end up hacking cvars and fucking over configs (at least in other engines).
-			Cvar_LockFromServer(&r_skyfog, token);
+			Mod_SetMapCvar(r_skyfog.name, token);
 		else if (!strcmp("fog", key) || !strcmp("airfog", key))	//q1 extension. FIXME: should be made temporary.
 			Mod_QueueMapFog("fog", token);
 		else if (!strcmp("waterfog", key))	//q1 extension. FIXME: should be made temporary.
@@ -1163,29 +1209,25 @@ void Mod_ParseInfoFromEntityLump(model_t *wmodel)	//actually, this should be in 
 		else if (!strcmp("skyroomfog", key))	//q1 extension. FIXME: should be made temporary.
 			Mod_QueueMapFog("skyroomfog", token);
 		else if (!strncmp("cvar_", key, 5)) //override cvars so mappers don't end up hacking cvars and fucking over configs (at least in other engines).
-		{
-			cvar_t *var = Cvar_FindVar(key+5);
-			if (var && !(var->flags & CVAR_NOTFROMSERVER))
-				Cvar_LockFromServer(var, token);
-		}
+			Mod_SetMapCvar(key+5, token);	//FTESurf P1976: only those in mod_mapcvars
 		else if (!strcmp("wateralpha", key)) //override cvars so mappers don't end up hacking cvars and fucking over configs (at least in other engines).
 		{
-			Cvar_LockFromServer(&r_wateralpha, token);
+			Mod_SetMapCvar(r_wateralpha.name, token);
 			Cvar_LockFromServer(&r_waterstyle, "1");	//force vanilla-style water too.
 		}
 		else if (!strcmp("slimealpha", key))
 		{
-			Cvar_LockFromServer(&r_slimealpha, token);
+			Mod_SetMapCvar(r_slimealpha.name, token);
 			Cvar_LockFromServer(&r_slimestyle, "1");
 		}
 		else if (!strcmp("lavaalpha", key))
 		{
-			Cvar_LockFromServer(&r_lavaalpha, token);
+			Mod_SetMapCvar(r_lavaalpha.name, token);
 			Cvar_LockFromServer(&r_lavastyle, "1");
 		}
 		else if (!strcmp("telealpha", key))
 		{
-			Cvar_LockFromServer(&r_telealpha, token);
+			Mod_SetMapCvar(r_telealpha.name, token);
 			Cvar_LockFromServer(&r_telestyle, "1");
 		}
 		else if (!strcmp("skyroom", key)) // for Quake mappers that lack the proper tools
