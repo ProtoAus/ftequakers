@@ -1954,10 +1954,12 @@ static void CL_BeginServerConnect(char *chain, int port, qboolean noproxy, enum 
 					memmove(sl, sl+5, strlen(sl+5)+1);
 				}
 				else if (!strncmp(sl, "/qtvplay", 5))
-				{
-					char buf[256];
+				{	//FTESurf: at the level connect came from, the address as one checked argument
 					*sl = 0;
-					Cmd_ExecuteString(va("qtvplay %s\n", COM_QuotedString(schemeend+3, buf,sizeof(buf), false)), RESTRICT_LOCAL);
+					if (Cmd_OutsideTextSafe(schemeend+3, false) && strlen(schemeend+3) < 1024)
+						Cmd_ExecuteString(va("qtvplay \"%s\"\n", schemeend+3), Cmd_ExecLevel ? Cmd_ExecLevel : RESTRICT_LOCAL);
+					else
+						Con_Printf("connect: that qtvplay address can't be used\n");
 					return;
 				}
 				else if (!strncmp(sl, "/", 1) && (sl[1] == 0 || sl[1]=='?'))
