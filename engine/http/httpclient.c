@@ -1185,6 +1185,14 @@ void HTTPDL_Establish(struct dl_download *dl)
 	if (dl->postdata || dl->postfile)
 	{
 		size_t head = 1024 + strlen(uri) + strlen(con->server) + strlen(cookies) + strlen(dl->postmimetype);
+		const char *m;
+		for (m = dl->postmimetype; *m; m++)
+			if ((unsigned char)*m < ' ' || *m == 0x7f)
+			{	//FTESurf: it goes into the request as a header value (uri_post's mimetype is csprogs text)
+				Con_Printf("HTTP: refused content type (control characters)\n");
+				dl->status = DL_FAILED;
+				return;
+			}
 		if (dl->postlen > (size_t)-1 - head || !ExpandBuffer(con, head + dl->postlen))
 		{
 			dl->status = DL_FAILED;
