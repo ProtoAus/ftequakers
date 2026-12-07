@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2234 — Uncapped frames no longer pile up behind the GPU (engine: cl_main.c, sys_linux.c, sys_win.c)
+
+**Problem.** Lex: "when I fps_max 0, I get a lot of fps, like 1000+ and the whole system lags". The sys_framepacing GPU drain (Patch 1413, a fence ring before the swap) runs only for paced frames, so with no frame cap nothing bounded the GPU queue: r_pipelinehud read 8.0 frames behind -- the most its ring counts -- on surf_fairy and surf_colin_blaster_69000, the 30-90 ms backlog Patch 2218 found behind the auto-exposure readback. Frames shown were that old (input lag), and the desktop compositor's GPU work waited behind the queue. Lex also saw more fps with the console open, sometimes lasting after it closed: not reproduced in the headless rig, where the swap never blocks; on a real display a blocking swap switches Patch 2165's extra flush points on (r_gl_midframeflush_stats), and that state can persist.
+
+**Change.** `sys_framepacing_uncapped` (default 1): an uncapped frame (`cl_frameuncapped`, from Host_Frame's frame cap) opens the same drain gate, so the fence ring keeps `sys_framepacing_drain` frames in flight (default 2: wait for the previous frame before the swap, one finished frame queued, CPU and GPU still overlapping). Linux and Windows alike; 0 restores the unbounded queue.
+
+**Verified.** The same binary, in-run A/B (Lex's ftesurf.cfg, cl_maxfps 0, fixed view, r_pipelinehud_dump per window): gpu behind 8.0 -> 0.0-0.2 frames, the GPU done 0.7-2.0 ms after each swap (unknowable before: beyond the ring); average fps unchanged or higher (surf_fairy 467-469 -> 493-503, surf_colin_blaster_69000 962-1053 -> 1099-1149). Console open/closed with the bound on: no fps step in the rig. Windows files cross-compile clean; the Linux build adds no warnings.
+
 ## Patch 2233 — Server and network hardening; the client takes a random qport (server, shared code, client)
 
 **Problem.** An audit of the lobby server and the code it shares with the client found text parsers that could read or write past their buffers on long or unclosed tokens; join steps that could be sent out of order; packets that changed a client's channel state (and its port) before they were known to be valid; restricted settings that `set`, `toggle`, `inc`, `serverinfo` and `cfg_reset` changed anyway; a DTLS peer freed while still linked; and no bound on how much temporary game-code text, packet work or connection churn one remote party could cause. The client's qport was predictable.
