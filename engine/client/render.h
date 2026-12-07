@@ -447,6 +447,7 @@ void R_Clutter_Emit(struct batch_s **batches);
 void R_Clutter_Purge(void);
 
 //r_surf.c
+extern quint64_t r_map_serial;
 void Surf_NewMap (struct model_s *worldmodel);
 void Surf_PreNewMap(void);
 void Surf_SetupFrame(void);	//determine pvs+viewcontents

@@ -5364,6 +5364,8 @@ void Surf_BuildLightmaps (void)
 
 
 
+quint64_t r_map_serial;
+
 /*
 ===============
 Surf_NewMap
@@ -5386,6 +5388,7 @@ void Surf_NewMap (model_t *worldmodel)
 	extern void CS_SkySegmentFlush(void);
 #endif
 
+	++r_map_serial;	// A reload can reuse the same worldmodel pointer.
 	R_EntPVSSplitFlush();	//FTESurf Patch 1891: another world's boxes
 	Mod_CubemapMemoFlush();	//FTESurf Patch 1888 (review): another world's cubemaps
 #ifdef CSQC_DAT

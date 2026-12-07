@@ -2520,7 +2520,9 @@ static struct
 	qboolean curpvset;
 	double prevpv[16];			//last frame's
 	vec3_t prevorg;
-	int lastframe;				//host_framecount of the last pass
+	quint64_t view_frame;		// first eligible view claimed this screen update
+	quint64_t history_frame;	// last screen update that wrote history
+	quint64_t map_serial;
 	int w, h;
 	const model_t *world;
 	qboolean valid;
@@ -2658,7 +2660,8 @@ static struct vk_rendertarg *VK_TAA_Pass(struct vk_rendertarg *scene)
 	if (!TEXVALID(out) || !out->vkimage || !sh || !sh->prog)
 		return scene;
 	VectorSubtract(r_refdef.vieworg, vktaa.prevorg, moved);
-	reset = !vktaa.valid || vktaa.w != (int)w || vktaa.h != (int)h || vktaa.world != cl.worldmodel || vktaa.lastframe != host_framecount - 1 ||
+	reset = !vktaa.valid || vktaa.w != (int)w || vktaa.h != (int)h || vktaa.world != cl.worldmodel ||
+		vktaa.map_serial != r_map_serial || vktaa.history_frame != scr_frame_serial - 1 ||
 		DotProduct(moved, moved) > r_taa_reset.value * r_taa_reset.value;
 	for (i = 0; i < 16; i++)
 		reproj[i] = reprojfar[i] = (i % 5) ? 0 : 1;
@@ -2704,7 +2707,8 @@ static struct vk_rendertarg *VK_TAA_Pass(struct vk_rendertarg *scene)
 	memcpy(vktaa.prevpv, vktaa.curpv, sizeof(vktaa.prevpv));
 	memcpy(vktaa.prevpvfar, vktaa.curpvfar, sizeof(vktaa.prevpvfar));
 	VectorCopy(r_refdef.vieworg, vktaa.prevorg);
-	vktaa.lastframe = host_framecount;
+	vktaa.history_frame = scr_frame_serial;
+	vktaa.map_serial = r_map_serial;
 	vktaa.w = w;
 	vktaa.h = h;
 	vktaa.world = cl.worldmodel;
@@ -3885,14 +3889,16 @@ void	VK_R_RenderView				(void)
 //		r_refdef.flags &= ~(RDF_CUSTOMPOSTPROC|RDF_ANTIALIAS|RDF_BLOOM);
 
 	//FTESurf Patch 2203: r_taa (GL's taaview) needs the scene and its depth in a target; the first world view only
-	taaview = r_taa.ival && !rtview && !(r_refdef.flags & RDF_NOWORLDMODEL) && r_refdef.stereomethod == STEREO_OFF &&
-		renderscale == 1 && r_refdef.useperspective && !vid.vr && vktaa.lastframe != host_framecount;
+	taaview = r_taa.ival && !scr_disabled_for_loading && !rtview && !(r_refdef.flags & RDF_NOWORLDMODEL) &&
+		r_refdef.stereomethod == STEREO_OFF &&
+		renderscale == 1 && r_refdef.useperspective && !vid.vr && vktaa.view_frame != scr_frame_serial;
 	if (taaview)
 	{
 		unsigned int k = (vktaa.seq++ % 8) + 1;
 		float pw = max(1, (r_refdef.vrect.width * vid.pixelwidth) / vid.width);
 		float ph = max(1, (r_refdef.vrect.height * vid.pixelheight) / vid.height);
 		r_refdef.flags &= ~RDF_ANTIALIAS;	//it replaces FXAA
+		vktaa.view_frame = scr_frame_serial;
 		vktaa.jx = (VK_TAA_Halton(k, 2) - 0.5f) * 2.0f / pw * r_taa_jitter.value;
 		vktaa.jy = (VK_TAA_Halton(k, 3) - 0.5f) * 2.0f / ph * r_taa_jitter.value;
 		vktaa.jitter = true;
@@ -5213,6 +5219,7 @@ qboolean	VK_SCR_UpdateScreen			(void)
 	if (vk.frame || !VK_SCR_GrabBackBuffer())
 		return false;
 
+	++scr_frame_serial;
 	VKBE_Set2D(true);
 	VKBE_SelectDLight(NULL, vec3_origin, NULL, 0);
 

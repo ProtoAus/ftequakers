@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2237 — TAA with Wayland VSync and LateWarp 2 (client renderer)
+
+**Problem.** When Wayland VSync skipped host ticks, OpenGL and Vulkan treated consecutive rendered views as having a gap in their temporal AA history. OpenGL also bypassed TAA for LateWarp captures, so `r_taa 1` could have no effect with `r_latewarp 2`.
+
+**Change.** Count screen updates that actually begin drawing, not paced-out host ticks. Keep history for consecutive eligible updates and reset after a missed draw, a map reload, a large camera jump or a target change. OpenGL LateWarp 2 resolves TAA over the full captured scene (including overscan) before post-processing and late reprojection. Mode changes reset history; the presenter still uses the current scene depth and draws the HUD separately. Synchronous LateWarp 1 is unchanged.
+
+**Verified.** Linux x64 native client; nested Wayland with VSync enabled. Diagnostic weights showed 58/58 paced draws blending history on OpenGL and 59/59 on Vulkan, with reset/recovery after a camera cut, disabled-TAA gap and same-map reload. Non-instrumented OpenGL compositor captures demonstrated TAA with LateWarp 2 at 0% overscan and at 12% overscan with 4x MSAA and positional reprojection; the baseline omitted the pass. Physical-display motion quality and performance remain an owner check.
+
 ## Patch 2236 — Adaptive Sync status in the render pipeline HUD (engine: cl_screen.c, renderer.c, render.h, gl_vidwayland.c, gl_waylandvrr.h)
 
 **Problem.** The pipeline HUD's explicit sync is GPU buffer synchronization, not FreeSync. The old "not constant" refresh reading could also mean the compositor did not send a refresh interval. Neither answers whether variable refresh rate (VRR) is in use.

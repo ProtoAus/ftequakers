@@ -234,6 +234,7 @@ qboolean GLSCR_UpdateScreen (void)
 			return false;	//don't refresh if we can't do so safely.
 		else
 		{
+			++scr_frame_serial;
 			scr_loadingdraw = true;	//FTESurf Patch 1244: SCR_LoadingPump must not re-enter this
 			SCR_DrawLoading (true);
 			SCR_SetUpToDrawConsole();
@@ -256,6 +257,7 @@ qboolean GLSCR_UpdateScreen (void)
 	shader_reload_why = "SCR_UpdateScreen (per frame)";
 	Shader_DoReload();
 
+	++scr_frame_serial;
 	GLBudget_FrameBegin();	//FTESurf Patch 782: past the early returns; ended just before the swap
 	GL_PipelineHud_Begin();	//FTESurf Patch 2197
 	qglDisable(GL_SCISSOR_TEST);

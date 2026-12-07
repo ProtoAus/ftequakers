@@ -2087,6 +2087,9 @@ cvar_t			scr_neticontimeout = CVAR("scr_neticontimeout", "0.3");
 cvar_t			scr_diskicontimeout = CVAR("scr_diskicontimeout", "0.3");
 
 qboolean        scr_initialized;                // ready to draw
+// Advances when GL/Vulkan begin drawing a screen update, even a loading-only one.
+// Host ticks skipped by VID_MayRefresh (e.g. Wayland vsync) do not count.
+quint64_t scr_frame_serial;
 
 mpic_t          *scr_net;
 mpic_t          *scr_turtle;

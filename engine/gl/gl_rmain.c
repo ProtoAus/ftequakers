@@ -143,9 +143,12 @@ static struct
 	qboolean curpvset;
 	double prevpv[16];			//last frame's
 	vec3_t prevorg;
-	int lastframe;				//host_framecount of the last pass
+	quint64_t view_frame;		// first eligible view claimed this screen update
+	quint64_t history_frame;	// last screen update that wrote history
+	quint64_t map_serial;
 	int w, h;
 	const model_t *world;
+	qboolean lw2view;
 	qboolean valid;
 	unsigned int seq, parity;
 	fbostate_t fbo;
@@ -247,7 +250,7 @@ static shader_t *R_TAA_Shader(unsigned int parity)
 	return taa.shader[parity];
 }
 //the pass: right after the scene resolve, before any other post-processing. Returns the blended frame (an RGBA16F target).
-static texid_t R_TAA_Pass(texid_t sourcetex, texid_t sourcedepth)
+static texid_t R_TAA_Pass(texid_t sourcetex, texid_t sourcedepth, qboolean lw2view)
 {
 	unsigned int w = sourcetex->width, h = sourcetex->height, parity = taa.parity & 1;
 	shader_t *sh;
@@ -255,7 +258,7 @@ static texid_t R_TAA_Pass(texid_t sourcetex, texid_t sourcedepth)
 	vec3_t moved;
 	qboolean reset;
 	double inv[16], r[16];
-	int i;
+	int i, oldfbo;
 	if (!taa.curpvset)
 		return sourcetex;
 	//both targets first: the shader maps the other one by name
@@ -265,7 +268,8 @@ static texid_t R_TAA_Pass(texid_t sourcetex, texid_t sourcedepth)
 	if (!TEXVALID(out) || !sh || !sh->prog)
 		return sourcetex;
 	VectorSubtract(r_refdef.vieworg, taa.prevorg, moved);
-	reset = !taa.valid || taa.w != (int)w || taa.h != (int)h || taa.world != cl.worldmodel || taa.lastframe != host_framecount - 1 ||
+	reset = !taa.valid || taa.w != (int)w || taa.h != (int)h || taa.world != cl.worldmodel ||
+		taa.map_serial != r_map_serial || taa.history_frame != scr_frame_serial - 1 || taa.lw2view != lw2view ||
 		DotProduct(moved, moved) > r_taa_reset.value * r_taa_reset.value;
 	if (!reset && R_TAA_MatInvert(taa.curpv, inv))
 	{
@@ -292,20 +296,25 @@ static texid_t R_TAA_Pass(texid_t sourcetex, texid_t sourcedepth)
 	if (R2D_Flush)
 		R2D_Flush();
 	GLBE_FBO_Sources(sourcetex, sourcedepth);
-	GLBE_FBO_Update(&taa.fbo, 0, &out, 1, r_nulltex, w, h, 0);
+	oldfbo = GLBE_FBO_Update(&taa.fbo, 0, &out, 1, r_nulltex, w, h, 0);
 	qglViewport(0, 0, w, h);
 	R2D_ScalePic(0, 0, vid.fbvwidth, vid.fbvheight, sh);
 	if (R2D_Flush)
 		R2D_Flush();
-	GLBE_RenderToTextureUpdate2d(true);
+	// Back to the same post-process destination (the wide scene target in LateWarp 2),
+	// without changing its 2D projection or applying display rotation here.
+	GLBE_FBO_Pop(oldfbo);
+	GL_ViewportUpdate();
 
 	memcpy(taa.prevpv, taa.curpv, sizeof(taa.prevpv));
 	memcpy(taa.prevpvfar, taa.curpvfar, sizeof(taa.prevpvfar));
 	VectorCopy(r_refdef.vieworg, taa.prevorg);
-	taa.lastframe = host_framecount;
+	taa.history_frame = scr_frame_serial;
+	taa.map_serial = r_map_serial;
 	taa.w = w;
 	taa.h = h;
 	taa.world = cl.worldmodel;
+	taa.lw2view = lw2view;
 	taa.valid = true;
 	taa.parity ^= 1;
 	return out;
@@ -3480,7 +3489,7 @@ void GLR_RenderView (void)
 	qboolean forcedfb = false;
 	qboolean fbdepth = false;
 	qboolean lwcapture = false;	//FTESurf Patch 1914: r_latewarp takes this view's finished picture
-	qboolean lwguard = false, scene_depth_drawn = false;
+	qboolean lw2view, lwguard = false, scene_depth_drawn = false;
 	qboolean aebloomed = false;	//FTESurf Patch 2196: bloom drew over this view where the exposure could read before it
 	unsigned int lwoutw = vid.pixelwidth, lwouth = vid.pixelheight, vieww = 0, viewh = 0;
 	unsigned int rtflags = IF_NOMIPMAP|IF_CLAMP|IF_RENDERTARGET|IF_NOSRGB;
@@ -3734,23 +3743,20 @@ void GLR_RenderView (void)
 
 	//FTESurf Patch 1914: the frame's main view goes through the FBO, with its depth as a texture (the viewmodel hold)
 	lwcapture = !rtview && LateWarp_ViewQualifies();
+	lw2view = lwcapture && GL_LateWarp2_Engaged();
 	if (lwcapture)
 		fbdepth = forcedfb = true;
-	//FTESurf Patch 2183: r_taa needs the scene and its depth in textures; the first world view of the frame only
-	taaview = r_taa.ival && !rtview && !(r_refdef.flags & RDF_NOWORLDMODEL) && r_refdef.stereomethod == STEREO_OFF &&
-		!lwcapture && renderscale == 1 && r_refdef.useperspective && gl_config.arb_shader_objects &&
-		gl_config.ext_framebuffer_objects && gl_config.maxglslversion >= 130 && taa.lastframe != host_framecount;
+	// Resolve TAA on the producer's 3D scene, not on the presenter's warped image or the HUD.
+	// Mode 1 (including the fallback from mode 2) still does not use TAA while capturing.
+	taaview = r_taa.ival && !scr_disabled_for_loading && !rtview && !(r_refdef.flags & RDF_NOWORLDMODEL) &&
+		r_refdef.stereomethod == STEREO_OFF && (!LateWarp_Capturing() || lw2view) &&
+		renderscale == 1 && r_refdef.useperspective && !vid.vr && gl_config.arb_shader_objects &&
+		gl_config.ext_framebuffer_objects && sh_config.texture_non_power_of_two_pic &&
+		gl_config.maxglslversion >= 130 && taa.view_frame != scr_frame_serial;
 	if (taaview)
 	{
-		unsigned int k = (taa.seq++ % 8) + 1;
-		float pw = max(1, (r_refdef.vrect.width * vid.pixelwidth) / vid.width);
-		float ph = max(1, (r_refdef.vrect.height * vid.pixelheight) / vid.height);
+		taa.view_frame = scr_frame_serial;
 		fbdepth = forcedfb = true;
-		r_refdef.flags &= ~RDF_ANTIALIAS;	//it replaces FXAA
-		taa.jx = (R_TAA_Halton(k, 2) - 0.5f) * 2.0f / pw * r_taa_jitter.value;
-		taa.jy = (R_TAA_Halton(k, 3) - 0.5f) * 2.0f / ph * r_taa_jitter.value;
-		taa.jitter = true;
-		taa.curpvset = false;
 	}
 
 	//disable stuff if its simply not supported.
@@ -3864,7 +3870,7 @@ void GLR_RenderView (void)
 		vid.fbpwidth = bound(1, vid.fbpwidth, sh_config.texture2d_maxsize);
 		vid.fbpheight = bound(1, vid.fbpheight, sh_config.texture2d_maxsize);
 
-		if (lwcapture && GL_LateWarp2_Engaged() && vid.pixelwidth && vid.pixelheight &&
+		if (lw2view && vid.pixelwidth && vid.pixelheight &&
 			!(gl_motionblur.value > 0 && gl_motionblur.value < 1))
 		{
 			unsigned int pct = LateWarp2_Overscan();
@@ -3986,10 +3992,20 @@ void GLR_RenderView (void)
 	GLBudget_Set(GPUB_OTHER);	//FTESurf Patch 782: this view's clears and setup
 	if (!(r_refdef.flags & RDF_NOWORLDMODEL) && R_RenderScene_Cubemap())
 	{
-		lwcapture = false;	//FTESurf Patch 1914: not one perspective camera
+		lwcapture = taaview = false;	//not one perspective camera
 	}
 	else
 	{
+		taaview = taaview && TEXVALID(sourcetex) && TEXVALID(sourcedepth);
+		if (taaview)
+		{
+			unsigned int k = (taa.seq++ % 8) + 1;
+			// A subpixel offset in the actual scene texture, including any LateWarp 2 guard band.
+			taa.jx = (R_TAA_Halton(k, 2) - 0.5f) * 2.0f / sourcetex->width * r_taa_jitter.value;
+			taa.jy = (R_TAA_Halton(k, 3) - 0.5f) * 2.0f / sourcetex->height * r_taa_jitter.value;
+			taa.jitter = true;
+			taa.curpvset = false;
+		}
 		GL_SetShaderState2D(false);
 
 		R_Clear (dofbo);
@@ -4053,8 +4069,13 @@ void GLR_RenderView (void)
 	GLBE_RenderToTextureUpdate2d(false);
 	GL_Set2D (2);
 
-	if (taaview && TEXVALID(sourcetex) && TEXVALID(sourcedepth))
-		sourcetex = R_TAA_Pass(sourcetex, sourcedepth);	//FTESurf Patch 2183: first, on the scene as drawn
+	if (taaview)
+	{
+		texid_t resolved = R_TAA_Pass(sourcetex, sourcedepth, lw2view);	//first, on the full scene as drawn
+		if (resolved != sourcetex)
+			r_refdef.flags &= ~RDF_ANTIALIAS;	//TAA replaces FXAA only if it ran
+		sourcetex = resolved;
+	}
 
 	// SCENE POST PROCESSING
 
