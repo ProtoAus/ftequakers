@@ -10968,6 +10968,19 @@ done:
 	SV_QCAcctEnd(&m);	//FTESurf P2080 D2: what reading it and running it cost
 }
 
+//FTESurf P2036: a -1 ack asks for every entity to be sent again, which marks them in a scan of every entity slot
+//(max_net_ents, up to 32,767). Until the server sends that client something more the marks can't change, so further
+//-1 acks in between (a packet can hold thousands) skip the scan.
+static qboolean SV_ResendAllDue(client_t *cl)
+{
+	if (cl->resendall_done && cl->resendall_seq == cl->netchan.outgoing_sequence && cl->resendall_unrel == cl->netchan.outgoing_unreliable)
+		return false;
+	cl->resendall_done = true;
+	cl->resendall_seq = cl->netchan.outgoing_sequence;
+	cl->resendall_unrel = cl->netchan.outgoing_unreliable;
+	return true;
+}
+
 static double SVFTE_ExecuteClientMove(client_t *controller, unsigned int moveseq)
 {
 	client_t *split = controller;
@@ -11006,7 +11019,7 @@ static double SVFTE_ExecuteClientMove(client_t *controller, unsigned int moveseq
 		if (msg_badread)
 			return 0;
 		controller->delta_sequence = ack;
-		if (controller->delta_sequence == -1)
+		if (controller->delta_sequence == -1 && SV_ResendAllDue(controller))
 		{
 			unsigned int e;
 			if (controller->pendingdeltabits)
@@ -11498,7 +11511,7 @@ static void SV_ExecuteClientMessageBody (client_t *cl)
 #endif
 		case clcdp_ackframe:
 			cl->delta_sequence = MSG_ReadLong();
-			if (cl->delta_sequence == -1)
+			if (cl->delta_sequence == -1 && SV_ResendAllDue(cl))
 			{
 				unsigned int e;
 				if (cl->pendingdeltabits)
@@ -12268,7 +12281,7 @@ void SVNQ_ExecuteClientMessage (client_t *cl)
 
 		case clcdp_ackframe:
 			cl->delta_sequence = MSG_ReadLong();
-			if (cl->delta_sequence == -1)
+			if (cl->delta_sequence == -1 && SV_ResendAllDue(cl))
 			{
 				unsigned int e;
 				if (cl->pendingdeltabits)

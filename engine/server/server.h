@@ -488,6 +488,8 @@ typedef struct client_s
 	qboolean		qcacct_open;		//FTESurf P2080 D2: SV_QCAcct* (sv_user.c), kept on the controller: started,
 	double			qcacct_time, qcacct_told;	//...last decay, last skip report,
 	double			qcacct_bytes, qcacct_temps, qcacct_ms, qcacct_skips;	//...and what its QC messages owe
+	qboolean		resendall_done;		//FTESurf P2036: SV_ResendAllDue (sv_user.c): a -1 ack was handled since the netchan
+	int				resendall_seq, resendall_unrel;	//...was at these outgoing sequences
 	qboolean		cmdecho_open;		//FTESurf P1998: developer echo of its commands (sv_user.c SV_CommandEcho)
 	double			cmdecho_tokens, cmdecho_time;
 	unsigned int	cmdecho_held;
