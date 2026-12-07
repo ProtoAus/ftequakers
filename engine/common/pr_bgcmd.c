@@ -2932,7 +2932,8 @@ qboolean QC_MenuTable(const char *name)
 		"mapmedia.tmp", "mapdl.txt", "mapdl.net.txt", "mapdl.net.tmp", "mapmeta_override.txt",
 		"mapparticles.txt", "mapwr.txt",
 		"goldsrc.net.txt", "goldsrc.net.tmp", "wadcolours.net.txt", "wadcolours.net.tmp",	//FTESurf Patch 1656, 1660
-		"consent.txt"};	//FTESurf Patch 1704: the menu's record of the terms, which sets rec_terms (cl_receipt.c's upload gate)
+		"consent.txt",	//FTESurf Patch 1704: the menu's record of the terms, which sets rec_terms (cl_receipt.c's upload gate)
+		"mapbuild.txt"};	//FTESurf P1978: the menu's choice of build per map
 	const char *s = name, *seg;
 	size_t i;
 	if (!name || !QC_TasprojSeg(&s, "data", false))
@@ -2959,6 +2960,38 @@ qboolean QC_DataPath(const char *name)
 }
 #endif
 
+#if defined(CSQC_DAT) && !defined(SERVERONLY)
+/*FTESurf P1978: files only the engine, the menu or this PC's own game server write and read back: parked
+  runs and evidence (data/parts, data/evidence, and a movement profile's under data/experimental/<profile>/),
+  the TAS export folder, the shader warm list and the crash record. Our csprogs writes none of them. Segments
+  are read as QC_TasprojSeg reads them; QC_MenuTable already refuses a first segment with '~' (8.3 names).*/
+static qboolean QC_EngineOwned(const char *name)
+{
+	const char *s = name, *t, *b, *e;
+	if (!name || !QC_TasprojSeg(&s, "data", false))
+		return false;
+	t = s;
+	if (QC_TasprojSeg(&t, "parts", false) || (t = s, QC_TasprojSeg(&t, "evidence", false)) || (t = s, QC_TasprojSeg(&t, "tasnative", false)))
+		return true;
+	t = s;
+	if (QC_TasprojSeg(&t, "experimental", false))
+	{
+		QC_TasprojSeg(&t, "", false);	//the profile, whatever its name
+		b = t;
+		if (QC_TasprojSeg(&t, "parts", false) || (t = b, QC_TasprojSeg(&t, "evidence", false)))
+			return true;
+	}
+	t = s;
+	if (QC_TasprojSeg(&t, "crash", false) && QC_TasprojSeg(&t, "error.txt", false))
+		return true;
+	for (b = s; *b == '/' || *b == '\\' || *b == ' '; b++)
+		;
+	for (e = b; *e && *e != '/' && *e != '\\'; e++)
+		;
+	return e - b >= 9 && !Q_strncasecmp(b, "glslwarm.", 9);	//.txt, .bak and its temp files
+}
+#endif
+
 /*Patch 1086: CSQC is whatever the server sent, and cfg/ is exec'd at local level
   (cfg/default.cfg every boot), so CSQC may read cfg/ but not write, copy into,
   rename or remove it.  Ours never writes there; menu QC owns settings/server.cfg.
@@ -2975,6 +3008,11 @@ static qboolean QC_CfgChangeDenied(pubprogfuncs_t *prinst, const char *fixedname
 	if (prinst == csqc_world.progs && fixedname && QC_MenuTable(fixedname))
 	{
 		Con_Printf("qcfopen(\"%s\"): csqc may not change the menu's files (map tables, consent)\n", fixedname);
+		return true;
+	}
+	if (prinst == csqc_world.progs && fixedname && QC_EngineOwned(fixedname))
+	{	//FTESurf P1978
+		Con_Printf("qcfopen(\"%s\"): csqc may not change the engine's or this PC's game server's own files\n", fixedname);
 		return true;
 	}
 #endif
