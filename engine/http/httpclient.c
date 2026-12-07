@@ -570,10 +570,13 @@ static qboolean HTTP_DL_Work(struct dl_download *dl)
 		*mimetype = 0;
 		*Location = 0;
 		if (strnicmp(msg, "HTTP/", 5))
-		{	//pre version 1 (lame servers). no response headers at all.
-			con->state = HC_GETTING;
-			dl->status = DL_ACTIVE;
-			dl->replycode = 200;
+		{	//FTESurf: pre version 1, or not HTTP at all: no status, so not a download that completed (it was taken as a
+			//200 body, as was a first read shorter than "HTTP/")
+			if (con->bufferused < 5 && !strnicmp(msg, "HTTP/", con->bufferused))
+				break;	//only its first bytes so far
+			Con_Printf("HTTP: %s: no status line in the reply\n", dl->url);
+			dl->status = DL_FAILED;
+			return false;
 		}
 		else
 		{
