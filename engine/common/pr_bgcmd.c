@@ -5809,7 +5809,8 @@ void QCBUILTIN PF_strftime (pubprogfuncs_t *prinst, struct globalvars_s *pr_glob
 	else if (!strcmp(in, "%F"))
 		in = "%Y-%m-%d";
 
-	strftime(result, sizeof(result), in, tm);
+	if (!tm || !strftime(result, sizeof(result), in, tm))
+		*result = 0;	//didn't fit (or no time): the buffer's contents are undefined
 
 	RETURN_TSTRING(result);
 }

@@ -1708,8 +1708,11 @@ void Con_PrintCon (console_t *con, const char *txt, unsigned int parseflags)
 				char timeasc[64];
 				conchar_t timecon[64], *timeconend;
 				time_t rawtime;
+				struct tm *tm;
 				time (&rawtime);
-				strftime(timeasc, sizeof(timeasc), con_timeformat.string, localtime (&rawtime));
+				tm = localtime (&rawtime);
+				if (!tm || !strftime(timeasc, sizeof(timeasc), con_timeformat.string, tm))
+					*timeasc = 0;	//didn't fit: the buffer's contents are undefined
 				timeconend = COM_ParseFunString(con->defaultcharbits, timeasc, timecon, sizeof(timecon), false);
 				Con_InsertConChars(con, con->current, con->current->length, timecon, timeconend-timecon);
 			}
