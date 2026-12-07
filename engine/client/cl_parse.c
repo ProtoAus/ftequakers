@@ -3810,6 +3810,13 @@ static void CL_ParseDownload (qboolean zlib)
 			CL_DownloadFailed(dl->remotename, dl, DLFAIL_SERVERFILE);
 		return;
 	}
+	if (size + (zlib?2:0) > (int)net_message.cursize - (int)MSG_GetReadCount())
+	{	//FTESurf: a block longer than the message that holds it (it was written from past the message's end)
+		Con_Printf("Download block of %i bytes in a shorter message\n", size);
+		CL_DownloadFailed(dl->remotename, dl, DLFAIL_CORRUPTED);
+		MSG_ReadSkip(size);
+		return;
+	}
 
 	// open the file if not opened yet
 	if (dl->method == DL_QWPENDING)
@@ -3849,6 +3856,8 @@ static void CL_ParseDownload (qboolean zlib)
 			s.next_out = cdata;
 			s.avail_out = sizeof(cdata);
 			zerr = inflate(&s, Z_FULL_FLUSH);
+			if (s.total_out > ulen)
+				Host_EndGame ("CL_ParseZDownload: block inflates past its size");	//FTESurf: was unlimited
 			VFS_WRITE (dl->file, cdata, s.total_out - done);
 			done = s.total_out;
 			if (zerr == Z_STREAM_END)
