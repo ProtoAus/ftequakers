@@ -4991,6 +4991,11 @@ static void CLNQ_ParseServerData(void)		//Doesn't change gamedir - use with caut
 			str = MSG_ReadString();
 		cl.allocated_client_slots = MSG_ReadPlayer();
 	}
+	if (cl.allocated_client_slots > MAX_CLIENTS)
+	{	//before anything (like the game folder change) can loop over cl.players
+		cl.allocated_client_slots = MAX_CLIENTS;
+		Con_Printf ("\nWarning, this server supports more than %i clients, additional clients will do bad things\n", MAX_CLIENTS);
+	}
 	if (str)
 	{
 		const char *dir = CL_ServerGamedir(str);
@@ -5001,11 +5006,6 @@ static void CLNQ_ParseServerData(void)		//Doesn't change gamedir - use with caut
 	}
 	else
 		*cl_servergamedir = 0;
-	if (cl.allocated_client_slots > MAX_CLIENTS)
-	{
-		cl.allocated_client_slots = MAX_CLIENTS;
-		Con_Printf ("\nWarning, this server supports more than %i clients, additional clients will do bad things\n", MAX_CLIENTS);
-	}
 
 	cl.splitclients = 1;
 
@@ -5857,10 +5857,10 @@ static void CLQ2_UpdateConfigString (unsigned int i, char *s)
 	else if (i > Q2EXCS_STATUSBAR && i < Q2EXCS_AIRACCEL)
 		; //trailing statusbar
 	else if (i == Q2EXCS_MAXCLIENTS)
-	{
-		i = atoi(s);
-		if (i > 1)
-			cl.allocated_client_slots = i;
+	{	//cl.players has MAX_CLIENTS entries (and i is unsigned)
+		int slots = atoi(s);
+		if (slots > 1)
+			cl.allocated_client_slots = min(slots, MAX_CLIENTS);
 	}
 	else if (i >= Q2EXCS_LIGHTS && i < Q2EXCS_LIGHTS+Q2EXMAX_LIGHTSTYLES)
 	{
