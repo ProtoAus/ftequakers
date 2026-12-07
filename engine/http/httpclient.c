@@ -345,6 +345,29 @@ static int VFSError_To_HTTP(int vfserr)
 #ifdef HAVE_EPOLL
 #include <poll.h>
 #endif
+//FTESurf Patch 1963: the address a Location header leads to from `cur`. A path keeps cur's scheme, server and port;
+//anything else replaces cur (DL_Decide accepts only http:// and https://). False when it does not fit: never
+//shortened into another address. `out` may be `cur`.
+static qboolean HTTP_RedirectAddress(char *out, size_t outsize, const char *cur, const char *location)
+{
+	size_t keep = 0, len = strlen(location);
+
+	if (*location == '/')
+	{
+		const char *host = cur;
+		if (!strnicmp(host, "https://", 8))
+			host += 8;
+		else if (!strnicmp(host, "http://", 7))
+			host += 7;
+		keep = (host - cur) + strcspn(host, "/?#");
+	}
+	if (keep + len >= outsize)
+		return false;
+	memmove(out, cur, keep);
+	memcpy(out + keep, location, len + 1);
+	return true;
+}
+
 static qboolean HTTP_DL_Work(struct dl_download *dl)
 {
 	struct http_dl_ctx_s *con = dl->ctx;
@@ -627,25 +650,11 @@ static qboolean HTTP_DL_Work(struct dl_download *dl)
 						return false;
 					}
 					HTTP_Cleanup(dl);
-					if (*Location == '/')
+					if (!HTTP_RedirectAddress(dl->redir, sizeof(dl->redir), *dl->redir?dl->redir:dl->url, Location))
 					{
-						char *cur = *dl->redir?dl->redir:dl->url;
-						char *curserver = cur;
-						char *curpath;
-						/*same server+protocol*/
-						if (!strncmp(curserver, "http://", 7))
-							curserver += 7;
-						curpath = strchr(curserver, '/');
-						if (!curpath)
-							curpath = curserver + strlen(curserver);
-						if (cur == dl->redir)
-							*curpath = 0;
-						else
-							Q_strncpyz(dl->redir, cur, (curpath-cur) + 1);
-						Q_strncatz(dl->redir, Location, sizeof(dl->redir));
+						Con_Printf("HTTP: redirect address too long\n");
+						return false;
 					}
-					else
-						Q_strncpyz(dl->redir, Location, sizeof(dl->redir));
 					dl->poll = DL_Decide;
 					dl->status = DL_PENDING;
 				}
@@ -1256,7 +1265,7 @@ qboolean DL_Decide(struct dl_download *dl)
 	else*/
 	if (!strnicmp(url, "http://", 7))
 		dl->poll = HTTPDL_Poll;
-	else if (!strnicmp(url, "https://", 7))
+	else if (!strnicmp(url, "https://", 8))
 		dl->poll = HTTPDL_Poll;
 	else
 	{
