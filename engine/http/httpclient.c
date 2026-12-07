@@ -137,10 +137,18 @@ typedef struct cookie_s
 static cookie_t *cookies;
 
 
+//FTESurf: the jar is bounded (it grew with every new name any server sent, for the session): a cookie of more than
+//COOKIE_MAXSIZE bytes, or a new one past COOKIE_MAXPERSERVER for its server or COOKIE_MAXTOTAL in all, is not stored.
+#define COOKIE_MAXSIZE 4096		//RFC 6265's minimum per cookie
+#define COOKIE_MAXPERSERVER 50	//...per domain
+#define COOKIE_MAXTOTAL 300
+static unsigned int cookie_count;
+
 //set a specific cookie.
 void Cookie_Feed(char *domain, int secure, char *name, char *value)
 {
 	cookie_t **link, *c;
+	unsigned int sameserver = 0;
 	Sys_LockMutex(com_resourcemutex);
 	for(link = &cookies; (c=*link)!=NULL; link = &(*link)->next)
 	{
@@ -152,6 +160,15 @@ void Cookie_Feed(char *domain, int secure, char *name, char *value)
 	{
 		*link = c->next;
 		Z_Free(c);
+		cookie_count--;
+	}
+	if (value && *value)
+	{
+		for (c = cookies; c; c = c->next)
+			if (!strcmp(c->domain, domain) && c->secure == secure)
+				sameserver++;
+		if (strlen(name) + strlen(value) > COOKIE_MAXSIZE || sameserver >= COOKIE_MAXPERSERVER || cookie_count >= COOKIE_MAXTOTAL)
+			value = NULL;
 	}
 	if (value && *value)
 	{
@@ -166,6 +183,7 @@ void Cookie_Feed(char *domain, int secure, char *name, char *value)
 		strcpy(c->value, value);
 		c->next = cookies;
 		cookies = c;
+		cookie_count++;
 	}
 	else
 	{
@@ -184,6 +202,7 @@ void Cookie_Monster(void)
 		cookies = c->next;
 		Z_Free(c);
 	}
+	cookie_count = 0;
 }
 
 //parses Set-Cookie: THISPARTONLY\r\n
@@ -277,6 +296,7 @@ struct http_dl_ctx_s {
 	struct httpdecodelimit_s *decodelimit;	//FTESurf: between the gzip decoder and dl->file
 	qboolean chunking;
 	qboolean lastchunk;	//FTESurf Patch 1965: the zero-size chunk arrived
+	unsigned int continues;	//FTESurf: "100" replies so far
 	size_t chunksize;
 	size_t chunked;
 
@@ -702,6 +722,11 @@ static qboolean HTTP_DL_Work(struct dl_download *dl)
 
 			if (!stricmp(buffer, "100"))
 			{	//http/1.1 servers can give this. We ignore it.
+				if (++con->continues > 4)
+				{	//FTESurf: one is normal; each was another header block (and its cookies) without end
+					dl->status = DL_FAILED;
+					return false;
+				}
 				con->bufferused -= ammount;
 				memmove(con->buffer, con->buffer+ammount, con->bufferused);
 				return true;
