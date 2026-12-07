@@ -36,6 +36,7 @@ kwin unstable protocools:
 #include <xkbcommon/xkbcommon.h>
 
 #include "quakedef.h"
+#include "gl_waylandvrr.h"
 #if defined(GLQUAKE) && defined(USE_EGL)
 #include "gl_draw.h"
 #endif
@@ -445,6 +446,8 @@ static struct wdisplay_s
 		int scale;
 		qboolean entered;
 		int refresh;			//P2197: the current mode's, mHz
+		char name[32];
+		int width, height;
 	} outputs[8];				//for wl_output.scale, the last fallback
 	int intscale;				//integer scale when there is no fractional scale
 	int bufscale120;			//the scale the buffer was last sized for
@@ -460,6 +463,20 @@ static struct wdisplay_s
 	struct wp_presentation *presentation;
 	uint32_t presentation_clock;	//its clock_id (CLOCK_MONOTONIC on every compositor seen)
 	struct wp_presentation_feedback *feedback[32];	//outstanding, so a teardown can destroy them
+	uint32_t presentation_version;
+	pipelinevrr_t vrr_feedback;
+	double vrr_feedback_time;
+#ifdef WL_DRM_VRR
+	qboolean vrr_output_overflow, vrr_drm_overflow;
+	struct wldrm_s
+	{
+		uint32_t id;
+		struct wl_proxy *proxy;
+		int fd;
+	} drm_devices[8];
+	double vrr_nextprobe;
+	pipelinevrr_t vrr_driver;
+#endif
 
 	struct wp_cursor_shape_manager_v1 *cursor_shape_manager;
 	struct wp_cursor_shape_device_v1 *cursor_shape_device;	//belongs to w.pointer; dies with it
@@ -602,6 +619,17 @@ static void WL_BindTearingControlManager(struct wl_registry *registry, uint32_t 
 	pwp_tearing_control_v1_interface = &wp_tearing_control_v1_interface;
 	w.tearing_control_manager = pwl_registry_bind(registry, id, &wp_tearing_control_manager_v1_interface, 1);
 }
+static void WL_InvalidateVRR(void)
+{
+	w.vrr_feedback = PIPELINE_VRR_UNKNOWN;
+	w.vrr_feedback_time = Sys_DoubleTime();
+#ifdef WL_DRM_VRR
+	w.vrr_nextprobe = 0;
+#endif
+	pipelineinfo.vrr = PIPELINE_VRR_UNKNOWN;
+	pipelineinfo.vrroutput[0] = 0;
+}
+
 /*FTESurf Patch 2197: wp_presentation (stable) for r_pipelinehud -- when each frame was really shown, the refresh, and
   whether it went straight to the display (zero copy) or was replaced unseen (discarded). Asked for only while the
   HUD is on, one feedback object per swap.*/
@@ -614,7 +642,7 @@ static const struct
 	void (*clock_id)(void *data, struct wp_presentation *p, uint32_t clk);
 } presentation_listener = {WL_presentation_clock_id};
 static const struct wl_interface *pwp_presentation_feedback_interface;
-static void WL_BindPresentation(struct wl_registry *registry, uint32_t id)
+static void WL_BindPresentation(struct wl_registry *registry, uint32_t id, uint32_t version)
 {
 	static const struct wl_interface *types[3];
 	static const struct wl_message wp_presentation_requests[] = {
@@ -625,17 +653,18 @@ static void WL_BindPresentation(struct wl_registry *registry, uint32_t id)
 		{ "clock_id", "u", types + 0 },
 	};
 	static const struct wl_interface wp_presentation_interface = {
-		"wp_presentation", 1,
+		"wp_presentation", 3,
 		2, wp_presentation_requests,
 		1, wp_presentation_events,
 	};
+	static const struct wl_interface *outputtype[1];
 	static const struct wl_message wp_presentation_feedback_events[] = {
-		{ "sync_output", "o", types + 0 },	//types[0] would be wl_output; NULL is accepted for an object argument
-		{ "presented", "uuuuuuu", types + 0 },
-		{ "discarded", "", types + 0 },
+		{ "sync_output", "o", outputtype },
+		{ "presented", "uuuuuuu", NULL },
+		{ "discarded", "", NULL },
 	};
 	static const struct wl_interface wp_presentation_feedback_interface = {
-		"wp_presentation_feedback", 1,
+		"wp_presentation_feedback", 3,
 		0, NULL,
 		3, wp_presentation_feedback_events,
 	};
@@ -643,9 +672,11 @@ static void WL_BindPresentation(struct wl_registry *registry, uint32_t id)
 	types[1] = pwl_surface_interface;
 	types[2] = &wp_presentation_feedback_interface;
 
+	outputtype[0] = pwl_output_interface;
 	pwp_presentation_feedback_interface = &wp_presentation_feedback_interface;
 	w.presentation_clock = CLOCK_MONOTONIC;
-	w.presentation = pwl_registry_bind(registry, id, &wp_presentation_interface, 1);
+	w.presentation_version = WL_BindVersion(&wp_presentation_interface, version, 3);
+	w.presentation = pwl_registry_bind(registry, id, &wp_presentation_interface, w.presentation_version);
 	if (w.presentation)
 		pwl_proxy_add_listener((struct wl_proxy *) w.presentation, (void (**)(void)) &presentation_listener, NULL);
 }
@@ -671,7 +702,15 @@ static void WL_feedback_presented(void *data, struct wp_presentation_feedback *f
 	if (clock_gettime(w.presentation_clock, &ts) == 0)
 	{	//onto Sys_DoubleTime's clock, whatever clock the compositor used
 		now = ts.tv_sec + ts.tv_nsec / 1e9;
-		R_PipelineHud_Presented((unsigned int)(uintptr_t)data, Sys_DoubleTime() - (now - shown), refresh / 1e9, flags);
+		double stamp = Sys_DoubleTime() - (now - shown);
+		if (stamp >= w.vrr_feedback_time)
+		{
+			// wp_presentation_feedback.kind (v3): fixed_rate 0x10, variable_rate 0x20.
+			unsigned int rate = w.presentation_version >= 3 && refresh ? flags & (0x10 | 0x20) : 0;
+			w.vrr_feedback = rate == 0x20 ? PIPELINE_VRR_ACTIVE : rate == 0x10 ? PIPELINE_VRR_FIXED : PIPELINE_VRR_UNKNOWN;
+			w.vrr_feedback_time = stamp;
+		}
+		R_PipelineHud_Presented((unsigned int)(uintptr_t)data, stamp, refresh / 1e9, flags);
 	}
 	WL_FeedbackDone(fb);
 }
@@ -698,7 +737,7 @@ static void WL_AskFeedbackFor(unsigned int frame)
 		;
 	if (i < countof(w.feedback))	//else 32 unanswered: the compositor is not presenting this surface (hidden), ask again once it does
 	{
-		fb = (struct wp_presentation_feedback *) pwl_proxy_marshal_constructor((struct wl_proxy *) w.presentation, 1, pwp_presentation_feedback_interface, w.surface, NULL);
+		fb = (struct wp_presentation_feedback *) pwl_proxy_marshal_constructor_versioned((struct wl_proxy *) w.presentation, 1, pwp_presentation_feedback_interface, w.presentation_version, w.surface, NULL);
 		if (fb)
 		{
 			w.feedback[i] = fb;
@@ -719,10 +758,166 @@ void WL_PipelineHud_VKFeedback(unsigned int frame)
 	if (qrenderer == QR_VULKAN && frame)
 		WL_AskFeedbackFor(frame);
 }
+#ifdef WL_DRM_VRR
+// Bind only for an active HUD. The compositor lends a query fd, not a display lease.
+static void WL_DrmFd(void *data, struct wl_proxy *proxy, int32_t fd)
+{
+	struct wldrm_s *dev = data;
+	if (!dev->id)
+	{
+		close(fd);
+		return;
+	}
+	if (dev->fd >= 0)
+		close(dev->fd);
+	dev->fd = fd;
+	w.vrr_nextprobe = 0;
+}
+
+static void WL_DrmConnector(void *data, struct wl_proxy *proxy, struct wl_proxy *connector)
+{
+	// The lease list contains only connectors offered for lease; we use wl_output.name instead.
+	pwl_proxy_marshal(connector, 0); // destroy
+	pwl_proxy_destroy(connector);
+}
+
+static void WL_DrmDone(void *data, struct wl_proxy *proxy)
+{
+	w.vrr_nextprobe = 0;
+}
+
+static void WL_DrmReleased(void *data, struct wl_proxy *proxy)
+{
+	struct wldrm_s *dev = data;
+	pwl_proxy_destroy(proxy);
+	dev->proxy = NULL;
+}
+
+static void WL_AddDrmDevice(uint32_t id)
+{
+	int i;
+	for (i = 0; i < countof(w.drm_devices); i++)
+	{
+		struct wldrm_s *dev = &w.drm_devices[i];
+		if (!dev->id && !dev->proxy)
+		{
+			dev->id = id;
+			dev->fd = -1;
+			w.vrr_nextprobe = 0;
+			return;
+		}
+	}
+	w.vrr_drm_overflow = true;
+}
+
+static void WL_RemoveDrmDevice(struct wldrm_s *dev)
+{
+	if (!dev->id)
+		return;
+	dev->id = 0;
+	if (dev->fd >= 0)
+		close(dev->fd);
+	dev->fd = -1;
+	if (dev->proxy)
+		pwl_proxy_marshal(dev->proxy, 1); // release; wait for released before destroying the proxy
+	w.vrr_nextprobe = 0;
+}
+
+static void WL_BindDrmDevice(struct wldrm_s *dev)
+{
+	static const struct wl_message connector_events[] = {
+		{"name", "s", NULL}, {"description", "s", NULL}, {"connector_id", "u", NULL},
+		{"done", "", NULL}, {"withdrawn", "", NULL}
+	};
+	static const struct wl_message connector_requests[] = {{"destroy", "", NULL}};
+	static const struct wl_interface connector_interface = {
+		"wp_drm_lease_connector_v1", 1, 1, connector_requests, 5, connector_events
+	};
+	static const struct wl_interface *connector_type[] = {&connector_interface};
+	static const struct wl_message device_events[] = {
+		{"drm_fd", "h", NULL}, {"connector", "n", connector_type},
+		{"done", "", NULL}, {"released", "", NULL}
+	};
+	static const struct wl_message device_requests[] = {
+		{"create_lease_request", "n", NULL}, {"release", "", NULL}
+	};
+	static const struct wl_interface device_interface = {
+		"wp_drm_lease_device_v1", 1, 2, device_requests, 4, device_events
+	};
+	static const struct
+	{
+		void (*drm_fd)(void *, struct wl_proxy *, int32_t);
+		void (*connector)(void *, struct wl_proxy *, struct wl_proxy *);
+		void (*done)(void *, struct wl_proxy *);
+		void (*released)(void *, struct wl_proxy *);
+	} listener = {WL_DrmFd, WL_DrmConnector, WL_DrmDone, WL_DrmReleased};
+
+	dev->proxy = pwl_registry_bind(w.registry, dev->id, &device_interface, 1);
+	if (dev->proxy)
+		pwl_proxy_add_listener(dev->proxy, (void (**)(void)) &listener, dev);
+}
+
+static pipelinevrr_t WL_PollDriverVRR(const struct wloutput_s *output)
+{
+	pipelinevrr_t state = PIPELINE_VRR_UNKNOWN;
+	qboolean matched = false, complete = true;
+	int i;
+	for (i = 0; i < countof(w.drm_devices); i++)
+	{
+		struct wldrm_s *dev = &w.drm_devices[i];
+		pipelinevrr_t candidate;
+		if (!dev->id)
+			continue;
+		if (!dev->proxy)
+			WL_BindDrmDevice(dev);
+		if (dev->fd < 0)
+			complete = false;
+		else if (WL_DrmConnectorVRR(dev->fd, output->name, output->width, output->height, &candidate))
+		{
+			if (matched)
+				return PIPELINE_VRR_UNKNOWN; // the same name could refer to either GPU
+			matched = true;
+			state = candidate;
+		}
+	}
+	return complete ? state : PIPELINE_VRR_UNKNOWN;
+}
+#endif
+
+static void WL_PipelineVRR(const struct wloutput_s *output)
+{
+	pipelineinfo.vrr = PIPELINE_VRR_UNKNOWN;
+	pipelineinfo.vrroutput[0] = 0;
+	if (R_PipelineHud_Active())
+	{
+		double now = Sys_DoubleTime();
+		if (w.vrr_feedback != PIPELINE_VRR_UNKNOWN && now - w.vrr_feedback_time < 0.75)
+			pipelineinfo.vrr = w.vrr_feedback;
+#ifdef WL_DRM_VRR
+		else if (output && output->name[0] && !w.vrr_output_overflow && !w.vrr_drm_overflow)
+		{
+			if (now >= w.vrr_nextprobe)
+			{
+				w.vrr_nextprobe = now + 0.5;
+				w.vrr_driver = WL_PollDriverVRR(output);
+			}
+			pipelineinfo.vrr = w.vrr_driver;
+			if (w.vrr_driver != PIPELINE_VRR_UNKNOWN)
+				Q_strncpyz(pipelineinfo.vrroutput, output->name, sizeof(pipelineinfo.vrroutput));
+		}
+#endif
+	}
+#ifdef WL_DRM_VRR
+	else
+		w.vrr_nextprobe = 0;
+#endif
+}
+
 //what r_pipelinehud says about the present path; once a frame, cheap
 static void WL_PipelineInfo(void)
 {
-	int i;
+	int i, noutputs = 0;
+	const struct wloutput_s *output = NULL;
 	pipelineinfo.winsys = "Wayland";
 	pipelineinfo.syncobj = w.has_syncobj;
 	pipelineinfo.tearing = !w.tearing_control ? 0 : (w.tearing_hint == WP_TEARING_CONTROL_V1_PRESENTATION_HINT_ASYNC) ? 2 : 1;
@@ -730,8 +925,13 @@ static void WL_PipelineInfo(void)
 	pipelineinfo.fullscreen = w.fullscreen;
 	pipelineinfo.outputhz = 0;
 	for (i = 0; i < countof(w.outputs); i++)
-		if (w.outputs[i].output && w.outputs[i].entered && w.outputs[i].refresh > 0)
-			pipelineinfo.outputhz = max(pipelineinfo.outputhz, w.outputs[i].refresh / 1000.0f);
+		if (w.outputs[i].output && w.outputs[i].entered)
+		{
+			output = &w.outputs[i];
+			noutputs++;
+			pipelineinfo.outputhz = max(pipelineinfo.outputhz, output->refresh / 1000.0f);
+		}
+	WL_PipelineVRR(noutputs == 1 ? output : NULL);
 }
 
 //P1602: wp_cursor_shape_v1 (staging) -- the compositor draws its own arrow, at the output's scale
@@ -888,7 +1088,13 @@ static void WL_output_handle_mode(void *data, struct wl_output *output, uint32_t
 {
 	struct wloutput_s *o = data;
 	if (flags & 1)	//WL_OUTPUT_MODE_CURRENT
+	{
 		o->refresh = refresh;	//FTESurf Patch 2197: r_pipelinehud shows it
+		o->width = width;
+		o->height = height;
+		if (o->entered)
+			WL_InvalidateVRR();
+	}
 }
 static void WL_output_handle_done(void *data, struct wl_output *output)
 {
@@ -900,12 +1106,26 @@ static void WL_output_handle_scale(void *data, struct wl_output *output, int32_t
 	if (o->entered)
 		WL_UpdateIntScale();
 }
-static const struct wl_output_listener output_listener =
-{	//bound at version 2 at most, so name and description never arrive
-	WL_output_handle_geometry,
-	WL_output_handle_mode,
-	WL_output_handle_done,
-	WL_output_handle_scale,
+static void WL_output_handle_name(void *data, struct wl_output *output, const char *name)
+{
+	struct wloutput_s *o = data;
+	if (strlen(name) < sizeof(o->name))
+		Q_strncpyz(o->name, name, sizeof(o->name));
+	if (o->entered)
+		WL_InvalidateVRR();
+}
+static void WL_output_handle_description(void *data, struct wl_output *output, const char *description)
+{
+}
+// Fixed table: the headers may predate wl_output v4, but the runtime library may not.
+static void (*const output_listener[])(void) =
+{
+	(void (*)(void))WL_output_handle_geometry,
+	(void (*)(void))WL_output_handle_mode,
+	(void (*)(void))WL_output_handle_done,
+	(void (*)(void))WL_output_handle_scale,
+	(void (*)(void))WL_output_handle_name,
+	(void (*)(void))WL_output_handle_description,
 };
 static void WL_BindOutput(struct wl_registry *registry, uint32_t id, uint32_t version)
 {
@@ -917,18 +1137,25 @@ static void WL_BindOutput(struct wl_registry *registry, uint32_t id, uint32_t ve
 			w.outputs[i].id = id;
 			w.outputs[i].scale = 1;
 			w.outputs[i].entered = false;
-			w.outputs[i].output = pwl_registry_bind(registry, id, pwl_output_interface, WL_BindVersion(pwl_output_interface, version, 2));
-			pwl_proxy_add_listener((struct wl_proxy *) w.outputs[i].output, (void (**)(void)) &output_listener, &w.outputs[i]);
+			w.outputs[i].output = pwl_registry_bind(registry, id, pwl_output_interface, WL_BindVersion(pwl_output_interface, version, 4));
+			pwl_proxy_add_listener((struct wl_proxy *) w.outputs[i].output, (void (**)(void)) output_listener, &w.outputs[i]);
 			return;
 		}
 	}
+#ifdef WL_DRM_VRR
+	w.vrr_output_overflow = true;
+#endif
 }
 static void WL_surface_handle_output(struct wl_output *output, qboolean entered)
 {
 	int i;
 	for (i = 0; i < countof(w.outputs); i++)
 		if (output && w.outputs[i].output == output)	//NULL: an output we already destroyed
+		{
+			if (w.outputs[i].entered != entered)
+				WL_InvalidateVRR();
 			w.outputs[i].entered = entered;
+		}
 	WL_UpdateIntScale();
 }
 static void WL_surface_handle_enter(void *data, struct wl_surface *surface, struct wl_output *output)
@@ -1194,7 +1421,10 @@ void xdg_toplevel_handle_configure(void *data, struct xdg_toplevel *xdg_toplevel
 		if (*st == XDG_TOPLEVEL_STATE_FULLSCREEN)
 			fs = true;
 	if (fs != w.fullscreen)
+	{
+		WL_InvalidateVRR();
 		Con_DPrintf("Wayland: %s\n", fs?"fullscreen":"not fullscreen");
+	}
 	w.fullscreen = fs;
 	//P1611: keep the engine's idea in step when the compositor changes it on its own (labwc's ToggleFullscreen,
 	//GNOME's keybinding), so F11's "fullscreen?windowed:fullscreen" decision reads what is on screen. Wayland has
@@ -2370,7 +2600,11 @@ Con_DLPrintf(0, "Wayland Interface %s id %u version %u\n", interface, id, versio
 	else if (strcmp(interface, WP_TEARING_CONTROL_MANAGER_NAME) == 0)
 		WL_BindTearingControlManager(registry, id);
 	else if (strcmp(interface, "wp_presentation") == 0)
-		WL_BindPresentation(registry, id);	//FTESurf Patch 2197
+		WL_BindPresentation(registry, id, version);	//FTESurf Patch 2197
+#ifdef WL_DRM_VRR
+	else if (strcmp(interface, "wp_drm_lease_device_v1") == 0)
+		WL_AddDrmDevice(id);
+#endif
 	else if (strcmp(interface, "wp_linux_drm_syncobj_manager_v1") == 0)
 		w.has_syncobj = true;	//FTESurf Patch 2197: noted, not bound
 	else if (strcmp(interface, WP_CURSOR_SHAPE_MANAGER_NAME) == 0)
@@ -2405,10 +2639,20 @@ static void WL_handle_global_remove(void *data, struct wl_registry *wl_registry,
 		{	//a monitor went away
 			pwl_proxy_destroy((struct wl_proxy *) w.outputs[i].output);
 			memset(&w.outputs[i], 0, sizeof(w.outputs[i]));
+			WL_InvalidateVRR();
 			WL_UpdateIntScale();
 			return;
 		}
 	}
+#ifdef WL_DRM_VRR
+	for (i = 0; i < countof(w.drm_devices); i++)
+		if (w.drm_devices[i].id == id)
+		{
+			WL_RemoveDrmDevice(&w.drm_devices[i]);
+			WL_InvalidateVRR();
+			return;
+		}
+#endif
 	Con_Printf("WL_handle_global_remove: %u\n", id);
 }
 
@@ -3199,6 +3443,13 @@ static void WL_DeInit(void)
 		pthread_mutex_unlock(&wl_feedbacklock);
 	}
 	WL_DestroyObject(w.presentation, 0);	//wp_presentation.destroy is opcode 0
+#ifdef WL_DRM_VRR
+	{
+		int i;
+		for (i = 0; i < countof(w.drm_devices); i++)
+			WL_RemoveDrmDevice(&w.drm_devices[i]);
+	}
+#endif
 	WL_DestroyObject(w.fractional_scale, 0);
 	WL_DestroyObject(w.viewport, 0);
 #ifdef XDG_SHELL_NAME
@@ -3217,6 +3468,7 @@ static void WL_DeInit(void)
 	}
 	Z_Free(w.csdcaption);
 	Z_Free(w.cliptext);
+	WL_InvalidateVRR();
 	memset(&w, 0, sizeof(w));
 	in_rawmice_live = 0;	//Patch 387: the grant dies with the display
 	in_rawkbd_live = 0;

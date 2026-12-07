@@ -1399,7 +1399,7 @@ twice a second.
 */
 #define PH_RING		64
 #define PH_SETTLE	24
-pipelineinfo_t pipelineinfo = {NULL, -1, -1, 0, 0, 0, NULL};
+pipelineinfo_t pipelineinfo = {.syncobj = -1, .tearing = -1};
 static struct
 {
 	struct
@@ -1464,7 +1464,7 @@ static void R_PipelineHud_Fold(unsigned int frame)
 		if (ph.f[s].refresh > 0)
 			ph.nrefresh++, ph.refresh += ph.f[s].refresh;
 		else
-			ph.nvarrefresh++;	//the protocol sends 0 when the output has no constant refresh (adaptive sync)
+			ph.nvarrefresh++;	//no useful refresh prediction; not proof of VRR
 		if (ph.f[s].shown >= ph.f[s].swapstart)
 		{	//input -> swap (cpu) -> the frame finished, swap or GPU, whichever came last (gpu) -> shown (display);
 			//the finish is held between the swap and the showing, which GPU-clock calibration error could cross
@@ -1654,6 +1654,20 @@ static int R_PipelineHud_Lines(char lines[][256], int maxlines, qboolean full)
 			pipelineinfo.presentation?"yes":"no", (latewarp && latewarp->ival)?va("  ^3latewarp^7 %s", latewarp->string):"");
 	}
 
+	if (n < maxlines)
+	{
+		const char *vrr = "unknown";
+		switch (ph.on ? pipelineinfo.vrr : PIPELINE_VRR_UNKNOWN)
+		{
+		case PIPELINE_VRR_ACTIVE: vrr = "active (Wayland presentation)"; break;
+		case PIPELINE_VRR_FIXED: vrr = "fixed refresh (Wayland presentation)"; break;
+		case PIPELINE_VRR_ENABLED: vrr = va("enabled (%s, driver)", pipelineinfo.vrroutput); break;
+		case PIPELINE_VRR_DISABLED: vrr = va("disabled (%s, driver)", pipelineinfo.vrroutput); break;
+		default: break;
+		}
+		Q_snprintfz(lines[n++], 256, "^3Adaptive Sync^7: %s", vrr);
+	}
+
 	//how fast, and where the frame's time goes
 	if (n < maxlines)
 	{
@@ -1677,7 +1691,7 @@ static int R_PipelineHud_Lines(char lines[][256], int maxlines, qboolean full)
 	}
 	if (ph.pub.havepresent && n < maxlines)
 		Q_snprintfz(lines[n++], 256, "^3refresh^7 %s  ^3shown every^7 %.2f ms (max %.1f)  ^3vsynced^7 %.0f%%  ^3direct scanout^7 %.0f%%",
-			ph.pub.varrefresh?"not constant (adaptive sync, or none reported)":ph.pub.refreshms>0?va("%.2f ms (%.0f Hz)", ph.pub.refreshms, 1000/ph.pub.refreshms):"?",
+			ph.pub.varrefresh?"not reported or variable":ph.pub.refreshms>0?va("%.2f ms (%.0f Hz)", ph.pub.refreshms, 1000/ph.pub.refreshms):"?",
 			ph.pub.interval, ph.pub.intervalmax, ph.pub.vsync, ph.pub.zerocopy);
 	if (full)
 	{

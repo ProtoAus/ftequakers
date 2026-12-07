@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2236 — Adaptive Sync status in the render pipeline HUD (engine: cl_screen.c, renderer.c, render.h, gl_vidwayland.c, gl_waylandvrr.h)
+
+**Problem.** The pipeline HUD's explicit sync is GPU buffer synchronization, not FreeSync. The old "not constant" refresh reading could also mean the compositor did not send a refresh interval. Neither answers whether variable refresh rate (VRR) is in use.
+
+**Change.** `r_pipelinehud` and `r_pipelinehud_dump` show Adaptive Sync separately. Recent Wayland presentation v3 variable/fixed-rate feedback reports the corresponding presentation mode; older flags and absent timing never imply active VRR. With one entered output, Linux can match its name and mode to a unique KMS connector on the devices advertised by the compositor and report that output's CRTC `VRR_ENABLED` (`enabled`/`disabled`, labelled `driver`, not a per-frame claim). It reads the non-master fd from the Wayland DRM lease device global without requesting a lease, setting a mode, or linking libdrm. Queries are throttled while the HUD is on, with status invalidated on output/window changes. Unavailable, ambiguous, and other backends report `unknown`.
+
+**Verified.** Linux x64 native `m-rel`; the renderer initializes and presents frames in both OpenGL and Vulkan on the physical labwc Wayland session. Both HUD dumps match the connected DP-2 display's live DRM `disabled` state; the production DRM query also matches DP-1 `enabled`, and rejects a mismatched mode and unmatched names. A separate headless labwc Vulkan client presents frames but reports `unknown`; disabling the HUD clears the display status. No runtime libdrm dependency. The current compositor advertises presentation v2, so physical v3 feedback and fullscreen DP-1 HUD appearance remain owner checks.
+
 ## Patch 2234 — Uncapped frames no longer pile up behind the GPU (engine: cl_main.c, sys_linux.c, sys_win.c)
 
 **Problem.** Lex: "when I fps_max 0, I get a lot of fps, like 1000+ and the whole system lags". The sys_framepacing GPU drain (Patch 1413, a fence ring before the swap) runs only for paced frames, so with no frame cap nothing bounded the GPU queue: r_pipelinehud read 8.0 frames behind -- the most its ring counts -- on surf_fairy and surf_colin_blaster_69000, the 30-90 ms backlog Patch 2218 found behind the auto-exposure readback. Frames shown were that old (input lag), and the desktop compositor's GPU work waited behind the queue. Lex also saw more fps with the console open, sometimes lasting after it closed: not reproduced in the headless rig, where the swap never blocks; on a real display a blocking swap switches Patch 2165's extra flush points on (r_gl_midframeflush_stats), and that state can persist.
