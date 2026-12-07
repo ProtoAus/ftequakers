@@ -984,12 +984,13 @@ static const char *defaulttouchcfg =
 //FTESurf Patch 377: a config whose winning copy is in an fs_load addon mount (Momentum, CS:S,
 //HL2, <gamedir>/downloads) belongs to that game and counts as missing.  Momentum's
 //cfg/config.cfg (`unbindall`, then its own binds) ran at every boot via the P330 fallback.
+//FTESurf P1972: so does one packed inside the current map (SPF_TEMPORARY).
 static qboolean Cmd_ExecLocate(const char *name, flocation_t *loc, char *skipped, size_t skippedsize)
 {
 	char withcfg[MAX_OSPATH];
 	if (FS_FLocateFile(name, FSLF_IFFOUND|FSLF_IGNOREPURE, loc))
 	{
-		if (!(loc->search->flags & SPF_ADDON))
+		if (!(loc->search->flags & (SPF_ADDON|SPF_TEMPORARY)))
 			return true;
 		if (!*skipped)
 			Q_snprintfz(skipped, skippedsize, "%s/%s", loc->search->logicalpath, name);
@@ -997,7 +998,7 @@ static qboolean Cmd_ExecLocate(const char *name, flocation_t *loc, char *skipped
 	Q_snprintfz(withcfg, sizeof(withcfg), "%s.cfg", name);
 	if (FS_FLocateFile(withcfg, FSLF_IFFOUND, loc))
 	{
-		if (!(loc->search->flags & SPF_ADDON))
+		if (!(loc->search->flags & (SPF_ADDON|SPF_TEMPORARY)))
 			return true;
 		if (!*skipped)
 			Q_snprintfz(skipped, skippedsize, "%s/%s", loc->search->logicalpath, withcfg);
@@ -1154,7 +1155,7 @@ static void Cmd_Exec_f (void)
 	else if (*skipped)
 	{	//P377: silent at boot, where cl_warncmd is 0
 		if (cl_warncmd.ival || developer.ival)
-			Con_Printf("not execing %s: it belongs to a mounted game\n", skipped);
+			Con_Printf("not execing %s: it belongs to a mounted game or the map\n", skipped);
 		return;
 	}
 #if defined(HAVE_LEGACY) && defined(HAVE_CLIENT)

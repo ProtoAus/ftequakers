@@ -14873,7 +14873,7 @@ qboolean FS_FileIsAddonOnly(const char *name)
 	flocation_t loc;
 	memset(&loc, 0, sizeof(loc));
 	FS_FLocateFile(name, FSLF_IFFOUND, &loc);
-	return (loc.search && (loc.search->flags & SPF_ADDON));
+	return (loc.search && (loc.search->flags & (SPF_ADDON|SPF_TEMPORARY)));	//FTESurf P1972: the files exec skips
 }
 
 void COM_InitFilesystem (void)

@@ -8656,8 +8656,8 @@ static int CL_StartupConfigDepth(const char *name)
 	flocation_t loc;
 	int depth = FS_FLocateFile(name, FSLF_DEEPONFAILURE|FSLF_DONTREFERENCE|FSLF_IGNOREPURE, &loc);
 
-	// Match exec's initial lookup and its refusal to run scripts from addon mounts.
-	if (!loc.search || (loc.search->flags & SPF_ADDON))
+	// Match exec's initial lookup and its refusal to run scripts from addon mounts and maps.
+	if (!loc.search || (loc.search->flags & (SPF_ADDON|SPF_TEMPORARY)))
 		return FDEPTH_MISSING;
 	return depth;
 }
