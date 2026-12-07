@@ -1607,6 +1607,12 @@ static void Key_FooterNewCode(unsigned int player)
 	key_footer.player = player;
 	key_footer.userid = cl.players[player].userid;
 }
+//FTESurf: no footer action outlives the connection it was made on (CL_Disconnect)
+void Key_FooterReset(void)
+{
+	memset(&key_footer, 0, sizeof(key_footer));
+	key_footer.player = -1;
+}
 static qboolean Key_FooterCodeOK(unsigned int player, const char *info)
 {
 	return *key_footer.code && key_footer.player == player && key_footer.userid == cl.players[player].userid &&

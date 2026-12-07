@@ -2815,6 +2815,7 @@ void CL_Disconnect (const char *reason)
 	int i;
 
 	CL_PasteDrop(NULL);	//cancel clipboard data before either VM or connection changes
+	Key_FooterReset();	//FTESurf: the player footer's actions belong to this connection
 	if (reason)
 		Cvar_Set(&cl_disconnectreason, reason);
 
