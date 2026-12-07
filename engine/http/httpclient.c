@@ -375,24 +375,33 @@ static qboolean ExpandBuffer(struct http_dl_ctx_s *con, size_t quant)
 
 //FTESurf Patch 1965: a Content-Length value up to the end of its line: digits with only spaces around them, in range.
 static qboolean HTTP_ParseLength(const char *s, const char *end, size_t *out)
-{
+{	//FTESurf: also a comma-separated list whose values are all the same (RFC 9110 8.6); differing ones are refused
 	const char *digits;
-	size_t v = 0;
-	while (s < end && (*s == ' ' || *s == '\t'))
-		s++;
-	for (digits = s; s < end && *s >= '0' && *s <= '9'; s++)
+	size_t v, first = 0;
+	qboolean have = false;
+	for (;;)
 	{
-		if (v > ((size_t)-2 - (*s - '0')) / 10)
-			return false;	//(size_t)-1 means none was given
-		v = v*10 + (*s - '0');
+		v = 0;
+		while (s < end && (*s == ' ' || *s == '\t'))
+			s++;
+		for (digits = s; s < end && *s >= '0' && *s <= '9'; s++)
+		{
+			if (v > ((size_t)-2 - (*s - '0')) / 10)
+				return false;	//(size_t)-1 means none was given
+			v = v*10 + (*s - '0');
+		}
+		if (s == digits || (have && v != first))
+			return false;
+		first = v;
+		have = true;
+		while (s < end && (*s == ' ' || *s == '\t' || *s == '\r'))
+			s++;
+		if (s == end)
+			break;
+		if (*s++ != ',')
+			return false;
 	}
-	if (s == digits)
-		return false;
-	while (s < end && (*s == ' ' || *s == '\t' || *s == '\r'))
-		s++;
-	if (s != end)
-		return false;
-	*out = v;
+	*out = first;
 	return true;
 }
 
