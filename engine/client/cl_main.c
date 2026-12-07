@@ -2811,6 +2811,35 @@ This is also called on Host_Error, so it shouldn't cause any errors
 =====================
 */
 void CL_PasteDrop(void (*give)(const unsigned int *text, int chars, unsigned int vm));
+/*FTESurf Patch 2022: CL_ReadPacket can disconnect, but whatever handed it the packet (NET_ReadPackets' loop over the
+  collection, an ICE or stream handler) goes on using the collection and that connection after it returns. Closing
+  either waits until no packet is being read; CL_ReadPackets does it then.*/
+static int cl_readingpacket;
+static enum {CLOSE_CONN = 1, CLOSE_ALL = 2} cl_closepending;
+static void CL_CloseSockets(int what)
+{
+	if (cl_readingpacket)
+	{
+		cl_closepending |= what;
+		return;
+	}
+	if (what & CLOSE_ALL)
+		NET_CloseClient();
+#ifdef TCPCONNECT
+	else if (what & CLOSE_CONN)	//disconnects it, without disconnecting the others.
+		FTENET_AddToCollection(cls.sockets, "conn", NULL, NA_INVALID, NP_DGRAM);
+#endif
+}
+static void CL_ClosePendingSockets(void)
+{
+	int what = cl_closepending;
+	if (cl_readingpacket || !what)
+		return;
+	cl_closepending = 0;
+	if (cls.state == ca_disconnected && !connectinfo.trying)	//not if a new connection uses them by now
+		CL_CloseSockets(what);
+}
+
 void CL_Disconnect (const char *reason)
 {
 	qbyte	final[13];
@@ -2947,10 +2976,7 @@ void CL_Disconnect (const char *reason)
 		Z_Free(v);
 	}
 
-#ifdef TCPCONNECT
-	//disconnects it, without disconnecting the others.
-	FTENET_AddToCollection(cls.sockets, "conn", NULL, NA_INVALID, NP_DGRAM);
-#endif
+	CL_CloseSockets(CLOSE_CONN);	//FTESurf Patch 2022: was here directly
 
 	Cvar_ForceSet(&cl_servername, "");
 
@@ -2976,7 +3002,7 @@ void CL_Disconnect_f (void)
 
 	CL_Disconnect (NULL);
 	CL_ConnectAbort(NULL);
-	NET_CloseClient();
+	CL_CloseSockets(CLOSE_ALL);	//FTESurf Patch 2022: was NET_CloseClient here
 
 	(void)CSQC_UnconnectedInit();
 }
@@ -5432,7 +5458,14 @@ void CLNQ_ConnectionlessPacket(void)
 void CL_MVDUpdateSpectator (void);
 void CL_WriteDemoMessage (sizebuf_t *msg, int payloadoffset);
 
+static void CL_ReadPacket_Body(void);
 void CL_ReadPacket(void)
+{
+	cl_readingpacket++;	//FTESurf Patch 2022 (a longjmp out is reset in Host_Frame)
+	CL_ReadPacket_Body();
+	cl_readingpacket--;
+}
+static void CL_ReadPacket_Body(void)
 {
 	if (!qrenderer)
 		return;
@@ -5587,6 +5620,7 @@ CL_ReadPackets
 */
 void CL_ReadPackets (void)
 {
+	CL_ClosePendingSockets();	//FTESurf Patch 2022: one asked for from NET_Tick's deliveries
 	if	(cls.demoplayback != DPB_NONE)
 	{
 		while(CL_GetDemoMessage())
@@ -5594,6 +5628,7 @@ void CL_ReadPackets (void)
 	}
 	else
 		NET_ReadPackets(cls.sockets);
+	CL_ClosePendingSockets();
 
 	//
 	// check timeout
@@ -7906,6 +7941,7 @@ double Host_Frame (double time)
 
 	if (setjmp (host_abort) )
 	{
+		cl_readingpacket = 0;	//FTESurf Patch 2022: jumped out of a packet; whatever delivered it is gone too
 #ifdef CSQC_DAT
 		{	/*FTESurf Patch 625: if this was a QC error inside the key handler,
 			  the "a device's key is being delivered" flags were jumped past.*/
