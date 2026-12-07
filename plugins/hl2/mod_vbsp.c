@@ -59,6 +59,7 @@ static plugfsfuncs_t		*filefuncs;
 static plugmodfuncs_t		*modfuncs;
 static plugthreadfuncs_t	*threadfuncs;
 static plugloadingfuncs_t	*loadingfuncs;	//FTESurf Patch 1259: NULL before engine 1259 and on servers
+static plugmapreadyfuncs_t	*mapreadyfuncs;	//FTESurf Patch 2232: NULL before engine 2232, on servers and off OpenGL
 #define VBSP_LoadingPump() do { if (loadingfuncs) loadingfuncs->Pump(); } while (0)
 
 #define Q_strncpyz Q_strlcpy
@@ -12236,6 +12237,59 @@ every prop is solved, within hl2_lt_prewarm ms.  A later lighting change re-solv
 */
 static cvar_t *hl2_lt_prewarm;
 static struct {int solved, left, waiting, props, unlit; double ms, waitms; unsigned int lazy; double lazyms;} vbsp_lightwarm;
+/*FTESurf Patch 2232: once the props are lit, name each distinct way they will be drawn to the engine (FTESurfMapReady/1):
+  model, skin and body, with and without baked per-vertex light, and as an instanced run where the model is placed more
+  than once, so those shader permutations compile now and not at first sight mid-run.*/
+static const struct staticprop_s *vbsp_predict_props;
+static int QDECL VBSP_PropPredictOrder(const void *a, const void *b)
+{
+	const entity_t *x = &vbsp_predict_props[*(const int*)a].ent, *y = &vbsp_predict_props[*(const int*)b].ent;
+	int vx = !!x->vertlightbytes, vy = !!y->vertlightbytes;
+	if (x->model != y->model)
+		return (x->model < y->model) ? -1 : 1;
+	if (x->skinnum != y->skinnum)
+		return x->skinnum - y->skinnum;
+	if (x->body != y->body)
+		return x->body - y->body;
+	return vx - vy;
+}
+static void VBSP_PropPredict(vbspinfo_t *prv)
+{
+	int *order, i, j, k, f, n = 0, sent = 0;
+	qboolean instancing = cvarfuncs->GetFloat("r_instancing") != 0;
+	if (!mapreadyfuncs || !prv->numstaticprops)
+		return;
+	order = plugfuncs->Malloc(sizeof(*order) * prv->numstaticprops);
+	for (i = 0; i < (int)prv->numstaticprops; i++)
+		if ((prv->staticprops[i].ent.light_known == 1 || prv->staticprops[i].ent.light_known == 2) && prv->staticprops[i].ent.model &&
+			prv->staticprops[i].ent.model->loadstate == MLS_LOADED)
+			order[n++] = i;
+	vbsp_predict_props = prv->staticprops;
+	qsort(order, n, sizeof(*order), VBSP_PropPredictOrder);
+	for (i = 0; i < n; i = j)
+	{	//one model/skin/body: its copies, those with baked light last
+		const entity_t *e = &prv->staticprops[order[i]].ent;
+		for (j = i + 1; j < n; j++)
+		{
+			const entity_t *o = &prv->staticprops[order[j]].ent;
+			if (o->model != e->model || o->skinnum != e->skinnum || o->body != e->body)
+				break;
+		}
+		for (k = i; k < j; k = f)
+		{	//one call per lighting form; an instanced run never mixes forms (GLBE_InstanceSame)
+			entity_t *c = &prv->staticprops[order[k]].ent;
+			for (f = k + 1; f < j && !!prv->staticprops[order[f]].ent.vertlightbytes == !!c->vertlightbytes; f++)
+				;
+			mapreadyfuncs->PredictEntity(c, c->vertlightbytes ? PLUGMAPREADY_VC : 0);
+			if (instancing && f - k > 1)
+				mapreadyfuncs->PredictEntity(c, PLUGMAPREADY_INSTANCED | (c->vertlightbytes ? PLUGMAPREADY_VC : 0));
+			sent++;
+		}
+	}
+	plugfuncs->Free(order);
+	Con_DPrintf("hl2_lt_prewarm: %i prop forms named for shader warm-up\n", sent);
+}
+
 static void VBSP_PropLightWarm(model_t *mod, vbspinfo_t *prv, refdef_t *r_refdef)
 {
 	double t0, tw = plugfuncs->GetSeconds(), limit = hl2_lt_prewarm->value / 1000.0;
@@ -12285,6 +12339,7 @@ static void VBSP_PropLightWarm(model_t *mod, vbspinfo_t *prv, refdef_t *r_refdef
 	vbsp_lightwarm.props = (int)prv->numstaticprops;
 	vbsp_lightwarm.unlit = unlit;
 	prv->lightwarm_done = true;	//once per load; what is left (over budget, never loaded) lights lazily
+	VBSP_PropPredict(prv);
 	Con_DPrintf("hl2_lt_prewarm: %i props solved in %.1f ms, %i over budget, %i waiting for their model\n",
 			vbsp_lightwarm.solved, vbsp_lightwarm.ms, vbsp_lightwarm.left, vbsp_lightwarm.waiting);
 }
@@ -16703,6 +16758,7 @@ qboolean VBSP_Init(void)
 		modfuncs = NULL;
 	threadfuncs = plugfuncs->GetEngineInterface(plugthreadfuncs_name, sizeof(*threadfuncs));
 	loadingfuncs = plugfuncs->GetEngineInterface(plugloadingfuncs_name, sizeof(*loadingfuncs));
+	mapreadyfuncs = plugfuncs->GetEngineInterface(plugmapreadyfuncs_name, sizeof(*mapreadyfuncs));
 	vbsp_tail1713 = plugfuncs->GetEngineInterface(plugmodeltail1713_name, sizeof(int)) != NULL;	//FTESurf Patch 1713
 	vbsp_tail1717 = plugfuncs->GetEngineInterface(plugmodeltail1717_name, sizeof(int)) != NULL;	//FTESurf Patch 1717
 	vbsp_tail1748 = plugfuncs->GetEngineInterface(plugmodeltail1748_name, sizeof(int)) != NULL;	//FTESurf Patch 1748

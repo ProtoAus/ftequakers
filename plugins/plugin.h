@@ -824,6 +824,16 @@ typedef struct
 #define plugloadingfuncs_name "FTESurfLoading/1"
 } plugloadingfuncs_t;
 
+//FTESurf Patch 2232: a static prop as the renderer will draw it (its entity, once lit), so its shader permutations
+//compile in its first frame instead of on first sight mid-run. Absent before 2232 and on servers.
+#define PLUGMAPREADY_VC			1	//baked per-vertex light
+#define PLUGMAPREADY_INSTANCED	2	//one of several copies of its model, drawn as an instanced run
+typedef struct
+{
+	F(void,			PredictEntity,	(struct entity_s *ent, unsigned int flags));
+#define plugmapreadyfuncs_name "FTESurfMapReady/1"
+} plugmapreadyfuncs_t;
+
 #undef F
 
 extern plugcorefuncs_t *plugfuncs;

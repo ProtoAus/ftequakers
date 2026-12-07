@@ -2676,6 +2676,28 @@ static float R_SourceLODMetric(float z)
 	return (px > 0) ? 100 / px : 0;
 }
 static qboolean r_galias_depthpass;	//FTESurf Patch 1911: BE_GenModelBatches is making a depth (or stencil) pass's batches
+//FTESurf Patch 2232: each drawn surface's shader and skin for e, every LOD (GLSLWarm_PredictEntity)
+void R_GAlias_EntityShaders(entity_t *e, void (*cb)(void *ctx, shader_t *s, texnums_t *skin), void *ctx)
+{
+	galiasinfo_t *inf;
+	texnums_t *skin;
+	shader_t *s;
+	int surfnum;
+	if (!e->model || e->model->type != mod_alias || e->model->loadstate != MLS_LOADED)
+		return;
+	for (inf = Mod_Extradata(e->model), surfnum = 0; inf; inf = inf->nextsurf, surfnum++)
+	{
+		if (!inf->numindexes)
+			continue;
+		skin = NULL;
+		s = GL_ChooseSkin(inf, e->model, surfnum, e, &skin);
+		if (s && e->forcedshader)
+			s = e->forcedshader;
+		if (s && !(s->flags & SHADER_NODRAW))
+			cb(ctx, s, skin);
+	}
+}
+
 void R_GAlias_GenerateBatches(entity_t *e, batch_t **batches)
 {
 	galiasinfo_t *inf;

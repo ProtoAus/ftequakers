@@ -2741,6 +2741,18 @@ static void *QDECL PlugBI_GetEngineInterface(const char *interfacename, size_t s
 			return &funcs;
 	}
 #endif
+#if defined(HAVE_CLIENT) && defined(GLQUAKE)
+	if (!strcmp(interfacename, plugmapreadyfuncs_name))	//FTESurf Patch 2232
+	{
+		void QDECL GLSLWarm_PredictEntity(entity_t *ent, unsigned int flags);
+		static plugmapreadyfuncs_t funcs =
+		{
+			GLSLWarm_PredictEntity,
+		};
+		if (structsize == sizeof(funcs))
+			return &funcs;
+	}
+#endif
 #ifdef VM_ANY
 	if (!strcmp(interfacename, plugq3vmfuncs_name))
 	{

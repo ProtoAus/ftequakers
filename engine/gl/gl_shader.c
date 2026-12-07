@@ -111,6 +111,8 @@ static struct
 	int whole, wholeeligible, wholeavailable, wholecompiled, wholefailed, wholepending;	//FTESurf Patch 1574: small programs warmed whole, after the list
 	int fogged, fog, fogeligible, fogavailable, fogcompiled, fogfailed, fogpending;	//FTESurf Patch 1578: fog variants where fog can be drawn, last
 	int pred, predeligible, predavailable, predcompiled, predfailed, predpending;	//FTESurf Patch 2220: each material's own permutation
+	int prop, propeligible, propavailable, propcompiled, propfailed, proppending;	//FTESurf Patch 2232: static props, as the plugin lights them
+	double propdeadline;
 	int models, modelpending, modelfailed, modelunrequested;
 	int images, imagepending, imagefailed, imageunrequested;
 	unsigned int latecompiles, latefailed, lateimages, lateimagefailed;
@@ -5924,6 +5926,8 @@ void R_MapReadyInfo_f(void)
 		mapready.fogged, mapready.fog, mapready.fogeligible, mapready.fogavailable, mapready.fogcompiled, mapready.fogfailed, mapready.fogpending);
 	Con_Printf("mapready: material permutations %i eligible %i available %i compiled %i failed %i pending %i\n",	//Patch 2220
 		mapready.pred, mapready.predeligible, mapready.predavailable, mapready.predcompiled, mapready.predfailed, mapready.predpending);
+	Con_Printf("mapready: prop permutations %i eligible %i available %i compiled %i failed %i pending %i\n",	//Patch 2232
+		mapready.prop, mapready.propeligible, mapready.propavailable, mapready.propcompiled, mapready.propfailed, mapready.proppending);
 	Con_Printf("mapready: other requested models still loading %i\n", mapready.otherpending);	//FTESurf Patch 1501
 	Con_Printf("mapready: activation models %i pending %i failed %i unrequested %i images %i pending %i failed %i unrequested %i\n",
 		mapready.models, mapready.modelpending, mapready.modelfailed, mapready.modelunrequested,
@@ -5947,7 +5951,7 @@ void R_MapReadyInfo_f(void)
 //one permutation of an active program at activation: counted, compiled unless already there or past the budget
 //pass 0 is the list; 1 (Patch 1574, small programs whole) and 2 (Patch 1578, fog variants) are speculative and counted
 //apart, so the listed closure (ready-closure) means what it did
-#define MAPREADY_COUNT(n) (*(pass == 3 ? &mapready.pred##n : pass == 2 ? &mapready.fog##n : pass ? &mapready.whole##n : &mapready.n))++
+#define MAPREADY_COUNT(n) (*(pass == 4 ? &mapready.prop##n : pass == 3 ? &mapready.pred##n : pass == 2 ? &mapready.fog##n : pass ? &mapready.whole##n : &mapready.n))++
 static void MapReady_WarmPerm(program_t *prog, unsigned int p, unsigned int *seen, double deadline, int pass)
 {
 	if (!p || (seen[p >> 5] & (1u << (p & 31))))
@@ -6155,12 +6159,25 @@ static qboolean MapReady_Fogged(void)
   maps: vmt/lightmapped bump+cubemask, vmt/vertexlit bump, bump+fullbright). A driver that has them cached answers in
   ~0.1 ms. Mesh bits (skeletal, frame blend, lightstyles, per-vertex light, instancing) and textures a model's skin
   brings at draw time are the batch's, not the material's, and stay to the list.*/
-static void MapReady_Predict(double deadline, qboolean withfog, qboolean secondary)
+static unsigned int MapReady_TexBits(const texnums_t *tn)
 {
 	extern cvar_t r_reflectcube, r_envcubemap;
+	unsigned int tp = 0;
+	if (TEXLOADED(tn->bump))
+		tp |= PERMUTATION_BUMPMAP;
+	if (TEXLOADED(tn->fullbright))
+		tp |= PERMUTATION_FULLBRIGHT;
+	if (TEXLOADED(tn->loweroverlay) || TEXLOADED(tn->upperoverlay))
+		tp |= PERMUTATION_UPPERLOWER;
+	if ((TEXLOADED(tn->reflectcube) || TEXLOADED(tn->reflectmask)) && r_reflectcube.ival &&
+		(r_envcubemap.ival || !(r_envcubemap_tex && tn->reflectcube == r_envcubemap_tex && !TEXLOADED(tn->reflectmask))))
+		tp |= PERMUTATION_REFLECTCUBEMASK;
+	return tp;
+}
+static void MapReady_Predict(double deadline, qboolean withfog, qboolean secondary)
+{
 	unsigned int seen[(PERMUTATIONS + 31) / 32];
 	unsigned int i, j, tp;
-	texnums_t *tn;
 	shader_t *s;
 	program_t *prog;
 	for (i = 0; i < (unsigned int)r_numshaders; i++)
@@ -6168,17 +6185,7 @@ static void MapReady_Predict(double deadline, qboolean withfog, qboolean seconda
 		s = r_shaders[i];
 		if (!s || s->uses <= 0 || !s->defaulttextures)
 			continue;
-		tn = s->defaulttextures;
-		tp = 0;
-		if (TEXLOADED(tn->bump))
-			tp |= PERMUTATION_BUMPMAP;
-		if (TEXLOADED(tn->fullbright))
-			tp |= PERMUTATION_FULLBRIGHT;
-		if (TEXLOADED(tn->loweroverlay) || TEXLOADED(tn->upperoverlay))
-			tp |= PERMUTATION_UPPERLOWER;
-		if ((TEXLOADED(tn->reflectcube) || TEXLOADED(tn->reflectmask)) && r_reflectcube.ival &&
-			(r_envcubemap.ival || !(r_envcubemap_tex && tn->reflectcube == r_envcubemap_tex && !TEXLOADED(tn->reflectmask))))
-			tp |= PERMUTATION_REFLECTCUBEMASK;
+		tp = MapReady_TexBits(s->defaulttextures);
 		if (s->materialnofog || (s->usageflags & SUF_2D))
 		{
 			if (secondary)
@@ -6202,6 +6209,48 @@ static void MapReady_Predict(double deadline, qboolean withfog, qboolean seconda
 		}
 	}
 }
+/*FTESurf Patch 2232: a static prop as the hl2 plugin lights it in its first frame (FTESurfMapReady/1): each surface's
+  material with the batch bits BE_RenderMeshProgram adds for it -- baked per-vertex light (PERMUTATION_VC) and, for a model
+  placed more than once, the instanced run (PERMUTATION_INSTANCED) -- and this frame's fog. These were what was left of a
+  first visit's mid-run compiles after Patch 2220 (surf_olivia: vmt/vertexlit 0x121, 0x321, 0x220). Up to
+  r_mapready_predict seconds per map; counted apart from late compiles.*/
+static void GLSLWarm_PropShader(void *ctx, shader_t *s, texnums_t *skin)
+{
+	unsigned int seen[(PERMUTATIONS + 31) / 32];
+	unsigned int bits = *(unsigned int*)ctx, tp, j;
+	program_t *prog;
+	tp = bits | MapReady_TexBits(skin ? skin : s->defaulttextures);
+	if (r_refdef.globalfog.density && !s->materialnofog)
+		tp |= PERMUTATION_FOG;
+	for (j = 0; j <= (unsigned int)s->numpasses && j <= SHADER_PASS_MAX; j++)
+	{
+		prog = j ? s->passes[j-1].prog : s->prog;
+		if (!prog || !prog->name || !prog->permu[0] || !(tp & prog->supportedpermutations))
+			continue;
+		mapready.prop++;
+		memset(seen, 0, sizeof(seen));
+		MapReady_WarmPerm(prog, tp & prog->supportedpermutations, seen, mapready.propdeadline, 4);
+		if (mapready.trace)
+			Con_Printf("mapready trace: prop %x of %x %s for %s\n", tp & prog->supportedpermutations, prog->supportedpermutations,
+				prog->name, s->name);
+	}
+}
+#define PLUGMAPREADY_VC			1	//plugins/plugin.h, FTESurfMapReady/1
+#define PLUGMAPREADY_INSTANCED	2
+void QDECL GLSLWarm_PredictEntity(entity_t *ent, unsigned int flags)
+{
+	void R_GAlias_EntityShaders(entity_t *e, void (*cb)(void *ctx, shader_t *s, texnums_t *skin), void *ctx);
+	unsigned int bits = ((flags & PLUGMAPREADY_VC) ? PERMUTATION_VC : 0) | ((flags & PLUGMAPREADY_INSTANCED) ? PERMUTATION_INSTANCED : 0);
+	qboolean warming = mapready.warming;
+	if (!ent || qrenderer != QR_OPENGL || !r_glsl_warm.ival || r_mapready_predict.value <= 0 || !Sys_IsMainThread())
+		return;
+	if (!mapready.propdeadline)
+		mapready.propdeadline = Sys_DoubleTime() + bound(0, r_mapready_predict.value, 10);
+	mapready.warming = true;	//not late compiles: these are the prediction's own
+	R_GAlias_EntityShaders(ent, GLSLWarm_PropShader, &bits);
+	mapready.warming = warming;
+}
+
 //FTESurf Patch 1574: a program declaring at most this many permutation bits warms every combination of them
 #define GLSLWARM_WHOLE_BITS 3
 // CL_MakeActive: bounded known closure, not a universal loading/residency promise.
