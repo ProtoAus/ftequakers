@@ -1061,6 +1061,45 @@ qboolean Wad_NextDownload (void)
 }
 #endif
 
+/*FTESurf P1973: a map's fog key is a list of numbers. Each one is read here and only
+  numbers go to the fog command, queued as before; the key's own text never does.
+  The fog command reads six at most, so later numbers are dropped. A key with
+  anything else in it (or a number past +-1e6, inf or nan) is ignored.*/
+static void Mod_QueueMapFog(const char *command, const char *text)
+{
+	char out[256], num[64], *end;
+	int count = 0;
+	size_t len;
+	double v;
+
+	Q_strncpyz(out, command, sizeof(out));
+	for (;;)
+	{
+		while (*text == ' ' || *text == '\t')
+			text++;
+		if (!*text)
+			break;
+		len = strcspn(text, " \t");
+		if (len >= sizeof(num))
+			break;
+		memcpy(num, text, len);
+		num[len] = 0;
+		text += len;
+		v = strtod(num, &end);
+		if (end == num || *end || !(v >= -1e6 && v <= 1e6))
+			break;
+		if (count++ < 6)
+			Q_strncatz(out, va(" %.17g", v), sizeof(out));
+	}
+	if (*text)
+		Con_Printf(CON_WARNING "ignoring the map's %s key: it is not a list of numbers\n", command);
+	else if (count)
+	{
+		Cbuf_AddText(out, RESTRICT_INSECURE);
+		Cbuf_AddText("\n", RESTRICT_INSECURE);
+	}
+}
+
 void Mod_ParseInfoFromEntityLump(model_t *wmodel)	//actually, this should be in the model code.
 {
 	char token[4096];
@@ -1118,29 +1157,11 @@ void Mod_ParseInfoFromEntityLump(model_t *wmodel)	//actually, this should be in 
 		else if (!strcmp("skyfog", key)) //override cvars so mappers don't end up hacking cvars and fucking over configs (at least in other engines).
 			Cvar_LockFromServer(&r_skyfog, token);
 		else if (!strcmp("fog", key) || !strcmp("airfog", key))	//q1 extension. FIXME: should be made temporary.
-		{
-			key[0] = 'f';
-			key[1] = 'o';
-			key[2] = 'g';
-			key[3] = ' ';
-			Q_strncpyz(key+4, token, sizeof(key)-4);
-			Cbuf_AddText(key, RESTRICT_INSECURE);
-			Cbuf_AddText("\n", RESTRICT_INSECURE);
-		}
+			Mod_QueueMapFog("fog", token);
 		else if (!strcmp("waterfog", key))	//q1 extension. FIXME: should be made temporary.
-		{
-			memcpy(key, "waterfog ", 9);
-			Q_strncpyz(key+9, token, sizeof(key)-9);
-			Cbuf_AddText(key, RESTRICT_INSECURE);
-			Cbuf_AddText("\n", RESTRICT_INSECURE);
-		}
+			Mod_QueueMapFog("waterfog", token);
 		else if (!strcmp("skyroomfog", key))	//q1 extension. FIXME: should be made temporary.
-		{
-			memcpy(key, "skyroomfog ", 11);
-			Q_strncpyz(key+11, token, sizeof(key)-11);
-			Cbuf_AddText(key, RESTRICT_INSECURE);
-			Cbuf_AddText("\n", RESTRICT_INSECURE);
-		}
+			Mod_QueueMapFog("skyroomfog", token);
 		else if (!strncmp("cvar_", key, 5)) //override cvars so mappers don't end up hacking cvars and fucking over configs (at least in other engines).
 		{
 			cvar_t *var = Cvar_FindVar(key+5);
