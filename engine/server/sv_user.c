@@ -4104,22 +4104,24 @@ void SV_VoiceReadPacket(void)
 	struct voice_ring_s *ring;
 	unsigned short bytes;
 	client_t *cl;
+	unsigned char data[sizeof(voice.ring[0].data)];
 	unsigned char gen = MSG_ReadByte();
 	unsigned char seq = MSG_ReadByte();
 	/*read the data from the client*/
 	bytes = MSG_ReadShort();
-	ring = &voice.ring[voice.write & (VOICE_RING_SIZE-1)];
 	//voice data does not get echoed to the sender unless sv_voip_echo is on too, which is rarely the case, so no worries about leaking the mute+deaf talking-to-yourself thing
-	if (bytes > sizeof(ring->data) || (host_client->penalties & (BAN_MUTE|BAN_VMUTE)) || !sv_voip.ival)
+	//FTESurf P2068: only a player who has joined may talk (cs_connected clients were heard by everyone)
+	if (bytes > sizeof(data) || (host_client->penalties & (BAN_MUTE|BAN_VMUTE)) || !sv_voip.ival || host_client->state != cs_spawned)
 	{
 		MSG_ReadSkip(bytes);
 		return;
 	}
-	else
-	{
-		voice.write++;
-		MSG_ReadData(ring->data, bytes);
-	}
+	MSG_ReadData(data, bytes);
+	if (msg_badread)
+		return;	//FTESurf P2068: cut off, so it is never queued (the reader then drops the sender)
+	ring = &voice.ring[voice.write & (VOICE_RING_SIZE-1)];
+	voice.write++;
+	memcpy(ring->data, data, bytes);
 
 	ring->datalen = bytes;
 	ring->sender = host_client - svs.clients;
