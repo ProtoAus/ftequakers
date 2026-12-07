@@ -636,6 +636,10 @@ static cvar_t sys_framepacing = CVARFCD("sys_framepacing", "5", CVAR_NOTFROMSERV
 static cvar_t sys_framepacing_quantile = CVARFD("sys_framepacing_quantile", "100", CVAR_NOTFROMSERVER, "FTESurf Patch 1413: which of the last 64 render times sys_framepacing 5 plans each frame's start by, as a percentile (100 = the slowest of them); a frame starts that long plus 0.5 ms before its slot. Lower: less latency, more frames presenting late.");
 static cvar_t sys_framepacing_drain = CVARFD("sys_framepacing_drain", "2", CVAR_NOTFROMSERVER,
 	"How far back the GPU is drained before a paced swap (sys_framepacing 4/5). 0 none, 1 this frame, 2 the previous frame (default), 3 two frames back.");
+//FTESurf Patch 2234: uncapped (cl_maxfps 0) nothing bounded the GPU queue, so frames piled up 30-90 ms deep (Patch 2218's
+//surf_fairy stall): input lag, and the desktop compositor waited behind them ("the whole system lags", Lex)
+static cvar_t sys_framepacing_uncapped = CVARFD("sys_framepacing_uncapped", "1", CVAR_NOTFROMSERVER,
+	"FTESurf Patch 2234: with no frame cap (cl_maxfps 0), drain the GPU as a paced frame does (sys_framepacing_drain frames back), so frames do not pile up behind the GPU: lower input lag, and the rest of the desktop keeps the GPU it needs. 0 = no bound (the old behaviour).");
 #define PACE_RING 128
 static double g_present_ring[PACE_RING], g_last_present_t;
 static int g_present_head, g_present_count;
@@ -728,7 +732,9 @@ qboolean Sys_FramePacePredictActive(void)
 }
 qboolean Sys_FramePaceDrainActive(void)
 {
-	return Sys_FramePacePresentActive() || (sys_framepacing.ival == 5 && qrenderer == QR_OPENGL && g_pred_start > 0);
+	extern qboolean cl_frameuncapped;
+	return Sys_FramePacePresentActive() || (sys_framepacing.ival == 5 && qrenderer == QR_OPENGL && g_pred_start > 0) ||
+		(sys_framepacing_uncapped.ival && cl_frameuncapped && qrenderer == QR_OPENGL);	//FTESurf Patch 2234
 }
 //FTESurf Patch 2197: r_pipelinehud's pacing column (sys_linux.c and sys_win.c alike)
 const char *Sys_FramePacing_Describe(void)
@@ -914,6 +920,7 @@ void Sys_Init(void)
 	Cvar_Register(&sys_framepacing, "System vars");	//FTESurf Patch 1607
 	Cvar_Register(&sys_framepacing_quantile, "System vars");
 	Cvar_Register(&sys_framepacing_drain, "System vars");
+	Cvar_Register(&sys_framepacing_uncapped, "System vars");	//FTESurf Patch 2234
 	Cmd_AddCommandD("sys_framepacing_stats", Sys_FramePacing_Stats_f, "Reports what sys_framepacing is doing: the mode, mode 5's predicted render time, how long the swap blocks, the wait's error and the present-to-present interval.");
 	Cmd_AddCommandD("sys_register_file_associations", Sys_Register_File_Associations_f, "Register FTE as the default handler for various file+protocol types, using FreeDesktop standards.\n");
 }

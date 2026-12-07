@@ -1627,6 +1627,10 @@ static cvar_t sys_framepacing = CVARFCD("sys_framepacing", "5", CVAR_NOTFROMSERV
 static cvar_t sys_framepacing_quantile = CVARFD("sys_framepacing_quantile", "100", CVAR_NOTFROMSERVER, "FTESurf Patch 1413: which of the last 64 render times sys_framepacing 5 plans each frame's start by, as a percentile (100 = the slowest of them); a frame starts that long plus 0.5 ms before its slot. Lower: less latency, more frames presenting late.");
 static cvar_t sys_framepacing_drain = CVARFD("sys_framepacing_drain", "2", CVAR_NOTFROMSERVER,
 	"How far back the GPU drain of sys_framepacing 4 and 5 waits before the paced flip. 0: no drain (fastest, but the swap can sit behind a deep GPU queue and the cadence sawtooths). 1: drain THIS frame -- the original behaviour; flattest cadence, but it serialises CPU and GPU and costs ~a fifth of the frame. 2: drain the PREVIOUS frame (default) -- caps queue depth at one frame while keeping CPU/GPU overlap. 3: drain two frames back -- looser still, more latency, least stall. Only used by sys_framepacing 4, and 5 while capped, on OpenGL.");
+//FTESurf Patch 2234: uncapped (cl_maxfps 0) nothing bounded the GPU queue, so frames piled up 30-90 ms deep (Patch 2218's
+//surf_fairy stall): input lag, and the desktop compositor waited behind them ("the whole system lags", Lex)
+static cvar_t sys_framepacing_uncapped = CVARFD("sys_framepacing_uncapped", "1", CVAR_NOTFROMSERVER,
+	"FTESurf Patch 2234: with no frame cap (cl_maxfps 0), drain the GPU as a paced frame does (sys_framepacing_drain frames back), so frames do not pile up behind the GPU: lower input lag, and the rest of the desktop keeps the GPU it needs. 0 = no bound (the old behaviour).");
 void Sys_FramePacedWait(double seconds);
 static void Sys_FramePacing_Stats_f(void);
 static void Sys_FrameTimes_f(void);
@@ -1649,6 +1653,7 @@ void Sys_Init (void)
 	Cvar_Register(&sys_clockprecision, "System vars");
 	Cvar_Register(&sys_framepacing, "System vars");
 	Cvar_Register(&sys_framepacing_drain, "System vars");
+	Cvar_Register(&sys_framepacing_uncapped, "System vars");	//FTESurf Patch 2234
 	Cvar_Register(&sys_framepacing_quantile, "System vars");	//FTESurf Patch 1413
 	Cmd_AddCommandD("sys_framepacing_stats", Sys_FramePacing_Stats_f,
 		"Reports what sys_framepacing is actually doing: current mode, acquired timer resolution, waitable-timer tier, DXGI handle availability, and wait-accuracy stats over the last 128 frames. Use this to verify non-zero modes have any effect.");
@@ -2231,7 +2236,9 @@ qboolean Sys_FramePacePredictActive(void)
 /* gl_screen.c's drain gate: mode 4, or a frame mode 5 started */
 qboolean Sys_FramePaceDrainActive(void)
 {
-	return Sys_FramePacePresentActive() || (sys_framepacing.ival == 5 && qrenderer == QR_OPENGL && g_pred_start > 0);
+	extern qboolean cl_frameuncapped;
+	return Sys_FramePacePresentActive() || (sys_framepacing.ival == 5 && qrenderer == QR_OPENGL && g_pred_start > 0) ||
+		(sys_framepacing_uncapped.ival && cl_frameuncapped && qrenderer == QR_OPENGL);	//FTESurf Patch 2234
 }
 //FTESurf Patch 2197: r_pipelinehud's pacing column (sys_linux.c and sys_win.c alike)
 const char *Sys_FramePacing_Describe(void)

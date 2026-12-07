@@ -7644,6 +7644,7 @@ float CL_MaxFPSFloor(float fps)
 }
 
 extern qboolean r_spikes_on;	//cl_screen.c
+qboolean cl_frameuncapped;	//FTESurf Patch 2234: no frame cap this frame (sys_framepacing_uncapped bounds the GPU queue then)
 double Host_Frame (double time)
 {
 	static double		time0 = 0;
@@ -7836,6 +7837,7 @@ double Host_Frame (double time)
 		if (maxfps <= 0 || maxfps > minimizedfps)
 			maxfps = minimizedfps;
 	}
+	cl_frameuncapped = maxfps <= 0;
 
 	predict = maxfps > 0 && maxfpsignoreserver && !vid.isminimized && !cls.timedemo
 #ifdef HAVE_MEDIA_ENCODER
