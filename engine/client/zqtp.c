@@ -171,11 +171,11 @@ static void QDECL TP_EnemyColor_CB (struct cvar_s *var, char *oldvalue);
 #define TP_CVARS \
 	TP_SKIN_CVARS \
 	TP_NAME_CVARS \
-	static TP_CVAR(cl_fakename,		"");	\
+	static TP_CVARF(cl_fakename,		"", CVAR_NOTFROMSERVER);	/*FTESurf P1984: expanded in the player's own team chat*/ \
 	TP_CVAR(cl_parseSay,		"1");	\
 	TP_CVAR(cl_parseFunChars,		"1");	\
 	TP_CVAR(cl_triggers,		"1");	\
-	static TP_CVAR(tp_autostatus,		"");	/* things which will not always change, but are useful */ \
+	static TP_CVARF(tp_autostatus,		"", CVAR_NOTFROMSERVER);	/* things which will not always change, but are useful. FTESurf P1984: sent as the player's chat */ \
 	TP_CVAR(tp_forceTriggers,		"0");	\
 	TP_CVAR(tp_loadlocs,		"1");	\
 	static TP_CVAR(tp_soundtrigger,		"~");	\
@@ -184,10 +184,12 @@ static void QDECL TP_EnemyColor_CB (struct cvar_s *var, char *oldvalue);
 
 //create the globals for all the TP cvars.
 #define TP_CVAR(name,def) cvar_t	name = CVAR(#name, def)
+#define TP_CVARF(name,def,flags) cvar_t	name = CVARF(#name, def, flags)
 #define TP_CVARC(name,def,call) cvar_t name = CVARC(#name, def, call)
 #define TP_CVARAC(name,def,name2,call) cvar_t name = CVARAFC(#name, def, #name2, 0, call)
 TP_CVARS;
 #undef TP_CVAR
+#undef TP_CVARF
 #undef TP_CVARC
 #undef TP_CVARAC
 
@@ -1842,7 +1844,7 @@ char *TP_LocationName (const vec3_t location)
 	}
 
 	recursive = true;
-	level = Cmd_ExecLevel;
+	level = max(Cmd_ExecLevel, RESTRICT_INSECURE);	//FTESurf P1984: a .loc file's text (it may come with a map): no secret cvars
 	Cmd_ExpandString (locdata[minnum].name, buf, sizeof(buf), &level, false, true, false);
 	recursive = false;
 
@@ -3731,12 +3733,14 @@ void TP_Init (void)
 
 	//register all the TeamPlay cvars.
 #define TP_CVAR(name,def) Cvar_Register (&name,	TEAMPLAYVARS);
+#define TP_CVARF(name,def,flags) Cvar_Register (&name,	TEAMPLAYVARS);
 #define TP_CVARC(name,def,callback) Cvar_Register (&name, TEAMPLAYVARS);
 #define TP_CVARAC(name,def,name2,callback) Cvar_Register (&name, TEAMPLAYVARS);
 #define static
 	TP_CVARS;
 #undef static
 #undef TP_CVAR
+#undef TP_CVARF
 #undef TP_CVARC
 #undef TP_CVARAC
 
@@ -3827,7 +3831,10 @@ void CL_Say (qboolean team, char *extra)
 
 	suppress = false;
 
-	s = TP_ParseMacroString (Cmd_Args());
+	if (Cmd_IsInsecure())	//FTESurf P1984: no %-macros (game state) in chat a server or csqc sends as the player
+		s = Cmd_Args();
+	else
+		s = TP_ParseMacroString (Cmd_Args());
 	Q_strncpyz (text, TP_ParseFunChars (s), sizeof(text));
 
 	sendtext[0] = 0;

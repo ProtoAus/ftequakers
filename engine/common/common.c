@@ -5155,7 +5155,7 @@ skipwhite:
 			i-=1;
 
 			macro = Cvar_FindVar(name);
-			if (macro)	//got one...
+			if (macro && !(macro->flags & CVAR_NOUNSAFEEXPAND))	//got one... (FTESurf P1984: never a secret; some callers tokenize outside text)
 			{
 				if (len+strlen(macro->string)-(i+1) >= tokenlen-1)	//give up.
 				{

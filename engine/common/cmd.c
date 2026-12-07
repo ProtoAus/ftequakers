@@ -115,7 +115,7 @@ void Cmd_AddMacro(char *s, char *(*f)(void), int disputableintentions)
 		macro_count++;
 }
 
-static char *TP_MacroString (char *s, int *newaccesslevel, int *len)
+static char *TP_MacroString (char *s, int maxaccesslevel, int *newaccesslevel, int *len)
 {
 	int i;
 	macro_command_t	*macro;
@@ -125,6 +125,10 @@ static char *TP_MacroString (char *s, int *newaccesslevel, int *len)
 		macro = &macro_commands[i];
 		if (!Q_strcasecmp(s, macro->name))
 		{
+			//FTESurf P1984: text from a server or csqc gets no game-state (teamplay) macros; maxaccesslevel
+			//is the text's own level, which a taint below may have lowered in *newaccesslevel.
+			if (macro->disputableintentions && maxaccesslevel >= RESTRICT_INSECURE)
+				return NULL;
 #ifdef HAVE_CLIENT
 			if (macro->disputableintentions)
 				if (!tp_disputablemacros.ival)
@@ -2146,7 +2150,9 @@ static const char *Cmd_ExpandCvar(char *cvarterm, int maxaccesslevel, int *newac
 	}
 	else if ( (var = Cvar_FindVar(cvarname)) != NULL )
 	{
-		if (var->restriction <= maxaccesslevel && !((var->flags & CVAR_NOUNSAFEEXPAND) && Cmd_IsInsecure()))
+		//FTESurf P1984: maxaccesslevel is the level of the text being expanded; Cmd_ExecuteString expands
+		//a buffered line before it sets Cmd_ExecLevel, so both are tested.
+		if (var->restriction <= maxaccesslevel && !((var->flags & CVAR_NOUNSAFEEXPAND) && (Cmd_IsInsecure() || maxaccesslevel >= RESTRICT_INSECURE)))
 		{
 			ret = var->string;
 
@@ -2270,7 +2276,7 @@ char *Cmd_ExpandString (const char *data, char *dest, int destlen, int *accessle
 				bestvar = NULL;
 				if ((str = Cmd_ExpandCvar(buf+1+striptrailing, expandcvars?maxaccesslevel:-999, accesslevel, true, &var_length)))
 					bestvar = str;
-				if (expandmacros && (str = TP_MacroString (buf+1+striptrailing, accesslevel, &var_length)))
+				if (expandmacros && (str = TP_MacroString (buf+1+striptrailing, maxaccesslevel, accesslevel, &var_length)))
 					bestvar = str;
 				str = bestvar;
 				if (*data == '}')
@@ -2302,7 +2308,7 @@ char *Cmd_ExpandString (const char *data, char *dest, int destlen, int *accessle
 					buf[i] = 0;
 					if ((str = Cmd_ExpandCvar(buf+striptrailing, expandcvars?maxaccesslevel:-999, accesslevel, false, &var_length)))
 						bestvar = str, best_length=var_length;
-					if (expandmacros && (str = TP_MacroString (buf+striptrailing, accesslevel, &var_length)))
+					if (expandmacros && (str = TP_MacroString (buf+striptrailing, maxaccesslevel, accesslevel, &var_length)))
 						bestvar = str, best_length=var_length;
 				}
 
@@ -3914,7 +3920,8 @@ static const char *If_Token_Term(const char *func, const char **end)
 			var = Cvar_FindVar(com_token);	//for consistancy.
 		if (var)
 		{
-			if ((var->restriction?var->restriction:rcon_level.ival) > Cmd_ExecLevel)
+			if ((var->restriction?var->restriction:rcon_level.ival) > Cmd_ExecLevel ||
+				((var->flags & CVAR_NOUNSAFEEXPAND) && Cmd_IsInsecure()))	//FTESurf P1984: as $ expansion
 			{
 				Con_Printf("Console script attempted to read restricted cvar %s\n", var->name);
 				s2 = "RESTRICTED";
