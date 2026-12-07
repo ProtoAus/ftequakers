@@ -670,10 +670,16 @@ void PF_InitTempStrings(pubprogfuncs_t *prinst)
 	prinst->user.tempstringsize = MAXTEMPBUFFERLEN;
 	prinst->user.tempstringbase = 0;
 	if (prinst->user.tempstringcount >= 2)
-	{
-		base = prinst->AddString(prinst, "", prinst->user.tempstringsize*prinst->user.tempstringcount, false);
-		if (base != prinst->stringtable)	//AddString's answer when its free list looks corrupt
-			prinst->user.tempstringbase = base;
+	{	//a VM block without room ends the engine (Sys_Error) rather than failing, so check first. +256: the allocator's header and rounding
+		unsigned int need = prinst->user.tempstringsize*prinst->user.tempstringcount + 256;
+		if (prinst->stringtablesize >= prinst->stringtablemaxsize || prinst->stringtablemaxsize - prinst->stringtablesize <= need)
+			Con_Printf(CON_WARNING "pr_tempstringcount: no room for %u bytes of tempstrings in this VM; not used\n", need);
+		else
+		{
+			base = prinst->AddString(prinst, "", prinst->user.tempstringsize*prinst->user.tempstringcount, false);
+			if (base != prinst->stringtable)	//AddString's answer when its free list looks corrupt
+				prinst->user.tempstringbase = base;
+		}
 	}
 	prinst->user.tempstringnum = 0;
 }
