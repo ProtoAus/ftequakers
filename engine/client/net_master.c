@@ -3633,7 +3633,7 @@ static int CL_ReadServerInfo(char *msg, enum masterprotocol_e prototype, qboolea
 				details.players[clnum].time = atoi(token);
 				msg = token;
 				token = COM_Parse(token);
-				if (!*token)	//probably q2 response
+				if (!token || !*token)	//probably q2 response (NULL: nothing after the time)
 				{
 					//see if this is actually a Quake2 server.
 					token = strchr(msg+1, '\"');
@@ -3681,7 +3681,6 @@ static int CL_ReadServerInfo(char *msg, enum masterprotocol_e prototype, qboolea
 					}
 					else
 						Q_strncpyz(details.players[clnum].name, token+1, len);
-					details.players[clnum].name[len] = '\0';
 
 					token = strchr(msg+1, '\"');
 					if (!token)
@@ -3693,7 +3692,6 @@ static int CL_ReadServerInfo(char *msg, enum masterprotocol_e prototype, qboolea
 					if (len >= sizeof(details.players[clnum].skin))
 						len = sizeof(details.players[clnum].skin);
 					Q_strncpyz(details.players[clnum].skin, token+1, len);
-					details.players[clnum].skin[len] = '\0';
 
 					token = strchr(msg+1, ' ');
 					if (!token)
@@ -3715,7 +3713,6 @@ static int CL_ReadServerInfo(char *msg, enum masterprotocol_e prototype, qboolea
 							if (len >= sizeof(details.players[clnum].team))
 								len = sizeof(details.players[clnum].team);
 							Q_strncpyz(details.players[clnum].team, token+1, len);
-							details.players[clnum].team[len] = '\0';
 						}
 					}
 				}
