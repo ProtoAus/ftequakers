@@ -2354,8 +2354,11 @@ void CL_PlayDemo_f (void)
 	demoname = Cmd_Argv(1);
 	if (*demoname == '#')
 	{
-		if (Cmd_FromGamecode())
+		if (Cmd_IsInsecure())	//FTESurf: a system path is for the player's own console, not csprogs' localcmd (30) either
+		{
+			Con_Printf("%s: system paths may not be used from gamecode\n", Cmd_Argv(0));
 			return;
+		}
 		CL_PlayDemo(demoname+1, true);
 	}
 	else
