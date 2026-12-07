@@ -1572,6 +1572,12 @@ static void Key_KickOrBan(unsigned int player, qboolean ban)
 		return;
 	}
 #endif
+	if (cls.protocol == CP_NETQUAKE)
+	{	//NetQuake's kick reads a bare number as a name: "kick # <n>" is its player number, from 1. It has no ban by number.
+		if (!ban)
+			Cbuf_AddText(va("\nrcon kick # %u\n", player+1), RESTRICT_LOCAL);
+		return;
+	}
 	if (cl.players[player].userid > 0)
 		Cbuf_AddText(va("\nrcon %s %i%s\n", ban?"ban":"kick", cl.players[player].userid, ban?" QuickBan":""), RESTRICT_LOCAL);
 }
@@ -1719,7 +1725,12 @@ void Key_DefaultLinkClicked(console_t *con, char *text, char *info)
 				))
 			{
 				Con_Footerf(con, true, " ^[Kick\\player\\%i\\action\\kick\\code\\%s^]", player, key_footer.code);
-				Con_Footerf(con, true, " ^[Ban\\player\\%i\\action\\ban\\code\\%s^]", player, key_footer.code);
+#ifndef CLIENTONLY
+				if (sv.active || cls.protocol != CP_NETQUAKE)	//NetQuake has no remote ban by number (Key_KickOrBan)
+#else
+				if (cls.protocol != CP_NETQUAKE)
+#endif
+					Con_Footerf(con, true, " ^[Ban\\player\\%i\\action\\ban\\code\\%s^]", player, key_footer.code);
 			}
 		}
 		else
