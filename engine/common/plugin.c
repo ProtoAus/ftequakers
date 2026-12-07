@@ -42,7 +42,7 @@ cvar_t plug_sbar = CVARD("plug_sbar", "0", "Controls whether plugins are allowed
 #else
 cvar_t plug_sbar = CVARD("plug_sbar", "3", "Controls whether plugins are allowed to draw the hud, rather than the engine (when allowed by csqc). This is typically used to permit the ezhud plugin without needing to bother unloading it.\n=0: never use hud plugins.\n&1: Use hud plugins in deathmatch.\n&2: Use hud plugins in singleplayer/coop.\n=3: Always use hud plugins (when loaded).");
 #endif
-cvar_t plug_loaddefault = CVARD("plug_loaddefault", "1", "0: Load plugins only via explicit plug_load commands\n1: Load built-in plugins and those selected via the package manager\n2: Scan for misc plugins, loading all that can be found, but not built-ins.\n3: Scan for plugins, and then load any built-ins");
+cvar_t plug_loaddefault = CVARFD("plug_loaddefault", "1", CVAR_NOTFROMSERVER, "0: Load plugins only via explicit plug_load commands\n1: Load built-in plugins and those selected via the package manager\n2: Scan for misc plugins, loading all that can be found, but not built-ins.\n3: Scan for plugins, and then load any built-ins");
 
 extern qboolean Plug_Q3_Init(void);
 extern qboolean Plug_Bullet_Init(void);
@@ -1501,9 +1501,19 @@ static qboolean QDECL Plug_MapLog_Query(const char *packagename, const char *map
 void Plug_CloseAll_f(void);
 void Plug_List_f(void);
 void Plug_Close_f(void);
+//FTESurf P1966: plugins are native code, so only the player's own console, configs and menus load or close them
+static qboolean Plug_RefuseInsecure(void)
+{
+	if (!Cmd_IsInsecure())
+		return false;
+	Con_Printf("%s may not be used from gamecode\n", Cmd_Argv(0));
+	return true;
+}
 static void Plug_Load_f(void)
 {
 	char *plugin;
+	if (Plug_RefuseInsecure())
+		return;
 	plugin = Cmd_Argv(1);
 	if (!*plugin)
 	{
@@ -1964,6 +1974,8 @@ void Plug_Close_f(void)
 	plugin_t *plug;
 	char *name = Cmd_Argv(1);
 	char cleaned[MAX_OSPATH];
+	if (Plug_RefuseInsecure())
+		return;
 	if (Cmd_Argc()<2)
 	{
 		Con_Printf("Close which plugin?\n");
@@ -1999,6 +2011,8 @@ void Plug_Close_f(void)
 void Plug_CloseAll_f(void)
 {
 	plugin_t *p;
+	if (Plug_RefuseInsecure())
+		return;
 	if (currentplug)
 		Sys_Error("Plug_CloseAll_f called inside a plugin!\n");
 	while(plugs)

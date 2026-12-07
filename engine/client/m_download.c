@@ -4974,7 +4974,7 @@ void PM_Command_f(void)
 	const char *key;
 	qboolean quiet = false;
 
-	if (Cmd_FromGamecode())
+	if (Cmd_IsInsecure())	//FTESurf P1966: servers and game code alike (csprogs' localcmd is insecure, not gamecode)
 	{
 		Con_Printf("%s may not be used from gamecode\n", Cmd_Argv(0));
 		return;
