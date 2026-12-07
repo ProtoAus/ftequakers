@@ -1209,10 +1209,12 @@ static char *P_GetLine(qboolean ignoresemicolon)
 				break;
 		}
 		if (s - start >= sizeof(line)-1)
-		{
+		{	//that physical line is skipped; the rest of the file is still read
 			Con_Printf("Statement too long\n");
-			part_filetext = start + strlen(start);	//the rest of the file is not read
-			return "";
+			s = strchr(start, '\n');
+			part_filetext = s?s+1:start + strlen(start);
+			text = "";
+			continue;
 		}
 		memcpy(line, start, s - start);
 		line[s - start] = 0;
