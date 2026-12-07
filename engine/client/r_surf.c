@@ -5391,7 +5391,7 @@ void Surf_BuildModelLightmaps (model_t *m)
 				if (lightmap[newfirst+i]->fmt == PTI_E5BGR9)
 					memcpy(dst, src, stop-src);
 				else	//this can happen on older gpus...
-					Con_Printf(CON_WARNING"Unsupported lightmap format. set ^[/r_lightmap_format e5bgr9^]\n");
+					Con_Printf(CON_WARNING"Unsupported lightmap format. set ^[/r_lightmap_format e5bgr9%s^]\n", Cmd_LinkTag(NULL, NULL));
 				break;
 			default:
 				Con_Printf(CON_WARNING"Unsupported input lightmap format\n");

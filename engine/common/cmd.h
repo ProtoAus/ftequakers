@@ -107,6 +107,9 @@ qboolean Cbuf_AddText (const char *text, int level);	//false if refused (bad lev
 qboolean Cmd_OutsideTextSafe (const char *text, qboolean ispath);
 qboolean Cbuf_AddOutsideArg (const char *command, const char *text, qboolean ispath, int level);
 qboolean Cbuf_AddOutsideText (const char *command, const char *text, int level);
+//FTESurf: "\code\<code>" for the engine's own \type\ and / links, or "" if a part couldn't be one argument
+const char *Cmd_LinkCode(void);
+const char *Cmd_LinkTag(const char *part1, const char *part2);
 
 void Cbuf_InsertText (const char *text, int level, qboolean addnl);
 // when a command wants to issue other commands immediately, the text is

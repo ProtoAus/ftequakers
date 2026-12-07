@@ -4742,16 +4742,16 @@ static void Media_RecordFilm_f (void)
 		Con_Printf("\n");
 
 		Con_Printf("Current capture settings:\n");
-		Con_Printf(" ^[/capturedriver %s^]\n", capturedriver.string);
-		Con_Printf(" ^[/capturecodec %s^]\n", capturecodec.string);
-		Con_Printf(" ^[/capturedemowidth %s^]\n", capturewidth.string);
-		Con_Printf(" ^[/capturedemoheight %s^]\n", captureheight.string);
-		Con_Printf(" ^[/capturerate %s^]\n", capturerate.string);
-		Con_Printf(" ^[/capturesound %s^]\n", capturesound.string);
+		Con_Printf(" ^[/capturedriver %s%s^]\n", capturedriver.string, Cmd_LinkTag(capturedriver.string, NULL));
+		Con_Printf(" ^[/capturecodec %s%s^]\n", capturecodec.string, Cmd_LinkTag(capturecodec.string, NULL));
+		Con_Printf(" ^[/capturedemowidth %s%s^]\n", capturewidth.string, Cmd_LinkTag(capturewidth.string, NULL));
+		Con_Printf(" ^[/capturedemoheight %s%s^]\n", captureheight.string, Cmd_LinkTag(captureheight.string, NULL));
+		Con_Printf(" ^[/capturerate %s%s^]\n", capturerate.string, Cmd_LinkTag(capturerate.string, NULL));
+		Con_Printf(" ^[/capturesound %s%s^]\n", capturesound.string, Cmd_LinkTag(capturesound.string, NULL));
 		if (capturesound.value)
 		{
-			Con_Printf(" ^[/capturesoundchannels %s^]\n", capturesoundchannels.string);
-			Con_Printf(" ^[/capturesoundbits %s^]\n", capturesoundbits.string);
+			Con_Printf(" ^[/capturesoundchannels %s%s^]\n", capturesoundchannels.string, Cmd_LinkTag(capturesoundchannels.string, NULL));
+			Con_Printf(" ^[/capturesoundbits %s%s^]\n", capturesoundbits.string, Cmd_LinkTag(capturesoundbits.string, NULL));
 		}
 		return;
 	}

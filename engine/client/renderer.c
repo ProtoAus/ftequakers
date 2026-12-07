@@ -3660,17 +3660,17 @@ static void R_EnumeratedRenderer(void *ctx, const char *devname, const char *out
 	dev = COM_QuotedString(dev, quoteddesc,sizeof(quoteddesc), false);
 
 	if (*outputname)
-		Con_Printf("^[%s (%s, %s)\\type\\/setrenderer %s^]^7: %s%s\n",
+		Con_Printf("^[%s (%s, %s)\\type\\/setrenderer %s%s^]^7: %s%s\n",
 			r->name[0], devname, outputname,	//link text
-			dev,	//link itself.
+			dev, Cmd_LinkTag(dev, NULL),	//link itself.
 			desc, iscurrent?" ^2(current)":"");
 	else if (*devname)
-		Con_Printf("^[%s (%s)\\type\\/setrenderer %s^]^7: %s%s\n",
+		Con_Printf("^[%s (%s)\\type\\/setrenderer %s%s^]^7: %s%s\n",
 			r->name[0], devname,	//link text
-			dev,	//link itself.
+			dev, Cmd_LinkTag(dev, NULL),	//link itself.
 			desc, iscurrent?" ^2(current)":"");
 	else
-		Con_Printf("^[%s\\type\\/setrenderer %s^]^7: %s%s\n", r->name[0], dev, r->description, iscurrent?" ^2(current)":"");
+		Con_Printf("^[%s\\type\\/setrenderer %s%s^]^7: %s%s\n", r->name[0], dev, Cmd_LinkTag(dev, NULL), r->description, iscurrent?" ^2(current)":"");
 }
 
 void R_SetRenderer_f (void)

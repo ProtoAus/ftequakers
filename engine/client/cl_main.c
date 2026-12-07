@@ -5007,7 +5007,7 @@ void CL_ConnectionlessPacket (void)
 			{
 				Cvar_Set(&cl_disconnectreason, va("DTLS is disabled, but server requires it. not connecting\n"));
 				connectinfo.trying = false;
-				Con_Printf("DTLS is disabled, but server requires it. Set ^[/net_enable_dtls 1^] before connecting again.\n");
+				Con_Printf("DTLS is disabled, but server requires it. Set ^[/net_enable_dtls 1%s^] before connecting again.\n", Cmd_LinkTag(NULL, NULL));
 				return;
 			}
 		}
@@ -5186,7 +5186,7 @@ void CL_ConnectionlessPacket (void)
 				connectinfo.time = 0;	//send a new challenge NOW.
 			}
 			else
-				CL_ConnectAbort("Unable to initialise dtls driver. You may need to adjust tls_provider or disable dtls with ^[/net_enable_dtls 0^]\n");	//this is a local issue, and not a result on remote packets.
+				CL_ConnectAbort("Unable to initialise dtls driver. You may need to adjust tls_provider or disable dtls with ^[/net_enable_dtls 0%s^]\n", Cmd_LinkTag(NULL, NULL));	//this is a local issue, and not a result on remote packets.
 #else
 			Con_Printf ("dtlsopened (unsupported)\n");
 #endif

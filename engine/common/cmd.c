@@ -503,6 +503,38 @@ qboolean Cmd_OutsideTextSafe (const char *text, qboolean ispath)
 	}
 	return true;
 }
+/*
+FTESurf: the engine's own \type\ and / console links carry a random code, and keys.c acts on
+those links only with it: text from a server, a player or csprogs can't put a line in the
+console's input. A part of a link that came from elsewhere (a name, a value) gets the code only
+if it could be one argument of one command.
+*/
+const char *Cmd_LinkCode(void)
+{
+	static char code[33];
+#ifdef HAVE_CLIENT
+	if (!*code)
+	{
+		qbyte rnd[16];
+		int i;
+		if (Sys_RandomBytes(rnd, sizeof(rnd)))
+			for (i = 0; i < sizeof(rnd); i++)
+				Q_snprintfz(code+i*2, sizeof(code)-i*2, "%02x", rnd[i]);
+	}
+#endif
+	return code;	//empty if there is none: no such link acts
+}
+const char *Cmd_LinkTag(const char *part1, const char *part2)
+{
+	static char tag[48];
+	if ((part1 && *part1 && !Cmd_OutsideTextSafe(part1, false)) || (part2 && *part2 && !Cmd_OutsideTextSafe(part2, false)))
+		return "";
+	if (!*Cmd_LinkCode())
+		return "";
+	Q_snprintfz(tag, sizeof(tag), "\\code\\%s", Cmd_LinkCode());
+	return tag;
+}
+
 static qboolean Cbuf_AddOutside (const char *command, const char *text, qboolean ispath, qboolean quoted, int level)
 {
 	size_t len;
@@ -1931,9 +1963,9 @@ static void Cmd_AliasList_f (void)
 		if (!num)
 			Con_TPrintf("Alias list:\n");
 		if (cmd->execlevel)
-			Con_Printf(S_COLOR_TRANS"(%2i)(%2i) "S_COLOR_WHITE"^[%s\\type\\/%s^]\n", (int)(cmd->restriction?cmd->restriction:rcon_level.ival), cmd->execlevel, cmd->name, cmd->name);
+			Con_Printf(S_COLOR_TRANS"(%2i)(%2i) "S_COLOR_WHITE"^[%s\\type\\/%s%s^]\n", (int)(cmd->restriction?cmd->restriction:rcon_level.ival), cmd->execlevel, cmd->name, cmd->name, Cmd_LinkTag(cmd->name, NULL));
 		else
-			Con_Printf(S_COLOR_TRANS "(%2i)     "S_COLOR_WHITE"^[%s\\type\\/%s^]\n", (int)(cmd->restriction?cmd->restriction:rcon_level.ival), cmd->name, cmd->name);
+			Con_Printf(S_COLOR_TRANS "(%2i)     "S_COLOR_WHITE"^[%s\\type\\/%s%s^]\n", (int)(cmd->restriction?cmd->restriction:rcon_level.ival), cmd->name, cmd->name, Cmd_LinkTag(cmd->name, NULL));
 		num++;
 	}
 	if (num)
@@ -3334,16 +3366,16 @@ static void Cmd_Apropos_f (void)
 		{
 			COM_QuotedString(var->latched_string, latchedvalue, sizeof(latchedvalue), false);
 			if (d)
-				Con_TPrintf("cvar ^[^2%s\\type\\%s^]: %s (effective %s): ^3%s\n", name,name, latchedvalue, escapedvalue, d);
+				Con_TPrintf("cvar ^[^2%s\\type\\%s%s^]: %s (effective %s): ^3%s\n", name,name,Cmd_LinkTag(name, NULL), latchedvalue, escapedvalue, d);
 			else
-				Con_TPrintf("cvar ^[^2%s\\type\\%s^]: %s (effective %s): ^3no description\n", name,name, latchedvalue, escapedvalue);
+				Con_TPrintf("cvar ^[^2%s\\type\\%s%s^]: %s (effective %s): ^3no description\n", name,name,Cmd_LinkTag(name, NULL), latchedvalue, escapedvalue);
 		}
 		else
 		{
 			if (d)
-				Con_TPrintf("cvar ^[^2%s\\type\\%s^]: %s : ^3%s\n", name,name, escapedvalue, d);
+				Con_TPrintf("cvar ^[^2%s\\type\\%s%s^]: %s : ^3%s\n", name,name,Cmd_LinkTag(name, NULL), escapedvalue, d);
 			else
-				Con_TPrintf("cvar ^[^2%s\\type\\%s^]: %s : ^3no description\n", name,name, escapedvalue);
+				Con_TPrintf("cvar ^[^2%s\\type\\%s%s^]: %s : ^3no description\n", name,name,Cmd_LinkTag(name, NULL), escapedvalue);
 		}
 	}
 
@@ -3358,9 +3390,9 @@ static void Cmd_Apropos_f (void)
 			continue;
 
 		if (d)
-			Con_TPrintf("command ^[^2%s\\type\\%s^]: ^3%s\n", cmd->name,cmd->name, d);
+			Con_TPrintf("command ^[^2%s\\type\\%s%s^]: ^3%s\n", cmd->name,cmd->name,Cmd_LinkTag(cmd->name, NULL), d);
 		else
-			Con_TPrintf("command ^[^2%s\\type\\%s^]: ^3no description\n", cmd->name,cmd->name);
+			Con_TPrintf("command ^[^2%s\\type\\%s%s^]: ^3no description\n", cmd->name,cmd->name,Cmd_LinkTag(cmd->name, NULL));
 	}
 	//FIXME: add aliases.
 }

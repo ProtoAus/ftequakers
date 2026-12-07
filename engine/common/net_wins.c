@@ -238,7 +238,7 @@ static void NET_TLS_Provider_Changed(struct cvar_s *var, char *oldvalue)
 			{
 				if (!found++)
 					Con_Printf("%s: \"%s\" not loaded, valid values are:", var->name, var->string);
-				Con_Printf(" ^[%s\\type\\%s %s^]", cryptolib[i]->drivername, var->name, cryptolib[i]->drivername);
+				Con_Printf(" ^[%s\\type\\%s %s%s^]", cryptolib[i]->drivername, var->name, cryptolib[i]->drivername, Cmd_LinkTag(cryptolib[i]->drivername, NULL));
 			}
 		if (!found)
 			Con_Printf("%s: no tls plugins loaded", var->name);

@@ -1618,6 +1618,14 @@ static qboolean Key_FooterCodeOK(unsigned int player, const char *info)
 	return *key_footer.code && key_footer.player == player && key_footer.userid == cl.players[player].userid &&
 		!strcmp(Info_ValueForKey(info, "code"), key_footer.code);
 }
+//FTESurf: a link that types into the console's input line (Enter runs it as typed) must be one the engine made (Cmd_LinkTag)
+static qboolean Key_LinkTypes(const char *info)
+{
+	if (*Cmd_LinkCode() && !strcmp(Info_ValueForKey(info, "code"), Cmd_LinkCode()))
+		return true;
+	Con_Printf("That link asks to type a command, so it does nothing.\n");
+	return false;
+}
 //FTESurf P1970: may a link's text name a file to play, view or list? No system paths (#), and nothing with a scheme or a package (:).
 static qboolean Key_LinkGamePath(const char *c)
 {
@@ -1835,7 +1843,8 @@ void Key_DefaultLinkClicked(console_t *con, char *text, char *info)
 	c = Info_ValueForKey(info, "type");
 	if (*c)
 	{
-		Key_ConsoleReplace(c);
+		if (Key_LinkTypes(info))
+			Key_ConsoleReplace(c);
 		return;
 	}
 	c = Info_ValueForKey(info, "cmd");
@@ -1930,6 +1939,8 @@ void Key_DefaultLinkClicked(console_t *con, char *text, char *info)
 	if (*text == '/')
 	{
 		int tlen;
+		if (!Key_LinkTypes(info))
+			return;
 		if (!cl_chatmode.ival)
 			text++;	//NQ should generally not bother with the / in commands.
 		tlen = info - text;

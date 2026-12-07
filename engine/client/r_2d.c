@@ -1194,7 +1194,7 @@ int R2D_Font_ListSystemFonts(const char *fname, qofs_t fsize, time_t modtime, vo
 {
 	char tmp[MAX_QPATH];
 	COM_StripExtension(fname, tmp, sizeof(tmp));
-	Con_Printf("^[/gl_font %s^]\n", tmp);
+	Con_Printf("^[/gl_font %s%s^]\n", tmp, Cmd_LinkTag(tmp, NULL));
 	return true;
 }
 #endif
@@ -1271,9 +1271,9 @@ void R2D_Font_Changed(void)
 							if (oldfam)
 								Con_Printf("\n");
 							oldfam = family;
-							Con_Printf("^["S_COLOR_WHITE"%s\\type\\/gl_font %s^]: ", family, family);
+							Con_Printf("^["S_COLOR_WHITE"%s\\type\\/gl_font %s%s^]: ", family, family, Cmd_LinkTag(family, NULL));
 						}
-						Con_Printf(" \t^[%s\\type\\/gl_font %s?style=%s^]", style, family, style);
+						Con_Printf(" \t^[%s\\type\\/gl_font %s?style=%s%s^]", style, family, style, Cmd_LinkTag(family, style));
 					}
 				}
 				if (oldfam)

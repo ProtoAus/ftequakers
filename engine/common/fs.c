@@ -1681,9 +1681,9 @@ static void COM_Path_f (void)
 	if (fs_hidesyspaths.ival)
 	{
 		if (isDedicated)
-			Con_Printf("External paths are hidden, ^[fs_hidesyspaths 0^7 to unhide\\type\\set fs_hidesyspaths 0;path^]\n");
+			Con_Printf("External paths are hidden, ^[fs_hidesyspaths 0^7 to unhide\\type\\set fs_hidesyspaths 0;path%s^]\n", Cmd_LinkTag(NULL, NULL));
 		else
-			Con_Printf("External paths are hidden, ^[click to unhide\\type\\set fs_hidesyspaths 0;path^]\n");
+			Con_Printf("External paths are hidden, ^[click to unhide\\type\\set fs_hidesyspaths 0;path%s^]\n", Cmd_LinkTag(NULL, NULL));
 	}
 
 	if (com_purepaths || fs_puremode)
