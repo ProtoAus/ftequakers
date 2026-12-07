@@ -4598,15 +4598,19 @@ void CL_ConnectionlessPacket (void)
 	int		c;
 	char	adr[MAX_ADR_SIZE];
 
-	MSG_BeginReading (&net_message, msg_nullnetprim);
-	MSG_ReadLong ();        // skip the -1
+	if (net_message.cursize < 4)
+		return;	//FTESurf: shorter than its own header (the rest would be a previous packet's bytes)
 
-	Cmd_TokenizeString(net_message.data+4, false, false);
-
+	//FTESurf: ended before anything reads it as text, the tokenizer included
 	if (net_message.cursize == sizeof(net_message_buffer))
 		net_message.data[sizeof(net_message_buffer)-1] = '\0';
 	else
 		net_message.data[net_message.cursize] = '\0';
+
+	MSG_BeginReading (&net_message, msg_nullnetprim);
+	MSG_ReadLong ();        // skip the -1
+
+	Cmd_TokenizeString(net_message.data+4, false, false);
 
 #ifdef PLUGINS
 	if (Plug_ConnectionlessClientPacket(net_message.data+4, net_message.cursize-4))
@@ -5145,12 +5149,14 @@ void CL_ConnectionlessPacket (void)
 					Con_Printf("%u.%u.%u.%u:%u\n", b[0], b[1], b[2], b[3], b[5]|(b[4]<<8));
 					b+=6;
 				}
-				else if (*b == '/')
-				{
+				else if (*b == '/' && b+19 <= net_message.data+net_message.cursize)
+				{	//FTESurf: the whole 19-byte record is there
 					b+=1;
 					Con_Printf("[%04x:%04x:%04x:%04x:%04x:%04x:%04x:%04x]:%u\n", (b[0]<<8)|b[1], (b[2]<<8)|b[3], (b[4]<<8)|b[5], (b[6]<<8)|b[7], (b[8]<<8)|b[9], (b[10]<<8)|b[11], (b[12]<<8)|b[13], (b[14]<<8)|b[15], b[17]|(b[16]<<8));
 					b+=18;
 				}
+				else
+					break;	//FTESurf: anything else (or a short record) ends it; it looped here forever
 			}
 			return;
 		}
@@ -5432,7 +5438,7 @@ void CL_ReadPacket(void)
 		return;
 
 #ifdef HAVE_DTLS
-	if (*(int *)net_message.data != -1)
+	if (net_message.cursize >= 4 && *(int *)net_message.data != -1)	//FTESurf: a shorter one has no header to read
 		if (NET_DTLS_Decode(cls.sockets))
 			if (!net_message.cursize)
 				return;
@@ -5464,7 +5470,7 @@ void CL_ReadPacket(void)
 	//
 	// remote command packet
 	//
-	if (*(int *)net_message.data == -1)
+	if (net_message.cursize >= 4 && *(int *)net_message.data == -1)
 	{
 		CL_ConnectionlessPacket ();
 		return;
