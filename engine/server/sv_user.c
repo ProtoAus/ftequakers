@@ -4856,7 +4856,8 @@ void SV_DownloadSize_f(void)
 #ifdef MVD_RECORDING
 
 #ifdef HAVE_LEGACY
-void SV_DownloadQueueAdd(client_t *client, const char *name)
+#define SV_DLQUEUE_MAX 32	//FTESurf P2032: demos that may wait in the queue (each one added copies the whole queue)
+qboolean SV_DownloadQueueAdd(client_t *client, const char *name)
 {
 	if (!client->dlqueue)
 	{
@@ -4865,9 +4866,17 @@ void SV_DownloadQueueAdd(client_t *client, const char *name)
 	}
 	else
 	{
+		const char *c;
+		unsigned int queued = 1;
+		for (c = client->dlqueue; *c; c++)
+			if (*c == '\\')
+				queued++;
+		if (queued >= SV_DLQUEUE_MAX)
+			return false;
 		Z_StrCat(&client->dlqueue, "\\");
 		Z_StrCat(&client->dlqueue, name);
 	}
+	return true;
 }
 void SV_DownloadQueueNext(client_t *client)
 {
@@ -4962,7 +4971,11 @@ void SV_DemoDownload_f(void)
 		else if (!(host_client->protocol & PEXT_CHUNKEDDOWNLOADS) || !strncmp(InfoBuf_ValueForKey(&host_client->userinfo, "*client"), "ezQuake", 7))
 		{	//chunked downloads was built around the client being in control (because only it knows which files are needed)
 			//but ezquake never implemented that part
-			SV_DownloadQueueAdd(host_client, va("demos/%s", mvdname));
+			if (!SV_DownloadQueueAdd(host_client, va("demos/%s", mvdname)))
+			{
+				SV_ClientPrintf (host_client, PRINT_HIGH, "Download queue is full (%i demos)\n", SV_DLQUEUE_MAX);
+				break;
+			}
 			continue;
 		}
 #endif
