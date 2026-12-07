@@ -1397,7 +1397,7 @@ qboolean	CL_CheckOrEnqueDownloadFile (const char *filename, const char *localnam
 		Con_TPrintf ("Unable to download %s in record mode.\n", filename);
 #if defined(MVD_RECORDING) && defined(HAVE_SERVER)
 		if (sv_demoAutoRecord.ival)
-			Con_TPrintf ("Note that ^[%s\\cmd\\%s 0\\^] is enabled.\n", sv_demoAutoRecord.name, sv_demoAutoRecord.name);
+			Con_TPrintf ("Note that ^[%s\\type\\%s 0^] is enabled.\n", sv_demoAutoRecord.name, sv_demoAutoRecord.name);	//FTESurf: a click puts the command on the input line (a cmd link sent it to the server)
 #endif
 		return true;
 	}
