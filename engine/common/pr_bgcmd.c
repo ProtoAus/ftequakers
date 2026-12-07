@@ -5053,10 +5053,11 @@ void QCBUILTIN PF_infoadd (pubprogfuncs_t *prinst, struct globalvars_s *pr_globa
 	const char *key = PR_GetStringOfs(prinst, OFS_PARM1);
 	const char *value = PF_VarString(prinst, 2, pr_globals);
 	char temp[8192];
+	int size = min(MAXTEMPBUFFERLEN, (int)sizeof(temp));	//pr_tempstringsize is only a setting
 
-	Q_strncpyz(temp, info, MAXTEMPBUFFERLEN);
+	Q_strncpyz(temp, info, size);
 
-	Info_SetValueForStarKey(temp, key, value, MAXTEMPBUFFERLEN);
+	Info_SetValueForStarKey(temp, key, value, size);
 
 	RETURN_TSTRING(temp);
 }
@@ -5222,8 +5223,8 @@ void QCBUILTIN PF_strconv (pubprogfuncs_t *prinst, struct globalvars_s *pr_globa
 
 	//UTF-8-FIXME: cope with utf+^U etc
 
-	if (len >= MAXTEMPBUFFERLEN)
-		len = MAXTEMPBUFFERLEN-1;
+	if (len >= min(MAXTEMPBUFFERLEN, (int)sizeof(resbuf)))	//pr_tempstringsize is only a setting
+		len = min(MAXTEMPBUFFERLEN, (int)sizeof(resbuf))-1;
 
 	for (i = 0; i < len; i++, string++, result++)	//should this be done backwards?
 	{
