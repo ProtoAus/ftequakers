@@ -8161,24 +8161,10 @@ static void SV_CommandEcho(client_t *c, const char *s)
 	Con_DLPrintf(level, "Client command: %s\n", SV_OutsideText(s, text, sizeof(text)));
 }
 
-static void SV_ExecuteUserCommandBody (const char *s, qboolean fromQC)
+static void SV_ExecuteUserCommandRun (const char *s, qboolean fromQC, qboolean indebt)
 {
 	ucmd_t	*u;
 	client_t *oldhost = host_client;
-	qboolean indebt;
-
-	if (host_client->state < cs_connected)
-		return;
-
-	//FTESurf P2080 D2: in debt, its QC-bound commands are skipped before they are even tokenized...
-	indebt = !fromQC && SV_QCAcctInDebt(SV_QCOwner());
-	if (indebt && !strcmp(s, "drop"))
-		indebt = false;	//leaving is always allowed (or it stays a ghost until the timeout)
-	if (indebt && SV_CommandMayReachQC(s))
-	{
-		SV_QCAcctSkip(SV_QCOwner());
-		return;
-	}
 
 	SV_CommandEcho(SV_QCOwner(), s);	//FTESurf P1998
 
@@ -8216,13 +8202,10 @@ static void SV_ExecuteUserCommandBody (const char *s, qboolean fromQC)
 				}
 				if (!fromQC)
 				{
-					qcacctmark_t m;	//FTESurf P2080 D2
-					SV_QCAcctBegin(&m);
 					if (u->func)
 						u->func();
 					if (host_client->spawned)
 						PR_KrimzonParseCommand(s);
-					SV_QCAcctEnd(&m);
 				}
 				host_client = oldhost;
 				return;
@@ -8234,12 +8217,7 @@ static void SV_ExecuteUserCommandBody (const char *s, qboolean fromQC)
 			}
 			if (!fromQC && !u->noqchandling)
 			{
-				qcacctmark_t m;	//FTESurf P2080 D2
-				qboolean parsed;
-				SV_QCAcctBegin(&m);
-				parsed = PR_KrimzonParseCommand(s);	//KRIMZON_SV_PARSECLIENTCOMMAND has the opportunity to parse out certain commands.
-				SV_QCAcctEnd(&m);
-				if (parsed)
+				if (PR_KrimzonParseCommand(s))	//KRIMZON_SV_PARSECLIENTCOMMAND has the opportunity to parse out certain commands.
 				{
 					host_client = oldhost;
 					return;
@@ -8270,12 +8248,7 @@ static void SV_ExecuteUserCommandBody (const char *s, qboolean fromQC)
 		}
 		if (!fromQC)
 		{
-			qcacctmark_t m;	//FTESurf P2080 D2
-			qboolean parsed;
-			SV_QCAcctBegin(&m);
-			parsed = PR_UserCmd(s);			//Q2 and MVDSV command handling only happens if the engine didn't recognise it.
-			SV_QCAcctEnd(&m);
-			if (parsed)
+			if (PR_UserCmd(s))			//Q2 and MVDSV command handling only happens if the engine didn't recognise it.
 			{
 				host_client = oldhost;
 				return;
@@ -8331,6 +8304,39 @@ static void SV_ExecuteUserCommandBody (const char *s, qboolean fromQC)
 
 	host_client = oldhost;
 	SV_EndRedirect ();
+}
+
+/*FTESurf P2077: everything a client's command costs -- echo, tokenizing, length checks, the QC parse, and the engine
+  command's own body (setinfo, kill, dl...; they ran after the QC's cost was taken, and the engine-only ones were never
+  measured) -- goes on its connection's P2080 account. What is skipped while in debt is unchanged: QC-bound commands,
+  never "drop" or an engine-only one. Measured honest clients use at most 13 ms a second of the 150 ms a second the
+  account earns back (x86-64, nextdl downloads included).*/
+static void SV_ExecuteUserCommandBody (const char *s, qboolean fromQC)
+{
+	qboolean indebt;
+	qcacctmark_t m;
+
+	if (host_client->state < cs_connected)
+		return;
+	if (fromQC)
+	{	//QC asked for it: its cost is on the account of whatever the QC is running for (a client message, or none)
+		SV_ExecuteUserCommandRun(s, true, false);
+		return;
+	}
+
+	//FTESurf P2080 D2: in debt, its QC-bound commands are skipped before they are even tokenized...
+	indebt = SV_QCAcctInDebt(SV_QCOwner());
+	if (indebt && !strcmp(s, "drop"))
+		indebt = false;	//leaving is always allowed (or it stays a ghost until the timeout)
+	if (indebt && SV_CommandMayReachQC(s))
+	{
+		SV_QCAcctSkip(SV_QCOwner());
+		return;
+	}
+
+	SV_QCAcctBegin(&m);
+	SV_ExecuteUserCommandRun(s, false, indebt);
+	SV_QCAcctEnd(&m);
 }
 
 void SV_ExecuteUserCommand (const char *s, qboolean fromQC)
