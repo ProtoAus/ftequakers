@@ -128,6 +128,18 @@ cvar_t r_shadows_sunlm						= CVARD("r_shadows_sunlm", "0 0 0", "FTESurf Patch 1
 cvar_t r_shadows_sundir					= CVARD("r_shadows_sundir", "0 0 -1", "FTESurf Patch 1781: the direction the sun's light travels as the map's lightmap was baked with it (set with r_shadows_sunlm by the hl2 plugin): the live sun's N.L.");
 cvar_t r_shadows_vhvsun					= CVARD("r_shadows_vhvsun", "0 0 0", "FTESurf Patch 1780: on a Strata map, the linear sun a static prop's baked vertex light gains per unit of its .vhv alpha (Strata bakes the sun's direct share there for its cascades to shadow), added where the cascades leave it lit. 0 0 0 = none. The game sets it per map (vbsp_vhvsun x light_environment's sun).");
 cvar_t r_shadows_sunfloor					= CVARD("r_shadows_sunfloor", "0 0 0", "FTESurf Patch 1732: on a map whose lightmap already holds the sun's shadows (Strata env_cascade_light), the lightmap level (sRGB) a dynamic shadow brings a sunlit texel down to -- the sky's ambient share; baked shade below it is left alone. 0 0 0 = off: shadows multiply by r_shadows_color. The game sets it per map.");
+//FTESurf Patch 2230: a map whose lightmap the cascades take the sun out of -- Strata's env_cascade_light (the game's
+//r_shadows_sunfloor) or a baked direct-sun page (the plugin's r_shadows_sunlm). There the world casts and no long throw
+//fades; elsewhere the lightmap holds the world's shadows and only models cast.
+static qboolean Sh_SunFloorMap(void)
+{
+	return r_shadows_sunfloor.vec4[0] + r_shadows_sunfloor.vec4[1] + r_shadows_sunfloor.vec4[2] > 0;
+}
+static qboolean Sh_SunBakedMap(void)
+{
+	return r_shadows_sunfloor.vec4[0] + r_shadows_sunfloor.vec4[1] + r_shadows_sunfloor.vec4[2] > 0 ||
+		r_shadows_sunlm.vec4[0] + r_shadows_sunlm.vec4[1] + r_shadows_sunlm.vec4[2] > 0;
+}
 cvar_t r_shadows_throwfade					= CVARD("r_shadows_throwfade", "0.06", "r_shadows 2 contact-shadow gap fade: fraction of the ortho shadow depth beyond which a caster stops shadowing (stops shadows leaking through floors). Higher = longer reach; 0 = off.");
 //nettest Phase-0 (caster sun-visibility gate) -------------------------------------------------------
 //The fake-SUN pass renders EVERY caster into the sun map regardless of whether the sun actually lights
@@ -3139,6 +3151,19 @@ static int     fs_curslot = -1;		/*cell currently rendering; -1 = not inside the
 static qboolean fs_sunpass;			/*Phase-0: true ONLY while the fake-SUN depth pass renders (distinguishes it from real rtlight depth passes, which also reach Sh_FakeShadowFilter with fs_curslot<0)*/
 static qboolean fs_propshadowpass;	/*Patch 120: true while the PROPSHADOW atlas renders (as opposed to the r_shadows_slots direction atlas).  The two paths disagree about what fs_entbucket means for the sun cell -- see Sh_FakeShadowFilter.*/
 static vec3_t  fs_sundir;			/*Phase-0: direction TOWARD the sun, for the caster sun-visibility gate*/
+//FTESurf Patch 2230: GoldSrc and Quake never shadowed a map's props; on cyberwave its 250 studio props cost 100-150 ms a
+//frame in the sun and lamp cells (and a lamp trace each). Players are the entities with a colormap (playerindex).
+static cvar_t r_shadows_casters = CVARD("r_shadows_casters", "2", "FTESurf Patch 2230: which models cast r_shadows 2 sun and lamp shadows (brush entities follow r_shadows_bmodels either way). 0 = every model. 1 = players only. 2 = automatic: players only on a GoldSrc map (GoldSrc never shadowed its props), every model elsewhere.");
+static qboolean Sh_CastersPlayersOnly(void)
+{
+	if (r_shadows_casters.ival == 1)
+		return true;
+	return r_shadows_casters.ival == 2 && r_worldentity.model && r_worldentity.model->fromgame == fg_halflife;
+}
+static qboolean Sh_CasterDropped(const entity_t *e)
+{
+	return e->playerindex < 0 && !(e->model && e->model->type == mod_brush) && Sh_CastersPlayersOnly();
+}
 //BY-CONE lamp casting: during a LAMP cell's caster depth pass, admit ANY visedict whose origin sits
 //inside that lamp's cone -- not just the one prop the clusterer assigned it to.  So a caster near two
 //lamps casts into both (multiple projections), and any model that walks into an existing cone casts
@@ -3189,6 +3214,8 @@ static void Sh_BucketIdToDir(int id, vec3_t out)
 int Sh_FakeShadowFilter(int visedictindex)
 {
 	int base;
+	if (fs_sunpass && (unsigned)visedictindex < (unsigned)cl_numvisedicts && Sh_CasterDropped(&cl_visedicts[visedictindex]))
+		return 0;	//FTESurf Patch 2230
 	if (fs_curslot < 0 || fs_slotcount <= 1)
 		base = 1;	/*not our pass (rtlight/cascade/single), or legacy single-direction: everything casts*/
 	else if (fs_curslot == FS_WORLDSLOT)
@@ -3726,11 +3753,12 @@ static cvar_t r_shadows_livefold = CVARD("r_shadows_livefold", "1", "FTESurf Pat
 static cvar_t r_shadows_worldcast;
 //FTESurf Patch 1919: the same, whatever r_shadows_livefold says -- vertexlit.glsl adds the live sun to a model that takes the
 //cascades either way, so a Source lighting state (gl_alias.c R_ModelSrcLight) must leave the sun out then
+static qboolean Sh_SunWorldMesh(void);
 qboolean Sh_LiveSunCascades(void)
 {
 	extern cvar_t r_shadows, r_shadows_sunlm, r_shadows_sunfloor, r_shadows_propselfshadow;
 	return r_shadows.value == 2 && r_shadows_cascades.ival > 1 && r_shadows_slots.ival <= 1 &&
-		r_shadows_worldcast.ival && r_shadows_propselfshadow.ival &&
+		r_shadows_propselfshadow.ival && Sh_SunWorldMesh() &&	//Patch 2230: the world the shaders' live sun needs (info.x 1)
 		r_shadows_sunfloor.vec4[0] + r_shadows_sunfloor.vec4[1] + r_shadows_sunfloor.vec4[2] > 0 &&
 		r_shadows_sunlm.vec4[0] + r_shadows_sunlm.vec4[1] + r_shadows_sunlm.vec4[2] > 0;
 }
@@ -4109,11 +4137,12 @@ static void Sh_CascadeClip(dlight_t *l, const vec3_t org, float radius, float od
 //when none were drawn (the caller's slot state is then the single map's)
 static qboolean Sh_GenerateCascadeAtlas(dlight_t *l, int cascades, int txsize, int atlas)
 {
-	qboolean nothrowfade = (r_shadows_sunfloor.vec4[0] + r_shadows_sunfloor.vec4[1] + r_shadows_sunfloor.vec4[2] > 0);
-	//FTESurf Patch 1765: the world casts only on a cascade map (r_shadows_sunfloor: Strata's env_cascade_light), whose
-	//shadow only takes the sun out down to the floor; elsewhere the lightmap holds the world's shadows and Source's
-	//dynamic ones are models' alone, so the world drawn here would darken them twice
+	qboolean nothrowfade = Sh_SunBakedMap();
+	//FTESurf Patch 1765: the world casts only where a shadow just takes the sun out (Patch 2230: Sh_SunBakedMap); elsewhere
+	//the lightmap holds the world's shadows and Source's dynamic ones are models' alone, so the world would darken them twice
 	qboolean worldcast = nothrowfade && Sh_SunWorldMesh();
+	if (!worldcast && !Sh_SunFloorMap())
+		nothrowfade = false;	//Patch 2230: a sun-page map whose world is not cast (r_shadows_worldcast 0) keeps the fade
 	int inset = 16;	/*same proven margin as the direction atlas: wider than the PCF tap radius so cells can't bleed*/
 	int s, restorefbo = 0;
 	int cx, cy, csize, smsize;
@@ -4372,7 +4401,14 @@ static qboolean Sh_GenerateCascadeAtlas(dlight_t *l, int cascades, int txsize, i
 			//Patch 1765: none on a map whose lightmap holds the sun's shadows (r_shadows_sunfloor): a shadow there only
 			//brings a sunlit texel down to the floor, so it cannot darken twice, and Strata fades no long throw.
 			//FTESurf Patch 1918: w = 1/(2 x the depth range), r_shadows_bias's step in this cascade's depth (sys/pcf.h CASCADE_ZUNBIAS)
-			vec4_t info = {0, nothrowfade ? 0 : r_shadows_distance.value / r_shadow_orthodepth, 1, 0.5f / max(1, r_shadow_orthodepth)};
+			//FTESurf Patch 2230: x = the world is in this cascade: 1 on an env_cascade_light map (the vmt shaders' live sun
+			//replaces the baked one, as Strata's does), 2 on a map with only a sun page (the cascades take its baked sun out:
+			//surf_colin_blaster_69000's live sun was 1.35x its bake, a bright disc as far as the cascades reach).
+			//The throw fade's reach is along the sun, so a low sun cut casters short: ahop_coast's 15 degree sun dropped a
+			//barrel's shadow halfway and a player's above the knees. Divided by the sun's steepness it is a height instead.
+			float steep = max(fabs(l->axis[0][2]), 0.25f);
+			vec4_t info = {worldcast ? (Sh_SunFloorMap() ? 1 : 2) : 0,
+				nothrowfade ? 0 : r_shadows_distance.value / r_shadow_orthodepth / steep, 1, 0.5f / max(1, r_shadow_orthodepth)};
 			GLBE_SetFakeShadowSlotInfo(s, info);
 		}
 
@@ -4486,9 +4522,11 @@ static void Sh_SkyroomCascades(dlight_t *l, int cascades, int txsize)
 {
 	shskycascades_t *sc = &sh_skycascadeset[Sh_PortalTree()];
 	int atlas = sc == sh_skycascadeset ? 3 : 9;
-	qboolean nothrowfade = (r_shadows_sunfloor.vec4[0] + r_shadows_sunfloor.vec4[1] + r_shadows_sunfloor.vec4[2] > 0);
+	qboolean nothrowfade = Sh_SunBakedMap();
 	qboolean worldcast = nothrowfade && Sh_SunWorldMesh();
 	float outer = max(64.0f, r_shadows_cascade_dist.value);
+	if (!worldcast && !Sh_SunFloorMap())
+		nothrowfade = false;	//Patch 2230, as Sh_GenerateCascadeAtlas
 	float ratio = bound(1.5f, r_shadows_cascade_ratio.value, 8.0f);
 	float nearest = R_SunCascadeRadius(outer, ratio, cascades, 0);
 	uploadfmt_t fmt = Sh_ShadowDepthFormat();
@@ -5272,6 +5310,7 @@ static void Sh_GeneratePropShadowsAtlas(dlight_t *l, int fulltexsize)
 	uploadfmt_t fmt;
 	vec4_t cell;
 	int i, npc;
+	qboolean playersonly;
 	RSpeedLocals();	//nettest: splits Shadow generation into classify vs entdraw
 	//PER-LIGHT cells: each atlas cell is a shadowmap attached to a LIGHT, and EVERY in-shade prop near that
 	//light renders into it -- so the cell budget limits active LIGHTS, not props.  A room full of props
@@ -5355,6 +5394,7 @@ static void Sh_GeneratePropShadowsAtlas(dlight_t *l, int fulltexsize)
 
 	//--- collect EVERY in-shade, lamp-lit prop (they get grouped by lamp below) ---
 	npc = 0;
+	playersonly = Sh_CastersPlayersOnly();
 	//Patch 120c: the `&& sh_nummaplights` that used to sit here moved DOWN to just before the lamp
 	//range gate.  The loop body now also produces the per-caster sun-shade fraction, which a map with
 	//no lamps at all still needs -- with the guard up here that map classified nothing and every model
@@ -5374,6 +5414,8 @@ static void Sh_GeneratePropShadowsAtlas(dlight_t *l, int fulltexsize)
 			continue;
 		if (ent->model->engineflags & MDLF_FLAME)
 			continue;
+		if (playersonly && Sh_CasterDropped(ent))
+			continue;	//FTESurf Patch 2230: no lamp cell or trace for a caster the depth pass drops
 		dbg_alias++;
 		VectorSubtract(ent->origin, r_origin, d);
 		camdist = DotProduct(d, d);
@@ -7647,6 +7689,7 @@ void Sh_RegisterCvars(void)
 	Cvar_Register (&r_shadows_sunlm,					REALTIMELIGHTING);	//FTESurf Patch 1781
 	Cvar_Register (&r_shadows_sundir,					REALTIMELIGHTING);	//FTESurf Patch 1781
 	Cvar_Register (&r_shadows_worldcast,				REALTIMELIGHTING);	//FTESurf Patch 1765
+	Cvar_Register (&r_shadows_casters,					REALTIMELIGHTING);	//FTESurf Patch 2230
 	Cvar_Register (&r_shadows_propselfshadow,			REALTIMELIGHTING);
 	Cvar_Register (&r_shadows_cascade_res,				REALTIMELIGHTING);
 	Cvar_Register (&r_shadows_skyroomrate,				REALTIMELIGHTING);	//FTESurf Patch 1880

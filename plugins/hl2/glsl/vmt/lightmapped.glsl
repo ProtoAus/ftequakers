@@ -26,7 +26,6 @@
 !!cvar3f r_shadows_color=0.5 0.5 0.5
 !!cvar3f r_shadows_sunfloor=0 0 0
 !!cvar3f r_shadows_sunlm=0 0 0
-!!cvarf r_shadows_worldcast=1
 !!cvarf hl2_sungate=8
 !!cvar3f r_shadows_sundir=0 0 -1
 !!cvarf gl_overbright
@@ -263,7 +262,6 @@ uniform float cvar_r_renderscale;
 	uniform vec3 cvar_r_shadows_sunfloor;
 #endif
 	uniform vec3 cvar_r_shadows_sunlm;		//FTESurf Patch 1781
-	uniform float cvar_r_shadows_worldcast;	//the live sun needs the world in the cascades
 	uniform float cvar_hl2_sungate;	//FTESurf Patch 1813
 #if defined(FAKESHADOWS) && defined(FAKESHADOWS_CASCADE) && FAKESHADOWS_COUNT > 1
 	//FTESurf Patch 1813: the least lit of 8 taps r texels out in the tightest cascade holding the pixel (1: no cascade shadow
@@ -447,7 +445,7 @@ uniform float cvar_r_renderscale;
 			sun *= clamp(shlit, 0.0, 1.0);	//a shadow takes the baked sun out where the live sun is not drawn (worldcast 0, one map)
 		#endif
 		#ifdef FAKESHADOWS_CASCADE
-			if (cvar_r_shadows_worldcast > 0.0 && l_fakeshadowinfo[0].z > 0.5)
+			if (abs(l_fakeshadowinfo[0].x - 1.0) < 0.5 && l_fakeshadowinfo[0].z > 0.5)	//FTESurf Patch 2230: 1 = world cast, live sun
 			{
 				vec4 swc = l_fakeshadowworld[FAKESHADOWS_SUNCELLS-1] * vec4(shwpos, 1.0);
 				vec3 swe = abs((swc.xyz/swc.w + vec3(1.0)) * 0.5 - vec3(0.5));

@@ -33,7 +33,6 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "!!cvar3f r_shadows_color=0.5 0.5 0.5\n"
 "!!cvar3f r_shadows_sunfloor=0 0 0\n"
 "!!cvar3f r_shadows_sunlm=0 0 0\n"
-"!!cvarf r_shadows_worldcast=1\n"
 "!!cvarf hl2_sungate=8\n"
 "!!cvar3f r_shadows_sundir=0 0 -1\n"
 "!!cvarf gl_overbright\n"
@@ -270,7 +269,6 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "uniform vec3 cvar_r_shadows_sunfloor;\n"
 "#endif\n"
 "uniform vec3 cvar_r_shadows_sunlm;  //FTESurf Patch 1781\n"
-"uniform float cvar_r_shadows_worldcast; //the live sun needs the world in the cascades\n"
 "uniform float cvar_hl2_sungate; //FTESurf Patch 1813\n"
 "#if defined(FAKESHADOWS) && defined(FAKESHADOWS_CASCADE) && FAKESHADOWS_COUNT > 1\n"
 //FTESurf Patch 1813: the least lit of 8 taps r texels out in the tightest cascade holding the pixel (1: no cascade shadow
@@ -454,7 +452,7 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "sun *= clamp(shlit, 0.0, 1.0); //a shadow takes the baked sun out where the live sun is not drawn (worldcast 0, one map)\n"
 "#endif\n"
 "#ifdef FAKESHADOWS_CASCADE\n"
-"if (cvar_r_shadows_worldcast > 0.0 && l_fakeshadowinfo[0].z > 0.5)\n"
+"if (abs(l_fakeshadowinfo[0].x - 1.0) < 0.5 && l_fakeshadowinfo[0].z > 0.5) //FTESurf Patch 2230: 1 = world cast, live sun\n"
 "{\n"
 "vec4 swc = l_fakeshadowworld[FAKESHADOWS_SUNCELLS-1] * vec4(shwpos, 1.0);\n"
 "vec3 swe = abs((swc.xyz/swc.w + vec3(1.0)) * 0.5 - vec3(0.5));\n"
@@ -885,7 +883,6 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "!!cvar3f r_shadows_color=0.5 0.5 0.5\n"
 "!!cvar3f r_shadows_sunfloor=0 0 0\n"
 "!!cvar3f r_shadows_sunlm=0 0 0\n"
-"!!cvarf r_shadows_worldcast=1\n"
 "!!cvarf hl2_sungate=8\n"
 "!!cvar3f r_shadows_sundir=0 0 -1\n"
 "!!cvarf gl_overbright\n"
@@ -1082,7 +1079,6 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "uniform vec3 cvar_r_shadows_sunfloor;\n"
 "#endif\n"
 "uniform vec3 cvar_r_shadows_sunlm;  //FTESurf Patch 1781\n"
-"uniform float cvar_r_shadows_worldcast; //the live sun needs the world in the cascades\n"
 "uniform float cvar_hl2_sungate; //FTESurf Patch 1813\n"
 "#if defined(FAKESHADOWS) && defined(FAKESHADOWS_CASCADE) && FAKESHADOWS_COUNT > 1\n"
 //FTESurf Patch 1813: the least lit of 8 taps r texels out in the tightest cascade holding the pixel (1: no cascade shadow
@@ -1233,7 +1229,7 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "sun *= clamp(shlit, 0.0, 1.0); //a shadow takes the baked sun out where the live sun is not drawn (worldcast 0, one map)\n"
 "#endif\n"
 "#ifdef FAKESHADOWS_CASCADE\n"
-"if (cvar_r_shadows_worldcast > 0.0 && l_fakeshadowinfo[0].z > 0.5)\n"
+"if (abs(l_fakeshadowinfo[0].x - 1.0) < 0.5 && l_fakeshadowinfo[0].z > 0.5) //FTESurf Patch 2230: 1 = world cast, live sun\n"
 "{\n"
 "vec4 swc = l_fakeshadowworld[FAKESHADOWS_SUNCELLS-1] * vec4(shwpos, 1.0);\n"
 "vec3 swe = abs((swc.xyz/swc.w + vec3(1.0)) * 0.5 - vec3(0.5));\n"
@@ -1607,7 +1603,6 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "!!cvar3f r_shadows_vhvsun=0 0 0\n"
 "!!cvar3f r_shadows_sunlm=0 0 0\n"
 "!!cvar3f r_shadows_sundir=0 0 -1\n"
-"!!cvarf r_shadows_worldcast=1\n"
 "!!cvarf r_autoexposure_sky=1\n"
 
 // envmaps only
@@ -1713,7 +1708,6 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "varying vec3 lsun_v; //the vertex stage's directional term, which the live sun replaces\n"
 "uniform vec3 cvar_r_shadows_sundir;\n"
 "uniform vec3 cvar_r_shadows_sunlm;\n"
-"uniform float cvar_r_shadows_worldcast;\n"
 "#endif\n"
 
 //FTESurf Patch 1919: Source's VertexLitGeneric lighting, from Valve's SDK 2013 shaders, when e_srclight[0].w is set (gl_alias.c
@@ -2236,7 +2230,7 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "const bool srcon = false, srcsun = true;\n"
 "#endif\n"
 "#if defined(LIVESUN) && defined(FAKESHADOWS_CASCADE)\n"
-"if (cvar_r_shadows_sunlm.r + cvar_r_shadows_sunlm.g + cvar_r_shadows_sunlm.b > 0.0 && cvar_r_shadows_worldcast > 0.0 &&\n"
+"if (cvar_r_shadows_sunlm.r + cvar_r_shadows_sunlm.g + cvar_r_shadows_sunlm.b > 0.0 && abs(l_fakeshadowinfo[0].x - 1.0) < 0.5 && //P2230\n"
 "l_fakeshadowinfo[0].z > 0.5 && e_noshadowrecv < 0.5 && srcsun) //FTESurf Patch 1919\n"
 "{ //FTESurf Patch 1783\n"
 "lsunlive = 1.0;\n"

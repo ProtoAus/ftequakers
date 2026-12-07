@@ -196,7 +196,7 @@ extern cvar_t *hl2_dither_force;	//FTESurf Patch 174, likewise
 cvar_t *hl2_texdiag;	//FTESurf build 11: the engine's r_texdiag, borrowed -- see VBSP_GenerateMaterials.
 							//Patch 239 dropped `static`: img_vtf.c reports the per-file image format under it.
 static cvar_t *hl2_propdist;	//FTESurf Patch 193: default draw distance for props that declare no fade -- see VBSP_PrepareFrame.
-static cvar_t *vbsp_r_shadows, *vbsp_r_shadows_distance, *vbsp_r_shadows_cascades, *vbsp_r_shadows_cascade_dist, *vbsp_r_shadows_slots, *vbsp_r_shadows_sunfloor;	//FTESurf Patch 1760/1762: the engine's
+static cvar_t *vbsp_r_shadows, *vbsp_r_shadows_distance, *vbsp_r_shadows_cascades, *vbsp_r_shadows_cascade_dist, *vbsp_r_shadows_slots, *vbsp_r_shadows_sunfloor, *vbsp_r_shadows_sunlm, *vbsp_r_shadows_worldcast;	//FTESurf Patch 1760/1762: the engine's
 static cvar_t *hl2_detail;	//FTESurf Patch 1038: detail props (grass) -- see VBSP_DetailBuild.
 cvar_t *hl2_rigidprops;			//FTESurf Patch 230: read by Mod_LoadHL2Model in mod_hl2.c, registered here with the rest.
 
@@ -10845,8 +10845,10 @@ static qboolean VBSP_CullBox (vec3_t mins, vec3_t maxs)
 //out of the view's PVS still shadows what is in it -- elsewhere the lightmap holds the world's shadows and such a
 //caster would shadow through floors and ceilings.  Valid after VBSP_ShadowCasterInReach has looked the cvars up.
 static qboolean VBSP_CascadeMap (void)
-{
-	return vbsp_r_shadows_sunfloor && vbsp_r_shadows_sunfloor->vec4[0] + vbsp_r_shadows_sunfloor->vec4[1] + vbsp_r_shadows_sunfloor->vec4[2] > 0;
+{	//FTESurf Patch 2230: or a sun-page map (r_shadows_sunlm) whose world casts (gl_shadow.c Sh_SunBakedMap, r_shadows_worldcast)
+	return (vbsp_r_shadows_sunfloor && vbsp_r_shadows_sunfloor->vec4[0] + vbsp_r_shadows_sunfloor->vec4[1] + vbsp_r_shadows_sunfloor->vec4[2] > 0) ||
+		(vbsp_r_shadows_sunlm && vbsp_r_shadows_sunlm->vec4[0] + vbsp_r_shadows_sunlm->vec4[1] + vbsp_r_shadows_sunlm->vec4[2] > 0 &&
+		 vbsp_r_shadows_worldcast && vbsp_r_shadows_worldcast->ival);
 }
 //FTESurf Patch 1889: the reach before a caster's own radius is added; false when no caster is in reach at all
 static qboolean VBSP_ShadowReachBase (float *base)
@@ -10859,6 +10861,8 @@ static qboolean VBSP_ShadowReachBase (float *base)
 		vbsp_r_shadows_cascade_dist = cvarfuncs->GetNVFDG("r_shadows_cascade_dist", NULL, 0, NULL, NULL);
 		vbsp_r_shadows_slots = cvarfuncs->GetNVFDG("r_shadows_slots", NULL, 0, NULL, NULL);
 		vbsp_r_shadows_sunfloor = cvarfuncs->GetNVFDG("r_shadows_sunfloor", NULL, 0, NULL, NULL);
+		vbsp_r_shadows_sunlm = cvarfuncs->GetNVFDG("r_shadows_sunlm", NULL, 0, NULL, NULL);
+		vbsp_r_shadows_worldcast = cvarfuncs->GetNVFDG("r_shadows_worldcast", NULL, 0, NULL, NULL);
 	}
 	if (!vbsp_r_shadows || vbsp_r_shadows->ival != 2 || !vbsp_r_shadows_distance)
 		return false;

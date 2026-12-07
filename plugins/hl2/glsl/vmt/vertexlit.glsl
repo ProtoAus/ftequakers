@@ -27,7 +27,6 @@
 !!cvar3f r_shadows_vhvsun=0 0 0
 !!cvar3f r_shadows_sunlm=0 0 0
 !!cvar3f r_shadows_sundir=0 0 -1
-!!cvarf r_shadows_worldcast=1
 !!cvarf r_autoexposure_sky=1
 
 // envmaps only
@@ -133,7 +132,6 @@ uniform float cvar_r_autoexposure_sky;	//FTESurf Patch 1811: Source exposes the 
 	varying vec3 lsun_v;	//the vertex stage's directional term, which the live sun replaces
 	uniform vec3 cvar_r_shadows_sundir;
 	uniform vec3 cvar_r_shadows_sunlm;
-	uniform float cvar_r_shadows_worldcast;
 #endif
 
 //FTESurf Patch 1919: Source's VertexLitGeneric lighting, from Valve's SDK 2013 shaders, when e_srclight[0].w is set (gl_alias.c
@@ -656,7 +654,7 @@ uniform float cvar_r_autoexposure_sky;	//FTESurf Patch 1811: Source exposes the 
 		const bool srcon = false, srcsun = true;
 	#endif
 	#if defined(LIVESUN) && defined(FAKESHADOWS_CASCADE)
-		if (cvar_r_shadows_sunlm.r + cvar_r_shadows_sunlm.g + cvar_r_shadows_sunlm.b > 0.0 && cvar_r_shadows_worldcast > 0.0 &&
+		if (cvar_r_shadows_sunlm.r + cvar_r_shadows_sunlm.g + cvar_r_shadows_sunlm.b > 0.0 && abs(l_fakeshadowinfo[0].x - 1.0) < 0.5 &&	//P2230
 			l_fakeshadowinfo[0].z > 0.5 && e_noshadowrecv < 0.5 && srcsun)	//FTESurf Patch 1919
 		{	//FTESurf Patch 1783
 			lsunlive = 1.0;
