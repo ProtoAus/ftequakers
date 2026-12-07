@@ -10770,7 +10770,7 @@ void CLNQ_ParseServerMessage (void)
 				MSG_ReadString();
 			else
 			{
-				strcpy(cl.players[u].name, MSG_ReadString());
+				Q_strncpyz(cl.players[u].name, MSG_ReadString(), sizeof(cl.players[u].name));
 				if (*cl.players[u].name)
 					cl.players[u].userid = u+1;
 				InfoBuf_SetValueForKey(&cl.players[u].userinfo, "name", cl.players[u].name);
