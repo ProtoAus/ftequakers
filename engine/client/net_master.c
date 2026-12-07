@@ -3410,6 +3410,26 @@ static void CL_ReadPingList(void)
 	}
 }
 
+//true when we sent the matching request to this address: a list request (MT_MASTERUDP), a status request (MT_SINGLE),
+//or a broadcast, whose replies come from each lan server on the port it went to (MT_BCAST)
+static qboolean Master_SentTo(netadr_t *from, enum mastertype_e type)
+{
+	master_t *mast;
+	for (mast = master; mast; mast = mast->next)
+	{
+		if (mast->mastertype != type)
+			continue;
+		if (type == MT_BCAST)
+		{
+			if (mast->adr.type == from->type && mast->adr.port == from->port && NET_ClassifyAddress(from, NULL) <= ASCOPE_LAN)
+				return true;
+		}
+		else if (NET_CompareAdr(&mast->adr, from))
+			return true;
+	}
+	return false;
+}
+
 //we got told about a server, parse it's info
 static int CL_ReadServerInfo(char *msg, enum masterprotocol_e prototype, qboolean favorite)
 {
@@ -3427,6 +3447,8 @@ static int CL_ReadServerInfo(char *msg, enum masterprotocol_e prototype, qboolea
 
 	if (!info)	//not found...
 	{
+		if (!favorite && !Master_SentTo(&net_from, MT_SINGLE) && !Master_SentTo(&net_from, MT_BCAST))
+			return false;	//not a server we listed or asked
 		if (atoi(Info_ValueForKey(msg, "sv_punkbuster")))
 			return false;	//never add servers that require punkbuster. :(
 //		if (atoi(Info_ValueForKey(msg, "sv_pure")))
@@ -3803,6 +3825,9 @@ void CL_MasterListParse(netadrtype_t adrtype, int type, qboolean slashpad)
 	int i;
 
 	char madr[MAX_ADR_SIZE];
+
+	if (!Master_SentTo(&net_from, MT_MASTERUDP))
+		return;	//only from a master we asked for a list
 
 	switch(adrtype)
 	{
