@@ -103,6 +103,7 @@ void *zlib_handle;
 #ifdef DYNAMIC_ZLIB
 	static int (ZEXPORT *qinflateEnd) (z_streamp strm) ZSTATIC(inflateEnd);
 	static int (ZEXPORT *qinflate) (z_streamp strm, int flush) ZSTATIC(inflate);
+	static int (ZEXPORT *qinflateReset) (z_streamp strm) ZSTATIC(inflateReset);
 	static int (ZEXPORT *qinflateInit2_) (z_streamp strm, int  windowBits,
 										  const char *version, int stream_size) ZSTATIC(inflateInit2_);
 	//static z_crc_t (ZEXPORT *qcrc32)   (uLong crc, const Bytef *buf, uInt len) ZSTATIC(crc32);
@@ -112,6 +113,7 @@ void *zlib_handle;
 #else
 	#define qinflateEnd		inflateEnd
 	#define qinflate		inflate
+	#define qinflateReset	inflateReset
 	#define qinflateInit2_	inflateInit2_
 	#define qdeflateEnd		deflateEnd
 	#define qdeflate		deflate
@@ -132,6 +134,7 @@ qboolean LibZ_Init(void)
 	{
 		{(void*)&qinflateEnd,		"inflateEnd"},
 		{(void*)&qinflate,			"inflate"},
+		{(void*)&qinflateReset,		"inflateReset"},
 		{(void*)&qinflateInit2_,	"inflateInit2_"},
 		{(void*)&qdeflateEnd,		"deflateEnd"},
 		{(void*)&qdeflate,			"deflate"},
@@ -443,166 +446,159 @@ static qboolean QDECL FS_GZ_Dec_Close(vfsfile_t *f)
 	Z_Free(n);
 	return true;
 }
+//bytes of n->in a whole member header takes; 0 while it is incomplete, -1 if it is not one
+static int FS_GZ_Dec_Header(vf_gz_dec_t *n)
+{
+	gzheader_t *header = (gzheader_t*)n->in;
+	int ofs = sizeofgzheader_t;
+	if (ofs > n->inlen)
+		return 0;
+	if (header->ident1 != 0x1f || header->ident2 != 0x8b || header->cm != 8 || header->flags & GZ_RESERVED)
+		return -1;	//ERROR
+	if (header->flags & GZ_FEXTRA)
+	{
+		if (ofs+2 > n->inlen)
+			return 0;
+		ofs += 2 + ((n->in[ofs]<<0) | (n->in[ofs+1]<<8));	//read little endian
+		if (ofs > n->inlen)
+			return 0;
+	}
+	if (header->flags & GZ_FNAME)
+		do {
+			if (ofs+1 > n->inlen)
+				return 0;
+		} while(n->in[ofs++]);
+	if (header->flags & GZ_FCOMMENT)
+		do {
+			if (ofs+1 > n->inlen)
+				return 0;
+		} while(n->in[ofs++]);
+	if (header->flags & GZ_FHCRC)
+	{
+		ofs += 2;
+		if (ofs > n->inlen)
+			return 0;
+	}
+	return ofs;
+}
+/*FTESurf: one loop over the stream's members. It called itself for every header, trailer and member, as deep as one
+  write's members went (download threads have about 1 MiB of stack); did not reset inflate between members, so a
+  second never decoded; and gathered a header or trailer at the start of n->in rather than after what it held.*/
 static int QDECL FS_GZ_Dec_Write(vfsfile_t *f, const void *buffer, int len)
 {
-	int ret;
 	vf_gz_dec_t *n = (vf_gz_dec_t*)f;
+	const qbyte *in = buffer;
+	int left = len, ret = Z_OK;
 
-	if (n->headerparsed != 1)
+	if (len < 0)
+		return -1;
+	while (left > 0)
 	{
-		qofs_t ofs = 0;
-		gzheader_t *header;
-		int chunk;
-		if (len > sizeof(n->in) - n->inlen)
-			chunk = sizeof(n->in) - n->inlen;
-		else
-			chunk = len;
-		memmove(n->in, buffer, chunk);
-		n->inlen += chunk;
-
-		if (n->headerparsed == 2)
-		{
-			if (n->inlen >= 8)
+		if (n->headerparsed != 1)
+		{	//a member's header (false), or the previous member's 8-byte trailer (2), gathered in n->in
+			int chunk = min(left, (int)sizeof(n->in) - n->inlen), used;
+			memcpy(n->in + n->inlen, in, chunk);
+			n->inlen += chunk;
+			if (n->headerparsed == 2)
 			{
-				//unsigned int crc = (n->in[0]<<0) | (n->in[1]<<8) | (n->in[2]<<16) | (n->in[3]<<24);
-				unsigned int isize = (n->in[4]<<0) | (n->in[5]<<8) | (n->in[6]<<16) | (n->in[7]<<24);
-				if (n->strm.total_out != isize)
-					return -1;	//the file we just received decoded to a different length (yay, concat...).
-				//FIXME: validate the decoded crc
-				n->headerparsed = false;
-				n->strm.total_in = 0;
-				n->strm.total_out = 0;
-				len = n->inlen - 8;
-				n->inlen = 0;
-				if (FS_GZ_Dec_Write(f, n->in + 8, len) != len)
-					return -1;	//FIXME: make non-fatal somehow
-				return chunk;
+				used = 0;
+				if (n->inlen >= 8)
+				{
+					//unsigned int crc = (n->in[0]<<0) | (n->in[1]<<8) | (n->in[2]<<16) | (n->in[3]<<24);
+					unsigned int isize = (n->in[4]<<0) | (n->in[5]<<8) | (n->in[6]<<16) | ((unsigned int)n->in[7]<<24);
+					if ((n->strm.total_out & 0xffffffffu) != isize)
+						return -1;	//the member we just received decoded to a different length
+					//FIXME: validate the decoded crc
+					if (qinflateReset(&n->strm) != Z_OK)
+						return -1;
+					used = 8;
+				}
 			}
-			return chunk;
+			else
+				used = FS_GZ_Dec_Header(n);
+			if (used < 0)
+				return -1;
+			if (!used)
+			{
+				if (n->inlen == sizeof(n->in))
+					return -1;	//we filled our buffer. if we didn't get past the header yet then someone fucked up.
+				in += chunk;
+				left -= chunk;
+				continue;
+			}
+			//what followed it in this write (all of n->in past `used` came with it) goes back to the input
+			in += chunk - (n->inlen - used);
+			left -= chunk - (n->inlen - used);
+			n->inlen = 0;
+			n->headerparsed = (n->headerparsed == 2)?false:true;
+			continue;
 		}
 
-		header = (gzheader_t*)n->in;
-		ofs += sizeofgzheader_t;  if (ofs > n->inlen) goto noheader;
-
-		if (header->ident1 != 0x1f || header->ident2 != 0x8b || header->cm != 8 || header->flags & GZ_RESERVED)
-			return -1;	//ERROR
-
-		if (header->flags & GZ_FEXTRA)
+		n->strm.next_in = (Bytef*)in;
+		n->strm.avail_in = left;
+		while(n->strm.avail_in)
 		{
-			unsigned short ex;
-			if (ofs+2 > n->inlen) goto noheader;
-			ex = (n->in[ofs]<<0) | (n->in[ofs+1]<<8);	//read little endian
-			ofs += 2+ex;  if (ofs > n->inlen) goto noheader;
-		}
+			if (n->compress)
+				ret = qdeflate(&n->strm, Z_SYNC_FLUSH);
+			else
+				ret = qinflate(&n->strm, Z_SYNC_FLUSH);
 
-		if (header->flags & GZ_FNAME)
-		{
-			char ch;
-//			Con_Printf("gzipped file name: ");
-			do {
-				if (ofs+1 > n->inlen) goto noheader;
-				ch = n->in[ofs++];
-//				Con_Printf("%c", ch);
-			} while(ch);
-//			Con_Printf("\n");
-		}
+			if (!n->strm.avail_out)
+			{
+				if (VFS_WRITE(n->outfile, n->out, n->strm.next_out-n->out) != n->strm.next_out-n->out)
+					return -1;
 
-		if (header->flags & GZ_FCOMMENT)
-		{
-			char ch;
-//			Con_Printf("gzipped file comment: ");
-			do {
-				if (ofs+1 > n->inlen) goto noheader;
-				ch = n->in[ofs++];
-//				Con_Printf("%c", ch);
-			} while(ch);
-//			Con_Printf("\n");
-		}
+				n->strm.next_out = n->out;
+				n->strm.avail_out = sizeof(n->out);
+			}
 
-		if (header->flags & GZ_FHCRC)
-		{
-			ofs += 2;  if (ofs > n->inlen) goto noheader;
-		}
+			if (ret == Z_OK)
+				continue;
 
-		//if we got here then the header is now complete.
-		//tail-recurse it.
-		n->headerparsed = true;
-		chunk = n->inlen - ofs;
-		if (FS_GZ_Dec_Write(f, n->in + ofs, chunk) != chunk)
-			return -1;	//FIXME: make non-fatal somehow
-		return len;
-
-noheader:
-		if (n->inlen == sizeof(n->in))
-			return -1;	//we filled our buffer. if we didn't get past the header yet then someone fucked up.
-		return len;
-	}
-
-
-	n->strm.next_in = (char*)buffer;
-	n->strm.avail_in = len;
-
-	while(n->strm.avail_in)
-	{
-		if (n->compress)
-			ret = qdeflate(&n->strm, Z_SYNC_FLUSH);
-		else
-			ret = qinflate(&n->strm, Z_SYNC_FLUSH);
-
-		if (!n->strm.avail_out)
-		{
+			//flush it
 			if (VFS_WRITE(n->outfile, n->out, n->strm.next_out-n->out) != n->strm.next_out-n->out)
 				return -1;
-
 			n->strm.next_out = n->out;
 			n->strm.avail_out = sizeof(n->out);
-		}
 
-		if (ret == Z_OK)
-			continue;
+			if (ret == Z_STREAM_END && !n->compress)	//allow concat
+				break;
 
-		//flush it
-		if (VFS_WRITE(n->outfile, n->out, n->strm.next_out-n->out) != n->strm.next_out-n->out)
+			switch (ret)
+			{
+			case Z_NEED_DICT:
+				Con_Printf("Z_NEED_DICT\n");
+				break;
+
+			case Z_ERRNO:
+				Con_Printf("Z_ERRNO\n");
+				break;
+
+			case Z_STREAM_ERROR:
+			case Z_DATA_ERROR:
+			case Z_MEM_ERROR:
+			case Z_BUF_ERROR:
+			case Z_VERSION_ERROR:
+				Con_Printf("File is corrupt\n");
+				break;
+			default:
+				Con_Printf("Bug!\n");
+				break;
+			}
 			return -1;
-		n->strm.next_out = n->out;
-		n->strm.avail_out = sizeof(n->out);
-
-		if (ret == Z_STREAM_END)	//allow concat
-		{
-			int l = n->strm.avail_in;
+		}
+		in = (const qbyte*)n->strm.next_in;
+		left = n->strm.avail_in;
+		if (ret == Z_STREAM_END && !n->compress)
+		{	//its trailer next, then maybe another member
 			n->headerparsed = 2;
 			n->inlen = 0;
-			if (l != FS_GZ_Dec_Write(f, n->strm.next_in, n->strm.avail_in))
-				return -1;
-			return len;
 		}
-
-		switch (ret)
-		{
-		case Z_NEED_DICT:
-			Con_Printf("Z_NEED_DICT\n");
-			break;
-
-		case Z_ERRNO:
-			Con_Printf("Z_ERRNO\n");
-			break;
-
-		case Z_STREAM_ERROR:
-		case Z_DATA_ERROR:
-		case Z_MEM_ERROR:
-		case Z_BUF_ERROR:
-		case Z_VERSION_ERROR:
-			Con_Printf("File is corrupt\n");
-			break;
-		default:
-			Con_Printf("Bug!\n");
-			break;
-		}
-		return -1;
 	}
 
 	return len;
 }
+
 
 vfsfile_t *FS_GZ_WriteFilter(vfsfile_t *outfile, qboolean autoclosefile, qboolean compress)
 {
