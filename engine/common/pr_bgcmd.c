@@ -630,7 +630,7 @@ int PR_DPrintf (const char *fmt, ...)
 }
 
 //Both settings are floats, and a map's worldspawn keys can force them after a VM starts: never cast NaN, an infinity
-//or a value outside int's range, and keep a pool's slot size and count as they were when it was made (in front of it).
+//or a value outside int's range, and keep a pool's slot size and count as they were when it was made (in prinst->user).
 static int PR_TempStringSetting(float v, int lo, int hi, int nan)
 {
 	if (v != v)
@@ -639,29 +639,25 @@ static int PR_TempStringSetting(float v, int lo, int hi, int nan)
 }
 #define MAX_TEMPSTRS		PR_TempStringSetting(pr_tempstringcount.value, 0, 1024, 0)
 #define MAXTEMPBUFFERLEN	PR_TempStringSetting(pr_tempstringsize.value, 256, 65536, 4096)	//PF_InitTempStrings' floor is 256
-typedef struct {int size, count;} tempstrpool_t;
 string_t PR_TempString(pubprogfuncs_t *prinst, const char *str)
 {
 	char *tmp;
-	tempstrpool_t pool;
 	if (!prinst->user.tempstringbase)
 		return prinst->TempString(prinst, str);
 
 	if (!str || !*str)
 		return 0;
 
-	memcpy(&pool, prinst->user.tempstringbase - sizeof(pool), sizeof(pool));
-	if (prinst->user.tempstringnum >= pool.count)
+	if (prinst->user.tempstringnum >= prinst->user.tempstringcount)
 		prinst->user.tempstringnum = 0;
-	tmp = prinst->user.tempstringbase + (prinst->user.tempstringnum++)*pool.size;
+	tmp = prinst->user.tempstringbase + (prinst->user.tempstringnum++)*prinst->user.tempstringsize;
 
-	Q_strncpyz(tmp, str, pool.size);
+	Q_strncpyz(tmp, str, prinst->user.tempstringsize);
 	return tmp - prinst->stringtable;
 }
 
 void PF_InitTempStrings(pubprogfuncs_t *prinst)
 {
-	tempstrpool_t pool;
 	char *base;
 	if (pr_tempstringcount.value > 0 && pr_tempstringcount.value < 2)
 		pr_tempstringcount.value = 2;
@@ -670,17 +666,14 @@ void PF_InitTempStrings(pubprogfuncs_t *prinst)
 	pr_tempstringcount.flags |= CVAR_NOSET;
 	pr_tempstringsize.flags |= CVAR_NOSET;
 
-	pool.count = MAX_TEMPSTRS;
-	pool.size = MAXTEMPBUFFERLEN;
+	prinst->user.tempstringcount = MAX_TEMPSTRS;
+	prinst->user.tempstringsize = MAXTEMPBUFFERLEN;
 	prinst->user.tempstringbase = 0;
-	if (pool.count >= 2)
+	if (prinst->user.tempstringcount >= 2)
 	{
-		base = prinst->AddString(prinst, "", sizeof(pool) + pool.size*pool.count, false);
-		if (base != prinst->stringtable)	//AddString's answer when it has no room
-		{
-			memcpy(base, &pool, sizeof(pool));
-			prinst->user.tempstringbase = base + sizeof(pool);
-		}
+		base = prinst->AddString(prinst, "", prinst->user.tempstringsize*prinst->user.tempstringcount, false);
+		if (base != prinst->stringtable)	//AddString's answer when its free list looks corrupt
+			prinst->user.tempstringbase = base;
 	}
 	prinst->user.tempstringnum = 0;
 }
