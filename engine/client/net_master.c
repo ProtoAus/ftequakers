@@ -3420,6 +3420,10 @@ static void CL_ReadPingList(void)
 
 //true when we sent the matching request to this address: a list request (MT_MASTERUDP), a status request (MT_SINGLE),
 //or a broadcast, whose replies come from each lan server on the port it went to (MT_BCAST)
+//So: a broadcast reply counts only from a host, link-local or private address (NET_ClassifyAddress), and a lan
+//server on public addresses is not added that way; a listed server that answers from another address than the
+//listed one gets no second entry; quake3 globalservers/localservers replies count only when MasterInfo_Refresh
+//made the matching master_t (not with a masters.txt).
 static qboolean Master_SentTo(netadr_t *from, enum mastertype_e type)
 {
 	master_t *mast;
