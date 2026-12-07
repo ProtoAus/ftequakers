@@ -630,6 +630,104 @@ static qboolean CL_GoldSrc_Canonical(const char *filename, const char *localname
 	return !strcmp(filename, url);
 }
 
+#ifdef WEBCLIENT
+static qboolean CL_WebDownloadToGamedir(const char *localname);
+#endif
+static qboolean CL_DownloadExtIs(const char *ext, const char *end, const char *const *list)
+{	//ext..end as COM_GetFileExtension gives it (".bsp", or "" for none)
+	size_t len;
+	if (*ext++ != '.')
+		return false;
+	len = end - ext;
+	for (; *list; list++)
+		if (strlen(*list) == len && !Q_strncasecmp(ext, *list, len))
+			return true;
+	return false;
+}
+//FTESurf Patch 1974: what a download a server (or its csprogs) can start may be saved as: data the engine reads, in
+//the download area. No programs, scripts or configs (anything exec'd or loaded as code); packages only into this
+//install's own download cache, where they mount untrusted; nothing written over outside the download area. Not
+//applied to the player's own `download` or the menu's map download (DLLF_USEREXPLICIT).
+static qboolean CL_DownloadAllowed(const char *localname, unsigned int flags)
+{
+	static const char *const data[] = {
+		"bsp", "lit", "lux", "ent", "rtlights", "vis", "loc", "nav", "aas", "hms",	//worlds and their data
+		"mdl", "md2", "md3", "md5mesh", "md5anim", "iqm", "psk", "psa", "dpm", "zym", "spr", "sp2", "spr32", "obj",
+		"vvd", "vtx", "phy", "ani", "skin",											//models (Source: vvd vtx phy ani)
+		"pcx", "tga", "png", "jpg", "jpeg", "bmp", "lmp", "wal", "dds", "ktx", "ktx2", "vtf", "vmt", "shader", "wad",
+		"wav", "ogg", "mp3", "flac", "opus",
+		"mvd", "qwd", "dem",														//mvdsv's `download demos/<name>.mvd`
+		NULL};
+	static const char *const packages[] = {"pak", "pk3", "pk4", "pkz", "pkx", "iwd", "kpf", NULL};
+	static const char *const demos[] = {"mvd", "qwd", "dem", NULL};
+	static const char *const gz[] = {"gz", NULL};
+	const char *extend = localname + strlen(localname);
+	const char *ext = COM_GetFileExtension(localname, extend);
+
+	if (flags & DLLF_USEREXPLICIT)
+		return true;
+
+	if (!Q_strncasecmp(localname, "package/", 8))
+	{	//package/<this install's base>/dlcache/<name>.<package>[.<hash>] (FS_GenCachedPakName): not a gamedir's
+		//own packages, which mount trusted, nor a folder the server names
+		const char *dir = localname+8, *rest = strchr(dir, '/'), *name, *h;
+		char dirname[64];
+		if (!rest || Q_strncasecmp(rest, "/dlcache/", 9) || (size_t)(rest - dir) >= sizeof(dirname))
+			return false;
+		Q_strncpyz(dirname, dir, rest - dir + 1);
+		if (FS_GamedirIdentityInstall() && !FS_GamedirAlias(dirname))
+			return false;
+		if (flags & DLLF_OVERWRITE)
+			return false;
+		name = rest + 9;
+		ext = COM_GetFileExtension(name, extend);
+		if (*ext && !CL_DownloadExtIs(ext, extend, packages))
+		{	//a hash after the package's own extension
+			for (h = ext+1; (*h >= '0' && *h <= '9') || (*h >= 'a' && *h <= 'f'); h++)
+				;
+			if (h == extend && h > ext+1)
+			{
+				extend = ext;
+				ext = COM_GetFileExtension(name, extend);
+			}
+		}
+		return CL_DownloadExtIs(ext, extend, packages);
+	}
+
+	if (CL_DownloadExtIs(ext, extend, gz))
+	{	//only a compressed demo
+		extend = ext;
+		ext = COM_GetFileExtension(localname, extend);
+		if (!CL_DownloadExtIs(ext, extend, demos))
+			return false;
+	}
+	if (CL_DownloadExtIs(ext, extend, packages))
+		return CL_GoldSrc_InDir(localname);	//only the catalogue's (CL_EnqueDownload checked); loose ones elsewhere are not mounted anyway
+	if (!Q_strcasecmp(ext, ".dat"))
+	{	//client gamecode only as csprogsvers/<crc>.dat, which loads only when its checksum is the server's
+		const char *h;
+		if (Q_strncasecmp(localname, "csprogsvers/", 12))
+			return false;
+		for (h = localname+12; (*h >= '0' && *h <= '9') || (*h >= 'a' && *h <= 'f') || (*h >= 'A' && *h <= 'F'); h++)
+			;
+		if (h == localname+12 || h != ext)
+			return false;
+	}
+	else if (!CL_DownloadExtIs(ext, extend, data))
+		return false;
+
+	if (flags & DLLF_OVERWRITE)
+	{	//only inside the download area: skins/ is the basegame's folder (DL_Begun), a web map lands in the gamedir
+		if (!Q_strncasecmp(localname, "skins/", 6))
+			return false;
+#ifdef WEBCLIENT
+		if ((flags & DLLF_TRYWEB) && CL_WebDownloadToGamedir(localname))
+			return false;
+#endif
+	}
+	return true;
+}
+
 qboolean CL_EnqueDownload(const char *filename, const char *localname, unsigned int flags)
 {
 	extern cvar_t cl_downloads;
@@ -666,6 +764,7 @@ qboolean CL_EnqueDownload(const char *filename, const char *localname, unsigned 
 #ifdef CSQC_DAT
 	    || QC_DataPath(localname)	//ftesurf (P1099, P1102): nothing downloaded goes in data/
 #endif
+	    || !CL_DownloadAllowed(localname, flags)	//FTESurf Patch 1974
 	    )
 	{
 		CL_DownloadFailed(filename, NULL, DLFAIL_UNTRIED);
