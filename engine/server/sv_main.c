@@ -1227,6 +1227,112 @@ char *SV_PlayerPublicAddress(client_t *cl)
 	return va("prot %s %s", prot, ver);	//something so they can't confuse ip parsing so easily nor pass them off as some other protocol.
 }
 
+/*FTESurf P1998: lines the server prints or logs about packets from outside senders (failed rcon, refused connects,
+  connectionless oddities) are limited per source address and in total, and the sender's text in them is cut short. Any
+  address can be forged for these, so only the total bounds what reaches the console, the service log or rcon.log.
+  Lines held back are counted and the count is printed with the next line let through.*/
+static cvar_t sv_logoutside_rate = CVARD("sv_logoutside_rate", "1", "FTESurf P1998: lines a second about outside senders (failed rcon, refused connects...), all together; the rest are counted, not printed. 0: no limit.");
+static cvar_t sv_logoutside_burst = CVARD("sv_logoutside_burst", "30", "FTESurf P1998: ...this many at once.");
+static cvar_t sv_logoutside_srcrate = CVARD("sv_logoutside_srcrate", "0.1", "FTESurf P1998: ...lines a second for one source address. 0: no limit per address.");
+static cvar_t sv_logoutside_srcburst = CVARD("sv_logoutside_srcburst", "5", "FTESurf P1998: ...this many at once for one source address.");
+static struct
+{
+	double tokens, time;
+	unsigned int held;
+	qboolean open;
+	struct
+	{
+		netadr_t adr;
+		double tokens, time;
+		qboolean used;
+	} src[64];
+} sv_logoutside;
+static double SV_LogBucketRefill(double tokens, double *time, double now, double rate, double burst)
+{
+	double dt = now - *time;
+	if (!(dt >= 0))
+		dt = 0;
+	*time = now;
+	tokens += dt * rate;
+	return (tokens > burst) ? burst : tokens;
+}
+qboolean SV_LogOutsideAllowed(netadr_t *from)
+{
+	double now = Sys_DoubleTime();
+	double rate = sv_logoutside_rate.value, burst = max(1, sv_logoutside_burst.value);
+	double srate = sv_logoutside_srcrate.value, sburst = max(1, sv_logoutside_srcburst.value);
+	size_t i, slot = 0;
+
+	if (!sv_logoutside.open)
+	{
+		sv_logoutside.open = true;
+		sv_logoutside.time = now;
+		sv_logoutside.tokens = burst;
+	}
+	if (rate > 0)
+	{
+		sv_logoutside.tokens = SV_LogBucketRefill(sv_logoutside.tokens, &sv_logoutside.time, now, rate, burst);
+		if (sv_logoutside.tokens < 1)
+		{
+			sv_logoutside.held++;
+			return false;
+		}
+	}
+	if (from && srate > 0)
+	{	//find the sender's entry, else take the least recently used one
+		for (i = 0; i < countof(sv_logoutside.src); i++)
+		{
+			if (sv_logoutside.src[i].used && NET_CompareBaseAdr(&sv_logoutside.src[i].adr, from))
+				break;
+			if (!sv_logoutside.src[i].used || sv_logoutside.src[i].time < sv_logoutside.src[slot].time)
+				slot = i;
+		}
+		if (i == countof(sv_logoutside.src))
+		{
+			i = slot;
+			sv_logoutside.src[i].used = true;
+			sv_logoutside.src[i].adr = *from;
+			sv_logoutside.src[i].time = now;
+			sv_logoutside.src[i].tokens = sburst;
+		}
+		sv_logoutside.src[i].tokens = SV_LogBucketRefill(sv_logoutside.src[i].tokens, &sv_logoutside.src[i].time, now, srate, sburst);
+		if (sv_logoutside.src[i].tokens < 1)
+		{
+			sv_logoutside.held++;
+			return false;
+		}
+		sv_logoutside.src[i].tokens -= 1;
+	}
+	if (rate > 0)
+		sv_logoutside.tokens -= 1;
+	if (sv_logoutside.held)
+	{
+		Con_Printf("(%u lines about outside senders not shown)\n", sv_logoutside.held);
+		sv_logoutside.held = 0;
+	}
+	return true;
+}
+//the sender's text for a log line: at most outsize-4 characters, control characters as '?', "..." when cut
+const char *SV_OutsideText(const char *in, char *out, size_t outsize)
+{
+	size_t i;
+	for (i = 0; in[i] && i+4 < outsize; i++)
+		out[i] = ((unsigned char)in[i] < ' ' || in[i] == 127) ? '?' : in[i];
+	if (in[i] && outsize >= 4)
+	{
+		memcpy(out+i, "...", 3);
+		i += 3;
+	}
+	out[i] = 0;
+	return out;
+}
+//whether Con_DPrintf/Con_DLPrintf(1) would print or log anything (the lobbies run developer 1)
+qboolean SV_DevPrints(void)
+{
+	extern cvar_t log_developer;
+	return developer.ival || log_developer.ival;
+}
+
 /*
 ================
 SVC_Status
@@ -3062,7 +3168,8 @@ void SV_DoDirectConnect(svconnectinfo_t *fte_restrict info)
 			else
 			{
 				SV_RejectMessage (info->protocol, "Direct connections are not permitted.\n");
-				Con_TPrintf ("* rejected direct connection\n");
+				if (SV_LogOutsideAllowed(&net_from))	//FTESurf P1998
+					Con_TPrintf ("* rejected direct connection\n");
 				return;
 			}
 		}
@@ -3574,7 +3681,8 @@ void SVC_DirectConnect(int expectedreliablesequence)
 	{	//q3: connect "\key\val"
 #ifndef QWOVERQ3
 		SV_RejectMessage (SCP_QUAKE3, "This is not a q3 server: %s\n", version_string());
-		Con_TPrintf ("* rejected connect from q3 client\n");
+		if (SV_LogOutsideAllowed(&net_from))	//FTESurf P1998
+			Con_TPrintf ("* rejected connect from q3 client\n");
 		return;
 #else
 		const char		*s;
@@ -3582,7 +3690,8 @@ void SVC_DirectConnect(int expectedreliablesequence)
 		if (!sv_listen_q3.ival)
 		{
 			SV_RejectMessage (SCP_QUAKE3, "Server is not accepting quake3 clients at this time: %s\n", version_string());
-			Con_TPrintf ("* rejected connect from q3 client\n");
+			if (SV_LogOutsideAllowed(&net_from))	//FTESurf P1998
+				Con_TPrintf ("* rejected connect from q3 client\n");
 			return NULL;
 		}
 		numssclients = 1;
@@ -3598,7 +3707,8 @@ void SVC_DirectConnect(int expectedreliablesequence)
 //			break;
 		default:
 			SV_RejectMessage (SCP_BAD, "Server is %s.\n", version_string());
-			Con_TPrintf ("* rejected connect from incompatable client\n");
+			if (SV_LogOutsideAllowed(&net_from))	//FTESurf P1998
+				Con_TPrintf ("* rejected connect from incompatable client\n");
 			return NULL;
 		}
 
@@ -3625,14 +3735,16 @@ void SVC_DirectConnect(int expectedreliablesequence)
 		{
 			if (!sv_listen_nq.value)
 				SV_RejectMessage (SCP_DARKPLACES6, "Server is not accepting darkplaces clients at this time.\n", version_string());
-			Con_TPrintf ("* rejected connect from dp client\n");
+			if (SV_LogOutsideAllowed(&net_from))	//FTESurf P1998
+				Con_TPrintf ("* rejected connect from dp client\n");
 			return;
 		}
 		if (progstype == PROG_H2)
 		{
 			if (!sv_listen_nq.value)
 				SV_RejectMessage (SCP_DARKPLACES6, "NQ protocols are not supported with hexen2 gamecode.\n", version_string());
-			Con_TPrintf ("* rejected connect from dp client (because of hexen2)\n");
+			if (SV_LogOutsideAllowed(&net_from))	//FTESurf P1998
+				Con_TPrintf ("* rejected connect from dp client (because of hexen2)\n");
 			return;
 		}
 		Q_strncpyz (info.seat[0].info, net_message.data + 11, sizeof(info.seat[0].info)-1);
@@ -3640,7 +3752,8 @@ void SVC_DirectConnect(int expectedreliablesequence)
 		if (strcmp(Info_ValueForKey(info.seat[0].info, "protocol"), "darkplaces "STRINGIFY(NQ_NETCHAN_VERSION)))
 		{
 			SV_RejectMessage (SCP_BAD, "Server is %s.\n", version_string());
-			Con_TPrintf ("* rejected connect from incompatible client\n");
+			if (SV_LogOutsideAllowed(&net_from))	//FTESurf P1998
+				Con_TPrintf ("* rejected connect from incompatible client\n");
 			return;
 		}
 		//it's a darkplaces client.
@@ -3734,7 +3847,8 @@ void SVC_DirectConnect(int expectedreliablesequence)
 		if (numseats < 0)
 		{	//no splitscreen(yet)
 			SV_RejectMessage (info.protocol, "bad number of seats\n", PROTOCOL_VERSION_Q2, version);
-			Con_TPrintf ("* rejected connect from version %i\n", version);
+			if (SV_LogOutsideAllowed(&net_from))	//FTESurf P1998
+				Con_TPrintf ("* rejected connect from version %i\n", version);
 			return;
 		}
 		Q_strncpyz(info.guid, Cmd_Argv(3), sizeof(info.guid));
@@ -3802,7 +3916,8 @@ void SVC_DirectConnect(int expectedreliablesequence)
 		else
 		{
 			SV_RejectMessage (SCP_BAD, "Server is protocol version %i, received %i\n", PROTOCOL_VERSION_QW, version);
-			Con_TPrintf ("* rejected connect from version %i\n", version);
+			if (SV_LogOutsideAllowed(&net_from))	//FTESurf P1998
+				Con_TPrintf ("* rejected connect from version %i\n", version);
 			return;
 		}
 
@@ -3845,7 +3960,8 @@ void SVC_DirectConnect(int expectedreliablesequence)
 		if (!sv_listen_qw.value && net_from.type != NA_LOOPBACK)
 		{
 			SV_RejectMessage (info.protocol, "QuakeWorld protocols are not permitted on this server.\n");
-			Con_TPrintf ("* rejected connect from quakeworld\n");
+			if (SV_LogOutsideAllowed(&net_from))	//FTESurf P1998
+				Con_TPrintf ("* rejected connect from quakeworld\n");
 			return;
 		}
 	}
@@ -3876,19 +3992,22 @@ void SVC_DirectConnect(int expectedreliablesequence)
 		if (*Info_ValueForKey(info.seat[0].info, "*qwfwd"))
 		{
 			SV_RejectMessage (info.protocol, "Proxies are not permitted on this server.\n");
-			Con_TPrintf ("* rejected connect from qwfwd proxy\n");
+			if (SV_LogOutsideAllowed(&net_from))	//FTESurf P1998
+				Con_TPrintf ("* rejected connect from qwfwd proxy\n");
 			return;
 		}
 		if (*Info_ValueForKey(info.seat[0].info, "Qizmo"))
 		{
 			SV_RejectMessage (info.protocol, "Proxies are not permitted on this server.\n");
-			Con_TPrintf ("* rejected connect from qizmo proxy\n");
+			if (SV_LogOutsideAllowed(&net_from))	//FTESurf P1998
+				Con_TPrintf ("* rejected connect from qizmo proxy\n");
 			return;
 		}
 		if (*Info_ValueForKey(info.seat[0].info, "*qtv"))
 		{
 			SV_RejectMessage (info.protocol, "Proxies are not permitted on this server.\n");
-			Con_TPrintf ("* rejected connect from qtv proxy (udp)\n");
+			if (SV_LogOutsideAllowed(&net_from))	//FTESurf P1998
+				Con_TPrintf ("* rejected connect from qtv proxy (udp)\n");
 			return;
 		}
 	}
@@ -3926,7 +4045,8 @@ void SVC_DirectConnect(int expectedreliablesequence)
 			if (!net_compress.ival || !Huff_CompressionCRC(info.huffcrc))
 			{
 				SV_RejectMessage (info.protocol, "Compression should not have been enabled.\n");	//buggy/exploiting client. can also happen from timing when changing the setting, but whatever
-				Con_TPrintf ("* rejected - bad compression state\n");
+				if (SV_LogOutsideAllowed(&net_from))	//FTESurf P1998
+					Con_TPrintf ("* rejected - bad compression state\n");
 				return;
 			}
 #endif
@@ -4083,7 +4203,8 @@ void SVC_RemoteCommand (void)
 		char *br = SV_BannedReason(&net_from);
 		if (br)
 		{
-			Con_TPrintf ("Rcon from banned ip %s: %s\n", NET_AdrToString (adr, sizeof(adr), &net_from), br);
+			if (SV_LogOutsideAllowed(&net_from))	//FTESurf P1998
+				Con_TPrintf ("Rcon from banned ip %s: %s\n", NET_AdrToString (adr, sizeof(adr), &net_from), br);
 			return;
 		}
 	}
@@ -4159,11 +4280,16 @@ void SVC_RemoteCommand (void)
 #endif
 */
 
-		Log_String(LOG_RCON, va("Bad rcon from %s:\t%s\n"
-			, NET_AdrToString (adr, sizeof(adr), &net_from), net_message.data+4));
+		if (SV_LogOutsideAllowed(&net_from))
+		{	//FTESurf P1998: the sender's text, cut short (any address can send this)
+			char text[100];
+			SV_OutsideText((const char*)net_message.data+4, text, sizeof(text));
+			Log_String(LOG_RCON, va("Bad rcon from %s:\t%s\n"
+				, NET_AdrToString (adr, sizeof(adr), &net_from), text));
 
-		Con_TPrintf ("Bad rcon from %s:\t%s\n"
-			, NET_AdrToString (adr, sizeof(adr), &net_from), net_message.data+4);
+			Con_TPrintf ("Bad rcon from %s:\t%s\n"
+				, NET_AdrToString (adr, sizeof(adr), &net_from), text);
+		}
 
 		if (1)
 			return;
@@ -4288,7 +4414,8 @@ void SVC_ACK (void)
 			}
 		}
 	}
-	Con_DPrintf (S_COLOR_GRAY"A2A_ACK from %s\n", NET_AdrToString (adr, sizeof(adr), &net_from));	//FTESurf: developer only, any (forged) sender
+	if (SV_DevPrints() && SV_LogOutsideAllowed(&net_from))	//FTESurf P1998: the lobbies run developer 1
+		Con_DPrintf (S_COLOR_GRAY"A2A_ACK from %s\n", NET_AdrToString (adr, sizeof(adr), &net_from));	//FTESurf: developer only, any (forged) sender
 }
 
 #ifdef SUPPORT_ICE
@@ -4367,7 +4494,8 @@ static qboolean SV_DetectAmplificationDDOS (void)
 					if (dosattacker[at].count == dosattacker_limit)
 					{
 						char buf[128];
-						Con_Printf(CON_ERROR "%s: Presumed amplification ddos attack, blocking further status queries.\n", NET_BaseAdrToString(buf, sizeof(buf), &net_from));
+						if (SV_LogOutsideAllowed(&net_from))	//FTESurf P1998: one line per new (forgeable) address
+							Con_Printf(CON_ERROR "%s: Presumed amplification ddos attack, blocking further status queries.\n", NET_BaseAdrToString(buf, sizeof(buf), &net_from));
 						Q_snprintfz(buf, sizeof(buf), "\xff\xff\xff\xff%cProbable ddos amplification attack\n", A2C_PRINT);
 						NET_SendPacket(svs.sockets, strlen(buf), buf, &net_from);
 
@@ -4433,7 +4561,8 @@ qboolean SV_ConnectionlessPacket (void)
 
 	if (net_message.cursize >= MAX_QWMSGLEN)	//add a null term in message space
 	{
-		Con_DPrintf("Oversized packet from %s\n", NET_AdrToString (adr, sizeof(adr), &net_from));	//FTESurf: developer only, any (forged) sender
+		if (SV_DevPrints() && SV_LogOutsideAllowed(&net_from))	//FTESurf P1998: the lobbies run developer 1
+			Con_DPrintf("Oversized packet from %s\n", NET_AdrToString (adr, sizeof(adr), &net_from));	//FTESurf: developer only, any (forged) sender
 		net_message.cursize=MAX_QWMSGLEN-1;
 	}
 	net_message.data[net_message.cursize] = '\0';	//terminate it properly. Just in case.
@@ -4622,7 +4751,8 @@ qboolean SV_ConnectionlessPacket (void)
 		unsigned int ct = Sys_Milliseconds();
 		if (ct - lt > 5*1000)
 		{
-			Con_TPrintf ("bad connectionless packet from %s: \"%s\"\n", NET_AdrToString (adr, sizeof(adr), &net_from), c);
+			char text[100];	//FTESurf P1998: cut short
+			Con_TPrintf ("bad connectionless packet from %s: \"%s\"\n", NET_AdrToString (adr, sizeof(adr), &net_from), SV_OutsideText(c, text, sizeof(text)));
 			lt = ct;
 		}
 	}
@@ -6420,6 +6550,10 @@ void SV_InitLocal (void)
 	Cvar_Register (&sv_readpause_temps, cvargroup_servercontrol);	//FTESurf P2080
 	Cvar_Register (&sv_readpause_packets, cvargroup_servercontrol);	//FTESurf P2080
 	Cvar_Register (&sv_readpause_ms, cvargroup_servercontrol);	//FTESurf P2080
+	Cvar_Register (&sv_logoutside_rate, cvargroup_servercontrol);	//FTESurf P1998
+	Cvar_Register (&sv_logoutside_burst, cvargroup_servercontrol);	//FTESurf P1998
+	Cvar_Register (&sv_logoutside_srcrate, cvargroup_servercontrol);	//FTESurf P1998
+	Cvar_Register (&sv_logoutside_srcburst, cvargroup_servercontrol);	//FTESurf P1998
 	Cvar_Register (&sv_clientpackets_perframe, cvargroup_servercontrol);	//FTESurf P2080
 	Cvar_Register (&sv_connectionless_perframe, cvargroup_servercontrol);	//FTESurf P2080
 	Cvar_Register (&sv_connect_peraddress, cvargroup_servercontrol);	//FTESurf P2080

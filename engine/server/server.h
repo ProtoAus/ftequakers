@@ -488,6 +488,9 @@ typedef struct client_s
 	qboolean		qcacct_open;		//FTESurf P2080 D2: SV_QCAcct* (sv_user.c), kept on the controller: started,
 	double			qcacct_time, qcacct_told;	//...last decay, last skip report,
 	double			qcacct_bytes, qcacct_temps, qcacct_ms, qcacct_skips;	//...and what its QC messages owe
+	qboolean		cmdecho_open;		//FTESurf P1998: developer echo of its commands (sv_user.c SV_CommandEcho)
+	double			cmdecho_tokens, cmdecho_time;
+	unsigned int	cmdecho_held;
 	unsigned int	prespawn_idx2;
 	qboolean		prespawn_allow_modellist;
 	qboolean		prespawn_allow_soundlist;
@@ -1236,6 +1239,9 @@ const char *SV_CheckRejectConnection(netadr_t *adr, const char *uinfo, unsigned 
 //sv_ccmds.c
 //
 char *SV_BannedReason (netadr_t *a);
+qboolean SV_LogOutsideAllowed(netadr_t *from);	//FTESurf P1998
+const char *SV_OutsideText(const char *in, char *out, size_t outsize);	//FTESurf P1998
+qboolean SV_DevPrints(void);	//FTESurf P1998
 void SV_EvaluatePenalties(client_t *cl);
 void SV_AutoAddPenalty (client_t *cl, unsigned int banflag, int duration, char *reason);
 void SV_AutoBanSender (int duration, char *reason);	//bans net_from

@@ -8103,6 +8103,49 @@ static qboolean SV_ClientQCAdmit(size_t bytes)
 	return true;
 }
 
+/*FTESurf P1998: at developer 1 (how the lobbies run) every client command was echoed whole and without a limit. Each
+  echo is now cut short, and a connection's echoes are limited to sv_cmdecho_rate a second (sv_cmdecho_burst at once);
+  the number held back is printed with its next echo. Measured honest clients: at most 11 commands a second (37 in 10 s)
+  outside downloads, whose nextdl commands come at up to 1,900 a second.*/
+static cvar_t sv_cmdecho_rate = CVARD("sv_cmdecho_rate", "20", "FTESurf P1998: developer echoes of one connection's commands a second; the rest are counted. 0: no limit.");
+static cvar_t sv_cmdecho_burst = CVARD("sv_cmdecho_burst", "100", "FTESurf P1998: ...this many at once.");
+static void SV_CommandEcho(client_t *c, const char *s)
+{
+	int level = (c->netchan.remote_address.type==NA_LOOPBACK)?2:1;
+	extern cvar_t log_developer;
+	char text[132];
+	double now, burst;
+
+	if (developer.ival < level && !log_developer.ival)
+		return;	//Con_DLPrintf would not print it
+	if (sv_cmdecho_rate.value > 0)
+	{
+		now = Sys_DoubleTime();
+		burst = max(1, sv_cmdecho_burst.value);
+		if (!c->cmdecho_open)
+		{
+			c->cmdecho_open = true;
+			c->cmdecho_tokens = burst;
+			c->cmdecho_time = now;
+		}
+		if (now > c->cmdecho_time)
+			c->cmdecho_tokens = min(burst, c->cmdecho_tokens + (now - c->cmdecho_time) * sv_cmdecho_rate.value);
+		c->cmdecho_time = now;
+		if (c->cmdecho_tokens < 1)
+		{
+			c->cmdecho_held++;
+			return;
+		}
+		c->cmdecho_tokens -= 1;
+	}
+	if (c->cmdecho_held)
+	{
+		Con_DLPrintf(level, "(%u commands from %s not shown)\n", c->cmdecho_held, c->name);
+		c->cmdecho_held = 0;
+	}
+	Con_DLPrintf(level, "Client command: %s\n", SV_OutsideText(s, text, sizeof(text)));
+}
+
 static void SV_ExecuteUserCommandBody (const char *s, qboolean fromQC)
 {
 	ucmd_t	*u;
@@ -8122,7 +8165,7 @@ static void SV_ExecuteUserCommandBody (const char *s, qboolean fromQC)
 		return;
 	}
 
-	Con_DLPrintf((host_client->netchan.remote_address.type==NA_LOOPBACK)?2:1, "Client command: %s\n", s);
+	SV_CommandEcho(SV_QCOwner(), s);	//FTESurf P1998
 
 	Cmd_TokenizeString (s, false, false);
 	if (indebt && !SV_IsEngineOnly(Cmd_Argv(0)))
@@ -12307,6 +12350,8 @@ void SV_UserInit (void)
 	Cvar_Register (&sv_clientqc_startshare, cvargroup_servercontrol);	//FTESurf P2080
 	Cvar_Register (&sv_clientqc_skips, cvargroup_servercontrol);	//FTESurf P2080
 	Cvar_Register (&sv_clientqc_skipsrate, cvargroup_servercontrol);	//FTESurf P2080
+	Cvar_Register (&sv_cmdecho_rate, cvargroup_servercontrol);	//FTESurf P1998
+	Cvar_Register (&sv_cmdecho_burst, cvargroup_servercontrol);	//FTESurf P1998
 	Cvar_Register (&sv_floodprotect_silencetime, cvargroup_servercontrol);
 	Cvar_Register (&sv_floodprotect_suicide, cvargroup_servercontrol);
 	Cvar_Register (&sv_floodprotect_sendmessage, cvargroup_servercontrol);
