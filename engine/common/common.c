@@ -4253,8 +4253,10 @@ conchar_t *COM_ParseFunString(conchar_t defaultflags, const char *str, conchar_t
 				continue;
 			}
 		}
-		if (ezquakemess && *str == '^')
+		if (ezquakemess && *str == '^' && str[1])	//a last ^ is plain text, not the end of the string
 		{
+			if (!--outsize)
+				break;
 			str++;
 			uc = (unsigned char)(*str++);
 			*out++ = (uc | ext) ^ CON_2NDCHARSETTEXT;
