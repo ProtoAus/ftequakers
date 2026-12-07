@@ -6751,15 +6751,94 @@ void CL_NewTranslation (int slot)
 CL_UpdateUserinfo
 ==============
 */
+/*
+FTESurf P1968: a name a server sends is checked as it is and as its codes are read (in the
+current text mode, as UTF-8, and after each read and write): no line breaks or other control
+characters, " $ : ; \ or link markup. A name with none is kept byte for byte; any other is
+kept as plain text without them.
+*/
+static qboolean CL_NameCharBad(unsigned int flags, unsigned int c)
+{
+	if ((flags & CON_HIDDEN) || (!(flags & CON_RICHFORECOLOUR) && (flags & CON_LINKSPECIAL)))
+		return true;	//link markup
+	return c < 32 || c == 127 || (c >= 0x80 && c < 0xa0) || c == 0x2028 || c == 0x2029 ||
+		c == '"' || c == '$' || c == ':' || c == ';' || c == '\\';
+}
+static qboolean CL_NameSafe(const char *name)
+{
+	char text[1024], next[1024];
+	conchar_t buf[1024], *t, *e;
+	unsigned int fl, cp;
+	const unsigned char *s;
+	int pass, utf8;
+
+	Q_strncpyz(text, name, sizeof(text));
+	for (pass = 0; pass < 4; pass++)
+	{	//until reading it and writing it out again changes nothing
+		for (s = (const unsigned char*)text; *s; s++)
+			if (*s < 32 || *s == 127 || *s == '"' || *s == '$' || *s == ':' || *s == ';' || *s == '\\')
+				return false;
+		for (utf8 = 0; utf8 < 2; utf8++)
+		{
+			e = COM_ParseFunString(CON_WHITEMASK, text, buf, sizeof(buf), utf8?PFS_FORCEUTF8:0);
+			for (t = buf; t < e; )
+			{
+				t = Font_Decode(t, &fl, &cp);
+				if (CL_NameCharBad(fl, cp))
+					return false;
+			}
+		}
+		e = COM_ParseFunString(CON_WHITEMASK, text, buf, sizeof(buf), 0);
+		COM_DeFunString(buf, e, next, sizeof(next), false, false);
+		if (!strcmp(next, text))
+			return true;
+		Q_strncpyz(text, next, sizeof(text));
+	}
+	return false;
+}
+static void CL_CleanPlayerName(char *name, size_t size)
+{
+	conchar_t buf[1024], *t, *n, *e;
+	unsigned int fl, cp;
+	char *s, *d;
+
+	if (!*name || CL_NameSafe(name))
+		return;
+	e = COM_ParseFunString(CON_WHITEMASK, name, buf, sizeof(buf), 0);
+	for (t = n = buf; n < e; )
+	{
+		conchar_t *next = Font_Decode(n, &fl, &cp);
+		if (CL_NameCharBad(fl, cp))
+			n = next;
+		else while (n < next)
+			*t++ = *n++;
+	}
+	COM_DeFunString(buf, t, name, size, true, false);	//plain text: no colours or other codes
+	for (s = d = name; *s; s++)
+		if (*s != '^')
+			*d++ = *s;
+	*d = 0;
+	if (!*name || !CL_NameSafe(name))
+		Q_strncpyz(name, "unnamed", size);
+}
+
 static void CL_ProcessUserInfo (int slot, player_info_t *player)
 {
 	int i;
 	char *col;
 	int ospec = player->spectator;
+	char name[1024];
 
 	if (cls.protocol == CP_NETQUAKE)
 		player->userid = slot;
-	Q_strncpyz (player->name, InfoBuf_ValueForKey (&player->userinfo, "name"), sizeof(player->name));
+	Q_strncpyz (name, InfoBuf_ValueForKey (&player->userinfo, "name"), sizeof(name));
+	if (*name && !CL_NameSafe(name))
+	{	//FTESurf P1968: csprogs reads names from here
+		CL_CleanPlayerName(name, sizeof(name));
+		InfoBuf_SetValueForKey(&player->userinfo, "name", name);
+	}
+	Q_strncpyz (player->name, name, sizeof(player->name));
+	CL_CleanPlayerName(player->name, sizeof(player->name));	//FTESurf P1968: the cut can end inside a code
 	Q_strncpyz (player->team, InfoBuf_ValueForKey (&player->userinfo, "team"), sizeof(player->team));
 
 	Ruleset_Check(InfoBuf_ValueForKey (&player->userinfo, RULESET_USERINFO), player->ruleset, sizeof(player->ruleset));
@@ -10777,6 +10856,7 @@ void CLNQ_ParseServerMessage (void)
 			else
 			{
 				Q_strncpyz(cl.players[u].name, MSG_ReadString(), sizeof(cl.players[u].name));
+				CL_CleanPlayerName(cl.players[u].name, sizeof(cl.players[u].name));	//FTESurf P1968
 				if (*cl.players[u].name)
 					cl.players[u].userid = u+1;
 				InfoBuf_SetValueForKey(&cl.players[u].userinfo, "name", cl.players[u].name);
