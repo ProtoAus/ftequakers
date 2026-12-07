@@ -10847,11 +10847,19 @@ void SV_ReadQCRequest(void)
 			break;
 		case ev_pointer:
 			args[i] = 'p';
+			//FTESurf P2070: refused, its argument slot would keep an older value and its data would be read as more
+			//arguments, so the whole request is refused (the reader drops the sender, as for any malformed request)
 			if (i == 0 || args[i-1] != 'i')
-				break;	//requires the last to have been an int
+			{	//requires the last to have been an int (its length)
+				msg_badread = true;
+				return;
+			}
 			e = G_UINT(OFS_PARM0+(i-1)*3);
 			if (e < 0 || e > 1<<16)
-				break;	//and not excessive
+			{	//and not excessive
+				msg_badread = true;
+				return;
+			}
 			if (e > net_message.cursize - MSG_GetReadCount())
 			{	//don't allocate anything for data that isn't there.
 				msg_badread = true;
