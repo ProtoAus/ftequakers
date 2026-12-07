@@ -3844,7 +3844,8 @@ void CL_Say (qboolean team, char *extra)
 		char buf[1024];
 		int level = Cmd_ExecLevel;
 		Cmd_ExpandString (cl_fakename.string, buf, sizeof(buf), &level, false, true, true);
-		strcpy (buf, TP_ParseMacroString (buf));
+		if (!Cmd_IsInsecure())	//FTESurf: as the message above
+			strcpy (buf, TP_ParseMacroString (buf));
 		Q_snprintfz (sendtext, sizeof(sendtext), "\x0d%s: ", TP_ParseFunChars(buf));
 	}
 
