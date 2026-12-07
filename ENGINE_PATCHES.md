@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2238 — Independent presenter FPS cap for LateWarp 2 (Wayland OpenGL)
+
+**Problem.** `cl_maxfps` caps new game frames, not the separate LateWarp 2 presenter. The presenter could wait for compositor callbacks or run unpaced, but neither let players leave a margin below a FreeSync display's refresh ceiling.
+
+**Change.** `r_latewarp_cap` sets the maximum presenter FPS live; `0` (default) preserves the previous pacing choices. With `r_latewarp_vsync 0` the cap works without waiting for compositor frame callbacks; with `1` both limits apply. The presenter pumps its own Wayland queue while waiting and paces before sampling input and drawing. It also keeps swap submissions at least one period apart when draw cost varies, without trying to catch up after a stall. `r_latewarp_stats` reports the cap and measures the application's submission timing, not display scanout.
+
+**Verified.** Native Linux x64 `m-rel` on top of P2237; no warnings in the touched C files. The two Windows client translation units pass MinGW syntax checks. In an offline headless Wayland OpenGL run at ~20 new scene frames/s, live changes from 0 to 340 to 45 to 0 measured ~989, 326, 45 and 987 submissions/s. With a fresh 340 cap, the shortest submission interval rounded to 2.94 ms. Also verified the 1 FPS cap can disengage, the old callback-only mode starts, and 45 FPS caps submissions with callbacks on. Physical FreeSync scanout remains a display check.
+
 ## Patch 2237 — TAA with Wayland VSync and LateWarp 2 (client renderer)
 
 **Problem.** When Wayland VSync skipped host ticks, OpenGL and Vulkan treated consecutive rendered views as having a gap in their temporal AA history. OpenGL also bypassed TAA for LateWarp captures, so `r_taa 1` could have no effect with `r_latewarp 2`.

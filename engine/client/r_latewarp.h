@@ -92,6 +92,7 @@ typedef struct
 latewarp_why_t LateWarp2_Gate(qboolean supported);	//main thread, each refresh
 void LateWarp_Snapshot(latewarp_snap_t *snap);		//main thread, before the swap
 int LateWarp2_SwapInterval(void);
+int LateWarp2_Cap(void);
 int LateWarp2_Overscan(void);	//mode 2 guard band per edge, percent of window size
 qboolean LateWarp_Reprojection(const float *proj, const vec3_t angles, const vec3_t origin, float dpitch, float dyaw,
 	const vec3_t neworigin, float *M);	//pure

@@ -14,6 +14,9 @@ kwin unstable protocools:
  zxdg_decoration_manager_v1, since 5.54
 */
 
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE //ppoll: preserve sub-millisecond pacing at high refresh rates
+#endif
 #include "bothdefs.h"
 #ifdef WAYLANDQUAKE
 #include "gl_videgl.h"	//define this BEFORE the wayland stuff. This means the EGL types will have their (x11) defaults instead of getting mixed up with wayland. we expect to be able to use the void* verions instead for wayland anyway.
@@ -2762,10 +2765,11 @@ void WL_PresenterInputEnd(void)	//main thread, after the presenter has stopped
 	pwl_event_queue_destroy(wl_lw2queue);
 	wl_lw2queue = NULL;
 }
-//presenter thread: read and dispatch what the socket holds, waiting up to timeoutms for something to arrive
-static qboolean WL_PresenterRead(int timeoutms)
+//presenter thread: read and dispatch what the socket holds, waiting up to timeoutus for something to arrive
+static qboolean WL_PresenterRead(int timeoutus)
 {
 	struct pollfd pfd;
+	int ready;
 	while (pwl_display_prepare_read_queue(w.display, wl_lw2queue) != 0)
 		if (pwl_display_dispatch_queue_pending(w.display, wl_lw2queue) < 0)
 			return false;
@@ -2773,7 +2777,15 @@ static qboolean WL_PresenterRead(int timeoutms)
 	pfd.fd = pwl_display_get_fd(w.display);
 	pfd.events = POLLIN;
 	pfd.revents = 0;
-	if (poll(&pfd, 1, timeoutms) > 0)
+#if defined(__linux__)
+	{
+		struct timespec timeout = {timeoutus / 1000000, (timeoutus % 1000000) * 1000L};
+		ready = ppoll(&pfd, 1, &timeout, NULL);
+	}
+#else
+	ready = poll(&pfd, 1, (timeoutus + 999) / 1000);
+#endif
+	if (ready > 0)
 		pwl_display_read_events(w.display);
 	else
 		pwl_display_cancel_read(w.display);
@@ -2792,6 +2804,10 @@ void WL_PresenterPumpInput(void)	//presenter thread, before each draw
 	WL_PresenterApplySize();
 	if (wl_lw2queue)
 		WL_PresenterRead(0);
+}
+qboolean WL_PresenterWaitInput(double seconds)
+{
+	return WL_PresenterRead((int)(seconds * 1000000) + 1);
 }
 static void WL_lw2frame_done(void *data, struct wl_callback *callback, uint32_t time)
 {
@@ -2815,12 +2831,12 @@ void WL_PresenterFrameRequest(void)	//presenter thread, before the swap that com
 void WL_PresenterFrameWait(double timeoutsecs, volatile int *quit)
 {
 	double until = Sys_DoubleTime() + timeoutsecs;
-	while (wl_lw2frame && !*quit)
+	while (wl_lw2frame && !__atomic_load_n(quit, __ATOMIC_ACQUIRE))
 	{
 		double left = until - Sys_DoubleTime();
 		if (left <= 0)
 			break;
-		if (!WL_PresenterRead(bound(1, (int)(left*1000 + 0.999), 10)))
+		if (!WL_PresenterRead(1000 * bound(1, (int)(left*1000 + 0.999), 10)))
 			break;
 	}
 }

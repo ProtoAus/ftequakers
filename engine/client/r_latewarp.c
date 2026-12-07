@@ -23,7 +23,10 @@ static cvar_t r_latewarp_debugspin = CVARFD("r_latewarp_debugspin", "0", CVAR_NO
 	"mouse turning steadily would, so a rig with no mouse sees the display-rate warp and the game turn together.");
 static cvar_t r_latewarp_vsync = CVARFD("r_latewarp_vsync", "1", CVAR_ARCHIVE|CVAR_NOTFROMSERVER,
 	"FTESurf Patch 1928: r_latewarp 2's presenter shows one picture each time the compositor asks for one (1: the display's "
-	"refresh, or with adaptive sync as fast as it can up to the maximum; 0: unpaced). Read when it starts.");
+	"refresh, or with adaptive sync as fast as it can up to the maximum; 0: do not wait for callbacks). Read when it starts.");
+static cvar_t r_latewarp_cap = CVARFD("r_latewarp_cap", "0", CVAR_ARCHIVE|CVAR_NOTFROMSERVER,
+	"Mode 2 (Wayland OpenGL): maximum presenter FPS, independent of cl_maxfps. 0 disables this cap. "
+	"Use with r_latewarp_vsync 0 to pace by this cap alone; with 1, also wait for the compositor. Changes live.");
 void (*latewarp2_stats)(void);	//gl_latewarp2.c's presenter figures, once it has run
 void (*latewarp2_shot)(const char *name);
 qboolean latewarp2_active;
@@ -290,6 +293,10 @@ latewarp_why_t LateWarp2_Gate(qboolean supported)
 int LateWarp2_SwapInterval(void)
 {
 	return r_latewarp_vsync.ival;
+}
+int LateWarp2_Cap(void)
+{
+	return max(0, r_latewarp_cap.ival);
 }
 int LateWarp2_Overscan(void)
 {
@@ -731,6 +738,7 @@ void LateWarp_Init(void)
 	Cvar_Register(&r_latewarp_debugturn, LW_CVARGROUP);
 	Cvar_Register(&r_latewarp_debugspin, LW_CVARGROUP);	//Patch 1928
 	Cvar_Register(&r_latewarp_vsync, LW_CVARGROUP);
+	Cvar_Register(&r_latewarp_cap, LW_CVARGROUP);
 	Cvar_Register(&r_latewarp_runmode, LW_CVARGROUP);	//Patch 1938
 	Cvar_Register(&r_latewarp_runmax, LW_CVARGROUP);
 	Cvar_Register(&r_latewarp_runpos, LW_CVARGROUP);

@@ -28,6 +28,7 @@ qboolean WL_PresenterUsable(void);		//gl_vidwayland.c
 qboolean WL_PresenterInputBegin(void);
 void WL_PresenterInputEnd(void);
 void WL_PresenterPumpInput(void);
+qboolean WL_PresenterWaitInput(double seconds);
 void WL_PresenterFrameRequest(void);
 void WL_PresenterFrameWait(double timeoutsecs, volatile int *quit);
 
@@ -69,6 +70,7 @@ static struct
 	void *lock;				//middle, and each set's ownership changes with it
 	void *inlock;			//Patch 1938: a forwarded report's stamp and push, vs the main pump's drain-then-dispatch
 	int middle;				//set index | LW2_FRESH
+	int caphz;				//main publishes r_latewarp_cap for the presenter to read (atomic)
 	volatile int quit, state;	//presenter: 0 starting, 1 running, -1 failed, 2 stopped
 	void *thread;
 	lw2set_t set[LW2_SETS];
@@ -566,9 +568,24 @@ static GLuint LW2_Program(const char *vsrc, const char *fsrc)
 	return prog;
 }
 
+static void LW2_WaitForCap(double since)
+{
+	while (!__atomic_load_n(&lw2.quit, __ATOMIC_ACQUIRE))
+	{
+		int hz = __atomic_load_n(&lw2.caphz, __ATOMIC_RELAXED);
+		double left;
+		if (!hz)
+			break;
+		//Anchor to actual work, not an accumulated deadline: no catch-up after a missed interval.
+		left = since + 1.0 / hz - Sys_DoubleTime();
+		if (left <= 0 || !WL_PresenterWaitInput(min(left, 0.010)))
+			break;
+	}
+}
+
 static int LW2_Thread(void *arg)
 {
-	double last = 0, lastspin = 0;
+	double lastdraw = -1, lastswap = -1;
 	(void)arg;
 	lw2_onpresenter = true;
 
@@ -613,9 +630,14 @@ static int LW2_Thread(void *arg)
 	while (!__atomic_load_n(&lw2.quit, __ATOMIC_ACQUIRE))
 	{
 		double now;
-		unsigned int taken = lw2.taken;
+		unsigned int taken;
 		lw2set_t *s;
 
+		if (lastdraw >= 0)
+			LW2_WaitForCap(lastdraw); //wait before sampling input and drawing whenever possible
+		if (__atomic_load_n(&lw2.quit, __ATOMIC_ACQUIRE))
+			break;
+		taken = lw2.taken;
 		WL_PresenterPumpInput();
 		if (lw2.carry[0] || lw2.carry[1])
 		{
@@ -627,28 +649,32 @@ static int LW2_Thread(void *arg)
 		s = &lw2.set[lw2.front];
 
 		now = Sys_DoubleTime();
-		if (s->snap.spin && s->snap.warp && s->snap.yawpercount && lastspin > 0)
-			LW2_ForwardSynth(s->snap.spin * (now - lastspin) / s->snap.yawpercount, 0);	//r_latewarp_debugspin
-		lastspin = now;
+		if (s->snap.spin && s->snap.warp && s->snap.yawpercount && lastdraw >= 0)
+			LW2_ForwardSynth(s->snap.spin * (now - lastdraw) / s->snap.yawpercount, 0);	//r_latewarp_debugspin
+		lastdraw = now;
 		LW2_Draw(s, now, taken != lw2.taken);
+		//A fast draw after a slow one must not submit too close to the previous swap.
+		if (lastswap >= 0)
+			LW2_WaitForCap(lastswap);
+		if (__atomic_load_n(&lw2.quit, __ATOMIC_ACQUIRE))
+			break;
 		if (lw2.vsync)
 			WL_PresenterFrameRequest();
+		now = Sys_DoubleTime();	//measure submissions, not when the compositor finishes its callback wait
 		EGL_PresenterSwap();
-		if (lw2.vsync)	//forwarding mouse reports as they arrive; a hidden surface gets ~10 presents a second
-			WL_PresenterFrameWait(0.1, &lw2.quit);
-
-		now = Sys_DoubleTime();
-		if (last > 0)
+		if (lastswap >= 0)
 		{
-			double iv = now - last;
+			double iv = now - lastswap;
 			lw2.sumint += iv;
 			if (iv > lw2.maxint) lw2.maxint = iv;
 			if (!lw2.minint || iv < lw2.minint) lw2.minint = iv;
 			if (lw2.presents > 10 && iv > 1.5 * (lw2.sumint / lw2.presents))
 				lw2.late++;
 		}
-		last = now;
+		lastswap = now;
 		lw2.presents++;
+		if (lw2.vsync)	//forwarding mouse reports as they arrive; a hidden surface gets ~10 presents a second
+			WL_PresenterFrameWait(0.1, &lw2.quit);
 	}
 
 	qglFinish();	//every read of every set done before the main thread takes the window back
@@ -715,6 +741,9 @@ static void LW2_Stats(void)
 		return;	//mode 1 or off, and 2 never ran: nothing to say
 	Con_Printf("r_latewarp 2: %s (this refresh: %s); engaged %u time(s), %u failed to start\n", lw2.engaged ? "ENGAGED" : "not engaged",
 		lw2.lastwhy == LW_WARPED ? "may run" : LateWarp_WhyName(lw2.lastwhy), lw2.engages, lw2.failures);
+	if (lw2.engaged)
+		Con_Printf("  presenter cap %d Hz (0: no cap); compositor pacing %s\n",
+			__atomic_load_n(&lw2.caphz, __ATOMIC_RELAXED), lw2.vsync ? "on" : "off");
 	Con_Printf("  presents %u: mean %.2f ms (%.0f Hz), min %.2f, max %.2f; late (>1.5x mean) %u\n",
 		lw2.presents, 1000 * lw2.sumint / n, lw2.sumint > 0 ? n / lw2.sumint : 0, 1000 * lw2.minint, 1000 * lw2.maxint, lw2.late);
 	Con_Printf("  frames published %u, taken %u (%.2f presents a frame)\n",
@@ -793,7 +822,8 @@ static void LW2_Engage(void)
 				{
 					lw2.engaged = latewarp2_active = true;
 					lw2.engages++;
-					Con_DPrintf("r_latewarp 2: presenter running (%s)\n", lw2.vsync ? "one present a compositor frame" : "unpaced");
+					Con_DPrintf("r_latewarp 2: presenter running (cap %d Hz, compositor pacing %s)\n",
+						__atomic_load_n(&lw2.caphz, __ATOMIC_RELAXED), lw2.vsync ? "on" : "off");
 					return;
 				}
 				LW2_StopThread();
@@ -866,9 +896,13 @@ qboolean GL_LateWarp2_Refresh(void)
 	latewarp2_stats = LW2_Stats;	//r_latewarp_stats says why 2 stands aside too
 	latewarp2_shot = LW2_Shot;
 	lw2.lastwhy = LateWarp2_Gate(LW2_Supported());
-	if (lw2.lastwhy == LW_WARPED && !lw2.engaged)
-		LW2_Engage();
-	else if (lw2.lastwhy != LW_WARPED && lw2.engaged)
+	if (lw2.lastwhy == LW_WARPED)
+	{
+		__atomic_store_n(&lw2.caphz, LateWarp2_Cap(), __ATOMIC_RELAXED);
+		if (!lw2.engaged)
+			LW2_Engage();
+	}
+	else if (lw2.engaged)
 		LW2_Disengage();
 	if (!lw2.engaged)
 		return false;
