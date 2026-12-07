@@ -5248,7 +5248,7 @@ static void CLQEX_ParsePrompt(void)
 }
 static char *CLQEX_ReadStrings(void)
 {
-	unsigned short count = MSG_ReadShort(), a;
+	unsigned short count = MSG_ReadShort(), a, numargs;
 	const char *arg[256];
 	static char formatted[8192];
 	char inputs[65536];
@@ -5262,10 +5262,11 @@ static char *CLQEX_ReadStrings(void)
 		if (ofs >= sizeof(inputs))
 			break;
 	}
+	numargs = a;	//arg[0..numargs-1] were read; the rest are not set (and count can pass countof(arg))
 	for (; a < count; a++)
 		MSG_ReadString(); //don't lose space, though we can't buffer it.
 
-	TL_Reformat(com_language, formatted, sizeof(formatted), a, arg);
+	TL_Reformat(com_language, formatted, sizeof(formatted), numargs, arg);
 	return formatted;
 }
 
@@ -9474,7 +9475,7 @@ static void CLQ2EX_LocPrint(int targetseat)
 	qbyte level = flags&7;
 	qboolean broadcast = !!(flags & (1<<3));	//meaningful clientside for splitscreen, at least with centerprints.
 	qboolean nonotify = flags & (1<<4);
-	unsigned short count, a;
+	unsigned short count, a, numargs;
 	const char *arg[256];
 	static char formatted[8192];
 	char inputs[8192];
@@ -9501,10 +9502,11 @@ static void CLQ2EX_LocPrint(int targetseat)
 		if (ofs >= sizeof(inputs))
 			break;
 	}
+	numargs = a;	//arg[0..numargs-1] were read; the rest are not set
 	for (; a <= count; a++)
 		MSG_ReadString(); //don't lose space, though we can't buffer it.
 
-	TL_Reformat(com_language, formatted, sizeof(formatted), a, arg);
+	TL_Reformat(com_language, formatted, sizeof(formatted), numargs, arg);
 
 	if (level == 4)
 	{	//'typewriter'...
