@@ -1494,12 +1494,14 @@ float Master_ReadKeyFloat(serverinfo_t *server, unsigned int keynum)
 			return !!(server->special & SS_PROXY);
 		case SLKEY_CATEGORY:
 			return server->qccategory;
+		case SLKEY_TOOMANY:	//not a key: Master_ReadKeyString's default would come straight back here
+			return 0;
 
 		default:
 			return atof(Master_ReadKeyString(server, keynum));
 		}
 	}
-	else if (server->moreinfo)
+	else if (server->moreinfo && keynum-SLKEY_CUSTOM < countof(slist_keyname))	//scripts pick keynum
 		return atof(Info_ValueForKey(server->moreinfo->info, slist_keyname[keynum-SLKEY_CUSTOM]));
 
 	return 0;
