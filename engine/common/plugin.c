@@ -1861,6 +1861,23 @@ void Plug_Close(plugin_t *plug)
 		Con_Printf("Plugin %s provides driver features, and cannot safely be unloaded at this time\n", plug->name);
 		return;
 	}
+#if defined(Q3SERVER)||defined(Q3CLIENT)
+	if (q3plug == plug)
+	{	//end any game that uses it while its functions are still there (nothing checks q3 per call)
+#if defined(Q3CLIENT) && defined(HAVE_CLIENT)
+		if (cls.protocol == CP_QUAKE3)
+		{
+			CL_Disconnect("Quake 3 plugin unloaded");
+			cls.protocol = CP_UNKNOWN;	//also while still connecting (CL_Disconnect leaves it then)
+		}
+#endif
+#if defined(Q3SERVER) && defined(HAVE_SERVER)
+		if (sv.state && svs.gametype == GT_QUAKE3)
+			SV_UnspawnServer();
+#endif
+		currentplug = plug;
+	}
+#endif
 	if (plugs == plug)
 		plugs = plug->next;
 	else

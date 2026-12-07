@@ -1266,6 +1266,12 @@ static void CL_ResolveServer(void *vctx, void *data, size_t a, size_t b)
 
 	COM_AddWork(WG_MAIN, CL_ResolvedServer, ctx, data, a, b);
 }
+#ifdef Q3CLIENT
+static qboolean CL_Q3Loaded(void)
+{	//anything that switches to Quake 3 needs the plugin's client half (it may be missing, unloaded, or a server-only build)
+	return q3 && q3->cl.SendConnectPacket && q3->cl.Established && q3->cl.ParseServerMessage;
+}
+#endif
 qboolean CL_IsPendingServerAddress(netadr_t *adr)
 {
 	size_t i;
@@ -1391,7 +1397,14 @@ void CL_CheckForResend (void)
 			}
 #ifdef Q3CLIENT
 			else if (!strcmp(lbp, "q3"))
+			{
+				if (!CL_Q3Loaded())
+				{
+					CL_ConnectAbort("Quake 3 plugin not loaded\n");
+					return;
+				}
 				cls.protocol = CP_QUAKE3;
+			}
 #endif
 #ifdef NQPROT
 			else if (!strcmp(lbp, "random"))
@@ -4704,6 +4717,8 @@ void CL_ConnectionlessPacket (void)
 #ifdef Q3CLIENT
 		if (!strcmp(com_token, "onnectResponse"))
 		{
+			if (!CL_Q3Loaded())
+				return;	//can't be ours: we never asked for Quake 3 without it
 			connectinfo.protocol = CP_QUAKE3;
 			CL_ConnectionlessPacket_Connection(s);
 			return;
@@ -4733,6 +4748,11 @@ void CL_ConnectionlessPacket (void)
 		{
 			/*Quake3 - "\xff\xff\xff\xffchallengeResponse challenge [clchallenge protover]" (no \n)*/
 #ifdef Q3CLIENT
+			if (!CL_Q3Loaded())
+			{
+				Con_Printf("\nUnable to connect to Quake3: its plugin is not loaded\n");
+				return;
+			}
 			if (connectinfo.protocol == CP_QUAKE3 || connectinfo.protocol == CP_UNKNOWN)
 			{
 				/*throttle*/
