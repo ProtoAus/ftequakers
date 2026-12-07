@@ -2192,6 +2192,30 @@ static void Con_InputBlock(int px, int py, int pw, int ph)
 	R2D_Flush();
 }
 
+/*
+FTESurf: the input line runs as it is written, so every character of it is drawn:
+no hidden link text, no backgrounds, no black text. Typed colours still show, apart from
+black and backgrounds.
+*/
+void Con_InputShowAll(conchar_t *c, conchar_t *end)
+{
+	for (; c < end && *c; c++)
+	{
+		*c &= ~CON_HIDDEN;
+		if (*c & CON_RICHFORECOLOUR)
+		{
+			if (((*c >> CON_RICHRSHIFT) & 15) + ((*c >> CON_RICHGSHIFT) & 15) + ((*c >> CON_RICHBSHIFT) & 15) < 12)
+				*c = (*c & ~(CON_RICHFOREMASK|CON_RICHFORECOLOUR)) | CON_WHITEMASK;	//too dark to read
+		}
+		else if (!(*c & CON_LONGCHAR))	//a long char's flags are in the next one
+		{
+			*c &= ~(CON_NONCLEARBG|CON_BGMASK);
+			if ((*c & CON_FGMASK) == (COLOR_BLACK << CON_FGSHIFT))
+				*c = (*c & ~CON_FGMASK) | CON_WHITEMASK;
+		}
+	}
+}
+
 int Con_DrawInput (console_t *con, qboolean focused, int left, int right, int y, int top, qboolean selactive, int selsx, int selex, int selsy, int seley, int mx, int my)
 {
 	int		i;
@@ -2402,6 +2426,7 @@ int Con_DrawInput (console_t *con, qboolean focused, int left, int right, int y,
 	}
 */
 
+	Con_InputShowAll(textstart, endmtext);	//FTESurf: draw all of what Enter runs
 	if ((char*)endmtext == (char*)(maskedtext-2) + sizeof(maskedtext))
 		endmtext[-1] = CON_WHITEMASK | '+' | CON_NONCLEARBG;
 	endmtext[1] = 0;
