@@ -577,6 +577,8 @@ static void PDECL PR_SSQC_Relocated(pubprogfuncs_t *pr, char *oldb, char *newb, 
 		if (svs.clients[i].team >= oldb && svs.clients[i].team < oldb+oldlen)
 			svs.clients[i].team += newb - oldb;
 	}
+	if (pr->user.tempstringbase >= oldb && pr->user.tempstringbase < oldb+oldlen)
+		pr->user.tempstringbase += newb - oldb;	//the tempstring pool (pr_tempstringcount) moved with the block
 }
 
 //int QCEditor (char *filename, int line, int nump, char **parms);
