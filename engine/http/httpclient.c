@@ -195,7 +195,7 @@ void Cookie_Monster(void)
 //expires) gah, parsing time values sucks! plus we don't have persistent storage. All cookies are session cookies.
 void Cookie_Parse(char *domain, int secure, char *line, char *end)
 {
-	char *e;
+	char *e, *p, saveeq, saveend;
 	while (*line == ' ' && line < end)
 		line++;
 	for (e = line; e < end; e++)
@@ -205,63 +205,54 @@ void Cookie_Parse(char *domain, int secure, char *line, char *end)
 	for (e = line; e < end; e++)
 		if (*e == '=')
 			break;
+	//FTESurf Patch 1965: no '=' is no cookie; the value stops before the line's \r; control characters are refused
+	//(they would go back out in a Cookie line); and the line is restored, so the headers after it are still read.
+	if (e == end)
+		return;
+	while (end > e+1 && (end[-1] == '\r' || end[-1] == ' ' || end[-1] == '\t'))
+		end--;
+	for (p = line; p < end; p++)
+		if ((unsigned char)*p < ' ' || *p == 0x7f)
+			return;
 
+	saveeq = *e;
+	saveend = *end;
 	*e = 0;
 	*end = 0;
 	Cookie_Feed(domain, secure, line, e+1);
+	*e = saveeq;
+	*end = saveend;
 }
 //outputs a complete http line: Cookie: a=v1; b=v2\r\n
+//FTESurf Patch 1965: everything written counts against buffersize; a cookie that doesn't fit is left out whole.
 void Cookie_Regurgitate(char *domain, int secure, char *buffer, size_t buffersize)
 {
-	qboolean hascookies = false;
+	size_t used = 0;
 	cookie_t *c;
-//	char *l = buffer;
-	buffersize -= 3;	//\r\n\0
 	*buffer = 0;
 	Sys_LockMutex(com_resourcemutex);
 	for (c = cookies; c; c = c->next)
 	{
 		if (!strcmp(c->domain, domain) && c->secure == secure)
 		{
-			int nlen,vlen;
-			if (!hascookies)
-			{
-				if (buffersize < 8)
-					break;
-				strcpy(buffer, "Cookie: ");
-				buffersize -= 8;
-				hascookies=true;
-			}
-			else
-			{
-				if (buffersize < 2)
-					break;
-				strcpy(buffer, "; ");
-				buffersize -= 2;
-			}
-			buffer += strlen(buffer);
+			const char *lead = used?"; ":"Cookie: ";
+			size_t llen = strlen(lead), nlen = strlen(c->name), vlen = strlen(c->value);
 
-			nlen = strlen(c->name);
-			vlen = strlen(c->value);
-			
-			if (buffersize < nlen+1+vlen)
-				break;
-			memcpy(buffer, c->name, nlen);
-			buffer += nlen;
-			*buffer++ = '=';
-			memcpy(buffer, c->value, vlen);
-			buffer += vlen;
+			if (llen + nlen + 1 + vlen + 3 > buffersize - used)	//and \r\n\0
+				continue;
+			memcpy(buffer + used, lead, llen);
+			used += llen;
+			memcpy(buffer + used, c->name, nlen);
+			used += nlen;
+			buffer[used++] = '=';
+			memcpy(buffer + used, c->value, vlen);
+			used += vlen;
 		}
 	}
 	Sys_UnlockMutex(com_resourcemutex);
 
-	if (hascookies)
-		strcpy(buffer, "\r\n");
-	else
-		*buffer = 0;
-
-//	if (*l)
-//		Con_Printf("Sending cookie(s) to http%s://%s/ %s\n", secure?"s":"", domain, l);
+	if (used)
+		memcpy(buffer + used, "\r\n", 3);
 }
 #endif
 
@@ -284,6 +275,7 @@ struct http_dl_ctx_s {
 	struct vfsfile_s *file;	//if gzipping, this is a temporary file. we'll write to the real file from this after the transfer is complete.
 	qboolean gzip;
 	qboolean chunking;
+	qboolean lastchunk;	//FTESurf Patch 1965: the zero-size chunk arrived
 	size_t chunksize;
 	size_t chunked;
 
@@ -291,6 +283,8 @@ struct http_dl_ctx_s {
 
 	size_t contentlength;
 };
+#define HTTP_MAXHEADERS (256*1024)	//FTESurf Patch 1965: when dl->headerlimit is 0 (Chromium's limit)
+#define HTTP_MAXCHUNKLINE 4096		//FTESurf Patch 1965: chunk-size line, or text between a chunk and its \n
 
 void HTTP_Cleanup(struct dl_download *dl)
 {
@@ -312,12 +306,52 @@ void HTTP_Cleanup(struct dl_download *dl)
 	dl->totalsize = 0;
 }
 
-static void ExpandBuffer(struct http_dl_ctx_s *con, int quant)
+//FTESurf Patch 1965: size_t (was int, so a large request body wrapped to a small buffer). False if the buffer can't
+//grow: the old one is kept, and the caller fails the download.
+static qboolean ExpandBuffer(struct http_dl_ctx_s *con, size_t quant)
 {
-	int newlen;
-	newlen = con->bufferlen + quant;
-	con->buffer = realloc(con->buffer, newlen);
-	con->bufferlen = newlen;
+	char *grown;
+	if (quant > (size_t)-1 - con->bufferlen)
+		return false;
+	grown = realloc(con->buffer, con->bufferlen + quant);
+	if (!grown)
+		return false;
+	con->buffer = grown;
+	con->bufferlen += quant;
+	return true;
+}
+
+//FTESurf Patch 1965: a Content-Length value up to the end of its line: digits with only spaces around them, in range.
+static qboolean HTTP_ParseLength(const char *s, const char *end, size_t *out)
+{
+	const char *digits;
+	size_t v = 0;
+	while (s < end && (*s == ' ' || *s == '\t'))
+		s++;
+	for (digits = s; s < end && *s >= '0' && *s <= '9'; s++)
+	{
+		if (v > ((size_t)-2 - (*s - '0')) / 10)
+			return false;	//(size_t)-1 means none was given
+		v = v*10 + (*s - '0');
+	}
+	if (s == digits)
+		return false;
+	while (s < end && (*s == ' ' || *s == '\t' || *s == '\r'))
+		s++;
+	if (s != end)
+		return false;
+	*out = v;
+	return true;
+}
+
+//FTESurf Patch 1965: the \n ending chunk framing text that starts at `from`, looking past any NUL. NULL until it
+//arrives; *bad when more than HTTP_MAXCHUNKLINE arrived without one.
+static char *HTTP_ChunkLineEnd(struct http_dl_ctx_s *con, size_t from, qboolean *bad)
+{
+	char *nl = memchr(con->buffer + from, '\n', con->bufferused - from);
+	if (!nl && con->bufferused - from > HTTP_MAXCHUNKLINE)
+		*bad = true;
+	return nl;
 }
 
 static int VFSError_To_HTTP(int vfserr)
@@ -378,6 +412,8 @@ static qboolean HTTP_DL_Work(struct dl_download *dl)
 	char *msg;
 	int ammount;
 	qboolean transfercomplete = false;
+	qboolean badchunk = false;
+	size_t headerlimit = dl->headerlimit?dl->headerlimit:HTTP_MAXHEADERS;	//FTESurf Patch 1965: headers that never end
 
 #ifdef MULTITHREAD
 	//if we're running in a thread, wait for some actual activity instead of busylooping like an moron.
@@ -447,17 +483,20 @@ static qboolean HTTP_DL_Work(struct dl_download *dl)
 		break;
 
 	case HC_GETTINGHEADER:
-		if (dl->headerlimit && con->bufferused >= dl->headerlimit)
+		if (con->bufferused >= headerlimit)
 		{
 			dl->status = DL_FAILED;
 			return false;
 		}
-		if (con->bufferlen - con->bufferused < 1530)
-			ExpandBuffer(con, 1530);
+		if (con->bufferlen - con->bufferused < 1530 && !ExpandBuffer(con, 1530))
+		{
+			dl->status = DL_FAILED;
+			return false;
+		}
 
 		ammount = con->bufferlen-con->bufferused-15;
-		if (dl->headerlimit && ammount > dl->headerlimit-con->bufferused)
-			ammount = dl->headerlimit-con->bufferused;
+		if (ammount > headerlimit-con->bufferused)
+			ammount = headerlimit-con->bufferused;
 		ammount = VFS_READ(con->stream, con->buffer+con->bufferused, ammount);
 		if (!ammount)
 			return true;
@@ -543,8 +582,17 @@ static qboolean HTTP_DL_Work(struct dl_download *dl)
 				if (!nl)
 					break;//not complete, don't bother trying to parse it.
 
-				if (!strnicmp(msg, "Content-Length: ", 16))
-					con->contentlength = atoi(msg+16);
+				if (!strnicmp(msg, "Content-Length:", 15))
+				{	//FTESurf Patch 1965: was atoi; a value that isn't a size, or a second different one, fails
+					size_t length;
+					if (!HTTP_ParseLength(msg+15, nl, &length) || (con->contentlength != (size_t)-1 && con->contentlength != length))
+					{
+						Con_Printf("HTTP: bad Content-Length from %s\n", con->server);
+						dl->status = DL_FAILED;
+						return false;
+					}
+					con->contentlength = length;
+				}
 				else if (!strnicmp(msg, "Content-Type:", 13))
 				{
 					*nl = '\0';
@@ -612,6 +660,11 @@ static qboolean HTTP_DL_Work(struct dl_download *dl)
 
 			msg = COM_ParseOut(con->buffer, buffer, sizeof(buffer));
 			msg = COM_ParseOut(msg, buffer, sizeof(buffer));
+			if (!msg)
+			{	//FTESurf Patch 1965: no status code (msg was used as text below)
+				dl->status = DL_FAILED;
+				return false;
+			}
 
 			dl->replycode = atoi(buffer);
 
@@ -742,8 +795,11 @@ static qboolean HTTP_DL_Work(struct dl_download *dl)
 		dl->status = DL_ACTIVE;
 		goto firstread;	//oh noes! an evil goto! this is the easiest way to avoid the 'return' here when no data follows a 0-byte download
 	case HC_GETTING:
-		if (con->bufferlen - con->bufferused < 1530)
-			ExpandBuffer(con, 1530);
+		if (con->bufferlen - con->bufferused < 1530 && !ExpandBuffer(con, 1530))
+		{
+			dl->status = DL_FAILED;
+			return false;
+		}
 
 		ammount = VFS_READ(con->stream, con->buffer+con->bufferused, con->bufferlen-con->bufferused-1);
 		if (ammount == 0)
@@ -772,7 +828,7 @@ firstread:
 
 					if (con->chunksize == trim)
 					{	//we need to find the next \n and trim it.
-						nl = strchr(con->buffer+con->chunked+trim, '\n');
+						nl = HTTP_ChunkLineEnd(con, con->chunked+trim, &badchunk);
 						if (!nl)
 							break;
 						nl++;
@@ -796,14 +852,23 @@ firstread:
 				else
 				{
 					size_t nextsize;
-					nl = strchr(con->buffer+con->chunked, '\n');
+					char *digits = con->buffer+con->chunked, *end;
+					nl = HTTP_ChunkLineEnd(con, con->chunked, &badchunk);
 					if (!nl)
 						break;
-					nextsize = strtoul(con->buffer+con->chunked, NULL, 16);	//it's hex.
+					while (*digits == ' ' || *digits == '\t')
+						digits++;
+					nextsize = strtoul(digits, &end, 16);	//it's hex.
+					if (end == digits || (!(*digits >= '0' && *digits <= '9') && !((*digits|0x20) >= 'a' && (*digits|0x20) <= 'f')))
+					{	//FTESurf Patch 1965: not a size (was read as 0, the last chunk)
+						badchunk = true;
+						break;
+					}
 					nl++;
 					if (!nextsize) //eof. make sure we skip its \n too
 					{
-						nl = strchr(nl, '\n');
+						con->lastchunk = true;
+						nl = HTTP_ChunkLineEnd(con, nl - con->buffer, &badchunk);
 						if (!nl)
 							break;
 						transfercomplete = true;
@@ -812,7 +877,15 @@ firstread:
 					trim = nl - (con->buffer+con->chunked);
 					memmove(con->buffer + con->chunked, nl, con->buffer+con->bufferused-nl+1);
 					con->bufferused -= trim;
+					if (transfercomplete)
+						break;	//FTESurf Patch 1965: what follows the last chunk isn't read as more chunks
 				}
+			}
+			if (badchunk)
+			{
+				Con_Printf("HTTP: bad chunked reply from %s\n", con->server);
+				dl->status = DL_FAILED;
+				return false;
 			}
 
 			con->totalreceived+=con->chunked;
@@ -860,8 +933,8 @@ firstread:
 				}
 
 				//and move the unparsed chunk to the front.
-				memmove(con->buffer, con->buffer+con->bufferused, con->bufferused-chunk);
 				con->bufferused -= chunk;
+				memmove(con->buffer, con->buffer+chunk, con->bufferused);	//FTESurf Patch 1965: was read from past the received data
 			}
 			if (con->totalreceived == con->contentlength)
 				transfercomplete = true;
@@ -870,8 +943,8 @@ firstread:
 		if (!ammount || transfercomplete)
 		{	//server closed off the connection (or signalled eof/sent enough data).
 			//if (ammount) then we can save off the connection for reuse.
-			if (con->chunksize)
-				dl->status = DL_FAILED;
+			if (con->chunksize || (con->chunking && !con->lastchunk))
+				dl->status = DL_FAILED;	//FTESurf Patch 1965: also a chunked reply that ended before its last chunk
 			else
 			{
 #ifdef AVAIL_GZDEC
@@ -894,6 +967,23 @@ firstread:
 	}
 
 	return true;
+}
+
+//FTESurf Patch 1965: an address after its scheme: copies the server name, returns the path. NULL rather than a shortened
+//name or path: an empty name, one that doesn't fit, a path of pathsize or more, or control characters in either.
+static const char *HTTP_SplitAddress(const char *url, char *server, size_t serversize, size_t pathsize)
+{
+	const char *slash = strchr(url, '/'), *p;
+	size_t len = slash?(size_t)(slash - url):strlen(url);
+
+	if (!len || len >= serversize || (slash && strlen(slash) >= pathsize))
+		return NULL;
+	for (p = url; *p; p++)
+		if ((unsigned char)*p < ' ' || *p == 0x7f)
+			return NULL;
+	memcpy(server, url, len);
+	server[len] = 0;
+	return slash?slash:"/";
 }
 
 void HTTPDL_Establish(struct dl_download *dl)
@@ -929,8 +1019,7 @@ void HTTPDL_Establish(struct dl_download *dl)
 #else
 	char *cookies = "";
 #endif
-	char uri[MAX_OSPATH];
-	char *slash;
+	const char *uri;
 	const char *url = dl->redir;
 	if (!*url)
 		url = dl->url;
@@ -944,19 +1033,20 @@ void HTTPDL_Establish(struct dl_download *dl)
 		url+=7;
 
 	con = malloc(sizeof(*con));
+	if (!con)
+	{
+		dl->status = DL_FAILED;
+		return;
+	}
 	memset(con, 0, sizeof(*con));
 
-	slash = strchr(url, '/');
-	if (!slash)
+	uri = HTTP_SplitAddress(url, con->server, sizeof(con->server), MAX_OSPATH);
+	if (!uri)
 	{
-		Q_strncpyz(con->server, url, sizeof(con->server));
-		Q_strncpyz(uri, "/", sizeof(uri));
-	}
-	else
-	{
-		Q_strncpyz(uri, slash, sizeof(uri));
-		Q_strncpyz(con->server, url, sizeof(con->server));
-		con->server[slash-url] = '\0';
+		Con_Printf("HTTP: refused address (empty, too long, or control characters)\n");
+		free(con);
+		dl->status = DL_FAILED;
+		return;
 	}
 
 	dl->ctx = con;
@@ -1001,7 +1091,12 @@ void HTTPDL_Establish(struct dl_download *dl)
 #endif
 	if (dl->postdata || dl->postfile)
 	{
-		ExpandBuffer(con, 1024 + strlen(uri) + strlen(con->server) + strlen(cookies) + strlen(dl->postmimetype) + dl->postlen);
+		size_t head = 1024 + strlen(uri) + strlen(con->server) + strlen(cookies) + strlen(dl->postmimetype);
+		if (dl->postlen > (size_t)-1 - head || !ExpandBuffer(con, head + dl->postlen))
+		{
+			dl->status = DL_FAILED;
+			return;
+		}
 		Q_snprintfz(con->buffer, con->bufferlen,
 			"POST %s HTTP/1.1\r\n"
 			"Host: %s\r\n"
@@ -1019,18 +1114,30 @@ void HTTPDL_Establish(struct dl_download *dl)
 #endif
 			);
 		con->bufferused = strlen(con->buffer);
+		if (dl->postlen > con->bufferlen - con->bufferused)
+		{
+			dl->status = DL_FAILED;
+			return;
+		}
 		if (dl->postlen)
 			memcpy(con->buffer + con->bufferused, dl->postdata, dl->postlen);
 		con->bufferused += dl->postlen;
 		dl->postsent = 0;
 		dl->posttotal = con->bufferused + dl->postfilelen;
 		dl->postphase = 2;
-		if (dl->postfile && con->bufferlen < 256*1024)
-			ExpandBuffer(con, 256*1024);
+		if (dl->postfile && con->bufferlen < 256*1024 && !ExpandBuffer(con, 256*1024))
+		{
+			dl->status = DL_FAILED;
+			return;
+		}
 	}
 	else
 	{
-		ExpandBuffer(con, 512*1024);
+		if (!ExpandBuffer(con, 512*1024))
+		{
+			dl->status = DL_FAILED;
+			return;
+		}
 		Q_snprintfz(con->buffer, con->bufferlen,
 			"GET %s HTTP/1.1\r\n"
 			"Host: %s\r\n"
