@@ -2443,7 +2443,7 @@ void Master_CheckPollSockets(void)
 				serverinfo_t *selserver = selectedserver.inuse?Master_InfoForServer(&selectedserver.adr, selectedserver.brokerid):NULL;
 				serverinfo_t *info = Master_InfoForServer(&net_from, NULL);
 				info = Master_InfoForServer(&net_from, NULL);
-				if (selserver == info)
+				if (info && selserver == info && info->moreinfo)
 				{
 					char playeraddrbuf[256];
 					int playernum = MSG_ReadByte();
@@ -2454,6 +2454,8 @@ void Master_CheckPollSockets(void)
 					char *playeraddr = MSG_ReadStringBuffer(playeraddrbuf, sizeof(playeraddrbuf));
 					if (msg_badread)
 						continue;
+					if (playernum >= MAX_CLIENTS)
+						continue;	//no such slot in moreinfo->players
 
 					//might as well
 					IPLog_Add(playeraddr, playername);
@@ -2489,7 +2491,7 @@ void Master_CheckPollSockets(void)
 				serverinfo_t *info = Master_InfoForServer(&net_from, NULL);
 				char *s, *old;
 				info = Master_InfoForServer(&net_from, NULL);
-				if (selserver == info)
+				if (info && selserver == info && info->moreinfo)
 				{
 					s = MSG_ReadString();
 					if (msg_badread)
