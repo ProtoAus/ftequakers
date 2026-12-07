@@ -4096,7 +4096,12 @@ static void COM_BiDi_Parse(conchar_t *fte_restrict start, size_t length)
 	for (i = 0; i < length; i++)
 	{
 		c = start[i] & CON_CHARMASK;
-		if (c >= bidi_charcount)
+		if ((start[i] & CON_LONGCHAR_MASK) == CON_LONGCHAR && i+1 < length)
+		{	//a char past 0xffff is two conchars: one neutral run keeps them together (and in order, below)
+			fl[i++] = BIDI_NEUTRAL;
+			fl[i] = BIDI_NEUTRAL;
+		}
+		else if (c >= bidi_charcount)
 			fl[i] = BIDI_NEUTRAL;
 		else
 			fl[i] = bidi_chartype[c];
@@ -4128,7 +4133,7 @@ static void COM_BiDi_Parse(conchar_t *fte_restrict start, size_t length)
 			else
 				run = para;
 
-			while(runstart <= i)
+			while(runstart <= i && runstart < length)	//i is length when the run reaches the end
 				fl[runstart++] = run;
 			i++;
 		}
@@ -4158,6 +4163,16 @@ static void COM_BiDi_Parse(conchar_t *fte_restrict start, size_t length)
 					swap = start[runstart+j];
 					start[runstart+j] = start[i-j-1];
 					start[i-j-1] = swap;
+				}
+				for (j = runstart; j+1 < i; j++)
+				{	//each long char's lead conchar now follows its second: swap them back
+					if ((start[j+1] & CON_LONGCHAR_MASK) == CON_LONGCHAR)
+					{
+						swap = start[j];
+						start[j] = start[j+1];
+						start[j+1] = swap;
+						j++;
+					}
 				}
 			}
 			run = next;
