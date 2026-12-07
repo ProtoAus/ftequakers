@@ -5255,6 +5255,8 @@ static char *CLQEX_ReadStrings(void)
 	size_t ofs = 0;
 	for (a = 0; a < count && a < countof(arg); )
 	{
+		if (sizeof(inputs)-ofs-1 < 2)
+			break;	//MSG_ReadStringBuffer has no limit for size 0 (and writes 2 bytes for 1); the rest are skipped below
 		arg[a++] = MSG_ReadStringBuffer(inputs+ofs, sizeof(inputs)-ofs-1);
 		ofs += strlen(inputs+ofs)+1;
 		if (ofs >= sizeof(inputs))
@@ -9482,6 +9484,8 @@ static void CLQ2EX_LocPrint(int targetseat)
 	count = MSG_ReadByte();
 	for (a = 1; a <= count && a < countof(arg); )
 	{
+		if (sizeof(inputs)-ofs-1 < 2)
+			break;	//MSG_ReadStringBuffer has no limit for size 0 (and writes 2 bytes for 1); the rest are skipped below
 		arg[a] = MSG_ReadStringBuffer(inputs+ofs, sizeof(inputs)-ofs-1);
 		if (!strncmp(arg[a], "##P", 3))
 		{
