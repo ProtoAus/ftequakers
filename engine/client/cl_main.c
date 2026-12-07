@@ -1312,6 +1312,71 @@ Resend a connect message if the last one has timed out
 
 =================
 */
+/*FTESurf Patch 2022: CL_ReadPacket can disconnect, but whatever handed it the packet (NET_ReadPackets' loop over the
+  collection, an ICE or stream handler, NET_Tick) goes on using the collection and that connection after it returns.
+  While that runs, closing detaches instead: cls.sockets (or its "conn" route) is let go at once, as before, so a new
+  connection never shares it, and the detached one is closed by CL_ReadPackets once nothing is reading.*/
+static int cl_readingpacket;
+static ftenet_connections_t *cl_detachedcols[8];
+static ftenet_generic_connection_t *cl_detachedconns[8];
+static void CL_CloseSockets(qboolean all)
+{
+	size_t i, j;
+	if (!cls.sockets)
+		return;
+	if (!cl_readingpacket)
+	{
+		if (all)
+			NET_CloseClient();
+#ifdef TCPCONNECT
+		else	//disconnects it, without disconnecting the others.
+			FTENET_AddToCollection(cls.sockets, "conn", NULL, NA_INVALID, NP_DGRAM);
+#endif
+		return;
+	}
+	if (all)
+	{
+		for (i = 0; i < countof(cl_detachedcols) && cl_detachedcols[i]; i++)
+			;
+		if (i == countof(cl_detachedcols))
+			return;	//left open (leaks) rather than freed under a reader
+		cl_detachedcols[i] = cls.sockets;
+		cls.sockets = NULL;
+		return;
+	}
+#ifdef TCPCONNECT
+	for (j = 0; j < MAX_CONNECTIONS; j++)
+		if (cls.sockets->conn[j] && !strcmp(cls.sockets->conn[j]->name, "conn"))
+		{
+			for (i = 0; i < countof(cl_detachedconns) && cl_detachedconns[i]; i++)
+				;
+			if (i == countof(cl_detachedconns))
+				return;
+			cl_detachedconns[i] = cls.sockets->conn[j];
+			cls.sockets->conn[j] = NULL;
+		}
+#endif
+	(void)j;
+}
+static void CL_CloseDetachedSockets(void)
+{
+	size_t i;
+	if (cl_readingpacket)
+		return;
+	for (i = 0; i < countof(cl_detachedconns); i++)	//first: their owner may be a detached collection
+		if (cl_detachedconns[i])
+		{
+			cl_detachedconns[i]->Close(cl_detachedconns[i]);
+			cl_detachedconns[i] = NULL;
+		}
+	for (i = 0; i < countof(cl_detachedcols); i++)
+		if (cl_detachedcols[i])
+		{
+			FTENET_CloseCollection(cl_detachedcols[i]);
+			cl_detachedcols[i] = NULL;
+		}
+}
+
 void CL_CheckForResend (void)
 {
 	char	data[2048];
@@ -1874,7 +1939,7 @@ void CL_CheckForResend (void)
 		{
 			CL_ConnectAbort ("Unable to connect to %s, giving up\n", cls.servername);
 
-			NET_CloseClient();
+			CL_CloseSockets(true);	//FTESurf Patch 2022: was NET_CloseClient (a KEX or ICE reply runs this inside a read)
 		}
 	}
 }
@@ -2811,35 +2876,6 @@ This is also called on Host_Error, so it shouldn't cause any errors
 =====================
 */
 void CL_PasteDrop(void (*give)(const unsigned int *text, int chars, unsigned int vm));
-/*FTESurf Patch 2022: CL_ReadPacket can disconnect, but whatever handed it the packet (NET_ReadPackets' loop over the
-  collection, an ICE or stream handler) goes on using the collection and that connection after it returns. Closing
-  either waits until no packet is being read; CL_ReadPackets does it then.*/
-static int cl_readingpacket;
-static enum {CLOSE_CONN = 1, CLOSE_ALL = 2} cl_closepending;
-static void CL_CloseSockets(int what)
-{
-	if (cl_readingpacket)
-	{
-		cl_closepending |= what;
-		return;
-	}
-	if (what & CLOSE_ALL)
-		NET_CloseClient();
-#ifdef TCPCONNECT
-	else if (what & CLOSE_CONN)	//disconnects it, without disconnecting the others.
-		FTENET_AddToCollection(cls.sockets, "conn", NULL, NA_INVALID, NP_DGRAM);
-#endif
-}
-static void CL_ClosePendingSockets(void)
-{
-	int what = cl_closepending;
-	if (cl_readingpacket || !what)
-		return;
-	cl_closepending = 0;
-	if (cls.state == ca_disconnected && !connectinfo.trying)	//not if a new connection uses them by now
-		CL_CloseSockets(what);
-}
-
 void CL_Disconnect (const char *reason)
 {
 	qbyte	final[13];
@@ -2976,7 +3012,7 @@ void CL_Disconnect (const char *reason)
 		Z_Free(v);
 	}
 
-	CL_CloseSockets(CLOSE_CONN);	//FTESurf Patch 2022: was here directly
+	CL_CloseSockets(false);	//FTESurf Patch 2022: was here directly
 
 	Cvar_ForceSet(&cl_servername, "");
 
@@ -3002,7 +3038,7 @@ void CL_Disconnect_f (void)
 
 	CL_Disconnect (NULL);
 	CL_ConnectAbort(NULL);
-	CL_CloseSockets(CLOSE_ALL);	//FTESurf Patch 2022: was NET_CloseClient here
+	CL_CloseSockets(true);	//FTESurf Patch 2022: was NET_CloseClient here
 
 	(void)CSQC_UnconnectedInit();
 }
@@ -5620,15 +5656,19 @@ CL_ReadPackets
 */
 void CL_ReadPackets (void)
 {
-	CL_ClosePendingSockets();	//FTESurf Patch 2022: one asked for from NET_Tick's deliveries
+	CL_CloseDetachedSockets();	//FTESurf Patch 2022: one let go during NET_Tick
 	if	(cls.demoplayback != DPB_NONE)
 	{
 		while(CL_GetDemoMessage())
 			CL_ReadPacket();
 	}
 	else
+	{
+		cl_readingpacket++;	//its connections' own code runs between packets too (KEX, ICE replies)
 		NET_ReadPackets(cls.sockets);
-	CL_ClosePendingSockets();
+		cl_readingpacket--;
+	}
+	CL_CloseDetachedSockets();
 
 	//
 	// check timeout
@@ -8053,7 +8093,9 @@ double Host_Frame (double time)
 #ifdef PLUGINS
 	Plug_Tick();
 #endif
+	cl_readingpacket++;	//FTESurf Patch 2022: ICE delivers packets and transfers from here
 	NET_Tick();
+	cl_readingpacket--;
 	if (spike_enabled)
 		spike_early = Sys_DoubleTime();
 
