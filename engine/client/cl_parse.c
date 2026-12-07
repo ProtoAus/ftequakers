@@ -9457,8 +9457,8 @@ static char *CLQ2EX_ReformatBinds(int seat, const char *source, char *buffer, si
 
 		rep = va("<%s> %s\n", key, rep);
 
-		if (s+strlen(rep) >= buffer+buffersize)
-			rep = "";	//would overflow, just strip it out instead.
+		if (s+strlen(rep)+strlen(e)+1 > buffer+buffersize)
+			rep = "";	//would overflow (with the text after it), just strip it out instead.
 		memmove(s+strlen(rep), e, strlen(e)+1);
 		memcpy(s, rep, strlen(rep));
 		s += strlen(rep);
