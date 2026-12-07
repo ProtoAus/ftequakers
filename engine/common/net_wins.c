@@ -84,7 +84,7 @@ static cvar_t	net_enable_kexlobby			= CVARD("net_enable_"KEXLOBBY,			"0", "If en
 #endif
 #ifdef HAVE_CLIENT
 //FTESurf Patch 2089: the client side of the same transport, off until the player turns it on. Servers, maps and gamecode cannot set it.
-static cvar_t	cl_q2e_enable				= CVARFD("cl_q2e_enable",				"0", CVAR_ARCHIVE|CVAR_NOTFROMSERVER, "Allows connections to Quake II rerelease LAN servers: the connectq2e command, "KEXLOBBY":// addresses, a redirect to one, and the "KEXLOBBY" probe on Quake II connects.\n0: off (default); such connections are refused, never tried as plain udp. 1: on.\nOnly you can set this.");
+static cvar_t	cl_q2e_enable				= CVARFD("cl_q2e_enable",				"0", CVAR_ARCHIVE|CVAR_NOTFROMSERVER, "Allows connections to Quake II rerelease LAN servers: the connectq2e command, "KEXLOBBY":// addresses, a redirect to one, and the "KEXLOBBY" probe on Quake II connects.\n0: off (default); such connections are refused, never tried as plain udp. 1: on.\nJoining also needs cl_q2q3_enable 1 (Quake II and III servers).\nOnly you can set this.");
 #endif
 #endif
 
