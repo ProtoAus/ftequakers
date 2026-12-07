@@ -439,20 +439,20 @@ Cbuf_AddText
 Adds command text at the end of the buffer
 ============
 */
-void Cbuf_AddText (const char *text, int level)
+qboolean Cbuf_AddText (const char *text, int level)	//FTESurf: false when the text was refused
 {
 	int		l;
 
 	if (!Sys_IsMainThread())
 	{
 		COM_AddWork(WG_MAIN, Cbuf_WorkerAddText, NULL, Z_StrDup(text), level, 0);
-		return;
+		return true;
 	}
 
 	if (level > sizeof(cmd_text)/sizeof(cmd_text[0]) || level < 0)
 	{
 		Con_Printf("Bad execution level\n");
-		return;	//reject.
+		return false;	//reject.
 	}
 
 	l = Q_strlen (text);
@@ -471,7 +471,7 @@ void Cbuf_AddText (const char *text, int level)
 		if (newmax > cmd_maxbuffersize.ival && cmd_maxbuffersize.ival)
 		{
 			Con_TPrintf ("%s: overflow\n", "Cbuf_AddText");
-			return;
+			return false;
 		}
 		while (newmax < cmd_text[level].buf.cursize + l)
 			newmax*=2;
@@ -479,6 +479,7 @@ void Cbuf_AddText (const char *text, int level)
 		cmd_text[level].buf.maxsize = newmax;
 	}
 	SZ_Write (&cmd_text[level].buf, text, Q_strlen (text));
+	return true;
 }
 
 

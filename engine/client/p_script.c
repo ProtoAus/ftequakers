@@ -1172,10 +1172,12 @@ typedef struct partfile_s
 	struct partfile_s *next;
 	unsigned int id;
 	qboolean weak;
+	size_t size;	//counted in part_filebytes
 	char *text;
 	char name[1];
 } partfile_t;
 static partfile_t *part_files;		//waiting for their r_partfile, oldest first
+static size_t part_filebytes;		//held by part_files and part_filecur; see PART_MAXWAITING
 static partfile_t *part_filecur;	//being parsed (still set at a command's start only if an error jumped out of the parse)
 static unsigned int part_fileseq;
 static const char *part_filetext;	//the rest of part_filecur's text while it is parsed, else NULL
@@ -1231,6 +1233,7 @@ static void P_PutLineBack(char *line)
 }
 static void P_FreeParticleFile(partfile_t *pf)
 {
+	part_filebytes -= pf->size;
 	BZ_Free(pf->text);
 	Z_Free(pf);
 }
@@ -4052,6 +4055,7 @@ static qboolean P_SetNameSafe(const char *name)
 	return i > 0 && i < MAX_QPATH-16;	//room for particles/ and .cfg
 }
 #define PART_MAXFILE (1024*1024)
+#define PART_MAXWAITING (4*1024*1024)	//all queued files together, until their r_partfile lines run (the largest World of Surf file is 145 KB)
 static qboolean P_QueueParticleFile(const char *name, qboolean implicit, int level)
 {
 	char path[MAX_QPATH];
@@ -4074,17 +4078,29 @@ static qboolean P_QueueParticleFile(const char *name, qboolean implicit, int lev
 		FS_FreeFile(file);
 		return true;	//found: no fallback set
 	}
+	if (len + strlen(name) > PART_MAXWAITING - part_filebytes)
+	{	//as the command buffer refused text past its limit, the set stays unloaded until the next map
+		Con_Printf(CON_WARNING "%s not loaded: %u bytes of particle sets are already waiting to load\n", path, (unsigned)part_filebytes);
+		FS_FreeFile(file);
+		return true;
+	}
 	pf = Z_Malloc(sizeof(*pf) + strlen(name));
 	pf->text = BZ_Malloc(len+1);
 	memcpy(pf->text, text, len+1);
 	FS_FreeFile(file);
 	pf->id = ++part_fileseq;
 	pf->weak = implicit;
+	pf->size = len + strlen(name);
+	part_filebytes += pf->size;
 	strcpy(pf->name, name);
 	for (link = &part_files; *link; link = &(*link)->next)
 		;
 	*link = pf;
-	Cbuf_AddText(va("\nr_partfile %u\n", pf->id), level);
+	if (!Cbuf_AddText(va("\nr_partfile %u\n", pf->id), level))
+	{	//the buffer is full: nothing would ever parse it
+		*link = NULL;
+		P_FreeParticleFile(pf);
+	}
 	return true;
 }
 
@@ -4106,7 +4122,7 @@ static qboolean P_LoadParticleSet(char *name, qboolean implicit, qboolean showwa
 	for (cfg = loadedconfigs; cfg; cfg = cfg->next)
 	{
 		//already loaded?
-		if (!strcmp(cfg->name, name))
+		if (!Q_strcasecmp(cfg->name, name))	//FTESurf: as the file system finds the file
 			return false;
 	}
 	cfg = Z_Malloc(sizeof(*cfg) + strlen(name));
