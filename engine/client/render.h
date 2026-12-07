@@ -829,6 +829,7 @@ extern	cvar_t	r_shadows_bmodels;	//nettest: 0 = only models + the world cast sha
 extern	cvar_t	r_hidetextures;		//nettest: comma-separated BSP texture names to draw as nothing. Read in Mod_FinishTexture (gl_model.c).
 extern	cvar_t	r_goldsrc_worldmask;//nettest: GoldSrc '{' textures draw opaque on world faces. Read in Mod_MaskedTextureIsWorldOnly (gl_model.c).
 extern	cvar_t	r_texdiag;		//nettest: per-texture load diagnostic (gl_model.c).
+extern	cvar_t	r_hldetail;		//FTESurf Patch 2231: GoldSrc detail textures (gl_model.c).
 extern	cvar_t	r_shadow_realtime_dlight_ambient;
 extern	cvar_t	r_shadow_realtime_dlight_diffuse;
 extern	cvar_t	r_shadow_realtime_dlight_specular;

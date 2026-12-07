@@ -1966,6 +1966,7 @@ void Renderer_Init(void)
 	Cvar_Register (&r_hidetextures, GLRENDEREROPTIONS);	//nettest: BSP texture names to draw as nothing
 	Cvar_Register (&r_goldsrc_worldmask, GLRENDEREROPTIONS);	//nettest: '{' textures are opaque on GoldSrc world faces
 	Cvar_Register (&r_texdiag, GLRENDEREROPTIONS);	//nettest: per-texture load diagnostic
+	Cvar_Register (&r_hldetail, GLRENDEREROPTIONS);	//FTESurf Patch 2231
 
 	Cvar_Register (&gl_mindist, GLRENDEREROPTIONS);
 	Cvar_Register (&gl_load24bit, GRAPHICALNICETIES);

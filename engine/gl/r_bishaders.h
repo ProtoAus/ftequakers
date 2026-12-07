@@ -6576,6 +6576,7 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "!!samps =DELUXE deluxemap\n"
 "!!samps =LIGHTSTYLED =DELUXE deluxemap1 deluxemap2 deluxemap3\n"
 "!!samps =FAKESHADOWS shadowmap\n"
+"!!samps =DETAIL upper\n"
 "!!cvarf r_shadows_bias=0.5\n"
 "!!cvarf r_shadows_worldbias=0\n"
 
@@ -6850,6 +6851,11 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 
 //Read the base texture (with EIGHTBIT only alpha is needed)
 "vec4 col = texture2D(s_diffuse, tc);\n"
+"#ifdef DETAIL\n"
+"vec3 detail = texture2D(s_upper, tc * vec2(DETAIL)).rgb; //FTESurf Patch 2231: a GoldSrc detail texture\n"
+"if (detail.r + detail.g + detail.b > 0.0) //black = not loaded (r_nulltex): leave the wall as it was\n"
+"col.rgb *= detail * 2.0;\n"
+"#endif\n"
 
 "#if defined(BUMP) && (defined(DELUXE) || defined(SPECULAR) || defined(REFLECTCUBEMASK))\n"
 "vec3 norm = normalize(texture2D(s_normalmap, tc).rgb - 0.5);\n"

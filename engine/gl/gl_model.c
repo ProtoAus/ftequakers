@@ -1979,6 +1979,107 @@ cvar_t r_hidetextures = CVARFD("r_hidetextures", "", CVAR_ARCHIVE|CVAR_SHADERSYS
 //at (css_dust2's '{invisible' is on the world AND on fourteen submodels).
 cvar_t r_goldsrc_worldmask = CVARFD("r_goldsrc_worldmask", "1", CVAR_ARCHIVE|CVAR_SHADERSYSTEM, "GoldSrc BSPs: 1 = draw '{'-masked textures OPAQUE on worldspawn faces, matching GoldSrc (where masking requires an entity with Render Mode Solid). 0 = alpha-test them everywhere, the old behaviour. Only textures that no brush entity uses are affected. Takes effect on the next map load.");
 cvar_t r_texdiag = CVARFD("r_texdiag", "0", CVAR_SHADERSYSTEM, "Print one line per world texture as a map loads: its size, whether its pixels came with the bsp or must be resolved from a wad, and which shader it was given. Diagnostic for GoldSrc textures that render wrong.");
+cvar_t r_hldetail = CVARFD("r_hldetail", "1", CVAR_ARCHIVE|CVAR_SHADERSYSTEM, "FTESurf Patch 2231: GoldSrc maps draw the detail textures their maps/<map>_detail.txt lists (gfx/detail images blended over a world texture at its scale, as CS 1.6 and Xash3D do). 0 = off. Takes effect on the next map load.");
+
+/*FTESurf Patch 2231: a Half-Life map's detail list, maps/<map>_detail.txt: "<texture> <detail image> <xscale> <yscale>"
+  per line (// comments, CRLF), the image under gfx/ (detail/...), tiled xscale x yscale times per repeat of the texture and
+  multiplied in at 2x. One HL world loads at a time; the table is the last one read.*/
+typedef struct
+{
+	char tex[32];
+	char img[MAX_QPATH];
+	float xs, ys;
+} hldetail_t;
+static struct
+{
+	char model[MAX_QPATH];
+	int count;
+	hldetail_t *e;
+} mod_hldetail;
+static unsigned int Mod_HLDetailHash(const char *s)
+{	//FNV-1a
+	unsigned int h = 2166136261u;
+	while (*s)
+		h = (h ^ (unsigned char)*s++) * 16777619u;
+	return h;
+}
+static const hldetail_t *Mod_HLDetailFindRow(const char *tex)
+{
+	int i;
+	for (i = 0; i < mod_hldetail.count; i++)
+		if (!Q_strcasecmp(mod_hldetail.e[i].tex, tex))
+			return &mod_hldetail.e[i];
+	return NULL;
+}
+static const hldetail_t *Mod_HLDetailFind(model_t *mod, const char *tex)
+{
+	if (mod->fromgame != fg_halflife || !r_hldetail.ival || !*tex)
+		return NULL;
+	if (strcmp(mod_hldetail.model, mod->name))
+	{
+		char path[MAX_QPATH], *file, *line, *next;
+		size_t len;
+		BZ_Free(mod_hldetail.e);
+		mod_hldetail.e = NULL;
+		mod_hldetail.count = 0;
+		Q_strncpyz(mod_hldetail.model, mod->name, sizeof(mod_hldetail.model));
+		COM_StripExtension(mod->name, path, sizeof(path));
+		Q_strncatz(path, "_detail.txt", sizeof(path));
+		file = FS_LoadMallocFile(path, &len);
+		if (file && len > (1<<16))
+		{	//the import writes at most 256 rows; a package's list is untrusted
+			Con_Printf(CON_WARNING"%s: over 64 KiB, ignored\n", path);
+			BZ_Free(file);
+			file = NULL;
+		}
+		for (line = file; line && *line && mod_hldetail.count < 1024; line = next)
+		{
+			char t[4][MAX_QPATH], *c;
+			const char *p = line;
+			int n;
+			size_t il;
+			qboolean bad = false;
+			hldetail_t *d;
+			next = strchr(line, '\n');
+			if (next)
+				*next++ = 0;
+			for (n = 0; n < 4; n++)
+			{
+				while (*p == ' ' || *p == '\t' || *p == '\r')
+					p++;
+				if (!*p || (p[0] == '/' && p[1] == '/'))
+					break;
+				for (c = t[n]; *p && *p != ' ' && *p != '\t' && *p != '\r'; p++)
+				{
+					if (c == t[n] + sizeof(t[n]) - 1)
+						bad = true;	//too long: the row is dropped, not cut
+					else
+						*c++ = *p;
+				}
+				*c = 0;
+			}
+			if (bad || n < 4 || strlen(t[0]) >= sizeof(d->tex) || Q_strncasecmp(t[1], "detail/", 7) || strstr(t[1], "..") ||
+				strspn(t[1], "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-./") != strlen(t[1]))
+				continue;	//only images under gfx/detail/, as the import packs and the package check admits
+			il = strlen(t[1]);
+			if (il > 4 && !Q_strcasecmp(t[1] + il - 4, ".tga"))
+				t[1][il - 4] = 0;	//the name is the image's without its .tga (a dot inside it stays)
+			if (Mod_HLDetailFindRow(t[0]) || !COM_FCheckExists(va("gfx/%s.tga", t[1])))
+				continue;	//a texture listed twice keeps its first row; a missing image would draw the wall black
+			if (!(mod_hldetail.count & 63))
+				mod_hldetail.e = BZ_Realloc(mod_hldetail.e, sizeof(*mod_hldetail.e) * (mod_hldetail.count + 64));
+			d = &mod_hldetail.e[mod_hldetail.count++];
+			Q_strncpyz(d->tex, t[0], sizeof(d->tex));
+			Q_snprintfz(d->img, sizeof(d->img), "gfx/%s", t[1]);
+			d->xs = bound(0.01, atof(t[2]), 1000);
+			d->ys = bound(0.01, atof(t[3]), 1000);
+		}
+		BZ_Free(file);
+		if (mod_hldetail.count)
+			Con_DPrintf("%s: %i detail textures\n", path, mod_hldetail.count);
+	}
+	return Mod_HLDetailFindRow(tex);
+}
 
 static qboolean Mod_TextureIsHidden(const char *name)
 {
@@ -2060,6 +2161,7 @@ static void Mod_FinishTexture(model_t *mod, texture_t *tx, const char *loadname,
 	char *star;
 	const char *origname = NULL;
 	const char *shadername = tx->name;
+	const hldetail_t *det;
 
 	//nettest: named in r_hidetextures -> a shader that draws nothing.  Done BEFORE the
 	//normal registration so the texture's own image is never even uploaded.
@@ -2114,6 +2216,19 @@ static void Mod_FinishTexture(model_t *mod, texture_t *tx, const char *loadname,
 			if (tx->srcfmt == TF_MIP4_8PAL24_T255)
 				tx->srcfmt = TF_MIP4_8PAL24;
 			tx->shader = R_RegisterShader_Lightmap (mod, va("%s#HLWORLDOPAQUE", shadername));
+		}
+		else if (!strchr("{!*+~", *tx->name) && Q_strncasecmp(tx->name, "sky", 3) && (det = Mod_HLDetailFind(mod, tx->name)) &&
+			sh_config.progs_supported && qrenderer == QR_OPENGL)
+		{	//FTESurf Patch 2231: the plain lightmapped wall (Shader_DefaultBSPLM's GLSL script) with its detail image; the name
+			//carries the image's hash, as another map's texture of the same name may list another image
+			tx->shader = R_RegisterShader(va("%s#HLDETAIL=%g,%g#%08x", shadername, det->xs, det->ys, Mod_HLDetailHash(det->img)), SUF_LIGHTMAP, va(
+				"{\n"
+					"fte_program defaultwall#DETAIL=%g,%g\n"
+					"uppermap %s\n"
+					"{\n"
+						"map $diffuse\n"
+					"}\n"
+				"}\n", det->xs, det->ys, det->img));
 		}
 		else
 			tx->shader = R_RegisterCustom (mod, shadername, SUF_LIGHTMAP, Shader_DefaultBSPQ1, NULL);

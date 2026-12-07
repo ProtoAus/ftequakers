@@ -10963,7 +10963,7 @@ static qboolean FS_Addon_MountSourcePack(const char *spec, const char *syspath, 
 	return true;
 }
 //FTESurf Patch 1656: a GoldSrc package may hold only what tools/gsrcpack.py writes: maps/<id>.bsp, WADs at its
-//root, and models, sprites, sounds and sky images. Anything else (a cfg, shader, progs, particle script) refuses
+//root, and models, sprites, sounds and sky images (P2231: and detail textures with the map's detail list). Anything else (a cfg, shader, progs, particle script) refuses
 //the whole package, so a packing mistake cannot add a file the engine would run.
 typedef struct {const char *bsp; int bad; char first[MAX_QPATH];} gspackcheck_t;
 static int QDECL FS_Addon_PackFileOk(const char *fname, qofs_t fsize, time_t mtime, void *parm, searchpathfuncs_t *spath)
@@ -10988,6 +10988,15 @@ static int QDECL FS_Addon_PackFileOk(const char *fname, qofs_t fsize, time_t mti
 		ok = !Q_strcasecmp(ext, ".wav") || !Q_strcasecmp(ext, ".mp3") || !Q_strcasecmp(ext, ".ogg");
 	else if (!Q_strncasecmp(fname, "gfx/env/", 8))
 		ok = !Q_strcasecmp(ext, ".tga") || !Q_strcasecmp(ext, ".bmp");
+	else if (!Q_strncasecmp(fname, "gfx/detail/", 11))
+		ok = !Q_strcasecmp(ext, ".tga");	//FTESurf Patch 2231: detail textures
+	else if (!Q_strcasecmp(ext, ".txt"))
+	{	//FTESurf Patch 2231: the map's own detail list, maps/<id>_detail.txt, and nothing else
+		char want[MAX_QPATH];
+		COM_StripExtension(c->bsp, want, sizeof(want));
+		Q_strncatz(want, "_detail.txt", sizeof(want));
+		ok = !Q_strcasecmp(fname, want);
+	}
 	else
 		ok = false;
 	if (!ok && !c->bad++)
@@ -13334,7 +13343,7 @@ qboolean FS_GoldSrc_LocalReady(const char *name)
 #ifdef FS_LOCAL_GOLDSRC_IMPORT
 // Both helpers travel in the existing signed scripts/ namespace. Verify the actual
 // bytes before compiling either file, never import a helper via the game's search path.
-static char fs_gsimport_mainpin[] = "GSIMPORT_MAIN:8eb04829c928867a2d00bec7ff940e688169d7f994783a507b307a3a80c8a696";
+static char fs_gsimport_mainpin[] = "GSIMPORT_MAIN:4c3feb054a9d0f2a932b1241c67c2f84f93be6d758847c7098540813c39462cc";
 static char fs_gsimport_packpin[] = "GSIMPORT_PACK:9cc9477ecfa404595d0cd1661291a9cb9bec23c96eb515c3c54781bdeccc2919";
 static char fs_gsimport_boot[] =
 	"import hashlib, os, pathlib, stat, sys, types\n"
