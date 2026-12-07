@@ -3557,8 +3557,8 @@ static int CL_ReadServerInfo(char *msg, enum masterprotocol_e prototype, qboolea
 	info->numhumans = info->players - info->numbots;
 	info->freeslots = info->maxplayers - info->players;
 
-	strcpy(details.info, msg);
-	msg = msg+strlen(msg)+1;
+	Q_strncpyz(details.info, msg, sizeof(details.info));
+	msg = nl?nl:msg+strlen(msg);	//the player lines, or the end of the text when there are none
 
 	//clear player info. unless its an NQ server, which have some really annoying protocol to find out the players.
 	if ((info->special & (SS_PROTOCOLMASK|SS_GETINFO)) == SS_NETQUAKE)
