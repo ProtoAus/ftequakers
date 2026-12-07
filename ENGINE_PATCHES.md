@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2221 — Vote refusal replies at most once a second (server QC only: sv_vote.qc)
+
+**Problem.** `Vote_Say`'s "map votes are unavailable during a tournament" and "one command a second" replies answered every vote command, so a packet of commands drew one reply each, to the sender only. Patch 2219's "that's too long" reply also set `vote_cmdat`, so a real vote command in the next second was refused as "one command a second".
+
+**Change.** A new field `vote_nackat` gates all three refusal replies to one a second per player and is reset at every begin with the other vote fields. Refusals no longer touch `vote_cmdat`.
+
+**Verified.** Built with the 0.1.86 fteqcc, three VMs at 0 warnings (csprogs unchanged). QC VM harness with the live lobby qwprogs as the control: 200 `rtv` in one frame drew 199 "one command a second" replies on the control and 1 now; 20 during a tournament, 20 then 1; `nextmap` 0.5 s after a too-long nominate refused on the control, answered now. All 3,844 cases of the earlier chat/vote/timefmt suite identical apart from those intended differences. Not yet on the lobbies.
+
 ## Patch 2219 — Lobby game code: limits on test, chat and vote commands; save replies name the map (server QC only: sv_player.qc, sv_vote.qc, sv_saveloc.qc)
 
 **Problem.** A review of the lobby game code found commands whose cost grows with what the client sends. `cmd timefmt`, Patch 496's formatter test, was open to everyone, and its `sweep` form printed as many lines to the server console as it was asked for. The chat parser (`say`/`say_team` in `SV_ParseClientCommand`) rebuilt a message by joining it word by word, and the all-digits check read the whole tail on every pass, so a long message cost the square of its length; `Vote_Say` joined every word of `!nominate`. The save list's header and the save-write error printed the full save folder path, which the player does not need.
