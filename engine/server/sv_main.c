@@ -7060,9 +7060,14 @@ void SV_ExtractFromUserinfo (client_t *cl, qboolean verbose)
 				if (cl->edict)
 					cl->edict->xv->clientcolors = cl->playercolor;
 #endif
-				MSG_WriteByte (&sv.nqreliable_datagram, svc_updatecolors);
-				MSG_WriteByte (&sv.nqreliable_datagram, cl-svs.clients);
-				MSG_WriteByte (&sv.nqreliable_datagram, cl->playercolor);
+				//FTESurf P2024: this broadcast buffer has no overflow allowance (full, it stops the server) and a client
+				//can change colour many times a frame, so an update that does not fit is skipped.
+				if (sv.nqreliable_datagram.maxsize - sv.nqreliable_datagram.cursize >= 3)
+				{
+					MSG_WriteByte (&sv.nqreliable_datagram, svc_updatecolors);
+					MSG_WriteByte (&sv.nqreliable_datagram, cl-svs.clients);
+					MSG_WriteByte (&sv.nqreliable_datagram, cl->playercolor);
+				}
 			}
 		}
 	}
