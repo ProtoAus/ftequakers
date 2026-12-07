@@ -3210,10 +3210,13 @@ r_refdef must be set before the first call
 #ifndef GL_CONDITION_SATISFIED
 #define GL_CONDITION_SATISFIED 0x911C
 #endif
+#ifndef GL_WAIT_FAILED
+#define GL_WAIT_FAILED 0x911D	//FTESurf Patch 2218
+#endif
 static GLuint ae_pbo;
 static size_t ae_pbosize;
 static GLsync ae_fence;
-static int ae_pending, ae_width, ae_framesout;
+static int ae_pending, ae_width;
 static float ae_readexp = 1, ae_target = 1, ae_skyvalue = 1;
 static double ae_lastread, ae_lastframe;
 static int ae_framecount = -1;
@@ -3297,8 +3300,14 @@ static void GLR_AutoExposureFrame(qboolean rtview, const float *crop, qboolean m
 	ae_lastframe = now;
 	if (ae_pending)
 	{
+		/*FTESurf Patch 2218: map the PBO only once the GPU has passed the fence. P1764 also mapped it after 8 frames
+		  whatever the fence said, and that map waits for every frame queued ahead of the read: with explicit sync on and
+		  no fps cap nothing bounds that queue (dozens of frames at 500 fps), so the 0.1 s read became a 30-87 ms frame,
+		  booked to CSQC's renderscene (surf_fairy 0.1% low 36 fps against 126 with explicit sync off; any HDR Source
+		  map). The exposure eases over hundreds of ms, so a read that lands frames later changes nothing visible. A
+		  fence still unsignalled a second after the read (a lost or hung context) is read anyway, so it can't stick.*/
 		GLenum st = qglClientWaitSync(ae_fence, 0, 0);
-		if (st == GL_ALREADY_SIGNALED || st == GL_CONDITION_SATISFIED || ++ae_framesout > 8)
+		if (st == GL_ALREADY_SIGNALED || st == GL_CONDITION_SATISFIED || st == GL_WAIT_FAILED || now - ae_lastread > 1.0)
 		{
 			GLR_AutoExposureRead();
 			if (qglDeleteSync)
@@ -3339,7 +3348,6 @@ static void GLR_AutoExposureFrame(qboolean rtview, const float *crop, qboolean m
 			qglBindBufferARB(GL_PIXEL_PACK_BUFFER_ARB, 0);
 			ae_fence = qglFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
 			ae_pending = !!ae_fence;
-			ae_framesout = 0;
 			ae_readexp = max(r_autoexposure_value * ((r_exposure.value > 0) ? r_exposure.value : 1), 0.01f);
 			if (vid.flags & VID_SRGBAWARE)	//linear shading: the 1/2.2 power R_UpdateHDR applies is a linear scale here
 				ae_readexp = pow(ae_readexp, 1/2.2);
