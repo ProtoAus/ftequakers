@@ -4327,6 +4327,17 @@ skipblock:
 	If_Token_Clear(ts);
 }
 
+//FTESurf: a CVAR_NOUNSAFEEXPAND cvar's value is not read for an insecure caller (as Cmd_ExpandCvar).
+static qboolean Cmd_CvarSecret(cvar_t *v)
+{
+	if (v && (v->flags & CVAR_NOUNSAFEEXPAND) && Cmd_IsInsecure())
+	{
+		Con_Printf ("%s: %s is not readable from a server or csqc\n", Cmd_Argv(0), v->name);
+		return true;
+	}
+	return false;
+}
+
 static void Cmd_Vstr_f( void )
 {
 	char	*v;
@@ -4337,6 +4348,8 @@ static void Cmd_Vstr_f( void )
 		return;
 	}
 
+	if (Cmd_CvarSecret(Cvar_FindVar(Cmd_Argv(1))))
+		return;
 	v = Cvar_VariableString(Cmd_Argv(1));
 	Cbuf_InsertText(v, Cmd_ExecLevel, true);
 }
@@ -4377,6 +4390,8 @@ static void Cmd_toggle_f(void)
 		Con_Printf ("variable %s is readonly\n", v->name);
 		return;
 	}
+	if (Cmd_CvarSecret(v))	//it compares the value
+		return;
 
 	if (Cmd_Argc() >= 3)
 	{
@@ -4638,7 +4653,8 @@ static void Cvar_Inc_f (void)
 	}
 	if (Cmd_CvarRestricted(var))
 		return;
-
+	if (Cmd_CvarSecret(var))
+		return;
 
 	delta = (c == 3) ? atof (Cmd_Argv(2)) : 1;
 
@@ -4683,6 +4699,12 @@ static void Cvar_Watch_f(void)
 	cvar_t *var;
 	cvar_group_t *grp;
 	extern cvar_group_t *cvar_groups;
+
+	if (Cmd_IsInsecure())	//FTESurf: watching prints every new value, secrets included
+	{
+		Con_Printf ("%s: not permitted from a server or csqc\n", Cmd_Argv(0));
+		return;
+	}
 
 	if (!strcmp(cvarname, ""))
 	{

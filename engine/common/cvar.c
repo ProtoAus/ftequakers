@@ -1630,6 +1630,8 @@ qboolean	Cvar_Command (cvar_t *v, int level)
 // perform a variable print or set
 	if (Cmd_Argc() == 1)
 	{
+		if ((v->flags & CVAR_NOUNSAFEEXPAND) && level >= RESTRICT_INSECURE)
+			return true;	//FTESurf: no secret's value on screen for a server or csqc (as Cmd_ExpandCvar)
 		const char *sval = Cvar_ServerValue(v);	//FTESurf Patch 1641
 		if (sval)
 		{
