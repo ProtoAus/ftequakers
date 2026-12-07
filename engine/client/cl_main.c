@@ -4531,7 +4531,8 @@ static void CL_ConnectionlessPacket_Connection(char *tokens)
 			else if (!strncmp(com_token, "map=", 4))
 				SCR_ImageName(com_token+4);
 			else if (!strncmp(com_token, "dlserver=", 9))
-				Q_strncpyz(cls.downloadurl, com_token+9, sizeof(cls.downloadurl));
+				;	//FTESurf Patch 1979: ignored: it was never cleared, so it outlived the server that sent it.
+					//A server's own sv_dlURL serverinfo key still works.
 			else if (!strcmp(com_token, STRINGIFY(PROTOCOL_VERSION_Q2EX)))
 				connectinfo.subprotocol = atoi(com_token);
 			else
