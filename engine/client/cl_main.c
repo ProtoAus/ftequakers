@@ -139,6 +139,10 @@ cvar_t	record_flush = CVARD("record_flush", "0", "If set, explicitly flushes dem
 cvar_t cl_demospeed = CVARF("cl_demospeed", "1", 0);
 cvar_t	cl_demoreel = CVARFD("cl_demoreel", "0", CVAR_SAVE, "When enabled, the engine will begin playing a demo loop on startup.");
 
+#if defined(Q2CLIENT) || defined(Q3CLIENT)
+static cvar_t cl_q2q3_enable = CVARFD("cl_q2q3_enable", "0", CVAR_ARCHIVE|CVAR_NOTFROMSERVER, "Allows joining Quake II and Quake III servers (a server's reply picks the protocol).\n0: off (default); their replies are ignored. Local games are not affected. 1: on.\nOnly you can set this.");
+#define CL_Q2Q3_OFF_TEXT "Quake II/III servers are off; set cl_q2q3_enable 1 to allow"
+#endif
 cvar_t cl_loopbackprotocol = CVARD("cl_loopbackprotocol", "qw", "Which protocol to use for single-player/the internal client. Should be one of: qw, qwid, nqid, nq, fitz, bjp3, dp6, dp7, auto. If 'auto', will use qw protocols for qw mods, and nq protocols for nq mods.");
 #ifdef FTE_TARGET_WEB
 static cvar_t cl_verify_urischeme = CVARAFD("cl_verify_urischeme", "2", "cl_verify_qwprotocol"/*ezquake, inappropriate for misc schemes*/, CVAR_NOSAVE/*checked at startup, so its only really default.cfg that sets it*/, "0: Do nothing.\n1: Check whether our protocol scheme is registered and prompt the user to register associations.\n2: Always re-register on every startup, without prompting. Sledgehammer style.");
@@ -1266,6 +1270,17 @@ static void CL_ResolveServer(void *vctx, void *data, size_t a, size_t b)
 
 	COM_AddWork(WG_MAIN, CL_ResolvedServer, ctx, data, a, b);
 }
+#if defined(Q2CLIENT) || defined(Q3CLIENT)
+static qboolean CL_Q2Q3Allowed(void)
+{	//a remote reply may only switch us to Quake II or III code when the player turned that on
+	static float throttle;
+	if (cl_q2q3_enable.ival || net_from.type == NA_LOOPBACK)
+		return true;
+	if (connectinfo.trying && CL_IsPendingServerAddress(&net_from))
+		Con_ThrottlePrintf(&throttle, 0, CON_WARNING CL_Q2Q3_OFF_TEXT "\n");
+	return false;
+}
+#endif
 #ifdef Q3CLIENT
 static qboolean CL_Q3Loaded(void)
 {	//anything that switches to Quake 3 needs the plugin's client half (it may be missing, unloaded, or a server-only build)
@@ -4717,7 +4732,7 @@ void CL_ConnectionlessPacket (void)
 #ifdef Q3CLIENT
 		if (!strcmp(com_token, "onnectResponse"))
 		{
-			if (!CL_Q3Loaded())
+			if (!CL_Q3Loaded() || !CL_Q2Q3Allowed())
 				return;	//can't be ours: we never asked for Quake 3 without it
 			connectinfo.protocol = CP_QUAKE3;
 			CL_ConnectionlessPacket_Connection(s);
@@ -4727,6 +4742,8 @@ void CL_ConnectionlessPacket (void)
 #ifdef Q2CLIENT
 		if (!strcmp(com_token, "lient_connect"))
 		{
+			if (!CL_Q2Q3Allowed())
+				return;
 			connectinfo.protocol = CP_QUAKE2;
 			CL_ConnectionlessPacket_Connection(s);
 			return;
@@ -4753,6 +4770,8 @@ void CL_ConnectionlessPacket (void)
 				Con_Printf("\nUnable to connect to Quake3: its plugin is not loaded\n");
 				return;
 			}
+			if (!CL_Q2Q3Allowed())
+				return;
 			if (connectinfo.protocol == CP_QUAKE3 || connectinfo.protocol == CP_UNKNOWN)
 			{
 				/*throttle*/
@@ -4814,6 +4833,8 @@ void CL_ConnectionlessPacket (void)
 			}
 
 #ifdef Q2CLIENT
+			if (!CL_Q2Q3Allowed())
+				return;
 			if (connectinfo.protocol == CP_QUAKE2 || connectinfo.protocol == CP_UNKNOWN)
 			{
 				connectinfo.protocol = CP_QUAKE2;
@@ -6557,6 +6578,9 @@ void CL_Init (void)
 
 #ifndef SERVERONLY
 	Cvar_Register (&cl_loopbackprotocol,			cl_controlgroup);
+#if defined(Q2CLIENT) || defined(Q3CLIENT)
+	Cvar_Register (&cl_q2q3_enable,				cl_controlgroup);
+#endif
 #endif
 	Cvar_Register (&cl_verify_urischeme,			cl_controlgroup);
 
