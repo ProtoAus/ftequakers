@@ -6726,6 +6726,7 @@ void QCBUILTIN PF_uri_unescape  (pubprogfuncs_t *prinst, struct globalvars_s *pr
 }
 
 #ifdef WEBCLIENT
+#define URI_GET_MAXREPLY (64u<<20)	//FTESurf: a reply given to QC as one string (and its download size limit)
 typedef struct
 {
 	world_t *w;
@@ -6765,14 +6766,28 @@ static void PR_uri_get_callback2(int iarg, void *data)
 			G_INT(OFS_PARM3) = 0;
 
 			if (ctx->file)
-			{
-				len = VFS_GETLEN(ctx->file);
-				G_INT(OFS_PARM2) = prinst->AllocTempString(prinst, &buffer, len+1);
-				len = VFS_READ(ctx->file, buffer, len);
-				if (len < 0)
-					len = 0;
-				buffer[len] = 0;
-				G_INT(OFS_PARM3) = len;
+			{	//FTESurf: the length is the reply's (a gzip one decodes to what the server says): qofs_t, at most
+				//URI_GET_MAXREPLY, and read whole or not at all (as int it could go negative or wrap the allocation)
+				qofs_t flen = VFS_GETLEN(ctx->file);
+				buffer = NULL;
+				len = -1;
+				if (flen <= URI_GET_MAXREPLY)
+				{
+					G_INT(OFS_PARM2) = prinst->AllocTempString(prinst, &buffer, (unsigned int)flen+1);
+					if (G_INT(OFS_PARM2) && buffer)
+						len = VFS_READ(ctx->file, buffer, (int)flen);
+				}
+				if (len < 0 || (qofs_t)len != flen)
+				{
+					Con_Printf("uri_get: reply of %"PRIu64" bytes not delivered (at most %u)\n", (quint64_t)flen, (unsigned int)URI_GET_MAXREPLY);
+					G_FLOAT(OFS_PARM1) = 413;
+					G_INT(OFS_PARM2) = 0;
+				}
+				else
+				{
+					buffer[len] = 0;
+					G_INT(OFS_PARM3) = len;
+				}
 			}
 
 			PR_ExecuteProgram(prinst, func);
@@ -6900,6 +6915,7 @@ void QCBUILTIN PF_uri_get  (pubprogfuncs_t *prinst, struct globalvars_s *pr_glob
 		dl->user_num = *w->g.self;
 		dl->user_sequence = w->spawncount;
 		dl->isquery = true;
+		dl->sizelimit = URI_GET_MAXREPLY;	//FTESurf: no more than the callback hands to QC (was 2 GiB)
 
 #ifdef MULTITHREAD
 		DL_CreateThread(dl, NULL, NULL);
@@ -6991,6 +7007,7 @@ void QCBUILTIN PF_uri_postfile(pubprogfuncs_t *prinst, struct globalvars_s *pr_g
 	dl->postgzip = !!(flags & 1);
 	dl->posttotal = headlen + len;
 	dl->redircount = 11;	//the client's redirect guard refuses the first: a body never follows one
+	dl->sizelimit = URI_GET_MAXREPLY;	//FTESurf: its reply goes to the same callback
 	dl->user_ctx = w;
 	dl->user_float = id;
 	dl->user_num = *w->g.self;

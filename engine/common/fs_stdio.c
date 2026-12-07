@@ -34,11 +34,15 @@ typedef struct {
 static int QDECL VFSSTDIO_ReadBytes (struct vfsfile_s *file, void *buffer, int bytestoread)
 {
 	vfsstdiofile_t *intfile = (vfsstdiofile_t*)file;
+	if (bytestoread < 0)
+		return -1;	//FTESurf: fread would take it as a huge size_t
 	return fread(buffer, 1, bytestoread, intfile->handle);
 }
 static int QDECL VFSSTDIO_WriteBytes (struct vfsfile_s *file, const void *buffer, int bytestoread)
 {
 	vfsstdiofile_t *intfile = (vfsstdiofile_t*)file;
+	if (bytestoread < 0)
+		return -1;	//FTESurf: likewise fwrite
 	return fwrite(buffer, 1, bytestoread, intfile->handle);
 }
 static qboolean QDECL VFSSTDIO_Seek (struct vfsfile_s *file, qofs_t pos)

@@ -707,8 +707,12 @@ typedef struct vfsfile_s
 #define VFS_TELL(vf) ((vf)->Tell(vf))
 #define VFS_GETLEN(vf) ((vf)->GetLen(vf))
 #define VFS_SEEK(vf,pos) ((vf)->Seek(vf,pos))
-#define VFS_READ(vf,buffer,buflen) ((vf)->ReadBytes(vf,buffer,buflen))
-#define VFS_WRITE(vf,buffer,buflen) ((vf)->WriteBytes(vf,buffer,buflen))
+//FTESurf: a negative count is an error, not a huge size_t (fread, fwrite and memcpy behind ReadBytes/WriteBytes would take
+//it as one). Static inline because plugins include this header and cannot link an engine symbol.
+fte_inlinestatic int VFS_ReadChecked(vfsfile_t *vf, void *buffer, int len) {return (len < 0)?VFS_ERROR_UNSPECIFIED:vf->ReadBytes(vf,buffer,len);}
+fte_inlinestatic int VFS_WriteChecked(vfsfile_t *vf, const void *buffer, int len) {return (len < 0)?VFS_ERROR_UNSPECIFIED:vf->WriteBytes(vf,buffer,len);}
+#define VFS_READ(vf,buffer,buflen) VFS_ReadChecked(vf,buffer,buflen)
+#define VFS_WRITE(vf,buffer,buflen) VFS_WriteChecked(vf,buffer,buflen)
 #define VFS_FLUSH(vf) do{if((vf)->Flush)(vf)->Flush(vf);}while(0)
 #define VFS_PUTS(vf,s) do{const char *t=s;(vf)->WriteBytes(vf,t,strlen(t));}while(0)
 char *VFS_GETS(vfsfile_t *vf, char *buffer, size_t buflen);
