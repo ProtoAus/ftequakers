@@ -2598,19 +2598,50 @@ static qboolean Con_UndoStep(conundo_t *from, int *fromn, conundo_t *to, int *to
 	return true;
 }
 
+char *cl_csqcclipboard;	//FTESurf: the last text csprogs put on the clipboard (pr_clcmd.c), or NULL
+//FTESurf: the same text, line ends aside (the system clipboard may turn \n into \r\n)
+static qboolean Key_SameClipText(const char *a, const char *b)
+{
+	for (;;)
+	{
+		while (*a == '\r') a++;
+		while (*b == '\r') b++;
+		if (*a != *b)
+			return false;
+		if (!*a)
+			return true;
+		a++, b++;
+	}
+}
 static void Key_ConsolePaste(void *ctx, const char *utf8)
 {
 	unsigned char **line = ctx;
 	int *linepos = ((line == &chat_buffer)?&chat_bufferpos:&key_linepos);
 	if (utf8 && *utf8)
 	{	//FTESurf Patch 1642: a paste replaces the selection
+		int start;
+		qboolean multi = false;
+		if (line == &key_lines[edit_line])
+		{	/*FTESurf: the console's line runs as typed. Text csprogs put on the clipboard (pr_clcmd.c) isn't
+			  pasted there if it holds more than one command, and any paste that does leaves the caret at its
+			  start, so its first command is the part in view.*/
+			multi = strpbrk(utf8, ";\n\r") != NULL;
+			if (multi && cl_csqcclipboard && Key_SameClipText(utf8, cl_csqcclipboard))
+			{
+				Con_Printf("The game's scripts put that text on the clipboard and it holds more than one command, so it isn't pasted here.\n");
+				return;
+			}
+		}
 		if (line == &key_lines[edit_line] && !con_undo_inkey)
 		{	//FTESurf Patch 1644: an asynchronous paste, after its key's own record
 			Con_UndoRecord((char*)*line, *linepos, key_selanchor);
 			con_undo_typed = -1;
 		}
 		Key_LineDeleteSelection(line, 0, linepos);
+		start = *linepos;
 		Key_EntryInsert(line, linepos, utf8);
+		if (multi)
+			*linepos = start;
 		key_caretmoved = realtime;
 	}
 }

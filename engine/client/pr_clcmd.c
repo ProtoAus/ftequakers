@@ -1173,10 +1173,16 @@ void CL_PasteDrop(pastegive_t give)
 	}
 }
 
+extern char *cl_csqcclipboard;	//FTESurf: keys.c (Key_ConsolePaste)
 void QCBUILTIN PF_cl_clipboard_set(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
 {
 	clipboardtype_t cliptype = G_FLOAT(OFS_PARM0);
 	const char *str = PR_GetStringOfs(prinst, OFS_PARM1);
+#ifdef CSQC_DAT
+	extern world_t csqc_world;
+	Z_Free(cl_csqcclipboard);
+	cl_csqcclipboard = (prinst == csqc_world.progs) ? Z_StrDup(str) : NULL;
+#endif
 	Sys_SaveClipboard(cliptype, str);
 }
 
