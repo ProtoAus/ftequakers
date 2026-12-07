@@ -296,6 +296,7 @@ void VARGS Con_DLPrintf (int level, const char *fmt, ...) LIKEPRINTF(2);	//devel
 void VARGS Con_ThrottlePrintf (float *timer, int developerlevel, const char *fmt, ...) LIKEPRINTF(3); //for spammed warnings, so they don't spam prints with every single frame/call. the timer arg should be a static local.
 void VARGS Con_SafePrintf (const char *fmt, ...) LIKEPRINTF(1);
 void Con_Footerf(console_t *con, qboolean append, const char *fmt, ...) LIKEPRINTF(3); 
+void Con_InputShowAll(conchar_t *c, conchar_t *end);	//FTESurf: the input line, drawn and measured whole
 const char *Con_EscapeConsoleMarkup(const char *text, char *out, size_t outsize);
 void Con_Clear_f (void);
 void Con_DrawNotify (void);

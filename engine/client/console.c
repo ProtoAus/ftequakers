@@ -2138,6 +2138,7 @@ static int Con_InputWidthTo(console_t *con, unsigned char *text, int b)
 	text[b] = 0;
 	end = COM_ParseFunString(CON_WHITEMASK, text, start, (countof(buf) - (start-buf) - 1) * sizeof(buf[0]), PFS_KEEPMARKUP | PFS_FORCEUTF8);
 	text[b] = saved;
+	Con_InputShowAll(start, end);	//FTESurf: measured as Con_DrawInput draws it
 	for (c = buf; c < end; )
 	{
 		c = Font_Decode(c, &codeflags, &codepoint);
