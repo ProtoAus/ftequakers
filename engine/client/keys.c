@@ -1635,6 +1635,7 @@ static qboolean Key_LinkGamePath(const char *c)
 void Key_DefaultLinkClicked(console_t *con, char *text, char *info)
 {
 	char *c;
+	char safename[256];	//FTESurf: a name inside the engine's own link (Con_LinkSafeName)
 	/*the engine supports specific default links*/
 	/*we don't support everything. a: there's no point. b: unbindall links are evil.*/
 	c = Info_ValueForKey(info, "player");
@@ -1655,12 +1656,12 @@ void Key_DefaultLinkClicked(console_t *con, char *text, char *info)
 				if (!cl.players[player].vignored)
 				{
 					cl.players[player].vignored = true;
-					Con_Printf("^[%s\\player\\%i^] muted\n", cl.players[player].name, player);
+					Con_Printf("^[%s\\player\\%i^] muted\n", Con_LinkSafeName(cl.players[player].name, safename, sizeof(safename)), player);
 				}
 				else
 				{
 					cl.players[player].vignored = false;
-					Con_Printf("^[%s\\player\\%i^] unmuted\n", cl.players[player].name, player);
+					Con_Printf("^[%s\\player\\%i^] unmuted\n", Con_LinkSafeName(cl.players[player].name, safename, sizeof(safename)), player);
 				}
 			}
 			else if (!strcmp(c, "ignore"))
@@ -1669,13 +1670,13 @@ void Key_DefaultLinkClicked(console_t *con, char *text, char *info)
 				{
 					cl.players[player].ignored = true;
 					cl.players[player].vignored = true;
-					Con_Printf("^[%s\\player\\%i^] ignored\n", cl.players[player].name, player);
+					Con_Printf("^[%s\\player\\%i^] ignored\n", Con_LinkSafeName(cl.players[player].name, safename, sizeof(safename)), player);
 				}
 				else
 				{
 					cl.players[player].ignored = false;
 					cl.players[player].vignored = false;
-					Con_Printf("^[%s\\player\\%i^] unignored\n", cl.players[player].name, player);
+					Con_Printf("^[%s\\player\\%i^] unignored\n", Con_LinkSafeName(cl.players[player].name, safename, sizeof(safename)), player);
 				}
 			}
 			else if (!strcmp(c, "spec"))
@@ -1703,7 +1704,7 @@ void Key_DefaultLinkClicked(console_t *con, char *text, char *info)
 			return;	//can't do footers
 
 		Key_FooterNewCode(player);
-		Con_Footerf(con, false, "^m#^m ^[%s\\player\\%i^]: %if %ims", cl.players[player].name, player, cl.players[player].frags, cl.players[player].ping);
+		Con_Footerf(con, false, "^m#^m ^[%s\\player\\%i^]: %if %ims", Con_LinkSafeName(cl.players[player].name, safename, sizeof(safename)), player, cl.players[player].frags, cl.players[player].ping);
 
 		for (i = 0; i < cl.splitclients; i++)
 		{

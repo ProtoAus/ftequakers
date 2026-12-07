@@ -343,6 +343,82 @@ static void Con_FreeCompletion(console_t *con)
   Carets introduce native markup and &c can introduce legacy colour markup, so
   both are encoded without changing what is displayed. Controls and quoting are
   made visible so one value cannot manufacture extra rows or ambiguous quotes.*/
+/*
+FTESurf: a player's name as the display text of a link the engine makes (^[name\player\N^]).
+It looks the same, but makes no link of its own and doesn't end the engine's: ^[ and ^] (and
+a bracket after an escaped ^) are written with a code, codes that read as \ have their ^
+escaped, and a raw \ (which would start the link's keys) is shown as /. The name itself is
+kept as it is everywhere else.
+*/
+static int Con_HexDigit(char c)
+{
+	if (c >= '0' && c <= '9') return c - '0';
+	if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+	if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+	return -1;
+}
+const char *Con_LinkSafeName(const char *name, char *out, size_t outsize)
+{
+	static const char hex[] = "0123456789ABCDEF";
+	size_t o = 0;
+	conchar_t buf[1024], *t, *e;
+	unsigned int fl, cp;
+	if (!outsize)
+		return out;
+	while (*name && o + 9 < outsize)
+	{
+		char bracket = 0;
+		if (name[0] == '^' && name[1] == '^')
+		{	//an escaped caret: stays one, and a bracket after it is written with a code
+			out[o++] = '^'; out[o++] = '^';
+			name += 2;
+			if (*name == '[' || *name == ']')
+				bracket = *name++;
+		}
+		else if (name[0] == '^' && (name[1] == '[' || name[1] == ']'))
+		{	//link markup: shown as the two characters it is
+			out[o++] = '^'; out[o++] = '^';
+			bracket = name[1];
+			name += 2;
+		}
+		else
+		{
+			if (name[0] == '^' && (name[1] == 'U' || name[1] == '{'))
+			{	//a code that reads as \ is shown as the code
+				unsigned int v = 0;
+				int i, n = 0, d;
+				for (i = 2; (d = Con_HexDigit(name[i])) >= 0 && n < (name[1] == 'U' ? 4 : 8); i++, n++)
+					v = v*16 + d;
+				if (v == '\\' && (name[1] == 'U' ? n == 4 : n > 0))
+					out[o++] = '^';
+			}
+			out[o++] = (*name == '\\') ? '/' : *name;	//a raw \ would start the link's keys
+			name++;
+			continue;
+		}
+		if (bracket)
+		{
+			out[o++] = '^'; out[o++] = 'U'; out[o++] = '0'; out[o++] = '0';
+			out[o++] = hex[(bracket>>4)&15]; out[o++] = hex[bracket&15];
+		}
+	}
+	out[o] = 0;
+	//what it reads as must hold no \ and no link markup; if anything slipped past, plain text instead
+	e = COM_ParseFunString(CON_WHITEMASK, out, buf, sizeof(buf), 0);
+	for (t = buf; t < e; )
+	{
+		t = Font_Decode(t, &fl, &cp);
+		if (cp == '\\' || (fl & CON_HIDDEN) || (!(fl & CON_RICHFORECOLOUR) && (fl & CON_LINKSPECIAL)))
+		{
+			for (o = 0; out[o]; o++)
+				if (out[o] == '^' || out[o] == '\\')
+					out[o] = '_';
+			break;
+		}
+	}
+	return out;
+}
+
 const char *Con_EscapeConsoleMarkup(const char *text, char *out, size_t outsize)
 {
 	char *dst = out;

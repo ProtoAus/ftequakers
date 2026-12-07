@@ -3059,7 +3059,8 @@ void CL_Users_f (void)
 	{
 		if (cl.players[i].name[0])
 		{
-			Con_TPrintf ("%6i %4i ^[%s\\player\\%i^]\n", cl.players[i].userid, cl.players[i].frags, cl.players[i].name, i);
+			char safename[256];	//FTESurf: the name inside the engine's own link
+			Con_TPrintf ("%6i %4i ^[%s\\player\\%i^]\n", cl.players[i].userid, cl.players[i].frags, Con_LinkSafeName(cl.players[i].name, safename, sizeof(safename)), i);
 			c++;
 		}
 	}

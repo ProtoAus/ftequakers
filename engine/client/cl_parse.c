@@ -7591,6 +7591,7 @@ void CL_PrintChat(player_info_t *plr, char *msg, int plrflags)
 	extern cvar_t cl_parsewhitetext;
 	qboolean memessage = false;
 	char fullchatmessage[2048];
+	char safename[256];
 
 	fullchatmessage[0] = 0;
 	/*if (plrflags & TPM_FAKED)
@@ -7675,6 +7676,7 @@ void CL_PrintChat(player_info_t *plr, char *msg, int plrflags)
 		TTS_SayChatString(&msg);
 #endif
 
+		name = (char*)Con_LinkSafeName(name, safename, sizeof(safename));	//FTESurf: inside the engine's own link
 		if (plrflags & (TPM_TEAM|TPM_OBSERVEDTEAM)) // for team chat don't highlight the name, just the brackets
 		{
 			Q_strncatz(fullchatmessage, va("(^[^7%s%s^d\\player\\%i^])", name_coloured?"^m":"", name, (int)(plr-cl.players)), sizeof(fullchatmessage));
@@ -7860,7 +7862,8 @@ static void CL_PrintStandardMessage(char *msgtext, int printlevel)
 				c = '0' + CL_PlayerColor(foundp, &coloured);
 
 			// print name
-			Q_strncatz(fullmessage, va("^[%s^%c%s^d\\player\\%i^]", coloured?"^m":"", c, foundp->name, (int)(foundp - cl.players)), sizeof(fullmessage));
+			char safename[256];	//FTESurf: the name inside the engine's own link
+			Q_strncatz(fullmessage, va("^[%s^%c%s^d\\player\\%i^]", coloured?"^m":"", c, Con_LinkSafeName(foundp->name, safename, sizeof(safename)), (int)(foundp - cl.players)), sizeof(fullmessage));
 		}
 		else
 			break; //nope, can't find anyone in there...
@@ -11087,7 +11090,8 @@ void CLNQ_ParseServerMessage (void)
 				qbyte chatcolour = MSG_ReadByte();
 				char *pcols[] = {S_COLOR_WHITE,S_COLOR_GREEN,S_COLOR_CYAN, S_COLOR_YELLOW};
 				char *ccols[] = {S_COLOR_WHITE,S_COLOR_CYAN};	//say, say_team
-				Con_Printf("^[%s%s"/*"\\player\\%i"*/"^]: ", pcols[plcolour%countof(pcols)], MSG_ReadString());
+				char safename[256];	//FTESurf: the server's text inside the engine's own link
+				Con_Printf("^[%s%s"/*"\\player\\%i"*/"^]: ", pcols[plcolour%countof(pcols)], Con_LinkSafeName(MSG_ReadString(), safename, sizeof(safename)));
 				Con_Printf("%s%s\n", ccols[chatcolour%countof(ccols)], MSG_ReadString());
 				break;
 			}

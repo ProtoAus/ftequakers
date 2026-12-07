@@ -298,6 +298,7 @@ void VARGS Con_SafePrintf (const char *fmt, ...) LIKEPRINTF(1);
 void Con_Footerf(console_t *con, qboolean append, const char *fmt, ...) LIKEPRINTF(3); 
 void Con_InputShowAll(conchar_t *c, conchar_t *end);	//FTESurf: the input line, drawn and measured whole
 const char *Con_EscapeConsoleMarkup(const char *text, char *out, size_t outsize);
+const char *Con_LinkSafeName(const char *name, char *out, size_t outsize);	//FTESurf: a name inside a link the engine makes
 void Con_Clear_f (void);
 void Con_DrawNotify (void);
 void Con_ClearNotify (void);
