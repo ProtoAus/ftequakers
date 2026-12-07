@@ -1576,6 +1576,42 @@ static void Key_KickOrBan(unsigned int player, qboolean ban)
 		Cbuf_AddText(va("\nrcon %s %i%s\n", ban?"ban":"kick", cl.players[player].userid, ban?" QuickBan":""), RESTRICT_LOCAL);
 }
 
+/*
+FTESurf P1970: a link's text can come from a server or from another player (chat,
+names, prints), so a link only ever runs its own command, with its text as data.
+The footer's actions carry a code that only the footer knows: a link from anywhere
+else can't ask for them. A code lasts until the next footer; Kick and Ban use it up.
+*/
+static struct
+{
+	char code[33];
+	int player;
+	int userid;
+} key_footer = {"", -1};
+static void Key_FooterNewCode(unsigned int player)
+{
+	qbyte rnd[16];
+	int i;
+	memset(&key_footer, 0, sizeof(key_footer));
+	key_footer.player = -1;
+	if (!Sys_RandomBytes(rnd, sizeof(rnd)))
+		return;	//no code: the footer's actions do nothing
+	for (i = 0; i < sizeof(rnd); i++)
+		Q_snprintfz(key_footer.code+i*2, sizeof(key_footer.code)-i*2, "%02x", rnd[i]);
+	key_footer.player = player;
+	key_footer.userid = cl.players[player].userid;
+}
+static qboolean Key_FooterCodeOK(unsigned int player, const char *info)
+{
+	return *key_footer.code && key_footer.player == player && key_footer.userid == cl.players[player].userid &&
+		!strcmp(Info_ValueForKey(info, "code"), key_footer.code);
+}
+//FTESurf P1970: may a link's text name a file to play, view or list? No system paths (#), and nothing with a scheme or a package (:).
+static qboolean Key_LinkGamePath(const char *c)
+{
+	return Cmd_OutsideTextSafe(c, false) && *c != '#' && !strchr(c, ':');
+}
+
 void Key_DefaultLinkClicked(console_t *con, char *text, char *info)
 {
 	char *c;
@@ -1592,7 +1628,9 @@ void Key_DefaultLinkClicked(console_t *con, char *text, char *info)
 		c = Info_ValueForKey(info, "action");
 		if (*c)
 		{
-			if (!strcmp(c, "mute"))
+			if (!Key_FooterCodeOK(player, info))
+				Con_Printf("That link didn't come from this game's player list, so it does nothing.\n");
+			else if (!strcmp(c, "mute"))
 			{
 				if (!cl.players[player].vignored)
 				{
@@ -1625,12 +1663,26 @@ void Key_DefaultLinkClicked(console_t *con, char *text, char *info)
 				Cam_TrackPlayer(0, "spectate", cl.players[player].name);
 			}
 			else if (!strcmp(c, "kick") || !strcmp(c, "ban"))
+			{
+				memset(&key_footer, 0, sizeof(key_footer));	//once
+				key_footer.player = -1;
 				Key_KickOrBan(player, !strcmp(c, "ban"));
+			}
+			else if (!strcmp(c, "jointeam"))
+			{	//the team is the server's text
+				if (Cmd_OutsideTextSafe(cl.players[player].team, false))
+					Cbuf_AddOutsideArg("cmd setinfo team", cl.players[player].team, false, RESTRICT_LOCAL);
+			}
+			else if (!strcmp(c, "kill") || !strcmp(c, "disconnect") || !strcmp(c, "noclip") || !strcmp(c, "fly") || !strcmp(c, "god"))
+				Cbuf_AddText(va("\ncmd %s\n", c), RESTRICT_LOCAL);	//only these fixed words
+			else if (!strcmp(c, "give"))
+				Cbuf_AddText("\nimpulse 9\n", RESTRICT_LOCAL);
 			return;
 		}
 		if (!con)
 			return;	//can't do footers
 
+		Key_FooterNewCode(player);
 		Con_Footerf(con, false, "^m#^m ^[%s\\player\\%i^]: %if %ims", cl.players[player].name, player, cl.players[player].frags, cl.players[player].ping);
 
 		for (i = 0; i < cl.splitclients; i++)
@@ -1647,17 +1699,18 @@ void Key_DefaultLinkClicked(console_t *con, char *text, char *info)
 			if (cl.playerview[0].spectator || cls.demoplayback==DPB_MVD)
 			{
 				//we're spectating, or an mvd
-				Con_Footerf(con, true, " ^[Spectate\\player\\%i\\action\\spec^]", player);
+				Con_Footerf(con, true, " ^[Spectate\\player\\%i\\action\\spec\\code\\%s^]", player, key_footer.code);
 			}
 			else
 			{
 				//we're playing.
-				if (cls.protocol == CP_QUAKEWORLD && strcmp(cl.players[cl.playerview[0].playernum].team, cl.players[player].team))
-					Con_Footerf(con, true, " ^[[Join Team %s]\\cmd\\setinfo team %s^]", cl.players[player].team, cl.players[player].team);
+				if (cls.protocol == CP_QUAKEWORLD && strcmp(cl.players[cl.playerview[0].playernum].team, cl.players[player].team) &&
+					Cmd_OutsideTextSafe(cl.players[player].team, false) && !strchr(cl.players[player].team, '^'))	//FTESurf P1970: shown in the link
+					Con_Footerf(con, true, " ^[[Join Team %s]\\player\\%i\\action\\jointeam\\code\\%s^]", cl.players[player].team, player, key_footer.code);
 			}
-			Con_Footerf(con, true, " ^[%sgnore\\player\\%i\\action\\ignore^]", cl.players[player].ignored?"Uni":"I", player);
+			Con_Footerf(con, true, " ^[%sgnore\\player\\%i\\action\\ignore\\code\\%s^]", cl.players[player].ignored?"Uni":"I", player, key_footer.code);
 	//		if (cl_voip_play.ival)
-				Con_Footerf(con, true, " ^[%sute\\player\\%i\\action\\mute^]", cl.players[player].vignored?"Unm":"M",  player);
+				Con_Footerf(con, true, " ^[%sute\\player\\%i\\action\\mute\\code\\%s^]", cl.players[player].vignored?"Unm":"M",  player, key_footer.code);
 
 			if (!cls.demoplayback && (*rcon_password.string
 #ifndef CLIENTONLY
@@ -1665,18 +1718,12 @@ void Key_DefaultLinkClicked(console_t *con, char *text, char *info)
 #endif
 				))
 			{
-				Con_Footerf(con, true, " ^[Kick\\player\\%i\\action\\kick^]", player);
-				Con_Footerf(con, true, " ^[Ban\\player\\%i\\action\\ban^]", player);
+				Con_Footerf(con, true, " ^[Kick\\player\\%i\\action\\kick\\code\\%s^]", player, key_footer.code);
+				Con_Footerf(con, true, " ^[Ban\\player\\%i\\action\\ban\\code\\%s^]", player, key_footer.code);
 			}
 		}
 		else
 		{
-			char cmdprefix[6];
-//			if (i == 0)
-				*cmdprefix = 0;
-//			else
-//				snprintf(cmdprefix, sizeof(cmdprefix), "%i ", i+1);
-
 			//hey look! its you!
 
 			if (i || cl.playerview[i].spectator || cls.demoplayback)
@@ -1685,41 +1732,44 @@ void Key_DefaultLinkClicked(console_t *con, char *text, char *info)
 			}
 			else
 			{
-				Con_Footerf(con, true, " ^[Suicide\\cmd\\%skill^]", cmdprefix);
+				//FTESurf P1970: footer actions with its code, as cmd links from outside don't run
+				Con_Footerf(con, true, " ^[Suicide\\player\\%i\\action\\kill\\code\\%s^]", player, key_footer.code);
 	#ifndef CLIENTONLY
 				if (!sv.state)
-					Con_Footerf(con, true, " ^[Disconnect\\cmd\\disconnect^]");
+					Con_Footerf(con, true, " ^[Disconnect\\player\\%i\\action\\disconnect\\code\\%s^]", player, key_footer.code);
 				if (cls.allow_cheats || (sv.state && sv.allocated_client_slots == 1))
 	#else
-				Con_Footerf(con, true, " ^[Disconnect\\cmd\\disconnect^]");
+				Con_Footerf(con, true, " ^[Disconnect\\player\\%i\\action\\disconnect\\code\\%s^]", player, key_footer.code);
 				if (cls.allow_cheats)
 	#endif
 				{
-					Con_Footerf(con, true, " ^[Noclip\\cmd\\%snoclip^]", cmdprefix);
-					Con_Footerf(con, true, " ^[Fly\\cmd\\%sfly^]", cmdprefix);
-					Con_Footerf(con, true, " ^[God\\cmd\\%sgod^]", cmdprefix);
-					Con_Footerf(con, true, " ^[Give\\impulse\\9^]");
+					Con_Footerf(con, true, " ^[Noclip\\player\\%i\\action\\noclip\\code\\%s^]", player, key_footer.code);
+					Con_Footerf(con, true, " ^[Fly\\player\\%i\\action\\fly\\code\\%s^]", player, key_footer.code);
+					Con_Footerf(con, true, " ^[God\\player\\%i\\action\\god\\code\\%s^]", player, key_footer.code);
+					Con_Footerf(con, true, " ^[Give\\player\\%i\\action\\give\\code\\%s^]", player, key_footer.code);
 				}
 			}
 		}
 		return;
 	}
+	//FTESurf P1970: from here on the text may be anyone's. Each key runs its one command with the text as its
+	//argument (Cbuf_AddOutsideArg refuses quotes, $, ; and control characters), or does nothing.
 	c = Info_ValueForKey(info, "menu");
-	if (*c && !strchr(c, ';') && !strchr(c, '\n'))
+	if (*c)
 	{
-		Cbuf_AddText(va("\nmenu_cmd conlink %s\n", c), RESTRICT_LOCAL);
+		Cbuf_AddOutsideArg("menu_cmd conlink", c, false, RESTRICT_LOCAL);
 		return;
 	}
 	c = Info_ValueForKey(info, "connect");
-	if (*c && !strchr(c, ';') && !strchr(c, '\n'))
+	if (*c)
 	{
-		Cbuf_AddText(va("\nconnect \"%s\"\n", c), RESTRICT_LOCAL);
+		Cbuf_AddOutsideArg("connect", c, false, RESTRICT_LOCAL);
 		return;
 	}
 	c = Info_ValueForKey(info, "join");
-	if (*c && !strchr(c, ';') && !strchr(c, '\n'))
+	if (*c)
 	{
-		Cbuf_AddText(va("\njoin \"%s\"\n", c), RESTRICT_LOCAL);
+		Cbuf_AddOutsideArg("join", c, false, RESTRICT_LOCAL);
 		return;
 	}
 	/*c = Info_ValueForKey(info, "url");
@@ -1729,36 +1779,39 @@ void Key_DefaultLinkClicked(console_t *con, char *text, char *info)
 		return;
 	}*/
 	c = Info_ValueForKey(info, "observe");
-	if (*c && !strchr(c, ';') && !strchr(c, '\n'))
+	if (*c)
 	{
-		Cbuf_AddText(va("\nobserve \"%s\"\n", c), RESTRICT_LOCAL);
+		Cbuf_AddOutsideArg("observe", c, false, RESTRICT_LOCAL);
 		return;
 	}
 	c = Info_ValueForKey(info, "qtv");
-	if (*c && !strchr(c, ';') && !strchr(c, '\n'))
+	if (*c)
 	{
-		Cbuf_AddText(va("\nqtvplay \"%s\"\n", c), RESTRICT_LOCAL);
+		Cbuf_AddOutsideArg("qtvplay", c, false, RESTRICT_LOCAL);
 		return;
 	}
 	c = Info_ValueForKey(info, "demo");
-	if (*c && !strchr(c, ';') && !strchr(c, '\n'))
-	{
-		Cbuf_AddText(va("\nplaydemo \"%s\"\n", c), RESTRICT_LOCAL);
+	if (*c)
+	{	//game paths only: playdemo also takes web addresses and system paths
+		if (Key_LinkGamePath(c))
+			Cbuf_AddOutsideArg("playdemo", c, false, RESTRICT_LOCAL);
 		return;
 	}
 #ifndef CLIENTONLY
 	c = Info_ValueForKey(info, "map");
-	if (*c && !strchr(c, ';') && !strchr(c, '\n'))
-	{
-		Cbuf_AddText(va("\nmap \"%s\"\n", c), RESTRICT_LOCAL);
+	if (*c)
+	{	//map package:name downloads a package
+		if (Key_LinkGamePath(c))
+			Cbuf_AddOutsideArg("map", c, false, RESTRICT_LOCAL);
 		return;
 	}
 #endif
 #ifndef NOBUILTINMENUS
 	c = Info_ValueForKey(info, "modelviewer");
-	if (*c && !strchr(c, ';') && !strchr(c, '\n'))
+	if (*c)
 	{
-		Cbuf_AddText(va("\nmodelviewer \"%s\"\n", c), RESTRICT_LOCAL);
+		if (Key_LinkGamePath(c))
+			Cbuf_AddOutsideArg("modelviewer", c, false, RESTRICT_LOCAL);
 		return;
 	}
 #endif
@@ -1769,15 +1822,15 @@ void Key_DefaultLinkClicked(console_t *con, char *text, char *info)
 		return;
 	}
 	c = Info_ValueForKey(info, "cmd");
-	if (*c && !strchr(c, ';') && !strchr(c, '\n'))
-	{
-		Cbuf_AddText(va("\ncmd %s\n", c), RESTRICT_LOCAL);
+	if (*c)
+	{	//any command for the server, as the player: not from text that may be anyone's
+		Con_Printf("That link asks to send a command, so it does nothing.\n");
 		return;
 	}
 	c = Info_ValueForKey(info, "say");
-	if (*c && !strchr(c, ';') && !strchr(c, '\n'))
+	if (*c)
 	{
-		Cbuf_AddText(va("\nsay %s\n", c), RESTRICT_LOCAL);
+		Cbuf_AddOutsideText("say", c, RESTRICT_LOCAL);
 		return;
 	}
 	c = Info_ValueForKey(info, "echo");
@@ -1787,53 +1840,62 @@ void Key_DefaultLinkClicked(console_t *con, char *text, char *info)
 		return;
 	}
 	c = Info_ValueForKey(info, "dir");
-	if (*c && !strchr(c, ';') && !strchr(c, '\n'))
+	if (*c)
 	{
-		Cbuf_AddText(va("\necho Contents of %s:\ndir \"%s\"\n", c, c), RESTRICT_LOCAL);
+		if (Key_LinkGamePath(c))
+		{
+			Con_Printf("Contents of %s:\n", c);
+			Cbuf_AddOutsideArg("dir", c, false, RESTRICT_LOCAL);
+		}
 		return;
 	}
 #ifdef TEXTEDITOR
 	c = Info_ValueForKey(info, "edit");
-	if (*c && !strchr(c, ';') && !strchr(c, '\n'))
-	{
-		Cbuf_AddText(va("\nedit \"%s\"\n", c), RESTRICT_LOCAL);
+	if (*c)
+	{	//file:line
+		if (Cmd_OutsideTextSafe(c, false) && *c != '#')
+			Cbuf_AddOutsideArg("edit", c, false, RESTRICT_LOCAL);
 		return;
 	}
 #endif
 #ifdef SUBSERVERS
 	c = Info_ValueForKey(info, "ssv");
-	if (*c && !strchr(c, ';') && !strchr(c, '\n'))
-	{
-		Cbuf_AddText(va("\nssv \"%s\"\n", c), RESTRICT_LOCAL);
+	if (*c)
+	{	//a node number
+		if (strspn(c, "0123456789") == strlen(c) && strlen(c) < 10)
+			Cbuf_AddText(va("\nssv %s\n", c), RESTRICT_LOCAL);
 		return;
 	}
 #endif
 #ifdef SUPPORT_ICE
 	c = Info_ValueForKey(info, "ice");
-	if (*c && !strchr(c, ';') && !strchr(c, '\n'))
+	if (*c)
 	{
-		Cbuf_AddText(va("\nnet_ice_show \"%s\"\n", c), RESTRICT_LOCAL);
+		Cbuf_AddOutsideArg("net_ice_show", c, false, RESTRICT_LOCAL);
 		return;
 	}
 #endif
 	c = Info_ValueForKey(info, "impulse");
-	if (*c && !strchr(c, ';') && !strchr(c, '\n'))
-	{
-		Cbuf_AddText(va("\nimpulse %s\n", c), RESTRICT_LOCAL);
+	if (*c)
+	{	//a number
+		if (strspn(c, "0123456789") == strlen(c) && strlen(c) <= 3)
+			Cbuf_AddText(va("\nimpulse %s\n", c), RESTRICT_LOCAL);
 		return;
 	}
 #ifdef HAVE_MEDIA_DECODER
 	c = Info_ValueForKey(info, "film");
-	if (*c && !strchr(c, ';') && !strchr(c, '\n'))
+	if (*c)
 	{
-		Cbuf_AddText(va("\nplayfilm \"%s\"\n", c), RESTRICT_LOCAL);
+		if (Key_LinkGamePath(c))
+			Cbuf_AddOutsideArg("playfilm", c, false, RESTRICT_LOCAL);
 		return;
 	}
 #endif
 	c = Info_ValueForKey(info, "playaudio");
-	if (*c && !strchr(c, ';') && !strchr(c, '\n'))
+	if (*c)
 	{
-		S_StartSound(0, 0x7ffffffe, S_PrecacheSound(c), NULL, NULL, 1, ATTN_NONE, 0, 0, CF_NOSPACIALISE);
+		if (Key_LinkGamePath(c))
+			S_StartSound(0, 0x7ffffffe, S_PrecacheSound(c), NULL, NULL, 1, ATTN_NONE, 0, 0, CF_NOSPACIALISE);
 		return;
 	}
 	c = Info_ValueForKey(info, "desc");
