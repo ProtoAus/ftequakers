@@ -9780,7 +9780,7 @@ enum addressscope_e NET_ClassifyAddress(netadr_t *adr, const char **outdesc)
 	{
 		if ((*(int*)adr->address.ip6&BigLong(0xffc00000)) == BigLong(0xfe800000))	//fe80::/10
 			scope = ASCOPE_LINK, desc = localtext("link-local");
-		else if ((*(int*)adr->address.ip6&BigLong(0xfe000000)) == BigLong(0xfc00000))	//fc::/7
+		else if ((*(int*)adr->address.ip6&BigLong(0xfe000000)) == BigLong(0xfc000000))	//fc00::/7
 			scope = ASCOPE_LAN, desc = localtext("ULA/private");
 		else if (*(int*)adr->address.ip6 == BigLong(0x20010000)) //2001::/32
 			scope = ASCOPE_NET, desc = "toredo";
