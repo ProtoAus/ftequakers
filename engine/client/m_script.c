@@ -104,9 +104,11 @@ void M_MenuS_Clear_f (void)
 void M_MenuS_Script_f (void)	//create a menu.
 {
 	int items;
-	char *alias = Cmd_Argv(1);
+	char *alias;
+	qboolean multiline = Cmd_Argc() == 1;
 	if (M_Script_Refused())
 		return;
+	alias = multiline?NULL:Z_StrDup(Cmd_Argv(1));	//FTESurf: closing the old menu below runs commands that retokenize
 
 	selectitem = 0;
 	items=0;
@@ -133,10 +135,10 @@ void M_MenuS_Script_f (void)	//create a menu.
 	
 	Key_Dest_Remove(kdm_console);
 
-	if (Cmd_Argc() == 1)
+	if (multiline)
 		menu_script->data = Cmd_ParseMultiline(true);
 	else
-		menu_script->data = Z_StrDup(alias);
+		menu_script->data = alias;
 }
 
 void M_MenuS_Box_f (void)
