@@ -482,6 +482,61 @@ qboolean Cbuf_AddText (const char *text, int level)	//FTESurf: false when the te
 	return true;
 }
 
+/*
+FTESurf P1971: can text from outside (a server, a player, a list, a link or a file)
+be one quoted argument? Nothing in it may end the quotes or the line, be expanded
+($), or split a command that something queues again without its quotes (;).
+A \ only in file names, and never last: with dpcompat_console, \" inside quotes
+reads as a quote.
+*/
+qboolean Cmd_OutsideTextSafe (const char *text, qboolean ispath)
+{
+	const unsigned char *s = (const unsigned char *)text;
+	if (!s || !*s)
+		return false;
+	for (; *s; s++)
+	{
+		if (*s < ' ' || *s == 127 || *s == '"' || *s == '$' || *s == ';')
+			return false;
+		if (*s == '\\' && (!ispath || !s[1]))
+			return false;
+	}
+	return true;
+}
+static qboolean Cbuf_AddOutside (const char *command, const char *text, qboolean ispath, qboolean quoted, int level)
+{
+	size_t len;
+	char *line;
+	if (!Cmd_OutsideTextSafe(text, ispath))
+	{
+		Con_Printf(CON_WARNING "%s: not run, its text has characters a command can't take\n", command);
+		return false;
+	}
+	len = strlen(command) + strlen(text) + 8;
+	line = Z_Malloc(len);
+	Q_snprintfz(line, len, quoted?"\n%s \"%s\"\n":"\n%s %s\n", command, text);
+	Cbuf_AddText(line, level);	//one piece: nothing queued from elsewhere can land inside it
+	Z_Free(line);
+	return true;
+}
+/*
+FTESurf P1971: queues `command "text"` on a line of its own, or nothing if the text
+fails Cmd_OutsideTextSafe. The text isn't printed.
+*/
+qboolean Cbuf_AddOutsideArg (const char *command, const char *text, qboolean ispath, int level)
+{
+	return Cbuf_AddOutside(command, text, ispath, true, level);
+}
+/*
+FTESurf P1971: the same, without the quotes, for commands that read all their
+arguments as one text (say keeps quotes it is given). Text that passes still
+makes one command, and nothing in it is expanded.
+*/
+qboolean Cbuf_AddOutsideText (const char *command, const char *text, int level)
+{
+	return Cbuf_AddOutside(command, text, false, false, level);
+}
+
 
 /*
 ============

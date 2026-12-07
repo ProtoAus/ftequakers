@@ -2299,10 +2299,15 @@ void CL_IRCConnect_f (void)
 #ifdef TCPCONNECT
 void CL_TCPConnect_f (void)
 {
+	if (!Cmd_OutsideTextSafe(Cmd_Argv(1), false) || strlen(Cmd_Argv(1)) > 1024)	//FTESurf P1971: queued again, without the quotes it had
+	{
+		Con_Printf("%s: that address can't be used\n", Cmd_Argv(0));
+		return;
+	}
 	if (!Q_strcasecmp(Cmd_Argv(0), "tlsconnect"))
-		Cbuf_InsertText(va("connect tls://%s", Cmd_Argv(1)), Cmd_ExecLevel, true);
+		Cbuf_InsertText(va("connect \"tls://%s\"", Cmd_Argv(1)), Cmd_ExecLevel, true);
 	else
-		Cbuf_InsertText(va("connect tcp://%s", Cmd_Argv(1)), Cmd_ExecLevel, true);
+		Cbuf_InsertText(va("connect \"tcp://%s\"", Cmd_Argv(1)), Cmd_ExecLevel, true);
 }
 #endif
 
@@ -7329,7 +7334,7 @@ done:
 		{
 			//play directly via system path, no prompts needed
 			FS_FixupGamedirForExternalFile(f->fname, loadcommand, sizeof(loadcommand));
-			Cbuf_AddText(va("playdemo \"%s\"\n", loadcommand), RESTRICT_LOCAL);
+			Cbuf_AddOutsideArg("playdemo", loadcommand, true, RESTRICT_LOCAL);	//FTESurf P1971: a file name can hold anything
 		}
 		goto done;
 	}
@@ -7340,11 +7345,13 @@ done:
 		if (FS_FixupGamedirForExternalFile(f->fname, qname, sizeof(qname)) && !Q_strncasecmp(qname, "maps/", 5))
 		{
 			COM_StripExtension(qname+5, loadcommand, sizeof(loadcommand));
-			Cbuf_AddText(va("map \"%s\"\n", loadcommand), RESTRICT_LOCAL);
+			Cbuf_AddOutsideArg("map", loadcommand, true, RESTRICT_LOCAL);	//FTESurf P1971
 			goto done;
 		}
 
-		Q_snprintfz(loadcommand, sizeof(loadcommand), "map \"%s\"\n", shortname);
+		*loadcommand = 0;	//FTESurf P1971: installed, but not started, if its name can't be a command's
+		if (Cmd_OutsideTextSafe(shortname, false))
+			Q_snprintfz(loadcommand, sizeof(loadcommand), "map \"%s\"\n", shortname);
 		Q_snprintfz(displayname, sizeof(displayname), "map: %s", shortname);
 		Q_snprintfz(qname, sizeof(qname), "maps/%s.bsp", shortname);
 	}
@@ -7403,7 +7410,7 @@ done:
 		if (!FS_FixupGamedirForExternalFile(f->fname, loadcommand, sizeof(loadcommand)))
 			Con_TPrintf("%s is not within the current gamedir\n", f->fname);
 		else
-			Cbuf_AddText(va("modelviewer \"%s\"\n", loadcommand), RESTRICT_LOCAL);
+			Cbuf_AddOutsideArg("modelviewer", loadcommand, true, RESTRICT_LOCAL);	//FTESurf P1971
 		goto done;
 	}
 	else if (f->flags & HRF_ARCHIVE)
@@ -7640,7 +7647,6 @@ qboolean Host_RunFile(const char *fname, int nlen, vfsfile_t *file)
 			//we'll chop off any non-auth prefix, its just so we can handle multiple protocols via a single uri scheme.
 			char *t, *cmd, *args;
 			const char *url;
-			char buffer[8192];
 			const char *schemestart = strchr(fname, ':');
 			int schemelen, urilen;
 
@@ -7661,12 +7667,11 @@ qboolean Host_RunFile(const char *fname, int nlen, vfsfile_t *file)
 				slen = strlen(netschemes[i]);
 				if (schemelen == slen && !strncmp(schemestart, netschemes[i], slen))
 				{
-					char quoted[8192];
 					char *t = Z_Malloc(urilen+1);
 					memcpy(t, schemestart, urilen);
 					t[urilen] = 0;
 
-					Cbuf_AddText(va("connect %s\n", COM_QuotedString(t, quoted, sizeof(quoted), false)), RESTRICT_LOCAL);
+					Cbuf_AddOutsideArg("connect", t, false, RESTRICT_LOCAL);	//FTESurf P1971: one argument, or nothing
 
 					if(file)
 						VFS_CLOSE(file);
@@ -7684,7 +7689,6 @@ qboolean Host_RunFile(const char *fname, int nlen, vfsfile_t *file)
 			t[urilen] = 0;
 			url = t+schemelen;
 
-			*buffer = 0;
 			for (args = t+schemelen; *args; args++)
 			{
 				if (*args == '?')
@@ -7702,18 +7706,15 @@ qboolean Host_RunFile(const char *fname, int nlen, vfsfile_t *file)
 				}
 			}
 
-			//quote the url safely.
-			url = COM_QuotedString(url, buffer, sizeof(buffer), false);
-
-			//now figure out what the command actually was
+			//now figure out what the command actually was. FTESurf P1971: the url as one argument, or nothing.
 			if (!Q_strcasecmp(cmd, "join"))
-				Cbuf_AddText(va("join %s\n", url), RESTRICT_LOCAL);
+				Cbuf_AddOutsideArg("join", url, false, RESTRICT_LOCAL);
 			else if (!Q_strcasecmp(cmd, "spectate") || !strcmp(cmd, "observe"))
-				Cbuf_AddText(va("observe %s\n", url), RESTRICT_LOCAL);
+				Cbuf_AddOutsideArg("observe", url, false, RESTRICT_LOCAL);
 			else if (!Q_strcasecmp(cmd, "qtvplay"))
-				Cbuf_AddText(va("qtvplay %s\n", url), RESTRICT_LOCAL);
+				Cbuf_AddOutsideArg("qtvplay", url, false, RESTRICT_LOCAL);
 			else if (!*cmd || !Q_strcasecmp(cmd, "connect"))
-				Cbuf_AddText(va("connect %s\n", url), RESTRICT_LOCAL);
+				Cbuf_AddOutsideArg("connect", url, false, RESTRICT_LOCAL);
 			else
 				Con_Printf("Unknown url command: %s\n", cmd);
 

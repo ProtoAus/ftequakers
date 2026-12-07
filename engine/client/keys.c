@@ -1552,6 +1552,30 @@ void Key_ConsoleReplace(const char *instext)
 	Key_ConsoleInsert(instext);
 }
 
+/*
+FTESurf P1971: Kick and Ban name the player by number, never by name: a name can
+hold anything. A server's own console takes digits as a userid
+(SV_GetClientForString); clientkick takes the slot.
+*/
+static void Key_KickOrBan(unsigned int player, qboolean ban)
+{
+#ifndef CLIENTONLY
+	if (sv.active)
+	{
+		client_t *svcl = (player < sv.allocated_client_slots) ? &svs.clients[player] : NULL;
+		if (!svcl || svcl->state < cs_connected)
+			return;
+		if (!ban)
+			Cbuf_AddText(va("\nclientkick %u\n", player), RESTRICT_LOCAL);
+		else if (svcl->userid > 0)	//saved games restore 0
+			Cbuf_AddText(va("\nban %i QuickBan\n", svcl->userid), RESTRICT_LOCAL);
+		return;
+	}
+#endif
+	if (cl.players[player].userid > 0)
+		Cbuf_AddText(va("\nrcon %s %i%s\n", ban?"ban":"kick", cl.players[player].userid, ban?" QuickBan":""), RESTRICT_LOCAL);
+}
+
 void Key_DefaultLinkClicked(console_t *con, char *text, char *info)
 {
 	char *c;
@@ -1600,30 +1624,8 @@ void Key_DefaultLinkClicked(console_t *con, char *text, char *info)
 			{
 				Cam_TrackPlayer(0, "spectate", cl.players[player].name);
 			}
-			else if (!strcmp(c, "kick"))
-			{
-#ifndef CLIENTONLY
-				if (sv.active)
-				{
-					//use the q3 command, because we can.
-					Cbuf_AddText(va("\nclientkick %i\n", player), RESTRICT_LOCAL);
-				}
-				else
-#endif
-					Cbuf_AddText(va("\nrcon kick %s\n", cl.players[player].name), RESTRICT_LOCAL);
-			}
-			else if (!strcmp(c, "ban"))
-			{
-#ifndef CLIENTONLY
-				if (sv.active)
-				{
-					//use the q3 command, because we can.
-					Cbuf_AddText(va("\nbanname %s QuickBan\n", cl.players[player].name), RESTRICT_LOCAL);
-				}
-				else
-#endif
-					Cbuf_AddText(va("\nrcon banname %s QuickBan\n", cl.players[player].name), RESTRICT_LOCAL);
-			}
+			else if (!strcmp(c, "kick") || !strcmp(c, "ban"))
+				Key_KickOrBan(player, !strcmp(c, "ban"));
 			return;
 		}
 		if (!con)

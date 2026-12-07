@@ -6080,8 +6080,7 @@ static qboolean MD_MapKey (struct menucustom_s *c, struct emenu_s *m, int key, u
 		{
 			if (dep == map)
 			{
-				char quoted[MAX_QPATH*2];
-				Cbuf_AddText(va("map %s\n", COM_QuotedString(va("%s:%s", p->name, map->name), quoted, sizeof(quoted), false)), RESTRICT_LOCAL);
+				Cbuf_AddOutsideArg("map", va("%s:%s", p->name, map->name), false, RESTRICT_LOCAL);	//FTESurf P1971: names from a package list
 				return true;
 			}
 		}

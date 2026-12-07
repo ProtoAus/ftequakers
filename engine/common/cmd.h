@@ -103,6 +103,11 @@ qboolean Cbuf_AddText (const char *text, int level);	//false if refused (bad lev
 // as new commands are generated from the console or keybindings,
 // the text is added to the end of the command buffer.
 
+//FTESurf P1971: for text from a server, a player, a list, a link or a file (cmd.c)
+qboolean Cmd_OutsideTextSafe (const char *text, qboolean ispath);
+qboolean Cbuf_AddOutsideArg (const char *command, const char *text, qboolean ispath, int level);
+qboolean Cbuf_AddOutsideText (const char *command, const char *text, int level);
+
 void Cbuf_InsertText (const char *text, int level, qboolean addnl);
 // when a command wants to issue other commands immediately, the text is
 // inserted at the beginning of the buffer, before any remaining unexecuted

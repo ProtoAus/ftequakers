@@ -2779,7 +2779,7 @@ void CL_ParseQTVDescriptor(vfsfile_t *f, const char *name)
 			s = buffer+7;
 			while(*s && *s <= ' ')
 				s++;
-			Cbuf_AddText(va("qtvplay \"%s\"\n", s), Cmd_ExecLevel);
+			Cbuf_AddOutsideArg("qtvplay", s, false, Cmd_ExecLevel);	//FTESurf P1971: the file's text
 			break;
 		}
 		if (!strncmp(buffer, "Connect=", 8) || !strncmp(buffer, "Connect:", 8))
@@ -2794,7 +2794,7 @@ void CL_ParseQTVDescriptor(vfsfile_t *f, const char *name)
 			s = buffer+8;
 			while(*s && *s <= ' ')
 				s++;
-			Cbuf_AddText(va("connect \"%s\"\n", s), Cmd_ExecLevel);
+			Cbuf_AddOutsideArg("connect", s, false, Cmd_ExecLevel);	//FTESurf P1971: the file's text
 			break;
 		}
 		if (!strncmp(buffer, "Join=", 5) || !strncmp(buffer, "Join:", 5))
@@ -2809,7 +2809,7 @@ void CL_ParseQTVDescriptor(vfsfile_t *f, const char *name)
 			s = buffer+5;
 			while(*s && *s <= ' ')
 				s++;
-			Cbuf_AddText(va("join \"%s\"\n", s), Cmd_ExecLevel);
+			Cbuf_AddOutsideArg("join", s, false, Cmd_ExecLevel);	//FTESurf P1971: the file's text
 			break;
 		}
 		if (!strncmp(buffer, "Observe=", 8) || !strncmp(buffer, "Observe:", 8))
@@ -2824,7 +2824,7 @@ void CL_ParseQTVDescriptor(vfsfile_t *f, const char *name)
 			s = buffer+8;
 			while(*s && *s <= ' ')
 				s++;
-			Cbuf_AddText(va("observe \"%s\"\n", s), Cmd_ExecLevel);
+			Cbuf_AddOutsideArg("observe", s, false, Cmd_ExecLevel);	//FTESurf P1971: the file's text
 			break;
 		}
 	}
@@ -3067,8 +3067,9 @@ fail:
 						MC_AddPicture(sourcesmenu, 16, 4, 32, 144, "gfx/qplaque.lmp");
 						MC_AddCenterPicture(sourcesmenu, 4, 24, "gfx/p_option.lmp");
 					}
-					if (init_numplayers == true && init_numviewers == true)
-						MC_AddConsoleCommand(sourcesmenu, 42, 170, (sourcenum++)*8 + 32, va("%s (p%i, v%i)", *srchost?srchost:streamid, numplayers, numviewers), va("qtvplay %s@%s\n", streamid, qtv->hostname));
+					//FTESurf P1971: the proxy names its streams, and the button runs as typed
+					if (init_numplayers == true && init_numviewers == true && strlen(streamid) < 1024 && Cmd_OutsideTextSafe(va("%s@%s", streamid, qtv->hostname), false))
+						MC_AddConsoleCommand(sourcesmenu, 42, 170, (sourcenum++)*8 + 32, va("%s (p%i, v%i)", *srchost?srchost:streamid, numplayers, numviewers), va("qtvplay \"%s@%s\"\n", streamid, qtv->hostname));
 					//else
 					//	FIXME: add error message here
 #else

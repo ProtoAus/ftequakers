@@ -4361,7 +4361,7 @@ static qboolean M_ModelViewerKey(struct menucustom_s *c, struct emenu_s *m, int 
 	else if (key == K_SPACE)
 	{
 		if (*mods->shaderfile)
-			Cbuf_AddText(va("\nedit %s\n", mods->shaderfile), RESTRICT_LOCAL);
+			Cbuf_AddOutsideArg("edit", mods->shaderfile, true, RESTRICT_LOCAL);	//FTESurf P1971: a file's name
 		return true;
 	}
 	else
