@@ -8,6 +8,16 @@
 int selectitem;
 emenu_t *menu_script;
 
+/*FTESurf: a scripted menu runs its callback and its items' commands as the player (RESTRICT_LOCAL,
+  M_Script_Option), so only the player's own console, configs and binds may build or drive one.*/
+static qboolean M_Script_Refused(void)
+{
+	if (!Cmd_IsInsecure())
+		return false;
+	Con_Printf("%s: not permitted from a server or csqc\n", Cmd_Argv(0));
+	return true;
+}
+
 void M_Script_Option (emenu_t *menu, char *optionvalue, qboolean isexplicit)
 {
 	menuoption_t *mo;
@@ -74,6 +84,8 @@ qboolean M_Script_Key (struct emenu_s *menu, int key, unsigned int unicode)
 
 void M_MenuS_Callback_f (void)
 {
+	if (M_Script_Refused())
+		return;
 	if (menu_script)
 	{
 		M_Script_Option(menu_script, Cmd_Argv(1), true);
@@ -81,6 +93,8 @@ void M_MenuS_Callback_f (void)
 }
 void M_MenuS_Clear_f (void)
 {
+	if (M_Script_Refused())
+		return;
 	if (menu_script)
 	{
 		M_RemoveMenu(menu_script);
@@ -91,6 +105,8 @@ void M_MenuS_Script_f (void)	//create a menu.
 {
 	int items;
 	char *alias = Cmd_Argv(1);
+	if (M_Script_Refused())
+		return;
 
 	selectitem = 0;
 	items=0;
@@ -129,6 +145,8 @@ void M_MenuS_Box_f (void)
 	int y = atoi(Cmd_Argv(2));
 	int width = atoi(Cmd_Argv(3));
 	int height = atoi(Cmd_Argv(4));
+	if (M_Script_Refused())
+		return;
 
 	if (!menu_script)
 	{
@@ -147,6 +165,8 @@ void M_MenuS_CheckBox_f (void)
 	char *cvarname = Cmd_Argv(4);
 	int bitmask = atoi(Cmd_Argv(5));
 	cvar_t *cvar;
+	if (M_Script_Refused())
+		return;
 
 	if (!menu_script)
 	{
@@ -168,6 +188,8 @@ void M_MenuS_Slider_f (void)
 	float min = atof(Cmd_Argv(5));
 	float max = atof(Cmd_Argv(6));
 	cvar_t *cvar;
+	if (M_Script_Refused())
+		return;
 
 	if (!menu_script)
 	{
@@ -186,6 +208,8 @@ void M_MenuS_Picture_f (void)
 	int y = atoi(Cmd_Argv(2));
 	char *picname = Cmd_Argv(3);
 	mpic_t *p;
+	if (M_Script_Refused())
+		return;
 
 	if (!menu_script)
 	{
@@ -209,6 +233,8 @@ void M_MenuS_Edit_f (void)
 	int y = atoi(Cmd_Argv(2));
 	char *text = Cmd_Argv(3);
 	char *def = Cmd_Argv(4);
+	if (M_Script_Refused())
+		return;
 
 	if (!menu_script)
 	{
@@ -224,6 +250,8 @@ void M_MenuS_EditPriv_f (void)
 	int y = atoi(Cmd_Argv(2));
 	char *text = Cmd_Argv(3);
 	char *def = Cmd_Argv(4);
+	if (M_Script_Refused())
+		return;
 
 	if (!menu_script)
 	{
@@ -241,6 +269,8 @@ void M_MenuS_Text_f (void)
 	int y = atoi(Cmd_Argv(2));
 	char *text = Cmd_Argv(3);
 	char *command = Cmd_Argv(4);
+	if (M_Script_Refused())
+		return;
 
 	if (!menu_script)
 	{
@@ -264,6 +294,8 @@ void M_MenuS_TextBig_f (void)
 	int y = atoi(Cmd_Argv(2));
 	char *text = Cmd_Argv(3);
 	char *command = Cmd_Argv(4);
+	if (M_Script_Refused())
+		return;
 
 	if (!menu_script)
 	{
@@ -286,6 +318,8 @@ void M_MenuS_Bind_f (void)
 	int y = atoi(Cmd_Argv(2));
 	char *caption = Cmd_Argv(3);
 	char *command = Cmd_Argv(4);
+	if (M_Script_Refused())
+		return;
 
 	if (!menu_script)
 	{
@@ -312,6 +346,9 @@ void M_MenuS_Comboi_f (void)
 	char *line;
 
 	cvar_t *var;
+
+	if (M_Script_Refused())
+		return;
 
 	if (!menu_script)
 	{
@@ -357,6 +394,9 @@ void M_MenuS_Combos_f (void)
 	char *line;
 
 	cvar_t *var;
+
+	if (M_Script_Refused())
+		return;
 
 	if (!menu_script)
 	{
