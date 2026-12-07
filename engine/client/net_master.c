@@ -3422,8 +3422,9 @@ static void CL_ReadPingList(void)
 //or a broadcast, whose replies come from each lan server on the port it went to (MT_BCAST)
 //So: a broadcast reply counts only from a host, link-local or private address (NET_ClassifyAddress), and a lan
 //server on public addresses is not added that way; a listed server that answers from another address than the
-//listed one gets no second entry; quake3 globalservers/localservers replies count only when MasterInfo_Refresh
-//made the matching master_t (not with a masters.txt).
+//listed one gets no second entry; quake3 globalservers/localservers replies count only when a matching master_t
+//exists: MasterInfo_Refresh adds the net_q3master cvars and the quake3 broadcast entry only when there is no
+//masters.txt, and a masters.txt that lists a quake3 master or a bcast entry makes one too.
 static qboolean Master_SentTo(netadr_t *from, enum mastertype_e type)
 {
 	master_t *mast;
