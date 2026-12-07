@@ -326,11 +326,18 @@ void Netchan_Init (void)
 	int		port;
 
 	// pick a port value that should be nice and random
+	{	//FTESurf P2071: from the OS's random source, so the qport cannot be predicted from the clock or
+		//process id (the client takes a fresh one at each connect too).
+		qbyte r[2];
+		if (Sys_RandomBytes(r, sizeof(r)))
+			port = (r[0] | (r[1]<<8)) & 0xffff;
+		else
 #ifdef _WIN32
-	port = (time(NULL)) & 0xffff;
+		port = (time(NULL)) & 0xffff;
 #else
-	port = ((int)(getpid()+getuid()*1000) * time(NULL)) & 0xffff;
+		port = ((int)(getpid()+getuid()*1000) * time(NULL)) & 0xffff;
 #endif
+	}
 	Q_snprintfz(qportstr, sizeof(qportstr), "%i", port);
 	qport.enginevalue = qportstr;
 
