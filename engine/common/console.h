@@ -158,6 +158,7 @@ enum
 	CONF_NOWRAP			= 1u<<7,
 	CONF_KEEPSELECTION	= 1u<<8,	//there's text selected, keep it selected.
 	CONF_BACKSELECTION	= 1u<<9,	//a hint that the text was selected from the end
+	CONF_FROMCSQC		= 1u<<10,	//FTESurf: csprogs printed to, drew or fed input to it: its links are csprogs' own (keys.c)
 };
 typedef struct console_s
 {

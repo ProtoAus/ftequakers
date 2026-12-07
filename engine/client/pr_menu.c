@@ -1311,6 +1311,17 @@ void QCBUILTIN PF_SubConGetSet (pubprogfuncs_t *prinst, struct globalvars_s *pr_
 		}
 	}
 }
+/*FTESurf: a console csprogs prints to, draws or feeds input to (other than the player's own) is csprogs': only
+  CSQC_ConsoleLink handles links clicked there, never the engine's handler, which acts as the player.*/
+static void PF_SubConMarkCSQC(pubprogfuncs_t *prinst, console_t *con)
+{
+#ifdef CSQC_DAT
+	extern world_t csqc_world;
+	extern console_t *con_main;	/*console.c*/
+	if (con && con != con_main && prinst == csqc_world.progs)
+		con->flags |= CONF_FROMCSQC;
+#endif
+}
 void QCBUILTIN PF_SubConPrintf (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
 {
 	char outbuf[4096];
@@ -1323,6 +1334,7 @@ void QCBUILTIN PF_SubConPrintf (pubprogfuncs_t *prinst, struct globalvars_s *pr_
 		if (!con)
 			return;
 	}
+	PF_SubConMarkCSQC(prinst, con);
 	PF_sprintf_internal(prinst, pr_globals, fmt, 2, outbuf, sizeof(outbuf));
 	Con_PrintCon(con, outbuf, con->parseflags);
 }
@@ -1336,6 +1348,7 @@ void QCBUILTIN PF_SubConDraw (pubprogfuncs_t *prinst, struct globalvars_s *pr_gl
 	world_t *world = prinst->parms->user;
 	if (!con)
 		return;
+	PF_SubConMarkCSQC(prinst, con);
 
 	if (world->g.drawfontscale)
 	{
@@ -1356,6 +1369,7 @@ void QCBUILTIN PF_SubConInput (pubprogfuncs_t *prinst, struct globalvars_s *pr_g
 	G_FLOAT(OFS_RETURN) = 0;
 	if (!con)
 		return;
+	PF_SubConMarkCSQC(prinst, con);
 	/*FTESurf Patch 667: QC HAS NO KEYS FOR THE PLAYER'S OWN CONSOLE.  Only the
 	  mouse was kept off it; a key QC was handling could be handed to its
 	  input line (Enter runs that line as the player) and a release to its

@@ -1983,6 +1983,13 @@ void Key_HandleConsoleLink(console_t *con, char *buffer)
 			{
 				//okay, its a valid link that they clicked
 				*end = 0;
+#ifdef CSQC_DAT
+				if (con && (con->flags & CONF_FROMCSQC))
+				{	//FTESurf: csprogs drove this console, so its links are csprogs' own (pr_menu.c)
+					CSQC_ConsoleLink(buffer+2, info);
+					break;
+				}
+#endif
 #ifdef PLUGINS	//plugins can use these window things like popup menus.
 				if (con && !Plug_ConsoleLink(buffer+2, info, con->name))
 #endif
@@ -2031,7 +2038,7 @@ void Key_ConsoleRelease(console_t *con, int key, unsigned int unicode)
 			Con_Footerf(con, false, "");
 			if (!buffer)
 				return;
-			if (keydown[K_SHIFT])
+			if (keydown[K_SHIFT] && !(con->flags & CONF_FROMCSQC))	//FTESurf: not a csprogs console's text into the input line
 			{
 				int len;
 				len = strlen(buffer);
