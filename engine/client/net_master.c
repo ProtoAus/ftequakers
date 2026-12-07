@@ -734,6 +734,12 @@ static void SV_SetMaster_f (void)
 {
 	int		i;
 
+	if (Cmd_IsInsecure())
+	{	//a server or its scripts may not pick which masters we ask (or tell)
+		Con_Printf("%s: not from a server or its scripts\n", Cmd_Argv(0));
+		return;
+	}
+
 	if (!strcmp(Cmd_Argv(1), "none"))
 	{
 		Cvar_Set(&sv_public, "0");	//go private.
@@ -4099,7 +4105,10 @@ void Net_Master_Init(void)
 {
 	int i;
 	for (i = 0; net_masterlist[i].cv.name; i++)
+	{
+		net_masterlist[i].cv.flags |= CVAR_NOTFROMSERVER;	//a server or its scripts may not pick which masters we ask (or tell)
 		Cvar_Register(&net_masterlist[i].cv, "master servers");
+	}
 #if defined(HAVE_SERVER) && defined(HAVE_LEGACY)
 	Cmd_AddCommand ("setmaster", SV_SetMaster_f);
 #endif
