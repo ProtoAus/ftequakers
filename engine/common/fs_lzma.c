@@ -34,3 +34,71 @@ int FS_LZMA_DecodeRaw(unsigned char *dst, size_t dstlen,
 
 	return (res == SZ_OK && destLen == dstlen);
 }
+
+/* FTESurf Patch 2222: the same raw LZMA1 stream, decoded only as far as the reader has asked for.  dst (dstlen bytes,
+   the whole decoded entry) is the dictionary, as in LzmaDecode, so a stopped decode resumes where it left off.  The hl2
+   plugin opens each packed texture to read a 24-byte header (ITexture::IsTranslucent, the top mip's size): decoding the
+   whole entry for that was most of a newer Source map's load (surf_nightingale: ~2.8 s of 4.3 s of LZMA).
+   FS_LZMA_StreamTo returns how many bytes of dst are decoded; it stops early, for good, on a bad or short stream. */
+typedef struct
+{
+	CLzmaDec dec;
+	const unsigned char *src;
+	size_t srclen, srcpos;
+	int failed;
+} fs_lzma_stream_t;
+
+void *FS_LZMA_StreamBegin(unsigned char *dst, size_t dstlen, const unsigned char *src, size_t srclen,
+                          const unsigned char *props, unsigned propslen)
+{
+	fs_lzma_stream_t *s;
+	if (!dst || !src || !props || dstlen == 0 || propslen < LZMA_PROPS_SIZE)
+		return NULL;
+	s = malloc(sizeof(*s));
+	if (!s)
+		return NULL;
+	LzmaDec_Construct(&s->dec);
+	if (LzmaDec_AllocateProbs(&s->dec, props, propslen, &fs_lzma_alloc) != SZ_OK)
+	{
+		free(s);
+		return NULL;
+	}
+	s->dec.dic = dst;
+	s->dec.dicBufSize = dstlen;
+	LzmaDec_Init(&s->dec);
+	s->src = src;
+	s->srclen = srclen;
+	s->srcpos = 0;
+	s->failed = 0;
+	return s;
+}
+
+size_t FS_LZMA_StreamTo(void *stream, size_t want)
+{
+	fs_lzma_stream_t *s = stream;
+	SizeT inlen, before;
+	ELzmaStatus status;
+	SRes res;
+	if (want > s->dec.dicBufSize)
+		want = s->dec.dicBufSize;
+	while (!s->failed && s->dec.dicPos < want)
+	{
+		before = s->dec.dicPos;
+		inlen = s->srclen - s->srcpos;
+		res = LzmaDec_DecodeToDic(&s->dec, want, s->src + s->srcpos, &inlen, LZMA_FINISH_ANY, &status);
+		s->srcpos += inlen;
+		if (res != SZ_OK || (!inlen && s->dec.dicPos == before))
+			s->failed = 1;	//corrupt, or the input ran out first
+	}
+	return s->dec.dicPos;
+}
+
+void FS_LZMA_StreamEnd(void *stream)
+{
+	fs_lzma_stream_t *s = stream;
+	if (!s)
+		return;
+	s->dec.dic = NULL;	//caller-owned
+	LzmaDec_FreeProbs(&s->dec, &fs_lzma_alloc);
+	free(s);
+}

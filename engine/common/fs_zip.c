@@ -4,6 +4,9 @@
 //raw-LZMA1 decode (zip compression method 14, used by Source/Strata packed BSP pakfiles). Lives in
 //fs_lzma.c so the LZMA SDK's 7z type universe never enters this translation unit. Returns 1 on success.
 int FS_LZMA_DecodeRaw(unsigned char *dst, size_t dstlen, const unsigned char *src, size_t srclen, const unsigned char *props, unsigned propslen);
+void *FS_LZMA_StreamBegin(unsigned char *dst, size_t dstlen, const unsigned char *src, size_t srclen, const unsigned char *props, unsigned propslen);	//FTESurf Patch 2222
+size_t FS_LZMA_StreamTo(void *stream, size_t want);
+void FS_LZMA_StreamEnd(void *stream);
 
 //#define AVAIL_BZLIB
 //#define DYNAMIC_BZLIB
@@ -1552,6 +1555,146 @@ static qboolean QDECL FSZIP_FileStat (searchpathfuncs_t *handle, flocation_t *lo
 	return true;
 }
 
+/*FTESurf Patch 2222: an LZMA entry decoded only as far as reads reach. It stands in for the memory pipe the whole-entry
+  decode used to fill (VFSPIPE_Open(1, true) + one write), and keeps that pipe's behaviour to the byte, because the hl2
+  plugin's material generation reads through it: a read past the end gives 0, Seek takes any offset, and GetLen is what
+  remains AFTER the read position (writepos - readpos), not the entry's size (VMT_MipFade reads it after the header).
+  The hl2 plugin opens each packed texture for a 24-byte header (VMT_TextureHasAlpha, VMT_VTFSize); decoding whole
+  entries for those was ~2/3 of a newer Source map's main-thread LZMA (surf_nightingale ~2.8 s of 4.3 s at load).
+  A full read (the texture itself) decodes everything once, as before, without the pipe's second copy. One reader at a
+  time, as any opened file.*/
+typedef struct
+{
+	vfsfile_t funcs;
+	qbyte *cbuf;		//compressed entry (Z_Malloc), until the decode completes
+	qbyte *ubuf;		//the whole decoded entry; [0, avail) is filled
+	size_t usize, avail;
+	qofs_t pos;
+	void *stream;		//fs_lzma.c decoder, until the decode completes
+	qboolean warned;
+	char name[MAX_OSPATH];
+} vfslzma_t;
+#define FSZIP_LZMA_AHEAD 1024	//VFS_GETS reads a byte a call: a .vmt decodes in one or two steps, a header read barely more
+static size_t FSZIP_LZMA_Fill(vfslzma_t *f, size_t want)
+{
+	size_t target;
+	if (want > f->usize)
+		want = f->usize;
+	if (want > f->avail && f->stream)
+	{
+		target = max(want, f->avail + FSZIP_LZMA_AHEAD);
+		if (target > f->usize)
+			target = f->usize;
+		f->avail = FS_LZMA_StreamTo(f->stream, target);
+		if (f->avail < want)
+		{	//a corrupt or short stream past the start (the open checks the start): the rest reads as zeros, so a whole-file
+			//loader that ignores the read count (COM_LoadFile) gets defined bytes, and it says so once
+			if (!f->warned)
+			{
+				f->warned = true;
+				Con_Printf(CON_WARNING"%s: zip-lzma decode failed at %u of %u bytes\n", f->name, (unsigned)f->avail, (unsigned)f->usize);
+			}
+			memset(f->ubuf + f->avail, 0, f->usize - f->avail);
+			f->avail = f->usize;
+		}
+		if (f->avail >= f->usize)
+		{	//all of it (or given up): the decoder and the compressed copy can go
+			FS_LZMA_StreamEnd(f->stream);
+			f->stream = NULL;
+			Z_Free(f->cbuf);
+			f->cbuf = NULL;
+		}
+	}
+	return f->avail;
+}
+static int QDECL FSZIP_LZMA_ReadBytes(vfsfile_t *file, void *buffer, int bytestoread)
+{
+	vfslzma_t *f = (vfslzma_t*)file;
+	size_t end, want;
+	if (bytestoread <= 0 || f->pos >= f->usize)
+		return 0;
+	want = (size_t)f->pos + (size_t)bytestoread;
+	end = FSZIP_LZMA_Fill(f, want);	//all that is decoded, which may run past this read
+	if (end > want)
+		end = want;
+	if (end <= f->pos)
+		return 0;
+	bytestoread = end - f->pos;
+	memcpy(buffer, f->ubuf + f->pos, bytestoread);
+	f->pos += bytestoread;
+	return bytestoread;
+}
+static int QDECL FSZIP_LZMA_WriteBytes(vfsfile_t *file, const void *buffer, int bytestowrite)
+{
+	return -1;	//a packed entry is read-only
+}
+static qboolean QDECL FSZIP_LZMA_Seek(vfsfile_t *file, qofs_t pos)
+{
+	((vfslzma_t*)file)->pos = pos;
+	return true;
+}
+static qofs_t QDECL FSZIP_LZMA_Tell(vfsfile_t *file)
+{
+	return ((vfslzma_t*)file)->pos;
+}
+static qofs_t QDECL FSZIP_LZMA_GetLen(vfsfile_t *file)
+{	//the pipe's writepos - readpos (see above)
+	vfslzma_t *f = (vfslzma_t*)file;
+	return (qofs_t)f->usize - f->pos;
+}
+static qboolean QDECL FSZIP_LZMA_Close(vfsfile_t *file)
+{
+	vfslzma_t *f = (vfslzma_t*)file;
+	FS_LZMA_StreamEnd(f->stream);
+	if (f->cbuf)
+		Z_Free(f->cbuf);
+	free(f->ubuf);
+	free(f);
+	return true;
+}
+//takes cbuf (the zip-lzma framed entry); NULL if the stream does not even start
+static vfsfile_t *FSZIP_LZMA_Open(qbyte *cbuf, qofs_t csize, unsigned int propslen, qofs_t usize, const char *zipname, const char *entryname)
+{
+	vfslzma_t *f = calloc(1, sizeof(*f));
+	if (f && usize == (size_t)usize)
+		f->ubuf = malloc(usize);
+	if (!f || !f->ubuf)
+	{
+		if (f)
+			free(f);
+		Z_Free(cbuf);
+		return NULL;
+	}
+	f->cbuf = cbuf;
+	f->usize = usize;
+	f->stream = FS_LZMA_StreamBegin(f->ubuf, usize, cbuf+4+propslen, csize-4-propslen, cbuf+4, propslen);
+	Q_snprintfz(f->name, sizeof(f->name), "%s:%s", zipname, entryname);	//not va(): worker threads open entries too
+	f->funcs.ReadBytes = FSZIP_LZMA_ReadBytes;
+	f->funcs.WriteBytes = FSZIP_LZMA_WriteBytes;
+	f->funcs.Seek = FSZIP_LZMA_Seek;
+	f->funcs.Tell = FSZIP_LZMA_Tell;
+	f->funcs.GetLen = FSZIP_LZMA_GetLen;
+	f->funcs.Close = FSZIP_LZMA_Close;
+	f->funcs.Flush = NULL;
+	f->funcs.seekstyle = SS_PIPE;
+	//the start is checked here, unbuffered by the read-ahead: a stream that does not even start fails the open, with the
+	//caller's warning, as the whole-entry decode did
+	if (!f->stream || FS_LZMA_StreamTo(f->stream, min(usize, 16)) < min(usize, 16))
+	{
+		FSZIP_LZMA_Close(&f->funcs);
+		return NULL;
+	}
+	f->avail = min(usize, 16);
+	if (f->avail >= f->usize)
+	{
+		FS_LZMA_StreamEnd(f->stream);
+		f->stream = NULL;
+		Z_Free(f->cbuf);
+		f->cbuf = NULL;
+	}
+	return &f->funcs;
+}
+
 static vfsfile_t *QDECL FSZIP_OpenVFS(searchpathfuncs_t *handle, flocation_t *loc, const char *mode)
 {
 	zipfile_t *zip = (void*)handle;
@@ -1693,20 +1836,19 @@ static vfsfile_t *QDECL FSZIP_OpenVFS(searchpathfuncs_t *handle, flocation_t *lo
 	if (flags & ZFL_LZMA)
 	{	//Source/Strata pakfiles store their vmt/vtf/mdl with zip method 14. PKWARE zip-lzma framing:
 		//2 version bytes, a u16 property size (=5), that many LZMA property bytes, then a raw LZMA1 stream
-		//whose decompressed length is pf->filelen. One-shot decode into a memory pipe -- each packed file
-		//is opened and closed individually, so peak extra RAM is just the largest single entry.
+		//whose decompressed length is pf->filelen. FTESurf Patch 2222: decoded only as far as reads reach
+		//(FSZIP_LZMA_*), so a 24-byte header read no longer decodes the whole texture.
 		vfsfile_t *tmp = NULL;
 		qofs_t startpos = vfsz->startpos;
 		qofs_t csize = datasize;
 		qofs_t usize = vfsz->length;
 		unsigned int propslen;
-		qbyte *cbuf, *ubuf;
+		qbyte *cbuf;
 		Z_Free(vfsz);
 
 		if (csize < 9 || !usize)
 			return NULL;
 		cbuf = Z_Malloc(csize);
-		ubuf = Z_Malloc(usize);
 		if (Sys_LockMutex(zip->mutex))
 		{
 			VFS_SEEK(zip->raw, startpos);
@@ -1718,18 +1860,12 @@ static vfsfile_t *QDECL FSZIP_OpenVFS(searchpathfuncs_t *handle, flocation_t *lo
 			csize = 0;
 
 		propslen = csize ? (cbuf[2] | (cbuf[3]<<8)) : 0;
-		if (csize >= (qofs_t)4+propslen && propslen >= 5 &&
-			FS_LZMA_DecodeRaw(ubuf, usize, cbuf+4+propslen, csize-4-propslen, cbuf+4, propslen))
-		{
-			tmp = VFSPIPE_Open(1, true);
-			if (tmp)
-				VFS_WRITE(tmp, ubuf, usize);
-		}
+		if (csize >= (qofs_t)4+propslen && propslen >= 5)
+			tmp = FSZIP_LZMA_Open(cbuf, csize, propslen, usize, COM_SkipPath(zip->filename), pf->name);	//owns cbuf
 		else
+			Z_Free(cbuf);
+		if (!tmp)
 			Con_Printf(CON_WARNING"%s:%s: zip-lzma decode failed\n", COM_SkipPath(zip->filename), pf->name);
-
-		Z_Free(cbuf);
-		Z_Free(ubuf);
 		return tmp;
 	}
 
