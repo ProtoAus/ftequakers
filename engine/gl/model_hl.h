@@ -18,6 +18,7 @@
 #define HLMDLFL_FLAT		0x0001
 #define HLMDLFL_CHROME		0x0002
 #define HLMDLFL_FULLBRIGHT	0x0004
+#define HLMDLFL_ADDITIVE	0x0020	//FTESurf Patch 2229: STUDIO_NF_ADDITIVE
 #define HLMDLFL_MASKED		0x0040
 #define HLMDLFL_ALPHASOLID	0x0800
 
@@ -135,6 +136,58 @@
 				"map $diffuse\n" \
 				"tcgen chrome\n" \
 				"alphaFunc GE128\n" \
+			"}\n" \
+		"}\n"
+
+/*FTESurf Patch 2229: STUDIO_NF_ADDITIVE.  GoldSrc draws such a mesh blended GL_SRC_ALPHA, GL_ONE with depth writes off
+  and no fog (Xash3D's R_StudioDrawPoints, the open reimplementation, does the same), keeping the texture's other flags:
+  fullbright stays unlit, chrome keeps its tcgen.  The selector had no case for the flag, so these drew OPAQUE -- the
+  glows, beams and glass of the "modern" maps converted to GoldSrc as studio-model props (surf_demise_b1: 103 additive
+  textures, 14 of them chrome; surf_cyberwave: 40).  A texture also flagged MASKED stays alpha-tested and opaque, as
+  Xash3D tests MASKED first (2 such textures in the HL/Sven corpus).  Every GoldSrc studio model with the flag changes,
+  player models and viewmodels included: that is GoldSrc's look.*/
+#define HLSHADER_ADDITIVE \
+		"{\n" \
+			"fte_materialnofog\n" \
+			"sort additive\n" \
+			"program defaultskin\n" \
+			"{\n" \
+				"map $diffuse\n" \
+				"rgbgen lightingdiffuse\n" \
+				"blendfunc GL_SRC_ALPHA GL_ONE\n" \
+			"}\n" \
+		"}\n"
+#define HLSHADER_FULLBRIGHTADDITIVE \
+		"{\n" \
+			"fte_materialnofog\n" \
+			"sort additive\n" \
+			"program defaultskin\n" \
+			"{\n" \
+				"map $diffuse\n" \
+				"blendfunc GL_SRC_ALPHA GL_ONE\n" \
+			"}\n" \
+		"}\n"
+#define HLSHADER_CHROMEADDITIVE \
+		"{\n" \
+			"fte_materialnofog\n" \
+			"sort additive\n" \
+			"program defaultskin#usemods\n" \
+			"{\n" \
+				"map $diffuse\n" \
+				"tcgen chrome\n" \
+				"rgbgen lightingdiffuse\n" \
+				"blendfunc GL_SRC_ALPHA GL_ONE\n" \
+			"}\n" \
+		"}\n"
+#define HLSHADER_FULLBRIGHTCHROMEADDITIVE \
+		"{\n" \
+			"fte_materialnofog\n" \
+			"sort additive\n" \
+			"program defaultskin#usemods\n" \
+			"{\n" \
+				"map $diffuse\n" \
+				"tcgen chrome\n" \
+				"blendfunc GL_SRC_ALPHA GL_ONE\n" \
 			"}\n" \
 		"}\n"
 

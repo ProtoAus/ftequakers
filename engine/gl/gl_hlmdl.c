@@ -670,7 +670,14 @@ qboolean QDECL Mod_LoadHLModel (model_t *mod, void *buffer, size_t fsize)
 			//alongside either of the others silently loses its alpha test and draws the
 			//zeroed transparent texels as solid black.
 			qboolean masked = !!(tex[i].flags & (HLMDLFL_MASKED | HLMDLFL_ALPHASOLID));
-			if (tex[i].flags & HLMDLFL_FULLBRIGHT)
+			if ((tex[i].flags & HLMDLFL_ADDITIVE) && !masked)
+			{	//FTESurf Patch 2229: blended GL_SRC_ALPHA, GL_ONE as GoldSrc does (model_hl.h); fullbright and chrome kept.
+				//MASKED wins over it, as in Xash3D's R_StudioDrawPoints: alpha-tested and opaque
+				qboolean fb = !!(tex[i].flags & HLMDLFL_FULLBRIGHT), chrome = !!(tex[i].flags & HLMDLFL_CHROME);
+				shader = chrome ? (fb ? HLSHADER_FULLBRIGHTCHROMEADDITIVE : HLSHADER_CHROMEADDITIVE) : (fb ? HLSHADER_FULLBRIGHTADDITIVE : HLSHADER_ADDITIVE);
+				Q_snprintfz(shaders[i].name, sizeof(shaders[i].name), "common/hlmodel_%s%sadditive", fb ? "fullbright" : "", chrome ? "chrome" : "");
+			}
+			else if (tex[i].flags & HLMDLFL_FULLBRIGHT)
 			{
 				if (tex[i].flags & HLMDLFL_CHROME)
 				{
