@@ -3076,10 +3076,18 @@ static cvar_t capture_snow_streaks_off = CVARFD("capture_snow_streaks_off", "0",
 cvar_t capture_codec = CVARD("capture_codec", "h264", "ffmpeg driver: h264, h264_nvenc, hevc, hevc_nvenc or av1.");
 cvar_t capture_crf = CVARD("capture_crf", "16", "ffmpeg driver: quality, lower is better (x264/x265 crf, nvenc cq).");
 cvar_t capture_held = CVARFD("capture_held", "0", CVAR_NOSET, "1 while a capture is paused (a menu or the console is up): nothing is recorded and a forced clock does not run.");
-cvar_t capture_ffmpeg = CVARFD("capture_ffmpeg", "", CVAR_NOSET, "The ffmpeg program the ffmpeg capture driver found (empty: none, so it is unavailable).");
+cvar_t capture_ffmpeg = CVARFD("capture_ffmpeg", "", CVAR_NOSET|CVAR_NOTFROMSERVER, "The ffmpeg program the ffmpeg capture driver found at startup (empty: none, so it is unavailable). Only shows it: changing this does not change the program.");
 cvar_t capture_ffmpeg_last = CVARFD("capture_ffmpeg_last", "", CVAR_NOSET, "The ffmpeg driver's last result: encoding <file>, saved <file> or failed <why>.");
 
 static qboolean FF_Exists(const char *path);
+//FTESurf P1977: the program a recording starts. Media_FFmpegFind sets it once, at startup; capture_ffmpeg
+//only shows it, because a forced cvar set (a server's lock, a map key) can change even a NOSET cvar.
+static char ffmpeg_path[MAX_OSPATH];
+static void Media_FFmpegSet(const char *path)
+{
+	Q_strncpyz(ffmpeg_path, path, sizeof(ffmpeg_path));
+	Cvar_ForceSet(&capture_ffmpeg, ffmpeg_path);
+}
 static void Media_FFmpegFind(void)
 {
 	char path[MAX_OSPATH];
@@ -3094,7 +3102,7 @@ static void Media_FFmpegFind(void)
 	Q_snprintfz(path, sizeof(path), "%s%s", com_gamepath, exe);
 	if (FF_Exists(path))
 	{
-		Cvar_ForceSet(&capture_ffmpeg, path);
+		Media_FFmpegSet(path);
 		return;
 	}
 	for (p = getenv("PATH"); p && *p; p = sep?sep+1:NULL)
@@ -3103,13 +3111,13 @@ static void Media_FFmpegFind(void)
 		Q_snprintfz(path, sizeof(path), "%.*s/%s", sep?(int)(sep-p):(int)strlen(p), p, exe);
 		if (FF_Exists(path))
 		{
-			Cvar_ForceSet(&capture_ffmpeg, path);
+			Media_FFmpegSet(path);
 			return;
 		}
 		if (!sep)
 			break;
 	}
-	Cvar_ForceSet(&capture_ffmpeg, "");
+	Media_FFmpegSet("");
 }
 
 #ifdef _WIN32
@@ -3318,13 +3326,13 @@ static void *QDECL capture_ffmpeg_begin (char *streamname, int videorate, int wi
 {
 	struct capture_ffmpeg_ctx *ctx;
 	char name[MAX_QPATH];
-	if (!*capture_ffmpeg.string)
+	if (!*ffmpeg_path)
 	{
 		Con_Printf("capture: ffmpeg was not found (install it, or put ffmpeg beside the game)\n");
 		return NULL;
 	}
 	ctx = calloc(1, sizeof(*ctx));	//freed on the finishing thread
-	Q_strncpyz(ctx->ffmpeg, capture_ffmpeg.string, sizeof(ctx->ffmpeg));
+	Q_strncpyz(ctx->ffmpeg, ffmpeg_path, sizeof(ctx->ffmpeg));	//P1977: never the cvar
 	Q_strncpyz(name, streamname, sizeof(name));
 	if (!FS_SystemPath(name, FS_GAMEONLY, ctx->out, sizeof(ctx->out)) || !*COM_SkipPath(ctx->out))
 	{	//a file, not raw's frame folder (no FS_FixPath: it would add a slash)
@@ -4763,7 +4771,7 @@ void Media_RecordDemo_f(void)
 	char *demoname = Cmd_Argv(1);
 	char *videoname = Cmd_Argv(2);
 
-	if (Cmd_FromGamecode())
+	if (Cmd_IsInsecure())	//FTESurf P1977: nor csqc (as capture), which picks the output and driver
 		return;
 
 	if (Cmd_Argc()<=1)
