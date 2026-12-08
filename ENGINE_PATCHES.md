@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2245 — Surf wind and ramp slide (QC only)
+
+**Problem.** The strafe bar was the only continuous feedback for speed lost to oversteering, and surfing contact had no sustained sound.
+
+**Change.** The air-strafe cue projects Source AirAccelerate's horizontal loss, independently of HUD visibility or sensitivity. A separate ramp-contact loop fades and changes pitch with speed. Play both loops from existing Source mounts. Optional spatial lobby slide audio uses a spare bit in the existing avatar pose header, without extra payload or changes to old-client decoding. No native change, engine pin or qcbuild bump.
+
+**Verified.** All three VMs built with zero warnings; qcframes passed. Linux nested Wayland OpenGL: real opposing input after a jump raised the wind and then fell silent; a real slow ramp ride raised the slide cue, and a private two-client lobby played a remote slide only with opt-in. An ALSA null mixer probe verified mounted loop phase across changes, the speed-to-gain/pitch curve, fade-out and the four-voice cap. Physical audio mix and Windows listening remain owner checks.
+
 ## Patch 2244 — Vulkan Source detail cutouts and subviewport glass
 
 **Problem.** Vulkan used hard alpha-test edges for masked Source detail props even in multisampled scenes. Direct Source Refract sampled the wrong region of the scene copy when the current view covered only part of the render target.
