@@ -962,6 +962,7 @@ typedef enum
 //#define CSQCRFDP_MODELLIGHT			4096 // CSQC-set model light
 //#define CSQCRFDP_DYNAMICMODELLIGHT	8192 // origin-dependent model light
 #define CSQCRF_FPFADE					16384 //nettest: first-person body — dither the model away above a height band so the owner's own head can't clip the camera. Maps to internal RF_FPFADE, drives e_fpfade in defaultskin.glsl. (4096/8192 deliberately skipped: they are DP-compat slots.)
+#define CSQCRF_SWAPCOLORS				32768 // exchange a player colormap's two ramps without changing userinfo
 
 /*only read+append+write are standard frik_file*/
 #define FRIK_FILE_READ		0 /*read-only*/

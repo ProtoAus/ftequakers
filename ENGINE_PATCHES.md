@@ -1,5 +1,9 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2252 — Use both player colour ramps on the Quake avatar
+
+CSQC can swap the two ramps of an entity's player colormap at draw time. The Quake remaster avatar uses the top ramp on its uniform and the bottom ramp around its waist, opposite the lobby's stock surf-avatar convention. The flag leaves the player's userinfo, unflagged entities, and the protocol unchanged; both OpenGL and Vulkan consume the resolved renderer colours.
+
 ## Patch 2251 — Optional Quake avatar and client Box3D wall crashes
 
 - Mount only the selected assets from the player's Quake rerelease (and optional CS:S effects). Support the avatar's pose adapters, a local orbit camera, clipped aftermath decals and a separate client physics clock. The stock avatar and player mover remain unchanged.
