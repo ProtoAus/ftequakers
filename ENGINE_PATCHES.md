@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2247 — Surf-audio threshold and variants (QC only)
+
+**Problem.** The strafe cue starts a little late for some players, and both cues use a single sound.
+
+**Change.** Lower the default AirAccelerate loss threshold from 0.04 to 0.015 units/s per tick and expose it as `sfx_strafe_threshold`. Keep the stock sounds as defaults; add Deep and Open wind, plus Smooth and Metal slide. The cvars and Audio settings select mounted clips on the client, falling back to the stock clip when an alternate is absent. The old sound fades before a live switch; lobby slides use the listener's selection. No native, mover, protocol or qcbuild change.
+
+**Verified.** All three VMs built without warnings; qcframes passed. A Linux nested Wayland run played all six clips on actual jumps and ramps, confirmed in the mixer cache. A scratch-only probe verified the old and new thresholds against the same small loss, silence at zero and negative loss, phase continuity within each loop, fade-and-swap, and missing-mount fallback. A two-client loopback lobby used the listener's Metal slide only when opted in. Physical listening remains an owner check.
+
 ## Patch 2246 — One decimal for net_graph packet rates
 
 **Problem.** `net_graph` rounded the measured In and Out packets per second to whole numbers, hiding small differences around rates such as the 15 ms surf tick.
