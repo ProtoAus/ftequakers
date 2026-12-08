@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2264 — First- and third-person Surf cameras
+
+**Problem.** Players had no direct camera-mode switch on cheats-off lobbies, and the optional Quake crash camera shared the developer chase permission.
+
+**Change.** Add local `thirdperson` and `firstperson` commands. The Surf client VM sweeps a camera hull against solid geometry, draws the local avatar, and keeps visibility anchored at the start of the sweep. The optional Quake crash camera uses the same external-view path online. `firstperson` cancels the crash camera; `cl_surf_camera 0` restores the default automatic crash behavior. The developer chase mode, server cheat policy, mover, wire protocol and qcbuild are unchanged. Ship with the matching client VM.
+
+**Verified.** Linux client and dedicated builds passed, and all three QuakeC VMs compiled with zero warnings and passed qcframes. Dedicated Linux loopback with `sv_cheats 0` verified stock and Quake avatar chase, wall clipping and first-person fallback, chase recovery, and `firstperson` cancelling an active ragdoll camera. No Windows runtime or public-lobby test.
+
 ## Patch 2263 — Classic colour ramps for the Quake avatar
 
 **Problem.** The remaster avatar on main did not apply the two profile colours independently. The stock Surf avatar publishes Body and Belt on the opposite channels from the remaster's indexed uniform and waist.

@@ -2819,15 +2819,12 @@ void Surf_SetupFrame(void)
 
 	R_AnimateLight();
 
-	if (r_refdef.recurse)
-	{
+	if (r_refdef.recurse || (r_refdef.flags & RDF_SURF_EYEPVS))
 		VectorCopy(r_refdef.pvsorigin, pvsorg);
-	}
 	else
-	{
 		VectorCopy(r_refdef.vieworg, pvsorg);
+	if (!r_refdef.recurse)
 		R_UpdateHDR(r_refdef.vieworg);
-	}
 
 	r_viewarea = 0;
 	viewcontents = 0;

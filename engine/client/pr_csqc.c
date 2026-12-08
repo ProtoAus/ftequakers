@@ -7773,10 +7773,24 @@ static void QCBUILTIN PF_quake_player_physics(pubprogfuncs_t *prinst, struct glo
 
 static void QCBUILTIN PF_quake_player_chase(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
 {
-	// A local practice camera need not enable cheats. Remote servers retain
-	// the native third-person permission; demos are not a live crash.
-	G_FLOAT(OFS_RETURN) = !cls.demoplayback && cls.state == ca_active &&
+	// Older gamecode does not have the new clipped view path.
+	G_FLOAT(OFS_RETURN) = V_SurfCameraAllowed(csqc_playerview) &&
 		(cls.netchan.remote_address.type == NA_LOOPBACK || cls.allow_cheats);
+}
+
+static void QCBUILTIN PF_surf_camera_view(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	qboolean allowed = V_SurfCameraAllowed(csqc_playerview);
+	G_FLOAT(OFS_RETURN) = allowed;
+	if (!allowed || !prinst->callargc)
+		return; // with no arguments, just query permission
+
+	// Keep visibility at the sweep's start, not at the displaced camera.
+	// For a crash that is the ragdoll near the impact, even after respawn.
+	VectorCopy(G_VECTOR(OFS_PARM0), r_refdef.pvsorigin);
+	r_refdef.flags |= RDF_SURF_EYEPVS;
+	r_refdef.externalview = true;
+	r_refdef.drawcrosshair = false;
 }
 
 static struct {
@@ -8254,6 +8268,7 @@ static struct {
 	{"serverkey",				PF_cl_serverkey,				354},	// #354 string(string key) serverkey;
 	{"serverkeyfloat",			PF_cl_serverkeyfloat,			0},		// #0 float(string key) serverkeyfloat;
 	{"quake_player_chase",		PF_quake_player_chase,			0},
+	{"surf_camera_view",		PF_surf_camera_view,			0},
 	{"quake_player_physics",	PF_quake_player_physics,		0},
 	{"quake_camera_audio",		PF_quake_camera_audio,			0},
 	{"serverkeyblob",			PF_cl_serverkeyblob,			0},

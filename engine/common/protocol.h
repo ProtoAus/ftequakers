@@ -1742,6 +1742,7 @@ typedef struct q1usercmd_s
 #define RDF_NOENTS				(1u<<27)	//FTESurf Patch 868: a water reflection that draws only the world (the hl2 plugin skips its props walk).
 #define RDF_WORLDONLY			(1u<<28)	//FTESurf P1345: noclip overview, world + structural brush models, no props/effects.
 #define RDF_EXPLICITMINDIST		(1u<<29)	//local CSQC VF_MINDIST override, not a server rdflag
+#define RDF_SURF_EYEPVS			(1u<<30)	//local third-person scene: keep visibility at the live eye
 //FTESurf Patch 288: a colour-correction LUT, r_colourcorrection.  Its own stage
 //rather than a use of RDF_CUSTOMPOSTPROC, because a Source map's grade is set BY
 //THE MAP and r_postprocshader is set by the user -- one must not evict the other.

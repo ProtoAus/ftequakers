@@ -1585,6 +1585,7 @@ void V_SetContentsColor (int contents);
 void V_CalcRefdef (playerview_t *pv);
 void V_ClearRefdef(playerview_t *pv);
 void V_ApplyRefdef(void);
+qboolean V_SurfCameraAllowed(playerview_t *pv);
 void V_CalcGunPositionAngle (playerview_t *pv, float bob);
 float V_CalcBob (playerview_t *pv, qboolean queryold);
 void DropPunchAngle (playerview_t *pv);

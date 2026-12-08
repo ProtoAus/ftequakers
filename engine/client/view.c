@@ -168,6 +168,31 @@ static cvar_t	scr_autoid_enemycolour	= CVARD("scr_autoid_enemycolour", STRINGIFY
 #endif
 
 cvar_t	chase_active			= CVAR("chase_active", "0");
+static cvar_t cl_surf_camera = CVARFD("cl_surf_camera", "0", CVAR_ARCHIVE|CVAR_NOTFROMSERVER,
+	"Surf camera: 0 = first person with optional Quake crash camera, 1 = third person, 2 = always first person.");
+
+static void V_SurfThirdPerson_f(void)
+{
+	if (Cmd_IsInsecure())
+		return;
+	Cvar_SetValue(&chase_active, 0);
+	Cvar_SetValue(&cl_surf_camera, 1);
+}
+
+static void V_SurfFirstPerson_f(void)
+{
+	if (Cmd_IsInsecure())
+		return;
+	Cvar_SetValue(&chase_active, 0);
+	Cvar_SetValue(&cl_surf_camera, 2);
+}
+
+qboolean V_SurfCameraAllowed(playerview_t *pv)
+{
+	return cl_surf_camera.ival != 2 && cls.state == ca_active && !cls.demoplayback &&
+		cl.intermissionmode == IM_NONE && pv && !pv->spectator && pv->viewentity > 0 &&
+		pv->viewentity == pv->playernum + 1 && !r_refdef.fixedview && !r_refdef.recurse;
+}
 cvar_t	chase_back				= CVAR("chase_back", "48");
 cvar_t	chase_up				= CVAR("chase_up", "24");
 cvar_t	chase_right				= CVAR("chase_right", "0");
@@ -1660,6 +1685,7 @@ void V_ClearRefdef(playerview_t *pv)
 
 	r_refdef.drawsbar = (cl.intermissionmode == IM_NONE);
 	r_refdef.flags = 0;
+	r_refdef.externalview = false;
 
 	r_refdef.skyroom_enabled = false;
 	r_refdef.skyroom_scale = 0;	//FTESurf Patch 758: only CSQC's call this frame sets it
@@ -3718,6 +3744,9 @@ void V_Init (void)
 	Cmd_AddCommand ("df", V_DarkFlash_f);
 	Cmd_AddCommand ("wf", V_WhiteFlash_f);
 	Cmd_AddCommand ("centerview", V_CenterView_f);
+	Cmd_AddCommandD ("thirdperson", V_SurfThirdPerson_f, "Use Surf's wall-clipped third-person camera.");
+	Cmd_AddCommandD ("firstperson", V_SurfFirstPerson_f, "Use first person, including on Quake crashes. Set cl_surf_camera 0 to restore automatic crash views.");
+	Cvar_Register (&cl_surf_camera, VIEWVARS);
 #if defined(CSQC_DAT) || !defined(CLIENTONLY)
 	//ftesurf P173: r_showshaders, but printed once per press so it can be logged.
 	Cmd_AddCommandD ("shader_here", CL_ShaderHere_f, "shader_here [tag]\nPrints the material under the crosshair as one greppable line, plus its shader body. Bind it with a label -- bind f \"shader_here noise\" -- run with -condebug, and every press lands in qconsole.log.");
