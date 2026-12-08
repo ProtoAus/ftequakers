@@ -8,6 +8,14 @@
 
 **Verified.** Linux NoDeploy builds of all three QuakeC VMs: zero warnings. The exact control and subject client builds each passed 11 acted headless room/PM cases, including stage, bonus, spectating, legacy and untagged lines. The sender-location test passed; menu row layout was compiled and inspected, not visually exercised. Queued for the next rollout; not deployed.
 
+## Patch 2261 — Watch demos without switching to practice
+
+**Problem.** Opening a demo during a run marked the attempt as practice because replay viewing shared the timer freeze used by rewind and save-lock.
+
+**Change.** Keep the body pinned and charge elapsed viewing time without changing the run class. Do not advance timer zones while the viewer owns the body or save stage slices that span a viewing window. Rewind and save-lock still taint the attempt. No engine, protocol, verifier or qcbuild change.
+
+**Verified.** All three Linux QC VMs built with zero warnings and passed qcframes. Dedicated loopback A/B reproduced the old practice flag and verified clean finish and local PB on the same synthetic course after watching. The replay window charged 1.605 s; rewind and save-lock still marked practice. The archived recording passed reccheck, and all 1,504 reader checks passed. Live leaderboard admission and Windows runtime were not tested.
+
 ## Patch 2260 — Predicted local ramp and air-strafe audio
 
 **Problem.** Local surf cues used the server's ramp-contact stat, so scrape onset and release followed round-trip latency and the air-strafe warning switched late.
