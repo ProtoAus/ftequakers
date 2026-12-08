@@ -46,7 +46,7 @@ http://prideout.net/archive/bloom/ contains some sample code
 #include "glquake.h"
 #include "gl_draw.h"
 
-cvar_t		r_bloom = CVARAFD("r_bloom", "0", "gl_bloom", CVAR_ARCHIVE, "Enables bloom (light bleeding from bright objects). Fractional values reduce the amount shown.");
+cvar_t		r_bloom = CVARAFD("r_bloom", "-1", "gl_bloom", CVAR_ARCHIVE, "Bloom: -1 uses the renderer default (on in Vulkan beta, off elsewhere). 0 disables it; 0 to 1 controls the amount.");
 cvar_t		r_bloom_mapscale = CVARD("r_bloom_mapscale", "1", "FTESurf Patch 1723: the map's own bloom scale (Source env_tonemap_controller SetBloomScale), set by the game at map load; multiplies r_bloom.");
 cvar_t		r_bloom_retain = CVARD("r_bloom_retain", "1", "How much of the regular scene to retain when bloom is active.");
 cvar_t		r_bloom_filter = CVARD("r_bloom_filter", "0.7 0.7 0.7", "Controls how bright the image must get before it will bloom (3 separate values, in RGB order).");
@@ -175,7 +175,8 @@ static void R_SetupBloomTextures(int w, int h)
 }
 qboolean R_CanBloom(void)
 {
-	if (!r_bloom.value)
+	extern cvar_t vk_source_effects_active;
+	if (r_bloom.value == -1 ? !vk_source_effects_active.ival : !r_bloom.value)
 		return false;
 	switch(qrenderer)
 	{
@@ -204,10 +205,18 @@ qboolean R_CanBloom(void)
 #include "../vk/vkrenderer.h"
 struct vk_rendertarg vk_rt_bloom[2][MAXLEVELS], vk_rt_filter;
 static struct vk_rendertarg vk_rt_bloom_downsample[MAXLEVELS];
+static VkExtent2D vk_bloom_rgba8_extent;
+
+static void VK_BloomScratchGen(struct vk_rendertarg *targ, int level, unsigned int rpassflags)
+{
+	targ->rpassflags = rpassflags;
+	VKBE_RT_Gen(targ, NULL, texwidth[level], texheight[level], false, RT_IMAGEFLAGS);
+}
+
 void VK_R_BloomBlend (texid_t source, int x, int y, int w, int h)
 {
 	int i;
-//	struct vk_rendertarg *oldfbo = vk.rendertarg;
+	unsigned int scratchflags;
 	texid_t intex;
 	int pixels = 1;
 	int targetpixels = r_bloom_size.value * vid.pixelwidth / 320;
@@ -218,14 +227,20 @@ void VK_R_BloomBlend (texid_t source, int x, int y, int w, int h)
 	if (!w || !h)
 		return;
 
+	// Bloom shutdown resets bloomfilter, so re-query capabilities after renderer restart.
+	if (!bloomfilter)
+		vk_bloom_rgba8_extent = VKBE_RT_RGBA8Extent();
 	/*Bloom resolution is based on scene pixels, not the logical 2D rect.*/
 	R_SetupBloomTextures(source->width, source->height);
+	// Match GL's linear RGBA8 for the whole chain, or retain the old format if the largest level cannot use it.
+	scratchflags = (uint32_t)texwidth[0] <= vk_bloom_rgba8_extent.width &&
+		(uint32_t)texheight[0] <= vk_bloom_rgba8_extent.height ? RP_RGBA8 : 0;
 
 	if (R2D_Flush)
 		R2D_Flush();
 #if 1
 	/*filter the screen into a downscaled image*/
-	VKBE_RT_Gen(&vk_rt_filter, NULL, texwidth[0], texheight[0], false, RT_IMAGEFLAGS);
+	VK_BloomScratchGen(&vk_rt_filter, 0, scratchflags);
 	VKBE_RT_Begin(&vk_rt_filter);
 	vk.sourcecolour = source;
 	R2D_ScalePic(0, 0, vid.width, vid.height, bloomfilter);
@@ -241,7 +256,7 @@ void VK_R_BloomBlend (texid_t source, int x, int y, int w, int h)
 		if (i > 0 && r_bloom_downsize.ival)
 		{
 			struct vk_rendertarg *downsample = &vk_rt_bloom_downsample[i];
-			VKBE_RT_Gen(downsample, NULL, texwidth[i], texheight[i], false, RT_IMAGEFLAGS);
+			VK_BloomScratchGen(downsample, i, scratchflags);
 			VKBE_RT_Begin(downsample);
 			vk.sourcecolour = intex;
 			R2D_ScalePic(0, 0, vid.width, vid.height, bloomrescale);
@@ -254,7 +269,7 @@ void VK_R_BloomBlend (texid_t source, int x, int y, int w, int h)
 
 		r_worldentity.glowmod[1] = 0;
 
-		VKBE_RT_Gen(&vk_rt_bloom[1][i], NULL, texwidth[i], texheight[i], false, RT_IMAGEFLAGS);
+		VK_BloomScratchGen(&vk_rt_bloom[1][i], i, scratchflags);
 		VKBE_RT_Begin(&vk_rt_bloom[1][i]);
 		vk.sourcecolour = intex;
 		BE_SelectEntity(&r_worldentity);
@@ -264,7 +279,7 @@ void VK_R_BloomBlend (texid_t source, int x, int y, int w, int h)
 		r_worldentity.glowmod[0] = 0;
 		r_worldentity.glowmod[1] = 1.0 / texheight[i];
 
-		VKBE_RT_Gen(&vk_rt_bloom[0][i], NULL, texwidth[i], texheight[i], false, RT_IMAGEFLAGS);
+		VK_BloomScratchGen(&vk_rt_bloom[0][i], i, scratchflags);
 		VKBE_RT_Begin(&vk_rt_bloom[0][i]);
 		vk.sourcecolour = &vk_rt_bloom[1][i].q_colour;
 		BE_SelectEntity(&r_worldentity);

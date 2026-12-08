@@ -64,6 +64,16 @@ build 11, which needs a vid_reload, so setting them and reloading the map did
 nothing at all.  See the note beside MAPOPTIONS in mod_vbsp.c.)
 */
 cvar_t *hl2_water;
+extern cvar_t *vk_source_effects_active;
+
+static int Mat_RendererDefaultMode(const cvar_t *mode, int fallback, int vk_mode)
+{
+	if (!mode)
+		return fallback;
+	if (mode->ival == -1)
+		return vk_source_effects_active && vk_source_effects_active->ival ? vk_mode : 0;
+	return mode->ival;
+}
 cvar_t *hl2_waterlod;	//FTESurf Patch 1729
 //FTESurf Patch 1475: water that reads its reflection's depth for r_captureparallax (an engine without it answers "")
 static qboolean VMT_WaterParallax(int wmode, const char *progargs)
@@ -4733,7 +4743,7 @@ static void Shader_GenerateFromVMT(parsestate_t *ps, vmtstate_t *st, const char 
 	}
 	else if (!Q_strcasecmp(st->type, "Water"))
 	{
-		int wmode = hl2_water?hl2_water->ival:3;
+		int wmode = Mat_RendererDefaultMode(hl2_water, 3, 2);
 		if (wmode < 0) wmode = 0;
 		if (wmode > 5) wmode = 5;
 		vmt_stat_water++;
@@ -5083,7 +5093,7 @@ static void Shader_GenerateFromVMT(parsestate_t *ps, vmtstate_t *st, const char 
 	}
 	else if (!Q_strcasecmp(st->type, "Refract"))
 	{
-		int rmode = hl2_refract?hl2_refract->ival:2;
+		int rmode = Mat_RendererDefaultMode(hl2_refract, 2, 1);
 		if (rmode < 0) rmode = 0;
 		if (rmode > 2) rmode = 2;
 		vmt_stat_refract++;
@@ -5581,7 +5591,7 @@ static void Shader_GenerateFromVMT(parsestate_t *ps, vmtstate_t *st, const char 
 		both; 1 and 5 refract and reflect the nearest baked cubemap; 0, 3 and 4 blend that cubemap
 		over what is behind by F, with no capture.
 		*/
-		int wmode = hl2_water ? hl2_water->ival : 3;
+		int wmode = Mat_RendererDefaultMode(hl2_water, 3, 2);
 		qboolean live = wmode == 1 || wmode == 2 || wmode == 5;
 		const char *nm = (*st->normalmapkey && !st->normalmapgone) ? st->normalmapkey : "dev/water_normal";
 		char args[512];

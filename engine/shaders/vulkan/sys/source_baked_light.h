@@ -24,14 +24,37 @@ vec3 SourceLightmapTexel(sampler2D s, vec2 c)
 	return texture2D(s, c).rgb;
 }
 
+#ifdef SOURCE_PROP_SUN
+vec3 SourceSunFloorLight(vec3 baked, vec3 floorRGB, vec3 scale, float overbright, float visibility)
+{
+	// GL's no-page path operates in lightmap storage (display) space.
+	vec3 floorLight = floorRGB * scale / overbright;
+	if (dot(floorLight, vec3(1.0)) <= 0.0)
+		return baked;
+	const vec3 luma = vec3(0.2126, 0.7152, 0.0722);
+	float lightLuma = dot(baked, luma), floorLuma = dot(floorLight, luma);
+	if (lightLuma <= floorLuma)
+		return baked;
+	float ratio = floorLuma / lightLuma;
+	vec3 dark = mix(baked * ratio, floorLight, (1.0 - ratio) * 0.5);
+	return mix(dark, baked, visibility);
+}
+#endif
+
 // rnm: the radiosity normal mapping weight in linear light (1 = flat). As GL, it
-// scales the linear lightmap and baked sun on a Strata map, else the display
+// scales the linear lightmap and baked sun with a split page, else the display
 // value by rnm^(1/2.2).
 vec3 SourceBakedLight(vec2 lightmap_uv, float rnm)
 {
 	vec3 baked = SourceLightmapTexel(s_lightmap, lightmap_uv) * e_lmscale.rgb;
 	if (dot(w_source_sunlm.rgb, vec3(1.0)) <= 0.0)
+	{
+#ifdef SOURCE_PROP_SUN
+		if (sun_colour.w == 2.0)
+			baked = SourceSunFloorLight(baked, sun_colour.rgb, e_lmscale.rgb, w_source_sunlm.w, PropSunVisibility());
+#endif
 		return baked * pow(rnm, 1.0 / 2.2);
+	}
 
 	// The Strata lightmap holds indirect light; the companion page stores
 	// occlusion of the baked sun (white/no page adds nothing). As in GL,

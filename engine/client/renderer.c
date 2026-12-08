@@ -1111,12 +1111,19 @@ cvar_t r_glsl_turbscale_refract				= CVARFD  ("r_glsl_turbscale_refract", "1", C
 cvar_t r_glsl_emissive						= CVARFD  ("r_glsl_emissive", "1", CVAR_SHADERSYSTEM, "When set, specifies that the _luma or _glow textures are emissive... When 0 they are taken as a mask for the proportion of the lightmap that will apply (for q2e compat, has issues with overbrights).");
 
 cvar_t r_fastturbcolour						= CVARFD ("r_fastturbcolour", "0.1 0.2 0.3", CVAR_ARCHIVE, "The colour to use for water surfaces draw with r_waterstyle 0.");
-// Renderer-owned opt-in: the plugin API deliberately masks CVAR_SHADERSYSTEM,
-// and Cvar_Get2 does not add it to an existing variable. Keep the policy narrow.
-//FTESurf Patch 1587 (Lex, 16 Nov): water and glass default to the transparent plane and translucent glass. These
-//registrations are the defaults players get (the plugin's GetNVFDG returns them); the csprogs moves old configs once.
-static cvar_t hl2_water_shaderpolicy = CVARFD("hl2_water", "0", CVAR_SHADERSYSTEM,
-	"Source water mode. 0: flat translucent, no captures (default, Patch 1587). 1: live refraction with baked reflection. "
+// Use the selected renderer, not the requested vid_renderer string (the driver can fall back).
+cvar_t vk_source_effects_active = CVARFD("vk_source_effects_active", "0", CVAR_NOSET|CVAR_NOSAVE|CVAR_NOTFROMSERVER,
+	"Read-only: whether Vulkan beta effect defaults are active on the running renderer.");
+static void R_VulkanBetaEffectsChanged(cvar_t *var, char *oldvalue)
+{
+	Cvar_ForceSet(&vk_source_effects_active, qrenderer == QR_VULKAN && var->ival ? "1" : "0");
+}
+static cvar_t vk_source_effects = CVARFCD("vk_source_effects", "1", CVAR_ARCHIVE|CVAR_SHADERSYSTEM|CVAR_NOTFROMSERVER,
+	R_VulkanBetaEffectsChanged, "Vulkan beta: use full Source water/glass and enable supported sun shadow paths by default. 0: use the conservative defaults. Has no effect on OpenGL.");
+// The plugin API masks CVAR_SHADERSYSTEM, so register material modes here first.
+static cvar_t hl2_water_shaderpolicy = CVARFD("hl2_water", "-1", CVAR_SHADERSYSTEM,
+	"Source water mode. -1: renderer default (full reflection/refraction on Vulkan beta, flat elsewhere). "
+	"0: flat translucent, no captures (Patch 1587). 1: live refraction with baked reflection. "
 	"2: live refraction/reflection. 3: depth-writing dither. "
 	"4: budget animated, translucent fog colour/normals/approximate baked reflection, no captures or screen copy. "
 	"5: screen-space (Patch 1020): refraction from a copy of the view, reflection marched through its depth; no extra scene render, reflects only what is on screen. "
@@ -1127,8 +1134,8 @@ static cvar_t hl2_dither_force_shaderpolicy = CVARFD("hl2_dither_force", "0", CV
 	"Explicit coverage for dithered Source surfaces; 0 uses each material's derived coverage.");
 // Patch 894: the rest of the hud_gfx material rows, read only while a .vmt is turned into a shader,
 // so a change rebuilds materials without restarting the map. Default, help and group as the plugin's.
-static cvar_t hl2_refract_shaderpolicy = CVARFD("hl2_refract", "0", CVAR_SHADERSYSTEM,
-	"How Source's Refract materials (glass, windows) are drawn.\n0: translucent (default, Patch 1587), no framebuffer copy -- what is behind the pane tinted by $refracttint (and its tint texture), plus its $envmap reflection: Source's look without the warp.\n1: Source's refraction, which copies the framebuffer once per batch.\n2: dithered flat -- the pane keeps its own texture, $alpha sets the coverage, and it becomes opaque geometry that writes depth. A pane with no texture of its own draws as 0.");
+static cvar_t hl2_refract_shaderpolicy = CVARFD("hl2_refract", "-1", CVAR_SHADERSYSTEM,
+	"How Source's Refract materials (glass, windows) are drawn.\n-1: renderer default (refracting on Vulkan beta, translucent elsewhere).\n0: translucent (Patch 1587), no framebuffer copy.\n1: Source's live refraction.\n2: dithered flat if the pane has its own texture, otherwise translucent.");
 static cvar_t hl2_translucent_shaderpolicy = CVARFD("hl2_translucent", "1", CVAR_SHADERSYSTEM,
 	"$translucent world materials (windows, grates, railings).\n0: draw them OPAQUE -- they keep their texture and lightmap but stop being sorted, which is what they actually cost on a map with a lot of glazing.\n1: as the material author wrote them (default).");
 static cvar_t hl2_animated_shaderpolicy = CVARFD("hl2_animated", "0", CVAR_SHADERSYSTEM,
@@ -1805,6 +1812,8 @@ void Renderer_Init(void)
 
 	Cvar_Register (&r_fastturbcolour, GRAPHICALNICETIES);
 	Cvar_Register (&r_waterstyle, GRAPHICALNICETIES);
+	Cvar_Register (&vk_source_effects_active, GRAPHICALNICETIES);
+	Cvar_Register (&vk_source_effects, GRAPHICALNICETIES);
 	Cvar_Register (&hl2_water_shaderpolicy, GRAPHICALNICETIES);
 	Cvar_Register (&hl2_dither_alpha_shaderpolicy, GRAPHICALNICETIES);
 	Cvar_Register (&hl2_dither_force_shaderpolicy, GRAPHICALNICETIES);
@@ -2357,6 +2366,8 @@ void R_SetRenderer(rendererinfo_t *ri)
 
 	qrenderer = ri->rtype;
 	q_renderername = ri->name[0];
+	if (vk_source_effects.string)
+		R_VulkanBetaEffectsChanged(&vk_source_effects, NULL);
 
 	Draw_Init				= ri->Draw_Init;
 	Draw_Shutdown			= ri->Draw_Shutdown;

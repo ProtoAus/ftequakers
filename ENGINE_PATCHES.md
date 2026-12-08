@@ -1,5 +1,11 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2249 — Full effects by default in Vulkan beta
+
+Renderer-default Source water uses full reflection/refraction, including supported FBO portal views, and renderer-default glass uses live refraction. Bloom uses an 8-bit intermediate to match the display-referred OpenGL path. The eligible `shadow_control` and Strata sun paths run by default, including floor-only maps and opaque off-camera world casters in cascade cell 0. Material and view eligibility still apply. Renderer defaults use the active backend, including on fallback; OpenGL retains flat water, translucent glass and bloom off. Explicit material modes remain available, and `vk_source_effects 0` restores the conservative Vulkan defaults.
+
+Verified on Linux: fresh 4× map smoke on Canals and Pantheon, a live Vulkan portal reflection/refraction fixture with Khronos synchronization/object-lifetime checks, OpenGL flat-water control, and the restored off-camera shadow in a controlled Source room. No blanket visual parity or Windows runtime claim.
+
 ## Patch 2248 — Pre-loss strafe warning and smooth ramp default (QC only)
 
 **Problem.** Even the lowest strafe threshold started after speed loss, and small losses made the loop hard to hear. The owner preferred Smooth Concrete for ramps.

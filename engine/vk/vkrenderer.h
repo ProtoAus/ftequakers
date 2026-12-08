@@ -451,7 +451,7 @@ extern struct vulkaninfo_s
 #define RP_FP16			(1u<<4)
 #define RP_VR			(1u<<5)	//potentially a different colour format.
 #define RP_ATTACHMENTS_READY (1u<<6)	// clear after explicit image barriers; depth-only also keeps attachment layout
-#define RP_RGBA8		(1u<<7)	// R8G8B8A8_UNORM colour (CSQC render targets), whatever the backbuffer is
+#define RP_RGBA8		(1u<<7)	// R8G8B8A8_UNORM colour, whatever the backbuffer is
 	VkRenderPass renderpass[1u<<8];
 	VkSwapchainKHR swapchain;
 	uint32_t bufferidx;
@@ -579,6 +579,7 @@ void VKBE_BeginShadowmapFace(void);
 void VKBE_DoneShadows(void);
 
 void VKBE_RT_Gen_Cube(struct vk_rendertarg_cube *targ, uint32_t size);
+VkExtent2D VKBE_RT_RGBA8Extent(void);
 void VKBE_RT_Gen(struct vk_rendertarg *targ, vk_image_t *colour, uint32_t width, uint32_t height, qboolean clear, unsigned int flags);
 void VKBE_RT_Begin(struct vk_rendertarg *targ);
 void VKBE_RT_End(struct vk_rendertarg *targ);

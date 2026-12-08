@@ -67,9 +67,10 @@ void VK_RegisterVulkanCvars(void)
 #ifdef RTLIGHTS
 	Cvar_Register (&vk_source_sun_debug, VKRENDEREROPTIONS);
 	{
-		extern cvar_t vk_source_prop_shadows, vk_source_sun_flipcull, vk_source_live_sun;
+		extern cvar_t vk_source_prop_shadows, vk_source_sun_flipcull, vk_source_live_sun, vk_source_sun_world_chunks;
 		Cvar_Register(&vk_source_prop_shadows, VKRENDEREROPTIONS);
 		Cvar_Register(&vk_source_live_sun, VKRENDEREROPTIONS);
+		Cvar_Register(&vk_source_sun_world_chunks, VKRENDEREROPTIONS);
 		Cvar_Register(&vk_source_sun_flipcull, VKRENDEREROPTIONS);
 	}
 #endif

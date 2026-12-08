@@ -20,7 +20,7 @@ void main ()
 {
 	gl_FragColor = 
 		cvar_r_bloom_retain * texture2D(s_t0, tc) +
-		cvar_r_bloom*cvar_r_bloom_mapscale*(
+		(cvar_r_bloom == -1.0 ? 1.0 : cvar_r_bloom)*cvar_r_bloom_mapscale*(
 			texture2D(s_t1, tc) +
 			texture2D(s_t2, tc) +
 			texture2D(s_t3, tc)
