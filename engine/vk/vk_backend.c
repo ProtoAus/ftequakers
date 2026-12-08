@@ -73,6 +73,16 @@ static qboolean VKBE_IsRigidProgram(const char *name)
 	const size_t n = sizeof(VK_RIGID_PROGRAM) - 1;
 	return name && !strncmp(name, VK_RIGID_PROGRAM, n) && (name[n] == 0 || name[n] == '#');
 }
+static qboolean VKBE_IsRefractProgram(const char *name)
+{
+	if (!name || strncmp(name, "vmt/refract", 11))
+		return false;
+	name += 11;
+	if (!strncmp(name, "anim", 4))
+		name += 4;
+	return !*name || *name == '#';
+}
+
 cvar_t vk_partial_push = CVARD("vk_partial_push", "0", "Vulkan push descriptor trial: 1 sends only changed bindings; -1 measures full updates; 0 uses the original path.");
 cvar_t vk_world_index_cache = CVARD("vk_world_index_cache", "0", "Cache exact nonconsecutive Source world index lists in coherent GPU-local buffers (experimental).");
 cvar_t vk_draw_census = CVARD("vk_draw_census", "0", "Count Vulkan draws and indices by view and geometry kind. Read and reset with vk_draw_census_dump and r_viewstats.");
@@ -978,7 +988,7 @@ static void VK_FinishProg(program_t *prog, const char *name)
 		pipeLayoutCreateInfo.flags = 0;
 		pipeLayoutCreateInfo.setLayoutCount = countof(sets);
 		pipeLayoutCreateInfo.pSetLayouts = sets;
-		pipeLayoutCreateInfo.pushConstantRangeCount = !strcmp(name, "fixedemu_flat");
+		pipeLayoutCreateInfo.pushConstantRangeCount = !strcmp(name, "fixedemu_flat") || VKBE_IsRefractProgram(name);
 		pipeLayoutCreateInfo.pPushConstantRanges = push;
 		VkAssert(vkCreatePipelineLayout(vk.device, &pipeLayoutCreateInfo, vkallocationcb, &layout));
 		prog->layout = layout;
@@ -2273,7 +2283,6 @@ static qboolean VKBE_FlatRefractPane(const shader_t *sh)
 	const batch_t *b = shaderstate.curbatch;
 	const entity_t *ent;
 	const program_t *prog;
-	const char *name;
 
 	if (!r_nearestsort.ival || shaderstate.mode != BEM_STANDARD || (shaderstate.forcebeflags & BEF_FORCENODEPTH) ||
 			r_refdef.recurse || !b || b == &shaderstate.dummybatch || !(ent = b->ent))
@@ -2285,13 +2294,7 @@ static qboolean VKBE_FlatRefractPane(const shader_t *sh)
 			!(prog = sh->prog ? sh->prog : sh->passes[0].prog) ||
 			(!sh->prog && sh->passes[0].numMergedPasses != sh->numpasses))
 		return false;
-	name = prog->name;
-	if (!name || strncmp(name, "vmt/refract", 11))
-		return false;
-	name += 11;
-	if (!strncmp(name, "anim", 4))
-		name += 4;
-	return !*name || *name == '#';
+	return VKBE_IsRefractProgram(prog->name);
 }
 
 static qboolean T_Gen_CurrentRender(void)
@@ -3990,9 +3993,33 @@ static qboolean VKBE_ShieldArrayReady(texid_t tex)
 		tex->vkimage->view != VK_NULL_HANDLE && tex->vkimage->sampler != VK_NULL_HANDLE;
 }
 
+static qboolean VKBE_RefractCaptureRect(const shaderpass_t *pass, vec4_t rect)
+{
+	const struct vk_rendertarg *targ = vk.rendertarg;
+	const pxrect_t *px = &r_refdef.pxrect;
+	texid_t tex = shaderstate.tex_currentrender;
+
+	// Zero extent keeps the original UVs for an authored base map and a full-target view.
+	Vector4Set(rect, 0, 0, 0, 0);
+	if (pass->texgen != T_GEN_CURRENTRENDER)
+		return true;
+	// The copy/share path runs before program setup. Don't remap a placeholder.
+	if (!targ || !TEXLOADED(tex) || !tex->vkimage || !tex->vkimage->view ||
+			tex->vkimage->width != targ->width || tex->vkimage->height != targ->height ||
+			px->x < 0 || px->y < 0 || px->width <= 0 || px->height <= 0 ||
+			(unsigned int)px->x > targ->width || (unsigned int)px->width > targ->width - px->x ||
+			(unsigned int)px->y > targ->height || (unsigned int)px->height > targ->height - px->y)
+		return false;
+	if (px->x || px->y || (unsigned int)px->width != targ->width || (unsigned int)px->height != targ->height)
+		Vector4Set(rect, px->x, px->y, px->width, px->height);
+	return true;
+}
+
 static qboolean BE_TrySetupMeshProgram(program_t *p, shaderpass_t *pass, unsigned int shaderbits, unsigned int idxcount, unsigned int vertexpermu, qboolean optional)
 {
 	int perm = 0;
+	qboolean refract;
+	vec4_t refractrect;
 #ifdef RTLIGHTS
 	struct vk_source_sun_view *sun = vk_source_sun_view;
 #endif
@@ -4061,6 +4088,10 @@ static qboolean BE_TrySetupMeshProgram(program_t *p, shaderpass_t *pass, unsigne
 	else
 		sun = NULL;
 #endif
+
+	refract = VKBE_IsRefractProgram(p->name);
+	if (refract && !VKBE_RefractCaptureRect(pass, refractrect))
+		return false;
 
 	if (TEXLOADED(shaderstate.curtexnums->bump))
 		perm |= PERMUTATION_BUMPMAP;
@@ -4253,6 +4284,9 @@ static qboolean BE_TrySetupMeshProgram(program_t *p, shaderpass_t *pass, unsigne
 	}
 	if (!vk.khr_push_descriptor)
 		vkCmdBindDescriptorSets(vk.rendertarg->cbuf, VK_PIPELINE_BIND_POINT_GRAPHICS, p->layout, 0, countof(shaderstate.rc.descriptorsets), shaderstate.rc.descriptorsets, 0, NULL);
+
+	if (refract)
+		vkCmdPushConstants(vk.rendertarg->cbuf, p->layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(refractrect), refractrect);
 
 	RQuantAdd(RQUANT_PRIMITIVEINDICIES, idxcount);
 	RQuantAdd(RQUANT_DRAWS, 1);
