@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2244 — Vulkan Source detail cutouts and subviewport glass
+
+**Problem.** Vulkan used hard alpha-test edges for masked Source detail props even in multisampled scenes. Direct Source Refract sampled the wrong region of the scene copy when the current view covered only part of the render target.
+
+**Change.** Enable alpha-to-coverage for masked detail in eligible MSAA draws, keeping opacity-only details and distance dithering separate. Map the screen-copy coordinates to the active subviewport and clamp blur taps to its texel centers. Full-target views, authored refract textures, and nested capture admission are unchanged.
+
+**Verified.** Exact Linux client and HL2 plugin built and tested on Wayland/NVIDIA. At 4x MSAA the masked detail draw enabled alpha-to-coverage and produced 89 intermediate edge pixels (0 before; 81 in the matched GL control). No-MSAA, coverage-off and opacity-only checks stayed unchanged. The right-half glass fixture corrected 56,320 pixels; full-view, authored texture, edge isolation, and one-versus-two copy controls passed. No Windows runtime or second-driver result.
+
 ## Patch 2242 — Vulkan Source water, glass, shield and shadow fixes
 
 **Problem.** Vulkan copied the entire scene separately for each Source refractive pane. Its flat-water shader blended fog differently from OpenGL, and program selection could apply fog to a material that opted out. Tensor2's animated shield uploaded an array but lost its pass-local binding. At low sun angles, the opt-in Source prop-shadow atlas clipped casts too soon.

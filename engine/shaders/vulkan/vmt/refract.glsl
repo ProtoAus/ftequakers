@@ -34,9 +34,22 @@ void main()
 }
 #endif
 #ifdef FRAGMENT_SHADER
+layout(push_constant) uniform refractblock
+{
+	vec4 captureRect; // xy: top-origin pixel offset, zw: viewport size (zero for legacy UVs)
+};
+vec2 refractUV(vec2 uv, vec2 origin, vec2 extent, vec2 captureSize)
+{
+	// Bound each tap to this view's texel centers, not a neighboring split view.
+	return (origin + clamp(uv * extent, vec2(0.5), extent - vec2(0.5))) / captureSize;
+}
 vec3 scene(vec2 uv)
 {
-	return texture2D(s_refr, clamp(uv, vec2(0.0), vec2(1.0))).rgb;
+	if (captureRect.z > 0.0)
+		uv = refractUV(uv, captureRect.xy, captureRect.zw, vec2(textureSize(s_refr, 0)));
+	else
+		uv = clamp(uv, vec2(0.0), vec2(1.0));
+	return texture2D(s_refr, uv).rgb;
 }
 void main()
 {
