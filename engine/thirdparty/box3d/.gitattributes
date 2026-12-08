@@ -1,0 +1,4 @@
+# Preserve upstream blobs (including line endings and original whitespace).
+LICENSE -text -whitespace
+include/** -text -whitespace
+src/** -text -whitespace
