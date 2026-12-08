@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2250 — High-speed wind and ramp mix (QC only)
+
+**Problem.** Open Wind was an air-strafe warning variant rather than a speed cue, and the owner preferred less ramp volume.
+
+**Change.** Move Open Wind to the local `sfx_air` channel above 1,500 units/s. Scale its gain and pitch up to 4,000 units/s, fading independently of ramp or air-strafe warning channels and never changing movement. Old strafe variant 2 falls back to Tunnel. Default ramp volume to 0.7 and expose both volume levels in Audio settings. No native pin, mover, protocol or qcbuild change.
+
+**Verified.** All three VMs built with zero warnings and qcframes passed. Linux nested Wayland with production CSQC and offline server-seeded speeds measured silence at 1,200/1,500, gain rising at 1,800/4,000, pitch from 100.6% to 105%, and silence after slowing or muting. A legacy variant arm played Tunnel, not Open Wind. A mixer probe verified phase continuity through updates, three concurrent channels and cleanup. Physical listening remains an owner check.
+
 ## Patch 2249 — Full effects by default in Vulkan beta
 
 Renderer-default Source water uses full reflection/refraction, including supported FBO portal views, and renderer-default glass uses live refraction. Bloom uses an 8-bit intermediate to match the display-referred OpenGL path. The eligible `shadow_control` and Strata sun paths run by default, including floor-only maps and opaque off-camera world casters in cascade cell 0. Material and view eligibility still apply. Renderer defaults use the active backend, including on fallback; OpenGL retains flat water, translucent glass and bloom off. Explicit material modes remain available, and `vk_source_effects 0` restores the conservative Vulkan defaults.
