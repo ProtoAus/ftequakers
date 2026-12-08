@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2246 — One decimal for net_graph packet rates
+
+**Problem.** `net_graph` rounded the measured In and Out packets per second to whole numbers, hiding small differences around rates such as the 15 ms surf tick.
+
+**Change.** Show exactly one decimal place on both packet rates. Sampling, colors, missing-value markers and the separate bandwidth row are unchanged.
+
+**Verified.** Native Linux translation unit compiled with the `m-rel` flags and `-Werror=format`. A before/after C check of the production format calls verified fractional and whole rates, zero, missing values and low-In coloring. The existing bandwidth and choke tests passed. In-game visual check pending.
+
 ## Patch 2245 — Surf wind and ramp slide (QC only)
 
 **Problem.** The strafe bar was the only continuous feedback for speed lost to oversteering, and surfing contact had no sustained sound.

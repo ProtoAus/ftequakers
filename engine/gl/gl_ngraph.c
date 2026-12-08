@@ -682,11 +682,11 @@ static void NG_BuildText(void)
 		else
 			Q_snprintfz(ticks, sizeof(ticks), "^xfff--");
 		if (out >= 0)
-			Q_snprintfz(outs, sizeof(outs), "^xfff%.0f pps", out);
+			Q_snprintfz(outs, sizeof(outs), "^xfff%.1f pps", out);
 		else
 			Q_snprintfz(outs, sizeof(outs), "^xfff--");
 		if (in >= 0 && ng.active)	//fewer replies observed than the nominal tick rate
-			Q_snprintfz(ins, sizeof(ins), "%s%.0f pps", (tick && in < 0.9/tick) ? "^xed4" : "^xfff", in);
+			Q_snprintfz(ins, sizeof(ins), "%s%.1f pps", (tick && in < 0.9/tick) ? "^xed4" : "^xfff", in);
 		else
 			Q_snprintfz(ins, sizeof(ins), "^xfff--");
 		NG_Parse(NG_TIMING, va("^xbbbPing: %s   ^xbbbJitter: %s   ^xbbbTick: %s", pings, jits, ticks));
