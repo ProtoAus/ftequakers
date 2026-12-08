@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2240 — Replay video: 64 motion-blur subframes and speedometer-only HUD
+
+**Problem.** The 1000 Hz capture clock limited Custom blur to 33, 16 or 8 subframes at 30, 60 or 120 FPS. Hiding the replay HUD entirely or drawing it as configured were the only choices, and the engine could draw overlays independently of CSQC.
+
+**Change.** Fixed-step FFmpeg capture can step at up to 7680 Hz. The clock and encoder share one input rate; other drivers retain the 1000 Hz clock cap. The Record window offers 2–64 Custom subframes at all three output rates, with the existing shutter control. Speedometer only draws the replay's speed in the normal position even if the live widget is disabled or set to energy only. Hidden and Speedometer only suppress engine overlays during capture, not in the menu or after recording. PNG fallback still captures without blur. No mover, protocol or QC build bump.
+
+**Verified.** Linux OpenGL/FFmpeg from `p2240-vidrec.cfg`, on a moving synthetic replay. At 640x454, 64/100% and 64/50% used 1920 and 7680 input Hz and encoded 60 frames at 30 FPS and 240 at 120 FPS (2.000 s each; unblurred takes within one 30 FPS frame). A matched frame shows only the speed number in Speedometer only, no HUD in Hidden, and other overlays in Shown. Graph/capture settings restored with the normal speed widget still off. Native client and all three QCs built, qcframes passed. Windows playback/capture and subjective on-map blur are not runtime-tested.
+
 ## Patch 2239 — Mirror nonlinear world projections (client renderer)
 
 **Problem.** `r_mirrorworld` (also `leftisright`) flipped each cube face in place before `r_projection` sampled the cube, leaving its faces in the wrong positions for a reflected view. Vulkan also treated the generated cubemap as unloaded and sampled black; directly binding it exposed invalid face layouts and leaked cube resources.

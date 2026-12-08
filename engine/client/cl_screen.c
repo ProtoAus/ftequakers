@@ -5764,6 +5764,16 @@ void SCR_DrawTwoDimensional(qboolean nohud)
 
 	R2D_ImageColours(1, 1, 1, 1);
 
+	if (Media_CaptureHideHud())
+	{
+		// The closed menu still drives the recording. The game-code HUD has already drawn.
+		Menu_Draw();
+		if (R2D_Flush)
+			R2D_Flush();
+		RSpeedEnd(RSPEED_2D);
+		return;
+	}
+
 	//
 	// draw any areas not covered by the refresh
 	//

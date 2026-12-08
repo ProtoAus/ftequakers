@@ -3063,6 +3063,8 @@ static media_encoder_funcs_t capture_raw =
   larger for supersampling), capture_blurframes (tmix: subframes merged per output frame, a shutter),
   capture_outrate (fps: capturerate is the subframe rate when blurring), capture_codec and capture_crf.*/
 cvar_t capturefixed = CVARD("capturefixed", "0", "1: capture steps the game (and a listen server) by exactly 1/capturerate per frame outside demos too, and capturedemowidth/height render it offscreen. For video of replays.");
+static cvar_t capture_maxrate = CVARFD("capture_maxrate", "7680", CVAR_NOSET, "Maximum input rate for fixed-step FFmpeg capture (120 output fps times 64 subframes).");
+static cvar_t capture_hidehud = CVARD("capture_hidehud", "0", "Hide engine-drawn HUD overlays while recording fixed-step video. Does not control game-code HUD elements.");
 cvar_t capture_outwidth = CVARD("capture_outwidth", "0", "ffmpeg driver: scale frames to this width (0 = as rendered). Render larger (capturedemowidth) to supersample.");
 cvar_t capture_outheight = CVARD("capture_outheight", "0", "ffmpeg driver: scale frames to this height (0 = as rendered).");
 cvar_t capture_outrate = CVARD("capture_outrate", "0", "ffmpeg driver: the video's frame rate when capturerate is higher (motion blur subframes); 0 = capturerate.");
@@ -3917,6 +3919,11 @@ static qboolean Media_ForceTimeInterval(void)
 	return ((cls.demoplayback || capturefixed.ival) && Media_Capturing() && captureframeinterval>0 && !Media_PausedDemo(false));
 }
 
+qboolean Media_CaptureHideHud(void)
+{
+	return capture_hidehud.ival && Media_ForceTimeInterval();
+}
+
 double Media_TweekCaptureFrameTime(double oldtime, double time)
 {
 	if (Media_ForceTimeInterval())
@@ -4020,7 +4027,7 @@ void Media_RecordFrame (void)
 	}
 
 //overlay this on the screen, so it appears in the film
-	if (*capturemessage.string)
+	if (*capturemessage.string && !Media_CaptureHideHud())
 	{
 		int y = vid.height -32-16;
 		if (y < scr_con_current) y = scr_con_current;
@@ -4458,18 +4465,16 @@ static void Media_RecordFilm (char *recordingname, qboolean demo)
 {
 	int sndkhz, sndchannels, sndbits;
 	int i;
+	double rate;
 
 	Media_StopRecordFilm_f();
 
-	if (capturerate.value<=0)
+	if (!(capturerate.value > 0))
 	{
 		Con_Printf("Invalid capturerate\n");
 		capturerate.value = 15;
 	}
 
-	captureframeinterval = 1/capturerate.value;
-	if (captureframeinterval < 0.001)
-		captureframeinterval = 0.001;	//no more than 1000 images per second.
 	if (demo)
 		capturelastvideotime = realtime = 0;
 	else	//FTESurf Patch 1747: a live game's clock is not reset under it
@@ -4567,6 +4572,12 @@ static void Media_RecordFilm (char *recordingname, qboolean demo)
 //		offscreen_format = TF_BGRA32;	//use the native format, the driver won't do byteswapping for us.
 #endif
 
+	// Use exactly the rate supplied to FFmpeg for simulation and audio time too.
+	// Other drivers keep their legacy timing and 1000 Hz limit.
+	rate = capturerate.value;
+	if (currentcapture_funcs == &capture_ffmpeg_funcs)
+		rate = (int)bound(1, rate, (demo || cls.demoplayback || capturefixed.ival) ? capture_maxrate.ival : 1000);
+	captureframeinterval = 1.0 / (currentcapture_funcs == &capture_ffmpeg_funcs ? rate : min(rate, 1000));
 	recordingdemo = demo;
 	
 	if (!currentcapture_funcs->capture_begin)
@@ -4588,7 +4599,7 @@ static void Media_RecordFilm (char *recordingname, qboolean demo)
 			recordingname = fname;
 		}
 
-		currentcapture_ctx = currentcapture_funcs->capture_begin(recordingname, capturerate.value, vid.fbpwidth, vid.fbpheight, &sndkhz, &sndchannels, &sndbits);
+		currentcapture_ctx = currentcapture_funcs->capture_begin(recordingname, rate, vid.fbpwidth, vid.fbpheight, &sndkhz, &sndchannels, &sndbits);
 	}
 	if (!currentcapture_ctx)
 	{
@@ -4688,6 +4699,7 @@ void Media_RecordDemo_f(void)
 void Media_CaptureDemoEnd(void) {}
 qboolean Media_PausedDemo(qboolean fortiming) {return false;}
 int Media_Capturing (void) { return 0; }
+qboolean Media_CaptureHideHud(void) { return false; }
 double Media_TweekCaptureFrameTime(double oldtime, double time) { return oldtime+time ; }
 void Media_RecordFrame (void) {}
 void Media_VideoRestarting(void) {}
@@ -5734,6 +5746,8 @@ void Media_Init(void)
 	Cvar_Register(&capturesoundbits,		"Video Capture Controls");
 	Cvar_Register(&capturesoundchannels,	"Video Capture Controls");
 	Cvar_Register(&capturefixed,			"Video Capture Controls");	//FTESurf Patch 1747
+	Cvar_Register(&capture_maxrate,			"Video Capture Controls");
+	Cvar_Register(&capture_hidehud,			"Video Capture Controls");
 	Cvar_Register(&capture_outwidth,		"Video Capture Controls");
 	Cvar_Register(&capture_outheight,		"Video Capture Controls");
 	Cvar_Register(&capture_outrate,			"Video Capture Controls");
