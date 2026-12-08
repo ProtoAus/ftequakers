@@ -742,6 +742,7 @@ static vkbackend_t shaderstate;
 #ifdef RTLIGHTS
 cvar_t vk_source_sun_debug = CVARD("vk_source_sun_debug", "0", "Vulkan Source sun mask, main view only: 0 off, 1 visible opaque BSP casters, 2 also static-VBO opaque Source props. Diagnostic colours only.");
 cvar_t vk_source_prop_shadows = CVARD("vk_source_prop_shadows", "0", "Experimental Source shadow_control: eligible visible rigid props cast on opaque lightmapped world surfaces in the primary view.");
+cvar_t vk_source_prop_receive = CVARD("vk_source_prop_receive", "0", "Allow opaque noncasting Source props to receive the ordinary vk_source_prop_shadows atlas in the primary view (no baked sun).");
 cvar_t vk_source_live_sun = CVARD("vk_source_live_sun", "0", "Experimental Strata direct-sun cascades for eligible opaque world surfaces in the primary view.");
 cvar_t vk_source_sun_flipcull = CVARD("vk_source_sun_flipcull", "0", "Compare OpenGL's flipped material face selection in the prototype Source prop shadow pass.");
 
@@ -760,6 +761,7 @@ struct vk_source_sun_view
 	program_t *program;
 	texid_t atlas;
 	VkDescriptorBufferInfo uniform;
+	qboolean ordinary;
 };
 
 static struct vk_source_sun_view *vk_source_sun_view;
@@ -3970,6 +3972,60 @@ static qboolean VKBE_SourceSunOpaque(const batch_t *batch, const shader_t *shade
 			RF_DEPTHHACK | RF_FIRSTPERSON | RF_EXTERNALMODEL | RF_XFLIP | RF_FPFADE | RF_SHADOWONLY)) &&
 		VKBE_SourceSunProgramIs(name, "vmt/vertexlit");
 }
+
+static qboolean VKBE_SourceSunViewMatches(const struct vk_source_sun_view *sun)
+{
+	return sun && shaderstate.mode == BEM_STANDARD && !shaderstate.shadowpass &&
+		!r_refdef.recurse && !r_refdef.capturekind && !r_refdef.insideportal &&
+		vk.rendertarg == sun->target && shaderstate.curbatch &&
+		shaderstate.curbatch->ent == shaderstate.curentity &&
+		!(shaderstate.curentity->flags & RF_NOSHADOWRECV);
+}
+
+static qboolean VKBE_SourcePropSunReceiver(const struct vk_source_sun_view *sun, const program_t *p, const shaderpass_t *pass)
+{
+	extern cvar_t r_shadows_vhvsun;
+	const shader_t *shader = shaderstate.curshader;
+	const vbo_t *vbo = shaderstate.batchvbo;
+	const mesh_t *mesh;
+	const unsigned int materialtextures = (1u<<S_DIFFUSE) | (1u<<S_NORMALMAP) |
+		(1u<<S_FULLBRIGHT) | (1u<<S_REFLECTCUBE) | (1u<<S_REFLECTMASK);
+
+	// One draw pass; numMergedPasses includes the five default material textures.
+	if (!vk_source_prop_receive.ival || !sun || !sun->ordinary || !VKBE_SourceSunViewMatches(sun) ||
+		!sun->atlas || !sun->atlas->vkimage || !sun->atlas->vkimage->view || !sun->atlas->vkimage->sampler ||
+		sun->atlas->vkimage->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL ||
+		r_shadows_vhvsun.vec4[0] || r_shadows_vhvsun.vec4[1] || r_shadows_vhvsun.vec4[2] ||
+		!(shaderstate.curentity->flags & RF_NOSHADOW) || shaderstate.curbatch->buildmeshes != R_GAlias_DrawBatch ||
+		vk_rigid_replaying || shader->wireframe || shader->prog || pass != shader->passes || p != pass->prog ||
+		shader->numpasses != pass->numMergedPasses || !p->name || p->rayquery || p->numsamplers ||
+		p->defaulttextures != materialtextures || Q_strcasestr(p->name, "#MASK") || Q_strcasestr(p->name, "#ALPHA") ||
+		!vbo || vbo->numbones || !vbo->coord.vk.buff || !vbo->indicies.vk.buff || shaderstate.nummeshes != 1 ||
+		!VKBE_SourceSunOpaque(shaderstate.curbatch, shader, p, VKBE_ApplyShaderBits(pass->shaderbits)))
+		return false;
+
+	mesh = shaderstate.meshlist[0];
+	return !mesh->numbones && !mesh->xyz2_array;
+}
+
+static program_t *VKBE_SourcePropSunProgram(const program_t *base)
+{
+	const char *suffix = base->name + sizeof("vmt/vertexlit") - 1;
+	char name[512];
+	program_t *variant;
+	if (strlen(suffix) > sizeof(name) - sizeof("vmt/vertexlit_propsun"))
+		return NULL;
+	Q_snprintfz(name, sizeof(name), "vmt/vertexlit_propsun%s", suffix);
+	variant = Shader_FindGeneric(name, QR_VULKAN);
+	if (!variant)
+		return NULL;
+	Shader_ReleaseGeneric(variant);
+	if (variant->numsamplers != 1 || variant->rayquery || variant->defaulttextures != base->defaulttextures ||
+		variant->supportedpermutations != base->supportedpermutations ||
+		variant->sourcecutoutcoverage != base->sourcecutoutcoverage || variant->sourcelinearblend != base->sourcelinearblend)
+		return NULL;
+	return variant;
+}
 #endif
 
 // Match the compatibility GL programless Source path. In particular,
@@ -3995,6 +4051,7 @@ static qboolean BE_TrySetupMeshProgram(program_t *p, shaderpass_t *pass, unsigne
 	int perm = 0;
 #ifdef RTLIGHTS
 	struct vk_source_sun_view *sun = vk_source_sun_view;
+	program_t *prop_sun_base = NULL;
 #endif
 	if (!p)
 		return false;
@@ -4026,11 +4083,7 @@ static qboolean BE_TrySetupMeshProgram(program_t *p, shaderpass_t *pass, unsigne
 		return false;
 
 #ifdef RTLIGHTS
-	if (sun && shaderstate.mode == BEM_STANDARD && !shaderstate.shadowpass &&
-		!r_refdef.recurse && !r_refdef.capturekind && !r_refdef.insideportal &&
-		vk.rendertarg == sun->target && shaderstate.curbatch &&
-		shaderstate.curbatch->ent == shaderstate.curentity &&
-		!(shaderstate.curentity->flags & RF_NOSHADOWRECV) &&
+	if (VKBE_SourceSunViewMatches(sun) &&
 		VKBE_SourceSunOpaque(shaderstate.curbatch, shaderstate.curshader, p, VKBE_ApplyShaderBits(pass->shaderbits)))
 	{
 		if (sun->program)
@@ -4056,12 +4109,23 @@ static qboolean BE_TrySetupMeshProgram(program_t *p, shaderpass_t *pass, unsigne
 				sun = NULL;
 		}
 		else
-			sun = NULL;
+		{
+			program_t *variant = VKBE_SourcePropSunReceiver(sun, p, pass) ? VKBE_SourcePropSunProgram(p) : NULL;
+			if (variant)
+			{
+				prop_sun_base = p;
+				p = variant;
+			}
+			else
+				sun = NULL;
+		}
 	}
 	else
 		sun = NULL;
-#endif
 
+retry_without_prop_sun:
+	perm = 0;
+#endif
 	if (TEXLOADED(shaderstate.curtexnums->bump))
 		perm |= PERMUTATION_BUMPMAP;
 	if (TEXLOADED(shaderstate.curtexnums->fullbright))
@@ -4082,7 +4146,6 @@ static qboolean BE_TrySetupMeshProgram(program_t *p, shaderpass_t *pass, unsigne
 	// GL's VC: the draw bound the entity's own bake as the colours (VKBE_EntityBake). Rides in vertexpermu so a
 	// deferred replay keeps it, but it selects the program's permutation, not the vertex format.
 	perm |= vertexpermu & PERMUTATION_VC;
-	vertexpermu &= ~PERMUTATION_VC;
 	perm &= p->supportedpermutations;
 
 	{
@@ -4098,10 +4161,14 @@ static qboolean BE_TrySetupMeshProgram(program_t *p, shaderpass_t *pass, unsigne
 			!shaderstate.shadowpass && !(shaderstate.flags & BEF_FORCENODEPTH) &&
 			(shaderstate.modepermutation & PERMUTATION_BEM_MULTISAMPLE) && !(bits & SBITS_BLEND_BITS))
 			perm |= PERMUTATION_SOURCE_CUTOUT_COVERAGE;
-		BE_BindPipeline(p, shaderbits, bits, perm | vertexpermu, optional);
+		qboolean optional_pipeline = optional;
+#ifdef RTLIGHTS
+		optional_pipeline |= prop_sun_base != NULL;
+#endif
+		BE_BindPipeline(p, shaderbits, bits, perm | (vertexpermu & ~PERMUTATION_VC), optional_pipeline);
 	}
 	if (!shaderstate.rc.activepipeline)
-		return false;	//err, something bad happened.
+		goto failed;
 
 	//most gpus will have a fairly low descriptor set limit of 4 (this is the minimum required)
 	//that isn't enough for all our textures, so we need to make stuff up as required.
@@ -4115,7 +4182,7 @@ static qboolean BE_TrySetupMeshProgram(program_t *p, shaderpass_t *pass, unsigne
 		unsigned int i;
 		texid_t t;
 		if (!vk.khr_push_descriptor && !set)
-			return false;
+			goto failed;
 		//why do I keep wanting to write 'desk'? its quite annoying.
 
 		//light / scene
@@ -4304,7 +4371,7 @@ static qboolean BE_TrySetupMeshProgram(program_t *p, shaderpass_t *pass, unsigne
 				key.firstvertex = m->vbofirstvert;
 				key.firstindex = m->vbofirstelement;
 				key.indexcount = idxcount;
-				key.colourformat = vertexpermu | (m->colors4f_array[0] ? 1u : 0u);
+				key.colourformat = (vertexpermu & ~PERMUTATION_VC) | (m->colors4f_array[0] ? 1u : 0u);
 				key.flags = bits;
 				vk_prop_runs[view].eligible++;
 				vk_prop_runs[view].baked += !!m->colors4b_array || !!m->colors4f_array[0];
@@ -4317,6 +4384,18 @@ static qboolean BE_TrySetupMeshProgram(program_t *p, shaderpass_t *pass, unsigne
 	}
 
 	return true;
+
+failed:
+#ifdef RTLIGHTS
+	if (prop_sun_base)
+	{
+		p = prop_sun_base;
+		prop_sun_base = NULL;
+		sun = NULL;
+		goto retry_without_prop_sun;
+	}
+#endif
+	return false;
 }
 
 // The pipeline declares each basis input even if a material does not need
@@ -9528,6 +9607,7 @@ static qboolean VKBE_RecordSourceSun(batch_t *world, batch_t *props, struct vk_s
 	sun->program = program;
 	sun->target = vk.rendertarg;
 	sun->atlas = &atlas->texture;
+	sun->ordinary = ordinary && !debug;
 	// Allocate after the depth draws: a streaming-buffer rollover can flush
 	// or copy earlier allocations, so do not reserve this block up front.
 	sun->uniform.range = sizeof(uniform);

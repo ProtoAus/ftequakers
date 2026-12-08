@@ -44,9 +44,10 @@ def compile_shader(name, text, directory, packer):
 def main():
     sources = ROOT / 'vulkan'
     programs = {f'vmt/{p.stem}': p.read_text() for p in sorted((sources / 'vmt').glob('*.glsl'))}
-    for name in ('vmt/lightmapped', 'vmt/transition'):
+    for name in ('vmt/lightmapped', 'vmt/transition', 'vmt/vertexlit'):
+        debug = '#define SOURCE_SUN_DEBUG\n' if name != 'vmt/vertexlit' else ''
         programs[f'{name}_propsun'] = programs[name].replace('!!samps ', '!!samps 1 ', 1).replace(
-            '#include "sys/defs.h"', '#define SOURCE_PROP_SUN\n#define SOURCE_SUN_DEBUG\n#include "sys/defs.h"\n#include "sys/source_propsun.h"', 1)
+            '#include "sys/defs.h"', '#define SOURCE_PROP_SUN\n' + debug + '#include "sys/defs.h"\n#include "sys/source_propsun.h"', 1)
     programs['vmt/vertexlit_inst'] = programs['vmt/vertexlit'].replace(
         '#include "sys/defs.h"', '#define SOURCE_RIGID_INSTANCING\n#include "sys/defs.h"', 1)
     # A specialization constant alone doesn't remove the shadow sampler's

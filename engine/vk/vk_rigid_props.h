@@ -137,6 +137,11 @@ static qboolean VKBE_QueueRigidProp(vk_rigid_run_t *run, batch_t *batch)
 	float exposure;
 	const size_t prefix = sizeof("vmt/vertexlit") - 1;
 
+#ifdef RTLIGHTS
+	// The receiver needs the ordinary per-entity transform and atlas UBO.
+	if (pass->prog && VKBE_SourcePropSunReceiver(vk_source_sun_view, pass->prog, pass))
+		return false;
+#endif
 	if (!vbo || vbo->numbones || m->numbones || m->xyz2_array || m->vbofirstvert ||
 		!m->colors4b_array || m->colors4f_array[0] || !m->numvertexes || !m->numindexes ||
 		m->numvertexes > VK_FALLBACK_VERTICES ||
