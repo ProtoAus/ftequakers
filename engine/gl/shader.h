@@ -600,6 +600,7 @@ typedef struct programshared_s
 	unsigned rayquery:1;		//needs a top-level acceleration structure.
 	unsigned warned:1;			//one of the permutations of this shader has already been warned about. don't warn about all of them because that's potentially spammy.
 	unsigned stockglsldepth:1;	// actual engine-embedded, unmodified GL depthonly program; refreshed on reload
+	unsigned stockvkprogram:1;	// loaded from the engine's embedded Vulkan program table
 	unsigned short numsamplers;	//shader system can strip any passes above this
 	unsigned int defaulttextures;	//diffuse etc
 

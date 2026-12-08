@@ -3072,6 +3072,7 @@ static void Shader_LoadGeneric(sgeneric_t *g, int qrtype)
 
 	g->failed = true;
 	g->prog.stockglsldepth = false;
+	g->prog.stockvkprogram = false;
 
 	TRACE(("Loading program %s...\n", g->name));
 
@@ -3167,6 +3168,7 @@ static void Shader_LoadGeneric(sgeneric_t *g, int qrtype)
 					if (g->failed)
 						continue;
 					g->prog.stockglsldepth = progs == sbuiltins && qrtype == QR_OPENGL && !strcmp(g->name, "depthonly");
+					g->prog.stockvkprogram = progs == sbuiltins && qrtype == QR_VULKAN;
 
 					return;
 				}

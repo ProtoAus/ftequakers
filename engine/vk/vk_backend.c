@@ -760,7 +760,7 @@ static vecV_t tmpbuf[65536];	//max verts per mesh
 static vkbackend_t shaderstate;
 
 #ifdef RTLIGHTS
-cvar_t vk_source_sun_debug = CVARD("vk_source_sun_debug", "0", "Vulkan Source sun mask, main view only: 0 off, 1 visible opaque BSP casters, 2 also static-VBO opaque Source props. Diagnostic colours only.");
+cvar_t vk_source_sun_debug = CVARD("vk_source_sun_debug", "0", "Vulkan Source sun mask, main view only: 0 off, 1 visible BSP casters (opaque and eligible cutouts), 2 also static-VBO opaque Source props. Diagnostic colours only.");
 extern cvar_t vk_source_effects_active;
 cvar_t vk_source_sun_world_chunks = CVARFD("vk_source_sun_world_chunks", "-1", CVAR_NOTFROMSERVER,
 	"Source sun: light-culled opaque BSP casters in cascade cell 0. -1: Vulkan beta live mode; 0: off; 1: on in live or debug mode.");
@@ -9413,6 +9413,91 @@ static int VKBE_SourceSunDrawCasters(batch_t *list, qboolean props)
 	return rquant[RQUANT_DRAWS] - firstdraw;
 }
 
+static texid_t VKBE_SourceSunMaskedWorldTexture(const batch_t *batch)
+{
+	const shader_t *shader = batch->shader;
+	const shader_t *depth;
+	const program_t *base, *program;
+	unsigned int bits;
+	size_t namelen;
+	int masklt = 0, depthmasklt = 0, alphashadow = 0;
+	float mask, depthmask;
+	texid_t tex;
+
+	if (batch->ent != &r_worldentity || batch->buildmeshes || !shader || shader->remapto != shader ||
+		!shader->numpasses || (shader->sort != SHADER_SORT_OPAQUE && shader->sort != SHADER_SORT_SEETHROUGH) ||
+		shader->numdeforms || (shader->flags & (SHADER_NODRAW | SHADER_SKY | SHADER_NOSHADOWS | SHADER_BLEND |
+			SHADER_POLYGONOFFSET | SHADER_HASREFLECT | SHADER_HASREFRACT | SHADER_HASRIPPLEMAP | SHADER_HASCURRENTRENDER)) ||
+		(batch->flags & (BEF_NOSHADOWS | BEF_FORCEADDITIVE | BEF_FORCETRANSPARENT | BEF_FORCENODEPTH | BEF_LINES)))
+		return NULL;
+	bits = shader->passes[0].shaderbits;
+	if (!(bits & SBITS_MISC_DEPTHWRITE) || (bits & (SBITS_MISC_NODEPTHTEST | SBITS_MASK_BITS | SBITS_LINES)) ||
+		((bits & SBITS_BLEND_BITS) && (bits & SBITS_BLEND_BITS) != (SBITS_SRCBLEND_ONE | SBITS_DSTBLEND_ZERO)))
+		return NULL;
+
+	depth = shader->bemoverrides[bemoverride_depthonly];
+	if (!depth)
+		return NULL;
+	namelen = strlen(shader->name);
+	if (depth->numpasses != 1 || depth->numdeforms ||
+		(depth->flags & (SHADER_NODRAW | SHADER_NEEDSARRAYS | SHADER_HASCURRENTRENDER)) ||
+		!(depth->usageflags & SUR_FORCEFALLBACK) ||
+		strncmp(depth->name, shader->name, namelen) || strcmp(depth->name + namelen, va("_mode%i", bemoverride_depthonly)) ||
+		(depth->passes[0].shaderbits & ~SBITS_MISC_FULLRATE) != SBITS_MISC_DEPTHWRITE)
+		return NULL;
+	program = depth->prog;
+	if (!program || !program->stockvkprogram || !program->name || !VKBE_SourceSunProgramIs(program->name, "depthonly") ||
+		!program->vert || !program->frag ||
+		program->defaulttextures != (1u<<S_DIFFUSE) || program->numsamplers)
+		return NULL;
+
+	// Only VMT programs whose mask is a single sample at the BSP's base UVs.
+	base = shader->prog;
+	if (!base || !base->stockvkprogram || !base->name || !(base->defaulttextures & (1u<<S_DIFFUSE)) ||
+		(!VKBE_SourceSunProgramIs(base->name, "vmt/lightmapped") && !VKBE_SourceSunProgramIs(base->name, "vmt/unlit")) ||
+		Q_strcasestr(base->name, "#SCROLL") || Q_strcasestr(base->name, "#SEAMLESS") || Q_strcasestr(base->name, "#MIPFADE"))
+		return NULL;
+
+	// The blob loader uses this same argument parser for the specialization constants.
+	if (!VK_ShaderReadArgument(base->name, "mask", 'F', 1, &mask) ||
+		!VK_ShaderReadArgument(program->name, "mask", 'F', 1, &depthmask))
+		return NULL;
+	VK_ShaderReadArgument(base->name, "masklt", 'B', 1, &masklt);
+	VK_ShaderReadArgument(program->name, "masklt", 'B', 1, &depthmasklt);
+	VK_ShaderReadArgument(program->name, "alphashadow", 'B', 1, &alphashadow);
+	mask = BigFloat(mask);
+	if (!masklt || !depthmasklt || !alphashadow || !(mask >= 0.01f && mask <= 0.99f) || mask != BigFloat(depthmask))
+		return NULL;
+
+	tex = depth->defaulttextures ? depth->defaulttextures->base : NULL;
+	if (!TEXLOADED(tex) || tex == r_blackimage || tex == r_whiteimage ||
+		!Image_FormatHasAlpha(tex->format) || !tex->vkimage || tex->vkimage->type != PTI_2D ||
+		!tex->vkimage->view || !tex->vkimage->sampler || tex->vkimage->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+		return NULL;
+	return tex;
+}
+
+static int VKBE_SourceSunDrawMaskedWorld(batch_t *list)
+{
+	int firstdraw = rquant[RQUANT_DRAWS];
+	for (; list; list = list->next)
+	{
+		texid_t mask;
+		if (list->meshes <= list->firstmesh || !list->mesh || !list->vbo || !list->vbo->coord.vk.buff ||
+			!list->vbo->indicies.vk.buff || !list->vbo->texcoord.vk.buff || list->vbo->numbones ||
+			list->mesh[list->firstmesh]->numbones || list->mesh[list->firstmesh]->xyz2_array ||
+			!(mask = VKBE_SourceSunMaskedWorldTexture(list)))
+			continue;
+		// BEM_DEPTHONLY takes the program from the override, but S_DIFFUSE from
+		// the batch. Verify it actually binds the authored mask, not a fallback.
+		VKBE_PrepareBatch(list);
+		if (shaderstate.curtexnums && shaderstate.curtexnums->base == mask)
+			BE_DrawMeshChain_Internal();
+		shaderstate.curbatch = NULL;
+	}
+	return rquant[RQUANT_DRAWS] - firstdraw;
+}
+
 #include "vk_source_sun_world.h"
 
 static float VKBE_SourceSunSetting(const char *name, float fallback, float lo, float hi)
@@ -9421,7 +9506,7 @@ static float VKBE_SourceSunSetting(const char *name, float fallback, float lo, f
 	return var && isfinite(var->value) ? bound(lo, var->value, hi) : fallback;
 }
 
-static qboolean VKBE_RecordSourceSun(batch_t *world, batch_t *props, struct vk_source_sun_view *sun)
+static qboolean VKBE_RecordSourceSun(batch_t *world, batch_t *world_cutouts, batch_t *props, struct vk_source_sun_view *sun)
 {
 	extern cvar_t r_sun_dir;
 	struct vk_source_sun_atlas *atlas;
@@ -9476,7 +9561,7 @@ static qboolean VKBE_RecordSourceSun(batch_t *world, batch_t *props, struct vk_s
 	mesh_t **meshlist;
 	float time;
 	VkDescriptorBufferInfo entityubo, lightubo;
-	int i, worlddraws = 0, propdraws = 0, cells = 0;
+	int i, worlddraws = 0, maskdraws = 0, propdraws = 0, cells = 0;
 	static double nextlog;
 
 	if ((!debug && !prop_shadows && !world_shadows) || !vk.frame || vk.frame->source_sun_recorded ||
@@ -9498,7 +9583,7 @@ static qboolean VKBE_RecordSourceSun(batch_t *world, batch_t *props, struct vk_s
 	if (!debug && !bsp && (!prop_shadows || !props))
 		return false;
 	worldtrial = VKBE_SourceSunWorldTrial(debug, bsp);
-	if (!world && !worldtrial)
+	if (!world && !worldtrial && !((debug || bsp) && world_cutouts))
 		return false;
 	live = bsp && authored && has_direct;
 	floor_only = authored && floor && !has_direct;
@@ -9633,9 +9718,18 @@ static qboolean VKBE_RecordSourceSun(batch_t *world, batch_t *props, struct vk_s
 				chunkdraws = VKBE_DrawSourceSunWorld(selected, worldchunks);
 		}
 		wd = !i && chunkdraws ? chunkdraws : 0;
-		if (!wd && (debug || bsp))
-			wd = VKBE_SourceSunDrawCasters(world, false);
-		if ((!debug && prop_shadows) || (debug && world && vk_source_sun_debug.ival >= 2))
+		if (debug || bsp)
+		{
+			int masked;
+			if (!wd)
+				wd = VKBE_SourceSunDrawCasters(world, false);
+			// Resident chunks cover opaque surfaces only; add visible authored cutouts too.
+			masked = VKBE_SourceSunDrawMaskedWorld(world);
+			masked += VKBE_SourceSunDrawMaskedWorld(world_cutouts);
+			wd += masked;
+			maskdraws += masked;
+		}
+		if ((!debug && prop_shadows) || (debug && (world || wd) && vk_source_sun_debug.ival >= 2))
 			pd = VKBE_SourceSunDrawCasters(props, true);
 		if (wd || pd)
 		{
@@ -9683,8 +9777,8 @@ static qboolean VKBE_RecordSourceSun(batch_t *world, batch_t *props, struct vk_s
 	if (developer.ival > 1 && realtime >= nextlog)
 	{
 		nextlog = realtime + 1;
-		Con_Printf("Vulkan Source sun: %i/%i cells, %i BSP + %i prop depth draws, %ux%u, outer %.0f, ratio %.2f\n",
-			cells, R_SUN_MAX_CASCADES, worlddraws, propdraws, size, size, outer, ratio);
+		Con_Printf("Vulkan Source sun: %i/%i cells, %i BSP + %i prop depth draws, %ux%u, outer %.0f, ratio %.2f; %i masked BSP draws\n",
+			cells, R_SUN_MAX_CASCADES, worlddraws, propdraws, size, size, outer, ratio, maskdraws);
 		if (worldtrial)
 			Con_Printf("Vulkan Source sun world cell 0: generation %u, %u chunks cached, %i selected, %u indices, %i draws (%s)\n",
 				vk_sun_world.generation, vk_sun_world.nchunks, worldchunks, chunkindices, chunkdraws,
@@ -9707,9 +9801,9 @@ static qboolean VKBE_RecordSourceSun(batch_t *world, batch_t *props, struct vk_s
 			VectorCopy(floor->vec4, uniform.colour);
 		uniform.colour[3] = live ? 1 : floor_only ? 2 : has_direct ? 3 : 0;
 		if (r_capturelog.ival)
-			Con_Printf("[capture] VK %s cascades=%i atlas=%u world-draws=%i prop-draws=%i\n",
+			Con_Printf("[capture] VK %s cascades=%i atlas=%u world-draws=%i prop-draws=%i masked-world-draws=%i\n",
 				live ? "live-sun" : floor_only ? "sunfloor" : has_direct ? "baked-sun" : "prop-sun",
-				cells, size, worlddraws, propdraws);
+				cells, size, worlddraws, propdraws, maskdraws);
 	}
 
 	sun->program = program;
@@ -9901,7 +9995,8 @@ void VKBE_DrawWorld (batch_t **worldbatches)
 				vk_source_sun_view = NULL;
 				if ((vk_source_sun_debug.ival > 0 || VKBE_SourceEffectEnabled(&vk_source_prop_shadows) ||
 						VKBE_SourceEffectEnabled(&vk_source_live_sun)) && worldbatches &&
-						VKBE_RecordSourceSun(worldbatches[SHADER_SORT_OPAQUE], batches[SHADER_SORT_OPAQUE], &sun))
+						VKBE_RecordSourceSun(worldbatches[SHADER_SORT_OPAQUE], worldbatches[SHADER_SORT_SEETHROUGH],
+							batches[SHADER_SORT_OPAQUE], &sun))
 					vk_source_sun_view = &sun;
 				VKBE_SubmitMeshes(worldbatches, batches, SHADER_SORT_PORTAL, SHADER_SORT_SEETHROUGH+1);
 				if (vk_source_sun_view)

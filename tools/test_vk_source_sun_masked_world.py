@@ -1,0 +1,252 @@
+#!/usr/bin/env python3
+"""CPU and SPIR-V checks for Vulkan's camera-visible Source sun cutout caster.
+
+Run: CPATH=<Vulkan SDK include> python3 tools/test_vk_source_sun_masked_world.py
+Also requires spirv-val, spirv-dis, spirv-opt, and glslangValidator in PATH.
+No Vulkan device or game assets are used.
+"""
+import ast
+import os
+from pathlib import Path
+import re
+import shlex
+import struct
+import subprocess
+from tempfile import TemporaryDirectory
+
+ROOT = Path(__file__).resolve().parents[1]
+ENGINE = ROOT / 'engine'
+VK = (ENGINE / 'vk/vk_backend.c').read_text()
+VMT = (ROOT / 'plugins/hl2/mat_vmt.c').read_text()
+CC = shlex.split(os.environ.get('CC', 'cc'))
+
+
+def between(text, start, end):
+    return text.split(start, 1)[1].split(end, 1)[0]
+
+
+def run(*args, **kwargs):
+    return subprocess.run(args, check=True, text=True, **kwargs)
+
+
+def test_draw(d):
+    # Compile the production admission/draw functions and real engine types.
+    # Fake only the GPU-facing batch preparation and draw calls.
+    fixture = r'''
+#define _GNU_SOURCE
+#include "quakedef.h"
+#include "vkrenderer.h"
+#include "shader.h"
+#include <assert.h>
+#include <stdarg.h>
+#define Q_strncasecmp strncasecmp
+#define Q_strcasestr strcasestr
+int LongSwap(int v) { return __builtin_bswap32(v); }
+float FloatSwap(float v) { union { float f; uint32_t u; } bits = {.f = v}; bits.u = __builtin_bswap32(bits.u); return bits.f; }
+entity_t r_worldentity;
+texid_t r_blackimage, r_whiteimage;
+char *VARGS va(const char *fmt, ...) {
+    static char str[128];
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(str, sizeof(str), fmt, args);
+    va_end(args);
+    return str;
+}
+static int draws[RQUANT_MAX];
+#define rquant draws
+static struct { batch_t *curbatch; texnums_t *curtexnums; } shaderstate;
+static void VKBE_PrepareBatch(batch_t *batch) {
+    shaderstate.curbatch = batch;
+    shaderstate.curtexnums = batch->skin ? batch->skin : batch->shader->defaulttextures;
+}
+static void BE_DrawMeshChain_Internal(void) { ++rquant[RQUANT_DRAWS]; }
+'''
+    alpha_formats = 'qboolean Image_FormatHasAlpha(' + between(
+        (ENGINE / 'client/image.c').read_text(), 'qboolean Image_FormatHasAlpha(', '\n}\n') + '\n}\n'
+    args = 'static float VK_ShaderReadArgument(' + between(
+        VK, 'static float VK_ShaderReadArgument(', '\n}\n') + '\n}\n'
+    program_is = 'static qboolean VKBE_SourceSunProgramIs(' + between(
+        VK, 'static qboolean VKBE_SourceSunProgramIs(', '\n}\n') + '\n}\n'
+    opaque = 'static qboolean VKBE_SourceSunOpaque(' + between(
+        VK, 'static qboolean VKBE_SourceSunOpaque(', '\n}\n') + '\n}\n'
+    draw = 'static texid_t VKBE_SourceSunMaskedWorldTexture(' + between(
+        VK, 'static texid_t VKBE_SourceSunMaskedWorldTexture(', '#include "vk_source_sun_world.h"')
+    # Exercise both threshold emitters from the real VMT generator, with a
+    # synthetic parsed state (no VMT loader, VTF or shader parser mocked as real).
+    colour_mask = 'if (st->alphatest)\n\t{\n\t\tchar maskarg[64];' + between(
+        VMT, 'if (st->alphatest)\n\t{\n\t\tchar maskarg[64];', '\n\n\tif (st->nofog)')
+    depth_emit = between(VMT, 'the whole card: a solid quad of shadow under every bush).\n', '\n\t//FTESurf Patch 188:')
+    emit = r'''
+#define Q_snprintfz snprintf
+#define Q_strlcat(dest, src, size) strcat(dest, src)
+#define Q_strlcatfz(dest, off, size, ...) (*(off) += snprintf((dest)+*(off), (size)-*(off), __VA_ARGS__))
+struct fixture_vmt { unsigned alphatest, nobasetex, additive, animpass, translucent_vmt, envfrombase, selfillum;
+    float alphatestref; struct {const char *name;} tex[1]; };
+static unsigned VMT_TextureHasAlpha(const char *name) { return !!*name; }
+static const char *VMT_BaseImage(struct fixture_vmt *st) { return st->tex[0].name; }
+static char script[512], progargs[128];
+static void emit(struct fixture_vmt *st) {
+    size_t offset = 0;
+    *script = *progargs = 0;
+''' + colour_mask + '\n' + depth_emit + '\n}\n'
+    tests = r'''
+int main(void) {
+    shader_t base = {0}, depth = {0};
+    program_t color = {0}, program = {0};
+    image_t tex = {.status = TEX_LOADED, .format = PTI_BC3_RGBA};
+    vk_image_t image = {.type = PTI_2D, .view = (VkImageView)1, .sampler = (VkSampler)1,
+        .layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    texnums_t mask = {.base = &tex}, other = {0};
+    mesh_t mesh = {0}, *meshes[] = {&mesh};
+    vbo_t vbo = {0};
+    batch_t batch = {.ent = &r_worldentity, .shader = &base, .vbo = &vbo, .mesh = meshes, .meshes = 1};
+    char color_name[256], depth_name[256], map[128];
+    struct fixture_vmt material = {.alphatest = 1, .tex = {{"materials/fixture/fence.vtf"}}};
+    const float refs[] = {0.0f, 0.3f, 0.001f, 2.0f};
+    const float expected[] = {0.5f, 0.3f, 0.01f, 0.99f};
+    tex.vkimage = &image;
+    strcpy(base.name, "fixture/fence");
+    snprintf(depth.name, sizeof(depth.name), "fixture/fence_mode%i", bemoverride_depthonly);
+    base.remapto = &base;
+    base.sort = SHADER_SORT_OPAQUE;
+    base.numpasses = depth.numpasses = 1;
+    base.passes[0].shaderbits = depth.passes[0].shaderbits = SBITS_MISC_DEPTHWRITE | SBITS_MISC_FULLRATE;
+    base.prog = &color;
+    depth.prog = &program;
+    base.defaulttextures = depth.defaulttextures = &mask;
+    depth.usageflags = SUR_FORCEFALLBACK;
+    base.bemoverrides[bemoverride_depthonly] = &depth;
+    color.defaulttextures = program.defaulttextures = 1u << S_DIFFUSE;
+    program.vert = program.frag = (VkShaderModule)1;
+    color.stockvkprogram = program.stockvkprogram = 1;
+    vbo.coord.vk.buff = vbo.indicies.vk.buff = vbo.texcoord.vk.buff = (VkBuffer)1;
+    color.name = color_name;
+    program.name = depth_name;
+    for (unsigned i = 0; i < sizeof(refs)/sizeof(*refs); ++i) {
+        float actual;
+        material.alphatestref = refs[i];
+        emit(&material);
+        snprintf(color_name, sizeof(color_name), "vmt/lightmapped%s", progargs);
+        assert(sscanf(script, " bemode depthonly { program \"%255[^\"]\" diffusemap \"%127[^\"]\"", depth_name, map) == 2);
+        assert(!strcmp(map, material.tex[0].name));
+        assert(VK_ShaderReadArgument(program.name, "mask", 'F', 1, &actual));
+        assert(BigFloat(actual) == expected[i]);
+        assert(VKBE_SourceSunDrawMaskedWorld(&batch) == 1);
+        assert(!VKBE_SourceSunOpaque(&batch, &base, &color, base.passes[0].shaderbits));
+        assert(!shaderstate.curbatch);
+    }
+    base.sort = SHADER_SORT_SEETHROUGH;
+    assert(VKBE_SourceSunDrawMaskedWorld(&batch) == 1);
+#define REJECT(field, value) do { __typeof__(field) previous = (field); (field) = (value); \
+    assert(VKBE_SourceSunDrawMaskedWorld(&batch) == 0); (field) = previous; } while (0)
+    REJECT(batch.firstmesh, 1);
+    REJECT(batch.ent, NULL);
+    REJECT(batch.flags, BEF_NOSHADOWS);
+    REJECT(vbo.texcoord.vk.buff, VK_NULL_HANDLE);
+    REJECT(base.bemoverrides[bemoverride_depthonly], NULL);
+    REJECT(depth.usageflags, 0);
+    depth.name[0] = 'X';
+    assert(VKBE_SourceSunDrawMaskedWorld(&batch) == 0);
+    depth.name[0] = base.name[0];
+    REJECT(base.flags, SHADER_BLEND);
+    REJECT(base.passes[0].shaderbits, SBITS_DSTBLEND_ONE | SBITS_MISC_DEPTHWRITE);
+    REJECT(color.name, "vmt/lightmapped#MASK=0.99#MASKLT#SCROLL=1,0");
+    REJECT(color.name, "vmt/lightmapped#MASK=0.99#MASKLT#SEAMLESS=1");
+    REJECT(color.name, "vmt/lightmapped#MASK=0.99#MASKLT#MIPFADE");
+    REJECT(color.name, "vmt/lightmapped");
+    REJECT(program.name, NULL);
+    REJECT(program.name, "depthonly");
+    REJECT(program.name, "depthonly#ALPHASHADOW#MASK=0.99");
+    REJECT(program.name, "depthonly#ALPHASHADOW#MASK=0.5#MASKLT");
+    color.stockvkprogram = 0;
+    assert(VKBE_SourceSunDrawMaskedWorld(&batch) == 0);
+    color.stockvkprogram = 1;
+    program.stockvkprogram = 0;
+    assert(VKBE_SourceSunDrawMaskedWorld(&batch) == 0);
+    program.stockvkprogram = 1;
+    REJECT(program.name, "otherdepth#ALPHASHADOW#MASK=0.99#MASKLT");
+    REJECT(program.defaulttextures, 0);
+    REJECT(program.frag, VK_NULL_HANDLE);
+    REJECT(tex.status, TEX_FAILED);
+    REJECT(tex.format, PTI_BC1_RGB);
+    REJECT(image.layout, VK_IMAGE_LAYOUT_UNDEFINED);
+    REJECT(image.sampler, VK_NULL_HANDLE);
+    REJECT(image.view, VK_NULL_HANDLE);
+    REJECT(batch.skin, &other);
+    base.sort = SHADER_SORT_OPAQUE;
+    base.bemoverrides[bemoverride_depthonly] = NULL;
+    assert(!VKBE_SourceSunOpaque(&batch, &base, &color, base.passes[0].shaderbits));
+    color.name = "vmt/lightmapped";
+    assert(VKBE_SourceSunOpaque(&batch, &base, &color, base.passes[0].shaderbits));
+    material.alphatest = 0;
+    material.translucent_vmt = 1;
+    emit(&material);
+    assert(*script && !*progargs); // Translucent-only depth script is not a cutout caster.
+    material.additive = 1;
+    emit(&material);
+    assert(!*script);
+    puts("PASS: authored VMT threshold emission (default/custom/clamped), draw admission and fallback rejection");
+}
+'''
+    src = d / 'vk_source_sun_masked_world.c'
+    src.write_text(fixture + alpha_formats + args + program_is + opaque + draw + emit + tests)
+    run(*CC, '-std=gnu11', '-DVKQUAKE', '-DMULTITHREAD', '-Wall', '-Wextra', '-Werror', '-DCONFIG_FILE_NAME=config_fteqw.h',
+        *(f'-I{ENGINE / sub}' for sub in ('client', 'common', 'gl', 'server', 'vk', 'qclib', 'd3d')),
+        str(src), '-o', str(d / 'test'))
+    run(str(d / 'test'))
+
+
+def test_spirv(d):
+    header = (ENGINE / 'gl/r_bishaders.h').read_text()
+    entry = between(header, '{QR_VULKAN, -1, "depthonly",\n', '},')
+    embedded = b''.join(ast.literal_eval('b' + line) for line in entry.splitlines())
+    shader_dir = ENGINE / 'shaders'
+    run(*CC, '-DMULTITHREAD', str(shader_dir / 'makevulkanblob.c'), '-o', str(d / 'makevulkanblob'))
+    (d / 'sys').symlink_to(shader_dir / 'vulkan/sys', target_is_directory=True)
+    (d / 'depthonly.glsl').write_bytes((shader_dir / 'vulkan/depthonly.glsl').read_bytes())
+    run(str(d / 'makevulkanblob'), './depthonly.glsl', 'depthonly.fvb', cwd=d,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    for name, blob in [('embedded', embedded), ('rebuilt', (d / 'depthonly.fvb').read_bytes())]:
+        magic, version, textures, samplers, perms, args, size, vert, nv, frag, nf = struct.unpack_from('<4s10I', blob)
+        assert (magic, version, textures, samplers, perms) == (b'\xffSPV', 1, 1 << 2, 0, 0)
+        assert blob[args:args + size] == (b'\x01\0B1alphashadow\0\0\0\0\0'
+            b'\x01\x01F1mask\0\xbf\x80\0\0\x01\x02B1masklt\0\0\0\0\0')
+        assert vert + nv == frag and frag + nf == len(blob)
+        for stage, data in [('vert', blob[vert:frag]), ('frag', blob[frag:])]:
+            module = d / f'{name}.{stage}.spv'
+            module.write_bytes(data)
+            run('spirv-val', '--target-env', 'vulkan1.0', str(module))
+            asm = run('spirv-dis', str(module), stdout=subprocess.PIPE).stdout
+            if stage == 'vert':
+                uv_in, = [var for var in re.findall(r'OpDecorate (%\w+) Location 1\b', asm)
+                          if re.search(rf'^\s*{var} = OpVariable %\w+ Input$', asm, re.M)]
+                uv_out, = [var for var in re.findall(r'OpDecorate (%\w+) Location 0\b', asm)
+                           if re.search(rf'^\s*{var} = OpVariable %\w+ Output$', asm, re.M)]
+                uv = re.search(rf'(%\w+) = OpLoad %v2float {uv_in}\b', asm)[1]
+                assert f'OpStore {uv_out} {uv}' in asm
+            else:
+                sampler = re.search(r'OpDecorate (%\w+) Binding 2\b', asm)[1]
+                assert f'OpDecorate {sampler} DescriptorSet 0' in asm
+                assert re.search(rf'{sampler} = OpVariable %\w+ UniformConstant', asm)
+                assert 'OpExecutionMode %main EarlyFragmentTests' not in asm
+                assert 'OpImageSampleImplicitLod' in asm and 'OpKill' in asm
+                for mode in (False, True):
+                    specialized = d / 'specialized.spv'
+                    run('spirv-opt', '--set-spec-const-default-value',
+                        f'256:{int(mode)} 257:0.3 258:1', '--freeze-spec-const', '--fold-spec-const-op-composite', '-O',
+                        str(module), '-o', str(specialized))
+                    run('spirv-val', '--target-env', 'vulkan1.0', str(specialized))
+                    opt = run('spirv-dis', str(specialized), stdout=subprocess.PIPE).stdout
+                    assert ('OpKill' in opt) == mode
+                    assert ('OpImageSampleImplicitLod' in opt) == mode
+                    if mode:
+                        assert re.search(r'OpCompositeExtract %float %\w+ 3\b', opt)
+                        assert 'OpFOrdLessThan' in opt and 'OpFOrdGreaterThanEqual' not in opt
+    print('PASS: embedded and rebuilt depth-only SPIR-V, base UV -> alpha sample binding 2 -> strict below-mask discard')
+
+
+if __name__ == '__main__':
+    with TemporaryDirectory(prefix='vk-source-sun-masked-world-') as tmp:
+        test_draw(Path(tmp))
+        test_spirv(Path(tmp))

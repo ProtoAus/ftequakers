@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2256 — Vulkan sun shadows for authored Source cutouts
+
+**Problem.** Vulkan's Source sun atlas admitted opaque map geometry but missed material cutouts that already cast a masked shadow in OpenGL.
+
+**Change.** Add eligible camera-visible world cutouts to the Vulkan sun atlas without replacing the opaque resident chunk pass. Require an authored depth pass, matched embedded Vulkan color and depth programs, and the actual bound alpha image and cutoff. Missing or unsupported masked depth passes stay out rather than casting a solid rectangle. The existing World shadows control gates normal BSP casting, independently of prop shadows. No game code, protocol, movement or qcbuild change.
+
+**Verified.** Built the Linux x64 client and HL2 plugin; the production-path admission test and depth SPIR-V validation passed. On NVIDIA under Wayland, matched OpenGL and Vulkan renders cast through the same bands at alpha cutoffs 0.30 and 0.50; the unpatched Vulkan baseline missed both casting bands at 0.30. Opaque and empty controls, separate World shadows and opaque-chunk toggles, explicit live-sun off, and beta effects with Shadows Off passed. Nine Vulkan fixture arms on the P2254 base were validation-clean. Without an authored depth pass, Vulkan intentionally skips the solid fallback that OpenGL uses. Off-camera cutouts and a wider machine matrix are not covered.
+
 ## Patch 2254 — Separate world shadow control and live shadow mode switching
 
 **Problem.** The in-game Graphics panel predated shadow maps. A master switch forced a full shader reload, and on OpenGL a second reload reconciled the receiver sampler layout. Vulkan beta used `0` as its default instead of hard Off, and turning off BSP casting also suppressed prop shadows on sun-page maps.
