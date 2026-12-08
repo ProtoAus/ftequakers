@@ -66,6 +66,7 @@ static qboolean csqc_isdarkplaces;
 #endif
 static qboolean csqc_nogameaccess;	/*the module is not trusted by the server, so isn't allowed to access origins+stuffcmds+etc*/
 static qboolean csqc_singlecheats;	/*single player or cheats active, allowing custom addons*/
+static float *csqc_pmove_rampcontact;
 //FTESurf Patch 1576: connected without cheats, no debugger may change the client's game code -- the ranked
 //input report lives there. poke_csqc's own rule, for every other way in (pipe, breakpoints, editor).
 qboolean CSQC_DebugAllowed(void)
@@ -169,6 +170,8 @@ static void CSQC_ChangeLocalPlayer(int seat)
 	if (csqc_nogameaccess)
 		return;	//don't give much info otherwise.
 
+	if (csqc_pmove_rampcontact)
+		*csqc_pmove_rampcontact = csqc_isdarkplaces ? 0 : csqc_playerview->simrampcontact;
 	if (csqcg.view_angles)
 	{
 		csqcg.view_angles[0] = csqc_playerview->viewangles[0];
@@ -208,8 +211,8 @@ static void CSQC_ChangeLocalPlayer(int seat)
 	}
 }
 
-// FTESurf Patch 675: optional exact-identity exports must be float scalars.
-static float *CSQC_FindCmdContextGlobal(const char *name)
+// Optional read-only exports must be float scalars.
+static float *CSQC_FindFloatGlobal(const char *name)
 {
 	etype_t type = ev_void;
 	float *value = (float *)PR_FindGlobal(csqcprogs, name, 0, &type);
@@ -255,8 +258,9 @@ static void CSQC_FindGlobals(qboolean nofuncs)
 #undef globalstring
 #undef globalfunction
 
-	csqcg.predinput_sequence_lo = CSQC_FindCmdContextGlobal("predinput_sequence_lo");
-	csqcg.predinput_sequence_hi = CSQC_FindCmdContextGlobal("predinput_sequence_hi");
+	csqc_pmove_rampcontact = CSQC_FindFloatGlobal("pmove_rampcontact");
+	csqcg.predinput_sequence_lo = CSQC_FindFloatGlobal("predinput_sequence_lo");
+	csqcg.predinput_sequence_hi = CSQC_FindFloatGlobal("predinput_sequence_hi");
 	csqcg.portal_exitclip_normal = (float *)PR_FindGlobal(csqcprogs, "portal_exitclip_normal", 0, &typ);
 	if (csqcg.portal_exitclip_normal && (typ & 0xfff) != ev_vector)
 		csqcg.portal_exitclip_normal = NULL;
@@ -287,6 +291,7 @@ static void CSQC_FindGlobals(qboolean nofuncs)
 		csqcg.physics_mode = NULL;	//no thinks stuff
 		csqcg.pmove_org = NULL;	//can't make aimbots if you don't know where you're aiming from.
 		csqcg.pmove_vel = NULL;	//no dead reckoning please
+		csqc_pmove_rampcontact = NULL;
 		csqcg.pmove_mins = csqcg.pmove_maxs = csqcg.pmove_jump_held = csqcg.pmove_waterjumptime = csqcg.pmove_onground = NULL; //I just want to kill theses
 		csqcg.CSQC_PredictPlayerPreMove = 0;
 		csqcg.predinput_apply = csqcg.predinput_origin = csqcg.predinput_velocity = NULL;

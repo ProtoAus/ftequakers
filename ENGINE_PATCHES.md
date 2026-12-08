@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2260 — Predicted local ramp and air-strafe audio
+
+**Problem.** Local surf cues used the server's ramp-contact stat, so scrape onset and release followed round-trip latency and the air-strafe warning switched late.
+
+**Change.** Export the final local Source prediction's ramp contact to trusted CSQC alongside its existing velocity and ground state. Distinguish off-ramp from unavailable, so disabled prediction and older clients retain the snapshot fallback. Keep the mixer fades, short ramp-exit grace and nearby players' avatar audio. No mover, protocol, or qcbuild change.
+
+**Verified.** Built the Linux client and dedicated server and all three QC VMs (zero QC warnings; qcframes passed). On a private dedicated `surf_beginner` server with 240 ms simulated latency, scrape started and began fading before the matching ramp-contact snapshots. The 0 ms and prediction-disabled controls, airborne reversal wind and silent noclip passed. Tested with a null audio sink; physical listening and Windows runtime were not tested.
+
 ## Patch 2257 — Source surf in CS 1.6 lobbies and shared Maps filters
 
 **Problem.** Alternate rulesets hid Maps filters, held Ahop BSPs could be omitted from the directory, and CS 1.6 lobbies only accepted GoldSrc BSPs. Timing a Source course at the end of a packed CS 1.6 command could miss a start or finish crossing between mover steps.

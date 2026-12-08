@@ -756,6 +756,7 @@ struct playerview_s
 	float		maxspeed;
 	vec3_t		simorg;
 	vec3_t		simvel;
+	int		simrampcontact;	// Source prediction: 1 ramp, -1 off ramp, 0 unavailable
 	vec3_t		simangles;
 	float		rollangle;
 	float		hdr_last;
