@@ -5856,6 +5856,10 @@ static void BE_RenderMeshProgram(const shader_t *shader, const shaderpass_t *pas
 
 	if (be_instancecount > 1 && !be_instancefailed)
 		perm |= PERMUTATION_INSTANCED;
+#ifdef RTLIGHTS
+	if (r_fakeshadows && shaderstate.mode == BEM_STANDARD)
+		perm |= PERMUTATION_FAKESHADOWS;
+#endif
 	perm &= p->supportedpermutations;
 	for (;;)
 	{

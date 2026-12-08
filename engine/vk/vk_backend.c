@@ -9434,6 +9434,7 @@ static qboolean VKBE_RecordSourceSun(batch_t *world, batch_t *props, struct vk_s
 		vec4_t direct;
 	} uniform = {0};
 	const cvar_t *floor = Cvar_FindVar("r_shadows_sunfloor");
+	const cvar_t *cascade = Cvar_FindVar("r_shadows_cascade_authored");
 	const cvar_t *sunlm = Cvar_FindVar("r_shadows_sunlm");
 	const cvar_t *shadows = Cvar_FindVar("r_shadows");
 	const cvar_t *shadowcolour = Cvar_FindVar("r_shadows_color");
@@ -9442,14 +9443,14 @@ static qboolean VKBE_RecordSourceSun(batch_t *world, batch_t *props, struct vk_s
 	const qboolean debug = vk_source_sun_debug.ival > 0;
 	const qboolean has_direct = sunlm && sunlm->vec4[0] + sunlm->vec4[1] + sunlm->vec4[2] > 0;
 	const qboolean shadow_maps = shadows && (shadows->value == 2 ||
-		(shadows->value == 0 && vk_source_effects_active.ival));
-	const qboolean strata = !debug && VKBE_SourceEffectEnabled(&vk_source_live_sun) && shadow_maps &&
-		worldcast && worldcast->ival && (!worldcull || worldcull->ival == 1);
-	const qboolean live = strata && has_direct;
+		(shadows->value == -1 && vk_source_effects_active.ival));
 	const qboolean has_floor = floor && floor->vec4[0] + floor->vec4[1] + floor->vec4[2] > 0;
-	const qboolean floor_only = strata && !has_direct && has_floor;
-	const qboolean ordinary = VKBE_SourceEffectEnabled(&vk_source_prop_shadows) && shadow_maps && !has_direct && !has_floor;
-	const qboolean worldtrial = VKBE_SourceSunWorldTrial(debug, live || floor_only);
+	// A nonzero floor also covers older QuakeC that lacks the authored flag.
+	const qboolean authored = (cascade && cascade->ival) || has_floor;
+	const qboolean baked_sun = has_direct || authored;
+	const qboolean prop_shadows = shadow_maps && VKBE_SourceEffectEnabled(&vk_source_prop_shadows);
+	const qboolean world_shadows = shadow_maps && baked_sun && VKBE_SourceEffectEnabled(&vk_source_live_sun);
+	qboolean bsp, live, floor_only, worldtrial;
 	int worldchunks = -2, chunkdraws = 0;
 	unsigned int chunkindices = 0;
 	const int inset = VK_SOURCE_SUN_INSET;
@@ -9478,7 +9479,7 @@ static qboolean VKBE_RecordSourceSun(batch_t *world, batch_t *props, struct vk_s
 	int i, worlddraws = 0, propdraws = 0, cells = 0;
 	static double nextlog;
 
-	if ((!debug && !ordinary && !live && !floor_only) || (!world && !worldtrial) || !vk.frame || vk.frame->source_sun_recorded ||
+	if ((!debug && !prop_shadows && !world_shadows) || !vk.frame || vk.frame->source_sun_recorded ||
 			!cl.worldmodel || !(cl.worldmodel->engineflags & MDLF_SOURCEBSP) || vk_voidoverview ||
 			r_secondaryview || cl.splitclients > 1 || r_refdef.recurse || r_refdef.capturekind || r_refdef.insideportal ||
 			r_refdef.stereomethod != STEREO_OFF || r_refdef.m_projection_std[11] != -1 ||
@@ -9488,6 +9489,19 @@ static qboolean VKBE_RecordSourceSun(batch_t *world, batch_t *props, struct vk_s
 			!vk.rendertarg->restartinfo.renderPass || vk.rendertarg->restartinfo.clearValueCount ||
 			!shaderstate.depthonly || !shaderstate.depthonly->prog)
 		return false;
+
+	// Keep entity shadows even when static world casting is unavailable or off.
+	// Debug is an independent probe; the player-facing caster switch gates both
+	// the cached chunks and the visible world fallback in the normal pass.
+	bsp = !debug && world_shadows && worldcast && worldcast->ival && (!worldcull || worldcull->ival == 1) &&
+		VKBE_SourceSunWorldHasSky(cl.worldmodel);
+	if (!debug && !bsp && (!prop_shadows || !props))
+		return false;
+	worldtrial = VKBE_SourceSunWorldTrial(debug, bsp);
+	if (!world && !worldtrial)
+		return false;
+	live = bsp && authored && has_direct;
+	floor_only = authored && floor && !has_direct;
 
 	// Same throw convention as GL, no dependency on enabling r_shadows or
 	// on extracting a baked sun page. Invalid directions fail closed.
@@ -9506,7 +9520,7 @@ static qboolean VKBE_RecordSourceSun(batch_t *world, batch_t *props, struct vk_s
 	depth = VKBE_SourceSunSetting("r_shadows_distance", 1024, 64, 8192);
 	bias = debug ? VKBE_SourceSunSetting("r_shadows_bias", 0.5f, 0, 16) :
 		VKBE_SourceSunSetting("r_shadows_worldbias", 0, -16, 16);
-	reach = live || floor_only ? 0.0f : VKBE_SourceSunSetting("r_shadows_throwfade", 0.06f, 0, 1);
+	reach = VKBE_SourceSunSetting("r_shadows_throwfade", 0.06f, 0, 1);
 	if (!debug)
 	{
 		const cvar_t *slots = Cvar_FindVar("r_shadows_slots");
@@ -9529,18 +9543,10 @@ static qboolean VKBE_RecordSourceSun(batch_t *world, batch_t *props, struct vk_s
 	if (live)
 	{
 		const cvar_t *bakedir = Cvar_FindVar("r_shadows_sundir");
-		if (!bakedir)
-			return false;
-		VectorNegate(bakedir->vec4, uniform.direct);
-		if (!isfinite(DotProduct(uniform.direct, uniform.direct)) || !VectorNormalize(uniform.direct))
-			return false;
+		if (bakedir)
+			VectorNegate(bakedir->vec4, uniform.direct);
+		live = isfinite(DotProduct(uniform.direct, uniform.direct)) && VectorNormalize(uniform.direct);
 		uniform.direct[3] = VKBE_SourceSunSetting("hl2_sungate", 0, 0, 32);
-		uniform.colour[3] = 1;
-	}
-	else if (floor_only)
-	{
-		VectorCopy(floor->vec4, uniform.colour);
-		uniform.colour[3] = 2; // Floor-only: colour.rgb is the unscaled sky floor.
 	}
 	program = debug ? Shader_FindGeneric("source_sun_debug", QR_VULKAN) : NULL;
 	if (debug && (!program || program->defaulttextures || program->numsamplers != 1 || program->rayquery))
@@ -9597,7 +9603,7 @@ static qboolean VKBE_RecordSourceSun(batch_t *world, batch_t *props, struct vk_s
 	vkCmdBeginRenderPass(cmd, &begin, VK_SUBPASS_CONTENTS_INLINE);
 	shaderstate.shadowpass = true;
 	VKBE_SelectMode(BEM_DEPTHONLY);
-	r_refdef.flipcull = ordinary && !debug && vk_source_sun_flipcull.ival ? SHADER_CULL_FLIP : 0;
+	r_refdef.flipcull = !bsp && !debug && vk_source_sun_flipcull.ival ? SHADER_CULL_FLIP : 0;
 
 	for (i = 0; i < R_SUN_MAX_CASCADES; ++i)
 	{
@@ -9627,16 +9633,16 @@ static qboolean VKBE_RecordSourceSun(batch_t *world, batch_t *props, struct vk_s
 				chunkdraws = VKBE_DrawSourceSunWorld(selected, worldchunks);
 		}
 		wd = !i && chunkdraws ? chunkdraws : 0;
-		if (!wd && (debug || live || floor_only))
+		if (!wd && (debug || bsp))
 			wd = VKBE_SourceSunDrawCasters(world, false);
-		if (world && (!debug || vk_source_sun_debug.ival >= 2))
+		if ((!debug && prop_shadows) || (debug && world && vk_source_sun_debug.ival >= 2))
 			pd = VKBE_SourceSunDrawCasters(props, true);
 		if (wd || pd)
 		{
 			Vector4Set(uniform.rect[i], (float)x/size, (float)y/size, (float)side/size, bias/(2 * halfdepth));
 			uniform.reach[i] = reach * depth / halfdepth;
-			// Match GL P2230: measure ordinary prop shadow reach by height, with at most 4x throw.
-			if (ordinary && !debug)
+			// Match GL P2230: measure prop-only shadow reach by height, with at most 4x throw.
+			if (!debug)
 				uniform.reach[i] /= max(fabsf(axes[0][2]), 0.25f);
 			cells++;
 			worlddraws += wd;
@@ -9684,7 +9690,7 @@ static qboolean VKBE_RecordSourceSun(batch_t *world, batch_t *props, struct vk_s
 				vk_sun_world.generation, vk_sun_world.nchunks, worldchunks, chunkindices, chunkdraws,
 				chunkdraws ? "resident" : "stock");
 	}
-	if (!cells || (floor_only && !worlddraws))
+	if (!cells)
 	{
 		Shader_ReleaseGeneric(program);
 		return false;
@@ -9692,15 +9698,18 @@ static qboolean VKBE_RecordSourceSun(batch_t *world, batch_t *props, struct vk_s
 	if (!debug)
 	{
 		extern cvar_t r_capturelog;
+		// Publish the receiver mode from the depth that was actually drawn.
+		// A direct-sun page by itself never authorizes brighter live lighting.
+		live = live && worlddraws;
+		if (worlddraws)
+			Vector4Set(uniform.reach, 0, 0, 0, 0);
+		if (floor_only)
+			VectorCopy(floor->vec4, uniform.colour);
+		uniform.colour[3] = live ? 1 : floor_only ? 2 : has_direct ? 3 : 0;
 		if (r_capturelog.ival)
-		{
-			if (floor_only)
-				Con_Printf("[capture] VK sunfloor cascades=%i atlas=%u world-draws=%i prop-draws=%i\n", cells, size, worlddraws, propdraws);
-			else if (live)
-				Con_Printf("[capture] VK live-sun cascades=%i atlas=%u world-draws=%i prop-draws=%i\n", cells, size, worlddraws, propdraws);
-			else
-				Con_Printf("[capture] VK shadow cascades=%i atlas=%u prop-draws=%i throwfade=%g\n", cells, size, propdraws, reach);
-		}
+			Con_Printf("[capture] VK %s cascades=%i atlas=%u world-draws=%i prop-draws=%i\n",
+				live ? "live-sun" : floor_only ? "sunfloor" : has_direct ? "baked-sun" : "prop-sun",
+				cells, size, worlddraws, propdraws);
 	}
 
 	sun->program = program;

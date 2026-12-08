@@ -29,6 +29,7 @@ static struct
 	mesh_t **meshes;
 	struct vk_sun_world_chunk *chunks;
 	unsigned int generation, nchunks;
+	qboolean sky, prepared;
 } vk_sun_world;
 
 static void VKBE_ClearSourceSunWorld(void)
@@ -118,13 +119,10 @@ static int VKBE_SourceSunWorldFaceOrder(const void *a, const void *b)
 		(x->mesh->vbofirstelement < y->mesh->vbofirstelement);
 }
 
-static qboolean VKBE_PrepareSourceSunWorld(const model_t *w)
+static qboolean VKBE_SourceSunWorldHasSky(const model_t *w)
 {
-	struct vk_sun_world_face *faces;
 	const msurface_t *surf;
-	struct vk_sun_world_chunk *ch = NULL;
-	unsigned int i, n = 0, verts = 0, end = 0;
-	qboolean sky = false;
+	int i;
 
 	if (!w || w->loadstate != MLS_LOADED || w->type != mod_brush ||
 		!(w->engineflags & MDLF_SOURCEBSP) || w->submodelof || !w->surfaces || !w->vbos)
@@ -132,10 +130,9 @@ static qboolean VKBE_PrepareSourceSunWorld(const model_t *w)
 	if (vk_sun_world.owner == w && vk_sun_world.surfaces == w->surfaces && vk_sun_world.vbos == w->vbos &&
 		vk_sun_world.first == w->firstmodelsurface && vk_sun_world.count == w->nummodelsurfaces &&
 		vk_sun_world.total == w->numsurfaces)
-		return vk_sun_world.nchunks != 0;
+		return vk_sun_world.sky;
 
 	VKBE_ClearSourceSunWorld();
-	vk_sun_world.generation++;
 	vk_sun_world.owner = w;
 	vk_sun_world.surfaces = w->surfaces;
 	vk_sun_world.vbos = w->vbos;
@@ -143,20 +140,35 @@ static qboolean VKBE_PrepareSourceSunWorld(const model_t *w)
 	vk_sun_world.count = w->nummodelsurfaces;
 	vk_sun_world.total = w->numsurfaces;
 	if (w->firstmodelsurface < 0 || w->firstmodelsurface > w->numsurfaces || w->nummodelsurfaces <= 0 ||
-		w->nummodelsurfaces > w->numsurfaces - w->firstmodelsurface || w->nummodelsurfaces > (int)VK_SUN_WORLD_MAX_FACES)
+		w->nummodelsurfaces > w->numsurfaces - w->firstmodelsurface)
 		return false;
 
-	// Match GL's sky prerequisite, scoped here to the world face slice.
+	// A skyname or an authored sun entity isn't enough: require actual sky
+	// in the static BSP before either the visible fallback or chunks can cast.
 	surf = w->surfaces + w->firstmodelsurface;
 	for (i = 0; i < w->nummodelsurfaces; ++i)
 		if (surf[i].flags & (SURF_DRAWSKY | SURF_DRAWSKYBOX))
 		{
-			sky = true;
+			vk_sun_world.sky = true;
 			break;
 		}
-	if (!sky)
-		return false;
+	return vk_sun_world.sky;
+}
 
+static qboolean VKBE_PrepareSourceSunWorld(const model_t *w)
+{
+	struct vk_sun_world_face *faces;
+	const msurface_t *surf;
+	struct vk_sun_world_chunk *ch = NULL;
+	unsigned int i, n = 0, verts = 0, end = 0;
+
+	if (!VKBE_SourceSunWorldHasSky(w) || w->nummodelsurfaces > (int)VK_SUN_WORLD_MAX_FACES)
+		return false;
+	if (vk_sun_world.prepared)
+		return vk_sun_world.nchunks != 0;
+	vk_sun_world.prepared = true;
+	vk_sun_world.generation++;
+	surf = w->surfaces + w->firstmodelsurface;
 	faces = BZF_Malloc(w->nummodelsurfaces * sizeof(*faces));
 	if (!faces)
 		return false;

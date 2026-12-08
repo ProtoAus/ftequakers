@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2254 — Separate world shadow control and live shadow mode switching
+
+**Problem.** The in-game Graphics panel predated shadow maps. A master switch forced a full shader reload, and on OpenGL a second reload reconciled the receiver sampler layout. Vulkan beta used `0` as its default instead of hard Off, and turning off BSP casting also suppressed prop shadows on sun-page maps.
+
+**Change.** Add Shadows, World shadows, and OpenGL Model casters under Lighting. `r_shadows -1` follows the renderer default; `0` is explicitly Off. Migrate saved legacy zeroes once, before autoexec and command-line overrides. Keep separate OpenGL receiver variants with bounded map and prop warm-up instead of invalidating all shaders. On Vulkan, gate static BSP casting separately from prop casting. Preserve the authored ambient floor, including black on a map with no split page; only replace baked direct sun on an authored cascade map with actual BSP depth. On page-only maps like Colinblaster shadow maps can occlude the baked direct page without relighting it. Baked lighting, the mover, protocol and qcbuild are unchanged.
+
+**Verified.** Built Linux x64 client/HL2 plugin, cross-built the Win64 client, compiled all three QC VMs, and validated the two changed embedded Vulkan programs. In a nested Wayland run, Colinblaster cast without the bright ring, and Canals' World Off dropped 199 BSP draws while retaining 60 prop draws. A matched 60 FPS OpenGL Colinblaster run on the release baseline and candidate measured 1,216 vs 17 ms worst frame on first 0-to-2, and 36 vs 17 ms on repeat enable; no switch-triggered shader reload remained. First use on other maps can still pay shader/atlas or caster costs. Tested saved legacy and explicit Off profiles separately.
+
 ## Patch 2251 — Optional Quake avatar and client Box3D wall crashes
 
 - Mount only the selected assets from the player's Quake rerelease (and optional CS:S effects). Support the avatar's pose adapters, a local orbit camera, clipped aftermath decals and a separate client physics clock. The stock avatar and player mover remain unchanged.

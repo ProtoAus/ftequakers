@@ -185,6 +185,9 @@ cvar_t	rate		= CVARAFD("rate", "200000", "_cl_rate"/*dp*/, CVAR_ARCHIVE | CVAR_U
 #ifndef QUAKETC
 static cvar_t cl_rate_migrated = CVARFD("cl_rate_migrated", "0", CVAR_ARCHIVE | CVAR_NOTFROMSERVER, "Whether the old World of Surf default rate has been migrated.");
 static qboolean cl_rate_migration_pending;
+static cvar_t cl_shadow_default_migrated = CVARFD("cl_shadow_default_migrated", "0", CVAR_ARCHIVE | CVAR_NOTFROMSERVER,
+	"Whether the old World of Surf renderer-default shadow value has been migrated.");
+static qboolean cl_shadow_default_migration_pending;
 cvar_t cl_quake_player = CVARFD("cl_quake_player", "0", CVAR_ARCHIVE | CVAR_NOTFROMSERVER,
 	"Use the local Quake remaster player assets (console: quake [on|off]).");
 
@@ -210,6 +213,18 @@ static void CL_MigrateRateDefault_f(void)
 	if (!strcmp(rate.string, "30000"))
 		Cvar_Set(&rate, rate.enginevalue);
 	cl_rate_migration_pending = true;
+}
+
+static void CL_MigrateShadowDefault_f(void)
+{
+	extern cvar_t r_shadows;
+	if (Cmd_FromGamecode() || Cmd_IsInsecure() || cl_shadow_default_migrated.ival ||
+	    cl_shadow_default_migration_pending || Q_strcasecmp(FS_GamedirWireName(FS_GetGamedir(true)), "ftesurf"))
+		return;
+	// Configs saved 0 even if untouched. It meant default (not hard Off) on Vulkan.
+	if (r_shadows.value == 0)
+		Cvar_Set(&r_shadows, "-1");
+	cl_shadow_default_migration_pending = true;
 }
 #endif
 static cvar_t	drate		= CVARFD("drate",		"3000000",	CVAR_ARCHIVE | CVAR_USERINFO, "A rough measure of the bandwidth to try to use while downloading (in bytes per second).");		// :)
@@ -6388,6 +6403,8 @@ void CL_Init (void)
 #ifndef QUAKETC
 	Cvar_Register (&cl_rate_migrated,			cl_controlgroup);
 	Cmd_AddCommand ("cl_migrateratedefault", CL_MigrateRateDefault_f);
+	Cvar_Register(&cl_shadow_default_migrated, "client console variables");
+	Cmd_AddCommand ("cl_migrateshadowdefault", CL_MigrateShadowDefault_f);
 #endif
 	Cvar_Register (&drate,						cl_controlgroup);
 	Cvar_Register (&msg,						cl_controlgroup);
@@ -8544,7 +8561,7 @@ void CL_ExecInitialConfigs(char *resetcommand, qboolean fullvidrestart)
 		// After the saved profile; autoexec and final +set overrides win.
 		// Custom quake.rc/hexen.rc paths keep control of their own config order.
 		if (!Q_strcasecmp(FS_GamedirWireName(FS_GetGamedir(true)), "ftesurf"))
-			Cbuf_AddText ("cl_migrateratedefault\n", RESTRICT_LOCAL);
+			Cbuf_AddText ("cl_migrateratedefault\ncl_migrateshadowdefault\n", RESTRICT_LOCAL);
 		if ((def != FDEPTH_MISSING || cfgdef != FDEPTH_MISSING) && !FS_FileIsAddonOnly("autoexec.cfg"))
 			Cbuf_AddText ("exec autoexec.cfg\n", RESTRICT_LOCAL);
 	}
@@ -8586,6 +8603,11 @@ void CL_ExecInitialConfigs(char *resetcommand, qboolean fullvidrestart)
 		// Mark the archive after startup's dirty-state reset, for normal autosave.
 		Cvar_Set(&cl_rate_migrated, "1");
 		cl_rate_migration_pending = false;
+	}
+	if (cl_shadow_default_migration_pending)
+	{
+		Cvar_Set(&cl_shadow_default_migrated, "1");
+		cl_shadow_default_migration_pending = false;
 	}
 #endif
 

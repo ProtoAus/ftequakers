@@ -27,10 +27,9 @@ vec3 SourceLightmapTexel(sampler2D s, vec2 c)
 #ifdef SOURCE_PROP_SUN
 vec3 SourceSunFloorLight(vec3 baked, vec3 floorRGB, vec3 scale, float overbright, float visibility)
 {
-	// GL's no-page path operates in lightmap storage (display) space.
-	vec3 floorLight = floorRGB * scale / overbright;
-	if (dot(floorLight, vec3(1.0)) <= 0.0)
-		return baked;
+	// The caller selected authored floor mode, where black is a valid floor.
+	// GL's no-page blend operates in lightmap storage (display) space.
+	vec3 floorLight = max(floorRGB * scale / overbright, vec3(0.0));
 	const vec3 luma = vec3(0.2126, 0.7152, 0.0722);
 	float lightLuma = dot(baked, luma), floorLuma = dot(floorLight, luma);
 	if (lightLuma <= floorLuma)

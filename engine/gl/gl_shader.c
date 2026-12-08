@@ -175,7 +175,7 @@ static int glslwarm_count;
 static qboolean glslwarm_loaded, glslwarm_dirty;
 static void GLSLWarm_Header(char *out, size_t outsize)
 {	//the version and every permutation bit: another build's layout is ignored, not misread
-	Q_snprintfz(out, outsize, "glslwarm 1 %x %x %x %x %x %x %x %x %x %x %x", PERMUTATIONS, PERMUTATION_BUMPMAP,
+	Q_snprintfz(out, outsize, "glslwarm 1 %x %x %x %x %x %x %x %x %x %x %x", PERMUTATION_FAKESHADOWS, PERMUTATION_BUMPMAP,
 		PERMUTATION_FULLBRIGHT, PERMUTATION_UPPERLOWER, PERMUTATION_REFLECTCUBEMASK, PERMUTATION_SKELETAL, PERMUTATION_FOG,
 		PERMUTATION_FRAMEBLEND, PERMUTATION_LIGHTSTYLES, PERMUTATION_VC, PERMUTATION_INSTANCED);
 }
@@ -2191,7 +2191,8 @@ static struct
 	{"FRAMEBLEND", PERMUTATION_FRAMEBLEND},
 	{"LIGHTSTYLED", PERMUTATION_LIGHTSTYLES},
 	{"VC", PERMUTATION_VC},	//nettest: baked static-prop per-vertex colour multiplier
-	{"INSTANCED", PERMUTATION_INSTANCED}	//FTESurf Patch 831
+	{"INSTANCED", PERMUTATION_INSTANCED},	//FTESurf Patch 831
+	{"FAKESHADOWS", PERMUTATION_FAKESHADOWS}
 };
 #define MAXMODIFIERS 64
 
@@ -2240,15 +2241,14 @@ struct programpermu_s *Shader_LoadPermutation(program_t *prog, unsigned int p)
 	if (r_glsl_pbr.ival)
 		Q_strlcatfz(defines, &offset, sizeof(defines), "#define PBR\n");
 #ifdef RTLIGHTS
-	if (r_fakeshadows)
+	if (p & PERMUTATION_FAKESHADOWS)
 	{
-		Q_strlcatfz(defines, &offset, sizeof(defines), "#define FAKESHADOWS\n%s",
+		Q_strlcatfz(defines, &offset, sizeof(defines), "%s",
 #ifdef GLQUAKE
 				gl_config.arb_shadow?"#define USE_ARB_SHADOW\n":
 #endif
 				"");
-		//nettest: contact-shadow gap fade constant (sys/pcf.h reads it) driven by the live
-		//cvar value; changes take effect on the next shader flush (vid_reload / r_shadows toggle).
+		// Contact-shadow gap fade used by sys/pcf.h; its cvar invalidates this constant.
 		Q_strlcatfz(defines, &offset, sizeof(defines), "#define r_shadows_throwfade %f\n", r_shadows_throwfade.value);
 		//nettest: world-space env_sun direction (toward the sun) for the model N-dot-L "sun shade"
 		//in defaultskin.glsl.  r_sun_dir is CVAR_SHADERSYSTEM so its per-map change flushes shaders
@@ -2395,28 +2395,23 @@ qboolean Shader_PermutationEnabled(unsigned int bit)
 		return gl_load24bit.ival;
 	if (bit == PERMUTATION_BUMPMAP)
 		return r_loadbumpmapping;
+	if (bit == PERMUTATION_FAKESHADOWS)
+	{
+#ifdef RTLIGHTS
+		return Sh_CanFakeShadows();
+#else
+		return false;
+#endif
+	}
 	return true;
 }
 qboolean Com_PermuOrFloatArgument(const char *shadername, char *arg, size_t arglen, float def)
 {
 	extern cvar_t gl_specular;
-	extern cvar_t r_shadows;	//nettest: see FAKESHADOWS below
 	size_t p;
 	//load-time-only permutations...
 	if (arglen == 8 && !strncmp("SPECULAR", arg, arglen) && gl_specular.value)
 		return true;
-#ifdef RTLIGHTS
-	//nettest: also accept the CVAR intent, not just the live global.  r_fakeshadows only flips true
-	//once the shadow-settings check runs in a rendered 3D frame (gl_shadow.c), so a cold start
-	//straight into a map (+map / cl_launchintogame) parses every world program's "!!samps
-	//=FAKESHADOWS shadowmap" while the global is still false -> no s_shadowmap uniform -> when the
-	//FAKESHADOWS define later reaches the permutation (injection or !!permu force-define) the GLSL
-	//dies with C1503 "undefined variable s_shadowmap" (seen on the hl2 plugin's vmt/lightmapped).
-	//Declaring the sampler whenever fake shadows COULD enable is free: nothing binds it and all
-	//usage stays behind #ifdef FAKESHADOWS.
-	if (arglen == 11 && !strncmp("FAKESHADOWS", arg, arglen) && (r_fakeshadows || r_shadows.value == 2))
-		return true;
-#endif
 	if ((arglen==5||arglen==6) && !strncmp("DELUXE", arg, arglen) && r_deluxemapping && Shader_PermutationEnabled(PERMUTATION_BUMPMAP))
 		return true;
 	if (arglen == 13 && !strncmp("OFFSETMAPPING", arg, arglen) && r_glsl_offsetmapping.ival)
@@ -2835,7 +2830,6 @@ static qboolean Shader_LoadPermutations(char *name, program_t *prog, char *scrip
 				if (strncmp("DELUX", script, end - script))
 				if (strncmp("OFFSETMAPPING", script, end - script))
 				if (strncmp("RELIEFMAPPING", script, end - script))
-				if (strncmp("FAKESHADOWS", script, end - script))
 				if (strncmp("NOFOG", script, end - script))			//nettest: the VMT programs declare NOFOG/AMBIENTCUBE as compile-time #defines (via #define injection), not bitmask permutations — recognise + skip like TESS/SPECULAR above
 				if (strncmp("AMBIENTCUBE", script, end - script))
 					Con_DLPrintf(2, "Unknown pemutation in glsl program %s\n", name);	//nettest: demote to developer 2 — this is about the bitmask permu table, not actual rendering, so it's spammy-but-benign
@@ -6174,10 +6168,10 @@ static unsigned int MapReady_TexBits(const texnums_t *tn)
 		tp |= PERMUTATION_REFLECTCUBEMASK;
 	return tp;
 }
-static void MapReady_Predict(double deadline, qboolean withfog, qboolean secondary)
+static void MapReady_Predict(double deadline, qboolean withfog, qboolean secondary, unsigned int shadowbit, qboolean shadowonly)
 {
 	unsigned int seen[(PERMUTATIONS + 31) / 32];
-	unsigned int i, j, tp;
+	unsigned int i, j, tp, perm;
 	shader_t *s;
 	program_t *prog;
 	for (i = 0; i < (unsigned int)r_numshaders; i++)
@@ -6193,19 +6187,21 @@ static void MapReady_Predict(double deadline, qboolean withfog, qboolean seconda
 		}
 		else if (withfog)
 			tp |= PERMUTATION_FOG;
-		if (!tp)
-			continue;	//permutation 0: compiled with the program
 		for (j = 0; j <= (unsigned int)s->numpasses && j <= SHADER_PASS_MAX; j++)
 		{
 			prog = j ? s->passes[j-1].prog : s->prog;
-			if (!prog || !prog->name || !prog->permu[0])
+			if (!prog || !prog->name || !prog->permu[0] ||
+				(shadowonly && !(prog->supportedpermutations & PERMUTATION_FAKESHADOWS)))
 				continue;
+			perm = (tp | shadowbit) & prog->supportedpermutations;
+			if (!perm)
+				continue;	//permutation 0: compiled with the program
 			mapready.pred++;
 			memset(seen, 0, sizeof(seen));
-			MapReady_WarmPerm(prog, tp & prog->supportedpermutations, seen, deadline, 3);
-			if (mapready.trace && (tp & prog->supportedpermutations))
+			MapReady_WarmPerm(prog, perm, seen, deadline, 3);
+			if (mapready.trace)
 				Con_Printf("mapready trace: predict%s %x of %x %s for %s\n", secondary ? " (second)" : "",
-					tp & prog->supportedpermutations, prog->supportedpermutations, prog->name, s->name);
+					perm, prog->supportedpermutations, prog->name, s->name);
 		}
 	}
 }
@@ -6217,22 +6213,33 @@ static void MapReady_Predict(double deadline, qboolean withfog, qboolean seconda
 static void GLSLWarm_PropShader(void *ctx, shader_t *s, texnums_t *skin)
 {
 	unsigned int seen[(PERMUTATIONS + 31) / 32];
-	unsigned int bits = *(unsigned int*)ctx, tp, j;
+	unsigned int bits = *(unsigned int*)ctx, tp, j, perm;
 	program_t *prog;
 	tp = bits | MapReady_TexBits(skin ? skin : s->defaulttextures);
+#ifdef RTLIGHTS
+	if (r_fakeshadows)
+		tp |= PERMUTATION_FAKESHADOWS;
+#endif
 	if (r_refdef.globalfog.density && !s->materialnofog)
 		tp |= PERMUTATION_FOG;
 	for (j = 0; j <= (unsigned int)s->numpasses && j <= SHADER_PASS_MAX; j++)
 	{
 		prog = j ? s->passes[j-1].prog : s->prog;
-		if (!prog || !prog->name || !prog->permu[0] || !(tp & prog->supportedpermutations))
+		if (!prog || !prog->name || !prog->permu[0])
 			continue;
-		mapready.prop++;
+		perm = tp & prog->supportedpermutations;
 		memset(seen, 0, sizeof(seen));
-		MapReady_WarmPerm(prog, tp & prog->supportedpermutations, seen, mapready.propdeadline, 4);
-		if (mapready.trace)
-			Con_Printf("mapready trace: prop %x of %x %s for %s\n", tp & prog->supportedpermutations, prog->supportedpermutations,
-				prog->name, s->name);
+		if (perm)
+		{
+			mapready.prop++;
+			MapReady_WarmPerm(prog, perm, seen, mapready.propdeadline, 4);
+			if (mapready.trace)
+				Con_Printf("mapready trace: prop %x of %x %s for %s\n", perm, prog->supportedpermutations,
+					prog->name, s->name);
+		}
+		// The material prediction lacks the VC/instancing bits of the actual prop.
+		if ((prog->supportedpermutations & PERMUTATION_FAKESHADOWS) && Sys_DoubleTime() < mapready.propdeadline)
+			MapReady_WarmPerm(prog, perm ^ PERMUTATION_FAKESHADOWS, seen, mapready.propdeadline, 3);
 	}
 }
 #define PLUGMAPREADY_VC			1	//plugins/plugin.h, FTESurfMapReady/1
@@ -6391,9 +6398,17 @@ void GLSLWarm_MapActive(void)
 			{
 				double pdeadline = deadline + bound(0, r_mapready_predict.value, 10);
 				qboolean airfog = mapready.fogged && cl.fog[FOGTYPE_AIR].density;
-				MapReady_Predict(pdeadline, airfog, false);
+				unsigned int shadowbit = 0;
+#ifdef RTLIGHTS
+				if (r_fakeshadows)
+					shadowbit = PERMUTATION_FAKESHADOWS;
+#endif
+				MapReady_Predict(pdeadline, airfog, false, shadowbit, false);
 				if (mapready.fogged)
-					MapReady_Predict(pdeadline, !airfog, true);
+					MapReady_Predict(pdeadline, !airfog, true, shadowbit, false);
+				// Warm the other shadow mode only with time left in the existing budget.
+				if (Sys_DoubleTime() < pdeadline && Shader_PermutationEnabled(PERMUTATION_FAKESHADOWS))
+					MapReady_Predict(pdeadline, airfog, false, shadowbit ^ PERMUTATION_FAKESHADOWS, true);
 			}
 			// Diagnostic only, after the compile passes so printing cannot spend
 			// the budget that selected the ready permutations.

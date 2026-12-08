@@ -394,6 +394,8 @@ enum{
 	#define PERMUTATION_INSTANCED		(1u<<PERMUTATION_BIT_INSTANCED)
 	PERMUTATION_BIT_INSTANCED,			//FTESurf Patch 831: one draw for a run of identical props, each prop's data from s_instdata
 
+	#define PERMUTATION_FAKESHADOWS (1u<<PERMUTATION_BIT_FAKESHADOWS)
+	PERMUTATION_BIT_FAKESHADOWS,			//GL receiver only; do not change the existing warm-list bit assignments
 	PERMUTATION_BIT_MAX
 };
 #define PERMUTATIONS				(1u<<PERMUTATION_BIT_MAX)
@@ -1193,9 +1195,9 @@ void Sh_DrawLights(qbyte *vis);
 void Sh_GenerateFakeShadows(void);
 void Sh_NestedViewDone(void);	//FTESurf Patch 2145: the main view's sun cascades again after a portal's view
 int Sh_FakeShadowFilter(int visedictindex);	//nettest P110: 1 = this visedict casts into the atlas cell currently being rendered. Always 1 outside the fake-shadow pass.
-#ifdef RTLIGHTS
 void Sh_CheckSettings(void);
-#endif
+qboolean Sh_CanFakeShadows(void);
+void Sh_ShadowModeChanged(cvar_t *var);
 void SH_FreeShadowMesh(struct shadowmesh_s *sm);
 //frees all memory
 void Sh_Shutdown(void);

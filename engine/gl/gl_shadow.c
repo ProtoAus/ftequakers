@@ -128,6 +128,7 @@ cvar_t r_shadows_sunlm						= CVARD("r_shadows_sunlm", "0 0 0", "FTESurf Patch 1
 cvar_t r_shadows_sundir					= CVARD("r_shadows_sundir", "0 0 -1", "FTESurf Patch 1781: the direction the sun's light travels as the map's lightmap was baked with it (set with r_shadows_sunlm by the hl2 plugin): the live sun's N.L.");
 cvar_t r_shadows_vhvsun					= CVARD("r_shadows_vhvsun", "0 0 0", "FTESurf Patch 1780: on a Strata map, the linear sun a static prop's baked vertex light gains per unit of its .vhv alpha (Strata bakes the sun's direct share there for its cascades to shadow), added where the cascades leave it lit. 0 0 0 = none. The game sets it per map (vbsp_vhvsun x light_environment's sun).");
 cvar_t r_shadows_sunfloor					= CVARD("r_shadows_sunfloor", "0 0 0", "FTESurf Patch 1732: on a map whose lightmap already holds the sun's shadows (Strata env_cascade_light), the lightmap level (sRGB) a dynamic shadow brings a sunlit texel down to -- the sky's ambient share; baked shade below it is left alone. 0 0 0 = off: shadows multiply by r_shadows_color. The game sets it per map.");
+static cvar_t r_shadows_cascade_authored = CVARD("r_shadows_cascade_authored", "0", "Set per map by the game when a Source cascade and its baked environment light are authored, even with black ambient.");
 //FTESurf Patch 2230: a map whose lightmap the cascades take the sun out of -- Strata's env_cascade_light (the game's
 //r_shadows_sunfloor) or a baked direct-sun page (the plugin's r_shadows_sunlm). There the world casts and no long throw
 //fades; elsewhere the lightmap holds the world's shadows and only models cast.
@@ -140,7 +141,7 @@ static qboolean Sh_SunBakedMap(void)
 	return r_shadows_sunfloor.vec4[0] + r_shadows_sunfloor.vec4[1] + r_shadows_sunfloor.vec4[2] > 0 ||
 		r_shadows_sunlm.vec4[0] + r_shadows_sunlm.vec4[1] + r_shadows_sunlm.vec4[2] > 0;
 }
-cvar_t r_shadows_throwfade					= CVARD("r_shadows_throwfade", "0.06", "r_shadows 2 contact-shadow gap fade: fraction of the ortho shadow depth beyond which a caster stops shadowing (stops shadows leaking through floors). Higher = longer reach; 0 = off.");
+cvar_t r_shadows_throwfade					= CVARFD("r_shadows_throwfade", "0.06", CVAR_SHADERSYSTEM, "r_shadows 2 contact-shadow gap fade: fraction of the ortho shadow depth beyond which a caster stops shadowing (stops shadows leaking through floors). Higher = longer reach; 0 = off.");
 //nettest Phase-0 (caster sun-visibility gate) -------------------------------------------------------
 //The fake-SUN pass renders EVERY caster into the sun map regardless of whether the sun actually lights
 //it, so a prop/player standing in baked shade still stamps a hard sun shadow onto nearby props (and
@@ -3766,7 +3767,7 @@ qboolean Sh_LiveSunExpected(void)
 {
 	return r_shadows_livefold.ival && Sh_LiveSunCascades();
 }
-static cvar_t r_shadows_worldcast = CVARD("r_shadows_worldcast", "1", "FTESurf Patch 1765: on a Source map the r_shadows 2 sun cascades draw the world's opaque faces as well as models, as Strata's do (the lightmap holds only a coarse blur of the world's sun shadows). 0 = models only (cheaper).");
+static cvar_t r_shadows_worldcast = CVARFD("r_shadows_worldcast", "1", CVAR_ARCHIVE, "Allow static Source BSP geometry to cast into eligible sun cascades. 0 leaves supported entity casters and baked shadows alone.");
 static const model_t *sh_sunworldmodel;
 static const msurface_t *sh_sunworldsurfaces;	//the model's surface array it was built from (a reload reallocates it)
 static int sh_sunworldnumsurfaces;
@@ -4470,7 +4471,7 @@ static qboolean Sh_GenerateCascadeAtlas(dlight_t *l, int cascades, int txsize, i
 	{
 		extern cvar_t r_capturelog;
 		if (r_capturelog.ival && !r_refdef.recurse)
-			Con_Printf("[capture] GL shadow cascades=%i atlas=%i redraw=%x\n", cascades, txsize, due);
+			Con_Printf("[capture] GL shadow cascades=%i atlas=%i redraw=%x world-cast=%i\n", cascades, txsize, due, worldcast);
 	}
 	return true;
 }
@@ -7194,6 +7195,23 @@ void Com_ParseVector(char *str, vec3_t out)
 	out[2] = atof(com_token);
 }
 
+qboolean Sh_CanFakeShadows(void)
+{
+#ifdef GLQUAKE
+	return qrenderer == QR_OPENGL && gl_config.arb_shader_objects &&
+		gl_config.ext_framebuffer_objects && gl_config.arb_depth_texture;
+#else
+	return false;
+#endif
+}
+
+void Sh_ShadowModeChanged(cvar_t *var)
+{
+	r_fakeshadows = Sh_CanFakeShadows() && var->value == 2;
+	// Vulkan owns its Source atlas and has no blob-shadow renderer.
+	r_blobshadows = (qrenderer != QR_VULKAN && !r_fakeshadows && var->value > 0) ? min(1.0f, var->value) : 0;
+}
+
 void Sh_CheckSettings(void)
 {
 	extern cvar_t r_shadows;
@@ -7220,7 +7238,7 @@ void Sh_CheckSettings(void)
 #ifdef GLQUAKE
 	case QR_OPENGL:
 		canshadowless = gl_config.arb_shader_objects || !gl_config_nofixedfunc; //falls back to crappy texture env
-		if (gl_config.arb_shader_objects && gl_config.ext_framebuffer_objects && gl_config.arb_depth_texture)// && gl_config.arb_shadow)
+		if (Sh_CanFakeShadows())
 			cansmap = true;
 		else if ((r_shadow_realtime_world_shadows.ival || r_shadow_realtime_dlight_shadows.ival) && r_shadow_shadowmapping.ival)
 		{
@@ -7297,14 +7315,8 @@ void Sh_CheckSettings(void)
 		}
 	}
 
-	cansmap = cansmap && (r_shadows.value == 2);
-	if (r_fakeshadows != cansmap)
-	{
-		r_fakeshadows = cansmap;
-		Shader_NeedReload(false);
-	}
-	// The legacy path takes an opacity, not a mode number.
-	r_blobshadows = (!r_fakeshadows && r_shadows.value > 0) ? min(1.0f, r_shadows.value) : 0;
+	// Also refresh on renderer init, where capabilities can change with no cvar write.
+	Sh_ShadowModeChanged(&r_shadows);
 }
 
 void Sh_CalcPointLight(vec3_t point, vec3_t light)
@@ -7492,7 +7504,6 @@ void Sh_DrawLights(qbyte *vis)
 	dlight_t *dl;
 	int i;
 	unsigned int ignoreflags;
-	extern cvar_t r_shadows;
 
 	if (r_shadow_realtime_world.modified ||
 		r_shadow_realtime_world_shadows.modified ||
@@ -7500,7 +7511,7 @@ void Sh_DrawLights(qbyte *vis)
 		r_source_rtlights.modified ||
 		r_shadow_realtime_dlight.modified ||
 		r_shadow_realtime_dlight_shadows.modified ||
-		r_shadow_shadowmapping.modified || r_shadows.modified ||
+		r_shadow_shadowmapping.modified ||
 		r_shadow_raytrace.modified)
 	{
 		r_shadow_realtime_world.modified =
@@ -7508,7 +7519,6 @@ void Sh_DrawLights(qbyte *vis)
 		r_shadow_realtime_dlight.modified =
 		r_shadow_realtime_dlight_shadows.modified =
 		r_shadow_shadowmapping.modified =
-		r_shadows.modified =
 		r_shadow_raytrace.modified =
 				false;
 		Sh_CheckSettings();
@@ -7685,6 +7695,7 @@ void Sh_RegisterCvars(void)
 	Cvar_Register (&r_shadows_throwfade,				REALTIMELIGHTING);
 	Cvar_Register (&r_shadows_color,					REALTIMELIGHTING);	//FTESurf Patch 1732
 	Cvar_Register (&r_shadows_sunfloor,					REALTIMELIGHTING);	//FTESurf Patch 1732
+	Cvar_Register (&r_shadows_cascade_authored,			REALTIMELIGHTING);
 	Cvar_Register (&r_shadows_vhvsun,					REALTIMELIGHTING);	//FTESurf Patch 1780
 	Cvar_Register (&r_shadows_sunlm,					REALTIMELIGHTING);	//FTESurf Patch 1781
 	Cvar_Register (&r_shadows_sundir,					REALTIMELIGHTING);	//FTESurf Patch 1781

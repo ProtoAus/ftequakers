@@ -5,7 +5,7 @@ layout(std140, binding=1) uniform source_sun_view
 {
 	mat4 sun_clip[4];
 	vec4 sun_rect[4];
-	vec4 sun_colour; // w: ordinary=0, split-page=1, floor-only=2 (rgb is the raw floor)
+	vec4 sun_colour; // w: ordinary=0, live split sun=1, floor-only=2 (rgb is the raw floor), baked sun only=3
 	vec4 sun_reach; // r_shadows_throwfade scaled to each cascade's depth range
 	vec4 sun_direct; // xyz: light direction toward sun; w: authored-sun gate
 };
@@ -132,6 +132,8 @@ float SourceSunNear()
 // weight before mixing in the live one, and gates by the unweighted bake.
 float SourceSunBakedWeight(float baked, float rnm)
 {
+	if (sun_colour.w == 3.0)
+		return baked * rnm * PropSunVisibility(); // Occlude direct light, never replace it.
 	if (sun_colour.w != 1.0)
 		return baked * rnm;
 	vec4 clip = sun_clip[3] * vec4(prop_sun_worldpos, 1.0);
