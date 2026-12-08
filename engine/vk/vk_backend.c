@@ -6455,11 +6455,14 @@ static void VKBE_RT_Purge_Cube(void *ptr)
 		vkDestroyImageView(vk.device, ctx->face[f].iv[0], vkallocationcb);
 		vkDestroyImageView(vk.device, ctx->face[f].iv[1], vkallocationcb);
 	}
+	// The cube creates these samplers itself, not from the shared image sampler cache.
+	vkDestroySampler(vk.device, ctx->depth.sampler, NULL);
+	vkDestroySampler(vk.device, ctx->colour.sampler, NULL);
 	VK_DestroyVkTexture(&ctx->depth);
 	VK_DestroyVkTexture(&ctx->colour);
 }
 //generate a cubemap-compatible 2d array, set up 6 render targets that render to their own views
-void VKBE_RT_Gen_Cube(struct vk_rendertarg_cube *targ, uint32_t size, qboolean clear)
+void VKBE_RT_Gen_Cube(struct vk_rendertarg_cube *targ, uint32_t size)
 {
 	VkImageCreateInfo colour_imginfo = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
 	VkImageCreateInfo depth_imginfo;
@@ -6467,20 +6470,8 @@ void VKBE_RT_Gen_Cube(struct vk_rendertarg_cube *targ, uint32_t size, qboolean c
 	uint32_t f;
 	static VkClearValue clearvalues[2];
 
-	if (targ->size == size && !clear)
-		return;	//no work to do.
-
-	for (f = 0; f < 6; f++)
-	{
-		if (clear)
-			targ->face[f].restartinfo.renderPass = VK_GetRenderPass(RP_FULLCLEAR|targ->face[f].rpassflags);
-		else
-			targ->face[f].restartinfo.renderPass = VK_GetRenderPass(RP_DEPTHCLEAR|targ->face[f].rpassflags);	//don't care
-		targ->face[f].restartinfo.clearValueCount = 2;
-	}
-
 	if (targ->size == size)
-		return;	//no work to do.
+		return;
 
 	if (targ->size)
 	{	//schedule the old one to be destroyed at the end of the current frame. DIE OLD ONE, DIE!
@@ -6501,6 +6492,7 @@ void VKBE_RT_Gen_Cube(struct vk_rendertarg_cube *targ, uint32_t size, qboolean c
 	}
 
 	targ->size = size;
+	targ->q_colour.status = size ? TEX_LOADED : TEX_NOTLOADED;
 	if (!size)
 		return;
 
@@ -6512,6 +6504,7 @@ void VKBE_RT_Gen_Cube(struct vk_rendertarg_cube *targ, uint32_t size, qboolean c
 	colour_imginfo.imageType = VK_IMAGE_TYPE_2D;
 	colour_imginfo.extent.width = size;
 	colour_imginfo.extent.height = size;
+	colour_imginfo.extent.depth = 1;
 	colour_imginfo.mipLevels = 1;
 	colour_imginfo.arrayLayers = 6;
 	colour_imginfo.samples = VK_SAMPLE_COUNT_1_BIT;
@@ -6588,6 +6581,9 @@ void VKBE_RT_Gen_Cube(struct vk_rendertarg_cube *targ, uint32_t size, qboolean c
 	for (f = 0; f < 6; f++)
 	{
 		targ->face[f].width = targ->face[f].height = size;
+		targ->face[f].rpassflags = RP_RGBA8;
+		targ->face[f].cubeface = f + 1;
+		targ->face[f].colour.image = targ->colour.image;	//borrowed layer of the cube image
 
 		//per-face view for the framebuffer
 		{
@@ -6708,6 +6704,17 @@ void VKBE_RT_Begin(struct vk_rendertarg *targ)
 		vkCmdWriteTimestamp(targ->cbuf, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, vk.frame->profilepool, 2);
 	}
 	begin = targ->restartinfo;
+	if (targ->cubeface)
+	{
+		// Each capture replaces the whole layer. Wait for earlier sampling and
+		// attachment writes before the clear pass discards the old contents.
+		const VkPipelineStageFlags attachments = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+			VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+		vkCmdPipelineBarrier(targ->cbuf, attachments | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+			attachments, 0, 0, NULL, 0, NULL, 0, NULL);
+		begin.renderPass = VK_GetRenderPass(RP_FULLCLEAR | targ->rpassflags);
+		begin.clearValueCount = 2;
+	}
 	if (BE_RTSampledColour(targ) && !(targ->rpassflags & RP_MULTISAMPLE))
 	{
 		const VkPipelineStageFlags attachment = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
@@ -6776,6 +6783,19 @@ void VKBE_RT_End(struct vk_rendertarg *targ)
 #else
 	shaderstate.rc.activepipeline = VK_NULL_HANDLE;
 	vkCmdEndRenderPass(targ->cbuf);
+	if (targ->cubeface)
+	{
+		VkImageMemoryBarrier barrier = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+		barrier.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+		barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+		barrier.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+		barrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+		barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		barrier.image = targ->colour.image;
+		barrier.subresourceRange = (VkImageSubresourceRange){VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, targ->cubeface - 1, 1};
+		vkCmdPipelineBarrier(targ->cbuf, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+			VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, NULL, 0, NULL, 1, &barrier);
+	}
 	if (BE_RTSampledColour(targ))
 	{
 		// MSAA's resolve attachment already has this final layout in the

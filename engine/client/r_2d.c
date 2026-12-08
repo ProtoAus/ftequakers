@@ -753,6 +753,40 @@ void R2D_Image(float x, float y, float w, float h, float s1, float t1, float s2,
 	draw_mesh.numvertexes += 4;
 	draw_mesh.numindexes += 6;
 }
+void R2D_ProjectionImage(float x, float y, float w, float h, float vieww, float viewh, mpic_t *pic)
+{
+	float s1, s2, t1, t2;
+
+	if (r_projection.ival == PROJ_EQUIRECTANGULAR)
+	{
+		// Keep the VR screenshot's [0,1] coordinates.
+		s1 = 0;
+		s2 = t1 = 1;
+		t2 = 0;
+	}
+	else
+	{
+		float u = 0.5f, v = 0.5f;
+		if (r_projection.ival == PROJ_PANORAMA)
+			v = viewh / vieww * ffov.value / 90;
+		else if (vieww > viewh)
+			v *= viewh / vieww;
+		else
+			u *= vieww / viewh;
+		s1 = -u;
+		s2 = u;
+		t1 = v;
+		t2 = -v;
+	}
+
+	// The faces must keep their normal cubemap orientation. Mirror the final
+	// lookup horizontally, not each face (which would leave its seams mismatched).
+	if (r_xflip.ival)
+		R2D_Image(x, y, w, h, s2, t1, s1, t2, pic);
+	else
+		R2D_Image(x, y, w, h, s1, t1, s2, t2, pic);
+}
+
 void R2D_Image2dQuad(vec2_t const*points, vec2_t const*texcoords, vec4_t const*rgba, mpic_t *pic)
 {
 	int i;

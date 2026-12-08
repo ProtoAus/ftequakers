@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2239 — Mirror nonlinear world projections (client renderer)
+
+**Problem.** `r_mirrorworld` (also `leftisright`) flipped each cube face in place before `r_projection` sampled the cube, leaving its faces in the wrong positions for a reflected view. Vulkan also treated the generated cubemap as unloaded and sampled black; directly binding it exposed invalid face layouts and leaked cube resources.
+
+**Change.** Keep cubemap faces unmirrored and reverse the final projection's horizontal texture coordinates, on both renderers. Perspective and HUD rendering are unchanged. Vulkan now clears and transitions each projected cube layer, initializes skipped faces before first sampling, uses the correct image extent and framebuffer format, and frees the cube and its samplers after outstanding draws. Scaled projections fill and close their scene target before post-processing.
+
+**Verified.** Native Linux x64 on nested Wayland. Compared modes 1–6 to software horizontal reflections on OpenGL and Vulkan (under 1/255 mean RGB error); mirror-off OpenGL and perspective controls stayed unchanged. Vulkan core and synchronization validation reported no errors through fresh partial-cube allocation, output resize, change to 0.75 render scale, projection changes and teardown. The scaled panorama also matched its software reflection. Windows and physical-display verification remain owner checks.
+
 ## Patch 2238 — Independent presenter FPS cap for LateWarp 2 (Wayland OpenGL)
 
 **Problem.** `cl_maxfps` caps new game frames, not the separate LateWarp 2 presenter. The presenter could wait for compositor callbacks or run unpaced, but neither let players leave a margin below a FreeSync display's refresh ceiling.

@@ -833,7 +833,7 @@ static void R_SetupGL (const float eyematrix[12]/*can be null*/, const vec4_t fo
 				fov_u = fov_y / 2;
 			}
 
-			if (r_xflip.ival)
+			if (r_xflip.ival && !(r_refdef.flags & RDF_FISHEYE))
 			{
 				float t = fov_l;
 				fov_l = fov_r;
@@ -2978,11 +2978,9 @@ qboolean R_RenderScene_Cubemap(void)
 		}
 	}
 
+	r_refdef.flags |= RDF_FISHEYE;
 	if (usefbo)
-	{
-		r_refdef.flags |= RDF_FISHEYE;
 		vid.fbpwidth = vid.fbpheight = cmapsize;
-	}
 
 	//FIXME: gl_max_size
 
@@ -3112,28 +3110,7 @@ qboolean R_RenderScene_Cubemap(void)
 	qglPushMatrix();
 	qglLoadIdentity ();
 */
-	// draw it through the shader
-	if (r_projection.ival == PROJ_EQUIRECTANGULAR)
-	{
-		//note vr screenshots have requirements here
-		R2D_Image(dx, dy, dw, dh, 0, 1, 1, 0, shader);
-	}
-	else if (r_projection.ival == PROJ_PANORAMA)
-	{
-		float saspect = .5;
-		float taspect = vrect.height / vrect.width * ffov.value / 90;//(0.5 * vrect.width) / vrect.height;
-		R2D_Image(dx, dy, dw, dh, -saspect, taspect, saspect, -taspect, shader);
-	}
-	else if (vrect.width > vrect.height)
-	{
-		float aspect = (0.5 * vrect.height) / vrect.width;
-		R2D_Image(dx, dy, dw, dh, -0.5, aspect, 0.5, -aspect, shader);
-	}
-	else
-	{
-		float aspect = (0.5 * vrect.width) / vrect.height;
-		R2D_Image(dx, dy, dw, dh, -aspect, 0.5, aspect, -0.5, shader);
-	}
+	R2D_ProjectionImage(dx, dy, dw, dh, vrect.width, vrect.height, shader);
 
 	if (R2D_Flush)
 		R2D_Flush();

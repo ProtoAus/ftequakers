@@ -2824,7 +2824,7 @@ void VK_SetupViewPortProjection(qboolean flipy, const float eyematrix[12], const
 			fov_u = fov_y / 2;
 		}
 
-		if (r_xflip.ival)
+		if (r_xflip.ival && !(r_refdef.flags & RDF_FISHEYE))
 		{
 			float t = fov_l;
 			fov_l = fov_r;
@@ -2846,9 +2846,8 @@ void VK_SetupViewPortProjection(qboolean flipy, const float eyematrix[12], const
 	r_refdef.m_projection_view[2+4*3] *= 0.333;
 }
 
-void VK_Set2D(void)
+static void VK_Set2D_Target(const struct vk_rendertarg *t2d)
 {
-	const struct vk_rendertarg *t2d = VKBE_RT2D_Bound();
 	if (t2d)
 	{	// GL_Set2D's fbo case (gl_draw.c), without its flip: Vulkan's framebuffer and texture rows both start at the top
 		vid.fbvwidth = vid.fbpwidth = t2d->width;
@@ -2928,6 +2927,11 @@ void VK_Set2D(void)
 	Matrix4x4_Identity(r_refdef.m_view);
 
 	BE_SelectEntity(&r_worldentity);
+}
+
+void VK_Set2D(void)
+{
+	VK_Set2D_Target(VKBE_RT2D_Bound());
 }
 
 static void VK_Shutdown_PostProc(void)
@@ -3085,6 +3089,8 @@ static qboolean VK_R_RenderScene_Cubemap(struct vk_rendertarg *fb)
 	extern cvar_t r_projection;
 	int osm;
 	struct vk_rendertarg_cube *rtc = &vk_rt_cubemap;
+	qboolean initfaces;
+	const qboolean offscreen = fb != vk.rendertarg;
 
 	if (!*ffov.string || !strcmp(ffov.string, "0"))
 	{
@@ -3251,7 +3257,8 @@ static qboolean VK_R_RenderScene_Cubemap(struct vk_rendertarg *fb)
 	osm = r_refdef.stereomethod;
 	r_refdef.stereomethod = STEREO_OFF;
 
-	VKBE_RT_Gen_Cube(rtc, cmapsize, r_clear.ival?true:false);
+	initfaces = rtc->size != cmapsize;
+	VKBE_RT_Gen_Cube(rtc, cmapsize);
 
 	vrect = r_refdef.vrect;	//save off the old vrect
 
@@ -3274,10 +3281,16 @@ static qboolean VK_R_RenderScene_Cubemap(struct vk_rendertarg *fb)
 	//it would at least reduce cpu load quite a bit.
 	for (i = 0; i < 6; i++)
 	{
-		if (!(facemask & (1<<i)))
+		if (!(facemask & (1<<i)) && !initfaces)
 			continue;
 
 		VKBE_RT_Begin(&rtc->face[i]);
+		// The sampler's view covers every layer, including faces this mode omits.
+		if (!(facemask & (1<<i)))
+		{
+			VKBE_RT_End(&rtc->face[i]);
+			continue;
+		}
 
 		r_refdef.fov_x = 90;
 		r_refdef.fov_y = 90;
@@ -3331,38 +3344,24 @@ static qboolean VK_R_RenderScene_Cubemap(struct vk_rendertarg *fb)
 	VectorCopy(saveorg, r_refdef.vieworg);
 	r_refdef.stereomethod = osm;
 
-	VKBE_RT_Begin(fb);
-
-	r_refdef.flipcull = 0;
-	VK_Set2D();
+	if (offscreen)
+		VKBE_RT_Begin(fb);
+	VK_Set2D_Target(offscreen ? fb : NULL);
 
 	shader->defaulttextures->reflectcube = &rtc->q_colour;
 
-	// draw it through the shader
-	if (r_projection.ival == PROJ_EQUIRECTANGULAR)
-	{
-		//note vr screenshots have requirements here
-		R2D_Image(vrect.x, vrect.y, vrect.width, vrect.height, 0, 1, 1, 0, shader);
-	}
-	else if (r_projection.ival == PROJ_PANORAMA)
-	{
-		float saspect = .5;
-		float taspect = vrect.height / vrect.width * ffov.value / 90;//(0.5 * vrect.width) / vrect.height;
-		R2D_Image(vrect.x, vrect.y, vrect.width, vrect.height, -saspect, taspect, saspect, -taspect, shader);
-	}
-	else if (vrect.width > vrect.height)
-	{
-		float aspect = (0.5 * vrect.height) / vrect.width;
-		R2D_Image(vrect.x, vrect.y, vrect.width, vrect.height, -0.5, aspect, 0.5, -aspect, shader);
-	}
+	if (offscreen)
+		R2D_ProjectionImage(0, 0, vid.fbvwidth, vid.fbvheight, vrect.width, vrect.height, shader);
 	else
-	{
-		float aspect = (0.5 * vrect.width) / vrect.height;
-		R2D_Image(vrect.x, vrect.y, vrect.width, vrect.height, -aspect, 0.5, aspect, -0.5, shader);
-	}
+		R2D_ProjectionImage(vrect.x, vrect.y, vrect.width, vrect.height, vrect.width, vrect.height, shader);
 
 	if (R2D_Flush)
 		R2D_Flush();
+	if (offscreen)
+	{
+		VKBE_RT_End(fb);
+		VK_Set2D();
+	}
 
 	return true;
 }
@@ -3990,6 +3989,8 @@ void	VK_R_RenderView				(void)
 
 	if (!rtview && !(r_refdef.flags & RDF_NOWORLDMODEL) && VK_R_RenderScene_Cubemap(rt))
 	{
+		r_refdef.flags &= ~RDF_FISHEYE;
+		taaview = false;	//not one perspective camera
 	}
 	else
 	{
@@ -6957,11 +6958,12 @@ void VK_Shutdown(void)
 {
 	uint32_t i;
 
+	// Queue cube destruction before the swapchain drains frame-end jobs.
+	VKBE_RT_Gen_Cube(&vk_rt_cubemap, 0);
 	VK_DestroySwapChain();
 
 	for (i = 0; i < countof(postproc); i++)
 		VKBE_RT_Gen(&postproc[i], NULL, 0, 0, false, RT_IMAGEFLAGS);
-	VKBE_RT_Gen_Cube(&vk_rt_cubemap, 0, false);
 	VK_R_BloomShutdown();
 
 	if (vk.cmdpool)
