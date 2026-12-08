@@ -7740,6 +7740,13 @@ static void QCBUILTIN PF_quake_player_physics(pubprogfuncs_t *prinst, struct glo
 	// Start the missing client world only; never reset an existing solver.
 	if (cls.state == ca_active && !cls.demoplayback && csqc_world.worldmodel && csqcmapentitydataloaded)
 	{
+#ifdef STATIC_BOX3D
+		extern cvar_t cl_quake_player;
+		// After a cold restart the preference and mount persist, but a
+		// fresh process has not executed quake_player.cfg's plug_load.
+		if (!cl_quake_player.ival || (!csqc_world.rbe && !Plug_EnsureQuakeBox3D()))
+			return;
+#endif
 		if (!csqc_world.rbe)
 			World_RBE_Start(&csqc_world);
 		if (csqc_world.rbe && !csqc_quake_physics)

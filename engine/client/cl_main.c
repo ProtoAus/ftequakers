@@ -185,6 +185,8 @@ cvar_t	rate		= CVARAFD("rate", "200000", "_cl_rate"/*dp*/, CVAR_ARCHIVE | CVAR_U
 #ifndef QUAKETC
 static cvar_t cl_rate_migrated = CVARFD("cl_rate_migrated", "0", CVAR_ARCHIVE | CVAR_NOTFROMSERVER, "Whether the old World of Surf default rate has been migrated.");
 static qboolean cl_rate_migration_pending;
+cvar_t cl_quake_player = CVARFD("cl_quake_player", "0", CVAR_ARCHIVE | CVAR_NOTFROMSERVER,
+	"Use the local Quake remaster player assets (console: quake [on|off]).");
 
 static void CL_QuakeAvatar_f(void)
 {
@@ -6556,6 +6558,7 @@ void CL_Init (void)
 #endif
 #ifdef HAVE_LEGACY
 	Cmd_AddCommandAD("qwurl", CL_Connect_f, CL_Connect_c, "For compat with ezquake.");
+	Cvar_Register(&cl_quake_player, "client settings");
 	Cmd_AddCommandD("quake", CL_QuakeAvatar_f, "Enable the mounted Quake remaster player, or use quake off.");
 #endif
 	Cmd_AddCommand ("reconnect", CL_Reconnect_f);

@@ -500,6 +500,13 @@ static plugin_t *Plug_Load(const char *file)
 
 	return newplug;
 }
+#ifdef STATIC_BOX3D
+qboolean Plug_EnsureQuakeBox3D(void)
+{
+	return Plug_Load("box3d") != NULL;
+}
+#endif
+
 static void Plug_Load_Update(const char *name, qboolean blocked)
 {
 	if (blocked)
@@ -539,6 +546,11 @@ static int QDECL Plug_EnumeratedRoot (const char *name, qofs_t size, time_t mtim
 	len = strlen(vmname);
 	if (len > 0 && vmname[len-1] == '_')
 		vmname[len-1] = 0;
+#ifdef STATIC_BOX3D
+	// A stale file must not activate the built-in for an opted-out player.
+	if (!Q_strcasecmp(vmname, "box3d"))
+		return true;
+#endif
 	if (!Plug_Load(vmname))
 		Con_Printf("Couldn't load plugin %s\n", vmname);
 
@@ -1553,7 +1565,7 @@ void Plug_Initialise(qboolean fromgamedir)
 		for (u = 0; staticplugins[u].name; u++)
 		{
 #ifdef STATIC_BOX3D
-			// Keep the physics backend opt-in; quake_player.cfg requests it.
+			// Keep the physics backend opt-in; the Quake avatar requests it.
 			if (!strcmp(staticplugins[u].name, "box3d"))
 				continue;
 #endif

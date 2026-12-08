@@ -571,6 +571,9 @@ qboolean	Plug_ConsoleLink(char *text, char *info, const char *consolename);
 qboolean	Plug_ConsoleLinkMouseOver(float x, float y, char *text, char *info);
 void		Plug_DrawReloadImages(void);
 void		Plug_Initialise(qboolean fromgamedir);
+#ifdef STATIC_BOX3D
+qboolean	Plug_EnsureQuakeBox3D(void);
+#endif
 void		Plug_Shutdown(qboolean preliminary);
 qboolean	Plug_Menu_Event(int eventtype, int keyparam, int unicodeparam);
 void		Plug_ResChanged(qboolean restarted);
