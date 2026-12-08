@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2248 — Pre-loss strafe warning and smooth ramp default (QC only)
+
+**Problem.** Even the lowest strafe threshold started after speed loss, and small losses made the loop hard to hear. The owner preferred Smooth Concrete for ramps.
+
+**Change.** Grade Source air acceleration around neutral horizontal speed (0.5). Wind onset defaults to 0.35; lower warns earlier, and 0.5 warns only on the speed-loss side. Add an onset slider, raise the initial audible gain and taper slow hops or small input. Use Smooth Concrete by default without overriding an explicit variant. No mover, native code, protocol or qcbuild change.
+
+**Verified.** All three VMs compiled with zero warnings and qcframes passed. A QC probe verified the neutral boundary for full and limited pushes, the default cue during a speed gain where 0.5 stays silent, and the 0.5 cue on loss. Linux nested Wayland exercised a quiet straight jump, positive gain on reversal, and a real ramp ride using the default Smooth Concrete sample. Physical listening remains an owner check.
+
 ## Patch 2247 — Surf-audio threshold and variants (QC only)
 
 **Problem.** The strafe cue starts a little late for some players, and both cues use a single sound.
