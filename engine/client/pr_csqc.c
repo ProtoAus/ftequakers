@@ -972,6 +972,13 @@ static qboolean CopyCSQCEdictToEntity(csqcedict_t *fte_restrict in, entity_t *ft
 		out->playerindex = ival - 1;
 		out->topcolour = cl.players[ival-1].dtopcolor;
 		out->bottomcolour = cl.players[ival-1].dbottomcolor;
+		if (rflags & CSQCRF_SWAPCOLORS)
+		{
+			// Some models (notably the Quake remaster player vs. the
+			// surf avatar) put the same two ramps on opposite regions.
+			out->topcolour = cl.players[ival-1].dbottomcolor;
+			out->bottomcolour = cl.players[ival-1].dtopcolor;
+		}
 	}
 	else if (ival /*>= 1024*/)
 	{

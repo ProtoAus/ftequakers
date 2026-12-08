@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2263 — Classic colour ramps for the Quake avatar
+
+**Problem.** The remaster avatar on main did not apply the two profile colours independently. The stock Surf avatar publishes Body and Belt on the opposite channels from the remaster's indexed uniform and waist.
+
+**Change.** Land the P2252 review change: on selected CSQC draws, swap the owning player's two colours before the renderer translates the original indexed skin. Local and peer bodies and crash ragdolls opt in; other entities, userinfo and protocol are unchanged. Online the lobby must serve the matching client VM.
+
+**Verified.** Linux client build succeeded and all three QC VMs compiled with zero warnings and passed qcframes. Isolated two-client OpenGL and Vulkan Wayland tests changed Body, then Belt, and checked both local and peer pixels; pre-fix CSQC failed the independent Belt transition. The render test did not exercise crash poses or Windows runtime.
+
 ## Patch 2262 — Map names first in public chat
 
 **Problem.** Public chat stored the sender's map and course at the beginning of the message body, after the name on screen.
