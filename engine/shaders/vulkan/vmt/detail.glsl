@@ -7,8 +7,10 @@
 // A negative sentinel distinguishes a translucent atlas with no authored cutout.
 !!argf mask=-1.0
 !!argb texopacity=false
+!!argb cutoutcoverage=1
 #include "sys/defs.h"
 #include "sys/fog.h"
+#include "sys/source_cutout.h"
 
 layout(location=0) varying vec2 tc;
 layout(location=1) varying vec4 colour;
@@ -37,13 +39,16 @@ void main()
 void main()
 {
 	vec4 tex = texture2D(s_diffuse, tc);
-	if ((arg_mask >= 0.0 || !arg_texopacity) && tex.a < (arg_mask >= 0.0 ? arg_mask : 0.5))
-		discard;
+	float cutout = -1.0;
+	if (arg_mask >= 0.0 || !arg_texopacity)
+		cutout = SourceCutoutCoverage(tex.a, arg_mask >= 0.0 ? arg_mask : 0.5);
 	// Match GL's unsorted, depth-writing detail cells: authored translucency
 	// and distance each attenuate coverage, but use a single dither test.
 	float coverage = colour.a * (arg_texopacity ? tex.a : 1.0);
 	if (coverage < 1.0 && coverage <= fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))))
 		discard;
 	gl_FragColor = vec4(fog3(tex.rgb * colour.rgb), 1.0);
+	if (cutout >= 0.0)
+		gl_FragColor.a = cutout;
 }
 #endif

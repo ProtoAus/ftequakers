@@ -1086,9 +1086,23 @@ qboolean VK_LoadBlob(program_t *prog, void *blobdata, const char *name)
 			if (type == 'B' && size == 1 && !strcmp(cvarname, "cutoutcoverage") &&
 				(cvardata[0] || cvardata[1] || cvardata[2] || cvardata[3]))
 			{
-				int masklt = 0;
-				VK_ShaderReadArgument(name, "masklt", 'B', 1, &masklt);
-				prog->sourcecutoutcoverage = masklt != 0;
+				const size_t detailnamelen = sizeof("vmt/detail") - 1;
+				if (strcspn(name, "#") == detailnamelen && !strncmp(name, "vmt/detail", detailnamelen))
+				{
+					// Detail has a float MASK, not MASKLT. Match detail.glsl's
+					// implicit legacy mask except on TEXOPACITY-only atlases.
+					float mask = BigFloat(-1.0f);
+					int texopacity = 0;
+					VK_ShaderReadArgument(name, "mask", 'F', 1, &mask);
+					VK_ShaderReadArgument(name, "texopacity", 'B', 1, &texopacity);
+					prog->sourcecutoutcoverage = BigFloat(mask) >= 0.0f || !texopacity;
+				}
+				else
+				{
+					int masklt = 0;
+					VK_ShaderReadArgument(name, "masklt", 'B', 1, &masklt);
+					prog->sourcecutoutcoverage = masklt != 0;
+				}
 			}
 		}
 		else
