@@ -8108,6 +8108,9 @@ static struct {
 
 	{"touchtriggers",			PF_touchtriggers,		279},//void() touchtriggers = #279;
 	{"skel_ragupdate",			PF_skel_ragedit,		281},// (FTE_QC_RAGDOLL)
+#if defined(SKELETALOBJECTS) && defined(RAGDOLL)
+	{"skel_ragupdate_scaled",	PF_skel_ragedit_scaled,	0},
+#endif
 	{"skel_mmap",				PF_skel_mmap,			282},// (FTE_QC_RAGDOLL)
 	{"skel_set_bone_world",		PF_skel_set_bone_world,	283},
 	{"frametoname",				PF_frametoname,			284},//string(float modidx, float framenum) frametoname

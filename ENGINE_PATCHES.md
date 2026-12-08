@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2268 — Quake avatar height and uniform ragdoll scale
+
+**Problem.** Quake's remaster avatar stood below the Source player's eye line. Scaling only its mesh would separate the skin from the ragdoll's colliders, joints and dropped gear.
+
+**Change.** Add a named CSQC ragdoll creation builtin that latches the entity's uniform scale. Scale the collider dimensions, world-space body offsets and joint anchors without scaling orientation or angular limits. Derive the pose back into model units before rendering, including when the draw origin moves. Existing `skel_ragupdate` callers keep their original unit-scale creation path. Quake avatars use the archived local `cl_quake_player_scale` (default `1.33`, range `0.75`–`1.5`); new local and remote crash bodies and both dropped weapons keep the captured scale. Older engines use `1` for both the avatar and physics. No changes to the movement hull, network format or qcbuild.
+
+**Verified.** Native Linux client and the three QuakeC VMs built; qcframes and the rig/weapon fit test passed. Isolated rendered `surf_kitsune` wall crashes at `0.75`, `1`, `1.33` and `1.5` spawned all three ragdolls at matching scale, moved the detached weapons and settled into the pile. Changing to `1` mid-crash left the body and gear at `1.33`. Two loopback clients exercised the live avatar and remote ragdoll. Windows and public lobbies were not tested.
+
 ## Patch 2267 — Tournament playtest follow-up
 
 **Problem.** Room edits reset acceptance, draft turns were easy to miss, race portraits changed the HUD's backdrop height, and lobby previews hid the map. Eliminated players stayed in play, ordinary spectator controls were unreliable, and the client could predict a player hull the server ignored. A named map change could show a blank loading screen while the next map or first frame was prepared.

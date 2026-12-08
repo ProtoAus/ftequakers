@@ -108,6 +108,7 @@ typedef struct skelobject_s
 #ifdef RAGDOLL
 	int numanimated;
 	qboolean interpolate;
+	float ragscale; // latched at instantiation; bones stay in unscaled model units
 	struct skelobject_s *animsource;
 	unsigned int numbodies;
 	body_t *body;
@@ -1040,6 +1041,7 @@ void skel_info_f(void)
 			{
 				Con_Printf(" ragdoll: %s%s\n", skelobjects[i].doll->name, ((skelobjects[i].doll == skelobjects[i].model->dollinfo)?" (model default)":""));
 				Con_Printf(" phys bodies: %i\n", skelobjects[i].doll->numbodies);
+				Con_Printf(" ragdoll scale: %g\n", skelobjects[i].ragscale);
 #if defined(HAVE_CLIENT) && defined(CSQC_DAT)
 				if (skelobjects[i].interpolate)
 				{
@@ -1263,6 +1265,26 @@ static void rag_uninstanciate(skelobject_t *sko)
 	sko->doll->uses--;
 	sko->doll = NULL;
 }
+static void rag_scale_origin(float *mat, float scale)
+{
+	mat[3] *= scale;
+	mat[7] *= scale;
+	mat[11] *= scale;
+}
+
+static void rag_modeltoworld(const float *emat, const float *modelmat, float *result, float scale)
+{
+	float scaled[12];
+	if (scale != 1)
+	{
+		memcpy(scaled, modelmat, sizeof(scaled));
+		rag_scale_origin(scaled, scale);
+		modelmat = scaled;
+	}
+	// The physics backend needs a rigid transform, never a scaled rotation.
+	R_ConcatTransforms((void*)emat, (void*)modelmat, (void*)result);
+}
+
 static void rag_genbodymatrix(skelobject_t *sko, rbebodyinfo_t *dollbody, float *emat, float *result)
 {
 	float tmp[12];
@@ -1280,7 +1302,7 @@ static void rag_genbodymatrix(skelobject_t *sko, rbebodyinfo_t *dollbody, float 
 		bmat = tmp;
 	}
 
-	R_ConcatTransforms((void*)emat, (void*)bmat, (void*)result);
+	rag_modeltoworld(emat, bmat, result, sko->ragscale);
 
 	if (dollbody->orient)
 	{
@@ -1305,7 +1327,7 @@ static qboolean rag_animate(skelobject_t *sko, doll_t *doll, float *emat)
 	}
 	return true;
 }
-static qboolean rag_instanciate(skelobject_t *sko, doll_t *doll, float *emat, wedict_t *ent)
+static qboolean rag_instanciate(skelobject_t *sko, doll_t *doll, float *emat, wedict_t *ent, float scale)
 {
 	int i, count;
 	float *bmat;
@@ -1326,6 +1348,7 @@ static qboolean rag_instanciate(skelobject_t *sko, doll_t *doll, float *emat, we
 	sko->doll = doll;
 	doll->uses++;
 	sko->numanimated = 0;
+	sko->ragscale = scale;
 
 	absolutes = alloca(sizeof(float) * 12 * numbones);
 	for (i = 0; i < numbones; i++)
@@ -1357,6 +1380,7 @@ static qboolean rag_instanciate(skelobject_t *sko, doll_t *doll, float *emat, we
 
 	for (i = 0; i < doll->numbodies; i++)
 	{
+		rbebodyinfo_t info = doll->body[i];
 		memset(&sko->body[i], 0, sizeof(sko->body[i]));
 		sko->numbodies = i + 1;
 
@@ -1381,7 +1405,9 @@ static qboolean rag_instanciate(skelobject_t *sko, doll_t *doll, float *emat, we
 			R_ConcatTransforms((void*)bodymat, (void*)doll->body[i].relmatrix, (void*)otmp);
 			memcpy(bodymat, otmp, sizeof(float)*12);
 		}
-		if (!sko->world->rbe->RagCreateBody(sko->world, &sko->body[i].odebody, &doll->body[i], bodymat, ent))
+		rag_scale_origin(bodymat, scale);
+		VectorScale(info.dimensions, scale, info.dimensions);
+		if (!sko->world->rbe->RagCreateBody(sko->world, &sko->body[i].odebody, &info, bodymat, ent))
 			goto fail;
 	}
 	sko->numjoints = doll->numjoints;
@@ -1389,6 +1415,7 @@ static qboolean rag_instanciate(skelobject_t *sko, doll_t *doll, float *emat, we
 	memset(sko->joint, 0, sizeof(*sko->joint) * sko->numjoints);
 	for(i = 0; i < sko->numjoints; i++)
 	{
+		rbejointinfo_t info;
 		j = &doll->joint[i];
 		body1 = j->body1>=0?&sko->body[j->body1].odebody:NULL;
 		body2 = j->body2>=0?&sko->body[j->body2].odebody:NULL;
@@ -1400,9 +1427,9 @@ static qboolean rag_instanciate(skelobject_t *sko, doll_t *doll, float *emat, we
 			memcpy(worldmat, bmat, sizeof(float)*12);
 		else
 			memcpy(worldmat, absolutes+12*bone, sizeof(float)*12);
-		aaa2[0][0] = worldmat[3];
-		aaa2[0][1] = worldmat[3+4];
-		aaa2[0][2] = worldmat[3+8];
+		aaa2[0][0] = worldmat[3] * scale;
+		aaa2[0][1] = worldmat[7] * scale;
+		aaa2[0][2] = worldmat[11] * scale;
 		//nettest: rotate the authored MODEL-space joint axis by the pivot bone's REFERENCE->bake-pose rotation, so
 		//it stays perpendicular to the limb (correct flex plane) at ANY spawn pose - not just the reference T-pose.
 		//delta = worldmat * inv(absolutes[pivot]); worldmat is the bake-pose pivot matrix (== absolutes for
@@ -1423,7 +1450,14 @@ static qboolean rag_instanciate(skelobject_t *sko, doll_t *doll, float *emat, we
 			VectorNormalize2(j->axis2, aaa2[2]);
 		}
 
-		sko->world->rbe->RagCreateJoint(sko->world, &sko->joint[i], j, body1, body2, aaa2);
+		info = *j;
+		if (info.type == JOINTTYPE_SLIDER)
+		{
+			info.LoStop *= scale;
+			info.HiStop *= scale;
+			info.Vel *= scale;
+		}
+		sko->world->rbe->RagCreateJoint(sko->world, &sko->joint[i], &info, body1, body2, aaa2);
 		sko->world->rbe->RagEnableJoint(&sko->joint[i], j->startenabled);
 	}
 
@@ -1438,13 +1472,14 @@ static qboolean rag_instanciate(skelobject_t *sko, doll_t *doll, float *emat, we
 			//bodies at `absolutes`; moving both bodies of a joint by the SAME emat keeps their anchors coincident,
 			//so there is NO initial joint-yank collapse (the "scrunch into the pelvis" transient).  Apply the same
 			//bone-local offset the create loop used (:1333) so the offset limbs match their baked joints.
-			R_ConcatTransforms((void*)emat, (void*)(absolutes+12*doll->body[i].bone), (void*)bodymat);
+			const float *ref = absolutes + 12*doll->body[i].bone;
+			float offset[12];
 			if (doll->body[i].isoffset)
 			{
-				float otmp[12];
-				R_ConcatTransforms((void*)bodymat, (void*)doll->body[i].relmatrix, (void*)otmp);
-				memcpy(bodymat, otmp, sizeof(float)*12);
+				R_ConcatTransforms((void*)ref, (void*)doll->body[i].relmatrix, (void*)offset);
+				ref = offset;
 			}
+			rag_modeltoworld(emat, ref, bodymat, scale);
 		}
 		else
 			rag_genbodymatrix(sko, &doll->body[i], emat, bodymat);
@@ -1566,7 +1601,7 @@ static qboolean rag_derive(skelobject_t *sko, skelobject_t *asko, float *emat)
 	if (doll->drawn || r_showragdoll.ival)	//nettest: r_showragdoll force-enables the whole debug block
 	{
 		float rad;
-		vec3_t mins, maxs;
+		vec3_t mins, maxs, dims;
 		shader_t *debugshader = NULL;
 		shader_t *lineshader = NULL;
 		vec3_t start, end;
@@ -1590,24 +1625,25 @@ static qboolean rag_derive(skelobject_t *sko, skelobject_t *asko, float *emat)
 			
 			sko->world->rbe->RagMatrixFromBody(sko->world, &sko->body[i].odebody, bodymat);
 
+			VectorScale(doll->body[i].dimensions, sko->ragscale, dims);
 			switch(doll->body[i].geomshape)
 			{
 			default:
 			case GEOMTYPE_BOX:
-				VectorScale(doll->body[i].dimensions, -0.5, mins);
-				VectorScale(doll->body[i].dimensions, 0.5, maxs);
+				VectorScale(dims, -0.5, mins);
+				VectorScale(dims, 0.5, maxs);
 				CLQ1_AddOrientedCube(debugshader, mins, maxs, bodymat, 0.2, 0.2, 0.2, 1);
 				break;
 			case GEOMTYPE_CYLINDER:
-				rad = (doll->body[i].dimensions[0] + doll->body[i].dimensions[1])*0.5;
-				CLQ1_AddOrientedCylinder(debugshader, rad, doll->body[i].dimensions[2], false, bodymat, 0.2, 0.2, 0.2, 1);
+				rad = (dims[0] + dims[1])*0.5;
+				CLQ1_AddOrientedCylinder(debugshader, rad, dims[2], false, bodymat, 0.2, 0.2, 0.2, 1);
 				break;
 			case GEOMTYPE_CAPSULE:
-				rad = (doll->body[i].dimensions[0] + doll->body[i].dimensions[1])*0.5;
-				CLQ1_AddOrientedCylinder(debugshader, rad, doll->body[i].dimensions[2], true, bodymat, 0.2, 0.2, 0.2, 1);
+				rad = (dims[0] + dims[1])*0.5;
+				CLQ1_AddOrientedCylinder(debugshader, rad, dims[2], true, bodymat, 0.2, 0.2, 0.2, 1);
 				break;
 			case GEOMTYPE_SPHERE:
-				rad = (doll->body[i].dimensions[0] + doll->body[i].dimensions[1] + doll->body[i].dimensions[2])/3;
+				rad = (dims[0] + dims[1] + dims[2])/3;
 				CLQ1_AddOrientedCylinder(debugshader, rad, rad, true, bodymat, 0.2, 0.2, 0.2, 1);
 				break;
 			}
@@ -1662,19 +1698,13 @@ static qboolean rag_derive(skelobject_t *sko, skelobject_t *asko, float *emat)
 			if (sko->interpolate)
 				rag_interpolate_body(&sko->body[doll->bone[i].bodyidx], bodymat);
 #endif
+			// Return to unscaled model units before undoing the bone-local offset.
+			R_ConcatTransforms((void*)invemat, (void*)bodymat, (void*)rel);
+			rag_scale_origin(rel, 1 / sko->ragscale);
 			if (doll->body[doll->bone[i].bodyidx].isoffset)
-			{
-				//nettest: inverse of the BONE-LOCAL offset (genbodymatrix now does bmat*relmatrix): first go
-				//world->model (invemat*body), THEN apply inverserelmatrix on the RIGHT.  bone = (invemat*body)
-				//*inverserelmatrix recovers bmat exactly, pinning the bone/skin to the joint while the box sits
-				//down the (current, rotated) bone.
-				float tmp[12];
-				R_ConcatTransforms((void*)invemat, (void*)bodymat, (void*)tmp);
-				R_ConcatTransforms((void*)tmp, (void*)doll->body[doll->bone[i].bodyidx].inverserelmatrix, (void*)((float*)bmat+i*12));
-			}
+				R_ConcatTransforms((void*)rel, (void*)doll->body[doll->bone[i].bodyidx].inverserelmatrix, (void*)(bmat+i*12));
 			else
-				//that body matrix is in world space, so transform to model space for our result
-				R_ConcatTransforms((void*)invemat, (void*)bodymat, (void*)((float*)bmat+i*12));
+				memcpy(bmat+i*12, rel, sizeof(rel));
 		}
 		else if (amat)	//FIXME: don't do this when the bone has an unanimated child body.
 		{
@@ -1885,7 +1915,7 @@ void rag_updatedeltaent(world_t *w, entity_t *ent, lerpents_t *le)
 		if (sko->doll != mod->dollinfo)
 		{
 			rag_uninstanciate(sko);
-			if (!rag_instanciate(sko, mod->dollinfo, emat, NULL))
+			if (!rag_instanciate(sko, mod->dollinfo, emat, NULL, 1))
 				return;
 		}
 		if (sko->numanimated)
@@ -1921,9 +1951,8 @@ void rag_updatedeltaent(world_t *w, entity_t *ent, lerpents_t *le)
 
 #ifdef SKELETALOBJECTS
 //update a skeletal object to track its ragdoll/apply a ragdoll to a skeletal object.
-void QCBUILTIN PF_skel_ragedit(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+static void skel_ragedit(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals, qboolean scaled)
 {
-	//do we want to be able to generate a ragdoll object with this function too?
 #ifdef RAGDOLL
 	world_t *w = prinst->parms->user;
 	wedict_t *wed = (wedict_t*)G_EDICT(prinst, OFS_PARM0);
@@ -1934,17 +1963,19 @@ void QCBUILTIN PF_skel_ragedit(pubprogfuncs_t *prinst, struct globalvars_s *pr_g
 	doll_t *doll;
 	float emat[12];
 	qboolean interpolate = false;
+	float scale = scaled && wed->xv->scale != 0 ? wed->xv->scale : 1;
 
 	pvec3_t d[3], a;
-	//fixme: respond to renderflags&USEAXIS? scale?
+	G_FLOAT(OFS_RETURN) = 0;
+	if (!(scale >= 0.5f && scale <= 2.0f))
+		return;
+	//fixme: respond to renderflags&USEAXIS?
 	a[0] = wed->v->angles[0] * r_meshpitch.value; /*mod_alias bug*/
 	a[1] = wed->v->angles[1];
 	a[2] = wed->v->angles[2] * r_meshroll.value; /*hexen2 bug*/
 	AngleVectors(a, d[0], d[1], d[2]);
 	bonemat_fromqcvectors(emat, d[0], d[1], d[2], wed->v->origin);
 	skelidx = wed->xv->skeletonindex;
-
-	G_FLOAT(OFS_RETURN) = 0;
 
 	//the parent skeletal object must be relative, if specified.
 	psko = skel_get(w, parentskel);
@@ -2014,7 +2045,7 @@ void QCBUILTIN PF_skel_ragedit(pubprogfuncs_t *prinst, struct globalvars_s *pr_g
 			if (!sko->doll)
 			{
 				skel_copy_toabs(sko, psko?psko:sko, 0, sko->numbones);
-				if (!doll || !rag_instanciate(sko, doll, emat, wed))
+				if (!doll || !rag_instanciate(sko, doll, emat, wed, scale))
 				{
 					Con_Printf("enablejoint: doll not instanciated yet\n");
 					return;
@@ -2074,7 +2105,7 @@ void QCBUILTIN PF_skel_ragedit(pubprogfuncs_t *prinst, struct globalvars_s *pr_g
 			if (!sko->doll)
 			{
 				skel_copy_toabs(sko, psko?psko:sko, 0, sko->numbones);
-				if (!doll || !rag_instanciate(sko, doll, emat, wed))
+				if (!doll || !rag_instanciate(sko, doll, emat, wed, scale))
 				{
 					Con_Printf("animatebody: doll not instanciated yet\n");
 					return;
@@ -2101,7 +2132,7 @@ void QCBUILTIN PF_skel_ragedit(pubprogfuncs_t *prinst, struct globalvars_s *pr_g
 			if (!sko->doll)
 			{
 				skel_copy_toabs(sko, psko?psko:sko, 0, sko->numbones);
-				if (!doll || !rag_instanciate(sko, doll, emat, wed))
+				if (!doll || !rag_instanciate(sko, doll, emat, wed, scale))
 				{
 					Con_Printf("animate: doll not instanciated yet\n");
 					return;
@@ -2147,7 +2178,7 @@ void QCBUILTIN PF_skel_ragedit(pubprogfuncs_t *prinst, struct globalvars_s *pr_g
 			return;
 		}
 		skel_copy_toabs(sko, psko?psko:sko, 0, sko->numbones);
-		if (!rag_instanciate(sko, doll, emat, wed))
+		if (!rag_instanciate(sko, doll, emat, wed, scale))
 		{
 			rag_uninstanciate(sko);
 			Con_DPrintf("PF_skel_ragedit: unable to instanciate objects\n");
@@ -2186,6 +2217,19 @@ void QCBUILTIN PF_skel_ragedit(pubprogfuncs_t *prinst, struct globalvars_s *pr_g
 	G_FLOAT(OFS_RETURN) = rag_derive(sko, psko, emat);
 #endif
 }
+
+void QCBUILTIN PF_skel_ragedit(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	skel_ragedit(prinst, pr_globals, false);
+}
+
+#ifdef RAGDOLL
+// Like skel_ragupdate, with opt-in uniform entity scale when creating a doll.
+void QCBUILTIN PF_skel_ragedit_scaled(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	skel_ragedit(prinst, pr_globals, true);
+}
+#endif
 
 //float(float modelindex) skel_create (FTE_CSQC_SKELETONOBJECTS)
 void QCBUILTIN PF_skel_create (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
