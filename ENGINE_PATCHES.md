@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2267 — Tournament playtest follow-up
+
+**Problem.** Room edits reset acceptance, draft turns were easy to miss, race portraits changed the HUD's backdrop height, and lobby previews hid the map. Eliminated players stayed in play, ordinary spectator controls were unreliable, and the client could predict a player hull the server ignored. A named map change could show a blank loading screen while the next map or first frame was prepared.
+
+**Change.** Keep room acceptance separate from readiness, focus the draft on the current choice, fade the race backdrop downward, and show the scheduled or current map under the gold tournament tile. Let eliminated players practice as ghosts in warmup and restrict native tracking to the active roster through countdown and play. Cycle in either direction with the mouse and expose the tracked slot to the HUD. Encode player solidity per recipient using the server's existing collision mask and keep loading status visible across remote map changes. Ship the new engine, QuakeC and tournament backend together; no packet format, mover algorithm or qcbuild change.
+
+**Verified.** Linux OpenGL client, dedicated server and all three QuakeC VMs built; qcframes passed. 129 automated backend and tool tests and the native SSQC fixture (81 checks) passed. All eight added native menu checks passed; three older button-theme assertions and the synthetic round-arrival fixture failed on both baseline and patched QC. Live multiplayer camera, contact, and visual loading checks remain in lextest.md. No release or deployment performed.
+
 ## Patch 2265 — Hard wall hits, not ramp redirects
 
 **Problem.** The local wall detector rejected genuine hits if the player retained more than 480 u/s, while a graded ramp board could trigger the crash overlay without a wall hit.

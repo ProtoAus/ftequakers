@@ -5312,6 +5312,19 @@ static const char *PF_cs_getplayerkey_internal (unsigned int pnum, const char *k
 	}
 	else if (!*cl.players[pnum].name)
 		ret = "";	//player isn't on the server.
+	else if (!strcmp(keyname, "spectator_target"))
+	{
+		// Like viewentity, this is an edict number, but it also works in wallcam.
+		int seat, target = -1;
+		for (seat = 0; seat < cl.splitclients; ++seat)
+			if (cl.playerview[seat].playernum == pnum && cl.playerview[seat].spectator)
+			{
+				target = Cam_TrackNum(&cl.playerview[seat]);
+				break;
+			}
+		snprintf(buffer, sizeof(buffer), "%d", target + 1);
+		ret = buffer;
+	}
 	else if (!strcmp(keyname, "ping"))
 	{
 		CheckSendPings();

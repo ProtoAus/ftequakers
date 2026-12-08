@@ -508,6 +508,7 @@ void CL_UpdateWindowTitle(void)
 void CL_MakeActive(char *gamename)
 {
 	extern int fs_finds;
+	extern qboolean SCR_GamecodeLoadingActive(void);
 	const char *maxvel;
 	if (fs_finds)
 	{
@@ -521,6 +522,10 @@ void CL_MakeActive(char *gamename)
 
 	//this might be expensive, don't count any of this as time spent *playing* the demo. this avoids skipping the first $LOADDURATION seconds.
 	cl.stillloading = true;
+
+	// Keep the loading card visible through first-frame preparation, not just content loading.
+	if (SCR_GamecodeLoadingActive())
+		SCR_SetLoadingFileNow("preparing the first frame");
 
 	//kill sounds left over from the last map.
 	SCR_LoadTimesStage("purge sounds");
@@ -4222,11 +4227,18 @@ void CL_Changing_f (void)
 
 	cls.demoseeking = DEMOSEEK_NOT;	//don't seek over it
 
+	SCR_LoadTimesBegin("server changing map");
+	// A named change used to put up a plaque without a loading stage, so the
+	// menu VM could show a blank screen while the remote server built the map.
+	if (cls.state >= ca_connected)
+	{
+		SCR_SetLoadingStage(LS_CLIENT);
+		SCR_SetLoadingFile("waiting for server map");
+	}
 	if (*mapname)
 		SCR_ImageName(mapname);
 	else
 		SCR_BeginLoadingPlaque();
-	SCR_LoadTimesBegin("server changing map");
 
 	S_StopAllSounds (true);
 	cl.intermissionmode = IM_NONE;

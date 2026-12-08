@@ -3080,7 +3080,8 @@ void SV_WritePlayersToClient (client_t *client, client_frame_t *frame, edict_t *
 			clst.effects = ent->v->effects;
 			clst.vw_index = ent->xv->vw_index;
 			clst.onground = (int)ent->v->flags & FL_ONGROUND;
-			clst.solid = ent->v->solid && ent->v->solid != SOLID_CORPSE && ent->v->solid != SOLID_TRIGGER;
+			clst.solid = ent->v->solid && ent->v->solid != SOLID_CORPSE && ent->v->solid != SOLID_TRIGGER
+				&& (!clent || ((int)clent->xv->dimension_hit & (int)ent->xv->dimension_solid));
 
 #ifdef HEXEN2
 			if (progstype == PROG_H2 && ((int)vent->v->effects & H2EF_NODRAW))
@@ -3678,7 +3679,10 @@ void SV_Snapshot_BuildStateQ1(entity_state_t *state, edict_t *ent, client_t *cli
 		}
 	}
 
-	if (client && client->edict && (ent->v->owner == client->edict->entnum))
+	// A player's hull is predicted per recipient: use the same hit mask as AddEntityToPmove.
+	if (client && client->edict && (ent->v->owner == client->edict->entnum ||
+		(ent->entnum > 0 && ent->entnum <= sv.allocated_client_slots &&
+		 !((int)client->edict->xv->dimension_hit & (int)ent->xv->dimension_solid))))
 		state->solidsize = 0;
 	else if (ent->v->solid == SOLID_BSP || ent->v->solid == SOLID_PHYSICS_TRIMESH
 	      || (ent->v->skin < 0 && ent->v->modelindex))

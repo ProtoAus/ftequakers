@@ -1492,6 +1492,7 @@ void VoteFlushAll(void);
 void SV_SetUpClientEdict (client_t *cl, edict_t *ent);
 void SV_UpdateToReliableMessages (void);
 void SV_FlushBroadcasts (void);
+qboolean SV_TourneyTrackOnly(client_t *client);
 qboolean SV_CanTrack(client_t *client, int entity);
 
 #ifdef HAVE_LEGACY

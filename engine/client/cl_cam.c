@@ -351,11 +351,23 @@ static float CL_TrackScore(player_info_t *pl, char **rule, float *weights, int p
 	*rule = s;
 	return l;
 }
+static qboolean Cam_TourneyTrackOnly(playerview_t *pv)
+{
+	return !cls.demoplayback && pv->spectator && pv->playernum >= 0 && pv->playernum < cl.allocated_client_slots &&
+		!strcmp(InfoBuf_ValueForKey(&cl.players[pv->playernum].userinfo, "*tqwatch"), "1");
+}
+
+static qboolean Cam_Trackable(playerview_t *pv, int player)
+{
+	return player >= 0 && player < cl.allocated_client_slots && cl.players[player].name[0] &&
+		!cl.players[player].spectator && (Cam_TourneyTrackOnly(pv)
+			? !strcmp(InfoBuf_ValueForKey(&cl.players[player].userinfo, "*tqplayer"), "1")
+			: cl.players[player].userid != 0);
+}
+
 static qboolean CL_MayAutoTrack(int seat, int player)
 {
-	if (player < 0)
-		return false;
-	if (!cl.players[player].userid || !cl.players[player].name[0] || cl.players[player].spectator)
+	if (!Cam_Trackable(&cl.playerview[seat], player))
 		return false;
 	if (*cl_autotrack_team.string && !wildcmp(cl_autotrack_team.string, cl.players[player].team))
 		return false;
@@ -562,6 +574,8 @@ void Cam_Unlock(playerview_t *pv)
 
 void Cam_Lock(playerview_t *pv, int playernum)
 {
+	if (Cam_TourneyTrackOnly(pv) && !Cam_Trackable(pv, playernum))
+		return;
 	pv->cam_lastviewtime = -1000;	//allow the wallcam to re-snap as soon as it can
 
 	CL_SendSeatClientCommand(true, pv-cl.playerview, "ptrack %i", playernum);
@@ -732,11 +746,45 @@ static qboolean InitFlyby(playerview_t *pv, vec3_t selforigin, vec3_t playerorig
 	return true;
 }
 
+static void Cam_CycleTarget(playerview_t *pv, int step)
+{
+	int i, slot, count = cl.allocated_client_slots;
+	if (!count)
+		return;
+	slot = (pv->cam_state == CAM_FREECAM || !Cam_Trackable(pv, pv->cam_spec_track))
+		? (step < 0 ? 0 : count - 1) : pv->cam_spec_track;
+	for (i = 0; i < count; ++i)
+	{
+		slot = (slot + step + count) % count;
+		if (Cam_Trackable(pv, slot))
+		{
+			if (pv->cam_state == CAM_FREECAM || pv->cam_spec_track != slot)
+				Cam_Lock(pv, slot);
+			return;
+		}
+	}
+	if (pv->cam_state != CAM_FREECAM)
+		Cam_Unlock(pv);
+}
+
+static void Cam_TrackCycle_f(void)
+{
+	playerview_t *pv = &cl.playerview[CL_TargettedSplit(false)];
+	if (cls.state == ca_active && pv->spectator)
+	{
+		if (!Cam_TourneyTrackOnly(pv))
+			autotrackmode = TM_USER;
+		Cam_CycleTarget(pv, !strcmp(Cmd_Argv(1), "prev") ? -1 : 1);
+	}
+}
+
 static void Cam_CheckHighTarget(playerview_t *pv)
 {
 	int j;
 	playerview_t *spv;
 
+	if (Cam_TourneyTrackOnly(pv))
+		return;
 	j = CL_AutoTrack_Choose(pv - cl.playerview);
 	if (j >= 0)
 	{
@@ -1004,6 +1052,15 @@ void Cam_FinishMove(playerview_t *pv, usercmd_t *cmd)
 	if (!pv->spectator && cls.demoplayback != DPB_MVD) // only in spectator mode
 		return;
 
+	if (Cam_TourneyTrackOnly(pv))
+	{
+		if (pv->cam_state == CAM_FREECAM || !Cam_Trackable(pv, pv->cam_spec_track) ||
+			(cmd->buttons & ~pv->cam_oldbuttons & BUTTON_JUMP))
+			Cam_CycleTarget(pv, 1);
+		pv->cam_oldbuttons = cmd->buttons;
+		return;
+	}
+
 	if (cls.demoplayback == DPB_MVD)
 	{
 		int nb = 0;
@@ -1233,7 +1290,8 @@ void Cam_TrackPlayer(int seat, char *cmdname, char *plrarg)
 
 	if (!Q_strcasecmp(plrarg, "off"))
 	{
-		Cam_Unlock(pv);
+		if (!Cam_TourneyTrackOnly(pv))
+			Cam_Unlock(pv);
 		return;
 	}
 
@@ -1366,6 +1424,7 @@ void CL_InitCam(void)
 
 	Cmd_AddCommand("autotrack", Cam_AutoTrack_f);	//reset it, if they jumped or something.
 	Cmd_AddCommand("track", Cam_Track_f);
+	Cmd_AddCommandD("trackcycle", Cam_TrackCycle_f, "Follow the next spectator target (trackcycle prev for previous).");
 	Cmd_AddCommand("track1", Cam_Track1_f);
 	Cmd_AddCommand("track2", Cam_Track2_f);
 	Cmd_AddCommand("track3", Cam_Track3_f);

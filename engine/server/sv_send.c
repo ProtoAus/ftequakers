@@ -2930,12 +2930,20 @@ static unsigned int SV_PrepareReplacementStats(client_t *client)
 	return m;
 }
 
+qboolean SV_TourneyTrackOnly(client_t *client)
+{
+	return client->spectator && !strcmp(InfoBuf_ValueForKey(&client->userinfo, "*tqwatch"), "1");
+}
+
 qboolean SV_CanTrack(client_t *client, int entity)
 {
 	if (entity <= 0 || entity > sv.allocated_client_slots)
 		return false;
 	if (svs.clients[entity-1].spectator)
 		return false;
+	if (SV_TourneyTrackOnly(client))
+		return svs.clients[entity-1].state == cs_spawned &&
+			!strcmp(InfoBuf_ValueForKey(&svs.clients[entity-1].userinfo, "*tqplayer"), "1");
 	if (svs.clients[entity-1].state == cs_spawned || (svs.clients[entity-1].state == cs_free && svs.clients[entity-1].userinfo.numkeys))
 		return true;
 	return false;
@@ -3012,6 +3020,17 @@ qboolean SV_SendClientDatagram (client_t *client)
 	{
 		client->spec_track = 0;
 		client->edict->v->goalentity = 0;
+	}
+	if (!client->spec_track && SV_TourneyTrackOnly(client))
+	{
+		int target;
+		for (target = 1; target <= sv.allocated_client_slots; ++target)
+			if (SV_CanTrack(client, target))
+			{
+				client->spec_track = target;
+				client->edict->v->goalentity = EDICT_TO_PROG(svprogfuncs, EDICT_NUM_PB(svprogfuncs, target));
+				break;
+			}
 	}
 
 	clientlimit = Netchan_GetMaxUnreliable(&client->netchan);

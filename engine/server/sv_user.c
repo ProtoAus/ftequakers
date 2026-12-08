@@ -5867,6 +5867,8 @@ void SV_PTrack_f (void)
 
 	if (Cmd_Argc() != 2)
 	{
+		if (SV_TourneyTrackOnly(host_client))
+			return;
 		// turn off tracking
 		host_client->spec_track = 0;
 		ent = EDICT_NUM_PB(svprogfuncs, host_client - svs.clients + 1);
@@ -5892,6 +5894,8 @@ void SV_PTrack_f (void)
 
 	if (!SV_CanTrack(host_client, i+1))
 	{
+		if (SV_TourneyTrackOnly(host_client))
+			return;
 		if (i < 0 || i >= sv.allocated_client_slots)
 			SV_ClientTPrintf (host_client, PRINT_HIGH, "invalid player to track\n");
 		else if (svs.clients[i].spectator)
@@ -11847,7 +11851,7 @@ void SVNQ_ReadClientMove (qboolean forceangle16, qboolean quakeex)
 	{
 		qboolean tracknext = false;
 		unsigned int pressed = cmd.buttons & ~from->buttons;
-		if (pressed & BUTTON_ATTACK)
+		if ((pressed & BUTTON_ATTACK) && !SV_TourneyTrackOnly(host_client))
 		{	//enable/disable tracking
 			if (host_client->spec_track)
 			{	//disable tracking
