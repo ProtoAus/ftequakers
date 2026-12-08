@@ -1402,6 +1402,7 @@ cvar_t	cl_movespeedkey = CVAR("cl_movespeedkey","2.0");
 //the last free one, so this is opt-in: default 0 means every other game on
 //this engine sees exactly the byte it saw before.
 cvar_t	in_speedbutton	= CVARFD("in_speedbutton", "0", CVAR_ARCHIVE, "Make +speed also set usercmd button bit 7 (QC's .button8), so server-side movement code can see the run/walk key. Off by default because it collides with +button8 for mods that use it.");
+cvar_t	cl_noclipsmooth = CVARFD("cl_noclipsmooth", "1", CVAR_ARCHIVE, "Ease into and out of noclip movement, turns and speed changes on supported servers. 0 keeps classic noclip.");
 
 cvar_t	cl_yawspeed = CVAR("cl_yawspeed","140");
 static cvar_t cl_yawspeed2 = CVARFD("cl_yawspeed2", "140", CVAR_ARCHIVE, "Turn speed in degrees per second for +left2 and +right2. The second pair takes priority while in use; the two speeds do not add.");
@@ -1483,6 +1484,10 @@ void CL_GatherButtons (usercmd_t *cmd, int pnum)
 	GATHERBIT(in_button[6],		5);
 	GATHERBIT(in_button[7],		6);
 	GATHERBIT(in_button[8],		7);
+	if (cl_noclipsmooth.ival && movevars.noclipsmooth && cls.protocol == CP_QUAKEWORLD &&
+		(movevars.physicsmode == PHYSMODE_SOURCE || movevars.physicsmode == PHYSMODE_AG) &&
+		(cl.playerview[pnum].pmovetype == PM_SPECTATOR || cl.playerview[pnum].pmovetype == PM_OLD_SPECTATOR))
+		bits |= BUTTON_NOCLIP_SMOOTH;
 	if (in_speedbutton.ival)	//FTESurf: bit 7 == pmove.h's BUTTON_SPEED. Opt-in; see the cvar.
 		GATHERBIT(in_speed,		7);
 

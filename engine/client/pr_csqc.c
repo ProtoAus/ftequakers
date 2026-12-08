@@ -292,7 +292,7 @@ static void CSQC_FindGlobals(qboolean nofuncs)
 		csqcg.predinput_apply = csqcg.predinput_origin = csqcg.predinput_velocity = NULL;
 		csqcg.predinput_onground = csqcg.predinput_pmtype = csqcg.predinput_forceduck = NULL;
 		csqcg.predinput_sequence_lo = csqcg.predinput_sequence_hi = csqcg.predinput_held = NULL;
-		csqcg.predinput_entgravity = csqcg.predinput_version = NULL;
+		csqcg.predinput_entgravity = csqcg.predinput_version = csqcg.predinput_noclipspeed = NULL;
 		csqcg.CSQC_PredictGroundVelocity = 0;
 		csqcg.predground_active = NULL;
 		csqcg.CSQC_PredictPlayerMove = 0;	//FTESurf P335: an untrusted module must not rewrite predicted movement
@@ -11656,7 +11656,9 @@ int CSQC_PredictPlayerPreMove(int seat, const usercmd_t *cmd, float offsetmsec)
 	if (csqcg.predinput_entgravity)
 		*csqcg.predinput_entgravity = movevars.entgravity;
 	if (csqcg.predinput_version)
-		*csqcg.predinput_version = 1211;
+		*csqcg.predinput_version = 2241;
+	if (csqcg.predinput_noclipspeed)
+		*csqcg.predinput_noclipspeed = 0;
 	pr_globals = PR_globals(csqcprogs, PR_CURRENT);
 	((float *)pr_globals)[OFS_PARM0] = seat;
 	((float *)pr_globals)[OFS_PARM1] = cmd->sequence;
@@ -11714,6 +11716,13 @@ int CSQC_PredictPlayerPreMove(int seat, const usercmd_t *cmd, float offsetmsec)
 		goto invalid;
 	if (setgravity)
 		movevars.entgravity = gravity;	/* this piece only: cl_pred.c resets it before the next */
+	if (csqcg.predinput_noclipspeed && movevars.noclipsmooth && (cmd->buttons & BUTTON_NOCLIP_SMOOTH) &&
+		(pmove.pm_type == PM_SPECTATOR || pmove.pm_type == PM_OLD_SPECTATOR))
+	{
+		value = *csqcg.predinput_noclipspeed;
+		if (value >= 0.25f && value <= 16.0f)
+			movevars.noclipspeed = value; /* cl_pred.c restores it after this piece */
+	}
 
 	if (input.flags & PMPI_CLEARCARRIER)
 	{

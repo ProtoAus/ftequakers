@@ -1302,6 +1302,7 @@ enum
 	globalfloat (predinput_sequence_hi)       /*P675: read-only exact sequence high 16 bits*/ \
 	globalfloat (predinput_held)              /*P754: nonzero lets the replay run through PM_NONE*/ \
 	globalfloat (predinput_entgravity)        /*P1211 GRAVITY: this piece's entity gravity, preloaded with the server's*/ \
+	globalfloat (predinput_noclipspeed)       /*P2241: optional target multiplier on a smooth noclip command*/ \
 	globalfloat (predinput_version)           /*P1211: read-only; 1211+ when PMPI_GRAVITY is honoured*/ \
 	\
 	globalfloat (predmove_offset)			/*P924: seconds into this logical input; split continuation, not a new replay (ro)*/ \

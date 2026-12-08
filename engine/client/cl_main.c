@@ -3484,6 +3484,7 @@ void CL_CheckServerInfo(void)
 		movevars.viewscale = (*s && Q_atof(s) > 0)?Q_atof(s):0.5;
 		s = InfoBuf_ValueForKey(&cl.serverinfo, "pm_noclipspeed");
 		movevars.noclipspeed = *s?Q_atof(s):4;
+		movevars.noclipsmooth = Q_atoi(InfoBuf_ValueForKey(&cl.serverinfo, "pm_noclipsmooth")) != 0;
 		movevars.stamina = Q_atof(InfoBuf_ValueForKey(&cl.serverinfo, "pm_stamina"));
 		s = InfoBuf_ValueForKey(&cl.serverinfo, "pm_staminajumpcost");
 		movevars.staminajumpcost = *s?Q_atof(s):25;
@@ -6271,6 +6272,10 @@ void CL_Init (void)
 	Cvar_Register (&cl_sidespeed, cl_inputgroup);
 	Cvar_Register (&cl_movespeedkey, cl_inputgroup);
 	Cvar_Register (&in_speedbutton, cl_inputgroup);	//FTESurf
+	{
+		extern cvar_t cl_noclipsmooth;
+		Cvar_Register(&cl_noclipsmooth, cl_inputgroup);
+	}
 	Cvar_Register (&cl_yawspeed, cl_inputgroup);
 	Cvar_Register (&cl_pitchspeed, cl_inputgroup);
 	Cvar_Register (&cl_anglespeedkey, cl_inputgroup);

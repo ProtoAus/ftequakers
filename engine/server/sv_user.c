@@ -9660,7 +9660,14 @@ static void SV_RunCmdPart (usercmd_t *ucmd, qboolean recurse, int kind, float to
 		sv_player->xv->movement[2] = ucmd->upmove;
 	}
 
-	WPhys_CheckVelocity(&sv.world, (wedict_t*)sv_player);
+	// Smooth flight carries the last velocity, unlike classic noclip. A
+	// server-only clamp here would make prediction disagree above sv_maxvelocity.
+	if (!SV_PlayerPhysicsQC && ISQWCLIENT(host_client) && sv_player->v->movetype == MOVETYPE_NOCLIP &&
+		movevars.noclipsmooth && (ucmd->buttons & BUTTON_NOCLIP_SMOOTH) &&
+		(movevars.physicsmode == PHYSMODE_SOURCE || movevars.physicsmode == PHYSMODE_AG))
+		WPhys_CheckNoclipVelocity(&sv.world, (wedict_t*)sv_player);
+	else
+		WPhys_CheckVelocity(&sv.world, (wedict_t*)sv_player);
 
 //
 // angles

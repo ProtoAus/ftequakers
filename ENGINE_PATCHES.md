@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2241 — Predicted smooth noclip
+
+**Problem.** Noclip snaps straight to its new velocity when you turn, stop, sprint, or change speed.
+
+**Change.** Source and AG noclip now ease toward their usual flight velocity by default on World of Surf. `cl_noclipsmooth 0` keeps classic noclip. The server advertises `pm_noclipsmooth`; both movers use the same per-command button and replicated velocity, without extra packet fields. The CSQC pre-move hook applies each wheel notch to its command's target, not to the velocity it carries in. Normal movement and the separate client-side ghost camera are unchanged.
+
+**Verified.** Dedicated Linux tests on Source, AG-100 and AG-1000 under 120 ms of artificial packet delay. Starts, reversals, turns, vertical flight, coast, sprint and wheel notches matched the server to 0.01-unit position resolution. Default and explicit classic settings, and server-disabled fallback, were exercised. No Windows runtime test.
+
 ## Patch 2240 — Replay video: 64 motion-blur subframes and speedometer-only HUD
 
 **Problem.** The 1000 Hz capture clock limited Custom blur to 33, 16 or 8 subframes at 30, 60 or 120 FPS. Hiding the replay HUD entirely or drawing it as configured were the only choices, and the engine could draw overlays independently of CSQC.

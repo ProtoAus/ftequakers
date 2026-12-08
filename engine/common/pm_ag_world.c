@@ -392,11 +392,7 @@ static void PMAg_Tick(void)
 		wishspeed = (movevars.maxspeed > 0 ? movevars.maxspeed : 250) * (movevars.noclipspeed > 0 ? movevars.noclipspeed : 4);
 		if (command.buttons & BUTTON_SPEED)
 			wishspeed *= 2;
-		if (VectorNormalize(direction) > 0)
-			VectorScale(direction, wishspeed, pmove.velocity);
-		else
-			VectorClear(pmove.velocity);
-		VectorMA(pmove.origin, PMAg_Duration(), pmove.velocity, pmove.origin);
+		PM_NoclipStep(direction, wishspeed, PMAg_Duration());
 	}
 	else if (pmove.pm_type != PM_NONE && pmove.pm_type != PM_FREEZE && !PMAg_Ladder())
 	{

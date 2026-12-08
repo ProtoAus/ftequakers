@@ -1141,6 +1141,7 @@ static void CL_PredictMemoStats_f(void)
 static void CL_PredictUsercmdPart (int pnum, int entnum, player_state_t *from, player_state_t *to, usercmd_t *u, float offsetmsec, qboolean *carrier_cleared, qboolean later)
 {
 	int preflags = 0;
+	const float ncbase = movevars.noclipspeed;
 	vec3_t preorigin;
 	qboolean preground;
 
@@ -1283,6 +1284,7 @@ static void CL_PredictUsercmdPart (int pnum, int entnum, player_state_t *from, p
 			}
 		}
 	}
+	movevars.noclipspeed = ncbase; // P2241: a pending notch may only change this piece's target
 	if (cl_pred_localchain)
 	{
 		cl_pred_diag_parts++;

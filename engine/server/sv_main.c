@@ -6212,7 +6212,7 @@ void SV_InitLocal (void)
 	extern	cvar_t	pm_viewheight;
 	extern	cvar_t	pm_duckviewheight;
 	extern	cvar_t	pm_viewscale;
-	extern	cvar_t	pm_noclipspeed;
+	extern	cvar_t	pm_noclipspeed, pm_noclipsmooth;
 	extern	cvar_t	pm_stamina;
 	extern	cvar_t	pm_staminajumpcost;
 	extern	cvar_t	pm_staminalandcost;
@@ -6335,6 +6335,7 @@ void SV_InitLocal (void)
 	Cvar_Register (&pm_duckviewheight,		cvargroup_serverphysics);
 	Cvar_Register (&pm_viewscale,			cvargroup_serverphysics);
 	Cvar_Register (&pm_noclipspeed,			cvargroup_serverphysics);
+	Cvar_Register (&pm_noclipsmooth,			cvargroup_serverphysics);
 	Cvar_Register (&pm_stamina,				cvargroup_serverphysics);
 	Cvar_Register (&pm_staminajumpcost,		cvargroup_serverphysics);
 	Cvar_Register (&pm_staminalandcost,		cvargroup_serverphysics);

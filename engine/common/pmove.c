@@ -41,6 +41,42 @@ FTE_TLS float		frametime;
 
 vec3_t		forward, right, up;
 
+// P2241: Source/AG share the same flight response. Velocity is already in the
+// snapshot and prediction chain; don't carry a separate ramp or clock.
+void PM_NoclipStep(vec3_t direction, float speed, float dt)
+{
+	vec3_t target, delta;
+	float response;
+	qboolean has_direction = VectorNormalize(direction) > 0;
+
+	if (has_direction)
+		VectorScale(direction, speed, target);
+	else
+		VectorClear(target);
+
+	if (!movevars.noclipsmooth || !(pmove.cmd.buttons & BUTTON_NOCLIP_SMOOTH) ||
+		(pmove.pm_type != PM_SPECTATOR && pmove.pm_type != PM_OLD_SPECTATOR))
+	{
+		VectorCopy(target, pmove.velocity);
+		VectorMA(pmove.origin, dt, pmove.velocity, pmove.origin);
+		return;
+	}
+
+	// Integrate the exponential, not just its end velocity. This makes a
+	// constant input independent of how the command was split into ticks.
+	// 55 ms time constant: 90% in 127 ms, a full reversal crosses zero in 38 ms.
+	if (dt <= 0)
+		return;
+	response = 1 - expf(-dt / 0.055f);
+	VectorSubtract(pmove.velocity, target, delta);
+	VectorMA(pmove.origin, dt, target, pmove.origin);
+	VectorMA(pmove.origin, 0.055f * response, delta, pmove.origin);
+	VectorMA(target, 1 - response, delta, pmove.velocity);
+	// Stop the coast once it's smaller than the snapshot's velocity precision.
+	if (!has_direction && DotProduct(pmove.velocity, pmove.velocity) < 0.125f * 0.125f)
+		VectorClear(pmove.velocity);
+}
+
 qboolean PM_ApplyPreInput(playermove_t *move, const pmpreinput_t *input)
 {
 	int i;

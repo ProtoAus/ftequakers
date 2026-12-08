@@ -3939,7 +3939,7 @@ static qboolean PMSrc_CheckStuck (void)
 static void PMSrc_NoClipMove (void)
 {
 	vec3_t wishvel;
-	float wishspeed, factor;
+	float factor;
 	int i;
 
 	for (i = 0; i < 3; i++)
@@ -3985,16 +3985,7 @@ static void PMSrc_NoClipMove (void)
 	   +speed multiply by 0.52 and by 2 at once, which is a 4% speedup dressed
 	   up as a sprint.  This is the same independence the comment above claims;
 	   it just has one more modifier to stay independent of now. */
-	{
-		float base = movevars.maxspeed > 0 ? movevars.maxspeed : 250;
-		wishspeed = VectorNormalize (wishvel);
-		if (wishspeed > 0)
-			VectorScale (wishvel, base * factor, pmove.velocity);
-		else
-			VectorClear (pmove.velocity);
-	}
-
-	VectorMA (pmove.origin, pms_frametime, pmove.velocity, pmove.origin);
+	PM_NoclipStep(wishvel, (movevars.maxspeed > 0 ? movevars.maxspeed : 250) * factor, pms_frametime);
 
 	pmove.onground = false;
 	VectorClear (pmove.groundnormal);

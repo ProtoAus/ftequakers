@@ -23,7 +23,8 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #define BUTTON_DUCK 8		//FTESurf: Source IN_DUCK. Only read by pm_source.c.
 #define BUTTON_SPEED 128	//FTESurf: Source IN_SPEED. Bit 7, and ONLY set when the
 							//client's in_speedbutton is on, so no other game sees it.
-							//Only read by pm_source.c, and only in noclip.
+							//Only affects the flight target in noclip.
+#define BUTTON_NOCLIP_SMOOTH 32 // WOS opt-in (.button6), ignored without pm_noclipsmooth.
 
 typedef enum {
 	PM_NORMAL,			// normal ground movement
@@ -362,6 +363,7 @@ typedef struct {
 								//physent's flag byte unread, which is the pre-280 mover exactly.
 	int		sourceversion;		//Patch 538: live serverinfo or replay pmsrcver. <3 retains the old water drift.
 	int		profilekind;		//Patch 1589: PMPROFILE_* of *movementprofile, 0 for none
+	qboolean noclipsmooth;	// WOS allows the per-command smooth noclip button.
 } movevars_t;
 
 #define PHYSMODE_QUAKEWORLD	0
@@ -392,6 +394,7 @@ extern	FTE_TLS movevars_t		*mv_ctx;
 extern	FTE_TLS int				pm_threadabort;	//a worker met something only the main thread may do (a model load)
 void PM_PrepareThreads(void);				//main thread, before workers move: lazy lookups done
 void PM_InitBoxHull(void);
+void PM_NoclipStep(vec3_t direction, float speed, float dt);
 void PM_ThreadBind(playermove_t *pm, movevars_t *mv);	//NULL, NULL: the globals again
 size_t PM_ThreadStateSize(void);			//pmovetst.c's box hull and carve state
 void PM_ThreadState(void *state);			//NULL: the main one
