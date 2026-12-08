@@ -695,12 +695,15 @@ typedef struct
 
 	texid_t tex_currentrender;
 
-	struct vk_rendertarg rt_reflection;
-	struct vk_rendertarg rt_refraction;
+	struct vk_water_targets
+	{
+		struct vk_rendertarg reflection, refraction;
+	} water[R_MAX_RECURSE];	// indexed by the view that samples the captures, not by the child view
+	qboolean watercapture;	// also set through portals traversed from a water capture
 	struct vk_rendertarg rt_portal[R_MAX_RECURSE];	//the view through a `portalfbo` portal, per level of the view holding it
 	struct vk_rendertarg rt_crepuscular;	// sun-ray mask (VKBE_DrawCrepuscularLight)
 	shader_t *crepopaque, *crepsky, *crepscreen;
-	texid_t tex_refraction;	//separate from rt_reflection, because $reasons
+	texid_t tex_refraction;	// the current batch's water, portal, or screen-copy colour
 	texid_t tex_ripplemap;
 
 	vkrendercontext_t rc;
@@ -2118,18 +2121,28 @@ void VKBE_Shutdown(void)
 
 	// The caller drained the swapchain and the GPU. A restart/reload must
 	// not leave these targets for the next VKBE_Init memset to forget.
-	VKBE_RT_Destroy(&shaderstate.rt_reflection);
-	VKBE_RT_Destroy(&shaderstate.rt_refraction);
 	{
 		int i;
 		for (i = 0; i < R_MAX_RECURSE; i++)
+		{
+			VKBE_RT_Destroy(&shaderstate.water[i].reflection);
+			VKBE_RT_Destroy(&shaderstate.water[i].refraction);
 			VKBE_RT_Destroy(&shaderstate.rt_portal[i]);
+		}
 	}
 	VKBE_RT_Destroy(&shaderstate.rt_crepuscular);
 }
 
+static qboolean BE_InPortalTarget(void)
+{
+	const int level = r_refdef.recurse;
+	return level > 0 && level < R_MAX_RECURSE && !r_refdef.capturekind && r_refdef.insideportal &&
+		vk.rendertarg == &shaderstate.rt_portal[level-1];
+}
+
 static texid_t SelectPassTexture(const shaderpass_t *pass)
 {
+	struct vk_water_targets *water = &shaderstate.water[r_refdef.recurse];
 	safeswitch(pass->texgen)
 	{
 	case T_GEN_DIFFUSE:
@@ -2227,13 +2240,13 @@ static texid_t SelectPassTexture(const shaderpass_t *pass)
 		return shaderstate.currentshadowmap;
 
 	case T_GEN_REFLECTION:	//reflection image (mirror-as-fbo)
-		return shaderstate.rt_reflection.colour.layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL ?
-			&shaderstate.rt_reflection.q_colour : r_nulltex;
+		return water->reflection.colour.layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL ?
+			&water->reflection.q_colour : r_nulltex;
 	case T_GEN_REFRACTION:	//refraction image (portal-as-fbo)
 		return shaderstate.tex_refraction;
 	case T_GEN_REFRACTIONDEPTH:	//refraction image (portal-as-fbo)
-		return shaderstate.rt_refraction.depth.layout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL ?
-			&shaderstate.rt_refraction.q_depth : r_whiteimage;
+		return water->refraction.depth.layout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL ?
+			&water->refraction.q_depth : r_whiteimage;
 	case T_GEN_REFLECTIONDEPTH:	//FTESurf Patch 1475: never captured here; far, as GL's fallback
 		return r_whiteimage;
 	case T_GEN_RIPPLEMAP:	//ripplemap image (water surface distortions-as-fbo)
@@ -6134,8 +6147,12 @@ static void BE_RotateForEntity (const entity_t *fte_restrict e, const model_t *f
 	memcpy(cbe->w_user, r_refdef.userdata, sizeof(cbe->w_user));
 	// ftetransform maps GL-style clip depth into Vulkan's [0, 1]. For a
 	// non-oblique perspective view, device Z = x + y / forward distance.
-	cbe->w_depthprojection[0] = (1.0f - r_refdef.m_projection_std[10]) * 0.5f;
-	cbe->w_depthprojection[1] = r_refdef.m_projection_std[14] * 0.5f;
+	// Water in a portal decodes the child's depth, not the portal's oblique depth.
+	{
+		const float *depthproj = BE_InPortalTarget() ? r_refdef.m_projection_noclip : r_refdef.m_projection_std;
+		cbe->w_depthprojection[0] = (1.0f - depthproj[10]) * 0.5f;
+		cbe->w_depthprojection[1] = depthproj[14] * 0.5f;
+	}
 	{	//FTESurf Patch 2200: GL vertexlit reads the cvar as a uniform, the game sets it per map
 		extern cvar_t r_shadows_vhvsun;
 		Vector4Set(cbe->w_vhvsun, r_shadows_vhvsun.vec4[0], r_shadows_vhvsun.vec4[1], r_shadows_vhvsun.vec4[2], 0);
@@ -6383,8 +6400,8 @@ void VKBE_RT_Gen(struct vk_rendertarg *targ, vk_image_t *colour, uint32_t width,
 	{
 		VkAssert(vkCreateImage(vk.device, &colour_imginfo, vkallocationcb, &targ->colour.image));
 		DebugSetName(VK_OBJECT_TYPE_IMAGE, (uint64_t)targ->colour.image,
-			targ == &shaderstate.rt_reflection ? "Water Reflection Colour" :
-			targ == &shaderstate.rt_refraction ? "Water Refraction Colour" : "RT Colour");
+			targ == &shaderstate.water[r_refdef.recurse].reflection ? "Water Reflection Colour" :
+			targ == &shaderstate.water[r_refdef.recurse].refraction ? "Water Refraction Colour" : "RT Colour");
 	}
 
 	depth_imginfo = colour_imginfo;
@@ -6402,8 +6419,8 @@ void VKBE_RT_Gen(struct vk_rendertarg *targ, vk_image_t *colour, uint32_t width,
 		depth_imginfo.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;	//vk_init.c VK_SceneDepthKeep copies the scene's
 	VkAssert(vkCreateImage(vk.device, &depth_imginfo, vkallocationcb, &targ->depth.image));
 	DebugSetName(VK_OBJECT_TYPE_IMAGE, (uint64_t)targ->depth.image,
-		targ == &shaderstate.rt_reflection ? "Water Reflection Depth" :
-		targ == &shaderstate.rt_refraction ? "Water Refraction Depth" : "RT Depth");
+		targ == &shaderstate.water[r_refdef.recurse].reflection ? "Water Reflection Depth" :
+		targ == &shaderstate.water[r_refdef.recurse].refraction ? "Water Refraction Depth" : "RT Depth");
 
 	if (targ->externalimage)	//an external image is assumed to already have memory bound. don't allocate it elsewhere.
 		memset(&targ->colour.mem, 0, sizeof(targ->colour.mem));
@@ -7370,6 +7387,7 @@ static void BE_WaterCapture(struct vk_rendertarg *targ, batch_t *batch, int type
 	VkImageAspectFlags depthaspect = VK_IMAGE_ASPECT_DEPTH_BIT;
 	vrect_t viewrect = r_refdef.vrect;
 	pxrect_t pixels = r_refdef.pxrect;
+	const int fbwidth = vid.fbpwidth, fbheight = vid.fbpheight;
 	VkRenderPassBeginInfo begin = targ->restartinfo;
 	const VkAccessFlags colouraccess = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
 	const VkAccessFlags depthaccess = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
@@ -7377,7 +7395,7 @@ static void BE_WaterCapture(struct vk_rendertarg *targ, batch_t *batch, int type
 	const qboolean msaa = (targ->rpassflags & RP_MULTISAMPLE) != 0;
 	const unsigned int kind = type != 1;
 	const unsigned int query = 4 + kind*2;
-	const qboolean profile = type && vk.frame && vk.frame->profileactive && !(vk.frame->profilewatermask & (1u << kind));
+	const qboolean profile = type && !r_refdef.recurse && vk.frame && vk.frame->profileactive && !(vk.frame->profilewatermask & (1u << kind));
 	double start = 0;
 
 	if (profile)
@@ -7390,6 +7408,9 @@ static void BE_WaterCapture(struct vk_rendertarg *targ, batch_t *batch, int type
 		Con_Printf("[capture] VK %s target %ux%u, %u samples, depth=%u\n",
 			!type ? "portal" : kind ? "refract" : "reflect", targ->width, targ->height,
 			msaa ? (unsigned int)vk.multisamplebits : 1, type == 3);
+	else if (r_capturelog.ival && type)
+		Con_Printf("[capture] VK portal water %s target %ux%u, parent level %i, type %i\n",
+			kind ? "refract" : "reflect", targ->width, targ->height, r_refdef.recurse, type);
 	// Wait for prior draws sampling the targets, even when clearing both.
 	if (vk.depthformat == VK_FORMAT_D16_UNORM_S8_UINT || vk.depthformat == VK_FORMAT_D24_UNORM_S8_UINT || vk.depthformat == VK_FORMAT_D32_SFLOAT_S8_UINT)
 		depthaspect |= VK_IMAGE_ASPECT_STENCIL_BIT;
@@ -7414,7 +7435,7 @@ static void BE_WaterCapture(struct vk_rendertarg *targ, batch_t *batch, int type
 	shaderstate.rc.activepipeline = VK_NULL_HANDLE;
 	VKBE_SelectMode(shaderstate.mode);
 	vkCmdBeginRenderPass(cmd, &begin, VK_SUBPASS_CONTENTS_INLINE);
-	// A portal inside this view pauses it and resumes with restartinfo, which VKBE_RT_Gen left clearing
+	// A child capture pauses this view and resumes with restartinfo, which VKBE_RT_Gen left clearing.
 	targ->restartinfo.renderPass = VK_GetRenderPass(RP_RESUME | targ->rpassflags);
 	targ->restartinfo.clearValueCount = 0;
 	BE_WaterViewport(r_refdef.pxrect);
@@ -7428,7 +7449,7 @@ static void BE_WaterCapture(struct vk_rendertarg *targ, batch_t *batch, int type
 			VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, colourstage,
 			VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_SHADER_READ_BIT, shaderstages);
 	targ->colour.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-	if (targ == &shaderstate.rt_refraction)
+	if (type == 2 || type == 3)
 	{
 		set_image_layout(cmd, targ->depth.image, depthaspect,
 			VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, depthstages,
@@ -7443,8 +7464,8 @@ static void BE_WaterCapture(struct vk_rendertarg *targ, batch_t *batch, int type
 	}
 
 	vk.rendertarg = scene;
-	vid.fbpwidth = scene->width;
-	vid.fbpheight = scene->height;
+	vid.fbpwidth = fbwidth;
+	vid.fbpheight = fbheight;
 	r_refdef.vrect = viewrect;
 	r_refdef.pxrect = pixels;
 }
@@ -7584,6 +7605,8 @@ static qboolean BE_GenerateRefraction(batch_t *batch, shader_t *bs)
 	unsigned int reflectwidth, reflectheight, refractwidth, refractheight;
 	struct vk_rendertarg *scene = vk.rendertarg;
 	unsigned int need = bs->flags;
+	const int level = r_refdef.recurse;
+	struct vk_water_targets *water;
 	qboolean reflection, refraction, texcapture, drawreflect, drawrefract, eligible, noents, sourcewater;
 	struct vk_water_key reflect = {0}, refract = {0};
 	qbyte *waterpvs = NULL;
@@ -7592,25 +7615,27 @@ static qboolean BE_GenerateRefraction(batch_t *batch, shader_t *bs)
 	int oldbem;
 	if (bs->flags & SHADER_HASPORTAL)
 		return BE_GeneratePortalView(batch, bs);
-	//these flags require rendering some view as an fbo
-	if (r_refdef.recurse)
-		return false;
-	if (r_refdef.recurse == r_portalrecursion.ival || r_refdef.recurse == R_MAX_RECURSE)
+	if (level >= r_portalrecursion.ival || level >= R_MAX_RECURSE-1 || !cl.worldmodel)
 		return false;
 	if (shaderstate.mode != BEM_STANDARD && shaderstate.mode != BEM_DEPTHDARK)
 		return false;
-	oldbem = shaderstate.mode;
-	oldil = shaderstate.identitylighting;
-	oldilm = shaderstate.identitylightmap;
-
 #ifdef GLQUAKE
-	if (sourcewaterview && !r_refdef.recurse && !R_SourceWaterViewBatch(batch, &shared, &bs, &need))
+	if (!level && sourcewaterview && !R_SourceWaterViewBatch(batch, &shared, &bs, &need))
 		return false;
 #endif
 	if (shared)
 		batch = shared;
-	sourcewater = cl.worldmodel && cl.worldmodel->fromgame == fg_new &&
-		!!(need & SHADER_HASREFRACTDEPTH) && !(need & (SHADER_HASPORTAL | SHADER_HASRIPPLEMAP));
+	sourcewater = cl.worldmodel->fromgame == fg_new &&
+		(need & SHADER_HASREFRACTDEPTH) && !(need & (SHADER_HASPORTAL | SHADER_HASRIPPLEMAP));
+	// Only depth-bearing Source water gains a recursive capture. A skyroom,
+	// legacy paint-over portal, or portal inside a water capture does not.
+	if (level && (!sourcewater || !(cl.worldmodel->engineflags & MDLF_SOURCEBSP) ||
+		shaderstate.watercapture || !BE_InPortalTarget()))
+		return false;
+	water = &shaderstate.water[level];
+	oldbem = shaderstate.mode;
+	oldil = shaderstate.identitylighting;
+	oldilm = shaderstate.identitylightmap;
 	reflection = !!(need & SHADER_HASREFLECT);
 	refraction = !!(need & (SHADER_HASREFRACT | SHADER_HASREFRACTDEPTH));
 	texcapture = refraction && (r_refract_fbo.ival || (need & SHADER_HASREFRACTDEPTH));
@@ -7638,7 +7663,7 @@ static qboolean BE_GenerateRefraction(batch_t *batch, shader_t *bs)
 		drawrefract = texcapture && !(sourcewaterheld & SHADER_HASREFRACTDEPTH);
 	}
 #endif
-	eligible = !shared && (reflection || texcapture) && BE_WaterKey(batch, &reflect);
+	eligible = !level && !shared && (reflection || texcapture) && BE_WaterKey(batch, &reflect);
 	if (eligible)
 	{
 		model_t *world = cl.worldmodel;
@@ -7696,33 +7721,45 @@ static qboolean BE_GenerateRefraction(batch_t *batch, shader_t *bs)
 			// The render-pass cache uses scene samples. Honor inherited or
 			// equal explicit counts; independent sample counts need separate
 			// render-pass keys. Refraction keeps its sampleable single depth.
-			shaderstate.rt_reflection.rpassflags &= ~RP_MULTISAMPLE;
-			if (!r_refdef.recurse && vk.multisamplebits > VK_SAMPLE_COUNT_1_BIT &&
+			water->reflection.rpassflags &= ~RP_MULTISAMPLE;
+			if (!level && vk.multisamplebits > VK_SAMPLE_COUNT_1_BIT &&
 				(r_reflectmultisample.ival < 0 || r_reflectmultisample.ival == (int)vk.multisamplebits))
-				shaderstate.rt_reflection.rpassflags |= RP_MULTISAMPLE;
-			VKBE_RT_Gen(&shaderstate.rt_reflection, NULL, reflectwidth, reflectheight, true, RT_IMAGEFLAGS);
-			BE_WaterCapture(&shaderstate.rt_reflection, batch, 1, noents, NULL, sourcewater, shared != NULL);
+				water->reflection.rpassflags |= RP_MULTISAMPLE;
+			VKBE_RT_Gen(&water->reflection, NULL, reflectwidth, reflectheight, true, RT_IMAGEFLAGS);
+			BE_WaterCapture(&water->reflection, batch, 1, noents, NULL, sourcewater, shared != NULL);
 #ifdef GLQUAKE
-			sourcewaterheld &= ~SHADER_HASREFLECT;
-			if (shared)
-				sourcewaterheld |= SHADER_HASREFLECT;
+			if (!level)
+			{
+				sourcewaterheld &= ~SHADER_HASREFLECT;
+				if (shared)
+					sourcewaterheld |= SHADER_HASREFLECT;
+			}
 #endif
-			waterreuse.reflectvalid = eligible;
-			waterreuse.reflect = reflect;
+			if (!level)
+			{
+				waterreuse.reflectvalid = eligible;
+				waterreuse.reflect = reflect;
+			}
 		}
 		if (drawrefract)
 		{
-			VKBE_RT_Gen(&shaderstate.rt_refraction, NULL, refractwidth, refractheight, true, RT_IMAGEFLAGS);
-			BE_WaterCapture(&shaderstate.rt_refraction, batch, (need & SHADER_HASREFRACTDEPTH) ? 3 : 2, false, waterpvs, sourcewater, shared != NULL);
+			VKBE_RT_Gen(&water->refraction, NULL, refractwidth, refractheight, true, RT_IMAGEFLAGS);
+			BE_WaterCapture(&water->refraction, batch, (need & SHADER_HASREFRACTDEPTH) ? 3 : 2, false, waterpvs, sourcewater, shared != NULL);
 #ifdef GLQUAKE
-			sourcewaterheld &= ~SHADER_HASREFRACTDEPTH;
-			if (shared)
-				sourcewaterheld |= SHADER_HASREFRACTDEPTH;
+			if (!level)
+			{
+				sourcewaterheld &= ~SHADER_HASREFRACTDEPTH;
+				if (shared)
+					sourcewaterheld |= SHADER_HASREFRACTDEPTH;
+			}
 #endif
-			waterreuse.refractvalid = waterpvs != NULL;
-			waterreuse.refract = refract;
-			if (waterpvs)
-				memcpy(waterreuse.pvs, waterpvs, cl.worldmodel->pvsbytes);
+			if (!level)
+			{
+				waterreuse.refractvalid = waterpvs != NULL;
+				waterreuse.refract = refract;
+				if (waterpvs)
+					memcpy(waterreuse.pvs, waterpvs, cl.worldmodel->pvsbytes);
+			}
 		}
 		// The resumed scene loads its colour and depth, including MSAA attachments.
 		resume.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
@@ -7733,7 +7770,7 @@ static qboolean BE_GenerateRefraction(batch_t *batch, shader_t *bs)
 		BE_WaterViewport(r_refdef.pxrect);
 	}
 	if (texcapture)
-		shaderstate.tex_refraction = &shaderstate.rt_refraction.q_colour;
+		shaderstate.tex_refraction = &water->refraction.q_colour;
 	else if (refraction)
 	{
 		R_DrawPortal(batch, cl.worldmodel->batches, NULL, 3, false, NULL, false, false);
@@ -7782,7 +7819,7 @@ static qboolean BE_GenerateRefraction(batch_t *batch, shader_t *bs)
 		r_refdef.vrect.y = 0;
 		r_refdef.vrect.width = vid.fbvwidth;
 		r_refdef.vrect.height = vid.fbvheight;
-		BE_RT_Begin(&shaderstate.rt_refraction, vid.fbpwidth, vid.fbpheight);
+		BE_RT_Begin(&water->refraction, vid.fbpwidth, vid.fbpheight);
 
 		r_refdef.recurse+=1; //paranoid, should stop potential infinite loops
 		GLBE_SubmitMeshes(cl.worldmodel->batches, SHADER_SORT_RIPPLE, SHADER_SORT_RIPPLE);
@@ -8039,12 +8076,17 @@ static void R_DrawPortal(batch_t *batch, batch_t **blist, batch_t *depthmasklist
 	pvsbuffer_t newvis;
 	float ivmat[16], trmat[16];
 	const qboolean portal = !portaltype;
-	qboolean portalview;
+	const qboolean oldwatercapture = shaderstate.watercapture, oldvoidview = r_voidview;
+	const texid_t oldrefraction = shaderstate.tex_refraction;
+	const int oldarea = r_viewarea, oldcluster = r_viewcluster, oldcluster2 = r_viewcluster2;
+	vec3_t oldvpn, oldright, oldup, oldorigin;
+	qboolean portalview, waterinportal;
 
 	if (r_refdef.recurse >= R_MAX_RECURSE-1)
 		return;
 	//BE_GeneratePortalView's own target, not the legacy loop's paint-over into the scene
 	portalview = portal && vk.rendertarg == &shaderstate.rt_portal[r_refdef.recurse];
+	waterinportal = sourcewater && r_refdef.recurse;
 
 	if (!mesh || !mesh->xyz_array || !mesh->numvertexes)
 		return;
@@ -8093,12 +8135,23 @@ static void R_DrawPortal(batch_t *batch, batch_t **blist, batch_t *depthmasklist
 
 	TRACE(("R_DrawPortal: portal type %i\n", portaltype));
 	if (developer.ival > 1 && !(host_framecount % 60) &&
-		(vk.rendertarg == &shaderstate.rt_reflection || vk.rendertarg == &shaderstate.rt_refraction))
+		(vk.rendertarg == &shaderstate.water[r_refdef.recurse].reflection ||
+		 vk.rendertarg == &shaderstate.water[r_refdef.recurse].refraction))
 		Con_Printf("[vk water capture] frame %i type %i plane %.3f %.3f %.3f %.3f\n",
 			host_framecount, portaltype, plane.normal[0], plane.normal[1], plane.normal[2], plane.dist);
 
 	oldrefdef = r_refdef;
+	VectorCopy(vpn, oldvpn);
+	VectorCopy(vright, oldright);
+	VectorCopy(vup, oldup);
+	VectorCopy(r_origin, oldorigin);
+	shaderstate.watercapture = oldwatercapture || !portal;
+	shaderstate.tex_refraction = r_nulltex;
 	r_refdef.recurse+=1;
+	// Do not apply the portal's oblique Z row to a different camera or to
+	// type 3's sampleable depth. XY and W remain aligned with the parent.
+	if (waterinportal)
+		memcpy(r_refdef.m_projection_std, r_refdef.m_projection_noclip, sizeof(r_refdef.m_projection_std));
 
 	// Capture targets are independent of the primary view's 3D-sky result;
 	// a portal's view draws its own 3D sky (VKBE_DrawWorld), as on GL.
@@ -8386,10 +8439,18 @@ static void R_DrawPortal(batch_t *batch, batch_t **blist, batch_t *depthmasklist
 
 
 	r_refdef = oldrefdef;
+	shaderstate.watercapture = oldwatercapture;
+	shaderstate.tex_refraction = oldrefraction;
+	r_voidview = oldvoidview;
+	r_viewarea = oldarea;
+	r_viewcluster = oldcluster;
+	r_viewcluster2 = oldcluster2;
 
-	/*broken stuff*/
-	AngleVectors (r_refdef.viewangles, vpn, vright, vup);
-	VectorCopy (r_refdef.vieworg, r_origin);
+	// AngleVectors would lose the handedness of a reflected parent basis.
+	VectorCopy(oldvpn, vpn);
+	VectorCopy(oldright, vright);
+	VectorCopy(oldup, vup);
+	VectorCopy(oldorigin, r_origin);
 
 	VKBE_SelectEntity(&r_worldentity);
 
@@ -9638,10 +9699,19 @@ void VKBE_DrawWorld (batch_t **worldbatches)
 	{
 		extern qboolean R_DrawSkyroom(shader_t *skyshader);
 		batch_t *sky;
+		vec3_t oldvpn, oldright, oldup;
+		VectorCopy(vpn, oldvpn);
+		VectorCopy(vright, oldright);
+		VectorCopy(vup, oldup);
 		for (sky = worldbatches[SHADER_SORT_SKY]; sky; sky = sky->next)
 		{
 			if (sky->meshes > sky->firstmesh && R_DrawSkyroom(sky->shader))
 			{
+				// R_DrawSkyroom rebuilds these from angles, losing a mirror portal's
+				// handedness before its water builds the next child view matrix.
+				VectorCopy(oldvpn, vpn);
+				VectorCopy(oldright, vright);
+				VectorCopy(oldup, vup);
 				BE_ClearView(false);
 				if (developer.ival > 1)
 					Con_Printf("Vulkan: rendered Source sky camera\n");
