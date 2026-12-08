@@ -352,4 +352,37 @@ static void Noclip(void)
 	NEAR(pmove.origin[2],1140,0.01f);
 	printf("PASS noclip: still holds z, cs16 1000 u/s (ducked too), +speed 2560, held jump stays, +moveup climbs\n");
 }
-int main(void) {Dry();Clock();CollisionAndNoEquipment();CS16();Autohop();Duck();ServerEye();Noclip();WaterLadder();ReviewedControls();puts("PASS AG world solver fixtures (not BSP/socket/oracle acceptance)");return 0;}
+static void CS16ZoneSteps(void)
+{
+	int msec, residue;
+	for (residue = 0; residue < 10; ++residue)
+	for (msec = 0; msec <= 255; ++msec)
+	{
+		float parts[8], batch_pos, batch_carry;
+		int k, n, ticks, batch_ticks, enter = 0, finish = 0;
+		Reset(); movevars.profilekind = PMPROFILE_CS16;
+		pmove.origin[2] = 1000; pmove.velocity[0] = 320;
+		pmove.msec_carry = residue * 0.001f;
+		pmove.cmd.msec = msec; PMAg_PlayerMove(1);
+		batch_pos = pmove.origin[0]; batch_ticks = pmove.ticksrun; batch_carry = pmove.msec_carry;
+		Reset(); movevars.profilekind = PMPROFILE_CS16;
+		pmove.origin[2] = 1000; pmove.velocity[0] = 320;
+		pmove.msec_carry = residue * 0.001f;
+		n = PMAg_CS16CommandParts(pmove.msec_carry, msec, parts);
+		CHECK(n == batch_ticks);
+		if (n < 2) continue;
+		for (k = ticks = 0; k < n; ++k)
+		{
+			pmove.cmd.msec = parts[k]; PMAg_PlayerMove(1);
+			CHECK(pmove.ticksrun == 1); ++ticks;
+			if (!enter && pmove.origin[0] >= 5) enter = ticks;
+			if (!finish && pmove.origin[0] >= 17) finish = ticks;
+		}
+		CHECK(ticks == batch_ticks); NEAR(pmove.origin[0], batch_pos, 1e-5f);
+		NEAR(pmove.msec_carry, batch_carry, 1e-6f);
+		CHECK(enter == 2);
+		if (n >= 6) CHECK(finish == 6 && finish - enter == 4);
+	}
+	puts("PASS CS16 packed and single commands expose the same zone crossings at ticks 2 and 6");
+}
+int main(void) {Dry();Clock();CollisionAndNoEquipment();CS16();CS16ZoneSteps();Autohop();Duck();ServerEye();Noclip();WaterLadder();ReviewedControls();puts("PASS AG world solver fixtures (not BSP/socket/oracle acceptance)");return 0;}

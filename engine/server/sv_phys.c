@@ -4351,8 +4351,8 @@ static void SV_AGOverride(const char *name, const char *value)
 	Cvar_ForceSet(var, value);
 }
 
-//Patch 1659: is the map about to load a GoldSrc BSP? Its package is mounted by now (SV_Map_f's automount).
-static qboolean SV_MapIsGoldSrc(const char *name)
+// SV_Map_f has already mounted the package. Check the very copy the map loader will use.
+static int SV_MapBSPMagic(const char *name)
 {
 	extern char sv_mappreferhint[];
 	int ver = 0;
@@ -4361,11 +4361,15 @@ static qboolean SV_MapIsGoldSrc(const char *name)
 	f = FS_OpenVFS(va("maps/%s.bsp", name), "rb", FS_GAME);
 	FS_ClearPreferHint();
 	if (!f)
-		return false;
+		return 0;
 	if (VFS_READ(f, &ver, sizeof(ver)) != sizeof(ver))
 		ver = 0;
 	VFS_CLOSE(f);
-	return LittleLong(ver) == 30;	//bspfile.h BSPVERSIONHL
+	return LittleLong(ver);
+}
+static qboolean SV_MapIsGoldSrc(const char *name)
+{
+	return SV_MapBSPMagic(name) == 30;	// BSPVERSIONHL
 }
 qboolean SV_LobbyRaceChange(const char *race, const char *map)
 {
@@ -4484,19 +4488,26 @@ void SV_ApplyGamemode(const char *mapname)
 	char name[MAX_QPATH];
 	const char *race = "", *next = sv_lobby_race_next.string;
 	cvar_t *te = Cvar_FindVar("tournament_enable"), *tr = Cvar_FindVar("tournament_reserved");
-	qboolean goldsrc = false;
+	qboolean goldsrc, cs16_source = false;
+	int magic;
 
 	if (!mapname || !*mapname)
 		return;
 	SV_BareMapName(mapname, name, sizeof(name));
 	if (*next && !(te && te->value) && !(tr && *tr->string))
 	{
-		goldsrc = SV_MapIsGoldSrc(name);
+		magic = SV_MapBSPMagic(name);
+		goldsrc = magic == 30;
 		if (!Q_strcasecmp(next, va("goldsrc250:%s", name)) &&
 			(goldsrc || !Q_strncasecmp(name, "bhop_", 5) || !Q_strcasecmp(name, "agtricks")))
 			race = "goldsrc250";
-		else if (!Q_strcasecmp(next, va("cs16:%s", name)) && goldsrc)
-			race = "cs16";
+		else if (!Q_strcasecmp(next, va("cs16:%s", name)))
+		{
+			// The directory checks the surf catalogue; the native loader checks which BSP is actually mounted.
+			cs16_source = magic == ('V' | 'B' << 8 | 'S' << 16 | 'P' << 24);
+			if (goldsrc || cs16_source)
+				race = "cs16";
+		}
 		else if (!Q_strcasecmp(next, va("ahop:%s", name)) && !goldsrc)
 			race = "ahop";
 	}
@@ -4509,6 +4520,11 @@ void SV_ApplyGamemode(const char *mapname)
 	if (!strcmp(race, "ahop") && strcmp(pms_appliedfile, "cfg/lobby/mode_ahop.cfg"))
 		race = "";
 	InfoBuf_SetValueForStarKey(&svs.info, "*lobbyrace", *race ? race : "default");
+	if (isDedicated)
+	{
+		InfoBuf_SetValueForStarKey(&svs.info, "*lobby_source_cs16", "1");
+		InfoBuf_SetValueForStarKey(&svs.info, "*lobby_cs16_source", cs16_source ? "1" : "");
+	}
 
 	if (pms_mapover)
 		Con_Printf("^5movement^7: %s adds %i cvar%s from %s\n",

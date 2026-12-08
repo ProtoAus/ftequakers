@@ -29,6 +29,7 @@ const pmprofile_t *PM_ProfileBySelector(const char *selector);
 #define PM_ProfileHL2(kind) ((kind) == PMPROFILE_HL2PRE || (kind) == PMPROFILE_HL2POST)
 // Most fixed ticks one command may run: 8 at 100/250, 32 (32 ms) at 1000.
 int PMAg_TickBudget(float tick);
+int PMAg_CS16CommandParts(float carry, float msec, float parts[8]);
 float PMAg_CS16StaminaRatio(const playermove_t *move);
 
 int PMAg_ProfileRate(const char *identity, int version, float tick);

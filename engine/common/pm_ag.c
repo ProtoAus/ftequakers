@@ -36,6 +36,25 @@ int PMAg_TickBudget(float tick)
 	return tick == 0.001f ? 32 : 8;
 }
 
+int PMAg_CS16CommandParts(float carry, float msec, float parts[8])
+{
+	const float tick = 0.01f, epsilon = 0.0000001f; // same as PMAg_PlayerMove
+	float available = carry + msec * 0.001f;
+	int n = 0, k;
+	if (!(carry >= 0 && carry < tick) || !isfinite(available)) return 0;
+	while (n < 8 && available + epsilon >= tick)
+	{
+		available -= tick;
+		++n;
+	}
+	if (n < 2) return n;
+	parts[0] = (tick - carry) * 1000.0f;
+	for (k = 1; k < n - 1; ++k) parts[k] = 10.0f;
+	// At budget exhaustion, discard the tail only if it held at least one more tick.
+	parts[n - 1] = 10.0f + (available + epsilon < tick ? available * 1000.0f : 0);
+	return n;
+}
+
 int PMAg_ProfileRate(const char *identity, int version, float tick)
 {
 	const pmprofile_t *p = PM_ProfileByIdentity(identity);

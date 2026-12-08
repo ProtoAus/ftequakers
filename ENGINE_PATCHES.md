@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2257 — Source surf in CS 1.6 lobbies and shared Maps filters
+
+**Problem.** Alternate rulesets hid Maps filters, held Ahop BSPs could be omitted from the directory, and CS 1.6 lobbies only accepted GoldSrc BSPs. Timing a Source course at the end of a packed CS 1.6 command could miss a start or finish crossing between mover steps.
+
+**Change.** Keep tier, library, favourites, and sorting visible across rulesets and combine Surf, Bhop, Ahop and Climb/KZ into a single Mode slider. Publish held Ahop maps without changing Default pool policy. Dedicated CS 1.6 accepts Source surf courses and runs QC once per 10 ms gameplay step without raising the mover's command budget. Server-timed main-track bests stay separate by BSP, zone and timer rules. GoldSrc button courses remain untimed. No standard or tournament board, wire packet or qcbuild change.
+
+**Verified.** Three QC VMs and the Linux dedicated server compiled; exercised every menu ruleset at 800×600 and 640×480. An isolated server switched an existing Source surf BSP from Default to `cs16-v1` and advertised its timed course. The native mover fixture checked equivalent start/finish crossings for 0–255 ms commands and 0–9 ms carry. A real loopback client on a Source BSP with a fixture main course posted the same nine authoritative ticks with 100 and 50 FPS command batching. Backend join, board, map-pool and both roster writers passed their fixture suites. No production deployment or full-corpus run.
+
 ## Patch 2256 — Vulkan sun shadows for authored Source cutouts
 
 **Problem.** Vulkan's Source sun atlas admitted opaque map geometry but missed material cutouts that already cast a masked shadow in OpenGL.
