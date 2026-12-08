@@ -87,6 +87,8 @@ typedef struct
 //	float moment[12];
 	float animstrength;
 	float animmatrix[12];
+	float previous[12];
+	qboolean previous_valid;
 } body_t;
 #endif
 
@@ -105,6 +107,7 @@ typedef struct skelobject_s
 
 #ifdef RAGDOLL
 	int numanimated;
+	qboolean interpolate;
 	struct skelobject_s *animsource;
 	unsigned int numbodies;
 	body_t *body;
@@ -528,16 +531,17 @@ static qboolean rag_dollline(dollcreatectx_t *ctx, int linenum)
 		ctx->body->dimensions[1] = atof(Cmd_Argv(2));
 		ctx->body->dimensions[2] = atof(Cmd_Argv(3));
 	}
-	else if (ctx->body && argc == 4 && !stricmp(cmd, "offset"))
+	else if (ctx->body && (argc == 4 || argc == 7) && !stricmp(cmd, "offset"))
 	{
 		vec3_t ang;
 		ctx->body->isoffset = true;
 		ctx->body->relmatrix[3] = atof(val);
 		ctx->body->relmatrix[7] = atof(Cmd_Argv(2));
 		ctx->body->relmatrix[11] = atof(Cmd_Argv(3));
-		ang[0] = atof(Cmd_Argv(4));
-		ang[1] = atof(Cmd_Argv(5));
-		ang[2] = atof(Cmd_Argv(6));
+		// Optional pitch, yaw, roll in degrees; e.g. turn a capsule's local Z onto the limb's Y.
+		ang[0] = argc == 7 ? atof(Cmd_Argv(4)) : 0;
+		ang[1] = argc == 7 ? atof(Cmd_Argv(5)) : 0;
+		ang[2] = argc == 7 ? atof(Cmd_Argv(6)) : 0;
 		AngleVectorsFLU(ang, &ctx->body->relmatrix[0], &ctx->body->relmatrix[4], &ctx->body->relmatrix[8]);
 		Matrix3x4_Invert_Simple(ctx->body->relmatrix, ctx->body->inverserelmatrix);
 	}
@@ -1036,6 +1040,13 @@ void skel_info_f(void)
 			{
 				Con_Printf(" ragdoll: %s%s\n", skelobjects[i].doll->name, ((skelobjects[i].doll == skelobjects[i].model->dollinfo)?" (model default)":""));
 				Con_Printf(" phys bodies: %i\n", skelobjects[i].doll->numbodies);
+#if defined(HAVE_CLIENT) && defined(CSQC_DAT)
+				if (skelobjects[i].interpolate)
+				{
+					extern float csqc_ragdoll_fraction;
+					Con_Printf(" render interpolation: on (%.3f)\n", csqc_ragdoll_fraction);
+				}
+#endif
 			}
 			if (skelobjects[i].entity)
 				Con_Printf(" entity: %i (%s)\n", skelobjects[i].entity->entnum, skelobjects[i].world->progs->StringToNative(skelobjects[i].world->progs, skelobjects[i].entity->v->classname));
@@ -1247,6 +1258,7 @@ static void rag_uninstanciate(skelobject_t *sko)
 	BZ_Free(sko->body);
 	sko->body = NULL;
 	sko->numbodies = 0;
+	sko->interpolate = false;
 
 	sko->doll->uses--;
 	sko->doll = NULL;
@@ -1295,7 +1307,7 @@ static qboolean rag_animate(skelobject_t *sko, doll_t *doll, float *emat)
 }
 static qboolean rag_instanciate(skelobject_t *sko, doll_t *doll, float *emat, wedict_t *ent)
 {
-	int i;
+	int i, count;
 	float *bmat;
 	float bodymat[12], worldmat[12];
 	vec3_t aaa2[3];
@@ -1305,36 +1317,48 @@ static qboolean rag_instanciate(skelobject_t *sko, doll_t *doll, float *emat, we
 	rbebody_t *body1, *body2;
 	rbejointinfo_t *j;
 	float *absolutes;
-	sko->numbodies = doll->numbodies;
-	sko->body = BZ_Malloc(sizeof(*sko->body) * sko->numbodies);
+	if (!bones || numbones != sko->numbones || numbones != doll->numbones)
+		return false;
+
+	// Track the initialized prefix so failure cannot destroy unread body handles.
+	sko->numbodies = 0;
+	sko->body = BZ_Malloc(sizeof(*sko->body) * doll->numbodies);
 	sko->doll = doll;
 	doll->uses++;
 	sko->numanimated = 0;
 
-	if (bones && doll->refanim)
+	absolutes = alloca(sizeof(float) * 12 * numbones);
+	for (i = 0; i < numbones; i++)
+		Matrix3x4_Invert_Simple(bones[i].inverse, absolutes + 12*i);
+	// -1 is the skin pose; frame 0 is a real pose. A loader that only
+	// exposes an absolute animation may return no relatives. Keep the skin
+	// matrices in that case rather than passing uninitialized data to physics.
+	if (doll->refanim >= 0)
 	{
 		framestate_t fstate = {0};
-		float *relatives = alloca(sizeof(float)*12*numbones*2);
-		fstate.g[FS_REG].frame[0] = doll->refanim;			//which anim we're using as the reference
-		fstate.g[FS_REG].frametime[0] = doll->refanimtime;	//first pose of the anim
+		float *pose = alloca(sizeof(float) * 12 * numbones);
+		fstate.g[FS_REG].frame[0] = doll->refanim;
+		fstate.g[FS_REG].frametime[0] = doll->refanimtime;
 		fstate.g[FS_REG].lerpweight[0] = 1;
 		fstate.g[FS_REG].endbone = numbones;
 
-		absolutes = relatives+numbones*12;
-		numbones = Mod_GetBoneRelations(sko->model, 0, numbones, bones, &fstate, relatives);
-		for (i = 0; i < numbones; i++)
-		{	//compute the absolutes. not gonna make a bg3 reference here.
-			if (bones[i].parent>=0)
-				R_ConcatTransforms((void*)(absolutes+12*bones[i].parent), (void*)(relatives+12*i), (void*)(absolutes+12*i));
-			else
-				memcpy(absolutes+12*i, relatives+12*i, sizeof(float)*12);
+		count = Mod_GetBoneRelations(sko->model, 0, numbones, bones, &fstate, pose);
+		if (count == numbones)
+		{
+			for (i = 0; i < numbones; i++)
+				if (bones[i].parent >= 0)
+					R_ConcatTransforms((void*)(absolutes+12*bones[i].parent), (void*)(pose+12*i), (void*)(absolutes+12*i));
+				else
+					memcpy(absolutes+12*i, pose+12*i, sizeof(float)*12);
 		}
+		else
+			Con_DPrintf("ragdoll %s: incomplete reference animation, using skin pose\n", doll->name);
 	}
-	else absolutes = NULL;
 
-	for (i = 0; i < sko->numbodies; i++)
+	for (i = 0; i < doll->numbodies; i++)
 	{
 		memset(&sko->body[i], 0, sizeof(sko->body[i]));
+		sko->numbodies = i + 1;
 
 		sko->body[i].animstrength = doll->body[i].animate;
 		if (sko->body[i].animstrength)
@@ -1343,12 +1367,8 @@ static qboolean rag_instanciate(skelobject_t *sko, doll_t *doll, float *emat, we
 		//spawn the body in the base pose, so we can add joints etc (also ignoring the entity matrix, we'll fix all that up later).
 		if (doll->spawnatcur)	//nettest: bake at the entity's CURRENT skeleton pose (= the death pose cloned in) instead of the reference pose
 			memcpy(bodymat, sko->bonematrix + 12*doll->body[i].bone, sizeof(float)*12);
-		else if (absolutes)	//we have a reference pose
-			memcpy(bodymat, absolutes+12*doll->body[i].bone, sizeof(float)*12);
-		else if (1)
-			Matrix3x4_Invert_Simple(bones[doll->body[i].bone].inverse, bodymat);
 		else
-			rag_genbodymatrix(sko, &doll->body[i], emat, bodymat);
+			memcpy(bodymat, absolutes+12*doll->body[i].bone, sizeof(float)*12);
 		//nettest: apply the body's bone-local offset HERE (same bmat*relmatrix the re-pose loop below uses) so
 		//the joints get baked against the ALREADY-offset bodies.  Without this the joint local frames are baked
 		//at the un-offset bone and the re-pose then slides every anchor by the offset => joints anchor at the
@@ -1362,7 +1382,7 @@ static qboolean rag_instanciate(skelobject_t *sko, doll_t *doll, float *emat, we
 			memcpy(bodymat, otmp, sizeof(float)*12);
 		}
 		if (!sko->world->rbe->RagCreateBody(sko->world, &sko->body[i].odebody, &doll->body[i], bodymat, ent))
-			return false;
+			goto fail;
 	}
 	sko->numjoints = doll->numjoints;
 	sko->joint = BZ_Malloc(sizeof(*sko->joint) * sko->numjoints);
@@ -1378,20 +1398,8 @@ static qboolean rag_instanciate(skelobject_t *sko, doll_t *doll, float *emat, we
 
 		if (doll->spawnatcur)	//nettest: anchor at the entity's CURRENT pose pivot bone (bmat == sko->bonematrix + bone*12), matching where the bodies were baked
 			memcpy(worldmat, bmat, sizeof(float)*12);
-		else if (absolutes)	//we have a reference pose
-			memcpy(worldmat, absolutes+12*bone, sizeof(float)*12);	//nettest: use the JOINT's pivot bone (bone==j->bonepivot), NOT doll->body[i].bone (i is the joint index here, so that grabbed an unrelated body's bone and anchored every joint 8-27u off => "disconnected" limbs). Matches the non-refpose fallback below.
-		else if (1)
-		{	//FIXME: j->offset isn't actually used?!?
-			Matrix3x4_Invert_Simple(bones[j->bonepivot].inverse, worldmat);
-		}
 		else
-		{
-			memcpy(bodymat, bmat, sizeof(bodymat));
-			bodymat[3] += j->offset[0];
-			bodymat[3+4] += j->offset[1];
-			bodymat[3+8] += j->offset[2];
-			R_ConcatTransforms((void*)emat, (void*)bodymat, (void*)worldmat);
-		}
+			memcpy(worldmat, absolutes+12*bone, sizeof(float)*12);
 		aaa2[0][0] = worldmat[3];
 		aaa2[0][1] = worldmat[3+4];
 		aaa2[0][2] = worldmat[3+8];
@@ -1400,7 +1408,7 @@ static qboolean rag_instanciate(skelobject_t *sko, doll_t *doll, float *emat, we
 		//delta = worldmat * inv(absolutes[pivot]); worldmat is the bake-pose pivot matrix (== absolutes for
 		//`spawnpose reference` => delta is IDENTITY => the authored axis is UNCHANGED, so ref-mode dolls keep their
 		//tuned behaviour; == the current/death pose for `spawnpose current` => the axis tracks the bone).
-		if (absolutes)
+		if (doll->spawnatcur)
 		{
 			float invref[12], delta[12];
 			vec3_t ax;
@@ -1416,7 +1424,6 @@ static qboolean rag_instanciate(skelobject_t *sko, doll_t *doll, float *emat, we
 		}
 
 		sko->world->rbe->RagCreateJoint(sko->world, &sko->joint[i], j, body1, body2, aaa2);
-
 		sko->world->rbe->RagEnableJoint(&sko->joint[i], j->startenabled);
 	}
 
@@ -1424,7 +1431,7 @@ static qboolean rag_instanciate(skelobject_t *sko, doll_t *doll, float *emat, we
 	//this might result in the body flying across the room...
 	for (i = 0; i < sko->numbodies; i++)
 	{
-		if (doll->spawnatref && absolutes)
+		if (doll->spawnatref)
 		{
 			//nettest: keep the body AT the reference pose (just transformed into world space by emat), instead of
 			//re-posing it to the entity's current anim (sko->bonematrix).  The joints + spring were baked with the
@@ -1441,7 +1448,8 @@ static qboolean rag_instanciate(skelobject_t *sko, doll_t *doll, float *emat, we
 		}
 		else
 			rag_genbodymatrix(sko, &doll->body[i], emat, bodymat);
-		sko->world->rbe->RagMatrixToBody(&sko->body[i].odebody, bodymat);
+		if (!sko->world->rbe->RagMatrixToBody(&sko->body[i].odebody, bodymat))
+			goto fail;
 	}
 
 	//nettest: seed a LIMP ragdoll with the spawning entity's momentum so it can be THROWN.  This MUST run
@@ -1463,12 +1471,83 @@ static qboolean rag_instanciate(skelobject_t *sko, doll_t *doll, float *emat, we
 
 	sko->doll->numdefaultanimated = sko->numanimated;
 	return true;
+
+fail:
+	rag_uninstanciate(sko);
+	sko->numanimated = 0;
+	return false;
 }
 
 void CLQ1_AddOrientedCube(shader_t *shader, vec3_t mins, vec3_t maxs, float *matrix, float r, float g, float b, float a);
 void CLQ1_AddOrientedCylinder(shader_t *shader, float radius, float height, qboolean capsule, float *matrix, float r, float g, float b, float a);
 void CLQ1_DrawLine(shader_t *shader, vec3_t v1, vec3_t v2, float r, float g, float b, float a);
-static void rag_derive(skelobject_t *sko, skelobject_t *asko, float *emat)
+static qboolean rag_validrotation(const float *mat)
+{
+	vec3_t x, y, z, cross;
+	int i;
+	for (i = 0; i < 12; i++)
+		if (!isfinite(mat[i]))
+			return false;
+	VectorSet(x, mat[0], mat[4], mat[8]);
+	VectorSet(y, mat[1], mat[5], mat[9]);
+	VectorSet(z, mat[2], mat[6], mat[10]);
+	CrossProduct(x, y, cross);
+	return DotProduct(cross, z) > 0.1f;
+}
+
+#if defined(HAVE_CLIENT) && defined(CSQC_DAT)
+extern float csqc_ragdoll_fraction;
+
+// Opt-in, render-only history: retain the pose at the start of the latest
+// fixed CSQC tick, even when several physics ticks run in one render frame.
+void rag_captureinterpolation(world_t *world)
+{
+	int i;
+	unsigned int j;
+	for (i = 0; i < numskelobjectsused; i++)
+	{
+		skelobject_t *sko = &skelobjects[i];
+		if (sko->world != world || !sko->interpolate || !sko->doll)
+			continue;
+		for (j = 0; j < sko->numbodies; j++)
+		{
+			body_t *body = &sko->body[j];
+			world->rbe->RagMatrixFromBody(world, &body->odebody, body->previous);
+			body->previous_valid = rag_validrotation(body->previous);
+		}
+	}
+}
+
+static void rag_interpolate_body(const body_t *body, float *mat)
+{
+	// Reuse the engine's rotation conversion, but never use its packed
+	// position (a ragdoll's world translation need not fit a network bone).
+	short packed[7];
+	vec4_t from, to, rot;
+	vec3_t pos, scale = {1, 1, 1};
+	float f = csqc_ragdoll_fraction, invlen;
+	int i;
+	if (!body->previous_valid || f >= 1)
+		return;
+	if (f <= 0)
+	{
+		memcpy(mat, body->previous, sizeof(body->previous));
+		return;
+	}
+	Bones_To_PosQuat4(1, body->previous, packed);
+	for (i = 0; i < 4; i++) from[i] = packed[i+3] / 32767.0f;
+	Bones_To_PosQuat4(1, mat, packed);
+	for (i = 0; i < 4; i++) to[i] = packed[i+3] / 32767.0f;
+	QuaternionSlerp(from, to, f, rot);
+	invlen = 1.0f / sqrtf(rot[0]*rot[0] + rot[1]*rot[1] + rot[2]*rot[2] + rot[3]*rot[3]);
+	for (i = 0; i < 4; i++) rot[i] *= invlen;
+	for (i = 0; i < 3; i++)
+		pos[i] = body->previous[4*i+3] + f * (mat[4*i+3] - body->previous[4*i+3]);
+	GenMatrixPosQuat4Scale(pos, rot, scale, mat);
+}
+#endif
+
+static qboolean rag_derive(skelobject_t *sko, skelobject_t *asko, float *emat)
 {
 	doll_t *doll = sko->doll;
 	float *bmat = sko->bonematrix;
@@ -1479,6 +1558,8 @@ static void rag_derive(skelobject_t *sko, skelobject_t *asko, float *emat)
 	float invemat[12];
 	float bodymat[12], rel[12];
 
+	if (!bones || numbones != sko->numbones || (asko && asko->numbones != numbones))
+		return false;
 	Matrix3x4_Invert(emat, invemat);
 
 #ifndef SERVERONLY
@@ -1575,6 +1656,12 @@ static void rag_derive(skelobject_t *sko, skelobject_t *asko, float *emat)
 		{
 			//bones with a body are given an absolute pose matching that body.
 			sko->world->rbe->RagMatrixFromBody(sko->world, &sko->body[doll->bone[i].bodyidx].odebody, bodymat);
+			if (!rag_validrotation(bodymat))
+				return false;
+#if defined(HAVE_CLIENT) && defined(CSQC_DAT)
+			if (sko->interpolate)
+				rag_interpolate_body(&sko->body[doll->bone[i].bodyidx], bodymat);
+#endif
 			if (doll->body[doll->bone[i].bodyidx].isoffset)
 			{
 				//nettest: inverse of the BONE-LOCAL offset (genbodymatrix now does bmat*relmatrix): first go
@@ -1613,10 +1700,13 @@ static void rag_derive(skelobject_t *sko, skelobject_t *asko, float *emat)
 				memcpy((void*)((float*)bmat+i*12), bodymat, sizeof(float)*12);
 			}
 		}
+		if (!rag_validrotation(bmat + i*12))
+			return false;
 	}
 
 	//if it wasn't before, it definitely is now.
 	sko->type = SKEL_ABSOLUTE;
+	return true;
 }
 
 //called each physics frame to update the body velocities for animation
@@ -1795,12 +1885,17 @@ void rag_updatedeltaent(world_t *w, entity_t *ent, lerpents_t *le)
 		if (sko->doll != mod->dollinfo)
 		{
 			rag_uninstanciate(sko);
-			rag_instanciate(sko, mod->dollinfo, emat, NULL);
+			if (!rag_instanciate(sko, mod->dollinfo, emat, NULL))
+				return;
 		}
 		if (sko->numanimated)
 			rag_animate(sko, sko->doll, emat);
 
-		rag_derive(sko, sko->numanimated?&skorel:NULL, emat);
+		if (!rag_derive(sko, sko->numanimated?&skorel:NULL, emat))
+		{
+			rag_removedeltaent(le);
+			return;
+		}
 
 		ent->framestate.bonestate = sko->bonematrix;
 		ent->framestate.bonecount = sko->numbones;
@@ -1838,6 +1933,7 @@ void QCBUILTIN PF_skel_ragedit(pubprogfuncs_t *prinst, struct globalvars_s *pr_g
 	skelobject_t *sko, *psko;
 	doll_t *doll;
 	float emat[12];
+	qboolean interpolate = false;
 
 	pvec3_t d[3], a;
 	//fixme: respond to renderflags&USEAXIS? scale?
@@ -1881,6 +1977,36 @@ void QCBUILTIN PF_skel_ragedit(pubprogfuncs_t *prinst, struct globalvars_s *pr_g
 
 		ragname = Cmd_TokenizeString(ragname, false, false);
 		cmd = Cmd_Argv(0);
+		// Loading a new .doll tokenizes its lines and replaces Cmd_Argv.
+		interpolate = !stricmp(cmd, "doll") && !stricmp(Cmd_Argv(2), "interp");
+		if (!stricmp(cmd, "still"))
+		{
+			// Compare actual consecutive physics poses, not interpolated render
+			// poses. QC requires a continuous quiet period before keeping a pose.
+			int i, k;
+			if (!sko->doll || !sko->interpolate || !sko->numbodies)
+				return;
+			for (i = 0; i < sko->numbodies; i++)
+			{
+				body_t *body = &sko->body[i];
+				float now[12], move = 0, turn = 0, delta;
+				if (!body->previous_valid)
+					return;
+				w->rbe->RagMatrixFromBody(w, &body->odebody, now);
+				if (!rag_validrotation(now))
+					return;
+				for (k = 0; k < 12; k++)
+				{
+					delta = now[k] - body->previous[k];
+					if (k % 4 == 3) move += delta * delta;
+					else turn += delta * delta;
+				}
+				if (move > 0.04f*0.04f || turn > 0.006f*0.006f)
+					return;
+			}
+			G_FLOAT(OFS_RETURN) = 1;
+			return;
+		}
 		if (!stricmp(cmd, "enablejoint"))
 		{
 			int idx;
@@ -1911,7 +2037,7 @@ void QCBUILTIN PF_skel_ragedit(pubprogfuncs_t *prinst, struct globalvars_s *pr_g
 		//nettest: shove a RUNNING doll's bodies (bullets / gravity-gun / throw).  Wraps the backend
 		//RagSetBodyVelocity (both box3d+ode implement it; guarded like rag_instanciate's throw-seed).
 		//`impulse <vx vy vz>`            = set EVERY body's velocity (whole-doll drag/fling).
-		//`impulsebody <name> <vx vy vz>` = set ONE named body (the rest follows through the joints).
+		//`impulsebody <name> <vx vy vz> [wx wy wz]` = seed one body, angular rate in world rad/s.
 		else if (!stricmp(cmd, "impulse"))
 		{
 			vec3_t v, av = {0,0,0};
@@ -1928,6 +2054,14 @@ void QCBUILTIN PF_skel_ragedit(pubprogfuncs_t *prinst, struct globalvars_s *pr_g
 			vec3_t v, av = {0,0,0};
 			int body = sko->doll ? rag_finddollbody(sko->doll, Cmd_Argv(1)) : -1;
 			v[0] = atof(Cmd_Argv(2)); v[1] = atof(Cmd_Argv(3)); v[2] = atof(Cmd_Argv(4));
+			if (Cmd_Argc() == 8)
+			{
+				av[0] = atof(Cmd_Argv(5)); av[1] = atof(Cmd_Argv(6)); av[2] = atof(Cmd_Argv(7));
+				if (!isfinite(av[0]) || !isfinite(av[1]) || !isfinite(av[2]))
+					return;
+			}
+			if (!isfinite(v[0]) || !isfinite(v[1]) || !isfinite(v[2]))
+				return;
 			if (body >= 0 && sko->world->rbe->RagSetBodyVelocity)
 				sko->world->rbe->RagSetBodyVelocity(sko->world, &sko->body[body].odebody, v, av);
 			G_FLOAT(OFS_RETURN) = (body >= 0);
@@ -2022,6 +2156,15 @@ void QCBUILTIN PF_skel_ragedit(pubprogfuncs_t *prinst, struct globalvars_s *pr_g
 		}
 		if (sko->numanimated)
 			rag_animate(sko, doll, emat);
+#if defined(HAVE_CLIENT) && defined(CSQC_DAT)
+		if (interpolate)
+		{
+			extern world_t csqc_world;
+			sko->interpolate = sko->world == &csqc_world;
+		}
+#else
+		(void)interpolate;
+#endif
 	}
 	else if (!doll)
 	{
@@ -2040,8 +2183,7 @@ void QCBUILTIN PF_skel_ragedit(pubprogfuncs_t *prinst, struct globalvars_s *pr_g
 		G_FLOAT(OFS_RETURN) = 0;
 		return;
 	}
-	rag_derive(sko, psko, emat);
-	G_FLOAT(OFS_RETURN) = 1;
+	G_FLOAT(OFS_RETURN) = rag_derive(sko, psko, emat);
 #endif
 }
 
@@ -2178,7 +2320,10 @@ void QCBUILTIN PF_skel_build(pubprogfuncs_t *prinst, struct globalvars_s *pr_glo
 		if (addition == 0) /*wipe it*/
 			memset(skelobj->bonematrix + firstbone*12, 0, sizeof(float)*12*(lastbone-firstbone));
 		else if (addition == 1) /*replace everything*/
-			Mod_GetBoneRelations(model, firstbone, lastbone, boneinfo, &fstate, skelobj->bonematrix);
+		{
+			if (Mod_GetBoneRelations(model, firstbone, lastbone, boneinfo, &fstate, skelobj->bonematrix) != lastbone)
+				return;
+		}
 		else
 		{
 			//scale new

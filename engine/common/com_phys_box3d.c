@@ -31,6 +31,9 @@
 #ifndef FTEPLUGIN
 #define FTEPLUGIN
 #define Plug_Init Plug_Box3D_Init
+#define BOX3D_STATIC_CALL QDECL
+#else
+#define BOX3D_STATIC_CALL
 #endif
 
 #include "../../plugins/plugin.h"
@@ -80,6 +83,9 @@ static int VectorCompare (const vec3_t v1, const vec3_t v2)
 //which the plugin build #defines to (*cvar_r_meshpitch)); the physics backend must provide them.
 cvar_t *cvar_r_meshpitch;
 cvar_t *cvar_r_meshroll;
+#else
+static cvar_t *cvar_r_meshpitch;
+static cvar_t *cvar_r_meshroll;
 #endif
 
 static rbeplugfuncs_t *rbefuncs;
@@ -334,12 +340,20 @@ static void World_Box3D_Frame_BodyFromEntity(world_t *world, wedict_t *ed)
 	scale     = ed->xv->scale ? ed->xv->scale : 1;
 	model     = NULL;
 
+	// Triggers test overlap in the mover, not contact in the rigid-body
+	// solver. A shaped Source trigger is not a box (nor a trimesh).
+	if (solid == SOLID_TRIGGER || solid == SOLID_BSPTRIGGER)
+	{
+		if (ed->rbe.physics)
+			World_Box3D_RemoveFromEntity(world, ed);
+		return;
+	}
+
 	if (!geomtype)
 	{
 		switch(solid)
 		{
 		case SOLID_NOT:				geomtype = GEOMTYPE_NONE;		break;
-		case SOLID_TRIGGER:			geomtype = GEOMTYPE_NONE;		break;
 		case SOLID_BSP:				geomtype = GEOMTYPE_TRIMESH;	break;
 		case SOLID_PHYSICS_TRIMESH:	geomtype = GEOMTYPE_TRIMESH;	break;
 		case SOLID_PHYSICS_BOX:		geomtype = GEOMTYPE_BOX;		break;
@@ -1102,18 +1116,27 @@ static b3Quat Box3D_JointBasisQuat(const vec3_t axis, int axisSlot)
 static qboolean QDECL World_Box3D_RagMatrixToBody(rbebody_t *bodyptr, float *mat)
 {
 	b3BodyId body;
-	vec3_t forward, left, up;
+	vec3_t forward, left, up, cross;
 	b3Pos pos;
 	b3Quat q;
+	int i;
 	if (!bodyptr->body)
 		return false;
+	for (i = 0; i < 12; i++)
+		if (!isfinite(mat[i]))
+			return false;
 	body = B3RAGBODY(bodyptr);
 	//mat is row-major 3x4: the FLU basis lives in the matrix COLUMNS (matches BodyToEntity read-back).
 	VectorSet(forward, mat[0], mat[4], mat[8]);
 	VectorSet(left,    mat[1], mat[5], mat[9]);
 	VectorSet(up,      mat[2], mat[6], mat[10]);
+	CrossProduct(forward, left, cross);
+	if (!(DotProduct(cross, up) > 0.1f))
+		return false; // do not convert a degenerate or reflected basis into a rotation
 	q = Box3D_QuatFromFLU(forward, left, up);
 	pos.x = mat[3]; pos.y = mat[7]; pos.z = mat[11];
+	if (!b3IsValidQuat(q) || !b3IsNormalizedQuat(q))
+		return false;
 	b3Body_SetTransform(body, pos, q);
 	b3Body_SetLinearVelocity(body, b3Vec3_zero);
 	b3Body_SetAngularVelocity(body, b3Vec3_zero);
@@ -1133,6 +1156,7 @@ static qboolean QDECL World_Box3D_RagCreateBody(world_t *world, rbebody_t *bodyp
 	bd = b3DefaultBodyDef();
 	bd.type = b3_dynamicBody;
 	bd.position = b3Vec3_zero;				//real transform applied by RagMatrixToBody below
+	bd.name = bodyinfo->name;
 	bd.userData = ent;
 	bd.enableSleep = physics_box3d_autodisable->ival ? true : false;
 	//nettest: ragdoll limbs are otherwise ZERO-damped => frictionless pendulums that sway forever (the head
@@ -1234,6 +1258,9 @@ static void QDECL World_Box3D_RagSetBodyVelocity(world_t *world, rbebody_t *body
 	b3Body_SetAwake(body, true);
 }
 
+// The shared ragdoll ABI uses 3x4 matrices, including the no-handle path.
+static const float box3d_rag_identity[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+
 static void QDECL World_Box3D_RagMatrixFromJoint(rbejoint_t *joint, rbejointinfo_t *info, float *mat)
 {
 	//debug-draw only: reconstruct the joint's world frame from body A's transform + the joint's local frame A.
@@ -1243,7 +1270,7 @@ static void QDECL World_Box3D_RagMatrixFromJoint(rbejoint_t *joint, rbejointinfo
 	b3Vec3 fx, fy, fz;
 	if (!joint->joint)
 	{
-		Matrix4x4_Identity(mat);
+		memcpy(mat, box3d_rag_identity, sizeof(box3d_rag_identity));
 		return;
 	}
 	jid = b3LoadJointId((uint64_t)(uintptr_t)joint->joint);
@@ -1256,7 +1283,6 @@ static void QDECL World_Box3D_RagMatrixFromJoint(rbejoint_t *joint, rbejointinfo
 	mat[0]=fx.x; mat[1]=fy.x; mat[2]=fz.x; mat[3]=wfa.p.x;
 	mat[4]=fx.y; mat[5]=fy.y; mat[6]=fz.y; mat[7]=wfa.p.y;
 	mat[8]=fx.z; mat[9]=fy.z; mat[10]=fz.z; mat[11]=wfa.p.z;
-	mat[12]=0; mat[13]=0; mat[14]=0; mat[15]=1;
 }
 
 static void QDECL World_Box3D_RagMatrixFromBody(world_t *world, rbebody_t *bodyptr, float *mat)
@@ -1266,7 +1292,7 @@ static void QDECL World_Box3D_RagMatrixFromBody(world_t *world, rbebody_t *bodyp
 	b3Vec3 bx, by, bz;
 	if (!bodyptr->body)
 	{
-		Matrix4x4_Identity(mat);
+		memcpy(mat, box3d_rag_identity, sizeof(box3d_rag_identity));
 		return;
 	}
 	body = B3RAGBODY(bodyptr);
@@ -1278,7 +1304,6 @@ static void QDECL World_Box3D_RagMatrixFromBody(world_t *world, rbebody_t *bodyp
 	mat[0]=bx.x; mat[1]=by.x; mat[2]=bz.x; mat[3]=(float)xf.p.x;
 	mat[4]=bx.y; mat[5]=by.y; mat[6]=bz.y; mat[7]=(float)xf.p.y;
 	mat[8]=bx.z; mat[9]=by.z; mat[10]=bz.z; mat[11]=(float)xf.p.z;
-	mat[12]=0; mat[13]=0; mat[14]=0; mat[15]=1;
 }
 
 static void QDECL World_Box3D_RagEnableJoint(rbejoint_t *joint, qboolean enabled)
@@ -1438,6 +1463,11 @@ static void QDECL World_Box3D_Start(world_t *world)
 	struct box3dctx_s *ctx;
 	b3WorldDef wd;
 
+#if defined(STATIC_BOX3D) && !defined(CLIENTONLY)
+	// Quake props are client-side presentation, not a listen-server backend.
+	if (world == &sv.world)
+		return;
+#endif
 	if (world->rbe)
 		return;
 
@@ -1519,7 +1549,7 @@ static void Box3D_RegisterCvars(void)
 	physics_box3d_playerpush	= cvarfuncs->GetNVFDG("physics_box3d_playerpush",	"1",	0, "1 = a player is a KINEMATIC body carrying their REAL velocity, so walking into a prop is a genuine solver contact: friction, speed-scaled impulse and torque (a shoved crate tips and spins, and standing on one loads it). 0 = the old behaviour, a zero-velocity STATIC box that only displaced props by raw position overlap, which is why props felt weightless and couldn't be shoved by walking. Players are never pushed BACK by props either way (that would fight client movement prediction).", "Box3D Physics");
 }
 
-qboolean Plug_Init(void)
+qboolean BOX3D_STATIC_CALL Plug_Init(void)
 {
 	rbefuncs = plugfuncs->GetEngineInterface(plugrbefuncs_name, sizeof(*rbefuncs));
 	if (rbefuncs && (rbefuncs->version < RBEPLUGFUNCS_VERSION || rbefuncs->wedictsize != sizeof(wedict_t)))
@@ -1539,6 +1569,9 @@ qboolean Plug_Init(void)
 	else
 	{
 		plugfuncs->ExportFunction("Shutdown", Plug_Box3D_Shutdown);
+#ifdef STATIC_BOX3D
+		Con_DPrintf("Box3D: built-in backend registered\n");
+#endif
 		return true;
 	}
 	return false;

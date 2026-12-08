@@ -233,6 +233,10 @@ typedef struct
 	   ticksrun. */
 	int			portalcrossings;
 	int			gunportalcrossings; // last move only; confirmed traversal, not prediction/probes
+	// Optional server-side cosmetic observer, reset around a real move.
+	qboolean qp_crash_track;
+	float qp_crash_loss;
+	vec3_t qp_crash_org, qp_crash_normal, qp_crash_vel;
 
 	/* FTESurf Patch 882: Momentum's trigger_momentum_limitmovement and
 	   trigger_momentum_slide, as the player stood after the last command's
@@ -439,6 +443,7 @@ qboolean PMSrc_BankGravityEnd(void);
 void PMSrc_TASContactBegin(qboolean enabled);
 int PMSrc_TASContactEnd(vec3_t normal, float *distance, vec3_t point);
 qboolean PMSrc_TASContactWall(void);
+qboolean PMSrc_QuakeCrashStopped(const vec3_t entry, const vec3_t exit);
 float PMSrc_MaxSpeedForInputs (int pm_type, int buttons, float stamina);
 void PMSrc_Init (void);		//registers the pm_selftest command
 

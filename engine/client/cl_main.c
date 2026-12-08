@@ -186,6 +186,19 @@ cvar_t	rate		= CVARAFD("rate", "200000", "_cl_rate"/*dp*/, CVAR_ARCHIVE | CVAR_U
 static cvar_t cl_rate_migrated = CVARFD("cl_rate_migrated", "0", CVAR_ARCHIVE | CVAR_NOTFROMSERVER, "Whether the old World of Surf default rate has been migrated.");
 static qboolean cl_rate_migration_pending;
 
+static void CL_QuakeAvatar_f(void)
+{
+	// This is a local preference and a local Steam mount, never a server command.
+	if (Cmd_IsInsecure())
+		return;
+	if (Cmd_Argc() == 2 && !strcmp(Cmd_Argv(1), "off"))
+		Cbuf_InsertText("seta cl_quake_player 0\n", RESTRICT_LOCAL, false);
+	else if (Cmd_Argc() == 1 || (Cmd_Argc() == 2 && !strcmp(Cmd_Argv(1), "on")))
+		Cbuf_InsertText("exec quake_player.cfg\n", RESTRICT_LOCAL, false);
+	else
+		Con_Printf("usage: quake [on|off]\n");
+}
+
 static void CL_MigrateRateDefault_f(void)
 {
 	if (Cmd_FromGamecode() || Cmd_IsInsecure() || cl_rate_migrated.ival || cl_rate_migration_pending ||
@@ -6543,6 +6556,7 @@ void CL_Init (void)
 #endif
 #ifdef HAVE_LEGACY
 	Cmd_AddCommandAD("qwurl", CL_Connect_f, CL_Connect_c, "For compat with ezquake.");
+	Cmd_AddCommandD("quake", CL_QuakeAvatar_f, "Enable the mounted Quake remaster player, or use quake off.");
 #endif
 	Cmd_AddCommand ("reconnect", CL_Reconnect_f);
 	Cmd_AddCommandD ("retry", CL_Retry_f, "Source-style retry: reloads the current map when we are hosting it, otherwise reconnects to the server.");	//ftesurf P167

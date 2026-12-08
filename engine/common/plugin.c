@@ -30,6 +30,12 @@ static struct plugin_s *q3plug;
 #ifdef USE_INTERNAL_ODE
 	#include "../engine/common/com_phys_ode.c"
 #endif
+#ifdef STATIC_BOX3D
+	#if !defined(HAVE_CLIENT) || !defined(USERBE) || !defined(RAGDOLL)
+		#error Built-in Box3D requires client ragdoll support
+	#endif
+	#include "com_phys_box3d.c"
+#endif
 
 #if defined(HAVE_CLIENT) && defined(STATIC_EZHUD)	//if its statically linked and loading by default then block it by default and let configs reenable it. The defaults must be maintained for deltaing configs to work, yet they're defective and should never be used in that default configuration
 cvar_t plug_sbar = CVARD("plug_sbar", "0", "Controls whether plugins are allowed to draw the hud, rather than the engine (when allowed by csqc). This is typically used to permit the ezhud plugin without needing to bother unloading it.\n=0: never use hud plugins.\n&1: Use hud plugins in deathmatch.\n&2: Use hud plugins in singleplayer/coop.\n=3: Always use hud plugins (when loaded).");
@@ -51,6 +57,9 @@ static struct
 	qboolean (QDECL *initfunction)(void);
 } staticplugins[] = 
 {
+#if defined(STATIC_BOX3D)
+	{"box3d", Plug_Box3D_Init},
+#endif
 #if defined(USE_INTERNAL_BULLET)
 	{"bullet_internal", Plug_Bullet_Init},
 #endif
@@ -375,6 +384,7 @@ static plugin_t *Plug_Load(const char *file)
 	plugin_t *newplug;
 	int nlen = strlen(file);
 	qboolean success = false;
+	qboolean builtinonly = false;
 	qboolean binaryonly = (COM_CheckParm("-pluginrootonly") != 0);
 	qboolean (QDECL *initfunction)(plugcorefuncs_t*);
 	dllfunction_t funcs[] =
@@ -388,6 +398,11 @@ static plugin_t *Plug_Load(const char *file)
 		return NULL;
 
 	Plug_CleanName(file, temp, sizeof(temp));
+#ifdef STATIC_BOX3D
+	// Older test installs can still contain a standalone Box3D binary. Never
+	// open it (including when requested by its platform-specific filename).
+	builtinonly = !Q_strcasecmp(temp, "box3d");
+#endif
 	for (newplug = plugs; newplug; newplug = newplug->next)
 	{
 		if (!Q_strcasecmp(newplug->name, temp))
@@ -402,7 +417,7 @@ static plugin_t *Plug_Load(const char *file)
 	strcpy(newplug->name, temp);
 
 	//[basedir|binroot]fteplug_%s[_cpu][.so]
-	for (i = 0; i < countof(prefixes) && !newplug->lib; i++)
+	for (i = 0; !builtinonly && i < countof(prefixes) && !newplug->lib; i++)
 	{
 		// P1132: apply before any dlopen, including startup/internal fallbacks.
 		if (binaryonly && prefixes[i] != FS_BINARYPATH)
@@ -456,9 +471,9 @@ static plugin_t *Plug_Load(const char *file)
 		unsigned int u;
 		for (u = 0; staticplugins[u].name; u++)
 		{
-			if (!Q_strcasecmp(file, staticplugins[u].name))
+			if (!Q_strcasecmp(builtinonly ? temp : file, staticplugins[u].name))
 			{
-				Con_DPrintf("Activated module %s\n", file);
+				Con_DPrintf("Activated module %s\n", staticplugins[u].name);
 				newplug->lib = NULL;
 
 				Q_strncpyz(newplug->filename, staticplugins[u].name, sizeof(newplug->filename));
@@ -1537,6 +1552,11 @@ void Plug_Initialise(qboolean fromgamedir)
 		unsigned int u;
 		for (u = 0; staticplugins[u].name; u++)
 		{
+#ifdef STATIC_BOX3D
+			// Keep the physics backend opt-in; quake_player.cfg requests it.
+			if (!strcmp(staticplugins[u].name, "box3d"))
+				continue;
+#endif
 			Plug_Load(staticplugins[u].name);
 		}
 		if (!binaryonly)

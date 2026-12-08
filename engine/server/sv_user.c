@@ -68,6 +68,7 @@ file-scope caches (pr_cmds.c:1028-1029) on every progs load.  Ours simply were
 not on that list.  Every other evalc_t in the tree is a local, zeroed per use.
 */
 evalc_t	evalc_bnorm, evalc_bvel, evalc_bcount, evalc_rcontact, evalc_rnorm;
+static evalc_t evalc_qpcrash[4];
 static evalc_t evalc_tascontactinfo, evalc_tascontactplane, evalc_tascontactpoint;
 evalc_t	evalc_forceduck;	//FTESurf Patch 142
 evalc_t	evalc_basevel;		//FTESurf Patch 240
@@ -243,6 +244,7 @@ void SV_FS_ResetFieldCaches(void)
 	memset(&evalc_bnorm,     0, sizeof(evalc_bnorm));
 	memset(&evalc_bvel,      0, sizeof(evalc_bvel));
 	memset(&evalc_bcount,    0, sizeof(evalc_bcount));
+	memset(evalc_qpcrash, 0, sizeof(evalc_qpcrash));
 	memset(&evalc_rcontact,  0, sizeof(evalc_rcontact));
 	memset(&evalc_rnorm,     0, sizeof(evalc_rnorm));
 	memset(&evalc_tascontactinfo, 0, sizeof(evalc_tascontactinfo));
@@ -10018,7 +10020,7 @@ if (sv_player->v->health > 0 && before && !after )
 }
 #else
 	{
-		eval_t *meta, *plane, *hit;
+		eval_t *meta, *plane, *hit, *crash;
 		vec3_t normal, point;
 		float distance;
 		int kind, j;
@@ -10033,10 +10035,30 @@ if (sv_player->v->health > 0 && before && !after )
 		capable = meta && plane && hit && movevars.physicsmode == PHYSMODE_SOURCE;
 		observe = capable && !held;
 		PMSrc_TASContactBegin(observe);
+		crash = svprogfuncs->GetEdictFieldValue(svprogfuncs, sv_player, "qp_crash_loss", ev_float, &evalc_qpcrash[0]);
+		pmove.qp_crash_track = crash && !held && !host_client->spectator && movevars.physicsmode == PHYSMODE_SOURCE;
+		pmove.qp_crash_loss = 0;
 		SV_HeldSourceBoundary(host_client, HELD_MOVER_ENTER);
 		PMSrc_BankGravityBegin(!held && movevars.physicsmode == PHYSMODE_SOURCE && SV_BankGravityEnabled());
 		PM_PlayerMove (sv.gamespeed);
 		SV_HeldSourceBoundary(host_client, HELD_MOVER_EXIT);
+		if (pmove.qp_crash_track && pmove.qp_crash_loss > 0 && !pmove.portalcrossings && pmove.pm_type == PM_NORMAL &&
+			PMSrc_QuakeCrashStopped(pmove.qp_crash_vel, pmove.velocity))
+		{
+			// Preserve an impact across later commands in this packet/fail touches.
+			// QC consumes the snapshot once; none of it feeds back into movement.
+			eval_t *org = svprogfuncs->GetEdictFieldValue(svprogfuncs, sv_player, "qp_crash_org", ev_vector, &evalc_qpcrash[1]);
+			eval_t *n = svprogfuncs->GetEdictFieldValue(svprogfuncs, sv_player, "qp_crash_normal", ev_vector, &evalc_qpcrash[2]);
+			eval_t *v = svprogfuncs->GetEdictFieldValue(svprogfuncs, sv_player, "qp_crash_vel", ev_vector, &evalc_qpcrash[3]);
+			if (org && n && v && crash->_float < pmove.qp_crash_loss)
+			{
+				crash->_float = pmove.qp_crash_loss;
+				VectorCopy(pmove.qp_crash_org, org->_vector);
+				VectorCopy(pmove.qp_crash_normal, n->_vector);
+				VectorCopy(pmove.qp_crash_vel, v->_vector);
+			}
+		}
+		pmove.qp_crash_track = false;
 		if (PMSrc_BankGravityEnd())
 			SV_BankGravityUsed(host_client);
 		kind = PMSrc_TASContactEnd(normal, &distance, point);

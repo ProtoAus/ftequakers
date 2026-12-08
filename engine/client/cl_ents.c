@@ -5284,6 +5284,8 @@ static qboolean CL_ClipPersistDecal(persistdecal_t *rec)
 	cc.rec = rec;
 	VectorClear(cc.shift);
 	CL_Decal_SetupCtx(&cc.base, rec->shader, rec->origin, rec->up, rec->side, rec->rgba, rec->rgba[3], rec->aspect, rec->texrange, cliptan1, cliptan2, &clipsize);
+	if (rec->clipflags & PDC_NO_LIGHTMAP)
+		cc.base.dolm = false;
 	rec->dolm = cc.base.dolm;
 	Mod_ClipDecal(cl.worldmodel, rec->origin, cc.base.axis[0], cliptan1, cliptan2, clipsize, 0,0, CL_AddDecalStatic_Callback, &cc);
 	if (rec->clipflags & PDC_SOURCE)
@@ -5367,6 +5369,17 @@ int CL_AddPersistentDecal(const char *shadername, const vec3_t origin, const vec
 		return -1;
 	}
 	return PDH_MAKE(idx, rec->seq);
+}
+qboolean CL_PersistentDecalAlive(int handle)
+{
+	persistdecal_t *rec = CL_PersistDecal_Resolve(handle);
+	return rec && (!rec->die || rec->die >= cl.time);
+}
+void CL_KeepPersistentDecal(int handle)
+{
+	persistdecal_t *rec = CL_PersistDecal_Resolve(handle);
+	if (rec && rec->die >= cl.time)
+		rec->die = 0;
 }
 void CL_RemovePersistentDecal(int handle)
 {
@@ -5456,6 +5469,8 @@ void CL_EmitPersistentDecals(const qbyte *vis, const int *areas)
 		if (cull && R_CullBox(rec->mins, rec->maxs))
 			continue;
 		if (pvscull && rec->pvs.num_leafs && !cl.worldmodel->funcs.EdictInFatPVS(cl.worldmodel, &rec->pvs, vis, areas))
+			continue;
+		if ((rec->clipflags & PDC_TEXTURE_READY) && R_GetShaderSizes(rec->shader, NULL, NULL, false) <= 0)
 			continue;
 		CL_EmitPersistDecalTris(rec);
 	}

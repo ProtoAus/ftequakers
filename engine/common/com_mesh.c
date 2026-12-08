@@ -11455,6 +11455,51 @@ clampgroup test/idle1.md5anim
 frames test/idle1.md5anim
 
 */
+// Split a rigidly weighted accessory from a composite MD5 without modifying
+// mounted files. Both variants keep the original UVs, skin and bone indices.
+static qboolean Mod_MD5SelectBoneTriangles(galiasinfo_t *mesh, const char *bone, qboolean only)
+{
+	qboolean found = false;
+	for (; mesh; mesh = mesh->nextsurf)
+	{
+		int i, b, out = 0;
+		if (!mesh->ofs_skel_weight || !mesh->ofs_skel_idx)
+			return false;
+		for (b = 0; b < mesh->numbones; b++)
+			if (!strcmp(bone, mesh->ofsbones[b].name))
+				break;
+		if (b == mesh->numbones)
+			return false;
+		for (i = 0; i < mesh->numindexes; i += 3)
+		{
+			int k, w;
+			qboolean rigid = true;
+			for (k = 0; k < 3; k++)
+			{
+				int vert = mesh->ofs_indexes[i+k];
+				float weight = 0;
+				if (vert < 0 || vert >= mesh->numverts)
+					return false;
+				for (w = 0; w < 4; w++)
+					if (mesh->ofs_skel_idx[vert][w] == b)
+						weight += mesh->ofs_skel_weight[vert][w];
+				if (weight < 0.999f)
+					rigid = false;
+			}
+			if (rigid)
+				found = true;
+			if (rigid == only)
+			{
+				for (k = 0; k < 3; k++)
+					mesh->ofs_indexes[out+k] = mesh->ofs_indexes[i+k];
+				out += 3;
+			}
+		}
+		mesh->numindexes = out;
+	}
+	return found;
+}
+
 static qboolean QDECL Mod_LoadCompositeAnim(model_t *mod, void *buffer, size_t fsize)
 {
 	int i;
@@ -11515,7 +11560,19 @@ static qboolean QDECL Mod_LoadCompositeAnim(model_t *mod, void *buffer, size_t f
 		if (!buffer)
 			break;
 
-		if (!strcmp(com_token, "group"))
+		if (!strcmp(com_token, "dropbone") || !strcmp(com_token, "keepbone"))
+		{
+			qboolean only = !strcmp(com_token, "keepbone");
+			buffer = COM_Parse(buffer);
+			if (!buffer || !Mod_MD5SelectBoneTriangles(root, com_token, only))
+			{
+				Con_Printf(CON_ERROR "EXTERNALANIM: no rigid triangles for accessory %s (%s)\n", com_token, mod->name);
+				BZ_Free(grouplist);
+				BZ_Free(poseofs);
+				return false;
+			}
+		}
+		else if (!strcmp(com_token, "group"))
 		{
 			grouplist = BZ_Realloc(grouplist, sizeof(galiasanimation_t)*(numgroups+1));
 			poseofs = BZ_Realloc(poseofs, sizeof(*poseofs)*(numgroups+1));
@@ -11574,14 +11631,14 @@ static qboolean QDECL Mod_LoadCompositeAnim(model_t *mod, void *buffer, size_t f
 				//pull out each frame individually
 				for (i = 0; i < ng.numposes; i++)
 				{
-					grouplist[numgroups].skeltype = ng.skeltype;
-					grouplist[numgroups].loop = false;
-					grouplist[numgroups].numposes = 1;
-					grouplist[numgroups].rate = 24;
+					galiasanimation_t *frame = &grouplist[numgroups];
+					// This is a bone pose; a stale vertex-pose pointer crashes VBO construction.
+					memset(frame, 0, sizeof(*frame));
+					frame->skeltype = ng.skeltype;
+					frame->numposes = 1;
+					frame->rate = ng.rate;
 					poseofs[numgroups] = (float*)np + i*12*root->numbones;
-					Q_snprintfz(grouplist[numgroups].name, sizeof(grouplist[numgroups].name), "%s%i", namebkup, i);
-					Q_strncpyz(grouplist[numgroups].name, namebkup, sizeof(grouplist[numgroups].name));
-					grouplist[numgroups].loop = false;
+					Q_strncpyz(frame->name, namebkup, sizeof(frame->name));
 					numgroups++;
 				}
 			}

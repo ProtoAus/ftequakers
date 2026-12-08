@@ -10869,8 +10869,18 @@ static void FS_SteamHint(void)
 //only a handful ship one), so warning about it produced a screenful of "not found/installed"
 //at every boot for games that were never listed and are not missing.  An explicit `fs_load` /
 //fs_addons.txt line still warns: there the spec came from the user and a typo is worth saying.
+#define FS_QUAKE_PLAYER "quake-player"
 static qboolean FS_Addon_ResolveEx(const char *arg, char *syspath, size_t syssize, qboolean quiet)
 {
+	if (!strcmp(arg, FS_QUAKE_PLAYER))
+	{
+		char dir[MAX_OSPATH];
+		if (Sys_SteamHasFile(dir, sizeof(dir), "Quake/rerelease/id1", "pak0.pak"))
+			return Q_snprintfz(syspath, syssize, "%s/pak0.pak", dir) < syssize;
+		if (!quiet)
+			Con_Printf(CON_WARNING"fs_load: Steam Quake remaster pak0.pak not found\n");
+		return false;
+	}
 	if (!strncmp(arg, "steam:", 6))
 	{	//"steam:Game/subdir" -> absolute path via the Steam registry (reuses the basegame resolver)
 		char steamsub[MAX_OSPATH];
@@ -11046,6 +11056,66 @@ static qboolean FS_Addon_MountPack(const char *arg, const char *syspath)
 		SPF_ADDON|SPF_COPYPROTECTED|SPF_PRIVATE|SPF_UNTRUSTED, 0, FSORIGIN_OSFILE, 0, 0, syspath, dir);
 	return true;
 }
+#ifdef PACKAGE_Q1PAK
+static const char *FS_Addon_QuakeAssetName(const char *name)
+{
+	static const char *const paths[][2] = {
+		{"progs/player.md5mesh", "progs/wos_quake/player.md5mesh"},
+		{"progs/player.md5anim", "progs/wos_quake/player.md5anim"},
+		{"progs/player_00_00.lmp", "progs/wos_quake/player_00_00.lmp"},
+		{"sound/weapons/ax1.wav", "sound/wos_quake/axe.wav"},
+		{"sound/weapons/shotgn2.wav", "sound/wos_quake/shot.wav"},
+		{"sound/player/land.wav", "sound/wos_quake/step.wav"},
+	};
+	size_t i;
+	for (i = 0; i < countof(paths); i++)
+		if (!Q_strcasecmp(name, paths[i][0]))
+			return paths[i][1];
+	return NULL;
+}
+
+static qboolean FS_Addon_MountQuakePlayer(const char *syspath)
+{
+	char cssshared[MAX_OSPATH];
+	searchpath_t *s, *oldpaths = NULL;
+	searchpathfuncs_t *pak;
+	vfsfile_t *file;
+	flocation_t loc;
+
+	for (s = com_searchpaths; s; s = s->next)
+		if (!strcmp(s->purepath, FS_QUAKE_PLAYER))
+			return true;
+	file = VFSOS_Open(syspath, "rb");
+	if (!file)
+		return false;
+	pak = FSPAK_LoadAssets(file, FS_QUAKE_PLAYER, FS_Addon_QuakeAssetName);
+	if (!pak)
+	{
+		VFS_CLOSE(file);
+		return false;
+	}
+	if (!pak->FindFile(pak, &loc, "progs/wos_quake/player.md5mesh", NULL) ||
+	    !pak->FindFile(pak, &loc, "progs/wos_quake/player.md5anim", NULL) ||
+	    !pak->FindFile(pak, &loc, "progs/wos_quake/player_00_00.lmp", NULL))
+	{
+		pak->ClosePath(pak);
+		Con_Printf(CON_WARNING"fs_load: pak0.pak does not contain the remaster player assets\n");
+		return false;
+	}
+	FS_AddPathHandleOrigin(&oldpaths, FS_QUAKE_PLAYER, syspath, pak, "",
+		SPF_ADDON|SPF_COPYPROTECTED|SPF_PRIVATE|SPF_UNTRUSTED, 0, FSORIGIN_OSFILE, 0, 0, syspath, "");
+	// CS:S puts blood materials and impact audio in its sibling Source packs,
+	// not cstrike_pak. Use the built-in private media pack mount for those files.
+	if (Sys_SteamHasFile(cssshared, sizeof(cssshared), "Counter-Strike Source/hl2", "hl2_misc_dir.vpk"))
+	{
+		FS_Addon_MountSourcePack(FS_QUAKE_PLAYER, cssshared, "hl2_misc_dir.vpk");
+		FS_Addon_MountSourcePack(FS_QUAKE_PLAYER, cssshared, "hl2_textures_dir.vpk");
+		FS_Addon_MountSourcePack(FS_QUAKE_PLAYER, cssshared, "hl2_sound_misc_dir.vpk");
+	}
+	return true;
+}
+#endif
+
 static void FS_Addon_MountEpisode(const char *momentum, const char *bundled, char *spec, char *installed)
 {
 	char syspath[MAX_OSPATH];
@@ -11190,6 +11260,14 @@ static qboolean FS_Addon_Mount(const char *arg, unsigned int loadstuff)
 
 	if (!FS_Addon_Resolve(arg, syspath, sizeof(syspath)))
 		return false;
+	if (!strcmp(arg, FS_QUAKE_PLAYER))
+	{
+#ifdef PACKAGE_Q1PAK
+		return FS_Addon_MountQuakePlayer(syspath);
+#else
+		return false;
+#endif
+	}
 	if (!Q_strcasecmp(arg, FS_MOMENTUM_BASE_SPEC))
 		return FS_Addon_MountSourceBase(syspath);	//old generated deps and saved mounts
 	if (!Q_strcasecmp(COM_GetFileExtension(syspath, NULL), ".pk3"))
@@ -13885,7 +13963,7 @@ static void FS_Load_f(void)
 	arg = FS_Addon_Arg();
 	if (!*arg)
 	{
-		Con_Printf("usage: fs_load <steam:Game/dir | C:\\path\\to\\game | reldir>\n");
+		Con_Printf("usage: fs_load <steam:Game/dir | C:\\path\\to\\game | reldir | quake-player>\n");
 		return;
 	}
 	if (!FS_Addon_Mount(arg, ~0u))

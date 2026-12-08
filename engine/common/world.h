@@ -191,6 +191,7 @@ typedef struct
 	void (QDECL *RemoveFromEntity)(struct world_s *world, wedict_t *ed);
 	qboolean (QDECL *RagMatrixToBody)(rbebody_t *bodyptr, float *mat);
 	qboolean (QDECL *RagCreateBody)(struct world_s *world, rbebody_t *bodyptr, rbebodyinfo_t *bodyinfo, float *mat, wedict_t *ent);
+	// Ragdoll transforms are row-major 3x4 (12 floats), even on a missing handle.
 	void (QDECL *RagMatrixFromJoint)(rbejoint_t *joint, rbejointinfo_t *info, float *mat);
 	void (QDECL *RagMatrixFromBody)(struct world_s *world, rbebody_t *bodyptr, float *mat);
 	void (QDECL *RagEnableJoint)(rbejoint_t *joint, qboolean enabled);

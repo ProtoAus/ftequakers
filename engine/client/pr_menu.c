@@ -307,6 +307,7 @@ void QCBUILTIN PF_CL_loadfont (pubprogfuncs_t *prinst, struct globalvars_s *pr_g
 		fontslot[slotnum].scale = 1;
 		fontslot[slotnum].physicalsizes = false;
 		fontslot[slotnum].outline = r_font_postprocess_outline.ival;
+		fontslot[slotnum].fontflags = 0;
 	}
 	fontslot[slotnum].owner |= world->keydestmask;
 
@@ -321,6 +322,12 @@ void QCBUILTIN PF_CL_loadfont (pubprogfuncs_t *prinst, struct globalvars_s *pr_g
 		if (!strncmp(com_token, "scale=", 6))
 		{
 			fontslot[slotnum].scale = atof(com_token+6);
+			continue;
+		}
+		if (!strncmp(com_token, "linear=", 7))
+		{
+			if (atoi(com_token+7)) fontslot[slotnum].fontflags |= FONT_LINEAR;
+			else fontslot[slotnum].fontflags &= ~FONT_LINEAR;
 			continue;
 		}
 		if (!strncmp(com_token, "outline=", 8))

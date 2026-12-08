@@ -1,5 +1,11 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2251 — Optional Quake avatar and client Box3D wall crashes
+
+- Mount only the selected assets from the player's Quake rerelease (and optional CS:S effects). Support the avatar's pose adapters, a local orbit camera, clipped aftermath decals and a separate client physics clock. The stock avatar and player mover remain unchanged.
+- Confirm a substantial loss in actual 3D speed against a near-vertical face. Updated lobbies send nearby opted-in viewers a compact cosmetic crash event; they do not simulate or network the ragdoll bodies.
+- The shipped Linux/Windows x64 multipurpose client loads the pinned built-in Box3D when requested (`plug_load box3d`), not an old standalone binary. Dedicated targets do not link Box3D. See `engine/thirdparty/box3d/UPSTREAM.md` for source and license.
+
 ## Patch 2250 — High-speed wind and ramp mix (QC only)
 
 **Problem.** Open Wind was an air-strafe warning variant rather than a speed cue, and the owner preferred less ramp volume.

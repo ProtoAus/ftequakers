@@ -1178,7 +1178,33 @@ push, which Momentum applies unconditionally.  Same reason as Patch 176: 0 has
 to be exactly the previous build or the cvar is not a bisection.
 ==================
 */
-static int PMSrc_TryPlayerMoveCore (vec3_t firstdest, trace_t *firsttrace, qboolean *firstclear)
+// A big change in heading is not a crash if the accepted move still
+// carries speed. Account for velocity redirected upwards on a ramp.
+qboolean PMSrc_QuakeCrashStopped(const vec3_t entry, const vec3_t exit)
+{
+	float before = VectorLength(entry), after = VectorLength(exit);
+	return after <= 480 && before - after >= max(70, before * 0.32f);
+}
+
+static void PMSrc_ObserveWall(const trace_t *tr, const vec3_t before, const vec3_t after)
+{
+	float speed, into, lost;
+	if (!pmove.qp_crash_track || tr->entnum < 0 || tr->entnum >= pmove.numphysent ||
+		(tr->entnum != 0 && (!pmove.physents[tr->entnum].model || pmove.physents[tr->entnum].isportal)) ||
+		tr->fraction >= 1 || tr->startsolid || tr->allsolid || fabsf(tr->plane.normal[2]) > 0.22f || pmove.ducked || pmove.waterlevel > 1)
+		return;
+	speed = sqrtf(before[0]*before[0] + before[1]*before[1]);
+	into = -(before[0]*tr->plane.normal[0] + before[1]*tr->plane.normal[1]);
+	lost = into - max(0, -(after[0]*tr->plane.normal[0] + after[1]*tr->plane.normal[1]));
+	if (speed < 170 || lost < max(85, speed * 0.30f) || lost <= pmove.qp_crash_loss)
+		return;
+	pmove.qp_crash_loss = lost;
+	VectorCopy(tr->endpos, pmove.qp_crash_org);
+	VectorCopy(tr->plane.normal, pmove.qp_crash_normal);
+	VectorCopy(before, pmove.qp_crash_vel);
+}
+
+static int PMSrc_TryPlayerMoveCore (vec3_t firstdest, trace_t *firsttrace, qboolean *firstclear, qboolean crash_air)
 {
 	int			bumpcount;
 	vec3_t		dir;
@@ -1607,6 +1633,16 @@ static int PMSrc_TryPlayerMoveCore (vec3_t firstdest, trace_t *firsttrace, qbool
 		VectorCopy (pm.plane.normal, planes[numplanes]);
 		numplanes++;
 
+		// Only the real airborne move arms this capture in its caller; never
+		// observe the speculative stair/ramp trials in this shared clip loop.
+		// This is only a candidate: the server must also check the velocity
+		// left by the complete move, after ramp corrections and all clips.
+		if (crash_air && pmove.qp_crash_track && !pmove.srcladder)
+		{
+			vec3_t clipped;
+			PMSrc_ClipVelocity(original_velocity, pm.plane.normal, clipped, 1);
+			PMSrc_ObserveWall(&pm, original_velocity, clipped);
+		}
 		if (numplanes == 1 && pmove.pm_type == PM_NORMAL && !pmove.onground)
 		{
 			/* Airborne first impact.  This is the surf path. */
@@ -1746,7 +1782,7 @@ static int PMSrc_TryPlayerMoveCore (vec3_t firstdest, trace_t *firsttrace, qbool
 
 static int PMSrc_TryPlayerMove (vec3_t firstdest, trace_t *firsttrace)
 {
-	return PMSrc_TryPlayerMoveCore(firstdest, firsttrace, NULL);
+	return PMSrc_TryPlayerMoveCore(firstdest, firsttrace, NULL, false);
 }
 
 /*
@@ -3392,7 +3428,13 @@ static void PMSrc_WalkMove (void)
 		return;
 	}
 
-	PMSrc_StepMove (dest, &pm);
+	{
+		vec3_t before;
+		VectorCopy(pmove.velocity, before);
+		PMSrc_StepMove (dest, &pm);
+		// Only report the direct wall if the resolved step actually lost speed.
+		PMSrc_ObserveWall(&pm, before, pmove.velocity);
+	}
 
 	VectorSubtract (pmove.velocity, pmove.basevelocity, pmove.velocity);
 
@@ -3421,7 +3463,7 @@ static void PMSrc_AirMove (qboolean *firstclear, vec3_t firstvelocity)
 	PMSrc_AirAccelerate (wishdir, wishspeed, movevars.airaccelerate);
 
 	VectorAdd (pmove.velocity, pmove.basevelocity, pmove.velocity);
-	PMSrc_TryPlayerMoveCore (NULL, NULL, firstclear);
+	PMSrc_TryPlayerMoveCore (NULL, NULL, firstclear, true);
 	// Observer-only stack copy: the accepted path includes the carrier.
 	if (firstvelocity) VectorCopy(pmove.velocity, firstvelocity);
 	VectorSubtract (pmove.velocity, pmove.basevelocity, pmove.velocity);
@@ -3544,7 +3586,7 @@ static void PMSrc_WaterJump (qboolean *firstclear, vec3_t velocity, vec3_t accep
 	pmove.velocity[0] = pmove.waterjumpdir[0];
 	pmove.velocity[1] = pmove.waterjumpdir[1];
 	if (velocity) VectorCopy(pmove.velocity, velocity);
-	PMSrc_TryPlayerMoveCore(NULL, NULL, firstclear);
+	PMSrc_TryPlayerMoveCore(NULL, NULL, firstclear, false);
 	if (accepted) VectorCopy(pmove.origin, accepted);
 	PMSrc_CategorizePosition();
 }
@@ -5275,7 +5317,7 @@ static void PMSrc_TestBankStartGravity(void)
 	PMSrc_StartGravity();
 	PMSrc_Check("P1131 actual start saturated", pmove.velocity[2], -3500, 0);
 	VectorCopy(pmove.origin, begin);
-	PMSrc_TryPlayerMoveCore(NULL, NULL, &clear);
+	PMSrc_TryPlayerMoveCore(NULL, NULL, &clear, false);
 	PMSrc_Check("P1131 actual first clear trace", clear, 1, 0);
 	PMSrc_Check("P1131 actual displacement acted", pmove.origin[2], 75.5f, 0);
 	VectorCopy(pmove.origin, accepted);
@@ -5502,7 +5544,7 @@ static void PMSrc_TestBankStartGravity(void)
 	PMSrc_BankGravityBegin(false);
 	PMSrc_Check("P1131 unarmed excluded", PMSrc_BankGravityStartDefault(normal), 0, 0);
 	VectorClear(pmove.velocity);
-	PMSrc_TryPlayerMoveCore(NULL, NULL, &clear);
+	PMSrc_TryPlayerMoveCore(NULL, NULL, &clear, false);
 	PMSrc_Check("P1131 no trace is not first clear", clear, 0, 0);
 	VectorSet(pmove.origin, 0, 0, 128);
 	VectorSet(pmove.velocity, 0, 0, -1);
@@ -5511,7 +5553,7 @@ static void PMSrc_TestBankStartGravity(void)
 	hit.entnum = -1;
 	hit.plane.normal[2] = 1;
 	VectorCopy(pmove.origin, hit.endpos);
-	PMSrc_TryPlayerMoveCore(dest, &hit, &clear);
+	PMSrc_TryPlayerMoveCore(dest, &hit, &clear, false);
 	PMSrc_Check("P1131 clipped trace is not first clear", clear, 0, 0);
 	PMSrc_Check("P1131 clipped trace actually stopped body", pmove.velocity[2], 0, 0);
 	pmove.numphysent = 1;
@@ -6482,6 +6524,12 @@ static void PMSrc_SelfTest_f (void)
 		movevars.jumpvelocity, movevars.maxairspeed);
 
 	PMSrc_TASContactTests();
+	{
+		vec3_t entry = {1600, 0, 0}, ramp = {700, 0, 1400}, launch = {0, 45, 730}, wall = {0, 70, -35};
+		PMSrc_Check("Quake crash: ramp redirect preserves speed", PMSrc_QuakeCrashStopped(entry, ramp), 0, 0);
+		PMSrc_Check("Quake crash: steep launch still moving fast", PMSrc_QuakeCrashStopped(entry, launch), 0, 0);
+		PMSrc_Check("Quake crash: wall removes real speed", PMSrc_QuakeCrashStopped(entry, wall), 1, 0);
+	}
 
 	/* The Momentum-surf reference set the checks below are written against.
 	   Deliberately NOT the running config: movevars are zero until a server

@@ -1261,6 +1261,15 @@ static void QCBUILTIN PF_R_AddDecal(pubprogfuncs_t *prinst, struct globalvars_s 
 		CL_AddDecal(shader, org, up, side, rgb, alpha, aspect);
 }
 
+static void QCBUILTIN PF_R_PrecacheDecal(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	const char *name = PR_GetStringOfs(prinst, OFS_PARM0);
+	// Match CL_ClipPersistDecal's shader registration (not the 2D pic path).
+	// Wait on the texture here, at feature setup, not on the first impact.
+	shader_t *shader = *name ? R_RegisterShader(name, SUF_NONE, NULL) : NULL;
+	G_FLOAT(OFS_RETURN) = R_GetShaderSizes(shader, NULL, NULL, true) > 0;
+}
+
 //nettest: persistent lit decals — clip once + cache (with lightmap), re-render cheaply each frame.
 //adddecal_static returns a handle for removedecal/updatedecal; -1 = failed (QC falls back to adddecal).
 static void QCBUILTIN PF_R_AddDecalStatic(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
@@ -1302,6 +1311,14 @@ static void QCBUILTIN PF_R_AddDecalStatic(pubprogfuncs_t *prinst, struct globalv
 					shadername, prinst->callargc, alpha, aspect, lifetime,
 					texrange[0], texrange[1], texrange[2], texrange[3]);
 	G_FLOAT(OFS_RETURN) = CL_AddPersistentDecal(shadername, org, up, side, rgb, alpha, aspect, lifetime, texrange, clipflags);
+}
+static void QCBUILTIN PF_R_DecalAlive(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	G_FLOAT(OFS_RETURN) = CL_PersistentDecalAlive((int)G_FLOAT(OFS_PARM0));
+}
+static void QCBUILTIN PF_R_KeepDecal(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	CL_KeepPersistentDecal((int)G_FLOAT(OFS_PARM0));
 }
 static void QCBUILTIN PF_R_RemoveDecal(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
 {	//void(float handle)
@@ -7675,6 +7692,74 @@ static void QCBUILTIN PF_cs_clipboard_get(pubprogfuncs_t *prinst, struct globalv
 	csqc_realkey_pastes--;
 	CL_PasteAsk(CSQC_PasteGive, csqc_pastevm);
 }
+
+#if defined(USERBE) && defined(RAGDOLL)
+static qboolean csqc_quake_physics;
+static double csqc_quake_remainder;
+#endif
+
+static qboolean csqc_quake_mute;
+static int csqc_quake_audioseat;
+
+qboolean CSQC_QuakeMutesSound(int entnum, const char *name, const float *origin)
+{
+	playerview_t *pv;
+	vec3_t delta;
+	qboolean teleport;
+	if (!csqc_quake_mute || cls.state != ca_active || csqc_quake_audioseat >= cl.splitclients)
+		return false;
+	pv = &cl.playerview[csqc_quake_audioseat];
+	if (*name == '*') name++;
+	teleport = !strnicmp(name, "misc/r_tele", 11) || !strnicmp(name, "misc/tele", 9) ||
+		!strnicmp(name, "player/teleport", 15) || !strnicmp(name, "ambient/machines/teleport", 25);
+	if (entnum > 0 && entnum == pv->playernum+1)
+		return teleport || !strnicmp(name, "player/footsteps/", 17) || !strnicmp(name, "player/land", 11) ||
+			!strnicmp(name, "player/pl_land", 14) || !strnicmp(name, "player/pl_step", 14) ||
+			!strnicmp(name, "player/damage", 13) || !strnicmp(name, "player/pl_fall", 14) ||
+			!strnicmp(name, "player/plyrland", 15) || !strnicmp(name, "player/jump", 11) ||
+			!strnicmp(name, "player/portal_exit", 18);
+	// The stock teleport particle can emit a point sound instead of using
+	// the owner's entity. Do not mute map ambience or other players by name.
+	if (entnum != 0 || !teleport || !origin)
+		return false;
+	VectorSubtract(origin, pv->simorg, delta);
+	return DotProduct(delta, delta) < 56*56;
+}
+
+static void QCBUILTIN PF_quake_camera_audio(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	csqc_quake_audioseat = csqc_playerview ? csqc_playerview - cl.playerview : 0;
+	csqc_quake_mute = csqc_quake_audioseat >= 0 && G_FLOAT(OFS_PARM0) != 0;
+}
+
+static void QCBUILTIN PF_quake_player_physics(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	G_FLOAT(OFS_RETURN) = 0;
+#if defined(USERBE) && defined(RAGDOLL)
+	// A plugin loaded at the console did not exist at CSQC_WorldLoaded.
+	// Start the missing client world only; never reset an existing solver.
+	if (cls.state == ca_active && !cls.demoplayback && csqc_world.worldmodel && csqcmapentitydataloaded)
+	{
+		if (!csqc_world.rbe)
+			World_RBE_Start(&csqc_world);
+		if (csqc_world.rbe && !csqc_quake_physics)
+		{
+			csqc_quake_physics = true;
+			csqc_quake_remainder = 0;
+		}
+		G_FLOAT(OFS_RETURN) = csqc_world.rbe != NULL;
+	}
+#endif
+}
+
+static void QCBUILTIN PF_quake_player_chase(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	// A local practice camera need not enable cheats. Remote servers retain
+	// the native third-person permission; demos are not a live crash.
+	G_FLOAT(OFS_RETURN) = !cls.demoplayback && cls.state == ca_active &&
+		(cls.netchan.remote_address.type == NA_LOOPBACK || cls.allow_cheats);
+}
+
 static struct {
 	char *name;
 	builtin_t bifunc;
@@ -8149,6 +8234,9 @@ static struct {
 
 	{"serverkey",				PF_cl_serverkey,				354},	// #354 string(string key) serverkey;
 	{"serverkeyfloat",			PF_cl_serverkeyfloat,			0},		// #0 float(string key) serverkeyfloat;
+	{"quake_player_chase",		PF_quake_player_chase,			0},
+	{"quake_player_physics",	PF_quake_player_physics,		0},
+	{"quake_camera_audio",		PF_quake_camera_audio,			0},
 	{"serverkeyblob",			PF_cl_serverkeyblob,			0},
 	{"getentitytoken",			PF_cs_getentitytoken,			355},	// #355 string() getentitytoken;
 	{"findfont",				PF_CL_findfont,					356},
@@ -8185,7 +8273,10 @@ static struct {
 	{"particleeffectquery",		PF_cs_particleeffectquery,	374},
 	{"adddecal",				PF_R_AddDecal,				375},
 	{"adddecal_static",			PF_R_AddDecalStatic,		0},		//nettest: persistent lit decals
+	{"precache_decal",			PF_R_PrecacheDecal,		0},
 	{"removedecal",				PF_R_RemoveDecal,			0},		//nettest
+	{"decal_alive",				PF_R_DecalAlive,				0},
+	{"keepdecal",				PF_R_KeepDecal,				0},
 	{"updatedecal",				PF_R_UpdateDecal,			0},		//nettest
 	{"setcustomskin",			PF_cs_setcustomskin,		376},
 	{"loadcustomskin",			PF_cs_loadcustomskin,		377},
@@ -8774,6 +8865,7 @@ static plugmaterialloaderfuncs_t csqcmaterialloader = {"csqc", CSQC_GenerateMate
 
 void CSQC_Shutdown(void)
 {
+	csqc_quake_mute = false;
 	int i;
 	r2d_coverage = 0;	/*Patch 871: an aborted VM can leave it set inside its target*/
 	csqc_realkey = false;	/*Patch 625: no VM inherits a key press*/
@@ -9611,6 +9703,11 @@ void CSQC_RendererRestarted(qboolean initing)
 
 void CSQC_WorldLoaded(void)
 {
+	csqc_quake_mute = false;
+#if defined(USERBE) && defined(RAGDOLL)
+	csqc_quake_physics = false;
+	csqc_quake_remainder = 0;
+#endif
 	csqcedict_t *worldent;
 	int tmp;
 	int wmodelindex;
@@ -10051,6 +10148,11 @@ void CSQC_PortalView(playerview_t *pv)
 	}
 }
 
+#if defined(USERBE) && defined(RAGDOLL)
+float csqc_ragdoll_fraction = 1;
+extern void rag_captureinterpolation(world_t *world);
+#endif
+
 qboolean CSQC_DrawView(void)
 {
 	int ticlimit = 10;
@@ -10074,6 +10176,25 @@ qboolean CSQC_DrawView(void)
 		*csqcg.frametime = host_frametime;
 
 	csqc_dp_lastwas3d = false;
+#if defined(USERBE) && defined(RAGDOLL)
+	csqc_ragdoll_fraction = 1;
+	if (csqc_quake_physics && csqc_world.rbe && *csqc_world.g.physics_mode)
+	{
+		// The server snapshot clock can stall (or move back when a packet lands).
+		// Local cosmetic rigid bodies advance on the presentation clock instead.
+		// Do not re-time StartFrame/EndFrame, QC thinks, or any network pose.
+		if (!cl.paused)
+			csqc_quake_remainder += bound(0, clframetime, 0.09);
+		while (csqc_quake_remainder >= mintic)
+		{
+			rag_doallanimations(&csqc_world);
+			rag_captureinterpolation(&csqc_world);
+			csqc_world.rbe->RunFrame(&csqc_world, mintic * max(0, r_ragdoll_timescale.value), 800);
+			csqc_quake_remainder -= mintic;
+		}
+		csqc_ragdoll_fraction = csqc_quake_remainder / mintic;
+	}
+#endif
 
 	RSpeedRemark();
 	if (*csqc_world.g.physics_mode == 0)
@@ -10109,6 +10230,10 @@ qboolean CSQC_DrawView(void)
 				break;
 			if (!--ticlimit)
 			{
+#if defined(USERBE) && defined(RAGDOLL)
+				if (!csqc_quake_physics && csqc_world.rbe)
+					rag_captureinterpolation(&csqc_world);
+#endif
 				csqc_world.physicstime = cl.servertime;
 				break;
 			}
@@ -10125,11 +10250,16 @@ qboolean CSQC_DrawView(void)
 			}
 
 #ifdef USERBE
-			if (csqc_world.rbe)
+			if (csqc_world.rbe
+#ifdef RAGDOLL
+				&& !csqc_quake_physics
+#endif
+			)
 			{
 				double ragdt;
 #ifdef RAGDOLL
 				rag_doallanimations(&csqc_world);
+				rag_captureinterpolation(&csqc_world);
 #endif
 				//nettest: scale the ragdoll sim dt for slow-mo/freeze inspection (r_ragdoll_timescale;
 				//physicstime below still advances by the full host_frametime so the accumulator stays synced).
@@ -10152,6 +10282,10 @@ qboolean CSQC_DrawView(void)
 				PR_ExecuteProgram (csqcprogs, csqcg.EndFrame);
 			}
 		}
+#if defined(USERBE) && defined(RAGDOLL)
+		if (!csqc_quake_physics && csqc_world.rbe && cl.servertime >= csqc_world.physicstime)
+			csqc_ragdoll_fraction = bound(0, (cl.servertime - csqc_world.physicstime) / mintic, 1);
+#endif
 	}
 	RSpeedEnd(RSPEED_CSQCPHYSICS);
 

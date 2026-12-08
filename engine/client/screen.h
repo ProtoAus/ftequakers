@@ -334,6 +334,7 @@ int Font_RegisterTrackerImage(const char *image);	//returns a unicode char value
 qboolean Font_TrackerValid(unsigned int imid);
 struct font_s *Font_LoadFont(const char *fontfilename, float height, float scale, int outline, unsigned int flags);
 #define FONT_MONO 1
+#define FONT_LINEAR 2 // per-face override; does not change the console/HUD sampler
 void Font_Free(struct font_s *f);
 void Font_KernDump_f(void);	//FTESurf Patch 1236
 void Font_BeginString(struct font_s *font, float vx, float vy, int *px, int *py);

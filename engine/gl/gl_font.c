@@ -53,6 +53,7 @@ struct font_s *font_default;
 struct font_s *font_console;
 struct font_s *font_tiny;
 static int font_be_flags;
+static qboolean font_linear_batch;
 extern unsigned int r2d_be_flags;
 
 #ifdef AVAIL_FREETYPE
@@ -378,6 +379,7 @@ typedef struct {
 	struct charcache_s *oldestchar;
 	struct charcache_s *newestchar;
 	shader_t *shader;
+	shader_t *linearshader;
 	shader_t *backshader;
 } fontplanes_t;
 static fontplanes_t fontplanes;
@@ -527,6 +529,13 @@ void Font_Init(void)
 		"}\n"
 		);
 
+	fontplanes.linearshader = R_RegisterShader("ftefontlinear", SUF_2D,
+		"{ fullrate\n"
+		"if $nofixed\n program default2d\n endif\n"
+		"nomipmaps\n"
+		"{ map $linear:$diffuse\n rgbgen vertex\n alphagen vertex\n"
+		"blendfunc gl_one gl_one_minus_src_alpha\n }\n }\n");
+
 	fontplanes.backshader = R_RegisterShader("ftefontback", SUF_2D,
 		"{\n"
 			"nomipmaps\n"
@@ -545,6 +554,7 @@ void Font_Init(void)
 //flush the font buffer, by drawing it to the screen
 static void Font_Flush(void)
 {
+	shader_t *shader = font_linear_batch ? fontplanes.linearshader : fontplanes.shader;
 	R2D_Flush = NULL;
 	if (!font_foremesh.numindexes)
 		return;
@@ -569,8 +579,8 @@ static void Font_Flush(void)
 
 		BE_DrawMesh_Single(fontplanes.backshader, &font_backmesh, NULL, font_be_flags);
 	}
-	TEXASSIGN(fontplanes.shader->defaulttextures->base, font_texture);
-	BE_DrawMesh_Single(fontplanes.shader, &font_foremesh, NULL, font_be_flags);
+	TEXASSIGN(shader->defaulttextures->base, font_texture);
+	BE_DrawMesh_Single(shader, &font_foremesh, NULL, font_be_flags);
 	font_foremesh.numindexes = 0;
 	font_foremesh.numvertexes = 0;
 }
@@ -711,7 +721,7 @@ static struct charcache_s *Font_LoadGlyphData(font_t *f, CHARIDXTYPE charidx, FT
 
 	pad+=outline;
 	
-	if (fontplanes.texnum[0]->flags & IF_LINEAR)
+	if ((fontplanes.texnum[0]->flags & IF_LINEAR) || (f->flags & FONT_LINEAR))
 		pad += 1;	//pad the image data to avoid sampling outside
 
 	if (fontplanes.planerowx + (int)bmw+pad*2 >= PLANEWIDTH)
@@ -3249,12 +3259,19 @@ void Font_Free(struct font_s *f)
 }
 
 //maps a given virtual screen coord to a pixel coord, which matches the font's height/width values
-void Font_BeginString(struct font_s *font, float vx, float vy, int *px, int *py)
+static void Font_BeginBatch(const font_t *font)
 {
-	if (R2D_Flush && (R2D_Flush != Font_Flush || font_be_flags != r2d_be_flags))	//FTESurf Patch 1236: not on a font change (Font_Flush reads no font; tints are per vertex, a new atlas flushes in Font_BeginChar)
+	qboolean linear = (font->flags & FONT_LINEAR) != 0;
+	if (R2D_Flush && (R2D_Flush != Font_Flush || font_be_flags != r2d_be_flags || font_linear_batch != linear))
 		R2D_Flush();
 	R2D_Flush = Font_Flush;
 	font_be_flags = r2d_be_flags;
+	font_linear_batch = linear;
+}
+
+void Font_BeginString(struct font_s *font, float vx, float vy, int *px, int *py)
+{
+	Font_BeginBatch(font);
 	curfont = font;
 	kern_font = NULL;	//FTESurf Patch 1236
 	*px = (vx*(int)vid.rotpixelwidth) / (float)vid.width;
@@ -3274,10 +3291,7 @@ void Font_Transform(float vx, float vy, int *px, int *py)
 void Font_BeginScaledString(struct font_s *font, float vx, float vy, float szx, float szy, float *px, float *py)
 {
 	float nearest;
-	if (R2D_Flush && (R2D_Flush != Font_Flush || font_be_flags != r2d_be_flags))	//FTESurf Patch 1236: not on a font change (Font_Flush reads no font; tints are per vertex, a new atlas flushes in Font_BeginChar)
-		R2D_Flush();
-	R2D_Flush = Font_Flush;
-	font_be_flags = r2d_be_flags;
+	Font_BeginBatch(font);
 	curfont = font;
 	kern_font = NULL;	//FTESurf Patch 1236: a string's first char has no pair
 	*px = (vx*(float)vid.rotpixelwidth) / (float)vid.width;

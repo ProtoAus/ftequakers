@@ -3037,6 +3037,10 @@ float S_UpdateSound(int entnum, int entchannel, sfx_t *sfx, vec3_t origin, vec3_
 	return result / (float)cards;
 }
 
+#ifdef CSQC_DAT
+extern qboolean CSQC_QuakeMutesSound(int entnum, const char *name, const float *origin);
+#endif
+
 void S_StartSound(int entnum, int entchannel, sfx_t *sfx, vec3_t origin, vec3_t velocity, float fvol, float attenuation, float timeofs, float pitchadj, unsigned int flags)
 {
 	soundcardinfo_t *sc;
@@ -3044,6 +3048,10 @@ void S_StartSound(int entnum, int entchannel, sfx_t *sfx, vec3_t origin, vec3_t 
 
 	if (!sfx || !*sfx->name)	//no named sounds would need specific starting.
 		return;
+#ifdef CSQC_DAT
+	if (CSQC_QuakeMutesSound(entnum, sfx->name, origin))
+		return;
+#endif
 
 	if (cls.demoseeking)
 		return;

@@ -2274,10 +2274,30 @@ mingl-dbg:
 mingl-profile:
 	@$(MAKE) mingl-tmp TYPE=_cl-profile OUT_DIR="$(PROFILE_DIR)/$(NCDIRPREFIX)$(MINGL_DIR)"
 
+# The shipped x64 multipurpose clients carry Box3D in their existing executable.
+# No extra DLL/SO, external build tree, SDK or network access; sv-* stays unchanged.
+ifneq (,$(filter linux64 win64,$(FTE_TARGET)))
+BOX3D_DIR := $(BASE_DIR)/thirdparty/box3d
+BOX3D_FILES := aabb arena_allocator bitset block_allocator body broad_phase capsule compound \
+	constraint_graph contact contact_solver convex_manifold core distance distance_joint \
+	dynamic_tree height_field hull id_pool island joint manifold math_functions mesh mesh_contact \
+	motor_joint mover parallel_for parallel_joint physics_world prismatic_joint recording recording_replay \
+	revolute_joint scheduler sensor shape simd solver solver_set sphere spherical_joint \
+	table timer triangle_manifold types weld_joint wheel_joint world_snapshot
+M_BOX3D_OBJS := $(addprefix box3d_,$(addsuffix .o,$(BOX3D_FILES)))
+M_BOX3D_CFLAGS := -DSTATIC_BOX3D -I$(BOX3D_DIR)/include
+
+ifneq ($(OUT_DIR),)
+$(OUT_DIR)/box3d_%.o: $(BOX3D_DIR)/src/%.c $(BASE_DIR)/Makefile
+	$(DO_ECHO) $(CC) $(ARCH_CFLAGS) $(CPUOPTIMIZATIONS) -std=gnu17 -DNDEBUG -ffp-contract=off -fvisibility=hidden \
+		-I$(BOX3D_DIR)/include -I$(BASE_DIR)/thirdparty/box3d-compat -MMD -MP -MF $@.d -c -o $@ $<
+endif
+endif
+
 mcl-tmp:
-	@$(MAKE) $(TYPE)   OUT_DIR="$(OUT_DIR)" EXE_NAME="$(MCL_EXE_NAME)" WCFLAGS="$(M_CFLAGS)" LDFLAGS="$(M_LDFLAGS) $(LDFLAGS) $(CLIENTLDDEPS)" SOBJS="$(MCL_OBJS)"
+	@$(MAKE) $(TYPE)   OUT_DIR="$(OUT_DIR)" EXE_NAME="$(MCL_EXE_NAME)" WCFLAGS="$(M_CFLAGS) $(M_BOX3D_CFLAGS)" LDFLAGS="$(M_LDFLAGS) $(LDFLAGS) $(CLIENTLDDEPS)" SOBJS="$(MCL_OBJS) $(M_BOX3D_OBJS)"
 m-tmp:
-	$(DO_ECHO) $(MAKE) $(TYPE)   OUT_DIR="$(OUT_DIR)" EXE_NAME="$(M_EXE_NAME)" WCFLAGS="$(M_CFLAGS)" LDFLAGS="$(M_LDFLAGS) $(LDFLAGS) $(CLIENTLDDEPS)" SOBJS="$(MCL_OBJS)"
+	$(DO_ECHO) $(MAKE) $(TYPE)   OUT_DIR="$(OUT_DIR)" EXE_NAME="$(M_EXE_NAME)" WCFLAGS="$(M_CFLAGS) $(M_BOX3D_CFLAGS)" LDFLAGS="$(M_LDFLAGS) $(LDFLAGS) $(CLIENTLDDEPS)" SOBJS="$(MCL_OBJS) $(M_BOX3D_OBJS)"
 
 mcl-rel:
 	@$(MAKE) mcl-tmp TYPE=_cl-rel OUT_DIR="$(RELEASE_DIR)/$(NCDIRPREFIX)$(MCL_DIR)"

@@ -332,6 +332,10 @@ searchpathfuncs_t *QDECL FSPAK_LoadArchive (vfsfile_t *file, searchpathfuncs_t *
 	}
 	header.dirofs = LittleLong (header.dirofs);
 	header.dirlen = LittleLong (header.dirlen);
+	if (header.dirofs < (int)sizeof(header) || header.dirlen < 0 ||
+	    (qofs_t)header.dirofs > VFS_GETLEN(packhandle) ||
+	    (qofs_t)header.dirlen > VFS_GETLEN(packhandle) - header.dirofs)
+		return NULL;
 
 	numpackfiles = header.dirlen / sizeof(dpackfile_t);
 
@@ -386,6 +390,29 @@ searchpathfuncs_t *QDECL FSPAK_LoadArchive (vfsfile_t *file, searchpathfuncs_t *
 	pack->pub.GeneratePureCRC = FSPAK_GeneratePureCRC;
 	pack->pub.OpenVFS = FSPAK_OpenVFS;
 	return &pack->pub;
+}
+
+// Compact an unopened archive index to an allowlist before it can enter the search paths.
+searchpathfuncs_t *FSPAK_LoadAssets(vfsfile_t *file, const char *desc, const char *(*assetname)(const char *))
+{
+	searchpathfuncs_t *pub = FSPAK_LoadArchive(file, NULL, desc, desc, NULL);
+	pack_t *pak = (pack_t *)pub;
+	int i, kept = 0;
+	qofs_t len;
+	if (!pak)
+		return NULL;
+	len = VFS_GETLEN(file);
+	for (i = 0; i < pak->numfiles; i++)
+	{
+		const char *mapped = assetname(pak->files[i].name);
+		if (!mapped || (qofs_t)pak->files[i].filepos > len ||
+		    (qofs_t)pak->files[i].filelen > len - pak->files[i].filepos)
+			continue;
+		pak->files[kept] = pak->files[i];
+		Q_strncpyz(pak->files[kept++].name, mapped, sizeof(pak->files[i].name));
+	}
+	pak->numfiles = kept;
+	return pub;
 }
 
 #ifdef PACKAGE_DOOMWAD
