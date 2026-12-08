@@ -8,6 +8,14 @@
 
 **Verified.** Linux OpenGL client, dedicated server and all three QuakeC VMs built; qcframes passed. 129 automated backend and tool tests and the native SSQC fixture (81 checks) passed. All eight added native menu checks passed; three older button-theme assertions and the synthetic round-arrival fixture failed on both baseline and patched QC. Live multiplayer camera, contact, and visual loading checks remain in lextest.md. No release or deployment performed.
 
+## Patch 2266 — Online Players beside Friends
+
+**Problem.** Home only showed the presence of mutual friends.
+
+**Change.** MENU and surfd add a signed directory of opted-in linked accounts, combining fresh menu and lobby presence. The directory shows menu, playing or spectating status and public map/course where present. Existing Friends reads are unchanged; blocks, stale or revoked links, and reserved tournament locations are respected. Sharing is off by default and account-wide when enabled. No engine code or runtime pin change.
+
+**Verified.** 93 isolated social tests and 18 native headless MENU parser/dispatcher checks passed, including an older backend and a hidden sidebar. Visual two-client acceptance is in `lextest.md`; no live deployment.
+
 ## Patch 2265 — Hard wall hits, not ramp redirects
 
 **Problem.** The local wall detector rejected genuine hits if the player retained more than 480 u/s, while a graded ramp board could trigger the crash overlay without a wall hit.
