@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2265 — Hard wall hits, not ramp redirects
+
+**Problem.** The local wall detector rejected genuine hits if the player retained more than 480 u/s, while a graded ramp board could trigger the crash overlay without a wall hit.
+
+**Change.** Only wall impacts trigger the local crash HUD and ragdoll. Verify a near-vertical face at body height and require both a loss into the face and substantial 3D speed loss. Allow speed along the wall to remain, but suppress fast ramp redirects using recent ramp contact and steep upward carry. Client QC only; remote crash events, mover, engine pin, protocol, and qcbuild are unchanged.
+
+**Verified.** All three QuakeC VMs compiled with zero warnings and passed qcframes. Isolated Linux loopback on `surf_kitsune` triggered the Quake crash camera for a head-on hit and a 1000-to-600 u/s angled hit (old detector rejected it), but not a 999-to-984 u/s scrape. The `surf_666` saved ramp redirect retained 1024 u/s upward and triggered neither crash HUD nor camera, including with a lowered HUD loss threshold. No public-lobby or Windows test.
+
 ## Patch 2264 — First- and third-person Surf cameras
 
 **Problem.** Players had no direct camera-mode switch on cheats-off lobbies, and the optional Quake crash camera shared the developer chase permission.
