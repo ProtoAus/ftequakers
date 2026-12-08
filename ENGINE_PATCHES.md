@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2262 — Map names first in public chat
+
+**Problem.** Public chat stored the sender's map and course at the beginning of the message body, after the name on screen.
+
+**Change.** Both the in-game chat and title-menu chat move the existing location tag before the sender. Stage, bonus, spectating and old lobby labels stay with the map; private and local-only chat, board lines and ordinary room text keep their format. Old bare tags use the public map roster's underscore convention to distinguish them from room text like `[afk]`. No storage, protocol, engine pin, tag or qcbuild change.
+
+**Verified.** Linux NoDeploy builds of all three QuakeC VMs: zero warnings. The exact control and subject client builds each passed 11 acted headless room/PM cases, including stage, bonus, spectating, legacy and untagged lines. The sender-location test passed; menu row layout was compiled and inspected, not visually exercised. Queued for the next rollout; not deployed.
+
 ## Patch 2260 — Predicted local ramp and air-strafe audio
 
 **Problem.** Local surf cues used the server's ramp-contact stat, so scrape onset and release followed round-trip latency and the air-strafe warning switched late.
