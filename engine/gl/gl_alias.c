@@ -2698,7 +2698,7 @@ void R_GAlias_EntityShaders(entity_t *e, void (*cb)(void *ctx, shader_t *s, texn
 	}
 }
 
-void R_GAlias_GenerateBatches(entity_t *e, batch_t **batches)
+static void R_GAlias_GenerateBatchesInternal(entity_t *e, batch_t **batches, void (*sun_depth)(batch_t *))
 {
 	galiasinfo_t *inf;
 	model_t *clmodel;
@@ -2746,7 +2746,7 @@ void R_GAlias_GenerateBatches(entity_t *e, batch_t **batches)
 #endif
 				&& e->playerindex < 0;
 
-	if (!(e->flags & RF_WEAPONMODEL)
+	if (!sun_depth && !(e->flags & RF_WEAPONMODEL)
 #ifdef SKELETALMODELS
 		&& !e->framestate.bonestate
 #endif
@@ -2760,7 +2760,7 @@ void R_GAlias_GenerateBatches(entity_t *e, batch_t **batches)
 	}
 	else
 	{
-		if (BE_LightCullModel(r_origin, clmodel))
+		if (!sun_depth && BE_LightCullModel(r_origin, clmodel))
 			return;
 #endif
 	}
@@ -2797,7 +2797,7 @@ void R_GAlias_GenerateBatches(entity_t *e, batch_t **batches)
 	//the far props this cull targets were never drawn into it to begin with.
 	//This also guards the STOCK LOD path, which shares the same latent flaw and would have selected
 	//nonsense LOD levels in the shadow pass the moment any asset carried lodrange data.
-	if (r_refdef.m_projection_std[11] != 0
+	if (!sun_depth && r_refdef.m_projection_std[11] != 0
 	    && (clmodel->maxlod || r_model_mincoverage.value > 0))
 	{
 		vec3_t v;
@@ -2889,6 +2889,20 @@ void R_GAlias_GenerateBatches(entity_t *e, batch_t **batches)
 		shader = e->forcedshader?e->forcedshader:regshader;
 		if (shader && !(shader->flags & SHADER_NODRAW))
 		{
+			if (sun_depth)
+			{
+				// Immediate submission: no scene batch slots or cube/fog lookup.
+				batch_t depth = {.buildmeshes = R_GAlias_DrawBatch, .ent = e,
+					.meshes = 1, .skin = skin, .shader = shader};
+				for (j = 0; j < MAXRLIGHTMAPS; j++)
+				{
+					depth.lightmap[j] = -1;
+					depth.lmlightstyle[j] = INVALID_LIGHTSTYLE;
+				}
+				depth.user.alias.surfrefs[0] = surfnum;
+				sun_depth(&depth);
+				continue;
+			}
 			b = BE_GetTempBatch();
 			if (!b)
 				break;
@@ -2971,6 +2985,19 @@ void R_GAlias_GenerateBatches(entity_t *e, batch_t **batches)
 		}
 	}
 }
+
+void R_GAlias_GenerateBatches(entity_t *e, batch_t **batches)
+{
+	R_GAlias_GenerateBatchesInternal(e, batches, NULL);
+}
+
+#if defined(VKQUAKE) && defined(RTLIGHTS)
+// The Vulkan sun atlas has already culled this shadow-only prop against its orthographic cell.
+void R_GAlias_SubmitSourceSunDepth(entity_t *e, void (*submit)(batch_t *))
+{
+	R_GAlias_GenerateBatchesInternal(e, NULL, submit);
+}
+#endif
 
 #if 0
 void R_Sprite_GenerateBatches(entity_t *e, batch_t **batches)

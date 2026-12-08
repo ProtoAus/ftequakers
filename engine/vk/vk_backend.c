@@ -743,6 +743,8 @@ static vkbackend_t shaderstate;
 cvar_t vk_source_sun_debug = CVARD("vk_source_sun_debug", "0", "Vulkan Source sun mask, main view only: 0 off, 1 visible opaque BSP casters, 2 also static-VBO opaque Source props. Diagnostic colours only.");
 cvar_t vk_source_prop_shadows = CVARD("vk_source_prop_shadows", "0", "Experimental Source shadow_control: eligible visible rigid props cast on opaque lightmapped world surfaces in the primary view.");
 cvar_t vk_source_live_sun = CVARD("vk_source_live_sun", "0", "Experimental Strata direct-sun cascades for eligible opaque world surfaces in the primary view.");
+cvar_t vk_source_sun_shadowonly_props = CVARFD("vk_source_sun_shadowonly_props", "0", CVAR_NOTFROMSERVER,
+	"Experimental: admit opaque Source shadow-only static props to Vulkan live sun or sun debug mode 2. Does not affect ordinary prop shadows.");
 cvar_t vk_source_sun_flipcull = CVARD("vk_source_sun_flipcull", "0", "Compare OpenGL's flipped material face selection in the prototype Source prop shadow pass.");
 
 struct vk_source_sun_atlas
@@ -3960,7 +3962,7 @@ static qboolean VKBE_SourceSunProgramIs(const char *name, const char *base)
 	return !Q_strncasecmp(name, base, len) && (name[len] == 0 || name[len] == '#');
 }
 
-static qboolean VKBE_SourceSunOpaque(const batch_t *batch, const shader_t *shader, const program_t *program, unsigned int bits)
+static qboolean VKBE_SourceSunOpaqueBatch(const batch_t *batch, const shader_t *shader, const program_t *program, unsigned int bits, qboolean shadowonly)
 {
 	const entity_t *ent = batch ? batch->ent : NULL;
 	const char *name = program ? program->name : NULL;
@@ -3981,8 +3983,14 @@ static qboolean VKBE_SourceSunOpaque(const batch_t *batch, const shader_t *shade
 
 	return ent->model && ent->model->type == mod_alias && (ent->model->engineflags & MDLF_SOURCEPITCH) &&
 		!(ent->flags & (RF_ADDITIVE | RF_TRANSLUCENT | RF_NODEPTHTEST | RF_WEAPONMODEL |
-			RF_DEPTHHACK | RF_FIRSTPERSON | RF_EXTERNALMODEL | RF_XFLIP | RF_FPFADE | RF_SHADOWONLY)) &&
+			RF_DEPTHHACK | RF_FIRSTPERSON | RF_EXTERNALMODEL | RF_XFLIP | RF_FPFADE)) &&
+		!!(ent->flags & RF_SHADOWONLY) == shadowonly &&
 		VKBE_SourceSunProgramIs(name, "vmt/vertexlit");
+}
+
+static qboolean VKBE_SourceSunOpaque(const batch_t *batch, const shader_t *shader, const program_t *program, unsigned int bits)
+{
+	return VKBE_SourceSunOpaqueBatch(batch, shader, program, bits, false);
 }
 #endif
 
@@ -9238,7 +9246,7 @@ fail:
 	return NULL;
 }
 
-static int VKBE_SourceSunDrawCasters(batch_t *list, qboolean props)
+static int VKBE_SourceSunDrawCasters(batch_t *list, qboolean props, qboolean shadowonly)
 {
 	int firstdraw = rquant[RQUANT_DRAWS];
 	for (; list; list = list->next)
@@ -9254,7 +9262,7 @@ static int VKBE_SourceSunDrawCasters(batch_t *list, qboolean props)
 			(props && (!ent->model || (ent->flags & RF_NOSHADOW) || (ent->model->engineflags & (MDLF_NOSHADOWS | MDLF_FLAME)))))
 			continue;
 		program = shader->prog ? shader->prog : shader->passes[0].prog;
-		if (!VKBE_SourceSunOpaque(list, shader, program, shader->passes[0].shaderbits))
+		if (!VKBE_SourceSunOpaqueBatch(list, shader, program, shader->passes[0].shaderbits, shadowonly))
 			continue;
 
 		// Keep the main world batch identity for the resident index cache.
@@ -9275,6 +9283,73 @@ static int VKBE_SourceSunDrawCasters(batch_t *list, qboolean props)
 			continue;
 		VKBE_SubmitBatch(draw);
 		shaderstate.curbatch = NULL;
+	}
+	return rquant[RQUANT_DRAWS] - firstdraw;
+}
+
+static qboolean VKBE_SourceSunShadowOnlyEnabled(qboolean live, qboolean debugprops)
+{
+	return vk_source_sun_shadowonly_props.ival && (live || debugprops) &&
+		r_drawentities.ival && r_drawentities.ival != 3 && !(r_refdef.flags & RDF_NOENTS);
+}
+
+static qboolean VKBE_SourceSunShadowOnlyProp(const entity_t *ent)
+{
+	const model_t *model = ent->model;
+	return ent->rtype == RT_MODEL && (ent->flags & RF_SHADOWONLY) &&
+		!(ent->flags & ~(RF_SHADOWONLY | RF_LIGHTNOSUN)) && ent->playerindex < 0 && !ent->forcedshader &&
+		model && model->loadstate == MLS_LOADED && model->type == mod_alias &&
+		(model->engineflags & MDLF_SOURCEPITCH) && !(model->engineflags & (MDLF_NOSHADOWS | MDLF_FLAME | MDLF_EMITREPLACE)) &&
+		(!(model->engineflags & MDLF_NOTREPLACEMENTS) || model->fromgame == fg_quake || ruleset_allow_sensitive_texture_replacements.value)
+#ifdef SKELETALMODELS
+		&& !ent->framestate.bonestate
+#endif
+#ifdef HEXEN2
+		&& !ent->drawflags
+#endif
+		;
+}
+
+static qboolean VKBE_SourceSunPropIntersects(const entity_t *ent, const vec3_t extent)
+{
+	float model[16], light[16];
+	unsigned int i, j;
+	// Project the transformed model bounds onto the cell's three axes. Unlike
+	// GL's depth-clamped sun pass, Vulkan has a finite interval on both Z sides.
+	R_RotateForEntity(model, light, ent, ent->model);
+	for (i = 0; i < 3; ++i)
+	{
+		float lo = light[12+i], hi = lo;
+		for (j = 0; j < 3; ++j)
+		{
+			float a = light[4*j+i] * ent->model->mins[j];
+			float b = light[4*j+i] * ent->model->maxs[j];
+			lo += min(a, b);
+			hi += max(a, b);
+		}
+		if (lo > extent[i] + 1 || hi < -extent[i] - 1)
+			return false;
+	}
+	return true;
+}
+
+static void VKBE_SourceSunSubmitShadowOnly(batch_t *batch)
+{
+	VKBE_SourceSunDrawCasters(batch, true, true);
+}
+
+static int VKBE_SourceSunDrawShadowOnly(const vec3_t extent)
+{
+	unsigned int i;
+	int firstdraw = rquant[RQUANT_DRAWS];
+	extern void R_GAlias_SubmitSourceSunDepth(entity_t *e, void (*submit)(batch_t *));
+	// The Source plugin supplied these entities in the primary view, including
+	// opaque fade twins. Never re-run its world/prop/detail collection here.
+	for (i = r_refdef.firstvisedict; i < cl_numvisedicts; ++i)
+	{
+		entity_t *ent = &cl_visedicts[i];
+		if (VKBE_SourceSunShadowOnlyProp(ent) && VKBE_SourceSunPropIntersects(ent, extent))
+			R_GAlias_SubmitSourceSunDepth(ent, VKBE_SourceSunSubmitShadowOnly);
 	}
 	return rquant[RQUANT_DRAWS] - firstdraw;
 }
@@ -9309,6 +9384,7 @@ static qboolean VKBE_RecordSourceSun(batch_t *world, batch_t *props, struct vk_s
 		has_direct && worldcast && worldcast->ival && (!worldcull || worldcull->ival == 1);
 	const qboolean ordinary = vk_source_prop_shadows.ival && shadows && shadows->ival == 2 && !has_direct &&
 		(!floor || floor->vec4[0] + floor->vec4[1] + floor->vec4[2] <= 0);
+	const qboolean shadowonlyprops = VKBE_SourceSunShadowOnlyEnabled(live, vk_source_sun_debug.ival >= 2);
 	const int inset = VK_SOURCE_SUN_INSET;
 	unsigned int size = VK_SOURCE_SUN_DEBUG_SIZE;
 	const VkPipelineStageFlags depthstages = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
@@ -9332,7 +9408,7 @@ static qboolean VKBE_RecordSourceSun(batch_t *world, batch_t *props, struct vk_s
 	mesh_t **meshlist;
 	float time;
 	VkDescriptorBufferInfo entityubo, lightubo;
-	int i, worlddraws = 0, propdraws = 0, cells = 0;
+	int i, worlddraws = 0, propdraws = 0, cells = 0, shadowonlydraws[R_SUN_MAX_CASCADES] = {0};
 	static double nextlog;
 
 	if ((!debug && !ordinary && !live) || !world || !vk.frame || vk.frame->source_sun_recorded ||
@@ -9470,9 +9546,15 @@ static qboolean VKBE_RecordSourceSun(batch_t *world, batch_t *props, struct vk_s
 		vkCmdSetViewport(cmd, 0, 1, &(VkViewport){x, y, side, side, 0, 1});
 		vkCmdSetScissor(cmd, 0, 1, &(VkRect2D){{x, y}, {side, side}});
 		shaderstate.curentity = NULL; // New projection, even for the same entity.
-		wd = (debug || live) ? VKBE_SourceSunDrawCasters(world, false) : 0;
+		wd = (debug || live) ? VKBE_SourceSunDrawCasters(world, false, false) : 0;
 		if (!debug || vk_source_sun_debug.ival >= 2)
-			pd = VKBE_SourceSunDrawCasters(props, true);
+			pd = VKBE_SourceSunDrawCasters(props, true, false);
+		if (shadowonlyprops)
+		{
+			const vec3_t extent = {radius, radius, halfdepth};
+			shadowonlydraws[i] = VKBE_SourceSunDrawShadowOnly(extent);
+			pd += shadowonlydraws[i];
+		}
 		if (wd || pd)
 		{
 			Vector4Set(uniform.rect[i], (float)x/size, (float)y/size, (float)side/size, bias/(2 * halfdepth));
@@ -9521,6 +9603,9 @@ static qboolean VKBE_RecordSourceSun(batch_t *world, batch_t *props, struct vk_s
 		nextlog = realtime + 1;
 		Con_Printf("Vulkan Source sun: %i/%i cells, %i BSP + %i prop depth draws, %ux%u, outer %.0f, ratio %.2f\n",
 			cells, R_SUN_MAX_CASCADES, worlddraws, propdraws, size, size, outer, ratio);
+		if (shadowonlyprops)
+			Con_Printf("Vulkan Source sun: shadow-only prop depth draws per cell: %d %d %d %d\n",
+				shadowonlydraws[0], shadowonlydraws[1], shadowonlydraws[2], shadowonlydraws[3]);
 	}
 	if (!cells)
 	{
