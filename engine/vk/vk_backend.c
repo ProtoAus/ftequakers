@@ -134,6 +134,10 @@ void VKBE_DrawCensus_f(void)
 }
 
 static void VKBE_ClearWorldIndices(void);
+#ifdef RTLIGHTS
+static void VKBE_ClearSourceSunWorld(void);
+static void VKBE_InvalidateSourceSunWorldVBO(const vbo_t *vbo);
+#endif
 
 // Small, append-only slabs: never overwrite bytes the GPU might still read.
 // Cache by whole prop instance, so surfaces/LODs share their exact RGBA8 data.
@@ -189,6 +193,9 @@ void VKBE_ClearPropColours(void)
 	vk_prophits = vk_propmisses = vk_propstreambytes = vk_propcopiedbytes = 0;
 	vk_propnoslabs = false;
 	VKBE_ClearWorldIndices();
+#ifdef RTLIGHTS
+	VKBE_ClearSourceSunWorld(); // Surf_DeInit on new map and renderer restart.
+#endif
 }
 
 void VKBE_PropCacheStats_f(void)
@@ -751,6 +758,8 @@ static vkbackend_t shaderstate;
 
 #ifdef RTLIGHTS
 cvar_t vk_source_sun_debug = CVARD("vk_source_sun_debug", "0", "Vulkan Source sun mask, main view only: 0 off, 1 visible opaque BSP casters, 2 also static-VBO opaque Source props. Diagnostic colours only.");
+cvar_t vk_source_sun_world_chunks = CVARFD("vk_source_sun_world_chunks", "0", CVAR_NOTFROMSERVER,
+	"Experimental: replace cascade cell 0 world depth with light-culled opaque BSP spans in Vulkan Source sun debug or live mode.");
 cvar_t vk_source_prop_shadows = CVARD("vk_source_prop_shadows", "0", "Experimental Source shadow_control: eligible visible rigid props cast on opaque lightmapped world surfaces in the primary view.");
 cvar_t vk_source_live_sun = CVARD("vk_source_live_sun", "0", "Experimental Strata direct-sun cascades for eligible opaque world surfaces in the primary view.");
 cvar_t vk_source_sun_flipcull = CVARD("vk_source_sun_flipcull", "0", "Compare OpenGL's flipped material face selection in the prototype Source prop shadow pass.");
@@ -2124,6 +2133,7 @@ void VKBE_Shutdown(void)
 
 #ifdef RTLIGHTS
 	VKBE_ClearSourceBatchCache();
+	VKBE_ClearSourceSunWorld();
 	Sh_Shutdown();
 #endif
 
@@ -5477,6 +5487,10 @@ static void VKBE_SafeClearVBO(void *vboptr)
 /*Wipes a vbo*/
 void VKBE_ClearVBO(vbo_t *vbo, qboolean dataonly)
 {
+#ifdef RTLIGHTS
+	// Brush-model purges may happen independently of Surf_DeInit.
+	VKBE_InvalidateSourceSunWorldVBO(vbo);
+#endif
 	if (dataonly)
 	{
 		//create one for the safe callback to clear.
@@ -9313,6 +9327,8 @@ static int VKBE_SourceSunDrawCasters(batch_t *list, qboolean props)
 	return rquant[RQUANT_DRAWS] - firstdraw;
 }
 
+#include "vk_source_sun_world.h"
+
 static float VKBE_SourceSunSetting(const char *name, float fallback, float lo, float hi)
 {
 	const cvar_t *var = Cvar_FindVar(name);
@@ -9343,6 +9359,9 @@ static qboolean VKBE_RecordSourceSun(batch_t *world, batch_t *props, struct vk_s
 		has_direct && worldcast && worldcast->ival && (!worldcull || worldcull->ival == 1);
 	const qboolean ordinary = vk_source_prop_shadows.ival && shadows && shadows->ival == 2 && !has_direct &&
 		(!floor || floor->vec4[0] + floor->vec4[1] + floor->vec4[2] <= 0);
+	const qboolean worldtrial = VKBE_SourceSunWorldTrial(debug, live);
+	int worldchunks = -2, chunkdraws = 0;
+	unsigned int chunkindices = 0;
 	const int inset = VK_SOURCE_SUN_INSET;
 	unsigned int size = VK_SOURCE_SUN_DEBUG_SIZE;
 	const VkPipelineStageFlags depthstages = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
@@ -9369,7 +9388,7 @@ static qboolean VKBE_RecordSourceSun(batch_t *world, batch_t *props, struct vk_s
 	int i, worlddraws = 0, propdraws = 0, cells = 0;
 	static double nextlog;
 
-	if ((!debug && !ordinary && !live) || !world || !vk.frame || vk.frame->source_sun_recorded ||
+	if ((!debug && !ordinary && !live) || (!world && !worldtrial) || !vk.frame || vk.frame->source_sun_recorded ||
 			!cl.worldmodel || !(cl.worldmodel->engineflags & MDLF_SOURCEBSP) || vk_voidoverview ||
 			r_secondaryview || cl.splitclients > 1 || r_refdef.recurse || r_refdef.capturekind || r_refdef.insideportal ||
 			r_refdef.stereomethod != STEREO_OFF || r_refdef.m_projection_std[11] != -1 ||
@@ -9504,8 +9523,18 @@ static qboolean VKBE_RecordSourceSun(batch_t *world, batch_t *props, struct vk_s
 		vkCmdSetViewport(cmd, 0, 1, &(VkViewport){x, y, side, side, 0, 1});
 		vkCmdSetScissor(cmd, 0, 1, &(VkRect2D){{x, y}, {side, side}});
 		shaderstate.curentity = NULL; // New projection, even for the same entity.
-		wd = (debug || live) ? VKBE_SourceSunDrawCasters(world, false) : 0;
-		if (!debug || vk_source_sun_debug.ival >= 2)
+		if (!i && worldtrial && !shaderstate.forcebeflags && VKBE_SourceSunWorldDepthShader(shaderstate.depthonly) &&
+				VKBE_PrepareSourceSunWorld(cl.worldmodel))
+		{
+			const struct vk_sun_world_chunk *selected[VK_SUN_WORLD_MAX_DRAWS];
+			worldchunks = VKBE_SourceSunWorldSelect(origin, axes, radius, halfdepth, selected, &chunkindices);
+			if (worldchunks > 0)
+				chunkdraws = VKBE_DrawSourceSunWorld(selected, worldchunks);
+		}
+		wd = !i && chunkdraws ? chunkdraws : 0;
+		if (!wd && (debug || live))
+			wd = VKBE_SourceSunDrawCasters(world, false);
+		if (world && (!debug || vk_source_sun_debug.ival >= 2))
 			pd = VKBE_SourceSunDrawCasters(props, true);
 		if (wd || pd)
 		{
@@ -9555,6 +9584,10 @@ static qboolean VKBE_RecordSourceSun(batch_t *world, batch_t *props, struct vk_s
 		nextlog = realtime + 1;
 		Con_Printf("Vulkan Source sun: %i/%i cells, %i BSP + %i prop depth draws, %ux%u, outer %.0f, ratio %.2f\n",
 			cells, R_SUN_MAX_CASCADES, worlddraws, propdraws, size, size, outer, ratio);
+		if (worldtrial)
+			Con_Printf("Vulkan Source sun world cell 0: generation %u, %u chunks cached, %i selected, %u indices, %i draws (%s)\n",
+				vk_sun_world.generation, vk_sun_world.nchunks, worldchunks, chunkindices, chunkdraws,
+				chunkdraws ? "resident" : "stock");
 	}
 	if (!cells)
 	{
