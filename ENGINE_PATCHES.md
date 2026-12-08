@@ -8,6 +8,14 @@
 
 **Verified.** Built Linux x64 client/HL2 plugin, cross-built the Win64 client, compiled all three QC VMs, and validated the two changed embedded Vulkan programs. In a nested Wayland run, Colinblaster cast without the bright ring, and Canals' World Off dropped 199 BSP draws while retaining 60 prop draws. A matched 60 FPS OpenGL Colinblaster run on the release baseline and candidate measured 1,216 vs 17 ms worst frame on first 0-to-2, and 36 vs 17 ms on repeat enable; no switch-triggered shader reload remained. First use on other maps can still pay shader/atlas or caster costs. Tested saved legacy and explicit Off profiles separately.
 
+## Patch 2253 — Clearer Half-Life 2 movement modes (QC only)
+
+**Problem.** The movement picker referred to a generic jump limiter without saying what it limited or why Post behaved differently.
+
+**Change.** Label the two Half-Life 2 profiles Pre-Cap and Post-Cap. Explain that forward bunnyhops can build speed in Pre-Cap and that the reverse push in Post-Cap limits forward hops but enables Accelerated Back Hopping. No movement, selector, engine pin or qcbuild change.
+
+**Verified.** All three QuakeC VMs compiled with zero warnings and passed qcframes. In a local Linux A/B test at 800x600 and 640x480, selecting row 3 still reloaded the map with `hl2-post`. Only the two Half-Life 2 rows changed, and neither new description overlapped the current-mode badge.
+
 ## Patch 2251 — Optional Quake avatar and client Box3D wall crashes
 
 - Mount only the selected assets from the player's Quake rerelease (and optional CS:S effects). Support the avatar's pose adapters, a local orbit camera, clipped aftermath decals and a separate client physics clock. The stock avatar and player mover remain unchanged.
