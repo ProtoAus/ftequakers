@@ -2263,6 +2263,37 @@ static texid_t SelectPassTexture(const shaderpass_t *pass)
 	return r_nulltex;
 }
 
+// Share only the most recent full scene copy made for a world/brush Refract
+// pane in this view. Model panes still copy separately. Their posed vertices
+// and normal-map displacement cannot be bounded by the model header AABB.
+static const struct vk_rendertarg *vkbe_flatcopytarget;
+static qboolean VKBE_FlatRefractPane(const shader_t *sh)
+{
+	extern cvar_t r_nearestsort;
+	const batch_t *b = shaderstate.curbatch;
+	const entity_t *ent;
+	const program_t *prog;
+	const char *name;
+
+	if (!r_nearestsort.ival || shaderstate.mode != BEM_STANDARD || (shaderstate.forcebeflags & BEF_FORCENODEPTH) ||
+			r_refdef.recurse || !b || b == &shaderstate.dummybatch || !(ent = b->ent))
+		return false;
+	if (ent != &r_worldentity && (!ent->model || ent->model->type != mod_brush))
+		return false;
+	// The Source stage binds $currentrender first and has no later draw stage.
+	if (!sh->numpasses || sh->passes[0].texgen != T_GEN_CURRENTRENDER ||
+			!(prog = sh->prog ? sh->prog : sh->passes[0].prog) ||
+			(!sh->prog && sh->passes[0].numMergedPasses != sh->numpasses))
+		return false;
+	name = prog->name;
+	if (!name || strncmp(name, "vmt/refract", 11))
+		return false;
+	name += 11;
+	if (!strncmp(name, "anim", 4))
+		name += 4;
+	return !*name || *name == '#';
+}
+
 static qboolean T_Gen_CurrentRender(void)
 {
 	struct vk_rendertarg *targ = vk.rendertarg;
@@ -2367,6 +2398,14 @@ static qboolean T_Gen_CurrentRender(void)
 
 
 	vkCmdBeginRenderPass(targ->cbuf, &targ->restartinfo, VK_SUBPASS_CONTENTS_INLINE);
+	vkbe_flatcopytarget = NULL;	// the capture image no longer holds the shared pane copy
+	if (vk_draw_census.ival && !(r_refdef.flags & RDF_NOWORLDMODEL))
+	{
+		extern unsigned int r_vs_copies;
+		extern double r_vs_copypixels;
+		r_vs_copies++;
+		r_vs_copypixels += (double)targ->width * targ->height;
+	}
 	return true;
 }
 
@@ -3945,6 +3984,12 @@ static qboolean VKBE_ProglessFog(unsigned int shaderflags)
 		r_refdef.globalfog.alpha >= 1 && (r_fog_linear.ival || !r_refdef.globalfog.depthbias);
 }
 
+static qboolean VKBE_ShieldArrayReady(texid_t tex)
+{
+	return TEXLOADED(tex) && tex->vkimage && tex->vkimage->type == PTI_2D_ARRAY &&
+		tex->vkimage->view != VK_NULL_HANDLE && tex->vkimage->sampler != VK_NULL_HANDLE;
+}
+
 static qboolean BE_TrySetupMeshProgram(program_t *p, shaderpass_t *pass, unsigned int shaderbits, unsigned int idxcount, unsigned int vertexpermu, qboolean optional)
 {
 	int perm = 0;
@@ -3954,15 +3999,15 @@ static qboolean BE_TrySetupMeshProgram(program_t *p, shaderpass_t *pass, unsigne
 	if (!p)
 		return false;
 
-	// GL draws #FRAMES with vmt/twotexture itself; Vulkan's needs the variant whose one sampler is the pass's 2D array.
+	// Legacy path for a program not resolved at parse-time. Only a usable array
+	// can select this sampler variant; otherwise the base shader discards.
+	static const char arrayprog[] = "vmt/twotextureframes";
 	if (p->name && !strncmp(p->name, "vmt/twotexture#", 15) && Q_strcasestr(p->name, "#FRAMES"))
 	{
-		// Only when the pass's "$2darray:" really loaded as an array (surf_tensor2's did not: a 2D view on the
-		// array sampler is a validation error); otherwise vmt/twotexture discards the surface.
 		texid_t frames = SelectPassTexture(pass);
 		char name[512];
 		program_t *variant = NULL;
-		if (frames && frames->vkimage && frames->vkimage->type == PTI_2D_ARRAY && strlen(p->name) < sizeof(name) - 6)
+		if (VKBE_ShieldArrayReady(frames) && strlen(p->name) < sizeof(name) - 6)
 		{
 			Q_snprintfz(name, sizeof(name), "vmt/twotextureframes%s", p->name + 14);
 			variant = Shader_FindGeneric(name, QR_VULKAN);
@@ -3973,6 +4018,12 @@ static qboolean BE_TrySetupMeshProgram(program_t *p, shaderpass_t *pass, unsigne
 			Shader_ReleaseGeneric(variant);
 		}
 	}
+
+	// Both alias paths must avoid writing a missing descriptor or a 2D fallback.
+	if (p->name && !strncmp(p->name, arrayprog, sizeof(arrayprog)-1) &&
+			(!p->name[sizeof(arrayprog)-1] || p->name[sizeof(arrayprog)-1] == '#') &&
+			!VKBE_ShieldArrayReady(SelectPassTexture(pass)))
+		return false;
 
 #ifdef RTLIGHTS
 	if (sun && shaderstate.mode == BEM_STANDARD && !shaderstate.shadowpass &&
@@ -4022,7 +4073,8 @@ static qboolean BE_TrySetupMeshProgram(program_t *p, shaderpass_t *pass, unsigne
 	if (r_reflectcube.ival)
 	if (TEXLOADED(shaderstate.curtexnums->reflectcube) || TEXLOADED(shaderstate.curtexnums->reflectmask))
 		perm |= PERMUTATION_REFLECTCUBEMASK;
-	if (r_refdef.globalfog.density &&
+	// P2211: Source $nofog sets materialnofog even when the program has FOG.
+	if (r_refdef.globalfog.density && !shaderstate.curshader->materialnofog &&
 		((p != shaderstate.programfixedemu[0] && p != shaderstate.programfixedemu[1]) || VKBE_ProglessFog(shaderbits)))
 		perm |= PERMUTATION_FOG;
 //	if (r_glsl_offsetmapping.ival && TEXLOADED(shaderstate.curtexnums->bump))
@@ -4451,8 +4503,17 @@ static void BE_DrawMeshChain_Internal(void)
 		RQuantAdd(RQUANT_ENTBATCHES, 1);
 	}
 
-	if ((altshader->flags & SHADER_HASCURRENTRENDER) && !T_Gen_CurrentRender())
-		return; // Don't sample a stale copy from another view.
+	if (altshader->flags & SHADER_HASCURRENTRENDER)
+	{
+		qboolean flat = VKBE_FlatRefractPane(altshader);
+		if (!(flat && vk.rendertarg == vkbe_flatcopytarget && TEXLOADED(shaderstate.tex_currentrender)))
+		{
+			if (!T_Gen_CurrentRender())
+				return; // Don't sample a stale copy from another view.
+			if (flat)
+				vkbe_flatcopytarget = vk.rendertarg;
+		}
+	}
 
 	//if this flag is set, then we have to generate our own arrays. to avoid processing extra verticies this may require that we re-pack the verts
 	if (shaderstate.meshlist[0]->xyz2_array)// && !altshader->prog)
@@ -6144,6 +6205,8 @@ static void VKBE_PrepareBatch(batch_t *batch)
 void VKBE_SubmitBatch(batch_t *batch)
 {
 	VKBE_PrepareBatch(batch);
+	if (!shaderstate.nummeshes)
+		return; // Empty batches did not replace the previous shader or mesh state.
 	BE_DrawMeshChain_Internal();
 }
 
@@ -7775,6 +7838,8 @@ static void BE_SubmitMeshesSortList(batch_t *sortlist)
 			VKBE_DrawRigidRun(&run);
 		if (batch->buildmeshes)
 			batch->buildmeshes(batch);
+		if (batch->meshes == batch->firstmesh)
+			continue; // A builder can drop an alias batch; don't start captures for it.
 
 		if (batch->shader->flags & SHADER_NODLIGHT)
 			if (shaderstate.mode == BEM_LIGHT)
@@ -9398,6 +9463,9 @@ static qboolean VKBE_RecordSourceSun(batch_t *world, batch_t *props, struct vk_s
 		{
 			Vector4Set(uniform.rect[i], (float)x/size, (float)y/size, (float)side/size, bias/(2 * halfdepth));
 			uniform.reach[i] = reach * depth / halfdepth;
+			// Match GL P2230: measure ordinary prop shadow reach by height, with at most 4x throw.
+			if (ordinary && !debug)
+				uniform.reach[i] /= max(fabsf(axes[0][2]), 0.25f);
 			cells++;
 			worlddraws += wd;
 			propdraws += pd;
@@ -9528,6 +9596,7 @@ void VKBE_DrawWorld (batch_t **worldbatches)
 
 	if (!r_refdef.recurse)
 	{
+		vkbe_flatcopytarget = NULL;
 		if (vk_draw_census.ival && worldbatches && !(r_refdef.flags & RDF_NOWORLDMODEL))
 		{
 			vk_census_views++;

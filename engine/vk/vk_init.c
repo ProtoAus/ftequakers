@@ -1375,12 +1375,17 @@ void VK_CreateSampler(unsigned int flags, vk_image_t *img)
 		ref = Z_Malloc(sizeof(*ref));
 		ref->flags = flags;
 		ref->props = lmsampinfo;
+		if (vkCreateSampler(vk.device, &ref->props, NULL, &ref->samp) != VK_SUCCESS)
+		{
+			Z_Free(ref);
+			img->sampler = VK_NULL_HANDLE;
+			return;
+		}
 		ref->next = vk.samplers;
 		ref->link = &vk.samplers;
 		if (vk.samplers)
 			vk.samplers->link = &ref->next;
 		vk.samplers = ref;
-		VkAssert(vkCreateSampler(vk.device, &ref->props, NULL, &ref->samp));
 	}
 	ref->usages++;
 	img->sampler = ref->samp;
@@ -1869,7 +1874,8 @@ vk_image_t VK_CreateTexture2DArray(uint32_t width, uint32_t height, uint32_t lay
 	viewInfo.subresourceRange.levelCount = mips;
 	viewInfo.subresourceRange.baseArrayLayer = 0;
 	viewInfo.subresourceRange.layerCount = ici.arrayLayers;
-	VkAssert(vkCreateImageView(vk.device, &viewInfo, NULL, &ret.view));
+	if (vkCreateImageView(vk.device, &viewInfo, NULL, &ret.view) != VK_SUCCESS)
+		ret.view = VK_NULL_HANDLE;
 
 	return ret;
 }
@@ -2316,10 +2322,10 @@ qboolean VK_LoadTextureMips (texid_t tex, const struct pendingtextureinfo *mips)
 		// carrying IF_RENDERTARGET (for example a renderable UI image).
 		target = VK_CreateTexture2DArray(mips->mip[0].width, mips->mip[0].height, layers, mipcount, encoding, mips->type, rtusage, tex->ident);
 
-		if (target.mem.memory == VK_NULL_HANDLE)
+		if (target.mem.memory == VK_NULL_HANDLE || target.view == VK_NULL_HANDLE)
 		{
 			VK_DestroyVkTexture(&target);
-			return false;	//the alloc failed? can't copy to that which does not exist.
+			return false;	// Don't publish a texture without allocated storage or a view.
 		}
 
 		{

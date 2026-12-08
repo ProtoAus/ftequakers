@@ -6560,6 +6560,28 @@ static void Shader_FixupProgPasses(parsestate_t *ps, shaderpass_t *pass)
 	cin_t *cin = R_ShaderGetCinematic(shader);
 #endif
 
+#ifdef VKQUAKE
+	// Source #FRAMES carries a pass-local $2darray. Pick its Vulkan program
+	// before the base program's diffuse/upper metadata rewrites this pass.
+	if (qrenderer == QR_VULKAN && pass->texgen == T_GEN_SINGLEMAP && TEXVALID(pass->anim_frames[0]) &&
+			(pass->anim_frames[0]->flags & IF_TEXTYPEMASK) == IF_TEXTYPE_2D_ARRAY &&
+			pass->prog->name && !strncmp(pass->prog->name, "vmt/twotexture#", 15) &&
+			Q_strcasestr(pass->prog->name, "#FRAMES"))
+	{
+		char name[512];
+		if (strlen(pass->prog->name) < sizeof(name) - 6)
+		{
+			program_t *variant;
+			Q_snprintfz(name, sizeof(name), "vmt/twotextureframes%s", pass->prog->name + 14);
+			variant = Shader_FindGeneric(name, QR_VULKAN);
+			if (variant)
+			{
+				Shader_ReleaseGeneric(pass->prog);
+				pass->prog = variant;
+			}
+		}
+	}
+#endif
 	//if the glsl doesn't specify all samplers, just trim them.
 	pass->numMergedPasses = pass->prog->numsamplers;
 

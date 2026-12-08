@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2242 — Vulkan Source water, glass, shield and shadow fixes
+
+**Problem.** Vulkan copied the entire scene separately for each Source refractive pane. Its flat-water shader blended fog differently from OpenGL, and program selection could apply fog to a material that opted out. Tensor2's animated shield uploaded an array but lost its pass-local binding. At low sun angles, the opt-in Source prop-shadow atlas clipped casts too soon.
+
+**Change.** Reuse a full scene copy across eligible world and brush panes, invalidating it on another copy or view. Skip empty mesh batches before drawing or capturing. Match the flat-water shader's straight-alpha fog blend and honor the material fog flag. Select the shield's array program before sampler metadata rewrites its pass, and require a loaded array view. Match OpenGL's steepness adjustment for ordinary prop shadow reach without changing shadow defaults.
+
+**Verified.** Exact native Wayland Linux client and HL2 plugin atop P2241: Pantheon at 4x MSAA (16 vs 34 copies per view, Khronos synchronization validation clean). Earlier builds of the individual changes passed Canals flat/live water, synthetic fog panels, Tensor2 array binding and two-texture fallback, and Coast low-angle shadow on/off. This is not a Windows driver test or full Source renderer parity.
+
 ## Patch 2241 — Predicted smooth noclip
 
 **Problem.** Noclip snaps straight to its new velocity when you turn, stop, sprint, or change speed.
