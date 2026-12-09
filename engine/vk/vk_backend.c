@@ -73,6 +73,13 @@ static qboolean VKBE_IsRigidProgram(const char *name)
 	const size_t n = sizeof(VK_RIGID_PROGRAM) - 1;
 	return name && !strncmp(name, VK_RIGID_PROGRAM, n) && (name[n] == 0 || name[n] == '#');
 }
+static qboolean VKBE_IsAnimatedProgram(const char *name)
+{
+	static const char family[] = "vmt/animated";
+	const size_t n = sizeof(family) - 1;
+	return name && !strncmp(name, family, n) && (!name[n] || name[n] == '#');
+}
+
 static qboolean VKBE_IsRefractProgram(const char *name)
 {
 	if (!name || strncmp(name, "vmt/refract", 11))
@@ -4030,7 +4037,7 @@ static qboolean VKBE_ProglessFog(unsigned int shaderflags)
 		r_refdef.globalfog.alpha >= 1 && (r_fog_linear.ival || !r_refdef.globalfog.depthbias);
 }
 
-static qboolean VKBE_ShieldArrayReady(texid_t tex)
+static qboolean VKBE_ArrayTextureReady(texid_t tex)
 {
 	return TEXLOADED(tex) && tex->vkimage && tex->vkimage->type == PTI_2D_ARRAY &&
 		tex->vkimage->view != VK_NULL_HANDLE && tex->vkimage->sampler != VK_NULL_HANDLE;
@@ -4063,6 +4070,7 @@ static qboolean BE_TrySetupMeshProgram(program_t *p, shaderpass_t *pass, unsigne
 	int perm = 0;
 	qboolean refract;
 	vec4_t refractrect;
+	texid_t animatedtex = NULL;
 #ifdef RTLIGHTS
 	struct vk_source_sun_view *sun = vk_source_sun_view;
 #endif
@@ -4077,7 +4085,7 @@ static qboolean BE_TrySetupMeshProgram(program_t *p, shaderpass_t *pass, unsigne
 		texid_t frames = SelectPassTexture(pass);
 		char name[512];
 		program_t *variant = NULL;
-		if (VKBE_ShieldArrayReady(frames) && strlen(p->name) < sizeof(name) - 6)
+		if (VKBE_ArrayTextureReady(frames) && strlen(p->name) < sizeof(name) - 6)
 		{
 			Q_snprintfz(name, sizeof(name), "vmt/twotextureframes%s", p->name + 14);
 			variant = Shader_FindGeneric(name, QR_VULKAN);
@@ -4092,7 +4100,7 @@ static qboolean BE_TrySetupMeshProgram(program_t *p, shaderpass_t *pass, unsigne
 	// Both alias paths must avoid writing a missing descriptor or a 2D fallback.
 	if (p->name && !strncmp(p->name, arrayprog, sizeof(arrayprog)-1) &&
 			(!p->name[sizeof(arrayprog)-1] || p->name[sizeof(arrayprog)-1] == '#') &&
-			!VKBE_ShieldArrayReady(SelectPassTexture(pass)))
+			!VKBE_ArrayTextureReady(SelectPassTexture(pass)))
 		return false;
 
 #ifdef RTLIGHTS
@@ -4131,6 +4139,15 @@ static qboolean BE_TrySetupMeshProgram(program_t *p, shaderpass_t *pass, unsigne
 	else
 		sun = NULL;
 #endif
+
+	// The stock flipbook always samples explicit slot 0 as a 2D array, even for
+	// unlit/additive variants. The ordinary black fallback has a 2D view.
+	if (p->stockvkprogram && VKBE_IsAnimatedProgram(p->name))
+	{
+		animatedtex = SelectPassTexture(pass);
+		if (!VKBE_ArrayTextureReady(animatedtex) || animatedtex->vkimage->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+			return false;
+	}
 
 	refract = VKBE_IsRefractProgram(p->name);
 	if (refract && !VKBE_RefractCaptureRect(pass, refractrect))
@@ -4313,7 +4330,8 @@ static qboolean BE_TrySetupMeshProgram(program_t *p, shaderpass_t *pass, unsigne
 		else
 #endif
 			for (i = 0; i < p->numsamplers; i++)
-				BE_SetupTextureDescriptor(SelectPassTexture(pass+i), r_blackimage, set, descs, desc++, img++);
+				BE_SetupTextureDescriptor(i == 0 && animatedtex ? animatedtex : SelectPassTexture(pass+i),
+					r_blackimage, set, descs, desc++, img++);
 
 		if (VKBE_IsRigidProgram(p->name))
 		{
@@ -4989,8 +5007,7 @@ static void BE_DrawMeshChain_Internal(void)
 					if (VKBE_EntityBake())
 						vertexpermu |= PERMUTATION_VC;
 				}
-				else if (p->prog->name && !strncmp(p->prog->name, "vmt/animated", 12) &&
-					(!p->prog->name[12] || p->prog->name[12] == '#'))
+				else if (VKBE_IsAnimatedProgram(p->prog->name))
 				{
 					// Like GLSL, the flipbook shader applies painted vertex RGB and
 					// alpha itself. With a VBO the original indices also address the
@@ -6388,6 +6405,7 @@ void VKBE_RT_Gen(struct vk_rendertarg *targ, vk_image_t *colour, uint32_t width,
 	VkImageCreateInfo depth_imginfo;
 	struct vkbe_rtpurge *purge;
 	static VkClearValue clearvalues[3];
+	const VkSampleCountFlagBits mscolour_samples = (targ->rpassflags & RP_MULTISAMPLE) ? vk.multisamplebits : 0;
 	const VkFormat colourformat = colour ? colour->vkformat :
 		(targ->rpassflags & RP_FP16) ? VK_FORMAT_R16G16B16A16_SFLOAT :
 		(targ->rpassflags & RP_RGBA8) ? VK_FORMAT_R8G8B8A8_UNORM : vk.backbufformat;
@@ -6402,7 +6420,8 @@ void VKBE_RT_Gen(struct vk_rendertarg *targ, vk_image_t *colour, uint32_t width,
 	targ->depthcleared = true;	//will be once its activated.
 
 	if (targ->width == width && targ->height == height && targ->q_colour.flags == flags &&
-		targ->colour.vkformat == colourformat && (!(targ->rpassflags&RP_MULTISAMPLE))==(targ->mscolour.image==VK_NULL_HANDLE))
+		targ->colour.vkformat == colourformat && targ->mscolour_samples == mscolour_samples &&
+		(!mscolour_samples) == (targ->mscolour.image == VK_NULL_HANDLE))
 	{
 		if ((colour && colour->image == targ->colour.image) || (!colour && !targ->externalimage))
 		{
@@ -6444,6 +6463,7 @@ void VKBE_RT_Gen(struct vk_rendertarg *targ, vk_image_t *colour, uint32_t width,
 
 	if (width == 0 && height == 0)
 	{
+		targ->mscolour_samples = 0;
 		targ->restartinfo.renderPass = VK_NULL_HANDLE;
 		return;	//destroyed
 	}
@@ -6497,7 +6517,7 @@ void VKBE_RT_Gen(struct vk_rendertarg *targ, vk_image_t *colour, uint32_t width,
 	if (targ->rpassflags&RP_MULTISAMPLE)
 	{
 		mscolour_imginfo = colour_imginfo;
-		depth_imginfo.samples = mscolour_imginfo.samples = vk.multisamplebits;
+		depth_imginfo.samples = mscolour_imginfo.samples = mscolour_samples;
 		VkAssert(vkCreateImage(vk.device, &mscolour_imginfo, vkallocationcb, &targ->mscolour.image));
 		DebugSetName(VK_OBJECT_TYPE_IMAGE, (uint64_t)targ->mscolour.image, "RT MS Colour");
 		VK_AllocateBindImageMemory(&targ->mscolour, true);
@@ -6591,6 +6611,7 @@ void VKBE_RT_Gen(struct vk_rendertarg *targ, vk_image_t *colour, uint32_t width,
 		VkAssert(vkCreateFramebuffer(vk.device, &fbinfo, vkallocationcb, &targ->framebuffer));
 	}
 
+	targ->mscolour_samples = mscolour_samples;
 	targ->restartinfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
 	targ->restartinfo.pNext = NULL;
 	targ->restartinfo.framebuffer = targ->framebuffer;
@@ -7338,6 +7359,11 @@ void VKBE_RenderToTextureUpdate2d(qboolean destchanged)
 	}
 	if (e != vk_rt2d.active)
 		VKBE_RT2D_Begin(e);
+	else if (VKBE_RT2D_Bound() == &e->rt && (shaderstate.forcebeflags & BEF_FORCENODEPTH))
+	{
+		VK_Set2D_Rebind();
+		return;
+	}
 	VK_Set2D();
 }
 

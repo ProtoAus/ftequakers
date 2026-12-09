@@ -274,6 +274,7 @@ struct vk_rendertarg
 	uint32_t width;
 	uint32_t height;
 
+	VkSampleCountFlagBits mscolour_samples;	// VKBE_RT_Gen's allocated MSAA count, or 0 without an MSAA image.
 	uint32_t rpassflags;
 	uint32_t cubeface;	//layer + 1 for a projection cube face, or 0 for an ordinary target
 	qboolean depthcleared;	//starting a new gameview needs cleared depth relative to other views, but the first probably won't.
@@ -637,6 +638,7 @@ void	VKBE_RT2D_Forget(texid_t tex);		//tex's image is being replaced or destroye
 qboolean VKBE_RT3D_Bind(void);			//bind rt_destcolour[0] (+rt_depth) for a 3D view; false: draw none
 VkImageAspectFlags VKBE_DepthAspect(void);	//vk.depthformat's aspects, for layout barriers
 void	VK_Set2D(void);
+void	VK_Set2D_Rebind(void);
 VkRenderPass VK_GetRenderPass(int pass);
 
 //improved rgb get that calls the callback when the data is actually available. used for video capture.

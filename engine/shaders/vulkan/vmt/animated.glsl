@@ -1,4 +1,6 @@
 !!permu FOG
+!!permu VC
+!!cvarb hl2_lt_fold=1
 !!cvarb r_fog_exp2=true
 !!cvarb r_fog_linear=false
 !!samps anim:2DArray=0 lightmap
@@ -23,12 +25,20 @@
 layout(location=0) varying vec2 tc;
 layout(location=1) varying vec2 lm;
 layout(location=2) varying vec4 vertex;
+layout(location=3) varying vec3 modellight;
 #ifdef VERTEX_SHADER
 void main()
 {
 	tc = v_texcoord + e_time * arg_scroll;
 	lm = v_lmcoord;
 	vertex = v_colour;
+	modellight = vec3(1.0);
+	if (arg_modellit)
+	{
+		float d = dot(v_normal, e_light_dir);
+		modellight = e_light_ambient + max(cvar_hl2_lt_fold ? d * 0.5 + 0.5 : d, 0.0) * e_light_mul;
+		if (VC) modellight *= v_colour.rgb;
+	}
 	gl_Position = ftetransform();
 }
 #endif
@@ -38,7 +48,8 @@ void main()
 	// Pass the fractional layer like GL; array sampling rounds and clamps it.
 	float frame = mod(e_time * arg_animrate, float(max(textureSize(s_anim, 0).z, 1)));
 	vec4 c = texture(s_anim, vec3(tc, frame));
-	if (arg_vertexcol) c.rgb *= vertex.rgb;
+	if (arg_modellit) c.rgb *= modellight;
+	else if (arg_vertexcol) c.rgb *= vertex.rgb;
 	if (arg_vertexalpha)
 	{
 		c.a *= vertex.a;

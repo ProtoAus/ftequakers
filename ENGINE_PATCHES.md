@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2269 — Vulkan Source materials and render targets
+
+**Problem.** Reused render targets could retain the wrong sample count or lose HUD clipping. The swapchain clear redundantly transitioned depth, flat Refract ignored radial fog, and animated Source materials could draw before their array texture was ready or skip Studio model lighting.
+
+**Change.** Make render-target reuse sample-aware, let the clear pass transition depth, and preserve the scissor only when rebinding the unchanged named 2D target. Apply radial fog to flat Refract, defer stock animated array draws until their required input is ready, and use entity lighting on the animated Studio path. Regenerate only the two affected embedded shader entries. No renderer-default, movement, protocol or qcbuild change.
+
+**Verified.** One native Linux client and matching HL2 plugin passed seven isolated Wayland fixture runs with Khronos validation: 2→4→2→Off MSAA, 24/32 depth requests, flat fog with axial and exempt controls, HUD clipping and reset, and dynamic/ambient Studio at both poses and both layers. The tested Studio lighting deltas match the OpenGL reference. This is not Windows, broader hardware or shipped-package runtime verification.
+
 ## Patch 2268 — Quake avatar height and uniform ragdoll scale
 
 **Problem.** Quake's remaster avatar stood below the Source player's eye line. Scaling only its mesh would separate the skin from the ragdoll's colliders, joints and dropped gear.

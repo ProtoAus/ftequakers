@@ -2853,7 +2853,7 @@ void VK_SetupViewPortProjection(qboolean flipy, const float eyematrix[12], const
 	r_refdef.m_projection_view[2+4*3] *= 0.333;
 }
 
-static void VK_Set2D_Target(const struct vk_rendertarg *t2d)
+static void VK_Set2D_Target(const struct vk_rendertarg *t2d, qboolean keepclip)
 {
 	if (t2d)
 	{	// GL_Set2D's fbo case (gl_draw.c), without its flip: Vulkan's framebuffer and texture rows both start at the top
@@ -2921,7 +2921,8 @@ static void VK_Set2D_Target(const struct vk_rendertarg *t2d)
 		scissor[0].extent.width = r_refdef.pxrect.width;
 		scissor[0].extent.height = r_refdef.pxrect.height;
 		vkCmdSetViewport(vk.rendertarg->cbuf, 0, countof(vp), vp);
-		vkCmdSetScissor(vk.rendertarg->cbuf, 0, countof(scissor), scissor);
+		if (!keepclip)
+			vkCmdSetScissor(vk.rendertarg->cbuf, 0, countof(scissor), scissor);
 	}
 
 	VKBE_Set2D(true);
@@ -2938,7 +2939,18 @@ static void VK_Set2D_Target(const struct vk_rendertarg *t2d)
 
 void VK_Set2D(void)
 {
-	VK_Set2D_Target(VKBE_RT2D_Bound());
+	VK_Set2D_Target(VKBE_RT2D_Bound(), false);
+}
+
+void VK_Set2D_Rebind(void)
+{
+	const struct vk_rendertarg *t2d = VKBE_RT2D_Bound();
+	// Same 2D target/recording: refresh the viewport and uniforms, but leave its clip alone.
+	const qboolean keepclip = t2d && !r_refdef.pxrect.x && !r_refdef.pxrect.y &&
+		r_refdef.pxrect.width == t2d->width && r_refdef.pxrect.height == t2d->height &&
+		r_refdef.pxrect.maxheight == t2d->height && vid.fbpwidth == t2d->width &&
+		vid.fbpheight == t2d->height && vid.fbvwidth == t2d->width && vid.fbvheight == t2d->height;
+	VK_Set2D_Target(t2d, keepclip);
 }
 
 static void VK_Shutdown_PostProc(void)
@@ -3353,7 +3365,7 @@ static qboolean VK_R_RenderScene_Cubemap(struct vk_rendertarg *fb)
 
 	if (offscreen)
 		VKBE_RT_Begin(fb);
-	VK_Set2D_Target(offscreen ? fb : NULL);
+	VK_Set2D_Target(offscreen ? fb : NULL, false);
 
 	shader->defaulttextures->reflectcube = &rtc->q_colour;
 
@@ -4978,23 +4990,7 @@ qboolean VK_SCR_GrabBackBuffer(void)
 		vk.rendertarg->colour.layout = imgbarrier.newLayout;
 		vkCmdPipelineBarrier(vk.rendertarg->cbuf, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, NULL, 0, NULL, 1, &imgbarrier);
 	}
-	{
-		VkImageMemoryBarrier imgbarrier = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-		imgbarrier.pNext = NULL;
-		imgbarrier.srcAccessMask = 0;
-		imgbarrier.dstAccessMask = 0;//VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-		imgbarrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-		imgbarrier.newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-		imgbarrier.image = vk.frame->backbuf->depth.image;
-		imgbarrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
-		imgbarrier.subresourceRange.baseMipLevel = 0;
-		imgbarrier.subresourceRange.levelCount = 1;
-		imgbarrier.subresourceRange.baseArrayLayer = 0;
-		imgbarrier.subresourceRange.layerCount = 1;
-		imgbarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-		imgbarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-		vkCmdPipelineBarrier(vk.rendertarg->cbuf, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, NULL, 0, NULL, 1, &imgbarrier);
-	}
+	// Both frame-start clear passes transition the depth/stencil attachment from UNDEFINED.
 	VKBE_RestartFrame();
 
 	{
