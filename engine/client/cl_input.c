@@ -41,6 +41,9 @@ static cvar_t	cl_c2sMaxRedundancy = CVARD("cl_c2sMaxRedundancy","5", "This is th
 cvar_t	cl_netfps = CVARFD("cl_netfps", "150", CVAR_ARCHIVE, "Send up to this many packets to the server per second. The rate used is also limited by the server which usually forces a cap to this setting of 77. Low packet rates can result in extra extrapolation to try to hide the resulting latencies.");
 //FTESurf Patch 252: see the essay at the snap itself, in CL_SendCmd.
 cvar_t	cl_netfps_snap = CVARFD("cl_netfps_snap", "1", CVAR_ARCHIVE, "When the Source movement module is active (pm_physicsmode 1), round the usercmd interval to a whole number of physics ticks. The mover runs whole pm_ticrate ticks and carries the remainder, so a command interval that is not a multiple of the tick makes some commands move the player two ticks and others none at all -- a periodic stall you can see and feel. 0 sends at exactly cl_netfps and restores the old behaviour.");
+//FTESurf Patch 2275: see CL_TickSlotCmd.
+static cvar_t	cl_tickinput = CVARD("cl_tickinput", "1", "On a server that allows it (serverinfo fs_tickinput 1, or sv_cheats 1), while cl_netfps_snap paces commands to the movement tick, a frame that takes longer than one command slot (a frame rate under 66.67 on surf, 100 on bhop) sends one command per slot, each aimed along the frame's turn, instead of one command whose ticks share one input; cl_maxfps may then go down to 10. 0 restores the old behaviour and the tick-rate frame floor.");
+static cvar_t	cl_tickinput_trace = CVARFD("cl_tickinput_trace", "0", CVAR_NOTFROMSERVER, "Print the next N usercmds as they are sent (sequence, msec, slot of the frame's, angles, servertime), counting down to 0.");
 cvar_t  cl_queueimpulses = CVARD("cl_queueimpulses", "0", "Queues unsent impulses instead of replacing them. This avoids the need for extra wait commands (and the timing issues of such commands), but potentially increases latency and can cause scripts to be desynced with regard to buttons and impulses.");
 cvar_t	cl_smartjump = CVARD("cl_smartjump", "1", "Makes the jump button act as +moveup when in water. This is typically quieter and faster.");
 cvar_t	cl_iDrive = CVARFD("cl_iDrive", "1", CVAR_SEMICHEAT, "Effectively releases movement keys when the opposing key is pressed. This avoids dead-time when both keys are pressed. This can be emulated with various scripts, but that's messy.");
@@ -2074,6 +2077,20 @@ static void CL_AngleAt(int plnum, double when, vec3_t out)
 	VectorCopy(cl_anghist[plnum][newer].ang, out);
 }
 
+/*FTESurf Patch 2275: the previous frame's sent-angle basis (aimangles) per seat, which a frame covering several
+  command slots aims its commands from (CL_TickSlotCmd). Separate from cl_anghist: CLQW_SendCmd clears that at
+  every send, so it never reaches back past the frame that sent the last command.*/
+typedef struct
+{
+	vec3_t ang;
+	unsigned int frame;	//cl_tickframe when stored
+	qboolean valid;
+} cl_tickframe_t;
+static cl_tickframe_t cl_tickprev[MAX_SPLITS];	//the last frame's
+static cl_tickframe_t cl_tickfrom[MAX_SPLITS];	//the frame before the one sending the current batch
+static unsigned int cl_tickframe;				//CL_SendCmd calls that built input
+float cl_tickslotms;							//the last snapped command slot, ms (CL_MaxFPSFloor)
+
 extern cvar_t cl_predict_angleexact;	/*cl_pred.c*/
 /*FTESurf Patch 396: a forced rotation (either setangle, or a predicted snap) rotates the
   history with it, or the command whose window straddles it is sent lerped across the jump.*/
@@ -2081,10 +2098,13 @@ void CL_AngleHistoryFollow(int plnum, const vec3_t before)
 {
 	vec3_t rot;
 	int i;
-	if (!cl_predict_angleexact.ival || (unsigned int)plnum >= MAX_SPLITS)
+	if ((unsigned int)plnum >= MAX_SPLITS)
 		return;
 	VectorSubtract(cl.playerview[plnum].viewangles, before, rot);
 	if (!rot[0] && !rot[1] && !rot[2])
+		return;
+	VectorAdd(cl_tickprev[plnum].ang, rot, cl_tickprev[plnum].ang);	//Patch 2275: never aim a tick across the snap
+	if (!cl_predict_angleexact.ival)
 		return;
 	for (i = 0; i < CL_ANGHIST; i++)
 		VectorAdd(cl_anghist[plnum][i].ang, rot, cl_anghist[plnum][i].ang);
@@ -2229,6 +2249,87 @@ static void CL_AccumlateInput(int plnum, float frametime/*extra contribution*/, 
 //	if (cl.spectator)
 	Cam_Track(&cl.playerview[plnum], &cl_pendingcmd[plnum]);
 	Cam_FinishMove(&cl.playerview[plnum], &cl_pendingcmd[plnum]);
+}
+
+/*FTESurf Patch 2275: remember this frame's sent-angle basis for the next frame's slots.*/
+static void CL_TickFrameStore(int plnum)
+{
+	VectorCopy(cl.playerview[plnum].aimangles, cl_tickprev[plnum].ang);
+	cl_tickprev[plnum].frame = cl_tickframe;
+	cl_tickprev[plnum].valid = cls.state == ca_active;
+}
+
+/*FTESurf Patch 2275: command `slot` of a frame that covers several command slots (essay in ENGINE_PATCHES.md).
+  Slot 0 is the one CL_AccumlateInput just built; later slots copy it, minus its impulse and any button that is
+  no longer held (a tap already went out in slot 0). Each is aimed where the drawn turn from the previous frame
+  to this one was at the slot's nominal end, cmdlag ms before now, on the clock msecs counts (framems a frame:
+  realtime drifts from it under frame pacing, and a slot placed by realtime fell before the previous frame and
+  repeated its angle). Each is timed one slot after the command before it.*/
+static usercmd_t cl_tickslot0[MAX_SPLITS];
+static void CL_TickSlotCmd(int plnum, int slot, float slotms, float cmdlag, double framems)
+{
+	usercmd_t *cmd = &cl_pendingcmd[plnum];
+	const cl_tickframe_t *from = &cl_tickfrom[plnum];
+	const float *to = cl.playerview[plnum].aimangles;
+	double when = realtime - cmdlag*0.001, f;
+	vec3_t ang;
+	unsigned int st, base;
+	int i;
+
+	if (!slot)
+	{
+		cl_tickfrom[plnum] = cl_tickprev[plnum];
+		cl_tickslot0[plnum] = *cmd;
+	}
+	else
+	{
+		*cmd = cl_tickslot0[plnum];
+		cmd->impulse = 0;
+		cmd->buttons = 0;
+		if (cl.movesequence > 2)	//as CL_FinishMove: the first two commands of a map carry no buttons
+			CL_GatherButtons(cmd, plnum);
+		cmd->sequence = cl.movesequence;
+	}
+	cmd->msec = slotms;
+
+	if (from->valid && from->frame + 1 == cl_tickframe && framems > 0)
+	{
+		f = bound(0, (framems - cmdlag) / framems, 1);
+		for (i = 0; i < 3; i++)
+			ang[i] = LerpAngles360(from->ang[i], to[i], f);
+	}
+	else
+		VectorCopy(to, ang);
+	for (i = 0; i < 3; i++)
+		cmd->angles[i] = (int)(ANGLE2SHORT(ang[i]))&65535;
+
+	//CL_AccumlateInput's servertime chain, from this slot's own end rather than now
+	base = (cl.time*1000 > cmdlag) ? cl.time*1000 - cmdlag : 0;
+	st = cl.outframes[(cl.movesequence-1)&UPDATE_MASK].cmd[plnum].servertime + slotms;
+	cmd->servertime = (cl.movesequence >= 1 && abs((int)st-(int)base) < 50) ? st : base;
+	cmd->fservertime = (double)cmd->servertime/1000.0;
+#ifdef CSQC_DAT
+	cmd->fclienttime = when - cl.mapstarttime;
+	if (cl.movesequence >= 1 && cmd->fclienttime < cl.outframes[(cl.movesequence-1)&UPDATE_MASK].cmd[plnum].fclienttime)
+		cmd->fclienttime = cl.outframes[(cl.movesequence-1)&UPDATE_MASK].cmd[plnum].fclienttime;	//cl.gamespeed != 1
+#endif
+}
+
+/*FTESurf Patch 2275: a frame that takes longer than a command slot sends one command per slot. While it can,
+  cl_maxfps may go under the tick rate (CL_MaxFPSFloor). Mirrors the snapped-slot tests in CL_SendCmd. Only on a
+  server that says its run readers expect it (serverinfo fs_tickinput 1) or runs sv_cheats: the angle rules of
+  0.1.90's reccheck read slot angles as a sidecar mismatch and FAULT honest runs (essay in ENGINE_PATCHES.md).*/
+qboolean CL_ServerSvCheats(void);	//cl_main.c
+qboolean CL_TickInputActive(void)
+{
+	if (!cl_tickinput.ival || runningindepphys || cls.state != ca_active || cls.demoplayback ||
+		cls.protocol != CP_QUAKEWORLD || cl_netfps.value <= 0 || cl_c2spps.ival > 0)
+		return false;	//netfps 0 never reaches the snapped send; c2spps would drop slots mid-frame
+	if (atoi(InfoBuf_ValueForKey(&cl.serverinfo, "fs_tickinput")) != 1 && !CL_ServerSvCheats())
+		return false;
+	if (movevars.physicsmode == PHYSMODE_AG || movevars.agprofile)
+		return true;
+	return cl_netfps_snap.ival && movevars.physicsmode == PHYSMODE_SOURCE && movevars.ticrate > 0;
 }
 
 
@@ -3288,6 +3389,7 @@ void CL_SendCmd (double frametime, qboolean mainloop)
 	double snapms = 0;	//FTESurf P252: whole-tick usercmd interval, ms. 0 = not snapping.
 	float framemsecs;	//how long we're saying the input frame should be (differs from realtime with nq as we want to send frames reguarly, but note this might end up with funny-duration frames).
 	qboolean xonoticworkaround;
+	int slot = 0, slots = 0;	//FTESurf Patch 2275: this command's slot of the frame's, and how many it covers (0: one)
 
 	clcmdbuf_t *next;
 
@@ -3547,6 +3649,29 @@ void CL_SendCmd (double frametime, qboolean mainloop)
 				  12.5 Hz connect-time keepalive, and movevars is not the
 				  server's until then either.*/
 				if (snapms > 0 && cls.state == ca_active)
+					cl_tickslotms = snapms;
+				if (snapms > 0 && cls.state == ca_active && msecs >= 2*snapms && CL_TickInputActive() &&
+					cl_tickprev[0].valid && cl_tickprev[0].frame == cl_tickframe)
+				{	/*FTESurf Patch 2275: this frame covers several command slots: one command each, sent from
+					  nextslot below. msecs keeps the whole span; every send takes one slot off it. Not on the
+					  first active frame: time banked while loading goes out as before, in one command.
+					  32 slots at most (the lobby reads 64 packets a client a frame); CL_MaxFPSFloor keeps a
+					  frame inside them.*/
+					int most = bound(2, (int)(200 / snapms), 32);
+					slots = (int)(msecs / snapms);
+					if (slots > most)
+					{	//as the 200 ms bank cap after the send: time past it is dropped
+						msecs -= (slots - most) * snapms;
+						slots = most;
+					}
+					spare = msecs - snapms;
+					usetime = msecsround + snapms;
+					msecstouse = (int)usetime;
+					msecsround = usetime - msecstouse;
+				}
+				else
+				{
+				if (snapms > 0 && cls.state == ca_active)
 					spare = CL_FilterTimeMS(msecs, snapms, (/*cls.protocol == CP_NETQUAKE*/0?0:1.5));
 				else
 					spare = CL_FilterTime(msecs, wantfps, (/*cls.protocol == CP_NETQUAKE*/0?0:1.5), false);
@@ -3558,6 +3683,7 @@ void CL_SendCmd (double frametime, qboolean mainloop)
 				{
 					msecsround = usetime - msecstouse;
 					msecs = spare + msecstouse;
+				}
 				}
 			}
 			else
@@ -3595,11 +3721,32 @@ void CL_SendCmd (double frametime, qboolean mainloop)
 			framemsecs = 1000*(cl.time - cl.movesequence_time);
 	}
 
+nextslot:	//FTESurf Patch 2275: back here for each later slot of a frame that covers several
+	if (slot)
+	{
+		usetime = msecsround + snapms;
+		msecstouse = (int)usetime;
+		msecsround = usetime - msecstouse;
+		framemsecs = msecstouse;
+		cmdlag = (msecs - msecstouse) + msecsround;
+	}
 #ifdef HLCLIENT
-	if (!CLHL_BuildUserInput(msecstouse, &cl_pendingcmd[0]))
+	if (!slot && CLHL_BuildUserInput(msecstouse, &cl_pendingcmd[0]))
+		slots = 0;	//the HL client dll built it: one command, the rest of msecs waits for the next frame
+	else
 #endif
-	for (plnum = 0; plnum < (cl.splitclients?cl.splitclients:1); plnum++)
-		CL_AccumlateInput(plnum, frametime, framemsecs, cmdlag);
+	for (plnum = 0, cl_tickframe += !slot; plnum < (cl.splitclients?cl.splitclients:1); plnum++)
+	{
+		if (!slot)
+			CL_AccumlateInput(plnum, frametime, framemsecs, cmdlag);
+		/*Patch 2275: and a lone command of a frame longer than a slot, built from that frame alone (P136's
+		  history has one sample), which otherwise takes the frame's angle, its lead over the slot's end*/
+		if (slots || (fullsend == true && snapms > 0 && frametime*1000 > snapms && cl_anghist_len[plnum] < 2 &&
+				CL_TickInputActive()))
+			CL_TickSlotCmd(plnum, slot, framemsecs, cmdlag, frametime*1000);
+		if (!slot)
+			CL_TickFrameStore(plnum);	//after CL_TickSlotCmd, which reads the previous frame's
+	}
 
 	//the main loop isn't allowed to send
 	if (runningindepphys && mainloop)
@@ -3748,6 +3895,13 @@ void CL_SendCmd (double frametime, qboolean mainloop)
 			return;
 		}
 
+		if (cl_tickinput_trace.ival > 0)
+		{	//FTESurf Patch 2275: rig evidence of what was sent, seat 0
+			const usercmd_t *c = &cl.outframes[cl.movesequence & UPDATE_MASK].cmd[0];
+			Cvar_ForceSet(&cl_tickinput_trace, va("%i", cl_tickinput_trace.ival-1));
+			Con_Printf("tickcmd %u msec %g slot %i/%i pitch %.4f yaw %.4f st %u t %.4f\n", cl.movesequence, c->msec,
+				slot, slots, SHORT2ANGLE(c->angles[0]), SHORT2ANGLE(c->angles[1]), c->servertime, realtime);
+		}
 		if (cls.demorecording)
 			CL_WriteDemoCmd(&cl.outframes[cl.movesequence & UPDATE_MASK].cmd[0]);
 
@@ -3840,6 +3994,12 @@ void CL_SendCmd (double frametime, qboolean mainloop)
 		cls.netchan.message.overflowed = false;
 		cls.netchan.message.cursize = 0;
 	}
+
+	if (++slot < slots)
+	{	//FTESurf Patch 2275: the next slot in a packet of its own -- QW numbers a command by its packet
+		buf.cursize = 0;
+		goto nextslot;
+	}
 }
 
 void CL_SendCvar_f (void)
@@ -3889,6 +4049,8 @@ void CL_InitInput (void)
 	Cvar_Register (&cl_queueimpulses, inputnetworkcvargroup);
 	Cvar_Register (&cl_netfps, inputnetworkcvargroup);
 	Cvar_Register (&cl_netfps_snap, inputnetworkcvargroup);	//FTESurf Patch 252
+	Cvar_Register (&cl_tickinput, inputnetworkcvargroup);	//FTESurf Patch 2275
+	Cvar_Register (&cl_tickinput_trace, inputnetworkcvargroup);
 	Cvar_Register (&cl_run, inputnetworkcvargroup);
 	Cvar_Register (&cl_iDrive, inputnetworkcvargroup);
 	Cvar_Register (&in_script_lapses, inputnetworkcvargroup);	/*FTESurf Patch 1646*/

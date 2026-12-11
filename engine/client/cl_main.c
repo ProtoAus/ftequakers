@@ -65,7 +65,7 @@ cvar_t	cl_disconnectreason = CVARAFD("_cl_disconnectreason", "", /*q3*/"com_erro
 cvar_t	cl_pure		= CVARD("cl_pure", "0", "0=standard quake rules.\n1=clients should prefer files within packages present on the server.\n2=clients should use *only* files within packages present on the server.\nDue to quake 1.01/1.06 differences, a setting of 2 is only reliable with total conversions.\nIf sv_pure is set, the client will prefer the highest value set.");
 cvar_t	cl_sbar		= CVARFC("cl_sbar", "0", CVAR_ARCHIVE, CL_Sbar_Callback);
 cvar_t	cl_hudswap	= CVARF("cl_hudswap", "0", CVAR_ARCHIVE);
-cvar_t	cl_maxfps	= CVARFD("cl_maxfps", "250", CVAR_ARCHIVE, "Sets the maximum allowed framerate. If you're using vsync or want to uncap framerates entirely then you should probably set this to 0. Set cl_yieldcpu 0 if you're trying to benchmark. While playing with the Source movement module, a cap under its tick rate (1/pm_ticrate: 66.67 surf, 100 bhop) is raised to it (FTESurf Patch 1472), unless the server runs sv_cheats 1 (Patch 1936).");
+cvar_t	cl_maxfps	= CVARFD("cl_maxfps", "250", CVAR_ARCHIVE, "Sets the maximum allowed framerate. If you're using vsync or want to uncap framerates entirely then you should probably set this to 0. Set cl_yieldcpu 0 if you're trying to benchmark. While playing with the Source movement module, a cap under its tick rate (1/pm_ticrate: 66.67 surf, 100 bhop) is raised to it (FTESurf Patch 1472), unless the server runs sv_cheats 1 (Patch 1936); with cl_tickinput on a server that allows it (Patch 2275: one command per tick at any frame rate) the floor is 10.");
 //nettest: set to 1 by the engine when the user launched STRAIGHT into a game (+connect / +map / a demo) so
 //MenuQC's m_init can SKIP the menu backdrop (whose own `map` would otherwise clobber the launch command).
 //Must be a REGISTERED cvar (not a Cvar_Get/USERCREATED one) so it survives the post-CL_Init usercreated-cvar
@@ -7681,6 +7681,9 @@ qboolean CL_ServerSvCheats(void)	//Patch 1938: r_latewarp.c's test cvars ask it 
 //it one usercmd covers two of pm_source.c's whole ticks with one input. Lex, 10 Nov: nobody plays under 66 fps.
 //Patch 1936: every cap goes through here (cl_maxfps, cl_idlefps, minimized, sys_framepacing's grid), and the server's
 //sv_cheats 1 lifts the floor (Lex, 29 Nov: "allow lower BELOW if sv_cheats 1 is on").
+//Patch 2275: cl_tickinput gives every tick its own command at any frame rate (CL_TickSlotCmd), and lowers it to 10,
+//or to 32 command slots a frame for tiny AG slots: past either a frame's extra time is dropped and the run clock
+//falls behind.
 float CL_MaxFPSFloor(float fps)
 {
 	float tickfps;
@@ -7688,6 +7691,12 @@ float CL_MaxFPSFloor(float fps)
 		(movevars.physicsmode != PHYSMODE_SOURCE && movevars.physicsmode != PHYSMODE_AG) || movevars.ticrate <= 0 ||
 		CL_ServerSvCheats())
 		return fps;
+	if (CL_TickInputActive())
+	{
+		extern float cl_tickslotms;	//cl_input.c
+		float least = (cl_tickslotms > 0 && 1000 / (32 * cl_tickslotms) > 10) ? 1000 / (32 * cl_tickslotms) : 10;
+		return fps < least ? least : fps;
+	}
 	tickfps = 1.0f / movevars.ticrate;
 	if (movevars.physicsmode == PHYSMODE_AG && tickfps > 250)
 		tickfps = 250;	//Patch 1589: AG batches ticks per command; ag-1000 must not force 1000 fps
