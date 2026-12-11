@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2270 — Online Players lists everyone playing
+
+**Problem.** Patch 2266 listed only accounts that pressed Share my activity, so Online Players stayed nearly empty. Lex: playing online is consent; everyone in the main menu or a lobby should show.
+
+**Change.** surfd's directory reads fresh menu and lobby presence of every linked account; the P2266 sharing table is no longer read (still created, rows kept). Blocks, bans, revoked links and reserved tournament locations are still respected. Replies keep `visible` (always 1) and `sharing_link` for 0.1.90 menus, whose Share/Hide button now gets an explanatory refusal. MENU drops the button and its link plumbing; the privacy page says Online Players shows you while you play online. No engine code or runtime pin change.
+
+**Verified.** 92 isolated social tests (the four Online Players cases fail on Patch 2266's backend), 51 party-lobby and 57 tournament tests; all three QuakeC VMs and qcframes built. The native headless MENU fixture and a two-client live check are pending (`lextest.md`).
+
 ## Patch 2269 — Vulkan Source materials and render targets
 
 **Problem.** Reused render targets could retain the wrong sample count or lose HUD clipping. The swapchain clear redundantly transitioned depth, flat Refract ignored radial fog, and animated Source materials could draw before their array texture was ready or skip Studio model lighting.
