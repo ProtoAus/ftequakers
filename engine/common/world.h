@@ -205,6 +205,8 @@ typedef struct
 	//nettest: seed a ragdoll limb's velocity AFTER rag_instanciate's re-pose loop (RagMatrixToBody zeros it).
 	//Appended at struct end so existing member offsets don't shift (ABI-safe). May be NULL (guard at call site).
 	void (QDECL *RagSetBodyVelocity)(struct world_s *world, rbebody_t *bodyptr, vec3_t linvel, vec3_t avel);
+	//FTESurf Patch 2273: sleep or wake a ragdoll body (Box3D sleeps its whole contact island). Appended; may be NULL.
+	void (QDECL *RagSetBodyAwake)(struct world_s *world, rbebody_t *bodyptr, qboolean awake);
 } rigidbodyengine_t;
 #endif
 

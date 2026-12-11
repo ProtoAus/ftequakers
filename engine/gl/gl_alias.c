@@ -933,6 +933,8 @@ static shader_t *GL_ChooseSkin(galiasinfo_t *inf, model_t *model, int surfnum, e
 				unsigned	frac, fracstep;
 
 				unsigned	scaled_width, scaled_height;
+				//FTESurf Patch 2273: ready on the frame first drawn (a worker upload drew one frame with blank layers)
+				unsigned int cmnow = Sys_IsMainThread()?IF_NOWORKER:0;
 				qbyte		*inrow;
 
 				cm->texnum.base = r_nulltex;
@@ -1083,7 +1085,7 @@ static shader_t *GL_ChooseSkin(galiasinfo_t *inf, model_t *model, int surfnum, e
 					}
 				}
 				cm->texnum.base = R_LoadTexture(va("base$%x$%x$%i$%i$%i$%s", tc, bc, cm->skinnum, subframe, pc, cm->name),
-								scaled_width, scaled_height, h2playertranslations?TF_RGBA32:TF_RGBX32, pixels, IF_NOMIPMAP);
+								scaled_width, scaled_height, h2playertranslations?TF_RGBA32:TF_RGBX32, pixels, IF_NOMIPMAP|cmnow);
 
 				cm->texnum.bump = shader->defaulttextures->bump;
 				cm->texnum.fullbright = shader->defaulttextures->fullbright;
@@ -1144,7 +1146,7 @@ static shader_t *GL_ChooseSkin(galiasinfo_t *inf, model_t *model, int surfnum, e
 
 
 					cm->texnum.paletted = R_LoadTexture(va("paletted$%x$%x$%i$%i$%i$%s", tc, bc, cm->skinnum, subframe, pc, cm->name),
-								scaled_width, scaled_height, PTI_P8, pixels8, IF_PALETTIZE|IF_NEAREST|IF_NOMIPMAP);
+								scaled_width, scaled_height, PTI_P8, pixels8, IF_PALETTIZE|IF_NEAREST|IF_NOMIPMAP|cmnow);
 
 				}
 
@@ -1197,7 +1199,7 @@ static shader_t *GL_ChooseSkin(galiasinfo_t *inf, model_t *model, int surfnum, e
 						}
 					}
 					cm->texnum.upperoverlay = R_LoadTexture(va("up$%i$%i$%i$%s", cm->skinnum, subframe, pc, cm->name),
-									scaled_width, scaled_height, TF_RGBA32, pixels, IF_NOMIPMAP);
+									scaled_width, scaled_height, TF_RGBA32, pixels, IF_NOMIPMAP|cmnow);
 
 					for (i=0 ; i<256 ; i++)
 						translate32[i] = 0xff000000;
@@ -1222,7 +1224,7 @@ static shader_t *GL_ChooseSkin(galiasinfo_t *inf, model_t *model, int surfnum, e
 						}
 					}
 					cm->texnum.loweroverlay = R_LoadTexture(va("lo$%i$%i$%i$%s", cm->skinnum, subframe, pc, cm->name),
-									scaled_width, scaled_height, TF_RGBA32, pixels, IF_NOMIPMAP);
+									scaled_width, scaled_height, TF_RGBA32, pixels, IF_NOMIPMAP|cmnow);
 
 				}
 				free(pixels);

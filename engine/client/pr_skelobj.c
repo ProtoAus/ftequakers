@@ -2098,6 +2098,18 @@ static void skel_ragedit(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals
 			G_FLOAT(OFS_RETURN) = (body >= 0);
 			return;
 		}
+		//FTESurf Patch 2273: `sleep` = put a settled doll to sleep now. Touching ragdoll springs can keep
+		//a pile above the backend's own sleep speed forever; a contact from an awake body still wakes it.
+		else if (!stricmp(cmd, "sleep"))
+		{
+			int i;
+			if (!sko->doll || !sko->world->rbe->RagSetBodyAwake)
+				return;
+			for (i = 0; i < sko->numbodies; i++)
+				sko->world->rbe->RagSetBodyAwake(sko->world, &sko->body[i].odebody, false);
+			G_FLOAT(OFS_RETURN) = 1;
+			return;
+		}
 		else if (!stricmp(cmd, "animatebody"))
 		{
 			int body;

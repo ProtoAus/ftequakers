@@ -1258,6 +1258,12 @@ static void QDECL World_Box3D_RagSetBodyVelocity(world_t *world, rbebody_t *body
 	b3Body_SetAwake(body, true);
 }
 
+static void QDECL World_Box3D_RagSetBodyAwake(world_t *world, rbebody_t *bodyptr, qboolean awake)
+{
+	if (bodyptr->body)
+		b3Body_SetAwake(B3RAGBODY(bodyptr), awake ? true : false);
+}
+
 // The shared ragdoll ABI uses 3x4 matrices, including the no-handle path.
 static const float box3d_rag_identity[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
 
@@ -1516,6 +1522,7 @@ static void QDECL World_Box3D_Start(world_t *world)
 	ctx->pub.RagDestroyBody			= World_Box3D_RagDestroyBody;
 	ctx->pub.RagDestroyJoint		= World_Box3D_RagDestroyJoint;
 	ctx->pub.RagSetBodyVelocity		= World_Box3D_RagSetBodyVelocity;	//nettest: throwable ragdolls
+	ctx->pub.RagSetBodyAwake		= World_Box3D_RagSetBodyAwake;		//FTESurf Patch 2273
 	ctx->pub.RunFrame				= World_Box3D_Frame;
 	ctx->pub.PushCommand			= World_Box3D_PushCommand;
 	ctx->pub.Trace					= NULL;					//engine null-checks it (ODE leaves it unset too)
