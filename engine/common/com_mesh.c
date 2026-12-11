@@ -11117,7 +11117,8 @@ static galiasinfo_t *Mod_ParseMD5MeshModel(model_t *mod, char *buffer, char *mod
 					{	//hack to try to deal with the rerelease using md5s for things that don't actually support skins properly.
 						char texbase[MAX_QPATH];
 						char texname[MAX_QPATH];
-						Q_strncpyz(texbase, mod->name, sizeof(frames[0].shadername));
+						//FTESurf Patch 2271: beside the .md5mesh (modname), not an EXTERNALANIM file elsewhere
+						Q_strncpyz(texbase, modname, sizeof(texbase));
 						*COM_SkipPath(texbase) = 0;
 						Q_strncatz(texbase, token, sizeof(texbase));
 						for (numskins = 0; ; numskins++)
@@ -11511,6 +11512,7 @@ static qboolean QDECL Mod_LoadCompositeAnim(model_t *mod, void *buffer, size_t f
 	galiasanimation_t *newgroup = NULL;
 	float **poseofs;
 	char com_token[8192];
+	char meshname[MAX_QPATH];
 
 	buffer = COM_Parse(buffer);
 	if (strcmp(com_token, "EXTERNALANIM"))
@@ -11531,7 +11533,8 @@ static qboolean QDECL Mod_LoadCompositeAnim(model_t *mod, void *buffer, size_t f
 			return false;
 		}
 
-		root = Mod_ParseMD5MeshModel(mod, file, mod->name);
+		Q_strncpyz(meshname, com_token, sizeof(meshname));
+		root = Mod_ParseMD5MeshModel(mod, file, meshname);
 		if (root == NULL)
 		{
 			return false;

@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2271 — The Quake avatar wears its own skin
+
+**Problem.** The Quake avatar drew as one flat colour. Its `models/wos_quake/*.md5` EXTERNALANIM descriptors made the rerelease skin lookup search beside the descriptor (`models/wos_quake/player_00_00.lmp`) instead of beside the mesh in the mount (`progs/wos_quake/`). `shader "player"` then fell back to the stock Surf avatar's `models/player.tga` (near black) and its all-white `_shirt`/`_pants` masks, so every texel took the profile colours. P2263's pixel check passed on this: it counted colour changes anywhere on screen, including the HUD player list, and passes the unpatched 0.1.90 client too.
+
+**Change.** `Mod_ParseMD5MeshModel` resolves rerelease `<shader>_NN_NN.lmp` skins beside the mesh file it parses (its previously unused `modname`); `Mod_LoadCompositeAnim` passes the descriptor's `model` path. The indexed texels load, and the existing colormap path recolours only the 16–31 and 96–111 ramps: with P2263's swap, Body the vest and Belt the waist. Direct `.md5mesh` loads are unchanged. No QC, protocol, mover or qcbuild change.
+
+**Verified.** Linux client and server built; the only com_mesh.c warning is the existing one at `Mod_Trace`. Two-client loopback with the 0.1.90 progs and HL2 plugin and Steam Quake mounted: the released 0.1.90 client drew the peer and own chase body in flat Belt colour, with Body changes not visible on the model. The patched client drew the remaster skin, Body changing only the vest (green→blue) and Belt only the waist (magenta→yellow), on OpenGL and on Vulkan (lavapipe). Crash ragdolls and dropped gun/axe load through the same descriptor path but were not separately rendered; Windows was not run.
+
 ## Patch 2270 — Online Players lists everyone playing
 
 **Problem.** Patch 2266 listed only accounts that pressed Share my activity, so Online Players stayed nearly empty. Lex: playing online is consent; everyone in the main menu or a lobby should show.
