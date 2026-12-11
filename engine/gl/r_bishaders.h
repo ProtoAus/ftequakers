@@ -11882,6 +11882,93 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 },
 #endif
 #ifdef GLQUAKE
+{QR_OPENGL, 110, "ftesurf_speedblur",
+"!!ver 130-450\n"
+"!!samps scene=0 depth=1\n"
+"!!cvarf r_speedblur_debug=0\n"
+// FTESurf Patch 2276: speed blur (r_speedblur). Each pixel's point, found from its depth, is projected
+// again from the camera moved back by half a streak (the player's velocity times r_speedblur_shutter,
+// no turning), and the colours along that line are averaged both ways from the pixel.
+// Lines starting with // are copied as C comments by generatebuiltinsl: keep comments that way.
+
+"varying vec2 tc;\n"
+
+"#ifdef VERTEX_SHADER\n"
+"attribute vec2 v_texcoord;\n"
+"void main ()\n"
+"{\n"
+"tc = vec2(v_texcoord.x, 1.0 - v_texcoord.y);\n"
+"gl_Position = ftetransform();\n"
+"}\n"
+"#endif\n"
+
+"#ifdef FRAGMENT_SHADER\n"
+"uniform mat4 m_speedblur; // clip space to the camera moved back by half the streak\n"
+"uniform vec4 e_speedblur; // x strength, y longest half-streak in pixels, z viewmodel depth limit, w most samples + this\n"
+// frame's offset of the sample pattern (0-1)
+"uniform vec2 e_sourcesize;\n"
+"uniform float cvar_r_speedblur_debug;\n"
+
+"void main ()\n"
+"{\n"
+"vec3 cur = texture2D(s_scene, tc).rgb;\n"
+"float d = texture2D(s_depth, tc).r;\n"
+"gl_FragColor = vec4(cur, 1.0);\n"
+"if (d < e_speedblur.z)\n"
+"return; // the viewmodel moves with the camera\n"
+
+"vec4 c = vec4(tc * 2.0 - 1.0, d * 2.0 - 1.0, 1.0);\n"
+"vec4 back = m_speedblur * c;\n"
+// the move is linear in clip space, so the camera moved forward by as much is 2c - back. Use the end the
+// point recedes from (the two w add up to 2): a near point can be passed by a camera moving toward it.
+"vec4 e = 2.0 * c - back;\n"
+"if (back.w >= e.w)\n"
+"e = back;\n"
+"vec2 hs = ((e.xy / e.w) * 0.5 + 0.5 - tc) * e_sourcesize * e_speedblur.x; // half the streak, pixels\n"
+"float len = length(hs);\n"
+"float capped = 0.0;\n"
+"if (len > e_speedblur.y)\n"
+"{\n"
+"hs *= e_speedblur.y / len;\n"
+"len = e_speedblur.y;\n"
+"capped = 1.0;\n"
+"}\n"
+"if (cvar_r_speedblur_debug > 0.5 && cvar_r_speedblur_debug < 1.5)\n"
+"{\n"
+"gl_FragColor.rgb = vec3(abs(hs) / max(e_speedblur.y, 1.0), capped);\n"
+"return;\n"
+"}\n"
+"if (len < 0.5)\n"
+"return;\n"
+
+// about one sample per 3 pixels of streak, offset per pixel (interleaved gradient noise) so few samples do not
+// show as steps, and per frame, so the grain that leaves on high-contrast edges averages out instead of standing
+"float n = clamp(ceil(len * (2.0 / 3.0)), 2.0, floor(e_speedblur.w));\n"
+"float j = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))) + fract(e_speedblur.w));\n"
+"vec2 du = hs / e_sourcesize;\n"
+"vec3 acc = vec3(0.0);\n"
+"float wsum = 0.0;\n"
+"for (float i = 0.0; i < n; i += 1.0)\n"
+"{\n"
+"vec2 uv = tc + du * (((i + j) / n) * 2.0 - 1.0);\n"
+"if (texture2D(s_depth, uv).r < e_speedblur.z)\n"
+"continue; // not the viewmodel's colours smeared over the world\n"
+// averaged compressed (c / (1 + max c), undone below): a bright HDR sample (the sky behind a frame)
+// cannot dominate, so a few samples do not stipple high-contrast edges. Equal colours come back exactly.
+"vec3 c = clamp(texture2D(s_scene, uv).rgb, 0.0, 65504.0); // no negative or infinite float colours\n"
+"acc += c / (1.0 + max(c.r, max(c.g, c.b)));\n"
+"wsum += 1.0;\n"
+"}\n"
+"if (wsum > 0.0)\n"
+"{\n"
+"acc /= wsum;\n"
+"gl_FragColor.rgb = acc / max(1.0 - max(acc.r, max(acc.g, acc.b)), 1.0 / 64.0);\n"
+"}\n"
+"}\n"
+"#endif\n"
+},
+#endif
+#ifdef GLQUAKE
 {QR_OPENGL, 110, "underwaterwarp",
 "!!cvarf r_waterwarp\n"
 "!!samps screen=0 warp=1 edge=2\n"

@@ -320,6 +320,150 @@ static texid_t R_TAA_Pass(texid_t sourcetex, texid_t sourcedepth, qboolean lw2vi
 	return out;
 }
 
+//FTESurf Patch 2276: r_speedblur. Motion blur from the camera's movement alone: each pixel's point (from its depth)
+//is projected again from the camera moved back by half the streak, and the pass averages along that line both ways.
+extern cvar_t r_speedblur, r_speedblur_shutter, r_speedblur_minspeed, r_speedblur_fullspeed, r_speedblur_max, r_speedblur_samples, r_speedblur_debug;
+float r_speedblur_matrix[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};	//SP_M_SPEEDBLUR
+float r_speedblur_params[4];											//SP_E_SPEEDBLUR
+static struct
+{
+	double p[16], v[16];	//the main view's unjittered projection and view, from R_SetupGL
+	float vmdepth;			//window depth the viewmodel's projection never reaches (its point at infinity)
+	qboolean capture, captured;
+	vec3_t vel;				//this frame's camera velocity: CSQC's VF_MOTIONVEL, else the estimate
+	float strength;
+	vec3_t estvel, estorg;	//the estimate from the camera's own movement
+	double esttime, nextprint;
+	unsigned int seq;		//passes drawn, for the sample pattern's offset
+	const model_t *estworld;
+	qboolean estvalid;
+	quint64_t view_frame;
+	fbostate_t fbo;
+	shader_t *shader;
+} speedblur;
+//once a frame, for the main world view: this frame's velocity and strength (0 = no pass)
+static float R_SpeedBlur_Begin(void)
+{
+	double dt = realtime - speedblur.esttime, lim = 16 + 8000 * dt;	//sv_maxvelocity 3500 a axis: no camera passes ~6100 u/s
+	float speed, lo = r_speedblur_minspeed.value, hi = r_speedblur_fullspeed.value;
+	vec3_t moved;
+	int i;
+	VectorSubtract(r_refdef.vieworg, speedblur.estorg, moved);
+	if (!speedblur.estvalid || speedblur.estworld != cl.worldmodel || dt < 0 || dt > 0.25 || DotProduct(moved, moved) > lim * lim)
+		VectorClear(speedblur.estvel);	//a new map, a stall, a teleport or a clock stepped back
+	else if (dt > 0)
+	{	//about 50 ms of smoothing: a frame's movement is uneven between physics ticks
+		double k = 1 - exp(-dt / 0.05);
+		for (i = 0; i < 3; i++)
+			speedblur.estvel[i] += (moved[i] / dt - speedblur.estvel[i]) * k;
+	}
+	if (dt != 0 || !speedblur.estvalid)
+	{	//a frame on the same clock tick keeps the estimate and its reference
+		VectorCopy(r_refdef.vieworg, speedblur.estorg);
+		speedblur.esttime = realtime;
+	}
+	speedblur.estworld = cl.worldmodel;
+	speedblur.estvalid = true;
+
+	if (r_refdef.motionvel_known)
+		VectorCopy(r_refdef.motionvel, speedblur.vel);
+	else
+		VectorCopy(speedblur.estvel, speedblur.vel);
+	speed = VectorLength(speedblur.vel);
+	if (r_speedblur_shutter.value <= 0)
+		speedblur.strength = 0;
+	else if (hi <= lo)
+		speedblur.strength = (speed >= lo) ? 1 : 0;
+	else
+		speedblur.strength = bound(0, (speed - lo) / (hi - lo), 1);
+	if (r_speedblur_debug.ival == 2 && realtime >= speedblur.nextprint)
+	{
+		speedblur.nextprint = realtime + 1;
+		Con_Printf("speedblur: %s velocity %.0f %.0f %.0f (%.0f u/s), strength %.2f\n", r_refdef.motionvel_known ? "game" : "estimated",
+			speedblur.vel[0], speedblur.vel[1], speedblur.vel[2], speed, speedblur.strength);
+	}
+	return speedblur.strength;
+}
+//R_SetupGL, the first camera after R_SpeedBlur_Begin (the main view; portals and the 3D sky come later)
+static void R_SpeedBlur_Capture(void)
+{
+	int i;
+	for (i = 0; i < 16; i++)
+	{
+		speedblur.p[i] = r_refdef.m_projection_std[i];
+		speedblur.v[i] = r_refdef.m_view[i];
+	}
+	//the viewmodel's projection squeezes its depth (just above): a constant clip-space shift, so not to window depth 1/3
+	//as r_taa assumes but to its point at infinity, 0.5 + 0.5 * p[10] / p[11] (~0.667); world nearer than ~3x the near
+	//clip falls under it too and is left sharp
+	speedblur.vmdepth = r_refdef.m_projection_view[11] ? bound(0, 0.5 + 0.5 * r_refdef.m_projection_view[10] / r_refdef.m_projection_view[11], 1) : 0.3333;
+	speedblur.capture = false;
+	speedblur.captured = true;
+}
+//after r_taa, before any other post-processing
+static texid_t R_SpeedBlur_Pass(texid_t sourcetex, texid_t sourcedepth, unsigned int rtflags)
+{
+	unsigned int w = sourcetex->width, h = sourcetex->height;
+	double vb[16], pv[16], pvb[16], inv[16], m[16];
+	vec3_t d;
+	texid_t out;
+	int i, oldfbo;
+	uploadfmt_t fmt;
+
+	if (!speedblur.captured)
+		return sourcetex;
+	speedblur.captured = false;
+	if (!speedblur.shader)
+		speedblur.shader = R_RegisterShader("fte_speedblur", SUF_NONE,
+			"{\n"
+				"program ftesurf_speedblur\n"
+				"affine\n"
+				"{\n"
+					"map $sourcecolour\n"
+					"nodepthtest\n"
+				"}\n"
+				"{\n"
+					"map $sourcedepth\n"
+				"}\n"
+			"}\n");
+	if (!speedblur.shader || !speedblur.shader->prog)
+		return sourcetex;
+
+	//the camera moved back by half the streak: V(X + d), so the view's translation gains R d
+	VectorScale(speedblur.vel, 0.5 * r_speedblur_shutter.value, d);
+	memcpy(vb, speedblur.v, sizeof(vb));
+	for (i = 0; i < 3; i++)
+		vb[12+i] += speedblur.v[i] * d[0] + speedblur.v[4+i] * d[1] + speedblur.v[8+i] * d[2];
+	R_TAA_MatMul(speedblur.p, speedblur.v, pv);
+	R_TAA_MatMul(speedblur.p, vb, pvb);
+	if (!R_TAA_MatInvert(pv, inv))
+		return sourcetex;
+	R_TAA_MatMul(pvb, inv, m);
+	for (i = 0; i < 16; i++)
+		r_speedblur_matrix[i] = m[i];
+	r_speedblur_params[0] = speedblur.strength;
+	r_speedblur_params[1] = bound(0, r_speedblur_max.value, 0.5) * 0.5 * h;	//half the longest streak, in pixels
+	r_speedblur_params[2] = speedblur.vmdepth;
+	speedblur.seq++;
+	r_speedblur_params[3] = bound(4, r_speedblur_samples.ival, 32) + fmod(speedblur.seq * 0.6180339887, 0.999);	//+ the pattern's offset
+
+	fmt = sourcetex->format;	//the scene's own (B10G11R11F, RGBA16F, ...): an 8-bit target clipped its highlights white
+	out = R2D_RT_Configure("rt/$speedblur", w, h, fmt, rtflags);	//and flags (nearest for r_renderscale < 0, no sRGB)
+	if (!TEXVALID(out))
+		return sourcetex;
+	if (R2D_Flush)
+		R2D_Flush();
+	GLBE_FBO_Sources(sourcetex, sourcedepth);
+	oldfbo = GLBE_FBO_Update(&speedblur.fbo, 0, &out, 1, r_nulltex, w, h, 0);
+	qglViewport(0, 0, w, h);
+	R2D_ScalePic(0, 0, vid.fbvwidth, vid.fbvheight, speedblur.shader);
+	if (R2D_Flush)
+		R2D_Flush();
+	GLBE_FBO_Pop(oldfbo);	//as R_TAA_Pass: back to the same post-process destination
+	GL_ViewportUpdate();
+	return out;
+}
+
 static void GL_InitSceneProcessingShaders_WaterWarp (void)
 {
 	scenepp_waterwarp = NULL;
@@ -354,6 +498,7 @@ void GL_ShutdownPostProcessing(void)
 	GLBE_FBO_Destroy(&fbo_postproc_cube);
 	GLBE_FBO_Destroy(&taa.fbo);	//FTESurf Patch 2183
 	taa.valid = false;
+	GLBE_FBO_Destroy(&speedblur.fbo);	//FTESurf Patch 2276
 	GL_LateWarp2_Shutdown();	//FTESurf Patch 1928: the presenter stops and hands the window back first
 	GLBE_FBO_Destroy(&fbo_lwhud);	//FTESurf Patch 1914 (Destroy hands the window back first)
 	GLBE_FBO_Destroy(&fbo_lwscene);
@@ -369,6 +514,7 @@ void GL_InitSceneProcessingShaders (void)
 
 	taa.shader[0] = taa.shader[1] = NULL;	//FTESurf Patch 2183
 	taa.valid = false;
+	speedblur.shader = NULL;	//FTESurf Patch 2276
 	scenepp_gamma = R_RegisterShader("fte_scenegamma", 0, 
 		"{\n"
 			"program defaultgammacb\n"
@@ -883,6 +1029,8 @@ static void R_SetupGL (const float eyematrix[12]/*can be null*/, const vec4_t fo
 		r_refdef.m_projection_view[2+4*3] *= 0.333;
 		r_refdef.m_projection_view[14] -= 0.666;
 
+		if (speedblur.capture && !projmatrix && r_refdef.useperspective)
+			R_SpeedBlur_Capture();	//FTESurf Patch 2276: unjittered, so before r_taa's offset
 		if (taa.jitter && !projmatrix && r_refdef.useperspective)
 			R_TAA_SetupView();	//FTESurf Patch 2183: before the copy, so portal and water views share the offset
 		memcpy(r_refdef.m_projection_noclip, r_refdef.m_projection_std, sizeof(r_refdef.m_projection_noclip));	//FTESurf Patch 771: portal views inherit it unclipped
@@ -3462,6 +3610,7 @@ void GLR_RenderView (void)
 	shader_t *uwpostproc = scenepp_waterwarp;	//FTESurf Patch 1013
 	float renderscale;	//extreme, but whatever
 	qboolean taaview = false;	//FTESurf Patch 2183: r_taa jitters and blends this view
+	qboolean sbview = false;	//FTESurf Patch 2276: r_speedblur blurs this view
 	int oldfbo = 0;
 	qboolean forcedfb = false;
 	qboolean fbdepth = false;
@@ -3735,6 +3884,17 @@ void GLR_RenderView (void)
 		taa.view_frame = scr_frame_serial;
 		fbdepth = forcedfb = true;
 	}
+	//FTESurf Patch 2276: the first world view of a frame, as r_taa; the pass only while fast enough. r_latewarp's mode 1
+	//capture is left out as for r_taa.
+	if (r_speedblur.ival && !scr_disabled_for_loading && !rtview && !(r_refdef.flags & RDF_NOWORLDMODEL) &&
+		r_refdef.stereomethod == STEREO_OFF && (!LateWarp_Capturing() || lw2view) && r_refdef.useperspective && !vid.vr &&
+		gl_config.arb_shader_objects && gl_config.ext_framebuffer_objects && sh_config.texture_non_power_of_two_pic &&
+		gl_config.maxglslversion >= 130 && speedblur.view_frame != scr_frame_serial)
+	{	//the depth target stays while it is on: switching it with the speed rebuilt the MSAA buffers at each crossing
+		speedblur.view_frame = scr_frame_serial;
+		fbdepth = forcedfb = true;
+		sbview = R_SpeedBlur_Begin() > 0;
+	}
 
 	//disable stuff if its simply not supported.
 	if (dofbo || !gl_config.arb_shader_objects || !gl_config.ext_framebuffer_objects || !sh_config.texture_non_power_of_two_pic)
@@ -3969,11 +4129,14 @@ void GLR_RenderView (void)
 	GLBudget_Set(GPUB_OTHER);	//FTESurf Patch 782: this view's clears and setup
 	if (!(r_refdef.flags & RDF_NOWORLDMODEL) && R_RenderScene_Cubemap())
 	{
-		lwcapture = taaview = false;	//not one perspective camera
+		lwcapture = taaview = sbview = false;	//not one perspective camera
 	}
 	else
 	{
 		taaview = taaview && TEXVALID(sourcetex) && TEXVALID(sourcedepth);
+		sbview = sbview && TEXVALID(sourcetex) && TEXVALID(sourcedepth);
+		speedblur.capture = sbview;	//FTESurf Patch 2276
+		speedblur.captured = false;
 		if (taaview)
 		{
 			unsigned int k = (taa.seq++ % 8) + 1;
@@ -3993,6 +4156,7 @@ void GLR_RenderView (void)
 		GLBudget_Set(GPUB_WAIT);	//FTESurf Patch 782: the world walk is CPU; the first batch ends the wait
 		R_RenderScene (lwguard ? lwcrop : NULL);
 		taa.jitter = false;	//FTESurf Patch 2183
+		speedblur.capture = false;	//FTESurf Patch 2276
 		if (lwcapture)
 			LateWarp_ViewDrawn();	//FTESurf Patch 1914: the camera it was drawn with
 		//FTESurf Patch 1230: this view's depth is in rt/$lastgameviewdepth -- unless its camera is one a
@@ -4053,6 +4217,8 @@ void GLR_RenderView (void)
 			r_refdef.flags &= ~RDF_ANTIALIAS;	//TAA replaces FXAA only if it ran
 		sourcetex = resolved;
 	}
+	if (sbview)
+		sourcetex = R_SpeedBlur_Pass(sourcetex, sourcedepth, rtflags);	//FTESurf Patch 2276: after r_taa (its history stays sharp)
 
 	// SCENE POST PROCESSING
 

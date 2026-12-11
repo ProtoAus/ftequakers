@@ -3344,6 +3344,8 @@ struct shader_field_names_s shader_unif_names[] =
 	{"m_taareproj",			SP_M_TAAREPROJ},	//FTESurf Patch 2183
 	{"e_taaparams",			SP_E_TAAPARAMS},
 	{"m_taareprojfar",		SP_M_TAAREPROJFAR},
+	{"m_speedblur",			SP_M_SPEEDBLUR},	//FTESurf Patch 2276
+	{"e_speedblur",			SP_E_SPEEDBLUR},
 /**///m_modelinv
 
 	/*viewer properties*/

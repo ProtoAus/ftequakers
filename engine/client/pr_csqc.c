@@ -2846,6 +2846,9 @@ nogameaccess:
 	case VF_WORLDONLY:
 		*r = Surf_WorldOnlyView(csqc_playerview);
 		break;
+	case VF_MOTIONVEL:	//FTESurf P2276
+		VectorCopy(r_refdef.motionvel, r);
+		break;
 
 	case VF_SKYROOM_CAMERA:
 		if (r_refdef.skyroom_enabled)
@@ -3166,6 +3169,16 @@ void QCBUILTIN PF_R_SetViewFlag(pubprogfuncs_t *prinst, struct globalvars_s *pr_
 		r_refdef.viewmodel_afov = *p;
 		r_refdef.fovv_x = r_refdef.fovv_y = 0;
 		r_refdef.dirty |= RDFD_FOV;
+		break;
+
+	case VF_MOTIONVEL:	//FTESurf P2276: r_speedblur's camera velocity for this view
+		if (!isfinite(p[0]) || !isfinite(p[1]) || !isfinite(p[2]))
+		{
+			G_FLOAT(OFS_RETURN) = false;
+			break;
+		}
+		VectorCopy(p, r_refdef.motionvel);
+		r_refdef.motionvel_known = true;
 		break;
 
 	case VF_SKYROOM_CAMERA:

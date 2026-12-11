@@ -323,6 +323,8 @@ typedef struct refdef_s
 	float		fov_x, fov_y, afov;
 	float		fovv_x, fovv_y;	//viewmodel fovs
 	float		viewmodel_afov;	//P970: scene-only override: 0=default, -1=world, >0=weapon AFOV
+	vec3_t		motionvel;		//FTESurf Patch 2276: VF_MOTIONVEL, the camera's velocity for r_speedblur (world units/s)
+	qboolean	motionvel_known;	//set this frame by CSQC; otherwise the renderer estimates it from the camera
 	float		mindist, maxdist;	//maxdist may be 0, for 'infinite', in which case mindist probably isn't valid either.
 
 	qboolean	drawsbar;

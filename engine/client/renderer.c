@@ -689,6 +689,14 @@ cvar_t r_taa_clip							= CVARFD("r_taa_clip", "1.25", CVAR_ARCHIVE, "FTESurf Pa
 cvar_t r_taa_jitter							= CVARFD("r_taa_jitter", "1", CVAR_ARCHIVE, "FTESurf Patch 2183: r_taa's camera offset per frame, in pixels of a one-pixel pattern (0 = no offset: only blending).");
 cvar_t r_taa_reset							= CVARFD("r_taa_reset", "64", CVAR_ARCHIVE, "FTESurf Patch 2183: a camera that moves further than this in one frame (a teleport) starts r_taa's blend again.");
 cvar_t r_taa_motion							= CVARFD("r_taa_motion", "8", CVAR_ARCHIVE, "FTESurf Patch 2183: r_taa keeps less history where the picture moves fast: full blending up to 1 pixel of motion a frame, none at this many (fast surfing is mostly motion). 0 blends whatever the motion.");
+//FTESurf Patch 2276: speed blur (OpenGL)
+cvar_t r_speedblur							= CVARFD("r_speedblur", "0", CVAR_ARCHIVE, "FTESurf Patch 2276: motion blur from your own speed (OpenGL). Only the camera's movement blurs, never turning: near walls and ramps streak, the point you are heading for and the distance stay sharp. No pass below r_speedblur_minspeed; while on, the scene keeps a depth target at any speed (a little GPU time).");
+cvar_t r_speedblur_shutter					= CVARFD("r_speedblur_shutter", "0.012", CVAR_ARCHIVE, "FTESurf Patch 2276: seconds of movement each streak shows (the strength). The same at any frame rate.");
+cvar_t r_speedblur_minspeed					= CVARFD("r_speedblur_minspeed", "900", CVAR_ARCHIVE, "FTESurf Patch 2276: speed (units a second) below which there is no blur and no pass.");
+cvar_t r_speedblur_fullspeed				= CVARFD("r_speedblur_fullspeed", "1600", CVAR_ARCHIVE, "FTESurf Patch 2276: speed at which the blur reaches full strength; it fades in from r_speedblur_minspeed.");
+cvar_t r_speedblur_max						= CVARFD("r_speedblur_max", "0.05", CVAR_ARCHIVE, "FTESurf Patch 2276: the longest streak, as a fraction of the screen's height.");
+cvar_t r_speedblur_samples					= CVARFD("r_speedblur_samples", "16", CVAR_ARCHIVE, "FTESurf Patch 2276: most samples a pixel takes (4-32); short streaks take fewer (one per 3 pixels).");
+cvar_t r_speedblur_debug					= CVARFD("r_speedblur_debug", "0", CVAR_NOSAVE, "FTESurf Patch 2276: 1 shows each pixel's streak (red/green = length across/down, blue = capped); 2 prints the velocity, its source and the strength once a second; 3 keeps a paused replay's speed (World of Surf), to compare blur on a still frame.");
 cvar_t r_graphics							= CVARFD("r_graphics", "1", CVAR_ARCHIVE, "Turning this off will result in ascii-style rendering.");
 cvar_t r_postprocshader						= CVARD("r_postprocshader", "", "Specifies a custom shader to use as a post-processing shader");
 //FTESurf Patch 1230: machine-set by CSQC while a pass tests against the scene (the aura glow).
@@ -1879,6 +1887,13 @@ void Renderer_Init(void)
 	Cvar_Register (&r_taa_jitter, GRAPHICALNICETIES);
 	Cvar_Register (&r_taa_reset, GRAPHICALNICETIES);
 	Cvar_Register (&r_taa_motion, GRAPHICALNICETIES);
+	Cvar_Register (&r_speedblur, GRAPHICALNICETIES);	//FTESurf Patch 2276
+	Cvar_Register (&r_speedblur_shutter, GRAPHICALNICETIES);
+	Cvar_Register (&r_speedblur_minspeed, GRAPHICALNICETIES);
+	Cvar_Register (&r_speedblur_fullspeed, GRAPHICALNICETIES);
+	Cvar_Register (&r_speedblur_max, GRAPHICALNICETIES);
+	Cvar_Register (&r_speedblur_samples, GRAPHICALNICETIES);
+	Cvar_Register (&r_speedblur_debug, GRAPHICALNICETIES);
 	Cvar_Register (&r_graphics, GRAPHICALNICETIES);
 	Cvar_Register (&r_renderscale, GRAPHICALNICETIES);
 	Cvar_Register (&r_stereo_separation, GRAPHICALNICETIES);
