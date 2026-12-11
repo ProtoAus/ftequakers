@@ -355,7 +355,7 @@ Published on EVERY path out of FS_AutoMountForMap, early returns included.  Stat
 initial value for exactly that reason: leave it unset on a path and the previous map's answer
 is what the next map's warning quotes, which is the failure this cvar exists to end. */
 static cvar_t fs_automount_state	= CVARFD	("fs_automount_state", "4", CVAR_NOSAVE, "ftesurf (P231): what fs_automount did for the loaded map. 0=it needs no pack, 1=its pack is mounted, 2=its pack is served from the asset cache, 3=it names a pack that is not installed, 4=unknown (fs_automount off, or no data/mapdeps.txt). Read by the missing-material warning to pick its advice; setting it by hand only lies to that warning.");
-static cvar_t fs_hl2_fallback = CVARFD("fs_hl2_fallback", "1", CVAR_ARCHIVE|CVAR_NOTFROMSERVER, "Use stock HL2 materials/textures from supported installed Steam games when HL2 base content is missing. Client only; set 0 to disable. Takes effect at fs_restart.");
+static cvar_t fs_hl2_fallback = CVARFD("fs_hl2_fallback", "1", CVAR_ARCHIVE|CVAR_NOTFROMSERVER, "Use stock HL2 materials/textures (and P2274: its sound pack) from supported installed Steam games when HL2 base content is missing. Client only; set 0 to disable. Takes effect at fs_restart.");
 static cvar_t fs_hl2_provider = CVARFD("fs_hl2_provider", "", CVAR_NOSAVE|CVAR_NOSET|CVAR_NOTFROMSERVER, "Selected HL2 visual fallback, or empty when not used. Does not supply models or weapons.");
 //FTESurf Patch 1382: the fs_addons.txt games FS_RemountAddons could not mount, so the material
 //census stops saying "never shipped" when the game the map was checked against is just not found.
@@ -11164,6 +11164,33 @@ static void FS_Addon_AutoCSS(void)
 		FS_Addon_Mount("steam:Counter-Strike Source/cstrike", ~0u);
 }
 //FTESurf Patch 1382: true when Momentum's hl2_dir.vpk is mounted (FS_RemountAddons' HL2 test).
+//FTESurf Patch 2274: HL2's sound pack from whichever installed Source game ships it, so the surf cues (ramp
+//slide, high-speed wind) and other stock HL2 sounds exist without HL2 or Momentum. A game folder mount reads
+//only its own dir (CS:S = cstrike/, whose packs lack them) and lazy mounting may not mount a listed HL2 for
+//the map. Each pack holds only sound/ (2970-3255 files, checked 12 Dec 2026). HL2's own copy is last: its
+//game mount loads the same file. Private, lowest priority, client only; never with Momentum's hl2_dir.vpk.
+static const char *const fs_hl2_sound_games[] = {"Counter-Strike Source/hl2", "GarrysMod/sourceengine",
+	"Team Fortress 2/hl2", "Portal/hl2", "Source SDK Base 2013 Multiplayer/hl2", "Source SDK Base 2013 Singleplayer/hl2",
+	"Half-Life 2/hl2"};
+static void FS_Addon_AutoHL2Sounds(void)
+{
+	char dir[MAX_OSPATH];
+	searchpath_t *s;
+	int i;
+	if (!fs_hl2_fallback.ival || isDedicated)
+		return;
+	for (s = com_searchpaths; s; s = s->next)
+		if (!Q_strcasecmp(COM_SkipPath(s->logicalpath), "hl2_sound_misc_dir.vpk"))
+			return;
+	for (i = 0; i < countof(fs_hl2_sound_games); i++)
+		if (Sys_SteamHasFile(dir, sizeof(dir), fs_hl2_sound_games[i], "hl2_sound_misc_dir.vpk") &&
+			FS_Addon_MountSourcePack(va("steam:%s", fs_hl2_sound_games[i]), dir, "hl2_sound_misc_dir.vpk"))
+		{
+			Con_Printf("HL2 sound fallback: %s\n", fs_hl2_sound_games[i]);
+			return;
+		}
+}
+
 static qboolean FS_Addon_AutoSourceBase(void)
 {
 	char syspath[MAX_OSPATH], gamepath[MAX_OSPATH], game[MAX_OSPATH], probe[MAX_QPATH];
@@ -11172,6 +11199,8 @@ static qboolean FS_Addon_AutoSourceBase(void)
 	FS_Addon_AutoCSS();	//FTESurf Patch 1925
 	bundled = FS_Addon_ResolveEx(FS_MOMENTUM_BASE_SPEC, syspath, sizeof(syspath), true);
 	base = FS_Addon_MountSourceBase(bundled ? syspath : NULL);
+	if (!base)
+		FS_Addon_AutoHL2Sounds();	//FTESurf Patch 2274
 	if (!bundled)
 		return base;
 	for (i = 0; i < countof(fs_standin) && fs_standins.ival; i++)
