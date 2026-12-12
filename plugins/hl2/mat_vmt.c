@@ -3253,6 +3253,14 @@ static const char *VMT_BaseImage(const vmtstate_t *st)
 	return img;
 }
 
+//FTESurf Patch 2287: r_snowcover's floor snow stays off decals and see-through surfaces (smoke sheets, glass); a
+//fractional $alpha is checked here because it turns into `translucent` only after the type dispatch.
+static void VMT_NoSnow(const vmtstate_t *st, char *progargs, size_t size)
+{
+	if (st->decal || st->decalsrc || st->translucent || st->vertexalpha_on || (st->alphaval > 0 && st->alphaval < 1))
+		Q_strlcat(progargs, "#NOSNOW", size);
+}
+
 static void Shader_GenerateFromVMT(parsestate_t *ps, vmtstate_t *st, const char *shortname, void (*LoadMaterialString)(parsestate_t *ps, const char *script))
 {
 	size_t offset = 0;
@@ -4194,6 +4202,7 @@ static void Shader_GenerateFromVMT(parsestate_t *ps, vmtstate_t *st, const char 
 		Guarding the emit rather than binding a placeholder is the same rule
 		Build 13 set for $envmap/$normalmap above: never write "materials/.vtf".
 		*/
+		VMT_NoSnow(st, progargs, sizeof(progargs));
 		if (!*st->tex[1].name)
 			Q_strlcat(progargs, "#NOBLEND", sizeof(progargs));
 		else if (*st->blendmod)	//shapes a crossover; with nothing to cross over TO it has no meaning, and binding it would load a texture the shader cannot reach
@@ -5574,6 +5583,7 @@ static void Shader_GenerateFromVMT(parsestate_t *ps, vmtstate_t *st, const char 
 				Q_strlcpy(st->type, "vmt/lightmapped", sizeof(st->type));
 			if (st->ssbump && *st->normalmap)	//FTESurf Patch 1264
 				Q_strlcat(progargs, "#SSBUMP", sizeof(progargs));
+			VMT_NoSnow(st, progargs, sizeof(progargs));
 
 			//FTESurf Patch 268 B: + envmapcontrast, empty unless bit 2 is on.
 			Q_strlcatfz(script, &offset, sizeof(script),	"\tprogram \"%s%s%s%s%s\"\n", st->type, progargs, envmaptint, envmapsat, envmapcontrast);

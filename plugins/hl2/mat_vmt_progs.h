@@ -39,6 +39,8 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "!!cvarf r_autoexposure_sky=1\n"
 "!!cvarf r_shadows_bias=0.5\n"
 "!!cvarf r_shadows_worldbias=0\n"
+"!!cvarf r_snowcover=0\n"
+"!!cvar3f r_snowcover_slope=0.73 0.78\n"
 
 "#ifndef ENVTINT\n"
 "#define ENVTINT 1.0,1.0,1.0\n"
@@ -57,6 +59,10 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "#endif\n"
 
 "#include \"sys/defs.h\"\n"
+
+"#if !defined(NOSNOW) && !defined(ADDITIVE)\n"
+"#define SNOWCOVER //FTESurf Patch 2287: floor snow, r_snowcover (mat_vmt.c sets NOSNOW on decals and see-through materials)\n"
+"#endif\n"
 
 //ftesurf (P187): $alpha as a compile-time constant.  e_colourident cannot carry
 //it -- that is the entity's alpha, one value per entity -- and these materials
@@ -125,6 +131,9 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 
 
 "varying vec2 tex_c;\n"
+"#ifdef SNOWCOVER\n"
+"varying vec4 snoww; //world position, world normal's z\n"
+"#endif\n"
 
 //ftesurf (P232): $vertexcolor / $vertexalpha.  Declared INSIDE the guard, not
 //unconditionally, because this shader draws every lightmapped world surface in the
@@ -182,6 +191,13 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "lightmapped_init();\n"
 "tex_c = v_texcoord + e_time * vec2(SCROLL);\n"
 "gl_Position = ftetransform();\n"
+"#ifdef SNOWCOVER\n"
+"{ //FTESurf Patch 2287: world position and normal's z (a decal's scene tris have no normal: 0, no snow)\n"
+"vec3 sn = (m_model * vec4(v_normal, 0.0)).xyz;\n"
+"float sl = dot(sn, sn);\n"
+"snoww = vec4((m_model * vec4(v_position.xyz, 1.0)).xyz, sl > 0.0 ? sn.z * inversesqrt(sl) : 0.0);\n"
+"}\n"
+"#endif\n"
 "#ifdef FILLW\n"
 "fillw_w = (m_model * vec4(v_position.xyz, 1.0)).xyz;\n"
 "fillw_n = (m_model * vec4(v_normal, 0.0)).xyz;\n"
@@ -378,6 +394,76 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "return mix(intensity, rgb, adjustment);\n"
 "}\n"
 
+"#ifdef SNOWCOVER\n"
+//FTESurf Patch 2287: procedural floor snow (ENGINE_PATCHES.md). The same block is in transition.glsl and
+//engine/shaders/glsl/defaultwall.glsl; change all three together.
+"uniform float cvar_r_snowcover;\n"
+"uniform vec3 cvar_r_snowcover_slope;\n"
+"float snow_hash(vec2 p)\n"
+"{\n"
+"vec3 q = fract(vec3(p.xyx) * 0.1031);\n"
+"q += dot(q, q.yzx + 33.33);\n"
+"return fract((q.x + q.y) * q.z);\n"
+"}\n"
+"float snow_noise(vec2 p)\n"
+"{\n"
+"vec2 i = floor(p);\n"
+"vec2 f = fract(p);\n"
+"f = f * f * (3.0 - 2.0 * f);\n"
+"return mix(mix(snow_hash(i), snow_hash(i + vec2(1.0, 0.0)), f.x),\n"
+"mix(snow_hash(i + vec2(0.0, 1.0)), snow_hash(i + vec2(1.0, 1.0)), f.x), f.y);\n"
+"}\n"
+//the light's own tint taken half off the snow, so it reads as snow under coloured light; dark stays dark
+"vec3 snow_light(vec3 light)\n"
+"{\n"
+"float l = dot(light, vec3(0.299, 0.587, 0.114));\n"
+"return mix(vec3(1.0), vec3(l) / max(light, vec3(0.25 * l + 1e-4)), 0.5);\n"
+"}\n"
+//rgb: the snow's albedo (a glint goes above 1), a: how much of the pixel it covers. Call in uniform control flow
+//(the glints' derivatives).
+"vec4 snow_cover(vec3 wp, float nz)\n"
+"{\n"
+"#ifndef GL_ES\n"
+"vec2 jx = dFdx(wp.xy), jy = dFdy(wp.xy); //before any early return\n"
+"#endif\n"
+//walkable floors (z >= 0.7) covered, surf ramps clear: the band's edge broken by the noise (+-0.03)
+"vec2 band = cvar_r_snowcover_slope.y > cvar_r_snowcover_slope.x ? cvar_r_snowcover_slope.xy : vec2(0.73, 0.78);\n"
+"if (nz < band.x - 0.03)\n"
+"return vec4(0.0); //walls, ramps and ceilings pay for nothing more\n"
+"vec2 p = wp.xy + wp.z * vec2(0.37, 0.23); //floors at other heights get other drifts\n"
+"float big = snow_noise(p * (1.0/384.0));\n"
+"float mid = snow_noise(p * (1.0/96.0));\n"
+"float fine = snow_noise(p * (1.0/20.0));\n"
+"vec3 e = v_eyepos - wp;\n"
+"float d = length(e);\n"
+"float k = smoothstep(band.x, band.y, nz + (mid - 0.5) * 0.04 + (fine - 0.5) * 0.02);\n"
+//below 1 the drifts thin out where the noise is low
+"float a = min(cvar_r_snowcover, 1.0);\n"
+"k *= clamp((big * 0.55 + mid * 0.3 + fine * 0.15 + a - 1.0) * 5.0 + a, 0.0, 1.0);\n"
+"float grain = (snow_noise(p * 0.2) - 0.5) * (1.0 - smoothstep(256.0, 768.0, d)); //5-unit grain, gone before it shimmers\n"
+"vec3 c = vec3(0.91, 0.93, 0.97) * (0.95 + 0.14 * (big - 0.5) + 0.06 * (fine - 0.5) + 0.08 * grain);\n"
+"#ifndef GL_ES\n"
+//glints: one 3-unit cell in twelve holds a crystal, drawn as a dot about two pixels wide (the floor's
+//world units per pixel from the derivatives), lit when the eye lines up with its facet (light from above)
+"float det = jx.x * jy.y - jx.y * jy.x;\n"
+"float gfade = (1.0 - smoothstep(384.0, 896.0, d)) * (1.0 - smoothstep(0.3, 0.6, max(length(jx), length(jy))));\n"
+"if (k > 0.0 && gfade > 0.0 && abs(det) > 1e-6)\n"
+"{\n"
+"vec2 cell = floor(wp.xy * (1.0/3.0)) + floor(wp.z * (1.0/48.0)) * 17.0;\n"
+"if (snow_hash(cell) > 0.92)\n"
+"{\n"
+"vec2 at = (floor(wp.xy * (1.0/3.0)) + 0.2 + 0.6 * vec2(snow_hash(cell + 7.1), snow_hash(cell + 3.7))) * 3.0 - wp.xy;\n"
+"vec2 px = vec2(jy.y * at.x - jy.x * at.y, jx.x * at.y - jx.y * at.x) / det;\n"
+"vec3 fn = normalize(vec3(snow_hash(cell + 19.3) - 0.5, snow_hash(cell + 47.9) - 0.5, 0.6));\n"
+"float g = pow(max(dot(fn, normalize(e / max(d, 1.0) + vec3(0.0, 0.0, 1.0))), 0.0), 48.0);\n"
+"c += vec3(2.0 * g * gfade * (1.0 - smoothstep(0.6, 1.4, length(px))));\n"
+"}\n"
+"}\n"
+"#endif\n"
+"return vec4(c, k);\n"
+"}\n"
+"#endif\n"
+
 "void main (void)\n"
 "{\n"
 "vec4 diffuse_f;\n"
@@ -416,7 +502,21 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "diffuse_f.a *= vex_color.a;\n"
 "#endif\n"
 
+"float snowk = 0.0;\n"
+"#ifdef SNOWCOVER\n"
+"vec3 snowc = vec3(0.0);\n"
+"if (cvar_r_snowcover > 0.0 && e_colourident.a >= 1.0) //a faded brush entity keeps its look\n"
+"{\n"
+"vec4 snow = snow_cover(snoww.xyz, snoww.w);\n"
+"snowc = snow.rgb * e_colourident.rgb;\n"
+"snowk = snow.a;\n"
+"}\n"
+"#endif\n"
 "vec3 lmv = lightmap_fragment();\n"
+"#ifdef SNOWCOVER\n"
+"if (snowk > 0.0)\n"
+"diffuse_f.rgb = mix(diffuse_f.rgb, snowc * snow_light(lmv), snowk); //before the sun's terms: its tint is the indirect's\n"
+"#endif\n"
 "float rnmlin = -1.0; //FTESurf Patch 1781: set once the radiosity weights are in lmv\n"
 //the world's e_lmscale also carries 2^gl_overbright (its texels are stored that much smaller, Surf_LightmapShift --
 //MDLF_NEEDOVERBRIGHT), which a prop's light does not
@@ -444,7 +544,7 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "float sunbake = 1.0 - LMSAMPLE(s_sunvis, lm0).r; //filtered as the lightmap is (P1275 bicubic)\n"
 "vec3 sun = cvar_r_shadows_sunlm * sunbake;\n"
 "#if defined(DELUXE) && defined(BUMP)\n"
-"rnmlin = rnm_linear();\n"
+"rnmlin = mix(rnm_linear(), 1.0, snowk); //snow hides the bumps\n"
 "lml *= rnmlin;\n"
 "sun *= rnmlin;\n"
 "#endif\n"
@@ -458,6 +558,8 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "vec3 swe = abs((swc.xyz/swc.w + vec3(1.0)) * 0.5 - vec3(0.5));\n"
 "float sunw = 1.0 - clamp((max(max(swe.x, swe.y), swe.z) - 0.30) / 0.05, 0.0, 1.0);\n"
 "vec3 sunn = sun_normal();\n"
+"if (snowk > 0.0)\n"
+"sunn = normalize(mix(sunn, vec3(0.0, 0.0, 1.0), snowk));\n"
 "#ifdef BUMP\n"
 "float ndl = max(dot(sunn, shsunt) * inversesqrt(max(dot(shsunt, shsunt), 1e-8)), 0.0);\n"
 "#else\n"
@@ -505,7 +607,7 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "diffuse_f.rgb *= lmv;\n"
 "#if defined(DELUXE) && defined(BUMP)\n"
 "if (rnmlin < 0.0)\n"
-"diffuse_f.rgb *= rnm_fragment(); //FTESurf Patch 1264\n"
+"diffuse_f.rgb *= mix(rnm_fragment(), 1.0, snowk); //FTESurf Patch 1264 (2287: not under snow)\n"
 "#endif\n"
 
 /* CUBEMAPS ONLY */
@@ -603,7 +705,7 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 //FTESurf Patch 1811: in LINEAR light, as Source: cube * mask * tint, contrast, saturation, then the tonemap scale (the
 //exposure, r_autoexposure_sky^2.2) and the add onto the linear diffuse, encoded after (this cube is sRGB-encoded).
 "#ifdef ENVSRCSPEC\n"
-"vec3 spec = pow(textureCube(s_reflectcube, cube_c).rgb, vec3(2.2)) * vec3(refl,refl,refl);\n"
+"vec3 spec = pow(textureCube(s_reflectcube, cube_c).rgb, vec3(2.2)) * (1.0 - snowk) * vec3(refl,refl,refl); //snow is matte\n"
 "spec *= cube_tint;\n"
 "spec = mix(spec, spec*spec, float(ENVCONTRAST));\n"
 "spec = mix(vec3(dot(spec, vec3(0.299,0.587,0.114))), spec, cube_sat.r);\n"
@@ -612,13 +714,14 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "#else\n"
 "vec3 cube_t = env_saturation(pow(textureCube(s_reflectcube, cube_c).rgb, vec3(2.2)), cube_sat.r);\n"
 "cube_t *= cube_tint;\n"
+"cube_t *= 1.0 - snowk;\n"
 "diffuse_f.rgb = pow(pow(max(diffuse_f.rgb, vec3(0.0)), vec3(2.2)) + (cube_t * vec3(refl,refl,refl)) * pow(cvar_r_autoexposure_sky, 2.2), vec3(1.0/2.2));\n"
 //FTESurf Patch 268 B: end of the ENVSRCSPEC wrapper.
 "#endif\n"
 "#endif\n"
 
 "#ifdef FULLBRIGHT\n"
-"diffuse_f.rgb += texture2D(s_fullbright, tex_c).rgb * texture2D(s_fullbright, tex_c).a;\n"
+"diffuse_f.rgb += texture2D(s_fullbright, tex_c).rgb * (1.0 - snowk) * texture2D(s_fullbright, tex_c).a;\n"
 "#endif\n"
 
 //FTESurf Patch 844: and the entity's renderamt, as Source's g_flAlpha2
@@ -889,8 +992,14 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "!!cvarf r_autoexposure_sky=1\n"
 "!!cvarf r_shadows_bias=0.5\n"
 "!!cvarf r_shadows_worldbias=0\n"
+"!!cvarf r_snowcover=0\n"
+"!!cvar3f r_snowcover_slope=0.73 0.78\n"
 
 "#include \"sys/defs.h\"\n"
+
+"#if !defined(NOSNOW) && !defined(ADDITIVE)\n"
+"#define SNOWCOVER //FTESurf Patch 2287: floor snow, r_snowcover (mat_vmt.c sets NOSNOW on decals and see-through materials)\n"
+"#endif\n"
 
 //ftesurf (P189): the TextureScroll proxy, as a constant velocity in texture
 //units per second.  Same idiom as defaultwall.glsl's FLOWV.
@@ -936,6 +1045,9 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "#endif\n"
 
 "varying vec2 tex_c;\n"
+"#ifdef SNOWCOVER\n"
+"varying vec4 snoww; //world position, world normal's z\n"
+"#endif\n"
 "varying vec4 vex_color;\n"
 
 //ftesurf (P251): $seamless_scale, the same triplanar projection lightmapped.glsl
@@ -988,6 +1100,13 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "tex_c = v_texcoord + e_time * vec2(SCROLL);\n"
 "gl_Position = ftetransform();\n"
 "vex_color = v_colour;\n"
+"#ifdef SNOWCOVER\n"
+"{ //FTESurf Patch 2287: world position and normal's z (a decal's scene tris have no normal: 0, no snow)\n"
+"vec3 sn = (m_model * vec4(v_normal, 0.0)).xyz;\n"
+"float sl = dot(sn, sn);\n"
+"snoww = vec4((m_model * vec4(v_position.xyz, 1.0)).xyz, sl > 0.0 ? sn.z * inversesqrt(sl) : 0.0);\n"
+"}\n"
+"#endif\n"
 
 "#ifdef SEAMLESS\n"
 "seam_c = (m_model * vec4(v_position.xyz, 1.0)).xyz * float(SEAMLESS);\n"
@@ -1119,6 +1238,76 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "return lightmaps;\n"
 "}\n"
 
+"#ifdef SNOWCOVER\n"
+//FTESurf Patch 2287: procedural floor snow (ENGINE_PATCHES.md). The same block is in lightmapped.glsl and
+//engine/shaders/glsl/defaultwall.glsl; change all three together.
+"uniform float cvar_r_snowcover;\n"
+"uniform vec3 cvar_r_snowcover_slope;\n"
+"float snow_hash(vec2 p)\n"
+"{\n"
+"vec3 q = fract(vec3(p.xyx) * 0.1031);\n"
+"q += dot(q, q.yzx + 33.33);\n"
+"return fract((q.x + q.y) * q.z);\n"
+"}\n"
+"float snow_noise(vec2 p)\n"
+"{\n"
+"vec2 i = floor(p);\n"
+"vec2 f = fract(p);\n"
+"f = f * f * (3.0 - 2.0 * f);\n"
+"return mix(mix(snow_hash(i), snow_hash(i + vec2(1.0, 0.0)), f.x),\n"
+"mix(snow_hash(i + vec2(0.0, 1.0)), snow_hash(i + vec2(1.0, 1.0)), f.x), f.y);\n"
+"}\n"
+//the light's own tint taken half off the snow, so it reads as snow under coloured light; dark stays dark
+"vec3 snow_light(vec3 light)\n"
+"{\n"
+"float l = dot(light, vec3(0.299, 0.587, 0.114));\n"
+"return mix(vec3(1.0), vec3(l) / max(light, vec3(0.25 * l + 1e-4)), 0.5);\n"
+"}\n"
+//rgb: the snow's albedo (a glint goes above 1), a: how much of the pixel it covers. Call in uniform control flow
+//(the glints' derivatives).
+"vec4 snow_cover(vec3 wp, float nz)\n"
+"{\n"
+"#ifndef GL_ES\n"
+"vec2 jx = dFdx(wp.xy), jy = dFdy(wp.xy); //before any early return\n"
+"#endif\n"
+//walkable floors (z >= 0.7) covered, surf ramps clear: the band's edge broken by the noise (+-0.03)
+"vec2 band = cvar_r_snowcover_slope.y > cvar_r_snowcover_slope.x ? cvar_r_snowcover_slope.xy : vec2(0.73, 0.78);\n"
+"if (nz < band.x - 0.03)\n"
+"return vec4(0.0); //walls, ramps and ceilings pay for nothing more\n"
+"vec2 p = wp.xy + wp.z * vec2(0.37, 0.23); //floors at other heights get other drifts\n"
+"float big = snow_noise(p * (1.0/384.0));\n"
+"float mid = snow_noise(p * (1.0/96.0));\n"
+"float fine = snow_noise(p * (1.0/20.0));\n"
+"vec3 e = v_eyepos - wp;\n"
+"float d = length(e);\n"
+"float k = smoothstep(band.x, band.y, nz + (mid - 0.5) * 0.04 + (fine - 0.5) * 0.02);\n"
+//below 1 the drifts thin out where the noise is low
+"float a = min(cvar_r_snowcover, 1.0);\n"
+"k *= clamp((big * 0.55 + mid * 0.3 + fine * 0.15 + a - 1.0) * 5.0 + a, 0.0, 1.0);\n"
+"float grain = (snow_noise(p * 0.2) - 0.5) * (1.0 - smoothstep(256.0, 768.0, d)); //5-unit grain, gone before it shimmers\n"
+"vec3 c = vec3(0.91, 0.93, 0.97) * (0.95 + 0.14 * (big - 0.5) + 0.06 * (fine - 0.5) + 0.08 * grain);\n"
+"#ifndef GL_ES\n"
+//glints: one 3-unit cell in twelve holds a crystal, drawn as a dot about two pixels wide (the floor's
+//world units per pixel from the derivatives), lit when the eye lines up with its facet (light from above)
+"float det = jx.x * jy.y - jx.y * jy.x;\n"
+"float gfade = (1.0 - smoothstep(384.0, 896.0, d)) * (1.0 - smoothstep(0.3, 0.6, max(length(jx), length(jy))));\n"
+"if (k > 0.0 && gfade > 0.0 && abs(det) > 1e-6)\n"
+"{\n"
+"vec2 cell = floor(wp.xy * (1.0/3.0)) + floor(wp.z * (1.0/48.0)) * 17.0;\n"
+"if (snow_hash(cell) > 0.92)\n"
+"{\n"
+"vec2 at = (floor(wp.xy * (1.0/3.0)) + 0.2 + 0.6 * vec2(snow_hash(cell + 7.1), snow_hash(cell + 3.7))) * 3.0 - wp.xy;\n"
+"vec2 px = vec2(jy.y * at.x - jy.x * at.y, jx.x * at.y - jx.y * at.x) / det;\n"
+"vec3 fn = normalize(vec3(snow_hash(cell + 19.3) - 0.5, snow_hash(cell + 47.9) - 0.5, 0.6));\n"
+"float g = pow(max(dot(fn, normalize(e / max(d, 1.0) + vec3(0.0, 0.0, 1.0))), 0.0), 48.0);\n"
+"c += vec3(2.0 * g * gfade * (1.0 - smoothstep(0.6, 1.4, length(px))));\n"
+"}\n"
+"}\n"
+"#endif\n"
+"return vec4(c, k);\n"
+"}\n"
+"#endif\n"
+
 "void main (void)\n"
 "{\n"
 "vec4 diffuse_f;\n"
@@ -1197,8 +1386,22 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 //FTESurf Patch 1288: $color in linear light, as LightmappedGeneric (see lightmapped.glsl)
 "diffuse_f.rgb *= e_colourident.rgb * pow(vec3(COLOR), vec3(1.0/2.2)); //FTESurf Patch 1250: a brush entity's rendercolor\n"
 
+"float snowk = 0.0;\n"
+"#ifdef SNOWCOVER\n"
+"vec3 snowc = vec3(0.0);\n"
+"if (cvar_r_snowcover > 0.0 && e_colourident.a >= 1.0) //a faded brush entity keeps its look\n"
+"{\n"
+"vec4 snow = snow_cover(snoww.xyz, snoww.w);\n"
+"snowc = snow.rgb * e_colourident.rgb;\n"
+"snowk = snow.a;\n"
+"}\n"
+"#endif\n"
 /* deluxemapping isn't working on Source BSP yet, FIXME */
 "vec3 lmv = lightmap_fragment();\n"
+"#ifdef SNOWCOVER\n"
+"if (snowk > 0.0)\n"
+"diffuse_f.rgb = mix(diffuse_f.rgb, snowc * snow_light(lmv), snowk); //before the sun's terms: its tint is the indirect's\n"
+"#endif\n"
 "float rnmlin = -1.0; //FTESurf Patch 1781: set once the radiosity weights are in lmv\n"
 //the world's e_lmscale also carries 2^gl_overbright (its texels are stored that much smaller, Surf_LightmapShift --
 //MDLF_NEEDOVERBRIGHT), which a prop's light does not
@@ -1240,6 +1443,8 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "sunn = mix(sunn, SEAMSAMP(s_specular).rgb, blend);\n"
 "#endif\n"
 "sunn = normalize(vec3(sunn.r, 1.0 - sunn.g, sunn.b) - 0.5);\n"
+"if (snowk > 0.0)\n"
+"sunn = normalize(mix(sunn, vec3(0.0, 0.0, 1.0), snowk)); //snow hides the bumps\n"
 "#else\n"
 "vec3 sunn = vec3(0.0, 0.0, 1.0);\n"
 "#endif\n"
@@ -1401,14 +1606,14 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "#ifdef ENVSRCSPEC\n"
 "vec3 cube_tint = vec3(ENVTINT);\n"
 "vec3 cube_sat = vec3(ENVSAT);\n"
-"vec3 spec = pow(textureCube(s_reflectcube, cube_c).rgb, vec3(2.2)) * vec3(refl,refl,refl);\n"
+"vec3 spec = pow(textureCube(s_reflectcube, cube_c).rgb, vec3(2.2)) * (1.0 - snowk) * vec3(refl,refl,refl); //snow is matte\n"
 "spec *= cube_tint;\n"
 "spec = mix(spec, spec*spec, float(ENVCONTRAST));\n"
 "spec = mix(vec3(dot(spec, vec3(0.299,0.587,0.114))), spec, cube_sat.r);\n"
 "diffuse_f.rgb = pow(pow(max(diffuse_f.rgb, vec3(0.0)), vec3(2.2)) + spec * pow(cvar_r_autoexposure_sky, 2.2), vec3(1.0/2.2));\n"
 //FTESurf Patch 268 B: without #ENVSRCSPEC, today's line, verbatim.
 "#else\n"
-"diffuse_f.rgb = pow(pow(max(diffuse_f.rgb, vec3(0.0)), vec3(2.2)) + (pow(textureCube(s_reflectcube, cube_c).rgb, vec3(2.2)) * vec3(refl,refl,refl)) * pow(cvar_r_autoexposure_sky, 2.2), vec3(1.0/2.2));\n"
+"diffuse_f.rgb = pow(pow(max(diffuse_f.rgb, vec3(0.0)), vec3(2.2)) + (pow(textureCube(s_reflectcube, cube_c).rgb, vec3(2.2)) * (1.0 - snowk) * vec3(refl,refl,refl)) * pow(cvar_r_autoexposure_sky, 2.2), vec3(1.0/2.2));\n"
 //FTESurf Patch 268 B: end of the ENVSRCSPEC wrapper.
 "#endif\n"
 "#endif\n"
