@@ -34,6 +34,8 @@ cvar_t r_skel_blendnormalize				= CVARFD ("r_skel_blendnormalize", "1", CVAR_ARC
 cvar_t r_showragdoll						= CVARD ("r_showragdoll", "0", "Force-draw every ragdoll collision body (dark box/sphere) + joint anchor (cyan Z / yellow X gizmo) regardless of the .doll draw flags. Doll-tuning debug: the joint gizmo sits at the real constraint anchor, so mis-placed joints show as gizmos away from where two limbs meet.");
 cvar_t r_ragdoll_timescale					= CVARD ("r_ragdoll_timescale", "1", "Time scale for the CLIENT (csqc_world) ragdoll physics step. 1 = normal, 0.1 = slow motion, 0 = frozen (read-back + camera still run, so you can orbit and inspect a paused pose). Doll-tuning aid; does not affect gameplay/server physics.");
 //FTESurf Patch 2279: the Quake crash-body physics step rate (was a fixed 100 Hz). Drawing interpolates between steps.
+//FTESurf Patch 2281: step them on a worker thread (pr_csqc.c CSQC_RagKick).
+cvar_t r_ragdoll_async						= CVARFD ("r_ragdoll_async", "1", CVAR_ARCHIVE, "1 = step client ragdoll physics (the Quake crash bodies) on a worker thread while the main thread draws, so a big pile costs the main thread almost nothing; bodies are drawn one frame later. 0 = step them on the main thread. 2 = 1 and print the main thread's and the worker's physics time once a second; 3 = 0 and print it, to compare.");
 cvar_t r_ragdoll_rate						= CVARFD ("r_ragdoll_rate", "100", CVAR_ARCHIVE, "Physics steps per second for client ragdolls (the Quake crash bodies), 20 to 200. Each body is drawn between its last two steps, so 50 still moves smoothly at any frame rate at about half the CPU cost; lower values let fast bodies clip through each other more. Does not change how fast they move (r_ragdoll_timescale does).");
 #ifdef MD1MODELS
 cvar_t mod_h2holey_bugged					= CVARD ("mod_h2holey_bugged", "0", "Hexen2's holey-model flag uses index 0 as transparent (and additionally 255 in gl, due to a bug). GLQuake engines tend to have bugs that use ONLY index 255, resulting in a significant compatibility issue that can be resolved only with this shitty cvar hack.");
@@ -12050,6 +12052,7 @@ void Alias_Register(void)
 	Cvar_Register(&r_showragdoll, NULL);	//nettest ragdoll debug draw toggle
 	Cvar_Register(&r_ragdoll_timescale, NULL);	//nettest ragdoll slow-mo/freeze
 	Cvar_Register(&r_ragdoll_rate, NULL);	//FTESurf Patch 2279
+	Cvar_Register(&r_ragdoll_async, NULL);	//FTESurf Patch 2281
 #ifdef MD1MODELS
 #ifndef SERVERONLY
 	Cvar_Register(&dpcompat_nofloodfill, NULL);

@@ -1,5 +1,45 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2281 — Client ragdoll physics on a worker thread
+
+**Problem.** Lex asked whether the ragdoll physics could leave the main thread, which also draws the world. CSQC_DrawView stepped the Quake-physics world on the main thread before the QC view: every step ran RunFrame (an entity pass over every CSQC edict, then `b3World_Step`). With `cl_quake_pileup_live 16` (16 crashes into one wall, every scene pushable), the main thread spent 7.9 s on it over a 122 s run. The worst second cost 294 ms, and one second in ten cost over 222 ms.
+
+**Change.**
+- `r_ragdoll_async` (default 1, saved): each frame's steps run on one worker thread created on first use ("ragdoll physics").
+  - **Start.** The batch starts in `CSQC_RagKick`: at the first `renderscene`, once the frame's QC has read the bodies (drawing uses the bone matrices `rag_derive` already wrote), or at the end of CSQC_DrawView.
+  - **Join.** `CSQC_RagJoin` waits for the batch before anything on the main thread touches the world or the bodies again:
+    - the next frame;
+    - every `rbe`-touching function in pr_skelobj.c (`rag_instanciate`, `rag_uninstanciate`, `rag_derive`, `rag_doallanimations`, `rag_captureinterpolation`, `skel_ragedit` on the caller's and the skeleton's world);
+    - freeing an entity with a body;
+    - `World_RBE_Shutdown`, `CSQC_WorldLoaded`, `CSQC_Shutdown`.
+  - **Draw lag.** Bodies are drawn one frame later.
+  - **Blend.** It is unchanged: the main thread lists the interpolating, non-frozen doll bodies (`rag_capturelist`), and the worker captures them just before its batch's last step (`rag_capturelisted`), where `rag_captureinterpolation` ran before every step. "still" therefore compares one step at any steps-per-frame.
+  - **Settings.** `0` keeps the main-thread path; `2` and `3` add a once-a-second trace of main-thread and worker milliseconds.
+- **Backend: new members.** Three appended, nullable `rigidbodyengine_t` members:
+  - `RagStepMode`: 0 when the world has entity physics bodies or queued commands, which keep RunFrame on the main thread; 1 for bodies only; 2 when there is nothing to step.
+  - `RagStepPrepare`: main thread. It runs RunFrame's entity pass and command queue, now `World_Box3D_FrameBegin`, plus gravity, substeps, worker count and the debug trace, once per batch.
+  - `RagStep`: one `b3World_Step`.
+- **Backend: map collision.** The entity pass must stay: it builds the map's static collision (worldspawn is SOLID_BSP). The first build skipped it, so bodies fell through the map. The rig showed it as 13 bodies in the world against 189.
+- **Box3D scale.** `World_Box3D_Start` now writes `b3SetLengthUnitsPerMeter` only when the value changes, because a running step reads it throughout.
+- **Frozen dolls.** P2279 `freeze` marks the skeletal object `frozen`, so the per-step capture skips solid pile bodies.
+
+**Verified.**
+- **Setup.** Linux, RTX 2080 SUPER (headless sway on the GPU renderer), cl_maxfps 72, surf_kitsune, 16 crashes into one wall with every pile scene pushable.
+- **Main-thread physics, whole run.** Main-thread path 7893 ms. Worker path 133 ms, of which 41.5 ms is the one-time map collision build in the first doll's frame; otherwise at most 1.1 ms a second. The worker carried 8208 ms.
+- **Behaviour matches the main-thread path.** 16 of 16 crashes kept; 157 against 153 "settled", 144 against 137 "woke on contact"; no body fell or was retired.
+- **At cl_maxfps 40 (2-3 steps a batch).** Main thread 2107 ms against 68 ms; 40 against 43 settled.
+- **Chaos arm** on the final build (GPU; the first two builds passed it under software GL), with a doll live at each step: `quake_clear`, `reset`, async off/on, `r_ragdoll_rate 37`, `physics_box3d_threads 4`, `ghost`, `cl_quake_pileup_live 0` (freeze mid-batch), `pause`, `map` reload, quit. No crash, error or fallen body.
+- **Drawing a solid pile (r_budget, fixed camera).** A 13-scene pile (9 solid) in view against the same view after clearing: CPU draw submission 0.30 ms against 0.09 ms, CSQC 0.92 ms against 0.82 ms, GPU models 0.12 ms against 0.03 ms per frame. A static-mesh bake was not attempted for that.
+- No new compiler warnings.
+- **Two review rounds**, threads and lifecycle, reading the code and not this ledger:
+  - Round 1 found the missing entity pass (also caught by the rig), "still" turning up to N times stricter with capture at the batch start, `skel_ragedit` joining on the caller's world rather than the skeleton's, and the unconditional unit-scale write.
+  - Round 2 found nothing new.
+- **Not covered:** Windows (its conditional emulation is reviewed, not run), Vulkan, two clients (a remote crash's doll is created on the same path).
+- **Known residuals.**
+  - Changing `physics_box3d_unitscale` and then starting another Box3D world (the model viewer) during a batch would give that step mixed tolerances.
+  - `rag_doallanimations` runs once a batch (no WorldofSurf doll animates bodies).
+  - A client world that ever had an entity physics body stays on the main-thread path (`rbe_hasphysicsents` is never cleared).
+
 ## Patch 2279 — Ragdoll CPU: a step-rate setting and solid old pile bodies
 
 **Problem.** Lex asked how to set the Quake crash ragdolls' CPU cost (substeps, a lower tick rate, threads). The client step was a fixed 100 Hz (`mintic` in CSQC_DrawView). With `cl_quake_pileup 1`, a new crash landing on a pile wakes every body in it, because a pile is one touching contact island. Rig (16 crashes into one wall, 13 scenes kept, 13 Box3D bodies each, 1 thread, 4 substeps): 169 of 202 bodies awake for 2-3 s after each crash at 2.28 ms per step, about 23% of one core. Each new scene added about 13 bodies and 0.0135 ms per step.

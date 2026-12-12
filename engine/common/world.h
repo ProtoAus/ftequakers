@@ -209,6 +209,10 @@ typedef struct
 	void (QDECL *RagSetBodyAwake)(struct world_s *world, rbebody_t *bodyptr, qboolean awake);
 	//FTESurf Patch 2279: make a ragdoll body static (still collides, never moves or wakes). Appended; may be NULL.
 	void (QDECL *RagSetBodyStatic)(struct world_s *world, rbebody_t *bodyptr);
+	//FTESurf Patch 2281: step ragdoll bodies off the main thread. Appended; all three or none may be NULL.
+	int (QDECL *RagStepMode)(struct world_s *world);	//0 = entity bodies or queued commands (use RunFrame), 1 = bodies only, 2 = nothing to step
+	void (QDECL *RagStepPrepare)(struct world_s *world, double frametime, int steps, double gravity);	//main thread, before a batch
+	void (QDECL *RagStep)(struct world_s *world, double frametime);	//any one thread, while nothing else touches the world
 } rigidbodyengine_t;
 #endif
 

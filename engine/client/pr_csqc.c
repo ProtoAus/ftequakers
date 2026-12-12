@@ -102,6 +102,11 @@ extern cvar_t	in_vraim;
 extern cvar_t r_explosionlight;
 extern cvar_t r_ragdoll_timescale;	//nettest: client ragdoll slow-mo/freeze (com_mesh.c)
 extern cvar_t r_ragdoll_rate;	//FTESurf Patch 2279: client ragdoll step rate (com_mesh.c)
+extern cvar_t r_ragdoll_async;	//FTESurf Patch 2281: client ragdoll steps on a worker thread (com_mesh.c)
+#if defined(USERBE) && defined(RAGDOLL)
+static void CSQC_RagKick(void);
+void CSQC_RagJoin(void);
+#endif
 extern sfx_t			*cl_sfx_wizhit;
 extern sfx_t			*cl_sfx_knighthit;
 extern sfx_t			*cl_sfx_tink1;
@@ -3543,6 +3548,9 @@ static void QCBUILTIN PF_R_RenderScene(pubprogfuncs_t *prinst, struct globalvars
 		World_RBE_Shutdown(&csqc_world);
 		World_RBE_Start(&csqc_world);
 	}
+#if defined(USERBE) && defined(RAGDOLL)
+	CSQC_RagKick();	//FTESurf Patch 2281: the frame's QC has read the bodies; drawing does not
+#endif
 
 	R2D_ImageColours(1,1,1,1);	//apparently does matter.
 
@@ -8811,6 +8819,10 @@ static pbool QDECL CSQC_EntFree (struct edict_s *e)
 #ifdef USERBE
 	if (csqc_world.rbe)
 	{
+#ifdef RAGDOLL
+		if (ent->rbe.physics || ent->rbe.joint.joint)
+			CSQC_RagJoin();	//FTESurf Patch 2281
+#endif
 		csqc_world.rbe->RemoveFromEntity(&csqc_world, (wedict_t*)ent);
 		csqc_world.rbe->RemoveJointFromEntity(&csqc_world, (wedict_t*)ent);
 	}
@@ -8931,6 +8943,9 @@ void CSQC_Shutdown(void)
 {
 	csqc_quake_mute = false;
 	int i;
+#if defined(USERBE) && defined(RAGDOLL)
+	CSQC_RagJoin();	//FTESurf Patch 2281
+#endif
 	r2d_coverage = 0;	/*Patch 871: an aborted VM can leave it set inside its target*/
 	csqc_realkey = false;	/*Patch 625: no VM inherits a key press*/
 	csqc_cmdlevel = -1;
@@ -9769,6 +9784,7 @@ void CSQC_WorldLoaded(void)
 {
 	csqc_quake_mute = false;
 #if defined(USERBE) && defined(RAGDOLL)
+	CSQC_RagJoin();	//FTESurf Patch 2281
 	csqc_quake_physics = false;
 	csqc_quake_remainder = 0;
 #endif
@@ -10215,6 +10231,176 @@ void CSQC_PortalView(playerview_t *pv)
 #if defined(USERBE) && defined(RAGDOLL)
 float csqc_ragdoll_fraction = 1;
 extern void rag_captureinterpolation(world_t *world);
+extern void rag_capturelist(world_t *world);
+extern void rag_capturelisted(world_t *world);
+
+//FTESurf Patch 2281: the Quake-physics ragdoll steps run on a worker thread. A frame's batch starts once
+//its QC has read the bodies (the first renderscene, else the end of CSQC_DrawView) and is joined before
+//anything here touches the world again: the next frame, skel_ragupdate, a doll or entity body freed, the
+//world shut down (CSQC_RagJoin's callers). The bodies are drawn one frame later, blended as before: the
+//worker captures the poses before its last step (rag_capturelisted).
+static struct
+{
+#ifdef MULTITHREAD
+	void *thread, *cond;
+	int steps;			//guarded by cond: a handed-over batch, 0 once the worker has run it
+	double dt;
+	world_t *world;
+	double workms;		//guarded by cond
+#endif
+	qboolean busy;		//a batch was handed over and not yet joined
+	qboolean active;	//this frame steps through CSQC_RagKick
+	qboolean kick;		//this frame's batch may start
+	double kicktime, kicktic;
+	float fraction;		//csqc_ragdoll_fraction for the bodies as joined
+	double mainms, waitms, tracetime;	//r_ragdoll_async 2
+	int tracesteps;
+} ragjob = {0};
+
+#ifdef MULTITHREAD
+static int CSQC_RagWorker(void *arg)
+{
+	Sys_LockConditional(ragjob.cond);
+	for (;;)
+	{
+		int i, n;
+		double dt, t0;
+		world_t *w;
+		while (!ragjob.steps)
+			Sys_ConditionWait(ragjob.cond);
+		n = ragjob.steps;
+		dt = ragjob.dt;
+		w = ragjob.world;
+		Sys_UnlockConditional(ragjob.cond);
+		t0 = Sys_DoubleTime();
+		for (i = 0; i < n; i++)
+		{
+			if (i == n - 1)
+				rag_capturelisted(w);
+			w->rbe->RagStep(w, dt);
+		}
+		t0 = Sys_DoubleTime() - t0;
+		Sys_LockConditional(ragjob.cond);
+		ragjob.workms += t0 * 1000;
+		ragjob.steps = 0;
+		Sys_ConditionBroadcast(ragjob.cond);
+	}
+	return 0;	//never: one thread for the process, idle on cond
+}
+#endif
+
+static qboolean CSQC_RagCanAsync(world_t *w)
+{
+#ifdef MULTITHREAD
+	if ((r_ragdoll_async.ival != 1 && r_ragdoll_async.ival != 2) || !w->rbe->RagStepMode || !w->rbe->RagStepPrepare || !w->rbe->RagStep)
+		return false;
+	if (!w->rbe->RagStepMode(w))
+		return false;
+	if (!ragjob.cond)
+	{
+		ragjob.cond = Sys_CreateConditional();
+		if (!ragjob.cond)
+			return false;
+	}
+	if (!ragjob.thread)
+		ragjob.thread = Sys_CreateThread("ragdoll physics", CSQC_RagWorker, NULL, THREADP_NORMAL, 0);
+	return ragjob.thread != NULL;
+#else
+	return false;
+#endif
+}
+
+void CSQC_RagJoin(void)
+{
+#ifdef MULTITHREAD
+	if (ragjob.busy)
+	{
+		double t0 = Sys_DoubleTime();
+		Sys_LockConditional(ragjob.cond);
+		while (ragjob.steps)
+			Sys_ConditionWait(ragjob.cond);
+		Sys_UnlockConditional(ragjob.cond);
+		ragjob.busy = false;
+		ragjob.waitms += (Sys_DoubleTime() - t0) * 1000;
+	}
+#endif
+	if (ragjob.active)
+		csqc_ragdoll_fraction = ragjob.fraction;
+}
+
+static void CSQC_RagKick(void)
+{
+	world_t *w = &csqc_world;
+	double t0, dt;
+	int n = 0, i, mode;
+	if (!ragjob.kick)
+		return;
+	ragjob.kick = false;
+	if (!w->rbe || !csqc_quake_physics || !*w->g.physics_mode)
+		return;
+	t0 = Sys_DoubleTime();
+	CSQC_RagJoin();
+	csqc_quake_remainder += ragjob.kicktime;
+	while (csqc_quake_remainder >= ragjob.kicktic)
+	{
+		csqc_quake_remainder -= ragjob.kicktic;
+		n++;
+	}
+	if (n)
+	{
+		dt = ragjob.kicktic * max(0, r_ragdoll_timescale.value);
+		mode = w->rbe->RagStepMode ? w->rbe->RagStepMode(w) : 0;
+		if (mode == 1)
+		{	//Prepare runs the backend's entity pass (map collision, movers) here, once per batch
+			rag_doallanimations(w);	//once per batch: no WorldofSurf doll animates its bodies
+			rag_capturelist(w);
+			w->rbe->RagStepPrepare(w, dt, n, 800);
+			//defensive: Prepare empties the queue, and a new entity physics body only sets
+			//rbe_hasphysicsents in the next World_Physics_Frame, so that frame falls back instead
+			mode = w->rbe->RagStepMode(w);
+		}
+#ifdef MULTITHREAD
+		if (mode == 1)
+		{
+			Sys_LockConditional(ragjob.cond);
+			ragjob.world = w;
+			ragjob.dt = dt;
+			ragjob.steps = n;
+			Sys_ConditionSignal(ragjob.cond);
+			Sys_UnlockConditional(ragjob.cond);
+			ragjob.busy = true;
+		}
+		else
+#endif
+		if (mode == 0)
+		{	//entity physics bodies or queued commands: step here, as before
+			for (i = 0; i < n; i++)
+			{
+				rag_doallanimations(w);
+				rag_captureinterpolation(w);
+				w->rbe->RunFrame(w, dt, 800);
+			}
+		}
+	}
+	ragjob.fraction = csqc_quake_remainder / ragjob.kicktic;
+	ragjob.mainms += (Sys_DoubleTime() - t0) * 1000;
+	ragjob.tracesteps += n;
+	ragjob.tracetime += ragjob.kicktime;
+	if (r_ragdoll_async.ival >= 2 && ragjob.tracetime >= 1)
+	{
+		double workms = 0;
+#ifdef MULTITHREAD
+		Sys_LockConditional(ragjob.cond);
+		workms = ragjob.workms;
+		ragjob.workms = 0;
+		Sys_UnlockConditional(ragjob.cond);
+#endif
+		Con_Printf("ragdoll physics: %i steps in %.2fs; main thread %.2f ms (waited %.2f), worker %.2f ms\n",
+			ragjob.tracesteps, ragjob.tracetime, ragjob.mainms, ragjob.waitms, workms);
+		ragjob.tracesteps = 0;
+		ragjob.tracetime = ragjob.mainms = ragjob.waitms = 0;
+	}
+}
 #endif
 
 qboolean CSQC_DrawView(void)
@@ -10242,6 +10428,7 @@ qboolean CSQC_DrawView(void)
 	csqc_dp_lastwas3d = false;
 #if defined(USERBE) && defined(RAGDOLL)
 	csqc_ragdoll_fraction = 1;
+	ragjob.kick = false;
 	if (csqc_quake_physics && csqc_world.rbe && *csqc_world.g.physics_mode)
 	{
 		// The server snapshot clock can stall (or move back when a packet lands).
@@ -10250,17 +10437,46 @@ qboolean CSQC_DrawView(void)
 		//FTESurf Patch 2279: r_ragdoll_rate steps per second (was a fixed 100). Drawing blends the
 		//last two steps by csqc_ragdoll_fraction, so a lower rate stays smooth at any frame rate.
 		float ragtic = 1.0f / bound(20, r_ragdoll_rate.value, 200);
-		if (!cl.paused)
-			csqc_quake_remainder += bound(0, clframetime, 0.09);
-		while (csqc_quake_remainder >= ragtic)
-		{
-			rag_doallanimations(&csqc_world);
-			rag_captureinterpolation(&csqc_world);
-			csqc_world.rbe->RunFrame(&csqc_world, ragtic * max(0, r_ragdoll_timescale.value), 800);
-			csqc_quake_remainder -= ragtic;
+		double dt = cl.paused ? 0 : bound(0, clframetime, 0.09);
+		CSQC_RagJoin();
+		if (CSQC_RagCanAsync(&csqc_world))
+		{	//FTESurf Patch 2281: this frame's steps start in CSQC_RagKick
+			if (!ragjob.active)	//from the main-thread path: the same blend, no hitch
+				ragjob.fraction = csqc_quake_remainder / ragtic;
+			ragjob.active = ragjob.kick = true;
+			ragjob.kicktime = dt;
+			ragjob.kicktic = ragtic;
+			csqc_ragdoll_fraction = ragjob.fraction;
 		}
-		csqc_ragdoll_fraction = csqc_quake_remainder / ragtic;
+		else
+		{
+			double t0 = Sys_DoubleTime();
+			int n = 0;
+			ragjob.active = false;
+			csqc_quake_remainder += dt;
+			while (csqc_quake_remainder >= ragtic)
+			{
+				rag_doallanimations(&csqc_world);
+				rag_captureinterpolation(&csqc_world);
+				csqc_world.rbe->RunFrame(&csqc_world, ragtic * max(0, r_ragdoll_timescale.value), 800);
+				csqc_quake_remainder -= ragtic;
+				n++;
+			}
+			csqc_ragdoll_fraction = csqc_quake_remainder / ragtic;
+			ragjob.mainms += (Sys_DoubleTime() - t0) * 1000;
+			ragjob.tracesteps += n;
+			ragjob.tracetime += dt;
+			if (r_ragdoll_async.ival >= 2 && ragjob.tracetime >= 1)
+			{	//r_ragdoll_async 2 also traces the main-thread path it falls back to
+				Con_Printf("ragdoll physics: %i steps in %.2fs; main thread %.2f ms (no worker)\n",
+					ragjob.tracesteps, ragjob.tracetime, ragjob.mainms);
+				ragjob.tracesteps = 0;
+				ragjob.tracetime = ragjob.mainms = ragjob.waitms = 0;
+			}
+		}
 	}
+	else
+		ragjob.active = false;
 #endif
 
 	RSpeedRemark();
@@ -10499,6 +10715,9 @@ qboolean CSQC_DrawView(void)
 
 	RSpeedEnd(RSPEED_CSQCREDRAW);
 
+#if defined(USERBE) && defined(RAGDOLL)
+	CSQC_RagKick();	//FTESurf Patch 2281: a view without renderscene
+#endif
 
 	return true;
 }

@@ -937,14 +937,13 @@ static void World_Box3D_Frame_BodyFromEntity(world_t *world, wedict_t *ed)
 //----------------------------------------------------------------------------
 // per-frame step  (mirror of World_ODE_Frame)
 //----------------------------------------------------------------------------
-static void QDECL World_Box3D_Frame(world_t *world, double frametime, double gravity)
+//Everything before the step: settings, entity bodies (including the static map collision), queued commands.
+//FTESurf Patch 2281: shared with RagStepPrepare, which runs it on the main thread before a worker batch.
+static void World_Box3D_FrameBegin(world_t *world, double gravity)
 {
 	struct box3dctx_s *ctx = (struct box3dctx_s*)world->rbe;
 	int i, want;
 	wedict_t *ed;
-
-	if (!(world->rbe_hasphysicsents || ctx->hasextraobjs))
-		return;
 
 	ctx->substeps = bound(1, physics_box3d_substeps->ival, 16);
 
@@ -975,8 +974,21 @@ static void QDECL World_Box3D_Frame(world_t *world, double frametime, double gra
 		Z_Free(cmd);
 	}
 
-	//3) gravity + step.  Box3D sub-steps internally, so a SINGLE step call (unlike ODE's loop).
 	b3World_SetGravity(ctx->world, (b3Vec3){0.0f, 0.0f, (float)-gravity});
+}
+
+static void QDECL World_Box3D_Frame(world_t *world, double frametime, double gravity)
+{
+	struct box3dctx_s *ctx = (struct box3dctx_s*)world->rbe;
+	int i;
+	wedict_t *ed;
+
+	if (!(world->rbe_hasphysicsents || ctx->hasextraobjs))
+		return;
+
+	World_Box3D_FrameBegin(world, gravity);
+
+	//3) step.  Box3D sub-steps internally, so a SINGLE step call (unlike ODE's loop).
 	b3World_Step(ctx->world, (float)frametime, ctx->substeps);
 
 	//4) copy bodies -> entities (skip worldspawn)
@@ -1271,6 +1283,45 @@ static void QDECL World_Box3D_RagSetBodyStatic(world_t *world, rbebody_t *bodypt
 		b3Body_SetType(B3RAGBODY(bodyptr), b3_staticBody);
 }
 
+//FTESurf Patch 2281: the client steps ragdoll-only worlds on a worker thread (pr_csqc.c CSQC_RagKick).
+//RunFrame's entity copies and command queue stay on the main thread, so a world with either uses RunFrame.
+static int QDECL World_Box3D_RagStepMode(world_t *world)
+{
+	struct box3dctx_s *ctx = (struct box3dctx_s*)world->rbe;
+	if (world->rbe_hasphysicsents || ctx->cmdqueuehead)
+		return 0;
+	return ctx->hasextraobjs ? 1 : 2;
+}
+
+//Once per batch, not per step: map and mover bodies follow their entities at the batch's start.
+static void QDECL World_Box3D_RagStepPrepare(world_t *world, double frametime, int steps, double gravity)
+{
+	struct box3dctx_s *ctx = (struct box3dctx_s*)world->rbe;
+	World_Box3D_FrameBegin(world, gravity);
+
+	//RunFrame's per-second trace, from here: the worker is idle, so this is the previous batch's last step.
+	if (physics_box3d_debug && physics_box3d_debug->ival)
+	{
+		static double dbgaccum = 0;
+		dbgaccum += frametime * steps;
+		if (dbgaccum >= 1.0)
+		{
+			b3Counters ct = b3World_GetCounters(ctx->world);
+			b3Profile pr = b3World_GetProfile(ctx->world);
+			dbgaccum = 0;
+			Con_Printf("[box3d] dt=%g awake=%i/%i bodies contacts=%i | workers=%i tasks=%i pairs=%.2fms collide=%.2fms solve=%.2fms step=%.2fms | worker thread\n",
+				frametime, b3World_GetAwakeBodyCount(ctx->world), ct.bodyCount, ct.contactCount,
+				b3World_GetWorkerCount(ctx->world), ct.taskCount, pr.pairs, pr.collide, pr.solve, pr.step);
+		}
+	}
+}
+
+static void QDECL World_Box3D_RagStep(world_t *world, double frametime)
+{
+	struct box3dctx_s *ctx = (struct box3dctx_s*)world->rbe;
+	b3World_Step(ctx->world, (float)frametime, ctx->substeps);
+}
+
 // The shared ragdoll ABI uses 3x4 matrices, including the no-handle path.
 static const float box3d_rag_identity[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
 
@@ -1497,7 +1548,10 @@ static void QDECL World_Box3D_Start(world_t *world)
 	//(contacts only seen within 0.02 QU, overlap resolved at only 3 QU/s) and props jam in place / never
 	//fall - they look frozen.  Setting the scale rescales every tolerance to Quake size at once.  ODE
 	//has no such concept, which is why it works with raw Quake units unchanged.
-	b3SetLengthUnitsPerMeter(bound(1.0f, physics_box3d_unitscale->value, 1024.0f));
+	//FTESurf Patch 2281: only when it changes. The client's ragdoll world may be stepping on a worker
+	//thread (pr_csqc.c) while another world starts, and its step reads this global throughout.
+	if (b3GetLengthUnitsPerMeter() != bound(1.0f, physics_box3d_unitscale->value, 1024.0f))
+		b3SetLengthUnitsPerMeter(bound(1.0f, physics_box3d_unitscale->value, 1024.0f));
 
 	ctx = BZ_Malloc(sizeof(*ctx));
 	memset(ctx, 0, sizeof(*ctx));
@@ -1531,6 +1585,9 @@ static void QDECL World_Box3D_Start(world_t *world)
 	ctx->pub.RagSetBodyVelocity		= World_Box3D_RagSetBodyVelocity;	//nettest: throwable ragdolls
 	ctx->pub.RagSetBodyAwake		= World_Box3D_RagSetBodyAwake;		//FTESurf Patch 2273
 	ctx->pub.RagSetBodyStatic		= World_Box3D_RagSetBodyStatic;		//FTESurf Patch 2279
+	ctx->pub.RagStepMode			= World_Box3D_RagStepMode;			//FTESurf Patch 2281
+	ctx->pub.RagStepPrepare			= World_Box3D_RagStepPrepare;
+	ctx->pub.RagStep				= World_Box3D_RagStep;
 	ctx->pub.RunFrame				= World_Box3D_Frame;
 	ctx->pub.PushCommand			= World_Box3D_PushCommand;
 	ctx->pub.Trace					= NULL;					//engine null-checks it (ODE leaves it unset too)

@@ -116,8 +116,22 @@ typedef struct skelobject_s
 	rbejoint_t *joint;
 	doll_t *doll;
 	wedict_t *entity;	//only valid for dolls.
+	qboolean frozen;	//FTESurf Patch 2281: "freeze" made every body static; nothing to capture
 #endif
 } skelobject_t;
+
+#if defined(RAGDOLL) && defined(HAVE_CLIENT) && defined(CSQC_DAT)
+//FTESurf Patch 2281: the client world's ragdoll steps may be running on a worker thread (pr_csqc.c).
+static void rag_join(world_t *world)
+{
+	extern world_t csqc_world;
+	extern void CSQC_RagJoin(void);
+	if (world == &csqc_world)
+		CSQC_RagJoin();
+}
+#elif defined(RAGDOLL)
+#define rag_join(world)
+#endif
 
 #ifdef RAGDOLL
 static doll_t *dolllist;
@@ -1232,6 +1246,8 @@ static void rag_uninstanciate(skelobject_t *sko)
 	int i;
 	if (!sko->doll)
 		return;
+	rag_join(sko->world);	//FTESurf Patch 2281
+	sko->frozen = false;
 
 	if (!sko->world || !sko->world->rbe)
 	{
@@ -1339,6 +1355,7 @@ static qboolean rag_instanciate(skelobject_t *sko, doll_t *doll, float *emat, we
 	rbebody_t *body1, *body2;
 	rbejointinfo_t *j;
 	float *absolutes;
+	rag_join(sko->world);	//FTESurf Patch 2281
 	if (!bones || numbones != sko->numbones || numbones != doll->numbones)
 		return false;
 
@@ -1539,10 +1556,11 @@ void rag_captureinterpolation(world_t *world)
 {
 	int i;
 	unsigned int j;
+	rag_join(world);	//FTESurf Patch 2281
 	for (i = 0; i < numskelobjectsused; i++)
 	{
 		skelobject_t *sko = &skelobjects[i];
-		if (sko->world != world || !sko->interpolate || !sko->doll)
+		if (sko->world != world || !sko->interpolate || !sko->doll || sko->frozen)
 			continue;
 		for (j = 0; j < sko->numbodies; j++)
 		{
@@ -1550,6 +1568,45 @@ void rag_captureinterpolation(world_t *world)
 			world->rbe->RagMatrixFromBody(world, &body->odebody, body->previous);
 			body->previous_valid = rag_validrotation(body->previous);
 		}
+	}
+}
+
+//FTESurf Patch 2281: with the steps on a worker thread, CSQC_RagKick lists the bodies here on the main
+//thread and the worker captures them just before its batch's last step, where rag_captureinterpolation
+//ran before every step. Freeing a listed doll joins the worker first (rag_uninstanciate). One list, for
+//the client world only: its only caller is CSQC_RagKick.
+static body_t **rag_capturebodies;
+static size_t rag_capturecount, rag_capturemax;
+void rag_capturelist(world_t *world)
+{
+	int i;
+	unsigned int j;
+	rag_join(world);
+	rag_capturecount = 0;
+	for (i = 0; i < numskelobjectsused; i++)
+	{
+		skelobject_t *sko = &skelobjects[i];
+		if (sko->world != world || !sko->interpolate || !sko->doll || sko->frozen)
+			continue;
+		for (j = 0; j < sko->numbodies; j++)
+		{
+			if (rag_capturecount == rag_capturemax)
+			{
+				rag_capturemax = rag_capturemax ? rag_capturemax * 2 : 256;
+				rag_capturebodies = BZ_Realloc(rag_capturebodies, sizeof(*rag_capturebodies) * rag_capturemax);
+			}
+			rag_capturebodies[rag_capturecount++] = &sko->body[j];
+		}
+	}
+}
+void rag_capturelisted(world_t *world)	//the worker thread: the listed bodies and the physics world only
+{
+	size_t k;
+	for (k = 0; k < rag_capturecount; k++)
+	{
+		body_t *body = rag_capturebodies[k];
+		world->rbe->RagMatrixFromBody(world, &body->odebody, body->previous);
+		body->previous_valid = rag_validrotation(body->previous);
 	}
 }
 
@@ -1593,6 +1650,7 @@ static qboolean rag_derive(skelobject_t *sko, skelobject_t *asko, float *emat)
 	float invemat[12];
 	float bodymat[12], rel[12];
 
+	rag_join(sko->world);	//FTESurf Patch 2281
 	if (!bones || numbones != sko->numbones || (asko && asko->numbones != numbones))
 		return false;
 	Matrix3x4_Invert(emat, invemat);
@@ -1745,6 +1803,7 @@ void rag_doallanimations(world_t *world)
 	int i, j;
 	doll_t *doll;
 	skelobject_t *sko;
+	rag_join(world);	//FTESurf Patch 2281
 	for (i = 0; i < numskelobjectsused; i++)
 	{
 		sko = &skelobjects[i];
@@ -1966,6 +2025,7 @@ static void skel_ragedit(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals
 	float scale = scaled && wed->xv->scale != 0 ? wed->xv->scale : 1;
 
 	pvec3_t d[3], a;
+	rag_join(w);	//FTESurf Patch 2281
 	G_FLOAT(OFS_RETURN) = 0;
 	if (!(scale >= 0.5f && scale <= 2.0f))
 		return;
@@ -1988,6 +2048,7 @@ static void skel_ragedit(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals
 		Con_DPrintf("PF_skel_ragedit: invalid skeletal object\n");
 		return;
 	}
+	rag_join(sko->world);	//FTESurf Patch 2281: skel_get does not check the slot is this VM's
 
 	if (!sko->world->rbe)
 	{
@@ -2119,6 +2180,7 @@ static void skel_ragedit(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals
 				return;
 			for (i = 0; i < sko->numbodies; i++)
 				sko->world->rbe->RagSetBodyStatic(sko->world, &sko->body[i].odebody);
+			sko->frozen = true;	//FTESurf Patch 2281: rag_captureinterpolation skips it
 			G_FLOAT(OFS_RETURN) = 1;
 			return;
 		}
