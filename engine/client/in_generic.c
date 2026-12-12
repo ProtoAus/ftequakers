@@ -268,7 +268,7 @@ includes them).  Closing
 the path costs those users every mouse button, for taps and for press-and-hold alike, and
 it presents as a dead hit-test rather than as missing input -- which is what made it hard
 to find the first time.  (Since Patch 1576 suppression is the default while grabbed, and
-Patch 468's raw path carries the pad's taps while in_rawinput_touchpad is 1.)
+Patch 468's raw path, on by default since 2289, carries the pad's taps.)
 
 WHICH MAKES COUNTING THE PRIMARY DEFENCE HERE, not the consolation prize.  The count is
 only ambiguous on a machine that has a non-RIM_TYPEMOUSE pointer.  The Patch 303 device

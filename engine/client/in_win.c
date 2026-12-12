@@ -97,7 +97,7 @@ HRESULT (WINAPI *pDirectInputCreate)(HINSTANCE hinst, DWORD dwVersion,
 #define DINPUT_VERSION_DX7 0x0700
 
 // mouse variables
-static cvar_t	in_dinput = CVARFD("in_dinput","0", CVAR_ARCHIVE|CVAR_NOTFROMSERVER, "Enables the use of dinput for mouse movements. Runs with it on do not rank (Patch 1576).");
+static cvar_t	in_dinput = CVARFD("in_dinput","0", CVAR_ARCHIVE|CVAR_NOTFROMSERVER, "Enables the use of dinput for mouse movements.");
 static cvar_t	in_xinput = CVARFD("in_xinput","1", CVAR_ARCHIVE, "Enables the use of xinput for controllers.\nNote that if you have a headset plugged in, that headset will be used for audio playback if no specific audio device is configured.");
 static cvar_t	in_builtinkeymap = CVARF("in_builtinkeymap", "0", CVAR_ARCHIVE);
 static cvar_t in_simulatemultitouch = CVAR("in_simulatemultitouch", "0");
@@ -523,14 +523,14 @@ static qboolean rawmouse_nolegacy;
   getting overwritten -- backwards.*/
 static cvar_t in_rawinput_mice = CVARAFD("in_rawinput", "1", "m_rawinput", CVAR_ARCHIVE, "Enables rawinput support for mice in XP onwards. Rawinput permits independant device identification (ie: splitscreen clients can each have their own mouse), and reports mouse motion as the device sends it rather than as an OS-summed and OS-accelerated cursor delta.");
 static cvar_t in_rawinput_keyboard = CVARD("in_rawinput_keyboard", "0", "Enables rawinput support for keyboards in XP onwards as well as just mice.");
-static cvar_t in_rawinput_rdp = CVARFD("in_rawinput_rdp", "0", CVAR_NOTFROMSERVER, "Activate Remote Desktop Protocol devices too. Runs with it on do not rank (Patch 1576).");
-/*FTESurf Patch 307, defaults since Patch 1576: on, and touchpads off (the owner's 16 Nov
-  ranked rule; Patch 468 gave touchpad clicks a raw path).  NOTFROMSERVER: a map's
+static cvar_t in_rawinput_rdp = CVARFD("in_rawinput_rdp", "0", CVAR_NOTFROMSERVER, "Activate Remote Desktop Protocol devices too.");
+/*FTESurf Patch 307 (on by default since Patch 1576) and Patch 468 (on by default since Patch
+  2289; it gave touchpad motion and taps a raw path).  NOTFROMSERVER: a map's
   worldspawn `cvar_` key or a server stuffcmd must not hold these apart from what the
   player set (Patch 1573's open case).  Applied only while the mouse is grabbed -- see
   INS_RawInput_MouseSetLegacy.*/
-static cvar_t in_rawinput_nolegacy = CVARFD("in_rawinput_nolegacy", "1", CVAR_ARCHIVE|CVAR_NOTFROMSERVER, "Suppresses legacy mouse messages while the mouse is grabbed, so a synthesized (injected) click cannot reach the game through the legacy path. A precision touchpad's clicks arrive through raw input while a finger is on the pad (Patch 468). On by default; 0 lets injected clicks through and runs do not rank.");
-static cvar_t in_rawinput_touchpad = CVARFD("in_rawinput_touchpad", "0", CVAR_ARCHIVE|CVAR_NOTFROMSERVER, "Accept raw mouse reports that carry no device handle while a Windows precision touchpad has reported contact within the last half second. The OS synthesises a touchpad's cursor motion with no handle, which is otherwise rejected as injected input (Patch 306) and never turns the view. Off by default (Patch 1576); runs with it on do not rank.");	//FTESurf Patch 468
+static cvar_t in_rawinput_nolegacy = CVARFD("in_rawinput_nolegacy", "1", CVAR_ARCHIVE|CVAR_NOTFROMSERVER, "While the mouse is grabbed, mouse buttons and the wheel are read from raw input only (legacy mouse messages are suppressed). On by default.");
+static cvar_t in_rawinput_touchpad = CVARFD("in_rawinput_touchpad", "1", CVAR_ARCHIVE|CVAR_NOTFROMSERVER, "Use a Windows precision touchpad's pointer motion and taps (with raw input on) and touch screen input. On by default.");	//FTESurf Patch 468
 
 void INS_RawInput_MouseDeRegister(void);
 int INS_RawInput_MouseRegister(void);
@@ -1451,7 +1451,8 @@ int INS_RawInput_MouseRegister(void)
   emits no RI_MOUSE_BUTTON_* flags, so before Patch 468 the legacy message was the
   ONLY press it had and this setting took every mouse button away from those users
   (the essay in INS_MouseEvent).  Patch 468's raw path carries the pad's taps with
-  in_rawinput_touchpad 1; this setting has been on by default since Patch 1576.  Another program's clicks then arrive as handle-less
+  in_rawinput_touchpad 1, the default since Patch 2289; this setting has been on by
+  default since Patch 1576.  Another program's clicks then arrive as handle-less
   raw reports (INS_RawInput_NoHandle).
 
   SCOPED TO THE GRAB because NOLEGACY also suppresses NON-CLIENT legacy messages,
@@ -1890,7 +1891,7 @@ static void INS_RawInput_InitQuiesced(void)
 	  later (a KVM switched to another machine at launch, a dongle not in yet) is added when it arrives; until
 	  then the cursor path in INS_Accumulate carries the motion, as before.*/
 	if (!mtemp && !ktemp)
-		Con_SafePrintf("Raw input: no usable device found\n");
+		Con_DPrintf("Raw input: no usable device found\n");	//Patch 2289: developer only
 
 	// Loop again and bind devices
 	rawmice = (mouse_t *)Z_Malloc(sizeof(mouse_t) * RAW_MAXMICE);	//Patch 2289: room for later arrivals
@@ -2109,7 +2110,7 @@ void INS_ReInit (void)
   only INS_GuardPublish (main thread, once a frame) changes it.  A bit switched on applies at once, one switched
   off keeps applying for GUARD_WEAKEN_DELAY after in_guard_live has said so.*/
 static cvar_t in_keyguard = CVARFD("in_keyguard", "1", CVAR_ARCHIVE|CVAR_NOTFROMSERVER, "Checks whether keyboard messages come from a keyboard or from another program, such as a remapper or remote-play software. On by default.");
-static cvar_t in_guard_live = CVARFD("in_guard_live", "0", CVAR_NOSET|CVAR_NOSAVE|CVAR_NOTFROMSERVER, "Set by the engine: which input checks run. 1 click and wheel sources, 2 touchpad and touch input, 4 key sources, 8 the key source check cannot run here.");
+static cvar_t in_guard_live = CVARFD("in_guard_live", "0", CVAR_NOSET|CVAR_NOSAVE|CVAR_NOTFROMSERVER, "Set by the engine: which input checks run. 1 click and wheel sources, 2 always set (touch input is counted), 4 key sources, 8 the key source check cannot run here.");
 static cvar_t in_guard_rev = CVARFD("in_guard_rev", "0", CVAR_ARCHIVE|CVAR_NOTFROMSERVER, "Which one-time move of the input guard settings this config has had.");
 #define GUARD_CLICKS 1
 #define GUARD_TOUCH  2
@@ -2117,7 +2118,7 @@ static cvar_t in_guard_rev = CVARFD("in_guard_rev", "0", CVAR_ARCHIVE|CVAR_NOTFR
 #define GUARD_KEYSNA 8
 #define GUARD_WEAKEN_DELAY 1.0
 #define GUARD_SRC_EVERY 0.5	//Patch 2289: taken input raises in_guard_lapses at once, then at most this often while it goes on
-static cvar_t in_guard_lapses = CVARFD("in_guard_lapses", "0", CVAR_NOSET|CVAR_NOSAVE|CVAR_NOTFROMSERVER, "Set by the engine: rises when an input check stops running, or when the game takes input that no enumerated device reported (another program, a touch screen, a console command from another program).");
+static cvar_t in_guard_lapses = CVARFD("in_guard_lapses", "0", CVAR_NOSET|CVAR_NOSAVE|CVAR_NOTFROMSERVER, "Set by the engine: rises when an input check stops running, or when the game takes input that no enumerated device reported (another program, a touchpad or touch screen, a console command from another program).");
 int in_extcommands;	//console commands from another program (stdin, WM_COPYDATA but the game's own file/URL handoff): each is a lapse
 int in_qcdebugged;	//the -plugin pipe drove the QC debugger (it can write game-code globals): cannot run
 typedef struct {int devicetype, originid;} fs_inputsource_t;	//INPUT_MESSAGE_SOURCE
@@ -2283,26 +2284,28 @@ int INS_TouchAllowed(void)
 	return 2;
 }
 
-/*Once per config, after a server connection (the config has run by then): the P1573 move for
-  configs written before it, which pin the old values.  The game code's copy cannot set these
-  any more (NOTFROMSERVER refuses localcmd).  A value changed back after this stays.*/
+/*Once per config, after a server connection (the config has run by then): moves for configs
+  written before them, which pin the old values (every archived setting is saved).  The game
+  code's copy cannot set these any more (NOTFROMSERVER refuses localcmd).  A value changed back
+  after this stays.  1573: in_rawinput_nolegacy 1.  2289: in_rawinput_touchpad 1, its new default
+  (the old one, 0, is pinned in every config).*/
 static void INS_GuardMigrate(void)
 {
-	if (in_guard_rev.ival >= 1573)
+	if (in_guard_rev.ival >= 2289)
 		return;
 #ifdef USINGRAWINPUT
-	if (strcmp(in_rawinput_nolegacy.string, "1"))
+	if (in_guard_rev.ival < 1573 && strcmp(in_rawinput_nolegacy.string, "1"))
 	{
 		Cvar_Set(&in_rawinput_nolegacy, "1");
-		Con_Printf("Input: clicks no mouse sent are blocked in game now (in_rawinput_nolegacy 1)\n");
+		Con_DPrintf("Input: in_rawinput_nolegacy 1 (settings move %i)\n", 1573);
 	}
-	if (strcmp(in_rawinput_touchpad.string, "0"))
+	if (strcmp(in_rawinput_touchpad.string, "1"))
 	{
-		Cvar_Set(&in_rawinput_touchpad, "0");
-		Con_Printf("Input: touchpads no longer move the view or click in game, and runs on one do not rank (in_rawinput_touchpad 1 brings it back, unranked)\n");
+		Cvar_Set(&in_rawinput_touchpad, "1");
+		Con_DPrintf("Input: in_rawinput_touchpad 1 (settings move %i)\n", 2289);
 	}
 #endif
-	Cvar_Set(&in_guard_rev, "1576");
+	Cvar_Set(&in_guard_rev, "2289");
 }
 
 //Main thread, once a frame: what the settings ask for, what applies, what in_guard_live says.
@@ -2362,7 +2365,9 @@ static void INS_GuardPublish(void)
 
 	//Lapses: a published bit leaving, a console command from another program, and input taken that no
 	//enumerated device reported (Patch 2289, paced by GUARD_SRC_EVERY). CSQC steps `bad` on any change.
-	live = want & ~cannot;
+	//Bit 2 is always published (Patch 2289): touch input is taken or refused by in_rawinput_touchpad, and
+	//touchpad reports and touch messages taken count here like other sources.
+	live = (want & ~cannot & ~GUARD_TOUCH) | GUARD_TOUCH;
 	if (in_keyguard.ival && ((cannot & GUARD_KEYS) || !(want & GUARD_KEYS)))
 		live |= GUARD_KEYSNA;	//asked for and not running: no setting the player can change helps
 	for (b = 0; b < 3; b++)
@@ -2376,7 +2381,7 @@ static void INS_GuardPublish(void)
 		extreported = n;
 	}
 	//the counts before the bits (INS_SourceTaken sets the bit first)
-	n = in_raw_injectedkey;
+	n = in_raw_injectedkey + (in_raw_touchpad > 0 ? in_raw_touchpad : 0);
 	for (b = 0; b < SRCK_COUNT; b++)
 	{
 		in_raw_src[b] = src_count[b];
