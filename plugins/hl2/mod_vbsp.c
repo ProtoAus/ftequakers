@@ -141,6 +141,7 @@ void Mat_VMT_ResetStats (void);
 int Mat_VMT_ReportUnsupported(void);
 extern cvar_t *hl2_water, *hl2_waterlod, *hl2_refract, *hl2_translucent;
 cvar_t *vk_source_effects_active;
+cvar_t *r_source_fullfx_active;	//FTESurf Patch 2284: NULL on an engine before it
 extern cvar_t *hl2_animated;	//FTESurf Patch 195, owned by mat_vmt.c like the rest
 extern cvar_t *hl2_vertexcolor;	//FTESurf Patch 232, likewise
 extern cvar_t *hl2_decallit;	//FTESurf Patch 236's kill switch, added by 238
@@ -16778,6 +16779,7 @@ qboolean VBSP_Init(void)
 	if (modfuncs && filefuncs && threadfuncs)
 	{
 		vk_source_effects_active = cvarfuncs->GetNVFDG("vk_source_effects_active", NULL, 0, NULL, NULL);
+		r_source_fullfx_active = cvarfuncs->GetNVFDG("r_source_fullfx_active", NULL, 0, NULL, NULL);	//FTESurf Patch 2284
 		modfuncs->RegisterModelFormatMagic("Source (V)BSP", "VBSP",4, VBSP_LoadMap);
 		plugfuncs->ExportFunction("Mod_OccluderTrace", (funcptr_t)VBSP_OccluderTrace);	//FTESurf Patch 879; older engines decline it
 

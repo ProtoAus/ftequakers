@@ -65,13 +65,21 @@ nothing at all.  See the note beside MAPOPTIONS in mod_vbsp.c.)
 */
 cvar_t *hl2_water;
 extern cvar_t *vk_source_effects_active;
+extern cvar_t *r_source_fullfx_active;	//FTESurf Patch 2284
 
+//-1: the renderer's default. FTESurf Patch 2284: full (vk_mode) wherever the engine says full Source water and glass are
+//the default -- OpenGL always, Vulkan with its beta effects on; an engine before 2284 has no such cvar, and there it is
+//Vulkan's beta effects alone (Patch 2249), as before.
 static int Mat_RendererDefaultMode(const cvar_t *mode, int fallback, int vk_mode)
 {
 	if (!mode)
 		return fallback;
 	if (mode->ival == -1)
+	{
+		if (r_source_fullfx_active)
+			return r_source_fullfx_active->ival ? vk_mode : 0;
 		return vk_source_effects_active && vk_source_effects_active->ival ? vk_mode : 0;
+	}
 	return mode->ival;
 }
 cvar_t *hl2_waterlod;	//FTESurf Patch 1729

@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2284 — Full Source water and glass by default on OpenGL too
+
+**Problem.** Lex (12 Dec): OpenGL's full water and glass (live reflection and refraction) run fast; make them the default for the next release. `hl2_water -1` and `hl2_refract -1` (the defaults) meant full only on Vulkan with Patch 2249's beta effects (vk_source_effects_active), flat water and translucent glass on OpenGL (Patch 1587).
+
+**Change.** A read-only `r_source_fullfx_active`: 1 on OpenGL always, on Vulkan unless `vk_source_effects 0`; set wherever the renderer starts or vk_source_effects changes (R_VulkanBetaEffectsChanged). The HL2 plugin's `Mat_RendererDefaultMode` reads it for `-1` (Water, LightmappedReflective, Refract); with an engine before 2284 (no such cvar) it keeps reading vk_source_effects_active. Bloom and the sun-shadow defaults stay Vulkan-only (vk_source_effects_active). Players who chose a mode keep it.
+
+**Verified.** Linux, RTX 2080 SUPER, nested-labwc harness (root FTESurf-worktrees/vkrain-20261212-sb, vkgl.sh), surf_tensor2's start zone with Lex's mounted games, 4x MSAA, this engine + plugin: OpenGL at defaults reports r_source_fullfx_active 1, chooses the ocean's plane and captures it; 682-744 fps (flat water explicitly: 639-816; the captures are reused by r_capturerate 144). Vulkan at defaults unchanged (full, 423-483 fps); Vulkan with vk_source_effects 0: r_source_fullfx_active 0, no captures, 669-706 fps.
+
 ## Patch 2283 — Vulkan draws csprogs' rain and trail streaks as OpenGL does (builtin ftesurf_streak)
 
 **Problem.** Lex: on surf_tensor2 the rain is thicker on Vulkan than on OpenGL (and Vulkan runs ~400 fps at the start zone against ~700). The rain's trails (and a map's rain tracers) use the streak shader WorldofSurf's csprogs writes with an inline `glslprogram` (cl_emit.qc Emit_StreakShader). Vulkan cannot compile inline GLSL, so the shader had no program (`r_shaderpasses`: `prog=<none>`) and its pass alone drew each streak's whole quad, not premultiplied, through `blendfunc gl_one gl_one_minus_src_alpha`: fewer but wide, bright bars.

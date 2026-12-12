@@ -1127,15 +1127,21 @@ cvar_t r_fastturbcolour						= CVARFD ("r_fastturbcolour", "0.1 0.2 0.3", CVAR_A
 // Use the selected renderer, not the requested vid_renderer string (the driver can fall back).
 cvar_t vk_source_effects_active = CVARFD("vk_source_effects_active", "0", CVAR_NOSET|CVAR_NOSAVE|CVAR_NOTFROMSERVER,
 	"Read-only: whether Vulkan beta effect defaults are active on the running renderer.");
+/*FTESurf Patch 2284: whether hl2_water -1 / hl2_refract -1 draw full Source water and glass (live reflection and
+  refraction). OpenGL always does now (Lex, 12 Dec: its captures are cheap, r_capturerate); Vulkan with its beta effects
+  on (Patch 2249). The bloom and sun-shadow defaults stay vk_source_effects_active's (Vulkan only).*/
+cvar_t r_source_fullfx_active = CVARFD("r_source_fullfx_active", "0", CVAR_NOSET|CVAR_NOSAVE|CVAR_NOTFROMSERVER,
+	"Read-only (FTESurf Patch 2284): whether hl2_water -1 and hl2_refract -1 draw full Source water and glass on the running renderer: OpenGL always, Vulkan unless vk_source_effects 0.");
 static void R_VulkanBetaEffectsChanged(cvar_t *var, char *oldvalue)
 {
 	Cvar_ForceSet(&vk_source_effects_active, qrenderer == QR_VULKAN && var->ival ? "1" : "0");
+	Cvar_ForceSet(&r_source_fullfx_active, (qrenderer == QR_OPENGL || (qrenderer == QR_VULKAN && var->ival)) ? "1" : "0");
 }
 static cvar_t vk_source_effects = CVARFCD("vk_source_effects", "1", CVAR_ARCHIVE|CVAR_SHADERSYSTEM|CVAR_NOTFROMSERVER,
-	R_VulkanBetaEffectsChanged, "Vulkan beta: use full Source water/glass and enable supported sun shadow paths by default. 0: use the conservative defaults. Has no effect on OpenGL.");
+	R_VulkanBetaEffectsChanged, "Vulkan beta: use full Source water/glass and enable supported sun shadow paths and bloom by default. 0: use the conservative defaults (flat water, translucent glass). OpenGL always defaults to full Source water and glass (Patch 2284) and is not affected.");
 // The plugin API masks CVAR_SHADERSYSTEM, so register material modes here first.
 static cvar_t hl2_water_shaderpolicy = CVARFD("hl2_water", "-1", CVAR_SHADERSYSTEM,
-	"Source water mode. -1: renderer default (full reflection/refraction on Vulkan beta, flat elsewhere). "
+	"Source water mode. -1: renderer default (full reflection/refraction; flat on Vulkan with vk_source_effects 0). "
 	"0: flat translucent, no captures (Patch 1587). 1: live refraction with baked reflection. "
 	"2: live refraction/reflection. 3: depth-writing dither. "
 	"4: budget animated, translucent fog colour/normals/approximate baked reflection, no captures or screen copy. "
@@ -1148,7 +1154,7 @@ static cvar_t hl2_dither_force_shaderpolicy = CVARFD("hl2_dither_force", "0", CV
 // Patch 894: the rest of the hud_gfx material rows, read only while a .vmt is turned into a shader,
 // so a change rebuilds materials without restarting the map. Default, help and group as the plugin's.
 static cvar_t hl2_refract_shaderpolicy = CVARFD("hl2_refract", "-1", CVAR_SHADERSYSTEM,
-	"How Source's Refract materials (glass, windows) are drawn.\n-1: renderer default (refracting on Vulkan beta, translucent elsewhere).\n0: translucent (Patch 1587), no framebuffer copy.\n1: Source's live refraction.\n2: dithered flat if the pane has its own texture, otherwise translucent.");
+	"How Source's Refract materials (glass, windows) are drawn.\n-1: renderer default (refracting; translucent on Vulkan with vk_source_effects 0).\n0: translucent (Patch 1587), no framebuffer copy.\n1: Source's live refraction.\n2: dithered flat if the pane has its own texture, otherwise translucent.");
 static cvar_t hl2_translucent_shaderpolicy = CVARFD("hl2_translucent", "1", CVAR_SHADERSYSTEM,
 	"$translucent world materials (windows, grates, railings).\n0: draw them OPAQUE -- they keep their texture and lightmap but stop being sorted, which is what they actually cost on a map with a lot of glazing.\n1: as the material author wrote them (default).");
 static cvar_t hl2_animated_shaderpolicy = CVARFD("hl2_animated", "0", CVAR_SHADERSYSTEM,
@@ -1826,6 +1832,7 @@ void Renderer_Init(void)
 	Cvar_Register (&r_fastturbcolour, GRAPHICALNICETIES);
 	Cvar_Register (&r_waterstyle, GRAPHICALNICETIES);
 	Cvar_Register (&vk_source_effects_active, GRAPHICALNICETIES);
+	Cvar_Register (&r_source_fullfx_active, GRAPHICALNICETIES);	//FTESurf Patch 2284
 	Cvar_Register (&vk_source_effects, GRAPHICALNICETIES);
 	Cvar_Register (&hl2_water_shaderpolicy, GRAPHICALNICETIES);
 	Cvar_Register (&hl2_dither_alpha_shaderpolicy, GRAPHICALNICETIES);
