@@ -43,7 +43,12 @@
 - **Two review rounds**, threads and lifecycle, reading the code and not this ledger:
   - Round 1 found the missing entity pass (also caught by the rig), "still" turning up to N times stricter with capture at the batch start, `skel_ragedit` joining on the caller's world rather than the skeleton's, and the unconditional unit-scale write.
   - Round 2 found nothing new.
-- **Not covered:** Windows (its conditional emulation is reviewed, not run), Vulkan, two clients (a remote crash's doll is created on the same path).
+- **Vulkan (wlvk), checked after the push** with the pushed build (269f95e6) and the owner's installed csprogs, 8-crash pushable pile:
+  - main thread 1296 ms (main-thread path) against 66 ms (worker), 41.5 ms of it the map collision build;
+  - 25 against 28 settled; no fallen body, no Vulkan error;
+  - the chaos arm passed; the pile draws.
+  - Drawing reads only `sko->bonematrix` (skel_lookup), which only `rag_derive` writes on the main thread, so the renderer never meets the worker.
+- **Not covered:** Windows (its conditional emulation is reviewed, not run), two clients (a remote crash's doll is created on the same path).
 - **Known residuals.**
   - Changing `physics_box3d_unitscale` and then starting another Box3D world (the model viewer) during a batch would give that step mixed tolerances.
   - `rag_doallanimations` runs once a batch (no WorldofSurf doll animates bodies).
