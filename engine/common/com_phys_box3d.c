@@ -1264,6 +1264,13 @@ static void QDECL World_Box3D_RagSetBodyAwake(world_t *world, rbebody_t *bodyptr
 		b3Body_SetAwake(B3RAGBODY(bodyptr), awake ? true : false);
 }
 
+//FTESurf Patch 2279: an old pile body turned static is a collider a new crash cannot wake.
+static void QDECL World_Box3D_RagSetBodyStatic(world_t *world, rbebody_t *bodyptr)
+{
+	if (bodyptr->body)
+		b3Body_SetType(B3RAGBODY(bodyptr), b3_staticBody);
+}
+
 // The shared ragdoll ABI uses 3x4 matrices, including the no-handle path.
 static const float box3d_rag_identity[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
 
@@ -1523,6 +1530,7 @@ static void QDECL World_Box3D_Start(world_t *world)
 	ctx->pub.RagDestroyJoint		= World_Box3D_RagDestroyJoint;
 	ctx->pub.RagSetBodyVelocity		= World_Box3D_RagSetBodyVelocity;	//nettest: throwable ragdolls
 	ctx->pub.RagSetBodyAwake		= World_Box3D_RagSetBodyAwake;		//FTESurf Patch 2273
+	ctx->pub.RagSetBodyStatic		= World_Box3D_RagSetBodyStatic;		//FTESurf Patch 2279
 	ctx->pub.RunFrame				= World_Box3D_Frame;
 	ctx->pub.PushCommand			= World_Box3D_PushCommand;
 	ctx->pub.Trace					= NULL;					//engine null-checks it (ODE leaves it unset too)

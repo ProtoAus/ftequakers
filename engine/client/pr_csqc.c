@@ -101,6 +101,7 @@ extern cvar_t	in_vraim;
 // standard effect cvars/sounds
 extern cvar_t r_explosionlight;
 extern cvar_t r_ragdoll_timescale;	//nettest: client ragdoll slow-mo/freeze (com_mesh.c)
+extern cvar_t r_ragdoll_rate;	//FTESurf Patch 2279: client ragdoll step rate (com_mesh.c)
 extern sfx_t			*cl_sfx_wizhit;
 extern sfx_t			*cl_sfx_knighthit;
 extern sfx_t			*cl_sfx_tink1;
@@ -10246,16 +10247,19 @@ qboolean CSQC_DrawView(void)
 		// The server snapshot clock can stall (or move back when a packet lands).
 		// Local cosmetic rigid bodies advance on the presentation clock instead.
 		// Do not re-time StartFrame/EndFrame, QC thinks, or any network pose.
+		//FTESurf Patch 2279: r_ragdoll_rate steps per second (was a fixed 100). Drawing blends the
+		//last two steps by csqc_ragdoll_fraction, so a lower rate stays smooth at any frame rate.
+		float ragtic = 1.0f / bound(20, r_ragdoll_rate.value, 200);
 		if (!cl.paused)
 			csqc_quake_remainder += bound(0, clframetime, 0.09);
-		while (csqc_quake_remainder >= mintic)
+		while (csqc_quake_remainder >= ragtic)
 		{
 			rag_doallanimations(&csqc_world);
 			rag_captureinterpolation(&csqc_world);
-			csqc_world.rbe->RunFrame(&csqc_world, mintic * max(0, r_ragdoll_timescale.value), 800);
-			csqc_quake_remainder -= mintic;
+			csqc_world.rbe->RunFrame(&csqc_world, ragtic * max(0, r_ragdoll_timescale.value), 800);
+			csqc_quake_remainder -= ragtic;
 		}
-		csqc_ragdoll_fraction = csqc_quake_remainder / mintic;
+		csqc_ragdoll_fraction = csqc_quake_remainder / ragtic;
 	}
 #endif
 

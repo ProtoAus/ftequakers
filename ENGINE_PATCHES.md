@@ -1,5 +1,23 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2279 — Ragdoll CPU: a step-rate setting and solid old pile bodies
+
+**Problem.** Lex asked how to set the Quake crash ragdolls' CPU cost (substeps, a lower tick rate, threads). The client step was a fixed 100 Hz (`mintic` in CSQC_DrawView). With `cl_quake_pileup 1`, a new crash landing on a pile wakes every body in it, because a pile is one touching contact island. Rig (16 crashes into one wall, 13 scenes kept, 13 Box3D bodies each, 1 thread, 4 substeps): 169 of 202 bodies awake for 2-3 s after each crash at 2.28 ms per step, about 23% of one core. Each new scene added about 13 bodies and 0.0135 ms per step.
+
+**Change.**
+- `r_ragdoll_rate` (default 100, 20 to 200, saved): steps per second for the Quake-physics CSQC world (`csqc_quake_physics`). `csqc_ragdoll_fraction` already blends the last two steps, so lower rates still draw smoothly. The ODE/other path keeps its own fixed tick.
+- `skel_ragupdate(ent, "freeze", 0)`: every body of the doll becomes `b3_staticBody`. It still collides, but it never moves, wakes or joins an island. Returns 1, or 0 without a doll or backend support. New appended, nullable `rigidbodyengine_t.RagSetBodyStatic` (Box3D: `b3Body_SetType`; ODE leaves it NULL).
+- WorldofSurf's pile turns settled scenes older than the newest `cl_quake_pileup_live` (default 4) solid. It checks for `r_ragdoll_rate` first, so older engines skip it.
+
+**Verified.** Linux, headless rig, 16 crashes into one wall per arm, `physics_box3d_debug 1` samples (one step's profile a second). Another session's rig ran beside these arms, so treat absolute times as indicative and ratios as the result. Main-thread time per step with 120-179 bodies awake:
+- baseline 2.00 ms (200 ms per second);
+- `r_ragdoll_rate 50`: 1.88 ms (94 ms/s);
+- `physics_box3d_substeps 2`: 1.30 ms;
+- `physics_box3d_threads 4`: 0.94 ms (1-59 awake: 0.28 against 0.35).
+- Freeze (live 4): at most 65 of 176 bodies awake; worst step 1.13 ms against 2.18 ms with 143 awake in the same build at `cl_quake_pileup_live 16`; mean per awake second 75 against 123 ms.
+
+No instability and no pile body retired. Every doll that went active joined the pile; 11 to 16 of each arm's 16 runs qualified as crashes, since a run blocked by the heap does not hit the wall hard. The P2273 engine (09bf2662) running the new csprogs printed no "Unsupported command" lines and solidified nothing. No new compiler warnings. Not covered: Windows, Vulkan, a remote player's crash landing on a solid pile.
+
 ## Patch 2276 — Speed blur (r_speedblur, OpenGL)
 
 **Problem.** A player asked for motion blur for the sense of speed at 1500-4000 u/s. Lex: it should look good, but it must not cost a competitive surfer frames, and he did not know how modern motion blur works. The engine's `gl_motionblur` blends the previous frame in: it ghosts (reads as input lag), smears mouse turns and changes with the frame rate.

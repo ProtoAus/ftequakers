@@ -2110,6 +2110,18 @@ static void skel_ragedit(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals
 			G_FLOAT(OFS_RETURN) = 1;
 			return;
 		}
+		//FTESurf Patch 2279: `freeze` = turn a settled doll's bodies static for good. Others still land on
+		//it, but a new crash no longer wakes it, so it costs nothing while the newer bodies settle.
+		else if (!stricmp(cmd, "freeze"))
+		{
+			int i;
+			if (!sko->doll || !sko->world->rbe->RagSetBodyStatic)
+				return;
+			for (i = 0; i < sko->numbodies; i++)
+				sko->world->rbe->RagSetBodyStatic(sko->world, &sko->body[i].odebody);
+			G_FLOAT(OFS_RETURN) = 1;
+			return;
+		}
 		else if (!stricmp(cmd, "animatebody"))
 		{
 			int body;

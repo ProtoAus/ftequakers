@@ -207,6 +207,8 @@ typedef struct
 	void (QDECL *RagSetBodyVelocity)(struct world_s *world, rbebody_t *bodyptr, vec3_t linvel, vec3_t avel);
 	//FTESurf Patch 2273: sleep or wake a ragdoll body (Box3D sleeps its whole contact island). Appended; may be NULL.
 	void (QDECL *RagSetBodyAwake)(struct world_s *world, rbebody_t *bodyptr, qboolean awake);
+	//FTESurf Patch 2279: make a ragdoll body static (still collides, never moves or wakes). Appended; may be NULL.
+	void (QDECL *RagSetBodyStatic)(struct world_s *world, rbebody_t *bodyptr);
 } rigidbodyengine_t;
 #endif
 
