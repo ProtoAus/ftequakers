@@ -1098,30 +1098,30 @@ LRESULT CALLBACK LowLevelKeyboardProc (INT nCode, WPARAM wParam, LPARAM lParam)
 		//Trap the Left Windowskey
 			if (pkbhs->vkCode == VK_SNAPSHOT)
 			{
-				if (!INS_HookKeyBlocks(pkbhs->flags, !(pkbhs->flags & LLKHF_UP), K_PRINTSCREEN))	//FTESurf Patch 1576
-					IN_KeyEvent (0, !(pkbhs->flags & LLKHF_UP), K_PRINTSCREEN, 0);
+				INS_HookKeySource(pkbhs->flags);	//FTESurf Patch 1576/2289: counted, never dropped
+				IN_KeyEvent (0, !(pkbhs->flags & LLKHF_UP), K_PRINTSCREEN, 0);
 				return 1;
 			}
 			if (sys_disableWinKeys.ival)
 			{
 				if (pkbhs->vkCode == VK_LWIN)
 				{
-					if (!INS_HookKeyBlocks(pkbhs->flags, !(pkbhs->flags & LLKHF_UP), K_LWIN))
-						IN_KeyEvent (0, !(pkbhs->flags & LLKHF_UP), K_LWIN, 0);
+					INS_HookKeySource(pkbhs->flags);
+					IN_KeyEvent (0, !(pkbhs->flags & LLKHF_UP), K_LWIN, 0);
 					return 1;
 				}
 			//Trap the Right Windowskey
 				if (pkbhs->vkCode == VK_RWIN)
 				{
-					if (!INS_HookKeyBlocks(pkbhs->flags, !(pkbhs->flags & LLKHF_UP), K_RWIN))
-						IN_KeyEvent(0, !(pkbhs->flags & LLKHF_UP), K_RWIN, 0);
+					INS_HookKeySource(pkbhs->flags);
+					IN_KeyEvent(0, !(pkbhs->flags & LLKHF_UP), K_RWIN, 0);
 					return 1;
 				}
 			//Trap the Application Key (what a pointless key)
 				if (pkbhs->vkCode == VK_APPS)
 				{
-					if (!INS_HookKeyBlocks(pkbhs->flags, !(pkbhs->flags & LLKHF_UP), K_APP))
-						IN_KeyEvent (0, !(pkbhs->flags & LLKHF_UP), K_APP, 0);
+					INS_HookKeySource(pkbhs->flags);
+					IN_KeyEvent (0, !(pkbhs->flags & LLKHF_UP), K_APP, 0);
 					return 1;
 				}
 			}
@@ -5141,7 +5141,7 @@ int WINAPI WinMain (HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLin
 					if (old)
 					{
 						COPYDATASTRUCT cds;
-						cds.dwData = 0xdeadf11eu;
+						cds.dwData = FS_COPYDATA_OWN;
 						cds.cbData = strlen(qtvfile);
 						cds.lpData = (void*)qtvfile;
 						if (SendMessage(old, WM_COPYDATA, (WPARAM)GetDesktopWindow(), (LPARAM)&cds))

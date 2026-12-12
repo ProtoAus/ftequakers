@@ -181,7 +181,9 @@ TWO COUNTERS, BECAUSE THEY ARE TWO FINDINGS AND COLLAPSING THEM WOULD ACCUSE.
 
   in_raw_injected  a report with NO DEVICE HANDLE AT ALL (hDevice == NULL).  That is
                    what the OS hands us for synthesized input -- SendInput and the
-                   journal-playback hooks -- and there is no innocent reading of it.
+                   journal-playback hooks.  (Patch 2289: in_win.c takes or refuses
+                   such reports by its own rules, and this counts the ones whose
+                   motion was refused.  X11 counts XTEST reports.)
 
   in_raw_unenum    a report carrying a REAL handle that is not in our table.  A mouse
                    plugged in after INS_RawInput_Init enumerated, or a Terminal Services
@@ -199,12 +201,9 @@ WHAT THIS DOES NOT PROVE, and the limits are larger than the counter.
   - It says the injection was REJECTED, not that it was attempted and succeeded.  These
     events did not reach the view; that is the whole reason they are countable.  A
     non-zero count is evidence of an attempt that FAILED.
-  - It is blind to the two holes that are actually open.  Injected mouse BUTTONS still
-    arrive as legacy WM_*BUTTONDOWN, which in_win.c keeps deliberately (the comment at
-    the RIDEV_NOLEGACY line says click-state tracking needs them), and with
-    in_rawinput_keyboard 0 every keystroke is legacy.  Neither path passes through the
-    handle check, so neither is counted here.  This counter watches the door that is
-    shut, not the two that are open.
+  - It does not count buttons, wheel turns or keys: since Patch 2289 those are taken
+    from any source, and what no enumerated device reported is counted by kind in
+    in_raw_src (the journal's 'src' record).
   - A hardware replay device (Arduino/Pico/KMBox) enumerates as a genuine mouse and is
     counted as neither.  It is indistinguishable here by construction.
 
@@ -228,15 +227,23 @@ int in_raw_touchpad = -1;
 int in_raw_padreports = -1;	/*Patch 468: reports from the digitizer collection itself -- what armed the window*/
 int in_raw_padrelease = -1;	/*Patch 468: handle-less reports accepted OUTSIDE the window as a release of a pad-pressed button, stripped to that*/
 int in_rawpads_live = -1;	/*Patch 468: digitizer collections bound at raw-input init, for the header*/
-/*FTESurf Patch 2289: handle-less reports refused while a precision touchpad had just reported contact and
-  in_rawinput_touchpad is 0.  Counted here, apart from injected (in_raw_injected and the in-band count built
-  from it).  Journal only ('po'); -1 = this backend does not count.*/
+/*FTESurf Patch 2289: handle-less reports refused while a precision touchpad had just reported contact: all of
+  them while in_rawinput_touchpad is 0, and with it on, the motion of those that arrive while a present mouse has
+  moved.  Counted here, apart from injected (in_raw_injected and the in-band count built from it).  Journal only
+  ('po'); -1 = this backend does not count.*/
 int in_raw_padoff = -1;
 /*FTESurf Patch 2289: whether the backend's raw mouse path is available, for backends whose device count can
   drop to 0 mid-session without the input path changing (X11: XInput2 raw events selected; Wayland:
   relative-pointer and pointer-constraints bound).  -1 = not reported, and then in_rawmice publishes
   in_rawmice_live, the device count, as before.  The journal header keeps the count either way.*/
 int in_rawpath_live = -1;
+/*FTESurf Patch 2289: input the game took that no enumerated device reported, by kind: key messages and app
+  commands, click and wheel messages (those Windows did not report as hardware), raw mouse reports with no device
+  handle taken for their buttons/wheel and for their motion, touch screen messages.  in_raw_srcfrom: the sources
+  seen since the last 'src' line.  The backend copies them here on the main thread; -1 = it does not count.*/
+#define IN_SRC_KINDS 5
+int in_raw_src[IN_SRC_KINDS] = {-1, -1, -1, -1, -1};
+int in_raw_srcfrom;
 
 /*FTESurf Patch 307: THE BUTTON THAT GOT THROUGH.
 
@@ -244,13 +251,12 @@ Patch 306 counts reports raw input REJECTED.  This counts one that it ACCEPTED w
 being able to corroborate, and that difference is the whole point: nothing 306 counts
 reached the game, while every one of these became a real K_MOUSE1..5 and was acted on.
 
-THE HOLE, and it is in shipped code rather than hypothetical.  in_win.c registers mouse
-raw input with dwFlags 0 -- RIDEV_NOLEGACY is written out and deliberately not used --
-so legacy WM_*BUTTONDOWN still flows alongside WM_INPUT.  An injected click's WM_INPUT
-is dropped at the hDevice check, which sits BEFORE the button stamping, so
-rawbuttondown[] is never set and rawbuttontime[] stays stale; INS_MouseEvent's dedupe
-then sees a legacy press that raw did not account for and passes it through as genuine.
-That is enough for scroll-bhop, for jump timing, and for the gate the sample cheat uses.
+WHERE THEY COME FROM.  While legacy mouse messages flow (the mouse free, or
+in_rawinput_nolegacy 0), WM_*BUTTONDOWN arrives alongside WM_INPUT, and a press raw input
+did not stamp -- another program's click, whose handle-less WM_INPUT is not taken while
+the legacy message carries it -- passes INS_MouseEvent's dedupe as uncorroborated.  (Since
+Patch 1576 in_rawinput_nolegacy is on by default, so while the mouse is grabbed there are
+no legacy button messages; Patch 2289 takes such a click from its raw report instead.)
 
 WHY THE LEGACY PATH CANNOT SIMPLY BE CLOSED, measured and written down in this tree
 before this patch existed (see the essay on the dedupe in INS_MouseEvent): a Windows
@@ -261,8 +267,8 @@ a finger is on the pad, the pad's taps become raw presses, and this count no lon
 includes them).  Closing
 the path costs those users every mouse button, for taps and for press-and-hold alike, and
 it presents as a dead hit-test rather than as missing input -- which is what made it hard
-to find the first time.  So the block is real but it is a TRADE, and it ships as an
-opt-in cvar rather than as a new default.
+to find the first time.  (Since Patch 1576 suppression is the default while grabbed, and
+Patch 468's raw path carries the pad's taps while in_rawinput_touchpad is 1.)
 
 WHICH MAKES COUNTING THE PRIMARY DEFENCE HERE, not the consolation prize.  The count is
 only ambiguous on a machine that has a non-RIM_TYPEMOUSE pointer.  The Patch 303 device
@@ -293,7 +299,7 @@ int in_raw_keytime[2][IN_KEYTIME_BUCKETS];	/*Patch 1594: see in_win.c's rawkey_u
 int in_raw_keyupalone;
 int in_raw_keylegfirst[2];
 int in_raw_keyrawalone;
-int in_raw_keydropped = -1;	/*Patch 1576: key presses in_keyguard dropped; -1 = this backend has no guard*/
+int in_raw_keydropped = -1;	/*Patch 1576: key presses in_keyguard dropped (none since Patch 2289: 'src' counts keys); -1 = this backend has no guard*/
 int in_rawkbd_observe = -1;
 int in_rawkbd_observechanges;
 
@@ -387,7 +393,7 @@ static const char *in_jrn_inputcvars[] =
 	"m_accel_style", "m_accel_power", "m_accel_offset", "m_accel_senscap",
 	"m_forcewheel", "m_forcewheel_threshold",	/*turn wheel motion into keypresses*/
 	"in_rawinput_touchpad",		/*Patch 468: whether handle-less reports become counts on a touchpad laptop*/
-	"in_keyguard",				/*Patch 1576: whether keys other programs send are dropped ("kd" counts them)*/
+	"in_keyguard",				/*Patch 1576: whether key sources are checked (Patch 2289: counted in 'src', not dropped)*/
 	/*Found by the red-team pass over this patch, all three invisible until now:*/
 	"leftisright",				/*r_xflip.  renderer.c declares it `cvar_t r_xflip =
 							  CVAR("leftisright", ...)`, so the C identifier and the
@@ -1024,7 +1030,8 @@ rule FTESURF-REC 3 and FTESURF-VIEW already follow.  Then:
 	                        An annotation, not an event; rel <= acc on every line.
 	po <dt> <n>             Patch 2289, dt always 0.  Handle-less reports refused
 	                        because a precision touchpad had just reported contact
-	                        while in_rawinput_touchpad is 0, since the last such
+	                        (while in_rawinput_touchpad is 0, or for their motion
+	                        while a present mouse has moved), since the last such
 	                        line.  Counted apart from injected: not in 'i'.
 	dev+ <dt> <abs> <type> <devid> <count> "<name>"
 	dev- <dt> <abs> <type> <devid> <count> "<name>"
@@ -1042,6 +1049,20 @@ rule FTESURF-REC 3 and FTESURF-VIEW already follow.  Then:
 	                        were dropped since the last such line (more than 32
 	                        inside one frame filled the hand-off ring), so the
 	                        'dev+'/'dev-' lines around it are incomplete.
+	src <dt> <keys> <pointer> <rawbtn> <rawmove> <touch> <from>
+	                        Patch 2289, dt always 0.  Input taken since the last
+	                        such line that no enumerated device reported: key
+	                        messages and app commands, click and wheel messages
+	                        (both only those Windows did not report as hardware,
+	                        counted while in_guard_live has bit 4 / bit 1), raw
+	                        mouse reports with no device handle taken for their
+	                        buttons or wheel and for their motion (on the
+	                        `synthetic` device), and touch screen messages (all
+	                        of them, their source in <from> while bit 1 is set).
+	                        from: the sources seen since the last such line,
+	                        bits 1 posted, 2 another program, 4 the system,
+	                        8 sent from another thread, 16 the keyboard hook's
+	                        injected flag, 32 no device handle, 64 another value.
 	# <dt> <text>           a note from the gamecode (save/load marks)
 	! <dt> <n>              n events were lost by the ring BEFORE this point
 	truncated <dt>          the cap was hit; nothing after this exists
@@ -1051,7 +1072,11 @@ rule FTESURF-REC 3 and FTESURF-VIEW already follow.  Then:
 	                        missing field is "not counted", never 0.
 	dev <type> <devid> "<name>"   Patch 303, in the header; `devmap` repeats it
 	                        before `end`.  type: keyboard, mouse, joy, or
-	                        touchpad (Patch 468: the synthesised motion's device).
+	                        touchpad (Patch 468: the synthesised motion's device),
+	                        or synthetic (Patch 2289: raw mouse reports with no
+	                        device handle, listed once one has been taken; with
+	                        in_rawinput_keyboard 1 their keyboard reports are
+	                        `keyboard <devid> "nohandle"`, likewise).
 	                        Both list the devices present at that moment
 	                        (Patch 2289: a device that has left is not listed).
 
@@ -1119,6 +1144,7 @@ static int			in_jrn_prbase, in_jrn_prreported;			/*...and the digitizer reports 
 static int			in_jrn_prlreported;							/*...and the releases admitted outside it (no trailer total: bounded by acc per line)*/
 static int			in_jrn_poreported;							/*Patch 2289: touchpad reports refused while it is off, caught up*/
 static unsigned int	in_jrn_dlreported;							/*Patch 2289: device changes the ring lost, caught up ('dev!')*/
+static int			in_jrn_srcreported[IN_SRC_KINDS];			/*Patch 2289: in_raw_src, caught up*/
 static int			in_jrn_nolegacyreported;					/*Patch 307: the last effective suppression state written*/
 /*Patch 310: the render-integrity cvars, resolved ONCE at begin.  Caching the
   pointers is what makes the per-frame poll free -- a Cvar_FindVar per cvar per
@@ -1765,6 +1791,27 @@ static void IN_Journal_KeyTimes(void)
 		IN_Journal_Raw(line);
 }
 
+/*FTESurf Patch 2289: 'src <keys> <pointer> <rawbtn> <rawmove> <touch> <from>', dt 0 like 'kd', deltas of
+  in_raw_src since the last one, when any moved (the format block).  From IN_Journal_Keys, so at its three places.*/
+static void IN_Journal_Sources(void)
+{
+	char tail[96];
+	int k, v, d[IN_SRC_KINDS], any = 0;
+
+	for (k = 0; k < IN_SRC_KINDS; k++)
+	{
+		v = (in_raw_src[k] < 0) ? 0 : in_raw_src[k];
+		d[k] = (v > in_jrn_srcreported[k]) ? v - in_jrn_srcreported[k] : 0;
+		in_jrn_srcreported[k] = v;
+		any |= d[k];
+	}
+	if (!any)
+		return;
+	Q_snprintfz(tail, sizeof(tail), "%i %i %i %i %i %i", d[0], d[1], d[2], d[3], d[4], in_raw_srcfrom);
+	in_raw_srcfrom = 0;
+	IN_Journal_Line(in_jrn_last, "src", tail);
+}
+
 /*Patch 1424: 'o <kbdobserve>' when observation started or stopped (even off and on again
   between two calls), then 'y <legacykeys> <nohandle>', deltas, when either moved.  A press
   is decided when a raw down matches it or RAWKEY_WINDOW expires, so a 'y' trails its '+'.
@@ -1777,6 +1824,7 @@ static void IN_Journal_Keys(void)
 
 	if (!in_jrn_buf || in_jrn_full)
 		return;
+	IN_Journal_Sources();	/*Patch 2289*/
 	if (in_rawkbd_observechanges != in_jrn_obsreported)
 	{
 		in_jrn_obsreported = in_rawkbd_observechanges;
@@ -1784,7 +1832,7 @@ static void IN_Journal_Keys(void)
 		IN_Journal_Line(in_jrn_last, "o", tail);
 	}
 	/*Patch 1576: 'kd <n>', dt 0, presses the key guard dropped since the last one (a held key's
-	  repeats count once).  The guard takes them out of the observer's pending set, so 'y' is only
+	  repeats count once; none since Patch 2289, which counts keys in 'src').  The guard takes them out of the observer's pending set, so 'y' is only
 	  what reached the game.*/
 	kd = in_raw_keydropped;	//once: the window thread increments it
 	if (kd > in_jrn_kdreported)
@@ -2733,6 +2781,12 @@ static void IN_JournalBegin_f(void)
 	in_jrn_prlreported = (in_raw_padrelease < 0) ? 0 : in_raw_padrelease;
 	in_jrn_poreported = (in_raw_padoff < 0) ? 0 : in_raw_padoff;	/*Patch 2289*/
 	in_jrn_dlreported = in_devchg_lost;	/*Patch 2289*/
+	{	/*Patch 2289*/
+		int k;
+		for (k = 0; k < IN_SRC_KINDS; k++)
+			in_jrn_srcreported[k] = (in_raw_src[k] < 0) ? 0 : in_raw_src[k];
+		in_raw_srcfrom = 0;
+	}
 	/*Patch 307: the header carries the state at begin, so only CHANGES from it are
 	  worth a line.  Seeding from the live value means a run that never alt-tabs
 	  writes no 'g' record at all.*/

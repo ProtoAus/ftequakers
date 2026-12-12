@@ -1372,7 +1372,7 @@ extern	int in_raw_touchpad;	/*Patch 468: handle-less reports ACCEPTED on a preci
 extern	int in_raw_padreports;	/*Patch 468: reports from the digitizer collection -- what armed the window*/
 extern	int in_raw_padrelease;	/*Patch 468: releases of pad-pressed buttons admitted outside the window, stripped to that*/
 extern	int in_rawpads_live;	/*Patch 468: precision touchpad digitizer collections raw input bound (-1 not reported)*/
-extern	int in_raw_padoff;		/*Patch 2289: handle-less reports refused inside the touchpad window while the touchpad is off -- counted apart from injected*/
+extern	int in_raw_padoff;		/*Patch 2289: handle-less reports refused inside the touchpad window (the touchpad off, or their motion while a present mouse has moved) -- counted apart from injected*/
 extern	int in_rawpath_live;	/*Patch 2289: the backend's raw mouse path is available (1/0), -1 = publish in_rawmice_live instead*/
 void IN_DeviceChange(qboolean added, const char *type, unsigned int devid, int count, const char *name);	/*Patch 2289: 'dev+'/'dev-'*/
 extern	int in_raw_nolegacy_live;	/*Patch 307: whether legacy mouse messages are ACTUALLY suppressed right now (-1 unknown)*/

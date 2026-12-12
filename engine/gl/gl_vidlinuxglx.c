@@ -1434,7 +1434,7 @@ static struct
 			float old;
 		} axis[2]; //the meaning of any other axis is unknown. beware that they DO happen.
 		qboolean abs;
-		qboolean xtest;	//Patch 387: an XTEST slave -- synthesized input, rejected
+		qboolean xtest;	//Patch 387: an XTEST slave -- synthesized input, counted in in_raw_injected (taken since Patch 2289)
 		qboolean known;	//Patch 387: classified against the live device; cleared on hierarchy change
 	} *deviceinfo;
 	int nextqdev;
@@ -1444,7 +1444,7 @@ static struct
 	XIDeviceInfo *(*pXIQueryDevice)(Display *dpy, int deviceid, int *ndevices_return);
 	void (*pXIFreeDeviceInfo)(XIDeviceInfo *info);
 } xi2;
-//Patch 387: Xext/xtest.c posts core XTEST requests (xdotool) on "<master> XTEST pointer"; only those are caught by name. A real device borrowing the name only gets itself rejected.
+//Patch 387: Xext/xtest.c posts core XTEST requests on "<master> XTEST pointer"; a device with that name is classed xtest.
 static qboolean XI2_IsXTest(const char *n)
 {
 	size_t l = n?strlen(n):0;
@@ -1573,6 +1573,7 @@ static qboolean XI2_Init(void)
 //slave pointers; core/DGA: 0, OS-summed and OS-accelerated. Every cached id is reclassified, so a
 //reused id (xinput create-master) cannot keep a stale "mouse". Keys are core KeyPress: rawkbd 0.
 static qboolean x11_relseen;	//Patch 2289: a relative slave pointer has been listed since the display opened
+static qboolean x11_realmoved;	//Patch 2289: a non-XTEST slave has sent raw motion since the display opened
 static void X11_PublishGrant(void)
 {
 	int n = 0, i, devs;
@@ -2974,12 +2975,10 @@ static void GetEvent(void)
 						if (raw->sourceid != raw->deviceid)
 							break;	//ignore master devices to avoid dupes. (Patch 387: break, so XFreeEventData runs)
 						devi = XI2_GetDeviceInfo(raw->sourceid);
-						if (devi->xtest || !devi->known)
-						{	//Patch 387: X11's SendInput, rejected before it can take a qdev. !known = the device is already gone: dropped uncounted.
-							if (devi->xtest && in_raw_injected >= 0)
-								in_raw_injected++;
-							break;
-						}
+						if (!devi->known)
+							break;	//Patch 387: the device is already gone: dropped uncounted
+						if (devi->xtest && in_raw_injected >= 0)
+							in_raw_injected++;	//Patch 387: X11's SendInput (Barrier, Input Leap, xdotool); Patch 2289: counted and taken
 						qdev = &devi->qdev;
 						if (*qdev == DEVID_UNSET)
 							*qdev = xi2.nextqdev++;
@@ -3016,12 +3015,12 @@ static void GetEvent(void)
 						if (raw->sourceid != raw->deviceid)
 							break;	//ignore master devices to avoid dupes (we have our own device remapping stuff which should be slightly more friendly).
 						dev = XI2_GetDeviceInfo(raw->sourceid);
-						if (dev->xtest || !dev->known)
-						{	//Patch 387: as for buttons above
-							if (dev->xtest && in_raw_injected >= 0)
-								in_raw_injected++;
-							break;
-						}
+						if (!dev->known)
+							break;	//Patch 387: as for buttons above
+						if (dev->xtest && in_raw_injected >= 0)
+							in_raw_injected++;
+						if (dev->xtest && !dev->abs && x11_realmoved)
+							break;	//Patch 2289: once another pointer has moved, XTEST motion is counted and not taken
 						if (dev->qdev == DEVID_UNSET)
 							dev->qdev = xi2.nextqdev++;
 						val = raw->valuators.values;
@@ -3034,6 +3033,8 @@ static void GetEvent(void)
 							{
 								if (i == 0) axis[0] = *raw_val;
 								if (i == 1) axis[1] = *raw_val;
+								if (i < 2 && !dev->xtest)
+									x11_realmoved = true;	//Patch 2289: x or y, not a scroll valuator
 								val++;
 								raw_val++;
 							}
@@ -3186,7 +3187,7 @@ static void GetEvent(void)
 		break;
 
 	case ButtonRelease:
-		//Patch 387: as ButtonPress -- XI_RawButtonRelease carries it (an XTEST one is rejected there) --
+		//Patch 387: as ButtonPress -- XI_RawButtonRelease carries it --
 		//unless the press itself came through here (ungrabbed), or its devid-0 key would stay held.
 		if (x11_input_method == XIM_XI2 && mouse_grabbed && !(event.xbutton.button < 32 && (x11_corepressed & (1u<<event.xbutton.button))))
 			break;
@@ -3622,7 +3623,7 @@ static void GLVID_Shutdown(void)
 	x11_input_method = XIM_ORIG;	//Patch 387: the grant dies with the display, as in_win.c
 	in_rawmice_live = 0;
 	in_rawpath_live = 0;	//Patch 2289
-	x11_relseen = false;
+	x11_relseen = x11_realmoved = false;
 	in_rawkbd_live = 0;
 }
 

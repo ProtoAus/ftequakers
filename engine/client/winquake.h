@@ -131,10 +131,12 @@ void INS_UpdateGrabs(int fullscreen, int activeapp);
 void INS_RestoreOriginalMouseState (void);
 void INS_SetQuakeMouseState (void);
 void INS_MouseEvent (int mstate);
-qboolean INS_PointerGuardBlocks(int changed);	//FTESurf Patch 1576
-qboolean INS_HookKeyBlocks(unsigned int llflags, qboolean down, int qkey);
+void INS_PointerSource(int changed);	//FTESurf Patch 1576: counts a click/wheel another program sent (Patch 2289: never drops it)
+qboolean INS_LegacyWheel(void);	//FTESurf Patch 2289: false = a WM_MOUSEWHEEL the raw path already took
+void INS_HookKeySource(unsigned int llflags);
 extern int in_extcommands, in_qcdebugged;
-qboolean INS_TouchAllowed(void);
+#define FS_COPYDATA_OWN 0xdeadf11eu	//FTESurf Patch 2289: WM_COPYDATA dwData of sys_win.c's second instance handing over its file or URL
+int INS_TouchAllowed(void);	//FTESurf Patch 2289: 0 touch is off, 1 taps only, 2 taps and motion
 void INS_MouseActivateClick (int buttons);
 void INS_RawInput_Read(HANDLE in_device_handle);
 void INS_RawInput_DeviceChange(WPARAM wParam, HANDLE device);	//FTESurf Patch 2289: WM_INPUT_DEVICE_CHANGE

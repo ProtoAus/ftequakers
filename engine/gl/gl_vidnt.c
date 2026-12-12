@@ -3007,7 +3007,8 @@ static void Win_Touch_Event(int points, HTOUCHINPUT ti)
 	float sz;
 	int i;
 	TOUCHINPUT *inputs, *input;
-	if (!INS_TouchAllowed())
+	int allowed = INS_TouchAllowed();
+	if (!allowed)
 	{	//FTESurf Patch 1576: touch is off with the touchpad
 		pCloseTouchInputHandle(ti);
 		return;
@@ -3028,7 +3029,8 @@ static void Win_Touch_Event(int points, HTOUCHINPUT ti)
 				//the web seems to imply that the ids should be low values, <16 or so. hurrah.
 
 				//movement *then* buttons. this should ensure that the cursor is positioned correctly.
-				IN_MouseMove(id, true, input->x/100.0f, input->y/100.0f, 0, sz);
+				if (allowed > 1)	//FTESurf Patch 2289: taps only while a present mouse has moved (INS_TouchAllowed)
+					IN_MouseMove(id, true, input->x/100.0f, input->y/100.0f, 0, sz);
 
 				if (input->dwFlags & TOUCHEVENTF_DOWN)
 					IN_KeyEvent(id, true, K_MOUSE1, 0);
@@ -3043,6 +3045,7 @@ static void Win_Touch_Event(int points, HTOUCHINPUT ti)
 }
 
 #ifdef WTHREAD
+static char copydata_own;	//FTESurf Patch 2289: MainThreadWndProc's ctx for a WM_COPYDATA carrying FS_COPYDATA_OWN
 //runs on the main/render thread, forwarded from the worker thread.
 //these events are the ones that would cause race conditions, but need to be able to cope with a little bit of a delay (and shouldn't need to trigger other window messages, as that would cause other races).
 void MainThreadWndProc(void *ctx, void *data, size_t msg, size_t ex)
@@ -3050,7 +3053,10 @@ void MainThreadWndProc(void *ctx, void *data, size_t msg, size_t ex)
 	switch(msg)
 	{
 	case WM_COPYDATA:
-		in_extcommands++;	//FTESurf Patch 1576: another program's request is a guard lapse
+		if (ctx != &copydata_own)
+			in_extcommands++;	//FTESurf Patch 1576: another program's request is a lapse; Patch 2289: not the game's own handoff
+		else
+			IN_Journal_Note("own file or URL handoff from a second instance");	//FTESurf Patch 2289: on record ('#'), not a lapse
 		Host_RunFile(data, ex, NULL);
 		Z_Free(data);
 		break;
@@ -3152,8 +3158,13 @@ static LONG WINAPI GLMainWndProc (
 			{
 				COPYDATASTRUCT *cds = (COPYDATASTRUCT*)lParam;
 #ifdef WTHREAD
-				COM_AddWork(WG_MAIN, MainThreadWndProc, NULL, memcpy(Z_Malloc(cds->cbData), cds->lpData, cds->cbData), uMsg, cds->cbData);
+				COM_AddWork(WG_MAIN, MainThreadWndProc, (cds->dwData == FS_COPYDATA_OWN) ? &copydata_own : NULL,
+					memcpy(Z_Malloc(cds->cbData), cds->lpData, cds->cbData), uMsg, cds->cbData);
 #else
+				if (cds->dwData != FS_COPYDATA_OWN)
+					in_extcommands++;	//FTESurf Patch 2289: as MainThreadWndProc
+				else
+					IN_Journal_Note("own file or URL handoff from a second instance");
 				Host_RunFile(cds->lpData, cds->cbData, NULL);
 #endif
 				lRet = 1;
@@ -3310,8 +3321,9 @@ static LONG WINAPI GLMainWndProc (
 		// Its delta is either positive or neg, and we generate the proper
 		// Event.
 		case WM_MOUSEWHEEL:
-			if (!vid_initializing && !INS_PointerGuardBlocks(1))	//FTESurf Patch 1576
+			if (!vid_initializing && INS_LegacyWheel())	//FTESurf Patch 2289: not the raw path's copy
 			{
+				INS_PointerSource(1);	//FTESurf Patch 1576: counted, never dropped (Patch 2289)
 				if ((short) HIWORD(wParam&0xffffffff) > 0)
 				{
 					IN_KeyEvent(0, true, K_MWHEELUP, 0);
