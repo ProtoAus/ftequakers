@@ -65,7 +65,7 @@ cvar_t	cl_disconnectreason = CVARAFD("_cl_disconnectreason", "", /*q3*/"com_erro
 cvar_t	cl_pure		= CVARD("cl_pure", "0", "0=standard quake rules.\n1=clients should prefer files within packages present on the server.\n2=clients should use *only* files within packages present on the server.\nDue to quake 1.01/1.06 differences, a setting of 2 is only reliable with total conversions.\nIf sv_pure is set, the client will prefer the highest value set.");
 cvar_t	cl_sbar		= CVARFC("cl_sbar", "0", CVAR_ARCHIVE, CL_Sbar_Callback);
 cvar_t	cl_hudswap	= CVARF("cl_hudswap", "0", CVAR_ARCHIVE);
-cvar_t	cl_maxfps	= CVARFD("cl_maxfps", "250", CVAR_ARCHIVE, "Sets the maximum allowed framerate. If you're using vsync or want to uncap framerates entirely then you should probably set this to 0. Set cl_yieldcpu 0 if you're trying to benchmark. During your own run (from its start zone) with the Source movement module, a cap under its tick rate (1/pm_ticrate: 66.67 surf, 100 bhop) is raised to it (FTESurf Patch 1472, 2290), unless the server runs sv_cheats 1 (Patch 1936); with cl_tickinput on a server that allows it (Patch 2275: one command per tick at any frame rate) the floor is 10.");
+cvar_t	cl_maxfps	= CVARFD("cl_maxfps", "250", CVAR_ARCHIVE, "Sets the maximum allowed framerate. If you're using vsync or want to uncap framerates entirely then you should probably set this to 0. Set cl_yieldcpu 0 if you're trying to benchmark. While playing with the Source movement module (focused, not spectating, or during your own run), a cap under its tick rate (1/pm_ticrate: 66.67 surf, 100 bhop) is raised to it (FTESurf Patch 1472, 2290), unless the server runs sv_cheats 1 (Patch 1936); with cl_tickinput on a server that allows it (Patch 2275: one command per tick at any frame rate) the floor is 10.");
 //nettest: set to 1 by the engine when the user launched STRAIGHT into a game (+connect / +map / a demo) so
 //MenuQC's m_init can SKIP the menu backdrop (whose own `map` would otherwise clobber the launch command).
 //Must be a REGISTERED cvar (not a Cvar_Get/USERCREATED one) so it survives the post-CL_Init usercreated-cvar
@@ -7684,15 +7684,21 @@ qboolean CL_ServerSvCheats(void)	//Patch 1938: r_latewarp.c's test cvars ask it 
 //Patch 2275: cl_tickinput gives every tick its own command at any frame rate (CL_TickSlotCmd), and lowers it to 10,
 //or to 32 command slots a frame for tiny AG slots: past either a frame's extra time is dropped and the run clock
 //falls behind.
-//Patch 2290: the tick-rate floor only while the player's own run is armed, timed or recorded (CL_FPSFloorRun), so the
-//start-zone exit and the first round trip are floored too; menus, idle, spectating and minimized outside a run keep
-//the player's caps. cl_tickinput's low floor stays (CL_SendCmd's 32 slots).
+//Patch 2290: the tick-rate floor while the player's own run is armed, timed or recorded, or the focused window shows
+//the game (CL_FPSFloorRun); unfocused, minimized or spectating outside a run keep the player's caps. cl_tickinput's
+//low floor stays (CL_SendCmd's 32 slots).
 static qboolean CL_FPSFloorRun(void)
 {	//an engine spectator sees the tracked player's stats; else WorldofSurf's STAT_FS_SPEC (103: watching someone),
 	//STAT_FS_TIMERSTATE (52) TS_ARMED (1: in the start zone) or TS_RUNNING (2), and STAT_FS_TIMERFLAGS (57)
 	//TF_RECORDING (2), as r_latewarp.c reads it
 	const float *st = cl.playerview[0].statsf;
-	return !cl.playerview[0].spectator && !st[103] && (st[52] == 1 || st[52] == 2 || ((int)st[57] & 2));
+	if (cl.playerview[0].spectator || st[103])
+		return false;
+	if (st[52] == 1 || st[52] == 2 || ((int)st[57] & 2))
+		return true;
+	//outside a run: still floored while the window is focused and shown, so a restart followed at once by leaving
+	//the start zone (before TS_ARMED arrives) runs floored; unfocused and minimized keep the player's caps
+	return vid.activeapp && !vid.isminimized;
 }
 float CL_MaxFPSFloor(float fps)
 {

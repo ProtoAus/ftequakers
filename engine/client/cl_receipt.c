@@ -2012,8 +2012,13 @@ static void CL_Receipt_ULSend_f(void)
 	}
 	else if (!CL_StartUploadFile(rcpt_ularm[i], RCPT_ULMAX))
 	{
-		Con_Printf(CON_WARNING "rec_ul_send: %s not sent -- missing, empty, or over the %i byte cap\n",
-				   rcpt_ularm[i], RCPT_ULMAX);
+		flocation_t loc;
+		if (FS_FLocateFile(rcpt_ularm[i], FSLF_IFFOUND, &loc) && loc.len > RCPT_ULMAX)	//Patch 2290: said with its length
+			Con_Printf(CON_WARNING "rec_ul_send: %s not sent -- too large (%"PRIuQOFS" bytes; the cap is %i)\n",
+					   rcpt_ularm[i], (qofs_t)loc.len, RCPT_ULMAX);
+		else
+			Con_Printf(CON_WARNING "rec_ul_send: %s not sent -- missing, empty, or over the %i byte cap\n",
+					   rcpt_ularm[i], RCPT_ULMAX);
 		CL_Receipt_ULDecline();
 	}
 	*rcpt_ularm[i] = 0;		/*one arming, one send*/

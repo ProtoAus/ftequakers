@@ -5197,7 +5197,12 @@ defaultedbind:
 		{	//review 5: a + bind runs with " <key>" appended (below), so an empty last command runs the key number --
 			//judged so only where an alias of that name exists (review 6: else `+showscores;` is no play)
 			const char *num = va("%i", bkey);
-			padheld[key][devid%MAX_INDEVS] = Key_PadBindPlays((dc[0] == '+' && Cmd_AliasExist(num, bl)) ? va("%s %s", dc, num) : dc);
+			int tl = strlen(dc);	//Patch 2290: judged on the text that runs ("+cmd;" runs as "+cmd <key>", below)
+			while (tl > 1 && (dc[tl-1] == ';' || dc[tl-1] == ' ' || dc[tl-1] == '\t'))
+				tl--;
+			if (memchr(dc, ';', tl))
+				tl = strlen(dc);
+			padheld[key][devid%MAX_INDEVS] = Key_PadBindPlays((dc[0] == '+' && Cmd_AliasExist(num, bl)) ? va("%.*s %s", tl, dc, num) : dc);
 			if (padheld[key][devid%MAX_INDEVS])
 				CL_PadInput();
 		}
