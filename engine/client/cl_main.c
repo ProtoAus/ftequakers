@@ -7959,6 +7959,8 @@ double Host_Frame (double time)
 		}
 		if (spare > cl_maxfps_slop.ival)
 			spare = cl_maxfps_slop.ival;
+		if (CL_TickInputActive())
+			spare = 0;	//FTESurf Patch 2280: a frame's msecs length is then its drawn length, which the run readers check
 		spare /= 1000;
 		if (spare > 0.5/maxfps)	//don't delay the next by
 			spare = 0.5/maxfps;
@@ -7967,6 +7969,7 @@ double Host_Frame (double time)
 	}
 	else
 		spare = 0;
+	cl_tickclean = spare == 0;	//FTESurf Patch 2280: no carry into the next frame's time (CL_TickJournal)
 	host_frametime = (realtime-spare - oldrealtime)*cl.gamespeed;
 	oldrealtime = realtime-spare;
 	if (spike_enabled)

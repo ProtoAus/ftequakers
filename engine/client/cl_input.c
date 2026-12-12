@@ -42,7 +42,7 @@ cvar_t	cl_netfps = CVARFD("cl_netfps", "150", CVAR_ARCHIVE, "Send up to this man
 //FTESurf Patch 252: see the essay at the snap itself, in CL_SendCmd.
 cvar_t	cl_netfps_snap = CVARFD("cl_netfps_snap", "1", CVAR_ARCHIVE, "When the Source movement module is active (pm_physicsmode 1), round the usercmd interval to a whole number of physics ticks. The mover runs whole pm_ticrate ticks and carries the remainder, so a command interval that is not a multiple of the tick makes some commands move the player two ticks and others none at all -- a periodic stall you can see and feel. 0 sends at exactly cl_netfps and restores the old behaviour.");
 //FTESurf Patch 2275: see CL_TickSlotCmd.
-static cvar_t	cl_tickinput = CVARD("cl_tickinput", "1", "On a server that allows it (serverinfo fs_tickinput 1, or sv_cheats 1), while cl_netfps_snap paces commands to the movement tick, a frame that takes longer than one command slot (a frame rate under 66.67 on surf, 100 on bhop) sends one command per slot, each aimed along the frame's turn, instead of one command whose ticks share one input; cl_maxfps may then go down to 10. 0 restores the old behaviour and the tick-rate frame floor.");
+static cvar_t	cl_tickinput = CVARD("cl_tickinput", "1", "On a server that allows it (it sets the player's STAT_FS_TICKINPUT: serverinfo fs_tickinput2 1, or sv_cheats 1), while cl_netfps_snap paces commands to the movement tick, a frame that takes longer than one command slot (a frame rate under 66.67 on surf, 100 on bhop) sends one command per slot, each aimed along the frame's turn, instead of one command whose ticks share one input; cl_maxfps may then go down to 10. 0 restores the old behaviour and the tick-rate frame floor.");
 static cvar_t	cl_tickinput_trace = CVARFD("cl_tickinput_trace", "0", CVAR_NOTFROMSERVER, "Print the next N usercmds as they are sent (sequence, msec, slot of the frame's, angles, servertime), counting down to 0.");
 cvar_t  cl_queueimpulses = CVARD("cl_queueimpulses", "0", "Queues unsent impulses instead of replacing them. This avoids the need for extra wait commands (and the timing issues of such commands), but potentially increases latency and can cause scripts to be desynced with regard to buttons and impulses.");
 cvar_t	cl_smartjump = CVARD("cl_smartjump", "1", "Makes the jump button act as +moveup when in water. This is typically quieter and faster.");
@@ -2090,11 +2090,16 @@ typedef struct
 	vec3_t ang;
 	unsigned int frame;	//cl_tickframe when stored
 	qboolean valid;
+	qboolean snapped;	//Patch 2280: a forced rotation since: the next batch is not aimed
 } cl_tickframe_t;
 static cl_tickframe_t cl_tickprev[MAX_SPLITS];	//the last frame's
 static cl_tickframe_t cl_tickfrom[MAX_SPLITS];	//the frame before the one sending the current batch
 static unsigned int cl_tickframe;				//CL_SendCmd calls that built input
+static qboolean cl_ticksent;					//Patch 2280: the last CL_SendCmd sent a command, tick input on
+static qboolean cl_tickopening;					//...and this one opens the journal's tick window
+qboolean cl_tickclean = true;					//Host_Frame paced this frame with no carry (cl_main.c)
 float cl_tickslotms;							//the last snapped command slot, ms (CL_MaxFPSFloor)
+static double cl_tickfmsum;						//Patch 2280: msecs' time since the last `tk` line (0 while inactive)
 
 extern cvar_t cl_predict_angleexact;	/*cl_pred.c*/
 /*FTESurf Patch 396: a forced rotation (either setangle, or a predicted snap) rotates the
@@ -2108,7 +2113,7 @@ void CL_AngleHistoryFollow(int plnum, const vec3_t before)
 	VectorSubtract(cl.playerview[plnum].viewangles, before, rot);
 	if (!rot[0] && !rot[1] && !rot[2])
 		return;
-	VectorAdd(cl_tickprev[plnum].ang, rot, cl_tickprev[plnum].ang);	//Patch 2275: never aim a tick across the snap
+	cl_tickprev[plnum].snapped = true;	//Patch 2275/2280: never aim a tick across the snap (all take the new angle)
 	if (!cl_predict_angleexact.ival)
 		return;
 	for (i = 0; i < CL_ANGHIST; i++)
@@ -2262,6 +2267,7 @@ static void CL_TickFrameStore(int plnum)
 	VectorCopy(cl.playerview[plnum].aimangles, cl_tickprev[plnum].ang);
 	cl_tickprev[plnum].frame = cl_tickframe;
 	cl_tickprev[plnum].valid = cls.state == ca_active;
+	cl_tickprev[plnum].snapped = false;
 }
 
 /*FTESurf Patch 2275: command `slot` of a frame that covers several command slots (essay in ENGINE_PATCHES.md).
@@ -2269,9 +2275,11 @@ static void CL_TickFrameStore(int plnum)
   no longer held (a tap already went out in slot 0). Each is aimed where the drawn turn from the previous frame
   to this one was at the slot's nominal end, cmdlag ms before now, on the clock msecs counts (framems a frame:
   realtime drifts from it under frame pacing, and a slot placed by realtime fell before the previous frame and
-  repeated its angle). Each is timed one slot after the command before it.*/
+  repeated its angle). Each is timed one slot after the command before it. Returns whether it aimed (Patch 2280:
+  CL_SendCmd journals the frame's `tk` line from it).*/
 static usercmd_t cl_tickslot0[MAX_SPLITS];
-static void CL_TickSlotCmd(int plnum, int slot, float slotms, float cmdlag, double framems)
+static float cl_ticklag0[MAX_SPLITS], cl_tickslotms0[MAX_SPLITS];	//Patch 2280: slot 0's lag and slot, as journalled
+static qboolean CL_TickSlotCmd(int plnum, int slot, float slotms, float cmdlag, double framems, qboolean lone)
 {
 	usercmd_t *cmd = &cl_pendingcmd[plnum];
 	const cl_tickframe_t *from = &cl_tickfrom[plnum];
@@ -2280,11 +2288,14 @@ static void CL_TickSlotCmd(int plnum, int slot, float slotms, float cmdlag, doub
 	vec3_t ang;
 	unsigned int st, base;
 	int i;
+	qboolean aimed;
 
 	if (!slot)
 	{
 		cl_tickfrom[plnum] = cl_tickprev[plnum];
 		cl_tickslot0[plnum] = *cmd;
+		cl_ticklag0[plnum] = cmdlag;
+		cl_tickslotms0[plnum] = slotms;
 	}
 	else
 	{
@@ -2297,9 +2308,12 @@ static void CL_TickSlotCmd(int plnum, int slot, float slotms, float cmdlag, doub
 	}
 	cmd->msec = slotms;
 
-	if (from->valid && from->frame + 1 == cl_tickframe && framems > 0)
-	{
-		f = bound(0, (framems - cmdlag) / framems, 1);
+	aimed = from->valid && !from->snapped && from->frame + 1 == cl_tickframe && framems > 0;
+	if (aimed)
+	{	//Patch 2280: slot k from slot 0's lag (the tk line's): cmdlag drifts by msecsround's float steps
+		f = bound(0, (framems - (cl_ticklag0[plnum] - slot*cl_tickslotms0[plnum])) / framems, 1);
+		if (lone)	//eased in over half a slot past a slot: at a frame one slot long it is where the old command was
+			f = 1 - bound(0, (framems - slotms) / (0.5*slotms), 1) * (1 - f);
 		for (i = 0; i < 3; i++)
 			ang[i] = LerpAngles360(from->ang[i], to[i], f);
 	}
@@ -2318,23 +2332,59 @@ static void CL_TickSlotCmd(int plnum, int slot, float slotms, float cmdlag, doub
 	if (cl.movesequence >= 1 && cmd->fclienttime < cl.outframes[(cl.movesequence-1)&UPDATE_MASK].cmd[plnum].fclienttime)
 		cmd->fclienttime = cl.outframes[(cl.movesequence-1)&UPDATE_MASK].cmd[plnum].fclienttime;	//cl.gamespeed != 1
 #endif
+	return aimed;
+}
+
+/*FTESurf Patch 2280: while tick input is active, every frame that sends writes one `tk` line -- one CL_TickSlotCmd
+  did not build says aimed 2 -- so each line chains onto the last (essay in ENGINE_PATCHES.md); `tkon` says when it
+  is active. Seat 0 (the journal has no seat column).*/
+qboolean CL_TickInputActive(void);
+/*Patch 2280: per-tick commands, now: never while an open journal's tick window waits to open (a frame after one
+  that sent, so the rows it draws pin the window's first line); the commands until then are built as before*/
+static qboolean CL_TickLive(void)
+{
+	return CL_TickInputActive() && (cl_tickopening || !IN_Journal_TickShut());
+}
+static void CL_TickJournal(int aimed, int slots, float slotms, float cmdlag, double framems, qboolean sends)
+{
+	qboolean active = CL_TickLive();
+	IN_Journal_TickState(active, cl.movesequence, cl_tickframe);
+	cl_tickopening = false;
+	cl_ticksent = sends && CL_TickInputActive() && cl_tickclean;	//a carry would lengthen the next frame's time
+	if (!active)
+	{
+		cl_tickfmsum = 0;
+		return;
+	}
+	if (!sends)
+		return;
+	IN_Journal_TickSlots(cl_tickframe, cl.movesequence, (aimed >= 0 && slots) ? slots : 1, slotms, framems,
+		cl_tickfmsum, cmdlag, aimed >= 0 ? aimed : 2, aimed >= 0 ? cl_tickfrom[0].ang : cl.playerview[0].aimangles,
+		cl.playerview[0].aimangles);
+	cl_tickfmsum = 0;
 }
 
 /*FTESurf Patch 2275: a frame that takes longer than a command slot sends one command per slot. While it can,
-  cl_maxfps may go under the tick rate (CL_MaxFPSFloor). Mirrors the snapped-slot tests in CL_SendCmd. Only on a
-  server that says its run readers expect it (serverinfo fs_tickinput 1) or runs sv_cheats: the angle rules of
-  0.1.90's reccheck read slot angles as a sidecar mismatch and FAULT honest runs (essay in ENGINE_PATCHES.md).*/
-qboolean CL_ServerSvCheats(void);	//cl_main.c
+  cl_maxfps may go under the tick rate (CL_MaxFPSFloor). Mirrors the snapped-slot tests in CL_SendCmd. Only while
+  the server's STAT_FS_TICKINPUT allows it: 0.1.90's reccheck reads slot angles as a sidecar mismatch and FAULTs
+  honest runs, and P2280's reads them only on recordings that declare them (essay in ENGINE_PATCHES.md).*/
 qboolean CL_TickInputActive(void)
 {
 	if (!cl_tickinput.ival || runningindepphys || cls.state != ca_active || cls.demoplayback ||
 		cls.protocol != CP_QUAKEWORLD || cl_netfps.value <= 0 || cl_c2spps.ival > 0)
 		return false;	//netfps 0 never reaches the snapped send; c2spps would drop slots mid-frame
-	if (atoi(InfoBuf_ValueForKey(&cl.serverinfo, "fs_tickinput")) != 1 && !CL_ServerSvCheats())
+	/*Patch 2280: the server says so per player (its QC sets the stat while the open run recording declares
+	  `tickinput 1`, or none is open and fs_tickinput2 1 or sv_cheats holds): a run whose recording does not declare
+	  it never gets per-tick commands, so its readers never meet them*/
+	if (cl.playerview[0].statsf[STAT_FS_TICKINPUT] < 1)
 		return false;
 	if (movevars.physicsmode == PHYSMODE_AG || movevars.agprofile)
 		return true;
 	return cl_netfps_snap.ival && movevars.physicsmode == PHYSMODE_SOURCE && movevars.ticrate > 0;
+}
+qboolean CL_TickInputAllowed(void)	//Patch 2280: the server's say alone (the journal's size cap follows it)
+{
+	return cls.state == ca_active && cl.playerview[0].statsf[STAT_FS_TICKINPUT] >= 1;
 }
 
 
@@ -3503,7 +3553,18 @@ void CL_SendCmd (double frametime, qboolean mainloop)
 	}
 	else
 	{
+		/*Patch 2280: as a journal opens or tick input turns on, in a frame after one that sent, drop the carried msecs
+		  (under two slots) and the sub-ms remainder: the window's first `tk` line's lag is then its time less one slot,
+		  that time is drawn from the sending frame's row, and every later lag chains from it*/
+		qboolean sentlast = cl_ticksent;
+		cl_ticksent = false;
+		if (CL_TickInputActive() && IN_Journal_TickStatePending(true) && sentlast)
+		{
+			msecs = msecsround = cl_tickfmsum = 0;
+			cl_tickopening = true;
+		}
 		msecs += frametime*1000;
+		cl_tickfmsum += frametime*1000;	//Patch 2280: what a `tk` line's chain adds, zeroed at each line and while inactive
 
 	//	Con_Printf("%f\n", msecs);
 
@@ -3615,6 +3676,8 @@ void CL_SendCmd (double frametime, qboolean mainloop)
 					while (slot < minms)
 						slot = ++n * tickms;
 				}
+				if (fabs(slot - floor(slot + 0.5)) < 0.001)
+					slot = floor(slot + 0.5);	//Patch 2280: ticrate is a float (14.99999966 ms): msecsround's drift sent a 14 ms command every ~12 h
 				snapms = slot;
 				if (announced != snapms)
 				{
@@ -3656,7 +3719,7 @@ void CL_SendCmd (double frametime, qboolean mainloop)
 				  server's until then either.*/
 				if (snapms > 0 && cls.state == ca_active)
 					cl_tickslotms = snapms;
-				if (snapms > 0 && cls.state == ca_active && msecs >= 2*snapms && CL_TickInputActive() &&
+				if (snapms > 0 && cls.state == ca_active && msecs >= 2*snapms && CL_TickLive() &&
 					cl_tickprev[0].valid && cl_tickprev[0].frame == cl_tickframe)
 				{	/*FTESurf Patch 2275: this frame covers several command slots: one command each, sent from
 					  nextslot below. msecs keeps the whole span; every send takes one slot off it. Not on the
@@ -3743,13 +3806,16 @@ nextslot:	//FTESurf Patch 2275: back here for each later slot of a frame that co
 #endif
 	for (plnum = 0, cl_tickframe += !slot; plnum < (cl.splitclients?cl.splitclients:1); plnum++)
 	{
+		int aimed = -1;	//Patch 2280: CL_TickSlotCmd's answer; -1, it did not build this command
 		if (!slot)
 			CL_AccumlateInput(plnum, frametime, framemsecs, cmdlag);
 		/*Patch 2275: and a lone command of a frame longer than a slot, built from that frame alone (P136's
 		  history has one sample), which otherwise takes the frame's angle, its lead over the slot's end*/
 		if (slots || (fullsend == true && snapms > 0 && frametime*1000 > snapms && cl_anghist_len[plnum] < 2 &&
-				CL_TickInputActive()))
-			CL_TickSlotCmd(plnum, slot, framemsecs, cmdlag, frametime*1000);
+				CL_TickLive()))
+			aimed = CL_TickSlotCmd(plnum, slot, framemsecs, cmdlag, frametime*1000, !slots);
+		if (!slot && !plnum)
+			CL_TickJournal(aimed, slots, framemsecs, cmdlag, frametime*1000, fullsend == true);
 		if (!slot)
 			CL_TickFrameStore(plnum);	//after CL_TickSlotCmd, which reads the previous frame's
 	}

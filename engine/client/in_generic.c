@@ -1376,6 +1376,67 @@ void IN_Journal_LateWarp(int mode, float maxdeg, int positional)
 	IN_Journal_GuardRelease(&guard);
 }
 
+/*FTESurf Patch 2280: 'tk <frame> <seq> <n> <slot> <framems> <fmsum> <lag> <aimed> <fpitch> <fyaw> <tpitch> <tyaw>',
+  dt 0 (as 'lw'), after its frame's 'v', for every frame that sends while tick input is active (cl_input.c
+  CL_TickJournal). The frame sent usercmds seq..seq+n-1; aimed 1: command k was aimed at LerpAngles360(from, to,
+  bound(0, (framems - (lag - k*slot)) / framems, 1)), aimed 0: at `to`, aimed 2: built as before (P136), one command.
+  framems: this frame on msecs' clock; fmsum: since the last line's frame; lag: ms command 0's end is behind now.
+  <frame> counts CL_SendCmd frames. Each line chains: lag = the last lag - its n*slot + fmsum (less only by whole
+  slots at the slot cap). 'tkon <0|1> <seq> <frame>', dt 0: tick input became active or not at command seq, in
+  CL_SendCmd frame <frame> (its carry dropped as it starts), and at the journal's open. Older hidchecks note both as
+  unknown kinds.*/
+void IN_Journal_TickSlots(unsigned int frame, int seq, int n, float slotms, double framems, double fmsum, float lag,
+	int aimed, const float *from, const float *to)
+{
+	char tail[256];
+	in_jrn_guard_t guard = {false, false};
+	if (!IN_Journal_Ready(&guard, Sys_IsMainThread()) || in_jrn_full)
+	{
+		IN_Journal_GuardRelease(&guard);
+		return;
+	}
+	Q_snprintfz(tail, sizeof(tail), "%u %i %i %g %.6f %.6f %.6f %i %.6f %.6f %.6f %.6f", frame, seq, n, slotms, framems,
+		fmsum, lag, aimed, from[PITCH], from[YAW], to[PITCH], to[YAW]);
+	IN_Journal_Line(in_jrn_last, "tk", tail);
+	IN_Journal_GuardRelease(&guard);
+}
+
+static int in_jrn_tickstate = -1;	/*the last 'tkon' written to this journal; -1: none yet*/
+#define IN_JRN_TICKMAX ((size_t)262144 * 1024)	/*Patch 2280: a per-tick server's journals are cut at the default cap or not at
+											  all (reccheck counts commands past a lower one against the run)*/
+qboolean IN_Journal_TickStatePending(qboolean active)	/*a 'tkon' would be written for this state*/
+{
+	qboolean pending;
+	in_jrn_guard_t guard = {false, false};
+	pending = IN_Journal_Ready(&guard, Sys_IsMainThread()) && !in_jrn_full && in_jrn_tickstate != !!active;
+	IN_Journal_GuardRelease(&guard);
+	return pending;
+}
+qboolean IN_Journal_TickShut(void)	/*a journal is open and its tick window is not (waiting, or cut short before it)*/
+{
+	qboolean shut;
+	in_jrn_guard_t guard = {false, false};
+	shut = IN_Journal_Ready(&guard, Sys_IsMainThread()) && in_jrn_tickstate != 1;
+	IN_Journal_GuardRelease(&guard);
+	return shut;
+}
+void IN_Journal_TickState(qboolean active, int seq, unsigned int frame)
+{
+	char tail[48];
+	in_jrn_guard_t guard = {false, false};
+	if (in_jrn_tickstate == !!active || !IN_Journal_Ready(&guard, Sys_IsMainThread()) || in_jrn_full)
+	{
+		IN_Journal_GuardRelease(&guard);
+		return;
+	}
+	in_jrn_tickstate = !!active;
+	if (active && in_jrn_max < IN_JRN_TICKMAX)
+		in_jrn_max = IN_JRN_TICKMAX;
+	Q_snprintfz(tail, sizeof(tail), "%i %i %u", in_jrn_tickstate, seq, frame);
+	IN_Journal_Line(in_jrn_last, "tkon", tail);
+	IN_Journal_GuardRelease(&guard);
+}
+
 /*
 FTESurf Patch 417 -- THE JOURNAL'S DIGEST, KEPT AFTER THE BUFFER IS NOT.
 
@@ -2742,6 +2803,8 @@ static void IN_JournalBegin_f(void)
 	in_jrn_digestok = false;
 
 	in_jrn_max = in_journal_maxkb.value * 1024;
+	if (CL_TickInputAllowed() && in_jrn_max < IN_JRN_TICKMAX)
+		in_jrn_max = IN_JRN_TICKMAX;
 	if (in_jrn_max < 4096)
 		in_jrn_max = 4096;
 	in_jrn_cap = 65536;
@@ -2797,6 +2860,7 @@ static void IN_JournalBegin_f(void)
 	in_jrn_vflags = 0;
 	in_jrn_vhavelast = false;
 	memset(&in_jrn_angle, 0, sizeof(in_jrn_angle));
+	in_jrn_tickstate = -1;	/*Patch 2280: each journal states it at its open*/
 	in_jrn_vjoyturn = false;
 	in_jrn_vcount = 0;											/*Patch 484*/
 	in_jrn_vskip = 0;
@@ -4159,6 +4223,12 @@ void IN_MoveJoystick(struct joy_s *joy, float *movements, int pnum, float framet
 	vec3_t jlook, jstrafe, before, mbefore;
 
 	int wpnum, i;
+	if (!vid.activeapp)
+	{	//FTESurf P2280: input stops with focus, as keys do.  in_win.c stops polling unfocused and an axis kept its
+		//last value, so a stick held as focus went moved a minimised player (and P2280's reader charges that)
+		memset(joy->axis, 0, sizeof(joy->axis));
+		return;
+	}
 	for (i = 0; i < MAXJOYAXIS; i++)
 		if (joy->axis[i])
 			break;

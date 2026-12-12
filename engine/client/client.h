@@ -1464,6 +1464,8 @@ void Key_SetBindMap(int *bindmaps);
 void CL_UseIndepPhysics(qboolean allow);
 float CL_MaxFPSFloor(float fps);	//FTESurf Patch 1472
 qboolean CL_TickInputActive(void);	//FTESurf Patch 2275
+qboolean CL_TickInputAllowed(void);	//FTESurf Patch 2280
+extern qboolean cl_tickclean;		//FTESurf Patch 2280: this frame was paced with no carry (cl_main.c)
 extern qboolean runningindepphys;
 qboolean CL_AllowIndependantSendCmd(qboolean allow);	//returns previous state.
 

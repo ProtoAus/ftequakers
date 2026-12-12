@@ -1055,6 +1055,7 @@ STAT_FS_SAVEROOT                           = 178, //FTESurf P2087: the player's 
 STAT_FS_SOURCEPHASE                        = 179, //FTESurf P924: atomic owner/command/native phase string
 STAT_FS_TIMESCALE                          = 181, //FTESurf P954: per-player practice duration scale
 STAT_FS_TASPAUSE                           = 187, //FTESurf P1055: authoritative movement-only pause
+STAT_FS_TICKINPUT                          = 215, //FTESurf P2280: 1 while this player's run recording allows per-tick input
 STAT_MOVEVARS_AIRACCEL_QW_STRETCHFACTOR		= 220, // DP
 STAT_MOVEVARS_AIRCONTROL_PENALTY			= 221, // DP
 STAT_MOVEVARS_AIRSPEEDLIMIT_NONQW 			= 222, // DP

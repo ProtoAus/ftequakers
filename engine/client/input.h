@@ -81,6 +81,11 @@ void IN_Journal_AngleEnd(const float *angles);
 void IN_Journal_AngleOperation(const char *nonce, const char *op, const char *basis,
 	const char *fmt, const char *hex, const char *disposition, const float *before, const float *after,
 	const char *packet);	// P1865: a delta's incoming packet sequence (NULL for ABS: the v1 line is unchanged)
+void IN_Journal_TickSlots(unsigned int frame, int seq, int n, float slotms, double framems, double fmsum, float lag,
+	int aimed, const float *from, const float *to);	// Patch 2280: the 'tk' record (cl_input.c CL_TickJournal)
+void IN_Journal_TickState(qboolean active, int seq, unsigned int frame);	// Patch 2280: the 'tkon' record
+qboolean IN_Journal_TickShut(void);	// Patch 2280: no per-tick commands while true
+qboolean IN_Journal_TickStatePending(qboolean active);
 
 
 //system-specific functions
