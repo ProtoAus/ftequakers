@@ -196,6 +196,8 @@ static void CL_Receipt_PubKey_f(void)
 	Con_Printf("run signing key: %s\n", hex);
 }
 
+#define RCPT_ULMAX	(4*1024*1024)	//the netchan route's cap, and a view's over HTTPS (VIEW_HTTP_MAX; the upload essay below)
+
 /*
   The .view file's digest.  The path comes from the gamecode, so it is put
   through the same sandbox in_journal_end uses AND held to the same `data/`
@@ -204,12 +206,13 @@ static void CL_Receipt_PubKey_f(void)
   server that could name any file would have an oracle for "does this file on
   your disk hash to X", which is a question no server gets to ask.
 */
-static qboolean CL_Receipt_ViewDigest(const char *path, qbyte digest[32])
+static qboolean CL_Receipt_ViewDigest(const char *path, qbyte digest[32], size_t *outlen)
 {
 	const char *name, *fallback;
 	size_t len, l;
 	qbyte *data;
 
+	*outlen = 0;
 	if (!path || !*path || !strcmp(path, "-"))
 		return false;
 	if (!QC_FixFileName(path, &name, &fallback) || strncmp(name, "data/", 5))
@@ -223,6 +226,7 @@ static qboolean CL_Receipt_ViewDigest(const char *path, qbyte digest[32])
 		return false;
 	CalcHash(&hash_sha2_256, digest, 32, data, len);
 	BZ_Free(data);
+	*outlen = len;
 	return true;
 }
 
@@ -293,10 +297,10 @@ static qboolean CL_Receipt_Pinned(const char *nonce, const char *server, qboolea
 */
 static void CL_Receipt_Sign_f(void)
 {
-	char msg[512], hidhex[80], viewhex[80], pubhex[80], sighex[160], svname[128];
+	char msg[512], hidhex[80], viewhex[80], pubhex[80], sighex[160], svname[128], viewsize[24] = "";
 	qbyte hid[32], view[32], sig[64];
 	qboolean havehid, haveview, kept = false;
-	size_t hidlen = 0;
+	size_t hidlen = 0, viewlen;
 	const char *nonce;
 	int ticks, i;
 	double t0;
@@ -392,7 +396,7 @@ static void CL_Receipt_Sign_f(void)
 	*/
 	havehid = atoi(Cmd_Argv(4)) ? IN_Journal_LastDigest(hid, &hidlen, &kept) : false;
 	t0 = Sys_DoubleTime();
-	haveview = CL_Receipt_ViewDigest(Cmd_Argv(3), view);
+	haveview = CL_Receipt_ViewDigest(Cmd_Argv(3), view, &viewlen);
 
 	CL_Receipt_Hex(hidhex, sizeof(hidhex), hid, 32, havehid);
 	CL_Receipt_Hex(viewhex, sizeof(viewhex), view, 32, haveview);
@@ -436,9 +440,13 @@ static void CL_Receipt_Sign_f(void)
 	  receipt, and the signature over the full address then verified against
 	  nothing.  Every other field here is hex or digits and cannot contain one.
 	*/
-	CL_SendClientCommand(true, "rec_rcpt %s %i %s %u %i %s %s \"%s\"",
+	/*FTESurf Patch 2290: a view over RCPT_ULMAX adds its length as a ninth token.  It is informational only: it is
+	  not signed or part of the statement, and a server reading eight fields ignores it.*/
+	if (haveview && viewlen > RCPT_ULMAX)
+		Q_snprintfz(viewsize, sizeof(viewsize), " %"PRIuSIZE, viewlen);
+	CL_SendClientCommand(true, "rec_rcpt %s %i %s %u %i %s %s \"%s\"%s",
 						 pubhex, ticks, hidhex, (unsigned)hidlen, kept ? 1 : 0,
-						 viewhex, sighex, svname);
+						 viewhex, sighex, svname, viewsize);
 	Con_DPrintf("rec_sign: %s on %s hid %s view %s, %.1f ms\n", nonce, svname, hidhex, viewhex,
 		(Sys_DoubleTime() - t0) * 1000);	//Patch 1116: the view digest and the signature
 }
@@ -1055,8 +1063,8 @@ static void CL_Receipt_SelfTest_f(void)
   17,000 round trips: 16 minutes at 30 ms, 50 at 150 ms.  `run_evidence_ul 2`
   is therefore a LAN and short-run switch, not a way to collect journals from a
   public lobby; anything else needs a transport that is not this one.
+  (RCPT_ULMAX is defined above CL_Receipt_ViewDigest: rec_sign reads it too.)
 */
-#define RCPT_ULMAX	(4*1024*1024)
 
 /*
   FOUR SLOTS: TWO RUNS OF TWO FILES.
@@ -1327,7 +1335,7 @@ static void CL_Receipt_HTTPDone(struct dl_download *dl)
 	if (ok)
 	{
 		int i;
-		Con_Printf("rec_ul_send: %s HTTP stored and digest acknowledged\n", CL_Receipt_KindName(rcpt_http_cur.kind));
+		Con_DPrintf("rec_ul_send: %s HTTP stored and digest acknowledged\n", CL_Receipt_KindName(rcpt_http_cur.kind));	//P2290: successes are developer output, failures stay
 		for (i = 0; i < countof(rcpt_httpbad); i++)	//a stored upload clears that host's strikes of its kind
 			if (rcpt_httpbad[i].kind == rcpt_http_cur.kind && !strcmp(rcpt_httpbad[i].server, rcpt_http_cur.host))
 				rcpt_httpbad[i].strikes = 0;
@@ -1383,8 +1391,15 @@ static void CL_Receipt_HTTPStart(void *ctx, void *data, size_t a, size_t b)
 	rcpt_http_pending = false;
 	{
 		const char *why = NULL;
-		if (!job->ok)
-			why = "missing, empty or over its cap";
+		char toolarge[96];
+		qofs_t cap = job->kind == RCPT_HTTP_VIEW ? VIEW_HTTP_MAX : HID_HTTP_MAX;
+		if (!job->ok && job->size > cap)
+		{	//FTESurf Patch 2290: said with its length (it can have grown since Accept checked)
+			Q_snprintfz(toolarge, sizeof(toolarge), "too large (%"PRIuQOFS" bytes; the collector takes %"PRIuQOFS")", job->size, cap);
+			why = toolarge;
+		}
+		else if (!job->ok)
+			why = "missing, empty or unreadable";
 		else if (!rcpt_upload.ival || (job->kind == RCPT_HTTP_HID && !rcpt_hid_upload.ival))
 			why = "uploads were turned off";
 		else if (!CL_Receipt_Key())
@@ -1436,7 +1451,7 @@ static void CL_Receipt_HTTPStart(void *ctx, void *data, size_t a, size_t b)
 	rcpt_http->file = VFSPIPE_Open(1, false);	//the reply, so it can be threaded (HTTPDone reads it)
 	rcpt_http_until = Sys_DoubleTime() + max(300, 120 + job->size / 32768);	//P1704: 300 s, or 32 KB/s for a big one
 	Q_snprintfz(rcpt_http_reply, sizeof(rcpt_http_reply), "stored %s %u\n", hex, (unsigned)job->size);
-	Con_Printf("rec_ul_send: %s HTTP started (%u bytes, try %i)\n", CL_Receipt_KindName(job->kind), (unsigned)job->size, rcpt_http_cur.tries);
+	Con_DPrintf("rec_ul_send: %s HTTP started (%u bytes, try %i)\n", CL_Receipt_KindName(job->kind), (unsigned)job->size, rcpt_http_cur.tries);
 	Con_DPrintf("rec_ul_send: read %.1f ms, hash %.1f ms on a loader thread, sign %.1f ms\n",
 		job->readms, job->hashms, (Sys_DoubleTime() - t0) * 1000);
 	BZ_Free(job);
@@ -1588,6 +1603,19 @@ static int CL_Receipt_HTTPAccept(const char *armed, const char *nonce, const cha
 	{
 		Con_Printf(CON_WARNING "rec_ul_send: %s for %s not sent: this game signed no such run on this server\n", kind, runid);
 		return 0;
+	}
+	{	//FTESurf Patch 2290: a file over the collector's cap is refused here, with its length, not later as "could not be
+		//moved" (a view) or after a move and a read (a journal).
+		vfsfile_t *f = FS_OpenVFS(armed, "rb", FS_GAMEONLY);
+		qofs_t len = f ? VFS_GETLEN(f) : 0, cap = r.kind == RCPT_HTTP_VIEW ? VIEW_HTTP_MAX : HID_HTTP_MAX;
+		if (f)
+			VFS_CLOSE(f);
+		if (len > cap)
+		{
+			Con_Printf(CON_WARNING "rec_ul_send: %s for %s not sent: too large (%"PRIuQOFS" bytes; the collector takes %"PRIuQOFS")\n",
+				kind, runid, len, cap);
+			return 0;
+		}
 	}
 	{
 		char rel[MAX_QPATH];

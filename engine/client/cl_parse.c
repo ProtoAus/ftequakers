@@ -4066,7 +4066,10 @@ Con_DPrintf ("UPLOAD: %6d: %d written\n", upload_pos - r, r);
 	if (upload_pos != upload_size)
 		return;
 
-	Con_TPrintf ("Upload completed\n");
+	if (upload_file)	//FTESurf Patch 2290: CL_StartUploadFile's run evidence: a success is developer output
+		Con_DPrintf ("Upload completed\n");
+	else
+		Con_TPrintf ("Upload completed\n");
 
 	CL_StopUpload();
 }

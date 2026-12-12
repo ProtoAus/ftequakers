@@ -194,9 +194,11 @@ qboolean	cursor_active;
   commands, the console, a cfg, menu QC, a forged key argument -- is a script lapse, and so are wait/waitms/in
   and plugin input (CL_ScriptLapse).  Releases are not judged: the game's own QC releases keys.  The count is
   the read-only in_script_lapses; csprogs steps the ranked report on a change.  A note is matched by command and
-  key, not by keydown[] at execution: a wheel bind queues its +jump and -jump in one frame.*/
-static cvar_t in_script_lapses = CVARFD("in_script_lapses", "0", CVAR_NOSET|CVAR_NOSAVE|CVAR_NOTFROMSERVER|CVAR_NORESET, "Set by the engine: counts button presses that did not come from their own key's single-command bind, wait/waitms/in commands and plugin input. The ranked check reads a change during a run as `changed`.");
-#define DIRECTPRESS_MAX	128	//review 1: a free-spinning wheel in a hitch fills a frame; overwritten oldest-first
+  key, not by keydown[] at execution: a wheel bind queues its +jump and -jump in one frame.
+  Patch 2290: a bind's trailing ';' and blanks are ignored ("+jump;" is +jump), and a single +command typed at
+  the console is noted as the player's own press (Con_ExecuteLine, key -1).*/
+static cvar_t in_script_lapses = CVARFD("in_script_lapses", "0", CVAR_NOSET|CVAR_NOSAVE|CVAR_NOTFROMSERVER|CVAR_NORESET, "Set by the engine: counts button presses that did not come from their own key's single-command bind or a single command typed at the console, wait/waitms/in commands and plugin input. The ranked check reads a change during a run as `changed`.");
+#define DIRECTPRESS_MAX	1024	//review 1: a free-spinning wheel in a hitch fills a frame; overwritten oldest-first (P2290: was 128)
 //review 3: a note lives for its own frame and the next, not for a time.  Its own line runs in this frame's
 //Cbuf_Execute (or the next, for a wheel read inside CL_SendCmd), and every frame that advances host_framecount runs
 //Cbuf_Execute first -- so an honest note is always taken in time, and one its own line never took (a refused or
@@ -256,25 +258,28 @@ void CL_PadInput(void)
 //bind is the key's whole bind string, level its bind level: only a single bare +command is noted.
 void CL_DirectPress(const char *bind, int key, int level)
 {
-	int l, oldest;
+	int l, n, oldest;
 	const char *a;
-	if (bind[0] != '+' || strchr(bind, ';') || strchr(bind, '\n') || strchr(bind, '\r') || strchr(bind, '"') || strchr(bind, '$'))
+	//FTESurf Patch 2290: trailing ';' and blanks ("+jump;") leave one command, which Key_Event runs as "+jump <key>"
+	for (n = strlen(bind); n > 0 && (bind[n-1] == ';' || bind[n-1] == ' ' || bind[n-1] == '\t'); n--)
+		;
+	if (bind[0] != '+' || memchr(bind, ';', n) || memchr(bind, '\n', n) || memchr(bind, '\r', n) || memchr(bind, '"', n) || memchr(bind, '$', n))
 		return;
 	if (level < rcon_level.ival)
 		return;	//review 3: its own line is refused before KeyDown and could never take the note
-	for (l = 0; bind[l] && bind[l] != ' ' && bind[l] != '\t'; l++)
+	for (l = 0; l < n && bind[l] != ' ' && bind[l] != '\t'; l++)
 		;
 	if (l >= (int)sizeof(directpress[0].cmd))
 		return;
 	//review 3: bare, so its own line reads "+cmd <key>" and KeyDown sees the key (an argument reading as 0 made the
 	//press a "repeat" that left the note behind); +fire alone may carry its weapon numbers (IN_FireDown).
-	for (a = bind + l; *a == ' ' || *a == '\t'; a++)
+	for (a = bind + l; a < bind + n && (*a == ' ' || *a == '\t'); a++)
 		;
-	if (*a)
+	if (a < bind + n)
 	{
 		if (l != 5 || Q_strncasecmp(bind, "+fire", 5))
 			return;
-		for (; *a; a++)
+		for (; a < bind + n; a++)
 			if (!((*a >= '0' && *a <= '9') || *a == ' ' || *a == '\t'))
 				return;
 	}
