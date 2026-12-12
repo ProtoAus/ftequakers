@@ -1572,6 +1572,7 @@ static qboolean XI2_Init(void)
 //Patch 387: the X11 grant (in_rawmice, in_generic.c Patch 301/326). XI2: enabled relative non-XTEST
 //slave pointers; core/DGA: 0, OS-summed and OS-accelerated. Every cached id is reclassified, so a
 //reused id (xinput create-master) cannot keep a stale "mouse". Keys are core KeyPress: rawkbd 0.
+static qboolean x11_relseen;	//Patch 2289: a relative slave pointer has been listed since the display opened
 static void X11_PublishGrant(void)
 {
 	int n = 0, i, devs;
@@ -1598,7 +1599,15 @@ static void X11_PublishGrant(void)
 		if (in_raw_injected < 0)
 			in_raw_injected = 0;	//monotone, as in_win.c. in_raw_unenum stays -1: not counted here
 	}
-	in_rawmice_live = n;
+	in_rawmice_live = n;	//the count, for the journal header
+	/*FTESurf Patch 2289: the ranked grant is the raw path itself.  The count reaches 0 whenever the last mouse
+	  leaves (a KVM switch, a re-plug, Bluetooth sleep) although XInput2 keeps delivering raw events from the
+	  next one, and a grant that drops mid-run reads as a change of input.  It is raised only once a relative
+	  pointer has been listed, as in_win.c raises in_rawmice_live: launched with no mouse, or with only an
+	  absolute tablet, it reads 0 until a mouse arrives, and is not lowered when that mouse leaves.*/
+	if (x11_input_method == XIM_XI2 && vid_dpy && n > 0)
+		x11_relseen = true;
+	in_rawpath_live = (x11_input_method == XIM_XI2 && vid_dpy && x11_relseen) ? 1 : 0;
 	in_rawkbd_live = 0;
 	Con_DPrintf("X11 input grant: %i raw mice\n", n);
 }
@@ -3612,6 +3621,8 @@ static void GLVID_Shutdown(void)
 	currentpsl = PSL_NONE;
 	x11_input_method = XIM_ORIG;	//Patch 387: the grant dies with the display, as in_win.c
 	in_rawmice_live = 0;
+	in_rawpath_live = 0;	//Patch 2289
+	x11_relseen = false;
 	in_rawkbd_live = 0;
 }
 

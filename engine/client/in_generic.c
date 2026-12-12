@@ -135,7 +135,7 @@ assigns in_rawmice_live publishes the honest unknown rather than a measurement o
 which is the whole reason these variables live in in_generic.c and not in in_win.c.  QC
 reads 0 as a fault and -1 as unknown, and unknown stays rankable.
 */
-static cvar_t in_rawmice = CVARFD("in_rawmice", "-1", CVAR_NOSET|CVAR_NOSAVE, "Read-only: how many mice raw input actually enumerated and bound, as against in_rawinput, which is only the request. -1 means this platform's input backend does not report the figure; 0 means raw input ran and bound nothing, so mouse motion is taking the OS-summed, OS-accelerated legacy path.");
+static cvar_t in_rawmice = CVARFD("in_rawmice", "-1", CVAR_NOSET|CVAR_NOSAVE, "Read-only: how many mice raw input actually enumerated and bound, as against in_rawinput, which is only the request. -1 means this platform's input backend does not report the figure; 0 means raw input ran and bound nothing, so mouse motion is taking the OS-summed, OS-accelerated legacy path. On Windows a mouse that leaves does not lower it, and one that arrives later raises it. On Linux (X11 XInput2, Wayland) it is 1 once the raw path is available and a relative pointer has been seen since the display opened, and a pointer that leaves does not lower it.");
 static cvar_t in_rawkbds = CVARFD("in_rawkbds", "-1", CVAR_NOSET|CVAR_NOSAVE, "Read-only: how many keyboards raw input actually enumerated and bound, as against in_rawinput_keyboard. -1 means this backend does not report the figure; 0 means none are bound and keystrokes are taking the legacy WM_KEYDOWN path.");
 
 /*FTESurf Patch 484: the journal's own verdict, published as read-only cvars in
@@ -187,6 +187,9 @@ TWO COUNTERS, BECAUSE THEY ARE TWO FINDINGS AND COLLAPSING THEM WOULD ACCUSE.
                    plugged in after INS_RawInput_Init enumerated, or a Terminal Services
                    device excluded because in_rawinput_rdp is 0.  Entirely innocent, and
                    ALSO a live usability bug: that device's motion is going nowhere.
+                   (Patch 2289: a device that arrives later is checked and added as it
+                   would have been at startup, so this now counts only reports from a
+                   device that is still refused.)
 
 A reader given one number could not separate "you were attacked" from "you hot-plugged a
 mouse", and the first of those is an accusation about a person.  They stay apart.
@@ -225,6 +228,15 @@ int in_raw_touchpad = -1;
 int in_raw_padreports = -1;	/*Patch 468: reports from the digitizer collection itself -- what armed the window*/
 int in_raw_padrelease = -1;	/*Patch 468: handle-less reports accepted OUTSIDE the window as a release of a pad-pressed button, stripped to that*/
 int in_rawpads_live = -1;	/*Patch 468: digitizer collections bound at raw-input init, for the header*/
+/*FTESurf Patch 2289: handle-less reports refused while a precision touchpad had just reported contact and
+  in_rawinput_touchpad is 0.  Counted here, apart from injected (in_raw_injected and the in-band count built
+  from it).  Journal only ('po'); -1 = this backend does not count.*/
+int in_raw_padoff = -1;
+/*FTESurf Patch 2289: whether the backend's raw mouse path is available, for backends whose device count can
+  drop to 0 mid-session without the input path changing (X11: XInput2 raw events selected; Wayland:
+  relative-pointer and pointer-constraints bound).  -1 = not reported, and then in_rawmice publishes
+  in_rawmice_live, the device count, as before.  The journal header keeps the count either way.*/
+int in_rawpath_live = -1;
 
 /*FTESurf Patch 307: THE BUTTON THAT GOT THROUGH.
 
@@ -1010,6 +1022,26 @@ rule FTESURF-REC 3 and FTESURF-VIEW already follow.  Then:
 	                        the digitizer reports that armed the window, and the
 	                        releases admitted outside it, since the last such line.
 	                        An annotation, not an event; rel <= acc on every line.
+	po <dt> <n>             Patch 2289, dt always 0.  Handle-less reports refused
+	                        because a precision touchpad had just reported contact
+	                        while in_rawinput_touchpad is 0, since the last such
+	                        line.  Counted apart from injected: not in 'i'.
+	dev+ <dt> <abs> <type> <devid> <count> "<name>"
+	dev- <dt> <abs> <type> <devid> <count> "<name>"
+	                        Patch 2289, dt always 0.  A raw input device arrived
+	                        or left during the journal (a re-plug, a USB KVM
+	                        switch, a Bluetooth reconnect).  abs = seconds since
+	                        'base' when the backend saw it, never after the
+	                        trailer's; the line sits where the main thread wrote
+	                        it, so abs may run up to a frame ahead of the dt sum.
+	                        type and name as in `dev`; devid is the one its
+	                        events carry (`unset` until it first reports, and a
+	                        returning device gets its old one back); count = how
+	                        many devices of that type are present after it.
+	dev! <dt> <n>           Patch 2289, dt always 0.  n device arrivals/removals
+	                        were dropped since the last such line (more than 32
+	                        inside one frame filled the hand-off ring), so the
+	                        'dev+'/'dev-' lines around it are incomplete.
 	# <dt> <text>           a note from the gamecode (save/load marks)
 	! <dt> <n>              n events were lost by the ring BEFORE this point
 	truncated <dt>          the cap was hit; nothing after this exists
@@ -1020,6 +1052,8 @@ rule FTESURF-REC 3 and FTESURF-VIEW already follow.  Then:
 	dev <type> <devid> "<name>"   Patch 303, in the header; `devmap` repeats it
 	                        before `end`.  type: keyboard, mouse, joy, or
 	                        touchpad (Patch 468: the synthesised motion's device).
+	                        Both list the devices present at that moment
+	                        (Patch 2289: a device that has left is not listed).
 
 <dt> is integer MICROSECONDS since the previous line, whatever kind it was.
 Every line carries one, and only 'f' also carries an absolute -- so a reader can
@@ -1083,6 +1117,8 @@ static int			in_jrn_obsreported;							/*Patch 1424: in_rawkbd_observechanges la
 static int			in_jrn_padbase, in_jrn_padreported;			/*Patch 468: accepted touchpad reports, baseline and caught up*/
 static int			in_jrn_prbase, in_jrn_prreported;			/*...and the digitizer reports that armed the window*/
 static int			in_jrn_prlreported;							/*...and the releases admitted outside it (no trailer total: bounded by acc per line)*/
+static int			in_jrn_poreported;							/*Patch 2289: touchpad reports refused while it is off, caught up*/
+static unsigned int	in_jrn_dlreported;							/*Patch 2289: device changes the ring lost, caught up ('dev!')*/
 static int			in_jrn_nolegacyreported;					/*Patch 307: the last effective suppression state written*/
 /*Patch 310: the render-integrity cvars, resolved ONCE at begin.  Caching the
   pointers is what makes the per-frame poll free -- a Cvar_FindVar per cvar per
@@ -1209,7 +1245,7 @@ unsigned int IN_JournalNegativeDt(void)
 }
 static void IN_Journal_Line(double when, const char *kind, const char *tail)
 {
-	char line[256];
+	char line[1280];	/*Patch 2289: room for a quoted device name ('dev+'); was 256*/
 	double dt;
 	int us;
 
@@ -1781,10 +1817,19 @@ static void IN_Journal_Keys(void)
 static void IN_Journal_Pad(double when)
 {
 	char tail[64];
-	int acc, rep, rel;
+	int acc, rep, rel, off;
 
 	if (!in_jrn_buf || in_jrn_full)
 		return;
+	/*FTESurf Patch 2289: 'po <n>', dt 0 like 'kd' (an older hidcheck skips an unknown kind before
+	  summing its dt), at the same three call sites as 'p'.  No trailer total: `end` keeps its length.*/
+	off = in_raw_padoff;	//once: the window thread increments it
+	if (off > in_jrn_poreported)
+	{
+		Q_snprintfz(tail, sizeof(tail), "%i", off - in_jrn_poreported);
+		in_jrn_poreported = off;
+		IN_Journal_Line(in_jrn_last, "po", tail);
+	}
 	if (in_raw_touchpad < 0 && in_raw_padreports < 0)
 		return;
 	acc = (in_raw_touchpad < 0) ? 0 : in_raw_touchpad;
@@ -1797,6 +1842,92 @@ static void IN_Journal_Pad(double when)
 	in_jrn_prreported = rep;
 	in_jrn_prlreported = rel;
 	IN_Journal_Line(when, "p", tail);
+}
+
+/*FTESurf Patch 2289: input devices arriving and leaving mid-session ('dev+'/'dev-').  The backend reports
+  them from the thread that owns its input (the window thread on Windows), stamped as it sees them; this
+  ring hands them to the main thread, which writes them while a journal is open and drops them otherwise.
+  One producer at a time (that thread) and one consumer (the main thread): the producer fills the entry
+  before it moves in_devchg_w, the consumer reads it before it moves in_devchg_r.  A full ring (more than
+  IN_DEVCHG_RING changes inside one main-thread frame) drops the change and counts it in in_devchg_lost, which
+  the journal carries as 'dev!'; the `dev`/`devmap` tables still show the device set at each end.
+  IN_DEVCHG_BARRIER is a full fence, the primitive in_win.c's RAW_PUBLISH uses: each side reads the other's
+  index before the entry and is done with the entry before it moves its own (ARM64 orders neither by itself).*/
+#define IN_DEVCHG_RING 32
+#define IN_DEVCHG_NAME 512
+#if defined(__GNUC__)
+#define IN_DEVCHG_BARRIER() __sync_synchronize()
+#elif defined(_WIN32)
+#include <windows.h>	/*MemoryBarrier*/
+#define IN_DEVCHG_BARRIER() MemoryBarrier()
+#else
+#define IN_DEVCHG_BARRIER()	/*only in_win.c's window thread produces; no other compiler builds it*/
+#endif
+static struct
+{
+	double when;
+	qboolean added;
+	char type[16];
+	unsigned int devid;
+	int count;
+	char name[IN_DEVCHG_NAME];
+} in_devchg[IN_DEVCHG_RING];
+static volatile unsigned int in_devchg_w, in_devchg_r, in_devchg_lost;
+void IN_DeviceChange(qboolean added, const char *type, unsigned int devid, int count, const char *name)
+{
+	unsigned int w = in_devchg_w;
+	if (w - in_devchg_r >= IN_DEVCHG_RING)
+	{
+		in_devchg_lost++;
+		return;
+	}
+	IN_DEVCHG_BARRIER();	/*the consumer has finished with the entry it freed*/
+	in_devchg[w % IN_DEVCHG_RING].when = Sys_DoubleTime();
+	in_devchg[w % IN_DEVCHG_RING].added = added;
+	Q_strncpyz(in_devchg[w % IN_DEVCHG_RING].type, type, sizeof(in_devchg[0].type));
+	in_devchg[w % IN_DEVCHG_RING].devid = devid;
+	in_devchg[w % IN_DEVCHG_RING].count = count;
+	Q_strncpyz(in_devchg[w % IN_DEVCHG_RING].name, name ? name : "", sizeof(in_devchg[0].name));
+	IN_DEVCHG_BARRIER();
+	in_devchg_w = w + 1;
+}
+/*Main thread only.  write: a journal is open and this thread may append to it.*/
+static void IN_Journal_DeviceChanges(qboolean write)
+{
+	char tail[IN_DEVCHG_NAME*2 + 96], quoted[IN_DEVCHG_NAME*2 + 8], id[16];
+	unsigned int w = in_devchg_w;
+	double abst;
+
+	IN_DEVCHG_BARRIER();
+	while (in_devchg_r != w)
+	{
+		unsigned int r = in_devchg_r;
+		if (write && in_jrn_buf && !in_jrn_full)
+		{
+			abst = in_devchg[r % IN_DEVCHG_RING].when - in_jrn_base;
+			if (abst < 0)
+				abst = 0;	//stamped while IN_JournalBegin_f was opening the journal
+			if (in_devchg[r % IN_DEVCHG_RING].devid == DEVID_UNSET)
+				Q_strncpyz(id, "unset", sizeof(id));
+			else
+				Q_snprintfz(id, sizeof(id), "%u", in_devchg[r % IN_DEVCHG_RING].devid);
+			Q_snprintfz(tail, sizeof(tail), "%.6f %s %s %i %s", abst, in_devchg[r % IN_DEVCHG_RING].type, id,
+				in_devchg[r % IN_DEVCHG_RING].count,
+				COM_QuotedString(in_devchg[r % IN_DEVCHG_RING].name, quoted, sizeof(quoted), false));
+			IN_Journal_Line(in_jrn_last, in_devchg[r % IN_DEVCHG_RING].added ? "dev+" : "dev-", tail);
+		}
+		IN_DEVCHG_BARRIER();
+		in_devchg_r = r + 1;
+	}
+	/*'dev! <n>', dt 0: changes the full ring dropped since the last one (the format block).  Baselined at
+	  IN_JournalBegin_f, so only drops while this journal is open are written.*/
+	if (write && in_jrn_buf && !in_jrn_full && in_devchg_lost != in_jrn_dlreported)
+	{
+		unsigned int lost = in_devchg_lost;	//once: the window thread increments it
+		Q_snprintfz(tail, sizeof(tail), "%u", lost - in_jrn_dlreported);
+		in_jrn_dlreported = lost;
+		IN_Journal_Line(in_jrn_last, "dev!", tail);
+	}
 }
 
 static void IN_Journal_Frame(void)
@@ -2574,6 +2705,7 @@ static void IN_JournalBegin_f(void)
 	in_jrn_len = 0;
 	in_jrn_hctx = BZ_Malloc(hash_sha2_256.contextsize);
 	hash_sha2_256.init(in_jrn_hctx);
+	IN_Journal_DeviceChanges(false);	/*Patch 2289: earlier arrivals and removals are what the `dev` table below shows*/
 	in_jrn_base = in_jrn_last = Sys_DoubleTime();
 	in_jrn_dropreported = in_jrn_dropbase = in_jrn_dropped;
 	/*Patch 306: clamped, so a backend that never counts leaves a 0 baseline and the
@@ -2599,6 +2731,8 @@ static void IN_JournalBegin_f(void)
 	in_jrn_padreported = in_jrn_padbase = (in_raw_touchpad < 0) ? 0 : in_raw_touchpad;	/*Patch 468*/
 	in_jrn_prreported = in_jrn_prbase = (in_raw_padreports < 0) ? 0 : in_raw_padreports;
 	in_jrn_prlreported = (in_raw_padrelease < 0) ? 0 : in_raw_padrelease;
+	in_jrn_poreported = (in_raw_padoff < 0) ? 0 : in_raw_padoff;	/*Patch 2289*/
+	in_jrn_dlreported = in_devchg_lost;	/*Patch 2289*/
 	/*Patch 307: the header carries the state at begin, so only CHANGES from it are
 	  worth a line.  Seeding from the live value means a run that never alt-tabs
 	  writes no 'g' record at all.*/
@@ -2792,6 +2926,9 @@ static void IN_JournalEnd_f(void)
 	  way to see that the gamecode's end edge fired at all.
 	*/
 	discard = (Cmd_Argc() < 2 || !*Cmd_Argv(1));
+
+	/*Patch 2289: before the clock read below, so no 'dev+'/'dev-' stamp can be later than the trailer's*/
+	IN_Journal_DeviceChanges(true);
 
 	/*ONE clock read, used for both halves.  Two calls here put the absolute in
 	  the trailer and the dt that leads to it a couple of microseconds apart, so
@@ -3142,10 +3279,16 @@ static void IN_Commands_Internal(qboolean deliverpaste)
 	  Guarded on inequality because Cvar_ForceSetValue rebuilds the string and runs
 	  the callbacks: this path runs every frame at several hundred fps and the value
 	  changes about twice per session.*/
-	if (in_rawmice.ival != in_rawmice_live)
-		Cvar_ForceSetValue(&in_rawmice, in_rawmice_live);
+	{	/*FTESurf Patch 2289: a backend that reports its raw path publishes that instead of the device count*/
+		int grant = (in_rawpath_live >= 0) ? in_rawpath_live : in_rawmice_live;
+		if (in_rawmice.ival != grant)
+			Cvar_ForceSetValue(&in_rawmice, grant);
+	}
 	if (in_rawkbds.ival != in_rawkbd_live)
 		Cvar_ForceSetValue(&in_rawkbds, in_rawkbd_live);
+	/*Patch 2289: device arrivals and removals, every frame so the ring never fills while no journal is open*/
+	if (mainthread && in_devchg_r != in_devchg_w)
+		IN_Journal_DeviceChanges(IN_Journal_Ready(&guard, mainthread));
 
 	/*Patch 484: publish the identity counters the same way, on the same guard.
 
@@ -3432,7 +3575,10 @@ void IN_Commands_Editor(void)
 
 /*FTESurf Patch 376: per seat, since the process began: what the ring delivered, what
   IN_MoveMouse read, and the reports raw input rejected (Patch 306).  cl_input.c
-  sends them in-band, so the Patch 312 counts join runs on the server's own file.*/
+  sends them in-band, so the Patch 312 counts join runs on the server's own file.
+  Patch 2289: `rejected` is the handle-less (injected) reports only.  Reports from a real
+  device that raw input refused (in_raw_unenum) and touchpad reports refused because the
+  touchpad is off (in_raw_padoff) are different facts and stay in the journal.*/
 static double in_cntring[MAX_SPLITS][2], in_cntread[MAX_SPLITS][2];
 void IN_CountsGet(int pnum, double *ring, double *read, int *rejected)
 {
@@ -3440,7 +3586,7 @@ void IN_CountsGet(int pnum, double *ring, double *read, int *rejected)
 	ring[1] = in_cntring[pnum][1];
 	read[0] = in_cntread[pnum][0];
 	read[1] = in_cntread[pnum][1];
-	*rejected = (in_raw_injected > 0 ? in_raw_injected : 0) + (in_raw_unenum > 0 ? in_raw_unenum : 0);
+	*rejected = in_raw_injected > 0 ? in_raw_injected : 0;
 }
 
 /* P1074: stats 102/187 are QC's STATOWNER/TASPAUSE. A spectator's target

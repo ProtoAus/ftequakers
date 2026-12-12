@@ -570,7 +570,12 @@ LONG WINAPI MainWndProc (
 			// raw input handling
 			INS_RawInput_Read((HANDLE)lParam);
 			break;
+		case WM_INPUT_DEVICE_CHANGE:	//FTESurf Patch 2289: a raw input device arrived or left
+			INS_RawInput_DeviceChange(wParam, (HANDLE)lParam);
+			lRet = 0;
+			break;
 		case WM_DEVICECHANGE:
+			INS_RawInput_DevicesChanged();	//FTESurf Patch 2289: before the main thread hears of it
 			COM_AddWork(WG_MAIN, INS_DeviceChanged, NULL, NULL, uMsg, 0);
 			lRet = TRUE;
 			break;

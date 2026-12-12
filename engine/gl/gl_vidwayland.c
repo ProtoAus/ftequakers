@@ -415,6 +415,7 @@ static struct wdisplay_s
 #ifdef WP_RELATIVE_POINTER_MANAGER_NAME
 	struct zwp_relative_pointer_manager_v1 *relative_pointer_manager;
 	struct zwp_relative_pointer_v1 *relative_pointer;
+	qboolean relative_pointer_seen;	//Patch 2289: a pointer has had a relative pointer since WL_Init
 #endif
 
 	//stupid csd crap to work around shitty wayland servers
@@ -2121,7 +2122,17 @@ qboolean WL_PublishGrant(void)
 {
 	if (!w.display)
 		return false;
-	in_rawmice_live = (w.pointer && w.relative_pointer && w.pointer_constraints)?1:0;
+	in_rawmice_live = (w.pointer && w.relative_pointer && w.pointer_constraints)?1:0;	//the count, for the journal header
+	/*FTESurf Patch 2289: the ranked grant is the raw path: both protocols bound and the pointer, if there is one,
+	  read through a relative pointer (bound late or refused, motion is absolute and compositor-accelerated, see
+	  wantabs).  The pointer itself goes when the seat loses its pointer capability (the last mouse unplugged, a
+	  KVM switch), and a grant that drops mid-run reads as a change of input; the next pointer is locked and read
+	  the same way.  Raised only once a relative pointer has existed, as in_win.c raises in_rawmice_live: with no
+	  pointer at launch it reads 0 until one arrives.*/
+	if (w.pointer && w.relative_pointer)
+		w.relative_pointer_seen = true;
+	in_rawpath_live = (w.relative_pointer_manager && w.pointer_constraints && w.relative_pointer_seen &&
+		(!w.pointer || w.relative_pointer))?1:0;
 	in_rawkbd_live = 0;
 	return true;
 }
@@ -3487,6 +3498,7 @@ static void WL_DeInit(void)
 	WL_InvalidateVRR();
 	memset(&w, 0, sizeof(w));
 	in_rawmice_live = 0;	//Patch 387: the grant dies with the display
+	in_rawpath_live = 0;	//Patch 2289
 	in_rawkbd_live = 0;
 }
 static qboolean WL_ApplyGammaRamps(unsigned int gammarampsize, unsigned short *ramps)

@@ -64,6 +64,16 @@ void GLVID_Crashed(void);
 #ifndef WM_APPCOMMAND
 #define WM_APPCOMMAND					0x0319
 #endif
+#ifndef WM_INPUT_DEVICE_CHANGE	//FTESurf Patch 2289: Vista and later, for older headers
+#define WM_INPUT_DEVICE_CHANGE			0x00FE
+#endif
+#ifndef GIDC_ARRIVAL
+#define GIDC_ARRIVAL					1
+#define GIDC_REMOVAL					2
+#endif
+#ifndef RIDEV_DEVNOTIFY
+#define RIDEV_DEVNOTIFY					0x00002000
+#endif
 
 #define WM_USER_SPEECHTOTEXT			(WM_USER+0)	//used by stt
 #define WM_USER_VIDSHUTDOWN				(WM_USER+4)	//used by multithreading
@@ -127,6 +137,8 @@ extern int in_extcommands, in_qcdebugged;
 qboolean INS_TouchAllowed(void);
 void INS_MouseActivateClick (int buttons);
 void INS_RawInput_Read(HANDLE in_device_handle);
+void INS_RawInput_DeviceChange(WPARAM wParam, HANDLE device);	//FTESurf Patch 2289: WM_INPUT_DEVICE_CHANGE
+void INS_RawInput_DevicesChanged(void);	//FTESurf Patch 2289: WM_DEVICECHANGE, on the window's own thread
 
 extern qboolean	winsock_lib_initialized;
 

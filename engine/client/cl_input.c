@@ -2421,7 +2421,8 @@ static qboolean CLFTE_SendVRCmd (sizebuf_t *buf, unsigned int seats)
   run, which is where the recorder writes its `in` row.  Cumulative, so a lost
   packet loses nothing; wrapped at 2^20 so a float32 holds them to 1/8 count.
     cursor_start   ring x, ring y, 1 (the payload version; never all zero)
-    cursor_impact  read x, read y, reports raw input rejected (Patch 306)
+    cursor_impact  read x, read y, reports raw input rejected (Patch 306); since
+                   Patch 2289 only handle-less (injected) ones, never a real device's
   ring == read on an honest client (in_generic.c IN_CountsGet).*/
 void IN_CountsGet(int pnum, double *ring, double *read, int *rejected);
 static float CL_CountWrap(double v)
