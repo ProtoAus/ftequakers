@@ -192,7 +192,10 @@ static const char *lw2_vs =
 	"varying vec2 uv;\n"
 	"void main() { uv = v_pos * 0.5 + 0.5; gl_Position = vec4(v_pos, 0.0, 1.0); }\n";
 /*Map the display's NDC into the wider projection before warping. The viewmodel holds in the unwarped crop;
-  the premultiplied HUD is sampled in display coordinates.*/
+  the premultiplied HUD is sampled in display coordinates. u_has: x scene, y hold the viewmodel, z HUD, w the viewmodel's
+  depth limit (Patch 2278: R_ViewmodelDepthLimit, ~0.667; the fixed 1/3 before held almost none of it). Where the turn
+  uncovers what the viewmodel hid, the scenery one step further along the turn shows, or (Patch 2278) where that is the
+  viewmodel too -- a weapon wider than the turn -- the scenery as drawn at this pixel: never copies of the weapon.*/
 static const char *lw2_fs =
 	"#version 120\n"
 	"uniform sampler2D s_scene, s_depth, s_hud;\n"
@@ -210,8 +213,12 @@ static const char *lw2_fs =
 	"		vec2 suv = clamp(h.xy / max(h.z, 0.001), -3.0, 3.0) * 0.5 + 0.5;\n"
 	"		if (u_has.y > 0.5)\n"
 	"		{\n"
-	"			if (texture2D(s_depth, center).r < 0.3333) suv = center;\n"
-	"			else if (texture2D(s_depth, suv).r < 0.3333) suv = suv + (suv - center);\n"
+	"			if (texture2D(s_depth, center).r < u_has.w) suv = center;\n"
+	"			else if (texture2D(s_depth, suv).r < u_has.w)\n"
+	"			{\n"
+	"				vec2 f = suv + (suv - center);\n"
+	"				suv = (texture2D(s_depth, f).r < u_has.w) ? center : f;\n"
+	"			}\n"
 	"		}\n"
 	"		col = texture2D(s_scene, suv).rgb;\n"
 	"	}\n"
@@ -221,18 +228,41 @@ static const char *lw2_fs =
 
 /*FTESurf Patch 1937, r_latewarp_pos: the picture as a grid mesh lifted into 3D by its depth (clip space of the drawn camera:
   uv*2-1, depth*2-1) and taken by m_reproj = P V1 (P V0)^-1 to the moved, turned eye; depth-tested where it folds. The
-  viewmodel's depth (< 1/3) reads as distant: the scenery behind it was never drawn, so it only turns; its pixels are
-  replaced by the scenery one step further along (latewarp.glsl's trick) and the overlay pass draws the held viewmodel.*/
+  scenery behind the viewmodel (depth < u_vm.x) was never drawn; the overlay pass draws the held viewmodel over it
+  (u_vm.y: the same limit while it is held, 0 with r_latewarp_viewmodel 0, when the weapon turns as distant scenery).
+  Patch 2278: the test was a fixed 1/3 before, so the weapon was lifted as world ~5 units away and the eye's movement threw
+  it across the screen. Its mesh points now take the depth of the nearest scenery found around it (out to a quarter of the
+  view each way; none: distant, as before), so the cells along its outline move with what lies behind them instead of
+  stretching from there to infinity; its pixels show the scenery one step further along, or where that is the weapon too,
+  the scenery as drawn at this pixel (never copies of the weapon).*/
 static const char *lw2_posvs =
 	"#version 120\n"
 	"attribute vec2 v_pos;\n"
 	"uniform sampler2D s_depth;\n"
 	"uniform mat4 m_reproj;\n"
+	"uniform vec2 u_vm;\n"
 	"varying vec2 uv;\n"
 	"void main()\n"
 	"{\n"
 	"	float d = texture2DLod(s_depth, v_pos, 0.0).r;\n"
-	"	if (d < 0.3333) d = 1.0;\n"
+	"	if (d < u_vm.x && u_vm.y <= 0.0)\n"
+	"		d = 1.0;\n"
+	"	else if (d < u_vm.x)\n"
+	"	{\n"
+	"		float b = 2.0;\n"
+	"		for (int i = 0; i < 4; i++)\n"
+	"		{\n"
+	"			vec2 dir = (i == 0) ? vec2(-1.0, 0.0) : (i == 1) ? vec2(1.0, 0.0) : (i == 2) ? vec2(0.0, -1.0) : vec2(0.0, 1.0);\n"
+	"			for (int k = 1; k <= 4; k++)\n"
+	"			{\n"
+	"				vec2 t = v_pos + dir * (0.0625 * float(k));\n"
+	"				if (t.x < 0.0 || t.x > 1.0 || t.y < 0.0 || t.y > 1.0) break;\n"
+	"				float e = texture2DLod(s_depth, t, 0.0).r;\n"
+	"				if (e >= u_vm.x) { b = min(b, e); break; }\n"
+	"			}\n"
+	"		}\n"
+	"		d = (b <= 1.0) ? b : 1.0;\n"
+	"	}\n"
 	"	vec4 c = m_reproj * vec4(v_pos * 2.0 - 1.0, d * 2.0 - 1.0, 1.0);\n"
 	"	if (c.w < 0.0001) c.w = 0.0001;\n"
 	"	c.z = min(c.z, c.w * 0.99999);\n"
@@ -243,12 +273,17 @@ static const char *lw2_posfs =
 	"#version 120\n"
 	"uniform sampler2D s_scene, s_depth;\n"
 	"uniform vec4 u_pixel;\n"
+	"uniform vec2 u_vm;\n"
 	"varying vec2 uv;\n"
 	"void main()\n"
 	"{\n"
 	"	vec2 c = uv;\n"
 	"	vec2 center = (gl_FragCoord.xy * u_pixel.xy - 0.5) * u_pixel.zw + 0.5;\n"
-	"	if (texture2D(s_depth, uv).r < 0.3333) c = uv + (uv - center);\n"
+	"	if (texture2D(s_depth, uv).r < u_vm.y)\n"
+	"	{\n"
+	"		vec2 f = uv + (uv - center);\n"
+	"		c = (texture2D(s_depth, f).r < u_vm.y) ? center : f;\n"
+	"	}\n"
 	"	gl_FragColor = vec4(texture2D(s_scene, c).rgb, 1.0);\n"
 	"}\n";
 //over it, blended premultiplied: the held viewmodel opaque, the HUD layer as coverage
@@ -262,7 +297,7 @@ static const char *lw2_overfs =
 	"{\n"
 	"	vec2 center = (uv - 0.5) * u_crop + 0.5;\n"
 	"	vec4 hud = texture2D(s_hud, uv);\n"
-	"	if (u_has.y > 0.5 && texture2D(s_depth, center).r < 0.3333)\n"
+	"	if (u_has.y > 0.5 && texture2D(s_depth, center).r < u_has.w)\n"
 	"		gl_FragColor = vec4(hud.rgb + texture2D(s_scene, center).rgb * (1.0 - hud.a), 1.0);\n"
 	"	else\n"
 	"		gl_FragColor = hud;\n"
@@ -287,7 +322,7 @@ static GLuint LW2_Shader(GLenum type, const char *src)
 static struct
 {
 	GLuint main, pos, over;
-	GLint mWarp, mHas, mCrop, pReproj, pPixel, oHas, oCrop;
+	GLint mWarp, mHas, mCrop, pReproj, pPixel, pVm, oHas, oCrop;
 	float *gridv;
 	unsigned int *gridi;
 	int gridw, gridh, gridcell, gridn;
@@ -473,6 +508,10 @@ static void LW2_Draw(const lw2set_t *s, double now, qboolean fresh)
 			qglUseProgramObjectARB(lw2gl.pos);
 			qglUniformMatrix4fvARB(lw2gl.pReproj, 1, GL_FALSE, M);
 			qglUniform4fARB(lw2gl.pPixel, 1.0f / w, 1.0f / h, s->crop[0], s->crop[1]);
+			{	//Patch 2278: x where the weapon ends, y the same while it is held (0: it turns as distant scenery)
+				float vm[2] = {sn->vmdepth, depth ? sn->vmdepth : 0};
+				qglUniform2fvARB(lw2gl.pVm, 1, vm);
+			}
 			qglVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, lw2gl.gridv);
 			qglDrawElements(GL_TRIANGLES, lw2gl.gridn, GL_UNSIGNED_INT, lw2gl.gridi);
 			qglDisable(GL_DEPTH_TEST);
@@ -481,7 +520,7 @@ static void LW2_Draw(const lw2set_t *s, double now, qboolean fresh)
 			qglBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
 			qglUseProgramObjectARB(lw2gl.over);
 			qglUniform2fvARB(lw2gl.oCrop, 1, s->crop);
-			qglUniform4fARB(lw2gl.oHas, 1, depth ? 1 : 0, 0, 0);
+			qglUniform4fARB(lw2gl.oHas, 1, depth ? 1 : 0, 0, sn->vmdepth);
 			qglVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, tri);
 			qglDrawArrays(GL_TRIANGLES, 0, 3);
 			qglDisable(GL_BLEND);
@@ -499,7 +538,7 @@ static void LW2_Draw(const lw2set_t *s, double now, qboolean fresh)
 	qglUseProgramObjectARB(lw2gl.main);
 	qglUniformMatrix3fvARB(lw2gl.mWarp, 1, GL_TRUE, H);
 	qglUniform2fvARB(lw2gl.mCrop, 1, s->crop);
-	qglUniform4fARB(lw2gl.mHas, scene ? 1 : 0, depth ? 1 : 0, 1, 0);
+	qglUniform4fARB(lw2gl.mHas, scene ? 1 : 0, depth ? 1 : 0, 1, sn->vmdepth);
 	qglVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, tri);
 	qglDrawArrays(GL_TRIANGLES, 0, 3);
 
@@ -616,6 +655,7 @@ static int LW2_Thread(void *arg)
 	{
 		lw2gl.pReproj = qglGetUniformLocationARB(lw2gl.pos, "m_reproj");
 		lw2gl.pPixel = qglGetUniformLocationARB(lw2gl.pos, "u_pixel");
+		lw2gl.pVm = qglGetUniformLocationARB(lw2gl.pos, "u_vm");	//Patch 2278
 		lw2gl.oHas = qglGetUniformLocationARB(lw2gl.over, "u_has");
 		lw2gl.oCrop = qglGetUniformLocationARB(lw2gl.over, "u_crop");
 	}

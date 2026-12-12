@@ -60,6 +60,7 @@ static cvar_t r_latewarp_debugturn = CVARFD("r_latewarp_debugturn", "", CVAR_NOT
 
 void (*latewarp_pumpinput)(void);
 extern unsigned int r2d_be_flags;
+float r_latewarp_params[4];	//Patch 2278: SP_E_LATEWARP, the composite's x: the viewmodel's depth limit (0: hold nothing)
 #define LW_CVARGROUP "Graphical Nicaties"	//renderer.c's GRAPHICALNICETIES
 
 #define LW_GX 32	//the warp mesh: a homography is smooth, so 32x18 affine cells stay well under a pixel from exact
@@ -81,6 +82,7 @@ static struct
 	float view[16];
 	vec3_t angles;
 	vec3_t origin;			//Patch 1937: the eye it was drawn from
+	float vmdepth;			//Patch 2278: R_ViewmodelDepthLimit of its viewmodel projection
 	vrect_t vrect;
 	double tbegin;			//when this frame's capture began (after its input was drained)
 	double tpeek;			//when the composite read the mouse
@@ -325,6 +327,7 @@ void LateWarp_Snapshot(latewarp_snap_t *snap)
 	VectorCopy(lw.angles, snap->angles);
 	snap->vrect = lw.vrect;
 	VectorCopy(lw.origin, snap->origin);	//Patch 1937: where it was drawn from, and how fast the player was moving
+	snap->vmdepth = lw.vmdepth;	//Patch 2278
 	VectorCopy(pv->simvel, snap->velocity);
 	snap->viewpitch = pv->viewangles[PITCH];
 	snap->minpitch = cl.minpitch;
@@ -371,6 +374,7 @@ void LateWarp_ViewDrawn(void)
 	memcpy(lw.view, r_refdef.m_view, sizeof(lw.view));
 	VectorCopy(r_refdef.viewangles, lw.angles);
 	VectorCopy(r_refdef.vieworg, lw.origin);	//Patch 1937
+	lw.vmdepth = R_ViewmodelDepthLimit(r_refdef.m_projection_view);	//Patch 2278: what the viewmodel hold tests against
 	lw.vrect = r_refdef.vrect;
 }
 
@@ -637,6 +641,7 @@ void LateWarp_DrawComposite(texid_t scene, texid_t scenedepth, texid_t hud, qboo
 		{
 			s->defaulttextures->base = scene;
 			s->defaulttextures->fullbright = depth ? scenedepth : r_whiteimage;
+			r_latewarp_params[0] = depth ? lw.vmdepth : 0;	//Patch 2278: was a fixed 1/3 in the shader
 			if (R2D_Flush)
 				R2D_Flush();
 			BE_DrawMesh_Single(s, &lw_mesh, NULL, r2d_be_flags);

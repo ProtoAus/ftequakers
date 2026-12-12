@@ -5228,6 +5228,12 @@ static void BE_Program_Set_Attributes(const program_t *prog, struct programpermu
 				qglUniform4fvARB(ph, 1, r_speedblur_params);
 			}
 			break;
+		case SP_E_LATEWARP:	//FTESurf Patch 2278
+			{
+				extern float r_latewarp_params[4];
+				qglUniform4fvARB(ph, 1, r_latewarp_params);
+			}
+			break;
 		case SP_M_CAPTUREDEPTHREFL:
 			qglUniformMatrix4fvARB(ph, 1, false, be_capkeep.g[1].hasdepth ? be_capkeep.g[1].depthinv : be_identity16);
 			break;

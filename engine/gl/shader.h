@@ -491,6 +491,7 @@ typedef struct {
 		SP_M_TAAREPROJFAR,		//FTESurf Patch 2183: the same for a point infinitely far away (the cameras' turn only)
 		SP_M_SPEEDBLUR,			//FTESurf Patch 2276: r_speedblur's clip space to the camera moved back by half the streak
 		SP_E_SPEEDBLUR,			//FTESurf Patch 2276: r_speedblur's x strength, y longest half-streak (pixels), z viewmodel depth limit, w most samples
+		SP_E_LATEWARP,			//FTESurf Patch 2278: r_latewarp's composite, x the viewmodel depth limit (0: hold nothing)
 
 		SP_RENDERTEXTURESCALE,	/*multiplier for currentrender->texcoord*/
 		SP_SOURCESIZE,			/*size of $sourcecolour*/

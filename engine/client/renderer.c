@@ -1887,6 +1887,12 @@ void Renderer_Init(void)
 	Cvar_Register (&r_taa_jitter, GRAPHICALNICETIES);
 	Cvar_Register (&r_taa_reset, GRAPHICALNICETIES);
 	Cvar_Register (&r_taa_motion, GRAPHICALNICETIES);
+#ifdef GLQUAKE
+	{
+		void R_TAA_Init(void);	//gl_rmain.c, FTESurf Patch 2278: r_taa_stats
+		R_TAA_Init();
+	}
+#endif
 	Cvar_Register (&r_speedblur, GRAPHICALNICETIES);	//FTESurf Patch 2276
 	Cvar_Register (&r_speedblur_shutter, GRAPHICALNICETIES);
 	Cvar_Register (&r_speedblur_minspeed, GRAPHICALNICETIES);

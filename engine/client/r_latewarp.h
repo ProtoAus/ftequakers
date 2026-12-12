@@ -28,7 +28,9 @@ THE BACKEND CONTRACT, in frame order. A Vulkan port implements the same four poi
 Shader: "latewarp" is a builtin program, shaders/glsl/latewarp.glsl for GL and shaders/vulkan/latewarp.glsl
 for Vulkan (its SPIR-V blob is already in gl/r_bishaders.h). Its vertex texcoord is the warped source position,
 its lightmap texcoord the pixel's own; s_diffuse is the scene, s_fullbright the scene's depth (white: none), and
-it holds the viewmodel (depth < 1/3, the range gl_rmain.c's m_projection_view squeezes it into) where it was drawn.
+it holds the viewmodel where it was drawn: depth under e_latewarp.x (Patch 2278: R_ViewmodelDepthLimit of the captured
+view, ~0.667 on GL; a fixed 1/3 before, which held almost none of it). A Vulkan port sets it the same way (Vulkan's
+viewmodel band is [0.33, 0.667): shaders/vulkan/latewarp.glsl's VIEWMODEL_DEPTH 1/3 is wrong there too).
 */
 #ifndef R_LATEWARP_H
 #define R_LATEWARP_H
@@ -80,7 +82,8 @@ typedef struct
 	float yawpercount, pitchpercount;	//degrees per mouse count, signed; 0: that axis does not turn the view
 	float viewpitch, minpitch, maxpitch;	//CL_ClampPitch's clamp, about the pitch this frame simulated
 	float maxdeg;				//r_latewarp_max
-	qboolean viewmodel;			//r_latewarp_viewmodel: hold depth < 1/3 still
+	qboolean viewmodel;			//r_latewarp_viewmodel: hold the viewmodel (depth < vmdepth) still
+	float vmdepth;				//Patch 2278: R_ViewmodelDepthLimit of the view drawn
 	qboolean pos;				//Patch 1937 r_latewarp_pos: move with the player too
 	float posmax;				//r_latewarp_posmax, units
 	int posgrid;				//r_latewarp_posgrid, pixels a mesh cell
