@@ -1352,6 +1352,7 @@ static qboolean vbsp_tail1713;	//the exe answers plugmodeltail1713_name: its mod
 static qboolean vbsp_tail1812;	//FTESurf Patch 1812: ...plugmodeltail1812_name: it sweeps a model's vphysalt only from mover 17
 static qboolean vbsp_tail1919;	//FTESurf Patch 1919: ...plugmodeltail1919_name: model_t has LightPointSource, entity_t srclight
 static qboolean vbsp_tail2150;	//FTESurf Patch 2150: ...plugmodeltail2150_name: model_t has scaledprops/scaledknown, BIH_MODELSCALED
+static qboolean vbsp_tail2293;	//FTESurf Patch 2293: ...plugmodeltail2293_name: model_t has LightPointLightmap
 static unsigned int vbsp_stat_vphysmodels, vbsp_stat_vphysrefused, vbsp_stat_vphyspieces;
 
 typedef struct
@@ -15220,6 +15221,116 @@ static void VBSP_LightPointFold(struct model_s *model, const vec3_t point, vec3_
 	VBSP_LightPointCubeEx(model, point, res_diffuse, res_ambient, res_dir, NULL, true);
 }
 
+//FTESurf Patch 2293: model_t.LightPointLightmap -- the lightmap of the nearest lit face crossed going from start toward end
+//(downward: its front to its back), found in the leaves the segment passes as well as on the node planes: a func_detail
+//floor (most surf platforms) splits nothing, so it is only in its leaves' face lists. Style 0's first set (the flat one on
+//a bumped face, in both layouts VBSP_RepackLighting leaves), bilinear, scaled as LightPoint3C_AccumLuxel scales E5BGR9
+//(2^(exp-17): the surface build's texel bytes, getlight's 0..255). On a Strata sun-page map (VBSP_SunPageToIndirect)
+//style 0 is the indirect light: the baked sun goes back on as lightmapped.glsl puts it, in linear light.
+static qboolean VBSP_LightmapFace(model_t *mod, msurface_t *surf, const vec3_t p, vec3_t res)
+{
+	vbspinfo_t *prv = (vbspinfo_t*)mod->meshinfo;
+	const vec4_t *lmv;
+	const unsigned int *lm;
+	float fs, ft, w[4];
+	int k, ch, s0, t0, s1, t1, smax, tmax, at[4];
+
+	lmv = prv->texinfo[surf->texinfo - mod->texinfo].lmvecs;
+	fs = DotProduct(p, lmv[0]) + lmv[0][3] - surf->texturemins[0];
+	ft = DotProduct(p, lmv[1]) + lmv[1][3] - surf->texturemins[1];
+	if (fs < 0 || ft < 0 || fs > surf->extents[0] || ft > surf->extents[1])
+		return false;
+	smax = surf->extents[0] + 1;	//lmshift is 0 on every VBSP face
+	tmax = surf->extents[1] + 1;
+	s0 = (int)fs; t0 = (int)ft;
+	s1 = min(s0 + 1, smax - 1); t1 = min(t0 + 1, tmax - 1);
+	s0 = min(s0, smax - 1); t0 = min(t0, tmax - 1);
+	fs -= (int)fs; ft -= (int)ft;
+	at[0] = t0*smax + s0;	w[0] = (1-fs)*(1-ft);
+	at[1] = t0*smax + s1;	w[1] = fs*(1-ft);
+	at[2] = t1*smax + s0;	w[2] = (1-fs)*ft;
+	at[3] = t1*smax + s1;	w[3] = fs*ft;
+	lm = (const unsigned int*)surf->samples;
+	VectorClear(res);
+	for (k = 0; k < 4; k++)
+	{
+		unsigned int l = lm[at[k]];
+		float v[3], sc = pow(2, (int)(l>>27) - 24);	//the luxel as the shaders read it, sRGB, 1 = full
+		for (ch = 0; ch < 3; ch++)
+			v[ch] = ((l >> (9*ch)) & 0x1ff) * sc;
+		if (mod->sunvisdata && prv->sun_have)
+		{
+			float page = mod->sunvisdata[(surf->samples - mod->lightdata)/4 + at[k]] * (1.0f/255);
+			for (ch = 0; ch < 3; ch++)
+				v[ch] = M_LinearToSRGB(M_SRGBToLinear(v[ch], 1) + prv->sun_intensity[ch] * page, 1);
+		}
+		for (ch = 0; ch < 3; ch++)
+			res[ch] += w[k] * v[ch] * 128;
+	}
+	return true;
+}
+//the nearest crossing of start..end (fraction *best, below 1 = found) over surfaces[0..num)
+static void VBSP_LightmapFaces(model_t *mod, msurface_t **list, msurface_t *first, int num, const vec3_t start, const vec3_t end, float *best, vec3_t res)
+{
+	int i;
+	for (i = 0; i < num; i++)
+	{
+		msurface_t *surf = list ? list[i] : first + i;
+		float d0, d1, t;
+		vec3_t p, got;
+		if ((surf->flags & (SURF_DRAWTILED|SURF_NODRAW)) || !surf->samples || !surf->texinfo || !surf->plane)
+			continue;
+		d0 = DotProduct(start, surf->plane->normal) - surf->plane->dist;
+		d1 = DotProduct(end, surf->plane->normal) - surf->plane->dist;
+		if (surf->flags & SURF_PLANEBACK)
+			d0 = -d0, d1 = -d1;
+		if (d0 < 0 || d1 >= 0)
+			continue;	//not from its front to its back
+		t = d0 / (d0 - d1);
+		if (t >= *best)
+			continue;
+		VectorInterpolate(start, t, end, p);
+		if (VBSP_LightmapFace(mod, surf, p, got))
+		{
+			*best = t;
+			VectorCopy(got, res);
+		}
+	}
+}
+static void VBSP_LightmapNode(model_t *mod, mnode_t *node, const vec3_t start, const vec3_t end, const vec3_t s0, const vec3_t s1, float *best, vec3_t res)
+{
+	float front, back, frac;
+	int side;
+	vec3_t mid;
+	if (node->contents != -1)
+	{
+		mleaf_t *leaf = (mleaf_t*)node;
+		VBSP_LightmapFaces(mod, leaf->firstmarksurface, NULL, leaf->nummarksurfaces, s0, s1, best, res);
+		return;
+	}
+	front = DotProduct(start, node->plane->normal) - node->plane->dist;
+	back = DotProduct(end, node->plane->normal) - node->plane->dist;
+	side = front < 0;
+	if ((back < 0) == side)
+	{
+		VBSP_LightmapNode(mod, node->children[side], start, end, s0, s1, best, res);
+		return;
+	}
+	frac = front / (front - back);
+	VectorInterpolate(start, frac, end, mid);
+	VBSP_LightmapNode(mod, node->children[side], start, mid, s0, s1, best, res);
+	VBSP_LightmapFaces(mod, NULL, mod->surfaces + node->firstsurface, node->numsurfaces, s0, s1, best, res);
+	VBSP_LightmapNode(mod, node->children[!side], mid, end, s0, s1, best, res);
+}
+static qboolean VBSP_LightPointLightmap(struct model_s *model, const vec3_t start, const vec3_t end, vec3_t res)
+{
+	float best = 1.0001f;
+	if (!model->lightdata || model->lightmaps.fmt != LM_E5BGR9 || !model->rootnode || !model->meshinfo)
+		return false;
+	VBSP_LightmapNode(model, model->rootnode, start, end, start, end, &best, res);
+	return best <= 1;
+}
+
 /*FTESurf Patch 1919: one light as VertexLitGeneric's shader takes it (SDK 2013 common_vs_fxc.h), its parameters in
   vertexlit.glsl's e_srclight layout: type 0 point, 1 spot, 2 directional; spot = (exponent, stopdot2, 1/(stopdot-stopdot2))
   as LightDesc_t::RecalculateDerivedValues derives them.  An emit_surface light is the spot VRAD's own surface falloff
@@ -16167,6 +16278,8 @@ static qboolean VBSP_LoadModel(model_t *mod, qbyte *mod_base, size_t filelen, ch
 		mod->LightPointFold			= VBSP_LightPointFold;	//FTESurf Patch 1717
 	if (vbsp_tail1919)
 		mod->LightPointSource		= VBSP_LightPointSource;	//FTESurf Patch 1919
+	if (vbsp_tail2293)
+		mod->LightPointLightmap		= VBSP_LightPointLightmap;	//FTESurf Patch 2293
 //	mod->funcs.StainNode			= VBSP_StainNode;
 //	mod->funcs.MarkLights			= VBSP_MarkLights;
 	mod->funcs.GenerateShadowMesh	= VBSP_GenerateShadowMesh;
@@ -16359,7 +16472,8 @@ static qboolean VBSP_LoadMap (model_t *mod, void *filein, size_t filelen)
 		mod = modfuncs->BeginSubmodelLoad(name);
 		//FTESurf Patch 1717: only as much of model_t as the exe has (its tails, com_mesh.h); a whole-struct copy
 		//on an older exe ran past this slot into the next model's name
-		memcpy(mod, wmod, vbsp_tail2150 ? sizeof(*mod) : vbsp_tail1919 ? offsetof(model_t, scaledprops) :
+		memcpy(mod, wmod, vbsp_tail2293 ? sizeof(*mod) : vbsp_tail2150 ? offsetof(model_t, LightPointLightmap) :
+			vbsp_tail1919 ? offsetof(model_t, scaledprops) :
 			vbsp_tail1748 ? offsetof(model_t, LightPointSource) :
 			vbsp_tail1717 ? offsetof(model_t, farfixbrushes) :
 			vbsp_tail1713 ? offsetof(model_t, LightPointFold) :
@@ -16767,6 +16881,7 @@ qboolean VBSP_Init(void)
 	vbsp_tail1812 = plugfuncs->GetEngineInterface(plugmodeltail1812_name, sizeof(int)) != NULL;	//FTESurf Patch 1812
 	vbsp_tail1919 = plugfuncs->GetEngineInterface(plugmodeltail1919_name, sizeof(int)) != NULL;	//FTESurf Patch 1919
 	vbsp_tail2150 = plugfuncs->GetEngineInterface(plugmodeltail2150_name, sizeof(int)) != NULL;	//FTESurf Patch 2150
+	vbsp_tail2293 = plugfuncs->GetEngineInterface(plugmodeltail2293_name, sizeof(int)) != NULL;	//FTESurf Patch 2293
 
 	//nettest: a dedicated/headless server has no client Image/renderer interface (the same condition the
 	//"hl2: VTF/VMT/TTH support unavailable" banners report).  Mark qrenderer QR_NONE so the renderer-only

@@ -354,6 +354,8 @@ typedef struct modplugfuncs_s
 #define plugmodeltail1919_name "FTESurfModelTail/1919"
 //FTESurf Patch 2150: likewise for model_t.scaledprops/scaledknown, and the exe traces BIH_MODELSCALED (com_bih.h).
 #define plugmodeltail2150_name "FTESurfModelTail/2150"
+//FTESurf Patch 2293: likewise for model_t.LightPointLightmap.
+#define plugmodeltail2293_name "FTESurfModelTail/2293"
 } plugmodfuncs_t;
 #define MODPLUGFUNCS_VERSION 6	//FTESurf Patch 764: struct bihtransform_s grew (the plugin fills it, com_bih.c reads it); 888: again, and model_t.phyfixed
 

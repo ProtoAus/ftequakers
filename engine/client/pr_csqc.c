@@ -6276,6 +6276,15 @@ static void QCBUILTIN PF_cl_getlight (pubprogfuncs_t *prinst, struct globalvars_
 		VectorSet(G_VECTOR(OFS_RETURN), 0, 0, 0);
 	else
 	{
+		//FTESurf Patch 2293 (FTESURF_GETLIGHT_LIGHTMAP): lpflags 1 reads the lightmap of the floor up to 96 units below
+		if (prinst->callargc > 1 && ((int)G_FLOAT(OFS_PARM1) & 1) && csqc_world.worldmodel->LightPointLightmap)
+		{
+			vec3_t end;
+			VectorCopy(G_VECTOR(OFS_PARM0), end);
+			end[2] -= 96;
+			if (csqc_world.worldmodel->LightPointLightmap(csqc_world.worldmodel, G_VECTOR(OFS_PARM0), end, G_VECTOR(OFS_RETURN)))
+				return;
+		}
 		csqc_world.worldmodel->funcs.LightPointValues(csqc_world.worldmodel, G_VECTOR(OFS_PARM0), ambient, diffuse, dir);
 		VectorMA(ambient, 0.5, diffuse, G_VECTOR(OFS_RETURN));
 	}

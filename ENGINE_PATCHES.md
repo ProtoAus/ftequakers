@@ -1,5 +1,21 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2293 — CSQC getlight can read the floor's lightmap on Source maps (FTESURF_GETLIGHT_LIGHTMAP)
+
+**Problem.** Lex (13 Dec), on P2287's Christmas mode: the deep snow on start floors was "all shaded the same" and the trees and snowmen were brighter than the snow they stand on. On a Source map CSQC's getlight answers from the leaf's ambient cube and the lights reaching the point (VBSP_LightPointValues), never the lightmap: on surf_tensor2's stage starts that is 155 against the floor's 47, so a model lit by it glows and a sheet lit by it is one flat level.
+
+**Change.** Client engine + HL2 plugin.
+- `getlight(org, 1)` (lpflags, pr_csqc.c PF_cl_getlight) returns the lightmap of the nearest lit face crossed going 96 units straight down from org, on getlight's 0..255 scale (style 0 at its normal value, bilinear). Where there is none, or the world has no hook, the usual answer. Advertised as `FTESURF_GETLIGHT_LIGHTMAP` (pr_bgcmd.c), so CSQC can tell. A Quake-format map has no hook: its usual answer already comes from the lightmap below.
+- `model_t.LightPointLightmap` (gl_model.h, appended), set by the HL2 plugin only on an exe answering `plugmodeltail2293_name` (com_mesh.h, plugin.c), as Patches 1717/1919/2150 did; the submodel copy stops before it on an older exe.
+- VBSP_LightPointLightmap (mod_vbsp.c) walks the BSP along the segment, testing the faces on each node plane AND in each leaf it passes, keeping the nearest front-to-back crossing whose lightmap rectangle holds the point: a func_detail floor (most surf platforms) splits nothing and is only in its leaves' face lists, so a Quake-style node walk (GLRecursiveLightPoint3C) misses it (surf_utopia: 0 of 250 floor points before, 189-250 after). Luxels decode as LightPoint3C_AccumLuxel does (2^(exp-17)). On a Strata sun-page map (Patch 1781, VBSP_SunPageToIndirect) style 0 is only the indirect light, so the baked sun goes back on as lightmapped.glsl puts it, in linear light; without that surf_colin_blaster_69000's sunlit floors read as shade (40 against 110).
+
+**Verified.** Linux, RTX 2080 SUPER, headless labwc (gles2) rigs at 1920x1200 under FTESurf-worktrees/xmastune-20261212-77 (look.py scripts, rig/game-eng), with WorldofSurf's P2293 csprogs:
+- `xmas_bench` (2000 calls, gettime): the lightmap read 0.5-2 us on floors (tensor2's start 250 of 250 floor points read it; 7.5-8.5 us where nothing lies below and it falls back), against 7.5 us for getlight's cube on tensor2 and 2 us on utopia.
+- Values: tensor2 stage-start floors 45-53 (cube 123-165); colinblaster stage 3 sunlit 110 (indirect alone 37), shaded 40; utopia 72 (cube 145).
+- The csprogs' deep snow lit from it, x2.4 for the world shader's overbright, measured against the engine's floor snow in matched screenshots: tensor2 -0-8%, colinblaster (sun) +10%, utopia -13%.
+- Builds: linux64 `m-rel` and `plugins-rel` (hl2), no new warnings in the touched files.
+- Not tested: Windows, Vulkan (CSQC-only feature; nothing renderer-side), lightstyled faces (style 0 only), displacement floors (their base face's lightmap rectangle is used), a 0.1.91 plugin with this exe and the reverse (the handshake follows Patch 2150's; read, not run).
+
 ## Patch 2291 — Lobby finishes: start hitch, retry gap and map effects; the facts go to the backend
 
 **Problem.** Lex (12 Dec): when a check finds something, the player's run should carry on and the facts should go to the backend for the admins. On lobbies a check gap (input, slow clock, counts, old clock, other map, no ruleset) was told to the finisher and spectators ("unranked (...)", the banner, the card) and refused in tournaments; a start packet that ran past the leave (P1675), an inherited map effect from another player or attempt (P1129) and a retry whose time away could not be measured turned the run into practice; the input facts were posted only for failed runs; lobbies kicked a client whose map copy differed (sv_mapcheck 1) although P2177 ranks that run marked.

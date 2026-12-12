@@ -1242,6 +1242,10 @@ typedef struct model_s
 	unsigned int	scaledprops;
 	qboolean		scaledknown;
 	struct model_s	*scaledtree;
+	//FTESurf Patch 2293: the world lightmap of the first lit face on start..end (hl2 plugin, VBSP_LightPointLightmap),
+	//0..255 like getlight; false = none there.  NULL = none.  APPEND-ONLY; set only on an exe answering
+	//plugmodeltail2293_name.  CSQC getlight(org, 1) reads it.
+	qboolean		(*LightPointLightmap)(struct model_s *model, const vec3_t start, const vec3_t end, vec3_t res);
 } model_t;
 
 //FTESurf Patch 1911: a world batch about to take its first mesh of this view; lists it once per top-level view.
