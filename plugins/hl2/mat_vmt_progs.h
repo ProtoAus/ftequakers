@@ -5520,6 +5520,7 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "!!ver 110\n"
 "!!permu FOG\n"
 "!!samps diffuse\n"
+"!!cvarf hl2_detail_dist\n"
 
 "#include \"sys/defs.h\"\n"
 
@@ -5527,9 +5528,11 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 //mod_vbsp.c VBSP_DetailBuild.  v_normal carries the billboard: x along the viewer's horizontal right,
 //y up, z 1 when fully screen-aligned (orientation 1); 0,0,0 for a sprite or shape the map fixed in
 //place, whose corner is already in v_position.
-//MAXD/FADE are cl_detaildist/cl_detailfade after env_detail_controller: alpha falls off in squared
-//distance from (MAXD-FADE)^2 to MAXD^2. Dither coverage so cells need no back-to-front sort.
-//An explicitly translucent atlas contributes sampled opacity; authored cutouts still test at MASK.
+//MAXD/FADE are cl_detaildist/cl_detailfade after env_detail_controller, both times hl2_detail_dist (P2308,
+//live): alpha falls off in squared distance from (MAXD-FADE)^2 to MAXD^2. Coverage, so cells need no
+//back-to-front sort: alpha-to-coverage under MSAA, else a screen-space dither (P2308: the dither drew
+//every soft grass edge as a stipple at full resolution). An explicitly translucent atlas contributes
+//sampled opacity; authored cutouts still test at MASK.
 "#ifndef MAXD\n"
 "#define MAXD 1200.0\n"
 "#endif\n"
@@ -5547,6 +5550,7 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 
 "varying vec2 tex_c;\n"
 "varying vec4 vex_color;\n"
+"uniform float cvar_hl2_detail_dist;\n"
 
 "#ifdef VERTEX_SHADER\n"
 "void main ()\n"
@@ -5562,8 +5566,9 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "up = normalize(cross(normalize(d), right));\n"
 "pos += right * v_normal.x + up * v_normal.y;\n"
 "}\n"
-"float far2 = float(MAXD) * float(MAXD);\n"
-"float near = max(float(MAXD) - float(FADE), 0.0);\n"
+"float k = clamp(cvar_hl2_detail_dist, 0.25, 8.0); //mod_vbsp.c VBSP_DetailDraw culls with the same clamp\n"
+"float far2 = float(MAXD) * k * float(MAXD) * k;\n"
+"float near = max(float(MAXD) - float(FADE), 0.0) * k;\n"
 "vex_color = v_colour;\n"
 "vex_color.a = clamp((far2 - dot(d, d)) / max(far2 - near * near, 1.0), 0.0, 1.0);\n"
 "tex_c = v_texcoord;\n"
@@ -5589,13 +5594,25 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "#ifdef TEXOPACITY\n"
 "coverage *= c.a;\n"
 "#endif\n"
+"#ifdef FTE_ALPHACOVERAGE\n"
+"if (e_alphacoverage > 0.0)\n"
+"{\n"
+"if (coverage <= 0.0)\n"
+"discard;\n"
+"}\n"
+"else\n"
+"#endif\n"
 //One threshold for opacity and distance so both attenuate coverage independently.
 "if (coverage < 1.0 && coverage <= fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))))\n"
 "discard;\n"
 "gl_FragColor = fog4(vec4(c.rgb * vex_color.rgb, 1.0));\n"
-"#if defined(DETAIL_MASKED) && defined(FTE_ALPHACOVERAGE)\n"
+"#ifdef FTE_ALPHACOVERAGE\n"
 "if (e_alphacoverage > 0.0)\n"
-"gl_FragColor.a = min(a2c, 1.0);\n"
+"#ifdef DETAIL_MASKED\n"
+"gl_FragColor.a = min(a2c, 1.0) * coverage;\n"
+"#else\n"
+"gl_FragColor.a = coverage;\n"
+"#endif\n"
 "#endif\n"
 "}\n"
 "#endif\n"

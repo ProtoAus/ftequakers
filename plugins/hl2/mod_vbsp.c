@@ -138,6 +138,7 @@ extern char vmt_stat_missing_name[VMT_MISSING_LIST][MAX_QPATH];
 extern int vmt_stat_unparsed;	//FTESurf Patch 181, found but would not parse -- a different fault
 extern char vmt_stat_unparsed_name[VMT_MISSING_LIST][MAX_QPATH];
 void Mat_VMT_ResetStats (void);
+extern qboolean vmt_hdrmap;	//FTESurf Patch 2308, mat_vmt.c
 int Mat_VMT_ReportUnsupported(void);
 extern cvar_t *hl2_water, *hl2_waterlod, *hl2_refract, *hl2_translucent;
 cvar_t *vk_source_effects_active;
@@ -201,6 +202,7 @@ cvar_t *hl2_texdiag;	//FTESurf build 11: the engine's r_texdiag, borrowed -- see
 static cvar_t *hl2_propdist;	//FTESurf Patch 193: default draw distance for props that declare no fade -- see VBSP_PrepareFrame.
 static cvar_t *vbsp_r_shadows, *vbsp_r_shadows_distance, *vbsp_r_shadows_cascades, *vbsp_r_shadows_cascade_dist, *vbsp_r_shadows_slots, *vbsp_r_shadows_sunfloor, *vbsp_r_shadows_sunlm, *vbsp_r_shadows_worldcast;	//FTESurf Patch 1760/1762: the engine's
 static cvar_t *hl2_detail;	//FTESurf Patch 1038: detail props (grass) -- see VBSP_DetailBuild.
+static cvar_t *hl2_detail_dist;	//FTESurf Patch 2308: their draw distance as a multiple of Source's (vmt/detail reads it too)
 cvar_t *hl2_rigidprops;			//FTESurf Patch 230: read by Mod_LoadHL2Model in mod_hl2.c, registered here with the rest.
 
 extern volatile int phy_stat_hull, phy_stat_nofile, phy_stat_jointed;
@@ -11804,8 +11806,9 @@ static void VBSP_DetailCensus_f(void)
 		return;
 	}
 	c0 = prv->numdetailcells ? prv->detailcells[0].ent.model : NULL;
-	Con_Printf("%s: %u cells (%s), draw distance %g fading over %g; last frame: %u drawn, %u beyond it, %u outside the PVS, %u off screen, %u not loaded\n",
+	Con_Printf("%s: %u cells (%s), draw distance %g fading over %g (x%g, hl2_detail_dist); last frame: %u drawn, %u beyond it, %u outside the PVS, %u off screen, %u not loaded\n",
 		mod->name, (unsigned)prv->numdetailcells, prv->detailmaterial, prv->detailmaxd, prv->detailfade,
+		bound(0.25, hl2_detail_dist ? hl2_detail_dist->value : 1, 8.0),
 		vbsp_detailstat.drawn, vbsp_detailstat.distant, vbsp_detailstat.pvs, vbsp_detailstat.frustum, vbsp_detailstat.notloaded);
 	Con_Printf("  eye %g %g %g, nearest cell %g units\n", vbsp_detailstat.eye[0], vbsp_detailstat.eye[1], vbsp_detailstat.eye[2], vbsp_detailstat.nearest < 0 ? -1 : sqrt(vbsp_detailstat.nearest));
 	if (c0)
@@ -11830,7 +11833,8 @@ static void VBSP_DetailDraw(model_t *mod, const qbyte *surfvis, int area)
 		VectorCopy(refdef->vieworg, vbsp_detailstat.eye);
 		vbsp_detailstat.nearest = -1;
 	}
-	maxd2 = prv->detailmaxd * prv->detailmaxd;
+	maxd2 = prv->detailmaxd * bound(0.25, hl2_detail_dist ? hl2_detail_dist->value : 1, 8.0);	//P2308: vmt/detail fades at the same distance
+	maxd2 *= maxd2;
 	for (i = 0; i < prv->numdetailcells; i++)
 	{
 		detailcell_t *c = &prv->detailcells[i];
@@ -16108,6 +16112,7 @@ static qboolean VBSP_LoadModel(model_t *mod, qbyte *mod_base, size_t filelen, ch
 
 		//VBSP_LoadLighting's own choice, verbatim, and the one the leaf ambient cube must agree with.
 		usehdr = lit_hdr && !(hl2_favour_ldr->ival && lit_ldr);
+		vmt_hdrmap = usehdr;	//FTESurf Patch 2308: the materials' hdr?/ldr? keys and _hdr_dx9 blocks follow it
 		if (usehdr)
 			mod->engineflags |= MDLF_SOURCEHDR;	//FTESurf Patch 1764: Source runs its auto-exposure on this lighting
 		//VBSP_LoadLeafLight's FIRST branch, verbatim.  Only when this is true is the LDR half dead.
@@ -17070,6 +17075,7 @@ qboolean VBSP_Init(void)
 		cmdfuncs->AddCommand("hl2_spranim", Mat_VMT_SprAnim_f, "Lists the env_sprite flipbooks drawn at their own framerate (hl2_sprite_framerate) since the plugin loaded.");
 
 		hl2_detail = cvarfuncs->GetNVFDG("hl2_detail", "1", CVAR_ARCHIVE, "Draws the grass and small plants some maps scatter on the ground. 0 off, 1 on.", MAPOPTIONS);
+		hl2_detail_dist = cvarfuncs->GetNVFDG("hl2_detail_dist", "1", CVAR_ARCHIVE, "How far the grass and small plants draw, as a multiple of the map's own distance (1 = as in Source, usually 1200 units; up to 8). Higher costs frame rate on grassy maps. Live; OpenGL.", MAPOPTIONS);
 
 		hl2_propdist = cvarfuncs->GetNVFDG("hl2_propdist", "0", CVAR_ARCHIVE, "Maximum draw distance, in units, for static props that declare NO fade distance of their own -- which on some maps is all of them (surf_demise: 2350 of 2350, median distance from the start 24,185 units, and drawing them costs 4.11M of the frame's 5.2M draw indices).\n0: no limit -- draw every prop at any distance (default, and what shipped before).\n>0: skip props further away than this. Source applies its own r_propsmaxdist in the same situation, so a limit here is closer to the map author's intent than none; the trade is that distant scenery disappears, which on a wide-open map is part of the view. Props that set their own fade distance are unaffected either way.", MAPOPTIONS);
 

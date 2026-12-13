@@ -1761,6 +1761,30 @@ static qboolean VMT_IsKnownIgnoredBlock(const char *key)
 static char *VMT_ParseBlock(const char *fname, vmtstate_t *st, char *line);
 
 /*
+FTESurf Patch 2308: the shader-named fallback block CS:S's material system merges over the material's keys on a DX9
+card (materialsystem.so: after the DX-level names it tries "hdr_dx9", then "hdr" -- only while HDR is on -- then "dx9",
+each bare or as "<shader>_<suffix>", and takes the first found). HL2's citadel_tilefloor016a is $envmaptint .6 at the
+top and .01 + a normal-map-alpha mask in LightmappedGeneric_DX9 / _HDR_DX9; skipped, surf_fruits' walls mirrored
+the default cubemap at 0.6. 147 HL2 and 9 CS:S materials carry these blocks (mostly that tint fix and $bumpmap).
+Returns 0..2 (lower wins) or -1.
+*/
+qboolean vmt_hdrmap = true;	//Source enables HDR only on a map with HDR lighting; mod_vbsp.c sets it from usehdr
+static int VMT_FallbackRank(const char *type, const char *key)
+{
+	static const char *suffix[3] = {"hdr_dx9", "hdr", "dx9"};
+	size_t tl = strlen(type);
+	int r;
+	for (r = vmt_hdrmap ? 0 : 2; r < 3; r++)
+	{
+		if (!Q_strcasecmp(key, suffix[r]))
+			return r;
+		if (tl && !Q_strncasecmp(key, type, tl) && key[tl] == '_' && !Q_strcasecmp(key + tl + 1, suffix[r]))
+			return r;
+	}
+	return -1;
+}
+
+/*
 FTESurf Patch 1731: a DX-level conditional block (">=dx90", "<dx90_20b", "<=dx81", ...) as Source's material system
 evaluates it on a current GPU (dxlevel 98, ps2.0b): true blocks merge into the material over its own keys, false ones
 are DX8 fallbacks. Skipped wholesale before, so HL2's canal water lost $refractamount .2 and $reflectentities 1 (Valve:
@@ -2477,7 +2501,8 @@ static char *VMT_ParseBlock(const char *fname, vmtstate_t *st, char *line)
 {	//assumes the open { was already parsed, but will parse the close.
 	char *replace = NULL;
 	char *dxblock[4];	//FTESurf Patch 1731: true DX-level blocks, merged after the material's own keys
-	int ndx = 0, i;
+	char *fbblock = NULL;	//FTESurf Patch 2308: the shader-named fallback block, see VMT_FallbackRank
+	int ndx = 0, i, rank, fbrank = 3;
 	com_tokentype_t ttype;
 	char key[MAX_OSPATH];
 	char value[MAX_OSPATH];
@@ -2527,6 +2552,11 @@ static char *VMT_ParseBlock(const char *fname, vmtstate_t *st, char *line)
 				else if (dxtrue)
 					Con_DPrintf("%s: more than %i true DX-level blocks; \"%s\" not applied\n", fname, (int)countof(dxblock), key);
 			}
+			else if (st && (rank = VMT_FallbackRank(st->type, key)) >= 0)
+			{
+				if (rank < fbrank)
+					fbrank = rank, fbblock = line;
+			}
 			else if (VMT_IsKnownIgnoredBlock(key))
 				;	//nettest: Source per-DX/HDR shader-variant sub-block (vertexlitgeneric_dx9, Proxies, …) — benign
 			else if (st)	//nettest: only warn about UNKNOWN blocks at the material TOP level. Nested sub-blocks recurse with st==NULL — e.g. every proxy entry inside "Proxies" (GaussianNoise/PlayerProximity/Add/Subtract/Multiply/Equals/Sine/Clamp/…). FTE handles no nested blocks, so they're all benign noise.
@@ -2548,6 +2578,10 @@ static char *VMT_ParseBlock(const char *fname, vmtstate_t *st, char *line)
 				linear light, which this renderer does not do.*/
 				cond = srgbkey = !Q_strcasecmp(qmark, "$fogcolor");
 			}
+			else if (!Q_strcasecmp(key, "hdr"))	//FTESurf Patch 2308: Source's GetHDRType() != NONE, see vmt_hdrmap
+				cond = vmt_hdrmap;
+			else if (!Q_strcasecmp(key, "ldr"))
+				cond = !vmt_hdrmap;
 			else
 			{
 				Con_DPrintf("%s: Unknown vmt conditional \"%s\"\n", fname, key);
@@ -3042,6 +3076,8 @@ static char *VMT_ParseBlock(const char *fname, vmtstate_t *st, char *line)
 	}
 	for (i = 0; i < ndx; i++)
 		VMT_ParseBlock(fname, st, dxblock[i]);
+	if (!ndx && fbblock)	//Patch 2308: Source's cascade takes one block, the DX-level names before these
+		VMT_ParseBlock(fname, st, fbblock);
 	if (replace)
 		VMT_ParseBlock(fname, st, replace);
 	return line;
