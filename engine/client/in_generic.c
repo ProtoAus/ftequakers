@@ -357,7 +357,7 @@ static const char *in_jrn_rendercvars[] =
 	"r_novis",					/*ARCHIVE -- draws leaves the PVS excluded*/
 	"r_lightmap_saturation",
 	"r_shadow_realtime_world",	/*a different lighting model altogether*/
-	"r_wireframe", "r_showbboxes",	/*CVAR_CHEAT, so recorded to CONFIRM they were off*/
+	"r_wireframe", "r_showbboxes",	/*Patch 2297: no longer CVAR_CHEAT; recorded, not judged*/
 	NULL
 };
 #define MAX_JRN_RENDERCVARS 16

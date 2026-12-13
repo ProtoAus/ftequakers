@@ -3186,15 +3186,7 @@ void R_DrawNameTags(void)
 		vec3_t screenspace;
 		vec3_t diff;
 		int scale=1;
-		if (!cls.allow_cheats)
-		{
-			vec2_t scale = {8,8};
-			float x = 0.5*r_refdef.vrect.width+r_refdef.vrect.x;
-			float y = (1-0.5)*r_refdef.vrect.height+r_refdef.vrect.y;
-			R_DrawTextField(x, y, vid.width - x, vid.height - y, "r_showfields requires sv_cheats 1", CON_WHITEMASK, CPRINT_TALIGN|CPRINT_LALIGN, font_console, scale);
-			w = NULL;
-		}
-		else if ((r_showfields.ival & 3) == 1)
+		if ((r_showfields.ival & 3) == 1)	//FTESurf Patch 2297: no sv_cheats gate (visual debugging)
 		{
 #ifndef CLIENTONLY
 			w = &sv.world;

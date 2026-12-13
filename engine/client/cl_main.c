@@ -243,7 +243,7 @@ cvar_t	cl_chatsound	= CVAR("cl_chatsound","1");
 cvar_t	cl_enemychatsound	= CVAR("cl_enemychatsound", "misc/talk.wav");
 cvar_t	cl_teamchatsound	= CVAR("cl_teamchatsound", "misc/talk.wav");
 
-cvar_t	r_torch					= CVARFD("r_torch",	"0",	CVAR_CHEAT, "Generate a dynamic light at the player's position.");
+cvar_t	r_torch					= CVARFD("r_torch",	"0",	0, "Generate a dynamic light at the player's position.");	//FTESurf Patch 2297: no longer CVAR_CHEAT
 cvar_t	r_rocketlight			= CVARFC("r_rocketlight",	"1", CVAR_ARCHIVE, Cvar_Limiter_ZeroToOne_Callback);
 cvar_t	r_lightflicker			= CVAR("r_lightflicker",	"1");
 cvar_t	cl_r2g					= CVARFD("cl_r2g",	"0", CVAR_ARCHIVE, "Uses progs/grenade.mdl instead of progs/missile.mdl when 1.");

@@ -180,8 +180,11 @@ qboolean R_EntLeafsBox(const pvscache_t *pc, vec3_t mins, vec3_t maxs)
 
 cvar_t mod_md3flags							= CVARD  ("mod_md3flags", "1", "The flags field of md3s was never officially defined. If this is set to 1, the flags will be treated identically to mdl files. Otherwise they will be ignored. Naturally, this is required to provide rotating pickups in quake.");
 
-cvar_t r_ambient							= CVARF ("r_ambient", "0",
-													CVAR_CHEAT);
+//FTESurf Patch 2297: the purely visual debug cvars below (r_ambient, r_showtris/r_wireframe, r_fullbright,
+//r_mirroralpha, r_showbboxes, r_showhull*, r_torch, r_showbrushes*) are no longer CVAR_CHEAT, and r_showfields and
+//r_drawentities 2 lost their cls.allow_cheats gates: a speedrun game has nothing to hide behind walls. Collision
+//(hl2_*collision, map_noCurves), netcode (net_fake*), input (cl_iDrive...) and audio cheats keep their flags.
+cvar_t r_ambient							= CVARF ("r_ambient", "0", 0);
 cvar_t r_bloodstains						= CVARF  ("r_bloodstains", "1", CVAR_ARCHIVE);
 cvar_t r_bouncysparks						= CVARFD ("r_bouncysparks", "1",
 													CVAR_ARCHIVE,
@@ -197,14 +200,14 @@ connecting.  Modes 0 and 3 hide MORE than normal, not less; flagging them as
 cheats only stopped them being used for what they are, which is finding out
 what a frame is actually spending its time on.
 */
-cvar_t r_drawentities						= CVARFD  ("r_drawentities", "1", 0, "Controls whether to draw entities or not.\n0: Draw no entities.\n1: Draw everything as normal.\n2: Draw everything but bmodels -- still requires sv_cheats, since hiding solid geometry is a wallhack.\n3: Draw bmodels only.");
+cvar_t r_drawentities						= CVARFD  ("r_drawentities", "1", 0, "Controls whether to draw entities or not.\n0: Draw no entities.\n1: Draw everything as normal.\n2: Draw everything but bmodels.\n3: Draw bmodels only.");
 cvar_t r_max_gpu_bones						= CVARD  ("r_max_gpu_bones", "", "Specifies the maximum number of bones that can be handled on the GPU. If empty, will guess.");
 cvar_t r_drawflat							= CVARAF ("r_drawflat", "0", "gl_textureless",
 													CVAR_ARCHIVE | CVAR_SEMICHEAT | CVAR_RENDERERCALLBACK | CVAR_SHADERSYSTEM);
 cvar_t r_lightmap							= CVARF ("r_lightmap", "0",
 													CVAR_ARCHIVE | CVAR_SEMICHEAT | CVAR_RENDERERCALLBACK | CVAR_SHADERSYSTEM);
 cvar_t r_wireframe							= CVARAFD ("r_showtris", "0",
-													"r_wireframe", CVAR_CHEAT, "Developer feature where everything is drawn with wireframe over the top. Only active where cheats are permitted.");
+													"r_wireframe", 0, "Developer feature where everything is drawn with wireframe over the top. 1 = through walls, 2 = depth-tested.");
 cvar_t r_outline							= CVARD ("gl_outline", "0", "Draw some stylised outlines.");
 cvar_t r_outline_width						= CVARD ("gl_outline_width", "2", "The width of those outlines.");
 cvar_t gl_line_width						= CVARD ("gl_line_width", "1", "Pixel width of CSQC debug wireframe lines (nav graph, hitboxes, impacts, etc.). Driver-clamped to GL_ALIASED_LINE_WIDTH_RANGE; core-profile drivers may cap at 1.");
@@ -358,7 +361,7 @@ cvar_t r_floorcolour						= CVARAF ("r_floorcolour", "64 64 128",
 //cvar_t r_floortexture						= SCVARF ("r_floortexture", "",
 //												CVAR_RENDERERCALLBACK|CVAR_SHADERSYSTEM);
 cvar_t r_fullbright							= CVARFD ("r_fullbright", "0",
-												CVAR_CHEAT|CVAR_SHADERSYSTEM, "Ignore world lightmaps, drawing *everything* fully lit.");
+												CVAR_SHADERSYSTEM, "Ignore world lightmaps, drawing *everything* fully lit.");
 cvar_t r_fullbrightSkins					= CVARFD	("r_fullbrightSkins", "0.8", /*don't default to 1, as it looks a little ugly (too bright), but don't default to 0 either because then you're handicapped in the dark*/
 												CVAR_SEMICHEAT|CVAR_SHADERSYSTEM, "Force the use of fullbright skins on other players. No more hiding in the dark.");
 cvar_t r_lightmap_saturation				= CVAR	("r_lightmap_saturation", "1");
@@ -888,7 +891,7 @@ extern cvar_t r_drawentities;
 extern cvar_t r_drawviewmodel;
 extern cvar_t r_drawworld;
 extern cvar_t r_fullbright;
-cvar_t	r_mirroralpha = CVARFD("r_mirroralpha","1", CVAR_CHEAT|CVAR_SHADERSYSTEM|CVAR_RENDERERLATCH, "Specifies how the default shader is generated for the 'window02_1' texture. Values less than 1 will turn it into a mirror.");
+cvar_t	r_mirroralpha = CVARFD("r_mirroralpha","1", CVAR_SHADERSYSTEM|CVAR_RENDERERLATCH, "Specifies how the default shader is generated for the 'window02_1' texture. Values less than 1 will turn it into a mirror.");
 extern cvar_t r_netgraph;
 cvar_t	r_norefresh = CVAR("r_norefresh","0");
 extern cvar_t r_novis;
@@ -1104,9 +1107,9 @@ cvar_t r_shadows							= CVARFCD ("r_shadows", "-1", CVAR_ARCHIVE, R_ShadowsChan
 //so.  Consumed in Surf_GenBrushBatches (r_surf.c), which every brush-model entity passes through
 //regardless of whether it was drawn by CSQC or by engine entity replication.
 cvar_t r_shadows_bmodels					= CVARFD ("r_shadows_bmodels", "0", CVAR_ARCHIVE, "Whether brush entities (func_door, func_wall, func_train, func_pushable ... - the map's inline *N submodels) cast shadows. 0 = models only (default): only model entities and the world itself cast. 1 = brush entities cast too, the stock behaviour.");
-cvar_t r_showbboxes							= CVARFD("r_showbboxes", "0", CVAR_CHEAT, "Debugging. Shows bounding boxes. 1=ssqc, 2=csqc. Red=solid, Green=stepping/toss/bounce, Blue=onground.");
-cvar_t r_showhull							= CVARFD("r_showhull", "0", CVAR_CHEAT, "Debugging. Draws the convex-hull collision geometry of SOLID_PHYSICS_TRIMESH props as green lines. 1=ssqc, 2=csqc.");
-cvar_t r_showhull_maxdist					= CVARFD("r_showhull_maxdist", "1024", CVAR_CHEAT, "r_showhull: only draw the hulls of props within this many units of the view, so a prop-dense scene doesn't overflow the line buffer (distant hulls would stop drawing). 0 = unlimited.");
+cvar_t r_showbboxes							= CVARFD("r_showbboxes", "0", 0, "Debugging. Shows bounding boxes. 1=ssqc, 2=csqc. Red=solid, Green=stepping/toss/bounce, Blue=onground.");
+cvar_t r_showhull							= CVARFD("r_showhull", "0", 0, "Debugging. Draws the convex-hull collision geometry of SOLID_PHYSICS_TRIMESH props as green lines. 1=ssqc, 2=csqc.");
+cvar_t r_showhull_maxdist					= CVARFD("r_showhull_maxdist", "1024", 0, "r_showhull: only draw the hulls of props within this many units of the view, so a prop-dense scene doesn't overflow the line buffer (distant hulls would stop drawing). 0 = unlimited.");
 cvar_t r_showfields							= CVARD("r_showfields", "0", "Debugging. Shows entity fields boxes (entity closest to crosshair). 1=ssqc, 2=csqc, 3=snapshots.");
 cvar_t r_showshaders						= CVARD("r_showshaders", "0", "Debugging. Shows the name of the (worldmodel) shader being pointed to.");
 cvar_t r_lightprepass_cvar					= CVARFD("r_lightprepass", "0", CVAR_ARCHIVE, "Experimental. Attempt to use a different lighting mechanism (aka: deferred lighting). Requires vid_reload to take effect.");
