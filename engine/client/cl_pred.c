@@ -173,6 +173,49 @@ typedef struct
 	qboolean	clipped;
 } srceye_t;
 static srceye_t srceye[MAX_SPLITS][SRCEYE_RING];
+/*FTESurf P2313: every finalised command's propagated (never networked) state, so a seed from an older ack than
+  prop.sequence still gets its duck/jump state.  surf_anubis (13 prederror reports, 12 Dec): an ack jump S->N within
+  15 ms of N's send finalised S+1, which no snapshot acknowledges; the next frame's seed fell back to S (the newest ack
+  <= prop.sequence) with a zeroed pmsrc, the held duck counted as a new press and lifted the body 8.5 u
+  (PMSrc_AirDuckShift) clear of an 8 u teleport slab.  P2267's lobby no-collide size 0 keeps PMSrc_ReconcileHull out.*/
+#define PROPRING UPDATE_BACKUP	//the replay finalises up to 63 past its seed
+static struct playerpredprop_s cl_propring[MAX_SPLITS][PROPRING];
+static int cl_propring_server[MAX_SPLITS], cl_propring_last[MAX_SPLITS];
+static const struct playerpredprop_s *CL_PropRing (int seat, int frame)
+{
+	const struct playerpredprop_s *p = &cl_propring[seat][frame & (PROPRING-1)];
+	if (cl_propring_server[seat] != cl.servercount || frame > cl_propring_last[seat])
+		return NULL;	//another connection's numbers, or not finalised yet
+	return (frame && p->sequence == frame) ? p : NULL;
+}
+void CL_PropRingClear (void)	//CL_ClearState: a reconnect to the same map keeps cl.servercount (NQ: always 0)
+{
+	memset(cl_propring, 0, sizeof(cl_propring));
+	memset(cl_propring_last, 0, sizeof(cl_propring_last));
+}
+static void CL_PropRingKeep (int seat, const struct playerpredprop_s *prop)
+{
+	//a new map or connection restarts the command numbers (Netchan_Setup): the old rows are another game's. Not on a
+	//small step back: every frame re-finalises from the seed up, and the seed's own row must survive (pring's rule).
+	if (cl_propring_server[seat] != cl.servercount || prop->sequence + UPDATE_BACKUP < cl_propring_last[seat])
+		memset(cl_propring[seat], 0, sizeof(cl_propring[seat]));
+	cl_propring_server[seat] = cl.servercount;
+	cl_propring_last[seat] = prop->sequence;
+	cl_propring[seat][prop->sequence & (PROPRING-1)] = *prop;
+}
+static void CL_PropApply (player_state_t *state, const struct playerpredprop_s *p)
+{
+	if (!(cls.z_ext & Z_EXT_PF_ONGROUND))
+		state->onground = p->onground;
+	if (!(cls.z_ext & Z_EXT_PM_TYPE))
+		state->jump_held = p->jump_held;
+	state->jump_msec = p->jump_msec;
+	state->waterjumptime = p->waterjumptime;
+	state->pmsrc = p->pmsrc;
+	if (!(cls.fteprotocolextensions2 & PEXT2_REPLACEMENTDELTAS))
+		VectorCopy(p->gravitydir, state->gravitydir);
+}
+
 static void CL_SourceEyeKeep (int seat, int frame, const vec3_t feet)
 {
 	srceye_t *e = &srceye[seat][frame & (SRCEYE_RING-1)];
@@ -2393,6 +2436,8 @@ qboolean CL_SourcePracticePredictReset(int seat, float request, float seedframe)
 	VectorCopy(seed.gravitydir, pv->prop.gravitydir);
 	VectorCopy(seed.velocity, pv->prop.velocity);
 	VectorCopy(seed.origin, pv->prop.origin);
+	memset(cl_propring[seat], 0, sizeof(cl_propring[seat]));	//FTESurf P2313: no row from before the reset seeds after it
+	CL_PropRingKeep(seat, &pv->prop);
 	CSQC_PredictBaseVelResetSeat(seat);
 	pv->source_return.completed = request;
 	pv->source_return.seedframe = b;
@@ -3151,6 +3196,8 @@ void CL_PredictMovePNum (int seat)
 					from.state = k;
 				}
 			}
+			else if (from.state != &framebuf[0] && from.state != &framebuf[1] && CL_PropRing(seat, from.frame))
+				CL_PropApply(from.state, CL_PropRing(seat, from.frame));	//FTESurf P2313: an older ack's own state
 			//FTESurf Patch 754: the posture the hull states, propagated or not (a
 			//resume after a no-prediction stretch seeds a zeroed pmsrc).  Our own
 			//predicted frames carry a matching hull, so this only acts on a snapshot.
@@ -3178,6 +3225,7 @@ void CL_PredictMovePNum (int seat)
 				pv->prop.sequence = i;
 				CL_PredictionDiagKeep(pv, i, to.state->pm_type, diag.sequence, diag.carry,
 					diag.phasehit, diag.parts, diag.ticks);
+				CL_PropRingKeep(seat, &pv->prop);	//FTESurf P2313
 			}
 		}
 
@@ -3230,6 +3278,8 @@ void CL_PredictMovePNum (int seat)
 					if (from.state != &framebuf[0] && from.state != &framebuf[1])
 						from.state = CL_PredictKeep(pv, from.state, &keepstate);
 				}
+				else if (from.state != &framebuf[0] && from.state != &framebuf[1] && CL_PropRing(seat, from.frame))
+					CL_PropApply(from.state, CL_PropRing(seat, from.frame));	//FTESurf P2313
 				CL_PredictSourcePhase(seat, from.frame, from.state);
 				PMSrc_ReconcileHull(&from.state->pmsrc, from.state->szmins, from.state->szmaxs, pv->statsf[STAT_VIEWHEIGHT]);	//Patch 754
 //				Con_DPrintf(" extrap %i: %f-%f (%g)\n", toframe, fromtime, simtime, simtime-fromtime);

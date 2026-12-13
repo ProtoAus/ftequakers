@@ -2484,6 +2484,7 @@ void CL_ClearState (qboolean gamestart)
 
 	CL_ReconfigureCommands(cls.protocol);
 	CL_NetCapture_Clear();
+	CL_PropRingClear();	//FTESurf P2313: the last connection's command numbers
 
 	CL_UpdateWindowTitle();
 
