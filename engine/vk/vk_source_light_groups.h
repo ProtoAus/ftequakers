@@ -369,7 +369,7 @@ static void VKBE_BeginSourceLightGroups(void)
 	extern cvar_t r_glsl_pbr;
 	if (vk_source_groups.target || (!vk_source_light_groups.ival && !vk_source_light_group_stats.ival) ||
 		r_refdef.recurse || r_secondaryview || !r_refdef.playerview || cl.splitclients > 1 || vid.vr ||
-		r_refdef.stereomethod != STEREO_OFF || r_refdef.colourmask || r_wireframe.ival ||
+		r_refdef.stereomethod != STEREO_OFF || r_refdef.colourmask || R_WireframeAny() ||
 		r_lightprepass || shaderstate.shadowpass ||
 		(r_refdef.flags & (RDF_NOWORLDMODEL | RDF_NOENTS | RDF_WORLDONLY | RDF_FISHEYE)) ||
 		(*r_refdef.rt_destcolour[0].texname && strcmp(r_refdef.rt_destcolour[0].texname, "megascreeny")) ||

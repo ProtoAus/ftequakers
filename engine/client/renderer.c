@@ -207,12 +207,47 @@ cvar_t r_drawflat							= CVARAF ("r_drawflat", "0", "gl_textureless",
 cvar_t r_lightmap							= CVARF ("r_lightmap", "0",
 													CVAR_ARCHIVE | CVAR_SEMICHEAT | CVAR_RENDERERCALLBACK | CVAR_SHADERSYSTEM);
 cvar_t r_wireframe							= CVARAFD ("r_showtris", "0",
-													"r_wireframe", 0, "Developer feature where everything is drawn with wireframe over the top. 1 = through walls, 2 = depth-tested.");
+													"r_wireframe", 0, "Wireframe over everything, each part in its own colour (r_wireframe_colour_*). 1 = seen through walls, 2 = only where visible. r_wireframe_brushes, _displacements, _models and _vmodels turn on one part.");
+//FTESurf Patch 2303: wireframe by part; R_WireframeMode/R_WireframeColour below, read by the backends per batch.
+cvar_t r_wireframe_brushes					= CVARD ("r_wireframe_brushes", "0", "Wireframe over the map's brushes only (walls, floors, flat ramps, doors). 1 = seen through walls, 2 = only where visible.");
+cvar_t r_wireframe_displacements			= CVARD ("r_wireframe_displacements", "0", "Wireframe over the map's displacements only (the curved terrain and ramps of Source maps). 1 = seen through walls, 2 = only where visible.");
+cvar_t r_wireframe_models					= CVARD ("r_wireframe_models", "0", "Wireframe over models only (players, props, items). 1 = seen through walls, 2 = only where visible.");
+cvar_t r_wireframe_vmodels					= CVARD ("r_wireframe_vmodels", "0", "Wireframe over your view model only (the weapon in your hands). 1 = seen through walls, 2 = only where visible.");
+cvar_t r_wireframe_colour_brushes			= CVARD ("r_wireframe_colour_brushes", "1 1 1", "Wireframe colour of brushes, \"red green blue\" from 0 to 1.");
+cvar_t r_wireframe_colour_displacements		= CVARD ("r_wireframe_colour_displacements", "1 0.6 0.25", "Wireframe colour of displacements, \"red green blue\" from 0 to 1.");
+cvar_t r_wireframe_colour_models			= CVARD ("r_wireframe_colour_models", "0.35 1 0.45", "Wireframe colour of models, \"red green blue\" from 0 to 1.");
+cvar_t r_wireframe_colour_vmodels			= CVARD ("r_wireframe_colour_vmodels", "0.45 0.75 1", "Wireframe colour of your view model, \"red green blue\" from 0 to 1.");
+cvar_t r_wireframe_colour_other				= CVARD ("r_wireframe_colour_other", "0.7 0.7 0.7", "Wireframe colour of everything else r_wireframe draws (particles, decals, sprites), \"red green blue\" from 0 to 1.");
+cvar_t r_wireframe_width					= CVARD ("r_wireframe_width", "1", "Wireframe line width in pixels (your graphics driver may cap it).");
 cvar_t r_outline							= CVARD ("gl_outline", "0", "Draw some stylised outlines.");
 cvar_t r_outline_width						= CVARD ("gl_outline_width", "2", "The width of those outlines.");
 cvar_t gl_line_width						= CVARD ("gl_line_width", "1", "Pixel width of CSQC debug wireframe lines (nav graph, hitboxes, impacts, etc.). Driver-clamped to GL_ALIASED_LINE_WIDTH_RANGE; core-profile drivers may cap at 1.");
 cvar_t gl_2dline_width						= CVARD ("gl_2dline_width", "2", "Pixel width of 2D drawline strokes (e.g. the hit-marker reticle). Separate from gl_line_width (3D debug wireframe). Driver-clamped.");
-cvar_t r_wireframe_smooth					= CVAR ("r_wireframe_smooth", "0");
+cvar_t r_wireframe_smooth					= CVARD ("r_wireframe_smooth", "0", "1 = smooth (anti-aliased) wireframe lines at any r_wireframe_width (OpenGL), 0 = sharp.");
+
+//FTESurf Patch 2303: kind is R_WF_BRUSH, _DISP, _MODEL, _VMODEL or _OTHER (render.h). 0 off, 1 through walls, 2 depth-tested.
+int R_WireframeMode(int kind)
+{
+	cvar_t *c = (kind == R_WF_BRUSH) ? &r_wireframe_brushes : (kind == R_WF_DISP) ? &r_wireframe_displacements :
+		(kind == R_WF_MODEL) ? &r_wireframe_models : (kind == R_WF_VMODEL) ? &r_wireframe_vmodels : NULL;
+	if (c && c->ival)
+		return c->ival;
+	return r_wireframe.ival;
+}
+qboolean R_WireframeAny(void)
+{
+	return r_wireframe.ival || r_wireframe_brushes.ival || r_wireframe_displacements.ival || r_wireframe_models.ival || r_wireframe_vmodels.ival;
+}
+void R_WireframeColour(int kind, vec4_t out)
+{
+	cvar_t *c = (kind == R_WF_BRUSH) ? &r_wireframe_colour_brushes : (kind == R_WF_DISP) ? &r_wireframe_colour_displacements :
+		(kind == R_WF_MODEL) ? &r_wireframe_colour_models : (kind == R_WF_VMODEL) ? &r_wireframe_colour_vmodels : &r_wireframe_colour_other;
+	Vector4Set(out, bound(0, c->vec4[0], 1), bound(0, c->vec4[1], 1), bound(0, c->vec4[2], 1), 1);
+}
+float R_WireframeWidth(void)
+{
+	return bound(1, r_wireframe_width.value, 16);
+}
 cvar_t r_refract_fbo						= CVARD ("r_refract_fbo", "1", "Use an fbo for refraction. If 0, just renders as a portal and uses a copy of the current framebuffer.");
 //FTESurf Patch 850: what a water capture, a portal view and the 3D sky redraw.
 //FTESurf Patch 850: the entity list before the top-level view's world walk added its own props and
@@ -1854,6 +1889,16 @@ void Renderer_Init(void)
 	Cvar_Register (&r_telestyle, GRAPHICALNICETIES);
 	Cvar_Register (&r_wireframe, GRAPHICALNICETIES);
 	Cvar_Register (&r_wireframe_smooth, GRAPHICALNICETIES);
+	Cvar_Register (&r_wireframe_brushes, GRAPHICALNICETIES);
+	Cvar_Register (&r_wireframe_displacements, GRAPHICALNICETIES);
+	Cvar_Register (&r_wireframe_models, GRAPHICALNICETIES);
+	Cvar_Register (&r_wireframe_vmodels, GRAPHICALNICETIES);
+	Cvar_Register (&r_wireframe_colour_brushes, GRAPHICALNICETIES);
+	Cvar_Register (&r_wireframe_colour_displacements, GRAPHICALNICETIES);
+	Cvar_Register (&r_wireframe_colour_models, GRAPHICALNICETIES);
+	Cvar_Register (&r_wireframe_colour_vmodels, GRAPHICALNICETIES);
+	Cvar_Register (&r_wireframe_colour_other, GRAPHICALNICETIES);
+	Cvar_Register (&r_wireframe_width, GRAPHICALNICETIES);
 	Cvar_Register (&r_outline, GRAPHICALNICETIES);
 	Cvar_Register (&r_outline_width, GRAPHICALNICETIES);
 	Cvar_Register (&gl_line_width, GRAPHICALNICETIES);

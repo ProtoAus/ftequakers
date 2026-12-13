@@ -4251,13 +4251,13 @@ void BE_GenModelBatches(batch_t **batches, const dlight_t *dl, unsigned int bemo
 #ifdef HALFLIFEMODELS
 	extern qboolean R_HalfLife_CullStaticModel(const entity_t *rent);
 	extern void R_HalfLife_GenerateMainBatches(entity_t *rent, batch_t **batches);
-	extern cvar_t r_wireframe, r_outline;
+	extern cvar_t r_outline;
 	qboolean goldsrcmain = bemode == BEM_STANDARD && !r_refdef.recurse && !r_secondaryview &&
 		!(r_refdef.flags & RDF_NOWORLDMODEL) && r_refdef.stereomethod == STEREO_OFF &&
 		(qrenderer == QR_OPENGL || qrenderer == QR_VULKAN) && cl.worldmodel &&
 		cl.worldmodel->type == mod_brush && (cl.worldmodel->engineflags & MDLF_GOLDSRCBSP);
 	qboolean cullstudio = goldsrcmain && !(r_novis.ival & 4);
-	qboolean cachestudio = goldsrcmain && !r_lightprepass && !r_wireframe.ival && !r_outline.ival &&
+	qboolean cachestudio = goldsrcmain && !r_lightprepass && !R_WireframeAny() && !r_outline.ival &&
 		!r_refdef.globalfog.density && r_lightmap_scale.value && r_refdef.hdr_value;
 #ifdef RTLIGHTS
 	cachestudio = cachestudio && (!r_shadow_realtime_world.ival || r_shadow_realtime_world_lightmaps.value);

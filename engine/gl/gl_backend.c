@@ -241,6 +241,10 @@ static struct {
 		const shader_t *crepopaqueshader;
 		const shader_t *depthonlyshader;
 		const shader_t *wireframeshader;
+		const shader_t *wireframedepthshader;	//FTESurf Patch 2303: mode 2 (depth-tested) of a part
+		vec4_t wirecolour;						//FTESurf Patch 2303: this batch's part colour (e_colourident in BEM_WIREFRAME)
+		const shader_t *wiresmoothshader, *wiresmoothdepthshader;	//FTESurf Patch 2303: r_wireframe_smooth (filled triangles, edge band)
+		qboolean wiresmooth;					//FTESurf Patch 2303: this pass draws with the wiresmooth shaders
 
 		union programhandle_u	allblackshader;
 		int allblack_mvp;
@@ -5461,7 +5465,9 @@ static void BE_Program_Set_Attributes(const program_t *prog, struct programpermu
 				qglUniform4fvARB(ph, 1, (GLfloat*)shaderstate.pendingcolourflat);
 			break;
 		case SP_E_COLOURSIDENT:
-			if (shaderstate.flags & BEF_FORCECOLOURMOD)
+			if (shaderstate.mode == BEM_WIREFRAME)	//FTESurf Patch 2303: the part's wireframe colour
+				qglUniform4fvARB(ph, 1, (GLfloat*)shaderstate.wirecolour);
+			else if (shaderstate.flags & BEF_FORCECOLOURMOD)
 				qglUniform4fvARB(ph, 1, (GLfloat*)shaderstate.curentity->shaderRGBAf);
 			else
 				qglUniform4fARB(ph, 1, 1, 1, shaderstate.curentity->shaderRGBAf[3]);
@@ -6081,16 +6087,54 @@ void GLBE_SelectMode(backendmode_t mode)
 		{
 		default:
 			break;
-		case BEM_WIREFRAME:
+		case BEM_WIREFRAME:	//FTESurf Patch 2303: blended, so r_wireframe_smooth's coverage shows; a depth-tested twin for mode 2
 			if (!shaderstate.wireframeshader && gl_config.arb_shader_objects)
 				shaderstate.wireframeshader = R_RegisterShader("wireframe", SUF_NONE,
 					"{\n"
 						"program wireframe\n"
 						"{\n"
 							"nodepthtest\n"
+							"blendfunc blend\n"
 						"}\n"
 					"}\n"
 				);
+			if (!shaderstate.wireframedepthshader && gl_config.arb_shader_objects)
+				shaderstate.wireframedepthshader = R_RegisterShader("wireframe_depth", SUF_NONE,
+					"{\n"
+						"program wireframe\n"
+						"{\n"
+							"blendfunc blend\n"
+						"}\n"
+					"}\n"
+				);
+			if (!shaderstate.wiresmoothshader && gl_config.arb_shader_objects && gl_config.geometryshaders)
+			{	//FTESurf Patch 2303: GL_LINE_SMOOTH does nothing under vid_multisample (the default) and little on core
+				//drivers, so smooth lines are drawn: each triangle filled, the geometry stage hands its corners
+				//barycentrics, and the fragment keeps a soft band r_wireframe_width pixels wide along the edges.
+				static const char wiresmooth[] =
+					"glslprogram\n{\n"
+					"!!ver 150\n!!permu FRAMEBLEND\n!!permu SKELETAL\n!!geom\n!!cvarf r_wireframe_width\n"
+					"#include \"sys/defs.h\"\n"
+					"#ifdef VERTEX_SHADER\n#include \"sys/skeletal.h\"\nvoid main(){gl_Position = skeletaltransform();}\n#endif\n"
+					"#ifdef GEOMETRY_SHADER\nlayout(triangles) in;\nlayout(triangle_strip, max_vertices = 3) out;\nout vec3 bary;\n"
+					"void main(){\n"
+					"bary = vec3(1.0,0.0,0.0); gl_Position = gl_in[0].gl_Position; EmitVertex();\n"
+					"bary = vec3(0.0,1.0,0.0); gl_Position = gl_in[1].gl_Position; EmitVertex();\n"
+					"bary = vec3(0.0,0.0,1.0); gl_Position = gl_in[2].gl_Position; EmitVertex();\n"
+					"EndPrimitive();}\n#endif\n"
+					"#ifdef FRAGMENT_SHADER\nvarying vec3 bary;\nuniform float cvar_r_wireframe_width;\n"
+					"void main(){\n"
+					"vec3 d = bary / max(fwidth(bary), vec3(0.0001));\n"	//distance to each edge, in pixels
+					"float e = min(min(d.x, d.y), d.z), hw = max(cvar_r_wireframe_width * 0.5, 0.75);\n"	//half each side of a shared edge
+					"float a = 1.0 - smoothstep(hw - 0.75, hw + 0.75, e);\n"
+					"if (a <= 0.004) discard;\n"
+					"gl_FragColor = vec4(e_colourident.rgb, e_colourident.a * a);}\n#endif\n"
+					"}\n";
+				shaderstate.wiresmoothshader = R_RegisterShader("wireframe_smooth", SUF_NONE,
+					va("{\n%s{\nnodepthtest\nblendfunc blend\n}\n}\n", wiresmooth));
+				shaderstate.wiresmoothdepthshader = R_RegisterShader("wireframe_smooth_depth", SUF_NONE,
+					va("{\n%s{\nblendfunc blend\n}\n}\n", wiresmooth));
+			}
 			break;
 		case BEM_DEPTHONLY:
 			shaderstate.polyoffset.factor = r_polygonoffset_shadowmap_factor.value;
@@ -6835,6 +6879,23 @@ static void BE_ProglessFogEnd(qboolean fogging)
 }
 #endif
 
+//FTESurf Patch 2303: the part of the scene this batch is, for the r_wireframe_* cvars and colours. A world-model
+//batch has a texture (CSQC polygons ride the world entity without one); displacements carry BEF_DISPLACEMENT.
+static int GLBE_WireKind(void)
+{
+	const batch_t *b = shaderstate.curbatch;
+	const entity_t *e = shaderstate.curentity;
+	if (e && (e->flags & RF_WEAPONMODEL))
+		return R_WF_VMODEL;
+	if (b && (b->flags & BEF_DISPLACEMENT))
+		return R_WF_DISP;
+	if (e && e->model && e->model->type == mod_brush)
+		return (b && b->texture) ? R_WF_BRUSH : R_WF_OTHER;
+	if (e && e->model && e->model->type != mod_sprite)
+		return R_WF_MODEL;
+	return R_WF_OTHER;
+}
+
 static void DrawMeshes_Passes(void);
 static void DrawMeshes(void)
 {
@@ -7027,7 +7088,17 @@ static void DrawMeshes_Passes(void)
 		break;
 
 	case BEM_WIREFRAME:
-		if (shaderstate.wireframeshader && shaderstate.wireframeshader->prog)
+	{	//FTESurf Patch 2303: only the parts turned on, each in its colour, at r_wireframe_width
+		int wkind = GLBE_WireKind(), wmode = R_WireframeMode(wkind);
+		const shader_t *ws = shaderstate.wiresmooth ? ((wmode == 2) ? shaderstate.wiresmoothdepthshader : shaderstate.wiresmoothshader) :
+			(wmode == 2 && shaderstate.wireframedepthshader) ? shaderstate.wireframedepthshader : shaderstate.wireframeshader;
+		if (!wmode)
+			break;
+		R_WireframeColour(wkind, shaderstate.wirecolour);
+		shaderstate.lastuniform = 0;	//e_colourident is skipped for an unchanged entity; the part may differ (world brush/displacement)
+		if (qglLineWidth)
+			qglLineWidth(bound(1, R_WireframeWidth(), gl_maxlinewidth));
+		if (ws && ws->prog)
 		{
 			shaderstate.pendingcolourvbo = shaderstate.sourcevbo->colours[0].gl.vbo;
 			shaderstate.pendingcolourpointer = shaderstate.sourcevbo->colours[0].gl.addr;
@@ -7035,7 +7106,7 @@ static void DrawMeshes_Passes(void)
 			shaderstate.pendingtexcoordparts[0] = 2;
 			shaderstate.pendingtexcoordvbo[0] = shaderstate.sourcevbo->texcoord.gl.vbo;
 			shaderstate.pendingtexcoordpointer[0] = shaderstate.sourcevbo->texcoord.gl.addr;
-			BE_RenderMeshProgram(shaderstate.wireframeshader, shaderstate.wireframeshader->passes, shaderstate.wireframeshader->prog);
+			BE_RenderMeshProgram(ws, ws->passes, ws->prog);
 		}
 #ifndef GLSLONLY
 		else if (!gl_config_nofixedfunc)
@@ -7045,18 +7116,19 @@ static void DrawMeshes_Passes(void)
 
 			shaderstate.pendingcolourvbo = 0;
 			shaderstate.pendingcolourpointer = NULL;
-			Vector4Set(shaderstate.pendingcolourflat, 1, 1, 1, 1);
+			Vector4Copy(shaderstate.wirecolour, shaderstate.pendingcolourflat);
 			while(shaderstate.lastpasstmus>0)
 			{
 				GL_LazyBind(--shaderstate.lastpasstmus, r_nulltex);
 			}
-			BE_SendPassBlendDepthMask((shaderstate.curshader->passes[0].shaderbits & ~SBITS_BLEND_BITS) | SBITS_SRCBLEND_SRC_ALPHA | SBITS_DSTBLEND_ONE_MINUS_SRC_ALPHA | ((r_wireframe.ival == 1)?SBITS_MISC_NODEPTHTEST:0));
+			BE_SendPassBlendDepthMask((shaderstate.curshader->passes[0].shaderbits & ~SBITS_BLEND_BITS) | SBITS_SRCBLEND_SRC_ALPHA | SBITS_DSTBLEND_ONE_MINUS_SRC_ALPHA | ((wmode == 1)?SBITS_MISC_NODEPTHTEST:0));
 
 			BE_EnableShaderAttributes((1u<<VATTR_LEG_VERTEX) | (1u<<VATTR_LEG_COLOUR), 0);
 			BE_SubmitMeshChain(false);
 		}
 #endif
 		break;
+	}
 	case BEM_DEPTHDARK:
 		if ((shaderstate.curshader->flags & (SHADER_HASLIGHTMAP|SHADER_NODLIGHT))==SHADER_HASLIGHTMAP && !TEXVALID(shaderstate.curtexnums->fullbright))
 		{
@@ -10204,7 +10276,7 @@ static qboolean GLBE_BlendPlaneGeometry(const glblendface_t *face, glblendplane_
 	int v, t, j, k;
 	unsigned int ia, ib, ic;
 	if (!mesh || face->foreground ||
-		(face->batch->ent == &r_worldentity ? face->batch->buildmeshes || face->batch->flags ||
+		(face->batch->ent == &r_worldentity ? face->batch->buildmeshes || (face->batch->flags & ~BEF_DISPLACEMENT) ||
 			!GLBE_BlendPlaneShaderEligible(face->batch->shader) || !GLBE_BlendPlaneShaderEligible(face->batch->shader->remapto) :
 			face->planar != 1) ||
 		mesh->xyz2_array || mesh->numbones || !mesh->xyz_array || !mesh->indexes ||
@@ -11362,7 +11434,7 @@ static void GLBE_SubmitBlendedFaces(batch_t *world, batch_t *dynamic)
 // Only ordinary single-pass static-world runs may be split into planar faces.
 static qboolean GLBE_BlendWorldBatchEligible(batch_t *batch)
 {
-	if (!GLBE_BlendFaceEligible(batch) || batch->ent != &r_worldentity || batch->buildmeshes || batch->fog || batch->flags ||
+	if (!GLBE_BlendFaceEligible(batch) || batch->ent != &r_worldentity || batch->buildmeshes || batch->fog || (batch->flags & ~BEF_DISPLACEMENT) ||
 		batch->meshes <= batch->firstmesh || batch->shader->numpasses != 1 || batch->shader->remapto->numpasses != 1)
 		return false;
 	// A rear/near-span face can share its material batch with visible panes.
@@ -14269,16 +14341,22 @@ void GLBE_DrawWorld (batch_t **worldbatches)
 #endif
 
 #ifdef GL_LINE	//no gles
-		if (r_wireframe.ival && qglPolygonMode)
+		if (R_WireframeAny() && qglPolygonMode)	//FTESurf Patch 2303: any part; GLBE_WireKind picks per batch
 		{
+			extern cvar_t r_wireframe_smooth;
 			BE_SelectMode(BEM_WIREFRAME);
-			qglPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
+			shaderstate.wiresmooth = r_wireframe_smooth.ival && shaderstate.wiresmoothshader && shaderstate.wiresmoothshader->prog &&
+				shaderstate.wiresmoothdepthshader && shaderstate.wiresmoothdepthshader->prog;
+			if (!shaderstate.wiresmooth)	//FTESurf Patch 2303: the smooth shaders draw filled triangles
+				qglPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
 			ownedwas = shaderstate.polymodeowned;
 			shaderstate.polymodeowned = true;
 			GLBE_SubmitMeshes(worldbatches, SHADER_SORT_PORTAL, SHADER_SORT_NEAREST);
 			shaderstate.polymodeowned = ownedwas;
 			BE_SelectMode(BEM_STANDARD);
 			qglPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+			if (qglLineWidth)
+				qglLineWidth(1);	//FTESurf Patch 2303: r_wireframe_width was set per batch
 		}
 #endif
 		shaderstate.curdlight = NULL;
@@ -14289,16 +14367,22 @@ void GLBE_DrawWorld (batch_t **worldbatches)
 		GLBE_SubmitMeshes(NULL, SHADER_SORT_PORTAL, SHADER_SORT_NEAREST);
 
 #ifdef GL_LINE	//no gles
-		if (r_wireframe.ival && qglPolygonMode)
+		if (R_WireframeAny() && qglPolygonMode)	//FTESurf Patch 2303: any part; GLBE_WireKind picks per batch
 		{
+			extern cvar_t r_wireframe_smooth;
 			BE_SelectMode(BEM_WIREFRAME);
-			qglPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
+			shaderstate.wiresmooth = r_wireframe_smooth.ival && shaderstate.wiresmoothshader && shaderstate.wiresmoothshader->prog &&
+				shaderstate.wiresmoothdepthshader && shaderstate.wiresmoothdepthshader->prog;
+			if (!shaderstate.wiresmooth)	//FTESurf Patch 2303: the smooth shaders draw filled triangles
+				qglPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
 			ownedwas = shaderstate.polymodeowned;
 			shaderstate.polymodeowned = true;
 			GLBE_SubmitMeshes(NULL, SHADER_SORT_PORTAL, SHADER_SORT_NEAREST);
 			shaderstate.polymodeowned = ownedwas;
 			BE_SelectMode(BEM_STANDARD);
 			qglPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+			if (qglLineWidth)
+				qglLineWidth(1);	//FTESurf Patch 2303: r_wireframe_width was set per batch
 		}
 #endif
 	}

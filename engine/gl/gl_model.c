@@ -4477,6 +4477,7 @@ static int Mod_Batches_Generate(model_t *mod)
 					lbatch->lightmap[3] == lmmerge(surf->lightmaptexturenums[3]) &&
 	#endif
 					lbatch->fog == surf->fog &&
+					!(lbatch->flags & BEF_DISPLACEMENT) == !(surf->flags & SURF_DISPLACEMENT) &&
 					lbatch->envmap == envmap))
 			batch = lbatch;
 		else
@@ -4495,6 +4496,7 @@ static int Mod_Batches_Generate(model_t *mod)
 							batch->lightmap[3] == lmmerge(surf->lightmaptexturenums[3]) &&
 	#endif
 							batch->fog == surf->fog &&
+							!(batch->flags & BEF_DISPLACEMENT) == !(surf->flags & SURF_DISPLACEMENT) &&
 							batch->envmap == envmap)
 					break;
 			}
@@ -4512,6 +4514,8 @@ static int Mod_Batches_Generate(model_t *mod)
 #endif
 			batch->texture = surf->texinfo->texture;
 			batch->shader = shader;
+			if (surf->flags & SURF_DISPLACEMENT)
+				batch->flags |= BEF_DISPLACEMENT;	//FTESurf Patch 2303: its own batch, so r_wireframe_displacements can tell it
 			if (surf->texinfo->texture->alternate_anims || surf->texinfo->texture->anim_total)
 			{
 				switch (mod->fromgame)

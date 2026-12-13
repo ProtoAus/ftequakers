@@ -739,6 +739,16 @@ struct builddata_s
 	void *facedata;
 };
 void Mod_Batches_Build(struct model_s *mod, struct builddata_s *bd);
+//FTESurf Patch 2303: the parts r_wireframe_* turn on (renderer.c)
+#define R_WF_BRUSH	0
+#define R_WF_DISP	1
+#define R_WF_MODEL	2
+#define R_WF_VMODEL	3
+#define R_WF_OTHER	4
+int R_WireframeMode(int kind);
+qboolean R_WireframeAny(void);
+void R_WireframeColour(int kind, vec4_t out);
+float R_WireframeWidth(void);
 shader_t *Mod_RegisterBasicShader(struct model_s *mod, const char *texname, unsigned int usageflags, const char *shadertext, uploadfmt_t pixelfmt, unsigned int width, unsigned int height, void *pixeldata, void *palettedata);
 
 extern struct model_s		*currentmodel;

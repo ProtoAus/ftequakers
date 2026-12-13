@@ -425,6 +425,7 @@ typedef struct
 #define SURF_DRAWALPHA		0x10000
 #define SURF_NODRAW			0x20000	//set on non-vertical halflife water submodel surfaces
 #define SURF_DETACHED		0x40000	//face not coplanar with the node it is filed under (misc_external_mesh bake); mark visible before the world walk so it does not pop
+#define SURF_DISPLACEMENT	0x80000	//FTESurf Patch 2303: a Source displacement (HL2 plugin); batched apart (BEF_DISPLACEMENT) for r_wireframe_displacements
 
 // !!! if this is changed, it must be changed in asm_draw.h too !!!
 typedef struct

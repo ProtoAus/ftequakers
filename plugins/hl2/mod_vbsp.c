@@ -4385,6 +4385,7 @@ static qboolean VBSP_LoadDisplacements (model_t *mod, qbyte *mod_base, vlump_t *
 
 		out->surf = surf;
 		prv->surfdisp[faceidx] = out;	//the surface needs to be able to get its proper info when building vbos
+		surf->flags |= SURF_DISPLACEMENT;	//FTESurf Patch 2303: batched apart for r_wireframe_displacements (faces load first)
 		ClearBounds(out->aamin, out->aamax);
 		out->lightopaque = !!(in->contents & VBSP_MASK_LIGHTOPAQUE);
 		out->contents = VBSP_TranslateContentBits(prv,in->contents);

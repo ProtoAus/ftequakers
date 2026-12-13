@@ -6304,8 +6304,26 @@ static void VKBE_PrepareBatch(batch_t *batch)
 		shaderstate.curtexnums = shader->defaulttextures;
 }
 
+//FTESurf Patch 2303: gl_backend.c's GLBE_WireKind. Vulkan draws only the parts turned on, in the wireframe
+//program's own colour (the per-part colours, width and smoothing are OpenGL's).
+static int VKBE_WireKind(const batch_t *b)
+{
+	const entity_t *e = b ? b->ent : NULL;
+	if (e && (e->flags & RF_WEAPONMODEL))
+		return R_WF_VMODEL;
+	if (b && (b->flags & BEF_DISPLACEMENT))
+		return R_WF_DISP;
+	if (e && e->model && e->model->type == mod_brush)
+		return (b && b->texture) ? R_WF_BRUSH : R_WF_OTHER;
+	if (e && e->model && e->model->type != mod_sprite)
+		return R_WF_MODEL;
+	return R_WF_OTHER;
+}
+
 void VKBE_SubmitBatch(batch_t *batch)
 {
+	if (shaderstate.mode == BEM_WIREFRAME && !R_WireframeMode(VKBE_WireKind(batch)))
+		return;
 	VKBE_PrepareBatch(batch);
 	if (!shaderstate.nummeshes)
 		return; // Empty batches did not replace the previous shader or mesh state.
@@ -10065,7 +10083,7 @@ void VKBE_DrawWorld (batch_t **worldbatches)
 			VKBE_ProfileWorldStage(2, true);
 		RSpeedEnd(RSPEED_TRANSPARENTS);
 
-		if (r_wireframe.ival)
+		if (R_WireframeAny())	//FTESurf Patch 2303: any part (VKBE_SubmitBatch skips the rest)
 		{
 			VKBE_SelectMode(BEM_WIREFRAME);
 			VKBE_SubmitMeshes(worldbatches, batches, SHADER_SORT_PORTAL, SHADER_SORT_NEAREST);
