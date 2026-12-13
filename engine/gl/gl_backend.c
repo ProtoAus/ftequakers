@@ -11980,6 +11980,7 @@ static void GLBE_SubmitNearest(batch_t *world, batch_t *dynamic)
 }
 
 void R_SkyboxSortBegin(void);	//gl_warp.c, FTESurf Patch 1237
+void R_SkyroomBoxBackstop(void);	//gl_warp.c, FTESurf Patch 2306
 void GLBE_SubmitMeshes (batch_t **worldbatches, int start, int stop)
 {
 	int i, prev;
@@ -12031,6 +12032,8 @@ void GLBE_SubmitMeshes (batch_t **worldbatches, int start, int stop)
 		if (shaderstate.mbatches[i])
 			GLBudget_Set(GLBudget_SortCat(i, false));
 		GLBE_SubmitMeshesSortList(shaderstate.mbatches[i]);
+		if (i == SHADER_SORT_SKY && (shaderstate.mode == BEM_STANDARD || shaderstate.mode == BEM_DEPTHDARK))
+			R_SkyroomBoxBackstop();	//FTESurf Patch 2306: a sky room view with no sky face in front still gets its box
 	}
 	if (deferred)
 		GLBE_RestorePaneLayers(layerstart);

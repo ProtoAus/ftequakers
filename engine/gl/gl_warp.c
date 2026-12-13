@@ -1798,6 +1798,39 @@ static void GL_DrawSkyBoxFull (batch_t *s, texid_t *texnums, const float *tscale
 	}
 }
 
+/*
+FTESurf Patch 2306: P1192's box is drawn by the first sky batch of the sky room view, so a view with
+none in front of its eye drew nothing behind the 3D sky (the clear colour, or the last frame smeared).
+surf_olivia's start, 13.6k up, puts the scaled eye 770 u above its sky camera's area (a void under the
+box's floor), so looking up kept no sky face. Both backends call this after a view's SKY sort.
+*/
+void R_SkyroomBoxBackstop(void)
+{
+	static batch_t b;
+	static mesh_t *nomesh;
+	int i;
+
+	if (!R_SkyroomFullBox() || r_skyroom_boxdrawn || !forcedsky || r_fastsky.value || (r_refdef.flags & RDF_SKIPSKY))
+		return;
+	memset(&b, 0, sizeof(b));
+	b.mesh = &nomesh;
+	b.ent = &r_worldentity;
+	b.shader = forcedsky;
+	for (i = 0; i < MAXRLIGHTMAPS; i++)
+		b.lightmap[i] = -1;
+	if (forcedsky->numpasses && !forcedsky->skydome)
+		GL_DrawSkyBoxFull(&b, NULL, NULL, forcedsky);	//cubemap or equirect: samples by direction
+	else if (forcedsky->skydome && TEXVALID(forcedsky->skydome->farbox_textures[0]))
+	{
+		GL_DrawSkyBoxFull(&b, forcedsky->skydome->farbox_textures, forcedsky->skydome->farbox_tscale, NULL);
+		if (forcedsky->numpasses)
+			GL_DrawSkySphere(&b, forcedsky);
+	}
+	else
+		return;
+	r_skyroom_boxdrawn = true;
+}
+
 //===============================================================
 
 /*

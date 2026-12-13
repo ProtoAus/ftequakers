@@ -7600,13 +7600,25 @@ static void BE_WaterCapture(struct vk_rendertarg *targ, batch_t *batch, int type
 	r_refdef.pxrect = pixels;
 }
 
-static void BE_WaterMeshCentre(const mesh_t *mesh, vec3_t point)
+//FTESurf Patch 2306: in world space. A brush entity's mesh is in the entity's own frame (Source's
+//func_reflective_glass), and its raw centre lay outside the map: no PVS for its reflection.
+static void BE_WaterMeshCentre(const entity_t *e, const mesh_t *mesh, vec3_t point)
 {
 	int j;
-	VectorClear(point);
+	vec3_t c;
+	float scale;
+	VectorClear(c);
 	for (j = 0; j < mesh->numvertexes; j++)
-		VectorAdd(point, mesh->xyz_array[j], point);
-	VectorScale(point, 1.0f/mesh->numvertexes, point);
+		VectorAdd(c, mesh->xyz_array[j], c);
+	VectorScale(c, 1.0f/mesh->numvertexes, c);
+	if (!e || e == &r_worldentity)
+	{
+		VectorCopy(c, point);
+		return;
+	}
+	scale = (e->scale > 0) ? e->scale : 1;
+	for (j = 0; j < 3; j++)
+		point[j] = e->origin[j] + scale * (c[0]*e->axis[0][j] + c[1]*e->axis[1][j] + c[2]*e->axis[2][j]);
 }
 
 static qbyte *BE_WaterPVS(batch_t *batch, const plane_t *plane, pvsbuffer_t *vis, qboolean sourcemesh, qboolean reflect)
@@ -7628,8 +7640,8 @@ static qbyte *BE_WaterPVS(batch_t *batch, const plane_t *plane, pvsbuffer_t *vis
 		int cluster;
 		if (!mesh || !mesh->xyz_array || !mesh->numvertexes || (reflect && !mesh->normals_array))
 			continue;
-		BE_WaterMeshCentre(mesh, point);
-		if (sourcemesh && mesh->normals_array)
+		BE_WaterMeshCentre(batch->ent, mesh, point);
+		if (sourcemesh && mesh->normals_array && (!batch->ent || batch->ent == &r_worldentity))
 			VectorMA(point, reflect ? 0.1f : -0.1f, mesh->normals_array[0], point);
 		else
 		{
@@ -7803,7 +7815,7 @@ static qboolean BE_GenerateRefraction(batch_t *batch, shader_t *bs)
 			vec3_t point;
 			unsigned int contents2;
 			int area2;
-			BE_WaterMeshCentre(batch->mesh[batch->firstmesh], point);
+			BE_WaterMeshCentre(batch->ent, batch->mesh[batch->firstmesh], point);
 			world->funcs.InfoForPoint(world, point, &reflect.area, &reflect.cluster, &reflect.contents);
 			point[2] += reflect.contents ? 16 : -16;
 			world->funcs.InfoForPoint(world, point, &area2, &reflect.cluster2, &contents2);
@@ -8201,7 +8213,6 @@ static void R_DrawPortal(batch_t *batch, batch_t **blist, batch_t *depthmasklist
 	float vmat[16];
 	refdef_t oldrefdef;
 	vec3_t r;
-	int i;
 	mesh_t *mesh = batch->mesh ? batch->mesh[batch->firstmesh] : NULL;	//an alias batch that built nothing has none
 	pvsbuffer_t newvis;
 	float ivmat[16], trmat[16];
@@ -8312,7 +8323,9 @@ static void R_DrawPortal(batch_t *batch, batch_t **blist, batch_t *depthmasklist
 		R_MirrorMatrix(&plane);
 		Matrix4x4_CM_ModelViewMatrixFromAxis(vmat, vpn, vright, vup, r_refdef.vieworg);
 
-		BE_WaterMeshCentre(mesh, r_refdef.pvsorigin);
+		BE_WaterMeshCentre(batch->ent, mesh, r_refdef.pvsorigin);
+		if (batch->ent && batch->ent != &r_worldentity)
+			VectorMA(r_refdef.pvsorigin, 0.1, plane.normal, r_refdef.pvsorigin);	//off the glass, as GL's
 		if (sharedwater && cl.worldmodel && cl.worldmodel->pvsbytes &&
 			cl.worldmodel->funcs.ClusterPVS && cl.worldmodel->funcs.ClusterForPoint && !r_novis.ival)
 		{
@@ -8385,10 +8398,7 @@ static void R_DrawPortal(batch_t *batch, batch_t **blist, batch_t *depthmasklist
 			R_MirrorMatrix(&plane);
 			Matrix4x4_CM_ModelViewMatrixFromAxis(vmat, vpn, vright, vup, r_refdef.vieworg);
 
-			VectorCopy(mesh->xyz_array[0], r_refdef.pvsorigin);
-			for (i = 1; i < mesh->numvertexes; i++)
-				VectorAdd(r_refdef.pvsorigin, mesh->xyz_array[i], r_refdef.pvsorigin);
-			VectorScale(r_refdef.pvsorigin, 1.0/mesh->numvertexes, r_refdef.pvsorigin);
+			BE_WaterMeshCentre(batch->ent, mesh, r_refdef.pvsorigin);
 
 			portaltype = 1;
 		}
@@ -8656,6 +8666,7 @@ static void BE_SubmitMeshesPortals(batch_t **worldlist, batch_t *dynamiclist)
 void VKBE_SubmitMeshes (batch_t **worldbatches, batch_t **blist, int first, int stop)
 {
 	extern void R_SkyboxSortBegin(void);
+	extern void R_SkyroomBoxBackstop(void);	//FTESurf Patch 2306
 	int i;
 
 	for (i = first; i < stop; i++)
@@ -8676,6 +8687,8 @@ void VKBE_SubmitMeshes (batch_t **worldbatches, batch_t **blist, int first, int 
 			BE_SubmitMeshesSortList(worldbatches[i]);
 		}
 		BE_SubmitMeshesSortList(blist[i]);
+		if (i == SHADER_SORT_SKY && shaderstate.mode == BEM_STANDARD)
+			R_SkyroomBoxBackstop();	//a sky room view with no sky face in front still gets its box
 	}
 }
 

@@ -2233,6 +2233,22 @@ static void R_PortalApertureFrustum(batch_t *batch, const refdef_t *outer, float
 	}
 }
 
+//FTESurf Patch 2306: a brush entity's mesh is in the entity's own frame (Source's func_reflective_glass: an
+//origin plus faces about it), so its centroid is no PVS point until moved through the entity.
+static void R_PortalMeshPointToWorld(const entity_t *e, const vec3_t in, vec3_t out)
+{
+	float scale;
+	int j;
+	if (!e || e == &r_worldentity)
+	{
+		VectorCopy(in, out);
+		return;
+	}
+	scale = (e->scale > 0) ? e->scale : 1;
+	for (j = 0; j < 3; j++)
+		out[j] = e->origin[j] + scale * (in[0]*e->axis[0][j] + in[1]*e->axis[1][j] + in[2]*e->axis[2][j]);
+}
+
 float r_portalproj[16];	//FTESurf Patch 1475: the projection the last portal view rendered with (a mirror's is oblique)
 qboolean GLR_DrawPortal(batch_t *batch, batch_t **blist, batch_t *depthmasklist[2], int portaltype)
 {
@@ -2325,6 +2341,11 @@ qboolean GLR_DrawPortal(batch_t *batch, batch_t **blist, batch_t *depthmasklist[
 		for (i = 1; i < mesh->numvertexes; i++)
 			VectorAdd(r_refdef.pvsorigin, mesh->xyz_array[i], r_refdef.pvsorigin);
 		VectorScale(r_refdef.pvsorigin, 1.0/mesh->numvertexes, r_refdef.pvsorigin);
+		if (batch->ent && batch->ent != &r_worldentity)
+		{	//FTESurf Patch 2306: surf_beyond's hub glass gave (0 0 32), outside the map: the whole map in its reflection
+			R_PortalMeshPointToWorld(batch->ent, r_refdef.pvsorigin, r_refdef.pvsorigin);
+			VectorMA(r_refdef.pvsorigin, 0.1, plane.normal, r_refdef.pvsorigin);
+		}
 		//FTESurf Patch 879: a shared capture's meshes span clusters (and heights): the union of the PVS
 		//just above each, as the refraction below unions the PVS just under each.
 		if (r_capturemergevis && batch->ent == &r_worldentity && cl.worldmodel && cl.worldmodel->funcs.ClusterPVS && !r_novis.ival)
@@ -2394,6 +2415,7 @@ qboolean GLR_DrawPortal(batch_t *batch, batch_t **blist, batch_t *depthmasklist[
 					VectorMA(point, -0.1, mesh->normals_array[0], point);	//FTESurf Patch 879: past its OWN surface (a shared capture's meshes span heights)
 				else
 				{
+					R_PortalMeshPointToWorld(batch->ent, point, point);	//FTESurf Patch 2306: the plane is the world's
 					d = DotProduct(point, plane.normal) - plane.dist;
 					d += 0.1;	//an epsilon on the far side
 					VectorMA(point, d, plane.normal, point);
@@ -2560,6 +2582,7 @@ qboolean GLR_DrawPortal(batch_t *batch, batch_t **blist, batch_t *depthmasklist[
 		for (i = 1; i < mesh->numvertexes; i++)
 			VectorAdd(r_refdef.pvsorigin, mesh->xyz_array[i], r_refdef.pvsorigin);
 		VectorScale(r_refdef.pvsorigin, 1.0/mesh->numvertexes, r_refdef.pvsorigin);
+		R_PortalMeshPointToWorld(batch->ent, r_refdef.pvsorigin, r_refdef.pvsorigin);	//FTESurf Patch 2306
 
 		portaltype = 1;
 		break;
