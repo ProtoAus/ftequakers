@@ -45,6 +45,7 @@ extern cvar_t r_noaliasshadows;
 extern cvar_t r_lodscale, r_lodbias;
 extern cvar_t r_model_mincoverage;	//nettest Patch 100: screen-coverage entity cull
 extern cvar_t r_batchsort;	//FTESurf Patch 831
+extern cvar_t mod_quake_nearest;	//FTESurf Patch 2294
 #if defined(VKQUAKE) && defined(RTLIGHTS)
 extern qboolean VKBE_SourceAliasBatches(unsigned int entindex, entity_t *ent, batch_t **batches);
 #endif
@@ -935,6 +936,9 @@ static shader_t *GL_ChooseSkin(galiasinfo_t *inf, model_t *model, int surfnum, e
 				unsigned	scaled_width, scaled_height;
 				//FTESurf Patch 2273: ready on the frame first drawn (a worker upload drew one frame with blank layers)
 				unsigned int cmnow = Sys_IsMainThread()?IF_NOWORKER:0;
+				//FTESurf Patch 2294: the Quake remaster player point-filtered (r_quake_nearest), as its legacy texnums
+				if ((model->engineflags & MDLF_QUAKELMPSKIN) && mod_quake_nearest.ival)
+					cmnow |= IF_NEAREST;
 				qbyte		*inrow;
 
 				cm->texnum.base = r_nulltex;

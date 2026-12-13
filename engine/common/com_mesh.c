@@ -42,6 +42,8 @@ cvar_t mod_h2holey_bugged					= CVARD ("mod_h2holey_bugged", "0", "Hexen2's hole
 cvar_t mod_halftexel						= CVARD ("mod_halftexel", "1", "Offset texture coords by a half-texel, for compatibility with glquake and the majority of engine forks.");
 cvar_t mod_nomipmap							= CVARD ("mod_nomipmap", "0", "Disables the use of mipmaps on quake1 mdls, consistent with its original software renderer.");
 #endif
+//FTESurf Patch 2294: Lex wants the Quake remaster player point-filtered, like Quake.
+cvar_t mod_quake_nearest						= CVARFD("r_quake_nearest", "1", CVAR_ARCHIVE, "FTESurf Patch 2294: the Quake remaster player (an MD5 skinned from the 8-bit .lmp beside its .md5mesh) is drawn with point-filtered (nearest) textures, as in Quake. 0: smoothed, like other models. Applies to skins built after a change (vid_reload).");
 #ifdef MODELFMT_OBJ
 cvar_t mod_obj_orientation					= CVARD("mod_obj_orientation", "1", "Controls how the model's axis are interpreted.\n0: x=forward, z=up (Quake)\n1: x=forward, y=up\n2: z=forward, y=up");
 #endif
@@ -4917,6 +4919,8 @@ void Mod_LoadAliasShaders(model_t *mod)
 	if (mod->fromgame == fg_quake && mod_nomipmap.ival)
 		imageflags |= IF_NOMIPMAP;
 #endif
+	if ((mod->engineflags & MDLF_QUAKELMPSKIN) && mod_quake_nearest.ival)
+		imageflags |= IF_NEAREST;	//FTESurf Patch 2294
 
 	slash = COM_SkipPath(mod->name);
 	if (slash != mod->name && slash-mod->name < sizeof(alttexpath))
@@ -11133,6 +11137,7 @@ static galiasinfo_t *Mod_ParseMD5MeshModel(model_t *mod, char *buffer, char *mod
 						}
 						if (numskins)
 						{
+							mod->engineflags |= MDLF_QUAKELMPSKIN;	//FTESurf Patch 2294: r_quake_nearest
 							skin = ZG_Malloc(&mod->memgroup, sizeof(*skin)*numskins);
 							inf->numskins = numskins;
 							inf->ofsskins = skin;

@@ -1,5 +1,15 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2294 — The Quake remaster player is point-filtered (r_quake_nearest)
+
+**Problem.** Lex (13 Dec): the Quake model "should use point filtering on its textures". The remaster player's skin is an 8-bit .lmp beside its .md5mesh (Patch 2271), built into the shader's base/upper/lower images and, for colour-mapped drawing, into per-model `base$`/`up$`/`lo$` images in gl_alias.c; all of them sampled with gl_texturemode like any model (Lex's GL_LINEAR_MIPMAP_LINEAR), so the Quake texels were smeared.
+
+**Change.** Client engine only.
+- `MDLF_QUAKELMPSKIN` (gl_model.h): set by the MD5 loader's rerelease skin path (com_mesh.c) when it found `<shader>_NN_NN.lmp` skins, i.e. on avatar.md5, crash.md5, gun.md5 and axe.md5 (all the same player.md5mesh).
+- `r_quake_nearest` (com_mesh.c, registered in renderer.c, archived, default 1): such a model's legacy texnums (Mod_LoadSkins' imageflags) and its colour-mapped images (gl_alias.c GL_ChooseSkin's cmnow flags) load with IF_NEAREST. 0: as before. Read when the images are built, so a change applies after vid_reload or a map change.
+
+**Verified.** Linux, RTX 2080 SUPER, headless sway (GL) rigs under FTESurf-worktrees/quakefix-20261213-ba: the live avatar in third person, `r_quake_nearest 1` against `r_quake_nearest 0` + vid_reload (runs/b-third, crops upscaled): hard texel edges against smooth. Builds: linux64 m-rel, sv-rel and qcc-rel, no new warnings in the touched files. Not tested: Windows, Vulkan (IF_NEAREST is the image flag every renderer reads), other rerelease MD5s (any model skinned through that path is affected; only the Quake player is shipped).
+
 ## Patch 2293 — CSQC getlight can read the floor's lightmap on Source maps (FTESURF_GETLIGHT_LIGHTMAP)
 
 **Problem.** Lex (13 Dec), on P2287's Christmas mode: the deep snow on start floors was "all shaded the same" and the trees and snowmen were brighter than the snow they stand on. On a Source map CSQC's getlight answers from the leaf's ambient cube and the lights reaching the point (VBSP_LightPointValues), never the lightmap: on surf_tensor2's stage starts that is 155 against the floor's 47, so a model lit by it glows and a sheet lit by it is one flat level.

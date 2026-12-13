@@ -1288,6 +1288,7 @@ static inline void Surf_ChainNote(model_t *m, struct batch_s *b)
 #define MDLF_SOURCELOD      0x20000 // Patch 1810: a Source studio model whose surfaces' mindist/maxdist are VTX switch points
 #define MDLF_GOLDSRCBSP     0x40000 // BSP30 on disk; fg_halflife can also be inferred for Quake BSPs
 #define MDLF_LMPADDED       0x8000 // Patch 1275: its lightmap blocks have the border bicubic sampling needs (Surf_NewMap tells the shaders)
+#define MDLF_QUAKELMPSKIN   0x80000 // Patch 2294: an MD5 skinned from the Quake remaster's 8-bit .lmp beside it (r_quake_nearest)
 
 //============================================================================
 #endif	// __MODEL__
