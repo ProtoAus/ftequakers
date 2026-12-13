@@ -1,5 +1,39 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2309 — prop_ragdoll on Source maps flops to the ground (skel_ragupdate "dollsource")
+
+**Problem.** Lex (13 Dec): bhop_canals' prop_ragdoll (Arlene by the start, 18 more) stood stiff in mid-air at its entity
+angles. The server spawns prop_ragdoll as a non-solid prop (sv_entities.qc SV_SpawnProp) and nothing simulated it; in
+Source a prop_ragdoll without "Start asleep" (65536) or "Motion disabled" (16384) is a ragdoll from map start and falls
+limp. The Quake ragdoll physics (Box3D, P2271/P2279/P2281) only took hand-written .doll files.
+
+**Change.** Engine + hl2 plugin: model_t gains SourceRagdoll (APPEND-ONLY tail, plugmodeltail2309_name), which the hl2
+plugin sets on every MDL and which reads the model's .phy on demand (mod_phy.c Mod_PHY_Ragdoll): each solid's bone
+("name"), mass and the box of its hull in that bone's frame (Mod_PHY_SolidPieces), and each ragdollconstraint's solids
+and x/y/z limits. pr_skelobj.c rag_loadsourcedoll turns that into a doll (cached as "<model>#phy"): a body per solid,
+its hull box (a capsule down an axis 1.6x the others), named after the bone's tail so Box3D's distal rule still lets
+forearm/calf/hand/foot touch the torso; a joint per constraint about the child bone's bind-pose axes -- one free axis a
+hinge with its limits, more a cone (the widest swing) with a twist about x (down the bone), none a weld.
+`skel_ragupdate(e, "dollsource [interp]", pose)` instances it and returns 0 when the model has none.
+`quake_player_physics(1)` starts the client physics without the Quake-model preference. Extension
+FTESURF_SOURCE_RAGDOLL. Game (csprogs, cl_srcdoll.qc): every prop_ragdoll in the lump that may move gets a CSQC doll at
+its spawn pose (pitch/roll through r_meshpitch/r_meshroll), the server's rigid copy is hidden through deltalisten
+(composed with LO_Delta/Tint_Delta), and once the engine's "still" test and the pelvis have been quiet for 1 s and 30
+frames the doll sleeps and turns static ("freeze"), so a settled doll costs no physics. cl_src_ragdoll 0, an older
+engine, a .phy without a ragdoll, a bodygroup or a scale outside 0.5-2 keep the posed model. Nothing reaches the
+server, movement or a recording.
+
+**Verified.** GPU rig (mapfix-20261213-29/rig.sh, bhop_canals, engine b293d2459 + WorldofSurf 8f3c11ad): every one of
+the 8 models' .phy builds a doll (humans 15 bodies / 14 joints, corpse1 13/12, headcrab 9/8, mattress 6/5); control
+engine (c2e870d74) = all 19 posed and Arlene floating stiff over the toolbox, subject = all 19 settle within ~1-2 s of
+simulation and Arlene lies limp over the bench edge (evidence/aim_crop.jpg, aimc/aims-aim_090.png). After settling the
+dolls are static: worker 0.13 ms and main thread ~2 ms per second of physics. Works with Quake models off (the first cut
+gated on Box3D's cvar before loading it: caught by the q0s1 arm) and on. ahop_coast (2), ahop_outlands (8 of 9) and
+surf_happyhands (1) load and settle with no doll or QC errors. Limit: the first physics step builds Box3D's map
+collision on the main thread, one frame over 250 ms at spawn (canals ~0.8 s, outlands ~0.77, coast ~0.31, happyhands
+~0.11); Quake-model players already pay it at map start (canals 755 ms with cl_src_ragdoll 0). A doll stays if the map
+later kills or moves its prop_ragdoll.
+
 ## Patch 2312 — Movement time credited where commands are charged (lobby server engine)
 
 **Problem.** Prederror reports 6-12 Dec: in 7, the lobby never ran some client commands and the client ended 1-9 ticks ahead along its line (surf_ace 10 Dec 15:04: server rows 307523 and 307529 one tick apart, the ack for 307528 carrying 307523's position, no loss fill). NEWSPEEDCHEATPROT credited each client's msec bank with wall time in SV_SendClientMessages, after SV_ReadPackets had run the commands that arrived, so commands queued during a server stall were charged against a bank short of the stall's time and SV_RunCmdPart dropped them ("ignoring N msecs") before PlayerPreThink. In the 5 reports beside a stall (100-306 ms), stall start + length = the burst's server time, and a bank model reproduces the missing commands.
