@@ -736,6 +736,7 @@ typedef struct client_s
 //speed cheat testing
 #define NEWSPEEDCHEATPROT
 	float msecs;
+	float msecs_spare;	//FTESurf P2315: move time the 500 ms cap clipped off at an arrival gap (up to 500), spent when a command finds the bank short
 #ifndef NEWSPEEDCHEATPROT
 	int msec_cheating;
 	float last_check;

@@ -3952,6 +3952,7 @@ void SV_SendClientMessages (void)
 				sv_player = c->edict;
 				SV_PreRunCmd();
 				stepmsec = 13;
+				c->msecs_spare = 0;	//FTESurf P2315: forced steps spend the gap; its late commands get no pool on top
 				cmd.msec = stepmsec;
 				c->hoverms += cmd.msec;	//sv_showpredloss shows this later when we do get the next packet, instead of potentially spamming every frame while they lag.
 				VectorCopy(c->lastcmd.angles, cmd.angles);

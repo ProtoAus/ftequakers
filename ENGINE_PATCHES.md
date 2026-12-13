@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2315 — Move time clipped at an arrival gap is kept in a spare pool (server)
+
+**Problem.** P2312 left one class of the "commands the lobby never ran" prederror reports (ace_121138, colin): NEWSPEEDCHEATPROT credits each client's msec bank with wall time and clips it to 500 ms at every command. After an arrival gap H (a network hold, a server stall) the bank holds 500 + H when the queued commands arrive; the clip throws the H away, the commands then drain the bank to 500 - H, and since the client claims exactly real time the bank never refills: from then on jitter larger than the reserve drops commands ("ignoring N msecs"), and a gap over 500 ms drops its own commands at once.
+
+**Change.** Server engine only (lobby engine). client_t gains msecs_spare: the clip at a command moves the excess into it (capped at 500 ms) and a command the bank cannot pay draws on it before the existing truncation, only when the truncation will then accept it. Not after forced anti-hover steps (hoverms set, i.e. the bank passed 1000 ms with no commands and the server already moved the player for that time; hoverms is now cleared only by a command that spends time, so an msec 0 command cannot clear it first): then the pool is emptied and the late commands run exactly as before, so a long hold is never simulated twice. Bound: bank + pool <= 1000 ms at every payment. The pool also fills from ordinary late arrivals and does not drain, so every client has up to ~1 s of reserve, i.e. a lag switch can run about 1 s of commands ahead instead of 0.5 s (Lex's choice, 13 Dec: "do whatever is still open"; a draining pool would bring back the shrunken reserve).
+
+**Verified.** Linux sv-rel (no new warnings). Rig A/B (dedicated server, 0.1.91 client strafing on surf_ace, sv_showpredloss 1, server frozen 0.7 s then 0.15/0.3/0.15 s): P2312 build dropped 14 commands (196 ms) in each of 2 runs, this build 0 in 2; the P2312 stall pattern (0.45 s + seven short freezes, ping 50) 0 dropped in 2 runs. The anti-hover path is unchanged by construction (read, not rig-tested with a network hold). Review round 1: an msec 0 command could clear hoverms before the clip (a lag-switch hold then got forced steps and the pool), and the pool could pay into a command still dropped; both fixed.
+
 ## Patch 2305 — trigger_softbarrier as CS:GO plays it (surf_beyond2's tubes) (game QC + client exe predmove_ticks)
 
 **Problem.** surf_beyond2's three tube sections are trigger_softbarrier volumes with pushdir "-90 0 0" and no floor

@@ -9381,12 +9381,36 @@ static void SV_RunCmdPart (usercmd_t *ucmd, qboolean recurse, int kind, float to
 	{
 #ifdef NEWSPEEDCHEATPROT
 		if (ucmd->msec && host_client->msecs > 500)
+		{	//FTESurf P2315: the clipped time is real time the client has not yet claimed (an arrival gap: its commands
+			//are still coming). Without a pool the reserve stayed 500 - gap for good (the client claims real time, so the
+			//bank never refills) and later jitter dropped commands. Bounded: bank + pool <= 1000 ms at every payment; the
+			//pool also fills from ordinary late arrivals, so a client has up to ~1 s of reserve, not 0.5 s. Not after
+			//forced anti-hover steps (hoverms, cleared below only by a command that spends time): those already spent the
+			//gap, so its late commands get no pool and run exactly as before (a long hold is never simulated twice).
+			if (host_client->hoverms)
+				host_client->msecs_spare = 0;
+			else
+			{
+				host_client->msecs_spare += host_client->msecs - 500;
+				if (host_client->msecs_spare > 500)
+					host_client->msecs_spare = 500;
+			}
 			host_client->msecs = 500;
-		if (host_client->hoverms)
+		}
+		if (host_client->hoverms && ucmd->msec)	//FTESurf P2315: an msec 0 command must not clear it before the clip sees it
 		{
 			if (sv_showpredloss.ival)
 				Con_Printf("%s: forcing %g msecs (anti-hover)\n", host_client->name, cmd.msec);
 			host_client->hoverms = 0;
+		}
+		if (ucmd->msec > host_client->msecs && host_client->msecs_spare > 0 &&
+			((ucmd->msec > 10) ? ucmd->msec - 1 : ucmd->msec) <= host_client->msecs + host_client->msecs_spare)
+		{	//FTESurf P2315: the pool pays first, only for a command the truncation below will then accept
+			float take = ucmd->msec - host_client->msecs;
+			if (take > host_client->msecs_spare)
+				take = host_client->msecs_spare;
+			host_client->msecs += take;
+			host_client->msecs_spare -= take;
 		}
 		if (ucmd->msec > host_client->msecs)
 		{	//they're over their timeslice allocation
