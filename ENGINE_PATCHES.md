@@ -1,5 +1,59 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2305 — trigger_softbarrier as CS:GO plays it (surf_beyond2's tubes) (game QC + client exe predmove_ticks)
+
+**Problem.** surf_beyond2's three tube sections are trigger_softbarrier volumes with pushdir "-90 0 0" and no floor
+under them. The class was inert except P2138's bhop_cooksassistant special case (a guessed 0.8-per-tick brake,
+no client mirror), so a player fell straight through the tube into the fail teleport (Akatosh: "tube preserving
+speed thingy on beyond2"). 21 entities on 4 library maps.
+
+**Change.** CTriggerSoftBarrier decoded from CS:GO's csgo/bin/server.so (Spawn/plane setup at 0x8ace30/0x8ac9a0,
+Touch at 0x8a8560, Bias at 0xef2480; Momentum's server.so carries the same class and warnings verbatim). Front =
+the face most along pushdir, back = the face most against it (inward normal + point); t = depth from the front
+over front-to-back, f = Bias(t, 0.2) = t^2.321936, n = normalize((fn + bn) * f - fn), and if vel.n < 0 the share
+f of vel along n is removed: never adds speed, velocity across n untouched. Once per mover tick per barrier, as
+CS:GO's per-tick Touch: a piece shorter than the tick left runs no mover tick but still touches triggers, so
+PlayerPreThink latches run_movetick (sb_premt) and a barrier brakes only when the piece advanced it -- no limit
+on overlapping barriers. The client mirror reads the new engine global predmove_ticks (pmove.ticksrun) and skips
+0-tick pieces; an older engine leaves its -1 and brakes per command. shared/sh_softbarrier.qc serves
+sv_entities.qc's touch and cl_triggers.qc's mirror (TG_BARRIER). Planes come from the model's box shrunk by the
+loader's one-unit spread (mod_vbsp.c "spread the mins / maxs by a pixel"): a box's back normal is minus its
+front, so n is a fixed axis for any pushdir and the box matches the faces for an unrotated entity
+(surf_beyond2's arcs: the only horizontal faces are the box's top and bottom at +-448, raw face planes checked in
+the BSP); a rotated one gets a dprint at spawn. Physics follow a per-run latch, run_sbon (momtrig on when the run
+started), written as the additive header `softbarrier` and carried in saves, rewind state, parks and the retry
+slot: a save without the key restores barriers inert, so a run keeps one rule (P869). A named barrier stays
+inert with entity I/O off. SV_TrigStateSend reports that per client (SV_SbGateFrame re-sends when the latch
+flips), so the client predicts what the server applies; an older server sends no gate and keeps barriers its
+own. The touch writes .velocity and records a `speed` warp, as an EveryTick setspeed (pm_verify re-seeds from
+it); SB_Vel only shrinks an axial component, so velocity_z never rises (no run_pushed). run_softbarrier 2 prints
+a line per touch (debug only). reccheck knows `softbarrier` (additive, the bhopdoors precedent); pm_verify reads
+only the header keys it knows, and tasverify replays on a live server (speed warps are world warps there), so
+neither changes. bhop_cooksassistant now uses the real rule; its "stoppers" filter keeps it server-only. Lobbies
+run run_momtriggers at its registered default 1 (cfg/lobby/*.cfg do not set it; the live Pi config was not read).
+
+**Verified.** surf_beyond2 barrier *53. Local arms (this engine): from rest 14 u under the top the fall is caught
+and sinks ever slower (z -3151 -> ~-3715 in 6 s; t starts 0.0157 = 14/896, the loader's spread undone); entering
+at 2000 u/s along the arc, x/y stay 1546/1268 on every tick while -300 u/s is damped to -74 in 0.7 s; origin/main
+QC falls through into the fail teleport. Command rate (an attacker client: cl_netfps 1000 with the engine's tick
+snap and the game's clamp removed): round 0's per-command rule braked ~15 times per tick and hovered near the
+top (z -3384 at 5 s, against -3682 for a 66-command client); the per-tick rule sinks the same at both rates.
+Six overlapping barriers (five clones of *53 in a rig-only tree): 6.0 brakes per tick at 66 and at ~1000
+commands/s (z -3465 / -3461), against 46.8 and a hover (z -3314) under round 1's four-slot latch. Saves: a run
+saved inside the barrier (`softbarrier 1`) loads held (161 brakes); the same save with the line deleted loads
+with barriers inert (0 brakes; it falls into the fail teleport), the timer running in both. Prediction
+(cl_prederror 0.05 u): 300 ms ordinary client 2 lines (the arm's own setpos/pe_state teleports), 50 with a
+no-mirror client; the attacker at 40 ms, 2 lines on this engine against 35 on the 0.1.91 client. Client and
+server print identical t/f/velocity per command. test_reccheck.py 1505/0; QC 0 warnings. Reviewed in three rounds (logic/parity, evidence, abuse): round 1 found per-command braking, an unrecorded physics cvar, +1 u planes, an I/O gate mismatch; round 2 found five-barrier slot eviction and the momtrig meaning change; both fixed as above. Found on the way: a
+StartFrame cvar read ahead of a worldspawn registercvar creates it empty -- register beside the read. Not run:
+pm_verify on a finished run through a barrier; no KSF surf_beyond2 replay compared.
+
+**Ship notes.** the lobby csprogs and the client engine should ship together -- a 0.1.91 engine leaves predmove_ticks
+at -1 (per-command braking), which mispredicts against the per-tick server on 0-tick pieces (frame-time jitter;
+an attacker's command rate). Under non-Source physics without tick splitting a piece can run several ticks with
+one touch (one brake); barriers exist only on CS:GO/Momentum maps (Source physics), so it is moot. The
+vbsp_entity_io half of SV_SbOn is recorded only through the `contexts` header (older than P2305).
+
 ## Patch 2307 — see-through Source surfaces sort across materials and in the 3D sky at r_blendsort 1 (r_surf.c, gl_backend.c, vk_backend.c, gl_model.h, com_mesh.h, plugin.c, hl2 mod_vbsp.c)
 
 **Problem.** Lex, 13 Dec: alpha ordering wrong on surf_antagonist2 (the far chain-link fence drawn over the B4 sign in
