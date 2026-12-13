@@ -1,5 +1,106 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2308 — Source material fallback blocks; detail sprites under MSAA and their distance (hl2 plugin; game cl_gfx.qc)
+
+**Problem.** Lex (13 Dec): (1) surf_fruits "reflections maxed out, the cubemap is very visible". Its walls are HL2's
+metal/citadel_tilefloor016a: `$envmaptint [.6 .6 .6]` at the top, and `.01` plus a bump map whose alpha masks the
+reflection in `LightmappedGeneric_DX9` / `LightmappedGeneric_HDR_DX9`. The parser skipped every shader-named sub-block
+(VMT_IsKnownIgnoredBlock prefix "lightmappedgeneric") and dropped both branches of `hdr?`/`ldr?` keys, so the walls
+mirrored the map's default cubemap (no env_cubemap built; cubemapdefault is a bright sky) at 0.6, unmasked.
+(2) surf_happyhands' grass sprites were stippled: since P1947 a `$translucent` detail atlas (detail/detailsprites in
+HL2, CS:S and Momentum) turns texture alpha into a screen-space dither, with no alpha-to-coverage path even under MSAA.
+(3) No way to draw detail props farther than Source's 1200 units / the map's env_detail_controller.
+
+**Change.** mat_vmt.c: VMT_FallbackRank mirrors CS:S materialsystem.so's cascade (after the DX-level names: "hdr_dx9",
+"hdr" while HDR is on, then "dx9", each bare or as "<shader>_<suffix>", first found); when no true P1731 DX-level block
+applied, that one block is merged over the material's keys. `hdr?` / `ldr?` keys follow vmt_hdrmap, which mod_vbsp.c
+sets from the map's own lighting choice (usehdr; Source enables HDR only on a map with HDR lighting). 147 HL2 and 9 CS:S
+materials carry such blocks, mostly Valve's envmaptint fix and $bumpmap. vmt/detail: under MSAA with r_alphacoverage,
+the sprite's opacity times the distance fade is the alpha-to-coverage output (no dither); the dither stays without MSAA.
+New hl2_detail_dist (archived, default 1, 0.25-8, live): multiplies the detail draw and fade distances, read by
+vmt/detail (!!cvarf) and VBSP_DetailDraw's cell cull with the same clamp. Game: hud_gfx row 42 "Grass distance"
+(1x-4x) on the Map detail tab, "OpenGL only" elsewhere.
+
+**Verified.** Rig on a copy of Lex's settings (GL, vid_multisample 4, r_alphacoverage 1), control = unmodified
+c2e870d74 binaries, same views. surf_fruits stage-4 room: control walls are the default cubemap (with hl2_envmap 0
+they are dark tile, so the walls ARE the reflection); subject walls are dark tile with a faint sheen, and r_showshader
+gives `vmt/lightmapped#ENVFROMNORM#ENVSRCMASK#ENVSRCSPEC#ENVTINT=0.01` + normalmap tilefloor021a_normal (control:
+ENVTINT=0.6, no normal map). surf_happyhands grass, 1:1 crop: control blades are pixel speckle, subject soft; edge
+high-frequency energy (|img - 3x3 box blur|) 1.96 -> 1.02 mean, p99 36 -> 17. hl2_detail_dist 3 at the corridor
+start: 6 cells drawn / 0 beyond (x1: 4 / 4) and grass visible to the far end; detail_census prints the multiplier.
+hud_gfx Map detail shows "Grass distance 1.5x 2/5" after `gfx_menu cycle 42` (hl2_detail_dist 1.5).
+tools/test_detail_opacity.py --plugin PASS (32 GLSL stage compiles; embedded source in the built plugin). Engine 0 new
+warnings; QC 0 warnings, qcframes/qcprec clean. Not measured: frame time (rig capped at 100 fps); maps other than
+these two; an HDR map's _hdr_dx9 branch (same code path, rank 0). Evidence: materials/arms/{fr2-*,hh-base2,hh-fix3,
+hhd-1,hhd-3,gfx-1}, materials/{fr2.jpg,hhcrop.png,hhdist.jpg}.
+
+**Limits.** The shader cache is per session: a material first built on an HDR map keeps its `_hdr_dx9` choice on a
+later LDR map (Source reloads materials when the HDR state changes). Vulkan keeps its own vmt/detail
+(engine/shaders/vulkan/vmt/detail.glsl -> gl/r_vmtvulkan.h): still dithered, and hl2_detail_dist only moves its cull
+(97's lane). Without MSAA the detail sprites are still dithered (P1947's choice for density).
+
+## Patch 2306 — the whole 2D sky behind a 3D sky that shows no sky face; reflections from a brush entity's own place (client exe)
+
+**Problem (Lex, 13 Dec).** (a) surf_olivia: "parts of the map rendering through the skybox, and the skybox stops
+rendering at certain viewangles" (start zone, looking up; moving fixes it). The start is at z 13633, so the scaled
+eye (sky_camera 217 1369 3373 + eye/16) lands at z 4230, above the 3D sky's box floor: the camera stands in a
+144-unit void under that floor (area 6), the box above is area 5 of the same cluster. The sky view enables the
+camera's area only (P880), and from there looking up no sky face of area 6 is in front, so no sky batch reached
+R_DrawSkyChain and P1192's whole box was never drawn: black (the scene target's clear), or the previous frame
+smeared where the backbuffer is kept. Control: 92-96% of the sky band black at pitch -40/-70. (b) surf_beyond's
+hub floor (func_reflective_glass) reflected track pieces and rings from the other stages. A reflection's PVS point
+is the mirror mesh's centroid, and a Source brush entity's mesh is in the entity's own frame (origin + faces about
+it): the hub glass gave (0 0 32), outside the map (cluster -1, area 0), so the reflection drew the whole map. The
+refraction's per-mesh points and Vulkan's copy (BE_WaterMeshCentre: PVS, capture key) had the same fault.
+
+**Change.** gl_warp.c R_SkyroomBoxBackstop: after a Source sky room view's SKY sort, if no sky batch drew the box,
+draw it from the forced sky (six-image faces, or the cubemap/equirect shader), once per view, under
+r_skyroom_fullbox; GLBE_SubmitMeshes and VKBE_SubmitMeshes call it. gl_rmain.c R_PortalMeshPointToWorld moves a
+brush entity's mesh centroid through its origin/axis/scale for the mirror PVS point (then 0.1 u off the glass),
+the refraction's per-mesh points and the portal mirror fallback; vk_backend.c's BE_WaterMeshCentre does the same
+for its PVS, capture key and mirror fallback. World surfaces are unchanged.
+
+**Verified.** Owned GPU rig (headless sway, RTX 2080 Super, 1280x720, Lex's cfg copy), control = c2e870d74 build,
+ABAB runs, matched poses, uncapped, r_budget_dump. surf_olivia start (0 -2768 13633): sky band black at pitch
+-40 yaw 90 / -40 yaw 212 / -70 yaw 0: control 94.7/92.0/96.0% (run 2: 94.8/91.9/95.9), fix 0/0/0% (both runs);
+pitch 0 and -10 0% both. Frame / GPU ms, control runs vs fix runs: -40 y90 1.63,1.43 / 0.68,0.64 against
+1.41,1.53 / 0.65,0.67; -40 y212 1.72,1.67 / 0.66,0.69 against 1.55,1.49 / 0.64,0.63; -70 1.35,1.45 / 0.62,0.68
+against 1.33,1.32 / 0.62,0.62; level 3.92,3.07 / 1.74,1.60 against 3.37,3.19 / 1.69,1.59 (noise, no cost).
+surf_beyond hub (-14400 -13824 -12831): the reflection shows the hub's own arches and sign only (pitch 12 and 30,
+both runs); a temporary print showed the mirror view at cluster -1 area 0 before, cluster 923 area 16 after; dark
+share of the floor at pitch 12 5.5/5.5% against 2.1/2.2%; frame / GPU ms pitch 12 0.94,1.03 / 0.51,0.54 against
+0.93,1.02 / 0.51,0.54. Vulkan (one run each): the hub reflection clean at the matched pose; olivia's sky drawn
+looking up (control black, but its pose landed late at ~10 fps under the rig, so that pair is not matched). The
+commit's code equals the tested build but for one comment. Not reviewed.
+
+## Patch 2304 — surf_beyond's portal particles stand up; surf_legends' fog stays a wall; hud_gfx's long value is crisp (client exe, CSQC, tools/pcf.py)
+
+**Problem (Lex, 13 Dec).** (1) surf_beyond's teleporter swirl (custom_particle_001/002/003, 20 info_particle_system,
+angles e.g. "90 180 0") lay flat facing the sky. Source draws an orientation_type 2 sprite across its orientation
+control point's X/Y (normal = the CP's up); P2277 bakes it as `type udecal`, which R_AddUnclippedDecal always built
+in world X/Y. The dark glow (003) also vanished whenever its quad's back faced the eye: its Source material resolves
+to a shader that culls. (2) P1559 gave surf_legends sidistic's half density as well as the double distance; the fog
+is meant to be a solid wall. (3) hud_gfx's "Budget (no captures)" water value was drawn at a free scale (tsz * fit),
+resampling the glyphs.
+
+**Change.** (1) p_script.c: r_part key `orientdir 1` -- a udecal's spawn dir is its plane normal (particle_t.udnorm)
+and adds no velocity; R_AddUnclippedDecal builds the quad across it with its front turned to the eye
+(plooks_t.orientdir keeps such types from sharing looks with flat ones). tools/pcf.py writes `orientdir 1` and a
+trailing 1 on the index row (27th word of psys, 30th of burst) for orientation_type 2 on control point 0 when the
+system has no velocity of its own; cl_emit.qc's Emit_PsysVel then hands the engine the entity's v_up. Rebaked:
+bhop_angst, rj_doom, surf_angst, surf_beyond, surf_dune, surf_honour (17 index rows; tools/p2304-bake.sha256 is a
+release input after P2277's). (2) cl_fog.qc: legends distance x2, density as authored (sidistic unchanged).
+(3) cl_gfx.qc: a chip value too wide drops its bracketed part (list and tooltip keep it), then steps down the native
+pixel ladder (Font_NativeSlot + sui_native_text).
+
+**Verified.** Owned GPU rig (mapfix-20261213-29/arms/tpf-*, control = c2e870d74 binaries + origin/main QC): control
+draws a flat dark disc from above, nothing from below, a line face-on; subject an upright portal with its rings from
+the approach, the side and below; a red-tinted 003 drew only after the front-to-eye flip. Rebake control (origin/main
+pcf.py) reproduced the shipped P2277 set byte for byte (surf_boreas excepted, kept on its old bake on purpose); the
+new bake differs by 6 `orientdir 1` lines and 17 flagged rows. surf_legends: `fog` reads 2700 / alpha 0.5 -> 5400 /
+alpha 1.0. hud_gfx at 1920x1114 (Lex's settings): "Budget" crisp at the row size. An engine without the key warns
+once per type and draws the old flat decal; an old bake with the new csprogs keeps the old behaviour.
+
 ## Patch 2303 — Wireframe by part, each in its own colour; line width; smooth lines
 
 **Problem.** Lex (13 Dec): "r_wireframe_models, r_wireframe_vmodels, r_wireframe_displacements, r_wireframe_brushes ... turn on specific parts", in slightly different colours, r_wireframe following those colours, a line width, and an option for anti-aliased lines ("it's currently quite sharp"). r_wireframe drew everything white at 1 px; the existing r_wireframe_smooth (GL_LINE_SMOOTH) changed nothing under vid_multisample 4, the default; and the GLSL wireframe shader was always nodepthtest, so r_wireframe 2 never depth-tested on OpenGL.
