@@ -1355,6 +1355,7 @@ static qboolean vbsp_tail1812;	//FTESurf Patch 1812: ...plugmodeltail1812_name: 
 static qboolean vbsp_tail1919;	//FTESurf Patch 1919: ...plugmodeltail1919_name: model_t has LightPointSource, entity_t srclight
 static qboolean vbsp_tail2150;	//FTESurf Patch 2150: ...plugmodeltail2150_name: model_t has scaledprops/scaledknown, BIH_MODELSCALED
 static qboolean vbsp_tail2293;	//FTESurf Patch 2293: ...plugmodeltail2293_name: model_t has LightPointLightmap
+static qboolean vbsp_tail2307;	//FTESurf Patch 2307: ...plugmodeltail2307_name: model_t has blendmark/blendlog
 static unsigned int vbsp_stat_vphysmodels, vbsp_stat_vphysrefused, vbsp_stat_vphyspieces;
 
 typedef struct
@@ -10906,10 +10907,14 @@ static int vbsp_emit_dropped = 0;
 //FTESurf Patch 1911: the world being walked when the engine keeps its batch list (Surf_ChainNote), else NULL. A batch's
 //first mesh of a view (meshes == firstmesh) lists it, so the engine's push/pop reset only those.
 static model_t *vbsp_chainmod;
+//FTESurf Patch 2307: the world being walked when the engine logs its blended faces (Surf_BlendNote), else NULL.
+static model_t *vbsp_blendmod;
 #define VBSP_EMIT_SURF(s) do { \
 		if ((s)->sbatch && (s)->sbatch->meshes < (s)->sbatch->maxmeshes*R_MAX_RECURSE) { \
 			if (vbsp_chainmod && (s)->sbatch->meshes == (s)->sbatch->firstmesh) \
 				Surf_ChainNote(vbsp_chainmod, (s)->sbatch); \
+			if (vbsp_blendmod) \
+				Surf_BlendNote(vbsp_blendmod, (s)->sbatch); \
 			(s)->sbatch->mesh[(s)->sbatch->meshes++] = (s)->mesh; } \
 		else if (vbsp_emit_dropped++ < 8) \
 			Con_DPrintf("[vbsp] surf-emit guard tripped: sbatch=%p meshes=%i cap=%i — surface dropped (heap overrun averted)\n", \
@@ -12490,6 +12495,7 @@ static void VBSP_PrepareFrame(model_t *mod, refdef_t *r_refdef, int area, int cl
 	vbsp_chainmod = mod->chainbatches ? mod : NULL;
 	if (vbsp_chainmod)
 		mod->chainnoted = true;
+	vbsp_blendmod = (vbsp_tail2307 && mod->blendmark) ? mod : NULL;	//FTESurf Patch 2307
 	if (unvisedareas)
 	{	//Patch 1271: an unvised map is still culled by area in Source (R_CullNode: a node whose area > 0 draws
 		//only if R_IsAreaVisible; area 0 never), so surf_voyager's stations, alone in area 3, are hidden from
@@ -12571,6 +12577,7 @@ static void VBSP_PrepareFrame(model_t *mod, refdef_t *r_refdef, int area, int cl
 		}
 	}
 	vbsp_chainmod = NULL;	//FTESurf Patch 1911
+	vbsp_blendmod = NULL;	//FTESurf Patch 2307
 
 	*surfvis_out = frustumvis;
 	*entvis_out = entvis;
@@ -16888,6 +16895,7 @@ qboolean VBSP_Init(void)
 	vbsp_tail1919 = plugfuncs->GetEngineInterface(plugmodeltail1919_name, sizeof(int)) != NULL;	//FTESurf Patch 1919
 	vbsp_tail2150 = plugfuncs->GetEngineInterface(plugmodeltail2150_name, sizeof(int)) != NULL;	//FTESurf Patch 2150
 	vbsp_tail2293 = plugfuncs->GetEngineInterface(plugmodeltail2293_name, sizeof(int)) != NULL;	//FTESurf Patch 2293
+	vbsp_tail2307 = plugfuncs->GetEngineInterface(plugmodeltail2307_name, sizeof(int)) != NULL;	//FTESurf Patch 2307
 
 	//nettest: a dedicated/headless server has no client Image/renderer interface (the same condition the
 	//"hl2: VTF/VMT/TTH support unavailable" banners report).  Mark qrenderer QR_NONE so the renderer-only

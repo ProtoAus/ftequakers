@@ -8663,6 +8663,7 @@ static void BE_SubmitMeshesPortals(batch_t **worldlist, batch_t *dynamiclist)
 	}
 }
 
+batch_t *Surf_ViewBlendRuns(batch_t **worldbatches);	//r_surf.c, FTESurf Patch 2307
 void VKBE_SubmitMeshes (batch_t **worldbatches, batch_t **blist, int first, int stop)
 {
 	extern void R_SkyboxSortBegin(void);
@@ -8684,7 +8685,7 @@ void VKBE_SubmitMeshes (batch_t **worldbatches, batch_t **blist, int first, int 
 			if (i == SHADER_SORT_PORTAL  && !r_refdef.recurse)
 				BE_SubmitMeshesPortals(worldbatches, blist[i]);
 
-			BE_SubmitMeshesSortList(worldbatches[i]);
+			BE_SubmitMeshesSortList(i == SHADER_SORT_BLEND ? Surf_ViewBlendRuns(worldbatches) : worldbatches[i]);	//Patch 2307
 		}
 		BE_SubmitMeshesSortList(blist[i]);
 		if (i == SHADER_SORT_SKY && shaderstate.mode == BEM_STANDARD)

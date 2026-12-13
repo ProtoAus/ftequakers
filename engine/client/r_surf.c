@@ -2255,9 +2255,13 @@ static void Surf_ChainStats_f(void)
 	memset(&surf_chainstats, 0, sizeof(surf_chainstats));
 	surf_chainstats.sharedseq = shared;
 }
+static cvar_t r_blendsort_walk;	//FTESurf Patch 2307, below
+static void Surf_BlendStats_f(void);
 void Surf_ChainRegister(void)
 {
 	Cvar_Register(&r_chainlist_verify, "Graphical Nicaties");	//renderer.c GRAPHICALNICETIES
+	Cvar_Register(&r_blendsort_walk, "Graphical Nicaties");	//FTESurf Patch 2307
+	Cmd_AddCommandD("r_blendsort_walk_stats", Surf_BlendStats_f, "Debug: how r_blendsort_walk ordered the views since the last call.");
 	Cmd_AddCommandD("r_chainlist_stats", Surf_ChainStats_f, "Debug: show the r_chainlist_verify counts since the last call.");
 }
 static int surf_chainfull;	//this top-level view walks every batch (decided at its push, kept to its pop)
@@ -2535,6 +2539,219 @@ static void Surf_SortBlendedChains(batch_t **batches)
 			batch->mesh[b] = swap;
 		}
 	}
+}
+
+/*
+FTESurf Patch 2307: r_blendsort 1 across materials. The walk fills one batch per material and Patch 218 reverses
+each alone, so two materials composited in batch-list order whatever their depth (surf_antagonist2's far fence over
+its B4 sign). The hl2 plugin logs each blended face's batch in walk order (model_t.blendlog, front to back); read
+backwards it is Source's leaf order across every material. Runs of one batch go to the backend as temporary batches
+(Surf_ViewBlendRuns). Captures, procedural and displacement batches (emitted after the walk) and any batch the log
+does not account for go first, whole, in list order -- where r_blendsort 2 puts captures.
+*/
+static cvar_t r_blendsort_walk = CVARD("r_blendsort_walk", "1", "Draws see-through world surfaces on Source maps back to front across all materials, in the map's own order, as Source does. 0 sorts each material on its own (the old order).");
+static unsigned int surf_blendfirst[R_MAX_RECURSE+1];	//each view's start in model_t.blendlog
+static qboolean surf_blendover[R_MAX_RECURSE+1];		//the outer view's overflow flag, kept across a nested view
+static batch_t *surf_blendruns[R_MAX_RECURSE+1];		//each view's runs while its BE_DrawWorld runs
+static unsigned char *surf_blendmarkmem;
+static unsigned int surf_blendmarkcap;
+static unsigned int *surf_blendcount;
+static size_t surf_blendcountcap;
+static struct { unsigned int views, merged, logged, runs, barriers, nolog, overflow, mismatch; } surf_blendstats;
+static void Surf_BlendStats_f(void)
+{
+	Con_Printf("r_blendsort_walk: %u views merged of %u: %u faces logged, %u runs, %u barrier batches; %u views had no log, %u overflowed, %u lost track\n",
+		surf_blendstats.merged, surf_blendstats.views, surf_blendstats.logged, surf_blendstats.runs, surf_blendstats.barriers,
+		surf_blendstats.nolog, surf_blendstats.overflow, surf_blendstats.mismatch);
+	memset(&surf_blendstats, 0, sizeof(surf_blendstats));
+}
+
+batch_t *Surf_ViewBlendRuns(batch_t **worldbatches)
+{	//the backend's SHADER_SORT_BLEND world list for this view
+	batch_t *runs = (r_refdef.recurse >= 0 && r_refdef.recurse <= R_MAX_RECURSE) ? surf_blendruns[r_refdef.recurse] : NULL;
+	return (runs && cl.worldmodel && worldbatches == cl.worldmodel->batches) ? runs : worldbatches[SHADER_SORT_BLEND];
+}
+
+static qboolean Surf_BlendWalkOn(model_t *m)
+{
+	if (!r_blendsort_walk.ival || !r_blendsort.ival || (r_blendsort.ival == 2 && qrenderer == QR_OPENGL))
+		return false;	//only where Surf_SortBlendedChains reverses
+	return m && m->type == mod_brush && m->funcs.PrepareFrame && m->batches[SHADER_SORT_BLEND];
+}
+
+static void Surf_BlendPush(model_t *m)
+{
+	int r = r_refdef.recurse;
+	if (r < 0 || r > R_MAX_RECURSE || !m)
+		return;
+	surf_blendruns[r] = NULL;
+	if (!r)
+	{	//top-level view: number the world batches as Surf_ChainPrepare and the scene cache do, mark the blended ones
+		batch_t *b;
+		unsigned int n, need;
+		int i;
+		m->numblendlog = 0;
+		m->blendlogoverflow = false;
+		m->blendmarks = 0;
+		if (!Surf_BlendWalkOn(m))
+			return;
+		if (!m->numbatches)
+		{
+			for (n = 0, i = 0; i < SHADER_SORT_COUNT; i++)
+				for (b = m->batches[i]; b; b = b->next)
+					b->user.bmodel.ebobatch = n++;
+			m->numbatches = n;
+		}
+		n = m->numbatches;
+		for (need = 0, b = m->batches[SHADER_SORT_BLEND]; b; b = b->next)
+			need += b->maxmeshes;
+		need *= R_MAX_RECURSE;
+		if (!n || !need)
+			return;
+		if (!m->blendmark || m->blendmark != surf_blendmarkmem || surf_blendmarkcap < n)
+		{	//memgroup: freed with the model (Surf_Clear clears the pointers)
+			m->blendmark = surf_blendmarkmem = ZG_Malloc(&m->memgroup, n);
+			surf_blendmarkcap = n;
+		}
+		if (!m->blendlog || m->maxblendlog < need)
+		{
+			m->blendlog = ZG_Malloc(&m->memgroup, sizeof(*m->blendlog) * need);
+			m->maxblendlog = need;
+		}
+		memset(m->blendmark, 0, n);
+		for (b = m->batches[SHADER_SORT_BLEND]; b; b = b->next)
+			if (b->user.bmodel.ebobatch < n)
+				m->blendmark[b->user.bmodel.ebobatch] = 1;
+		m->blendmarks = n;
+	}
+	surf_blendover[r] = m->blendlogoverflow;
+	m->blendlogoverflow = false;
+	surf_blendfirst[r] = m->numblendlog;
+}
+
+static void Surf_BlendPop(model_t *m)
+{
+	int r = r_refdef.recurse;
+	if (r < 0 || r > R_MAX_RECURSE || !m)
+		return;
+	m->numblendlog = surf_blendfirst[r];
+	m->blendlogoverflow = surf_blendover[r];
+}
+
+static qboolean Surf_BlendBarrier(const batch_t *b)
+{
+	unsigned int special = SHADER_HASREFLECT | SHADER_HASREFRACT | SHADER_HASRIPPLEMAP | SHADER_HASPORTAL | SHADER_SKY;
+	return !b->shader || !b->shader->remapto || b->buildmeshes || !b->mesh || (b->flags & BEF_DISPLACEMENT) ||
+		((b->shader->flags | b->shader->remapto->flags) & special);
+}
+
+//After Surf_SortBlendedChains: this view's blended world faces as runs, back to front; NULL keeps the per-batch order.
+static void *Surf_BlendRuns(model_t *m, batch_t **batches)
+{
+	int r = r_refdef.recurse;
+	unsigned int first, last, i, k, n, total = 0, nruns = 0, nm = 0;
+	batch_t *b, *runs, *run = NULL, *src = NULL, **link;
+	mesh_t **marr;
+	void *mem;
+	if (r < 0 || r > R_MAX_RECURSE || !m || !Surf_BlendWalkOn(m) || batches != m->batches)
+		return NULL;
+	surf_blendstats.views++;
+	if (m->blendlogoverflow)
+	{
+		surf_blendstats.overflow++;
+		return NULL;
+	}
+	first = surf_blendfirst[r];
+	last = m->numblendlog;
+	n = m->blendmarks;
+	if (!n || last <= first)
+	{
+		surf_blendstats.nolog++;
+		return NULL;
+	}
+	if (surf_blendcountcap < n)
+	{
+		surf_blendcountcap = n;
+		surf_blendcount = BZ_Realloc(surf_blendcount, sizeof(*surf_blendcount) * n);
+	}
+	for (b = batches[SHADER_SORT_BLEND]; b; b = b->next)
+		if (b->user.bmodel.ebobatch < n)
+			surf_blendcount[b->user.bmodel.ebobatch] = 0;
+	for (i = first; i < last; i++)
+	{
+		k = m->blendlog[i]->user.bmodel.ebobatch;
+		if (k >= n || !m->blendmark[k])
+		{
+			surf_blendstats.mismatch++;
+			return NULL;	//marks changed under the log
+		}
+		surf_blendcount[k]++;
+	}
+	//a batch is merged only when the log holds every mesh it has this view; the rest are barriers
+	for (b = batches[SHADER_SORT_BLEND]; b; b = b->next)
+	{
+		if (b->meshes <= b->firstmesh)
+			continue;
+		total += b->meshes - b->firstmesh;
+		k = b->user.bmodel.ebobatch;
+		if (k >= n || Surf_BlendBarrier(b) || surf_blendcount[k] != b->meshes - b->firstmesh)
+		{
+			if (k < n)
+				surf_blendcount[k] = ~0u;
+			nruns++;
+			surf_blendstats.barriers++;
+		}
+	}
+	if (!total)
+		return NULL;
+	nruns += last - first;
+	mem = BZ_Malloc(sizeof(batch_t) * nruns + sizeof(mesh_t *) * total);
+	runs = mem;
+	marr = (mesh_t **)(runs + nruns);
+	nruns = 0;
+	link = &surf_blendruns[r];
+	*link = NULL;
+	for (b = batches[SHADER_SORT_BLEND]; b; b = b->next)
+	{
+		if (b->meshes <= b->firstmesh)
+			continue;
+		k = b->user.bmodel.ebobatch;
+		if (k < n && surf_blendcount[k] != ~0u)
+			continue;
+		run = &runs[nruns++];
+		*run = *b;
+		run->next = NULL;
+		*link = run;
+		link = &run->next;
+	}
+	run = NULL;
+	for (i = last; i-- > first; )
+	{	//back to front; Patch 218 reversed each batch, so its c-th mesh in walk order sits at meshes-1-c
+		b = m->blendlog[i];
+		k = b->user.bmodel.ebobatch;
+		if (surf_blendcount[k] == ~0u)
+			continue;
+		marr[nm] = b->mesh[b->meshes - surf_blendcount[k]--];
+		if (run && src == b)
+			run->meshes++;	//maxmeshes is the source's; the backend does not read it
+		else
+		{
+			run = &runs[nruns++];
+			*run = *b;
+			run->mesh = &marr[nm];
+			run->firstmesh = 0;
+			run->meshes = 1;
+			run->next = NULL;
+			*link = run;
+			link = &run->next;
+			src = b;
+		}
+		nm++;
+	}
+	surf_blendstats.merged++;
+	surf_blendstats.logged += nm;
+	surf_blendstats.runs += nruns;
+	return mem;
 }
 
 /*
@@ -4050,6 +4267,7 @@ void Surf_DrawWorld (void)
 {
 	//surfvis vs entvis - the key difference is that surfvis is surfaces while entvis is volume. though surfvis should be frustum culled also for lighting. entvis doesn't care.
 	qbyte *surfvis, *entvis;
+	void *blendruns;	//FTESurf Patch 2307
 	r_refdef.sceneentvis = NULL;	//FTESurf Patch 1698: set below for a Source world with a real eye cluster
 	if (!r_refdef.recurse)
 	{	//FTESurf Patch 1698: tells CSQC to cull its own polygons the same way; here, before any early return
@@ -4367,6 +4585,7 @@ void Surf_DrawWorld (void)
 #endif
 
 		Surf_PushChains(currentmodel->batches);
+		Surf_BlendPush(currentmodel);	//FTESurf Patch 2307
 
 		if (currentmodel->funcs.PrepareFrame)
 		{
@@ -4443,10 +4662,16 @@ void Surf_DrawWorld (void)
 		//backwards for alpha.  Must be after the walk has filled the batches and
 		//before they are submitted.
 		Surf_SortBlendedChains(cl.worldmodel->batches);
+		blendruns = Surf_BlendRuns(cl.worldmodel, cl.worldmodel->batches);	//FTESurf Patch 2307
 
 		TRACE(("dbg: calling BE_DrawWorld\n"));
 		r_refdef.scenevis = surfvis;
 		BE_DrawWorld(cl.worldmodel->batches);
+		if (blendruns)
+		{
+			surf_blendruns[r_refdef.recurse] = NULL;
+			BZ_Free(blendruns);
+		}
 
 		if (voidscene_infopending && !r_secondaryview && !r_refdef.recurse && r_refdef.playerview &&
 			(!*r_refdef.rt_destcolour[0].texname || !strcmp(r_refdef.rt_destcolour[0].texname, "megascreeny")))
@@ -4455,6 +4680,7 @@ void Surf_DrawWorld (void)
 			Surf_VoidSceneInfo();
 		}
 		Surf_PopChains(cl.worldmodel->batches);
+		Surf_BlendPop(currentmodel);	//FTESurf Patch 2307
 
 		/*FIXME: move this away*/
 		if (cl.worldmodel->fromgame == fg_quake || cl.worldmodel->fromgame == fg_halflife)
@@ -4582,6 +4808,11 @@ void Surf_Clear(model_t *mod)
 	mod->chainmark = NULL;
 	mod->numchainbatches = mod->maxchainbatches = mod->chainmarks = 0;
 	mod->chainnoted = mod->chainoverflow = false;
+	//FTESurf Patch 2307: likewise the blended-face log
+	mod->blendmark = NULL;
+	mod->blendlog = NULL;
+	mod->blendmarks = mod->numblendlog = mod->maxblendlog = 0;
+	mod->blendlogoverflow = false;
 #ifdef RTLIGHTS
 	Sh_PurgeShadowMeshes();
 #endif

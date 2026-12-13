@@ -1252,6 +1252,14 @@ typedef struct model_s
 	//one solid, unreadable).  NULL = none.  APPEND-ONLY; set only on an exe answering plugmodeltail2309_name.
 	//skel_ragupdate "dollsource" reads it.
 	qboolean		(*SourceRagdoll)(struct model_s *model, struct srcragdoll_s *out);
+	//FTESurf Patch 2307: r_blendsort 1's order across materials (r_surf.c Surf_BlendRuns). blendmark[ebobatch] (0..blendmarks-1)
+	//is set for a SHADER_SORT_BLEND world batch; the hl2 plugin's VBSP_EMIT_SURF then appends that batch to blendlog in walk
+	//order, front to back (Surf_BlendNote). The engine owns both and each view's range; blendlogoverflow abandons the view's
+	//log. APPEND-ONLY; the plugin writes them only on an exe answering plugmodeltail2307_name.
+	unsigned char	*blendmark;
+	struct batch_s	**blendlog;
+	unsigned int	blendmarks, numblendlog, maxblendlog;
+	qboolean		blendlogoverflow;
 } model_t;
 
 //FTESurf Patch 1911: a world batch about to take its first mesh of this view; lists it once per top-level view.
@@ -1272,6 +1280,19 @@ static inline void Surf_ChainNote(model_t *m, struct batch_s *b)
 			m->chainbatches[m->numchainbatches++] = b;
 		else
 			m->chainoverflow = qtrue;
+	}
+}
+
+//FTESurf Patch 2307: a world batch just given a mesh by the walk; logged when it is a blended one (see model_t.blendmark).
+static inline void Surf_BlendNote(model_t *m, struct batch_s *b)
+{
+	unsigned int k = b->user.bmodel.ebobatch;
+	if (k < m->blendmarks && m->blendmark[k])
+	{
+		if (m->numblendlog < m->maxblendlog)
+			m->blendlog[m->numblendlog++] = b;
+		else
+			m->blendlogoverflow = qtrue;
 	}
 }
 

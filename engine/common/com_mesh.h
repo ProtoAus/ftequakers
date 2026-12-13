@@ -358,6 +358,8 @@ typedef struct modplugfuncs_s
 #define plugmodeltail2293_name "FTESurfModelTail/2293"
 //FTESurf Patch 2309: likewise for model_t.SourceRagdoll.
 #define plugmodeltail2309_name "FTESurfModelTail/2309"
+//FTESurf Patch 2307: likewise for model_t.blendmark/blendlog (Surf_BlendNote, gl_model.h).
+#define plugmodeltail2307_name "FTESurfModelTail/2307"
 } plugmodfuncs_t;
 #define MODPLUGFUNCS_VERSION 6	//FTESurf Patch 764: struct bihtransform_s grew (the plugin fills it, com_bih.c reads it); 888: again, and model_t.phyfixed
 

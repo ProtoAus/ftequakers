@@ -10324,8 +10324,7 @@ static qboolean GLBE_BlendPlaneGeometry(const glblendface_t *face, glblendplane_
 		if (fabs(side) > GLBLEND_PLANE_EPS)
 			return false;
 		if (depth <= GLBLEND_PLANE_EPS)
-		{
-			if (r_blendsort.ival != 2) return false;
+		{	//FTESurf Patch 2307: both modes (was mode 2): the floor under a kitsune player spans the eye plane
 			nearspan = true;
 			continue;
 		}
@@ -11038,8 +11037,9 @@ static void GLBE_BlendPlaneSort(glblendface_t *faces, size_t n, glblendplanestat
 	// Pass 0 refines unproved pairs by screen overlap; pass 1 also drops strict
 	// edges between faces that never overlap. Pass 2 is P742's graph: a mix of
 	// proofs and baseline edges can cycle, or cross a barrier, where
-	// all-baseline did not. Mode1 runs pass 2 only.
-	stats->pass = r_blendsort.ival == 2 ? 0 : 2;
+	// all-baseline did not. FTESurf Patch 2307: mode 1 from pass 0 too (it ran pass 2 only, and kept the walk's order
+	// for every pair no plane proves: kitsune's skybox grids).
+	stats->pass = 0;
 	if (!stats->pass)
 	{
 		for (i = 0; i < stats->admitted; i++)
@@ -11541,7 +11541,9 @@ static void GLBE_SubmitBlendedWorld(batch_t *world)
 	unsigned int m, inspected;
 	qboolean overflow;
 	if (!world) return;
-	if (r_refdef.recurse || !GLBE_BlendPlaneViewEligible())
+	//FTESurf Patch 2307: nested views (portals, the 3D sky) refine too, under Patch 748's eye guard: kitsune's skybox grids
+	//flipped here at r_blendsort 1 as they did at 2 before P748
+	if (!GLBE_BlendPlaneViewEligible() || (r_refdef.recurse && !GLBE_BlendViewEyeAgrees()))
 	{
 		GLBE_SubmitMeshesSortList(world);
 		return;
@@ -11562,8 +11564,10 @@ static void GLBE_SubmitBlendedWorld(batch_t *world)
 			{
 				if (overflow || inspected == GLBLEND_PLANE_FACES) { overflow = true; break; }
 				inspected++;
-				// Empty draws add neither graph constraints nor crossing barriers.
-				if (GLBE_BlendWorldRasterEmpty(batch, batch->mesh[m])) continue;
+				// Empty draws add neither graph constraints nor crossing barriers. FTESurf Patch 2307: nor a face wholly
+				// outside the clip volume, as mode 2's gather (Patch 1465): most of a skyroom view is off screen
+				if (GLBE_BlendWorldRasterEmpty(batch, batch->mesh[m]) || GLBE_BlendWorldClipEmpty(batch, batch->mesh[m]))
+					continue;
 				faces[count].batch = batch;
 				faces[count].mesh = batch->mesh[m];
 				faces[count].depth = 0;
@@ -11981,6 +11985,7 @@ static void GLBE_SubmitNearest(batch_t *world, batch_t *dynamic)
 
 void R_SkyboxSortBegin(void);	//gl_warp.c, FTESurf Patch 1237
 void R_SkyroomBoxBackstop(void);	//gl_warp.c, FTESurf Patch 2306
+batch_t *Surf_ViewBlendRuns(batch_t **worldbatches);	//r_surf.c, FTESurf Patch 2307
 void GLBE_SubmitMeshes (batch_t **worldbatches, int start, int stop)
 {
 	int i, prev;
@@ -12025,7 +12030,7 @@ void GLBE_SubmitMeshes (batch_t **worldbatches, int start, int stop)
 			if (worldbatches[i])
 				GLBudget_Set(GLBudget_SortCat(i, true));
 			if (i == SHADER_SORT_BLEND && r_blendsort.ival == 1)
-				GLBE_SubmitBlendedWorld(worldbatches[i]);
+				GLBE_SubmitBlendedWorld(Surf_ViewBlendRuns(worldbatches));	//FTESurf Patch 2307
 			else
 				GLBE_SubmitMeshesSortList(worldbatches[i]);
 		}
