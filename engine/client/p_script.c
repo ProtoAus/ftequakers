@@ -123,6 +123,7 @@ typedef struct particle_s
 // drivers never touch the following fields
 	float		rotationspeed;
 	vec3_t		orbitorg;	//FTESurf Patch 1017: what an orbit type turns about (its effect's origin)
+	vec3_t		udnorm;		//FTESurf P2304: an orientdir udecal's plane normal (its spawn dir)
 } particle_t;
 
 typedef struct clippeddecal_s
@@ -205,6 +206,7 @@ typedef struct {
 	float stretch;
 	float minstretch;	//limits the particle's length to a multiple of its width.
 	int premul;	//0: direct rgba. 1: rgb*a,a (blend). 2: rgb*a,0 (add).
+	int orientdir;	//FTESurf P2304: a udecal lies across its spawn dir (Source orientation_type 2 on a control point)
 } plooks_t;
 
 //these could be deltas or absolutes depending on ramping mode.
@@ -1483,6 +1485,8 @@ void P_ParticleEffect_f(void)
 			else
 				ptype->rotationstartrand = 0;
 		}
+		else if (!strcmp(var, "orientdir"))
+			ptype->looks.orientdir = !!atoi(value);	//FTESurf P2304: dir is a udecal's plane normal, not a speed
 		else if (!strcmp(var, "orbit"))
 		{	//FTESurf Patch 1017: orbit <degrees/sec> [axis x y z]: Source's Movement Rotate Particle Around Axis
 			ptype->orbitrate = atof(value)*M_PI/180;
@@ -5570,7 +5574,10 @@ static int PScript_RunParticleEffectState (vec3_t org, vec3_t dir, float count, 
 				orgadd = ptype->orgadd + frandom()*ptype->randomorgadd;
 				veladd = ptype->veladd + frandom()*ptype->randomveladd;
 #if 1
-				if (dir)
+				VectorClear(p->udnorm);
+				if (ptype->looks.orientdir && dir && VectorNormalize2(dir, p->udnorm) > 0)
+					veladd = 0;	//FTESurf P2304: the dir was the plane, not a speed
+				else if (dir)
 					veladd *= VectorLength(dir);
 				VectorMA(p->vel, ofsvec[0]*ptype->spawnvel, axis[0], p->vel);
 				VectorMA(p->vel, ofsvec[1]*ptype->spawnvel, axis[1], p->vel);
@@ -6185,6 +6192,7 @@ static void P_ParticleTrailSpawn (vec3_t startpos, vec3_t end, part_type_t *ptyp
 		free_particles = p->next;
 		p->next = ptype->particles;
 		ptype->particles = p;
+		VectorClear(p->udnorm);	//FTESurf P2304: a trail drop lies flat (no spawn dir)
 
 		p->die = ptype->randdie*frandom();
 		p->scale = ptype->scale+ptype->scalerand*frandom();
@@ -7178,7 +7186,16 @@ static void R_AddUnclippedDecal(scenetris_t *t, particle_t *p, plooks_t *type)
 	Vector2Set(cl_strisvertt[cl_numstrisvert+2], p->s2, p->t2);
 	Vector2Set(cl_strisvertt[cl_numstrisvert+3], p->s2, p->t1);
 
-//	if (p->vel[1] == 1)
+	if (type->orientdir && DotProduct(p->udnorm, p->udnorm) > 0.5)
+	{	//FTESurf P2304: across the spawn dir, its front to the eye (a Source material may cull its back)
+		vec3_t fn, eye;
+		VectorVectors(p->udnorm, sdir, tdir);
+		CrossProduct(sdir, tdir, fn);
+		VectorSubtract(r_refdef.vieworg, p->org, eye);
+		if (DotProduct(fn, eye) < 0)
+			VectorNegate(tdir, tdir);
+	}
+	else
 	{
 		VectorSet(sdir, 1, 0, 0);
 		VectorSet(tdir, 0, 1, 0);
