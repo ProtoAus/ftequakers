@@ -631,15 +631,13 @@ extern float CL_MaxFPSFloor(float fps);
   cl_maxfps 300, p50 3.33 ms, max 5.7 ms, while its views cost 1.1-1.7 ms.*/
 #include <time.h>
 static void Sys_FramePacing_Changed(cvar_t *var, char *oldval);
-static cvar_t sys_framepacing = CVARFCD("sys_framepacing", "5", CVAR_NOTFROMSERVER, Sys_FramePacing_Changed,
-	"FTESurf Patch 1413 (Linux: Patch 1607). Frame pacing for cl_maxfps.\n0: plain sleeps. 1-2: an accurate wait (clock_nanosleep + spin). 3: (1) + frame starts pinned to a fixed grid. 4: render at once and hold the buffer swap to the grid (OpenGL). 5: start each frame its recent render time (sys_framepacing_quantile of the last 64, +0.5ms) before the next grid slot and hold the swap to that slot; a late frame presents at once (OpenGL). Acts as mode 1 off-OpenGL, uncapped, minimised, with vid_vsync on, and while the swap itself blocks.");
-static cvar_t sys_framepacing_quantile = CVARFD("sys_framepacing_quantile", "100", CVAR_NOTFROMSERVER, "FTESurf Patch 1413: which of the last 64 render times sys_framepacing 5 plans each frame's start by, as a percentile (100 = the slowest of them); a frame starts that long plus 0.5 ms before its slot. Lower: less latency, more frames presenting late.");
+static cvar_t sys_framepacing = CVARFCD("sys_framepacing", "5", CVAR_NOTFROMSERVER, Sys_FramePacing_Changed, "Smoother frame timing when you cap your FPS. 0 off, 1-3 more precise timing, 4-5 also hold frames for an even rhythm (OpenGL; 5 keeps latency low).");
+static cvar_t sys_framepacing_quantile = CVARFD("sys_framepacing_quantile", "100", CVAR_NOTFROMSERVER, "Mode 5 pacing: how cautiously to start each frame, as a percent of recent frame times. 100 is safest; lower means less delay but more late frames.");
 static cvar_t sys_framepacing_drain = CVARFD("sys_framepacing_drain", "2", CVAR_NOTFROMSERVER,
 	"How far back the GPU is drained before a paced swap (sys_framepacing 4/5). 0 none, 1 this frame, 2 the previous frame (default), 3 two frames back.");
 //FTESurf Patch 2234: uncapped (cl_maxfps 0) nothing bounded the GPU queue, so frames piled up 30-90 ms deep (Patch 2218's
 //surf_fairy stall): input lag, and the desktop compositor waited behind them ("the whole system lags", Lex)
-static cvar_t sys_framepacing_uncapped = CVARFD("sys_framepacing_uncapped", "1", CVAR_NOTFROMSERVER,
-	"FTESurf Patch 2234: with no frame cap (cl_maxfps 0), drain the GPU as a paced frame does (sys_framepacing_drain frames back), so frames do not pile up behind the GPU: lower input lag, and the rest of the desktop keeps the GPU it needs. 0 = no bound (the old behaviour).");
+static cvar_t sys_framepacing_uncapped = CVARFD("sys_framepacing_uncapped", "1", CVAR_NOTFROMSERVER, "With no FPS cap, stop frames piling up behind the graphics card. 1 on (less input lag), 0 off.");
 #define PACE_RING 128
 static double g_present_ring[PACE_RING], g_last_present_t;
 static int g_present_head, g_present_count;

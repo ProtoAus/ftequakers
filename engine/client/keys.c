@@ -73,7 +73,7 @@ cvar_t con_completionenter	= CVARD("con_completionenter", "0", "What ENTER does 
 //nettest: PgUp/PgDn page a whole console window. The mouse wheel is deliberately NOT affected.
 cvar_t con_pagelines		= CVARD("con_pagelines", "0", "How many lines PgUp/PgDn scroll the console by. 0 = one full console window minus con_pageoverlap. Set to 2 for the old fixed step. Does not affect the mouse wheel.");
 cvar_t con_pageoverlap		= CVARD("con_pageoverlap", "2", "Rows of context kept on screen when PgUp/PgDn scroll a full window. One of them is eaten by the ^^^^ backscroll marker row.");
-cvar_t in_altenter			= CVARFD("in_altenter", "1", CVAR_ARCHIVE, "FTESurf Patch 898: ALT+ENTER runs fullscreen_toggle (windowed <-> borderless) anywhere -- game, menus, console -- unless ALT+ENTER is bound to something other than ENTER's own bind. 0 leaves ALT+ENTER to the binds.");
+cvar_t in_altenter			= CVARFD("in_altenter", "1", CVAR_ARCHIVE, "ALT+ENTER switches between windowed and borderless fullscreen. 0 off, 1 on.");
 
 static int KeyModifier (unsigned int shift, unsigned int alt, unsigned int ctrl, unsigned int devbit)
 {
@@ -4593,7 +4593,7 @@ void Key_Init (void)
 	Cmd_AddCommandAD ("unbind",Key_Unbind_f, Key_Bind_c, NULL);
 	Cmd_AddCommandD ("unbindall",Key_Unbindall_f, "A dangerous command that forgets ALL your key settings. For use only in default.cfg.");
 	//FTESurf Patch 213: the arrow-key completion gate, measured rather than asserted.
-	Cmd_AddCommandD ("con_edittest", Key_ConEditTest_f, "FTESurf Patch 1642: presses the console's text-box keys (selection, Ctrl+A, word deletes, Home/End) through Key_Console and checks the line. `con_edittest clip` also tests Ctrl+C/Ctrl+X, which write the clipboard. Restores the input line.");
+	Cmd_AddCommandD ("con_edittest", Key_ConEditTest_f, "Testing: check the console text editing keys. Add clip to test copy and cut too.");
 	Cmd_AddCommandD ("con_selftest", Key_ConSelfTest_f, "Verifies the console completion dropdown's Up/Down gate, highlighted argument acceptance, the window grip clamps and lenient map completion. Restores every value it touches.");
 	//FTESurf Patch 215: the only way a config can make the dropdown appear, so that the one thing left to check -- how it LOOKS -- can be screenshotted.
 	Cmd_AddCommandD ("con_settext", Key_ConSetText_f, "Replaces the console's input line with the given text, as if you had typed it. Nothing is highlighted and ENTER still runs the line; this exists so a config can put the completion dropdown on screen.");

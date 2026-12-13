@@ -8025,6 +8025,5 @@ static void PMSrc_SelfTest_f (void)
 void PMSrc_Init (void)
 {
 	Cvar_Register (&pm_jumpzdebug, "Movement debugging");
-	Cmd_AddCommandD ("pm_selftest", PMSrc_SelfTest_f,
-		"FTESurf: verify the Counter-Strike: Source movement maths against known values. Runs without a map loaded.");
+	Cmd_AddCommandD ("pm_selftest", PMSrc_SelfTest_f, "Testing: check the Counter-Strike: Source movement maths. Works without a map.");
 }

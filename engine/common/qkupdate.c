@@ -183,7 +183,7 @@ static cvar_t update_rate			= CVARFD("update_rate",			"0",	QKU_ROFLAGS, "Read-on
 static cvar_t update_current		= CVARFD("update_current",		"",		QKU_ROFLAGS, "Read-only: the file currently downloading.");
 static cvar_t update_version		= CVARFD("update_version",		"",		QKU_ROFLAGS, "Read-only: the manifest version last seen.");
 static cvar_t update_error			= CVARFD("update_error",		"",		QKU_ROFLAGS, "Read-only: why the last check or apply failed.");
-static cvar_t update_launcher		= CVARFD("update_launcher",		"1",	CVAR_ARCHIVE|CVAR_NOTFROMSERVER, "Patch 1666: after an update check, replace an installed WOS-Launcher whose bytes differ from the signed release's (verified, old copy kept in .ftesurf-updater/launcher-previous). 0 leaves it alone.");
+static cvar_t update_launcher		= CVARFD("update_launcher",		"1",	CVAR_ARCHIVE|CVAR_NOTFROMSERVER, "After an update check, replace an out-of-date WOS launcher with the official one. 1 on, 0 leave it alone.");
 static cvar_t update_launcher_state	= CVARFD("update_launcher_state","",	QKU_ROFLAGS, "Read-only: the last launcher refresh: current, downloading, updated <names>, or failed: <why>.");
 
 static void QKU_StartDownloads(void);

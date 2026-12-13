@@ -1068,6 +1068,8 @@ void SV_SpawnServer (const char *server, const char *startspot, qboolean noents,
 
 	FS_LoadStats_Phase("retire packs / repair hash");
 
+	//FTESurf Patch 2301: clients may predict smooth noclip with their own userinfo ncsmooth (SV_ClientNoclipSpeed)
+	InfoBuf_SetStarKey(&svs.info, "*ncsmooth", "1");
 	if (sv_cheats.ival)
 	{
 		sv_allow_cheats = true;

@@ -70,7 +70,7 @@ cvar_t	sv_nailhack					= CVARD("sv_nailhack","1", "If set to 1, disables the nai
 //only the print that was off.
 cvar_t	sv_debug_animrate			= CVARD("sv_debug_animrate","0", "Report entities whose networked animation playback rate (.animrate) is not 1. Throttled to one line per second.");
 cvar_t	sv_nopvs					= CVARD("sv_nopvs", "0", "Set to 1 to ignore pvs on the server. This can make wallhacks more dangerous, so should only be used for debugging.");
-cvar_t	sv_portalpvs				= CVARD("sv_portalpvs", "1", "FTESurf Patch 802. Also send what an open linked portal in a client's view looks onto: each one adds the far doorway's PVS, as Source does for its linked portals. 0 culls from the player's own eye only, so brush entities seen through a door are missing.");
+cvar_t	sv_portalpvs				= CVARD("sv_portalpvs", "1", "Server setting: also send what is seen through open portals. 0 off (things seen through doors may be missing), 1 on.");
 cvar_t	fraglog_public				= CVARD("fraglog_public", "1", "Enables support for connectionless fraglog requests");
 cvar_t	fraglog_details				= CVARD("fraglog_details", "1", "Bitmask\n1: killer+killee names.\n2: killer+killee teams\n4:timestamp.\n8:killer weapon\n16:killer+killee guid.\nFor compatibility, use 1(vanilla) or 7(mvdsv).");
 
@@ -2699,8 +2699,8 @@ client_t *SV_AddSplit(client_t *controller, char *info, int id)
 /*FTESurf P2080: at most sv_connect_peraddress new connections from one address within sv_connect_peraddress_secs. Each
   one starts a fresh QC cost account and a slot setup. Counted here, after the
   challenge round trip, so a forged source address cannot use up someone else's.*/
-static cvar_t sv_connect_peraddress = CVARD("sv_connect_peraddress", "6", "FTESurf P2080: new connections one address may make within sv_connect_peraddress_secs (at most 8). 0: no limit.");
-static cvar_t sv_connect_peraddress_secs = CVARD("sv_connect_peraddress_secs", "10", "FTESurf P2080: ...in this many seconds.");
+static cvar_t sv_connect_peraddress = CVARD("sv_connect_peraddress", "6", "Server setting: most new connections one address may make in the time below (max 8). 0 no limit.");
+static cvar_t sv_connect_peraddress_secs = CVARD("sv_connect_peraddress_secs", "10", "Server setting: the time window in seconds for the per-address connection limit.");
 //the same address, or the same IPv6 /64 (one subscriber's block). A hybrid socket gives IPv4 players ::ffff:a.b.c.d,
 //whose first 64 bits are all zero: those are compared whole.
 static qboolean SV_SameConnectSource(netadr_t *a, netadr_t *b)
@@ -5057,12 +5057,12 @@ static int inboundsequence;	//so we can detect frames when we didn't get any pac
   or the cycle has handled sv_readpause_packets packets or sv_readpause_ms of them. What is left waits in the kernel
   for the next cycle, which first finishes a collection that is done (SV_NewReadCycle). Honest play stays far below
   every threshold: 0.7-1.65 MB / ~65,000 temps between collections, ~20 packets and a few ms a frame.*/
-static cvar_t sv_readpause_bytes = CVARD("sv_readpause_bytes", "33554432", "FTESurf P2080: stop reading packets until the next frame once this many bytes of QC temp strings are new since the last collection started. 0: off.");
-static cvar_t sv_readpause_temps = CVARD("sv_readpause_temps", "524288", "FTESurf P2080: ...or this many temp strings. 0: off.");
-static cvar_t sv_readpause_packets = CVARD("sv_readpause_packets", "1024", "FTESurf P2080: ...or once a frame has handled this many packets. 0: off.");
-static cvar_t sv_readpause_ms = CVARD("sv_readpause_ms", "25", "FTESurf P2080: ...or this many milliseconds handling packets. 0: off.");
-static cvar_t sv_clientpackets_perframe = CVARD("sv_clientpackets_perframe", "64", "FTESurf P2080: accepted packets of one connection handled per frame; the rest are dropped. 0: no limit.");
-static cvar_t sv_connectionless_perframe = CVARD("sv_connectionless_perframe", "256", "FTESurf P2080: connectionless packets handled per frame; the rest are discarded. 0: no limit.");
+static cvar_t sv_readpause_bytes = CVARD("sv_readpause_bytes", "33554432", "Server setting: pause reading player packets until the next frame after this much temporary script text. 0 off.");
+static cvar_t sv_readpause_temps = CVARD("sv_readpause_temps", "524288", "Server setting: pause reading player packets until the next frame after this many temporary script strings. 0 off.");
+static cvar_t sv_readpause_packets = CVARD("sv_readpause_packets", "1024", "Server setting: pause reading player packets until the next frame after this many packets in one frame. 0 off.");
+static cvar_t sv_readpause_ms = CVARD("sv_readpause_ms", "25", "Server setting: pause reading player packets until the next frame after this many milliseconds spent on them. 0 off.");
+static cvar_t sv_clientpackets_perframe = CVARD("sv_clientpackets_perframe", "64", "Server setting: most packets from one player handled per frame; extras are dropped. 0 no limit.");
+static cvar_t sv_connectionless_perframe = CVARD("sv_connectionless_perframe", "256", "Server setting: most packets from unconnected sources handled per frame; extras are dropped. 0 no limit.");
 static struct
 {
 	unsigned int id;					//client_t.readcycle compares with it
@@ -6477,7 +6477,7 @@ void SV_InitLocal (void)
 	Cvar_Register (&sv_nopvs, cvargroup_servercontrol);
 	Cvar_Register (&sv_portalpvs, cvargroup_servercontrol);	//FTESurf Patch 802
 
-	Cmd_AddCommandD ("sv_perfdump", SV_PerfDump_f, "FTESurf Patch 273: split r_speeds' single `Server` row into the QC StartFrame chain, entity physics and the client snapshot build, in us/SV_Frame, then reset. Also prints ticks/frame, which says how much of the average is a rare physics tick smeared over many bookkeeping-only frames.");
+	Cmd_AddCommandD ("sv_perfdump", SV_PerfDump_f, "Debug: print server time split into game script, physics and sending data to players, then reset.");
 
 	Cmd_AddCommand ("sv_impulse", SV_Impulse_f);
 

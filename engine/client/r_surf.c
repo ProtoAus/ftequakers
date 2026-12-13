@@ -2242,10 +2242,10 @@ dynamic:
 //through walls after a map load (a batch filled outside the list kept its meshes; a full walk cleared it), and stage 1 at 50 fps.
 //FTESurf Patch 2146: that batch was a lightmap split's child, listed under its parent's sortsequence (Surf_ChainNote); keyed
 //by ebobatch now, and on again (r_chainlist_verify found none missed on canals, fairy, cement or kitsune2).
-cvar_t r_chainlist = CVARD("r_chainlist", "1", "FTESurf Patch 1911: a view resets only the world batches it filled (listed as the hl2 plugin fills them) instead of walking every batch of the world twice. 0 = every batch, as before. (Patch 1926 turned it off: a lightmap-split batch shared its parent's key and kept stale surfaces; Patch 2146 fixed that and turned it back on.)");
+cvar_t r_chainlist = CVARD("r_chainlist", "1", "Speeds up drawing by only resetting the parts of the world used. 0 off, 1 on.");
 //FTESurf Patch 2146: 1 = after every top-level pop that used the list, walk every batch anyway and count (and clear) any the list
 //missed; r_chainlist_stats prints the counts. A check for this patch, not for play: it costs the walk the list saves.
-static cvar_t r_chainlist_verify = CVARD("r_chainlist_verify", "0", "FTESurf Patch 2146: 1 = after each listed reset, walk every world batch and count (then clear) any still holding meshes; r_chainlist_stats prints them. Costs what r_chainlist saves: a check, not a setting.");
+static cvar_t r_chainlist_verify = CVARD("r_chainlist_verify", "0", "Debug: double-check r_chainlist and count mistakes. Slower. 0 off, 1 on.");
 static struct { unsigned int pops, listed, missed, missedbatches, overflows, renumbers, sharedseq; } surf_chainstats;
 static void Surf_ChainStats_f(void)
 {
@@ -2258,7 +2258,7 @@ static void Surf_ChainStats_f(void)
 void Surf_ChainRegister(void)
 {
 	Cvar_Register(&r_chainlist_verify, "Graphical Nicaties");	//renderer.c GRAPHICALNICETIES
-	Cmd_AddCommandD("r_chainlist_stats", Surf_ChainStats_f, "FTESurf Patch 2146: r_chainlist_verify's counts since the last call.");
+	Cmd_AddCommandD("r_chainlist_stats", Surf_ChainStats_f, "Debug: show the r_chainlist_verify counts since the last call.");
 }
 static int surf_chainfull;	//this top-level view walks every batch (decided at its push, kept to its pop)
 static qboolean Surf_ChainPrepare(model_t *m)

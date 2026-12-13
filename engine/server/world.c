@@ -2469,7 +2469,7 @@ static void World_ClipToLinks (world_t *w, areagridlink_t *node, moveclip_t *cli
 }
 #if defined(HAVE_CLIENT) && defined(CSQC_DAT)
 cvar_t csqc_emptygrid = CVARD("csqc_emptygrid", "1", "Skip collision-routine calls for empty CSQC area-grid cells; occupied-cell order and trace behavior are unchanged.");
-cvar_t csqc_linewalk = CVARD("csqc_linewalk", "1", "FTESurf Patch 1363. CSQC traces visit only the area-grid cells the swept move can touch, instead of every cell in its bounding box; a trace where more than one entity could change the answer is redone the original way. 0: the original walk.");
+cvar_t csqc_linewalk = CVARD("csqc_linewalk", "1", "Server setting: faster client script traces. 0 off, 1 on.");
 static struct {unsigned int traces, fallbacks, checked, differed; unsigned long long cells, boxcells, boxskips, traced, rebuilds, visits;} lw_stats;
 
 //The move's XY footprint is the segment start..end widened by the box World_MoveBounds used (mins2/maxs2, +-1).
@@ -2783,7 +2783,7 @@ static void CSQC_LineWalkStats_f(void)
 void CSQC_LineWalk_Register(const char *group)
 {
 	Cvar_Register(&csqc_linewalk, group);
-	Cmd_AddCommandD("csqc_linewalk_stats", CSQC_LineWalkStats_f, "FTESurf Patch 1363: prints and resets csqc_linewalk's counters.");
+	Cmd_AddCommandD("csqc_linewalk_stats", CSQC_LineWalkStats_f, "Debug: print and reset the faster-trace counters.");
 }
 #endif
 

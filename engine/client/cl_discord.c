@@ -24,12 +24,9 @@ only on a state edge.
 #include <errno.h>
 #endif
 
-static cvar_t cl_discord = CVARFD("cl_discord", "1", CVAR_ARCHIVE|CVAR_NOTFROMSERVER,
-	"FTESurf Patch 1691. Show what you are playing on your Discord profile (map, stage, run clock, the map's picture). 0 hides it.");
-static cvar_t cl_discord_appid = CVARFD("cl_discord_appid", "1573424786774696097", CVAR_NOTFROMSERVER,
-	"FTESurf Patch 1691. The Discord application the presence belongs to (World of Surf's; its name is the game Discord shows). Empty: off.");
-static cvar_t cl_discord_ipcdir = CVARFD("cl_discord_ipcdir", "", CVAR_NOTFROMSERVER,
-	"FTESurf Patch 1691, tests: the folder holding discord-ipc-N instead of the usual ones (not on Windows).");
+static cvar_t cl_discord = CVARFD("cl_discord", "1", CVAR_ARCHIVE|CVAR_NOTFROMSERVER, "Show what you are playing on your Discord profile (map, stage, run time). 0 off, 1 on.");
+static cvar_t cl_discord_appid = CVARFD("cl_discord_appid", "1573424786774696097", CVAR_NOTFROMSERVER, "Which Discord application the game status is shown under. Leave empty to turn it off.");
+static cvar_t cl_discord_ipcdir = CVARFD("cl_discord_ipcdir", "", CVAR_NOTFROMSERVER, "Testing: folder to look in for Discord instead of the usual places (not Windows).");
 
 #define DC_STAT_STATE			52	// STAT_FS_TIMERSTATE: TS_IDLE 0, TS_ARMED 1, TS_RUNNING 2, TS_FINISHED 3
 #define DC_STAT_TICKS			53

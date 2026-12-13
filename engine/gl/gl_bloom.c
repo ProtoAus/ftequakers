@@ -47,7 +47,7 @@ http://prideout.net/archive/bloom/ contains some sample code
 #include "gl_draw.h"
 
 cvar_t		r_bloom = CVARAFD("r_bloom", "-1", "gl_bloom", CVAR_ARCHIVE, "Bloom: -1 uses the renderer default (on in Vulkan beta, off elsewhere). 0 disables it; 0 to 1 controls the amount.");
-cvar_t		r_bloom_mapscale = CVARD("r_bloom_mapscale", "1", "FTESurf Patch 1723: the map's own bloom scale (Source env_tonemap_controller SetBloomScale), set by the game at map load; multiplies r_bloom.");
+cvar_t		r_bloom_mapscale = CVARD("r_bloom_mapscale", "1", "Set by the game; leave it alone. Remembers the map's own glow strength.");
 cvar_t		r_bloom_retain = CVARD("r_bloom_retain", "1", "How much of the regular scene to retain when bloom is active.");
 cvar_t		r_bloom_filter = CVARD("r_bloom_filter", "0.7 0.7 0.7", "Controls how bright the image must get before it will bloom (3 separate values, in RGB order).");
 static cvar_t	r_bloom_luma = CVARD("r_bloom_luma", "1", "Filter bloom by luminance to preserve hue. 0 uses the legacy per-channel cut.");

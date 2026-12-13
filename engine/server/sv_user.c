@@ -752,7 +752,7 @@ cvar_t	sv_showpredloss		= CVARD("sv_showpredloss", "0", "Print messages whenever
 cvar_t	sv_cheatpc				= CVARD("sv_cheatpc", "125", "If the client tried to claim more than this percentage of time within any speed-cheat period, the client will be deemed to have cheated.");
 cvar_t	sv_cheatspeedchecktime	= CVARD("sv_cheatspeedchecktime", "30", "The interval between each speed-cheat check.");
 #endif
-cvar_t	sv_tickparts			= CVARFD("sv_tickparts", "1", CVAR_SERVERINFO, "FTESurf Patch 893: under pm_physicsmode 1, run a usercmd one Source tick per part, so QC -- trigger touches, limitmovement and slide, the recorder -- acts on every tick, as Source runs one usercmd a tick.");
+cvar_t	sv_tickparts			= CVARFD("sv_tickparts", "1", CVAR_SERVERINFO, "Server setting: process player input one movement tick at a time so triggers and recording act on every tick. 0 off, 1 on.");
 cvar_t	sv_playermodelchecks	= CVAR("sv_playermodelchecks", "0");
 cvar_t	sv_ping_ignorepl		= CVARD("sv_ping_ignorepl", "0", "If 1, ping times reported for players will ignore the effects of packetloss on ping times. 0 is slightly more honest, but less useful for connection diagnosis.");
 cvar_t	sv_protocol_nq			= CVARD("sv_protocol_nq", "", "Specifies the default protocol to use for new NQ clients. This is only relevent for clients that do not report their supported protocols. Supported values are\n0 = autodetect\n15 = vanilla\n666 = fitzquake\n999 = rmq protocol\nThe sv_bigcoords cvar forces upgrades as required.");
@@ -7930,21 +7930,21 @@ SV_ExecuteUserCommand
 /*FTESurf P2080 part A: a client command QC parses, or a csqc request, longer than
   sv_clientqc_maxlen (honest max 812 bytes) is not run, and a request's text past it is never made into QC strings.
   QC tokenizes without the engine's 80-argument cap, so length bounds what one command can make QC copy.*/
-static cvar_t sv_clientqc_maxlen = CVARD("sv_clientqc_maxlen", "4096", "FTESurf P2080: longest client command or csqc request (bytes) that reaches the server QC; longer ones are not run. 0: no limit.");
+static cvar_t sv_clientqc_maxlen = CVARD("sv_clientqc_maxlen", "4096", "Server setting: longest player command accepted, in bytes; longer ones are ignored. 0 no limit.");
 /*FTESurf P2080: each connection owes what its QC messages measurably cost -- temp bytes and temps
   made (sv_qcgcstats, kept by qclib) and time -- decaying at a rate a second. A new connection starts owing most of each
   burst, so reconnecting does not refill one. While owing more than a burst, its QC-bound messages are skipped before
   they are tokenized or any QC text is made; a connection that keeps sending while skipped is dropped. Honest worst
   case (a full save-sync listing) ~1.2 MB / ~70K temps in ~3 s; slowest honest message ~9 ms on x86.*/
-static cvar_t sv_clientqc_bytes = CVARD("sv_clientqc_bytes", "4194304", "FTESurf P2080: QC temp bytes a connection's messages may cost at once before its further QC messages are skipped. 0: no limit.");
-static cvar_t sv_clientqc_bytesrate = CVARD("sv_clientqc_bytesrate", "1048576", "FTESurf P2080: ...earned back a second.");
-static cvar_t sv_clientqc_temps = CVARD("sv_clientqc_temps", "131072", "FTESurf P2080: QC temp strings a connection's messages may make at once. 0: no limit.");
-static cvar_t sv_clientqc_tempsrate = CVARD("sv_clientqc_tempsrate", "32768", "FTESurf P2080: ...earned back a second.");
-static cvar_t sv_clientqc_ms = CVARD("sv_clientqc_ms", "500", "FTESurf P2080: milliseconds of server time a connection's QC messages may take at once. 0: no limit.");
-static cvar_t sv_clientqc_msrate = CVARD("sv_clientqc_msrate", "150", "FTESurf P2080: ...earned back a second.");
-static cvar_t sv_clientqc_startshare = CVARD("sv_clientqc_startshare", "0.6", "FTESurf P2080: share of each of those a new connection starts with.");
-static cvar_t sv_clientqc_skips = CVARD("sv_clientqc_skips", "4000", "FTESurf P2080: skipped QC messages (decaying at sv_clientqc_skipsrate a second) after which the connection is dropped. 0: never.");
-static cvar_t sv_clientqc_skipsrate = CVARD("sv_clientqc_skipsrate", "1600", "FTESurf P2080: ...a second.");
+static cvar_t sv_clientqc_bytes = CVARD("sv_clientqc_bytes", "4194304", "Server setting: temporary script text in bytes one player's messages may use at once before they are skipped. 0 no limit.");
+static cvar_t sv_clientqc_bytesrate = CVARD("sv_clientqc_bytesrate", "1048576", "Server setting: how much of that text allowance is earned back each second.");
+static cvar_t sv_clientqc_temps = CVARD("sv_clientqc_temps", "131072", "Server setting: temporary script strings one player's messages may make at once. 0 no limit.");
+static cvar_t sv_clientqc_tempsrate = CVARD("sv_clientqc_tempsrate", "32768", "Server setting: how much of that string allowance is earned back each second.");
+static cvar_t sv_clientqc_ms = CVARD("sv_clientqc_ms", "500", "Server setting: milliseconds of server time one player's messages may use at once. 0 no limit.");
+static cvar_t sv_clientqc_msrate = CVARD("sv_clientqc_msrate", "150", "Server setting: how much of that time allowance is earned back each second.");
+static cvar_t sv_clientqc_startshare = CVARD("sv_clientqc_startshare", "0.6", "Server setting: share of each allowance a new player starts with, from 0 to 1.");
+static cvar_t sv_clientqc_skips = CVARD("sv_clientqc_skips", "4000", "Server setting: number of skipped messages after which a player is dropped. 0 never.");
+static cvar_t sv_clientqc_skipsrate = CVARD("sv_clientqc_skipsrate", "1600", "Server setting: how fast the skipped message count falls, per second.");
 typedef struct
 {
 	client_t *c;
@@ -9124,6 +9124,9 @@ size_t playertouchmax;
 static void SV_ClientNoclipSpeed(client_t *client)
 {
 	const char *s = InfoBuf_ValueForKey(&client->userinfo, "ncspeed");
+	//FTESurf Patch 2301: this player's smooth-noclip weight (cl_noclipsmooth_time), on every move: it only acts
+	//on a smooth noclip command, and each client sets it fresh (movevars is shared between clients).
+	movevars.noclipsmoothtau = PM_NoclipSmoothTau(InfoBuf_ValueForKey(&client->userinfo, "ncsmooth"));
 	float v = *s ? atof(s) : 0;
 	float shared = movevars.noclipspeed;
 	float want = shared;

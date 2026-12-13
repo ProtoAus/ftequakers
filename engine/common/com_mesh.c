@@ -43,7 +43,7 @@ cvar_t mod_halftexel						= CVARD ("mod_halftexel", "1", "Offset texture coords 
 cvar_t mod_nomipmap							= CVARD ("mod_nomipmap", "0", "Disables the use of mipmaps on quake1 mdls, consistent with its original software renderer.");
 #endif
 //FTESurf Patch 2294: Lex wants the Quake remaster player point-filtered, like Quake.
-cvar_t mod_quake_nearest						= CVARFD("r_quake_nearest", "1", CVAR_ARCHIVE, "FTESurf Patch 2294: the Quake remaster player (an MD5 skinned from the 8-bit .lmp beside its .md5mesh) is drawn with point-filtered (nearest) textures, as in Quake. 0: smoothed, like other models. Applies to skins built after a change (vid_reload).");
+cvar_t mod_quake_nearest						= CVARFD("r_quake_nearest", "1", CVAR_ARCHIVE, "Draw the Quake player model with sharp pixelated textures like the original. 0 smooth. Reload video (vid_reload) to apply.");
 #ifdef MODELFMT_OBJ
 cvar_t mod_obj_orientation					= CVARD("mod_obj_orientation", "1", "Controls how the model's axis are interpreted.\n0: x=forward, z=up (Quake)\n1: x=forward, y=up\n2: z=forward, y=up");
 #endif

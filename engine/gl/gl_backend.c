@@ -2059,8 +2059,7 @@ static int GLBE_ReflectMSAA_Samples(void)
   copy may be stale. surf_pantheon's glass props (refractamount 0.01) took a whole-screen MSAA resolve and copy each,
   half the map's batch GPU time. Anything else, a vertex at or behind the eye, or a rectangle near the screen's size
   copies the whole screen as before.*/
-static cvar_t r_refract_copyrect = CVARFD("r_refract_copyrect", "1", CVAR_NOTFROMSERVER,
-	"FTESurf Patch 2198: a refractive model pane (Source's Refract on a prop) copies and resolves only the part of the screen its refraction can read. 0 copies the whole screen for every pane.");
+static cvar_t r_refract_copyrect = CVARFD("r_refract_copyrect", "1", CVAR_NOTFROMSERVER, "Faster glass and water refraction by copying only the needed part of the screen. 1 on, 0 off.");
 static qboolean GLBE_PaneCopyRect(int vwidth, int vheight, int *rx, int *ry, int *rw, int *rh)
 {
 	const batch_t *b = shaderstate.curbatch;
@@ -2781,14 +2780,8 @@ static cvar_t r_gl_rt_groupcap = CVARFD("r_gl_rt_groupcap", "512", CVAR_NOTFROMS
 static int gl_source_groupcap;
 static cvar_t r_gl_rt_groupwidth = CVARFD("r_gl_rt_groupwidth", "-1", CVAR_NOTFROMSERVER,
 	"Source realtime lights per grouped OpenGL prop draw: 1–32 fixed, 0 adaptive per receiver, -1 adaptive only when it saves substantial draws across the view.");
-static cvar_t r_gl_rt_lamps = CVARFD("r_gl_rt_lamps", "1", CVAR_NOTFROMSERVER,
-	"FTESurf Patch 2166: unshadowed Strata point lights (Source maps' imported light_rt) are evaluated in a static prop's own "
-	"pass, up to 16 a prop, instead of in separate light passes; the rest, and world surfaces, keep the light passes. 0: off. "
-	"2: also print the counts every 2 seconds.");
-static cvar_t r_gl_rt_fill = CVARFD("r_gl_rt_fill", "1", CVAR_NOTFROMSERVER,
-	"FTESurf Patch 2171: Strata's unshadowed specular-only lights (light_rt with no direct light: NaissanceE's 187) are summed in "
-	"the props' and world's own passes (vmt/vertexlit, vmt/lightmapped), every one, instead of in light passes. "
-	"0: they are lamps (r_gl_rt_lamps) again. OpenGL 3.3 desktop; elsewhere the hl2 plugin bakes them (hl2_lt_strata_fill).");
+static cvar_t r_gl_rt_lamps = CVARFD("r_gl_rt_lamps", "1", CVAR_NOTFROMSERVER, "Faster handling of many map lamps on props (OpenGL only). 1 on, 0 off, 2 also prints counts.");
+static cvar_t r_gl_rt_fill = CVARFD("r_gl_rt_fill", "1", CVAR_NOTFROMSERVER, "Draw map lamps that only add shine inside the normal object drawing (OpenGL only). 1 on, 0 off.");
 extern cvar_t r_source_falloff;	//FTESurf Patch 2189: client/renderer.c, shared with Vulkan (Patch 2201)
 extern cvar_t r_source_specularonly;	//FTESurf Patch 2184: client/renderer.c, shared with Vulkan
 extern cvar_t r_strata_inpass;	//FTESurf Patch 2184: client/renderer.c, so Vulkan sets it too
@@ -2825,15 +2818,8 @@ static int gl_source_active;
   Those two only pay while the GPU is well behind: each costs the CPU a few microseconds (surf_tensor2, CPU-bound at
   ~650 fps with a 0.3 ms swap: -1.3% with them always on), while surf_fairy, whose swap waits 0.6-1.3 ms, gains ~5%. So
   the default turns them on while the swap's smoothed wait is over 0.5 ms and off again below 0.35 ms.*/
-static cvar_t r_gl_midframeflush = CVARFD("r_gl_midframeflush", "-1", CVAR_NOTFROMSERVER|CVAR_NOSAVE,
-	"FTESurf Patch 2147/2165: glFlush inside the main view so the GPU starts on it before the swap. -1 = on when NVIDIA's "
-	"driver presents through Wayland, whose swap waits for the whole frame on the CPU: 7, and 31 while the swap waits over "
-	"0.5 ms (the GPU is well behind; r_gl_midframeflush_stats); 0 = off; 1-31 = "
-	"a mask: 1 after the shadows, 2 after the opaque pass, 4 after the transparent pass, 8 after each nested view (water, "
-	"portal door, 3D sky), 16 every r_gl_midframeflush_batches batches (7 = Patch 2147). Not saved: put it in "
-	"autoexec.cfg to keep it.");
-static cvar_t r_gl_midframeflush_batches = CVARFD("r_gl_midframeflush_batches", "48", CVAR_NOTFROMSERVER|CVAR_NOSAVE,
-	"FTESurf Patch 2165: with r_gl_midframeflush bit 16, the main view flushes after this many batches of each pass.");
+static cvar_t r_gl_midframeflush = CVARFD("r_gl_midframeflush", "-1", CVAR_NOTFROMSERVER|CVAR_NOSAVE, "Helps the graphics card start work earlier (OpenGL only). -1 automatic, 0 off, 1 to 31 picks where to flush. Not saved; put it in autoexec.cfg.");
+static cvar_t r_gl_midframeflush_batches = CVARFD("r_gl_midframeflush_batches", "48", CVAR_NOTFROMSERVER|CVAR_NOSAVE, "Debug: how many batches to draw before the mid-frame flush. Only used by r_gl_midframeflush.");
 static int be_midflush;		//FTESurf Patch 2165: the main view's mask (its points skip nested views by r_refdef.recurse)
 static int be_midflushbatches;
 static float be_swapshare, be_swapms;	//FTESurf Patch 2165: the swap's smoothed share of the frame, and its wait

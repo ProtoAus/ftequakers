@@ -1422,6 +1422,51 @@ qboolean Cvar_Register (cvar_t *variable, const char *groupname)
 	return true;
 }
 
+//FTESurf Patch 2302: descriptions the game code gives its own cvars and console commands (cvar_setdescription).
+//Kept for the life of the process, one copy per text: a command's description is a stored pointer, and the
+//client game code removes and re-registers its commands at every map. Capped, as a server's game code sets them.
+typedef struct keptdesc_s
+{
+	struct keptdesc_s *next;
+	char text[1];
+} keptdesc_t;
+static keptdesc_t *cvar_keptdesc[256];
+static size_t cvar_keptdesc_bytes;
+static unsigned int Cvar_KeptDescHash(const char *text)
+{
+	unsigned int h = 5381;
+	while (*text)
+		h = h * 33 + (unsigned char)*text++;
+	return h & 255;
+}
+const char *Cvar_KeepDescription(const char *text)
+{
+	unsigned int h = Cvar_KeptDescHash(text);
+	size_t len = strlen(text);
+	keptdesc_t *k;
+	for (k = cvar_keptdesc[h]; k; k = k->next)
+		if (!strcmp(k->text, text))
+			return k->text;
+	if (len > 1024 || cvar_keptdesc_bytes + len > 4*1024*1024)
+		return NULL;
+	k = Z_Malloc(sizeof(*k) + len);
+	strcpy(k->text, text);
+	k->next = cvar_keptdesc[h];
+	cvar_keptdesc[h] = k;
+	cvar_keptdesc_bytes += sizeof(*k) + len;
+	return k->text;
+}
+qboolean Cvar_IsKeptDescription(const char *text)
+{
+	keptdesc_t *k;
+	if (!text)
+		return false;
+	for (k = cvar_keptdesc[Cvar_KeptDescHash(text)]; k; k = k->next)
+		if (k->text == text)
+			return true;
+	return false;
+}
+
 cvar_t *Cvar_Get2(const char *name, const char *defaultvalue, int flags, const char *description, const char *group)
 {
 	cvar_t *var;

@@ -1272,6 +1272,7 @@ void CL_ConnectionlessPacket (void);
 qboolean CL_DemoBehind(void);
 void CL_SaveInfo(vfsfile_t *f);
 void CL_SetInfo (int pnum, const char *key, const char *value);
+float CL_NoclipSmoothTau(void);	//FTESurf Patch 2301: cl_input.c, the smooth-noclip constant this client predicts with
 void CL_SetInfoBlob (int pnum, const char *key, const char *value, size_t valuesize);
 
 char *CL_TryingToConnect(void);

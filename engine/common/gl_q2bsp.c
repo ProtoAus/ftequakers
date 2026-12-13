@@ -8238,7 +8238,7 @@ void CM_Init(void)	//register cvars.
 	Cvar_Register(&q3bsp_surf_meshcollision_flag, MAPOPTIONS);
 	Cvar_Register(&q3bsp_surf_meshcollision_force, MAPOPTIONS);
 #ifdef HAVE_CLIENT
-	Cmd_AddCommandD("q23bsp_markstat", CM_MarkStat_f, "FTESurf Patch 277: how many Q2/Q3 MarkLeaves calls hit their vis cache, re-marked from it, recomputed, or marked everything, split main view / recursed views; prints and resets.");
+	Cmd_AddCommandD("q23bsp_markstat", CM_MarkStat_f, "Debug: print visibility cache statistics for Quake 2/3 maps, then reset them.");
 #endif
 	Cvar_Register(&q3bsp_mergeq3lightmaps, MAPOPTIONS);
 	Cvar_Register(&q3bsp_ignorestyles, MAPOPTIONS);

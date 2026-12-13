@@ -2793,6 +2793,24 @@ qboolean Cmd_IsKnownName (const char *name)
 Cmd_Exists
 ============
 */
+//FTESurf Patch 2302: the game code's description of a command it registered (cvar_setdescription). Only a
+//command with no description or one set this way: an engine command keeps its own text.
+qboolean Cmd_SetGameDescription (const char *cmd_name, const char *desc)
+{
+	cmd_function_t	*cmd;
+	for (cmd=cmd_functions ; cmd ; cmd=cmd->next)
+	{
+		if (!Q_strcmp (cmd_name,cmd->name))
+		{
+			if (cmd->description && !Cvar_IsKeptDescription(cmd->description))
+				return false;
+			cmd->description = desc;
+			return true;
+		}
+	}
+	return false;
+}
+
 const char *Cmd_Describe (const char *cmd_name)
 {
 	cmd_function_t	*cmd;

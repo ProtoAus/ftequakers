@@ -3065,7 +3065,7 @@ void CLQ1_DrawPolyEdges(shader_t *shader, vecV_t *verts, int n, float r, float g
 /*FTESurf Patch 1201: how surf_view and ent_view draw brush faces.  Bit 1: translucent planes
   instead of Patch 331's ordered dither (the coverage becomes the opacity).  Bit 0: every face
   edged too; ent_view's hover and clip hulls were always edged, so it adds the in-view set's.*/
-cvar_t surf_view_style = CVARFD("surf_view_style", "1", CVAR_ARCHIVE, "FTESurf Patch 1201. How surf_view and ent_view draw brush faces: 0 = ordered dither, 1 = dither with edges, 2 = translucent planes, 3 = translucent planes with edges. surf_view_fill (and ent_view's own levels) is the dither coverage or the planes' opacity.");
+cvar_t surf_view_style = CVARFD("surf_view_style", "1", CVAR_ARCHIVE, "How surf_view and ent_view draw surfaces. 0 dotted fill, 1 dotted fill with edges, 2 see-through planes, 3 see-through planes with edges.");
 #define OVERLAY_EDGES(s)	((s) & 1)
 #define OVERLAY_BLEND(s)	((s) & 2)
 static const char *CLQ1_OverlayStyleName (int style)
@@ -3792,10 +3792,10 @@ along an edge, so it has no face of its own -- which is why mode 1 looks identic
 with bevels on and off.  That is correct and is the reason mode 2 exists.
 ==================================================
 */
-cvar_t r_showbrushes			= CVARFD("r_showbrushes", "0", 0, "FTESurf Patch 319. Draw world brush COLLISION hulls as wireframe, for brushes that have no renderable faces (nodraw clip brushes are invisible by construction -- VBSP emits no faces for them). 1 = the brush as built. 2 = the SWEPT hull, every plane offset by the player box support, i.e. the surface your origin is actually stopped by -- this is the one that shows what hl2_brushbevels changes. Orange = PLAYERCLIP, green = SOLID, blue = anything else.");
+cvar_t r_showbrushes			= CVARFD("r_showbrushes", "0", 0, "Show invisible collision shapes as wireframe. 1 as built, 2 the shape your player box actually hits. Orange is player clip, green solid, blue other.");
 cvar_t r_showbrushes_dist		= CVARFD("r_showbrushes_dist", "768", 0, "r_showbrushes: only draw brushes within this many units of the view. A whole map's brush hulls will overflow the line buffer and then nothing draws at all.");
 cvar_t r_showbrushes_mask		= CVARFD("r_showbrushes_mask", "0", 0, "r_showbrushes: if non-zero, only draw brushes whose contents share a bit with this mask. 65536 (0x10000) is PLAYERCLIP alone, which is usually what you want -- 0 draws every solid brush near you and is unreadable indoors.");
-cvar_t r_showbrushes_fill		= CVARFD("r_showbrushes_fill", "0.25", 0, "FTESurf Patch 331. r_showbrushes: shade each brush FACE with an ordered dither as well as edging it, so a hull reads as a volume and not as a wire cage. The value is the dither COVERAGE in 0..1 (1/16 steps: 0.25 is four of sixteen screen pixels), not a blend alpha -- the fill is opaque geometry with a discard, so forty overlapping faces of one hull stipple over each other with no sort decision. 0 = the wireframe only, the Patch 319 picture.");
+cvar_t r_showbrushes_fill		= CVARFD("r_showbrushes_fill", "0.25", 0, "Fill r_showbrushes shapes with a dotted shade so they look solid. From 0 (wireframe only) to 1 (densest).");
 
 #if defined(Q2BSPS) || defined(Q3BSPS)
 struct brushviz_s
@@ -4203,8 +4203,8 @@ entities the prediction collides with.  ENGINE_PATCHES.md, Patches 776 and 818.
 #define SURFVIEW_CLIP	1
 #define SURFVIEW_TELE	2
 #define SURFVIEW_WALL	0.1f	//pm_source.c's ramp band (Patch 131): below this a face is a wall
-cvar_t surf_view_dist = CVARFD("surf_view_dist", "8192", 0, "FTESurf Patch 776. surf_view draws faces within this many units of the view.");
-cvar_t surf_view_fill = CVARFD("surf_view_fill", "0.25", 0, "FTESurf Patch 776. surf_view's dither coverage (0..1 in 1/16 steps), or the planes' opacity when surf_view_style is translucent (Patch 1201).");
+cvar_t surf_view_dist = CVARFD("surf_view_dist", "8192", 0, "How far from you, in units, surf_view draws surfaces.");
+cvar_t surf_view_fill = CVARFD("surf_view_fill", "0.25", 0, "How dense the surf_view dotted fill is, from 0 to 1, or how solid the planes are in see-through styles.");
 static qboolean surfview_on;
 
 #if defined(Q2BSPS) || defined(Q3BSPS)
@@ -6592,7 +6592,7 @@ void CL_TransitionEntities (void)
   CL_LinkPacketEntities found them again for every entity every frame (VBSP_FindTouchedLeafs: ~3% of a bhop_canals frame),
   though nearly all of them -- doors at rest, triggers' brushes, props -- do not move; the walk depends on nothing else.
   cl_entleafmemo 0 = walk every frame.*/
-cvar_t cl_entleafmemo = CVARD("cl_entleafmemo", "1", "FTESurf Patch 1911: a network entity whose box has not moved keeps the map leaves it was found to touch instead of walking the map's tree for them every frame. 0 = walk every frame.");
+cvar_t cl_entleafmemo = CVARD("cl_entleafmemo", "1", "Speeds up drawing by remembering where still objects are. 0 off, 1 on.");
 typedef struct
 {
 	vec3_t mins, maxs;

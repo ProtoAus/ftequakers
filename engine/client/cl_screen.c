@@ -149,10 +149,10 @@ void RSpeed_Finish(int spt, double start, int d)
 		rspeed_child[d-1] += elapsed;
 }
 
-cvar_t r_budget = CVARFD("r_budget", "0", 0, "FTESurf Patch 782. Shows where each frame's time goes: CPU work by group, idle, and GPU time by pass (GL timer queries). 1 = compact: two bars and the three biggest items under each, 2 = a row per group, 3 = every bucket in each group. r_budget_dump prints it and copies it to the clipboard.");
-cvar_t r_budget_window = CVARFD("r_budget_window", "0.5", 0, "FTESurf Patch 782. r_budget averages over this many seconds.");
+cvar_t r_budget = CVARFD("r_budget", "0", 0, "Show where each frame's time goes (CPU and graphics card). 0 off, 1 short, 2 by group, 3 full detail.");
+cvar_t r_budget_window = CVARFD("r_budget_window", "0.5", 0, "Seconds r_budget averages over.");
 static void R_FrameTime_AfterDump(void);	//FTESurf Patch 801
-cvar_t r_budget_csqc = CVARFD("r_budget_csqc", "0", 0, "FTESurf Patch 800. With r_budget on, also breaks CSQC down by QC source file (and at r_budget 3 its three busiest functions). Runs the QC profiler while on, which slows QC; off, it costs nothing.");
+cvar_t r_budget_csqc = CVARFD("r_budget_csqc", "0", 0, "With r_budget on, also break down client game code time by file. Slows the game while on. 0 off, 1 on.");
 
 typedef struct
 {
@@ -373,7 +373,7 @@ static void R_Budget_Publish(double now)
 
 //FTESurf Patch 1444: r_budget's window averages hide a single slow frame; this keeps the slowest frames since
 //r_frametime_reset, each with its own self time per budget group and what else it did
-cvar_t r_spikes = CVARFD("r_spikes", "0", 0, "FTESurf Patch 1444. Keeps the slowest frames since r_frametime_reset, each with its own CPU time by r_budget's groups, its late shader compiles and image uploads, packets read and nested views (water, glass, portals); r_frametime_dump lists them under the average frame. Times the engine's buckets, draws nothing.");
+cvar_t r_spikes = CVARFD("r_spikes", "0", 0, "Debug: keep the slowest frames and what caused them. Use r_frametime_dump to list them. 0 off, 1 on.");
 #define SPIKE_KEEP 8
 typedef struct
 {
@@ -1071,9 +1071,9 @@ static void R_Budget_Dump_f(void)
 //FTESurf Patch 801: r_frametime. One sample per rendered frame, from RSpeedShow. The graph keeps the
 //slowest frame of each column's slice, so a spike is never averaged away; the lows come from a
 //histogram updated as frames arrive and expire, so computing them never costs a frame of its own.
-cvar_t r_frametime = CVARFD("r_frametime", "0", 0, "FTESurf Patch 801. A frame-time graph at the top right: the last r_frametime_seconds, each column the slowest frame in its slice, green, yellow over 1.5x the median and red over 2.5x (a stutter). Above it the last second's fps (show_fps' figure), then estimated average fps and the 1% and 0.1% tails (histogram estimates of the slowest fractions' mean) over r_frametime_window. On Windows OpenGL frames are timed at the buffer swap (FTESurf Patch 1413). r_frametime_dump sorts retained raw samples for exact tail means and nearest-rank percentiles, with sample coverage, focus-idle exclusions since reset, the worst frames and where you were; r_frametime_reset starts the window again.");
-cvar_t r_frametime_seconds = CVARFD("r_frametime_seconds", "10", 0, "FTESurf Patch 801. Seconds the r_frametime graph spans.");
-cvar_t r_frametime_window = CVARFD("r_frametime_window", "30", 0, "FTESurf Patch 801. Seconds r_frametime's lows and stutter count cover (1 to 120).");
+cvar_t r_frametime = CVARFD("r_frametime", "0", 0, "Show a frame time graph with fps and stutter lows. Green is normal, yellow slow, red a stutter. 0 off, 1 on.");
+cvar_t r_frametime_seconds = CVARFD("r_frametime_seconds", "10", 0, "How many seconds the r_frametime graph covers.");
+cvar_t r_frametime_window = CVARFD("r_frametime_window", "30", 0, "Seconds the r_frametime averages and lows cover, from 1 to 120.");
 
 #define FT_RING 65536		//frames the window can hold: 120 s at 546 fps; past that the oldest go early
 #define FT_BINMS 0.05f
@@ -2125,10 +2125,10 @@ cvar_t	scr_showobituaries = CVAR("scr_showobituaries", "0");
 
 cvar_t	scr_loadingrefresh = CVARD("scr_loadingrefresh", "0", "Force redrawing of the loading screen, in order to display EVERY resource that is loaded");
 //FTESurf Patch 1244: what the load is doing, for a gamecode loading screen (menu QC's m_drawloading).
-static cvar_t	scr_loadingstep = CVARFD("scr_loadingstep", "", CVAR_NOSAVE|CVAR_NOSET, "The loading screen's current step: a resource name or a phase such as \"receiving map info\" (FTESurf Patch 1244). Read-only.");
-static cvar_t	scr_loadingseq = CVARFD("scr_loadingseq", "0", CVAR_NOSAVE|CVAR_NOSET, "Counts loading steps, so a repeated name still reads as a new step (FTESurf Patch 1244). Read-only.");
-static cvar_t	scr_loadingmap = CVARFD("scr_loadingmap", "", CVAR_NOSAVE|CVAR_NOSET, "The map a load in progress is for, no path or extension; set at the load's start (SCR_ImageName), cleared with the step (FTESurf Patch 1265). Read-only.");
-cvar_t	scr_loadtimes = CVARD("scr_loadtimes", "0", "Print each stage of a map load that took this many milliseconds or more, and the load's total. A stage is the label the loading screen showed while the time passed (a model, a sound, newmap, csqc init, a wait on the server), from the server's map change to the first frame. 0 is off. (FTESurf Patch 1022)");
+static cvar_t	scr_loadingstep = CVARFD("scr_loadingstep", "", CVAR_NOSAVE|CVAR_NOSET, "Set by the game; leave it alone. The current loading screen step.");
+static cvar_t	scr_loadingseq = CVARFD("scr_loadingseq", "0", CVAR_NOSAVE|CVAR_NOSET, "Set by the game; leave it alone. Counts loading steps.");
+static cvar_t	scr_loadingmap = CVARFD("scr_loadingmap", "", CVAR_NOSAVE|CVAR_NOSET, "Set by the game; leave it alone. The map currently loading.");
+cvar_t	scr_loadtimes = CVARD("scr_loadtimes", "0", "Print each map loading stage taking at least this many milliseconds, plus the total. 0 off.");
 cvar_t	scr_showloading	= CVAR("scr_showloading", "1");
 //things to configure the legacy loading screen
 cvar_t	scr_loadingscreen_picture = CVAR("scr_loadingscreen_picture", "gfx/loading");
@@ -5879,10 +5879,10 @@ void SCR_Init (void)
 	Cmd_AddCommandD ("screenshot_cubemap",SCR_ScreenShot_Cubemap_f, "screenshot_cubemap <name> [size]\nTakes 6 screenshots forming a single cubemap.");
 	Cmd_AddCommandD ("envmap",SCR_ScreenShot_Envmap_f, "Legacy name for the screenshot_cubemap command.");	//legacy 
 	Cmd_AddCommand ("screenshot",SCR_ScreenShot_f);
-	Cmd_AddCommandD ("r_frametime_dump", R_FrameTime_Dump_f, "FTESurf Patch 801. Sorts retained raw frame times for exact tail means and nearest-rank percentiles, lists slowest frames (with a setpos for each), and copies the report to the clipboard. The live HUD remains estimated.");
-	Cmd_AddCommandD ("r_frametime_reset", R_FrameTime_Reset_f, "FTESurf Patch 801. Starts r_frametime's window again.");
-	Cmd_AddCommandD ("r_pipelinehud_dump", R_PipelineHud_Dump_f, "FTESurf Patch 2197. Prints r_pipelinehud's lines to the console (and the log), for a bug report.");
-	Cmd_AddCommandD ("r_budget_dump", R_Budget_Dump_f, "FTESurf Patch 782. Prints r_budget's breakdown as text and copies it to the clipboard.");
+	Cmd_AddCommandD ("r_frametime_dump", R_FrameTime_Dump_f, "Print a detailed frame time report with the slowest frames, and copy it to the clipboard.");
+	Cmd_AddCommandD ("r_frametime_reset", R_FrameTime_Reset_f, "Restart the r_frametime measuring window.");
+	Cmd_AddCommandD ("r_pipelinehud_dump", R_PipelineHud_Dump_f, "Print the r_pipelinehud text to the console, useful for bug reports.");
+	Cmd_AddCommandD ("r_budget_dump", R_Budget_Dump_f, "Print the r_budget breakdown as text and copy it to the clipboard.");
 	Cmd_AddCommandD ("r_speeds_dump", RSpeed_Dump_f, "Prints the current r_speeds 2 sample table to the console as text, so it can be logged with -condebug and reconciled arithmetically instead of read off a screenshot.");
 
 	scr_net = R2D_SafePicFromWad ("net");

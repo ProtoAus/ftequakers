@@ -116,7 +116,7 @@ cvar_t cl_cursorbiasy						= CVAR  ("cl_cursor_bias_y", "0.0");
 //Quake palette/fullbright instead.  Set 1 when you MOUNT an external game (e.g. a Steam Half-Life/
 //CS dir) for its TEXTURES but don't want its global palette/colormap replacing yours (which corrupts
 //colours -> green, and flips fullbright on -> random glowing pixels, across ALL your own content).
-cvar_t r_builtinpalette						= CVARFD ("r_builtinpalette", "0", CVAR_ARCHIVE, "Ignore any mounted gfx/palette.lmp + gfx/colormap.lmp and use the engine's built-in Quake palette/fullbright. Use when mounting an external game for its textures only. -- FTE patch (nettest).");
+cvar_t r_builtinpalette						= CVARFD ("r_builtinpalette", "0", CVAR_ARCHIVE, "Use the engine's own Quake colours instead of any mounted game palette. 0 off, 1 on. For games mounted only for textures.");
 
 #ifdef QWSKINS
 cvar_t gl_nocolors							= CVARFD  ("gl_nocolors", "0", CVAR_ARCHIVE, "Ignores player colours and skins, reducing texture memory usage at the cost of not knowing whether you're killing your team mates.");
@@ -144,11 +144,11 @@ cvar_t r_ignoreentpvs						= CVARD ("r_ignoreentpvs", "1", "Disables pvs culling
 cvar_t r_ignoreentpvs						= CVARD ("r_ignoreentpvs", "0", "Disables pvs culling of entities that have been submitted to the renderer.");
 #endif
 //FTESurf Patch 1698: with the sky a hole (gl_warp.c), what is drawn must be what the PVS holds, as Source's client leaf system culls.
-cvar_t r_entpvs_source = CVARD("r_entpvs_source", "1", "FTESurf Patch 1698: on a Source map, entities and persistent decals with a leaf record are culled by each view's PVS and areas even under r_ignoreentpvs 1, as Source culls every renderable; one without a record is still drawn. 0: frustum only (before Patch 1698).");
+cvar_t r_entpvs_source = CVARD("r_entpvs_source", "1", "On Source maps, hide entities and decals that are out of sight, like Source does. 0 off (only hide those off screen), 1 on.");
 cvar_t r_entpvs_active = CVARFD("r_entpvs_active", "0", CVAR_NOSET|CVAR_NOSAVE|CVAR_NORESET, "Set by the engine: 1 while r_entpvs_source applies to the loaded map (a Source map). CSQC culls its own polygons by the PVS when it reads 1.");
-cvar_t r_entpvs_splitcache = CVARD("r_entpvs_splitcache", "1", "FTESurf Patch 1891: remember the parts an overflowed entity box splits into (r_entpvs_exact), by the box, so later views and frames test only the view's PVS against them. Exact. 0 splits the box again for every test (before Patch 1891).");
-cvar_t r_watercandcache = CVARD("r_watercandcache", "1", "FTESurf Patch 1905: keep the list of world batches whose shader reflects or refracts, per world batch lists and shader generation, so each view's water setup tests those instead of walking every world batch. Exact. 0 walks every batch every view (before Patch 1905).");
-cvar_t r_entpvs_exact = CVARD("r_entpvs_exact", "1", "FTESurf Patch 1823: under r_entpvs_source, an entity too big for its leaf record is drawn only when a leaf its box touches is in the view's PVS (the box is split until each part's record fits). 0: any visible leaf under the node holding the box draws it (before Patch 1823).");
+cvar_t r_entpvs_splitcache = CVARD("r_entpvs_splitcache", "1", "Speeds up hiding of large out-of-sight entities by remembering earlier work. 0 off, 1 on. Same picture either way.");
+cvar_t r_watercandcache = CVARD("r_watercandcache", "1", "Speeds up water setup by remembering which parts of the map have reflective or refractive water. 0 off, 1 on. Same picture.");
+cvar_t r_entpvs_exact = CVARD("r_entpvs_exact", "1", "Hides large entities more precisely when they are out of sight. 0 less precise, 1 precise.");
 qboolean R_EntPVSSource(void)
 {
 	model_t *w = cl.worldmodel;
@@ -321,29 +321,29 @@ static void R_ViewStats_f(void)
 	memset(r_vs_ms, 0, sizeof(r_vs_ms));
 	memset(r_vs_draws, 0, sizeof(r_vs_draws));
 }
-cvar_t r_nestedents						= CVARD ("r_nestedents", "1", "1: a nested view (a water reflection or refraction, a portal, the 3D sky) draws the frame's own entities and the props and statics its own world walk found, not again the props its outer views found (each copy of which it drew a second time). 0: every entity in the list, as before Patch 850.");
-cvar_t r_skyroomneed						= CVARD ("r_skyroomneed", "2", "Where the 3D sky is drawn only if the view has sky surfaces to show it through.\n1: water reflections and refractions (a refraction looks under the water; a cave's reflection has no sky).\n2: and the main view, which then shows what is behind a crack in the world instead of the 3D sky.\n0: every view of a map with sky draws it, as before Patch 850. Portal views always do: they inherit the near view's areas, so the far side's sky surfaces can be culled while the 3D sky still shows.");
+cvar_t r_nestedents						= CVARD ("r_nestedents", "1", "Skips drawing the same entities twice in reflections, portals and the 3D sky. 0 off, 1 on. Saves frames.");
+cvar_t r_skyroomneed						= CVARD ("r_skyroomneed", "2", "When the 3D sky is drawn. 0 always, 1 only in water reflections and refractions that can see sky, 2 also in the main view.");
 cvar_t r_refractreflect_scale				= CVARD ("r_refractreflect_scale", "0.5", "Use a different scale for refraction and reflection texturemaps. Because $reasons.");
 //FTESurf Patch 868: Source's water views (viewrender.cpp CAboveWaterView::CReflectionView::Setup, :5690-5700).
-cvar_t r_watertargetsize					= CVARD ("r_watertargetsize", "1024", "FTESurf Patch 1018: the largest a water reflection or refraction capture may be, in pixels per axis (r_refractreflect_scale of the frame, then this cap). Source's targets are 1024x1024 whatever the screen (baseclientrendertargets.h iWaterTextureSize); at r_renderscale 2 on a 1920x1200 screen the uncapped capture is 1920x1200. 0: no cap. Portals keep their full size.");
-cvar_t r_waterskyroomcapture				= CVARD ("r_waterskyroomcapture", "0", "FTESurf Patch 1018: whether water inside the 3D sky room renders its own reflection and refraction.\n0: no -- it samples the outer level's last water capture of each kind it reads, whatever its age (Patch 1719), as Source's skybox water samples the main view's targets as they stand (Source renders water targets for the eye's view only); it captures its own only until this seat has captured each kind it reads at the outer level (after a map change or a resize, or a kind only it reads), and always for water with a ripple map or a portal. bhop_ceaseless looking over its start room: two sky-room scene renders a frame, about 1.1 ms of GPU; ahop_coast ~0.3 a frame.\n1: yes, as before Patch 1018.\n2 (or any other value): Patch 1018's rule -- share only a capture from the seat's last two world views, else capture its own.");
-cvar_t r_waterskyroom						= CVARD ("r_waterskyroom", "0", "Whether a water reflection or refraction draws the 3D sky.\n0: no -- the reflection shows the 2D skybox through its sky surfaces, as Source's does (viewrender.cpp: \"draw the 2d skybox in the reflection, instead of the 3d skybox\"), and the refraction looks under the water. Two exceptions, as in Source: with the eye under water the refraction (looking up out of it) keeps the 3D sky, and water seen through a portal draws it too.\n1: yes, as before Patch 868 (still subject to r_skyroomneed).");
-cvar_t r_waterviews						= CVARD ("r_waterviews", "1", "FTESurf Patch 879: how many water reflection/refraction captures a view renders.\n0: one for every water batch, as before.\n1: one pair, as Source (viewrender.cpp DrawWorldAndEntities: one fog volume per view), for the level water that most fills the screen on the eye's side of it (tops from above, undersides from in the water) and that the eye can see past the world; every level water facing the same way samples it, as every Source water material samples the same _rt_WaterReflection/_rt_WaterRefraction. Other water (facing the other way, not level, on brush entities) follows r_waterwalls.\n2: one pair per plane: a plane's batches share a capture, other planes render their own.");
+cvar_t r_watertargetsize					= CVARD ("r_watertargetsize", "1024", "Biggest size of a water reflection or refraction image, in pixels. Lower is faster but blurrier. 0 for no limit.");
+cvar_t r_waterskyroomcapture				= CVARD ("r_waterskyroomcapture", "0", "Whether water inside the 3D sky draws its own reflections. 0 reuse the main water's (faster), 1 draw its own, 2 share when recent.");
+cvar_t r_waterskyroom						= CVARD ("r_waterskyroom", "0", "Whether water reflections and refractions show the 3D sky. 0 no (like Source), 1 yes.");
+cvar_t r_waterviews						= CVARD ("r_waterviews", "1", "How many water reflection and refraction images are drawn per view. 0 one for every water surface, 1 one shared pair (fastest), 2 one pair per water level.");
 //FTESurf Patch 1729: the map's water_lod_control distances (Source's view pair, viewrender.cpp m_flCheapWaterStart/
 //EndDistance); the hl2 plugin sets them at each load, 0/0 for a map without one
-cvar_t r_cheapwaterstart					= CVARFD("r_cheapwaterstart", "0", CVAR_NOSAVE, "FTESurf Patch 1729: the map's water_lod_control start distance, for hl2_water_lod 1 on water with the WaterLOD proxy. Set at map load (0 without one).");
-cvar_t r_cheapwaterend						= CVARFD("r_cheapwaterend", "0", CVAR_NOSAVE, "FTESurf Patch 1729: the map's water_lod_control end distance: at hl2_water_lod 1, WaterLOD water at least this far from the eye draws as Source's cheap water and renders no refraction. Set at map load (0 without one: no distance cutoff).");
-cvar_t r_waterwalls						= CVARD ("r_waterwalls", "1", "FTESurf Patch 1386: water other than level water seen from its top (a wall or slope of water, an underside seen from below out of the water, Water on a brush entity), under r_waterviews 1.\n1: it samples the pair the view captured for its chosen water, as every Source water material samples the same reflection and refraction; when no level water on screen can be seen past the world, the other water that most fills the screen and can be is the chosen one.\n0: each plane of it captures its own pair every frame, as before (bhop_ceaseless's start, two hidden water walls: 217 against 448 fps; surf_affliction's lava channel: 184 scene renders a frame).");
-cvar_t r_capturelog						= CVARD ("r_capturelog", "0", "FTESurf Patch 879: for this many top-level views (a frame's, or each eye/face/renderscene), print each view's water choice (and any plane rejected as hidden) and every water reflection/refraction capture and share (level, kind, shader, plane, the plane that placed it, meshes).");
-cvar_t r_nearestsort						= CVARD ("r_nearestsort", "1", "FTESurf Patch 878: how panes that refract the screen (Refract at hl2_refract 1) are ordered.\n1: the world's first, sharing the view's most recent copy of the screen (Patch 895; Source's brushes never copy), then models' back to front, each over a fresh copy, as Source draws its models.\n0: in the order they were submitted, world first, each over its own copy (the engine's order and copies before Patches 878 and 895; not a pre-878 picture, since the plugin's depth rule stays). Either way a model pane that Source draws opaque writes depth, and a world or brush pane does not. GL only.");
-cvar_t r_alphacoverage					= CVARFD ("r_alphacoverage", "1", CVAR_ARCHIVE, "FTESurf Patch 1262: under vid_multisample, surfaces cut out by an alpha test (leaves, fences, grates) spread the cut edge over the samples instead of cutting it (alpha-to-coverage), as MSAA smooths a polygon's edge. 0: cut, as without MSAA. Source maps' materials (the hl2 plugin's vmt shaders).");
-cvar_t r_reflectmultisample			= CVARFD ("r_reflectmultisample", "-1", CVAR_ARCHIVE, "FTESurf Patch 1276: MSAA samples for the main view's water and glass reflection captures (drawn at r_refractreflect_scale of the view). -1: as vid_multisample. 0: none.");
-cvar_t r_capturewarm					= CVARFD ("r_capturewarm", "1", CVAR_ARCHIVE, "FTESurf Patch 1575: while a map loads, make the main view's water reflection and refraction targets (and the reflection's MSAA pair) at the size the first capture will use, so their memory is not allocated in the frame the water first comes into view. 0: made on first sight, as before. See r_mapready_info.");
-cvar_t r_capturehalfrate				= CVARD ("r_capturehalfrate", "0", "FTESurf Patch 1245: the main view's water and glass reflection/refraction captures are reused for this many frames after each one rendered, turned with the camera in between (what they show is taken as distant: a turn lines up, a slide shows the frame-old view of nearby things). 0: every frame. 1: every second frame (surf_eternity's glass 201 -> 294 fps). Ignored while r_capturerate is set: both at 0 renders every capture.");
-cvar_t r_capturestagger			= CVARD ("r_capturestagger", "1", "FTESurf Patch 1474: when a water or glass plane's reflection and refraction captures are both due on one frame (r_capturerate), the one rendered more recently is reused once more if the camera is still within 128 units and 30 degrees of it, so each frame renders one of them rather than both and the frame that captures costs about half. Needs a shader that reads the reflection through m_capturefixrefl (the hl2 plugin's water and glass since 1474). 0: both together, as before.");
-cvar_t r_captureparallax			= CVARD ("r_captureparallax", "1", "FTESurf Patch 1475: a reused water capture (r_capturerate) is moved by how far the eye has travelled since it rendered, each pixel by its own depth (one parallax step), so near things in a reflection or under the surface stay put while you move instead of sliding with the old view. Turns are corrected either way. Costs a depth copy of the reflection and a texture read. 0: turned only, as before.");
-cvar_t r_capturerate				= CVARFD ("r_capturerate", "144", CVAR_ARCHIVE, "FTESurf Patch 1281: on Source maps, the main view's water and glass captures are redrawn about this many times a second (at least 10), whatever the frame rate; between, the last one is reused and turned with the camera (as r_capturehalfrate keeps it), and past 128 units or 30 degrees it is redrawn at once. At or below this frame rate every frame captures. 0: r_capturehalfrate's frame count instead.");
-cvar_t r_waterforcereflectentities			= CVARD ("r_waterforcereflectentities", "0", "Source's cvar. 0: a water reflection draws entities and props only if its material says $reflectentities, as Source does -- most Source water reflects only the world and the 2D sky. 1: every water reflection draws them, as before Patch 868.");
+cvar_t r_cheapwaterstart					= CVARFD("r_cheapwaterstart", "0", CVAR_NOSAVE, "Set by the game; leave it alone. Distance where the map's cheap water begins.");
+cvar_t r_cheapwaterend						= CVARFD("r_cheapwaterend", "0", CVAR_NOSAVE, "Set by the game; leave it alone. Distance beyond which the map's distant water is drawn cheaply.");
+cvar_t r_waterwalls						= CVARD ("r_waterwalls", "1", "How sloped or wall-like water gets reflections. 1 shares the main water's picture (faster), 0 draws separate ones for each.");
+cvar_t r_capturelog						= CVARD ("r_capturelog", "0", "Debug: prints water reflection and refraction choices for this many frames.");
+cvar_t r_nearestsort						= CVARD ("r_nearestsort", "1", "How glass and other screen-bending surfaces are ordered. 1 like Source (faster), 0 older order. OpenGL only.");
+cvar_t r_alphacoverage					= CVARFD ("r_alphacoverage", "1", CVAR_ARCHIVE, "Smooths the edges of cut-out textures like leaves and fences when multisampling is on. 0 off, 1 on. Source maps.");
+cvar_t r_reflectmultisample			= CVARFD ("r_reflectmultisample", "-1", CVAR_ARCHIVE, "Anti-aliasing level for water and glass reflections. -1 same as vid_multisample, 0 none.");
+cvar_t r_capturewarm					= CVARFD ("r_capturewarm", "1", CVAR_ARCHIVE, "Prepares water reflection images while a map loads to avoid a hitch when water first appears. 0 off, 1 on.");
+cvar_t r_capturehalfrate				= CVARD ("r_capturehalfrate", "0", "Redraws water and glass reflections less often to save frames. 0 every frame, 1 every second frame, and so on. Ignored while r_capturerate is set.");
+cvar_t r_capturestagger			= CVARD ("r_capturestagger", "1", "Spreads water and glass reflection and refraction updates over different frames to save time. 0 off, 1 on.");
+cvar_t r_captureparallax			= CVARD ("r_captureparallax", "1", "Makes reused water reflections shift correctly as you move. 0 off, 1 on. Costs a little speed.");
+cvar_t r_capturerate				= CVARFD ("r_capturerate", "144", CVAR_ARCHIVE, "How many times a second water and glass reflections are redrawn on Source maps (at least 10). 0 use r_capturehalfrate instead.");
+cvar_t r_waterforcereflectentities			= CVARD ("r_waterforcereflectentities", "0", "Whether water reflections show entities and props. 0 only when the material asks (like Source), 1 always.");
 cvar_t r_drawviewmodel						= CVARF  ("r_drawviewmodel", "1", CVAR_ARCHIVE);
 cvar_t r_drawviewmodelinvis					= CVAR  ("r_drawviewmodelinvis", "0");
 cvar_t r_dynamic							= CVARFD ("r_dynamic", IFMINIMAL("0","1"),
@@ -356,9 +356,9 @@ cvar_t r_fb_bmodels							= CVARAFD("r_fb_bmodels", "1",
 cvar_t r_fb_models							= CVARAFD  ("r_fb_models", "1",
 													"gl_fb_models", CVAR_SEMICHEAT, "Enables the use of lumas on models. Note that if ruleset_allow_fbmodels is enabled, then all models are unconditionally fullbright in deathmatch, because cheaters would set up their models like that anyway, hurrah for beating them at their own game. QuakeWorld players suck.");
 cvar_t gl_overbright_models					= CVARFD("gl_overbright_models", "0", CVAR_SEMICHEAT|CVAR_ARCHIVE, "Doubles the brightness of models, to match QuakeSpasm's misfeature of the same name.");
-cvar_t r_srclight						= CVARD ("r_srclight", "1", "FTESurf Patch 1919: light Source models without a VRAD bake as Source's VertexLitGeneric does (SDK 2013 common_vs_fxc.h DoLighting): the leaf ambient cube plus the four brightest lights reaching the model, each with its own direction, distance falloff and spot cone, lambert (half-lambert squared on $halflambert), per vertex, per pixel through a bumpmap, in linear light.\n0: the light fold (one direction and two levels from the same cube and lights).");
-cvar_t r_modellight_moverate				= CVARD ("r_modellight_moverate", "1", "FTESurf Patch 1398: on a Source map, how many times a second a moving model (a mover's rider, a swarm, another player) re-samples the world's light while it stays within 64 units of its last sample; each sample traces to every world light in range (surf_centipedes' 105 flying skulls did it every frame). Each new sample is blended in from the light shown, over as long as the last one was kept, so there is no step; a jump of 256 units shows it at once. Momentum does not re-light moving props at all. Still models, and every model on a Quake map, keep Patch 105's exact cache. 0 = every frame it moves.");
-cvar_t r_viewmodel_lightrate				= CVARFD("r_viewmodel_lightrate", "60", CVAR_ARCHIVE, "FTESurf Patch 1280: how many times a second the first-person viewmodel re-samples the world's light at your eye. Every viewmodel entity (a knife, its arms, a sleeve) shares the sample; on a Source map each one traces to every world light in range. 0 = every frame.");
+cvar_t r_srclight						= CVARD ("r_srclight", "1", "Lights Source models the way Source does, from nearby lights. 0 simpler lighting, 1 Source style.");
+cvar_t r_modellight_moverate				= CVARD ("r_modellight_moverate", "1", "How many times a second moving models on Source maps re-check the light on them. Lower is faster. 0 every frame.");
+cvar_t r_viewmodel_lightrate				= CVARFD("r_viewmodel_lightrate", "60", CVAR_ARCHIVE, "How many times a second your held weapon re-checks the light on it. Lower is faster. 0 every frame.");
 cvar_t r_viewmodel_maxlight					= CVARFD("r_viewmodel_maxlight", "0", CVAR_ARCHIVE, "Per-channel ceiling on the ambient/shade light sampled at the player's eye for the first-person viewmodel. 0 = off (engine default — viewmodel takes the full lightmap value, which can blow out the gun on bright floors / lava / white tiles). Try 96..160 to soften the brightening without losing low-light response.");
 cvar_t r_modellight_fallback				= CVARFD("r_modellight_fallback", "1", CVAR_ARCHIVE, "Model lighting is sampled 24qu above the entity origin, which lands inside the ceiling for roof-mounted models and makes them render pure black. When the standard sample comes back black, retry at the origin and then 24/48qu below it so ceiling/wall-mounted models pick up the light of the space they hang in. 0 = engine default (single sample).");
 cvar_t r_modellight_bilinear				= CVARFD("r_modellight_bilinear", "1", CVAR_ARCHIVE, "Bilinearly filter the world lightmap when sampling light for models/particles, matching how the GPU filters lit surfaces. 0 = nearest-luxel (engine default), which makes models catch isolated black luxels on dense/decoupled lightmaps where the surface beside them is lit.");
@@ -406,31 +406,31 @@ static void QDECL R_LightmapBicubic_Changed(struct cvar_s *var, char *oldvalue)
 	if (strcmp(var->string, v))
 		Cvar_ForceSet(var, v);
 }
-cvar_t r_lightmap_bicubic				= CVARFCD ("r_lightmap_bicubic", "1", CVAR_ARCHIVE, R_LightmapBicubic_Changed, "FTESurf Patch 1275: Source maps' lightmaps filtered bicubically (as HL2's 20th-anniversary update does): smoother shadow and light edges than bilinear on coarse lightmaps. Applies when a map's lightmaps are built (the next new map, or vid_restart; a reload of the same map keeps its own). 0: bilinear.");
-cvar_t r_lightmap_bicubic_world			= CVARFD ("r_lightmap_bicubic_world", "0", CVAR_NOSAVE|CVAR_NOSET|CVAR_SHADERSYSTEM, "FTESurf Patch 1275: 1 when the active Source world's lightmap blocks were built with the border bicubic sampling needs (set by Surf_NewMap); the vmt shaders read this, not r_lightmap_bicubic.");
-cvar_t r_snowcover						= CVARFD ("r_snowcover", "0", CVAR_NOSAVE, "FTESurf Patch 2287: snow on the world's floors, 0 off to 1 every floor (less leaves patches). Faces whose normal points up as far as a walkable floor get it, surf ramps and walls do not (r_snowcover_slope); decals, water, sky and models never. OpenGL only (defaultwall and the Source world programs); WorldofSurf's csprogs sets it in its Christmas season.");
-cvar_t r_snowcover_slope				= CVARFD ("r_snowcover_slope", "0.73 0.78", CVAR_NOSAVE, "FTESurf Patch 2287: r_snowcover's band in a face's world-space normal z: no snow at or below the first value, full snow from the second (walkable floors start at 0.7).");
+cvar_t r_lightmap_bicubic				= CVARFCD ("r_lightmap_bicubic", "1", CVAR_ARCHIVE, R_LightmapBicubic_Changed, "Smoother shadow and light edges on Source maps. 0 normal, 1 smooth. Applies to the next map loaded or after vid_restart.");
+cvar_t r_lightmap_bicubic_world			= CVARFD ("r_lightmap_bicubic_world", "0", CVAR_NOSAVE|CVAR_NOSET|CVAR_SHADERSYSTEM, "Set by the game; leave it alone. Remembers whether the current map's lighting suits smooth filtering.");
+cvar_t r_snowcover						= CVARFD ("r_snowcover", "0", CVAR_NOSAVE, "Snow on floors. From 0 (none) to 1 (every floor). Ramps and walls stay clear. OpenGL only.");
+cvar_t r_snowcover_slope				= CVARFD ("r_snowcover_slope", "0.73 0.78", CVAR_NOSAVE, "Two numbers setting how flat a surface must be to get snow: none below the first, full from the second.");
 cvar_t r_lightstylesmooth					= CVARF	("r_lightstylesmooth", "0", CVAR_ARCHIVE);
 cvar_t r_lightstylesmooth_limit				= CVAR	("r_lightstylesmooth_limit", "2");
 cvar_t r_lightstylespeed					= CVAR	("r_lightstylespeed", "10");
 cvar_t r_lightstylescale					= CVAR	("r_lightstylescale", "1");
 cvar_t r_lightmap_scale						= CVARFD ("r_shadow_realtime_nonworld_lightmaps", "1", 0, "Scaler for lightmaps used when not using realtime world lighting. Probably broken.");
-cvar_t r_linearblend						= CVARD("r_linearblend", "1", "FTESurf Patch 1814: Source materials' alpha-blended surfaces (glass, translucent props) blend as in linear light, as Source's HDR does -- exactly over black and over white, within ~0.05 between: a bright pane over a dark room reads milky as in Source rather than see-through. 0: blend in display values.");
+cvar_t r_linearblend						= CVARD("r_linearblend", "1", "Makes glass and see-through surfaces on Source maps blend like Source does. 0 off, 1 on.");
 cvar_t r_hdr_framebuffer					= CVARFCD("r_hdr_framebuffer", "0", CVAR_ARCHIVE, R_HDR_FramebufferFormat_Changed, "If enabled, the map will be rendered into a high-precision image framebuffer. This avoids issues with shaders that contribute more than 1 in any single pass (like overbrights). Can also be set to the name of an image format, to force rendering to that format first - interesting formats are L8, RGB565, B10G11R11F, and others.");
 cvar_t r_hdr_irisadaptation					= CVARF	("r_hdr_irisadaptation", "0", CVAR_ARCHIVE);
-cvar_t r_exposure							= CVARD	("r_exposure", "1", "FTESurf Patch 1732 (test): a fixed exposure, Source's linear tonemap scale -- lightmaps, model light, dynamic lights, scripted particles and sprites are multiplied by its 1/2.2 power (as Source's scale reaches them); the sky and classic particles are not. 1 = off. The game sets it from the map's env_tonemap_controller when vbsp_exposure is 1.");
+cvar_t r_exposure							= CVARD	("r_exposure", "1", "Testing: fixed brightness scale for Source maps. 1 is normal.");
 //FTESurf Patch 1764: Source's auto-exposure, measured from the drawn frame.
-cvar_t r_autoexposure						= CVARD	("r_autoexposure", "0", "FTESurf Patch 1764: Source's HDR auto-exposure. The brightest pixels of the 3D view (r_autoexposure_bright of them) are brought to r_autoexposure_target of full scale, within r_autoexposure_min..max, easing at r_autoexposure_rate; the result multiplies r_exposure. Applies only on a Source map drawn with its HDR lighting (the game sets it from vbsp_autoexposure); it scales lightmaps, model light, the sky and UnlitGeneric surfaces, as Source does. 0 = off.");
-cvar_t r_autoexposure_min					= CVARD	("r_autoexposure_min", "0.5", "FTESurf Patch 1764: the lowest auto-exposure (Source's mat_autoexposure_min; env_tonemap_controller SetAutoExposureMin).");
-cvar_t r_autoexposure_max					= CVARD	("r_autoexposure_max", "2", "FTESurf Patch 1764: the highest auto-exposure (mat_autoexposure_max; SetAutoExposureMax).");
-cvar_t r_autoexposure_rate					= CVARD	("r_autoexposure_rate", "1", "FTESurf Patch 1764: how fast the exposure eases toward its target, per second (Source's tonemap rate).");
-cvar_t r_autoexposure_target				= CVARD	("r_autoexposure_target", "0.75", "FTESurf Patch 1764: the linear level the brightest pixels are brought to (Source's mat_tonemap_percent_target is 60; 0.75 matches Momentum's frame at bhop_canals within a few levels).");
-cvar_t r_autoexposure_bright				= CVARD	("r_autoexposure_bright", "0.005", "FTESurf Patch 1764: the share of pixels counted as the brightest (mat_tonemap_percent_bright_pixels 2). Patch 1775: 0.5% -- our clamped frame holds the sky and sun patches at most at full scale where Source's HDR frame lets a small skylight outshine the rest; at 2% a barn with skylights opened to the band's maximum where Momentum's stays near its minimum.");
-cvar_t r_autoexposure_minavg				= CVARD	("r_autoexposure_minavg", "0", "FTESurf Patch 1764: the exposure rises until the average pixel reaches at least this linear level (mat_tonemap_min_avglum 3). Patch 1775: 0 (off) -- Momentum's dark barn sits near the band's minimum, not its maximum.");
-cvar_t r_autoexposure_hdrsat				= CVARD	("r_autoexposure_hdrsat", "1", "FTESurf Patch 1775: a measured colour channel at full scale (a skylight, a sun patch) counts as at least this linear level on its own: our frame clamps what Source's HDR frame keeps, and without it a bright window read dimmer the further the exposure opened.");
-cvar_t r_autoexposure_current				= CVARFD	("r_autoexposure_current", "1", CVAR_NOSET|CVAR_NOSAVE, "FTESurf Patch 1764 (read-only): the auto-exposure in use and its target, updated with each measurement.");
-cvar_t r_dither							= CVARFD	("r_dither", "1", CVAR_ARCHIVE, "FTESurf Patch 1785: render the 3D view into a 16-bit float image and write it to the screen through the scene-gamma pass with a fine, still noise of half a step (interleaved gradient noise), so dark gradients and soft glows never band. Blacks stay black (no noise under 2/255). 0: an 8-bit scene unless gamma/contrast or something else needs the float one.");
-cvar_t r_autoexposure_sky					= CVARFD	("r_autoexposure_sky", "1", CVAR_NOSET|CVAR_NOSAVE, "FTESurf Patch 1764 (internal): what the skybox is multiplied by -- the exposure's 1/2.2 power.");
+cvar_t r_autoexposure						= CVARD	("r_autoexposure", "0", "Source-style automatic brightness that adapts to the view. 0 off, 1 on. Only on Source maps with HDR lighting.");
+cvar_t r_autoexposure_min					= CVARD	("r_autoexposure_min", "0.5", "Lowest brightness the automatic exposure may use.");
+cvar_t r_autoexposure_max					= CVARD	("r_autoexposure_max", "2", "Highest brightness the automatic exposure may use.");
+cvar_t r_autoexposure_rate					= CVARD	("r_autoexposure_rate", "1", "How fast automatic exposure adjusts, per second. Higher is quicker.");
+cvar_t r_autoexposure_target				= CVARD	("r_autoexposure_target", "0.75", "How bright the brightest parts of the view should end up with automatic exposure.");
+cvar_t r_autoexposure_bright				= CVARD	("r_autoexposure_bright", "0.005", "Share of the brightest pixels that automatic exposure measures. 0.005 is half a percent.");
+cvar_t r_autoexposure_minavg				= CVARD	("r_autoexposure_minavg", "0", "Automatic exposure brightens until the average pixel reaches this level. 0 off.");
+cvar_t r_autoexposure_hdrsat				= CVARD	("r_autoexposure_hdrsat", "1", "Makes very bright spots like windows count as at least this bright when measuring exposure.");
+cvar_t r_autoexposure_current				= CVARFD	("r_autoexposure_current", "1", CVAR_NOSET|CVAR_NOSAVE, "Read-only: the automatic exposure now in use.");
+cvar_t r_dither							= CVARFD	("r_dither", "1", CVAR_ARCHIVE, "Adds fine noise to the picture so dark gradients and glows do not show bands. 0 off, 1 on.");
+cvar_t r_autoexposure_sky					= CVARFD	("r_autoexposure_sky", "1", CVAR_NOSET|CVAR_NOSAVE, "Set by the game; leave it alone. How much the sky is brightened by exposure.");
 float r_autoexposure_value = 1;			//FTESurf Patch 1764: the eased exposure in use (linear)
 cvar_t r_autoexposure_prebloom = CVARD("r_autoexposure_prebloom", "1", "Measure the view before bloom is added (as Source does). 0 = measure the finished view, including bloom.");
 cvar_t r_autoexposure_trace = CVARD("r_autoexposure_trace", "0", "Log Source exposure samples and their application clocks for renderer comparison.");
@@ -534,10 +534,10 @@ cvar_t r_menutint							= CVARF	("r_menutint", "0.68 0.4 0.13",
 												CVAR_RENDERERCALLBACK);
 cvar_t r_netgraph							= CVARD	("r_netgraph", "0", "Displays a graph of packet latency. A value of 2 will give additional info about what sort of data is being received from the server.");
 //FTESurf Patch 1901: the Counter-Strike: Source style overlay (gl_ngraph.c, R_NetGraphOverlay)
-cvar_t net_graph							= CVARFD("net_graph", "0", CVAR_ARCHIVE, "FTESurf Patch 1901. A network and framerate overlay in the style of Counter-Strike: Source's, with no backdrop.\n1: two lines: FPS (the last second) with the 1% and 0.1% lows (over r_frametime_window), then ping, jitter (RFC 3550, from the server's packet time stamps), the server tick, packets sent and received a second, and packet loss.\n2: also a dot for every server packet, its round trip time, moving left one step per packet: cyan steady, yellow off by more than a frame or a quarter tick, orange more than a tick early or late, red off the top; red bars are packets that never arrived, yellow ones the server held back (choke).\n3: also a bar per packet for the slowest frame since the previous packet: green, yellow over 1.5x the typical bar, red over 2.5x (a stutter).");
-cvar_t r_pipelinehud						= CVARFD("r_pipelinehud", "0", CVAR_ARCHIVE, "FTESurf Patch 2197. A panel at the top left that says how frames reach the screen and where their time goes, to diagnose frame-time and latency problems.\n1: the renderer, GPU and window system; resolution, MSAA, vsync, the frame cap and frame pacing; on Wayland whether the compositor offers explicit sync (without it NVIDIA's driver waits for the GPU at every swap) and asks for tearing; fps with the 1% and 0.1% lows; the CPU's part of a frame, the GPU's, how long the swap waits and how many frames the GPU is behind; and, where the compositor reports when frames are shown (Wayland presentation time), the delay from reading your input to the frame being shown, split into CPU, GPU and display, frames shown and dropped a second, the reported refresh, and how often frames went straight to the display. Adaptive Sync shows confirmed Wayland presentation mode or the display driver's enabled state; otherwise unknown.\n2: also the GL version and vendor and a few extremes.\nr_pipelinehud_dump prints the same lines to the console.");
-cvar_t net_graphpos							= CVARFD("net_graphpos", "1", CVAR_ARCHIVE, "FTESurf Patch 1901. Where net_graph sits along the bottom: 1 right, 2 centre, 3 left.");
-cvar_t net_graphheight						= CVARFD("net_graphheight", "8", CVAR_ARCHIVE, "FTESurf Patch 1901. How far net_graph's bottom edge is above the bottom of the screen, in virtual pixels.");
+cvar_t net_graph							= CVARFD("net_graph", "0", CVAR_ARCHIVE, "Shows a network and FPS display. 0 off, 1 FPS and ping, 2 adds a packet graph, 3 adds a frame time graph for spotting stutter.");
+cvar_t r_pipelinehud						= CVARFD("r_pipelinehud", "0", CVAR_ARCHIVE, "Shows a panel about how frames reach the screen and where time goes. 0 off, 1 on, 2 more detail. For diagnosing lag.");
+cvar_t net_graphpos							= CVARFD("net_graphpos", "1", CVAR_ARCHIVE, "Where net_graph sits at the bottom of the screen: 1 right, 2 centre, 3 left.");
+cvar_t net_graphheight						= CVARFD("net_graphheight", "8", CVAR_ARCHIVE, "How far net_graph sits above the bottom of the screen, in pixels.");
 extern cvar_t r_lerpmuzzlehack;
 extern cvar_t mod_h2holey_bugged, mod_halftexel, mod_nomipmap;
 extern cvar_t mod_quake_nearest;	//FTESurf Patch 2294
@@ -589,15 +589,10 @@ still means on, so a config carrying `r_voidvis 2` behaves identically.
 
 0 is exactly Patch 138 as shipped, so this is a one-command A/B.
 */
-cvar_t r_voidvis							= CVARFD ("r_voidvis", "1", CVAR_ARCHIVE,
-												"What to draw when the view is in the void AND the player is noclipping.\n"
-												"0: Patch 138 -- keep the last visible cluster you could see from.\n"
-												"1: Draw the whole world, with the frustum and area culls kept.\n"
-												"Has no effect anywhere except in the void while noclipping.");
+cvar_t r_voidvis							= CVARFD ("r_voidvis", "1", CVAR_ARCHIVE, "What to draw when you noclip out into the void. 0 keep the last visible area, 1 draw the whole map.");
 //FTESurf Patch 1627: noclipping through a wall put the eye in solid for 1-3 frames, each a whole-world frame (Lex,
 //20 Nov: "a massive fps spike for a frame" on every map). The overview waits until the eye is this far from open space.
-cvar_t r_voidvis_margin = CVARFD("r_voidvis_margin", "512", CVAR_ARCHIVE,
-	"With r_voidvis, how far (units) the eye must be from where it last saw open space before the void overview starts; nearer, the last visible cluster stays (Patch 138). 0: the overview starts the first frame in solid.");
+cvar_t r_voidvis_margin = CVARFD("r_voidvis_margin", "512", CVAR_ARCHIVE, "How far in units you must be from open space before the void overview starts. 0 starts at once.");
 //FTESurf P1345: independent suppression control keeps identical world visibility for A/B.
 cvar_t r_voidscene = CVARFD("r_voidscene", "1", 0,
 	"Fast noclip-void overview: world and structural brush models, no props, entities, particles, decals or 3D skyroom. 0 retains the old effects for comparison; does not change r_voidvis or saved quality settings.");
@@ -644,12 +639,12 @@ cvar_t r_voidfog							= CVARFD ("r_voidfog", "1", CVAR_ARCHIVE,
 												"1: no fog in the void (default).  Fog returns the frame you are back inside.\n"
 												"Has no effect anywhere r_voidvis does not.");
 // Center-depth ordering is practical for separated panes, not intersecting polygons/OIT.
-cvar_t r_blendcache = CVARD ("r_blendcache", "1", "FTESurf Patch 1409: on Source maps r_blendsort 2 keeps each static blended face's sorting centre (world and brush-entity faces) instead of recomputing it over every triangle each frame; the order and the picture are the same. 0: recompute every frame (surf_bossfight 287 against 495-538 fps).");
-cvar_t r_blendsort_boxes = CVARD ("r_blendsort_boxes", "1", "FTESurf Patch 1457: r_blendsort 2's overlap proofs skip face and triangle pairs whose screen boxes are apart, which could only prove 'no overlap'; the verdicts match clipping every pair while the proof budget lasts, except a rounding sliver (area ~1e-18, no pixel) that clip found between apart boxes. 0: clip every pair (surf_fairy's worst view: sort 0.92 against 1.2 ms).");
-cvar_t r_blendsort_lazy = CVARD ("r_blendsort_lazy", "1", "FTESurf Patch 1463: r_blendsort 2's second pass asks a strictly ordered pair whether the faces overlap only when the sort needs that edge to choose the next face, not for every pair up front; the order is the same unless the proof budget runs out during that pass. 0: every pair up front.");
-cvar_t r_blendsort_clipcull = CVARD ("r_blendsort_clipcull", "1", "FTESurf Patch 1465: r_blendsort 2 leaves out a translucent static-world (or identity brush entity) face whose every vertex is beyond one plane of the clip volume: off screen, or past a water capture's clip plane. It draws nothing; kept, it joins the plane graph. 0: keep them.");
-cvar_t r_blendsort_retry = CVARD ("r_blendsort_retry", "4", "FTESurf Patch 1490: when r_blendsort 2's sort fails in a way no certificate can keep (r_blendsort_cert), the view keeps that unsorted order and sorts again only every this many frames while the failure's pass-2 cycle still holds. 1: sort every frame, as before.");
-cvar_t r_blendsort_cert = CVARD ("r_blendsort_cert", "1", "FTESurf Patch 1465: when r_blendsort 2's sort fails it keeps why passes 1 and 2 failed (a cycle, or an edge that must cross an unsorted draw); while both still hold in a later view the sort is skipped, as it would end in the same unsorted order. 0: sort every view; 2: sort anyway and report a certified view where a pass did not fail.");
+cvar_t r_blendcache = CVARD ("r_blendcache", "1", "Speeds up sorting of see-through surfaces on Source maps by remembering earlier work. 0 off, 1 on. Same picture.");
+cvar_t r_blendsort_boxes = CVARD ("r_blendsort_boxes", "1", "Speeds up sorting of see-through surfaces by skipping pairs that cannot overlap. 0 off, 1 on.");
+cvar_t r_blendsort_lazy = CVARD ("r_blendsort_lazy", "1", "Speeds up sorting of see-through surfaces by checking overlaps only when needed. 0 off, 1 on.");
+cvar_t r_blendsort_clipcull = CVARD ("r_blendsort_clipcull", "1", "Skips sorting see-through surfaces that are off screen. 0 off, 1 on.");
+cvar_t r_blendsort_retry = CVARD ("r_blendsort_retry", "4", "After a failed sort of see-through surfaces, retry only every this many frames. 1 every frame.");
+cvar_t r_blendsort_cert = CVARD ("r_blendsort_cert", "1", "Skips repeating a see-through sort that would fail the same way. 0 always sort, 1 skip, 2 debug.");
 cvar_t r_blendsort = CVARFD ("r_blendsort", "1", CVAR_ARCHIVE,
 	"Blended surface ordering.\n"
 	"0: emit order.\n"
@@ -698,8 +693,7 @@ cvar_t r_reflectcube						= CVARAFD ("r_reflectcube", "1", NULL, CVAR_ARCHIVE,
 //FTESurf Patch 268 B: the same runtime-gate argument, one level down.  These two
 //sit beside r_reflectcube because they are read in the same two places it is
 //(the permutation gate and T_GEN_REFLECTCUBE in the backends).
-cvar_t r_envcubemap							= CVARAFD ("r_envcubemap", "1", NULL, CVAR_ARCHIVE,
-													"$envmap env_cubemap materials reflect the map's nearest baked cubemap when the hl2 plugin asks for it. 0 = compile the reflection out, as before Patch 268 B.");
+cvar_t r_envcubemap							= CVARAFD ("r_envcubemap", "1", NULL, CVAR_ARCHIVE, "Shiny Source materials reflect the map's nearest baked reflection. 0 off, 1 on.");
 cvar_t r_reflectcube_nosky					= CVARAFD ("r_reflectcube_nosky", "0", NULL, CVAR_ARCHIVE,
 													"1 = when a surface's nearest baked cubemap is missing or not yet loaded, reflect neutral grey instead of the sky/black.");
 //FTESurf Patch 268 C: the same runtime-gate argument again.  hl2_cubelight decides what
@@ -707,8 +701,7 @@ cvar_t r_reflectcube_nosky					= CVARAFD ("r_reflectcube_nosky", "0", NULL, CVAR
 //the shader reads is the entity's or all zeros.  An all-zero cube makes the shader's
 //ratio e/e -- exactly 1.0 -- so 0 is the pre-268-C picture to the bit, on a loaded map,
 //with no regenerate and no reload.
-cvar_t r_cubelight							= CVARAFD ("r_cubelight", "1", NULL, CVAR_ARCHIVE,
-													"Per-pixel ambient-cube relief on bumped Source props, where the hl2 plugin compiles it in (hl2_cubelight). 0 = upload an empty cube, which makes the shader's ratio exactly 1 -- the picture before Patch 268 C. 2 = a synthetic cube lit hard from above, to check the bumped-normal path works at all where the map's own cube is nearly uniform (a diagnostic, not a look).");
+cvar_t r_cubelight							= CVARAFD ("r_cubelight", "1", NULL, CVAR_ARCHIVE, "Extra surface relief lighting on bumpy Source props. 0 off, 1 on, 2 Debug: harsh test lighting.");
 cvar_t r_part_rain							= CVARFD ("r_part_rain", "0",
 												CVAR_ARCHIVE,
 												"Enable particle effects to emit off of surfaces. Mainly used for weather or lava/slime effects.");
@@ -723,21 +716,21 @@ cvar_t r_stains								= CVARFC("r_stains", IFMINIMAL("0","0"),
 cvar_t r_renderscale						= CVARFD("r_renderscale", "1", CVAR_ARCHIVE, "Provides a way to enable subsampling or super-sampling");
 cvar_t r_fxaa								= CVARFD("r_fxaa", "0", CVAR_ARCHIVE, "Runs a post-procesing pass to strip the jaggies.");
 //FTESurf Patch 2183: temporal anti-aliasing (OpenGL)
-cvar_t r_taa								= CVARFD("r_taa", "0", CVAR_ARCHIVE, "FTESurf Patch 2183: temporal anti-aliasing (OpenGL). The camera moves by a fraction of a pixel each frame and the frames are blended, found again by depth as you move, so edges, thin lines and shimmering textures smooth out over a few frames. Works with or without vid_multisample (with it, it is like NVIDIA's TXAA). Replaces r_fxaa while on.");
-cvar_t r_taa_blend							= CVARFD("r_taa_blend", "0.1", CVAR_ARCHIVE, "FTESurf Patch 2183: r_taa's weight of the newest frame (0.02-1). Lower is smoother and slower to react; 1 is no blending.");
-cvar_t r_taa_sharpen						= CVARFD("r_taa_sharpen", "0", CVAR_ARCHIVE, "FTESurf Patch 2183: r_taa gives back this much of the newest frame's detail (0-1).");
-cvar_t r_taa_clip							= CVARFD("r_taa_clip", "1.25", CVAR_ARCHIVE, "FTESurf Patch 2183: how far (in standard deviations of the colours around a pixel) the blended history may stray from this frame. Lower ghosts less and flickers more.");
-cvar_t r_taa_jitter							= CVARFD("r_taa_jitter", "1", CVAR_ARCHIVE, "FTESurf Patch 2183: r_taa's camera offset per frame, in pixels of a one-pixel pattern (0 = no offset: only blending).");
-cvar_t r_taa_reset							= CVARFD("r_taa_reset", "64", CVAR_ARCHIVE, "FTESurf Patch 2183: a camera that moves further than this in one frame (a teleport) starts r_taa's blend again.");
-cvar_t r_taa_motion							= CVARFD("r_taa_motion", "8", CVAR_ARCHIVE, "FTESurf Patch 2183: r_taa keeps less history where the picture moves fast: full blending up to 1 pixel of motion a frame, none at this many (fast surfing is mostly motion). 0 blends whatever the motion.");
+cvar_t r_taa								= CVARFD("r_taa", "0", CVAR_ARCHIVE, "Temporal anti-aliasing: smooths edges and shimmer by blending frames. 0 off, 1 on. OpenGL only; replaces FXAA.");
+cvar_t r_taa_blend							= CVARFD("r_taa_blend", "0.1", CVAR_ARCHIVE, "How much of the newest frame r_taa uses, 0.02 to 1. Lower is smoother but slower to react.");
+cvar_t r_taa_sharpen						= CVARFD("r_taa_sharpen", "0", CVAR_ARCHIVE, "Restores detail softened by r_taa, from 0 (none) to 1 (most).");
+cvar_t r_taa_clip							= CVARFD("r_taa_clip", "1.25", CVAR_ARCHIVE, "How far old frames may differ from the new one in r_taa. Lower means less ghosting but more flicker.");
+cvar_t r_taa_jitter							= CVARFD("r_taa_jitter", "1", CVAR_ARCHIVE, "How far r_taa shifts the camera each frame, in pixels. 0 only blends.");
+cvar_t r_taa_reset							= CVARFD("r_taa_reset", "64", CVAR_ARCHIVE, "Distance in units a camera jump (like a teleport) must exceed to restart r_taa blending.");
+cvar_t r_taa_motion							= CVARFD("r_taa_motion", "8", CVAR_ARCHIVE, "Pixels of motion per frame at which r_taa stops blending. Lower reduces ghosting when moving fast. 0 always blends.");
 //FTESurf Patch 2276: speed blur (OpenGL)
-cvar_t r_speedblur							= CVARFD("r_speedblur", "0", CVAR_ARCHIVE, "FTESurf Patch 2276: motion blur from your own speed (OpenGL). Only the camera's movement blurs, never turning: near walls and ramps streak, the point you are heading for and the distance stay sharp. No pass below r_speedblur_minspeed; while on, the scene keeps a depth target at any speed (a little GPU time).");
-cvar_t r_speedblur_shutter					= CVARFD("r_speedblur_shutter", "0.012", CVAR_ARCHIVE, "FTESurf Patch 2276: seconds of movement each streak shows (the strength). The same at any frame rate.");
-cvar_t r_speedblur_minspeed					= CVARFD("r_speedblur_minspeed", "900", CVAR_ARCHIVE, "FTESurf Patch 2276: speed (units a second) below which there is no blur and no pass.");
-cvar_t r_speedblur_fullspeed				= CVARFD("r_speedblur_fullspeed", "1600", CVAR_ARCHIVE, "FTESurf Patch 2276: speed at which the blur reaches full strength; it fades in from r_speedblur_minspeed.");
-cvar_t r_speedblur_max						= CVARFD("r_speedblur_max", "0.05", CVAR_ARCHIVE, "FTESurf Patch 2276: the longest streak, as a fraction of the screen's height.");
-cvar_t r_speedblur_samples					= CVARFD("r_speedblur_samples", "16", CVAR_ARCHIVE, "FTESurf Patch 2276: most samples a pixel takes (4-32); short streaks take fewer (one per 3 pixels).");
-cvar_t r_speedblur_debug					= CVARFD("r_speedblur_debug", "0", CVAR_NOSAVE, "FTESurf Patch 2276: 1 shows each pixel's streak (red/green = length across/down, blue = capped); 2 prints the velocity, its source and the strength once a second; 3 keeps a paused replay's speed (World of Surf), to compare blur on a still frame.");
+cvar_t r_speedblur							= CVARFD("r_speedblur", "0", CVAR_ARCHIVE, "Motion blur from your own speed, only when moving, not turning. 0 off, 1 on. OpenGL only.");
+cvar_t r_speedblur_shutter					= CVARFD("r_speedblur_shutter", "0.012", CVAR_ARCHIVE, "Strength of the speed blur, as seconds of movement shown in each streak.");
+cvar_t r_speedblur_minspeed					= CVARFD("r_speedblur_minspeed", "900", CVAR_ARCHIVE, "Speed in units per second below which there is no speed blur.");
+cvar_t r_speedblur_fullspeed				= CVARFD("r_speedblur_fullspeed", "1600", CVAR_ARCHIVE, "Speed in units per second at which speed blur reaches full strength.");
+cvar_t r_speedblur_max						= CVARFD("r_speedblur_max", "0.05", CVAR_ARCHIVE, "Longest speed blur streak, as a fraction of screen height.");
+cvar_t r_speedblur_samples					= CVARFD("r_speedblur_samples", "16", CVAR_ARCHIVE, "Quality of speed blur, from 4 to 32. Higher is smoother but costs more frames.");
+cvar_t r_speedblur_debug					= CVARFD("r_speedblur_debug", "0", CVAR_NOSAVE, "Debug: 1 shows each pixel streak, 2 prints speed once a second, 3 keeps speed in a paused replay.");
 cvar_t r_graphics							= CVARFD("r_graphics", "1", CVAR_ARCHIVE, "Turning this off will result in ascii-style rendering.");
 cvar_t r_postprocshader						= CVARD("r_postprocshader", "", "Specifies a custom shader to use as a post-processing shader");
 //FTESurf Patch 1230: machine-set by CSQC while a pass tests against the scene (the aura glow).
@@ -760,7 +753,7 @@ apply one map's grade to the next one loaded.
 */
 cvar_t r_underwateroverlay					= CVARFD("r_underwateroverlay", "", 0, "Names the post-process drawn in place of the underwater warp while the eye is in a Source water volume.  Set by the hl2 plugin each frame from the volume's $underwateroverlay. On Source maps OpenGL draws a valid overlay; an empty, missing or invalid overlay means no warp.");	//FTESurf Patch 1013
 cvar_t r_colourcorrection					= CVARAD("r_colourcorrection", "", "r_colorcorrection", "Names the shader used by the colour-correction post-process stage.  Set by the hl2 plugin from a Source map's color_correction entities; setting it by hand is supported but it is overwritten at the next map load.  Switch the feature off with hl2_colourcorrection 0, which is what leaves this empty.");
-cvar_t r_postprocess					= CVARFD("r_postprocess", "1", CVAR_ARCHIVE, "FTESurf Patch 1459: 0 draws the scene as rendered -- no bloom, map colour grade, FXAA, r_postprocshader or underwater warp. Gamma and brightness still apply. The gfx menu's Post-process row.");
+cvar_t r_postprocess					= CVARFD("r_postprocess", "1", CVAR_ARCHIVE, "Turns post effects like bloom, colour grading, FXAA and underwater warp on or off. 0 off, 1 on.");
 cvar_t r_wallcolour							= CVARAF ("r_wallcolour", "128 128 128",
 													  "r_wallcolor", CVAR_RENDERERCALLBACK|CVAR_SHADERSYSTEM);//FIXME: broken
 //cvar_t r_walltexture						= CVARF ("r_walltexture", "",
@@ -1085,8 +1078,8 @@ cvar_t r_portalmaxviews						= CVARFD ("r_portalmaxviews", "2", CVAR_ARCHIVE, "H
    responsible for a wrong PICTURE is the same as for a crash: remove one stage
    at a time and look.  This found the answer in one launch after four spent
    reading the code, and it is kept for the next time a backend disagrees. */
-cvar_t r_portal_aperturecull				= CVARD  ("r_portal_aperturecull", "8", "FTESurf Patch 2151: a portal door's far view culls to the door's rectangle on screen, grown by this many pixels: only that part of its image is ever seen. 0 = the whole screen, as before Patch 2151.");
-cvar_t r_portaldebug						= CVARD  ("r_portaldebug", "0", "Portal rendering bisect. 0 normal. 1 skip the recursed scene (aperture drawn but empty). 2 skip the depth mask that protects a portal's contents. 3 skip the inner mask that hides other portals from this one's scene. 4 skip Patch 220's rebuild-after-recursion, restoring the pre-220 submit.");
+cvar_t r_portal_aperturecull				= CVARD  ("r_portal_aperturecull", "8", "Only draws the far side of a portal inside its doorway, plus this many pixels of margin. 0 whole screen.");
+cvar_t r_portaldebug						= CVARD  ("r_portaldebug", "0", "Debug: skips parts of portal drawing to find problems.");
 /* FTESurf Patch 208.  FTE paints a portal's far scene over the whole screen and
    trusts the world to repaint everywhere but the hole; where that repaint fails,
    the far room covers the entire wall.  Confining the recursed frame to the
@@ -1102,7 +1095,7 @@ cvar_t r_portalscissor						= CVARFD ("r_portalscissor", "1", CVAR_ARCHIVE, "Cli
    deliberate, and CVAR_RENDERERLATCH is what keeps it honest: the value cannot
    change without the vid_reload that reparses the shaders, so what the cvar says
    and what the materials were built for can never disagree. */
-cvar_t r_portalfbo							= CVARFD ("r_portalfbo", "1", CVAR_ARCHIVE|CVAR_RENDERERLATCH, "Portal materials declaring `portalfbo` render their far view to a texture and paint it on the aperture polygon, exactly filling the doorway. 0 falls back to the Patch 206-208 design: the far view is painted over the whole screen and masked back off, bounded by r_portalscissor. Read when materials are parsed, so a change applies on vid_reload.");
+cvar_t r_portalfbo							= CVARFD ("r_portalfbo", "1", CVAR_ARCHIVE|CVAR_RENDERERLATCH, "Portals draw their far view into a texture on the doorway. 0 older method, 1 on. Takes effect after vid_reload.");
 /* FTESurf Patch 287 -- a portal's far view was culled by the NEAR view's areas.
    Source BSPs partition the world into areas joined by areaportals, and
    r_refdef.areabits says which are reachable from the camera.  It is computed
@@ -1125,9 +1118,9 @@ cvar_t r_lodbias							= CVARFD ("r_lodbias", "0", CVAR_ARCHIVE, "Biases the lev
 //below the threshold.  Size-aware for free (it is screen coverage, not raw distance), so a van stays
 //visible far out while a grass tuft drops early.  0 = off (the stock behaviour).
 cvar_t r_model_mincoverage					= CVARFD ("r_model_mincoverage", "0", CVAR_ARCHIVE, "Cull model entities whose projected on-screen size (fraction of screen height, as used by the LOD selector) falls below this. Players, viewmodels and skeletal-object entities are exempt from this AND from the near-plane reject it enables (their e->origin is not a world position). 0 = off. Try 0.002-0.01 on prop-dense maps.");
-cvar_t r_batchsort						= CVARD ("r_batchsort", "1", "FTESurf Patch 831: sort opaque model batches by shader, model and surface, so consecutive draws share their state. 0 draws them in entity order (the A/B).");
-cvar_t r_multidraw						= CVARD ("r_multidraw", "1", "FTESurf Patch 831: draw a batch of several meshes straight from its index buffer with one glMultiDrawElements, where the compatibility profile copied every index into a fresh list per draw. 0 = the copy (the A/B).");
-cvar_t r_instancing						= CVARD ("r_instancing", "1", "FTESurf Patch 831: draw a run of identical props (same model, surface and material, after r_batchsort) as one instanced draw. 0 draws each prop alone (the A/B); 2 prints one frame's runs.");
+cvar_t r_batchsort						= CVARD ("r_batchsort", "1", "Sorts opaque models so similar ones draw together for speed. 0 off, 1 on.");
+cvar_t r_multidraw						= CVARD ("r_multidraw", "1", "Draws groups of meshes in one step for speed. 0 off, 1 on.");
+cvar_t r_instancing						= CVARD ("r_instancing", "1", "Draws repeated identical props in one step for speed. 0 off, 1 on, 2 Debug: prints details.");
 static void R_ShadowsChanged(cvar_t *var, char *oldvalue)
 {
 #ifdef RTLIGHTS
@@ -1171,31 +1164,23 @@ cvar_t vk_source_effects_active = CVARFD("vk_source_effects_active", "0", CVAR_N
 /*FTESurf Patch 2284: whether hl2_water -1 / hl2_refract -1 draw full Source water and glass (live reflection and
   refraction). OpenGL always does now (Lex, 12 Dec: its captures are cheap, r_capturerate); Vulkan with its beta effects
   on (Patch 2249). The bloom and sun-shadow defaults stay vk_source_effects_active's (Vulkan only).*/
-cvar_t r_source_fullfx_active = CVARFD("r_source_fullfx_active", "0", CVAR_NOSET|CVAR_NOSAVE|CVAR_NOTFROMSERVER,
-	"Read-only (FTESurf Patch 2284): whether hl2_water -1 and hl2_refract -1 draw full Source water and glass on the running renderer: OpenGL always, Vulkan unless vk_source_effects 0.");
+cvar_t r_source_fullfx_active = CVARFD("r_source_fullfx_active", "0", CVAR_NOSET|CVAR_NOSAVE|CVAR_NOTFROMSERVER, "Read-only: shows whether full Source water and glass are being drawn.");
 static void R_VulkanBetaEffectsChanged(cvar_t *var, char *oldvalue)
 {
 	Cvar_ForceSet(&vk_source_effects_active, qrenderer == QR_VULKAN && var->ival ? "1" : "0");
 	Cvar_ForceSet(&r_source_fullfx_active, (qrenderer == QR_OPENGL || (qrenderer == QR_VULKAN && var->ival)) ? "1" : "0");
 }
 static cvar_t vk_source_effects = CVARFCD("vk_source_effects", "1", CVAR_ARCHIVE|CVAR_SHADERSYSTEM|CVAR_NOTFROMSERVER,
-	R_VulkanBetaEffectsChanged, "Vulkan beta: use full Source water/glass and enable supported sun shadow paths and bloom by default. 0: use the conservative defaults (flat water, translucent glass). OpenGL always defaults to full Source water and glass (Patch 2284) and is not affected.");
+	R_VulkanBetaEffectsChanged, "Vulkan beta: full Source water and glass, shadows and bloom. 0 simpler effects, 1 full. Not used by OpenGL.");
 // The plugin API masks CVAR_SHADERSYSTEM, so register material modes here first.
-static cvar_t hl2_water_shaderpolicy = CVARFD("hl2_water", "-1", CVAR_SHADERSYSTEM,
-	"Source water mode. -1: renderer default (full reflection/refraction; flat on Vulkan with vk_source_effects 0). "
-	"0: flat translucent, no captures (Patch 1587). 1: live refraction with baked reflection. "
-	"2: live refraction/reflection. 3: depth-writing dither. "
-	"4: budget animated, translucent fog colour/normals/approximate baked reflection, no captures or screen copy. "
-	"5: screen-space (Patch 1020): refraction from a copy of the view, reflection marched through its depth; no extra scene render, reflects only what is on screen. "
-	"Budget water is not depth-correct or Source-exact. Changes rebuild materials without restarting the map.");
+static cvar_t hl2_water_shaderpolicy = CVARFD("hl2_water", "-1", CVAR_SHADERSYSTEM, "How Source water is drawn. -1 default, 0 flat see-through, 1 refraction, 2 refraction and reflection, 3 dithered, 4 cheap animated, 5 screen-space. Applies at once.");
 static cvar_t hl2_dither_alpha_shaderpolicy = CVARFD("hl2_dither_alpha", "1", CVAR_SHADERSYSTEM,
 	"Coverage multiplier for dithered Source surfaces. Water keeps a readable minimum unless force is set.");
 static cvar_t hl2_dither_force_shaderpolicy = CVARFD("hl2_dither_force", "0", CVAR_SHADERSYSTEM,
 	"Explicit coverage for dithered Source surfaces; 0 uses each material's derived coverage.");
 // Patch 894: the rest of the hud_gfx material rows, read only while a .vmt is turned into a shader,
 // so a change rebuilds materials without restarting the map. Default, help and group as the plugin's.
-static cvar_t hl2_refract_shaderpolicy = CVARFD("hl2_refract", "-1", CVAR_SHADERSYSTEM,
-	"How Source's Refract materials (glass, windows) are drawn.\n-1: renderer default (refracting; translucent on Vulkan with vk_source_effects 0).\n0: translucent (Patch 1587), no framebuffer copy.\n1: Source's live refraction.\n2: dithered flat if the pane has its own texture, otherwise translucent.");
+static cvar_t hl2_refract_shaderpolicy = CVARFD("hl2_refract", "-1", CVAR_SHADERSYSTEM, "How Source glass and windows are drawn. -1 default, 0 see-through, 1 live refraction, 2 dithered flat.");
 static cvar_t hl2_translucent_shaderpolicy = CVARFD("hl2_translucent", "1", CVAR_SHADERSYSTEM,
 	"$translucent world materials (windows, grates, railings).\n0: draw them OPAQUE -- they keep their texture and lightmap but stop being sorted, which is what they actually cost on a map with a lot of glazing.\n1: as the material author wrote them (default).");
 static cvar_t hl2_animated_shaderpolicy = CVARFD("hl2_animated", "0", CVAR_SHADERSYSTEM,
@@ -1228,25 +1213,13 @@ cvar_t r_fog_progless						= CVARFD ("r_fog_progless", "1", CVAR_ARCHIVE, "Fog s
 //FTESurf Patch 1213: Source fogs by distance from the eye (common_fxc.h CalcRangeFogFactorNonFixedFunction:
 //distance(eyePos, worldPos)), FTE by view depth; they part toward the screen edges.
 //FTESurf Patch 2171 (OpenGL), Patch 2184: here so every renderer registers it
-cvar_t r_source_specularonly = CVARFD("r_source_specularonly", "1", CVAR_NOTFROMSERVER,
-	"FTESurf Patch 2171: the strength of a Strata specular-only light. Strata gives a material with no specular map a rough "
-	"dielectric response (GGX at roughness 1, F0 0.04); 1 fits Lex's Momentum screenshots of bhop_naissancee_act1ab with "
-	"hl2_lt_strata_ambient 0.08. Other lights keep gl_specular.");
+cvar_t r_source_specularonly = CVARFD("r_source_specularonly", "1", CVAR_NOTFROMSERVER, "Strength of shine-only lights on newer Source maps. 0 none, 1 normal.");
 //FTESurf Patch 2171 (OpenGL), Patch 2184: here so every renderer registers it (r_strata_inpass); Vulkan draws them in its light passes
-cvar_t r_strata_inpass = CVARFD("r_strata_inpass", "0", CVAR_NOSET,
-	"FTESurf Patch 2171: set by the renderer: 1 when it sums Strata's specular-only lights per pixel (r_gl_rt_fill, realtime "
-	"lights on; on Vulkan, realtime lights on: its light passes draw them), so the hl2 plugin does not bake them and the light_rt import keeps them at any r_source_rtlights. Read at map load.");
+cvar_t r_strata_inpass = CVARFD("r_strata_inpass", "0", CVAR_NOSET, "Set by the game; leave it alone. Whether shine-only lights are drawn by the renderer.");
 //FTESurf Patch 2189 (OpenGL), Patch 2201: here so every renderer registers it (Vulkan applies it in its light passes)
-cvar_t r_source_falloff = CVARFD("r_source_falloff", "1", CVAR_NOTFROMSERVER,
-	"FTESurf Patch 2189: imported Strata lights with a 50% distance fall off as Source's engine computes it: "
-	"1/(c + l*d + q*d^2) from the 50% and 0% distances (half the light's brightness at the first, many times it close in), "
-	"faded out over the last quarter of the 0% distance. 1: lights with direct light (lamps). 2: specular-only lights too. "
-	"0: FTE's 1-d^2/r^2 for all. OpenGL and Vulkan (Patch 2201).");
+cvar_t r_source_falloff = CVARFD("r_source_falloff", "1", CVAR_NOTFROMSERVER, "How imported lights fade with distance, like Source. 0 old style, 1 lamps, 2 lamps and shine-only lights.");
 //FTESurf Patch 2173 (OpenGL), Patch 2181: moved here from gl_backend.c so every renderer registers it
-cvar_t r_fog_source = CVARFD("r_fog_source", "1", CVAR_ARCHIVE,
-	"FTESurf Patch 2173: on a Source map with linear fog (r_fog_linear 1), blend the fog as Source does: by the fog factor "
-	"squared, in linear light (common_ps_fxc.h BlendPixelFog). Mid-range fog is lighter: half way to the fog end it is 25%, "
-	"not 50% of display value. 0: the factor itself in display values, the pre-2173 blend. OpenGL and Vulkan (Patch 2181).");
+cvar_t r_fog_source = CVARFD("r_fog_source", "1", CVAR_ARCHIVE, "Blends fog on Source maps like Source does, so mid-range fog looks lighter. 0 off, 1 on.");
 cvar_t r_fog_radial						= CVARFD ("r_fog_radial", "1", CVAR_ARCHIVE, "Fog distance. 0: view depth (FTE). 1: distance from the eye, as Source, on Source maps only. 2: distance from the eye everywhere. Applies to GL shaders and supported Vulkan material programs.");
 
 extern cvar_t gl_dither;
@@ -1923,12 +1896,12 @@ void Renderer_Init(void)
 	Cvar_Register (&r_cheapwaterstart, GRAPHICALNICETIES);	//FTESurf Patch 1729
 	Cvar_Register (&r_cheapwaterend, GRAPHICALNICETIES);
 	Cvar_Register (&r_nearestsort, GRAPHICALNICETIES);
-	Cmd_AddCommandD("r_viewstats", R_ViewStats_f, "FTESurf Patch 850: per top-level view since the last call -- views by depth, 3D skies drawn and skipped, entities a nested view passed over, 3D skies from the sky camera, screen copies and their megapixels.");
+	Cmd_AddCommandD("r_viewstats", R_ViewStats_f, "Debug: prints statistics about how views were drawn.");
 	{
 		extern void R_VoidSceneInfo_f(void);
 		extern void R_MapReadyInfo_f(void);
 		Cmd_AddCommandD("r_mapready_info", R_MapReadyInfo_f, "Bounded activation closure and late GLSL compile diagnostics. Not universal residency or timer admission.");
-		Cmd_AddCommandD("r_voidscene_info", R_VoidSceneInfo_f, "P1345: untimed current-view gate, exact camera and world mesh-shape counts; developer 1 enables the last primary offered-model census, before culling. Not a frame-time sampler.");
+		Cmd_AddCommandD("r_voidscene_info", R_VoidSceneInfo_f, "Debug: prints what the current view contains.");
 	}
 	Cvar_Register (&r_refractreflect_scale, GRAPHICALNICETIES);
 	Cvar_Register (&r_postprocshader, GRAPHICALNICETIES);

@@ -13,6 +13,27 @@
 
 **Verified.** Linux, RTX 2080 SUPER (NVIDIA 620.85), headless sway (GL) rigs on surf_chateau (62 displacements) with the new plugin, sv_cheats 0, run beside Lex's game at low priority with his OK (FTESurf-worktrees/lexlist-20261213-29 evidence/wire1-4): displacements alone orange and only on displacement faces; brushes alone white and not on the terrain; the knife and arms light blue; the third-person avatar green; r_wireframe 1 every part in its colour; r_wireframe 2 depth-tested. Width 1 against 3. Smooth: before, a 3 px line's edge read 95/255/95 with MSAA off (GL_LINE_SMOOTH ignored); now 143/242/255/255/239/159 against MSAA's 178/255/255/186; width 1 smooth; the knife smooth (skeletal path). linux64 m-rel and plugins-rel (hl2) build, no new warnings in the touched files. Not tested: Vulkan, Windows, mode 2's depth test against coplanar decals.
 
+## Patch 2302 — Plain player descriptions; game code can describe its own cvars and commands (cvar_setdescription)
+
+**Problem.** Lex (13 Dec): cvar descriptions carried patch numbers and developer notes, and players could not see what our commands do. The console shows a description under a cvar or command as you type it (and the saved config writes it beside each cvar), but ~300 engine and ~60 HL2-plugin descriptions were developer essays naming patches, every game-code cvar read "QC created vars" and every game-code command showed nothing.
+
+**Change.** Client engine + HL2 plugin.
+- `float(string name, string desc) cvar_setdescription` (named builtin, CSQC and menu; pr_bgcmd.c): sets the description of a cvar with CVAR_USERCREATED (made by the game code or the player) or of a console command whose description is empty or was set this way (Cmd_SetGameDescription, cmd.c). Engine cvars and described engine commands keep their own. Texts are kept once each for the life of the process (Cvar_KeepDescription, cvar.c: a command's description is a stored pointer and CSQC re-registers its commands at every map), at most 1 KB each and 4 MB in all, as a server's csprogs calls it. Returns 1 when it set one.
+- Every engine cvar/command description that named a patch (300: client, renderer, common, server, Vulkan) and the HL2 plugin's (59) rewritten for players: what it does and what the values mean, no history or internals. The developer detail stays in this file and in git.
+
+**Verified.** Linux builds m-rel, sv-rel, qcc-rel, plugins-rel (hl2); headless GL client: cvar_description() of game cvars and the console query show the new texts; no description in the tree names a patch any more (extract_engine.py / extract_plugin.py report 0). Not tested: Windows, Vulkan (no renderer code).
+
+## Patch 2301 — Smooth noclip weight per player (cl_noclipsmooth_time)
+
+**Problem.** Lex (13 Dec): smooth noclip (Patch 2241) still felt too snappy; he wants a setting for how much, with the weight of momentum. Its 55 ms time constant is shared movement code the server runs too, so a client-only value would mispredict.
+
+**Change.** Client and server engine.
+- `cl_noclipsmooth_time` (cl_input.c, archived, default 250): milliseconds to reach 90% of the target speed or to lose 90% of it, 50-1500; mirrored into userinfo `ncsmooth`.
+- PM_NoclipStep (pmove.c) uses `movevars.noclipsmoothtau` (seconds; 0 = the old 0.055). PM_NoclipSmoothTau() turns the userinfo text into the constant (ms / 1000 / ln 10, clamped), the same function on both ends so prediction agrees exactly.
+- The server sets `*ncsmooth 1` in serverinfo and gives each client its own constant on every move (SV_ClientNoclipSpeed, next to its noclip speed); the client predicts with its own (CL_NoclipSmoothTau in cl_pred.c and CSQC's runplayerphysics) only where `*ncsmooth` is advertised, else the old constant, so an older server (the live lobby engine) sees no mismatch.
+
+**Verified.** See WorldofSurf lextest (P2301) and FTESurf-worktrees/describe-20261213-ba evidence. Not tested: Windows; a lobby (needs the lobby engine rebuilt).
+
 ## Patch 2298 — Tournaments: knocked-out view, "has readied", smooth cards, full-size pictures
 
 **Problem.** Lex (13 Dec), tournament mode: knocked out into spectate, "a broken spectate mode": the Quake model drew in first person; the race strip's gradient left a gap at the top of the screen; no word when a player readied; the countdown text looked bad as it grew and shrank; the map pictures in your turn's pick and the winner's Steam picture were low quality.

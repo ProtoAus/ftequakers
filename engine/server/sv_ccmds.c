@@ -667,7 +667,7 @@ static void QDECL SV_MapCompletionCache_Callback(struct cvar_s *var, char *oldva
 {
 	sv_mapcache.gen = 0;	//callbacks fire on a change only: 0 then 1 is "look again"
 }
-cvar_t sv_mapcompletioncache = CVARCD("sv_mapcompletioncache", "1", SV_MapCompletionCache_Callback, "Whether the map command's completion lists maps from a cached list rather than searching every mounted path on each keystroke. The list is rebuilt when this engine changes or notices a change in its files, and at each map load, so a map another program adds shows after the next map load; setting this to 0 and back to 1 rebuilds it at once.\n0: search on each keystroke (before Patch 846).");
+cvar_t sv_mapcompletioncache = CVARCD("sv_mapcompletioncache", "1", SV_MapCompletionCache_Callback, "Server setting: speed up map name completion with a saved list. 0 searches every time (slower).");
 static const struct
 {
 	const char *ext;
@@ -8154,7 +8154,7 @@ void SV_InitOperatorCommands (void)
 	Cmd_AddCommand ("killserver", SV_KillServer_f);
 	Cmd_AddCommandD ("precaches", SV_PrecacheList_f, "Displays a list of current server precaches.");
 	Cmd_AddCommandAD ("map", SV_Map_f, SV_Map_c, "Begins a new game on the specified map.");
-	Cmd_AddCommandD ("mapfrom", SV_MapFrom_f, "nettest (P26 Part 2): mapfrom <game> <mapname> — mount that game then load ITS copy of a same-named map. <game> = css|cs|hl|hl2|cod|cod2 (or a full \"steam:Game/dir\" spec). e.g. mapfrom css de_dust2. The css/hl/cod... aliases wrap this.");
+	Cmd_AddCommandD ("mapfrom", SV_MapFrom_f, "Mount another game and load its copy of a map: <game> <mapname>, e.g. css de_dust2. Games: css, cs, hl, hl2, cod, cod2.");
 	Cmd_AddCommandAD ("mapedit", SV_Map_f, SV_Map_c, "Loads the named map without any gamecode active.");
 #ifdef Q3SERVER
 	Cmd_AddCommandAD ("spmap", SV_Map_f, SV_Map_c, "Loads a map in single-player mode, for Quake III compat.");
@@ -8185,8 +8185,7 @@ void SV_InitOperatorCommands (void)
 	Cmd_AddCommandAD ("sv_gamedir", SV_Gamedir, SV_Gamedir_c, "Change the gamedir reported to clients, without changing any actual paths on the server.");
 	Cmd_AddCommand ("sv_settimer", SV_SetTimer_f);
 	Cmd_AddCommand ("stuffcmd", SV_StuffToClient_f);
-	Cmd_AddCommandD ("sv_recupload", SV_RecUpload_f,
-		"FTESurf Patch 418: sv_recupload <entnum> <nonce> <path> [path2] -- ask one client for the run evidence its gamecode armed for that run, and write it to <path>.");
+	Cmd_AddCommandD ("sv_recupload", SV_RecUpload_f, "Server setting: ask a player's game for its run data and save it: <entnum> <nonce> <path>.");
 
 	Cmd_AddCommand ("pin_save", SV_Pin_Save_f);
 	Cmd_AddCommand ("pin_reload", SV_Pin_Reload_f);
@@ -8196,13 +8195,7 @@ void SV_InitOperatorCommands (void)
 	Cmd_AddCommand("sv_meminfo", SV_MemInfo_f);
 
 	//FTESurf Patch 322 -- the anti-cheat plan's E4.  Needs a map loaded.
-	Cmd_AddCommandD("pm_dettest", SV_DetTest_f,
-	                "FTESurf: cross-build determinism falsifier (plan E4).  "
-	                "pm_dettest [traces] [ticks].  Runs a fixed, integer-derived "
-	                "input set through the collision tree, libm and the mover, and "
-	                "prints three separate hashes so that a difference between two "
-	                "builds says WHICH of the three moved.  Run it on two "
-	                "architectures with the same map and diff the three lines.");
+	Cmd_AddCommandD("pm_dettest", SV_DetTest_f, "Debug: check that two builds move players identically. Optional: [traces] [ticks].");
 
 	//FTESurf Patch 327 -- the anti-cheat plan's E3.  Needs the run's own map.
 	Cmd_AddCommandD("pm_held_coverage_test", SV_HeldCoverageTest_f,
@@ -8217,31 +8210,15 @@ void SV_InitOperatorCommands (void)
 	Cmd_AddCommandD("pm_held_air_test", SV_HeldAirTest_f,
 		"Runs bounded synthetic geometry controls; not held replay acceptance.");
 #endif
-	Cmd_AddCommandD("pm_recsim", SV_RecSim_f,
-	                "FTESurf: re-simulate a recording's input trace (plan E3).  "
-	                "pm_recsim <file.rec> [stop after N packets].  Feeds the `in` "
-	                "records of a FTESURF-REC 6+ file back through the mover that "
-	                "produced them, applying its warp/ride/inend records, and "
-	                "measures whether the trajectory comes back. "
-	                "Measures only -- it tests no zone and refuses no run.");
-	Cmd_AddCommandD("pm_stepsim", SV_StepSim_f,
-	                "FTESurf: pm_stepsim <in> <out>.  One mover tick per line, each from "
-	                "the state the line gives, under this server's movevars: holds another "
-	                "game's recorded ticks against this mover (tools/momstep.py).  Measures only.");
+	Cmd_AddCommandD("pm_recsim", SV_RecSim_f, "Debug: re-run a recording's inputs and measure how closely the path matches: <file.rec> [packets].");
+	Cmd_AddCommandD("pm_stepsim", SV_StepSim_f, "Debug: compare another game's recorded movement ticks with this server: <in> <out>.");
 
 	//FTESurf Patch 349
-	Cmd_AddCommandD("pm_snapshot_test", SV_PMSnapshotTest_f, "P1827: complete-save snapshot codec component falsifiers; not run acceptance.");
-	Cmd_AddCommandD("pm_verify", SV_RecVerify_f,
-	                "FTESurf: pm_verify <file.rec>.  Replays a finished FTESURF-REC 9 or 10 "
-	                "recording exactly on this map and asks the timer's own zone "
-	                "scan where it finishes.  Prints VERIFY <file> PASS|HOLD|REFUSE "
-	                "<reason>.");
+	Cmd_AddCommandD("pm_snapshot_test", SV_PMSnapshotTest_f, "Debug: self-test of full save snapshots.");
+	Cmd_AddCommandD("pm_verify", SV_RecVerify_f, "Server setting: re-check a finished recording on this map: <file.rec>.");
 
 	//FTESurf Patch 346
-	Cmd_AddCommandD("pm_pin", SV_PMPin_f,
-	                "FTESurf: pm_pin [slot].  Prints what each client's mover was "
-	                "handed on its last move (the pin a recording states), its "
-	                "epoch, the physent digest and the portal-crossing count.");
+	Cmd_AddCommandD("pm_pin", SV_PMPin_f, "Debug: show what each player's movement was last given. Optional slot: [slot].");
 
 //	Cmd_AddCommand ("reallyevilhack", SV_ReallyEvilHack_f);
 }

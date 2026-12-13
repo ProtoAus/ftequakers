@@ -112,15 +112,15 @@ is culled by the PVS now: displacement records (1626), static props (1235), unvi
 maps by area (1271).  Quake/Half-Life keep the mask; the 3D sky room keeps its own.
 2 no longer masks a Source map (Lex: "a broken implementation of what I wanted").
 */
-cvar_t r_sky_forcedepth						= CVARFD ("r_sky_forcedepth", "1", CVAR_ARCHIVE, "Write correct depth for sky surfaces even when the sky is drawn by a GLSL program. Stops entities in other parts of the map showing through the skybox.\n0: never mask (the pre-Patch-126 behaviour).\n1: auto (default) -- mask on Quake/Quake2/Half-Life; on Source/Doom3/CoD the sky is a hole, as their renderers draw it, so whatever the PVS admits behind it is drawn.\n2 masked a Source map's sky at r_sky_forcedepth_scale times the face's distance, hiding more the nearer you were (the default from Patch 296 to 1697); removed by Patch 1698, it now means 1.");
+cvar_t r_sky_forcedepth						= CVARFD ("r_sky_forcedepth", "1", CVAR_ARCHIVE, "Stops things behind the sky showing through it. 0 off, 1 automatic by map type.");
 //FTESurf Patch 768: monolith B4's WindowImposter slab sits a few units in front of its sky brush,
 //and at some angles that is under one depth step, so the mask won and the real sky showed through.
-cvar_t r_sky_forcedepth_push				= CVARFD ("r_sky_forcedepth_push", "4", CVAR_ARCHIVE,"Pushes r_sky_forcedepth's sky mask this many depth steps away from the eye, so a surface just in front of a sky brush still beats it; the level far behind the sky stays masked. GL only, and only where the sky itself writes no depth (e.g. Source/Half-Life maps with a skyname). 0: the mask is written at the brush, as before Patch 768.");
+cvar_t r_sky_forcedepth_push				= CVARFD ("r_sky_forcedepth_push", "4", CVAR_ARCHIVE, "Sky blocking fine-tuning in depth steps. GL only. Leave it alone.");
 
 //Patch 990: Source draws a sky face as a hole, so a prop poking through one is still drawn
 //(bhop_ceaseless's spawn roof rises 100 units past its sky ceiling). The mask keeps hiding what is
 //far behind the sky (Patch 296) but is written this many times farther from the eye than the face.
-cvar_t r_sky_forcedepth_scale				= CVARFD ("r_sky_forcedepth_scale", "2", CVAR_ARCHIVE, "Writes r_sky_forcedepth's sky mask this many times farther from the eye than the sky surface, on the same pixels, so a model poking through a sky brush (as Source draws it) is not cut off while the level far behind the sky stays hidden. Source maps only: since Patch 1698 the one mask written there is the 3D sky room's own sky. 1: the mask is written at the sky surface, as before Patch 990.");
+cvar_t r_sky_forcedepth_scale				= CVARFD ("r_sky_forcedepth_scale", "2", CVAR_ARCHIVE, "Sky blocking distance multiplier on Source maps, so models poking through sky are not cut off. 1 at the sky itself.");
 
 static shader_t *forcedsky;
 static shader_t *skyboxface;
@@ -532,19 +532,19 @@ where the sky room's own sky faces drew.  surf_olivia's sky camera stands in an 
 the lower box; the sky ceiling is another area of the same cluster, which the sky pass never
 enables, so the hub showed the clear colour where the sky should be.
 */
-cvar_t r_skyroom_fullbox = CVARD("r_skyroom_fullbox", "1", "FTESurf Patch 1192: inside a Source map's 3D sky, draw the whole 2D skybox behind the sky room, as Source does. 0: only where the sky room's own sky faces drew (surf_olivia's hub then shows no sky).");
+cvar_t r_skyroom_fullbox = CVARD("r_skyroom_fullbox", "1", "Draw the whole flat skybox behind a Source map's 3D sky. 1 on, 0 off.");
 static qboolean r_skyroom_boxdrawn;	//this sky room view has drawn the whole box
 //FTESurf Patch 1237: the main view's 3D sky drawn smaller and stretched (gl_backend.c GLBE_DrawSkyroomScaled)
 //FTESurf Patch 1237: a Source map's 2D sky as Source's R_DrawSkyBox draws it, all six faces whole.
 //R_CalcSkyChainBounds clips every sky triangle on the CPU, in every view, to save a little sky fill
 //(surf_eternity save 4 with its glass reflection: ClipSkyPolygon and the bounds walk, 6% of the frame).
-cvar_t r_skybox_full = CVARD("r_skybox_full", "1", "FTESurf Patch 1237 (OpenGL and Vulkan): on Source maps, draw the 2D skybox's six faces whole, as Source does, instead of clipping every sky polygon on the CPU to find the visible part of each. 0: clip, as before.");
+cvar_t r_skybox_full = CVARD("r_skybox_full", "1", "Draw Source skyboxes whole, which is faster (OpenGL and Vulkan). 1 on, 0 old clipping method.");
 static qboolean r_skybox_fulldrawn;	//this submit's SKY sort has drawn the whole box
 void R_SkyboxSortBegin(void)	//GLBE_SubmitMeshes: at each submit and at its SKY sort, after any portal view
 {
 	r_skybox_fulldrawn = false;
 }
-cvar_t r_skyroom_scale = CVARFD("r_skyroom_scale", "1", CVAR_ARCHIVE, "FTESurf Patch 1237 (OpenGL renderer): draw the 3D sky (a Source map's sky room) at this fraction of the view's resolution, then stretch it behind the world. 1: full resolution. 0.5 at r_renderscale 2 draws the sky at your screen's own resolution, slightly softer: surf_demise 304 -> 342 fps. A sky that is cheap to draw gains nothing and the stretch costs a little (surf_garden about 3%).");
+cvar_t r_skyroom_scale = CVARFD("r_skyroom_scale", "1", CVAR_ARCHIVE, "Resolution of the 3D sky as a fraction of the screen (OpenGL). 1 full, 0.5 half for more FPS but softer.");
 static qboolean R_SkyroomFullBox(void)
 {
 	return r_skyroom_fullbox.ival && r_skyroomlevel >= 0 && r_refdef.recurse == r_skyroomlevel &&

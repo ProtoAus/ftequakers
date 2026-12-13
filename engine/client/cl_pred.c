@@ -80,25 +80,25 @@ static double pt_time0 = 0;	/*Patch 269b: wall clock at the first record, so the
 /*FTESurf Patch 243.  See the block that reads it in CL_PredictMove.*/
 /*FTESurf Patch 269.  See the block that reads it at the end of
   CL_PredictMovePNum.*/
-static cvar_t	cl_predict_velblend = CVARD("cl_predict_velblend","2", "How the REPORTED velocity is interpolated across a rendered frame. 2 (default, Patch 269c) blends between the velocity this client PREDICTED for the earlier state and the freshly predicted one, so the reported speed and the reported position are the same instant and energy is conserved to 0.02 units across a jump. 1 blends against the last acked network velocity instead, which is what builds before Patch 269 did: correct while you are moving, but that field is not maintained for your own player and freezes when you stand still, making the speed readout sweep 0..5 at high framerates. 0 does not blend at all (Patch 269): the speed readout is clean, but the reported position is still interpolated, so energy is read from two different instants and climbs about 4 units over a jump.");
+static cvar_t	cl_predict_velblend = CVARD("cl_predict_velblend","2", "How the speed shown is smoothed between frames. 0 none, 1 blend with last server speed, 2 blend with predicted speed (most accurate).");
 static cvar_t	cl_predict_freshtype = CVARD("cl_predict_freshtype","1", "Take the decision to predict or interpolate from the newest received player state rather than from the previous frame's copy of it. 0 restores the historical one-frame-stale behaviour, in which the frame a freeze (MOVETYPE_NONE, PM_FREEZE) begins still predicts and the frame it ends still interpolates.");
 /*FTESurf Patch 335: master gate on the CSQC per-command prediction hook. The
   hook itself is inert unless the csprogs exports CSQC_PredictPlayerMove; this
   cvar exists so an engine-side 0 is still a bisectable answer.*/
-cvar_t	cl_predict_qchook = CVARD("cl_predict_qchook","1", "Call CSQC_PredictPlayerMove once per predicted usercmd, letting CSQC run map triggers inside client prediction (FTESurf Patch 335). 0 restores the historical behaviour where only the server's touches exist and every trigger costs a round trip.");
+cvar_t	cl_predict_qchook = CVARD("cl_predict_qchook","1", "Let the game's client code predict map triggers like teleports, so they feel instant. 0 off, 1 on.");
 /*FTESurf Patch 862: the trigger mirror on a listen server.  See CSQC_PredictListenGated.*/
-cvar_t	cl_predict_listen = CVARD("cl_predict_listen","1", "Run the CSQC trigger mirror (teleports, pushes, speed triggers) inside client prediction on a listen server too, as against a remote one (FTESurf Patch 862). 0 restores the old gate: offline, a map teleport is predicted past and corrected a frame later. At 0 the warp-op pre-move hook is off too; at 1 cl_predict_listenops decides it (Patch 1588).");
+cvar_t	cl_predict_listen = CVARD("cl_predict_listen","1", "Predict teleports, pushes and speed triggers on a server you host yourself too. 0 off, 1 on.");
 /*FTESurf Patch 1588: the warp-op pre-move hook and the predicted hold on a listen server.
   See CSQC_PredictListenOpsGated.*/
-cvar_t	cl_predict_listenops = CVARD("cl_predict_listenops","1", "Run the warp-op pre-move hook and the predicted hold (save loads, resets, steps) on a listen server too, as against a remote one (FTESurf Patch 1588). Needs cl_predict_listen 1. 0 restores the old gate: a game this PC hosts sends every load as a command and waits for the server's answer.");
-cvar_t	cl_predict_angleexact = CVARD("cl_predict_angleexact","1", "Reconcile a predicted teleport's view snap with the server's setangle by absolute target and command sequence (FTESurf Patch 396). 0 restores Patch 335's arithmetic, which rotates twice or not at all depending on frame rate and timing.");
-cvar_t	cl_predict_angledebug = CVARD("cl_predict_angledebug","0", "FTESurf Patch 396: 1 records every predicted-snap and setangle decision into a memory log; 2 also each sent command's yaw and the view yaw for 1 s after each. predangle_dump prints and clears it. Nothing prints while recording.");
-static cvar_t	cl_prederror = CVARD("cl_prederror","4", "Print one line per acked command whose server origin differs from what this client predicted for it by more than this many units (FTESurf Patch 335). 0 disables. The line IS the snap-back report: it names the sequence and both origins, so a disagreement between the client's trigger mirror and the server's is a quotable number instead of a feeling.");
+cvar_t	cl_predict_listenops = CVARD("cl_predict_listenops","1", "Also predict save loads and resets on a server you host yourself. Needs cl_predict_listen 1. 0 off, 1 on.");
+cvar_t	cl_predict_angleexact = CVARD("cl_predict_angleexact","1", "Match a predicted teleport view turn exactly with the server's. 0 off, 1 on.");
+cvar_t	cl_predict_angledebug = CVARD("cl_predict_angledebug","0", "Debug: record view turn decisions for predangle_dump. 0 off, 1 record, 2 record more detail.");
+static cvar_t	cl_prederror = CVARD("cl_prederror","4", "Print a line when the server's position differs from your predicted one by more than this many units. 0 off.");
 //FTESurf Patch 1195: the prederror report.  QC watches the count; prederr_dump writes the ring.
 static cvar_t cl_pred_mover_view = CVARFD("cl_pred_mover_view", "1", CVAR_ARCHIVE,
 	"Ease small camera corrections next to rotating Source brush movers. Does not change player movement or collision. 0 disables; 2 logs each eased correction.");
-static cvar_t	cl_prederror_count = CVARFD("cl_prederror_count","0", CVAR_NOSAVE|CVAR_NOSET, "How many cl_prederror lines this session has printed, so QC can see one happen (FTESurf Patch 1195). Read-only.");
-static cvar_t	cl_prederror_last = CVARFD("cl_prederror_last","", CVAR_NOSAVE|CVAR_NOSET, "The last cl_prederror line as numbers: seat seq error predicted-xyz server-xyz (FTESurf Patch 1195). Read-only.");
+static cvar_t	cl_prederror_count = CVARFD("cl_prederror_count","0", CVAR_NOSAVE|CVAR_NOSET, "Set by the game; leave it alone. How many prediction error lines were printed this session.");
+static cvar_t	cl_prederror_last = CVARFD("cl_prederror_last","", CVAR_NOSAVE|CVAR_NOSET, "Set by the game; leave it alone. The last prediction error line printed.");
 #define PRING_MAX 512		//about 7 s of acks at 72 server frames a second
 #define PRING_DUMPS 200		//per session: a server can stuffcmd prederr_dump
 typedef struct
@@ -637,7 +637,7 @@ not used for the QuakeWorld mover (groundplane persists), beside terrain, or und
 cl_predict_memo 0: run every move, as before.  1: reuse (default).  2: reuse, but also run every reused move and compare
 the result byte for byte (must be 0 differences): cl_predict_memostats.
 */
-cvar_t	cl_predict_memo = CVARFD("cl_predict_memo", "1", CVAR_NOTFROMSERVER|CVAR_NOSAVE, "FTESurf Patch 1720: client prediction reuses PM_PlayerMove's result for a command whose inputs are byte-for-byte those of a move it already ran (the replay of the unacknowledged commands repeats most of them every frame). Exact by construction; the CSQC prediction hooks still run for every command.\n0: run every move. 1: reuse (default). 2: reuse, but also run every reused move and count any difference (must be 0): cl_predict_memostats.");
+cvar_t	cl_predict_memo = CVARFD("cl_predict_memo", "1", CVAR_NOTFROMSERVER|CVAR_NOSAVE, "Speeds up prediction by reusing identical moves. 0 off, 1 on, 2 on with a self-check for testing.");
 /*
 FTESurf Patch 1742: Source's prediction optimisation (cl_pred_optimize).  Each rendered frame replays the unacknowledged
 commands from the server's state for the command it last finalised (pv->prop.sequence).  When a snapshot moves that
@@ -652,9 +652,9 @@ measured agreement is origin within 0.01 and velocity within ~0.24, so the defau
 0.25 a slow error -- the wire-rounded velocity a snap takes, an unpredicted slow push -- built up and popped in one
 step).  The server's simulation is untouched; the prederr ring still compares the server's state with the prediction.
 */
-cvar_t	cl_predict_keep = CVARFD("cl_predict_keep", "1", CVAR_NOTFROMSERVER|CVAR_NOSAVE, "FTESurf Patch 1742: when a snapshot's state for the command the client last predicted agrees with that prediction (cl_predict_keep_origin / cl_predict_keep_velocity), prediction continues from the prediction rather than the server's rounded copy of it, so the older commands are not rerun (Source's cl_pred_optimize). A disagreement snaps to the server as before.\n0: always restart from the server's state. 1: keep an agreeing prediction (default).");
-cvar_t	cl_predict_keep_origin = CVARFD("cl_predict_keep_origin", "0.03", CVAR_NOTFROMSERVER|CVAR_NOSAVE, "FTESurf Patch 1742: units the server's origin may differ from the prediction for cl_predict_keep to keep it (at most 1).");
-cvar_t	cl_predict_keep_velocity = CVARFD("cl_predict_keep_velocity", "0.5", CVAR_NOTFROMSERVER|CVAR_NOSAVE, "FTESurf Patch 1742: units/s the server's velocity may differ from the prediction for cl_predict_keep to keep it (at most 8).");
+cvar_t	cl_predict_keep = CVARFD("cl_predict_keep", "1", CVAR_NOTFROMSERVER|CVAR_NOSAVE, "Keep your own prediction when the server agrees closely, instead of restarting from the server. 0 off, 1 on.");
+cvar_t	cl_predict_keep_origin = CVARFD("cl_predict_keep_origin", "0.03", CVAR_NOTFROMSERVER|CVAR_NOSAVE, "How far in units the server position may differ from your prediction and still be kept. At most 1.");
+cvar_t	cl_predict_keep_velocity = CVARFD("cl_predict_keep_velocity", "0.5", CVAR_NOTFROMSERVER|CVAR_NOSAVE, "How far in units per second the server speed may differ from your prediction and still be kept. At most 8.");
 static unsigned int pkeep_kept, pkeep_snapped;
 static qboolean CL_PredictKeepAgrees(const player_state_t *s, const playerview_t *pv)
 {
@@ -1243,6 +1243,7 @@ static void CL_PredictUsercmdPart (int pnum, int entnum, player_state_t *from, p
 
 	movevars.entgravity = cl.playerview[pnum].entgravity;
 	movevars.maxspeed = cl.playerview[pnum].maxspeed;
+	movevars.noclipsmoothtau = CL_NoclipSmoothTau();	//FTESurf Patch 2301
 	//FTESurf Patch 882: the server's latest; a trigger edge mispredicts until it arrives
 	pmove.momlimit = cl.playerview[pnum].statsf[STAT_MOMLIMIT];
 	pmove.momslide = cl.playerview[pnum].statsf[STAT_MOMSLIDE];
@@ -3843,7 +3844,7 @@ void CL_InitPrediction (void)
 	extern char cl_predictiongroup[];
 	Cvar_Register (&cl_prederror_count,	cl_predictiongroup);	//FTESurf Patch 1195
 	Cvar_Register (&cl_prederror_last,	cl_predictiongroup);	//FTESurf Patch 1195
-	Cmd_AddCommandD ("prederr_dump", CL_PredErrDump_f, "Writes the last ~7 s of prediction comparisons to data/prederr/<name>.txt (FTESurf Patch 1195).");
+	Cmd_AddCommandD ("prederr_dump", CL_PredErrDump_f, "Save the last few seconds of prediction comparisons to a file in data/prederr.");
 	Cvar_Register (&cl_pushlatency, cl_predictiongroup);
 	Cvar_Register (&cl_nopred,	cl_predictiongroup);
 	Cvar_Register (&cl_source_practice_lerp, cl_predictiongroup);
@@ -3858,7 +3859,7 @@ void CL_InitPrediction (void)
 	Cvar_Register (&cl_predict_keep,	cl_predictiongroup);	//FTESurf Patch 1742
 	Cvar_Register (&cl_predict_keep_origin,	cl_predictiongroup);
 	Cvar_Register (&cl_predict_keep_velocity,	cl_predictiongroup);
-	Cmd_AddCommandD ("cl_predict_memostats", CL_PredictMemoStats_f, "FTESurf Patch 1720: print cl_predict_memo's counters since the last call, then reset them.");
+	Cmd_AddCommandD ("cl_predict_memostats", CL_PredictMemoStats_f, "Debug: show prediction reuse counts since the last call, then reset them.");
 	Cvar_Register (&cl_predict_listen,	cl_predictiongroup);	//FTESurf Patch 862
 	Cvar_Register (&cl_predict_listenops,	cl_predictiongroup);	//FTESurf Patch 1588
 	Cvar_Register (&cl_pred_mover_view, cl_predictiongroup);

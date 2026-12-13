@@ -3268,6 +3268,7 @@ static struct {
 	{"argv_end_index",			PF_argv_end_index,			516},
 	{"buf_cvarlist",			PF_buf_cvarlist,			517},
 	{"cvar_description",		PF_cvar_description,		518},
+	{"cvar_setdescription",		PF_cvar_setdescription,		0},	//FTESurf Patch 2302
 															//gap
 	{"log",						PF_Logarithm,				532},
 //	{"getsoundtime",			PF_Fixme,					533},

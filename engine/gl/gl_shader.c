@@ -84,7 +84,7 @@ cvar_t r_forceprogramify = CVARAFD("r_forceprogramify", "0", "dpcompat_makeshitu
 cvar_t dpcompat_nopremulpics = CVARFD("dpcompat_nopremulpics", "0", CVAR_SHADERSYSTEM, "By default FTE uses premultiplied alpha for hud/2d images, while DP does not (which results in halos with low-res content). Unfortunately DDS files would need to be recompressed, resulting in visible issues.");
 #endif
 cvar_t r_glsl_precache = CVARFD("r_glsl_precache", "0", CVAR_SHADERSYSTEM, "Force all relevant glsl permutations to load upfront.");
-cvar_t r_glsl_warm = CVARFD("r_glsl_warm", "1", CVAR_ARCHIVE, "FTESurf Patch 1277: while a map loads, compile the shader permutations earlier play had to compile mid-run (remembered in data/glslwarm.txt), then every permutation of each program declaring at most 3 permutation bits (Patch 1574: water, sky, sprites), so a shader the driver has not cached does not stall a frame while you surf. 0 compiles each permutation when it is first drawn, as before.");
+cvar_t r_glsl_warm = CVARFD("r_glsl_warm", "1", CVAR_ARCHIVE, "Prepare graphics effects while a map loads to avoid stutter later. 1 on, 0 off.");
 
 //FTESurf Patch 1277: the warm list. A program permutation first drawn mid-run compiles in that frame: 25-190 ms when
 //the driver's shader cache lacks it (the first play after an update changes the GLSL; NVIDIA's OpenGL cache also
@@ -98,10 +98,9 @@ cvar_t r_glsl_warm = CVARFD("r_glsl_warm", "1", CVAR_ARCHIVE, "FTESurf Patch 127
 #define GLSLWARM_BYTES (4*1024*1024)		//written and read, at most
 #define GLSLWARM_SEED "glsl/warmseed.txt"	//FTESurf Patch 1282: the release's starter list, read beside this PC's
 #define GLSLWARM_MAX 65536					//permutations kept, all programs together
-cvar_t r_mapready_routeprepare = CVARFD("r_mapready_routeprepare", "18", CVAR_NOTFROMSERVER|CVAR_NOSAVE,
-	"Soft seconds (0..20) from activation for a map's shipped OpenGL route list (glsl/maproute/<map>.txt, bhop_canals): its measured shader variants compile behind the loading screen instead of mid-run. Only a driver cache that lacks them (a first visit, a driver or game update) makes this take longer; 0 skips it (not saved: put it in autoexec.cfg to keep it). One driver compile cannot be interrupted. (FTESurf Patch 2141: on by default, was 0 in Patch 2125.)");
-cvar_t r_mapready_predict = CVARFD("r_mapready_predict", "4", CVAR_ARCHIVE, "FTESurf Patch 2220: soft seconds (0..10) beyond r_mapready_budget for compiling, at activation, the permutation each material in use will be drawn with, read off its own textures (bump, fullbright, shirt/pants, cubemap reflection; with and without fog on a fogged map), so a map not played before does not compile them mid-run on first sight (~80 ms each, cold). Only a driver cache that lacks them (a first visit, a driver or game update) spends this time; cached they take ~0.1 ms. 0 = as before.");
-cvar_t r_mapready_budget = CVARFD("r_mapready_budget", "6", CVAR_ARCHIVE, "Soft seconds (0..10) for registered models/images and remembered active GLSL permutations at activation, then every permutation of the small programs (Patch 1574), then where fog can be drawn the other fog variant of the listed ones (Patch 1578). A single upload/driver compile cannot be preempted. Expiry is incomplete, NOT server timer admission; see r_mapready_info. (FTESurf Patch 1442: 6, was 2; the window stays responsive meanwhile.)");
+cvar_t r_mapready_routeprepare = CVARFD("r_mapready_routeprepare", "18", CVAR_NOTFROMSERVER|CVAR_NOSAVE, "Seconds (0 to 20) spent preparing a map's graphics effects behind the loading screen. 0 skips it.");
+cvar_t r_mapready_predict = CVARFD("r_mapready_predict", "4", CVAR_ARCHIVE, "Extra seconds (0 to 10) at map start to prepare graphics effects ahead of time and avoid stutter. 0 skips it.");
+cvar_t r_mapready_budget = CVARFD("r_mapready_budget", "6", CVAR_ARCHIVE, "Seconds (0 to 10) at map start to load models, images and shaders so play is smooth.");
 static struct
 {
 	qboolean observing, warming, invalidated, budgethit, overflow, trace, routepriority;

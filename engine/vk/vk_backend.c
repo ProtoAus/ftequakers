@@ -59,8 +59,7 @@ static unsigned int vk_usedynamicstaging;
 cvar_t vk_prop_cache = CVARD("vk_prop_cache", "1", "Cache immutable Source baked prop colours in coherent GPU-local vertex buffers when supported. Set 0 to stream them each draw.");
 cvar_t vk_rigid_props = CVARD("vk_rigid_props", "0", "Experimental: instance adjacent opaque Source props with resident RGBA8 light. Off by default.");
 //FTESurf Patch 2184: on, as GL, which draws every Source light with rtlight#SOURCERT; it also carries P2171's Strata term
-cvar_t vk_source_rt_basis = CVARFD("vk_source_rt_basis", "1", CVAR_NOTFROMSERVER,
-	"Source realtime lights: evaluate OpenGL's world-space lighting basis (rtlight#SOURCERT), with Strata's specular-only term (Patch 2184). 0: Vulkan's older basis, without that term.");
+cvar_t vk_source_rt_basis = CVARFD("vk_source_rt_basis", "1", CVAR_NOTFROMSERVER, "Vulkan only: match OpenGL lighting for Source realtime lights. 0 uses the older look.");
 #define VK_RIGID_PROGRAM "vmt/vertexlit_inst"
 #define VK_RIGID_BATCH 32 // std140 array count in vertexlit.glsl
 static float vk_rigid_mvp[16];

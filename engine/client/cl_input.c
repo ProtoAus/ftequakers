@@ -1410,7 +1410,25 @@ cvar_t	cl_movespeedkey = CVAR("cl_movespeedkey","2.0");
 //the last free one, so this is opt-in: default 0 means every other game on
 //this engine sees exactly the byte it saw before.
 cvar_t	in_speedbutton	= CVARFD("in_speedbutton", "0", CVAR_ARCHIVE, "Make +speed also set usercmd button bit 7 (QC's .button8), so server-side movement code can see the run/walk key. Off by default because it collides with +button8 for mods that use it.");
-cvar_t	cl_noclipsmooth = CVARFD("cl_noclipsmooth", "1", CVAR_ARCHIVE, "Ease into and out of noclip movement, turns and speed changes on supported servers. 0 keeps classic noclip.");
+cvar_t	cl_noclipsmooth = CVARFD("cl_noclipsmooth", "1", CVAR_ARCHIVE, "Smooth noclip: speeds up, slows down and turns gradually instead of instantly. 0 classic snappy noclip, 1 smooth.");
+//FTESurf Patch 2301: how heavy smooth noclip feels, sent as userinfo ncsmooth (the server moves you with it).
+static void QDECL CL_NoclipSmoothTime_Changed(cvar_t *var, char *oldvalue)
+{
+	char val[32];
+	float v = var->value;
+	if (!(v > 0))
+		v = 250;
+	Q_snprintfz(val, sizeof(val), "%g", bound(50, v, 1500));
+	CL_SetInfo(0, "ncsmooth", val);
+}
+cvar_t	cl_noclipsmooth_time = CVARFCD("cl_noclipsmooth_time", "250", CVAR_ARCHIVE, CL_NoclipSmoothTime_Changed, "How heavy smooth noclip feels: milliseconds to reach full speed or to stop. From 50 (snappy) to 1500 (very floaty).");
+// The constant this client predicts with: its own ncsmooth where the server advertises *ncsmooth, else 0 (0.055 s).
+float CL_NoclipSmoothTau(void)
+{
+	if (!*InfoBuf_ValueForKey(&cl.serverinfo, "*ncsmooth"))
+		return 0;
+	return PM_NoclipSmoothTau(InfoBuf_ValueForKey(&cls.userinfo[0], "ncsmooth"));
+}
 
 cvar_t	cl_yawspeed = CVAR("cl_yawspeed","140");
 static cvar_t cl_yawspeed2 = CVARFD("cl_yawspeed2", "140", CVAR_ARCHIVE, "Turn speed in degrees per second for +left2 and +right2. The second pair takes priority while in use; the two speeds do not add.");

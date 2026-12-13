@@ -131,7 +131,7 @@ static cvar_t		con_window_titlepad = CVARD("con_window_titlepad", "0", "Padding 
 static cvar_t		con_scrollwidth = CVARD("con_scrollwidth", "8", "Width of the console window's scrollbar, in virtual pixels.");
 /*FTESurf Patch 1647: Lex, "give the UI of the console a little bit of padding? it's very tight, and I want it
   to look a bit cleaner like the kitty terminal". Engine defaults keep the old window; FTESurf's default.cfg opts in.*/
-static cvar_t		con_completion_padding = CVARD("con_completion_padding", "0", "FTESurf Patch 1662. Room round the completion list, in virtual pixels: the gap between the typing line (or a window's bottom edge) and the list, the text's inset from the list's left and right edges, and half of it above and below the rows. The text stays lined up with the typing line; the box grows outward. 0 is the old flush list.");
+static cvar_t		con_completion_padding = CVARD("con_completion_padding", "0", "Extra space in pixels around the console completion list. 0 for none.");
 static cvar_t		con_window_padding = CVARD("con_window_padding", "0", "Space between the console window's edges and its text, in virtual pixels: left, right (inside the scrollbar), under the title bar and above the bottom edge. A gap and a hairline also separate the log from the typing line.");
 static cvar_t		con_window_alpha = CVARD("con_window_alpha", "0.8", "Opacity of the console window's background while it has focus (0.625 of it when it does not).");
 static cvar_t		con_window_clean = CVARD("con_window_clean", "0", "1: a quieter console window -- the title in soft grey instead of the highlight colour, a small close mark, a hairline border and a slim scrollbar thumb.");

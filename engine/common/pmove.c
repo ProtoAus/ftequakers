@@ -46,7 +46,7 @@ vec3_t		forward, right, up;
 void PM_NoclipStep(vec3_t direction, float speed, float dt)
 {
 	vec3_t target, delta;
-	float response;
+	float response, tau;
 	qboolean has_direction = VectorNormalize(direction) > 0;
 
 	if (has_direction)
@@ -65,16 +65,33 @@ void PM_NoclipStep(vec3_t direction, float speed, float dt)
 	// Integrate the exponential, not just its end velocity. This makes a
 	// constant input independent of how the command was split into ticks.
 	// 55 ms time constant: 90% in 127 ms, a full reversal crosses zero in 38 ms.
+	// FTESurf Patch 2301: the player's own constant (userinfo ncsmooth, movevars.noclipsmoothtau) where the
+	// server advertises *ncsmooth; both ends read the same userinfo text, so prediction agrees.
 	if (dt <= 0)
 		return;
-	response = 1 - expf(-dt / 0.055f);
+	tau = movevars.noclipsmoothtau > 0 ? movevars.noclipsmoothtau : 0.055f;
+	response = 1 - expf(-dt / tau);
 	VectorSubtract(pmove.velocity, target, delta);
 	VectorMA(pmove.origin, dt, target, pmove.origin);
-	VectorMA(pmove.origin, 0.055f * response, delta, pmove.origin);
+	VectorMA(pmove.origin, tau * response, delta, pmove.origin);
 	VectorMA(target, 1 - response, delta, pmove.velocity);
 	// Stop the coast once it's smaller than the snapshot's velocity precision.
 	if (!has_direction && DotProduct(pmove.velocity, pmove.velocity) < 0.125f * 0.125f)
 		VectorClear(pmove.velocity);
+}
+
+// FTESurf Patch 2301: cl_noclipsmooth_time as sent in userinfo "ncsmooth": milliseconds to reach 90% of the
+// target speed (or to lose 90% of it), 50..1500. The exponential's time constant is that over ln 10.
+float PM_NoclipSmoothTau(const char *ms)
+{
+	float v;
+	if (!ms || !*ms)
+		return 0;
+	v = atof(ms);
+	if (!(v > 0))	//NaN fails it
+		return 0;
+	v = bound(50, v, 1500);
+	return (v / 1000.0f) / 2.302585093f;
 }
 
 qboolean PM_ApplyPreInput(playermove_t *move, const pmpreinput_t *input)

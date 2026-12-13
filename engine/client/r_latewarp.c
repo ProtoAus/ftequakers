@@ -5,25 +5,13 @@
 #include "shader.h"
 #include "r_latewarp.h"
 
-static cvar_t r_latewarp = CVARFD("r_latewarp", "0", CVAR_ARCHIVE|CVAR_NOTFROMSERVER,
-	"FTESurf Patch 1914: late camera warp (OpenGL). Just before each buffer swap the mouse is read again and the finished 3D "
-	"picture is turned to that newer angle, with the HUD and the viewmodel left where they are, so what you see is up to a "
-	"frame's render time fresher. Display only: does not change input or movement. Stands aside in menus and wherever the mouse "
-	"does not turn the view. Recorded runs must declare it. r_latewarp_stats reports what it did.\n"
-	"2 (Wayland OpenGL): a presenter thread shows the newest frame re-turned to the mouse at "
-	"the display's refresh rate, however fast the game draws; elsewhere 2 acts as 1.");
-static cvar_t r_latewarp_max = CVARFD("r_latewarp_max", "6", CVAR_ARCHIVE|CVAR_NOTFROMSERVER,
-	"FTESurf Patch 1914: the largest turn in degrees one warp applies; a bigger pending turn is applied this far and the next frame draws the rest.");
+static cvar_t r_latewarp = CVARFD("r_latewarp", "0", CVAR_ARCHIVE|CVAR_NOTFROMSERVER, "OpenGL only. Re-reads the mouse just before showing each frame to cut view lag; display only. 0 off, 1 on, 2 (Wayland) show frames at the display refresh rate.");
+static cvar_t r_latewarp_max = CVARFD("r_latewarp_max", "6", CVAR_ARCHIVE|CVAR_NOTFROMSERVER, "Largest view turn in degrees r_latewarp applies in one frame.");
 static cvar_t r_latewarp_overscan = CVARFD("r_latewarp_overscan", "0", CVAR_ARCHIVE|CVAR_NOTFROMSERVER,
 	"Mode 2 (Wayland OpenGL): render this percent of the screen's width/height extra on EACH edge (0-25). The visible FOV and HUD stay the same. More margin reduces edge smearing but costs GPU time.");
-static cvar_t r_latewarp_viewmodel = CVARFD("r_latewarp_viewmodel", "1", CVAR_ARCHIVE|CVAR_NOTFROMSERVER,
-	"FTESurf Patch 1914: 1 keeps the viewmodel where it was drawn while the world turns under it (it turns with the camera in the game too). 0 turns everything.");
-static cvar_t r_latewarp_debugspin = CVARFD("r_latewarp_debugspin", "0", CVAR_NOTFROMSERVER,
-	"FTESurf Patch 1928, for tests: r_latewarp 2 feeds this many degrees of yaw a second through its own mouse path, as a "
-	"mouse turning steadily would, so a rig with no mouse sees the display-rate warp and the game turn together.");
-static cvar_t r_latewarp_vsync = CVARFD("r_latewarp_vsync", "1", CVAR_ARCHIVE|CVAR_NOTFROMSERVER,
-	"FTESurf Patch 1928: r_latewarp 2's presenter shows one picture each time the compositor asks for one (1: the display's "
-	"refresh, or with adaptive sync as fast as it can up to the maximum; 0: do not wait for callbacks). Read when it starts.");
+static cvar_t r_latewarp_viewmodel = CVARFD("r_latewarp_viewmodel", "1", CVAR_ARCHIVE|CVAR_NOTFROMSERVER, "With r_latewarp, 1 keeps your weapon in place while the world turns, 0 turns everything.");
+static cvar_t r_latewarp_debugspin = CVARFD("r_latewarp_debugspin", "0", CVAR_NOTFROMSERVER, "Testing: degrees per second of fake view turn for r_latewarp 2.");
+static cvar_t r_latewarp_vsync = CVARFD("r_latewarp_vsync", "1", CVAR_ARCHIVE|CVAR_NOTFROMSERVER, "For r_latewarp 2: 1 show a picture each display refresh, 0 do not wait. Applied when it starts.");
 static cvar_t r_latewarp_cap = CVARFD("r_latewarp_cap", "0", CVAR_ARCHIVE|CVAR_NOTFROMSERVER,
 	"Mode 2 (Wayland OpenGL): maximum presenter FPS, independent of cl_maxfps. 0 disables this cap. "
 	"Use with r_latewarp_vsync 0 to pace by this cap alone; with 1, also wait for the compositor. Changes live.");
@@ -44,19 +32,11 @@ static void LW_Shot_f(void)
 		Q_snprintfz(name, sizeof(name), "screenshots/latewarp2_%u.png", (unsigned int)(Sys_DoubleTime()*1000));
 	latewarp2_shot(name);
 }
-static cvar_t r_latewarp_pos = CVARFD("r_latewarp_pos", "0", CVAR_ARCHIVE|CVAR_NOTFROMSERVER,
-	"FTESurf Patch 1937, experimental: r_latewarp 2 also moves the picture with you between frames -- each frame is lifted into "
-	"3D by its depth and drawn again from where your velocity has carried the eye since the frame began. Edges the frame never "
-	"saw stretch. The viewmodel and HUD stay put.");
-static cvar_t r_latewarp_posmax = CVARFD("r_latewarp_posmax", "64", CVAR_ARCHIVE|CVAR_NOTFROMSERVER,
-	"FTESurf Patch 1937: the farthest r_latewarp_pos carries the eye past the frame it shows, in units (a hitch stops there).");
-static cvar_t r_latewarp_posgrid = CVARFD("r_latewarp_posgrid", "8", CVAR_ARCHIVE|CVAR_NOTFROMSERVER,
-	"FTESurf Patch 1937: r_latewarp_pos's mesh, one vertex every this many pixels (2-32; smaller follows edges closer and costs more).");
-static cvar_t r_latewarp_debugmove = CVARFD("r_latewarp_debugmove", "", CVAR_NOTFROMSERVER,
-	"FTESurf Patch 1937, for tests: \"x y z\" world units; r_latewarp_pos shows every frame from that far past where it was "
-	"drawn instead of extrapolating, so a shot can be compared with a frame drawn from there (setpos).");
-static cvar_t r_latewarp_debugturn = CVARFD("r_latewarp_debugturn", "", CVAR_NOTFROMSERVER,
-	"FTESurf Patch 1914, for tests: \"yaw pitch\" in degrees added to every frame that may warp, so a rig with no mouse can see the warp act. Empty: none.");
+static cvar_t r_latewarp_pos = CVARFD("r_latewarp_pos", "0", CVAR_ARCHIVE|CVAR_NOTFROMSERVER, "Experimental: r_latewarp 2 also shifts the picture to follow your movement between frames. 0 off, 1 on.");
+static cvar_t r_latewarp_posmax = CVARFD("r_latewarp_posmax", "64", CVAR_ARCHIVE|CVAR_NOTFROMSERVER, "Farthest in units r_latewarp_pos moves the view past the last frame.");
+static cvar_t r_latewarp_posgrid = CVARFD("r_latewarp_posgrid", "8", CVAR_ARCHIVE|CVAR_NOTFROMSERVER, "Detail of r_latewarp_pos in pixels per point, from 2 to 32. Smaller is more exact but slower.");
+static cvar_t r_latewarp_debugmove = CVARFD("r_latewarp_debugmove", "", CVAR_NOTFROMSERVER, "Testing: fixed offset as x y z units for r_latewarp_pos.");
+static cvar_t r_latewarp_debugturn = CVARFD("r_latewarp_debugturn", "", CVAR_NOTFROMSERVER, "Testing: extra view turn as yaw pitch degrees added to every frame. Empty for none.");
 
 void (*latewarp_pumpinput)(void);
 extern unsigned int r2d_be_flags;
@@ -123,12 +103,9 @@ static qboolean LW_RunRecording(void)
 /*FTESurf Patch 1938: the r_latewarp in force. While a run records it is the one latched at the run's start, and only once
   that run's csprogs acknowledged writing it into the .view header (the latewarp_runack global, which only CSQC can set:
   the engine clears it at every run edge, an old csprogs has none). A change mid-run takes effect at the next run.*/
-static cvar_t r_latewarp_runmode = CVARFD("r_latewarp_runmode", "0", CVAR_NOSET|CVAR_NOTFROMSERVER,
-	"FTESurf Patch 1938, read-only: the r_latewarp latched at the start of the run being recorded (the .view header's).");
-static cvar_t r_latewarp_runmax = CVARFD("r_latewarp_runmax", "0", CVAR_NOSET|CVAR_NOTFROMSERVER,
-	"FTESurf Patch 1938, read-only: the r_latewarp_max latched with it.");
-static cvar_t r_latewarp_runpos = CVARFD("r_latewarp_runpos", "0", CVAR_NOSET|CVAR_NOTFROMSERVER,
-	"FTESurf Patch 1938, read-only: 1 if r_latewarp_pos was latched on with r_latewarp 2.");
+static cvar_t r_latewarp_runmode = CVARFD("r_latewarp_runmode", "0", CVAR_NOSET|CVAR_NOTFROMSERVER, "Set by the game; leave it alone. The r_latewarp value when the recorded run started.");
+static cvar_t r_latewarp_runmax = CVARFD("r_latewarp_runmax", "0", CVAR_NOSET|CVAR_NOTFROMSERVER, "Set by the game; leave it alone. The r_latewarp_max value when the recorded run started.");
+static cvar_t r_latewarp_runpos = CVARFD("r_latewarp_runpos", "0", CVAR_NOSET|CVAR_NOTFROMSERVER, "Set by the game; leave it alone. Whether r_latewarp_pos was on when the recorded run started.");
 static struct
 {
 	qboolean recording;		//the stat, as of the last latch
@@ -751,8 +728,8 @@ void LateWarp_Init(void)
 	Cvar_Register(&r_latewarp_posmax, LW_CVARGROUP);
 	Cvar_Register(&r_latewarp_posgrid, LW_CVARGROUP);
 	Cvar_Register(&r_latewarp_debugmove, LW_CVARGROUP);
-	Cmd_AddCommandD("r_latewarp_shot", LW_Shot_f, "FTESurf Patch 1928: save the next picture r_latewarp 2's presenter shows, warp included, to the named file (default screenshots/latewarp2_<ms>.png).");
-	Cmd_AddCommandD("r_latewarp_stats", LW_Stats_f, "FTESurf Patch 1914: what r_latewarp did since the last reset: frames warped, why it stood aside, how far it turned, how long from the mouse read to the swap. \"reset\" starts again.");
+	Cmd_AddCommandD("r_latewarp_shot", LW_Shot_f, "Save the next picture r_latewarp 2 shows to a file. Optional name: <file>.");
+	Cmd_AddCommandD("r_latewarp_stats", LW_Stats_f, "Show what r_latewarp did since the last reset. Use reset to start again.");
 	lwstats.since = Sys_DoubleTime();
 }
 #endif

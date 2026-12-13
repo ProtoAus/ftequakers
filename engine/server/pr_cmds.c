@@ -52,9 +52,9 @@ int PR_CSQC_BuiltinValid(const char *name, int num);
 
 /*cvars for the gamecode only*/
 cvar_t	nomonsters = CVAR("nomonsters", "0");
-static cvar_t pr_gc_alloctrigger = CVARFD("pr_gc_alloctrigger", "131072", CVAR_NOSAVE, "FTESurf P2080: ...or once this many temp strings are new since the last one (honest: ~65,000 between collections). 0: off. Read when the progs load.");
+static cvar_t pr_gc_alloctrigger = CVARFD("pr_gc_alloctrigger", "131072", CVAR_NOSAVE, "Debug: game script memory cleanup starts after this many new strings. 0 off. Applies when the game loads.");
 qcgcstats_t sv_qcgcstats;	//FTESurf P2080: qclib keeps it (SV_PauseReads, SV_ClientQCAdmit)
-static cvar_t pr_gc_bytetrigger = CVARFD("pr_gc_bytetrigger", "16777216", CVAR_NOSAVE, "FTESurf P2080: the server VM also starts a tempstring collection once this many bytes of temp strings are new since the last one (honest play: 0.7-1.65 MB between collections). 0: count trigger only. Read when the progs load.");
+static cvar_t pr_gc_bytetrigger = CVARFD("pr_gc_bytetrigger", "16777216", CVAR_NOSAVE, "Debug: server script memory cleanup starts after this many bytes of new strings. 0 off. Applies when the game loads.");
 cvar_t	gamecfg = CVAR("gamecfg", "0");
 cvar_t	scratch1 = CVAR("scratch1", "0");
 cvar_t	scratch2 = CVAR("scratch2", "0");

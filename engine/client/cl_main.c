@@ -65,14 +65,14 @@ cvar_t	cl_disconnectreason = CVARAFD("_cl_disconnectreason", "", /*q3*/"com_erro
 cvar_t	cl_pure		= CVARD("cl_pure", "0", "0=standard quake rules.\n1=clients should prefer files within packages present on the server.\n2=clients should use *only* files within packages present on the server.\nDue to quake 1.01/1.06 differences, a setting of 2 is only reliable with total conversions.\nIf sv_pure is set, the client will prefer the highest value set.");
 cvar_t	cl_sbar		= CVARFC("cl_sbar", "0", CVAR_ARCHIVE, CL_Sbar_Callback);
 cvar_t	cl_hudswap	= CVARF("cl_hudswap", "0", CVAR_ARCHIVE);
-cvar_t	cl_maxfps	= CVARFD("cl_maxfps", "250", CVAR_ARCHIVE, "Sets the maximum allowed framerate. If you're using vsync or want to uncap framerates entirely then you should probably set this to 0. Set cl_yieldcpu 0 if you're trying to benchmark. While playing with the Source movement module (focused, not spectating, or during your own run), a cap under its tick rate (1/pm_ticrate: 66.67 surf, 100 bhop) is raised to it (FTESurf Patch 1472, 2290), unless the server runs sv_cheats 1 (Patch 1936); with cl_tickinput on a server that allows it (Patch 2275: one command per tick at any frame rate) the floor is 10.");
+cvar_t	cl_maxfps	= CVARFD("cl_maxfps", "250", CVAR_ARCHIVE, "Highest frame rate allowed. 0 means no limit (good with vsync). While running a map it is raised to the game tick rate unless cheats are on.");
 //nettest: set to 1 by the engine when the user launched STRAIGHT into a game (+connect / +map / a demo) so
 //MenuQC's m_init can SKIP the menu backdrop (whose own `map` would otherwise clobber the launch command).
 //Must be a REGISTERED cvar (not a Cvar_Get/USERCREATED one) so it survives the post-CL_Init usercreated-cvar
 //reset; CVAR_NOSAVE keeps it out of config.cfg.
 cvar_t	cl_launchintogame = CVARFD("cl_launchintogame", "0", CVAR_NOSAVE|CVAR_NORESET, "Engine-set: 1 when launched with a +connect/+map/demo command-line so the mod menu can skip its backdrop.");
 static cvar_t	cl_maxfps_slop	= CVARFD("cl_maxfps_slop", "3", CVAR_ARCHIVE, "If a frame is delayed (eg because of poor system timer precision), this is how much sooner to pretend the frame happened (in milliseconds). If it is set too low then the average framerate will drop below the target, while too high may result in excessively fast frames.");
-static cvar_t	cl_idlefps	= CVARAFD("cl_idlefps", "60", "cl_maxidlefps"/*dp*/, CVAR_ARCHIVE, "This is the maximum framerate to attain while idle/paused/unfocused. During your own run (from its start zone) with the Source movement module it is never under the tick rate (66.67 surf, 100 bhop), unless the server runs sv_cheats 1 (FTESurf Patch 1936, 2290).");
+static cvar_t	cl_idlefps	= CVARAFD("cl_idlefps", "60", "cl_maxidlefps"/*dp*/, CVAR_ARCHIVE, "Highest frame rate while paused or the window is not focused. During your own run it is never below the tick rate.");
 cvar_t	cl_yieldcpu = CVARFD("cl_yieldcpu", "1", CVAR_ARCHIVE, "Attempt to yield between frames. This can resolve issues with certain drivers and background software, but can mean less consistant frame times. Will reduce power consumption/heat generation so should be set on laptops or similar (over-hot/battery powered) devices.");
 cvar_t	cl_nopext	= CVARF("cl_nopext", "0", CVAR_ARCHIVE);
 static cvar_t	cl_pext_mask = CVAR("cl_pext_mask", "0xffffffff");
@@ -150,7 +150,7 @@ static cvar_t cl_verify_urischeme = CVARAFD("cl_verify_urischeme", "0", "cl_veri
 //one-shot reload after a map's first drawn frame costs a FULL re-parse of every
 //live shader (~633ms on a 197-material map) to correct a handful of water
 //shaders.  Default 1 keeps the water fix; 0 trades it for the load time.
-cvar_t r_shader_reload_afterframe = CVARD("r_shader_reload_afterframe", "0", "Re-finalise shaders once, after a map's first rendered frame: a full shader re-parse per map load, a hitch in play (see developer 1's `shaders NNNms` lines). Once a fix for water that connected see-through; FTESurf Patch 1267 measured it changing no shader at all, so it is off. 1 brings it back.");
+cvar_t r_shader_reload_afterframe = CVARD("r_shader_reload_afterframe", "0", "Reload shaders once after the first frame of a map. Can cause a hitch, so normally off. 0 off, 1 on.");
 #ifdef LOADERTHREAD
 static cvar_t cl_upload_budget_ms = CVARD("cl_upload_budget_ms", "4", "Client per-frame main-thread loader budget in milliseconds (0: drain as before; one job can exceed it).");
 #endif
@@ -262,7 +262,7 @@ cvar_t  cl_gunanglez			= CVAR("cl_gunanglez", "0");
 
 cvar_t	cl_proxyaddr			= CVAR("cl_proxyaddr", "");
 cvar_t	cl_sendguid				= CVARD("cl_sendguid", "", "Send a randomly generated 'globally unique' id to servers, which can be used by servers for score rankings and stuff. Different servers will see different guids. Delete the 'qkey' file in order to appear as a different user.\nIf set to 2, all servers will see the same guid. Be warned that this can show other people the guid that you're using.");
-cvar_t	cl_download_threaded	= CVARFD("cl_download_threaded", "1", CVAR_NOTFROMSERVER|CVAR_ARCHIVE, "FTESurf Patch 1114: map and file downloads run on a download thread rather than being polled each frame (whose DNS lookup and TLS handshake could stall a frame). 0 polls them as before.");
+cvar_t	cl_download_threaded	= CVARFD("cl_download_threaded", "1", CVAR_NOTFROMSERVER|CVAR_ARCHIVE, "Download maps and files in the background so the game does not hitch. 0 off, 1 on.");
 cvar_t	cl_downloads			= CVARAFD("cl_downloads", "1", /*q3*/"cl_allowDownload", CVAR_NOTFROMSERVER|CVAR_ARCHIVE, "Allows you to block all automatic downloads.");
 cvar_t	cl_download_csprogs		= CVARFD("cl_download_csprogs", "1", CVAR_NOTFROMSERVER|CVAR_ARCHIVE, "Download updated client gamecode if available. Warning: If you clear this to avoid downloading vm code, you should also clear cl_download_packages.");
 //ftesurf (P282): two halves of "why did my HUD vanish".  Both default OFF so a
@@ -271,19 +271,19 @@ cvar_t	cl_download_csprogs		= CVARFD("cl_download_csprogs", "1", CVAR_NOTFROMSER
 //curiosity.  csqc_warnfail must stay 0 by default because a plain QuakeWorld
 //server legitimately advertises no csprogs, and erroring on every one of those
 //would be noise on somebody else's game.
-cvar_t	csqc_warnfail			= CVARFD("csqc_warnfail", "0", CVAR_NOTFROMSERVER|CVAR_ARCHIVE, "ftesurf (P282): print one line naming WHY the client gamecode did not start, instead of silently falling back to the engine status bar. Off by default because a server with no csqc is normal.");
-cvar_t	cl_download_csprogs_selfheal = CVARFD("cl_download_csprogs_selfheal", "0", CVAR_NOTFROMSERVER|CVAR_ARCHIVE, "ftesurf (P282): if the cached csprogsvers/<crc>.dat does not match what the server advertises, delete it and re-download ONCE rather than re-validating the same bad bytes forever. A second failure aborts with an actionable message instead of losing the HUD. QuakeWorld only -- the NetQuake path has had this since Patch 30.");
+cvar_t	csqc_warnfail			= CVARFD("csqc_warnfail", "0", CVAR_NOTFROMSERVER|CVAR_ARCHIVE, "Print a message when the server's client-side game code fails to start. 0 off, 1 on.");
+cvar_t	cl_download_csprogs_selfheal = CVARFD("cl_download_csprogs_selfheal", "0", CVAR_NOTFROMSERVER|CVAR_ARCHIVE, "If the saved client game code does not match the server's, delete it and download it again once. 0 off, 1 on.");
 //ftesurf (P284): the client half of fs_automount. Off by default = today's
 //behaviour exactly, which is that a joining player never mounts the map's
 //dependency pack and gets an untextured map even though they own the game.
-cvar_t	cl_automount			= CVARFD("cl_automount", "0", CVAR_ARCHIVE, "ftesurf (P284): when CONNECTING to someone else's server, mount the joined map's extra asset pack from data/mapdeps.txt, the same way starting the map locally does. Without this, a map whose materials live in another Steam game loads untextured for every connecting player. No effect on a listen server, where SV_Map_f has already done it.");
+cvar_t	cl_automount			= CVARFD("cl_automount", "0", CVAR_ARCHIVE, "When joining a server, load the map's extra asset pack so textures from other games show up. 0 off, 1 on.");
 //ftesurf (P285): the client decides whether to start CSQC as soon as the modellist
 //is complete, but the server's *csprogs key arrives as a fullserverinfo STUFFTEXT
 //that runs a frame later -- so whether the client game loads is a race, nothing
 //retries it, and losing it costs the whole map's HUD. Measured: "" at the decision
 //point, "0x60a5a738" two seconds afterwards, same connection. Seconds to wait when
 //the key is absent; 0 = off = the old race.
-cvar_t	cl_csqc_waitforserverinfo = CVARFD("cl_csqc_waitforserverinfo", "0", CVAR_ARCHIVE, "ftesurf (P285): wait up to this many seconds for the server's *csprogs serverinfo key before concluding it has no client gamecode. Costs a connecting player this long, once, on a server that genuinely has none. 0 restores the race.");
+cvar_t	cl_csqc_waitforserverinfo = CVARFD("cl_csqc_waitforserverinfo", "0", CVAR_ARCHIVE, "Seconds to wait for the server to announce its client game code when joining. 0 does not wait.");
 cvar_t	cl_download_redirection	= CVARFD("cl_download_redirection", "2", CVAR_NOTFROMSERVER|CVAR_ARCHIVE, "Follow download redirection to download packages instead of individual files. Also allows the server to send nearly arbitary download commands.\n2: allows redirection only to named packages files (and demos/*.mvd), which is a bit safer.");
 cvar_t	cl_download_packages	= CVARFD("cl_download_packages", "1", CVAR_NOTFROMSERVER, "0=Do not download packages simply because the server is using them. 1=Download and load packages as needed (does not affect games which do not use this package). 2=Do download and install permanently (use with caution!)");
 cvar_t	requiredownloads		= CVARAFD("cl_download_wait", "1", /*old*/"requiredownloads", CVAR_ARCHIVE, "0=join the game before downloads have even finished (might be laggy). 1=wait for all downloads to complete before joining.");
@@ -6315,8 +6315,10 @@ void CL_Init (void)
 	Cvar_Register (&cl_movespeedkey, cl_inputgroup);
 	Cvar_Register (&in_speedbutton, cl_inputgroup);	//FTESurf
 	{
-		extern cvar_t cl_noclipsmooth;
+		extern cvar_t cl_noclipsmooth, cl_noclipsmooth_time;
 		Cvar_Register(&cl_noclipsmooth, cl_inputgroup);
+		Cvar_Register(&cl_noclipsmooth_time, cl_inputgroup);	//FTESurf Patch 2301
+		CL_SetInfo(0, "ncsmooth", va("%g", bound(50, cl_noclipsmooth_time.value > 0 ? cl_noclipsmooth_time.value : 250, 1500)));
 	}
 	Cvar_Register (&cl_yawspeed, cl_inputgroup);
 	Cvar_Register (&cl_pitchspeed, cl_inputgroup);

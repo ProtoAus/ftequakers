@@ -116,18 +116,18 @@ static cvar_t r_shadows_res					= CVARAFD("r_shadows_res", "2048", "r_shadows_fa
   instead: the world casts its faces turned away from the sun (Patch 1765), so a world face is never compared against
   itself, and P1912's 0.5 still let a thin line of sun through bhop_canals save 48's concave seam (0 shows none, as
   Momentum). Models keep r_shadows_bias: thin ones (a bush's branches) do meet themselves.*/
-cvar_t r_shadows_worldbias					= CVARD("r_shadows_worldbias", "0", "FTESurf Patch 1918: the sun cascades' depth bias, in world units, for world surfaces (models use r_shadows_bias). The world casts its faces turned away from the sun, so 0 shows no acne, and any bias lets sun through concave seams.");
+cvar_t r_shadows_worldbias					= CVARD("r_shadows_worldbias", "0", "Shadow fine-tuning for the map itself. Leave it alone; higher can let sun leak through corners.");
 cvar_t r_shadows_bias						= CVARD("r_shadows_bias", "0.5", "r_shadows 2 shadow depth bias in world units. Lower = shadows hug contact points and corners tighter (2 let sun through concave seams); higher = kills acne on steep surfaces and thin models.");
 //nettest: contact-shadow gap fade (consumed in glsl sys/pcf.h FAKESHADOWS path).  The single
 //global ortho shadow map has no world occluder, so a caster on an upper floor leaks its shadow
 //onto the floor below.  This keeps a receiver shadowed only where its occluder is within this
 //fraction of the ortho depth ([0,1] = 2*r_shadows_distance qu; 0.06 ~= 123 qu at distance 1024).
 //Higher = shadows reach further (more leak); lower = tighter contact-only; 0 disables the fade.
-cvar_t r_shadows_color						= CVARD("r_shadows_color", "0.5 0.5 0.5", "FTESurf Patch 1732: what a fully shadowed pixel is multiplied by under r_shadows 2 on Source surfaces (Source shadow_control's colour; the game sets it per map). 0.5 0.5 0.5 = the classic half.");
-cvar_t r_shadows_sunlm						= CVARD("r_shadows_sunlm", "0 0 0", "FTESurf Patch 1781: the sun's intensity in lightmap units on a map whose lightmap carries a baked direct-sun page (the hl2 plugin sets it on a Strata map; mod->sunvisdata): with the cascades live the vmt world shaders take that page out and add this sun under the cascades. 0 0 0 = keep the bake.");
-cvar_t r_shadows_sundir					= CVARD("r_shadows_sundir", "0 0 -1", "FTESurf Patch 1781: the direction the sun's light travels as the map's lightmap was baked with it (set with r_shadows_sunlm by the hl2 plugin): the live sun's N.L.");
-cvar_t r_shadows_vhvsun					= CVARD("r_shadows_vhvsun", "0 0 0", "FTESurf Patch 1780: on a Strata map, the linear sun a static prop's baked vertex light gains per unit of its .vhv alpha (Strata bakes the sun's direct share there for its cascades to shadow), added where the cascades leave it lit. 0 0 0 = none. The game sets it per map (vbsp_vhvsun x light_environment's sun).");
-cvar_t r_shadows_sunfloor					= CVARD("r_shadows_sunfloor", "0 0 0", "FTESurf Patch 1732: on a map whose lightmap already holds the sun's shadows (Strata env_cascade_light), the lightmap level (sRGB) a dynamic shadow brings a sunlit texel down to -- the sky's ambient share; baked shade below it is left alone. 0 0 0 = off: shadows multiply by r_shadows_color. The game sets it per map.");
+cvar_t r_shadows_color						= CVARD("r_shadows_color", "0.5 0.5 0.5", "How dark shadows are, as red green blue from 0 to 1. Set by the game per map.");
+cvar_t r_shadows_sunlm						= CVARD("r_shadows_sunlm", "0 0 0", "Set by the game; leave it alone. Remembers the map's sun brightness for shadows.");
+cvar_t r_shadows_sundir					= CVARD("r_shadows_sundir", "0 0 -1", "Set by the game; leave it alone. Remembers the map's sun direction.");
+cvar_t r_shadows_vhvsun					= CVARD("r_shadows_vhvsun", "0 0 0", "Set by the game; leave it alone. Remembers how much sun light props get.");
+cvar_t r_shadows_sunfloor					= CVARD("r_shadows_sunfloor", "0 0 0", "Set by the game; leave it alone. Remembers the lightest shadow level for the map.");
 static cvar_t r_shadows_cascade_authored = CVARD("r_shadows_cascade_authored", "0", "Set per map by the game when a Source cascade and its baked environment light are authored, even with black ambient.");
 //FTESurf Patch 2230: a map whose lightmap the cascades take the sun out of -- Strata's env_cascade_light (the game's
 //r_shadows_sunfloor) or a baked direct-sun page (the plugin's r_shadows_sunlm). There the world casts and no long throw
@@ -150,7 +150,7 @@ cvar_t r_shadows_throwfade					= CVARFD("r_shadows_throwfade", "0.06", CVAR_SHAD
 //than the cutoff -- i.e. it is lit by a lamp / in shade, so the sun is not its shadow-caster.  Compares
 //dot(toward-dominant-light, toward-sun): ~1 = sunlit (cast), low = lamp-lit/shade (skip).  Fail-safe: no
 //deluxemap -> no dir -> treated as sunlit (still casts).  0 = off (classic: everyone casts).
-cvar_t r_shadows_caster_sunvis				= CVARD("r_shadows_caster_sunvis", "0", "r_shadows 2: a caster whose dominant baked light is more than this far (dot cutoff, 0..1) from the sun is treated as lamp-lit/in-shade and does NOT cast a sun shadow onto others. 0 = off (DEFAULT since Patch 120: it deletes a shadow and puts nothing in its place, and its single origin-relative probe flipped as a player walked or ducked). Higher = more casters excluded; needs a deluxemap (light -bspxlux).");
+cvar_t r_shadows_caster_sunvis				= CVARD("r_shadows_caster_sunvis", "0", "Shadow setting: objects lit mostly by lamps skip casting sun shadows. 0 off, higher skips more.");
 //nettest P110 (multi-direction fake shadows) --------------------------------------------------------
 //One ortho projection carries ONE parallel cast direction, so plain r_shadows 2 throws every prop's
 //shadow along the sun even when a nearby lamp is what actually lights it.  These split the depth map
@@ -192,7 +192,7 @@ static cvar_t r_shadows_slots_debug			= CVARD("r_shadows_slots_debug", "0", "Pri
 //apply only at slots == 1.  cascades == 1 is the legacy single map, bit-identical.
 //CVAR_SHADERSYSTEM for the same reason as r_shadows_slots: it sets FAKESHADOWS_COUNT (array sizes).
 #define SH_MAX_CASCADES R_SUN_MAX_CASCADES
-cvar_t r_shadows_cascades					= CVARFD("r_shadows_cascades", "4", CVAR_SHADERSYSTEM, "r_shadows 2 sun cascade count (only when r_shadows_slots is 1; FTESurf Patch 1762: default 4, and on a Source map the only atlas that runs). 1 = classic single map. 2-4 = sharp near shadows AND long range; the near cascade packs many more texels per qu than the single map. Ignored while r_shadows_slots > 1.");
+cvar_t r_shadows_cascades					= CVARFD("r_shadows_cascades", "4", CVAR_SHADERSYSTEM, "Sharpness of sun shadows. 1 single shadow map, 2 to 4 sharper near shadows with long range.");
 static cvar_t r_shadows_cascade_dist		= CVARD("r_shadows_cascade_dist", "2048", "Radius (qu) of the OUTERMOST sun cascade around the camera. Inner cascades are r_shadows_cascade_ratio smaller each; bigger = longer shadow range but each cascade covers more ground (less dense).");
 static cvar_t r_shadows_cascade_ratio		= CVARD("r_shadows_cascade_ratio", "3", "Size step between adjacent sun cascades: each inner cascade is 1/this the radius of the next one out. Higher = a tighter/denser near cascade but a bigger jump in resolution between cascades.");
 static cvar_t r_shadows_cascade_debug		= CVARD("r_shadows_cascade_debug", "0", "Print each sun cascade's radius and texel density (texels/qu) once per second. Use it to confirm the near cascade is actually denser than the single map.");
@@ -203,7 +203,7 @@ static cvar_t r_shadows_cascade_debug		= CVARD("r_shadows_cascade_debug", "0", "
 //the prop nears the lamp (the two things the ortho slots/cascades physically cannot do), while darkening
 //only (all baked lighting is preserved).  Each qualifying prop gets its own atlas cell.  slots==1 only.
 //CVAR_SHADERSYSTEM: r_shadows_propshadows(_max) set FAKESHADOWS_COUNT / FAKESHADOWS_PERSP_FIRST.
-cvar_t r_shadows_propshadows				= CVARFD("r_shadows_propshadows", "1", CVAR_SHADERSYSTEM, "r_shadows 2: props cast a PERSPECTIVE shadow from their nearest map light -- swings 360 and grows as it nears the lamp, darkening only. Needs a deluxemap (light -bspxlux) + point-light entities. Requires r_shadows_slots 1. 0 = off. (nettest ships this ON; the whole feature is inert on maps with no point lights.)");
+cvar_t r_shadows_propshadows				= CVARFD("r_shadows_propshadows", "1", CVAR_SHADERSYSTEM, "Props cast shadows from their nearest map light. 1 on, 0 off.");
 cvar_t r_shadows_propshadows_cone			= CVARD("r_shadows_propshadows_cone", "120", "Prop shadows: cone angle (degrees, full width) used by a light that does NOT set its own \"angle\"/\"_cone\" spot key. The cone is FIXED per light -- aimed by \"mangle\"/\"target\", or straight down when the light declares neither -- so projections never re-aim or re-zoom as props move through them. Narrower = sharper (the cell's pixels cover less ground) but a prop outside the cone gets no shadow.");
 cvar_t r_shadows_propshadows_switch			= CVARD("r_shadows_propshadows_switch", "2", "Prop shadows: how much brighter-per-distance a lamp must be than the one already shadowing a prop before it takes over (1 = no stickiness, switch on every tie; 2 = the challenger must score twice as high). Stops a prop's shadow snapping to a different lamp as you walk across two lamps' iso-surface.");
 //nettest: default was 13, which is actively counter-productive.  sh_propsub_budget is sized from
@@ -254,7 +254,7 @@ static cvar_t r_shadows_sunfade				= CVARD("r_shadows_sunfade", "0.25", "Seconds
 //to look right -- its sun shading is faded on the receive side instead -- so it can keep casting its
 //sun shadow onto the world indoors.  On a map with a SUNVIS bake the receiving floor erases that
 //shadow by itself; on a map without one it will not, which is the accepted trade for this being on.
-static cvar_t r_shadows_propshadows_suncast	= CVARD("r_shadows_propshadows_suncast", "1", "r_shadows 2 propshadows: 1 = a caster stays in the sun cascades even when it is indoors, so its sun shadow keeps landing on the world (its own sun form-shade and self-shadow fade out via r_shadows_sunfade instead). 0 = the Patch 120a behaviour, where an in-shade caster is dropped from the sun cascades entirely. NOTE: on a map with no SUNVIS bake nothing erases an indoor sun shadow, so 1 will stamp one on indoor floors.");
+static cvar_t r_shadows_propshadows_suncast	= CVARD("r_shadows_propshadows_suncast", "1", "Indoor props still cast sun shadows. 1 on, 0 off.");
 static cvar_t r_shadows_propshadows_suntrace	= CVARD("r_shadows_propshadows_suntrace", "1", "r_shadows 2 propshadows: classify a caster as in-shade by TRACING toward the sun when the map has no SUNVIS/deluxemap bake to answer with. Costs one extra world trace per caster per frame and needs no compile flags. 0 = old behaviour (an unbaked map cannot classify, so casters keep both a sun shadow and a lamp shadow).");
 //---------------------------------------------------------------------------------------------------
 
@@ -3154,7 +3154,7 @@ static qboolean fs_propshadowpass;	/*Patch 120: true while the PROPSHADOW atlas 
 static vec3_t  fs_sundir;			/*Phase-0: direction TOWARD the sun, for the caster sun-visibility gate*/
 //FTESurf Patch 2230: GoldSrc and Quake never shadowed a map's props; on cyberwave its 250 studio props cost 100-150 ms a
 //frame in the sun and lamp cells (and a lamp trace each). Players are the entities with a colormap (playerindex).
-static cvar_t r_shadows_casters = CVARD("r_shadows_casters", "2", "FTESurf Patch 2230: which models cast r_shadows 2 sun and lamp shadows (brush entities follow r_shadows_bmodels either way). 0 = every model. 1 = players only. 2 = automatic: players only on a GoldSrc map (GoldSrc never shadowed its props), every model elsewhere.");
+static cvar_t r_shadows_casters = CVARD("r_shadows_casters", "2", "Which models cast shadows. 0 all, 1 players only, 2 automatic by map type.");
 static qboolean Sh_CastersPlayersOnly(void)
 {
 	if (r_shadows_casters.ival == 1)
@@ -3741,16 +3741,16 @@ static void Sh_GenerateFakeShadowsAtlas(dlight_t *l, int slots, int txsize)
 //opaque world face too: one shadow mesh of the whole world, built once per map and kept on a private dlight (the
 //cascades move with the camera; the GPU clips the mesh to each cell).  Sky, water, alpha-tested, blended and nodraw
 //faces do not cast.
-static cvar_t r_shadows_cascade_res = CVARD("r_shadows_cascade_res", "4096", "FTESurf Patch 1766: the sun cascade atlas size on a Source map (the larger of this and r_shadows_res); each of its four cascades gets a quarter.");
-cvar_t r_shadows_propselfshadow = CVARD("r_shadows_propselfshadow", "1", "FTESurf Patch 1765: on a Strata cascade map (r_shadows_sunfloor set) a Source prop that casts the sun's shadow also receives the cascades, its own shadow included, as Strata's do. 0 = it does not (Patch 1732's rule, kept off cascade maps).");
-cvar_t r_shadows_worldcull = CVARD("r_shadows_worldcull", "1", "FTESurf Patch 1765: which faces of the world the sun cascades draw (r_shadows_worldcast). 1 = those turned away from the sun (default: a sunlit face never meets itself in the map), 0 = those facing it, 2 = both.");
+static cvar_t r_shadows_cascade_res = CVARD("r_shadows_cascade_res", "4096", "Sun shadow quality on Source maps, in pixels. Higher is sharper but slower.");
+cvar_t r_shadows_propselfshadow = CVARD("r_shadows_propselfshadow", "1", "Props receive their own sun shadow on some maps. 1 on, 0 off.");
+cvar_t r_shadows_worldcull = CVARD("r_shadows_worldcull", "1", "Shadow setting for map faces. 1 faces away from sun, 0 faces toward it, 2 both.");
 /*FTESurf Patch 1917: the settings under which vertexlit.glsl's live sun (Patch 1783) lights a Source model that takes the
   cascades: r_shadows 2 with cascades (not direction slots) on a cascade map, the world cast, a baked sun level to light
   with, props receiving the cascades, and r_shadows_livefold on.  gl_alias.c then folds such a model's light without the
   sun (the shader adds it per pixel under the cascades) and the shader keeps the fold's directional term -- the map's own
   lights -- where Patch 1783 took all of it out: bhop_canals' indoor barrels and cans lost the spot lights over them and
   drew flat.  The per-frame cascade state is not used: a model can be lit inside the cascade pass itself.*/
-static cvar_t r_shadows_livefold = CVARD("r_shadows_livefold", "1", "FTESurf Patch 1917: a Source model lit by the live cascade sun folds its light without the sun and keeps its other directional light (the map's lamps). 0 = the fold carries the sun and the live sun replaces its whole directional term (Patch 1783).");
+static cvar_t r_shadows_livefold = CVARD("r_shadows_livefold", "1", "Props keep map lamp lighting under live sun shadows. 1 on, 0 off.");
 static cvar_t r_shadows_worldcast;
 //FTESurf Patch 1919: the same, whatever r_shadows_livefold says -- vertexlit.glsl adds the live sun to a model that takes the
 //cascades either way, so a Source lighting state (gl_alias.c R_ModelSrcLight) must leave the sun out then
@@ -4074,8 +4074,8 @@ static void Sh_CascadeEpilogue(dlight_t *l, const vec3_t sundir, int txsize)
   (85 times a second at 170 fps).  A setting they use changing, anything else drawn into the atlas (a portal's
   cascades, r_shadows_capturecascades 0), or the eye moving r_shadows_cascadestagger_move of a cascade's radius since
   it was drawn draws it (or all) again at once.*/
-static cvar_t r_shadows_cascadestagger = CVARD("r_shadows_cascadestagger", "1", "FTESurf Patch 1883: 1 = the outer half of the main view's sun cascades are drawn one a frame in turn (each every other frame at 4 cascades), keeping their depth and matrix between; the inner half every frame. 0 = every cascade every frame, as before Patch 1883.");
-static cvar_t r_shadows_cascadestagger_move = CVARD("r_shadows_cascadestagger_move", "0.25", "FTESurf Patch 1883: the share of a kept sun cascade's radius the eye may move before it is drawn again out of turn.");
+static cvar_t r_shadows_cascadestagger = CVARD("r_shadows_cascadestagger", "1", "Redraw far sun shadows on alternate frames for speed. 1 on, 0 every frame.");
+static cvar_t r_shadows_cascadestagger_move = CVARD("r_shadows_cascadestagger_move", "0.25", "How far you can move, as a share of the shadow range, before far shadows redraw early.");
 static struct
 {
 	qboolean valid;
@@ -4101,10 +4101,10 @@ static struct
   the slot matrix is built from that same centre.  Drawn again when the window would leave the kept map, the eye has moved
   r_shadows_staticworld_drift of the depth range along the sun, a setting it uses changes, the world reloads, or r_shadows_staticworld_age
   seconds pass; at most one cascade a frame (the others draw their world into the cell as before that frame).*/
-static cvar_t r_shadows_staticworld = CVARD("r_shadows_staticworld", "192", "FTESurf Patch 1885: on a Source map with sun cascades, each cascade past r_shadows_staticworld_first keeps the world's shadow depth in a map this many texels larger on every side, and per frame copies the part under its box and draws only entities over it (the world is redrawn only when the box nears the kept map's edge). 0 = the world is drawn into every cascade every frame, as before Patch 1885. Needs GL 4.3 / ARB_copy_image.");
-static cvar_t r_shadows_staticworld_first = CVARD("r_shadows_staticworld_first", "1", "FTESurf Patch 1885: the first sun cascade (0 = the nearest) that keeps its world depth; nearer ones move too many texels a frame to gain.");
-static cvar_t r_shadows_staticworld_drift = CVARD("r_shadows_staticworld_drift", "0.0625", "FTESurf Patch 1885 (review): how far, as a fraction of a cascade's depth range, the eye may move along the sun before its kept world depth is drawn again. The kept map keeps its own depth centre and receivers pick their cascade partly by depth, so this bounds how far that choice can shift (0.0625: 1/32 of the cascade test's range).");
-static cvar_t r_shadows_staticworld_age = CVARD("r_shadows_staticworld_age", "5", "FTESurf Patch 1885: seconds a cascade's kept world depth may be used before it is drawn again regardless (0 = no limit).");
+static cvar_t r_shadows_staticworld = CVARD("r_shadows_staticworld", "192", "Speed-up that reuses map shadows between frames. 0 off, otherwise margin in pixels. Needs a modern OpenGL.");
+static cvar_t r_shadows_staticworld_first = CVARD("r_shadows_staticworld_first", "1", "First sun shadow level that reuses map shadows. 0 is the nearest.");
+static cvar_t r_shadows_staticworld_drift = CVARD("r_shadows_staticworld_drift", "0.0625", "How far you may move along the sun before reused shadows redraw. Leave it alone.");
+static cvar_t r_shadows_staticworld_age = CVARD("r_shadows_staticworld_age", "5", "Seconds reused map shadows may be kept before redrawing. 0 means no limit.");
 typedef struct
 {
 	qboolean valid;
@@ -4485,7 +4485,7 @@ static qboolean Sh_GenerateCascadeAtlas(dlight_t *l, int cascades, int txsize, i
   main view's sky room drew them again on its next frame (bhop_canals t=148-156 s: ~5% of the slowest frames).  Now a
   view inside a portal draws its cascades into shadowmap 8 and its sky room keeps its own in shadowmap 9, and the main
   view's slots, atlas and sun are restored when the portal returns (Sh_NestedViewDone), as a water capture's are.*/
-static cvar_t r_shadows_portalatlas = CVARD("r_shadows_portalatlas", "1", "FTESurf Patch 2145: 1 = a portal door's view (and its 3D sky) draws its sun cascades into shadow atlases of its own, and the main view's cascades are restored after it, so the main view keeps its own shadows (and its kept cascades) in frames that draw a portal. 0 = into the main view's atlases, as before Patch 2145: the main view's surfaces drawn after a portal sampled the portal's cascades for the rest of that frame.");
+static cvar_t r_shadows_portalatlas = CVARD("r_shadows_portalatlas", "1", "Portal views get their own shadow maps so the main view keeps its shadows. 1 on, 0 off.");
 static int Sh_PortalTree(void)	//1 = this view is a portal's far view or nested inside one
 {
 	return r_refdef.insideportal && r_shadows_portalatlas.ival;
@@ -4501,8 +4501,8 @@ static int Sh_PortalTree(void)	//1 = this view is a portal's far view or nested 
   1/r_shadows_skyroomrate seconds passed (for anything that moves in a sky room).  Depth and matrices stay a matched pair,
   so a kept cascade shadows exactly as it did the frame it was drawn; between redraws only the nested boxes' centre lags
   the sky camera by at most that fraction of the nearest one.*/
-static cvar_t r_shadows_skyroomrate = CVARD("r_shadows_skyroomrate", "10", "FTESurf Patch 1880: on a Source map with sun cascades, how many times a second at most the 3D sky room's own cascades are drawn again (they are kept, with their matrices, in an atlas of their own between); they are also drawn again when a setting they use changes or the sky camera moves r_shadows_skyroommove of the nearest cascade's radius. 0: every frame, as before Patch 1880 (the sky room then draws into the views' atlas).");
-static cvar_t r_shadows_skyroommove = CVARD("r_shadows_skyroommove", "0.125", "FTESurf Patch 1880: the share of the 3D sky room's nearest sun cascade radius its camera may move before its kept cascades are drawn again.");
+static cvar_t r_shadows_skyroomrate = CVARD("r_shadows_skyroomrate", "10", "Most times per second the 3D sky shadows redraw. 0 means every frame.");
+static cvar_t r_shadows_skyroommove = CVARD("r_shadows_skyroommove", "0.125", "How far the 3D sky camera may move before its shadows redraw, as a share of the shadow range.");
 typedef struct
 {
 	qboolean valid;
@@ -4583,7 +4583,7 @@ static void Sh_SkyroomCascades(dlight_t *l, int cascades, int txsize)
   reflection's eye is the view's mirrored under the plane, but what it shows is the world above the water around the
   real eye, which the view's concentric cascades are centred on; its own were centred under the water.  The view's
   slots and atlas are restored instead, so both shade from the cascades the view drew this frame.*/
-static cvar_t r_shadows_capturecascades = CVARD("r_shadows_capturecascades", "1", "FTESurf Patch 1882: 1 = a water reflection or refraction capture of the main view shades with the sun cascades that view drew this frame (its eye or its mirror image; the cascades cover the same world). 0 = each capture draws all the cascades again around its own eye, into the view's atlas, as before Patch 1882.");
+static cvar_t r_shadows_capturecascades = CVARD("r_shadows_capturecascades", "1", "Water reflections reuse the main view's sun shadows. 1 on (faster), 0 redraw them.");
 static struct
 {
 	qboolean valid;		//drawn by this frame's main view: cleared when the next one starts

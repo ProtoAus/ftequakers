@@ -191,8 +191,7 @@ static void R_TAA_Stats_f(void)
 }
 void R_TAA_Init(void)	//renderer.c
 {
-	Cmd_AddCommandD("r_taa_stats", R_TAA_Stats_f, "FTESurf Patch 2278: what r_taa did since the last call: frames, "
-		"passes, how many kept their history and why the others started again, and why a frame had no pass.");
+	Cmd_AddCommandD("r_taa_stats", R_TAA_Stats_f, "Debug: print anti-aliasing statistics since the last call.");
 	taastats.since = realtime;
 }
 static void R_TAA_MatMul(const double *a, const double *b, double *out)

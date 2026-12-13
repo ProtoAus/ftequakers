@@ -218,6 +218,8 @@ void Cvar_WriteVariables (vfsfile_t *f, qboolean all, qboolean nohidden);
 // with the archive flag set to true.
 
 cvar_t *Cvar_FindVar (const char *var_name);
+const char *Cvar_KeepDescription(const char *text);	//FTESurf Patch 2302
+qboolean Cvar_IsKeptDescription(const char *text);
 
 //FTESurf Patch 1641: the value a remote server publishes for this cvar (serverinfo key of the
 //same name) while this client is connected to a server it is not hosting; NULL otherwise.

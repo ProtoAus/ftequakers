@@ -298,12 +298,12 @@ static cvar_t com_fs_cache			= CVARFD	("fs_cache", IFMINIMAL("2","1"), CVAR_ARCH
 // content. Games accumulate for the session (never unmounted mid-session). Boot hashes only the small base
 // (valve+cstrike via the backdrop dep-mount); the heavy hl2/CSS .vpk + CoD .iwd stay lazy until selected.
 // 0 = eager boot-time mounting of all games (old behaviour, escape hatch).
-static cvar_t fs_lazyaddons			= CVARFD	("fs_lazyaddons", "1", CVAR_ARCHIVE, "nettest: lazy on-demand game mounting (add-only, crash-safe). Boot indexes maps offline + hashes only the base; a game mounts on first map-select. 0 = eager boot-time mounting of all games.");
+static cvar_t fs_lazyaddons			= CVARFD	("fs_lazyaddons", "1", CVAR_ARCHIVE, "Load extra games only when a map from them is picked, for faster startup. 1 on, 0 load all games at start.");
 //ftesurf (P175): the SAME add-only mount, keyed on the map's own material list rather than on
 //which game the map came from. fs_lazyaddons answers "this map belongs to CoD, mount CoD";
 //this answers "this map is a Momentum map that references six TF2 concrete textures, mount TF2",
 //which is a question no map index can answer and only the BSP can. See FS_AutoMountForMap.
-static cvar_t fs_automount			= CVARFD	("fs_automount", "1", CVAR_ARCHIVE, "ftesurf: mount a map's extra asset pack automatically on map load, from the data/mapdeps.txt list that tools/mapdeps.py bakes out of the BSPs. 0 = never; a map needing one then loads untextured until you fs_load it by hand.");
+static cvar_t fs_automount			= CVARFD	("fs_automount", "1", CVAR_ARCHIVE, "Automatically load a map's extra content pack when the map loads. 1 on, 0 off (such maps may look untextured).");
 //ftesurf (P186): the third and last lever on map load time.  fs_automount mounts a map's Steam
 //pack, fs_autounmount gives it back -- but a REPEAT visit still pays the mount again, and that
 //mount is ~1.4s of directory walk and 14MB of allocation for TF2 whether the map reads six files
@@ -331,8 +331,8 @@ static cvar_t fs_automount			= CVARFD	("fs_automount", "1", CVAR_ARCHIVE, "ftesu
 //
 //STILL DEFAULT 0.  It is a disk-writing cache keyed on observed behaviour; it should be
 //switched on deliberately, and `fs_cache_clear <map>` is the repair if one ever looks short.
-static cvar_t fs_assetcache			= CVARFD	("fs_assetcache", "0", CVAR_ARCHIVE, "ftesurf (P186/P197): copy the files a map actually loads out of an fs_automount'ed Steam pack into <gamedir>/cache/<pack>/, and once a later visit proves the copy complete, mount that directory in the pack's place instead of opening the pack at all. Saves ~1.4s and ~14MB per proven pack per visit. Defaults off; fs_cache_info reports the size, fs_cache_clear [map] empties it or makes one map re-prove itself.");
-static cvar_t fs_autounmount		= CVARFD	("fs_autounmount", "1", CVAR_ARCHIVE, "ftesurf (P183): when fs_automount mounts a pack for one map, give it back on the first later map that does not need it. Only ever drops packs fs_automount itself mounted -- an fs_addons.txt game, or one you fs_load'ed by hand, is never touched. 0 = keep every pack for the rest of the session (the old behaviour); costs ~6s on the next map load per pack carried, and buys back the ~3s remount when you return to a map that wants it.");
+static cvar_t fs_assetcache			= CVARFD	("fs_assetcache", "0", CVAR_ARCHIVE, "Keep a quick local copy of content from mounted game packs to speed up later visits. 0 off, 1 on.");
+static cvar_t fs_autounmount		= CVARFD	("fs_autounmount", "1", CVAR_ARCHIVE, "Unload content packs again when a later map no longer needs them. 1 on, 0 keep them until you quit.");
 /* ftesurf (P231): what fs_automount actually did for the map now loading, published so that
 the material census in the hl2 plugin can stop guessing.
 
@@ -354,20 +354,20 @@ engine knew better at that moment and simply had no way to say so.
 Published on EVERY path out of FS_AutoMountForMap, early returns included.  State 4 is the
 initial value for exactly that reason: leave it unset on a path and the previous map's answer
 is what the next map's warning quotes, which is the failure this cvar exists to end. */
-static cvar_t fs_automount_state	= CVARFD	("fs_automount_state", "4", CVAR_NOSAVE, "ftesurf (P231): what fs_automount did for the loaded map. 0=it needs no pack, 1=its pack is mounted, 2=its pack is served from the asset cache, 3=it names a pack that is not installed, 4=unknown (fs_automount off, or no data/mapdeps.txt). Read by the missing-material warning to pick its advice; setting it by hand only lies to that warning.");
-static cvar_t fs_hl2_fallback = CVARFD("fs_hl2_fallback", "1", CVAR_ARCHIVE|CVAR_NOTFROMSERVER, "Use stock HL2 materials/textures (and P2274: its sound pack) from supported installed Steam games when HL2 base content is missing. Client only; set 0 to disable. Takes effect at fs_restart.");
+static cvar_t fs_automount_state	= CVARFD	("fs_automount_state", "4", CVAR_NOSAVE, "Set by the game; leave it alone. Remembers what content pack the current map needed.");
+static cvar_t fs_hl2_fallback = CVARFD("fs_hl2_fallback", "1", CVAR_ARCHIVE|CVAR_NOTFROMSERVER, "Use textures and sounds from installed Steam games when HL2 content is missing. Client only. 1 on, 0 off. Needs fs_restart.");
 static cvar_t fs_hl2_provider = CVARFD("fs_hl2_provider", "", CVAR_NOSAVE|CVAR_NOSET|CVAR_NOTFROMSERVER, "Selected HL2 visual fallback, or empty when not used. Does not supply models or weapons.");
 //FTESurf Patch 1382: the fs_addons.txt games FS_RemountAddons could not mount, so the material
 //census stops saying "never shipped" when the game the map was checked against is just not found.
-static cvar_t fs_addons_missing		= CVARFD	("fs_addons_missing", "", CVAR_NOSAVE, "ftesurf (P1382): the steam: lines of fs_addons.txt that did not mount at the last filesystem build, comma-separated (Steam folder/game dir). Read by the missing-material warning; setting it by hand only lies to that warning.");
-static cvar_t fs_steamlibs_note		= CVARFD	("fs_steamlibs_note", "", CVAR_NOSAVE|CVAR_NOSET, "FTESurf Patch 1636: the first steam_libraries.txt problem this run found (a listed root that is missing, or one that beats Steam's own copy of a game); the missing-content banner shows it. Empty when there is none.");
+static cvar_t fs_addons_missing		= CVARFD	("fs_addons_missing", "", CVAR_NOSAVE, "Set by the game; leave it alone. Lists Steam games from your add-on list that could not be found.");
+static cvar_t fs_steamlibs_note		= CVARFD	("fs_steamlibs_note", "", CVAR_NOSAVE|CVAR_NOSET, "Set by the game; leave it alone. Remembers the first Steam folder problem found.");
 static char fs_steamlibs_seen[4096] = "\n";	//P1636: "<kind>:<key>\n" per steam_libraries.txt root/game already checked
 static void FS_SteamLibs_Reset(void)
 {	//fs_restart and a successful fs_steamlibs remove look again
 	strcpy(fs_steamlibs_seen, "\n");
 	Cvar_ForceSet(&fs_steamlibs_note, "");
 }
-static cvar_t fs_automount_spec		= CVARFD	("fs_automount_spec", "", CVAR_NOSAVE, "ftesurf (P231): the data/mapdeps.txt spec behind fs_automount_state -- the pack the loaded map asks for, or empty when it asks for none. In state 3 this is the one an fs_load would name.");
+static cvar_t fs_automount_spec		= CVARFD	("fs_automount_spec", "", CVAR_NOSAVE, "Set by the game; leave it alone. Remembers which content pack the current map asks for.");
 //nettest: Half-Life ships its high-definition model pack as a SEPARATE gamedir sibling
 //("valve" -> "valve_hd", "bshift" -> "bshift_hd", "anticlimax" -> "anticlimax_hd", ...),
 //containing nothing but models/, sprites/ and sound/ overrides for the base game.
@@ -380,7 +380,7 @@ static cvar_t fs_automount_spec		= CVARFD	("fs_automount_spec", "", CVAR_NOSAVE,
 //puts HD above its own base and below every game listed earlier.
 //
 //Takes effect on a searchpath rebuild - set it and `fs_restart`.
-static cvar_t fs_hdmodels			= CVARFD	("fs_hdmodels", "0", CVAR_ARCHIVE, "nettest: prefer Half-Life's high-definition model pack. Mounts the \"<game>_hd\" sibling of every fs_addons.txt game just ABOVE that game, so valve_hd/bshift_hd override valve/bshift. Needs an fs_restart to take effect.");
+static cvar_t fs_hdmodels			= CVARFD	("fs_hdmodels", "0", CVAR_ARCHIVE, "Use the Half-Life high-definition model packs when installed. 0 off, 1 on. Needs fs_restart.");
 static cvar_t fs_noreexec			= CVARD		("fs_noreexec", "0", "Disables automatic re-execing configs on gamedir switches.\nThis means your cvar defaults etc may be from the wrong mod, and cfg_save will leave that stuff corrupted!");
 static cvar_t cfg_reload_on_gamedir = CVAR		("cfg_reload_on_gamedir", "1");
 //Patch 494: NOTFROMSERVER -- the callback re-issues `gamedir` at RESTRICT_LOCAL, so a
@@ -392,7 +392,7 @@ static cvar_t fs_homepath			= CVARAFD	("fs_homepath"/*q3ish*/, "", "fs_homedir"/
 static cvar_t dpcompat_ignoremodificationtimes = CVARAFD("fs_packageprioritisation", "1", "dpcompat_ignoremodificationtimes", CVAR_NOUNSAFEEXPAND|CVAR_NOSAVE, "Favours the package that is:\n0: Most recently modified\n1: Is alphabetically last (favour z over a, 9 over 0).");
 cvar_t	fs_dlURL					= CVARAFD(/*ioq3*/"sv_dlURL", "", /*dp*/"sv_curl_defaulturl", CVAR_SERVERINFO|IFWEB(CVAR_NOSAVE,CVAR_ARCHIVE), "Provides clients with an external url from which they can obtain pk3s/packages from an external http server instead of having to download over udp.");
 cvar_t  cl_download_mapsrc			= CVARFD("cl_download_mapsrc", "", CVAR_ARCHIVE, "Specifies an http location prefix for map downloads. EG: \"http://example.com/path/gamemaps/\"");
-cvar_t	fs_mapmaterials				= CVARFD("fs_mapmaterials", "1", CVAR_NOTFROMSERVER, "ftesurf (P765): 1 = a map's own packed materials/ beat the same files in mounted games (Source's order); FTESurf's own files still win. 0 = the map's pakfile is searched last, as before. Read on every lookup; materials already loaded keep their copy until the map is reloaded.");
+cvar_t	fs_mapmaterials				= CVARFD("fs_mapmaterials", "1", CVAR_NOTFROMSERVER, "Let a map's own packed materials override the same files from games. 1 on, 0 off. Applies on the next map load.");
 int active_fs_cachetype;
 static int fs_referencetype;
 int fs_finds;
@@ -5989,8 +5989,8 @@ Deliberately Con_Printf and defaulted on: flush and coarse phase lines expose
 early polling/rebuild work as well as the existing spawn-load total. The early
 flush precedes that total; phase lines partition it rather than add to it.
 */
-cvar_t fs_maploadhash = CVARFD("fs_maploadhash", "1", CVAR_ARCHIVE, "ftesurf: rebuild the filesystem name hash after the previous map's embedded package is dropped, so the incoming map's assets load through the hash instead of a linear scan of every mounted archive. 0 restores the old behaviour, which is only useful for measuring the difference.");
-cvar_t fs_loadstats = CVARFD("fs_loadstats", "1", CVAR_ARCHIVE, "ftesurf: print filesystem flush polling/rebuild timings, coarse map-load phase timings and a spawn-load total with hash-miss lookups and hash validity. Early flush time is outside the spawn total; phase times partition it. A stale hash means lookups scan mounted archives.");
+cvar_t fs_maploadhash = CVARFD("fs_maploadhash", "1", CVAR_ARCHIVE, "Faster file lookups while loading maps. 1 on, 0 off (only useful for testing).");
+cvar_t fs_loadstats = CVARFD("fs_loadstats", "1", CVAR_ARCHIVE, "Debug: print file system and map load timings. 1 on, 0 off.");
 static int		fs_ls_finds;
 static double	fs_ls_start, fs_ls_phase;
 static unsigned int fs_ls_rebuilds;
@@ -11143,7 +11143,7 @@ mounts one only when its appid fails to mount (gameinfo.txt "fallback"), in that
 all sit below every other path (FS_AddPathHandle), so where two stand-ins share a model (cstrike and
 csgo: 616 .phy, 614 differ) the earlier one in this list wins, not the game's own slot.
 "Installed" is the game's own content pack, not its folder: an uninstall leaves cfg/ and custom/.*/
-static cvar_t fs_standins = CVARFD("fs_standins", "1", CVAR_ARCHIVE, "ftesurf (P889): Momentum's stand-in packs (mount/<game>_placeholder.vpk: TF2, CS:S, CS:GO and Portal 2 prop hulls, drawn grey) below every other path. 1 = for each of those games whose content pack is not installed; 2 = always; 0 = never. Takes effect at fs_restart.");
+static cvar_t fs_standins = CVARFD("fs_standins", "1", CVAR_ARCHIVE, "Use grey stand-in props for missing TF2, CS:S, CS:GO and Portal 2 content. 0 never, 1 only if missing, 2 always. Needs fs_restart.");
 static const struct {const char *pak, *game, *probe;} fs_standin[] =
 {	//Momentum's gameinfo.txt order; csgo's probe is P679's pak01_dir.vpk over both layouts
 	{"tf_placeholder.vpk",		"Team Fortress 2/tf",					"tf2_misc_dir.vpk"},
@@ -11155,7 +11155,7 @@ static const struct {const char *pak, *game, *probe;} fs_standin[] =
 //It came only from fs_addons.txt, so an install whose file lacks the line (an older one, or one fs_unload edited) drew every
 //CS:S material and prop missing (surf_beginner, surf_cement) while P889's stand-in stood aside, the game being installed.
 //Above Momentum's hl2_dir.vpk and below the listed games; a listed CS:S is already mounted (FS_Addon_Mount skips it).
-static cvar_t fs_cssauto = CVARFD("fs_cssauto", "1", CVAR_ARCHIVE, "ftesurf (P1925): 1 = mount Counter-Strike: Source's content whenever it is installed, as Momentum Mod does, whether or not fs_addons.txt lists it; 0 = only when listed. Takes effect at fs_restart.");
+static cvar_t fs_cssauto = CVARFD("fs_cssauto", "1", CVAR_ARCHIVE, "Always load Counter-Strike: Source content when it is installed. 1 on, 0 only if listed in your add-ons. Needs fs_restart.");
 static qboolean FS_Addon_Mount(const char *arg, unsigned int loadstuff);
 static void FS_Addon_AutoCSS(void)
 {
@@ -11536,7 +11536,7 @@ order.  Boot and fs_restart only: FS_RemountAddons runs at the end of FS_ReloadP
 after COM_WorkerFullSync, so no loader walks the list.  Never after an automount: a game mounted
 mid-session only appends, so no winner a loaded model or the P197 cache relied on moves.
 */
-static cvar_t fs_sourceloose = CVARFD("fs_sourceloose", "1", CVAR_ARCHIVE, "ftesurf (P875): 1 = a mounted Source game's loose files (cstrike/materials and the like) rank below every pack, as Momentum mounts them; 0 = above them, the order before. Takes effect at fs_restart.");
+static cvar_t fs_sourceloose = CVARFD("fs_sourceloose", "1", CVAR_ARCHIVE, "Order of loose Source game files versus packs, as Momentum Mod does. 1 packs win, 0 loose files win. Needs fs_restart.");
 static qboolean FS_Addon_IsSourceLoose(const searchpath_t *sp)
 {
 	const searchpath_t *s;
@@ -14488,7 +14488,7 @@ void COM_InitFilesystem (void)
 	Cmd_AddCommandD("fs_changemod", FS_ChangeMod_f, "Provides the backend functionality of a transient online installer. Eg, for quaddicted's map/mod database.");
 	Cmd_AddCommand("fs_showmanifest", FS_ShowManifest_f);
 	Cmd_AddCommand ("fs_flush", COM_RefreshFSCache_f);
-	Cmd_AddCommandD("fs_load",    FS_Load_f,    "nettest: mount an external game (steam:Game/dir, an absolute path, or a relative dir) at LOW priority for its assets/maps; saved + auto-remounted next launch.");
+	Cmd_AddCommandD("fs_load",    FS_Load_f,    "Add another game's maps and content. Use: <steam:Game/dir or folder path>. Remembered next launch.");
 #ifndef SERVERONLY
 	Cmd_AddCommandD("fs_knife_mount", FS_KnifeMount_f, "Request the one installed CS:GO Legacy pack for local viewmodels this session. No paths/arguments; no mount-list write.");
 	Cvar_Register(&fs_knife_texture, "Filesystem");
@@ -14499,15 +14499,15 @@ void COM_InitFilesystem (void)
 	Cmd_AddCommandD("fs_css_weapon_mount", FS_CSSWeaponMount_f, "Request the installed Steam CS:S asset pack for this session. No paths/arguments, downloads, or saved mounts.");
 	Cvar_Register(&fs_css_weapon_assets, "Filesystem");
 #endif
-	Cmd_AddCommandD("fs_unload",  FS_Unload_f,  "nettest: remove a game added with fs_load and rebuild the searchpaths.");
-	Cmd_AddCommandD("fs_loadlist",FS_LoadList_f,"nettest: list the games added with fs_load.");
+	Cmd_AddCommandD("fs_unload",  FS_Unload_f,  "Remove a game you added with fs_load. Use: <game>.");
+	Cmd_AddCommandD("fs_loadlist",FS_LoadList_f, "List the games you added with fs_load.");
 #ifdef FTESURF_STEAMLIBS
-	Cmd_AddCommandD("fs_steamlibs",FS_SteamLibs_f,"ftesurf (P276): show where the engine looked for your Steam games and how every fs_addons.txt spec resolved. `fs_steamlibs add <path>` records an extra Steam library root in steam_libraries.txt -- the fix when Steam is somewhere the registry and libraryfolders.vdf do not mention. `fs_steamlibs remove <path>` drops one (P1636).");
+	Cmd_AddCommandD("fs_steamlibs",FS_SteamLibs_f, "Show where your Steam games were found. 'add <path>' adds a Steam library folder, 'remove <path>' removes one.");
 #endif
-	Cmd_AddCommandD("fs_cache_info", FS_Cache_Info_f, "ftesurf (P186/P197): report how much disk the runtime asset cache is using. Reports the whole cache regardless of which packs happen to be mounted.");
-	Cmd_AddCommandD("fs_cache_clear",FS_Cache_Clear_f,"ftesurf (P186/P197): empty the runtime asset cache. With a map name, forgets just that map -- it keeps its cached files but must re-prove them, which is the fix if one map ever looks short. With no argument, deletes the lot.");
-	Cmd_AddCommandD("fs_indexmaps",FS_IndexMaps_f,"nettest (P25): rebuild data/maps_index.txt — the offline per-game map list the lazy-mount create-server menu reads.");
-	Cmd_AddCommandD("fs_useaddons",FS_UseAddons_f,"nettest (P25/P26): ADD (mount) the given game spec(s) on demand so a single game's map can load without mounting all games at boot. Add-only — never unmounts, never rebuilds (crash-safe mid-map). Quote spaced paths.");
+	Cmd_AddCommandD("fs_cache_info", FS_Cache_Info_f, "Show how much disk space the content cache uses.");
+	Cmd_AddCommandD("fs_cache_clear",FS_Cache_Clear_f, "Empty the content cache. Optional map name: <map> clears just that map.");
+	Cmd_AddCommandD("fs_indexmaps",FS_IndexMaps_f, "Rebuild the list of maps shown in the create-server menu.");
+	Cmd_AddCommandD("fs_useaddons",FS_UseAddons_f, "Load the given game's content on demand so its maps can start. Use: <game>.");
 	Cmd_AddCommandAD("dir", COM_Dir_f,			FS_ArbitraryFile_c, "Displays filesystem listings. Accepts wildcards."); //q3 like
 	Cmd_AddCommandAD("ls", COM_Dir_f,			FS_ArbitraryFile_c, "Displays filesystem listings. Accepts wildcards."); //q3 like
 	Cmd_AddCommandD("path", COM_Path_f,			"prints a list of current search paths.");

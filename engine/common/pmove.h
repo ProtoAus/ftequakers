@@ -368,7 +368,9 @@ typedef struct {
 	int		sourceversion;		//Patch 538: live serverinfo or replay pmsrcver. <3 retains the old water drift.
 	int		profilekind;		//Patch 1589: PMPROFILE_* of *movementprofile, 0 for none
 	qboolean noclipsmooth;	// WOS allows the per-command smooth noclip button.
+	float	noclipsmoothtau;	//FTESurf Patch 2301: this player's smooth-noclip time constant, seconds; 0 = 0.055
 } movevars_t;
+float PM_NoclipSmoothTau(const char *ms);	//FTESurf Patch 2301: userinfo "ncsmooth" (ms to 90%) -> seconds, 0 if unset
 
 #define PHYSMODE_QUAKEWORLD	0
 #define PHYSMODE_SOURCE		1

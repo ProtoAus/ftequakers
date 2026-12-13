@@ -38,10 +38,10 @@ extern cvar_t r_waterripple_react;
 extern cvar_t r_hlwater_hidesides;
 cvar_t mod_loadentfiles						= CVAR("sv_loadentfiles", "1");
 cvar_t mod_loadentfiles_dir					= CVAR("sv_loadentfiles_dir", "");
-cvar_t sv_entfix								= CVARD("sv_entfix", "1", "FTESurf Patch 890: apply cfg/maps/entfix_<map>.cfg (Stripper:Source syntax) to a map's entities as it loads.");
+cvar_t sv_entfix								= CVARD("sv_entfix", "1", "Apply a map's object fix-up file when it loads. 1 on, 0 off.");
 cvar_t mod_external_vis						= CVARD("mod_external_vis", "1", "Attempt to load .vis patches for quake maps, allowing transparent water to work properly.");
 //FTESurf Patch 1625: CSQC's missing-content banner lists these beside the hl2 plugin's materials.
-static cvar_t mod_unresolved				= CVARFD("mod_unresolved", "", CVAR_NOSAVE|CVAR_NOSET, "FTESurf Patch 1625, read-only: models/ files that failed to load since the last map began loading, space-separated (first failures only: a model that failed on an earlier map is not retried or listed again).");
+static cvar_t mod_unresolved				= CVARFD("mod_unresolved", "", CVAR_NOSAVE|CVAR_NOSET, "Set by the game; leave it alone. Lists models that failed to load.");
 cvar_t mod_warnmodels						= CVARD("mod_warnmodels", "1", "Warn if any models failed to load. Set to 0 if your mod is likely to lack optional models (like its in development).");	//set to 0 for hexen2 and its otherwise-spammy-as-heck demo.
 //nettest Patch 102: read by Mod_SkipCollisionHulls (com_mesh.c) on the LOADER WORKER, so it MUST be
 //registered here on the main thread. A lazy Cvar_Get from the worker CRASHED every prop map: Cvar_Get
@@ -1979,7 +1979,7 @@ cvar_t r_hidetextures = CVARFD("r_hidetextures", "", CVAR_ARCHIVE|CVAR_SHADERSYS
 //at (css_dust2's '{invisible' is on the world AND on fourteen submodels).
 cvar_t r_goldsrc_worldmask = CVARFD("r_goldsrc_worldmask", "1", CVAR_ARCHIVE|CVAR_SHADERSYSTEM, "GoldSrc BSPs: 1 = draw '{'-masked textures OPAQUE on worldspawn faces, matching GoldSrc (where masking requires an entity with Render Mode Solid). 0 = alpha-test them everywhere, the old behaviour. Only textures that no brush entity uses are affected. Takes effect on the next map load.");
 cvar_t r_texdiag = CVARFD("r_texdiag", "0", CVAR_SHADERSYSTEM, "Print one line per world texture as a map loads: its size, whether its pixels came with the bsp or must be resolved from a wad, and which shader it was given. Diagnostic for GoldSrc textures that render wrong.");
-cvar_t r_hldetail = CVARFD("r_hldetail", "1", CVAR_ARCHIVE|CVAR_SHADERSYSTEM, "FTESurf Patch 2231: GoldSrc maps draw the detail textures their maps/<map>_detail.txt lists (gfx/detail images blended over a world texture at its scale, as CS 1.6 and Xash3D do). 0 = off. Takes effect on the next map load.");
+cvar_t r_hldetail = CVARFD("r_hldetail", "1", CVAR_ARCHIVE|CVAR_SHADERSYSTEM, "Draw detail textures on Half-Life style maps. 1 on, 0 off. Applies on the next map load.");
 
 /*FTESurf Patch 2231: a Half-Life map's detail list, maps/<map>_detail.txt: "<texture> <detail image> <xscale> <yscale>"
   per line (// comments, CRLF), the image under gfx/ (detail/...), tiled xscale x yscale times per repeat of the texture and

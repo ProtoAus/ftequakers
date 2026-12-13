@@ -623,7 +623,7 @@ int SV_TASRollout(edict_t *e, float *in, int n, float *out, const float *aim, fl
  * negative reason. */
 #define SV_TAS_BATCH_PARAMS 5
 #define SV_TAS_BATCH_MAX 256
-static cvar_t sv_tas_threads = CVARD("sv_tas_threads", "6", "Patch 1467: worker threads for tas_rollout_batch (1: none)");
+static cvar_t sv_tas_threads = CVARD("sv_tas_threads", "6", "Server setting: worker threads for tool-assisted batch runs. 1 uses none.");
 typedef struct
 {
 	edict_t *e;

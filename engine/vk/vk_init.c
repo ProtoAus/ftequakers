@@ -18,9 +18,9 @@ static cvar_t vk_gpu_profile = CVARD("vk_gpu_profile", "0", "Log completed Vulka
   where GL meters it (surf_dragonfall's floor 38 against GL's 51; 51 with this on; MSAA, bloom and r_dither each off still
   meter), and the eye in Source water saw clear water where GL draws the volume's fog and $underwateroverlay (surf_tensor2:
   a frame difference of 12.15 against GL, 0.40 with both on, no validation message).*/
-static cvar_t vk_sourceoverlay = CVARD("vk_sourceoverlay", "1", "Source's $underwateroverlay drawn on Vulkan while the eye is in a Source water volume, as on OpenGL (Patch 2169). 0: no overlay and no warp.");
-static cvar_t vk_sourcewaterfog = CVARD("vk_sourcewaterfog", "1", "Source water-volume fog on Vulkan, independently of the overlay, as on OpenGL (Patch 2169). 0: the air fog underwater.");
-static cvar_t vk_source_autoexposure = CVARD("vk_source_autoexposure", "1", "Source HDR auto-exposure on Vulkan when r_autoexposure is enabled, as on OpenGL (Patch 2169). 0: a Source HDR map stays at exposure 1.");
+static cvar_t vk_sourceoverlay = CVARD("vk_sourceoverlay", "1", "Vulkan only: draw the underwater overlay in Source water. 0 off, 1 on.");
+static cvar_t vk_sourcewaterfog = CVARD("vk_sourcewaterfog", "1", "Vulkan only: Source water fog underwater. 0 uses normal air fog.");
+static cvar_t vk_source_autoexposure = CVARD("vk_source_autoexposure", "1", "Vulkan only: Source HDR auto-exposure when auto-exposure is on. 0 keeps fixed exposure.");
 static cvar_t vk_busywait						= CVARD ("vk_busywait",					"", "Force busy waiting until the GPU finishes doing its thing.");
 static cvar_t vk_waitfence						= CVARD ("vk_waitfence",				"", "Waits on fences, instead of semaphores. This is more likely to result in gpu stalls while the cpu waits.");
 static cvar_t vk_usememorypools					= CVARFD("vk_usememorypools",			"",	CVAR_VIDEOLATCH, "Allocates memory pools for sub allocations. Vulkan has a limit to the number of memory allocations allowed so this should always be enabled, however at this time FTE is unable to reclaim pool memory, and would require periodic vid_restarts to flush them.");
@@ -28,7 +28,7 @@ static cvar_t vk_khr_get_memory_requirements2	= CVARFD("vk_khr_get_memory_requir
 static cvar_t vk_khr_dedicated_allocation		= CVARFD("vk_khr_dedicated_allocation",	"", CVAR_VIDEOLATCH, "Flag vulkan memory allocations as dedicated, where applicable.");
 static cvar_t vk_khr_push_descriptor			= CVARFD("vk_khr_push_descriptor",		"", CVAR_VIDEOLATCH, "Enables better descriptor streaming.");
 static cvar_t vk_amd_rasterization_order		= CVARFD("vk_amd_rasterization_order",	"",	CVAR_VIDEOLATCH, "Enables the use of relaxed rasterization ordering, for a small speedup at the minor risk of a little zfighting.");
-static cvar_t vk_ext_calibrated_timestamps	= CVARFD("vk_ext_calibrated_timestamps",	"",	CVAR_VIDEOLATCH, "FTESurf Patch 2204: reads the GPU's clock against the CPU's, so r_pipelinehud can say when each frame's GPU work finished.");
+static cvar_t vk_ext_calibrated_timestamps	= CVARFD("vk_ext_calibrated_timestamps",	"",	CVAR_VIDEOLATCH, "Vulkan only: lets the pipeline HUD show when each frame's GPU work finished.");
 #ifdef VK_KHR_fragment_shading_rate
 static cvar_t vK_khr_fragment_shading_rate		= CVARFD("vK_khr_fragment_shading_rate","",	CVAR_VIDEOLATCH, "Enables the use of variable shading rates.");
 #endif

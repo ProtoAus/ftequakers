@@ -449,6 +449,7 @@ void QCBUILTIN PF_edict_for_num (pubprogfuncs_t *prinst, struct globalvars_s *pr
 void QCBUILTIN PF_num_for_edict (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
 void QCBUILTIN PF_cvar_defstring (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
 void QCBUILTIN PF_cvar_description (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
+void QCBUILTIN PF_cvar_setdescription (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);	//FTESurf Patch 2302
 
 //these functions are from pr_menu.c
 #define DRAWFLAG_NORMAL		0

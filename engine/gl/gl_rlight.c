@@ -919,11 +919,7 @@ static int r_editlights_selected = -1;				//the light closest to the cursor
 static vec3_t r_editlights_cursor;					//the position of the crosshair/cursor (new lights will be spawned here)
 static dlight_t r_editlights_copybuffer;			//written by r_editlights_copyinfo, read by r_editlights_pasteinfo. FIXME: use system clipboard?
 
-cvar_t r_source_rtlights = CVARFD("r_source_rtlights", "0", CVAR_NOTFROMSERVER,
-	"Import Strata light_rt and light_rt_spot on Source maps without an .rtlights override. "
-	"0: off. 1: omit specular-only lights (faster). 2: include all lights with dynamic diffuse or specular. "
-	"Requires realtime dynamic or world lighting. This does not replace baked lightmaps. "
-	"FTESurf Patch 2171: specular-only lights are imported at any value where the renderer sums them per pixel (r_strata_inpass).");
+cvar_t r_source_rtlights = CVARFD("r_source_rtlights", "0", CVAR_NOTFROMSERVER, "Use extra lights from Source maps. 0 off, 1 skip shine-only lights (faster), 2 use all lights.");
 
 // The FTE light pass approximates Strata's falloff with a bounded sphere and
 // a single spot cone. These are BSP-authored positions, not Source networked
