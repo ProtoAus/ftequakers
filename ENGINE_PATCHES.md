@@ -1,5 +1,109 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2329 — r_lightmap on Source maps, point-sampled, allowed on lobbies (client exe; hl2 plugin vmt shaders)
+
+**Problem (Lex, 14 Dec).** "I wanted to see the world in a solid white texture with the lightmap drawn on it, and also in point filtering mode, I tried r_lightmap 0/1/2 and it did nothing ... allow on lobbies too." r_lightmap swaps in a lightmap-only builtin only inside the engine's own BSP shader generators (gl_shader.c), which a plugin VMT material never reaches, and it was CVAR_SEMICHEAT.
+
+**Change.** renderer.c: r_lightmap is CVAR_RENDERERCALLBACK|CVAR_SHADERSYSTEM only (not SEMICHEAT, not archived), with a description. vmt/lightmapped.glsl and vmt/transition.glsl read `!!cvarf r_lightmap`: above 0.5 the pixel is the lightmap alone (every style, times e_lmscale); above 1.5 each lightmap coordinate is snapped to its texel centre with e_lmsize first. in_generic.c records r_lightmap in the journal's render table (P2297's rule: recorded, not judged; hidcheck reports any listed name generically).
+
+**Verified.** surf_fruits start, GL: r_lightmap 0/1/2 screenshots (normal, white walls under the lightmap, the same blocky); no GLSL errors in the log. Engine 0 new warnings. **Limits.** Models keep their textures (a world view). On Quake/GoldSrc maps 2 draws as 1 (the engine builtin; gl_lightmap_nearest + vid_reload for blocks). Vulkan's vmt shaders unchanged.
+
+## Patch 2328 — "Add friend" from the main menu: the signer takes op add (client exe; surfd; menu QC)
+
+**Problem (Lex, 14 Dec).** "Add an add as friend button to the main menu player menu, when viewing a profile." The menu's signed Friends path had no add (surfd menu_target, CL_FriendsSign), and a test pinned "menu cannot add". Also: the in-server player card's Stats page "can be too short and cuts off runs".
+
+**Change.** cl_receipt.c CL_FriendsSign: op `add`, who an 8-hex mark or 12-hex handle, signed only while disconnected (P1009's gate already refuses posts while a remote server is connected; a loopback game is refused too, as tournament/storyedit). surfd social.py: menu_target accepts add with a MARK; menu_read takes the write lock for it and runs befriend(), answering refusals with ok 0 (200) so the menu shows the reason. Menu: an "Add friend" chip on another player's profile (not shown for friends or someone already asked); on a lobby it sends `cmd friend add <who>`. cl_avatar.qc: the card is 56 text rows tall (was 38) on a Stats page, within the screen.
+
+**Verified.** surfd test_social 93/93 (the old "menu cannot add" test now pins: a banned account is refused; new test: add, "You already added them", not yourself, bad mark refused at the challenge). Engine 0 new warnings, QC 0 new warnings. **Limits.** Main-menu adds need this engine (a client release) and a surfd generation; until then the chip explains it and works on a lobby. Not rigged (needs linked accounts).
+
+## Patch 2327 — Tournament polish: smooth cards, champion camera, quicker crown, ghosts, spectator row, one list (game QC)
+
+**Problem (Lex, 14 Dec).** Centre cards "point filtered" with "a flare where it grows and shrinks"; the champion shown as a 2D card only; after the final the HUD said "Next round in 0:15" before the champion card; knocked-out players could only spectate; a spectator's own row ran the watched player's clock; two player lists, the tournament's small.
+
+**Change.** cl_tourfx.qc: seven single-size linear bakes (32-224 px); TFx_Text draws a line from the bake chosen by its settled size (a pop only scales it; one slot with four bakes switched bakes mid-pop) and UI-face text from a linear UI font. Tour_ChampCam: while the champion card plays, viewers' camera faces the winner (body yaw + 200), orbits at hud_tour_champcam_spin deg/s, the mouse turns it (Tour_ChampMouse), via surf_camera_view; not for the winner. sv_tournament.qc: Tour_ResultsWait 4 s once the snapshot names a champion (tq_crowned), 15 s otherwise (advance, Tour_Remaining, the clock line); client labels "We have a champion!" / "Champion in". Tour_CanSurf: a knocked-out player who typed !play surfs that round as a ghost (role 3: nothing scores, no *tqplayer); !watch spectates again; the HUD hint says so. cl_players.qc: an engine spectator's own row shows "spectating". Tour_Hud replaces the player list during a tournament (Tour_HudActive): 8.5/11 px text at scale 1 (was 6.5/9), 360 wide, 12 rows, spectators listed, knocked-out faded, the watched player highlighted.
+
+**Verified.** fteqcc 0 new warnings, qcframes clean; zone hashes and Tour_Observe untouched (no re-qualification). **Limits.** Not rigged in a live tournament (needs surfd); Lex's check pending.
+
+## Patch 2326 — Online Players and Friends sooner; online friends first; trophies say "..." (menu QC)
+
+**Problem (Lex, 14 Dec).** Online Players and Friends "takes forever to load"; online friends were below offline ones; trophies "just says 0". Measured: the challenge answers in 15 ms on the LAN and the Pi verifies a signature in 0.2 ms, so the wait was the menu's: the Online tab asked only once open and hid any list older than 16 s; Friends every 5 s plus chat every 8 s was 19.5 of the account's 20 requests a minute; surfd counts a friend at the main menu as offline; the Story total drew 0 until progress arrived (and for good when the menu does not know who you are).
+
+**Change.** m_friends.qc: Online Players fetched in the background every 30 s while the menu is up (its own budget), an in-flight one waited for, a list up to 2 minutes old kept on screen while it refreshes ("Updating..."); Friends every 8 s; MF_Swap puts friends online in a lobby or the main menu first. m_story.qc: "..." / "-" with a line saying why instead of 0; pending progress re-asked for about two minutes.
+
+**Verified.** fteqcc 0 new warnings. **Limits.** Not rigged (needs a linked account). The server still counts a new medal only after its receipt is verified (the sweep); surf_cinder is in no Story/Event list.
+
+## Patch 2325 — r_wireframe parts for sprites, particles, clip and trigger brushes (client exe)
+
+**Problem (Lex, 14 Dec).** "r_wireframe separate colours for sprites/particles/trigger and clip brushes." P2303's parts left these as one "other" colour, and tool faces have nodraw shaders that world batches drop, so clips and triggers had no wireframe at all.
+
+**Change.** renderer.c: r_wireframe_sprites/_particles/_clips/_triggers and their r_wireframe_colour_*, r_wireframe_tools_dist (1536). gl/vk WireKind: BEF_PARTICLE batches (new tag bit 15, set on p_script.c's scene tris) and sprite entities. cl_ents.c CLQ1_AddWireframeTools: clip brushes from the world BIH (PLAYERCLIP|MONSTERCLIP), trigger_* entities' submodel BIHs from the entity lump (posed by origin/angles, culled by distance), drawn as depth-tested lines in their colours, with a one-line readout when turned on.
+
+**Verified.** surf_kitsune stage 2: "52 trigger entities, 2 near, 2 brush(es); 2 clip brushes"; r_wireframe 1 screenshot. Engine 0 new warnings. **Limits.** Clip/trigger lines are depth-tested (a see-through scene-tri line draws nothing, P331). Vulkan: colours per kind, on/off only (P2303).
+
+## Patch 2324 — Main-menu chat: first click focuses; in a lobby it sends (menu QC)
+
+**Problem (Lex, 14 Dec).** "Gotta click twice on the chat and it doesn't work when in a lobby/server." sui hover is rebuilt only by mouse motion, and while the keyboard cursor is active the motion that wakes the mouse is swallowed, so the first click acted on stale hover. Connected, MC_Send refused by design (the engine signs only reads then).
+
+**Change.** sui_sys.qc: _sui_rehover(); a click that wakes the mouse cursor rebuilds hover at the pointer first. m_chat.qc: connected, the line goes the in-game chat's way: `cmd say` (via cl_safetmp) and `cmd friend message -` for the room (not !commands), or `cmd friend message <who>` to a friend.
+
+**Verified.** fteqcc 0 new warnings. Not rigged.
+
+## Patch 2323 — A departed player's room line is not echoed back to their lobby (lobby server QC)
+
+**Problem (Lex, 14 Dec).** "Erik: ok / server: Erik left / [surf_nuclear S1] Erik: ok". Social_Reply drops a relayed room line only while Social_HereWho finds its sender, asked when the 5 s poll answers.
+
+**Change.** sv_social.qc: the lobby remembers who posted a room line from it (16 senders, 2 minutes); a relayed line from one of them carrying this lobby's map tag is dropped.
+
+**Verified.** fteqcc 0 new warnings. **Limits.** Another lobby on the same map within 2 minutes of the same sender would also drop their line there.
+
+## Patch 2322 — Quake crash bodies: hold, limits, hats, floating bodies, axe, head items (client QC)
+
+**Problem (Lex, 14 Dec).** Blood and body limits; the oldest body should go with its gun/axe/hat; a hat on every body until it goes; hold the crash camera until a key; bodies frozen in the air after a reset; the axe stuck under the arm; hats/crowns flicker and the crown sits too low.
+
+**Change.** cl_quake_blood_max (64) caps kept splats. QP_KeepAftermath gives up the oldest by qpa_kept (was qpa_born, which a wake resets, and the oldest moving one). hud_crash_hold (1): no "joke complete" end; a key leaves (Joke_SkipKey honours it with hud_crash_skip 0). A kept body still or asleep with no floor under its hip (24-unit box, 64 down) is pushed awake (impulse), and removed after four pushes that do not move it. Weapons spawn 12/8 units out through the hand and the axe pops as the gun. Hats_Kit: a crash body gets its hat even inside the last crash's off-window; the 12 s fade no longer applies to a body's hat (an else bound to a debug line). QP_HeadFrame uses the Head joint's own frame (-v_right up, v_up face; bind pose is a y/z swap), falling back to Neck->Head; the crown sits 4.5 up and 0.7 forward at radius 4.9 (was 1.2 up, radius 4.4, inside a 4.5-wide skull); the Santa hat 5 up, 1.2 forward.
+
+**Verified.** Measured from the remaster player.md5mesh: skull top 7.5 above the Head joint, radius 3.9-4.5 at the crown band; the axe is dropped whole (142 rigid triangles, none left on the body). hud_player card A/B: control crown over the face, fix on top of the head. fteqcc 0 new warnings. **Limits.** The crash rig did not trigger a crash in this overlay (control too): hold, hats, floating bodies and the axe await Lex's check. The stiff body on bhop_canals is not reproduced.
+
+## Patch 2321 — Christmas deep snow covers big start zones; Settings switches (client QC; glsl)
+
+**Problem (Lex, 14 Dec).** Deep snow did not cover big start zones; wanted a switch for it and snowflakes all the time.
+
+**Change.** cl_xmas.qc: a zone wider than XMAS_PSIZE gets up to 3x3 patches (XMAS_PATCHES 12), each a whole number of units and at most 1024, meeting on a shared row of traces; shared sides ride glowmod's fractions (.25 low, .5 high) and ftesurf_snowpatch2.glsl keeps them at full depth. A zone that no longer fits whole takes the old centred patch. Settings rows "Deep snow at starts" (r_xmas_snowpatch) and "Snow everywhere" (r_snow_indoor, now archived).
+
+**Verified.** surf_kitsune: each 1136-unit start gets two 568-unit patches with the shared-side flags; no groove at the seam in the screenshot. fteqcc 0 new warnings.
+
+## Patch 2320 — Reflections of an unbuilt cubemap scaled (hl2 plugin; vmt shaders)
+
+**Problem (Lex, 14 Dec).** "surf_fruits cubemaps still insane." It never built cubemaps: every env_cubemap material is patched to maps/surf_fruits/c0_0_0, vbsp's stand-in (a bright sky, average ~200/255), and e.g. tile/tilefloor020a_cheap reflects it at .45 unmasked -- Source's own arithmetic, but it reads as a mirror.
+
+**Change.** mod_vbsp.c sets hl2_cubemaps_unbuilt (NOSET) per map; mat_vmt.c tags materials whose $envmap is build-dependent (env_cubemap, maps/<map>/c<x>_<y>_<z>, cubemapdefault) #ENVDEFAULT; lightmapped/transition/vertexlit scale their tint by mix(1, hl2_envmap_unbuilt, flag) at draw time (archived, default 0.25), so a shared material stays full strength on a map that built its cubemaps.
+
+**Verified.** surf_fruits stage 4: hl2_envmap_unbuilt 0 / 0.25 / 1 screenshots (dark tile / faint sheen / today's mirror); the program reads #ENVDEFAULT. **Limits.** Vulkan's vmt shaders unchanged.
+
+## Patch 2319 — r_latewarp says when a change waits for the next run (client exe)
+
+**Problem (Lex, 14 Dec).** "Couldn't get r_latewarp to turn on in a lobby." A recorded run keeps the mode it started with (P1938) and a lobby records from the start zone, so a change mid-run did nothing visible and said nothing. Rig: unrecorded, mode 1 warped 127/127 frames.
+
+**Change.** r_latewarp callback: during a recorded run a change prints that it applies from the next run; on a non-GL renderer that it is OpenGL only. Not at start-up. The evidence rule is unchanged.
+
+**Verified.** Engine 0 new warnings. The recorded-run case was not reached in the rig (its teleport made it practice).
+
+## Patch 2318 — Automatic exposure on the frame clock (client exe, GL + Vulkan)
+
+**Problem (Lex, 14 Dec).** In the demo recorder "the exposure changes much faster". Exposure eased on Sys_DoubleTime; a capture with forced frame times advances realtime one video frame per frame however long it takes to draw.
+
+**Change.** R_SourceExposureClock() = realtime; GLR_AutoExposureFrame/ReadDue and VKAE_Begin ease and sample on it.
+
+**Verified.** Engine 0 new warnings. Not captured on a rig.
+
+## Patch 2317 — Borderless fullscreen no longer minimizes on alt-tab (Windows client)
+
+**Problem (Lex, 14 Dec).** A player: alt-tab "minimized the game" in borderless. vid_minonfocusloss defaulted to 1 (minimize any non-plain window).
+
+**Change.** Default 2 (only exclusive fullscreen); a saved 1 migrated once (cl_migratefocusdefault, cl_focus_default_migrated), as the rate/shadow migrations.
+
+**Verified.** Linux build 0 new warnings; the Windows build of gl_vidnt.c is the next release's.
+
 ## Patch 2315 — Move time clipped at an arrival gap is kept in a spare pool (server)
 
 **Problem.** P2312 left one class of the "commands the lobby never ran" prederror reports (ace_121138, colin): NEWSPEEDCHEATPROT credits each client's msec bank with wall time and clips it to 500 ms at every command. After an arrival gap H (a network hold, a server stall) the bank holds 500 + H when the queued commands arrive; the clip throws the H away, the commands then drain the bank to 500 - H, and since the client claims exactly real time the bank never refills: from then on jitter larger than the reserve drops commands ("ignoring N msecs"), and a gap over 500 ms drops its own commands at once.
