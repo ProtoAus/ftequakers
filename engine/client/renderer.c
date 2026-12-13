@@ -204,8 +204,10 @@ cvar_t r_drawentities						= CVARFD  ("r_drawentities", "1", 0, "Controls whethe
 cvar_t r_max_gpu_bones						= CVARD  ("r_max_gpu_bones", "", "Specifies the maximum number of bones that can be handled on the GPU. If empty, will guess.");
 cvar_t r_drawflat							= CVARAF ("r_drawflat", "0", "gl_textureless",
 													CVAR_ARCHIVE | CVAR_SEMICHEAT | CVAR_RENDERERCALLBACK | CVAR_SHADERSYSTEM);
-cvar_t r_lightmap							= CVARF ("r_lightmap", "0",
-													CVAR_ARCHIVE | CVAR_SEMICHEAT | CVAR_RENDERERCALLBACK | CVAR_SHADERSYSTEM);
+//FTESurf Patch 2329: no longer CVAR_SEMICHEAT (P2297's rule for purely visual views) nor archived (a debug view that
+//came back next session would read as broken lighting); the Source world shaders read it too (vmt/lightmapped, vmt/transition).
+cvar_t r_lightmap							= CVARFD ("r_lightmap", "0",
+													CVAR_RENDERERCALLBACK | CVAR_SHADERSYSTEM, "Show only the world's lighting: 1 white surfaces under their lightmap, 2 the same with each lightmap texel drawn as a block (Source maps; other maps draw 2 as 1, see gl_lightmap_nearest). 0 normal.");
 cvar_t r_wireframe							= CVARAFD ("r_showtris", "0",
 													"r_wireframe", 0, "Wireframe over everything, each part in its own colour (r_wireframe_colour_*). 1 = seen through walls, 2 = only where visible. r_wireframe_brushes, _displacements, _models and _vmodels turn on one part.");
 //FTESurf Patch 2303: wireframe by part; R_WireframeMode/R_WireframeColour below, read by the backends per batch.
@@ -217,7 +219,17 @@ cvar_t r_wireframe_colour_brushes			= CVARD ("r_wireframe_colour_brushes", "1 1 
 cvar_t r_wireframe_colour_displacements		= CVARD ("r_wireframe_colour_displacements", "1 0.6 0.25", "Wireframe colour of displacements, \"red green blue\" from 0 to 1.");
 cvar_t r_wireframe_colour_models			= CVARD ("r_wireframe_colour_models", "0.35 1 0.45", "Wireframe colour of models, \"red green blue\" from 0 to 1.");
 cvar_t r_wireframe_colour_vmodels			= CVARD ("r_wireframe_colour_vmodels", "0.45 0.75 1", "Wireframe colour of your view model, \"red green blue\" from 0 to 1.");
-cvar_t r_wireframe_colour_other				= CVARD ("r_wireframe_colour_other", "0.7 0.7 0.7", "Wireframe colour of everything else r_wireframe draws (particles, decals, sprites), \"red green blue\" from 0 to 1.");
+cvar_t r_wireframe_colour_other				= CVARD ("r_wireframe_colour_other", "0.7 0.7 0.7", "Wireframe colour of everything else r_wireframe draws (decals, CSQC polygons), \"red green blue\" from 0 to 1.");
+//FTESurf Patch 2325 (Lex, 14 Dec: "r_wireframe seperate colours for sprites/particles/trigger and clip brushes").
+cvar_t r_wireframe_sprites					= CVARD ("r_wireframe_sprites", "0", "Wireframe over sprites only. 1 = seen through walls, 2 = only where visible.");
+cvar_t r_wireframe_particles				= CVARD ("r_wireframe_particles", "0", "Wireframe over particles only (smoke, sparks, splashes). 1 = seen through walls, 2 = only where visible.");
+cvar_t r_wireframe_clips					= CVARD ("r_wireframe_clips", "0", "Wireframe over player clip brushes (the invisible walls) near you, drawn where visible. r_wireframe_tools_dist sets how near.");
+cvar_t r_wireframe_triggers				= CVARD ("r_wireframe_triggers", "0", "Wireframe over the map's trigger brushes (trigger_* entities such as teleports and pushes) near you, drawn where visible.");
+cvar_t r_wireframe_tools_dist				= CVARD ("r_wireframe_tools_dist", "1536", "r_wireframe_clips and r_wireframe_triggers: draw brushes within this many units of the view.");
+cvar_t r_wireframe_colour_sprites			= CVARD ("r_wireframe_colour_sprites", "1 0.45 0.85", "Wireframe colour of sprites, \"red green blue\" from 0 to 1.");
+cvar_t r_wireframe_colour_particles			= CVARD ("r_wireframe_colour_particles", "1 1 0.35", "Wireframe colour of particles, \"red green blue\" from 0 to 1.");
+cvar_t r_wireframe_colour_clips				= CVARD ("r_wireframe_colour_clips", "1 0.35 0.1", "Wireframe colour of player clip brushes, \"red green blue\" from 0 to 1.");
+cvar_t r_wireframe_colour_triggers			= CVARD ("r_wireframe_colour_triggers", "0.7 0.3 1", "Wireframe colour of trigger brushes, \"red green blue\" from 0 to 1.");
 cvar_t r_wireframe_width					= CVARD ("r_wireframe_width", "1", "Wireframe line width in pixels (your graphics driver may cap it).");
 cvar_t r_outline							= CVARD ("gl_outline", "0", "Draw some stylised outlines.");
 cvar_t r_outline_width						= CVARD ("gl_outline_width", "2", "The width of those outlines.");
@@ -229,19 +241,28 @@ cvar_t r_wireframe_smooth					= CVARD ("r_wireframe_smooth", "0", "1 = smooth (a
 int R_WireframeMode(int kind)
 {
 	cvar_t *c = (kind == R_WF_BRUSH) ? &r_wireframe_brushes : (kind == R_WF_DISP) ? &r_wireframe_displacements :
-		(kind == R_WF_MODEL) ? &r_wireframe_models : (kind == R_WF_VMODEL) ? &r_wireframe_vmodels : NULL;
+		(kind == R_WF_MODEL) ? &r_wireframe_models : (kind == R_WF_VMODEL) ? &r_wireframe_vmodels :
+		(kind == R_WF_SPRITE) ? &r_wireframe_sprites : (kind == R_WF_PARTICLE) ? &r_wireframe_particles :
+		(kind == R_WF_CLIP) ? &r_wireframe_clips : (kind == R_WF_TRIGGER) ? &r_wireframe_triggers : NULL;
 	if (c && c->ival)
 		return c->ival;
 	return r_wireframe.ival;
 }
 qboolean R_WireframeAny(void)
+{	//(clips and triggers are lines of their own, cl_ents.c CLQ1_AddWireframeTools; they need no wireframe pass)
+	return r_wireframe.ival || r_wireframe_brushes.ival || r_wireframe_displacements.ival || r_wireframe_models.ival || r_wireframe_vmodels.ival ||
+		r_wireframe_sprites.ival || r_wireframe_particles.ival;
+}
+float R_WireframeToolsDist(void)
 {
-	return r_wireframe.ival || r_wireframe_brushes.ival || r_wireframe_displacements.ival || r_wireframe_models.ival || r_wireframe_vmodels.ival;
+	return bound(64, r_wireframe_tools_dist.value, 16384);
 }
 void R_WireframeColour(int kind, vec4_t out)
 {
 	cvar_t *c = (kind == R_WF_BRUSH) ? &r_wireframe_colour_brushes : (kind == R_WF_DISP) ? &r_wireframe_colour_displacements :
-		(kind == R_WF_MODEL) ? &r_wireframe_colour_models : (kind == R_WF_VMODEL) ? &r_wireframe_colour_vmodels : &r_wireframe_colour_other;
+		(kind == R_WF_MODEL) ? &r_wireframe_colour_models : (kind == R_WF_VMODEL) ? &r_wireframe_colour_vmodels :
+		(kind == R_WF_SPRITE) ? &r_wireframe_colour_sprites : (kind == R_WF_PARTICLE) ? &r_wireframe_colour_particles :
+		(kind == R_WF_CLIP) ? &r_wireframe_colour_clips : (kind == R_WF_TRIGGER) ? &r_wireframe_colour_triggers : &r_wireframe_colour_other;
 	Vector4Set(out, bound(0, c->vec4[0], 1), bound(0, c->vec4[1], 1), bound(0, c->vec4[2], 1), 1);
 }
 float R_WireframeWidth(void)
@@ -445,6 +466,15 @@ qboolean R_SourceExposureSampleDue(double now, double lastread, const vec3_t sam
 	// the steady-state interval or stalling on an outstanding GPU read.
 	VectorSubtract(r_refdef.vieworg, sampledorg, delta);
 	return DotProduct(delta, delta) >= 256.0f * 256.0f;
+}
+
+/*FTESurf Patch 2318: automatic exposure eases (and samples) on the engine's frame clock, not the wall clock. They are the
+  same in play; a video capture with forced frame times (capture/capturedemo, replay videos) advances realtime by exactly
+  one video frame per frame however long the frame took to draw, so on the wall clock a slow capture frame (100 ms for a
+  1/60 s video frame) eased the exposure six times too far and the video's brightness swung far faster than in play.*/
+double R_SourceExposureClock(void)
+{
+	return realtime;
 }
 
 void R_SourceExposureApply(float *target, float measured, double captured, double integrated)
@@ -879,7 +909,7 @@ cvar_t vid_fullscreen						= CVARFD ("vid_fullscreen", "1",	CVAR_ARCHIVE|CVAR_VI
 //FTESurf Patch 268
 cvar_t vid_fullscreen_order					= CVARFD ("vid_fullscreen_order", "1", CVAR_ARCHIVE, "Which numbering vid_fullscreen uses.\n0: FTE upstream - 0 windowed, 1 exclusive, 2 borderless.\n1: FTESurf - 0 windowed, 1 borderless, 2 exclusive.\nOnly the cvar's meaning changes; the engine's internal modes are the same either way.");
 cvar_t vid_winmaximize						= CVARFD ("vid_winmaximize", "2", CVAR_ARCHIVE, "Whether a windowed session (vid_fullscreen 0, and anything that toggles back to windowed) is maximized.\n2: Always maximize - a normal window with a title bar, filling the desktop, with the taskbar still visible. vid_width/vid_height are ignored for this mode only; they still control borderless and exclusive fullscreen.\n1: Maximize when no size was asked for, or when the requested size plus its border and caption will not fit on the usable desktop. A size that does fit is used exactly.\n0: Never. A window whose client area is exactly vid_width*vid_height, even if that is larger than the screen and puts its title bar out of reach.\nUse 1 or 0 if you need a windowed capture at a specific resolution.");
-cvar_t vid_minonfocusloss					= CVARFD ("vid_minonfocusloss", "1", CVAR_ARCHIVE, "Minimize the window when it loses focus.\n0: Never - alt-tabbing out of a borderless window leaves it where it is.\n1: Minimize whenever the window is not a plain window, which includes borderless.\n2: Minimize only for a real exclusive-fullscreen mode switch, which is the only mode that has to give the display back.");
+cvar_t vid_minonfocusloss					= CVARFD ("vid_minonfocusloss", "2", CVAR_ARCHIVE, "Minimize the window when it loses focus (Windows).\n0: Never - alt-tabbing out of a borderless window leaves it where it is.\n1: Minimize whenever the window is not a plain window, which includes borderless.\n2: Minimize only for a real exclusive-fullscreen mode switch (vid_fullscreen 2), which is the only mode that has to give the display back; borderless (vid_fullscreen 1) stays put when you alt-tab.");	//FTESurf Patch 2317: default 2 (was 1)
 //FTESurf Patch 766
 cvar_t vid_borderless_capture				= CVARFD ("vid_borderless_capture", "1", CVAR_ARCHIVE|CVAR_VIDEOLATCH, "Whether screen capture can see borderless fullscreen (Windows, OpenGL; requires vid_restart; not with vid_srgb 2 or more).\n1: The window hangs one pixel past an edge of the screen that has no other monitor (the one below if every side has one), so it stays on the desktop compositor and OBS display capture sees the game. It is then presented as a window is, so G-SYNC needs its windowed mode and vid_vsync 0 does not tear.\n0: Exactly the screen's size. NVIDIA's OpenGL driver then presents the active window directly, as in exclusive fullscreen, and display capture gets no frames.");
 cvar_t vid_exclusive_desktopres				= CVARFD ("vid_exclusive_desktopres", "1", CVAR_ARCHIVE|CVAR_VIDEOLATCH, "What resolution exclusive fullscreen uses.\n0: Whatever vid_width/vid_height say, which will mode-switch the monitor if that is not what it is already running.\n1: Detect the display's current resolution and refresh rate and use that, so going exclusive does not change your mode. vid_width/vid_height still apply to the other modes.");
@@ -1871,6 +1901,15 @@ void Renderer_Init(void)
 	Cvar_Register (&r_wireframe_colour_models, GRAPHICALNICETIES);
 	Cvar_Register (&r_wireframe_colour_vmodels, GRAPHICALNICETIES);
 	Cvar_Register (&r_wireframe_colour_other, GRAPHICALNICETIES);
+	Cvar_Register (&r_wireframe_sprites, GRAPHICALNICETIES);	//FTESurf Patch 2325
+	Cvar_Register (&r_wireframe_particles, GRAPHICALNICETIES);
+	Cvar_Register (&r_wireframe_clips, GRAPHICALNICETIES);
+	Cvar_Register (&r_wireframe_triggers, GRAPHICALNICETIES);
+	Cvar_Register (&r_wireframe_tools_dist, GRAPHICALNICETIES);
+	Cvar_Register (&r_wireframe_colour_sprites, GRAPHICALNICETIES);
+	Cvar_Register (&r_wireframe_colour_particles, GRAPHICALNICETIES);
+	Cvar_Register (&r_wireframe_colour_clips, GRAPHICALNICETIES);
+	Cvar_Register (&r_wireframe_colour_triggers, GRAPHICALNICETIES);
 	Cvar_Register (&r_wireframe_width, GRAPHICALNICETIES);
 	Cvar_Register (&r_outline, GRAPHICALNICETIES);
 	Cvar_Register (&r_outline_width, GRAPHICALNICETIES);

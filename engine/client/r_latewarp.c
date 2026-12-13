@@ -5,7 +5,8 @@
 #include "shader.h"
 #include "r_latewarp.h"
 
-static cvar_t r_latewarp = CVARFD("r_latewarp", "0", CVAR_ARCHIVE|CVAR_NOTFROMSERVER, "OpenGL only. Re-reads the mouse just before showing each frame to cut view lag; display only. 0 off, 1 on, 2 (Wayland) show frames at the display refresh rate.");
+static void QDECL LW_Changed(struct cvar_s *var, char *oldvalue);	//FTESurf Patch 2319
+static cvar_t r_latewarp = CVARFCD("r_latewarp", "0", CVAR_ARCHIVE|CVAR_NOTFROMSERVER, LW_Changed, "OpenGL only. Re-reads the mouse just before showing each frame to cut view lag; display only. 0 off, 1 on, 2 (Wayland) show frames at the display refresh rate. During a timed run the value the run started with stays in force: a change applies from your next run.");
 static cvar_t r_latewarp_max = CVARFD("r_latewarp_max", "6", CVAR_ARCHIVE|CVAR_NOTFROMSERVER, "Largest view turn in degrees r_latewarp applies in one frame.");
 static cvar_t r_latewarp_overscan = CVARFD("r_latewarp_overscan", "0", CVAR_ARCHIVE|CVAR_NOTFROMSERVER,
 	"Mode 2 (Wayland OpenGL): render this percent of the screen's width/height extra on EACH edge (0-25). The visible FOV and HUD stay the same. More margin reduces edge smearing but costs GPU time.");
@@ -197,6 +198,24 @@ void LateWarp_RunLatch(void)
 	else
 		lwrun.jopen = false;
 }
+/*FTESurf Patch 2319 (Lex, 14 Dec: "couldn't get r_latewarp to turn on in a lobby"): the warp a recorded run shows is the
+  one latched when it started (P1938's evidence rule: the run's files declare it once), and a lobby records from the moment
+  you leave the start zone -- so turning it on mid-run did nothing visible until the next run, and nothing said so. Say so,
+  and say when the renderer cannot do it at all. The rule itself is unchanged.*/
+static void QDECL LW_Changed(struct cvar_s *var, char *oldvalue)
+{
+	int want = bound(0, var->ival, 2), was = oldvalue ? bound(0, atoi(oldvalue), 2) : 0;
+	if (want == was || qrenderer == QR_NONE)
+		return;	//(the saved value arriving at start-up is not a change anyone typed)
+	if (qrenderer != QR_OPENGL)
+	{
+		if (want)
+			Con_Printf("r_latewarp: OpenGL only (vid_renderer gl); this renderer draws without it\n");
+	}
+	else if (lwrun.recording && want != lwrun.mode)
+		Con_Printf("r_latewarp %i: applies from your next run; this run started with r_latewarp %i (reset or go back to the start)\n", want, lwrun.mode);
+}
+
 /*The rig's test cvars (debugspin injects real mouse counts) act only on a server running sv_cheats 1 and never while a run
   records or the input journal is open (worldofsurf-62): a stock client cannot write synthetic counts as device events.*/
 static qboolean LW_TestsAllowed(void)

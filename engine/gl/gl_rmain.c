@@ -3498,12 +3498,12 @@ static qboolean GLR_AutoExposureReadDue(qboolean rtview)
 	if (host_framecount == ae_framecount || (r_refdef.flags & RDF_NOWORLDMODEL) || rtview ||
 		r_refdef.vrect.width < vid.width/2 || r_refdef.vrect.height < vid.height/2)
 		return false;
-	return Sys_DoubleTime() - ae_lastread >= 0.1;
+	return R_SourceExposureClock() - ae_lastread >= 0.1;	//FTESurf Patch 2318: the frame clock
 }
 static void GLR_AutoExposureFrame(qboolean rtview, const float *crop, qboolean mayread)
 {
 	extern float r_autoexposure_value;
-	double now = Sys_DoubleTime(), dt;
+	double now = R_SourceExposureClock(), dt;	//FTESurf Patch 2318: the frame clock (a capture's forced step), not the wall
 	int x, y, w, h, r;
 	//only a Source map drawn with its HDR lighting (the plugin's MDLF_SOURCEHDR): the cvar outlives the csprogs that set it
 	if (!r_autoexposure.ival || !cl.worldmodel || !(cl.worldmodel->engineflags & MDLF_SOURCEHDR) ||

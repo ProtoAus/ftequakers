@@ -745,9 +745,14 @@ void Mod_Batches_Build(struct model_s *mod, struct builddata_s *bd);
 #define R_WF_MODEL	2
 #define R_WF_VMODEL	3
 #define R_WF_OTHER	4
+#define R_WF_SPRITE	5	//FTESurf Patch 2325
+#define R_WF_PARTICLE	6
+#define R_WF_CLIP	7	//cl_ents.c CLQ1_AddWireframeTools: player clip brushes
+#define R_WF_TRIGGER	8	//... and trigger_* brush entities
 int R_WireframeMode(int kind);
 qboolean R_WireframeAny(void);
 void R_WireframeColour(int kind, vec4_t out);
+float R_WireframeToolsDist(void);	//FTESurf Patch 2325
 float R_WireframeWidth(void);
 shader_t *Mod_RegisterBasicShader(struct model_s *mod, const char *texname, unsigned int usageflags, const char *shadertext, uploadfmt_t pixelfmt, unsigned int width, unsigned int height, void *pixeldata, void *palettedata);
 
@@ -778,6 +783,7 @@ void R_UpdateHDR(vec3_t org);
 #define SOURCE_AE_COLS 64
 extern cvar_t r_exposure, r_autoexposure, r_autoexposure_rate, r_autoexposure_current, r_autoexposure_sky, r_autoexposure_prebloom;
 extern float r_autoexposure_value;
+double R_SourceExposureClock(void);	//FTESurf Patch 2318: the clock automatic exposure eases and samples on
 qboolean R_SourceExposureSampleDue(double now, double lastread, const vec3_t sampledorg);
 void R_SourceExposureApply(float *target, float measured, double captured, double integrated);
 void R_SourceExposureTrace(const char *renderer, const char *phase, double sampleclock, float sampledexposure, float target);

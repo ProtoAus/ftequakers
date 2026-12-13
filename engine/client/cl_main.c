@@ -188,6 +188,10 @@ static qboolean cl_rate_migration_pending;
 static cvar_t cl_shadow_default_migrated = CVARFD("cl_shadow_default_migrated", "0", CVAR_ARCHIVE | CVAR_NOTFROMSERVER,
 	"Whether the old World of Surf renderer-default shadow value has been migrated.");
 static qboolean cl_shadow_default_migration_pending;
+//FTESurf Patch 2317: vid_minonfocusloss's default went 1 -> 2 (borderless no longer minimizes on alt-tab).
+static cvar_t cl_focus_default_migrated = CVARFD("cl_focus_default_migrated", "0", CVAR_ARCHIVE | CVAR_NOTFROMSERVER,
+	"Whether the old World of Surf vid_minonfocusloss default has been migrated.");
+static qboolean cl_focus_default_migration_pending;
 cvar_t cl_quake_player = CVARFD("cl_quake_player", "0", CVAR_ARCHIVE | CVAR_NOTFROMSERVER,
 	"Use the local Quake remaster player assets (console: quake [on|off]).");
 
@@ -225,6 +229,18 @@ static void CL_MigrateShadowDefault_f(void)
 	if (r_shadows.value == 0)
 		Cvar_Set(&r_shadows, "-1");
 	cl_shadow_default_migration_pending = true;
+}
+
+static void CL_MigrateFocusDefault_f(void)
+{
+	extern cvar_t vid_minonfocusloss;
+	if (Cmd_FromGamecode() || Cmd_IsInsecure() || cl_focus_default_migrated.ival ||
+	    cl_focus_default_migration_pending || Q_strcasecmp(FS_GamedirWireName(FS_GetGamedir(true)), "ftesurf"))
+		return;
+	// Configs saved the old default 1 even if untouched; it minimized borderless on every alt-tab.
+	if (!strcmp(vid_minonfocusloss.string, "1"))
+		Cvar_Set(&vid_minonfocusloss, vid_minonfocusloss.enginevalue);
+	cl_focus_default_migration_pending = true;
 }
 #endif
 static cvar_t	drate		= CVARFD("drate",		"3000000",	CVAR_ARCHIVE | CVAR_USERINFO, "A rough measure of the bandwidth to try to use while downloading (in bytes per second).");		// :)
@@ -6420,6 +6436,8 @@ void CL_Init (void)
 	Cmd_AddCommand ("cl_migrateratedefault", CL_MigrateRateDefault_f);
 	Cvar_Register(&cl_shadow_default_migrated, "client console variables");
 	Cmd_AddCommand ("cl_migrateshadowdefault", CL_MigrateShadowDefault_f);
+	Cvar_Register(&cl_focus_default_migrated, "client console variables");
+	Cmd_AddCommand ("cl_migratefocusdefault", CL_MigrateFocusDefault_f);	//FTESurf Patch 2317
 #endif
 	Cvar_Register (&drate,						cl_controlgroup);
 	Cvar_Register (&msg,						cl_controlgroup);
@@ -8606,7 +8624,7 @@ void CL_ExecInitialConfigs(char *resetcommand, qboolean fullvidrestart)
 		// After the saved profile; autoexec and final +set overrides win.
 		// Custom quake.rc/hexen.rc paths keep control of their own config order.
 		if (!Q_strcasecmp(FS_GamedirWireName(FS_GetGamedir(true)), "ftesurf"))
-			Cbuf_AddText ("cl_migrateratedefault\ncl_migrateshadowdefault\n", RESTRICT_LOCAL);
+			Cbuf_AddText ("cl_migrateratedefault\ncl_migrateshadowdefault\ncl_migratefocusdefault\n", RESTRICT_LOCAL);
 		if ((def != FDEPTH_MISSING || cfgdef != FDEPTH_MISSING) && !FS_FileIsAddonOnly("autoexec.cfg"))
 			Cbuf_AddText ("exec autoexec.cfg\n", RESTRICT_LOCAL);
 	}
@@ -8653,6 +8671,11 @@ void CL_ExecInitialConfigs(char *resetcommand, qboolean fullvidrestart)
 	{
 		Cvar_Set(&cl_shadow_default_migrated, "1");
 		cl_shadow_default_migration_pending = false;
+	}
+	if (cl_focus_default_migration_pending)
+	{
+		Cvar_Set(&cl_focus_default_migrated, "1");
+		cl_focus_default_migration_pending = false;
 	}
 #endif
 

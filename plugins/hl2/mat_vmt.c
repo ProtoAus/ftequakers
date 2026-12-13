@@ -3297,6 +3297,39 @@ static void VMT_NoSnow(const vmtstate_t *st, char *progargs, size_t size)
 		Q_strlcat(progargs, "#NOSNOW", size);
 }
 
+/*FTESurf Patch 2320 (Lex, 14 Dec: surf_fruits "cubemaps still insane"): which $envmap values name a cube the map's
+  cubemap build makes -- the literal env_cubemap, and the names vbsp patches in for it: maps/<map>/c<x>_<y>_<z> and
+  maps/<map>/cubemapdefault (".vtf" / ".hdr" optional). A map compiled without buildcubemaps ships vbsp's stand-in for
+  all of them, a bright sky picture (surf_fruits: average ~200/255), and every such surface mirrors it at full tint.*/
+static qboolean VMT_EnvmapBuildDependent(const char *e)
+{
+	const char *b;
+	int n = 0;
+	if (!Q_strcasecmp(e, "env_cubemap"))
+		return true;
+	if (Q_strncasecmp(e, "maps/", 5) && Q_strncasecmp(e, "materials/maps/", 15))
+		return false;
+	b = strrchr(e, '/');
+	b = b ? b + 1 : e;
+	if (!Q_strncasecmp(b, "cubemapdefault", 14))
+		return !b[14] || b[14] == '.';
+	if (*b != 'c' && *b != 'C')
+		return false;
+	for (b++; ; b++)
+	{	//c<int>_<int>_<int>
+		if (*b == '-')
+			b++;
+		if (*b < '0' || *b > '9')
+			return false;
+		while (*b >= '0' && *b <= '9')
+			b++;
+		if (++n == 3)
+			return !*b || *b == '.';
+		if (*b != '_')
+			return false;
+	}
+}
+
 static void Shader_GenerateFromVMT(parsestate_t *ps, vmtstate_t *st, const char *shortname, void (*LoadMaterialString)(parsestate_t *ps, const char *script))
 {
 	size_t offset = 0;
@@ -3568,6 +3601,11 @@ static void Shader_GenerateFromVMT(parsestate_t *ps, vmtstate_t *st, const char 
 			//curbatch->envmap -- see the sentinel emit in the shared tail.
 			if (!strcmp(st->envmap, "env_cubemap") && hl2_envcubemap && hl2_envcubemap->ival)
 				st->wantenvcube = true;
+			//FTESurf Patch 2320: a cube that exists only once the mapper builds cubemaps. On a map that never did,
+			//the shaders scale it by hl2_envmap_unbuilt (read at draw time, so a material shared with a map that
+			//did build its cubemaps stays at full strength there).
+			if (VMT_EnvmapBuildDependent(st->envmap) && strlen(progargs) + 12 < sizeof(progargs))
+				Q_strlcat(progargs, "#ENVDEFAULT", sizeof(progargs));
 		}
 	}
 

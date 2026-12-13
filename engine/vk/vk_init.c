@@ -3497,7 +3497,7 @@ static qboolean VKAE_Begin(void)
 	if (vkae.framecount == host_framecount)
 		return false;
 	vkae.framecount = host_framecount;
-	now = Sys_DoubleTime();
+	now = R_SourceExposureClock();	//FTESurf Patch 2318: the frame clock (a capture's forced step), not the wall
 	dt = bound(0, now - vkae.lastframe, 0.25);
 	vkae.lastframe = now;
 	r_autoexposure_value += (vkae.target - r_autoexposure_value) * (1 - exp(-max(0, r_autoexposure_rate.value) * dt));

@@ -3813,6 +3813,8 @@ struct brushviz_s
 	float		fillalpha;
 	int		nolines;	//Patch 331 addendum: fill-only pass (the in-view set)
 	qboolean teleport;	//P693: CSQC's entity classname, not brush contents
+	qboolean usecolour;	//FTESurf Patch 2325: r_wireframe_clips/_triggers draw in their own colour
+	vec3_t colour;
 	qboolean transform;
 	vec3_t origin, axis[3];
 };
@@ -3844,7 +3846,8 @@ static void CLQ1_DrawOneBrush (void *ctx, const q2cbrush_t *brush)
 		}
 	}
 
-	if (v->teleport)							{r=1.0; g=0.12; b=0.12;}
+	if (v->usecolour)							{r=v->colour[0]; g=v->colour[1]; b=v->colour[2];}	//FTESurf Patch 2325
+	else if (v->teleport)						{r=1.0; g=0.12; b=0.12;}
 	else if (brush->contents & FTECONTENTS_PLAYERCLIP)	{r=1.0; g=0.35; b=0.10;}
 	else if (brush->contents & FTECONTENTS_SOLID)	{r=0.25; g=0.80; b=0.25;}
 	else											{r=0.40; g=0.55; b=1.00;}
@@ -3953,6 +3956,147 @@ void CLQ1_AddVisibleBrushes(void)
 		Con_Printf("r_showbrushes %i: %i brush(es), %i face(s) within %g units, mask 0x%x%s\n",
 			r_showbrushes.ival, v.brushes, v.faces, d, v.mask,
 			v.expand?" (SWEPT hull: offset by the 32x32x62 player box, so it hangs below the brush)":"");
+	}
+#endif
+}
+
+/*FTESurf Patch 2325 (Lex, 14 Dec: "r_wireframe separate colours for ... trigger and clip brushes"): neither has a face
+  the renderer draws (hl2_hidetools gives tool faces a nodraw shader, and world batches drop those), so they cannot ride
+  the wireframe pass. Their brushes can: clips from the world's BIH (PLAYERCLIP/MONSTERCLIP contents, as r_showbrushes
+  mask 0x30000), triggers from each trigger_* entity's own submodel BIH (its "*N" in the entity lump, posed by its keys,
+  as SurfView_Teleports does). Lines only, depth-tested (a see-through line from a scene-tri batch draws nothing:
+  Patch 331), within r_wireframe_tools_dist, in r_wireframe_colour_clips / _triggers. r_wireframe on its own shows them too.*/
+#if defined(Q2BSPS) || defined(Q3BSPS)
+#define WF_TRIGGERS_MAX 1024
+static struct
+{
+	model_t *world;
+	int count;
+	struct {model_t *mod; vec3_t origin, angles, mins, maxs;} t[WF_TRIGGERS_MAX];
+} wf_triggers;
+static void CLQ1_WireframeTriggerList(void)
+{
+	const char *data = Mod_GetEntitiesString(cl.worldmodel);
+	char key[256], value[1024], cn[128], mdl[64];
+	vec3_t org, ang;
+	model_t *mod;
+	wf_triggers.world = cl.worldmodel;
+	wf_triggers.count = 0;
+	while (data && (data = COM_ParseOut(data, key, sizeof(key))) && key[0] == '{')
+	{
+		*cn = *mdl = 0;
+		VectorClear(org);
+		VectorClear(ang);
+		while ((data = COM_ParseOut(data, key, sizeof(key))) && key[0] != '}')
+		{
+			if (!(data = COM_ParseOut(data, value, sizeof(value))))
+				break;
+			if (!strcmp(key, "classname"))
+				Q_strncpyz(cn, value, sizeof(cn));
+			else if (!strcmp(key, "model"))
+				Q_strncpyz(mdl, value, sizeof(mdl));
+			else if (!strcmp(key, "origin"))
+				sscanf(value, "%f %f %f", &org[0], &org[1], &org[2]);
+			else if (!strcmp(key, "angles"))
+				sscanf(value, "%f %f %f", &ang[0], &ang[1], &ang[2]);
+			else if (!strcmp(key, "angle"))
+				ang[1] = atof(value);
+		}
+		if (!data)
+			break;
+		if (strncmp(cn, "trigger_", 8) || mdl[0] != '*' || wf_triggers.count >= WF_TRIGGERS_MAX)
+			continue;
+		mod = Mod_ForName(Mod_FixName(mdl, cl.worldmodel->publicname), MLV_SILENT);
+		if (!mod || mod->loadstate != MLS_LOADED || !mod->cnodes)
+			continue;
+		wf_triggers.t[wf_triggers.count].mod = mod;
+		VectorCopy(org, wf_triggers.t[wf_triggers.count].origin);
+		VectorCopy(ang, wf_triggers.t[wf_triggers.count].angles);
+		VectorAdd(org, mod->mins, wf_triggers.t[wf_triggers.count].mins);	//angles ignored for the cull: a little generous
+		VectorAdd(org, mod->maxs, wf_triggers.t[wf_triggers.count].maxs);
+		if (ang[0] || ang[1] || ang[2])
+		{	//a rotated trigger: cull on the sphere that holds it
+			float rad = max(VectorLength(mod->mins), VectorLength(mod->maxs));
+			VectorSet(wf_triggers.t[wf_triggers.count].mins, org[0]-rad, org[1]-rad, org[2]-rad);
+			VectorSet(wf_triggers.t[wf_triggers.count].maxs, org[0]+rad, org[1]+rad, org[2]+rad);
+		}
+		wf_triggers.count++;
+	}
+}
+#endif
+void CLQ1_AddWireframeTools(void)
+{
+#if defined(Q2BSPS) || defined(Q3BSPS)
+	struct brushviz_s v;
+	vec3_t mins, maxs, fwd, right, up;
+	vec4_t colour;
+	float d;
+	int i, k, clips = R_WireframeMode(R_WF_CLIP), triggers = R_WireframeMode(R_WF_TRIGGER), cb = 0, tb = 0, tn = 0;
+	static int lastclips, lasttriggers;
+	if ((!clips && !triggers) || !cl.worldmodel || cl.worldmodel->loadstate != MLS_LOADED || !cl.worldmodel->cnodes)
+	{
+		lastclips = lasttriggers = 0;
+		return;
+	}
+	if (R2D_Flush)
+		R2D_Flush();
+	d = R_WireframeToolsDist();
+	VectorSet(mins, r_refdef.vieworg[0]-d, r_refdef.vieworg[1]-d, r_refdef.vieworg[2]-d);
+	VectorSet(maxs, r_refdef.vieworg[0]+d, r_refdef.vieworg[1]+d, r_refdef.vieworg[2]+d);
+	memset(&v, 0, sizeof(v));
+	v.shader = R_RegisterShader("hullshader", SUF_NONE,
+		"{\n"
+			"polygonoffset\n"
+			"{\n"
+				"map $whiteimage\n"
+				"rgbgen vertex\n"
+			"}\n"
+		"}\n");
+	v.usecolour = true;
+	if (clips)
+	{
+		R_WireframeColour(R_WF_CLIP, colour);
+		VectorCopy(colour, v.colour);
+		v.mask = FTECONTENTS_PLAYERCLIP|FTECONTENTS_MONSTERCLIP;
+		BIH_EnumBrushes(cl.worldmodel, mins, maxs, CLQ1_DrawOneBrush, &v);
+		cb = v.brushes;
+	}
+	if (triggers)
+	{
+		vec3_t all0 = {-131072, -131072, -131072}, all1 = {131072, 131072, 131072};
+		if (wf_triggers.world != cl.worldmodel)
+			CLQ1_WireframeTriggerList();
+		R_WireframeColour(R_WF_TRIGGER, colour);
+		VectorCopy(colour, v.colour);
+		v.mask = 0;
+		for (i = 0; i < wf_triggers.count; i++)
+		{
+			for (k = 0; k < 3; k++)
+				if (wf_triggers.t[i].maxs[k] < mins[k] || wf_triggers.t[i].mins[k] > maxs[k])
+					break;
+			if (k < 3)
+				continue;
+			v.transform = (wf_triggers.t[i].origin[0] || wf_triggers.t[i].origin[1] || wf_triggers.t[i].origin[2] ||
+				wf_triggers.t[i].angles[0] || wf_triggers.t[i].angles[1] || wf_triggers.t[i].angles[2]);
+			if (v.transform)
+			{
+				AngleVectors(wf_triggers.t[i].angles, fwd, right, up);
+				VectorCopy(wf_triggers.t[i].origin, v.origin);
+				VectorCopy(fwd, v.axis[0]);
+				VectorNegate(right, v.axis[1]);
+				VectorCopy(up, v.axis[2]);
+			}
+			BIH_EnumBrushes(wf_triggers.t[i].mod, all0, all1, CLQ1_DrawOneBrush, &v);
+			tn++;
+		}
+		tb = v.brushes - cb;
+	}
+	if (clips != lastclips || triggers != lasttriggers)
+	{	//one readout when turned on: a blank screen should say why
+		lastclips = clips;
+		lasttriggers = triggers;
+		Con_Printf("r_wireframe tools within %g units: %i clip brush(es); %i of %i trigger entities, %i brush(es)\n",
+			d, cb, tn, triggers ? wf_triggers.count : 0, tb);
 	}
 #endif
 }
@@ -7316,6 +7460,7 @@ void CL_LinkPacketEntities (void)
 	CLQ1_AddVisibleBBoxes();
 	CLQ1_AddVisibleHulls();
 	CLQ1_AddVisibleBrushes();	//FTESurf Patch 319
+	CLQ1_AddWireframeTools();	//FTESurf Patch 2325
 	CLQ1_AddHoverBrushes();	//FTESurf Patch 331
 	CLQ1_AddSurfView();	//FTESurf Patch 776
 

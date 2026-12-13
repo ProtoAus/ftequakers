@@ -6871,6 +6871,8 @@ static int GLBE_WireKind(void)
 {
 	const batch_t *b = shaderstate.curbatch;
 	const entity_t *e = shaderstate.curentity;
+	if (b && (b->flags & BEF_PARTICLE))	//FTESurf Patch 2325
+		return R_WF_PARTICLE;
 	if (e && (e->flags & RF_WEAPONMODEL))
 		return R_WF_VMODEL;
 	if (b && (b->flags & BEF_DISPLACEMENT))
@@ -6879,6 +6881,8 @@ static int GLBE_WireKind(void)
 		return (b && b->texture) ? R_WF_BRUSH : R_WF_OTHER;
 	if (e && e->model && e->model->type != mod_sprite)
 		return R_WF_MODEL;
+	if (e && e->model)	//FTESurf Patch 2325: a sprite
+		return R_WF_SPRITE;
 	return R_WF_OTHER;
 }
 

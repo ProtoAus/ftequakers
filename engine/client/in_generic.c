@@ -358,6 +358,7 @@ static const char *in_jrn_rendercvars[] =
 	"r_lightmap_saturation",
 	"r_shadow_realtime_world",	/*a different lighting model altogether*/
 	"r_wireframe", "r_showbboxes",	/*Patch 2297: no longer CVAR_CHEAT; recorded, not judged*/
+	"r_lightmap",				/*Patch 2329: no longer CVAR_SEMICHEAT; recorded, not judged*/
 	NULL
 };
 #define MAX_JRN_RENDERCVARS 16

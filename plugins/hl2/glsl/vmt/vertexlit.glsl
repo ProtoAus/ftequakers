@@ -28,6 +28,8 @@
 !!cvar3f r_shadows_sunlm=0 0 0
 !!cvar3f r_shadows_sundir=0 0 -1
 !!cvarf r_autoexposure_sky=1
+!!cvarf hl2_envmap_unbuilt=0.25
+!!cvarf hl2_cubemaps_unbuilt=0
 
 // envmaps only
 !!samps =REFLECTCUBEMASK reflectmask reflectcube
@@ -126,6 +128,12 @@ varying vec4 light;	//.a: FTESurf Patch 1780, Strata's baked direct sun share (t
 //in place of the light fold's directional term (a cube from one trace at its origin, on a half-lambert ramp: the
 //corrugated ramp drew flat where Momentum's grooves go dark).
 uniform float cvar_r_autoexposure_sky;	//FTESurf Patch 1811: Source exposes the envmap with the rest of the pixel
+uniform float cvar_hl2_envmap_unbuilt, cvar_hl2_cubemaps_unbuilt;	//FTESurf Patch 2320
+#ifdef ENVDEFAULT	//FTESurf Patch 2320: a build-dependent cube (env_cubemap / vbsp's c*_*_* / cubemapdefault) on a map that never built one
+#define ENVBUILT mix(1.0, cvar_hl2_envmap_unbuilt, cvar_hl2_cubemaps_unbuilt)
+#else
+#define ENVBUILT 1.0
+#endif
 #if defined(FAKESHADOWS) && !defined(VC) && !defined(AMBIENTCUBE)
 	#define LIVESUN
 	varying vec3 lsun_t;	//toward the sun in (s, t, n)
@@ -559,7 +567,7 @@ uniform float cvar_r_autoexposure_sky;	//FTESurf Patch 1811: Source exposes the 
 	//FTESurf Patch 268 B: end of the ENVSRCMASK wrapper.
 	#endif
 
-		vec3 cube_tint = vec3(ENVTINT);
+		vec3 cube_tint = vec3(ENVTINT) * ENVBUILT;	//FTESurf Patch 2320
 		vec3 cube_sat = vec3(ENVSAT);
 
 	//FTESurf Patch 268 B: Source's envmap term, under #ENVSRCSPEC --

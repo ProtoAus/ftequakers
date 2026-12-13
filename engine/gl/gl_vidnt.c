@@ -3188,6 +3188,8 @@ static LONG WINAPI GLMainWndProc (
 
 			vid_minonfocusloss 1 keeps that behaviour because it is what every build
 			up to here did; 2 restricts it to the mode that genuinely needs it.
+			Patch 2317 made 2 the default (players read the minimize as "borderless
+			does not work") and migrates a saved 1 once (cl_migratefocusdefault).
 			*/
 			{
 				extern cvar_t vid_minonfocusloss;

@@ -7469,7 +7469,7 @@ static void PScript_DrawParticleTypes (void)
 	{
 		if (type->clippeddecals)
 		{
-			if (cl_numstris && cl_stris[cl_numstris-1].shader == type->looks.shader && cl_stris[cl_numstris-1].flags == 0)
+			if (cl_numstris && cl_stris[cl_numstris-1].shader == type->looks.shader && cl_stris[cl_numstris-1].flags == BEF_PARTICLE)
 				scenetri = &cl_stris[cl_numstris-1];
 			else
 			{
@@ -7480,7 +7480,7 @@ static void PScript_DrawParticleTypes (void)
 				}
 				scenetri = &cl_stris[cl_numstris++];
 				scenetri->shader = type->looks.shader;
-				scenetri->flags = 0;
+				scenetri->flags = BEF_PARTICLE;	//FTESurf Patch 2325: a tag for r_wireframe_particles
 				scenetri->firstidx = cl_numstrisidx;
 				scenetri->firstvert = cl_numstrisvert;
 				scenetri->numvert = 0;
@@ -7577,7 +7577,7 @@ static void PScript_DrawParticleTypes (void)
 		bdraw = NULL;
 		pdraw = NULL;
 		tdraw = NULL;
-		batchflags = 0;
+		batchflags = BEF_PARTICLE;	//FTESurf Patch 2325: a tag for r_wireframe_particles
 
 		// set drawing methods by type and cvars and hope branch
 		// prediction takes care of the rest
@@ -7602,7 +7602,7 @@ static void PScript_DrawParticleTypes (void)
 			break;
 		case PT_SPARK:
 			tdraw = R_AddLineSparkParticle;
-			batchflags = BEF_LINES;
+			batchflags = BEF_LINES|BEF_PARTICLE;
 			break;
 		case PT_SPARKFAN:
 			pdraw = sparkfanparticles;

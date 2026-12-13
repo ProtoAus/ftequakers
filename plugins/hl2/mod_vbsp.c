@@ -233,6 +233,8 @@ static cvar_t *hl2_dispwinding;	//FTESurf Patch 256
 cvar_t *hl2_hidetools;	//FTESurf: shared with mat_vmt.c
 static cvar_t *hl2_overlays;	//FTESurf: LUMP_OVERLAYS -> info_overlay entity synthesis
 static cvar_t *hl2_cubemaps;		//FTESurf Build 13: env_cubemap, see VBSP_LoadCubemaps
+static cvar_t *hl2_cubemaps_unbuilt;	//FTESurf Patch 2320: set per map; the vmt shaders read it with hl2_envmap_unbuilt
+static cvar_t *hl2_envmap_unbuilt;
 static cvar_t *hl2_lt_baked;		//FTESurf Patch 163: sp_N.vhv static prop lighting, see VBSP_LoadPropBakedLight
 static cvar_t *hl2_lt_baked_vc;		//FTESurf Patch 259: the live on/off for the per-vertex half of it
 static int vbsp_vc_live = -1;		//...as last applied, so a change can invalidate the cached lighting solve
@@ -15924,10 +15926,14 @@ static void VBSP_LoadCubemaps (model_t *mod, qbyte *mod_base, vlump_t *l)
 	mod->numenvmaps = 0;
 	cube_stat_count = cube_stat_missing = cube_stat_default = cube_stat_hdr = 0;
 
+	if (hl2_cubemaps_unbuilt)
+		cvarfuncs->ForceSetString(hl2_cubemaps_unbuilt->name, "0");
 	if (hl2_cubemaps && !hl2_cubemaps->ival)
 		return;
 
 	count = (l->filelen % sizeof(*in)) ? 0 : l->filelen / sizeof(*in);
+	if (!count && hl2_cubemaps_unbuilt)	//FTESurf Patch 2320: this map never built its cubemaps (see VMT_EnvmapBuildDependent)
+		cvarfuncs->ForceSetString(hl2_cubemaps_unbuilt->name, "1");
 
 	//"maps/surf_666.bsp" -> "surf_666".  COM_FileBase is engine-only; plugins
 	//are separately linked shared objects and see only the function tables.
@@ -17157,6 +17163,8 @@ qboolean VBSP_Init(void)
 		VBSP_LoadCubemaps.  Worth having as a toggle because a cubemap fetch is
 		a dependent texture read on every env-mapped pixel.
 		*/
+		hl2_cubemaps_unbuilt = cvarfuncs->GetNVFDG("hl2_cubemaps_unbuilt", "0", CVAR_NOSET|CVAR_NOSAVE, "Set by the game; leave it alone. 1 while the loaded Source map has no built cubemaps (FTESurf Patch 2320).", MAPOPTIONS);
+		hl2_envmap_unbuilt = cvarfuncs->GetNVFDG("hl2_envmap_unbuilt", "0.25", CVAR_ARCHIVE, "Reflection strength on a Source map that never built its cubemaps, where every env_cubemap surface mirrors the map compiler's stand-in sky picture. 0 none, 1 full strength as Source draws it. Changes live.", MAPOPTIONS);
 		hl2_cubemaps = cvarfuncs->GetNVFDG("hl2_cubemaps", "1", CVAR_MAPLATCH, "Load a Source map's baked env_cubemap reflections and pick the nearest per surface, as Source does.\n0: no cubemap reflections at all (cheaper; env-mapped surfaces go flat).\n1: normal (default).", MAPOPTIONS);
 		/*
 		FTESurf Patch 163.  VRAD's own per-vertex lighting for each static prop,

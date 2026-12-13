@@ -682,6 +682,17 @@ qboolean CL_FriendsSign(const char *nonce, const char *op, const char *who, char
 			if (!((*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'f')))
 				return false;
 	}
+	else if (!strcmp(op, "add"))
+	{	/*FTESurf Patch 2328: the profile page's "Add friend". who is the player's 8-hex mark or 12-hex handle. A friend
+		  request is a post, so P1009's gate above already refuses it while a remote server is connected (it can drive
+		  the menu); like the tournament and story editor ops, a loopback game is refused too.*/
+		size_t len = strlen(who);
+		if (cls.state != ca_disconnected || CL_TryingToConnect()) return false;
+		if (len != 8 && len != 12) return false;
+		for (p = who; *p; p++)
+			if (!((*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'f')))
+				return false;
+	}
 	else if (!strcmp(op, "message"))
 	{
 		const char *colon = strchr(who, ':');

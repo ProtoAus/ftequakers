@@ -41,6 +41,9 @@
 !!cvar3f r_shadows_sundir=0 0 -1
 !!cvarf gl_overbright
 !!cvarf r_autoexposure_sky=1
+!!cvarf r_lightmap=0
+!!cvarf hl2_envmap_unbuilt=0.25
+!!cvarf hl2_cubemaps_unbuilt=0
 !!cvarf r_shadows_bias=0.5
 !!cvarf r_shadows_worldbias=0
 !!cvarf r_snowcover=0
@@ -272,6 +275,30 @@ varying vec2 lm1, lm2, lm3;
 #endif
 	uniform float cvar_gl_overbright;
 	uniform float cvar_r_autoexposure_sky;	//FTESurf Patch 1811: Source exposes the envmap with the rest of the pixel
+	//FTESurf Patch 2329 (Lex, 14 Dec: "a cvar for lightmap ... the world in a solid white texture with the lightmap
+	//drawn on it, and also in point filtering mode ... r_lightmap 0/1/2 did nothing"): r_lightmap 1 = white surfaces
+	//under their lightmap (the engine's own r_lightmap shader never reaches a Source material), 2 = the same with each
+	//lightmap texel drawn as a block (snapped to texel centres with e_lmsize, as the bicubic filter reads it).
+	uniform float cvar_r_lightmap;
+	vec2 lmview_c(vec2 c)
+	{
+		return (cvar_r_lightmap > 1.5) ? (floor(c * e_lmsize.xy) + 0.5) * e_lmsize.zw : c;
+	}
+	vec3 lightmap_view()
+	{
+#ifdef LIGHTSTYLED
+		return texture2D(s_lightmap0, lmview_c(lm0)).rgb * e_lmscale[0].rgb + texture2D(s_lightmap1, lmview_c(lm1)).rgb * e_lmscale[1].rgb +
+		       texture2D(s_lightmap2, lmview_c(lm2)).rgb * e_lmscale[2].rgb + texture2D(s_lightmap3, lmview_c(lm3)).rgb * e_lmscale[3].rgb;
+#else
+		return texture2D(s_lightmap, lmview_c(lm0)).rgb * e_lmscale.rgb;
+#endif
+	}
+	uniform float cvar_hl2_envmap_unbuilt, cvar_hl2_cubemaps_unbuilt;	//FTESurf Patch 2320
+#ifdef ENVDEFAULT	//FTESurf Patch 2320: a build-dependent cube (env_cubemap / vbsp's c*_*_* / cubemapdefault) on a map that never built one
+#define ENVBUILT mix(1.0, cvar_hl2_envmap_unbuilt, cvar_hl2_cubemaps_unbuilt)
+#else
+#define ENVBUILT 1.0
+#endif
 	vec3 lightmap_fragment()
 	{
 		vec3 lightmaps;
@@ -655,7 +682,7 @@ varying vec2 lm1, lm2, lm3;
 	//FTESurf Patch 1811: in LINEAR light, as Source: cube * mask * tint, contrast, saturation, then the tonemap scale (the
 	//exposure, r_autoexposure_sky^2.2) and the add onto the linear diffuse, encoded after (this cube is sRGB-encoded).
 	#ifdef ENVSRCSPEC
-		vec3 cube_tint = vec3(ENVTINT);
+		vec3 cube_tint = vec3(ENVTINT) * ENVBUILT;	//FTESurf Patch 2320
 		vec3 cube_sat = vec3(ENVSAT);
 		vec3 spec = pow(textureCube(s_reflectcube, cube_c).rgb, vec3(2.2)) * (1.0 - snowk) * vec3(refl,refl,refl);	//snow is matte
 		spec *= cube_tint;
@@ -664,7 +691,7 @@ varying vec2 lm1, lm2, lm3;
 		diffuse_f.rgb = pow(pow(max(diffuse_f.rgb, vec3(0.0)), vec3(2.2)) + spec * pow(cvar_r_autoexposure_sky, 2.2), vec3(1.0/2.2));
 	//FTESurf Patch 268 B: without #ENVSRCSPEC, today's line, verbatim.
 	#else
-		diffuse_f.rgb = pow(pow(max(diffuse_f.rgb, vec3(0.0)), vec3(2.2)) + (pow(textureCube(s_reflectcube, cube_c).rgb, vec3(2.2)) * (1.0 - snowk) * vec3(refl,refl,refl)) * pow(cvar_r_autoexposure_sky, 2.2), vec3(1.0/2.2));
+		diffuse_f.rgb = pow(pow(max(diffuse_f.rgb, vec3(0.0)), vec3(2.2)) + (pow(textureCube(s_reflectcube, cube_c).rgb, vec3(2.2)) * (1.0 - snowk) * vec3(refl,refl,refl)) * pow(cvar_r_autoexposure_sky, 2.2) * ENVBUILT, vec3(1.0/2.2));
 	//FTESurf Patch 268 B: end of the ENVSRCSPEC wrapper.
 	#endif
 #endif
@@ -675,6 +702,7 @@ varying vec2 lm1, lm2, lm3;
 		//refl was a constant zero, so #ENVFROMBASE on a transition material has
 		//never reflected anything until now.)
 		diffuse_f.a *= float(ALPHA);
+		if (cvar_r_lightmap > 0.5) diffuse_f.rgb = lightmap_view();	//FTESurf Patch 2329
 
 #ifdef NOFOG
 		gl_FragColor = diffuse_f;
