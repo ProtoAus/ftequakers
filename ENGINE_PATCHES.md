@@ -1,5 +1,43 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2298 — Tournaments: knocked-out view, "has readied", smooth cards, full-size pictures
+
+**Problem.** Lex (13 Dec), tournament mode: knocked out into spectate, "a broken spectate mode": the Quake model drew in first person; the race strip's gradient left a gap at the top of the screen; no word when a player readied; the countdown text looked bad as it grew and shrank; the map pictures in your turn's pick and the winner's Steam picture were low quality.
+
+**Change.** WorldofSurf client, menu and server QC and surfd (no engine change; ENGINE.txt's pin moves for P2297).
+- Spectate: a forced spectator follows players with the engine's own tracking (cl_cam.c Cam_TourneyTrackOnly), which puts the eye in the tracked player (player_localentnum), while Body_Predraw drew their Quake body round the camera and QP_SelfFrame ran the spectator's own live body and camera. `Spec_NativeEye` hides the tracked body (as spectate's first person does through spc_hideslot) and a `*spectator` has no live view.
+- TRace_Draw's backdrop began at tour_racetop = y0 - 6*sc, 4*hud_scale below the top edge; it now fades down from y 0 (tour_racetop keeps clearing the run timer).
+- `<name> has readied` (PRINT_CHAT): in warmup from Tour_WarmReady (at most once per 5 s a player), in the host-start ready check from Tour_Announce comparing surfd's `ready` (autostart readies everyone and leaves loading in the same revision, so it says nothing). Tour_IsReady (warmup: the player's `*tqready`; otherwise the row's surfd field) lights the top-left standings plate (Players_Plate hot) with READY, and fixes the F6 pill and "Ready: n of m", which read surfd's field only (0 all warmup).
+- TFx_Text drew the cards' display text at up to ~1.7x the display ladder's 80 px top bake, point-sampled under r_font_linear 0: stair-stepped glyphs as they scaled. It now draws display text from its own slot `fstour_smooth` (`pixels=1 linear=1 48 96 160 224`, as cl_joke.qc's giant letters).
+- In game the map rows use the 160x90 cell of gfx/mapthumbs/hd<N> (mapmeta's 14th/15th fields) where the install has that page at 1920x2016, and your turn's rows are 84 px (135x76 pictures; were 64x36 from the 128x72 atlas). The menu's draft cards wider than the HD cell load the map's own picture (a local mapshot, else the bounded 1920x1080 `-bg.jpg` online, as the loading card), drawing the cell until it has loaded.
+- Champion picture: drawn 184 px from the 64 px game copy. surfd steamsync keeps the linked accounts' Steam `_full.jpg` (184 px) as `<hash>.full.jpg` (full_pictures: a pass of its own after the picture pass, accounts only, its own retry markers and pruning); `/api/board?avatar=<mark>&size=full` serves it as a JPEG; TFx_Face loads it as an image past 80 px (the engine downloads http(s) image names), the 64 px copy until then or where there is none.
+
+**Verified.** Linux, RTX 2080 SUPER, headless sway (GL) rigs with a dedicated server on surf_kitsune, the client fed `tourney_*` lines (FTESurf-worktrees/lexlist-20261213-29 runs/): ready plates; the countdown digit zoomed 4x, smooth against stair steps before; your-turn rows with HD pictures (the same arm without the HD page shows the title card); the champion face from a local HTTP server shows a 2 px checker that a 64 px source cannot. surfd test_fullpics 4 OK; test_ranked 164 ok, its one failure also on the untouched base. fteqcc 0 new warnings, qcframes, qcprec 0 flagged. Not rigged: a real knocked-out spectate, the strip backdrop (needs racers), hover. The surfd half needs a generation.
+
+## Patch 2297 — Purely visual debug cvars are no longer cheat-locked
+
+**Problem.** Lex (13 Dec): "r_wireframe should not be cheat protected, a lot of debug visual commands do not need to be cheat protected, we are speedrunning, wall hacks are not a concern." CVAR_CHEAT (Cvar_SetCore latches the value while connected without cls.allow_cheats; Cvar_ForceCheatVars forces the default) held them, and every session has two slots (sv_playerslots 2), so they needed sv_cheats 1, which voids the run.
+
+**Change.** Client engine only. CVAR_CHEAT dropped from r_showtris/r_wireframe, r_fullbright, r_ambient, r_torch, r_mirroralpha (also no longer carries two latch bits), r_showbboxes, r_showhull and r_showhull_maxdist, r_showbrushes and its _dist/_mask/_fill; r_showfields (view.c) and r_drawentities 2 (gl_alias.c) lose their cls.allow_cheats gates. Kept: collision (hl2_propcollision, hl2_dispcollision, hl2_displacement_scale, map_noCurves), netcode (net_fakeloss, net_fakemtu), input (cl_iDrive, cl_instantrotate, cl_fullpitch), audio (s_nominaldistance, snd_playbackrate), chase_active and the fog lock. Gameplay cheats use SV_MayCheat / SV_MovementLocked / CL_ServerSvCheats, not CVAR_CHEAT, and are untouched. The input journal still records r_wireframe and r_showbboxes (hidcheck: recorded, not judged). No game cfg sets any of them (Cvar_LockDefaults now reads them).
+
+**Verified.** Headless sway rig, dedicated server with sv_cheats 0: `r_wireframe 1; r_fullbright 1; r_showbboxes 1` take and the frame draws wireframe; the 0.1.83-era engine (control) prints "is a cheat variable - latched" for all three and draws none. linux64 m-rel builds, no new warnings in the touched files. Not tested: Windows, Vulkan (r_wireframe reads only the value there).
+
+## Patch 2296 — Online Players: Steam pictures, name and map links; Friends in the same rows
+
+**Problem.** Lex (13 Dec): keep the Online Players row height, put the Steam picture by the name, make the name open their account page and the map join their lobby, underline them under the cursor, and use the style for Friends too. surfd's Online Players rows had no player mark or join target, so the menu could draw neither.
+
+**Change.** WorldofSurf surfd and menu QC. social.online_players adds `who` (the public 8-hex mark) and, in a public lobby, `addr` (never under a tournament reservation). The menu reads both as optional (an older service lists as before; a bad mark or a host off lobby_hosts is dropped, not the list). MF_Row draws both lists at 43 px: picture (MP_Draw; else the name's first letter), name -> MStats_Player, the status line's map -> MF_OnlineJoin (ui_prejoin, then connect; in that lobby already, the menu closes), both underlined under the cursor (Patch 991's map link). Friends keeps Message / Add back, centred.
+
+**Verified.** surfd test_social 92 OK, test_accounts, test_inventory; tools/test_online_menu.py 23/23 (who/addr decode, bad id and foreign host dropped, an older reply). Offline menu rig in a network namespace: both tabs drawn as described. The surfd half needs a generation; the menu rides the next client release.
+
+## Patch 2295 — Prediction error reports send by themselves
+
+**Problem.** Lex (13 Dec): the reports are wanted, but pressing F6 annoys people. Since P1195 a written report opened a box asking for F6 and nothing was sent without it.
+
+**Change.** WorldofSurf client QC. PE_Write opens the notice and sends at once (with the online-features consent the HTTP half already required); a report written during an upload follows it. The notice is one line under its header ("Sending...", "Sent, thanks -- +1 point (n)", "Not sent (see console)"), up while it sends and 4 s after. PE_Key and its F6 call sites are gone; Tour_Key keeps F6 except under a crash report box. `cl_prederr_ask 0` keeps reports local. Limits unchanged: a report a minute (client), 20 s a connection and 10 s a lobby (sv_prederr.qc).
+
+**Verified.** Rig: dedicated server and client on surf_kitsune, a 412-unit setpos snap: the report was kept, sent with no key ("prederr: report sent, thank you") and stored by the lobby; the notice read "Prediction error report 412u / Sent, thanks" and was gone 11 s later.
+
 ## Patch 2294 — The Quake remaster player is point-filtered (r_quake_nearest)
 
 **Problem.** Lex (13 Dec): the Quake model "should use point filtering on its textures". The remaster player's skin is an 8-bit .lmp beside its .md5mesh (Patch 2271), built into the shader's base/upper/lower images and, for colour-mapped drawing, into per-model `base$`/`up$`/`lo$` images in gl_alias.c; all of them sampled with gl_texturemode like any model (Lex's GL_LINEAR_MIPMAP_LINEAR), so the Quake texels were smeared.
