@@ -1,5 +1,29 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2312 — Movement time credited where commands are charged (lobby server engine)
+
+**Problem.** Prederror reports 6-12 Dec: in 7, the lobby never ran some client commands and the client ended 1-9 ticks ahead along its line (surf_ace 10 Dec 15:04: server rows 307523 and 307529 one tick apart, the ack for 307528 carrying 307523's position, no loss fill). NEWSPEEDCHEATPROT credited each client's msec bank with wall time in SV_SendClientMessages, after SV_ReadPackets had run the commands that arrived, so commands queued during a server stall were charged against a bank short of the stall's time and SV_RunCmdPart dropped them ("ignoring N msecs") before PlayerPreThink. In the 5 reports beside a stall (100-306 ms), stall start + length = the burst's server time, and a bank model reproduces the missing commands.
+
+**Change.** Server engine only. SV_CreditMoveTime (sv_send.c) credits the clients past cs_loadzombie with the wall time since its last call (one static clock); SV_ReadPacket calls it before each packet's commands are charged -- every socket read: the epoll reads NET_Sleep makes between frames (the lobbies: no sv_minping), loopback -- and SV_Frame before its reads (its minping queue too); at most once a millisecond, so a packet flood costs nothing more. SV_SendClientMessages keeps the anti-hover loop on the already-credited bank. The total credited is still exactly wall time.
+
+**Verified.** Linux sv-rel (no new warnings). Rig: dedicated server + 0.1.91 client on surf_ace, sv_showpredloss 1, the server process frozen (SIGSTOP) 450 ms then 7 x 150-300 ms while the client strafes. At sv_minping 0 (the lobby path): the 0.1.91 server dropped 224 and 168 ms (a prederr over 20 u each run), a first cut crediting only in SV_Frame 112 and 112, this server 0 and 0; at sv_minping 50: 0 and 0 (0.1.91: 154 ms in 4 runs). Independent review (what a cheater gains: none -- the 500 cap and the anti-hover limits are unchanged; it found the first cut missed the epoll read path). Limits (BACKLOG): a single stall over 500 ms still loses what is past 500 (the cap at the next charge); an arrival gap still shrinks the bank's reserve to 500 - H for good, which jitter can then cross; the fix (a spare pool) widens a lag switch's lead and waits for Lex. Reaches the lobbies with the next lobby engine build.
+
+## Patch 2311 — Prederror reports skip moves the client never predicted
+
+**Problem.** Since P2295 reports send by themselves; three kinds of last week's were no mispredictions: the lobby restoring a body right after the player left spectate/ghost/replay/rewind/TAS (citypop 19652 u; the old rule looked only at report time), the client's own frame stall (mesa 2.2 s, tensor2 0.9 s, industries 0.5 s), and a tournament round start resetting competitors (citypop 24150 u).
+
+**Change.** WorldofSurf client QC. cl_prederr.qc PE_Unpredicted, asked last before a report: a frame gap over 0.25 s, the last frame in a mode that predicts nothing, or the tournament play phase (Tour_PlayPhase) being the countdown or having changed, each within a round trip (+0.5 s; +1 s for the phase line). Engine prederr lines and the context notes unchanged.
+
+**Verified.** fteqcc 0 new warnings, qcframes clean; read against the three reports' contexts. Report decisions only.
+
+## Patch 2310 — A spectate window no longer costs race or tournament placement
+
+**Problem.** Lex (13 Dec): "allow players to enter spec mode, it shouldn't affect their placement". Lobby_RaceFinish, Tour_Finished and Tour_OvertimeRunner kept any run with a spectate window (TF_SPEC) out, though its finish time already carries the viewing time (SV_TimerTicks = counted ticks + SV_ViewTicks, Patch 914).
+
+**Change.** WorldofSurf server QC. TF_SPEC dropped from those three checks; the tournament refusal names only a resumed run. The marker, its .rec window and the SPECTATED banner label stay. Stage results still drop a stage spanning a viewing window (run_st_sp): a stage slice does not serialise the viewclock records its readers need.
+
+**Verified.** fteqcc 0 warnings; read against SV_TimerTicks/SV_ViewTicks and surfd's race-finish and tournament intake (neither reads TF_SPEC). Not rig-tested in a race or tournament (lextest).
+
 ## Patch 2308 — Source material fallback blocks; detail sprites under MSAA and their distance (hl2 plugin; game cl_gfx.qc)
 
 **Problem.** Lex (13 Dec): (1) surf_fruits "reflections maxed out, the cubemap is very visible". Its walls are HL2's

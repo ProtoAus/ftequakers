@@ -3833,6 +3833,34 @@ void SV_BroadcastUserinfoChange(client_t *about, qboolean isbasic, const char *k
 #endif
 }
 
+#ifdef NEWSPEEDCHEATPROT
+/*
+P2312: wall-clock movement time is credited when commands are charged: SV_ReadPacket (every socket read -- epoll's
+NET_Sleep reads between frames on the lobbies, loopback) and SV_Frame before its reads (its minping queue too).
+Credited only in SV_SendClientMessages, a server stall's time arrived after the commands queued during it had been
+charged against a bank short of it, and SV_RunCmdPart dropped them ("ignoring N msecs"): the client had run them, the
+lobby never did (7 prederror reports 6-12 Dec, 100-306 ms stalls). One static clock: the total is still wall time.
+*/
+void SV_CreditMoveTime (void)
+{
+	static unsigned int lasttime;
+	unsigned int curtime = Sys_Milliseconds();
+	unsigned int msecs = curtime - lasttime;
+	int i;
+	client_t *c;
+	lasttime = curtime;
+	if (!msecs)
+		return;	//at most once a millisecond, whatever the packet rate (a connectionless flood is discarded after this)
+#ifdef Q3SERVER
+	if (svs.gametype == GT_QUAKE3)
+		return;
+#endif
+	for (i=0, c = svs.clients ; i<svs.allocated_client_slots ; i++, c++)
+		if (c->state > cs_loadzombie && !c->drop)
+			c->msecs += msecs;
+}
+#endif
+
 /*
 =======================
 SV_SendClientMessages
@@ -3845,13 +3873,6 @@ void SV_SendClientMessages (void)
 	int sentbytes, fnum;
 #ifdef NQPROT
 	float pt = sv.paused?realtime:sv.world.physicstime;
-#endif
-
-#ifdef NEWSPEEDCHEATPROT
-	static unsigned int lasttime;
-	unsigned int curtime = Sys_Milliseconds();
-	unsigned int msecs = curtime - lasttime;
-	lasttime = curtime;
 #endif
 
 #ifdef Q3SERVER
@@ -3917,7 +3938,7 @@ void SV_SendClientMessages (void)
 		//allow the client more time for client movement.
 		//if they're running too slowly, FORCE them to run
 		//this little check is to guard against people using msecs=0 to hover in mid-air. also keeps players animating/moving/etc when timing
-		c->msecs += msecs;
+		//P2312: the bank was credited before this frame's packets (SV_CreditMoveTime).
 		while (c->state >= cs_spawned && c->msecs > 1000)
 		{
 			if (c->msecs > 1200)

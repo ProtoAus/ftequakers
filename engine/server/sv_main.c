@@ -5104,6 +5104,9 @@ void SV_ReadPacket(void)
 {
 	double t0 = Sys_DoubleTime();
 
+#ifdef NEWSPEEDCHEATPROT
+	SV_CreditMoveTime ();	// P2312: before any command this packet carries is charged
+#endif
 	sv_readcycle.packets++;
 	if (net_message.cursize >= 4 && *(unsigned int *)net_message.data == ~0 && sv_connectionless_perframe.ival > 0
 		&& ++sv_readcycle.connectionless > (unsigned int)sv_connectionless_perframe.ival)
@@ -5969,6 +5972,9 @@ float SV_Frame (void)
 #ifdef SUBSERVERS
 		if (sv.state == ss_clustermode)
 		{
+#ifdef NEWSPEEDCHEATPROT
+			SV_CreditMoveTime ();	// P2312
+#endif
 			isidle = !SV_ReadPackets (&delay);
 			SV_SendClientMessages ();
 		}
@@ -5995,6 +6001,9 @@ float SV_Frame (void)
 	SV_CheckLog ();
 
 // get packets
+#ifdef NEWSPEEDCHEATPROT
+	SV_CreditMoveTime ();	// P2312: a stall's time is in the bank before the commands queued during it are charged
+#endif
 	isidle = !SV_ReadPackets (&delay);
 	if (isDedicated)
 		NET_Tick();

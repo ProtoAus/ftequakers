@@ -1428,6 +1428,9 @@ void SV_QCStatPtr(int type, void *ptr, int statnum);
 void SV_ClearQCStats(void);
 
 void SV_SendClientMessages (void);
+#ifdef NEWSPEEDCHEATPROT
+void SV_CreditMoveTime (void);	// P2312: in SV_ReadPacket and before SV_ReadPackets
+#endif
 
 void SV_SendLightstyle(client_t *cl, sizebuf_t *forcemsg, int style, qboolean initial);
 void VARGS SV_Multicast (vec3_t origin, multicast_t to);
