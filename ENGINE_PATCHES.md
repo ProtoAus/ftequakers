@@ -1,5 +1,63 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2307 — see-through Source surfaces sort across materials and in the 3D sky at r_blendsort 1 (r_surf.c, gl_backend.c, vk_backend.c, gl_model.h, com_mesh.h, plugin.c, hl2 mod_vbsp.c)
+
+**Problem.** Lex, 13 Dec: alpha ordering wrong on surf_antagonist2 (the far chain-link fence drawn over the B4 sign in
+front of it), surf_kitsune ("every ramp has several layers and they feel backwards", the whole map) and surf_gigapede.
+Default `r_blendsort 1` had two gaps. (1) The world walk fills one batch per material and Patch 218 reversed each batch
+alone, so two materials composited in batch-list order whatever their depth; Patch 700's plane refinement only reached
+single-pass `vmt/unlit` faces, so LightmappedGeneric `$translucent` faces (antagonist2's sign `lckd/b4nikki` at y -6070,
+fence `metal/metalfence007a` at y -5712, both world) never reordered. (2) The refinement skipped every nested view and
+refused a face crossing the eye plane, and ran only Patch 742's pass 2 (baseline order for every pair no plane proves):
+kitsune's 3D skybox is a copy of the map's `$alpha 0.75` grids, so its layers kept the walk's order inside a leaf -- the
+same skybox flip Patch 748 fixed for mode 2 only (ray cast at the disputed pixels: no world face along the main view's
+ray; in the skyroom two grid_orange faces at 28 and 38 units, the nearer drawn under the farther).
+
+**Change.** (1) Walk order across materials: the engine marks each SHADER_SORT_BLEND world batch (model_t.blendmark by
+ebobatch) and owns a log; the hl2 plugin's VBSP_EMIT_SURF appends the batch of every blended face it emits
+(Surf_BlendNote, gated on plugmodeltail2307_name), front to back. Surf_DrawWorld keeps one log range per view (pushed
+and popped with the chains), and after Patch 218's reversal builds this view's runs back to front across every
+material (a run = consecutive faces of one batch, a temporary batch copy). GL mode 1 and Vulkan read them through
+Surf_ViewBlendRuns for the blend bucket; every other reader still sees the real batches, reversed as before. Capture,
+procedural and displacement batches (displacements are emitted after the walk) and any batch the log does not account
+for go first, whole, as mode 2 treats captures; an overflowed or missing log keeps the old per-batch order.
+`r_blendsort_walk 0` is the old order; `r_blendsort_walk_stats` counts merged views, faces, runs and fallbacks.
+(2) GL mode 1's refinement: nested views sort under Patch 748's eye guard; its gather drops faces wholly outside the
+clip volume (as mode 2's, Patch 1465; most of a skyroom view is off screen and those faces were barriers, so the sort
+abstained, status -3); faces spanning the eye plane are admitted with unbounded screen boxes (was mode 2 only); and it
+starts at pass 0, falling back through passes 1 and 2 as mode 2 does. Mode 2 and mode 0 are unchanged.
+
+**Verified.** Linux GL, RTX 2080 SUPER, headless sway rigs on WOS-Client's maps, Lex's ftesurf.cfg copy (fov 100,
+r_portalrecursion 2), paused frames with snow off (FTESurf-worktrees/mapfix-20261213-29/alpha):
+- antagonist2 B4 sign: walk 0 (old) draws the fence over the letters' tops, walk 1 draws them clean, matching mode 2
+  (arms/ant3-sub, ant2-base).
+- kitsune, 50 paused views, mode 1 against mode 2 as the reference: before, 32 views differed (up to 6.2% of pixels:
+  skybox grid layers flipped); after, 3 views differ, under 1% (arms/kit12, kit12d). Mode 1 walk 0/1 alone changes no
+  kitsune main view (Patch 700 already ordered its unlit grids there): the kitsune fix is (2).
+- r_blendsort_walk_stats: kitsune 3026/3026 views merged (about 31 faces, 17 runs a view), antagonist2 470/470, no
+  overflow or fallback.
+- Cost, `timerefresh 2 240` (a full turn at a fixed spot), control c2e870d74 against the P2307 build (on c2e870d74; integrated on cff42e313), two alternating
+  processes each, three runs a spot, ms a frame: kitsune stage 1 start 0.51-0.64/0.49-0.57 control, 0.48-0.50 subject;
+  stage 2 0.53/0.53, 0.46-0.71 (noise); spawn 0.415-0.432 control, 0.440-0.469 subject (+0.03); gigapede two spots
+  0.284-0.304 / 0.307-0.332 control, 0.318-0.343 / 0.339-0.358 subject (+0.03-0.04, about +10% of a 0.3 ms frame);
+  surf_fairy looking down 0.94-1.17 control, 1.02-1.03 subject (within noise). antagonist2 and fairy's level view not
+  measurable: frame time climbs 8 -> 29 ms (fairy 70 -> 430) within each spot in both binaries (fires/particles pile up
+  while timerefresh holds the clock). Net: up to ~0.04 ms a frame on these maps, within noise elsewhere.
+- Vulkan (RIG_VULKAN=1, antagonist2): 811/811 views merged, no fallback; the B4 sign over the fence with walk 1, the
+  fence over it with walk 0 (arms/vk_ant).
+- Engine build: same 94 warnings as the baseline build.
+- tools/test_gl_blend_faces.py and test_gl_blend_planes.py fail identically on untouched c2e870d74 (stale against the
+  current source: missing stubs, a 3-argument call they assert); not run as evidence.
+
+**Limits.** gigapede's lava boxes are `Refract` (beautiful_glass/red, 298 world faces in one batch): a capture batch that
+every r_blendsort mode draws the same way (arms/giga2-base: modes 0/1/2 identical), so this patch does not change them.
+Likely cause, not verified: the box's six planes share the view's refraction capture (Patches 879/1386 render one water/
+refract view a frame), rendered from one plane with the far panes in it, so a near pane displays the far panes' image
+on top of itself. Translucent entities (brush models,
+props, sprites) still draw after the world's translucent faces in mode 1 (Source interleaves them per leaf). Faces in
+one leaf keep reverse marksurface order where no plane proof orders them, as in Source. Vulkan gets (1) only.
+Windows not built.
+
 ## Patch 2313 — A seed from an older ack keeps its propagated duck/jump state (client exe)
 
 **Problem.** 13 prederror reports on surf_anubis (12 Dec, one player at ~15 ms): falling with duck held into a thin (8 u) teleport slab, the lobby caught the body and the compared prediction had not -- a re-prediction seeded 2-3 commands back, in 6 of 13 exactly 8.5 u (PMSrc_AirDuckShift) above free fall, in the other 7 landed on the slab's top 2 u under it. cl_pred.c finalises a command when it is acked and `simtime >= to.time` (simtime = realtime - 15 ms): an ack jump S->N arriving within 15 ms of N's send finalised S+1, which no snapshot acknowledges. The next frame's seed search takes the newest snapshot acked at or below prop.sequence -- S -- and the copy of the propagated (never networked) state runs only when the seed IS prop.sequence, so the seed kept the snapshot ring slot's zeroed pmsrc and oldbuttons: the held duck counted as a new press and finished a second mid-air duck. PMSrc_ReconcileHull, the backstop, returns at once on the lobbies (P2267's no-collide sends the own player's size as 0).
