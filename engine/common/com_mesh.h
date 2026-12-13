@@ -356,8 +356,31 @@ typedef struct modplugfuncs_s
 #define plugmodeltail2150_name "FTESurfModelTail/2150"
 //FTESurf Patch 2293: likewise for model_t.LightPointLightmap.
 #define plugmodeltail2293_name "FTESurfModelTail/2293"
+//FTESurf Patch 2309: likewise for model_t.SourceRagdoll.
+#define plugmodeltail2309_name "FTESurfModelTail/2309"
 } plugmodfuncs_t;
 #define MODPLUGFUNCS_VERSION 6	//FTESurf Patch 764: struct bihtransform_s grew (the plugin fills it, com_bih.c reads it); 888: again, and model_t.phyfixed
+
+//FTESurf Patch 2309: a Source MDL's ragdoll as its .phy states it, filled by model_t.SourceRagdoll (hl2 plugin) into the
+//caller's struct.  Solid i is the file's i'th; its box is its hull in its bone's frame (jointed solids are bone-relative).
+#define SRCRAG_MAX 64
+typedef struct
+{
+	char bone[64];			//the solid's "name": the bone it rides
+	float mass;
+	vec3_t mins, maxs;
+} srcragsolid_t;
+typedef struct
+{
+	int parent, child;		//solid indices
+	float limit[3][2];		//x, y, z: min, max in degrees, about the child bone's axes
+} srcragconstraint_t;
+typedef struct srcragdoll_s
+{
+	int numsolids, numconstraints;
+	srcragsolid_t solid[SRCRAG_MAX];
+	srcragconstraint_t constraint[SRCRAG_MAX];
+} srcragdoll_t;
 
 #ifdef SKELETALMODELS
 void Alias_TransformVerticies(float *bonepose, galisskeletaltransforms_t *weights, int numweights, vecV_t *xyzout, vec3_t *normout);

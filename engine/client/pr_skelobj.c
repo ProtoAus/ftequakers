@@ -729,6 +729,125 @@ static doll_t *rag_loaddoll(model_t *mod, char *fname, int numbones)
 	}
 	return d;
 }
+//FTESurf Patch 2309: a doll from a Source model's .phy (model_t.SourceRagdoll), cached like a file doll.  A body is its
+//solid's hull box in the bone's frame, or a capsule down an axis 1.6x the others.  Source limits are degrees about the
+//child bone's bind-pose axes: one free axis is a hinge, more a cone (the widest swing) with a twist about x (down the
+//bone), none a weld.  Body names keep the bone's tail: the Box3D backend lets forearm/calf/hand/foot touch the torso.
+static void rag_sourcename(const char *bone, int idx, char *out, size_t outsize)
+{
+	char tail[27];
+	size_t len = strlen(bone), i;
+	const char *from = len > sizeof(tail)-1 ? bone + len - (sizeof(tail)-1) : bone;
+	for (i = 0; from[i] && i < sizeof(tail)-1; i++)
+		tail[i] = (from[i] == ' ' || from[i] == '"' || from[i] == '.') ? '_' : (from[i] >= 'A' && from[i] <= 'Z') ? from[i] - 'A' + 'a' : from[i];
+	tail[i] = 0;
+	Q_snprintfz(out, outsize, "b%i_%s", idx, tail);
+}
+static doll_t *rag_loadsourcedoll(model_t *mod, int numbones)
+{
+	char name[MAX_QPATH+4], (*bname)[32];
+	srcragdoll_t *s;
+	galiasbone_t *bones;
+	doll_t *d;
+	char *text;
+	size_t tsz, used = 0;
+	int nb, i, k, *bone, nfree, freeaxis, bodies = 0, joints = 0;
+	float bmat[12], ax[3][3];
+	vec3_t ext, ctr;
+
+	Q_snprintfz(name, sizeof(name), "%s#phy", mod->name);
+	for (d = dolllist; d; d = d->next)
+		if (d->model == mod && !strcmp(d->name, name))
+			return d;
+	bones = Mod_GetBoneInfo(mod, &nb);
+	if (!mod->SourceRagdoll || !bones || nb != numbones)
+		return NULL;
+	s = Z_Malloc(sizeof(*s));
+	if (!mod->SourceRagdoll(mod, s) || s->numsolids > SRCRAG_MAX || s->numconstraints > SRCRAG_MAX)
+	{
+		Z_Free(s);
+		return NULL;
+	}
+	bone = Z_Malloc(sizeof(*bone) * SRCRAG_MAX);
+	bname = Z_Malloc(sizeof(*bname) * SRCRAG_MAX);
+	tsz = 64 + (s->numsolids + s->numconstraints) * 320;
+	text = Z_Malloc(tsz);
+#define RAG_EMIT(...) do { if (used < tsz) { Q_snprintfz(text + used, tsz - used, __VA_ARGS__); used += strlen(text + used); } } while (0)
+	RAG_EMIT("updatebody default\nanimate 0\n");
+	for (i = 0; i < s->numsolids; i++)
+	{
+		srcragsolid_t *so = &s->solid[i];
+		int a1, a2, axis = 0;
+		bone[i] = Mod_TagNumForName(mod, so->bone, 0) - 1;
+		if (bone[i] < 0)
+			continue;
+		VectorSubtract(so->maxs, so->mins, ext);
+		VectorAvg(so->maxs, so->mins, ctr);
+		for (k = 1; k < 3; k++)
+			if (ext[k] > ext[axis])
+				axis = k;
+		a1 = (axis + 1) % 3;
+		a2 = (axis + 2) % 3;
+		rag_sourcename(so->bone, i, bname[i], sizeof(bname[i]));
+		RAG_EMIT("body %s \"%s\"\nmass %g\n", bname[i], so->bone, so->mass > 0 ? so->mass : 1);
+		if (ext[axis] >= 1.6f * max(ext[a1], ext[a2]))
+		{	//capsule z onto the long axis: x is pitch -90, y roll 90 (AngleVectorsFLU)
+			float r = (ext[a1] + ext[a2]) * 0.25f;
+			RAG_EMIT("shape capsule\ndimensions %g %g %g\noffset %g %g %g %g 0 %g\n", r, r, max(0.1f, ext[axis] - 2*r),
+				ctr[0], ctr[1], ctr[2], axis == 0 ? -90.f : 0.f, axis == 1 ? 90.f : 0.f);
+		}
+		else
+			RAG_EMIT("shape box\ndimensions %g %g %g\noffset %g %g %g\n", ext[0], ext[1], ext[2], ctr[0], ctr[1], ctr[2]);
+		bodies++;
+	}
+	for (i = 0; i < s->numconstraints; i++)
+	{
+		srcragconstraint_t *c = &s->constraint[i];
+		const float *l[3] = {c->limit[0], c->limit[1], c->limit[2]};
+		if (bone[c->parent] < 0 || bone[c->child] < 0)
+			continue;
+		Matrix3x4_Invert_Simple(bones[bone[c->child]].inverse, bmat);	//the child's bind pose, bone to model
+		for (k = 0, nfree = 0, freeaxis = 0; k < 3; k++)
+		{
+			VectorSet(ax[k], bmat[k], bmat[4+k], bmat[8+k]);
+			VectorNormalize(ax[k]);
+			if (l[k][1] - l[k][0] > 1)
+			{
+				nfree++;
+				freeaxis = k;
+			}
+		}
+		RAG_EMIT("joint j%i %s %s\n", i, bname[c->parent], bname[c->child]);
+		if (!nfree)
+			RAG_EMIT("type fixed\n");
+		else if (nfree == 1)
+			RAG_EMIT("type hinge\naxis %g %g %g\nlostop %g\nhistop %g\n", ax[freeaxis][0], ax[freeaxis][1], ax[freeaxis][2],
+				l[freeaxis][0] * (M_PI/180), l[freeaxis][1] * (M_PI/180));
+		else
+		{
+			float cone = max(max(fabs(l[1][0]), fabs(l[1][1])), max(fabs(l[2][0]), fabs(l[2][1]))) * (M_PI/180);
+			qboolean twist = l[0][1] - l[0][0] > 1;
+			RAG_EMIT("type point\naxis %g %g %g\nhistop %g\nlostop2 %g\nhistop2 %g\n", ax[0][0], ax[0][1], ax[0][2],
+				max(cone, 0.05f), twist ? l[0][0] * (M_PI/180) : -0.02f, twist ? l[0][1] * (M_PI/180) : 0.02f);
+		}
+		joints++;
+	}
+#undef RAG_EMIT
+	d = (used < tsz - 1 && bodies >= 2) ? rag_createdollfromstring(mod, name, numbones, text) : NULL;
+	Con_DPrintf("ragdoll %s: %i of %i solids, %i of %i constraints from the .phy%s\n", mod->name, bodies, s->numsolids,
+		joints, s->numconstraints, d ? "" : " -- not built");
+	if (d)
+	{
+		d->next = dolllist;
+		dolllist = d;
+	}
+	Z_Free(text);
+	Z_Free(bname);
+	Z_Free(bone);
+	Z_Free(s);
+	return d;
+}
+
 void rag_freedoll(doll_t *doll)
 {
 	int i;
@@ -2070,7 +2189,8 @@ static void skel_ragedit(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals
 		ragname = Cmd_TokenizeString(ragname, false, false);
 		cmd = Cmd_Argv(0);
 		// Loading a new .doll tokenizes its lines and replaces Cmd_Argv.
-		interpolate = !stricmp(cmd, "doll") && !stricmp(Cmd_Argv(2), "interp");
+		interpolate = (!stricmp(cmd, "doll") && !stricmp(Cmd_Argv(2), "interp")) ||
+			(!stricmp(cmd, "dollsource") && !stricmp(Cmd_Argv(1), "interp"));
 		if (!stricmp(cmd, "still"))
 		{
 			// Compare actual consecutive physics poses, not interpolated render
@@ -2246,6 +2366,12 @@ static void skel_ragedit(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals
 			doll = sko->model?rag_loaddoll(sko->model, Cmd_Argv(1), sko->numbones):NULL;
 		else if (!stricmp(cmd, "dollstring"))
 			doll = sko->model?rag_createdollfromstring(sko->model, "", sko->numbones, ragname):NULL;
+		else if (!stricmp(cmd, "dollsource"))	//FTESurf Patch 2309: the model's .phy ragdoll; returns 0 when it has none
+		{
+			doll = sko->model?rag_loadsourcedoll(sko->model, sko->numbones):NULL;
+			if (!doll)
+				return;
+		}
 		else if (!stricmp(cmd, "cleardoll"))
 			doll = NULL;
 		else

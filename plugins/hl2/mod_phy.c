@@ -1128,3 +1128,136 @@ qboolean Mod_PHY_SolidPieces (const qbyte *solid, size_t len, vecV_t **xyz,
 	*ledgedata = ctx.ledgedata;
 	return true;
 }
+
+/*
+  FTESurf Patch 2309.  A Source MDL's ragdoll as its .phy states it, for skel_ragupdate "dollsource" (com_mesh.h
+  srcragdoll_t): each solid's bone, mass and the box of its hull in that bone's frame, and each ragdollconstraint.
+  The solids come first (each a leading size field, Mod_PHY_SolidPieces reads one), then the text: blocks of
+  quoted key/value pairs, `solid { "index" "0" "name" "ValveBiped.Bip01_Pelvis" "mass" "12.9" ... }` and
+  `ragdollconstraint { "parent" "0" "child" "1" "xmin" "-30" ... }`.  False (keep the model rigid) for a .phy with
+  under two solids, a solid that does not parse, or no constraint.
+*/
+static const char *PHY_TextToken (const char *p, const char *end, char *out, size_t outsize)
+{
+	size_t n = 0;
+	while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n'))
+		p++;
+	if (p >= end || !*p)
+		return NULL;
+	if (*p == '"')
+	{
+		for (p++; p < end && *p && *p != '"'; p++)
+			if (n + 1 < outsize)
+				out[n++] = *p;
+		if (p < end && *p == '"')
+			p++;
+	}
+	else if (*p == '{' || *p == '}')
+		out[n++] = *p++;
+	else
+		for (; p < end && *p && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n' && *p != '{' && *p != '}' && *p != '"'; p++)
+			if (n + 1 < outsize)
+				out[n++] = *p;
+	out[n] = 0;
+	return p;
+}
+
+qboolean Mod_PHY_Ragdoll (model_t *mod, plugfsfuncs_t *phy_filefuncs, plugmodfuncs_t *phy_modfuncs, srcragdoll_t *out)
+{
+	char         name[MAX_QPATH], blk[64], key[64], val[128];
+	qbyte       *file;
+	size_t       filelen = 0, off;
+	const char  *p, *end;
+	int          count, i, k, index;
+	qboolean     ok = false, seen[SRCRAG_MAX] = {0};
+
+	memset(out, 0, sizeof(*out));
+	phy_modfuncs->StripExtension(mod->name, name, sizeof(name));
+	Q_strncatz(name, ".phy", sizeof(name));
+	file = phy_filefuncs->LoadFile(name, &filelen);
+	if (!file)
+		return false;
+	if (filelen < 16 || PHY_ReadI32(file) < 16 || (size_t)PHY_ReadI32(file) > filelen)
+		goto done;
+	count = PHY_ReadI32(file + 8);
+	if (count < 2 || count > SRCRAG_MAX)
+		goto done;
+	off = PHY_ReadI32(file);
+	for (i = 0; i < count; i++)
+	{
+		vecV_t   *xyz = NULL;
+		index_t  *idx = NULL;
+		size_t   *ledgestart = NULL, numledges = 0, j;
+		int      *ledgedata = NULL, ssize;
+		if (off + 4 > filelen)
+			goto done;
+		ssize = PHY_ReadI32(file + off);
+		if (ssize <= 0 || off + 4 + (size_t)ssize > filelen)
+			goto done;
+		if (!Mod_PHY_SolidPieces(file + off, 4 + (size_t)ssize, &xyz, &idx, &ledgestart, &numledges, &ledgedata))
+			goto done;
+		ClearBounds(out->solid[i].mins, out->solid[i].maxs);
+		for (j = 0; j < ledgestart[numledges]; j++)
+			AddPointToBounds(xyz[idx[j]], out->solid[i].mins, out->solid[i].maxs);
+		plugfuncs->Free(xyz);
+		plugfuncs->Free(idx);
+		plugfuncs->Free(ledgestart);
+		plugfuncs->Free(ledgedata);
+		if (out->solid[i].mins[0] > out->solid[i].maxs[0])
+			goto done;
+		out->solid[i].mass = 1;
+		off += 4 + (size_t)ssize;
+	}
+	out->numsolids = count;
+
+	p = (const char*)file + off;
+	end = (const char*)file + filelen;
+	while ((p = PHY_TextToken(p, end, blk, sizeof(blk))))
+	{
+		srcragconstraint_t *c = NULL;
+		if (!(p = PHY_TextToken(p, end, key, sizeof(key))) || strcmp(key, "{"))
+			break;
+		index = -1;
+		if (!strcmp(blk, "ragdollconstraint") && out->numconstraints < SRCRAG_MAX)
+		{
+			c = &out->constraint[out->numconstraints];
+			c->parent = c->child = -1;
+		}
+		while ((p = PHY_TextToken(p, end, key, sizeof(key))) && strcmp(key, "}"))
+		{
+			if (!(p = PHY_TextToken(p, end, val, sizeof(val))))
+				break;
+			if (!strcmp(blk, "solid"))
+			{
+				if (!strcmp(key, "index"))
+					index = atoi(val);
+				else if (index >= 0 && index < count && !strcmp(key, "name"))
+				{
+					Q_strlcpy(out->solid[index].bone, val, sizeof(out->solid[index].bone));
+					seen[index] = true;
+				}
+				else if (index >= 0 && index < count && !strcmp(key, "mass"))
+					out->solid[index].mass = atof(val);
+			}
+			else if (c)
+			{
+				if (!strcmp(key, "parent"))
+					c->parent = atoi(val);
+				else if (!strcmp(key, "child"))
+					c->child = atoi(val);
+				else if (key[0] >= 'x' && key[0] <= 'z' && (!strcmp(key+1, "min") || !strcmp(key+1, "max")))
+					c->limit[key[0]-'x'][key[1] == 'a'] = atof(val);
+			}
+		}
+		if (c && c->parent >= 0 && c->parent < count && c->child >= 0 && c->child < count && c->parent != c->child)
+			out->numconstraints++;
+		if (!p)
+			break;
+	}
+	for (k = 0, ok = out->numconstraints > 0; k < count; k++)
+		if (!seen[k])
+			ok = false;
+done:
+	plugfuncs->Free(file);
+	return ok;
+}

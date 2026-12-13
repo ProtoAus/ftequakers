@@ -811,6 +811,7 @@ qboolean Mod_PurgeModel(model_t	*mod, enum mod_purge_e ptype)
 	mod->scaledprops = 0;		//likewise
 	mod->scaledknown = false;
 	mod->LightPointFold = NULL;	//FTESurf Patch 1717: the plugin's
+	mod->SourceRagdoll = NULL;	//FTESurf Patch 2309: likewise
 	if (mod->archive)
 	{
 		FS_CloseMapPackFile(mod->archive);

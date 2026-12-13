@@ -17,6 +17,12 @@ qboolean hl2_bodyparts;	//FTESurf Patch 1440: the exe has model_t's geombase/geo
 static plugfsfuncs_t *fsfuncs;
 static cvar_t *hl2_dedicatedphy;
 static qboolean hl2_dedicated;
+static qboolean hl2_tail2309;	//FTESurf Patch 2309: the exe answers plugmodeltail2309_name: model_t has SourceRagdoll
+qboolean Mod_PHY_Ragdoll (model_t *mod, plugfsfuncs_t *phy_filefuncs, plugmodfuncs_t *phy_modfuncs, srcragdoll_t *out);
+static qboolean HL2_SourceRagdoll (model_t *mod, srcragdoll_t *out)
+{
+	return filefuncs && modfuncs && Mod_PHY_Ragdoll(mod, filefuncs, modfuncs, out);
+}
 
 //FTESurf Build 8: the model's COLLISION shape, which is not its render mesh.
 //See mod_phy.c.  hl2_propcollision is registered by VBSP_Init in mod_vbsp.c and
@@ -1708,6 +1714,8 @@ qboolean QDECL Mod_LoadHL2Model (model_t *mod, void *buffer, size_t fsize)
 
 	mod->type = mod_alias;
 	mod->engineflags |= MDLF_SOURCEPITCH;	//FTESurf Patch 1027
+	if (hl2_tail2309)
+		mod->SourceRagdoll = HL2_SourceRagdoll;	//FTESurf Patch 2309: read on demand, never at load
 	mod->radius = RadiusFromBounds(mod->mins, mod->maxs);
 
 	/*
@@ -1789,6 +1797,7 @@ qboolean MDL_Init(void)
 	if (modfuncs && modfuncs->version != MODPLUGFUNCS_VERSION)
 		modfuncs = NULL;
 	hl2_bodyparts = plugfuncs->GetEngineInterface(plugmodeltail1440_name, sizeof(int)) != NULL;	//P1440
+	hl2_tail2309 = plugfuncs->GetEngineInterface(plugmodeltail2309_name, sizeof(int)) != NULL;	//FTESurf Patch 2309
 
 	hl2_dedicated = !plugfuncs->GetEngineInterface(plugimagefuncs_name, sizeof(plugimagefuncs_t));
 	{

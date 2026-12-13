@@ -79,6 +79,7 @@ typedef unsigned char boneidx_t;
 typedef boneidx_t bone_vec4_t[4];
 
 struct doll_s;
+struct srcragdoll_s;	//FTESurf Patch 2309: com_mesh.h
 void rag_uninstanciateall(void);
 void rag_flushdolls(qboolean force);
 void rag_freedoll(struct doll_s *doll);
@@ -1247,6 +1248,10 @@ typedef struct model_s
 	//0..255 like getlight; false = none there.  NULL = none.  APPEND-ONLY; set only on an exe answering
 	//plugmodeltail2293_name.  CSQC getlight(org, 1) reads it.
 	qboolean		(*LightPointLightmap)(struct model_s *model, const vec3_t start, const vec3_t end, vec3_t res);
+	//FTESurf Patch 2309: a Source MDL's ragdoll from its .phy (hl2 plugin; com_mesh.h srcragdoll_t); false = none (no .phy,
+	//one solid, unreadable).  NULL = none.  APPEND-ONLY; set only on an exe answering plugmodeltail2309_name.
+	//skel_ragupdate "dollsource" reads it.
+	qboolean		(*SourceRagdoll)(struct model_s *model, struct srcragdoll_s *out);
 } model_t;
 
 //FTESurf Patch 1911: a world batch about to take its first mesh of this view; lists it once per top-level view.
