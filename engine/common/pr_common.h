@@ -1325,6 +1325,7 @@ enum
 	globalvector(predmove_mins)				/*FTESurf P335: player hull (ro)*/ \
 	globalvector(predmove_maxs)				/*FTESurf P335: player hull (ro)*/ \
 	globalfloat (predmove_pmtype)			/*FTESurf P335: pmove.pm_type of the command just run (ro)*/ \
+	globalfloat (predmove_ticks)			/*FTESurf P2305: mover ticks the piece just run completed (pmove.ticksrun); 0 = touches only (ro)*/ \
 	globalfloat (predmove_buttons)			/*FTESurf P335: cmd.buttons of the command just run (ro)*/ \
 	globalvector(predmove_cmdangles)		/*FTESurf P335: pmove.angles of the command just run, i.e. the usercmd's own view angles (ro)*/ \
 	globalvector(predmove_anglesnap)		/*FTESurf P335: absolute view angles, applied when predmove_fixangle is set (w)*/ \
