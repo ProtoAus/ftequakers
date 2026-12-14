@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2355 — Restore empty parent views (shared client renderer)
+
+**Problem.** A world batch first listed in a depth-two or deeper view missed the push. On return, its first mesh could come from a previous frame, leaving an invalid range in its parent.
+
+**Change.** Surf_PopChains restores a zero start for an empty parent in both the listed and whole walks, including a mid-view switch after overflow. Nonempty parents use the saved start as before.
+
+**Verified.** tools/test_world_chain_pop.py: 28 of 64 two-frame cases failed before, none after. Canals Linux GL replay with recursion 2: 582,965 listed batches, no missed batches or overflow. Linux and Win64 builds; not run on Windows or Vulkan.
+
 ## Patch 2354 — Prepare Lovetunnel's prop shaders (game data only)
 
 **Problem.** The first turn on surf_lovetunnel compiled several vertexlit variants in one frame, up to 464 ms with full effects on Linux OpenGL.

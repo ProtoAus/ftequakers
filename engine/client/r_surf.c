@@ -2407,6 +2407,18 @@ static void Surf_PushChains(batch_t **batches)
 		}
 	}
 }
+
+#if R_MAX_RECURSE > 2
+static inline void Surf_PopDeepChain(batch_t *batch)
+{
+	// Patch 2355: a batch first listed in this child missed the push. Its parent
+	// has no meshes, so its first mesh is zero too, not a previous view's save.
+	// This also applies when an overflow switches us to whole walks mid-view.
+	batch->meshes = batch->firstmesh;
+	batch->firstmesh = batch->meshes ? batch->recursefirst[r_refdef.recurse-2] : 0;
+}
+#endif
+
 static void Surf_PopChains(batch_t **batches)
 {
 	batch_t *batch;
@@ -2449,11 +2461,7 @@ static void Surf_PopChains(batch_t **batches)
 		else if (r_refdef.recurse > 1)
 		{
 			for (j = 0; j < m->numchainbatches; j++)
-			{
-				batch = m->chainbatches[j];
-				batch->meshes = batch->firstmesh;
-				batch->firstmesh = batch->recursefirst[r_refdef.recurse-2];
-			}
+				Surf_PopDeepChain(m->chainbatches[j]);
 		}
 #endif
 		else
@@ -2483,11 +2491,7 @@ static void Surf_PopChains(batch_t **batches)
 	{
 		for (i = 0; i < SHADER_SORT_COUNT; i++)
 		for (batch = batches[i]; batch; batch = batch->next)
-		{
-			batch->meshes = batch->firstmesh;
-			//FTESurf Patch 221: the read side of the same -2; see Surf_PushChains.
-			batch->firstmesh = batch->recursefirst[r_refdef.recurse-2];
-		}
+			Surf_PopDeepChain(batch);
 	}
 #endif
 	else
