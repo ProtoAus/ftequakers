@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2349 — Two timers on ahop_coast (menu and client QC)
+
+**Problem.** The Ahop filter did not select the Ahop lobby ruleset. It also hid Coast in Bhop, and the local run archive compared both modes' ticks as though they had the same duration.
+
+**Change.** Select the ruleset from either control. Keep Coast in the default Bhop pool as well as the Ahop lobby catalogue. Preserve default files and separate Ahop lobby summaries and run headers under data/races/ahop. The server's existing Ahop rules and board need no change.
+
+**Verified.** Real menu clicks with a synthetic catalogue and a local listen server with the two assignments. The control read the Bhop 1111-tick result in Ahop. With the change, Ahop started empty and both results persisted separately at 100 and 66.67 Hz. The directory join suite passed 372 checks. No hosted run submitted.
+
 ## Patch 2348 — Change a map vote (game QC)
 
 **Problem.** The last pick closed a ballot immediately. Other voters lost the number keys after half a second with no hint that they could change their pick.
