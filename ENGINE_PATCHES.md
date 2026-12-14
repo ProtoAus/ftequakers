@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2348 — Change a map vote (game QC)
+
+**Problem.** The last pick closed a ballot immediately. Other voters lost the number keys after half a second with no hint that they could change their pick.
+
+**Change.** RTV and end-of-map ballots run to the advertised deadline while players remain. Press 0 to choose again; until then the save/load digits keep their binds. Only the latest pick per voter counts. Standalone extension votes still close early.
+
+**Verified.** Compiled all three VMs with no new warnings and clean qcframes. With one player in a real 10-second listen-server RTV, the original closed on key 1 (1-0). On the patched build, 0 then 2 after 1.4 seconds changed the server tally to 0-1 and the second map won at the deadline. No public server test.
+
 ## Patch 2347 — Vulkan geometry uploads and frame pacing (client)
 
 **Problem.** Persistent geometry could end up in system RAM. Rewriting white vertex colours and streaming animated models into mapped video memory also cost CPU time. On NVIDIA Wayland, waiting for the next image could add roughly 10 ms to a frame with immediate presentation.
