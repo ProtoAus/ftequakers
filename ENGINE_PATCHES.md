@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2338 — Lobby replay copies (server game code only)
+
+**Problem.** The owner archive repeatedly read the same bytes while processing one line at a time. A short output on close could be listed as a finished replay, and long recording names left no room for temporary names.
+
+**Change.** Process whole records per read, capped at 64 KiB of reads or 1,024 line pieces per frame. Count successful output bytes and check the closed part before publishing. Use per-lobby temporary names under data/parts and compact metadata suffixes only where the old names could not fit. No engine change, recording migration or automatic deletion.
+
+**Verified.** In a Linux headless server fixture the same 113,678-byte input advanced 63,623 bytes on frame one instead of 8,669. Substituting a six-byte part after writing used to produce a copy and seal and now produces neither. The synthetic test checks exact source and copy digests, 120- and 122-byte paths, dense rows and pending publication. Not a disk-full or live lobby test; source paths over 122 bytes cannot get an owner copy.
+
 ## Patch 2337 — Christmas replaces map rain (game code only)
 
 **Problem.** On surf_tensor2 the map kept emitting rain through the Christmas snow. **Change.** Client QC skips the rain pass of func_precipitation and removes rain particle systems from the emission budget while Christmas is active. It preserves the map's Start/Stop state and the separate native snow fallback. Existing drops finish their short lifetime.
