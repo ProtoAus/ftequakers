@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2346 — Keep lobby loading information visible until the map appears (client)
+
+**Problem.** The QuakeWorld `skins` command cleared the loading screen when sending `begin`, before the server's first snapshot. A blank frame could then stay on screen through shader reload, warm-up and the first world draw. With the loading stage already cleared, `CL_MakeActive` skipped its "Preparing the first frame" message.
+
+**Change.** Both skin handling paths keep the existing client loading stage during live QuakeWorld sign-on. `begin` still goes out immediately. Activation or disconnect clears the screen as before. No shader, server, protocol or game code changes.
+
+**Verified.** On a local dedicated lobby, sampled the Linux OpenGL window (llvmpipe) through a join and server map change with 100 ms added packet delay. The control went black on both. With the fix the loading screen showed "Preparing the first frame" through shader warm-up, followed by the map and HUD, with no blank samples. Also checked without added delay. Both maps received player updates and loading state cleared on entry and disconnect. Win64 client cross-built, not run. This changes what players see, not how much work the first frame takes.
+
 ## Patch 2344 — Momentum material search paths (client)
 
 **Problem.** Mounting a base game doesn't mount sibling DLCs or remap `download/materials` to `materials`. Maps with a partial dependency row were also excluded from P2341, even when the world still lacked materials.

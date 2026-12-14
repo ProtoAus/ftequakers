@@ -20,6 +20,16 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 
 #include "quakedef.h"
 
+static void Skin_SendBegin(void)
+{
+	// FTESurf Patch 2346: QW asks for "skins" before the first snapshot. Keep the
+	// loading screen until CL_MakeActive finishes preparing the first frame.
+	if (cls.protocol != CP_QUAKEWORLD || cls.demoplayback || cls.state != ca_onserver || SCR_GetLoadingStage() != LS_CLIENT)
+		SCR_SetLoadingStage(LS_NONE);
+
+	CL_SendClientCommand(true, "begin %i", cl.servercount);
+}
+
 #ifdef QWSKINS
 cvar_t		baseskin = CVARD("baseskin", "", "The name of the player skin to use as a fallback.");
 cvar_t		noskins = CVAR("noskins", "0");
@@ -597,14 +607,7 @@ void	Skin_Skins_f (void)
 		cl.players[i].lastskin = NULL;
 
 	Skin_NextDownload ();
-
-
-//	if (Cmd_FromServer())
-	{
-		SCR_SetLoadingStage(LS_NONE);
-
-		CL_SendClientCommand(true, "begin %i", cl.servercount);
-	}
+	Skin_SendBegin();
 }
 
 
@@ -661,13 +664,7 @@ void	Skin_Skins_f (void)
 	}
 
 	R_GAliasFlushSkinCache(false);
-
-//	if (Cmd_FromServer())
-	{
-		SCR_SetLoadingStage(LS_NONE);
-
-		CL_SendClientCommand(true, "begin %i", cl.servercount);
-	}
+	Skin_SendBegin();
 }
 #endif
 
