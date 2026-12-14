@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2354 — Prepare Lovetunnel's prop shaders (game data only)
+
+**Problem.** The first turn on surf_lovetunnel compiled several vertexlit variants in one frame, up to 464 ms with full effects on Linux OpenGL.
+
+**Change.** The game's glsl/mapwarm/surf_lovetunnel.txt prioritizes 15 exact variants within the existing load budget. No engine or graphics setting change.
+
+**Verified.** Fresh caches, two 20 s runs each, RTX 2080 SUPER: 5/6 late vertexlit compiles became 0/0, worst frames 360/464 → 63/59 ms, activation 10.02 → 10.03–10.07 s. Snow still compiled. Without seasonal effects on a lighter profile: 44 → 12 ms, activation 8.48 → 9.75 s (one pair).
+
 ## Patch 2353 — Use the right visibility point on rotated glass (OpenGL client)
 
 **Problem.** The portal reflection, refraction and fallback probes transform a brush point in place. R_PortalMeshPointToWorld wrote X before reading the original X for Y and Z. A rotated entity could sample visibility in the wrong part of the map.
