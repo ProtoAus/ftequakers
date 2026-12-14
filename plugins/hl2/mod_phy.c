@@ -1245,8 +1245,13 @@ qboolean Mod_PHY_Ragdoll (model_t *mod, plugfsfuncs_t *phy_filefuncs, plugmodfun
 					c->parent = atoi(val);
 				else if (!strcmp(key, "child"))
 					c->child = atoi(val);
-				else if (key[0] >= 'x' && key[0] <= 'z' && (!strcmp(key+1, "min") || !strcmp(key+1, "max")))
-					c->limit[key[0]-'x'][key[1] == 'a'] = atof(val);
+				else if (key[0] >= 'x' && key[0] <= 'z')
+				{
+					if (!strcmp(key+1, "min"))
+						c->limit[key[0]-'x'][0] = atof(val);
+					else if (!strcmp(key+1, "max"))
+						c->limit[key[0]-'x'][1] = atof(val);
+				}
 			}
 		}
 		if (c && c->parent >= 0 && c->parent < count && c->child >= 0 && c->child < count && c->parent != c->child)
