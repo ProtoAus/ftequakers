@@ -70,6 +70,7 @@ static int test_cull_enabled,test_cull_face;
 static void qglEnable(int cap) { assert(cap==GL_CULL_FACE);test_cull_enabled=1; }
 static void qglDisable(int cap) { assert(cap==GL_CULL_FACE);test_cull_enabled=0; }
 static void qglCullFace(int face) { test_cull_face=face; }
+#define SHADER_SORT_OPAQUE 0
 #define SHADER_SORT_PORTAL 1
 #define SHADER_SORT_BLEND 2
 static struct { int ival; } r_blendsort={1},r_portalrecursion={0},r_portalonly={0};
@@ -126,6 +127,8 @@ static void GLBE_SelectEntity(entity_t *ent);
 #define BZ_Free free
 static int draws[128],ndraw, builds, ranges[128], emitted[128], nemit, recordmeshes;
 static void GLBE_SubmitMeshesPortals(batch_t **world,batch_t *dynamic) { (void)world;(void)dynamic; }
+// Blend-only dispatch must never take the sparse opaque path (test_gl_opaque_list.py).
+static qboolean GLBE_SubmitOpaque(batch_t **world) { (void)world; abort(); }
 static void GLBE_SubmitMeshesSortRange(batch_t *batch,batch_t *end) {
  for(;batch&&batch!=end;batch=batch->next) {
  __ACTUAL_PREBUILD__

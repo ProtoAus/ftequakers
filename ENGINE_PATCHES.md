@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2356 — Skip empty opaque world batches (OpenGL client)
+
+**Problem.** Canals' portal replay walked 4,836 opaque batches per view with only 1.5% populated.
+
+**Change.** r_gl_opaquelist 1 compacts the Source chain list in original ordinal order, per view. Below 2,048 slots, dense, special or uncertain lists keep the full walk. 0 disables; 2 checks order before drawing (r_gl_opaquelist_stats).
+
+**Verified.** Linux GL Canals replay 143–158 s at 1x, two pairs: 278 → 295 fps, p99 6.88 → 6.46 ms; 9,120 lists checked, no mismatch. Fairy (899 slots) had worse tails; raised the minimum after timing. Compiled order, cutoff and fallback tests passed, Linux and Win64 built. No post-cutoff retiming or Windows run. Existing blend fixture failures remain.
+
 ## Patch 2355 — Restore empty parent views (shared client renderer)
 
 **Problem.** A world batch first listed in a depth-two or deeper view missed the push. On return, its first mesh could come from a previous frame, leaving an invalid range in its parent.

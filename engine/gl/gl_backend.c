@@ -2737,9 +2737,24 @@ static struct gl_source_receiver_s
 static size_t gl_source_receivers_cap;
 #endif
 
+// FTESurf Patch 2356: per-depth scratch, never cached across draws or shared with a child view.
+static cvar_t r_gl_opaquelist = CVARFD("r_gl_opaquelist", "1", CVAR_NOTFROMSERVER,
+	"Skip empty Source world batches. 0 full walk, 1 sparse, 2 check order against the full walk.");
+static struct { batch_t **slot; unsigned int size; } be_opaque[R_MAX_RECURSE];
+static struct { unsigned int views, slots, used, checked, mismatch, nested, dense, special; } be_opstats;
+static void GLBE_OpaqueStats_f(void)
+{
+	Con_Printf("opaque: %u views (%u nested), %u slots, %u used, %u checked, %u mismatches, %u dense, %u special\n",
+		be_opstats.views, be_opstats.nested, be_opstats.slots, be_opstats.used, be_opstats.checked, be_opstats.mismatch, be_opstats.dense, be_opstats.special);
+	memset(&be_opstats, 0, sizeof(be_opstats));
+}
+
 void GLBE_Shutdown(void)
 {
 	size_t u;
+	for (u = 0; u < countof(be_opaque); u++)
+		BZ_Free(be_opaque[u].slot);
+	memset(be_opaque, 0, sizeof(be_opaque));
 #ifdef RTLIGHTS
 	if (gl_fill_inpass != -1)
 		GLBE_FillInpass(0);	//FTESurf Patch 2171: another renderer may follow
@@ -2862,6 +2877,8 @@ void GLBE_Init(void)
 	Cvar_Register(&r_gl_midframeflush_batches, "Graphical Nicaties");	//FTESurf Patch 2165
 	Cvar_Register(&r_refract_copyrect, "Graphical Nicaties");	//FTESurf Patch 2198
 	Cmd_AddCommand("r_gl_midframeflush_stats", BE_MidFrameFlushStats_f);
+	Cvar_Register(&r_gl_opaquelist, "Graphical Nicaties");
+	Cmd_AddCommand("r_gl_opaquelist_stats", GLBE_OpaqueStats_f);
 #ifdef RTLIGHTS
 	Cvar_Register(&r_gl_rt_lightgroups, "Realtime Lighting");
 	Cvar_Register(&r_gl_rt_lamps, "Realtime Lighting");	//FTESurf Patch 2166
@@ -9602,7 +9619,8 @@ static int GLBE_SubmitInstancedRun(batch_t *first, int count, int *alone)
 	return count;
 }
 
-static void GLBE_SubmitMeshesSortRange(batch_t *sortlist, batch_t *end)
+static void GLBE_SubmitMeshesSortRange(batch_t *sortlist, batch_t *end);
+static void GLBE_SubmitMeshesOrdered(batch_t *sortlist, batch_t *end, batch_t **ordered)
 {
 	batch_t *batch, *n;
 	shader_t *bs;
@@ -9626,7 +9644,7 @@ static void GLBE_SubmitMeshesSortRange(batch_t *sortlist, batch_t *end)
 		Con_Printf("r_instancing: gates: cvar %i broken %i (skinned %i) mode %i (standard %i) DrawElementsInstanced %i TexBuffer %i fakeshadows %i lights %i\n",
 			r_instancing.ival, inst_broken, inst_broken_skel, shaderstate.mode, BEM_STANDARD, qglDrawElementsInstanced!=NULL, qglTexBuffer!=NULL, r_fakeshadows, Sh_AnyLightToDraw());
 	}
-	for (batch = sortlist; batch && batch != end; batch = batch->next)
+	for (batch = sortlist; batch && batch != end; batch = ordered ? *ordered++ : batch->next)
 	{
 		if (batch->meshes == batch->firstmesh)
 			continue;
@@ -9826,9 +9844,90 @@ static void GLBE_SubmitMeshesSortRange(batch_t *sortlist, batch_t *end)
 		Con_Printf("r_instancing: list: %i alias batches, %i candidates, %i runs of 2+\n", nalias, ncand, nruns);
 }
 
+static void GLBE_SubmitMeshesSortRange(batch_t *sortlist, batch_t *end)
+{
+	GLBE_SubmitMeshesOrdered(sortlist, end, NULL);
+}
+
 static void GLBE_SubmitMeshesSortList(batch_t *sortlist)
 {
 	GLBE_SubmitMeshesSortRange(sortlist, NULL);
+}
+
+//Patch 2146's ebobatch is an ordinal in list order, not emission order. Child views
+//also add to the list, so filter by this view's live mesh range, even after a pop.
+static qboolean GLBE_SubmitOpaque(batch_t **worldbatches)
+{
+	extern cvar_t r_chainlist;
+	model_t *m = cl.worldmodel;
+	unsigned int i, first, limit, slots, n = 0, depth = r_refdef.recurse;
+	batch_t *b, **v;
+	if (!r_gl_opaquelist.ival || !r_chainlist.ival || depth >= countof(be_opaque) || shaderstate.mode != BEM_STANDARD ||
+		!m || worldbatches != m->batches || !(m->engineflags & MDLF_SOURCEBSP) || !m->chainnoted || m->chainoverflow ||
+		!m->chainbatches || !m->numbatches || m->numbatches != m->maxchainbatches || !worldbatches[SHADER_SORT_OPAQUE])
+		return false;
+	first = worldbatches[SHADER_SORT_OPAQUE]->user.bmodel.ebobatch;
+	for (i = SHADER_SORT_OPAQUE+1; i < SHADER_SORT_COUNT && !worldbatches[i]; i++) {}
+	limit = i < SHADER_SORT_COUNT ? worldbatches[i]->user.bmodel.ebobatch : m->numbatches;
+	if (limit <= first || limit > m->numbatches)
+		return false;
+	slots = limit - first;
+	// Keep small lists on the old path: the 899-slot Fairy replay got worse tails,
+	// unlike the sparse 4836-slot Canals views. No allocation or collection below the cutoff.
+	if (slots < 2048 || m->numchainbatches > slots / 2)
+	{
+		be_opstats.dense++;
+		return false;
+	}
+	if (be_opaque[depth].size < slots)
+	{
+		be_opaque[depth].slot = BZ_Realloc(be_opaque[depth].slot, ((size_t)slots + 1) * sizeof(*v));
+		be_opaque[depth].size = slots;
+	}
+	v = be_opaque[depth].slot;
+	memset(v, 0, slots * sizeof(*v));
+	for (i = 0; i < m->numchainbatches; i++)
+	{
+		unsigned int k;
+		b = m->chainbatches[i];
+		k = b->user.bmodel.ebobatch - first;
+		if (b->user.bmodel.ebobatch >= m->numbatches)
+			return false;
+		if (k >= slots || b->meshes == b->firstmesh)
+			continue;
+		// Only ordinary world surfaces: instancing follows next and procedural batches may change the list.
+		if (b->buildmeshes || b->ent != &r_worldentity || v[k] || !b->shader ||
+			((b->shader->flags | (b->shader->remapto ? b->shader->remapto->flags : 0)) &
+			 (SHADER_SKY|SHADER_HASPORTAL|SHADER_HASREFRACT|SHADER_HASREFLECT|SHADER_HASRIPPLEMAP)))
+		{
+			be_opstats.special++;
+			return false;
+		}
+		v[k] = b;
+	}
+	for (i = 0; i < slots; i++)
+		if (v[i])
+			v[n++] = v[i];
+	v[n] = NULL;
+	if (r_gl_opaquelist.ival == 2)
+	{
+		be_opstats.checked++;
+		i = 0;
+		for (b = worldbatches[SHADER_SORT_OPAQUE]; b; b = b->next)
+			if (b->meshes != b->firstmesh && b != v[i++])
+				break;
+		if (b || i != n)
+		{
+			be_opstats.mismatch++;
+			return false;
+		}
+	}
+	be_opstats.views++;
+	be_opstats.nested += depth != 0;
+	be_opstats.slots += slots;
+	be_opstats.used += n;
+	GLBE_SubmitMeshesOrdered(v[0], NULL, v + 1);
+	return true;
 }
 
 typedef struct
@@ -12035,7 +12134,7 @@ void GLBE_SubmitMeshes (batch_t **worldbatches, int start, int stop)
 				GLBudget_Set(GLBudget_SortCat(i, true));
 			if (i == SHADER_SORT_BLEND && r_blendsort.ival == 1)
 				GLBE_SubmitBlendedWorld(Surf_ViewBlendRuns(worldbatches));	//FTESurf Patch 2307
-			else
+			else if (i != SHADER_SORT_OPAQUE || start != SHADER_SORT_PORTAL || stop != SHADER_SORT_SEETHROUGH || !GLBE_SubmitOpaque(worldbatches))
 				GLBE_SubmitMeshesSortList(worldbatches[i]);
 		}
 		if (shaderstate.mbatches[i])
