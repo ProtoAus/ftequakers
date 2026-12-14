@@ -46,10 +46,25 @@ int		gl_mipcap_min = 0;
 int		gl_mipcap_max = 1000;
 int		gl_mip_lod_bias = 0;
 
+// P2359: only remember storage created by the 128x64 rolling snow mask upload below.
+// image_t width and height are logical, so never infer physical storage from them.
+static cvar_t r_gl_maskupload = CVARFD("r_gl_maskupload", "1", CVAR_NOTFROMSERVER,
+	"Update the rolling snow mask in place. 0 rebuilds the texture for every update.");
+static GLuint gl_masknum;
+static unsigned int gl_maskflags;
+static struct { unsigned int full, reuse; } gl_maskstats;
+static void GL_MaskUploadStats_f(void)
+{
+	Con_Printf("mask upload: %u full, %u updates\n", gl_maskstats.full, gl_maskstats.reuse);
+	memset(&gl_maskstats, 0, sizeof(gl_maskstats));
+}
+
 void GL_DestroyTexture(texid_t tex)
 {
 	if (!tex)
 		return;
+	if (gl_masknum == tex->num)
+		gl_masknum = 0;
 	if (tex->num)
 		qglDeleteTextures(1, &tex->num);
 	tex->num = 0;
@@ -549,6 +564,10 @@ void GLDraw_Init (void)
 	if (gl_config.gles && gl_config.glversion < 3.0)
 		r_softwarebanding = false;
 
+	gl_masknum = 0;
+	memset(&gl_maskstats, 0, sizeof(gl_maskstats));
+	Cvar_Register(&r_gl_maskupload, "Graphical Nicaties");
+	Cmd_AddCommand("r_gl_maskupload_stats", GL_MaskUploadStats_f);
 	GL_SetupFormats();
 
 	R2D_Init();
@@ -595,6 +614,8 @@ void GLDraw_Init (void)
 
 void GLDraw_DeInit (void)
 {
+	Cmd_RemoveCommand("r_gl_maskupload_stats");
+	gl_masknum = 0;
 	R2D_Shutdown();
 
 	R_GAliasFlushSkinCache(true);
@@ -747,6 +768,27 @@ static void GL_Texturemode_Apply(GLenum targ, unsigned int flags)
 			qglTexParameterf(targ, GL_TEXTURE_MAX_ANISOTROPY_EXT, 1);
 	}
 }
+
+// P2359: PF_CL_uploadimage replaces this texture hundreds of times per replay.
+// Match the actual allocation, not a requested size. Keep other render targets,
+// replacement formats, aliases and the old one-texel mask on the ordinary path.
+static qboolean GL_IsSnowMask(texid_t tex, const struct pendingtextureinfo *mips)
+{
+	return (tex->flags & ~IF_SRGB) == RT_IMAGEFLAGS && !tex->aliasof && !gl_config.gles &&
+		qglTexStorage2D && mips->type == PTI_2D && mips->encoding == PTI_RGBA8 &&
+		gl_config.formatinfo[PTI_RGBA8].sizedformat == GL_RGBA8 && mips->mipcount == 1 &&
+		mips->mip[0].width == 128 && mips->mip[0].height == 64 && mips->mip[0].depth == 1 &&
+		mips->mip[0].data && tex->ident && !strcmp(tex->ident, "ftesurf_snowmask2_rt");
+}
+
+static qboolean GL_ReuseSnowMask(texid_t tex, qboolean mask)
+{
+	if (!gl_masknum || gl_masknum != tex->num)
+		return false;
+	gl_masknum = 0;	// a redefinition invalidates this slot until we know the new storage
+	return mask && r_gl_maskupload.ival && gl_maskflags == tex->flags;
+}
+
 qboolean GL_LoadTextureMips(texid_t tex, const struct pendingtextureinfo *mips)
 {
 	static int cubeface[] =
@@ -763,7 +805,7 @@ qboolean GL_LoadTextureMips(texid_t tex, const struct pendingtextureinfo *mips)
 	int nummips = mips->mipcount;
 	uploadfmt_t encoding = mips->encoding;
 	qboolean compress;
-	qboolean storage = true;
+	qboolean storage = true, mask, reuse;
 	unsigned int bb, bw, bh, bd;
 	int levels = 0, genlevels;
 	int ttype = (tex->flags & IF_TEXTYPEMASK)>>IF_TEXTYPESHIFT;
@@ -810,9 +852,13 @@ qboolean GL_LoadTextureMips(texid_t tex, const struct pendingtextureinfo *mips)
 			genlevels++;
 	}
 
+	mask = GL_IsSnowMask(tex, mips);
+	reuse = GL_ReuseSnowMask(tex, mask);
 	GL_MTBind(0, targ, tex);
 
-	if (tex->num && qglTexStorage2D)
+	if (reuse)
+		qglBindTexture(targ, tex->num);	// force the upload binding as on the allocation path
+	else if (tex->num && qglTexStorage2D)
 	{
 		qglDeleteTextures(1, &tex->num);
 		qglGenTextures(1, &tex->num);
@@ -1031,7 +1077,17 @@ qboolean GL_LoadTextureMips(texid_t tex, const struct pendingtextureinfo *mips)
 	{
 		if (qglTexStorage2D && storage)
 		{
-			qglTexStorage2D(targ, genlevels, ifmt, mips->mip[0].width, mips->mip[0].height);
+			if (!reuse)
+				qglTexStorage2D(targ, genlevels, ifmt, mips->mip[0].width, mips->mip[0].height);
+			if (mask)
+			{
+				gl_masknum = tex->num;
+				gl_maskflags = tex->flags;
+				if (reuse)
+					gl_maskstats.reuse++;
+				else
+					gl_maskstats.full++;
+			}
 			for (i = 0; i < nummips; i++)
 			{
 				if (!mips->mip[i].data)	//already specified by gltexstorage, don't bother wiping it or anything.

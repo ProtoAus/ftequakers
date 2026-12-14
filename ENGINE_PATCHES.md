@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2359 — Update the rolling snow mask in place (OpenGL client)
+
+**Problem.** A 128×64 mask upload could take 3–4 ms. GL_LoadTextureMips deleted and recreated the texture hundreds of times per replay segment.
+
+**Change.** Reuse known matching RGBA8 storage for this mask on desktop GL. Replace every pixel, invalidate on redefinition, deletion or restart. Set r_gl_maskupload 0 for the old path; r_gl_maskupload_stats prints and clears the counts.
+
+**Verified.** Linux NVIDIA GL: 747/747 readbacks matched. Four separate Fairy pairs without readback: 257 → 277 FPS, p99 7.57 → 6.34 ms, 80 → 26 frames over 8 ms; no clear 0.1% gain. Restart and compiled guard checks passed. Not run on Windows.
+
 ## Patch 2358 — Prepare seasonal snow shaders before play (client QC only)
 
 **Problem.** Snow materials need images created after activation. The first fogged patch on Lovetunnel still compiled for 48–50 ms during play.
