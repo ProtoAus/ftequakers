@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2358 — Prepare seasonal snow shaders before play (client QC only)
+
+**Problem.** Snow materials need images created after activation. The first fogged patch on Lovetunnel still compiled for 48–50 ms during play.
+
+**Change.** CSQC_WorldLoaded registers enabled OpenGL snow programs for the existing warm pass without binding their dynamic masks. Bind a valid floor tile only after its images exist, skip blank uploads and only allocate the rolling grid in rolling mode. No engine changes.
+
+**Verified.** Linux GL, fresh caches, two 20 s runs each: five late snow compiles per run became zero, max 62/65 → 16/10 ms; engine map load averaged 11.52 → 11.63 s. Compiled QC guard and replay tests passed. Follow-up: indoor mode skipped a 28 ms unused compile, switched back to rolling and survived a video restart. Not run on Windows.
+
 ## Patch 2357 — Count hitches across the whole frame-time window (client)
 
 **Problem.** An average or 0.1% low can hide one very long freeze, and the camera list only describes eight frames.
