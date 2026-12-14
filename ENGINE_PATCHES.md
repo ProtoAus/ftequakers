@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2343 — Download the zone library by map, tier and timer (website only)
+
+**Problem.** The zoning page shows maps still needing work, not a complete download index. The existing Shavit exporter rejected today's wider catalogue rows.
+
+**Change.** Build a static, searchable download page and independent GitHub collection from the complete public mirror. Preserve native bytes and separate Shavit-Surf-Timer review copies, identifying the narrower bhoptimer JSON subset. Group by mode and displayed tier. Package each reviewed snapshot as a tagged 7z with SHA-256. Link it from the home and zoning pages. No engine, game build, map assets, records or live timing changes.
+
+**Verified.** 1,804 native files, 1,561 conversion candidates (978 reshaped), 624 stock-reader matches. Checked all archive bytes and GitHub tree entries, all page links, public archive SHA-256 and real Chromium downloads of both types. Tier, name, mode and timer filters worked at desktop and phone widths. Export, navigation, library and isolated presentation suites passed. JSON shape only; not tested on a live CS:S timer. No search ranking claim.
+
 ## Patch 2341 — Installed materials on new Source maps (client and HL2 plugin)
 
 **Problem.** A locally compiled map has no entry in data/mapdeps.txt. The client therefore left optional games unmounted even when their installed VPKs contained every missing world material.
