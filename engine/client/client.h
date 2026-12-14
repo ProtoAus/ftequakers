@@ -1480,6 +1480,7 @@ int CL_RemoveClientCommands(char *command);
 // cl_demo.c
 //
 void CL_StopPlayback (void);
+double CL_DemoFileFraction(void);
 qboolean CL_GetDemoMessage (void);
 void CL_WriteDemoCmd (usercmd_t *pcmd);
 void CL_Demo_ClientCommand(char *commandtext);	//for QTV.

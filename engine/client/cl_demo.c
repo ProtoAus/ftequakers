@@ -43,6 +43,23 @@ static int demopreparsedbytes;	//number of bytes within the valid buffer that ha
 qboolean disablepreparse;
 qboolean endofdemo;
 
+// P2330: native demos have no common duration index. Count only bytes actually
+// consumed, not read-ahead (which can cover an entire short demo).
+static qofs_t demo_filelength;
+double CL_DemoFileFraction(void)
+{
+	vfsfile_t *file = cls.demoinfile;
+	qofs_t pos;
+	if (!file || file->seekstyle != SS_SEEKABLE || !file->Tell || !file->GetLen)
+		return -1;
+	if (!demo_filelength)
+		demo_filelength = VFS_GETLEN(file);
+	pos = VFS_TELL(file);
+	if (!demo_filelength || demo_filelength == (qofs_t)-1 || pos > demo_filelength || pos < (qofs_t)demobuffersize)
+		return -1;
+	return (pos - demobuffersize) / (double)demo_filelength;
+}
+
 #define BUFFERTIME 0.5
 /*
 ==============================================================================
@@ -2393,6 +2410,7 @@ void CL_PlayDemoStream(vfsfile_t *file, char *filename, qboolean issyspath, int 
 // open the demo file
 //
 	cls.demoinfile = file;
+	demo_filelength = 0;
 	if (!cls.demoinfile)
 	{
 		Con_Printf ("ERROR: couldn't open \"%s\".\n", filename);

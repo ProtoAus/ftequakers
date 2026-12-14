@@ -3944,6 +3944,89 @@ static void Media_CapturedFrame (void *data, qintptr_t bytestride, size_t width,
 }
 #endif
 
+#ifdef GLQUAKE
+// P2330: realtime is a simulation clock and can start hours into a session.
+// Count submitted input frames (including blur subframes) at their actual rate.
+static double capture_duration, capture_wall, capture_lastwall;
+
+// Use the size of the preview window, not the much larger render target. The
+// ordinary 8-pixel console font can shrink to 2 pixels when supersampling.
+static void Media_PreviewPanel(const char *title, const char *video, const char *eta, double fraction)
+{
+	const char *rows[] = {title, video, eta};
+	int i, longest = max(strlen(title), strlen(video));
+	float px, py, sx, sy, x, y, width, height, size;
+	if (eta) longest = max(longest, strlen(eta));
+	size = min(vid.pixelwidth / (float)(longest + 4), bound(12, vid.pixelheight / 60, 24));
+	sx = size * vid.width / vid.pixelwidth;
+	sy = size * vid.height / vid.pixelheight;
+	x = sx; y = sy;
+	width = (longest + 1.5f) * sx;
+	height = ((eta ? 3 : 2) * 1.4f + 1) * sy;
+	R2D_ImageColours(0.025f, 0.035f, 0.055f, 0.88f);
+	R2D_FillBlock(x, y, width, height);
+	if (fraction >= 0)
+	{
+		R2D_ImageColours(0.22f, 0.27f, 0.34f, 1);
+		R2D_FillBlock(x, y + height, width, sy * 0.25f);
+		R2D_ImageColours(0.25f, 0.85f, 1, 1);
+		R2D_FillBlock(x, y + height, width * min(1, fraction), sy * 0.25f);
+	}
+	for (i = 0; i < 3 && rows[i]; i++)
+	{
+		const char *s = rows[i];
+		R2D_ImageColours(1, i ? 1 : 0.6f, i ? 1 : 0.4f, 1);
+		Font_BeginScaledString(font_default, x + sx * 0.75f, y + sy * (0.65f + 1.4f * i), sx, sy, &px, &py);
+		while (*s)
+			px = Font_DrawScaleChar(px, py, CON_WHITEMASK, *s++);
+		Font_EndString(font_default);
+	}
+	R2D_ImageColours(1, 1, 1, 1);
+}
+
+static void Media_CaptureProgress(qboolean paused)
+{
+	double seconds = captureframe * captureframeinterval;
+	double fraction = -1, remaining, now = Sys_DoubleTime();
+	int done = (int)min(seconds, 2147483647.0);
+	char line[96];
+	const char *eta = NULL;
+
+	if (!paused && capture_lastwall && now > capture_lastwall)
+		capture_wall += now - capture_lastwall;
+	capture_lastwall = paused ? 0 : now;
+
+	if (capture_duration > 0)
+	{
+		int total = (int)ceil(capture_duration);
+		fraction = seconds / capture_duration;
+		Q_snprintfz(line, sizeof(line), "Video %d:%02d / %d:%02d  %d%%", done / 60, done % 60,
+			total / 60, total % 60, (int)min(100, 100 * fraction));
+	}
+	else
+	{
+		if (recordingdemo)
+			fraction = CL_DemoFileFraction();
+		Q_snprintfz(line, sizeof(line), "Video %d:%02d", done / 60, done % 60);
+		if (fraction >= 0)
+			Q_strncatz(line, va("  Demo file %d%%", (int)(100 * fraction)), sizeof(line));
+	}
+	if (!paused && fraction >= 0)
+	{
+		eta = "Estimating render time...";
+		if (fraction >= 1)
+			eta = "Finishing capture...";
+		else if (fraction > 0 && capture_wall >= 1 && captureframe >= 5)
+		{
+			remaining = ceil(capture_wall * (1 - fraction) / fraction);
+			if (remaining < 2147483647.0)
+				eta = va("Est. time left %d:%02d", (int)remaining / 60, (int)remaining % 60);
+		}
+	}
+	Media_PreviewPanel(paused ? "PAUSED" : "RECORDING OFFSCREEN", line, eta, fraction);
+}
+#endif
+
 void Media_RecordFrame (void)
 {
 	char *buffer;
@@ -3992,7 +4075,7 @@ void Media_RecordFrame (void)
 			R2D_ImageColours(1, 1+0.2*sin(realtime), 1, 1);
 			R2D_Image(0, 0, vid.width, vid.height, 0, 1, 1, 0, pic);
 			R2D_ImageColours(1, 1, 1, 1);
-			Draw_FunString(0, 0, S_COLOR_RED"PAUSED");
+			Media_CaptureProgress(true);
 			if (R2D_Flush)
 				R2D_Flush();
 
@@ -4189,7 +4272,7 @@ skipframe:
 		R2D_ImageColours(1, 1+0.2*sin(realtime), 1, 1);
 		R2D_Image(0, 0, vid.width, vid.height, 0, 1, 1, 0, pic);
 		R2D_ImageColours(1, 1, 1, 1);
-		Draw_FunString(0, 0, va(S_COLOR_RED"RECORDING OFFSCREEN %g", capturelastvideotime));
+		Media_CaptureProgress(false);
 		if (R2D_Flush)
 			R2D_Flush();
 
@@ -4579,7 +4662,16 @@ static void Media_RecordFilm (char *recordingname, qboolean demo)
 		rate = (int)bound(1, rate, (demo || cls.demoplayback || capturefixed.ival) ? capture_maxrate.ival : 1000);
 	captureframeinterval = 1.0 / (currentcapture_funcs == &capture_ffmpeg_funcs ? rate : min(rate, 1000));
 	recordingdemo = demo;
-	
+#ifdef GLQUAKE
+	capture_lastwall = capture_wall = capture_duration = 0;
+	if (!demo && capturefixed.ival && Cvar_VariableValue("vidrec_ready") == 1)
+	{
+		double duration = Cvar_VariableValue("vidrec_duration");
+		if (duration > 0 && duration < 2147483647.0)
+			capture_duration = duration;
+	}
+#endif
+
 	if (!currentcapture_funcs->capture_begin)
 		currentcapture_ctx = NULL;
 	else
