@@ -8,6 +8,14 @@
 
 **Verified.** On a local dedicated lobby, sampled the Linux OpenGL window (llvmpipe) through a join and server map change with 100 ms added packet delay. The control went black on both. With the fix the loading screen showed "Preparing the first frame" through shader warm-up, followed by the map and HUD, with no blank samples. Also checked without added delay. Both maps received player updates and loading state cleared on entry and disconnect. Win64 client cross-built, not run. This changes what players see, not how much work the first frame takes.
 
+## Patch 2345 — Public zone downloads by timer (website only)
+
+**Problem.** The stock timer skips checkpoint zones and treats stage numbers as elapsed splits, not the Surf fork's separate stage timers. The previous download page offered only the Surf file.
+
+**Change.** Keep original native bytes and Surf candidates. Generate independent stock bhoptimer splits from complete native tracks, plus a missing-only pack for the wrldspawn collection. Document JSON settings, Healthy Zones start events and gameplay differences. Publish reader-specific download links and keep the GitHub tier index compact.
+
+**Verified.** Audited both pinned SourcePawn readers, touch handlers, limits, split indexing and the Healthy Zones callback. Independently checked the original route groups, bounds, all 1,561 Surf and 1,721 stock files, four archive extractions, all site links and 957 non-overlapping wrldspawn additions. Desktop and mobile Chromium checks. No client, engine or lobby change. No live SourceMod timing verification.
+
 ## Patch 2344 — Momentum material search paths (client)
 
 **Problem.** Mounting a base game doesn't mount sibling DLCs or remap `download/materials` to `materials`. Maps with a partial dependency row were also excluded from P2341, even when the world still lacked materials.
