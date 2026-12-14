@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2347 — Vulkan geometry uploads and frame pacing (client)
+
+**Problem.** Persistent geometry could end up in system RAM. Rewriting white vertex colours and streaming animated models into mapped video memory also cost CPU time. On NVIDIA Wayland, waiting for the next image could add roughly 10 ms to a frame with immediate presentation.
+
+**Change.** Prefer device-local storage for dedicated geometry, require coherent staging writes and synchronize vertex and index reads. Reuse constant opaque white. On discrete NVIDIA Linux, prefer cached host memory for direct vertex streams. On NVIDIA Wayland with immediate presentation outside VR, use short blocking waits on the same fence before backing off. No water, OpenGL or settings changes.
+
+**Verified.** Clean Linux builds, no new warnings. At a fixed camera on Linux NVIDIA Wayland (1280x720, 4x MSAA, vsync, shadows and bloom off), Vulkan went from 59 to 1161 FPS and the 1% low from 42 to 204. One scene, not a general speedup estimate. Checked control and candidate captures on six maps in Vulkan and OpenGL; concurrent desktop use excluded those runs from timing claims. Checked allocation fallback, colour boundaries and fence handling separately. Win64 client cross-built and passed the TLS check, not run. No validation-layer run.
+
 ## Patch 2346 — Keep lobby loading information visible until the map appears (client)
 
 **Problem.** The QuakeWorld `skins` command cleared the loading screen when sending `begin`, before the server's first snapshot. A blank frame could then stay on screen through shader reload, warm-up and the first world draw. With the loading stage already cleared, `CL_MakeActive` skipped its "Preparing the first frame" message.

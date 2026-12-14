@@ -175,6 +175,7 @@ static void VK_Shutdown_PostProc(void);
 static void VKAE_ReleaseBuffer(void);
 static void VKAE_Reset(void);
 static VkSampleCountFlags vk_float_scene_samples;
+static qboolean vk_nvidia_wayland, vk_short_acquire_wait;
 		
 struct vulkaninfo_s vk;
 static struct vk_rendertarg postproc[4];
@@ -856,6 +857,7 @@ static qboolean VK_CreateSwapChain(void)
 			}
 		}
 
+		vk_short_acquire_wait = vk_nvidia_wayland && swapinfo.presentMode == VK_PRESENT_MODE_IMMEDIATE_KHR;
 		pipelineinfo.vkpresent =	//FTESurf Patch 2197: for r_pipelinehud
 			swapinfo.presentMode == VK_PRESENT_MODE_IMMEDIATE_KHR ? "immediate (tears)" :
 			swapinfo.presentMode == VK_PRESENT_MODE_MAILBOX_KHR ? "mailbox (newest frame at each refresh)" :
@@ -4869,17 +4871,22 @@ qboolean VK_SCR_GrabBackBuffer(void)
 		}
 		else
 		{
-			//friendly wait
-			int failures = 0;
-			for(;;)
+			// NVIDIA Wayland immediate: a long blocking wait can return ~10 ms
+			// after a sub-ms frame. Retry short blocking waits on the SAME fence;
+			// a timeout never gives us an image. Back off for genuinely long waits.
+			const unsigned int shortwaits = vk_short_acquire_wait ? 32 : 0;
+			const double deadline = vk_short_acquire_wait ? Sys_DoubleTime() + 5.0 : 0;
+			unsigned int timeouts = 0;
+			for (;;)
 			{
-				VkResult err = vkWaitForFences(vk.device, 1, &vk.acquirefences[vk.acquirenext%ACQUIRELIMIT], VK_FALSE, 1000000000);
+				uint64_t ns = timeouts < shortwaits ? 500000u : 1000000000u;
+				VkResult err = vkWaitForFences(vk.device, 1, &vk.acquirefences[vk.acquirenext%ACQUIRELIMIT], VK_FALSE, ns);
 
 				if (err == VK_SUCCESS)
 					break;
 				else if (err == VK_TIMEOUT)
 				{
-					if (++failures == 5)
+					if (++timeouts >= shortwaits + 5 || (shortwaits && Sys_DoubleTime() >= deadline))
 						Sys_Error("waiting for fence for over 5 seconds. Assuming bug.");
 					continue;
 				}
@@ -6427,6 +6434,13 @@ qboolean VK_Init(rendererstate_t *info, const char *const*sysextnames, unsigned 
 		struct {VkPhysicalDeviceProperties properties;} props;
 #endif
 		vkGetPhysicalDeviceProperties(vk.gpu, &props.properties);	//legacy
+		vk_nvidia_wayland = vk_short_acquire_wait = false;
+#ifdef VK_USE_PLATFORM_WAYLAND_KHR
+		if (props.properties.vendorID == 0x10DE && !vid.vr)
+			for (e = 0; e < extensions_count; ++e)
+				if (!strcmp(extensions[e], VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME))
+					vk_nvidia_wayland = true;
+#endif
 
 		vk.apiversion = props.properties.apiVersion;
 		if (vk.apiversion > app.apiVersion)

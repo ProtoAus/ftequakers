@@ -1540,8 +1540,20 @@ static struct dynbuffer *VKBE_AllocNewStreamingBuffer(struct dynbuffer **link, e
 		memAllocInfo.memoryTypeIndex = ~0;
 		if (memAllocInfo.memoryTypeIndex == ~0 && dynbuf_info[type].nomap)
 			memAllocInfo.memoryTypeIndex = vk_find_memory_try(mem_reqs.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-	//	if (memAllocInfo.memoryTypeIndex == ~0)
-	//		memAllocInfo.memoryTypeIndex = vk_find_memory_try(mem_reqs.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+#ifdef __linux__
+		// Dynamic vertex streams are written by the CPU every draw. On discrete
+		// NVIDIA, repeatedly filling large mapped BAR ranges can cost more than
+		// fetching them from cached host RAM. Never redirect resident geometry,
+		// explicit staging choices, index/uniform buffers or non-coherent heaps.
+		if (type == DB_VBO && n->renderbuf == n->stagingbuf && !*vk_stagingbuffers.string)
+		{
+			VkPhysicalDeviceProperties props;
+			vkGetPhysicalDeviceProperties(vk.gpu, &props);
+			if (props.vendorID == 0x10DE && props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)
+				memAllocInfo.memoryTypeIndex = vk_find_memory_try(mem_reqs.memoryTypeBits,
+					VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT|VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+		}
+#endif
 		if (memAllocInfo.memoryTypeIndex == ~0 && n->renderbuf == n->stagingbuf)	//probably won't get anything, but whatever.
 			memAllocInfo.memoryTypeIndex = vk_find_memory_try(mem_reqs.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
 		if (memAllocInfo.memoryTypeIndex == ~0)
@@ -2870,8 +2882,16 @@ static int VKBE_EntityBake(void)
 static void BE_GenerateColourMods(unsigned int vertcount, const shaderpass_t *pass, VkBuffer *buffer, VkDeviceSize *offset)
 {
 	const mesh_t *m = shaderstate.meshlist[0];
-//	if (pass->flags & SHADER_PASS_NOCOLORARRAY)
-//		error
+	// Constant white (not RGB_GEN_IDENTITY, which applies identitylighting).
+	// Avoid two strided passes over mapped memory for the same RGBA as the
+	// static fallback. The snow field alone has 192k vertices per view.
+	if (pass->rgbgen == RGB_GEN_CONST && pass->rgbgen_func.args[0] == 1 &&
+		pass->rgbgen_func.args[1] == 1 && pass->rgbgen_func.args[2] == 1 &&
+		pass->alphagen == ALPHA_GEN_IDENTITY && !(shaderstate.flags & BEF_FORCETRANSPARENT))
+	{
+		BE_BindWhiteColours(vertcount, buffer, offset);
+		return;
+	}
 	if (					   ((pass->rgbgen == RGB_GEN_VERTEX_LIGHTING) ||
 								(pass->rgbgen == RGB_GEN_VERTEX_EXACT) ||
 								(pass->rgbgen == RGB_GEN_ONE_MINUS_VERTEX)) &&
@@ -5216,6 +5236,27 @@ void VKBE_SelectEntity(entity_t *ent)
 	BE_RotateForEntity(ent, ent->model);
 }
 
+// These uploads must not continue with a null or unbound buffer in release
+// builds (VkAssert only checks the result in debug builds).
+static void VKBE_CheckUpload(VkResult result, const char *operation)
+{
+	if (result != VK_SUCCESS)
+		Sys_Error("Vulkan buffer upload (%s): %s", operation, VK_VKErrorToString(result));
+}
+
+// A memory type may be compatible but its whole heap too small for this buffer.
+// Filter it out before picking either the preferred type or the fallback.
+static uint32_t VKBE_UploadMemoryTypes(const VkMemoryRequirements *req)
+{
+	const VkPhysicalDeviceMemoryProperties *props = &vk.memory_properties;
+	uint32_t mask = req->memoryTypeBits;
+	unsigned int i;
+	for (i = 0; i < props->memoryTypeCount; ++i)
+		if (props->memoryHeaps[props->memoryTypes[i].heapIndex].size < req->size)
+			mask &= ~(1u << i);
+	return mask;
+}
+
 //fixme: create allocations within larger ring buffers, use separate staging.
 void *VKBE_CreateStagingBuffer(struct stagingbuf *n, size_t size, VkBufferUsageFlags usage)
 {
@@ -5234,19 +5275,19 @@ void *VKBE_CreateStagingBuffer(struct stagingbuf *n, size_t size, VkBufferUsageF
 	bufinf.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 	bufinf.queueFamilyIndexCount = 0;
 	bufinf.pQueueFamilyIndices = NULL;
-	vkCreateBuffer(vk.device, &bufinf, vkallocationcb, &n->buf);
+	VKBE_CheckUpload(vkCreateBuffer(vk.device, &bufinf, vkallocationcb, &n->buf), "create staging");
 
 	vkGetBufferMemoryRequirements(vk.device, n->buf, &mem_reqs);
-
 	memAllocInfo.allocationSize = mem_reqs.size;
-	memAllocInfo.memoryTypeIndex = vk_find_memory_require(mem_reqs.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
-	if (memAllocInfo.memoryTypeIndex == ~0)
-		Sys_Error("Unable to allocate buffer memory");
+	// Staging is a dedicated allocation written once, then unmapped without
+	// an explicit flush. Require coherent writes, not just host visibility.
+	memAllocInfo.memoryTypeIndex = vk_find_memory_require(VKBE_UploadMemoryTypes(&mem_reqs),
+		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
 
-	VkAssert(vkAllocateMemory(vk.device, &memAllocInfo, vkallocationcb, &n->mem.memory));
+	VKBE_CheckUpload(vkAllocateMemory(vk.device, &memAllocInfo, vkallocationcb, &n->mem.memory), "allocate staging");
 	DebugSetName(VK_OBJECT_TYPE_DEVICE_MEMORY, (uint64_t)n->mem.memory, "VKBE_CreateStagingBuffer");
-	VkAssert(vkBindBufferMemory(vk.device, n->buf, n->mem.memory, n->mem.offset));
-	VkAssert(vkMapMemory(vk.device, n->mem.memory, 0, n->size, 0, &ptr));
+	VKBE_CheckUpload(vkBindBufferMemory(vk.device, n->buf, n->mem.memory, n->mem.offset), "bind staging");
+	VKBE_CheckUpload(vkMapMemory(vk.device, n->mem.memory, 0, n->size, 0, &ptr), "map staging");
 
 	return ptr;
 }
@@ -5264,10 +5305,11 @@ static void VKBE_DoneBufferStaging(void *staging)
 	vkDestroyBuffer(vk.device, n->buf, vkallocationcb);
 	VK_ReleasePoolMemory(&n->mem);
 }
-static VkBuffer VKBE_FinishStagingInternal(struct stagingbuf *n, vk_poolmem_t *mem, VkAccessFlags readaccess)
+VkBuffer VKBE_FinishStaging(struct stagingbuf *n, vk_poolmem_t *mem)
 {
 	struct fencedbufferwork *fence;
 	VkBuffer retbuf;
+	VkAccessFlags readaccess = 0;
 	
 	//caller filled the staging buffer, and now wants to copy stuff to the gpu.
 	vkUnmapMemory(vk.device, n->mem.memory);
@@ -5285,23 +5327,31 @@ static VkBuffer VKBE_FinishStagingInternal(struct stagingbuf *n, vk_poolmem_t *m
 		bufinf.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 		bufinf.queueFamilyIndexCount = 0;
 		bufinf.pQueueFamilyIndices = NULL;
-		vkCreateBuffer(vk.device, &bufinf, vkallocationcb, &retbuf);
+		VKBE_CheckUpload(vkCreateBuffer(vk.device, &bufinf, vkallocationcb, &retbuf), "create destination");
 	}
 
 	//sort out its memory
 	{
 		VkMemoryRequirements mem_reqs;
+		uint32_t first;
 		vkGetBufferMemoryRequirements(vk.device, retbuf, &mem_reqs);
-		if (!VK_AllocatePoolMemory(vk_find_memory_require(mem_reqs.memoryTypeBits, 0), mem_reqs.size, mem_reqs.alignment, mem))
+		mem_reqs.memoryTypeBits = VKBE_UploadMemoryTypes(&mem_reqs);
+		first = vk_find_memory_require(mem_reqs.memoryTypeBits, 0);
+		if (!VK_AllocatePoolMemory(first, mem_reqs.size, mem_reqs.alignment, mem))
 		{
 			VkMemoryAllocateInfo memAllocInfo = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
 			VkMemoryDedicatedAllocateInfoKHR khr_mdai = {VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO_KHR};
 
-			//shouldn't really happen, but just in case...
-			mem_reqs.size = max(1,mem_reqs.size);
+			VkResult result;
 
+			// The upload source is host-visible; this destination is read by the
+			// GPU every draw. On discrete GPUs the first type may be system RAM.
+			// Leave optional shared pools alone (also used by tiled images).
+			mem_reqs.size = max(1,mem_reqs.size);
 			memAllocInfo.allocationSize = mem_reqs.size;
-			memAllocInfo.memoryTypeIndex = vk_find_memory_require(mem_reqs.memoryTypeBits, 0);
+			memAllocInfo.memoryTypeIndex = vk_find_memory_try(mem_reqs.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+			if (memAllocInfo.memoryTypeIndex == ~0u)
+				memAllocInfo.memoryTypeIndex = first;
 			if (vk.khr_dedicated_allocation)
 			{
 				khr_mdai.buffer = retbuf;
@@ -5314,18 +5364,22 @@ static VkBuffer VKBE_FinishStagingInternal(struct stagingbuf *n, vk_poolmem_t *m
 			mem->size = mem_reqs.size;
 			mem->memory = VK_NULL_HANDLE;
 
-			VkAssert(vkAllocateMemory(vk.device, &memAllocInfo, vkallocationcb, &mem->memory));
+			result = vkAllocateMemory(vk.device, &memAllocInfo, vkallocationcb, &mem->memory);
+			if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY && memAllocInfo.memoryTypeIndex != first)
+			{
+				memAllocInfo.memoryTypeIndex = first;
+				result = vkAllocateMemory(vk.device, &memAllocInfo, vkallocationcb, &mem->memory);
+			}
+			VKBE_CheckUpload(result, "allocate destination");
 			DebugSetName(VK_OBJECT_TYPE_DEVICE_MEMORY, (uint64_t)mem->memory, "VKBE_FinishStaging");
 		}
-		VkAssert(vkBindBufferMemory(vk.device, retbuf, mem->memory, mem->offset));
+		VKBE_CheckUpload(vkBindBufferMemory(vk.device, retbuf, mem->memory, mem->offset), "bind destination");
 	}
 	
 
 	fence = VK_FencedBegin(VKBE_DoneBufferStaging, sizeof(*fence));
 	fence->buf = n->buf;
 	fence->mem = n->mem;
-
-	//FIXME: barrier?
 
 	//add the copy command
 	{
@@ -5336,10 +5390,14 @@ static VkBuffer VKBE_FinishStagingInternal(struct stagingbuf *n, vk_poolmem_t *m
 		vkCmdCopyBuffer(fence->fw.cbuf, n->buf, retbuf, 1, &bcr);
 	}
 
+	// Both new and persistent buffers are consumed by vertex input. Publish
+	// transfer writes on the render queue even if the draw is in a later frame.
+	if (n->usage & VK_BUFFER_USAGE_VERTEX_BUFFER_BIT)
+		readaccess |= VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT;
+	if (n->usage & VK_BUFFER_USAGE_INDEX_BUFFER_BIT)
+		readaccess |= VK_ACCESS_INDEX_READ_BIT;
 	if (readaccess)
 	{
-		// Studio can draw this freshly uploaded buffer in the current frame.
-		// VK_FencedSubmit and the frame submit use the same render queue.
 		VkBufferMemoryBarrier barrier = {VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
 		barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
 		barrier.dstAccessMask = readaccess;
@@ -5354,11 +5412,6 @@ static VkBuffer VKBE_FinishStagingInternal(struct stagingbuf *n, vk_poolmem_t *m
 	VK_FencedSubmit(fence);
 
 	return retbuf;
-}
-
-VkBuffer VKBE_FinishStaging(struct stagingbuf *n, vk_poolmem_t *mem)
-{
-	return VKBE_FinishStagingInternal(n, mem, 0);
 }
 
 void VKBE_GenBatchVBOs(vbo_t **vbochain, batch_t *firstbatch, batch_t *stopbatch)
@@ -10152,7 +10205,7 @@ void VKBE_VBO_Begin(vbobctx_t *ctx, size_t maxsize)
 		bufinf.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 		bufinf.queueFamilyIndexCount = 0;
 		bufinf.pQueueFamilyIndices = NULL;
-		vkCreateBuffer(vk.device, &bufinf, vkallocationcb, &n->retbuf);
+		VKBE_CheckUpload(vkCreateBuffer(vk.device, &bufinf, vkallocationcb, &n->retbuf), "create vertex buffer");
 	}
 }
 void VKBE_VBO_Data(vbobctx_t *ctx, void *data, size_t size, vboarray_t *varray)
@@ -10164,7 +10217,7 @@ void VKBE_VBO_Data(vbobctx_t *ctx, void *data, size_t size, vboarray_t *varray)
 
 	memcpy((char*)ctx->fallback + varray->vk.offs, data, size);
 }
-static void VKBE_VBO_FinishInternal(vbobctx_t *ctx, void *edata, size_t esize, vboarray_t *earray, void **vbomem, void **ebomem, qboolean drawthisframe)
+void VKBE_VBO_Finish(vbobctx_t *ctx, void *edata, size_t esize, vboarray_t *earray, void **vbomem, void **ebomem)
 {
 	struct stagingbuf *n;
 	struct stagingbuf ebo;
@@ -10177,7 +10230,7 @@ static void VKBE_VBO_FinishInternal(vbobctx_t *ctx, void *edata, size_t esize, v
 		index_t *map = VKBE_CreateStagingBuffer(&ebo, esize, VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
 		memcpy(map, edata, esize);
 		*ebomem = poolmem = Z_Malloc(sizeof(*poolmem));
-		earray->vk.buff = VKBE_FinishStagingInternal(&ebo, poolmem, drawthisframe ? VK_ACCESS_INDEX_READ_BIT : 0);
+		earray->vk.buff = VKBE_FinishStaging(&ebo, poolmem);
 	}
 	else
 	{
@@ -10190,18 +10243,14 @@ static void VKBE_VBO_FinishInternal(vbobctx_t *ctx, void *edata, size_t esize, v
 	{
 		n = ctx->vboptr[0];
 		*vbomem = poolmem = Z_Malloc(sizeof(*poolmem));
-		/*buffer was pre-created*/VKBE_FinishStagingInternal(n, poolmem, drawthisframe ? VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT : 0);
+		/*buffer was pre-created*/VKBE_FinishStaging(n, poolmem);
 		Z_Free(n);
 	}
-}
-void VKBE_VBO_Finish(vbobctx_t *ctx, void *edata, size_t esize, vboarray_t *earray, void **vbomem, void **ebomem)
-{
-	VKBE_VBO_FinishInternal(ctx, edata, esize, earray, vbomem, ebomem, false);
 }
 
 void VKBE_VBO_FinishForDraw(vbobctx_t *ctx, void *edata, size_t esize, vboarray_t *earray, void **vbomem, void **ebomem)
 {
-	VKBE_VBO_FinishInternal(ctx, edata, esize, earray, vbomem, ebomem, true);
+	VKBE_VBO_Finish(ctx, edata, esize, earray, vbomem, ebomem);
 }
 
 void VKBE_VBO_Destroy(vboarray_t *vearray, void *mem)
