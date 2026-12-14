@@ -638,6 +638,10 @@ void FS_GoldSrc_Reverify(void);	//P1656: a package was just written; forget cach
 int FS_GoldSrc_Import(qboolean start);
 qboolean FS_GoldSrc_LocalReady(const char *name);
 void FS_AutoMountForMapEx(const char *mapname, qboolean localimports);
+#ifdef HAVE_CLIENT
+struct model_s;
+void QDECL FS_AutoMountMaterials(const struct model_s *world);
+#endif
 void FS_AutoMountForMap(const char *mapname);	//ftesurf (P175): mount this map's extra asset pack, per data/mapdeps.txt
 void FS_AutoUnmountStale(void);					//ftesurf (P184): give back packs the map now loading does not want. MUST be called only once the load is committed -- see the essay above FS_AutoUnmountStale
 void FS_LoadStats_Begin(void);					//ftesurf (P180): bracket a map load and report what it cost the filesystem

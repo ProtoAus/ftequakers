@@ -824,6 +824,14 @@ typedef struct
 #define plugloadingfuncs_name "FTESurfLoading/1"
 } plugloadingfuncs_t;
 
+//FTESurf Patch 2341: optional client hook before registering the Source world's first shader.
+struct model_s;
+typedef struct
+{
+	F(void, Mount, (const struct model_s *world));
+#define plugmapmaterials_name "FTESurfMapMaterials/1"
+} plugmapmaterials_t;
+
 //FTESurf Patch 2232: a static prop as the renderer will draw it (its entity, once lit), so its shader permutations
 //compile in its first frame instead of on first sight mid-run. Absent before 2232 and on servers.
 #define PLUGMAPREADY_VC			1	//baked per-vertex light

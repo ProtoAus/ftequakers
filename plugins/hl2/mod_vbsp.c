@@ -59,6 +59,7 @@ static plugfsfuncs_t		*filefuncs;
 static plugmodfuncs_t		*modfuncs;
 static plugthreadfuncs_t	*threadfuncs;
 static plugloadingfuncs_t	*loadingfuncs;	//FTESurf Patch 1259: NULL before engine 1259 and on servers
+static plugmapmaterials_t	*mapmaterials;	//FTESurf Patch 2341: absent on older engines and servers
 static plugmapreadyfuncs_t	*mapreadyfuncs;	//FTESurf Patch 2232: NULL before engine 2232, on servers and off OpenGL
 #define VBSP_LoadingPump() do { if (loadingfuncs) loadingfuncs->Pump(); } while (0)
 
@@ -7461,6 +7462,9 @@ static void VBSP_GenerateMaterials(void *ctx, void *data, size_t a, size_t b)
 	{	//submodels share textures, so only do this if 'a' is 0 (inline index, 0 = world).
 		//FTESurf Patch 1548: each world texture's reflectivity, for a VMT whose image is missing (mat_vmt.c)
 		vbspinfo_t *cprv = (vbspinfo_t*)mod->meshinfo;
+		// Main thread, after mounting the BSP's pakfile but before caching any fallback shaders.
+		if (mapmaterials)
+			mapmaterials->Mount(mod);
 		Mat_VMT_MapColoursReset();
 		for (a = 0; a < (size_t)mod->numtexinfo; a++)
 			if (mod->texinfo[a].texture)
@@ -16893,6 +16897,7 @@ qboolean VBSP_Init(void)
 		modfuncs = NULL;
 	threadfuncs = plugfuncs->GetEngineInterface(plugthreadfuncs_name, sizeof(*threadfuncs));
 	loadingfuncs = plugfuncs->GetEngineInterface(plugloadingfuncs_name, sizeof(*loadingfuncs));
+	mapmaterials = plugfuncs->GetEngineInterface(plugmapmaterials_name, sizeof(*mapmaterials));
 	mapreadyfuncs = plugfuncs->GetEngineInterface(plugmapreadyfuncs_name, sizeof(*mapreadyfuncs));
 	vbsp_tail1713 = plugfuncs->GetEngineInterface(plugmodeltail1713_name, sizeof(int)) != NULL;	//FTESurf Patch 1713
 	vbsp_tail1717 = plugfuncs->GetEngineInterface(plugmodeltail1717_name, sizeof(int)) != NULL;	//FTESurf Patch 1717

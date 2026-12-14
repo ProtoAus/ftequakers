@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2341 — Installed materials on new Source maps (client and HL2 plugin)
+
+**Problem.** A locally compiled map has no entry in data/mapdeps.txt. The client therefore left optional games unmounted even when their installed VPKs contained every missing world material.
+
+**Change.** Before registering Source world shaders, compare the decoded material names not already present with the installed TF2, CS:GO Legacy, Portal 2 and Portal archives, in that order. Mount only matching games' material files, below the map and existing content, until the temporary packs are flushed. Keep the table and its cache authoritative for indexed dependencies. Respect fs_automount and the separate cl_automount opt-in for remote servers. No gamecode, protocol or dedicated server change.
+
+**Verified.** Linux software-rendered client: seven missing materials across 381 faces before, zero missing at map load after. All seven VMT/VTF pairs matched the indexed reference by SHA-256, also without a table and after switching maps and back. tools/test_source_map_materials.py checks disabled, automatic and indexed loads, embedded and loose overrides, filtered split and combined archives and map transitions. Steam resolution and HL2 visual fallback checks passed. Linux client, server and plugins built; Win64 client and HL2 plugin cross-built, not run.
+
 ## Patch 2340 — Input devices that arrive or leave (Windows and X11 clients)
 
 **Problem.** A departed X11 mouse could still block software pointer movement. Windows missed a fresh key press after a focus change and could not bind the first precision touchpad connected after launch.
