@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2339 — Progressive record viewer and map content (website only)
+
+**Problem.** The board held an already playable track behind the run header and the entire world behind a trailing archive. Even a kept map opened a GET. Players had no list of missing assets and could not connect several packs used by the maps.
+
+**Change.** Let either API response start the map. Parse a safe geometry prefix once, keep the replay clock across the scene swap and validate known kept maps by HEAD. The web viewer reports missing files, reads more Source 1 Steam packs and uses WOS colours and relief patterns for stand-ins. No game, engine, recording, API or CSP change.
+
+**Verified.** Controlled local playback of board record 90897 in Chrome and Firefox with a delayed header and streamed map: the world drew before the ZIP finished and the playhead stayed at 4 seconds through the change. Repeat loads used HEAD without a second map body. In both browsers, CS:GO Legacy reduced 46 missing files to 6. Momentum's HL2 mount reduced 6 to 2 after adding Strata VTF 7.6 AXC support, including a reload using only the kept files. The board publisher refused the live generation's absent Git source_ref; website rollout remains pending.
+
 ## Patch 2338 — Lobby replay copies (server game code only)
 
 **Problem.** The owner archive repeatedly read the same bytes while processing one line at a time. A short output on close could be listed as a finished replay, and long recording names left no room for temporary names.
