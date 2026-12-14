@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2352 — Smooth tournament announcements (client engine and QC)
+
+**Problem.** The previous change requested linear filtering in a shader, but the default font texture was still sampled nearest on GL. The ROUND card also shrank a 96-pixel glyph to 80 at the default HUD scale.
+
+**Change.** Give explicitly linear glyphs a lazily allocated, linearly sampled texture on nearest-filtered planes. Reuse atlas layout and eviction, upload on glyph changes, and leave ordinary HUD glyphs at their configured filtering. Pick the settled display size for each announcement and keep that font through the animation.
+
+**Verified.** Linux GL client build, QC build and qcframes. Inspected native captures of ROUND 1 OF 2 with r_font_linear 0, including an engine-only comparison and the final combined client at HUD scales 1 and 2. Smoother contours with the previous layout. Vulkan and Windows not exercised.
+
 ## Patch 2351 — Steadier Santa hats and paper crowns (client QC)
 
 **Problem.** A split upper/lower body animation could give the attachment a different head transform from the drawn model. Raw tag queries build their own frame state.

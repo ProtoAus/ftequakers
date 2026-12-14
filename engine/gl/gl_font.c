@@ -366,6 +366,8 @@ union byte_vec4_u
 //shared between fonts.
 typedef struct {
 	texid_t texnum[FONTIMAGES];
+	texid_t smooth[FONTIMAGES];
+	qboolean smoothchanged;
 	texid_t defaultfont;
 	texid_t trackerimage;
 
@@ -551,6 +553,23 @@ void Font_Init(void)
 	font_colourmask = ~0;
 }
 
+// GL and Vulkan sample the texture's filter, even for $linear:$diffuse.
+// Only planes with explicitly linear glyphs need a second texture. Both
+// textures share the CPU atlas, padding and eviction order.
+#define FONT_SMOOTH_FLAGS (IF_UIPIC|IF_LINEAR|IF_NOPICMIP|IF_NOMIPMAP|IF_NOGAMMA|IF_NOPURGE)
+static void Font_UploadSmooth(void)
+{
+	if (!fontplanes.smoothchanged) return;
+	Image_Upload(fontplanes.smooth[fontplanes.activeplane], TF_RGBA32, (void*)fontplanes.plane, NULL, PLANEWIDTH, PLANEHEIGHT, 1, FONT_SMOOTH_FLAGS);
+	fontplanes.smoothchanged = false;
+}
+
+static texid_t Font_PlaneTexture(unsigned int i)
+{
+	if (font_linear_batch && fontplanes.smooth[i]) return fontplanes.smooth[i];
+	return fontplanes.texnum[i];
+}
+
 //flush the font buffer, by drawing it to the screen
 static void Font_Flush(void)
 {
@@ -558,6 +577,7 @@ static void Font_Flush(void)
 	R2D_Flush = NULL;
 	if (!font_foremesh.numindexes)
 		return;
+	Font_UploadSmooth();
 	if (fontplanes.planechanged)
 	{
 		/*FTESurf Patch 297: honour r_font_linear.  This used to hardcode
@@ -609,7 +629,11 @@ void Font_Shutdown(void)
 	int i;
 
 	for (i = 0; i < FONTPLANES; i++)
+	{
 		TEXASSIGN(fontplanes.texnum[i], r_nulltex);
+		fontplanes.smooth[i] = NULL;
+	}
+	fontplanes.smoothchanged = false;
 	fontplanes.activeplane = 0;
 	fontplanes.oldestchar = NULL;
 	fontplanes.newestchar = NULL;
@@ -629,6 +653,7 @@ void Font_FlushPlane(void)
 
 	//we've not broken anything yet, flush while we can
 	Font_Flush();
+	Font_UploadSmooth();
 
 	if (fontplanes.planechanged)
 	{
@@ -1011,7 +1036,14 @@ static struct charcache_s *Font_LoadGlyphData(font_t *f, CHARIDXTYPE charidx, FT
 		c->bmh += outline*2;
 	}
 
-	fontplanes.planechanged = true;
+	if ((f->flags & FONT_LINEAR) && !(fontplanes.texnum[0]->flags & IF_LINEAR))
+	{
+		texid_t *tex = &fontplanes.smooth[fontplanes.activeplane];
+		if (!*tex) *tex = Image_CreateTexture("***smoothfontplane***", NULL, FONT_SMOOTH_FLAGS);
+		fontplanes.smoothchanged = true;
+	}
+	else
+		fontplanes.planechanged = true;
 	return c;
 }
 
@@ -3886,7 +3918,7 @@ int Font_DrawChar(int px, int py, unsigned int charflags, unsigned int codepoint
 		sy = ((py+c->top + dxbias)*(int)vid.height) / (float)vid.rotpixelheight;
 		sw = ((c->bmw)*vid.width) / (float)vid.rotpixelwidth;
 		sh = ((c->bmh)*vid.height) / (float)vid.rotpixelheight;
-		v = Font_BeginChar(fontplanes.texnum[c->texplane]);
+		v = Font_BeginChar(Font_PlaneTexture(c->texplane));
 		break;
 	}
 
@@ -4143,7 +4175,7 @@ float Font_DrawScaleChar(float px, float py, unsigned int charflags, unsigned in
 		sy = (py+c->top*ch);
 		sw = ((c->bmw*cw));
 		sh = ((c->bmh*ch));
-		v = Font_BeginChar(fontplanes.texnum[c->texplane]);
+		v = Font_BeginChar(Font_PlaneTexture(c->texplane));
 	}
 
 	sx += dxbias;
