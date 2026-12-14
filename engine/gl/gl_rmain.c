@@ -2237,6 +2237,7 @@ static void R_PortalApertureFrustum(batch_t *batch, const refdef_t *outer, float
 //origin plus faces about it), so its centroid is no PVS point until moved through the entity.
 static void R_PortalMeshPointToWorld(const entity_t *e, const vec3_t in, vec3_t out)
 {
+	vec3_t world;
 	float scale;
 	int j;
 	if (!e || e == &r_worldentity)
@@ -2246,7 +2247,8 @@ static void R_PortalMeshPointToWorld(const entity_t *e, const vec3_t in, vec3_t 
 	}
 	scale = (e->scale > 0) ? e->scale : 1;
 	for (j = 0; j < 3; j++)
-		out[j] = e->origin[j] + scale * (in[0]*e->axis[0][j] + in[1]*e->axis[1][j] + in[2]*e->axis[2][j]);
+		world[j] = e->origin[j] + scale * (in[0]*e->axis[0][j] + in[1]*e->axis[1][j] + in[2]*e->axis[2][j]);
+	VectorCopy(world, out);	//Patch 2353: in and out can be the same PVS point; rotate before overwriting it.
 }
 
 float r_portalproj[16];	//FTESurf Patch 1475: the projection the last portal view rendered with (a mirror's is oblique)

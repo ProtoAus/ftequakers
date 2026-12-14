@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2353 — Use the right visibility point on rotated glass (OpenGL client)
+
+**Problem.** The portal reflection, refraction and fallback probes transform a brush point in place. R_PortalMeshPointToWorld wrote X before reading the original X for Y and Z. A rotated entity could sample visibility in the wrong part of the map.
+
+**Change.** Finish the world-space transform before copying the result back. No change to the projection, capture policy or world-mesh path.
+
+**Verified.** tools/test_gl_portal_point.py compiles the actual function. On the control, a quarter turn gave in-place Y = -2 instead of 1 and a translated, rotated, scaled probe gave Z = 58 instead of 32. Both now match the distinct-output case; zero-scale fallback, world and null pass too. Clean Linux GL builds (same warning set) and surf_beyond smoke at 1920x1200 with live captures; both rendered and closed cleanly. Different spawn views, not a pixel match or an FPS claim.
+
 ## Patch 2352 — Smooth tournament announcements (client engine and QC)
 
 **Problem.** The previous change requested linear filtering in a shader, but the default font texture was still sampled nearest on GL. The ROUND card also shrank a 96-pixel glyph to 80 at the default HUD scale.
