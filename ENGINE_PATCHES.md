@@ -1,5 +1,41 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2335 — Source map ragdolls retain angular travel
+
+**Problem.** On bhop_canals, Arlene fell in a rigid T. The VPHY parser wrote the min and max to the same stop on each axis, welding all 14 joints in the model. **Change.** Parse the stops separately in plugins/hl2/mod_phy.c. The existing skeletal path gets 15 bodies, 4 hinges and 10 cone joints for this model. tools/test_source_ragdoll.c covers both asymmetric and fixed limits with synthetic input. Requires the rebuilt HL2 plugin. No model, entity I/O or Box3D tuning changes.
+
+**Verified.** Local Linux bhop_canals: 19/19 went static, 0 fallback poses. Arlene's screenshot shows bent legs and arms leaning against workshop furniture, not a T-pose. Exact contact with the props and interaction I/O not tested.
+
+## Patch 2334 — Lobby zoning previews (game code only)
+
+**Problem.** Only the editor saw the draft. **Change.** Relay bounded, validated, expiring geometry to subscribed lobby clients. Uses existing CSQC requests and unreliable unicast, no entity, zone file or engine protocol changes.
+
+**Verified.** Two local Linux clients on a private dedicated surf_kitsune server: polygon draft visible in normal, first-person spectator and third-person spectator captures; gone after cancel.
+
+## Patch 2333 — Pick the course at a foreign start (game code only)
+
+**Problem.** P2225 ignored foreign starts even when deliberately changing bonuses. **Change.** In the live timer scan, admit a foreign start after a portal or when settled, keeping owned overlaps, fly-throughs and pending bhop starts. Re-arm through the ordinary path; allow for that selection when predicting restart. No physics or recording format changes.
+
+**Verified.** 20 synthetic QCVM checks (tools/test_timer_course.py in WOS). On local surf_tensor2 the server and HUD selected tracks 4, 5 and main using map triggers, then again by occupying starts. Practice, not timed board submission.
+
+## Patch 2332 — Immediate Story and Event progress (game and service only)
+
+**Problem.** New results could appear late or be obscured by an older progress response. **Change.** Preview local facts by level for the active identity and list, carry a same-tick stage/map pair, refresh on acknowledgements, reject stale responses and track authoritative stage and pending spot updates. No new award rules or schema. Requires matching menu, client, server QC and surfd.
+
+**Verified.** 55 local Story service tests and synthetic menu checks for overlapping completions, reordered replies and stale progress. Not tested with live awards.
+
+## Patch 2331 — Prepare the selected save's view
+
+**Problem.** The predicted save camera can move a round trip ahead of the destination's network entities. **Change.** Server QC publishes one selected eye (sv_save_pvs 1). Snapshot setup adds it after normal cameras, view2, sky and portals, ignoring invalid clusters and respecting the camera cap. Reset the field cache on progs reload. No new edict, global PVS override or interpolation change.
+
+**Verified.** tools/test_save_camera.py exercises disjoint snapshot views. Local surf_tensor2: from B4 with a B5 save selected, toggling the extra camera on/off/on sent, removed and resent the same 27 remote entities. Loading needed no new destination entity updates. Not a guarantee before a snapshot is received. Requires the rebuilt server or listen engine and server QC.
+
+## Patch 2330 — Offscreen capture progress
+
+**Problem.** The preview printed the engine clock without units. **Change.** Show video time from submitted frames, expected duration from the replay window less skipped attempts plus the final hold, and estimated render time from unpaused wall time. For seekable native demos show consumption less buffered read-ahead as a file percentage, not a duration. No percentage for unknown streams. Draw on the preview only, not in the captured image. During recording only, Watch_VideoStep carries the subframe rounding error to keep long replays at the intended playback rate. At 49 min a float rounds 1/3840 s down to 1/4096 s on each naive add. Client engine and client QC; no encoder changes.
+
+**Verified.** tools/test_capture_progress.py exercises the display and file paths; tools/test_video_subframes.py in WOS tests clock drift. Linux GL: a 20 s test replay with a 4.5 s skip produced a 495-frame 16.5 s MP4 at 30 fps; window captures showed the scaled progress card and bar, absent from sampled video.
+
 ## Patch 2329 — r_lightmap on Source maps, point-sampled, allowed on lobbies (client exe; hl2 plugin vmt shaders)
 
 **Problem (Lex, 14 Dec).** "I wanted to see the world in a solid white texture with the lightmap drawn on it, and also in point filtering mode, I tried r_lightmap 0/1/2 and it did nothing ... allow on lobbies too." r_lightmap swaps in a lightmap-only builtin only inside the engine's own BSP shader generators (gl_shader.c), which a plugin VMT material never reaches, and it was CVAR_SEMICHEAT.
