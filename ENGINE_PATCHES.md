@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2340 — Input devices that arrive or leave (Windows and X11 clients)
+
+**Problem.** A departed X11 mouse could still block software pointer movement. Windows missed a fresh key press after a focus change and could not bind the first precision touchpad connected after launch.
+
+**Change.** Track movement per XI2 pointer and retire it on removal or disable. Clear held source keys with the other window-thread key state. Subscribe to the digitizer with the raw mouse, publish one logical pad only after a valid report, keep legacy cursor fallback with zero mouse slots and release earlier drags on their original pointer.
+
+**Verified.** Linux x64 and MinGW Win64 clients built without new warnings. Synthetic C tests in tools/test_x11_pointer_lifetime.py and tools/test_win_input_lifecycle.py reproduced the old failures and passed the changed handlers. The game reader tests include a late pad. Real Windows focus, pad and KVM checks are still listed in lextest.md. No Wayland, server or format change.
+
 ## Patch 2339 — Progressive record viewer and map content (website only)
 
 **Problem.** The board held an already playable track behind the run header and the entire world behind a trailing archive. Even a kept map opened a GET. Players had no list of missing assets and could not connect several packs used by the maps.

@@ -1367,6 +1367,24 @@ typedef struct
 #define XIAllDevices		0
 #define XIAllMasterDevices	1
 #define XI_HierarchyChanged	11
+#define XISlaveRemoved		(1 << 3)
+#define XISlaveDetached		(1 << 5)
+#define XIDeviceDisabled	(1 << 7)
+typedef struct {
+	int deviceid, attachment, use;
+	Bool enabled;
+	int flags;
+} XIHierarchyInfo;
+typedef struct {
+	int type;
+	unsigned long serial;
+	Bool send_event;
+	Display *display;
+	int extension, evtype;
+	Time time;
+	int flags, num_info;
+	XIHierarchyInfo *info;
+} XIHierarchyEvent;
 #define XI_RawButtonPress	15
 #define XI_RawButtonRelease	16
 #define XI_RawMotion		17
@@ -1436,6 +1454,7 @@ static struct
 		qboolean abs;
 		qboolean xtest;	//Patch 387: an XTEST slave -- synthesized input, counted in in_raw_injected (taken since Patch 2289)
 		qboolean known;	//Patch 387: classified against the live device; cleared on hierarchy change
+		qboolean moved;	//x/y motion from this pointer, not a previous occupant of its XI id
 	} *deviceinfo;
 	int nextqdev;
 
@@ -1573,10 +1592,18 @@ static qboolean XI2_Init(void)
 //slave pointers; core/DGA: 0, OS-summed and OS-accelerated. Every cached id is reclassified, so a
 //reused id (xinput create-master) cannot keep a stale "mouse". Keys are core KeyPress: rawkbd 0.
 static qboolean x11_relseen;	//Patch 2289: a relative slave pointer has been listed since the display opened
-static qboolean x11_realmoved;	//Patch 2289: a non-XTEST slave has sent raw motion since the display opened
-static void X11_PublishGrant(void)
+static qboolean x11_realmoved;	//a present non-XTEST pointer has moved
+static void X11_PublishGrant(const XIHierarchyEvent *change)
 {
 	int n = 0, i, devs;
+	// The server may already have reused a removed id by the time we query it.
+	for (i = 0; change && i < change->num_info; i++)
+	{
+		const XIHierarchyInfo *info = &change->info[i];
+		if (info->deviceid >= 2 && info->deviceid < xi2.ndeviceinfos &&
+			(info->flags & (XISlaveRemoved | XISlaveDetached | XIDeviceDisabled)))
+			xi2.deviceinfo[info->deviceid].moved = false;
+	}
 	if (x11_input_method == XIM_XI2 && vid_dpy)
 	{
 		XIDeviceInfo *dev = xi2.pXIQueryDevice(vid_dpy, xi2.devicegroup, &devs);
@@ -1589,11 +1616,23 @@ static void X11_PublishGrant(void)
 				continue;
 			d = XI2_Slot(dev[i].deviceid);
 			XI2_ClassifyInfo(d, dev[i].deviceid, &dev[i]);
+			if (!dev[i].enabled || dev[i].use != XISlavePointer || d->xtest)
+				d->moved = false;
 			if (!dev[i].enabled || dev[i].use != XISlavePointer)
 				continue;
 			Con_DPrintf("XInput2: %s \"%s\"\n", d->xtest?"xtest":d->abs?"tablet":"mouse", dev[i].name);
 			if (!d->xtest && !d->abs)
 				n++;
+		}
+		// A failed query isn't evidence that every pointer was unplugged.
+		x11_realmoved = false;
+		for (i = 0; i < xi2.ndeviceinfos; i++)
+		{
+			struct xidevinfo *d = &xi2.deviceinfo[i];
+			if (dev && !d->known)
+				d->moved = false;
+			if (d->moved)
+				x11_realmoved = true;
 		}
 		if (dev)
 			xi2.pXIFreeDeviceInfo(dev);
@@ -3034,7 +3073,7 @@ static void GetEvent(void)
 								if (i == 0) axis[0] = *raw_val;
 								if (i == 1) axis[1] = *raw_val;
 								if (i < 2 && !dev->xtest)
-									x11_realmoved = true;	//Patch 2289: x or y, not a scroll valuator
+									dev->moved = x11_realmoved = true;	//x or y, not a scroll valuator
 								val++;
 								raw_val++;
 							}
@@ -3054,7 +3093,7 @@ static void GetEvent(void)
 					}
 					break;
 				case XI_HierarchyChanged:	//Patch 387: hot-plug, create/remove-master, enable/disable, attach/detach
-					X11_PublishGrant();
+					X11_PublishGrant(event.xcookie.data);
 					break;
 				default:
 					Con_Printf("Unknown xinput event %u!\n", event.xcookie.evtype);
@@ -3538,6 +3577,7 @@ static void GetEvent(void)
 
 static void GLVID_Shutdown(void)
 {
+	int i;
 	if (!vid_dpy)
 		return;
 	vid_activecursor = None;
@@ -3624,6 +3664,8 @@ static void GLVID_Shutdown(void)
 	in_rawmice_live = 0;
 	in_rawpath_live = 0;	//Patch 2289
 	x11_relseen = x11_realmoved = false;
+	for (i = 0; i < xi2.ndeviceinfos; i++)
+		xi2.deviceinfo[i].moved = false;
 	in_rawkbd_live = 0;
 }
 
@@ -4633,7 +4675,7 @@ static qboolean X11VID_Init (rendererstate_t *info, unsigned char *palette, int 
 		x11_input_method = XIM_ORIG;
 		Con_DPrintf("Using X11 mouse\n");
 	}
-	X11_PublishGrant();	//Patch 387
+	X11_PublishGrant(NULL);	//Patch 387
 	XCursor_Init();
 	X11Xss_Init();
 
@@ -5175,7 +5217,7 @@ void INS_ReInit(void)
 #endif
 #ifndef NO_X11
 	if (vid_dpy)
-		X11_PublishGrant();
+		X11_PublishGrant(NULL);
 #endif
 }
 void INS_Shutdown(void)

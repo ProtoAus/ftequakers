@@ -288,6 +288,8 @@ static HRESULT (WINAPI *pDirectInputCreateEx)(HINSTANCE hinst,
 
 static JOYINFOEX	ji;
 
+static qboolean keysrc_held[256];	//window thread: a press counted and not yet released, so repeats count once
+
 // raw input specific defines
 #ifdef USINGRAWINPUT
 // defines
@@ -354,7 +356,7 @@ static int ribuffersize;
   gate on it); the digitizer reports and the releases are counted so the journal shows
   when the window was armed and bounds the releases by the pad's presses.*/
 static HANDLE rawpad[4];
-static int rawpadcount;
+static volatile int rawpadcount;	//publish padmouse before the first slot, as for rawmicecount
 static double rawpad_lasttime = -1;	/*-1 until a digitizer report: 0 is a real time on a process-relative clock*/
 static qboolean rawpad_registered;
 static mouse_t padmouse;
@@ -1305,6 +1307,16 @@ void INS_RawInput_KeyboardDeRegister(void)
 	INS_RawInput_KeyboardRequest(RAWKBD_REMOVE);
 }
 
+// All digitizer collections share one logical pointer. Set it up exactly once,
+// whether the first collection is enumerated at launch or arrives later.
+static void INS_RawInput_InitPadMouse(const char *name)
+{
+	memset(&padmouse, 0, sizeof(padmouse));
+	Q_strncpyz(padmouse.sysname, name, sizeof(padmouse.sysname));
+	padmouse.numbuttons = 16;
+	padmouse.qdeviceid = DEVID_UNSET;
+}
+
 /*FTESurf Patch 468: the precision touchpad's digitizer collection.  Registered beside
   the mouse (same focus-following NULL target), never with NOLEGACY: the OS must keep
   synthesising the motion, since that synthesised report is what gets accepted.*/
@@ -1318,7 +1330,7 @@ static void INS_RawInput_PadRegister(void)
 	Rid.hwndTarget = NULL;
 	rawpad_registered = (*_RRID)(&Rid, 1, sizeof(Rid)) != 0;
 	rawpad_lasttime = -1;
-	in_rawpads_live = rawpad_registered ? 1 : 0;	/*the header says bound, not enumerated; one padmouse, one table line, however many collections*/
+	in_rawpads_live = rawpad_registered && rawpadcount > 0;	//a subscription alone is not a device
 	memset(padbuttondown, 0, sizeof(padbuttondown));
 	Con_DPrintf("Raw input: precision touchpad %s -- handle-less motion accepted within %g s of its reports\n",
 		rawpad_registered ? "registered" : "registration FAILED", RAWPAD_WINDOW);
@@ -1434,8 +1446,9 @@ int INS_RawInput_MouseRegister(void)
 	in_raw_nolegacy_live = 0;
 	if (INS_RawInput_MouseRegisterFlags(0))
 		return 1;
-	if (rawpadcount > 0)
-		INS_RawInput_PadRegister();	//FTESurf Patch 468: with the mouse, never without it
+	// Subscribe even before the first touchpad arrives: its first report binds it.
+	if (rawhot_mice)
+		INS_RawInput_PadRegister();
 	return 0;
 }
 
@@ -1528,6 +1541,7 @@ int INS_RawInput_KeyboardControl(rawkbdop_t op)
 	{
 		int i;
 		INS_RawKeyExpire(Sys_DoubleTime());	//Patch 1594: decide what is already past its window first
+		memset(keysrc_held, 0, sizeof(keysrc_held));	//also for legacy keys without a raw buffer
 		memset(rawkey_rawheld, 0, sizeof(rawkey_rawheld));
 		memset(rawkey_legheld, 0, sizeof(rawkey_legheld));
 		for (i = 0; i < (int)countof(rawkey_uptime); i++)	//Patch 1594: a focus change ends the release pairings unjudged
@@ -1873,12 +1887,7 @@ static void INS_RawInput_InitQuiesced(void)
 					&& info.dwType == RIM_TYPEHID && info.hid.usUsagePage == 0x0D && info.hid.usUsage == 0x05)
 				{
 					if (!rawpadcount)
-					{
-						memset(&padmouse, 0, sizeof(padmouse));
-						Q_strncpyz(padmouse.sysname, dname, sizeof(padmouse.sysname));
-						padmouse.numbuttons = 16;
-						padmouse.qdeviceid = DEVID_UNSET;
-					}
+						INS_RawInput_InitPadMouse(dname);
 					rawpad[rawpadcount++] = pRawInputDeviceList[i].hDevice;
 					Con_DPrintf("Raw input: precision touchpad [%i] %s\n", i, dname);
 				}
@@ -2140,7 +2149,6 @@ static volatile LONG guard_applied = GUARD_CLICKS|GUARD_TOUCH|GUARD_KEYS;
 //the window thread (and the keyboard hook) writes, INS_GuardPublish reads
 static volatile LONG keyguard_apifail, keyguard_lastorigin = -1;
 static volatile LONG src_count[SRCK_COUNT], src_from;
-static qboolean keysrc_held[256];	//window thread: a press counted and not yet released, so repeats count once
 extern int in_raw_src[];	//in_generic.c, IN_SRC_KINDS (== SRCK_COUNT) long: the journal's copy (main thread)
 extern int in_raw_srcfrom;
 
@@ -2810,7 +2818,8 @@ static qboolean INS_RawInput_PadReleases(void)
 		if ((raw->data.mouse.usButtonFlags & padbtn_up[b]) && padbuttondown[b])
 			return true;
 	}
-	return false;
+	// Buttons 7+ have no UP flag. A falling bit is their release.
+	return (padmouse.oldbuttons & ~raw->data.mouse.ulRawButtons & RI_RAWBUTTON_MASK & ~0x3f) != 0;
 }
 
 /*FTESurf Patch 2289: MICE AND KEYBOARDS THAT ARRIVE OR LEAVE WHILE THE GAME RUNS.
@@ -3122,8 +3131,8 @@ void INS_RawInput_DevicesChanged(void)
 	rawinput_readdepth--;
 }
 /*A precision touchpad's digitizer collection reporting from a handle init did not bind (one plugged in mid-session,
-  or the same one back with a new handle).  Its reports only reach us while the collection is registered, which
-  needs a touchpad at init (INS_RawInput_MouseRegister).  Held to init's tests (raw mice on, usage page 0x0D usage
+  or the same one back with a new handle).  Its reports reach us through the usage subscription made beside
+  the mouse (INS_RawInput_MouseRegister).  Held to init's tests (raw mice on, usage page 0x0D usage
   0x05, a Remote Desktop device only with in_rawinput_rdp 1, all as at init); it takes the slot of a handle that
   no longer answers, else a free one.  Its motion lands on padmouse like the first touchpad's.  The rawpad index,
   or -1.  Window thread.*/
@@ -3170,11 +3179,21 @@ static int INS_RawInput_AddPad(HANDLE h)
 		INS_RawInput_Refuse(h);
 		return -1;
 	}
+	if (!rawpadcount)
+		INS_RawInput_InitPadMouse(dname);
 	rawpad[slot] = h;
-	if (slot == rawpadcount)
-		rawpadcount++;
 	if (INS_RawInput_IsRDPDevice(dname))
 		rawrdp_bound = true;	//Patch 1576: INS_GuardPublish
+	if (slot == rawpadcount)
+	{
+		RAW_PUBLISH();
+		rawpadcount++;
+		if (!slot)
+		{
+			in_rawpads_live = 1;
+			IN_DeviceChange(true, "touchpad", padmouse.qdeviceid, 1, padmouse.sysname);
+		}
+	}
 	Con_DPrintf("Raw input: precision touchpad arrived [%i] %s\n", slot, dname);
 	return slot;
 }
@@ -3237,6 +3256,41 @@ static mouse_t *INS_RawInput_NoHandle(void)
 	return &nohandlemouse;
 }
 
+// A pad can appear during a drag. The old pointer owns the UP even if the
+// same report also moves the pad or presses a different button. Return true
+// only if we consumed the entire report.
+static qboolean INS_RawInput_PadHandoff(double now)
+{
+	int b, bit, released = 0;
+	for (b = 0; b < (int)countof(padbtn_up); b++)
+	{
+		bit = 1 << b;
+		if (!(nohandlemouse.held & bit) || !(raw->data.mouse.usButtonFlags & padbtn_up[b]))
+			continue;
+		nohandlemouse.rawdown &= ~bit;
+		rawbuttontime[b] = now;
+		rawbuttondown[b] = padbuttondown[b];
+		if (!padbuttondown[b] && !(raw->data.mouse.usButtonFlags & padbtn_down[b]))
+			raw->data.mouse.usButtonFlags &= ~padbtn_up[b];
+		released |= bit;
+	}
+	// Extra buttons are reported as a state, not edges. Do not replay a held
+	// extra button as a new press on the pad.
+	bit = nohandlemouse.held & RI_RAWBUTTON_MASK & ~0x3f;
+	released |= bit & ~raw->data.mouse.ulRawButtons;
+	raw->data.mouse.ulRawButtons &= ~bit;
+	if (!released)
+		return false;
+	nohandlemouse.held &= ~released;
+	nohandlemouse.oldbuttons &= ~released;
+	INS_SourceTaken(SRCK_RAWBTN, SRC_NOHANDLE);
+	for (b = 0; b < nohandlemouse.numbuttons; b++)
+		if (released & (1 << b))
+			IN_KeyEvent(nohandlemouse.qdeviceid, false, K_MOUSE1 + b, 0);
+	return !raw->data.mouse.usButtonFlags && !raw->data.mouse.lLastX && !raw->data.mouse.lLastY &&
+		!((raw->data.mouse.ulRawButtons ^ padmouse.oldbuttons) & RI_RAWBUTTON_MASK & ~0x3f);
+}
+
 void INS_RawInput_MouseRead(void)
 {
 	int i, tbuttons, j;
@@ -3276,6 +3330,15 @@ void INS_RawInput_MouseRead(void)
 				qboolean padtouched = rawpadcount > 0 && rawpad_lasttime >= 0 && now - rawpad_lasttime <= RAWPAD_WINDOW;
 				qboolean inwindow = padtouched && !(guard_applied & GUARD_TOUCH);
 				qboolean release, refused = false;
+				// With no mouse slots, INS_Accumulate and INS_MouseEvent already
+				// take the cursor and buttons. A disconnected slot still counts.
+				if (padtouched && !rawmicecount)
+					return;
+				// A late pad UP can share a packet with an older pointer's UP.
+				// Deliver the latter before the pad-only release filter strips it.
+				release = !inwindow && rawpadcount > 0 && INS_RawInput_PadReleases();
+				if ((padtouched || release) && nohandlemouse.held && INS_RawInput_PadHandoff(now))
+					return;
 				if (inwindow && rawmouse_moved && (raw->data.mouse.lLastX || raw->data.mouse.lLastY))
 				{	/*FTESurf Patch 2289: while a present enumerated mouse has moved, motion is not taken as the
 					  touchpad's; counted with the touchpad's refused reports (in_raw_padoff), not as injected.
@@ -3291,7 +3354,6 @@ void INS_RawInput_MouseRead(void)
 						refused = true;
 					}
 				}
-				release = !inwindow && rawpadcount > 0 && INS_RawInput_PadReleases();
 				if (inwindow || release)
 				{
 					int b;
@@ -3306,7 +3368,7 @@ void INS_RawInput_MouseRead(void)
 						  report is stripped, so a report that can only be a late tap-up
 						  carries no motion and presses no other button, which would re-arm
 						  this rule with no finger on the pad.  Only the UP bits of buttons
-						  the pad pressed survive; the extra-button word is left unchanged.*/
+						  the pad pressed survive. Extra buttons can fall, never rise.*/
 						unsigned short keep = 0;
 						for (b = 0; b < (int)countof(padbuttondown); b++)
 							if (padbuttondown[b])
@@ -3314,7 +3376,7 @@ void INS_RawInput_MouseRead(void)
 						raw->data.mouse.usButtonFlags &= keep;
 						raw->data.mouse.usFlags = 0;
 						raw->data.mouse.lLastX = raw->data.mouse.lLastY = 0;
-						raw->data.mouse.ulRawButtons = padmouse.oldbuttons & RI_RAWBUTTON_MASK;
+						raw->data.mouse.ulRawButtons &= padmouse.oldbuttons & RI_RAWBUTTON_MASK;
 						if (in_raw_padrelease >= 0)
 							in_raw_padrelease++;
 					}
@@ -3505,7 +3567,7 @@ static void INS_RawInput_PadRead(void)
 {
 	int i;
 
-	if (raw->header.dwType != RIM_TYPEHID)
+	if (raw->header.dwType != RIM_TYPEHID || !rawpad_registered)
 		return;
 	for (i = 0; i < rawpadcount; i++)
 	{
@@ -4135,8 +4197,11 @@ void INS_EnumerateDevices(void *ctx, void(*callback)(void *ctx, const char *type
 		RAW_ACQUIRE();
 		callback(ctx, "mouse", rawmice[idx].sysname?rawmice[idx].sysname:va("raw%i", idx), &rawmice[idx].qdeviceid);
 	}
-	if (rawpadcount > 0)	//FTESurf Patch 468: the synthesised motion's own device, so a reader can tell it from a mouse
+	if (rawpadcount > 0)
+	{
+		RAW_ACQUIRE();
 		callback(ctx, "touchpad", padmouse.sysname, &padmouse.qdeviceid);
+	}
 	if (nohandlemouse.numbuttons)	//FTESurf Patch 2289: once it has taken a report
 	{
 		RAW_ACQUIRE();	//INS_RawInput_NoHandle unsets qdeviceid before it raises numbuttons
