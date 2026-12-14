@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2351 — Steadier Santa hats and paper crowns (client QC)
+
+**Problem.** A split upper/lower body animation could give the attachment a different head transform from the drawn model. Raw tag queries build their own frame state.
+
+**Change.** Resolve both head and neck on one freshly built pose of the animated Quake player. Reuse one scratch skeleton and restore the body's skeleton after sampling. Leave ragdolls on their own pose.
+
+**Verified.** Linux GL, mounted Quake player, same pose probe on both builds. Over two passes of 120 synthetic poses the largest adjacent vertical step relative to the model went from 5.55 to 1.71 model units. All samples returned a head and restored the entity. Not a two-player network test or reproduction of the reported 30-unit jump.
+
 ## Patch 2350 — Follow a profile result and return to it (menu and client QC)
 
 **Problem.** A second menu open discarded the selected row, tier results had no target, and the in-game handoff closed its source profile.
