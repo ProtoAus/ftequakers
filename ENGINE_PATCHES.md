@@ -1,5 +1,17 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2337 — Christmas replaces map rain (game code only)
+
+**Problem.** On surf_tensor2 the map kept emitting rain through the Christmas snow. **Change.** Client QC skips the rain pass of func_precipitation and removes rain particle systems from the emission budget while Christmas is active. It preserves the map's Start/Stop state and the separate native snow fallback. Existing drops finish their short lifetime.
+
+**Verified.** Local Linux surf_tensor2: 850 drops/s requested with Christmas off and in automatic July, zero with forced Christmas or automatic December. The drop count held steady while suppressed and grew again on exit. The previous client requested 850/s throughout. Mixed rain and snow volumes checked in QCVM, not on a second live map.
+
+## Patch 2336 — Snow tracks in replay videos (game code only)
+
+**Problem.** The snow followed live players, not the recorded runner. **Change.** Feed the replay sample into the existing two-foot drag, breaking the path on seeks and teleports. Starting a video clears pressure from earlier tracks without rebuilding floor geometry or lighting. No recording format change.
+
+**Verified.** Local Linux GL on surf_kitsune: a 2.4 s synthetic run plus the end hold gave 102 frames at 1080p30. The decoded MP4 starts clear and shows both tracks behind the runner. The previous client and drag-off control made no tracks. Tested the shape of the tracks, not colour fidelity, on a minimal asset fixture.
+
 ## Patch 2335 — Source map ragdolls retain angular travel
 
 **Problem.** On bhop_canals, Arlene fell in a rigid T. The VPHY parser wrote the min and max to the same stop on each axis, welding all 14 joints in the model. **Change.** Parse the stops separately in plugins/hl2/mod_phy.c. The existing skeletal path gets 15 bodies, 4 hinges and 10 cone joints for this model. tools/test_source_ragdoll.c covers both asymmetric and fixed limits with synthetic input. Requires the rebuilt HL2 plugin. No model, entity I/O or Box3D tuning changes.
