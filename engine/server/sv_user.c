@@ -81,6 +81,7 @@ static evalc_t evalc_gunportalx;
 evalc_t	evalc_pmhold;		//FTESurf Patch 380
 evalc_t	evalc_momlimit, evalc_momcool, evalc_momslide;	//FTESurf Patch 882
 evalc_t	evalc_lpdob, evalc_lpdfb;	//FTESurf Patch 802: sv_ents.c's portal cameras
+evalc_t evalc_sl_pvs_eye;		//FTESurf Patch 2331: selected save camera
 static evalc_t evalc_pmportal[6];	//FTESurf Patch 1911: AddEntityToPmove's portal fields (lpd_hw, lpd_hh, lpd_ob/fb/rb/ub)
 
 // P1055: optional VM protocol; caches, including misses, reset on every progs load.
@@ -236,6 +237,7 @@ void SV_FS_ResetFieldCaches(void)
 	memset(evalc_tas, 0, sizeof(evalc_tas));
 	memset(&evalc_lpdob,     0, sizeof(evalc_lpdob));		//FTESurf Patch 802
 	memset(&evalc_lpdfb,     0, sizeof(evalc_lpdfb));
+	memset(&evalc_sl_pvs_eye, 0, sizeof(evalc_sl_pvs_eye));
 	memset(evalc_pmportal,   0, sizeof(evalc_pmportal));	//FTESurf Patch 1911
 	memset(&evalc_pmepoch,   0, sizeof(evalc_pmepoch));		//FTESurf Patch 346
 	memset(&evalc_physcrc,   0, sizeof(evalc_physcrc));

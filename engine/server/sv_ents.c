@@ -28,7 +28,7 @@ extern cvar_t sv_cullentities_trace;
 extern cvar_t sv_cullplayers_trace;
 extern cvar_t sv_nopvs;
 extern cvar_t sv_portalpvs;		//FTESurf Patch 802
-extern evalc_t evalc_lpdob, evalc_lpdfb;
+extern evalc_t evalc_lpdob, evalc_lpdfb, evalc_sl_pvs_eye;
 
 #define SV_PVS_CAMERAS 16
 typedef struct
@@ -4375,8 +4375,9 @@ void SV_AddCameraEntity(pvscamera_t *cameras, edict_t *ent, pvec3_t viewofs)
 
 	for (i = 0; i < cameras->numents; i++)
 	{
-		if (cameras->ent[i] == ent)
-			return;	//don't add the same ent multiple times (.view2 or portals that can see themselves through other portals).
+		// Unattached eyes (skyroom and save preview) share a NULL entity, not a position.
+		if (ent ? cameras->ent[i] == ent : VectorEquals(cameras->org[i], viewofs))
+			return;
 	}
 
 	if (ent)
@@ -4470,8 +4471,23 @@ static void SV_AddPortalCameras(pvscamera_t *camera, wedict_t *player)
 #endif
 }
 
+// P2331: the predicted save view leads the load command by a round trip. Add the
+// server's cursor after the real cameras, never at the expense of a portal slot.
+static void SV_AddSaveCamera(pvscamera_t *camera, edict_t *player)
+{
+	eval_t *eye = svprogfuncs->GetEdictFieldValue(svprogfuncs, player, "rec_sl_pvs_eye", ev_vector, &evalc_sl_pvs_eye);
+	int area;
+	if (!eye || VectorEquals(eye->_vector, vec3_origin))
+		return;
+	// A save outside the BSP must not turn FatPVS into a whole-map broadcast.
+	if (isfinite(eye->_vector[0]) && isfinite(eye->_vector[1]) && isfinite(eye->_vector[2]) &&
+		sv.world.worldmodel->funcs.ClusterForPoint(sv.world.worldmodel, eye->_vector, &area) >= 0)
+		SV_AddCameraEntity(camera, NULL, eye->_vector);
+}
+
 void SV_Snapshot_SetupPVS(client_t *client, pvscamera_t *camera)
 {
+	client_t *seat = client;
 	wedict_t *viewer = (wedict_t*)client->edict;
 	camera->area[0] = 0;
 	camera->numents = 0;
@@ -4497,6 +4513,11 @@ void SV_Snapshot_SetupPVS(client_t *client, pvscamera_t *camera)
 
 	if (sv_portalpvs.ival && !sv_nopvs.ival)
 		SV_AddPortalCameras(camera, viewer);	//FTESurf Patch 802
+
+	if (svprogfuncs && !sv_nopvs.ival)
+		for (; seat && camera->numents < SV_PVS_CAMERAS; seat = seat->controlled)
+			if (!seat->spectator && !seat->viewent && !seat->spec_track)
+				SV_AddSaveCamera(camera, seat->edict);
 }
 
 void SV_Snapshot_Clear(packet_entities_t *pack)
