@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2350 — Follow a profile result and return to it (menu and client QC)
+
+**Problem.** A second menu open discarded the selected row, tier results had no target, and the in-game handoff closed its source profile.
+
+**Change.** Pass the chosen player, exact milliseconds, map, track, leg and style through one request. Seek by rank or ask near the player on tier results. Do not highlight self instead. Back returns to the originating profile or board.
+
+**Verified.** With the Linux GL client and a synthetic directory, clicked a pictureless player's result from both menu and in-game profiles. Both selected #1500, 21000 ms among duplicate display names, with #1496 at the top. A rankless request located the same row. Escape restored the profiles and the prior menu; the in-game row was interactive again. All 30 navigation, driver, filter and tournament menu tests passed. No hosted profile changed.
+
 ## Patch 2349 — Two timers on ahop_coast (menu and client QC)
 
 **Problem.** The Ahop filter did not select the Ahop lobby ruleset. It also hid Coast in Bhop, and the local run archive compared both modes' ticks as though they had the same duration.
