@@ -1779,6 +1779,7 @@ static void R_FrameTime_Dump_f(void)
 	float *raw;
 	int i, n, p, n1, n01, stutters = 0;
 	static const int pct[] = {500, 900, 990, 999};
+	int over8 = 0, over16 = 0, over33 = 0, over50 = 0, over100 = 0;
 	double now, sum = 0, tail1 = 0, tail01 = 0, median, threshold;
 	if (!ft.on || !ft.count)
 	{
@@ -1809,6 +1810,12 @@ static void R_FrameTime_Dump_f(void)
 			tail01 += raw[i];
 		if (raw[i] > threshold)
 			stutters++;
+		// Patch 2357: count the full retained window, not just the eight camera samples.
+		over8 += raw[i] > 8;
+		over16 += raw[i] > 16;
+		over33 += raw[i] > 33;
+		over50 += raw[i] > 50;
+		over100 += raw[i] > 100;
 	}
 	tail1 /= n1;
 	tail01 /= n01;
@@ -1826,6 +1833,8 @@ static void R_FrameTime_Dump_f(void)
 		Q_strncatz(out, va("  p%-4g %7.2f ms\n", pct[p] / 10.0, raw[n]), sizeof(out));
 	}
 	Q_strncatz(out, va("  stutters (over %.1fx the median, %.2f ms): %i\n", FT_STUTTER, threshold, stutters), sizeof(out));
+	Q_strncatz(out, va("  frames over 8/16/33/50/100 ms: %i/%i/%i/%i/%i; max %.2f ms\n",
+		over8, over16, over33, over50, over100, raw[ft.count-1]), sizeof(out));
 	Q_strncatz(out, "  slowest frames: ms, seconds ago, where you stood (standing height) and looked\n", sizeof(out));
 	for (i = 0; i < FT_WORST && ft.bad[i].ms; i++)
 		Q_strncatz(out, ft.bad[i].known

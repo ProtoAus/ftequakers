@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2357 — Count hitches across the whole frame-time window (client)
+
+**Problem.** An average or 0.1% low can hide one very long freeze, and the camera list only describes eight frames.
+
+**Change.** r_frametime_dump reports the maximum and cumulative counts strictly over 8, 16, 33, 50 and 100 ms from the retained samples. Uses the existing dump pass, not the per-frame sampler.
+
+**Verified.** Game repo tools/test_frametime.py --fixed: eight missing rows before, 14,216 checks passed with GCC and Clang after. Includes exact boundaries, 15 hitches after wrap, expiry, idle exclusion and dump failure. Linux and Win64 built; not an in-game timing test.
+
 ## Patch 2356 — Skip empty opaque world batches (OpenGL client)
 
 **Problem.** Canals' portal replay walked 4,836 opaque batches per view with only 1.5% populated.
