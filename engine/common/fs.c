@@ -8526,6 +8526,7 @@ static qboolean Sys_SteamHasFile(char *steambasedir,size_t steambasedirsize, con
 		{"Portal/portal", "portal_pak_dir.vpk", 400},
 		{"Portal 2/portal2", "pak01_dir.vpk", 620},
 		{"Momentum Mod Playtest/mount", "hl2_dir.vpk", 1802710},
+		{"Momentum Mod Playtest/momentum", "gameinfo.txt", 1802710},
 	};
 	size_t i;
 	for (i = 0; i < countof(games); i++)
@@ -13920,6 +13921,8 @@ void FS_AutoMountForMapEx(const char *mapname, qboolean localimports)
 }
 
 #ifdef HAVE_CLIENT
+#include "fs_source_materials.inc"
+
 // P2341: mapdeps.txt can't describe a new local build. Intersect the world's
 // unresolved material names with the optional Source packs in mapdeps.py order.
 // Use the already decoded world, not a second BSP reader (compressed lumps,
@@ -13942,23 +13945,83 @@ static int QDECL FS_WantedMaterial(const char *name, qofs_t size, time_t mtime, 
 	return want->remaining != 0;
 }
 
+// Keep only providers that fill a gap. An already-mounted base game doesn't
+// imply that its separate downloads or sibling DLC folders are mounted too.
+static void FS_TryMaterialGroup(fs_material_wants_t *want, fs_visual_group_t *group,
+	const char *root, const char *game, const char *map, char *spec, size_t specsize)
+{
+	searchpathfuncs_t *handles[countof(group->layer)] = {NULL};
+	int j, before = want->remaining, tfmisc = -1, tftextures = -1;
+	char path[MAX_OSPATH], dir[MAX_OSPATH];
+	for (j = 0; j < group->count; j++)
+	{
+		fs_visual_layer_t *layer = &group->layer[j];
+		if (Q_snprintfz(dir, sizeof(dir), "%s/%s", root, layer->folder))
+			continue;
+		if (*layer->pack)
+		{
+			const char *name = layer->pack;
+			if (Q_snprintfz(path, sizeof(path), "%s/%s", dir, name) || FS_Addon_IsMounted(path) ||
+				!FS_OpenVisualPacks(dir, &name, 1, &path, handles+j))
+				continue;
+			if (!Q_strcasecmp(name, "tf2_misc_dir.vpk"))
+				tfmisc = j;
+			if (!Q_strcasecmp(name, "tf2_textures_dir.vpk"))
+				tftextures = j;
+		}
+		else
+			handles[j] = FS_OpenVisualDirectory(dir);
+	}
+	// Preserve P2341's all-or-nothing TF2 pair. A damaged split pack must
+	// not mask another game's usable copy. Downloads are independent.
+	if ((tfmisc < 0) != (tftextures < 0))
+	{
+		j = tfmisc < 0 ? tftextures : tfmisc;
+		handles[j]->ClosePath(handles[j]);
+		handles[j] = NULL;
+	}
+	for (j = 0; j < group->count && want->remaining; j++)
+		if (handles[j])
+			handles[j]->EnumerateFiles(handles[j], NULL, FS_WantedMaterial, want);
+	if (before == want->remaining || (fs_thread_mutex && !Sys_LockMutex(fs_thread_mutex)))
+	{
+		for (j = 0; j < group->count; j++)
+			if (handles[j])
+				handles[j]->ClosePath(handles[j]);
+		return;
+	}
+	for (j = 0; j < group->count; j++)
+	{
+		fs_visual_layer_t *layer = &group->layer[j];
+		const char *id;
+		if (!handles[j])
+			continue;
+		Q_snprintfz(dir, sizeof(dir), "%s/%s", root, layer->folder);
+		Q_snprintfz(path, sizeof(path), "%s%s%s", dir, *layer->pack ? "/" : "", layer->pack);
+		// Do not let a later full mount reuse this filtered, temporary view.
+		id = va("steam:%s/%s/%s", game, layer->folder, layer->pack);
+		FS_AddPathHandleOrigin(NULL, id, id, handles[j], "",
+			SPF_TEMPORARY|SPF_ADDON|SPF_COPYPROTECTED|SPF_PRIVATE|SPF_UNTRUSTED, 0,
+			*layer->pack ? FSORIGIN_OSFILE : FSORIGIN_DIRECTORY, 0, 0, path, dir);
+	}
+	if (fs_thread_mutex)
+		Sys_UnlockMutex(fs_thread_mutex);
+	Q_strncatz(spec, va("%ssteam:%s", *spec ? ", " : "", game), specsize);
+	Con_Printf("fs_automount: %s needs %s (%i world material%s)\n", map, game,
+		before - want->remaining, before - want->remaining == 1 ? "" : "s");
+}
+
 void QDECL FS_AutoMountMaterials(const model_t *world)
 {
-	static const struct { const char *game, *packs[2]; } games[] = {
-		{"Team Fortress 2/tf", {"tf2_misc_dir.vpk", "tf2_textures_dir.vpk"}},
-		{"Counter-Strike Global Offensive/csgo", {"pak01_dir.vpk"}},
-		{"Portal 2/portal2", {"pak01_dir.vpk"}},
-		{"Portal/portal", {"portal_pak_dir.vpk"}}
-	};
 	extern cvar_t cl_automount;
 	struct { bucket_t bucket; char path[MAX_QPATH]; } *entries;
 	fs_material_wants_t want = {0};
 	char spec[MAX_OSPATH*2] = "";
-	int i, j;
+	int i;
 
-	// Leave explicit dependency decisions (including the proven cache) alone.
-	if (!fs_automount.ival || isDedicated || fs_puremode >= 2 || world->numtextures <= 0 ||
-		(fs_automount_state.ival != 0 && fs_automount_state.ival != 4))
+	// A table row (or its cache) proves only the listed dependencies. Its
+	// actual files, like everything already mounted, win in FS_FLocateFile.
+	if (!fs_automount.ival || isDedicated || fs_puremode >= 2 || world->numtextures <= 0)
 		return;
 #ifdef HAVE_SERVER
 	if (sv.state != ss_dead)
@@ -13990,47 +14053,36 @@ void QDECL FS_AutoMountMaterials(const model_t *world)
 		Hash_AddInsensitive(&want.names, entries[i].path, &entries[i], &entries[i].bucket);
 		want.remaining++;
 	}
-	for (i = 0; i < countof(games) && want.remaining; i++)
+	if (want.remaining)
 	{
-		const char *game = games[i].game;
-		char dir[MAX_OSPATH], paths[2][MAX_OSPATH];
-		searchpathfuncs_t *paks[2];
-		int count = games[i].packs[1] ? 2 : 1, before = want.remaining;
-		if (!Sys_SteamHasFile(dir, sizeof(dir), game, "") || FS_Addon_IsMounted(dir) ||
-			!FS_OpenVisualPacks(dir, games[i].packs, count, paths, paks))
-			continue;
-		// TF2's VMTs are in misc, its images in textures. Enumerate once,
-		// rather than doing a linear VPK search per missing material.
-		paks[0]->EnumerateFiles(paks[0], NULL, FS_WantedMaterial, &want);
-		if (before == want.remaining)
+		char dir[MAX_OSPATH];
+		fs_momentum_paths_t *paths = Z_Malloc(sizeof(*paths));
+		FS_ReadMomentumPaths(paths, dir, sizeof(dir));
+		if (paths->custom || paths->hammer)
 		{
-			for (j = 0; j < count; j++)
-				paks[j]->ClosePath(paks[j]);
-			continue;
+			fs_visual_group_t local = {0};
+			if (paths->custom)
+				FS_VisualCustom(&local, dir);
+			if (paths->hammer)
+				FS_AddVisualLayer(&local, "hammer", "");
+			if (FS_VisualInstallRoot(dir))
+				FS_TryMaterialGroup(&want, &local, dir, "Momentum Mod Playtest/momentum", world->name, spec, sizeof(spec));
 		}
-		if (fs_thread_mutex && !Sys_LockMutex(fs_thread_mutex))
+		for (i = 0; i < MAT_GAMES && want.remaining; i++)
 		{
-			for (j = 0; j < count; j++)
-				paks[j]->ClosePath(paks[j]);
-			break;
+			const char *game = fs_visual_games[i].game;
+			fs_visual_group_t *group = &paths->app[i];
+			if (!Sys_SteamHasFile(dir, sizeof(dir), game, "") ||
+				(i == MAT_CSS && !fs_cssauto.ival && !FS_Addon_IsMounted(dir)) || !FS_VisualInstallRoot(dir))
+				continue;
+			FS_DefaultVisualLayers(group, i);
+			FS_TryMaterialGroup(&want, group, dir, game, world->name, spec, sizeof(spec));
 		}
-		for (j = 0; j < count; j++)
-		{
-			// Distinct logical identity: a full mount for the next map can precede
-			// the temporary-pack flush. It must not reuse this filtered view.
-			const char *id = va("steam:%s/%s", game, games[i].packs[j]);
-			FS_AddPathHandleOrigin(NULL, id, id, paks[j], "",
-				SPF_TEMPORARY|SPF_ADDON|SPF_COPYPROTECTED|SPF_PRIVATE|SPF_UNTRUSTED, 0, FSORIGIN_OSFILE, 0, 0, paths[j], dir);
-		}
-		if (fs_thread_mutex)
-			Sys_UnlockMutex(fs_thread_mutex);
-		Q_strncatz(spec, va("%ssteam:%s", *spec ? ", " : "", game), sizeof(spec));
-		Con_Printf("fs_automount: %s needs %s (%i world material%s)\n", world->name, game,
-			before - want.remaining, before - want.remaining == 1 ? "" : "s");
+		Z_Free(paths);
 	}
 	Z_Free(want.names.bucket);
 	Z_Free(entries);
-	if (*spec)
+	if (*spec && (fs_automount_state.ival == 0 || fs_automount_state.ival == 4))
 	{
 		Cvar_ForceSet(&fs_automount_spec, spec);
 		Cvar_ForceSet(&fs_automount_state, "1");

@@ -1,5 +1,15 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2344 — Momentum material search paths (client)
+
+**Problem.** Mounting a base game doesn't mount sibling DLCs or remap `download/materials` to `materials`. Maps with a partial dependency row were also excluded from P2341, even when the world still lacked materials.
+
+**Change.** For unresolved world materials, use the locally installed Momentum `gameinfo.txt` to locate material archives and loose directories within known Source games, plus Momentum's `custom/*` and Hammer search paths. The lookup honors the per-game layer order and keeps related images available alongside their material definitions. It supplements rather than replaces the map's current mounts. Stock locations (including optional Portal 2 update/DLC packs) also work without Momentum. A missing optional layer does not discard the base pack. No server, protocol or gamecode change.
+
+This is a material lookup, not a general gameinfo interpreter: no arbitrary app roots, configs, models or scripts are added. It does not download assets or infer the original texture when no mounted source has it. The P2341 client settings and map lifetime still apply.
+
+**Verified.** Linux software client, three world materials drawn from a local Portal 2 installation: P2341 missed all six VMT/VTF files, P2344 matched all six hashes, with and without a Portal 2 dependency row. `tools/test_source_map_materials.py` passed stock, `--momentum` and `--partial` (five map loads each), including a renamed install, extra VPK, loose folders, missing DLC and damaged TF2 pack. All nine Steam resolver cases passed. A separate two-map return trip preserved all fourteen P2341 reference hashes. Linux client, plugins and server built; Win64 client and HL2 plugin cross-built, not run.
+
 ## Patch 2343 — Download the zone library by map, tier and timer (website only)
 
 **Problem.** The zoning page shows maps still needing work, not a complete download index. The existing Shavit exporter rejected today's wider catalogue rows.
