@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2361 — Spend less time walking the snow grid (client QC only)
+
+**Problem.** Both visibility and roof checks decoded the same offsets and called floor four times per cell. Moving a row also re-encoded known closed pixels in QC.
+
+**Change.** Precompute signed perimeter offsets, wrap integral coordinates using the low bits, write closed rows directly and copy initialized spans on reset. Same visitation order, limits and texture layout. No engine changes.
+
+**Verified.** Both mask layouts matched a scalar reference (235,612 ordered records). Two Linux GL Fairy pairs vs P2360: 276 → 285 FPS, p99 7.07 → 6.49 ms. Worst frame 10.73 → 14.33 ms; no tail claim. No Windows runtime test.
+
 ## Patch 2360 — Update only unfinished sprite fades (client QC only)
 
 **Problem.** Sprite_Glare scanned the entire sprite table every frame to ramp brightness, even after most lights had reached their targets.
