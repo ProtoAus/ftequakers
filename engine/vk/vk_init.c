@@ -1336,6 +1336,7 @@ void VK_CreateSampler(unsigned int flags, vk_image_t *img)
 {
 	struct vksamplers_s *ref;
 	qboolean clamptoedge = flags & IF_CLAMP;
+	qboolean pointmip = (flags & IF_POINTMIP) && !(flags & (IF_NOMIPMAP|IF_UIPIC)) && img->mipcount > 1;
 	VkSamplerCreateInfo lmsampinfo = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
 
 
@@ -1349,8 +1350,10 @@ void VK_CreateSampler(unsigned int flags, vk_image_t *img)
 	}
 	else if (flags & IF_NEAREST)
 	{
+		// Select one texel in each mip, not four. Only the player opt-in
+		// interpolates between levels and uses an anisotropic footprint.
 		lmsampinfo.minFilter = lmsampinfo.magFilter = VK_FILTER_NEAREST;
-		lmsampinfo.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+		lmsampinfo.mipmapMode = (pointmip && vk.filtermip[1] > 0) ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
 	}
 	else
 	{
@@ -1373,7 +1376,7 @@ void VK_CreateSampler(unsigned int flags, vk_image_t *img)
 	lmsampinfo.addressModeV = clamptoedge?VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE:VK_SAMPLER_ADDRESS_MODE_REPEAT;
 	lmsampinfo.addressModeW = clamptoedge?VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE:VK_SAMPLER_ADDRESS_MODE_REPEAT;
 	lmsampinfo.mipLodBias = vk.lodbias;
-	lmsampinfo.anisotropyEnable = (flags & IF_NEAREST)?false:(vk.max_anistophy > 1);
+	lmsampinfo.anisotropyEnable = (!(flags & IF_NEAREST) || pointmip) && vk.max_anistophy > 1;
 	lmsampinfo.maxAnisotropy = vk.max_anistophy;
 	lmsampinfo.compareEnable = VK_FALSE;
 	lmsampinfo.compareOp = VK_COMPARE_OP_NEVER;

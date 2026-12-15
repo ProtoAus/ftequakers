@@ -46,6 +46,7 @@ extern cvar_t r_lodscale, r_lodbias;
 extern cvar_t r_model_mincoverage;	//nettest Patch 100: screen-coverage entity cull
 extern cvar_t r_batchsort;	//FTESurf Patch 831
 extern cvar_t mod_quake_nearest;	//FTESurf Patch 2294
+extern unsigned int Mod_PlayerSkinFilter(const model_t *mod);
 #if defined(VKQUAKE) && defined(RTLIGHTS)
 extern qboolean VKBE_SourceAliasBatches(unsigned int entindex, entity_t *ent, batch_t **batches);
 #endif
@@ -936,10 +937,12 @@ static shader_t *GL_ChooseSkin(galiasinfo_t *inf, model_t *model, int surfnum, e
 				unsigned	scaled_width, scaled_height;
 				//FTESurf Patch 2273: ready on the frame first drawn (a worker upload drew one frame with blank layers)
 				unsigned int cmnow = Sys_IsMainThread()?IF_NOWORKER:0;
-				//FTESurf Patch 2294: the Quake remaster player point-filtered (r_quake_nearest), as its legacy texnums
+				// P2376: colour-mapped player images need a mip chain too.
+				unsigned int cmflags = Mod_PlayerSkinFilter(model);
+				qbyte		*inrow;
 				if ((model->engineflags & MDLF_QUAKELMPSKIN) && mod_quake_nearest.ival)
 					cmnow |= IF_NEAREST;
-				qbyte		*inrow;
+				cmflags = cmnow | (cmflags ? cmflags : IF_NOMIPMAP);
 
 				cm->texnum.base = r_nulltex;
 				cm->texnum.fullbright = r_nulltex;
@@ -1089,7 +1092,7 @@ static shader_t *GL_ChooseSkin(galiasinfo_t *inf, model_t *model, int surfnum, e
 					}
 				}
 				cm->texnum.base = R_LoadTexture(va("base$%x$%x$%i$%i$%i$%s", tc, bc, cm->skinnum, subframe, pc, cm->name),
-								scaled_width, scaled_height, h2playertranslations?TF_RGBA32:TF_RGBX32, pixels, IF_NOMIPMAP|cmnow);
+								scaled_width, scaled_height, h2playertranslations?TF_RGBA32:TF_RGBX32, pixels, cmflags);
 
 				cm->texnum.bump = shader->defaulttextures->bump;
 				cm->texnum.fullbright = shader->defaulttextures->fullbright;
@@ -1203,7 +1206,7 @@ static shader_t *GL_ChooseSkin(galiasinfo_t *inf, model_t *model, int surfnum, e
 						}
 					}
 					cm->texnum.upperoverlay = R_LoadTexture(va("up$%i$%i$%i$%s", cm->skinnum, subframe, pc, cm->name),
-									scaled_width, scaled_height, TF_RGBA32, pixels, IF_NOMIPMAP|cmnow);
+									scaled_width, scaled_height, TF_RGBA32, pixels, cmflags);
 
 					for (i=0 ; i<256 ; i++)
 						translate32[i] = 0xff000000;
@@ -1228,7 +1231,7 @@ static shader_t *GL_ChooseSkin(galiasinfo_t *inf, model_t *model, int surfnum, e
 						}
 					}
 					cm->texnum.loweroverlay = R_LoadTexture(va("lo$%i$%i$%i$%s", cm->skinnum, subframe, pc, cm->name),
-									scaled_width, scaled_height, TF_RGBA32, pixels, IF_NOMIPMAP|cmnow);
+									scaled_width, scaled_height, TF_RGBA32, pixels, cmflags);
 
 				}
 				free(pixels);

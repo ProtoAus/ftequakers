@@ -1257,6 +1257,58 @@ static qboolean QDECL World_Box3D_RagCreateBody(world_t *world, rbebody_t *bodyp
 	return World_Box3D_RagMatrixToBody(bodyptr, mat);
 }
 
+#ifdef STATIC_BOX3D
+// Only the small backing box requests custom filtering. The existing limb
+// bodies all carry their owner edict as an opaque ID. Do not dereference it:
+// broad phase and continuous collision can both run on a worker.
+static bool Box3D_ImpactPair(b3ShapeId a, b3ShapeId b, void *context)
+{
+	void *owner = b3Shape_GetUserData(a);
+	(void)context;
+	if (owner)
+		return owner == b3Body_GetUserData(b3Shape_GetBody(b));
+	owner = b3Shape_GetUserData(b);
+	return owner && owner == b3Body_GetUserData(b3Shape_GetBody(a));
+}
+
+// A trace stops the player on a solid face, but the physics world uses a
+// triangle mesh and the doll's capsules are narrower than the visible boots.
+// Give just this doll a little skin clearance on the confirmed patch of wall.
+qboolean Box3D_ImpactWall(world_t *world, rbebody_t *root, rbebody_t *wall, vec3_t hit, vec3_t normal, float halfwidth, float scale)
+{
+	struct box3dctx_s *ctx;
+	vec3_t center, left, up;
+	b3BoxHull hull;
+	b3BodyDef bd;
+	b3ShapeDef sd;
+	b3BodyId body;
+	float depth = 6 * scale;
+	if (world->rbe->RagCreateBody != World_Box3D_RagCreateBody || !root->body || wall->body || !(scale >= 0.25f && scale <= 2))
+		return false;
+	ctx = (struct box3dctx_s*)world->rbe;
+	bd = b3DefaultBodyDef();
+	bd.type = b3_staticBody;
+	bd.name = "impact wall";
+	VectorSet(left, -normal[1], normal[0], 0);
+	VectorNormalize(left);
+	CrossProduct(normal, left, up);
+	bd.rotation = Box3D_QuatFromFLU(normal, left, up);
+	// The posed toe can extend 4.5 units past the shin at a 20 Hz step.
+	VectorMA(hit, 5 * scale - depth, normal, center);
+	bd.position = (b3Pos){center[0], center[1], center[2]};
+	sd = b3DefaultShapeDef();
+	sd.userData = b3Body_GetUserData(B3RAGBODY(root));
+	if (!sd.userData)
+		return false;
+	sd.enableCustomFiltering = true;
+	body = b3CreateBody(ctx->world, &bd);
+	hull = b3MakeBoxHull(depth, halfwidth, 44 * scale);
+	b3CreateHullShape(body, &sd, &hull.base);
+	wall->body = (void*)(uintptr_t)b3StoreBodyId(body);
+	return true;
+}
+#endif
+
 //seed a ragdoll limb's velocity - called by rag_instanciate AFTER its final re-pose loop (so it survives).
 //linvel/avel are already physics-space (Quake units/s, rad/s); the QC-Euler remap happens at the call site.
 static void QDECL World_Box3D_RagSetBodyVelocity(world_t *world, rbebody_t *bodyptr, vec3_t linvel, vec3_t avel)
@@ -1567,6 +1619,9 @@ static void QDECL World_Box3D_Start(world_t *world)
 	wd.workerCount = ctx->workercount;						//>1 turns on Box3D's OWN internal thread scheduler
 	//enqueueTask/finishTask left NULL -> Box3D creates + owns its worker threads (native Win32 CreateThread).
 	ctx->world = b3CreateWorld(&wd);
+#ifdef STATIC_BOX3D
+	b3World_SetCustomFilterCallback(ctx->world, Box3D_ImpactPair, NULL);
+#endif
 
 	if (physics_box3d_maxlinearspeed->value > 0)
 		b3World_SetMaximumLinearSpeed(ctx->world, physics_box3d_maxlinearspeed->value);

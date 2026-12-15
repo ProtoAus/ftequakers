@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2376 — Point-filtered players and wall contact (client engine and QC)
+
+**Problem.** Ragdoll Man took the external skin path without the nearest flag. The recoloured Quake player had no mipmaps. The rendered boot could reach through the wall even with the joints in front of it. Cogs came from the chest and flew out of view.
+
+**Change.** `r_ragdoll_nearest` (alias `r_quake_nearest`) requests point sampling within each mip for the two avatars and their colour layers. Allow mip blending and the configured anisotropy on GL and Vulkan. Reload with `vid_reload`. Bound a Box3D contact surface by traces along the impact wall. Only its own crash bodies can collide with it. Retire it with the skeleton. Keep the forward throw, limit the initial render offset and split a single burst between the released joints. Cogs slow down and settle near the break.
+
+**Verified.** Linux m-rel, NoDeploy, frame and asset tests. Software GL with 4x anisotropy: checked both sampler choices on all 27 robot and six recoloured Quake layers. At the Kitsune wall the original boot crossed by 4.46 units at 20 Hz. With the fix, all sampled robot vertices stayed in front in six runs, including full throw at 20 Hz. Verified two, one and no breaks against the drawn pivots and checked cleanup. Also ran the mounted Quake crash and checked hip and chest. Not tested on Windows, Vulkan, other maps or live peers.
+
 ## Patch 2374 — Seasonal ground snow on Vulkan (client engine and QC)
 
 **Problem.** The Vulkan world shaders missed the snow overlay. A requested video mode was also not reliable evidence that the active backend supported deformable patches.

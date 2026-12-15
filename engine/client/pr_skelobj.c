@@ -117,6 +117,9 @@ typedef struct skelobject_s
 	doll_t *doll;
 	wedict_t *entity;	//only valid for dolls.
 	qboolean frozen;	//FTESurf Patch 2281: "freeze" made every body static; nothing to capture
+#ifdef STATIC_BOX3D
+	rbebody_t impactwall;	// Optional static contact patch, not a bone or part of interpolation.
+#endif
 #endif
 } skelobject_t;
 
@@ -1387,6 +1390,11 @@ static void rag_uninstanciate(skelobject_t *sko)
 	BZ_Free(sko->joint);
 	sko->joint = NULL;
 	sko->numjoints = 0;
+#ifdef STATIC_BOX3D
+	if (sko->impactwall.body && sko->world && sko->world->rbe)
+		sko->world->rbe->RagDestroyBody(sko->world, &sko->impactwall);
+	memset(&sko->impactwall, 0, sizeof(sko->impactwall));
+#endif
 
 	for (i = 0; i < sko->numbodies; i++)
 	{
@@ -2246,6 +2254,32 @@ static void skel_ragedit(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals
 			}
 			return;
 		}
+#if defined(STATIC_BOX3D) && defined(HAVE_CLIENT) && defined(CSQC_DAT)
+		else if (!stricmp(cmd, "impactwall"))
+		{
+			extern world_t csqc_world;
+			extern qboolean Box3D_ImpactWall(world_t *, rbebody_t *, rbebody_t *, vec3_t, vec3_t, float, float);
+			vec3_t hit, normal, delta;
+			float halfwidth;
+			int i;
+			if (w != &csqc_world || sko->world != w || !sko->doll || !sko->numbodies || !sko->interpolate || Cmd_Argc() != 8)
+				return;
+			for (i = 0; i < 3; ++i)
+			{
+				hit[i] = atof(Cmd_Argv(1+i));
+				normal[i] = atof(Cmd_Argv(4+i));
+				delta[i] = hit[i] - wed->v->origin[i];
+			}
+			halfwidth = atof(Cmd_Argv(7));
+			if (!(halfwidth >= 4 && halfwidth <= 64) || !(DotProduct(delta,delta) <= 128*128) ||
+				!(fabs(DotProduct(normal,normal)-1) < 0.01f) || !(fabs(normal[2]) < 0.25f))
+				return;
+			VectorNormalize(normal);
+			G_FLOAT(OFS_RETURN) = Box3D_ImpactWall(w, &sko->body[0].odebody, &sko->impactwall,
+				hit, normal, halfwidth, sko->ragscale);
+			return;
+		}
+#endif
 		//nettest: shove a RUNNING doll's bodies (bullets / gravity-gun / throw).  Wraps the backend
 		//RagSetBodyVelocity (both box3d+ode implement it; guarded like rag_instanciate's throw-seed).
 		//`impulse <vx vy vz>`            = set EVERY body's velocity (whole-doll drag/fling).

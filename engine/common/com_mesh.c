@@ -43,7 +43,7 @@ cvar_t mod_halftexel						= CVARD ("mod_halftexel", "1", "Offset texture coords 
 cvar_t mod_nomipmap							= CVARD ("mod_nomipmap", "0", "Disables the use of mipmaps on quake1 mdls, consistent with its original software renderer.");
 #endif
 //FTESurf Patch 2294: Lex wants the Quake remaster player point-filtered, like Quake.
-cvar_t mod_quake_nearest						= CVARFD("r_quake_nearest", "1", CVAR_ARCHIVE, "Draw the Quake player model with sharp pixelated textures like the original. 0 smooth. Reload video (vid_reload) to apply.");
+cvar_t mod_quake_nearest						= CVARAFD("r_ragdoll_nearest", "1", "r_quake_nearest", CVAR_ARCHIVE, "Point sample the Ragdoll Man and Quake player skins up close, with filtered mipmaps at a distance and at grazing angles. 0 uses normal model filtering. Reload video (vid_reload) to apply.");
 #ifdef MODELFMT_OBJ
 cvar_t mod_obj_orientation					= CVARD("mod_obj_orientation", "1", "Controls how the model's axis are interpreted.\n0: x=forward, z=up (Quake)\n1: x=forward, y=up\n2: z=forward, y=up");
 #endif
@@ -4871,6 +4871,20 @@ static int Mod_CountSkinFiles(model_t *mod)
 	return i;
 }
 
+// GL already pairs IF_NEAREST with GL_NEAREST_MIPMAP_LINEAR and the user's
+// anisotropy. On Vulkan, opt in to the same mip/AF policy without changing
+// other nearest samplers (palettes, UI, depth). Keep colour layers in step.
+unsigned int Mod_PlayerSkinFilter(const model_t *mod)
+{
+	if (!mod_quake_nearest.ival)
+		return 0;
+	if (Q_strcasecmp(mod->name, "models/ragman/ragman.iqm") &&
+		Q_strcasecmp(mod->name, "models/wos_quake/avatar.md5") &&
+		Q_strcasecmp(mod->name, "models/wos_quake/crash.md5"))
+		return 0;
+	return IF_NEAREST | (qrenderer == QR_VULKAN ? IF_POINTMIP : 0);
+}
+
 void Mod_LoadAliasShaders(model_t *mod)
 {
 	galiasinfo_t *ai = mod->meshinfo;
@@ -4921,6 +4935,7 @@ void Mod_LoadAliasShaders(model_t *mod)
 #endif
 	if ((mod->engineflags & MDLF_QUAKELMPSKIN) && mod_quake_nearest.ival)
 		imageflags |= IF_NEAREST;	//FTESurf Patch 2294
+	imageflags |= Mod_PlayerSkinFilter(mod);
 
 	slash = COM_SkipPath(mod->name);
 	if (slash != mod->name && slash-mod->name < sizeof(alttexpath))
@@ -5025,7 +5040,7 @@ void Mod_LoadAliasShaders(model_t *mod)
 					R_BuildLegacyTexnums(f->shader, basename, alttexpath, loadflags, imageflags, skintranstype, s->skinwidth, s->skinheight, f->texels, host_basepal);
 				}
 				else
-					R_BuildDefaultTexnums(&f->texnums, f->shader, 0);
+					R_BuildDefaultTexnums(&f->texnums, f->shader, imageflags & (IF_NEAREST | IF_POINTMIP));
 			}
 		}
 		Mod_WipeSkin(skinid, false);
