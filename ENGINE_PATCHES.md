@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2360 — Update only unfinished sprite fades (client QC only)
+
+**Problem.** Sprite_Glare scanned the entire sprite table every frame to ramp brightness, even after most lights had reached their targets.
+
+**Change.** A completed visibility answer queues a fade at most once. Advance the active list once per frame, even for hidden lights, retiring settled entries. No engine changes.
+
+**Verified.** Compiled QC: 25,600 comparisons against the full scan, including reversals, slot reuse and jumps. Linux GL Fairy, snow off, two pairs: CSQC 1.065 → 1.055 ms, 356 → 357 FPS. Mixed tails; no clear FPS win.
+
 ## Patch 2359 — Update the rolling snow mask in place (OpenGL client)
 
 **Problem.** A 128×64 mask upload could take 3–4 ms. GL_LoadTextureMips deleted and recreated the texture hundreds of times per replay segment.
