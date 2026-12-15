@@ -30,6 +30,7 @@
 !!argb envfromnorm=false
 !!argb envsrcmask=false
 !!argb envsrcspec=false
+!!argb envdefault=false
 !!argb nosnow=false
 !!argb additive=false
 
@@ -115,6 +116,9 @@ void main()
 	col = SourceLinearBlend(col);
 	if (!arg_nofog && !cvar_hl2_fog_alphamul)
 		col.rgb = fog3(col.rgb);
+	// GL overrides RGB last. Keep the material's fade, linear blend and cutout alpha.
+	if (source_lightmap > 0.5)
+		col.rgb = SourceLightmapView(lmtc);
 	gl_FragColor = col;
 }
 #endif

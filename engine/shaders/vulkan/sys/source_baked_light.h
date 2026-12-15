@@ -40,6 +40,22 @@ vec3 SourceSunFloorLight(vec3 baked, vec3 floorRGB, vec3 scale, float overbright
 }
 #endif
 
+// Match GL's r_lightmap: show the atlas page, not the derived live-sun,
+// directional bump or snow contribution. Pin point mode to level zero.
+vec3 SourceLightmapView(vec2 uv)
+{
+	vec3 page;
+	if (source_lightmap > 1.5)
+	{
+		ivec2 size = textureSize(s_lightmap, 0);
+		ivec2 at = clamp(ivec2(floor(uv * vec2(size))), ivec2(0), size - 1);
+		page = texelFetch(s_lightmap, at, 0).rgb;
+	}
+	else
+		page = texture2D(s_lightmap, uv).rgb;
+	return page * e_lmscale.rgb;
+}
+
 // rnm: the radiosity normal mapping weight in linear light (1 = flat). As GL, it
 // scales the linear lightmap and baked sun with a split page, else the display
 // value by rnm^(1/2.2).

@@ -40,15 +40,17 @@ vec3 SourceEnvAdd(vec3 rgb, vec3 normal, float mask)
 	vec3 dir = env_surface * reflect(-env_eye, normal);
 	dir = (m_model * vec4(dir, 0.0)).xyz;
 	vec3 cube = pow(textureCube(s_reflectcube, dir).rgb, vec3(2.2));
+	// The scale belongs before the nonlinear contrast operation.
+	vec3 tint = arg_envtint * (arg_envdefault ? source_envscale : 1.0);
 	vec3 spec;
 	if (arg_envsrcspec)
 	{	// lightmappedgeneric_ps2_3_x.h:553-561
-		spec = cube * mask * arg_envtint;
+		spec = cube * mask * tint;
 		spec = mix(spec, spec * spec, arg_envcontrast);
 		spec = mix(vec3(dot(spec, vec3(0.299, 0.587, 0.114))), spec, arg_envsat);
 	}
 	else	// identity at the defaults, so transition's untinted GL arm matches too
-		spec = mix(vec3(dot(cube, vec3(0.2126, 0.7152, 0.0722))), cube, arg_envsat) * arg_envtint * mask;
+		spec = mix(vec3(dot(cube, vec3(0.2126, 0.7152, 0.0722))), cube, arg_envsat) * tint * mask;
 	// GL scales by cvar_r_autoexposure_sky^2.2. A VK !!cvar is a specialization
 	// constant and flags the cvar CVAR_SHADERSYSTEM, so a per-frame exposure
 	// change would reload every shader; e_unlit_exposure carries the same value.

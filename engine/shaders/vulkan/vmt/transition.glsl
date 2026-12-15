@@ -28,6 +28,7 @@
 !!argb envfromnorm=false
 !!argb envsrcmask=false
 !!argb envsrcspec=false
+!!argb envdefault=false
 !!argb nosnow=false
 !!argb additive=false
 
@@ -117,6 +118,9 @@ void main()
 		base.rgb = SourceEnvAdd(base.rgb, SourceBumpNormal(bump, BUMP, false), SourceEnvMask(base.a, bump.a, tc) * (1.0 - snow.a));
 	}
 	vec4 col = vec4(base.rgb, base.a * e_colourident.a * arg_alpha);
+	// GL's transition shader keeps fog on the lightmap view and preserves material alpha.
+	if (source_lightmap > 0.5)
+		col.rgb = SourceLightmapView(lm);
 	// Source uses straight alpha; only the legacy fog mode premultiplies.
 	if (!arg_nofog)
 		col = cvar_hl2_fog_alphamul ? fog4(col) : vec4(fog3(col.rgb), col.a);

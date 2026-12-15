@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2380 — Source reflections and baked lighting views on Vulkan (client engine)
+
+**Problem.** Where a Source map never built cubemaps, Vulkan still reflected the placeholder sky at full strength. Its world materials also ignored the smooth and point lightmap views.
+
+**Change.** Reuse two uniform padding slots for `r_lightmap` and the current world's `hl2_envmap_unbuilt` scale. Resolve plugin state once per frame or world change. Only scale build-dependent cubes before contrast, in both world and model programs. Show the sampled atlas or a clamped level-zero texel on lightmapped and transition materials, preserving alpha and GL's fog order. Include prop-sun and instanced variants.
+
+**Verified.** Linux and Win64 cross-builds, embedded shader checks and the environment state fixture. On Fruits, both GL and Vulkan showed the default sheen, no reflection at 0 and the bright sky at 1. Returning to 0 reproduced the muted walls. Canals had built cubes and did not respond to the same control. Checked both lightmap modes and reset, with Vulkan core and synchronization validation. Fruits reports the same missing material on both renderers. No Windows runtime test or isolated model comparison.
+
 ## Patch 2379 — Electrical arcs on broken limbs (client and menu QC only)
 
 **Problem.** A detached part left a burst of sparks but no connection to its socket.

@@ -29,6 +29,7 @@
 !!argb envsrcmask=0
 !!argb envsrcspec=0
 !!argb envsrcpost=0
+!!argb envdefault=0
 !!argb bumpcube=0
 !!argb ambientcube=0
 
@@ -260,15 +261,16 @@ vec3 SourcePropEnvmap(vec3 n, float mask)
 {
 	vec3 dir = (m_model * vec4(reflect(mpos - e_eyepos, n), 0.0)).xyz;
 	vec3 cube = pow(textureCube(s_reflectcube, dir).rgb, vec3(2.2));
+	vec3 tint = arg_envtint * (arg_envdefault ? source_envscale : 1.0);
 	vec3 spec;
 	if (arg_envsrcspec)
 	{	// Source's order: mask, tint, contrast, saturation (Rec.601)
-		spec = cube * mask * arg_envtint;
+		spec = cube * mask * tint;
 		spec = mix(spec, spec * spec, arg_envcontrast);
 		spec = mix(vec3(dot(spec, vec3(0.299, 0.587, 0.114))), spec, arg_envsat);
 	}
 	else	// FTE's older order: saturation (Rec.709), tint, mask
-		spec = mix(vec3(dot(cube, vec3(0.2126, 0.7152, 0.0722))), cube, arg_envsat) * arg_envtint * mask;
+		spec = mix(vec3(dot(cube, vec3(0.2126, 0.7152, 0.0722))), cube, arg_envsat) * tint * mask;
 	return spec;
 }
 

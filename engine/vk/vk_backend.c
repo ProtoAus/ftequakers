@@ -662,8 +662,8 @@ typedef struct
 	vec3_t e_light_mul;		float pad3;
 	vec4_t e_lmscale[4];
 	vec3_t e_uppercolour;	float pad4;
-	vec3_t e_lowercolour;	float pad5;
-	vec3_t e_glowmod;		float pad6;
+	vec3_t e_lowercolour;	float source_lightmap;
+	vec3_t e_glowmod;		float source_envscale;
 	vec4_t e_colourident;
 	vec4_t w_fogcolours;
 	float w_fogdensity;		float w_fogdepthbias;	vec2_t w_depthprojection;
@@ -6053,6 +6053,30 @@ static void VKBE_SetupLightCBuffer(dlight_t *dl, vec3_t colour, vec3_t axis[3])
 }
 
 
+// A shader can be shared by maps with and without baked cubemaps. Neither
+// the map flag nor the player's scale belongs in a cached pipeline key.
+static float VKBE_SourceEnvScale(void)
+{
+	static unsigned int frame = ~0u;
+	static const model_t *world;
+	static float scale = 1;
+	if (frame != (unsigned int)host_framecount || world != r_worldentity.model)
+	{
+		cvar_t *missing, *strength;
+		frame = host_framecount;
+		world = r_worldentity.model;
+		scale = 1;
+		if (world && (world->engineflags & MDLF_SOURCEBSP))
+		{
+			missing = Cvar_FindVar("hl2_cubemaps_unbuilt");
+			strength = Cvar_FindVar("hl2_envmap_unbuilt");
+			if (missing && missing->value > 0.5f && strength)
+				scale = bound(0, strength->value, 1);
+		}
+	}
+	return scale;
+}
+
 static void VKBE_SnowUniforms(vkcbuf_entity_t *cbe)
 {
 	vec4_t *settings = cbe->snow_settings;
@@ -6451,8 +6475,10 @@ static void BE_RotateForEntity (const entity_t *fte_restrict e, const model_t *f
 	}
 
 	R_FetchPlayerColour(e->topcolour, cbe->e_uppercolour);		cbe->pad4 = 0;
-	R_FetchPlayerColour(e->bottomcolour, cbe->e_lowercolour);	cbe->pad5 = 0;
-	VectorCopy(e->glowmod, cbe->e_glowmod);						cbe->pad6 = 0;
+	R_FetchPlayerColour(e->bottomcolour, cbe->e_lowercolour);
+	VectorCopy(e->glowmod, cbe->e_glowmod);
+	cbe->source_lightmap = r_lightmap.value;
+	cbe->source_envscale = VKBE_SourceEnvScale();
 	if (shaderstate.flags & BEF_FORCECOLOURMOD)
 		Vector4Copy(e->shaderRGBAf, cbe->e_colourident);
 	else
