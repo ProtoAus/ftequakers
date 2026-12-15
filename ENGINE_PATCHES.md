@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2379 — Electrical arcs on broken limbs (client and menu QC only)
+
+**Problem.** A detached part left a burst of sparks but no connection to its socket.
+
+**Change.** Read the two moving pivots as the crash model is submitted, including its initial draw offset. The socket follows the upper bone, not the flying elbow or knee. Draw up to four depth-tested blue arcs per view, with a maximum of 12 quads each and no new physics, lights or traces. `cl_ragdoll_arcs` sets the duration in seconds (0 off, 0.9 default, 2 maximum). Sparks at zero also removes the tip sparks. No engine code or pin change.
+
+**Verified.** NoDeploy, qcframes and five art and payload tests. Linux software GL on Kitsune: matched two, one and zero arcs to the released parts. Compared a frozen pose with arcs on, off and with tip sparks. Confirmed expiry, cleanup and the Effects slider. An instrumented four-link case filled but did not exceed the budget. The QC timer did not resolve a CPU cost. No hardware timing, Windows, Vulkan or live peer test.
+
 ## Patch 2376 — Point-filtered players and wall contact (client engine and QC)
 
 **Problem.** Ragdoll Man took the external skin path without the nearest flag. The recoloured Quake player had no mipmaps. The rendered boot could reach through the wall even with the joints in front of it. Cogs came from the chest and flew out of view.
