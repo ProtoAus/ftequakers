@@ -8534,6 +8534,13 @@ void R_SourceWaterViewEnd(void)
 	GLBE_WaterViewsEnd();
 }
 
+// CPU-only; use the same visibility and distance predicate when deciding
+// whether to gather a surface and whether Vulkan needs its capture at all.
+qboolean R_SourceWaterLodCheap(const batch_t *batch)
+{
+	return GLBE_WaterLodCheap(batch);
+}
+
 qboolean R_SourceWaterViewBatch(batch_t *batch, batch_t **capture, shader_t **shader, unsigned int *need)
 {
 	bewaterview_t *wv = &be_waterview[0];

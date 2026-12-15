@@ -30,6 +30,8 @@
 !!argb envfromnorm=false
 !!argb envsrcmask=false
 !!argb envsrcspec=false
+!!argb nosnow=false
+!!argb additive=false
 
 // GL arguments not here: LIGHTSTYLED, which GL sets only for a batch with
 // lightmap[1] (gl_backend.c); a Source BSP builds its batches with
@@ -46,6 +48,7 @@
 #include "sys/source_seamless.h"
 #include "sys/source_world_bump.h"
 #include "sys/source_world_env.h"
+#include "sys/source_floor_snow.h"
 #define SOURCE_RADIAL_FOG
 #include "sys/fog.h"
 
@@ -59,6 +62,7 @@ void main()
 	gl_Position = ftetransform();
 	SourceSeamlessVertex();
 	SourceEnvVertex();
+	SourceSnowVertex();
 #ifdef SOURCE_PROP_SUN
 	SourceSunVertex();
 #endif
@@ -71,6 +75,7 @@ void main()
 #ifdef FRAGMENT_SHADER
 void main()
 {
+	vec4 snow = SourceFloorSnow();
 	vec4 base;
 	if (arg_mipfade)	// P1218: the mip r_renderscale 1 would pick (never with seamless)
 		base = texture2D(s_diffuse, basetc, log2(max(abs(cvar_r_renderscale), 1.0)));
@@ -83,16 +88,21 @@ void main()
 		base.a *= vertex.a;
 	vec4 bump = BUMP ? SourceBaseSample(s_normalmap, basetc) : vec4(0.5, 0.5, 1.0, 1.0);
 	float rnm = BUMP ? SourceRNMLinear(texture2D(s_deluxemap, lmtc).rgb, bump.rgb, arg_ssbump) : 1.0;
-	vec3 rgb = base.rgb * SourceBakedLight(lmtc, rnm) * e_colourident.rgb * pow(max(arg_color, vec3(0.0)), vec3(1.0 / 2.2));
+	vec3 indirect;
+	vec3 light = SourceBakedLight(lmtc, rnm, snow.a, indirect);
+	vec3 tint = pow(max(arg_color, vec3(0.0)), vec3(1.0 / 2.2));
+	vec3 rgb = base.rgb * light * e_colourident.rgb * tint;
+	if (snow.a > 0.0)
+		rgb = SourceSnowAlbedo(base.rgb * e_colourident.rgb * tint, snow, indirect) * light;
 #ifdef SOURCE_PROP_SUN
 	rgb *= PropSunMultiplier();
 #endif
 	if (REFLECTCUBEMASK)
-		rgb = SourceEnvAdd(rgb, SourceBumpNormal(bump, BUMP, arg_ssbump), SourceEnvMask(base.a, bump.a, basetc));
+		rgb = SourceEnvAdd(rgb, SourceBumpNormal(bump, BUMP, arg_ssbump), SourceEnvMask(base.a, bump.a, basetc) * (1.0 - snow.a));
 	if (FULLBRIGHT)
 	{
 		vec4 glow = texture2D(s_fullbright, basetc);
-		rgb += glow.rgb * glow.a;
+		rgb += glow.rgb * glow.a * (1.0 - snow.a);
 	}
 	// P844: under $basealphaenvmapmask the base alpha is the mask, so a faded
 	// entity takes its renderamt alone.

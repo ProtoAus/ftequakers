@@ -429,7 +429,7 @@ static void QDECL R_LightmapBicubic_Changed(struct cvar_s *var, char *oldvalue)
 }
 cvar_t r_lightmap_bicubic				= CVARFCD ("r_lightmap_bicubic", "1", CVAR_ARCHIVE, R_LightmapBicubic_Changed, "Smoother shadow and light edges on Source maps. 0 normal, 1 smooth. Applies to the next map loaded or after vid_restart.");
 cvar_t r_lightmap_bicubic_world			= CVARFD ("r_lightmap_bicubic_world", "0", CVAR_NOSAVE|CVAR_NOSET|CVAR_SHADERSYSTEM, "Set by the game; leave it alone. Remembers whether the current map's lighting suits smooth filtering.");
-cvar_t r_snowcover						= CVARFD ("r_snowcover", "0", CVAR_NOSAVE, "Snow on floors. From 0 (none) to 1 (every floor). Ramps and walls stay clear. OpenGL only.");
+cvar_t r_snowcover						= CVARFD ("r_snowcover", "0", CVAR_NOSAVE, "Snow on floors. From 0 (none) to 1 (every floor). Ramps and walls stay clear. OpenGL and Vulkan Source world materials.");
 cvar_t r_snowcover_slope				= CVARFD ("r_snowcover_slope", "0.73 0.78", CVAR_NOSAVE, "Two numbers setting how flat a surface must be to get snow: none below the first, full from the second.");
 cvar_t r_lightstylesmooth					= CVARF	("r_lightstylesmooth", "0", CVAR_ARCHIVE);
 cvar_t r_lightstylesmooth_limit				= CVAR	("r_lightstylesmooth_limit", "2");

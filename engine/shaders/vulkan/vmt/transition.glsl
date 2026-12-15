@@ -28,6 +28,8 @@
 !!argb envfromnorm=false
 !!argb envsrcmask=false
 !!argb envsrcspec=false
+!!argb nosnow=false
+!!argb additive=false
 
 // $bumpmap2 rides s_specular, as in GL. Not here: LIGHTSTYLED (never set for a
 // Source BSP) and FAKESHADOWS (see lightmapped.glsl); GL's transition has no
@@ -40,6 +42,7 @@
 #include "sys/source_seamless.h"
 #include "sys/source_world_bump.h"
 #include "sys/source_world_env.h"
+#include "sys/source_floor_snow.h"
 #define SOURCE_RADIAL_FOG
 #include "sys/fog.h"
 
@@ -55,6 +58,7 @@ void main()
 	gl_Position = ftetransform();
 	SourceSeamlessVertex();
 	SourceEnvVertex();
+	SourceSnowVertex();
 #ifdef SOURCE_PROP_SUN
 	SourceSunVertex();
 #endif
@@ -63,6 +67,7 @@ void main()
 #ifdef FRAGMENT_SHADER
 void main()
 {
+	vec4 snow = SourceFloorSnow();
 	vec4 base = SourceBaseSample(s_diffuse, tc);
 	float blend = 0.0;
 	if (!arg_noblend)
@@ -78,9 +83,21 @@ void main()
 		base = mix(base, SourceBaseSample(s_upper, tc), blend);
 	}
 	float coverage = arg_masklt ? SourceCutoutCoverage(base.a, arg_mask) : -1.0;
-	base.rgb *= e_colourident.rgb * SourceBakedLight(lm) * pow(max(arg_color, vec3(0.0)), vec3(1.0 / 2.2));
-	if (arg_vertexcol)
-		base.rgb *= vertex.rgb;
+	vec3 indirect;
+	vec3 light = SourceBakedLight(lm, 1.0, snow.a, indirect);
+	vec3 tint = pow(max(arg_color, vec3(0.0)), vec3(1.0 / 2.2));
+	if (snow.a > 0.0)
+	{
+		if (arg_vertexcol)
+			base.rgb *= vertex.rgb;
+		base.rgb = SourceSnowAlbedo(base.rgb * e_colourident.rgb * tint, snow, indirect) * light;
+	}
+	else
+	{
+		base.rgb *= e_colourident.rgb * light * tint;
+		if (arg_vertexcol)
+			base.rgb *= vertex.rgb;
+	}
 	if (arg_vertexalpha)
 		base.a *= vertex.a;
 #ifdef SOURCE_PROP_SUN
@@ -97,7 +114,7 @@ void main()
 			if (arg_bump2 && !arg_noblend)
 				bump = mix(bump, SourceBaseSample(s_specular, tc), blend);
 		}
-		base.rgb = SourceEnvAdd(base.rgb, SourceBumpNormal(bump, BUMP, false), SourceEnvMask(base.a, bump.a, tc));
+		base.rgb = SourceEnvAdd(base.rgb, SourceBumpNormal(bump, BUMP, false), SourceEnvMask(base.a, bump.a, tc) * (1.0 - snow.a));
 	}
 	vec4 col = vec4(base.rgb, base.a * e_colourident.a * arg_alpha);
 	// Source uses straight alpha; only the legacy fog mode premultiplies.

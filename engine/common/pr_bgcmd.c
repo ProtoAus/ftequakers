@@ -9057,6 +9057,12 @@ static qboolean check_rendertargets_3d(extcheck_t *extcheck)
 #endif
 	return qrenderer == QR_OPENGL;
 }
+static qboolean check_source_floor_snow(extcheck_t *extcheck)
+{
+	const model_t *m = extcheck->world ? extcheck->world->worldmodel : NULL;
+	return (qrenderer == QR_OPENGL || qrenderer == QR_VULKAN) && m && m->loadstate == MLS_LOADED &&
+		(m->engineflags & MDLF_SOURCEBSP);
+}
 static qboolean check_hl2_waterbudget(extcheck_t *extcheck)
 {
 	(void)extcheck;
@@ -9243,6 +9249,7 @@ qc_extension_t QSG_Extensions[] = {
 	{"FTESURF_RENDERTARGETS_2D", check_rendertargets_2d, 0,{NULL}, "setproperty(VF_RT_DESTCOLOUR, ...) works for 2D drawing on the active renderer (OpenGL, and Vulkan since FTESurf's Vulkan render targets). 3D views into a target: FTESURF_RENDERTARGETS_3D."},
 	{"FTESURF_RENDERTARGETS_3D", check_rendertargets_3d, 0,{NULL}, "renderscene() after setproperty(VF_RT_DESTCOLOUR, ...) draws its 3D view into that RGBA8/RGBA16F target, with a same-size setproperty(VF_RT_DEPTH, ...) texture as its depth, and r_scenedepth 1 keeps the screen view's depth as rt/$lastgameviewdepth (r_scenedepth_drawn 1 when this frame's view wrote it). OpenGL, and Vulkan without MSAA. Vulkan compiles no inline glslprogram: it embeds the inventory aura's as programs ftesurf_aura_mask (#DEPTH: drops what rt/$lastgameviewdepth, mapped in pass 0, hides) and ftesurf_aura_comp. Vulkan's targets keep the view's top row first, so its programs read the scene's depth unflipped."},
 	{"FTESURF_2D_COVERAGE", check_2d_coverage, 0,{NULL}, "setproperty(VF_RT_COVERAGE (226), 1) while a 2D render target is bound: a blend over the target adds to its alpha and an additive one leaves it, and drawsetcliparea is not mirrored there, so the target composites exactly with blendfunc gl_one gl_one_minus_src_alpha (FTESurf Patch 871)."},
+	{"FTESURF_SOURCE_FLOOR_SNOW", check_source_floor_snow, 0,{NULL}, "r_snowcover affects Source lightmapped and transition floors in the current world. Does not imply support for deformable snow patches."},
 	{"FTESURF_GETLIGHT_LIGHTMAP", NULL, 1,{"getlight"}, "CSQC getlight(org, 1): the world lightmap of the first lit face up to 96 units straight below org (style 0, getlight's 0..255 scale), as that floor is drawn. Elsewhere the usual getlight: no lit face there, or not a Source map (a Quake-format map's usual answer already comes from the lightmap below) (FTESurf P2293)."},
 	{"FTESURF_SOURCE_RAGDOLL", NULL, 0,{NULL}, "skel_ragupdate(e, \"dollsource [interp]\", pose) builds the ragdoll a Source model's .phy describes (solid boxes, ragdollconstraint limits) and returns 0 when it has none; quake_player_physics(1) starts the client physics without the Quake model preference (FTESurf Patch 2309)."},
 	{"FTESURF_MOTIONVEL", NULL, 0,{NULL}, "setproperty(VF_MOTIONVEL (229), velocity) gives this frame's main view the camera's velocity in units a second, for r_speedblur. Unset, the renderer estimates it from the camera's movement (FTESurf P2276)."},

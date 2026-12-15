@@ -1,5 +1,21 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2374 — Seasonal ground snow on Vulkan (client engine and QC)
+
+**Problem.** The Vulkan world shaders missed the snow overlay. A requested video mode was also not reliable evidence that the active backend supported deformable patches.
+
+**Change.** Lightmapped and transition materials use the existing coverage and slope controls. Keep the uniform layout, lighting, exclusions and fog. Advertise coverage per world. Only create or restore deformable patches on active OpenGL; switching back rebuilds them.
+
+**Verified.** Linux and Win64 cross-builds, QC build and snow restart/warm-up fixture. Compared GL and Vulkan with coverage off, on and reset on Canals, Coast, Mesa, Kitsune, Boreas and Tensor2. Vulkan core and synchronization validation also covered half coverage with and without MSAA. No Windows runtime test. Deformable patches remain OpenGL only.
+
+## Patch 2373 — Reuse Source water reflections and refraction while moving (Vulkan client)
+
+**Problem.** Moving past water could redraw both views every frame. Vulkan also drew the underwater view for distant surfaces that used only their cheap material.
+
+**Change.** Follow the existing capture rate and staggering controls. Reproject each shared view independently using its own camera and depth. Refresh on mismatched geometry, projection, visibility, time or unsafe motion. Keep nested views separate. Only skip an authored cheap-water batch beyond its full fade, with neutral colour and depth.
+
+**Verified.** Linux and Win64 cross-builds, water history and consumer tests. Linux Vulkan core and sync validation on moving Tensor2 water and near/far Canals transitions. At 1280x720, two short Tensor2 crossings with staggered captures ran at 846/911 FPS vs 708/743 refreshing both every frame. This is not an all-map estimate. No Windows runtime test.
+
 ## Patch 2371 — AMD FSR 1 upscaling on Vulkan (r_upscale, Vulkan client)
 
 **Problem.** Lex, after P2365: "yes port it to vk too please". P2365's `r_upscale` ran on OpenGL only; Vulkan, which Lex plays on, still stretched a render scale below 1 bilinearly (`fte_rescaler` or the first post pass).

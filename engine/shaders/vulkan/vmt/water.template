@@ -1,7 +1,7 @@
 !!arg4f flowparms=1 1 0.2 1
 !!permu FOG
 !!permu REFLECTCUBEMASK
-!!samps diffuse normalmap upper lower
+!!samps diffuse normalmap upper lower reflectdepth=4
 !!cvarb r_fog_exp2=1
 !!cvarb r_fog_linear=0
 !!cvarf hl2_waterdebug=0
@@ -22,8 +22,7 @@
 !!argb cheaplod=false
 !!argb cheaplodmap=false
 !!argb nofresnel=false
-// GL's #PARALLAX shifts a reused reflection by m_captureshiftrefl; Vulkan never reuses one across views and
-// binds white for $reflectiondepth (vk_backend.c T_GEN_REFLECTIONDEPTH), which GL also treats as no shift.
+// VMT supplies $reflectiondepth at slot 4 after the optional bump array.
 !!argb parallax=false
 // Negative = absent: GL falls back to STRENGTH / TINT for these (water.glsl legacy defines).
 !!argf strength_refr=-1e9
@@ -80,6 +79,98 @@ float eyeDepth(float z)
 	return -w_depthprojection.y / max(w_depthprojection.x - z, 1e-6);
 }
 
+// On water draws the otherwise idle temporal slots carry two independent
+// camera transforms. Input and output are Vulkan framebuffer UVs (Y already
+// flipped). Z is old/current forward distance for a unit ray before translation.
+// The unused column 2 and output Z row carry eye displacement and depth decode.
+vec3 captureRay(vec2 uv, mat4 turn)
+{
+	vec4 q = turn * vec4(uv * 2.0 - 1.0, 0.0, 1.0);
+	return vec3(q.xy * (0.5 / max(q.w, 1e-6)) + 0.5, q.w);
+}
+bool covered(vec3 ray)
+{
+	return ray.z > 1e-6 && all(greaterThanEqual(ray.xy, vec2(0.0))) && all(lessThanEqual(ray.xy, vec2(1.0)));
+}
+
+// One depth-guided step along the CURRENT ray into the old image (GL P1475).
+// A foreground texel must not move the sample farther than the water would.
+// Don't trust a shifted estimate across an occlusion, or clamp it to the edge.
+bool shiftRay(inout vec3 ray, vec3 shift, float distanceOld, float surface)
+{
+	float d = max(distanceOld - shift.z, ray.z * surface);
+	if (!(d > 1.0 && d + shift.z > 1.0))
+		return false;
+	vec2 ndc = ray.xy * 2.0 - 1.0;
+	ray.xy = (ndc * d + shift.xy) * (0.5 / (d + shift.z)) + 0.5;
+	return covered(ray);
+}
+
+bool refractSample(inout vec3 ray, float surface, out float z, out float distanceNow)
+{
+	z = textureLod(s_depth, ray.xy, 0.0).r;
+	float d = eyeDepth(z);
+	if (e_taaparams.z > 0.5 && !arg_screen)
+	{
+		vec3 shift = m_taareproj[2].xyw;
+		if (z < 0.99999)
+		{
+			if (!shiftRay(ray, shift, d, surface))
+				return false;
+			z = textureLod(s_depth, ray.xy, 0.0).r;
+			float moved = eyeDepth(z);
+			if (abs(moved - d) > max(8.0, 0.2 * d))
+				return false;
+			d = moved;
+		}
+		d -= shift.z;
+	}
+	distanceNow = d / ray.z;
+	return distanceNow > 0.0;
+}
+
+// The reflection's oblique near plane changes clip Z. Its inverse projection
+// W row reconstructs distance at this exact texel; refraction's scalar cannot.
+float mirrorInvDepth(vec2 uv)
+{
+	ivec2 size = textureSize(s_reflectdepth, 0);
+	ivec2 ij = clamp(ivec2(uv * vec2(size)), ivec2(0), size - 1);
+	float z = texelFetch(s_reflectdepth, ij, 0).r;
+	if (z >= 0.99999)
+		return 0.0;
+	// Use the actual depth texel centre, not the continuous colour UV.
+	vec2 ndc = (vec2(ij) + 0.5) * (2.0 / vec2(size)) - 1.0;
+	vec4 h = vec4(m_taareprojfar[0].z, m_taareprojfar[1].z, m_taareprojfar[2].z, m_taareprojfar[3].z);
+	return max(0.0, dot(h, vec4(ndc, z, 1.0)));
+}
+bool reflectSample(inout vec3 ray, float surface)
+{
+	if (!covered(ray))
+		return false;
+	if (!arg_parallax || e_taaparams.w < 0.5)
+		return true;
+	vec3 shift = m_taareprojfar[2].xyw;
+	float inv = mirrorInvDepth(ray.xy);
+	// A thin foreground object may move onto a previously clear ray. Probe
+	// towards the water-plane bound and project the nearest candidate first.
+	// Conversely, when a gap opens, snapping back to the old UV duplicates
+	// the foreground silhouette. Keep the newly revealed background instead.
+	vec3 edge = ray;
+	if (shiftRay(edge, shift, 0.0, surface))
+	{
+		vec2 pixels = abs(edge.xy - ray.xy) * vec2(textureSize(s_reflectdepth, 0));
+		if (max(pixels.x, pixels.y) > 0.75)
+		{
+			inv = max(inv, mirrorInvDepth(mix(ray.xy, edge.xy, 0.33)));
+			inv = max(inv, mirrorInvDepth(mix(ray.xy, edge.xy, 0.67)));
+			inv = max(inv, mirrorInvDepth(edge.xy));
+		}
+	}
+	if (inv <= 1e-6)
+		return true;
+	return shiftRay(ray, shift, 1.0 / inv, surface);
+}
+
 void main()
 {
 #ifdef WATER_ANIM
@@ -125,7 +216,7 @@ void main()
 	float fres = pow(1.0 - clamp(dot(worldNormal, view), 0.0, 1.0), 5.0);
 	float distortion = sampleNormal.a;
 	float fogw = 1.0;
-	float sceneZ = 1.0;
+	float sceneZ = 1.0, sceneDistance = 0.0;
 	float fogRange = max(arg_fogrange, 1.0);
 	float strengthRefr = arg_strength_refr > -1e8 ? arg_strength_refr : arg_strength;
 	float strengthRefl = arg_strength_refl > -1e8 ? arg_strength_refl : arg_strength;
@@ -136,12 +227,30 @@ void main()
 	float invs = gl_FragCoord.w;
 	vec2 duv = vec2(dFdx(uv.x), dFdy(uv.y));
 	vec2 invgrad = vec2(dFdx(invs), dFdy(invs)) * duv / max(duv*duv, vec2(1e-12));
-	vec2 rc = clamp(uv, vec2(0.0), vec2(1.0));
-	if (useDepth)
+	bool turnRefr = !arg_screen && e_taaparams.x > 0.5;
+	vec3 base = turnRefr ? captureRay(uv, m_taareproj) : vec3(uv, 1.0);
+	bool visible = !turnRefr || covered(base);
+	vec2 rc = clamp(base.xy, vec2(0.0), vec2(1.0));
+	if (useDepth && visible)
 	{
-		sceneZ = texture2D(s_depth, rc).r;
+		vec3 ray = vec3(rc, base.z);
+		float z, dist;
+		if (refractSample(ray, clip.w, z, dist))
+		{
+			rc = ray.xy;
+			sceneZ = z;
+			sceneDistance = dist;
+		}
+		else
+		{
+			// A newly visible edge has no reliable history. Use the unwarped
+			// sample without propagating a bad offset to either distortion.
+			sceneZ = textureLod(s_depth, rc, 0.0).r;
+			sceneDistance = eyeDepth(sceneZ) / base.z;
+			distortion = 0.0;
+		}
 		if (topside && !arg_basetex && !arg_blurrefract)
-			distortion *= clamp((eyeDepth(sceneZ) - clip.w) / fogRange, 0.0, 1.0);
+			distortion *= clamp((sceneDistance - clip.w) / fogRange, 0.0, 1.0);
 	}
 
 	// Patch 1729 #CHEAPLOD: Source's cheap pass over the refraction from start to end distance, alone past
@@ -165,27 +274,37 @@ void main()
 
 	float falloff = cvar_hl2_waterrefractfalloff > 0.0 ? min(1.0, cvar_hl2_waterrefractfalloff / max(clip.w, 1.0)) : 1.0;
 	vec2 warped = uv + n.xy * (strengthRefr * cvar_r_glsl_turbscale_refract * distortion * falloff);
+	vec3 displaced = turnRefr ? captureRay(warped, m_taareproj) : vec3(warped, 1.0);
 	if (!useDepth)
-		rc = clamp(warped, vec2(0.0), vec2(1.0));
-	else
 	{
-		// Inverse forward depth is affine on the plane; compare the displaced
-		// texel to the plane on the same ray, not the undisplaced fragment.
-		float invr = invs + dot(warped - uv, invgrad);
-		if (all(greaterThanEqual(warped, vec2(0.0))) && all(lessThanEqual(warped, vec2(1.0))) && invr > 0.0)
+		if (!turnRefr || covered(displaced))
 		{
-			float warpedZ = texture2D(s_depth, warped).r;
-			if (eyeDepth(warpedZ) * invr > 1.0)
+			rc = clamp(displaced.xy, vec2(0.0), vec2(1.0));
+			visible = true;
+		}
+	}
+	else if (visible)
+	{
+		// Derivatives stay in the current view. Rotate the actual displaced
+		// ray, not an offset from an already rotated texture coordinate.
+		float invr = invs + dot(warped - uv, invgrad);
+		if (covered(displaced) && invr > 0.0)
+		{
+			float warpedZ, warpedDistance;
+			if (refractSample(displaced, 1.0 / invr, warpedZ, warpedDistance) && warpedDistance * invr > 1.0)
 			{
-				rc = warped;
+				rc = displaced.xy;
 				sceneZ = warpedZ;
+				sceneDistance = warpedDistance;
 				invs = invr;
 			}
 		}
 		if (topside)
-			fogw = clamp((eyeDepth(sceneZ) - 1.0 / max(invs, 1e-8)) / fogRange, 0.0, 1.0);
+			fogw = clamp((sceneDistance - 1.0 / max(invs, 1e-8)) / fogRange, 0.0, 1.0);
 	}
 	vec3 rawRefr = texture2D(s_refr, rc).rgb;
+	if (!visible)
+		rawRefr = arg_fogtint;
 	vec3 fogged = rawRefr;
 	bool depthFog = useDepth && topside && !arg_no_waterfog;
 	if (depthFog)
@@ -210,8 +329,22 @@ void main()
 	}
 	else
 	{
-		vec2 lr = clamp(uv - n.xy * (strengthRefl * cvar_r_glsl_turbscale_reflect * distortion), vec2(0.0), vec2(1.0));
-		refl = texture2D(s_refl, lr).rgb * arg_tint_refl;
+		vec2 lr = uv - n.xy * (strengthRefl * cvar_r_glsl_turbscale_reflect * distortion);
+		bool turnRefl = e_taaparams.y > 0.5;
+		vec3 mirror = turnRefl ? captureRay(lr, m_taareprojfar) : vec3(lr, 1.0);
+		if (turnRefl)
+		{
+			float invm = gl_FragCoord.w + dot(lr - uv, invgrad);
+			if (invm <= 0.0 || !reflectSample(mirror, 1.0 / invm))
+			{
+				mirror = captureRay(uv, m_taareprojfar);
+				if (reflectSample(mirror, clip.w) == false)
+					mirror = captureRay(uv, m_taareprojfar);
+			}
+		}
+		refl = texture2D(s_refl, clamp(mirror.xy, vec2(0.0), vec2(1.0))).rgb * arg_tint_refl;
+		if (turnRefl && !covered(mirror))
+			refl = arg_fogtint;
 	}
 
 	vec3 outcol = mix(fogged, refl, fres);
