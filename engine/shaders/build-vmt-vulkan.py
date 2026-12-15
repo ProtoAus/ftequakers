@@ -83,7 +83,7 @@ def main():
     # block (VKBE_KnifeUniforms), not pipeline constants, so slider steps and spectating reload no shaders.
     # milk_* read VF_USERDATA (w_user), which Vulkan does not supply yet: see sys/milk_common.h.
     # ftesurf_aura_* stand in for cl_inventory.qc's inline glslprogram blocks, which only OpenGL compiles.
-    for name in ('ftesurf_snow', 'sourcealphadepth', 'ftesurf_paint', 'ftesurf_rampwear_v2', 'ftesurf_scenegamma', 'source_sun_debug',
+    for name in ('ftesurf_snow', 'ftesurf_snowpatch2', 'sourcealphadepth', 'ftesurf_paint', 'ftesurf_rampwear_v2', 'ftesurf_scenegamma', 'source_sun_debug',
                  'ftesurf_portal', 'ftesurf_portalgun', 'ftesurf_pg_particle', 'ftesurf_ditherfill', 'ftesurf_ice_v1',
                  'ftesurf_weather_sky_v3', 'ftesurf_mist', 'ftesurf_snowcover_v3', 'ftesurf_lgcache', 'knife_finish', 'knife_glove',
                  'milk_blur', 'milk_bright', 'milk_comp', 'milk_dot', 'milk_fractal', 'milk_fsr', 'milk_monolith',

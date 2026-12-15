@@ -684,6 +684,7 @@ typedef struct
 	float m_taareprojfar[16];
 	vec4_t e_taaparams;
 	vec4_t e_taasize;	// xy: the scene's size in pixels (GL's e_sourcesize)
+	vec4_t snow_style, snow_motion, snow_spin;	// Appended so older shader offsets stay fixed.
 } vkcbuf_entity_t;
 
 /*FTESurf Patch 2203: r_taa's uniforms (vk_init.c VK_TAA_Pass), copied into the entity block only while its pass draws;
@@ -983,8 +984,8 @@ static void VK_FinishProg(program_t *prog, const char *name)
 		VkDescriptorSetLayoutBinding dbs[4+MAX_TMUS], *db = dbs;
 		VkShaderStageFlags samplerstages = VK_SHADER_STAGE_FRAGMENT_BIT;
 		uint32_t i;
-		// The snow vertex shader needs its roof-height map before billboarding.
-		if (!strcmp(name, "ftesurf_snow"))
+		// Falling snow reads roof heights, deep snow reads pressure and light.
+		if (!strcmp(name, "ftesurf_snow") || !strcmp(name, "ftesurf_snowpatch2"))
 			samplerstages |= VK_SHADER_STAGE_VERTEX_BIT;
 		//VkSampler samp = VK_GetSampler(0);
 
@@ -6052,8 +6053,9 @@ static void VKBE_SetupLightCBuffer(dlight_t *dl, vec3_t colour, vec3_t axis[3])
 }
 
 
-static void VKBE_SnowUniforms(vec4_t *settings)
+static void VKBE_SnowUniforms(vkcbuf_entity_t *cbe)
 {
+	vec4_t *settings = cbe->snow_settings;
 	// Look up the same live controls that the GL program receives, not pipeline constants.
 	// This runs on the procedural seed entity only, never on individual flakes.
 	static const char *names[] = {"r_snow_range", "r_snow_speed", "r_snow_size", "r_snow_density",
@@ -6069,6 +6071,15 @@ static void VKBE_SnowUniforms(vec4_t *settings)
 			VectorCopy(var->vec4, settings[i - countof(defaults) + 2]);
 		else if (i == 8)
 			VectorSet(settings[3], 1, 1, 1);
+	}
+	Vector4Set(cbe->snow_style, Cvar_VariableValue("r_snow_sparkle"), Cvar_VariableValue("r_snow_glint"),
+		Cvar_VariableValue("r_snow_streak"), Cvar_VariableValue("r_snow_streakmax"));
+	{
+		cvar_t *motion = Cvar_FindVar("r_snow_motion"), *spin = Cvar_FindVar("r_snow_spin");
+		VectorCopy((motion ? motion->vec4 : vec3_origin), cbe->snow_motion);
+		VectorCopy((spin ? spin->vec4 : vec3_origin), cbe->snow_spin);
+		cbe->snow_motion[3] = Cvar_VariableValue("r_snow_px");
+		cbe->snow_spin[3] = Cvar_VariableValue("r_snow_vh");
 	}
 }
 
@@ -6510,7 +6521,7 @@ static void BE_RotateForEntity (const entity_t *fte_restrict e, const model_t *f
 #endif
 	memset(cbe->snow_settings, 0, sizeof(cbe->snow_settings));
 	if (mod && (!strcmp(mod->name, "models/christmas/flakes.iqm") || !strcmp(mod->name, "models/snow/flakes.iqm")))
-		VKBE_SnowUniforms(cbe->snow_settings);
+		VKBE_SnowUniforms(cbe);
 
 	/*ndr = (e->flags & RF_DEPTHHACK)?0.333:1;
 	if (ndr != shaderstate.rc.depthrange)

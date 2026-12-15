@@ -53,6 +53,11 @@ layout(std140, binding=0) uniform entityblock
 	mat4 m_taareprojfar;
 	vec4 e_taaparams;
 	vec4 e_taasize; // xy: the scene's size in pixels (GL's e_sourcesize there)
+#ifdef SNOW_MOTION
+	vec4 snow_style; // sparkle, glint, streak time and maximum pixels
+	vec4 snow_motion; // eye velocity, pixel size
+	vec4 snow_spin; // turn rate, view height in pixels
+#endif
 };
 #define W_USER
 #define e_lmscale (e_lmscales[0])

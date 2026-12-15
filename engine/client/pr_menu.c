@@ -954,7 +954,15 @@ void QCBUILTIN PF_CL_uploadimage (pubprogfuncs_t *prinst, struct globalvars_s *p
 			G_INT(OFS_RETURN) = 0;	//size isn't right. which means the pointer might be invalid too.
 		else
 		{
-			Image_Upload(tid, format, imgptr, palette, width, height, 1, RT_IMAGEFLAGS);
+			// The winter grids encode integer heights and coverage, not colour.
+			// Keep the render target's lookup flags, but skip sRGB conversion.
+			unsigned int flags = RT_IMAGEFLAGS;
+			if (qrenderer == QR_VULKAN && format == TF_RGBA32 && width == 128 &&
+				((height == 64 && !strcmp(imagename, "ftesurf_snowmask2_rt")) ||
+				 (height == 128 && (!strncmp(imagename, "ftesurf_snowpatch2_img", sizeof("ftesurf_snowpatch2_img")-1) ||
+				                    !strncmp(imagename, "ftesurf_snowlight_img", sizeof("ftesurf_snowlight_img")-1)))))
+				flags |= IF_NOSRGB;
+			Image_Upload(tid, format, imgptr, palette, width, height, 1, flags);
 			tid->width = width;
 			tid->height = height;
 			G_INT(OFS_RETURN) = 1;

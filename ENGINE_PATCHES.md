@@ -8,6 +8,14 @@
 
 **Verified.** NoDeploy, qcframes and five art and payload tests. Linux software GL on Kitsune: matched two, one and zero arcs to the released parts. Compared a frozen pose with arcs on, off and with tip sparks. Confirmed expiry, cleanup and the Effects slider. An instrumented four-link case filled but did not exceed the budget. The QC timer did not resolve a CPU cost. No hardware timing, Windows, Vulkan or live peer test.
 
+## Patch 2377 — Falling snow and deformable drifts on Vulkan (client engine and QC)
+
+**Problem.** Vulkan could show floor snow but not read the rolling height and visibility mask. It had no shader for snow that keeps the shape of a player's tracks.
+
+**Change.** Advertise `FTESURF_VK_SNOW2` on the active renderer. Bind the two texels per rolling cell and pass live wind, motion, glint and size controls to the flake vertices. Read pressure, height and lighting at the start grid, including shared edges. Keep those uploads linear and order vertex reads against reuploads. Rebind on renderer restart. Keep the old baked-mask and floor-only paths for older engines.
+
+**Verified.** Linux and Win64 cross-builds, QC, both snow ring formats and restart fixture. Compared OpenGL and Vulkan on Canals and Boreas with masking, indoor override and dry controls. Coast's matched walk left 54 stamps on each backend; disabling patches hid the trail and reenabling restored it. Vulkan core and synchronization validation with 4x MSAA and without MSAA. No Windows runtime test. This does not port the winter cap meshes.
+
 ## Patch 2376 — Point-filtered players and wall contact (client engine and QC)
 
 **Problem.** Ragdoll Man took the external skin path without the nearest flag. The recoloured Quake player had no mipmaps. The rendered boot could reach through the wall even with the joints in front of it. Cogs came from the chest and flew out of view.
