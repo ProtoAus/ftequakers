@@ -16,6 +16,14 @@
 
 **Verified.** NoDeploy, qcframes and five art and payload tests. Linux software GL on Kitsune: matched two, one and zero arcs to the released parts. Compared a frozen pose with arcs on, off and with tip sparks. Confirmed expiry, cleanup and the Effects slider. An instrumented four-link case filled but did not exceed the budget. The QC timer did not resolve a CPU cost. No hardware timing, Windows, Vulkan or live peer test.
 
+## Patch 2378 — Refresh Canals shader preparation (OpenGL game data)
+
+**Problem.** Only 55 of 144 old route entries matched active programs on bhop_canals. Current environment-map names and shadow variants compiled during play, sometimes six in one frame.
+
+**Change.** Refresh the route list from observed draws and late compiles, including shadow-off variants. Prioritize measured misses and leave early props to the separate prop pass. No renderer, graphics setting or deadline changes.
+
+**Verified.** Linux OpenGL, RTX 2080 SUPER, 1920x1200, 4x MSAA. One matched 162 s first traversal per arm and profile with identical seeded caches, only this data changed. With winter and shadow maps, 56 in-play compiles fell to zero and worst frame 742 to 76 ms. With Christmas off and default shadows, 39 fell to zero and 302 to 68 ms. Map load grew from 15.2 to 22.9 s and 14.9 to 22.4 s respectively. All 227 route entries compiled in the first profile, 225 in the second (two seasonal programs absent). Little margin under the 18 s route deadline. This trades loading time for smoother play, not a warm-cache speedup.
+
 ## Patch 2377 — Falling snow and deformable drifts on Vulkan (client engine and QC)
 
 **Problem.** Vulkan could show floor snow but not read the rolling height and visibility mask. It had no shader for snow that keeps the shape of a player's tracks.
