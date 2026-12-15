@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2372 — Ragdoll controls, impact carry and breakaway parts (client)
+
+**Problem.** Impact removed all velocity into the wall. The new robot had no impact expressions or mechanical debris. Model and crash controls still used Quake names and were scattered across the console and Settings.
+
+**Change.** Register `cl_ragdoll_*` and native aliases before config load. `ragdoll on` selects the built-in player. `hud_ragdoll` groups player, camera, effects and physics settings. Add a tunable fraction of up to 360 units/s into a traced wall, retaining the capped slide. The robot has two reaction visors per paint and a shared 96-piece cosmetic ring. Speed thresholds release existing elbow and knee joints rather than spawning extra bodies. Keep hats attached when hat fall is off. No changes to movement, network format or qcbuild.
+
+**Verified.** Linux m-rel, NoDeploy (only the two existing watchw warnings), frame, art and payload checks. Offline software GL: opened all four pages, clicked model and paint, stepped cogs and dragged the break threshold. Legacy and new names agreed. At 450 units/s into a wall the forward carries were 0/234/360 at 0/0.65/1. Visor flashed then recovered. A crash with reactions off kept the live paint; the other two showed X skins and drew 15 or 36 pieces then zero. Joint spans confirmed two, one or no releases. Checked a Santa hat, the crash view, clear and return to Stock. No live lobby, mounted Quake, hardware performance or Windows test.
+
 ## Patch 2368 — LateWarp timing, movement and Adaptive Sync headroom (OpenGL client)
 
 **Problem.** Late look began compositing at the scheduled swap deadline. Swap-block measurement included the composite. Affine interpolation and integer cell coordinates introduced projection error. The independent presenter could reuse a stale time on re-entry, had separate movement and range controls, and could not use the pipeline HUD's Adaptive Sync signal with the HUD closed.

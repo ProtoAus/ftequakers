@@ -1374,7 +1374,7 @@ static void QDECL World_Box3D_RagEnableJoint(rbejoint_t *joint, qboolean enabled
 {
 	//Box3D has no dJointEnable/Disable toggle.  A disabled joint = no constraint, so DESTROY it (the doll's
 	//`enabled 0` / a runtime disable both mean "stop constraining").  Re-enabling can't recreate it (we hold
-	//no cached info) - acceptable: death ragdolls keep every joint enabled for their whole (short) life.
+	//no cached info). Ragdoll Man only releases joints on a new crash, never on the live pose.
 	if (!enabled && joint->joint)
 	{
 		b3DestroyJoint(b3LoadJointId((uint64_t)(uintptr_t)joint->joint), true);
