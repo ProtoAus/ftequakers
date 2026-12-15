@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2368 — LateWarp timing, movement and Adaptive Sync headroom (OpenGL client)
+
+**Problem.** Late look began compositing at the scheduled swap deadline. Swap-block measurement included the composite. Affine interpolation and integer cell coordinates introduced projection error. The independent presenter could reuse a stale time on re-entry, had separate movement and range controls, and could not use the pipeline HUD's Adaptive Sync signal with the HUD closed.
+
+**Change.** Budget the late read and composite inside the hold, then wait out any remaining time. Measure the swap itself. Divide homogeneous coordinates per fragment. Mode 2 uses full-range rotation and depth-aware translation (30 degrees, 1024 units); no translation at rest or in paused or slow practice. Retire r_latewarp_max, r_latewarp_pos and r_latewarp_posmax. The existing recorded-run latch remains. Wait for a completed first set; budget drawing against the previous swap. Publish a coherent statistics snapshot. A negative r_latewarp_cap (default -20) uses one Wayland output with variable-rate presentation feedback or driver-enabled VRR. Cap the presenter and lower the effective game ceiling if needed, without writing cl_maxfps or bypassing its floor. Keep lower game caps. No inferred cap on unknown or fixed refresh; 0 disables it, positive is presenter-only. The Graphics panel can select presets live.
+
+**Verified.** Linux build and Wayland EGL on an RTX 2080 SUPER. At 1080p, 340 FPS, mode 1 found late mouse events on 999 of 1140 frames, sampling 2.53 ms after capture began and 33 us before swap on average. At 150/300/600 the corresponding capture-to-read times were 2.68/2.44/1.48 ms. Deadlines can still slip, particularly at 600. Two 340 FPS Canals samples averaged 2.941 ms per swap in their last 128 frames. A moving 150 FPS scene used multiple presentations per frame; translation stopped during pause and half speed, then resumed. Forced simultaneous 30 degree and 1024 unit changes reached both bounds; large disocclusions still stretch the scene edges. Real panel clicks changed modes and cap. The headless output reported unknown VRR and left automatic pacing off. tools/test_latewarp_pacing.py checks projection, deadlines, mocked VRR and movement; test_latewarp2_handoff.py checks handoffs. Win64 syntax only. No physical scanout, input-to-photon or real VRR measurement.
+
 ## Patch 2366 — Keep off-camera walls in Vulkan sun shadows (client)
 
 **Problem.** In bhop_canals a bright rectangle appeared above the red tool cabinet as the camera turned. Only the nearest cascade could use opaque world geometry outside the camera view.

@@ -40,6 +40,7 @@ kwin unstable protocools:
 
 #include "quakedef.h"
 #include "gl_waylandvrr.h"
+#include "r_latewarp.h"
 #if defined(GLQUAKE) && defined(USE_EGL)
 #include "gl_draw.h"
 #endif
@@ -469,7 +470,8 @@ static struct wdisplay_s
 	struct wp_presentation_feedback *feedback[32];	//outstanding, so a teardown can destroy them
 	uint32_t presentation_version;
 	pipelinevrr_t vrr_feedback;
-	double vrr_feedback_time;
+	double vrr_feedback_time, vrr_nextfeedback;
+	float vrr_maxhz;	//presentation-time v3: variable_rate describes the fastest refresh, even without wl_output.mode
 #ifdef WL_DRM_VRR
 	qboolean vrr_output_overflow, vrr_drm_overflow;
 	struct wldrm_s
@@ -627,6 +629,8 @@ static void WL_InvalidateVRR(void)
 {
 	w.vrr_feedback = PIPELINE_VRR_UNKNOWN;
 	w.vrr_feedback_time = Sys_DoubleTime();
+	w.vrr_nextfeedback = 0;
+	w.vrr_maxhz = 0;
 #ifdef WL_DRM_VRR
 	w.vrr_nextprobe = 0;
 #endif
@@ -712,15 +716,18 @@ static void WL_feedback_presented(void *data, struct wp_presentation_feedback *f
 			// wp_presentation_feedback.kind (v3): fixed_rate 0x10, variable_rate 0x20.
 			unsigned int rate = w.presentation_version >= 3 && refresh ? flags & (0x10 | 0x20) : 0;
 			w.vrr_feedback = rate == 0x20 ? PIPELINE_VRR_ACTIVE : rate == 0x10 ? PIPELINE_VRR_FIXED : PIPELINE_VRR_UNKNOWN;
+			w.vrr_maxhz = rate == 0x20 ? 1e9 / refresh : 0;
 			w.vrr_feedback_time = stamp;
 		}
-		R_PipelineHud_Presented((unsigned int)(uintptr_t)data, stamp, refresh / 1e9, flags);
+		if (data)	//a standalone rate probe has no corresponding HUD frame
+			R_PipelineHud_Presented((unsigned int)(uintptr_t)data, stamp, refresh / 1e9, flags);
 	}
 	WL_FeedbackDone(fb);
 }
 static void WL_feedback_discarded(void *data, struct wp_presentation_feedback *fb)
 {
-	R_PipelineHud_Discarded((unsigned int)(uintptr_t)data);
+	if (data)
+		R_PipelineHud_Discarded((unsigned int)(uintptr_t)data);
 	WL_FeedbackDone(fb);
 }
 static const struct
@@ -730,11 +737,11 @@ static const struct
 	void (*discarded)(void *data, struct wp_presentation_feedback *fb);
 } feedback_listener = {WL_feedback_sync_output, WL_feedback_presented, WL_feedback_discarded};
 //before the swap: the next commit's feedback, tagged with the frame
-static void WL_AskFeedbackFor(unsigned int frame)
+static void WL_AskFeedbackFor(unsigned int frame, qboolean probe)
 {
 	struct wp_presentation_feedback *fb;
 	int i;
-	if (!w.presentation || !w.surface || !R_PipelineHud_Active())
+	if (!w.presentation || !w.surface || (!probe && !R_PipelineHud_Active()))
 		return;
 	pthread_mutex_lock(&wl_feedbacklock);
 	for (i = 0; i < countof(w.feedback) && w.feedback[i]; i++)
@@ -752,7 +759,7 @@ static void WL_AskFeedbackFor(unsigned int frame)
 }
 static void WL_AskFeedback(void)
 {
-	WL_AskFeedbackFor(R_PipelineHud_Frame());
+	WL_AskFeedbackFor(R_PipelineHud_Frame(), false);
 }
 /*FTESurf Patch 2204: the Vulkan renderer's (vk_init.c VK_DoPresent), just before vkQueuePresentKHR: the driver's commit
   on our wl_surface is the next one, so the feedback is that frame's. frame: the HUD's tag stored when it was submitted
@@ -760,10 +767,10 @@ static void WL_AskFeedback(void)
 void WL_PipelineHud_VKFeedback(unsigned int frame)
 {
 	if (qrenderer == QR_VULKAN && frame)
-		WL_AskFeedbackFor(frame);
+		WL_AskFeedbackFor(frame, false);
 }
 #ifdef WL_DRM_VRR
-// Bind only for an active HUD. The compositor lends a query fd, not a display lease.
+// Bind only for an active HUD or adaptive pacing. The compositor lends a query fd, not a display lease.
 static void WL_DrmFd(void *data, struct wl_proxy *proxy, int32_t fd)
 {
 	struct wldrm_s *dev = data;
@@ -892,11 +899,21 @@ static void WL_PipelineVRR(const struct wloutput_s *output)
 {
 	pipelineinfo.vrr = PIPELINE_VRR_UNKNOWN;
 	pipelineinfo.vrroutput[0] = 0;
-	if (R_PipelineHud_Active())
+	qboolean adaptive = latewarp2_active && LateWarp2_Cap() < 0;
+	if (R_PipelineHud_Active() || adaptive)
 	{
 		double now = Sys_DoubleTime();
-		if (w.vrr_feedback != PIPELINE_VRR_UNKNOWN && now - w.vrr_feedback_time < 0.75)
+		// P2368: main thread only. The next commit is a presenter swap, not this render's HUD frame.
+		if (adaptive && output && w.presentation_version >= 3 && now >= w.vrr_nextfeedback)
+		{
+			w.vrr_nextfeedback = now + 0.2;
+			WL_AskFeedbackFor(0, true);
+		}
+		if ((!adaptive || output) && w.vrr_feedback != PIPELINE_VRR_UNKNOWN && now - w.vrr_feedback_time < 0.75)
+		{
 			pipelineinfo.vrr = w.vrr_feedback;
+			if (w.vrr_maxhz > 0) pipelineinfo.outputhz = w.vrr_maxhz;
+		}
 #ifdef WL_DRM_VRR
 		else if (output && output->name[0] && !w.vrr_output_overflow && !w.vrr_drm_overflow)
 		{

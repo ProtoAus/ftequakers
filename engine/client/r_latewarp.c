@@ -6,17 +6,19 @@
 #include "r_latewarp.h"
 
 static void QDECL LW_Changed(struct cvar_s *var, char *oldvalue);	//FTESurf Patch 2319
-static cvar_t r_latewarp = CVARFCD("r_latewarp", "0", CVAR_ARCHIVE|CVAR_NOTFROMSERVER, LW_Changed, "OpenGL only. Re-reads the mouse just before showing each frame to cut view lag; display only. 0 off, 1 on, 2 (Wayland) show frames at the display refresh rate. During a timed run the value the run started with stays in force: a change applies from your next run.");
-static cvar_t r_latewarp_max = CVARFD("r_latewarp_max", "6", CVAR_ARCHIVE|CVAR_NOTFROMSERVER, "Largest view turn in degrees r_latewarp applies in one frame.");
+static cvar_t r_latewarp = CVARFCD("r_latewarp", "0", CVAR_ARCHIVE|CVAR_NOTFROMSERVER, LW_Changed, "OpenGL: 0 off, 1 turn to the newest mouse input before swapping, 2 also follow movement and present independently on Wayland (1 elsewhere). Display only. Changes during a recorded run apply next run.");
+// P2368: use the full supported reprojection range. These are also the values declared in recordings.
+#define LW_MAX_TURN 30.f
+#define LW_MAX_MOVE 1024.f
 static cvar_t r_latewarp_overscan = CVARFD("r_latewarp_overscan", "0", CVAR_ARCHIVE|CVAR_NOTFROMSERVER,
 	"Mode 2 (Wayland OpenGL): render this percent of the screen's width/height extra on EACH edge (0-25). The visible FOV and HUD stay the same. More margin reduces edge smearing but costs GPU time.");
 static cvar_t r_latewarp_viewmodel = CVARFD("r_latewarp_viewmodel", "1", CVAR_ARCHIVE|CVAR_NOTFROMSERVER, "With r_latewarp, 1 keeps your weapon in place while the world turns, 0 turns everything.");
 static cvar_t r_latewarp_debugspin = CVARFD("r_latewarp_debugspin", "0", CVAR_NOTFROMSERVER, "Testing: degrees per second of fake view turn for r_latewarp 2.");
-static cvar_t r_latewarp_vsync = CVARFD("r_latewarp_vsync", "1", CVAR_ARCHIVE|CVAR_NOTFROMSERVER, "For r_latewarp 2: 1 show a picture each display refresh, 0 do not wait. Applied when it starts.");
-static cvar_t r_latewarp_cap = CVARFD("r_latewarp_cap", "0", CVAR_ARCHIVE|CVAR_NOTFROMSERVER,
-	"Mode 2 (Wayland OpenGL): maximum presenter FPS, independent of cl_maxfps. 0 disables this cap. "
-	"Use with r_latewarp_vsync 0 to pace by this cap alone; with 1, also wait for the compositor. Changes live.");
-void (*latewarp2_stats)(void);	//gl_latewarp2.c's presenter figures, once it has run
+static cvar_t r_latewarp_vsync = CVARFD("r_latewarp_vsync", "1", CVAR_ARCHIVE|CVAR_NOTFROMSERVER, "Mode 2: wait for compositor frame callbacks unless adaptive pacing is active. 0 skips the wait.");
+static cvar_t r_latewarp_cap = CVARFD("r_latewarp_cap", "-20", CVAR_ARCHIVE|CVAR_NOTFROMSERVER,
+	"Mode 2: negative leaves this much headroom on a detected Adaptive Sync display (-20 at 360 Hz = 340 FPS). "
+	"Keeps a lower cl_maxfps. 0 disables the cap. Positive sets a fixed presenter-only cap. See r_latewarp_stats.");
+void (*latewarp2_stats)(qboolean reset);	//gl_latewarp2.c's presenter figures, once it has run
 void (*latewarp2_shot)(const char *name);
 qboolean latewarp2_active;
 static void LW_Shot_f(void)
@@ -33,10 +35,8 @@ static void LW_Shot_f(void)
 		Q_snprintfz(name, sizeof(name), "screenshots/latewarp2_%u.png", (unsigned int)(Sys_DoubleTime()*1000));
 	latewarp2_shot(name);
 }
-static cvar_t r_latewarp_pos = CVARFD("r_latewarp_pos", "0", CVAR_ARCHIVE|CVAR_NOTFROMSERVER, "Experimental: r_latewarp 2 also shifts the picture to follow your movement between frames. 0 off, 1 on.");
-static cvar_t r_latewarp_posmax = CVARFD("r_latewarp_posmax", "64", CVAR_ARCHIVE|CVAR_NOTFROMSERVER, "Farthest in units r_latewarp_pos moves the view past the last frame.");
-static cvar_t r_latewarp_posgrid = CVARFD("r_latewarp_posgrid", "8", CVAR_ARCHIVE|CVAR_NOTFROMSERVER, "Detail of r_latewarp_pos in pixels per point, from 2 to 32. Smaller is more exact but slower.");
-static cvar_t r_latewarp_debugmove = CVARFD("r_latewarp_debugmove", "", CVAR_NOTFROMSERVER, "Testing: fixed offset as x y z units for r_latewarp_pos.");
+static cvar_t r_latewarp_posgrid = CVARFD("r_latewarp_posgrid", "8", CVAR_ARCHIVE|CVAR_NOTFROMSERVER, "Mode 2: depth mesh spacing in pixels, 2 to 32. Smaller is more exact but slower.");
+static cvar_t r_latewarp_debugmove = CVARFD("r_latewarp_debugmove", "", CVAR_NOTFROMSERVER, "Testing: fixed mode 2 eye offset in x y z units.");
 static cvar_t r_latewarp_debugturn = CVARFD("r_latewarp_debugturn", "", CVAR_NOTFROMSERVER, "Testing: extra view turn as yaw pitch degrees added to every frame. Empty for none.");
 
 void (*latewarp_pumpinput)(void);
@@ -44,14 +44,12 @@ extern unsigned int r2d_be_flags;
 float r_latewarp_params[4];	//Patch 2278: SP_E_LATEWARP, the composite's x: the viewmodel's depth limit (0: hold nothing)
 #define LW_CVARGROUP "Graphical Nicaties"	//renderer.c's GRAPHICALNICETIES
 
-#define LW_GX 32	//the warp mesh: a homography is smooth, so 32x18 affine cells stay well under a pixel from exact
-#define LW_GY 18
-#define LW_NV ((LW_GX+1)*(LW_GY+1))
+#define LW_NV 4	//P2368: a single quad. Divide AFTER interpolation, at each pixel.
 static vecV_t	lw_xyz[LW_NV];
 static vec2_t	lw_st[LW_NV];
 static vec2_t	lw_lmst[LW_NV];
 static avec4_t	lw_rgba[LW_NV];
-static index_t	lw_idx[LW_GX*LW_GY*6];
+static index_t	lw_idx[] = {0,1,3, 0,3,2};
 static mesh_t	lw_mesh;
 
 static struct
@@ -79,7 +77,8 @@ static struct
 	double sumus, maxus;	//the composite's mouse read to the swap call
 	unsigned int timed;
 	double sumbegin, sumswap;	//how much newer the warp's mouse read is than the frame's own (lower bounds)
-	unsigned int ages, swapages;
+	unsigned int ages, swapages, paced;
+	double sumlate, maxlate;
 } lwstats;
 
 static const char *lw_whynames[LW_NUMWHY] =
@@ -105,8 +104,8 @@ static qboolean LW_RunRecording(void)
   that run's csprogs acknowledged writing it into the .view header (the latewarp_runack global, which only CSQC can set:
   the engine clears it at every run edge, an old csprogs has none). A change mid-run takes effect at the next run.*/
 static cvar_t r_latewarp_runmode = CVARFD("r_latewarp_runmode", "0", CVAR_NOSET|CVAR_NOTFROMSERVER, "Set by the game; leave it alone. The r_latewarp value when the recorded run started.");
-static cvar_t r_latewarp_runmax = CVARFD("r_latewarp_runmax", "0", CVAR_NOSET|CVAR_NOTFROMSERVER, "Set by the game; leave it alone. The r_latewarp_max value when the recorded run started.");
-static cvar_t r_latewarp_runpos = CVARFD("r_latewarp_runpos", "0", CVAR_NOSET|CVAR_NOTFROMSERVER, "Set by the game; leave it alone. Whether r_latewarp_pos was on when the recorded run started.");
+static cvar_t r_latewarp_runmax = CVARFD("r_latewarp_runmax", "0", CVAR_NOSET|CVAR_NOTFROMSERVER, "Set by the game; leave it alone. Maximum late turn declared for this run, in degrees.");
+static cvar_t r_latewarp_runpos = CVARFD("r_latewarp_runpos", "0", CVAR_NOSET|CVAR_NOTFROMSERVER, "Set by the game; leave it alone. Whether this run declares positional reprojection.");
 static struct
 {
 	qboolean recording;		//the stat, as of the last latch
@@ -143,11 +142,11 @@ static int LW_Mode(void)
 }
 static float LW_Max(void)
 {
-	return lwrun.recording ? lwrun.max : bound(0, r_latewarp_max.value, 30);
+	return lwrun.recording ? lwrun.max : LW_MAX_TURN;
 }
 static qboolean LW_Pos(void)
 {
-	return LW_Mode() == 2 && (lwrun.recording ? lwrun.pos : !!r_latewarp_pos.ival);
+	return LW_Mode() == 2;
 }
 void LateWarp_JournalTuple(int *mode, float *maxdeg, int *positional)
 {
@@ -173,8 +172,8 @@ void LateWarp_RunLatch(void)
 		float *ack = LW_AckPtr();
 		lwrun.jquiet = false;
 		lwrun.mode = bound(0, r_latewarp.ival, 2);
-		lwrun.max = bound(0, r_latewarp_max.value, 30);
-		lwrun.pos = lwrun.mode == 2 && r_latewarp_pos.ival;
+		lwrun.max = lwrun.mode ? LW_MAX_TURN : 0;
+		lwrun.pos = lwrun.mode == 2;
 		Cvar_ForceSet(&r_latewarp_runmode, va("%i", lwrun.mode));
 		Cvar_ForceSet(&r_latewarp_runmax, va("%g", lwrun.max));
 		Cvar_ForceSet(&r_latewarp_runpos, va("%i", lwrun.pos));
@@ -274,8 +273,7 @@ const char *LateWarp_WhyName(latewarp_why_t why)
 {
 	return (why >= 0 && why < LW_NUMWHY) ? lw_whynames[why] : "?";
 }
-/*FTESurf Patch 1928: may r_latewarp 2's presenter run this refresh? P1914's gates plus the SERVER's cheat flag (the one
-  every cheat-only cvar reads, set from serverinfo *cheats or a single-player game), never in a demo or spectating.*/
+// The presenter follows the ordinary frame gates, never in a demo or spectating.
 latewarp_why_t LateWarp2_Gate(qboolean supported)
 {
 	latewarp_why_t why;
@@ -294,12 +292,40 @@ int LateWarp2_SwapInterval(void)
 }
 int LateWarp2_Cap(void)
 {
-	return max(0, r_latewarp_cap.ival);
+	return r_latewarp_cap.ival;
+}
+// Main thread only. A negative setting follows exactly one output; no inference from FPS or vid_vsync.
+int LateWarp2_AutoCap(void)
+{
+	int hz = (int)(pipelineinfo.outputhz + 0.5f), offset = LateWarp2_Cap();
+	if (offset >= 0 || (pipelineinfo.vrr != PIPELINE_VRR_ACTIVE && pipelineinfo.vrr != PIPELINE_VRR_ENABLED))
+		return 0;
+	return hz + offset >= 10 ? hz + offset : 0;
+}
+float LateWarp_RenderFPS(float fps)
+{
+	int cap = latewarp2_active ? LateWarp2_AutoCap() : 0;
+	return cap && (fps <= 0 || fps > cap) ? cap : fps;
+}
+// The graphics panel can select only these settings, and only during a local action (pr_csqc.c).
+qboolean LateWarp_MenuSet(int cap, float value)
+{
+	if (cap ? (value != -20 && value != -10 && value != 0) : (value != 0 && value != 1 && value != 2))
+		return false;
+	Cvar_SetValue(cap ? &r_latewarp_cap : &r_latewarp, value);
+	return true;
 }
 int LateWarp2_Overscan(void)
 {
 	return LW_Mode() == 2 ? bound(0, r_latewarp_overscan.ival, 25) : 0;
 }
+// A paused body can retain its full simvel. Wall time is not game time in slow practice, either.
+static qboolean LW_MovingClock(const playerview_t *pv)
+{
+	return !cl.paused && cl.gamespeed == 1 && pv->pmovetype != PM_FREEZE &&
+		!pv->statsf[STAT_FS_TASPAUSE] && pv->statsf[STAT_FS_TIMESCALE] == 1;
+}
+
 /*What the presenter needs of this frame, taken on the main thread before the swap. The angles here are the SIMULATED ones
   the frame was drawn at; the presenter's display angles are never written back anywhere.*/
 void LateWarp_Snapshot(latewarp_snap_t *snap)
@@ -310,8 +336,7 @@ void LateWarp_Snapshot(latewarp_snap_t *snap)
 	snap->maxdeg = LW_Max();
 	snap->spin = LW_TestsAllowed() ? r_latewarp_debugspin.value : 0;
 	snap->viewmodel = !!r_latewarp_viewmodel.ival;
-	snap->pos = LW_Pos();	//Patch 1937 (latched during a run, Patch 1938)
-	snap->posmax = bound(0, r_latewarp_posmax.value, 1024);
+	snap->posmax = LW_MAX_MOVE;
 	snap->posgrid = bound(2, r_latewarp_posgrid.ival, 32);
 	VectorClear(snap->debugmove);
 	if (*r_latewarp_debugmove.string && LW_TestsAllowed())
@@ -328,8 +353,12 @@ void LateWarp_Snapshot(latewarp_snap_t *snap)
 	snap->viewpitch = pv->viewangles[PITCH];
 	snap->minpitch = cl.minpitch;
 	snap->maxpitch = cl.maxpitch;
-	snap->warp = LW_Mode() == 2 && LW_PlayersAngles(lw.angles) == LW_WARPED &&	//Patch 1938: declared, or nothing turns
-		LateWarp_ViewCheck(lw.view, lw.angles) && IN_LateWarp_LookScale(0, &snap->yawpercount, &snap->pitchpercount);
+	// P2368: translation must pass the same declaration and camera checks as rotation. It needs no mouse.
+	if (LW_Mode() == 2 && LW_PlayersAngles(lw.angles) == LW_WARPED && LateWarp_ViewCheck(lw.view, lw.angles))
+	{
+		snap->pos = LW_Pos() && LW_MovingClock(pv);
+		snap->warp = IN_LateWarp_LookScale(0, &snap->yawpercount, &snap->pitchpercount);
+	}
 }
 //(P1914 review) a frame that never reached its composite (an error out of it): forget it
 void LateWarp_FrameAbort(void)
@@ -512,6 +541,7 @@ static latewarp_why_t LW_ComputeWarp(float *H)
 
 	if (Key_Dest_Has(~kdm_game) || Key_MouseShouldBeFree())
 		return LW_INPUTFREE;	//(P1914 review) the cheap answers first: no window-system read with a menu or console up
+	lw.tpeek = Sys_DoubleTime();
 	if (latewarp_pumpinput)
 		latewarp_pumpinput();
 	why = IN_LateWarp_PendingLook(0, &dpitch, &dyaw, &events);
@@ -538,8 +568,6 @@ static latewarp_why_t LW_ComputeWarp(float *H)
 	maxdeg = LW_Max();
 	if (mag > maxdeg)
 	{
-		if (!maxdeg)
-			return LW_WARPED;
 		dpitch *= maxdeg / mag;
 		dyaw *= maxdeg / mag;
 		lwstats.clamped++;
@@ -557,50 +585,31 @@ static latewarp_why_t LW_ComputeWarp(float *H)
 
 static void LW_BuildMesh(const float *H, qboolean flipt)
 {
-	int i, j, v;
+	static const float identity[] = {1,0,0, 0,1,0, 0,0,1};
 	const vrect_t *vr = &lw.vrect;
-	float W = vid.width, Hh = vid.height;
-	index_t *idx = lw_idx;
-
-	for (j = 0, v = 0; j <= LW_GY; j++)
+	float sx = 0.5f * vr->width / vid.width, sy = -0.5f * vr->height / vid.height;
+	float cx = (float)vr->x / vid.width + sx, cy = (float)vr->y / vid.height - sy;
+	int v;
+	if (!H) H = identity;
+	if (flipt) { cy = 1 - cy; sy = -sy; }
+	// tc0 = centre + scale * NDC. Express H's last row in tc0 so the shader can recover the denominator.
+	r_latewarp_params[1] = H[6] / sx;
+	r_latewarp_params[2] = H[7] / sy;
+	r_latewarp_params[3] = H[8] - cx * r_latewarp_params[1] - cy * r_latewarp_params[2];
+	for (v = 0; v < LW_NV; v++)
 	{
-		for (i = 0; i <= LW_GX; i++, v++)
-		{
-			float nx = 2.f*i/LW_GX - 1, ny = 1 - 2.f*j/LW_GY;
-			float x = vr->x + vr->width*i/LW_GX, y = vr->y + vr->height*j/LW_GY;
-			float sx = nx, sy = ny, px, py;
-			if (H)
-			{
-				float hx = H[0]*nx + H[1]*ny + H[2];
-				float hy = H[3]*nx + H[4]*ny + H[5];
-				float hz = H[6]*nx + H[7]*ny + H[8];
-				if (hz < 1e-3f)
-					hz = 1e-3f;	//behind the drawn camera: only past r_latewarp_max's 30 at extreme fovs; the clamp below holds it
-				sx = bound(-3, hx / hz, 3);
-				sy = bound(-3, hy / hz, 3);
-			}
-			px = vr->x + (sx + 1) * 0.5f * vr->width;
-			py = vr->y + (1 - sy) * 0.5f * vr->height;
-			Vector4Set(lw_xyz[v], x, y, 0, 1);
-			lw_st[v][0] = px / W;
-			lw_st[v][1] = flipt ? 1 - py / Hh : py / Hh;
-			lw_lmst[v][0] = x / W;
-			lw_lmst[v][1] = flipt ? 1 - y / Hh : y / Hh;
-			Vector4Set(lw_rgba[v], 1, 1, 1, 1);
-		}
-	}
-	for (j = 0; j < LW_GY; j++)
-	{
-		for (i = 0; i < LW_GX; i++)
-		{
-			index_t a = j*(LW_GX+1) + i, b = a + 1, c = a + (LW_GX+1), d = c + 1;
-			*idx++ = a; *idx++ = b; *idx++ = d;
-			*idx++ = a; *idx++ = d; *idx++ = c;
-		}
+		float nx = (v & 1) ? 1 : -1, ny = (v & 2) ? -1 : 1;
+		float z = H[6]*nx + H[7]*ny + H[8];
+		Vector4Set(lw_xyz[v], vr->x + (v & 1)*vr->width, vr->y + (v >> 1)*vr->height, 0, 1);
+		lw_st[v][0] = cx*z + sx*(H[0]*nx + H[1]*ny + H[2]);
+		lw_st[v][1] = cy*z + sy*(H[3]*nx + H[4]*ny + H[5]);
+		lw_lmst[v][0] = cx + sx*nx;
+		lw_lmst[v][1] = cy + sy*ny;
+		Vector4Set(lw_rgba[v], 1, 1, 1, 1);
 	}
 	memset(&lw_mesh, 0, sizeof(lw_mesh));
 	lw_mesh.numvertexes = LW_NV;
-	lw_mesh.numindexes = idx - lw_idx;
+	lw_mesh.numindexes = countof(lw_idx);
 	lw_mesh.xyz_array = lw_xyz;
 	lw_mesh.st_array = lw_st;
 	lw_mesh.lmst_array[0] = lw_lmst;
@@ -618,7 +627,6 @@ void LateWarp_DrawComposite(texid_t scene, texid_t scenedepth, texid_t hud, qboo
 	if (!lw.capturing)
 		return;
 
-	lw.tpeek = Sys_DoubleTime();
 	if (lw.scenedrawn && TEXVALID(scene))
 	{
 		extern texid_t r_whiteimage;	//gl_shader.c: depth 1 everywhere, so nothing reads as the viewmodel
@@ -668,17 +676,26 @@ void LateWarp_DrawComposite(texid_t scene, texid_t scenedepth, texid_t hud, qboo
 		R2D_Flush();
 }
 
-//just before the swap
-void LateWarp_FrameEnd(void)
+void LateWarp_FrameEnd(double now, double target)
 {
 	if (!lw.capturing)
+	{
+		lw.tlastswap = 0;	//also covers a mode 2 publish: not a mode 1 swap
 		return;
+	}
 	lw.capturing = false;
 	lwstats.frames++;
 	lwstats.why[lw.why]++;
 	if (lw.why == LW_WARPED)
 	{
-		double now = Sys_DoubleTime(), us = (now - lw.tpeek) * 1e6;
+		double us = (now - lw.tpeek) * 1e6;
+		if (target > 0)
+		{
+			double late = (now - target) * 1e6;
+			lwstats.paced++;
+			lwstats.sumlate += late;
+			if (late > lwstats.maxlate) lwstats.maxlate = late;
+		}
 		lwstats.timed++;
 		lwstats.sumus += us;
 		if (us > lwstats.maxus)
@@ -704,10 +721,14 @@ static void LW_Stats_f(void)
 	{
 		memset(&lwstats, 0, sizeof(lwstats));
 		lwstats.since = Sys_DoubleTime();
+		if (latewarp2_stats) latewarp2_stats(true);
 		Con_Printf("r_latewarp_stats: reset\n");
 		return;
 	}
-	Con_Printf("r_latewarp %s: %u frames in %.1f s\n", r_latewarp.ival ? "on" : "off", lwstats.frames, secs);
+	if (latewarp2_active)
+		Con_Printf("r_latewarp %i: presenting independently\n", r_latewarp.ival);
+	else
+		Con_Printf("r_latewarp %i: %u synchronous frames in %.1f s\n", r_latewarp.ival, lwstats.frames, secs);
 	{	//Patch 1938
 		unsigned int restamped;
 		double restampmax;
@@ -716,24 +737,30 @@ static void LW_Stats_f(void)
 			lwrun.recording ? (LW_Acked() ? " (latched for this run, declared)" : " (this run is not declared: unwarped)") : "",
 			IN_JournalNegativeDt(), restamped, restampmax * 1000);
 	}
+	if (latewarp2_active && latewarp2_stats)
+	{
+		latewarp2_stats(false);
+		return;
+	}
 	for (i = 0; i < LW_NUMWHY; i++)
 		if (lwstats.why[i])
 			Con_Printf("  %-34s %u\n", lw_whynames[i], lwstats.why[i]);
 	Con_Printf("  turned %u (clamped %u): mean %.3f deg, max %.3f deg\n", lwstats.turned, lwstats.clamped,
 		lwstats.turned ? lwstats.sumdeg / lwstats.turned : 0, lwstats.maxdeg);
 	Con_Printf("  late input found on %u frames, %u events\n", lwstats.pumpedframes, lwstats.events);
+	if (lwstats.paced)
+		Con_Printf("  swap start vs target: mean %+.1f us, max late %.1f us (%u paced)\n", lwstats.sumlate / lwstats.paced, lwstats.maxlate, lwstats.paced);
 	Con_Printf("  mouse read to swap: mean %.0f us, max %.0f us\n", lwstats.timed ? lwstats.sumus / lwstats.timed : 0, lwstats.maxus);
 	Con_Printf("  mouse read newer than the frame's own by at least: %.2f ms since the frame began, %.2f ms since the previous swap\n",
 		lwstats.ages ? 1000 * lwstats.sumbegin / lwstats.ages : 0, lwstats.swapages ? 1000 * lwstats.sumswap / lwstats.swapages : 0);
 	Con_Printf("  pump: %s\n", latewarp_pumpinput ? "yes" : "none (this video driver: only input already queued)");
 	if (latewarp2_stats)
-		latewarp2_stats();	//Patch 1928
+		latewarp2_stats(false);	//Patch 1928
 }
 
 void LateWarp_Init(void)
 {
 	Cvar_Register(&r_latewarp, LW_CVARGROUP);
-	Cvar_Register(&r_latewarp_max, LW_CVARGROUP);
 	Cvar_Register(&r_latewarp_overscan, LW_CVARGROUP);
 	Cvar_Register(&r_latewarp_viewmodel, LW_CVARGROUP);
 	Cvar_Register(&r_latewarp_debugturn, LW_CVARGROUP);
@@ -743,8 +770,6 @@ void LateWarp_Init(void)
 	Cvar_Register(&r_latewarp_runmode, LW_CVARGROUP);	//Patch 1938
 	Cvar_Register(&r_latewarp_runmax, LW_CVARGROUP);
 	Cvar_Register(&r_latewarp_runpos, LW_CVARGROUP);
-	Cvar_Register(&r_latewarp_pos, LW_CVARGROUP);	//Patch 1937
-	Cvar_Register(&r_latewarp_posmax, LW_CVARGROUP);
 	Cvar_Register(&r_latewarp_posgrid, LW_CVARGROUP);
 	Cvar_Register(&r_latewarp_debugmove, LW_CVARGROUP);
 	Cmd_AddCommandD("r_latewarp_shot", LW_Shot_f, "Save the next picture r_latewarp 2 shows to a file. Optional name: <file>.");

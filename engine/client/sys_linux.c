@@ -720,7 +720,7 @@ static double g_pred_ring[PRED_RING];
 static int g_pred_head, g_pred_count;
 static double g_pred_start, g_pred_target, g_pred_laststart, g_pred_ontime;
 static qboolean g_pred_stale;
-static double g_swap_ring[SWAP_RING], g_preswap_t;
+static double g_swap_ring[SWAP_RING];
 static int g_swap_head, g_swap_count;
 static qboolean g_swap_blocks;
 qboolean Sys_FramePacePredictActive(void)
@@ -811,10 +811,12 @@ double Sys_FramePacePredictDelay(double fps)
 	g_pred_target = target;
 	return 0;
 }
-void Sys_FramePacePresent(void)
+// P2368: GL owns the hold, so the late composite can finish on this deadline.
+double Sys_FramePacePresentTarget(void)
 {
 	extern cvar_t cl_maxfps;
-	double fps = CL_MaxFPSFloor(cl_maxfps.value), now, slot, target;
+	extern float LateWarp_RenderFPS(float fps);
+	double fps = CL_MaxFPSFloor(LateWarp_RenderFPS(cl_maxfps.value)), now, slot, target = 0;
 	if (sys_framepacing.ival == 5)
 	{
 		g_pred_stale = false;
@@ -826,12 +828,9 @@ void Sys_FramePacePresent(void)
 			g_pred_head = (g_pred_head + 1) % PRED_RING;
 			if (g_pred_count < PRED_RING)
 				g_pred_count++;
-			if (g_pred_target >= now)
-			{
-				g_pred_ontime = g_pred_target;
-				if (g_pred_target > now)
-					Sys_FramePacedWait(g_pred_target - now);
-			}
+			target = g_pred_target;
+			if (target >= now)
+				g_pred_ontime = target;
 			g_pred_start = 0;
 		}
 	}
@@ -845,14 +844,11 @@ void Sys_FramePacePresent(void)
 		}
 		slot   = floor((now - g_present_base) / g_present_interval) + 1.0;
 		target = g_present_base + slot * g_present_interval;
-		if (target > now)
-			Sys_FramePacedWait(target - now);
 	}
-	g_preswap_t = Sys_DoubleTime();
+	return target;
 }
-void Sys_FramePace_RecordPresent(void)
+void Sys_FramePace_RecordPresent(double swapstart, double now)
 {
-	double now = Sys_DoubleTime();
 	if (g_last_present_t > 0)
 	{
 		g_present_ring[g_present_head] = now - g_last_present_t;
@@ -861,16 +857,15 @@ void Sys_FramePace_RecordPresent(void)
 			g_present_count++;
 	}
 	g_last_present_t = now;
-	if (g_preswap_t > 0 && now >= g_preswap_t)
+	if (swapstart > 0 && now >= swapstart)
 	{	//how long the swap itself blocked; mode 5 stands aside while it does
-		g_swap_ring[g_swap_head] = now - g_preswap_t;
+		g_swap_ring[g_swap_head] = now - swapstart;
 		g_swap_head = (g_swap_head + 1) % SWAP_RING;
 		if (g_swap_count < SWAP_RING)
 			g_swap_count++;
 		if (sys_framepacing.ival == 5)
 			g_swap_blocks = g_swap_count >= SWAP_RING / 2 && Sys_FramePace_Quantile(g_swap_ring, g_swap_count, 0.5) > SWAP_BLOCKS;
 	}
-	g_preswap_t = 0;
 }
 //as sys_win.c's: a mode switch starts every ring and plan again
 static void Sys_FramePacing_Changed(cvar_t *var, char *oldval)
@@ -883,7 +878,6 @@ static void Sys_FramePacing_Changed(cvar_t *var, char *oldval)
 	g_pred_start = g_pred_target = g_pred_laststart = g_pred_ontime = 0;
 	g_pred_stale = g_swap_blocks = false;
 	g_swap_count = g_swap_head = 0;
-	g_preswap_t = 0;
 }
 static void Sys_FramePacing_Stats_f(void)
 {

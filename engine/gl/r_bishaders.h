@@ -11303,7 +11303,7 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 //nearer than e_latewarp.x (R_ViewmodelDepthLimit, ~0.667 on GL; 0 holds nothing) -- a fixed 1/3 held almost none of it,
 //so the weapon was turned with the world and jumped back each frame.
 
-"varying vec2 tc;\n"
+"varying vec2 numerator;\n"
 "varying vec2 tc0;\n"
 
 "#ifdef VERTEX_SHADER\n"
@@ -11311,7 +11311,7 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "attribute vec2 v_lmcoord;\n"
 "void main ()\n"
 "{\n"
-"tc = v_texcoord;\n"
+"numerator = v_texcoord;\n"
 "tc0 = v_lmcoord;\n"
 "gl_Position = ftetransform();\n"
 "}\n"
@@ -11320,6 +11320,9 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "uniform vec4 e_latewarp;\n"
 "void main ()\n"
 "{\n"
+// P2368: both terms are affine across the quad, their ratio is not. Divide here, not at mesh corners.
+"float z = dot(e_latewarp.yzw, vec3(tc0, 1.0));\n"
+"vec2 tc = clamp(numerator / max(z, 0.001), 0.0, 1.0);\n"
 "vec2 c = tc;\n"
 "if (texture2D(s_fullbright, tc0).r < e_latewarp.x)\n"
 "c = tc0;\n"

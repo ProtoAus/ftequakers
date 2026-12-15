@@ -2222,7 +2222,7 @@ static double g_pred_start, g_pred_target;	/* the frame in flight: its start and
 static double g_pred_laststart;				/* the last frame mode 5 started */
 static double g_pred_ontime;				/* the slot the last frame presented on time for (0: it was late) */
 static qboolean g_pred_stale;				/* a frame mode 5 started never reached the swap hook (loading) */
-static double g_swap_ring[SWAP_RING], g_preswap_t;
+static double g_swap_ring[SWAP_RING];
 static int g_swap_head, g_swap_count;
 static qboolean g_swap_blocks;
 /* cl_main.c's limiter: mode 5 plans this frame's start */
@@ -2318,14 +2318,11 @@ double Sys_FramePacePredictDelay(double fps)
 	return 0;
 }
 
-/* Called from the renderer immediately before the buffer swap.  Blocks until the
- * next present-grid slot using the same high-res timer+spin wait as the other
- * modes, so consecutive flips are evenly spaced.  A long render just drops to the
- * next slot rather than bursting to catch up. */
-static void Sys_FramePacePresentHold(void)
+/* P2368: GL owns the hold, so the late composite can finish on this deadline. */
+double Sys_FramePacePresentTarget(void)
 {
 	double fps = CL_MaxFPSFloor(cl_maxfps.value);	//FTESurf Patch 1472: Host_Frame's cap
-	double now, slot, target, delay;
+	double now, slot, target = 0;
 	if (sys_framepacing.ival == 5)
 	{	/* FTESurf Patch 1413: record the render time of a frame mode 5 started, then hold it to its slot if early */
 		g_pred_stale = false;
@@ -2337,18 +2334,15 @@ static void Sys_FramePacePresentHold(void)
 			g_pred_head = (g_pred_head + 1) % PRED_RING;
 			if (g_pred_count < PRED_RING)
 				g_pred_count++;
-			if (g_pred_target >= now)
-			{
-				g_pred_ontime = g_pred_target;
-				if (g_pred_target > now)
-					Sys_FramePacedWait(g_pred_target - now);
-			}
+			target = g_pred_target;
+			if (target >= now)
+				g_pred_ontime = target;
 			g_pred_start = 0;
 		}
-		return;
+		return target;
 	}
 	if (sys_framepacing.ival != 4 || fps <= 0)
-		return;	/* not in present mode, or uncapped -> swap immediately */
+		return 0;	/* not in present mode, or uncapped -> swap immediately */
 	now = Sys_DoubleTime();
 	if ((1.0 / fps) != g_present_interval || g_present_base <= 0 || (now - g_present_base) > 600.0)
 	{
@@ -2356,23 +2350,14 @@ static void Sys_FramePacePresentHold(void)
 		g_present_interval = 1.0 / fps;
 	}
 	slot   = floor((now - g_present_base) / g_present_interval) + 1.0;	/* next slot after now */
-	target = g_present_base + slot * g_present_interval;
-	delay  = target - now;
-	if (delay > 0)
-		Sys_FramePacedWait(delay);	/* reuse the high-res timer+spin wait (+stats) */
-}
-void Sys_FramePacePresent(void)
-{
-	Sys_FramePacePresentHold();
-	g_preswap_t = Sys_DoubleTime();	/* FTESurf Patch 1413: Sys_FramePace_RecordPresent times the swap from here */
+	return g_present_base + slot * g_present_interval;
 }
 
 /* Called once per frame from the renderer right after the buffer swap, to sample the
  * actual present-to-present interval for sys_framepacing_stats — the real VRR-cadence
  * metric (independent of which pacing mode is active).  Renderer-agnostic timing. */
-void Sys_FramePace_RecordPresent(void)
+void Sys_FramePace_RecordPresent(double swapstart, double now)
 {
-	double now = Sys_DoubleTime();
 	if (g_last_present_t > 0)
 	{
 		g_present_ring[g_present_head] = now - g_last_present_t;
@@ -2390,16 +2375,15 @@ void Sys_FramePace_RecordPresent(void)
 			g_ft_lost++;
 	}
 	g_last_present_t = now;
-	if (g_preswap_t > 0 && now >= g_preswap_t)
+	if (swapstart > 0 && now >= swapstart)
 	{	/* FTESurf Patch 1413: how long the swap itself blocked; mode 5 stands aside while it does */
-		g_swap_ring[g_swap_head] = now - g_preswap_t;
+		g_swap_ring[g_swap_head] = now - swapstart;
 		g_swap_head = (g_swap_head + 1) % SWAP_RING;
 		if (g_swap_count < SWAP_RING)
 			g_swap_count++;
 		if (sys_framepacing.ival == 5)
 			g_swap_blocks = g_swap_count >= SWAP_RING / 2 && Sys_FramePace_Quantile(g_swap_ring, g_swap_count, 0.5) > SWAP_BLOCKS;
 	}
-	g_preswap_t = 0;
 }
 
 static int QDECL Sys_FrameTimes_Cmp(const void *a, const void *b)
@@ -2475,7 +2459,6 @@ static void Sys_FramePacing_Changed(cvar_t *var, char *oldval)
 	g_pred_start = g_pred_target = g_pred_laststart = g_pred_ontime = 0;
 	g_pred_stale = g_swap_blocks = false;
 	g_swap_count = g_swap_head = 0;
-	g_preswap_t = 0;
 	if (mode > 0)
 	{
 		Sys_FramePacing_Init();   /* idempotent */

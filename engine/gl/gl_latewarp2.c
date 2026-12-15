@@ -20,8 +20,9 @@
 #include "gl_videgl.h"
 #include "r_latewarp.h"
 
-#ifndef GL_TIMEOUT_EXPIRED
-#define GL_TIMEOUT_EXPIRED 0x911B
+#ifndef GL_ALREADY_SIGNALED
+#define GL_ALREADY_SIGNALED 0x911A
+#define GL_CONDITION_SATISFIED 0x911C
 #endif
 
 qboolean WL_PresenterUsable(void);		//gl_vidwayland.c
@@ -45,10 +46,17 @@ typedef struct
 	vec2_t crop;		//visible fraction of the scene (both color and depth), centered
 	latewarp_snap_t snap;
 	double counts[2];		//forwarded mouse counts this frame's IN_Commands consumed (cumulative, LW2_MarkFrameStart)
-	double framewall;		//Patch 1937: Sys_DoubleTime when this frame read its input (r_latewarp_pos extrapolates from it)
+	double framewall;		//Sys_DoubleTime when this frame read its input
 	GLsync framefence;
 	GLsync readfence;
 } lw2set_t;
+
+typedef struct
+{
+	unsigned int presents, taken, late, turned, moved;
+	unsigned int capped, smoothed, edgeclamped;
+	double sumint, maxint, minint, sumdeg, maxdeg, summove, maxmove;
+} lw2stats_t;
 
 static struct
 {
@@ -61,7 +69,7 @@ static struct
 	double framestartwall;	//Patch 1937: and when
 	unsigned int engages, failures, published;
 	latewarp_why_t lastwhy;
-	qboolean vsync;			//r_latewarp_vsync at engage: pace on the compositor's frame callbacks
+	int vsync;				//live callback preference (atomic)
 	qboolean srgb;
 	fbostate_t srcdepthfbo, cropsrcfbo, cropdstfbo;
 	unsigned int scenew, sceneh;	//set only while post-processing this set's scene target
@@ -70,7 +78,7 @@ static struct
 	void *lock;				//middle, and each set's ownership changes with it
 	void *inlock;			//Patch 1938: a forwarded report's stamp and push, vs the main pump's drain-then-dispatch
 	int middle;				//set index | LW2_FRESH
-	int caphz;				//main publishes r_latewarp_cap for the presenter to read (atomic)
+	int caphz;				//negative = VRR pacing, magnitude = effective presenter rate (atomic)
 	volatile int quit, state;	//presenter: 0 starting, 1 running, -1 failed, 2 stopped
 	void *thread;
 	lw2set_t set[LW2_SETS];
@@ -90,12 +98,9 @@ static struct
 	vec2_t handoff, lookerror;	//display-only pitch/yaw correction and most recently unshown turn
 	double lastlook;
 
-	//presenter figures (written there, read here for r_latewarp_stats)
-	unsigned int presents, taken, late, turned;
-	unsigned int capped, smoothed, edgeclamped;
-	double sumint, maxint, minint, sumdeg, maxdeg;
-	unsigned int moved;		//Patch 1937: presents r_latewarp_pos moved
-	double summove, maxmove;
+	// Stats is presenter-private. Publish a coherent snapshot under the existing handoff lock.
+	lw2stats_t stats, snapshot;
+	qboolean resetstats;
 } lw2;
 
 /*---- forwarding: presenter thread -> main thread ----*/
@@ -226,7 +231,7 @@ static const char *lw2_fs =
 	"	gl_FragColor = vec4(hud.rgb + col * (1.0 - hud.a), 1.0);\n"
 	"}\n";
 
-/*FTESurf Patch 1937, r_latewarp_pos: the picture as a grid mesh lifted into 3D by its depth (clip space of the drawn camera:
+/*FTESurf Patch 1937, positional reprojection: the picture as a grid mesh lifted into 3D by its depth (clip space of the drawn camera:
   uv*2-1, depth*2-1) and taken by m_reproj = P V1 (P V0)^-1 to the moved, turned eye; depth-tested where it folds. The
   scenery behind the viewmodel (depth < u_vm.x) was never drawn; the overlay pass draws the held viewmodel over it
   (u_vm.y: the same limit while it is held, 0 with r_latewarp_viewmodel 0, when the weapon turns as distant scenery).
@@ -318,7 +323,7 @@ static GLuint LW2_Shader(GLenum type, const char *src)
 	return sh;
 }
 
-//presenter thread only: its programs, and r_latewarp_pos's grid (rebuilt when the window or the spacing changes)
+//presenter thread only: its programs, and the positional grid (rebuilt when the window or the spacing changes)
 static struct
 {
 	GLuint main, pos, over;
@@ -384,7 +389,7 @@ static float LW2_Look(const latewarp_snap_t *sn, qboolean fresh, double now, flo
 		scale = min(scale, 400 * dt / lag);
 		lw2.handoff[0] *= 1 - scale;
 		lw2.handoff[1] *= 1 - scale;
-		__atomic_fetch_add(&lw2.smoothed, 1, __ATOMIC_RELAXED);
+		lw2.stats.smoothed++;
 	}
 	else
 		lw2.handoff[0] = lw2.handoff[1] = 0;
@@ -398,11 +403,28 @@ static float LW2_Look(const latewarp_snap_t *sn, qboolean fresh, double now, flo
 		*dpitch *= scale;
 		*dyaw *= scale;
 		mag = sn->maxdeg;
-		__atomic_fetch_add(&lw2.capped, 1, __ATOMIC_RELAXED);
+		lw2.stats.capped++;
 	}
 	lw2.lookerror[0] = *dpitch - pitch;
 	lw2.lookerror[1] = *dyaw - yaw;
 	return mag;
+}
+
+// Follow velocity since the scene's input sample, never extrapolate a long pause. Test the same range in both paths.
+static float LW2_Move(const latewarp_snap_t *sn, double age, vec3_t move)
+{
+	float len, dt = bound(0, age, 0.25);
+	if (sn->debugmove[0] || sn->debugmove[1] || sn->debugmove[2])
+		VectorCopy(sn->debugmove, move);
+	else
+		VectorScale(sn->velocity, dt, move);
+	len = VectorLength(move);
+	if (len > sn->posmax)
+	{
+		VectorScale(move, sn->posmax / len, move);
+		len = sn->posmax;
+	}
+	return len;
 }
 
 static void LW2_Draw(const lw2set_t *s, double now, qboolean fresh)
@@ -431,10 +453,10 @@ static void LW2_Draw(const lw2set_t *s, double now, qboolean fresh)
 		if (mag > 0)
 		{
 			int i;
-			lw2.turned++;
-			lw2.sumdeg += mag;
-			if (mag > lw2.maxdeg)
-				lw2.maxdeg = mag;
+			lw2.stats.turned++;
+			lw2.stats.sumdeg += mag;
+			if (mag > lw2.stats.maxdeg)
+				lw2.stats.maxdeg = mag;
 			for (i = 0; i < 4; i++)
 			{
 				float x = (i & 1) ? s->crop[0] : -s->crop[0];
@@ -442,7 +464,7 @@ static void LW2_Draw(const lw2set_t *s, double now, qboolean fresh)
 				float z = H[6]*x + H[7]*y + H[8];
 				if (z <= 0 || fabsf(H[0]*x + H[1]*y + H[2]) > z || fabsf(H[3]*x + H[4]*y + H[5]) > z)
 				{
-					__atomic_fetch_add(&lw2.edgeclamped, 1, __ATOMIC_RELAXED);
+					lw2.stats.edgeclamped++;
 					break;
 				}
 			}
@@ -468,24 +490,10 @@ static void LW2_Draw(const lw2set_t *s, double now, qboolean fresh)
 	if (pos)
 	{	//Patch 1937: the eye carried on by the velocity it had, since the frame read its input
 		vec3_t move, eye;
-		float len, dt = now - s->framewall;
-		dt = bound(0, dt, 0.25);
-		VectorScale(sn->velocity, dt, move);
-		len = VectorLength(move);
-		if (sn->debugmove[0] || sn->debugmove[1] || sn->debugmove[2])
-		{	//r_latewarp_debugmove: a fixed offset, unclamped
-			VectorCopy(sn->debugmove, move);
-			len = VectorLength(move);
-		}
-		else if (len > sn->posmax)
-		{
-			VectorScale(move, (sn->posmax > 0) ? sn->posmax / len : 0, move);
-			len = sn->posmax;
-		}
-		if (!sn->warp)
-			dpitch = dyaw = 0;
+		float len = LW2_Move(sn, now - s->framewall, move);
 		VectorAdd(sn->origin, move, eye);
-		if (LateWarp_Reprojection(sn->proj, sn->angles, sn->origin, dpitch, dyaw, eye, M) &&
+		// At rest, exact per-pixel rotation alone is cheaper than the depth mesh and has no grid artefacts.
+		if (len > 0 && LateWarp_Reprojection(sn->proj, sn->angles, sn->origin, dpitch, dyaw, eye, M) &&
 			LW2_Grid(s->scene->width, s->scene->height, sn->posgrid))
 		{	//Crop destination clip space; the source grid and depth still cover the entire captured view.
 			int i;
@@ -524,13 +532,10 @@ static void LW2_Draw(const lw2set_t *s, double now, qboolean fresh)
 			qglVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, tri);
 			qglDrawArrays(GL_TRIANGLES, 0, 3);
 			qglDisable(GL_BLEND);
-			if (len > 0)
-			{
-				lw2.moved++;
-				lw2.summove += len;
-				if (len > lw2.maxmove)
-					lw2.maxmove = len;
-			}
+			lw2.stats.moved++;
+			lw2.stats.summove += len;
+			if (len > lw2.stats.maxmove)
+				lw2.stats.maxmove = len;
 			goto shot;
 		}
 	}
@@ -555,26 +560,38 @@ shot:
 }
 
 //the newest published set, if the main thread's drawing into it is done; ours goes back with a fence on our reads
-static void LW2_Take(void)
+static qboolean LW2_Take(void)
 {
 	lw2set_t *s;
+	GLenum ready = GL_ALREADY_SIGNALED;
+	qboolean fresh = false;
 	int m;
 	Sys_LockMutex(lw2.lock);
+	if (lw2.resetstats)
+	{
+		memset(&lw2.stats, 0, sizeof(lw2.stats));
+		lw2.resetstats = false;
+	}
+	lw2.snapshot = lw2.stats;
 	m = lw2.middle;
-	if ((m & LW2_FRESH) && (!lw2.set[m&3].framefence ||
-		qglClientWaitSync(lw2.set[m&3].framefence, GL_SYNC_FLUSH_COMMANDS_BIT, 0) != GL_TIMEOUT_EXPIRED))
+	if ((m & LW2_FRESH) && lw2.set[m&3].framefence)
+		ready = qglClientWaitSync(lw2.set[m&3].framefence, 0, 0);
+	if ((m & LW2_FRESH) && (ready == GL_ALREADY_SIGNALED || ready == GL_CONDITION_SATISFIED))
 	{
 		lw2.set[lw2.front].readfence = qglFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
-		qglFlush();
+		if (lw2.set[lw2.front].readfence) qglFlush();
+		else qglFinish();
 		lw2.middle = lw2.front;
 		lw2.front = m & 3;
 		s = &lw2.set[lw2.front];
 		if (s->framefence)
 			qglDeleteSync(s->framefence);
 		s->framefence = NULL;
-		lw2.taken++;
+		lw2.stats.taken++;
+		fresh = true;
 	}
 	Sys_UnlockMutex(lw2.lock);
+	return fresh;
 }
 
 static GLuint LW2_Program(const char *vsrc, const char *fsrc)
@@ -607,24 +624,42 @@ static GLuint LW2_Program(const char *vsrc, const char *fsrc)
 	return prog;
 }
 
-static void LW2_WaitForCap(double since)
+static int LW2_Cap(void)
+{
+	return __atomic_load_n(&lw2.caphz, __ATOMIC_RELAXED);
+}
+static qboolean LW2_Callback(void)
+{
+	return __atomic_load_n(&lw2.vsync, __ATOMIC_RELAXED) && LW2_Cap() >= 0;
+}
+static void LW2_WaitForCap(double since, double lead)
 {
 	while (!__atomic_load_n(&lw2.quit, __ATOMIC_ACQUIRE))
 	{
-		int hz = __atomic_load_n(&lw2.caphz, __ATOMIC_RELAXED);
+		int hz = abs(LW2_Cap());
 		double left;
 		if (!hz)
 			break;
 		//Anchor to actual work, not an accumulated deadline: no catch-up after a missed interval.
-		left = since + 1.0 / hz - Sys_DoubleTime();
-		if (left <= 0 || !WL_PresenterWaitInput(min(left, 0.010)))
+		left = since + 1.0 / hz - lead - Sys_DoubleTime();
+		if (left <= 0)
 			break;
+		// Leave the final 80 us out of the scheduler's timer slack. Pump just before reading input.
+		if (left > 0.00008)
+		{
+			if (!WL_PresenterWaitInput(min(left - 0.00008, 0.010)))
+				break;
+		}
+#if defined(__i386__) || defined(__x86_64__)
+		else __builtin_ia32_pause();
+#endif
 	}
 }
 
 static int LW2_Thread(void *arg)
 {
-	double lastdraw = -1, lastswap = -1;
+	double lastdraw = -1, lastswap = -1, drawcost = 0.00004;
+	qboolean haveframe = false;
 	(void)arg;
 	lw2_onpresenter = true;
 
@@ -644,7 +679,7 @@ static int LW2_Thread(void *arg)
 	lw2gl.mWarp = qglGetUniformLocationARB(lw2gl.main, "m_warp");
 	lw2gl.mHas = qglGetUniformLocationARB(lw2gl.main, "u_has");
 	lw2gl.mCrop = qglGetUniformLocationARB(lw2gl.main, "u_crop");
-	lw2gl.pos = LW2_Program(lw2_posvs, lw2_posfs);	//Patch 1937; without it r_latewarp_pos only turns
+	lw2gl.pos = LW2_Program(lw2_posvs, lw2_posfs);	//Patch 1937; without it the presenter only turns
 	lw2gl.over = lw2gl.pos ? LW2_Program(lw2_vs, lw2_overfs) : 0;
 	if (!lw2gl.over && lw2gl.pos)
 	{
@@ -669,15 +704,15 @@ static int LW2_Thread(void *arg)
 
 	while (!__atomic_load_n(&lw2.quit, __ATOMIC_ACQUIRE))
 	{
-		double now;
-		unsigned int taken;
+		double now, start;
+		qboolean callback, fresh;
 		lw2set_t *s;
 
-		if (lastdraw >= 0)
-			LW2_WaitForCap(lastdraw); //wait before sampling input and drawing whenever possible
+		if (lastswap >= 0)
+			LW2_WaitForCap(lastswap, drawcost + 0.000005);
+		start = Sys_DoubleTime();
 		if (__atomic_load_n(&lw2.quit, __ATOMIC_ACQUIRE))
 			break;
-		taken = lw2.taken;
 		WL_PresenterPumpInput();
 		if (lw2.carry[0] || lw2.carry[1])
 		{
@@ -685,35 +720,44 @@ static int LW2_Thread(void *arg)
 			LW2_Push(0, 0, Sys_DoubleTime(), false);
 			Sys_UnlockMutex(lw2.inlock);
 		}
-		LW2_Take();
+		fresh = LW2_Take();
+		if (!fresh && !haveframe)
+		{	//Don't flash black or wait out an entire display interval before the first set is ready.
+			WL_PresenterWaitInput(0.0002);
+			continue;
+		}
+		haveframe = true;
 		s = &lw2.set[lw2.front];
 
 		now = Sys_DoubleTime();
 		if (s->snap.spin && s->snap.warp && s->snap.yawpercount && lastdraw >= 0)
 			LW2_ForwardSynth(s->snap.spin * (now - lastdraw) / s->snap.yawpercount, 0);	//r_latewarp_debugspin
 		lastdraw = now;
-		LW2_Draw(s, now, taken != lw2.taken);
+		LW2_Draw(s, now, fresh);
+		now = Sys_DoubleTime();
+		drawcost += 0.125 * (bound(0.0, now - start, 0.00025) - drawcost);
 		//A fast draw after a slow one must not submit too close to the previous swap.
 		if (lastswap >= 0)
-			LW2_WaitForCap(lastswap);
+			LW2_WaitForCap(lastswap, 0);
 		if (__atomic_load_n(&lw2.quit, __ATOMIC_ACQUIRE))
 			break;
-		if (lw2.vsync)
+		callback = LW2_Callback(); //don't stack fixed-refresh waits on the VRR deadline
+		if (callback)
 			WL_PresenterFrameRequest();
 		now = Sys_DoubleTime();	//measure submissions, not when the compositor finishes its callback wait
 		EGL_PresenterSwap();
-		if (lastswap >= 0)
+		if (lw2.stats.presents)
 		{
 			double iv = now - lastswap;
-			lw2.sumint += iv;
-			if (iv > lw2.maxint) lw2.maxint = iv;
-			if (!lw2.minint || iv < lw2.minint) lw2.minint = iv;
-			if (lw2.presents > 10 && iv > 1.5 * (lw2.sumint / lw2.presents))
-				lw2.late++;
+			lw2.stats.sumint += iv;
+			if (iv > lw2.stats.maxint) lw2.stats.maxint = iv;
+			if (!lw2.stats.minint || iv < lw2.stats.minint) lw2.stats.minint = iv;
+			if (lw2.stats.presents > 10 && iv > 1.5 * (lw2.stats.sumint / lw2.stats.presents))
+				lw2.stats.late++;
 		}
 		lastswap = now;
-		lw2.presents++;
-		if (lw2.vsync)	//forwarding mouse reports as they arrive; a hidden surface gets ~10 presents a second
+		lw2.stats.presents++;
+		if (callback)	//forwarding mouse reports as they arrive; a hidden surface gets ~10 presents a second
 			WL_PresenterFrameWait(0.1, &lw2.quit);
 	}
 
@@ -774,27 +818,47 @@ static void LW2_Disengage(void)
 	GLBE_FBO_SetWindow(NULL, false);
 	GLBE_FBO_Push(NULL);
 }
-static void LW2_Stats(void)
+static void LW2_Stats(qboolean reset)
 {
-	double n = lw2.presents > 1 ? lw2.presents - 1 : 1;
-	if (lw2.lastwhy == LW_OFF && !lw2.engages)
+	lw2stats_t stats;
+	double n;
+	if (lw2.engaged)
+	{
+		Sys_LockMutex(lw2.lock);
+		if (reset) lw2.resetstats = true;
+		stats = lw2.snapshot;
+		Sys_UnlockMutex(lw2.lock);
+	}
+	else
+	{
+		if (reset) memset(&lw2.stats, 0, sizeof(lw2.stats));
+		stats = lw2.stats;
+	}
+	if (reset)
+	{
+		lw2.published = 0;
+		return;
+	}
+	n = stats.presents > 1 ? stats.presents - 1 : 1;
+	if (lw2.lastwhy == LW_OFF && !lw2.published)
 		return;	//mode 1 or off, and 2 never ran: nothing to say
 	Con_Printf("r_latewarp 2: %s (this refresh: %s); engaged %u time(s), %u failed to start\n", lw2.engaged ? "ENGAGED" : "not engaged",
 		lw2.lastwhy == LW_WARPED ? "may run" : LateWarp_WhyName(lw2.lastwhy), lw2.engages, lw2.failures);
 	if (lw2.engaged)
-		Con_Printf("  presenter cap %d Hz (0: no cap); compositor pacing %s\n",
-			__atomic_load_n(&lw2.caphz, __ATOMIC_RELAXED), lw2.vsync ? "on" : "off");
+		Con_Printf("  Adaptive Sync %s, output %.2f Hz; r_latewarp_cap %d -> presenter %d fps (0 = off), callback wait %s\n",
+			pipelineinfo.vrr == PIPELINE_VRR_ACTIVE ? "active" : pipelineinfo.vrr == PIPELINE_VRR_ENABLED ? "enabled" :
+			pipelineinfo.vrr == PIPELINE_VRR_UNKNOWN ? "unknown" : "off/fixed", pipelineinfo.outputhz, LateWarp2_Cap(),
+			abs(LW2_Cap()), LW2_Callback() ? "on" : "off");
 	Con_Printf("  presents %u: mean %.2f ms (%.0f Hz), min %.2f, max %.2f; late (>1.5x mean) %u\n",
-		lw2.presents, 1000 * lw2.sumint / n, lw2.sumint > 0 ? n / lw2.sumint : 0, 1000 * lw2.minint, 1000 * lw2.maxint, lw2.late);
+		stats.presents, 1000 * stats.sumint / n, stats.sumint > 0 ? n / stats.sumint : 0, 1000 * stats.minint, 1000 * stats.maxint, stats.late);
 	Con_Printf("  frames published %u, taken %u (%.2f presents a frame)\n",
-		lw2.published, lw2.taken, lw2.taken ? (double)lw2.presents / lw2.taken : 0);
-	Con_Printf("  turned %u presents: mean %.3f deg, max %.3f deg; forwarded counts %.0f, %.0f\n", lw2.turned,
-		lw2.turned ? lw2.sumdeg / lw2.turned : 0, lw2.maxdeg, lw2.drained[0], lw2.drained[1]);
+		lw2.published, stats.taken, stats.taken ? (double)stats.presents / stats.taken : 0);
+	Con_Printf("  turned %u presents: mean %.3f deg, max %.3f deg; forwarded counts %.0f, %.0f\n", stats.turned,
+		stats.turned ? stats.sumdeg / stats.turned : 0, stats.maxdeg, lw2.drained[0], lw2.drained[1]);
 	Con_Printf("  turn capped %u, smoothing handoff %u, rotation hit scene edges %u presents\n",
-		__atomic_load_n(&lw2.capped, __ATOMIC_RELAXED), __atomic_load_n(&lw2.smoothed, __ATOMIC_RELAXED),
-		__atomic_load_n(&lw2.edgeclamped, __ATOMIC_RELAXED));
-	if (lw2.moved)	//Patch 1937
-		Con_Printf("  r_latewarp_pos moved %u presents: mean %.2f units, max %.2f\n", lw2.moved, lw2.summove / lw2.moved, lw2.maxmove);
+		stats.capped, stats.smoothed, stats.edgeclamped);
+	Con_Printf("  positional reprojection: moved %u presents, mean %.2f units, max %.2f\n", stats.moved,
+		stats.moved ? stats.summove / stats.moved : 0, stats.maxmove);
 }
 static void LW2_Shot(const char *name)
 {
@@ -835,14 +899,13 @@ static void LW2_Engage(void)
 	lw2.shotreq = 0;
 	lw2.total[0] = lw2.total[1] = lw2.carry[0] = lw2.carry[1] = 0;
 	lw2.drained[0] = lw2.drained[1] = lw2.framestart[0] = lw2.framestart[1] = 0;
-	lw2.presents = lw2.taken = lw2.late = lw2.turned = lw2.published = 0;
-	lw2.capped = lw2.smoothed = lw2.edgeclamped = 0;
+	lw2.framestartwall = 0;	//no forwarded input yet; never reuse the previous engagement's timestamp
+	lw2.published = 0;
+	lw2.resetstats = false;
+	memset(&lw2.stats, 0, sizeof(lw2.stats));
+	lw2.snapshot = lw2.stats;
 	lw2.handoff[0] = lw2.handoff[1] = lw2.lookerror[0] = lw2.lookerror[1] = 0;
 	lw2.lastlook = 0;
-	lw2.sumint = lw2.maxint = lw2.minint = lw2.sumdeg = lw2.maxdeg = 0;
-	lw2.moved = 0;
-	lw2.summove = lw2.maxmove = 0;
-	lw2.vsync = LateWarp2_SwapInterval() != 0;
 	lw2.srgb = !!(vid.flags & VID_SRGB_FB_LINEAR);
 
 	GLBE_FBO_SetWindow(NULL, false);
@@ -863,7 +926,7 @@ static void LW2_Engage(void)
 					lw2.engaged = latewarp2_active = true;
 					lw2.engages++;
 					Con_DPrintf("r_latewarp 2: presenter running (cap %d Hz, compositor pacing %s)\n",
-						__atomic_load_n(&lw2.caphz, __ATOMIC_RELAXED), lw2.vsync ? "on" : "off");
+						abs(LW2_Cap()), LW2_Callback() ? "on" : "off");
 					return;
 				}
 				LW2_StopThread();
@@ -938,7 +1001,9 @@ qboolean GL_LateWarp2_Refresh(void)
 	lw2.lastwhy = LateWarp2_Gate(LW2_Supported());
 	if (lw2.lastwhy == LW_WARPED)
 	{
-		__atomic_store_n(&lw2.caphz, LateWarp2_Cap(), __ATOMIC_RELAXED);
+		int cap = LateWarp2_Cap();
+		__atomic_store_n(&lw2.vsync, LateWarp2_SwapInterval() != 0, __ATOMIC_RELAXED);
+		__atomic_store_n(&lw2.caphz, cap < 0 ? -LateWarp2_AutoCap() : cap, __ATOMIC_RELAXED);
 		if (!lw2.engaged)
 			LW2_Engage();
 	}
@@ -1034,7 +1099,8 @@ void GL_LateWarp2_Publish(void)
 	s->counts[1] = lw2.framestart[1];
 	s->framewall = lw2.framestartwall ? lw2.framestartwall : Sys_DoubleTime();
 	s->framefence = qglFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
-	qglFlush();
+	if (s->framefence) qglFlush();
+	else qglFinish();
 	Sys_LockMutex(lw2.lock);
 	old = lw2.middle;
 	lw2.middle = lw2.back | LW2_FRESH;

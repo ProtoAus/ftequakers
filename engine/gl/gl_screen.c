@@ -26,6 +26,7 @@ extern qboolean gammaworks;
 #include "glquake.h"
 #include "shader.h"
 #include "gl_draw.h"
+#include "r_latewarp.h"
 
 #include <time.h>
 
@@ -33,7 +34,6 @@ qboolean GLSCR_UpdateScreen (void);
 void GL_LateWarp_FrameBegin(void);	//FTESurf Patch 1914: gl_rmain.c
 void GL_LateWarp_FrameReset(void);
 void GL_LateWarp_Composite(void);
-void LateWarp_FrameEnd(void);	//client/r_latewarp.c
 
 
 extern qboolean	scr_drawdialog;
@@ -386,10 +386,14 @@ qboolean GLSCR_UpdateScreen (void)
 	GLBudget_FrameEnd();	//FTESurf Patch 782: the frame's last GPU work; frame pacing and the swap are waits, not work
 
 	{
+		double target = 0, swapstart, swapend;
 #if (defined(_WIN32) || (defined(__linux__) && !defined(ANDROID))) && !defined(FTE_SDL)	//FTESurf Patch 1607: Linux too
-		extern void Sys_FramePacePresent(void);
+		static double composite = 0.00004;
+		double start, left, lead;
+		extern double Sys_FramePacePresentTarget(void);
+		extern void Sys_FramePacedWait(double seconds);
 		extern qboolean Sys_FramePaceDrainActive(void);
-		extern void Sys_FramePace_RecordPresent(void);
+		extern void Sys_FramePace_RecordPresent(double swapstart, double swapend);
 		extern void R_FrameTime_Swapped(void);
 		//nettest: FRAME PACING bucket.  This is where the missing third of the frame was.
 		//
@@ -410,7 +414,7 @@ qboolean GLSCR_UpdateScreen (void)
 		//frame N's GPU work from overlapping frame N+1's CPU work, and charging the tail latency
 		//to the CPU every frame.  Hence the depth-2 default below.
 		//
-		//The paced hold further down contributes nothing to this bucket: Sys_FramePacePresent
+		//The paced hold further down contributes nothing to this bucket: Sys_FramePacePresentTarget
 		//early-outs on cl_maxfps 0.  So what this reads is the drain alone.
 		RSpeedRemark();
 		if (Sys_FramePaceDrainActive())	//FTESurf Patch 1413: mode 4, or a frame sys_framepacing 5 started
@@ -459,20 +463,33 @@ qboolean GLSCR_UpdateScreen (void)
 				}
 			}
 		}
-		Sys_FramePacePresent();	//sys_framepacing 4/5: hold the now-complete flip to the present grid (no-op in other modes)
+		// P2368: budget the late read + composite INSIDE the hold instead of starting it at the deadline.
+		// A shader compile or stall must not permanently pull the mouse read earlier. No wait on a missed slot.
+		target = Sys_FramePacePresentTarget();
+		lead = target && LateWarp_SceneDrawn() && !latewarp2_active ? composite + 0.000005 : 0;
+		left = target - Sys_DoubleTime() - lead;
+		if (left > 0) Sys_FramePacedWait(left);
 		RSpeedEnd(RSPEED_SCR_PACING);
+		start = lead ? Sys_DoubleTime() : 0;
 #endif
-		//FTESurf Patch 1914: after the paced hold, so the mouse is read as close to the flip as the frame allows
 		GL_LateWarp_Composite();
-		LateWarp_FrameEnd();
 		RSpeedRemark();
 		{	//FTESurf Patch 2165: the swap's wait decides r_gl_midframeflush's extra points
 			extern void GLBE_NoteSwap(double swap, double frame);
 			static double lastswapend;
 			float behind = GL_PipelineHud_End();	//FTESurf Patch 2197
-			double swapstart = Sys_DoubleTime(), swapend;
+#if (defined(_WIN32) || (defined(__linux__) && !defined(ANDROID))) && !defined(FTE_SDL)
+			if (lead)
+			{
+				double now = Sys_DoubleTime();
+				composite += 0.125 * (bound(0.0, now - start, 0.00025) - composite);
+				if (target > now) Sys_FramePacedWait(target - now);
+			}
+#endif
+			swapstart = Sys_DoubleTime();
 			VID_SwapBuffers();
 			swapend = Sys_DoubleTime();
+			LateWarp_FrameEnd(swapstart, target);
 			GLBE_NoteSwap(swapend - swapstart, lastswapend ? swapend - lastswapend : 0);
 			R_PipelineHud_Swap(swapstart, swapend, behind);
 			lastswapend = swapend;
@@ -480,7 +497,7 @@ qboolean GLSCR_UpdateScreen (void)
 		RSpeedEnd(RSPEED_PRESENT);
 #if (defined(_WIN32) || (defined(__linux__) && !defined(ANDROID))) && !defined(FTE_SDL)
 		RSpeedRemark();
-		Sys_FramePace_RecordPresent();	//sample present-to-present cadence for sys_framepacing_stats (every mode)
+		Sys_FramePace_RecordPresent(swapstart, swapend);	//sample present-to-present cadence for sys_framepacing_stats (every mode)
 		R_FrameTime_Swapped();	//FTESurf Patch 1413: and for r_frametime
 		RSpeedEnd(RSPEED_SCR_PACING);
 #endif

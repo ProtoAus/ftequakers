@@ -7926,7 +7926,8 @@ double Host_Frame (double time)
 		if ((cl_netfps.value>0 || cls.demoplayback || runningindepphys))
 	{	//limit the fps freely, and expect the netfps to cope.
 		maxfpsignoreserver = true;
-		maxfps = CL_MaxFPSFloor(cl_maxfps.ival);
+		extern float LateWarp_RenderFPS(float fps);
+		maxfps = CL_MaxFPSFloor(LateWarp_RenderFPS(cl_maxfps.value));
 	}
 	else
 	{

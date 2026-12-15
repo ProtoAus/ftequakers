@@ -23,11 +23,12 @@ THE BACKEND CONTRACT, in frame order. A Vulkan port implements the same four poi
   3. Just before the swap the backend binds the real window in 2D mode, clears its colour, and
      calls LateWarp_DrawComposite(scene, scenedepth, hudlayer, flipt). flipt: the targets'
      texture rows run bottom-up (GL) rather than top-down.
-  4. After the swap, LateWarp_FrameEnd().
+  4. After the swap, LateWarp_FrameEnd(swapstart, target).
 
 Shader: "latewarp" is a builtin program, shaders/glsl/latewarp.glsl for GL and shaders/vulkan/latewarp.glsl
-for Vulkan (its SPIR-V blob is already in gl/r_bishaders.h). Its vertex texcoord is the warped source position,
-its lightmap texcoord the pixel's own; s_diffuse is the scene, s_fullbright the scene's depth (white: none), and
+for Vulkan (that unused shader would need the same homogeneous divide as GL before a port). GL's vertex texcoord is
+the warped source numerator, its lightmap texcoord the pixel's own. e_latewarp.yzw is the denominator in the latter's
+coordinates. s_diffuse is the scene, s_fullbright the scene's depth (white: none), and
 it holds the viewmodel where it was drawn: depth under e_latewarp.x (Patch 2278: R_ViewmodelDepthLimit of the captured
 view, ~0.667 on GL; a fixed 1/3 before, which held almost none of it). A Vulkan port sets it the same way (Vulkan's
 viewmodel band is [0.33, 0.667): shaders/vulkan/latewarp.glsl's VIEWMODEL_DEPTH 1/3 is wrong there too).
@@ -60,7 +61,7 @@ qboolean LateWarp_FrameBegin(qboolean supported);	//supported: the backend can r
 qboolean LateWarp_ViewQualifies(void);
 void LateWarp_ViewDrawn(void);
 void LateWarp_DrawComposite(texid_t scene, texid_t scenedepth, texid_t hud, qboolean flipt);
-void LateWarp_FrameEnd(void);
+void LateWarp_FrameEnd(double swapstart, double target);
 qboolean LateWarp_Capturing(void);		//between FrameBegin and FrameEnd of a capturing frame
 void LateWarp_FrameAbort(void);			//a frame that never reached its composite (the backend's per-frame reset)
 qboolean LateWarp_SceneDrawn(void);		//this frame's qualifying view has been captured
@@ -75,17 +76,17 @@ extern void (*latewarp_pumpinput)(void);
 typedef struct
 {
 	qboolean scene;				//a qualifying view was captured into this frame's scene target
-	qboolean warp;				//and the presenter may turn it (the player's own angles, mouse turning the view, nothing recording)
+	qboolean warp;				//presenter may turn it (player's own angles, mouse turning the view, declared if recording)
 	float proj[16], view[16];	//the camera it was drawn with (simulated angles)
 	vec3_t angles;
 	vrect_t vrect;
 	float yawpercount, pitchpercount;	//degrees per mouse count, signed; 0: that axis does not turn the view
 	float viewpitch, minpitch, maxpitch;	//CL_ClampPitch's clamp, about the pitch this frame simulated
-	float maxdeg;				//r_latewarp_max
+	float maxdeg;				//maximum declared turn (degrees)
 	qboolean viewmodel;			//r_latewarp_viewmodel: hold the viewmodel (depth < vmdepth) still
 	float vmdepth;				//Patch 2278: R_ViewmodelDepthLimit of the view drawn
-	qboolean pos;				//Patch 1937 r_latewarp_pos: move with the player too
-	float posmax;				//r_latewarp_posmax, units
+	qboolean pos;				//move with the player too
+	float posmax;				//maximum supported extrapolation, units
 	int posgrid;				//r_latewarp_posgrid, pixels a mesh cell
 	vec3_t origin;				//the eye it was drawn from
 	vec3_t velocity;			//the player's predicted velocity then
@@ -96,13 +97,16 @@ latewarp_why_t LateWarp2_Gate(qboolean supported);	//main thread, each refresh
 void LateWarp_Snapshot(latewarp_snap_t *snap);		//main thread, before the swap
 int LateWarp2_SwapInterval(void);
 int LateWarp2_Cap(void);
+int LateWarp2_AutoCap(void);
+float LateWarp_RenderFPS(float fps);
+qboolean LateWarp_MenuSet(int cap, float value);
 int LateWarp2_Overscan(void);	//mode 2 guard band per edge, percent of window size
 qboolean LateWarp_Reprojection(const float *proj, const vec3_t angles, const vec3_t origin, float dpitch, float dyaw,
 	const vec3_t neworigin, float *M);	//pure
 const char *LateWarp_WhyName(latewarp_why_t why);
 qboolean LateWarp_Homography(const float *proj, const float *view, const vec3_t angles, float dpitch, float dyaw, float *H);	//pure
 qboolean LateWarp_ViewCheck(const float *view, const vec3_t angles);	//pure
-extern void (*latewarp2_stats)(void);			//set by the backend's presenter for r_latewarp_stats
+extern void (*latewarp2_stats)(qboolean reset);			//set by the backend's presenter for r_latewarp_stats
 extern void (*latewarp2_shot)(const char *name);	//and for r_latewarp_shot
 extern qboolean latewarp2_active;					//the presenter runs (the main thread draws to no window)
 

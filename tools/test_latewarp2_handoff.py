@@ -16,7 +16,7 @@ program = '''
 #define bound(a,b,c) ((b)<(a)?(a):((b)>(c)?(c):(b)))
 typedef int qboolean;
 typedef struct {float minpitch,maxpitch,viewpitch,maxdeg;} latewarp_snap_t;
-static struct { float handoff[2], lookerror[2]; double lastlook; unsigned capped, smoothed; } lw2;
+static struct { float handoff[2], lookerror[2]; double lastlook; struct { unsigned capped, smoothed; } stats; } lw2;
 ''' + look + '''
 int main(void) {
     latewarp_snap_t s = {-70,80,0,6};
@@ -24,12 +24,12 @@ int main(void) {
     double t=10, dt=1./144;
     // Below cap: no smoothing and no artificial lag when a new frame arrives.
     LW2_Look(&s,0,t,0,2,&p,&y);
-    assert(p==0 && y==2 && !lw2.capped && !lw2.smoothed);
+    assert(p==0 && y==2 && !lw2.stats.capped && !lw2.stats.smoothed);
     LW2_Look(&s,1,t+=dt,0,0,&p,&y);
-    assert(p==0 && y==0 && !lw2.capped && !lw2.smoothed);
+    assert(p==0 && y==0 && !lw2.stats.capped && !lw2.stats.smoothed);
     // A turn of ten degrees after input drain, but the six-degree limit kept four hidden.
     LW2_Look(&s,0,t+=dt,0,10,&p,&y);
-    assert(p==0 && y==6 && lw2.capped==1);
+    assert(p==0 && y==6 && lw2.stats.capped==1);
     // Simulation draws the full ten degrees. Compare handoff with the old zero-offset behavior.
     LW2_Look(&s,1,t+=dt,0,0,&p,&y);
     seen=10+y;
@@ -49,6 +49,15 @@ int main(void) {
     s.viewpitch=79;
     LW2_Look(&s,1,t+=dt,1,0,&p,&y);
     assert(s.viewpitch+p<=s.maxpitch);
+    // P2368: full supported turn in a single update, without altering smaller deltas.
+    // A fresh engagement has no residual handoff from the preceding six-degree case.
+    lw2.handoff[0]=lw2.handoff[1]=lw2.lookerror[0]=lw2.lookerror[1]=0;
+    s.viewpitch=0; s.maxdeg=30;
+    LW2_Look(&s,0,t+=dt,0,0,&p,&y);
+    LW2_Look(&s,1,t+=dt,12,16,&p,&y);
+    assert(p==12 && y==16);
+    LW2_Look(&s,0,t+=dt,24,32,&p,&y);
+    assert(p==18 && y==24);
 }
 '''
 with tempfile.TemporaryDirectory(prefix='latewarp2-handoff-') as tmp:
