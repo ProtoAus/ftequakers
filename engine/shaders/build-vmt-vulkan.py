@@ -88,7 +88,8 @@ def main():
                  'ftesurf_weather_sky_v3', 'ftesurf_mist', 'ftesurf_snowcover_v3', 'ftesurf_lgcache', 'knife_finish', 'knife_glove',
                  'milk_blur', 'milk_bright', 'milk_comp', 'milk_dot', 'milk_fractal', 'milk_fsr', 'milk_monolith',
                  'milk_present', 'milk_resolve', 'milk_scene', 'milk_shafts', 'milk_sky', 'milk_skygen', 'milk_specview',
-                 'milk_vessel', 'milk_warp', 'milk_wave', 'ftesurf_aura_mask', 'ftesurf_aura_comp', 'ftesurf_taa'):
+                 'milk_vessel', 'milk_warp', 'milk_wave', 'ftesurf_aura_mask', 'ftesurf_aura_comp', 'ftesurf_taa',
+                 'ftesurf_fsr'):
         programs[name] = (sources / f'{name}.glsl').read_text()
     # r_taa (P2203) under vid_multisample: the same program reading the multisampled scene depth's sample 0.
     taa = programs['ftesurf_taa']

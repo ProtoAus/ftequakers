@@ -192,6 +192,8 @@ static qboolean vk_nvidia_wayland, vk_short_acquire_wait;
 struct vulkaninfo_s vk;
 static struct vk_rendertarg postproc[4];
 static unsigned int postproc_buf;
+static struct vk_rendertarg vkfsr_rt[2];	//FTESurf Patch 2371: VK_FSR_Pass's EASU and RCAS targets
+static shader_t *vkfsr_easu, *vkfsr_rcas;
 static char vk_sourceoverlay_name[MAX_QPATH];
 static shader_t *vk_sourceoverlay_shader;
 static struct vk_rendertarg_cube vk_rt_cubemap;
@@ -2974,11 +2976,14 @@ static void VK_Shutdown_PostProc(void)
 	{
 		for (i = 0; i < countof(postproc); i++)
 			VKBE_RT_Gen(&postproc[i], NULL, 0, 0, true, RT_IMAGEFLAGS);
+		for (i = 0; i < countof(vkfsr_rt); i++)	//FTESurf Patch 2371
+			VKBE_RT_Gen(&vkfsr_rt[i], NULL, 0, 0, true, RT_IMAGEFLAGS);
 		VK_R_BloomShutdown();
 	}
 
 	// The shader registry is freed even when Wayland retains the Vulkan state.
 	vk.scenepp_rescale = NULL;
+	vkfsr_easu = vkfsr_rcas = NULL;	//FTESurf Patch 2371
 	vk.scenepp_waterwarp = NULL;
 	vk.scenepp_antialias = NULL;
 	vktaa.valid = false;	//FTESurf Patch 2203: rt/$taa0/1 go with the textures
@@ -3675,6 +3680,74 @@ static struct vk_rendertarg *VK_PostProcessTarget(struct vk_rendertarg *source,
 	return target;
 }
 
+//FTESurf Patch 2371: r_upscale's FSR 1 (GL's Patch 2365) with shaders/vulkan/ftesurf_fsr.glsl. As GL: after r_taa (which
+//does not run at a render scale), before the other post passes, which already run at the output rect
+//(VK_PostProcessTarget): EASU to that rect, then RCAS unless r_upscale_sharpen is 0, straight to the screen if no post pass
+//follows (it reads one texel per pixel, and the screen's rect is EASU's size).
+extern cvar_t r_upscale, r_upscale_sharpen;
+static shader_t *VK_FSR_Shader(const char *name, const char *program)
+{
+	return R_RegisterShader(name, SUF_NONE, va(
+		"{\n"
+			"program %s\n"
+			"affine\n"
+			"{\n"
+				"map $sourcecolour\n"
+				"nodepthtest\n"
+			"}\n"
+		"}\n", program));
+}
+static struct vk_rendertarg *VK_FSR_Pass(struct vk_rendertarg *source, struct vk_rendertarg *screen, const pxrect_t *rect)
+{
+	extern cvar_t r_capturelog;
+	const qboolean final = !(r_refdef.flags & RDF_ALLPOSTPROC);
+	qboolean sharpen = r_upscale_sharpen.value > 0;
+	struct vk_rendertarg *up = &vkfsr_rt[0], *sharp = &vkfsr_rt[1];
+
+	if (rect->width <= 0 || rect->height <= 0 ||
+		((unsigned int)rect->width <= source->width && (unsigned int)rect->height <= source->height))
+		return source;
+	if (!vkfsr_easu)
+		vkfsr_easu = VK_FSR_Shader("fte_fsr_easu", "ftesurf_fsr");
+	if (!vkfsr_easu || !vkfsr_easu->prog)
+		return source;
+	if (sharpen && !vkfsr_rcas)
+		vkfsr_rcas = VK_FSR_Shader("fte_fsr_rcas", "ftesurf_fsr#RCAS");
+	sharpen = sharpen && vkfsr_rcas && vkfsr_rcas->prog;
+	if (r_capturelog.ival && !r_refdef.recurse)
+		Con_Printf("[capture] VK fsr %ux%u -> %ix%i%s\n", source->width, source->height, rect->width, rect->height,
+			sharpen ? (final ? " rcas-final" : " rcas") : "");
+
+	up->rpassflags = source->rpassflags & RP_FP16;	//the scene's precision, without its multisampling
+	VKBE_RT_Gen(up, NULL, rect->width, rect->height, false, RT_IMAGEFLAGS);
+	vk.sourcecolour = &source->q_colour;
+	VKBE_RT_Begin(up);
+	R2D_ImageColours(1, 1, 1, 1);
+	R2D_ScalePic(0, 0, vid.width, vid.height, vkfsr_easu);	//the whole target (the view's size), as bloom's targets
+	if (R2D_Flush)
+		R2D_Flush();
+	VKBE_RT_End(up);
+	if (!sharpen)
+		return up;
+
+	vk.sourcecolour = &up->q_colour;
+	if (final)
+	{
+		R2D_Image(r_refdef.vrect.x, r_refdef.vrect.y, r_refdef.vrect.width, r_refdef.vrect.height, 0, 0, 1, 1, vkfsr_rcas);
+		if (R2D_Flush)
+			R2D_Flush();
+		return screen;
+	}
+	sharp->rpassflags = up->rpassflags;
+	VKBE_RT_Gen(sharp, NULL, rect->width, rect->height, false, RT_IMAGEFLAGS);
+	VKBE_RT_Begin(sharp);
+	R2D_ScalePic(0, 0, vid.width, vid.height, vkfsr_rcas);
+	if (R2D_Flush)
+		R2D_Flush();
+	VKBE_RT_End(sharp);
+	return sharp;
+}
+
 extern cvar_t r_scenedepth, r_scenedepth_drawn;	//FTESurf Patch 1230
 static void VK_SceneDepthDrawn(int v)
 {	//only on change: this runs every screen view
@@ -3756,6 +3829,7 @@ void	VK_R_RenderView				(void)
 	const qboolean rtview = *dest ? strcmp(dest, "megascreeny") != 0 : *r_refdef.rt_depth.texname != 0;
 	qboolean scenedepth, forcedtarget;
 	qboolean taaview = false;	//FTESurf Patch 2203: r_taa jitters and blends this view
+	qboolean fsrview;	//FTESurf Patch 2371: r_upscale's FSR upscales this view
 
 	if (!rtview)
 		VK_SceneDepthDrawn(0);	//FTESurf Patch 1230: every screen view starts as "depth not written"
@@ -3942,6 +4016,8 @@ void	VK_R_RenderView				(void)
 		vktaa.jitter = true;
 		vktaa.curpvset = false;
 	}
+	fsrview = r_upscale.ival == 1 && renderscale > 0 && renderscale < 1 && !rtview && !(r_refdef.flags & RDF_NOWORLDMODEL) &&
+		r_refdef.stereomethod == STEREO_OFF && r_refdef.useperspective && !vid.vr;
 
 	//
 	// figure out the viewport
@@ -4028,7 +4104,7 @@ void	VK_R_RenderView				(void)
 	if (!rtview && !(r_refdef.flags & RDF_NOWORLDMODEL) && VK_R_RenderScene_Cubemap(rt))
 	{
 		r_refdef.flags &= ~RDF_FISHEYE;
-		taaview = false;	//not one perspective camera
+		taaview = fsrview = false;	//not one perspective camera
 	}
 	else
 	{
@@ -4122,6 +4198,8 @@ void	VK_R_RenderView				(void)
 	vktaa.jitter = false;	//FTESurf Patch 2203
 	if (taaview && rt != rtscreen)
 		rt = VK_TAA_Pass(rt);	//first, on the scene as drawn (as GL)
+	if (fsrview && rt != rtscreen)
+		rt = VK_FSR_Pass(rt, rtscreen, &screenrect);	//FTESurf Patch 2371: then FSR (rtscreen if it drew the screen)
 
 	if (r_refdef.flags & RDF_ALLPOSTPROC)
 	{
@@ -4248,7 +4326,7 @@ void	VK_R_RenderView				(void)
 			rt = rtscreen;
 		}
 	}
-	else if (r_refdef.flags & RDF_RENDERSCALE)
+	else if ((r_refdef.flags & RDF_RENDERSCALE) && rt != rtscreen)
 	{
 		if (!vk.scenepp_rescale)
 			vk.scenepp_rescale = R_RegisterShader("fte_rescaler", 0, 
@@ -7019,6 +7097,8 @@ void VK_Shutdown(void)
 
 	for (i = 0; i < countof(postproc); i++)
 		VKBE_RT_Gen(&postproc[i], NULL, 0, 0, false, RT_IMAGEFLAGS);
+	for (i = 0; i < countof(vkfsr_rt); i++)	//FTESurf Patch 2371
+		VKBE_RT_Gen(&vkfsr_rt[i], NULL, 0, 0, false, RT_IMAGEFLAGS);
 	VK_R_BloomShutdown();
 
 	if (vk.cmdpool)

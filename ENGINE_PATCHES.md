@@ -1,5 +1,24 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2371 — AMD FSR 1 upscaling on Vulkan (r_upscale, Vulkan client)
+
+**Problem.** Lex, after P2365: "yes port it to vk too please". P2365's `r_upscale` ran on OpenGL only; Vulkan, which Lex plays on, still stretched a render scale below 1 bilinearly (`fte_rescaler` or the first post pass).
+
+**Change.**
+- `VK_FSR_Pass` (vk_init.c): GL's P2365 on Vulkan, with the same cvars, defaults and exclusions. It runs after r_taa (which does not run at a render scale) and before the other post passes, which already run at the output rect (`VK_PostProcessTarget`). EASU draws into its own target at the output rect, then RCAS (`r_upscale_sharpen`, 0 skips it). With no post pass, RCAS draws straight to the screen in place of the rescale; otherwise the sharpened target feeds the chain. Targets keep the scene's precision without its multisampling, are drawn whole (`R2D_ScalePic(0, 0, vid.width, vid.height)`, as bloom's targets) and are freed in both shutdown paths. The rescale branch now runs only if FSR has not drawn the screen.
+- Not run: r_renderscale >= 1 or <= 0 (nearest stays nearest), CSQC target views, no-world views, stereo, VR, non-perspective views and cubemap/projection views. `fsrview` is decided after the rtview/no-world `renderscale = 1` overrides and before the sign flip. `r_capturelog 1` prints `[capture] VK fsr WxH -> WxH` with ` rcas` / ` rcas-final`.
+- `shaders/vulkan/ftesurf_fsr.glsl`: the GL file's maths line for line. `ftesurf_fsr` is EASU and `ftesurf_fsr#RCAS` RCAS (`!!argb RCAS`); `r_upscale_sharpen` is a `!!cvarf` specialization constant (changing it reloads the program, as r_taa_sharpen). tc is not flipped (Vulkan's targets and textures both start at the top row).
+- gl/r_vmtvulkan.h: build-vmt-vulkan.py's own `compile_shader` (glslang + spirv-val) for this program alone, spliced in name order. The same call reproduces the committed `ftesurf_taa` blob byte for byte, so a full regeneration would add the same bytes. build-vmt-vulkan.py lists it with the game programs.
+- r_upscale's description drops "OpenGL only". WorldofSurf: the Upscaler row (43) is no longer "OpenGL only" on Vulkan.
+
+**Verified.**
+- Linux Vulkan, RTX 2080 SUPER, nested headless labwc (wsi-smoke.py, output 1280x720), 4x MSAA, one paused frame of surf_tensor2's board replay per state (root FTESurf-worktrees/fsr-20261215-e5, vkshots.sh, vkcost.sh). `r_capturelog` shows FSR ran in exactly the FSR states (`640x360 -> 1280x720`, `857x482 -> 1280x720`, with and without RCAS) and in neither 1x, bilinear nor -0.5 (nearest). Both branches ran: post passes (bloom, colour grade, dither gamma: players' default) and direct (`r_dither 0; r_postprocess 0; r_bloom 0`: `rcas-final`; Vulkan's bloom ignores r_postprocess). The direct picture is upright (25.4 dB against 1x, 13.4 against it flipped; the map's falling snow differs between shots).
+- Against the 1x frame, the lit window crop with snowflake pixels masked (74% kept): 0.5x bilinear 38.29 dB / 89% edge contrast, EASU alone 40.37 / 90%, FSR 40.63 / 96%. At 0.67x bilinear 41.11 / 102% and FSR 40.26 / 104%, within this crop's noise. The beam edge at 4x zoom is visibly crisper with FSR at both scales, with no ringing.
+- Cost (A B B A, uncapped, CPU-bound): frame time unchanged within noise. 0.5x bilinear 1.35-1.40 ms, FSR 1.39; 0.67x bilinear 1.34, FSR 1.35-1.36. vk_gpu_profile's scene/backbuffer spans do not include the FSR targets' submits (identical in every state), so there is no Vulkan GPU figure for the passes themselves (GL's: +0.20 ms at 1080p).
+- Built on main after P2366/P2368 (clean build: P2366 changed Vulkan headers); no compiler warnings in vk_init.c or renderer.c; the VMs only the two inherited `watchw`.
+- Two independent review rounds. Round 1 found two defects. The first: VK_Shutdown_PostProc used the statics before their declaration (would not compile). The second: the intermediate passes drew at vrect into view-sized targets, which goes wrong for a view smaller than the screen. Both are fixed as above. Round 2 was clean. Its one leftover: for a view smaller than the screen, the screen rect's +-1 px fudge makes the direct RCAS drop 1-2 columns. No World of Surf world view is smaller than the screen.
+- **Not covered:** Windows, AMD/Intel GPUs, 1080p on Vulkan (the harness's output is 720p), moving play (lextest.md P2365 now asks for both renderers).
+
 ## Patch 2375 — Uncapped LateWarp deltas and Graphics controls (OpenGL client)
 
 **Problem.** 30 degrees and 1024 units were software clamps, not projection limits. After a large turn the independent presenter also smoothed the withheld input into later frames.
