@@ -35,6 +35,14 @@
 
 **Verified.** Linux m-rel, NoDeploy (only the two existing watchw warnings), frame, art and payload checks. Offline software GL: opened all four pages, clicked model and paint, stepped cogs and dragged the break threshold. Legacy and new names agreed. At 450 units/s into a wall the forward carries were 0/234/360 at 0/0.65/1. Visor flashed then recovered. A crash with reactions off kept the live paint; the other two showed X skins and drew 15 or 36 pieces then zero. Joint spans confirmed two, one or no releases. Checked a Santa hat, the crash view, clear and return to Stock. No live lobby, mounted Quake, hardware performance or Windows test.
 
+## Patch 2369 — Prepare for seasonal fog before the first view (client QC)
+
+**Problem.** World load selected fallback air fog from the previous frame's Christmas state, initially off. On maps with no active fog controller, OpenGL prepared clear prop shaders and then compiled the fogged variants during play.
+
+**Change.** Resolve the local date and Christmas mode before loading fog. Keep the existing controller, sky and user overrides, live updates and preparation budgets. No engine or quality change.
+
+**Verified.** Linux OpenGL, RTX 2080 SUPER, 1920x1200, 4x MSAA. First traversals on P2362 with only client QC changed, fresh processes with matched seeded caches, old/new/new/old. During 41 s of surf_fairy, 12 and 13 late compiles fell to zero both times. During 70 s of surf_pantheon, 8 fell to 2 each time, about 670 to 10 ms of compilation; worst frames 232/238 to 13/14 ms. No extra map load time observed. Not a sustained FPS win: Fairy averaged 346 vs 317 FPS with pacing spikes and overlapping CPU work. An authored fog control (bhop_canals) still had seven late compiles in each arm. July auto mode on Fairy selected clear shaders with the fix; no paired July timing. Standalone QC checks cover seasonal transitions and fog overrides.
+
 ## Patch 2368 — LateWarp timing, movement and Adaptive Sync headroom (OpenGL client)
 
 **Problem.** Late look began compositing at the scheduled swap deadline. Swap-block measurement included the composite. Affine interpolation and integer cell coordinates introduced projection error. The independent presenter could reuse a stale time on re-entry, had separate movement and range controls, and could not use the pipeline HUD's Adaptive Sync signal with the HUD closed.
