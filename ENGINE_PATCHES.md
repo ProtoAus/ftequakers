@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2383 — Plant the feet and follow a failed run (client/menu QC and art only)
+
+**Problem.** Opposing stride phases cancelled the arms on two diagonals. Crouching snapped, the feet slid and one fixed pose raised both arms near walls. Fail teleports never took the camera, and returning to the first start can re-arm a run without incrementing stage fails.
+
+**Change.** Drive the stride from one travel phase with planted soles and independent two-link hand and foot targets. Ease the crouch, add a small breathing motion and two blink frames. Pair a predicted map teleport with a timer re-arm or use the existing stage fail edge. Watch the falling body with the local crash camera; keep forced first person and save-load exclusions. No native, movement or timer changes. Engine stays patch-2382.
+
+**Verified.** Linux software GL on surf_666. Measured the same wrist travel across eight headings, stationary support during sampled steps, independent left/both/right hand contacts, reversible crouch, 0.54 units of chest motion and 6.04/6.38 seconds between blinks. A real first-stage return with wall crashes disabled followed the body to floor contact and returned the view. No Windows or multiplayer pass.
+
 ## Patch 2382 — Articulated robots and crash contacts (client engine, assets and QC)
 
 **Problem.** All robots shared the viewer's paint and shrank to crouch. Crashes only broke limbs once, the camera could alternate with first person, and the render mesh left sky and invisible solid brushes out of client physics.
