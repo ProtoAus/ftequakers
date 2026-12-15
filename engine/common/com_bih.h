@@ -150,6 +150,7 @@ struct bihenum_s
 	void (*brush)(void *ctx, const q2cbrush_t *brush);
 	void (*tri)(void *ctx, const vec_t *v0, const vec_t *v1, const vec_t *v2, unsigned int contents);
 	unsigned int props, propsnohull;	//out: BIH_MODEL leaves met, and those without hull pieces
+	qboolean renderwinding;	//in: undo the old displacement flip (Patch 1630) for one-sided meshes
 };
 void BIH_EnumCollision (model_t *mod, const vec3_t mins, const vec3_t maxs, struct bihenum_s *en);
 /* Conservative VBSP air proof; false includes unknown shape or exhausted budget. */

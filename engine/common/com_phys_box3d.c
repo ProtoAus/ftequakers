@@ -311,6 +311,139 @@ static void World_Box3D_Frame_BodyToEntity(world_t *world, wedict_t *ed)
 	rbefuncs->LinkEdict(world, ed, true);
 }
 
+#if defined(STATIC_BOX3D) && defined(CSQC_DAT) && (defined(Q2BSPS) || defined(Q3BSPS))
+// FTESurf Patch 2382: the render mesh omits sky and can have no faces at all
+// for a solid clip brush. Bake the VBSP collision tree once, in FrameBegin on
+// the main thread. Only Box3D's own mesh survives into the async step.
+typedef struct
+{
+	b3MeshDef mesh;
+	vec3_t center;
+	float scale;
+	int capacity;
+	qboolean overflow;
+} box3dsource_t;
+
+static void Box3D_SourceFace(box3dsource_t *src, vecV_t *points, int count, const vec3_t origin)
+{
+	b3MeshDef *md = &src->mesh;
+	int i, base = md->vertexCount;
+	if (count < 3 || src->overflow)
+		return;
+	while (md->triangleCount + count - 2 > src->capacity)
+	{
+		// At most three vertices per triangle. Bound temporary storage and
+		// fall back to the old path rather than passing a partial map to CCD.
+		if (src->capacity >= 1024*1024)
+		{
+			src->overflow = true;
+			return;
+		}
+		src->capacity = src->capacity ? src->capacity*2 : 256;
+		md->vertices = BZ_Realloc(md->vertices, 3*src->capacity*sizeof(*md->vertices));
+		md->indices = BZ_Realloc(md->indices, 3*src->capacity*sizeof(*md->indices));
+	}
+	for (i = 0; i < count; i++)
+	{
+		vec3_t p;
+		VectorAdd(points[i], origin, p);
+		VectorScale(p, src->scale, p);
+		VectorSubtract(p, src->center, p);
+		md->vertices[md->vertexCount++] = (b3Vec3){p[0], p[1], p[2]};
+	}
+	// Both Fragment_ClipPlaneToBrush and BIH displacement indices run
+	// clockwise from outside. Box3D's swept mesh test ignores back faces.
+	for (i = 2; i < count; i++)
+	{
+		int *tri = md->indices + 3*md->triangleCount++;
+		tri[0] = base;
+		tri[1] = base+i;
+		tri[2] = base+i-1;
+	}
+}
+
+#define BOX3D_SOURCE_SOLID (MASK_WORLDSOLID | FTECONTENTS_PLAYERCLIP)
+static void Box3D_SourceBrush(void *ctx, const q2cbrush_t *brush)
+{
+	box3dsource_t *src = ctx;
+	vec4_t planes[256];
+	vecV_t points[256];
+	vec3_t origin;
+	int i;
+	// Exclude liquids and BODY-only .phy prop hulls. Source sky normally
+	// has SOLID contents; also accept explicitly sky-sided brushes.
+	if (src->overflow || (brush->contents & MASK_WATER) || brush->numsides < 4 || brush->numsides > (int)countof(planes))
+		return;
+	if (!(brush->contents & (BOX3D_SOURCE_SOLID | FTECONTENTS_SKY)))
+	{
+		for (i = 0; i < brush->numsides; i++)
+			if (brush->brushside[i].surface && !strncmp(brush->brushside[i].surface->c.name, "sky/", 4))
+				break;
+		if (i == brush->numsides)
+			return;
+	}
+	// Clip near the brush, not the map origin (the cutter starts with a
+	// 32767-unit quad, too small for distant brushes on extended maps).
+	VectorAvg(brush->absmins, brush->absmaxs, origin);
+	for (i = 0; i < brush->numsides; i++)
+	{
+		const mplane_t *pl = brush->brushside[i].plane;
+		VectorCopy(pl->normal, planes[i]);
+		planes[i][3] = pl->dist - DotProduct(pl->normal, origin);
+	}
+	for (i = 0; i < brush->numsides; i++)
+	{
+		int n = Fragment_ClipPlaneToBrush(points, countof(points), planes, sizeof(planes[0]), brush->numsides, planes[i]);
+		Box3D_SourceFace(src, points, n, origin);
+	}
+}
+
+static void Box3D_SourceDisplacement(void *ctx, const vec_t *a, const vec_t *b, const vec_t *c, unsigned int contents)
+{
+	vecV_t points[3];
+	if (!(contents & BOX3D_SOURCE_SOLID) || (contents & MASK_WATER))
+		return;
+	VectorCopy(a, points[0]);
+	VectorCopy(b, points[1]);
+	VectorCopy(c, points[2]);
+	Box3D_SourceFace(ctx, points, 3, vec3_origin);
+}
+#endif
+
+static qboolean Box3D_GenerateMesh(world_t *world, model_t *model, wedict_t *ed, vec3_t center, float scale, b3BodyType type)
+{
+#if defined(STATIC_BOX3D) && defined(CSQC_DAT) && (defined(Q2BSPS) || defined(Q3BSPS))
+	extern world_t csqc_world;
+	if (world == &csqc_world && type == b3_staticBody && ed->v->solid == SOLID_BSP &&
+		(model->engineflags & MDLF_SOURCEBSP) && model->cnodes && scale > 0)
+	{
+		box3dsource_t src = {0};
+		struct bihenum_s en = {0};
+		vec3_t mins = {-1e9f,-1e9f,-1e9f}, maxs = {1e9f,1e9f,1e9f};
+		VectorCopy(center, src.center);
+		src.scale = scale;
+		en.ctx = &src;
+		en.brush = Box3D_SourceBrush;
+		en.tri = Box3D_SourceDisplacement;
+		en.renderwinding = true;
+		BIH_EnumCollision(model, mins, maxs, &en);
+		if (physics_box3d_debug->ival)
+			Con_Printf("[box3d] VBSP %s: %i collision triangles%s\n", model->name, src.mesh.triangleCount, src.overflow ? " (limit; using render mesh)" : "");
+		if (!src.overflow)
+		{
+			ed->rbe.vertex3f = (float*)src.mesh.vertices;
+			ed->rbe.element3i = src.mesh.indices;
+			ed->rbe.numvertices = src.mesh.vertexCount;
+			ed->rbe.numtriangles = src.mesh.triangleCount;
+			return src.mesh.triangleCount != 0; // no render fallback for water-only volumes
+		}
+		BZ_Free(src.mesh.vertices);
+		BZ_Free(src.mesh.indices);
+	}
+#endif
+	return rbefuncs->GenerateCollisionMesh(world, model, ed, center);
+}
+
 //----------------------------------------------------------------------------
 // entity -> physics engine  (mirror of World_ODE_Frame_BodyFromEntity)
 //----------------------------------------------------------------------------
@@ -571,7 +704,7 @@ static void World_Box3D_Frame_BodyFromEntity(world_t *world, wedict_t *ed)
 				//0 usable pieces -> fall through to the single-hull path below.
 			}
 
-			if (!rbefuncs->GenerateCollisionMesh(world, model, ed, geomcenter))
+			if (!Box3D_GenerateMesh(world, model, ed, geomcenter, scale, bodytype))
 			{
 				//brush entity built no collision surfaces (a Source func_* with no faces).
 				//leave physics=true with no shape (mins/maxs/modelindex were recorded above) so we
@@ -786,6 +919,15 @@ static void World_Box3D_Frame_BodyFromEntity(world_t *world, wedict_t *ed)
 				b3Shape_IsValid(shape)?"shape OK":"SHAPE INVALID",
 				(bodytype==b3_dynamicBody)?"dynamic":"static",
 				b3Body_GetMass(body), volume);
+#if defined(STATIC_BOX3D) && defined(CSQC_DAT) && (defined(Q2BSPS) || defined(Q3BSPS))
+		// b3CreateMesh copied these buffers; don't retain a second map-sized mesh.
+		if (bodytype == b3_staticBody && model && (model->engineflags & MDLF_SOURCEBSP))
+		{
+			extern world_t csqc_world;
+			if (world == &csqc_world)
+				rbefuncs->ReleaseCollisionMesh(ed);
+		}
+#endif
 	}
 
 	if (!HAVEB3SHAPE(ed))

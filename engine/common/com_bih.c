@@ -2952,7 +2952,7 @@ static void BIH_EnumCollision_r (struct bihnode_s *node, const vec3_t mins, cons
 			en->brush (en->ctx, BIH_LEAFBRUSH(node));
 		break;
 	case BIH_TRIANGLE:
-	case BIH_TRIANGLE_REWOUND:	//FTESurf Patch 1630: winding plays no part here
+	case BIH_TRIANGLE_REWOUND:
 		if (!en->tri)
 			break;
 		a = node->data.tri.xyz[node->data.tri.indexes[0]];
@@ -2963,7 +2963,12 @@ static void BIH_EnumCollision_r (struct bihnode_s *node, const vec3_t mins, cons
 		AddPointToBounds ((vec_t*)b, tmins, tmaxs);
 		AddPointToBounds ((vec_t*)c, tmins, tmaxs);
 		if (BIH_BoundsIntersect (tmins, tmaxs, mins, maxs))
-			en->tri (en->ctx, a, b, c, node->data.contents);
+		{
+			if (en->renderwinding && node->type == BIH_TRIANGLE_REWOUND)
+				en->tri (en->ctx, a, c, b, node->data.contents);
+			else
+				en->tri (en->ctx, a, b, c, node->data.contents);
+		}
 		break;
 	case BIH_MODELSCALED:	//Patch 2150: what the live mover meets, as below; the scaled shape comes from scaledtree
 	case BIH_MODEL:

@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2382 — Articulated robots and crash contacts (client engine, assets and QC)
+
+**Problem.** All robots shared the viewer's paint and shrank to crouch. Crashes only broke limbs once, the camera could alternate with first person, and the render mesh left sky and invisible solid brushes out of client physics.
+
+**Change.** Bake Source collision brushes and solid displacements for client Box3D static meshes, with an opt-in winding correction. Default to Ragdoll Man, five bodies, pile-up and 20 Hz. Client QC assigns chest emblems, blends crouch and directional gaits, tilts the spine and neck, braces on walls and drives brief protective reaches in flight. Later impacts can break remaining limbs. Add oil, coolant, electronic debris, synthesized impact and spark sounds, a short camera handoff and two seconds of peer-body suppression. No player movement or server trace changes.
+
+**Verified.** Linux client and HL2 plugin, isolated QC build, model tests and software GL on surf_kitsune. A 1200 u/s throw through a traced sky wall on the previous client rebounded on the new client at 20 Hz. Synthetic peer events hid the live body through 1.98 s, restored it by 2.03 s and showed two breaks at the wall and four after the drop. Standing/ducked scale stayed 1. Audio mix, native Windows, live multiplayer and broad map coverage remain human checks.
+
 ## Patch 2381 — Show and choose shader warm-up (client engine and menu QC)
 
 **Problem.** One loading label covered both the required reload and optional work. On one cold OpenGL load of bhop_canals, those steps took 1.78 and 17.95 seconds respectively. Players had no menu control or indication of progress. Vulkan could also drop the loading screen during sign-on with only game input active.

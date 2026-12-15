@@ -194,30 +194,30 @@ static cvar_t cl_focus_default_migrated = CVARFD("cl_focus_default_migrated", "0
 static qboolean cl_focus_default_migration_pending;
 // Register before startup configs. Old binds and new menu controls must write
 // the same value, even before the first map starts CSQC.
-cvar_t cl_quake_player = CVARAFD("cl_ragdoll_player", "0", "cl_quake_player", CVAR_ARCHIVE | CVAR_NOTFROMSERVER,
+cvar_t cl_quake_player = CVARAFD("cl_ragdoll_player", "2", "cl_quake_player", CVAR_ARCHIVE | CVAR_NOTFROMSERVER,
 	"Player model: 0 stock, 1 mounted Quake or Ragdoll Man, 2 Ragdoll Man. See hud_ragdoll.");
 static cvar_t cl_ragdoll_settings[] = {
 	CVARAF("cl_ragdoll_skin", "0", "cl_ragman_skin", CVAR_ARCHIVE),
 	CVARAF("cl_ragdoll_player_scale", "1.33", "cl_quake_player_scale", CVAR_ARCHIVE),
 	CVARAF("cl_ragdoll_enabled", "1", "cl_quake_ragdoll", CVAR_ARCHIVE),
-	CVARAF("cl_ragdoll_max", "16", "cl_quake_ragdoll_max", CVAR_ARCHIVE),
+	CVARAF("cl_ragdoll_max", "5", "cl_quake_ragdoll_max", CVAR_ARCHIVE),
 	CVARAF("cl_ragdoll_fail", "0", "cl_quake_failragdoll", CVAR_ARCHIVE),
 	CVARAF("cl_ragdoll_crash", "1", "cl_quake_crash", CVAR_ARCHIVE),
 	CVARAF("cl_ragdoll_remote_crashes", "1", "cl_quake_remote_crashes", CVAR_ARCHIVE),
-	CVARAF("cl_ragdoll_pileup", "0", "cl_quake_pileup", CVAR_ARCHIVE),
-	CVARAF("cl_ragdoll_pileup_live", "4", "cl_quake_pileup_live", CVAR_ARCHIVE),
+	CVARAF("cl_ragdoll_pileup", "1", "cl_quake_pileup", CVAR_ARCHIVE),
+	CVARAF("cl_ragdoll_pileup_live", "16", "cl_quake_pileup_live", CVAR_ARCHIVE),
 	CVARAF("cl_ragdoll_sfx", "1", "cl_quake_sfx", CVAR_ARCHIVE),
 	CVARAF("cl_ragdoll_impact_volume", "0.8", "cl_quake_impact_volume", CVAR_ARCHIVE),
 	CVARAF("cl_ragdoll_blood", "1", "cl_quake_blood", CVAR_ARCHIVE),
-	CVARAF("cl_ragdoll_blood_max", "64", "cl_quake_blood_max", CVAR_ARCHIVE),
+	CVARAF("cl_ragdoll_blood_max", "192", "cl_quake_blood_max", CVAR_ARCHIVE),
 	CVARAF("cl_ragdoll_clear", "0", "cl_quake_clear", CVAR_NOSAVE),
 	CVARAF("cl_ragdoll_warm", "1", "cl_quake_warm", CVAR_NOSAVE),
 	CVARF("cl_ragdoll_eyes", "1", CVAR_ARCHIVE),
 	CVARF("cl_ragdoll_throw", "0.65", CVAR_ARCHIVE),
-	CVARF("cl_ragdoll_break", "900", CVAR_ARCHIVE),
-	CVARF("cl_ragdoll_cogs", "5", CVAR_ARCHIVE),
-	CVARF("cl_ragdoll_sparks", "10", CVAR_ARCHIVE),
-	CVARF("cl_ragdoll_fade", "1.2", CVAR_ARCHIVE)
+	CVARF("cl_ragdoll_break", "50", CVAR_ARCHIVE),
+	CVARF("cl_ragdoll_cogs", "4", CVAR_ARCHIVE),
+	CVARF("cl_ragdoll_sparks", "1", CVAR_ARCHIVE),
+	CVARF("cl_ragdoll_fade", "2", CVAR_ARCHIVE)
 };
 
 static void CL_QuakeAvatar_f(void)
