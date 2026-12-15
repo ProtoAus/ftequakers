@@ -82,11 +82,9 @@ typedef struct
 	vrect_t vrect;
 	float yawpercount, pitchpercount;	//degrees per mouse count, signed; 0: that axis does not turn the view
 	float viewpitch, minpitch, maxpitch;	//CL_ClampPitch's clamp, about the pitch this frame simulated
-	float maxdeg;				//maximum declared turn (degrees)
 	qboolean viewmodel;			//r_latewarp_viewmodel: hold the viewmodel (depth < vmdepth) still
 	float vmdepth;				//Patch 2278: R_ViewmodelDepthLimit of the view drawn
 	qboolean pos;				//move with the player too
-	float posmax;				//maximum supported extrapolation, units
 	int posgrid;				//r_latewarp_posgrid, pixels a mesh cell
 	vec3_t origin;				//the eye it was drawn from
 	vec3_t velocity;			//the player's predicted velocity then
@@ -99,7 +97,8 @@ int LateWarp2_SwapInterval(void);
 int LateWarp2_Cap(void);
 int LateWarp2_AutoCap(void);
 float LateWarp_RenderFPS(float fps);
-qboolean LateWarp_MenuSet(int cap, float value);
+qboolean LateWarp_MenuSet(int option, float value);
+float LateWarp_Look(float viewpitch, float minpitch, float maxpitch, float *pitch, float *yaw);
 int LateWarp2_Overscan(void);	//mode 2 guard band per edge, percent of window size
 qboolean LateWarp_Reprojection(const float *proj, const vec3_t angles, const vec3_t origin, float dpitch, float dyaw,
 	const vec3_t neworigin, float *M);	//pure

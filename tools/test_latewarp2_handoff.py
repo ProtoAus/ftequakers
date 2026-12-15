@@ -1,63 +1,44 @@
 #!/usr/bin/env python3
-"""Exercise the presenter handoff routine from the candidate C source without a GPU."""
+"""Check the two shipping look paths, including frame handoff and large turns, without a GPU."""
 from pathlib import Path
 import re
 import subprocess
 import tempfile
 
-root = Path(__file__).resolve().parents[1]
-src = (root / 'engine/gl/gl_latewarp2.c').read_text()
-look = re.search(r'static float LW2_Look\(.*?^}', src, re.S | re.M).group(0)
-program = '''
+engine = Path(__file__).resolve().parents[1] / 'engine'
+core = (engine / 'client/r_latewarp.c').read_text()
+src = (engine / 'gl/gl_latewarp2.c').read_text()
+shared = re.search(r'^float LateWarp_Look\(.*?^}', core, re.S | re.M)[0]
+look = re.search(r'^static float LW2_Look\(.*?^}', src, re.S | re.M)[0]
+program = r'''
 #include <math.h>
 #include <assert.h>
 #include <stdio.h>
-#define min(a,b) ((a)<(b)?(a):(b))
 #define bound(a,b,c) ((b)<(a)?(a):((b)>(c)?(c):(b)))
-typedef int qboolean;
-typedef struct {float minpitch,maxpitch,viewpitch,maxdeg;} latewarp_snap_t;
-static struct { float handoff[2], lookerror[2]; double lastlook; struct { unsigned capped, smoothed; } stats; } lw2;
-''' + look + '''
+typedef struct {float minpitch,maxpitch,viewpitch,pitchpercount,yawpercount;} latewarp_snap_t;
+''' + shared + '\n' + look + r'''
 int main(void) {
-    latewarp_snap_t s = {-70,80,0,6};
-    float p,y,seen,last;
-    double t=10, dt=1./144;
-    // Below cap: no smoothing and no artificial lag when a new frame arrives.
-    LW2_Look(&s,0,t,0,2,&p,&y);
-    assert(p==0 && y==2 && !lw2.stats.capped && !lw2.stats.smoothed);
-    LW2_Look(&s,1,t+=dt,0,0,&p,&y);
-    assert(p==0 && y==0 && !lw2.stats.capped && !lw2.stats.smoothed);
-    // A turn of ten degrees after input drain, but the six-degree limit kept four hidden.
-    LW2_Look(&s,0,t+=dt,0,10,&p,&y);
-    assert(p==0 && y==6 && lw2.stats.capped==1);
-    // Simulation draws the full ten degrees. Compare handoff with the old zero-offset behavior.
-    LW2_Look(&s,1,t+=dt,0,0,&p,&y);
-    seen=10+y;
-    assert(seen>6 && seen<7);
-    printf("144Hz handoff: %.3f deg first step instead of 4 deg\\n",seen-6);
-    last=seen;
-    for(int i=0;i<60;i++) {
-        LW2_Look(&s,i%4==0,t+=dt,0,0,&p,&y);
-        seen=10+y;
-        assert(seen>=last && seen<=10);
-        last=seen;
-    }
-    assert(seen==10);
-    // Both axes share the radial cap, and the pitch does not overshoot the game clamp.
-    LW2_Look(&s,0,t+=dt,7,7,&p,&y);
-    assert(fabsf(hypotf(p,y)-6)<1e-5f);
-    s.viewpitch=79;
-    LW2_Look(&s,1,t+=dt,1,0,&p,&y);
-    assert(s.viewpitch+p<=s.maxpitch);
-    // P2368: full supported turn in a single update, without altering smaller deltas.
-    // A fresh engagement has no residual handoff from the preceding six-degree case.
-    lw2.handoff[0]=lw2.handoff[1]=lw2.lookerror[0]=lw2.lookerror[1]=0;
-    s.viewpitch=0; s.maxdeg=30;
-    LW2_Look(&s,0,t+=dt,0,0,&p,&y);
-    LW2_Look(&s,1,t+=dt,12,16,&p,&y);
-    assert(p==12 && y==16);
-    LW2_Look(&s,0,t+=dt,24,32,&p,&y);
-    assert(p==18 && y==24);
+    latewarp_snap_t s = {-70,80,0,0.5f,-0.5f};
+    double total[2]={-4,0},consumed[2]={0};
+    float p,y;
+    assert(LW2_Look(&s,total,consumed,&p,&y)==2 && p==0 && y==2);
+    total[0]=-64; total[1]=48;
+    assert(LW2_Look(&s,total,consumed,&p,&y)==40 && p==24 && y==32);
+    total[0]=-1620;
+    LW2_Look(&s,total,consumed,&p,&y);
+    assert(y==810 && p==24);
+    // New frame consumed the whole turn. No lag correction, even on the first presentation.
+    consumed[0]=total[0]; consumed[1]=total[1];
+    assert(!LW2_Look(&s,total,consumed,&p,&y) && !p && !y);
+    total[0]+=360; total[1]+=240; s.viewpitch=79;
+    LW2_Look(&s,total,consumed,&p,&y);
+    assert(p==1 && y==-180);
+    p=-300; y=-720;
+    LateWarp_Look(0,-70,80,&p,&y);
+    assert(p==-70 && y==-720);
+    p=0; y=INFINITY;
+    assert(!LateWarp_Look(0,-70,80,&p,&y) && !p && !y);
+    puts("uncapped turn and handoff: small, combined 40 degrees, 810 degrees, reversed yaw, game pitch endpoints OK");
 }
 '''
 with tempfile.TemporaryDirectory(prefix='latewarp2-handoff-') as tmp:

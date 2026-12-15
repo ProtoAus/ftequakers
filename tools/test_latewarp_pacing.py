@@ -63,7 +63,8 @@ static struct {int presentation_version, vrr_feedback, vrr_output_overflow, vrr_
 static void WL_AskFeedbackFor(unsigned frame, int probe) {assert(!frame && probe); probes++;}
 static int R_PipelineHud_Active(void) {return hud;}
 static int WL_PollDriverVRR(const struct wloutput_s *o) {assert(o); return driver;}
-typedef struct {vec3_t velocity,debugmove; float posmax;} latewarp_snap_t;
+typedef struct {vec3_t velocity,debugmove;} latewarp_snap_t;
+#define VectorClear(v) memset(v,0,sizeof(vec3_t))
 static struct {int vsync, caphz, quit;} lw2;
 static int polls;
 static bool WL_PresenterWaitInput(double s) {
@@ -73,7 +74,6 @@ static bool WL_PresenterWaitInput(double s) {
     return true;
 }
 '''
-program += '\n'.join(re.findall(r'^#define LW_MAX_.*', core, re.M)) + '\n'
 program += core[core.index('#define LW_NV'):core.index('static mesh_t\tlw_mesh;')] + 'static mesh_t lw_mesh;\n'
 program += functions(core, 'LW_BuildMesh', 'LateWarp2_Cap', 'LateWarp2_AutoCap', 'LateWarp_RenderFPS', 'LW_MovingClock')
 for platform in ['linux', 'win']:
@@ -187,7 +187,7 @@ int main(void) {
     polls=0; LW2_WaitForCap(clock_s-.020,0); assert(!polls);
     lw2.caphz=0; LW2_WaitForCap(clock_s,0); assert(!polls);
     puts("presenter: independent and adaptive 340 FPS, budgeted sample then swap, no catch-up, live disable OK");
-    latewarp_snap_t s={{3000,4000,0},{0,0,0},LW_MAX_MOVE};
+    latewarp_snap_t s={{3000,4000,0},{0,0,0}};
     vec3_t m;
     playerview_t pv={0,{0,1}};
     cl.gamespeed=1;
@@ -196,13 +196,16 @@ int main(void) {
     pv.statsf[STAT_FS_TASPAUSE]=1; assert(!LW_MovingClock(&pv)); pv.statsf[STAT_FS_TASPAUSE]=0;
     pv.statsf[STAT_FS_TIMESCALE]=.25f; assert(!LW_MovingClock(&pv)); pv.statsf[STAT_FS_TIMESCALE]=1;
     pv.pmovetype=PM_FREEZE; assert(!LW_MovingClock(&pv));
-    assert(LW_MAX_TURN==30 && s.posmax==1024);
     assert(fabsf(LW2_Move(&s,.020,m)-100)<.001f && fabsf(m[1]-80)<.001f);
     assert(LW2_Move(&s,-1,m)==0);
-    assert(LW2_Move(&s,1,m)==1024 && fabsf(VectorLength(m)-1024)<.001f);
-    s.debugmove[0]=1600;
-    assert(LW2_Move(&s,0,m)==1024 && m[0]==1024 && m[1]==0);
-    puts("translation: velocity, time and distance bounds, forced offset share range OK");
+    assert(LW2_Move(&s,1,m)==1250 && m[0]==750 && m[1]==1000); // stale-frame age guard, not distance
+    s.velocity[0]=60000; s.velocity[1]=-80000;
+    assert(LW2_Move(&s,.125,m)==12500 && m[0]==7500 && m[1]==-10000);
+    s.debugmove[0]=-1600;
+    assert(LW2_Move(&s,0,m)==1600 && m[0]==-1600 && m[1]==0);
+    s.debugmove[0]=INFINITY;
+    assert(!LW2_Move(&s,.1,m) && !m[0] && !m[1]);
+    puts("translation: full velocity and forced offsets, stale frame, pause and invalid input OK");
 }
 '''
 

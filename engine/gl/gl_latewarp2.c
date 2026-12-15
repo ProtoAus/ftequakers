@@ -54,7 +54,7 @@ typedef struct
 typedef struct
 {
 	unsigned int presents, taken, late, turned, moved;
-	unsigned int capped, smoothed, edgeclamped;
+	unsigned int edgeclamped;
 	double sumint, maxint, minint, sumdeg, maxdeg, summove, maxmove;
 } lw2stats_t;
 
@@ -95,8 +95,6 @@ static struct
 	int front;
 	double total[2];		//every count received (and every debugspin count made)
 	double carry[2];		//counts a full forward queue could not take yet
-	vec2_t handoff, lookerror;	//display-only pitch/yaw correction and most recently unshown turn
-	double lastlook;
 
 	// Stats is presenter-private. Publish a coherent snapshot under the existing handoff lock.
 	lw2stats_t stats, snapshot;
@@ -215,7 +213,7 @@ static const char *lw2_fs =
 	"	{\n"
 	"		vec2 center = (uv - 0.5) * u_crop + 0.5;\n"
 	"		vec3 h = m_warp * vec3(center * 2.0 - 1.0, 1.0);\n"
-	"		vec2 suv = clamp(h.xy / max(h.z, 0.001), -3.0, 3.0) * 0.5 + 0.5;\n"
+	"		vec2 suv = h.z > 0.001 ? clamp(h.xy / h.z, -1.0, 1.0) * 0.5 + 0.5 : center;\n"
 	"		if (u_has.y > 0.5)\n"
 	"		{\n"
 	"			if (texture2D(s_depth, center).r < u_has.w) suv = center;\n"
@@ -269,7 +267,7 @@ static const char *lw2_posvs =
 	"		d = (b <= 1.0) ? b : 1.0;\n"
 	"	}\n"
 	"	vec4 c = m_reproj * vec4(v_pos * 2.0 - 1.0, d * 2.0 - 1.0, 1.0);\n"
-	"	if (c.w < 0.0001) c.w = 0.0001;\n"
+	// Keep signed w: GL must clip parts of the mesh behind the new camera on large turns or translations.
 	"	c.z = min(c.z, c.w * 0.99999);\n"
 	"	uv = v_pos;\n"
 	"	gl_Position = c;\n"
@@ -369,65 +367,31 @@ static qboolean LW2_Grid(int w, int h, int cell)
 	return true;
 }
 
-/*Do not filter ordinary mouse movement. Only carry the unshown part of a turn across a frame
-  handoff, then pay it back over multiple presents instead of snapping on arrival of the new frame.*/
-static float LW2_Look(const latewarp_snap_t *sn, qboolean fresh, double now, float pitch, float yaw, float *dpitch, float *dyaw)
+// P2375: no hidden remainder to smooth on handoff. A fresh scene has already consumed its own counts.
+static float LW2_Look(const latewarp_snap_t *sn, const double *total, const double *counts, float *dpitch, float *dyaw)
 {
-	float dt = bound(0, now - lw2.lastlook, 0.05);
-	float scale = 1 - expf(-dt / 0.040f);
-	float lag, mag;
-
-	if (fresh)
-	{
-		lw2.handoff[0] = lw2.lookerror[0];
-		lw2.handoff[1] = lw2.lookerror[1];
-	}
-	lw2.lastlook = now;
-	lag = hypotf(lw2.handoff[0], lw2.handoff[1]);
-	if (lag > 0.01f)
-	{
-		scale = min(scale, 400 * dt / lag);
-		lw2.handoff[0] *= 1 - scale;
-		lw2.handoff[1] *= 1 - scale;
-		lw2.stats.smoothed++;
-	}
-	else
-		lw2.handoff[0] = lw2.handoff[1] = 0;
-
-	*dpitch = bound(sn->minpitch, sn->viewpitch + pitch + lw2.handoff[0], sn->maxpitch) - sn->viewpitch;
-	*dyaw = yaw + lw2.handoff[1];
-	mag = hypotf(*dpitch, *dyaw);
-	if (mag > sn->maxdeg)
-	{
-		scale = sn->maxdeg / mag;
-		*dpitch *= scale;
-		*dyaw *= scale;
-		mag = sn->maxdeg;
-		lw2.stats.capped++;
-	}
-	lw2.lookerror[0] = *dpitch - pitch;
-	lw2.lookerror[1] = *dyaw - yaw;
-	return mag;
+	*dyaw = sn->yawpercount * (total[0] - counts[0]);
+	*dpitch = sn->pitchpercount * (total[1] - counts[1]);
+	return LateWarp_Look(sn->viewpitch, sn->minpitch, sn->maxpitch, dpitch, dyaw);
 }
 
-// Follow velocity since the scene's input sample, never extrapolate a long pause. Test the same range in both paths.
+// No distance cap. Keep the age guard: a stalled renderer is not evidence of continued motion.
 static float LW2_Move(const latewarp_snap_t *sn, double age, vec3_t move)
 {
-	float len, dt = bound(0, age, 0.25);
+	float dt = bound(0, age, 0.25);
 	if (sn->debugmove[0] || sn->debugmove[1] || sn->debugmove[2])
 		VectorCopy(sn->debugmove, move);
 	else
 		VectorScale(sn->velocity, dt, move);
-	len = VectorLength(move);
-	if (len > sn->posmax)
+	if (!isfinite(move[0]) || !isfinite(move[1]) || !isfinite(move[2]))
 	{
-		VectorScale(move, sn->posmax / len, move);
-		len = sn->posmax;
+		VectorClear(move);
+		return 0;
 	}
-	return len;
+	return VectorLength(move);
 }
 
-static void LW2_Draw(const lw2set_t *s, double now, qboolean fresh)
+static void LW2_Draw(const lw2set_t *s, double now)
 {
 	static const float tri[6] = {-1,-1, 3,-1, -1,3};
 	float H[9] = {1,0,0, 0,1,0, 0,0,1}, M[16];
@@ -440,16 +404,9 @@ static void LW2_Draw(const lw2set_t *s, double now, qboolean fresh)
 
 	if (scene && sn->warp)
 	{	//the counts that arrived after this frame read its input, turned as IN_MoveMouse will turn them
-		float yaw = sn->yawpercount * (lw2.total[0] - s->counts[0]);
-		float pitch = sn->pitchpercount * (lw2.total[1] - s->counts[1]);
-		pitch = bound(sn->minpitch, sn->viewpitch + pitch, sn->maxpitch) - sn->viewpitch;
-		if (sn->maxdeg > 0)
-			mag = LW2_Look(sn, fresh, now, pitch, yaw, &dpitch, &dyaw);
+		mag = LW2_Look(sn, lw2.total, s->counts, &dpitch, &dyaw);
 		if (mag > 0 && !LateWarp_Homography(sn->proj, sn->view, sn->angles, dpitch, dyaw, H))
-		{
 			dpitch = dyaw = mag = 0;
-			lw2.handoff[0] = lw2.handoff[1] = lw2.lookerror[0] = lw2.lookerror[1] = 0;
-		}
 		if (mag > 0)
 		{
 			int i;
@@ -469,11 +426,6 @@ static void LW2_Draw(const lw2set_t *s, double now, qboolean fresh)
 				}
 			}
 		}
-	}
-	if (!scene || !sn->warp || sn->maxdeg <= 0)
-	{
-		lw2.handoff[0] = lw2.handoff[1] = lw2.lookerror[0] = lw2.lookerror[1] = 0;
-		lw2.lastlook = now;
 	}
 
 	EGL_PresenterSize(&w, &h);
@@ -733,7 +685,7 @@ static int LW2_Thread(void *arg)
 		if (s->snap.spin && s->snap.warp && s->snap.yawpercount && lastdraw >= 0)
 			LW2_ForwardSynth(s->snap.spin * (now - lastdraw) / s->snap.yawpercount, 0);	//r_latewarp_debugspin
 		lastdraw = now;
-		LW2_Draw(s, now, fresh);
+		LW2_Draw(s, now);
 		now = Sys_DoubleTime();
 		drawcost += 0.125 * (bound(0.0, now - start, 0.00025) - drawcost);
 		//A fast draw after a slow one must not submit too close to the previous swap.
@@ -855,8 +807,7 @@ static void LW2_Stats(qboolean reset)
 		lw2.published, stats.taken, stats.taken ? (double)stats.presents / stats.taken : 0);
 	Con_Printf("  turned %u presents: mean %.3f deg, max %.3f deg; forwarded counts %.0f, %.0f\n", stats.turned,
 		stats.turned ? stats.sumdeg / stats.turned : 0, stats.maxdeg, lw2.drained[0], lw2.drained[1]);
-	Con_Printf("  turn capped %u, smoothing handoff %u, rotation hit scene edges %u presents\n",
-		stats.capped, stats.smoothed, stats.edgeclamped);
+	Con_Printf("  rotation hit scene edges %u presents\n", stats.edgeclamped);
 	Con_Printf("  positional reprojection: moved %u presents, mean %.2f units, max %.2f\n", stats.moved,
 		stats.moved ? stats.summove / stats.moved : 0, stats.maxmove);
 }
@@ -904,8 +855,6 @@ static void LW2_Engage(void)
 	lw2.resetstats = false;
 	memset(&lw2.stats, 0, sizeof(lw2.stats));
 	lw2.snapshot = lw2.stats;
-	lw2.handoff[0] = lw2.handoff[1] = lw2.lookerror[0] = lw2.lookerror[1] = 0;
-	lw2.lastlook = 0;
 	lw2.srgb = !!(vid.flags & VID_SRGB_FB_LINEAR);
 
 	GLBE_FBO_SetWindow(NULL, false);

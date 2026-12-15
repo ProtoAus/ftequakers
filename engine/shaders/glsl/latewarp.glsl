@@ -28,7 +28,8 @@ void main ()
 {
 	// P2368: both terms are affine across the quad, their ratio is not. Divide here, not at mesh corners.
 	float z = dot(e_latewarp.yzw, vec3(tc0, 1.0));
-	vec2 tc = clamp(numerator / max(z, 0.001), 0.0, 1.0);
+	// A ray behind the old camera has no source. Keep the last scene there instead of flipping a corner across the screen.
+	vec2 tc = z > 0.001 ? clamp(numerator / z, 0.0, 1.0) : tc0;
 	vec2 c = tc;
 	if (texture2D(s_fullbright, tc0).r < e_latewarp.x)
 		c = tc0;

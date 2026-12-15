@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2375 — Uncapped LateWarp deltas and Graphics controls (OpenGL client)
+
+**Problem.** 30 degrees and 1024 units were software clamps, not projection limits. After a large turn the independent presenter also smoothed the withheld input into later frames.
+
+**Change.** Both modes use the entire pending turn, subject to the game's pitch endpoints. Mode 2 applies the full displacement for the sample age and has no unapplied turn to carry over to a new scene. Keep invalid-input, pause and stale-frame protection (do not extrapolate velocity beyond 250 ms). Keep signed clip coordinates for depth geometry. A ray behind the original camera has no source: keep the previous scene at that pixel. Large disocclusions can still stretch or show old scenery until a new frame. Existing run headers and journals use -1 in the numeric turn field for unlimited; recording latches and simulated angles are unchanged. The Graphics tab selects all six player options through local controls.
+
+**Verified.** Linux client and client QC, offline Wayland software GL. Forced mode 1 turns at 60 and 180 degrees; mode 2 exercised turns beyond 30 and a 2000-unit offset on 97 presentations. Real pointer events selected the tab, all six rows and Hz - 20 from the drop-down. tools/test_latewarp2_handoff.py and test_latewarp_pacing.py include a multi-revolution handoff and 12500-unit velocity displacement, plus invalid input, pause, cadence and projection checks. No hardware performance claim.
+
 ## Patch 2372 — Ragdoll controls, impact carry and breakaway parts (client)
 
 **Problem.** Impact removed all velocity into the wall. The new robot had no impact expressions or mechanical debris. Model and crash controls still used Quake names and were scattered across the console and Settings.

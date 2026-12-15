@@ -8292,7 +8292,8 @@ static struct {
 	{"sys_openfolder",			PF_cl_sys_openfolder,		0},		//FTESurf Patch 1797: float(string gamepath)
 	{"tasrev_sign",				PF_cl_tasrev_sign,			0},		//FTESurf P1090: string(string sha, string parent, string mapcrc, float from, float to)
 	{"latewarp_target",	PF_cs_latewarp_target,	0},	// P2368: -1 without presenter, 0 without auto cap
-	{"latewarp_set",	PF_cs_latewarp_set,	0},	// P2368: hud_gfx, local click/command only
+	{"latewarp_set",	PF_cs_latewarp_set,	0},	// P2368: old 0/1 selectors
+	{"latewarp_option",	PF_cs_latewarp_set,	0},	// P2375: extended tab (old engines treat every nonzero selector as cap)
 	{"movementprofile_switch",	PF_cs_movementprofile_switch,	0},		//FTESurf P1598: float(string mode)
 	{"cmdlevel_local",		PF_cs_cmdlevel_local,		0},		//FTESurf P1598: float()
 
@@ -10923,8 +10924,9 @@ static void QCBUILTIN PF_cl_tasrev_sign (pubprogfuncs_t *prinst, struct globalva
 // P2368: like the mode picker below. Never queue arbitrary text or relax CVAR_NOTFROMSERVER.
 static void QCBUILTIN PF_cs_latewarp_set(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
 {
+	float option = G_FLOAT(OFS_PARM0);
 	G_FLOAT(OFS_RETURN) = (CSQC_RealKey() || csqc_cmdlevel == RESTRICT_LOCAL) &&
-		LateWarp_MenuSet(G_FLOAT(OFS_PARM0) != 0, G_FLOAT(OFS_PARM1));
+		option >= 0 && option <= 5 && option == (int)option && LateWarp_MenuSet((int)option, G_FLOAT(OFS_PARM1));
 }
 static void QCBUILTIN PF_cs_latewarp_target(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
 {
