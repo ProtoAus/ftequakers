@@ -4156,18 +4156,31 @@ static int VKBE_WarmSourceBatch(const batch_t *batch, unsigned int target, unsig
 // Like GL prediction, run after shader reload and before leaving the loading card.
 // A driver compile already under way can exceed the deadline. Stop on failure,
 // budget or count cap. Every handle is owned by the program's ordinary list.
+static qboolean VKBE_CanWarmWorld(const model_t *world)
+{
+	extern cvar_t r_glsl_warm, r_mapready_predict;
+	return vk_source_world_warm.ival > 0 && r_glsl_warm.ival && r_mapready_predict.value > 0 &&
+		qrenderer == QR_VULKAN && Sys_IsMainThread() && vk.device && !vk.devicelost && !vk.neednewswapchain &&
+		vk.backbuf_count && vk.multisamplebits && world && world->loadstate == MLS_LOADED &&
+		(world->engineflags & MDLF_SOURCEBSP) && !world->submodelof;
+}
 void VKBE_SourceWorldMapActive(void)
 {
-	extern cvar_t r_glsl_warm, r_mapready_predict, r_dither;
-	const model_t *world = cl.worldmodel;
+	extern cvar_t r_mapready_predict, r_dither;
+	const model_t *world;
 	unsigned int phase, target = 0, flip, scanned = 0, built = 0, failed = 0;
 	double start, deadline;
 	qboolean gamma;
-	if (vk_source_world_warm.ival <= 0 || !r_glsl_warm.ival || !(r_mapready_predict.value > 0) ||
-		qrenderer != QR_VULKAN || !Sys_IsMainThread() || !vk.device || vk.devicelost || vk.neednewswapchain ||
-		!vk.backbuf_count || !vk.multisamplebits || !world || world->loadstate != MLS_LOADED ||
-		!(world->engineflags & MDLF_SOURCEBSP) || world->submodelof)
+	if (!VKBE_CanWarmWorld(cl.worldmodel))
 		return;
+	// A loading redraw may recreate the swapchain. Never pump inside the batch walk.
+	SCR_ShaderPrep("vulkan", 0, 0);
+	world = cl.worldmodel;
+	if (!VKBE_CanWarmWorld(world))
+	{
+		SCR_ShaderPrepDone(0);
+		return;
+	}
 	start = Sys_DoubleTime();
 	deadline = start + min(r_mapready_predict.value, 10);
 	gamma = r_dither.ival || (V_UseSceneGamma() && (v_gamma.value != 1 || v_contrast.value != 1 ||
@@ -4204,7 +4217,9 @@ void VKBE_SourceWorldMapActive(void)
 	}
 
 done:
-	Con_DPrintf("Vulkan world warm: %u scanned, %u created, %u failed, %.2f ms\n", scanned, built, failed, (Sys_DoubleTime() - start) * 1000);
+	start = Sys_DoubleTime() - start;
+	Con_DPrintf("Vulkan world warm: %u scanned, %u created, %u failed, %.2f ms\n", scanned, built, failed, start * 1000);
+	SCR_ShaderPrepDone(start);
 }
 
 #ifdef RTLIGHTS

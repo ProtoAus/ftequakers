@@ -84,7 +84,7 @@ cvar_t r_forceprogramify = CVARAFD("r_forceprogramify", "0", "dpcompat_makeshitu
 cvar_t dpcompat_nopremulpics = CVARFD("dpcompat_nopremulpics", "0", CVAR_SHADERSYSTEM, "By default FTE uses premultiplied alpha for hud/2d images, while DP does not (which results in halos with low-res content). Unfortunately DDS files would need to be recompressed, resulting in visible issues.");
 #endif
 cvar_t r_glsl_precache = CVARFD("r_glsl_precache", "0", CVAR_SHADERSYSTEM, "Force all relevant glsl permutations to load upfront.");
-cvar_t r_glsl_warm = CVARFD("r_glsl_warm", "1", CVAR_ARCHIVE, "Prepare graphics effects while a map loads to avoid stutter later. 1 on, 0 off.");
+cvar_t r_glsl_warm = CVARFD("r_glsl_warm", "1", CVAR_ARCHIVE|CVAR_NOTFROMSERVER, "Shader warm-up: 1 prepares likely effects during map loads to reduce first-use stutter. 0 skips this extra wait and learns no new shaders. Required graphics still load.");
 
 //FTESurf Patch 1277: the warm list. A program permutation first drawn mid-run compiles in that frame: 25-190 ms when
 //the driver's shader cache lacks it (the first play after an update changes the GLSL; NVIDIA's OpenGL cache also
@@ -111,7 +111,7 @@ static struct
 	int fogged, fog, fogeligible, fogavailable, fogcompiled, fogfailed, fogpending;	//FTESurf Patch 1578: fog variants where fog can be drawn, last
 	int pred, predeligible, predavailable, predcompiled, predfailed, predpending;	//FTESurf Patch 2220: each material's own permutation
 	int prop, propeligible, propavailable, propcompiled, propfailed, proppending;	//FTESurf Patch 2232: static props, as the plugin lights them
-	double propdeadline;
+	double propdeadline, nextprogress;
 	int models, modelpending, modelfailed, modelunrequested;
 	int images, imagepending, imagefailed, imageunrequested;
 	unsigned int latecompiles, latefailed, lateimages, lateimagefailed;
@@ -5874,6 +5874,18 @@ static void MapReady_KeepAlive(void)
 #endif
 }
 
+// Only at activation, between compiles or jobs. Priority includes the route;
+// hits in later passes count as available, not another compile.
+static void MapReady_Progress(const char *phase)
+{
+	double now = Sys_DoubleTime();
+	if (now < mapready.nextprogress)
+		return;
+	mapready.nextprogress = now + 0.25;
+	SCR_ShaderPrep(phase, mapready.prioritycompiled + mapready.compiled + mapready.wholecompiled +
+		mapready.fogcompiled + mapready.predcompiled, now - mapready.epoch);
+}
+
 static void MapReady_Drain(double deadline, double otherdeadline)	//Patch 1501: other models wait to otherdeadline
 {
 	for (;;)
@@ -5887,6 +5899,7 @@ static void MapReady_Drain(double deadline, double otherdeadline)	//Patch 1501: 
 			mapready.budgethit = true;
 			break;
 		}
+		MapReady_Progress("resources");
 		// COM_HasWork omits executing workers. Poll actual resource states instead.
 		// One completion per deadline check; never an unbounded full worker sync.
 		if (!COM_DoWork(0, false))
@@ -5978,6 +5991,8 @@ static void MapReady_WarmPerm(program_t *prog, unsigned int p, unsigned int *see
 	}
 	else
 		MAPREADY_COUNT(compiled);
+	if (pass != 4 && !mapready.propdeadline)
+		MapReady_Progress(pass == 2 ? "fog" : pass == 3 ? "materials" : "effects");
 }
 #undef MAPREADY_COUNT
 // The versioned, loose per-map list only prioritizes work on existing GL
@@ -6131,6 +6146,7 @@ static qboolean MapReady_Priority(program_t **programs, unsigned int count, doub
 			mapready.prioritycompiled++;
 		else
 			mapready.priorityfailed++;
+		MapReady_Progress(route ? "route" : "map");
 	}
 	BZ_Free(buf);
 	return ntried != 0;
@@ -6284,6 +6300,8 @@ void GLSLWarm_MapActive(void)
 		mapready.state = !r_glsl_warm.ival ? "disabled" : "unsupported";
 	else
 	{
+		mapready.nextprogress = start + 0.25;
+		SCR_ShaderPrep("start", 0, 0);
 		GLSLWarm_Load();
 		MapReady_Drain(deadline, start + (deadline - start) * 0.5);	//Patch 1501: props get half; the rest stays the compiles'
 		capacity = min(r_numshaders, 32768) * (SHADER_PASS_MAX + 1);
@@ -6432,6 +6450,7 @@ void GLSLWarm_MapActive(void)
 			!mapready.modelpending && !mapready.modelfailed && !mapready.modelunrequested &&
 			!mapready.imagepending && !mapready.imagefailed && !mapready.imageunrequested)
 			mapready.state = "ready-closure";
+		SCR_ShaderPrepDone(Sys_DoubleTime() - start);
 	}
 	mapready.seconds = Sys_DoubleTime() - start;
 	mapready.invalidated = shader_reload_needed;

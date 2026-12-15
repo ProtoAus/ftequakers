@@ -17,6 +17,11 @@ PASS = INIT[INIT.index('VkResult VK_TryGetRenderPass('):INIT.index('void VK_DoPr
 assert 'err = VK_TryGetRenderPass(i, &pipeCreateInfo.renderPass);\n\tif (err)\n\t\treturn err;' in SOURCE
 
 
+# A normal game-input frame between sign-on packets must leave the plaque
+# up for warm-up. The isolated driver below cannot exercise the screen loop.
+assert 'if (!scr_loadingpumping && (Sys_DoubleTime() - scr_disabled_time > 60 || Key_Dest_Has(~kdm_game)))' in INIT
+
+
 def section(start, stop):
     pos = SOURCE.index(start)
     return SOURCE[pos:SOURCE.index(stop, pos)]
@@ -83,6 +88,18 @@ static struct { model_t *worldmodel; } mock_client;
 #define Sys_IsMainThread() main_thread
 #undef Sys_DoubleTime
 #define Sys_DoubleTime() (now += 0.25)
+static int cards, finishes, lose_on_draw;
+void SCR_ShaderPrep(const char *phase, int compiled, double elapsed)
+{
+    assert(!strcmp(phase,"vulkan") && !compiled && !elapsed && cards == finishes);
+    cards++;
+    if (lose_on_draw) vk.devicelost = true;
+}
+void SCR_ShaderPrepDone(double elapsed)
+{
+    assert(cards == finishes+1 && elapsed >= 0);
+    finishes++;
+}
 #undef Con_Printf
 #define Con_Printf(...) printf(__VA_ARGS__)
 #undef Con_DPrintf
@@ -237,8 +254,15 @@ int main(void)
     vk.devicelost = false;
     r_mapready_predict.value = 0;
     VKBE_SourceWorldMapActive();
-    assert(creates == 5 && now == 0);
     r_mapready_predict.value = 0.5f;
+    r_glsl_warm.ival = 0;
+    VKBE_SourceWorldMapActive();
+    assert(creates == 5 && now == 0 && cards == 0);
+    r_glsl_warm.ival = 1;
+    lose_on_draw = 1;
+    VKBE_SourceWorldMapActive();
+    assert(creates == 5 && now == 0 && cards == 1 && finishes == 1);
+    lose_on_draw = vk.devicelost = false;
     vk_source_world_warm.ival = 2;
     s.materialnofog = false;
     VKBE_SourceWorldMapActive();
@@ -259,7 +283,7 @@ int main(void)
     world.batches[SHADER_SORT_OPAQUE] = NULL;
     world.batches[SHADER_SORT_BLEND] = &batch;
     VKBE_SourceWorldMapActive();
-    assert(creates == 9 && binds == 1);
+    assert(creates == 9 && binds == 1 && cards == 5 && finishes == 5);
     assert(BE_FindPipeline(&p, SHADER_CULL_FRONT, s.passes[0].shaderbits, target | PERMUTATION_BUMPMAP | PERMUTATION_SOURCE_LINEAR_BLEND));
     clear();
     puts("PASS: speculative creation, retry, exact draw key, no speculative binds, device loss, optional fallback and budget");

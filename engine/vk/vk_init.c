@@ -4650,7 +4650,8 @@ static void VK_PaintScreen(void)
 	if (scr_disabled_for_loading)
 	{
 		extern float scr_disabled_time;
-		if (!scr_loadingpumping && (Sys_DoubleTime() - scr_disabled_time > 60 || !Key_Dest_Has(~kdm_game)))
+		// P2381: as on GL, keep the plaque during sign-on with only the game active.
+		if (!scr_loadingpumping && (Sys_DoubleTime() - scr_disabled_time > 60 || Key_Dest_Has(~kdm_game)))
 		{
 			//FIXME: instead of reenabling the screen, we should just draw the relevent things skipping only the game.
 			scr_disabled_for_loading = false;

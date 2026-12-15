@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2381 — Show and choose shader warm-up (client engine and menu QC)
+
+**Problem.** One loading label covered both the required reload and optional work. On one cold OpenGL load of bhop_canals, those steps took 1.78 and 17.95 seconds respectively. Players had no menu control or indication of progress. Vulkan could also drop the loading screen during sign-on with only game input active.
+
+**Change.** Settings > Performance exposes the archived r_glsl_warm switch (default on) and the last warm-up time this session. Off skips GL readiness waits, precompilation and learning, and Vulkan Source world pipeline warm-up. Required graphics still load. This trades first-use stalls for loading time, not steady FPS. GL shows the phase, successful builds and elapsed time at most four times a second between jobs or compiles. No guessed total. Vulkan uses the GL plaque lifetime and shows the phase before walking batches, rechecking the world and device after drawing. No redraw inside that walk.
+
+**Verified.** Linux and Win64 cross-builds, all three QC programs, readiness and Vulkan driver fixtures. On isolated Linux software renderers, bhop_canals showed the GL counter and Vulkan phase, then cleared both. Off skipped warm-up on both. GL recorded 32 late compiles with warm-up off versus 4 on at spawn. Scripted menu clicks switched off, on and off, saved 0 and reloaded with readiness disabled. These are functional checks, not GPU timings or a Windows playtest.
+
 ## Patch 2380 — Source reflections and baked lighting views on Vulkan (client engine)
 
 **Problem.** Where a Source map never built cubemaps, Vulkan still reflected the placeholder sky at full strength. Its world materials also ignored the smooth and point lightmap views.
