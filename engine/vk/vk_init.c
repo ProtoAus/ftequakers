@@ -51,6 +51,10 @@ void VK_RegisterVulkanCvars(void)
 	Cvar_Register (&vk_debug,					VKRENDEREROPTIONS);
 	Cvar_Register (&vk_dualqueue,				VKRENDEREROPTIONS);
 	Cvar_Register (&vk_gpu_profile, VKRENDEREROPTIONS);
+	{
+		extern cvar_t vk_source_world_warm;
+		Cvar_Register(&vk_source_world_warm, VKRENDEREROPTIONS);
+	}
 	Cvar_Register (&vk_draw_census, VKRENDEREROPTIONS);
 #ifdef RTLIGHTS
 	Cvar_Register (&vk_source_light_groups, VKRENDEREROPTIONS);
@@ -175,6 +179,11 @@ static void VK_Shutdown_PostProc(void);
 static void VKAE_ReleaseBuffer(void);
 static void VKAE_Reset(void);
 static VkSampleCountFlags vk_float_scene_samples;
+
+qboolean VK_SourceSceneFloat(qboolean scene_gamma)
+{
+	return scene_gamma && sh_config.texfmt[PTI_RGBA16F] && (vk_float_scene_samples & vk.multisamplebits);
+}
 static qboolean vk_nvidia_wayland, vk_short_acquire_wait;
 		
 struct vulkaninfo_s vk;
@@ -3113,6 +3122,12 @@ static qboolean VK_R_RenderScene_Cubemap(struct vk_rendertarg *fb)
 	qboolean initfaces;
 	const qboolean offscreen = fb != vk.rendertarg;
 
+	// Ordinary perspective does not use the cubemap projection shaders.
+	// Updating their ffov here would invalidate every pipeline on the first
+	// view (and again on FOV changes), just after map preparation.
+	if (r_projection.ival == PROJ_STANDARD)
+		return false;
+
 	if (!*ffov.string || !strcmp(ffov.string, "0"))
 	{
 		if (ffov.vec4[0] != scr_fov.value)
@@ -3994,8 +4009,7 @@ void	VK_R_RenderView				(void)
 		rt->rpassflags = 0;
 		if (vk.multisamplebits!=VK_SAMPLE_COUNT_1_BIT)
 			rt->rpassflags |= RP_MULTISAMPLE;
-		if ((r_refdef.flags & RDF_SCENEGAMMA) && sh_config.texfmt[PTI_RGBA16F] &&
-				(vk_float_scene_samples & vk.multisamplebits))
+		if (VK_SourceSceneFloat(!!(r_refdef.flags & RDF_SCENEGAMMA)))
 			rt->rpassflags |= RP_FP16;
 		VKBE_RT_Gen(rt, NULL, r_refdef.pxrect.width, r_refdef.pxrect.height, false, (r_renderscale.value < 0)?RT_IMAGEFLAGS-IF_LINEAR+IF_NEAREST:RT_IMAGEFLAGS);
 	}
@@ -5355,6 +5369,19 @@ static void VK_DestroyRenderPasses(void)
 }
 VkRenderPass VK_GetRenderPass(int pass)
 {
+	VkRenderPass handle = VK_NULL_HANDLE;
+	VkResult err = VK_TryGetRenderPass(pass, &handle);
+	if (err)
+		Sys_Error("%s creating render pass %i\n", VK_VKErrorToString(err), pass);
+	return handle;
+}
+
+// An optional pipeline may need a compatible pass before the first scene.
+// Do not publish an undefined driver output or make a failed prediction fatal.
+VkResult VK_TryGetRenderPass(int pass, VkRenderPass *handle)
+{
+	VkResult err;
+	VkRenderPass created = VK_NULL_HANDLE;
 	int numattachments;
 	static	VkAttachmentReference color_reference;
 	static	VkAttachmentReference depth_reference;
@@ -5388,7 +5415,10 @@ VkRenderPass VK_GetRenderPass(int pass)
 		pass &= ~RP_MULTISAMPLE;	//no difference
 
 	if (vk.renderpass[pass] != VK_NULL_HANDLE)
-		return vk.renderpass[pass];	//already built
+	{
+		*handle = vk.renderpass[pass];
+		return VK_SUCCESS;
+	}
 
 	numattachments = 0;
 	if ((pass&3)==RP_DEPTHONLY)
@@ -5519,9 +5549,12 @@ VkRenderPass VK_GetRenderPass(int pass)
 		}
 	}
 
-	VkAssert(vkCreateRenderPass(vk.device, &rp_info, vkallocationcb, &vk.renderpass[pass]));
-	DebugSetName(VK_OBJECT_TYPE_RENDER_PASS, (uint64_t)vk.renderpass[pass], va("RP%i", pass));
-	return vk.renderpass[pass];
+	err = vkCreateRenderPass(vk.device, &rp_info, vkallocationcb, &created);
+	if (err)
+		return err;
+	*handle = vk.renderpass[pass] = created;
+	DebugSetName(VK_OBJECT_TYPE_RENDER_PASS, (uint64_t)created, va("RP%i", pass));
+	return VK_SUCCESS;
 }
 
 void VK_DoPresent(struct vkframe *theframe)

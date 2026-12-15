@@ -1,0 +1,278 @@
+#!/usr/bin/env python3
+"""Build the real Vulkan pipeline lookup, bind and world prediction against a fake driver.
+
+CPATH=<Vulkan SDK include> python3 tools/test_vk_source_world_warm.py
+No running client, game data or GPU needed.
+"""
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import tempfile
+
+ENGINE = Path(__file__).resolve().parents[1] / 'engine'
+SOURCE = (ENGINE / 'vk/vk_backend.c').read_text()
+INIT = (ENGINE / 'vk/vk_init.c').read_text()
+PASS = INIT[INIT.index('VkResult VK_TryGetRenderPass('):INIT.index('void VK_DoPresent(struct vkframe *theframe)\n{')]
+assert 'err = VK_TryGetRenderPass(i, &pipeCreateInfo.renderPass);\n\tif (err)\n\t\treturn err;' in SOURCE
+
+
+def section(start, stop):
+    pos = SOURCE.index(start)
+    return SOURCE[pos:SOURCE.index(stop, pos)]
+
+
+PROJECTION = INIT[INIT.index('if (r_projection.ival == PROJ_STANDARD)', INIT.index('static qboolean VK_R_RenderScene_Cubemap(')):]
+PROJECTION = PROJECTION[:PROJECTION.index('facemask = 0;')]
+
+fixture = r'''
+#include "quakedef.h"
+#include "vkrenderer.h"
+#include "glquake.h"
+#include "shader.h"
+#include <assert.h>
+#include <stdlib.h>
+#include <strings.h>
+#include <setjmp.h>
+#undef Q_strncasecmp
+#define Q_strncasecmp strncasecmp
+#undef Z_Malloc
+#define Z_Malloc(n) calloc(1,n)
+#undef Sys_Error
+#define Sys_Error(...) longjmp(fatal, 1)
+#undef vkCmdBindPipeline
+#define vkCmdBindPipeline(cmd, point, pipe) do { assert(pipe); ++binds; } while (0)
+#undef r_refdef
+#define r_refdef scene
+static struct { unsigned int flipcull; } scene;
+static struct {
+    struct { VkPipeline activepipeline; } rc;
+    unsigned int modepermutation, forcebeflags;
+    backendmode_t mode;
+    shader_t *curshader;
+    qboolean shadowpass;
+} shaderstate;
+#undef r2d_coverage
+#define r2d_coverage 0
+#undef vk
+#define vk mock_device
+static struct vulkaninfo_s mock_device;
+#undef vkCreateRenderPass
+#undef DebugSetName
+#define DebugSetName(...) ((void)0)
+#define vkCreateRenderPass(dev, info, alloc, output) mock_pass(info, output)
+static unsigned pass_attempts;
+static VkResult mock_pass(const VkRenderPassCreateInfo *info, VkRenderPass *out)
+{
+    assert(info->attachmentCount && info->subpassCount);
+    *out = (VkRenderPass)123; // not defined on failure, must not enter the pass cache
+    return ++pass_attempts == 1 ? VK_ERROR_OUT_OF_DEVICE_MEMORY : VK_SUCCESS;
+}
+''' + PASS + r'''
+cvar_t r_alphacoverage, r_linearblend, r_reflectcube, vk_source_world_warm, r_glsl_warm, r_mapready_predict, r_dither;
+cvar_t r_xflip, v_gamma, v_contrast, v_contrastboost, v_brightness, v_shadows;
+static model_t world;
+static double now;
+static qboolean main_thread;
+#undef cl
+#define cl mock_client
+static struct { model_t *worldmodel; } mock_client;
+#undef qrenderer
+#define qrenderer QR_VULKAN
+#undef Sys_IsMainThread
+#define Sys_IsMainThread() main_thread
+#undef Sys_DoubleTime
+#define Sys_DoubleTime() (now += 0.25)
+#undef Con_Printf
+#define Con_Printf(...) printf(__VA_ARGS__)
+#undef Con_DPrintf
+#define Con_DPrintf(...) printf(__VA_ARGS__)
+cvar_t r_spikes, r_projection, ffov, scr_fov;
+static int reloads;
+#define Shader_NeedReload(all) (++reloads)
+static qboolean custom_projection(void)
+{
+    ''' + PROJECTION + r'''
+    return true;
+}
+#define VK_SourceSceneFloat(gamma) (gamma)
+#define V_UseSceneGamma() false
+static unsigned creates, binds;
+static jmp_buf fatal;
+static VkResult status;
+static VkResult BE_CreatePipeline(program_t *p, unsigned int flags, unsigned int bits, unsigned int perm, VkPipeline *out)
+{
+    assert(p && p->vert && p->frag);
+    (void)flags; (void)bits; (void)perm;
+    ++creates;
+    *out = status ? VK_NULL_HANDLE : (VkPipeline)(uintptr_t)creates;
+    return status;
+}
+''' + section('#define PERMUTATION_BEM_VR', '#undef BE_Init') + section(
+    'static struct pipeline_s *BE_AddPipeline(', 'static void BE_SetupTextureDescriptor(') + section(
+    'static qboolean VKBE_SourceSunProgramIs(', 'cvar_t vk_source_world_warm =') + section(
+    'static int VKBE_WarmSourceBatch(', '#ifdef RTLIGHTS') + r'''
+static program_t p;
+static shader_t s;
+static texnums_t t;
+static image_t image;
+static void clear(void)
+{
+    while (p.pipelines)
+    {
+        struct pipeline_s *next = p.pipelines->next;
+        free(p.pipelines);
+        p.pipelines = next;
+    }
+}
+int main(void)
+{
+    batch_t batch = {0};
+    const unsigned int target = PERMUTATION_BEM_FP16 | PERMUTATION_BEM_MULTISAMPLE;
+    const unsigned int bits = SBITS_MISC_DEPTHWRITE;
+    const unsigned int tex = PERMUTATION_BUMPMAP | PERMUTATION_REFLECTCUBEMASK;
+    const unsigned int perm = tex | PERMUTATION_FOG | PERMUTATION_SOURCE_CUTOUT_COVERAGE;
+    ffov.string = "";
+    scr_fov.value = 90;
+    r_projection.ival = PROJ_STANDARD;
+    assert(!custom_projection() && !reloads);
+    scr_fov.value = 100;
+    assert(!custom_projection() && !reloads);
+    r_projection.ival = PROJ_FISHEYE;
+    assert(custom_projection() && reloads == 1 && ffov.value == 100);
+    assert(custom_projection() && reloads == 1);
+    r_spikes.ival = 2;
+    s.remapto = batch.shader = &s;
+    s.flags = SHADER_CULL_FRONT | SHADER_NODLIGHT;
+    s.numpasses = 1;
+    s.passes[0].shaderbits = bits;
+    s.defaulttextures = &t;
+    s.passes[0].prog = &p;
+    p.vert = p.frag = (VkShaderModule)1;
+    p.name = "vmt/lightmapped#MASK=0.5";
+    p.stockvkprogram = p.sourcecutoutcoverage = true;
+    p.supportedpermutations = tex | PERMUTATION_FOG;
+    r_alphacoverage.ival = r_reflectcube.ival = 1;
+    t.bump = t.reflectcube = t.fullbright = &image;
+    image.status = TEX_LOADED;
+    shaderstate.rc.activepipeline = (VkPipeline)1234;
+    status = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    assert(VKBE_WarmSourceBatch(&batch, target, SHADER_CULL_FLIP, true) == -1);
+    assert(!p.pipelines && creates == 1 && !binds && shaderstate.rc.activepipeline == (VkPipeline)1234);
+    status = VK_SUCCESS;
+    assert(VKBE_WarmSourceBatch(&batch, target, SHADER_CULL_FLIP, true) == 1);
+    assert(!VKBE_WarmSourceBatch(&batch, target, SHADER_CULL_FLIP, true));
+    assert(creates == 2 && !binds && shaderstate.rc.activepipeline == (VkPipeline)1234);
+    assert(BE_FindPipeline(&p, SHADER_CULL_BACK, bits, target | perm) == p.pipelines);
+    scene.flipcull = SHADER_CULL_FLIP;
+    shaderstate.modepermutation = target;
+    assert(p.pipelines->reportwarm);
+    BE_BindPipeline(&p, s.flags, bits, perm, false);
+    assert(!p.pipelines->reportwarm);
+    BE_BindPipeline(&p, s.flags, bits, perm, false);
+    assert(binds == 1 && creates == 2 && shaderstate.rc.activepipeline == p.pipelines->pipeline);
+    // A wrong fog, format, blend or cull prediction can never be used for a draw.
+    assert(!BE_FindPipeline(&p, SHADER_CULL_BACK, bits, target | (perm ^ PERMUTATION_FOG)));
+    assert(!BE_FindPipeline(&p, SHADER_CULL_BACK, bits, perm));
+    assert(!BE_FindPipeline(&p, SHADER_CULL_BACK, 0, target | perm));
+    assert(!BE_FindPipeline(&p, SHADER_CULL_FRONT, bits, target | perm));
+    s.materialnofog = true;
+    r_reflectcube.ival = 0;
+    assert(VKBE_WarmSourceBatch(&batch, 0, 0, true) == 1);
+    assert(BE_FindPipeline(&p, SHADER_CULL_FRONT, bits, PERMUTATION_BUMPMAP));
+    s.passes[0].shaderbits |= SBITS_SRCBLEND_SRC_ALPHA;
+    assert(!VKBE_WarmSourceBatch(&batch, target, 0, false));
+    s.passes[0].shaderbits = bits;
+    p.name = "vmt/lightmapped_propsun";
+    assert(!VKBE_WarmSourceBatch(&batch, target, 0, false));
+    p.name = "vmt/unlit";
+    p.stockvkprogram = false;
+    assert(!VKBE_WarmSourceBatch(&batch, target, 0, false));
+    p.stockvkprogram = true;
+    clear();
+    status = VK_ERROR_DEVICE_LOST;
+    if (!setjmp(fatal))
+    {
+        VKBE_WarmSourceBatch(&batch, target, 0, true);
+        assert(!"device loss must not be swallowed");
+    }
+    assert(!p.pipelines && binds == 1 && creates == 4);
+    status = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    BE_BindPipeline(&p, s.flags, bits, perm, true);
+    BE_BindPipeline(&p, s.flags, bits, perm, true);
+    assert(p.pipelines && !p.pipelines->pipeline && !shaderstate.rc.activepipeline && creates == 5 && binds == 1);
+    clear();
+    // Real scheduling with a deterministic clock: no work until opted in,
+    // no work off the main thread, no new call after the deadline.
+    status = VK_SUCCESS;
+    vk.device = (VkDevice)1;
+    vk.multisamplebits = VK_SAMPLE_COUNT_4_BIT;
+    {
+        VkRenderPass handle = VK_NULL_HANDLE;
+        int index = RP_FULLCLEAR | RP_MULTISAMPLE | RP_FP16;
+        assert(VK_TryGetRenderPass(index, &handle) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+        assert(!handle && !vk.renderpass[index]);
+        assert(!VK_TryGetRenderPass(index, &handle) && handle == (VkRenderPass)123);
+        assert(!VK_TryGetRenderPass(index, &handle) && pass_attempts == 2);
+    }
+    r_dither.ival = r_glsl_warm.ival = 1;
+    r_mapready_predict.value = 1;
+    cl.worldmodel = &world;
+    world.loadstate = MLS_LOADED;
+    world.engineflags = MDLF_SOURCEBSP;
+    world.batches[SHADER_SORT_OPAQUE] = &batch;
+    main_thread = true;
+    VKBE_SourceWorldMapActive();
+    vk_source_world_warm.ival = 1;
+    main_thread = false;
+    VKBE_SourceWorldMapActive();
+    main_thread = true;
+    VKBE_SourceWorldMapActive(); // minimized before first swapchain
+    vk.backbuf_count = 3;
+    vk.neednewswapchain = true;
+    VKBE_SourceWorldMapActive();
+    vk.neednewswapchain = false;
+    vk.devicelost = true;
+    VKBE_SourceWorldMapActive();
+    vk.devicelost = false;
+    r_mapready_predict.value = 0;
+    VKBE_SourceWorldMapActive();
+    assert(creates == 5 && now == 0);
+    r_mapready_predict.value = 0.5f;
+    vk_source_world_warm.ival = 2;
+    s.materialnofog = false;
+    VKBE_SourceWorldMapActive();
+    assert(creates == 6 && binds == 1 && !shaderstate.rc.activepipeline);
+    assert(BE_FindPipeline(&p, SHADER_CULL_FRONT, bits, target | PERMUTATION_BUMPMAP | PERMUTATION_SOURCE_CUTOUT_COVERAGE));
+    r_mapready_predict.value = 1;
+    vk_source_world_warm.ival = 1;
+    VKBE_SourceWorldMapActive();
+    assert(creates == 6);
+    vk_source_world_warm.ival = 2;
+    VKBE_SourceWorldMapActive();
+    assert(BE_FindPipeline(&p, SHADER_CULL_FRONT, bits, target | PERMUTATION_FOG | PERMUTATION_BUMPMAP | PERMUTATION_SOURCE_CUTOUT_COVERAGE));
+    assert(creates == 7 && binds == 1 && !shaderstate.rc.activepipeline);
+    clear();
+    p.sourcelinearblend = true;
+    r_linearblend.ival = 1;
+    s.passes[0].shaderbits = SBITS_SRCBLEND_SRC_ALPHA | SBITS_DSTBLEND_ONE_MINUS_SRC_ALPHA;
+    world.batches[SHADER_SORT_OPAQUE] = NULL;
+    world.batches[SHADER_SORT_BLEND] = &batch;
+    VKBE_SourceWorldMapActive();
+    assert(creates == 9 && binds == 1);
+    assert(BE_FindPipeline(&p, SHADER_CULL_FRONT, s.passes[0].shaderbits, target | PERMUTATION_BUMPMAP | PERMUTATION_SOURCE_LINEAR_BLEND));
+    clear();
+    puts("PASS: speculative creation, retry, exact draw key, no speculative binds, device loss, optional fallback and budget");
+    return 0;
+}
+'''
+
+if __name__ == '__main__':
+    with tempfile.TemporaryDirectory() as tmp:
+        exe = Path(tmp) / 'world-warm'
+        includes = ['-I' + str(ENGINE / sub) for sub in ('client', 'common', 'gl', 'server', 'vk', 'qclib', 'd3d')]
+        subprocess.run([*shlex.split(os.environ.get('CC', 'cc')), '-std=gnu11', '-DVKQUAKE', '-DMULTITHREAD',
+                        '-DCONFIG_FILE_NAME=config_fteqw.h', '-Wall', '-Wextra', '-Werror',
+                        '-Wno-missing-field-initializers', *includes,
+                        '-x', 'c', '-', '-o', exe, '-lm'], input=fixture, text=True, check=True)
+        subprocess.run([exe], check=True)

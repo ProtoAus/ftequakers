@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2363 — Prepare Source world pipelines before the first run (Vulkan client)
+
+**Problem.** First sight of a new part of a map could block a frame on dozens of driver compiles. Ordinary perspective also updated the cubemap projection's automatic field of view before checking whether it needed that shader, requesting a global shader reload after loading.
+
+**Change.** Prepare ordinary stock lightmapped and unlit world pipelines after the activation reload. Use the draw path's exact program, state and permutation lookup, without binding, drawing or retaining map pointers. Skip an unavailable swapchain, cache only successful predictions and stop on failure. Keep normal draw fallback, including optional negative entries. Check ordinary perspective before touching projection shader settings. `vk_source_world_warm` defaults to 1 (clear variants), 2 also tries fog, 0 disables. Honors `r_glsl_warm` and the `r_mapready_predict` seconds budget, with a maximum of 256 new pipelines. In-flight driver work can overrun the deadline. `r_spikes 2` logs first use of prepared handles separately from new creates.
+
+**Verified.** Linux NVIDIA, fresh game caches, same client on a fixed Canals path at 4x MSAA: off/on/on/off worst frames 835/35/38/901 ms, with 884/863 ms of preparation in the two on runs. Separate trace: 33 late creates off, 32 prepared handles used and one late create on. Zero budget restored 33 late creates. No sustained FPS claim. Vulkan core and synchronization validation on Canals (MSAA off and 4x) and Boreas (4x); OpenGL route smoke only. `tools/test_vk_source_world_warm.py` covers key matching, failed allocations and retry, projection changes, device readiness and budget. Masked world tests, Linux client, Win64 cross-build and TLS check passed. No Windows runtime test.
+
 ## Patch 2362 — Send lighting arrays once per update (OpenGL client)
 
 **Problem.** For driver compatibility, shadow arrays, ambient cubes and Source lights are looked up both by name and by element zero. When both names resolved to the same location, every update sent the full array twice.

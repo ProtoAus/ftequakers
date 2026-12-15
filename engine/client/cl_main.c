@@ -562,6 +562,13 @@ void CL_MakeActive(char *gamename)
 		SCR_LoadTimesStage("shader warm list");
 		GLSLWarm_MapActive();
 	}
+#ifdef VKQUAKE
+	if (qrenderer == QR_VULKAN)
+	{
+		void VKBE_SourceWorldMapActive(void);
+		VKBE_SourceWorldMapActive();
+	}
+#endif
 #ifdef GLQUAKE
 	if (qrenderer == QR_OPENGL)
 	{	//FTESurf Patch 1575: the water capture targets, so the first sight of water allocates nothing

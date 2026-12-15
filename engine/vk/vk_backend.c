@@ -3372,9 +3372,9 @@ static void deformgen(const deformv_t *deformv, int cnt, vecV_t *src, vecV_t *ds
 	}
 }
 
-static void BE_CreatePipeline(program_t *p, unsigned int shaderflags, unsigned int blendflags, unsigned int permu, qboolean optional)
+// Map preparation has no draw, command buffer, current material or active pipeline.
+static VkResult BE_CreatePipeline(program_t *p, unsigned int shaderflags, unsigned int blendflags, unsigned int permu, VkPipeline *result)
 {
-	struct pipeline_s *pipe;
 	VkDynamicState dynamicStateEnables[2]={0};
 	VkPipelineDynamicStateCreateInfo dyn = {VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
 	VkVertexInputBindingDescription vbinds[VK_BUFF_MAX] = {{0}};
@@ -3413,23 +3413,6 @@ static void BE_CreatePipeline(program_t *p, unsigned int shaderflags, unsigned i
 	if (!p->vert || !p->frag)
 		Sys_Error("program missing required shader\n");	//PANIC
 
-
-	pipe = Z_Malloc(sizeof(*pipe));
-	if (!p->pipelines)
-		p->pipelines = pipe;
-	else
-	{	//insert at end. if it took us a while to realise that we needed it, chances are its not that common.
-		//so don't cause the other pipelines to waste cycles for it.
-		struct pipeline_s *prev;
-		for (prev = p->pipelines; ; prev = prev->next)
-			if (!prev->next)
-				break;
-		prev->next = pipe;
-	}
-
-	pipe->flags = shaderflags;
-	pipe->blendbits = blendflags;
-	pipe->permu = permu;
 
 	if (permu&PERMUTATION_BEM_WIREFRAME)
 	{
@@ -3586,7 +3569,7 @@ static void BE_CreatePipeline(program_t *p, unsigned int shaderflags, unsigned i
 		case SBITS_SRCBLEND_DST_ALPHA:				att_state[0].srcColorBlendFactor = VK_BLEND_FACTOR_DST_ALPHA;			att_state[0].srcAlphaBlendFactor = VK_BLEND_FACTOR_DST_ALPHA;			break;
 		case SBITS_SRCBLEND_ONE_MINUS_DST_ALPHA:	att_state[0].srcColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA;	att_state[0].srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA;	break;
 		case SBITS_SRCBLEND_ALPHA_SATURATE:			att_state[0].srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA_SATURATE;	att_state[0].srcAlphaBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA_SATURATE;	break;
-		default:	Sys_Error("Bad shader blend src\n"); return;
+		default:	Sys_Error("Bad shader blend src\n"); return VK_ERROR_INITIALIZATION_FAILED;
 		}
 		switch(blendflags & SBITS_DSTBLEND_BITS)
 		{
@@ -3598,7 +3581,7 @@ static void BE_CreatePipeline(program_t *p, unsigned int shaderflags, unsigned i
 		case SBITS_DSTBLEND_ONE_MINUS_DST_ALPHA:	att_state[0].dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA;	att_state[0].dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA;	break;
 		case SBITS_DSTBLEND_SRC_COLOR:				att_state[0].dstColorBlendFactor = VK_BLEND_FACTOR_SRC_COLOR;			att_state[0].dstAlphaBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;			break;
 		case SBITS_DSTBLEND_ONE_MINUS_SRC_COLOR:	att_state[0].dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR;	att_state[0].dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;	break;
-		default:	Sys_Error("Bad shader blend dst\n"); return;
+		default:	Sys_Error("Bad shader blend dst\n"); return VK_ERROR_INITIALIZATION_FAILED;
 		}
 		att_state[0].colorBlendOp = VK_BLEND_OP_ADD;
 		att_state[0].alphaBlendOp = VK_BLEND_OP_ADD;
@@ -3772,7 +3755,9 @@ static void BE_CreatePipeline(program_t *p, unsigned int shaderflags, unsigned i
 		i |= RP_VR;
 	if (permu&PERMUTATION_BEM_RGBA8)
 		i |= RP_RGBA8;
-	pipeCreateInfo.renderPass			= VK_GetRenderPass(i);
+	err = VK_TryGetRenderPass(i, &pipeCreateInfo.renderPass);
+	if (err)
+		return err;
 	pipeCreateInfo.subpass				= 0;
 	pipeCreateInfo.basePipelineHandle	= VK_NULL_HANDLE;
 	pipeCreateInfo.basePipelineIndex	= -1;	//used to create derivatives for pipelines created in the same call.
@@ -3804,40 +3789,77 @@ static void BE_CreatePipeline(program_t *p, unsigned int shaderflags, unsigned i
 	{
 		extern cvar_t r_spikes;
 		double start = r_spikes.ival ? Sys_DoubleTime() : 0;
-		err = vkCreateGraphicsPipelines(vk.device, vk.pipelinecache, 1, &pipeCreateInfo, vkallocationcb, &pipe->pipeline);
+		err = vkCreateGraphicsPipelines(vk.device, vk.pipelinecache, 1, &pipeCreateInfo, vkallocationcb, result);
 		if (start > 0)
 			Con_Printf("Vulkan first-use pipeline: %.2f ms %s\n", (Sys_DoubleTime() - start) * 1000, p->name ? p->name : "<unnamed>");
+		if (r_spikes.ival > 1)
+			Con_Printf("Vulkan pipeline key: %x %x %x\n", shaderflags, blendflags, permu);
 	}
-	if (err)
-	{	//valid err values are VK_ERROR_OUT_OF_HOST_MEMORY, VK_ERROR_OUT_OF_DEVICE_MEMORY, VK_ERROR_INVALID_SHADER_NV
-		//VK_INCOMPLETE is a Qualcom bug with certain spirv-opt optimisations.
-		shaderstate.rc.activepipeline = VK_NULL_HANDLE;
-		if (optional && err != VK_ERROR_DEVICE_LOST)
-		{
-			pipe->pipeline = VK_NULL_HANDLE;
-			return;
-		}
-		Sys_Error("%s creating pipeline %s for material %s. Check spir-v modules / drivers.\n", VK_VKErrorToString(err), p->name, shaderstate.curshader->name);
-		return;
+	if (!err)
+	{
+		if (ms.alphaToCoverageEnable)
+			Con_DPrintf("Vulkan Source cutout coverage: %ux %s\n", (unsigned int)ms.rasterizationSamples, p->name);
+		DebugSetName(VK_OBJECT_TYPE_PIPELINE, (uint64_t)*result, p->name);
 	}
-
-	if (ms.alphaToCoverageEnable)
-		Con_DPrintf("Vulkan Source cutout coverage: %ux %s\n", (unsigned int)ms.rasterizationSamples, p->name);
-	DebugSetName(VK_OBJECT_TYPE_PIPELINE, (uint64_t)pipe->pipeline, p->name);
-	vkCmdBindPipeline(vk.rendertarg->cbuf, VK_PIPELINE_BIND_POINT_GRAPHICS, shaderstate.rc.activepipeline=pipe->pipeline);
+	return err;
 }
+
+// A speculative failure must not poison a later required draw with a cached NULL.
+// Actual optional draws retain their negative cache and existing fallback.
+static struct pipeline_s *BE_AddPipeline(program_t *p, unsigned int shaderflags, unsigned int blendflags, unsigned int permu,
+	qboolean optional, qboolean warming)
+{
+	extern cvar_t r_spikes;
+	struct pipeline_s *pipe, **tail;
+	VkPipeline handle = VK_NULL_HANDLE;
+	VkResult err = BE_CreatePipeline(p, shaderflags, blendflags, permu, &handle);
+	if (err)
+	{
+		if (!optional || err == VK_ERROR_DEVICE_LOST)
+			Sys_Error("%s creating pipeline %s for material %s. Check spir-v modules / drivers.\n", VK_VKErrorToString(err), p->name,
+				warming ? "<map preparation>" : shaderstate.curshader->name);
+		if (warming)
+			return NULL;
+		handle = VK_NULL_HANDLE;
+	}
+	pipe = Z_Malloc(sizeof(*pipe));
+	pipe->flags = shaderflags;
+	pipe->blendbits = blendflags;
+	pipe->permu = permu;
+	pipe->pipeline = handle;
+	pipe->reportwarm = warming && r_spikes.ival > 1;
+	for (tail = &p->pipelines; *tail; tail = &(*tail)->next)
+		;
+	*tail = pipe;
+	return pipe;
+}
+
+static inline unsigned int BE_PipelineBlend(unsigned int bits)
+{
+	return bits & (SBITS_SRCBLEND_BITS | SBITS_DSTBLEND_BITS | SBITS_MASK_BITS | SBITS_ATEST_BITS |
+		SBITS_MISC_DEPTHWRITE | SBITS_MISC_NODEPTHTEST | SBITS_DEPTHFUNC_BITS | SBITS_LINES | SBITS_MISC_FULLRATE);
+}
+static inline unsigned int BE_PipelineFlags(unsigned int flags, unsigned int flipcull)
+{
+	flags &= SHADER_CULL_FRONT | SHADER_CULL_BACK | SHADER_POLYGONOFFSET;
+	if (flags & (SHADER_CULL_FRONT | SHADER_CULL_BACK))
+		flags ^= flipcull;
+	return flags;
+}
+static inline struct pipeline_s *BE_FindPipeline(program_t *p, unsigned int flags, unsigned int bits, unsigned int permu)
+{
+	struct pipeline_s *pipe;
+	for (pipe = p->pipelines; pipe; pipe = pipe->next)
+		if (pipe->flags == flags && pipe->blendbits == bits && pipe->permu == permu)
+			return pipe;
+	return NULL;
+}
+
 static void BE_BindPipeline(program_t *p, unsigned int shaderflags, unsigned int blendflags, unsigned int permu, qboolean optional)
 {
 	struct pipeline_s *pipe;
-	blendflags &=	0
-					| SBITS_SRCBLEND_BITS | SBITS_DSTBLEND_BITS | SBITS_MASK_BITS | SBITS_ATEST_BITS
-					| SBITS_MISC_DEPTHWRITE | SBITS_MISC_NODEPTHTEST | SBITS_DEPTHFUNC_BITS
-					| SBITS_LINES | SBITS_MISC_FULLRATE
-					;
-	shaderflags &= 0
-					| SHADER_CULL_FRONT | SHADER_CULL_BACK
-					| SHADER_POLYGONOFFSET
-					;
+	blendflags = BE_PipelineBlend(blendflags);
+	shaderflags = BE_PipelineFlags(shaderflags, r_refdef.flipcull);
 	permu |= shaderstate.modepermutation;
 	if (!shaderstate.shadowpass && shaderstate.curshader && shaderstate.curshader->wireframe && vk.fillmodenonsolid)
 		permu |= PERMUTATION_MATERIAL_LINES;	// GL draws shadow-map casters filled, as here
@@ -3854,28 +3876,22 @@ static void BE_BindPipeline(program_t *p, unsigned int shaderflags, unsigned int
 		permu |= PERMUTATION_BEM_COVERAGE;
 	}
 
-	if (shaderflags & (SHADER_CULL_FRONT | SHADER_CULL_BACK))
-		shaderflags ^= r_refdef.flipcull;
-
-	for (pipe = p->pipelines; pipe; pipe = pipe->next)
+	pipe = BE_FindPipeline(p, shaderflags, blendflags, permu);
+	if (!pipe)
+		pipe = BE_AddPipeline(p, shaderflags, blendflags, permu, optional, false);
+	if (pipe->pipeline != shaderstate.rc.activepipeline)
 	{
-		if (pipe->flags == shaderflags)
-			if (pipe->blendbits == blendflags)
-				if (pipe->permu == permu)
-				{
-					if (pipe->pipeline != shaderstate.rc.activepipeline)
-					{
-						shaderstate.rc.activepipeline = pipe->pipeline;
-						if (shaderstate.rc.activepipeline)
-							vkCmdBindPipeline(vk.rendertarg->cbuf, VK_PIPELINE_BIND_POINT_GRAPHICS, shaderstate.rc.activepipeline);
-					}
-					return;
-				}
+		if (pipe->reportwarm)
+		{
+			extern cvar_t r_spikes;
+			pipe->reportwarm = false;
+			if (r_spikes.ival > 1)
+				Con_Printf("Vulkan world warm hit: %x %x %x %s\n", shaderflags, blendflags, permu, p->name);
+		}
+		shaderstate.rc.activepipeline = pipe->pipeline;
+		if (shaderstate.rc.activepipeline)
+			vkCmdBindPipeline(vk.rendertarg->cbuf, VK_PIPELINE_BIND_POINT_GRAPHICS, shaderstate.rc.activepipeline);
 	}
-
-	//oh look. we need to build an entirely new pipeline object. hurrah... not.
-	//split into a different function because of abusive stack combined with windows stack probes.
-	BE_CreatePipeline(p, shaderflags, blendflags, permu, optional);
 }
 
 static void BE_SetupTextureDescriptor(texid_t tex, texid_t fallbacktex, VkDescriptorSet set, VkWriteDescriptorSet *firstdesc, VkWriteDescriptorSet *desc, VkDescriptorImageInfo *img)
@@ -4011,13 +4027,121 @@ static void BE_PushDescriptors(program_t *p, unsigned int n, VkWriteDescriptorSe
 	}
 }
 
-#ifdef RTLIGHTS
 static qboolean VKBE_SourceSunProgramIs(const char *name, const char *base)
 {
 	size_t len = strlen(base);
 	return !Q_strncasecmp(name, base, len) && (name[len] == 0 || name[len] == '#');
 }
 
+// Unlike GL, the Vulkan draw key includes the environment sentinel when loaded.
+static inline unsigned int VKBE_TexturePermutations(const texnums_t *tn)
+{
+	unsigned int perm = 0;
+	if (TEXLOADED(tn->bump))
+		perm |= PERMUTATION_BUMPMAP;
+	if (TEXLOADED(tn->fullbright))
+		perm |= PERMUTATION_FULLBRIGHT;
+	if (TEXLOADED(tn->upperoverlay) || TEXLOADED(tn->loweroverlay))
+		perm |= PERMUTATION_UPPERLOWER;
+	if (r_reflectcube.ival && (TEXLOADED(tn->reflectcube) || TEXLOADED(tn->reflectmask)))
+		perm |= PERMUTATION_REFLECTCUBEMASK;
+	return perm;
+}
+
+cvar_t vk_source_world_warm = CVARFD("vk_source_world_warm", "1", CVAR_ARCHIVE | CVAR_NOTFROMSERVER,
+	"Prepare Source world pipelines during loading. 0 off, 1 clear views, 2 also fog. Uses r_glsl_warm and the r_mapready_predict time budget.");
+
+// Predict only the ordinary world pass, never manufacture receivers, materials,
+// render targets or batches. A wrong prediction costs a cache entry, not a draw.
+static int VKBE_WarmSourceBatch(const batch_t *batch, unsigned int target, unsigned int flip, qboolean fog)
+{
+	extern cvar_t r_alphacoverage, r_linearblend;
+	const shader_t *s = batch->shader;
+	const shaderpass_t *pass;
+	program_t *p;
+	unsigned int flags, bits, perm;
+	if (batch->flags || batch->skin || !s || s->remapto != s || !s->numpasses || !s->defaulttextures || s->wireframe)
+		return 0;
+	pass = &s->passes[0];
+	p = s->prog ? s->prog : pass->prog;
+	if (!p || !p->stockvkprogram || !p->vert || !p->frag || !p->name ||
+		(!VKBE_SourceSunProgramIs(p->name, "vmt/lightmapped") && !VKBE_SourceSunProgramIs(p->name, "vmt/unlit")))
+		return 0;
+	bits = BE_PipelineBlend(pass->shaderbits);
+	if ((bits & SBITS_BLEND_BITS) && (bits & SBITS_BLEND_BITS) != (SBITS_SRCBLEND_SRC_ALPHA | SBITS_DSTBLEND_ONE_MINUS_SRC_ALPHA))
+		return 0;
+	flags = BE_PipelineFlags(s->flags, flip);
+	perm = VKBE_TexturePermutations(s->defaulttextures);
+	if (fog && !s->materialnofog)
+		perm |= PERMUTATION_FOG;
+	perm = (perm & p->supportedpermutations) | target;
+	if (bits & SBITS_BLEND_BITS)
+	{
+		if (p->sourcelinearblend && r_linearblend.ival)
+			perm |= PERMUTATION_SOURCE_LINEAR_BLEND;
+	}
+	else if (p->sourcecutoutcoverage && r_alphacoverage.ival && (target & PERMUTATION_BEM_MULTISAMPLE))
+		perm |= PERMUTATION_SOURCE_CUTOUT_COVERAGE;
+	if (BE_FindPipeline(p, flags, bits, perm))
+		return 0;
+	return BE_AddPipeline(p, flags, bits, perm, true, true) ? 1 : -1;
+}
+
+// Like GL prediction, run after shader reload and before leaving the loading card.
+// A driver compile already under way can exceed the deadline. Stop on failure,
+// budget or count cap. Every handle is owned by the program's ordinary list.
+void VKBE_SourceWorldMapActive(void)
+{
+	extern cvar_t r_glsl_warm, r_mapready_predict, r_dither;
+	const model_t *world = cl.worldmodel;
+	unsigned int phase, target = 0, flip, scanned = 0, built = 0, failed = 0;
+	double start, deadline;
+	qboolean gamma;
+	if (vk_source_world_warm.ival <= 0 || !r_glsl_warm.ival || !(r_mapready_predict.value > 0) ||
+		qrenderer != QR_VULKAN || !Sys_IsMainThread() || !vk.device || vk.devicelost || vk.neednewswapchain ||
+		!vk.backbuf_count || !vk.multisamplebits || !world || world->loadstate != MLS_LOADED ||
+		!(world->engineflags & MDLF_SOURCEBSP) || world->submodelof)
+		return;
+	start = Sys_DoubleTime();
+	deadline = start + min(r_mapready_predict.value, 10);
+	gamma = r_dither.ival || (V_UseSceneGamma() && (v_gamma.value != 1 || v_contrast.value != 1 ||
+		v_contrastboost.value != 1 || v_brightness.value != 0 || v_shadows.value > 0));
+	if (VK_SourceSceneFloat(gamma))
+		target |= PERMUTATION_BEM_FP16;
+	if (vk.multisamplebits != VK_SAMPLE_COUNT_1_BIT)
+		target |= PERMUTATION_BEM_MULTISAMPLE;
+	flip = r_xflip.ival ? SHADER_CULL_FLIP : 0;
+	// The spawn fog is not necessarily the next area's fog. Prepare the
+	// clear variants first, even when the map starts inside a fog volume.
+	Con_DPrintf("Vulkan world warm: target %x flip %x\n", target, flip);
+	for (phase = 0; phase < (vk_source_world_warm.ival > 1 ? 2u : 1u); phase++)
+	{
+		int sort;
+		for (sort = SHADER_SORT_OPAQUE; sort <= SHADER_SORT_BLEND; sort++)
+		{
+			const batch_t *batch;
+			for (batch = world->batches[sort]; batch; batch = batch->next)
+			{
+				int added;
+				if (scanned >= 65536 || built >= 256 || Sys_DoubleTime() >= deadline)
+					goto done;
+				scanned++;
+				added = VKBE_WarmSourceBatch(batch, target, flip, phase != 0);
+				if (added < 0)
+				{
+					failed++;
+					goto done;
+				}
+				built += added;
+			}
+		}
+	}
+
+done:
+	Con_DPrintf("Vulkan world warm: %u scanned, %u created, %u failed, %.2f ms\n", scanned, built, failed, (Sys_DoubleTime() - start) * 1000);
+}
+
+#ifdef RTLIGHTS
 static qboolean VKBE_SourceSunOpaque(const batch_t *batch, const shader_t *shader, const program_t *program, unsigned int bits)
 {
 	const entity_t *ent = batch ? batch->ent : NULL;
@@ -4172,17 +4296,7 @@ static qboolean BE_TrySetupMeshProgram(program_t *p, shaderpass_t *pass, unsigne
 	if (refract && !VKBE_RefractCaptureRect(pass, refractrect))
 		return false;
 
-	if (TEXLOADED(shaderstate.curtexnums->bump))
-		perm |= PERMUTATION_BUMPMAP;
-	if (TEXLOADED(shaderstate.curtexnums->fullbright))
-		perm |= PERMUTATION_FULLBRIGHT;
-	if (TEXLOADED(shaderstate.curtexnums->upperoverlay) || TEXLOADED(shaderstate.curtexnums->loweroverlay))
-		perm |= PERMUTATION_UPPERLOWER;
-	// FTESurf Patch: r_reflectcube.  The GL backend's copy of this line carries
-	// the essay; without this one the switch would work on one renderer only.
-	if (r_reflectcube.ival)
-	if (TEXLOADED(shaderstate.curtexnums->reflectcube) || TEXLOADED(shaderstate.curtexnums->reflectmask))
-		perm |= PERMUTATION_REFLECTCUBEMASK;
+	perm |= VKBE_TexturePermutations(shaderstate.curtexnums);
 	// P2211: Source $nofog sets materialnofog even when the program has FOG.
 	if (r_refdef.globalfog.density && !shaderstate.curshader->materialnofog &&
 		((p != shaderstate.programfixedemu[0] && p != shaderstate.programfixedemu[1]) || VKBE_ProglessFog(shaderbits)))
