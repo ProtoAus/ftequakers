@@ -43,16 +43,18 @@ vec3 SourceSunFloorLight(vec3 baked, vec3 floorRGB, vec3 scale, float overbright
 // rnm: the radiosity normal mapping weight in linear light (1 = flat). As GL, it
 // scales the linear lightmap and baked sun with a split page, else the display
 // value by rnm^(1/2.2).
-vec3 SourceBakedLight(vec2 lightmap_uv, float rnm)
+vec3 SourceBakedLight(vec2 lightmap_uv, float rnm, float snow, out vec3 indirect)
 {
 	vec3 baked = SourceLightmapTexel(s_lightmap, lightmap_uv) * e_lmscale.rgb;
+	indirect = baked;
 	if (dot(w_source_sunlm.rgb, vec3(1.0)) <= 0.0)
 	{
 #ifdef SOURCE_PROP_SUN
 		if (sun_colour.w == 2.0)
 			baked = SourceSunFloorLight(baked, sun_colour.rgb, e_lmscale.rgb, w_source_sunlm.w, PropSunVisibility());
 #endif
-		return baked * pow(rnm, 1.0 / 2.2);
+		// Flatten the bump in the space where it modulates this page.
+		return baked * mix(pow(rnm, 1.0 / 2.2), 1.0, snow);
 	}
 
 	// The Strata lightmap holds indirect light; the companion page stores
@@ -61,6 +63,7 @@ vec3 SourceBakedLight(vec2 lightmap_uv, float rnm)
 	vec3 k = max(e_lmscale.rgb / w_source_sunlm.w, vec3(1e-4));
 	vec3 s = max(baked, vec3(0.0)) / k;
 	vec3 linearLM = mix(s / 12.92, pow((s + 0.055) / 1.055, vec3(2.4)), step(0.04045, s));
+	rnm = mix(rnm, 1.0, snow);
 	linearLM *= rnm;
 	float sunlight = 1.0 - SourceLightmapTexel(s_sunvis, lightmap_uv).r;
 #ifdef SOURCE_PROP_SUN
@@ -73,8 +76,4 @@ vec3 SourceBakedLight(vec2 lightmap_uv, float rnm)
 			step(0.0031308, linearLM));
 }
 
-vec3 SourceBakedLight(vec2 lightmap_uv)
-{
-	return SourceBakedLight(lightmap_uv, 1.0);
-}
 #endif

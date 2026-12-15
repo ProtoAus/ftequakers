@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2374 — Seasonal ground snow on Vulkan (client engine and QC)
+
+**Problem.** The Vulkan world shaders missed the snow overlay. A requested video mode was also not reliable evidence that the active backend supported deformable patches.
+
+**Change.** Lightmapped and transition materials use the existing coverage and slope controls. Keep the uniform layout, lighting, exclusions and fog. Advertise coverage per world. Only create or restore deformable patches on active OpenGL; switching back rebuilds them.
+
+**Verified.** Linux and Win64 cross-builds, QC build and snow restart/warm-up fixture. Compared GL and Vulkan with coverage off, on and reset on Canals, Coast, Mesa, Kitsune, Boreas and Tensor2. Vulkan core and synchronization validation also covered half coverage with and without MSAA. No Windows runtime test. Deformable patches remain OpenGL only.
+
 ## Patch 2373 — Reuse Source water reflections and refraction while moving (Vulkan client)
 
 **Problem.** Moving past water could redraw both views every frame. Vulkan also drew the underwater view for distant surfaces that used only their cheap material.

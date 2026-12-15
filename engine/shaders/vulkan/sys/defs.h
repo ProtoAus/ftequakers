@@ -47,7 +47,7 @@ layout(std140, binding=0) uniform entityblock
 #else
 	vec4 knife_pad[3]; // the C struct always has them: keeps w_fogsource at its offset
 #endif
-	vec4 w_fogsource; // P2181: x 1 = Source's fog blend (GL's w_fog[1].z, P2173)
+	vec4 w_fogsource; // x: Source fog blend (P2181), y: floor snow, zw: snow slope band
 	vec4 w_vhvsun; // P2200: r_shadows_vhvsun, linear sun per unit of a Strata .vhv alpha (GL's P1780)
 	mat4 m_taareproj; // P2203: r_taa's pass only (GL's P2183 uniforms of the same names)
 	mat4 m_taareprojfar;

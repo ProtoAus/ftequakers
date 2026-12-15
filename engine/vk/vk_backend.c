@@ -6454,9 +6454,12 @@ static void BE_RotateForEntity (const entity_t *fte_restrict e, const model_t *f
 	cbe->w_fogdepthbias = r_refdef.globalfog.depthbias;
 	VKBE_FogRadial(cbe->w_fogradial);
 	{	//FTESurf Patch 2181: GL's GLBE_FogSource (P2173)
-		extern cvar_t r_fog_source, r_fog_linear;
-		Vector4Set(cbe->w_fogsource, (r_fog_source.ival && r_fog_linear.ival && r_worldentity.model &&
-			(r_worldentity.model->engineflags & MDLF_SOURCEBSP)) ? 1 : 0, 0, 0, 0);
+		extern cvar_t r_fog_source, r_fog_linear, r_snowcover, r_snowcover_slope;
+		const qboolean source = r_worldentity.model && (r_worldentity.model->engineflags & MDLF_SOURCEBSP);
+		// Seasonal coverage changes at runtime. Don't specialize a new world
+		// pipeline for every value or change the layout of existing blobs.
+		Vector4Set(cbe->w_fogsource, (source && r_fog_source.ival && r_fog_linear.ival) ? 1 : 0,
+			source ? r_snowcover.value : 0, r_snowcover_slope.vec4[0], r_snowcover_slope.vec4[1]);
 	}
 	VKBE_RampwearUniforms(cbe);
 	VKBE_KnifeUniforms(cbe);
