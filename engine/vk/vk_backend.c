@@ -22,6 +22,7 @@
 #define PERMUTATION_BEM_RGBA8 (1u<<19)	// RP_RGBA8 render pass
 #define PERMUTATION_BEM_COVERAGE (1u<<20)	// FTESurf Patch 871's coverage blends (VF_RT_COVERAGE)
 #define PERMUTATION_MATERIAL_LINES (1u<<21)	// `fte_wireframe` material: triangles as lines, depth test kept (GL Patch 780)
+#define PERMUTATION_SUN_DEPTH_CLAMP (1u<<22)
 
 #undef BE_Init
 #undef BE_SelectMode
@@ -766,10 +767,12 @@ static vecV_t tmpbuf[65536];	//max verts per mesh
 static vkbackend_t shaderstate;
 
 #ifdef RTLIGHTS
+cvar_t vk_source_sun_volume = CVARFD("vk_source_sun_volume", "2", CVAR_NOTFROMSERVER, "Extended sun geometry selection: 0 full scan, 1 identical volumes, 2 also filter nearby volumes while moving. Materials and depth still update every frame.");
+cvar_t vk_source_sun_batch = CVARFD("vk_source_sun_batch", "1", CVAR_NOTFROMSERVER, "Group compatible opaque world casters in the extended Source sun cascades. 0 draws each chunk separately.");
 cvar_t vk_source_sun_debug = CVARD("vk_source_sun_debug", "0", "Vulkan Source sun mask, main view only: 0 off, 1 visible BSP casters (opaque and eligible cutouts), 2 also static-VBO opaque Source props. Diagnostic colours only.");
 extern cvar_t vk_source_effects_active;
 cvar_t vk_source_sun_world_chunks = CVARFD("vk_source_sun_world_chunks", "-1", CVAR_NOTFROMSERVER,
-	"Source sun: light-culled opaque BSP casters in cascade cell 0. -1: Vulkan beta live mode; 0: off; 1: on in live or debug mode.");
+	"Light-culled Source BSP shadows: -1 automatic (all cascades for Vulkan full effects); 0 camera only; 1 old near cell; 2 all cascades without clamp; 3 all, depth clamp if supported.");
 cvar_t vk_source_prop_shadows = CVARD("vk_source_prop_shadows", "-1", "Source shadow_control: visible rigid props cast on lightmapped world surfaces. -1: Vulkan beta default; 0: off; 1: on with r_shadows 2.");
 cvar_t vk_source_live_sun = CVARD("vk_source_live_sun", "-1", "Strata sun cascades (split lightmaps or sky floor) on eligible opaque world surfaces. -1: Vulkan beta default; 0: off; 1: on with r_shadows 2.");
 
@@ -3494,7 +3497,7 @@ static VkResult BE_CreatePipeline(program_t *p, unsigned int shaderflags, unsign
 	rs.lineWidth = 1;
 	rs.cullMode = ((shaderflags&SHADER_CULL_FRONT)?VK_CULL_MODE_FRONT_BIT:0) | ((shaderflags&SHADER_CULL_BACK)?VK_CULL_MODE_BACK_BIT:0);
 	rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
-	rs.depthClampEnable = VK_FALSE;
+	rs.depthClampEnable = (permu & PERMUTATION_SUN_DEPTH_CLAMP) != 0;
 	rs.rasterizerDiscardEnable = VK_FALSE;
 	if (shaderflags & SHADER_POLYGONOFFSET)
 	{
@@ -9600,7 +9603,10 @@ fail:
 	return NULL;
 }
 
-static int VKBE_SourceSunDrawCasters(batch_t *list, qboolean props)
+struct vk_sun_world_chunk;
+static qboolean VKBE_SourceSunWorldCovers(const struct vk_sun_world_chunk **selected, int count, const batch_t *batch);
+
+static int VKBE_SourceSunDrawCasters(batch_t *list, qboolean props, const struct vk_sun_world_chunk **selected, int count)
 {
 	int firstdraw = rquant[RQUANT_DRAWS];
 	for (; list; list = list->next)
@@ -9616,7 +9622,8 @@ static int VKBE_SourceSunDrawCasters(batch_t *list, qboolean props)
 			(props && (!ent->model || (ent->flags & RF_NOSHADOW) || (ent->model->engineflags & (MDLF_NOSHADOWS | MDLF_FLAME)))))
 			continue;
 		program = shader->prog ? shader->prog : shader->passes[0].prog;
-		if (!VKBE_SourceSunOpaque(list, shader, program, shader->passes[0].shaderbits))
+		if ((count && VKBE_SourceSunWorldCovers(selected, count, list)) ||
+			!VKBE_SourceSunOpaque(list, shader, program, shader->passes[0].shaderbits))
 			continue;
 
 		// Keep the main world batch identity for the resident index cache.
@@ -9763,9 +9770,12 @@ static qboolean VKBE_RecordSourceSun(batch_t *world, batch_t *world_cutouts, bat
 	const qboolean baked_sun = has_direct || authored;
 	const qboolean prop_shadows = shadow_maps && VKBE_SourceEffectEnabled(&vk_source_prop_shadows);
 	const qboolean world_shadows = shadow_maps && baked_sun && VKBE_SourceEffectEnabled(&vk_source_live_sun);
-	qboolean bsp, live, floor_only, worldtrial;
-	int worldchunks = -2, chunkdraws = 0;
-	unsigned int chunkindices = 0;
+	qboolean bsp, live, floor_only, allcells, clampdepth;
+	int worldmode;
+	unsigned int incomplete = 0;
+	int worldchunks[R_SUN_MAX_CASCADES] = {0}, chunkdraws[R_SUN_MAX_CASCADES] = {0};
+	unsigned int chunkindices[R_SUN_MAX_CASCADES] = {0};
+	struct vk_sun_query query[R_SUN_MAX_CASCADES] = {{0}};
 	const int inset = VK_SOURCE_SUN_INSET;
 	unsigned int size = VK_SOURCE_SUN_DEBUG_SIZE;
 	const VkPipelineStageFlags depthstages = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
@@ -9810,8 +9820,12 @@ static qboolean VKBE_RecordSourceSun(batch_t *world, batch_t *world_cutouts, bat
 		VKBE_SourceSunWorldHasSky(cl.worldmodel);
 	if (!debug && !bsp && (!prop_shadows || !props))
 		return false;
-	worldtrial = VKBE_SourceSunWorldTrial(debug, bsp);
-	if (!world && !worldtrial && !((debug || bsp) && world_cutouts))
+	// A solid wall behind the camera can be the only blocker in any
+	// cascade. Don't let moving into the next cell drop it from the atlas.
+	worldmode = VKBE_SourceSunWorldMode(vk_source_sun_world_chunks.ival, vk_source_effects_active.ival, debug, bsp, vk.depthclamp);
+	allcells = worldmode >= 2;
+	clampdepth = worldmode == 3;
+	if (!world && !worldmode && !((debug || bsp) && world_cutouts))
 		return false;
 	live = bsp && authored && has_direct;
 	floor_only = authored && floor && !has_direct;
@@ -9920,7 +9934,7 @@ static qboolean VKBE_RecordSourceSun(batch_t *world, batch_t *world_cutouts, bat
 
 	for (i = 0; i < R_SUN_MAX_CASCADES; ++i)
 	{
-		int x, y, side, wd, pd = 0;
+		int x, y, side, wd = 0, pd = 0;
 		float radius = R_SunCascadeRadius(outer, ratio, R_SUN_MAX_CASCADES, i);
 		float halfdepth = max(radius, depth);
 		vec3_t origin;
@@ -9937,28 +9951,42 @@ static qboolean VKBE_RecordSourceSun(batch_t *world, batch_t *world_cutouts, bat
 		vkCmdSetViewport(cmd, 0, 1, &(VkViewport){x, y, side, side, 0, 1});
 		vkCmdSetScissor(cmd, 0, 1, &(VkRect2D){{x, y}, {side, side}});
 		shaderstate.curentity = NULL; // New projection, even for the same entity.
-		if (!i && worldtrial && !shaderstate.forcebeflags && VKBE_SourceSunWorldDepthShader(shaderstate.depthonly) &&
-				VKBE_PrepareSourceSunWorld(cl.worldmodel))
-		{
-			const struct vk_sun_world_chunk *selected[VK_SUN_WORLD_MAX_DRAWS];
-			worldchunks = VKBE_SourceSunWorldSelect(origin, axes, radius, halfdepth, selected, &chunkindices);
-			if (worldchunks > 0)
-				chunkdraws = VKBE_DrawSourceSunWorld(selected, worldchunks);
-		}
-		wd = !i && chunkdraws ? chunkdraws : 0;
 		if (debug || bsp)
 		{
+			const struct vk_sun_world_chunk *selected[VK_SUN_WORLD_MAX_DRAWS];
+			unsigned int saved = shaderstate.modepermutation;
+			qboolean complete = false;
 			int masked;
-			if (!wd)
-				wd = VKBE_SourceSunDrawCasters(world, false);
+			// Clamp only world depth in this orthographic atlas. This is part of
+			// the pipeline key; props and ordinary shadow maps stay clipped.
+			if (clampdepth)
+				shaderstate.modepermutation |= PERMUTATION_SUN_DEPTH_CLAMP;
+			worldchunks[i] = -2; // not prepared, distinct from a valid empty selection
+			if ((!i || allcells) && worldmode && !shaderstate.forcebeflags &&
+					VKBE_SourceSunWorldDepthShader(shaderstate.depthonly) && VKBE_PrepareSourceSunWorld(cl.worldmodel))
+			{
+				worldchunks[i] = VKBE_SourceSunWorldSelect(origin, axes, radius, halfdepth, clampdepth, selected,
+					&chunkindices[i], allcells && vk_source_sun_volume.ival ? &vk_sun_world.volume[i] : NULL,
+					allcells && vk_source_sun_volume.ival == 2 ? &vk_sun_world.nearby[i] : NULL, &query[i]);
+				if (worldchunks[i] > 0)
+					chunkdraws[i] = VKBE_DrawSourceSunWorld(selected, worldchunks[i],
+						allcells && vk_source_sun_batch.ival && shaderstate.depthonly->prog->stockvkprogram &&
+						VKBE_SourceSunCanStream(chunkindices[i]), &complete);
+			}
+			if (allcells && VKBE_SourceSunCellIncomplete(worldchunks[i], complete))
+				incomplete |= 1u << i;
+			wd = chunkdraws[i];
+			if (!complete || allcells)
+				wd += VKBE_SourceSunDrawCasters(world, false, selected, complete ? worldchunks[i] : 0);
 			// Resident chunks cover opaque surfaces only; add visible authored cutouts too.
 			masked = VKBE_SourceSunDrawMaskedWorld(world);
 			masked += VKBE_SourceSunDrawMaskedWorld(world_cutouts);
 			wd += masked;
 			maskdraws += masked;
+			shaderstate.modepermutation = saved;
 		}
 		if ((!debug && prop_shadows) || (debug && (world || wd) && vk_source_sun_debug.ival >= 2))
-			pd = VKBE_SourceSunDrawCasters(props, true);
+			pd = VKBE_SourceSunDrawCasters(props, true, NULL, 0);
 		if (wd || pd)
 		{
 			Vector4Set(uniform.rect[i], (float)x/size, (float)y/size, (float)side/size, bias/(2 * halfdepth));
@@ -10007,10 +10035,13 @@ static qboolean VKBE_RecordSourceSun(batch_t *world, batch_t *world_cutouts, bat
 		nextlog = realtime + 1;
 		Con_Printf("Vulkan Source sun: %i/%i cells, %i BSP + %i prop depth draws, %ux%u, outer %.0f, ratio %.2f; %i masked BSP draws\n",
 			cells, R_SUN_MAX_CASCADES, worlddraws, propdraws, size, size, outer, ratio, maskdraws);
-		if (worldtrial)
-			Con_Printf("Vulkan Source sun world cell 0: generation %u, %u chunks cached, %i selected, %u indices, %i draws (%s)\n",
-				vk_sun_world.generation, vk_sun_world.nchunks, worldchunks, chunkindices, chunkdraws,
-				chunkdraws ? "resident" : "stock");
+		if (incomplete)
+			Con_Printf("Vulkan Source sun: incomplete world cells %#x, using baked light (-1 budget, -2 unavailable)\n", incomplete);
+		if (worldmode)
+			for (i = 0; i < (allcells ? R_SUN_MAX_CASCADES : 1); i++)
+				Con_Printf("Vulkan Source sun world cell %i: generation %u, %u chunks cached, %i selected, %u indices, %i draws (%s), clamp %i, volume hit %i, nearby %i, exact candidates %u\n",
+					i, vk_sun_world.generation, vk_sun_world.nchunks, worldchunks[i], chunkindices[i], chunkdraws[i],
+					chunkdraws[i] ? "resident" : "stock", clampdepth, query[i].exact, query[i].nearby, query[i].tested);
 	}
 	if (!cells)
 	{
@@ -10022,7 +10053,9 @@ static qboolean VKBE_RecordSourceSun(batch_t *world, batch_t *world_cutouts, bat
 		extern cvar_t r_capturelog;
 		// Publish the receiver mode from the depth that was actually drawn.
 		// A direct-sun page by itself never authorizes brighter live lighting.
-		live = live && worlddraws;
+		// Retain visible draws as occluders, but never brighten past the
+		// baked page on a budget failure or a partially submitted cascade.
+		live = live && worlddraws && !incomplete;
 		if (worlddraws)
 			Vector4Set(uniform.reach, 0, 0, 0, 0);
 		if (floor_only)

@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2366 — Keep off-camera walls in Vulkan sun shadows (client)
+
+**Problem.** In bhop_canals a bright rectangle appeared above the red tool cabinet as the camera turned. Only the nearest cascade could use opaque world geometry outside the camera view.
+
+**Change.** In full-effects mode, select static opaque blockers in light space for all cascades. Clamp sunward depth where supported. Recheck materials, reuse nearby candidates and batch compatible spans. Incomplete draws keep the visible fallback and cannot brighten baked light. `vk_source_sun_world_chunks 1` selects the old near-only path; `-1` is automatic. Off-camera cutouts and props are not added.
+
+**Verified.** Linux and Win64 cross-build, sun volume, masked world and warm-up fixtures. Linux Vulkan core and sync validation, 4x and no MSAA. Across 12 turns and 14 positions in Canals, pixels at least 72 luma levels brighter than OpenGL fell from 308,655 to 1,426. One warmed moving comparison cost about 0.36 ms/frame; no Windows runtime test.
+
 ## Patch 2370 — A larger player in Customize (client QC)
 
 **Problem.** The body in `hud_player` left a lot of space around the paint details.

@@ -17,7 +17,29 @@ struct vk_sun_world_chunk
 {
 	vec3_t mins, maxs;
 	const batch_t *batch;
-	unsigned int first, count, indices;
+	unsigned int first, count, indices, batchfaces;
+};
+
+// The moving-camera list is deliberately larger than a draw list: it also
+// includes ineligible chunks and everything that could enter a nearby volume.
+// Store indices, not mesh pointers. Its lifetime is that of the world VBO.
+#define VK_SUN_NEAR_CHUNKS (4u * VK_SUN_WORLD_MAX_DRAWS)
+struct vk_sun_neighborhood
+{
+	vec3_t mins, maxs, axes[3];
+	float radius, halfdepth;
+	qboolean clampdepth, valid;
+	unsigned int count, indices[VK_SUN_NEAR_CHUNKS];
+};
+
+// Only cache geometric overlap. Off-camera chunks can change material,
+// acquire a texture or lose eligibility even when the camera hasn't moved.
+struct vk_sun_volume
+{
+	vec3_t origin, axes[3];
+	float radius, halfdepth;
+	qboolean clampdepth, valid;
+	unsigned int count, indices[VK_SUN_WORLD_MAX_DRAWS];
 };
 
 static struct
@@ -29,6 +51,8 @@ static struct
 	mesh_t **meshes;
 	struct vk_sun_world_chunk *chunks;
 	unsigned int generation, nchunks;
+	struct vk_sun_volume volume[R_SUN_MAX_CASCADES];
+	struct vk_sun_neighborhood nearby[R_SUN_MAX_CASCADES];
 	qboolean sky, prepared;
 } vk_sun_world;
 
@@ -94,7 +118,9 @@ static qboolean VKBE_SourceSunWorldMaterial(const batch_t *b)
 	texid_t base;
 	// Recheck live materials on each selected span so shader reloads and
 	// asynchronous texture completion never depend on cached material state.
-	if (!sh || sh->remapto != sh || !sh->numpasses || b->flags || b->skin ||
+	// BEF_DISPLACEMENT labels static Source terrain for wireframe filtering;
+	// unlike a deforming shader it doesn't change the resident depth mesh.
+	if (!sh || sh->remapto != sh || !sh->numpasses || (b->flags & ~BEF_DISPLACEMENT) || b->skin ||
 		sh->fog_dist || sh->decalsize[0] || sh->decalsize[1] || sh->wireframe ||
 		sh->bemoverrides[bemoverride_fog] || (sh->flags & (SHADER_NOSHADOWS | SHADER_NEEDSARRAYS |
 			SHADER_HASDISPLACEMENT | SHADER_HASREFRACTDEPTH | SHADER_HASPORTAL)) ||
@@ -223,6 +249,17 @@ static qboolean VKBE_PrepareSourceSunWorld(const model_t *w)
 		vk_sun_world.meshes[i] = m;
 		end = m->vbofirstelement + m->numindexes;
 	}
+	// A partial cache must not suppress a camera batch containing excluded
+	// meshes. The loader packs exactly maxmeshes into each resident batch.
+	for (i = 0; i < vk_sun_world.nchunks; )
+	{
+		unsigned int first = i, count = 0;
+		do
+			count += vk_sun_world.chunks[i++].count;
+		while (i < vk_sun_world.nchunks && vk_sun_world.chunks[i].batch == vk_sun_world.chunks[first].batch);
+		while (first < i)
+			vk_sun_world.chunks[first++].batchfaces = count;
+	}
 	BZ_Free(faces);
 	return true;
 
@@ -235,11 +272,12 @@ fail:
 	return false;
 }
 
-static qboolean VKBE_SourceSunWorldOverlap(const struct vk_sun_world_chunk *ch, const vec3_t origin,
-	const vec3_t axes[3], float radius, float halfdepth)
+static inline qboolean VKBE_SourceSunOverlapBox(const struct vk_sun_world_chunk *ch, const vec3_t mins,
+	const vec3_t maxs, const vec3_t axes[3], float radius, float halfdepth, qboolean clampdepth)
 {
 	int i, j;
-	// Unlike GL's depth-clamped chunks, Vulkan clips at BOTH depth planes.
+	// Axis 0 points away from the sun. Only a depth-clamped pipeline can
+	// retain casters beyond the sunward plane (GL Sh_DrawSunWorldChunks).
 	// Compare AABB support points in double precision with an inclusive one-unit pad.
 	for (i = 0; i < 3; ++i)
 	{
@@ -247,56 +285,260 @@ static qboolean VKBE_SourceSunWorldOverlap(const struct vk_sun_world_chunk *ch, 
 		for (j = 0; j < 3; ++j)
 		{
 			double axis = axes[i][j];
-			lo += axis * ((double)(axis >= 0 ? ch->mins[j] : ch->maxs[j]) - origin[j]);
-			hi += axis * ((double)(axis >= 0 ? ch->maxs[j] : ch->mins[j]) - origin[j]);
+			// Bound (chunk - origin) over the entire origin box, per sign.
+			// Equal min/max recovers the exact test without changing its math.
+			lo += axis * (axis >= 0 ? (double)ch->mins[j] - maxs[j] : (double)ch->maxs[j] - mins[j]);
+			hi += axis * (axis >= 0 ? (double)ch->maxs[j] - mins[j] : (double)ch->mins[j] - maxs[j]);
 		}
-		if (lo > limit || hi < -limit)
+		if (lo > limit || ((i || !clampdepth) && hi < -limit))
 			return false;
 	}
 	return true;
 }
 
-static qboolean VKBE_SourceSunWorldTrial(qboolean debug, qboolean live)
+static qboolean VKBE_SourceSunWorldOverlap(const struct vk_sun_world_chunk *ch, const vec3_t origin,
+	const vec3_t axes[3], float radius, float halfdepth, qboolean clampdepth)
 {
-	if (vk_source_sun_world_chunks.ival == -1)
-		return live && vk_source_effects_active.ival;
-	return vk_source_sun_world_chunks.ival && (debug || live);
+	return VKBE_SourceSunOverlapBox(ch, origin, origin, axes, radius, halfdepth, clampdepth);
 }
 
-static int VKBE_SourceSunWorldSelect(const vec3_t origin, const vec3_t axes[3], float radius, float halfdepth,
-	const struct vk_sun_world_chunk **selected, unsigned int *indices)
+// 0: camera only; 1: legacy near cell; 2: all cells; 3: all plus
+// depth clamp. Keep auto scoped to the same live full-effects views.
+static int VKBE_SourceSunWorldMode(int requested, qboolean fullfx, qboolean debug, qboolean bsp, qboolean depthclamp)
 {
-	unsigned int i, n = 0;
-	*indices = 0;
-	for (i = 0; i < vk_sun_world.nchunks; ++i)
+	if (requested == -1)
+		requested = bsp && fullfx ? 3 : 0;
+	if ((!bsp && !debug) || requested < 1 || requested > 3)
+		return 0;
+	return requested == 3 && !depthclamp ? 2 : requested;
+}
+
+static qboolean VKBE_SourceSunVolumeMatches(const struct vk_sun_volume *v, const vec3_t origin,
+	const vec3_t axes[3], float radius, float halfdepth, qboolean clampdepth)
+{
+	return v && v->valid && v->radius == radius && v->halfdepth == halfdepth && v->clampdepth == clampdepth &&
+		!memcmp(v->origin, origin, sizeof(v->origin)) && !memcmp(v->axes, axes, sizeof(v->axes));
+}
+
+// The snapped centre changes with movement. Keep a conservative, ordered
+// list for a box of nearby centres and re-test it at each actual centre.
+// Too many overlaps? Remember that fact for the box but use the full scan.
+static qboolean VKBE_SourceSunNearby(struct vk_sun_neighborhood *box, const vec3_t origin,
+	const vec3_t axes[3], float radius, float halfdepth, qboolean clampdepth)
+{
+	unsigned int i;
+	if (box->valid && box->radius == radius && box->halfdepth == halfdepth &&
+		box->clampdepth == clampdepth && !memcmp(box->axes, axes, sizeof(box->axes)))
 	{
-		const struct vk_sun_world_chunk *ch = &vk_sun_world.chunks[i];
-		if (!VKBE_SourceSunWorldOverlap(ch, origin, axes, radius, halfdepth) || !VKBE_SourceSunWorldMaterial(ch->batch))
+		for (i = 0; i < 3; i++)
+			if (!(origin[i] >= box->mins[i] && origin[i] <= box->maxs[i]))
+				break;
+		if (i == 3)
+			return true;
+	}
+	for (i = 0; i < 3; i++)
+	{
+		box->mins[i] = origin[i] - 64;
+		box->maxs[i] = origin[i] + 64;
+	}
+	memcpy(box->axes, axes, sizeof(box->axes));
+	box->radius = radius;
+	box->halfdepth = halfdepth;
+	box->clampdepth = clampdepth;
+	box->count = 0;
+	for (i = 0; i < vk_sun_world.nchunks; i++)
+	{
+		if (!VKBE_SourceSunOverlapBox(&vk_sun_world.chunks[i], box->mins, box->maxs, axes, radius, halfdepth, clampdepth))
 			continue;
-		// Do not submit a truncated list, which could arbitrarily drop camera casters.
+		if (box->count == countof(box->indices))
+		{
+			box->count++;
+			break;
+		}
+		box->indices[box->count++] = i;
+	}
+	box->valid = true;
+	return false;
+}
+
+struct vk_sun_query
+{
+	qboolean exact, nearby;
+	unsigned int tested;
+};
+
+static int VKBE_SourceSunWorldSelect(const vec3_t origin, const vec3_t axes[3], float radius, float halfdepth,
+	qboolean clampdepth, const struct vk_sun_world_chunk **selected, unsigned int *indices,
+	struct vk_sun_volume *v, struct vk_sun_neighborhood *box, struct vk_sun_query *query)
+{
+	const batch_t *previous = NULL;
+	const unsigned int *list = NULL;
+	qboolean eligible = false;
+	unsigned int i, n = 0, candidates = 0, count = vk_sun_world.nchunks;
+	query->nearby = false;
+	query->exact = VKBE_SourceSunVolumeMatches(v, origin, axes, radius, halfdepth, clampdepth);
+	if (query->exact)
+	{
+		list = v->indices;
+		count = v->count;
+	}
+	else
+	{
+		if (v)
+			v->valid = false;
+		if (box)
+		{
+			qboolean reused = VKBE_SourceSunNearby(box, origin, axes, radius, halfdepth, clampdepth);
+			if (box->count <= countof(box->indices))
+			{
+				list = box->indices;
+				count = box->count;
+				query->nearby = reused;
+			}
+		}
+	}
+	query->tested = query->exact ? 0 : count;
+	*indices = 0;
+	for (i = 0; i < count; ++i)
+	{
+		const struct vk_sun_world_chunk *ch = &vk_sun_world.chunks[list ? list[i] : i];
+		if (!query->exact)
+		{
+			if (!VKBE_SourceSunWorldOverlap(ch, origin, axes, radius, halfdepth, clampdepth))
+				continue;
+			if (v && candidates < countof(v->indices))
+				v->indices[candidates] = list ? list[i] : i;
+			candidates++;
+		}
+		// Chunks of a batch are adjacent, and selection never issues a draw.
+		if (ch->batch != previous)
+		{
+			previous = ch->batch;
+			eligible = VKBE_SourceSunWorldMaterial(previous);
+		}
+		if (!eligible)
+			continue;
 		if (n == VK_SUN_WORLD_MAX_DRAWS || ch->indices > VK_SUN_WORLD_MAX_INDICES - *indices)
 			return -1;
 		selected[n++] = ch;
 		*indices += ch->indices;
 	}
+	// An overflowing geometric list can still yield a valid draw list above.
+	// Never publish a prefix; an empty, fully scanned volume is cacheable.
+	if (v && !query->exact && candidates <= countof(v->indices))
+	{
+		memcpy(v->origin, origin, sizeof(v->origin));
+		memcpy(v->axes, axes, sizeof(v->axes));
+		v->radius = radius;
+		v->halfdepth = halfdepth;
+		v->clampdepth = clampdepth;
+		v->count = candidates;
+		v->valid = true;
+	}
 	return n;
 }
 
-static int VKBE_DrawSourceSunWorld(const struct vk_sun_world_chunk **selected, int count)
+// Zero is an empty, successfully evaluated light volume. Negative results
+// mean an unavailable cache or a rejected selection, not empty space.
+static qboolean VKBE_SourceSunCellIncomplete(int count, qboolean complete)
 {
+	return count < 0 || (count > 0 && !complete);
+}
+
+// The selection preserves the cache's ordering by batch address. Only
+// replace a visible batch when the full set of its meshes was eligible.
+static qboolean VKBE_SourceSunWorldCovers(const struct vk_sun_world_chunk **selected, int count, const batch_t *batch)
+{
+	int first = 0;
+	while (first < count)
+	{
+		int mid = first + (count - first) / 2;
+		const struct vk_sun_world_chunk *ch = selected[mid];
+		if (ch->batch == batch)
+			return ch->batchfaces == batch->maxmeshes;
+		if ((uintptr_t)ch->batch < (uintptr_t)batch)
+			first = mid + 1;
+		else
+			count = mid;
+	}
+	return false;
+}
+
+// An offscreen scene can submit before staged copies at frame end. Never
+// introduce an upload dependency or a buffer rollover for shadow batching.
+static qboolean VKBE_SourceSunStreamFits(const struct dynbuffer *b, unsigned int indices)
+{
+	return b && b->ptr && b->stagingcoherent && b->renderbuf == b->stagingbuf && !b->devicebuf &&
+		b->offset <= b->size && indices <= (b->size - b->offset) / sizeof(index_t);
+}
+
+static qboolean VKBE_SourceSunCanStream(unsigned int indices)
+{
+	VkBuffer buffer;
+	VkDeviceSize offset;
+	if ((vk_usedynamicstaging & (1u << DB_EBO)) || dynbuf_info[DB_EBO].align)
+		return false;
+	// Materialize the pool without reserving bytes. The complete selected
+	// list bounds all packed runs; no other pass allocates between them.
+	if (!vk.dynbuf[DB_EBO])
+		VKBE_AllocateStreamingSpace(DB_EBO, 0, &buffer, &offset);
+	return VKBE_SourceSunStreamFits(vk.dynbuf[DB_EBO], indices);
+}
+
+// Only the stock opaque depth shader ignores material texture inputs. World
+// selection already rejects overrides, alpha, offsets, deforms and nonresident
+// arrays. VKBE_PassShaderFlags still takes culling from the original material.
+static qboolean VKBE_SourceSunJoin(const batch_t *head, const struct vk_sun_world_chunk *ch, unsigned int space)
+{
+	unsigned int j;
+	if (ch->count > space || ch->batch->vbo != head->vbo ||
+		((ch->batch->shader->flags ^ head->shader->flags) & (SHADER_CULL_FRONT | SHADER_CULL_BACK)))
+		return false;
+	// Nonconsecutive GPU spans go through BE_PackWorldIndices.
+	for (j = 0; j < ch->count; j++)
+		if (!vk_sun_world.meshes[ch->first + j]->indexes)
+			return false;
+	return true;
+}
+
+static int VKBE_DrawSourceSunWorld(const struct vk_sun_world_chunk **selected, int count, qboolean join, qboolean *complete)
+{
+	// Scratch lives only until synchronous SubmitBatch packs the selected
+	// indices. Never touch the camera's mesh list or key a cache on a copy.
+	static mesh_t *run[4096];
 	int i, firstdraw = rquant[RQUANT_DRAWS];
+	*complete = count > 0;
 	for (i = 0; i < count; ++i)
 	{
 		const struct vk_sun_world_chunk *ch = selected[i];
 		batch_t draw = *ch->batch;
-		// Every span is contiguous in one resident VBO; no index packing/cache.
+		int before = rquant[RQUANT_DRAWS];
 		draw.next = NULL;
 		draw.mesh = vk_sun_world.meshes + ch->first;
 		draw.firstmesh = 0;
 		draw.meshes = ch->count;
-		draw.user.bmodel.sortsequence = 0; // Never use a temporary as a scene index-cache key.
+		if (join && VKBE_SourceSunJoin(ch->batch, ch, countof(run)))
+		{
+			while (i+1 < count && VKBE_SourceSunJoin(ch->batch, selected[i+1], countof(run)-draw.meshes))
+			{
+				const struct vk_sun_world_chunk *next = selected[++i];
+				if (draw.mesh != run)
+				{
+					memcpy(run, draw.mesh, draw.meshes * sizeof(*run));
+					draw.mesh = run;
+				}
+				memcpy(run + draw.meshes, vk_sun_world.meshes + next->first, next->count * sizeof(*run));
+				draw.meshes += next->count;
+			}
+		}
+		draw.user.bmodel.sortsequence = 0;
 		VKBE_SubmitBatch(&draw);
 		shaderstate.curbatch = NULL;
+		// A rejected run (e.g. descriptor allocation failed) cannot cover
+		// visible geometry. Keep counting successful draws for the atlas,
+		// but fall back to the full visible list for this cell.
+		if (rquant[RQUANT_DRAWS] == before)
+			*complete = false;
 	}
 	return rquant[RQUANT_DRAWS] - firstdraw;
 }

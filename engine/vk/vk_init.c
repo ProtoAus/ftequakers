@@ -71,7 +71,10 @@ void VK_RegisterVulkanCvars(void)
 #ifdef RTLIGHTS
 	Cvar_Register (&vk_source_sun_debug, VKRENDEREROPTIONS);
 	{
-		extern cvar_t vk_source_prop_shadows, vk_source_sun_flipcull, vk_source_live_sun, vk_source_sun_world_chunks;
+		extern cvar_t vk_source_prop_shadows, vk_source_sun_flipcull, vk_source_live_sun, vk_source_sun_world_chunks, vk_source_sun_batch;
+		extern cvar_t vk_source_sun_volume;
+		Cvar_Register(&vk_source_sun_volume, VKRENDEREROPTIONS);
+		Cvar_Register(&vk_source_sun_batch, VKRENDEREROPTIONS);
 		Cvar_Register(&vk_source_prop_shadows, VKRENDEREROPTIONS);
 		Cvar_Register(&vk_source_live_sun, VKRENDEREROPTIONS);
 		Cvar_Register(&vk_source_sun_world_chunks, VKRENDEREROPTIONS);
@@ -6716,6 +6719,8 @@ qboolean VK_Init(rendererstate_t *info, const char *const*sysextnames, unsigned 
 		features.tessellationShader			= avail.tessellationShader;
 		features.fillModeNonSolid			= avail.fillModeNonSolid;
 		vk.fillmodenonsolid = !!avail.fillModeNonSolid;
+		features.depthClamp = avail.depthClamp;
+		vk.depthclamp = !!features.depthClamp;
 
 		//Add in the extensions we support
 		for (e = 0; e < countof(knowndevexts); e++)
