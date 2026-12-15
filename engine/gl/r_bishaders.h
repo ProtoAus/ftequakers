@@ -12418,6 +12418,146 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "\xFD\x00\x01\x00\x38\x00\x01\x00"},
 #endif
 #ifdef GLQUAKE
+{QR_OPENGL, 110, "ftesurf_fsr",
+"!!ver 130-450\n"
+"!!samps src=0\n"
+"!!cvarf r_upscale_sharpen=0.5\n"
+// FTESurf Patch 2365: r_upscale 1, AMD FidelityFX Super Resolution 1.0 (MIT) for r_renderscale below 1, after
+// AMD's ffx_fsr1.h. The same maths as WOS's glsl/milk_fsr.glsl, with RCAS's ring min/max as in the reference.
+//   #EASU  edge-adaptive upsampling to the output size: twelve taps round the point, a Lanczos-like kernel
+//          stretched along the local edge and squeezed across it, clamped to the four nearest texels
+//   #RCAS  contrast-adaptive sharpening at the output size: as much negative lobe on the four neighbours as
+//          keeps every channel inside 0..1, times r_upscale_sharpen (1 is AMD's sharpest)
+// Both read texels exactly (texelFetch); RCAS needs its target the size of its source.
+// Lines starting with // are copied as C comments by generatebuiltinsl: keep comments that way.
+
+"varying vec2 tc;\n"
+
+"#ifdef VERTEX_SHADER\n"
+"attribute vec2 v_texcoord;\n"
+"void main ()\n"
+"{\n"
+"tc = vec2(v_texcoord.x, 1.0 - v_texcoord.y);\n"
+"gl_Position = ftetransform();\n"
+"}\n"
+"#endif\n"
+
+"#ifdef FRAGMENT_SHADER\n"
+"uniform float cvar_r_upscale_sharpen;\n"
+
+"vec3 tapC(ivec2 p, ivec2 hi)\n"
+"{\n"
+"return texelFetch(s_src, clamp(p, ivec2(0), hi), 0).rgb;\n"
+"}\n"
+
+"#ifdef EASU\n"
+"float luma(vec3 c)\n"
+"{\n"
+"return c.b * 0.5 + (c.r * 0.5 + c.g);\n"
+"}\n"
+
+// one texel's cross (a above, b left, c centre, d right, e below) into the edge direction and length, weighted w
+"void easuSet(inout vec2 dir, inout float len, float w, float a, float b, float c, float d, float e)\n"
+"{\n"
+"float lx = abs(d - b) / max(max(abs(d - c), abs(c - b)), 1e-5);\n"
+"float ly = abs(e - a) / max(max(abs(e - c), abs(c - a)), 1e-5);\n"
+"dir += vec2(d - b, e - a) * w;\n"
+"lx = clamp(lx, 0.0, 1.0);\n"
+"ly = clamp(ly, 0.0, 1.0);\n"
+"len += (lx * lx + ly * ly) * w;\n"
+"}\n"
+
+"void easuTap(inout vec3 ac, inout float aw, vec2 off, vec2 dir, vec2 len2, float lob, float clp, vec3 c)\n"
+"{\n"
+"vec2 v = vec2(off.x * dir.x + off.y * dir.y, -off.x * dir.y + off.y * dir.x) * len2;\n"
+"float d2 = min(dot(v, v), clp);\n"
+"float wb = 0.4 * d2 - 1.0;\n"
+"float wa = lob * d2 - 1.0;\n"
+"float w = (1.5625 * wb * wb - 0.5625) * (wa * wa);\n"
+"ac += c * w;\n"
+"aw += w;\n"
+"}\n"
+
+"void main ()\n"
+"{\n"
+"ivec2 hi = textureSize(s_src, 0) - 1;\n"
+"vec2 pp = tc * vec2(textureSize(s_src, 0)) - 0.5;\n"
+"vec2 fp = floor(pp);\n"
+"ivec2 o = ivec2(fp);\n"
+"pp -= fp;\n"
+//      b c
+//    e f g h
+//    i j k l
+//      n o
+"vec3 b = tapC(o + ivec2(0, -1), hi), c = tapC(o + ivec2(1, -1), hi);\n"
+"vec3 e = tapC(o + ivec2(-1, 0), hi), f = tapC(o, hi), g = tapC(o + ivec2(1, 0), hi), h = tapC(o + ivec2(2, 0), hi);\n"
+"vec3 i = tapC(o + ivec2(-1, 1), hi), j = tapC(o + ivec2(0, 1), hi), k = tapC(o + ivec2(1, 1), hi), l = tapC(o + ivec2(2, 1), hi);\n"
+"vec3 n = tapC(o + ivec2(0, 2), hi), oo = tapC(o + ivec2(1, 2), hi);\n"
+"float bL = luma(b), cL = luma(c), eL = luma(e), fL = luma(f), gL = luma(g), hL = luma(h);\n"
+"float iL = luma(i), jL = luma(j), kL = luma(k), lL = luma(l), nL = luma(n), oL = luma(oo);\n"
+
+"vec2 dir = vec2(0.0);\n"
+"float len = 0.0;\n"
+"easuSet(dir, len, (1.0 - pp.x) * (1.0 - pp.y), bL, eL, fL, gL, jL);\n"
+"easuSet(dir, len, pp.x * (1.0 - pp.y), cL, fL, gL, hL, kL);\n"
+"easuSet(dir, len, (1.0 - pp.x) * pp.y, fL, iL, jL, kL, nL);\n"
+"easuSet(dir, len, pp.x * pp.y, gL, jL, kL, lL, oL);\n"
+
+"float dl = dot(dir, dir);\n"
+"dir = (dl < 1.0 / 32768.0) ? vec2(1.0, 0.0) : dir * inversesqrt(dl);\n"
+"len = len * 0.5;\n"
+"len *= len;\n"
+"float stretch = 1.0 / max(abs(dir.x), abs(dir.y));\n"
+"vec2 len2 = vec2(1.0 + (stretch - 1.0) * len, 1.0 - 0.5 * len);\n"
+"float lob = 0.5 + ((1.0 / 4.0 - 0.04) - 0.5) * len;\n"
+"float clp = 1.0 / lob;\n"
+
+"vec3 ac = vec3(0.0);\n"
+"float aw = 0.0;\n"
+"easuTap(ac, aw, vec2( 0.0, -1.0) - pp, dir, len2, lob, clp, b);\n"
+"easuTap(ac, aw, vec2( 1.0, -1.0) - pp, dir, len2, lob, clp, c);\n"
+"easuTap(ac, aw, vec2(-1.0,  1.0) - pp, dir, len2, lob, clp, i);\n"
+"easuTap(ac, aw, vec2( 0.0,  1.0) - pp, dir, len2, lob, clp, j);\n"
+"easuTap(ac, aw, vec2( 0.0,  0.0) - pp, dir, len2, lob, clp, f);\n"
+"easuTap(ac, aw, vec2(-1.0,  0.0) - pp, dir, len2, lob, clp, e);\n"
+"easuTap(ac, aw, vec2( 1.0,  1.0) - pp, dir, len2, lob, clp, k);\n"
+"easuTap(ac, aw, vec2( 2.0,  1.0) - pp, dir, len2, lob, clp, l);\n"
+"easuTap(ac, aw, vec2( 2.0,  0.0) - pp, dir, len2, lob, clp, h);\n"
+"easuTap(ac, aw, vec2( 1.0,  0.0) - pp, dir, len2, lob, clp, g);\n"
+"easuTap(ac, aw, vec2( 1.0,  2.0) - pp, dir, len2, lob, clp, oo);\n"
+"easuTap(ac, aw, vec2( 0.0,  2.0) - pp, dir, len2, lob, clp, n);\n"
+
+// no ringing: the result stays inside the four nearest texels
+"vec3 mn = min(min(f, g), min(j, k));\n"
+"vec3 mx = max(max(f, g), max(j, k));\n"
+"gl_FragColor = vec4(clamp(ac / aw, mn, mx), 1.0);\n"
+"}\n"
+"#endif\n"
+
+"#ifdef RCAS\n"
+"void main ()\n"
+"{\n"
+"ivec2 hi = textureSize(s_src, 0) - 1;\n"
+"ivec2 p = ivec2(tc * vec2(textureSize(s_src, 0)));\n"
+"vec3 b = tapC(p + ivec2(0, -1), hi);\n"
+"vec3 d = tapC(p + ivec2(-1, 0), hi);\n"
+"vec3 e = tapC(p, hi);\n"
+"vec3 f = tapC(p + ivec2(1, 0), hi);\n"
+"vec3 h = tapC(p + ivec2(0, 1), hi);\n"
+"vec3 mn4 = min(min(b, d), min(f, h));\n"
+"vec3 mx4 = max(max(b, d), max(f, h));\n"
+// the most negative ring weight that keeps each channel in 0..1 (an HDR channel above 1 gets none)
+"vec3 hitMin = min(mn4, e) / max(4.0 * mx4, 1e-5);\n"
+"vec3 hitMax = (1.0 - max(mx4, e)) / min(4.0 * mn4 - 4.0, -1e-5);\n"
+"vec3 lobeC = max(-hitMin, hitMax);\n"
+"float lobe = max(-0.1875, min(max(lobeC.r, max(lobeC.g, lobeC.b)), 0.0)) * clamp(cvar_r_upscale_sharpen, 0.0, 1.0);\n"
+"gl_FragColor = vec4((lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0), 1.0);\n"
+"}\n"
+"#endif\n"
+"#endif\n"
+},
+#endif
+#ifdef GLQUAKE
 {QR_OPENGL, 110, "underwaterwarp",
 "!!cvarf r_waterwarp\n"
 "!!samps screen=0 warp=1 edge=2\n"
