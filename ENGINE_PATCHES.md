@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2367 — Ragdoll Man (client QC, menu and original art)
+
+**Problem.** The only jointed player needed a local Steam copy of Quake. Without its mesh, skin and poses, players couldn't see a wall crash tumble.
+
+**Change.** An unarmed first-party player, selected explicitly or used when the requested Quake player isn't available. One rigid-weighted 17-bone IQM surface, three paints with Body/Belt masks, nine original poses and an 11-body Box3D rig. The idle visor follows the hull roof. The viewer chooses the model, not the server. Same warm-up, crash limits and pile handling, no extra dropped props. No engine, mover, wire or qcbuild change.
+
+**Verified.** NoDeploy matched the untouched build's two existing watchw warnings; frame check passed. `tools/ragman.py`, `tools/test_ragman.py`, `tools/test_quake_payload.py`. Offline Linux client without mounted games: clicked Ragdoll Man and Pulse in Controls, stock to Quake fallback to explicit Ragdoll Man, all three customizer paints, Body/Belt swap, 62/45 visor, real standing and ducked wall impacts (11 bodies at scales 1 and 0.725806), camera survives switching between equivalent rigs, Stock retires it. A scratch 32-avatar grid rendered and a burst of simulated remote crashes respected a four-body limit. Not a hardware FPS benchmark, live lobby or mounted Quake test.
+
 ## Patch 2363 — Prepare Source world pipelines before the first run (Vulkan client)
 
 **Problem.** First sight of a new part of a map could block a frame on dozens of driver compiles. Ordinary perspective also updated the cubemap projection's automatic field of view before checking whether it needed that shader, requesting a global shader reload after loading.
