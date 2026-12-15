@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2370 — A larger player in Customize (client QC)
+
+**Problem.** The body in `hud_player` left a lot of space around the paint details.
+
+**Fix.** Narrow just the card's preview camera from 36 to 31 degrees. The body and its accessories grow together. No change to the player's in-world size or view.
+
+**Verified.** NoDeploy and frame checks, the same two existing `watchw` warnings. On the offline 960×600 card, Breaker grew from 138 to 163 visible pixels tall, Pulse from 140 to 162, Impact from 140 to 163. All three and Stock fit above the paint controls. No mounted Quake or headwear test.
+
 ## Patch 2365 — AMD FSR 1 upscaling for r_renderscale below 1 (OpenGL client)
 
 **Problem.** Lex: "could we add a cvar for FSR or something better to r_renderscale <1?" A render scale below 1 drew the scene smaller and stretched it to the screen bilinearly (`fte_rescaler`, or the first post pass), so trading resolution for frame rate came out blurry. WorldofSurf's Render scale row offered only 1x-2x.
