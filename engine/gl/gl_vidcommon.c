@@ -3200,6 +3200,11 @@ static void GLSlang_ProgAutoFields(program_t *prog, struct programpermu_s *pp, c
 		uniformloc = qglGetUniformLocationARB(pp->h.glsl.handle, shader_unif_names[i].name);
 		if (uniformloc >= 0)
 		{
+			//FTESurf Patch 2362: drivers may resolve both adjacent array spellings.
+			//Keep both lookups, but only one upload for the same value at the same location.
+			if (pp->numparms && pp->parm[pp->numparms-1].handle == (unsigned int)uniformloc &&
+				pp->parm[pp->numparms-1].type == shader_unif_names[i].ptype)
+				continue;
 			if (pp->numparms >= maxparms)
 			{
 				maxparms = pp->numparms?pp->numparms * 2:8;

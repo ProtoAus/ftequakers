@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2362 — Send lighting arrays once per update (OpenGL client)
+
+**Problem.** For driver compatibility, shadow arrays, ambient cubes and Source lights are looked up both by name and by element zero. When both names resolved to the same location, every update sent the full array twice.
+
+**Change.** Keep both lookups. While building each permutation's automatic parameters, skip a duplicate only when its location and semantic match the preceding entry. No new state across draws or links; all array lengths, shadow slots and texture units stay the same. `shaderhere` counts actual cube uploads.
+
+**Verified.** `tools/test_gl_uniform_aliases.py` checks the six alias pairs and 27 simulated driver cases. Linux NVIDIA GL, two fixed views including lighting changes and renderer restart: about 301 and 344 redundant uploads per frame removed. Five of six array kinds active. Same-process alternation cut mean draw time from 1.116 to 1.103 ms on Fairy and 0.84 to 0.82 ms on Canals. Frame results mixed: p99 worsened on both, and longer separate Fairy runs reversed the initial FPS gain. No reliable FPS or smoothness claim. Win64 cross-build only.
+
 ## Patch 2361 — Spend less time walking the snow grid (client QC only)
 
 **Problem.** Both visibility and roof checks decoded the same offsets and called floor four times per cell. Moving a row also re-encoded known closed pixels in QC.

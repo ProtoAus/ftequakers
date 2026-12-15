@@ -3371,9 +3371,8 @@ struct shader_field_names_s shader_unif_names[] =
 	//ON PURPOSE.  GLSlang_ProgAutoFields binds by a literal glGetUniformLocation call per row -- there is no
 	//glGetActiveUniform enumeration and no name normalisation -- and drivers disagree about which spelling
 	//of an array uniform's element 0 resolves (the spec permits querying either; real drivers return -1 for
-	//one of them).  Registering both guarantees a hit.  If a driver resolves BOTH, we simply get two parm
-	//entries with the same handle and type, so the upload runs twice with identical data: wasteful by a few
-	//microseconds, never wrong.  DO NOT "clean this up" to a single row.
+	//one of them).  Keep both rows together: if BOTH resolve to the same location, GLSlang_ProgAutoFields
+	//records the pair as one upload (Patch 2362).
 /**/{"l_fakeshadowmatrix[0]",	SP_FAKESHADOWMATRIX},
 /**/{"l_fakeshadowmatrix",		SP_FAKESHADOWMATRIX},
 /**/{"l_fakeshadowcell[0]",		SP_FAKESHADOWCELL},
