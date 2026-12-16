@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2401 — Keep zone outlines visible against translucent scenery (client QC)
+
+**Problem.** The teal dome at the end of surf_1998 is a translucent model. At the default r_blendsort 1 it could blend over nearer zone edges. Turning off depth testing alone did not change that order.
+
+**Change.** cl_zones.qc gives normal lines and thick edge quads a CSQC-registered variant of fill_trans with sort nearest. It still depth-tests, and CSQC_RendererRestarted registers it again. Faces keep fill_trans. The separate zone_xray material, visibility checks and renderer defaults are unchanged. No engine binary change.
+
+**Verified.** Compared NoDeploy builds on the pinned Linux OpenGL client (llvmpipe), using cfg/test/p2401zoneorder.cfg. Against the dome, the sampled red channel rose from 30 to 230 for both edge styles, stayed 230 after vid_restart and dropped to 115 at half opacity. The fill-only and x-ray samples stayed at 17 and 30. With a test box extending into solid geometry, both normal styles hid the buried edges; only x-ray exposed them. qcframes and qcprec passed, with the same two pre-existing client compiler warnings.
+
 ## Patch 2397 — Recent history retries after service interruptions (menu/client QC)
 
 **Problem.** A server without recent history treats a feed request as a board without a map (HTTP 400), or a player's request as a normal profile. Refresh repeated the same failing request. The list stayed on the error even when the service came back.
