@@ -8,6 +8,14 @@
 
 **Verified.** Linux m-rel, HL2 with Zstd, NoDeploy QC and isolated GL/llvmpipe clients (`cfg/test/p2406assetlog.cfg`, HUD and lobby reporting off). Surf_utopia with TF2 off then on: seven missing, then the stale file removed. A malformed loose material was recorded separately even with no missing names; a late model request updated a mixed report or created one on its own. Verified a failed configured addon, blocked write diagnostic, one unlisted surf_vertigo skin, quiet listed surf_ferros skins and unused surf_olivia texdata. No Windows, release or live tests.
 
+## Patch 2405 — Robot gait, surf contacts, idle gestures and ghost flight (client/menu/server QC only)
+
+**Problem.** The seat tracked the higher boot, including the lift of the passing foot. Surf contact looked like free fall. The ghost tail belonged to the runner rather than the detached camera, and the noclip bind moved a timed runner.
+
+**Change.** Use the planes under the hull and reserve reach through a shorter stance. On an actual surf contact, bank the near boot and reach with the near arm. Speed controls small, rate-limited sparks confirmed against the surface. At rest, blend in a glance, a shoulder scratch or a raised-boot brush. In third person draw a separate flyer, leave the runner opaque and use the tail on noclipping robots. Route noclip during a timed run through the existing ghost request, with a server check at execution. No mover, protocol or native engine changes. Keep the P2406 engine pin.
+
+**Verified.** Isolated Linux GL. In an instrumented 1:2 surf_pools walk/run, vertical hip excursion relative to the hull fell from 7.8–15.0 units to 0.55–0.92. Sampled stance soles stayed on the plane. A surf_666 probe on both sides of a 57.5 degree bank measured ankle and wrist centres four and three units from the face. No flecks at 180 u/s; more at 1500 than 480, none detached. Real surf_pools movement also entered and released the pose. `cfg/test/p2405ride.cfg`: ordinary noclip, ghost and return; timed noclip and direct server toggle both detached then returned with the timer running. No multiplayer, Windows or high-latency sign-off.
+
 ## Patch 2404 — Moving puzzles and light styles on surf_lodypreview (QC only)
 
 - The server enables this layout only on the original BSP checksum. Style 33 defaults to black and the panel drives the flash; 32 stays on. The renderer was correctly adding both uninitialised layers. Do not change global exposure or bumped lightmap stride to fix this room.
