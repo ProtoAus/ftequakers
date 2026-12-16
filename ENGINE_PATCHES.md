@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2395 — Find last night's map (menu/client QC and surfd)
+
+**Problem.** A finish is no help finding the map you didn't finish. Profiles ranked times but didn't show them by date. Changing games could carry a mode into an empty board that could never have any times.
+
+**Change.** A profile's Recent maps orders existing linked lobby totals by last activity, one row per map, even before a first finish. Records and the public lobby feed page current WOS bests by submission, with a first-place filter, public handles, map launches and the board replay handoff. No offline visits or superseded PBs are inferred. Completion shows percentages by kind and tier. Maps labels Gamemode and puts Sort alongside it where it fits. Both boards clear incompatible selections and dim unavailable modes; the game selector stays accessible on TAS. No engine binary change.
+
+**Verified.** NoDeploy built all three VMs; qcframes passed. Synthetic linked accounts: 6 recent, 9 playstats and 9 profile-filter tests plus the web suite. Isolated Linux client and loopback service: opened a profile from the feed, inspected unfinished maps and records, Surf 1/5 and Bhop 1/1, tier bars, map controls and disabled chips. Demo loaded a synthetic BSP and played its cached three-sample recording. Both boards: Segmented to Momentum clean, TAS to CS:S clean, HSW to WOS clean (p2395activity). An earlier fixture crashed at engine shutdown after the checks; two subsequent fixture runs exited cleanly. Not a live deploy or a remote replay download test.
+
 ## Patch 2394 — OpenGL draws shadow maps and bloom by default (client)
 
 **Problem.** Since P2249, `r_shadows -1` and `r_bloom -1` mean "the renderer's default": on with Vulkan's beta effects, off on OpenGL. Lex (16 Dec) asked for both on by default in OpenGL too. Saved configs also carry `r_bloom "0"`: every archived setting is written out, and 0 was the default until P2249, so a new default alone would reach new installs only.
