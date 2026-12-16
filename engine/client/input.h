@@ -74,7 +74,26 @@ void IN_Journal_MarkSynth(const char *source);
 //moment the angle those counts produced actually exists.
 void IN_Journal_ViewDelta(float dx, float dy, int flags);
 void IN_Journal_ViewRaw(float dx, float dy);	/*Patch 312: the counts as the RING delivered them, before in_xflip and every other transform -- the other end of the window a delta-mutating hook occupies*/
-void IN_Journal_ViewKeyboard(float dpitch, float dyaw);	/*Patch 305: the non-mouse angle change, so the P293 identity closes on a keyboard turn*/
+void IN_Journal_ViewKeyboard(float dpitch, float dyaw, double ft, unsigned keys, float rot, double end, qboolean endsys);	/*Patch 305: the non-mouse angle change, so the P293 identity closes on a keyboard turn*/
+/*Patch 2390: the 'kt' keys field -- per slot the button's state bits as CL_KeyState read them (1 held, 2 pressed,
+  4 released this frame; 0 where CL_AdjustAngles did not read it), slot*3 up, then flags -- and the 'kb' held mask
+  (bit = slot, then KTURN_HELD_KLOOK/SPEED/STRAFE).*/
+#define KTURN_SLOT_LEFT		0
+#define KTURN_SLOT_RIGHT	1
+#define KTURN_SLOT_LEFT2	2
+#define KTURN_SLOT_RIGHT2	3
+#define KTURN_SLOT_LOOKUP	4
+#define KTURN_SLOT_LOOKDOWN	5
+#define KTURN_SLOT_FORWARD	6	/*read only under +klook*/
+#define KTURN_SLOT_BACK		7
+#define KTURN_SPEED			(1u<<24)	/*+speed held: cl_anglespeedkey applied*/
+#define KTURN_STRAFE		(1u<<25)	/*+strafe held: no keyboard yaw*/
+#define KTURN_KLOOK			(1u<<26)	/*+klook held: +forward/+back turn the pitch*/
+#define KTURN_HELD_KLOOK	(1u<<8)
+#define KTURN_HELD_SPEED	(1u<<9)
+#define KTURN_HELD_STRAFE	(1u<<10)
+void IN_Journal_TurnButtons(unsigned held, int key);
+unsigned CL_TurnButtonsHeld(void);
 void IN_Journal_View(const float *viewangles);
 void IN_Journal_AngleBegin(const float *angles);
 void IN_Journal_AngleEnd(const float *angles);

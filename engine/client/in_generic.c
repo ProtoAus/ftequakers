@@ -408,6 +408,8 @@ static const char *in_jrn_inputcvars[] =
 	"dpcompat_csqcinputeventtypes",	/*gates CSQC_MouseMove, i.e. whether the mod's
 							  own progs may swallow the delta.  Defaults 999999 =
 							  always on, and this game ships CSQC panels.*/
+	/*Patch 2390: the keyboard turn's rates, read with the 'kt' record's frame time and keys*/
+	"cl_yawspeed", "cl_yawspeed2", "cl_pitchspeed", "cl_anglespeedkey", "ruleset_allow_frj",
 	NULL
 };
 #define MAX_JRN_TRACKEDCVARS 48
@@ -1025,6 +1027,20 @@ rule FTESURF-REC 3 and FTESURF-VIEW already follow.  Then:
 	                        therefore the positive statement "the pipeline passed
 	                        the counts through untouched", which is the case on
 	                        45,384 of 45,384 measured frames of honest play.
+	kt <dt> <end> <ft> <keys> [<rot> [<n>]]
+	                        Patch 2390, dt always 0, header `kturn 1`.  Directly
+	                        before each 'v' whose kpitch/kyaw is nonzero: the end
+	                        of the frame CL_AdjustAngles turned over, on this
+	                        journal's clock (frames tile: end - ft is the last
+	                        frame's end), its frame time ('-': exactly the step
+	                        from the last 'kt' end), the turn buttons' state bits
+	                        as CL_KeyState read them (input.h KTURN_*), the
+	                        `rotate` command's share of kyaw (absent: 0), and how
+	                        many such calls the 'v' folds (absent: 1).
+	kb <dt> <held> <key>    Patch 2390, dt always 0.  The turn buttons held
+	                        changed (KTURN_HELD_* bits), with the scancode the
+	                        command carried; -1 typed or an alias, -2 the state
+	                        at the journal's open.
 	p <dt> <acc> <dig> <rel> Patch 468.  Handle-less reports ACCEPTED as touchpad input,
 	                        the digitizer reports that armed the window, and the
 	                        releases admitted outside it, since the last such line.
@@ -1172,6 +1188,14 @@ static qboolean		in_jrn_haveabs[MAXPOINTERS];
   is known.  See the essay above IN_Journal_View.*/
 static float		in_jrn_vdx, in_jrn_vdy;
 static float		in_jrn_vkpitch, in_jrn_vkyaw;	/*Patch 305: keyboard turn, not controller look*/
+static double		in_jrn_kft;		/*Patch 2390: frame time CL_AdjustAngles turned over, since the last 'v' or quiet frame*/
+static unsigned		in_jrn_kkeys;	/*Patch 2390: the turn buttons' state bits it read (KTURN_*), last call*/
+static float		in_jrn_krot;	/*Patch 2390: the `rotate` command's share of kyaw*/
+static double		in_jrn_kend;	/*Patch 2390: that frame's end on this journal's clock*/
+static int			in_jrn_kn;		/*Patch 2390: CL_AdjustAngles calls folded into the next 'v' (1 per frame)*/
+static double		in_jrn_rtoff;	/*Patch 2390: Sys_DoubleTime() - realtime, fixed at journal open*/
+static unsigned		in_jrn_kbheld;	/*Patch 2390: the held mask the last 'kb' wrote*/
+static double		in_jrn_kendlast;	/*Patch 2390: the last 'kt' end written; < -1e9 before the first*/
 /*Patch 312: the counts AS THE RING DELIVERED THEM, before any of the pipeline
   touched them.  See the essay above IN_Journal_ViewRaw.*/
 static float		in_jrn_vrawx, in_jrn_vrawy;
@@ -2427,6 +2451,10 @@ void IN_Journal_View(const float *viewangles)
 		  falsifier orphaned exactly one 29-count batch on one console press.*/
 		in_jrn_vflags = 0;
 		in_jrn_vjoyturn = false;
+		in_jrn_kft = 0;	/*Patch 2390*/
+		in_jrn_kkeys = 0;
+		in_jrn_krot = 0;
+		in_jrn_kn = 0;
 		return;
 	}
 
@@ -2439,6 +2467,24 @@ void IN_Journal_View(const float *viewangles)
 		char rawtail[64];
 		Q_snprintfz(rawtail, sizeof(rawtail), "%g %g", in_jrn_vrawx, in_jrn_vrawy);
 		IN_Journal_Line(Sys_DoubleTime(), "d", rawtail);
+	}
+	/*Patch 2390: 'kt', dt 0, directly before every 'v' with a keyboard term (header `kturn 1`; grammar above).*/
+	if (in_jrn_vkpitch || in_jrn_vkyaw || in_jrn_krot)
+	{	/*'-' for a frame time that is exactly the step from the last 'kt' (frames tile); rot and n only when set*/
+		char kttail[96], ft[24];
+		double step = in_jrn_kend - in_jrn_kendlast;
+		if (in_jrn_kn == 1 && fabs(step - in_jrn_kft) <= in_jrn_kft * 2e-7 + 2e-9)
+			Q_strncpyz(ft, "-", sizeof(ft));
+		else
+			Q_snprintfz(ft, sizeof(ft), "%.9g", in_jrn_kft);
+		if (in_jrn_kn != 1)
+			Q_snprintfz(kttail, sizeof(kttail), "%.9f %s %u %.6f %i", in_jrn_kend, ft, in_jrn_kkeys, in_jrn_krot, in_jrn_kn);
+		else if (in_jrn_krot)
+			Q_snprintfz(kttail, sizeof(kttail), "%.9f %s %u %.6f", in_jrn_kend, ft, in_jrn_kkeys, in_jrn_krot);
+		else
+			Q_snprintfz(kttail, sizeof(kttail), "%.9f %s %u", in_jrn_kend, ft, in_jrn_kkeys);
+		IN_Journal_Line(in_jrn_last, "kt", kttail);
+		in_jrn_kendlast = in_jrn_kend;
 	}
 
 	/*FTESurf Patch 484: the identity, computed where it is produced.  Above the
@@ -2466,6 +2512,10 @@ void IN_Journal_View(const float *viewangles)
 	in_jrn_vrawx = in_jrn_vrawy = 0;	/*Patch 312*/
 	in_jrn_vflags = 0;
 	in_jrn_vjoyturn = false;
+	in_jrn_kft = 0;	/*Patch 2390*/
+	in_jrn_kkeys = 0;
+	in_jrn_krot = 0;
+	in_jrn_kn = 0;
 }
 
 /*Called by IN_MoveMouse once per pointer, with the delta as it enters the
@@ -2632,12 +2682,34 @@ void IN_Journal_ViewRaw(float dx, float dy)
   the keyboard term accounted for, an unexplained yaw is once again the signature
   the identity was written to surface, instead of being drowned by legitimate
   play.*/
-void IN_Journal_ViewKeyboard(float dpitch, float dyaw)
+void IN_Journal_ViewKeyboard(float dpitch, float dyaw, double ft, unsigned keys, float rot, double end, qboolean endsys)
 {
 	if (!in_jrn_buf || in_jrn_full)
 		return;
 	in_jrn_vkpitch += dpitch;
 	in_jrn_vkyaw += dyaw;
+	in_jrn_kft += ft;	/*Patch 2390*/
+	in_jrn_kkeys = keys;
+	in_jrn_krot += rot;
+	in_jrn_kend = (endsys ? end : end + in_jrn_rtoff) - in_jrn_base;	/*one fixed offset: realtime frames tile exactly*/
+	in_jrn_kn++;
+}
+
+/*Patch 2390: 'kb <held> <key>', dt 0, whenever the set of turn buttons held changes (KeyDown/KeyUp; KTURN_HELD_*
+  bits), with the scancode the command carried (-1: typed or from an alias); key -2 is the state at journal open.*/
+void IN_Journal_TurnButtons(unsigned held, int key)
+{
+	char tail[32];
+	in_jrn_guard_t guard = {false, false};
+	if (held == in_jrn_kbheld || !IN_Journal_Ready(&guard, Sys_IsMainThread()) || in_jrn_full)
+	{
+		IN_Journal_GuardRelease(&guard);
+		return;
+	}
+	in_jrn_kbheld = held;
+	Q_snprintfz(tail, sizeof(tail), "%u %i", held, key);
+	IN_Journal_Line(in_jrn_last, "kb", tail);
+	IN_Journal_GuardRelease(&guard);
 }
 
 /*FTESurf Patch 303: DEVICE PROVENANCE.
@@ -2819,6 +2891,13 @@ static void IN_JournalBegin_f(void)
 	hash_sha2_256.init(in_jrn_hctx);
 	IN_Journal_DeviceChanges(false);	/*Patch 2289: earlier arrivals and removals are what the `dev` table below shows*/
 	in_jrn_base = in_jrn_last = Sys_DoubleTime();
+	{	/*Patch 2390: realtime advances by Sys_DoubleTime() steps (Host_Frame), so one offset maps a frame's
+		  oldrealtime onto this journal's clock for the whole journal*/
+		extern double cl_frametop_sys;
+		in_jrn_rtoff = cl_frametop_sys - realtime;
+	}
+	in_jrn_kbheld = ~0u;
+	in_jrn_kendlast = -1e10;
 	in_jrn_dropreported = in_jrn_dropbase = in_jrn_dropped;
 	/*Patch 306: clamped, so a backend that never counts leaves a 0 baseline and the
 	  emitter's own -1 test is the single place that decides to stay silent.*/
@@ -2857,6 +2936,7 @@ static void IN_JournalBegin_f(void)
 	in_jrn_nolegacyreported = in_raw_nolegacy_live;
 	in_jrn_vdx = in_jrn_vdy = 0;
 	in_jrn_vkpitch = in_jrn_vkyaw = 0;	/*Patch 305*/
+	in_jrn_kft = 0; in_jrn_kkeys = 0; in_jrn_krot = 0; in_jrn_kn = 0;	/*Patch 2390*/
 	in_jrn_vrawx = in_jrn_vrawy = 0;	/*Patch 312*/
 	in_jrn_vflags = 0;
 	in_jrn_vhavelast = false;
@@ -2895,6 +2975,7 @@ static void IN_JournalBegin_f(void)
 		"nolegacylive %i\n"
 		"kbdobserve %i\n"
 		"synth 0\n"
+		"kturn 1\n"	/*Patch 2390: every 'v' with a keyboard term has its 'kt'*/
 		"sensitivity %.9g\n"
 		"sensitivityscale %.9g\n"
 		"m_yaw %.9g\n"
@@ -2997,6 +3078,7 @@ static void IN_JournalBegin_f(void)
 		in_jrn_negdtbase = in_jrn_negdt;
 		in_jrn_lw2seen = lwmode == 2;
 	}
+	IN_Journal_TurnButtons(CL_TurnButtonsHeld(), -2);	/*Patch 2390: the turn buttons held at the open*/
 	CL_AllowIndependantSendCmd(allowed);
 }
 

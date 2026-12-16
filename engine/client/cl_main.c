@@ -467,6 +467,7 @@ static struct
 qboolean	nomaster;
 
 double		oldrealtime;			// last frame run
+double		cl_frametop_sys;		// FTESurf Patch 2390: Sys_DoubleTime() when realtime was last set (Host_Frame)
 int			host_framecount;
 
 qbyte		*host_basepal;
@@ -7841,6 +7842,7 @@ double Host_Frame (double time)
 
 	time = newrealtime - realtime;
 	realtime = newrealtime;
+	cl_frametop_sys = Sys_DoubleTime();	//FTESurf Patch 2390
 	capturestep = time;	//FTESurf Patch 1747: the forced step before cl.gamespeed (SV_Frame applies sv.gamespeed itself)
 
 	if (oldrealtime > realtime)

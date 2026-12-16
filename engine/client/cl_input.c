@@ -306,6 +306,20 @@ static qboolean CL_TakeDirectPress(const char *cmd, int key)
 	return false;
 }
 
+/*FTESurf Patch 2390: the turn buttons held on seat 0, as the journal's 'kb' mask (KTURN_SLOT_* bits, then
+  KTURN_HELD_*).  Every change to a button's held bit goes through KeyDown_Scan/KeyUp_Scan, whose two callers
+  below journal it.*/
+unsigned CL_TurnButtonsHeld(void)
+{
+	kbutton_t *b[] = {&in_left, &in_right, &in_left2, &in_right2, &in_lookup, &in_lookdown, &in_forward, &in_back,
+		&in_klook, &in_speed, &in_strafe};
+	unsigned i, held = 0;
+	for (i = 0; i < countof(b); i++)
+		if (b[i]->state[0] & 1)
+			held |= 1u << i;
+	return held;
+}
+
 static qboolean KeyDown_Scan (kbutton_t *b, kbutton_t *anti, int k)
 {
 	int pnum = CL_TargettedSplit(false);
@@ -361,7 +375,14 @@ static void KeyDown (kbutton_t *b, kbutton_t *anti)
 	}
 	keydown_unjudged = false;	//review 2: consumed by this one call, so it can never outlive it
 
-	KeyDown_Scan(b, anti, k);
+	{	/*FTESurf Patch 2390: under cl_threadedphysics the input thread must not read the change before its 'kb'
+		  (commands run on the main thread; never take the input thread's own lock from it)*/
+		qboolean mainthread = Sys_IsMainThread(), allowed = mainthread ? CL_AllowIndependantSendCmd(false) : false;
+		KeyDown_Scan(b, anti, k);
+		IN_Journal_TurnButtons(CL_TurnButtonsHeld(), k < 0 ? -1 : k);
+		if (mainthread)
+			CL_AllowIndependantSendCmd(allowed);
+	}
 }
 
 static qboolean KeyUp_Scan (kbutton_t *b, int k)
@@ -413,7 +434,15 @@ static qboolean KeyUp (kbutton_t *b)
 	else
 		k = -1;
 
-	return KeyUp_Scan(b, k);
+	{	/*FTESurf Patch 2390: as KeyDown*/
+		qboolean mainthread = Sys_IsMainThread(), allowed = mainthread ? CL_AllowIndependantSendCmd(false) : false;
+		qboolean changed = KeyUp_Scan(b, k);
+		if (changed)
+			IN_Journal_TurnButtons(CL_TurnButtonsHeld(), k < 0 ? -1 : k);
+		if (mainthread)
+			CL_AllowIndependantSendCmd(allowed);
+		return changed;
+	}
 }
 
 
@@ -1370,6 +1399,7 @@ void CL_ProxyMenuHook(char *command, kbutton_t *key)
 	if ((key->state[0] & 3) == 3)	//2 is impulse down, 1 is held down
 	{
 		key->state[0] = 0;		// clear impulses
+		IN_Journal_TurnButtons(CL_TurnButtonsHeld(), -1);	/*FTESurf Patch 2390: a turn button the proxy menu took*/
 
 		Cbuf_AddText(command, RESTRICT_DEFAULT);
 	}
@@ -1578,13 +1608,26 @@ CL_AdjustAngles
 Moves the local angle positions
 ================
 */
+/*FTESurf Patch 2390: what the last CL_AdjustAngles call used (seat 0), for the journal's 'kt' record: its frame
+  time, the turn buttons' state bits as CL_KeyState read them (KTURN_* slots, input.h) and the rotate share.*/
+static double	cl_kturn_ft;
+static unsigned	cl_kturn_keys;
+static float	cl_kturn_rot;
+static double	cl_kturn_end;		/*the frame's end: oldrealtime, or Sys_DoubleTime() under threaded physics*/
+static qboolean	cl_kturn_endsys;
+#define KTURN_SAMPLE(b, slot) (cl_kturn_keys |= (unsigned)((b).state[pnum] & 7) << (3 * (slot)))
+
 void CL_AdjustAngles (int pnum, double frametime)
 {
 	float	speed, quant;
 	float	up, down;
-	
+
+	cl_kturn_ft = frametime;
+	cl_kturn_keys = 0;
+	cl_kturn_rot = 0;
 	if (in_speed.state[pnum] & 1)
 	{
+		cl_kturn_keys |= KTURN_SPEED;
 		if (ruleset_allow_frj.ival)
 			speed = cl_anglespeedkey.value;
 		else
@@ -1602,13 +1645,23 @@ void CL_AdjustAngles (int pnum, double frametime)
 		if (r_xflip.ival)
 			quant *= -1;
 		if (ruleset_allow_frj.ival)
+		{
 			cl.playerview[pnum].viewanglechange[YAW] += quant;
+			cl_kturn_rot += quant;
+		}
 	}
 
-	if (!(in_strafe.state[pnum] & 1))
+	if (in_strafe.state[pnum] & 1)
+		cl_kturn_keys |= KTURN_STRAFE;
+	else
 	{
 		float left, right;
-		qboolean secondary = CL_TurnKeys(pnum, false, &left, &right);
+		qboolean secondary;
+		KTURN_SAMPLE(in_left, KTURN_SLOT_LEFT);
+		KTURN_SAMPLE(in_right, KTURN_SLOT_RIGHT);
+		KTURN_SAMPLE(in_left2, KTURN_SLOT_LEFT2);
+		KTURN_SAMPLE(in_right2, KTURN_SLOT_RIGHT2);
+		secondary = CL_TurnKeys(pnum, false, &left, &right);
 		quant = (secondary ? cl_yawspeed2.value : cl_yawspeed.value)*speed;
 		if ((cl.fpd & FPD_LIMIT_YAW) || !ruleset_allow_frj.ival)
 			quant = bound(-900, quant, 900);
@@ -1620,13 +1673,19 @@ void CL_AdjustAngles (int pnum, double frametime)
 	}
 	if (in_klook.state[pnum] & 1)
 	{
+		float fwd, back;
 		V_StopPitchDrift (&cl.playerview[pnum]);
 		quant = cl_pitchspeed.value*speed;
 		if ((cl.fpd & FPD_LIMIT_PITCH) || !ruleset_allow_frj.ival)
 			quant = bound(-700, quant, 700);
 		quant *= frametime;
-		cl.playerview[pnum].viewanglechange[PITCH] -= quant * CL_KeyState (&in_forward, pnum, false);
-		cl.playerview[pnum].viewanglechange[PITCH] += quant * CL_KeyState (&in_back, pnum, false);
+		cl_kturn_keys |= KTURN_KLOOK;
+		KTURN_SAMPLE(in_forward, KTURN_SLOT_FORWARD);
+		fwd = CL_KeyState (&in_forward, pnum, false);
+		KTURN_SAMPLE(in_back, KTURN_SLOT_BACK);
+		back = CL_KeyState (&in_back, pnum, false);
+		cl.playerview[pnum].viewanglechange[PITCH] -= quant * fwd;
+		cl.playerview[pnum].viewanglechange[PITCH] += quant * back;
 	}
 
 	quant = cl_rollspeed.value*speed;
@@ -1634,7 +1693,9 @@ void CL_AdjustAngles (int pnum, double frametime)
 	cl.playerview[pnum].viewanglechange[ROLL] -= quant * CL_KeyState (&in_rollleft, pnum, false);
 	cl.playerview[pnum].viewanglechange[ROLL] += quant * CL_KeyState (&in_rollright, pnum, false);
 	
+	KTURN_SAMPLE(in_lookup, KTURN_SLOT_LOOKUP);
 	up = CL_KeyState (&in_lookup, pnum, false);
+	KTURN_SAMPLE(in_lookdown, KTURN_SLOT_LOOKDOWN);
 	down = CL_KeyState(&in_lookdown, pnum, false);
 
 	quant = cl_pitchspeed.value*speed;
@@ -2183,7 +2244,8 @@ static void CL_AccumlateInput(int plnum, float frametime/*extra contribution*/, 
 		if (plnum == 0)
 			IN_Journal_ViewKeyboard(
 				cl.playerview[plnum].viewanglechange[PITCH] - kbefore[PITCH],
-				cl.playerview[plnum].viewanglechange[YAW]   - kbefore[YAW]);
+				cl.playerview[plnum].viewanglechange[YAW]   - kbefore[YAW],
+				cl_kturn_ft, cl_kturn_keys, cl_kturn_rot, cl_kturn_end, cl_kturn_endsys);	/*Patch 2390*/
 	}
 	if (!cmd->msec)
 		VectorClear(mousemovements[plnum]);
@@ -3474,6 +3536,14 @@ void CL_SendCmd (double frametime, qboolean mainloop)
 		curtime = Sys_DoubleTime();
 		frametime = curtime - lasttime;
 		lasttime = curtime;
+		cl_kturn_end = curtime;	/*FTESurf Patch 2390: these frames tile on the Sys clock...*/
+		cl_kturn_endsys = true;
+	}
+	else
+	{
+		extern double oldrealtime;
+		cl_kturn_end = oldrealtime;	/*...and these on realtime: Host_Frame's frametime is oldrealtime's step*/
+		cl_kturn_endsys = false;
 	}
 
 	CL_ProxyMenuHooks();
