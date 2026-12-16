@@ -52,8 +52,9 @@ void VK_RegisterVulkanCvars(void)
 	Cvar_Register (&vk_dualqueue,				VKRENDEREROPTIONS);
 	Cvar_Register (&vk_gpu_profile, VKRENDEREROPTIONS);
 	{
-		extern cvar_t vk_source_world_warm;
+		extern cvar_t vk_source_world_warm, vk_source_world_warm_threads;
 		Cvar_Register(&vk_source_world_warm, VKRENDEREROPTIONS);
+		Cvar_Register(&vk_source_world_warm_threads, VKRENDEREROPTIONS);
 	}
 	Cvar_Register (&vk_draw_census, VKRENDEREROPTIONS);
 #ifdef RTLIGHTS

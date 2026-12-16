@@ -3439,7 +3439,23 @@ static void deformgen(const deformv_t *deformv, int cnt, vecV_t *src, vecV_t *ds
 }
 
 // Map preparation has no draw, command buffer, current material or active pipeline.
-static VkResult BE_CreatePipeline(program_t *p, unsigned int shaderflags, unsigned int blendflags, unsigned int permu, VkPipeline *result)
+static int BE_PipelineRenderPass(unsigned int permu)
+{
+	int i = (permu&PERMUTATION_BEM_DEPTHONLY)?RP_DEPTHONLY:RP_FULLCLEAR;
+	if (permu&PERMUTATION_BEM_MULTISAMPLE)
+		i |= RP_MULTISAMPLE;
+	if (permu&PERMUTATION_BEM_FP16)
+		i |= RP_FP16;
+	if (permu&PERMUTATION_BEM_VR)
+		i |= RP_VR;
+	if (permu&PERMUTATION_BEM_RGBA8)
+		i |= RP_RGBA8;
+	return i;
+}
+// quiet: a warm-up worker thread. No console, no debug names, and its render
+// pass must already be in the cache (VK_TryGetRenderPass fills it unsynchronized).
+// cache: VK_NULL_HANDLE for the shared vk.pipelinecache.
+static VkResult BE_CreatePipeline(program_t *p, unsigned int shaderflags, unsigned int blendflags, unsigned int permu, VkPipeline *result, qboolean quiet, VkPipelineCache cache)
 {
 	VkDynamicState dynamicStateEnables[2]={0};
 	VkPipelineDynamicStateCreateInfo dyn = {VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
@@ -3812,15 +3828,7 @@ static VkResult BE_CreatePipeline(program_t *p, unsigned int shaderflags, unsign
 	pipeCreateInfo.pColorBlendState		= &cb;
 	pipeCreateInfo.pDynamicState		= &dyn;
 	pipeCreateInfo.layout				= p->layout;
-	i = (permu&PERMUTATION_BEM_DEPTHONLY)?RP_DEPTHONLY:RP_FULLCLEAR;
-	if (permu&PERMUTATION_BEM_MULTISAMPLE)
-		i |= RP_MULTISAMPLE;
-	if (permu&PERMUTATION_BEM_FP16)
-		i |= RP_FP16;
-	if (permu&PERMUTATION_BEM_VR)
-		i |= RP_VR;
-	if (permu&PERMUTATION_BEM_RGBA8)
-		i |= RP_RGBA8;
+	i = BE_PipelineRenderPass(permu);
 	err = VK_TryGetRenderPass(i, &pipeCreateInfo.renderPass);
 	if (err)
 		return err;
@@ -3854,14 +3862,14 @@ static VkResult BE_CreatePipeline(program_t *p, unsigned int shaderflags, unsign
 
 	{
 		extern cvar_t r_spikes;
-		double start = r_spikes.ival ? Sys_DoubleTime() : 0;
-		err = vkCreateGraphicsPipelines(vk.device, vk.pipelinecache, 1, &pipeCreateInfo, vkallocationcb, result);
+		double start = r_spikes.ival && !quiet ? Sys_DoubleTime() : 0;
+		err = vkCreateGraphicsPipelines(vk.device, cache ? cache : vk.pipelinecache, 1, &pipeCreateInfo, vkallocationcb, result);
 		if (start > 0)
 			Con_Printf("Vulkan first-use pipeline: %.2f ms %s\n", (Sys_DoubleTime() - start) * 1000, p->name ? p->name : "<unnamed>");
-		if (r_spikes.ival > 1)
+		if (r_spikes.ival > 1 && !quiet)
 			Con_Printf("Vulkan pipeline key: %x %x %x\n", shaderflags, blendflags, permu);
 	}
-	if (!err)
+	if (!err && !quiet)
 	{
 		if (ms.alphaToCoverageEnable)
 			Con_DPrintf("Vulkan Source cutout coverage: %ux %s\n", (unsigned int)ms.rasterizationSamples, p->name);
@@ -3878,7 +3886,7 @@ static struct pipeline_s *BE_AddPipeline(program_t *p, unsigned int shaderflags,
 	extern cvar_t r_spikes;
 	struct pipeline_s *pipe, **tail;
 	VkPipeline handle = VK_NULL_HANDLE;
-	VkResult err = BE_CreatePipeline(p, shaderflags, blendflags, permu, &handle);
+	VkResult err = BE_CreatePipeline(p, shaderflags, blendflags, permu, &handle, false, VK_NULL_HANDLE);
 	if (err)
 	{
 		if (!optional || err == VK_ERROR_DEVICE_LOST)
@@ -4115,7 +4123,32 @@ static inline unsigned int VKBE_TexturePermutations(const texnums_t *tn)
 }
 
 cvar_t vk_source_world_warm = CVARFD("vk_source_world_warm", "1", CVAR_ARCHIVE | CVAR_NOTFROMSERVER,
-	"Prepare Source world pipelines during loading. 0 off; 1 clear views, then fog if the map starts fogged, then the sun pass's variants; 2 fog even when it starts clear. Uses r_glsl_warm and the r_mapready_predict time budget.");
+	"Prepare Source world pipelines during loading. 0 off; 1 clear views, then fog if the map starts fogged, then water's reflection and refraction views and the sun pass's variants; 2 fog even when it starts clear. Uses r_glsl_warm and the r_mapready_predict time budget.");
+
+// Canals on a 16-thread CPU, cold: 4 threads built 241 of 264 queued pipelines in the 4 s budget, 8 built all 264.
+cvar_t vk_source_world_warm_threads = CVARFD("vk_source_world_warm_threads", "8", CVAR_ARCHIVE | CVAR_NOTFROMSERVER,
+	"Threads compiling the world warm-up's pipelines, the main thread included (1 to 8). 1 compiles them one at a time.");
+
+// The world warm-up's queue: keys in priority order, compiled by workers, linked
+// into the programs' lists by the main thread afterwards.
+#define VK_WARM_JOBS 512
+struct vk_warmjob
+{
+	program_t *p;
+	unsigned int flags, bits, perm;
+	VkPipeline handle;
+	VkResult err;
+	qboolean ran;
+	float ms;
+};
+static struct
+{
+	struct vk_warmjob *job;
+	unsigned int count;
+	qatomic32_t next;
+	volatile qboolean stop;
+	double deadline;
+} vkwarm;
 
 #ifdef RTLIGHTS
 static qboolean VKBE_SourceSunOpaque(const batch_t *batch, const shader_t *shader, const program_t *program, unsigned int bits);
@@ -4135,14 +4168,160 @@ static int VKBE_WarmSourcePipeline(program_t *p, unsigned int flags, unsigned in
 		perm |= PERMUTATION_SOURCE_CUTOUT_COVERAGE;
 	if (BE_FindPipeline(p, flags, bits, perm))
 		return 0;
+	if (vkwarm.job)
+	{
+		unsigned int i;
+		for (i = 0; i < vkwarm.count; i++)
+			if (vkwarm.job[i].p == p && vkwarm.job[i].flags == flags && vkwarm.job[i].bits == bits && vkwarm.job[i].perm == perm)
+				return 0;
+		if (vkwarm.count >= VK_WARM_JOBS)
+			return 0;
+		memset(&vkwarm.job[vkwarm.count], 0, sizeof(vkwarm.job[0]));
+		vkwarm.job[vkwarm.count].p = p;
+		vkwarm.job[vkwarm.count].flags = flags;
+		vkwarm.job[vkwarm.count].bits = bits;
+		vkwarm.job[vkwarm.count].perm = perm;
+		vkwarm.count++;
+		return 1;
+	}
 	return BE_AddPipeline(p, flags, bits, perm, true, true) ? 1 : -1;
+}
+
+// Workers take jobs in queue order and never start one past the deadline.
+// ctx: the helper's own pipeline cache, or NULL for the shared one (the main thread).
+static int VKBE_WarmWorker(void *ctx)
+{
+	VkPipelineCache cache = ctx ? *(VkPipelineCache *)ctx : VK_NULL_HANDLE;
+	int i;
+	while (!vkwarm.stop && (i = FTE_Atomic32_Inc(&vkwarm.next) - 1) < (int)vkwarm.count)
+	{
+		struct vk_warmjob *j = &vkwarm.job[i];
+		double t = Sys_DoubleTime();
+		if (t >= vkwarm.deadline)
+			break;
+		j->err = BE_CreatePipeline(j->p, j->flags, j->bits, j->perm, &j->handle, true, cache);
+		j->ms = (Sys_DoubleTime() - t) * 1000;
+		j->ran = true;
+		if (j->err == VK_ERROR_DEVICE_LOST)
+			vkwarm.stop = true;
+	}
+	return 0;
+}
+
+// NVIDIA compiles Vulkan pipelines in parallel (GL's driver serializes, see P2141);
+// a cold _propsun program costs ~190 ms, so one thread ran out of time on Canals.
+static void VKBE_WarmRunJobs(unsigned int *built, unsigned int *failed)
+{
+	extern cvar_t r_spikes;
+	struct vk_warmjob *job;
+	unsigned int count;
+	int i;
+#ifdef MULTITHREAD
+	void *threads[7];
+	VkPipelineCache caches[7];
+	int n = 0, want = bound(1, vk_source_world_warm_threads.ival, 8);
+	size_t seedsize = 0;
+	void *seed = NULL;
+#endif
+	for (i = 0; i < (int)vkwarm.count; i++)
+	{
+		VkRenderPass pass;
+		if (VK_TryGetRenderPass(BE_PipelineRenderPass(vkwarm.job[i].perm), &pass) != VK_SUCCESS)
+		{
+			vkwarm.count = i;	// keep the queue's prefix whose render passes exist
+			break;
+		}
+	}
+	vkwarm.next = 0;
+	vkwarm.stop = false;
+#ifdef MULTITHREAD
+	// Each helper compiles into its own pipeline cache: a shared one is internally synchronized and can
+	// hold every other thread's compile behind its lock (Canals: 72 in 4.08 s on four threads, 4.16 s on one).
+	// LLVM-based drivers compile on these threads: more than the default 1 MiB of stack.
+	// Seed them with the shared cache (vulkan.pcache's entries), or a helper recompiles what it holds.
+	if (want > 1 && vkwarm.count > 1 && vk.pipelinecache &&
+		vkGetPipelineCacheData(vk.device, vk.pipelinecache, &seedsize, NULL) == VK_SUCCESS && seedsize &&
+		(seed = BZF_Malloc(seedsize)) && vkGetPipelineCacheData(vk.device, vk.pipelinecache, &seedsize, seed) != VK_SUCCESS)
+		seedsize = 0;
+	while (n < want - 1 && n < (int)vkwarm.count - 1 && n < (int)countof(threads))
+	{
+		VkPipelineCacheCreateInfo pci = {VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+		pci.initialDataSize = seed ? seedsize : 0;
+		pci.pInitialData = pci.initialDataSize ? seed : NULL;
+		if (vkCreatePipelineCache(vk.device, &pci, vkallocationcb, &caches[n]) != VK_SUCCESS)
+			caches[n] = VK_NULL_HANDLE;
+		if (!(threads[n] = Sys_CreateThread("vkwarm", VKBE_WarmWorker, &caches[n], THREADP_NORMAL, 4*1024*1024)))
+		{
+			if (caches[n])
+				vkDestroyPipelineCache(vk.device, caches[n], vkallocationcb);
+			break;
+		}
+		n++;
+	}
+#endif
+#ifdef MULTITHREAD
+	if (seed)
+		BZ_Free(seed);
+#endif
+	VKBE_WarmWorker(NULL);
+#ifdef MULTITHREAD
+	for (i = 0; i < n; i++)
+		Sys_WaitOnThread(threads[i]);
+	for (i = 0; i < n; i++)
+	{
+		if (!caches[i])
+			continue;
+		if (vk.pipelinecache)
+			vkMergePipelineCaches(vk.device, vk.pipelinecache, 1, &caches[i]);
+		vkDestroyPipelineCache(vk.device, caches[i], vkallocationcb);
+	}
+#endif
+	// Off the queue before anything can Sys_Error out of here.
+	job = vkwarm.job;
+	count = vkwarm.count;
+	vkwarm.job = NULL;
+	for (i = 0; i < (int)count; i++)
+	{
+		struct vk_warmjob *j = &job[i];
+		struct pipeline_s *pipe, **tail;
+		if (!j->ran)
+			continue;
+		if (j->err == VK_ERROR_DEVICE_LOST)
+			Sys_Error("%s creating pipeline %s for material <map preparation>.\n", VK_VKErrorToString(j->err), j->p->name);
+		if (j->err || !j->handle)
+		{
+			(*failed)++;
+			continue;
+		}
+		pipe = Z_Malloc(sizeof(*pipe));
+		pipe->flags = j->flags;
+		pipe->blendbits = j->bits;
+		pipe->permu = j->perm;
+		pipe->pipeline = j->handle;
+		pipe->reportwarm = r_spikes.ival > 1;
+		for (tail = &j->p->pipelines; *tail; tail = &(*tail)->next)
+			;
+		*tail = pipe;
+		DebugSetName(VK_OBJECT_TYPE_PIPELINE, (uint64_t)j->handle, j->p->name);
+		if (r_spikes.ival)
+			Con_Printf("Vulkan first-use pipeline: %.2f ms %s\n", j->ms, j->p->name ? j->p->name : "<unnamed>");
+		if (r_spikes.ival > 1)
+			Con_Printf("Vulkan pipeline key: %x %x %x\n", j->flags, j->bits, j->perm);
+		(*built)++;
+	}
+	if (r_spikes.ival)
+#ifdef MULTITHREAD
+		Con_Printf("Vulkan world warm: %u queued, %i threads\n", count, n + 1);
+#else
+		Con_Printf("Vulkan world warm: %u queued, 1 thread\n", count);
+#endif
 }
 
 // Predict only the ordinary world pass, never manufacture receivers, materials,
 // render targets or batches. A wrong prediction costs a cache entry, not a draw.
 // sunvariant: instead the _propsun program the sun pass swaps opaque world
 // lightmapped/transition to (BE_TrySetupMeshProgram), with the same key.
-static int VKBE_WarmSourceBatch(const batch_t *batch, unsigned int target, unsigned int flip, qboolean fog, qboolean sunvariant)
+static int VKBE_WarmSourceBatch(const batch_t *batch, unsigned int target, unsigned int flip, qboolean fog, qboolean sunvariant, qboolean capture)
 {
 	const shader_t *s = batch->shader;
 	const shaderpass_t *pass;
@@ -4154,7 +4333,8 @@ static int VKBE_WarmSourceBatch(const batch_t *batch, unsigned int target, unsig
 	p = s->prog ? s->prog : pass->prog;
 	if (!p || !p->stockvkprogram || !p->vert || !p->frag || !p->name ||
 		(!VKBE_SourceSunProgramIs(p->name, "vmt/lightmapped") && !VKBE_SourceSunProgramIs(p->name, "vmt/transition") &&
-		 !VKBE_SourceSunProgramIs(p->name, "vmt/unlit")))
+		 !VKBE_SourceSunProgramIs(p->name, "vmt/unlit") &&
+		 (capture || (!VKBE_SourceSunProgramIs(p->name, "vmt/water") && !VKBE_SourceSunProgramIs(p->name, "vmt/wateranim")))))
 		return 0;
 	bits = BE_PipelineBlend(pass->shaderbits);
 	if ((bits & SBITS_BLEND_BITS) && (bits & SBITS_BLEND_BITS) != (SBITS_SRCBLEND_SRC_ALPHA | SBITS_DSTBLEND_ONE_MINUS_SRC_ALPHA))
@@ -4202,8 +4382,8 @@ static qboolean VKBE_WarmExpectsSun(void)
 #endif
 
 // Like GL prediction, run after shader reload and before leaving the loading card.
-// A driver compile already under way can exceed the deadline. Stop on failure,
-// budget or count cap. Every handle is owned by the program's ordinary list.
+// A compile already under way can exceed the deadline; none starts after it.
+// A failed key is counted and skipped. Every handle is owned by its program's list.
 static qboolean VKBE_CanWarmWorld(const model_t *world)
 {
 	extern cvar_t r_glsl_warm, r_mapready_predict;
@@ -4216,10 +4396,14 @@ void VKBE_SourceWorldMapActive(void)
 {
 	extern cvar_t r_mapready_predict, r_dither;
 	const model_t *world;
-	unsigned int phase, phases = 0, target = 0, flip, scanned = 0, built = 0, failed = 0;
+	unsigned int phase, phases = 0, target = 0, flip, scanned = 0, queued = 0, built = 0, failed = 0;
 	double start, deadline;
-	qboolean gamma, fogged, sun = false;
-	struct { qboolean fog, sun; } order[4];
+	qboolean gamma, fogged, sun = false, reflects = false, refracts = false;
+	unsigned int reflecttarget;
+	struct vk_warmjob jobs[VK_WARM_JOBS];
+	struct { qboolean fog, sun; unsigned int target, flip; qboolean capture; } order[8];
+	int sort;
+	const batch_t *b;
 	if (!VKBE_CanWarmWorld(cl.worldmodel))
 		return;
 	// A loading redraw may recreate the swapchain. Never pump inside the batch walk.
@@ -4247,42 +4431,66 @@ void VKBE_SourceWorldMapActive(void)
 #ifdef RTLIGHTS
 	sun = VKBE_WarmExpectsSun();
 #endif
-	order[phases].fog = false, order[phases++].sun = false;
-	if (fogged || vk_source_world_warm.ival > 1)
-		order[phases].fog = true, order[phases++].sun = false;
-	if (sun)
+	// Water's reflection and refraction views draw the same world into their own targets: no FP16, MSAA only
+	// on a reflection that matches the scene's samples (BE_GenerateRefraction), culling flipped in the mirror.
+	// First sight of water compiled them all at once (Canals 693 ms, 22 pipelines).
+	for (sort = SHADER_SORT_PORTAL; sort <= SHADER_SORT_BLEND; sort++)
+		for (b = world->batches[sort]; b; b = b->next)
+			if (b->shader && !(b->shader->flags & SHADER_HASPORTAL))
+			{
+				reflects |= !!(b->shader->flags & SHADER_HASREFLECT);
+				refracts |= !!(b->shader->flags & (SHADER_HASREFRACT | SHADER_HASREFRACTDEPTH));
+			}
 	{
-		order[phases].fog = fogged, order[phases++].sun = true;
-		if (phases == 3)
-			order[phases].fog = !fogged, order[phases++].sun = true;
+		extern cvar_t r_reflectmultisample;
+		reflecttarget = (vk.multisamplebits > VK_SAMPLE_COUNT_1_BIT &&
+			(r_reflectmultisample.ival < 0 || r_reflectmultisample.ival == (int)vk.multisamplebits)) ? PERMUTATION_BEM_MULTISAMPLE : 0;
 	}
-	Con_DPrintf("Vulkan world warm: target %x flip %x fog %i sun %i\n", target, flip, fogged, sun);
+#define VK_WARM_PHASE(f, s, t, fl, c) (order[phases].fog = (f), order[phases].sun = (s), order[phases].target = (t), order[phases].flip = (fl), order[phases++].capture = (c))
+	VK_WARM_PHASE(false, false, target, flip, false);
+	if (fogged || vk_source_world_warm.ival > 1)
+		VK_WARM_PHASE(true, false, target, flip, false);
+	if (refracts)
+		VK_WARM_PHASE(fogged, false, 0, flip, true);
+	if (reflects)
+		VK_WARM_PHASE(fogged, false, reflecttarget, flip ^ SHADER_CULL_FLIP, true);
+	if (sun)
+		VK_WARM_PHASE(fogged, true, target, flip, false);
+	if (fogged || vk_source_world_warm.ival > 1)
+	{
+		if (refracts)
+			VK_WARM_PHASE(!fogged, false, 0, flip, true);
+		if (reflects)
+			VK_WARM_PHASE(!fogged, false, reflecttarget, flip ^ SHADER_CULL_FLIP, true);
+		if (sun)
+			VK_WARM_PHASE(!fogged, true, target, flip, false);
+	}
+#undef VK_WARM_PHASE
+	Con_DPrintf("Vulkan world warm: target %x flip %x fog %i sun %i refract %i reflect %i (%x)\n", target, flip, fogged, sun, refracts, reflects, reflecttarget);
+	vkwarm.job = jobs;
+	vkwarm.count = 0;
+	vkwarm.deadline = deadline;
 	for (phase = 0; phase < phases; phase++)
 	{
-		int sort;
-		for (sort = SHADER_SORT_OPAQUE; sort <= SHADER_SORT_BLEND; sort++)
+		for (sort = SHADER_SORT_PORTAL; sort <= SHADER_SORT_BLEND; sort++)
 		{
 			const batch_t *batch;
 			for (batch = world->batches[sort]; batch; batch = batch->next)
 			{
-				int added;
-				if (scanned >= 65536 || built >= 256 || Sys_DoubleTime() >= deadline)
+				if (scanned >= 65536 || queued >= VK_WARM_JOBS || Sys_DoubleTime() >= deadline)
 					goto done;
 				scanned++;
-				added = VKBE_WarmSourceBatch(batch, target, flip, order[phase].fog, order[phase].sun);
-				if (added < 0)
-				{
-					failed++;
-					goto done;
-				}
-				built += added;
+				queued += VKBE_WarmSourceBatch(batch, order[phase].target, order[phase].flip, order[phase].fog, order[phase].sun, order[phase].capture);
 			}
 		}
 	}
 
 done:
+	VKBE_WarmRunJobs(&built, &failed);
+	vkwarm.job = NULL;
 	start = Sys_DoubleTime() - start;
-	Con_DPrintf("Vulkan world warm: %u scanned, %u created, %u failed, %.2f ms\n", scanned, built, failed, start * 1000);
+	// queued > created + failed: the budget ran out first.
+	Con_DPrintf("Vulkan world warm: %u scanned, %u queued, %u created, %u failed, %.2f ms\n", scanned, queued, built, failed, start * 1000);
 	SCR_ShaderPrepDone(start);
 }
 

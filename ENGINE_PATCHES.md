@@ -1,5 +1,23 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2392 — Vulkan loading prepares water views, on eight threads (client)
+
+**Problem.** P2388's world warm-up compiled on the loading thread alone, and on bhop_canals it ran out of its 4 s budget after 72 pipelines. It also skipped what water draws: the world again into the reflection and refraction targets (no FP16, MSAA only for a reflection whose `r_reflectmultisample` matches the scene, culling flipped in the mirror) and the water program. The first look at water compiled them all at once. On a cold driver cache that froze bhop_canals for 870 ms, surf_boreas for 552 ms and surf_fairy for 193 ms.
+
+**Change.** Warm-up now queues its pipelines and compiles them on `vk_source_world_warm_threads` threads (default 8, the loading thread included). Each helper compiles into its own pipeline cache, seeded from the shared one and merged back afterwards. With one shared cache the compiles serialized: 4.08 s on four threads against 4.16 s on one. Results link on the main thread in queue order, and a lost device stays fatal. Maps with water add refraction and reflection phases for the spawn's fog state, then the other fog state, as P2388 does for the sun. The reflection phase runs only when a material reflects, and it predicts MSAA as `BE_GenerateRefraction` decides it. The `developer` summary prints the queued count: queued above created plus failed means the budget ran out. Also fixes `tools/test_vk_source_sun_masked_world.py`, which P2388's forward declaration broke.
+
+**Verified.** `tools/test_vk_source_world_warm.py` adds the threaded queue (private caches created, seeded, merged and destroyed), failures counted, device loss fatal with the queue released, and the water phases. Those cover reflection keys with and without MSAA, and refraction-only water. All six `tools/test_vk_*.py` pass. Linux Vulkan, RTX 2080 SUPER, i9-9900K, nested labwc at 1280x720, 4x MSAA, default settings. Replayed board routes on a cold driver cache, before and after (the after runs used four threads):
+- bhop_canals (162 s): frames over 100 ms 25 to 6, worst 870 to 303 ms, 0.1% lows 4/8 to 11/19 fps per half, 1% lows 25/42 to 46/63.
+- surf_boreas: worst 552 to 178 ms, 0.1% low 18 to 30 fps.
+- surf_fairy: frames over 100 ms 4 to 2, worst 193 to 149 ms.
+
+Warm-up on a cold cache:
+- Canals: 72 to 253 created in the same 4.16 s. Load traces with four threads built 241 of 264 queued; with eight, all 264 in 3.95 and 4.19 s.
+- Boreas: 32 in 3.29 s to 76 in 1.32 s.
+- Fairy: 53 in 4.13 s to 160 in 2.84 s.
+
+After the warm-up, a cold Canals load-and-turn still compiles 38 pipelines (about 700 ms in all, up to 55 ms each), mostly props (`vmt/vertexlit`), which are not prepared. The Khronos validation layer with synchronization checks reported nothing on surf_pantheon and surf_fairy replays (build before the reflection-MSAA fix). Win64 cross build and TLS check pass. No Windows runtime test.
+
 ## Patch 2389 — r_taa and r_nearestsort no longer say "OpenGL only" (client)
 
 **Problem.** Both cvar descriptions still said OpenGL only, but Vulkan has run r_taa since P2203 (it replaces FXAA there too, `vk_init.c` taaview) and reads r_nearestsort in `vk_backend.c`. VULKAN-PLAN.md item 4.5.

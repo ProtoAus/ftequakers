@@ -132,6 +132,7 @@
 	VKFunc(DestroyPipeline)				\
 	VKFunc(CreatePipelineCache)			\
 	VKFunc(GetPipelineCacheData)		\
+	VKFunc(MergePipelineCaches)			\
 	VKFunc(DestroyPipelineCache)		\
 	VKFunc(QueueSubmit)					\
 	VKFunc(QueueWaitIdle)				\

@@ -68,8 +68,9 @@ static void BE_DrawMeshChain_Internal(void) { ++rquant[RQUANT_DRAWS]; }
         VK, 'static float VK_ShaderReadArgument(', '\n}\n') + '\n}\n'
     program_is = 'static qboolean VKBE_SourceSunProgramIs(' + between(
         VK, 'static qboolean VKBE_SourceSunProgramIs(', '\n}\n') + '\n}\n'
-    opaque = 'static qboolean VKBE_SourceSunOpaque(' + between(
-        VK, 'static qboolean VKBE_SourceSunOpaque(', '\n}\n') + '\n}\n'
+    # The definition, not P2388's forward declaration above it.
+    opaque_head = 'static qboolean VKBE_SourceSunOpaque(const batch_t *batch, const shader_t *shader, const program_t *program, unsigned int bits)\n{'
+    opaque = opaque_head + between(VK, opaque_head, '\n}\n') + '\n}\n'
     draw = 'static texid_t VKBE_SourceSunMaskedWorldTexture(' + between(
         VK, 'static texid_t VKBE_SourceSunMaskedWorldTexture(', '#include "vk_source_sun_world.h"')
     # Exercise both threshold emitters from the real VMT generator, with a

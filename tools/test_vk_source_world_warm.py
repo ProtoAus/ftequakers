@@ -43,6 +43,12 @@ fixture = r'''
 #define Q_strncasecmp strncasecmp
 #undef Z_Malloc
 #define Z_Malloc(n) calloc(1,n)
+#undef BZ_Malloc
+#define BZ_Malloc(n) malloc(n)
+#undef BZF_Malloc
+#define BZF_Malloc(n) malloc(n)
+#undef BZ_Free
+#define BZ_Free(p) free(p)
 #undef Sys_Error
 #define Sys_Error(...) longjmp(fatal, 1)
 #undef vkCmdBindPipeline
@@ -74,7 +80,7 @@ static VkResult mock_pass(const VkRenderPassCreateInfo *info, VkRenderPass *out)
     return ++pass_attempts == 1 ? VK_ERROR_OUT_OF_DEVICE_MEMORY : VK_SUCCESS;
 }
 ''' + PASS + r'''
-cvar_t r_alphacoverage, r_linearblend, r_reflectcube, vk_source_world_warm, r_glsl_warm, r_mapready_predict, r_dither;
+cvar_t r_reflectmultisample, r_alphacoverage, r_linearblend, r_reflectcube, vk_source_world_warm, r_glsl_warm, r_mapready_predict, r_dither;
 cvar_t r_xflip, v_gamma, v_contrast, v_contrastboost, v_brightness, v_shadows;
 static model_t world;
 static double now;
@@ -130,18 +136,20 @@ static qboolean custom_projection(void)
 }
 #define VK_SourceSceneFloat(gamma) (gamma)
 #define V_UseSceneGamma() false
-static unsigned creates, binds;
+static unsigned creates, binds, private_caches;
 static jmp_buf fatal;
 static VkResult status;
-static VkResult BE_CreatePipeline(program_t *p, unsigned int flags, unsigned int bits, unsigned int perm, VkPipeline *out)
+static VkResult BE_CreatePipeline(program_t *p, unsigned int flags, unsigned int bits, unsigned int perm, VkPipeline *out, qboolean quiet, VkPipelineCache cache)
 {
     assert(p && p->vert && p->frag);
-    (void)flags; (void)bits; (void)perm;
+    (void)flags; (void)bits; (void)perm; (void)quiet;
+    if (cache) ++private_caches;
     ++creates;
     *out = status ? VK_NULL_HANDLE : (VkPipeline)(uintptr_t)creates;
     return status;
 }
 ''' + section('#define PERMUTATION_BEM_VR', '#undef BE_Init') + section(
+    'static int BE_PipelineRenderPass(', '// quiet: a warm-up worker thread.') + section(
     'static struct pipeline_s *BE_AddPipeline(', 'static void BE_SetupTextureDescriptor(') + section(
     'static qboolean VKBE_SourceSunProgramIs(', 'cvar_t vk_source_world_warm =') + r'''
 #ifdef RTLIGHTS
@@ -150,6 +158,45 @@ static VkResult BE_CreatePipeline(program_t *p, unsigned int flags, unsigned int
 #endif
 static qboolean sun_expected;
 static qboolean VKBE_WarmExpectsSun(void) { return sun_expected; }
+''' + section('cvar_t vk_source_world_warm_threads', '#ifdef RTLIGHTS\nstatic qboolean VKBE_SourceSunOpaque(const batch_t *batch, const shader_t *shader, const program_t *program, unsigned int bits);') + r'''
+static int thread_starts;
+void *Sys_CreateThread(char *name, int (*func)(void *), void *args, int priority, int stacksize)
+{
+    (void)name; (void)priority; (void)stacksize;
+    ++thread_starts;
+    func(args);  // run inline: the fixture's fake driver and clock are single-threaded
+    return (void *)1;
+}
+void Sys_WaitOnThread(void *thread) { assert(thread); }
+static unsigned cache_creates, cache_merges, cache_destroys, cache_fail;
+static VKAPI_ATTR VkResult VKAPI_CALL mock_create_cache(VkDevice d, const VkPipelineCacheCreateInfo *ci, const VkAllocationCallbacks *a, VkPipelineCache *out)
+{
+    (void)d; (void)ci; (void)a;
+    if (cache_fail) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    *out = (VkPipelineCache)(uintptr_t)(1000 + ++cache_creates);
+    return VK_SUCCESS;
+}
+static VKAPI_ATTR VkResult VKAPI_CALL mock_merge_caches(VkDevice d, VkPipelineCache dst, uint32_t n, const VkPipelineCache *src)
+{
+    (void)d; assert(dst && n == 1 && *src); cache_merges++;
+    return VK_SUCCESS;
+}
+static VKAPI_ATTR void VKAPI_CALL mock_destroy_cache(VkDevice d, VkPipelineCache c, const VkAllocationCallbacks *a)
+{
+    (void)d; (void)a; assert(c); cache_destroys++;
+}
+PFN_vkCreatePipelineCache vkCreatePipelineCache = mock_create_cache;
+PFN_vkMergePipelineCaches vkMergePipelineCaches = mock_merge_caches;
+PFN_vkDestroyPipelineCache vkDestroyPipelineCache = mock_destroy_cache;
+static unsigned cache_reads;
+static VKAPI_ATTR VkResult VKAPI_CALL mock_cache_data(VkDevice d, VkPipelineCache c, size_t *size, void *data)
+{
+    (void)d; assert(c); cache_reads++;
+    if (data) memset(data, 0x5a, *size); else *size = 64;
+    return VK_SUCCESS;
+}
+PFN_vkGetPipelineCacheData vkGetPipelineCacheData = mock_cache_data;
+char *VK_VKErrorToString(VkResult err) { (void)err; return "error"; }
 ''' + section('static int VKBE_WarmSourcePipeline(', '#ifdef RTLIGHTS\n// VKBE_RecordSourceSun') + section(
     '// Like GL prediction', '\n#ifdef RTLIGHTS\nstatic qboolean VKBE_SourceSunOpaque(const batch_t *batch, const shader_t *shader, const program_t *program, unsigned int bits)\n{') + r'''
 static program_t p;
@@ -197,11 +244,11 @@ int main(void)
     image.status = TEX_LOADED;
     shaderstate.rc.activepipeline = (VkPipeline)1234;
     status = VK_ERROR_OUT_OF_DEVICE_MEMORY;
-    assert(VKBE_WarmSourceBatch(&batch, target, SHADER_CULL_FLIP, true, false) == -1);
+    assert(VKBE_WarmSourceBatch(&batch, target, SHADER_CULL_FLIP, true, false, false) == -1);
     assert(!p.pipelines && creates == 1 && !binds && shaderstate.rc.activepipeline == (VkPipeline)1234);
     status = VK_SUCCESS;
-    assert(VKBE_WarmSourceBatch(&batch, target, SHADER_CULL_FLIP, true, false) == 1);
-    assert(!VKBE_WarmSourceBatch(&batch, target, SHADER_CULL_FLIP, true, false));
+    assert(VKBE_WarmSourceBatch(&batch, target, SHADER_CULL_FLIP, true, false, false) == 1);
+    assert(!VKBE_WarmSourceBatch(&batch, target, SHADER_CULL_FLIP, true, false, false));
     assert(creates == 2 && !binds && shaderstate.rc.activepipeline == (VkPipeline)1234);
     assert(BE_FindPipeline(&p, SHADER_CULL_BACK, bits, target | perm) == p.pipelines);
     scene.flipcull = SHADER_CULL_FLIP;
@@ -218,22 +265,22 @@ int main(void)
     assert(!BE_FindPipeline(&p, SHADER_CULL_FRONT, bits, target | perm));
     s.materialnofog = true;
     r_reflectcube.ival = 0;
-    assert(VKBE_WarmSourceBatch(&batch, 0, 0, true, false) == 1);
+    assert(VKBE_WarmSourceBatch(&batch, 0, 0, true, false, false) == 1);
     assert(BE_FindPipeline(&p, SHADER_CULL_FRONT, bits, PERMUTATION_BUMPMAP));
     s.passes[0].shaderbits |= SBITS_SRCBLEND_SRC_ALPHA;
-    assert(!VKBE_WarmSourceBatch(&batch, target, 0, false, false));
+    assert(!VKBE_WarmSourceBatch(&batch, target, 0, false, false, false));
     s.passes[0].shaderbits = bits;
     p.name = "vmt/lightmapped_propsun";
-    assert(!VKBE_WarmSourceBatch(&batch, target, 0, false, false));
+    assert(!VKBE_WarmSourceBatch(&batch, target, 0, false, false, false));
     p.name = "vmt/unlit";
     p.stockvkprogram = false;
-    assert(!VKBE_WarmSourceBatch(&batch, target, 0, false, false));
+    assert(!VKBE_WarmSourceBatch(&batch, target, 0, false, false, false));
     p.stockvkprogram = true;
     clear();
     status = VK_ERROR_DEVICE_LOST;
     if (!setjmp(fatal))
     {
-        VKBE_WarmSourceBatch(&batch, target, 0, true, false);
+        VKBE_WarmSourceBatch(&batch, target, 0, true, false, false);
         assert(!"device loss must not be swallowed");
     }
     assert(!p.pipelines && binds == 1 && creates == 4);
@@ -288,6 +335,9 @@ int main(void)
     lose_on_draw = vk.devicelost = false;
     vk_source_world_warm.ival = 2;
     s.materialnofog = false;
+    // The fake clock reads 0.25 s later each call; a queued job reads it twice. One second covers
+    // queueing both keys and the clear compile, and stops the fog one from starting.
+    r_mapready_predict.value = 1;
     VKBE_SourceWorldMapActive();
     assert(creates == 6 && binds == 1 && !shaderstate.rc.activepipeline);
     assert(BE_FindPipeline(&p, SHADER_CULL_FRONT, bits, target | PERMUTATION_BUMPMAP | PERMUTATION_SOURCE_CUTOUT_COVERAGE));
@@ -305,10 +355,12 @@ int main(void)
     s.passes[0].shaderbits = SBITS_SRCBLEND_SRC_ALPHA | SBITS_DSTBLEND_ONE_MINUS_SRC_ALPHA;
     world.batches[SHADER_SORT_OPAQUE] = NULL;
     world.batches[SHADER_SORT_BLEND] = &batch;
+    r_mapready_predict.value = 2;
     VKBE_SourceWorldMapActive();
     assert(creates == 9 && binds == 1 && cards == 5 && finishes == 5);
     assert(BE_FindPipeline(&p, SHADER_CULL_FRONT, s.passes[0].shaderbits, target | PERMUTATION_BUMPMAP | PERMUTATION_SOURCE_LINEAR_BLEND));
     clear();
+    r_mapready_predict.value = 4;
     // A fogged spawn still prepares the clear key first (bhop_canals' start area is clear),
     // then the fog key with the time left. Mode 1 used to stop at the clear one.
     p.sourcelinearblend = false;
@@ -371,7 +423,97 @@ int main(void)
     assert(sunlookups == 3 && creates == 21 && !sunvariant.pipelines);
     clear();
     puts("PASS: speculative creation, retry, exact draw key, no speculative binds, device loss, optional fallback and budget");
+    // Threaded: 4 jobs, 4 threads (3 helpers + the main thread), each job compiled once, all linked.
+    p.name = "vmt/lightmapped#ENVTINT=0.5";
+    sunvariant = p;
+    sunvariant.pipelines = NULL;
+    cl.fog[FOGTYPE_AIR].density = 0.5f;
+    vk_source_world_warm_threads.ival = 4;
+    vk.pipelinecache = (VkPipelineCache)(uintptr_t)999;
+    VKBE_SourceWorldMapActive();
+    assert(thread_starts == 3 && creates == 25 && p.pipelines && p.pipelines->next && !p.pipelines->next->next);
+    // Every helper had its own cache (the inline fixture runs all jobs on the first), merged and destroyed.
+    assert(cache_creates == 3 && cache_merges == 3 && cache_destroys == 3 && private_caches == 4 && cache_reads == 2);
+    assert(sunvariant.pipelines && sunvariant.pipelines->next && !sunvariant.pipelines->next->next);
+    free(sunvariant.pipelines->next);
+    free(sunvariant.pipelines);
+    sunvariant.pipelines = NULL;
+    clear();
+    vk_source_world_warm_threads.ival = 0;
+    cl.fog[FOGTYPE_AIR].density = 0;
+    // The link loop (the path the game runs): a failed compile is counted, not cached, and retried by the
+    // next warm-up; a lost device is fatal and leaves no queue pointing at the dead stack array.
+    p.name = "vmt/lightmapped#ENVTINT=0.5";
+    sun_expected = false;
+    status = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    VKBE_SourceWorldMapActive();
+    assert(creates == 26 && !p.pipelines && !vkwarm.job);
+    status = VK_SUCCESS;
+    VKBE_SourceWorldMapActive();
+    assert(creates == 27 && p.pipelines && !p.pipelines->next);
+    clear();
+    status = VK_ERROR_DEVICE_LOST;
+    if (!setjmp(fatal))
+    {
+        VKBE_SourceWorldMapActive();
+        assert(!"device loss in the warm-up must not be swallowed");
+    }
+    finishes = cards;  // Sys_Error never returns in the game; the fixture's longjmp skipped the card's end
+    assert(creates == 28 && !p.pipelines && !vkwarm.job);
+    status = VK_SUCCESS;
+    assert(VKBE_WarmSourceBatch(&batch, target, 0, false, false, false) == 1 && p.pipelines);
+    clear();
+    // A world with water: the water program in the main view, then the plain-target reflection (flipped
+    // culling) and refraction views of the world's materials; water is not warmed into its own capture.
+    {
+        static program_t pw;
+        static shader_t sw;
+        batch_t bw = {0};
+        unsigned int before = creates;
+        p.name = "vmt/lightmapped";
+        pw = p;
+        pw.pipelines = NULL;
+        pw.name = "vmt/water#DEPTH";
+        sw = s;
+        sw.remapto = bw.shader = &sw;
+        sw.passes[0].prog = &pw;
+        sw.flags |= SHADER_HASREFLECT | SHADER_HASREFRACT;
+        bw.ent = &r_worldentity;
+        batch.next = &bw;
+        sun_expected = false;
+        r_reflectmultisample.ival = 2;  // the game's default.cfg; the scene is 4x, so reflections are single-sample
+        VKBE_SourceWorldMapActive();
+        assert(creates == before + 4);
+        assert(BE_FindPipeline(&pw, SHADER_CULL_FRONT, bits, target | PERMUTATION_BUMPMAP | PERMUTATION_SOURCE_CUTOUT_COVERAGE) && !pw.pipelines->next);
+        assert(BE_FindPipeline(&p, SHADER_CULL_FRONT, bits, target | PERMUTATION_BUMPMAP | PERMUTATION_SOURCE_CUTOUT_COVERAGE));
+        assert(BE_FindPipeline(&p, SHADER_CULL_FRONT, bits, PERMUTATION_BUMPMAP));
+        assert(BE_FindPipeline(&p, SHADER_CULL_BACK, bits, PERMUTATION_BUMPMAP));
+        free(pw.pipelines);
+        pw.pipelines = NULL;
+        clear();
+        // "As screen" (-1): the reflection is multisampled, so its key is (and cutout coverage follows it).
+        r_reflectmultisample.ival = -1;
+        VKBE_SourceWorldMapActive();
+        assert(BE_FindPipeline(&p, SHADER_CULL_BACK, bits, PERMUTATION_BEM_MULTISAMPLE | PERMUTATION_BUMPMAP | PERMUTATION_SOURCE_CUTOUT_COVERAGE));
+        assert(!BE_FindPipeline(&p, SHADER_CULL_BACK, bits, PERMUTATION_BUMPMAP));
+        free(pw.pipelines);
+        pw.pipelines = NULL;
+        clear();
+        // Refraction-only water (hl2_water 1, $forcecheap): no reflection view.
+        sw.flags &= ~SHADER_HASREFLECT;
+        before = creates;
+        VKBE_SourceWorldMapActive();
+        assert(creates == before + 3 && !BE_FindPipeline(&p, SHADER_CULL_BACK, bits, PERMUTATION_BEM_MULTISAMPLE | PERMUTATION_BUMPMAP | PERMUTATION_SOURCE_CUTOUT_COVERAGE));
+        free(pw.pipelines);
+        pw.pipelines = NULL;
+        batch.next = NULL;
+        r_reflectmultisample.ival = 0;
+        clear();
+    }
     puts("PASS: clear, then fog if the map starts fogged, then sun variants, only for opaque world lightmapped/transition");
+    puts("PASS: water maps add plain-target reflection (flipped) and refraction views, and the water program");
+    puts("PASS: threaded queue: helpers started, every job compiled once and linked");
+    puts("PASS: queued failures counted and retried; device loss fatal with the queue released");
     return 0;
 }
 '''
