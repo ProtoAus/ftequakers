@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2402 — Soften HDR cubemap replacements on LDR-lit maps (client, HL2 plugin)
+
+**Problem.** surf_olivia lights the world from its LDR bake. All 14 ordinary probes are black, so P1559/P1771 substitute detailed float HDR bakes. At full strength the reflection overwhelms dark marble. These are real probes, not P2320's unbuilt sky stand-in.
+
+**Change.** Mark only the black-to-float substitutions under selected LDR lighting, for both nearest and specifically named probes. Keep that image variant distinct from direct requests for the very same HDR file. `hl2_envmap_hdrfallback` scales the variant's linear RGB on load, before any gamma encoding; default 0.25, 0 off, 1 previous behaviour, apply with `vid_reload`. No per-frame work or edits to materials. D3D11 takes its depth-compare bit from the pass, not the image variant.
+
+**Checks.** Linux OpenGL, first ramp (`test/p2402hdrfallback.cfg`): shaded black strip at 52/255 vs 95 full and 19 off. A mixed test kept a direct HDR request at 95 while scaling the fallback and excluded a usable LDR probe. HDR-lit bhop_canals retained 411 substitutions without scaling. D3D11 MinGW syntax check only; no Windows or Vulkan runtime test.
+
 ## Patch 2401 — Keep zone outlines visible against translucent scenery (client QC)
 
 **Problem.** The teal dome at the end of surf_1998 is a translucent model. At the default r_blendsort 1 it could blend over nearer zone edges. Turning off depth testing alone did not change that order.
