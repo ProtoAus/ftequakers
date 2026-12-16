@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2384 — Longer robot steps (client QC only)
+
+**Problem.** The short stride put Ragdoll Man over six steps per second at normal running speed.
+
+**Change.** Lengthen the travel cycle, limit the cadence, widen moving stances and adjust the passing foot and hip clearance so the boots plant without stretching the knees. No changes to actual speed, movement, server or engine. Keep patch-2382 pinned.
+
+**Verified.** Compared the previous and new client on identical paths in Linux software GL on surf_666. At 120 units/s the forward step grew from 23.65 to 34.82 units and the planted stance from 10 to 13.5. At 260 units/s cadence dropped from 6.67 to 4.73 steps/s. Both feet held within 0.001 units across sampled support phases on eight headings, running and crouch walking. No multiplayer or Windows pass.
+
 ## Patch 2383 — Plant the feet and follow a failed run (client/menu QC and art only)
 
 **Problem.** Opposing stride phases cancelled the arms on two diagonals. Crouching snapped, the feet slid and one fixed pose raised both arms near walls. Fail teleports never took the camera, and returning to the first start can re-arm a run without incrementing stage fails.
