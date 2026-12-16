@@ -581,6 +581,9 @@ typedef struct vbspinfo_s
 	qboolean		area0only;			//FTESurf Patch 2179: no leaf is in any area but 0 (VBSP_LoadLeafs)
 	int				floodvalid;
 	int				lastreportedarea;	//FTESurf Build 8: edge-detects the area print in VBSP_PrepareFrame
+	char			*asset_report;		// P2406: immutable load snapshot, owned by this world
+	cvar_t			*asset_models;
+	int				asset_revision;
 	int				areastatframes;		//...and one-shots the area-cull cost report
 	int				markstatframes;		//FTESurf Patch 273: REPEATING window for the mark census
 	double			nextareareport;		//...and rate-limits it on an area boundary
@@ -9319,53 +9322,114 @@ static qboolean VBSP_MissReason(model_t *mod, const char *name, char *out, size_
 	return true;
 }
 
-//FTESurf Patch 1460: the map's whole unresolved list, kept in <gamedir>/data/missing/<map>.txt so a player
-//can hand it over later (the console shows 24 and scrolls away). Rewritten each load and removed once the
-//map resolves, so the folder is the current set. Client only: a server draws nothing to miss.
-static void VBSP_MissingFile(const char *modname, int state, const char *spec, const char *nogame, void (*say)(const char *format, ...))
-{
-	char mapshort[MAX_QPATH], path[MAX_QPATH+32], line[MAX_QPATH*6], *dot;
-	const char *sl = strrchr(modname, '/');
-	vfsfile_t *f;
-	int i;
+static const char *VBSP_MissStatus(const char *name);
 
-	if (qrenderer == QR_NONE)
-		return;
-	Q_strlcpy(mapshort, sl?sl+1:modname, sizeof(mapshort));
-	dot = strrchr(mapshort, '.');
-	if (dot)
-		*dot = 0;
-	if (!*mapshort || Q_snprintfz(path, sizeof(path), "data/missing/%s.txt", mapshort))
-		return;
-	if (!vmt_stat_missing)
+// P2406: material stats keep changing after spawn. Freeze the map's own
+// diagnostics while its mounts and the P233 face census still agree. Later
+// model failures can then update the same file without adding HUD shaders.
+static void VBSP_AssetSnapshot(model_t *mod)
+{
+	vbspinfo_t *prv = mod->meshinfo;
+	char spec[MAX_OSPATH*2], nogame[1024], game[64], stamp[32] = "unknown";
+	const char *mount = "not run (disabled or no index)";
+	const cvar_t *release = cvarfuncs->GetNVFDG("ui_release_version", NULL, 0, NULL, NULL);
+	const cvar_t *libnote = cvarfuncs->GetNVFDG("fs_steamlibs_note", NULL, 0, NULL, NULL);
+	time_t now = time(NULL);
+	struct tm *utc = gmtime(&now);
+	int i, state = (int)cvarfuncs->GetFloat("fs_automount_state");
+	int unparsed = min(vmt_unparsed_atload, VMT_MISSING_LIST);
+	size_t at, size = sizeof(spec) + sizeof(nogame) + 1024 + vmt_miss_reasons*(MAX_QPATH+256) + unparsed*(MAX_QPATH+48);
+	char *text = plugfuncs->GMalloc(&mod->memgroup, size);
+
+	prv->asset_models = cvarfuncs->GetNVFDG("mod_unresolved", NULL, 0, NULL, NULL);
+	if (utc) strftime(stamp, sizeof(stamp), "%Y-%m-%dT%H:%M:%SZ", utc);
+	if (!cvarfuncs->GetString("fs_automount_spec", spec, sizeof(spec))) Q_strlcpy(spec, "unknown", sizeof(spec));
+	if (!cvarfuncs->GetString("fs_addons_missing", nogame, sizeof(nogame))) Q_strlcpy(nogame, "unknown", sizeof(nogame));
+	switch (state)
 	{
-		filefuncs->Remove(path, FS_GAMEONLY);
+	case 0: mount = "no indexed dependency"; break;
+	case 1: mount = "mounted"; break;
+	case 2: mount = "using cache"; break;
+	case 3: mount = "pack not found; check fs_steamlibs"; break;
+	}
+	// No Steam library paths, console dump or player/server details.
+	Q_snprintfz(text, size, "// %s: %i material(s) did not resolve at load, %i on drawn faces or props, %i flagged for HUD, %i failed to parse (P2406)\n"
+		"// fs_automount_state %i  spec \"%s\"  addons not mounted \"%s\"\n"
+		"// Loaded %s; release %.48s; automount: %s; fs_automount %i; cl_automount %i%s\n"
+		"// Folder hints are not requirements. A mounted-path miss does not prove a file was never shipped.\n",
+		mod->name, vmt_census_atload, vmt_miss_visible, vmt_miss_quiet ? 0 : vmt_miss_visible, vmt_unparsed_atload,
+		state, spec, nogame, stamp, release && *release->string ? release->string : "unknown", mount,
+		(int)cvarfuncs->GetFloat("fs_automount"), (int)cvarfuncs->GetFloat("cl_automount"),
+		libnote && *libnote->string ? "; Steam library warning: check fs_steamlibs" : "");
+	at = strlen(text);
+	for (i = 0; i < vmt_miss_reasons; i++)
+	{
+		const char *name = vmt_stat_missing_name[i];
+		Q_snprintfz(text+at, size-at, "%s\t%s; %s; folder hint: %s\n", name, vmt_miss_reason[i],
+			VBSP_MissStatus(name), VBSP_AssetGame(name, game, sizeof(game)));
+		at += strlen(text+at);
+	}
+	for (i = 0; i < unparsed; i++)
+	{
+		Q_snprintfz(text+at, size-at, "%s\tfound but did not parse; using defaults\n", vmt_stat_unparsed_name[i]);
+		at += strlen(text+at);
+	}
+	if (vmt_census_atload > vmt_miss_reasons || vmt_unparsed_atload > unparsed)
+		Q_snprintfz(text+at, size-at, "// Beyond the name limit: %i missing, %i unparsed\n",
+			vmt_census_atload - vmt_miss_reasons, vmt_unparsed_atload - unparsed);
+	prv->asset_report = text;
+}
+
+// P1460/P2406: replace the local report on each affected load, remove on
+// clean reload. The bounded model list can grow after the material census.
+static void VBSP_MissingFile(model_t *mod, qboolean loading)
+{
+	vbspinfo_t *prv = mod->meshinfo;
+	char mapshort[MAX_QPATH], path[MAX_QPATH+32], *dot;
+	const char *sl = strrchr(mod->name, '/'), *models;
+	vfsfile_t *f;
+	int len;
+	qboolean ok;
+
+	if (qrenderer == QR_NONE) return;
+	if (loading) VBSP_AssetSnapshot(mod);
+	models = prv->asset_models ? prv->asset_models->string : "";
+	if (prv->asset_models) prv->asset_revision = prv->asset_models->modifiedcount;
+	if (!loading && !*models) return; // list cleared for a different world
+	Q_strlcpy(mapshort, sl ? sl+1 : mod->name, sizeof(mapshort));
+	dot = strrchr(mapshort, '.');
+	if (dot) *dot = 0;
+	if (!*mapshort || Q_snprintfz(path, sizeof(path), "data/missing/%s.txt", mapshort)) return;
+	if (loading && !vmt_census_atload && !vmt_unparsed_atload && !*models && cvarfuncs->GetFloat("fs_automount_state") != 3)
+	{
+		if (!filefuncs->Remove(path, FS_GAMEONLY) && (f = filefuncs->OpenVFS(path, "rb", FS_GAMEONLY)))
+		{
+			VFS_CLOSE(f);
+			Con_Printf(CON_WARNING "Could not remove stale asset report %s\n", path);
+		}
 		return;
 	}
 	f = filefuncs->OpenVFS(path, "wb", FS_GAMEONLY);
-	if (!f)
+	ok = false;
+	if (f)
 	{
-		say(CON_WARNING "  could not write %s\n", path);
-		return;
+		len = strlen(prv->asset_report);
+		ok = VFS_WRITE(f, prv->asset_report, len) == len;
+		if (ok && *models)
+		{
+			char line[1024+64]; // mod_unresolved is bounded to 1024 bytes in gl_model.c
+			Q_snprintfz(line, sizeof(line), "// Models unresolved since load: %.1023s\n", models);
+			len = strlen(line);
+			ok = VFS_WRITE(f, line, len) == len;
+		}
+		if (ok) ok = VFS_WRITE(f, "// end\n", 7) == 7;
+		VFS_FLUSH(f);
+		if (!VFS_CLOSE(f)) ok = false;
 	}
-	Q_snprintfz(line, sizeof(line), "// %s: %i material(s) did not resolve at load, %i on drawn faces or props (hl2 plugin, P1460)\n"
-			"// fs_automount_state %i  spec \"%s\"  games not found on this PC \"%s\"\n",
-			modname, vmt_stat_missing, vmt_miss_visible, state, spec, nogame);
-	VFS_PUTS(f, line);
-	for (i = 0; i < vmt_miss_reasons; i++)
-	{
-		Q_snprintfz(line, sizeof(line), "%s\t%s%s\n", vmt_stat_missing_name[i], vmt_miss_reason[i],
-			Mat_VMT_Unshipped(vmt_stat_missing_name[i]) ? " (listed as unshipped)" : "");
-		VFS_PUTS(f, line);
-	}
-	if (vmt_stat_missing > vmt_miss_reasons)
-	{
-		Q_snprintfz(line, sizeof(line), "// ...and %i more past the %i names stored\n",
-				vmt_stat_missing - vmt_miss_reasons, VMT_MISSING_LIST);
-		VFS_PUTS(f, line);
-	}
-	VFS_CLOSE(f);
-	say(CON_WARNING "  The whole list is saved in %s\n", path);	//P1560: with the block it closes
+	if (!ok)
+		Con_Printf(CON_WARNING "Could not save asset report %s\n", path);
+	else if (loading && vmt_census_atload && !vmt_miss_quiet)
+		Con_Printf(CON_WARNING "  The whole list is saved in %s\n", path);
 }
 
 /* Patch 509: movement's NativeTrace includes the receiver prop itself, omits
@@ -10508,10 +10572,8 @@ static void VBSP_BuildBIHMain(void *ctx, void *unusedp, size_t unuseda, size_t u
 				"  reload, or fs_load the pack by hand.\n");
 			break;
 		}
-		VBSP_MissingFile(mod->name, (int)cvarfuncs->GetFloat("fs_automount_state"), spec, nogame, say);	//FTESurf Patch 1460: as published, not the -1 above
 	}
-	else
-		VBSP_MissingFile(mod->name, 0, "", "", Con_DPrintf);
+	VBSP_MissingFile(mod, true);
 	/*
 	FTESurf Patch 181: materials that WERE found and would not parse.
 
@@ -12386,6 +12448,9 @@ static void VBSP_PrepareFrame(model_t *mod, refdef_t *r_refdef, int area, int cl
 	qbyte *surfvis, *entvis;
 	qboolean unvisedareas;	//Patch 1271: an unvised map, culled by area
 
+	// No filesystem work per frame: only when P1625 publishes new models.
+	if (prv->asset_models && prv->asset_revision != prv->asset_models->modifiedcount && !r_refdef->recurse && !r_refdef->capturekind)
+		VBSP_MissingFile(mod, false);
 	refdef = r_refdef;
 	prv->lvc_framespent = 0;	//FTESurf Patch 1283: each view's light traces start a fresh VLVC_FRAMEMS
 

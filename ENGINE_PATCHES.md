@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2406 — Save missing content diagnostics automatically (HL2 plugin)
+
+**Problem.** P1460 saved a list of misses, but investigating an earlier warning still needed the player to run `assets report`. A material that failed to parse, a pack that failed to mount or a missing model could leave no useful record at all.
+
+**Change.** Extend `data/missing/<map>.txt` in the local client gamedir. Capture the P2400 mounted-path status, folder hints, face/prop and HUD counts, unparsed names, release, UTC load time and mount settings together. Preserve this world-owned snapshot when `mod_unresolved` changes; omit subsequent unrelated shader requests. No upload, HUD or reporting preference changes. Replace per load, remove on clean load, check write results and finish with `// end`. Existing name limits apply. `assets report` remains a live recheck, not a prerequisite.
+
+**Verified.** Linux m-rel, HL2 with Zstd, NoDeploy QC and isolated GL/llvmpipe clients (`cfg/test/p2406assetlog.cfg`, HUD and lobby reporting off). Surf_utopia with TF2 off then on: seven missing, then the stale file removed. A malformed loose material was recorded separately even with no missing names; a late model request updated a mixed report or created one on its own. Verified a failed configured addon, blocked write diagnostic, one unlisted surf_vertigo skin, quiet listed surf_ferros skins and unused surf_olivia texdata. No Windows, release or live tests.
+
 ## Patch 2404 — Moving puzzles and light styles on surf_lodypreview (QC only)
 
 - The server enables this layout only on the original BSP checksum. Style 33 defaults to black and the panel drives the flash; 32 stays on. The renderer was correctly adding both uninitialised layers. Do not change global exposure or bumped lightmap stride to fix this room.
