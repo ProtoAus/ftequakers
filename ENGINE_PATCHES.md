@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2387 — A still-loading wall no longer lets the Vulkan sun leak (client)
+
+**Problem.** P2366 draws off-camera world blockers into every sun cascade, but its material check silently dropped a wall whose base texture was not resident yet (still loading, or not yet in the read layout) and every wall with animation frames. The cell still counted as complete, so the live sun could light a room such a wall should shadow. Found by a code review of the Vulkan plan work; not seen in a game.
+
+**Change.** `VKBE_SourceSunWorldMaterial` answers 1 (draw), 0 (never a resident caster) or -1 (a caster that cannot be drawn yet). An overlapping pending chunk marks its cascade incomplete, which keeps the baked look for that frame, as a budget failure does. Animated walls cast once every frame's texture is resident; a failed texture stays excluded as before. `developer 2` prints the pending count per cell.
+
+**Verified.** `tools/test_vk_source_sun_volume.py` with new cases: loading, transfer layout, failed, two-frame animation, and the pending count through selection. Linux Vulkan (RTX 2080 SUPER, nested labwc), bhop_canals: pending 0 in all 64 per-cell samples, and a fixed-camera still at the P2366 spot matched the unchanged client (8 of 921,600 pixels differ by 24+ levels; two runs of the unchanged client differ by 5,335). No Windows runtime test.
+
 ## Patch 2386 — Replay checker names a moving-world difference before a drift (server)
 
 **Problem.** `pm_verify` rebuilds doors, platforms, toggled walls and spinning parts as its own process spawned them. On the live server they run on the lobby's clock and on other players' touches. When the replayed body met such a part in a different place, the verdict said only `state: N packet(s) differ`, which reads like edited inputs. The recording's per-row physents digest already showed the world differed, but the reason never said so.

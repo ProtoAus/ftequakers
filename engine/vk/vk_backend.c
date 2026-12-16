@@ -10435,7 +10435,9 @@ static qboolean VKBE_RecordSourceSun(batch_t *world, batch_t *world_cutouts, bat
 						allcells && vk_source_sun_batch.ival && shaderstate.depthonly->prog->stockvkprogram &&
 						VKBE_SourceSunCanStream(chunkindices[i]), &complete);
 			}
-			if (allcells && VKBE_SourceSunCellIncomplete(worldchunks[i], complete))
+			// A blocker that could not be drawn yet (texture still loading) leaves
+			// the cell no more trustworthy than a budget failure.
+			if (allcells && (VKBE_SourceSunCellIncomplete(worldchunks[i], complete) || query[i].pending))
 				incomplete |= 1u << i;
 			wd = chunkdraws[i];
 			if (!complete || allcells)
@@ -10501,9 +10503,9 @@ static qboolean VKBE_RecordSourceSun(batch_t *world, batch_t *world_cutouts, bat
 			Con_Printf("Vulkan Source sun: incomplete world cells %#x, using baked light (-1 budget, -2 unavailable)\n", incomplete);
 		if (worldmode)
 			for (i = 0; i < (allcells ? R_SUN_MAX_CASCADES : 1); i++)
-				Con_Printf("Vulkan Source sun world cell %i: generation %u, %u chunks cached, %i selected, %u indices, %i draws (%s), clamp %i, volume hit %i, nearby %i, exact candidates %u\n",
+				Con_Printf("Vulkan Source sun world cell %i: generation %u, %u chunks cached, %i selected, %u indices, %i draws (%s), clamp %i, volume hit %i, nearby %i, exact candidates %u, pending %u\n",
 					i, vk_sun_world.generation, vk_sun_world.nchunks, worldchunks[i], chunkindices[i], chunkdraws[i],
-					chunkdraws[i] ? "resident" : "stock", clampdepth, query[i].exact, query[i].nearby, query[i].tested);
+					chunkdraws[i] ? "resident" : "stock", clampdepth, query[i].exact, query[i].nearby, query[i].tested, query[i].pending);
 	}
 	if (!cells)
 	{

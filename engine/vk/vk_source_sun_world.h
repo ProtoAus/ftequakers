@@ -112,10 +112,12 @@ static qboolean VKBE_SourceSunWorldFace(const msurface_t *surf)
 		m->vbofirstvert <= vbo->vertcount && (unsigned int)m->numvertexes <= vbo->vertcount - m->vbofirstvert;
 }
 
-static qboolean VKBE_SourceSunWorldMaterial(const batch_t *b)
+// 1: draw it. 0: never a resident caster. -1: a caster whose texture is not
+// resident yet; the depth pass binds it, so its cell must not light live.
+static int VKBE_SourceSunWorldMaterial(const batch_t *b)
 {
 	const shader_t *sh = b->shader;
-	texid_t base;
+	unsigned int frame;
 	// Recheck live materials on each selected span so shader reloads and
 	// asynchronous texture completion never depend on cached material state.
 	// BEF_DISPLACEMENT labels static Source terrain for wireframe filtering;
@@ -126,13 +128,21 @@ static qboolean VKBE_SourceSunWorldMaterial(const batch_t *b)
 			SHADER_HASDISPLACEMENT | SHADER_HASREFRACTDEPTH | SHADER_HASPORTAL)) ||
 		!VKBE_SourceSunOpaque(b, sh, sh->prog, sh->passes[0].shaderbits) ||
 		sh->prog->geom || sh->prog->tess || sh->prog->rayquery || Q_strcasestr(sh->prog->name, "#mask") ||
-		Q_strcasestr(sh->prog->name, "#alpha") || !sh->defaulttextures || sh->numdefaulttextures > 1 ||
+		Q_strcasestr(sh->prog->name, "#alpha") || !sh->defaulttextures ||
 		!VKBE_SourceSunWorldBuffers(b->vbo))
-		return false;
-	base = sh->defaulttextures->base;
-	return TEXLOADED(base) && !(base->flags & IF_RENDERTARGET) && base->vkimage &&
-		base->vkimage->type == PTI_2D && base->vkimage->view && base->vkimage->sampler &&
-		base->vkimage->layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+		return 0;
+	// The draw binds the animation frame current at draw time (VKBE_SelectEntity):
+	// all of them must be usable. Zero frames means defaulttextures itself.
+	for (frame = 0; frame < (unsigned int)max(1, sh->numdefaulttextures); frame++)
+	{
+		texid_t base = sh->defaulttextures[frame].base;
+		if (!base || (base->flags & IF_RENDERTARGET))
+			return 0;
+		if (!TEXLOADED(base) || !base->vkimage || base->vkimage->type != PTI_2D || !base->vkimage->view ||
+				!base->vkimage->sampler || base->vkimage->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+			return base->status == TEX_FAILED ? 0 : -1;
+	}
+	return 1;
 }
 
 static int VKBE_SourceSunWorldFaceOrder(const void *a, const void *b)
@@ -365,6 +375,7 @@ struct vk_sun_query
 {
 	qboolean exact, nearby;
 	unsigned int tested;
+	unsigned int pending;	// overlapping chunks whose material could not be drawn yet
 };
 
 static int VKBE_SourceSunWorldSelect(const vec3_t origin, const vec3_t axes[3], float radius, float halfdepth,
@@ -373,9 +384,10 @@ static int VKBE_SourceSunWorldSelect(const vec3_t origin, const vec3_t axes[3], 
 {
 	const batch_t *previous = NULL;
 	const unsigned int *list = NULL;
-	qboolean eligible = false;
+	int eligible = 0;
 	unsigned int i, n = 0, candidates = 0, count = vk_sun_world.nchunks;
 	query->nearby = false;
+	query->pending = 0;
 	query->exact = VKBE_SourceSunVolumeMatches(v, origin, axes, radius, halfdepth, clampdepth);
 	if (query->exact)
 	{
@@ -416,8 +428,11 @@ static int VKBE_SourceSunWorldSelect(const vec3_t origin, const vec3_t axes[3], 
 			previous = ch->batch;
 			eligible = VKBE_SourceSunWorldMaterial(previous);
 		}
-		if (!eligible)
+		if (eligible <= 0)
+		{
+			query->pending += eligible < 0;
 			continue;
+		}
 		if (n == VK_SUN_WORLD_MAX_DRAWS || ch->indices > VK_SUN_WORLD_MAX_INDICES - *indices)
 			return -1;
 		selected[n++] = ch;

@@ -32,12 +32,13 @@ fixture = r'''
 #include <string.h>
 #include <stdio.h>
 
-static const batch_t *hidden;
+static const batch_t *hidden, *pendingbatch;
 static int calls;
-static qboolean VKBE_SourceSunWorldMaterial(const batch_t *b)
+static unsigned int last_pending;
+static int VKBE_SourceSunWorldMaterial(const batch_t *b)
 {
     ++calls;
-    return b != hidden;
+    return b == pendingbatch ? -1 : b != hidden;
 }
 static void release_mock(void *unused) { (void)unused; }
 #undef BZ_Free
@@ -80,7 +81,7 @@ void VKBE_SubmitBatch(batch_t *b)
 // The randomized geometry tests use a toggled eligibility stub. Also check
 // actual material admission independently with live Vulkan texture metadata.
 #define VKBE_SourceSunWorldMaterial actual_material
-''' + section('static qboolean VKBE_SourceSunWorldMaterial(', 'static int VKBE_SourceSunWorldFaceOrder(') + r'''
+''' + section('static int VKBE_SourceSunWorldMaterial(', 'static int VKBE_SourceSunWorldFaceOrder(') + r'''
 #undef VKBE_SourceSunWorldMaterial
 static void terrain(void)
 {
@@ -109,18 +110,42 @@ static void terrain(void)
     resident.coord.vk.buff = resident.indicies.vk.buff = resident.texcoord.vk.buff =
         resident.lmcoord[0].vk.buff = resident.colours[0].vk.buff = resident.normals.vk.buff =
         resident.svector.vk.buff = resident.tvector.vk.buff = (VkBuffer)1;
-    assert(actual_material(&b));
+    assert(actual_material(&b) == 1);
     b.flags = BEF_DISPLACEMENT;
-    assert(actual_material(&b));
+    assert(actual_material(&b) == 1);
     b.flags |= BEF_LINES;
-    assert(!actual_material(&b));
+    assert(actual_material(&b) == 0);
     b.flags = BEF_DISPLACEMENT;
     shader.flags |= SHADER_HASDISPLACEMENT;
-    assert(!actual_material(&b));
+    assert(actual_material(&b) == 0);
     shader.flags = 0;
+    // A texture still loading is a blocker the cell cannot draw yet, not "no caster".
     image.status = TEX_LOADING;
-    assert(!actual_material(&b));
-    puts("PASS: static terrain yes, deformed, forced state and unavailable textures no");
+    assert(actual_material(&b) == -1);
+    view.layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    image.status = TEX_LOADED;
+    assert(actual_material(&b) == -1);
+    view.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    image.status = TEX_FAILED;
+    assert(actual_material(&b) == 0);
+    image.status = TEX_LOADED;
+    {
+        // Animated walls cast once every frame is resident.
+        static texnums_t frames[2];
+        static image_t second;
+        frames[0].base = &image;
+        frames[1].base = &second;
+        second = image;
+        shader.defaulttextures = frames;
+        shader.numdefaulttextures = 2;
+        assert(actual_material(&b) == 1);
+        second.status = TEX_LOADING;
+        assert(actual_material(&b) == -1);
+        shader.defaulttextures = &textures;
+        shader.numdefaulttextures = 0;
+    }
+    assert(actual_material(&b) == 1);
+    puts("PASS: static terrain yes, deformed and forced state no, loading textures pending, animated frames yes");
 }
 
 static struct vk_sun_world_chunk chunks[VK_SUN_NEAR_CHUNKS + 1];
@@ -204,6 +229,7 @@ static void expect(int cell, int count, qboolean cached)
     calls = 0;
     assert(VKBE_SourceSunWorldSelect(origin, axes, radius, halfdepth, clampdepth, selected, &indices, v, NULL, &query) == count);
     assert(query.exact == cached);
+    last_pending = query.pending;
     if (count >= 0)
         assert(indices == (unsigned int)count * 3);
 }
@@ -305,10 +331,17 @@ int main(void)
     // Cached overlap must include a material not ready on the first call.
     hidden = &batches[0];
     expect(0,1,false);
-    assert(calls == 2 && selected[0] == &chunks[2]);
+    assert(calls == 2 && selected[0] == &chunks[2] && !last_pending);
     hidden = NULL;
     expect(0,3,true);
-    assert(calls == 2 && selected[0] == chunks && selected[1] == chunks+1 && selected[2] == chunks+2);
+    assert(calls == 2 && selected[0] == chunks && selected[1] == chunks+1 && selected[2] == chunks+2 && !last_pending);
+    // A blocker still loading is skipped but reported, chunk by chunk, so the caller drops live sun.
+    pendingbatch = &batches[0];
+    expect(0,1,true);
+    assert(calls == 2 && selected[0] == &chunks[2] && last_pending == 2);
+    pendingbatch = NULL;
+    expect(0,3,true);
+    assert(!last_pending);
     assert(VKBE_SourceSunWorldCovers(selected,3,&batches[0]));
     batches[0].maxmeshes = 3;
     assert(!VKBE_SourceSunWorldCovers(selected,3,&batches[0]));
