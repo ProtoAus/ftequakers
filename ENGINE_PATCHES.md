@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2386 — Replay checker names a moving-world difference before a drift (server)
+
+**Problem.** `pm_verify` rebuilds doors, platforms, toggled walls and spinning parts as its own process spawned them. On the live server they run on the lobby's clock and on other players' touches. When the replayed body met such a part in a different place, the verdict said only `state: N packet(s) differ`, which reads like edited inputs. The recording's per-row physents digest already showed the world differed, but the reason never said so.
+
+**Change.** Track the last row whose physents digest differed. When the first state difference comes within one second of it, append `; moving world differed first (physents from row A, B row(s) before)` to the state reason. The verdict stays HOLD and nothing else in the chain changes. The ARM 4 summary prints the same distance.
+
+**Verified.** Built on the NanoPi from patch-2347 (sv-rel, 16 warnings as before, none new). All six recent state HOLDs (two maps' spinning wheel and moving floor, an end door, toggled walls) gain the suffix with the physents difference on the same row as the first body difference. On 36 other recordings (30 that passed when submitted, of which 28 still PASS and 2 now REFUSE an edited zone table; 2 physents-only HOLDs; 4 REFUSEs) the live binary and this one printed identical verdict lines.
+
 ## Patch 2385 — Balance in flight and discharge at rest (client/menu QC only)
 
 **Problem.** The model jumped straight to a fixed surf pose, and a timer could fire the socket sparks during the fall. After a vertical jump some predicted frames stayed just above the floor without the on-ground bit.

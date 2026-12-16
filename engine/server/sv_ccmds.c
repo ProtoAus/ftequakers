@@ -6847,6 +6847,7 @@ static void SV_RecSim_Run (const char *fname, int stopat, qboolean verify, const
 		unsigned int pecrc = 0;
 		qboolean pehave = false;
 		int    pe_ok = 0, pe_bad = 0, pe_first = -1;
+		int    pe_last = -1, x_pe = -1;	/* P2386: last physents difference; its distance before the first state difference */
 		/* FTESurf: rows that differ on a file recorded before the prop-scale rule
 		   (header `proprule`).  The THIRD VERDICT -- a digest built from different
 		   geometry cannot answer the question, and answering "differs" anyway is an
@@ -7251,8 +7252,12 @@ static void SV_RecSim_Run (const char *fname, int stopat, qboolean verify, const
 							pe_ok++;
 						else if (filepropr < 1)
 							pe_nc++;	/* recorded under older prop geometry -- see pe_nc */
-						else if (pe_bad++ == 0)
-							{ pe_first = i; pe_file = pecrc; pe_ours = crc; }
+						else
+						{
+							if (pe_bad++ == 0)
+								{ pe_first = i; pe_file = pecrc; pe_ours = crc; }
+							pe_last = i;	/* P2386 */
+						}
 					}
 				}
 
@@ -7436,7 +7441,11 @@ static void SV_RecSim_Run (const char *fname, int stopat, qboolean verify, const
 						else
 						{
 							if (!x_bad)
+							{
 								x_first = i;
+								/* P2386: was the moving world already different when the body first was? */
+								x_pe = pe_last >= 0 ? i - pe_last : -1;
+							}
 							x_bad++;
 							if (x_shown++ < 6)
 								Con_Printf("  arm4 MISMATCH  row %i  packet %i  t %.4f  %s%c: file %s, replay %s\n",
@@ -7607,6 +7616,10 @@ recsim_replay_done:
 			           pe_ok, pe_bad);
 			if (pe_bad)
 				Con_Printf(" (first row %i: file %06x, replay %06x)", pe_first, pe_file, pe_ours);
+			if (x_bad && x_pe >= 0)	/* P2386 */
+				Con_Printf(", last %i row(s) before the first state difference", x_pe);
+			else if (x_bad)
+				Con_Printf(", none before the first state difference");
 			/* Says WHICH rule, so "not comparable" cannot be read as "not checked". */
 			if (pe_nc)
 				Con_Printf(", ^3%i not comparable^7 (file is proprule %i, this build"
@@ -7657,7 +7670,17 @@ recsim_replay_done:
 			else if (mcbad)	/* Patch 376: a delta rewritten between the ring and the read */
 				Q_snprintfz(why, sizeof(why), "counts: the view read mouse counts the device did not send (%i record(s), first at row %i)", mcbad, mcrow);
 			else if (x_bad)
+			{
 				Q_snprintfz(why, sizeof(why), "state: %i packet(s) differ, first at row %i", x_bad, x_first);
+				/*FTESurf Patch 2386: the replay rebuilds doors, platforms and spinning parts as THIS process
+				  spawned them; the live server's ran on its own clock and on other players' touches. When
+				  they already differed (the recorded physents digest) within a second of the body's first
+				  difference, say so: that is a world the replay did not have, not evidence about inputs.
+				  Still a HOLD; nothing here clears a run. */
+				if (x_pe >= 0 && rate > 0 && x_pe <= (int)(1.0f / rate + 0.5f))
+					Q_strncatz(why, va("; moving world differed first (physents from row %i, %i row(s) before)",
+					           pe_first, x_pe), sizeof(why));
+			}
 			else if (pe_bad)
 				Q_snprintfz(why, sizeof(why), "physents: %i row(s) differ, first at row %i", pe_bad, pe_first);
 			else if (port_bad)
