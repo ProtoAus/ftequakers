@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2385 — Balance in flight and discharge at rest (client/menu QC only)
+
+**Problem.** The model jumped straight to a fixed surf pose, and a timer could fire the socket sparks during the fall. After a vertical jump some predicted frames stayed just above the floor without the on-ground bit.
+
+**Change.** Ease from the live stride to a knee tuck, drive opposing arm orbits and bank from signed strafe, and flex into a grounded pose. Check close support only for the local animation. Once hip and chest settle over a floor, discharge one or two sockets and flicker the visor. No new physics bodies, server or engine changes. Keep patch-2382 pinned.
+
+**Verified.** Linux software GL on surf_666: standing and strafing jumps returned to idle. Measured shoulder orbit near 3.4 radians/s at rest, about -10.8 and +10.7 with left and right input. Observed two different sockets flash on the pale floor 2.58 and 2.87 s after a fail, then the visor returned to Xs. No Windows or multiplayer pass.
+
 ## Patch 2384 — Longer robot steps (client QC only)
 
 **Problem.** The short stride put Ragdoll Man over six steps per second at normal running speed.
