@@ -21,7 +21,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 
 
 /*
-info about bloom algo:
+Legacy bloom (non-Source, or r_bloom_source 0):
 bloom is basically smudging.
 screen is nearest-downsampled to some usable scale and filtered to remove low-value light (this is what stops non-bright stuff from blooming)
 this filtered image is then downsized multiple times
@@ -47,6 +47,7 @@ http://prideout.net/archive/bloom/ contains some sample code
 #include "gl_draw.h"
 
 cvar_t		r_bloom = CVARAFD("r_bloom", "-1", "gl_bloom", CVAR_ARCHIVE, "Bloom: -1 uses the renderer default (on in OpenGL and Vulkan beta). 0 disables it; 0 to 1 controls the amount.");
+static cvar_t r_bloom_source = CVARD("r_bloom_source", "1", "Use the map's Source bloom rules. 0 uses the old threshold and stacked blur instead.");
 cvar_t		r_bloom_mapscale = CVARD("r_bloom_mapscale", "1", "Set by the game; leave it alone. Remembers the map's own glow strength.");
 cvar_t		r_bloom_retain = CVARD("r_bloom_retain", "1", "How much of the regular scene to retain when bloom is active.");
 cvar_t		r_bloom_filter = CVARD("r_bloom_filter", "0.7 0.7 0.7", "Controls how bright the image must get before it will bloom (3 separate values, in RGB order).");
@@ -64,6 +65,7 @@ static shader_t *bloomfinal;
 texid_t pingtex[2][MAXLEVELS];
 fbostate_t fbo_bloom;
 static int scrwidth, scrheight;
+static qboolean sourcepass;
 static int texwidth[MAXLEVELS], texheight[MAXLEVELS];
 
 
@@ -85,6 +87,7 @@ static void R_InitBloomTextures(void)
 void R_BloomRegister(void)
 {
 	Cvar_Register (&r_bloom, "bloom");
+	Cvar_Register (&r_bloom_source, "bloom");
 	Cvar_Register (&r_bloom_mapscale, "bloom");	//FTESurf Patch 1723
 	Cvar_Register (&r_bloom_retain, "bloom");
 	Cvar_Register (&r_bloom_filter, "bloom");
@@ -93,17 +96,68 @@ void R_BloomRegister(void)
 	Cvar_Register (&r_bloom_downsize, "bloom");
 	Cvar_Register (&r_bloom_initialscale, "bloom");
 }
+// Patch 2403. Legacy Quake bloom still owns the filter, size and pyramid controls.
+qboolean R_SourceBloom(void)
+{
+	return r_bloom_source.ival && cl.worldmodel && (cl.worldmodel->engineflags & MDLF_SOURCEBSP);
+}
+
+// Source uses just the first, quarter-size level. Legacy continues doubling
+// the blur footprint until it covers the requested pixels.
+static int R_BloomLevels(void)
+{
+	int levels = 0, targetpixels;
+	if (sourcepass)
+		return 1;
+	targetpixels = r_bloom_size.value * vid.pixelwidth / 320;
+	targetpixels *= r_bloom_initialscale.value;
+	while (levels < MAXLEVELS && (1 << levels) < targetpixels)
+		levels++;
+	return levels;
+}
+
+static float R_SourceBloomGain(void)
+{
+	extern int host_framecount;
+	extern cvar_t r_capturelog;
+	static quint64_t serial;
+	static int lastframe = -1;
+	static float scale = 1;
+	float gain, target = bound(0, r_bloom_mapscale.value, 64);
+	if (serial != r_map_serial)
+	{
+		serial = r_map_serial;
+		scale = 1;
+		lastframe = -1;
+	}
+	// GetBloomAmount: ease the controller by 5% per frame, not once per eye.
+	if (lastframe != host_framecount)
+	{
+		lastframe = host_framecount;
+		scale += (target - scale) * 0.05f;
+		if (fabsf(scale - target) < 0.0001f)
+			scale = target;
+	}
+	gain = scale * (r_bloom.value == -1 ? 1 : bound(0, r_bloom.value, 1));
+	if (!(cl.worldmodel->engineflags & MDLF_SOURCEHDR))
+		gain *= 0.3f;	// HDR available, but drawing LDR
+	if (r_capturelog.ival && !r_refdef.recurse)
+		Con_Printf("[capture] Source bloom %ix%i map %g gain %g\n", texwidth[0], texheight[0], target, gain);
+	return gain;
+}
+
 static void R_SetupBloomTextures(int w, int h)
 {
 	int i, j;
-	if (w == scrwidth && h == scrheight && !r_bloom_initialscale.modified)
+	qboolean css = R_SourceBloom();
+	if (w == scrwidth && h == scrheight && css == sourcepass && !r_bloom_initialscale.modified)
 		return;
 	r_bloom_initialscale.modified = false;
+	sourcepass = css;
 	scrwidth = w;
 	scrheight = h;
-	//I'm depending on npot here
-	w *= r_bloom_initialscale.value;
-	h *= r_bloom_initialscale.value;
+	w *= css ? 0.25f : r_bloom_initialscale.value;
+	h *= css ? 0.25f : r_bloom_initialscale.value;
 	for (i = 0; i < MAXLEVELS; i++)
 	{
 		/*I'm paranoid*/
@@ -131,6 +185,16 @@ static void R_SetupBloomTextures(int w, int h)
 	}
 
 
+	if (css)
+	{
+		bloomfilter = R_RegisterShader("source_bloom_filter", SUF_NONE,
+			"{ cull none program source_bloom_filter { map $sourcecolour } }");
+		bloomblur = R_RegisterShader("source_bloom_blur", SUF_NONE,
+			"{ cull none program source_bloom_blur { map $sourcecolour } }");
+		bloomfinal = R_RegisterShader("source_bloom_add", SUF_NONE,
+			"{ cull none program source_bloom_add { map $sourcecolour } { map $diffuse } }");
+		return;
+	}
 	bloomfilter = R_RegisterShader("bloom_filter", SUF_NONE,
 		"{\n"
 			"cull none\n"
@@ -176,7 +240,10 @@ static void R_SetupBloomTextures(int w, int h)
 qboolean R_CanBloom(void)
 {
 	extern cvar_t r_source_fullfx_active;	// Patch 2394: OpenGL's default too
-	if (r_bloom.value == -1 ? !r_source_fullfx_active.ival : !r_bloom.value)
+	extern cvar_t r_fullbright;
+	if (R_SourceBloom() && (!(cl.worldmodel->engineflags & (MDLF_SOURCEHASHDR|MDLF_SOURCEHDR)) || r_fullbright.ival == 1))
+		return false;
+	if (r_bloom.value == -1 ? !r_source_fullfx_active.ival : r_bloom.value <= 0)
 		return false;
 	switch(qrenderer)
 	{
@@ -213,44 +280,41 @@ static void VK_BloomScratchGen(struct vk_rendertarg *targ, int level, unsigned i
 	VKBE_RT_Gen(targ, NULL, texwidth[level], texheight[level], false, RT_IMAGEFLAGS);
 }
 
-void VK_R_BloomBlend (texid_t source, int x, int y, int w, int h)
+shader_t *VK_PrepareBloom(texid_t source)
 {
 	int i;
 	unsigned int scratchflags;
 	texid_t intex;
-	int pixels = 1;
-	int targetpixels = r_bloom_size.value * vid.pixelwidth / 320;
-
-	targetpixels *= r_bloom_initialscale.value;
-
-	/*whu?*/
-	if (!w || !h)
-		return;
+	int levels;
+	vec3_t saved;
+	VectorCopy(r_worldentity.glowmod, saved);
 
 	// Bloom shutdown resets bloomfilter, so re-query capabilities after renderer restart.
 	if (!bloomfilter)
 		vk_bloom_rgba8_extent = VKBE_RT_RGBA8Extent();
 	/*Bloom resolution is based on scene pixels, not the logical 2D rect.*/
 	R_SetupBloomTextures(source->width, source->height);
+	levels = R_BloomLevels();
 	// Match GL's linear RGBA8 for the whole chain, or retain the old format if the largest level cannot use it.
 	scratchflags = (uint32_t)texwidth[0] <= vk_bloom_rgba8_extent.width &&
 		(uint32_t)texheight[0] <= vk_bloom_rgba8_extent.height ? RP_RGBA8 : 0;
 
 	if (R2D_Flush)
 		R2D_Flush();
-#if 1
 	/*filter the screen into a downscaled image*/
 	VK_BloomScratchGen(&vk_rt_filter, 0, scratchflags);
 	VKBE_RT_Begin(&vk_rt_filter);
 	vk.sourcecolour = source;
+	if (sourcepass)
+	{
+		VectorSet(r_worldentity.glowmod, 1.0f/source->width, 1.0f/source->height, 1);
+		BE_SelectEntity(&r_worldentity);
+	}
 	R2D_ScalePic(0, 0, vid.width, vid.height, bloomfilter);
 	VKBE_RT_End(&vk_rt_filter);
 	intex = &vk_rt_filter.q_colour;
-#else
-	intex = source;
-#endif
 
-	for (pixels = 1, i = 0; pixels < targetpixels && i < MAXLEVELS; i++, pixels <<= 1)
+	for (i = 0; i < levels; i++)
 	{
 		// Match the optional GL downsample of the preceding blurred level.
 		if (i > 0 && r_bloom_downsize.ival)
@@ -265,7 +329,7 @@ void VK_R_BloomBlend (texid_t source, int x, int y, int w, int h)
 			r_worldentity.glowmod[0] = 1.0 / intex->width;
 		}
 		else
-			r_worldentity.glowmod[0] = 2.0 / intex->width;
+			r_worldentity.glowmod[0] = (sourcepass ? 1.0 : 2.0) / intex->width;
 
 		r_worldentity.glowmod[1] = 0;
 
@@ -277,7 +341,9 @@ void VK_R_BloomBlend (texid_t source, int x, int y, int w, int h)
 		VKBE_RT_End(&vk_rt_bloom[1][i]);
 
 		r_worldentity.glowmod[0] = 0;
-		r_worldentity.glowmod[1] = 1.0 / texheight[i];
+		r_worldentity.glowmod[1] = 1.0 / (sourcepass ? texwidth[i] : texheight[i]);
+		if (sourcepass)
+			r_worldentity.glowmod[2] = R_SourceBloomGain();
 
 		VK_BloomScratchGen(&vk_rt_bloom[0][i], i, scratchflags);
 		VKBE_RT_Begin(&vk_rt_bloom[0][i]);
@@ -288,16 +354,15 @@ void VK_R_BloomBlend (texid_t source, int x, int y, int w, int h)
 
 		intex = &vk_rt_bloom[0][i].q_colour;
 	}
-	r_worldentity.glowmod[0] = 0;
-	r_worldentity.glowmod[1] = 0;
+	VectorCopy(saved, r_worldentity.glowmod);
+	BE_SelectEntity(&r_worldentity);
 
-	/*combine them onto the screen*/
+	/* The caller composites before grading for Source, last for legacy. */
 	bloomfinal->defaulttextures->base			= intex;
 	bloomfinal->defaulttextures->loweroverlay	= (i >= 2)?&vk_rt_bloom[0][i-2].q_colour:0;
 	bloomfinal->defaulttextures->upperoverlay	= (i >= 3)?&vk_rt_bloom[0][i-3].q_colour:0;
 	vk.sourcecolour = source;
-	R2D_ScalePic(x, y, w, h, bloomfinal);
-	R2D_Flush();
+	return bloomfinal;
 }
 void VK_R_BloomShutdown(void)
 {
@@ -314,23 +379,20 @@ void VK_R_BloomShutdown(void)
 }
 #endif
 #ifdef GLQUAKE
-void R_BloomBlend (texid_t source, int x, int y, int w, int h)
+shader_t *R_PrepareBloom(texid_t source)
 {
 	int i;
 	int oldfbo = 0;
 	texid_t intex;
-	int pixels = 1;
-	int targetpixels = r_bloom_size.value * vid.pixelwidth / 320;
+	int levels;
 	char name[64];
-
-	targetpixels *= r_bloom_initialscale.value;
-
-	/*whu?*/
-	if (!w || !h)
-		return;
-
-	/*update textures if we need to resize them*/
-	R_SetupBloomTextures(r_refdef.pxrect.width, r_refdef.pxrect.height);
+	vec3_t saved;
+	VectorCopy(r_worldentity.glowmod, saved);
+	if (R_SourceBloom())
+		R_SetupBloomTextures(source->width, source->height);
+	else
+		R_SetupBloomTextures(r_refdef.pxrect.width, r_refdef.pxrect.height);
+	levels = R_BloomLevels();
 
 	/*filter the screen into a downscaled image*/
 	if (!TEXVALID(pingtex[0][0]))
@@ -346,6 +408,11 @@ void R_BloomBlend (texid_t source, int x, int y, int w, int h)
 	oldfbo = GLBE_FBO_Update(&fbo_bloom, 0, &pingtex[0][0], 1, r_nulltex, 0, 0, 0);
 	GLBE_FBO_Sources(source, r_nulltex);
 	qglViewport (0, 0, texwidth[0], texheight[0]);
+	if (sourcepass)
+	{
+		VectorSet(r_worldentity.glowmod, 1.0f/source->width, 1.0f/source->height, 1);
+		BE_SelectEntity(&r_worldentity);
+	}
 	R2D_ScalePic(0, vid.height, vid.width, -(int)vid.height, bloomfilter);
 
 	if (R2D_Flush)
@@ -353,7 +420,7 @@ void R_BloomBlend (texid_t source, int x, int y, int w, int h)
 
 	intex = pingtex[0][0];
 
-	for (pixels = 1, i = 0; pixels < targetpixels && i < MAXLEVELS; i++, pixels <<= 1)
+	for (i = 0; i < levels; i++)
 	{
 		/*create any textures if they're not valid yet*/
 		if (!TEXVALID(pingtex[0][i]))
@@ -385,7 +452,7 @@ void R_BloomBlend (texid_t source, int x, int y, int w, int h)
 			r_worldentity.glowmod[0] = 1.0 / intex->width;
 		}
 		else
-			r_worldentity.glowmod[0] = 2.0 / intex->width;
+			r_worldentity.glowmod[0] = (sourcepass ? 1.0 : 2.0) / intex->width;
 
 		r_worldentity.glowmod[1] = 0;
 		GLBE_FBO_Update(&fbo_bloom, 0, &pingtex[1][i], 1, r_nulltex, 0, 0, 0);
@@ -397,7 +464,9 @@ void R_BloomBlend (texid_t source, int x, int y, int w, int h)
 			R2D_Flush();
 
 		r_worldentity.glowmod[0] = 0;
-		r_worldentity.glowmod[1] = 1.0 / pingtex[1][i]->height;
+		r_worldentity.glowmod[1] = 1.0 / (sourcepass ? texwidth[i] : texheight[i]);
+		if (sourcepass)
+			r_worldentity.glowmod[2] = R_SourceBloomGain();
 		GLBE_FBO_Update(&fbo_bloom, 0, &pingtex[0][i], 1, r_nulltex, 0, 0, 0);
 		GLBE_FBO_Sources(pingtex[1][i], r_nulltex);
 		qglViewport (0, 0, pingtex[0][i]->width, pingtex[0][i]->height);
@@ -410,8 +479,8 @@ void R_BloomBlend (texid_t source, int x, int y, int w, int h)
 	if (R2D_Flush)
 		R2D_Flush();
 
-	r_worldentity.glowmod[0] = 0;
-	r_worldentity.glowmod[1] = 0;
+	VectorCopy(saved, r_worldentity.glowmod);
+	BE_SelectEntity(&r_worldentity);
 
 	bloomfinal->defaulttextures->base			= intex;
 	bloomfinal->defaulttextures->loweroverlay	= (i >= 2)?pingtex[0][i-2]:0;
@@ -421,7 +490,7 @@ void R_BloomBlend (texid_t source, int x, int y, int w, int h)
 	GLBE_FBO_Pop(oldfbo);
 	GLBE_FBO_Sources(source, r_nulltex);
 	GL_Set2D(false);
-	R2D_ScalePic(x, y + h, w, -h, bloomfinal);
+	return bloomfinal;
 }
 void R_BloomShutdown(void)
 {

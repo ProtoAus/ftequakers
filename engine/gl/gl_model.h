@@ -1312,6 +1312,7 @@ static inline void Surf_BlendNote(model_t *m, struct batch_s *b)
 #define MDLF_SOURCEBSP      0x2000 // Patch 538: VBSP-only water appearance (fg_new also includes CoD/Doom).
 #define MDLF_SOURCEPITCH    0x4000 // Patch 1027: a Source studio model, drawn with Source's pitch (cl_ents.c)
 #define MDLF_SOURCEHDR      0x10000 // Patch 1764: a Source map drawn with its HDR lighting (r_autoexposure applies only here)
+#define MDLF_SOURCEHASHDR   0x100000 // Patch 2403: HDR lighting exists, even if hl2_favour_ldr selects LDR
 #define MDLF_SOURCELOD      0x20000 // Patch 1810: a Source studio model whose surfaces' mindist/maxdist are VTX switch points
 #define MDLF_GOLDSRCBSP     0x40000 // BSP30 on disk; fg_halflife can also be inferred for Quake BSPs
 #define MDLF_LMPADDED       0x8000 // Patch 1275: its lightmap blocks have the border bicubic sampling needs (Surf_NewMap tells the shaders)

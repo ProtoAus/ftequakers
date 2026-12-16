@@ -3688,6 +3688,41 @@ static struct vk_rendertarg *VK_PostProcessTarget(struct vk_rendertarg *source,
 	return target;
 }
 
+// P2403: finish all scratch passes before opening the composite's destination.
+static struct vk_rendertarg *VK_BloomPass(struct vk_rendertarg *rt, struct vk_rendertarg *screen,
+	const pxrect_t *rect, qboolean *sampleexposure)
+{
+	shader_t *composite;
+	r_refdef.flags &= ~RDF_BLOOM;
+	if (!r_refdef.vrect.width || !r_refdef.vrect.height)
+		return rt;
+	if (*sampleexposure && r_autoexposure_prebloom.ival && rt != screen)
+	{
+		if (rt->rpassflags & RP_FP16)
+		{
+			// Use a display-format preview only for the 8-bit exposure sampler.
+			shader_t *preview = R_RegisterShader("fte_ae_preview", 0,
+				"{ program default2d { map $sourcecolour nodepthtest } }");
+			vk.sourcecolour = &rt->q_colour;
+			R2D_ImageColours(1, 1, 1, 1);
+			R2D_Image(r_refdef.vrect.x, r_refdef.vrect.y, r_refdef.vrect.width, r_refdef.vrect.height,
+				0, 0, 1, 1, preview);
+			*sampleexposure = !VKAE_Copy(screen, screen, rect->x, rect->y, rect->width, rect->height);
+		}
+		else
+			*sampleexposure = !VKAE_Copy(screen, rt, 0, 0, rt->width, rt->height);
+	}
+	composite = VK_PrepareBloom(&rt->q_colour);
+	rt = VK_PostProcessTarget(rt, screen, rect, "bloom");
+	if (rt != screen)
+		VKBE_RT_Begin(rt);
+	R2D_ScalePic(r_refdef.vrect.x, r_refdef.vrect.y, r_refdef.vrect.width, r_refdef.vrect.height, composite);
+	R2D_Flush();
+	if (rt != screen)
+		VKBE_RT_End(rt);
+	return rt;
+}
+
 //FTESurf Patch 2371: r_upscale's FSR 1 (GL's Patch 2365) with shaders/vulkan/ftesurf_fsr.glsl. As GL: after r_taa (which
 //does not run at a render scale), before the other post passes, which already run at the output rect
 //(VK_PostProcessTarget): EASU to that rect, then RCAS unless r_upscale_sharpen is 0, straight to the screen if no post pass
@@ -3997,7 +4032,7 @@ void	VK_R_RenderView				(void)
 		if (r_fxaa.ival) //overlays will have problems.
 			r_refdef.flags |= RDF_ANTIALIAS;
 
-		if (R_CanBloom())
+		if (r_postprocess.ival && R_CanBloom())
 			r_refdef.flags |= RDF_BLOOM;
 
 		if (r_dither.ival || (use_scene_gamma && (v_gamma.value != 1 || v_contrast.value != 1 ||
@@ -4247,6 +4282,8 @@ void	VK_R_RenderView				(void)
 			if (rt != rtscreen)
 				VKBE_RT_End(rt);
 		}
+		if ((r_refdef.flags & RDF_BLOOM) && R_SourceBloom())
+			rt = VK_BloomPass(rt, rtscreen, &screenrect, &sampleexposure);
 		if (r_refdef.flags & RDF_COLOURCORRECT)
 		{
 			r_refdef.flags &= ~RDF_COLOURCORRECT;
@@ -4308,31 +4345,7 @@ void	VK_R_RenderView				(void)
 				VKBE_RT_End(rt);
 		}
 		if (r_refdef.flags & RDF_BLOOM)
-		{
-			if (sampleexposure && r_autoexposure_prebloom.ival && rt != rtscreen)
-			{
-				if (rt->rpassflags & RP_FP16)
-				{
-					// Read the same display-format pre-bloom picture as GL. Do not
-					// round the draw's HDR source merely to feed the 8-bit sampler.
-					shader_t *preview = R_RegisterShader("fte_ae_preview", 0,
-						"{ program default2d { map $sourcecolour nodepthtest } }");
-					vk.sourcecolour = &rt->q_colour;
-					R2D_ImageColours(1, 1, 1, 1);
-					R2D_Image(r_refdef.vrect.x, r_refdef.vrect.y, r_refdef.vrect.width, r_refdef.vrect.height,
-						0, 0, 1, 1, preview);
-					sampleexposure = !VKAE_Copy(rtscreen, rtscreen, screenrect.x, screenrect.y, screenrect.width, screenrect.height);
-				}
-				else
-					sampleexposure = !VKAE_Copy(rtscreen, rt, 0, 0, rt->width, rt->height);
-			}
-			extern cvar_t r_capturelog;
-			if (r_capturelog.ival && !r_refdef.recurse)
-				Con_Printf("[capture] VK post bloom %ux%u -> %ix%i\n",
-					rt->width, rt->height, screenrect.width, screenrect.height);
-			VK_R_BloomBlend(&rt->q_colour, r_refdef.vrect.x, r_refdef.vrect.y, r_refdef.vrect.width, r_refdef.vrect.height);
-			rt = rtscreen;
-		}
+			rt = VK_BloomPass(rt, rtscreen, &screenrect, &sampleexposure);
 	}
 	else if ((r_refdef.flags & RDF_RENDERSCALE) && rt != rtscreen)
 	{

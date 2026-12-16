@@ -9,6 +9,7 @@ all:
 NAMES=	fixedemu	fixedemu_flat altwater	bloom_blur	bloom_filter	bloom_final	colourtint	crepuscular_opaque	crepuscular_rays	crepuscular_sky	depthonly	default2d	defaultadditivesprite		defaultskin	defaultsky	defaultskybox	defaultfill	defaultsprite	defaultwall	defaultwarp	defaultgammacb	drawflat_wall	lpp_depthnorm	lpp_light	lpp_wall	postproc_fisheye	postproc_panorama	postproc_laea	postproc_stereographic	postproc_equirectangular   postproc_panini	fxaa	underwaterwarp	menutint	terrain	rtlight	default2danim	wireframe
 
 
+NAMES+=source_bloom_filter source_bloom_blur source_bloom_add
 ALLNAMES+=$(foreach v,$(NAMES),glsl/$v.glsl)
 ALLNAMES+=$(foreach v,$(NAMES),hlsl9/$v.hlsl)
 ALLNAMES+=$(foreach v,$(NAMES),hlsl11/$v.hlsl)

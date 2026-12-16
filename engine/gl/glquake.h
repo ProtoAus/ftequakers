@@ -406,7 +406,8 @@ qboolean QDECL D3_LoadMap_CollisionMap(model_t *mod, void *buf, size_t bufsize);
 #ifdef GLQUAKE
 void R_BloomRegister(void);
 qboolean R_CanBloom(void);
-void R_BloomBlend (texid_t source, int x, int y, int w, int h);
+qboolean R_SourceBloom(void);
+shader_t *R_PrepareBloom(texid_t source);
 void R_BloomShutdown(void);
 #endif
 

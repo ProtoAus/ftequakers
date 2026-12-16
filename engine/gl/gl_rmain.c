@@ -47,7 +47,6 @@ extern int		gl_stencilbits;
 //vec3_t	r_origin;
 
 extern cvar_t	gl_part_flame;
-extern cvar_t	r_bloom;
 extern cvar_t	r_wireframe, r_wireframe_smooth;
 extern cvar_t	r_portalmaxviews, r_portaldebug;	//FTESurf Patch 206
 extern cvar_t	r_portalscissor;					//FTESurf Patch 208
@@ -3465,7 +3464,7 @@ texid_t R_RenderPostProcess (texid_t sourcetex, texid_t sourcedepth, int type, s
 		extern cvar_t r_capturelog;
 		if (r_capturelog.ival && !r_refdef.recurse && TEXVALID(sourcetex))
 		{
-			const char *pass = type == RDF_COLOURCORRECT ? "colour-grade" : type == RDF_ANTIALIAS ? "fxaa" :
+			const char *pass = type == RDF_BLOOM ? "bloom" : type == RDF_COLOURCORRECT ? "colour-grade" : type == RDF_ANTIALIAS ? "fxaa" :
 				type == RDF_SCENEGAMMA ? "scene-gamma" : type == RDF_WATERWARP ? "water-warp" : "custom";
 			Con_Printf("[capture] GL post %s %ix%i -> %ix%i\n", pass, sourcetex->width, sourcetex->height,
 				(int)((r_refdef.vrect.width * vid.pixelwidth) / vid.width), (int)((r_refdef.vrect.height * vid.pixelheight) / vid.height));
@@ -3574,7 +3573,7 @@ static void GLR_AutoExposureRead(void)
 	qglBindBufferARB(GL_PIXEL_PACK_BUFFER_ARB, 0);
 }
 /*FTESurf Patch 1915: will this frame's GLR_AutoExposureFrame issue a read?  With bloom on, the view is then blitted
-  once before R_BloomBlend so the exposure measures the scene, as Source's histogram does, not the scene plus its bloom
+  once before R_PrepareBloom so the exposure measures the scene, as Source's histogram does, not the scene plus its bloom
   (which drove the exposure down: bhop_canals save 50 below Momentum's with r_bloom 1).  r_autoexposure_prebloom 0 = read
   the finished, bloomed view as before.*/
 static qboolean GLR_AutoExposureReadDue(qboolean rtview)
@@ -3781,6 +3780,32 @@ void GL_LateWarp_Composite(void)
 	}
 	hud = R2D_RT_GetTexture("rt/$latewarphud", &w, &h);
 	LateWarp_DrawComposite(scene, lw_scenedepth, hud, true);
+}
+
+// P2403: feed exposure the unbloomed image whether the composite is the last
+// draw (legacy) or another input to the post chain (Source).
+static texid_t GLR_BloomPass(texid_t colour, texid_t depth, qboolean rtview, const float *crop, qboolean *aebloomed)
+{
+	shader_t *composite;
+	if (!r_refdef.vrect.width || !r_refdef.vrect.height || !TEXVALID(colour))
+	{
+		r_refdef.flags &= ~RDF_BLOOM;
+		return colour;
+	}
+	if (scenepp_rescaled && GLR_AutoExposureReadDue(rtview))
+	{
+		GLBE_FBO_Sources(colour, depth);
+		R2D_Image(r_refdef.vrect.x, r_refdef.vrect.y, r_refdef.vrect.width, r_refdef.vrect.height, 0, 1, 1, 0, scenepp_rescaled);
+		if (R2D_Flush)
+			R2D_Flush();
+		GLR_AutoExposureFrame(rtview, crop, true);
+	}
+	*aebloomed = r_autoexposure_prebloom.ival && scenepp_rescaled;
+	composite = R_PrepareBloom(colour);
+	if (R_SourceBloom())
+		return R_RenderPostProcess(colour, depth, RDF_BLOOM, composite, "rt/$bloomed");
+	R2D_ScalePic(r_refdef.vrect.x, r_refdef.vrect.y + r_refdef.vrect.height, r_refdef.vrect.width, -r_refdef.vrect.height, composite);
+	return colour;
 }
 
 void GLR_RenderView (void)
@@ -4455,8 +4480,9 @@ void GLR_RenderView (void)
 			sourcetex = R_FSR_Pass(sourcetex, NULL);	//FTESurf Patch 2365: the passes below get the output size
 		sourcetex = R_RenderPostProcess (sourcetex, sourcedepth, RDF_WATERWARP, uwpostproc, "rt/$waterwarped");
 		sourcetex = R_RenderPostProcess (sourcetex, sourcedepth, RDF_CUSTOMPOSTPROC, custompostproc, "rt/$postproced");
-		// Author grade follows custom effects; user exposure sees the final graded
-		// blacks, not the LUT's input values. Keep it before AA and bloom compositing.
+		if ((r_refdef.flags & RDF_BLOOM) && R_SourceBloom())
+			sourcetex = GLR_BloomPass(sourcetex, sourcedepth, rtview, lwguard ? lwcrop : NULL, &aebloomed);
+		// Author grade sees Source bloom; display controls still follow the grade.
 		sourcetex = R_RenderPostProcess (sourcetex, sourcedepth, RDF_COLOURCORRECT, ccpostproc, "rt/$colourcorrected");
 		if (r_refdef.flags & RDF_SCENEGAMMA)
 		{
@@ -4469,22 +4495,7 @@ void GLR_RenderView (void)
 		}
 		sourcetex = R_RenderPostProcess (sourcetex, sourcedepth, RDF_ANTIALIAS, scenepp_antialias, "rt/$antialiased");
 		if (r_refdef.flags & RDF_BLOOM)
-		{
-			if (TEXVALID(sourcetex) && scenepp_rescaled && GLR_AutoExposureReadDue(rtview))
-			{	//FTESurf Patch 1915: the scene alone for the exposure's read; R_BloomBlend then draws over all of it
-				GLBE_FBO_Sources(sourcetex, sourcedepth);
-				R2D_Image(r_refdef.vrect.x, r_refdef.vrect.y, r_refdef.vrect.width, r_refdef.vrect.height, 0, 1, 1, 0, scenepp_rescaled);	//draws $sourcecolour
-				if (R2D_Flush)
-					R2D_Flush();
-				GLR_AutoExposureFrame(rtview, lwguard ? lwcrop : NULL, true);
-			}
-			aebloomed = r_autoexposure_prebloom.ival && TEXVALID(sourcetex) && scenepp_rescaled;
-			extern cvar_t r_capturelog;
-			if (r_capturelog.ival && !r_refdef.recurse && TEXVALID(sourcetex))
-				Con_Printf("[capture] GL post bloom %ix%i -> %ix%i\n", sourcetex->width, sourcetex->height,
-					(int)((r_refdef.vrect.width * vid.pixelwidth) / vid.width), (int)((r_refdef.vrect.height * vid.pixelheight) / vid.height));
-			R_BloomBlend(sourcetex, r_refdef.vrect.x, r_refdef.vrect.y, r_refdef.vrect.width, r_refdef.vrect.height);
-		}
+			GLR_BloomPass(sourcetex, sourcedepth, rtview, lwguard ? lwcrop : NULL, &aebloomed);
 	}
 
 	if (R2D_Flush)

@@ -7,6 +7,14 @@
 - Ten fixed-orientation tracktrains now carry their reset triggers on the server using the client's path evaluator. Six trip beams operate the teleport for the touching player only. No prediction at the editor positions. The lone portal sprite uses its unused FX event byte for absolute scale. No engine, mover protocol or BSP change.
 - Isolated listen server: checked panel light levels and rendered frames, lift travel both ways, door motion, boiler cycle, a moving reset and two simultaneous players exchanging trip-beam roles. Same name with different bytes retains the previous behavior. Not an end-to-end completion or a claim that shared puzzles are instanced.
 
+## Patch 2403 — Follow CS:S bloom on Source maps (OpenGL, Vulkan, HL2 plugin and QC)
+
+**Problem.** Adding three thresholded blur levels after grading erased detail on bright surfaces. LDR-only maps glowed too, and the load-time scan missed relay-driven scales such as surf_pantheon's 0.1.
+
+**Change.** Based on Valve's public Source SDK 2013 viewpostprocess.cpp and the CSTRIKE path of Downsample_nohdr_ps2x.fxc: four linear-light, luminance-weighted samples per quarter-size pixel, one separable 13-tap blur (both steps use inverse width, as in BlurFilterY.cpp), then add before the grade. The meter still samples before bloom. Require HDR lighting in the map, scale by 0.3 when drawing its LDR bake, ease map strength 5% per frame. Server I/O handles SetBloomScale, SetBloomScaleRange and UseDefaultBloomScale through stat 216; older servers retain the lump fallback. Graphics > Bloom scales this independently. r_bloom_source 0 restores the old renderer; non-Source maps retain it.
+
+**Verified.** Linux software OpenGL and Vulkan, 640x360, paused bhop_canals at 60 s with snow, fixed exposure, shadows and Christmas grade off: pure-white pixels fell from 22.0% to 3.6% GL and 22.2% to 5.0% Vulkan. At 20 s the change was smaller (12.8% to 11.6%, 13.1% to 12.0%); snow can still clip. Checked Half, Off, post order on surf_tensor2, no Source pass on surf_beginner, surf_pantheon start relay, reset, range and LDR attenuation. See cfg/test/p2403bloom.cfg. Not a retail CS:S frame match or a hardware timing test.
+
 ## Patch 2402 — Soften HDR cubemap replacements on LDR-lit maps (client, HL2 plugin)
 
 **Problem.** surf_olivia lights the world from its LDR bake. All 14 ordinary probes are black, so P1559/P1771 substitute detailed float HDR bakes. At full strength the reflection overwhelms dark marble. These are real probes, not P2320's unbuilt sky stand-in.
