@@ -8,6 +8,16 @@
 
 **Verified.** Native Linux client and HL2 plugin, NoDeploy and isolated software GL on surf_pools. Side views caught a rotated prop and a failed Legacy load; verified the corrected seven models. Both flight directions and rest, eight local actions including both portals, three first-person reload clips, two-client equip, shot, wall and drop checks. No Windows, hardware GPU, audio mix or public lobby sign-off.
 
+## Patch 2411 — Maps and profile course progress (menu QC, surfd and web)
+
+**Problem.** A map finish hid which stages and bonuses were still open. Comparing times and finding a single missing course took repeated trips through individual boards.
+
+**Root cause.** The map picker and player pages did not share an exact-build course inventory. A leaderboard by itself cannot distinguish an open course from missing coverage, a checkpoint or a gap in bonus numbering.
+
+**Fix.** One paged WOS clean catalogue pairs numbered courses and ranked results. Maps > List, Profile > Progress and the web leaderboard expose personal progress, missing-course filters and exact board links. Auto, Web and Wide fit the existing menu shell. No native, protocol, movement or engine pin change.
+
+**Verified.** Linux NoDeploy build and QC frame check, real menu clicks against isolated synthetic data (421 maps, two pages, separate guest and outage runs), service and frontend tests, Chromium at 320 and 1080 px. With identical data both surfaces showed 9/15 maps, 13/24 stages, 6/14 bonuses and the same three maps with one course left. No live rollout.
+
 ## Patch 2410 — Robot spills, braced hands and ramp sparks (client/menu QC and art)
 
 **Problem.** Oil always had a chance to scatter blue and green coolant. Noclip borrowed ghost opacity. The palm followed the rotating air pose, a duck could lose the face, and the particle ring index picked just one of two contacts.
