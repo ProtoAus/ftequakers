@@ -3755,10 +3755,15 @@ static cvar_t r_shadows_worldcast;
 //FTESurf Patch 1919: the same, whatever r_shadows_livefold says -- vertexlit.glsl adds the live sun to a model that takes the
 //cascades either way, so a Source lighting state (gl_alias.c R_ModelSrcLight) must leave the sun out then
 static qboolean Sh_SunWorldMesh(void);
+// r_shadows 2, or -1 on OpenGL, where shadow maps are the default (Patch 2394). Vulkan resolves -1 in vk_backend.c.
+static qboolean Sh_ShadowMapsAsked(float value)
+{
+	return value == 2 || (value == -1 && qrenderer == QR_OPENGL);
+}
 qboolean Sh_LiveSunCascades(void)
 {
 	extern cvar_t r_shadows, r_shadows_sunlm, r_shadows_sunfloor, r_shadows_propselfshadow;
-	return r_shadows.value == 2 && r_shadows_cascades.ival > 1 && r_shadows_slots.ival <= 1 &&
+	return Sh_ShadowMapsAsked(r_shadows.value) && r_shadows_cascades.ival > 1 && r_shadows_slots.ival <= 1 &&
 		r_shadows_propselfshadow.ival && Sh_SunWorldMesh() &&	//Patch 2230: the world the shaders' live sun needs (info.x 1)
 		r_shadows_sunfloor.vec4[0] + r_shadows_sunfloor.vec4[1] + r_shadows_sunfloor.vec4[2] > 0 &&
 		r_shadows_sunlm.vec4[0] + r_shadows_sunlm.vec4[1] + r_shadows_sunlm.vec4[2] > 0;
@@ -7207,7 +7212,7 @@ qboolean Sh_CanFakeShadows(void)
 
 void Sh_ShadowModeChanged(cvar_t *var)
 {
-	r_fakeshadows = Sh_CanFakeShadows() && var->value == 2;
+	r_fakeshadows = Sh_CanFakeShadows() && Sh_ShadowMapsAsked(var->value);
 	// Vulkan owns its Source atlas and has no blob-shadow renderer.
 	r_blobshadows = (qrenderer != QR_VULKAN && !r_fakeshadows && var->value > 0) ? min(1.0f, var->value) : 0;
 }

@@ -1153,14 +1153,16 @@ cvar_t r_model_mincoverage					= CVARFD ("r_model_mincoverage", "0", CVAR_ARCHIV
 cvar_t r_batchsort						= CVARD ("r_batchsort", "1", "Sorts opaque models so similar ones draw together for speed. 0 off, 1 on.");
 cvar_t r_multidraw						= CVARD ("r_multidraw", "1", "Draws groups of meshes in one step for speed. 0 off, 1 on.");
 cvar_t r_instancing						= CVARD ("r_instancing", "1", "Draws repeated identical props in one step for speed. 0 off, 1 on, 2 Debug: prints details.");
+static void R_ShadowsActiveUpdate(void);
 static void R_ShadowsChanged(cvar_t *var, char *oldvalue)
 {
 #ifdef RTLIGHTS
 	Sh_ShadowModeChanged(var);
 #endif
+	R_ShadowsActiveUpdate();
 }
 // GL retains both receiver permutations; Vulkan selects an atlas/program at draw time.
-cvar_t r_shadows							= CVARFCD ("r_shadows", "-1", CVAR_ARCHIVE, R_ShadowsChanged, "-1: renderer default (off on OpenGL, eligible Source shadows with Vulkan beta effects). 0: off. 0 to 1: OpenGL blob opacity. 2: shadow maps where supported. Baked shadows are unchanged.");
+cvar_t r_shadows							= CVARFCD ("r_shadows", "-1", CVAR_ARCHIVE, R_ShadowsChanged, "-1: renderer default (shadow maps on OpenGL, eligible Source shadows with Vulkan beta effects). 0: off. 0 to 1: OpenGL blob opacity. 2: shadow maps where supported. Baked shadows are unchanged.");
 //nettest: whether BRUSH entities (the inline "*N" submodels a map's func_ classes are made of)
 //cast shadows at all.  DEFAULT 0 = models only: doors, lifts, crates, buttons and invisible
 //clip/trigger brushwork stop casting, while the world itself and every model entity keep doing
@@ -1195,12 +1197,22 @@ cvar_t vk_source_effects_active = CVARFD("vk_source_effects_active", "0", CVAR_N
 	"Read-only: whether Vulkan beta effect defaults are active on the running renderer.");
 /*FTESurf Patch 2284: whether hl2_water -1 / hl2_refract -1 draw full Source water and glass (live reflection and
   refraction). OpenGL always does now (Lex, 12 Dec: its captures are cheap, r_capturerate); Vulkan with its beta effects
-  on (Patch 2249). The bloom and sun-shadow defaults stay vk_source_effects_active's (Vulkan only).*/
-cvar_t r_source_fullfx_active = CVARFD("r_source_fullfx_active", "0", CVAR_NOSET|CVAR_NOSAVE|CVAR_NOTFROMSERVER, "Read-only: shows whether full Source water and glass are being drawn.");
+  on (Patch 2249). Patch 2394 (Lex, 16 Dec): r_bloom -1 and r_shadows -1 follow it too, so OpenGL defaults to bloom and
+  shadow maps as Vulkan does.*/
+cvar_t r_source_fullfx_active = CVARFD("r_source_fullfx_active", "0", CVAR_NOSET|CVAR_NOSAVE|CVAR_NOTFROMSERVER, "Read-only: shows whether the full Source effects (water, glass, bloom, shadow maps) are the renderer default.");
+// Patch 2394: for the hl2 plugin and the Graphics menu, which cannot tell what -1 means on the running renderer.
+cvar_t r_shadows_active = CVARFD("r_shadows_active", "0", CVAR_NOSET|CVAR_NOSAVE|CVAR_NOTFROMSERVER, "Read-only: 1 while r_shadows asks for shadow maps (2, or -1 where they are the renderer default).");
+static void R_ShadowsActiveUpdate(void)
+{
+	if (!r_shadows_active.string || !r_shadows.string)
+		return;	// not registered yet
+	Cvar_ForceSet(&r_shadows_active, (r_shadows.value == 2 || (r_shadows.value == -1 && r_source_fullfx_active.ival)) ? "1" : "0");
+}
 static void R_VulkanBetaEffectsChanged(cvar_t *var, char *oldvalue)
 {
 	Cvar_ForceSet(&vk_source_effects_active, qrenderer == QR_VULKAN && var->ival ? "1" : "0");
 	Cvar_ForceSet(&r_source_fullfx_active, (qrenderer == QR_OPENGL || (qrenderer == QR_VULKAN && var->ival)) ? "1" : "0");
+	R_ShadowsActiveUpdate();
 }
 static cvar_t vk_source_effects = CVARFCD("vk_source_effects", "1", CVAR_ARCHIVE|CVAR_SHADERSYSTEM|CVAR_NOTFROMSERVER,
 	R_VulkanBetaEffectsChanged, "Vulkan beta: full Source water and glass, shadows and bloom. 0 simpler effects, 1 full. Not used by OpenGL.");
@@ -1880,6 +1892,7 @@ void Renderer_Init(void)
 	Cvar_Register (&r_waterstyle, GRAPHICALNICETIES);
 	Cvar_Register (&vk_source_effects_active, GRAPHICALNICETIES);
 	Cvar_Register (&r_source_fullfx_active, GRAPHICALNICETIES);	//FTESurf Patch 2284
+	Cvar_Register (&r_shadows_active, GRAPHICALNICETIES);	//FTESurf Patch 2394
 	Cvar_Register (&vk_source_effects, GRAPHICALNICETIES);
 	Cvar_Register (&hl2_water_shaderpolicy, GRAPHICALNICETIES);
 	Cvar_Register (&hl2_dither_alpha_shaderpolicy, GRAPHICALNICETIES);

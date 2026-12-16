@@ -46,7 +46,7 @@ http://prideout.net/archive/bloom/ contains some sample code
 #include "glquake.h"
 #include "gl_draw.h"
 
-cvar_t		r_bloom = CVARAFD("r_bloom", "-1", "gl_bloom", CVAR_ARCHIVE, "Bloom: -1 uses the renderer default (on in Vulkan beta, off elsewhere). 0 disables it; 0 to 1 controls the amount.");
+cvar_t		r_bloom = CVARAFD("r_bloom", "-1", "gl_bloom", CVAR_ARCHIVE, "Bloom: -1 uses the renderer default (on in OpenGL and Vulkan beta). 0 disables it; 0 to 1 controls the amount.");
 cvar_t		r_bloom_mapscale = CVARD("r_bloom_mapscale", "1", "Set by the game; leave it alone. Remembers the map's own glow strength.");
 cvar_t		r_bloom_retain = CVARD("r_bloom_retain", "1", "How much of the regular scene to retain when bloom is active.");
 cvar_t		r_bloom_filter = CVARD("r_bloom_filter", "0.7 0.7 0.7", "Controls how bright the image must get before it will bloom (3 separate values, in RGB order).");
@@ -175,8 +175,8 @@ static void R_SetupBloomTextures(int w, int h)
 }
 qboolean R_CanBloom(void)
 {
-	extern cvar_t vk_source_effects_active;
-	if (r_bloom.value == -1 ? !vk_source_effects_active.ival : !r_bloom.value)
+	extern cvar_t r_source_fullfx_active;	// Patch 2394: OpenGL's default too
+	if (r_bloom.value == -1 ? !r_source_fullfx_active.ival : !r_bloom.value)
 		return false;
 	switch(qrenderer)
 	{

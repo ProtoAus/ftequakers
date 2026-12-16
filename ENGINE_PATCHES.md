@@ -1,5 +1,23 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2394 — OpenGL draws shadow maps and bloom by default (client)
+
+**Problem.** Since P2249, `r_shadows -1` and `r_bloom -1` mean "the renderer's default": on with Vulkan's beta effects, off on OpenGL. Lex (16 Dec) asked for both on by default in OpenGL too. Saved configs also carry `r_bloom "0"`: every archived setting is written out, and 0 was the default until P2249, so a new default alone would reach new installs only.
+
+**Change.**
+- Bloom's `-1` now follows `r_source_fullfx_active`: OpenGL, or Vulkan with its beta effects. GL's `bloom_final` maps -1 to an amount of 1, as Vulkan's shader already did.
+- On OpenGL, `Sh_ShadowMapsAsked` resolves shadow `-1` to shadow maps, both for the mode switch and the live-sun check. Vulkan's own resolution is unchanged.
+- New read-only `r_shadows_active` says whether shadow maps are asked for. The hl2 plugin uses it, so OpenGL's -1 keeps off-screen props as shadow-only casters (P1766), as `r_shadows 2` does. Vulkan's default keeps its caster rules.
+- A one-time migration (`cl_bloom_default_migrated`, like the shadow-default one) moves a saved `r_bloom 0` to -1. A later `r_bloom 0` stays.
+
+**Verified.** Linux OpenGL and Vulkan, RTX 2080 SUPER, nested labwc at 1280x720:
+- Migration: a saved `r_bloom "0"` without the latch became -1 with the latch set; with the latch it stayed 0. A fresh config stays at -1.
+- bhop_canals, matched replay frames at 20, 60 and 100 s: the new default against the P2393 client with `r_shadows 2` and `r_bloom 1` differs in 0.6-1.4% of pixels (animated snow and particles), with mean colours within 0.3 of a level. The new client with both off matches the old default (0.8%).
+- Vulkan, new client against the P2393 client: 0.05-0.9% of pixels differ, with the same mean colours.
+- Sunlit Christmas snow clips to white under bloom, as it already does on Vulkan: 18.8% of the frame at 20 s (Vulkan 18.7%, old OpenGL default 0.6%). Shadows alone add nothing (0.58%); bloom alone gives 18.8%.
+- Cost: bhop_canals replay route on OpenGL, old default against new, each run on a cold driver cache: 418 to 336 fps average, 0.1% lows 84/117 to 45/107 fps per half. Round 2's warm single runs of the same two settings: 486 to 409 fps (0.1% 89/140 to 68/128); surf_pantheon 507 to 485. A second, warm pair was spoiled by other load on the machine and is not used.
+- Win64 engine cross build and TLS check. The plugin's changed file compiles for Windows; this machine's Windows libraries lack zstd headers for the full plugin link. No Windows runtime test.
+
 ## Patch 2390 — The input journal records what made its keyboard turn (client)
 
 **Problem.** Patch 305 records the keyboard term (`kpitch`, `kyaw` on each `v`) so the P293 identity closes on +left/+right, but nothing bounded it: the journal carried no turn speed, key state or frame time (6 Dec review B, N4). A frame with a `d` record was also left out of the counts join whatever its view delta was (review B R5 S1).

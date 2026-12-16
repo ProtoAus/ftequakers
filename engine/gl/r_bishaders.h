@@ -1817,7 +1817,7 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "{\n"
 "gl_FragColor = \n"
 "cvar_r_bloom_retain * texture2D(s_t0, tc) +\n"
-"cvar_r_bloom*cvar_r_bloom_mapscale*(\n"
+"(cvar_r_bloom == -1.0 ? 1.0 : cvar_r_bloom)*cvar_r_bloom_mapscale*(\n"
 "texture2D(s_t1, tc) +\n"
 "texture2D(s_t2, tc) +\n"
 "texture2D(s_t3, tc)\n"

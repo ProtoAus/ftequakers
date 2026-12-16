@@ -201,7 +201,7 @@ extern cvar_t *hl2_dither_force;	//FTESurf Patch 174, likewise
 cvar_t *hl2_texdiag;	//FTESurf build 11: the engine's r_texdiag, borrowed -- see VBSP_GenerateMaterials.
 							//Patch 239 dropped `static`: img_vtf.c reports the per-file image format under it.
 static cvar_t *hl2_propdist;	//FTESurf Patch 193: default draw distance for props that declare no fade -- see VBSP_PrepareFrame.
-static cvar_t *vbsp_r_shadows, *vbsp_r_shadows_distance, *vbsp_r_shadows_cascades, *vbsp_r_shadows_cascade_dist, *vbsp_r_shadows_slots, *vbsp_r_shadows_sunfloor, *vbsp_r_shadows_sunlm, *vbsp_r_shadows_worldcast;	//FTESurf Patch 1760/1762: the engine's
+static cvar_t *vbsp_r_shadows, *vbsp_r_shadows_distance, *vbsp_r_shadows_cascades, *vbsp_r_shadows_cascade_dist, *vbsp_r_shadows_slots, *vbsp_r_shadows_sunfloor, *vbsp_r_shadows_sunlm, *vbsp_r_shadows_worldcast, *vbsp_r_shadows_active, *vbsp_vk_source_effects_active;	//FTESurf Patch 1760/1762: the engine's
 static cvar_t *hl2_detail;	//FTESurf Patch 1038: detail props (grass) -- see VBSP_DetailBuild.
 static cvar_t *hl2_detail_dist;	//FTESurf Patch 2308: their draw distance as a multiple of Source's (vmt/detail reads it too)
 cvar_t *hl2_rigidprops;			//FTESurf Patch 230: read by Mod_LoadHL2Model in mod_hl2.c, registered here with the rest.
@@ -10877,8 +10877,12 @@ static qboolean VBSP_ShadowReachBase (float *base)
 		vbsp_r_shadows_sunfloor = cvarfuncs->GetNVFDG("r_shadows_sunfloor", NULL, 0, NULL, NULL);
 		vbsp_r_shadows_sunlm = cvarfuncs->GetNVFDG("r_shadows_sunlm", NULL, 0, NULL, NULL);
 		vbsp_r_shadows_worldcast = cvarfuncs->GetNVFDG("r_shadows_worldcast", NULL, 0, NULL, NULL);
+		vbsp_r_shadows_active = cvarfuncs->GetNVFDG("r_shadows_active", NULL, 0, NULL, NULL);
+		vbsp_vk_source_effects_active = cvarfuncs->GetNVFDG("vk_source_effects_active", NULL, 0, NULL, NULL);
 	}
-	if (!vbsp_r_shadows || vbsp_r_shadows->ival != 2 || !vbsp_r_shadows_distance)
+	//FTESurf Patch 2394: -1 is OpenGL's shadow-map default now. Vulkan's -1 keeps its own caster rules (as before).
+	if (!vbsp_r_shadows || !vbsp_r_shadows_distance || !(vbsp_r_shadows->ival == 2 || (vbsp_r_shadows->ival == -1 &&
+		vbsp_r_shadows_active && vbsp_r_shadows_active->ival && !(vbsp_vk_source_effects_active && vbsp_vk_source_effects_active->ival))))
 		return false;
 	if (vbsp_r_shadows_cascades && vbsp_r_shadows_cascades->ival > 1 && vbsp_r_shadows_cascade_dist && !(vbsp_r_shadows_slots && vbsp_r_shadows_slots->ival > 1))
 		*base = vbsp_r_shadows_cascade_dist->value;
