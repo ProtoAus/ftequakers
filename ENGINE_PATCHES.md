@@ -1,5 +1,12 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2404 — Moving puzzles and light styles on surf_lodypreview (QC only)
+
+- The server enables this layout only on the original BSP checksum. Style 33 defaults to black and the panel drives the flash; 32 stays on. The renderer was correctly adding both uninitialised layers. Do not change global exposure or bumped lightmap stride to fix this room.
+- The lift and four doors use solid pushers, and the solid rotator turns. Buttons and the timed boiler sequence can rearm for another attempt. The boiler's hazard ends with its fires. Four animated props keep static collision.
+- Ten fixed-orientation tracktrains now carry their reset triggers on the server using the client's path evaluator. Six trip beams operate the teleport for the touching player only. No prediction at the editor positions. The lone portal sprite uses its unused FX event byte for absolute scale. No engine, mover protocol or BSP change.
+- Isolated listen server: checked panel light levels and rendered frames, lift travel both ways, door motion, boiler cycle, a moving reset and two simultaneous players exchanging trip-beam roles. Same name with different bytes retains the previous behavior. Not an end-to-end completion or a claim that shared puzzles are instanced.
+
 ## Patch 2402 — Soften HDR cubemap replacements on LDR-lit maps (client, HL2 plugin)
 
 **Problem.** surf_olivia lights the world from its LDR bake. All 14 ordinary probes are black, so P1559/P1771 substitute detailed float HDR bakes. At full strength the reflection overwhelms dark marble. These are real probes, not P2320's unbuilt sky stand-in.
