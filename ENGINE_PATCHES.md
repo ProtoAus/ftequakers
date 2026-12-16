@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2415 — Spray cans and the Beta House (engine, client/menu/server QC, surfd)
+
+**Problem.** The brush chose a free colour independently of the account. The original body was a base model without a crash rig. Neither could be earned from Story or Events.
+
+**Change.** Give everyone Red. Grant persistent chapter items from the worked ladder on authenticated presence, including prior progress, with separate can and model slots. Share the palette and icons across the brush, inventory, chapter rows and unlock cards. Treat legacy Stock and both model-off commands as Ragdoll Man. The equipped Beta House uses a tumbling swept hull and robot impact sounds in the cosmetic crash scene, not the mover.
+
+**Verified.** Built the Linux client and HL2 plugin, NoDeploy QC and qcframes. Isolated GL runs checked the starter, negotiated inventory updates, Black then House cards and equip request, Red/Black/changing Rainbow/Lilac strokes, wall rebound, repeated impact cues, and a robot crash after unequipping. Tested Story, inventory, social, playstats and account schema upgrades with local fixtures. No live services or listening test; peer appearance and audio balance still need human review.
+
 ## Patch 2413 — Planted robot turns and directional footwork (client QC only)
 
 **Problem.** Every glance turned the boots with the camera. Walking backwards still used a forward lean. Short render stalls could also reset a stationary stance.
