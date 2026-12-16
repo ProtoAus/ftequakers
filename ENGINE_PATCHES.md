@@ -1,5 +1,19 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2393 — Vulkan draws the game's own fire, dust, snow, ghost and Christmas grade (client)
+
+**Problem.** The game builds its fire flames, fire smoke and steam, dust motes, falling snow and race ghost from inline `glslprogram` blocks (`cl_emit.qc`, `cl_raceghost.qc`). The Christmas grade names `ftesurf_xmasgrade`, which only the OpenGL build had. Vulkan compiles neither. So on Vulkan the game code drew plain orbs for flames and motes (reason: "the renderer is not OpenGL") and drew smoke, steam and snow without their programs. The race ghost came out as an opaque black block, and the Christmas grade did nothing.
+
+**Change.** Six built-in Vulkan programs with the same maths as the game code's GLSL, compiled into `r_vmtvulkan.h` like the engine's own: `ftesurf_flame`, `ftesurf_smoke`, `ftesurf_motes`, `ftesurf_psnow`, `ftesurf_raceghost` and `ftesurf_xmasgrade`. A material's numbers become specialization constants (`program ftesurf_smoke#FOUT=…`). Vulkan has no `m_modelview`, so motes and smoke take eye depth from clip w and world units per pixel from the slope of the eye-relative position. The extension `FTESURF_VK_GAMEFX` answers true only while the Vulkan renderer runs; the game code uses the programs when it does (WOS P2393). The header's other 77 programs are byte-identical.
+
+**Verified.** Linux Vulkan, RTX 2080 SUPER, 1280x720 screenshots against OpenGL at the same replay frame:
+- surf_pantheon braziers: the old build drew dim orbs; the new one draws the flames. Flame-coloured pixels in one frame: GL 561, old Vulkan 135, new Vulkan 777 and 1194 in two runs of the animated flame. In a second frame: 159, 139, and 164 and 175.
+- surf_boreas race ghost (a board run as the PB, start box): the old build drew a black block; the new one draws the dithered and the blended yellow ghost as GL does.
+- Christmas grade set through `r_colourcorrection` with a fixture shader on surf_pantheon. The six test maps carry their own grade, so the Christmas one is not used on them. The old build was unchanged. The new build and GL move the mean colour from (71, 74, 76) to (69.4, 76.0, 85.9) and (69.2, 75.8, 85.7).
+- Dust motes, smoke, steam and snow were not compared on screen.
+
+Cost on surf_fairy (37 dust-mote and 50 steam emitters), eight alternated warm runs: 282.5 against 288.75 fps average (−2%), 0.1% lows 55.75 against 57.25 fps. The Khronos validation layer with synchronization checks reported nothing on surf_pantheon and surf_fairy replays. Win64 cross build. No Windows runtime test.
+
 ## Patch 2392 — Vulkan loading prepares water views, on eight threads (client)
 
 **Problem.** P2388's world warm-up compiled on the loading thread alone, and on bhop_canals it ran out of its 4 s budget after 72 pipelines. It also skipped what water draws: the world again into the reflection and refraction targets (no FP16, MSAA only for a reflection whose `r_reflectmultisample` matches the scene, culling flipped in the mirror) and the water program. The first look at water compiled them all at once. On a cold driver cache that froze bhop_canals for 870 ms, surf_boreas for 552 ms and surf_fairy for 193 ms.

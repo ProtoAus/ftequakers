@@ -83,13 +83,14 @@ def main():
     # block (VKBE_KnifeUniforms), not pipeline constants, so slider steps and spectating reload no shaders.
     # milk_* read VF_USERDATA (w_user), which Vulkan does not supply yet: see sys/milk_common.h.
     # ftesurf_aura_* stand in for cl_inventory.qc's inline glslprogram blocks, which only OpenGL compiles.
+    # ftesurf_motes/flame/smoke/psnow: cl_emit.qc's inline blocks; ftesurf_raceghost: cl_raceghost.qc's (FTESURF_VK_GAMEFX).
     for name in ('ftesurf_snow', 'ftesurf_snowpatch2', 'sourcealphadepth', 'ftesurf_paint', 'ftesurf_rampwear_v2', 'ftesurf_scenegamma', 'source_sun_debug',
                  'ftesurf_portal', 'ftesurf_portalgun', 'ftesurf_pg_particle', 'ftesurf_ditherfill', 'ftesurf_ice_v1',
                  'ftesurf_weather_sky_v3', 'ftesurf_mist', 'ftesurf_snowcover_v3', 'ftesurf_lgcache', 'knife_finish', 'knife_glove',
                  'milk_blur', 'milk_bright', 'milk_comp', 'milk_dot', 'milk_fractal', 'milk_fsr', 'milk_monolith',
                  'milk_present', 'milk_resolve', 'milk_scene', 'milk_shafts', 'milk_sky', 'milk_skygen', 'milk_specview',
                  'milk_vessel', 'milk_warp', 'milk_wave', 'ftesurf_aura_mask', 'ftesurf_aura_comp', 'ftesurf_taa',
-                 'ftesurf_fsr'):
+                 'ftesurf_fsr', 'ftesurf_xmasgrade', 'ftesurf_motes', 'ftesurf_flame', 'ftesurf_smoke', 'ftesurf_psnow', 'ftesurf_raceghost'):
         programs[name] = (sources / f'{name}.glsl').read_text()
     # r_taa (P2203) under vid_multisample: the same program reading the multisampled scene depth's sample 0.
     taa = programs['ftesurf_taa']
