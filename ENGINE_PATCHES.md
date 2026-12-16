@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2407 — Friends links, history tables and map discovery (menu/client QC only)
+
+**Problem.** Friends was missing from the main-menu profile. Buttons dominated player rows; multi-line recent activity made comparison difficult. The map browser showed credits and course information but searched only titles and could not filter by course type.
+
+**Change.** Share underlined text links between the menu and lobby. Add Friends to the owner's profile and a shortcut on Your stats. Give the active list one scroll area and keep chat available alongside. Sort and filter a page of up to 32 history entries by indexing the original rows. Keep leaderboard, player, Play and Demo targets distinct. Match decoded mapper credits and folded build names. Default-mode searches span Surf, Bhop and Climb/KZ unless narrowed, without changing the saved mode. Classify main tracks from stage counts and explicit linear flags; only Any includes unknowns. No engine or service change.
+
+**Verified.** Linux NoDeploy and isolated GL. A fixture with synthetic friends exercised hover in both VMs, release off a name, profile navigation and chat. Loopback history covered scrolling, sort, filtering, page two, profile tabs and a board click. QCVM checked retries, stable ties and original indices. With the 0.1.97 catalogue, typing pLaR found eight credits plus a title-only match. Staged kept neither, Linear kept eight; surf_ace and surf_olivia were opposite controls. Verified mode and tier narrowing, a folded CS:S title and restoring Surf on clear. No Windows or live social actions tested.
+
 ## Patch 2406 — Save missing content diagnostics automatically (HL2 plugin)
 
 **Problem.** P1460 saved a list of misses, but investigating an earlier warning still needed the player to run `assets report`. A material that failed to parse, a pack that failed to mount or a missing model could leave no useful record at all.
