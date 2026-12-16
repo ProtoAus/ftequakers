@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2397 — Recent history retries after service interruptions (menu/client QC)
+
+**Problem.** A server without recent history treats a feed request as a board without a map (HTTP 400), or a player's request as a normal profile. Refresh repeated the same failing request. The list stayed on the error even when the service came back.
+
+**Change.** The visible panel shows a countdown and retries the same query after 60 seconds for the old service or a rate limit, 30 for timeouts and temporary outages. It rechecks online consent and the directory, discards pending requests when disabled, and keeps malformed data out of the list. Refresh still works immediately. No engine binary change.
+
+**Verified.** Reproduced HTTP 400 on the public and local service. NoDeploy built all three VMs with only the two existing client warnings; qcframes and qcprec passed. Standalone qclib ran the actual request state machine with simulated time, transport and JSON fields: feed 400, old profile, recovery with WR and page preserved, 503, timeout, consent and directory changes, missing player and malformed answer. Reversing the deadline or dropping the offset failed the test. No claim of live activation or visual verification.
+
 ## Patch 2395 — Find last night's map (menu/client QC and surfd)
 
 **Problem.** A finish is no help finding the map you didn't finish. Profiles ranked times but didn't show them by date. Changing games could carry a mode into an empty board that could never have any times.
