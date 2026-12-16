@@ -703,7 +703,9 @@ qboolean FS_GZ_CompressFile(vfsfile_t *in, vfsfile_t *out, qofs_t expect, volati
 typedef struct
 {
 	fsbucket_t bucket;
-	char	name[MAX_QPATH];
+	// P2400: the BSP's ZIP stores a full path, not just the material name.
+	// Allow the prefix and extension without changing MAX_QPATH on the wire.
+	char	name[MAX_QPATH + sizeof("materials/.vmt") - 1];
 	unsigned int disknum;
 	qofs_t	localpos;	//location of local header
 	qofs_t	filelen;	//uncompressed size
@@ -2319,11 +2321,12 @@ static qboolean FSZIP_EnumerateCentralDirectory(zipfile_t *zip, struct zipinfo *
 				//copy out the filename and lowercase it
 				if (entry.gflags & (1u<<11))
 				{	//already utf-8 encoding, still need to work around windows though.
+					unsigned int j;
 					if (entry.fname_len > sizeof(f->name)-1)
 						entry.fname_len = sizeof(f->name)-1;
-					for (i = 0; i < entry.fname_len; i++)
-						f->name[i] = (entry.fname[i]=='\\')?'/':entry.fname[i];
-					memcpy(f->name, entry.fname, entry.fname_len);
+					// Don't overwrite the outer entry index with the path length.
+					for (j = 0; j < entry.fname_len; j++)
+						f->name[j] = (entry.fname[j]=='\\')?'/':entry.fname[j];
 					f->name[entry.fname_len] = 0;
 				}
 				else

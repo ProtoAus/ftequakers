@@ -126,6 +126,7 @@ extern int vmt_stat_missing;
 #define VMT_MISSING_LIST 256	//FTESurf Patch 174/231, must match mat_vmt.c
 #define VMT_MISSING_SHOW 10		//FTESurf Patch 231 (24), Patch 1625 (Lex, 20 Nov: ten): how many the warning prints; `hl2_missing` prints the rest
 static int vmt_census_atload;	//FTESurf Patch 231: the count as of the load-time warning, see there
+static int vmt_unparsed_atload;
 //FTESurf Patch 233: what each of those names IS, worked out once while the world model is
 //in hand and kept so `hl2_missing` can print it later without one.  See VBSP_MissReason.
 static char vmt_miss_reason[VMT_MISSING_LIST][72];
@@ -9352,7 +9353,8 @@ static void VBSP_MissingFile(const char *modname, int state, const char *spec, c
 	VFS_PUTS(f, line);
 	for (i = 0; i < vmt_miss_reasons; i++)
 	{
-		Q_snprintfz(line, sizeof(line), "%s\t%s\n", vmt_stat_missing_name[i], vmt_miss_reason[i]);
+		Q_snprintfz(line, sizeof(line), "%s\t%s%s\n", vmt_stat_missing_name[i], vmt_miss_reason[i],
+			Mat_VMT_Unshipped(vmt_stat_missing_name[i]) ? " (listed as unshipped)" : "");
 		VFS_PUTS(f, line);
 	}
 	if (vmt_stat_missing > vmt_miss_reasons)
@@ -10368,6 +10370,7 @@ static void VBSP_BuildBIHMain(void *ctx, void *unusedp, size_t unuseda, size_t u
 	//and they answer different questions, so hl2_missing reports the pair rather than
 	//letting the difference look like a fault.
 	vmt_census_atload = vmt_stat_missing;
+	vmt_unparsed_atload = vmt_stat_unparsed;
 	vmt_miss_reasons = vmt_miss_visible = 0;
 	vmt_miss_quiet = false;
 
@@ -10422,8 +10425,7 @@ static void VBSP_BuildBIHMain(void *ctx, void *unusedp, size_t unuseda, size_t u
 		allshipped = haslist && listed == vmt_stat_missing;	//names past VMT_MISSING_LIST were never stored, so never listed
 		vmt_miss_quiet = allshipped && !*nogame && (state == 0 || state == 1);
 		say = vmt_miss_quiet ? Con_DPrintf : Con_Printf;
-		//FTESurf Patch 1625 (Lex, 20 Nov): "<game>: <path>", ten at most, visible ones first; the why moved to developer
-		//and hl2_missing. Names past vmt_miss_reasons have no reason and are not printed here.
+		// Ten at most, visible ones first. Keep the game a folder hint, not a diagnosis.
 		say(CON_WARNING "%s: %i material(s) did not resolve:\n", mod->name, vmt_stat_missing);
 		{
 			char game[64];
@@ -10432,8 +10434,8 @@ static void VBSP_BuildBIHMain(void *ctx, void *unusedp, size_t unuseda, size_t u
 				for (i = 0; i < vmt_miss_reasons && printed < shown; i++)
 					if (vmt_miss_seen[i] == !pass)
 					{
-						say(CON_WARNING "    %s: %s  (%s)\n", VBSP_AssetGame(vmt_stat_missing_name[i], game, sizeof(game)),
-							vmt_stat_missing_name[i], vmt_miss_reason[i]);
+						say(CON_WARNING "    %s  (%s; folder hint: %s)\n", vmt_stat_missing_name[i], vmt_miss_reason[i],
+							VBSP_AssetGame(vmt_stat_missing_name[i], game, sizeof(game)));
 						printed++;
 					}
 		}
@@ -16836,13 +16838,49 @@ static void VBSP_PropCensus_f(void)
 		Con_Printf("prop_census: no prop matched \"%s\".\n", arg);
 }
 
+// P2400: check mounted paths NOW without harvesting files into the map
+// cache. A hit isn't proof the file was mounted or readable at load time.
+static const char *VBSP_MissStatus(const char *name)
+{
+	char path[MAX_QPATH+16], *p;
+	unsigned int flags = FSLF_UNCACHED|FSLF_DONTREFERENCE|FSLF_QUIET;
+	const char *ext = Q_strcasecmp(filefuncs->GetExtension(name, NULL), ".vmt") ? ".vmt" : "";
+	qboolean prefixed = !Q_strncasecmp(name, "materials/", 10) || !Q_strncasecmp(name, "materials\\", 10);
+
+	Q_snprintfz(path, sizeof(path), "materials/%s%s", name, ext);
+	for (p = path; *p; p++)
+		if (*p == '\\')
+			*p = '/';
+	if (filefuncs->LocateFile(path, flags, NULL) || (prefixed && filefuncs->LocateFile(path+10, flags, NULL)))
+		return "file visible now; check load order or read errors";
+	if (Mat_VMT_Unshipped(name))
+		return "listed as unshipped for this map";
+	return "not found on mounted paths";
+}
+
 static void VBSP_Missing_f(void)
 {
-	int i, n;
-	char game[64];	//FTESurf Patch 1625
-	int unsupported = Mat_VMT_ReportUnsupported();
+	int i, n, missing = vmt_stat_missing, unparsed = vmt_stat_unparsed, unsupported = 0;
+	char game[64], arg[32];
+	qboolean maponly;
 
-	if (!vmt_stat_missing && !vmt_stat_unparsed)
+	// `assets report` is about this map, not later HUD shaders or cached models.
+	cmdfuncs->Argv(1, arg, sizeof(arg));
+	maponly = !strcmp(arg, "map");
+	if (maponly)
+	{
+		if (missing > vmt_census_atload) missing = vmt_census_atload;
+		if (unparsed > vmt_unparsed_atload) unparsed = vmt_unparsed_atload;
+		if (!missing && !unparsed)
+		{
+			Con_Printf("No missing or unparseable materials recorded at map load. For later requests use hl2_missing.\n");
+			return;
+		}
+	}
+	else
+		unsupported = Mat_VMT_ReportUnsupported();
+
+	if (!missing && !unparsed)
 	{
 		Con_Printf("hl2_missing: requested VMT files resolved and parsed%s.\n",
 			unsupported ? ", but unsupported shader fallbacks were observed" : "");
@@ -16850,46 +16888,48 @@ static void VBSP_Missing_f(void)
 		return;
 	}
 
-	if (vmt_stat_missing)
+	if (missing)
 	{
-		n = (vmt_stat_missing > VMT_MISSING_LIST) ? VMT_MISSING_LIST : vmt_stat_missing;
-		Con_Printf("%i material(s) did not resolve (%i of them by the end of the map load;\n"
-			"the rest failed afterwards -- streamed props, the HUD, and the previous map's\n"
-			"cached models being re-registered, so names from a map you have left can appear):\n",
-			vmt_stat_missing, vmt_census_atload);
+		n = (missing > VMT_MISSING_LIST) ? VMT_MISSING_LIST : missing;
+		if (maponly)
+			Con_Printf("Material files missing at map load (folder hint, name, use and current status):\n");
+		else
+			Con_Printf("%i material(s) did not resolve (%i of them by the end of the map load;\n"
+				"the rest failed afterwards -- streamed props, the HUD, and the previous map's\n"
+				"cached models being re-registered, so names from a map you have left can appear):\n",
+				missing, vmt_census_atload);
 		//FTESurf Patch 233: the reason column was worked out at load time, while the world
 		//model was in hand.  Names that arrived AFTER it have no measurement behind them and
 		//must not be given one -- a prop skin is still identifiable by its path, and anything
 		//else gets nothing rather than a guess.
 		for (i = 0; i < n; i++)
-			Con_Printf("    %-10s %-42s -- %s\n", VBSP_AssetGame(vmt_stat_missing_name[i], game, sizeof(game)), vmt_stat_missing_name[i],
+			Con_Printf("    %-10s %-42s -- %s%s%s\n", VBSP_AssetGame(vmt_stat_missing_name[i], game, sizeof(game)), vmt_stat_missing_name[i],
 				(i < vmt_miss_reasons) ? vmt_miss_reason[i] :
 				!Q_strncasecmp(vmt_stat_missing_name[i], "models/", 7) ? "a prop skin, loaded after the map" :
-				"loaded after the map; not measured");
-		if (vmt_stat_missing > n)
+				"loaded after the map; not measured",
+				i < vmt_miss_reasons ? "; " : "", i < vmt_miss_reasons ? VBSP_MissStatus(vmt_stat_missing_name[i]) : "");
+		if (missing > n)
 			Con_Printf("    ...and %i more, beyond the %i this build records.\n",
-				vmt_stat_missing - n, VMT_MISSING_LIST);
+				missing - n, VMT_MISSING_LIST);
 		//FTESurf Patch 233: the number the banner uses, and why it may be smaller.
-		Con_Printf("%i of the load-time %i are on something you can look at (hl2_unresolved_visible);\n"
-			"the rest are named by the map and drawn by nothing.\n",
+		Con_Printf("%i of the load-time %i are on faces or props; the others are unused names.\n",
 			vmt_miss_visible, vmt_census_atload);
 		if (vmt_miss_quiet)	//FTESurf Patch 1560
 			Con_Printf("Every one is on scripts/unshipped.txt as never shipped with this map, so the banner's\n"
 				"count (hl2_unresolved_visible) is published as 0 and the load-time list was developer-only.\n");
 		//FTESurf Patch 1625: the game column is scripts/assetgames.txt -- a game with a file in that folder, not proof it has this one
-		Con_Printf("The first column names the game(s) that ship that folder (? = none of them). If that game is installed,\n"
+		Con_Printf("The first column is a folder hint, not proof a game ships this file (? = unknown). If installed,\n"
 			"type fs_steamlibs to see where it was found; a game folder with missing archive parts says so at launch.\n");
 	}
-	if (vmt_stat_unparsed)
+	if (unparsed)
 	{
-		n = (vmt_stat_unparsed > VMT_MISSING_LIST) ? VMT_MISSING_LIST : vmt_stat_unparsed;
-		Con_Printf("%i material(s) were found but did not parse (drawn with defaults):\n",
-			vmt_stat_unparsed);
+		n = (unparsed > VMT_MISSING_LIST) ? VMT_MISSING_LIST : unparsed;
+		Con_Printf("%i material(s) were found but did not parse (drawn with defaults):\n", unparsed);
 		for (i = 0; i < n; i++)
 			Con_Printf("    %s\n", vmt_stat_unparsed_name[i]);
-		if (vmt_stat_unparsed > n)
+		if (unparsed > n)
 			Con_Printf("    ...and %i more, beyond the %i this build records.\n",
-				vmt_stat_unparsed - n, VMT_MISSING_LIST);
+				unparsed - n, VMT_MISSING_LIST);
 	}
 }
 
@@ -17421,7 +17461,7 @@ qboolean VBSP_Init(void)
 		//FTESurf Patch 231: and the list the warning is too short to print.
 		if (cmdfuncs)
 		{
-			cmdfuncs->AddCommand("hl2_missing", VBSP_Missing_f, "List missing or unparseable VMT files, plus unsupported shader fallbacks observed since world load, including streamed props. Unsupported classes need renderer support, not asset-pack mounts. This is not a complete sampled-image census; r_imagelist lists image load failures.");
+			cmdfuncs->AddCommand("hl2_missing", VBSP_Missing_f, "Use hl2_missing map for load-time materials only, or hl2_missing for all missing or unparseable VMT files, plus unsupported shader fallbacks observed since world load, including streamed props. Unsupported classes need renderer support, not asset-pack mounts. This is not a complete sampled-image census; r_imagelist lists image load failures.");
 			cmdfuncs->AddCommand("detail_census", VBSP_DetailCensus_f, "ftesurf (P1038): the map's detail-prop cells and what the last frame did with them -- drawn, or dropped by distance, PVS or frustum, or not loaded yet.");
 			cmdfuncs->AddCommand("prop_census", VBSP_PropCensus_f, "ftesurf (P257): what the last frame did with the map's static props -- how many drew, and how many each cull dropped. `prop_census <index>` or `prop_census <part of a model name>` reports one prop's verdict together with the fade, PVS and lighting state behind it. Use it when something is solid but not drawn.");
 			cmdfuncs->AddCommand("hl2_lightprobe", VBSP_LightProbe_f, "Report local direct lights, world occlusion and the six-face direct cube at x y z (linear RGB). No player data or scene changes.");

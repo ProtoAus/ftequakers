@@ -6106,6 +6106,46 @@ static void Shader_GenerateFromVMT(parsestate_t *ps, vmtstate_t *st, const char 
 		plugfuncs->Free(st->sourcefile);
 	}
 }
+// P2400: Source bakes maps/<map>/<material>_x_y_z VMTs for reflections.
+// Some repacks drop the patches. Only reuse a base the world itself names;
+// a numeric suffix alone isn't proof that two materials are related.
+static char *VMT_WorldFallback(const char *name, const char *postfix)
+{
+	char key[MAX_QPATH], path[MAX_QPATH*2], *base, *p, *digits;
+	int i;
+
+	if (strlen(name) >= sizeof(key))
+		return NULL;
+	VMT_ColourKey(name, key, sizeof(key));
+	if (VMT_MapColourSlot(key, false) < 0)
+		return NULL;
+	// The prefix can be part of the texdata name AND the pack path.
+	if (!Q_strncasecmp(name, "materials/", 10) &&
+		!Q_snprintfz(path, sizeof(path), "materials/%s%s", name, postfix))
+	{
+		char *file = fsfuncs->LoadFile(path, NULL);
+		if (file)
+			return file;
+	}
+	if (strncmp(key, "maps/", 5) || !(base = strchr(key+5, '/')) || base == key+5)
+		return NULL;
+	// Repacked maps keep the original map's directory in their texdata.
+	base++;
+	for (i = 0; i < 3; i++)
+	{
+		if (!(p = strrchr(base, '_')))
+			return NULL;
+		digits = p + 1 + (p[1] == '-');
+		if (!*digits || digits[strspn(digits, "0123456789")])
+			return NULL;
+		*p = 0;
+	}
+	if (!strchr(base, '/') || VMT_MapColourSlot(base, false) < 0 ||
+		Q_snprintfz(path, sizeof(path), "materials/%s.vmt", base))
+		return NULL;
+	return fsfuncs->LoadFile(path, NULL);
+}
+
 static qboolean VMT_ReadVMT(const char *fname, vmtstate_t *st)
 {
 	char *line, *file = NULL;
@@ -6190,6 +6230,9 @@ static qboolean VMT_ReadVMT(const char *fname, vmtstate_t *st)
 	Q_snprintfz(token, sizeof(token), "%s%s%s", prefix, fname, postfix);
 
 	file = fsfuncs->LoadFile(token, NULL);
+	// Never replace a parse error or reinterpret a patch's explicit include.
+	if (!file && !st->filefound && (!Q_strncasecmp(fname, "materials/", 10) || !Q_strncasecmp(fname, "maps/", 5)))
+		file = VMT_WorldFallback(fname, postfix);
 	if (file)
 	{
 		st->filefound = true;	//FTESurf Patch 181, see the field's comment

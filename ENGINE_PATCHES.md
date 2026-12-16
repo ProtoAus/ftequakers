@@ -8,6 +8,14 @@
 
 **Verified.** Compared NoDeploy builds on the pinned Linux OpenGL client (llvmpipe), using cfg/test/p2401zoneorder.cfg. Against the dome, the sampled red channel rose from 30 to 230 for both edge styles, stayed 230 after vid_restart and dropped to 115 at half opacity. The fill-only and x-ray samples stayed at 17 and 30. With a test box extending into solid geometry, both normal styles hid the buried edges; only x-ray exposed them. qcframes and qcprec passed, with the same two pre-existing client compiler warnings.
 
+## Patch 2400 — One line for missing content, report the actual map and recover packed materials (client, HL2 plugin and QC)
+
+**Problem.** The TAB panel wrapped over the board, reported unused materials and attributed misses to games that merely shared a folder. Owning more games cannot fix a missed packed path, a repack without the original reflection patches or a ZIP name clipped at 127 bytes.
+
+**Change.** The temporary HUD and TAB share one floating, measured list of game and file names, with overflow counted. `assets report` shows automount and model results plus `hl2_missing map`: restrict the census to load time, distinguish unused, known unshipped, absent on mounted paths and files visible now. `hl2_missing` alone still includes later loads. No new telemetry or map exemptions. After a failed world VMT lookup, try the actual doubled materials prefix or a world-referenced base for a missing maps/<original map>/<material>_x_y_z patch. Exact hits and explicit includes keep priority. The ZIP index has room for the material prefix and extension; UTF-8 name conversion uses its own index.
+
+**Verified.** Linux `m-rel`, HL2 with Zstd, NoDeploy QC and local GL/llvmpipe `cfg/test/p2400assets.cfg`. Flagged materials on surf_olivia 2 to 0 (one unused name retained), ahop_outlands 4 to 0; surf_joutsenlaulu 0. On surf_vertigo the 128-byte packed path resolved, the absent Alpha prop skin still warned. Two known unshipped surf_ferros skins stayed reportable without a banner. Surf_utopia: seven flagged without automount, zero with TF2 mounted. Read a trailing test cfg after a UTF-8 ZIP entry. HUD/TAB/off checks, no Windows or live deployment test. A file lookup is not proof of a successful texture upload; an absent mounted path is not proof that no game ships the file.
+
 ## Patch 2399 — Plant robot boots and slow wrecks in water (client, QC and art)
 
 **Problem.** The walking hull rides the high edge of a slope. The old boot targets only checked eight vertical units at touchdown and stayed level. Duck jumps tucked already folded legs, a wreck's discharge used live visor art, ghost mode kept the legs, and wrecks fell through water as if it were air.
