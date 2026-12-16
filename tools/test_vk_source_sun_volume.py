@@ -74,7 +74,8 @@ void VKBE_SubmitBatch(batch_t *b)
 }
 ''' + SOURCE[SOURCE.index('static qboolean VKBE_SourceSunJoin('):] + section(
     'static qboolean VKBE_SourceSunProgramIs(', '// Unlike GL,', BACKEND) + section(
-    'static qboolean VKBE_SourceSunOpaque(', '#endif', BACKEND) + section(
+    'static qboolean VKBE_SourceSunOpaque(const batch_t *batch, const shader_t *shader, const program_t *program, unsigned int bits)\n{',
+    '#endif', BACKEND) + section(
     'static qboolean VKBE_SourceSunWorldBuffers(', 'static qboolean VKBE_SourceSunWorldFace(') + r'''
 #undef Q_strcasestr
 #define Q_strcasestr strcasestr

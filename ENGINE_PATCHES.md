@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2388 — Vulkan world warm-up prepares what fogged and sunlit views draw (client)
+
+**Problem.** P2363's default (`vk_source_world_warm 1`) prepared only unfogged world pipelines. Fogged maps draw the fog permutation, and with the Source sun pass on, opaque lightmapped and transition surfaces draw through their `_propsun` program. On bhop_canals, surf_boreas and ahop_coast (all fogged) none of the prepared pipelines was used at spawn, and the sun variants (~190 ms each to compile cold on NVIDIA) still compiled on first sight.
+
+**Change.** After the clear variants, the same time budget prepares the fog variants when the map starts fogged (mode 2: always), then the `_propsun` variant of each sun-eligible opaque world material, the spawn's fog state first. Clear stays first: bhop_canals spawns fogged in the sun, but its start area is clear and sunless, and a fog-first order left that route compiling 33 pipelines (1.7 s). Transition (displacement) materials are now included. Budget, cap and safety checks are unchanged.
+
+**Verified.** `tools/test_vk_source_world_warm.py`: phase order, fog only when fogged, variant name and key, no variant for unlit, cutouts or without the sun. Linux Vulkan, RTX 2080 SUPER, 4x MSAA, cold driver cache, `r_shadows 2`, `r_spikes 2` traces. bhop_canals: first-frame world compiles 15 (1043 ms) to 8 (438 ms); the start-area drive was unchanged at 1 late compile (warm hits 32 to 39). surf_boreas, first frames and a turn: 10 (417 ms, including a ~190 ms sun compile mid-turn) to 4 (31 ms). ahop_coast: 5 (289 ms) to 0. Warm-up time rises within `r_mapready_predict`: Canals 1.7 to 4.1 s, Boreas 0.24 to 3.3 s, Coast 1.3 to 4.1 s on a cold driver cache. On a third visit with the driver cache, Canals took 0.15 s against 0.06 s. A fixed-camera still was unchanged. Prop (vertexlit) and shadow-pass pipelines still compile on first use. No Windows runtime test.
+
 ## Patch 2387 — A still-loading wall no longer lets the Vulkan sun leak (client)
 
 **Problem.** P2366 draws off-camera world blockers into every sun cascade, but its material check silently dropped a wall whose base texture was not resident yet (still loading, or not yet in the read layout) and every wall with animation frames. The cell still counted as complete, so the live sun could light a room such a wall should shadow. Found by a code review of the Vulkan plan work; not seen in a game.

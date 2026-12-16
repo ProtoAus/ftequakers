@@ -4115,31 +4115,16 @@ static inline unsigned int VKBE_TexturePermutations(const texnums_t *tn)
 }
 
 cvar_t vk_source_world_warm = CVARFD("vk_source_world_warm", "1", CVAR_ARCHIVE | CVAR_NOTFROMSERVER,
-	"Prepare Source world pipelines during loading. 0 off, 1 clear views, 2 also fog. Uses r_glsl_warm and the r_mapready_predict time budget.");
+	"Prepare Source world pipelines during loading. 0 off; 1 clear views, then fog if the map starts fogged, then the sun pass's variants; 2 fog even when it starts clear. Uses r_glsl_warm and the r_mapready_predict time budget.");
 
-// Predict only the ordinary world pass, never manufacture receivers, materials,
-// render targets or batches. A wrong prediction costs a cache entry, not a draw.
-static int VKBE_WarmSourceBatch(const batch_t *batch, unsigned int target, unsigned int flip, qboolean fog)
+#ifdef RTLIGHTS
+static qboolean VKBE_SourceSunOpaque(const batch_t *batch, const shader_t *shader, const program_t *program, unsigned int bits);
+#endif
+static int VKBE_WarmSourcePipeline(program_t *p, unsigned int flags, unsigned int bits, unsigned int perm, unsigned int target)
 {
 	extern cvar_t r_alphacoverage, r_linearblend;
-	const shader_t *s = batch->shader;
-	const shaderpass_t *pass;
-	program_t *p;
-	unsigned int flags, bits, perm;
-	if (batch->flags || batch->skin || !s || s->remapto != s || !s->numpasses || !s->defaulttextures || s->wireframe)
+	if (!p || !p->stockvkprogram || !p->vert || !p->frag)
 		return 0;
-	pass = &s->passes[0];
-	p = s->prog ? s->prog : pass->prog;
-	if (!p || !p->stockvkprogram || !p->vert || !p->frag || !p->name ||
-		(!VKBE_SourceSunProgramIs(p->name, "vmt/lightmapped") && !VKBE_SourceSunProgramIs(p->name, "vmt/unlit")))
-		return 0;
-	bits = BE_PipelineBlend(pass->shaderbits);
-	if ((bits & SBITS_BLEND_BITS) && (bits & SBITS_BLEND_BITS) != (SBITS_SRCBLEND_SRC_ALPHA | SBITS_DSTBLEND_ONE_MINUS_SRC_ALPHA))
-		return 0;
-	flags = BE_PipelineFlags(s->flags, flip);
-	perm = VKBE_TexturePermutations(s->defaulttextures);
-	if (fog && !s->materialnofog)
-		perm |= PERMUTATION_FOG;
 	perm = (perm & p->supportedpermutations) | target;
 	if (bits & SBITS_BLEND_BITS)
 	{
@@ -4152,6 +4137,69 @@ static int VKBE_WarmSourceBatch(const batch_t *batch, unsigned int target, unsig
 		return 0;
 	return BE_AddPipeline(p, flags, bits, perm, true, true) ? 1 : -1;
 }
+
+// Predict only the ordinary world pass, never manufacture receivers, materials,
+// render targets or batches. A wrong prediction costs a cache entry, not a draw.
+// sunvariant: instead the _propsun program the sun pass swaps opaque world
+// lightmapped/transition to (BE_TrySetupMeshProgram), with the same key.
+static int VKBE_WarmSourceBatch(const batch_t *batch, unsigned int target, unsigned int flip, qboolean fog, qboolean sunvariant)
+{
+	const shader_t *s = batch->shader;
+	const shaderpass_t *pass;
+	program_t *p;
+	unsigned int flags, bits, perm;
+	if ((batch->flags & ~BEF_DISPLACEMENT) || batch->skin || !s || s->remapto != s || !s->numpasses || !s->defaulttextures || s->wireframe)
+		return 0;
+	pass = &s->passes[0];
+	p = s->prog ? s->prog : pass->prog;
+	if (!p || !p->stockvkprogram || !p->vert || !p->frag || !p->name ||
+		(!VKBE_SourceSunProgramIs(p->name, "vmt/lightmapped") && !VKBE_SourceSunProgramIs(p->name, "vmt/transition") &&
+		 !VKBE_SourceSunProgramIs(p->name, "vmt/unlit")))
+		return 0;
+	bits = BE_PipelineBlend(pass->shaderbits);
+	if ((bits & SBITS_BLEND_BITS) && (bits & SBITS_BLEND_BITS) != (SBITS_SRCBLEND_SRC_ALPHA | SBITS_DSTBLEND_ONE_MINUS_SRC_ALPHA))
+		return 0;
+	flags = BE_PipelineFlags(s->flags, flip);
+	perm = VKBE_TexturePermutations(s->defaulttextures);
+	if (fog && !s->materialnofog)
+		perm |= PERMUTATION_FOG;
+	if (sunvariant)
+	{
+#ifdef RTLIGHTS
+		// The draw tests the applied bits; with no batch flags they are the pass's own.
+		if (batch->ent == &r_worldentity && VKBE_SourceSunOpaque(batch, s, p, pass->shaderbits))
+		{
+			const char *family = VKBE_SourceSunProgramIs(p->name, "vmt/lightmapped") ? "vmt/lightmapped" : "vmt/transition";
+			const char *suffix = p->name + strlen(family);
+			char name[512];
+			program_t *variant;
+			int r;
+			if (strlen(suffix) >= sizeof(name) - sizeof("vmt/lightmapped_propsun") + 1)
+				return 0;
+			Q_snprintfz(name, sizeof(name), "%s_propsun%s", family, suffix);
+			variant = Shader_FindGeneric(name, QR_VULKAN);
+			if (!variant)
+				return 0;
+			r = VKBE_WarmSourcePipeline(variant, flags, bits, perm, target);
+			Shader_ReleaseGeneric(variant);
+			return r;
+		}
+#endif
+		return 0;
+	}
+	return VKBE_WarmSourcePipeline(p, flags, bits, perm, target);
+}
+
+#ifdef RTLIGHTS
+// VKBE_RecordSourceSun's settings half (a map's own sun cvars and sky arrive later):
+// whether the main view is expected to swap world programs to _propsun.
+static qboolean VKBE_WarmExpectsSun(void)
+{
+	const cvar_t *shadows = Cvar_FindVar("r_shadows");
+	return shadows && (shadows->value == 2 || (shadows->value == -1 && vk_source_effects_active.ival)) &&
+		(VKBE_SourceEffectEnabled(&vk_source_prop_shadows) || VKBE_SourceEffectEnabled(&vk_source_live_sun));
+}
+#endif
 
 // Like GL prediction, run after shader reload and before leaving the loading card.
 // A driver compile already under way can exceed the deadline. Stop on failure,
@@ -4168,9 +4216,10 @@ void VKBE_SourceWorldMapActive(void)
 {
 	extern cvar_t r_mapready_predict, r_dither;
 	const model_t *world;
-	unsigned int phase, target = 0, flip, scanned = 0, built = 0, failed = 0;
+	unsigned int phase, phases = 0, target = 0, flip, scanned = 0, built = 0, failed = 0;
 	double start, deadline;
-	qboolean gamma;
+	qboolean gamma, fogged, sun = false;
+	struct { qboolean fog, sun; } order[4];
 	if (!VKBE_CanWarmWorld(cl.worldmodel))
 		return;
 	// A loading redraw may recreate the swapchain. Never pump inside the batch walk.
@@ -4190,10 +4239,25 @@ void VKBE_SourceWorldMapActive(void)
 	if (vk.multisamplebits != VK_SAMPLE_COUNT_1_BIT)
 		target |= PERMUTATION_BEM_MULTISAMPLE;
 	flip = r_xflip.ival ? SHADER_CULL_FLIP : 0;
-	// The spawn fog is not necessarily the next area's fog. Prepare the
-	// clear variants first, even when the map starts inside a fog volume.
-	Con_DPrintf("Vulkan world warm: target %x flip %x\n", target, flip);
-	for (phase = 0; phase < (vk_source_world_warm.ival > 1 ? 2u : 1u); phase++)
+	// Cheapest and most general first. The spawn's fog and sun are not the
+	// route's: bhop_canals spawns fogged in the sun, but its start area is
+	// clear and sunless, and fog-first warming left that route compiling.
+	// The _propsun variants cost ~3x a plain compile, so they take what is left.
+	fogged = cl.fog[FOGTYPE_AIR].density != 0;
+#ifdef RTLIGHTS
+	sun = VKBE_WarmExpectsSun();
+#endif
+	order[phases].fog = false, order[phases++].sun = false;
+	if (fogged || vk_source_world_warm.ival > 1)
+		order[phases].fog = true, order[phases++].sun = false;
+	if (sun)
+	{
+		order[phases].fog = fogged, order[phases++].sun = true;
+		if (phases == 3)
+			order[phases].fog = !fogged, order[phases++].sun = true;
+	}
+	Con_DPrintf("Vulkan world warm: target %x flip %x fog %i sun %i\n", target, flip, fogged, sun);
+	for (phase = 0; phase < phases; phase++)
 	{
 		int sort;
 		for (sort = SHADER_SORT_OPAQUE; sort <= SHADER_SORT_BLEND; sort++)
@@ -4205,7 +4269,7 @@ void VKBE_SourceWorldMapActive(void)
 				if (scanned >= 65536 || built >= 256 || Sys_DoubleTime() >= deadline)
 					goto done;
 				scanned++;
-				added = VKBE_WarmSourceBatch(batch, target, flip, phase != 0);
+				added = VKBE_WarmSourceBatch(batch, target, flip, order[phase].fog, order[phase].sun);
 				if (added < 0)
 				{
 					failed++;

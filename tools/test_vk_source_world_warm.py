@@ -81,7 +81,23 @@ static double now;
 static qboolean main_thread;
 #undef cl
 #define cl mock_client
-static struct { model_t *worldmodel; } mock_client;
+static struct { model_t *worldmodel; fogstate_t fog[FOGTYPE_COUNT]; } mock_client;
+entity_t r_worldentity;
+#undef Q_snprintfz
+#define Q_snprintfz snprintf
+#undef Q_strncpyz
+#define Q_strncpyz(d, s, n) snprintf(d, n, "%s", s)
+static program_t sunvariant;
+static char sunname[512];
+static int sunlookups;
+program_t *Shader_FindGeneric(char *name, int qrtype)
+{
+    assert(qrtype == QR_VULKAN);
+    Q_strncpyz(sunname, name, sizeof(sunname));
+    ++sunlookups;
+    return sunvariant.vert ? &sunvariant : NULL;
+}
+void Shader_ReleaseGeneric(program_t *prog) { assert(prog == &sunvariant); }
 #undef qrenderer
 #define qrenderer QR_VULKAN
 #undef Sys_IsMainThread
@@ -127,8 +143,15 @@ static VkResult BE_CreatePipeline(program_t *p, unsigned int flags, unsigned int
 }
 ''' + section('#define PERMUTATION_BEM_VR', '#undef BE_Init') + section(
     'static struct pipeline_s *BE_AddPipeline(', 'static void BE_SetupTextureDescriptor(') + section(
-    'static qboolean VKBE_SourceSunProgramIs(', 'cvar_t vk_source_world_warm =') + section(
-    'static int VKBE_WarmSourceBatch(', '#ifdef RTLIGHTS') + r'''
+    'static qboolean VKBE_SourceSunProgramIs(', 'cvar_t vk_source_world_warm =') + r'''
+#ifdef RTLIGHTS
+''' + section('static qboolean VKBE_SourceSunOpaque(const batch_t *batch, const shader_t *shader, const program_t *program, unsigned int bits)\n{',
+    '#endif') + r'''
+#endif
+static qboolean sun_expected;
+static qboolean VKBE_WarmExpectsSun(void) { return sun_expected; }
+''' + section('static int VKBE_WarmSourcePipeline(', '#ifdef RTLIGHTS\n// VKBE_RecordSourceSun') + section(
+    '// Like GL prediction', '\n#ifdef RTLIGHTS\nstatic qboolean VKBE_SourceSunOpaque(const batch_t *batch, const shader_t *shader, const program_t *program, unsigned int bits)\n{') + r'''
 static program_t p;
 static shader_t s;
 static texnums_t t;
@@ -174,11 +197,11 @@ int main(void)
     image.status = TEX_LOADED;
     shaderstate.rc.activepipeline = (VkPipeline)1234;
     status = VK_ERROR_OUT_OF_DEVICE_MEMORY;
-    assert(VKBE_WarmSourceBatch(&batch, target, SHADER_CULL_FLIP, true) == -1);
+    assert(VKBE_WarmSourceBatch(&batch, target, SHADER_CULL_FLIP, true, false) == -1);
     assert(!p.pipelines && creates == 1 && !binds && shaderstate.rc.activepipeline == (VkPipeline)1234);
     status = VK_SUCCESS;
-    assert(VKBE_WarmSourceBatch(&batch, target, SHADER_CULL_FLIP, true) == 1);
-    assert(!VKBE_WarmSourceBatch(&batch, target, SHADER_CULL_FLIP, true));
+    assert(VKBE_WarmSourceBatch(&batch, target, SHADER_CULL_FLIP, true, false) == 1);
+    assert(!VKBE_WarmSourceBatch(&batch, target, SHADER_CULL_FLIP, true, false));
     assert(creates == 2 && !binds && shaderstate.rc.activepipeline == (VkPipeline)1234);
     assert(BE_FindPipeline(&p, SHADER_CULL_BACK, bits, target | perm) == p.pipelines);
     scene.flipcull = SHADER_CULL_FLIP;
@@ -195,22 +218,22 @@ int main(void)
     assert(!BE_FindPipeline(&p, SHADER_CULL_FRONT, bits, target | perm));
     s.materialnofog = true;
     r_reflectcube.ival = 0;
-    assert(VKBE_WarmSourceBatch(&batch, 0, 0, true) == 1);
+    assert(VKBE_WarmSourceBatch(&batch, 0, 0, true, false) == 1);
     assert(BE_FindPipeline(&p, SHADER_CULL_FRONT, bits, PERMUTATION_BUMPMAP));
     s.passes[0].shaderbits |= SBITS_SRCBLEND_SRC_ALPHA;
-    assert(!VKBE_WarmSourceBatch(&batch, target, 0, false));
+    assert(!VKBE_WarmSourceBatch(&batch, target, 0, false, false));
     s.passes[0].shaderbits = bits;
     p.name = "vmt/lightmapped_propsun";
-    assert(!VKBE_WarmSourceBatch(&batch, target, 0, false));
+    assert(!VKBE_WarmSourceBatch(&batch, target, 0, false, false));
     p.name = "vmt/unlit";
     p.stockvkprogram = false;
-    assert(!VKBE_WarmSourceBatch(&batch, target, 0, false));
+    assert(!VKBE_WarmSourceBatch(&batch, target, 0, false, false));
     p.stockvkprogram = true;
     clear();
     status = VK_ERROR_DEVICE_LOST;
     if (!setjmp(fatal))
     {
-        VKBE_WarmSourceBatch(&batch, target, 0, true);
+        VKBE_WarmSourceBatch(&batch, target, 0, true, false);
         assert(!"device loss must not be swallowed");
     }
     assert(!p.pipelines && binds == 1 && creates == 4);
@@ -286,7 +309,69 @@ int main(void)
     assert(creates == 9 && binds == 1 && cards == 5 && finishes == 5);
     assert(BE_FindPipeline(&p, SHADER_CULL_FRONT, s.passes[0].shaderbits, target | PERMUTATION_BUMPMAP | PERMUTATION_SOURCE_LINEAR_BLEND));
     clear();
+    // A fogged spawn still prepares the clear key first (bhop_canals' start area is clear),
+    // then the fog key with the time left. Mode 1 used to stop at the clear one.
+    p.sourcelinearblend = false;
+    s.passes[0].shaderbits = bits;
+    world.batches[SHADER_SORT_BLEND] = NULL;
+    world.batches[SHADER_SORT_OPAQUE] = &batch;
+    vk_source_world_warm.ival = 1;
+    cl.fog[FOGTYPE_AIR].density = 0.5f;
+    VKBE_SourceWorldMapActive();
+    assert(creates == 11 && p.pipelines && p.pipelines->next && !p.pipelines->next->next);
+    // Creation order is the handle the fake driver returns.
+    assert(BE_FindPipeline(&p, SHADER_CULL_FRONT, bits, target | PERMUTATION_BUMPMAP | PERMUTATION_SOURCE_CUTOUT_COVERAGE)->pipeline == (VkPipeline)(uintptr_t)10);
+    assert(BE_FindPipeline(&p, SHADER_CULL_FRONT, bits, target | PERMUTATION_FOG | PERMUTATION_BUMPMAP | PERMUTATION_SOURCE_CUTOUT_COVERAGE)->pipeline == (VkPipeline)(uintptr_t)11);
+    clear();
+    // A clear map does not spend the budget on fog in mode 1.
+    cl.fog[FOGTYPE_AIR].density = 0;
+    VKBE_SourceWorldMapActive();
+    assert(creates == 12 && p.pipelines && !p.pipelines->next);
+    clear();
+    // The sun pass swaps opaque world lightmapped to its _propsun variant with the same key: plain first, then the variant.
+    p.name = "vmt/lightmapped#ENVTINT=0.5";
+    batch.ent = &r_worldentity;
+    s.sort = SHADER_SORT_OPAQUE;
+    sunvariant = p;
+    sunvariant.pipelines = NULL;
+    sun_expected = true;
+    VKBE_SourceWorldMapActive();
+    assert(sunlookups == 1 && !strcmp(sunname, "vmt/lightmapped_propsun#ENVTINT=0.5") && creates == 14);
+    assert(sunvariant.pipelines && p.pipelines && !sunvariant.pipelines->next && !p.pipelines->next);
+    assert(sunvariant.pipelines->pipeline == (VkPipeline)(uintptr_t)14 && p.pipelines->pipeline == (VkPipeline)(uintptr_t)13);
+    assert(BE_FindPipeline(&sunvariant, SHADER_CULL_FRONT, bits, target | PERMUTATION_BUMPMAP | PERMUTATION_SOURCE_CUTOUT_COVERAGE));
+    free(sunvariant.pipelines);
+    sunvariant.pipelines = NULL;
+    clear();
+    // Fogged with the sun: clear, fog, sun fog (the spawn's), sun clear. Four phases need
+    // more than the fake clock's one-second budget (0.25 s per reading).
+    r_mapready_predict.value = 4;
+    cl.fog[FOGTYPE_AIR].density = 0.5f;
+    VKBE_SourceWorldMapActive();
+    assert(sunlookups == 3 && creates == 18 && sunvariant.pipelines && sunvariant.pipelines->next && !sunvariant.pipelines->next->next);
+    assert(BE_FindPipeline(&sunvariant, SHADER_CULL_FRONT, bits, target | PERMUTATION_FOG | PERMUTATION_BUMPMAP | PERMUTATION_SOURCE_CUTOUT_COVERAGE)->pipeline == (VkPipeline)(uintptr_t)17);
+    assert(BE_FindPipeline(&sunvariant, SHADER_CULL_FRONT, bits, target | PERMUTATION_BUMPMAP | PERMUTATION_SOURCE_CUTOUT_COVERAGE)->pipeline == (VkPipeline)(uintptr_t)18);
+    free(sunvariant.pipelines->next);
+    free(sunvariant.pipelines);
+    sunvariant.pipelines = NULL;
+    cl.fog[FOGTYPE_AIR].density = 0;
+    clear();
+    // Not without the sun pass, not for unlit, not for a cutout the sun pass leaves alone.
+    sun_expected = false;
+    VKBE_SourceWorldMapActive();
+    assert(sunlookups == 3 && creates == 19 && !sunvariant.pipelines);
+    clear();
+    sun_expected = true;
+    p.name = "vmt/lightmapped#MASK=0.5";
+    VKBE_SourceWorldMapActive();
+    assert(sunlookups == 3 && creates == 20 && !sunvariant.pipelines);
+    clear();
+    p.name = "vmt/unlit";
+    VKBE_SourceWorldMapActive();
+    assert(sunlookups == 3 && creates == 21 && !sunvariant.pipelines);
+    clear();
     puts("PASS: speculative creation, retry, exact draw key, no speculative binds, device loss, optional fallback and budget");
+    puts("PASS: clear, then fog if the map starts fogged, then sun variants, only for opaque world lightmapped/transition");
     return 0;
 }
 '''
