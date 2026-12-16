@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2413 — Planted robot turns and directional footwork (client QC only)
+
+**Problem.** Every glance turned the boots with the camera. Walking backwards still used a forward lean. Short render stalls could also reset a stationary stance.
+
+**Change.** Keep aim as the entity frame. Solve both legs and the seat in a separate pelvis frame, then turn the spine partway and let the neck take the remainder. Outside a 52° stance, open one boot then recover the other; fold backwards movement into the same continuous stride. Keep the earlier airborne, surf contact and two-handed prop solves. No engine, protocol, server or movement change; native pin stays patch-2412.
+
+**Verified.** Linux NoDeploy and qcframes. Instrumented pose tags at 20/60 Hz, a stationary 400 ms stall, both ramp sides and a walkable slope. Software GL and loopback checks, with manual review of feel still pending. See WOS `cfg/test/p2413turn.cfg`.
+
 ## Patch 2412 — Flying robots and third-person gear (engine, HL2 plugin, client/server QC)
 
 **Problem.** The detached eye reset its pose clock every frame. Body shot events had no persistent carried item, and switching weapons could reuse the preceding shot serial. A slow listen host could expire an event before sending its first snapshot.
