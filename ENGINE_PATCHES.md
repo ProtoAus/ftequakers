@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2410 — Robot spills, braced hands and ramp sparks (client/menu QC and art)
+
+**Problem.** Oil always had a chance to scatter blue and green coolant. Noclip borrowed ghost opacity. The palm followed the rotating air pose, a duck could lose the face, and the particle ring index picked just one of two contacts.
+
+**Change.** Default the existing spill setting to oil only at 1; allow 0 off or 2 with coolant. Three generated oil films with baked edge highlights, droplet spread and stretch reflect the thickness setting. Keep the noclip mesh solid. Resolve the near glove and sole against the same face, allowing for the hull transition, with a fixed wrist orientation and a reach limit. Confirm both spark origins against geometry, with a shared budget and short additive cores in the main view. No lights, native renderer changes, movement edits or protocol changes. Keep patch-2409 pinned.
+
+**Verified.** Linux GL on surf_pools: new thin and thick spills; optional coolant; ordinary noclip at 1.00 vs ghost at 0.35; real crouch on a ramp. Instrumented surf_666 on both sides, standing and crouched, held wrist and ankle centres five and four model units off the plane, aligned to the normal, with paired emissions and none after detaching. NoDeploy, qcframes, qcprec and six generated rig/art tests passed. No Windows, multiplayer or GPU timing claim.
+
 ## Patch 2409 — Private Source puzzle rooms (engine and server QC)
 
 - A server advertising `*puzzle_slots` lets SSQC give selected entities a `puzzle_slot` (one-based player edict number). Zero stays shared. Filter snapshots before PVS and CSQC emission, movement candidates before the physent budget, area-grid trigger contacts before the result cap, and traces, pushes and rotations before collision. This supplements the existing dimension checks. `puzzle_view` selects another room for a held spectator's snapshot without moving the spectator's body into it. A shared split-screen snapshot cannot represent multiple rooms: decline extra seats in private mode, or keep shared play if a split group is already connected at map change.
