@@ -89,6 +89,10 @@ typedef struct
 	float animmatrix[12];
 	float previous[12];
 	qboolean previous_valid;
+#ifdef STATIC_BOX3D
+	qboolean submerged;
+	float drydamping;
+#endif
 } body_t;
 #endif
 
@@ -118,6 +122,7 @@ typedef struct skelobject_s
 	wedict_t *entity;	//only valid for dolls.
 	qboolean frozen;	//FTESurf Patch 2281: "freeze" made every body static; nothing to capture
 #ifdef STATIC_BOX3D
+	qboolean water;
 	rbebody_t impactwall;	// Optional static contact patch, not a bone or part of interpolation.
 #endif
 #endif
@@ -1677,6 +1682,23 @@ static qboolean rag_validrotation(const float *mat)
 #if defined(HAVE_CLIENT) && defined(CSQC_DAT)
 extern float csqc_ragdoll_fraction;
 
+// Sample on the main thread after joining the last batch. The worker may
+// touch physics bodies but must never query the map's contents callback.
+static void rag_water(skelobject_t *sko)
+{
+#ifdef STATIC_BOX3D
+	extern void Box3D_RagWater(world_t *, rbebody_t *, qboolean *, float *);
+	unsigned int i;
+	if (!sko->water)
+		return;
+	for (i = 0; i < sko->numbodies; ++i)
+	{
+		body_t *b = &sko->body[i];
+		Box3D_RagWater(sko->world, &b->odebody, &b->submerged, &b->drydamping);
+	}
+#endif
+}
+
 // Opt-in, render-only history: retain the pose at the start of the latest
 // fixed CSQC tick, even when several physics ticks run in one render frame.
 void rag_captureinterpolation(world_t *world)
@@ -1689,6 +1711,7 @@ void rag_captureinterpolation(world_t *world)
 		skelobject_t *sko = &skelobjects[i];
 		if (sko->world != world || !sko->interpolate || !sko->doll || sko->frozen)
 			continue;
+		rag_water(sko);
 		for (j = 0; j < sko->numbodies; j++)
 		{
 			body_t *body = &sko->body[j];
@@ -1715,6 +1738,7 @@ void rag_capturelist(world_t *world)
 		skelobject_t *sko = &skelobjects[i];
 		if (sko->world != world || !sko->interpolate || !sko->doll || sko->frozen)
 			continue;
+		rag_water(sko);
 		for (j = 0; j < sko->numbodies; j++)
 		{
 			if (rag_capturecount == rag_capturemax)
@@ -2149,6 +2173,9 @@ static void skel_ragedit(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals
 	doll_t *doll;
 	float emat[12];
 	qboolean interpolate = false;
+#if defined(STATIC_BOX3D) && defined(HAVE_CLIENT) && defined(CSQC_DAT)
+	qboolean water = false;
+#endif
 	float scale = scaled && wed->xv->scale != 0 ? wed->xv->scale : 1;
 
 	pvec3_t d[3], a;
@@ -2199,6 +2226,9 @@ static void skel_ragedit(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals
 		// Loading a new .doll tokenizes its lines and replaces Cmd_Argv.
 		interpolate = (!stricmp(cmd, "doll") && !stricmp(Cmd_Argv(2), "interp")) ||
 			(!stricmp(cmd, "dollsource") && !stricmp(Cmd_Argv(1), "interp"));
+#if defined(STATIC_BOX3D) && defined(HAVE_CLIENT) && defined(CSQC_DAT)
+		water = interpolate && !stricmp(cmd, "doll") && !stricmp(Cmd_Argv(3), "water");
+#endif
 		if (!stricmp(cmd, "still"))
 		{
 			// Compare actual consecutive physics poses, not interpolated render
@@ -2438,6 +2468,9 @@ static void skel_ragedit(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals
 		{
 			extern world_t csqc_world;
 			sko->interpolate = sko->world == &csqc_world;
+#ifdef STATIC_BOX3D
+			sko->water = water;
+#endif
 		}
 #else
 		(void)interpolate;

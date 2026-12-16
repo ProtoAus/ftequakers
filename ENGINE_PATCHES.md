@@ -8,6 +8,14 @@
 
 **Verified.** Compared NoDeploy builds on the pinned Linux OpenGL client (llvmpipe), using cfg/test/p2401zoneorder.cfg. Against the dome, the sampled red channel rose from 30 to 230 for both edge styles, stayed 230 after vid_restart and dropped to 115 at half opacity. The fill-only and x-ray samples stayed at 17 and 30. With a test box extending into solid geometry, both normal styles hid the buried edges; only x-ray exposed them. qcframes and qcprec passed, with the same two pre-existing client compiler warnings.
 
+## Patch 2399 — Plant robot boots and slow wrecks in water (client, QC and art)
+
+**Problem.** The walking hull rides the high edge of a slope. The old boot targets only checked eight vertical units at touchdown and stayed level. Duck jumps tucked already folded legs, a wreck's discharge used live visor art, ghost mode kept the legs, and wrecks fell through water as if it were air.
+
+**Change.** Sample and reuse a support plane per boot, bank the sole and solve seat height before the two leg chains. A duck jump gathers the heels below the raised seat. Crashes only show Xs or a broken trace. The translucent ghost mesh uses the six unused leg joints for its tail. `doll ... interp water` opts CSQC robots into Box3D drag and one-fifth gravity for each submerged body. Check awake bodies on the main thread before handing off the batch; restore the original damping on exit. A hip crossing makes a burst in the existing particle pool. No mover, server, protocol or rigid-body plugin API change.
+
+**Verified.** Native Linux client, HL2 and UI plugins, NoDeploy, qcframes and generated rig tests. In an instrumented client on surf_pools, a 1:2 ramp gave 5.5 and 10.5 units of idle clearance across the slope with the old pose, zero to two decimals with the new one. A drop through the same pool took about 0.8 s for the first 120 submerged units against 0.28 s without drag. One splash; observed only X and zig-zag groups through settling with effects on, Xs at both final faults with them off. Software GL on surf_666 showed the duck jump and two different ghost tail poses. Not a Windows, multiplayer or all-map test.
+
 ## Patch 2397 — Recent history retries after service interruptions (menu/client QC)
 
 **Problem.** A server without recent history treats a feed request as a board without a map (HTTP 400), or a player's request as a normal profile. Refresh repeated the same failing request. The list stayed on the error even when the service came back.

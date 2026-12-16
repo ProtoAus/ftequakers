@@ -1400,6 +1400,35 @@ static qboolean QDECL World_Box3D_RagCreateBody(world_t *world, rbebody_t *bodyp
 }
 
 #ifdef STATIC_BOX3D
+// Opt-in CSQC dolls. Sample the actual rigid body centres so even a broken
+// limb can enter and leave independently. Don't overwrite velocity (or wake
+// a settled pile); the solver still handles spin, gravity and bottom contact.
+void Box3D_RagWater(world_t *world, rbebody_t *part, qboolean *submerged, float *drydamping)
+{
+	b3BodyId body;
+	b3Pos center;
+	vec3_t p;
+	qboolean wet;
+	if (world->rbe->RagCreateBody != World_Box3D_RagCreateBody || !part->body ||
+		!world->worldmodel || !world->worldmodel->funcs.PointContents)
+		return;
+	body = B3RAGBODY(part);
+	if (!b3Body_IsAwake(body))
+		return;
+	center = b3Body_GetPosition(body);
+	VectorSet(p, center.x, center.y, center.z);
+	if (!isfinite(p[0]) || !isfinite(p[1]) || !isfinite(p[2]))
+		return;
+	wet = (World_PointContentsWorldOnly(world, p) & FTECONTENTS_WATER) != 0;
+	if (*submerged == wet)
+		return;
+	if (wet)
+		*drydamping = b3Body_GetLinearDamping(body);
+	*submerged = wet;
+	b3Body_SetGravityScale(body, wet ? 0.2f : 1.0f);
+	b3Body_SetLinearDamping(body, *drydamping + (wet ? 3.6f : 0.0f));
+}
+
 // Only the small backing box requests custom filtering. The existing limb
 // bodies all carry their owner edict as an opaque ID. Do not dereference it:
 // broad phase and continuous collision can both run on a worker.
