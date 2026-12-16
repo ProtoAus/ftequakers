@@ -356,7 +356,7 @@ cvar_t r_cheapwaterstart					= CVARFD("r_cheapwaterstart", "0", CVAR_NOSAVE, "Se
 cvar_t r_cheapwaterend						= CVARFD("r_cheapwaterend", "0", CVAR_NOSAVE, "Set by the game; leave it alone. Distance beyond which the map's distant water is drawn cheaply.");
 cvar_t r_waterwalls						= CVARD ("r_waterwalls", "1", "How sloped or wall-like water gets reflections. 1 shares the main water's picture (faster), 0 draws separate ones for each.");
 cvar_t r_capturelog						= CVARD ("r_capturelog", "0", "Debug: prints water reflection and refraction choices for this many frames.");
-cvar_t r_nearestsort						= CVARD ("r_nearestsort", "1", "How glass and other screen-bending surfaces are ordered. 1 like Source (faster), 0 older order. OpenGL only.");
+cvar_t r_nearestsort						= CVARD ("r_nearestsort", "1", "How glass and other screen-bending surfaces are ordered. 1 like Source (faster), 0 older order.");
 cvar_t r_alphacoverage					= CVARFD ("r_alphacoverage", "1", CVAR_ARCHIVE, "Smooths the edges of cut-out textures like leaves and fences when multisampling is on. 0 off, 1 on. Source maps.");
 cvar_t r_reflectmultisample			= CVARFD ("r_reflectmultisample", "-1", CVAR_ARCHIVE, "Anti-aliasing level for water and glass reflections. -1 same as vid_multisample, 0 none.");
 cvar_t r_capturewarm					= CVARFD ("r_capturewarm", "1", CVAR_ARCHIVE, "Prepares water reflection images while a map loads to avoid a hitch when water first appears. 0 off, 1 on.");
@@ -746,7 +746,7 @@ cvar_t r_stains								= CVARFC("r_stains", IFMINIMAL("0","0"),
 cvar_t r_renderscale						= CVARFD("r_renderscale", "1", CVAR_ARCHIVE, "Provides a way to enable subsampling or super-sampling");
 cvar_t r_fxaa								= CVARFD("r_fxaa", "0", CVAR_ARCHIVE, "Runs a post-procesing pass to strip the jaggies.");
 //FTESurf Patch 2183: temporal anti-aliasing (OpenGL)
-cvar_t r_taa								= CVARFD("r_taa", "0", CVAR_ARCHIVE, "Temporal anti-aliasing: smooths edges and shimmer by blending frames. 0 off, 1 on. OpenGL only; replaces FXAA.");
+cvar_t r_taa								= CVARFD("r_taa", "0", CVAR_ARCHIVE, "Temporal anti-aliasing: smooths edges and shimmer by blending frames. 0 off, 1 on. Replaces FXAA.");
 cvar_t r_taa_blend							= CVARFD("r_taa_blend", "0.1", CVAR_ARCHIVE, "How much of the newest frame r_taa uses, 0.02 to 1. Lower is smoother but slower to react.");
 cvar_t r_taa_sharpen						= CVARFD("r_taa_sharpen", "0", CVAR_ARCHIVE, "Restores detail softened by r_taa, from 0 (none) to 1 (most).");
 cvar_t r_taa_clip							= CVARFD("r_taa_clip", "1.25", CVAR_ARCHIVE, "How far old frames may differ from the new one in r_taa. Lower means less ghosting but more flicker.");

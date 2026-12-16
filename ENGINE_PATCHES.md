@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2389 — r_taa and r_nearestsort no longer say "OpenGL only" (client)
+
+**Problem.** Both cvar descriptions still said OpenGL only, but Vulkan has run r_taa since P2203 (it replaces FXAA there too, `vk_init.c` taaview) and reads r_nearestsort in `vk_backend.c`. VULKAN-PLAN.md item 4.5.
+
+**Change.** Drop "OpenGL only" from both descriptions in `client/renderer.c`. No behaviour change.
+
+**Verified.** Linux client build; both strings checked against the Vulkan code paths named above.
+
 ## Patch 2388 — Vulkan world warm-up prepares what fogged and sunlit views draw (client)
 
 **Problem.** P2363's default (`vk_source_world_warm 1`) prepared only unfogged world pipelines. Fogged maps draw the fog permutation, and with the Source sun pass on, opaque lightmapped and transition surfaces draw through their `_propsun` program. On bhop_canals, surf_boreas and ahop_coast (all fogged) none of the prepared pipelines was used at spawn, and the sun variants (~190 ms each to compile cold on NVIDIA) still compiled on first sight.
