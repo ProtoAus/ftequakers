@@ -568,7 +568,7 @@ enum imageflags
 	IF_NEAREST			= 1<<2,		//force nearest
 	IF_LINEAR			= 1<<3,		//force linear
 	IF_UIPIC			= 1<<4,		//subject to texturemode2d
-	//IF_DEPTHCMD		= 1<<5,		//Reserved for d3d11
+	IF_LDRCUBEFALLBACK	= 1<<5,		//Source: float replacement for a black baked cube under LDR lighting (distinct image cache entry)
 	IF_SRGB				= 1<<6,		//texture data is srgb (read-as-linear)
 	/*WARNING: If the above are changed, be sure to change shader pass flags*/
 

@@ -14999,7 +14999,7 @@ image_t *Image_TextureIsValid(qintptr_t address)
 image_t *Image_FindTexture(const char *identifier, const char *subdir, unsigned int flags)
 {
 	image_t *tex;
-	unsigned int matchflags = IF_CLAMP|IF_PALETTIZE|IF_PREMULTIPLYALPHA;
+	unsigned int matchflags = IF_CLAMP|IF_PALETTIZE|IF_PREMULTIPLYALPHA|IF_LDRCUBEFALLBACK;
 	// ANY is a request-side wildcard; a loading ANY object cannot satisfy a
 	// concrete request until its upload has resolved the actual target type.
 	if ((flags & IF_TEXTYPEMASK) != IF_TEXTYPE_ANY)

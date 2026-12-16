@@ -955,7 +955,8 @@ static void BindTexture(unsigned int tu, const texid_t id)
 		shaderstate.textureschanged = true;
 		shaderstate.pendingtextures[tu] = view;
 		if (id)
-			shaderstate.texflags[tu] = id->flags&SHADER_PASS_IMAGE_FLAGS_D3D11;
+			// Bit 5 means depth compare only on a shader pass, not on a fallback cube image.
+			shaderstate.texflags[tu] = id->flags & (SHADER_PASS_IMAGE_FLAGS_D3D11 & ~IF_LDRCUBEFALLBACK);
 	}
 }
 

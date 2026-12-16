@@ -3613,6 +3613,12 @@ static void Shader_ReflectCube(parsestate_t *ps, const char **ptr)
 {
 	char *token = Shader_ParseSensString(ptr);
 	unsigned int flags = Shader_SetImageFlags (ps, ps->pass, &token, IF_TEXTYPE_CUBE);
+	// Named Source probes must request the same image variant as VBSP_LoadCubemaps.
+	if (!Q_strnicmp(token, "$ldrcube:", 9))
+	{
+		token += 9;
+		flags |= IF_LDRCUBEFALLBACK;
+	}
 	//FTESurf Patch 268 B: the sentinel spelling.  `reflectcube "$envcubemap"` means
 	//"reflect whatever baked cubemap the BATCH carries" -- the hl2 plugin emits it
 	//for a literal $envmap "env_cubemap", which names no file.  Without this the

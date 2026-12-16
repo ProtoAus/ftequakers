@@ -128,8 +128,8 @@ static uploadfmt_t ImageVTF_VtfToFTE(fmtfmt_t f, unsigned int vtfflags)
 }
 
 //FTESurf Patch 887: half float in, half float out, every bit pattern once (VTF_Init).
-static unsigned short vtf_lin2srgb[65536];
-static cvar_t *vtf_vid_srgb;
+static unsigned short vtf_lin2srgb[65536], vtf_quarter[65536];
+static cvar_t *vtf_vid_srgb, *hl2_envmap_hdrfallback;
 static float VTF_HalfToFloat(unsigned int h)
 {
 	unsigned int e = (h >> 10) & 31, m = h & 1023;
@@ -709,12 +709,20 @@ struct pendingtextureinfo *Image_ReadVTFFile(unsigned int flags, const char *fna
 	//vid_srgb 1/2 (and -1) encode in the framebuffer instead, so they keep the linear texels.
 	//FTESurf Patch 1758: a float HDR sky face (the sky loader's IF_HDRDECOMPRESS) is linear light
 	//too and the sky draws it straight into the same framebuffer, so it is encoded the same way.
-	if (mips && (mips->type == PTI_CUBE || (flags & IF_HDRDECOMPRESS)) && vmffmt == VMF_RGBA16F &&
-		!(vtf_vid_srgb && vtf_vid_srgb->ival))
+	if (mips && (mips->type == PTI_CUBE || (flags & IF_HDRDECOMPRESS)) && vmffmt == VMF_RGBA16F)
 	{
 		unsigned int m;
 		size_t p, n;
-		for (m = 0; m < mips->mipcount; m++)
+		qboolean encode = !(vtf_vid_srgb && vtf_vid_srgb->ival);
+		float scale = 1;
+		// P2402: compensate only a black LDR probe replaced by its HDR bake. Apply in
+		// linear light, before gamma encoding, for every face and mip on both backends.
+		if (mips->type == PTI_CUBE && (flags & IF_LDRCUBEFALLBACK) && hl2_envmap_hdrfallback)
+		{
+			scale = bound(0, hl2_envmap_hdrfallback->value, 1);
+			Con_DPrintf("%s: LDR cubemap fallback scale %g\n", fname, scale);
+		}
+		for (m = 0; (encode || scale != 1) && m < mips->mipcount; m++)
 		{
 			qbyte *px = mips->mip[m].data;
 			if (!px)
@@ -722,15 +730,23 @@ struct pendingtextureinfo *Image_ReadVTFFile(unsigned int flags, const char *fna
 			n = mips->mip[m].datasize / 8;	//RGBA, two bytes a channel; alpha untouched
 			for (p = 0; p < n; p++, px += 8)
 			{
-				unsigned short r = vtf_lin2srgb[px[0] | (px[1]<<8)];
-				unsigned short g = vtf_lin2srgb[px[2] | (px[3]<<8)];
-				unsigned short b = vtf_lin2srgb[px[4] | (px[5]<<8)];
-				px[0] = r & 0xff;	px[1] = r >> 8;
-				px[2] = g & 0xff;	px[3] = g >> 8;
-				px[4] = b & 0xff;	px[5] = b >> 8;
+				unsigned int c;
+				for (c = 0; c < 6; c += 2)
+				{
+					unsigned short h = px[c] | (px[c+1]<<8);
+					if (scale == 0.25f)
+						h = vtf_quarter[h];
+					else if (scale != 1)
+						h = VTF_FloatToHalf(VTF_HalfToFloat(h) * scale);
+					if (encode)
+						h = vtf_lin2srgb[h];
+					px[c] = h & 0xff;
+					px[c+1] = h >> 8;
+				}
 			}
 		}
-		Con_DPrintf("%s: linear float %s encoded to sRGB (Patch 887/1758)\n", fname, (mips->type == PTI_CUBE) ? "cubemap" : "sky face");
+		if (encode)
+			Con_DPrintf("%s: linear float %s encoded to sRGB (Patch 887/1758)\n", fname, (mips->type == PTI_CUBE) ? "cubemap" : "sky face");
 	}
 
 	/*
@@ -861,9 +877,18 @@ qboolean VTF_Init(void)
 		return false;
 	//Patch 887: built here, before any loader thread can read it.
 	for (h = 0; h < 65536; h++)
-		vtf_lin2srgb[h] = VTF_FloatToHalf(VTF_SRGBEncode(VTF_HalfToFloat(h)));
+	{
+		float linear = VTF_HalfToFloat(h);
+		vtf_lin2srgb[h] = VTF_FloatToHalf(VTF_SRGBEncode(linear));
+		// Keep the default off the per-texel float conversion path (22M channels on Olivia).
+		vtf_quarter[h] = VTF_FloatToHalf(linear * 0.25f);
+	}
 	if (cvarfuncs)
+	{
 		vtf_vid_srgb = cvarfuncs->GetNVFDG("vid_srgb", "0", 0, NULL, NULL);
+		hl2_envmap_hdrfallback = cvarfuncs->GetNVFDG("hl2_envmap_hdrfallback", "0.25", CVAR_ARCHIVE|CVAR_RENDERERLATCH,
+			"Strength of HDR reflections substituted for black cubemaps on LDR-lit Source maps. 0 off, 1 original strength. Apply with vid_reload.", "Map Cvar Options");
+	}
 	return plugfuncs->ExportInterface(plugimageloaderfuncs_name, &vtffuncs, sizeof(vtffuncs));
 }
 

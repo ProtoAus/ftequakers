@@ -1769,6 +1769,7 @@ the default cubemap at 0.6. 147 HL2 and 9 CS:S materials carry these blocks (mos
 Returns 0..2 (lower wins) or -1.
 */
 qboolean vmt_hdrmap = true;	//Source enables HDR only on a map with HDR lighting; mod_vbsp.c sets it from usehdr
+qboolean vmt_ldrprobes;	//P2402: set alongside vmt_hdrmap before resolving named cubemaps
 static int VMT_FallbackRank(const char *type, const char *key)
 {
 	static const char *suffix[3] = {"hdr_dx9", "hdr", "dx9"};
@@ -3301,7 +3302,7 @@ static void VMT_NoSnow(const vmtstate_t *st, char *progargs, size_t size)
   cubemap build makes -- the literal env_cubemap, and the names vbsp patches in for it: maps/<map>/c<x>_<y>_<z> and
   maps/<map>/cubemapdefault (".vtf" / ".hdr" optional). A map compiled without buildcubemaps ships vbsp's stand-in for
   all of them, a bright sky picture (surf_fruits: average ~200/255), and every such surface mirrors it at full tint.*/
-static qboolean VMT_EnvmapBuildDependent(const char *e)
+static qboolean VMT_EnvmapBuildDependent(const char *e, qboolean include_default)
 {
 	const char *b;
 	int n = 0;
@@ -3312,7 +3313,7 @@ static qboolean VMT_EnvmapBuildDependent(const char *e)
 	b = strrchr(e, '/');
 	b = b ? b + 1 : e;
 	if (!Q_strncasecmp(b, "cubemapdefault", 14))
-		return !b[14] || b[14] == '.';
+		return include_default && (!b[14] || b[14] == '.');
 	if (*b != 'c' && *b != 'C')
 		return false;
 	for (b++; ; b++)
@@ -3604,7 +3605,7 @@ static void Shader_GenerateFromVMT(parsestate_t *ps, vmtstate_t *st, const char 
 			//FTESurf Patch 2320: a cube that exists only once the mapper builds cubemaps. On a map that never did,
 			//the shaders scale it by hl2_envmap_unbuilt (read at draw time, so a material shared with a map that
 			//did build its cubemaps stays at full strength there).
-			if (VMT_EnvmapBuildDependent(st->envmap) && strlen(progargs) + 12 < sizeof(progargs))
+			if (VMT_EnvmapBuildDependent(st->envmap, true) && strlen(progargs) + 12 < sizeof(progargs))
 				Q_strlcat(progargs, "#ENVDEFAULT", sizeof(progargs));
 		}
 	}
@@ -5948,6 +5949,7 @@ static void Shader_GenerateFromVMT(parsestate_t *ps, vmtstate_t *st, const char 
 		and a second only when the first misses.
 		*/
 		char cube[MAX_QPATH], hdr[MAX_QPATH];
+		const char *variant = "";
 		const char *pfx = strcmp(st->envmap, "materials/")?"materials/":"";
 		Q_snprintfz(cube, sizeof(cube), "%s%s.vtf", pfx, st->envmap);
 		Q_snprintfz(hdr, sizeof(hdr), "%s%s.hdr.vtf", pfx, st->envmap);
@@ -5955,6 +5957,9 @@ static void Shader_GenerateFromVMT(parsestate_t *ps, vmtstate_t *st, const char 
 		{	//FTESurf Patch 1771: a map's named cubemap whose LDR file is VBSP's black placeholder and whose .hdr.vtf holds the
 			//bake (bhop_canals: all 412 .vtf black) -- Patch 1559's rule for the nearest cubemap, here for the 830 patched
 			//materials that name theirs, so the windows reflect the sky
+			// Only a rescued map bake, not an authored HDR texture or a missing LDR file.
+			if (vmt_ldrprobes && VMT_EnvmapBuildDependent(st->envmap, false))
+				variant = "$ldrcube:";
 			vmt_stat_hdrenvmap++;
 			Q_strlcpy(cube, hdr, sizeof(cube));
 		}
@@ -5969,7 +5974,7 @@ static void Shader_GenerateFromVMT(parsestate_t *ps, vmtstate_t *st, const char 
 				Q_strlcpy(cube, hdr, sizeof(cube));
 			}
 		}
-		Q_strlcatfz(script, &offset, sizeof(script),	"\treflectcube \"%s\"\n", cube);
+		Q_strlcatfz(script, &offset, sizeof(script),	"\treflectcube \"%s%s\"\n", variant, cube);
 	}
 	/*
 	FTESurf Patch 268 B: the literal $envmap "env_cubemap" -- the sentinel.

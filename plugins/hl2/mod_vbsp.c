@@ -141,6 +141,7 @@ extern int vmt_stat_unparsed;	//FTESurf Patch 181, found but would not parse -- 
 extern char vmt_stat_unparsed_name[VMT_MISSING_LIST][MAX_QPATH];
 void Mat_VMT_ResetStats (void);
 extern qboolean vmt_hdrmap;	//FTESurf Patch 2308, mat_vmt.c
+extern qboolean vmt_ldrprobes;	//P2402: baked probes with LDR lighting (not unlit or cubemapdefault)
 int Mat_VMT_ReportUnsupported(void);
 extern cvar_t *hl2_water, *hl2_waterlod, *hl2_refract, *hl2_translucent;
 cvar_t *vk_source_effects_active;
@@ -15972,6 +15973,7 @@ static void VBSP_LoadCubemaps (model_t *mod, qbyte *mod_base, vlump_t *l)
 		out = plugfuncs->GMalloc(&mod->memgroup, sizeof(*out)*count);
 		for (i = 0; i < count; i++)
 		{
+			unsigned int flags = IF_TEXTYPE_CUBE|IF_LINEAR|IF_NOREPLACE;
 			out[i].origin[0] = LittleLong(in[i].origin[0]);
 			out[i].origin[1] = LittleLong(in[i].origin[1]);
 			out[i].origin[2] = LittleLong(in[i].origin[2]);
@@ -15990,12 +15992,14 @@ static void VBSP_LoadCubemaps (model_t *mod, qbyte *mod_base, vlump_t *l)
 				if (VBSP_CubeIsFloat(hdrname))
 				{
 					Q_strlcpy(imagename, hdrname, sizeof(imagename));
+					if (vmt_ldrprobes)
+						flags |= IF_LDRCUBEFALLBACK;
 					cube_stat_hdr++;
 				}
 			}
 			else if (!filefuncs->LocateFile(imagename, FSLF_IFFOUND, NULL))
 				cube_stat_missing++;
-			out[i].image = modfuncs->GetTexture(imagename, NULL, IF_TEXTYPE_CUBE|IF_LINEAR|IF_NOREPLACE, NULL, NULL, 0, 0, PTI_INVALID);
+			out[i].image = modfuncs->GetTexture(imagename, NULL, flags, NULL, NULL, 0, 0, PTI_INVALID);
 		}
 		mod->envmaps = out;
 		mod->numenvmaps = count;
@@ -16136,6 +16140,7 @@ static qboolean VBSP_LoadModel(model_t *mod, qbyte *mod_base, size_t filelen, ch
 		//VBSP_LoadLighting's own choice, verbatim, and the one the leaf ambient cube must agree with.
 		usehdr = lit_hdr && !(hl2_favour_ldr->ival && lit_ldr);
 		vmt_hdrmap = usehdr;	//FTESurf Patch 2308: the materials' hdr?/ldr? keys and _hdr_dx9 blocks follow it
+		vmt_ldrprobes = !usehdr && lit_ldr && VBSP_LumpRealLen(mod_base, filelen, &header.lumps[VLUMP_CUBEMAPS]);
 		if (usehdr)
 			mod->engineflags |= MDLF_SOURCEHDR;	//FTESurf Patch 1764: Source runs its auto-exposure on this lighting
 		//VBSP_LoadLeafLight's FIRST branch, verbatim.  Only when this is true is the LDR half dead.
