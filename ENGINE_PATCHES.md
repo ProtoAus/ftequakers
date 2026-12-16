@@ -1,5 +1,12 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2409 — Private Source puzzle rooms (engine and server QC)
+
+- A server advertising `*puzzle_slots` lets SSQC give selected entities a `puzzle_slot` (one-based player edict number). Zero stays shared. Filter snapshots before PVS and CSQC emission, movement candidates before the physent budget, area-grid trigger contacts before the result cap, and traces, pushes and rotations before collision. This supplements the existing dimension checks. `puzzle_view` selects another room for a held spectator's snapshot without moving the spectator's body into it. A shared split-screen snapshot cannot represent multiple rooms: decline extra seats in private mode, or keep shared play if a split group is already connected at map change.
+- `stopsound` optionally accepts SOUNDFLAG_UNICAST like `sound`; tracked spectators use one-based target slots. QC sends per-viewer lamp styles and addresses the owner and followers for ambient sound. No new client wire format. Full rebuild required for the two extended edict fields. Existing server binaries keep the P2404 shared-room behavior.
+- First opt-in: the reviewed surf_lodypreview revision. `sv_puzzle.qc` stores inert brush/point templates, reuses live edicts on a restart, shares immutable output rows, and cancels delayed inputs on reset and disconnect. `sv_lody.qc` selects the mutable graph, links private train resets and restores initial FX states. No map edits or per-player BSP copies. Other maps remain shared.
+- Dedicated local server plus two separate clients: verified independent player rides and lamp/portal timing, doors, boiler damage and glass, staggered train hits, watching, and slot reuse. See `tools/p2409rooms.py` in WOS. This is not a claim about a full public lobby's capacity or support for arbitrary Source maps.
+
 ## Patch 2407 — Friends links, history tables and map discovery (menu/client QC only)
 
 **Problem.** Friends was missing from the main-menu profile. Buttons dominated player rows; multi-line recent activity made comparison difficult. The map browser showed credits and course information but searched only titles and could not filter by course type.

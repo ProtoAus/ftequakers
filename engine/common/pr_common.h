@@ -42,6 +42,15 @@ struct wedict_s
 	/*the above is shared with ssqc*/
 };
 
+// P2409: an opt-in second filter, not an alternative to dimension masks.
+// A private brush can only affect its player (or another of that player's
+// puzzle entities). The world, players and ordinary scenery keep slot zero.
+static inline int World_PuzzleAllows(const struct wedict_s *part, const struct wedict_s *actor)
+{
+	return !part->xv->puzzle_slot || (actor && part->xv->puzzle_slot ==
+		(actor->xv->puzzle_slot ? actor->xv->puzzle_slot : actor->entnum));
+}
+
 #define G_PROG G_FLOAT
 
 //the checkextension system asks for a name for the extension.

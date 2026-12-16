@@ -498,7 +498,7 @@ void World_TouchLinks (world_t *w, wedict_t *ent, areanode_t *node)
 			break;
 		next = l->next;
 		touch = EDICT_FROM_AREA(l);
-		if (touch == ent)
+		if (touch == ent || !World_PuzzleAllows(touch, ent))
 			continue;
 
 		if (!touch->v->touch || !SOLID_ISTRIGGER(touch->v->solid))
@@ -1536,7 +1536,7 @@ static trace_t World_ClipMoveToEntity (world_t *w, wedict_t *ent, vec3_t eorg, v
 SV_AreaEdicts
 ================
 */
-int World_AreaEdicts (world_t *w, vec3_t mins, vec3_t maxs, wedict_t **list, int maxcount, int areatype)
+static int World_AreaForActor (world_t *w, vec3_t mins, vec3_t maxs, wedict_t **list, int maxcount, int areatype, wedict_t *actor)
 {
 	wedict_t *check;
 	areagridlink_t *start, *l;
@@ -1573,6 +1573,10 @@ int World_AreaEdicts (world_t *w, vec3_t mins, vec3_t maxs, wedict_t **list, int
 		|| check->v->absmax[2] < mins[2])
 			continue;		// not touching
 
+		// Foreign copies may overlap exactly. Do not let them exhaust the
+		// bounded result buffer before we see the owner's own trigger.
+		if (actor && !World_PuzzleAllows(check, actor))
+			continue;
 		if (count == maxcount)
 		{
 			Con_DPrintf ("World_AreaEdicts: MAXCOUNT\n");
@@ -1614,6 +1618,8 @@ int World_AreaEdicts (world_t *w, vec3_t mins, vec3_t maxs, wedict_t **list, int
 				|| check->v->absmax[2] < mins[2])
 					continue;		// not touching
 
+				if (actor && !World_PuzzleAllows(check, actor))
+					continue;
 				if (count == maxcount)
 				{
 					Con_Printf ("World_AreaEdicts: MAXCOUNT\n");
@@ -1626,6 +1632,11 @@ int World_AreaEdicts (world_t *w, vec3_t mins, vec3_t maxs, wedict_t **list, int
 		}
 	}
 	return count;
+}
+
+int World_AreaEdicts (world_t *w, vec3_t mins, vec3_t maxs, wedict_t **list, int maxcount, int areatype)
+{
+	return World_AreaForActor(w, mins, maxs, list, maxcount, areatype, NULL);
 }
 
 /* Patch 1467: World_AreaEdicts for a tas_rollout_batch worker: the same edicts in the same order, each visit kept
@@ -2059,7 +2070,7 @@ static void World_ClipToEverything (world_t *w, moveclip_t *clip)
 		if ((touch->v->solid == SOLID_TRIGGER||touch->v->solid == SOLID_BSPTRIGGER) && !((int)touch->v->flags & FL_FINDABLE_NONSOLID))
 			continue;
 
-		if (touch == clip->passedict)
+		if (touch == clip->passedict || !World_PuzzleAllows(touch, clip->passedict))
 			continue;
 
 		if (clip->type & MOVE_NOMONSTERS && touch->v->solid != SOLID_BSP)
@@ -2153,7 +2164,7 @@ void World_TouchAllLinks (world_t *w, wedict_t *ent)
 {
 	wedict_t *touchedicts[2048], *touch;
 	int num, solid;
-	num = World_AreaEdicts(w, ent->v->absmin, ent->v->absmax, touchedicts, countof(touchedicts), AREA_TRIGGER);
+	num = World_AreaForActor(w, ent->v->absmin, ent->v->absmax, touchedicts, countof(touchedicts), AREA_TRIGGER, ent);
 	while (num-- > 0)
 	{
 		touch = touchedicts[num];
@@ -2164,7 +2175,7 @@ void World_TouchAllLinks (world_t *w, wedict_t *ent)
 		solid =touch->v->solid;
 		if (!touch->v->touch || (solid!= SOLID_TRIGGER && solid!= SOLID_BSPTRIGGER))
 			continue;
-		if (touch == ent)
+		if (touch == ent || !World_PuzzleAllows(touch, ent))
 			continue;
 
 		if (ent->v->absmin[0] > touch->v->absmax[0]
@@ -2208,11 +2219,11 @@ wedict_t *World_TriggerAt (world_t *w, wedict_t *ent, vec3_t org, vec3_t mins, v
 		amin[i] = org[i] + mins[i] - 1;
 		amax[i] = org[i] + maxs[i] + 1;
 	}
-	num = World_AreaEdicts(w, amin, amax, touchedicts, countof(touchedicts), AREA_TRIGGER);
+	num = World_AreaForActor(w, amin, amax, touchedicts, countof(touchedicts), AREA_TRIGGER, ent);
 	while (num-- > 0)
 	{
 		touch = touchedicts[num];
-		if (ED_ISFREE(touch) || touch == ent)
+		if (ED_ISFREE(touch) || touch == ent || !World_PuzzleAllows(touch, ent))
 			continue;
 		solid = touch->v->solid;
 		if ((!touch->v->touch && !anytrigger) || (solid != SOLID_TRIGGER && solid != SOLID_BSPTRIGGER))
@@ -2254,7 +2265,7 @@ wedict_t *World_TriggerAtLocal (world_t *w, wedict_t *ent, vec3_t org, vec3_t mi
 	while (num-- > 0)
 	{
 		touch = touchedicts[num];
-		if (ED_ISFREE(touch) || touch == ent)
+		if (ED_ISFREE(touch) || touch == ent || !World_PuzzleAllows(touch, ent))
 			continue;
 		solid = touch->v->solid;
 		if ((!touch->v->touch && !anytrigger) || (solid != SOLID_TRIGGER && solid != SOLID_BSPTRIGGER))
@@ -2292,7 +2303,7 @@ int World_TriggerTouches (world_t *w, wedict_t *ent, wedict_t *touch, vec3_t org
 {
 	vec3_t amin, amax;
 	int solid, i;
-	if (ED_ISFREE(touch) || touch == ent)
+	if (ED_ISFREE(touch) || touch == ent || !World_PuzzleAllows(touch, ent))
 		return 0;
 	solid = touch->v->solid;
 	if ((!touch->v->touch && !anytrigger) || (solid != SOLID_TRIGGER && solid != SOLID_BSPTRIGGER))
@@ -2357,7 +2368,7 @@ static void World_ClipToLinks (world_t *w, areagridlink_t *node, moveclip_t *cli
 
 		if (touch->v->solid == SOLID_NOT)
 			continue;
-		if (touch == clip->passedict)
+		if (touch == clip->passedict || !World_PuzzleAllows(touch, clip->passedict))
 			continue;
 
 		/*if its a trigger, we only clip against it if the flags are aligned*/
@@ -2549,7 +2560,7 @@ static void World_ClipToEdictCounted (world_t *w, wedict_t *touch, moveclip_t *c
 
 	if (touch->v->solid == SOLID_NOT)
 		return;
-	if (touch == clip->passedict)
+	if (touch == clip->passedict || !World_PuzzleAllows(touch, clip->passedict))
 		return;
 	if (SOLID_ISTRIGGER(touch->v->solid))
 	{
@@ -3056,7 +3067,7 @@ static void World_ClipToLinks (world_t *w, areanode_t *node, moveclip_t *clip)
 		touch = EDICT_FROM_AREA(l);
 		if (touch->v->solid == SOLID_NOT)
 			continue;
-		if (touch == clip->passedict)
+		if (touch == clip->passedict || !World_PuzzleAllows(touch, clip->passedict))
 			continue;
 
 		/*if its a trigger, we only clip against it if the flags are aligned*/
@@ -3709,7 +3720,7 @@ trace_t World_Move (world_t *w, vec3_t start, vec3_t mins, vec3_t maxs, vec3_t e
 				touch = (wedict_t*)EDICT_NUM_PB(w->progs, i+1);
 				if (touch->v->solid == SOLID_NOT)
 					continue;
-				if (touch == clip.passedict)
+				if (touch == clip.passedict || !World_PuzzleAllows(touch, clip.passedict))
 					continue;
 				if (SOLID_ISTRIGGER(touch->v->solid))
 				{

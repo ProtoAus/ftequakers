@@ -1007,7 +1007,7 @@ void SV_MulticastCB(vec3_t origin, multicast_t to, const char *reliableinfokey, 
 			{
 				if (oneclient != split)
 				{
-					if (andspecs && split->spectator && split->spec_track >= 0 && oneclient == &svs.clients[split->spec_track])
+					if (andspecs && split->spectator && split->spec_track > 0 && oneclient == &svs.clients[split->spec_track - 1])
 						;
 					else
 						continue;

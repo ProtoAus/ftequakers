@@ -8402,6 +8402,9 @@ static qboolean AddPmovePhysent(world_t *w, wedict_t *player, wedict_t *check, q
 	physent_t	*pe;
 	int			solid = contact ? SOLID_PORTAL : check->v->solid;
 	enum q1contents_e			q1contents;
+	// Reject foreign copies before they consume a prediction slot.
+	if (!World_PuzzleAllows(check, player))
+		return true;
 	if (pmove.numphysent == MAX_PHYSENTS)
 		return false;
 	pe = &pmove.physents[pmove.numphysent];

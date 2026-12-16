@@ -4128,6 +4128,12 @@ void SV_Snapshot_BuildQ1(client_t *client, packet_entities_t *pack, pvscamera_t 
 		if (ED_ISFREE(ent))
 			continue;
 
+		// Before PVS, CSQC and solid packet entities: the remote client must
+		// predict only the geometry in the room it is currently watching.
+		if (ent->xv->puzzle_slot && (!clent || ent->xv->puzzle_slot !=
+			(clent->xv->puzzle_view ? clent->xv->puzzle_view : clent->entnum)))
+			continue;
+
 		if (ent->xv->customizeentityforclient)
 		{
 			pr_global_struct->self = EDICT_TO_PROG(svprogfuncs, ent);

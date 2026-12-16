@@ -2510,6 +2510,13 @@ client_t *SV_AddSplit(client_t *controller, char *info, int id)
 //		return NULL;	//protocol limit on stats.
 	if (curclients >= MAX_SPLITS)
 		return NULL;
+	// A split group shares one prediction list, so cannot have two different
+	// solid lifts in the same place. This applies to local dynamic seats too.
+	if (atoi(InfoBuf_ValueForKey(&svs.info, "fs_puzzles")))
+	{
+		SV_ClientPrintf(controller, PRINT_HIGH, "Private puzzle rooms require separate game connections.\n");
+		return NULL;
+	}
 	//only allow splitscreen if its explicitly allowed. unless its the local client in which case its always allowed.
 	//wouldn't it be awesome if we could always allow it for spectators? the join command makes that awkward, though I suppose we could just drop the extras in that case.
 	if (!sv_allow_splitscreen.ival && controller->netchan.remote_address.type != NA_LOOPBACK)
@@ -3457,7 +3464,8 @@ void SV_DoDirectConnect(svconnectinfo_t *fte_restrict info)
 	}
 
 	//only advertise PEXT_SPLITSCREEN when splitscreen is allowed, to avoid spam. this might mean people need to reconnect after its enabled. oh well.
-	if (!sv_allow_splitscreen.ival && newcl->netchan.remote_address.type != NA_LOOPBACK)
+	if ((!sv_allow_splitscreen.ival && newcl->netchan.remote_address.type != NA_LOOPBACK) ||
+	    atoi(InfoBuf_ValueForKey(&svs.info, "fs_puzzles")))
 		newcl->fteprotocolextensions &= ~PEXT_SPLITSCREEN;
 	newcl->controller = NULL;
 

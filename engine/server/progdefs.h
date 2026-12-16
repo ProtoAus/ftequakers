@@ -321,6 +321,8 @@ and the extension fields are added on the end and can have extra vm-specific stu
 	comfieldfloat(light_lev,"This is the radius of an entity's light. This is not normally used by the engine, but is used for realtime lights (ones that are enabled with the pflags field).")\
 	comfieldfloat(style,"Used by the light util to decide how an entity's light should animate. On an entity with pflags set, this also affects realtime lights.")\
 	comfieldfloat(pflags,"Realtime lighting flags")	\
+	comfieldfloat(puzzle_slot,"Nonzero on a private map entity: only this player slot can touch, trace or ride it.")\
+	comfieldfloat(puzzle_view,"Optional spectator snapshot slot. Never changes the viewer's physical slot.")\
 	HALFLIFEMODEL_FIELDS
 
 #ifdef HEXEN2

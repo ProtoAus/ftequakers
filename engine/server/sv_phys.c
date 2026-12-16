@@ -917,7 +917,7 @@ static qboolean WPhys_PushAngles (world_t *w, wedict_t *pusher, vec3_t move, vec
 	for (e = 1; e < w->num_edicts; e++)
 	{
 		check = WEDICT_NUM_PB(w->progs, e);
-		if (ED_ISFREE(check))
+		if (ED_ISFREE(check) || !World_PuzzleAllows(pusher, check) || !World_PuzzleAllows(check, pusher))
 			continue;
 
 		if (check->v->movetype == MOVETYPE_PUSH
@@ -1128,7 +1128,7 @@ qboolean WPhys_Push (world_t *w, wedict_t *pusher, vec3_t move, vec3_t amove)
 	for (e=1 ; e<w->num_edicts ; e++)
 	{
 		check = WEDICT_NUM_PB(w->progs, e);
-		if (ED_ISFREE(check))
+		if (ED_ISFREE(check) || !World_PuzzleAllows(pusher, check) || !World_PuzzleAllows(check, pusher))
 			continue;
 		if (check->v->movetype == MOVETYPE_PUSH
 		|| check->v->movetype == MOVETYPE_NONE

@@ -6650,6 +6650,19 @@ char *PF_infokey_Internal (int entnum, const char *key)
 		  accuses.  Reported as unknown, the check simply stays dormant per client
 		  and switches itself on as each one updates.
 		*/
+		else if (!strcmp(key, "*puzzle_slots"))
+		{
+			// One snapshot (and predicted world) per connection. Keep the
+			// shared-world fallback if a map change brought a split group.
+			int i;
+			value = "1";
+			for (i = 0; i < sv.allocated_client_slots; i++)
+				if (svs.clients[i].controlled)
+				{
+					value = "split";
+					break;
+				}
+		}
 		else if (!strcmp(key, "*mapcrc"))
 		{
 			value = ov;
@@ -9265,7 +9278,10 @@ static void QCBUILTIN PF_StopSound(pubprogfuncs_t *prinst, struct globalvars_s *
 	edict_t		*entity = G_EDICT(prinst, OFS_PARM0);
 	int			channel = G_FLOAT(OFS_PARM1);
 
-	SVQ1_StartSound (NULL, (wedict_t*)entity, channel, NULL, 1, 0, 0, 0, CF_SV_RELIABLE);
+	unsigned flags = CF_SV_RELIABLE;
+	if (prinst->callargc > 2 && ((int)G_FLOAT(OFS_PARM2) & CF_SV_UNICAST))
+		flags |= CF_SV_UNICAST;
+	SVQ1_StartSound (NULL, (wedict_t*)entity, channel, NULL, 1, 0, 0, 0, flags);
 }
 
 static void QCBUILTIN PF_RegisterTEnt(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
@@ -12179,7 +12195,7 @@ static BuiltinList_t BuiltinList[] = {				//nq	qw		h2		ebfs
 	{"precache_file4",	PF_precache_file,	0,		0,		103,	0},
 	{"dowhiteflash",	PF_h2whiteflash,	0,		0,		104,	0}, //localcmd("wf\n")
 	{"updatesoundpos",	PF_h2updatesoundpos,0,		0,		105,	0},
-	{"stopsound",		PF_StopSound,		0,		0,		106,	0,	D("void(entity ent, float channel)", "Terminates playback of sounds on the specified entity-channel. CHAN_AUTO should not be used.")},
+	{"stopsound",		PF_StopSound,		0,		0,		106,	0,	D("void(entity ent, float channel, optional float flags)", "Stop an entity channel other than CHAN_AUTO. SOUNDFLAG_UNICAST addresses msg_entity and its spectators.") },
 
 	//shanjaq's fork of uhexen2... listed here to avoid confusion with other builtins.
 	{"set_extra_flags",	PF_Ignore,			0,		0,		107,	0, D("void(string model, float flags)", "You should probably use .traileffectnum/r_effect instead."), true},
@@ -12189,7 +12205,7 @@ static BuiltinList_t BuiltinList[] = {				//nq	qw		h2		ebfs
 	{"precache_model5",	PF_precache_model,	0,		0,		116,	0},//please don't use...
 	{"precache_sound5",	PF_precache_sound,	0,		0,		117,	0},
 #else
-	{"stopsound",		PF_StopSound,		0,		0,		0,		0,	D("void(entity ent, float channel)", "Terminates playback of sounds on the specified entity-channel. CHAN_AUTO should not be used.")},
+	{"stopsound",		PF_StopSound,		0,		0,		0,		0,	D("void(entity ent, float channel, optional float flags)", "Stop an entity channel other than CHAN_AUTO. SOUNDFLAG_UNICAST addresses msg_entity and its spectators.") },
 #endif
 
 	{"tracebox",		PF_traceboxdp,		0,		0,		0,		90,	D("void(vector start, vector mins, vector maxs, vector end, float nomonsters, entity ent)", "Exactly like traceline, but a box instead of a uselessly thin point. Acceptable sizes are limited by bsp format, q1bsp has strict acceptable size values.")},
