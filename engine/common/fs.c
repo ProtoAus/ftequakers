@@ -3363,7 +3363,14 @@ static int FS_FLocateFilePurpose(const char *filename, unsigned int lflags, floc
 			else
 			{
 				const char *ext;
-				if (!css && !Q_strncasecmp(member, "v_pist_223.", 11)) ext = member + 10;
+				// P2412: mounted world props, not the first-person arm rigs.
+				// Keep the retail pack, suffix and pure-mode checks below.
+				if (css && !Q_strncasecmp(member, "w_knife_t.", 10)) ext = member + 9;
+				else if (css && !Q_strncasecmp(member, "w_pist_usp.", 11)) ext = member + 10;
+				else if (css && !Q_strncasecmp(member, "w_pist_glock18.", 15)) ext = member + 14;
+				else if (css && !Q_strncasecmp(member, "w_snip_scout.", 13)) ext = member + 12;
+				else if (!css && !Q_strncasecmp(member, "w_knife.", 8)) ext = member + 7;
+				else if (!css && !Q_strncasecmp(member, "v_pist_223.", 11)) ext = member + 10;
 				else if (!css && !Q_strncasecmp(member, "v_snip_ssg08.", 13)) ext = member + 12;
 				else if (!Q_strncasecmp(member, "v_pist_glock18.", 15)) ext = member + 14;
 				else goto fail;
@@ -3400,17 +3407,18 @@ static int FS_FLocateFilePurpose(const char *filename, unsigned int lflags, floc
 		{
 			const char *member = scope + 13;
 			static const char material[] = "models/weapons/v_models/v_portalgun/";
+			static const char held[] = "models/weapons/w_models/portalgun/";
 			const char *ext = COM_GetFileExtension(member, NULL);
 			int game = scope[11] - '1';
 			char asset[MAX_QPATH];
 			*asset = 0;
 			if (scope == filename + 6 && !Q_strncasecmp(filename, "models/", 7) &&
-				!Q_strncasecmp(member, "v_portalgun.", 12) &&
-				(!Q_strcasecmp(ext, ".mdl") || !Q_strcasecmp(ext, ".vvd") ||
-				 !Q_strcasecmp(member + 11, ".dx90.vtx") || !Q_strcasecmp(ext, ".ani")))
+				(!Q_strncasecmp(member, "v_portalgun.", 12) || !Q_strncasecmp(member, "w_portalgun.", 12)) &&
+				(!Q_strcasecmp(member + 11, ".mdl") || !Q_strcasecmp(member + 11, ".vvd") ||
+				 !Q_strcasecmp(member + 11, ".dx90.vtx") || !Q_strcasecmp(member + 11, ".ani")))
 				Q_snprintfz(asset, sizeof(asset), "models/weapons/%s", member);
 			else if (scope == filename + 9 && !Q_strncasecmp(filename, "materials/", 10) &&
-				!Q_strncasecmp(member, material, sizeof(material)-1) &&
+				(!Q_strncasecmp(member, material, sizeof(material)-1) || !Q_strncasecmp(member, held, sizeof(held)-1)) &&
 				(!Q_strcasecmp(ext, ".vmt") || !Q_strcasecmp(ext, ".vtf")))
 				Q_snprintfz(asset, sizeof(asset), "materials/%s", member);
 			else if (game == 1 && scope == filename + 5 && !Q_strncasecmp(filename, "sound/", 6) &&

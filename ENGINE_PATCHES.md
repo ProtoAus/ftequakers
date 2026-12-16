@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2412 — Flying robots and third-person gear (engine, HL2 plugin, client/server QC)
+
+**Problem.** The detached eye reset its pose clock every frame. Body shot events had no persistent carried item, and switching weapons could reuse the preceding shot serial. A slow listen host could expire an event before sending its first snapshot.
+
+**Change.** Filter travel for the arms and tail, with a breathing idle. Read seven world models through local Steam aliases, isolate the two portal material trees and expose the props in bind space rather than playing an arbitrary reference clip. No retail assets in the build. Solve the right wrist first and allow only the free left glove to brace. Publish cosmetic equip and reload state. Reuse the two-byte event with an independent serial, camera-specific sound, flashes and estimated wall FX. No new damage or ammo rules. See WOS tools/p2412-presentation.md for the SDK comparison and differences.
+
+**Verified.** Native Linux client and HL2 plugin, NoDeploy and isolated software GL on surf_pools. Side views caught a rotated prop and a failed Legacy load; verified the corrected seven models. Both flight directions and rest, eight local actions including both portals, three first-person reload clips, two-client equip, shot, wall and drop checks. No Windows, hardware GPU, audio mix or public lobby sign-off.
+
 ## Patch 2410 — Robot spills, braced hands and ramp sparks (client/menu QC and art)
 
 **Problem.** Oil always had a chance to scatter blue and green coolant. Noclip borrowed ghost opacity. The palm followed the rotating air pose, a duck could lose the face, and the particle ring index picked just one of two contacts.

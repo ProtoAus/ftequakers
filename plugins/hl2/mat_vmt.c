@@ -2523,10 +2523,12 @@ static char *VMT_ParseBlock(const char *fname, vmtstate_t *st, char *line)
 		if (pg)
 		{
 			static const char weapon[] = "models/weapons/v_models/v_portalgun/";
+			static const char held[] = "models/weapons/w_models/portalgun/";
 			char *p;
 			for (p = value; *p; ++p)
 				if (*p == '\\') *p = '/';
-			if (!Q_strncasecmp(value, weapon, sizeof(weapon)-1) && strlen(value) + 12 < sizeof(value))
+			if ((!Q_strncasecmp(value, weapon, sizeof(weapon)-1) || !Q_strncasecmp(value, held, sizeof(held)-1)) &&
+				strlen(value) + 12 < sizeof(value))
 			{
 				memmove(value + 12, value, strlen(value) + 1);
 				memcpy(value, pg, 12);

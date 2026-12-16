@@ -695,9 +695,11 @@ static qboolean Mod_HL2_LoadVTX(hl2parsecontext_t *ctx, const void *buffer, size
 				const hl2mdltexturepath_t *mpath = (const hl2mdltexturepath_t*)((const qbyte*)mdl + mdl->texpath_ofs + sizeof(hl2mdltexturepath_t) * z);
 				// The two retail guns reuse material names, but not their contents.
 				skinframe->shadername[0] = 0;
-				if (!Q_strcasecmp(ctx->mod->name, "models/ftesurf/pg1/v_portalgun.mdl"))
+				if (!Q_strcasecmp(ctx->mod->name, "models/ftesurf/pg1/v_portalgun.mdl") ||
+					!Q_strcasecmp(ctx->mod->name, "models/ftesurf/pg1/w_portalgun.mdl"))
 					Q_strlcpy(skinframe->shadername, "ftesurf/pg1/", sizeof(skinframe->shadername));
-				else if (!Q_strcasecmp(ctx->mod->name, "models/ftesurf/pg2/v_portalgun.mdl"))
+				else if (!Q_strcasecmp(ctx->mod->name, "models/ftesurf/pg2/v_portalgun.mdl") ||
+					!Q_strcasecmp(ctx->mod->name, "models/ftesurf/pg2/w_portalgun.mdl"))
 					Q_strlcpy(skinframe->shadername, "ftesurf/pg2/", sizeof(skinframe->shadername));
 				Q_strlcat(skinframe->shadername, (const char*)mdl+mpath->nameofs, sizeof(skinframe->shadername));
 				Q_strlcat(skinframe->shadername, (const char*)&mtex[m]+mtex[m].nameofs, sizeof(skinframe->shadername));
@@ -1497,12 +1499,33 @@ qboolean QDECL Mod_LoadHL2Model (model_t *mod, void *buffer, size_t fsize)
 			memcpy(ctx.bones[i].inverse, in[i].inverse, sizeof(float)*12);	//use the provided value, but should match modfuncs->M3x4_Invert(ctx.basepose+12*i, ctx.bones[i].inverse);
 		}
 
-		Mod_HL2_IncludeWeaponAnimations(&ctx, fsize);
+		// P2412. Only these scoped world aliases are fixed to the robot's
+		// hand. Their reference/dropped sequences move the attachment root;
+		// rendering the bind pose keeps the VVD in its original coordinates.
+		// Do not bypass Legacy's clip requirement for any viewmodel.
+		if (!Q_strcasecmp(mod->name, "models/ftesurf/legacy/w_knife.mdl") ||
+			!Q_strcasecmp(mod->name, "models/ftesurf/css/w_knife_t.mdl") ||
+			!Q_strcasecmp(mod->name, "models/ftesurf/css/w_snip_scout.mdl") ||
+			!Q_strcasecmp(mod->name, "models/ftesurf/css/w_pist_glock18.mdl") ||
+			!Q_strcasecmp(mod->name, "models/ftesurf/css/w_pist_usp.mdl") ||
+			!Q_strcasecmp(mod->name, "models/ftesurf/pg1/w_portalgun.mdl") ||
+			!Q_strcasecmp(mod->name, "models/ftesurf/pg2/w_portalgun.mdl"))
+		{
+			galiasanimation_t *bind = ctx.ofs_animations = plugfuncs->GMalloc(&mod->memgroup, sizeof(*bind));
+			ctx.num_animations = 1;
+			bind->skeltype = SKEL_ABSOLUTE;
+			bind->numposes = 1;
+			bind->rate = 1;
+			bind->boneofs = ctx.basepose;
+			bind->action = -1;
+			Q_strlcpy(bind->name, "held", sizeof(bind->name));
+		}
+		else Mod_HL2_IncludeWeaponAnimations(&ctx, fsize);
 		if (!strcmp(mod->name, "models/weapons/v_knife.mdl") || !strcmp(mod->name, "models/weapons/v_knife_gg.mdl"))
 			if (!ctx.weapon_animations) return false;
 		// A scoped Legacy gun without its frame clips would draw in its rest pose: refuse it so CSQC keeps CS:S.
-		if (!Q_strncasecmp(mod->name, "models/ftesurf/legacy/", 22) && !ctx.weapon_animations) return false;
-		if (ctx.header->num_anims && !ctx.weapon_animations)
+		if (!Q_strncasecmp(mod->name, "models/ftesurf/legacy/", 22) && !ctx.weapon_animations && !ctx.ofs_animations) return false;
+		if (ctx.header->num_anims && !ctx.weapon_animations && !ctx.ofs_animations)
 		{
 			galiasanimation_t *a;
 			const hl2mdlanim_t *in = (const hl2mdlanim_t*)((const qbyte*)ctx.header + ctx.header->ofs_anims);
