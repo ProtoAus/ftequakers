@@ -19,7 +19,7 @@ void main(void)
 #ifdef FRAGMENT_SHADER
 void main(void)
 {
-	float g = texture2D(s_glow, tc).r;
+	float g = texture2D(s_glow, tc).g;
 	float m = texture2D(s_mask, tc).r;
 	float a = clamp(g * 2.5, 0.0, 1.0) * (1.0 - m) * vc.a;
 	gl_FragColor = vec4(vc.rgb * a, 1.0);

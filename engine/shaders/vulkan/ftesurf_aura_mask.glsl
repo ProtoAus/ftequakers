@@ -5,7 +5,7 @@
 #include "sys/defs.h"
 #undef epad7
 
-// The inventory aura's mask (WOS cl_inventory.qc Inv_MaskCode, FTESurf Patch 1230): white wherever a wearer is drawn.
+// As in cl_inventory.qc Inv_MaskCode: red = solid cutout, green = light emitted (preview never fades).
 // #DEPTH also discards what this frame's scene hides (pass 0 maps $rt:rt/$lastgameviewdepth), so no glow through walls.
 // Unlike GL, Vulkan's scene targets and this mask both store the view's top row first, so the lookup has no row flip.
 
@@ -38,6 +38,8 @@ void main(void)
 		float slack = 1.0 + min(0.25 * fwidth(df), 6.0);
 		if (zs < 0.99999 && ds < df - slack)
 			discard;
+		gl_FragColor = vec4(1.0, 1.0 - smoothstep(448.0, 1152.0, df), 1.0, 1.0);
+		return;
 	}
 	gl_FragColor = vec4(1.0);
 }

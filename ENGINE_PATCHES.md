@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2424 — Inventory pages, reserve bank, paper hats and Ice outline
+
+**Problem.** The inventory was one fixed grid, with a matching sixteen-item ceiling in storage and delivery. The aura cut a half-size mask to a projected standing box even for tilted poses. Its blur could sample outside the written area. The paper crown needed simpler art and there was no pyramid cap.
+
+**Change.** WOS shares drag, swap and page controls between the menu and lobby. The local layout stores only item positions. The bank hides gear without unequipping it. Inventory v4 delivers the seventeenth item, a four-face cap granted once on linked lobby presence, while older clients still get their subset. The paper crown uses the owner's new drawing. Both GL and Vulkan keep solid coverage in red at view resolution, blur only the light at half size and fade green emission from 448 to 1152 units of view depth. No standing-box crop. Scene depth still rejects hidden fragments.
+
+**Verified.** Native Linux client and server, all three VMs and qcframes; Vulkan shaders regenerated and validated. In an isolated GL run, tilting the model retained the silhouette. Ice on/off peak blue differences at 180, 800 and 1300 units: 245, 156 and 0. Synthetic SUI input exercised click, swap, bank, page hover and config reload. Loopback lobby plus mock HTTP confirmed a full roster, two equip requests and revision 5 with the cap and aura on. Inventory, social and schema tests passed. Vulkan visuals, high-resolution cost and multiplayer look still need a human check.
+
 ## Patch 2422 — Return to automatic crash views with firstperson (client engine and QC)
 
 **Problem.** `firstperson` archived `cl_surf_camera 2`, so leaving third person also disabled future crash views across restarts.
