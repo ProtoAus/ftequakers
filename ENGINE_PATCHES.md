@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2428 — Keep the opening visible at arm's length (client QC)
+
+**Problem.** Standing inside a doorway could clip away the view of the room beyond it before the hull crossed. A near-plane adjustment already protected the gun's oval, not the map's rectangular openings.
+
+**Change.** Gather nearby linked doors in the root visibility pass. Use the actual final camera and its corner rays for the scene near plane. Keep that projection through the depth-based glow pass and restore it for subsequent views. No recursive camera or movement changes.
+
+**Verified.** Dedicated `noneuclidean` before/after, looking up through the opening above the grate at progressively smaller eye distances. The close views retained the table and chairs instead of switching to the backing surface. Client VM built with no new warnings. The earlier visibility fix alone did not prevent the cut.
+
 ## Patch 2427 — Draw the destination room behind linked doors (HL2 plugin)
 
 **Problem.** An open door could show black or stray surfaces instead of its room. The virtual camera behind the exit and the visibility sample in front of the exit sometimes occupied disconnected areas.
