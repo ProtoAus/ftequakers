@@ -32,6 +32,14 @@
 
 **Verified.** On `noneuclidean`, look through the three aligned door frames, first from across the hall and then from the opening. With recursion one, both views lost the rooms before and showed them after. Repeated on a fresh dedicated connection. Portal mesh-point tests passed.
 
+## Patch 2426 — Show outdated clients in Map Info (client QC and build scripts)
+
+**Problem.** A player can join a lobby with an older install and miss features or fixes. The corner showed the installed version but gave no indication that it was behind.
+
+**Change.** Stamp the HUD and menu with the same release target. Map Info compares the local release (or local menu fallback) with the newer of the HUD release and the engine's existing, consented update result. No new requests or changes to updating. Show the older number in red, the target beside it and a smaller launcher or package hint. Include the hint in the panel's measured bounds.
+
+**Verified.** Linux builds and frame checks, four compiler-argument and path controls. In isolated OpenGL captures with update checks off, a 0.1.100 HUD flagged 0.1.99 and the 0.1.9 menu fallback at two scales. The editor grew from 240x70 to 372x92 for 0.1.99. Current, newer, development, malformed and unknown version crops matched the previous HUD. No live feed, lobby or Windows test.
+
 ## Patch 2425 — One set of Maps switches and compact Story pages (menu QC only)
 
 **Problem.** Maps, Story and Event repeated the navigation title. Filters mixed sizes, lowercase labels, underlines and knobs. Library's first choice still meant only two catalogues. Independently of the editor crash fixed in P2423, the first visit to Players could treat a zero timestamp as a fresh response and show no standings for a minute.
