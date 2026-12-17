@@ -343,7 +343,7 @@ void LateWarp_Snapshot(latewarp_snap_t *snap)
 	VectorCopy(lw.origin, snap->origin);	//Patch 1937: where it was drawn from, and how fast the player was moving
 	snap->vmdepth = lw.vmdepth;	//Patch 2278
 	VectorCopy(pv->simvel, snap->velocity);
-	snap->viewpitch = pv->viewangles[PITCH];
+	snap->viewpitch = CL_SignedAngle(pv->viewangles[PITCH]);	//same starting pitch as CL_ClampPitch
 	snap->minpitch = cl.minpitch;
 	snap->maxpitch = cl.maxpitch;
 	// P2368: translation must pass the same declaration and camera checks as rotation. It needs no mouse.
@@ -565,7 +565,7 @@ static latewarp_why_t LW_ComputeWarp(float *H)
 		lwstats.events += events;
 	}
 
-	mag = LateWarp_Look(pv->viewangles[PITCH], cl.minpitch, cl.maxpitch, &dpitch, &dyaw);
+	mag = LateWarp_Look(CL_SignedAngle(pv->viewangles[PITCH]), cl.minpitch, cl.maxpitch, &dpitch, &dyaw);
 	if (!mag)
 		return LW_WARPED;	//nothing pending: identity
 	if (!LateWarp_Homography(lw.proj, lw.view, lw.angles, dpitch, dyaw, H))

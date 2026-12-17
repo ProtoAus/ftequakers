@@ -24,6 +24,14 @@
 
 **Verified.** Native Linux client, server and three VMs built; qcframes passed, same two client warnings as the parent. Offline `surf_kitsune`, `cfg/test/p2422camera.cfg`: 0.1.98 registered the wall hits but stayed in mode 2. The updated pair cut to the body twice, returned to first person between hits, and skipped the third hit in mode 2. An isolated profile retained 2 on startup and 0 after `firstperson`, save and restart. No public lobby or Windows test.
 
+## Patch 2420 — Keep the look through a portal (client engine)
+
+**Problem.** A turn through a door could leave a negative pitch represented on the next turn. The next clamp read it as a look straight down. A separate two-turn yaw gap could put a command on the long arc between nearly identical headings.
+
+**Change.** Choose the starting turn before applying input, also for late warp. Preserve the ordinary one-turn interpolation and its half-turn tie. For a wider gap, use the short arc in command history and put the tick's starting heading on the equivalent nearby turn before recording and interpolating it. No recording format or server change.
+
+**Verified.** In the original paired playtest the old clamp flipped on all 19 wrapped transitions, the fix on none of seven. `tools/test_view_pitch.py` exercises real client functions, including predicted crossings, sent commands, fast looks, view handovers and late warp. The seeded yaw cases caught wrong headings in all four parent arms and none in the fix. The default test does not require game content.
+
 ## Patch 2419 — Robot gear and the mounted USP variant (engine, HL2 plugin, client and server QC)
 
 **Problem.** The held USP stayed unsilenced and the robot lacked the corresponding hand motion. The knife used the wrong bind axis and a robot spark. Pistols were stretched out and the two long props shared much the same stance.

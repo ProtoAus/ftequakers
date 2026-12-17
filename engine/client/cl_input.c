@@ -1767,6 +1767,21 @@ static void CL_BaseMove (vec3_t moves, int pnum)
 	moves[2] *= scale;
 }
 
+/*FTESurf Patch 2420: VectorAngles may report up 60 as 300. Keep already
+  signed angles bit-for-bit, including the choice of side at a half turn.*/
+float CL_SignedAngle (float angle)
+{
+	if ((angle > 180 || angle < -180) && !IS_NAN(angle))
+	{
+		angle = fmod(angle, 360);
+		if (angle > 180)
+			angle -= 360;
+		else if (angle < -180)
+			angle += 360;
+	}
+	return angle;
+}
+
 void CL_ClampPitch (int pnum, float frametime)
 {
 	float mat[16];
@@ -1829,6 +1844,7 @@ void CL_ClampPitch (int pnum, float frametime)
 		vec3_t view[4];
 		vec3_t surf[3];
 		vec3_t vang;
+		float turn;
 		void PerpendicularVector( vec3_t dst, const vec3_t src );
 
 		/*calc current view matrix relative to the surface*/
@@ -1860,13 +1876,12 @@ void CL_ClampPitch (int pnum, float frametime)
 		Matrix3x4_RM_ToVectors(mat, view[0], view[1], view[2], view[3]);
 		VectorAngles(view[0], view[2], vang, false);
 
-		/*edit it*/
+		/*Decide which turn the stored pitch belongs to BEFORE adding input.
+		  Keep the operation order for ordinary looks; don't wrap a fast look.*/
+		turn = vang[PITCH] > 180 ? 360 : 0;
 		vang[PITCH] += pv->viewanglechange[PITCH];
 		vang[YAW] += pv->viewanglechange[YAW];
-		if (vang[PITCH] <= -180)
-			vang[PITCH] += 360;
-		if (vang[PITCH] > 180)
-			vang[PITCH] -= 360;
+		vang[PITCH] -= turn;
 		if (vang[ROLL] >= 180)
 			vang[ROLL] -= 360;
 		if (vang[ROLL] < -180)
@@ -1925,6 +1940,9 @@ void CL_ClampPitch (int pnum, float frametime)
 		return;
 	}
 #endif
+	/*Only the starting pitch wraps. Q2/Q3 have their own conventions.*/
+	if (cls.protocol != CP_QUAKE2 && cls.protocol != CP_QUAKE3)
+		pv->viewangles[PITCH] = CL_SignedAngle(pv->viewangles[PITCH]);
 	pv->viewangles[PITCH] += pv->viewanglechange[PITCH];
 	pv->viewangles[YAW] += pv->viewanglechange[YAW];
 	pv->viewangles[ROLL] += pv->viewanglechange[ROLL];
@@ -2120,8 +2138,18 @@ static void CL_PushAngleSample(int plnum, const vec3_t ang)
 		cl_anghist_len[plnum]++;
 }
 
-/*Angle at `when`, lerped between the two bracketing samples.  Yaw takes the
-  short way round; pitch and roll are linear and never wrap in practice.*/
+/*A forced turn between CL_FinishMove and the next sample can put two
+  equivalent headings two turns apart. LerpAngles360 accounts for one.
+  Preserve its arithmetic and tie handling wherever that is enough.*/
+static float CL_HistoryAngle(float older, float newer, float frac)
+{
+	float delta = newer - older;
+	if (fabs(delta) > 540)
+		return older + frac * CL_SignedAngle(delta);
+	return LerpAngles360(older, newer, frac);
+}
+
+/*Angle at `when`, lerped between the two bracketing samples.*/
 static void CL_AngleAt(int plnum, double when, vec3_t out)
 {
 	int i, newer, older;
@@ -2149,8 +2177,8 @@ static void CL_AngleAt(int plnum, double when, vec3_t out)
 		{
 			span = cl_anghist[plnum][newer].time - cl_anghist[plnum][older].time;
 			f = (span > 0) ? (when - cl_anghist[plnum][older].time) / span : 1;
-			out[0] = LerpAngles360(cl_anghist[plnum][older].ang[0], cl_anghist[plnum][newer].ang[0], f);
-			out[1] = LerpAngles360(cl_anghist[plnum][older].ang[1], cl_anghist[plnum][newer].ang[1], f);
+			out[PITCH] = CL_HistoryAngle(cl_anghist[plnum][older].ang[PITCH], cl_anghist[plnum][newer].ang[PITCH], f);
+			out[YAW] = CL_HistoryAngle(cl_anghist[plnum][older].ang[YAW], cl_anghist[plnum][newer].ang[YAW], f);
 			out[2] = LerpAngles360(cl_anghist[plnum][older].ang[2], cl_anghist[plnum][newer].ang[2], f);
 			return;
 		}
@@ -2373,6 +2401,15 @@ static qboolean CL_TickSlotCmd(int plnum, int slot, float slotms, float cmdlag, 
 	if (!slot)
 	{
 		cl_tickfrom[plnum] = cl_tickprev[plnum];
+		// Store the equivalent starting angle next to the endpoint when one
+		// wrap would not suffice. The journal and every slot use this same
+		// pair, so the existing single-wrap replay rule stays exact.
+		for (i = PITCH; i <= YAW; i++)
+		{
+			float delta = to[i] - from->ang[i];
+			if (fabs(delta) > 540)
+				cl_tickfrom[plnum].ang[i] = to[i] - CL_SignedAngle(delta);
+		}
 		cl_tickslot0[plnum] = *cmd;
 		cl_ticklag0[plnum] = cmdlag;
 		cl_tickslotms0[plnum] = slotms;

@@ -1409,6 +1409,7 @@ void CL_DirectPress(const char *bind, int key, int level);
 void CL_SendCmd (double frametime, qboolean mainloop);
 void CL_SendMove (usercmd_t *cmd);
 void CL_AngleHistoryFollow(int plnum, const vec3_t before);	//FTESurf Patch 396
+float CL_SignedAngle (float angle);
 #ifdef NQPROT
 void CL_ParseTEnt (qboolean nqprot);
 #else
