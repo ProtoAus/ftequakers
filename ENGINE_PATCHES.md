@@ -8,6 +8,14 @@
 
 **Verified.** Linux isolated three-VM build and frame check. OpenGL replay probes covered camera cycle, orbit, paused free flight, seek, 4x playback and mouse-contaminated 140/210 turns; stationary, conflicting, erratic and unmarked CS:S turns stayed blank. Both menu tabs checked against overlapping controls at two sizes. Two clients saw the held stick and the attacker saw two ragdolls. Checked wall blocking, local host access and remote denial; longer reach, timed protection and revocation used a synthetic server fixture, not a real linked account. No deployment.
 
+## Patch 2440 — Search and change settings before loading a map (client and menu)
+
+**Problem.** Settings pointed players to an in-game key editor. Graphics and Christmas options also needed a map or the console, and finding an option meant knowing its page.
+
+**Change.** Share action definitions, the graphics table and first-map Christmas migrations between the game and the menu. Search filters the editable rows across all sections. The local menu checks the renderer and water loader, uses the same bounded LateWarp choices, and captures function keys only while rebinding. Keep the fixed Patch notes shortcut usable on reset or reassignment.
+
+**Verified.** Linux client, plugins, server, QC and frame check. In a nested Wayland software GL session, tested search, narrow layout, keyboard and mouse binding, scroll and reset, including native F2 capture and Patch notes on F2 and F5. A restart and local test map read back bindings, turn speed, render scale, LateWarp, snow and an explicit Christmas Off. No Windows or hardware-renderer test.
+
 ## Patch 2439 — Walk through the turn and carry the pose through the wall
 
 **Problem.** On noneuclidean a stationary player could look airborne off-centre on a cube, or plant both feet on the lower floor. A quarter-turn fit spent a move on a sideways correction. A practice wall portal used the curved rim as its floor, displaced the external pose and could force chase into first person.

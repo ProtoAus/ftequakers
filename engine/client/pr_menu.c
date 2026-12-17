@@ -3,6 +3,7 @@
 #include "pr_common.h"
 #include "shader.h"
 #include "snd_vis.h"
+#include "r_latewarp.h"
 #include "qkupdate.h"
 
 #ifdef GLQUAKE
@@ -1457,6 +1458,18 @@ static progparms_t menuprogparms;
 static menuedict_t *menu_edicts;
 static int num_menu_edicts;
 world_t menu_world;
+
+// Queried only for F-key presses. Do not retain VM global pointers across menu_restart.
+qboolean MP_CapturingBind(int key)
+{
+	float *pending, *held;
+	if (topmenu != &menuqc || promptmenu || !menu_world.progs)
+		return false;
+	pending = (float *)PR_FindGlobal(menu_world.progs, "mset_key_capture", 0, NULL);
+	held = (float *)PR_FindGlobal(menu_world.progs, "mset_key_eat", 0, NULL);
+	return (pending && *pending) || (held && *held == MP_TranslateFTEtoQCCodes(key));
+}
+
 // Survives MP_Shutdown's world reset: an old URI callback is not the next VM's.
 static unsigned int mp_vmsequence;
 static int menuentsize;
@@ -1800,6 +1813,17 @@ void QCBUILTIN PF_menu_checkextension (pubprogfuncs_t *prinst, struct globalvars
 {
 	const char *extname = PR_GetStringOfs(prinst, OFS_PARM0);
 	int i;
+	// The two Source water modes need both a live renderer and its material loader.
+	if (!stricmp(extname, "FTE_CSQC_HL2_WATER_BUDGET"))
+	{
+		G_FLOAT(OFS_RETURN) = R_HL2WaterBudgetSupported();
+		return;
+	}
+	if (!stricmp(extname, "FTE_CSQC_HL2_WATER_SCREEN"))
+	{
+		G_FLOAT(OFS_RETURN) = R_HL2WaterScreenSupported();
+		return;
+	}
 	G_FLOAT(OFS_RETURN) = 0;
 
 	for (i = 0; i < QSG_Extensions_count; i++)
@@ -2417,6 +2441,30 @@ static void QCBUILTIN PF_M_localcmd_local (pubprogfuncs_t *prinst, struct global
 	const char *str = PF_VarString(prinst, 0, pr_globals);
 	Cbuf_AddText(str, RESTRICT_LOCAL);
 }
+
+// ui_journal, like all MENU commands, refuses game-code binds. The local
+// settings picker may bind this one fixed command; don't promote arbitrary text.
+static void QCBUILTIN PF_M_setkeybind(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	if (prinst->callargc == 2 && !strcmp(PR_GetStringOfs(prinst, OFS_PARM1), "ui_journal"))
+		Key_SetBinding(MP_TranslateQCtoFTECodes(G_FLOAT(OFS_PARM0)), ~0, "ui_journal", RESTRICT_LOCAL);
+	else
+		PF_cl_setkeybind(prinst, pr_globals);
+}
+
+// Local menu only. Share the six selectors and value limits with the in-game picker.
+static void QCBUILTIN PF_M_latewarp_option(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	float option = G_FLOAT(OFS_PARM0);
+	G_FLOAT(OFS_RETURN) = option >= 0 && option <= 5 && option == (int)option &&
+		LateWarp_MenuSet((int)option, G_FLOAT(OFS_PARM1));
+}
+
+static void QCBUILTIN PF_M_latewarp_target(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	G_FLOAT(OFS_RETURN) = latewarp2_active ? LateWarp2_AutoCap() : -1;
+}
+
 static void QCBUILTIN PF_cl_changelevel (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
 {
 #ifndef CLIENTONLY
@@ -2875,6 +2923,8 @@ static struct {
 	{"localcmd",				PF_localcmd,				13},
 	{"friends_sign",			PF_m_friends_sign,			0},
 	{"localcmd_local",			PF_M_localcmd_local,		0},
+	{"latewarp_option",			PF_M_latewarp_option,		0},
+	{"latewarp_target",			PF_M_latewarp_target,		0},
 	{"cvar",					PF_menu_cvar,				14},
 	{"cvar_set",				PF_menu_cvar_set,			15},
 	{"dprint",					PF_dprint,					16},
@@ -3326,7 +3376,7 @@ static struct {
 	{"sprintf",					PF_sprintf,					627},
 //	{NULL,						PF_Fixme,					628},
 //	{NULL,						PF_Fixme,					629},
-	{"setkeybind",				PF_cl_setkeybind,			630},
+	{"setkeybind",				PF_M_setkeybind,			630},
 	{"getbindmaps",				PF_cl_GetBindMap,			631},
 	{"setbindmaps",				PF_cl_SetBindMap,			632},
 	{"crypto_getkeyfp",			PF_crypto_getkeyfp,			633},

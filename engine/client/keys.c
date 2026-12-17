@@ -5039,11 +5039,11 @@ void Key_Event (unsigned int devid, int key, unsigned int unicode, qboolean down
 
 	}
 
-	//menus after console stuff
+	// Keep function-key shortcuts live except while choosing a new binding.
 	if (Key_Dest_Has(kdm_menu))
 	{
-		if (key < K_F1 || key > K_F15)
-		{	//function keys don't get intercepted by the menu...
+		if (key < K_F1 || key > K_F15 || MP_CapturingBind(key))
+		{
 			Menu_KeyEvent (true, devid, key, unicode);
 			return;
 		}
