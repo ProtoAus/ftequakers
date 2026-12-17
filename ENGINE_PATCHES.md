@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2434 — Reuse small Vulkan texture uploads (client engine)
+
+**Problem.** The rolling snow mask updates an existing image. Allocating, mapping and freeing a staging buffer for every update could cost more than a frame even on a warm map. On Canals the allocator/map took 17.35 ms on one frame and freeing took 14.27 ms on another. Acquiring the display image was cheap on those frames.
+
+**Change.** Keep at most four coherent mappings of at most 64 KiB each for single-mip 2D updates. Only an upload's completed fence returns its buffer. Don't wait on a busy pool; use a transient buffer, as for larger and one-shot images. Drain before device shutdown. Secure storage before replacing a texture or recording its barriers, so allocation failure keeps the old image. Same copy, mask updates, filtering and effects.
+
+**Verified.** Linux client build, MinGW compilation of vk_init.c and a delayed-fence/failure test (`tools/test_vk_texture_stage.py`, also with ASan and UBSan). No validation errors in a moving Vulkan replay with renderer restarts. Warm 1080p Canals, 161.6 s, nested Wayland, RTX 2080 SUPER, vsync off, default full effects: 204 to 292 fps, 82 to 17 frames over 16 ms. The two halves' 0.1% lows went from 32/44 to 40/62 fps. OpenGL still led at 378 and 69/91; the worst individual hitch persisted. Boreas 39 s warm: 48 to 51 and 54 for the 0.1% low. These are local replay samples, not cold-cache or native Windows results.
+
 ## Patch 2433 — Story and Events group presets and admin editor (menu QC and surfd)
 
 **Problem.** Authors were copying Group times manually and needed the in-game editor to publish changes. The group boundary includes ties while a Story time is strictly under its rule.
