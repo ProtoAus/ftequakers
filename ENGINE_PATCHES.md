@@ -16,6 +16,14 @@
 
 **Verified.** On `noneuclidean`, look through the three aligned door frames, first from across the hall and then from the opening. With recursion one, both views lost the rooms before and showed them after. Repeated on a fresh dedicated connection. Portal mesh-point tests passed.
 
+## Patch 2425 — One set of Maps switches and compact Story pages (menu QC only)
+
+**Problem.** Maps, Story and Event repeated the navigation title. Filters mixed sizes, lowercase labels, underlines and knobs. Library's first choice still meant only two catalogues. Independently of the editor crash fixed in P2423, the first visit to Players could treat a zero timestamp as a fresh response and show no standings for a minute.
+
+**Change.** Move filters and tabs into the vacated space. Measure and draw Maps selectors and flags at one size. `ui_maps_switches` selects underlines (0, default) or draggable stops and toggles (1). All includes matching GoldSrc rows, retaining their own list actions. Request the initial rankings when idle, wrap ranking controls before the sidebar and keep the return button clear of the editor.
+
+**Verified.** NoDeploy build and qcframes passed; menu had no warnings. In a disposable Linux client with loopback Story data, P2422 reproduced the Players bounds error with the editor enabled, and the ordinary first visit showed zero players. With P2423 and this change, six standings appeared on the first visit. Switched rankings, opened a player, returned and opened the editor. Checked 1024x720 and 1366x768 captures. `cfg/test/p2425menu.cfg` exercised both layouts and styles: 1,029 Bhop rows on All, 556 on Momentum, 456 on GoldSrc. No live service, Windows or release test.
+
 ## Patch 2424 — Inventory pages, reserve bank, paper hats and Ice outline
 
 **Problem.** The inventory was one fixed grid, with a matching sixteen-item ceiling in storage and delivery. The aura cut a half-size mask to a projected standing box even for tilted poses. Its blur could sample outside the written area. The paper crown needed simpler art and there was no pyramid cap.
