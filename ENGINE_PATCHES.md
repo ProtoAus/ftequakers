@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2418 — Robot shoulders and held props (client QC only)
+
+**Problem.** At steep pitch the arm barely moved, the Scout support hand slid back and the Portal props sat wide and dark. The original Portal prop was rolled sideways. Third-person flashes were crossed sparks.
+
+**Change.** Sweep the whole arm and ease out visual pitch, turn the support shoulder into the carry, and fit the two hands together. Correct the first Portal model's basis without rolling the second. Use the mounted first-person flash texture at the world model's flash bone. No native, gameplay or protocol changes. Native pin stays at patch-2417.
+
+**Verified.** Linux NoDeploy, qcframes, software GL model checks and an isolated loopback viewer. See WOS `cfg/test/p2418pose.cfg`. Desktop feel and lighting on other maps still need human checks.
+
 ## Patch 2417 — Separate Story rewards for Black, Beta House and Rainbow (engine help, QC, surfd)
 
 **Correction.** Opening chapter 7 grants Black alone. The original model has its own milestone at 8, and Rainbow comes at 9. Keep the same item IDs, existing ownership and Events rewards. The Story rows, inventory, cards, settings and console help now agree.
