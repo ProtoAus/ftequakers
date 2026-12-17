@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2441 — Replay cameras and turn estimates, ladder tabs and stick swings (QC only)
+
+**Problem.** Space paused instead of changing demo perspective, playback controls crowded long titles and the replay did not show turn speeds. The ladder count used a fixed offset. Players wanted harmless melee ragdolls and a longer admin stick.
+
+**Change.** Separate spectator eye, collision-limited orbit and free flight from the recorded HUD and playback clock. Enter toggles playback. Measure the transport first, truncate names and move the ladder count below the tabs if needed. Estimate signed degrees per second from a bounded median cluster of recorded yaw steps. Only a recorded turn bit earns the Bind label; Steady is not proof of a key. Add two-sided stick swings, server contact at 160/320 units, checked admin access and cosmetic remote ragdolls, not damage or movement. No engine, protocol or recording changes.
+
+**Verified.** Linux isolated three-VM build and frame check. OpenGL replay probes covered camera cycle, orbit, paused free flight, seek, 4x playback and mouse-contaminated 140/210 turns; stationary, conflicting, erratic and unmarked CS:S turns stayed blank. Both menu tabs checked against overlapping controls at two sizes. Two clients saw the held stick and the attacker saw two ragdolls. Checked wall blocking, local host access and remote denial; longer reach, timed protection and revocation used a synthetic server fixture, not a real linked account. No deployment.
+
 ## Patch 2438 — Fit quarter turns, stand inside gun portals and see your legs
 
 **Problem.** A player hard against the side of a doorway could have enough clearance to enter but not enough height after a quarter turn. A practice portal ejected a player falling inside the mouth. In a long chain of rooms the end view could close, or show an empty room depending on door order. The local model was either hidden or clipped by the exit wall.
