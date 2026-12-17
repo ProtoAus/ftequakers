@@ -30,6 +30,14 @@
 
 **Verified.** Built the Linux client and HL2 plugin, NoDeploy QC and qcframes. Isolated GL runs checked the starter, negotiated inventory updates, Black then House cards and equip request, Red/Black/changing Rainbow/Lilac strokes, wall rebound, repeated impact cues, and a robot crash after unequipping. Tested Story, inventory, social, playstats and account schema upgrades with local fixtures. No live services or listening test; peer appearance and audio balance still need human review.
 
+## Patch 2414 — Course progress in lobbies and leaderboard comparisons (client/menu QC, surfd and web)
+
+**Problem.** The first visible time could pass for the leader on a deep page or name search. Finding the next rank, switching courses on small screens and returning from a profile took repeated scrolling. Lobby player cards lacked the course breakdown.
+
+**Change.** Optional summaries use the unfiltered course, source, style and tie order. Show signed gaps to a named reference and the saving needed to pass the previous place. Add rank navigation, search and filtering to friends in loaded rows. Keep profile return state and defer lobby progress work during a timed run. Clear old web results on navigation and use a compact course picker. Underline text choices and give actions small corners. Preserve sliding switches. No engine or gameplay changes.
+
+**Verified.** Linux NoDeploy and qcframes, board navigation and service tests, JS controls, isolated Chromium at 320 to 1366 pixels, and loopback software GL with both score renderers. Synthetic rank 137 of 812, rank 812, name filter, comparison, player Back and Progress to empty Bonus 3 and back. Not tested against live accounts, Windows or hardware graphics. See WOS `cfg/test/p2414board.cfg`.
+
 ## Patch 2413 — Planted robot turns and directional footwork (client QC only)
 
 **Problem.** Every glance turned the boots with the camera. Walking backwards still used a forward lean. Short render stalls could also reset a stationary stance.
