@@ -199,7 +199,7 @@ static qboolean cl_focus_default_migration_pending;
 // Register before startup configs. Old binds and new menu controls must write
 // the same value, even before the first map starts CSQC.
 cvar_t cl_quake_player = CVARAFD("cl_ragdoll_player", "2", "cl_quake_player", CVAR_ARCHIVE | CVAR_NOTFROMSERVER,
-	"Base model: 1 mounted Quake, otherwise Ragdoll Man. Equip Beta House from Inventory after Story chapter 7.");
+	"Base model: 1 mounted Quake, otherwise Ragdoll Man. Open Story chapter 8 to equip Beta House in Inventory.");
 static cvar_t cl_ragdoll_settings[] = {
 	CVARAF("cl_ragdoll_skin", "0", "cl_ragman_skin", CVAR_ARCHIVE),
 	CVARAF("cl_ragdoll_player_scale", "1.33", "cl_quake_player_scale", CVAR_ARCHIVE),
@@ -232,7 +232,7 @@ static void CL_QuakeAvatar_f(void)
 	if (Cmd_Argc() == 2 && !strcmp(Cmd_Argv(1), "off"))
 	{
 		Cbuf_InsertText("seta cl_ragdoll_player 2\n", RESTRICT_LOCAL, false);
-		Con_Printf("Base model: Ragdoll Man. Equip Beta House from Inventory after Story chapter 7.\n");
+		Con_Printf("Base model: Ragdoll Man. Open Story chapter 8 to equip Beta House in Inventory.\n");
 	}
 	else if (Cmd_Argc() == 1 || (Cmd_Argc() == 2 && !strcmp(Cmd_Argv(1), "on")))
 	{
@@ -6669,7 +6669,7 @@ void CL_Init (void)
 	Cvar_Register(&cl_quake_player, "Ragdolls");
 	for (seat = 0; seat < countof(cl_ragdoll_settings); seat++)
 		Cvar_Register(&cl_ragdoll_settings[seat], "Ragdolls");
-	Cmd_AddCommandD("ragdoll", CL_QuakeAvatar_f, "Use Ragdoll Man. For the original Beta House, use Inventory after Story chapter 7.");
+	Cmd_AddCommandD("ragdoll", CL_QuakeAvatar_f, "Use Ragdoll Man. Open Story chapter 8 to equip the original Beta House in Inventory.");
 	Cmd_AddCommandD("quake", CL_QuakeAvatar_f, "Enable the mounted Quake remaster player, or use quake off for Ragdoll Man.");
 #endif
 	Cmd_AddCommand ("reconnect", CL_Reconnect_f);

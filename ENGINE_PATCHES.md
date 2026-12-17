@@ -1,5 +1,11 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2417 — Separate Story rewards for Black, Beta House and Rainbow (engine help, QC, surfd)
+
+**Correction.** Opening chapter 7 grants Black alone. The original model has its own milestone at 8, and Rainbow comes at 9. Keep the same item IDs, existing ownership and Events rewards. The Story rows, inventory, cards, settings and console help now agree.
+
+**Verified.** Linux client, NoDeploy QC and qcframes, inventory and Story tests including denial before each unlock. Offline GL inventory transitions showed three distinct non-preview cards, one at a time; both legacy model-off commands pointed to chapter 8. No changes to the crash simulation or protocol.
+
 ## Patch 2415 — Spray cans and the Beta House (engine, client/menu/server QC, surfd)
 
 **Problem.** The brush chose a free colour independently of the account. The original body was a base model without a crash rig. Neither could be earned from Story or Events.
