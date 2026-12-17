@@ -3069,6 +3069,10 @@ cvar_t capture_outwidth = CVARD("capture_outwidth", "0", "ffmpeg driver: scale f
 cvar_t capture_outheight = CVARD("capture_outheight", "0", "ffmpeg driver: scale frames to this height (0 = as rendered).");
 cvar_t capture_outrate = CVARD("capture_outrate", "0", "ffmpeg driver: the video's frame rate when capturerate is higher (motion blur subframes); 0 = capturerate.");
 cvar_t capture_blurframes = CVARD("capture_blurframes", "0", "ffmpeg driver: subframes averaged into each output frame (1 or 0 = no motion blur).");
+static cvar_t capture_snow_streaks = CVARFD("capture_snow_streaks", "-1", CVAR_ARCHIVE,
+	"OpenGL snow streaks in videos: -1 auto (off when blending subframes), 0 off, 1 use your normal setting. Applies at capture start.");
+static cvar_t capture_snow_streaks_off = CVARFD("capture_snow_streaks_off", "0", CVAR_NOSET|CVAR_NOSAVE|CVAR_NOTFROMSERVER,
+	"1 while video capture suppresses simulated OpenGL snow streaks.");
 cvar_t capture_codec = CVARD("capture_codec", "h264", "ffmpeg driver: h264, h264_nvenc, hevc, hevc_nvenc or av1.");
 cvar_t capture_crf = CVARD("capture_crf", "16", "ffmpeg driver: quality, lower is better (x264/x265 crf, nvenc cq).");
 cvar_t capture_held = CVARFD("capture_held", "0", CVAR_NOSET, "1 while a capture is paused (a menu or the console is up): nothing is recorded and a forced clock does not run.");
@@ -4510,6 +4514,7 @@ void Media_StopRecordFilm_f (void)
 		S_DoRestart(false);
 	capture_killedcards = false;
 	Cvar_ForceSet(&capture_held, "0");
+	Cvar_ForceSet(&capture_snow_streaks_off, "0");
 
 	recordingdemo=false;
 
@@ -4700,8 +4705,18 @@ static void Media_RecordFilm (char *recordingname, qboolean demo)
 		Con_Printf("Unable to initialise capture driver\n");
 		Media_StopRecordFilm_f();
 	}
-	else if (sndkhz)
-		Media_InitFakeSoundDevice(sndkhz, sndchannels, sndbits);
+	else
+	{
+		// Use the encoder's actual shutter, not the requested input rate. A
+		// one-sample shutter or a PNG sequence never blends subframes. Leave
+		// the player's streak length and switch alone, even on capture failure.
+		qboolean blending = currentcapture_funcs == &capture_ffmpeg_funcs &&
+			((struct capture_ffmpeg_ctx *)currentcapture_ctx)->blur > 1;
+		if (!capture_snow_streaks.ival || (capture_snow_streaks.ival < 0 && blending))
+			Cvar_ForceSet(&capture_snow_streaks_off, "1");
+		if (sndkhz)
+			Media_InitFakeSoundDevice(sndkhz, sndchannels, sndbits);
+	}
 
 	Cvar_ForceCallback(&vid_conautoscale);
 }
@@ -5844,6 +5859,8 @@ void Media_Init(void)
 	Cvar_Register(&capture_outheight,		"Video Capture Controls");
 	Cvar_Register(&capture_outrate,			"Video Capture Controls");
 	Cvar_Register(&capture_blurframes,		"Video Capture Controls");
+	Cvar_Register(&capture_snow_streaks,	"Video Capture Controls");
+	Cvar_Register(&capture_snow_streaks_off,	"Video Capture Controls");
 	Cvar_Register(&capture_codec,			"Video Capture Controls");
 	Cvar_Register(&capture_crf,				"Video Capture Controls");
 	Cvar_Register(&capture_ffmpeg,			"Video Capture Controls");

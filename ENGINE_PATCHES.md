@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2437 — Separate snow streaks from video motion blur (OpenGL client, shaders and menu)
+
+**Problem.** Flakes simulated motion by stretching along their travel. Video capture could blur these trails a second time when it blended subframes. Zeroing the stretch duration also lost the player's normal tuning.
+
+**Change.** `r_snow_streaks 0` draws round flakes without changing `r_snow_streak` (seconds) or the snowfall. The replay recorder's Snow streaks (GL) row saves `capture_snow_streaks`: -1 Auto suppresses the stretch only if the actual ffmpeg shutter blends more than one sample; 0 Off suppresses it for every video; 1 As set leaves play settings in effect. Latch the override after successful capture start and clear it on stop. No changes to Vulkan, replay data or the encoder's blur.
+
+**Verified.** Linux build, VM frame checks, MinGW compilation of both changed C files. Live OpenGL menu clicks, normal play off/on and four 1280x720 H.264 exports with `p2437-snow-record.cfg`. Auto with two samples removes long trails; Auto with one sample keeps them. Off and As set worked independently of blur. Each file decoded to 75 frames at 30 fps. The override cleared after each take and the custom length survived. No native Windows run.
+
 ## Patch 2435 — Keep the player clear of portal edges (engine, HL2 and recording reader)
 
 **Problem.** A doorway could carve away a side wall while a shoulder crossed it. Falling or strafing off a practice portal could strand the player in the backing wall. Cube paint could come from a different game than the mesh, and glass lights sampled a local image in screen space.
