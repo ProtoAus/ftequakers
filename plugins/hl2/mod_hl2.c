@@ -1508,6 +1508,7 @@ qboolean QDECL Mod_LoadHL2Model (model_t *mod, void *buffer, size_t fsize)
 			!Q_strcasecmp(mod->name, "models/ftesurf/css/w_snip_scout.mdl") ||
 			!Q_strcasecmp(mod->name, "models/ftesurf/css/w_pist_glock18.mdl") ||
 			!Q_strcasecmp(mod->name, "models/ftesurf/css/w_pist_usp.mdl") ||
+			!Q_strcasecmp(mod->name, "models/ftesurf/css/w_pist_usp_silencer.mdl") ||
 			!Q_strcasecmp(mod->name, "models/ftesurf/pg1/w_portalgun.mdl") ||
 			!Q_strcasecmp(mod->name, "models/ftesurf/pg2/w_portalgun.mdl"))
 		{

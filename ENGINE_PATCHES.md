@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2419 — Robot gear and the mounted USP variant (engine, HL2 plugin, client and server QC)
+
+**Problem.** The held USP stayed unsilenced and the robot lacked the corresponding hand motion. The knife used the wrong bind axis and a robot spark. Pistols were stretched out and the two long props shared much the same stance.
+
+**Change.** Admit the silenced USP through the same scoped CS:S world-model alias and bind pose as the plain USP. Publish the variant via the existing held-state key, fit it under the free hand and separate variant changes from reloads. Adjust grip, shade and movement per prop. Use mounted knife sounds and cosmetic cut marks. No new packet, gameplay change or bundled art.
+
+**Verified.** Isolated Linux engine and plugin, native codec test, NoDeploy, rig and pose checks, software GL on surf_pools and a loopback observer. Mounted model indices changed with both USP gestures. Human checks remain for hardware lighting and sound; knife effects approximate the original.
+
 ## Patch 2418 — Robot shoulders and held props (client QC only)
 
 **Problem.** At steep pitch the arm barely moved, the Scout support hand slid back and the Portal props sat wide and dark. The original Portal prop was rolled sideways. Third-person flashes were crossed sparks.

@@ -3367,6 +3367,7 @@ static int FS_FLocateFilePurpose(const char *filename, unsigned int lflags, floc
 				// Keep the retail pack, suffix and pure-mode checks below.
 				if (css && !Q_strncasecmp(member, "w_knife_t.", 10)) ext = member + 9;
 				else if (css && !Q_strncasecmp(member, "w_pist_usp.", 11)) ext = member + 10;
+				else if (css && !Q_strncasecmp(member, "w_pist_usp_silencer.", sizeof("w_pist_usp_silencer"))) ext = member + sizeof("w_pist_usp_silencer") - 1;
 				else if (css && !Q_strncasecmp(member, "w_pist_glock18.", 15)) ext = member + 14;
 				else if (css && !Q_strncasecmp(member, "w_snip_scout.", 13)) ext = member + 12;
 				else if (!css && !Q_strncasecmp(member, "w_knife.", 8)) ext = member + 7;
