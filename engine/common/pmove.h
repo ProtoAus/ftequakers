@@ -288,8 +288,9 @@ typedef struct
    and the server records 18 there (SV_SourceVersion), so its runs stay comparable and older readers keep reading them. */
 /* Version 20 keeps a player's upright hull above the sill of a rolled door.
    Version 21 keeps it between the jambs of an upright door.
-   Version 22 checks a lateral fit before a quarter-turn. */
-#define PMSRC_VERSION 22
+   Version 22 checks a lateral fit before a quarter-turn.
+   Version 23 commits a jamb fit only with its crossing. */
+#define PMSRC_VERSION 23
 
 typedef struct {
 	//standard quakeworld

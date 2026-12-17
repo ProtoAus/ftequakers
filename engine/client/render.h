@@ -202,6 +202,7 @@ typedef struct entity_s
 	//(constant, linear, quadratic attenuation, 1/(stopdot-stopdot2)).  Linear light, world axes; R_CalcModelLighting
 	//clears [0][3].  APPEND-ONLY as above.
 	vec4_t					srclight[SRCLIGHT_VEC4S];
+	vec4_t					portalplane; // P2439: posed model-space plane, RF_PORTALSLICE only. Rebuild plugins.
 } entity_t;
 
 #define MAX_GEOMSETS 32u

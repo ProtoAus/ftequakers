@@ -404,6 +404,9 @@ static int PM_ContactPortalGuide(const trace_t *wall, unsigned int solidmask, ve
 		AngleVectors(pe->angles, f, r, u);
 		if (DotProduct(f, wall->plane.normal) < 0.999f)
 			continue;
+		// The oval guide must not pull a player through a solid side or lid.
+		if (pe->portalshelf && PM_CONTACT_WALL_AXIAL(f) && fabsf(u[2]) >= 0.99999f)
+			continue;
 		if (f[2] >= 0.94f)
 		{
 			if (!PM_ContactFloorDrop(pe, f))
@@ -491,7 +494,9 @@ trace_t	PM_PlayerTracePortals(vec3_t start, vec3_t end, unsigned int solidmask, 
 {
 	qboolean contact;
 	trace_t trace = PM_PlayerTraceWithContact(start, end, MASK_PLAYERSOLID, tookportal ? &contact : NULL);
-	vec3_t guidedentry;
+	vec3_t guidedentry, turnend;
+	trace_t jamb;
+	qboolean turning = false;
 	int guided = -1;
 	if (tookportal) *tookportal = 0;
 	if (tookportal && trace.fraction < 1 && !trace.startsolid &&
@@ -499,8 +504,8 @@ trace_t	PM_PlayerTracePortals(vec3_t start, vec3_t end, unsigned int solidmask, 
 		trace.entnum == 0 && fabsf(trace.plane.normal[2]) < 0.001f)
 	{
 		// A diagonal walk along the jamb can hit the side before it
-		// reaches the transfer plane. Use one move for the checked
-		// side step, then let the normal trace own the crossing.
+		// reaches the transfer plane. V22 spent a whole move stepping
+		// sideways, even when the plane was still several moves away.
 		int j;
 		for (j = 1; j < pmove.numphysent; ++j)
 		{
@@ -520,9 +525,26 @@ trace_t	PM_PlayerTracePortals(vec3_t start, vec3_t end, unsigned int solidmask, 
 				delta[2] + pmove.player_mins[2] < -p->portalhalf[1] ||
 				delta[2] + pmove.player_maxs[2] > p->portalhalf[1])
 				continue;
+			if (movevars.sourceversion >= 23 && along + DotProduct(step, f) >= 0)
+				continue;
 			VectorCopy(start, target);
-			if (PM_FitTurn(p, target, start) && fabsf(DotProduct(target, r)-DotProduct(start, r)) > 0.03125f)
+			if (!PM_FitTurn(p, target, start) || fabsf(DotProduct(target, r)-DotProduct(start, r)) <= 0.03125f)
+				continue;
+			if (movevars.sourceversion == 22)
 				return PM_TurnTrace(start, target, p);
+
+			// Slide along the jamb from the swept fit. Keep the inward
+			// travel and vertical motion, including the part past the plane.
+			// Only a real hit on this door can commit either leg of the move.
+			edge = DotProduct(step, r);
+			VectorMA(step, -edge, r, step);
+			VectorAdd(target, step, turnend);
+			jamb = trace;
+			trace = PM_PlayerTrace(target, turnend, solidmask);
+			if (trace.entnum != j || trace.startsolid || trace.allsolid || trace.fraction >= 1)
+				return jamb;
+			turning = true;
+			break;
 		}
 	}
 	if (tookportal)
@@ -545,7 +567,7 @@ trace_t	PM_PlayerTracePortals(vec3_t start, vec3_t end, unsigned int solidmask, 
 
 			VectorCopy(pmove.safeorigin, safe);
 			VectorCopy((guided >= 0 ? guidedentry : trace.endpos), from);
-			VectorSubtract(end, trace.endpos, move);
+			VectorSubtract((turning ? turnend : end), trace.endpos, move);
 			if (PM_FitTurn(impact, from, start) && PM_PortalTransform(pmove.world, impact, from, move, newang, newvel, neweye))
 			{
 				trace_t exit;
@@ -609,6 +631,12 @@ trace_t	PM_PlayerTracePortals(vec3_t start, vec3_t end, unsigned int solidmask, 
 			else
 				Con_DPrintf("portal %i: transform refused from %.3f %.3f %.3f\n",
 					impact->info, trace.endpos[0], trace.endpos[1], trace.endpos[2]);
+			if (turning)
+			{
+				VectorCopy(safe, pmove.safeorigin);
+				pmove.safeorigin_known = safeknown;
+				return jamb;
+			}
 			if (guided >= 0)
 			{
 				// A rejected near-miss keeps the unaided wall trace and safe origin.

@@ -3024,7 +3024,7 @@ void SV_ReportMoveVars(void)
   fixed by the BSP, unlike entity props (mover 17's review 1), so the run and its replay agree on which.*/
 int SV_SourceVersion(void)
 {
-	if (PMSRC_VERSION == 22 && !sv.linkeddoors)
+	if (PMSRC_VERSION == 23 && !sv.linkeddoors)
 		return sv.world.worldmodel && sv.world.worldmodel->scaledprops ? 19 : 18;
 	return PMSRC_VERSION;
 }

@@ -8,6 +8,14 @@
 
 **Verified.** Linux isolated three-VM build and frame check. OpenGL replay probes covered camera cycle, orbit, paused free flight, seek, 4x playback and mouse-contaminated 140/210 turns; stationary, conflicting, erratic and unmarked CS:S turns stayed blank. Both menu tabs checked against overlapping controls at two sizes. Two clients saw the held stick and the attacker saw two ragdolls. Checked wall blocking, local host access and remote denial; longer reach, timed protection and revocation used a synthetic server fixture, not a real linked account. No deployment.
 
+## Patch 2439 — Walk through the turn and carry the pose through the wall
+
+**Problem.** On noneuclidean a stationary player could look airborne off-centre on a cube, or plant both feet on the lower floor. A quarter-turn fit spent a move on a sideways correction. A practice wall portal used the curved rim as its floor, displaced the external pose and could force chase into first person.
+
+**Change.** The pose uses stationary server support or a footprint probe, rejects boot planes more than a step below the supporting hull, and carries stride through nearby upright crossings. On linked maps Source mover 23 keeps a checked jamb adjustment tentative until that command also crosses and lands. Preserve previous pins and the ordinary 18/19 map selection. Use the same rectangular clearance for solid upright gun openings and their transfer tests, leaving eject mode optional. CSQC submits complementary posed alias surfaces at the two mouths and traces the chase arm through a linked wall. Rebuild client, server and plugins together (entity_t changed); pair with updated QC and reader.
+
+**Verified.** Linux native and three VM builds; on noneuclidean seven stationary edge positions changed from air to planted, the jump still acted, and the hips no longer dropped 36 units. A slow jamb approach kept its lateral position until crossing. Same chase distance at six positions across an elevated link under software GL. Dedicated loopback: one crossing, level exit, then gravity beyond the wall. Extracted C checks include blocked turns, old pins, crouched and standing floor/roof sweeps and 130 complementary mesh cuts. Recording reader tests passed and the local corpus report was unchanged. Hardware GL/Vulkan and a separate spectator under latency still need playtesting.
+
 ## Patch 2438 — Fit quarter turns, stand inside gun portals and see your legs
 
 **Problem.** A player hard against the side of a doorway could have enough clearance to enter but not enough height after a quarter turn. A practice portal ejected a player falling inside the mouth. In a long chain of rooms the end view could close, or show an empty room depending on door order. The local model was either hidden or clipped by the exit wall.

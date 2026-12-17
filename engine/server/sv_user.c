@@ -334,8 +334,10 @@ int SV_PMSrcVer(const float *pin)
 		return 15;
 	//Patch 2150: v19 collides scaled static props at their scale; a server records 18 on a map without any
 	//(SV_SourceVersion), and a 19 pin there (hand-made, or a plugin mismatch) moves as 18.
-	if (pin[0] == 22)
+	if (pin[0] == 23)
 		return SV_SourceVersion();
+	if (pin[0] == 22)
+		return sv.linkeddoors ? 22 : (sv.world.worldmodel && sv.world.worldmodel->scaledprops ? 19 : 18);
 	if (pin[0] == 21)
 		return sv.linkeddoors ? 21 : (sv.world.worldmodel && sv.world.worldmodel->scaledprops ? 19 : 18);
 	// Mover 20 was selected only on maps with rolled doors. Don't

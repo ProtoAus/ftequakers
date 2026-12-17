@@ -593,12 +593,27 @@ void GL_GAliasFlushOneSkin(char *skinname)
 	}
 }*/
 
+// Shared by consecutive immediate alias draws, like the alias mesh cache.
+static mesh_t portalslice;
+static int sliceverts, sliceindexes;
+
 //final is set when the renderer is going down.
 //if not set, this is mid-map, and everything should be regeneratable.
 void R_GAliasFlushSkinCache(qboolean final)
 {
 	int i;
 	bucket_t *b;
+	if (final && sliceverts)
+	{
+		BZ_Free(portalslice.xyz_array);
+		BZ_Free(portalslice.normals_array);
+		BZ_Free(portalslice.snormals_array);
+		BZ_Free(portalslice.tnormals_array);
+		BZ_Free(portalslice.st_array);
+		BZ_Free(portalslice.indexes);
+		memset(&portalslice, 0, sizeof(portalslice));
+		sliceverts = sliceindexes = 0;
+	}
 	for (i = 0; i < skincolourmapped.numbuckets; i++)
 	{
 		while((b = skincolourmapped.bucket[i]))
@@ -2552,6 +2567,86 @@ static qboolean R_GAlias_ShaderSkeletal(const shader_t *s)
 	return true;
 }
 
+// P2439: clip the animated skin, not the bind pose or the bounding box.
+// A triangle cut by one plane becomes at most a quad. Reuse its original
+// indices for the retained corners and add only the two edge crossings.
+static void R_AliasPortalSlice(mesh_t *m, const vec4_t plane)
+{
+	mesh_t *out = &portalslice;
+	int i, k, nv = m->numvertexes, ni = m->numindexes;
+	// Bound the persistent scratch for player meshes, independent of
+	// index_t width. Never read past a malformed model surface.
+	if (!m->indexes || !m->xyz_array || !m->st_array || !m->normals_array || !m->snormals_array || !m->tnormals_array ||
+		ni <= 0 || ni%3 || nv < 1 || nv > 65535 || ni > 393216)
+	{
+		m->numindexes = 0;
+		return;
+	}
+	out->numvertexes = nv;
+	out->numindexes = 0;
+	if (sliceverts < nv + 2*(ni/3))
+	{
+		sliceverts = nv + 2*(ni/3);
+#define SLICE_GROW(a) out->a = BZ_Realloc(out->a, sliceverts * sizeof(*out->a))
+		SLICE_GROW(xyz_array);
+		SLICE_GROW(st_array);
+		SLICE_GROW(normals_array);
+		SLICE_GROW(snormals_array);
+		SLICE_GROW(tnormals_array);
+#undef SLICE_GROW
+	}
+	if (sliceindexes < ni * 2)
+	{
+		sliceindexes = ni * 2;
+		out->indexes = BZ_Realloc(out->indexes, sliceindexes * sizeof(index_t));
+	}
+	memcpy(out->xyz_array, m->xyz_array, nv * sizeof(vecV_t));
+	if (m->xyz2_array)
+		for (i = 0; i < nv; i++)
+			VectorInterpolate(m->xyz_array[i], m->xyz_blendw[1], m->xyz2_array[i], out->xyz_array[i]);
+	memcpy(out->st_array, m->st_array, nv * sizeof(vec2_t));
+	memcpy(out->normals_array, m->normals_array, nv * sizeof(vec3_t));
+	memcpy(out->snormals_array, m->snormals_array, nv * sizeof(vec3_t));
+	memcpy(out->tnormals_array, m->tnormals_array, nv * sizeof(vec3_t));
+	for (i = 0; i < ni; i += 3)
+	{
+		index_t poly[4], a = m->indexes[i+2];
+		int count = 0;
+		float da;
+		if (a >= nv || m->indexes[i] >= nv || m->indexes[i+1] >= nv) { m->numindexes = 0; return; }
+		da = DotProduct(out->xyz_array[a], plane) + plane[3];
+		for (k = 0; k < 3; k++)
+		{
+			index_t b = m->indexes[i+k];
+			float db = DotProduct(out->xyz_array[b], plane) + plane[3];
+			if ((da < 0 && db > 0) || (da > 0 && db < 0))
+			{
+				float t = da / (da - db);
+				int j = out->numvertexes++;
+				if (j >= MAX_INDICIES) { m->numindexes = 0; return; }
+				poly[count++] = j;
+				memcpy(out->xyz_array[j], out->xyz_array[a], sizeof(vecV_t));
+				VectorInterpolate(out->xyz_array[a], t, out->xyz_array[b], out->xyz_array[j]);
+				VectorInterpolate(m->normals_array[a], t, m->normals_array[b], out->normals_array[j]);
+				VectorInterpolate(m->snormals_array[a], t, m->snormals_array[b], out->snormals_array[j]);
+				VectorInterpolate(m->tnormals_array[a], t, m->tnormals_array[b], out->tnormals_array[j]);
+				out->st_array[j][0] = (1-t)*m->st_array[a][0] + t*m->st_array[b][0];
+				out->st_array[j][1] = (1-t)*m->st_array[a][1] + t*m->st_array[b][1];
+			}
+			if (db >= 0) poly[count++] = b;
+			a = b;
+			da = db;
+		}
+		for (k = 2; k < count; k++)
+		{
+			out->indexes[out->numindexes++] = poly[0];
+			out->indexes[out->numindexes++] = poly[k-1];
+			out->indexes[out->numindexes++] = poly[k];
+		}
+	}
+	*m = *out;
+}
+
 void R_GAlias_DrawBatch(batch_t *batch)
 {
 	entity_t *e;
@@ -2580,7 +2675,14 @@ void R_GAlias_DrawBatch(batch_t *batch)
 		{
 			if (batch->user.alias.surfrefs[0] == surfnum)
 			{
-				/*needrecolour =*/ Alias_GAliasBuildMesh(&mesh, &batch->vbo, inf, surfnum, e, R_GAlias_ShaderSkeletal(batch->shader));
+				if (e->flags & RF_PORTALSLICE)
+				{
+					Alias_GAliasBuildMesh(&mesh, &batch->vbo, inf, surfnum, e, false);
+					batch->vbo = NULL; // the cut always uses CPU vertices
+					R_AliasPortalSlice(&mesh, e->portalplane);
+				}
+				else
+					Alias_GAliasBuildMesh(&mesh, &batch->vbo, inf, surfnum, e, R_GAlias_ShaderSkeletal(batch->shader));
 				//nettest: override this surface's colour attribute with the prop instance's baked
 				//per-vertex multiplier. Colours are in GLOBAL vertex order, so slice by the surface's
 				//firstvert; the mesh's (local, 0-based) indices then address it correctly. The VC

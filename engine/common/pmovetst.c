@@ -1239,6 +1239,16 @@ static void PM_ContactWallAperture(const vec3_t up, vec3_t a, vec3_t b)
 	}
 }
 
+// The solid wall throat is a box, independent of the decorative oval.
+// PG_WalkAlign places the centre PG_HH + 8 above the walk-in floor.
+// Measure clearance for the current hull so ducking never moves the sill.
+static float PM_ContactBoxHeight(const physent_t *p, const vec3_t f, const vec3_t u)
+{
+	if (!p->portalshelf || !PM_CONTACT_WALL_AXIAL(f) || fabsf(u[2]) < 0.99999f)
+		return 0;
+	return max(0, p->portalhalf[1] + 8 - 0.5f * (pmove.player_maxs[2] - pmove.player_mins[2]));
+}
+
 static float PM_ContactWallInset(const physent_t *p, const vec3_t normal, float support)
 {
 	if (movevars.sourceversion < 6 || !PM_CONTACT_WALL_AXIAL(normal))
@@ -1254,7 +1264,7 @@ static float PM_ContactWallInset(const physent_t *p, const vec3_t normal, float 
 static qboolean PM_ContactWallHull(const physent_t *p, const vec3_t a, const vec3_t b, vec3_t mins, vec3_t maxs)
 {
 	vec3_t f, r, u, half, centre, d[2];
-	float front, inset, x, y, w, h;
+	float front, inset, x, y, w, h, box;
 	int axis, i;
 	if (p->isportal != PM_PORTAL_CONTACT || p->nonsolid || movevars.physicsmode != PHYSMODE_SOURCE ||
 		movevars.sourceversion < 6 || p->portalhalf[0] <= 0 || p->portalhalf[1] <= 0)
@@ -1276,7 +1286,9 @@ static qboolean PM_ContactWallHull(const physent_t *p, const vec3_t a, const vec
 	VectorSubtract(d[0], p->origin, d[0]);
 	VectorAdd(b, centre, d[1]);
 	VectorSubtract(d[1], p->origin, d[1]);
-	PM_ContactWallAperture(u, d[0], d[1]);
+	box = PM_ContactBoxHeight(p, f, u);
+	if (box) h = box;
+	else PM_ContactWallAperture(u, d[0], d[1]);
 	for (i = 0; i < 2; ++i)
 	{
 		front = DotProduct(d[i], f) - half[axis];
@@ -1284,7 +1296,7 @@ static qboolean PM_ContactWallHull(const physent_t *p, const vec3_t a, const vec
 			return false;
 		x = DotProduct(d[i], r) / w;
 		y = DotProduct(d[i], u) / h;
-		if (x*x + y*y > 1)
+		if (box ? (fabsf(x) > 1 || fabsf(y) > 1) : x*x + y*y > 1)
 			return false;
 	}
 	VectorCopy(pmove.player_mins, mins);
@@ -1301,48 +1313,40 @@ static qboolean PM_ContactWallTrace(physent_t *world, const physent_t *p, vec3_t
 		return false;
 	// A fresh native trace: the ordinary trace memo keys the full hull.
 	world->model->funcs.NativeTrace(world->model, 0, NULL, NULL, a, b, mins, maxs, pmove.capsule, MASK_PLAYERSOLID, trace);
-	// A downward ground probe can aim past the bottom of the oval, but
+	// A downward ground probe can aim past the bottom of the opening, but
 	// actually stop on the floor still inside it. Check the real endpoint.
 	if (PM_ContactWallHull(p, a, trace->endpos, mins, maxs))
 		return true;
 	if (p->portalshelf && !trace->startsolid && !trace->allsolid)
 	{
-		// The reduced trace already checked the world. Clip its clear
-		// prefix to the oval, only while actually leaning into the wall.
-		// Axis-aligned response makes the sill walkable, not a slide ramp.
-		vec3_t f, r, u, d, step, point;
-		float lo = 0, hi = trace->fraction, dx, dz, side, height;
-		int i, axis;
+		// Only clip the clear prefix, and only while leaning into the
+		// wall. The first crossed face wins, even on a diagonal.
+		vec3_t f, r, u, d, step;
+		float w, h, dx, dz, side, height;
+		int axis;
 		AngleVectors(p->angles, f, r, u);
 		axis = fabsf(f[0]) > 0.5f ? 0 : 1;
 		VectorSubtract(a, p->origin, d);
-		if (DotProduct(d, f) + min(f[axis]*pmove.player_mins[axis], f[axis]*pmove.player_maxs[axis]) >= 0 || fabsf(u[2]) < 0.99999f)
+		h = PM_ContactBoxHeight(p, f, u);
+		if (!h || DotProduct(d, f) + min(f[axis]*pmove.player_mins[axis], f[axis]*pmove.player_maxs[axis]) >= 0)
 			return false;
+		w = PM_CONTACT_APERTURE * p->portalhalf[0];
 		VectorSubtract(b, a, step);
-		for (i = 0; i < 16; ++i)
-		{
-			float mid = (lo + hi) * 0.5f;
-			VectorMA(a, mid, step, point);
-			if (PM_ContactWallHull(p, a, point, mins, maxs)) lo = mid;
-			else hi = mid;
-		}
-		VectorMA(a, lo, step, point);
-		VectorSubtract(point, p->origin, d);
-		d[2] += 0.5f * (pmove.player_mins[2] + pmove.player_maxs[2]);
-		PM_ContactWallAperture(u, d, point);
+		VectorMA(d, 0.5f, pmove.player_mins, d);
+		VectorMA(d, 0.5f, pmove.player_maxs, d);
 		dx = DotProduct(step, r);
 		dz = step[2];
-		side = DotProduct(d, r) * dx / (p->portalhalf[0]*p->portalhalf[0]);
-		height = d[2] * dz / (p->portalhalf[1]*p->portalhalf[1]);
-		if (max(side, height) <= 0)
+		side = dx ? ((dx < 0 ? -w : w) - DotProduct(d, r)) / dx : 2;
+		height = dz ? ((dz < 0 ? -h : h) - d[2]) / dz : 2;
+		if (min(side, height) > trace->fraction)
 			return false;
 		memset(trace, 0, sizeof(*trace));
-		if (height > side)
+		if (height <= side)
 			trace->plane.normal[2] = dz < 0 ? 1 : -1;
 		else
 			VectorScale(r, dx < 0 ? 1 : -1, trace->plane.normal);
-		trace->fraction = lo;
-		VectorMA(a, lo, step, trace->endpos);
+		trace->fraction = max(0, min(side, height));
+		VectorMA(a, trace->fraction, step, trace->endpos);
 		trace->plane.dist = DotProduct(trace->endpos, trace->plane.normal);
 		return true;
 	}
@@ -1534,6 +1538,17 @@ static qboolean PM_ContactPortalHit (const physent_t *pe, const vec3_t a, const 
 {
 	float w = PM_CONTACT_APERTURE * pe->portalhalf[0], h = PM_CONTACT_APERTURE * pe->portalhalf[1];
 	vec3_t entry, end;
+	float box = PM_ContactBoxHeight(pe, f, u);
+	if (box)
+	{
+		// Use exactly the same opening as the wall cut. In particular a
+		// walker in either lower corner must be able to cross back out.
+		if (db >= 0 || da < -PM_CONTACT_BAND || (da < 0 && da - db < 0.001f))
+			return false;
+		*frac = da > 0 ? da / (da - db) : 0;
+		VectorInterpolate(a, *frac, b, entry);
+		return fabsf(DotProduct(entry, r)) <= w && fabsf(entry[2]) <= box;
+	}
 	VectorCopy(a, entry);
 	VectorCopy(b, end);
 	if (movevars.sourceversion >= 6 && PM_CONTACT_WALL_AXIAL(f))
@@ -1786,7 +1801,7 @@ static trace_t PM_TraceHullInternal(vec3_t start, vec3_t end, unsigned int solid
 					}
 					if (!PM_ContactWallTrace(pe, gate, start, nearend, &reduced))
 					{
-						// The actual walk or fall leaves the oval before a transfer
+						// The actual walk or fall leaves the opening before a transfer
 						// or full hull clearance. Spend this move backing out of
 						// the wall instead of pinning the player in startsolid.
 						// Never displace a ground probe or a speculative trace.

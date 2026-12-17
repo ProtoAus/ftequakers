@@ -1151,6 +1151,47 @@ static void QCBUILTIN PF_R_AddEntity(pubprogfuncs_t *prinst, struct globalvars_s
 	}
 }
 
+// One posed entity, two complementary half spaces. Compute the cut in
+// model space once, so both sides interpolate exactly the same vertices.
+static void QCBUILTIN PF_R_AddEntityPortal(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	csqcedict_t *in = (void*)G_EDICT(prinst, OFS_PARM0);
+	entity_t ent;
+	vec3_t delta, axes[3];
+	int i, j;
+	G_FLOAT(OFS_RETURN) = false;
+	if (prinst->callargc != 7 || ED_ISFREE(in) || !in->entnum || cl_maxvisedicts - cl_numvisedicts < 2)
+		return;
+	for (i = 1; i <= 6; i++)
+		for (j = 0; j < 3; j++)
+			if (!isfinite(G_VECTOR(OFS_PARM0 + i*3)[j]))
+				return;
+	if (!CopyCSQCEdictToEntity(in, &ent) || !ent.model || ent.model->type != mod_alias)
+		return;
+	VectorSubtract(ent.origin, G_VECTOR(OFS_PARM1), delta);
+	ent.flags |= RF_PORTALSLICE;
+	for (i = 0; i < 3; i++)
+	{
+		ent.portalplane[i] = DotProduct(ent.axis[i], G_VECTOR(OFS_PARM2)) * ent.scale;
+		VectorCopy(ent.axis[i], axes[i]);
+	}
+	ent.portalplane[3] = DotProduct(delta, G_VECTOR(OFS_PARM2));
+	V_AddAxisEntity(&ent);
+	// The remaining three arguments are the images of world X,Y,Z.
+	for (j = 0; j < 3; j++)
+	{
+		vec3_t row = {G_VECTOR(OFS_PARM4)[j], G_VECTOR(OFS_PARM5)[j], G_VECTOR(OFS_PARM6)[j]};
+		ent.origin[j] = G_VECTOR(OFS_PARM3)[j] + DotProduct(delta, row);
+		for (i = 0; i < 3; i++)
+			ent.axis[i][j] = DotProduct(axes[i], row);
+	}
+	for (i = 0; i < 4; i++)
+		ent.portalplane[i] = -ent.portalplane[i];
+	ent.pvscache.num_leafs = -1;
+	V_AddAxisEntity(&ent);
+	G_FLOAT(OFS_RETURN) = true;
+}
+
 static void QCBUILTIN PF_R_AddEntityLighting(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
 {
 	csqcedict_t *in = (void*)G_EDICT(prinst, OFS_PARM0);
@@ -8171,6 +8212,7 @@ static struct {
 	{"clearscene",				PF_R_ClearScene,	300},				// #300 void() clearscene (EXT_CSQC)
 	{"addentities",				PF_R_AddEntityMask,	301},				// #301 void(float mask) addentities (EXT_CSQC)
 	{"addentity",				PF_R_AddEntity,		302},					// #302 void(entity ent) addentity (EXT_CSQC)
+	{"addentity_portal",		PF_R_AddEntityPortal,		0},
 	{"addentity_lighting",		PF_R_AddEntityLighting,		0},
 	{"addentity_lightingorigin",	PF_R_AddEntityLightingOrigin,	0},
 	{"addentity_lightingoffset",	PF_R_AddEntityLightingOffset,	0},
