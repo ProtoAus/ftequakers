@@ -6,6 +6,14 @@
 
 **Verified.** Linux client, NoDeploy QC and qcframes, inventory and Story tests including denial before each unlock. Offline GL inventory transitions showed three distinct non-preview cards, one at a time; both legacy model-off commands pointed to chapter 8. No changes to the crash simulation or protocol.
 
+## Patch 2416 — Shoulder view and surface effects (client QC and config)
+
+**Problem.** The live third-person sweep used a fixed offset, steep pitch sent the robot wrist through its chest, and normalizing a nearly cancelled strafe produced a full stride. Ordinary impacts had a generic concrete sound or a mechanical spark.
+
+**Change.** Sweep configurable offsets, keep the right grip clear of the torso and shorten opposing steps without touching movement. First- and third-person visuals share the render-surface lookup, locally mounted material decals, particles and sound selection. No retail assets, native changes or protocol additions. Native pin remains patch-2417.
+
+**Verified.** Linux NoDeploy and qcframes; isolated software GL on surf_pools, instrumented pose sweeps and material substitutions, including missing art. See WOS `cfg/test/p2416aim.cfg`. Hardware GPU and audio mix are still human checks.
+
 ## Patch 2415 — Spray cans and the Beta House (engine, client/menu/server QC, surfd)
 
 **Problem.** The brush chose a free colour independently of the account. The original body was a base model without a crash rig. Neither could be earned from Story or Events.
