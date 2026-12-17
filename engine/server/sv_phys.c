@@ -3024,14 +3024,14 @@ void SV_ReportMoveVars(void)
   fixed by the BSP, unlike entity props (mover 17's review 1), so the run and its replay agree on which.*/
 int SV_SourceVersion(void)
 {
-	if (PMSRC_VERSION == 20 && !sv.linkeddoors)
+	if (PMSRC_VERSION == 21 && !sv.linkeddoors)
 		return sv.world.worldmodel && sv.world.worldmodel->scaledprops ? 19 : 18;
 	return PMSRC_VERSION;
 }
 
 /* Select once from the spawn text, not from the current set of open doors.
    Include overrides and inactive doors. Never change the pin mid-run. */
-static qboolean SV_HasRolledDoor(const char *entities)
+static void SV_ScanLinkedDoors(const char *entities)
 {
 	// Use the spawn reader: it consumes even an oversized or escaped value
 	// in full. COM_ParseOut can stop in its middle and lose key alignment.
@@ -3048,8 +3048,15 @@ static qboolean SV_HasRolledDoor(const char *entities)
 		}
 		else if (!strcmp(qcc_token, "}"))
 		{
-			if (depth && !--depth && linked && rolled)
-				return true;
+			if (depth && !--depth && linked)
+			{
+				sv.linkeddoors = true;
+				if (rolled)
+				{
+					sv.rolleddoors = true;
+					return;
+				}
+			}
 		}
 		else if (depth == 1)
 		{
@@ -3075,12 +3082,13 @@ static qboolean SV_HasRolledDoor(const char *entities)
 			}
 		}
 	}
-	return false;
 }
 
 void SV_SelectPortalMover(const char *entities)
 {
-	sv.linkeddoors = Q_strcasestr(entities, "linked_portal_door") && SV_HasRolledDoor(entities);
+	sv.linkeddoors = sv.rolleddoors = false;
+	if (Q_strcasestr(entities, "linked_portal_door"))
+		SV_ScanLinkedDoors(entities);
 	Cvar_ForceSet(&pm_sourceversion, va("%d", SV_SourceVersion()));
 	SV_SetSourceMoveVars();
 }

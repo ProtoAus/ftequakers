@@ -1388,6 +1388,7 @@ typedef struct
 	*/
 	float refractamount, reflectamount;
 	float bluramount;	//FTESurf Patch 866
+	qboolean localrefract;	// a picture behind the glass, not the scene capture
 	qboolean blurrefract;	//FTESurf Patch 877: Water's BLURRY_REFRACT, the only path that applies $refracttint
 	qboolean nowritez;	//FTESurf Patch 878: Refract's $nowritez
 	qboolean alpha_set;	//FTESurf Patch 878: $alpha was given (alphaval 0 also means unset)
@@ -2962,6 +2963,8 @@ static char *VMT_ParseBlock(const char *fname, vmtstate_t *st, char *line)
 			st->refractamount = atof(value);
 			st->refractamount_set = true;
 		}
+		else if (!Q_strcasecmp(key, "$localrefract"))
+			st->localrefract = !!atoi(value);
 		else if (!Q_strcasecmp(key, "$bluramount"))
 			st->bluramount = atof(value);	//FTESurf Patch 866: Refract's BLUR combo; water.glsl has no blur stage
 		else if (!Q_strcasecmp(key, "$nowritez"))
@@ -5362,6 +5365,10 @@ static void Shader_GenerateFromVMT(parsestate_t *ps, vmtstate_t *st, const char 
 			}
 			if (*st->refracttinttexture)
 				Q_strlcat(args, "#TINTTEX", sizeof(args));
+			// Only a real base texture can use the pane's UVs. Never pin a
+			// $currentrender capture to a model when the texture is absent.
+			if (st->localrefract && !st->basedefaulted)
+				Q_strlcat(args, "#LOCALREFRACT", sizeof(args));
 			if ((int)st->bluramount >= 1)	//an integer combo clamped to 0..1 (refract_dx9_helper.cpp:92-105)
 				Q_strlcat(args, "#BLUR", sizeof(args));
 			if (!*nm)

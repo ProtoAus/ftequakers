@@ -38,6 +38,9 @@
 
 varying vec2 tex_c;
 varying vec4 tf_c;
+#ifdef LOCALREFRACT
+varying vec2 vmt_localuv;
+#endif
 #ifdef REFLECTCUBEMASK
 varying vec3 incident;
 varying mat3 invsurface;
@@ -50,6 +53,9 @@ void main()
 	vec3 w, n, s, t;
 	gl_Position = tf_c = skeletaltransform_wnst(w, n, s, t);
 	tex_c = v_texcoord + e_time * vec2(SCROLL);
+#ifdef LOCALREFRACT
+	vmt_localuv = v_texcoord;
+#endif
 #ifdef REFLECTCUBEMASK
 	incident = w - e_eyepos;
 	invsurface = mat3(s, t, n);
@@ -76,7 +82,13 @@ void main()
 #endif
 	// Source's normal maps are DX: green is flipped (lightmapped.glsl).
 	vec3 tn = vec3(nrm.r, 1.0 - nrm.g, nrm.b) * 2.0 - 1.0;
+#ifdef LOCALREFRACT
+	// The image is mounted behind the pane. Keep both it and the warp
+	// in material coordinates (T down), not the camera's frame.
+	vec2 sc = vmt_localuv;
+#else
 	vec2 sc = (1.0 + tf_c.xy / tf_c.w) * 0.5;
+#endif
 #ifdef NOWARP
 	vec2 rc = sc;	// no $normalmap: Source's DX9 Refract has nothing to warp by
 #else
@@ -86,7 +98,11 @@ void main()
 #else
 	float amount = float(REFRAMOUNT);
 #endif
+#ifdef LOCALREFRACT
+	vec2 rc = sc + vec2(tn.x, -tn.y) * (nrm.a * amount);
+#else
 	vec2 rc = sc + tn.xy * (nrm.a * amount);
+#endif
 #endif
 #ifdef BLUR
 	// refract_ps20b's BLUR 1: nine taps from four bilinear ones, 1/512 apart.

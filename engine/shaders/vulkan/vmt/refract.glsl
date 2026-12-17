@@ -13,6 +13,7 @@
 !!argf envcontrast=0.0
 !!argb tinttex=false
 !!argb blur=false
+!!argb localrefract=false
 !!argb nowarp=false
 !!argb additive=false
 !!argb alphatest=false
@@ -24,10 +25,12 @@ layout(location=0) varying vec2 tc;
 layout(location=1) varying vec4 clip;
 layout(location=2) varying vec3 incident;
 layout(location=3) varying mat3 tbn;
+layout(location=6) varying vec2 localUV;
 #ifdef VERTEX_SHADER
 void main()
 {
 	gl_Position = clip = ftetransform();
+	localUV = v_texcoord;
 	tc = v_texcoord + e_time * arg_scroll;
 	incident = v_position - e_eyepos;
 	tbn = mat3(v_svector, v_tvector, v_normal);
@@ -45,6 +48,8 @@ vec2 refractUV(vec2 uv, vec2 origin, vec2 extent, vec2 captureSize)
 }
 vec3 scene(vec2 uv)
 {
+	if (arg_localrefract)
+		return texture2D(s_refr, uv).rgb;
 	if (captureRect.z > 0.0)
 		uv = refractUV(uv, captureRect.xy, captureRect.zw, vec2(textureSize(s_refr, 0)));
 	else
@@ -62,7 +67,8 @@ void main()
 	if (arg_alphatest && nrm.a < 0.5)
 		discard;
 	vec3 tn = vec3(nrm.r, 1.0 - nrm.g, nrm.b) * 2.0 - 1.0;
-	vec2 uv = clip.xy / clip.w * 0.5 + 0.5;
+	// Local images use the mesh UVs, not the scene or its capture rect.
+	vec2 uv = arg_localrefract ? localUV : clip.xy / clip.w * 0.5 + 0.5;
 	if (!arg_nowarp)
 	{
 		float amount = arg_reframount;
@@ -77,9 +83,12 @@ void main()
 	if (arg_blur)
 	{
 		const float b = 1.0 / 512.0, h = 0.5 / 512.0;
-		colour = scene(uv + vec2(-h, h)) * (4.0 / 9.0)
-		       + (scene(uv + vec2(b, h)) + scene(uv + vec2(-h, -b))) * (2.0 / 9.0)
-		       + scene(uv + vec2(b, -b)) * (1.0 / 9.0);
+		// Only the scene copy is inverted relative to GL. Local taps
+		// address the same rows in material space on both backends.
+		float y = arg_localrefract ? 1.0 : -1.0;
+		colour = scene(uv + vec2(-h, -h*y)) * (4.0 / 9.0)
+		       + (scene(uv + vec2(b, -h*y)) + scene(uv + vec2(-h, b*y))) * (2.0 / 9.0)
+		       + scene(uv + vec2(b, b*y)) * (1.0 / 9.0);
 	}
 	else
 		colour = scene(uv);

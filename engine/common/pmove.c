@@ -470,9 +470,9 @@ trace_t	PM_PlayerTracePortals(vec3_t start, vec3_t end, unsigned int solidmask, 
 			vec3_t from;
 			vec3_t newang, neweye, newvel = {0,0,0}, safe;
 			qboolean safeknown = pmove.safeorigin_known;
-			qboolean rolledexit = impact->isportal != PM_PORTAL_CONTACT && impact->portalhalf[0] > 0 &&
-				movevars.physicsmode == PHYSMODE_SOURCE && movevars.sourceversion >= 20 &&
-				fabs(impact->portaltransform[2][2]) > 0.99999f;
+			qboolean guardedexit = impact->isportal != PM_PORTAL_CONTACT && impact->portalhalf[0] > 0 &&
+				movevars.physicsmode == PHYSMODE_SOURCE && (movevars.sourceversion >= 21 ||
+				(movevars.sourceversion >= 20 && fabs(impact->portaltransform[2][2]) > 0.99999f));
 
 			VectorCopy(pmove.safeorigin, safe);
 			VectorCopy((guided >= 0 ? guidedentry : trace.endpos), from);
@@ -483,7 +483,7 @@ trace_t	PM_PlayerTracePortals(vec3_t start, vec3_t end, unsigned int solidmask, 
 				vec3_t exit_end;
 				int i, tmp;
 				VectorAdd(from, move, exit_end);
-				if (impact->isportal != PM_PORTAL_CONTACT && !rolledexit)
+				if (impact->isportal != PM_PORTAL_CONTACT && !guardedexit)
 					VectorCopy(exit_end, end);
 
 				// Re-trace what remains of this move on the far side.
@@ -553,9 +553,9 @@ trace_t	PM_PlayerTracePortals(vec3_t start, vec3_t end, unsigned int solidmask, 
 				trace = PM_PlayerTrace(start, end, solidmask);
 				impact->nonsolid = false;
 			}
-			else if (rolledexit)
+			else if (guardedexit)
 			{
-				// A refused rolled exit is a wall, not a licence to walk
+				// A refused exit is a wall, not a licence to walk
 				// behind the gate. Stay one trace epsilon in front: rounding
 				// onto the far side defeats the next front-to-back test.
 				float approach = DotProduct(start, trace.plane.normal) - DotProduct(end, trace.plane.normal);

@@ -141,7 +141,7 @@ typedef struct server_s
 	char		modelname[MAX_QPATH];		// maps/<name>.bsp, for model_precache[0]
 
 	world_t world;
-	qboolean linkeddoors;	// fixed for the map, not the current set of open gates
+	qboolean linkeddoors, rolleddoors;	// fixed at spawn; rolleddoors is the old v20 pin selector
 
 	union {
 #ifdef Q2SERVER

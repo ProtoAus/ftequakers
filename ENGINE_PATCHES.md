@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2435 — Keep the player clear of portal edges (engine, HL2 and recording reader)
+
+**Problem.** A doorway could carve away a side wall while a shoulder crossed it. Falling or strafing off a practice portal could strand the player in the backing wall. Cube paint could come from a different game than the mesh, and glass lights sampled a local image in screen space.
+
+**Change.** Mover 21 tests the whole width at upright jambs and stops at a refused exit. Select it for linked-door maps only; keep the old rolled-door selector for mover 20 recordings. At a gun portal, a move that would leave the oval before clearing the wall can instead back out along the normal, subject to a sweep and full hull fit. Match cube skins and normals to the model's mount. Use mesh coordinates for local Refract images, not for scene captures.
+
+**Verified.** Linux client, server and HL2 build. On noneuclidean the side wall stopped a walk 16 units from the face and the doorway still passed the player. The trapped wall shot settled on the floor, then jump and back worked without another crossing. OpenGL views showed matching cube rings and fixed lights at both angles. Vulkan programs compiled and validated, not visually checked. Native rim, jamb, landing, carve and mount tests passed. Reader results unchanged on 1617 files; 20 paired native verdicts unchanged, including five refusals.
+
 ## Patch 2434 — Reuse small Vulkan texture uploads (client engine)
 
 **Problem.** The rolling snow mask updates an existing image. Allocating, mapping and freeing a staging buffer for every update could cost more than a frame even on a warm map. On Canals the allocator/map took 17.35 ms on one frame and freeing took 14.27 ms on another. Acquiring the display image was cheap on those frames.

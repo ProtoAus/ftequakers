@@ -3298,6 +3298,22 @@ Sets com_filesize and one of handle or file
 */
 //if loc is valid, loc->search is always filled in, the others are filled on success.
 //returns 0 if couldn't find.
+// Match the complete family boundary, never a sibling prop (metal_box2).
+// The render mesh UVs, skins and normal maps differ between the games.
+static qboolean FS_IsPortalCubeFile(const char *filename)
+{
+	static const char model[] = "models/props/metal_box";
+	static const char material[] = "materials/models/props/metal_box";
+	if (!Q_strncasecmp(filename, model, sizeof(model)-1))
+		return filename[sizeof(model)-1] == '.';
+	if (!Q_strncasecmp(filename, material, sizeof(material)-1))
+	{
+		const char *suffix = filename + sizeof(material)-1;
+		return (*suffix == '.' || *suffix == '_') && !strpbrk(suffix, "/\\");
+	}
+	return false;
+}
+
 static int FS_FLocateFilePurpose(const char *filename, unsigned int lflags, flocation_t *loc, qboolean readonly_asset)
 {
 	int depth=0;
@@ -3618,7 +3634,7 @@ static int FS_FLocateFilePurpose(const char *filename, unsigned int lflags, floc
 			fs_finds++;
 			found = search->handle->FindFile(search->handle, loc, filename, pf);
 			if (found == FF_FOUND && *fs_boxsecond && !*preferhint && !com_purepaths && fs_puremode < 2 &&
-				!Q_strncasecmp(filename, "models/props/metal_box.", sizeof("models/props/metal_box.")-1) &&
+				FS_IsPortalCubeFile(filename) &&
 				(FS_Addon_IsFamily(search, fs_boxsecond, strlen(fs_boxsecond)) ||
 				 // A previous map's copy may survive with fs_autounmount 0.
 				 ((search->flags & SPF_ADDON) && FS_Cache_IsOurDir(search->logicalpath))))

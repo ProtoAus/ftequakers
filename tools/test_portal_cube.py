@@ -48,6 +48,7 @@ start = src.index('int base = depth;', src.index('static int FS_FLocateFilePurpo
 end = src.index('\n\t}\nfail:', start)
 subject = preamble + definition('static qboolean FS_Addon_IsFamily(const searchpath_t *sp, const char *syspath, size_t len)')
 subject += definition('static qboolean FS_Cache_IsOurDir(const char *syspath)')
+subject += definition('static qboolean FS_IsPortalCubeFile(const char *filename)')
 subject += r'''
 static int choose(const char *filename,flocation_t *loc,int lflags,void *pf){
     searchpath_t *search; int depth=0,found=0;
@@ -65,6 +66,12 @@ int main(void){
     pack.flags=3;
     strcpy(hit.logicalpath,"/cache/oldpack");
     assert(choose(model,&loc,8,&first)==2 && loc.search==&pack && loc.len==18);
+    assert(choose("materials/models/props/metal_box.vmt",&loc,8,&first)==2 && loc.search==&pack);
+    assert(choose("materials/models/props/METAL_BOX.vtf",&loc,8,&first)==2 && loc.search==&pack);
+    assert(choose("materials/models/props/metal_box_skin001.vmt",&loc,8,&first)==2 && loc.search==&pack);
+    assert(choose("materials/models/props/metal_box_normal.vtf",&loc,8,&first)==2 && loc.search==&pack);
+    assert(choose("materials/models/props/metal_box2.vmt",&loc,8,&first)==1 && loc.search==&hit);
+    assert(choose("materials/models/props/metal_box_skin/other.vtf",&loc,8,&first)==1 && loc.search==&hit);
     assert(pack.flags==3 && hit.flags==3);
     assert(choose("models/props/metal_box2.phy",&loc,0,&first)==1 && loc.search==&hit);
     com_purepaths=&hit;
