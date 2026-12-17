@@ -277,6 +277,11 @@ float fs_accessed_time;	//timestamp of read (does not include flocates, which sh
 //SPECIFIC game's copy of a same-named map loads (CS:S cs_assault over the higher-priority CS1.6 one) without
 //reordering/rebuilding the searchpaths.  Empty => today's plain highest-priority behaviour.
 char fs_preferhint[MAX_OSPATH];
+// Portal and Portal 2 ship a different model AND collision hull under
+// the same name. When both are required, honour mapdeps order within
+// that pair, even when a user's persistent mounts are in reverse order.
+static char fs_boxfirst[MAX_OSPATH], fs_boxsecond[MAX_OSPATH];
+static qboolean FS_Addon_IsFamily(const searchpath_t *sp, const char *syspath, size_t len);
 static char fs_knife_assets_path[MAX_OSPATH];
 static char fs_css_weapon_assets_path[MAX_OSPATH];
 static char fs_portal_pack[2][MAX_OSPATH];
@@ -3601,7 +3606,8 @@ static int FS_FLocateFilePurpose(const char *filename, unsigned int lflags, floc
 
 	if (((lflags & FSLF_IGNOREPURE) || fs_puremode < 2) && found == FF_NOTFOUND)
 	{
-		// optionally check the non-pure paths too.
+		// Only reconsider an addon hit, before committing references/depth.
+		int base = depth;
 		for (search = com_searchpaths ; search ; search = search->next)
 		{
 			if ((lflags & FSLF_SECUREONLY) && (search->flags & SPF_UNTRUSTED))
@@ -3610,6 +3616,30 @@ static int FS_FLocateFilePurpose(const char *filename, unsigned int lflags, floc
 				depth += ((search->flags & SPF_EXPLICIT) || (lflags & FSLF_DEPTH_INEXPLICIT));
 			fs_finds++;
 			found = search->handle->FindFile(search->handle, loc, filename, pf);
+			if (found == FF_FOUND && *fs_boxsecond && !*preferhint && !com_purepaths && fs_puremode < 2 &&
+				!Q_strncasecmp(filename, "models/props/metal_box.", sizeof("models/props/metal_box.")-1) &&
+				FS_Addon_IsFamily(search, fs_boxsecond, strlen(fs_boxsecond)))
+			{
+				searchpath_t *alt;
+				for (alt = com_searchpaths; alt; alt = alt->next)
+				{
+					flocation_t candidate = {0};
+					if ((lflags & FSLF_SECUREONLY) && (alt->flags & SPF_UNTRUSTED))
+						continue;
+					if (!((lflags & FSLF_IGNOREBASEDEPTH) && (alt->flags & SPF_BASEPATH)))
+						base += ((alt->flags & SPF_EXPLICIT) || (lflags & FSLF_DEPTH_INEXPLICIT));
+					if ((alt->flags & (SPF_TEMPORARY|SPF_UNTRUSTED)) || !FS_Addon_IsFamily(alt, fs_boxfirst, strlen(fs_boxfirst)))
+						continue;
+					fs_finds++;
+					if (alt->handle->FindFile(alt->handle, &candidate, filename, NULL) == FF_FOUND)
+					{
+						*loc = candidate;
+						search = alt;
+						depth = base;
+						break;
+					}
+				}
+			}
 			if (found)
 			{
 				if (!(lflags & FSLF_DONTREFERENCE))
@@ -12016,6 +12046,7 @@ static void FS_SessionMounts_Forget(void)
 static void FS_AutoMount_Forget(void)	//ftesurf (P184): forward-declared at the top of the file, called from FS_FreePaths
 {
 	FS_GoldSrc_Forget();	//P1656
+	*fs_boxfirst = *fs_boxsecond = 0;
 	fs_numautomounted = 0;
 	fs_numautomountwant = 0;
 	FS_SessionMounts_Forget();
@@ -13658,6 +13689,7 @@ void FS_AutoMountForMapEx(const char *mapname, qboolean localimports)
 	Before the fs_automount early-out, because the previous map's harvest has to be flushed
 	even if the cvar was turned off in between. */
 	FS_Cache_EndMap();
+	*fs_boxfirst = *fs_boxsecond = 0;
 	fs_gswant = false;	//P1656
 
 	//ftesurf (P231): "I do not know" is the honest answer on every path that gives up below,
@@ -13802,7 +13834,16 @@ void FS_AutoMountForMapEx(const char *mapname, qboolean localimports)
 	There is no global cache mount any more, so a proven load mounts each pack's cache
 	DIRECTORY in that pack's place -- and the want-set has to name those directories, or
 	P184's drop pass would unmount them again on the very next map for not being wanted. */
-	cached = fs_assetcache.ival && numwant && !numgs && FS_Cache_MapIsComplete(want, wantpath, numwant);
+	// Older cache manifests prove an unordered pack set, not which game
+	// supplied the hull. Use the actual packs on this ambiguous pair.
+	for (i = 0; i < numwant; i++)
+	{
+		if (!*wantpath[i] || (Q_strcasecmp(wantspec[i], "steam:Portal 2/portal2") && Q_strcasecmp(wantspec[i], "steam:Portal/portal")))
+			continue;
+		if (!*fs_boxfirst) Q_strncpyz(fs_boxfirst, wantpath[i], sizeof(fs_boxfirst));
+		else if (Q_strcasecmp(wantpath[i], fs_boxfirst)) Q_strncpyz(fs_boxsecond, wantpath[i], sizeof(fs_boxsecond));
+	}
+	cached = fs_assetcache.ival && numwant && !numgs && !*fs_boxsecond && FS_Cache_MapIsComplete(want, wantpath, numwant);
 	for (i = 0; i < numwant; i++)
 	{
 		cachedir[i][0] = 0;

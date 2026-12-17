@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2430 — Use the same cube on both sides (engine filesystem)
+
+**Problem.** Two games can supply different hulls for the same metal crate. With persistent mounts on one side and on-demand mounts on the other, one side saw a player on the floor as inside the crate, correcting the jump four units sideways every frame.
+
+**Change.** When the map explicitly asks for both, give the first of the two games in the map's list priority within this model family. Preserve map, mod and pure lookups, and use the ordinary result if the preferred file is absent. Mount the originals instead of trusting old caches that cannot prove which pack supplied the hull.
+
+**Verified.** On `noneuclidean`, approach the pair of angled cubes and jump at the seam. A paired client and dedicated server initially disagreed on the hull bounds and the stationary solid test at the same point. After the change the bounds matched and both tests were clear, including after the cache and search-depth review. No game files are distributed.
+
 ## Patch 2428 — Keep the opening visible at arm's length (client QC)
 
 **Problem.** Standing inside a doorway could clip away the view of the room beyond it before the hull crossed. A near-plane adjustment already protected the gun's oval, not the map's rectangular openings.
