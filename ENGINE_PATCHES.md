@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2427 — Draw the destination room behind linked doors (HL2 plugin)
+
+**Problem.** An open door could show black or stray surfaces instead of its room. The virtual camera behind the exit and the visibility sample in front of the exit sometimes occupied disconnected areas.
+
+**Change.** For a portal scene, select the Source area from the same point as the visibility cluster. Retain the main eye and nested water capture rules. No entity budget or lifetime change.
+
+**Verified.** On `noneuclidean`, look through the three aligned door frames, first from across the hall and then from the opening. With recursion one, both views lost the rooms before and showed them after. Repeated on a fresh dedicated connection. Portal mesh-point tests passed.
+
 ## Patch 2424 — Inventory pages, reserve bank, paper hats and Ice outline
 
 **Problem.** The inventory was one fixed grid, with a matching sixteen-item ceiling in storage and delivery. The aura cut a half-size mask to a projected standing box even for tilted poses. Its blur could sample outside the written area. The paper crown needed simpler art and there was no pyramid cap.

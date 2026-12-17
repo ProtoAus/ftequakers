@@ -12489,7 +12489,11 @@ static void VBSP_PrepareFrame(model_t *mod, refdef_t *r_refdef, int area, int cl
 
 	if (!r_refdef->areabitsknown)
 	{	//generate the info each frame, as the gamecode didn't tell us what to use.
-		int leafnum = VBSP_PointLeafnum (mod, r_refdef->vieworg);
+		/*A portal's virtual eye can be inside a different, disconnected room
+		  behind the exit. Cull areas from the same exit sample as the PVS.
+		  Water captures nested inside a portal keep their own area rules.*/
+		int leafnum = VBSP_PointLeafnum(mod, r_refdef->insideportal && !r_refdef->capturekind ?
+			r_refdef->pvsorigin : r_refdef->vieworg);
 		int clientarea = VBSP_LeafArea (mod, leafnum);
 		VBSP_WriteAreaBits(mod, r_refdef->areabits, clientarea, false);
 		r_refdef->areabitsknown = true;
