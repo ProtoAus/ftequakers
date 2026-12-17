@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2433 — Story and Events group presets and admin editor (menu QC and surfd)
+
+**Problem.** Authors were copying Group times manually and needed the in-game editor to publish changes. The group boundary includes ties while a Story time is strictly under its rule.
+
+**Change.** Offer a one-click Bronze nofail / Silver G6 / Gold G4 preset and alternate groups. Resolve the chosen track's full Clean cuts through the existing leaderboard calculation, format each limit plus one millisecond on the server, and leave Platinum alone. No groups means no draft change. The signed menu and the admin website use the same catalogue revision, writer and publication lock. Admin publishing requires the existing admin session and CSRF control; the public viewer has no edit access.
+
+**Verified.** Temporary catalogues only. The group, Story, editor and admin controls include a real imported bonus board, stale revisions and anonymous/CSRF denial. Chromium exercised login, both ladders, preset, manual edit, publish and missing groups. At 1080p and 1440p the native menu filled G6 and G4 on the Event track, previewed another group, saved the same three rules and left a missing-group Story draft alone. No engine, live catalogue or schema change.
+
 ## Patch 2431 — Stand on the sill of a sideways door (client and server engine)
 
 **Problem.** A quarter-turn makes a side edge the floor. A centre-only check there let up to half the upright hull fall below the opening. A rejected crossing could then leave the player on the wrong side of the entry plane.
