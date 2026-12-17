@@ -16,6 +16,14 @@
 
 **Verified.** On `noneuclidean`, approach the pair of angled cubes and jump at the seam. A paired client and dedicated server initially disagreed on the hull bounds and the stationary solid test at the same point. After the change the bounds matched and both tests were clear, including after the cache and search-depth review. No game files are distributed.
 
+## Patch 2429 — Follow Story and Events on the board (surfd, web and menu QC)
+
+**Problem.** The public board had course data, but no chapter guide or standings, and following one's own progress meant finding the profile again. On large screens the in-game editor stretched tiny fields across the full panel, far from their controls.
+
+**Change.** Serve one public ladder snapshot, distinguishing a level finish from earning a medal. Add chapter goals, trophy leaders, next unlock, filters, map links and a browser-local player preference independent of account authentication. The editor bounds its desktop workspace, gives the preview and list rows more room and places track and gate settings beside their labels. No engine or catalogue change.
+
+**Verification.** Story, board, course, public web and JS suites. Chromium on desktop and phone widths against local instances of both board prefixes: picker and profile, chapter jump, filters, standings, map and return, remembered selection and Clear. Linux menu build and frame check; native isolated editor interaction at 1024×720, 1920×1080 and 2560×1440 produced identical test catalogue edits. Public release must pair the new API and board files.
+
 ## Patch 2428 — Keep the opening visible at arm's length (client QC)
 
 **Problem.** Standing inside a doorway could clip away the view of the room beyond it before the hull crossed. A near-plane adjustment already protected the gun's oval, not the map's rectangular openings.
