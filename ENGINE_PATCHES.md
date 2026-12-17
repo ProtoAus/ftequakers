@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2422 — Return to automatic crash views with firstperson (client engine and QC)
+
+**Problem.** `firstperson` archived `cl_surf_camera 2`, so leaving third person also disabled future crash views across restarts.
+
+**Change.** Select Auto (0) and tell CSQC to dismiss the current crash. Keep mode 2 as an explicit saved opt-out. Existing configs stay untouched until the player selects a mode.
+
+**Verified.** Native Linux client, server and three VMs built; qcframes passed, same two client warnings as the parent. Offline `surf_kitsune`, `cfg/test/p2422camera.cfg`: 0.1.98 registered the wall hits but stayed in mode 2. The updated pair cut to the body twice, returned to first person between hits, and skipped the third hit in mode 2. An isolated profile retained 2 on startup and 0 after `firstperson`, save and restart. No public lobby or Windows test.
+
 ## Patch 2419 — Robot gear and the mounted USP variant (engine, HL2 plugin, client and server QC)
 
 **Problem.** The held USP stayed unsilenced and the robot lacked the corresponding hand motion. The knife used the wrong bind axis and a robot spark. Pistols were stretched out and the two long props shared much the same stance.

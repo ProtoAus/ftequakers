@@ -169,7 +169,7 @@ static cvar_t	scr_autoid_enemycolour	= CVARD("scr_autoid_enemycolour", STRINGIFY
 
 cvar_t	chase_active			= CVAR("chase_active", "0");
 static cvar_t cl_surf_camera = CVARFD("cl_surf_camera", "0", CVAR_ARCHIVE|CVAR_NOTFROMSERVER,
-	"Surf camera: 0 = first person with optional Quake crash camera, 1 = third person, 2 = always first person.");
+	"Surf camera: 0 = first person with automatic crash views, 1 = third person, 2 = first person without crash views.");
 
 static void V_SurfThirdPerson_f(void)
 {
@@ -184,7 +184,11 @@ static void V_SurfFirstPerson_f(void)
 	if (Cmd_IsInsecure())
 		return;
 	Cvar_SetValue(&chase_active, 0);
-	Cvar_SetValue(&cl_surf_camera, 2);
+	Cvar_SetValue(&cl_surf_camera, 0);
+#ifdef CSQC_DAT
+	// Leave the current crash without saving a veto on the next one.
+	CSQC_ConsoleCommand(-1, "firstperson");
+#endif
 }
 
 qboolean V_SurfCameraAllowed(playerview_t *pv)
@@ -3739,7 +3743,7 @@ void V_Init (void)
 	Cmd_AddCommand ("wf", V_WhiteFlash_f);
 	Cmd_AddCommand ("centerview", V_CenterView_f);
 	Cmd_AddCommandD ("thirdperson", V_SurfThirdPerson_f, "Use Surf's wall-clipped third-person camera.");
-	Cmd_AddCommandD ("firstperson", V_SurfFirstPerson_f, "Use first person, including on Quake crashes. Set cl_surf_camera 0 to restore automatic crash views.");
+	Cmd_AddCommandD ("firstperson", V_SurfFirstPerson_f, "Return to first person with automatic crash views. Set cl_surf_camera 2 to skip crash views.");
 	Cvar_Register (&cl_surf_camera, VIEWVARS);
 #if defined(CSQC_DAT) || !defined(CLIENTONLY)
 	//ftesurf P173: r_showshaders, but printed once per press so it can be logged.
