@@ -284,7 +284,8 @@ typedef struct
    Patch 2150: version 19 collides a static prop the map places at a scale (sprp v11+) at that scale, as Source and
    Strata do (BIH_MODELSCALED); before it such a prop was drawn scaled and collided at 1.  A map with none moves as 18
    and the server records 18 there (SV_SourceVersion), so its runs stay comparable and older readers keep reading them. */
-#define PMSRC_VERSION 19
+/* Version 20 keeps a player's upright hull above the sill of a rolled door. */
+#define PMSRC_VERSION 20
 
 typedef struct {
 	//standard quakeworld

@@ -832,6 +832,7 @@ static void PM_PortalCSG(physent_t *portal, int entnum, float *trmin, float *trm
 	qboolean wasstartsolid = trace->startsolid;
 	vec3_t botcorner;	//P216: the player box's lowest corner along the aperture's up
 	float aperturebottom;	//P216: the opening's own bottom edge, with no box slop on it
+	qboolean rolled;
 	float feetdist;
 	// Contact portals are in front of their surface; they never carve a brush.
 	if (portal->isportal == PM_PORTAL_CONTACT)
@@ -928,6 +929,10 @@ static void PM_PortalCSG(physent_t *portal, int entnum, float *trmin, float *trm
 	   deciding where the hole is.  This is the line the doorway FLOOR sits on, and
 	   no amount of player height may be allowed to move it. */
 	aperturebottom = planes[5][3];
+	// A quarter-turn puts the floor on a RIGHT edge, not local -up.
+	// Use the four actual supports for both stationary and swept tests. A
+	// backed wall may be carved along the normal, never through the rim.
+	rolled = linked && movevars.sourceversion >= 20 && fabs(planes[3][2]) > 0.99999f;
 	for (plane = 0; plane < 3; plane++)
 		botcorner[plane] = (planes[5][plane] >= 0) ? trmin[plane] : trmax[plane];
 	VectorCopy(planes[5], planes[6]);
@@ -984,7 +989,7 @@ static void PM_PortalCSG(physent_t *portal, int entnum, float *trmin, float *trm
 			   PLANE, the thing camera_transform mirrors about, and it does not
 			   belong to the box. */
 			for (k = 0; k < 3; k++)
-				corner[k] = (trmin[k] + trmax[k]) * 0.5;
+				corner[k] = rolled ? (planes[plane][k] >= 0 ? trmin[k] : trmax[k]) : (trmin[k] + trmax[k]) * 0.5;
 			planes[plane][3] -= DotProduct(corner, planes[plane]);
 		}
 		if (d - planes[plane][3] >= 0)
@@ -1003,7 +1008,7 @@ static void PM_PortalCSG(physent_t *portal, int entnum, float *trmin, float *trm
 		float ds = DotProduct(start, planes[plane]) - planes[plane][3];
 		float de = DotProduct(end, planes[plane]) - planes[plane][3];
 		float frac;
-		if (ds >= 0 && de < 0)
+		if ((ds >= 0 || (rolled && plane >= 2 && ds >= -(1/32.0) && de < ds)) && de < 0)
 		{
 			frac = (ds - (1/32.0)) / (ds - de);
 			if (frac < bestfrac)
@@ -1026,7 +1031,7 @@ static void PM_PortalCSG(physent_t *portal, int entnum, float *trmin, float *trm
 	   through the sill: the ground probe found nothing and gravity's move ended
 	   inside the real floor, which the move check refused every tick. Only an
 	   upright door's bottom edge is a floor; tilted doors keep mover 4's sweep. */
-	if (linked && movevars.sourceversion >= 5 && planes[5][2] >= 0.7f)
+	if (linked && movevars.sourceversion >= 5 && planes[5][2] >= 0.7f && !rolled)
 	{
 		float ds = DotProduct(start, planes[6]) - planes[6][3];
 		float de = DotProduct(end, planes[6]) - planes[6][3];
@@ -1072,7 +1077,7 @@ static void PM_PortalCSG(physent_t *portal, int entnum, float *trmin, float *trm
 	for (plane = 0; plane < 3; plane++)
 		botcorner[plane] = (planes[5][plane] >= 0) ? trmin[plane] : trmax[plane];
 	feetdist = DotProduct(worldpos, planes[5]) + DotProduct(botcorner, planes[5]);
-	if (feetdist < aperturebottom - (1/32.0))
+	if (!rolled && feetdist < aperturebottom - (1/32.0))
 	{
 		PM_PortalCSGReport(entnum, 5, feetdist - aperturebottom);
 		return;		//under the opening: that is the floor, not the wall it is set into

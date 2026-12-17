@@ -281,6 +281,7 @@ char fs_preferhint[MAX_OSPATH];
 // the same name. When both are required, honour mapdeps order within
 // that pair, even when a user's persistent mounts are in reverse order.
 static char fs_boxfirst[MAX_OSPATH], fs_boxsecond[MAX_OSPATH];
+static qboolean FS_Cache_IsOurDir(const char *syspath);
 static qboolean FS_Addon_IsFamily(const searchpath_t *sp, const char *syspath, size_t len);
 static char fs_knife_assets_path[MAX_OSPATH];
 static char fs_css_weapon_assets_path[MAX_OSPATH];
@@ -3618,7 +3619,9 @@ static int FS_FLocateFilePurpose(const char *filename, unsigned int lflags, floc
 			found = search->handle->FindFile(search->handle, loc, filename, pf);
 			if (found == FF_FOUND && *fs_boxsecond && !*preferhint && !com_purepaths && fs_puremode < 2 &&
 				!Q_strncasecmp(filename, "models/props/metal_box.", sizeof("models/props/metal_box.")-1) &&
-				FS_Addon_IsFamily(search, fs_boxsecond, strlen(fs_boxsecond)))
+				(FS_Addon_IsFamily(search, fs_boxsecond, strlen(fs_boxsecond)) ||
+				 // A previous map's copy may survive with fs_autounmount 0.
+				 ((search->flags & SPF_ADDON) && FS_Cache_IsOurDir(search->logicalpath))))
 			{
 				searchpath_t *alt;
 				for (alt = com_searchpaths; alt; alt = alt->next)

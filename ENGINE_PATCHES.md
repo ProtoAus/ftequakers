@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2431 — Stand on the sill of a sideways door (client and server engine)
+
+**Problem.** A quarter-turn makes a side edge the floor. A centre-only check there let up to half the upright hull fall below the opening. A rejected crossing could then leave the player on the wrong side of the entry plane.
+
+**Change.** Source mover 20 uses the full standing or crouched hull on all four edges of a rolled door, including departure sweeps. Commit the remote endpoint only on acceptance; on refusal keep the local endpoint and stop just short of the plane. Pick 20 at spawn only on maps whose entity text calls for this orientation. Others retain 18 or 19, old recordings keep their own mover, and the portal gun's separate contact path is unchanged. Old native saves on affected maps require their original mover.
+
+**Verified.** On `noneuclidean` the centre approach previously stopped 31 units below the opening. It now stops at the sill, while two too-low approaches stop on the near side. Native landing, collision and carve tests include both quarter turns, both postures and refusal at each position check. The spawn parser consumes full values even beyond the token cap; `test_portal_landing.py` exercises long, escaped and nested entity text. Independent review caught the late-refusal endpoint case before landing. This review also closed P2430's retained cache edge (`fs_autounmount 0`); `tools/test_portal_cube.py` covers priority, cache hits, depth, references and unchanged fallbacks. Twenty paired native checks on other maps gave 15 passes and five unchanged missing/different zone refusals. No new holds.
+
 ## Patch 2430 — Use the same cube on both sides (engine filesystem)
 
 **Problem.** Two games can supply different hulls for the same metal crate. With persistent mounts on one side and on-demand mounts on the other, one side saw a player on the floor as inside the crate, correcting the jump four units sideways every frame.
