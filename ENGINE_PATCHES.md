@@ -8,6 +8,14 @@
 
 **Verified.** Native Linux client and server, all three VMs and qcframes; Vulkan shaders regenerated and validated. In an isolated GL run, tilting the model retained the silhouette. Ice on/off peak blue differences at 180, 800 and 1300 units: 245, 156 and 0. Synthetic SUI input exercised click, swap, bank, page hover and config reload. Loopback lobby plus mock HTTP confirmed a full roster, two equip requests and revision 5 with the cap and aura on. Inventory, social and schema tests passed. Vulkan visuals, high-resolution cost and multiplayer look still need a human check.
 
+## Patch 2423 — Story and Events catalogue editor (menu QC only)
+
+**Problem.** Editing started at the first chapter instead of the selected level. A few text suggestions, crowded controls and a shared gate/bulk form made it hard to see what would change. QC evaluated the editor call even on Players, past the end of the ladder array for developers.
+
+**Change.** Open the selected chapter and slot. Browse the Maps library with thumbnails and course details. Distinguish reservations, appends and hidden slots. Preview the automatic trophy calculation and existing reward, separate gate edits from bulk rules, and show a review before publishing. Never address a ladder for Players. No catalogue, service or engine change.
+
+**Verified.** Linux QC build and frame check, 94 Story/editor/inventory tests. Native GL menu with a loopback fixture standing in for account authorization and the real catalogue writer on temporary data: Events 30 showed Gold finish and its thumbnail, duplicate blocked, automatic gate 26 changed to 23, retained through a bulk Silver edit and restored to automatic. Story 59 filled the reservation with surf_haze, Bronze finish and Silver nofail; chapter 8 showed Beta House. Players opened and returned. No production edit or Windows run.
+
 ## Patch 2422 — Return to automatic crash views with firstperson (client engine and QC)
 
 **Problem.** `firstperson` archived `cl_surf_camera 2`, so leaving third person also disabled future crash views across restarts.
