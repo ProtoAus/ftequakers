@@ -8762,7 +8762,7 @@ Two limitations, stated rather than hidden:
 //FTESurf Patch 1905: the six lpd_* field lookups below, cached per CSQC VM (CL_PortalFieldsReset runs in CSQC_Shutdown,
 //which frees the field table the cache points into). By name each was a strcmp walk of every csprogs field, six per
 //portal per frame: ED_FindField was 1.2-1.5% of a bhop_canals main thread.
-static evalc_t cl_lpdcache[7];
+static evalc_t cl_lpdcache[9];
 void CL_PortalFieldsReset(void)
 {
 	memset(cl_lpdcache, 0, sizeof(cl_lpdcache));
@@ -8819,6 +8819,11 @@ static void CL_AddCSQCPortalsToPmove (void)
 		memset(pent, 0, sizeof(*pent));
 		pent->model = NULL;		//ours are point entities sized with setsize
 		pent->isportal = practice ? PM_PORTAL_CONTACT : true;
+		if (practice)
+		{
+			eval_t *shelf = w->progs->GetEdictFieldValue(w->progs, (void*)check, "pg_shelf", ev_float, &cl_lpdcache[7]);
+			pent->portalshelf = shelf && shelf->_float == 1;
+		}
 		pent->scale = 1;
 		pent->info = NUM_FOR_EDICT(w->progs, (struct edict_s*)check);
 		VectorCopy (check->v->origin, pent->origin);
@@ -8834,6 +8839,16 @@ static void CL_AddCSQCPortalsToPmove (void)
 			{
 				pent->portalhalf[0] = hw->_float;
 				pent->portalhalf[1] = hh->_float;
+			}
+			if (!practice)
+			{
+				eval_t *dst = w->progs->GetEdictFieldValue(w->progs, (void*)check, "lpd_dst", ev_entity, &cl_lpdcache[8]);
+				if (dst && dst->edict > 0 && (unsigned)dst->edict < w->num_edicts)
+				{
+					edict_t *partner = EDICT_NUM_PB(w->progs, dst->edict);
+					hw = w->progs->GetEdictFieldValue(w->progs, partner, "lpd_hw", ev_float, &cl_lpdcache[0]);
+					if (hw) pent->portalexitwidth = hw->_float;
+				}
 			}
 			for (p = 0; p < countof(fields); p++)
 			{

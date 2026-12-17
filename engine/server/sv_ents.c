@@ -4457,11 +4457,22 @@ static void SV_AddPortalCameras(pvscamera_t *camera, wedict_t *player)
 	wedict_t *p;
 	unsigned int i;
 
-	for (l = sv.world.portallist.l.next; l != &sv.world.portallist.l && camera->numents < SV_PVS_CAMERAS; l = l->next)
+	int pass, before;
+
+	// An exit sampled late in the list can reveal an entry we already
+	// skipped. Revisit those entries for nested rooms. Still bounded by
+	// the same camera cap and the same per-door PVS and area tests.
+	for (pass = 0; pass < 3 && camera->numents < SV_PVS_CAMERAS; ++pass)
 	{
-		p = ((areagridlink_t*)l)->ed;
-		if (!ED_ISFREE(p) && p->v->solid == SOLID_PORTAL && !SV_AddPortalCamera(camera, p))
-			return;
+		before = camera->numents;
+		for (l = sv.world.portallist.l.next; l != &sv.world.portallist.l && camera->numents < SV_PVS_CAMERAS; l = l->next)
+		{
+			p = ((areagridlink_t*)l)->ed;
+			if (!ED_ISFREE(p) && p->v->solid == SOLID_PORTAL && !SV_AddPortalCamera(camera, p))
+				return;
+		}
+		if (camera->numents == before)
+			break;
 	}
 	player = SV_ContactMoverOwner(player);
 	if (!player)

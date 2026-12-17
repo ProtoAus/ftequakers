@@ -1303,7 +1303,50 @@ static qboolean PM_ContactWallTrace(physent_t *world, const physent_t *p, vec3_t
 	world->model->funcs.NativeTrace(world->model, 0, NULL, NULL, a, b, mins, maxs, pmove.capsule, MASK_PLAYERSOLID, trace);
 	// A downward ground probe can aim past the bottom of the oval, but
 	// actually stop on the floor still inside it. Check the real endpoint.
-	return PM_ContactWallHull(p, a, trace->endpos, mins, maxs);
+	if (PM_ContactWallHull(p, a, trace->endpos, mins, maxs))
+		return true;
+	if (p->portalshelf && !trace->startsolid && !trace->allsolid)
+	{
+		// The reduced trace already checked the world. Clip its clear
+		// prefix to the oval, only while actually leaning into the wall.
+		// Axis-aligned response makes the sill walkable, not a slide ramp.
+		vec3_t f, r, u, d, step, point;
+		float lo = 0, hi = trace->fraction, dx, dz, side, height;
+		int i, axis;
+		AngleVectors(p->angles, f, r, u);
+		axis = fabsf(f[0]) > 0.5f ? 0 : 1;
+		VectorSubtract(a, p->origin, d);
+		if (DotProduct(d, f) + min(f[axis]*pmove.player_mins[axis], f[axis]*pmove.player_maxs[axis]) >= 0 || fabsf(u[2]) < 0.99999f)
+			return false;
+		VectorSubtract(b, a, step);
+		for (i = 0; i < 16; ++i)
+		{
+			float mid = (lo + hi) * 0.5f;
+			VectorMA(a, mid, step, point);
+			if (PM_ContactWallHull(p, a, point, mins, maxs)) lo = mid;
+			else hi = mid;
+		}
+		VectorMA(a, lo, step, point);
+		VectorSubtract(point, p->origin, d);
+		d[2] += 0.5f * (pmove.player_mins[2] + pmove.player_maxs[2]);
+		PM_ContactWallAperture(u, d, point);
+		dx = DotProduct(step, r);
+		dz = step[2];
+		side = DotProduct(d, r) * dx / (p->portalhalf[0]*p->portalhalf[0]);
+		height = d[2] * dz / (p->portalhalf[1]*p->portalhalf[1]);
+		if (max(side, height) <= 0)
+			return false;
+		memset(trace, 0, sizeof(*trace));
+		if (height > side)
+			trace->plane.normal[2] = dz < 0 ? 1 : -1;
+		else
+			VectorScale(r, dx < 0 ? 1 : -1, trace->plane.normal);
+		trace->fraction = lo;
+		VectorMA(a, lo, step, trace->endpos);
+		trace->plane.dist = DotProduct(trace->endpos, trace->plane.normal);
+		return true;
+	}
+	return false;
 }
 
 qboolean PM_TestPlayerPosition (vec3_t pos, qboolean ignoreportals)
@@ -1370,6 +1413,8 @@ qboolean PM_TestPlayerPosition (vec3_t pos, qboolean ignoreportals)
 					  and that is a trap waiting for the next edit.
 					*/
 					int jstart = pm_portalcsg_scanall.ival ? 0 : i+1;
+					if (i && movevars.physicsmode == PHYSMODE_SOURCE && movevars.sourceversion >= 22)
+						return false; // never carve a packet solid at the exit
 					for (j = jstart; j < pmove.numphysent && trace.allsolid; j++)
 					{
 						physent_t *pp = &pmove.physents[j];
@@ -1524,13 +1569,17 @@ static qboolean PM_ContactPortalHit (const physent_t *pe, const vec3_t a, const 
 	return *frac >= 0 && *frac <= 1;
 }
 
-trace_t PM_PlayerTraceWithContact (vec3_t start, vec3_t end, unsigned int solidmask, qboolean *contact)
+static trace_t PM_TraceHullInternal(vec3_t start, vec3_t end, unsigned int solidmask, qboolean *contact, const physent_t *fit)
 {
 	trace_t		trace, total;
 	int			i, j;
 	physent_t	*pe;
 	vec3_t rimclear;
 	qboolean rim = false;
+	qboolean worldonly = movevars.physicsmode == PHYSMODE_SOURCE && movevars.sourceversion >= 22;
+	trace_t obstacle;
+	obstacle.startsolid = false;
+	obstacle.fraction = 1;
 
 	pm_carveexit_frac = -1;
 	if (contact)
@@ -1575,6 +1624,15 @@ trace_t PM_PlayerTraceWithContact (vec3_t start, vec3_t end, unsigned int solidm
 		if (pe->forcecontentsmask && !(pe->forcecontentsmask & solidmask))
 			continue;
 
+		if (fit && pe->isportal)
+		{
+			// A fit is clearance up to one aperture, not a traversal. Only
+			// the backing world may be carved. In particular a portal after
+			// a packet solid must never erase that solid's nearer hit.
+			if (pe == fit && total.entnum == 0)
+				PM_PortalCSG(pe, i, pmove.player_mins, pmove.player_maxs, start, end, &total);
+			continue;
+		}
 		if (pe->isportal)
 		{
 			/* FTESurf Patch 203: the portal test now comes FIRST, and splits on
@@ -1686,7 +1744,7 @@ trace_t PM_PlayerTraceWithContact (vec3_t start, vec3_t end, unsigned int solidm
 			if (!PM_TransformedHullCheck (pe->model, PE_FRAMESTATE, start, end, pmove.player_mins, pmove.player_maxs, &trace, pe->origin, pe->angles, pe->scale))
 				continue;
 
-			if (i == 0 && (trace.startsolid || trace.fraction < 1))
+			if (!fit && i == 0 && (trace.startsolid || trace.fraction < 1))
 			{
 				for (j = 1; j < pmove.numphysent; ++j)
 				{
@@ -1772,7 +1830,7 @@ trace_t PM_PlayerTraceWithContact (vec3_t start, vec3_t end, unsigned int solidm
 					}
 				}
 			}
-			if (trace.allsolid)
+			if (!fit && trace.allsolid && (!i || !worldonly))
 			{
 				/*
 				  FTESurf Patch 283 -- THE ORDER-DEPENDENT PORTAL CARVE.
@@ -1821,12 +1879,33 @@ trace_t PM_PlayerTraceWithContact (vec3_t start, vec3_t end, unsigned int solidm
 			}
 		}
 
+		// A world hit may currently be earlier and later carved away.
+		// Preserve *any* other obstruction regardless of physent order.
+		if (fit && i && (trace.allsolid || trace.startsolid || trace.fraction < 1))
+		{
+			trace.entnum = i;
+			return trace;
+		}
 		if (trace.allsolid)
 			trace.startsolid = true;
 		if (trace.startsolid && pe->isportal)
 			trace.startsolid = false;
 //		if (trace.startsolid)
 //			trace.fraction = 0;
+
+		// A world wall may still be carved. Save the nearest packet hit
+		// separately, even behind that wall: QC doors precede packet
+		// solids on the client but follow them on the server. A door must
+		// neither erase a prop nor hide one by erasing an earlier wall.
+		if (worldonly && i && !pe->isportal)
+		{
+			if (trace.startsolid || (!obstacle.startsolid && trace.fraction < obstacle.fraction))
+			{
+				obstacle = trace;
+				obstacle.entnum = i;
+			}
+			continue;
+		}
 
 	// did we clip the move?
 		// P1929: the surface a contact portal is on stops the hull at the same fraction; the opening wins that tie
@@ -1837,6 +1916,12 @@ trace_t PM_PlayerTraceWithContact (vec3_t start, vec3_t end, unsigned int solidm
 			total = trace;
 			total.entnum = i;
 		}
+	}
+
+	if (worldonly && (obstacle.startsolid || (!total.startsolid && obstacle.fraction < 1 && obstacle.fraction <= total.fraction)))
+	{
+		if (obstacle.startsolid) obstacle.fraction = 0;
+		return obstacle;
 	}
 
 //	//this is needed to avoid *2 friction. some id bug.
@@ -1854,7 +1939,17 @@ trace_t PM_PlayerTraceWithContact (vec3_t start, vec3_t end, unsigned int solidm
 		}
 		total.fraction = 0;
 	}
-	return PM_CarveExitRest(total, start, end, solidmask);
+	return fit ? total : PM_CarveExitRest(total, start, end, solidmask);
+}
+
+trace_t PM_TurnTrace(vec3_t start, vec3_t end, const physent_t *door)
+{
+	return PM_TraceHullInternal(start, end, MASK_PLAYERSOLID, NULL, door);
+}
+
+trace_t PM_PlayerTraceWithContact (vec3_t start, vec3_t end, unsigned int solidmask, qboolean *contact)
+{
+	return PM_TraceHullInternal(start, end, solidmask, contact, NULL);
 }
 
 trace_t PM_PlayerTrace (vec3_t start, vec3_t end, unsigned int solidmask)

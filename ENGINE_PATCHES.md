@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2438 — Fit quarter turns, stand inside gun portals and see your legs
+
+**Problem.** A player hard against the side of a doorway could have enough clearance to enter but not enough height after a quarter turn. A practice portal ejected a player falling inside the mouth. In a long chain of rooms the end view could close, or show an empty room depending on door order. The local model was either hidden or clipped by the exit wall.
+
+**Change.** On linked maps mover 22 checks a sideways approach against the partner's actual width and sweeps the correction before the existing guarded exit. Preserve non-world obstacles in either prediction order. Older pins retain their old behavior. Practice pairs can stop at the rim instead of ejecting; share the mode with admitted movers. Bound visibility retries by the existing camera cap, offer terminal exit eyes to scene culling and allow an extra view where a map needs it at normal depth. Keep the local world pose clear of a gun portal and reuse the walking skeleton for a separate legs-only first-person mesh.
+
+**Verified.** Linux client, server, plugin and three VMs. Dedicated loopback with OpenGL: both corridor views show the far room and cubes, diagonal and straight approaches cross, a high gun portal holds until switched to eject, and first-person legs follow walking and crouching. Collision tests include both entity orders, unequal partners and older pins. Reader corpus and sampled native replay outcomes unchanged. No Windows or Vulkan runtime check. An intermittent single-frame flash on crossing was not reproduced reliably.
+
 ## Patch 2437 — Separate snow streaks from video motion blur (OpenGL client, shaders and menu)
 
 **Problem.** Flakes simulated motion by stretching along their travel. Video capture could blur these trails a second time when it blended subframes. Zeroing the stretch duration also lost the player's normal tuning.

@@ -2623,9 +2623,11 @@ void R_GAlias_DrawBatch(batch_t *batch)
 					batch->vbo->colours[0].gl.addr = NULL;
 					batch->vbo->colours_bytes = false;
 
-					//qrenderer, because the writes below are into the vboarray_t's GL arm and
-					//would land on .d3d.buff under any other backend.
-					if (qrenderer == QR_OPENGL && inf->firstvert >= 0 && inf->firstvert + inf->numverts <= e->vertlightverts)
+					// The local leg mesh carries its own bind-pose opacity. Rebind
+					// from this surface, never a previous mesh's scratch slice.
+					if ((e->flags & RF_FPFADE) && inf->ofs_rgbaf && mesh.numvertexes == inf->numverts)
+						batch->vbo->colours[0] = inf->vborgba;
+					else if (inf->firstvert >= 0 && inf->firstvert + inf->numverts <= e->vertlightverts)
 					{
 						if (e->vertlightbytes)
 						{
@@ -2722,7 +2724,7 @@ void R_GAlias_GenerateBatches(entity_t *e, batch_t **batches)
 
 	texnums_t *skin;
 
-	if ((r_refdef.externalview || r_refdef.recurse) && (e->flags & RF_WEAPONMODEL))
+	if ((r_refdef.externalview || r_refdef.recurse) && (e->flags & (RF_WEAPONMODEL|RF_FIRSTPERSON)))
 		return;
 
 	clmodel = e->model;
@@ -2894,7 +2896,10 @@ void R_GAlias_GenerateBatches(entity_t *e, batch_t **batches)
 		regshader = GL_ChooseSkin(inf, clmodel, surfnum, e, &skin);
 		if (!regshader)
 			continue;
-		skin = skin?skin:NULL;
+		// The first-person leg pass supplies blending, not a replacement
+		// paint job. Keep IQM skin and player-colour texture bindings.
+		if (!skin && e->forcedshader && (e->flags & RF_FPFADE))
+			skin = regshader->defaulttextures;
 		shader = e->forcedshader?e->forcedshader:regshader;
 		if (shader && !(shader->flags & SHADER_NODRAW))
 		{

@@ -82,7 +82,7 @@ evalc_t	evalc_pmhold;		//FTESurf Patch 380
 evalc_t	evalc_momlimit, evalc_momcool, evalc_momslide;	//FTESurf Patch 882
 evalc_t	evalc_lpdob, evalc_lpdfb;	//FTESurf Patch 802: sv_ents.c's portal cameras
 evalc_t evalc_sl_pvs_eye;		//FTESurf Patch 2331: selected save camera
-static evalc_t evalc_pmportal[6];	//FTESurf Patch 1911: AddEntityToPmove's portal fields (lpd_hw, lpd_hh, lpd_ob/fb/rb/ub)
+static evalc_t evalc_pmportal[8];	//FTESurf Patch 1911: AddEntityToPmove's portal fields (lpd_hw, lpd_hh, lpd_ob/fb/rb/ub)
 
 // P1055: optional VM protocol; caches, including misses, reset on every progs load.
 enum { TAS_PAUSED, TAS_USED, TAS_PENDING, TAS_DONE, TAS_READY, TAS_FAULT,
@@ -334,8 +334,10 @@ int SV_PMSrcVer(const float *pin)
 		return 15;
 	//Patch 2150: v19 collides scaled static props at their scale; a server records 18 on a map without any
 	//(SV_SourceVersion), and a 19 pin there (hand-made, or a plugin mismatch) moves as 18.
-	if (pin[0] == 21)
+	if (pin[0] == 22)
 		return SV_SourceVersion();
+	if (pin[0] == 21)
+		return sv.linkeddoors ? 21 : (sv.world.worldmodel && sv.world.worldmodel->scaledprops ? 19 : 18);
 	// Mover 20 was selected only on maps with rolled doors. Don't
 	// upgrade an existing recording to today's mover on those maps.
 	if (pin[0] == 20)
@@ -8437,7 +8439,21 @@ static qboolean AddPmovePhysent(world_t *w, wedict_t *player, wedict_t *check, q
 		eval_t *hw = w->progs->GetEdictFieldValue(w->progs, (void*)check, "lpd_hw", ev_float, c ? &c[0] : NULL);
 		eval_t *hh = w->progs->GetEdictFieldValue(w->progs, (void*)check, "lpd_hh", ev_float, c ? &c[1] : NULL);
 		if (contact)
+		{
+			eval_t *shelf = w->progs->GetEdictFieldValue(w->progs, (void*)check, "pg_shelf", ev_float, c ? &c[6] : NULL);
 			pe->isportal = PM_PORTAL_CONTACT;
+			pe->portalshelf = shelf && shelf->_float == 1;
+		}
+		else
+		{
+			eval_t *dst = w->progs->GetEdictFieldValue(w->progs, (void*)check, "lpd_dst", ev_entity, c ? &c[7] : NULL);
+			if (dst && dst->edict > 0 && (unsigned)dst->edict < w->num_edicts)
+			{
+				edict_t *partner = EDICT_NUM_PB(w->progs, dst->edict);
+				eval_t *exitwidth = w->progs->GetEdictFieldValue(w->progs, partner, "lpd_hw", ev_float, c ? &c[0] : NULL);
+				if (exitwidth) pe->portalexitwidth = exitwidth->_float;
+			}
+		}
 		if (hw && hh)
 		{
 			pe->portalhalf[0] = hw->_float;

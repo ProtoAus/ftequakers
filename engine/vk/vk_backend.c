@@ -49,6 +49,7 @@
 extern cvar_t r_shadow_realtime_world_lightmaps;
 extern cvar_t gl_overbright;
 extern cvar_t r_portalrecursion;
+extern int R_PortalDepth(void);
 extern cvar_t r_portalareas;
 
 extern cvar_t r_polygonoffset_shadowmap_offset, r_polygonoffset_shadowmap_factor;
@@ -8293,7 +8294,7 @@ static qboolean BE_GeneratePortalView(batch_t *batch, shader_t *bs)
 	float oldil, oldilm;
 	int oldbem;
 
-	if (level >= r_portalrecursion.ival || level >= R_MAX_RECURSE-1 || !cl.worldmodel)
+	if (level >= R_PortalDepth() || level >= R_MAX_RECURSE-1 || !cl.worldmodel)
 		return false;
 	if (shaderstate.mode != BEM_STANDARD && shaderstate.mode != BEM_DEPTHDARK)
 		return false;
@@ -9586,7 +9587,7 @@ void VKBE_SubmitMeshes (batch_t **worldbatches, batch_t **blist, int first, int 
 		{
 #ifdef GLQUAKE
 			//GLBE_SubmitMeshes: this level's portal budget, before its sort lists ask GLR_PortalWouldDraw
-			if (i == SHADER_SORT_PORTAL && shaderstate.mode == BEM_STANDARD && r_refdef.recurse < r_portalrecursion.ival &&
+			if (i == SHADER_SORT_PORTAL && shaderstate.mode == BEM_STANDARD && r_refdef.recurse < R_PortalDepth() &&
 				(worldbatches[i] || blist[i]))
 				GLR_PortalBudgetBegin(worldbatches, blist[i]);
 #endif

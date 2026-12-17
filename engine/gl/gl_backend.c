@@ -217,6 +217,7 @@ static const char LIGHTPASS_SHADER[] = "\
 }";
 
 extern cvar_t r_glsl_offsetmapping, r_portalrecursion, r_portalonly, r_portaldebug;
+extern int R_PortalDepth(void);
 extern cvar_t r_portalscissor;	//FTESurf Patch 208
 
 static void BE_SendPassBlendDepthMask(unsigned int sbits);
@@ -8818,7 +8819,7 @@ static qboolean GLBE_GenerateBatchTextures(batch_t *batch, shader_t *bs)
 	texid_t refldepth = r_nulltex;	//FTESurf Patch 1475: the reflection's depth target, kept for parallax
 	float reflproj[16] = {0};		//and the projection it rendered with
 	vec3_t keepeye = {0}, keepfwd = {0};
-	if (r_refdef.recurse >= r_portalrecursion.ival || r_refdef.recurse == R_MAX_RECURSE)
+	if (r_refdef.recurse >= ((bs->flags & SHADER_HASPORTAL) ? R_PortalDepth() : r_portalrecursion.ival) || r_refdef.recurse == R_MAX_RECURSE)
 		return false;
 	if (be_voidoverview && !r_refdef.recurse)
 		return false;	//FTESurf Patch 1627: see GLBE_WaterViewsBegin
@@ -12099,7 +12100,7 @@ batch_t *Surf_ViewBlendRuns(batch_t **worldbatches);	//r_surf.c, FTESurf Patch 2
 void GLBE_SubmitMeshes (batch_t **worldbatches, int start, int stop)
 {
 	int i, prev;
-	int portaldepth = r_portalrecursion.ival;
+	int portaldepth = R_PortalDepth();
 	qboolean deferred = false;	//Patch 1268
 	size_t layerstart = 0;
 

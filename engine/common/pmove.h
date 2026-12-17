@@ -80,11 +80,13 @@ typedef struct
 	qbyte		nonsolid;		//contributes to contents, but does not block. FIXME: why not just use the contentsmask directly?
 	qbyte		notouch;		//don't trigger touch events. FIXME: why are these entities even in the list?
 	float		portalhalf[2]; // exact linked-door half-width/height
+	float		portalexitwidth; // partner half-width, vertical after a quarter turn
 	vec3_t		portaltransform[4]; // cached destination origin and forward/right/up
 	qbyte		isportal;		//1: linked aperture; PM_PORTAL_CONTACT: hull contact, no CSG
 	qbyte		slideflags;		//FTESurf Patch 280: PMSLIDE_* of a func_slide brush, 0 for everything else.
 								//Occupies the padding byte after isportal (three qbytes then a 4-aligned
 								//unsigned int), so sizeof(physent_t) and every later offset are unchanged.
+	qbyte		portalshelf;	// practice gun only: walkable lower edge and solid sides
 	unsigned int forcecontentsmask;
 	float		scale;		//nettest Patch 57: prop scale for convex-hull collision (<=0 treated as 1)
 //	framestate_t framestate;
@@ -285,8 +287,9 @@ typedef struct
    Strata do (BIH_MODELSCALED); before it such a prop was drawn scaled and collided at 1.  A map with none moves as 18
    and the server records 18 there (SV_SourceVersion), so its runs stay comparable and older readers keep reading them. */
 /* Version 20 keeps a player's upright hull above the sill of a rolled door.
-   Version 21 keeps it between the jambs of an upright door. */
-#define PMSRC_VERSION 21
+   Version 21 keeps it between the jambs of an upright door.
+   Version 22 checks a lateral fit before a quarter-turn. */
+#define PMSRC_VERSION 22
 
 typedef struct {
 	//standard quakeworld
@@ -462,6 +465,7 @@ qboolean PM_AnyPortals (void);	//FTESurf Patch 206: pm_source.c's plain trace si
 #ifndef __cplusplus
 struct trace_s PM_PlayerTrace (vec3_t start, vec3_t stop, unsigned int solidmask);
 struct trace_s PM_PlayerTraceWithContact (vec3_t start, vec3_t stop, unsigned int solidmask, qboolean *contact);
+struct trace_s PM_TurnTrace(vec3_t start, vec3_t end, const physent_t *door);
 //FTESurf Patch 203: PM_PlayerTrace, plus "and if that hit a portal, go through it
 //and re-trace from the far side".  Was static to pmove.c because QuakeWorld's
 //PM_SlideMove was its only caller; pm_source.c is now a second one.  *tookportal
