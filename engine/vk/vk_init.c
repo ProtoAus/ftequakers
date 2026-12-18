@@ -52,7 +52,8 @@ void VK_RegisterVulkanCvars(void)
 	Cvar_Register (&vk_dualqueue,				VKRENDEREROPTIONS);
 	Cvar_Register (&vk_gpu_profile, VKRENDEREROPTIONS);
 	{
-		extern cvar_t vk_source_world_warm, vk_source_world_warm_threads;
+		extern cvar_t vk_source_world_warm, vk_source_world_warm_threads, vk_opaquelist;
+		Cvar_Register(&vk_opaquelist, VKRENDEREROPTIONS);
 		Cvar_Register(&vk_source_world_warm, VKRENDEREROPTIONS);
 		Cvar_Register(&vk_source_world_warm_threads, VKRENDEREROPTIONS);
 	}
@@ -1942,6 +1943,40 @@ void set_image_layout(VkCommandBuffer cmd, VkImage image, VkImageAspectFlags asp
 	vkCmdPipelineBarrier(cmd, srcstagemask, dststagemask, 0, 0, NULL, 0, NULL, 1, &imgbarrier);
 }
 
+// Uploads (including the rolling snow mask) can submit hundreds of times
+// per second. Avoid creating and destroying a driver fence on every copy.
+// Only the render thread touches this stack. A fence is returned signalled,
+// after its work has left the completion queue; never wait for a free slot.
+static VkFence vk_idleuploadfences[16];
+static unsigned int vk_numidleuploadfences;
+
+static VkFence VK_TakeUploadFence(void)
+{
+	VkFence fence;
+	VkResult result;
+	if (vk_numidleuploadfences)
+	{
+		fence = vk_idleuploadfences[--vk_numidleuploadfences];
+		result = vkResetFences(vk.device, 1, &fence);
+		if (result != VK_SUCCESS)
+			Sys_Error("Vulkan upload fence reset: %s", VK_VKErrorToString(result));
+	}
+	else
+	{
+		VkFenceCreateInfo info = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+		result = vkCreateFence(vk.device, &info, vkallocationcb, &fence);
+		if (result != VK_SUCCESS)
+			Sys_Error("Vulkan upload fence creation: %s", VK_VKErrorToString(result));
+	}
+	return fence;
+}
+
+static void VK_FreeUploadFences(void)
+{
+	while (vk_numidleuploadfences)
+		vkDestroyFence(vk.device, vk_idleuploadfences[--vk_numidleuploadfences], vkallocationcb);
+}
+
 void VK_FencedCheck(void)
 {
 	while(vk.fencework)
@@ -1958,8 +1993,17 @@ void VK_FencedCheck(void)
 
 			if (w->Passed)
 				w->Passed(w);
+			// VK_FencedBegin owns a one-shot command buffer. Presented
+			// frames have no such buffer and keep their own finished fence.
 			if (w->cbuf)
+			{
 				vkFreeCommandBuffers(vk.device, vk.cmdpool, 1, &w->cbuf);
+				if (w->fence && vk_numidleuploadfences < countof(vk_idleuploadfences))
+				{
+					vk_idleuploadfences[vk_numidleuploadfences++] = w->fence;
+					w->fence = VK_NULL_HANDLE;
+				}
+			}
 			if (w->fence)
 				vkDestroyFence(vk.device, w->fence, vkallocationcb);
 			Z_Free(w);
@@ -1996,7 +2040,6 @@ void *VK_FencedBegin(void (*passed)(void *work), size_t worksize)
 void VK_FencedSubmit(void *work)
 {
 	struct vk_fencework *w = work;
-	VkFenceCreateInfo fenceinfo = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
 
 	if (w->cbuf)
 		vkEndCommandBuffer(w->cbuf);
@@ -2004,8 +2047,7 @@ void VK_FencedSubmit(void *work)
 	//check if we can release anything yet.
 	VK_FencedCheck();
 
-	//FIXME: this seems to be an excessively expensive function.
-	vkCreateFence(vk.device, &fenceinfo, vkallocationcb, &w->fence);
+	w->fence = VK_TakeUploadFence();
 
 	VK_Submit_Work(w->cbuf, VK_NULL_HANDLE, 0, VK_NULL_HANDLE, w->fence, NULL, w);
 }
@@ -2066,6 +2108,9 @@ void *VK_AtFrameEnd(void (*frameended)(void *work), void *workdata, size_t works
 // mappings, including those still in flight. Only VK_FencedCheck's completion
 // callback can return a slot, never the submission thread or the frame end.
 #define VK_SMALL_TEXTURE_UPLOAD (64u * 1024u)
+// Live atlas updates (e.g. a 1024x1024 RGBA font plane) otherwise pay
+// create/allocate/map/free on every glyph miss. Never evict a mask for one.
+#define VK_ATLAS_TEXTURE_UPLOAD (4u * 1024u * 1024u)
 struct texturestage
 {
 	VkBuffer buffer;
@@ -2073,8 +2118,20 @@ struct texturestage
 	VkDeviceSize capacity;
 	void *mapped;
 };
-static struct texturestage idle_stages[4];
-static unsigned int num_idle_stages, num_pooled_stages;
+struct stagepool
+{
+	struct texturestage idle[4];
+	unsigned int available, allocated;
+};
+static struct stagepool mask_stages, atlas_stages;
+static unsigned int atlas_requests, atlas_hits;
+
+void VK_UploadCensus(void)
+{
+	Con_Printf("  4 MiB atlas updates: %u requests, %u reused, %u slots allocated\n",
+		atlas_requests, atlas_hits, atlas_stages.allocated);
+	atlas_requests = atlas_hits = 0;
+}
 
 struct texturefence
 {
@@ -2094,31 +2151,48 @@ static void VK_TextureLoaded(void *ctx)
 {
 	struct texturefence *w = ctx;
 	if (w->stage.mapped)
-		idle_stages[num_idle_stages++] = w->stage;
+	{
+		struct stagepool *pool = w->stage.capacity == VK_ATLAS_TEXTURE_UPLOAD ? &atlas_stages : &mask_stages;
+		pool->idle[pool->available++] = w->stage;
+	}
 	else
 		VK_FreeTextureStage(&w->stage);
 }
 
+static void VK_FreeStagePool(struct stagepool *pool)
+{
+	while (pool->available)
+		VK_FreeTextureStage(&pool->idle[--pool->available]);
+	pool->allocated = 0;
+}
+
 static void VK_FreeTextureStages(void)
 {
-	while (num_idle_stages)
-		VK_FreeTextureStage(&idle_stages[--num_idle_stages]);
-	num_pooled_stages = 0;
+	VK_FreeStagePool(&mask_stages);
+	VK_FreeStagePool(&atlas_stages);
+	atlas_requests = atlas_hits = 0;
 }
 
 static qboolean VK_TextureStage(struct texturestage *s, const VkBufferCreateInfo *bci, qboolean reuse, void **data)
 {
 	VkMemoryRequirements req;
 	VkMemoryAllocateInfo alloc = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+	const qboolean atlas = bci->size == VK_ATLAS_TEXTURE_UPLOAD;
+	struct stagepool *pool = atlas ? &atlas_stages : &mask_stages;
+	const unsigned int limit = atlas ? 2 : countof(pool->idle);
 	unsigned int i;
-	reuse = reuse && bci->size <= VK_SMALL_TEXTURE_UPLOAD;
+	reuse = reuse && (atlas || bci->size <= VK_SMALL_TEXTURE_UPLOAD);
 	if (reuse)
 	{
-		for (i = 0; i < num_idle_stages; i++)
-			if (idle_stages[i].capacity >= bci->size)
+		if (atlas)
+			atlas_requests++;
+		for (i = 0; i < pool->available; i++)
+			if (pool->idle[i].capacity >= bci->size)
 			{
-				*s = idle_stages[i];
-				idle_stages[i] = idle_stages[--num_idle_stages];
+				if (atlas)
+					atlas_hits++;
+				*s = pool->idle[i];
+				pool->idle[i] = pool->idle[--pool->available];
 				*data = s->mapped;
 				return true;
 			}
@@ -2146,18 +2220,18 @@ static qboolean VK_TextureStage(struct texturestage *s, const VkBufferCreateInfo
 		return false;
 	}
 	s->capacity = bci->size;
-	if (reuse && req.size <= VK_SMALL_TEXTURE_UPLOAD)
+	if (reuse && req.size <= (atlas ? VK_ATLAS_TEXTURE_UPLOAD : VK_SMALL_TEXTURE_UPLOAD))
 	{
 		// A prior smaller image must not permanently starve a larger one.
-		if (num_pooled_stages == countof(idle_stages) && num_idle_stages)
+		if (pool->allocated == limit && pool->available)
 		{
-			VK_FreeTextureStage(&idle_stages[--num_idle_stages]);
-			num_pooled_stages--;
+			VK_FreeTextureStage(&pool->idle[--pool->available]);
+			pool->allocated--;
 		}
-		if (num_pooled_stages < countof(idle_stages))
+		if (pool->allocated < limit)
 		{
 			s->mapped = *data;
-			num_pooled_stages++;
+			pool->allocated++;
 		}
 	}
 	return true;
@@ -3152,6 +3226,43 @@ static void VK_Init_PostProc(void)
 
 
 
+// Match GLR_RenderScene's entity lifetime for every independent walk,
+// including successive cubemap faces, VR eyes and CSQC render targets.
+// R_DrawSkyroom also uses r_visdynamic to keep the original dynamic prefix.
+qboolean vk_scene_census;
+static void VK_R_DrawScene(qboolean census)
+{
+	const qboolean parentcensus = vk_scene_census;
+	const int count = cl_numvisedicts;
+	const int dynamic = r_visdynamic;
+	const int from = r_refdef.visskipfrom, to = r_refdef.visskipto;
+	double start;
+	int draws;
+
+	vk_scene_census = census;
+	r_visdynamic = count;
+	r_refdef.visskipfrom = r_refdef.visskipto = 0;
+	if (census)
+	{
+		r_vs_frames++;
+		r_vs_views[0]++;
+		r_vs_capviews = 0;
+		R_ViewStatsEnter(0, &start, &draws);
+	}
+	Surf_DrawWorld();
+	if (census)
+	{
+		R_ViewStatsLeave(0, start, draws, 0);
+		r_vs_caphist[min(r_vs_capviews, 3u)]++;
+	}
+	RQ_RenderBatchClear();
+	cl_numvisedicts = count;
+	r_refdef.visskipfrom = from;
+	r_refdef.visskipto = to;
+	r_visdynamic = dynamic;
+	vk_scene_census = parentcensus;
+}
+
 static qboolean VK_R_RenderScene_Cubemap(struct vk_rendertarg *fb)
 {
 	int cmapsize = 512;
@@ -3417,8 +3528,7 @@ static qboolean VK_R_RenderScene_Cubemap(struct vk_rendertarg *fb)
 //			if (cl.worldmodel)
 //				P_DrawParticles ();
 //		}
-		Surf_DrawWorld();
-		RQ_RenderBatchClear();
+		VK_R_DrawScene(false);
 
 		vk.rendertarg->depthcleared = false;
 
@@ -3494,8 +3604,7 @@ void VK_R_RenderEye(texid_t image, const pxrect_t *viewport, const vec4_t fovove
 //		if (cl.worldmodel)
 //			P_DrawParticles ();
 //	}
-	Surf_DrawWorld();
-	RQ_RenderBatchClear();
+	VK_R_DrawScene(false);
 
 	vk.rendertarg->depthcleared = false;
 
@@ -4249,20 +4358,7 @@ void	VK_R_RenderView				(void)
 //			if (cl.worldmodel)
 //				P_DrawParticles ();
 //		}
-		if (vk_draw_census.ival && !rtview && !r_refdef.recurse && !(r_refdef.flags & RDF_NOWORLDMODEL))
-		{
-			extern unsigned int r_vs_frames, r_vs_views[R_MAX_RECURSE];
-			double vst0;
-			int vsd0;
-			r_vs_frames++;
-			r_vs_views[0]++;
-			R_ViewStatsEnter(0, &vst0, &vsd0);
-			Surf_DrawWorld();
-			R_ViewStatsLeave(0, vst0, vsd0, 0);
-		}
-		else
-			Surf_DrawWorld();
-		RQ_RenderBatchClear();
+		VK_R_DrawScene(vk_draw_census.ival && !rtview && !r_refdef.recurse && !(r_refdef.flags & RDF_NOWORLDMODEL));
 
 		vk.rendertarg->depthcleared = false;
 
@@ -7153,6 +7249,7 @@ void VK_Shutdown(void)
 	// Queue cube destruction before the swapchain drains frame-end jobs.
 	VKBE_RT_Gen_Cube(&vk_rt_cubemap, 0);
 	VK_DestroySwapChain();
+	VK_FreeUploadFences();
 	VK_FreeTextureStages();
 
 	for (i = 0; i < countof(postproc); i++)

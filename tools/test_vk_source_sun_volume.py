@@ -235,6 +235,35 @@ static void expect(int cell, int count, qboolean cached)
         assert(indices == (unsigned int)count * 3);
 }
 
+static void outside(void)
+{
+    // A visible batch containing two disjoint chunks. Depth alone is never
+    // grounds for rejection, even when the entire batch is behind the cell.
+    vec3_t eye = {0,0,0};
+    const vec3_t turned[3] = {{0,1,0},{1,0,0},{0,0,-1}};
+    VKBE_ClearSourceSunWorld();
+    vk_sun_world.chunks = chunks;
+    vk_sun_world.nchunks = 3;
+    batch_t *b = &batches[1];
+    b->maxmeshes = 2;
+    chunks[0] = (struct vk_sun_world_chunk){.batch=&batches[0]};
+    chunks[1] = (struct vk_sun_world_chunk){.batch=b,.batchfaces=2,.mins={0,-40,0},.maxs={0,-39,0}};
+    chunks[2] = (struct vk_sun_world_chunk){.batch=b,.batchfaces=2,.mins={0,34,0},.maxs={0,36,0}};
+    assert(VKBE_SourceSunWorldOutside(b,eye,axes,32));
+    assert(!VKBE_SourceSunWorldOutside(b,eye,turned,32));
+    assert(!VKBE_SourceSunWorldOutside(&batches[2],eye,axes,32));
+    b->maxmeshes++;
+    assert(!VKBE_SourceSunWorldOutside(b,eye,axes,32));
+    b->maxmeshes--;
+    eye[1] = 1; // within the one-unit guard of the second chunk
+    assert(!VKBE_SourceSunWorldOutside(b,eye,axes,32));
+    eye[1] = -40;
+    assert(!VKBE_SourceSunWorldOutside(b,eye,axes,32));
+    VKBE_ClearSourceSunWorld();
+    assert(!VKBE_SourceSunWorldOutside(b,eye,axes,32));
+    puts("PASS: fallback culling checks every chunk, rotation, guard band, missing and partial batches");
+}
+
 static void moving(void)
 {
     struct vk_sun_volume *v = &vk_sun_world.volume[0];
@@ -392,6 +421,8 @@ int main(void)
     chunks[0].indices = VK_SUN_WORLD_MAX_INDICES;
     expect(0,-1,true);
     puts("PASS: sun volumes, live materials, independent cells, geometry keys, budgets and VBO retirement");
+    axes[1][1] = axes[2][2] = 1;
+    outside();
     moving();
     assert(VKBE_SourceSunWorldMode(-1, true, false, true, true)==3);
     assert(VKBE_SourceSunWorldMode(-1, true, false, true, false)==2);

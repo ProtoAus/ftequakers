@@ -479,6 +479,33 @@ static qboolean VKBE_SourceSunWorldCovers(const struct vk_sun_world_chunk **sele
 	return false;
 }
 
+// Even with a complete cell, a visible batch absent from the selection
+// normally goes through the fallback. Skip it only if we know every face
+// and none can reach this cell in light-space XY. Ignore depth entirely:
+// depth-clamped casters beyond the clip planes can still write the atlas.
+static qboolean VKBE_SourceSunWorldOutside(const batch_t *batch, const vec3_t origin,
+	const vec3_t axes[3], float radius)
+{
+	unsigned int lo = 0, hi = vk_sun_world.nchunks;
+	const struct vk_sun_world_chunk *chunks = vk_sun_world.chunks;
+	// Chunks have the same (batch, first index) order as the sorted faces.
+	while (lo < hi)
+	{
+		unsigned int mid = lo + (hi - lo) / 2;
+		if ((uintptr_t)chunks[mid].batch < (uintptr_t)batch)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	if (lo == vk_sun_world.nchunks || chunks[lo].batch != batch || !batch->maxmeshes ||
+		chunks[lo].batchfaces != batch->maxmeshes)
+		return false;
+	for (; lo < vk_sun_world.nchunks && chunks[lo].batch == batch; ++lo)
+		if (VKBE_SourceSunWorldOverlap(&chunks[lo], origin, axes, radius, INFINITY, false))
+			return false;
+	return true;
+}
+
 // An offscreen scene can submit before staged copies at frame end. Never
 // introduce an upload dependency or a buffer rollover for shadow batching.
 static qboolean VKBE_SourceSunStreamFits(const struct dynbuffer *b, unsigned int indices)

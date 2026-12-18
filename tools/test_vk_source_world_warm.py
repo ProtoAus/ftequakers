@@ -60,6 +60,7 @@ static struct {
     struct { VkPipeline activepipeline; } rc;
     unsigned int modepermutation, forcebeflags;
     backendmode_t mode;
+    program_t *programfixedemu[2];
     shader_t *curshader;
     qboolean shadowpass;
 } shaderstate;
@@ -80,10 +81,13 @@ static VkResult mock_pass(const VkRenderPassCreateInfo *info, VkRenderPass *out)
     return ++pass_attempts == 1 ? VK_ERROR_OUT_OF_DEVICE_MEMORY : VK_SUCCESS;
 }
 ''' + PASS + r'''
-cvar_t r_reflectmultisample, r_alphacoverage, r_linearblend, r_reflectcube, vk_source_world_warm, r_glsl_warm, r_mapready_predict, r_dither;
+cvar_t r_fog_progless, r_reflectmultisample, r_alphacoverage, r_linearblend, r_reflectcube, vk_source_world_warm, r_glsl_warm, r_mapready_predict, r_dither;
 cvar_t r_xflip, v_gamma, v_contrast, v_contrastboost, v_brightness, v_shadows;
 static model_t world;
-static double now;
+unsigned int r_numshaders;
+shader_t **r_shaders;
+cvar_t vk_prop_cache, r_halfrate;
+static double now, clockstep = 0.25;
 static qboolean main_thread;
 #undef cl
 #define cl mock_client
@@ -93,23 +97,30 @@ entity_t r_worldentity;
 #define Q_snprintfz snprintf
 #undef Q_strncpyz
 #define Q_strncpyz(d, s, n) snprintf(d, n, "%s", s)
-static program_t sunvariant;
+static program_t sunvariant, sky, flakes, sprite, twice, motes;
+#undef Cvar_FindVar
+#define Cvar_FindVar(name) NULL
 static char sunname[512];
 static int sunlookups;
 program_t *Shader_FindGeneric(char *name, int qrtype)
 {
     assert(qrtype == QR_VULKAN);
+    if (!strcmp(name, "vmt/skyface")) return sky.vert ? &sky : NULL;
+    if (!strcmp(name, "ftesurf_snow")) return flakes.vert ? &flakes : NULL;
+    if (!strcmp(name, "defaultsprite")) return sprite.vert ? &sprite : NULL;
+    if (!strcmp(name, "defaultsprite#TWICE")) return twice.vert ? &twice : NULL;
+    if (!strcmp(name, "ftesurf_motes#GAIN=1")) return motes.vert ? &motes : NULL;
     Q_strncpyz(sunname, name, sizeof(sunname));
     ++sunlookups;
     return sunvariant.vert ? &sunvariant : NULL;
 }
-void Shader_ReleaseGeneric(program_t *prog) { assert(prog == &sunvariant); }
+void Shader_ReleaseGeneric(program_t *prog) { assert(prog == &sunvariant || prog == &sky || prog == &flakes || prog==&sprite || prog==&twice || prog==&motes); }
 #undef qrenderer
 #define qrenderer QR_VULKAN
 #undef Sys_IsMainThread
 #define Sys_IsMainThread() main_thread
 #undef Sys_DoubleTime
-#define Sys_DoubleTime() (now += 0.25)
+#define Sys_DoubleTime() (now += clockstep)
 static int cards, finishes, lose_on_draw;
 void SCR_ShaderPrep(const char *phase, int compiled, double elapsed)
 {
@@ -506,6 +517,184 @@ int main(void)
         assert(creates == before + 3 && !BE_FindPipeline(&p, SHADER_CULL_BACK, bits, PERMUTATION_BEM_MULTISAMPLE | PERMUTATION_BUMPMAP | PERMUTATION_SOURCE_CUTOUT_COVERAGE));
         free(pw.pipelines);
         pw.pipelines = NULL;
+        clear();
+        // Props need no BSP batch. Fog plus baked colour uses a distinct
+        // vertex format, independent of the low permutation mask.
+        p.name = "vmt/vertexlit#BUMPCUBE";
+        p.supportedpermutations |= PERMUTATION_VC;
+        p.sourcelinearblend = true;
+        vk_prop_cache.ival = 1;
+        s.uses = 1;
+        r_numshaders = 1;
+        shader_t *loaded[] = {&s};
+        r_shaders = loaded;
+        sw.flags |= SHADER_HASREFLECT;
+        world.batches[SHADER_SORT_OPAQUE] = &bw;
+        cl.fog[FOGTYPE_AIR].density = 0.5f;
+        r_mapready_predict.value = 10;
+        r_reflectmultisample.ival = 2;
+        before = creates;
+        clockstep=0.125; // full-key census, not the simulated timeout test above
+        VKBE_SourceWorldMapActive();
+        clockstep=0.25;
+        unsigned int plain = PERMUTATION_BUMPMAP | PERMUTATION_FOG;
+        unsigned int baked = plain | PERMUTATION_VC | PERMUTATION_VERTEX_COLOUR_UNORM8;
+        unsigned int fade = SBITS_SRCBLEND_SRC_ALPHA | SBITS_DSTBLEND_ONE_MINUS_SRC_ALPHA;
+        assert(creates == before + 12); // water twice, three groups of plain, baked, faded, one non-VC fade
+        assert(BE_FindPipeline(&p, SHADER_CULL_FRONT, fade, target | plain));
+        assert(!BE_FindPipeline(&p, SHADER_CULL_FRONT, fade, target | plain | PERMUTATION_SOURCE_LINEAR_BLEND));
+        assert(BE_FindPipeline(&p, SHADER_CULL_BACK, fade, baked));
+        assert(BE_FindPipeline(&p, SHADER_CULL_FRONT, fade, target | baked));
+        assert(!BE_FindPipeline(&p, SHADER_CULL_BACK, fade, baked | PERMUTATION_SOURCE_LINEAR_BLEND));
+        assert(BE_FindPipeline(&p, SHADER_CULL_BACK, bits, plain));
+        assert(BE_FindPipeline(&p, SHADER_CULL_BACK, bits, baked));
+        assert(BE_FindPipeline(&p, SHADER_CULL_FRONT, bits, baked));
+        assert(BE_FindPipeline(&p, SHADER_CULL_FRONT, bits, target | baked | PERMUTATION_SOURCE_CUTOUT_COVERAGE));
+        assert(!BE_FindPipeline(&p, SHADER_CULL_BACK, bits, baked ^ PERMUTATION_VERTEX_COLOUR_UNORM8));
+        clear();
+        vk_prop_cache.ival = 0;
+        assert(VKBE_WarmSourceMaterial(&s, 0, 0, true) == 3);
+        assert(!BE_FindPipeline(&p, SHADER_CULL_FRONT, bits, plain | PERMUTATION_VC));
+        assert(BE_FindPipeline(&p, SHADER_CULL_FRONT, bits, baked));
+        assert(BE_FindPipeline(&p, SHADER_CULL_FRONT, fade, baked));
+        clear();
+        s.uses = 0;
+        assert(!VKBE_WarmSourceMaterial(&s, 0, 0, true));
+        s.uses = 1;
+        p.stockvkprogram = false;
+        assert(!VKBE_WarmSourceMaterial(&s, 0, 0, true));
+        assert(!p.pipelines && binds == 1);
+        p.stockvkprogram = true;
+        p.sourcelinearblend = false;
+        sky = flakes = p;
+        shaderstate.programfixedemu[1] = &p;
+        assert(VKBE_WarmCaptureExtras(0, SHADER_CULL_FLIP, true, false) == 2);
+        assert(!flakes.pipelines && BE_FindPipeline(&sky, 0, SBITS_MISC_FULLRATE, 0));
+        assert(BE_FindPipeline(&p, SHADER_CULL_BACK | SHADER_POLYGONOFFSET,
+            SBITS_MISC_FULLRATE | SBITS_SRCBLEND_DST_COLOR | SBITS_DSTBLEND_SRC_COLOR, PERMUTATION_FOG));
+        assert(VKBE_WarmCaptureExtras(0, SHADER_CULL_FLIP, true, true) == 1);
+        assert(BE_FindPipeline(&flakes, 0, SBITS_MISC_FULLRATE | fade, PERMUTATION_FOG));
+        assert(!VKBE_WarmCaptureExtras(0, SHADER_CULL_FLIP, true, true));
+        assert(binds == 1);
+        free(sky.pipelines); free(flakes.pipelines); clear();
+        sky.pipelines = flakes.pipelines = NULL;
+        r_halfrate.ival = 1;
+        assert(VKBE_WarmCaptureExtras(0, SHADER_CULL_FLIP, true, true) == 3);
+        assert(BE_FindPipeline(&sky, 0, 0, 0));
+        assert(BE_FindPipeline(&flakes, 0, fade, PERMUTATION_FOG));
+        free(sky.pipelines); free(flakes.pipelines); clear();
+        puts("PASS: forced fade vs authored alpha, sky, snow, offset decal and capture winding");
+        {
+            // Cold budget fits one material group: a later shared program
+            // gets both capture and main keys before any singleton.
+            struct vk_warmjob jobs[VK_WARM_JOBS] = {{0}};
+            program_t rare = p;
+            shader_t one = s;
+            shader_t *list[] = {&one, &s};
+            unsigned int scanned = 0;
+            rare.refs = 2; p.refs = 3;
+            one.remapto = &one; one.prog = &rare;
+            sky.vert = flakes.vert = NULL;
+            shaderstate.programfixedemu[1] = NULL;
+            vkwarm.count=0; vkwarm.job=jobs; vkwarm.deadline=now+1.25;
+            r_shaders=list; r_numshaders=2;
+            VKBE_WarmVisibleMaterials(target,0,true,true,0,true,&scanned);
+            assert(scanned==2 && vkwarm.count==9);
+            for (int i=0;i<9;++i) {
+                assert(jobs[i].p==&p);
+                assert((jobs[i].perm & target)==(i<3 ? target : 0));
+                assert(jobs[i].flags==(i>=3 && i<6 ? SHADER_CULL_BACK : SHADER_CULL_FRONT));
+            }
+            // When no spare pass can fit, both common programs must have
+            // the plain main-view fade key. No extra capture/rare variants.
+            for (int half=0; half<2; ++half) {
+                p.name=half ? "vmt/vertexlit#HALFLAMBERT" : "vmt/vertexlit";
+                vkwarm.count=0; scanned=0; vkwarm.deadline=now+1.25;
+                VKBE_WarmVisibleMaterials(target,0,true,true,0,true,&scanned);
+                assert(scanned==2 && vkwarm.count==10);
+                assert(jobs[3].p==&p && jobs[3].bits==fade && jobs[3].perm==(target|plain));
+                assert(jobs[3].flags==SHADER_CULL_FRONT);
+            }
+            p.name="vmt/vertexlit#BUMPCUBE";
+            vkwarm.job=NULL; vkwarm.count=0;
+            puts("PASS: common unbaked prop fades before queue saturation; shared views before singletons");
+        }
+        while (pw.pipelines) {
+            struct pipeline_s *next = pw.pipelines->next;
+            free(pw.pipelines);
+            pw.pipelines = next;
+        }
+        puts("PASS: loaded prop warm-up, flipped capture, main scene, VC and vertex format, unavailable shaders");
+        // Brush renderamt on the shared plain world material: keep full-rate
+        // and fog, strip depth-write, no authored linear blend or coverage.
+        p.name = "vmt/lightmapped";
+        p.sourcelinearblend = p.sourcecutoutcoverage = true;
+        p.supportedpermutations = PERMUTATION_FOG | PERMUTATION_BUMPMAP;
+        r_linearblend.ival = r_alphacoverage.ival = 1;
+        s.flags = SHADER_CULL_FRONT;
+        s.materialnofog = false;
+        s.passes[0].shaderbits = bits | SBITS_MISC_FULLRATE;
+        batch.ent = &r_worldentity;
+        t.bump = &image;
+        unsigned int brush = fade | SBITS_MISC_FULLRATE;
+        unsigned int fogkey = target | PERMUTATION_FOG | PERMUTATION_BUMPMAP;
+        assert(VKBE_WarmSourceBatch(&batch, target, 0, true, false, false) == 2);
+        assert(!VKBE_WarmSourceBatch(&batch, target, 0, true, false, false));
+        assert(BE_FindPipeline(&p, SHADER_CULL_FRONT, brush, fogkey));
+        assert(BE_FindPipeline(&p, SHADER_CULL_FRONT, bits | SBITS_MISC_FULLRATE, fogkey | PERMUTATION_SOURCE_CUTOUT_COVERAGE));
+        assert(!BE_FindPipeline(&p, SHADER_CULL_FRONT, brush, fogkey | PERMUTATION_SOURCE_LINEAR_BLEND));
+        t.bump = NULL;
+        assert(VKBE_WarmSourceBatch(&batch, target, 0, true, false, false) == 2);
+        assert(BE_FindPipeline(&p, SHADER_CULL_FRONT, brush, target | PERMUTATION_FOG));
+        clear();
+        assert(VKBE_WarmSourceBatch(&batch, 0, SHADER_CULL_FLIP, true, false, true) == 1);
+        assert(VKBE_WarmSourceBatch(&batch, target, 0, false, false, false) == 1);
+        p.name = "vmt/lightmapped#ENVTINT=0.5";
+        assert(VKBE_WarmSourceBatch(&batch, target, 0, true, false, false) == 1);
+        assert(!BE_FindPipeline(&p, SHADER_CULL_FRONT, brush, target | PERMUTATION_FOG));
+        puts("PASS: fogged brush fades, bumped and plain, no capture/clear/specialized fanout");
+        clear();
+        p.name="vmt/twotexture#SCROLL=1";
+        s.passes[0].shaderbits = SBITS_SRCBLEND_SRC_ALPHA | SBITS_DSTBLEND_ONE;
+        assert(VKBE_WarmSourceMaterial(&s,target,0,true)==1);
+        assert(BE_FindPipeline(&p, SHADER_CULL_FRONT, s.passes[0].shaderbits, target | PERMUTATION_FOG));
+        clear();
+        {
+            struct vk_warmjob jobs[VK_WARM_JOBS] = {{0}};
+            p.sourcecutoutcoverage=p.sourcelinearblend=false;
+            static program_t flat;
+            flat=sprite=twice=motes=p;
+            r_halfrate.ival=0;
+            shaderstate.programfixedemu[0]=&p;
+            shaderstate.programfixedemu[1]=&flat;
+            vkwarm.count=0;vkwarm.job=jobs;vkwarm.deadline=now+50;
+            r_fog_progless.ival=0;
+            VKBE_WarmEffectView(target,0,false);
+            assert(vkwarm.count==2 && jobs[0].p==&sprite && jobs[1].p==&twice);
+            vkwarm.count=0;r_fog_progless.ival=1;
+            VKBE_WarmEffectView(target,0,false);
+            assert(vkwarm.count==5 && jobs[3].p==&sprite && jobs[4].p==&twice);
+            assert(jobs[0].p==&flat && jobs[0].bits==0x410012 && jobs[0].flags==0x8);
+            assert(jobs[1].p==&p && jobs[1].bits==0x400025 && jobs[1].flags==0);
+            assert(jobs[2].p==&p && jobs[2].bits==0x410012 && jobs[2].flags==0x8);
+            assert(jobs[3].bits==0x400025 && jobs[4].bits==0x400065 && jobs[3].flags==0x48);
+            VKBE_WarmEffectView(0,SHADER_CULL_FLIP,true);
+            assert(vkwarm.count==10 && jobs[7].flags==0x50 && jobs[9].p==&motes);
+            assert(jobs[9].bits==0x400062 && jobs[9].perm==0 && jobs[9].flags==0x40);
+            VKBE_WarmEffectView(0,SHADER_CULL_FLIP,true);assert(vkwarm.count==10);
+            unsigned int n=0;
+            r_shaders=loaded;r_numshaders=1;
+            p.name="vmt/vertexlit";
+            VKBE_WarmPlainFades(target,0,&n); assert(vkwarm.count==10 && n==1); // no authored blend
+            s.passes[0].shaderbits=bits|SBITS_ATEST_GE128;
+            vkwarm.deadline=now;VKBE_WarmPlainFades(target,0,&n);assert(n==1);
+            vkwarm.deadline=now+10;n=65536;VKBE_WarmPlainFades(target,0,&n);assert(n==65536);
+            n=0;VKBE_WarmPlainFades(target,0,&n);
+            assert(vkwarm.count==11 && jobs[10].bits==fade && jobs[10].perm==(target|PERMUTATION_FOG));
+            assert(!p.pipelines && !sprite.pipelines && !motes.pipelines);
+            vkwarm.job=NULL;vkwarm.count=0;
+        }
+        puts("PASS: non-VC fade, deadline, scan limit, two-texture, stock emitter and fixed capture keys");
         batch.next = NULL;
         r_reflectmultisample.ival = 0;
         clear();

@@ -29,6 +29,7 @@ static struct vulkaninfo_s mock_device;
 #undef Z_Malloc
 #define Z_Malloc(n) calloc(1,n)
 #define DebugSetName(...) ((void)0)
+#define Con_Printf(...) ((void)0)
 #define VK_LoadDepthTarget(...) false
 #define VK_AtFrameEnd(...) abort()
 #define VKBE_RT2D_Forget(tex) ((void)0)
@@ -98,7 +99,14 @@ static void barrier(VkCommandBuffer cmd, VkPipelineStageFlags src, const VkImage
     '#define VK_SMALL_TEXTURE_UPLOAD', 'qboolean VK_RenderTargets3DSupported(') + section(
     'qboolean VK_LoadTextureMips (', 'void    VK_DestroyTexture') + r'''
 static image_t tex;
-static unsigned char pixels[256*256*4];
+static unsigned char pixels[1024*1024*4];
+static int send_atlas(unsigned char byte) {
+    struct pendingtextureinfo m={0};
+    m.type=PTI_2D; m.encoding=PTI_RGBA8; m.mipcount=1;
+    m.mip[0].width=m.mip[0].height=1024; m.mip[0].depth=1;
+    m.mip[0].data=pixels; memset(pixels,byte,sizeof(pixels));
+    return VK_LoadTextureMips(&tex,&m);
+}
 static int send_mask(unsigned width, unsigned char byte) {
     struct pendingtextureinfo m={0};
     m.type=PTI_2D; m.encoding=PTI_RGBA8; m.mipcount=1;
@@ -111,7 +119,8 @@ static void clear(void) {
     assert(barriers==submits*2 && copies==submits);
     for(int i=0;i<submits;i++) if(pending[i]) finish(i);
     VK_DestroyTexture(&tex); VK_FreeTextureStages();
-    assert(!maps && !allocations && !images && !buffers && !num_idle_stages && !num_pooled_stages);
+    assert(!maps && !allocations && !images && !buffers && !mask_stages.available && !mask_stages.allocated);
+    assert(!atlas_stages.available && !atlas_stages.allocated);
     barriers=copies=submits=0;
 }
 int main(void) {
@@ -125,7 +134,7 @@ int main(void) {
     }
     fail=0;
     for(int i=1;i<=5;i++) assert(send_mask(128,i));
-    assert(!stage(5)->mapped && buffers==5 && maps==4 && !num_idle_stages);
+    assert(!stage(5)->mapped && buffers==5 && maps==4 && !mask_stages.available);
     for(int i=1;i<=4;i++) {
         unsigned char *p=stage(i)->mapped;
         assert(p && p[0]==i && p[32767]==i);
@@ -135,16 +144,31 @@ int main(void) {
     assert(stage(6)->mapped==second && !memcmp(second,pixels,32768) && created==before);
     assert(*(unsigned char *)stage(1)->mapped==1);
     for(int i=1;i<=6;i++) if(pending[i]) finish(i);
-    assert(num_idle_stages==4 && maps==4);
+    assert(mask_stages.available==4 && maps==4);
     assert(send_mask(256,7) && send_mask(256,8));
-    assert(stage(8)->mapped && maps==4 && num_idle_stages==3);
+    assert(stage(8)->mapped && maps==4 && mask_stages.available==3);
+    finish(7); finish(8);
+    assert(send_atlas(9) && !stage(9)->mapped); finish(9);
+    for(int i=10;i<=12;i++) assert(send_atlas(i));
+    assert(!stage(12)->mapped && atlas_stages.allocated==2 && !atlas_stages.available);
+    assert(mask_stages.available==4 && maps==6);
+    void *second_atlas=stage(11)->mapped; before=created;
+    finish(11); assert(send_atlas(13));
+    assert(stage(13)->mapped==second_atlas && created==before && !memcmp(second_atlas,pixels,sizeof(pixels)));
+    assert(((unsigned char *)stage(10)->mapped)[sizeof(pixels)-1]==10);
+    assert(atlas_requests==4 && atlas_hits==1);
+    finish(10); finish(12); finish(13);
+    assert(send_mask(128,14) && send_mask(128,15));
+    assert(atlas_stages.available==2 && mask_stages.available==3);
     clear();
+    pad=256; assert(send_atlas(1) && send_atlas(2));
+    assert(!maps && !stage(1)->mapped); clear(); pad=0;
     assert(send_mask(257,1) && send_mask(257,2));
     assert(!maps && !stage(1)->mapped); clear();
     pad=64*1024;
     assert(send_mask(128,1) && send_mask(128,2));
     assert(!maps && !stage(1)->mapped); clear();
-    puts("PASS: live image bytes, delayed fences, pool pressure, growth, limits, failed uploads and shutdown");
+    puts("PASS: masks + atlases, live bytes, out-of-order fences, independent pool limits, growth, failed uploads and shutdown");
     return 0;
 }
 '''

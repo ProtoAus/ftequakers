@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2446 — Reduce frame spikes on busy Source maps (client and QC)
+
+**Problem.** Prop fades could compile mid-run. Nested views and shadow passes revisited unnecessary geometry, translucent tree cards lost their shadows, and repeated uploads and collision mesh builds cost frame time.
+
+**Change.** Prepare more pipelines within the existing loading budget. Keep nested views separate, walk live opaque batches in order and cull shadow work conservatively. Cast eligible visible prop masks. Reuse completed upload resources and identical static client collision meshes. Skip redundant snow visibility scans without changing mask output.
+
+**Verified.** Linux client, HL2 plugin and three VMs; Vulkan, Box3D and winter tests. Wayland replay on GL and Vulkan. Vulkan synchronization validation through restart and replay: no reported hazards or missing batches. Late frame spikes and some off-camera shadows remain. No Windows runtime test.
+
 ## Patch 2445 — Earn or give the wooden stick (game and service)
 
 **Problem.** Everyone could draw the regular stick in a lobby. It had no inventory entry or way to give one to another player.

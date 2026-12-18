@@ -118,6 +118,11 @@ static cvar_t *physics_box3d_playerpush;	//nettest: player slidebox is a KINEMAT
 //ragdoll bodies live in a bare rbebody_t (not an edict); same packed-id slot.
 #define B3RAGBODY(bp)      b3LoadBodyId((uint64_t)(uintptr_t)(bp)->body)
 
+#if defined(STATIC_BOX3D) && defined(CSQC_DAT)
+#include "com_mesh.h"
+#include "box3d_propmesh.h"
+#endif
+
 struct box3dctx_s
 {
 	rigidbodyengine_t pub;		//MUST be first: world->rbe points here and is cast to struct box3dctx_s*
@@ -129,6 +134,10 @@ struct box3dctx_s
 	vec_t movelimit;
 	rbecommandqueue_t *cmdqueuehead;
 	rbecommandqueue_t *cmdqueuetail;
+#if defined(STATIC_BOX3D) && defined(CSQC_DAT)
+	box3dprops_t props;
+	qboolean propschecked;
+#endif
 };
 
 static void World_Box3D_RunCmd(world_t *world, rbecommandqueue_t *cmd);
@@ -137,7 +146,7 @@ static void QDECL World_Box3D_RemoveFromEntity(world_t *world, wedict_t *ed);
 //Owned heap blobs behind a body's shapes (b3CreateHull/b3CreateMesh results — Box3D holds meshes by
 //reference and does NOT free either on b3DestroyBody, so we must).  A dynamic CONCAVE prop owns MANY
 //hulls (one per convex-decomposition piece), hence the count.  Stored in ed->rbe.geomdata; primitives
-//(box/sphere/capsule) own no heap and leave geomdata NULL.
+//(box/sphere/capsule) and shapes borrowing a world-cached prop mesh leave geomdata NULL.
 typedef struct box3dgeom_s
 {
 	qboolean	ismesh;		//true: ptr[0] is a b3MeshData*; false: ptr[] are b3HullData*
@@ -190,10 +199,12 @@ static void QDECL World_Box3D_End(world_t *world)
 {
 	struct box3dctx_s *ctx = (struct box3dctx_s*)world->rbe;
 	world->rbe = NULL;
-	//b3DestroyWorld frees all bodies + shapes.  Our per-edict b3CreateHull/b3CreateMesh
-	//blobs (ed->rbe.geomdata) are freed per-edict by RemoveFromEntity during the engine's
-	//shutdown edict sweep (same as ODE); destroying the world just drops the ids.
+	// RemoveFromEntity already released the per-body geometry. The world
+	// still owns the static prop cache until all remaining shapes are gone.
 	b3DestroyWorld(ctx->world);
+#if defined(STATIC_BOX3D) && defined(CSQC_DAT)
+	Box3D_FreePropMeshes(&ctx->props);	// all borrowing shapes are gone now
+#endif
 	while (ctx->cmdqueuehead)
 	{
 		rbecommandqueue_t *c = ctx->cmdqueuehead;
@@ -719,7 +730,7 @@ static void World_Box3D_Frame_BodyFromEntity(world_t *world, wedict_t *ed)
 				//static world/brush -> baked triangle mesh (Box3D meshes only collide on static bodies).
 				//b3MeshDef has no internalValue and no default ctor, so a zero-init is correct.
 				b3MeshData *mesh;
-				box3dgeom_t *g;
+				qboolean shared = false;
 				b3MeshDef md;
 				memset(&md, 0, sizeof(md));
 				md.vertices      = (b3Vec3*)ed->rbe.vertex3f;	//float[3] == b3Vec3
@@ -727,14 +738,31 @@ static void World_Box3D_Frame_BodyFromEntity(world_t *world, wedict_t *ed)
 				md.vertexCount   = ed->rbe.numvertices;
 				md.triangleCount = ed->rbe.numtriangles;
 				md.identifyEdges = true;
-				mesh = b3CreateMesh(&md, NULL, 0);
+#if defined(STATIC_BOX3D) && defined(CSQC_DAT)
+				extern world_t csqc_world;
+				if (world == &csqc_world && solid == SOLID_BSP && model->type == mod_alias)
+				{
+					unsigned int oldcount = ctx->props.count;
+					mesh = Box3D_PropMesh(&ctx->props, modelindex, &md, &shared);
+					if (shared && physics_box3d_debug && physics_box3d_debug->ival)
+						Con_Printf("[box3d] prop %i: %s %i triangles, %u cached meshes\n", modelindex,
+							oldcount == ctx->props.count ? "reused" : "stored", md.triangleCount, ctx->props.count);
+				}
+				else
+#endif
+					mesh = b3CreateMesh(&md, NULL, 0);
 				if (!mesh)
 				{
 					World_Box3D_RemoveFromEntity(world, ed);
 					return;
 				}
-				g = Box3D_AllocGeom(1); g->ismesh = true; g->ptr[0] = mesh;	//free via b3DestroyMesh on remove
-				ed->rbe.geomdata = g;
+				if (!shared)
+				{
+					box3dgeom_t *g = Box3D_AllocGeom(1);
+					g->ismesh = true;
+					g->ptr[0] = mesh;
+					ed->rbe.geomdata = g;	// free via b3DestroyMesh on remove
+				}
 				shape = b3CreateMeshShape(body, &sd, mesh, (b3Vec3){1.0f,1.0f,1.0f});
 				volume = geomsize[0]*geomsize[1]*geomsize[2];
 			}
@@ -1076,6 +1104,94 @@ static void World_Box3D_Frame_BodyFromEntity(world_t *world, wedict_t *ed)
 	}
 }
 
+#if defined(STATIC_BOX3D) && defined(CSQC_DAT)
+// A delta listener creates CSQC solids *only* while the server sends them.
+// On the initial map bake, use the received baselines as hints for expensive
+// off-screen props. Never instantiate a body, request a model or assume a hit:
+// the actual pose, scale and topology must still match byte for byte.
+static void Box3D_WarmProps(world_t *world, box3dprops_t *cache)
+{
+	extern world_t csqc_world;
+	extern func_t deltafunction[MAX_PRECACHE_MODELS];
+	// About 2 us per triangle on the test CPU: reserve this work for
+	// single meshes that can cost a whole 60 Hz frame. At most four.
+	const unsigned int expensive = 8192;
+	unsigned int trisleft = 32768;
+	unsigned char seen[MAX_PRECACHE_MODELS] = {0};
+	int i;
+	if (world != &csqc_world || !world->worldmodel || !(world->worldmodel->engineflags & MDLF_SOURCEBSP))
+		return;
+	for (i = 1; i < cl_baselines_count && trisleft >= expensive && cache->count < countof(cache->props); i++)
+	{
+		const entity_state_t *state = &cl_baselines[i];
+		int mi = state->modelindex;
+		model_t *model;
+		const galiasinfo_t *surf;
+		unsigned int j, verts = 0, indices = 0;
+		if (mi <= 0 || mi >= MAX_PRECACHE_MODELS || !deltafunction[mi] || state->solidsize != ES_SOLID_BSP ||
+			state->frame || state->fatness || state->scale != 16)
+			continue;
+		// Spend the limited startup budget on repeated solids, not the
+		// first few unique models in map order. Try each at most once.
+		if (seen[mi] >= 2 || ++seen[mi] != 2)
+			continue;
+		model = cl.model_precache[mi];
+		if (!model || model->loadstate != MLS_LOADED || model->type != mod_alias ||
+			!(model->engineflags & MDLF_SOURCEPITCH) || model->numhulltris || model->numhulls)
+			continue;
+		for (j = 0; j < cache->count; ++j)
+			if (cache->props[j].modelindex == mi)
+				break;
+		if (j < cache->count)
+			continue;
+		for (surf = model->meshinfo; surf; surf = surf->nextsurf)
+		{
+			if ((unsigned int)surf->numverts > 196608 - verts || surf->numindexes % 3 ||
+				(unsigned int)surf->numindexes > trisleft * 3 - indices)
+				break;
+			verts += surf->numverts;
+			indices += surf->numindexes;
+		}
+		if (!surf && verts && indices >= 3 * expensive)
+		{
+			vec3_t center;
+			csqcedict_t ent = {0};
+			csqcentvars_t vars = {0};
+			wedict_t *ed = (wedict_t *)&ent;
+#ifdef VM_Q1
+			csqcextentvars_t ext = {0};
+			ent.xv = &ext;
+#endif
+			trisleft -= indices / 3;
+			ent.v = &vars;
+			ent.v->modelindex = mi;
+			ent.xv->scale = 1;
+			VectorAvg(model->mins, model->maxs, center);
+			if (rbefuncs->GenerateCollisionMesh(world, model, ed, center))
+			{
+				qboolean shared;
+				b3MeshDef md = {0};
+				b3MeshData *mesh;
+				md.vertices = (b3Vec3 *)ed->rbe.vertex3f;
+				md.indices = ed->rbe.element3i;
+				md.vertexCount = ed->rbe.numvertices;
+				md.triangleCount = ed->rbe.numtriangles;
+				md.identifyEdges = true;
+				if (Box3D_CanWarmProp(&md))
+				{
+					mesh = Box3D_PropMesh(cache, mi, &md, &shared);
+					if (mesh && !shared)
+						b3DestroyMesh(mesh);
+					if (shared && physics_box3d_debug && physics_box3d_debug->ival)
+						Con_Printf("[box3d] prop %i: prepared %i triangles at map start\n", mi, md.triangleCount);
+				}
+			}
+			rbefuncs->ReleaseCollisionMesh(ed);
+		}
+	}
+}
+#endif
+
 //----------------------------------------------------------------------------
 // per-frame step  (mirror of World_ODE_Frame)
 //----------------------------------------------------------------------------
@@ -1105,6 +1221,13 @@ static void World_Box3D_FrameBegin(world_t *world, double gravity)
 			World_Box3D_Frame_BodyFromEntity(world, ed);
 	}
 
+#if defined(STATIC_BOX3D) && defined(CSQC_DAT)
+	if (!ctx->propschecked)
+	{
+		ctx->propschecked = true;
+		Box3D_WarmProps(world, &ctx->props);
+	}
+#endif
 	//2) drain the command queue (forces / torques / enable-disable, incl. the black hole)
 	while (ctx->cmdqueuehead)
 	{
