@@ -62,7 +62,9 @@ void main()
 	vec3 world = m_model[3].xyz + local;
 	float a = 1.0 - smoothstep(0.6, 1.0, length(local.xy) / (box.x * 0.5));
 	a *= 1.0 - smoothstep(0.7, 1.0, abs(local.z) / (box.z * 0.5));
-	a *= step(rnd.z, snow_settings[0].w);
+	// Half-open 16k intervals; legacy full fields use glowmod.x below 2.
+	float group = floor(e_glowmod.x) - 2.0;
+	a *= step(rnd.z, group >= 0.0 ? snow_settings[0].w * 4.0 - group : snow_settings[0].w);
 	bool debug = snow_settings[1].z != 0.0;
 	vec3 colour = debug ? vec3(0.0) : snow_settings[3].xyz;
 	if (snow_settings[5].z > 1.5)

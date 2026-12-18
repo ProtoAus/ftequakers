@@ -7181,7 +7181,8 @@ static void VKBE_WriteEntity(const entity_t *e, const model_t *mod, const float 
 	}
 #endif
 	memset(cbe->snow_settings, 0, sizeof(cbe->snow_settings));
-	if (mod && (!strcmp(mod->name, "models/christmas/flakes.iqm") || !strcmp(mod->name, "models/snow/flakes.iqm")))
+	if (mod && (!strcmp(mod->name, "models/christmas/flakes16.iqm") ||
+	            !strcmp(mod->name, "models/christmas/flakes.iqm") || !strcmp(mod->name, "models/snow/flakes.iqm")))
 		VKBE_SnowUniforms(cbe);
 
 	/*ndr = (e->flags & RF_DEPTHHACK)?0.333:1;

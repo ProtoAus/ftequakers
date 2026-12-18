@@ -862,7 +862,15 @@ static qboolean CopyCSQCEdictToEntity(csqcedict_t *fte_restrict in, entity_t *ft
 			float r = (model->radius > 0 ? model->radius : RadiusFromBounds(model->mins, model->maxs)) * sc;
 			vec3_t amin, amax;
 			int i;
-			for (i = 0; i < 3; i++)
+			// A displaced sheet's IQM covers the largest possible tile. Opt in only
+			// when the caller supplies a complete, world-aligned render box.
+			if (((int)in->xv->renderflags & CSQCRF_PVSBOX) &&
+				in->v->mins[0] < in->v->maxs[0] && in->v->mins[1] < in->v->maxs[1] && in->v->mins[2] < in->v->maxs[2])
+			{
+				VectorAdd(in->v->origin, in->v->mins, amin);
+				VectorAdd(in->v->origin, in->v->maxs, amax);
+			}
+			else for (i = 0; i < 3; i++)
 			{
 				amin[i] = in->v->origin[i] - r;
 				amax[i] = in->v->origin[i] + r;
@@ -6312,6 +6320,71 @@ static void QCBUILTIN PF_cs_droptofloor (pubprogfuncs_t *prinst, struct globalva
 	}
 }
 
+// Session cache for static start floors. Never retain QC pointers, dynamic
+// stamps or image handles. Fixed footprint, no synchronous filesystem I/O.
+// The BSP checksum comes from the loaded model, not the server's map name.
+#define SNOW_TEXELS (128*128)
+static void QCBUILTIN PF_cl_snowtilecache(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	typedef struct {
+		unsigned int bsp, progs, used;
+		vec3_t origin, shape;
+		char lighting[65];
+		unsigned int floor[SNOW_TEXELS], light[SNOW_TEXELS];
+	} tile_t;
+	static tile_t tiles[16];
+	static unsigned int clock;
+	tile_t *t, *oldest = tiles;
+	model_t *w = csqc_world.worldmodel;
+	const char *lighting;
+	int i, floorofs, lightofs;
+	void *heightbuf, *lightbuf;
+	const int bytes = sizeof(tiles[0].floor);
+	G_FLOAT(OFS_RETURN) = 0;
+	if (prinst->callargc != 6 || !w || w->loadstate != MLS_LOADED || !(w->engineflags & MDLF_SOURCEBSP) || !w->checksum)
+		return;
+	lighting = PR_GetStringOfs(prinst, OFS_PARM3);
+	floorofs = G_INT(OFS_PARM4);
+	lightofs = G_INT(OFS_PARM5);
+	// Both arguments are mutable QC grid buffers (not VM string handles).
+	if (strlen(lighting) != 64 || floorofs <= 0 || lightofs <= 0 ||
+		prinst->stringtablesize < bytes || floorofs > prinst->stringtablesize - bytes ||
+		lightofs > prinst->stringtablesize - bytes ||
+		(floorofs < lightofs ? lightofs - floorofs : floorofs - lightofs) < bytes)
+		return;
+	heightbuf = PR_GetWriteQCPtr(prinst, floorofs, bytes);
+	lightbuf = PR_GetWriteQCPtr(prinst, lightofs, bytes);
+	if (!heightbuf || !lightbuf) return;
+	for (i = 0; i < countof(tiles); ++i)
+	{
+		t = &tiles[i];
+		if (t->used < oldest->used) oldest = t;
+		if (t->bsp != w->checksum || t->progs != csprogs_checksum || strcmp(t->lighting, lighting) ||
+			!VectorCompare(t->origin, G_VECTOR(OFS_PARM1)) || !VectorCompare(t->shape, G_VECTOR(OFS_PARM2)))
+			continue;
+		t->used = ++clock;
+		if (!G_FLOAT(OFS_PARM0))
+		{
+			memcpy(heightbuf, t->floor, bytes);
+			memcpy(lightbuf, t->light, bytes);
+		}
+		G_FLOAT(OFS_RETURN) = 1;
+		return;
+	}
+	if (!G_FLOAT(OFS_PARM0)) return;
+	t = oldest;
+	t->used = ++clock;
+	t->bsp = w->checksum;
+	t->progs = csprogs_checksum;
+	VectorCopy(G_VECTOR(OFS_PARM1), t->origin);
+	VectorCopy(G_VECTOR(OFS_PARM2), t->shape);
+	Q_strncpyz(t->lighting, lighting, sizeof(t->lighting));
+	memcpy(t->floor, heightbuf, bytes);
+	memcpy(t->light, lightbuf, bytes);
+	for (i = 0; i < SNOW_TEXELS; ++i) t->floor[i] &= ~255u;
+	G_FLOAT(OFS_RETURN) = 1;
+}
+
 static void QCBUILTIN PF_cl_getlight (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
 {
 	vec3_t ambient, diffuse, dir;
@@ -6327,7 +6400,12 @@ static void QCBUILTIN PF_cl_getlight (pubprogfuncs_t *prinst, struct globalvars_
 			VectorCopy(G_VECTOR(OFS_PARM0), end);
 			end[2] -= 96;
 			if (csqc_world.worldmodel->LightPointLightmap(csqc_world.worldmodel, G_VECTOR(OFS_PARM0), end, G_VECTOR(OFS_RETURN)))
+			{
+				// Scale actual lightmap hits, never the ambient fallback.
+				if (prinst->callargc == 3 && ((int)G_FLOAT(OFS_PARM1) & 2))
+					VectorScale(G_VECTOR(OFS_RETURN), G_FLOAT(OFS_PARM2), G_VECTOR(OFS_RETURN));
 				return;
+			}
 		}
 		csqc_world.worldmodel->funcs.LightPointValues(csqc_world.worldmodel, G_VECTOR(OFS_PARM0), ambient, diffuse, dir);
 		VectorMA(ambient, 0.5, diffuse, G_VECTOR(OFS_RETURN));
@@ -7998,6 +8076,7 @@ static struct {
 //90
 	{"tracebox",				PF_cs_tracebox,	90},
 	{"randomvec",				PF_randomvector,	91},		// #91 vector() randomvec (DP_QC_RANDOMVEC)
+	{"snowtilecache",			PF_cl_snowtilecache,	0},
 	{"getlight",				PF_cl_getlight,	92},			// #92 vector(vector org) getlight (DP_QC_GETLIGHT)
 	{"registercvar",			PF_registercvar,	93},		// #93 void(string cvarname, string defaultvalue) registercvar (DP_QC_REGISTERCVAR)
 	{"min",						PF_min,	94},				// #94 float(float a, floats) min (DP_QC_MINMAXBOUND)

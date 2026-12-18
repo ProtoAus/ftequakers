@@ -9068,6 +9068,10 @@ static qboolean check_source_floor_snow(extcheck_t *extcheck)
 	return (qrenderer == QR_OPENGL || qrenderer == QR_VULKAN) && m && m->loadstate == MLS_LOADED &&
 		(m->engineflags & MDLF_SOURCEBSP);
 }
+static qboolean check_source_floor_lightmap(extcheck_t *extcheck)
+{
+	return check_source_floor_snow(extcheck) && extcheck->world->worldmodel->LightPointLightmap != NULL;
+}
 static qboolean check_hl2_waterbudget(extcheck_t *extcheck)
 {
 	(void)extcheck;
@@ -9254,6 +9258,9 @@ qc_extension_t QSG_Extensions[] = {
 	{"FTESURF_RENDERTARGETS_2D", check_rendertargets_2d, 0,{NULL}, "setproperty(VF_RT_DESTCOLOUR, ...) works for 2D drawing on the active renderer (OpenGL, and Vulkan since FTESurf's Vulkan render targets). 3D views into a target: FTESURF_RENDERTARGETS_3D."},
 	{"FTESURF_RENDERTARGETS_3D", check_rendertargets_3d, 0,{NULL}, "renderscene() after setproperty(VF_RT_DESTCOLOUR, ...) draws its 3D view into that RGBA8/RGBA16F target, with a same-size setproperty(VF_RT_DEPTH, ...) texture as its depth, and r_scenedepth 1 keeps the screen view's depth as rt/$lastgameviewdepth (r_scenedepth_drawn 1 when this frame's view wrote it). OpenGL, and Vulkan without MSAA. Vulkan compiles no inline glslprogram: it embeds the inventory aura's as programs ftesurf_aura_mask (#DEPTH: drops what rt/$lastgameviewdepth, mapped in pass 0, hides) and ftesurf_aura_comp. Vulkan's targets keep the view's top row first, so its programs read the scene's depth unflipped."},
 	{"FTESURF_2D_COVERAGE", check_2d_coverage, 0,{NULL}, "setproperty(VF_RT_COVERAGE (226), 1) while a 2D render target is bound: a blend over the target adds to its alpha and an additive one leaves it, and drawsetcliparea is not mirrored there, so the target composites exactly with blendfunc gl_one gl_one_minus_src_alpha (FTESurf Patch 871)."},
+	{"FTESURF_SNOW_TIERS", check_source_floor_snow, 0,{NULL}, "Supports quarter-sized snow fields, with density intervals in glowmod.x."},
+	{"FTESURF_SNOW_LIGHTMAP", check_source_floor_lightmap, 0,{"getlight"}, "The active Source map has a floor lightmap reader. getlight(org, 3, scale) scales only lightmap hits. Unlit points fall back to ordinary getlight."},
+	{"FTESURF_SNOW_TILES", check_source_floor_snow, 0,{"snowtilecache"}, "Bounded session cache for unmarked Source floor tiles, plus CSQCRF_PVSBOX."},
 	{"FTESURF_VK_SNOW2", check_vk_snow, 0,{NULL}, "Vulkan supports the two-texel rolling roof mask in ftesurf_snow and the pressure/light grids of ftesurf_snowpatch2."},
 	{"FTESURF_VK_GAMEFX", check_vk_snow, 0,{NULL}, "Vulkan has programs for the csprogs' inline OpenGL ones: ftesurf_motes#GAIN= (func_dustmotes), ftesurf_flame (env_fire's sheet), ftesurf_smoke#FOUT=..#VISTA= (its smoke), ftesurf_psnow (func_precipitation snow) and ftesurf_raceghost#ALPHA=#NEAR=[#BLEND=1] (the race ghost)."},
 	{"FTESURF_SOURCE_FLOOR_SNOW", check_source_floor_snow, 0,{NULL}, "r_snowcover affects Source lightmapped and transition floors in the current world. Does not imply support for deformable snow patches."},

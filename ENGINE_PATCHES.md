@@ -1,5 +1,15 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2448 — Budget optional start snow and submit fewer flakes (client and QC)
+
+**Problem.** Deep snow traced 16,384 cells on each of up to twelve starts regardless of the camera, then finished a tile in several unbounded passes. Density hid flakes without reducing submitted triangles. Colin Blaster still added bespoke cover, mist and weather overrides.
+
+**Change.** Keep the normal material pass. CSQC builds nearby tiles first, with a 0.2 ms work target and count caps for tracing and wall filling. Queue IQMs before binding. Deep snow defaults off for new profiles; enable before map load to allow shader warm-up. Existing archived choices survive. A cheaper distant grid keeps every perimeter vertex. Maintain only touched pressure cells, skip unchanged bytes and postpone distant uploads. The renderer can use the displaced bounds for PVS (CSQCRF_PVSBOX). `FTESURF_SNOW_TILES` provides a bounded 16-slot process cache for the two static grids, keyed by loaded BSP, CSQC, position, shape and lighting settings. No VM pointers, pressure or image handles persist. Do not cache traced dynamic brushes. `FTESURF_SNOW_LIGHTMAP` exposes the installed Source hook; getlight(p,3,scale) scales actual lightmap hits only.
+
+With matching programs and IQMs `FTESURF_SNOW_TIERS` lets each layer submit 16k, 32k, 48k or 64k triangles on GL and Vulkan; zero density/opacity skips the field and mask. The fractional offset still seeds each field. One visibility budget covers both freshly traced and stale columns, and vertical travel restarts roof sampling. Older packages fall back to the original mesh. Remove the special Colin cover and use the standard Christmas path even with stale manifests.
+
+**Verified.** Linux client, plugin and three game programs; synthetic cache, measured mesh topology, visibility ring, footprint reset/settling, shader warm-up and seasonal controls. On RTX 2080 SUPER, Kitsune, 1080p EGL GL and nested Wayland Vulkan, the start built four of twelve tiles, re-enabled from cache with no floor traces and accepted walking stamps. Typical sampled setup frames were 1.3–1.8 ms rather than the old 4+ ms GL result. One GL opening window reached 10.13 ms. The old 200+ ms on-demand hitch was not seen during setup with the new load path. Renderer counters confirmed the four geometry tiers; a coloured-pixel on/off check caught and verified a fix for missing Vulkan uniforms on the new mesh. GL on Colin loaded no custom props or mist with an old manifest present. Not a guarantee on other hardware or during a race; no Windows visual test. Ship the client engine, CSQC, menu and matching shaders/models together. No protocol, physics or recording change.
+
 ## Patch 2447 — Baseball bat, long stick and jousting lance (game and audio)
 
 **Problem.** The long props hit along the crosshair before the swing, pushed the same way with either button and had no shared swing or hit sound.
