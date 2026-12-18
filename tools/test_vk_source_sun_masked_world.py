@@ -37,6 +37,7 @@ def test_draw(d):
 #include "quakedef.h"
 #include "vkrenderer.h"
 #include "shader.h"
+#include "com_mesh.h"
 #include <assert.h>
 #include <stdarg.h>
 #define Q_strncasecmp strncasecmp
@@ -62,7 +63,17 @@ static void VKBE_PrepareBatch(batch_t *batch) {
 }
 static void BE_DrawMeshChain_Internal(void) { ++rquant[RQUANT_DRAWS]; }
 static int build;
-void R_GAlias_DrawBatch(batch_t *b) { ++build; b->buildmeshes = NULL; }
+static batch_t *geometry;
+refdef_t r_refdef;
+cvar_t r_drawentities;
+entity_t *cl_visedicts;
+int cl_numvisedicts;
+vec3_t vpn;
+float R_SourceLODMetric(float z) { return z; }
+void R_GAlias_DrawBatch(batch_t *b) {
+    ++build; b->buildmeshes = NULL;
+    if (geometry) { b->mesh=geometry->mesh; b->vbo=geometry->vbo; }
+}
 static void unexpected(batch_t *b) { (void)b; abort(); }
 '''
     alpha_formats = 'qboolean Image_FormatHasAlpha(' + between(
@@ -75,8 +86,32 @@ static void unexpected(batch_t *b) { (void)b; abort(); }
     opaque_head = 'static qboolean VKBE_SourceSunOpaque(const batch_t *batch, const shader_t *shader, const program_t *program, unsigned int bits)\n{'
     opaque = opaque_head + between(VK, opaque_head, '\n}\n') + '\n}\n'
     draw = 'struct vk_sun_walk' + between(VK, 'struct vk_sun_walk', 'static int VKBE_SourceSunDrawCasters(')
+    # Off-camera solid surfaces (tree trunks) go to the ordinary prop caster walk.
+    # Stub it here: count the batches handed over, draw nothing.
+    draw += """struct vk_sun_world_chunk;
+/* The per-cascade cull (vk_sun_cellcull) stays off here: radius 0 never reaches these. */
+static void VKBE_EntityMatrices(const entity_t *e, const model_t *mod, float *m, float *mvp)
+{ (void)e; (void)mod; (void)m; (void)mvp; assert(!"cell cull is off in this fixture"); }
+static qboolean VKBE_SunPropOutside(const batch_t *b, const mesh_t *m, const float *mvp, float radius)
+{ (void)b; (void)m; (void)mvp; (void)radius; assert(!"cell cull is off in this fixture"); return false; }
+static int sun_casters;
+static const vec3_t sun_origin = {0, 0, 0};
+static const vec3_t sun_axes[3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
+static unsigned int sun_counter;
+static int VKBE_SourceSunDrawCasters(struct vk_sun_walk walk, qboolean props, const struct vk_sun_world_chunk **selected, int count,
+	const vec3_t origin, const vec3_t axes[3], float radius, unsigned int *culled, unsigned int *brief, unsigned int *clipped)
+{
+	(void)selected; (void)count; (void)origin; (void)axes; (void)radius; (void)culled; (void)brief; (void)clipped;
+	assert(props);
+	while (VKBE_SourceSunNext(&walk))
+		++sun_casters;
+	return 0;
+}
+#define DRAW_CARDS(c, n) VKBE_SourceSunDrawCards(c, n, sun_origin, sun_axes, 1.0f, &sun_counter, &sun_counter, &sun_counter)
+"""
     draw += 'static texid_t VKBE_SourceSunMaskedTexture(' + between(
         VK, 'static texid_t VKBE_SourceSunMaskedTexture(', '#include "vk_source_sun_world.h"')
+    draw += 'struct vk_sun_card\n{' + between(VK, 'struct vk_sun_card\n{', 'static float VKBE_SourceSunSetting(')
     # Exercise both threshold emitters from the real VMT generator, with a
     # synthetic parsed state (no VMT loader, VTF or shader parser mocked as real).
     colour_mask = 'if (st->alphatest)\n\t{\n\t\tchar maskarg[64];' + between(
@@ -258,6 +293,49 @@ int main(void) {
     NO_CARD(batch.skin,&other); NO_CARD(vbo.numbones,1); NO_CARD(vbo.texcoord.vk.buff,VK_NULL_HANDLE);
     assert(CARDS(&batch)==1 && !shaderstate.curbatch);
     puts("PASS: masked translucent alias, override texture, lazy builder isolation, invalid cards rejected");
+    static galiasinfo_t surf;
+    static galiasskin_t skin;
+    static skinframe_t frame;
+    struct vk_sun_card cards[2] = {0};
+    geometry=&batch;
+    model.engineflags=MDLF_SOURCEPITCH|MDLF_SOURCELOD;
+    model.loadstate=MLS_LOADED; model.meshinfo=&surf;
+    surf.numindexes=3; surf.ofsskins=&skin; surf.numskins=1;
+    surf.mindist=3; surf.maxdist=9; vpn[0]=1;
+    skin.numframes=1; skin.frame=&frame; frame.shader=&base;
+    tree.rtype=RT_MODEL; tree.origin[0]=3;
+    cl_visedicts=&tree; cl_numvisedicts=1; r_drawentities.ival=1;
+    assert(!VKBE_SourceSunCards(cards,1)); // never duplicate main-view colour
+    tree.flags=RF_SHADOWONLY;
+    assert(VKBE_SourceSunCards(cards,1)==1 && cards[0].ent==&tree && cards[0].shader==&base);
+    assert(!cards[1].ent && !VKBE_SourceSunCards(cards,0));
+    assert(DRAW_CARDS(cards,1)==1 && !shaderstate.curbatch);
+#define SKIP_CARD(field,value) do { __typeof__(field) saved=(field); (field)=(value); assert(!VKBE_SourceSunCards(cards,1)); (field)=saved; } while(0)
+    SKIP_CARD(r_refdef.firstvisedict,1); SKIP_CARD(r_drawentities.ival,0);
+    SKIP_CARD(tree.flags,RF_SHADOWONLY|RF_NOSHADOW); SKIP_CARD(tree.origin[0],9);
+    SKIP_CARD(model.engineflags,0); SKIP_CARD(tree.forcedshader,&base);
+    SKIP_CARD(skin.numframes,2); SKIP_CARD(base.sort,SHADER_SORT_NEAREST);
+    base.sort=SHADER_SORT_OPAQUE;
+    base.passes[0].shaderbits=SBITS_MISC_DEPTHWRITE;
+    assert(!CARDS(&batch)); // no implicit half-mask for an opaque pass
+    color.name="vmt/vertexlit#MASK=0.500000#MASKLT";
+    assert(CARDS(&batch)==1 && DRAW_CARDS(cards,1)==1);
+    {   // a solid off-camera surface (no depth mask) is handed to the solid caster walk once
+        const shader_t *depth=base.bemoverrides[bemoverride_depthonly];
+        int before=sun_casters;
+        base.bemoverrides[bemoverride_depthonly]=NULL;
+        assert(VKBE_SourceSunCards(cards,1)==1 && DRAW_CARDS(cards,1)==0 && sun_casters==before+1);
+        base.bemoverrides[bemoverride_depthonly]=(shader_t *)depth;
+    }
+    NO_CARD(color.name,"vmt/vertexlit#MASK=0.25#MASKLT");
+    NO_CARD(base.passes[0].shaderbits,0);
+    {   // a translucent surface still needs its depth mask (never a solid quad); opaque ones are solid casters (above)
+        __typeof__(base.sort) sort=base.sort;
+        base.sort=SHADER_SORT_BLEND;
+        SKIP_CARD(base.bemoverrides[bemoverride_depthonly],NULL);
+        base.sort=sort;
+    }
+    puts("PASS: isolated shadow-only surface, scene slice, LOD, skin and capacity guards");
     material.additive = 1;
     emit(&material);
     assert(!*script);

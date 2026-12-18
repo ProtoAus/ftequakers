@@ -4820,7 +4820,7 @@ static qboolean VKBE_SourceSunOpaque(const batch_t *batch, const shader_t *shade
 
 	return ent->model && ent->model->type == mod_alias && (ent->model->engineflags & MDLF_SOURCEPITCH) &&
 		!(ent->flags & (RF_ADDITIVE | RF_TRANSLUCENT | RF_NODEPTHTEST | RF_WEAPONMODEL |
-			RF_DEPTHHACK | RF_FIRSTPERSON | RF_EXTERNALMODEL | RF_XFLIP | RF_FPFADE | RF_SHADOWONLY)) &&
+			RF_DEPTHHACK | RF_FIRSTPERSON | RF_EXTERNALMODEL | RF_XFLIP | RF_FPFADE)) &&
 		VKBE_SourceSunProgramIs(name, "vmt/vertexlit");
 }
 #endif
@@ -10773,6 +10773,16 @@ static inline batch_t *VKBE_SourceSunNext(struct vk_sun_walk *walk)
 	return batch;
 }
 
+// While a cascade draws its masked and off-camera props: skip a prop whose box
+// misses the cell once the cell already has a draw (a cell with draws publishes
+// its receiver rect; see VKBE_SourceSunDrawCasters). radius 0: no culling.
+static struct
+{
+	float radius;
+	int cellfirst;
+	unsigned int clipped;
+} vk_sun_cellcull;
+
 static int VKBE_SourceSunDrawCasters(struct vk_sun_walk walk, qboolean props, const struct vk_sun_world_chunk **selected, int count,
 	const vec3_t origin, const vec3_t axes[3], float radius, unsigned int *culled, unsigned int *brief, unsigned int *clipped)
 {
@@ -10830,7 +10840,9 @@ static int VKBE_SourceSunDrawCasters(struct vk_sun_walk walk, qboolean props, co
 			VKBE_EntityMatrices(ent, ent->model, modelmatrix, mvp);
 			// Never suppress the first actual prop draw: whether a cell
 			// had draws also controls its receiver rect and reach.
-			if (draw == &alias && rquant[RQUANT_DRAWS] > firstdraw && VKBE_SunPropOutside(draw, mesh, mvp, radius))
+			if (draw == &alias && (rquant[RQUANT_DRAWS] > firstdraw ||
+					(vk_sun_cellcull.radius > 0 && rquant[RQUANT_DRAWS] > vk_sun_cellcull.cellfirst)) &&
+				VKBE_SunPropOutside(draw, mesh, mvp, radius))
 			{
 				++*clipped;
 				continue;
@@ -10871,8 +10883,15 @@ static texid_t VKBE_SourceSunMaskedTexture(const batch_t *batch, qboolean card)
 	{
 		const entity_t *e = batch->ent;
 		if (!e || e == &r_worldentity || !e->model || e->model->type != mod_alias ||
-			(e->flags & (RF_NOSHADOW | RF_WEAPONMODEL | RF_DEPTHHACK)) || (e->model->engineflags & (MDLF_NOSHADOWS | MDLF_FLAME)) ||
-			shader->sort != SHADER_SORT_BLEND || (bits & SBITS_BLEND_BITS) != (SBITS_SRCBLEND_SRC_ALPHA | SBITS_DSTBLEND_ONE_MINUS_SRC_ALPHA))
+			(e->flags & (RF_NOSHADOW | RF_WEAPONMODEL | RF_DEPTHHACK)) || (e->model->engineflags & (MDLF_NOSHADOWS | MDLF_FLAME)))
+			return NULL;
+		if (shader->sort == SHADER_SORT_BLEND)
+		{
+			if ((bits & SBITS_BLEND_BITS) != (SBITS_SRCBLEND_SRC_ALPHA | SBITS_DSTBLEND_ONE_MINUS_SRC_ALPHA))
+				return NULL;
+		}
+		else if (shader->sort != SHADER_SORT_OPAQUE || !(bits & SBITS_MISC_DEPTHWRITE) ||
+			((bits & SBITS_BLEND_BITS) && (bits & SBITS_BLEND_BITS) != (SBITS_SRCBLEND_ONE | SBITS_DSTBLEND_ZERO)))
 			return NULL;
 	}
 	else if (batch->ent != &r_worldentity || batch->buildmeshes || (shader->flags & SHADER_BLEND) ||
@@ -10897,9 +10916,10 @@ static texid_t VKBE_SourceSunMaskedTexture(const batch_t *batch, qboolean card)
 		return NULL;
 
 	// Only VMT programs whose mask is a single sample at the base UVs.
-	base = shader->prog;
+	base = shader->prog ? shader->prog : (card ? shader->passes[0].prog : NULL);
 	if (!base || !base->stockvkprogram || !base->name || !(base->defaulttextures & (1u<<S_DIFFUSE)) ||
-		(!VKBE_SourceSunProgramIs(base->name, "vmt/lightmapped") && !VKBE_SourceSunProgramIs(base->name, "vmt/unlit")) ||
+		(!VKBE_SourceSunProgramIs(base->name, "vmt/lightmapped") && !VKBE_SourceSunProgramIs(base->name, "vmt/unlit") &&
+			!(card && VKBE_SourceSunProgramIs(base->name, "vmt/vertexlit"))) ||
 		Q_strcasestr(base->name, "#SCROLL") || Q_strcasestr(base->name, "#SEAMLESS") || Q_strcasestr(base->name, "#MIPFADE"))
 		return NULL;
 
@@ -10908,7 +10928,8 @@ static texid_t VKBE_SourceSunMaskedTexture(const batch_t *batch, qboolean card)
 		return NULL;
 	if (VK_ShaderReadArgument(base->name, "mask", 'F', 1, &mask))
 		VK_ShaderReadArgument(base->name, "masklt", 'B', 1, &masklt);
-	else if (card && VKBE_SourceSunProgramIs(base->name, "vmt/unlit"))
+	else if (card && shader->sort == SHADER_SORT_BLEND &&
+		(VKBE_SourceSunProgramIs(base->name, "vmt/unlit") || VKBE_SourceSunProgramIs(base->name, "vmt/vertexlit")))
 	{
 		// P1768: translucent cards blend in colour and use an authored
 		// half-opacity test only in depth. Never substitute a solid quad.
@@ -10956,6 +10977,17 @@ static int VKBE_SourceSunDrawMasked(struct vk_sun_walk walk, qboolean card)
 			!list->vbo->indicies.vk.buff || !list->vbo->texcoord.vk.buff || list->vbo->numbones ||
 			!list->mesh[list->firstmesh] || list->mesh[list->firstmesh]->numbones || list->mesh[list->firstmesh]->xyz2_array)
 			continue;
+		if (card && vk_sun_cellcull.radius > 0 && rquant[RQUANT_DRAWS] > vk_sun_cellcull.cellfirst)
+		{
+			float modelmatrix[16], mvp[16];
+			VKBE_EntityMatrices(list->ent, list->ent->model, modelmatrix, mvp);
+			if (VKBE_SunPropOutside(list, list->mesh[list->firstmesh], mvp, vk_sun_cellcull.radius))
+			{
+				++vk_sun_cellcull.clipped;
+				shaderstate.curbatch = NULL;
+				continue;
+			}
+		}
 		// BEM_DEPTHONLY takes the program from the override, but S_DIFFUSE from
 		// the batch. Verify it actually binds the authored mask, not a fallback.
 		VKBE_PrepareBatch(list);
@@ -10967,6 +10999,88 @@ static int VKBE_SourceSunDrawMasked(struct vk_sun_walk walk, qboolean card)
 }
 
 #include "vk_source_sun_world.h"
+
+// A shadow-only Source prop was rejected by the camera, not the sun.
+// Retain only the static surface identity across cells. R_GAlias_DrawBatch
+// uses shared scratch vertices, so the existing masked path builds a fresh
+// mesh and submits it immediately. Never allocate from the colour batch pool.
+struct vk_sun_card
+{
+	entity_t *ent;
+	shader_t *shader;
+	unsigned short surf;
+};
+
+static unsigned int VKBE_SourceSunCards(struct vk_sun_card *out, unsigned int maxcards)
+{
+	int i;
+	unsigned int n = 0;
+	if (!r_drawentities.ival || (r_refdef.flags & (RDF_NOENTS | RDF_WORLDONLY)))
+		return 0;
+	for (i = r_refdef.firstvisedict; i < cl_numvisedicts && n < maxcards; ++i)
+	{
+		entity_t *e = &cl_visedicts[i];
+		const model_t *m = e->model;
+		const galiasinfo_t *s;
+		unsigned int j;
+		float lod = 0;
+		if (!(e->flags & RF_SHADOWONLY) || (e->flags & (RF_NOSHADOW | RF_WEAPONMODEL | RF_ADDITIVE | RF_DEPTHHACK | RF_PORTALSLICE)) ||
+			e->rtype != RT_MODEL || e->forcedshader || e->customskin || !m || m->type != mod_alias ||
+			m->loadstate != MLS_LOADED || !(m->engineflags & MDLF_SOURCEPITCH) || (m->engineflags & (MDLF_NOSHADOWS | MDLF_FLAME)))
+			continue;
+		if (m->engineflags & MDLF_SOURCELOD)
+		{
+			vec3_t delta;
+			VectorSubtract(e->origin, r_refdef.vieworg, delta);
+			lod = R_SourceLODMetric(DotProduct(delta, vpn));
+		}
+		for (s = m->meshinfo, j = 0; s && n < maxcards && j <= 65535; s = s->nextsurf, ++j)
+		{
+			const galiasskin_t *skin;
+			shader_t *sh;
+			if (!s->numindexes || !s->numskins || !s->ofsskins || lod < s->mindist || (s->maxdist && lod >= s->maxdist))
+				continue;
+			skin = &s->ofsskins[(e->skinnum >= 0 && e->skinnum < s->numskins) ? e->skinnum : 0];
+			if (skin->numframes != 1 || !skin->frame)
+				continue;
+			sh = skin->frame[0].shader;
+			if (!sh || (sh->sort != SHADER_SORT_OPAQUE &&
+				(sh->sort != SHADER_SORT_BLEND || !sh->bemoverrides[bemoverride_depthonly])))
+				continue;
+			out[n++] = (struct vk_sun_card){e, sh, j};
+		}
+	}
+	return n;
+}
+
+static int VKBE_SourceSunDrawCards(const struct vk_sun_card *cards, unsigned int count,
+	const vec3_t origin, const vec3_t axes[3], float radius, unsigned int *culled, unsigned int *brief, unsigned int *clipped)
+{
+	batch_t b = {0};
+	unsigned int i;
+	int draws = 0;
+	if (!count)
+		return 0;
+	for (i = 0; i < MAXRLIGHTMAPS; ++i)
+	{
+		b.lightmap[i] = -1;
+		b.lmlightstyle[i] = INVALID_LIGHTSTYLE;
+	}
+	b.buildmeshes = R_GAlias_DrawBatch;
+	b.meshes = 1;
+	for (i = 0; i < count; ++i)
+	{
+		b.ent = cards[i].ent;
+		b.shader = cards[i].shader;
+		b.user.alias.surfrefs[0] = cards[i].surf;
+		if (b.shader->bemoverrides[bemoverride_depthonly])
+			draws += VKBE_SourceSunDrawMasked((struct vk_sun_walk){.tail = &b}, true);
+		else
+			draws += VKBE_SourceSunDrawCasters((struct vk_sun_walk){.tail = &b}, true, NULL, 0,
+				origin, axes, radius, culled, brief, clipped);
+	}
+	return draws;
+}
 
 static float VKBE_SourceSunSetting(const char *name, float fallback, float lo, float hi)
 {
@@ -11033,7 +11147,9 @@ static qboolean VKBE_RecordSourceSun(batch_t **worldbatches, batch_t *props, bat
 	mesh_t **meshlist;
 	float time;
 	VkDescriptorBufferInfo entityubo, lightubo;
-	int i, worlddraws = 0, maskdraws = 0, propdraws = 0, cards = 0, cells = 0;
+	struct vk_sun_card offscreen[512];
+	unsigned int noffscreen;
+	int i, worlddraws = 0, maskdraws = 0, propdraws = 0, cards = 0, recovered = 0, cells = 0;
 	unsigned int culled = 0, brief = 0, clipped = 0;
 	batch_t *visible[1024], *cutouts[128];
 	struct vk_sun_walk solid, maskedworld;
@@ -11055,7 +11171,8 @@ static qboolean VKBE_RecordSourceSun(batch_t **worldbatches, batch_t *props, bat
 	// the cached chunks and the visible world fallback in the normal pass.
 	bsp = !debug && world_shadows && worldcast && worldcast->ival && (!worldcull || worldcull->ival == 1) &&
 		VKBE_SourceSunWorldHasSky(cl.worldmodel);
-	if (!debug && !bsp && (!prop_shadows || (!props && !blends)))
+	noffscreen = prop_shadows ? VKBE_SourceSunCards(offscreen, countof(offscreen)) : 0;
+	if (!debug && !bsp && (!prop_shadows || (!props && !blends && !noffscreen)))
 		return false;
 	// A solid wall behind the camera can be the only blocker in any
 	// cascade. Don't let moving into the next cell drop it from the atlas.
@@ -11179,7 +11296,7 @@ static qboolean VKBE_RecordSourceSun(batch_t **worldbatches, batch_t *props, bat
 
 	for (i = 0; i < R_SUN_MAX_CASCADES; ++i)
 	{
-		int x, y, side, wd = 0, pd = 0;
+		int x, y, side, wd = 0, pd = 0, cellfirst = rquant[RQUANT_DRAWS];
 		float radius = R_SunCascadeRadius(outer, ratio, R_SUN_MAX_CASCADES, i);
 		float halfdepth = max(radius, depth);
 		vec3_t origin;
@@ -11236,10 +11353,28 @@ static qboolean VKBE_RecordSourceSun(batch_t **worldbatches, batch_t *props, bat
 		if ((!debug && prop_shadows) || (debug && (world || wd) && vk_source_sun_debug.ival >= 2))
 		{
 			int masked;
+			unsigned int savedperm = shaderstate.modepermutation;
+			// GL clamps depth for every caster in an orthographic sun map
+			// (gl_shadow.c GL_DEPTH_CLAMP_ARB). Without it a tree further
+			// up-sun than the cascade's depth range is clipped away.
+			if (vk.depthclamp)
+				shaderstate.modepermutation |= PERMUTATION_SUN_DEPTH_CLAMP;
 			pd = VKBE_SourceSunDrawCasters((struct vk_sun_walk){.tail = props}, true, NULL, 0, origin, axes, radius, &culled, &brief, &clipped);
-			masked = VKBE_SourceSunDrawMasked((struct vk_sun_walk){.tail = blends}, true);
+			// Branches on an opaque-sorted tree are alpha-tested, unlike
+			// translucent tree cards. Neither can cast a solid rectangle.
+			vk_sun_cellcull.radius = radius;
+			vk_sun_cellcull.cellfirst = cellfirst;
+			masked = VKBE_SourceSunDrawMasked((struct vk_sun_walk){.tail = props}, true);
+			masked += VKBE_SourceSunDrawMasked((struct vk_sun_walk){.tail = blends}, true);
 			cards += masked;
 			pd += masked;
+			masked = VKBE_SourceSunDrawCards(offscreen, noffscreen, origin, axes, radius, &culled, &brief, &clipped);
+			pd += masked;
+			recovered += masked;
+			vk_sun_cellcull.radius = 0;
+			clipped += vk_sun_cellcull.clipped;
+			vk_sun_cellcull.clipped = 0;
+			shaderstate.modepermutation = savedperm;
 		}
 		if (wd || pd)
 		{
@@ -11289,7 +11424,7 @@ static qboolean VKBE_RecordSourceSun(batch_t **worldbatches, batch_t *props, bat
 		nextlog = realtime + 1;
 		Con_Printf("Vulkan Source sun: %i/%i cells, %i BSP + %i prop depth draws, %ux%u, outer %.0f, ratio %.2f; %i masked BSP draws\n",
 			cells, R_SUN_MAX_CASCADES, worlddraws, propdraws, size, size, outer, ratio, maskdraws);
-		Con_Printf("Vulkan Source sun: %i masked prop draws\n", cards);
+		Con_Printf("Vulkan Source sun: %i masked prop draws, %u offscreen cards (%i draws)\n", cards, noffscreen, recovered);
 		if (culled || brief)
 			Con_Printf("Vulkan Source sun: %u visible BSP batches outside cells, %u prop MVP updates, %u props outside cells\n", culled, brief, clipped);
 		if (incomplete)

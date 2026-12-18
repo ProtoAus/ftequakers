@@ -435,6 +435,7 @@ void BE_GenModelBatches(struct batch_s **batches, const struct dlight_s *dl, uns
 
 //gl_alias.c
 void R_GAliasFlushSkinCache(qboolean final);
+float R_SourceLODMetric(float z);
 void R_GAlias_DrawBatch(struct batch_s *batch);
 void R_FindEntLeafs(struct model_s *w, pvscache_t *pc, const vec3_t mins, const vec3_t maxs);	//FTESurf Patch 1823 (renderer.c)
 qboolean R_EntLeafsBox(const pvscache_t *pc, vec3_t mins, vec3_t maxs);

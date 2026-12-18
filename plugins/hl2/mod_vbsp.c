@@ -203,6 +203,7 @@ extern cvar_t *hl2_dither_force;	//FTESurf Patch 174, likewise
 cvar_t *hl2_texdiag;	//FTESurf build 11: the engine's r_texdiag, borrowed -- see VBSP_GenerateMaterials.
 							//Patch 239 dropped `static`: img_vtf.c reports the per-file image format under it.
 static cvar_t *hl2_propdist;	//FTESurf Patch 193: default draw distance for props that declare no fade -- see VBSP_PrepareFrame.
+static cvar_t *vbsp_vk_prop_shadows;
 static cvar_t *vbsp_r_shadows, *vbsp_r_shadows_distance, *vbsp_r_shadows_cascades, *vbsp_r_shadows_cascade_dist, *vbsp_r_shadows_slots, *vbsp_r_shadows_sunfloor, *vbsp_r_shadows_sunlm, *vbsp_r_shadows_worldcast, *vbsp_r_shadows_active, *vbsp_vk_source_effects_active;	//FTESurf Patch 1760/1762: the engine's
 static cvar_t *hl2_detail;	//FTESurf Patch 1038: detail props (grass) -- see VBSP_DetailBuild.
 static cvar_t *hl2_detail_dist;	//FTESurf Patch 2308: their draw distance as a multiple of Source's (vmt/detail reads it too)
@@ -10945,15 +10946,45 @@ static qboolean VBSP_ShadowReachBase (float *base)
 		vbsp_r_shadows_active = cvarfuncs->GetNVFDG("r_shadows_active", NULL, 0, NULL, NULL);
 		vbsp_vk_source_effects_active = cvarfuncs->GetNVFDG("vk_source_effects_active", NULL, 0, NULL, NULL);
 	}
-	//FTESurf Patch 2394: -1 is OpenGL's shadow-map default now. Vulkan's -1 keeps its own caster rules (as before).
 	if (!vbsp_r_shadows || !vbsp_r_shadows_distance || !(vbsp_r_shadows->ival == 2 || (vbsp_r_shadows->ival == -1 &&
-		vbsp_r_shadows_active && vbsp_r_shadows_active->ival && !(vbsp_vk_source_effects_active && vbsp_vk_source_effects_active->ival))))
+		vbsp_r_shadows_active && vbsp_r_shadows_active->ival)))
 		return false;
+	if (vbsp_r_shadows->ival == -1 && vbsp_vk_source_effects_active && vbsp_vk_source_effects_active->ival)
+	{
+		if (!vbsp_vk_prop_shadows)
+			vbsp_vk_prop_shadows = cvarfuncs->GetNVFDG("vk_source_prop_shadows", NULL, 0, NULL, NULL);
+		if (!vbsp_vk_prop_shadows || !vbsp_vk_prop_shadows->ival || !refdef || refdef->recurse || refdef->capturekind)
+			return false;
+	}
 	if (vbsp_r_shadows_cascades && vbsp_r_shadows_cascades->ival > 1 && vbsp_r_shadows_cascade_dist && !(vbsp_r_shadows_slots && vbsp_r_shadows_slots->ival > 1))
 		*base = vbsp_r_shadows_cascade_dist->value;
 	else
 		*base = vbsp_r_shadows_distance->value * (4.0f/3);
 	return true;
+}
+// Vulkan can recover off-camera card shadows without lighting every
+// rejected prop. Only inspect the common shader prefix, not shader->sort
+// (the plugin and engine have different shaderpass_t layouts).
+static qboolean VBSP_ShadowCard(const entity_t *e)
+{
+	const galiasinfo_t *s;
+	if (!e->model || e->model->type != mod_alias || e->model->loadstate != MLS_LOADED ||
+		!(e->model->engineflags & MDLF_SOURCEPITCH) || (e->model->engineflags & (MDLF_NOSHADOWS|MDLF_FLAME)))
+		return false;
+	for (s = e->model->meshinfo; s; s = s->nextsurf)
+	{
+		const galiasskin_t *skin;
+		const shader_t *sh;
+		if (!s->ofsskins || !s->numskins || !s->numindexes)
+			continue;
+		skin = &s->ofsskins[(e->skinnum >= 0 && e->skinnum < s->numskins) ? e->skinnum : 0];
+		if (skin->numframes != 1 || !skin->frame)
+			continue;
+		sh = skin->frame[0].shader;
+		if (sh && sh->bemoverrides[bemoverride_depthonly] && !(sh->flags & (SHADER_NODRAW | SHADER_NOSHADOWS)))
+			return true;
+	}
+	return false;
 }
 static qboolean VBSP_ShadowCasterInReach (const entity_t *e, float radius)
 {
@@ -10965,7 +10996,9 @@ static qboolean VBSP_ShadowCasterInReach (const entity_t *e, float radius)
 		return false;
 	reach += radius;
 	VectorSubtract(e->origin, refdef->vieworg, d);
-	return DotProduct(d, d) < reach * reach;
+	if (!(DotProduct(d, d) < reach * reach))
+		return false;
+	return !(vbsp_vk_source_effects_active && vbsp_vk_source_effects_active->ival) || VBSP_ShadowCard(e);
 }
 // nettest: SAFE world-surface emit. A VBSP/Source world face reached by the leaf/node
 // walk can have NO valid render batch: mod->nummodelsurfaces is narrowed to
@@ -13114,7 +13147,7 @@ static void VBSP_PrepareFrame(model_t *mod, refdef_t *r_refdef, int area, int cl
 				}
 			}
 
-			if (!src->light_known)
+			if (!src->light_known && !(shadowonly && vbsp_vk_source_effects_active && vbsp_vk_source_effects_active->ival))
 			{	//solved in the frame that sees it: what hl2_lt_prewarm exists to prevent
 				double t0 = plugfuncs->GetSeconds();
 				VBSP_PropSolveLight(mod, prv, sent, src, r_refdef);
