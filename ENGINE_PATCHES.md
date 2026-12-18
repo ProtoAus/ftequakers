@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2451 — Follow the victim of a stick hit (game only)
+
+**Problem.** A hit made a temporary spectator copy even for the player it struck. Their camera stayed live, their standing body returned before the wreck was gone, and there was no visual marker at the point of contact.
+
+**Change.** Route the local victim to the existing crash camera, pose and key handling. Use the server's swing impulse without wall recoil. Nearby clients keep the launch while the victim watches, subject to normal scene limits. Acknowledge only a recent hit and clear on dismissal, view exit or lost renewal. Do not let a second swing restart the view. Send no player movement or damage. The confirmed contact cue draws a short star and sparks independently of sound. Keep timed runners out and respect crash preferences.
+
+**Verified.** Linux, three VMs without warnings, frame and rig checks. Three clients on an isolated dedicated server saw the same launch vector. Only the victim cut to the body. A second swing during the hold missed, and dismissal after the old timeout restored the live player on peers. Checked both bat directions, long stick, range misses, visible contact sparks and a return hit in offline practice. No live lobby or Windows test.
+
 ## Patch 2450 — First-boot Steam code entry and retry (client QC, menu and web)
 
 **Problem.** The standalone sign-in page told players to type a long code into any Link Steam box. The automatic offer and browser wait left those keys to the game. Choosing sign-in after Not now also joined without rearming the offer.
