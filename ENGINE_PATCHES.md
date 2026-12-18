@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2450 — First-boot Steam code entry and retry (client QC, menu and web)
+
+**Problem.** The standalone sign-in page told players to type a long code into any Link Steam box. The automatic offer and browser wait left those keys to the game. Choosing sign-in after Not now also joined without rearming the offer.
+
+**Change.** F5 opens the twelve input cells from either screen. The browser wait has a mouse button too. Switching stops the wait; submitting a complete code and confirming the named account remain separate key presses. Re-arm the prompt on an explicit Steam join only. Explain both routes in the game and browser, including Player > Link Steam for older clients.
+
+**Verified.** Linux, three VMs without warnings. Reproduced both failures in isolated lobbies. A fresh client linked through the prompt, the wait (keyboard and mouse), and the four-digit flow after Not now. A wrong number linked nothing; a new attempt succeeded. Verified Player and console recovery on 0.2.0. Real client, dedicated server and local service with a simulated Steam reply, not a live Steam login. Windows not run.
+
 ## Patch 2449 — Two-handed swings and lance grip (game only)
 
 **Problem.** One wrist steered the shaft while the other arm hung free. The stance and torso barely changed.
