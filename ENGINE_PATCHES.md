@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2449 — Two-handed swings and lance grip (game only)
+
+**Problem.** One wrist steered the shaft while the other arm hung free. The stance and torso barely changed.
+
+**Change.** Ragdoll Man plants a wider stance and turns the belt and shoulders through the hit. Solve both arms to one handle, wind the bat and long stick up over the shoulder, and tuck the lance low behind its guard. Both views use the same stroke clock. Server and third-person grip use the same drive path before arm reach constraints. Keep the existing reach, contact interval and cosmetic launch rules.
+
+**Verified.** Linux, three VMs without warnings, frame check, rig and payload tests. Captured both directions and the lance from multiple angles on a local practice map. Three clients on an isolated dedicated server confirmed opposite launches, range misses, drop cancellation and the admin gate. Moving and crouched grips and live lobby latency still need hands-on review.
+
 ## Patch 2448 — Budget optional start snow and submit fewer flakes (client and QC)
 
 **Problem.** Deep snow traced 16,384 cells on each of up to twelve starts regardless of the camera, then finished a tile in several unbounded passes. Density hid flakes without reducing submitted triangles. Colin Blaster still added bespoke cover, mist and weather overrides.
