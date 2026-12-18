@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2457 — Shouldered bat and a baseball swing with follow-through (game only)
+
+**Problem.** Lex (18 Dec): the bat was held pointing forward, worst in first person; the swing was a flat 124-degree yaw sweep with a short cock either side; the bat (72) and long stick (112) were too long. The first-person view drew the shaft from an ad hoc screen-space mix, not the pose the hand used.
+
+**Change.** One shared key-framed swing (sh_defs.qc Stick_Key/Stick_Frame, cubic Hermite, rest keys flat) for the bat and long stick: rest on the right shoulder with the barrel up and back, coil, launch with the barrel lagging, a level contact arc from yaw -75 to +75 that follows the view pitch only inside the window, follow-through over the left shoulder and a reset behind the head. Right click mirrors the stroke keys only, so both strokes start and end on the right shoulder. The server samples the same frame (grip height included); its step bound reads STICK_RATE 1600 deg/s against 1103 measured by tools/stick_curve.py. Window 0.18-0.32 s (was 0.13-0.37), swing 0.72 s (was 0.65). First person carries the same pose into the view, keeps the barrel off the lens and lifts the hands out of view while the raised bat crosses the face. Bat 58, long stick 96; the admin lance keeps its braced pose on the new clock.
+
+**Verified.** Linux, three VMs without warnings, frame check, ragman/payload/rig tests. Frozen-age stills (test-only hook) of all phases from front, side, back and first person for both buttons, long stick and lance. On an isolated practice server: left and right swings hit the dummy with opposite launches, the long stick hits, swings from 40 and 60 units back miss; the contact fixture (now also checking the new frames) passes. No Windows, lobby or human feel test yet (lextest.md).
+
 ## Patch 2456 — Prepare large prop collision at map load (client engine)
 
 **Problem.** The client builds a Box3D collision mesh for a solid Source prop when the server first sends it. P2446's map-start warm-up only covered models that appear at least twice and have 8,192 or more triangles, four at most. About 137 s into the Canals main route, two one-off props arrive together (5,640 and 11,657 triangles). Building them took 10.3 ms and 19.9 ms in one frame, a repeatable 36 ms hitch in both renderers. Rendering that frame took 3.6 ms.
