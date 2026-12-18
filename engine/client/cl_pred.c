@@ -160,6 +160,75 @@ static pring_t pring[MAX_SPLITS][PRING_MAX];
 static int pring_head[MAX_SPLITS], pring_n[MAX_SPLITS], pring_lastseq[MAX_SPLITS], pring_dumps, pring_firsti;
 static int pring_server[MAX_SPLITS];	//cl.servercount the rows belong to
 
+// P2455: the previous prediction's completed-command bracket, before eye and camera adjustments.
+typedef struct
+{
+	int server, player, seed, to;
+	double fromtime, totime;
+	float frac;
+	vec3_t simorg;
+} pred_diag_view_t;
+static pred_diag_view_t pred_view[MAX_SPLITS];
+
+#define PRED_DETAIL_MAX 96
+typedef struct
+{
+	int ack, snapshot, mask, oldseed, to;
+	float frac, distance;
+} pred_detail_t;
+static pred_detail_t pred_detail[MAX_SPLITS][PRED_DETAIL_MAX];
+static int pred_detail_head[MAX_SPLITS];
+
+extern int CL_PredictionOriginMask(int frame, int seat, int entnum);
+static pred_detail_t *CL_PredictionDetail(int seat, int entnum, int snapshot, const pring_t *r)
+{
+	const inframe_t *in = &cl.inframes[snapshot & UPDATE_MASK];
+	pred_detail_t *d;
+	vec3_t delta;
+	float error2;
+	VectorSubtract(r->sorg, r->porg, delta);
+	error2 = DotProduct(delta, delta);
+	if (IS_NAN(error2) || error2 < 8*8)
+		return NULL;
+	d = &pred_detail[seat][pred_detail_head[seat]];
+	pred_detail_head[seat] = (pred_detail_head[seat]+1) % PRED_DETAIL_MAX;
+	d->ack = r->seq;
+	d->snapshot = d->mask = d->oldseed = d->to = -1;
+	d->frac = d->distance = -1;
+	if (snapshot > 0 && in->frameid == snapshot && !in->invalid && in->ackframe == r->seq)
+	{
+		d->snapshot = snapshot;
+		if (cls.fteprotocolextensions2 & PEXT2_REPLACEMENTDELTAS)
+			d->mask = CL_PredictionOriginMask(snapshot, seat, entnum);
+	}
+	return d;
+}
+
+// Re-sample the ordinary origin blend (including its teleport cut) at the OLD fraction.
+// Not frame-to-frame travel, a camera measurement or an attribution to the ACK alone.
+static void CL_PredictionReblend(pred_detail_t *d, const pred_diag_view_t *old,
+	double fromtime, double totime, const vec3_t from, const vec3_t to)
+{
+	vec3_t move, delta;
+	float f = old->frac, dist2;
+	int i;
+	if (old->seed >= d->ack || old->fromtime != fromtime || old->totime != totime)
+		return;
+	VectorSubtract(to, from, move);
+	if (DotProduct(move, move) > 128*128)
+		VectorSubtract(to, old->simorg, delta);
+	else
+		for (i = 0; i < 3; i++)
+			delta[i] = ((1-f)*from[i] + f*to[i]) - old->simorg[i];
+	dist2 = DotProduct(delta, delta);
+	if (IS_NAN(dist2))
+		return;
+	d->oldseed = old->seed;
+	d->to = old->to;
+	d->frac = f;
+	d->distance = sqrt(dist2);
+}
+
 /* P1301: each full predicted command's Source eye height after P916's roof clip, by sequence.
    A rendered frame lerps the feet between two ticks; the clipped eye must follow, or under a
    sloping roof it holds one tick's limit and then steps (surf_classics: 2-13 units at 66 Hz). */
@@ -192,6 +261,8 @@ void CL_PropRingClear (void)	//CL_ClearState: a reconnect to the same map keeps 
 {
 	memset(cl_propring, 0, sizeof(cl_propring));
 	memset(cl_propring_last, 0, sizeof(cl_propring_last));
+	memset(pred_view, 0, sizeof(pred_view));
+	memset(pred_detail, 0, sizeof(pred_detail));
 }
 static void CL_PropRingKeep (int seat, const struct playerpredprop_s *prop)
 {
@@ -1266,7 +1337,24 @@ static void CL_PredictUsercmdPart (int pnum, int entnum, player_state_t *from, p
 	VectorClear (pmove.basevelocity);
 	VectorCopy (from->gravitydir, pmove.gravitydir);
 
-	if (IS_NAN(pmove.velocity[0]))
+	// P2455: SV_RunCmdPart checks the incoming body before PreThink and carrier cash-out, even on a
+	// zero-tick command; PMAg_Tick's later cap can use pm_maxvelocity instead. Command entry only: a
+	// CS16 lobby also checks at each native part (sv_user.c), which the client does not split.
+	if (cl_pred_localchain && movevars.physicsmode == PHYSMODE_AG && from->pm_type == PM_NORMAL &&
+		!cls.demoplayback && !cl.playerview[pnum].spectator && PMAg_ContextValid(&movevars))
+	{
+		const char *s = InfoBuf_ValueForKey(&cl.serverinfo, "sv_maxvelocity");
+		float cap = Q_atof(s);
+		int axis;
+		for (axis = 0; axis < 3; axis++)
+		{
+			if (IS_NAN(pmove.velocity[axis]))
+				pmove.velocity[axis] = 0;
+			else if (*s && cap >= 0 && !IS_NAN(cap))
+				pmove.velocity[axis] = bound(-cap, pmove.velocity[axis], cap);
+		}
+	}
+	else if (IS_NAN(pmove.velocity[0]))
 	{
 		Con_DPrintf("nan velocity!\n");
 		pmove.velocity[0] = 0;
@@ -2682,9 +2770,12 @@ void CL_PredictMovePNum (int seat)
 	int			pt_rec = -1;		/*P1301: this frame's cl_predtrace record, if any*/
 	qboolean diag_phasehit;
 	pred_diag_seed_t diag = {0};
+	pred_diag_view_t previous = pred_view[seat];
+	pred_detail_t *detail = NULL;
 	qboolean rotatingview = CL_RotatingBrushViewContext(pv);
 	vec3_t rotatingerror = {0, 0, 0};
 
+	pred_view[seat].to = 0;	//early return, no prediction or a partial command breaks the pair
 	pv->simrampcontact = 0;
 	if (!rotatingview || pv->rotatingbrushview.player != pv->playernum ||
 		pv->rotatingbrushview.servercount != cl.servercount ||
@@ -3047,6 +3138,7 @@ void CL_PredictMovePNum (int seat)
 		  measured in play on bhop_mom_training_beta).*/
 		//Con_Printf("Pred %i to %i\n", to.frame+1, min(from.frame+UPDATE_BACKUP, cl.movesequence));
 
+		int snapshot = to.frame;	//selected inbound frame before conversion to its move ACK
 		//fix up sequence numbers for nq
 		int validsequence = cl.inframes[cl.validsequence&UPDATE_MASK].ackframe;
 		from.frame = cl.inframes[from.frame&UPDATE_MASK].ackframe;
@@ -3093,6 +3185,7 @@ void CL_PredictMovePNum (int seat)
 				if (i == pring_firsti && (pring_server[seat] != cl.servercount || from.frame + UPDATE_BACKUP < pring_lastseq[seat]))
 				{	//a new connection restarts the sequence (Netchan_Setup), and the old rows are another game's
 					pring_server[seat] = cl.servercount;
+					memset(pred_detail[seat], 0, sizeof(pred_detail[seat]));
 					pring_n[seat] = pring_head[seat] = pring_lastseq[seat] = 0;
 				}
 				if (i == pring_firsti && (from.frame > pring_lastseq[seat] || !pring_n[seat]))
@@ -3113,6 +3206,7 @@ void CL_PredictMovePNum (int seat)
 					r->pmtype = from.state->pm_type;
 					CL_PredictionDiagCopy(r, pv, from.frame,
 						cl.outframes[from.frame & UPDATE_MASK].cmd_sequence == from.frame);
+					detail = CL_PredictionDetail(seat, trackent, snapshot, r);
 					// Diagnostic inputs belong to this acknowledged move and local seat.
 					const outframe_t *cmdframe = &cl.outframes[from.frame & UPDATE_MASK];
 					const usercmd_t *reportcmd = cmdframe->cmd_sequence == from.frame ? &cmdframe->cmd[seat] : NULL;
@@ -3209,6 +3303,11 @@ void CL_PredictMovePNum (int seat)
 			cl_pred_localchain = false;
 			diag.parts += cl_pred_diag_parts;
 			diag.ticks += cl_pred_diag_ticks;
+			if (detail && previous.to == i && detail->snapshot > 0 && cl_pred_diag_parts &&
+				previous.server == cl.servercount &&
+				previous.player == pv->playernum && previous.seed >= pv->source_return.minack &&
+				trackent == pv->playernum+1 && !pv->spectator && !cls.demoplayback)
+				CL_PredictionReblend(detail, &previous, from.time, to.time, from.state->origin, to.state->origin);
 			pt_replays++;	//FTESurf Patch 269
 			if ((movevars.physicsmode == PHYSMODE_SOURCE && movevars.sourceversion >= 11) || movevars.physicsmode == PHYSMODE_AG)
 				CL_SourceEyeKeep(seat, to.frame, to.state->origin);	//P1301 (P1628: and AG); extrapolated partial commands are not kept
@@ -3509,6 +3608,19 @@ void CL_PredictMovePNum (int seat)
 			if (!nopred && cl_predict_velblend.ival == 0)
 				VectorCopy(to.state->velocity, pv->simvel);
 		}
+	}
+	if (pt_replays && !pt_extrap && cl_pred_diag_parts && pt_f >= 0 && diag.sequence > 0 &&
+		trackent == pv->playernum+1 && !pv->spectator && !cls.demoplayback)
+	{
+		pred_diag_view_t *v = &pred_view[seat];
+		v->server = cl.servercount;
+		v->player = pv->playernum;
+		v->seed = diag.sequence;
+		v->to = to.frame;
+		v->fromtime = from.time;
+		v->totime = to.time;
+		v->frac = pt_f;
+		VectorCopy(pv->simorg, v->simorg);
 	}
 	/*FTESurf Patch 269: the dump.  Everything above is final by here -- simorg
 	  and simvel are what CSQC will be handed as pmove_org/pmove_vel.*/
@@ -3877,6 +3989,19 @@ static void CL_PredErrDump_f(void)
 			SHORT2ANGLE(r->ang[0]), SHORT2ANGLE(r->ang[1]), SHORT2ANGLE(r->ang[2]),
 			r->fm, r->sm, r->um, r->buttons, r->cmdvalid, r->predvalid, r->predpm,
 			r->seedseq, r->seedcarry, r->phasehit, r->parts, r->ticks);
+	}
+	// # 1 ack snapshot mask oldseed to fraction distance. -1 unknown; mask 1 XY, 2 Z, 4 delta, 8 reset.
+	// Only the latest large comparisons still in the ordinary ring; no change to v2 rows or count.
+	if (n)
+	{
+		int oldest = pring[seat][(pring_head[seat] - n + PRING_MAX) % PRING_MAX].seq;
+		for (k = 0; k < PRED_DETAIL_MAX; k++)
+		{
+			const pred_detail_t *d = &pred_detail[seat][(pred_detail_head[seat] + k) % PRED_DETAIL_MAX];
+			if (d->ack && d->ack >= oldest)
+				VFS_PRINTF(f, "# 1 %i %i %i %i %i %.6f %.3f\n", d->ack, d->snapshot, d->mask,
+					d->oldseed, d->to, d->frac, d->distance);
+		}
 	}
 	VFS_CLOSE(f);
 	FS_FlushFSHashWritten(path);	//as COM_WriteFile: else QC's fopen cannot see the new file (P1195 arm 1)

@@ -654,8 +654,21 @@ pr_csqc.c:5742-5743 already spends on deltafunction[]/deltaflags[].
 */
 unsigned int cl_deltacount[MAX_PRECACHE_MODELS];
 
+// P2455: a copied entity and a delta carrying the same coordinates look alike after decoding.
+static struct { int frame, entnum, mask; } cl_pred_delta[UPDATE_BACKUP][MAX_SPLITS];
+
+int CL_PredictionOriginMask(int frame, int seat, int entnum)
+{
+	int slot = frame & UPDATE_MASK;
+	if (entnum < 1 || entnum > MAX_CLIENTS || cl_pred_delta[slot][seat].frame != frame ||
+		cl_pred_delta[slot][seat].entnum != entnum)
+		return -1;
+	return cl_pred_delta[slot][seat].mask;
+}
+
 void CL_ClearDeltaCounts(void)
 {
+	memset(cl_pred_delta, 0, sizeof(cl_pred_delta));
 	memset(cl_deltacount, 0, sizeof(cl_deltacount));
 }
 
@@ -1125,6 +1138,14 @@ void CLFTE_ReadDelta(unsigned int entnum, entity_state_t *news, entity_state_t *
 	//and counting it would put a spike on every map load.
 	if (newp && news->modelindex < MAX_PRECACHE_MODELS)
 		cl_deltacount[news->modelindex]++;
+	if (newp && entnum <= MAX_CLIENTS)
+	{
+		unsigned int seat, slot = cls.netchan.incoming_sequence & UPDATE_MASK;
+		for (seat = 0; seat < cl.splitclients; seat++)
+			if (cl_pred_delta[slot][seat].entnum == (int)entnum)
+				cl_pred_delta[slot][seat].mask = 4 | ((bits & UF_ORIGINXY) ? 1 : 0) |
+					((bits & UF_ORIGINZ) ? 2 : 0) | ((bits & UF_RESET) ? 8 : 0);
+	}
 }
 
 void CLFTE_ParseBaseline(entity_state_t *es, qboolean numberisimportant)
@@ -1152,6 +1173,7 @@ void CLFTE_ParseEntities(void)
 	qboolean	isvalid = false;
 	qboolean removeflag;
 	int inputframe = cls.netchan.incoming_sequence;
+	unsigned int seat;
 #if defined(QUAKESTATS) || defined(NQPROT)
 	int i;
 #endif
@@ -1213,6 +1235,12 @@ void CLFTE_ParseEntities(void)
 	cl.inframes[newpacket].invalid = true;
 	cl.inframes[newpacket].receivedtime = realtime;
 	cl.inframes[newpacket].frameid = cls.netchan.incoming_sequence;
+	for (seat = 0; seat < cl.splitclients; seat++)
+	{
+		cl_pred_delta[newpacket][seat].frame = cls.netchan.incoming_sequence;
+		cl_pred_delta[newpacket][seat].entnum = cl.playerview[seat].playernum + 1;
+		cl_pred_delta[newpacket][seat].mask = 0;	//no local entity delta in this snapshot yet
+	}
 
 #ifdef QUAKESTATS
 	for (i = 0; i < cl.splitclients; i++)

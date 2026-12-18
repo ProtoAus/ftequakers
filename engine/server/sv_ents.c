@@ -1698,6 +1698,20 @@ qboolean SVFTE_EmitPacketEntities(client_t *client, packet_entities_t *to, sizeb
 			if (client->edict && j == client->edict->entnum)
 				client->pendingdeltabits[j] |= UF_PREDINFO|UF_SV_MOVETYPE;
 
+			// A lost warp to rest leaves no further origin delta until the loss is acknowledged.
+			// Refresh each local seat, not the player a spectator is tracking.
+			if (j <= sv.allocated_client_slots)
+			{
+				client_t *seat;
+				unsigned int split;
+				for (split = 0, seat = client; split < MAX_SPLITS && seat; split++, seat = seat->controlled)
+					if (seat->edict && j == seat->edict->entnum)
+					{
+						client->pendingdeltabits[j] |= UF_ORIGINXY | UF_ORIGINZ;
+						break;
+					}
+			}
+
 			//spectators(and mvds) should be told the actual view angles of the person they're trying to track
 			if (j <= sv.allocated_client_slots && (!client->edict || j == client->spec_track))
 //				if (client->pendingentbits[j])

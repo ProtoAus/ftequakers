@@ -8,6 +8,32 @@
 
 **Verified.** Linux, RTX 2080 SUPER, 1080p 4x MSAA, full effects, out of season, warmed caches. Same replay, Canals 132-145 s. Vulkan before: worst frames 35.84 ms and 35.83 ms, 0.1% lows 73 and 83 FPS, averages 527 and 464. After: worst frames 8.52 ms and 7.81 ms, 0.1% lows 143 and 134 FPS, averages 484 and 479. OpenGL before/after: worst frame 34.79/9.77 ms, 0.1% low 71/149 FPS, average 341/388. With debug output on, props 145, 147 and 148 were reused at the turn instead of being built. One Boreas Vulkan pair averaged 631 before and 611 after, with 0.1% lows of 152 and 162. The runs were not interleaved, so treat that as noise, not a loss. Landed source, same session: Vulkan averaged 492 FPS with a 124 FPS 0.1% low and 12.84 ms worst frame, against the unchanged build's 485, 50 and 56.74 ms; OpenGL averaged 395 with a 142 FPS 0.1% low and 7.79 ms worst frame. A debug run prepared five props at map start (4,132 to 12,720 triangles) and reused props 145, 147 and 148 at the turn. Native warnings matched the base build (94). All three QC VMs built with zero warnings. All 11 Vulkan test scripts and the Box3D client mesh test passed. No Windows build or lobby test.
 
+## Patch 2455 — Complete prediction reports, local origin refresh and fuller teleport filters (client/server engine, client QC, tools)
+
+**Problem.** Since P2295 every automatic prediction report reached the lobby without its native history. CSQC packed the upload in the same frame it asked the console for `prederr_dump`, so the ring file did not exist yet. All 74 completed uploads from 13-18 Dec had context and acknowledgements but no ring. Replacement deltas resend only changed origin fields until a loss is acknowledged. One lost snapshot after a warp to rest can therefore leave the client's base position stale: a model of that reproduced eight reports' wrong positions to 0.01 u, but it has not been reproduced on a lossy socket. surf_lt_unicorn's 108 trigger filters overflowed the 64-row table, which demoted every filtered teleport to server-only (15 reports). In GoldSrc mode, prediction started from the raw acknowledged velocity, while the lobby clamps each axis to sv_maxvelocity before PreThink (bkz_goldbhop_gs: 135 u at 4 ms ping).
+
+**Change.**
+- **Capture (cl_prederr.qc):** CSQC writes the context and requests the dump under a fresh per-capture name. On later frames it checks and chunks both files, 48 lines a frame: v2 header, identity line, declared row count, numeric columns, and the peak row matching the meter line. A capture that fails is kept locally.
+- **Consent:** only seat 0 with online consent and `cl_prederr_ask` sends. Turning either off cancels the job. A cancel with an ack outstanding blocks further uploads until the next map. The lobby wire grammar is unchanged.
+- **Server (sv_ents.c):** each present local seat's entity always carries both origin groups. That is 12 bytes per packet with float coordinates at rest and nothing extra while moving (P1238 already sends the entity every packet).
+- **AG prediction (cl_pred.c):** clamp the local PM_NORMAL working velocity per axis to the advertised sv_maxvelocity at command entry. This is prediction only. A CS16 lobby's per-part check is not mirrored.
+- **Trigger filters:** TF_MAX 64 → 128. Sampled teleport decisions go into the report notes.
+- **Diagnostics (client engine):** up to 96 `# 1 ack snapshot mask oldseed to fraction distance` comment lines after the v2 rows. Ordinary rows and their count are unchanged.
+- **Readers:** they share `tools/prederr_report.py`. Replay reads HTTP-paired halves and refuses incomplete reports.
+
+**Verified.** Linux, `tools/test_prederr_upload.py` (WOS): an owned dedicated server plus a rendered client on llvmpipe in a private headless sway. A `setpos` 300 u up gave a 298.91 u error.
+- Released 0.2.0 client with old CSQC: the lobby file had context but no ring (triage: missing-ring).
+- Released client with P2455 CSQC: 450/450 rows.
+- P2455 client: 457/457 rows plus one `# 1` line (mask 7, 298.88 u).
+- Native fixtures:
+  - Replacement origin: baseline 0/3 variants, candidate 3/3.
+  - AG command entry: baseline fails on position, candidate passes its controls.
+  - Diagnostics fixture: passes with 512 rows plus a 96-line tail.
+- Filter fixture (qcvm): at 108 filters, 64 stored before and 108 after; at 129, all filtered slots are still demoted.
+- 21 triage and 10 reader tests pass. 0 QC warnings; qcframes is clean.
+- Two read-only reviews (client QC, engine) found nothing blocking.
+- Not tested: real packet loss against the origin refresh, a live lobby, HTTP upload, Windows. The fixtures `tools/test_ag_predict_velocity.py` and `tools/test_pm_ag_world.c` need `-DMULTITHREAD` since `FTE_TLS` moved into pmove.h.
+
 ## Patch 2454 — Match Monolith bonus 4's grounded launch to KSF (server QC only)
 
 **Problem.** The port still left the start pad at 1662 horizontal, but the newer slope rules projected the first walk and grounded the next one. Six KSF replays rose about 140 units from first contact; the port rose only 125.
