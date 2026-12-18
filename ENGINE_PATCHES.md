@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2447 — Baseball bat, long stick and jousting lance (game and audio)
+
+**Problem.** The long props hit along the crosshair before the swing, pushed the same way with either button and had no shared swing or hit sound.
+
+**Change.** The bat shares the wooden stick unlock. The server samples the moving shaft against player hulls and body capsules during the drive only. Launch the cosmetic ragdoll along the swing without affecting health, movement or timed runs. Send spatial cues separately from crash visibility. Ship two original sounds. No native change.
+
+**Verified.** Three VMs with no warnings, frame, rig, audio and payload checks. Linux local practice and an isolated three-client server: both directions, off-centre hits, misses, dropping mid-swing, access checks, and matching launches. With synthetic account state in a test lobby all three mixers played both sounds and the observer could opt out of sound and crashes independently. Headphone balance and public-lobby feel await playtesting.
+
 ## Patch 2446 — Reduce frame spikes on busy Source maps (client and QC)
 
 **Problem.** Prop fades could compile mid-run. Nested views and shadow passes revisited unnecessary geometry, translucent tree cards lost their shadows, and repeated uploads and collision mesh builds cost frame time.
