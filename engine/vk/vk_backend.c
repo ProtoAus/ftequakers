@@ -6385,7 +6385,8 @@ static void VKBE_SnowUniforms(vkcbuf_entity_t *cbe)
 			VectorSet(settings[3], 1, 1, 1);
 	}
 	Vector4Set(cbe->snow_style, Cvar_VariableValue("r_snow_sparkle"), Cvar_VariableValue("r_snow_glint"),
-		Cvar_VariableValue("r_snow_streak"), Cvar_VariableValue("r_snow_streakmax"));
+		Cvar_VariableValue("r_snow_streaks") > 0 && !Cvar_VariableValue("capture_snow_streaks_off")
+			? Cvar_VariableValue("r_snow_streak") : 0, Cvar_VariableValue("r_snow_streakmax"));
 	{
 		cvar_t *motion = Cvar_FindVar("r_snow_motion"), *spin = Cvar_FindVar("r_snow_spin");
 		VectorCopy((motion ? motion->vec4 : vec3_origin), cbe->snow_motion);

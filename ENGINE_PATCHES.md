@@ -1,5 +1,29 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2444 — Milestone fireworks and light seasonal snow (menu and site)
+
+**Problem.** Home and the download page gave no sign of a milestone or the winter season.
+
+**Change.** A pair of rockets celebrates each hundredth patch and fresh minor or major releases. Composite snow from 1 December to 7 January UTC behind Home without touching the Milk feedback texture, inputs or map weather. Home celebrations has its own switch. The download page respects reduced motion. These dates do not change item eligibility.
+
+**Verified.** Three-VM build, site and navigation tests, both release labels, adjacent releases, UTC date edges, reduced motion and download links.
+
+## Patch 2443 — Orbit the runner while filming in third person (QC only)
+
+**Problem.** Normal chase turns the player when the camera turns. An absent spectator plate could also leave an uninitialised width in the HUD.
+
+**Change.** The local freecam command switches the live third-person mouse between steering and an independent orbit. The view uses the chase sweep and points back at the moving body, including when the arm crosses an upright portal. Reset the orbit on leaving play. Initialise the missing plate width to zero.
+
+**Verified.** Linux synthetic mouse test: first-person refusal, front view, movement without steering, restored shoulder offset and normal steering. Portal framing needs hands-on footage.
+
+## Patch 2442 — Round flakes by default (client and menu)
+
+**Problem.** Snow stretched into streaks by default. Vulkan ignored the streak and capture switches.
+
+**Change.** Use the same default in the renderer, both GL shader declarations and the menu. Vulkan honours the play and recording switches without overwriting the saved streak duration.
+
+**Verified.** Linux OpenGL and Vulkan: new profile defaults to off, opt-in takes effect, reset returns to off with the duration preserved. Recording output not requalified here.
+
 ## Patch 2441 — Replay cameras and turn estimates, ladder tabs and stick swings (QC only)
 
 **Problem.** Space paused instead of changing demo perspective, playback controls crowded long titles and the replay did not show turn speeds. The ladder count used a fixed offset. Players wanted harmless melee ragdolls and a longer admin stick.

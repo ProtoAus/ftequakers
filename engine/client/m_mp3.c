@@ -3070,9 +3070,9 @@ cvar_t capture_outheight = CVARD("capture_outheight", "0", "ffmpeg driver: scale
 cvar_t capture_outrate = CVARD("capture_outrate", "0", "ffmpeg driver: the video's frame rate when capturerate is higher (motion blur subframes); 0 = capturerate.");
 cvar_t capture_blurframes = CVARD("capture_blurframes", "0", "ffmpeg driver: subframes averaged into each output frame (1 or 0 = no motion blur).");
 static cvar_t capture_snow_streaks = CVARFD("capture_snow_streaks", "-1", CVAR_ARCHIVE,
-	"OpenGL snow streaks in videos: -1 auto (off when blending subframes), 0 off, 1 use your normal setting. Applies at capture start.");
+	"Snow streaks in videos: -1 auto (off when blending subframes), 0 off, 1 use your normal setting. Applies at capture start.");
 static cvar_t capture_snow_streaks_off = CVARFD("capture_snow_streaks_off", "0", CVAR_NOSET|CVAR_NOSAVE|CVAR_NOTFROMSERVER,
-	"1 while video capture suppresses simulated OpenGL snow streaks.");
+	"1 while video capture suppresses simulated snow streaks.");
 cvar_t capture_codec = CVARD("capture_codec", "h264", "ffmpeg driver: h264, h264_nvenc, hevc, hevc_nvenc or av1.");
 cvar_t capture_crf = CVARD("capture_crf", "16", "ffmpeg driver: quality, lower is better (x264/x265 crf, nvenc cq).");
 cvar_t capture_held = CVARFD("capture_held", "0", CVAR_NOSET, "1 while a capture is paused (a menu or the console is up): nothing is recorded and a forced clock does not run.");
