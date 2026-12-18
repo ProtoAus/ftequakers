@@ -7,7 +7,12 @@
 #include <string.h>
 #include "box3d/box3d.h"
 
-#define BOX3D_PROP_BYTES (8u * 1024u * 1024u)
+// Retain the map-start bakes as well as the later live misses. Two common
+// 12k-triangle props can exceed the previous 8 MiB pool after the first PVS.
+#define BOX3D_PROP_BYTES (16u * 1024u * 1024u)
+#define BOX3D_WARM_TRIANGLES 65536u
+#define BOX3D_WARM_MIN 4096u
+#define BOX3D_WARM_MODELS 8u
 typedef struct
 {
 	b3MeshData *mesh;

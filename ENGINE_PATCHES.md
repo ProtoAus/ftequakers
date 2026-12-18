@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2456 — Prepare large prop collision at map load (client engine)
+
+**Problem.** The client builds a Box3D collision mesh for a solid Source prop when the server first sends it. P2446's map-start warm-up only covered models that appear at least twice and have 8,192 or more triangles, four at most. About 137 s into the Canals main route, two one-off props arrive together (5,640 and 11,657 triangles). Building them took 10.3 ms and 19.9 ms in one frame, a repeatable 36 ms hitch in both renderers. Rendering that frame took 3.6 ms.
+
+**Change.** Warm repeated solids first, then one-offs, down to 4,096 triangles. Cap the work at eight models and 65,536 triangles at map start. The client mesh cache rises from 8 MiB to 16 MiB, so the map-start meshes stay when later props miss. The cache still shares a mesh only on an exact vertex and index match. The server, other worlds and collision results are unchanged.
+
+**Verified.** Linux, RTX 2080 SUPER, 1080p 4x MSAA, full effects, out of season, warmed caches. Same replay, Canals 132-145 s. Vulkan before: worst frames 35.84 ms and 35.83 ms, 0.1% lows 73 and 83 FPS, averages 527 and 464. After: worst frames 8.52 ms and 7.81 ms, 0.1% lows 143 and 134 FPS, averages 484 and 479. OpenGL before/after: worst frame 34.79/9.77 ms, 0.1% low 71/149 FPS, average 341/388. With debug output on, props 145, 147 and 148 were reused at the turn instead of being built. One Boreas Vulkan pair averaged 631 before and 611 after, with 0.1% lows of 152 and 162. The runs were not interleaved, so treat that as noise, not a loss. Landed source, same session: Vulkan averaged 492 FPS with a 124 FPS 0.1% low and 12.84 ms worst frame, against the unchanged build's 485, 50 and 56.74 ms; OpenGL averaged 395 with a 142 FPS 0.1% low and 7.79 ms worst frame. A debug run prepared five props at map start (4,132 to 12,720 triangles) and reused props 145, 147 and 148 at the turn. Native warnings matched the base build (94). All three QC VMs built with zero warnings. All 11 Vulkan test scripts and the Box3D client mesh test passed. No Windows build or lobby test.
+
 ## Patch 2454 — Match Monolith bonus 4's grounded launch to KSF (server QC only)
 
 **Problem.** The port still left the start pad at 1662 horizontal, but the newer slope rules projected the first walk and grounded the next one. Six KSF replays rose about 140 units from first contact; the port rose only 125.

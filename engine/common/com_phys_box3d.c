@@ -1113,28 +1113,33 @@ static void Box3D_WarmProps(world_t *world, box3dprops_t *cache)
 {
 	extern world_t csqc_world;
 	extern func_t deltafunction[MAX_PRECACHE_MODELS];
-	// About 2 us per triangle on the test CPU: reserve this work for
-	// single meshes that can cost a whole 60 Hz frame. At most four.
-	const unsigned int expensive = 8192;
-	unsigned int trisleft = 32768;
+	unsigned int trisleft = BOX3D_WARM_TRIANGLES, attempts = 0;
 	unsigned char seen[MAX_PRECACHE_MODELS] = {0};
-	int i;
+	int i, pass;
 	if (world != &csqc_world || !world->worldmodel || !(world->worldmodel->engineflags & MDLF_SOURCEBSP))
 		return;
-	for (i = 1; i < cl_baselines_count && trisleft >= expensive && cache->count < countof(cache->props); i++)
+	// Keep repeated solids first, but a single PVS crossing can reveal
+	// several expensive one-offs together. Count only eligible baselines.
+	for (i = 1; i < cl_baselines_count; ++i)
 	{
 		const entity_state_t *state = &cl_baselines[i];
 		int mi = state->modelindex;
+		if (mi > 0 && mi < MAX_PRECACHE_MODELS && deltafunction[mi] && state->solidsize == ES_SOLID_BSP &&
+			!state->frame && !state->fatness && state->scale == 16 && seen[mi] < 2)
+			seen[mi]++;
+	}
+	for (pass = 2; pass; --pass)
+	for (i = 1; i < cl_baselines_count; ++i)
+	{
+		int mi = cl_baselines[i].modelindex;
 		model_t *model;
 		const galiasinfo_t *surf;
 		unsigned int j, verts = 0, indices = 0;
-		if (mi <= 0 || mi >= MAX_PRECACHE_MODELS || !deltafunction[mi] || state->solidsize != ES_SOLID_BSP ||
-			state->frame || state->fatness || state->scale != 16)
+		if (trisleft < BOX3D_WARM_MIN || attempts == BOX3D_WARM_MODELS || cache->count == countof(cache->props))
+			return;
+		if (mi <= 0 || mi >= MAX_PRECACHE_MODELS || seen[mi] != pass)
 			continue;
-		// Spend the limited startup budget on repeated solids, not the
-		// first few unique models in map order. Try each at most once.
-		if (seen[mi] >= 2 || ++seen[mi] != 2)
-			continue;
+		seen[mi] = 0;
 		model = cl.model_precache[mi];
 		if (!model || model->loadstate != MLS_LOADED || model->type != mod_alias ||
 			!(model->engineflags & MDLF_SOURCEPITCH) || model->numhulltris || model->numhulls)
@@ -1152,7 +1157,7 @@ static void Box3D_WarmProps(world_t *world, box3dprops_t *cache)
 			verts += surf->numverts;
 			indices += surf->numindexes;
 		}
-		if (!surf && verts && indices >= 3 * expensive)
+		if (!surf && verts && indices >= 3 * BOX3D_WARM_MIN)
 		{
 			vec3_t center;
 			csqcedict_t ent = {0};
@@ -1162,6 +1167,7 @@ static void Box3D_WarmProps(world_t *world, box3dprops_t *cache)
 			csqcextentvars_t ext = {0};
 			ent.xv = &ext;
 #endif
+			++attempts;
 			trisleft -= indices / 3;
 			ent.v = &vars;
 			ent.v->modelindex = mi;
