@@ -8,6 +8,14 @@
 
 **Verified.** Linux, isolated listen server, 15 ms samples. From the same contact, before/after rise 125.13/140.05 units, energy at +105 ms 1851.80/1866.71, horizontal speed 1662 in both. KSF median rise 140.06. Both starts clean; CSS control still 1638. Three VMs, frame checks, 85 fixture checks and three packet cases passed. A separate cheats-enabled low-frame-rate run matched the trajectory but was practice and did not establish packet batching. No Windows, ranked submission or live lobby test.
 
+## Patch 2452 — Bound the surface search for footsteps (client engine and QC)
+
+**Problem.** A jump, landing or step on a new polygon could search every triangle in the world for a material. On a detailed ramp that cost about 10 ms on the main thread, even when snow would replace the sound.
+
+**Change.** Build a box per Source render face after mesh generation, including displaced vertices. Store boxes with the model's memory, outside the plugin ABI. The CSQC contact query checks these boxes before clipping triangles, preserving model-local order and tie breaks. The caller still verifies the clipped point within two units. Keep the general nearest-surface query unchanged for older clients and other uses. Choose snow from the traced floor normal first; only look up a material if no snow sample applies.
+
+**Verified.** Linux client, server, plugins and three VMs. `tools/test_surface_contact.py` compares seam, tie, displacement, distance, inline-model and unindexed cases with the full search. An offline comparison on a 32,164-face world matched 57/57 accepted results, including seven ramp contacts that each visited 2-7 triangles instead of 765,492. About 754 KiB of bounds for that world. Isolated software GL play selected the ramp material, switched to snow without new surface or material reads, and switched back. This tests sound selection, not mixer output, Windows or end-to-end FPS.
+
 ## Patch 2451 — Follow the victim of a stick hit (game only)
 
 **Problem.** A hit made a temporary spectator copy even for the player it struck. Their camera stayed live, their standing body returned before the wreck was gone, and there was no visual marker at the point of contact.

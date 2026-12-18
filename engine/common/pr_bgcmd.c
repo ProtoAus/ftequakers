@@ -1274,6 +1274,52 @@ void QCBUILTIN PF_getsurfacenearpoint(pubprogfuncs_t *prinst, struct globalvars_
 	}
 }
 
+#ifndef SERVERONLY
+// P2452: GM_TraceTexture accepts only a clipped point within two units.
+// Unlike #438 this need not find a distant nearest face on a miss. Keep the
+// same model-local order, strict tie break and triangle clip for candidates.
+static int Mod_SurfaceContact(model_t *model, pvec3_t point)
+{
+	const contactbounds_t *bounds = Mod_ContactBounds(model);
+	msurface_t *surf;
+	pvec3_t clipped;
+	float best = FLT_MAX;
+	int i, hit = -1;
+
+	if (!bounds)
+	{
+		surf = Mod_GetSurfaceNearPoint(model, point);
+		return surf ? surf - model->surfaces - model->firstmodelsurface : -1;
+	}
+	for (i = 0; i < model->nummodelsurfaces; i++, bounds++)
+	{
+		float dist;
+		// Pad by an extra unit for float noise at seams. QC still tests
+		// the actual clipped point, including on the unindexed fallback.
+		if (point[0] < bounds->mins[0]-3 || point[0] > bounds->maxs[0]+3 ||
+			point[1] < bounds->mins[1]-3 || point[1] > bounds->maxs[1]+3 ||
+			point[2] < bounds->mins[2]-3 || point[2] > bounds->maxs[2]+3)
+			continue;
+		surf = model->surfaces + model->firstmodelsurface + i;
+		dist = getsurface_clippointtri(model, surf, point, clipped, best);
+		if (dist < best)
+		{
+			best = dist;
+			hit = i;
+		}
+	}
+	return hit;
+}
+
+void QCBUILTIN PF_getsurfacecontact(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	world_t *w = prinst->parms->user;
+	wedict_t *ent = G_WEDICT(prinst, OFS_PARM0);
+	model_t *model = w->Get_CModel(w, ent->v->modelindex);
+	G_FLOAT(OFS_RETURN) = model && model->type == mod_brush ? Mod_SurfaceContact(model, G_VECTOR(OFS_PARM1)) : -1;
+}
+#endif
+
 // #439 vector(entity e, float s, vector p) getsurfaceclippedpoint (DP_QC_GETSURFACE)
 void QCBUILTIN PF_getsurfaceclippedpoint(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
 {

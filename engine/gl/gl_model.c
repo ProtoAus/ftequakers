@@ -733,6 +733,25 @@ void Mod_ClearAll (void)
 	mod_datasequence++;
 }
 
+#ifndef SERVERONLY
+// P2452: keep render-face bounds beside the engine's model slots, not in the
+// plugin ABI. Inline models share surfaces but have their own window and group.
+static contactbounds_t *contactbounds[MAX_MOD_KNOWN];
+static contactbounds_t **Mod_ContactSlot(const model_t *mod)
+{
+	size_t offset = (size_t)mod - (size_t)mod_known;
+	if (offset >= sizeof(*mod) * MAX_MOD_KNOWN || offset % sizeof(*mod))
+		return NULL;	// not a registered model
+	return &contactbounds[offset / sizeof(*mod)];
+}
+
+const contactbounds_t *Mod_ContactBounds(const model_t *mod)
+{
+	contactbounds_t **slot = Mod_ContactSlot(mod);
+	return slot ? *slot : NULL;
+}
+#endif
+
 qboolean Mod_PurgeModel(model_t	*mod, enum mod_purge_e ptype)
 {
 	if (mod->loadstate == MLS_LOADING)
@@ -817,6 +836,12 @@ qboolean Mod_PurgeModel(model_t	*mod, enum mod_purge_e ptype)
 		FS_CloseMapPackFile(mod->archive);
 		mod->archive = NULL;
 	}
+#ifndef SERVERONLY
+	{
+		contactbounds_t **slot = Mod_ContactSlot(mod);
+		if (slot) *slot = NULL;
+	}
+#endif
 	ZG_FreeGroup(&mod->memgroup);
 	mod->loadstate = MLS_NOTLOADED;
 	BIH_CollisionChanged();	//FTESurf Patch 1266: cached traces may have walked it
@@ -4908,6 +4933,25 @@ static void Mod_Batches_AllocLightmaps(model_t *mod)
 }
 #endif
 
+// Use the finished render vertices: a displacement can extend well outside
+// its original BSP polygon. No query-time allocation or first-step rebuild.
+static void Mod_BuildContactBounds(model_t *mod)
+{
+	contactbounds_t **slot = Mod_ContactSlot(mod), *bounds;
+	int i, j;
+	if (!slot || !(mod->engineflags & MDLF_SOURCEBSP) || !mod->nummodelsurfaces)
+		return;
+	bounds = ZG_Malloc(&mod->memgroup, sizeof(*bounds) * mod->nummodelsurfaces);
+	for (i = 0; i < mod->nummodelsurfaces; i++)
+	{
+		mesh_t *mesh = mod->surfaces[mod->firstmodelsurface + i].mesh;
+		ClearBounds(bounds[i].mins, bounds[i].maxs);
+		for (j = 0; j < mesh->numvertexes; j++)
+			AddPointToBounds(mesh->xyz_array[j], bounds[i].mins, bounds[i].maxs);
+	}
+	*slot = bounds;
+}
+
 extern void Surf_CreateSurfaceLightmap (msurface_t *surf, int shift);
 //if build is NULL, uses q1/q2 surf generation, and allocates lightmaps
 void Mod_Batches_Build(model_t *mod, builddata_t *bd)
@@ -5017,6 +5061,7 @@ void Mod_Batches_Build(model_t *mod, builddata_t *bd)
 		else
 			Mod_Batches_SplitLightmaps(mod, merge);
 		Mod_Batches_BuildModelMeshes(mod, numverts, numindicies, bd->buildfunc, bd, merge);
+		Mod_BuildContactBounds(mod);
 	}
 
 	if (BE_GenBrushModelVBO)

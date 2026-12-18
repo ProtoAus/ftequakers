@@ -1262,6 +1262,11 @@ typedef struct model_s
 	qboolean		blendlogoverflow;
 } model_t;
 
+#ifndef SERVERONLY
+typedef struct { vec3_t mins, maxs; } contactbounds_t;
+const contactbounds_t *Mod_ContactBounds(const model_t *mod);
+#endif
+
 //FTESurf Patch 1911: a world batch about to take its first mesh of this view; lists it once per top-level view.
 //FTESurf Patch 2146: keyed by ebobatch, which the engine numbers 0..maxchainbatches-1 (Surf_ChainPrepare). It was keyed by
 //sortsequence, which a lightmap split copies into the new batch (Mod_Batches_SplitLightmaps' `*nb = *batch`), so of a parent
