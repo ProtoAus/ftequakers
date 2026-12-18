@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2445 — Earn or give the wooden stick (game and service)
+
+**Problem.** Everyone could draw the regular stick in a lobby. It had no inventory entry or way to give one to another player.
+
+**Change.** Give the wooden stick for the first Story medal, including existing progress. Support gifts and persistent revocation in Accounts. Draw from the in-game card, inventory or console. Require current ownership to select and keep it in a lobby. Retain local practice and separate admin-stick access. Older game clients keep their existing inventory format.
+
+**Verified.** All three VMs built without warnings. Inventory, Story, social and account tests passed, including the admin routes and older readers. Checked first-person and robot grips, both swings and drop on a Linux practice map. A separate synthetic account fixture exercised the Draw stick button, denial, revocation, stale updates, restore and expiry. No live account or deployment.
+
 ## Patch 2444 — Milestone fireworks and light seasonal snow (menu and site)
 
 **Problem.** Home and the download page gave no sign of a milestone or the winter season.
