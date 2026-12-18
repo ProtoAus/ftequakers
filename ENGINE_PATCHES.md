@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2454 — Match Monolith bonus 4's grounded launch to KSF (server QC only)
+
+**Problem.** The port still left the start pad at 1662 horizontal, but the newer slope rules projected the first walk and grounded the next one. Six KSF replays rose about 140 units from first contact; the port rose only 125.
+
+**Change.** In the existing Monolith profile only, invert the 6:23 ramp projection on the first walk and the friction versus half-gravity difference on the second. Limit this to the matching ramp, movement settings and pending velocity. Leave Z to the mover. Do not give the extra speed to jump input or bank it across an empty movement tick. Keep the pad's exit, other approaches and the original CSS script unchanged.
+
+**Verified.** Linux, isolated listen server, 15 ms samples. From the same contact, before/after rise 125.13/140.05 units, energy at +105 ms 1851.80/1866.71, horizontal speed 1662 in both. KSF median rise 140.06. Both starts clean; CSS control still 1638. Three VMs, frame checks, 85 fixture checks and three packet cases passed. A separate cheats-enabled low-frame-rate run matched the trajectory but was practice and did not establish packet batching. No Windows, ranked submission or live lobby test.
+
 ## Patch 2451 — Follow the victim of a stick hit (game only)
 
 **Problem.** A hit made a temporary spectator copy even for the player it struck. Their camera stayed live, their standing body returned before the wreck was gone, and there was no visual marker at the point of contact.
