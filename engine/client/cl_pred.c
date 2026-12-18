@@ -29,7 +29,7 @@ cvar_t	cl_lerp_smooth = CVARD("cl_lerp_smooth", "2", "If 2, will act as 1 when p
 static cvar_t	cl_lerp_driftbias = CVARD("cl_lerp_driftbias", "0", "Additional bias, can be set to a negative value to hold interpolation in the past.");
 static cvar_t	cl_lerp_driftfrac = CVARD("cl_lerp_driftfrac", "0", "Proportion of the latest time vs the older time to favour drifting towards.");
 cvar_t	cl_nopred = CVARD("cl_nopred","0", "Disables clientside movement prediction.");
-static cvar_t cl_source_practice_lerp = CVARD("cl_source_practice_lerp", "1", "Blend the slow-practice camera across completed authoritative Source poses, with one scaled physics tick of presentation delay. Leaves shared body state, physics, timers and eligibility unchanged. 0 restores the classic view.");
+static cvar_t cl_source_practice_lerp = CVARD("cl_source_practice_lerp", "1", "Pace the slow-practice camera by completed Source ticks, buffering one scaled tick plus a packet. No change to body, physics, timers or eligibility. 0 restores the classic view.");
 /*FTESurf Patch 269.  The instrument that found the standing-still velocity
   flicker.  CSQC's hud_veltrace can see that pmove_vel moves between rendered
   frames while pmove_org does not, but it cannot see WHY, because everything
@@ -2023,6 +2023,9 @@ typedef struct
 	qboolean blocked, hasoffset, haveview, releasing, seeded;
 	vec3_t vieworg, sampleorg, releaseoffset;
 	double viewtime, releasebegin, releaseduration;
+	double playtime, lastframe;
+	int poseack;
+	qboolean parked;
 	unsigned int sequence, effects;
 	const void *world;
 	float scale, tick, packettime, saveop, saveseq, viewheight;
@@ -2155,6 +2158,72 @@ static qboolean CL_SourcePracticeRebase(sourcepracticelerp_t *s, double time,
 	return true;
 }
 
+/* P2453: a packet is not a movement tick. Predict the presentation clock,
+   never a position. Jitter inside the spare packet doesn't change segment
+   lengths. Steer slowly back to the requested buffer when the two clocks
+   drift, and don't spend time stalled at an endpoint on the next segment. */
+static qboolean CL_SourcePracticeFrame(sourcepracticelerp_t *s, double now, double target,
+	float tick, float interval, int ack, int steps, const vec3_t origin,
+	const vec3_t velocity, float height, vec3_t sampled, float *sampleheight)
+{
+	const sourcepracticepose_t *p = &s->pose[(s->next + SOURCE_PRACTICE_POSES - 1) % SOURCE_PRACTICE_POSES];
+	double stamp, span, error, dt = now - s->lastframe;
+	qboolean first = s->seeded;
+	qboolean stopped = VectorCompare(p->velocity, vec3_origin);
+
+	if (dt < 0 && !first)
+		return false;
+	if (first || !VectorCompare(p->origin, origin) || !VectorCompare(p->velocity, velocity) || p->viewheight != height)
+	{
+		stamp = now;
+		if (first && s->parked)
+		{
+			/* Already looking at the held feet: begin the first confirmed
+			   segment immediately, not after another packet's idle time. */
+			if (!steps)
+			{
+				/* No tagged pair (parked NONE commands keep no ack): the
+				   first moved packet may already hold two ticks. Count them
+				   horizontally (duck shifts, landings), at most 2: walls and
+				   base velocity move feet that the sent velocity doesn't. */
+				double pertick = sqrt(velocity[0]*velocity[0] + velocity[1]*velocity[1]) * tick;
+				double moved = sqrt((origin[0]-p->origin[0])*(origin[0]-p->origin[0]) +
+					(origin[1]-p->origin[1])*(origin[1]-p->origin[1]));
+				steps = pertick > .01 ? bound(1, floor(moved / pertick + .5), 2) : 1;
+			}
+			stamp = target + steps * (double)interval;
+			s->parked = false;
+		}
+		else if (!first && stopped)
+			stamp = fmax(now, p->time + interval);
+		else if (!first)
+		{
+			/* No tagged pair (e.g. a missing stat): use the nearest
+			   plausible grid slot. Never invent intermediate positions. */
+			if (!steps)
+				steps = bound(1, floor((now - p->time) / interval + .5), 4);
+			span = steps * (double)interval;
+			stamp = p->time + span;
+			error = now - stamp;
+			/* Non-integral rates (e.g. .333) can complete up to one whole
+			   packet late even on loopback. Ignore that and ms rounding. */
+			if (fabs(error) > tick + .001)
+				stamp += bound(-span * .03, error * .1, span * .03);
+		}
+		if (!CL_SourcePracticePush(s, stamp, origin, velocity, interval, height))
+			return false;
+		s->poseack = ack;
+		/* A stop can last arbitrarily long. Push inserted a duplicate
+		   hold point, so skip the idle interval, not the incoming move. */
+		if (first || (stopped && target > p->time))
+			s->playtime = target;
+	}
+	p = &s->pose[(s->next + SOURCE_PRACTICE_POSES - 1) % SOURCE_PRACTICE_POSES];
+	s->lastframe = now;
+	s->playtime = fmin(p->time, fmin(target, s->playtime + fmax(0, dt) * 1.05));
+	return CL_SourcePracticeSample(s, s->playtime, sampled, sampleheight);
+}
+
 static void CL_SourcePracticeRelease(sourcepracticelerp_t *s, double time,
 	const vec3_t origin, const vec3_t gravity, float stair, float viewheight)
 {
@@ -2229,6 +2298,39 @@ static qboolean CL_SourcePracticeContext(const playerview_t *pv)
 		pv->statsf[STAT_FS_TASPAUSE] == 0;
 }
 
+/* SOURCEPHASE is tagged by command, not packet. The outgoing ring already
+   contains the integer durations *after* CSQC's fractional timescale carry.
+   Use that seat's two tagged remainders to count coalesced completed ticks.
+   Missing tags, a stale slot or a reset must not be treated as a long move. */
+static int CL_SourcePracticeSteps(int seat, int previous, int ack, float tick)
+{
+	unsigned int a = (unsigned int)previous & UPDATE_MASK, b = (unsigned int)ack & UPDATE_MASK;
+	int i, count;
+	double elapsed;
+	if (previous <= 0 || ack <= previous || ack - previous > UPDATE_MASK ||
+		previous <= cl.playerview[seat].source_return.minack ||
+		!cl.sourcephase[seat][a].valid || !cl.sourcephase[seat][b].valid ||
+		!(cl.sourcephase[seat][a].carry >= 0 && cl.sourcephase[seat][a].carry < tick) ||
+		!(cl.sourcephase[seat][b].carry >= 0 && cl.sourcephase[seat][b].carry < tick) ||
+		cl.sourcephase[seat][a].sequence != (unsigned int)previous ||
+		cl.sourcephase[seat][b].sequence != (unsigned int)ack ||
+		cl.sourcephase[seat][a].owner != (unsigned int)(cl.playerview[seat].playernum + 1) ||
+		cl.sourcephase[seat][b].owner != cl.sourcephase[seat][a].owner)
+		return 0;
+	elapsed = cl.sourcephase[seat][a].carry - cl.sourcephase[seat][b].carry;
+	for (i = ack; i > previous; --i)
+	{
+		const outframe_t *out = &cl.outframes[i & UPDATE_MASK];
+		if (out->cmd_sequence != i)
+			return 0;
+		elapsed += out->cmd[seat].msec * .001 * cl.gamespeed;
+	}
+	if (!(elapsed > 0 && elapsed <= tick * 4 + .0001))
+		return 0;
+	count = (int)floor(elapsed / tick + .5);
+	return fabs(elapsed - count * tick) < .0001 ? count : 0;
+}
+
 static void CL_UpdateSourcePracticeView(int seat, playerview_t *pv, qboolean nopred)
 {
 	sourcepracticelerp_t *s = &sourcepractice[seat];
@@ -2240,15 +2342,15 @@ static void CL_UpdateSourcePracticeView(int seat, playerview_t *pv, qboolean nop
 	double time, target;
 	float saveop = floor(pv->statsf[STAT_FS_SLOP] / 1000); /* Existing FS_SLOP_RADIX. */
 	unsigned int sequence = cl.validsequence;
-	int i;
+	int i, ack, steps;
+	qboolean parked;
 
 	if ((!nopred && scale != 1) || !CL_SourcePracticeContext(pv))
 		goto reset;
 	interval = tick / scale;
 	/* CL_CalcClientTime can hold cl.servertime at the newest packet. A
 	   delayed sample of that clock still freezes even inside a known segment.
-	   Timestamp received completed poses with the existing render realtime;
-	   packet time remains only a discontinuity check. No game clock changes. */
+	   Use realtime for playback and a separate grid for completed poses. */
 	time = realtime;
 	target = time - CL_SourcePracticeDelay(tick, scale);
 	pack = &cl.inframes[sequence & UPDATE_MASK].packet_entities;
@@ -2260,7 +2362,11 @@ static void CL_UpdateSourcePracticeView(int seat, playerview_t *pv, qboolean nop
 			ent = &pack->entities[i];
 			break;
 		}
-	if (!ent || (ent->u.q1.pmovetype & 0x3f) != MOVETYPE_WALK)
+	if (!ent)
+		goto reset;
+	parked = scale < 1 && pv->statsf[STAT_FS_HOLD] == 1 &&
+		(ent->u.q1.pmovetype & 0x3f) == MOVETYPE_NONE;
+	if (!parked && (ent->u.q1.pmovetype & 0x3f) != MOVETYPE_WALK)
 		goto reset;
 	VectorScale(ent->u.q1.velocity, 1/8.0f, velocity);
 	if (s->blocked && sequence == s->sequence)
@@ -2275,7 +2381,7 @@ static void CL_UpdateSourcePracticeView(int seat, playerview_t *pv, qboolean nop
 	if (s->haveview && !s->count && !s->releasing &&
 		(s->owner != pv->viewentity || s->world != cl.worldmodel || s->servercount != cl.servercount))
 		s->haveview = false;
-	if ((s->count || s->releasing) &&
+	if ((s->count || s->releasing || s->parked) &&
 		(s->owner != pv->viewentity || s->world != cl.worldmodel ||
 		s->servercount != cl.servercount ||
 		sequence - s->sequence > 0x7fffffffu || pack->servertime < s->packettime ||
@@ -2287,6 +2393,23 @@ static void CL_UpdateSourcePracticeView(int seat, playerview_t *pv, qboolean nop
 		CL_SourcePracticeSaveEpochChanged(s->saveseq, s->saveop,
 			pv->statsf[STAT_FS_SLSEQ], saveop)))
 		goto discontinuity;
+	/* A parked body is MOVETYPE_NONE. Do not fall through to classic
+	   interpolation between the pre-load and parked body, even on a short
+	   load. WALK can resume a command before the first tick moves the feet. */
+	if (parked)
+		goto discontinuity;
+	if (s->parked)
+	{
+		VectorSubtract(ent->origin, s->sampleorg, delta);
+		if (scale == 1 || !s->haveview || s->scale != scale || s->tick != tick ||
+			DotProduct(delta, delta) > 128 * 128)
+			goto discontinuity;
+		if (VectorCompare(ent->origin, s->sampleorg) && pv->viewheight == s->sampleheight)
+		{
+			parked = true;
+			goto discontinuity;
+		}
+	}
 	if (s->count)
 	{
 		VectorSubtract(ent->origin, s->pose[(s->next + SOURCE_PRACTICE_POSES - 1) % SOURCE_PRACTICE_POSES].origin, delta);
@@ -2317,9 +2440,21 @@ static void CL_UpdateSourcePracticeView(int seat, playerview_t *pv, qboolean nop
 	s->hasoffset = false;
 	if (scale < 1)
 	{
-		if (!CL_SourcePracticePush(s, time, ent->origin, velocity, interval, pv->viewheight) ||
-			!CL_SourcePracticeSample(s, target, sampled, &height))
+		ack = cl.inframes[sequence & UPDATE_MASK].ackframe;
+		steps = 0;
+		if (!s->seeded || s->parked)
+		{
+			if (sequence != s->sequence)
+				steps = CL_SourcePracticeSteps(seat, s->poseack, ack, tick);
+			else /* another render of this packet is not a new eye sample */
+				height = s->pose[(s->next + SOURCE_PRACTICE_POSES - 1) % SOURCE_PRACTICE_POSES].viewheight;
+		}
+		if (!CL_SourcePracticeFrame(s, time, target, tick, interval, ack, steps,
+			ent->origin, velocity, height, sampled, &height))
 			goto reset;
+		if (cl_predtrace.ival && seat == 0 && sequence != s->sequence)
+			Con_Printf("sourceview pace seq%u ack%d ticks%d buffer%.1f server%g view%g\n",
+				sequence, ack, steps, (time - s->playtime) * 1000, ent->origin[0], sampled[0]);
 		s->hasoffset = true;
 	}
 	else if (s->releasing)
@@ -2338,6 +2473,11 @@ discontinuity:
 	s->count = s->next = 0;
 	s->releasing = false;
 	s->blocked = s->hasoffset = s->haveview = true;
+	s->parked = parked;
+	/* Keep the last unchanged WALK ack through rebase: several completed
+	   ticks may arrive together after it. Parked NONE commands don't move. */
+	s->poseack = parked && (ent->u.q1.pmovetype & 0x3f) == MOVETYPE_WALK ?
+		cl.inframes[sequence & UPDATE_MASK].ackframe : 0;
 	VectorCopy(ent->origin, s->vieworg);
 	VectorCopy(ent->origin, s->sampleorg);
 	s->viewheight = s->sampleheight = pv->viewheight;
