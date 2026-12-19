@@ -1,5 +1,33 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2468 — Every GoldSrc map in GoldSrc 250fps and CS 1.6, and every Momentum Ahop map on the Ahop lobbies (menu; Pi map library data)
+
+**Problem.** Lex, 19 Dec: the GoldSrc and CS 1.6 gamemodes should see and load all the GoldSrc maps for both games, the surf/bhop filters do not suit GoldSrc names ("maybe an option for all?"), and many of Momentum's Ahop maps (its Ranked, Unranked and Beta tabs) are missing from the game and its lobbies.
+- CS 1.6 started on Mode Surf, and GoldSrc rows are only ever bhop/kz/other (catalogue kind), so the list held 0 GoldSrc maps until Bhop or Climb/KZ was picked; GoldSrc 250fps started on Bhop (456 of 1,308) and its Surf chip was empty. Local GoldSrc imports were hidden in both (`ui_race_keep`), which is where Lex's CS 1.6 surf maps are (19 imports, all `surf_*`, filed kz/other by the importer).
+- In a race gamemode a refused lobby ask ended in "No lobby" with nothing started (Default plays locally). Lobbies host only the 291 catalogue rows that need no stock files (`SURFD_GOLDSRC_STOCK=0`), so 1,017 of 1,308 GoldSrc maps could not be played at all in those two gamemodes.
+- The Pi's library held 4 Ahop maps. surfd/mapwatch.py and mapnew.py census Momentum gamemodes 1/2/3 only, tools/mapscan.py's Beta list keeps surf/bhop only, and the 75 Ahop maps VividWolf staged and verified on 7 Dec (ftesurf-ops/ahop-staging-20261207-vividwolf) were never installed. For a non-`ahop_` name the backend's only Ahop signal is gamemode 9 in the lobby race table (`SURFD_MAPMETA`, lobbyrace.ahop_maps), and the 32 `df_` maps already held with Ahop boards had 2/3/11/12 there.
+
+**Change.** Menu (m_main.qc, m_goldsrc.qc):
+- An All chip (`UI_MODES_ALL` 511) on Mode in GoldSrc 250fps, CS 1.6 and Default's GoldSrc library, which now start on it. Search's All chip is unchanged.
+- `Mgs_NameBits`: a GoldSrc row is under its kind's chip and every chip its name names (surf/slide Surf, hop/bunny Bhop, kz/climb/kreedz Climb/KZ); "other" stays Bhop. The row's kind line shows the extra chips ("kz/surf"). The GoldSrc gamemodes reach the GoldSrc tail from every chip, Default only from Bhop and Climb/KZ as before.
+- Local imports are listed in the GoldSrc gamemodes. A GoldSrc row no lobby is asked for, or whose ask is refused, plays locally there, on `sv_goldsrcprofile`, and the status line names it. The menu cannot pick cs16 for that game: `sv_goldsrcprofile` and `sv_movementprofile` are CVAR_NOTFROMSERVER, PF_menu_cvar_set returns without a word for those, and the menu's localcmd runs RESTRICT_INSECURE (tried and measured: the cvar stayed ag-250).
+- `ui_goldsrc race <0-3> [mask]` and `ui_goldsrc play <id>` for arms.
+
+Pi data (no surfd code or generation change; P2257/P2258's live readers):
+- 71 Ahop maps from the stage installed with mapwatch's publish rule (.mapwatch.*.part, fsync, re-hash, 644, no-clobber link) under /tmp/surfd-mapwatch.lock and mapwatch's state lock: BSP, zones/online and the site's zone copy. 74 of the 75 staged builds matched Momentum's 19 Dec cache; skipped ahop_follow_freeman (approved since, newer build live), ahop_rainbow (same build live), df_forward (another build live) and df_hereannh_gocrazy (Final Approval).
+- The lobby race table: gamemode 9 on 64 rows, 2 rows added (df_dfwc2021-2, df_poon-tech are newer than the table), backup `mapmeta.txt.pre2468-20261219T164827Z`.
+- GoldSrc: the 1,017 missing catalogue packages staged from the R2 objects (xz and pk3 SHA-256 and size checked), Half-Life valve/cstrike/czero assets (WADs, models, sprites, sounds, gfx; 551 MB) in /srv/nvme/ftesurf-server/goldsrc-stock (mode 700) named by the basedir's steam_libraries.txt, and `SURFD_GOLDSRC_STOCK=7`.
+
+**Verified.** Linux. WorldofSurf main ff67e7ad.
+- Pi: 213 placed files re-hashed (sha256, size, mode 644); lobbyrace.allows('ahop', ...) admits 98 held maps (was 4), no bhop_ among them; mapnew's 16:58 UTC run listed 94 new rows and /api/board?maps=1 serves 98 Ahop rows (2,345 in all), each zoned and in the Ahop pool. A new map's BSP redirects to its R2 object (ahop_castle's download hashes as installed) and its zones serve byte-identical.
+- Menu, 0.2.1 client overlay (headless sway), the same commands against a control built from main with only the test hook: CS 1.6 default view 1,545 maps with 0 GoldSrc -> 2,872 with all 1,327 (1,308 + 19 local); CS 1.6 Surf 1,545 -> 1,600 (55 surf/slide-named GoldSrc); 250fps default 975 (456 GoldSrc) -> 1,846; 250fps Surf 0 -> 55; Bhop 456 -> 584 GoldSrc, Climb/KZ 851 -> 863; Ahop 99 and Default Surf 727 unchanged.
+- Play in CS 1.6 with an unreachable lobby directory: control asks, fails and loads nothing (join idle, mapname empty); subject asks, fails and loads bkz_goldbhop_gs locally on ag-250-v1.
+- With steam_libraries.txt naming a folder of the copied assets, the same server mounts steam:Half-Life/cstrike and valve for that map (root ok, no not-found line).
+- Pi: the live surfd `_join_goldsrc_installed` admits 1,308 of 1,308 GoldSrc rows (291 before); all 1,308 packages re-hashed against the catalogue.
+- A dedicated server with no Steam (fake HOME) runs kz-endo_bikinihop_gs, which needs CS 1.6 files: "steam game Half-Life/cstrike not found", then all entities spawn (142 doors, 6 ladders, 8 liquids) on ag-250.
+- Three VMs, 0 warnings, qcframes, the release patch-notes parser.
+- Not tested: a live lobby loading one of the new Ahop maps or a stock-needing GoldSrc map (Lex, lextest.md), Windows.
+
 ## Patch 2475 — Leave TAS by loading a save made outside it (game only)
 
 **Problem.** Lex, 19 Dec: "loading a not tas save-lock should untas your state, it's annoying to have to enter the start zone to undo it". TAS ancestry (run_tas_used) and slow-practice ancestry (run_ts_used) cleared only through P2288's clean-return fence: `tas off`, then stand in the start box. A load raised ancestry from the file's TF_TAS but never lowered it ("never lower either latch").
