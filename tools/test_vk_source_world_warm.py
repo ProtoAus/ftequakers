@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """Build the real Vulkan pipeline lookup, bind and world prediction against a fake driver.
+FTESurf Patch 2479: also brush entity batches and their forced fades, the programs added to the list, the main view's
+sky, and the queue carrying on after the loading card (deferred helpers, draws taking queued keys, the finish hooks).
 
 CPATH=<Vulkan SDK include> python3 tools/test_vk_source_world_warm.py
 No running client, game data or GPU needed.
@@ -20,6 +22,33 @@ assert 'err = VK_TryGetRenderPass(i, &pipeCreateInfo.renderPass);\n\tif (err)\n\
 # A normal game-input frame between sign-on packets must leave the plaque
 # up for warm-up. The isolated driver below cannot exercise the screen loop.
 assert 'if (!scr_loadingpumping && (Sys_DoubleTime() - scr_disabled_time > 60 || Key_Dest_Has(~kdm_game)))' in INIT
+
+
+# FTESurf Patch 2479: where the queue that outlives the loading card is drawn from, stopped and reaped.
+def body(text, name):
+    pos = text.index(name + ('\n{' if name.endswith(')') else ''))
+    return text[pos:text.index('\n}\n', pos)]
+
+
+bind = body(SOURCE, 'static void BE_BindPipeline(program_t *p, unsigned int shaderflags')
+assert bind.index('pipe = BE_FindPipeline(') < bind.index('pipe = VKBE_WarmTake(') < bind.index('pipe = BE_AddPipeline(')
+delete = body(SOURCE, 'void VKBE_DeleteProg(program_t *prog)')
+assert delete.index('VKBE_WarmForget(prog);') < delete.index('VK_AtFrameEnd(VKBE_ReallyDeleteProg') and 'VKBE_WarmFinish' not in delete
+assert 'VKBE_WarmFinish(true);' in body(SOURCE, 'void VKBE_Shutdown(void)').split('\n')[2]
+active = body(SOURCE, 'void VKBE_SourceWorldMapActive(void)')
+assert active.index('VKBE_WarmFinish(true);') < active.index('if (!VKBE_CanWarmWorld(cl.worldmodel))')
+assert 'vkwarm.job = NULL' not in active[active.index('VKBE_WarmRunJobs(&built, &failed);'):]
+passes = body(INIT, 'static void VK_DestroyRenderPasses(void)')
+assert passes.index('VKBE_WarmFinish(true);') < passes.index('vkDestroyRenderPass(')
+shutdown = body(INIT, 'void VK_Shutdown(void)')
+assert shutdown.index('VK_DestroyRenderPasses();') < shutdown.index('FS_WriteFile("vulkan.pcache"')
+grab = body(INIT, 'qboolean VK_SCR_GrabBackBuffer(void)')
+assert grab.index('return true;') < grab.index('VKBE_WarmPoll();') < grab.index('vkph.waitstart')
+swap = body(INIT, 'static qboolean VK_CreateSwapChain(void)')
+samples = swap[swap.index('oldms = vk.multisamplebits;'):swap.index('rpassflags = RP_PRESENTABLE;')]
+assert samples.count('vk.multisamplebits =') == 1 and samples.index('VKBE_WarmFinish(false);') < samples.index('vk.multisamplebits = samples;')
+create = body(SOURCE, 'static VkResult BE_CreatePipeline(')
+assert 'var = cvars ? cvars[k++] : Cvar_FindVar(name);' in create and create.count('Cvar_FindVar') == 1
 
 
 def section(start, stop):
@@ -91,15 +120,24 @@ static double now, clockstep = 0.25;
 static qboolean main_thread;
 #undef cl
 #define cl mock_client
-static struct { model_t *worldmodel; fogstate_t fog[FOGTYPE_COUNT]; } mock_client;
+static struct { model_t *worldmodel; fogstate_t fog[FOGTYPE_COUNT]; packet_entities_t *currentpackentities; model_t *model_precache[MAX_PRECACHE_MODELS]; } mock_client;
+entity_state_t *cl_baselines;
+int cl_baselines_count;
 entity_t r_worldentity;
 #undef Q_snprintfz
 #define Q_snprintfz snprintf
 #undef Q_strncpyz
 #define Q_strncpyz(d, s, n) snprintf(d, n, "%s", s)
-static program_t sunvariant, sky, flakes, sprite, twice, motes;
+static program_t sunvariant, sky, flakes, sprite, twice, motes, depthprog;
 #undef Cvar_FindVar
-#define Cvar_FindVar(name) NULL
+static cvar_t test_cva, test_cvb, mapfog;
+static int mapfog_registered;
+static cvar_t *mock_findvar(const char *name)
+{   // the game's other lookups (r_snow, r_shadows) stay unset, as before
+    if (!strcmp(name, "vbsp_fog")) return mapfog_registered ? &mapfog : NULL;
+    return !strcmp(name, "test_cva") ? &test_cva : !strcmp(name, "test_cvb") ? &test_cvb : NULL;
+}
+#define Cvar_FindVar mock_findvar
 static char sunname[512];
 static int sunlookups;
 program_t *Shader_FindGeneric(char *name, int qrtype)
@@ -110,11 +148,12 @@ program_t *Shader_FindGeneric(char *name, int qrtype)
     if (!strcmp(name, "defaultsprite")) return sprite.vert ? &sprite : NULL;
     if (!strcmp(name, "defaultsprite#TWICE")) return twice.vert ? &twice : NULL;
     if (!strcmp(name, "ftesurf_motes#GAIN=1")) return motes.vert ? &motes : NULL;
+    if (!strcmp(name, "depthonly")) return depthprog.vert ? &depthprog : NULL;
     Q_strncpyz(sunname, name, sizeof(sunname));
     ++sunlookups;
     return sunvariant.vert ? &sunvariant : NULL;
 }
-void Shader_ReleaseGeneric(program_t *prog) { assert(prog == &sunvariant || prog == &sky || prog == &flakes || prog==&sprite || prog==&twice || prog==&motes); }
+void Shader_ReleaseGeneric(program_t *prog) { assert(prog == &sunvariant || prog == &sky || prog == &flakes || prog==&sprite || prog==&twice || prog==&motes || prog==&depthprog); }
 #undef qrenderer
 #define qrenderer QR_VULKAN
 #undef Sys_IsMainThread
@@ -150,15 +189,17 @@ static qboolean custom_projection(void)
 static unsigned creates, binds, private_caches;
 static jmp_buf fatal;
 static VkResult status;
-static VkResult BE_CreatePipeline(program_t *p, unsigned int flags, unsigned int bits, unsigned int perm, VkPipeline *out, qboolean quiet, VkPipelineCache cache)
+static VkResult BE_CreatePipeline(program_t *p, unsigned int flags, unsigned int bits, unsigned int perm, VkPipeline *out, qboolean quiet, VkPipelineCache cache, cvar_t *const *cvars)
 {
     assert(p && p->vert && p->frag);
+    assert(!quiet || cvars);  // a worker never looks cvars up itself
     (void)flags; (void)bits; (void)perm; (void)quiet;
     if (cache) ++private_caches;
     ++creates;
     *out = status ? VK_NULL_HANDLE : (VkPipeline)(uintptr_t)creates;
     return status;
 }
+static unsigned int vk_latecompiles;
 ''' + section('#define PERMUTATION_BEM_VR', '#undef BE_Init') + section(
     'static int BE_PipelineRenderPass(', '// quiet: a warm-up worker thread.') + section(
     'static struct pipeline_s *BE_AddPipeline(', 'static void BE_SetupTextureDescriptor(') + section(
@@ -171,14 +212,43 @@ static qboolean sun_expected;
 static qboolean VKBE_WarmExpectsSun(void) { return sun_expected; }
 ''' + section('cvar_t vk_source_world_warm_threads', '#ifdef RTLIGHTS\nstatic qboolean VKBE_SourceSunOpaque(const batch_t *batch, const shader_t *shader, const program_t *program, unsigned int bits);') + r'''
 static int thread_starts;
+// P2479: defer_threads holds each helper until the test runs it (helper_run) or joins it, standing in for a helper
+// that is still compiling when the loading card goes; otherwise helpers run inline as they start.
+static int defer_threads;
+static struct helper { int (*func)(void *); void *args; int ran; } helpers[8];
+static int nhelpers;
+static void helper_run(struct helper *h)
+{
+    if (!h->ran) { h->ran = 1; h->func(h->args); }
+}
 void *Sys_CreateThread(char *name, int (*func)(void *), void *args, int priority, int stacksize)
 {
+    struct helper *h;
     (void)name; (void)priority; (void)stacksize;
     ++thread_starts;
-    func(args);  // run inline: the fixture's fake driver and clock are single-threaded
-    return (void *)1;
+    assert(nhelpers < 8);
+    h = &helpers[nhelpers++];
+    h->func = func; h->args = args; h->ran = 0;
+    if (!defer_threads)
+        helper_run(h);  // run inline: the fixture's fake driver and clock are single-threaded
+    return h;
 }
-void Sys_WaitOnThread(void *thread) { assert(thread); }
+static int joins;
+void Sys_WaitOnThread(void *thread)
+{
+    assert(thread);
+    ++joins;
+    helper_run(thread);
+    if (thread == &helpers[nhelpers - 1])
+        nhelpers = 0;   // reuse the slots once a warm-up's last helper is joined
+}
+// One lock, never taken twice: a nested take would deadlock the game.
+static int lockheld, mutexes;
+void *QDECL Sys_CreateMutex(void) { ++mutexes; return &lockheld; }
+qboolean QDECL Sys_LockMutex(void *m) { assert(m == &lockheld && !lockheld); lockheld = 1; return true; }
+qboolean QDECL Sys_UnlockMutex(void *m) { assert(m == &lockheld && lockheld); lockheld = 0; return true; }
+#undef Sys_Sleep
+#define Sys_Sleep(s) assert(!"a draw waited for a helper the fixture cannot run")
 static unsigned cache_creates, cache_merges, cache_destroys, cache_fail;
 static VKAPI_ATTR VkResult VKAPI_CALL mock_create_cache(VkDevice d, const VkPipelineCacheCreateInfo *ci, const VkAllocationCallbacks *a, VkPipelineCache *out)
 {
@@ -207,6 +277,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL mock_cache_data(VkDevice d, VkPipelineCach
     return VK_SUCCESS;
 }
 PFN_vkGetPipelineCacheData vkGetPipelineCacheData = mock_cache_data;
+static unsigned pipeline_destroys;
+static VKAPI_ATTR void VKAPI_CALL mock_destroy_pipeline(VkDevice d, VkPipeline pl, const VkAllocationCallbacks *a)
+{
+    (void)d; (void)a; assert(pl); pipeline_destroys++;
+}
+PFN_vkDestroyPipeline vkDestroyPipeline = mock_destroy_pipeline;
 char *VK_VKErrorToString(VkResult err) { (void)err; return "error"; }
 ''' + section('static int VKBE_WarmSourcePipeline(', '#ifdef RTLIGHTS\n// VKBE_RecordSourceSun') + section(
     '// Like GL prediction', '\n#ifdef RTLIGHTS\nstatic qboolean VKBE_SourceSunOpaque(const batch_t *batch, const shader_t *shader, const program_t *program, unsigned int bits)\n{') + r'''
@@ -255,11 +331,11 @@ int main(void)
     image.status = TEX_LOADED;
     shaderstate.rc.activepipeline = (VkPipeline)1234;
     status = VK_ERROR_OUT_OF_DEVICE_MEMORY;
-    assert(VKBE_WarmSourceBatch(&batch, target, SHADER_CULL_FLIP, true, false, false) == -1);
+    assert(VKBE_WarmSourceBatch(&batch, target, SHADER_CULL_FLIP, true, false, false, false) == -1);
     assert(!p.pipelines && creates == 1 && !binds && shaderstate.rc.activepipeline == (VkPipeline)1234);
     status = VK_SUCCESS;
-    assert(VKBE_WarmSourceBatch(&batch, target, SHADER_CULL_FLIP, true, false, false) == 1);
-    assert(!VKBE_WarmSourceBatch(&batch, target, SHADER_CULL_FLIP, true, false, false));
+    assert(VKBE_WarmSourceBatch(&batch, target, SHADER_CULL_FLIP, true, false, false, false) == 1);
+    assert(!VKBE_WarmSourceBatch(&batch, target, SHADER_CULL_FLIP, true, false, false, false));
     assert(creates == 2 && !binds && shaderstate.rc.activepipeline == (VkPipeline)1234);
     assert(BE_FindPipeline(&p, SHADER_CULL_BACK, bits, target | perm) == p.pipelines);
     scene.flipcull = SHADER_CULL_FLIP;
@@ -276,22 +352,22 @@ int main(void)
     assert(!BE_FindPipeline(&p, SHADER_CULL_FRONT, bits, target | perm));
     s.materialnofog = true;
     r_reflectcube.ival = 0;
-    assert(VKBE_WarmSourceBatch(&batch, 0, 0, true, false, false) == 1);
+    assert(VKBE_WarmSourceBatch(&batch, 0, 0, true, false, false, false) == 1);
     assert(BE_FindPipeline(&p, SHADER_CULL_FRONT, bits, PERMUTATION_BUMPMAP));
     s.passes[0].shaderbits |= SBITS_SRCBLEND_SRC_ALPHA;
-    assert(!VKBE_WarmSourceBatch(&batch, target, 0, false, false, false));
+    assert(!VKBE_WarmSourceBatch(&batch, target, 0, false, false, false, false));
     s.passes[0].shaderbits = bits;
     p.name = "vmt/lightmapped_propsun";
-    assert(!VKBE_WarmSourceBatch(&batch, target, 0, false, false, false));
+    assert(!VKBE_WarmSourceBatch(&batch, target, 0, false, false, false, false));
     p.name = "vmt/unlit";
     p.stockvkprogram = false;
-    assert(!VKBE_WarmSourceBatch(&batch, target, 0, false, false, false));
+    assert(!VKBE_WarmSourceBatch(&batch, target, 0, false, false, false, false));
     p.stockvkprogram = true;
     clear();
     status = VK_ERROR_DEVICE_LOST;
     if (!setjmp(fatal))
     {
-        VKBE_WarmSourceBatch(&batch, target, 0, true, false, false);
+        VKBE_WarmSourceBatch(&batch, target, 0, true, false, false, false);
         assert(!"device loss must not be swallowed");
     }
     assert(!p.pipelines && binds == 1 && creates == 4);
@@ -472,7 +548,7 @@ int main(void)
     finishes = cards;  // Sys_Error never returns in the game; the fixture's longjmp skipped the card's end
     assert(creates == 28 && !p.pipelines && !vkwarm.job);
     status = VK_SUCCESS;
-    assert(VKBE_WarmSourceBatch(&batch, target, 0, false, false, false) == 1 && p.pipelines);
+    assert(VKBE_WarmSourceBatch(&batch, target, 0, false, false, false, false) == 1 && p.pipelines);
     clear();
     // A world with water: the water program in the main view, then the plain-target reflection (flipped
     // culling) and refraction views of the world's materials; water is not warmed into its own capture.
@@ -638,19 +714,19 @@ int main(void)
         t.bump = &image;
         unsigned int brush = fade | SBITS_MISC_FULLRATE;
         unsigned int fogkey = target | PERMUTATION_FOG | PERMUTATION_BUMPMAP;
-        assert(VKBE_WarmSourceBatch(&batch, target, 0, true, false, false) == 2);
-        assert(!VKBE_WarmSourceBatch(&batch, target, 0, true, false, false));
+        assert(VKBE_WarmSourceBatch(&batch, target, 0, true, false, false, false) == 2);
+        assert(!VKBE_WarmSourceBatch(&batch, target, 0, true, false, false, false));
         assert(BE_FindPipeline(&p, SHADER_CULL_FRONT, brush, fogkey));
         assert(BE_FindPipeline(&p, SHADER_CULL_FRONT, bits | SBITS_MISC_FULLRATE, fogkey | PERMUTATION_SOURCE_CUTOUT_COVERAGE));
         assert(!BE_FindPipeline(&p, SHADER_CULL_FRONT, brush, fogkey | PERMUTATION_SOURCE_LINEAR_BLEND));
         t.bump = NULL;
-        assert(VKBE_WarmSourceBatch(&batch, target, 0, true, false, false) == 2);
+        assert(VKBE_WarmSourceBatch(&batch, target, 0, true, false, false, false) == 2);
         assert(BE_FindPipeline(&p, SHADER_CULL_FRONT, brush, target | PERMUTATION_FOG));
         clear();
-        assert(VKBE_WarmSourceBatch(&batch, 0, SHADER_CULL_FLIP, true, false, true) == 1);
-        assert(VKBE_WarmSourceBatch(&batch, target, 0, false, false, false) == 1);
+        assert(VKBE_WarmSourceBatch(&batch, 0, SHADER_CULL_FLIP, true, false, true, false) == 1);
+        assert(VKBE_WarmSourceBatch(&batch, target, 0, false, false, false, false) == 1);
         p.name = "vmt/lightmapped#ENVTINT=0.5";
-        assert(VKBE_WarmSourceBatch(&batch, target, 0, true, false, false) == 1);
+        assert(VKBE_WarmSourceBatch(&batch, target, 0, true, false, false, false) == 1);
         assert(!BE_FindPipeline(&p, SHADER_CULL_FRONT, brush, target | PERMUTATION_FOG));
         puts("PASS: fogged brush fades, bumped and plain, no capture/clear/specialized fanout");
         clear();
@@ -698,6 +774,399 @@ int main(void)
         batch.next = NULL;
         r_reflectmultisample.ival = 0;
         clear();
+    }
+    {   // FTESurf Patch 2479: programs, cvars, brush entities, the main view's sky.
+        assert(VKBE_WarmBatchProgram("vmt/animated#MASK=0.5", false) && VKBE_WarmBatchProgram("vmt/unlitreflect#BASE", true));
+        assert(VKBE_WarmBatchProgram("vmt/lmreflect", true) && VKBE_WarmBatchProgram("vmt/water#DEPTH", false));
+        assert(!VKBE_WarmBatchProgram("vmt/water#DEPTH", true) && !VKBE_WarmBatchProgram("vmt/vertexlit", false));
+        assert(!VKBE_WarmBatchProgram("vmt/animatedx", false) && !VKBE_WarmBatchProgram("vmt/lightmapped_propsun", false));
+        assert(VKBE_WarmBatchProgram("vmt/imposter#NOFOG", true) && VKBE_WarmBatchProgram("vmt/emissive", false));
+        assert(VKBE_WarmBatchProgram("vmt/waterbudget#X", false) && !VKBE_WarmBatchProgram("vmt/waterbudget#X", true));
+        assert(VKBE_WarmBatchProgram("vmt/watersheet", false) && !VKBE_WarmBatchProgram("vmt/watersheet", true));
+        {   // Specialisation cvars in BE_CreatePipeline's order: blob constants skipped, a missing cvar kept as NULL.
+            static unsigned char blob[1024];
+            static const struct { unsigned id; char type; int size; const char *name; } e[] = {
+                {16, 'B', 1, "linearblend"}, {17, 'f', 1, "test_cva"}, {18, 'i', 1, "nosuch"}, {19, 'v', 3, "test_cvb"}};
+            program_t cp = {0};
+            cvar_t *out[VK_WARM_CVARS];
+            size_t n = 0;
+            unsigned int i;
+            for (i = 0; i < 4 + VK_WARM_CVARS; i++)
+            {
+                unsigned id = i < 4 ? e[i].id : 40 + i;
+                const char *name = i < 4 ? e[i].name : "test_cva";
+                int size = i < 4 ? e[i].size : 1;
+                blob[n] = id >> 8; blob[n+1] = id; blob[n+2] = i < 4 ? e[i].type : 'f'; blob[n+3] = '0' + size;
+                strcpy((char *)blob + n + 4, name);
+                n += 4 + strlen(name) + 1;
+                memset(blob + n, 0, 4 * size);
+                n += 4 * size;
+                if (i == 3)
+                {
+                    cp.cvardata = blob;
+                    cp.cvardatasize = n;
+                    memset(out, 0xff, sizeof(out));
+                    assert(VKBE_WarmResolveCvars(&cp, out));
+                    assert(out[0] == &test_cva && out[1] == NULL && out[2] == &test_cvb);
+                }
+            }
+            cp.cvardatasize = n;  // 3 + 16 lookups: more than a job holds, so not queued
+            assert(!VKBE_WarmResolveCvars(&cp, out));
+            cp.cvardata = NULL; cp.cvardatasize = 0;
+            assert(VKBE_WarmResolveCvars(&cp, out));
+        }
+        {   // A brush entity's own batch (surf_tendies' *12/*70/*72/*162): its key, no sun variant; a fade or additive
+            // blend from its baseline or the packet just read; the plain shared program faded regardless.
+            static model_t sub;
+            static shader_t bs;
+            static program_t bp;
+            batch_t bb = {0};
+            entity_state_t base[3] = {{0}};
+            packet_entities_t pk = {0};
+            unsigned int before;
+            int looks = sunlookups;
+            const unsigned int bfade = SBITS_SRCBLEND_SRC_ALPHA | SBITS_DSTBLEND_ONE_MINUS_SRC_ALPHA;
+            const unsigned int badd = SBITS_SRCBLEND_SRC_ALPHA | SBITS_DSTBLEND_ONE;
+            bp = p; bp.pipelines = NULL; bp.name = "vmt/lightmapped#SCROLL=1"; bp.supportedpermutations = 0;
+            bp.sourcecutoutcoverage = bp.sourcelinearblend = false;
+            bs = s; bs.remapto = bb.shader = &bs; bs.passes[0].prog = &bp; bs.prog = NULL; bs.flags = SHADER_CULL_FRONT;
+            bs.passes[0].shaderbits = SBITS_MISC_DEPTHWRITE; bs.materialnofog = true;
+            sub.submodelof = &world; sub.loadstate = MLS_LOADED; sub.batches[SHADER_SORT_OPAQUE] = &bb;
+            memset(world.batches, 0, sizeof(world.batches));
+            cl.model_precache[2] = &sub;
+            cl.fog[FOGTYPE_AIR].density = 0;
+            r_numshaders = 0;
+            sky.vert = depthprog.vert = NULL;
+            sun_expected = true;
+            vk_source_world_warm.ival = 1;
+            vk_source_world_warm_threads.ival = 0;
+            r_mapready_predict.value = 10;
+            before = creates;
+            VKBE_SourceWorldMapActive();
+            assert(creates == before + 1 && sunlookups == looks);
+            assert(BE_FindPipeline(&bp, SHADER_CULL_FRONT, SBITS_MISC_DEPTHWRITE, target) && !bp.pipelines->next);
+            free(bp.pipelines); bp.pipelines = NULL;
+            base[1].modelindex = 2; base[1].trans = 100;
+            base[2].modelindex = 2; base[2].trans = 255; base[2].effects = NQEF_ADDITIVE;
+            base[0].modelindex = MAX_PRECACHE_MODELS; base[0].trans = 1;  // out of range: ignored
+            cl_baselines = base; cl_baselines_count = 3;
+            before = creates;
+            VKBE_SourceWorldMapActive();
+            assert(creates == before + 3);
+            assert(BE_FindPipeline(&bp, SHADER_CULL_FRONT, bfade, target));
+            assert(!BE_FindPipeline(&bp, SHADER_CULL_FRONT, bfade, target | PERMUTATION_SOURCE_LINEAR_BLEND));
+            assert(BE_FindPipeline(&bp, SHADER_CULL_FRONT, badd, target));
+            while (bp.pipelines) { struct pipeline_s *nx = bp.pipelines->next; free(bp.pipelines); bp.pipelines = nx; }
+            cl_baselines_count = 0;
+            pk.num_entities = 1; pk.entities = &base[1];
+            cl.currentpackentities = &pk;
+            before = creates;
+            VKBE_SourceWorldMapActive();
+            assert(creates == before + 2 && BE_FindPipeline(&bp, SHADER_CULL_FRONT, bfade, target));
+            while (bp.pipelines) { struct pipeline_s *nx = bp.pipelines->next; free(bp.pipelines); bp.pipelines = nx; }
+            cl.currentpackentities = NULL;
+            bp.name = "vmt/lightmapped";
+            before = creates;
+            VKBE_SourceWorldMapActive();
+            assert(creates == before + 2 && BE_FindPipeline(&bp, SHADER_CULL_FRONT, bfade, target) && sunlookups == looks);
+            while (bp.pipelines) { struct pipeline_s *nx = bp.pipelines->next; free(bp.pipelines); bp.pipelines = nx; }
+            // An authored blend keeps its own bits under a fade; only another world's or an unloaded model is skipped.
+            bs.passes[0].shaderbits = bfade;
+            bp.name = "vmt/lightmapped#SCROLL=1";
+            cl_baselines_count = 3;
+            before = creates;
+            VKBE_SourceWorldMapActive();
+            assert(creates == before + 2 && BE_FindPipeline(&bp, SHADER_CULL_FRONT, bfade, target) && BE_FindPipeline(&bp, SHADER_CULL_FRONT, badd, target));
+            while (bp.pipelines) { struct pipeline_s *nx = bp.pipelines->next; free(bp.pipelines); bp.pipelines = nx; }
+            sub.loadstate = MLS_LOADING;
+            before = creates;
+            VKBE_SourceWorldMapActive();
+            sub.loadstate = MLS_LOADED;
+            sub.submodelof = &sub;
+            VKBE_SourceWorldMapActive();
+            assert(creates == before && !bp.pipelines);
+            cl.model_precache[2] = NULL; cl_baselines = NULL; cl_baselines_count = 0;
+            sun_expected = false;
+        }
+        {   // A fogged spawn with the player's vbsp_fog 0 is played clear (surf_olivia): the loaded props get clear keys,
+            // the world keeps its fog key as an alternate. With fog on, the props get the fog key as before.
+            static shader_t ps, bs;
+            static program_t pp, bp;
+            batch_t bb = {0};
+            shader_t *one[] = {&ps};
+            unsigned int before;
+            const unsigned int vbits = SBITS_MISC_DEPTHWRITE;
+            pp = p; pp.pipelines = NULL; pp.name = "vmt/vertexlit"; pp.supportedpermutations = PERMUTATION_FOG;
+            pp.sourcecutoutcoverage = pp.sourcelinearblend = false;
+            ps = s; ps.remapto = &ps; ps.prog = NULL; ps.passes[0].prog = &pp; ps.uses = 2; ps.flags = SHADER_CULL_FRONT;
+            ps.passes[0].shaderbits = vbits; ps.materialnofog = false; ps.defaulttextures = &t;
+            texnums_t saved = t;
+            program_t *emu0 = shaderstate.programfixedemu[0], *emu1 = shaderstate.programfixedemu[1];
+            int progless = r_fog_progless.ival;
+            void *sv = sprite.vert, *tv = twice.vert, *mv = motes.vert;
+            shaderstate.programfixedemu[0] = shaderstate.programfixedemu[1] = NULL;  // only this case's keys
+            r_fog_progless.ival = 0;
+            sprite.vert = twice.vert = motes.vert = NULL;
+            t.bump = t.reflectcube = t.fullbright = NULL;
+            r_shaders = one; r_numshaders = 1;
+            bp = pp; bp.name = "vmt/lightmapped";
+            bs = ps; bs.remapto = bb.shader = &bs; bs.passes[0].prog = &bp; bs.uses = 1;
+            memset(world.batches, 0, sizeof(world.batches));
+            world.batches[SHADER_SORT_OPAQUE] = &bb;
+            bb.ent = &r_worldentity;
+            cl.fog[FOGTYPE_AIR].density = 0.5f;
+            sun_expected = false;
+            vk_source_world_warm.ival = 1;
+            r_mapready_predict.value = 10;
+            mapfog_registered = 1; mapfog.value = 0;
+            before = creates;
+            VKBE_SourceWorldMapActive();
+            assert(BE_FindPipeline(&pp, SHADER_CULL_FRONT, vbits, target) && !BE_FindPipeline(&pp, SHADER_CULL_FRONT, vbits, target | PERMUTATION_FOG));
+            assert(BE_FindPipeline(&bp, SHADER_CULL_FRONT, SBITS_MISC_DEPTHWRITE, target));
+            assert(BE_FindPipeline(&bp, SHADER_CULL_FRONT, SBITS_MISC_DEPTHWRITE, target | PERMUTATION_FOG));
+            assert(bp.pipelines->permu == target);  // the clear key first
+            // the fogged alternate also brings the existing fogged brush fade of the plain shared world material
+            assert(BE_FindPipeline(&bp, SHADER_CULL_FRONT, SBITS_SRCBLEND_SRC_ALPHA | SBITS_DSTBLEND_ONE_MINUS_SRC_ALPHA, target | PERMUTATION_FOG));
+            assert(creates == before + 4);
+            while (bp.pipelines) { struct pipeline_s *nx = bp.pipelines->next; free(bp.pipelines); bp.pipelines = nx; }
+            while (pp.pipelines) { struct pipeline_s *nx = pp.pipelines->next; free(pp.pipelines); pp.pipelines = nx; }
+            mapfog.value = 1;
+            VKBE_SourceWorldMapActive();
+            assert(BE_FindPipeline(&pp, SHADER_CULL_FRONT, vbits, target | PERMUTATION_FOG) && !BE_FindPipeline(&pp, SHADER_CULL_FRONT, vbits, target));
+            while (bp.pipelines) { struct pipeline_s *nx = bp.pipelines->next; free(bp.pipelines); bp.pipelines = nx; }
+            while (pp.pipelines) { struct pipeline_s *nx = pp.pipelines->next; free(pp.pipelines); pp.pipelines = nx; }
+            mapfog_registered = 0;
+            cl.fog[FOGTYPE_AIR].density = 0;
+            r_numshaders = 0;
+            memset(world.batches, 0, sizeof(world.batches));
+            t = saved;
+            shaderstate.programfixedemu[0] = emu0; shaderstate.programfixedemu[1] = emu1;
+            r_fog_progless.ival = progless;
+            sprite.vert = sv; twice.vert = tv; motes.vert = mv;
+        }
+        {   // Light glows: an additive unlit material also gets the forced additive key; other blends do not.
+            // A progless batch draws each pass with the stand-in program (flat for a constant pass colour).
+            static shader_t gs;
+            static program_t gp, emu, emuflat;
+            batch_t gb = {0};
+            program_t *e0 = shaderstate.programfixedemu[0], *e1 = shaderstate.programfixedemu[1];
+            unsigned int before = creates;
+            const unsigned int add = SBITS_SRCBLEND_SRC_ALPHA | SBITS_DSTBLEND_ONE;
+            gp = p; gp.pipelines = NULL; gp.name = "vmt/unlit#ADDITIVE#VERTEXCOL#VERTEXALPHA"; gp.supportedpermutations = 0;
+            gp.sourcecutoutcoverage = gp.sourcelinearblend = false;
+            gs = s; gs.remapto = gb.shader = &gs; gs.prog = NULL; gs.passes[0].prog = &gp; gs.uses = 1; gs.flags = SHADER_CULL_FRONT;
+            gs.materialnofog = true; gs.numpasses = 1;
+            gs.passes[0].shaderbits = SBITS_SRCBLEND_ONE | SBITS_DSTBLEND_ONE;
+            assert(VKBE_WarmSourceMaterial(&gs, target, 0, false) == 2);
+            assert(BE_FindPipeline(&gp, SHADER_CULL_FRONT, SBITS_SRCBLEND_ONE | SBITS_DSTBLEND_ONE, target));
+            assert(BE_FindPipeline(&gp, SHADER_CULL_FRONT, add, target));
+            while (gp.pipelines) { struct pipeline_s *nx = gp.pipelines->next; free(gp.pipelines); gp.pipelines = nx; }
+            gs.passes[0].shaderbits = SBITS_SRCBLEND_SRC_ALPHA | SBITS_DSTBLEND_ONE_MINUS_SRC_ALPHA;
+            assert(VKBE_WarmSourceMaterial(&gs, target, 0, false) == 1);
+            while (gp.pipelines) { struct pipeline_s *nx = gp.pipelines->next; free(gp.pipelines); gp.pipelines = nx; }
+            emu = emuflat = p; emu.pipelines = emuflat.pipelines = NULL;
+            shaderstate.programfixedemu[0] = &emu; shaderstate.programfixedemu[1] = &emuflat;
+            gs.passes[0].prog = NULL; gs.numpasses = 2;
+            gs.passes[0].shaderbits = SBITS_MISC_FULLRATE | SBITS_SRCBLEND_DST_COLOR | SBITS_DSTBLEND_SRC_COLOR;
+            gs.passes[0].flags = SHADER_PASS_NOCOLORARRAY;
+            gs.passes[1] = gs.passes[0]; gs.passes[1].flags = 0; gs.passes[1].shaderbits = SBITS_MISC_FULLRATE | add;
+            gs.materialnofog = false;
+            assert(VKBE_WarmProglessBatch(&gb, target, 0, true) == 2);
+            assert(BE_FindPipeline(&emuflat, SHADER_CULL_FRONT, gs.passes[0].shaderbits, target | PERMUTATION_FOG) && !emuflat.pipelines->next);
+            assert(BE_FindPipeline(&emu, SHADER_CULL_FRONT, gs.passes[1].shaderbits, target | PERMUTATION_FOG) && !emu.pipelines->next);
+            gs.prog = &gp;  // a shader program: not progless
+            assert(!VKBE_WarmProglessBatch(&gb, target, 0, true));
+            free(emu.pipelines); free(emuflat.pipelines);
+            shaderstate.programfixedemu[0] = e0; shaderstate.programfixedemu[1] = e1;
+            assert(creates == before + 5);
+        }
+        {   // The main view's sky faces and the sky's depth mask, not only the captures'.
+            unsigned int scanned = 0, before = creates;
+            const unsigned int full = SBITS_MISC_FULLRATE;
+            sky = depthprog = p;
+            sky.pipelines = depthprog.pipelines = NULL;
+            r_numshaders = 0;
+            r_halfrate.ival = 0;
+            VKBE_WarmVisibleMaterials(target, 0, false, false, 0, false, &scanned);
+            assert(creates == before + 2 && BE_FindPipeline(&sky, 0, full, target));
+            assert(BE_FindPipeline(&depthprog, SHADER_CULL_FRONT, full | SBITS_MISC_DEPTHWRITE | SBITS_MASK_BITS, target));
+            free(sky.pipelines); free(depthprog.pipelines);
+            sky.pipelines = depthprog.pipelines = NULL;
+            sky.vert = depthprog.vert = NULL;
+        }
+        {   // The queue's duplicate check (a hash over the key): every distinct key once, up to the cap, and a stale
+            // table from the last queue neither drops a new key nor admits a duplicate.
+            static struct vk_warmjob jobs[VK_WARM_JOBS];
+            static program_t hp[3];
+            unsigned int i, n = 0, round, c0 = creates;
+            for (i = 0; i < 3; i++) { hp[i] = p; hp[i].pipelines = NULL; hp[i].supportedpermutations = ~0u; hp[i].sourcecutoutcoverage = false; hp[i].cvardata = NULL; hp[i].cvardatasize = 0; }
+            for (round = 0; round < 2; round++)
+            {
+                vkwarm.job = jobs; vkwarm.count = 0;
+                for (i = 0; i < VK_WARM_JOBS + 40; i++)
+                {   // distinct keys: program, cull, blend bits and permutation all vary
+                    program_t *kp = &hp[i % 3];
+                    unsigned int fl = (i & 1) ? SHADER_CULL_FRONT : SHADER_CULL_BACK, bi = SBITS_MISC_DEPTHWRITE | ((i >> 1) & 7) << 12, pe = (i >> 4) & 0x7ff;
+                    int r = VKBE_WarmSourcePipeline(kp, fl, bi, pe, target, false);
+                    assert(r == (i < VK_WARM_JOBS));
+                    assert(!VKBE_WarmSourcePipeline(kp, fl, bi, pe, target, false));  // a repeat is never queued
+                    n += r;
+                }
+                assert(vkwarm.count == VK_WARM_JOBS);
+                for (i = 0; i < vkwarm.count; i++)
+                    assert(jobs[i].state == VKWARM_PENDING && !jobs[i].p->pipelines);
+            }
+            assert(n == 2 * VK_WARM_JOBS && creates == c0);  // queued only: nothing compiled
+            vkwarm.job = NULL; vkwarm.count = 0;
+        }
+        puts("PASS: P2479 brush entity batches and fades, added programs, ordered cvars, main-view sky");
+    }
+    {   // FTESurf Patch 2479: the queue carries on after the loading card. Helpers are held (deferred) to stand in for
+        // ones still compiling when the main thread's deadline passes.
+        unsigned int before, bymain, k, i, merges, destroys, n;
+        world.batches[SHADER_SORT_OPAQUE] = &batch;
+        batch.next = NULL;
+        sprite.vert = twice.vert = motes.vert = NULL;  // the four world keys only
+        shaderstate.programfixedemu[0] = shaderstate.programfixedemu[1] = NULL;
+        r_fog_progless.ival = 0;
+        s.remapto = batch.shader = &s; s.prog = NULL; s.passes[0].prog = &p; s.flags = SHADER_CULL_FRONT;
+        s.passes[0].shaderbits = SBITS_MISC_DEPTHWRITE; s.materialnofog = false; s.sort = SHADER_SORT_OPAQUE;
+        p.name = "vmt/lightmapped#ENVTINT=0.5";
+        p.supportedpermutations = PERMUTATION_FOG | PERMUTATION_BUMPMAP;
+        sunvariant = p;
+        sunvariant.pipelines = NULL;
+        batch.ent = &r_worldentity;
+        r_numshaders = 0;
+        cl.fog[FOGTYPE_AIR].density = 0.5f;
+        sun_expected = true;
+        vk_source_world_warm.ival = 1;
+        vk_source_world_warm_threads.ival = 4;
+        vk_source_world_warm_late.ival = 1;
+        defer_threads = 1;
+        vk.pipelinecache = (VkPipelineCache)(uintptr_t)999;
+        r_mapready_predict.value = 3;  // the fake clock: queueing, then two of the four keys before the deadline
+        before = creates; merges = cache_merges; destroys = cache_destroys; joins = 0;
+        VKBE_SourceWorldMapActive();
+        bymain = creates - before;
+        printf("background: %u queued, %u by the main thread\n", vkwarm.count, bymain);
+        assert(vkwarm.background && vkwarm.job && vkwarm.count == 4 && nhelpers == 3 && !joins && !lockheld);
+        assert(bymain == 2 && vkwarm.alive == 3 && cache_merges == merges);
+        for (i = n = 0; i < vkwarm.count; i++)
+            n += vkwarm.job[i].state == VKWARM_DONE;
+        assert(n == bymain);  // linked before the card went
+        // A draw needs a key no helper started: it takes it (the caller compiles it, as before); no helper does.
+        for (k = 0; k < vkwarm.count && vkwarm.job[k].state != VKWARM_PENDING; k++)
+            ;
+        assert(k < vkwarm.count);
+        {
+            struct vk_warmjob tk = vkwarm.job[k];
+            assert(!VKBE_WarmTake(tk.p, tk.flags, tk.bits, tk.perm) && vkwarm.job[k].state == VKWARM_DONE && vkwarm.bgtaken == 1);
+            assert(creates == before + bymain && !BE_FindPipeline(tk.p, tk.flags, tk.bits, tk.perm));
+        }
+        // A helper carries on past the deadline: everything else, after the loading card.
+        helper_run(&helpers[0]);
+        assert(creates == before + 3 && !lockheld);
+        for (i = n = 0; i < vkwarm.count; i++)
+            if (vkwarm.job[i].state == VKWARM_BUILT)
+            {
+                assert(vkwarm.job[i].late);
+                n++;
+            }
+        assert(n == 3 - bymain);
+        // A draw links a built key at once; the frame's poll links the rest, and keeps the queue while helpers live.
+        for (k = 0; k < vkwarm.count && vkwarm.job[k].state != VKWARM_BUILT; k++)
+            ;
+        assert(k < vkwarm.count);
+        {
+            struct vk_warmjob bk = vkwarm.job[k];
+            struct pipeline_s *got = VKBE_WarmTake(bk.p, bk.flags, bk.bits, bk.perm);
+            assert(got && got == BE_FindPipeline(bk.p, bk.flags, bk.bits, bk.perm) && got->pipeline == bk.handle);
+        }
+        VKBE_WarmPoll();
+        assert(vkwarm.background && vkwarm.alive == 2);
+        for (i = 0; i < vkwarm.count; i++)
+            assert(vkwarm.job[i].state == VKWARM_DONE);
+        helper_run(&helpers[1]);
+        helper_run(&helpers[2]);
+        assert(creates == before + 3 && vkwarm.alive == 0);
+        VKBE_WarmPoll();  // all returned: joined, queue freed; the caches wait for the next loading card
+        assert(!vkwarm.background && !vkwarm.job && joins == 3 && cache_merges == merges && !lockheld);
+        for (n = 0, i = 0; i < 2; i++)
+        {
+            struct pipeline_s *pl;
+            for (pl = i ? sunvariant.pipelines : p.pipelines; pl; pl = pl->next)
+                n++;
+        }
+        assert(n == 3);  // each key built once; the taken one is the draw's to compile
+        VKBE_WarmFinish(true);
+        assert(cache_merges == merges + 3 && cache_destroys == destroys + 3);
+        VKBE_WarmFinish(true);
+        assert(cache_merges == merges + 3);
+        while (sunvariant.pipelines) { struct pipeline_s *nx = sunvariant.pipelines->next; free(sunvariant.pipelines); sunvariant.pipelines = nx; }
+        clear();
+        // A program deleted mid-way (shaders are released and replaced in ordinary play): only its own keys go.
+        // Its built key is linked to it (the deferred delete destroys it), its unstarted one is dropped; the
+        // other program's keys keep compiling.
+        before = creates; joins = 0;
+        VKBE_SourceWorldMapActive();
+        bymain = creates - before;
+        assert(vkwarm.background && bymain == 2);
+        {
+            unsigned int mine = 0, theirs = 0, built = 0;
+            for (i = 0; i < vkwarm.count; i++)
+                if (vkwarm.job[i].state == VKWARM_PENDING)
+                    (vkwarm.job[i].p == &sunvariant ? &mine : &theirs)[0]++;
+            assert(mine && !theirs);  // the main thread took the plain keys; both sun keys wait
+            VKBE_WarmForget(&p);      // nothing of p's is queued any more: no change
+            assert(vkwarm.background && creates == before + 2);
+            VKBE_WarmForget(&sunvariant);
+            for (i = 0; i < vkwarm.count; i++)
+            {
+                assert(vkwarm.job[i].state == VKWARM_DONE);
+                built += vkwarm.job[i].p == &sunvariant && vkwarm.job[i].handle;
+            }
+            assert(!built && vkwarm.background && !lockheld);
+            helper_run(&helpers[0]);  // nothing left for it
+            assert(creates == before + 2);
+        }
+        helper_run(&helpers[1]); helper_run(&helpers[2]);
+        VKBE_WarmPoll();
+        assert(!vkwarm.background && !vkwarm.job && !sunvariant.pipelines);
+        VKBE_WarmFinish(true);
+        clear();
+        // A shader reload or new passes mid-way: the finish stops the helpers before their next key and links what
+        // they built; nothing is compiled after it, and the next card merges their caches.
+        before = creates; merges = cache_merges; joins = 0;
+        VKBE_SourceWorldMapActive();
+        bymain = creates - before;
+        assert(vkwarm.background && bymain < 4);
+        VKBE_WarmFinish(false);
+        assert(!vkwarm.background && !vkwarm.job && joins == 3 && creates == before + bymain && cache_merges == merges);
+        VKBE_SourceWorldMapActive();  // the next map's card merges the last one's caches first
+        assert(cache_merges >= merges + 3);
+        VKBE_WarmFinish(true);
+        while (sunvariant.pipelines) { struct pipeline_s *nx = sunvariant.pipelines->next; free(sunvariant.pipelines); sunvariant.pipelines = nx; }
+        clear();
+        // Nothing left at the deadline: joined at the card as before, no background.
+        r_mapready_predict.value = 10;
+        before = creates; joins = 0;
+        VKBE_SourceWorldMapActive();
+        assert(!vkwarm.background && !vkwarm.job && joins == 3 && creates == before + 4);
+        while (sunvariant.pipelines) { struct pipeline_s *nx = sunvariant.pipelines->next; free(sunvariant.pipelines); sunvariant.pipelines = nx; }
+        clear();
+        r_mapready_predict.value = 3;
+        // Switched off: helpers stop at the deadline as before, and nothing outlives the card.
+        vk_source_world_warm_late.ival = 0;
+        before = creates; joins = 0;
+        VKBE_SourceWorldMapActive();
+        assert(!vkwarm.background && !vkwarm.job && joins == 3 && creates - before < 4);
+        while (sunvariant.pipelines) { struct pipeline_s *nx = sunvariant.pipelines->next; free(sunvariant.pipelines); sunvariant.pipelines = nx; }
+        clear();
+        defer_threads = 0;
+        vk_source_world_warm_threads.ival = 0;
+        cl.fog[FOGTYPE_AIR].density = 0;
+        sun_expected = false;
+        puts("PASS: P2479 helpers carry on after the card, draws take or link queued keys, each key built once, caches merged behind a card");
     }
     puts("PASS: clear, then fog if the map starts fogged, then sun variants, only for opaque world lightmapped/transition");
     puts("PASS: water maps add plain-target reflection (flipped) and refraction views, and the water program");

@@ -487,6 +487,13 @@ static void R_Spikes_Sample(void)
 	if (qrenderer == QR_OPENGL)
 		R_MapReadyLate(&compiles, &images);
 #endif
+#ifdef VKQUAKE
+	if (qrenderer == QR_VULKAN)
+	{	//FTESurf Patch 2479: Vulkan's draw-time pipeline compiles (images stay uncounted there)
+		unsigned int VKBE_LateCompiles(void);
+		compiles = VKBE_LateCompiles();
+	}
+#endif
 	for (i = 1; i < R_MAX_RECURSE; i++)
 		views += r_vs_views[i];
 	if (!spk.on)

@@ -52,11 +52,12 @@ void VK_RegisterVulkanCvars(void)
 	Cvar_Register (&vk_dualqueue,				VKRENDEREROPTIONS);
 	Cvar_Register (&vk_gpu_profile, VKRENDEREROPTIONS);
 	{
-		extern cvar_t vk_source_world_warm, vk_source_world_warm_threads, vk_opaquelist, vk_refract_swap;
+		extern cvar_t vk_source_world_warm, vk_source_world_warm_threads, vk_source_world_warm_late, vk_opaquelist, vk_refract_swap;
 		Cvar_Register(&vk_opaquelist, VKRENDEREROPTIONS);
 		Cvar_Register(&vk_refract_swap, VKRENDEREROPTIONS);	//FTESurf Patch 2460
 		Cvar_Register(&vk_source_world_warm, VKRENDEREROPTIONS);
 		Cvar_Register(&vk_source_world_warm_threads, VKRENDEREROPTIONS);
+		Cvar_Register(&vk_source_world_warm_late, VKRENDEREROPTIONS);	//FTESurf Patch 2479
 	}
 	Cvar_Register (&vk_draw_census, VKRENDEREROPTIONS);
 #ifdef RTLIGHTS
@@ -1072,14 +1073,19 @@ static qboolean VK_CreateSwapChain(void)
 
 	oldms = vk.multisamplebits;
 
-	vk.multisamplebits = VK_SAMPLE_COUNT_1_BIT;
-	if (vid_multisample.ival>1)
-	{
-		VkSampleCountFlags fl = vk.limits.framebufferColorSampleCounts & vk.limits.framebufferDepthSampleCounts;
-//		Con_Printf("Warning: vulkan multisample does not work with rtlights or render targets etc etc\n");
-		for (i = 1; i < 30; i++)
-			if ((fl & (1<<i)) && (1<<i) <= vid_multisample.ival)
-				vk.multisamplebits = (1<<i);
+	{	//FTESurf Patch 2479: the world warm-up's helpers read the sample count; assign it once, and stop them first if it changes
+		VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
+		if (vid_multisample.ival>1)
+		{
+			VkSampleCountFlags fl = vk.limits.framebufferColorSampleCounts & vk.limits.framebufferDepthSampleCounts;
+//			Con_Printf("Warning: vulkan multisample does not work with rtlights or render targets etc etc\n");
+			for (i = 1; i < 30; i++)
+				if ((fl & (1<<i)) && (1<<i) <= vid_multisample.ival)
+					samples = (1<<i);
+		}
+		if (samples != vk.multisamplebits)
+			VKBE_WarmFinish(false);
+		vk.multisamplebits = samples;
 	}
 
 	{
@@ -5059,6 +5065,8 @@ qboolean VK_SCR_GrabBackBuffer(void)
 	if (vk.frame)	//erk, we already have one...
 		return true;
 
+	VKBE_WarmPoll();	//FTESurf Patch 2479: link pipelines the world warm-up's helpers built since the last frame
+
 	vkph.waitstart = Sys_DoubleTime();	//FTESurf Patch 2204: this frame's wait for an image, for r_pipelinehud
 	RSpeedRemark();
 
@@ -5596,6 +5604,7 @@ qboolean	VK_SCR_UpdateScreen			(void)
 static void VK_DestroyRenderPasses(void)
 {
 	int i;
+	VKBE_WarmFinish(true);	//FTESurf Patch 2479: helpers compile against these passes; merge before vulkan.pcache is written
 	for (i = 0; i < countof(vk.renderpass); i++)
 	{
 		if (vk.renderpass[i] != VK_NULL_HANDLE)

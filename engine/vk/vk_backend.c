@@ -1270,6 +1270,9 @@ static void VKBE_ReallyDeleteProg(void *vprog)
 
 void VKBE_DeleteProg(program_t *prog)
 {
+	//FTESurf Patch 2479: no helper may still be compiling for it, and what they built for it goes with it
+	VKBE_WarmForget(prog);
+
 	//schedule the deletes when its safe to do so.
 	VK_AtFrameEnd(VKBE_ReallyDeleteProg, prog, sizeof(*prog));
 
@@ -2227,6 +2230,7 @@ static void VKBE_ClearSourceBatchCache(void);
 static void VKBE_RT2D_Shutdown(void);
 void VKBE_Shutdown(void)
 {
+	VKBE_WarmFinish(true);	//FTESurf Patch 2479
 #ifdef GLQUAKE
 	memset(&vk_water_history, 0, sizeof(vk_water_history));
 #endif
@@ -3600,7 +3604,8 @@ static int BE_PipelineRenderPass(unsigned int permu)
 // quiet: a warm-up worker thread. No console, no debug names, and its render
 // pass must already be in the cache (VK_TryGetRenderPass fills it unsynchronized).
 // cache: VK_NULL_HANDLE for the shared vk.pipelinecache.
-static VkResult BE_CreatePipeline(program_t *p, unsigned int shaderflags, unsigned int blendflags, unsigned int permu, VkPipeline *result, qboolean quiet, VkPipelineCache cache)
+// cvars: VKBE_WarmResolveCvars' results for p (any thread), or NULL to look them up (main thread only).
+static VkResult BE_CreatePipeline(program_t *p, unsigned int shaderflags, unsigned int blendflags, unsigned int permu, VkPipeline *result, qboolean quiet, VkPipelineCache cache, cvar_t *const *cvars)
 {
 	VkDynamicState dynamicStateEnables[2]={0};
 	VkPipelineDynamicStateCreateInfo dyn = {VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
@@ -3634,7 +3639,7 @@ static VkResult BE_CreatePipeline(program_t *p, unsigned int shaderflags, unsign
 	VkSpecializationMapEntry specentries[256] = {{0}};
 	VkSpecializationInfo specInfo = {0}, *bugsbeware;
 	VkResult err;
-	uint32_t i, s;
+	uint32_t i, s, k = 0;
 	unsigned char *cvardata;
 
 	if (!p->vert || !p->frag)
@@ -3907,7 +3912,7 @@ static VkResult BE_CreatePipeline(program_t *p, unsigned int shaderflags, unsign
 		}
 		else
 		{
-			var = Cvar_FindVar(name);
+			var = cvars ? cvars[k++] : Cvar_FindVar(name);
 			if (var)
 			{
 				for (u = 0; u < size && u < 4; u++)
@@ -4025,13 +4030,21 @@ static VkResult BE_CreatePipeline(program_t *p, unsigned int shaderflags, unsign
 
 // A speculative failure must not poison a later required draw with a cached NULL.
 // Actual optional draws retain their negative cache and existing fallback.
+//FTESurf Patch 2479: draw-time compiles, for r_spikes' "compiles" (it counted only OpenGL's)
+static unsigned int vk_latecompiles;
+unsigned int VKBE_LateCompiles(void)
+{
+	return vk_latecompiles;
+}
 static struct pipeline_s *BE_AddPipeline(program_t *p, unsigned int shaderflags, unsigned int blendflags, unsigned int permu,
 	qboolean optional, qboolean warming)
 {
 	extern cvar_t r_spikes;
 	struct pipeline_s *pipe, **tail;
 	VkPipeline handle = VK_NULL_HANDLE;
-	VkResult err = BE_CreatePipeline(p, shaderflags, blendflags, permu, &handle, false, VK_NULL_HANDLE);
+	VkResult err = BE_CreatePipeline(p, shaderflags, blendflags, permu, &handle, false, VK_NULL_HANDLE, NULL);
+	if (!warming)
+		vk_latecompiles++;
 	if (err)
 	{
 		if (!optional || err == VK_ERROR_DEVICE_LOST)
@@ -4074,6 +4087,7 @@ static inline struct pipeline_s *BE_FindPipeline(program_t *p, unsigned int flag
 	return NULL;
 }
 
+static struct pipeline_s *VKBE_WarmTake(program_t *p, unsigned int flags, unsigned int bits, unsigned int perm);
 static void BE_BindPipeline(program_t *p, unsigned int shaderflags, unsigned int blendflags, unsigned int permu, qboolean optional)
 {
 	struct pipeline_s *pipe;
@@ -4096,6 +4110,8 @@ static void BE_BindPipeline(program_t *p, unsigned int shaderflags, unsigned int
 	}
 
 	pipe = BE_FindPipeline(p, shaderflags, blendflags, permu);
+	if (!pipe)
+		pipe = VKBE_WarmTake(p, shaderflags, blendflags, permu);	//FTESurf Patch 2479
 	if (!pipe)
 		pipe = BE_AddPipeline(p, shaderflags, blendflags, permu, optional, false);
 	if (pipe->pipeline != shaderstate.rc.activepipeline)
@@ -4275,25 +4291,130 @@ cvar_t vk_source_world_warm_threads = CVARFD("vk_source_world_warm_threads", "8"
 	"Threads compiling the world warm-up's pipelines, the main thread included (1 to 8). 1 compiles them one at a time.");
 
 // The world warm-up's queue: keys in priority order, compiled by workers, linked
-// into the programs' lists by the main thread afterwards.
-#define VK_WARM_JOBS 768	// room for prop captures after the world; same wall-time limit
+// into the programs' lists by the main thread.
+// FTESurf Patch 2479: a cold first visit can queue more than the loading budget builds
+// (surf_tendies, 8 threads: 446 queued, 254 built in 4 s), and the rest compiled at first
+// sight in the run, 30-210 ms each. With vk_source_world_warm_late the helpers carry on
+// after the loading card at low priority; a draw that needs a queued key links it, waits
+// for the helper already on it, or takes it and compiles it as before.
+// bhop_canals queued the old cap of 768 and still compiled 106 keys in its run; what the budget leaves now
+// compiles after the loading card, so the cap only bounds memory and that later work.
+#define VK_WARM_JOBS 2048
+#define VK_WARM_HASH 4096	// power of two above VK_WARM_JOBS: the queue's duplicate check
+#define VK_WARM_CVARS 16	// cvar specialisations resolved on the main thread (stock programs use 0-6)
+enum {VKWARM_PENDING, VKWARM_RUNNING, VKWARM_BUILT, VKWARM_DONE};	// DONE: linked, failed, or taken by a draw
 struct vk_warmjob
 {
 	program_t *p;
 	unsigned int flags, bits, perm;
 	VkPipeline handle;
 	VkResult err;
-	qboolean ran;
+	int state;				// VKWARM_*; under vkwarm.lock while helpers run
+	qboolean late;			// started after the loading card
 	float ms;
+	cvar_t *cv[VK_WARM_CVARS];	// BE_CreatePipeline's Cvar_FindVar results, in its order
 };
+#ifdef MULTITHREAD
+#define VK_WARM_HELPERS 7
+#endif
 static struct
 {
 	struct vk_warmjob *job;
 	unsigned int count;
-	qatomic32_t next;
+	unsigned int next;			// the next job a worker looks at (under lock)
 	volatile qboolean stop;
+	volatile qboolean loading;	// the main thread is behind the loading card
+	qboolean carryon;			// helpers may keep going after the deadline
+	qboolean background;		// they are: the queue outlives VKBE_SourceWorldMapActive
 	double deadline;
+#ifdef MULTITHREAD
+	void *lock;
+	void *threads[VK_WARM_HELPERS];
+	int nthreads;
+	int alive;					// helpers still in VKBE_WarmWorker (under lock)
+	VkPipelineCache caches[VK_WARM_HELPERS];	// merged behind a loading card, or at shutdown
+	int ncaches;
+#endif
+	double bgstart;
+	unsigned int failed, bgwaits, bgtaken;
+	double bgwaitms;
 } vkwarm;
+
+// Job index + 1. An entry at or past the queue's count is stale and counts as free, so a new queue needs no
+// clearing: entries only ever join the queue, so no chain a lookup follows can open up behind a live key.
+static unsigned short vkwarm_hash[VK_WARM_HASH];
+static unsigned int VKBE_WarmHash(const program_t *p, unsigned int flags, unsigned int bits, unsigned int perm)
+{
+	uintptr_t h = (uintptr_t)p;
+	unsigned int k = (unsigned int)(h ^ (h >> 32)) * 2654435761u;
+	k ^= flags * 40503u + bits * 2246822519u + perm * 3266489917u;
+	k ^= k >> 15;
+	return k & (VK_WARM_HASH - 1);
+}
+
+cvar_t vk_source_world_warm_late = CVARFD("vk_source_world_warm_late", "1", CVAR_ARCHIVE | CVAR_NOTFROMSERVER,
+	"Vulkan: pipelines the map's loading budget did not reach keep compiling on low-priority threads while you play, so the first sight of them does not stall a frame. 0 stops at the budget.");
+
+static void VKBE_WarmLock(void)
+{
+#ifdef MULTITHREAD
+	if (vkwarm.lock)
+		Sys_LockMutex(vkwarm.lock);
+#endif
+}
+static void VKBE_WarmUnlock(void)
+{
+#ifdef MULTITHREAD
+	if (vkwarm.lock)
+		Sys_UnlockMutex(vkwarm.lock);
+#endif
+}
+
+// Helpers working after the loading card give way to the game's own threads.
+#ifdef MULTITHREAD
+#if defined(__linux__)
+#include <errno.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
+static void VKBE_WarmLowerPriority(void)
+{
+#if defined(_WIN32)
+	SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+#elif defined(__linux__)
+	// Linux nice values belong to each thread.
+	id_t tid = (id_t)syscall(SYS_gettid);
+	int nice;
+	errno = 0;
+	nice = getpriority(PRIO_PROCESS, tid);
+	if (nice != -1 || !errno)
+		setpriority(PRIO_PROCESS, tid, min(nice + 10, 19));
+#endif
+}
+#endif
+
+// The cvars a program's specialisation constants read, resolved here on the main thread:
+// a helper running beside the game must not walk the cvar hash while QC or the console adds to it.
+static qboolean VKBE_WarmResolveCvars(const program_t *p, cvar_t **out)
+{
+	const unsigned char *cvardata;
+	unsigned int k = 0;
+	for (cvardata = p->cvardata; cvardata && cvardata < p->cvardata + p->cvardatasize; )
+	{
+		unsigned char type = cvardata[2], size = cvardata[3]-'0';
+		const char *name = (const char *)cvardata + 4;
+		cvardata += 4 + strlen(name) + 1;
+		if (!(type >= 'A' && type <= 'Z'))
+		{
+			if (k >= VK_WARM_CVARS)
+				return false;
+			out[k++] = Cvar_FindVar(name);
+		}
+		cvardata += 4*size;
+	}
+	return true;
+}
 
 #ifdef RTLIGHTS
 static qboolean VKBE_SourceSunOpaque(const batch_t *batch, const shader_t *shader, const program_t *program, unsigned int bits);
@@ -4318,55 +4439,305 @@ static int VKBE_WarmSourcePipeline(program_t *p, unsigned int flags, unsigned in
 		return 0;
 	if (vkwarm.job)
 	{
-		unsigned int i;
-		for (i = 0; i < vkwarm.count; i++)
-			if (vkwarm.job[i].p == p && vkwarm.job[i].flags == flags && vkwarm.job[i].bits == bits && vkwarm.job[i].perm == perm)
+		struct vk_warmjob *j;
+		unsigned int slot, idx;
+		for (slot = VKBE_WarmHash(p, flags, bits, perm); ; slot = (slot + 1) & (VK_WARM_HASH - 1))
+		{
+			idx = vkwarm_hash[slot];
+			if (!idx || idx > vkwarm.count)
+				break;
+			j = &vkwarm.job[idx - 1];
+			if (j->p == p && j->flags == flags && j->bits == bits && j->perm == perm)
 				return 0;
+		}
 		if (vkwarm.count >= VK_WARM_JOBS)
 			return 0;
-		memset(&vkwarm.job[vkwarm.count], 0, sizeof(vkwarm.job[0]));
-		vkwarm.job[vkwarm.count].p = p;
-		vkwarm.job[vkwarm.count].flags = flags;
-		vkwarm.job[vkwarm.count].bits = bits;
-		vkwarm.job[vkwarm.count].perm = perm;
-		vkwarm.count++;
+		j = &vkwarm.job[vkwarm.count];
+		memset(j, 0, sizeof(*j));
+		if (!VKBE_WarmResolveCvars(p, j->cv))
+			return 0;	// left to its first draw
+		j->p = p;
+		j->flags = flags;
+		j->bits = bits;
+		j->perm = perm;
+		j->state = VKWARM_PENDING;
+		vkwarm_hash[slot] = ++vkwarm.count;
 		return 1;
 	}
 	return BE_AddPipeline(p, flags, bits, perm, true, true) ? 1 : -1;
 }
 
-// Workers take jobs in queue order and never start one past the deadline.
+// Workers take jobs in queue order. The main thread starts none past the deadline;
+// helpers do only when they carry on after the loading card.
 // ctx: the helper's own pipeline cache, or NULL for the shared one (the main thread).
 static int VKBE_WarmWorker(void *ctx)
 {
 	VkPipelineCache cache = ctx ? *(VkPipelineCache *)ctx : VK_NULL_HANDLE;
-	int i;
-	while (!vkwarm.stop && (i = FTE_Atomic32_Inc(&vkwarm.next) - 1) < (int)vkwarm.count)
+#ifdef MULTITHREAD
+	qboolean lowered = false;
+#endif
+	while (!vkwarm.stop)
 	{
-		struct vk_warmjob *j = &vkwarm.job[i];
-		double t = Sys_DoubleTime();
-		if (t >= vkwarm.deadline)
+		struct vk_warmjob *j = NULL;
+		double t;
+		qboolean loading = vkwarm.loading, left;
+		// Two clock reads a job and none for an empty queue, as before the helpers carried on.
+		VKBE_WarmLock();
+		while (vkwarm.next < vkwarm.count && vkwarm.job[vkwarm.next].state != VKWARM_PENDING)
+			vkwarm.next++;	// a draw took it
+		left = vkwarm.next < vkwarm.count;
+		VKBE_WarmUnlock();
+		if (!left)
 			break;
-		j->err = BE_CreatePipeline(j->p, j->flags, j->bits, j->perm, &j->handle, true, cache);
+		t = Sys_DoubleTime();
+		if (t >= vkwarm.deadline && (!ctx || !vkwarm.carryon))
+			break;
+#ifdef MULTITHREAD
+		if (ctx && !loading && !lowered)
+		{
+			VKBE_WarmLowerPriority();
+			lowered = true;
+		}
+#endif
+		VKBE_WarmLock();
+		while (vkwarm.next < vkwarm.count && !j)
+		{
+			struct vk_warmjob *c = &vkwarm.job[vkwarm.next++];
+			if (c->state == VKWARM_PENDING)
+			{
+				c->state = VKWARM_RUNNING;
+				c->late = !loading;
+				j = c;
+			}
+		}
+		VKBE_WarmUnlock();
+		if (!j)
+			break;
+		j->err = BE_CreatePipeline(j->p, j->flags, j->bits, j->perm, &j->handle, true, cache, j->cv);
 		j->ms = (Sys_DoubleTime() - t) * 1000;
-		j->ran = true;
+		VKBE_WarmLock();
+		j->state = VKWARM_BUILT;
 		if (j->err == VK_ERROR_DEVICE_LOST)
 			vkwarm.stop = true;
+		VKBE_WarmUnlock();
 	}
+#ifdef MULTITHREAD
+	if (ctx)
+	{
+		VKBE_WarmLock();
+		vkwarm.alive--;
+		VKBE_WarmUnlock();
+	}
+#endif
 	return 0;
+}
+
+// Main thread, a job its worker finished (state already DONE): its pipeline joins the program's list.
+static struct pipeline_s *VKBE_WarmLink(struct vk_warmjob *j)
+{
+	extern cvar_t r_spikes;
+	struct pipeline_s *pipe, **tail;
+	if (j->err || !j->handle)
+	{
+		vkwarm.failed++;
+		return NULL;
+	}
+	if (BE_FindPipeline(j->p, j->flags, j->bits, j->perm))
+	{	// never expected: draws take a queued key instead of compiling it
+		vkDestroyPipeline(vk.device, j->handle, vkallocationcb);
+		return NULL;
+	}
+	pipe = Z_Malloc(sizeof(*pipe));
+	pipe->flags = j->flags;
+	pipe->blendbits = j->bits;
+	pipe->permu = j->perm;
+	pipe->pipeline = j->handle;
+	pipe->reportwarm = r_spikes.ival > 1;
+	for (tail = &j->p->pipelines; *tail; tail = &(*tail)->next)
+		;
+	*tail = pipe;
+	DebugSetName(VK_OBJECT_TYPE_PIPELINE, (uint64_t)j->handle, j->p->name);
+	if (r_spikes.ival)
+		Con_Printf(j->late ? "Vulkan world warm after loading: %.2f ms %s\n" : "Vulkan first-use pipeline: %.2f ms %s\n",
+			j->ms, j->p->name ? j->p->name : "<unnamed>");
+	if (r_spikes.ival > 1)
+		Con_Printf("Vulkan pipeline key: %x %x %x\n", j->flags, j->bits, j->perm);
+	return pipe;
+}
+
+// Main thread: link every job a worker has finished.
+static unsigned int VKBE_WarmLinkBuilt(void)
+{
+	unsigned short done[VK_WARM_JOBS];
+	unsigned int i, n = 0;
+	VKBE_WarmLock();
+	for (i = 0; i < vkwarm.count; i++)
+		if (vkwarm.job[i].state == VKWARM_BUILT)
+		{
+			vkwarm.job[i].state = VKWARM_DONE;	// only this thread moves a job out of BUILT
+			done[n++] = i;
+		}
+	VKBE_WarmUnlock();
+	for (i = 0; i < n; i++)
+	{
+		struct vk_warmjob *j = &vkwarm.job[done[i]];
+		if (j->err == VK_ERROR_DEVICE_LOST)
+			vk.devicelost = true;
+		VKBE_WarmLink(j);
+	}
+	return n;
+}
+
+// Main thread. Stops the helpers (one compiling finishes its key first) and links what they built.
+// merge: also fold their caches into vk.pipelinecache, which costs milliseconds: only behind a
+// loading card, before the swapchain's passes change, or at shutdown.
+void VKBE_WarmFinish(qboolean merge)
+{
+	extern cvar_t r_spikes;
+#ifdef MULTITHREAD
+	int i;
+#endif
+	if (vkwarm.background)
+	{
+		unsigned int i2, unstarted = 0, late = 0;
+		vkwarm.stop = true;
+#ifdef MULTITHREAD
+		for (i = 0; i < vkwarm.nthreads; i++)
+			Sys_WaitOnThread(vkwarm.threads[i]);
+		vkwarm.nthreads = 0;
+#endif
+		VKBE_WarmLinkBuilt();
+		for (i2 = 0; i2 < vkwarm.count; i2++)
+		{
+			unstarted += vkwarm.job[i2].state == VKWARM_PENDING;
+			late += vkwarm.job[i2].late;
+		}
+		if (r_spikes.ival)
+			Con_Printf("Vulkan world warm after loading: %u built in %.2f s, %u never started, %u taken by draws, %u draws waited %.1f ms, %u failed\n",
+				late, Sys_DoubleTime() - vkwarm.bgstart, unstarted, vkwarm.bgtaken, vkwarm.bgwaits, vkwarm.bgwaitms, vkwarm.failed);
+		BZ_Free(vkwarm.job);
+		vkwarm.job = NULL;
+		vkwarm.count = vkwarm.next = 0;
+		vkwarm.background = false;
+		vkwarm.stop = false;
+	}
+#ifdef MULTITHREAD
+	if (merge)
+	{
+		for (i = 0; i < vkwarm.ncaches; i++)
+		{
+			if (!vkwarm.caches[i])
+				continue;
+			if (vk.pipelinecache)
+				vkMergePipelineCaches(vk.device, vk.pipelinecache, 1, &vkwarm.caches[i]);
+			vkDestroyPipelineCache(vk.device, vkwarm.caches[i], vkallocationcb);
+			vkwarm.caches[i] = VK_NULL_HANDLE;
+		}
+		vkwarm.ncaches = 0;
+	}
+#endif
+}
+
+// Main thread: a program is being deleted (VKBE_DeleteProg). Its keys not started are dropped, one a helper is
+// compiling is waited for, and what was built is linked so the deferred delete destroys it with the program.
+// Every other key keeps compiling: shaders are released and replaced in ordinary play (on surf_tendies a
+// deletion right after the loading card stopped 275 keys when this finished the whole queue).
+void VKBE_WarmForget(program_t *prog)
+{
+	unsigned int i;
+	qboolean busy;
+	if (!vkwarm.background)
+		return;
+	do
+	{
+		busy = false;
+		VKBE_WarmLock();
+		for (i = 0; i < vkwarm.count; i++)
+		{
+			struct vk_warmjob *j = &vkwarm.job[i];
+			if (j->p != prog)
+				continue;
+			if (j->state == VKWARM_PENDING)
+				j->state = VKWARM_DONE;
+			else if (j->state == VKWARM_RUNNING)
+				busy = true;
+		}
+		VKBE_WarmUnlock();
+		if (busy)
+			Sys_Sleep(0.0002);
+	} while (busy);
+	VKBE_WarmLinkBuilt();
+}
+
+// Once a frame, before the frame records: link what the helpers built; reap them when they are done.
+void VKBE_WarmPoll(void)
+{
+#ifdef MULTITHREAD
+	int alive;
+	if (!vkwarm.background)
+		return;
+	VKBE_WarmLock();
+	alive = vkwarm.alive;
+	VKBE_WarmUnlock();
+	VKBE_WarmLinkBuilt();
+	if (!alive)
+		VKBE_WarmFinish(false);
+#endif
+}
+
+// A draw needs a key still in the queue after the loading card. Built: link it. A helper is on it:
+// wait, which is shorter than compiling it again. Not started: take it (the caller compiles it, as before).
+static struct pipeline_s *VKBE_WarmTake(program_t *p, unsigned int flags, unsigned int bits, unsigned int perm)
+{
+	unsigned int i;
+	double start = 0;
+	if (!vkwarm.background)
+		return NULL;
+	for (i = 0; i < vkwarm.count; i++)
+	{
+		struct vk_warmjob *j = &vkwarm.job[i];
+		if (j->p != p || j->flags != flags || j->bits != bits || j->perm != perm)
+			continue;
+		for (;;)
+		{
+			int state;
+			VKBE_WarmLock();
+			state = j->state;
+			if (state == VKWARM_PENDING || state == VKWARM_BUILT)
+				j->state = VKWARM_DONE;
+			VKBE_WarmUnlock();
+			if (state == VKWARM_PENDING)
+			{
+				vkwarm.bgtaken++;
+				return NULL;
+			}
+			if (state == VKWARM_DONE)
+				return NULL;	// failed: the caller's compile reports it
+			if (state == VKWARM_BUILT)
+			{
+				if (start)
+				{
+					vkwarm.bgwaits++;
+					vkwarm.bgwaitms += (Sys_DoubleTime() - start) * 1000;
+				}
+				return VKBE_WarmLink(j);
+			}
+			if (!start)
+				start = Sys_DoubleTime();
+			Sys_Sleep(0.0002);
+		}
+	}
+	return NULL;
 }
 
 // NVIDIA compiles Vulkan pipelines in parallel (GL's driver serializes, see P2141);
 // a cold _propsun program costs ~190 ms, so one thread ran out of time on Canals.
+// job: the caller's BZ_Malloc'd queue, owned here (freed here, or by VKBE_WarmFinish).
 static void VKBE_WarmRunJobs(unsigned int *built, unsigned int *failed)
 {
 	extern cvar_t r_spikes;
-	struct vk_warmjob *job;
-	unsigned int count;
 	int i;
 #ifdef MULTITHREAD
-	void *threads[7];
-	VkPipelineCache caches[7];
 	int n = 0, want = bound(1, vk_source_world_warm_threads.ival, 8);
 	size_t seedsize = 0;
 	void *seed = NULL;
@@ -4382,107 +4753,130 @@ static void VKBE_WarmRunJobs(unsigned int *built, unsigned int *failed)
 	}
 	vkwarm.next = 0;
 	vkwarm.stop = false;
+	vkwarm.loading = true;
+	vkwarm.failed = vkwarm.bgwaits = vkwarm.bgtaken = 0;
+	vkwarm.bgwaitms = 0;
 #ifdef MULTITHREAD
+	vkwarm.carryon = vk_source_world_warm_late.ival > 0;
+	if (want > 1 && vkwarm.count > 1 && !vkwarm.lock)
+		vkwarm.lock = Sys_CreateMutex();
 	// Each helper compiles into its own pipeline cache: a shared one is internally synchronized and can
 	// hold every other thread's compile behind its lock (Canals: 72 in 4.08 s on four threads, 4.16 s on one).
 	// LLVM-based drivers compile on these threads: more than the default 1 MiB of stack.
 	// Seed them with the shared cache (vulkan.pcache's entries), or a helper recompiles what it holds.
-	if (want > 1 && vkwarm.count > 1 && vk.pipelinecache &&
+	if (want > 1 && vkwarm.count > 1 && vkwarm.lock && vk.pipelinecache &&
 		vkGetPipelineCacheData(vk.device, vk.pipelinecache, &seedsize, NULL) == VK_SUCCESS && seedsize &&
 		(seed = BZF_Malloc(seedsize)) && vkGetPipelineCacheData(vk.device, vk.pipelinecache, &seedsize, seed) != VK_SUCCESS)
 		seedsize = 0;
-	while (n < want - 1 && n < (int)vkwarm.count - 1 && n < (int)countof(threads))
+	vkwarm.ncaches = 0;
+	vkwarm.alive = 0;
+	while (vkwarm.lock && n < want - 1 && n < (int)vkwarm.count - 1 && n < VK_WARM_HELPERS)
 	{
 		VkPipelineCacheCreateInfo pci = {VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
 		pci.initialDataSize = seed ? seedsize : 0;
 		pci.pInitialData = pci.initialDataSize ? seed : NULL;
-		if (vkCreatePipelineCache(vk.device, &pci, vkallocationcb, &caches[n]) != VK_SUCCESS)
-			caches[n] = VK_NULL_HANDLE;
-		if (!(threads[n] = Sys_CreateThread("vkwarm", VKBE_WarmWorker, &caches[n], THREADP_NORMAL, 4*1024*1024)))
+		if (vkCreatePipelineCache(vk.device, &pci, vkallocationcb, &vkwarm.caches[n]) != VK_SUCCESS)
+			vkwarm.caches[n] = VK_NULL_HANDLE;
+		VKBE_WarmLock();
+		vkwarm.alive++;
+		VKBE_WarmUnlock();
+		if (!(vkwarm.threads[n] = Sys_CreateThread("vkwarm", VKBE_WarmWorker, &vkwarm.caches[n], THREADP_NORMAL, 4*1024*1024)))
 		{
-			if (caches[n])
-				vkDestroyPipelineCache(vk.device, caches[n], vkallocationcb);
+			VKBE_WarmLock();
+			vkwarm.alive--;
+			VKBE_WarmUnlock();
+			if (vkwarm.caches[n])
+				vkDestroyPipelineCache(vk.device, vkwarm.caches[n], vkallocationcb);
 			break;
 		}
 		n++;
 	}
-#endif
-#ifdef MULTITHREAD
+	vkwarm.nthreads = n;
 	if (seed)
 		BZ_Free(seed);
+#else
+	vkwarm.carryon = false;
 #endif
 	VKBE_WarmWorker(NULL);
+	vkwarm.loading = false;	// helpers lower their priority from their next key
 #ifdef MULTITHREAD
-	for (i = 0; i < n; i++)
-		Sys_WaitOnThread(threads[i]);
-	for (i = 0; i < n; i++)
-	{
-		if (!caches[i])
-			continue;
-		if (vk.pipelinecache)
-			vkMergePipelineCaches(vk.device, vk.pipelinecache, 1, &caches[i]);
-		vkDestroyPipelineCache(vk.device, caches[i], vkallocationcb);
+	vkwarm.ncaches = n;	// a helper reads its slot when it starts: never move them
+	if (vkwarm.carryon && n && vkwarm.next < vkwarm.count && !vkwarm.stop)
+	{	// keys left: the helpers carry on while the map plays
+		vkwarm.background = true;
+		vkwarm.bgstart = Sys_DoubleTime();
+		*built = VKBE_WarmLinkBuilt();
+		*failed = vkwarm.failed;
+		if (r_spikes.ival)
+			Con_Printf("Vulkan world warm: %u queued, %i threads, %u left to compile after loading\n", vkwarm.count, n + 1, vkwarm.count - vkwarm.next);
+		return;
 	}
+	vkwarm.stop = true;	// at most one compile per helper left
+	for (i = 0; i < n; i++)
+		Sys_WaitOnThread(vkwarm.threads[i]);
+	vkwarm.nthreads = 0;
+	VKBE_WarmFinish(true);	// nothing in the background yet: merges the caches only
 #endif
 	// Off the queue before anything can Sys_Error out of here.
-	job = vkwarm.job;
-	count = vkwarm.count;
-	vkwarm.job = NULL;
-	for (i = 0; i < (int)count; i++)
 	{
-		struct vk_warmjob *j = &job[i];
-		struct pipeline_s *pipe, **tail;
-		if (!j->ran)
-			continue;
-		if (j->err == VK_ERROR_DEVICE_LOST)
-			Sys_Error("%s creating pipeline %s for material <map preparation>.\n", VK_VKErrorToString(j->err), j->p->name);
-		if (j->err || !j->handle)
+		struct vk_warmjob *job = vkwarm.job;
+		unsigned int count = vkwarm.count;
+		vkwarm.job = NULL;
+		vkwarm.count = vkwarm.next = 0;
+		vkwarm.stop = false;
+		for (i = 0; i < (int)count; i++)
 		{
-			(*failed)++;
-			continue;
+			struct vk_warmjob *j = &job[i];
+			if (j->state != VKWARM_BUILT)
+				continue;
+			j->state = VKWARM_DONE;
+			if (j->err == VK_ERROR_DEVICE_LOST)
+				Sys_Error("%s creating pipeline %s for material <map preparation>.\n", VK_VKErrorToString(j->err), j->p->name);
+			if (VKBE_WarmLink(j))
+				(*built)++;
 		}
-		pipe = Z_Malloc(sizeof(*pipe));
-		pipe->flags = j->flags;
-		pipe->blendbits = j->bits;
-		pipe->permu = j->perm;
-		pipe->pipeline = j->handle;
-		pipe->reportwarm = r_spikes.ival > 1;
-		for (tail = &j->p->pipelines; *tail; tail = &(*tail)->next)
-			;
-		*tail = pipe;
-		DebugSetName(VK_OBJECT_TYPE_PIPELINE, (uint64_t)j->handle, j->p->name);
+		*failed = vkwarm.failed;
+		BZ_Free(job);
 		if (r_spikes.ival)
-			Con_Printf("Vulkan first-use pipeline: %.2f ms %s\n", j->ms, j->p->name ? j->p->name : "<unnamed>");
-		if (r_spikes.ival > 1)
-			Con_Printf("Vulkan pipeline key: %x %x %x\n", j->flags, j->bits, j->perm);
-		(*built)++;
-	}
-	if (r_spikes.ival)
 #ifdef MULTITHREAD
-		Con_Printf("Vulkan world warm: %u queued, %i threads\n", count, n + 1);
+			Con_Printf("Vulkan world warm: %u queued, %i threads\n", count, n + 1);
 #else
-		Con_Printf("Vulkan world warm: %u queued, 1 thread\n", count);
+			Con_Printf("Vulkan world warm: %u queued, 1 thread\n", count);
 #endif
+	}
+}
+
+// The Source programs a world or brush entity batch draws with as listed; water never into its own views.
+// FTESurf Patch 2479: animated (surf_tendies' credits, surf_hallow), unlitreflect (surf_tendies' signs),
+// imposter (WindowImposter, surf_hallow), lmreflect, emissive and the budget water programs were never predicted.
+static qboolean VKBE_WarmBatchProgram(const char *name, qboolean capture)
+{
+	return VKBE_SourceSunProgramIs(name, "vmt/lightmapped") || VKBE_SourceSunProgramIs(name, "vmt/transition") ||
+		VKBE_SourceSunProgramIs(name, "vmt/unlit") || VKBE_SourceSunProgramIs(name, "vmt/animated") ||
+		VKBE_SourceSunProgramIs(name, "vmt/unlitreflect") || VKBE_SourceSunProgramIs(name, "vmt/lmreflect") ||
+		VKBE_SourceSunProgramIs(name, "vmt/imposter") || VKBE_SourceSunProgramIs(name, "vmt/emissive") ||
+		(!capture && (VKBE_SourceSunProgramIs(name, "vmt/water") || VKBE_SourceSunProgramIs(name, "vmt/wateranim") ||
+			VKBE_SourceSunProgramIs(name, "vmt/waterbudget") || VKBE_SourceSunProgramIs(name, "vmt/watersheet")));
 }
 
 // Predict only the ordinary world pass, never manufacture receivers, materials,
 // render targets or batches. A wrong prediction costs a cache entry, not a draw.
 // sunvariant: instead the _propsun program the sun pass swaps opaque world
 // lightmapped/transition to (BE_TrySetupMeshProgram), with the same key.
-static int VKBE_WarmSourceBatch(const batch_t *batch, unsigned int target, unsigned int flip, qboolean fog, qboolean sunvariant, qboolean capture)
+// submodel: a brush entity's batch (FTESurf Patch 2479), drawn with neither the sun swap nor the fog fade.
+static int VKBE_WarmSourceBatch(const batch_t *batch, unsigned int target, unsigned int flip, qboolean fog, qboolean sunvariant, qboolean capture, qboolean submodel)
 {
 	const shader_t *s = batch->shader;
 	const shaderpass_t *pass;
 	program_t *p;
 	unsigned int flags, bits, perm;
-	if ((batch->flags & ~BEF_DISPLACEMENT) || batch->skin || !s || s->remapto != s || !s->numpasses || !s->defaulttextures || s->wireframe)
+	if ((batch->flags & ~(BEF_DISPLACEMENT | BEF_NOSHADOWS)) || batch->skin || !s || s->remapto != s || !s->numpasses || !s->defaulttextures || s->wireframe)
+		return 0;
+	if (submodel && sunvariant)
 		return 0;
 	pass = &s->passes[0];
 	p = s->prog ? s->prog : pass->prog;
-	if (!p || !p->stockvkprogram || !p->vert || !p->frag || !p->name ||
-		(!VKBE_SourceSunProgramIs(p->name, "vmt/lightmapped") && !VKBE_SourceSunProgramIs(p->name, "vmt/transition") &&
-		 !VKBE_SourceSunProgramIs(p->name, "vmt/unlit") &&
-		 (capture || (!VKBE_SourceSunProgramIs(p->name, "vmt/water") && !VKBE_SourceSunProgramIs(p->name, "vmt/wateranim")))))
+	if (!p || !p->stockvkprogram || !p->vert || !p->frag || !p->name || !VKBE_WarmBatchProgram(p->name, capture))
 		return 0;
 	bits = BE_PipelineBlend(pass->shaderbits);
 	if ((bits & SBITS_BLEND_BITS) && (bits & SBITS_BLEND_BITS) != (SBITS_SRCBLEND_SRC_ALPHA | SBITS_DSTBLEND_ONE_MINUS_SRC_ALPHA))
@@ -4519,7 +4913,7 @@ static int VKBE_WarmSourceBatch(const batch_t *batch, unsigned int target, unsig
 	// renderamt. They aren't listed as separate world batches. Predict the
 	// forced blend on fogged main views for the plain shared program only,
 	// not every material specialization or capture (same job/time limits).
-	if (fog && !capture && !s->materialnofog && batch->ent == &r_worldentity &&
+	if (fog && !capture && !submodel && !s->materialnofog && batch->ent == &r_worldentity &&
 		!strcmp(p->name, "vmt/lightmapped") && (bits & SBITS_MISC_DEPTHWRITE) &&
 		!(bits & (SBITS_BLEND_BITS | SBITS_ATEST_BITS)) && (p->supportedpermutations & PERMUTATION_FOG))
 	{
@@ -4531,6 +4925,77 @@ static int VKBE_WarmSourceBatch(const batch_t *batch, unsigned int target, unsig
 		return base + VKBE_WarmSourcePipeline(p, flags, fade, perm, target, true);
 	}
 	return VKBE_WarmSourcePipeline(p, flags, bits, perm, target, false);
+}
+
+// FTESurf Patch 2479: a world or brush entity batch with no program (a Source overlay material on surf_tendies'
+// *170) draws each pass with the fixed-function stand-in, flat when the pass colour is constant.
+static int VKBE_WarmProglessBatch(const batch_t *batch, unsigned int target, unsigned int flip, qboolean fog)
+{
+	const shader_t *s = batch->shader;
+	int queued = 0, i;
+	if ((batch->flags & ~(BEF_DISPLACEMENT | BEF_NOSHADOWS)) || batch->skin || !s || s->remapto != s || !s->numpasses || s->prog || s->wireframe)
+		return 0;
+	for (i = 0; i < s->numpasses; i++)
+	{
+		const shaderpass_t *pass = &s->passes[i];
+		program_t *p = shaderstate.programfixedemu[(pass->flags & SHADER_PASS_NOCOLORARRAY) ? 1 : 0];
+		if (pass->prog || !p)
+			return queued;
+		queued += VKBE_WarmSourcePipeline(p, BE_PipelineFlags(s->flags, flip), BE_PipelineBlend(pass->shaderbits),
+			(fog && !s->materialnofog) ? PERMUTATION_FOG : 0, target, false);
+	}
+	return queued;
+}
+
+// FTESurf Patch 2479: a brush entity drawn faded (its renderamt, RF_TRANSLUCENT) or additive forces that blend
+// on its materials (VKBE_ApplyShaderBits). surf_tendies' faded *71 compiled lightmapped's fade 45 ms into the run.
+#define VK_WARM_BMODEL_FADE 1
+#define VK_WARM_BMODEL_ADD 2
+static void VKBE_WarmBrushMode(qbyte *mode, const entity_state_t *es)
+{
+	if (es->modelindex <= 0 || es->modelindex >= MAX_PRECACHE_MODELS)
+		return;
+	if (es->trans < 0xfe)	// cl_ents.c: alpha below 1
+		mode[es->modelindex] |= VK_WARM_BMODEL_FADE;
+	if (es->effects & NQEF_ADDITIVE)
+		mode[es->modelindex] |= VK_WARM_BMODEL_ADD;
+}
+static int VKBE_WarmBrushVariant(const batch_t *batch, unsigned int target, unsigned int flip, qboolean fog, qboolean capture, int mode)
+{
+	const shader_t *s = batch->shader;
+	program_t *p;
+	unsigned int flags, bits, forced, perm;
+	int queued = 0;
+	if ((batch->flags & ~(BEF_DISPLACEMENT | BEF_NOSHADOWS)) || batch->skin || !s || s->remapto != s || !s->numpasses || !s->defaulttextures || s->wireframe)
+		return 0;
+	p = s->prog ? s->prog : s->passes[0].prog;
+	if (!p || !p->stockvkprogram || !p->vert || !p->frag || !p->name || !VKBE_WarmBatchProgram(p->name, capture))
+		return 0;
+	// A fade can also come from QC or a later packet (surf_tendies' *71): the plain shared program is always
+	// predicted faded on brush entities, as on the world when fogged; it is a few keys.
+	if (!strcmp(p->name, "vmt/lightmapped"))
+		mode |= VK_WARM_BMODEL_FADE;
+	if (!mode)
+		return 0;
+	bits = BE_PipelineBlend(s->passes[0].shaderbits);
+	flags = BE_PipelineFlags(s->flags, flip);
+	perm = VKBE_TexturePermutations(s->defaulttextures);
+	if (fog && !s->materialnofog)
+		perm |= PERMUTATION_FOG;
+	if ((mode & VK_WARM_BMODEL_FADE) && ((bits & SBITS_BLEND_BITS) == (SBITS_SRCBLEND_ONE | SBITS_DSTBLEND_ZERO) ||
+		!(bits & SBITS_BLEND_BITS) || (bits & SBITS_ATEST_GE128)))
+	{
+		forced = (bits & ~(SBITS_MISC_DEPTHWRITE | SBITS_BLEND_BITS | SBITS_ATEST_BITS)) |
+			SBITS_SRCBLEND_SRC_ALPHA | SBITS_DSTBLEND_ONE_MINUS_SRC_ALPHA;
+		queued += VKBE_WarmSourcePipeline(p, flags, forced, perm, target, true);
+	}
+	if (mode & VK_WARM_BMODEL_ADD)
+	{
+		forced = (bits & ~(SBITS_MISC_DEPTHWRITE | SBITS_BLEND_BITS | SBITS_ATEST_BITS)) |
+			SBITS_SRCBLEND_SRC_ALPHA | SBITS_DSTBLEND_ONE;
+		queued += VKBE_WarmSourcePipeline(p, flags, forced, perm, target, true);
+	}
+	return queued;
 }
 
 // World batches don't enumerate models. The first water view can otherwise
@@ -4551,6 +5016,7 @@ static int VKBE_WarmSourceMaterial(const shader_t *s, unsigned int target, unsig
 	prop = VKBE_SourceSunProgramIs(p->name, "vmt/vertexlit");
 	if (!prop && !((s->flags & SHADER_POLYGONOFFSET) && VKBE_SourceSunProgramIs(p->name, "vmt/lightmapped")) &&
 		!VKBE_SourceSunProgramIs(p->name, "vmt/unlit") && !VKBE_SourceSunProgramIs(p->name, "vmt/refract") &&
+		!VKBE_SourceSunProgramIs(p->name, "vmt/unlitreflect") && !VKBE_SourceSunProgramIs(p->name, "vmt/lmreflect") &&	//FTESurf Patch 2479: model signs
 		!VKBE_SourceSunProgramIs(p->name, "vmt/twotexture") && !VKBE_SourceSunProgramIs(p->name, "ftesurf_snow"))
 		return 0;
 	flags = BE_PipelineFlags(s->flags, flip);
@@ -4559,6 +5025,11 @@ static int VKBE_WarmSourceMaterial(const shader_t *s, unsigned int target, unsig
 	if (fog && !s->materialnofog)
 		perm |= PERMUTATION_FOG;
 	queued = VKBE_WarmSourcePipeline(p, flags, bits, perm, target, false);
+	// FTESurf Patch 2479: light glows (sprites/light_glow02_add_noz on surf_tendies and surf_hallow) draw their
+	// additive unlit material with the additive blend forced (BEF_FORCEADDITIVE), in the main view and in water's views.
+	if (VKBE_SourceSunProgramIs(p->name, "vmt/unlit") && (bits & SBITS_DSTBLEND_BITS) == SBITS_DSTBLEND_ONE)
+		queued += VKBE_WarmSourcePipeline(p, flags, (bits & ~(SBITS_MISC_DEPTHWRITE | SBITS_BLEND_BITS | SBITS_ATEST_BITS)) |
+			SBITS_SRCBLEND_SRC_ALPHA | SBITS_DSTBLEND_ONE, perm, target, true);
 	// VC is a shader permutation. UNORM8 is a vertex format, not masked
 	// by supportedpermutations. A wrong guess must not change a draw key.
 	if (prop && (p->supportedpermutations & PERMUTATION_VC))
@@ -4708,6 +5179,23 @@ static void VKBE_WarmVisibleMaterials(unsigned int target, unsigned int flip, qb
 	qboolean reflects, unsigned int reflecttarget, qboolean refracts, unsigned int *scanned)
 {
 	unsigned int group, material;
+	if (vkwarm.count < VK_WARM_JOBS)
+	{	// FTESurf Patch 2479: the main view's sky faces too, not only the captures' (first sight of the sky: 6.5 ms)
+		extern cvar_t r_halfrate;
+		program_t *sky = Shader_FindGeneric("vmt/skyface", QR_VULKAN);
+		if (sky)
+		{
+			VKBE_WarmSourcePipeline(sky, 0, r_halfrate.ival ? 0 : SBITS_MISC_FULLRATE, 0, target, false);
+			Shader_ReleaseGeneric(sky);
+		}
+		// ...and the sky's depth mask, which views behind portals and water draw depth-only (7 ms on surf_tendies)
+		if ((sky = Shader_FindGeneric("depthonly", QR_VULKAN)) != NULL)
+		{
+			VKBE_WarmSourcePipeline(sky, BE_PipelineFlags(SHADER_CULL_FRONT, flip),
+				(r_halfrate.ival ? 0 : SBITS_MISC_FULLRATE) | SBITS_MISC_DEPTHWRITE | SBITS_MASK_BITS, 0, target, false);
+			Shader_ReleaseGeneric(sky);
+		}
+	}
 	if ((reflects || refracts) && vkwarm.count < VK_WARM_JOBS && Sys_DoubleTime() < vkwarm.deadline)
 	{
 		const cvar_t *snow = Cvar_FindVar("r_snow");
@@ -4761,12 +5249,16 @@ void VKBE_SourceWorldMapActive(void)
 	unsigned int phase, phases = 0, target = 0, flip, scanned = 0, queued = 0, built = 0, failed = 0;
 	double start, deadline;
 	qboolean gamma, fogged, sun = false, reflects = false, refracts = false;
+	qbyte *bmode;
+	int mi;
+	qboolean fogalt = false;
 	unsigned int reflecttarget;
-	struct vk_warmjob jobs[VK_WARM_JOBS];
 	struct { qboolean fog, sun; unsigned int target, flip; qboolean capture; } order[8];
 	unsigned int active;
 	int sort;
 	const batch_t *b;
+	// FTESurf Patch 2479: the last map's helpers stop here, behind the loading card, and their caches merge.
+	VKBE_WarmFinish(true);
 	if (!VKBE_CanWarmWorld(cl.worldmodel))
 		return;
 	// A loading redraw may recreate the swapchain. Never pump inside the batch walk.
@@ -4791,6 +5283,17 @@ void VKBE_SourceWorldMapActive(void)
 	// clear and sunless, and fog-first warming left that route compiling.
 	// The _propsun variants cost ~3x a plain compile, so they take what is left.
 	fogged = cl.fog[FOGTYPE_AIR].density != 0;
+	// FTESurf Patch 2479: with the player's vbsp_fog 0 the CSQC clears a fogged spawn moments later (cl_fog.qc
+	// Fog_Apply's localcmd), so the run is drawn clear: clear keys first, fog keys only as the alternates.
+	// surf_olivia compiled its props' clear keys in the run when the spawn's fog led.
+	{
+		const cvar_t *mapfog = Cvar_FindVar("vbsp_fog");
+		if (fogged && mapfog && !mapfog->value)
+		{
+			fogged = false;
+			fogalt = true;
+		}
+	}
 #ifdef RTLIGHTS
 	sun = VKBE_WarmExpectsSun();
 #endif
@@ -4811,7 +5314,7 @@ void VKBE_SourceWorldMapActive(void)
 	}
 #define VK_WARM_PHASE(f, s, t, fl, c) (order[phases].fog = (f), order[phases].sun = (s), order[phases].target = (t), order[phases].flip = (fl), order[phases++].capture = (c))
 	VK_WARM_PHASE(false, false, target, flip, false);
-	if (fogged || vk_source_world_warm.ival > 1)
+	if (fogged || (!fogalt && vk_source_world_warm.ival > 1))
 		VK_WARM_PHASE(true, false, target, flip, false);
 	if (refracts)
 		VK_WARM_PHASE(fogged, false, 0, flip, true);
@@ -4820,8 +5323,10 @@ void VKBE_SourceWorldMapActive(void)
 	if (sun)
 		VK_WARM_PHASE(fogged, true, target, flip, false);
 	active = phases;
-	if (fogged || vk_source_world_warm.ival > 1)
+	if (fogged || fogalt || vk_source_world_warm.ival > 1)
 	{
+		if (fogalt)
+			VK_WARM_PHASE(true, false, target, flip, false);
 		if (refracts)
 			VK_WARM_PHASE(!fogged, false, 0, flip, true);
 		if (reflects)
@@ -4831,8 +5336,19 @@ void VKBE_SourceWorldMapActive(void)
 	}
 #undef VK_WARM_PHASE
 	Con_DPrintf("Vulkan world warm: target %x flip %x fog %i sun %i refract %i reflect %i (%x)\n", target, flip, fogged, sun, refracts, reflects, reflecttarget);
-	vkwarm.job = jobs;
+	vkwarm.job = BZ_Malloc(sizeof(*vkwarm.job) * VK_WARM_JOBS);
 	vkwarm.count = 0;
+	// Brush entities faded or additive in their baselines or the packet just read.
+	bmode = BZ_Malloc(MAX_PRECACHE_MODELS);
+	if (bmode)
+	{
+		memset(bmode, 0, MAX_PRECACHE_MODELS);
+		for (mi = 0; mi < cl_baselines_count; mi++)
+			VKBE_WarmBrushMode(bmode, &cl_baselines[mi]);
+		if (cl.currentpackentities)
+			for (mi = 0; mi < cl.currentpackentities->num_entities; mi++)
+				VKBE_WarmBrushMode(bmode, &cl.currentpackentities->entities[mi]);
+	}
 	vkwarm.deadline = deadline;
 	for (phase = 0; phase <= phases; phase++)
 	{
@@ -4867,14 +5383,41 @@ void VKBE_SourceWorldMapActive(void)
 				if (scanned >= 65536 || queued >= VK_WARM_JOBS || Sys_DoubleTime() >= deadline)
 					goto done;
 				scanned++;
-				queued += VKBE_WarmSourceBatch(batch, order[phase].target, order[phase].flip, order[phase].fog, order[phase].sun, order[phase].capture);
+				queued += VKBE_WarmSourceBatch(batch, order[phase].target, order[phase].flip, order[phase].fog, order[phase].sun, order[phase].capture, false);
+				if (!order[phase].sun)
+					queued += VKBE_WarmProglessBatch(batch, order[phase].target, order[phase].flip, order[phase].fog);
+			}
+		}
+		// FTESurf Patch 2479: brush entities' own batches after the world's (signs, conveyors, faded walls):
+		// surf_tendies compiled five of them in the run, 13-62 ms each, with every world key built.
+		for (mi = 1; mi < MAX_PRECACHE_MODELS; mi++)
+		{
+			const model_t *m = cl.model_precache[mi];
+			if (!m || m == world || m->submodelof != world || m->loadstate != MLS_LOADED)
+				continue;
+			for (sort = SHADER_SORT_PORTAL; sort <= SHADER_SORT_BLEND; sort++)
+			{
+				const batch_t *batch;
+				for (batch = m->batches[sort]; batch; batch = batch->next)
+				{
+					if (scanned >= 65536 || queued >= VK_WARM_JOBS || Sys_DoubleTime() >= deadline)
+						goto done;
+					scanned++;
+					queued += VKBE_WarmSourceBatch(batch, order[phase].target, order[phase].flip, order[phase].fog, order[phase].sun, order[phase].capture, true);
+					if (!order[phase].sun)
+					{
+						queued += VKBE_WarmBrushVariant(batch, order[phase].target, order[phase].flip, order[phase].fog, order[phase].capture, bmode ? bmode[mi] : 0);
+						queued += VKBE_WarmProglessBatch(batch, order[phase].target, order[phase].flip, order[phase].fog);
+					}
+				}
 			}
 		}
 	}
 
 done:
-	VKBE_WarmRunJobs(&built, &failed);
-	vkwarm.job = NULL;
+	if (bmode)
+		BZ_Free(bmode);
+	VKBE_WarmRunJobs(&built, &failed);	// owns and frees the queue, or leaves it to the helpers
 	start = Sys_DoubleTime() - start;
 	// queued > created + failed: the budget ran out first.
 	Con_DPrintf("Vulkan world warm: %u scanned, %u queued, %u created, %u failed, %.2f ms\n", scanned, queued, built, failed, start * 1000);
