@@ -143,9 +143,10 @@ def main():
    water_start=source.index('sv_player->v->waterlevel = pmove.waterlevel;')
    water_end=source.index('if (pmove.jump_held',water_start)
    bind=lambda text:text.replace('sv_player','test_player').replace('svprogfuncs','test_vm')
-   ag=AG.replace('__FIXTURE__',(ROOT/'tools/test_pm_ag_world.c').as_posix()).replace('__CARRY__',function(carry,'void PMSrc_SaveState (')+'\n'+function(carry,'void PMSrc_LoadState (')).replace('__HELPER__',helper).replace('__CALLER__',bind(caller)).replace('__WRITEBACK__',bind(source[start:end])).replace('__WATERBACK__',bind(source[water_start:water_end]))
+   ag=AG.replace('__FIXTURE__',(ROOT/'tools/test_pm_ag_world.c').as_posix()).replace('__CARRY__',function(carry,'void PMSrc_SaveState (')+'\n'+function(carry,'void PMSrc_LoadState (')+'\n'+function((ROOT/'engine/common/pmove.c').read_text(),'void PM_NoclipStep(')).replace('__HELPER__',helper).replace('__CALLER__',bind(caller)).replace('__WRITEBACK__',bind(source[start:end])).replace('__WATERBACK__',bind(source[water_start:water_end]))
    s.write_text(ag)
-   argv=[a.cc,'-std=gnu99','-Wall','-Wextra','-Werror','-Wno-unused-parameter','-ffp-contract=off','-I'+str(ROOT/'engine/client'),'-I'+str(ROOT/'engine/common'),str(s),str(ROOT/'engine/common/pm_ag.c'),str(a.world_source or ROOT/'engine/common/pm_ag_world.c'),'-lm','-o',str(exe)]
+   # -DMULTITHREAD: pmove.h's FTE_TLS (sys.h defines it only there), as the engine build does.
+   argv=[a.cc,'-std=gnu99','-DMULTITHREAD','-Wall','-Wextra','-Werror','-Wno-unused-parameter','-ffp-contract=off','-I'+str(ROOT/'engine/client'),'-I'+str(ROOT/'engine/common'),str(s),str(ROOT/'engine/common/pm_ag.c'),str(a.world_source or ROOT/'engine/common/pm_ag_world.c'),'-lm','-o',str(exe)]
    print('AG isolation compile:',argv,flush=True)
    subprocess.run(argv,check=True,timeout=30);subprocess.run([str(exe)],check=True,timeout=10)
 if __name__=='__main__':main()

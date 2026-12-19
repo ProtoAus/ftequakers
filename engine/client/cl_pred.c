@@ -1296,6 +1296,33 @@ static void CL_PredictUsercmdPart (int pnum, int entnum, player_state_t *from, p
 			return;
 		}
 	}
+	// P2462: match SV_RunCmdPart's CS16 native parts (a Source map on a cs16 lobby). The lobby checks
+	// velocity and touches triggers at each 10 ms step; one whole-command move skipped those checks.
+	if (cl_pred_localchain && !later && movevars.physicsmode == PHYSMODE_AG && movevars.ticrate == 0.01f &&
+		(cl.gamespeed > 0 ? cl.gamespeed : 1) == 1 && !cl.playerview[pnum].spectator &&
+		*InfoBuf_ValueForKey(&cl.serverinfo, "*lobby_cs16_source") &&
+		strtol(InfoBuf_ValueForKey(&cl.serverinfo, "fs_tickparts"), NULL, 10) > 0)
+	{
+		float parts[8];
+		int n = PMAg_CS16CommandParts(from->pmsrc.msec_carry, u->msec, parts);
+		if (n >= 2)
+		{
+			player_state_t work[2], *src = from, *dst;
+			usercmd_t part = *u;
+			float off = offsetmsec;
+			int k;
+			for (k = 0; k < n; k++)
+			{
+				part.msec = parts[k];
+				dst = (k == n - 1) ? to : &work[k & 1];
+				CL_PredictUsercmdPart(pnum, entnum, src, dst, &part, off, carrier_cleared, k > 0);
+				src = dst;
+				part.impulse = 0;
+				off += parts[k];
+			}
+			return;
+		}
+	}
 	// split up very long moves
 	if (u->msec > 50 && !later && movevars.physicsmode != PHYSMODE_AG)
 	{
@@ -1338,8 +1365,8 @@ static void CL_PredictUsercmdPart (int pnum, int entnum, player_state_t *from, p
 	VectorCopy (from->gravitydir, pmove.gravitydir);
 
 	// P2455: SV_RunCmdPart checks the incoming body before PreThink and carrier cash-out, even on a
-	// zero-tick command; PMAg_Tick's later cap can use pm_maxvelocity instead. Command entry only: a
-	// CS16 lobby also checks at each native part (sv_user.c), which the client does not split.
+	// zero-tick command; PMAg_Tick's later cap can use pm_maxvelocity instead. A CS16 lobby's native
+	// parts each come through here (P2462), so each part is checked as the lobby checks it.
 	if (cl_pred_localchain && movevars.physicsmode == PHYSMODE_AG && from->pm_type == PM_NORMAL &&
 		!cls.demoplayback && !cl.playerview[pnum].spectator && PMAg_ContextValid(&movevars))
 	{

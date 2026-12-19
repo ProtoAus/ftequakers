@@ -1,5 +1,80 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2462 — Teleport gates as each player's command saw them, CS16 native parts in prediction, report classes and counters (client engine, server and client QC, tools)
+
+**Problem.** What P2455 left open:
+- Teleports one command early: 12 reports in the 18 Dec corpus, 8 from surf_industries plus surf_lodypreview and surf_prime_time_r3vamp.
+  - The client re-predicts the command a snapshot acknowledges using that snapshot's gate states (`TG_IOEff`).
+  - A lobby runs a packet's commands as it arrives and answers after the next physics frame.
+  - So a gate could reach the player in the reply to a command that had not seen it. That happens when a delayed output switches it in that physics frame (lodypreview *5, prime_time *129). It also happens when a zero-delay Enable lands later in the same touch pass than the gate's own touch (industries *18, then logic_case, then *19 or *20).
+  - The client teleported one command early and snapped back: 15188 u on lodypreview, as in the report.
+- On a cs16 lobby a Source map runs each command in 10 ms native parts. Each part gets a per-axis velocity check and its own touches (P2257, `SV_RunCmdPart`). The client predicted the command as one move, so a booster touched in the first part was clamped differently. Release clients send one tick per command there (`Net_MatchTicrate`, published `maxfps 1000`), so this only applies to multi-tick commands, for example under a packet ceiling.
+- `TF_Find` ran a linear strcmp and strcasecmp pass over up to 128 filter rows for every filtered slot on every predicted command.
+- Reports had no measure of what the player saw, no automatic class, and no counts of what the pipeline caught, sent and stored. P2455's local origin refresh was proven only on a fixture.
+- `tools/test_sourcepractice_ground.py --ag-isolation` stopped compiling when `FTE_TLS` moved into pmove.h, and stopped linking at P2241 (`PM_NoclipStep`). The standalone `tools/test_pm_ag_world.c` has the same link gap.
+
+**Change.**
+- **Gates as each player's command saw them (sv_entities.qc, sv_player.qc):**
+  - One clock stamps command parts, touches by the running command, and gate switches. Each gate keeps its last three switches.
+  - `SV_TrigStateSend` sends each player the gate as of their latest command part.
+  - The gate is marked for a re-send of the current state, which reaches them after their next commands. PostThink flags it for replies in frames without a tick, and StartFrame repeats the flag for clients the send loop had passed.
+  - A player with no command part for 0.25 s, such as during a TAS pause, gets the current state.
+  - A switch inside a player's own command counts as seen by that command, unless its touch pass already reached the gate or ran without it.
+  - A player behind a switch that the three-switch history had to drop gets the current state, as before.
+  - Per-player booster pads keep their own state, which on lobbies covers every push and setspeed pad. The clock restarts past 1e9.
+  - Server QC only: no client, wire or engine change.
+- **CS16 parts (cl_pred.c):** under the server's conditions (AG physics, 0.01 tick, game speed 1, not a spectator, `*lobby_cs16_source`, `fs_tickparts`), `CL_PredictUsercmd` splits the command with the server's own `PMAg_CS16CommandParts`. It predicts each part with the P2455 entry check, carry and impulse on the first part, and post-move hook offsets as the server runs them.
+- **Trigger filters (cl_triggers.qc):** `TF_Resolve` caches each slot's filter row and each multi-filter's sub-rows once, after the map's trigger walk. The table is never written after that, and every reload re-runs the walk.
+- **Report counters (cl_prederr.qc):** the context gains `counters session S over skipped marks dumps local valid invalid stored failed cancelled`. S is random per map, so readers never merge two players who used the same lobby slot. The reporter tag is P2462.
+- **Readers:** `prederr_report.py` gains the measures (visible correction from the `# 1` lines, commands and milliseconds to agreement, repeated snaps) and classes, in precedence order: velocity-clamp, stale-snapshot, teleport-early, teleport-late, filter-capacity, server-only-warp, frame-stall, unknown. `prederr_triage.py --health DIR` prints only aggregates: the funnel stored, ring, validated, paired by HTTP and replay-qualified, with reason codes, an ALERT for complete reports without a ring, classes by map, and counter totals per map session.
+- **Fixtures:** `test_sourcepractice_ground.py` compiles its AG isolation with `-DMULTITHREAD` and copies `PM_NoclipStep`. `test_ag_predict_velocity.py` runs `test_pm_ag_world.c`'s own suite in its build.
+
+**Verified.** Linux.
+- **Teleports:**
+  - Setup: an owned dedicated server and a rendered client on loopback with the P2455 binaries. The arms differ only in qwprogs.
+  - surf_lodypreview (stand in *5 and press *4; the map enables *5 five seconds later):
+    - Control: 10 of 21 measured cycles early, each off by 15188.24 u (field report 15188.30).
+    - Fix: 0 of 21 with the subagent's first version and 0 of 10 with its second.
+  - surf_industries, with print-only tracing:
+    - Control: 5 of 26 early. These were exactly the openings where the reply carrying "on" acknowledged the switching command.
+    - Second version: 0 of 12. That condition came up twice.
+  - An ordinary teleport (*10) was never early in 6 cycles on either build.
+  - Reviews:
+    - The subagent's own reviewer ran two rounds. Round 1's five findings are fixed; round 2 was clean.
+    - Two independent reviews followed (timing logic, consequences). They found nothing blocking. Their findings are fixed:
+      - A re-send set inside the send loop could be lost.
+      - A fourth switch could hand a lagging player a state nobody saw.
+      - A command part with no PostThink left the running player set.
+    - A second round found that re-sends from StartFrame alone missed replies in frames without a tick, and that a TAS pause kept re-sending. Both are fixed.
+    - A third round was clean.
+  - Final build on the new main base, arms differing only in qwprogs:
+    - lodypreview: control 7 of 20 early, fix 0 of 20.
+    - Ordinary teleport: 6 of 6 exact.
+  - The intermediate build had one late cycle in 18 ordinary teleports. It was a cycle 0 whose predicted fall after the rig's setpos ran behind the server's; the control shows the same post-setpos drift (24.84 u).
+- **Upload end to end (`tools/test_prederr_upload.py`, new client and final progs):** the lobby file has 441 of 441 ring rows, `reporter P2462` and the counters line, and `--health` reads them.
+- **Lossy socket (`tools/test_origin_loss.py`, new):**
+  - Setup: an owned dedicated server and a rendered llvmpipe client in a private network namespace. netem drops 25% and delays 100 ms on server-to-client packets only. 40 warps from rest to rest.
+  - The server's qwprogs gets one rig-only print of the command sequence each setpos ran after, because setpos rides the reliable channel and can land a packet or two after the command the client marked.
+  - Server without P2455's refresh: 68 stale rows over 13 warps, up to 15 rows (about 225 ms).
+  - P2455 server: 0 stale rows in 40 warps, 15 of which lost the first snapshot after the warp.
+  - Traffic: 83.2 bytes per server packet before, 96.1 after.
+- **CS16 on a real server:**
+  - Setup: surf_kitsune (VBSP) on an owned dedicated server with `cs16:surf_kitsune`. `serverinfo maxfps 50` makes the client send 20 ms commands.
+  - New client: 43 of 43 moving commands predicted in native parts.
+  - P2455 client: 44 of 44 predicted whole.
+  - Both showed 0.000 u error on flat ground.
+  - At the published `maxfps 1000` every command was one 10 ms tick on both clients, and neither split.
+- **CS16 fixture:** `tools/test_ag_predict_velocity.py` passes. With the pre-change `cl_pred.c` it fails on the first-part booster (`lobby parts x 0.000 vx 2000.000 vs predicted x -40.000 vx 5000.000`). Scope controls stay whole: no key, no tick parts, game speed 2, spectator, 250 Hz.
+- **Trigger filters:** the qcvm filter fixture passes at 108 and 129 filters. The new multi-filter check compares every cached index with `TF_Find`. A build with `TF_Resolve` emptied fails it.
+- **Readers:**
+  - Report tests 24/24 and triage tests 24/24. 12 deliberate reader mutants are each caught. A triage mutant that ignores the session number merges 5 sessions into 3 and fails.
+  - Corpus check, aggregates only, private: 555 lobby files. Stored 555, with a ring 449, validated 445, paired 301, replay-qualified 16. 77 complete automated reports from 13-18 Dec had no ring (the P2455 bug).
+  - Classes: stale-snapshot 221, server-only-warp 59, frame-stall 40, teleport-early 12, teleport-late 6, velocity-clamp 3, unknown 214. Median time to agreement 20 ms.
+- **Builds and reviews:**
+  - 0 QC warnings, qcframes and qcprec clean. `cl_pred.c` builds without warnings, and the server warning count matches the base tree (51).
+  - Two independent reviews (engine parts, QC cache and counters) found nothing blocking. Their low findings, counters on revoke and session grouping, are fixed.
+- **Not tested:** Windows; a live lobby; HTTP upload; teleports with two or more clients, real latency or loss; prime_time live; surf_lt_unicorn chains at runtime.
+
 ## Patch 2463 — Vulkan sun shadows from you, other players and animated props (client engine)
 
 **Problem.** OpenGL's sun casts every model (gl_alias.c's depth-only batches), your own body included: in live play the game adds the player rig each frame for its shadow only (`RF_EXTERNALMODEL`, `r_shadow_playershadows 1`). Vulkan's sun pass took its prop casters from the main view's draw lists, and only static Source props drawn with `vmt/vertexlit`. So on Vulkan nothing else cast a sun shadow: not your body, other players, hats and other non-Source models, nor any Source model with skin weights. That covers doors, fences, window bars, winches, radios, physics props, corpses and ragdolls (bhop_canals has all of these). In live play on Canals in the sun, OpenGL drew the player's shadow and Vulkan drew none.
