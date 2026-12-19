@@ -1,5 +1,21 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2459 — Lobby slow-practice finishes keep their replay on the TAS board (surfd only)
+
+**Problem.** A lobby `host_timescale` finish posts with TF_TAS and surfd files it on the community/tas board, but surfd's leaf grammar (`_LEAF_OK`) never learned the `tas` tag that e26b5768 (15 Nov) archived. Every such post logged "rejecting malformed rec leaf" and stood with rep 0: Lex's surf_monolith bonus 4 23.985 (18 Dec 16:52:04Z) and three older rows (medley bonus 4, anubis stages 2 and 3), all with their `_tas.rec` still in the run tree. test_replays.py's grammar pin had been failing on exactly this since then.
+
+**Change.** `_LEAF_OK` accepts `tas`, and submit_run drops a `tas` leaf on any board but TAS (a header without `flags` binds no board). The admin's default review queue leaves out TAS replays, like its other lists; `hold` still lists them. `surfd/p2459_tasleaves.py` links rows filed before the fix. A lobby community/tas row with rep 0, posted before `--before`, gets the one `tas` leaf in its leg directory that passes all of these: stamp and `end` equal its ticks; the digest is one of its account's installs (a guid row: its guid); `_rec_disagrees` accepts the header (these posts send no runid); mtime within 120 s of the post. It writes the replays row submit_run would have (less the post's `inev`) and raises the row's plat/pad/oldgame from the file the same way. It reads only without `--apply`. `--apply` refuses unless `--live-surfd`'s last `_LEAF_OK` (parsed, never run) accepts `tas`: an older generation cannot serve the leaf, and its sweep would REFUSE it for good. surfd's own checks are imported under a throwaway SURFD_HOME. No game, lobby or schema change. Behaviour now live through existing code: the sweep verifies each lobby TAS finish, and tasindex's lobby-replay rule keeps an upload off the slot (BACKLOG).
+
+**Verified.** Linux.
+- test_replays.py: all pass. Against main's surfd.py, the new section fails the way live does (rep 0, route 404). Without the board guard, a clean post files a `tas` leaf.
+- The backfill's replays and board rows equal a fixed submit_run's. Nine refusals hold, including another player's file and a stamp for another tick. Another player's file beside the row's own does not block it.
+- A capitalised map folder links. A row re-posted, or a leaf filed, between plan and lock skips only its row. `--before` and the live guard hold.
+- Twenty-one mutations fail a check: digest (dropped, no-digest leaves accepted, the SteamID allowed with or without installs), installs dropped or misspelt, recheck, already-filed, exact case, stamp, guard (dropped, failing open, digest-less probe, no re.compile check, eval, no assignment), mtime, marks, --before, URI quoting, and the admin queue fix (dropped, or keyed on tier).
+- test_board, tas, tasindex, segs, helped, oldgame, pad, plat, evidence, admin, web, surfd, sweep and recpublic pass. test_ranked's one failure (ban routes) is also on main.
+- Read-only dry run on the Pi against live surfd.db: would link 4, skipped 0. Every file's digest is one of the account's installs.
+- Three review rounds; their findings are fixed here or recorded in BACKLOG.
+- Not deployed: needs the next surfd generation, then `--apply`.
+
 ## Patch 2458 — Vulkan sun shadows from leafy, off-camera and high props (client engine and hl2 plugin)
 
 **Problem.** Vulkan's sun shadow pass reuses the camera's draw lists. Alpha-tested props sorted as opaque (tree branches, brambles, cattails, the Canals power tower) failed both its solid and its masked caster tests, so they cast nothing. Props outside the camera's view never cast. Prop casters were also clipped at each cascade's near plane, so a tree further up-sun than `r_shadows_distance` dropped out of the map. OpenGL clamps depth for every caster in an orthographic sun map and walks casters from the light. On the Canals route at 43.3 s, Vulkan drew no tree shadows on the floor or wall, and 12.9% of pixels differed from OpenGL by more than 24 levels.
