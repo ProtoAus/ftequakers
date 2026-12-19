@@ -182,8 +182,10 @@ qboolean SV_ContactShareSet(wedict_t *owner, wedict_t *guest, qboolean on)
 		memset(&sv_contactshares[g], 0, sizeof(sv_contactshares[g]));
 		return true;
 	}
+	// P2466: the sharer may itself be someone's guest. Its guests get only its
+	// own pair (SV_ContactMoverOwners never follows a chain of shares).
 	if (sv_portalgun_lobbies.ival != 1 || !SV_ContactPortalsAllowed(owner) || !SV_ContactPortalsAllowed(guest) ||
-		SV_ContactShareOwner(owner) || SV_ContactShareOwner(guest))
+		SV_ContactShareOwner(guest))
 		return false;
 	sv_contactshares[g].owner = o;
 	sv_contactshares[g].ownerid = svs.clients[o-1].userid;
@@ -203,6 +205,23 @@ wedict_t *SV_ContactMoverOwner(wedict_t *player)
 		return NULL;
 	owner = SV_ContactShareOwner(player);
 	return owner ? owner : player;
+}
+
+/* P2466: whose gun gates this player's mover and portal cameras use: its own
+   pair, and the pair of whoever shares with it. A guest without a gun has no
+   gates of its own, so it still gets exactly the owner's pair, in the same
+   physent order as before. */
+int SV_ContactMoverOwners(wedict_t *player, wedict_t *owners[2])
+{
+	wedict_t *shared;
+	int n = 0;
+	if (!SV_ContactMoverOwner(player))	// the practice mark and admission
+		return 0;
+	owners[n++] = player;
+	shared = SV_ContactShareOwner(player);
+	if (shared && shared != player)
+		owners[n++] = shared;
+	return n;
 }
 
 qboolean SV_ContactGateOwned(wedict_t *gate, wedict_t *player)
@@ -8805,7 +8824,8 @@ void AddAllLinksToPmove (world_t *w, wedict_t *player)
 {
 	int ming[2], maxg[2], g[2];
 	unsigned int i;
-	wedict_t *gate, *portalowner;
+	wedict_t *gate, *owners[2];
+	int o, nowners;
 	qboolean checked = false;
 	CALCAREAGRIDBOUNDS(w, pmove_mins, pmove_maxs);
 
@@ -8819,17 +8839,21 @@ void AddAllLinksToPmove (world_t *w, wedict_t *player)
 	AddPortalsToPmove(w, player, &w->portallist);
 	// Gun gates are SOLID_NOT in the world. Never let them fall back to map
 	// portal CSG (including on load before the game DLL has swept old gates).
-	if (w != &sv.world || !(portalowner = SV_ContactMoverOwner(player)))
+	if (w != &sv.world || !(nowners = SV_ContactMoverOwners(player, owners)))
 		return;
-	for (i = 0; i < countof(sv_contactgates); ++i)
-	{
-		gate = SV_ContactGateAt(i, portalowner);
-		if (!gate || ED_ISFREE(gate) || gate->v->solid != SOLID_NOT || !gate->xv->camera_transform)
-			continue;
-		checked = true;
-		if (!AddPmovePhysent(w, player, gate, true))
-			break;
-	}
+	for (o = 0; o < nowners; ++o)
+		for (i = 0; i < countof(sv_contactgates); ++i)
+		{
+			gate = SV_ContactGateAt(i, owners[o]);
+			if (!gate || ED_ISFREE(gate) || gate->v->solid != SOLID_NOT || !gate->xv->camera_transform)
+				continue;
+			checked = true;
+			if (!AddPmovePhysent(w, player, gate, true))
+			{
+				o = nowners;
+				break;
+			}
+		}
 	if (checked)
 		AddContactExitsToPmove(w, player);
 }

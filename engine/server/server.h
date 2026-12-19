@@ -1533,6 +1533,7 @@ qboolean SV_ContactGateSet(wedict_t *ent, wedict_t *player);
 qboolean SV_ContactShareSet(wedict_t *owner, wedict_t *guest, qboolean on);
 wedict_t *SV_ContactShareOwner(wedict_t *guest);
 wedict_t *SV_ContactMoverOwner(wedict_t *player);
+int SV_ContactMoverOwners(wedict_t *player, wedict_t *owners[2]);	//FTESurf P2466
 qboolean SV_IsContactGate(world_t *w, wedict_t *ent);
 qboolean SV_ContactGateOwned(wedict_t *gate, wedict_t *player);
 #define SV_MAX_CONTACT_GATES 32

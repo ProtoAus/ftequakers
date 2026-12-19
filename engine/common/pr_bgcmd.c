@@ -9320,6 +9320,7 @@ qc_extension_t QSG_Extensions[] = {
 #endif
 #ifdef HAVE_SERVER
 	{"FTESURF_PORTAL_PRACTICE2", NULL, 0,{NULL}, "Owner-scoped practice gates use a hull-contact aperture in player movement only (FTESurf P1929)."},
+	{"FTESURF_PORTAL_SHARE_OWN", NULL, 0,{NULL}, "A portal share guest keeps its own practice gun gates beside the shared pair, and a sharer may itself be a guest (FTESurf P2466)."},
 #endif
 	{"FTESURF_SV_GRAVITY_PERCMD", NULL, 0,{NULL}, "FTESurf Patch 1211: a player's .gravity reaches the mover on the next command, not the next network send, and svc_entgravity rides every frame. SSQC publishes it so CSQC predicts gravity only against a server that does this."},
 	{"FTE_CSQC_WINDOWCAPTION",			NULL,	1,{"setwindowcaption"}, "Provides csqc with the ability to change the window caption as displayed when running windowed or in the task bar when switched out."},

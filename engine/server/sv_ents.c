@@ -4468,8 +4468,9 @@ static void SV_AddPortalCameras(pvscamera_t *camera, wedict_t *player)
 {
 #ifdef USEAREAGRID
 	link_t *l;
-	wedict_t *p;
+	wedict_t *p, *owners[2];
 	unsigned int i;
+	int o, nowners;
 
 	int pass, before;
 
@@ -4488,17 +4489,16 @@ static void SV_AddPortalCameras(pvscamera_t *camera, wedict_t *player)
 		if (camera->numents == before)
 			break;
 	}
-	player = SV_ContactMoverOwner(player);
-	if (!player)
-		return;
-	for (i = 0; i < SV_MAX_CONTACT_GATES && camera->numents < SV_PVS_CAMERAS; ++i)
-	{
-		p = SV_ContactGateAt(i, player);
-		if (!p || ED_ISFREE(p) || !p->xv->camera_transform)
-			continue;
-		if (!SV_AddPortalCamera(camera, p))
-			return;
-	}
+	nowners = SV_ContactMoverOwners(player, owners);	// P2466: own pair and a shared one
+	for (o = 0; o < nowners; ++o)
+		for (i = 0; i < SV_MAX_CONTACT_GATES && camera->numents < SV_PVS_CAMERAS; ++i)
+		{
+			p = SV_ContactGateAt(i, owners[o]);
+			if (!p || ED_ISFREE(p) || !p->xv->camera_transform)
+				continue;
+			if (!SV_AddPortalCamera(camera, p))
+				return;
+		}
 #endif
 }
 

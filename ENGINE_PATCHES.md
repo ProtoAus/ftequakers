@@ -1,5 +1,22 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2466 — Portal sharing that just works, level crossings and no seam (server engine, server and client QC)
+
+**Problem.** Lex, 19 Dec: sharing portals was refused a lot or stopped working. An offer needed both portals placed first; a recipient holding either gun was refused, and so was anyone already using another pair; a guest's access ended on any death, respawn, hold or save load. Another player's gun could show twice, the robot's own prop plus a built-in stand-in moving at the 15 Hz pose. Walking halfway through a low wall portal to a high one stepped down, and walking back could kick you out. A body split by a gun portal showed a seam.
+- Measured on noneuclidean (dedicated loopback): a wall shot aimed below walk height landed at floor + 56.4, not + 64. PG_WalkAlign ran before PG_Shift, and the shift stopped as soon as the aperture fitted. The throat floor (PM_ContactBoxHeight, centre - PG_HH - 8) was then 7.6 under the room floor. A crossing arrived 7.66 above the exit ledge and dropped onto it. A reverse crossing's exact landing overlapped the room floor, so the mover fell back to PG_MoveTransform's 18-unit exit (y -494 instead of -511.625): the kick.
+- PG_DrawHeld passed the edict number to Body_Find, which takes the 0-based slot, so it found no body (or the next player's) and floated the stand-in at the network pose.
+- The seam: the near half shows only in front of the drawn oval (0.0625 out) and the portal view clips 0.25 off the exit wall, so about 0.31 units of the body were never drawn.
+
+**Change.** Engine: SV_ContactMoverOwners gives the mover and the portal cameras a player's own gun gates and its share owner's, never a chain of shares. A guest without a gun gets the same physents in the same order as before. SV_ContactShareSet admits a sharer who is itself a guest. New server extension FTESURF_PORTAL_SHARE_OWN. Game: an offer needs only an equipped gun (either) and a recipient who is playing and not in TAS; a newer share replaces an older one. With the extension a recipient's own gun keeps working beside the shared pair; without it the gun is put away and equipping one leaves the share. Access ends only for lasting reasons (TAS, leaving), not on death, respawn, holds or save loads (PG_Drop drops only the own pair; PG_Leave on disconnect). An unanswered offer cools for 15 s, a declined one 60. Any wall shot below walk height rises to walk height, including after the nearest-fit search. PG_DrawHeld finds the right body, and without one uses the engine's interpolated player. A split body is drawn 0.28 off each wall and the gun portal camera moves out by twice that, blending back to the exact view over the last 16 units before the opening.
+
+**Verified.** Linux client and server, three VMs without warnings, qcframes, no new engine warnings. Dedicated loopback in a private network namespace, software GL, noneuclidean:
+- Placement: shots at 20 and 28 degrees down now sit at -447.97 (were -455.76 and -455.62, one also shifted 11 sideways); eye-level, high and floor shots unchanged.
+- Crossing: low to high lands on the ledge at sill + 0.009 with no drop; the reverse lands at -511.625, not -494. No prediction corrections at 0, 30 or 60 ms lag.
+- Two clients, lobby profile: an offer before any portal, accepted by a player holding the other gun. The guest crossed the sharer's pair and then its own, with no corrections; after the guest was killed and respawned the share remained and still carried them.
+- Old server engine with this QC: the guest's gun is put away and the shared pair works. This engine with the old QC: unchanged behaviour (offers still need both portals, the share ends on death).
+- Screenshots: the floating stand-in gun is gone beside a robot holding a retail gun; the seam line across the robot's head and gun at the portal plane is gone.
+- Not tested: hardware GPU, Vulkan, Windows, live lobbies.
+
 ## Patch 2462 — Teleport gates as each player's command saw them, CS16 native parts in prediction, report classes and counters (client engine, server and client QC, tools)
 
 **Problem.** What P2455 left open:
