@@ -1,5 +1,29 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2483 — Progress lists put the maps you have started first (game only)
+
+**Problem.** Lex, 19 Dec: "progression screen needs to sort the maps of interest to the top, stages left, should show the maps you've completed stages on first before anything else for example." Both progress lists only filtered. The in-game Stats > Progress (cl_progress.qc Progress_Filter) kept the board's order. The menu's Maps table (m_courseui.qc Course_Order) sorted only on a column click, and a filter alone kept the map list's order.
+
+**Change.** Under a filter with no column sort, each list puts first the maps with some of the filtered kind done: stages for Stages left, bonuses for Bonuses left, every course for Main missing and One left. The most complete come first, then the fewest open, then the rest in the old order. In-game this is Progress_Interest, from the row's own bits. The menu uses Course_Interest from Course_Bits, and m_main.qc runs Course_Order for a filter as well as a sort. A column sort still wins.
+
+**Verified.** Linux, three VMs without warnings, qcframes. In-game list, in a headless practice copy with a scratch command, five fake rows went through Progress_Add and Progress_Filter (the menu's Course_Interest is the same rule over Course_Bits, not run):
+- Stages left: 3/4, 2/4, 1/4, then none.
+- Main missing: the started map first.
+- One left: 6/7 before 4/5.
+- Bonuses left (none started) and All: the old order.
+**Not tested:** real board data, the menu table.
+
+## Patch 2482 — No instant finish on staged maps whose end sits by the start (game only)
+
+**Problem.** Akatosh via Lex, 19 Dec: "surf_summer has end zone just next to start zone, just like on agtricks, so you can instantly finish." surf_summer's published Momentum zones put the main END 64 units from stage 1's start box at the same height. That is one of the twelve END-near-START tracks endnearstart.py counted (P454). SV_TimerBoundaryAllowed only checked required checkpoints, and these stages have none. A full run stepped from the start box into the END and finished: the live ranked #1 was 8 ticks (0.120 s, rep 91374, 19 Dec).
+
+**Change.** On a staged track (run_t_segs > 1), a full run's END needs at least one stage boundary behind it (run_t_seg > run_t_startseg). Otherwise it is refused with "the end counts after the stages, not from stage N". Stage runs, which end at their next boundary or the END, are unchanged. Middle stages that are skipped still finish, as SV_TimerEvent tolerates out-of-order splits. A full run always arms at the START (segment 0), and a save restores its start segment.
+
+**Verified.** Linux, three VMs without warnings, qcframes. A headless copy of the practice runtime with a two-stage zone file (start at spawn, END beside it, stage 2 far away), walking forward out of the start into the END:
+- control (main before this patch): "finish: 0:00.120";
+- subject: refused, no finish.
+**Not tested:** a lobby, the real surf_summer. The existing 0.120 board row is left for Lex to remove (it would need his yes, as agtricks' 1-tick row did).
+
 ## Patch 2476 — Slowed replays re-timed to their ticks (client QC)
 
 **Problem.** Lex, 19 Dec: "demo parts captured with host_timescale footage looks a bit jittery". A .rec sample's t is the command time the mover consumed (the v5 counted clock), carry included, but its pose is the last whole tick's. Slow practice sends two or more short commands a tick and P954 keeps at most one sample a tick, so the carry left at a sample switched between about 3 and 10 ms at 0.5. In Lex's surf_monolith bonus 4 slow run, every 6-8 ticks one tick of travel was stamped 22 ms after the last and two ticks 23 ms after. Interpolating on t played those stretches at 0.68x and 1.31x in turn, in the replay window and in the Record window's videos (which step the replay clock per video frame). In ordinary runs the carry stays put between hitches, so their samples stay on the grid (179 recent local runs: an ordinary one had at most 3 steps off the grid, the slowed ones 4-6% of all steps).
@@ -46,6 +70,7 @@ Client:
 - Headless rig screenshots 450 ms apart: the glow's halo pulses, the streak moves from the left edge to the top, and the rounded picture sits inside its frame.
 - One independent review (tournament flow and the spectate state machine). Its findings are in this version: the retry loop and exits other than ESC, a self-started spectate, stepping past ghosts, the no-spectate fallback, co-champions and mid-run viewers, the spin cvar, and the unlinked-guest label.
 - **Not tested:** a live multi-client tournament (knockout to watch, connecting seat, champion card), Windows, Vulkan. The name match misses a player renamed since taking the seat.
+
 ## Patch 2470 — Sun shadows on maps with a baked sun fall where the map's sun throws them, and reach 8192 units (client engine, hl2 plugin)
 
 **Problem.** Lex, on surf_colin_blaster_69000 with `r_shadows 2`: "the atlas is too small and you see the shadows fading in as you surf. also the shadows are not native to the map ... the shadows are not on the wall faces u would expect, but they cover the floor, so some walls are bright, with the shadows only reaching the floor".
@@ -369,6 +394,7 @@ No Windows build or lobby test.
 **Change.** Vulkan's prop sun casters use the depth-clamped pipeline when the device supports it, as world casters already did. Opaque-sorted props with an authored depth mask cast through that mask with the existing depth-only program, never as a solid quad; vertex-lit programs qualify. In the main view only, the VBSP plugin now lists off-camera props in shadow reach on Vulkan as shadow-only, if the model has a masked material (trees, bushes), without solving their lighting. Vulkan draws their surfaces into each cascade: masked ones through their mask, solid ones such as trunks as ordinary casters. Masked and off-camera props are skipped in a cascade they cannot touch once that cell already has a draw. Reflections, portals, captures and OpenGL are unchanged.
 
 **Verified.** Linux, RTX 2080 SUPER, 1080p 4x MSAA, full effects, out of season. Paused Canals stills, Vulkan vs OpenGL, pixels over 24 levels: 43.3 s 12.92% -> 6.29% (MAE 8.53 -> 4.85). The other five poses were unchanged (0.00-0.25%). OpenGL stills with the patch matched the unpatched OpenGL build (0.00%). A probe build showed the branch masks drawn into the atlas and the canal floor and wall using the sun receivers in live mode at every pose. Vulkan sync validation through a restart: no errors, 0 missed batches. Unit tests: all 11 Vulkan scripts and the Box3D test pass, including the updated masked-world test with an off-camera solid case. Cost, interleaved runs with warm pipeline caches. Canals first 51 s: Vulkan before 477-490 average, 1% 178-198, 0.1% 133-165. After: 449-453 average, 1% 170-175, 0.1% 119-141. OpenGL on the same segment: 379-385, 156-164, 102-128. Boreas: neutral (629-637 vs 633-639 average, lows mixed). The cache-seeded runs met one new 6.9 ms first-use compile (masked depth with clamp); the pipeline cache keeps it after that. No Windows build or lobby test.
+
 ## Patch 2457 — Shouldered bat and a baseball swing with follow-through (game only)
 
 **Problem.** Lex (18 Dec): the bat was held pointing forward, worst in first person; the swing was a flat 124-degree yaw sweep with a short cock either side; the bat (72) and long stick (112) were too long. The first-person view drew the shaft from an ad hoc screen-space mix, not the pose the hand used.
@@ -1961,6 +1987,7 @@ once per type and draws the old flat decal; an old bake with the new csprogs kee
 **Verified.** Linux, RTX 2080 SUPER, the Vulkan lane's nested-labwc harness (wsi-smoke.py; root FTESurf-worktrees/vkrain-20261212-sb, rainshots.sh / raingrim.sh / rainstat.py), surf_tensor2's start zone with Lex's mounted games, 4x MSAA. Streaks over the wall in four compositor captures each: OpenGL 3.78% of pixels, 33.8 levels over the background, 1.35 px wide; Vulkan before 1.57%, 54.2, 2.15 px; Vulkan after 4.52%, 32.1, 1.52 px. OpenGL with the trail shader remapped to the builtin matches its inline shader within shot-to-shot spread (3.59% / 27.9 / 1.31 px against 4.10% / 30.5 / 1.44 px). The Vulkan blob passed spirv-val. A map's rain tracers (APOW 0.8) go through the same program; not rig-tested on such a map.
 
 **The frame rate (no change here, BACKLOG.md).** surf_tensor2's start zone, same harness: OpenGL 590 fps, Vulkan 421. Vulkan's frame is CPU-bound and records a water reflection and refraction every frame (0.36 + 0.32 ms of CPU): with `hl2_water -1` Patch 2249's Vulkan beta profile draws Source water with both captures, OpenGL draws it flat. The ocean under the start area is on screen geometrically but hidden behind the walls. Vulkan with `hl2_water 0`: 585-606 fps; with `vk_source_effects 0` (OpenGL's defaults): 626-694 fps. The rain costs nothing measurable on either.
+
 ## Patch 2282 — The TAB board lists the Steam content that did not load
 
 **Problem.** Lex: knives, guns, arms, the Quake body and map packs all load from installed Steam games, and a player gets almost no word when one does not. A missing CS:GO install draws no knife, a CS:GO gun silently becomes the CS:S one, the Quake body silently stays stock; the only messages were console lines (`fs_knife_mount`, `QP_Refresh`) and P1382's 20 s centre banner, which covers map materials only.
@@ -2638,6 +2665,7 @@ Verified on Linux: fresh 4× map smoke on Canals and Pantheon, a live Vulkan por
 **Review.** Two independent reviewers (match flow; client draw safety) found, and this patch fixes: a refused score left the refused time as the lobby best, so slower runs were never sent; an overtime finisher could stay spectating; queued unacknowledged scores were invisible to the overtime scan; the outage clock ignored refusals and counted idle time; "wrong " matched non-pin refusals; Observe reported every break as "rules changed"; `tr_frame` silently merged with `cl_trail.qc`'s global (QC has no file scope), freezing the strip for the racer and breaking the trail's once-a-frame dedupe; the champion card drew an opaque board; the timer push ignored overlap; the round could start a replay download mid-run. A second round confirmed each fix and found two small follow-ups (the results board against a mid-height timer; finishers keep their retrying spectate while auto-spectate tries once; an honest false-start line when `!m` refuses), also fixed.
 
 **Verified.** Three VMs at 0 warnings, qcframes 0 globals in a frame. Native server fixture 79/79 (14 new `Tour_OvertimeMatters` cases, which caught one predicate bug and two wrong first-draft expectations; the countdown arm now asserts free movement), both negative controls still fail (no-score 8, no-hold-void 1, its marker moved into `Tour_StartReset`). Menu fixture 59/62, the 3 stale button-colour checks that fail on main. surfd `test_tournaments` 57 (the jitter test fails with `JITTER_MS` 1), `test_tournament_pool` 9, `test_party_lobbies` 51; qualifier unit tests including the code key. Headless two-client round-end playtest 14/14 checks, no VM error in the three logs; its first run caught a CSQC boundcheck (a non-short-circuit `||` reading `xs[-1]`) and its screenshots caught tied racers drawn as one and the strip overlapping the round clock, all fixed. Not exercised: a buzzer round with real runners (the practice partner does not surf), the animations in motion, the strip with players moving, the champion screen. Owner checks in lextest.md.
+
 ## Patch 2216 — GHEY on the less ridden side of a ramp; WASTED / YOU DIED on a hard hit (game QC only: cl_joke.qc, cl_board.qc, cl_hud.qc, cl_main.qc, cl_rampwear.qc, cl_hudedit.qc)
 
 **Problem.** Lex asked for two joke screens. Boarding the side of a ramp most players do not use should say "Ghey" in the middle of the screen, with copies of the word expanding over it like an impact, and a voice that is higher for each wrong-side board in a row; it may work only where demos say which side is popular. Players asked for a GTA "wasted" or Dark Souls "you died" screen when you crash into a ramp hard.
@@ -3426,6 +3454,7 @@ Runs in a non-default mode stay unranked. On lobbies they are not recorded eithe
 **Change.** On GoldSrc maps only, a `.mdl` `env_sprite` spawns a nonsolid Studio model with GoldSrc target, start-on and use behaviour, keeping origin, angles, skin, body and scale; other sprites are unchanged. A passable `.mdl` `func_train` is precached, starts at its first `path_corner` and follows its path with rotation; brush trains keep their placement and collision. On BSP30 worlds (`MDLF_GOLDSRCBSP`), rigid single-frame Studio models keep persistent vertex and index buffers built by the existing pose and mesh code, culled with pose-correct bounds; other models and shader, skin or pose combinations take the old path. Vulkan's first draw of a new Studio buffer gets a transfer-write to vertex-read barrier. Source maps never take the new path.
 
 **Verified.** QC: three VMs, zero warnings, qcframes clean. A `GS_TEST` build showed all 49 Cyberwave trains at their authored poses with advancing angles, and a named placeholder starting hidden and following use. Matched OpenGL views (960x540, RTX 2080 SUPER, CPU frame refresh, not presented FPS): Cyberwave start 22.45 to 0.98 ms, Demise ramp view 9.98 to 1.06 ms; the Demise screenshots are pixel-identical between the cull-only and static-buffer arms. Both maps and a Source control load, finish and screenshot on OpenGL and Vulkan, including a Vulkan `vid_restart`. The Source control submits the same 16 world batches with no Studio fast path. Developed by VividStorm on engine 146e15bfe. Rebuilt on main 87de0580a (client, HL2 plugin, fteqcc, three VMs at zero warnings) and rerun headless on OpenGL: Demise, Cyberwave and the Source control load and screenshot with no Host_Error, Cyberwave rebuilds its Studio buffers across `vid_restart` (174 rows), the Source control builds none, and the GoldSrc frames match the original verified frames (mean difference 0.05-0.09 of 255). Landed 5 Dec 2026 (worldofsurf-47).
+
 ## Patch 2151 — A portal door's far view culls to the door's rectangle on screen
 
 **Problem.** A portal door's far view (`GLR_DrawPortal`: a CSQC door such as bhop_canals' `linked_portal_door`, or a q1/q3 portal camera) built its frustum from the whole screen around the far eye plus a near plane at the door (upstream's "we can probably scissor a smaller frusum"), so the world walk, the HL2 plugin's leaf and prop culls and the entity culls kept everything the far eye could see. Its image is only ever seen through the door: it is drawn into a screen-sized target the door samples at its own screen position (or straight into the framebuffer behind the door's depth mask), with the outer view's projection. On bhop_canals the frames that draw a door are about half of the slowest 0.1%, and the door's view alone was about 2 ms of each.
@@ -16742,6 +16771,7 @@ Unlit, two-texture, vertex-lit (model) and imposter programs keep the raw value,
 
 **Left.** The room's lit surfaces without $color read about 70% of CS:S (stairs 56 against 81, the back wall now
 52 against 75) while its arch reads brighter (105 against 82): not a $color matter, not measured further.
+
 ## Patch 1280 — one viewmodel light sample shared by every viewmodel entity (client exe)
 
 **Problem.** Lex (4 Nov): the CS:GO hands sink the frame rate "all the time, while rendering". Not skinning (the arms
@@ -16837,6 +16867,7 @@ note on why they stay at 110).
 
 **Left.** A change of the setting applies when a map's lightmaps are next built (a new map, or vid_restart). An
 exe-only install pads without the plugin's bicubic shaders.
+
 ## Patch 1271 — an unvised Source map culled by area, as Source (hl2 plugin)
 
 **Problem.** Lex (3 Nov), surf_voyager saves 3 and 4: "reverse LOD for things outside the skybox? cutting off
@@ -16908,6 +16939,7 @@ nested views apart, reset where the frame's batches restart.
 
 **Left.** The held-back meshes draw after every blend batch, so translucent things in front of such a model draw
 under them (the pane has done this since Patch 878); two Refract meshes on one model draw in reverse order.
+
 ## Patch 1277 — shader permutations a run had to compile are compiled at the next load instead (client exe)
 
 **Problem.** Lex (4 Nov): "I would love if the game was stable and not randomly loading in shaders and assets
@@ -16954,6 +16986,7 @@ built from the census maps would cover it. Other stalls found, not changed here:
 - The first view of a portal or water surface on boreas (GLBE_GenerateBatchTextures, ~30 ms).
 - Model lighting traces beside movers on surf_voyager (VBSP_WorldLightVisible, 8-13 ms).
 - Opening a replay (80-380 ms; not during play).
+
 ## Patch 1276 — the main view's water and glass reflections drawn multisampled (client exe)
 
 **Problem.** Lex (4 Nov), passing on a chatter: "would it be cheaper to still do the low res but msaa the
@@ -16985,6 +17018,7 @@ changed 12,055 more; a full-size 1024x1024 capture changed as many as 4x but sta
 a9b8a2ec repeats those counts and logs 960x600 at 0/4/8 samples and 1024x1024 at 0.
 
 **Left.** A refused first resolve shows one stale frame (under MSAA the capture's own FBO is not cleared).
+
 ## Patch 1253 — surfd: Momentum Beta boards collected; approval wipes followed only where Momentum's board shows them
 
 **Problem.** Lex (3 Nov), "yes please to all" on P1240's open items, the third of which was split
@@ -17087,6 +17121,7 @@ stale after a mid-map file change, and that a resort from inside a lookup could 
 
 **Left.** The previous maps' shaders are still re-read at every later map change (~80 ms by the third map): shader
 uses are never released at Mod_Purge.
+
 ## Patch 1264 — Source radiosity normal mapping on bumped brush faces (hl2 plugin + one r_surf.c line)
 
 **Problem.** Lex (3 Nov): bhop_ceaseless's walls have no bump mapping (save 34). vmt/lightmapped drew the
@@ -17128,6 +17163,7 @@ list's card for it: thumbnail, name, "by <author> | MOM T | KSF T | stages".
 **Verified.** Rig, a dedicated server's changelevel to surf_eternity under a client that joined from the
 menu: scr_loadingmap read surf_eternity from the model list to the end of the load and "" after it; the
 card drew with the thumbnail and "by Hardex | MOM - | KSF T1".
+
 ## Patch 1262 — alpha-to-coverage: alpha-tested Source materials smoothed under MSAA
 
 **Problem.** Lex (3 Nov), after P1260: trees and fences stay jagged under MSAA. An alpha-tested material
@@ -17218,6 +17254,7 @@ percent, from serverkey.
 and the server's csprogs: the installed exe showed a black screen and the console bar during a 6 MB
 download; the first cut froze 21.7 s after the download; this build kept the screen up throughout, the
 downloaded world's load had no gap over 160 ms, and the join completed with the csprogs downloaded.
+
 ## Patch 1257 — near clip 2 by default; viewmodels keep 1
 
 **Problem.** Fake-sky faces z-fought with the shell 16 units behind them from far away (P1251 pulled the
@@ -29979,6 +30016,7 @@ One review (translation against modulate_dx9.cpp and the tail); its `$alpha` and
 applied, transparent texels are not faded to grey, and DecalModulate's `$mod2x`
 branch writes DST_COLOR*(1-SRC_ALPHA) where Source always doubles (BACKLOG). The
 streaks at the stage box's edges remain.
+
 ## Patch 766 — borderless stays visible to display capture (`vid_borderless_capture`)
 
 **Problem:** OBS display capture showed the owner's borderless game as black, with a
@@ -30548,6 +30586,7 @@ spectate hold (msec 0, no touches) is replayed as a P672 HOLD by FTESurf; a
 standing hull with duck held is a forced stand only at the full standing eye
 (`STAT_VIEWHEIGHT`), else a duck in progress; the reconcile runs on every
 snapshot-seeded replay, not only the propagated one.
+
 ## Patch 753 — `!r`, `!m` and the save-lock load key are predicted (QC only)
 
 **Problem:** `!r`/`!m` and a save load waited a round trip and then snapped:
@@ -30587,6 +30626,7 @@ now expired after 0.25 s), the hold backstop landing before a fast tap's load,
 command (now `input_impulse`), the fixangle snap-back (now a Patch 396 predicted
 snap), and a non-short-circuit `||` that would have written through an
 unallocated ring on any client off this path. All fixed and re-measured.
+
 ## Patch 755 — Steam pictures stay on disk and draw from it at once (QC only)
 
 **Problem:** P715's picture cache kept each copy for one local day, so every
@@ -31579,6 +31619,7 @@ version.json and both signed update feeds are byte-identical. No release,
 archive, game install, lobby service/restart or backend change. Details and
 hashes: FTESurf tools/p719sitecopy.md. Detector effectiveness is not retested
 or claimed by a wording change.
+
 ## Patch 722 — Steam friends, player roster and overhead labels
 
 ### Problem
@@ -59800,6 +59841,7 @@ rocks already have a directional term. Part 2's `ignoresuppress` is correct but 
 rock is bright enough for a 4.5% modulation to clear the bar. The 12 inserted bytes are *inferred* to
 be `shadow_cast_offset` from their position and from being identically zero — nothing reads them, so a
 wrong name costs nothing, but it is a name and not a citation.
+
 ## Patch 309 — 89.6% of the turn-key press records in an honest run described presses that never happened  *(APPLIED — `engine/client/in_generic.c` only (one block inside `IN_Journal_Event`), plus `tools/hidcheck.py` and `tools/test_hidcheck.py`. No header change, no new cvar, no backend change. VERIFIED: three runs of four arms on one binary, `engine/release/fteqw64.exe` B8C976C60728, `cfg/testrun/p309rep.cfg`.)*
 
 Measured on Lex's clean bhop_eazy PB (`data/runs/bhop_eazy/main/0004976_pb`):
