@@ -1,5 +1,18 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2465 — Reset graphics settings to their defaults (game only)
+
+**Problem.** A player tuned the Graphics panel for surf_aether's reflections, set things back by hand and was left at 330-350 FPS, unable to tell whether every setting was back at its default. Neither the panel (hud_gfx / gfx_menu) nor Settings > Graphics could reset, show a default or list what had changed.
+
+**Change.** sh_gfx.qc gains Gfx_DefaultValue and Gfx_ResetAll over the 50-row table both pages share. A row's default is cvar_defstring: cvar_lockdefaults turns default.cfg's `set` into the default, and an engine or plugin registration keeps its own default under an earlier saved value (Cvar_Register). The CSQC vbsp_* switches use their registered 1, because registercvar leaves a cvar that a saved `seta` already created alone, default string included. Collision rows 19/20 (the server's), missing, read-only and stand-in cvars are skipped, and LateWarp rows need latewarp_option. The panel's footer gets Reset all, applied on the second press within 3 s in Gfx_Input, where LateWarp's builtin acts. It also adds a dot on each row off its default, a Default line in each tooltip, `gfx_menu reset` and `gfx_menu defaults`. Settings > Graphics has the same Reset all at the top. Values are set with `seta`, as the rows already are; * rows still need Reload map, and the result line counts them.
+
+**Verified.** Linux, three VMs without warnings, frame check, release patch-notes parser. A headless copy of the practice runtime (P2444 client and plugin) was used for all of the following.
+- **Fresh install:** 49 of 50 rows sit at their detected defaults. The 50th, r_bloom, is set to 0 by that practice's own boot.cfg.
+- **Saved config:** with 43 settings changed (game switches, plugin and engine cvars, LateWarp), `gfx_menu defaults` listed all 43 with the fresh values as defaults, including default.cfg's 4x MSAA, 2x reflection AA and hl2_animated 1. `gfx_menu reset` set all 43, 17 needing Reload map, and afterwards every row equalled the fresh install except that boot.cfg bloom.
+- **Clicks:** through Gfx_Input, a first press only arms, a press after 3.5 s re-arms, and a quick second press resets (43 -> 0). Through the menu's ui_click, the first click arms and the second resets (43 -> 0).
+- **Screenshots:** markers before and gone after; Confirm reset and the result line; the menu's CHANGED / CLICK AGAIN pills.
+- **Not tested:** Windows, Vulkan, the newest engine.
+
 ## Patch 2464 — Bat clear of the helmet, kick by reach, carried weight, loose sticks and a one-handed ramp hold (game only)
 
 **Problem.** Lex (19 Dec, on P2457): the resting bat poked into Ragdoll Man's head; the farther out a hit lands the harder it should kick, so longer sticks kick more; bats, sticks and lances sat still in the hands while walking; a held stick vanished when its holder was ragdolled; on a ramp he wanted one hand on the stick and the other bracing, swinging one-handed. Measured on the P2457 keys with a new helmet check in tools/stick_curve.py (grip = hand key + 21 at standing height, a 6.9 helmet 38.6 up leaning with the swing's load, Stick_Draw radii): the bat rested 2.0 units inside the helmet, the reset behind the head went 3.8 in and right click's shoulder switch 4.5.
