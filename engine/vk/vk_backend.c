@@ -2455,6 +2455,11 @@ static texid_t SelectPassTexture(const shaderpass_t *pass)
 // pane in this view. Model panes still copy separately. Their posed vertices
 // and normal-map displacement cannot be bounded by the model header AABB.
 static const struct vk_rendertarg *vkbe_flatcopytarget;
+//FTESurf Patch 2460: each new $currentrender image's number, and the one scene target that trades resolves with it
+static unsigned int vk_currentrender_gen;
+static struct vk_rendertarg *vk_currentrender_owner;
+static void VKBE_RT_DropAlt(struct vk_rendertarg *targ);
+extern cvar_t vk_refract_swap;
 static qboolean VKBE_FlatRefractPane(const shader_t *sh)
 {
 	extern cvar_t r_nearestsort;
@@ -2473,6 +2478,77 @@ static qboolean VKBE_FlatRefractPane(const shader_t *sh)
 			(!sh->prog && sh->passes[0].numMergedPasses != sh->numpasses))
 		return false;
 	return VKBE_IsRefractProgram(prog->name);
+}
+
+/*FTESurf Patch 2460: a Refract copy of the main view's MSAA scene ended the pass, whose resolve wrote the whole
+  single-sample image, then copied that image into $currentrender: a second full-screen read and write. surf_boreas'
+  ice props ($refractamount 1: not even GL's P2198 rectangle applies) took 15 a frame, 1.1 ms of 2.4. Instead the two
+  images trade places: the resolve just written becomes $currentrender, and the resumed pass resolves into the old
+  copy, through a second framebuffer made around it. The render pass already orders both hazards (its resolve
+  attachment starts UNDEFINED after shader reads, ends SHADER_READ_ONLY before them). Each struct keeps its sampler
+  and generation; the images, their memory, views and usage move. Every pixel sampled is the same as the copy's.*/
+static void VKBE_AltPurge(void *ptr)
+{
+	vkDestroyFramebuffer(vk.device, *(VkFramebuffer *)ptr, vkallocationcb);
+}
+static void VKBE_RT_DropAlt(struct vk_rendertarg *targ)
+{
+	if (targ->altframebuffer)
+		*(VkFramebuffer *)VK_AtFrameEnd(VKBE_AltPurge, NULL, sizeof(VkFramebuffer)) = targ->altframebuffer;
+	targ->altframebuffer = VK_NULL_HANDLE;
+	targ->altview = VK_NULL_HANDLE;
+	targ->altgen = 0;
+	if (vk_currentrender_owner == targ)
+		vk_currentrender_owner = NULL;
+}
+static qboolean VKBE_SwapCurrentRender(struct vk_rendertarg *targ, vk_image_t *img, texid_t *slot, qboolean resolved)
+{
+	vk_image_t t;
+	VkFramebuffer fb;
+	if (!vk_refract_swap.ival || !resolved || slot != &shaderstate.tex_currentrender || !VKBE_RefractPrimaryView() ||
+		targ->cubeface || targ->externalimage || !targ->framebuffer || !targ->restartinfo.renderPass ||
+		!(img->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) || !(targ->colour.usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) ||
+		img->vkformat != targ->colour.vkformat || img->width != targ->width || img->height != targ->height ||
+		!img->image || !img->view || !targ->colour.view || !targ->depth.view || !targ->mscolour.view)
+		return false;
+	if (vk_currentrender_owner != targ)
+	{	// one scene target trades with the copy; another one only copies
+		if (vk_currentrender_owner)
+			return false;
+		vk_currentrender_owner = targ;
+	}
+	if (!targ->altframebuffer || targ->altview != img->view || targ->altgen != vk_currentrender_gen)
+	{
+		VkFramebufferCreateInfo fbinfo = {VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+		VkImageView attachments[3] = {img->view, targ->depth.view, targ->mscolour.view};
+		VKBE_RT_DropAlt(targ);
+		vk_currentrender_owner = targ;
+		fbinfo.renderPass = targ->restartinfo.renderPass;
+		fbinfo.attachmentCount = 3;
+		fbinfo.pAttachments = attachments;
+		fbinfo.width = targ->width;
+		fbinfo.height = targ->height;
+		fbinfo.layers = 1;
+		if (vkCreateFramebuffer(vk.device, &fbinfo, vkallocationcb, &targ->altframebuffer) != VK_SUCCESS)
+		{
+			targ->altframebuffer = VK_NULL_HANDLE;
+			return false;
+		}
+		targ->altview = img->view;
+		targ->altgen = vk_currentrender_gen;
+	}
+
+	t = targ->colour;
+	targ->colour.image = img->image, targ->colour.mem = img->mem, targ->colour.view = img->view, targ->colour.usage = img->usage;
+	targ->colour.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;	// as before: the resumed pass discards it (UNDEFINED), then resolves into it
+	img->image = t.image, img->mem = t.mem, img->view = t.view, img->usage = t.usage;
+	img->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;	// the ended pass's final layout for its resolve
+	fb = targ->framebuffer;
+	targ->framebuffer = targ->altframebuffer;
+	targ->altframebuffer = fb;
+	targ->altview = img->view;
+	targ->restartinfo.framebuffer = targ->framebuffer;
+	return true;
 }
 
 static qboolean T_Gen_CurrentRender(void)
@@ -2510,7 +2586,10 @@ static qboolean T_Gen_CurrentRender(void)
 	{
 		VK_DestroyTexture(tex); // The previous image can still be in flight after resize.
 		tex->vkimage = img = Z_Malloc(sizeof(*img));
-		*img = VK_CreateTexture2DArray(targ->width, targ->height, 1, 1, -(int)format, PTI_2D, 0, tex->ident);
+		//P2460: also a resolve attachment and a copy source, as VKBE_RT_Gen's colour, so the two can trade places
+		*img = VK_CreateTexture2DArray(targ->width, targ->height, 1, 1, -(int)format, PTI_2D,
+			VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, tex->ident);
+		vk_currentrender_gen++;
 		if (!img->view)
 		{
 			VK_DestroyTexture(tex);
@@ -2542,6 +2621,9 @@ static qboolean T_Gen_CurrentRender(void)
 				VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
 				VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
 
+	if (VKBE_SwapCurrentRender(targ, img, slot, resolved))
+		;	// P2460: the resolve the ended pass just wrote IS the copy
+	else
 	// Copy the active single-sample colour (the resolve image for MSAA).
 	{
 		VkImageCopy region;
@@ -7299,6 +7381,10 @@ void VKBE_DrawMesh_Single(shader_t *shader, mesh_t *meshchain, vbo_t *vbo, unsig
 
 void VKBE_RT_Destroy(struct vk_rendertarg *targ)
 {
+	if (targ->altframebuffer)	//FTESurf Patch 2460
+		vkDestroyFramebuffer(vk.device, targ->altframebuffer, vkallocationcb);
+	if (vk_currentrender_owner == targ)
+		vk_currentrender_owner = NULL;
 	if (targ->framebuffer)
 	{
 		vkDestroyFramebuffer(vk.device, targ->framebuffer, vkallocationcb);
@@ -7328,7 +7414,7 @@ static void VKBE_RT_Purge(void *ptr)
 	VK_DestroyVkTexture(&ctx->colour);
 }
 #define VKBE_RT_COLOUR_USAGE (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT)
-#define VKBE_RT_INTERNAL_COLOUR_USAGE (VKBE_RT_COLOUR_USAGE | VK_IMAGE_USAGE_TRANSFER_SRC_BIT)
+#define VKBE_RT_INTERNAL_COLOUR_USAGE (VKBE_RT_COLOUR_USAGE | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)	//P2460: TRANSFER_DST, a traded image may take a copy later
 
 // Limits for a single-sample, linearly sampled RGBA8 target allocated by VKBE_RT_Gen.
 VkExtent2D VKBE_RT_RGBA8Extent(void)
@@ -7385,6 +7471,7 @@ void VKBE_RT_Gen(struct vk_rendertarg *targ, vk_image_t *colour, uint32_t width,
 		}
 	}
 
+	VKBE_RT_DropAlt(targ);	//FTESurf Patch 2460: its views are going
 	if (targ->framebuffer || targ->externalimage)
 	{	//schedule the old one to be destroyed at the end of the current frame. DIE OLD ONE, DIE!
 		purge = VK_AtFrameEnd(VKBE_RT_Purge, NULL, sizeof(*purge));
@@ -7456,6 +7543,7 @@ void VKBE_RT_Gen(struct vk_rendertarg *targ, vk_image_t *colour, uint32_t width,
 	else
 	{
 		VkAssert(vkCreateImage(vk.device, &colour_imginfo, vkallocationcb, &targ->colour.image));
+		targ->colour.usage = colour_imginfo.usage;	//FTESurf Patch 2460: VKBE_SwapCurrentRender checks it
 		DebugSetName(VK_OBJECT_TYPE_IMAGE, (uint64_t)targ->colour.image,
 			targ == &shaderstate.water[r_refdef.recurse].reflection ? "Water Reflection Colour" :
 			targ == &shaderstate.water[r_refdef.recurse].refraction ? "Water Refraction Colour" : "RT Colour");
@@ -9245,6 +9333,8 @@ static qboolean vk_voidoverview;
 
 #include "vk_rigid_props.h"
 
+cvar_t vk_refract_swap = CVARFD("vk_refract_swap", "1", CVAR_NOTFROMSERVER,
+	"Faster glass and water refraction: the main view's own screen resolve becomes the screen copy, with no extra copy. 1 on, 0 off.");	//FTESurf Patch 2460
 cvar_t vk_opaquelist = CVARFD("vk_opaquelist", "1", CVAR_NOTFROMSERVER,
 	"Skip empty Source world batches. 0 full walk, 1 sparse, 2 check order against the full walk.");
 #include "vk_opaque_list.h"

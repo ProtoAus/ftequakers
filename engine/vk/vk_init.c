@@ -52,8 +52,9 @@ void VK_RegisterVulkanCvars(void)
 	Cvar_Register (&vk_dualqueue,				VKRENDEREROPTIONS);
 	Cvar_Register (&vk_gpu_profile, VKRENDEREROPTIONS);
 	{
-		extern cvar_t vk_source_world_warm, vk_source_world_warm_threads, vk_opaquelist;
+		extern cvar_t vk_source_world_warm, vk_source_world_warm_threads, vk_opaquelist, vk_refract_swap;
 		Cvar_Register(&vk_opaquelist, VKRENDEREROPTIONS);
+		Cvar_Register(&vk_refract_swap, VKRENDEREROPTIONS);	//FTESurf Patch 2460
 		Cvar_Register(&vk_source_world_warm, VKRENDEREROPTIONS);
 		Cvar_Register(&vk_source_world_warm_threads, VKRENDEREROPTIONS);
 	}

@@ -269,6 +269,11 @@ struct vk_rendertarg
 	VkCommandBuffer cbuf;	//cbuf allocated for this render target.
 	VkFramebuffer framebuffer;
 	vk_image_t colour, depth, mscolour;
+	//FTESurf Patch 2460: the main view's MSAA scene also resolves into the $currentrender image, through this
+	//framebuffer (made with that image's view, of that image's generation); T_Gen_CurrentRender trades the two
+	VkFramebuffer altframebuffer;
+	VkImageView altview;
+	unsigned int altgen;
 
 	image_t q_colour, q_depth, q_mscolour;	//extra sillyness...
 
