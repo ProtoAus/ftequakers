@@ -1,5 +1,18 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2480 — Tournament draft clock waits out a surfd stall (surfd only)
+
+**Problem.** Lex, 19 Dec UTC: "tournament crashed in the middle of map picking today, the whole backend seem to crash?". surfd answered no request at all from 12:44:34 to 12:45:05 UTC (a worker restart; the next worker served from 12:45:08). Lex's room was 8 s into a draft turn that began at 12:44:26, and the party draft clock (party_lobbies.turn_clock, P1650) counts wall time from the turn's start (`_turn_at`). The first poll back (12:45:09) had 2 s left, and at 12:45:11 the clock banned or picked a map for the player on turn, who could not have clicked during the stall. The host closed the room at 12:45:15 and hosted a new one at 12:45:19, which played out. The room's state itself came through intact (it is all in surfd.db), and it was not the 11:31 generation activation: no room existed then.
+- How it was read: the access log's reply sizes. 2620 -> 2619 at 12:45:09 is the same state with a one-digit `turn_left`; +24 at 12:45:11 is a card change (+10, as every click) plus the clock's note, exactly 45 s after the turn's start. At 12:45:15 one signed reply (the host's cancel) is followed by the other members' "not a current member" views and an empty directory.
+
+**Change.** `party_lobbies.stall_pause`: a room's draft clock runs only while a member can reach the room. `tournament_parties.touched` is the room's last signed member request (every signed state poll and action writes it; menus sign one every 3-8 s). A silence longer than `STALL_SECONDS` (15) is added to the current turn's start or the blind stage's end, when the next request (a member's or the directory's) runs the clock, before the overdue check. It is credited once: the next gap starts from the moved start. Member fast views stay read-only. A room nobody reaches waits as well; it still idles out after 15 minutes.
+
+**Verified.** Linux. surfd test_party_lobbies 55 pass (4 new), test_tournaments 58, test_tournament_pool 9, test_social.
+- The stall replayed (10 s of polls, then 36 s of silence past the deadline): the first poll back keeps the turn with 35 s left, no card moves, no new revision; the directory and the next poll do not credit it again (33 s left 2 s later); with polls the turn still runs out for an idle player. Control: the same timeline with the pause off bans a map for the player on turn, as live. Blind stage: the same (20 s left, the choice kept, revealed after 20 polled seconds). Directory reads alone pause a room no member reaches.
+- The three new subject tests fail against main's `party_lobbies.py`. The P1650 clock tests now poll while time passes, as menus do; they pass against both.
+- Generation 412435dd's runtime `party_lobbies.py` is main's before this patch (sha256 7039be00...).
+- Not tested: a live stall.
+
 ## Patch 2469 — Chat commands with a dot, !startpos and !drop, console commands from the chatbox (game only)
 
 **Problem.** Lex, 19 Dec: `.ready` did nothing in a tournament warmup; every chat command should also work with `/` and `.`. And `!startpos` or `!drop` should work from chat, "pipe directly into the console or something". ChatCmd_Normalize (sh_chatcmd.qc, P1295) already read a leading `/` as `!`, but not `.`. Neither `!startpos` nor `!drop` was a chat word: the console has `startmark` (sv_player.qc) and `drop` (cl_weapon.qc WP_Drop -> `cmd weapon_drop`).
