@@ -1,5 +1,35 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2477 — Tournament: knocked-out spectate, connecting seats, Ready glow, champion view (game only)
+
+**Problem.** Lex, 19 Dec. A knocked-out player's spectate was "jittery and doesn't have third person and freecam"; `!play` then spectate was the one wanted. Players showed as "spec" while connecting, with their name twice. Seat offer and Ready needed more importance, "like an outer glow that rotates". "The avatar cutout for the winner doesn't quite work". "Spectate the winner in third person while rotating the camera. Allow space bar to change modes and disable the spinning."
+- Knocked out (role 3), a player was made a QW spectator (Tour_Spectate: `*spectator 1`, noclip) on the engine's own tracking, not the game's spectate (cl_spectate.qc).
+- Tour_Hud matched a seat to a slot only through `*phash`/`*ahash`. A joining player has a name before those keys arrive, so the seat row showed them and the "here, not on the roster" pass listed them again as spectating.
+- TFx_Face drew the full-size picture as a square drawpic inside a frame with 0.22-radius corners and a 3 px ring, so its corners stuck out past the arcs.
+
+**Change.** Server:
+- Tour_CanSurf keeps role 3 a body through a scored round and the finished phase whenever the game's spectate is offered (SV_SpecOffered). Without it, as before, they stay QW spectators.
+- Tour_AutoWatch (Tour_PreThink) puts the body on SV_SpecStart of a competitor, one try every 2 s while nobody is there. A refusal makes it a ghost for the round rather than a retry loop, and a spectate the player started counts as the round's watch.
+- SV_SpecRelease calls Tour_SpecEnded. An exit the player made (ESC, a move, !r, a load, a replay) is `!play` for the round. The target leaving, a round reset, the server or a disconnect keep them watching.
+- During a scored round SV_SpecTarget offers only competitors (Tour_SpecTargetOK), and Spec_Step skips slots without `*tqplayer`.
+- The watcher's avatar is freed while auto-watching, so the body is not drawn. The countdown resets role 3 as it does competitors (Tour_StartReset, respawn). `!watch` and `!play` switch between the two. Tour_Connected and Tour_Clear zero the new fields.
+
+Client:
+- Tour_Hud seats a still-connecting slot (not *fsready or no *ahash) whose name is an unfilled seat on that seat as "connecting". Other loading slots read "connecting"; unlinked guests stay "spectating".
+- UK_CallGlow (sh_uikit.qc) draws a pulsing halo and a streak running round the edge, about 1.4 s a lap. It is used on Accept seat and I'm ready (menu room) and on Accept seat and Ready (F6 panel) while they wait for the player.
+- TFx_RoundPic cuts the champion's picture to the frame's rounded square: one convex 2D fan, looked up as drawpic is (PR_R_PolygonShader -> R_RegisterPic). The letter fallback is the same shape.
+- Tour_ChampCam asks a viewer with a body for the game's spectate of the winner, third person (mouse, SPACE first/third/free, ESC leaves). It does not ask a co-champion or a player mid-run. A QW spectator keeps the orbit, whose spin (hud_tour_champcam_spin) now stops when the mouse moves. The third-person auto-rotate until SPACE arrives with Battle Surf's `spc_spin`, in a follow-up.
+
+**Verified.** Linux, three VMs without warnings, qcframes, the release patch-notes parser.
+- tools/test_tournament_server.py on the rebased tree passes all new checks:
+  - knocked-out seats keep a body with the game's spectate offered and stay spectators without it;
+  - competitors only as targets in a scored round;
+  - an own exit (leave, respawn) is `!play` and a target loss or reset is not;
+  - `!watch` returns.
+  Its two failures ("run with a spectate pause ignored", "a check gap ... P2291") fail identically on main with this PC's Nov 23 server binary.
+- Headless rig screenshots 450 ms apart: the glow's halo pulses, the streak moves from the left edge to the top, and the rounded picture sits inside its frame.
+- One independent review (tournament flow and the spectate state machine). Its findings are in this version: the retry loop and exits other than ESC, a self-started spectate, stepping past ghosts, the no-spectate fallback, co-champions and mid-run viewers, the spin cvar, and the unlinked-guest label.
+- **Not tested:** a live multi-client tournament (knockout to watch, connecting seat, champion card), Windows, Vulkan. The name match misses a player renamed since taking the seat.
 ## Patch 2470 — Sun shadows on maps with a baked sun fall where the map's sun throws them, and reach 8192 units (client engine, hl2 plugin)
 
 **Problem.** Lex, on surf_colin_blaster_69000 with `r_shadows 2`: "the atlas is too small and you see the shadows fading in as you surf. also the shadows are not native to the map ... the shadows are not on the wall faces u would expect, but they cover the floor, so some walls are bright, with the shadows only reaching the floor".
