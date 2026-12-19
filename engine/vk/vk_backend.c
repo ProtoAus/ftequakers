@@ -6944,9 +6944,14 @@ static void VKBE_EntityLightUniforms(vkcbuf_entity_t *fte_restrict cbe, const en
 
 static void VKBE_EntityMatrices(const entity_t *e, const model_t *mod, float *m, float *mvp)
 {
-	float *proj, modelview[16];
+	float *proj, modelview[16], viewfov[16];
 
-	if (e->flags & RF_DEPTHHACK)
+	if (e->flags & RF_VIEWFOV)
+	{	//FTESurf Patch 2471: a DRAWFLAG_VIEWMODEL poly
+		R_ViewFovDepthProjection(viewfov);
+		proj = viewfov;
+	}
+	else if (e->flags & RF_DEPTHHACK)
 		proj = r_refdef.m_projection_view;
 	else
 		proj = r_refdef.m_projection_std;

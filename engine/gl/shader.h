@@ -883,6 +883,7 @@ mfog_t *Mod_FogForOrigin(model_t *wmodel, vec3_t org);
 #define BEF_DECALDEPTH			(1u<<13) //FTESurf Patch 1218: a map's static decal: two depth steps when its shader has no polygonoffset
 #define BEF_DISPLACEMENT		(1u<<14) //FTESurf Patch 2303: a world batch of displacement surfaces (SURF_DISPLACEMENT); a tag, no render state
 #define BEF_PARTICLE			(1u<<15) //FTESurf Patch 2325: a particle batch (p_script.c's scene tris), for r_wireframe_particles; a tag, no render state
+#define BEF_VIEWMODEL			(1u<<16) //FTESurf Patch 2471: a first-person scene poly (DRAWFLAG_VIEWMODEL); BE_GenPolyBatches draws it last, as a viewmodel
 //#define	BEFF_POLYHASNORMALS		(1u<<31) //false flag - for cl_scenetries and not actually used by the backend.
 
 typedef struct

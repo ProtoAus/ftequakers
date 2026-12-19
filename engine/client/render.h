@@ -464,6 +464,20 @@ static inline float R_ViewmodelDepthLimit(const float *projview)
 		return 0.3333f;
 	return bound(0, 0.5f + 0.5f * projview[10] / projview[11], 1);
 }
+/*FTESurf Patch 2471: a first-person scene polygon's projection (DRAWFLAG_VIEWMODEL, entity flag RF_VIEWFOV): the view's own
+  x and y rows (its field of view, offsets and r_taa jitter: the polygon stays where the CSQC put it in the world) over the
+  viewmodel's z and w rows (m_projection_view's squeezed depth: in front of the world, and viewmodel to R_ViewmodelDepthLimit).
+  Column-major: row 2 is elements 2, 6, 10, 14; row 3 is 3, 7, 11, 15.*/
+static inline void R_ViewFovDepthProjection(float *out)
+{
+	int i;
+	memcpy(out, r_refdef.m_projection_std, sizeof(r_refdef.m_projection_std));
+	for (i = 0; i < 16; i += 4)
+	{
+		out[i+2] = r_refdef.m_projection_view[i+2];
+		out[i+3] = r_refdef.m_projection_view[i+3];
+	}
+}
 
 //r_surf.c
 extern quint64_t r_map_serial;

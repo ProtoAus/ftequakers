@@ -4053,10 +4053,15 @@ void R_DB_Poly(batch_t *batch)	//nettest: non-static so gl_backend.c can tag CSQ
 	else
 		mesh.lmst_array[0] = NULL;
 }
+/*FTESurf Patch 2471: a DRAWFLAG_VIEWMODEL poly (the held stick, cl_weapon.qc) is the eye's, as a held model is: after
+  every other draw, the held models' tail of the NEAREST list included, with its depth written in the viewmodel's range but
+  at the view's own FOV (RF_VIEWFOV), so no blended surface, sprite, zone or particle drawn later covers it. Its own view
+  only: in a portal, mirror or water view it stays a world poly.*/
+static entity_t r_viewpolyentity;
 static void BE_GenPolyBatches(batch_t **batches)
 {
 	shader_t *shader = NULL;
-	batch_t *b;
+	batch_t *b, *viewpolys = NULL, **tail;
 	unsigned int i = cl_numstris, j;
 	unsigned int sort;
 
@@ -4071,7 +4076,7 @@ static void BE_GenPolyBatches(batch_t **batches)
 
 		b = BE_GetTempBatch();
 		if (!b)
-			return;
+			break;	//Patch 2471: the view polys so far still go on the list
 
 		b->buildmeshes = R_DB_Poly;
 		b->ent = &r_worldentity;
@@ -4105,8 +4110,27 @@ static void BE_GenPolyBatches(batch_t **batches)
 		if (b->flags & BEF_UNDERBLEND)
 			sort = SHADER_SORT_UNDERWATER;
 
+		if ((b->flags & BEF_VIEWMODEL) && !r_refdef.recurse)
+		{
+			if (!viewpolys)
+			{
+				r_viewpolyentity = r_worldentity;
+				r_viewpolyentity.flags |= RF_DEPTHHACK|RF_VIEWFOV|RF_NOSHADOW;
+			}
+			b->ent = &r_viewpolyentity;
+			b->flags |= BEF_FORCEDEPTHWRITE;	//r_latewarp, r_taa and r_speedblur read it as viewmodel
+			b->next = viewpolys;	//the loop runs backwards: this keeps the order they were drawn in
+			viewpolys = b;
+			continue;
+		}
 		b->next = batches[sort];
 		batches[sort] = b;
+	}
+	if (viewpolys)
+	{
+		for (tail = &batches[SHADER_SORT_NEAREST]; *tail; tail = &(*tail)->next)
+			;
+		*tail = viewpolys;
 	}
 }
 void PR_Route_Visualise(void);

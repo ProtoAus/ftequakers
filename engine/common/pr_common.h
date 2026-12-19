@@ -486,6 +486,9 @@ flag the QC can do it per polygon and keep the map's own material.
 //FTESurf Patch 847: draw this polygon before the map's blended surfaces (the underwater sort),
 //so a glow behind a translucent window is covered by it; an older engine ignores the bit.
 #define DRAWFLAG_UNDERBLEND 0x2000
+//FTESurf Patch 2471: a first-person polygon (the held stick): drawn after everything else in the view, in the viewmodel's
+//depth range but at the view's own field of view; an older engine ignores the bit (a world polygon, as before).
+#define DRAWFLAG_VIEWMODEL 0x4000
 void QCBUILTIN PF_SubConGetSet (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
 void QCBUILTIN PF_SubConPrintf (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
 void QCBUILTIN PF_SubConDraw (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);

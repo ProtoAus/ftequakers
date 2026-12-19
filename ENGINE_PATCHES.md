@@ -1,5 +1,22 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2471 — The first-person stick is drawn as a viewmodel (client engine, client QC)
+
+**Problem.** Lex, 19 Dec: "the first person stick renders behind alpha map elements, sprites, and other stuff like zones." The held bat, long stick and lance (`cl_weapon.qc` `WP_Stick`, P2457/P2464) are CSQC scene polygons placed in front of the eye, not a model. `R_BeginPolygon("")` gives `shader_draw_fill_trans`: `blendfunc blend`, so `SHADER_SORT_BLEND` and no depth write. A held model (`RF_VIEWMODEL`, so `RF_WEAPONMODEL|RF_DEPTHHACK`) goes to the tail of `SHADER_SORT_NEAREST` with the viewmodel's squeezed depth (`BE_GenModelBatches`), so nothing covers it. The stick was an ordinary blended polygon: everything drawn after it in the blend sort (a translucent model or prop, which follow the polygons; a zone face queued after it in the same batch), every additive batch (sprites, glows, particles) and every NEAREST one (glass panes) drew straight over it, since it left no depth behind.
+- The other weapons are models with `RF_VIEWMODEL` and already draw last: the CS:S and Legacy guns, the knife, both portal guns and the muzzle flash (`models/ftesurf/muzzle.md3`). The portal gun's shot effects are world effects and stay so.
+
+**Change.**
+- `DRAWFLAG_VIEWMODEL` (0x4000) for `R_BeginPolygon` and `R_AddTrisoup_Simple`, 3D only: `BEF_VIEWMODEL`.
+- `BE_GenPolyBatches`: in the view's own pass (not a portal, mirror or water view, `r_refdef.recurse`) such a batch gets a world-transform entity carrying `RF_DEPTHHACK|RF_VIEWFOV|RF_NOSHADOW`, forced depth write, and goes after the whole NEAREST list in the order the polygons were drawn, so after the held models too.
+- `RF_VIEWFOV` (internal, bit 19, the retired `Q2EXRF_SHELL_LITE_GREEN`): `GLBE_SelectEntity` and `VKBE_EntityMatrices` use `R_ViewFovDepthProjection`, `m_projection_std`'s x and y rows (the view's own FOV, offsets and TAA jitter: the stick stays where the QC put it, and `r_viewmodel_fov` does not resize it) over `m_projection_view`'s z and w rows (the viewmodel's depth range: in front of the world as a gun is, and viewmodel to `R_ViewmodelDepthLimit`, so `r_latewarp`, `r_taa` and `r_speedblur` treat it as the gun).
+- WOS: `Stick_Band` ORs `wp_stickflags` in, which `WP_Stick` sets only around the first-person staff. The third-person stick (`cl_carry.qc`) stays a world polygon. An older engine ignores the bit.
+
+**Verified.** Linux client: no new engine warnings (every warning line is in code this patch does not touch); three VMs without warnings, qcframes clean. A test copy of Bat Practice (surf_bat_practice) with test-only hooks: first person with the bat, long stick and lance; after the stick, a blended red quad (as a zone face) 120 units ahead and an additive green one (as a glow) at 140; then a translucent robot (alpha 0.45, as an alpha prop) at 150.
+- OpenGL (software, egl_headless): before (main csprogs on this engine), the quad, the glow and the translucent robot draw over the bat; after, the bat is solid in front of all three. Nothing in front: the bat's pixels right of Sparky are identical before and after (none of 125x540 differ), so `r_viewmodel_fov` (75) does not resize or move it.
+- Vulkan, `vid_multisample 4` (RTX 2080 SUPER, nested labwc): before, the translucent robot draws over the bat and the long stick; after, they are in front; with nothing in front the bat matches before. The quads draw on Vulkan in neither arm: Vulkan ignores `BEF_FORCETWOSIDED`, so a polygon wound away from the eye is culled (BACKLOG).
+- The new csprogs on the previous engine: the stick is covered as before (the bit is ignored).
+- Not tested: `r_latewarp`, `r_taa` and `r_speedblur` with the stick; a real map's zones, sprites and glass; Windows.
+
 ## Patch 2468 — Every GoldSrc map in GoldSrc 250fps and CS 1.6, and every Momentum Ahop map on the Ahop lobbies (menu; Pi map library data)
 
 **Problem.** Lex, 19 Dec: the GoldSrc and CS 1.6 gamemodes should see and load all the GoldSrc maps for both games, the surf/bhop filters do not suit GoldSrc names ("maybe an option for all?"), and many of Momentum's Ahop maps (its Ranked, Unranked and Beta tabs) are missing from the game and its lobbies.

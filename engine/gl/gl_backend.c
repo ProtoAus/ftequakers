@@ -6267,14 +6267,16 @@ void GLBE_SelectEntity(entity_t *ent)
 		qglLoadMatrixf(shaderstate.modelviewmatrix);
 
 
-	fl = shaderstate.curentity->flags&(RF_DEPTHHACK|RF_XFLIP);
+	fl = shaderstate.curentity->flags&(RF_DEPTHHACK|RF_XFLIP|RF_VIEWFOV);
 	if (shaderstate.usingweaponviewmatrix != fl)
 	{
 		if ((shaderstate.usingweaponviewmatrix & RF_XFLIP) && shaderstate.usingweaponviewmatrix != -1)
 			r_refdef.flipcull ^= SHADER_CULL_FLIP;
 		shaderstate.usingweaponviewmatrix = fl;
 
-		if (fl)
+		if (fl & RF_VIEWFOV)
+			R_ViewFovDepthProjection(shaderstate.projectionmatrix);	//FTESurf Patch 2471
+		else if (fl)
 			memcpy(shaderstate.projectionmatrix, r_refdef.m_projection_view, sizeof(shaderstate.projectionmatrix));
 		else
 			memcpy(shaderstate.projectionmatrix, r_refdef.m_projection_std, sizeof(shaderstate.projectionmatrix));

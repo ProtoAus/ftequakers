@@ -1704,6 +1704,7 @@ typedef struct q1usercmd_s
 #define Q2RF_USE_DISGUISE		(1u<<18)	//ni	entity is displayed with skin 'players/$MODEL/disguise.pcx' instead
 //ROGUE end
 //#define Q2EXRF_SHELL_LITE_GREEN	(1u<<19)
+#define RF_VIEWFOV				(1u<<19)	//FTESurf Patch 2471: with RF_DEPTHHACK, the viewmodel's depth range at the view's own FOV (R_ViewFovDepthProjection): DRAWFLAG_VIEWMODEL polygons. Internal render flag (never networked), the retired Q2EXRF_SHELL_LITE_GREEN slot.
 #define Q2EXRF_CUSTOM_LIGHT		(1u<<20)
 #define Q2EXRF_FLARE			(1u<<21)	//changes the interpretation of a lot of fields, basically replacing the entire ent.
 //#define Q2EXRF_OLD_FRAME_LERP	(1u<<22)	//This flag signals that `s.old_frame` should be used for the next frame and respected by the client. This can be used for custom frame interpolation; its use in this engine is specific to fixing interpolation bugs on certain monster animations.

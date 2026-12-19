@@ -1924,6 +1924,8 @@ void QCBUILTIN PF_R_PolygonBegin(pubprogfuncs_t *prinst, struct globalvars_s *pr
 		beflags |= BEF_FORCENODEPTH;	//FTESurf Patch 274, see pr_common.h
 	if (qcflags & DRAWFLAG_UNDERBLEND)
 		beflags |= BEF_UNDERBLEND;	//FTESurf Patch 847
+	if ((qcflags & DRAWFLAG_VIEWMODEL) && !twod)
+		beflags |= BEF_VIEWMODEL;	//FTESurf Patch 2471, see BE_GenPolyBatches
 
 	shader = PR_R_PolygonShader(shadername, twod);
 
@@ -2198,6 +2200,8 @@ void QCBUILTIN PF_R_AddTrisoup_Simple(pubprogfuncs_t *prinst, struct globalvars_
 		beflags |= BEF_FORCENODEPTH;	//FTESurf Patch 274, as PF_R_PolygonBegin
 	if (qcflags & DRAWFLAG_UNDERBLEND)
 		beflags |= BEF_UNDERBLEND;	//FTESurf Patch 847
+	if ((qcflags & DRAWFLAG_VIEWMODEL) && !twod)
+		beflags |= BEF_VIEWMODEL;	//FTESurf Patch 2471, see BE_GenPolyBatches
 
 	shader = PR_R_PolygonShader(shadername, twod);
 
