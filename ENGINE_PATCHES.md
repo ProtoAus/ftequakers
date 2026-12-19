@@ -1,5 +1,17 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2469 — Chat commands with a dot, !startpos and !drop, console commands from the chatbox (game only)
+
+**Problem.** Lex, 19 Dec: `.ready` did nothing in a tournament warmup; every chat command should also work with `/` and `.`. And `!startpos` or `!drop` should work from chat, "pipe directly into the console or something". ChatCmd_Normalize (sh_chatcmd.qc, P1295) already read a leading `/` as `!`, but not `.`. Neither `!startpos` nor `!drop` was a chat word: the console has `startmark` (sv_player.qc) and `drop` (cl_weapon.qc WP_Drop -> `cmd weapon_drop`).
+
+**Change.** ChatCmd_Normalize reads a leading `.` as `!` when a letter follows, so `...` and `.5` stay chat. The server, the client's warp prediction and the room check all read it. The lobby's chat parser takes `!startpos`, `!startmark` and `!setstart` (optionally `set`, `clear` or `status`) as SV_StartMarkCommand, and `!drop` as a stuffcmd `drop`, so WP_Drop also stops the knife coming back. These work from a bound `say` too. The chatbox (Chat_Console, cl_chat.qc) runs any other `!word`, `/word` or `.word` in the typer's own console when `checkcommand` knows the word. It never runs the lobby's own chat words (new list ChatCmd_ServerWord; `play` and `watch` are console commands too), a line holding `;`, a newline or a carriage return, or quit, exit, map, changelevel, connect, reconnect, exec, alias, bind, unbind, unbindall, rcon, writeconfig, cfg_save, cfg_load, fs_restart, vid_restart, menu_restart or quote. The rest of the line keeps its case, and the console echoes it with `]`. Text from other players is never run: only the local chatbox's Enter path calls it.
+
+**Verified.** Linux, three VMs without warnings, qcframes, the release patch-notes parser. A headless copy of the practice runtime (surf_bat_practice, listen server, software GL), with a scratch csprogs whose one test command calls Chat_Console:
+- `!sensitivity 7.25`, `.sensitivity 3.5` and `/sensitivity 4.5` ran; `!Echo MixedCase Arg` printed `MixedCase Arg`.
+- These stayed chat (returned 0): `!play`, `!quit`, `!rank`, `!echo a; echo b`, `...`, `.5 secs`, `!drop` and `!startpos` (lobby words), `!s 2`, `hello`.
+- Through the server: `say !drop` stuffed `drop` and cl_knife_equipped went 1 -> 0. `say .startpos` reached SV_StartMarkCommand ("stand inside the run's start zone": the map has no zones), and so did `!startpos status` and `/setstart clear`. `.ready` outside a tournament and `!startposition` were said as chat.
+- **Not tested:** `.ready` inside a live tournament warmup (the same Tour_WarmReady call `!ready` reaches after normalizing), the chatbox's Enter key itself (the test command calls the same function), Windows.
+
 ## Patch 2466 — Portal sharing that just works, level crossings and no seam (server engine, server and client QC)
 
 **Problem.** Lex, 19 Dec: sharing portals was refused a lot or stopped working. An offer needed both portals placed first; a recipient holding either gun was refused, and so was anyone already using another pair; a guest's access ended on any death, respawn, hold or save load. Another player's gun could show twice, the robot's own prop plus a built-in stand-in moving at the 15 Hz pose. Walking halfway through a low wall portal to a high one stepped down, and walking back could kick you out. A body split by a gun portal showed a seam.
