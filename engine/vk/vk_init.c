@@ -75,13 +75,14 @@ void VK_RegisterVulkanCvars(void)
 	Cvar_Register (&vk_source_sun_debug, VKRENDEREROPTIONS);
 	{
 		extern cvar_t vk_source_prop_shadows, vk_source_sun_flipcull, vk_source_live_sun, vk_source_sun_world_chunks, vk_source_sun_batch;
-		extern cvar_t vk_source_sun_volume;
+		extern cvar_t vk_source_sun_volume, vk_source_sun_animated;
 		Cvar_Register(&vk_source_sun_volume, VKRENDEREROPTIONS);
 		Cvar_Register(&vk_source_sun_batch, VKRENDEREROPTIONS);
 		Cvar_Register(&vk_source_prop_shadows, VKRENDEREROPTIONS);
 		Cvar_Register(&vk_source_live_sun, VKRENDEREROPTIONS);
 		Cvar_Register(&vk_source_sun_world_chunks, VKRENDEREROPTIONS);
 		Cvar_Register(&vk_source_sun_flipcull, VKRENDEREROPTIONS);
+		Cvar_Register(&vk_source_sun_animated, VKRENDEREROPTIONS);
 	}
 #endif
 	Cmd_AddCommand("vk_draw_census_dump", VKBE_DrawCensus_f);

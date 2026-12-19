@@ -2811,6 +2811,17 @@ void R_GAlias_EntityShaders(entity_t *e, void (*cb)(void *ctx, shader_t *s, texn
 	}
 }
 
+//FTESurf Patch 2463: one surface's drawn shader (forcedshader wins) and skin, for a pass that builds its own batches
+shader_t *R_GAlias_SurfaceShader(entity_t *e, galiasinfo_t *inf, int surfnum, texnums_t **skin)
+{
+	shader_t *s;
+	*skin = NULL;
+	s = GL_ChooseSkin(inf, e->model, surfnum, e, skin);
+	if (s && e->forcedshader)
+		s = e->forcedshader;
+	return (s && !(s->flags & SHADER_NODRAW)) ? s : NULL;
+}
+
 void R_GAlias_GenerateBatches(entity_t *e, batch_t **batches)
 {
 	galiasinfo_t *inf;

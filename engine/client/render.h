@@ -441,6 +441,8 @@ void R_FindEntLeafs(struct model_s *w, pvscache_t *pc, const vec3_t mins, const 
 qboolean R_EntLeafsBox(const pvscache_t *pc, vec3_t mins, vec3_t maxs);
 qboolean R_EntPVSSplit(struct model_s *wm, const vec3_t mins, const vec3_t maxs, const qbyte *pvs, int depth);	//gl_alias.c
 void R_GAlias_GenerateBatches(entity_t *e, struct batch_s **batches);
+struct galiasinfo_s;
+struct shader_s *R_GAlias_SurfaceShader(entity_t *e, struct galiasinfo_s *inf, int surfnum, struct texnums_s **skin);	//FTESurf Patch 2463
 void R_LightArraysByte_BGR(const entity_t *entity, vecV_t *coords, byte_vec4_t *colours, int vertcount, vec3_t *normals, qboolean colormod);
 void R_LightArrays(const entity_t *entity, vecV_t *coords, avec4_t *colours, int vertcount, vec3_t *normals, float scale, qboolean colormod);
 

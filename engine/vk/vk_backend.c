@@ -845,6 +845,7 @@ static qboolean VKBE_SourceEffectEnabled(const cvar_t *mode)
 	return mode->ival == -1 ? vk_source_effects_active.ival != 0 : mode->ival != 0;
 }
 cvar_t vk_source_sun_flipcull = CVARD("vk_source_sun_flipcull", "0", "Compare OpenGL's flipped material face selection in the prototype Source prop shadow pass.");
+cvar_t vk_source_sun_animated = CVARFD("vk_source_sun_animated", "1", CVAR_NOTFROMSERVER, "Sun shadows from players (your own body too, with r_shadow_playershadows), animated props and other models, as OpenGL draws them. 0 static Source props only.");
 
 struct vk_source_sun_atlas
 {
@@ -11178,6 +11179,191 @@ static float VKBE_SourceSunSetting(const char *name, float fallback, float lo, f
 	return var && isfinite(var->value) ? bound(lo, var->value, hi) : fallback;
 }
 
+// FTESurf Patch 2463: GL's sun casts every alias model (gl_alias.c BEM_DEPTHONLY; the own body with
+// r_shadow_playershadows). The prop path takes only static Source props from the colour lists, so here: the own
+// body (RF_EXTERNALMODEL, in no colour list), Quake/IQM players and other non-Source models, skinned Source surfaces.
+struct vk_sun_mover
+{
+	entity_t *ent;
+	shader_t *shader;
+	texnums_t *skin;
+	unsigned short surf;
+	unsigned char built;	// per frame: 0 not yet posed, 1 vbo/mesh ready for every cell, 2 failed
+	vbo_t vbo;
+	mesh_t mesh, *meshlist;
+};
+
+static float VKBE_SourceSunMoverRadius(const entity_t *e)
+{
+	return e->model->radius * (e->scale > 0 ? e->scale : 1);
+}
+
+static unsigned int VKBE_SourceSunMovers(struct vk_sun_mover *out, unsigned int maxmovers, float reach)
+{
+	const cvar_t *own = Cvar_FindVar("r_shadow_playershadows");
+	const cvar_t *casters = Cvar_FindVar("r_shadows_casters");
+	const qboolean playersonly = casters && casters->ival == 1;	// GL Sh_CastersPlayersOnly; 2 is "all" off GoldSrc
+	unsigned int n = 0;
+	int i;
+	if (!vk_source_sun_animated.ival || !r_drawentities.ival || (r_refdef.flags & (RDF_NOENTS | RDF_WORLDONLY)))
+		return 0;
+	for (i = r_refdef.firstvisedict; i < cl_numvisedicts && n < maxmovers; ++i)
+	{
+		entity_t *e = &cl_visedicts[i];
+		model_t *m = e->model;
+		galiasinfo_t *inf;
+		qboolean source;
+		vec3_t delta;
+		float lod = 0, r;
+		int surf;
+		if (e->rtype != RT_MODEL || !m || m->type != mod_alias || m->loadstate != MLS_LOADED ||
+			(e->flags & (RF_NOSHADOW | RF_ADDITIVE | RF_TRANSLUCENT | RF_NODEPTHTEST | RF_WEAPONMODEL | RF_DEPTHHACK |
+				RF_FIRSTPERSON | RF_SHADOWONLY | RF_PORTALSLICE | RF_FPFADE | RF_XFLIP)) ||
+			(m->engineflags & (MDLF_NOSHADOWS | MDLF_FLAME)) || (playersonly && e->playerindex < 0) ||
+			((e->flags & RF_EXTERNALMODEL) && (!own || !own->ival)))
+			continue;
+		source = (m->engineflags & MDLF_SOURCEPITCH) && !(e->flags & RF_EXTERNALMODEL);
+		VectorSubtract(e->origin, r_origin, delta);
+		r = VKBE_SourceSunMoverRadius(e);
+		// A QC-posed skeleton may sit anywhere relative to its origin (GL skips its box cull too).
+		if (!e->framestate.bonestate && DotProduct(delta, delta) > (reach + r) * (reach + r))
+			continue;
+		if (m->engineflags & MDLF_SOURCELOD)
+			lod = R_SourceLODMetric(DotProduct(delta, vpn));
+		for (inf = Mod_Extradata(m), surf = 0; inf && n < maxmovers && surf <= 65535; inf = inf->nextsurf, ++surf)
+		{
+			texnums_t *skin;
+			shader_t *sh;
+			const shader_t *rs;
+			unsigned int bits;
+			if (!inf->numindexes || lod < inf->mindist || (inf->maxdist && lod >= inf->maxdist))
+				continue;
+			// A visible static Source surface already casts from the colour list.
+			if (source && !(inf->numbones && inf->ofs_skel_weight))
+				continue;
+			sh = R_GAlias_SurfaceShader(e, inf, surf, &skin);
+			rs = sh ? sh->remapto : NULL;
+			if (!rs || !rs->numpasses || rs->sort != SHADER_SORT_OPAQUE || rs->numdeforms ||
+				(rs->flags & (SHADER_NODRAW | SHADER_SKY | SHADER_BLEND | SHADER_NOSHADOWS | SHADER_POLYGONOFFSET |
+					SHADER_HASREFLECT | SHADER_HASREFRACT | SHADER_HASRIPPLEMAP | SHADER_HASCURRENTRENDER)))
+				continue;
+			bits = rs->passes[0].shaderbits;
+			if (!(bits & SBITS_MISC_DEPTHWRITE) || (bits & (SBITS_ATEST_BITS | SBITS_MISC_NODEPTHTEST | SBITS_MASK_BITS | SBITS_LINES)) ||
+				((bits & SBITS_BLEND_BITS) && (bits & SBITS_BLEND_BITS) != (SBITS_SRCBLEND_ONE | SBITS_DSTBLEND_ZERO)))
+				continue;
+			out[n].ent = e, out[n].shader = sh, out[n].skin = skin, out[n].surf = surf, out[n].built = 0;
+			++n;
+		}
+	}
+	return n;
+}
+
+// Vulkan skins skeletal models on the CPU and its streaming draw re-sends every attribute (about 21 us a draw; with
+// a rebuild per cell, a Canals replay spent up to 2.4 ms a frame). Pose each surface once a frame, upload just its
+// positions, texture coordinates and indices once, and draw that buffer in every cell.
+static qboolean VKBE_SourceSunPoseMover(struct vk_sun_mover *mv)
+{
+	batch_t b = {0};
+	const mesh_t *m;
+	unsigned int i;
+	mv->built = 2;
+	b.ent = mv->ent;
+	b.shader = mv->shader;
+	b.skin = mv->skin;
+	b.user.alias.surfrefs[0] = mv->surf;
+	b.meshes = 1;
+	R_GAlias_DrawBatch(&b);
+	// No Vulkan program has SKELETAL: a mesh handed GPU bones would draw in its bind pose.
+	if (b.meshes < 1 || !b.mesh || !(m = b.mesh[0]) || !m->numvertexes || !m->numindexes || m->numbones ||
+		(b.vbo && b.vbo->numbones))
+		return false;
+	mv->mesh = *m;
+	mv->meshlist = &mv->mesh;
+	if (b.vbo && !m->xyz2_array && b.vbo->coord.vk.buff && b.vbo->texcoord.vk.buff && b.vbo->indicies.vk.buff)
+		mv->vbo = *b.vbo;	// resident (a still frame): copy, the builder's vbo is scratch
+	else
+	{
+		VkBuffer buf;
+		VkDeviceSize offs;
+		vecV_t *xyz;
+		vec2_t *st;
+		index_t *idx;
+		if (!m->xyz_array || !m->st_array || !m->indexes)
+			return false;
+		memset(&mv->vbo, 0, sizeof(mv->vbo));
+		xyz = VKBE_AllocateStreamingSpace(DB_VBO, m->numvertexes * sizeof(*xyz), &buf, &offs);
+		mv->vbo.coord.vk.buff = buf, mv->vbo.coord.vk.offs = offs;
+		if (m->xyz2_array)	// the streaming draw's blend (BE_DrawMeshChain_Internal vblends)
+			for (i = 0; i < (unsigned int)m->numvertexes; ++i)
+			{
+				xyz[i][0] = m->xyz_array[i][0]*m->xyz_blendw[0] + m->xyz2_array[i][0]*m->xyz_blendw[1];
+				xyz[i][1] = m->xyz_array[i][1]*m->xyz_blendw[0] + m->xyz2_array[i][1]*m->xyz_blendw[1];
+				xyz[i][2] = m->xyz_array[i][2]*m->xyz_blendw[0] + m->xyz2_array[i][2]*m->xyz_blendw[1];
+			}
+		else
+			memcpy(xyz, m->xyz_array, m->numvertexes * sizeof(*xyz));
+		st = VKBE_AllocateStreamingSpace(DB_VBO, m->numvertexes * sizeof(*st), &buf, &offs);
+		mv->vbo.texcoord.vk.buff = buf, mv->vbo.texcoord.vk.offs = offs;
+		memcpy(st, m->st_array, m->numvertexes * sizeof(*st));
+		idx = VKBE_AllocateStreamingSpace(DB_EBO, m->numindexes * sizeof(*idx), &buf, &offs);
+		mv->vbo.indicies.vk.buff = buf, mv->vbo.indicies.vk.offs = offs;
+		memcpy(idx, m->indexes, m->numindexes * sizeof(*idx));
+		mv->vbo.vertcount = m->numvertexes;
+		mv->vbo.indexcount = m->numindexes;
+		// The builder's arrays are scratch the next build overwrites: keep only this frame's uploaded copies.
+		memset(&mv->mesh, 0, sizeof(mv->mesh));
+		mv->mesh.numvertexes = m->numvertexes;
+		mv->mesh.numindexes = m->numindexes;
+		mv->mesh.xyz_array = xyz;
+		mv->mesh.st_array = st;
+		mv->mesh.indexes = idx;
+	}
+	mv->built = 1;
+	return true;
+}
+
+static int VKBE_SourceSunDrawMovers(struct vk_sun_mover *movers, unsigned int count,
+	const vec3_t origin, const vec3_t axes[3], float radius)
+{
+	batch_t b = {0};
+	unsigned int i, flip = r_refdef.flipcull;
+	int firstdraw = rquant[RQUANT_DRAWS];
+	if (!count)
+		return 0;
+	for (i = 0; i < MAXRLIGHTMAPS; ++i)
+	{
+		b.lightmap[i] = -1;
+		b.lmlightstyle[i] = INVALID_LIGHTSTYLE;
+	}
+	// GL flips the face selection for every fake-sun caster (gl_shadow.c LSHADER_FAKESHADOWS). Unflipped, a standing
+	// body stored its soles, flat on the floor: speckled contact shadow under the feet where GL's is solid.
+	r_refdef.flipcull = flip ^ SHADER_CULL_FLIP;
+	for (i = 0; i < count; ++i)
+	{
+		struct vk_sun_mover *mv = &movers[i];
+		vec3_t delta;
+		float r = VKBE_SourceSunMoverRadius(mv->ent);
+		VectorSubtract(mv->ent->origin, origin, delta);
+		if (!mv->ent->framestate.bonestate &&
+			(fabsf(DotProduct(delta, axes[1])) > radius + r || fabsf(DotProduct(delta, axes[2])) > radius + r))
+			continue;
+		if (mv->built == 2 || (!mv->built && !VKBE_SourceSunPoseMover(mv)))
+			continue;
+		b.ent = mv->ent;
+		b.shader = mv->shader;
+		b.skin = mv->skin;
+		b.user.alias.surfrefs[0] = mv->surf;
+		b.vbo = &mv->vbo;
+		b.mesh = &mv->meshlist;
+		b.firstmesh = 0;
+		b.meshes = 1;
+		VKBE_SubmitBatch(&b);
+		shaderstate.curbatch = NULL;
+	}
+	r_refdef.flipcull = flip;
+	return rquant[RQUANT_DRAWS] - firstdraw;
+}
+
 static qboolean VKBE_RecordSourceSun(batch_t **worldbatches, batch_t *props, batch_t *blends, struct vk_source_sun_view *sun)
 {
 	batch_t *world = worldbatches[SHADER_SORT_OPAQUE], *world_cutouts = worldbatches[SHADER_SORT_SEETHROUGH];
@@ -11239,7 +11425,9 @@ static qboolean VKBE_RecordSourceSun(batch_t **worldbatches, batch_t *props, bat
 	VkDescriptorBufferInfo entityubo, lightubo;
 	struct vk_sun_card offscreen[512];
 	unsigned int noffscreen;
-	int i, worlddraws = 0, maskdraws = 0, propdraws = 0, cards = 0, recovered = 0, cells = 0;
+	static struct vk_sun_mover movers[256];	// not reentrant: source_sun_recorded once a frame
+	unsigned int nmovers;
+	int i, worlddraws = 0, maskdraws = 0, propdraws = 0, cards = 0, recovered = 0, moverdraws = 0, cells = 0;
 	unsigned int culled = 0, brief = 0, clipped = 0;
 	batch_t *visible[1024], *cutouts[128];
 	struct vk_sun_walk solid, maskedworld;
@@ -11262,7 +11450,10 @@ static qboolean VKBE_RecordSourceSun(batch_t **worldbatches, batch_t *props, bat
 	bsp = !debug && world_shadows && worldcast && worldcast->ival && (!worldcull || worldcull->ival == 1) &&
 		VKBE_SourceSunWorldHasSky(cl.worldmodel);
 	noffscreen = prop_shadows ? VKBE_SourceSunCards(offscreen, countof(offscreen)) : 0;
-	if (!debug && !bsp && (!prop_shadows || (!props && !blends && !noffscreen)))
+	// A caster far up-sun still lands in a cell; each cell tests its own footprint.
+	nmovers = prop_shadows && !debug ? VKBE_SourceSunMovers(movers, countof(movers),
+		4 * VKBE_SourceSunSetting("r_shadows_cascade_dist", 2048, 64, 8192)) : 0;
+	if (!debug && !bsp && (!prop_shadows || (!props && !blends && !noffscreen && !nmovers)))
 		return false;
 	// A solid wall behind the camera can be the only blocker in any
 	// cascade. Don't let moving into the next cell drop it from the atlas.
@@ -11461,6 +11652,9 @@ static qboolean VKBE_RecordSourceSun(batch_t **worldbatches, batch_t *props, bat
 			masked = VKBE_SourceSunDrawCards(offscreen, noffscreen, origin, axes, radius, &culled, &brief, &clipped);
 			pd += masked;
 			recovered += masked;
+			masked = VKBE_SourceSunDrawMovers(movers, nmovers, origin, axes, radius);
+			pd += masked;
+			moverdraws += masked;
 			vk_sun_cellcull.radius = 0;
 			clipped += vk_sun_cellcull.clipped;
 			vk_sun_cellcull.clipped = 0;
@@ -11514,7 +11708,8 @@ static qboolean VKBE_RecordSourceSun(batch_t **worldbatches, batch_t *props, bat
 		nextlog = realtime + 1;
 		Con_Printf("Vulkan Source sun: %i/%i cells, %i BSP + %i prop depth draws, %ux%u, outer %.0f, ratio %.2f; %i masked BSP draws\n",
 			cells, R_SUN_MAX_CASCADES, worlddraws, propdraws, size, size, outer, ratio, maskdraws);
-		Con_Printf("Vulkan Source sun: %i masked prop draws, %u offscreen cards (%i draws)\n", cards, noffscreen, recovered);
+		Con_Printf("Vulkan Source sun: %i masked prop draws, %u offscreen cards (%i draws), %u animated/player surfaces (%i draws)\n",
+			cards, noffscreen, recovered, nmovers, moverdraws);
 		if (culled || brief)
 			Con_Printf("Vulkan Source sun: %u visible BSP batches outside cells, %u prop MVP updates, %u props outside cells\n", culled, brief, clipped);
 		if (incomplete)

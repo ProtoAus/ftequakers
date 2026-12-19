@@ -1,0 +1,334 @@
+#!/usr/bin/env python3
+"""P2463: which models the Vulkan Source sun takes as animated/player casters, and the per-cell draw.
+
+Compiles the real VKBE_SourceSunMoverRadius, VKBE_SourceSunMovers and VKBE_SourceSunDrawMovers from
+engine/vk/vk_backend.c with the real engine types. Fakes only the skin chooser, mesh builder and GPU submit.
+Run: CPATH=<Vulkan SDK include> python3 tools/test_vk_sun_animated_casters.py
+"""
+import os
+from pathlib import Path
+import shlex
+import subprocess
+from tempfile import TemporaryDirectory
+
+ROOT = Path(__file__).resolve().parents[1]
+ENGINE = ROOT / 'engine'
+VK = (ENGINE / 'vk/vk_backend.c').read_text()
+CC = shlex.split(os.environ.get('CC', 'cc'))
+START = "// FTESurf Patch 2463: GL's sun casts every alias model"
+END = 'static qboolean VKBE_RecordSourceSun('
+
+FIXTURE = r'''
+#define _GNU_SOURCE
+#include "quakedef.h"
+#include "vkrenderer.h"
+#include "shader.h"
+#include "com_mesh.h"
+#include <assert.h>
+int rquant[RQUANT_MAX];
+static struct { batch_t *curbatch; } shaderstate;
+refdef_t r_refdef;
+cvar_t r_drawentities = {.ival = 1}, vk_source_sun_animated = {.ival = 1};
+static cvar_t own = {.ival = 1}, casters = {.ival = 2};
+cvar_t *Cvar_FindVar(const char *name)
+{
+	if (!strcmp(name, "r_shadow_playershadows")) return &own;
+	if (!strcmp(name, "r_shadows_casters")) return &casters;
+	return NULL;
+}
+entity_t *cl_visedicts;
+int cl_numvisedicts;
+vec3_t r_origin, vpn;
+float R_SourceLODMetric(float z) { return z; }
+void *Mod_Extradata(model_t *m) { return m->meshinfo; }
+
+// Skin chooser: one shader per surface, by table.
+static galiasinfo_t *skin_inf[16];
+static shader_t *skin_sh[16];
+static int nskins;
+static texnums_t skinnums;
+shader_t *R_GAlias_SurfaceShader(entity_t *e, galiasinfo_t *inf, int surfnum, texnums_t **skin)
+{
+	int i;
+	(void)e; (void)surfnum;
+	*skin = &skinnums;
+	for (i = 0; i < nskins; ++i)
+		if (skin_inf[i] == inf)
+			return skin_sh[i];
+	return NULL;
+}
+// The mesh builder: CPU-posed scratch (no vbo) by default, frame-blended, resident or GPU-boned on request.
+static vecV_t scratchxyz[3], scratchxyz2[3];
+static vec2_t scratchst[3];
+static index_t scratchidx[3] = {0, 1, 2};
+static mesh_t buildmesh;
+static mesh_t *buildlist = &buildmesh;
+static vbo_t residentvbo;
+static entity_t *broken, *lerped, *resident, *boned;
+static int builds;
+void R_GAlias_DrawBatch(batch_t *b)
+{
+	int i;
+	++builds;
+	assert(b->meshes == 1 && !b->buildmeshes && b->ent && b->shader);
+	memset(&buildmesh, 0, sizeof(buildmesh));
+	b->vbo = NULL;
+	if (b->ent == broken) { b->meshes = 0; b->mesh = NULL; return; }
+	for (i = 0; i < 3; ++i)	// scratch: what the last build left there
+	{
+		VectorSet(scratchxyz[i], builds * 10 + i, b->user.alias.surfrefs[0], 1);
+		VectorSet(scratchxyz2[i], 0, 0, 9);
+		scratchst[i][0] = i, scratchst[i][1] = builds;
+	}
+	buildmesh.numvertexes = buildmesh.numindexes = 3;
+	buildmesh.xyz_array = scratchxyz;
+	buildmesh.st_array = scratchst;
+	buildmesh.indexes = scratchidx;
+	if (b->ent == lerped)
+	{
+		buildmesh.xyz2_array = scratchxyz2;
+		buildmesh.xyz_blendw[0] = 0.25f, buildmesh.xyz_blendw[1] = 0.75f;
+	}
+	if (b->ent == resident)
+	{
+		residentvbo.coord.vk.buff = (VkBuffer)(uintptr_t)0x11;
+		residentvbo.texcoord.vk.buff = (VkBuffer)(uintptr_t)0x12;
+		residentvbo.indicies.vk.buff = (VkBuffer)(uintptr_t)0x13;
+		residentvbo.vertcount = 3;
+		b->vbo = &residentvbo;
+	}
+	if (b->ent == boned)
+		buildmesh.numbones = 4;
+	b->mesh = &buildlist;
+}
+// Streaming space: per-frame uploads, counted by type.
+static unsigned char pool[4096];
+static size_t poolused;
+static int uploads[DB_MAX];
+static void *VKBE_AllocateStreamingSpace(enum dynbuf_e type, size_t size, VkBuffer *buf, VkDeviceSize *offs)
+{
+	void *r = pool + poolused;
+	assert(poolused + size <= sizeof(pool));
+	++uploads[type];
+	*buf = (VkBuffer)(uintptr_t)(0x100 + type);
+	*offs = poolused;
+	poolused += (size + 15) & ~(size_t)15;
+	return r;
+}
+static struct { entity_t *e; int surf; shader_t *sh; texnums_t *skin; vbo_t *vbo; mesh_t *mesh; } sub[64];
+static int nsub;
+static unsigned int viewflip;	// the cull state the caller had; casters draw flipped from it (GL's fake-sun casters)
+void VKBE_SubmitBatch(batch_t *b)
+{
+	assert(r_refdef.flipcull == (viewflip ^ SHADER_CULL_FLIP));
+	assert(nsub < 64 && b->mesh && b->mesh[0] && b->meshes == 1 && !b->firstmesh && !b->buildmeshes && b->vbo);
+	assert(b->lightmap[0] == -1 && b->lmlightstyle[0] == INVALID_LIGHTSTYLE);
+	// Every cell draws from a buffer; never from the builder's scratch.
+	assert(b->vbo->coord.vk.buff && b->vbo->texcoord.vk.buff && b->vbo->indicies.vk.buff && b->vbo != &residentvbo);
+	// A streamed pose keeps only its own uploaded arrays; a resident frame draws from its copied vbo.
+	assert(b->vbo->coord.vk.buff == (VkBuffer)(uintptr_t)0x11 || (b->mesh[0]->xyz_array != scratchxyz &&
+		b->mesh[0]->st_array != scratchst && b->mesh[0]->indexes != scratchidx));
+	assert(!b->mesh[0]->xyz2_array && !b->mesh[0]->numbones);
+	sub[nsub].e = b->ent; sub[nsub].surf = b->user.alias.surfrefs[0]; sub[nsub].sh = b->shader; sub[nsub].skin = b->skin;
+	sub[nsub].vbo = b->vbo; sub[nsub].mesh = b->mesh[0];
+	++nsub;
+	++rquant[RQUANT_DRAWS];
+	shaderstate.curbatch = b;
+}
+'''
+
+TESTS = r'''
+static shader_t solid, masked, blended, noshadow;
+static galiasinfo_t quake1, src_static, src_skinned, iqm1, mask1;
+static model_t quake, source, iqm, maskmodel, flame;
+static entity_t ents[12];
+static struct vk_sun_mover out[32];
+
+static void setshader(shader_t *s, int sort, unsigned int bits, unsigned int flags)
+{
+	memset(s, 0, sizeof(*s));
+	s->remapto = s;
+	s->numpasses = 1;
+	s->sort = sort;
+	s->flags = flags;
+	s->passes[0].shaderbits = bits;
+}
+static void surface(galiasinfo_t *inf, shader_t *s, galiasinfo_t *next)
+{
+	memset(inf, 0, sizeof(*inf));
+	inf->numindexes = 3;
+	inf->nextsurf = next;
+	skin_inf[nskins] = inf;
+	skin_sh[nskins++] = s;
+}
+static void model(model_t *m, galiasinfo_t *inf, int engineflags)
+{
+	memset(m, 0, sizeof(*m));
+	m->type = mod_alias;
+	m->loadstate = MLS_LOADED;
+	m->engineflags = engineflags;
+	m->radius = 32;
+	m->meshinfo = inf;
+}
+static entity_t *ent(int i, model_t *m, int flags, float x)
+{
+	entity_t *e = &ents[i];
+	memset(e, 0, sizeof(*e));
+	e->rtype = RT_MODEL;
+	e->model = m;
+	e->flags = flags;
+	e->playerindex = -1;
+	e->origin[0] = x;
+	return e;
+}
+static int listed(unsigned int n, const entity_t *e, int surf)
+{
+	unsigned int i;
+	int k = 0;
+	for (i = 0; i < n; ++i)
+		k += out[i].ent == e && out[i].surf == surf;
+	return k;
+}
+
+int main(void)
+{
+	static float bones[12];
+	const vec3_t origin = {0, 0, 0}, axes[3] = {{0, 0, -1}, {1, 0, 0}, {0, 1, 0}};
+	unsigned int n;
+	int d;
+
+	setvbuf(stdout, NULL, _IONBF, 0);
+	setshader(&solid, SHADER_SORT_OPAQUE, SBITS_MISC_DEPTHWRITE, 0);
+	setshader(&masked, SHADER_SORT_OPAQUE, SBITS_MISC_DEPTHWRITE | SBITS_ATEST_GE128, 0);
+	setshader(&blended, SHADER_SORT_BLEND, SBITS_SRCBLEND_SRC_ALPHA | SBITS_DSTBLEND_ONE_MINUS_SRC_ALPHA, SHADER_BLEND);
+	setshader(&noshadow, SHADER_SORT_OPAQUE, SBITS_MISC_DEPTHWRITE, SHADER_NOSHADOWS);
+	surface(&quake1, &solid, NULL);
+	surface(&src_skinned, &solid, NULL);
+	surface(&src_static, &solid, &src_skinned);	// surf 0 static, surf 1 skinned
+	src_skinned.numbones = 4;
+	src_skinned.ofs_skel_weight = (vec4_t *)bones;
+	src_static.numbones = 4;	// static prop: skeleton xyz without weights
+	surface(&iqm1, &blended, NULL);
+	surface(&mask1, &masked, NULL);
+	model(&quake, &quake1, 0);
+	model(&source, &src_static, MDLF_SOURCEPITCH);
+	model(&iqm, &iqm1, 0);
+	model(&maskmodel, &mask1, 0);
+	model(&flame, &quake1, MDLF_FLAME);
+
+	cl_visedicts = ents;
+	ent(0, &quake, RF_EXTERNALMODEL, 0);			// own body
+	ent(1, &quake, 0, 100)->playerindex = 3;		// another player
+	ent(2, &source, 0, 200);				// visible Source prop: only its skinned surface
+	ent(3, &source, RF_EXTERNALMODEL, 0);			// own body as a Source model: every surface
+	ent(4, &iqm, 0, 0);					// blended surface: never a solid caster
+	ent(5, &maskmodel, 0, 0);				// alpha-tested: not without its mask
+	ent(6, &quake, RF_NOSHADOW, 0);
+	ent(7, &quake, RF_WEAPONMODEL, 0);
+	ent(8, &quake, RF_TRANSLUCENT, 0);
+	ent(9, &flame, 0, 0);
+	ent(10, &quake, RF_SHADOWONLY, 0);			// VBSP shadow-only props are the cards' job
+	ent(11, &quake, 0, 9000);				// beyond the reach
+	cl_numvisedicts = 12;
+
+	n = VKBE_SourceSunMovers(out, 32, 4096);
+	assert(listed(n, &ents[0], 0) == 1 && listed(n, &ents[1], 0) == 1);
+	assert(!listed(n, &ents[2], 0) && listed(n, &ents[2], 1) == 1);
+	assert(listed(n, &ents[3], 0) == 1 && listed(n, &ents[3], 1) == 1);
+	assert(n == 5);
+	assert(out[0].shader == &solid && out[0].skin == &skinnums);
+	puts("PASS: own body, players, skinned Source surfaces; static Source, blended, masked, no-shadow, weapon, translucent, flame, shadow-only and far models refused");
+
+	ents[11].framestate.bonestate = bones;	// a QC-posed skeleton may be anywhere: no reach test
+	assert(VKBE_SourceSunMovers(out, 32, 4096) == 6);
+	ents[11].framestate.bonestate = NULL;
+	own.ival = 0;
+	n = VKBE_SourceSunMovers(out, 32, 4096);
+	assert(n == 2 && listed(n, &ents[1], 0) && listed(n, &ents[2], 1));
+	own.ival = 1;
+	casters.ival = 1;
+	n = VKBE_SourceSunMovers(out, 32, 4096);
+	assert(n == 1 && listed(n, &ents[1], 0));
+	casters.ival = 2;
+	vk_source_sun_animated.ival = 0;
+	assert(!VKBE_SourceSunMovers(out, 32, 4096));
+	vk_source_sun_animated.ival = 1;
+	r_refdef.flags = RDF_NOENTS;
+	assert(!VKBE_SourceSunMovers(out, 32, 4096));
+	r_refdef.flags = 0;
+	assert(VKBE_SourceSunMovers(out, 3, 4096) == 3);
+	ents[1].model = NULL;
+	ents[2].model = &source; source.loadstate = MLS_LOADING;
+	assert(VKBE_SourceSunMovers(out, 32, 4096) == 1);
+	source.loadstate = MLS_LOADED;
+	ents[1].model = &quake;
+	puts("PASS: own-body switch, players-only, cvar off, no-entity views, capacity, unloaded models and posed skeletons");
+
+	// Cell footprint is axes[1] x axes[2]; axes[0] (the sun) is depth and never culls.
+	n = VKBE_SourceSunMovers(out, 32, 4096);
+	assert(n == 5);
+	ents[0].origin[2] = -5000;	// far up-sun, straight above: still inside the footprint
+	ents[1].origin[0] = 90;	// inside 64 + 32
+	ents[2].origin[0] = 200;	// outside 64 + 32 on axes[1]
+	ents[3].origin[1] = -97;	// just outside on axes[2]
+	nsub = 0; builds = 0;
+	d = VKBE_SourceSunDrawMovers(out, n, origin, axes, 64);
+	assert(d == 2 && nsub == 2 && builds == 2);
+	assert(sub[0].e == &ents[0] && sub[1].e == &ents[1] && sub[0].sh == &solid && sub[0].skin == &skinnums);
+	assert(uploads[DB_VBO] == 4 && uploads[DB_EBO] == 2);	// positions + texcoords, indices: once per posed surface
+	// A later cell reuses the first cell's pose and upload: no rebuild, no upload, same buffer.
+	nsub = 0;
+	d = VKBE_SourceSunDrawMovers(out, n, origin, axes, 64);
+	assert(d == 2 && builds == 2 && uploads[DB_VBO] == 4 && sub[0].vbo == &out[0].vbo);
+	assert(sub[0].mesh->xyz_array[2][0] == 12 && sub[1].mesh->xyz_array[2][0] == 22);	// each its own pose, not the last scratch
+	ents[3].origin[1] = -96;
+	ents[2].framestate.bonestate = bones;	// posed skeleton: drawn in every cell
+	broken = &ents[1];			// already posed this frame: a later failure cannot reach it
+	nsub = 0;
+	d = VKBE_SourceSunDrawMovers(out, n, origin, axes, 64);
+	assert(d == 5 && nsub == 5 && builds == 5);	// ents 2 and 3 (two surfaces) posed now
+	assert(sub[2].e == &ents[2] && sub[2].surf == 1 && sub[3].e == &ents[3] && sub[4].e == &ents[3] && sub[4].surf == 1);
+	assert(!VKBE_SourceSunDrawMovers(out, 0, origin, axes, 64));
+	assert(!r_refdef.flipcull);
+	viewflip = r_refdef.flipcull = SHADER_CULL_FLIP;	// a mirrored caller: flipped back, then restored
+	nsub = 0;
+	assert(VKBE_SourceSunDrawMovers(out, n, origin, axes, 64) == 5 && r_refdef.flipcull == SHADER_CULL_FLIP);
+	viewflip = r_refdef.flipcull = 0;
+	puts("PASS: per-cell footprint (sun depth ignored), one pose and upload a frame reused by every cell, posed skeletons, flipped faces restored");
+
+	// Next frame (the gather resets): failed builds, frame blends, resident frames, GPU bones.
+	ents[0].origin[2] = 0;
+	n = VKBE_SourceSunMovers(out, 32, 4096);
+	assert(n == 5);
+	nsub = 0; builds = 0; memset(uploads, 0, sizeof(uploads)); poolused = 0;
+	lerped = &ents[0]; resident = &ents[3]; boned = &ents[2];
+	d = VKBE_SourceSunDrawMovers(out, n, origin, axes, 64);
+	assert(builds == 5 && d == 3);	// ent 1 broken, ent 2 boned: refused, never drawn; ent 3's two surfaces resident
+	assert(sub[0].e == &ents[0] && fabsf(sub[0].mesh->xyz_array[1][0] - 0.25f * 11) < 1e-5f &&
+		fabsf(sub[0].mesh->xyz_array[1][2] - (0.25f + 0.75f * 9)) < 1e-5f);
+	assert(sub[1].e == &ents[3] && sub[1].vbo->coord.vk.buff == (VkBuffer)(uintptr_t)0x11 && sub[1].vbo == &out[3].vbo &&
+		sub[2].e == &ents[3] && sub[2].vbo == &out[4].vbo);
+	assert(uploads[DB_VBO] == 2 && uploads[DB_EBO] == 1);	// only the blended surface uploads
+	d = VKBE_SourceSunDrawMovers(out, n, origin, axes, 64);
+	assert(builds == 5 && d == 3);	// refusals are remembered for the frame too
+	puts("PASS: frame blend uploaded blended, resident frame copied, GPU bones and failed builds refused for the frame");
+	return 0;
+}
+'''
+
+
+def main():
+    assert VK.count(START) == 1 and VK.count(END) == 1
+    code = START + VK.split(START, 1)[1].split(END, 1)[0]
+    with TemporaryDirectory(prefix='vk-sun-animated-') as tmp:
+        src = Path(tmp) / 'test.c'
+        src.write_text(FIXTURE + code + TESTS)
+        subprocess.run([*CC, '-std=gnu11', '-DVKQUAKE', '-DMULTITHREAD', '-Wall', '-Wextra', '-Werror',
+                        '-Wno-unused-function', '-DCONFIG_FILE_NAME=config_fteqw.h',
+                        *(f'-I{ENGINE / sub}' for sub in ('client', 'common', 'gl', 'server', 'vk', 'qclib', 'd3d')),
+                        str(src), '-o', str(Path(tmp) / 'test'), '-lm'], check=True)
+        subprocess.run([str(Path(tmp) / 'test')], check=True)
+
+
+if __name__ == '__main__':
+    main()

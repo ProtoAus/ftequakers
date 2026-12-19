@@ -1,5 +1,27 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2463 — Vulkan sun shadows from you, other players and animated props (client engine)
+
+**Problem.** OpenGL's sun casts every model (gl_alias.c's depth-only batches), your own body included: in live play the game adds the player rig each frame for its shadow only (`RF_EXTERNALMODEL`, `r_shadow_playershadows 1`). Vulkan's sun pass took its prop casters from the main view's draw lists, and only static Source props drawn with `vmt/vertexlit`. So on Vulkan nothing else cast a sun shadow: not your body, other players, hats and other non-Source models, nor any Source model with skin weights. That covers doors, fences, window bars, winches, radios, physics props, corpses and ragdolls (bhop_canals has all of these). In live play on Canals in the sun, OpenGL drew the player's shadow and Vulkan drew none.
+
+**Change.** Once a frame, Vulkan's sun pass now lists those models from the visible entities (`VKBE_SourceSunMovers`):
+- your own body while `r_shadow_playershadows` is on;
+- every other non-Source model;
+- the skinned surfaces of Source models (their static surfaces still come from the draw lists).
+Only opaque, depth-writing materials qualify (no alpha test or blend), within four times `r_shadows_cascade_dist`. With `r_shadows_casters 1`, only players cast, as on OpenGL.
+
+Each sun cascade draws the listed models whose bounding sphere overlaps its footprint; the sun direction is depth and never culls. Their faces are flipped, as for OpenGL's fake-sun casters; unflipped, a standing body stored its soles and left a speckled contact shadow under the feet. Vulkan has no GPU skinning (no Vulkan program has `SKELETAL`), so a skinned model is posed on the CPU, and the streaming draw re-sent every vertex attribute: 16 + 21 us a draw, up to 2.4 ms a frame on a Canals replay. Each listed surface is now posed once a frame. Its positions (blended if two frames mix), texture coordinates and indices are uploaded once, and every cascade draws that buffer; a still frame reuses its resident buffer. `R_GAlias_SurfaceShader` (gl_alias.c) gives a surface's drawn shader. `vk_source_sun_animated 0` turns the new casters off.
+
+**Verified.** Linux, RTX 2080 SUPER, 1080p 4x MSAA, full effects, out of season. OpenGL is unchanged: the new gl_alias.c helper is used only by Vulkan.
+- Live play on bhop_canals, standing in the sun at the route's 43.3 s spot, five view angles. Pixels more than 24 levels from OpenGL: before 21.3 / 2.9 / 7.9 / 16.6 / 7.5%, after 11.2 / 1.3 / 0.4 / 7.0 / 6.5%. The body, legs and feet shadows match OpenGL's.
+- Paused stills of the Canals replay at six poses are identical to the unpatched build's (0.00%).
+- Cost, from CPU timers in a diagnostic build over the first 51 s of the Canals replay. At its busiest second, 20 listed surfaces made 67 draws a frame and took 0.28 ms a frame (2.47 ms before posing once a frame). The average over the 51 s was 0.057 ms a frame. Interleaved whole-frame runs with the switch on and off cannot resolve that: four of the eight had 28-118 frames over 16 ms from outside load. The four steady runs averaged 390 and 382 FPS on, 379 and 419 off.
+- Vulkan sync validation in live play (shots, a mid-map `vid_restart`, both switches toggled, `kill`, disconnect, restart): no errors.
+- The committed tree, rebuilt clean: 88 warnings, the same set as main. Its live stills, validation run and unit tests repeat the results above.
+- Unit tests: all 13 Vulkan scripts and the Box3D test pass. The new `tools/test_vk_sun_animated_casters.py` compiles the real listing and drawing code and covers which models are listed, each cell's footprint, the face flip and its restore, one pose and upload a frame reused by every cell, frame blends, resident frames, and refusal of GPU bones and failed builds. Eleven source mutations were all caught.
+- Skinning these casters on the GPU instead drew them in bind pose: Vulkan has no GPU skinning (`SKELETAL` is commented out in its programs). Every skeletal model on Vulkan is posed on the CPU in every pass, the main view included; that is a separate, larger follow-up.
+No Windows build or lobby test.
+
 ## Patch 2465 — Reset graphics settings to their defaults (game only)
 
 **Problem.** A player tuned the Graphics panel for surf_aether's reflections, set things back by hand and was left at 330-350 FPS, unable to tell whether every setting was back at its default. Neither the panel (hud_gfx / gfx_menu) nor Settings > Graphics could reset, show a default or list what had changed.
