@@ -11369,10 +11369,18 @@ static int VKBE_SourceSunDrawMovers(struct vk_sun_mover *movers, unsigned int co
 	return rquant[RQUANT_DRAWS] - firstdraw;
 }
 
+// FTESurf Patch 2470: a sun-page map's longer reach (gl_shadow.c Sh_SunCascadeOuter)
+static float VKBE_SourceSunReach(void)
+{
+#ifdef RTLIGHTS
+	return bound(64, Sh_SunCascadeOuter(), 8192);
+#else
+	return VKBE_SourceSunSetting("r_shadows_cascade_dist", 2048, 64, 8192);
+#endif
+}
 static qboolean VKBE_RecordSourceSun(batch_t **worldbatches, batch_t *props, batch_t *blends, struct vk_source_sun_view *sun)
 {
 	batch_t *world = worldbatches[SHADER_SORT_OPAQUE], *world_cutouts = worldbatches[SHADER_SORT_SEETHROUGH];
-	extern cvar_t r_sun_dir;
 	struct vk_source_sun_atlas *atlas;
 	program_t *program;
 	struct {
@@ -11414,7 +11422,6 @@ static qboolean VKBE_RecordSourceSun(batch_t **worldbatches, batch_t *props, bat
 	VkClearValue clear = {.depthStencil = {1, 0}};
 	VkCommandBuffer cmd;
 	vec3_t axes[3], toward;
-	const cvar_t *direction;
 	float outer, ratio, depth, bias, reach;
 	float view[16], projection[16];
 	unsigned int flipcull, flags, permutation, meshes;
@@ -11456,8 +11463,7 @@ static qboolean VKBE_RecordSourceSun(batch_t **worldbatches, batch_t *props, bat
 		VKBE_SourceSunWorldHasSky(cl.worldmodel);
 	noffscreen = prop_shadows ? VKBE_SourceSunCards(offscreen, countof(offscreen)) : 0;
 	// A caster far up-sun still lands in a cell; each cell tests its own footprint.
-	nmovers = prop_shadows && !debug ? VKBE_SourceSunMovers(movers, countof(movers),
-		4 * VKBE_SourceSunSetting("r_shadows_cascade_dist", 2048, 64, 8192)) : 0;
+	nmovers = prop_shadows && !debug ? VKBE_SourceSunMovers(movers, countof(movers), 4 * VKBE_SourceSunReach()) : 0;
 	if (!debug && !bsp && (!prop_shadows || (!props && !blends && !noffscreen && !nmovers)))
 		return false;
 	// A solid wall behind the camera can be the only blocker in any
@@ -11472,17 +11478,24 @@ static qboolean VKBE_RecordSourceSun(batch_t **worldbatches, batch_t *props, bat
 
 	// Same throw convention as GL, no dependency on enabling r_shadows or
 	// on extracting a baked sun page. Invalid directions fail closed.
-	direction = Cvar_FindVar("r_shadows_throwdirection");
-	if (direction && *direction->string)
-		VectorCopy(direction->vec4, axes[0]);
-	else
-		VectorNegate(r_sun_dir.vec4, axes[0]);
+#ifdef RTLIGHTS
+	Sh_SunThrowDirection(axes[0]);	// FTESurf Patch 2470: a sun-page map's shadows follow its baked sun
+#else
+	{
+		extern cvar_t r_sun_dir;
+		const cvar_t *direction = Cvar_FindVar("r_shadows_throwdirection");
+		if (direction && *direction->string)
+			VectorCopy(direction->vec4, axes[0]);
+		else
+			VectorNegate(r_sun_dir.vec4, axes[0]);
+	}
+#endif
 	if (!isfinite(DotProduct(axes[0], axes[0])) || !VectorNormalize(axes[0]))
 		return false;
 	VectorVectors(axes[0], axes[1], axes[2]);
 	VectorNegate(axes[1], axes[1]);
 	VectorNegate(axes[0], toward);
-	outer = VKBE_SourceSunSetting("r_shadows_cascade_dist", 2048, 64, 8192);
+	outer = VKBE_SourceSunReach();
 	ratio = VKBE_SourceSunSetting("r_shadows_cascade_ratio", 3, 1.5f, 8);
 	depth = VKBE_SourceSunSetting("r_shadows_distance", 1024, 64, 8192);
 	bias = debug ? VKBE_SourceSunSetting("r_shadows_bias", 0.5f, 0, 16) :

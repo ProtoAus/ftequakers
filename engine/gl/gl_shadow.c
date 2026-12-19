@@ -99,7 +99,7 @@ cvar_t r_sun_occludedepth					= CVARFD ("r_sun_occludedepth", "0.65", CVAR_ARCHI
 static cvar_t r_shadows_distance			= CVARAFD("r_shadows_distance", "1024", "r_shadows_fakedistance", 0, "Coverage radius (qu) of the r_shadows 2 shadow volume around the view. Smaller = sharper (denser texels), larger = shadows reach further.");
 //nettest: default is the NEGATED r_sun_dir default (angled, not straight down) so sunless maps
 //get a natural sun that doesn't graze vertical walls (top-down light shimmered coplanar func_ brushes).
-static cvar_t r_shadows_throwdirection		= CVARD("r_shadows_throwdirection", "-0.271654 -0.323744 -0.906308", "The direction to throw the r_shadows 2 fake shadows in (opposite r_sun_dir). Empty = use -r_sun_dir.");
+static cvar_t r_shadows_throwdirection		= CVARD("r_shadows_throwdirection", "-0.271654 -0.323744 -0.906308", "The direction to throw the r_shadows 2 fake shadows in (opposite r_sun_dir). Empty = use -r_sun_dir. Maps with a baked sun use their own instead (r_shadows_mapsun).");
 static cvar_t r_shadows_focus				= CVARD("r_shadows_focus", "0 0 0", "Offset for the center of the fake-shadows volume.");
 //nettest: shadowmap texture resolution (the stock path hardcoded SHADOWMAP_SIZE*4=2048).
 //Higher = crisper shadows at the same r_shadows_distance coverage (16bit depth: 4096 ~ 32MB).
@@ -140,6 +140,26 @@ static qboolean Sh_SunBakedMap(void)
 {
 	return r_shadows_sunfloor.vec4[0] + r_shadows_sunfloor.vec4[1] + r_shadows_sunfloor.vec4[2] > 0 ||
 		r_shadows_sunlm.vec4[0] + r_shadows_sunlm.vec4[1] + r_shadows_sunlm.vec4[2] > 0;
+}
+//FTESurf Patch 2470: a baked sun page and no env_cascade_light (the cascade slot info x 2 of Patch 2230). A sun shadow
+//there takes VRAD's sun out of the lightmap, so it is thrown along that sun (r_shadows_sundir, the plugin's), not the
+//game's r_shadows_throwdirection -- shadow_control's or the engine default there: surf_colin_blaster_69000's shadows
+//were thrown ~150 degrees round from its sun, along floors under walls the bake lights
+static cvar_t r_shadows_mapsun = CVARD("r_shadows_mapsun", "1", "On maps with a baked sun, sun shadows fall where the map's own sun throws them and reach r_shadows_cascade_worlddist. 1 on, 0 off.");
+static qboolean Sh_SunPageMap(void)
+{
+	const float *d = r_shadows_sundir.vec4;
+	return r_shadows_mapsun.ival && !Sh_SunFloorMap() && r_shadows_sunlm.vec4[0] + r_shadows_sunlm.vec4[1] + r_shadows_sunlm.vec4[2] > 0 &&
+		d[2] < 0 && isfinite(d[0]) && isfinite(d[1]);
+}
+void Sh_SunThrowDirection(vec3_t out)
+{
+	if (Sh_SunPageMap())
+		VectorCopy(r_shadows_sundir.vec4, out);
+	else if (*r_shadows_throwdirection.string)
+		VectorCopy(r_shadows_throwdirection.vec4, out);
+	else
+		VectorNegate(r_sun_dir.vec4, out);
 }
 cvar_t r_shadows_throwfade					= CVARFD("r_shadows_throwfade", "0.06", CVAR_SHADERSYSTEM, "r_shadows 2 contact-shadow gap fade: fraction of the ortho shadow depth beyond which a caster stops shadowing (stops shadows leaking through floors). Higher = longer reach; 0 = off.");
 //nettest Phase-0 (caster sun-visibility gate) -------------------------------------------------------
@@ -3773,6 +3793,19 @@ qboolean Sh_LiveSunExpected(void)
 	return r_shadows_livefold.ival && Sh_LiveSunCascades();
 }
 static cvar_t r_shadows_worldcast = CVARFD("r_shadows_worldcast", "1", CVAR_ARCHIVE, "Allow static Source BSP geometry to cast into eligible sun cascades. 0 leaves supported entity casters and baked shadows alone.");
+/*FTESurf Patch 2470: a sun-page map's world casts into the cascades (Patch 2230) far sharper than its bake --
+  surf_colin_blaster_69000 lights its floors at 64 units a luxel -- so where the cascades end its shadows faded in about
+  1400-2000 units out, close at surf speed.  Such a map, which sets no reach of its own (env_cascade_light's
+  maxshadowdistance), takes r_shadows_cascade_worlddist instead; at the default ratio and r_shadows_cascade_res a
+  cascade's texel then matches a 1920-wide, 90 degree view's pixel at its edge (0.3, 0.9, 2.7 and 8 units).*/
+static cvar_t r_shadows_cascade_worlddist = CVARD("r_shadows_cascade_worlddist", "8192", "How far sun shadows reach on maps whose own walls cast them and that set no reach themselves. 0 uses r_shadows_cascade_dist.");
+float Sh_SunCascadeOuter(void)
+{
+	float outer = r_shadows_cascade_dist.value;
+	if (r_shadows_worldcast.ival && Sh_SunPageMap())
+		outer = max(outer, r_shadows_cascade_worlddist.value);
+	return bound(64.0f, outer, 16384.0f);
+}
 static const model_t *sh_sunworldmodel;
 static const msurface_t *sh_sunworldsurfaces;	//the model's surface array it was built from (a reload reallocates it)
 static int sh_sunworldnumsurfaces;
@@ -4175,7 +4208,7 @@ static qboolean Sh_GenerateCascadeAtlas(dlight_t *l, int cascades, int txsize, i
 	fmt = Sh_ShadowDepthFormat();
 
 	VectorCopy(l->axis[0], sundir);	/*the throw direction the caller set up; every cascade uses it*/
-	outer = max(64.0f, r_shadows_cascade_dist.value);	/*radius of the OUTERMOST (last) cascade*/
+	outer = Sh_SunCascadeOuter();	/*radius of the OUTERMOST (last) cascade (Patch 2470)*/
 	ratio = bound(1.5f, r_shadows_cascade_ratio.value, 8.0f);	/*each inner cascade is 1/ratio the next one out*/
 
 	//FTESurf Patch 1883: which cascades this frame draws (bit s); the main view may keep its outer half's
@@ -4530,7 +4563,7 @@ static void Sh_SkyroomCascades(dlight_t *l, int cascades, int txsize)
 	int atlas = sc == sh_skycascadeset ? 3 : 9;
 	qboolean nothrowfade = Sh_SunBakedMap();
 	qboolean worldcast = nothrowfade && Sh_SunWorldMesh();
-	float outer = max(64.0f, r_shadows_cascade_dist.value);
+	float outer = max(64.0f, r_shadows_cascade_dist.value);	//not Patch 2470's reach: the sky room is in its own (1/scale) units
 	if (!worldcast && !Sh_SunFloorMap())
 		nothrowfade = false;	//Patch 2230, as Sh_GenerateCascadeAtlas
 	float ratio = bound(1.5f, r_shadows_cascade_ratio.value, 8.0f);
@@ -5378,11 +5411,8 @@ static void Sh_GeneratePropShadowsAtlas(dlight_t *l, int fulltexsize)
 		sh_propsub_budget = sh_propcell_paired ? propmax*2 : propmax;
 	}
 	//the sun throw direction (shared by every sun cell), + cascade geometry (used only when nc>1)
-	if (*r_shadows_throwdirection.string)
-		VectorCopy(r_shadows_throwdirection.vec4, sundir);
-	else
-		VectorNegate(r_sun_dir.vec4, sundir);
-	outer = max(64.0f, r_shadows_cascade_dist.value);
+	Sh_SunThrowDirection(sundir);	//FTESurf Patch 2470
+	outer = Sh_SunCascadeOuter();	//FTESurf Patch 2470
 	ratio = bound(1.5f, r_shadows_cascade_ratio.value, 8.0f);
 	//Patch 120b: the same direction REVERSED and normalised, for the in-shade sun trace below.  Derived
 	//from the local sundir (not fs_sundir) so it always matches the direction the sun cells actually
@@ -5890,10 +5920,7 @@ static void Sh_GeneratePropShadowsAtlas(dlight_t *l, int fulltexsize)
 	GL_ViewportUpdate();
 
 	//leave the SUN slot selected for the forward pass (as the other atlas paths do).
-	if (*r_shadows_throwdirection.string)
-		VectorCopy(r_shadows_throwdirection.vec4, l->axis[0]);
-	else
-		VectorNegate(r_sun_dir.vec4, l->axis[0]);
+	Sh_SunThrowDirection(l->axis[0]);	//FTESurf Patch 2470
 	VectorNormalize(l->axis[0]);
 	VectorVectors(l->axis[0], l->axis[1], l->axis[2]);
 	VectorNegate(l->axis[1], l->axis[1]);
@@ -5952,10 +5979,7 @@ void Sh_GenerateFakeShadows(void)	//generates shadowmaps and selects the dlight,
 		sh_viewcascades.valid = false;	//FTESurf Patch 1882: a new frame's view; its captures wait for its cascades
 	if (!(r_skyroomlevel >= 0 && r_refdef.recurse == r_skyroomlevel))
 		GLBE_UseShadowAtlas(Sh_PortalTree() ? 8 : 2);	//FTESurf Patch 1880: not the sky room's kept atlas, whatever drew last (Patch 2145: a portal's own)
-	if (*r_shadows_throwdirection.string)
-		VectorCopy(r_shadows_throwdirection.vec4, l->axis[0]);
-	else
-		VectorNegate(r_sun_dir.vec4, l->axis[0]);
+	Sh_SunThrowDirection(l->axis[0]);	//FTESurf Patch 2470
 	VectorNormalize(l->axis[0]);
 	VectorVectors(l->axis[0], l->axis[1], l->axis[2]);
 	VectorNegate(l->axis[1], l->axis[1]);
@@ -7722,6 +7746,8 @@ void Sh_RegisterCvars(void)
 	Cvar_Register (&r_shadows_worldcull,				REALTIMELIGHTING);
 	Cvar_Register (&r_shadows_caster_sunvis,			REALTIMELIGHTING);
 	Cvar_Register (&r_shadows_throwdirection,			REALTIMELIGHTING);
+	Cvar_Register (&r_shadows_mapsun,					REALTIMELIGHTING);	//FTESurf Patch 2470
+	Cvar_Register (&r_shadows_cascade_worlddist,		REALTIMELIGHTING);
 	Cvar_Register (&r_shadows_focus,					REALTIMELIGHTING);
 	Cvar_Register (&r_shadows_res,						REALTIMELIGHTING);
 	Cvar_Register (&r_shadows_slots,					REALTIMELIGHTING);

@@ -1204,6 +1204,8 @@ void Sh_NestedViewDone(void);	//FTESurf Patch 2145: the main view's sun cascades
 int Sh_FakeShadowFilter(int visedictindex);	//nettest P110: 1 = this visedict casts into the atlas cell currently being rendered. Always 1 outside the fake-shadow pass.
 void Sh_CheckSettings(void);
 qboolean Sh_CanFakeShadows(void);
+void Sh_SunThrowDirection(vec3_t out);	//FTESurf Patch 2470: the sun cascades' throw (GL and Vulkan)
+float Sh_SunCascadeOuter(void);	//FTESurf Patch 2470: their reach (the outermost cascade's radius)
 void Sh_ShadowModeChanged(cvar_t *var);
 void SH_FreeShadowMesh(struct shadowmesh_s *sm);
 //frees all memory
