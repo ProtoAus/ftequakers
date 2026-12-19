@@ -40,6 +40,7 @@ entity_t *cl_visedicts;
 int cl_numvisedicts;
 vec3_t r_origin, vpn;
 float R_SourceLODMetric(float z) { return z; }
+float Sh_SunCascadeOuter(void) { return 2048; }	// P2470's reach (gl_shadow.c); the extracted VKBE_SourceSunReach calls it
 void *Mod_Extradata(model_t *m) { return m->meshinfo; }
 
 // Skin chooser: one shader per surface, by table.
