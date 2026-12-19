@@ -1,5 +1,23 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2472 — Ice aura shells follow the wearer's pose, and draw on Vulkan (client engine, client QC)
+
+**Problem.** Lex, 19 Dec: "The Ice Aura item doesn't seem to work with the robot player model, it seems to duplicate the model that doesn't even follow the player animations correctly?" Lex plays on Vulkan with `vid_multisample 4`. There `FTESURF_RENDERTARGETS_3D` is false (`VK_RenderTargets3DSupported`: `VK_SceneDepthKeep` cannot copy multisampled depth), so `Inv_GlowCan` fails and every wearer gets P1163's sixteen shells (`cl_inventory.qc` `Inv_Shells`) instead of P1230's glow. The shells had two faults:
+- The shell was its own entity, given the wearer's model, origin, angles and `frame`/`frame2`/`lerpfrac` and nothing else: not `skeletonindex` (Ragdoll Man's live articulated pose, the bat swing, a crash's ragdoll), not `scale` (1.33 by default for both bodies, the shell was drawn at 1), not `basebone`/`baseframe` (the Quake body's legs). It stood a smaller robot in the raw gait frames inside the wearer.
+- Its material is an inline `glslprogram`, which Vulkan does not compile (no program, so `fixedemu`): each of the sixteen draws was the whole body, unpushed, additive white. That is the bright second copy.
+OpenGL and Vulkan without MSAA take the glow, which re-adds the wearer entity itself and was posed; GL's shells (past sixteen wearers, or a frame where the glow fails closed) had the first fault.
+
+**Change.**
+- `Inv_Shells` draws the wearer entity itself sixteen times: `forceshader`, `colormod`, `alpha`, `RF_NOSHADOW` and `EF_NOSHADOW` are set for the `addentity` calls and put back, so whatever poses the body poses the shells. The push (colormod red, model units) is divided by the body's scale: 8 units out at the last shell, as before.
+- `Inv_ShellShader`: with the new extension `FTESURF_VK_AURASHELL` (Vulkan) the material is `program ftesurf_aura_shell`; on an older engine's Vulkan (`FTESURF_VK_SNOW2`) there are no shells rather than the white copy; elsewhere the inline OpenGL program as before.
+- Engine: `shaders/vulkan/ftesurf_aura_shell.glsl`, the inline program's maths (push along the normal by `e_colourident.r`, ice blue at `e_colourident.a`; Vulkan skins on the CPU, so positions and normals arrive posed). Listed in `build-vmt-vulkan.py`; its blob was compiled and `spirv-val`ed by that script's own `compile_shader` and spliced into `r_vmtvulkan.h` before `ftesurf_ditherfill`, every other entry byte-identical (a full regeneration with this PC's glslang rewrites all 83 blobs).
+
+**Verified.** Same rig in third person (`freecam` orbit), you and Sparky as Ragdoll Man, `inv_kittest "1 1 0"` (every player wears the aura): standing, Sparky's swing at you, and your crash.
+- Vulkan, `vid_multisample 4` (Lex's settings): before, each robot carries a white, overbright copy that stays upright through the swing and stands over the crashed body; after, a blue shell follows both robots through the swing and the crash ragdoll.
+- OpenGL with the shells forced (a test hook makes `Inv_GlowCan` false): before, a smaller upright blue ghost beside each robot and standing over the crash; after, the shell hugs the pose. The new csprogs on the previous engine: as after (the OpenGL half is QC only).
+- OpenGL's glow path is unchanged; this rig's screenshots of it show only its mask target, where both robots are in their real poses.
+- The blob passes `spirv-val`. Vulkan validation layers not run. Not tested: the Quake model, the profile card preview on Vulkan with MSAA, Windows.
+
 ## Patch 2471 — The first-person stick is drawn as a viewmodel (client engine, client QC)
 
 **Problem.** Lex, 19 Dec: "the first person stick renders behind alpha map elements, sprites, and other stuff like zones." The held bat, long stick and lance (`cl_weapon.qc` `WP_Stick`, P2457/P2464) are CSQC scene polygons placed in front of the eye, not a model. `R_BeginPolygon("")` gives `shader_draw_fill_trans`: `blendfunc blend`, so `SHADER_SORT_BLEND` and no depth write. A held model (`RF_VIEWMODEL`, so `RF_WEAPONMODEL|RF_DEPTHHACK`) goes to the tail of `SHADER_SORT_NEAREST` with the viewmodel's squeezed depth (`BE_GenModelBatches`), so nothing covers it. The stick was an ordinary blended polygon: everything drawn after it in the blend sort (a translucent model or prop, which follow the polygons; a zone face queued after it in the same batch), every additive batch (sprites, glows, particles) and every NEAREST one (glass panes) drew straight over it, since it left no depth behind.
