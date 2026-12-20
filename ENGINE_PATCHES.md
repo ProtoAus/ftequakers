@@ -21,6 +21,22 @@
 
 **Verified.** bhop_canals, seven stills with `vk_source_sun_kept` 1 against 0: 0.00% of pixels apart (mean difference 0.25 levels at most); `developer 2` showed cascades 1-3 kept (`0xe`) with 0-5 kept maps redrawn a second. Six paused spots twice: 13.63/13.74 ms of frame time summed with it, 14.36/14.54 without (about 5% less). tools/test_vk_sun_animated_casters.py follows the moved function boundary.
 
+## Patch 2501 — Melee lag compensation: a swing hits where the swinger saw the target (game only)
+
+**Problem.** Lex, 20 Dec: the hitbox audit found the bat swing unpredicted and melee hits judged against the target's current position, so on a 300-500 ms ping a swing that visibly connected missed (arm: 0 of 12 hits on a bot crossing at 800 u/s, at every ping including 0 ms); Lex: "everything client predicted", test at 400-500 ping.
+
+**Change.** `Stick_Record` (once a packet, filling the ticks a packet carried) keeps each player's last 96 movement ticks: origin, yaw, hull, and a key that changes at every warp, portal crossing and held packet, so a rewind never reaches past one. A swing tests each target at the tick the swinger's screen drew: the client's `sview` report (the 8 nearest bodies' drawn ticks, sent with the click) when it lies within [view - 0.04, view + 0.3] s of the newest snapshot the client acked (`input_servertime`, engine `frame->laggedtime`, kept monotonic per client), else that snapshot plus the client's drawing delay learned from its earlier reports (0.1 s until then), counted from the target's last packet. Rewind capped at 1 s (Source's sv_maxunlag). A warp, not speed, now cancels a swing (64 units a tick cancelled swings above ~2100 u/s). The head sphere sits on the drawn helmet (hitboxes overlay matches).
+
+**Verified.** Linux, three VMs without warnings; arm items-1220-cc tools/melee.py (a bot crossing the batter's front at 800 u/s, sv_minping 0-500, sweep +-700 so the target cannot alias with the lag): final build 12/12 (0 ms), 12/12 (200), 10-12/11-12 (500), pre-P2501 client 11-12/12 (400); main 0/12 at every ping. Four review rounds: round 1 found a server crash (a negative history tick for a held target in edict 1 -> "Progs boundcheck failed" -> SV_Error; reproduced with melee.py EARLY=1 on the first cut, gone since), history holes, rewinds past warps and holds, stale reports; rounds 2-3 the dizzy hold, mins_z, stalls, another client's input_servertime; round 4 clean. Residuals in WOS BACKLOG "Melee lag compensation after P2501".
+
+## Patch 2500 — Bat, stick and lance swings drawn on the click (game only)
+
+**Problem.** The first-person swing, the body pose and the whoosh started when the server's echo arrived, a round trip after the click.
+
+**Change.** `WP_SwingInputFrame` (CSQC_Input_Frame) starts all three on the command that carries the click, under the server's own gates (cooldown, draw delay, run timer, crash camera; a Battle Surf right click stays the server's). The echo is taken as that swing; no echo within ping + 0.25 s takes it back. `cl_predict_swing 0` waits for the echo; the lag-compensation report is sent either way. `wp_swingat`/`wp_swingalt` are shared for Battle/Bomb Surf.
+
+**Verified.** As P2501; the predicted swing starts on the click frame in every arm run (developer 2 "predicted swing" line beside the server's echo).
+
 ## Patch 2496 — Vulkan sun shadows from solid props off camera (hl2 plugin)
 
 **Problem.** Lex, 20 Dec (the Vulkan list, item 6). A Source prop the view rejects (behind the camera, out of the PVS) still throws its sun shadow into view as a shadow-only entity (P1766). On Vulkan the plugin listed only props with a masked depth material (`VBSP_ShadowCard`), so solid ones -- driftwood, rocks, railings behind you -- cast nothing on Vulkan while OpenGL drew their shadows.
