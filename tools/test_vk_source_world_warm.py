@@ -116,7 +116,7 @@ static VkResult mock_pass(const VkRenderPassCreateInfo *info, VkRenderPass *out)
 }
 ''' + PASS + r'''
 cvar_t r_fog_progless, r_reflectmultisample, r_alphacoverage, r_linearblend, r_reflectcube, vk_source_world_warm, r_glsl_warm, r_mapready_predict, r_dither;
-cvar_t r_xflip, v_gamma, v_contrast, v_contrastboost, v_brightness, v_shadows;
+cvar_t r_xflip, v_gamma, v_contrast, v_contrastboost, v_brightness, v_shadows, r_hdr_framebuffer;
 static model_t world;
 unsigned int r_numshaders;
 shader_t **r_shaders;

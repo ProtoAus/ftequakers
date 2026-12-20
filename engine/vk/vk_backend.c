@@ -5557,6 +5557,10 @@ void VKBE_SourceWorldMapActive(void)
 	VKBE_WarmFindPosed();	//FTESurf Patch 2487
 	gamma = r_dither.ival || (V_UseSceneGamma() && (v_gamma.value != 1 || v_contrast.value != 1 ||
 		v_contrastboost.value != 1 || v_brightness.value != 0 || v_shadows.value > 0));
+	{	//FTESurf Patch 2491: r_hdr_framebuffer draws the scene into the float target too (vk_init.c hdrview)
+		extern cvar_t r_hdr_framebuffer;
+		gamma |= r_hdr_framebuffer.ival != 0;
+	}
 	if (VK_SourceSceneFloat(gamma))
 		target |= PERMUTATION_BEM_FP16;
 	if (vk.multisamplebits != VK_SAMPLE_COUNT_1_BIT)

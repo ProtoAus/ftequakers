@@ -3961,6 +3961,7 @@ static struct vk_rendertarg *VK_FSR_Pass(struct vk_rendertarg *source, struct vk
 }
 
 extern cvar_t r_scenedepth, r_scenedepth_drawn;	//FTESurf Patch 1230
+extern cvar_t r_hdr_framebuffer;	//FTESurf Patch 2491
 static void VK_SceneDepthDrawn(int v)
 {	//only on change: this runs every screen view
 	if (r_scenedepth_drawn.ival != v)
@@ -4104,7 +4105,7 @@ void	VK_R_RenderView				(void)
 	//GLR_RenderView's dofbo, a 3D view into a CSQC target; screenshot_mega's "megascreeny" is never one here
 	const char *dest = r_refdef.rt_destcolour[0].texname;
 	const qboolean rtview = *dest ? strcmp(dest, "megascreeny") != 0 : *r_refdef.rt_depth.texname != 0;
-	qboolean scenedepth, forcedtarget;
+	qboolean scenedepth, forcedtarget, hdrview;
 	qboolean taaview = false;	//FTESurf Patch 2203: r_taa jitters and blends this view
 	qboolean fsrview;	//FTESurf Patch 2371: r_upscale's FSR upscales this view
 
@@ -4353,7 +4354,11 @@ void	VK_R_RenderView				(void)
 	//FTESurf Patch 1230 (gl_rmain.c's fbdepth): r_scenedepth keeps this view's depth, so it goes through a target
 	//even when nothing else needs one. With MSAA too since P2489 (VK_SceneDepthResolve draws its sample 0).
 	scenedepth = !rtview && r_scenedepth.ival && !(r_refdef.flags & RDF_NOWORLDMODEL);
-	forcedtarget = (scenedepth || taaview) && !(r_refdef.flags & RDF_RENDERSCALE);
+	//FTESurf Patch 2491: GL's r_hdr_framebuffer (gl_rmain.c forcedfb): the view goes through a float target, so passes
+	//that add past 1 (overbright lightmaps, additive glows) do not clip until the end. Vulkan's float scene format is
+	//RGBA16F alone: any nonzero value (a named format included) means it. Not into a CSQC target (its own format).
+	hdrview = !rtview && r_hdr_framebuffer.ival != 0;
+	forcedtarget = (scenedepth || taaview || hdrview) && !(r_refdef.flags & RDF_RENDERSCALE);
 	if (forcedtarget)
 		r_refdef.flags |= RDF_RENDERSCALE;
 
@@ -4366,7 +4371,7 @@ void	VK_R_RenderView				(void)
 		rt->rpassflags = 0;
 		if (vk.multisamplebits!=VK_SAMPLE_COUNT_1_BIT)
 			rt->rpassflags |= RP_MULTISAMPLE;
-		if (VK_SourceSceneFloat(!!(r_refdef.flags & RDF_SCENEGAMMA)))
+		if (VK_SourceSceneFloat(!!(r_refdef.flags & RDF_SCENEGAMMA) || hdrview))
 			rt->rpassflags |= RP_FP16;
 		VKBE_RT_Gen(rt, NULL, r_refdef.pxrect.width, r_refdef.pxrect.height, false, (r_renderscale.value < 0)?RT_IMAGEFLAGS-IF_LINEAR+IF_NEAREST:RT_IMAGEFLAGS);
 	}

@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2491 — r_hdr_framebuffer on Vulkan (client engine)
+
+**Problem.** Lex, 20 Dec, on the OpenGL-only features left. `r_hdr_framebuffer` (FTE) draws the view into a float target so passes that add past 1 (overbright lightmaps, additive glows) do not clip until the end. Vulkan ignored it: its float scene target (RGBA16F) came only with scene gamma or dithering.
+
+**Change.** vk_init.c: a nonzero `r_hdr_framebuffer` (a named format included: Vulkan's float scene format is RGBA16F alone) forces the view through a target and makes it RGBA16F, as GL's `forcedfb`; not for a CSQC target view, which keeps its own format. The world warm-up (P2479) prepares the float pipelines for it.
+
+**Verified.** surf_tendies, Vulkan 1280x720 4x MSAA, `r_dither 0` (so dithering does not ask for the float target itself), `r_capturelog 1`: `r_hdr_framebuffer 1` drew every main view into an fp16 scene target (7,495 log lines), 0 into a non-fp16 one (8,517); the two arms' stills differ in 0.01% of pixels (nothing on that map adds past 1).
+
 ## Patch 2490 — hl2_water 5 on Vulkan: screen-space water with the view's depth (client engine)
 
 **Problem.** Lex, 20 Dec, on the OpenGL-only features left. `hl2_water 5` (P1020) is the cheap kind of refractive and reflective Source water: instead of rendering the scene again for the refraction and the reflection, it reads a copy of the view -- colour and depth -- taken after the opaque world, and reflects by marching the reflected ray through that depth. Vulkan drew mode 5 with the colour copy only: `$currentdepth` bound white, so no depth fog (pale, see-through water), no edge softening and no reflection (the fog colour or the cubemap instead), and `R_HL2WaterScreenSupported` said no on Vulkan, so the graphics menu did not offer it.
