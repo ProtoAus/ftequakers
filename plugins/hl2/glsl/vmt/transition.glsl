@@ -335,6 +335,15 @@ varying vec2 lm1, lm2, lm3;
 		return mix(mix(snow_hash(i), snow_hash(i + vec2(1.0, 0.0)), f.x),
 			mix(snow_hash(i + vec2(0.0, 1.0)), snow_hash(i + vec2(1.0, 1.0)), f.x), f.y);
 	}
+	//FTESurf Patch 2531: snow_noise and its slope (x, then d/dx d/dy) from one set of corners
+	vec3 snow_noise_d(vec2 p)
+	{
+		vec2 i = floor(p);
+		vec2 f = fract(p);
+		vec2 u = f * f * (3.0 - 2.0 * f), du = 6.0 * f * (1.0 - f);
+		float a = snow_hash(i), b = snow_hash(i + vec2(1.0, 0.0)), c = snow_hash(i + vec2(0.0, 1.0)), k = a - b - c + snow_hash(i + vec2(1.0, 1.0));
+		return vec3(a + (b - a) * u.x + (c - a) * u.y + k * u.x * u.y, du * vec2(b - a + k * u.y, c - a + k * u.x));
+	}
 	//the light's own tint taken half off the snow, so it reads as snow under coloured light; dark stays dark
 	vec3 snow_light(vec3 light)
 	{
@@ -364,6 +373,25 @@ varying vec2 lm1, lm2, lm3;
 		k *= clamp((big * 0.55 + mid * 0.3 + fine * 0.15 + a - 1.0) * 5.0 + a, 0.0, 1.0);
 		float grain = (snow_noise(p * 0.2) - 0.5) * (1.0 - smoothstep(256.0, 768.0, d));	//5-unit grain, gone before it shimmers
 		vec3 c = vec3(0.91, 0.93, 0.97) * (0.95 + 0.14 * (big - 0.5) + 0.06 * (fine - 0.5) + 0.08 * grain);
+		//FTESurf Patch 2531: close-range detail (a flat wash before, Lex: "low quality"): 9-unit drifts lit from one
+		//side, wind ripples and a 3-unit grain, each faded by the world units a pixel covers so none of it shimmers
+#ifndef GL_ES
+		float foot = max(length(jx), length(jy));
+#else
+		float foot = d * 0.002;
+#endif
+		float r9 = 1.0 - smoothstep(1.0, 2.5, foot);
+		if (r9 > 0.0)
+		{
+			vec2 q = wp.xy * (1.0/9.0);	//no height shift: planks a unit apart would seam
+			vec3 hd = snow_noise_d(q);
+			float h = hd.x;
+			float lit = dot(hd.yz, vec2(0.14, 0.1));	//the slope along one side's light (0.2 units of the cell)
+			float wind = sin(fract(dot(wp.xy, vec2(0.6, 0.8)) * (1.0/14.0)) * 6.2831853 + mid * 9.0 + big * 4.0);
+			float r3 = 1.0 - smoothstep(0.35, 0.8, foot);
+			c *= 1.0 + (lit * 0.6 + wind * 0.025 + (h - 0.5) * 0.05) * r9 + (snow_noise(wp.xy * (1.0/3.0)) - 0.5) * 0.07 * r3;
+			c *= vec3(1.0) - vec3(0.03, 0.015, 0.0) * clamp(-lit * 6.0, 0.0, 1.0) * r9;	//hollows a little bluer
+		}
 #ifndef GL_ES
 		//glints: one 3-unit cell in twelve holds a crystal, drawn as a dot about two pixels wide (the floor's
 		//world units per pixel from the derivatives), lit when the eye lines up with its facet (light from above)

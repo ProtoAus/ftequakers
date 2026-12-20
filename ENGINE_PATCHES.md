@@ -1,5 +1,21 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2532 — The body reaches for the ramp with a bat in hand (game only)
+
+**Problem.** Lex, 21 Dec: on surf_greatriver_xtreme_v4 (the Battle Surf map) the body mostly did not put a hand on the ramp it rode. The reach itself works there: sliding without a weapon on a 56 degree ramp it planted fully (weight 1) as the brace built, and over Tripex's surf_kvas world record replay it was planted (weight above 0.5) on 87% of riding frames. With a bat, stick or lance in hand (Battle Surf) `RM_Skim` multiplied the weight by the hands' swap (`rm_hold`), which chased `side * rm_brace` at 5 a second and so counted the brace twice: the glove took about 0.47 s to plant, longer than many Battle Surf ramp rides.
+
+**Change.** `rm_hold` moves at 12 a second, and the reach weight takes the swap's progress toward its target (`side * rm_hold / rm_brace`), not the product.
+
+**Verified.** surf_greatriver_xtreme_v4, a bat, a slide onto a 56 degree ramp in third person: the reach weight first passes 0.8 about 0.16 s after landing (0.47 s before); both reach 1. Three VMs, 0 warnings.
+
+## Patch 2531 — More detail in the Christmas floor snow (client engine)
+
+**Problem.** Lex, 21 Dec: the snow in r_christmas 1/2 looked low quality. The floor snow (`r_snowcover`, P2287) is procedural: three noise octaves of 384, 96 and 20 units and a 5-unit grain, so up close it was a flat grey-white wash.
+
+**Change.** Within a few hundred units (faded by the world units a pixel covers, so nothing shimmers): 9-unit drifts shaded by their slope along one side's light, from the noise's analytic gradient (`snow_noise_d` / `SnowNoiseD`, one set of corners), wind ripples, a 3-unit grain and slightly bluer hollows. The fine detail reads horizontal position only, since planks a unit apart in height seamed. The ripple's phase is wrapped before `sin`. In all four copies (plugins/hl2/glsl/vmt/lightmapped.glsl and transition.glsl, engine/shaders/glsl/defaultwall.glsl, engine/shaders/vulkan/sys/source_floor_snow.h); r_bishaders.h's GL defaultwall entry, mat_vmt_progs.h and the four Vulkan programs (lightmapped, transition and their _propsun variants, spliced into r_vmtvulkan.h) rebuilt. Vulkan's `SnowHash` is `precise`: NVIDIA's compiler fused it differently per call site, so a corner hashed differently in each neighbouring cell and the noise seamed along its grid (faint bands before, bright lines once the relief read slopes); OpenGL showed neither.
+
+**Verified.** surf_kvas, r_christmas 1, VK and GL at 1920x1080: the snow up close now shows drifts and grain, the far view fades into the old look, and VK and GL match with no seams. Cost with near snow filling the screen on Vulkan (RTX 2080 SUPER): 1.25 to 1.36 ms a frame (0.11 ms; three noise samples for the slope cost 0.14). tools/test_vk_*.py 13/13.
+
 ## Patch 2522 — The Ice aura covers what a wearer holds and wears (game only)
 
 **Problem.** Lex, 21 Dec: the Ice aura should go around the entire model, including the weapon (bats) and hats. Its mask pass (`Inv_GlowPass`, P1230) re-added only the queued bodies, while held items and hats are shared entities re-set for each body (`rm_prop`, `inv_santa_ent`, `xh_wear`) or polygons (`Stick_Draw`, `Inv_CrownAt`, `Inv_DunceAt`), so by the pass they held only the last body's state, or nothing.

@@ -13,11 +13,15 @@ void SourceSnowVertex()
 #endif
 
 #ifdef FRAGMENT_SHADER
+// P2531: `precise` keeps one corner's hash identical in every cell that reads it. Without it the
+// compiler fused these differently per call site, so the chaotic hash differed across cell edges
+// (seams along the noise grid: faint bands before P2531, bright lines once its relief read slopes).
 float SnowHash(vec2 p)
 {
-	vec3 q = fract(vec3(p.xyx) * 0.1031);
+	precise vec3 q = fract(vec3(p.xyx) * 0.1031);
 	q += dot(q, q.yzx + 33.33);
-	return fract((q.x + q.y) * q.z);
+	precise float h = fract((q.x + q.y) * q.z);
+	return h;
 }
 
 float SnowNoise(vec2 p)
@@ -26,6 +30,15 @@ float SnowNoise(vec2 p)
 	f = f * f * (3.0 - 2.0 * f);
 	return mix(mix(SnowHash(i), SnowHash(i + vec2(1.0, 0.0)), f.x),
 		mix(SnowHash(i + vec2(0.0, 1.0)), SnowHash(i + vec2(1.0, 1.0)), f.x), f.y);
+}
+
+// P2531: SnowNoise and its slope (x, then d/dx d/dy) from one set of corners.
+vec3 SnowNoiseD(vec2 p)
+{
+	vec2 i = floor(p), f = fract(p);
+	vec2 u = f * f * (3.0 - 2.0 * f), du = 6.0 * f * (1.0 - f);
+	float a = SnowHash(i), b = SnowHash(i + vec2(1.0, 0.0)), c = SnowHash(i + vec2(0.0, 1.0)), k = a - b - c + SnowHash(i + vec2(1.0, 1.0));
+	return vec3(a + (b - a) * u.x + (c - a) * u.y + k * u.x * u.y, du * vec2(b - a + k * u.y, c - a + k * u.x));
 }
 
 // Called before any cutout discard. Derivatives belong to uniform control flow.
@@ -50,6 +63,22 @@ vec4 SourceFloorSnow()
 	float d = length(eye);
 	float grain = (SnowNoise(p * 0.2) - 0.5) * (1.0 - smoothstep(256.0, 768.0, d));
 	vec3 albedo = vec3(0.91, 0.93, 0.97) * (0.95 + 0.14 * (big - 0.5) + 0.06 * (fine - 0.5) + 0.08 * grain);
+	// P2531: close-range detail, as GL's snow_cover: 9-unit drifts lit from one side, wind ripples and a 3-unit
+	// grain, faded by the world units a pixel covers. The ripple's phase is wrapped first: sin() of a world
+	// position (~5000 rad) drew hard-edged bands on NVIDIA.
+	float foot = max(length(jx), length(jy));
+	float r9 = 1.0 - smoothstep(1.0, 2.5, foot);
+	if (r9 > 0.0)
+	{
+		vec2 q = wp.xy * (1.0/9.0);	//no height shift: planks a unit apart would seam
+		vec3 hd = SnowNoiseD(q);
+		float h = hd.x;
+		float lit = dot(hd.yz, vec2(0.14, 0.1));	// the slope along one side's light (0.2 units of the cell)
+		float wind = sin(fract(dot(wp.xy, vec2(0.6, 0.8)) * (1.0/14.0)) * 6.2831853 + mid * 9.0 + big * 4.0);
+		float r3 = 1.0 - smoothstep(0.35, 0.8, foot);
+		albedo *= 1.0 + (lit * 0.6 + wind * 0.025 + (h - 0.5) * 0.05) * r9 + (SnowNoise(wp.xy * (1.0/3.0)) - 0.5) * 0.07 * r3;
+		albedo *= vec3(1.0) - vec3(0.03, 0.015, 0.0) * clamp(-lit * 6.0, 0.0, 1.0) * r9;
+	}
 
 	// Subpixel crystals fade before their projected footprint starts aliasing.
 	float det = jx.x * jy.y - jx.y * jy.x;
