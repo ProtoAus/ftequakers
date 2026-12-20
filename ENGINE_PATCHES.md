@@ -1,5 +1,18 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2489 — Vulkan keeps the scene's depth under MSAA: the Ice aura glows with vid_multisample (client engine)
+
+**Problem.** Lex, 20 Dec, on the OpenGL-only features left: "scene depth with MSAA". `r_scenedepth` (P1230) keeps the main view's depth as `rt/$lastgameviewdepth` for CSQC passes after the view; the inventory aura's glow (`cl_inventory.qc` Inv_GlowPass, mask `#DEPTH`) needs it to drop what the scene hides. Vulkan copied the depth with `vkCmdCopyImage`, which cannot read a multisampled image into a single-sampled one, so with `vid_multisample` (Lex plays at 4) Vulkan reported `FTESURF_RENDERTARGETS_3D` absent, drew the scene without the depth, and the game fell back to the aura's shells (P2472) instead of the glow.
+
+**Change.**
+- `VK_SceneDepthResolve` (vk_init.c): under MSAA, after the scene's pass, a full-target quad draws sample 0 of the multisampled depth (what GL's depth blit keeps, and what `ftesurf_taa_ms` reads) into `rt/$lastgameviewdepth` as one 32-bit float channel. New program `ftesurf_depthms` (`depth:2DMS`). The aura's mask reads `.r` with `texelFetch` either way.
+- Render passes and pipelines for an `R32_SFLOAT` colour target: `RP_R32F` / `PERMUTATION_BEM_R32F`, and CSQC/engine render targets of `PTI_R32F` are colour attachments.
+- The MSAA gates come off `r_scenedepth`'s forced scene target and `VK_RenderTargets3DSupported` (which now needs an R32F colour target under MSAA). A multisampled target's depth layout is untracked after its pass (VKBE_RT_Begin tracks only single-sampled sampled ones); the resolve takes it as the pass left it, as `VK_TAA_DepthLayout` does.
+- `ftesurf_aura_mask` gains SKELETAL (P2487): the wearers' bodies in the mask are posed on the GPU, as GL's inline program does.
+- Developer messages say once why the resolve could not run.
+
+**Verified.** 0.2.1 release game files, surf_tendies, Vulkan 1280x720 4x MSAA, `inv_kittest "1 1 5"` (every player wears the aura), `thirdperson`: before, no aura shows (0.2.1's game code has no Vulkan shells; main's, P2472, draws its shells there instead of the glow); after, the blue glow around the robot, as OpenGL's at the same spot and Vulkan's without MSAA. Developer log: "sample 0 kept (1280x720)".
+
 ## Patch 2487 — Vulkan poses skeletal models on the GPU, as OpenGL does (client engine)
 
 **Problem.** Lex, 20 Dec: the biggest thing left in the OpenGL-to-Vulkan work. No Vulkan program had SKELETAL (`//!!permu SKELETAL` in `defaultskin`, `depthonly`, `rtlight`; `vmt/vertexlit` lacked it), and no Vulkan blob declared bone inputs, so `gl_alias.c` R_GAlias_ShaderSkeletal said no and every skeletal model -- player bodies, other players, Source doors, fences, winches, corpses, ragdolls, viewmodel knives and gloves -- was posed on the CPU (com_mesh.c Alias_BuildSkeletalMesh) and streamed with every attribute in every pass. OpenGL has posed on the GPU since P1047; the P2463 round measured ~16 us to pose and ~21 us to draw each such surface on Vulkan.

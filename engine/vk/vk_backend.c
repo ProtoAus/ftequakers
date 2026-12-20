@@ -24,6 +24,7 @@
 #define PERMUTATION_BEM_COVERAGE (1u<<20)	// FTESurf Patch 871's coverage blends (VF_RT_COVERAGE)
 #define PERMUTATION_MATERIAL_LINES (1u<<21)	// `fte_wireframe` material: triangles as lines, depth test kept (GL Patch 780)
 #define PERMUTATION_SUN_DEPTH_CLAMP (1u<<22)
+#define PERMUTATION_BEM_R32F (1u<<23)	// FTESurf Patch 2489: RP_R32F render pass
 
 #undef BE_Init
 #undef BE_SelectMode
@@ -3626,6 +3627,8 @@ static int BE_PipelineRenderPass(unsigned int permu)
 		i |= RP_VR;
 	if (permu&PERMUTATION_BEM_RGBA8)
 		i |= RP_RGBA8;
+	if (permu&PERMUTATION_BEM_R32F)
+		i |= RP_R32F;
 	return i;
 }
 // quiet: a warm-up worker thread. No console, no debug names, and its render
@@ -4147,7 +4150,7 @@ static void BE_BindPipeline(program_t *p, unsigned int shaderflags, unsigned int
 		permu |= PERMUTATION_MATERIAL_LINES;	// GL draws shadow-map casters filled, as here
 	if (shaderstate.shadowpass)
 	{
-		permu &= ~(PERMUTATION_BEM_MULTISAMPLE | PERMUTATION_BEM_FP16 | PERMUTATION_BEM_VR | PERMUTATION_BEM_RGBA8);
+		permu &= ~(PERMUTATION_BEM_MULTISAMPLE | PERMUTATION_BEM_FP16 | PERMUTATION_BEM_VR | PERMUTATION_BEM_RGBA8 | PERMUTATION_BEM_R32F);
 		permu |= PERMUTATION_BEM_DEPTHONLY;
 	}
 	else if (shaderstate.mode == BEM_DEPTHONLY)
@@ -6933,6 +6936,8 @@ void VKBE_SelectMode(backendmode_t mode)
 		shaderstate.modepermutation |= PERMUTATION_BEM_VR;
 	if (vk.rendertarg->rpassflags & RP_RGBA8)
 		shaderstate.modepermutation |= PERMUTATION_BEM_RGBA8;
+	if (vk.rendertarg->rpassflags & RP_R32F)
+		shaderstate.modepermutation |= PERMUTATION_BEM_R32F;
 
 	switch(mode)
 	{
@@ -9134,6 +9139,8 @@ static struct vk_rt2d_s *VKBE_RT2D_Prepare(texid_t tex, texid_t depthtex)
 		flags = RP_RGBA8;
 	else if (img->vkformat == VK_FORMAT_R16G16B16A16_SFLOAT)
 		flags = RP_FP16;
+	else if (img->vkformat == VK_FORMAT_R32_SFLOAT)
+		flags = RP_R32F;	//FTESurf Patch 2489: VK_SceneDepthResolve
 	else
 		return NULL;
 	if (dimg && (!dimg->image || !(dimg->usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) ||

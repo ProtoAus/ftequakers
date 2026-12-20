@@ -460,7 +460,8 @@ extern struct vulkaninfo_s
 #define RP_VR			(1u<<5)	//potentially a different colour format.
 #define RP_ATTACHMENTS_READY (1u<<6)	// clear after explicit image barriers; depth-only also keeps attachment layout
 #define RP_RGBA8		(1u<<7)	// R8G8B8A8_UNORM colour, whatever the backbuffer is
-	VkRenderPass renderpass[1u<<8];
+#define RP_R32F			(1u<<8)	// FTESurf Patch 2489: R32_SFLOAT colour (r_scenedepth's multisampled depth, VK_SceneDepthResolve)
+	VkRenderPass renderpass[1u<<9];
 	VkSwapchainKHR swapchain;
 	uint32_t bufferidx;
 

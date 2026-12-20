@@ -1,3 +1,4 @@
+!!permu SKELETAL
 !!argb DEPTH=false
 !!samps depth=0
 // The entity block's last two padding floats, as vmt/water.template.
@@ -12,9 +13,10 @@
 layout(location=0) varying vec4 cp;
 
 #ifdef VERTEX_SHADER
+#include "sys/skeletal.h"
 void main(void)
 {
-	gl_Position = ftetransform();
+	gl_Position = skeletaltransform();	// P2489: the wearers' bodies, posed on the GPU as GL's inline program does
 	cp = gl_Position;
 }
 #endif
