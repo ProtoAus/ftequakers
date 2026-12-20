@@ -1617,6 +1617,25 @@ static double	cl_kturn_end;		/*the frame's end: oldrealtime, or Sys_DoubleTime()
 static qboolean	cl_kturn_endsys;
 #define KTURN_SAMPLE(b, slot) (cl_kturn_keys |= (unsigned)((b).state[pnum] & 7) << (3 * (slot)))
 
+/*FTESurf Patch 2520: the turn keys follow host_timescale (Lex, 21 Dec: at 0.5 the turn speed halves too). The game's
+  slow practice (STAT_FS_TIMESCALE, 0.1..1) only shortens the usercmds, so +left/+right turned at full speed in a world
+  moving at half. CL_AdjustAngles gets the scaled frame time, and its 'kt' record carries it, so hidcheck recomputes the
+  same turn; a held key's scaled frames no longer tile and read as unmeasured, never as a fault. A slowed attempt is
+  practice (SV_TASFlags), and the clean attempt after it opens a new journal. The mouse and +rotate scale too.
+  Not while a run records without TF_PRACTICE (STAT_FS_TIMERFLAGS 57, bits 2 and 1): a lost stat 181 back at 1 must
+  not slow a clean run's first frames.*/
+static double CL_TurnTimeScale(int pnum)
+{
+	playerview_t *pv = &cl.playerview[pnum];
+	float scale = pv->statsf[STAT_FS_TIMESCALE];
+	int flags = (int)pv->statsf[57];
+	if (cls.state != ca_active || cls.demoplayback || pv->spectator || pv->viewentity != pv->playernum + 1)
+		return 1;
+	if ((flags & 2) && !(flags & 1))
+		return 1;
+	return (scale >= 0.1f && scale < 1) ? scale : 1;
+}
+
 void CL_AdjustAngles (int pnum, double frametime)
 {
 	float	speed, quant;
@@ -2268,7 +2287,7 @@ static void CL_AccumlateInput(int plnum, float frametime/*extra contribution*/, 
 	{
 		vec3_t kbefore;
 		VectorCopy(cl.playerview[plnum].viewanglechange, kbefore);
-		CL_AdjustAngles (plnum, frametime);
+		CL_AdjustAngles (plnum, frametime * CL_TurnTimeScale(plnum));	//FTESurf Patch 2520
 		if (plnum == 0)
 			IN_Journal_ViewKeyboard(
 				cl.playerview[plnum].viewanglechange[PITCH] - kbefore[PITCH],

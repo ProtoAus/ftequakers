@@ -167,6 +167,7 @@
 	VKFunc(BindImageMemory)				\
 	VKFunc(MapMemory)					\
 	VKFunc(FlushMappedMemoryRanges)		\
+	VKFunc(InvalidateMappedMemoryRanges)	\
 	VKFunc(UnmapMemory)					\
 	VKFunc(UpdateDescriptorSets)		\
 	VKFunc(AllocateCommandBuffers)		\

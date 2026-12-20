@@ -238,6 +238,13 @@ float *CSQC_LateWarpAck(void)
 {
 	return csqcprogs ? csqc_latewarpack : NULL;
 }
+/*FTESurf Patch 2518: the csprogs' `float input_lookheld;`, nonzero while it pins the view (a held save-load key,
+  the resume count-in). It eats the mouse there, but r_latewarp reads the raw counts, so it stands aside too.*/
+static float *csqc_lookheld;
+qboolean CSQC_LookHeld(void)
+{
+	return csqcprogs && csqc_lookheld && *csqc_lookheld;
+}
 static void CSQC_FindGlobals(qboolean nofuncs)
 {
 	static eval_t junk;
@@ -410,6 +417,7 @@ static void CSQC_FindGlobals(qboolean nofuncs)
 	csqc_world.g.drawfont = (float*)PR_FindGlobal(csqcprogs, "drawfont", 0, NULL);
 	csqc_world.g.drawfontscale = (float*)PR_FindGlobal(csqcprogs, "drawfontscale", 0, NULL);
 	csqc_latewarpack = (float*)PR_FindGlobal(csqcprogs, "latewarp_runack", 0, NULL);	//FTESurf Patch 1938
+	csqc_lookheld = (float*)PR_FindGlobal(csqcprogs, "input_lookheld", 0, NULL);	//FTESurf Patch 2518
 	csqc_consolekeytext = nofuncs ? 0 : PR_FindFunction(csqcprogs, "CSQC_ConsoleKeyText", PR_ANY);
 
 	if (!csqc_world.g.physics_mode)
@@ -1871,7 +1879,7 @@ static void CSQC_PolyFlush(void)
 		mesh.numvertexes = cl_numstrisvert-csqc_poly_origvert;
 		/*undo the positions so we don't draw the same verts more than once*/
 		cl_numstrisvert = csqc_poly_origvert;
-		cl_numstrisidx = csqc_poly_origvert;
+		cl_numstrisidx = csqc_poly_origidx;	//FTESurf Patch 2521: was origvert, so 3D polygons queued after a 2D one overwrote earlier batches' indices (triangles joining two objects)
 
 		BE_DrawMesh_Single(csqc_poly_shader, &mesh, NULL, csqc_poly_flags);
 	}
@@ -9113,6 +9121,7 @@ void CSQC_Shutdown(void)
 		csqcprogs->Shutdown(csqcprogs);
 		csqc_world.progs = csqcprogs = NULL;
 		csqc_latewarpack = NULL;	//FTESurf Patch 1938
+		csqc_lookheld = NULL;	//FTESurf Patch 2518
 		csqc_consolekeytext = 0;
 		CL_PortalFieldsReset();	//FTESurf Patch 1905: its field cache points into the freed table
 	}
@@ -9903,6 +9912,14 @@ void CSQC_RendererRestarted(qboolean initing)
 		for (i = 0; i < MAX_CSMODELS; i++)
 		{
 			cl.model_csqcprecache[i] = NULL;
+		}
+		/*FTESurf Patch 2515: the renderer's shutdown wiped the skin registry (R_GAliasFlushSkinCache) and new skins
+		  reuse its ids, so an entity's old id would wipe or wear another entity's new skin; setcustomskin makes it again.*/
+		for (i = 1; i < *csqcprogs->parms->num_edicts; i++)
+		{
+			csqcedict_t *e = (csqcedict_t*)EDICT_NUM_PB(csqcprogs, i);
+			if (!ED_ISFREE(e))
+				e->skinobject = 0;
 		}
 	}
 

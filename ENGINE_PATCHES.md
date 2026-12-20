@@ -1,5 +1,69 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2522 — The Ice aura covers what a wearer holds and wears (game only)
+
+**Problem.** Lex, 21 Dec: the Ice aura should go around the entire model, including the weapon (bats) and hats. Its mask pass (`Inv_GlowPass`, P1230) re-added only the queued bodies, while held items and hats are shared entities re-set for each body (`rm_prop`, `inv_santa_ent`, `xh_wear`) or polygons (`Stick_Draw`, `Inv_CrownAt`, `Inv_DunceAt`), so by the pass they held only the last body's state, or nothing.
+
+**Change.** While a wearer's pieces are drawn (`inv_aurarec`: `Inv_Draw`'s hat, `QP_ItemsKit`'s hats, your own Santa hat in a chase view, `RM_ShowProp` for a body whose kit has the aura, decided by `Inv_AuraOn`), each shared entity is copied (`copyentity`, plus its `RF_USEAXIS` axes) and each polygon call recorded (24 of each). `Inv_GlowPieces` replays them between the pass's `clearscene` and `renderscene` with the mask (`inv_maskd`/`inv_mask`; polygons through `wp_stickshader` and `inv_polyname`). Recorded pieces are cleared after the main view's `clearscene`, so the Battle knockout inset (which draws after the pass) and the profile preview (`Inv_GlowReset`) never leak into another view. First-person viewmodels are not covered (their squeezed depth range does not match the mask's depth test).
+
+**Verified.** VK, surf_kvas, third person with `inv_kittest "1 1 3"` (aura and a crown): the held bat and the crown get the glow on the new csprogs and not on the old; knife and lance runs clean (0 QC errors). With `inv_kittest "1 1 0 1"` your own Santa hat (third person, `Xmas_AuraSelfHat`) glows too. Two review rounds (the second found your own copies culled by `RF_EXTERNALMODEL`, now stripped, and the inset leak, now cleared per view).
+
+## Patch 2521 — A 2D polygon no longer corrupts the 3D polygons queued before it (client engine)
+
+**Problem.** Lex, 21 Dec: after crashing into a wall in third person, a stretched shape joined the bat in his hand and the one on the ground. Both bats are `R_BeginPolygon` bands with the same material, so they share one batch. `CSQC_PolyFlush`'s 2D branch rewound `cl_numstrisidx` to `csqc_poly_origvert` (a vertex count) instead of `csqc_poly_origidx`, so 3D polygons queued after any 2D polygon (the Battle knockout inset, HUD lines, overlays drawn between a scene's polygons and its `renderscene`) overwrote earlier batches' indices: triangles joining vertices of two objects. Upstream FTE typo.
+
+**Change.** `cl_numstrisidx = csqc_poly_origidx`.
+
+**Verified.** Read; found independently by two reviews. Not reproduced in a rig (needs a 2D polygon between a scene's 3D polygons and its render).
+
+## Patch 2520 — The turn keys follow host_timescale (client engine)
+
+**Problem.** Lex, 21 Dec: with host_timescale 0.5 the turn bind should turn half as fast. Slow practice (STAT_FS_TIMESCALE, P954) only shortens the usercmds, so `CL_AdjustAngles` turned +left/+right at full speed in a world moving at half: 30.4 degrees in 0.5 s at both 1 and 0.5.
+
+**Change.** `CL_AdjustAngles` gets `frametime * CL_TurnTimeScale()`: the player's own STAT_FS_TIMESCALE when it is in [0.1, 1), else 1; never in a demo, as a spectator, or while a run records without TF_PRACTICE (stat 57), so a lost stat cannot slow a clean run. The 'kt' record carries the scaled frame time, so hidcheck recomputes the same turn on a key's first frame; a held key's scaled frames no longer tile and read as unmeasured, never as wrong (in_generic.c grammar and hidcheck.py header say so). A slowed attempt is already practice (SV_TASFlags). Mouse look is unchanged.
+
+**Verified.** surf_kvas local, +left for 0.5 s: 30.4 degrees at host_timescale 1, 15.2 at 0.5 (was 30.4 at both). tools/test_kturn.py 146 checks, 0 failed. Evidence review (read-only): no path to a fault, nothing for a cheater; its suggestion to record the scale in the journal is left for later.
+
+## Patch 2519 — A steadier crash camera (game only)
+
+**Problem.** Lex, 21 Dec: the ragdoll camera got stuck in close walls and flickered. `QP_DollCamera` traced its 145-unit orbit from the body's middle; against a wall the trace started in solid or stopped short, so the camera alternated every few frames between the orbit, a 0.12 s freeze and a wall-normal shot, and fed the clipped eye back into the orbit.
+
+**Change.** A spring arm: the pivot is the body when it is open, else the hip, else the nearest open point on the way to it (never the live eye: a fail doll starts after the respawn); the boom pulls in at once and eases back out over about 0.5 s; squeezed under 48 units it turns toward the most open of eight directions and keeps it; an airborne boom rises smoothly over a ramp lip; boxed in with no open side, the old wall-side shot is held for 0.5 s. Close in, the view looks along the boom.
+
+**Verified.** Built without warnings; two review rounds (the first found the fail doll's pivot taken at the respawn, now the body). A wall crash could not be staged in the rig (the spawn's clip walls stop a 450 u/s run without a crash): Lex's in-game check is pending.
+
+## Patch 2518 — A held load keeps the view still (client engine + game)
+
+**Problem.** Lex, 21 Dec: holding a save-load key, the turn bind moved the frozen screen, and r_latewarp 1/2 let the mouse move it. The lock (`SaveLoc_LockAngles`) writes the view angles, but `clearscene` draws from `simangles`, which `CL_PredictMove` had already given that frame's keyboard turn; late warp reads raw mouse counts the game eats.
+
+**Change.** Game: after the main `clearscene`, `VF_ANGLES` is pinned to the held angle (the save lock unless a load's own angle is pending, or the resume count-in); the csprogs global `input_lookheld` says a hold is on. Engine: `CSQC_LookHeld` (found by `PR_FindGlobal`, cleared at CSQC shutdown) makes `IN_LateWarp_PendingLook` and `IN_LateWarp_LookScale` stand aside, as for a TAS pause.
+
+**Verified.** surf_kvas local, `sl_save`, `+sl_hold`, then `+left`: old build 3.02% of pixels moved between the hold's first still and one with the turn held, new 0.39% (sky and HUD). Late warp needs a real mouse: read only. Nothing recorded changes (evidence review).
+
+## Patch 2517 — The knife is opt-in (game only)
+
+**Problem.** Lex, 21 Dec: don't give players the knife by default; let them turn it on. A linked account whose saved setup has the view weapon on took the knife out on every map (`WP_AccountKnifeReady`, P1495).
+
+**Change.** New archived `cl_knife_auto` (default 0); the account restore equips only with it on. The weapon workshop's Knife row gains an "Every map" chip. Equipping the knife yourself still works for that map.
+
+**Verified.** Built without warnings; Built without warnings. The account restore path needs a linked account; not run.
+
+## Patch 2516 — Vulkan screenshots no longer freeze the game (client engine)
+
+**Problem.** Lex, 21 Dec: the game froze when taking a screenshot on Vulkan. `VKVID_GetRGBInfo`, called between frames, acquired a swapchain image of its own and kept `vk.frame`; since P2109 (3 Dec) `VK_SCR_UpdateScreen` refuses to draw while `vk.frame` is held, so after the file was written no frame was ever drawn again (r_frametime counted 0 frames afterwards). The image read was also an unrendered one.
+
+**Change.** `screenshot` on Vulkan names the file at once (reserved in memory so a quick second shot takes the next number), queues a request (`VKVID_RequestScreenShot`) and draws a frame (`SCR_UpdateScreen`), as GL reads at once. `VK_SCR_UpdateScreen` copies that frame after its render pass (`VK_RecordScreenShot`: blit to 8-bit BGRA, copy to a host buffer, the backbuffer left in its layout); the copy is written when the frame's fence passes, encoded on a loader thread, or at once while `VK_DestroySwapChain` drains (a restart or quit). Unrecorded requests are reported at `VK_Shutdown`.
+
+**Verified.** VK 1920x1080: shots written and frames continue; worst frame with one shot 6.5 ms (199 ms with the encode on the main thread), three quick shots get three names. AddressSanitizer engine: screenshots across four renderer switches and a map load, one fired just before a switch (written inline while `VK_R_DeInit` drains): no error, 6 of 6 written. Two review rounds (the first moved the naming to the command and the draw into it; the second limited the inline write to a renderer that goes, not a swapchain rebuild). In a recorded run the extra frame is skipped (it would add a .view row), so the next frame is the shot. `SCR_RSShot` (server `snap`, off by default) still reads between frames.
+
+## Patch 2515 — Switching renderers no longer corrupts memory or loses game materials (client engine + game)
+
+**Problem.** Lex, 21 Dec: after `vid_restart` from Vulkan to OpenGL, assets failed to load and skyboxes or ragdoll cogs were sometimes pink and black squares; the game also crashed (crash.log 01:08:31: NVIDIA's GL driver inside `glLinkProgram`, `Shader_DoReload` from `CL_MakeActive`). Reproduced: VK to GL then a map load crashed in the GL driver's font upload and in `Cvar_ForceCheatVars`. AddressSanitizer: a heap-buffer-overflow in `Image_Upload` from `Font_UploadSmooth`. P2352's `fontplanes.smooth[]` were cleared only in `Font_Shutdown`, which has no caller, so after a restart the linear font plane was uploaded into a freed texture, writing its size and format fields into whatever was there. Separately, the restart frees every shader and image: materials the game made once by name (ragdoll cogs, wires and boards, ramp wear, surface debris, the TAS path) drew as the missing-texture checker; kept handles named other shaders (portal, portal gun rings, muzzle flash, first-person legs, player fade); the knife's skin rules named freed materials; 60 of 98 particle types (the map's emitters and particles/ftesurf_avatar.cfg) never came back; and CSQC entities kept custom-skin ids from the wiped registry.
+
+**Change.** Engine: `Font_Init` clears the linear planes; `CSQC_RendererRestarted` zeroes live CSQC entities' `skinobject`. Game, from `CSQC_RendererRestarted`: `RM_Lost`, `RM_LegsLost`, `RampWear_Register`, `Emit_Lost` (the emitter latch: `Emit_Frame` reloads the map's emitters), `CF_Lost`, `TOV_Lost`, `Portal_Lost`, `PG_Lost` (both rings by their stored colour), `WP_Lost`, `WPU_Lost`, `Body_FadeLost`, and particles/ftesurf_avatar.cfg again.
+
+**Verified.** AddressSanitizer engine, surf_kvas: VK, GL, map load, VK, GL, map load, VK, GL, VK with r_christmas 1 and screenshots: no error, where the build without the font fix stopped with the heap-buffer-overflow at the first map load on GL (and the release crashed in 2 of 2 such runs). Stills after each switch look as before it; particle types at each shutdown are 98 again (95 once on GL, whose motes define three fewer looks), where they stayed at 38. Two QC review rounds and two engine rounds. Not covered: the Santa material made at world load (`Inv_SantaLoad`) comes back with the model's default skin until the next map.
+
 ## Patch 2505 — Water on brush entities shares the view's one capture (GL and Vulkan, client engine)
 
 **Problem.** Lex, 20 Dec (Battle Surf play test): "water reflections massive performance drain on surf_greatriver_xtreme_v4"; a player's click and mouse lag there eased with the water off. All of that map's water is on 30 func_water_analog entities (116 faces, 92 planes, rig/vbspwater.py), none on the world. Patch 879's per-view choice only weighed world water, so it chose nothing, and every entity water batch in the frustum -- on screen or not, behind walls, the downward `$bottommaterial` copies included -- rendered its own reflection and refraction: 88 pairs in one frame at the T spawn (`r_capturelog`). Default water (hl2_water -1 = 2) ran 14-62 fps at 1080p, MSAA 4, RTX 2080 SUPER, against 570-930 with hl2_water 0/4; Vulkan 46 against 1050. At those frame rates input waits on frames, which is the lag the player felt.

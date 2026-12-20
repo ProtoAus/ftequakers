@@ -1037,6 +1037,9 @@ rule FTESURF-REC 3 and FTESURF-VIEW already follow.  Then:
 	                        as CL_KeyState read them (input.h KTURN_*), the
 	                        `rotate` command's share of kyaw (absent: 0), and how
 	                        many such calls the 'v' folds (absent: 1).
+	                        Patch 2520: in slow practice (TF_PRACTICE, stat 181
+	                        below 1) <ft> is that frame time times the timescale,
+	                        so a held key's frames do not tile (unmeasured).
 	kb <dt> <held> <key>    Patch 2390, dt always 0.  The turn buttons held
 	                        changed (KTURN_HELD_* bits), with the scancode the
 	                        command carried; -1 typed or an alias, -2 the state
@@ -3802,6 +3805,17 @@ static qboolean IN_TASMouseLocked(int pnum)
 		pv->statsf[102] == pv->playernum + 1 && pv->statsf[187] == 1;
 }
 
+//FTESurf Patch 2518: the game pins the view (save-load hold); r_latewarp must not turn the frozen picture
+static qboolean IN_LookHeld(void)
+{
+#ifdef CSQC_DAT
+	qboolean CSQC_LookHeld(void);
+	return CSQC_LookHeld();
+#else
+	return false;
+#endif
+}
+
 void IN_MoveMouse(struct mouse_s *mouse, float *movements, int pnum, float frametime)
 {
 	float mx, my;
@@ -4163,7 +4177,7 @@ latewarp_why_t IN_LateWarp_PendingLook(int pnum, float *dpitch, float *dyaw, int
 	*events = 0;
 	//FTESurf Patch 1938: no longer refuses with the journal open (Lex: r_latewarp during runs; the 'lw' record declares it)
 	if (pnum != 0 || cl.splitclients > 1 || runningindepphys || cl.disablemouse || vrui.enabled ||
-		Key_MouseShouldBeFree() || Key_Dest_Has(~kdm_game) || IN_TASMouseLocked(pnum))
+		Key_MouseShouldBeFree() || Key_Dest_Has(~kdm_game) || IN_TASMouseLocked(pnum) || IN_LookHeld())
 		return LW_INPUTFREE;
 	strafe_x = (in_strafe.state[pnum] & 1) || (lookstrafe.value && (in_mlook.state[pnum] & 1));
 	strafe_y = !((in_mlook.state[pnum] & 1) && !(in_strafe.state[pnum] & 1));
@@ -4269,7 +4283,7 @@ qboolean IN_LateWarp_LookScale(int pnum, float *yawpercount, float *pitchpercoun
 #endif
 	*yawpercount = *pitchpercount = 0;
 	if (pnum != 0 || cl.splitclients > 1 || runningindepphys || cl.disablemouse || vrui.enabled ||
-		Key_MouseShouldBeFree() || Key_Dest_Has(~kdm_game) || IN_TASMouseLocked(pnum))
+		Key_MouseShouldBeFree() || Key_Dest_Has(~kdm_game) || IN_TASMouseLocked(pnum) || IN_LookHeld())
 		return false;
 	strafe_x = (in_strafe.state[pnum] & 1) || (lookstrafe.value && (in_mlook.state[pnum] & 1));
 	strafe_y = !((in_mlook.state[pnum] & 1) && !(in_strafe.state[pnum] & 1));

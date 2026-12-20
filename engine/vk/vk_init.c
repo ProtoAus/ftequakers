@@ -519,6 +519,7 @@ static void VK_DestroyVkTexture_Delayed(void *w)
 	VK_DestroyVkTexture(w);
 }
 
+static qboolean vk_shotdraining;	//FTESurf Patch 2516: the renderer is going (VK_R_DeInit, VK_Shutdown): a screenshot is written inline, not on a loader
 static void VK_DestroySwapChain(void)
 {
 	uint32_t i;
@@ -2649,7 +2650,9 @@ void	VK_R_DeInit					(void)
 	R_GAliasFlushSkinCache(true);
 	Surf_DeInit();
 	VK_Shutdown_PostProc();
+	vk_shotdraining = true;	//FTESurf Patch 2516: not for a swapchain rebuild (resize, vsync), only a renderer that goes
 	VK_DestroySwapChain();
+	vk_shotdraining = false;
 	VKAE_Reset();
 	VKBE_Shutdown();
 
@@ -4691,6 +4694,135 @@ void VKVID_QueueGetRGBData			(void (*gotrgbdata) (void *rgbdata, intptr_t bytest
 			VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
 }
 
+//FTESurf Patch 2516: screenshots. SCR_ScreenShot_f queues a request; VK_SCR_UpdateScreen copies the frame
+//it just drew (one request a frame) after the render pass, and the file is written when that frame's fence
+//passes. VKVID_GetRGBInfo between frames acquired an image of its own and kept vk.frame, which
+//VK_SCR_UpdateScreen refuses to draw past since P2109: the first screenshot froze the game for good.
+typedef void (*vkshotgot_t) (void *ctx, void *rgbdata, qintptr_t bytestride, size_t width, size_t height, enum uploadfmt fmt, qboolean now);
+static struct
+{
+	vkshotgot_t got;
+	void *ctx;
+} vk_shotreq[8];
+static int vk_shotreqs;
+typedef struct
+{
+	vkshotgot_t got;
+	void *ctx;
+	VkImage image;
+	VkDeviceMemory imagememory;
+	VkBuffer buffer;
+	VkDeviceMemory buffermemory;
+	uint32_t width, height;
+	enum uploadfmt fmt;
+} vkshot_t;
+qboolean VKVID_RequestScreenShot(vkshotgot_t got, void *ctx)
+{
+	if (vk_shotreqs == countof(vk_shotreq))
+		return false;
+	vk_shotreq[vk_shotreqs].got = got;
+	vk_shotreq[vk_shotreqs].ctx = ctx;
+	vk_shotreqs++;
+	return true;
+}
+static void VK_ScreenShotDone(void *work)
+{	//the frame's fence passed: the buffer holds what it showed
+	vkshot_t *shot = work;
+	void *data;
+	VkMappedMemoryRange range = {VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+	if (vkMapMemory(vk.device, shot->buffermemory, 0, VK_WHOLE_SIZE, 0, &data) == VK_SUCCESS)
+	{
+		range.memory = shot->buffermemory;
+		range.size = VK_WHOLE_SIZE;
+		vkInvalidateMappedMemoryRanges(vk.device, 1, &range);	//it may be HOST_CACHED without HOST_COHERENT
+		shot->got(shot->ctx, data, shot->width*4, shot->width, shot->height, shot->fmt, vk_shotdraining);
+		vkUnmapMemory(vk.device, shot->buffermemory);
+	}
+	else
+		shot->got(shot->ctx, NULL, 0, 0, 0, 0, vk_shotdraining);
+	vkDestroyImage(vk.device, shot->image, vkallocationcb);
+	vkFreeMemory(vk.device, shot->imagememory, vkallocationcb);
+	vkDestroyBuffer(vk.device, shot->buffer, vkallocationcb);
+	vkFreeMemory(vk.device, shot->buffermemory, vkallocationcb);
+}
+//After the backbuffer's render pass: blit it to 8-bit BGRA (the backbuffer may be 10-bit or half-float),
+//copy that to a host buffer, and leave the backbuffer in the layout it was found in.
+static void VK_RecordScreenShot(VkCommandBuffer cbuf, struct vk_image_s *colour, VkImageLayout layout)
+{
+	vkshot_t shot = {vk_shotreq[0].got, vk_shotreq[0].ctx};
+	VkImageCreateInfo ici = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+	VkBufferCreateInfo bci = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+	VkMemoryRequirements mem_reqs;
+	VkMemoryAllocateInfo memAllocInfo = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+	VkImageBlit iblt = {{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{0,0,0},{0,0,1}}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {{0,0,0},{0,0,1}}};
+	VkBufferImageCopy icpy = {0, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0,0,0}, {0,0,1}};
+
+	memmove(vk_shotreq, vk_shotreq+1, sizeof(*vk_shotreq)*(--vk_shotreqs));
+	shot.width = colour->width;
+	shot.height = colour->height;
+	shot.fmt = PTI_BGRA8;
+
+	ici.imageType = VK_IMAGE_TYPE_2D;
+	ici.format = (vid.flags & VID_SRGB_FB) ? VK_FORMAT_B8G8R8A8_SRGB : VK_FORMAT_B8G8R8A8_UNORM;
+	ici.extent.width = shot.width;
+	ici.extent.height = shot.height;
+	ici.extent.depth = 1;
+	ici.mipLevels = 1;
+	ici.arrayLayers = 1;
+	ici.samples = VK_SAMPLE_COUNT_1_BIT;
+	ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+	ici.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+	ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+	VkAssert(vkCreateImage(vk.device, &ici, vkallocationcb, &shot.image));
+	vkGetImageMemoryRequirements(vk.device, shot.image, &mem_reqs);
+	memAllocInfo.allocationSize = mem_reqs.size;
+	memAllocInfo.memoryTypeIndex = vk_find_memory_require(mem_reqs.memoryTypeBits, 0);
+	VkAssert(vkAllocateMemory(vk.device, &memAllocInfo, vkallocationcb, &shot.imagememory));
+	VkAssert(vkBindImageMemory(vk.device, shot.image, shot.imagememory, 0));
+
+	bci.size = (VkDeviceSize)shot.width*shot.height*4;
+	bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+	bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	VkAssert(vkCreateBuffer(vk.device, &bci, vkallocationcb, &shot.buffer));
+	vkGetBufferMemoryRequirements(vk.device, shot.buffer, &mem_reqs);
+	memAllocInfo.allocationSize = mem_reqs.size;
+	memAllocInfo.memoryTypeIndex = vk_find_memory_try(mem_reqs.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+	if (memAllocInfo.memoryTypeIndex == ~0u)
+		memAllocInfo.memoryTypeIndex = vk_find_memory_require(mem_reqs.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+	VkAssert(vkAllocateMemory(vk.device, &memAllocInfo, vkallocationcb, &shot.buffermemory));
+	VkAssert(vkBindBufferMemory(vk.device, shot.buffer, shot.buffermemory, 0));
+
+	set_image_layout(cbuf, colour->image, VK_IMAGE_ASPECT_COLOR_BIT,
+			layout, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+			VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+	set_image_layout(cbuf, shot.image, VK_IMAGE_ASPECT_COLOR_BIT,
+			VK_IMAGE_LAYOUT_UNDEFINED, 0, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+			VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+	iblt.srcOffsets[1].x = iblt.dstOffsets[1].x = shot.width;
+	iblt.srcOffsets[1].y = iblt.dstOffsets[1].y = shot.height;
+	vkCmdBlitImage(cbuf, colour->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, shot.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &iblt, VK_FILTER_NEAREST);
+	set_image_layout(cbuf, shot.image, VK_IMAGE_ASPECT_COLOR_BIT,
+			VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+			VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+	icpy.imageExtent.width = shot.width;
+	icpy.imageExtent.height = shot.height;
+	vkCmdCopyImageToBuffer(cbuf, shot.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, shot.buffer, 1, &icpy);
+	set_image_layout(cbuf, colour->image, VK_IMAGE_ASPECT_COLOR_BIT,
+			VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+			layout, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+	{	//the host reads the buffer after the frame's fence
+		VkBufferMemoryBarrier bmb = {VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+		bmb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+		bmb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+		bmb.srcQueueFamilyIndex = bmb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		bmb.buffer = shot.buffer;
+		bmb.size = VK_WHOLE_SIZE;
+		vkCmdPipelineBarrier(cbuf, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, NULL, 1, &bmb, 0, NULL);
+	}
+	VK_AtFrameEnd(VK_ScreenShotDone, &shot, sizeof(shot));
+}
+
 char	*VKVID_GetRGBInfo			(int *bytestride, int *truevidwidth, int *truevidheight, enum uploadfmt *fmt)
 {
 	//in order to deal with various backbuffer formats (like half-float) etc, we play safe and blit the framebuffer to a safe format.
@@ -5590,6 +5722,9 @@ qboolean	VK_SCR_UpdateScreen			(void)
 	vkCmdEndRenderPass(vk.rendertarg->cbuf);
 
 	fblayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+	if (vk_shotreqs)	//FTESurf Patch 2516
+		VK_RecordScreenShot(vk.rendertarg->cbuf, &vk.frame->backbuf->colour,
+				(vk.frame->backbuf->rpassflags & RP_PRESENTABLE) ? VK_IMAGE_LAYOUT_PRESENT_SRC_KHR : fblayout);
 	/*if (0)
 	{
 		vkscreencapture_t *capt = VK_AtFrameEnd(atframeend, sizeof(vkscreencapture_t));
@@ -7348,9 +7483,16 @@ void VK_Shutdown(void)
 {
 	uint32_t i;
 
+	while (vk_shotreqs)	//FTESurf Patch 2516: requested, but no frame was drawn to copy (recorded ones finish below)
+	{
+		vk_shotreqs--;
+		vk_shotreq[vk_shotreqs].got(vk_shotreq[vk_shotreqs].ctx, NULL, 0, 0, 0, 0, true);
+	}
 	// Queue cube destruction before the swapchain drains frame-end jobs.
 	VKBE_RT_Gen_Cube(&vk_rt_cubemap, 0);
+	vk_shotdraining = true;
 	VK_DestroySwapChain();
+	vk_shotdraining = false;
 	VK_FreeUploadFences();
 	VK_FreeTextureStages();
 

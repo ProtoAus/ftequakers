@@ -123,5 +123,6 @@ void LateWarp_JournalTuple(int *mode, float *maxdeg, int *positional);
 void LateWarp_RunLatch(void);
 qboolean LateWarp_TestsAllowed(void);	//r_latewarp_debugspin may act (server sv_cheats, not recording, no journal)
 float *CSQC_LateWarpAck(void);	//pr_csqc.c: the csprogs' latewarp_runack global, NULL if it has none
+qboolean CSQC_LookHeld(void);	//pr_csqc.c: FTESurf Patch 2518, the csprogs pins the view (input_lookheld)
 
 #endif

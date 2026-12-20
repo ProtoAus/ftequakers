@@ -4809,23 +4809,17 @@ void SCR_DrawConsole (qboolean noback)
 SCR_ScreenShot_f
 ==================
 */
-static void SCR_ScreenShot_f (void)
+//FTESurf Patch 2516: the naming half of SCR_ScreenShot_f, so a Vulkan shot is named when its copy lands.
+//arg is the command's name argument, or NULL for the next free <map>_NNN.
+#ifdef VKQUAKE
+static qboolean SCR_ScreenShotReserved (const char *name);
+#endif
+static qboolean SCR_ScreenShotName (const char *arg, char *pcxname, size_t pcxsize)
 {
-	char			displayname[1024];
-	char            pcxname[MAX_QPATH];
 	int                     i;
 	vfsfile_t *vfs;
-	void *rgbbuffer;
-	int stride, width, height;
-	enum uploadfmt fmt;
 
-	if (!VID_GetRGBInfo)
-	{
-		Con_Printf("Screenshots are not supported with the current renderer\n");
-		return;
-	}
-
-	if (Cmd_Argc() == 2)
+	if (arg)
 	{
 		/*
 		  FTESurf: a NAMED screenshot honours scr_sshot_prefix's directory, the
@@ -4847,15 +4841,15 @@ static void SCR_ScreenShot_f (void)
 		  test our own prefix rather than the user's input.
 		*/
 		char *mangle;
-		if (strstr (Cmd_Argv(1), "..") || strchr(Cmd_Argv(1), ':') || *Cmd_Argv(1) == '.' || *Cmd_Argv(1) == '/')
+		if (strstr (arg, "..") || strchr(arg, ':') || *arg == '.' || *arg == '/')
 		{
 			Con_Printf("Screenshot name refused\n");
-			return;
+			return false;
 		}
-		Q_strncpyz(pcxname, scr_sshot_prefix.string, sizeof(pcxname));
+		Q_strncpyz(pcxname, scr_sshot_prefix.string, pcxsize);
 		mangle = COM_SkipPath(pcxname);
-		Q_snprintfz(mangle, sizeof(pcxname) - (mangle - pcxname), "%s", Cmd_Argv(1));
-		COM_DefaultExtension (pcxname, scr_sshot_type.string, sizeof(pcxname));
+		Q_snprintfz(mangle, pcxsize - (mangle - pcxname), "%s", arg);
+		COM_DefaultExtension (pcxname, scr_sshot_type.string, pcxsize);
 	}
 	else
 	{
@@ -4898,21 +4892,164 @@ static void SCR_ScreenShot_f (void)
 				char dir[MAX_QPATH];
 				Q_strncpyz(dir, scr_sshot_prefix.string, sizeof(dir));
 				*COM_SkipPath(dir) = 0;	//"screenshots/fte-" -> "screenshots/"
-				Q_snprintfz(pcxname, sizeof(pcxname), "%s%s_%03i.%s", dir, stem, i, scr_sshot_type.string);
+				Q_snprintfz(pcxname, pcxsize, "%s%s_%03i.%s", dir, stem, i, scr_sshot_type.string);
 			}
 			else
-				Q_snprintfz(pcxname, sizeof(pcxname), "%s%s-%i.%s", scr_sshot_prefix.string, stem, i, scr_sshot_type.string);
+				Q_snprintfz(pcxname, pcxsize, "%s%s-%i.%s", scr_sshot_prefix.string, stem, i, scr_sshot_type.string);
 
 			if (!(vfs = FS_OpenVFS(pcxname, "rb", FS_GAMEONLY)))
+			{
+#ifdef VKQUAKE
+				if (SCR_ScreenShotReserved(pcxname))
+					continue;	//FTESurf Patch 2516: a Vulkan shot still being written
+#endif
 				break;  // file doesn't exist
+			}
 			VFS_CLOSE(vfs);
 		}
 		if (i==stop)
 		{
 			Con_Printf ("SCR_ScreenShot_f: Couldn't create sequentially named file\n");
-			return;
+			return false;
 		}
 	}
+	return true;
+}
+
+#ifdef VKQUAKE
+//FTESurf Patch 2516. Named when the command runs (the name's map is this one, and a renderer restart frees the world
+//before the copy lands); reserved here rather than by an empty file, so the next probe skips it until it is written.
+//`now`: the renderer is tearing down, so write on this thread; NULL pixels: no frame was copied.
+typedef void (*vkshotgot_t) (void *ctx, void *rgbdata, qintptr_t bytestride, size_t width, size_t height, enum uploadfmt fmt, qboolean now);
+qboolean VKVID_RequestScreenShot(vkshotgot_t got, void *ctx);
+typedef struct
+{
+	char pcxname[MAX_QPATH], displayname[1024];
+	qintptr_t bytestride;
+	size_t width, height;
+	enum uploadfmt fmt;
+	qboolean ok;
+} scr_vkshot_t;	//the pixels follow once copied
+#define SCR_VKSHOTS 8
+static scr_vkshot_t *scr_vkshot[SCR_VKSHOTS];	//named and not yet written
+static qboolean SCR_ScreenShotReserved (const char *name)
+{
+	int i;
+	for (i = 0; i < SCR_VKSHOTS; i++)
+		if (scr_vkshot[i] && !strcmp(scr_vkshot[i]->pcxname, name))
+			return true;
+	return false;
+}
+static void SCR_ScreenShot_VKDone (scr_vkshot_t *shot)
+{
+	int i;
+	for (i = 0; i < SCR_VKSHOTS; i++)
+		if (scr_vkshot[i] == shot)
+			scr_vkshot[i] = NULL;
+	BZ_Free(shot);
+}
+static void SCR_ScreenShot_VKWrote (void *ctx, void *data, size_t a, size_t b)
+{
+	scr_vkshot_t *shot = data;
+	if (shot->ok)
+		Con_Printf ("Wrote %s\n", shot->displayname);
+	else
+		Con_Printf (CON_ERROR "Couldn't write %s\n", shot->displayname);
+	SCR_ScreenShot_VKDone(shot);
+}
+static void SCR_ScreenShot_VKWrite (void *ctx, void *data, size_t a, size_t b)
+{	//a loader thread: the encode took ~200 ms of a frame at 1920x1080
+	scr_vkshot_t *shot = data;
+	void *pixels = shot+1;
+	shot->ok = SCR_ScreenShot(shot->pcxname, FS_GAMEONLY, &pixels, 1, shot->bytestride, shot->width, shot->height, shot->fmt, false);
+	COM_AddWork(WG_MAIN, SCR_ScreenShot_VKWrote, NULL, shot, 0, 0);
+}
+static void SCR_ScreenShot_VKGot (void *ctx, void *rgbdata, qintptr_t bytestride, size_t width, size_t height, enum uploadfmt fmt, qboolean now)
+{
+	scr_vkshot_t *shot = ctx, *grown;
+	int i;
+	if (!rgbdata || !(grown = BZ_Realloc(shot, sizeof(*shot) + bytestride*height)))
+	{
+		Con_Printf (CON_ERROR "Couldn't write %s: no frame was copied\n", shot->displayname);
+		SCR_ScreenShot_VKDone(shot);
+		return;
+	}
+	for (i = 0; i < SCR_VKSHOTS; i++)
+		if (scr_vkshot[i] == shot)
+			scr_vkshot[i] = grown;
+	shot = grown;
+	shot->bytestride = bytestride;
+	shot->width = width;
+	shot->height = height;
+	shot->fmt = fmt;
+	memcpy(shot+1, rgbdata, bytestride*height);
+	if (now)
+	{	//R_ShutdownRenderer already synced the loaders; nothing may be queued past it
+		void *pixels = shot+1;
+		shot->ok = SCR_ScreenShot(shot->pcxname, FS_GAMEONLY, &pixels, 1, shot->bytestride, shot->width, shot->height, shot->fmt, false);
+		SCR_ScreenShot_VKWrote(NULL, shot, 0, 0);
+	}
+	else
+		COM_AddWork(WG_LOADER, SCR_ScreenShot_VKWrite, NULL, shot, 0, 0);
+}
+#endif
+
+static void SCR_ScreenShot_f (void)
+{
+	char			displayname[1024];
+	char            pcxname[MAX_QPATH];
+	void *rgbbuffer;
+	int stride, width, height;
+	enum uploadfmt fmt;
+
+	if (!VID_GetRGBInfo)
+	{
+		Con_Printf("Screenshots are not supported with the current renderer\n");
+		return;
+	}
+#ifdef VKQUAKE
+	//FTESurf Patch 2516: copied out of the next frame, after its render pass. Reading between frames
+	//acquired an image VK_SCR_UpdateScreen then refused to draw past (P2109): the game froze for good.
+	if (qrenderer == QR_VULKAN && !(latewarp2_active && latewarp2_shot))
+	{
+		scr_vkshot_t *shot;
+		int i;
+		for (i = 0; i < SCR_VKSHOTS && scr_vkshot[i]; i++)
+			;
+		if (i == SCR_VKSHOTS)
+		{
+			Con_Printf("Screenshot skipped: %i are still waiting for a frame or being written\n", SCR_VKSHOTS);
+			return;
+		}
+		shot = BZ_Malloc(sizeof(*shot));
+		if (!SCR_ScreenShotName(Cmd_Argc() == 2 ? Cmd_Argv(1) : NULL, shot->pcxname, sizeof(shot->pcxname)))
+		{
+			BZ_Free(shot);
+			return;
+		}
+		if (SCR_ScreenShotReserved(shot->pcxname))
+		{	//a named shot still being written: two writers would interleave one file
+			Con_Printf("Screenshot skipped: %s is still being written\n", shot->pcxname);
+			BZ_Free(shot);
+			return;
+		}
+		FS_DisplayPath(shot->pcxname, FS_GAMEONLY, shot->displayname, sizeof(shot->displayname));
+		scr_vkshot[i] = shot;
+		if (!VKVID_RequestScreenShot(SCR_ScreenShot_VKGot, shot))
+		{
+			Con_Printf("Screenshot skipped\n");
+			SCR_ScreenShot_VKDone(shot);
+			return;
+		}
+		//Draw it now, as GL reads it now (`screenshot x; quit`, a cvar change after it); not in a recorded run, where
+		//the extra frame would add a .view row (Rec_ViewFrame): there the next frame is the shot.
+		if (!((int)cl.playerview[0].statsf[57] & 2))
+			SCR_UpdateScreen();
+		return;
+	}
+#endif
+	if (!SCR_ScreenShotName(Cmd_Argc() == 2 ? Cmd_Argv(1) : NULL, pcxname, sizeof(pcxname)))
+		return;
 
 	FS_DisplayPath(pcxname, FS_GAMEONLY, displayname, sizeof(displayname));
 

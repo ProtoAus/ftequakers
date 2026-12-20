@@ -485,6 +485,12 @@ void Font_Init(void)
 	//clear tracker images, just in case they were still set for the previous renderer context
 	for (i = 0; i < sizeof(trackerimages)/sizeof(trackerimages[0]); i++)
 		trackerimages[i].image = NULL;
+	//FTESurf Patch 2515: the same for P2352's linear planes. Font_Shutdown has no caller, so after a
+	//vid_restart Font_UploadSmooth wrote into the freed texture (heap corruption, then crashes in the
+	//GL driver, shader linking or Cvar_ForceCheatVars on the next map).
+	for (i = 0; i < FONTIMAGES; i++)
+		fontplanes.smooth[i] = NULL;
+	fontplanes.smoothchanged = false;
 
 	font_foremesh.indexes = font_indicies;
 	font_foremesh.xyz_array = font_coord;
