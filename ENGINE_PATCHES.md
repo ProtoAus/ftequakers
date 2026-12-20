@@ -1,5 +1,21 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2495 — Hitboxes: what the bat and the bomb test against, drawn (game only)
+
+**Problem.** Lex, 20 Dec: allowed commands to show the hitboxes, to see what is going on with the bats, the ball sizes and the player hitboxes.
+
+**Change.** `hitboxes` toggles `hud_hitboxes` (client, no cheats, any map); the client sets userinfo `_hitboxes 1`. Drawn depth-tested as thin camera-facing quads (both windings): every player's movement hull (GoldSrc centred ±36/±18, or feet-origin pm_standheight/pm_duckheight) and the bat's body capsules as sv_stick.qc Stick_Body builds them (helmet, torso, arms, legs; s = min(1.16, h/62); round ends drawn); the baseball (±3) and bomb (±7) boxes; while the bomb flies, the box it reaches a hunted player in (hull + 9, Bomb_Reached) and your bomb_reach (now the 11th field of serverinfo `battle`). The server sends askers (a per-slot flag read once a second) HB_EV_SWEEP 67: the shaft at each server frame of a swing's contact phase at the last sample's chest and look (Stick_Step), and a hit's point (Stick_Sample), to the swinger and askers within 1500; and HB_EV_SWING 68: a swing at the bomb's verdict (hit, out of reach N, behind, wall, not your side's, cooldown, late, its own, super spent) at its closest approach, from Bomb_SwingCheck, which decides exactly as before.
+
+**Verified.** Linux, three VMs without warnings, qcframes (a frame of temporaries only overlapped a global: a named local fixed it); rigs: boxes, capsules, sweeps and a knockout's hit point on Battle Surf; the bomb box, reach ring and verdicts (HIT 42, HIT 85, out of reach 558) in a Bomb Surf rally. Two review rounds.
+
+## Patch 2494 — Bomb Surf super hits: the side that sent the bomb, once a flight, on fire (game only)
+
+**Problem.** Lex, 20 Dec: let the bomb's own team whack it too, for a one-turn speed boost with the bomb on fire; the other team's hit goes back to the regular speed increase.
+
+**Change.** Bomb_SwingCheck lets the side the bomb does not hunt hit it while it flies in a live round, once a flight (`bomb_boost`; refused after as "super spent"), only with a click made more than the swinger's lag after the flight began (a pair cannot time it off a teammate's return). Bomb_Hit keeps the hunted side, folds the air's creep into the regular speed without the gain, and sets the boost; the flight runs at `bomb_superhit` (1.5) times that, capped at 1.25 x bomb_maxspeed; the hunted side's return clears it and the regular gain carries on from the regular speed (no pumping). The miss cooldown applies to either side but only to a swing that got past the rules; a pass-by is rewound up to min(reach + speed x lag, reach + 400). BOMB_EV_SUPER (7); the side byte's +8 bit. Client: flames off the back (one winding to the eye), an orange glow and shadowless light, a fire trail, a crack and whoosh, SUPER HIT! for the hitter (from the wire's boost bit), FIRE BOMB INCOMING. sv_cheats test `battle bombgoto`.
+
+**Verified.** Linux, three VMs without warnings, qcframes; rig: a super hit through the real swing path (300 -> 495 u/s, on fire), rallies, Battle Surf unchanged. Three review rounds; the last found no blocking defect.
+
 ## Patch 2493 — Bomb Surf: the bomb goes where you hit it and follows who is there, in smooth curves (server and client QC)
 
 **Problem.** Lex, 20 Dec, on P2486's bomb: "I want it to take "smooth" turns, not like instant snaps unless it 'needs' to, and goes it go where you hit it? I want it to go in the direction you hit it, and if someone is in that direction it follows them." P2486 sent the bomb along the aim plus 0.3 of the hitter's velocity (a surfer's swing went sideways), flew straight 0.3 s, then homed on the NEAREST hunted player, re-picked every 0.15 s; walls were met and slid off (an instant velocity change), and the client drew it by straight-line extrapolation between 20 Hz updates.
