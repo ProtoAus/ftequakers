@@ -21,7 +21,7 @@
 !!cvarb r_fog_exp2=true
 !!cvarb r_fog_linear=false
 //!!permu FRAMEBLEND
-//!!permu SKELETAL
+!!permu SKELETAL
 
 #include "sys/defs.h"
 // GL's #NOBUMP drops bump mapping, specular and offset mapping.

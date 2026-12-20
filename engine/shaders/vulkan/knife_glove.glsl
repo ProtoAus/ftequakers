@@ -1,8 +1,9 @@
+!!permu SKELETAL
 !!samps t0=0
 #include "sys/defs.h"
 
 // Neutral leather glove (WOS ftesurf/glsl/knife_glove.glsl): s_t0 is the installed AO.
-// No SKELETAL: CPU-skinned on VK.
+// P2487: SKELETAL, posed on the GPU as GL.
 
 layout(location=0) varying vec2 glove_uv;
 layout(location=1) varying vec3 glove_light;

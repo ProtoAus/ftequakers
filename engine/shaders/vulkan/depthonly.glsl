@@ -3,7 +3,7 @@
 !!argf mask=-1.0		//negative = absent
 !!argb masklt=false
 //!!permu FRAMEBLEND
-//!!permu SKELETAL
+!!permu SKELETAL
 
 #include "sys/defs.h"
 

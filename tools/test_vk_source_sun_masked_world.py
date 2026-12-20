@@ -362,7 +362,8 @@ def test_spirv(d):
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     for name, blob in [('embedded', embedded), ('rebuilt', (d / 'depthonly.fvb').read_bytes())]:
         magic, version, textures, samplers, perms, args, size, vert, nv, frag, nf = struct.unpack_from('<4s10I', blob)
-        assert (magic, version, textures, samplers, perms) == (b'\xffSPV', 1, 1 << 2, 0, 0)
+        # P2487: SKELETAL (shader.h PERMUTATION_BIT_SKELETAL 4) is depthonly's one permutation
+        assert (magic, version, textures, samplers, perms) == (b'\xffSPV', 1, 1 << 2, 0, 1 << 4)
         assert blob[args:args + size] == (b'\x01\0B1alphashadow\0\0\0\0\0'
             b'\x01\x01F1mask\0\xbf\x80\0\0\x01\x02B1masklt\0\0\0\0\0')
         assert vert + nv == frag and frag + nf == len(blob)
@@ -377,8 +378,10 @@ def test_spirv(d):
             uses = [line.strip() for line in asm.splitlines() if re.search(rf'{entity}\b', line)
                     and not any(op in line for op in ('OpName ', 'OpDecorate ', 'OpVariable ', 'OpEntryPoint '))]
             if stage == 'vert':
-                access, = uses
-                assert re.fullmatch(rf'%\w+ = OpAccessChain %_ptr_Uniform_mat4v4float {entity} %int_0', access)
+                # P2487: the SKELETAL branch projects the posed position by the same MVP, a second access to it
+                assert 1 <= len(uses) <= 2, uses
+                for access in uses:
+                    assert re.fullmatch(rf'%\w+ = OpAccessChain %_ptr_Uniform_mat4v4float {entity} %int_0', access)
                 pointer = re.search(rf'{entity} = OpVariable (%\w+) Uniform\b', asm)[1]
                 block = re.search(rf'{pointer} = OpTypePointer Uniform (%\w+)', asm)[1]
                 assert re.search(rf'OpMemberDecorate {block} 0 Offset 0\b', asm)

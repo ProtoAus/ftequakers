@@ -92,6 +92,9 @@ static qboolean VKBE_IsRefractProgram(const char *name)
 	return !*name || *name == '#';
 }
 
+cvar_t vk_gpu_skinning = CVARFD("vk_gpu_skinning", "1", CVAR_ARCHIVE | CVAR_NOTFROMSERVER,
+	"FTESurf Patch 2487: pose skeletal models (players, ragdolls, doors, viewmodels) on the GPU, as OpenGL does. 0 poses them "
+	"on the CPU and streams every vertex in every pass, as Vulkan did before.");
 cvar_t vk_partial_push = CVARD("vk_partial_push", "0", "Vulkan push descriptor trial: 1 sends only changed bindings; -1 measures full updates; 0 uses the original path.");
 cvar_t vk_world_index_cache = CVARD("vk_world_index_cache", "0", "Cache exact nonconsecutive Source world index lists in coherent GPU-local buffers (experimental).");
 cvar_t vk_draw_census = CVARD("vk_draw_census", "0", "Count Vulkan draws and indices by view and geometry kind. Read and reset with vk_draw_census_dump and r_viewstats.");
@@ -718,8 +721,20 @@ enum
 	VK_BUFF_NORM,
 	VK_BUFF_SDIR,
 	VK_BUFF_TDIR,
-	VK_BUFF_MAX
+	VK_BUFF_MAX,	// the bindings every draw fills
+	// FTESurf Patch 2487: bone indices and weights, read only by a program with SKELETAL (VKBE_BindBones)
+	VK_BUFF_BONENUMS = VK_BUFF_MAX,
+	VK_BUFF_BONEWEIGHTS,
+	VK_BUFF_ALL
 };
+#if MAX_BONES > 65536
+#define VK_BONE_INDEX_FORMAT VK_FORMAT_R32G32B32A32_UINT
+#elif MAX_BONES > 256
+#define VK_BONE_INDEX_FORMAT VK_FORMAT_R16G16B16A16_UINT
+#else
+#define VK_BONE_INDEX_FORMAT VK_FORMAT_R8G8B8A8_UINT
+#endif
+#define VK_MAX_GPU_BONES 256	// makevulkanblob's MAX_GPU_BONES: 256 bones of 48 bytes fit any device's uniform range
 
 typedef struct
 {	//there should be only one copy of this struct for each thread that renders anything in vulkan.
@@ -774,6 +789,7 @@ typedef struct
 
 	VkDescriptorBufferInfo ubo_entity;
 	VkDescriptorBufferInfo ubo_light;
+	VkDescriptorBufferInfo ubo_bones;	//FTESurf Patch 2487: this draw's bone block (VKBE_BindBones)
 	vec4_t lightinfo;	//org+radius
 
 	VkBuffer staticbuf;	//holds fallback vertex info so we don't crash from it
@@ -997,7 +1013,7 @@ static void VK_FinishProg(program_t *prog, const char *name)
 	{
 		VkDescriptorSetLayout desclayout;
 		VkDescriptorSetLayoutCreateInfo descSetLayoutCreateInfo = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-		VkDescriptorSetLayoutBinding dbs[4+MAX_TMUS], *db = dbs;
+		VkDescriptorSetLayoutBinding dbs[5+MAX_TMUS], *db = dbs;
 		VkShaderStageFlags samplerstages = VK_SHADER_STAGE_FRAGMENT_BIT;
 		uint32_t i;
 		// Falling snow reads roof heights, deep snow reads pressure and light.
@@ -1062,6 +1078,17 @@ static void VK_FinishProg(program_t *prog, const char *name)
 			db->pImmutableSamplers = NULL;
 			db++;
 		}
+#ifdef SKELETALMODELS
+		else if (prog->supportedpermutations & PERMUTATION_SKELETAL)
+		{	//FTESurf Patch 2487: makevulkanblob's boneblock, numbered after the samplers
+			db->binding = db-dbs;
+			db->descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+			db->descriptorCount = 1;
+			db->stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
+			db->pImmutableSamplers = NULL;
+			db++;
+		}
+#endif
 		descSetLayoutCreateInfo.bindingCount = db-dbs;
 		descSetLayoutCreateInfo.pBindings = dbs;
 		if (vk.khr_push_descriptor)
@@ -1472,7 +1499,7 @@ static struct descpool *VKBE_CreateDescriptorPool(void)
 	dpi.pPoolSizes = dpisz;
 
 	dpisz[dpi.poolSizeCount].type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-	dpisz[dpi.poolSizeCount].descriptorCount = 2*dpi.maxSets;
+	dpisz[dpi.poolSizeCount].descriptorCount = 3*dpi.maxSets;	// entity, light and (P2487) bones
 	dpi.poolSizeCount++;
 
 	dpisz[dpi.poolSizeCount].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
@@ -3609,8 +3636,8 @@ static VkResult BE_CreatePipeline(program_t *p, unsigned int shaderflags, unsign
 {
 	VkDynamicState dynamicStateEnables[2]={0};
 	VkPipelineDynamicStateCreateInfo dyn = {VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
-	VkVertexInputBindingDescription vbinds[VK_BUFF_MAX] = {{0}};
-	VkVertexInputAttributeDescription vattrs[VK_BUFF_MAX] = {{0}};
+	VkVertexInputBindingDescription vbinds[VK_BUFF_ALL] = {{0}};
+	VkVertexInputAttributeDescription vattrs[VK_BUFF_ALL] = {{0}};
 	VkPipelineVertexInputStateCreateInfo vi = {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
 	VkPipelineInputAssemblyStateCreateInfo ia = {VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
 	VkPipelineViewportStateCreateInfo vp = {VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
@@ -3712,9 +3739,31 @@ static VkResult BE_CreatePipeline(program_t *p, unsigned int shaderflags, unsign
 	vattrs[VK_BUFF_TDIR].format = VK_FORMAT_R32G32B32_SFLOAT;
 	vattrs[VK_BUFF_TDIR].offset = 0;
 
-	vi.vertexBindingDescriptionCount = countof(vbinds);
+	vi.vertexBindingDescriptionCount = VK_BUFF_MAX;
+	vi.vertexAttributeDescriptionCount = VK_BUFF_MAX;
+#ifdef SKELETALMODELS
+	if (p->supportedpermutations & PERMUTATION_SKELETAL)
+	{	//FTESurf Patch 2487: the blob declares v_bone and v_weight. A posed draw reads the model's own per vertex; any
+		//other draw of the program reads one constant entry of the stand-in VKBE_BindBones binds (SKELETAL off: unused).
+		const qboolean posed = (permu & PERMUTATION_SKELETAL) != 0;
+		vbinds[VK_BUFF_BONENUMS].binding = VK_BUFF_BONENUMS;
+		vbinds[VK_BUFF_BONENUMS].stride = posed ? sizeof(bone_vec4_t) : 0;
+		vbinds[VK_BUFF_BONENUMS].inputRate = posed ? VK_VERTEX_INPUT_RATE_VERTEX : VK_VERTEX_INPUT_RATE_INSTANCE;
+		vattrs[VK_BUFF_BONENUMS].binding = VK_BUFF_BONENUMS;
+		vattrs[VK_BUFF_BONENUMS].location = VK_BUFF_BONENUMS;
+		vattrs[VK_BUFF_BONENUMS].format = VK_BONE_INDEX_FORMAT;
+		vattrs[VK_BUFF_BONENUMS].offset = 0;
+		vbinds[VK_BUFF_BONEWEIGHTS].binding = VK_BUFF_BONEWEIGHTS;
+		vbinds[VK_BUFF_BONEWEIGHTS].stride = posed ? sizeof(vec4_t) : 0;
+		vbinds[VK_BUFF_BONEWEIGHTS].inputRate = vbinds[VK_BUFF_BONENUMS].inputRate;
+		vattrs[VK_BUFF_BONEWEIGHTS].binding = VK_BUFF_BONEWEIGHTS;
+		vattrs[VK_BUFF_BONEWEIGHTS].location = VK_BUFF_BONEWEIGHTS;
+		vattrs[VK_BUFF_BONEWEIGHTS].format = VK_FORMAT_R32G32B32A32_SFLOAT;
+		vattrs[VK_BUFF_BONEWEIGHTS].offset = 0;
+		vi.vertexBindingDescriptionCount = vi.vertexAttributeDescriptionCount = VK_BUFF_ALL;
+	}
+#endif
 	vi.pVertexBindingDescriptions = vbinds;
-	vi.vertexAttributeDescriptionCount = countof(vattrs);
 	vi.pVertexAttributeDescriptions = vattrs;
 
 	ia.topology = (blendflags&SBITS_LINES)?VK_PRIMITIVE_TOPOLOGY_LINE_LIST:VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
@@ -4180,7 +4229,7 @@ static void BE_SetupAccelerationDescriptor(VkDescriptorSet set, VkWriteDescripto
 }
 #endif
 
-#define VK_DRAW_DESCRIPTORS (MAX_TMUS + 4)
+#define VK_DRAW_DESCRIPTORS (MAX_TMUS + 5)
 static struct
 {
 	VkCommandBuffer cmd;
@@ -4231,6 +4280,8 @@ static void BE_PushDescriptors(program_t *p, unsigned int n, VkWriteDescriptorSe
 				same = old->buffer == value->buffer && old->offset == value->offset && old->range == value->range;
 				*old = *value;
 			}
+			else if (writes[i].descriptorType != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER || i-2 >= MAX_TMUS)
+				same = false;	// P2487's bone block: a fresh upload every posed draw
 			else
 			{
 				const VkDescriptorImageInfo *value = writes[i].pImageInfo;
@@ -4419,11 +4470,84 @@ static qboolean VKBE_WarmResolveCvars(const program_t *p, cvar_t **out)
 #ifdef RTLIGHTS
 static qboolean VKBE_SourceSunOpaque(const batch_t *batch, const shader_t *shader, const program_t *program, unsigned int bits);
 #endif
+/*FTESurf Patch 2487: the materials skeletal models draw posed (GPU bones: VKBE_SkinOnGPU), found once a map from the
+  loaded models' skins. While the warm-up visits one of them, each key it queues is queued again with SKELETAL: canals'
+  doors, fences and ragdolls first compiled those in the run, about 42 ms each.*/
+static const shader_t **vkwarm_posedset;
+static unsigned int vkwarm_posedcount, vkwarm_posedmax;
+static qboolean vkwarm_posed;
+static void VKBE_WarmPosedModel(const model_t *m)
+{
+#ifdef SKELETALMODELS
+	const galiasinfo_t *inf;
+	int k, f;
+	unsigned int i;
+	if (!m || m->loadstate != MLS_LOADED || m->type != mod_alias)
+		return;
+	for (inf = Mod_Extradata((model_t *)m); inf; inf = inf->nextsurf)
+	{	// as Alias_GAliasBuildMesh's usebones
+		if (!inf->numbones || !inf->ofs_skel_weight || !inf->ofs_skel_idx || inf->nummorphs ||
+			(!inf->mappedbones && inf->numbones > (int)sh_config.max_gpu_bones))
+			continue;
+		for (k = 0; k < inf->numskins; ++k)
+			for (f = 0; f < inf->ofsskins[k].numframes; ++f)
+			{
+				const shader_t *sh = inf->ofsskins[k].frame[f].shader;
+				if (!sh)
+					continue;
+				sh = sh->remapto ? sh->remapto : sh;
+				for (i = 0; i < vkwarm_posedcount && vkwarm_posedset[i] != sh; ++i)
+					;
+				if (i < vkwarm_posedcount)
+					continue;
+				if (vkwarm_posedcount == vkwarm_posedmax)
+				{
+					vkwarm_posedmax = vkwarm_posedmax ? vkwarm_posedmax * 2 : 64;
+					vkwarm_posedset = BZ_Realloc((void *)vkwarm_posedset, sizeof(*vkwarm_posedset) * vkwarm_posedmax);
+				}
+				vkwarm_posedset[vkwarm_posedcount++] = sh;
+			}
+	}
+#endif
+}
+static void VKBE_WarmFindPosed(void)
+{
+	extern cvar_t vk_gpu_skinning;
+	int i;
+	vkwarm_posedcount = 0;
+	vkwarm_posed = false;
+	if (!vk_gpu_skinning.ival)
+		return;
+	for (i = 1; i < MAX_PRECACHE_MODELS; ++i)
+		VKBE_WarmPosedModel(cl.model_precache[i]);
+	for (i = 1; i < MAX_CSMODELS; ++i)
+		VKBE_WarmPosedModel(cl.model_csqcprecache[i]);
+}
+static qboolean VKBE_WarmIsPosed(const shader_t *s)
+{
+	unsigned int i;
+	for (i = 0; i < vkwarm_posedcount; ++i)
+		if (vkwarm_posedset[i] == s)
+			return true;
+	return false;
+}
+
 static int VKBE_WarmSourcePipeline(program_t *p, unsigned int flags, unsigned int bits, unsigned int perm, unsigned int target, qboolean forcedfade)
 {
 	extern cvar_t r_alphacoverage, r_linearblend;
 	if (!p || !p->stockvkprogram || !p->vert || !p->frag)
 		return 0;
+#ifdef SKELETALMODELS
+	if (vkwarm_posed && (p->supportedpermutations & PERMUTATION_SKELETAL) && !(perm & PERMUTATION_SKELETAL))
+	{	// P2487: the material's posed draws too (VKBE_WarmIsPosed)
+		int plain, posed;
+		vkwarm_posed = false;
+		plain = VKBE_WarmSourcePipeline(p, flags, bits, perm, target, forcedfade);
+		posed = VKBE_WarmSourcePipeline(p, flags, bits, perm | PERMUTATION_SKELETAL, target, forcedfade);
+		vkwarm_posed = true;
+		return (plain < 0 || posed < 0) ? -1 : plain + posed;
+	}
+#endif
 	perm = (perm & p->supportedpermutations) | target;
 	if (bits & SBITS_BLEND_BITS)
 	{
@@ -5210,6 +5334,7 @@ static void VKBE_WarmVisibleMaterials(unsigned int target, unsigned int flip, qb
 		{
 			const shader_t *s = r_shaders[material];
 			const program_t *p;
+			vkwarm_posed = false;
 			if (*scanned >= 65536 || vkwarm.count >= VK_WARM_JOBS || Sys_DoubleTime() >= vkwarm.deadline)
 				return;
 			(*scanned)++;
@@ -5218,6 +5343,7 @@ static void VKBE_WarmVisibleMaterials(unsigned int target, unsigned int flip, qb
 			p = s->prog ? s->prog : s->passes[0].prog;
 			if (!p || ((s->uses > 1 || p->refs > 2) != (group == 0)))
 				continue;
+			vkwarm_posed = vkwarm_posedcount && VKBE_WarmIsPosed(s);
 			VKBE_WarmSourceMaterial(s, target, flip, fogged);
 			// Plain non-baked props can first fade minutes into the run. The
 			// spare pass never reaches them when water views fill the queue.
@@ -5238,6 +5364,7 @@ static void VKBE_WarmVisibleMaterials(unsigned int target, unsigned int flip, qb
 				VKBE_WarmSourceMaterial(s, reflecttarget, flip ^ SHADER_CULL_FLIP, fogged);
 			if (refracts)
 				VKBE_WarmSourceMaterial(s, 0, flip, fogged);
+			vkwarm_posed = false;
 		}
 	}
 }
@@ -5271,6 +5398,7 @@ void VKBE_SourceWorldMapActive(void)
 	}
 	start = Sys_DoubleTime();
 	deadline = start + min(r_mapready_predict.value, 10);
+	VKBE_WarmFindPosed();	//FTESurf Patch 2487
 	gamma = r_dither.ival || (V_UseSceneGamma() && (v_gamma.value != 1 || v_contrast.value != 1 ||
 		v_contrastboost.value != 1 || v_brightness.value != 0 || v_shadows.value > 0));
 	if (VK_SourceSceneFloat(gamma))
@@ -5496,6 +5624,37 @@ static qboolean VKBE_RefractCaptureRect(const shaderpass_t *pass, vec4_t rect)
 	return true;
 }
 
+#ifdef SKELETALMODELS
+/*FTESurf Patch 2487: GPU skinning (GL's P1047 on Vulkan). A program whose blob lists SKELETAL reads v_bone, v_weight and a
+  bone block whatever it draws: a posed draw binds the model's own bone streams and this draw's pose; anything else binds a
+  stand-in the SKELETAL-off pipeline reads one constant entry of (instance rate, stride 0) and never uses.*/
+static void VKBE_BindBones(qboolean posed)
+{
+	VkBuffer buffers[2];
+	VkDeviceSize offsets[2];
+	const vbo_t *vbo = shaderstate.batchvbo;
+	if (posed && vbo && vbo->bones && vbo->numbones && vbo->numbones <= VK_MAX_GPU_BONES &&
+		vbo->bonenums.vk.buff && vbo->boneweights.vk.buff)
+	{
+		const size_t bytes = vbo->numbones * sizeof(float) * 12;
+		buffers[0] = vbo->bonenums.vk.buff;
+		offsets[0] = vbo->bonenums.vk.offs;
+		buffers[1] = vbo->boneweights.vk.buff;
+		offsets[1] = vbo->boneweights.vk.offs;
+		memcpy(VKBE_AllocateStreamingSpace(DB_UBO, VKBE_UniformSpan(bytes), &shaderstate.ubo_bones.buffer, &shaderstate.ubo_bones.offset),
+			vbo->bones, bytes);
+		shaderstate.ubo_bones.range = bytes;
+	}
+	else
+	{
+		buffers[0] = buffers[1] = shaderstate.staticbuf;
+		offsets[0] = offsets[1] = 0;
+		shaderstate.ubo_bones = shaderstate.ubo_entity;	// any live uniform: SKELETAL off never reads it
+	}
+	vkCmdBindVertexBuffers(vk.rendertarg->cbuf, VK_BUFF_BONENUMS, 2, buffers, offsets);
+}
+#endif
+
 static qboolean BE_TrySetupMeshProgram(program_t *p, shaderpass_t *pass, unsigned int shaderbits, unsigned int idxcount, unsigned int vertexpermu, qboolean optional)
 {
 	int perm = 0;
@@ -5623,6 +5782,10 @@ static qboolean BE_TrySetupMeshProgram(program_t *p, shaderpass_t *pass, unsigne
 	}
 	if (!shaderstate.rc.activepipeline)
 		return false;	//err, something bad happened.
+#ifdef SKELETALMODELS
+	if (p->supportedpermutations & PERMUTATION_SKELETAL)
+		VKBE_BindBones((vertexpermu & PERMUTATION_SKELETAL) != 0);
+#endif
 
 	//most gpus will have a fairly low descriptor set limit of 4 (this is the minimum required)
 	//that isn't enough for all our textures, so we need to make stuff up as required.
@@ -5769,6 +5932,10 @@ static qboolean BE_TrySetupMeshProgram(program_t *p, shaderpass_t *pass, unsigne
 			BE_SetupUBODescriptor(set, descs, desc, &vk_rigid_bake);
 			(desc++)->descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
 		}
+#ifdef SKELETALMODELS
+		else if (p->supportedpermutations & PERMUTATION_SKELETAL)
+			BE_SetupUBODescriptor(set, descs, desc++, &shaderstate.ubo_bones);	//FTESurf Patch 2487 (VKBE_BindBones)
+#endif
 		if (!set)
 			BE_PushDescriptors(p, desc-descs, descs);
 		else
@@ -5942,13 +6109,173 @@ static qboolean VKBE_FillUnlit(const shader_t *sh, const dlight_t *dl)
 
 #endif
 
+#ifdef SKELETALMODELS
+/*FTESurf Patch 2487: a mesh handed GPU bones (its builder saw a SKELETAL material) drawn by a pass whose program cannot
+  pose it -- no program, a per-pass program, an override such as sourcealphadepth, an old disk override -- or as arrays
+  (deforms, SHADER_NEEDSARRAYS): pose a copy here, as com_mesh.c's Alias_TransformVerticies_VNST, and stream it.*/
+static struct
+{
+	mesh_t *meshes, **list;
+	unsigned int maxmeshes, maxverts;
+	vecV_t *xyz;
+	vec3_t *basis;	// normals, s and t: three runs of maxverts
+} vkcpuskin;
+
+static void VKBE_PoseVertices(const mesh_t *m, vecV_t *xyz, vec3_t *norm, vec3_t *sdir, vec3_t *tdir)
+{
+	int i, j, k;
+	float mat[12];
+	for (i = 0; i < m->numvertexes; ++i)
+	{
+		const boneidx_t *b = m->bonenums[i];
+		const float *w = m->boneweights[i];
+		const float *matrix = m->bones + 12*b[0];
+		const float *v = m->xyz_array[i];
+		if (w[1])
+		{
+			for (j = 0; j < 12; ++j)
+				mat[j] = w[0] * matrix[j];
+			for (k = 1; k < 4 && w[k]; ++k)
+			{
+				const float *other = m->bones + 12*b[k];
+				for (j = 0; j < 12; ++j)
+					mat[j] += w[k] * other[j];
+			}
+			matrix = mat;
+		}
+		xyz[i][0] = v[0] * matrix[0] + v[1] * matrix[1] + v[2] * matrix[ 2] + matrix[ 3];
+		xyz[i][1] = v[0] * matrix[4] + v[1] * matrix[5] + v[2] * matrix[ 6] + matrix[ 7];
+		xyz[i][2] = v[0] * matrix[8] + v[1] * matrix[9] + v[2] * matrix[10] + matrix[11];
+#define VKBE_POSE_DIR(out, in) if (out) { const float *d = in[i]; \
+			out[i][0] = d[0] * matrix[0] + d[1] * matrix[1] + d[2] * matrix[ 2]; \
+			out[i][1] = d[0] * matrix[4] + d[1] * matrix[5] + d[2] * matrix[ 6]; \
+			out[i][2] = d[0] * matrix[8] + d[1] * matrix[9] + d[2] * matrix[10]; }
+		VKBE_POSE_DIR(norm, m->normals_array)
+		VKBE_POSE_DIR(sdir, m->snormals_array)
+		VKBE_POSE_DIR(tdir, m->tnormals_array)
+#undef VKBE_POSE_DIR
+	}
+}
+
+// vk_skinstats: posed draws on each path since the last call, and what sent draws to the CPU.
+static unsigned int vk_skin_gpu, vk_skin_cpu;
+static struct {const char *name; unsigned int draws;} vk_skin_why[8];
+void VKBE_SkinStats_f(void)
+{
+	unsigned int i;
+	Con_Printf("vk_skinstats: %u posed on the GPU, %u on the CPU (vk_gpu_skinning %i)\n", vk_skin_gpu, vk_skin_cpu, vk_gpu_skinning.ival);
+	for (i = 0; i < countof(vk_skin_why) && vk_skin_why[i].name; ++i)
+		Con_Printf("  cpu: %u draws by %s\n", vk_skin_why[i].draws, vk_skin_why[i].name);
+	vk_skin_gpu = vk_skin_cpu = 0;
+	memset(vk_skin_why, 0, sizeof(vk_skin_why));
+}
+static void VKBE_SkinWhy(const shader_t *altshader)
+{
+	const char *name = altshader->prog ? altshader->prog->name :
+		(altshader->numpasses && altshader->passes[0].prog) ? altshader->passes[0].prog->name : altshader->name;
+	unsigned int i;
+	++vk_skin_cpu;
+	for (i = 0; i < countof(vk_skin_why); ++i)
+	{
+		if (!vk_skin_why[i].name)
+			vk_skin_why[i].name = name;
+		if (vk_skin_why[i].name == name)
+		{
+			++vk_skin_why[i].draws;
+			return;
+		}
+	}
+}
+
+static void VKBE_SkinOnCPU(void)
+{
+	unsigned int mno, total = 0, at = 0;
+	for (mno = 0; mno < shaderstate.nummeshes; ++mno)
+		total += shaderstate.meshlist[mno]->numvertexes;
+	if (shaderstate.nummeshes > vkcpuskin.maxmeshes)
+	{
+		vkcpuskin.maxmeshes = shaderstate.nummeshes;
+		vkcpuskin.meshes = BZ_Realloc(vkcpuskin.meshes, sizeof(*vkcpuskin.meshes) * vkcpuskin.maxmeshes);
+		vkcpuskin.list = BZ_Realloc(vkcpuskin.list, sizeof(*vkcpuskin.list) * vkcpuskin.maxmeshes);
+	}
+	if (total > vkcpuskin.maxverts)
+	{
+		vkcpuskin.maxverts = total + 1024;
+		vkcpuskin.xyz = BZ_Realloc(vkcpuskin.xyz, sizeof(*vkcpuskin.xyz) * vkcpuskin.maxverts);
+		vkcpuskin.basis = BZ_Realloc(vkcpuskin.basis, sizeof(*vkcpuskin.basis) * vkcpuskin.maxverts * 3);
+	}
+	for (mno = 0; mno < shaderstate.nummeshes; ++mno)
+	{
+		const mesh_t *m = shaderstate.meshlist[mno];
+		mesh_t *o = &vkcpuskin.meshes[mno];
+		*o = *m;
+		vkcpuskin.list[mno] = o;
+		if (m->numbones && m->bones && m->bonenums && m->boneweights && m->xyz_array)
+		{
+			vec3_t *n = vkcpuskin.basis + at, *sd = n + vkcpuskin.maxverts, *td = sd + vkcpuskin.maxverts;
+			VKBE_PoseVertices(m, vkcpuskin.xyz + at, m->normals_array ? n : NULL, m->snormals_array ? sd : NULL,
+				m->tnormals_array ? td : NULL);
+			o->xyz_array = vkcpuskin.xyz + at;
+			o->xyz2_array = NULL;
+			o->normals_array = m->normals_array ? n : NULL;
+			o->snormals_array = m->snormals_array ? sd : NULL;
+			o->tnormals_array = m->tnormals_array ? td : NULL;
+			o->bones = NULL;
+			o->numbones = 0;
+			o->bonenums = NULL;
+			o->boneweights = NULL;
+		}
+		at += m->numvertexes;
+	}
+	shaderstate.meshlist = vkcpuskin.list;
+	shaderstate.batchvbo = NULL;
+}
+
+// As gl_alias.c R_GAlias_ShaderSkeletal: the shader's program, else every pass's (a Source material's are per pass).
+static qboolean VKBE_ShaderPoses(const shader_t *s)
+{
+	int i;
+	if (s->prog)
+		return (s->prog->supportedpermutations & PERMUTATION_SKELETAL) != 0;
+	if (!s->numpasses)
+		return false;
+	for (i = 0; i < s->numpasses; i += max(1, s->passes[i].numMergedPasses))
+		if (!s->passes[i].prog || !(s->passes[i].prog->supportedpermutations & PERMUTATION_SKELETAL))
+			return false;
+	return true;
+}
+
+// The model's own buffers and this pass's program pose the mesh: one mesh, its bone streams resident, no CPU arrays.
+static qboolean VKBE_SkinOnGPU(const shader_t *altshader)
+{
+	const mesh_t *m = shaderstate.meshlist[0];
+	const vbo_t *vbo = shaderstate.batchvbo;
+	return shaderstate.nummeshes == 1 && m->numbones && !m->xyz2_array && vbo && vbo->bones && vbo->numbones &&
+		vbo->numbones <= VK_MAX_GPU_BONES && vbo->coord.vk.buff && vbo->bonenums.vk.buff && vbo->boneweights.vk.buff &&
+		VKBE_ShaderPoses(altshader) && !(altshader->flags & SHADER_NEEDSARRAYS) && !shaderstate.curshader->numdeforms;
+}
+#endif
+
+static void BE_DrawMeshChain_Body(void);
 static void BE_DrawMeshChain_Internal(void)
+{	//FTESurf Patch 2487: the body may swap in CPU-posed copies (VKBE_SkinOnCPU); every caller's batch comes back as it was
+	mesh_t **meshlist = shaderstate.meshlist;
+	vbo_t *vbo = shaderstate.batchvbo;
+	unsigned int nummeshes = shaderstate.nummeshes;
+	BE_DrawMeshChain_Body();
+	shaderstate.meshlist = meshlist;
+	shaderstate.batchvbo = vbo;
+	shaderstate.nummeshes = nummeshes;
+}
+
+static void BE_DrawMeshChain_Body(void)
 {
 	shader_t *altshader;
 	unsigned int shaderflags;
 	unsigned int vertcount, idxcount, idxfirst;
 	mesh_t *m;
 	qboolean vblends;	//software
+	qboolean vkskin = false;	//FTESurf Patch 2487: posed on the GPU
 //	void *map;
 //	int i;
 	unsigned int mno;
@@ -6059,6 +6386,16 @@ static void BE_DrawMeshChain_Internal(void)
 		}
 	}
 
+#ifdef SKELETALMODELS
+	vkskin = VKBE_SkinOnGPU(altshader);
+	if (vkskin)
+		++vk_skin_gpu;
+	else if (shaderstate.meshlist[0]->numbones)
+	{
+		VKBE_SkinWhy(altshader);
+		VKBE_SkinOnCPU();
+	}
+#endif
 	//if this flag is set, then we have to generate our own arrays. to avoid processing extra verticies this may require that we re-pack the verts
 	if (shaderstate.meshlist[0]->xyz2_array)// && !altshader->prog)
 	{
@@ -6374,9 +6711,12 @@ static void BE_DrawMeshChain_Internal(void)
 #ifdef RTLIGHTS
 		const qboolean source_receiver = vk_source_groups.entitylight && vk_source_groups.eligible &&
 			VKBE_SourceLightReceiver(altshader);
-		if (source_receiver && VKBE_DeferSourceLight(altshader, idxcount, idxfirst, vertcount, vertexpermu, vertexbuffers, vertexoffsets))
+		// P2487: a posed draw is not deferred: its pose is uploaded at bind time from the builder's scratch.
+		if (source_receiver && !vkskin && VKBE_DeferSourceLight(altshader, idxcount, idxfirst, vertcount, vertexpermu, vertexbuffers, vertexoffsets))
 			return;
 #endif
+		if (vkskin)
+			vertexpermu |= PERMUTATION_SKELETAL;
 		vkCmdBindVertexBuffers(vk.rendertarg->cbuf, 0, VK_BUFF_MAX, vertexbuffers, vertexoffsets);
 		if (BE_SetupMeshProgram(altshader->prog, altshader->passes, shaderflags, idxcount, vertexpermu))
 		{
@@ -6506,6 +6846,8 @@ static void BE_DrawMeshChain_Internal(void)
 					}
 				}
 
+				if (vkskin)	//FTESurf Patch 2487: every pass's program poses (VKBE_ShaderPoses)
+					vertexpermu |= PERMUTATION_SKELETAL;
 				vkCmdBindVertexBuffers(vk.rendertarg->cbuf, 0, VK_BUFF_MAX, vertexbuffers, vertexoffsets);
 				if (BE_SetupMeshProgram(p->prog, p, shaderflags, idxcount, vertexpermu))
 					vkCmdDrawIndexed(vk.rendertarg->cbuf, idxcount, 1, idxfirst, 0, 0);
@@ -11814,6 +12156,7 @@ static qboolean VKBE_SourceSunPoseMover(struct vk_sun_mover *mv)
 	batch_t b = {0};
 	const mesh_t *m;
 	unsigned int i;
+	qboolean posed;
 	mv->built = 2;
 	b.ent = mv->ent;
 	b.shader = mv->shader;
@@ -11821,13 +12164,15 @@ static qboolean VKBE_SourceSunPoseMover(struct vk_sun_mover *mv)
 	b.user.alias.surfrefs[0] = mv->surf;
 	b.meshes = 1;
 	R_GAlias_DrawBatch(&b);
-	// No Vulkan program has SKELETAL: a mesh handed GPU bones would draw in its bind pose.
-	if (b.meshes < 1 || !b.mesh || !(m = b.mesh[0]) || !m->numvertexes || !m->numindexes || m->numbones ||
-		(b.vbo && b.vbo->numbones))
+	// P2487: a mesh handed GPU bones (a SKELETAL material) is posed here on the CPU, once for every cell: the casters
+	// draw positions only, and the pose in the builder's scratch is gone by the time a later cell draws.
+	if (b.meshes < 1 || !b.mesh || !(m = b.mesh[0]) || !m->numvertexes || !m->numindexes ||
+		(m->numbones && (!m->bones || !m->bonenums || !m->boneweights || !m->xyz_array)))
 		return false;
+	posed = m->numbones != 0;
 	mv->mesh = *m;
 	mv->meshlist = &mv->mesh;
-	if (b.vbo && !m->xyz2_array && b.vbo->coord.vk.buff && b.vbo->texcoord.vk.buff && b.vbo->indicies.vk.buff)
+	if (!posed && b.vbo && !m->xyz2_array && b.vbo->coord.vk.buff && b.vbo->texcoord.vk.buff && b.vbo->indicies.vk.buff)
 		mv->vbo = *b.vbo;	// resident (a still frame): copy, the builder's vbo is scratch
 	else
 	{
@@ -11841,7 +12186,9 @@ static qboolean VKBE_SourceSunPoseMover(struct vk_sun_mover *mv)
 		memset(&mv->vbo, 0, sizeof(mv->vbo));
 		xyz = VKBE_AllocateStreamingSpace(DB_VBO, m->numvertexes * sizeof(*xyz), &buf, &offs);
 		mv->vbo.coord.vk.buff = buf, mv->vbo.coord.vk.offs = offs;
-		if (m->xyz2_array)	// the streaming draw's blend (BE_DrawMeshChain_Internal vblends)
+		if (posed)
+			VKBE_PoseVertices(m, xyz, NULL, NULL, NULL);
+		else if (m->xyz2_array)	// the streaming draw's blend (BE_DrawMeshChain_Internal vblends)
 			for (i = 0; i < (unsigned int)m->numvertexes; ++i)
 			{
 				xyz[i][0] = m->xyz_array[i][0]*m->xyz_blendw[0] + m->xyz2_array[i][0]*m->xyz_blendw[1];

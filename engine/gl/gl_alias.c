@@ -2552,9 +2552,16 @@ int R_GAlias_InstanceColours(batch_t *b)
 //FTESurf Patch 1047: skin on the GPU when every program the shader draws with has SKELETAL.  The hl2
 //plugin's VertexLitGeneric puts its program in a pass, and a test of the shader-level program alone
 //skinned every skeletal Source model on the CPU each frame, with no VBO.
+#ifdef VKQUAKE
+extern cvar_t vk_gpu_skinning;	//FTESurf Patch 2487
+#endif
 static qboolean R_GAlias_ShaderSkeletal(const shader_t *s)
 {
 	int p;
+#ifdef VKQUAKE
+	if (qrenderer == QR_VULKAN && !vk_gpu_skinning.ival)
+		return false;	// pose on the CPU, as Vulkan did before P2487
+#endif
 	if (s->remapto)
 		s = s->remapto;
 	if (s->prog)

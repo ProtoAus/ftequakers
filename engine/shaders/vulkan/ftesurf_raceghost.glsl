@@ -1,4 +1,5 @@
 !!permu FOG
+!!permu SKELETAL
 !!cvarb r_fog_exp2=true
 !!cvarb r_fog_linear=false
 !!samps diffuse

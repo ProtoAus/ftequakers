@@ -3,6 +3,7 @@
 !!permu FULLBRIGHT
 !!permu REFLECTCUBEMASK
 !!permu VC
+!!permu SKELETAL
 !!cvarb r_fog_exp2=true
 !!cvarb r_fog_linear=false
 !!cvarb hl2_fog_alphamul=false
@@ -157,6 +158,7 @@ float SourcePropRamp(float d)
 }
 
 #ifdef VERTEX_SHADER
+#include "sys/skeletal.h"
 // GL uses the authored tangents (vertexlit.glsl:285-289). The VK pass-program
 // and rigid draws bind constant fallback tangents, so orthonormalise against n:
 // a bogus frame then only rotates the relief instead of skewing the light.
@@ -185,8 +187,11 @@ void main()
 	vec3 vertex_light = vertex_bake.rgb;
 	vhv_sun = vertex_bake.a;
 	vec3 ambient = prop.ambient.rgb, direction = prop.direction.rgb, direct = prop.direct.rgb;
+	vec3 vpos = v_position, vnorm = v_normal, vsdir = v_svector, vtdir = v_tvector;
 #else
-	gl_Position = ftetransform();
+	// FTESurf Patch 2487: a skinned prop (doors, ragdolls, player models) is posed here; else exactly ftetransform.
+	vec3 vpos, vnorm, vsdir, vtdir;
+	gl_Position = skeletaltransform_wnst(vpos, vnorm, vsdir, vtdir);
 	// GL's VC (P259): only the entity's own bake, not whatever colours the draw has
 	vec3 vertex_light = VC ? v_colour.rgb : vec3(1.0);
 	vhv_sun = VC ? v_colour.a : 0.0;
@@ -196,8 +201,8 @@ void main()
 	SourceSunVertex();
 #endif
 	basetc = v_texcoord + e_time * arg_scroll;
-	vec3 n = normalize(v_normal);
-	mpos = v_position;
+	vec3 n = normalize(vnorm);
+	mpos = vpos;
 	mnorm = n;
 	vec3 directed = SourcePropRamp(dot(n, direction)) * direct;
 	lighting = max(vec3(0.0), ambient + directed) * vertex_light;
@@ -210,7 +215,7 @@ void main()
 	src_v = vec4(0.0);
 	if (SourceSrcOn())
 	{
-		vec3 sw = (m_model * vec4(v_position, 1.0)).xyz;
+		vec3 sw = (m_model * vec4(vpos, 1.0)).xyz;
 		vec4 att = vec4(SrcAtten(0, sw), SrcAtten(1, sw), SrcAtten(2, sw), SrcAtten(3, sw));
 		if (BUMP)
 			src_v = att;
@@ -223,12 +228,12 @@ void main()
 #endif
 	if (BUMP)
 	{
-		SourcePropFrame(n, v_svector, v_tvector);
+		SourcePropFrame(n, vsdir, vtdir);
 		ambient_v = ambient * vertex_light;
 		direct_v = direct * vertex_light;
 	}
 #ifdef VMT_SOURCE_SHADOW
-	shadowpos = SourceShadowPosition(v_position);
+	shadowpos = SourceShadowPosition(vpos);
 	directional = min(lighting, max(directed, vec3(0.0)) * vertex_light);
 #endif
 }

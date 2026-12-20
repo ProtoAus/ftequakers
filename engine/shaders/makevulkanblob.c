@@ -373,6 +373,17 @@ int generatevulkanblobs(struct blobheader *blob, size_t maxblobsize, const char 
 					fprintf(temp, "uniform sampler2D s_t%u;\n", i);
 			}
 			fprintf(temp, "#endif\n");
+			//FTESurf Patch 2487: GPU skinning. The bone block takes the binding after the samplers, as VK_FinishProg
+			//lays it out; SKELETAL itself stays a specialization constant (below), so one module draws both.
+			if (blob->permutations & (1u<<4))	//permutationnames[4], SKELETAL
+			{
+				fprintf(temp, "#define MAX_GPU_BONES 256\n");
+				fprintf(temp, "#ifdef VERTEX_SHADER\n");
+				fprintf(temp, "layout(location=7) in uvec4 v_bone;\n");
+				fprintf(temp, "layout(location=8) in vec4 v_weight;\n");
+				fprintf(temp, "layout(std140, set=0, binding=%u) uniform boneblock\n{\n\tmat3x4 m_bones[MAX_GPU_BONES];\n};\n", binding++);
+				fprintf(temp, "#endif\n");
+			}
 
 			//cvar specialisation constants
 			{

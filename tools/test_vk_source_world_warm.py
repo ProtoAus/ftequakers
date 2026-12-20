@@ -64,6 +64,7 @@ fixture = r'''
 #include "vkrenderer.h"
 #include "glquake.h"
 #include "shader.h"
+#include "com_mesh.h"
 #include <assert.h>
 #include <stdlib.h>
 #include <strings.h>
@@ -78,6 +79,10 @@ fixture = r'''
 #define BZF_Malloc(n) malloc(n)
 #undef BZ_Free
 #define BZ_Free(p) free(p)
+#undef BZ_Realloc
+#define BZ_Realloc(p, n) realloc(p, n)
+#undef Mod_Extradata
+#define Mod_Extradata(m) ((m)->meshinfo)
 #undef Sys_Error
 #define Sys_Error(...) longjmp(fatal, 1)
 #undef vkCmdBindPipeline
@@ -120,7 +125,9 @@ static double now, clockstep = 0.25;
 static qboolean main_thread;
 #undef cl
 #define cl mock_client
-static struct { model_t *worldmodel; fogstate_t fog[FOGTYPE_COUNT]; packet_entities_t *currentpackentities; model_t *model_precache[MAX_PRECACHE_MODELS]; } mock_client;
+static struct { model_t *worldmodel; fogstate_t fog[FOGTYPE_COUNT]; packet_entities_t *currentpackentities; model_t *model_precache[MAX_PRECACHE_MODELS]; model_t *model_csqcprecache[MAX_CSMODELS]; } mock_client;
+sh_config_t sh_config;
+cvar_t vk_gpu_skinning;
 entity_state_t *cl_baselines;
 int cl_baselines_count;
 entity_t r_worldentity;
@@ -284,7 +291,7 @@ static VKAPI_ATTR void VKAPI_CALL mock_destroy_pipeline(VkDevice d, VkPipeline p
 }
 PFN_vkDestroyPipeline vkDestroyPipeline = mock_destroy_pipeline;
 char *VK_VKErrorToString(VkResult err) { (void)err; return "error"; }
-''' + section('static int VKBE_WarmSourcePipeline(', '#ifdef RTLIGHTS\n// VKBE_RecordSourceSun') + section(
+''' + section('/*FTESurf Patch 2487: the materials skeletal models draw posed', '#ifdef RTLIGHTS\n// VKBE_RecordSourceSun') + section(
     '// Like GL prediction', '\n#ifdef RTLIGHTS\nstatic qboolean VKBE_SourceSunOpaque(const batch_t *batch, const shader_t *shader, const program_t *program, unsigned int bits)\n{') + r'''
 static program_t p;
 static shader_t s;
@@ -1167,6 +1174,76 @@ int main(void)
         cl.fog[FOGTYPE_AIR].density = 0;
         sun_expected = false;
         puts("PASS: P2479 helpers carry on after the card, draws take or link queued keys, each key built once, caches merged behind a card");
+    }
+
+    {   // P2487: a material a skeletal model draws with GPU bones gets its SKELETAL keys queued after each plain one
+        struct vk_warmjob jobs[VK_WARM_JOBS] = {{0}};
+        program_t skp = {0};
+        shader_t skm = {0}, plainm = {0};
+        shader_t *list[] = {&skm, &plainm};
+        skinframe_t frame = {0};
+        galiasskin_t skin = {0};
+        galiasinfo_t inf = {0}, rigid = {0};
+        bone_vec4_t idx[1];
+        vec4_t weight[1];
+        model_t skmodel = {0}, csmodel = {0};
+        unsigned int scanned = 0, plainjobs, i;
+        skp.vert = skp.frag = (VkShaderModule)1;
+        skp.name = "vmt/vertexlit";
+        skp.stockvkprogram = true;
+        skp.supportedpermutations = PERMUTATION_FOG | PERMUTATION_SKELETAL;
+        skp.refs = 3;
+        skm.remapto = &skm; skm.uses = 2; skm.numpasses = 1; skm.passes[0].prog = &skp;
+        skm.passes[0].shaderbits = SBITS_MISC_DEPTHWRITE;
+        skm.defaulttextures = &t;
+        plainm = skm; plainm.remapto = &plainm;
+        frame.shader = &skm; skin.numframes = 1; skin.frame = &frame;
+        inf.numbones = 4; inf.ofs_skel_idx = idx; inf.ofs_skel_weight = weight; inf.numskins = 1; inf.ofsskins = &skin;
+        rigid = inf; rigid.ofs_skel_weight = NULL;  // a rigid prop's skeleton positions, no weights: never posed
+        skmodel.type = mod_alias; skmodel.loadstate = MLS_LOADED; skmodel.meshinfo = &inf;
+        csmodel = skmodel; csmodel.meshinfo = &rigid;
+        sh_config.max_gpu_bones = 256;
+        vk_gpu_skinning.ival = 1;
+        cl.model_csqcprecache[2] = &csmodel;
+        VKBE_WarmFindPosed();
+        assert(vkwarm_posedcount == 0);  // nothing precached yet but the rigid one
+        cl.model_precache[3] = &skmodel;
+        VKBE_WarmFindPosed();
+        VKBE_WarmFindPosed();  // once per map: no duplicates
+        assert(vkwarm_posedcount == 1 && vkwarm_posedset[0] == &skm && !vkwarm_posed);
+        sky.vert = flakes.vert = depthprog.vert = NULL;
+        vkwarm.count = 0; vkwarm.job = jobs; vkwarm.deadline = now + 100;
+        r_shaders = list; r_numshaders = 1;
+        VKBE_WarmVisibleMaterials(target, 0, false, false, 0, false, &scanned);
+        assert(!vkwarm_posed && vkwarm.count >= 2 && !(vkwarm.count & 1));
+        for (i = 0; i < vkwarm.count; i += 2)
+        {   // each plain key, then the same key posed
+            assert(jobs[i].p == &skp && jobs[i + 1].p == &skp && !(jobs[i].perm & PERMUTATION_SKELETAL));
+            assert(jobs[i + 1].perm == (jobs[i].perm | PERMUTATION_SKELETAL));
+            assert(jobs[i + 1].flags == jobs[i].flags && jobs[i + 1].bits == jobs[i].bits);
+        }
+        plainjobs = vkwarm.count / 2;
+        // An unposed material on the same program: plain keys only.
+        vkwarm.count = 0; memset(vkwarm_hash, 0, sizeof(vkwarm_hash)); scanned = 0;
+        r_shaders = list + 1; r_numshaders = 1;
+        VKBE_WarmVisibleMaterials(target, 0, false, false, 0, false, &scanned);
+        assert(vkwarm.count == plainjobs);
+        for (i = 0; i < vkwarm.count; ++i)
+            assert(!(jobs[i].perm & PERMUTATION_SKELETAL));
+        // Too many bones for the GPU and no per-surface map: the CPU poses it, so no SKELETAL keys.
+        inf.numbones = 300;
+        VKBE_WarmFindPosed();
+        assert(vkwarm_posedcount == 0);
+        inf.numbones = 300; inf.mappedbones = 40;
+        VKBE_WarmFindPosed();
+        assert(vkwarm_posedcount == 1);
+        // vk_gpu_skinning 0: nothing posed on the GPU, nothing predicted.
+        vk_gpu_skinning.ival = 0;
+        VKBE_WarmFindPosed();
+        assert(vkwarm_posedcount == 0);
+        cl.model_precache[3] = NULL; cl.model_csqcprecache[2] = NULL;
+        vkwarm.job = NULL; vkwarm.count = 0; memset(vkwarm_hash, 0, sizeof(vkwarm_hash));
+        puts("PASS: P2487 posed materials from loaded skeletal models (GPU bone limit, mapped surfaces, switch off), SKELETAL key after each plain one");
     }
     puts("PASS: clear, then fog if the map starts fogged, then sun variants, only for opaque world lightmapped/transition");
     puts("PASS: water maps add plain-target reflection (flipped) and refraction views, and the water program");

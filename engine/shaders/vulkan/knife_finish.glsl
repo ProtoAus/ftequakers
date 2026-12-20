@@ -1,4 +1,5 @@
 !!permu FOG
+!!permu SKELETAL
 !!argi STYLE=0
 !!argi FAMILY=0
 !!argb WATCHED=false
@@ -12,7 +13,7 @@
 // Knife paint finish (WOS ftesurf/glsl/knife_finish.glsl); cl_weaponui.qc names it
 // knife_finish#STYLE=n#FAMILY=n[#WATCHED]. s_t0 base, s_t1 pattern, s_t2 paint mask.
 // The cl_knife_*/cl_vm_* cvars arrive live in knife_settings (vk_backend.c VKBE_KnifeUniforms),
-// not as pipeline constants, so changing them reloads no shaders. No SKELETAL/FRAMEBLEND.
+// not as pipeline constants, so changing them reloads no shaders. No FRAMEBLEND (SKELETAL since P2487).
 
 layout(location=0) varying vec2 knife_uv;
 layout(location=1) varying vec3 knife_light;

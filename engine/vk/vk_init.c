@@ -58,6 +58,12 @@ void VK_RegisterVulkanCvars(void)
 		Cvar_Register(&vk_source_world_warm, VKRENDEREROPTIONS);
 		Cvar_Register(&vk_source_world_warm_threads, VKRENDEREROPTIONS);
 		Cvar_Register(&vk_source_world_warm_late, VKRENDEREROPTIONS);	//FTESurf Patch 2479
+		{
+			extern cvar_t vk_gpu_skinning;
+			extern void VKBE_SkinStats_f(void);
+			Cvar_Register(&vk_gpu_skinning, VKRENDEREROPTIONS);	//FTESurf Patch 2487
+			Cmd_AddCommandD("vk_skinstats", VKBE_SkinStats_f, "Vulkan skeletal draws posed on the GPU and on the CPU since the last call.");
+		}
 	}
 	Cvar_Register (&vk_draw_census, VKRENDEREROPTIONS);
 #ifdef RTLIGHTS
@@ -7175,6 +7181,8 @@ qboolean VK_Init(rendererstate_t *info, const char *const*sysextnames, unsigned 
 
 	sh_config.progs_supported = true;
 	sh_config.progs_required = true;
+	//FTESurf Patch 2487: makevulkanblob's MAX_GPU_BONES (a 12 KiB bone block); GL on desktop drivers reaches MAX_BONES too.
+	sh_config.max_gpu_bones = min(MAX_BONES, 256);
 	sh_config.minver = -1;
 	sh_config.maxver = -1;
 

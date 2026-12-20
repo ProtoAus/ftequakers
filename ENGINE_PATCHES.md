@@ -1,5 +1,25 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2487 — Vulkan poses skeletal models on the GPU, as OpenGL does (client engine)
+
+**Problem.** Lex, 20 Dec: the biggest thing left in the OpenGL-to-Vulkan work. No Vulkan program had SKELETAL (`//!!permu SKELETAL` in `defaultskin`, `depthonly`, `rtlight`; `vmt/vertexlit` lacked it), and no Vulkan blob declared bone inputs, so `gl_alias.c` R_GAlias_ShaderSkeletal said no and every skeletal model -- player bodies, other players, Source doors, fences, winches, corpses, ragdolls, viewmodel knives and gloves -- was posed on the CPU (com_mesh.c Alias_BuildSkeletalMesh) and streamed with every attribute in every pass. OpenGL has posed on the GPU since P1047; the P2463 round measured ~16 us to pose and ~21 us to draw each such surface on Vulkan.
+
+**Change.**
+- `makevulkanblob.c`: a blob that lists `!!permu SKELETAL` gets `v_bone` (location 7, uvec4), `v_weight` (location 8) and `uniform boneblock { mat3x4 m_bones[256]; }` at the binding after its samplers. SKELETAL stays a specialization constant, so one module draws posed and unposed meshes; `sys/skeletal.h` takes GL's weighted sum when SKELETAL is on and is exactly `ftetransform` when off.
+- SKELETAL in `defaultskin`, `depthonly`, `rtlight` (and its `rtlight_unshadowed` / `rtlight_source` builds), `vmt/vertexlit` (not `vmt/vertexlit_inst`, whose bake buffer has that binding), `knife_finish`, `knife_glove`, `ftesurf_raceghost`, `ftesurf_aura_shell`. Blobs spliced into `r_bishaders.h` / `r_vmtvulkan.h`, every other entry byte-identical.
+- vk_backend.c: pipelines of such programs describe the bone inputs (per vertex when posed; otherwise instance rate, stride 0, never read); `VKBE_BindBones` binds the model's own bone streams and uploads this draw's pose (12 floats a bone) as a uniform block, or a stand-in. A one-mesh VBO draw whose program (the shader's, or every pass's -- Source materials keep theirs per pass) has SKELETAL is posed on the GPU; any other pass handed GPU bones -- no program, `sourcealphadepth`, an old disk override, arrays for deforms -- poses a copy on the CPU first (`VKBE_SkinOnCPU`, com_mesh's maths), so nothing draws in its bind pose. P2463's sun casters pose such meshes once a frame on the CPU, as before. A posed draw is never deferred to the Source light groups. `sh_config.max_gpu_bones` 256 (desktop GL reaches MAX_BONES too).
+- World warm-up (P2479): materials of loaded skeletal models (their skins, as Alias_GAliasBuildMesh decides GPU bones) queue their SKELETAL keys beside the plain ones.
+- `vk_gpu_skinning` (default 1; 0 = CPU as before, at once) and `vk_skinstats` (posed draws on each path, what sent draws to the CPU).
+
+**Verified.** Fixture: 0.2.1 release game files, Lex's settings (Vulkan 1280x720 4x MSAA, `r_shadows 2`), bhop_canals' 2:42 world record replay.
+- Pictures: seven paused replay stills, GPU skinning vs the old CPU path: 0.00% of pixels differ by more than 24 levels (means 0.00-0.26).
+- `vk_skinstats`: 59,039 posed draws in the route, all on the GPU, none on the CPU.
+- First visit (cold caches): late compiles in the stills run 7 / 55 ms, the same keys as main (7 / 46 ms); before the warm-up change 11 / 216 ms (4 skinned `vmt/vertexlit` keys at ~42 ms).
+- Route, warm caches, one build, `vk_gpu_skinning` 1 vs 0 interleaved (two runs each): average 505 and 507 FPS vs 486 and 485 (+4%); 1% lows 191 and 176 vs 191 and 182 (level); the 0.1% lows (82-131) follow single outside spikes in either arm.
+- Paused replay holds (six moments, 6 s of frames each, two runs per arm): at 20 s (barrels, props, a corpse in view) 2.31 and 2.46 ms a frame vs 2.72 and 2.74 (-0.3 ms); at 90 s 2.68 and 2.87 vs 2.95 and 2.93; the other four level (within 0.1 ms).
+- Unit tests: all 13 `tools/test_vk_*.py` pass; `test_vk_source_world_warm.py` gains the posed-material case, `test_vk_sun_animated_casters.py` checks a GPU-boned caster is posed (positions), `test_vk_source_sun_masked_world.py` takes depthonly's SKELETAL permutation and its second MVP read.
+- Not run: Vulkan validation layers (not installed here), Windows, a full lobby of players (the canals props are the skinned load measured).
+
 ## Patch 2488 — A crack for the bat, a whack for the stick: per-weapon hit sounds, louder farther out along the shaft (game and audio)
 
 **Problem.** Lex, 20 Dec, asking whether the bat and the stick sound different on a hit (they did not: every stick, bat and lance hit played ragman/homerun.wav, every swing ragman/swing.wav): "maybe like a wood crack whack, and a baseball ting crack, they have very satifying noise when a really good hit is made in real life, Smash brother 64/melee really hit it out of the park with their "crack" noises". STICK_EV_SOUND carried only attacker, victim and position, so the client could not tell the weapon or how good the hit was.

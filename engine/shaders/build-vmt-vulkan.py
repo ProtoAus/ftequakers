@@ -47,7 +47,11 @@ def main():
     for name in ('vmt/lightmapped', 'vmt/transition'):
         programs[f'{name}_propsun'] = programs[name].replace('!!samps ', '!!samps 1 ', 1).replace(
             '#include "sys/defs.h"', '#define SOURCE_PROP_SUN\n#define SOURCE_SUN_DEBUG\n#include "sys/defs.h"\n#include "sys/source_propsun.h"', 1)
-    programs['vmt/vertexlit_inst'] = programs['vmt/vertexlit'].replace(
+    # P2487: the rigid variant draws unposed props only, and its bake buffer takes the binding the bone block would.
+    vertexlit = programs['vmt/vertexlit']
+    if vertexlit.count('!!permu SKELETAL\n') != 1:
+        raise ValueError('Expected one SKELETAL permutation in vmt/vertexlit')
+    programs['vmt/vertexlit_inst'] = vertexlit.replace('!!permu SKELETAL\n', '', 1).replace(
         '#include "sys/defs.h"', '#define SOURCE_RIGID_INSTANCING\n#include "sys/defs.h"', 1)
     # A specialization constant alone doesn't remove the shadow sampler's
     # static use. The unshadowed pipeline has no depth-comparison binding.

@@ -2188,8 +2188,15 @@ static void R_HL_BuildFrame(hlmodel_t *model, int bodypart, int bodyidx, int mes
 	}
 }
 
+#ifdef VKQUAKE
+extern cvar_t vk_gpu_skinning;	//FTESurf Patch 2487
+#endif
 static qboolean R_HL_UseGPUBones(const batch_t *b, const hlmodel_t *model)
 {
+#ifdef VKQUAKE
+	if (qrenderer == QR_VULKAN && !vk_gpu_skinning.ival)
+		return false;
+#endif
 	return b->shader->prog && (b->shader->prog->supportedpermutations & PERMUTATION_SKELETAL) &&
 		model->header->numbones < sh_config.max_gpu_bones && !b->ent->fatness;
 }

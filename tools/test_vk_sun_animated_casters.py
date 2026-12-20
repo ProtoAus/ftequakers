@@ -99,7 +99,21 @@ void R_GAlias_DrawBatch(batch_t *b)
 		b->vbo = &residentvbo;
 	}
 	if (b->ent == boned)
+	{	// P2487: a GPU-boned build: bind-pose positions, the pose in bones (translations 100, 200, 300, 400 along x)
+		static float bonepose[4 * 12];
+		static bone_vec4_t bonenums[3] = {{0, 0, 0, 0}, {1, 2, 0, 0}, {3, 0, 0, 0}};
+		static vec4_t boneweights[3] = {{1, 0, 0, 0}, {0.5f, 0.5f, 0, 0}, {1, 0, 0, 0}};
+		for (i = 0; i < 4; ++i)
+		{
+			memset(bonepose + 12 * i, 0, sizeof(float) * 12);
+			bonepose[12 * i + 0] = bonepose[12 * i + 5] = bonepose[12 * i + 10] = 1;
+			bonepose[12 * i + 3] = 100 * (i + 1);
+		}
 		buildmesh.numbones = 4;
+		buildmesh.bones = bonepose;
+		buildmesh.bonenums = bonenums;
+		buildmesh.boneweights = boneweights;
+	}
 	b->mesh = &buildlist;
 }
 // Streaming space: per-frame uploads, counted by type.
@@ -304,23 +318,33 @@ int main(void)
 	nsub = 0; builds = 0; memset(uploads, 0, sizeof(uploads)); poolused = 0;
 	lerped = &ents[0]; resident = &ents[3]; boned = &ents[2];
 	d = VKBE_SourceSunDrawMovers(out, n, origin, axes, 64);
-	assert(builds == 5 && d == 3);	// ent 1 broken, ent 2 boned: refused, never drawn; ent 3's two surfaces resident
+	assert(builds == 5 && d == 4);	// ent 1 broken: refused, never drawn; ent 2 GPU-boned: posed here; ent 3's two surfaces resident
 	assert(sub[0].e == &ents[0] && fabsf(sub[0].mesh->xyz_array[1][0] - 0.25f * 11) < 1e-5f &&
 		fabsf(sub[0].mesh->xyz_array[1][2] - (0.25f + 0.75f * 9)) < 1e-5f);
-	assert(sub[1].e == &ents[3] && sub[1].vbo->coord.vk.buff == (VkBuffer)(uintptr_t)0x11 && sub[1].vbo == &out[3].vbo &&
-		sub[2].e == &ents[3] && sub[2].vbo == &out[4].vbo);
-	assert(uploads[DB_VBO] == 2 && uploads[DB_EBO] == 1);	// only the blended surface uploads
+	// P2487: the bind pose (builds 3: x = 30 + vertex) posed by its bones, never drawn as the bind pose
+	assert(sub[1].e == &ents[2] && sub[1].vbo == &out[2].vbo && sub[1].mesh->xyz_array != scratchxyz && !sub[1].mesh->numbones);
+	assert(fabsf(sub[1].mesh->xyz_array[0][0] - (30 + 100)) < 1e-4f && fabsf(sub[1].mesh->xyz_array[1][0] - (31 + 250)) < 1e-4f &&
+		fabsf(sub[1].mesh->xyz_array[2][0] - (32 + 400)) < 1e-4f && sub[1].mesh->xyz_array[2][2] == 1);
+	assert(sub[2].e == &ents[3] && sub[2].vbo->coord.vk.buff == (VkBuffer)(uintptr_t)0x11 && sub[2].vbo == &out[3].vbo &&
+		sub[3].e == &ents[3] && sub[3].vbo == &out[4].vbo);
+	assert(uploads[DB_VBO] == 4 && uploads[DB_EBO] == 2);	// the blended and the posed surfaces upload
 	d = VKBE_SourceSunDrawMovers(out, n, origin, axes, 64);
-	assert(builds == 5 && d == 3);	// refusals are remembered for the frame too
-	puts("PASS: frame blend uploaded blended, resident frame copied, GPU bones and failed builds refused for the frame");
+	assert(builds == 5 && d == 4);	// one pose a frame; refusals are remembered for the frame too
+	puts("PASS: frame blend uploaded blended, resident frame copied, GPU bones posed once, failed builds refused for the frame");
 	return 0;
 }
 '''
 
 
+POSE_START = 'static void VKBE_PoseVertices('	# P2487: the CPU pose a GPU-boned caster takes
+POSE_END = '// vk_skinstats:'
+
+
 def main():
     assert VK.count(START) == 1 and VK.count(END) == 1
-    code = START + VK.split(START, 1)[1].split(END, 1)[0]
+    assert VK.count(POSE_START) == 1 and VK.count(POSE_END) == 1
+    code = (POSE_START + VK.split(POSE_START, 1)[1].split(POSE_END, 1)[0] +
+            START + VK.split(START, 1)[1].split(END, 1)[0])
     with TemporaryDirectory(prefix='vk-sun-animated-') as tmp:
         src = Path(tmp) / 'test.c'
         src.write_text(FIXTURE + code + TESTS)

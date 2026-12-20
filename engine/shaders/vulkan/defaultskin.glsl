@@ -1,7 +1,7 @@
 !!permu FULLBRIGHT
 !!permu UPPERLOWER
 //!!permu FRAMEBLEND
-//!!permu SKELETAL
+!!permu SKELETAL
 !!permu FOG
 !!permu BUMP
 !!permu REFLECTCUBEMASK
