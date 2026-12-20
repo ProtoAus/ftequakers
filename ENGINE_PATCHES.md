@@ -16,6 +16,60 @@
 
 **Verified.** surf_kvas, r_christmas 1, VK and GL at 1920x1080: the snow up close now shows drifts and grain, the far view fades into the old look, and VK and GL match with no seams. Cost with near snow filling the screen on Vulkan (RTX 2080 SUPER): 1.25 to 1.36 ms a frame (0.11 ms; three noise samples for the slope cost 0.14). tools/test_vk_*.py 13/13.
 
+## Patch 2530 — Bomb Surf's bomb glows through walls, round its shape (game only)
+
+**Problem.** Lex, 20 Dec: the bomb's 2D ring shows through walls; he wanted it like the Ice aura, round the model. The Ice aura's own pass composites one colour, tests its mask against the scene's depth (no wallhack, P1230) and skips frames without a wearer.
+
+**Change.** `Bomb_GlowPass` (cl_bomb.qc, after `Inv_GlowPass(TRUE)` in cl_main.qc): the same mask/half/blur/composite chain on its own key "b" (`Inv_GlowMats` takes a third key), the bomb's polygons drawn into an undepthed mask (`bomb_polysh`; its glows and fire left out), composited in the hunted side's ink. It replaces the on-screen ring when it draws (`hud_bomb_aura`).
+
+**Verified.** Linux GL rig (battle-1219-cc rig/a2.cfg): a blue outline round the bomb in a bot's hands; three VMs without warnings.
+
+## Patch 2529 — Team colours on the player models in Battle/Bomb Surf (game only)
+
+**Problem.** Lex, 20 Dec: players kept the colours they picked; both sides should wear red or blue.
+
+**Change.** Bodies, your own model, your doll and crash scenes take `.colormap = 1024 + row * 17` (the DP form pr_csqc.c reads past the player slots; Quake's red row 4, blue 13) through `Battle_Colormap`; `.btl_cmslot` keeps the owner for what read `.colormap` as a slot (cl_carry's `*held`, cl_stride's phases, the visor paint).
+
+**Verified.** Rig rig/u1.cfg: a green-shirted player turns blue on joining blue; bats still held.
+
+## Patch 2528 — Battle Surf and Bomb Surf lobbies play greatriver only (configs)
+
+**Change.** lobby11.cfg/lobby12.cfg rotations are `surf_greatriver_xtreme_v4` alone (Lex: "the only one that really works").
+
+## Patch 2527 — Baseballs stop on grates (game only)
+
+**Problem.** Lex, 20 Dec: the ball fell through the grate at greatriver's spawn. hl2_contents_remap loads Source grates as PLAYERCLIP|MONSTERCLIP, which a non-player trace ignores.
+
+**Change.** Ball traces use `BTL_BALLMASK` (solid, window, monster clip): the server ball's `hitcontentsmaski`, a client probe entity for the drawn flight. The monster bit leaves players' clips (surf maps' invisible walls) passable.
+
+## Patch 2526 — No body for a Battle Surf spectator; your own hitboxes in third person (game only)
+
+**Problem.** Lex: joining in third person he saw himself floating in place; `hitboxes` did not draw your own boxes in third person. A battle spectator is held where the body was, which can be a spawn above the floor (not reproduced in a rig); your own boxes read your pose-stream body, which is never drawn.
+
+**Change.** In battle `QP_SelfFrame` returns before posing your model while you are a spectator or out, and `Battle_BodyHidden` hides others' spectator bodies; `HB_Draw3D` draws yours from the predicted origin, duck and view yaw.
+
+**Verified.** Rig rig/u3.cfg: your boxes round your body in third person.
+
+## Patch 2525 — A hard landing makes you dizzy (game only)
+
+**Problem.** Lex: the fall that would kill in CS from full health should leave you dizzy.
+
+**Change.** `battle_falldizzy` (1000 u/s down: CS:S's fatal fall from 100 hp by Garry's Mod's fit of its damage, 0.2418 v - 141.75; about 625 units of drop at 800 gravity): the last airborne frame's `velocity_z` against the landing on a floor, not across a warp. Test command `battle fallme <speed>`.
+
+**Verified.** Rig rig/f1.cfg: 800 u/s nothing, 1300 u/s dizzy in place.
+
+## Patch 2524 — A bigger, brighter baseball with a trail (game only)
+
+**Change.** Baseballs drawn 1.2x and near fullbright; a faint short streak (`Battle_DrawTrail`) behind one faster than 500 u/s (Lex, 20 Dec).
+
+## Patch 2523 — Battle Surf board and HUD touch-ups (game only)
+
+**Problem.** Lex, 20 Dec: board text stretched, the board a touch too compact, the warm-up label off centre, the team picker excessive, the control hints unneeded, and ball knocks wanted on the board.
+
+**Change.** Every size is taken after the `Font_Set` it is drawn in (`Battle_Px`: `Font_Px` snaps to the current font's own sizes); bigger names, title and rows; a BALL column (`*bh`, players your balls made dizzy); the top bar measured in its own font; a compact picker; no mid-screen hints.
+
+**Verified.** 1080p rig shots (rig/u1.cfg, u3.cfg).
+
 ## Patch 2522 — The Ice aura covers what a wearer holds and wears (game only)
 
 **Problem.** Lex, 21 Dec: the Ice aura should go around the entire model, including the weapon (bats) and hats. Its mask pass (`Inv_GlowPass`, P1230) re-added only the queued bodies, while held items and hats are shared entities re-set for each body (`rm_prop`, `inv_santa_ent`, `xh_wear`) or polygons (`Stick_Draw`, `Inv_CrownAt`, `Inv_DunceAt`), so by the pass they held only the last body's state, or nothing.
@@ -80,6 +134,54 @@
 
 **Verified.** AddressSanitizer engine, surf_kvas: VK, GL, map load, VK, GL, map load, VK, GL, VK with r_christmas 1 and screenshots: no error, where the build without the font fix stopped with the heap-buffer-overflow at the first map load on GL (and the release crashed in 2 of 2 such runs). Stills after each switch look as before it; particle types at each shutdown are 98 again (95 once on GL, whose motes define three fewer looks), where they stayed at 38. Two QC review rounds and two engine rounds. Not covered: the Santa material made at world load (`Inv_SantaLoad`) comes back with the model's default skin until the next map.
 
+## Patch 2514 — The final knockout camera replays the second before it (game only)
+
+**Change.** While a round is live the client records, 30 times a second after the main renderscene, its own and the nearest drawn bodies (6 at most; skeletons copied into objects made once, 240 of the engine's 1024 at most), their bats, the balls and the bomb; at the round's end the inset plays the last 1.1 s on stand-ins, side on to the hitter and the victim, then the knocked-out body live. Camera eased (pivot, yaw, wall distance), drawn at up to 60 Hz (Lex, 20 Dec).
+
+**Verified.** Rig rig/r1.cfg: the batter's approach with the bat, then the live doll.
+
+## Patch 2513 — A missed toss lands where it meets the world; two balls a round (game only)
+
+**Problem.** A toss nobody hit fell on through the floor (its arc is anchored to the chest) and was let go inside or under the map.
+
+**Change.** The server drops it where its path meets the world (`Battle_BallThink`), the client runs the same drop at once (`Battle_LocalTossStep`) and hands over to the server's ball led by the ping; `battle_balls 2`. Review fixes: handover gaps, the ducked chest height, local balls cleared at a round's freeze.
+
+**Verified.** Rig rig/t1.cfg: drop at 0.70 s on both sides, handover 0-15 units off at 0 and 150 ms.
+
+## Patch 2512 — Hit capsules sized to the robot, seated when dizzy (game only)
+
+**Change.** `Stick_BodyAt`'s arms, trunk and legs widened to the drawn robot, a seated set for a grounded dizzy body (`Stick_Seated`), the broad phase 8 units past the hull; cl_hitbox.qc draws the same. All melee, every mode.
+
+**Verified.** Rig shots with `hitboxes` (rig/h4.cfg): standing and seated bodies inside their capsules.
+
+## Patch 2511 — A baseball knocks you on, not back (game only)
+
+**Change.** On the ground you sit where you were hit; in the air you keep your flight plus `battle_knock` (300) along the ball, return to the mover after 0.6 s (a held body touches no trigger) and sit again where you land; no swings while dizzy (Lex's answer, 20 Dec).
+
+**Verified.** Rig rig/k2.cfg (`battle ballme`): standing 0 movement, in the air knocked 300 u/s.
+
+## Patch 2510 — The final knockout camera draws the bats, smoothed (game only)
+
+**Change.** The inset adds each body's bat, hats and dizzy birds (`RM_ShowProp`, `QP_Items`, `Battle_BodyFx`, `RM_LooseDraw`) and renders at twice its size, shrunk (CSQC render targets take no MSAA; `hud_battle_inset_aa`).
+
+## Patch 2509 — No wall-crash ragdolls in Battle/Bomb Surf (game only)
+
+**Change.** The local crash detector, the remote one and the `QP_EV_CRASH` reader skip wall crashes when `btl_on`, and `Pose_QuakeCrash` sends none; bat knockouts and the bomb blast still launch.
+
+## Patch 2508 — A Counter-Strike style Battle Surf board and top bar (game only)
+
+**Change.** The TAB board sized from the screen (it filled 1080p): red over blue, a line a player with their picture, the score between; out players dark with a skull, also in the top bar, which shows every player's picture.
+
+## Patch 2507 — Solid Dunce cap and baseball, the Santa hat's pitch, two baseball looks (game only)
+
+**Problem.** The Dunce cap and baseball used the default polygon shader, which blends without depth writes: inside out, and drawn over a bat in front. The Santa hat negated `vectoangles`' pitch, which is already an entity's (`r_meshpitch -1`).
+
+**Change.** Opaque two-sided `$whiteimage` shaders (the blended one only while a body fades); the hat takes `vectoangles` as it is; `cl_baseball_style` 0 (lit, one closed seam) / 1 (flat).
+
+## Patch 2506 — No save menu in Battle/Bomb Surf (game only)
+
+**Change.** The save panel never opens and the save names (`+sl_hold`, `sl_save`...) do nothing when `btl_on`: no darkened screen, refusal text or mouse lag (Lex, 20 Dec).
+
 ## Patch 2505 — Water on brush entities shares the view's one capture (GL and Vulkan, client engine)
 
 **Problem.** Lex, 20 Dec (Battle Surf play test): "water reflections massive performance drain on surf_greatriver_xtreme_v4"; a player's click and mouse lag there eased with the water off. All of that map's water is on 30 func_water_analog entities (116 faces, 92 planes, rig/vbspwater.py), none on the world. Patch 879's per-view choice only weighed world water, so it chose nothing, and every entity water batch in the frustum -- on screen or not, behind walls, the downward `$bottommaterial` copies included -- rendered its own reflection and refraction: 88 pairs in one frame at the T spawn (`r_capturelog`). Default water (hl2_water -1 = 2) ran 14-62 fps at 1080p, MSAA 4, RTX 2080 SUPER, against 570-930 with hl2_water 0/4; Vulkan 46 against 1050. At those frame rates input waits on frames, which is the lag the player felt.
@@ -92,6 +194,12 @@
 **Verified.** Local server + client, 1920x1080, vid_multisample 4, RTX 2080 SUPER (rig battle-1219-cc rig/perf2505.sh, in-run alternation of hl2_water; avg fps / 1% / 0.1% tail). greatriver, OpenGL, default water: T spawn 34 -> 680-713 (1% 25 -> 269-416), mid spawn 24 -> 604-624, river 62 -> 826-829, CT above 14 -> 491-499; hl2_water 0 there 696-951. The same frames log one choice and "shared"/"kept" for every other water batch instead of 88 reflect + 88 refract renders. Vulkan, default water: T spawn 46 -> 581-591, mid spawn 30 -> 491-492, river 83-85 -> 575-591, CT above 18 -> 391-395 (hl2_water 0: 802-1171); its slide and canal pictures 0.19% and 0.36% apart (one screenshot per run, see below). Pictures against the old build (water in view: pool, canal, slide, under the pool): 0.00-0.22% of pixels more than 16 levels apart, the water's own animation; a first cut that shared the chosen pool plane's cut refraction drew the slide dark (13.9%). surf_rebel_resistance, _final11, _final3 (world water, already one shared pair): unchanged, default within noise of hl2_water 0.
 
 **Not done.** Reflections on water sharing another plane's capture are that plane's mirror (as P1386 already accepts for world walls and slopes). "Water on the bottom faces": none of the four maps has a downward water face in its BSP; greatriver's func_water_analog brushes carry `$bottommaterial` copies of their tops (drawn only from below, as authored) and 48 vertical water faces (the sides of its water volumes, drawn as authored); not changed. Vulkan rig traps (not fixed): after a `screenshot`, `r_frametime_dump` reports the recorder off for the rest of the session even with `r_frametime 1` set again, and every later screenshot repeats the first image.
+
+## Patch 2504 — Bomb hits and whacks take their swing from P2500's predicted swing (game only)
+
+**Change.** The shown bomb hit and baseball whack start from `wp_swingat` (the swing the bat draws), a Battle Surf right-click swing with no toss up is predicted, a taken-back swing takes its shown hit with it, and your own just-sent bomb is not shown hit again (server HB_SW_OWN).
+
+**Verified.** Rigs battle-1219-cc rig/p3.cfg, w1.cfg, w2.cfg at 0-500 ms.
 
 ## Patch 2503 — Vulkan prepares masked props' sun shadow pipelines at load (client engine)
 
@@ -129,6 +237,12 @@
 **Change.** `WP_SwingInputFrame` (CSQC_Input_Frame) starts all three on the command that carries the click, under the server's own gates (cooldown, draw delay, run timer, crash camera; a Battle Surf right click stays the server's). The echo is taken as that swing; no echo within ping + 0.25 s takes it back. `cl_predict_swing 0` waits for the echo; the lag-compensation report is sent either way. `wp_swingat`/`wp_swingalt` are shared for Battle/Bomb Surf.
 
 **Verified.** As P2501; the predicted swing starts on the click frame in every arm run (developer 2 "predicted swing" line beside the server's echo).
+
+## Patch 2497/2498 — Bomb Surf and baseballs at real ping (game only)
+
+**Change.** The bomb server judges a swing against where the swinger saw the bomb (full-ping rewind and grace up to ~600 ms); the client shows its own hit at once and runs the server's flight ahead by its round trip (`Bomb_SimAdvance`/`Bomb_SimReseed`); the toss draws from the right click and a timed whack flies at once (`Battle_BallRun`). Shipped in 0.2.2.
+
+**Verified.** Rigs battle-1219-cc rig/p3.cfg and w1.cfg (sv_minping 0/300/500): returns 10-17/0 blown by a return, whacks 3/3.
 
 ## Patch 2496 — Vulkan sun shadows from solid props off camera (hl2 plugin)
 
