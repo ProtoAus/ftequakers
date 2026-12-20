@@ -455,11 +455,12 @@ static void R_DrawPortal(batch_t *batch, batch_t **blist, batch_t *depthmasklist
 
 // Only the latest contents of each shared water target can be reused.
 #ifdef GLQUAKE
-void R_SourceWaterViewBegin(batch_t **worldbatches);
+void R_SourceWaterViewBegin(batch_t **worldbatches, batch_t **entbatches);
 void R_SourceWaterViewEnd(void);
 qboolean R_SourceRefractIntoAir(const refdef_t *outer, const batch_t *batch, int portaltype, const plane_t *clip);
 qboolean R_SourceWaterViewBatch(batch_t *batch, batch_t **capture, shader_t **shader, unsigned int *need);
 qboolean R_SourceWaterLodCheap(const batch_t *batch);
+qboolean R_SourceWaterViewMulti(void);	//P2505
 static qboolean sourcewaterview;
 static unsigned int sourcewaterheld;
 
@@ -10955,7 +10956,12 @@ static void R_DrawPortal(batch_t *batch, batch_t **blist, batch_t *depthmasklist
 	}
 */	//fixme: we can probably scissor a smaller frusum
 	R_SetFrustum (r_refdef.m_projection_std, vmat);
+#ifdef GLQUAKE
+	//FTESurf Patch 2505: a shared refraction serving water on several planes is not cut at its own (gl_backend.c wv->multi)
+	if (r_refdef.frustum_numplanes < MAXFRUSTUMPLANES && !(sharedwater && (portaltype == 2 || portaltype == 3) && R_SourceWaterViewMulti()))
+#else
 	if (r_refdef.frustum_numplanes < MAXFRUSTUMPLANES)
+#endif
 	{
 		extern int SignbitsForPlane (mplane_t *out);
 		mplane_t fp;
@@ -13303,7 +13309,7 @@ void VKBE_DrawWorld (batch_t **worldbatches)
 #ifdef GLQUAKE
 		if (!r_refdef.recurse && worldbatches && cl.worldmodel && cl.worldmodel->fromgame == fg_new)
 		{
-			R_SourceWaterViewBegin(worldbatches);
+			R_SourceWaterViewBegin(worldbatches, batches);	//P2505: entity water joins the choice
 			sourcewaterview = true;
 		}
 #endif

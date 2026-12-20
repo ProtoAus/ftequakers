@@ -7842,6 +7842,7 @@ static int be_watercapture;
 extern cvar_t r_capturelog;
 extern int r_topviews;
 extern qboolean r_capturemergevis;
+extern qboolean r_capturenoclip;	//P2505: GLR_DrawPortal's next refraction skips the plane's cut
 qboolean GLR_BatchPlane(batch_t *batch, plane_t *out);
 static qboolean GLBE_CaptureLogging(void)
 {
@@ -7905,6 +7906,7 @@ typedef struct
 	unsigned int maxomesh;
 	plane_t heldplane;		//what this level's capture targets hold now, and which kinds
 	unsigned int helddone;
+	qboolean multi;			//P2505: entity water on screen, and on-screen water on another plane than the chosen
 } bewaterview_t;
 static bewaterview_t be_waterview[R_MAX_RECURSE];
 static plane_t be_waterlast[MAX_SPLITS];	//each seat's world-drawing top-level view's last choice (hysteresis)
@@ -8006,6 +8008,34 @@ static qboolean GLBE_WaterEntityShares(const batch_t *b, const shader_t *s)
 {
 	return r_waterwalls.ival && r_waterviews.ival == 1 && b->ent != &r_worldentity && (s->flags & SHADER_HASREFRACTDEPTH) &&
 		!(s->flags & (SHADER_NODRAW|SHADER_HASPORTAL|SHADER_HASRIPPLEMAP));
+}
+//FTESurf Patch 2505: a brush entity's mesh is in its model's space (vbsp stores func_water_analog about its origin):
+//the choice and the on-screen test read a scratch copy through the entity's matrix. One at a time, overwritten by the next.
+static mesh_t be_wentmesh;
+static vecV_t *be_wentxyz;
+static int be_wentmax;
+static const mesh_t *GLBE_WaterWorldMesh(const batch_t *b, const mesh_t *mesh)
+{
+	const entity_t *e = b->ent;
+	int v;
+	if (!e || e == &r_worldentity || !mesh || !mesh->xyz_array)
+		return mesh;
+	if (mesh->numvertexes > be_wentmax)
+	{
+		be_wentmax = mesh->numvertexes + 64;
+		be_wentxyz = BZ_Realloc(be_wentxyz, be_wentmax * sizeof(*be_wentxyz));
+	}
+	for (v = 0; v < mesh->numvertexes; v++)
+	{
+		const float *x = mesh->xyz_array[v];
+		memcpy(be_wentxyz[v], x, sizeof(*be_wentxyz));
+		be_wentxyz[v][0] = x[0]*e->axis[0][0] + x[1]*e->axis[1][0] + x[2]*e->axis[2][0] + e->origin[0];
+		be_wentxyz[v][1] = x[0]*e->axis[0][1] + x[1]*e->axis[1][1] + x[2]*e->axis[2][1] + e->origin[1];
+		be_wentxyz[v][2] = x[0]*e->axis[0][2] + x[1]*e->axis[1][2] + x[2]*e->axis[2][2] + e->origin[2];
+	}
+	be_wentmesh = *mesh;
+	be_wentmesh.xyz_array = be_wentxyz;
+	return &be_wentmesh;
 }
 static void GLBE_MeshBox(const mesh_t *mesh, vec3_t lo, vec3_t hi)
 {
@@ -8226,7 +8256,7 @@ static qboolean GLBE_WaterOnScreen(const batch_t *b)
 	vec3_t lo, hi, c;
 	for (m = b->firstmesh; m < b->meshes; m++)
 	{
-		const mesh_t *mesh = b->mesh[m];
+		const mesh_t *mesh = GLBE_WaterWorldMesh(b, b->mesh[m]);	//P2505
 		if (!mesh || !mesh->xyz_array || mesh->numvertexes < 3)
 			continue;
 		GLBE_MeshBox(mesh, lo, hi);
@@ -8291,7 +8321,7 @@ static float GLBE_WaterWeigh(batch_t *b, const plane_t *p, bewaterplane_t *slot)
 	int t;
 	for (m = b->firstmesh; m < b->meshes; m++)
 	{
-		mesh_t *mesh = b->mesh[m];
+		const mesh_t *mesh = GLBE_WaterWorldMesh(b, b->mesh[m]);	//P2505
 		vec3_t lo, hi, c;
 		if (!mesh || !mesh->xyz_array || mesh->numvertexes < 3)
 			continue;
@@ -8378,9 +8408,45 @@ static void GLBE_WaterGather(bewaterview_t *wv, batch_t *first, const plane_t *p
 //before this view submits anything: pick its water
 extern qboolean r_voidcleared;	//FTESurf Patch 1627: gl_rmain.c R_Clear, the primary view's overview clear
 static qboolean be_voidoverview;	//FTESurf Patch 1627: the primary view is the void overview; no water captures
-static void GLBE_WaterViewsBegin(batch_t **worldbatches)
+//FTESurf Patch 2505: world water, or a brush entity's (faces in its model's space, GLBE_WaterWorldMesh), with no face on
+//screen: no capture and nothing to draw. Other entities' water keeps drawing as before.
+static qboolean GLBE_WaterOffScreen(const batch_t *b)
+{
+	if (b->ent != &r_worldentity && (!b->ent || !b->ent->model || b->ent->model->type != mod_brush))
+		return false;
+	return !GLBE_WaterOnScreen(b);
+}
+//FTESurf Patch 2505: this view's brush-entity Water that shares the chosen pair (GLBE_WaterEntityShares), from the
+//entity batch lists BE_GenModelBatches filled before the choice. Without them a map whose water is all func_water_analog
+//(surf_greatriver_xtreme_v4: 30 entities, 92 planes) chose nothing, and every entity water batch in the frustum, on screen
+//or not, captured its own reflection and refraction: 88 pairs a frame at the T spawn, 14-62 fps against 640-850.
+static batch_t **be_waterent;
+static unsigned int be_waterentn, be_waterentmax;
+static void GLBE_WaterEntsList(batch_t **entbatches)
+{
+	int i;
+	batch_t *b;
+	be_waterentn = 0;
+	if (!entbatches)
+		return;
+	for (i = 0; i < SHADER_SORT_COUNT; i++)
+		for (b = entbatches[i]; b; b = b->next)
+		{
+			if (!b->ent || b->ent == &r_worldentity || !b->ent->model || b->ent->model->type != mod_brush ||
+				!b->shader || !b->mesh || b->meshes <= b->firstmesh || b->buildmeshes || !GLBE_WaterEntityShares(b, b->shader))
+				continue;
+			if (be_waterentn == be_waterentmax)
+			{
+				be_waterentmax = be_waterentmax * 2 + 16;
+				be_waterent = BZ_Realloc(be_waterent, be_waterentmax * sizeof(*be_waterent));
+			}
+			be_waterent[be_waterentn++] = b;
+		}
+}
+static void GLBE_WaterViewsBegin(batch_t **worldbatches, batch_t **entbatches)
 {
 	int level = r_refdef.recurse, n = 0, s, t, best, hidden = -1, kept = 0, seat = 0, pass;
+	qboolean entseen = false;	//P2505: some entity Water weighed on screen
 	unsigned int c;
 	bewaterview_t *wv;
 	batch_t *b;
@@ -8394,6 +8460,7 @@ static void GLBE_WaterViewsBegin(batch_t **worldbatches)
 	wv->chosen = NULL;
 	wv->need = wv->needall = 0;
 	wv->helddone = 0;
+	wv->multi = false;
 	if (r_refdef.playerview && r_refdef.playerview >= cl.playerview && r_refdef.playerview < cl.playerview + MAX_SPLITS)
 		seat = r_refdef.playerview - cl.playerview;
 	if (!level)
@@ -8415,6 +8482,7 @@ static void GLBE_WaterViewsBegin(batch_t **worldbatches)
 	VectorCopy(r_refdef.vieworg, wv->eye);
 	wv->worldbatches = worldbatches;
 	GLBE_WaterCandsUpdate(worldbatches);	//Patch 1905
+	GLBE_WaterEntsList(entbatches);	//Patch 2505
 	//each view's own eye (r_viewcontents is the top-level one's): a portal's far camera, a sky room's
 	wv->under = cl.worldmodel && cl.worldmodel->funcs.PointContents &&
 		(cl.worldmodel->funcs.PointContents(cl.worldmodel, NULL, r_refdef.vieworg) & (FTECONTENTS_WATER|FTECONTENTS_SLIME|FTECONTENTS_LAVA));
@@ -8423,13 +8491,23 @@ static void GLBE_WaterViewsBegin(batch_t **worldbatches)
 	for (best = -1, pass = 0; pass < 2; pass++)
 	{
 		int first = n, pbest = -1, phidden = -1;
-		if (pass && (!r_waterwalls.ival || r_waterviews.ival != 1 || (best >= 0 && GLBE_WaterPlaneSeen(&planes[best]))))
+		qboolean detect = false;
+		if (pass && (!r_waterwalls.ival || r_waterviews.ival != 1))
 			break;
-		for (c = 0; c < be_watercands.n; c++)
+		if (pass && best >= 0 && GLBE_WaterPlaneSeen(&planes[best]))
+		{	//P2505: chosen; with entity water about its other water is still weighed, only for wv->multi
+			if (!be_waterentn)
+				break;
+			detect = true;
+		}
+		for (c = 0; c < be_watercands.n + be_waterentn; c++)
 			{
 				qboolean facing;
-				b = be_watercands.list[c];
-				if (!GLBE_WaterCandidate(b) || GLBE_WaterLodCheap(b) || !GLR_BatchPlane(b, &p))
+				if (c >= be_watercands.n)
+					b = be_waterent[c - be_watercands.n];	//P2505: entity Water, world-space plane and faces
+				else if (!GLBE_WaterCandidate(b = be_watercands.list[c]) || GLBE_WaterLodCheap(b))
+					continue;
+				if (!GLR_BatchPlane(b, &p))
 					continue;
 				facing = GLBE_WaterFacesEye(&p, wv->under);
 				if (pass ? (facing || !GLBE_WaterOtherShares(b->shader, &p)) : !facing)
@@ -8452,8 +8530,12 @@ static void GLBE_WaterViewsBegin(batch_t **worldbatches)
 				{
 					planes[s].w += w;
 					wv->needall |= b->shader->flags & BE_WATERKINDS;	//only on-screen water asks
+					if (c >= be_watercands.n)
+						entseen = true;
 				}
 			}
+		if (detect)
+			break;
 		//the heaviest plane whose water the eye can see past the world's solids (Source picks the eye's fog
 		//volume engine-side; vvis only flags it, vvis.cpp:803-860): a pool behind a wall must not set every
 		//other water's mirror plane. None seen: the heaviest anyway, level water before the rest.
@@ -8503,16 +8585,40 @@ static void GLBE_WaterViewsBegin(batch_t **worldbatches)
 	}
 	if (best < 0)
 		return;
+	//P2505: a capture that serves on-screen water on other planes (a func_water_analog slide beside a pool) renders its
+	//refraction without the plane's cut (GLR_DrawPortal r_capturenoclip): cut at the chosen plane, the ramp under a
+	//sloped sheet above it was culled and the slide drew dark. The shader's refraction depth already takes content
+	//nearer than the surface as at the surface. Reflections keep their plane.
+	if (entseen)
+		for (s = 0; s < n; s++)
+			if (s != best && planes[s].w != 0 && !GLBE_WaterSamePlane(&planes[s].p, &planes[best].p))
+			{
+				wv->multi = true;
+				break;
+			}
 	slot = &planes[best];
 	if (GLBE_CaptureLogging())
-		Con_Printf("[capture]  level %i choose %.3f %.3f %.3f %.2f weight %g%s%s of %i planes%s\n", level,
+		Con_Printf("[capture]  level %i choose %.3f %.3f %.3f %.2f weight %g%s%s%s of %i planes%s\n", level,
 			slot->p.normal[0], slot->p.normal[1], slot->p.normal[2], slot->p.dist, fabs(slot->w),
-			kept ? " (kept)" : "", wv->under ? " (under water)" : "", n,
+			kept ? " (kept)" : "", wv->under ? " (under water)" : "", wv->multi ? " (refraction uncut: P2505)" : "", n,
 			hidden >= 0 ? va(", hidden %.3f %.3f %.3f %.2f weight %g", planes[hidden].p.normal[0], planes[hidden].p.normal[1],
 				planes[hidden].p.normal[2], planes[hidden].p.dist, fabs(planes[hidden].w)) : "");
 	wv->chosen = slot->b;
 	wv->plane = slot->p;
-	GLBE_WaterGather(wv, slot->b, &slot->p, r_waterviews.ival == 1, &wv->combined, &wv->mesh, &wv->maxmesh, &wv->need);
+	if (slot->b->ent != &r_worldentity)
+	{	//P2505: an entity's water is captured from its own batch (its meshes are in its model's space)
+		wv->combined = *slot->b;
+		wv->combined.next = NULL;
+		wv->need = slot->b->shader->flags & BE_WATERKINDS;
+	}
+	else
+		GLBE_WaterGather(wv, slot->b, &slot->p, r_waterviews.ival == 1, &wv->combined, &wv->mesh, &wv->maxmesh, &wv->need);
+}
+//P2505: this level's shared capture serves water on more than one plane (wv->multi)
+static qboolean GLBE_WaterNoClip(const batch_t *cb)
+{
+	int l = r_refdef.recurse;
+	return l < R_MAX_RECURSE && be_waterview[l].chosen && cb == &be_waterview[l].combined && be_waterview[l].multi;
 }
 //the end of the view that chose: nothing after it may share its targets
 static void GLBE_WaterViewsEnd(void)
@@ -8527,14 +8633,20 @@ static void GLBE_WaterViewsEnd(void)
 #ifdef VKQUAKE
 // The Source water choice is CPU-only. Vulkan records its own captures and
 // never consumes the GL backend's targets or inter-frame capture state.
-void R_SourceWaterViewBegin(batch_t **worldbatches)
+void R_SourceWaterViewBegin(batch_t **worldbatches, batch_t **entbatches)
 {
-	GLBE_WaterViewsBegin(worldbatches);
+	GLBE_WaterViewsBegin(worldbatches, entbatches);
 }
 
 void R_SourceWaterViewEnd(void)
 {
 	GLBE_WaterViewsEnd();
+}
+
+// P2505: the top-level shared capture serves water on more than one plane: its refraction is not cut at the plane.
+qboolean R_SourceWaterViewMulti(void)
+{
+	return be_waterview[0].chosen && be_waterview[0].multi;
 }
 
 // CPU-only; use the same visibility and distance predicate when deciding
@@ -8554,7 +8666,7 @@ qboolean R_SourceWaterViewBatch(batch_t *batch, batch_t **capture, shader_t **sh
 	if (r_waterviews.ival != 1 || r_refdef.recurse || !(s->flags & SHADER_HASREFRACTDEPTH) ||
 		(!GLBE_WaterCandidate(batch) && !GLBE_WaterEntityShares(batch, s)))
 		return true;
-	if (world && (be_voidoverview || !GLBE_WaterOnScreen(batch)))
+	if ((world && be_voidoverview) || GLBE_WaterOffScreen(batch))	//P2505: a brush entity's off screen draws nothing either
 		return false;
 	if (wv->chosen && (wv->chosen->shader->flags & SHADER_HASREFRACTDEPTH) && VectorCompare(wv->eye, r_refdef.vieworg) &&
 		(!world || (GLR_BatchPlane(batch, &p) && (GLBE_WaterFacesEye(&p, wv->under) || GLBE_WaterOtherShares(s, &p)))))
@@ -8879,8 +8991,9 @@ static qboolean GLBE_GenerateBatchTextures(batch_t *batch, shader_t *bs)
 		unsigned int need;
 		qboolean chosenplane;
 		qboolean world = batch->ent == &r_worldentity;
-		//nothing of it on screen (the walk lists a node's off-screen faces): no capture, nothing to draw
-		if (world && !GLBE_WaterOnScreen(batch))
+		//nothing of it on screen (the walk lists a node's off-screen faces; an entity's whole box passed the frustum,
+		//not its faces -- P2505): no capture, nothing to draw
+		if (GLBE_WaterOffScreen(batch))
 			return false;
 		if (wv->chosen && VectorCompare(wv->eye, r_refdef.vieworg) &&
 			(!world || (GLR_BatchPlane(batch, &p) && (GLBE_WaterFacesEye(&p, wv->under) || GLBE_WaterOtherShares(bs, &p)))))
@@ -9111,7 +9224,9 @@ static qboolean GLBE_GenerateBatchTextures(batch_t *batch, shader_t *bs)
 				else	//Patch 1719 review: the depth target now belongs to an older render than the colour beside it
 					be_capstamp[r_refdef.recurse][BE_CAPDEPTH] = 0;
 				be_watercapture++;
+				r_capturenoclip = GLBE_WaterNoClip(cb);	//P2505
 				GLR_DrawPortal(cb, cl.worldmodel->batches, NULL, ((cf & SHADER_HASREFRACTDEPTH)?3:2));	//fixme
+				r_capturenoclip = false;
 				be_watercapture--;
 			}
 			GLBE_FBO_Pop(oldfbo);
@@ -9124,7 +9239,9 @@ static qboolean GLBE_GenerateBatchTextures(batch_t *batch, shader_t *bs)
 		{
 			GLBE_CaptureLog(batch, cs, "refractcopy", cb);	//writes no target: no stamp
 			be_watercapture++;	//a portal never gets here: it forces the FBO branch
+			r_capturenoclip = GLBE_WaterNoClip(cb);	//P2505
 			GLR_DrawPortal(cb, cl.worldmodel->batches, NULL, 3);
+			r_capturenoclip = false;
 			be_watercapture--;
 		}
 	}
@@ -14271,7 +14388,7 @@ void GLBE_DrawWorld (batch_t **worldbatches)
 //		shaderstate.updatetime = cl.servertime;
 
 	GLBE_UpdateLightmaps();
-	GLBE_WaterViewsBegin(worldbatches);	//FTESurf Patch 879
+	GLBE_WaterViewsBegin(worldbatches, batches);	//FTESurf Patch 879, 2505
 	if (worldbatches)
 	{
 		//FTESurf Patch 868: a water capture shows the 2D skybox, not the 3D sky (r_waterskyroom), as

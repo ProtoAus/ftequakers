@@ -1773,6 +1773,7 @@ static qboolean GLR_PortalPlane(batch_t *batch, plane_t *out, mesh_t **outmesh)
 	return true;
 }
 qboolean r_capturemergevis;	//FTESurf Patch 879: GLR_DrawPortal's batch is a shared capture's (many meshes, maybe heights)
+qboolean r_capturenoclip;	//FTESurf Patch 2505: this refraction serves water on several planes: no cut at its own (gl_backend.c)
 qboolean GLR_BatchPlane(batch_t *batch, plane_t *out)	//FTESurf Patch 879: the plane a capture of this batch uses
 {
 	return GLR_PortalPlane(batch, out, NULL);
@@ -2349,6 +2350,8 @@ qboolean GLR_DrawPortal(batch_t *batch, batch_t **blist, batch_t *depthmasklist[
 	pvsbuffer_t newvis;
 	float ivmat[16], trmat[16];
 	qboolean seamless = false;	//FTESurf Patch 2151: a door's far view, seen only through the door
+	qboolean noclip = r_capturenoclip && (portaltype == 2 || portaltype == 3);	//FTESurf Patch 2505: read once, so a view
+	r_capturenoclip = false;	//nested in this one keeps its own cut
 
 	if (!GLR_PortalPlane(batch, &plane, &mesh))
 		return false;
@@ -2690,7 +2693,7 @@ qboolean GLR_DrawPortal(batch_t *batch, batch_t **blist, batch_t *depthmasklist[
 	R_SetFrustum (r_refdef.m_projection_std, vmat);
 	if (seamless)
 		R_PortalApertureFrustum(batch, &oldrefdef, vmat);	//FTESurf Patch 2151
-	if (r_refdef.frustum_numplanes < MAXFRUSTUMPLANES)
+	if (r_refdef.frustum_numplanes < MAXFRUSTUMPLANES && !noclip)
 	{
 		extern int SignbitsForPlane (mplane_t *out);
 		mplane_t fp;
