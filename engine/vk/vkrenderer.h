@@ -461,7 +461,8 @@ extern struct vulkaninfo_s
 #define RP_ATTACHMENTS_READY (1u<<6)	// clear after explicit image barriers; depth-only also keeps attachment layout
 #define RP_RGBA8		(1u<<7)	// R8G8B8A8_UNORM colour, whatever the backbuffer is
 #define RP_R32F			(1u<<8)	// FTESurf Patch 2489: R32_SFLOAT colour (r_scenedepth's multisampled depth, VK_SceneDepthResolve)
-	VkRenderPass renderpass[1u<<9];
+#define RP_LOADDEPTH	(1u<<9)	// FTESurf Patch 2502: RP_DEPTHONLY that loads its depth (the sun atlas over copied kept world cells)
+	VkRenderPass renderpass[1u<<10];
 	VkSwapchainKHR swapchain;
 	uint32_t bufferidx;
 

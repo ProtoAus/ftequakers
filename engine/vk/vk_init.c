@@ -59,7 +59,8 @@ void VK_RegisterVulkanCvars(void)
 		Cvar_Register(&vk_source_world_warm_threads, VKRENDEREROPTIONS);
 		Cvar_Register(&vk_source_world_warm_late, VKRENDEREROPTIONS);	//FTESurf Patch 2479
 		{
-			extern cvar_t vk_gpu_skinning;
+			extern cvar_t vk_gpu_skinning, vk_source_sun_kept;
+			Cvar_Register(&vk_source_sun_kept, VKRENDEREROPTIONS);	//FTESurf Patch 2502
 			extern void VKBE_SkinStats_f(void);
 			Cvar_Register(&vk_gpu_skinning, VKRENDEREROPTIONS);	//FTESurf Patch 2487
 			Cmd_AddCommandD("vk_skinstats", VKBE_SkinStats_f, "Vulkan skeletal draws posed on the GPU and on the CPU since the last call.");
@@ -5874,7 +5875,7 @@ VkResult VK_TryGetRenderPass(int pass, VkRenderPass *handle)
 		attachments[depth_reference.attachment].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
 		break;
 	case RP_DEPTHONLY:
-		attachments[depth_reference.attachment].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+		attachments[depth_reference.attachment].loadOp = (pass & RP_LOADDEPTH) ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR;
 		// Keep the pass compatible with the stock depth pipeline. The Source
 		// diagnostic takes explicit ownership of both layout transitions.
 		if (!(pass & RP_ATTACHMENTS_READY))

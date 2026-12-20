@@ -1,5 +1,16 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2502 — Vulkan sun shadows keep the map's depth between frames (client engine)
+
+**Problem.** Lex, 20 Dec (the Vulkan list, item 3). OpenGL keeps the static world's depth in the far sun cascades between frames (`r_shadows_staticworld`, P1885); Vulkan cleared its sun atlas and drew the world's chunks into all four cells every frame. On bhop_canals the world's sun casting cost 0.13-0.51 ms a frame depending on the spot, ~0.23 ms on average (`r_shadows_worldcast 0` against 1, paused holds).
+
+**Change.** GL's design on Vulkan (vk_backend.c `vk_sun_kept`, `VKBE_SunKeptWindow`, `VKBE_SunKeptDraw`):
+- Each cascade from `r_shadows_staticworld_first` (1) keeps a depth map `r_shadows_staticworld` (192) texels wider on every side, drawn from an anchor with the same chunk selection and draws as a cell (about 22 MB each at the default 4096 atlas). A cascade's box only moves by whole texels (R_SnapShadowOrigin), so each frame the window under this frame's box is copied into the cell (`vkCmdCopyImage` after a transfer clear of the atlas, which gains TRANSFER_DST; the atlas pass then loads it, new `RP_LOADDEPTH`), and only what is not static world is drawn over it: props, players, movers, masked world cutouts and visible world the chunks do not cover.
+- The cell keeps the anchor's depth centre along the sun, so the copied depths are exact; its lookup matrix is built from that same centre.
+- Drawn again when the window would leave the kept map, the eye has moved `r_shadows_staticworld_drift` (1/16) of the depth range along the sun, the sun, cell size or world changed, or `r_shadows_staticworld_age` (5 s) passed; at most one a frame (the others draw their world as before that frame). A map the larger box could not hold completely is not used. GL's cvars are read; `vk_source_sun_kept 0` switches it off. `developer 2` reports the kept cells and redraws.
+
+**Verified.** bhop_canals, seven stills with `vk_source_sun_kept` 1 against 0: 0.00% of pixels apart (mean difference 0.25 levels at most); `developer 2` showed cascades 1-3 kept (`0xe`) with 0-5 kept maps redrawn a second. Six paused spots twice: 13.63/13.74 ms of frame time summed with it, 14.36/14.54 without (about 5% less). tools/test_vk_sun_animated_casters.py follows the moved function boundary.
+
 ## Patch 2496 — Vulkan sun shadows from solid props off camera (hl2 plugin)
 
 **Problem.** Lex, 20 Dec (the Vulkan list, item 6). A Source prop the view rejects (behind the camera, out of the PVS) still throws its sun shadow into view as a shadow-only entity (P1766). On Vulkan the plugin listed only props with a masked depth material (`VBSP_ShadowCard`), so solid ones -- driftwood, rocks, railings behind you -- cast nothing on Vulkan while OpenGL drew their shadows.

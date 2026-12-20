@@ -16,7 +16,7 @@ ENGINE = ROOT / 'engine'
 VK = (ENGINE / 'vk/vk_backend.c').read_text()
 CC = shlex.split(os.environ.get('CC', 'cc'))
 START = "// FTESurf Patch 2463: GL's sun casts every alias model"
-END = 'static qboolean VKBE_RecordSourceSun('
+END = '/*FTESurf Patch 2502: GL\'s r_shadows_staticworld'	# the kept world map (P2502) comes before VKBE_RecordSourceSun
 
 FIXTURE = r'''
 #define _GNU_SOURCE

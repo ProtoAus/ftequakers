@@ -2255,6 +2255,7 @@ void VKBE_ShutdownFramePools(struct vkframe *frame)
 
 #ifdef RTLIGHTS
 static void VKBE_ClearSourceBatchCache(void);
+static void VKBE_ShutdownSunKept(void);	//FTESurf Patch 2502
 #endif
 
 static void VKBE_RT2D_Shutdown(void);
@@ -2275,6 +2276,7 @@ void VKBE_Shutdown(void)
 #ifdef RTLIGHTS
 	VKBE_ClearSourceBatchCache();
 	VKBE_ClearSourceSunWorld();
+	VKBE_ShutdownSunKept();	//FTESurf Patch 2502
 	memset(vk_sun_props, 0, sizeof(vk_sun_props));
 	Sh_Shutdown();
 #endif
@@ -11854,7 +11856,8 @@ static struct vk_source_sun_atlas *VKBE_GetSourceSunAtlas(unsigned int size)
 	image.mipLevels = image.arrayLayers = 1;
 	image.samples = VK_SAMPLE_COUNT_1_BIT;
 	image.tiling = VK_IMAGE_TILING_OPTIMAL;
-	image.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+	// P2502: a transfer target too: cleared and given kept world windows by copy
+	image.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 	image.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 	image.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 	if (vkGetPhysicalDeviceImageFormatProperties(vk.gpu, image.format, image.imageType, image.tiling,
@@ -11890,6 +11893,7 @@ static struct vk_source_sun_atlas *VKBE_GetSourceSunAtlas(unsigned int size)
 	if (!framebuffer.renderPass || vkCreateFramebuffer(vk.device, &framebuffer, vkallocationcb, &atlas->framebuffer) != VK_SUCCESS)
 		goto fail;
 	atlas->texture.vkimage = &atlas->image;
+	atlas->image.usage = image.usage;	// P2502: the kept world path checks for TRANSFER_DST
 	DebugSetName(VK_OBJECT_TYPE_IMAGE, (uint64_t)atlas->image.image, "Source sun diagnostic atlas");
 	return atlas;
 
@@ -12458,6 +12462,214 @@ static float VKBE_SourceSunReach(void)
 	return VKBE_SourceSunSetting("r_shadows_cascade_dist", 2048, 64, 8192);
 #endif
 }
+/*FTESurf Patch 2502: GL's r_shadows_staticworld (P1885) on Vulkan. The world's sun chunks are static and a cascade's box
+  only moves by whole texels (R_SnapShadowOrigin snaps its centre to the cell's texel lattice), so this frame's world depth
+  in a cell is a window of a larger map drawn earlier. Each cascade from r_shadows_staticworld_first keeps one,
+  r_shadows_staticworld texels wider on every side, drawn from an anchor; each frame the window under this frame's box is
+  copied into the atlas cell and only what is not static world -- props, players, movers, cutouts, world the chunks do not
+  cover -- is drawn over it. The cell keeps the anchor's depth centre along the sun, so the copied depths are exact, and
+  its lookup matrix is built from that same centre. Drawn again when the window would leave the kept map, the eye has
+  moved r_shadows_staticworld_drift of the depth range along the sun, the sun, size or world changed, or
+  r_shadows_staticworld_age seconds passed; at most one a frame (the others draw their world as before that frame).*/
+cvar_t vk_source_sun_kept = CVARD("vk_source_sun_kept", "1", "Speed-up that reuses the map's sun shadows between frames on Vulkan, as OpenGL's r_shadows_staticworld. 0 off.");
+struct vk_sun_kept
+{
+	qboolean valid;
+	unsigned int generation;	// vk_sun_world.generation drawn from
+	unsigned int side, margin, imagesize;
+	float radius, halfdepth;
+	qboolean clampdepth;
+	vec3_t sundir, anchor;
+	double time;
+	int count;
+	const struct vk_sun_world_chunk *selected[VK_SUN_WORLD_MAX_DRAWS];
+	vk_image_t image;
+	VkDeviceMemory memory;
+	VkFramebuffer framebuffer;
+};
+static struct vk_sun_kept vk_sun_kept[R_SUN_MAX_CASCADES];
+
+static void VKBE_DestroySunKept(struct vk_sun_kept *k)
+{
+	if (k->framebuffer)
+		vkDestroyFramebuffer(vk.device, k->framebuffer, vkallocationcb);
+	if (k->image.view)
+		vkDestroyImageView(vk.device, k->image.view, vkallocationcb);
+	if (k->image.image)
+		vkDestroyImage(vk.device, k->image.image, vkallocationcb);
+	if (k->memory)
+		vkFreeMemory(vk.device, k->memory, vkallocationcb);
+	memset(k, 0, sizeof(*k));
+}
+static void VKBE_ShutdownSunKept(void)
+{
+	unsigned int i;
+	if (!vk.device)
+		return;
+	for (i = 0; i < countof(vk_sun_kept); ++i)
+		if (vk_sun_kept[i].image.image)
+		{
+			vkDeviceWaitIdle(vk.device);
+			break;
+		}
+	for (i = 0; i < countof(vk_sun_kept); ++i)
+		VKBE_DestroySunKept(&vk_sun_kept[i]);
+}
+
+// A depth image the size of the kept map, its framebuffer for the depth-only pass, and a copy source.
+static qboolean VKBE_SunKeptImage(struct vk_sun_kept *k, unsigned int size)
+{
+	VkImageCreateInfo image = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+	VkImageViewCreateInfo view = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+	VkFramebufferCreateInfo framebuffer = {VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+	VkMemoryAllocateInfo alloc = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+	VkMemoryRequirements req;
+	if (k->image.image && k->imagesize == size)
+		return k->framebuffer != VK_NULL_HANDLE;
+	if (k->image.image)
+		vkDeviceWaitIdle(vk.device);	// a settings change: an earlier frame may still copy from it
+	VKBE_DestroySunKept(k);
+	k->imagesize = size;
+	if (size > vk.limits.maxImageDimension2D || size > vk.limits.maxFramebufferWidth || size > vk.limits.maxFramebufferHeight)
+		return false;
+	image.imageType = VK_IMAGE_TYPE_2D;
+	image.format = vk.depthformat;
+	image.extent = (VkExtent3D){size, size, 1};
+	image.mipLevels = image.arrayLayers = 1;
+	image.samples = VK_SAMPLE_COUNT_1_BIT;
+	image.tiling = VK_IMAGE_TILING_OPTIMAL;
+	image.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+	image.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	image.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+	if (vkCreateImage(vk.device, &image, vkallocationcb, &k->image.image) != VK_SUCCESS)
+	{
+		k->image.image = VK_NULL_HANDLE;
+		return false;
+	}
+	vkGetImageMemoryRequirements(vk.device, k->image.image, &req);
+	alloc.allocationSize = req.size;
+	alloc.memoryTypeIndex = vk_find_memory_try(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+	if (alloc.memoryTypeIndex == ~0u)
+		alloc.memoryTypeIndex = vk_find_memory_try(req.memoryTypeBits, 0);
+	if (alloc.memoryTypeIndex == ~0u || vkAllocateMemory(vk.device, &alloc, vkallocationcb, &k->memory) != VK_SUCCESS ||
+		vkBindImageMemory(vk.device, k->image.image, k->memory, 0) != VK_SUCCESS)
+		return false;
+	view.image = k->image.image;
+	view.viewType = VK_IMAGE_VIEW_TYPE_2D;
+	view.format = image.format;
+	view.subresourceRange = (VkImageSubresourceRange){VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+	if (vkCreateImageView(vk.device, &view, vkallocationcb, &k->image.view) != VK_SUCCESS)
+	{
+		k->image.view = VK_NULL_HANDLE;
+		return false;
+	}
+	framebuffer.renderPass = VK_GetRenderPass(RP_DEPTHONLY | RP_ATTACHMENTS_READY);
+	framebuffer.attachmentCount = framebuffer.layers = 1;
+	framebuffer.pAttachments = &k->image.view;
+	framebuffer.width = framebuffer.height = size;
+	if (!framebuffer.renderPass || vkCreateFramebuffer(vk.device, &framebuffer, vkallocationcb, &k->framebuffer) != VK_SUCCESS)
+	{
+		k->framebuffer = VK_NULL_HANDLE;
+		return false;
+	}
+	k->image.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+	DebugSetName(VK_OBJECT_TYPE_IMAGE, (uint64_t)k->image.image, "Source sun kept world");
+	return true;
+}
+
+// This frame's window in the kept map: whole texels from the anchor across the sun, little drift along it.
+static qboolean VKBE_SunKeptWindow(const struct vk_sun_kept *k, const vec3_t origin, const vec3_t axes[3], float radius,
+	float halfdepth, int side, int margin, qboolean clampdepth, int *offx, int *offy)
+{
+	const float age = VKBE_SourceSunSetting("r_shadows_staticworld_age", 5, 0, 3600);
+	const float drift = VKBE_SourceSunSetting("r_shadows_staticworld_drift", 0.0625f, 0, 0.25f);
+	const double scale = 2.0 * radius / side;
+	vec3_t d;
+	long dx, dy;
+	if (!k->valid || k->generation != vk_sun_world.generation || k->side != (unsigned int)side ||
+		k->margin != (unsigned int)margin || k->radius != radius || k->halfdepth != halfdepth || k->clampdepth != clampdepth ||
+		!VectorCompare(k->sundir, axes[0]))
+		return false;
+	if (age > 0 && (realtime < k->time || realtime - k->time >= age))
+		return false;
+	VectorSubtract(origin, k->anchor, d);
+	if (fabs(DotProduct(d, axes[0])) > halfdepth * drift)
+		return false;
+	// Viewport x follows axes[2]; Vulkan's flipped clip y runs against axes[1] (see the cascade's view and projection).
+	dx = lround(DotProduct(d, axes[2]) / scale);
+	dy = lround(-DotProduct(d, axes[1]) / scale);
+	if (labs(dx) > margin || labs(dy) > margin)
+		return false;
+	*offx = margin + dx;
+	*offy = margin + dy;
+	return true;
+}
+
+// Draws the world's chunks for the box (origin, radius x size/side) into the kept map, between render passes.
+static qboolean VKBE_SunKeptDraw(struct vk_sun_kept *k, VkCommandBuffer cmd, const vec3_t origin, const vec3_t axes[3],
+	const vec3_t toward, float radius, float halfdepth, int side, int margin, qboolean clampdepth)
+{
+	const VkPipelineStageFlags depthstages = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+	const VkAccessFlags depthaccess = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+	const unsigned int size = side + 2 * margin;
+	const float keptradius = radius * size / side;
+	VkRenderPassBeginInfo begin = {VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+	VkClearValue clear = {.depthStencil = {1, 0}};
+	struct vk_sun_query query = {0};
+	unsigned int indices = 0, saved;
+	qboolean complete = false;
+	int count;
+	k->valid = false;
+	if (!VKBE_SunKeptImage(k, size))
+		return false;
+	set_image_layout(cmd, k->image.image, VKBE_DepthAspect(), k->image.layout,
+		k->image.layout == VK_IMAGE_LAYOUT_UNDEFINED ? 0 : VK_ACCESS_TRANSFER_READ_BIT,
+		k->image.layout == VK_IMAGE_LAYOUT_UNDEFINED ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_TRANSFER_BIT,
+		VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, depthaccess, depthstages);
+	begin.renderPass = VK_GetRenderPass(RP_DEPTHONLY | RP_ATTACHMENTS_READY);
+	begin.framebuffer = k->framebuffer;
+	begin.renderArea.extent = (VkExtent2D){size, size};
+	begin.clearValueCount = 1;
+	begin.pClearValues = &clear;
+	vkCmdBeginRenderPass(cmd, &begin, VK_SUBPASS_CONTENTS_INLINE);
+	shaderstate.shadowpass = true;
+	VKBE_SelectMode(BEM_DEPTHONLY);
+	r_refdef.flipcull = 0;
+	Matrix4x4_CM_LightMatrixFromAxis(r_refdef.m_view, axes[2], axes[1], toward, origin);
+	R_SunCascadeProjection(r_refdef.m_projection_std, keptradius, halfdepth);
+	vkCmdSetViewport(cmd, 0, 1, &(VkViewport){0, 0, size, size, 0, 1});
+	vkCmdSetScissor(cmd, 0, 1, &(VkRect2D){{0, 0}, {size, size}});
+	shaderstate.curentity = NULL;
+	saved = shaderstate.modepermutation;
+	if (clampdepth)
+		shaderstate.modepermutation |= PERMUTATION_SUN_DEPTH_CLAMP;
+	count = VKBE_SourceSunWorldSelect(origin, axes, keptradius, halfdepth, clampdepth, k->selected, &indices, NULL, NULL, &query);
+	if (count > 0)
+		VKBE_DrawSourceSunWorld(k->selected, count, vk_source_sun_batch.ival && shaderstate.depthonly->prog->stockvkprogram &&
+			VKBE_SourceSunCanStream(indices), &complete);
+	shaderstate.modepermutation = saved;
+	vkCmdEndRenderPass(cmd);
+	set_image_layout(cmd, k->image.image, VKBE_DepthAspect(), VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+		VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, depthstages,
+		VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+	k->image.layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+	// Only a map that holds every chunk the larger box overlaps stands in for the cell's world.
+	if (count <= 0 || !complete || query.pending || count >= (int)VK_SUN_WORLD_MAX_DRAWS)
+		return false;
+	k->valid = true;
+	k->generation = vk_sun_world.generation;
+	k->side = side;
+	k->margin = margin;
+	k->radius = radius;
+	k->halfdepth = halfdepth;
+	k->clampdepth = clampdepth;
+	VectorCopy(axes[0], k->sundir);
+	VectorCopy(origin, k->anchor);
+	k->time = realtime;
+	k->count = count;
+	return true;
+}
+
 static qboolean VKBE_RecordSourceSun(batch_t **worldbatches, batch_t *props, batch_t *blends, struct vk_source_sun_view *sun)
 {
 	batch_t *world = worldbatches[SHADER_SORT_OPAQUE], *world_cutouts = worldbatches[SHADER_SORT_SEETHROUGH];
@@ -12524,6 +12736,9 @@ static qboolean VKBE_RecordSourceSun(batch_t **worldbatches, batch_t *props, bat
 	batch_t *visible[1024], *cutouts[128];
 	struct vk_sun_walk solid, maskedworld;
 	static double nextlog;
+	unsigned int keptuse = 0, keptredraws = 0;	// FTESurf Patch 2502
+	static unsigned int keptlog;
+	int keptoff[R_SUN_MAX_CASCADES][2];
 
 	if ((!debug && !prop_shadows && !world_shadows) || !vk.frame || vk.frame->source_sun_recorded ||
 			!cl.worldmodel || !(cl.worldmodel->engineflags & MDLF_SOURCEBSP) || vk_voidoverview ||
@@ -12651,11 +12866,77 @@ static qboolean VKBE_RecordSourceSun(batch_t **worldbatches, batch_t *props, bat
 	if (vk.depthformat == VK_FORMAT_D16_UNORM_S8_UINT || vk.depthformat == VK_FORMAT_D24_UNORM_S8_UINT ||
 			vk.depthformat == VK_FORMAT_D32_SFLOAT_S8_UINT)
 		aspect |= VK_IMAGE_ASPECT_STENCIL_BIT;
+	// FTESurf Patch 2502: which cells copy their world from a kept map this frame; at most one map drawn again.
+	{
+		const int margin = (int)VKBE_SourceSunSetting("r_shadows_staticworld", 192, 0, 1024) & ~3;
+		const int first = (int)VKBE_SourceSunSetting("r_shadows_staticworld_first", 1, 0, R_SUN_MAX_CASCADES);
+		qboolean redrawn = false;
+		if (vk_source_sun_kept.ival && margin >= 16 && bsp && allcells && worldmode && !debug && !shaderstate.forcebeflags &&
+			(atlas->image.usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) &&
+			VKBE_SourceSunWorldDepthShader(shaderstate.depthonly) && VKBE_PrepareSourceSunWorld(cl.worldmodel))
+		{
+			for (i = first; i < R_SUN_MAX_CASCADES; ++i)
+			{
+				struct vk_sun_kept *k = &vk_sun_kept[i];
+				int x, y, side;
+				float radius = R_SunCascadeRadius(outer, ratio, R_SUN_MAX_CASCADES, i);
+				float halfdepth = max(radius, depth);
+				vec3_t origin;
+				R_SunCascadeCellRect(i, R_SUN_MAX_CASCADES, size, &x, &y, &side);
+				side -= 2 * inset;
+				R_SnapShadowOrigin(origin, r_origin, axes, radius, side);
+				if (!VKBE_SunKeptWindow(k, origin, axes, radius, halfdepth, side, margin, clampdepth, &keptoff[i][0], &keptoff[i][1]))
+				{
+					if (redrawn)
+						continue;
+					redrawn = true;
+					if (!VKBE_SunKeptDraw(k, cmd, origin, axes, toward, radius, halfdepth, side, margin, clampdepth))
+						continue;
+					keptoff[i][0] = keptoff[i][1] = margin;
+					keptredraws++;
+				}
+				keptuse |= 1u << i;
+			}
+		}
+	}
+	if (keptuse)
+	{	// cleared by transfer, the kept windows copied in, then a pass that loads it
+		VkImageSubresourceRange range = {aspect, 0, 1, 0, 1};
+		VkMemoryBarrier cleared = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+		set_image_layout(cmd, atlas->image.image, aspect, atlas->image.layout,
+			atlas->image.layout == VK_IMAGE_LAYOUT_UNDEFINED ? 0 : VK_ACCESS_SHADER_READ_BIT,
+			atlas->image.layout == VK_IMAGE_LAYOUT_UNDEFINED ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+			VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+		vkCmdClearDepthStencilImage(cmd, atlas->image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &clear.depthStencil, 1, &range);
+		cleared.srcAccessMask = cleared.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+		vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &cleared, 0, NULL, 0, NULL);
+		for (i = 0; i < R_SUN_MAX_CASCADES; ++i)
+		{
+			VkImageCopy region = {{0}};
+			int x, y, side;
+			if (!(keptuse & (1u << i)))
+				continue;
+			R_SunCascadeCellRect(i, R_SUN_MAX_CASCADES, size, &x, &y, &side);
+			region.srcSubresource.aspectMask = region.dstSubresource.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+			region.srcSubresource.layerCount = region.dstSubresource.layerCount = 1;
+			region.srcOffset = (VkOffset3D){keptoff[i][0], keptoff[i][1], 0};
+			region.dstOffset = (VkOffset3D){x + inset, y + inset, 0};
+			region.extent = (VkExtent3D){side - 2 * inset, side - 2 * inset, 1};
+			vkCmdCopyImage(cmd, vk_sun_kept[i].image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+				atlas->image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+		}
+		set_image_layout(cmd, atlas->image.image, aspect, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
+			VK_PIPELINE_STAGE_TRANSFER_BIT, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, depthaccess, depthstages);
+		begin.renderPass = VK_GetRenderPass(RP_DEPTHONLY | RP_ATTACHMENTS_READY | RP_LOADDEPTH);
+	}
+	else
+	{
 	set_image_layout(cmd, atlas->image.image, aspect, atlas->image.layout,
 		atlas->image.layout == VK_IMAGE_LAYOUT_UNDEFINED ? 0 : VK_ACCESS_SHADER_READ_BIT,
 		atlas->image.layout == VK_IMAGE_LAYOUT_UNDEFINED ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
 		VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, depthaccess, depthstages);
 	begin.renderPass = VK_GetRenderPass(RP_DEPTHONLY | RP_ATTACHMENTS_READY);
+	}
 	begin.framebuffer = atlas->framebuffer;
 	begin.renderArea.extent = (VkExtent2D){size, size};
 	begin.clearValueCount = 1;
@@ -12684,6 +12965,12 @@ static qboolean VKBE_RecordSourceSun(batch_t **worldbatches, batch_t *props, bat
 		y += inset;
 		side -= 2 * inset;
 		R_SnapShadowOrigin(origin, r_origin, axes, radius, side);
+		if (keptuse & (1u << i))	// P2502: the kept map's depth centre along the sun, so its depths are exact here
+		{
+			vec3_t d;
+			VectorSubtract(vk_sun_kept[i].anchor, origin, d);
+			VectorMA(origin, DotProduct(d, axes[0]), axes[0], origin);
+		}
 		Matrix4x4_CM_LightMatrixFromAxis(r_refdef.m_view, axes[2], axes[1], toward, origin);
 		R_SunCascadeProjection(r_refdef.m_projection_std, radius, halfdepth);
 		Matrix4_Multiply(r_refdef.m_projection_std, r_refdef.m_view, uniform.clip[i]);
@@ -12694,7 +12981,7 @@ static qboolean VKBE_RecordSourceSun(batch_t **worldbatches, batch_t *props, bat
 		shaderstate.curentity = NULL; // New projection, even for the same entity.
 		if (debug || bsp)
 		{
-			const struct vk_sun_world_chunk *selected[VK_SUN_WORLD_MAX_DRAWS];
+			const struct vk_sun_world_chunk *selected[VK_SUN_WORLD_MAX_DRAWS], **sel = selected;
 			unsigned int saved = shaderstate.modepermutation;
 			qboolean complete = false;
 			int masked;
@@ -12703,7 +12990,13 @@ static qboolean VKBE_RecordSourceSun(batch_t **worldbatches, batch_t *props, bat
 			if (clampdepth)
 				shaderstate.modepermutation |= PERMUTATION_SUN_DEPTH_CLAMP;
 			worldchunks[i] = -2; // not prepared, distinct from a valid empty selection
-			if ((!i || allcells) && worldmode && !shaderstate.forcebeflags &&
+			if (keptuse & (1u << i))
+			{	// P2502: its world is already in the cell
+				sel = vk_sun_kept[i].selected;
+				worldchunks[i] = vk_sun_kept[i].count;
+				complete = true;
+			}
+			else if ((!i || allcells) && worldmode && !shaderstate.forcebeflags &&
 					VKBE_SourceSunWorldDepthShader(shaderstate.depthonly) && VKBE_PrepareSourceSunWorld(cl.worldmodel))
 			{
 				worldchunks[i] = VKBE_SourceSunWorldSelect(origin, axes, radius, halfdepth, clampdepth, selected,
@@ -12718,9 +13011,9 @@ static qboolean VKBE_RecordSourceSun(batch_t **worldbatches, batch_t *props, bat
 			// the cell no more trustworthy than a budget failure.
 			if (allcells && (VKBE_SourceSunCellIncomplete(worldchunks[i], complete) || query[i].pending))
 				incomplete |= 1u << i;
-			wd = chunkdraws[i];
+			wd = chunkdraws[i] + !!(keptuse & (1u << i));
 			if (!complete || allcells)
-				wd += VKBE_SourceSunDrawCasters(solid, false, selected, complete ? worldchunks[i] : 0,
+				wd += VKBE_SourceSunDrawCasters(solid, false, sel, complete ? worldchunks[i] : 0,
 					origin, axes, radius, &culled, &brief, &clipped);
 			// Resident chunks cover opaque surfaces only; add visible authored cutouts too.
 			masked = VKBE_SourceSunDrawMasked(solid, false);
@@ -12801,6 +13094,7 @@ static qboolean VKBE_RecordSourceSun(batch_t **worldbatches, batch_t *props, bat
 	vkCmdSetViewport(cmd, 0, 1, &(VkViewport){r_refdef.pxrect.x, r_refdef.pxrect.y, r_refdef.pxrect.width, r_refdef.pxrect.height, 0, 1});
 	vkCmdSetScissor(cmd, 0, 1, &(VkRect2D){{r_refdef.pxrect.x, r_refdef.pxrect.y}, {r_refdef.pxrect.width, r_refdef.pxrect.height}});
 
+	keptlog += keptredraws;	// P2502
 	if (developer.ival > 1 && realtime >= nextlog)
 	{
 		nextlog = realtime + 1;
@@ -12812,6 +13106,9 @@ static qboolean VKBE_RecordSourceSun(batch_t **worldbatches, batch_t *props, bat
 			Con_Printf("Vulkan Source sun: %u visible BSP batches outside cells, %u prop MVP updates, %u props outside cells\n", culled, brief, clipped);
 		if (incomplete)
 			Con_Printf("Vulkan Source sun: incomplete world cells %#x, using baked light (-1 budget, -2 unavailable)\n", incomplete);
+		Con_Printf("Vulkan Source sun: kept world cells %#x this frame, %u kept maps drawn since the last report\n",
+			keptuse, keptlog);	// P2502
+		keptlog = 0;
 		if (worldmode)
 			for (i = 0; i < (allcells ? R_SUN_MAX_CASCADES : 1); i++)
 				Con_Printf("Vulkan Source sun world cell %i: generation %u, %u chunks cached, %i selected, %u indices, %i draws (%s), clamp %i, volume hit %i, nearby %i, exact candidates %u, pending %u\n",
