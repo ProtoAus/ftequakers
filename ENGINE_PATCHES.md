@@ -1,5 +1,36 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2493 — Bomb Surf: the bomb goes where you hit it and follows who is there, in smooth curves (server and client QC)
+
+**Problem.** Lex, 20 Dec, on P2486's bomb: "I want it to take "smooth" turns, not like instant snaps unless it 'needs' to, and goes it go where you hit it? I want it to go in the direction you hit it, and if someone is in that direction it follows them." P2486 sent the bomb along the aim plus 0.3 of the hitter's velocity (a surfer's swing went sideways), flew straight 0.3 s, then homed on the NEAREST hunted player, re-picked every 0.15 s; walls were met and slid off (an instant velocity change), and the client drew it by straight-line extrapolation between 20 Hz updates.
+
+**Change.** Server and client QC; no engine change. WorldofSurf main b215534d (feature), ce271dfc, f8d0af45 and 5c4de3cc (review fixes; rebased onto 0b27d900); coordinated with P2486's session (Battle Surf game mode), whose P2494 stacks on it.
+- Bomb_Hit: the bomb leaves along the aim; the hitter's speed adds power along it only. Bomb_Aimed locks the hunted player (Bomb_Huntable: bomb_side, alive) nearest the hit line within `bomb_cone` (30 degrees) with a clear line; the lock holds while they are huntable and have not warped (`.btl_warps`, counted in SV_TimerWarped: teleports, loads; SV_TimerFrame's per-tick restamps call SV_TimerRestampHeld instead, SV_TimerWarped's old body without the count). No one there: it flies on as hit for `bomb_free` (1 s), locking whoever comes into its line, until it touches a wall (the look-ahead curves it along walls first); then Bomb_Pick's nearest at once (bomb_seeat restarts so the tunnel fallback keeps its patience).
+- Bomb_Fly: the last stretch's x3 turn eases in from 320 to 80 units. A wall within 0.35 s ahead (a 20 Hz tracebox, the Pi's trace budget as bomb_see; capped short of a target it can see, a locked one in the straight phase included; off on a waypoint and while tunnelling) is curved along with up to 4x the turn instead of met.
+- Wire: ENTWIRE_BOMB2 (20) adds the steering (units/s^2 / 4, three shorts after the velocity, scaled as a whole when clamped); Bomb_Net still reads P2486's 19. cl_bomb.qc extrapolates origin + vel dt + acc dt^2/2 and faces along vel + acc dt.
+- lobby.cfg documents bomb_cone and bomb_free; bomb_debug 2 prints the flight every frame, 3 the aim test.
+
+**Verified.** Three VMs at 0 warnings, qcprec 0 flagged. Arm FTESurf-worktrees/items-1220-cc/tools/bomb.py + fixture_bomb.py (bwrap, loopback; patch-2452 fteqw-sv64 + hl2 plugin, WOS-Client 0.2.1 headless; surf_greatriver_xtreme_v4 in Bomb Surf; a test-only command faces the most open direction and places red test bots right before `battle bombhit`):
+- Aim, bot 2 700 straight ahead, bot 3 150 at 90 degrees: P2493 locks bot 2 at the hit (cos 1.000, line clear); the control (main before it) targets bot 3, the nearest. An earlier layout (bot 2 420 ahead, bot 3 260 at 90): P2493 knocked out bot 2, the control bot 3.
+- Free, no one within the cone: it flew straight 1.0 s along the aim (collinear samples, turn ~2 deg/s), then hunted the nearest.
+- Every-frame flight paths: no velocity change the steering does not explain (no wall snaps) in the free and aim flights (one ramp contact in a chase down the ramp); the drawn position's correction at each 20 Hz update averaged 0.49-0.57 units with the steering against 1.36-1.48 straight-line on the same paths.
+- Review round 1, two lenses (server logic; wire and client): nothing made it follow a wrong player; fixed: the look-ahead bending a final approach on the floor/wall behind the target (fast bombs overshot, 0.16 -> 0.47 s in a model), free flight ending 0.35 s before the floor, the tunnel fallback's clock, stale steering on a re-flying latched bomb, the in-place wire change (new id), per-component clamping, a locked player who teleports keeping the bomb. Round 2 on the fixes: SV_TimerFrame's Battle Surf branch called SV_TimerWarped every tick on maps with zones, so the lock let go 0.15 s after every hit (the arm's map had no zones); reproduced by giving it a zone file (previous build: target the nearest bot 3; fixed build: lock held on the aimed bot 2), fixed with SV_TimerRestampHeld; and the cap now applies in the straight phase too (in a model, 0/150 fast hits late against 129/150 at 2866 u/s). Round 3 on those: no defects; one low trade-off recorded in BACKLOG (the straight-phase cap uses straight-line distance to a target up to bomb_cone off the line: a fast bomb can meet a sloped wall past it once and slide). The rebased build reran the zones aim case: lock held.
+
+**Limits.**
+- bomb_cone 30 and bomb_free 1 are first guesses for Lex's play.
+- A target directly behind after free flight is reached by the steering's braking 180-degree turn, not an instant reversal.
+- A wall met while on a waypoint or tunnelling still slides as in P2486.
+
+## Patch 2492 — The stick cracks like a firecracker (client QC and audio)
+
+**Problem.** Lex, 20 Dec, on P2488's stick: "the stick doesn't quite have the 'crack' I want, maybe like a firecracker?"
+
+**Change.** WorldofSurf main c34e142b. tools/stick_sounds.py crack_pop: an N-wave overpressure (a 3.2 spike falling through an underpressure in 1.2 ms) on a 4 ms 5.2 kHz burst, nine casing pops over 2-17 ms, a 64 Hz boom (26 ms), a trace of 1.85 kHz wood, early reflections 7-34 ms and a four-comb tail; ragman/crack_stick.wav (0.42 s), shipped by release.ps1, regenerated within 1 LSB by test_ragman. The stick plays it; the lance keeps crack_wood x0.8; a client without it plays homerun.wav.
+
+**Verified.** Against P2488's wood crack: brighter (centroid 4.5 against 3.3 kHz in the first 10 ms), shorter (90% of the energy by 29 against 51 ms), punchier (crest 7.4 against 5.3 dB). In the P2488 sound arm the stick's hits played crack_stick (0.72/0.93 near the hands, 1.00/1.02 at the tip), the lance's crack_wood, the bat's crack_bat. Reviewed with P2493's wire lens: no defects. Audition copies with three alternatives (whip, big, woody): FTESurf-worktrees/items-1220-cc/audition-p2492.
+
+**Limits.** Tuned by measurement, not by ear; Lex picks.
+
 ## Patch 2491 — r_hdr_framebuffer on Vulkan (client engine)
 
 **Problem.** Lex, 20 Dec, on the OpenGL-only features left. `r_hdr_framebuffer` (FTE) draws the view into a float target so passes that add past 1 (overbright lightmaps, additive glows) do not clip until the end. Vulkan ignored it: its float scene target (RGBA16F) came only with scene gamma or dithering.
