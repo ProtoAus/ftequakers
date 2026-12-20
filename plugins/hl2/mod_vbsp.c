@@ -10973,9 +10973,12 @@ static qboolean VBSP_ShadowReachBase (float *base)
 		*base = vbsp_r_shadows_distance->value * (4.0f/3);
 	return true;
 }
-// Vulkan can recover off-camera card shadows without lighting every
-// rejected prop. Only inspect the common shader prefix, not shader->sort
-// (the plugin and engine have different shaderpass_t layouts).
+// Vulkan recovers off-camera prop shadows without lighting the rejected prop
+// (the shadow-only entity skips VBSP_PropSolveLight there). Only inspect the
+// common shader prefix, not shader->sort (the plugin and engine have
+// different shaderpass_t layouts): vk_backend.c VKBE_SourceSunCards keeps the
+// opaque surfaces and the masked cards. FTESurf Patch 2496: solid props too,
+// as GL lists every prop in reach (bridge railings, rocks behind the camera).
 static qboolean VBSP_ShadowCard(const entity_t *e)
 {
 	const galiasinfo_t *s;
@@ -10992,7 +10995,7 @@ static qboolean VBSP_ShadowCard(const entity_t *e)
 		if (skin->numframes != 1 || !skin->frame)
 			continue;
 		sh = skin->frame[0].shader;
-		if (sh && sh->bemoverrides[bemoverride_depthonly] && !(sh->flags & (SHADER_NODRAW | SHADER_NOSHADOWS)))
+		if (sh && !(sh->flags & (SHADER_NODRAW | SHADER_NOSHADOWS)))
 			return true;
 	}
 	return false;

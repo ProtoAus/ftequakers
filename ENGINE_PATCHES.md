@@ -1,5 +1,15 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2496 — Vulkan sun shadows from solid props off camera (hl2 plugin)
+
+**Problem.** Lex, 20 Dec (the Vulkan list, item 6). A Source prop the view rejects (behind the camera, out of the PVS) still throws its sun shadow into view as a shadow-only entity (P1766). On Vulkan the plugin listed only props with a masked depth material (`VBSP_ShadowCard`), so solid ones -- driftwood, rocks, railings behind you -- cast nothing on Vulkan while OpenGL drew their shadows.
+
+**Change.** `mod_vbsp.c` VBSP_ShadowCard: any surface with a drawable shader (not NODRAW, not NOSHADOWS) qualifies, as OpenGL lists every prop in reach. Vulkan's side was ready: `VKBE_SourceSunCards` keeps opaque surfaces and masked cards and draws them into the sun cells only; a shadow-only prop is still never lit on Vulkan.
+
+**Verified.** bhop_canals (Lex's settings, 1280x720, 4x MSAA), seven stills against OpenGL: the 60 s still went from 1.91% to 1.60% of pixels apart, the others moved 0.05 points or less. Cost, six paused spots twice: 13.88/13.83 ms of frame time summed before, 14.05/14.31 after (1-3%).
+
+**Not fixed.** The tree shadows OpenGL draws on canals' grass blend at 43.3 s (`nature/blenddirtgrass008b`, a displacement drawn `vmt/transition`, which does receive the live sun) are still missing on Vulkan; OpenGL's `r_shadows_casters 1` removes them, so prop casters, likely the tree props' masked branches (`tree_deciduous_01a_branches`, depth override, one bone) in a cell Vulkan does not fill.
+
 ## Patch 2495 — Hitboxes: what the bat and the bomb test against, drawn (game only)
 
 **Problem.** Lex, 20 Dec: allowed commands to show the hitboxes, to see what is going on with the bats, the ball sizes and the player hitboxes.
