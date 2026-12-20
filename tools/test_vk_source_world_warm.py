@@ -1245,6 +1245,48 @@ int main(void)
         vkwarm.job = NULL; vkwarm.count = 0; memset(vkwarm_hash, 0, sizeof(vkwarm_hash));
         puts("PASS: P2487 posed materials from loaded skeletal models (GPU bone limit, mapped surfaces, switch off), SKELETAL key after each plain one");
     }
+
+    {   // P2503: a masked prop's sun caster -- its depth override, clamped, in the sun atlas -- when the sun casts
+        struct vk_warmjob jobs[VK_WARM_JOBS] = {{0}};
+        program_t mp = {0}, dp = {0};
+        shader_t mm = {0}, ov = {0};
+        shader_t *list[] = {&mm};
+        unsigned int scanned = 0, i, found = 0;
+        mp.vert = mp.frag = dp.vert = dp.frag = (VkShaderModule)1;
+        mp.name = "vmt/vertexlit#MASK=0.5"; mp.stockvkprogram = true; mp.supportedpermutations = PERMUTATION_FOG; mp.refs = 3;
+        dp.name = "depthonly#ALPHASHADOW#MASK=0.5"; dp.stockvkprogram = true;
+        mm.remapto = &mm; mm.uses = 2; mm.numpasses = 1; mm.passes[0].prog = &mp; mm.defaulttextures = &t;
+        mm.passes[0].shaderbits = SBITS_MISC_DEPTHWRITE; mm.flags = SHADER_CULL_FRONT;
+        ov.numpasses = 1; ov.prog = &dp; ov.passes[0].shaderbits = SBITS_MISC_DEPTHWRITE;
+        mm.bemoverrides[bemoverride_depthonly] = &ov;
+        sky.vert = flakes.vert = depthprog.vert = NULL;
+        r_shaders = list; r_numshaders = 1;
+        vk.depthclamp = true; sun_expected = true;
+        vkwarm.count = 0; vkwarm.job = jobs; vkwarm.deadline = now + 100; memset(vkwarm_hash, 0, sizeof(vkwarm_hash));
+        VKBE_WarmVisibleMaterials(target, 0, false, false, 0, false, &scanned);
+        for (i = 0; i < vkwarm.count; ++i)
+            if (jobs[i].p == &dp)
+            {
+                assert(jobs[i].perm == (PERMUTATION_BEM_DEPTHONLY | PERMUTATION_SUN_DEPTH_CLAMP));
+                assert(jobs[i].flags == SHADER_CULL_FRONT && (jobs[i].bits & SBITS_MISC_DEPTHWRITE));
+                ++found;
+            }
+        assert(found == 1);
+        // No depth clamp (the caster would not be drawn clamped) or no sun expected: no caster key.
+        vk.depthclamp = false;
+        vkwarm.count = 0; memset(vkwarm_hash, 0, sizeof(vkwarm_hash)); scanned = 0;
+        VKBE_WarmVisibleMaterials(target, 0, false, false, 0, false, &scanned);
+        for (i = 0; i < vkwarm.count; ++i)
+            assert(jobs[i].p != &dp);
+        vk.depthclamp = true; sun_expected = false;
+        vkwarm.count = 0; memset(vkwarm_hash, 0, sizeof(vkwarm_hash)); scanned = 0;
+        VKBE_WarmVisibleMaterials(target, 0, false, false, 0, false, &scanned);
+        for (i = 0; i < vkwarm.count; ++i)
+            assert(jobs[i].p != &dp);
+        vk.depthclamp = false;
+        vkwarm.job = NULL; vkwarm.count = 0; memset(vkwarm_hash, 0, sizeof(vkwarm_hash));
+        puts("PASS: P2503 masked prop sun caster keys (depth override, clamped, material culling) only with a clamped sun");
+    }
     puts("PASS: clear, then fog if the map starts fogged, then sun variants, only for opaque world lightmapped/transition");
     puts("PASS: water maps add plain-target reflection (flipped) and refraction views, and the water program");
     puts("PASS: threaded queue: helpers started, every job compiled once and linked");

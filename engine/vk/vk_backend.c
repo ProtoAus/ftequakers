@@ -5461,6 +5461,9 @@ static void VKBE_WarmVisibleMaterials(unsigned int target, unsigned int flip, qb
 	qboolean reflects, unsigned int reflecttarget, qboolean refracts, unsigned int *scanned)
 {
 	unsigned int group, material;
+#ifdef RTLIGHTS
+	const qboolean sunprops = vk.depthclamp && VKBE_WarmExpectsSun();	// P2503
+#endif
 	if (vkwarm.count < VK_WARM_JOBS)
 	{	// FTESurf Patch 2479: the main view's sky faces too, not only the captures' (first sight of the sky: 6.5 ms)
 		extern cvar_t r_halfrate;
@@ -5503,6 +5506,18 @@ static void VKBE_WarmVisibleMaterials(unsigned int target, unsigned int flip, qb
 				continue;
 			vkwarm_posed = vkwarm_posedcount && VKBE_WarmIsPosed(s);
 			VKBE_WarmSourceMaterial(s, target, flip, fogged);
+#ifdef RTLIGHTS
+			// FTESurf Patch 2503: a masked prop's sun caster -- its depth override, depth-clamped, in the sun atlas
+			// (canals compiled these in the run, 8 ms each). As VKBE_PassShaderFlags: the material's culling.
+			if (sunprops && s->bemoverrides[bemoverride_depthonly] && s->bemoverrides[bemoverride_depthonly]->prog &&
+				s->bemoverrides[bemoverride_depthonly]->numpasses)
+			{
+				const shader_t *o = s->bemoverrides[bemoverride_depthonly];
+				const unsigned int keep = SHADER_CULL_FRONT | SHADER_CULL_BACK | SHADER_POLYGONOFFSET;
+				VKBE_WarmSourcePipeline(o->prog, BE_PipelineFlags((o->flags & ~keep) | (s->flags & keep), 0),
+					BE_PipelineBlend(o->passes[0].shaderbits), 0, PERMUTATION_BEM_DEPTHONLY | PERMUTATION_SUN_DEPTH_CLAMP, false);
+			}
+#endif
 			// Plain non-baked props can first fade minutes into the run. The
 			// spare pass never reaches them when water views fill the queue.
 			if (!group && fogged && !s->materialnofog && s->remapto == s && !s->wireframe &&

@@ -1,5 +1,15 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2503 — Vulkan prepares masked props' sun shadow pipelines at load (client engine)
+
+**Problem.** Lex, 20 Dec (the Vulkan list, item 7: the last first-visit compiles). A cold bhop_canals replay with `r_spikes 2` still compiled 22 pipelines in the run (209 ms, worst frame 57 ms); every key the world warm-up (P2392/P2479) had queued was built. Among the keys it never predicted: masked props' sun casters -- the material's depth override (`depthonly#ALPHASHADOW#MASK=...`) drawn depth-clamped into the sun atlas, 8 ms each.
+
+**Change.** `VKBE_WarmVisibleMaterials`: a material with a depth override queues that caster key (`PERMUTATION_BEM_DEPTHONLY | PERMUTATION_SUN_DEPTH_CLAMP`, the material's culling as `VKBE_PassShaderFlags`) when the map's sun casts and the device clamps depth.
+
+**Verified.** Cold canals replay (fresh pipeline cache), `r_spikes 2`: 20 compiles in the run (196 ms) instead of 22 (209 ms); both masked caster keys gone. tools/test_vk_source_world_warm.py: the key is queued with the clamp and the material's culling, and not without depth clamp or an expected sun.
+
+**Not done (found).** The other late keys on canals: props drawn in water views, skinned props first seen in the run, a world material (52 ms) whose environment texture likely finished loading after the warm-up, and props whose skins are only created on first draw. The first sight of water on ahop_coast (warm caches) had no frame over 16 ms.
+
 ## Patch 2502 — Vulkan sun shadows keep the map's depth between frames (client engine)
 
 **Problem.** Lex, 20 Dec (the Vulkan list, item 3). OpenGL keeps the static world's depth in the far sun cascades between frames (`r_shadows_staticworld`, P1885); Vulkan cleared its sun atlas and drew the world's chunks into all four cells every frame. On bhop_canals the world's sun casting cost 0.13-0.51 ms a frame depending on the spot, ~0.23 ms on average (`r_shadows_worldcast 0` against 1, paused holds).
