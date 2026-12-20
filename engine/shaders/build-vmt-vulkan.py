@@ -76,6 +76,9 @@ def main():
         bump = 'bumpanim:2DArray=3' if animate else 'normalmap'
         programs[f'vmt/{name}'] = (f'!!samps refr=0 refl=1 depth=2 {bump} reflectcube\n' +
                                  template.replace('/* WATER_VARIANT */', '#define WATER_ANIM' if animate else ''))
+        # P2490: hl2_water 5 (#SCREEN) under vid_multisample reads the view's multisampled depth copy (sample 0).
+        programs[f'vmt/{name}_ms'] = (f'!!samps refr=0 refl=1 depth:2DMS=2 {bump} reflectcube\n' +
+                                    template.replace('/* WATER_VARIANT */', ('#define WATER_ANIM\n' if animate else '') + '#define WATER_DEPTHMS'))
     # Match the number of actual 3D LUTs. An inactive sampler cannot take
     # the usual 2D fallback; do not declare descriptors for absent LUT passes.
     ccorrect = (sources / 'vmt' / 'ccorrect.template').read_text()

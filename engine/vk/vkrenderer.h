@@ -548,6 +548,7 @@ void VKBE_Set2D(qboolean twodee);
 void VKBE_ShutdownFramePools(struct vkframe *frame);
 void VKBE_Shutdown(void);
 void VKBE_WarmFinish(qboolean merge);	//FTESurf Patch 2479: the world warm-up's helpers after the loading card
+void VKBE_ScreenWaterNewView(void);	//FTESurf Patch 2490
 void VKBE_WarmPoll(void);
 void VKBE_WarmForget(struct programshared_s *prog);
 extern cvar_t vk_prop_cache, vk_world_index_cache, vk_partial_push;

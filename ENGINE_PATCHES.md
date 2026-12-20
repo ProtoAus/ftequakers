@@ -1,5 +1,18 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2490 — hl2_water 5 on Vulkan: screen-space water with the view's depth (client engine)
+
+**Problem.** Lex, 20 Dec, on the OpenGL-only features left. `hl2_water 5` (P1020) is the cheap kind of refractive and reflective Source water: instead of rendering the scene again for the refraction and the reflection, it reads a copy of the view -- colour and depth -- taken after the opaque world, and reflects by marching the reflected ray through that depth. Vulkan drew mode 5 with the colour copy only: `$currentdepth` bound white, so no depth fog (pale, see-through water), no edge softening and no reflection (the fog colour or the cubemap instead), and `R_HL2WaterScreenSupported` said no on Vulkan, so the graphics menu did not offer it.
+
+**Change.**
+- `$currentdepth` on Vulkan: a view's first screen-water batch takes the colour copy and, in the same pass break, a depth copy (`VKBE_CopyScreenDepth`, `vkCmdCopyImage` of the scene's depth into an image of its format and samples). The view's later screen water reads the same pair; anything else that copies the colour (a Refract pane) ends it, and the next screen water copies again. Every view starts afresh (`VKBE_ScreenWaterNewView`). Render-target depths are now copy sources under MSAA too and record their usage.
+- Under `vid_multisample` the copy stays multisampled and screen water switches to `vmt/water_ms` / `vmt/wateranim_ms` (`depth:2DMS`, sample 0, as `ftesurf_taa_ms`); otherwise the plain programs read a single-sampled copy.
+- `vmt/water.template`: under `#SCREEN` the depth is used as in the capture modes (fog by depth, refraction falloff), and the reflection is GL's march (24 steps from 4 units, growing x1.35; colour copy on a hit, fog colour when the ray leaves the screen or finds nothing), projected the Vulkan way up. The constant fog tint stays for screen water without a depth copy.
+- `R_HL2WaterScreenSupported` is true on Vulkan when the build has `vmt/water_ms`, so the menu lists Screen-space.
+- Not yet: screen water inside nested views (3D sky rooms, portals, reflections) is still skipped on Vulkan, where GL copies per level.
+
+**Verified.** 0.2.1 release game files, ahop_coast's 2:50 world record replay, `hl2_water 5`, Vulkan 1280x720 4x MSAA, paused stills at six moments against OpenGL's: at the bay (30 s) 0.87% of pixels differ by more than 24 levels (before: 5.38%, pale water, no reflection of the far shore), the others 0.13-0.49%. Without MSAA (single-sampled copy, plain programs): 0.94% at the bay. Cost, paused at the bay (30 s) and the cliff road (90 s), 6 s of frames each: Vulkan mode 5 1.38 and 1.11 ms a frame, Vulkan mode 2 1.53 and 1.30, OpenGL mode 5 2.08 and 1.56. No validation messages in the logs (layers not installed); Windows not tested.
+
 ## Patch 2489 — Vulkan keeps the scene's depth under MSAA: the Ice aura glows with vid_multisample (client engine)
 
 **Problem.** Lex, 20 Dec, on the OpenGL-only features left: "scene depth with MSAA". `r_scenedepth` (P1230) keeps the main view's depth as `rt/$lastgameviewdepth` for CSQC passes after the view; the inventory aura's glow (`cl_inventory.qc` Inv_GlowPass, mask `#DEPTH`) needs it to drop what the scene hides. Vulkan copied the depth with `vkCmdCopyImage`, which cannot read a multisampled image into a single-sampled one, so with `vid_multisample` (Lex plays at 4) Vulkan reported `FTESURF_RENDERTARGETS_3D` absent, drew the scene without the depth, and the game fell back to the aura's shells (P2472) instead of the glow.

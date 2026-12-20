@@ -4108,6 +4108,7 @@ void	VK_R_RenderView				(void)
 	qboolean taaview = false;	//FTESurf Patch 2203: r_taa jitters and blends this view
 	qboolean fsrview;	//FTESurf Patch 2371: r_upscale's FSR upscales this view
 
+	VKBE_ScreenWaterNewView();	//FTESurf Patch 2490: screen water copies once per view
 	if (!rtview)
 		VK_SceneDepthDrawn(0);	//FTESurf Patch 1230: every screen view starts as "depth not written"
 	if (r_norefresh.value || !vid.fbpwidth || !vid.fbpheight)

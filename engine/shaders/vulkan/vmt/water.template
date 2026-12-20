@@ -59,11 +59,13 @@ layout(location=1) varying vec3 eye;
 layout(location=2) varying vec4 clip;
 layout(location=3) varying mat3 tangentToWorld;
 layout(location=6) varying vec2 wxy;
+layout(location=7) varying vec3 wpos;	// FTESurf Patch 2490: #SCREEN's reflection march starts here (GL P1020)
 #ifdef VERTEX_SHADER
 void main()
 {
 	tc = v_texcoord;
-	wxy = (m_model * vec4(v_position, 1.0)).xy;
+	wpos = (m_model * vec4(v_position, 1.0)).xyz;
+	wxy = wpos.xy;
 	eye = (m_model * vec4(e_eyepos - v_position, 0.0)).xyz;
 	tangentToWorld = mat3(normalize((m_model * vec4(v_svector, 0.0)).xyz),
 	                     normalize((m_model * vec4(-v_tvector, 0.0)).xyz),
@@ -77,6 +79,19 @@ void main()
 float eyeDepth(float z)
 {
 	return -w_depthprojection.y / max(w_depthprojection.x - z, 1e-6);
+}
+
+// FTESurf Patch 2490: #SCREEN reads $currentdepth, the view's own depth copied after the opaque world. Under
+// vid_multisample the copy keeps the scene's samples: vmt/water_ms (WATER_DEPTHMS, depth:2DMS) reads sample 0, as
+// ftesurf_taa_ms and GL's depth blit do. Everything else reads a single-sampled depth texture.
+float depthAt(vec2 uv)
+{
+#ifdef WATER_DEPTHMS
+	ivec2 size = textureSize(s_depth);
+	return texelFetch(s_depth, clamp(ivec2(uv * vec2(size)), ivec2(0), size - 1), 0).r;
+#else
+	return textureLod(s_depth, uv, 0.0).r;
+#endif
 }
 
 // On water draws the otherwise idle temporal slots carry two independent
@@ -108,7 +123,7 @@ bool shiftRay(inout vec3 ray, vec3 shift, float distanceOld, float surface)
 
 bool refractSample(inout vec3 ray, float surface, out float z, out float distanceNow)
 {
-	z = textureLod(s_depth, ray.xy, 0.0).r;
+	z = depthAt(ray.xy);
 	float d = eyeDepth(z);
 	if (e_taaparams.z > 0.5 && !arg_screen)
 	{
@@ -117,7 +132,7 @@ bool refractSample(inout vec3 ray, float surface, out float z, out float distanc
 		{
 			if (!shiftRay(ray, shift, d, surface))
 				return false;
-			z = textureLod(s_depth, ray.xy, 0.0).r;
+			z = depthAt(ray.xy);
 			float moved = eyeDepth(z);
 			if (abs(moved - d) > max(8.0, 0.2 * d))
 				return false;
@@ -221,9 +236,9 @@ void main()
 	float strengthRefr = arg_strength_refr > -1e8 ? arg_strength_refr : arg_strength;
 	float strengthRefl = arg_strength_refl > -1e8 ? arg_strength_refl : arg_strength;
 	vec3 tintRefr = arg_tint_refr.x >= 0.0 ? arg_tint_refr : arg_tint;
-	// The screen-copy path has no Vulkan scene-depth copy ($currentdepth is white), so it is GL's no-DEPTH case.
-	// The depth attachment below is from a non-oblique water pass.
-	bool useDepth = arg_depth && !arg_screen;
+	// The depth below is a non-oblique water pass's, or under #SCREEN the view's own copy (P2490; white, which
+	// reads as far, where the engine could not copy one: the water then draws deep, as GL's).
+	bool useDepth = arg_depth;
 	float invs = gl_FragCoord.w;
 	vec2 duv = vec2(dFdx(uv.x), dFdy(uv.y));
 	vec2 invgrad = vec2(dFdx(invs), dFdy(invs)) * duv / max(duv*duv, vec2(1e-12));
@@ -245,7 +260,7 @@ void main()
 		{
 			// A newly visible edge has no reliable history. Use the unwarped
 			// sample without propagating a bad offset to either distortion.
-			sceneZ = textureLod(s_depth, rc, 0.0).r;
+			sceneZ = depthAt(rc);
 			sceneDistance = eyeDepth(sceneZ) / base.z;
 			distortion = 0.0;
 		}
@@ -313,13 +328,44 @@ void main()
 		fogged *= tintRefr;
 	if (depthFog)
 		fogged = mix(fogged, arg_fogtint, clamp(fogw - 0.05, 0.0, 1.0));
-	if (arg_screen && !arg_no_waterfog)
+	if (arg_screen && !useDepth && !arg_no_waterfog)
 		fogged = mix(fogged, arg_fogtint, 0.18);
 	if (!arg_basetex)
 		fres *= clamp((fogw - 0.05) * 20.0, 0.0, 1.0);
 
 	vec3 refl;
-	if (arg_lqwater || arg_screen)
+	if (arg_screen && useDepth && !arg_lqwater)
+	{
+		// GL P1020: no reflection render. March the reflected ray, kept above the plane, through the view's depth
+		// copy (24 steps from 4 units, growing x1.35); a hit samples the colour copy, a ray that leaves the
+		// screen or finds nothing the fog colour. Vulkan's screen rows run top first: flip y as ftetransform.
+		vec3 up = normalize(tangentToWorld[2]);
+		vec3 rd = reflect(-view, worldNormal);
+		rd = normalize(rd + up * max(0.0, 0.05 - dot(rd, up)));
+		vec3 rp = wpos;
+		float rs = 4.0;
+		vec2 huv = vec2(-1.0);
+		for (int ri = 0; ri < 24; ri++)
+		{
+			rp += rd * rs;
+			rs *= 1.35;
+			vec4 rc4 = m_modelviewproj * (m_modelinv * vec4(rp, 1.0));
+			if (rc4.w <= 1.0)
+				break;
+			vec2 ruv = vec2(rc4.x, -rc4.y) / rc4.w * 0.5 + 0.5;
+			if (ruv.x < 0.0 || ruv.y < 0.0 || ruv.x > 1.0 || ruv.y > 1.0)
+				break;
+			float sd = eyeDepth(depthAt(ruv));
+			if (rc4.w > sd + 0.5)
+			{
+				if (rc4.w - sd < rs * 2.0)
+					huv = ruv;
+				break;
+			}
+		}
+		refl = (huv.x >= 0.0 ? texture2D(s_refr, huv).rgb : arg_fogtint) * arg_tint_refl;
+	}
+	else if (arg_lqwater || arg_screen)
 	{
 		if (REFLECTCUBEMASK)
 			refl = textureCube(s_reflectcube, reflect(-view, worldNormal)).rgb * arg_tint_refl;

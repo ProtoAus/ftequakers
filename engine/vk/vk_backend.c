@@ -1377,6 +1377,7 @@ static void VKBE_StrataInpass(int on)
 }
 #endif
 
+static void VKBE_ScreenWaterReset(void);
 void VKBE_Init(void)
 {
 	int i;
@@ -1386,6 +1387,7 @@ void VKBE_Init(void)
 
 	be_maxpasses = 1;
 	memset(&shaderstate, 0, sizeof(shaderstate));
+	VKBE_ScreenWaterReset();	//FTESurf Patch 2490: its textures went with the last renderer
 	shaderstate.inited = true;
 	for (i = 0; i < MAXRLIGHTMAPS; i++)
 		shaderstate.dummybatch.lightmap[i] = -1;
@@ -2342,6 +2344,44 @@ static texid_t VKBE_NestedRefractTexture(void)
 	return r_blackimage;
 }
 
+/*FTESurf Patch 2490: hl2_water 5 on Vulkan, GL's screen water (P1020, T_Gen_ScreenWater). A view's first screen-water
+  batch (the plugin sorts it seethrough: after the opaque world) copies the colour ($currentrender) and the depth
+  ($currentdepth) in one pass break; the view's later screen water reads the same pair. The depth copy keeps the
+  scene's samples: a multisampled one is read by vmt/water_ms / vmt/wateranim_ms (sample 0). Anything else that
+  copies the colour (a Refract pane) ends the pair, so the next screen water copies again. Top-level views only.*/
+static struct
+{
+	const struct vk_rendertarg *targ;	// the view's target the pair belongs to
+	unsigned int view;	// vk_screenview when copied
+	qboolean valid, ms;
+	qboolean msbound;	// this draw's program is a _ms variant (BE_TrySetupMeshProgram)
+	texid_t tex[2];	// single-sampled, multisampled
+	VkSampleCountFlagBits samples[2];	// what each image was made with (vid_multisample can change)
+} vk_screendepth;
+static unsigned int vk_screenview;
+static void VKBE_ScreenWaterReset(void)
+{
+	memset(&vk_screendepth, 0, sizeof(vk_screendepth));
+}
+void VKBE_ScreenWaterNewView(void)
+{	// every view (vk_init.c VK_R_RenderView), as GL's GLBE_DrawWorld resets be_*copied
+	++vk_screenview;
+}
+static qboolean VKBE_ScreenWater(const shader_t *sh)
+{
+	int i;
+	if (!sh || !(sh->flags & SHADER_HASCURRENTRENDER))
+		return false;
+	for (i = 0; i < sh->numpasses; i++)
+		if (sh->passes[i].texgen == T_GEN_CURRENTDEPTH)
+			return true;
+	return false;
+}
+static qboolean VKBE_ScreenWaterCopied(void)
+{
+	return vk_screendepth.valid && vk_screendepth.targ == vk.rendertarg && vk_screendepth.view == vk_screenview && !r_refdef.recurse;
+}
+
 static texid_t SelectPassTexture(const shaderpass_t *pass)
 {
 	struct vk_water_targets *water = &shaderstate.water[r_refdef.recurse];
@@ -2467,7 +2507,9 @@ static texid_t SelectPassTexture(const shaderpass_t *pass)
 
 	case T_GEN_SOURCECUBE:	//used for render-to-texture targets
 		return r_blackcubeimage;
-	case T_GEN_CURRENTDEPTH:	//FTESurf Patch 1020: GL only; white reads as far
+	case T_GEN_CURRENTDEPTH:	//FTESurf Patch 2490: the view's depth copy; white (single-sampled) reads as far
+		if (VKBE_ScreenWaterCopied() && vk_screendepth.ms == vk_screendepth.msbound && TEXLOADED(vk_screendepth.tex[vk_screendepth.ms]))
+			return vk_screendepth.tex[vk_screendepth.ms];
 		return r_whiteimage;
 
 	case T_GEN_GBUFFER0:
@@ -2584,7 +2626,114 @@ static qboolean VKBE_SwapCurrentRender(struct vk_rendertarg *targ, vk_image_t *i
 	return true;
 }
 
-static qboolean T_Gen_CurrentRender(void)
+// P2490: the depth copy's image, the scene depth's format and samples, sampled through a depth view.
+static vk_image_t *VKBE_ScreenDepthImage(const struct vk_rendertarg *targ, qboolean ms)
+{
+	texid_t *slot = &vk_screendepth.tex[ms];
+	VkImageCreateInfo ici = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+	VkImageViewCreateInfo ivci = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+	const VkSampleCountFlagBits samples = ms ? vk.multisamplebits : VK_SAMPLE_COUNT_1_BIT;
+	vk_image_t *img;
+	if (!*slot)
+		*slot = Image_CreateTexture(ms ? "***$currentdepth_ms***" : "***$currentdepth***", NULL, IF_NEAREST|IF_CLAMP|IF_NOPURGE);
+	img = (*slot)->vkimage;
+	if (img && img->width == targ->width && img->height == targ->height && img->vkformat == vk.depthformat &&
+		vk_screendepth.samples[ms] == samples)
+		return img;
+	VK_DestroyTexture(*slot);	// the old image may still be in flight: it goes at frame end
+	(*slot)->status = TEX_NOTLOADED;
+	ici.imageType = VK_IMAGE_TYPE_2D;
+	ici.format = vk.depthformat;
+	ici.extent.width = targ->width;
+	ici.extent.height = targ->height;
+	ici.extent.depth = 1;
+	ici.mipLevels = 1;
+	ici.arrayLayers = 1;
+	ici.samples = samples;
+	ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+	ici.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+	ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+	img = Z_Malloc(sizeof(*img));
+	if (vkCreateImage(vk.device, &ici, vkallocationcb, &img->image) != VK_SUCCESS)
+	{
+		Z_Free(img);
+		return NULL;
+	}
+	DebugSetName(VK_OBJECT_TYPE_IMAGE, (uint64_t)img->image, (*slot)->ident);
+	if (!VK_AllocateBindImageMemory(img, true))
+	{
+		VK_DestroyVkTexture(img);
+		Z_Free(img);
+		return NULL;
+	}
+	ivci.image = img->image;
+	ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+	ivci.format = vk.depthformat;
+	ivci.components.r = VK_COMPONENT_SWIZZLE_R;
+	ivci.components.g = VK_COMPONENT_SWIZZLE_G;
+	ivci.components.b = VK_COMPONENT_SWIZZLE_B;
+	ivci.components.a = VK_COMPONENT_SWIZZLE_A;
+	ivci.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;	// a sampled view names one aspect
+	ivci.subresourceRange.levelCount = 1;
+	ivci.subresourceRange.layerCount = 1;
+	if (vkCreateImageView(vk.device, &ivci, vkallocationcb, &img->view) != VK_SUCCESS)
+	{
+		img->view = VK_NULL_HANDLE;
+		VK_DestroyVkTexture(img);
+		Z_Free(img);
+		return NULL;
+	}
+	img->vkformat = vk.depthformat;
+	img->usage = ici.usage;
+	img->width = targ->width;
+	img->height = targ->height;
+	img->layers = img->mipcount = 1;
+	vk_screendepth.samples[ms] = samples;
+	img->type = PTI_2D;
+	img->layout = VK_IMAGE_LAYOUT_UNDEFINED;
+	VK_CreateSampler(IF_NEAREST|IF_CLAMP, img);
+	(*slot)->vkimage = img;
+	(*slot)->vkdescriptor = VK_NULL_HANDLE;
+	(*slot)->width = targ->width;
+	(*slot)->height = targ->height;
+	(*slot)->status = TEX_LOADED;
+	return img;
+}
+// Inside T_Gen_CurrentRender's pass break: the ended pass left its depth as an attachment.
+static void VKBE_CopyScreenDepth(struct vk_rendertarg *targ)
+{
+	const VkPipelineStageFlags depthstages = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+	const VkAccessFlags depthaccess = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+	const qboolean ms = (targ->rpassflags & RP_MULTISAMPLE) != 0;
+	const VkImageAspectFlags aspect = VKBE_DepthAspect();
+	vk_image_t *dst;
+	VkImageCopy region = {{0}};
+	vk_screendepth.valid = false;
+	if (!(targ->depth.usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) || !(dst = VKBE_ScreenDepthImage(targ, ms)))
+		return;
+	set_image_layout(targ->cbuf, targ->depth.image, aspect, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, depthaccess, depthstages,
+		VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+	set_image_layout(targ->cbuf, dst->image, aspect, dst->layout, dst->layout == VK_IMAGE_LAYOUT_UNDEFINED ? 0 : VK_ACCESS_SHADER_READ_BIT,
+		VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+	region.srcSubresource.aspectMask = region.dstSubresource.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+	region.srcSubresource.layerCount = region.dstSubresource.layerCount = 1;
+	region.extent.width = targ->width;
+	region.extent.height = targ->height;
+	region.extent.depth = 1;
+	vkCmdCopyImage(targ->cbuf, targ->depth.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+	set_image_layout(targ->cbuf, dst->image, aspect, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+		VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+	dst->layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+	set_image_layout(targ->cbuf, targ->depth.image, aspect, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT,
+		VK_PIPELINE_STAGE_TRANSFER_BIT, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, depthaccess, depthstages);	// the resumed pass loads it
+	vk_screendepth.targ = targ;
+	vk_screendepth.view = vk_screenview;
+	vk_screendepth.ms = ms;
+	vk_screendepth.valid = true;
+}
+
+static qboolean T_Gen_CurrentRender(qboolean screendepth)
 {
 	struct vk_rendertarg *targ = vk.rendertarg;
 	vk_image_t *img;
@@ -2696,6 +2845,10 @@ static qboolean T_Gen_CurrentRender(void)
 	}
 
 
+	if (screendepth)
+		VKBE_CopyScreenDepth(targ);	// P2490: the depth beside this colour copy
+	else
+		vk_screendepth.valid = false;	// the colour copy is no longer screen water's
 	vkCmdBeginRenderPass(targ->cbuf, &targ->restartinfo, VK_SUBPASS_CONTENTS_INLINE);
 	vkbe_flatcopytarget = NULL;	// the capture image no longer holds the shared pane copy
 	if (VKBE_RefractPrimaryView() && !(r_refdef.flags & RDF_NOWORLDMODEL) &&
@@ -5690,6 +5843,27 @@ static qboolean BE_TrySetupMeshProgram(program_t *p, shaderpass_t *pass, unsigne
 		}
 	}
 
+	// FTESurf Patch 2490: #SCREEN water over a multisampled view's depth copy reads it with the _ms variant (depth:2DMS).
+	vk_screendepth.msbound = false;
+	if (p->name && VKBE_ScreenWaterCopied() && vk_screendepth.ms && Q_strcasestr(p->name, "#SCREEN") &&
+		(!strncmp(p->name, "vmt/water#", 10) || !strncmp(p->name, "vmt/wateranim#", 14)))
+	{
+		const char *args = strchr(p->name, '#');
+		char name[512];
+		program_t *variant = NULL;
+		if (strlen(p->name) < sizeof(name) - 4)
+		{
+			Q_snprintfz(name, sizeof(name), "%.*s_ms%s", (int)(args - p->name), p->name, args);
+			variant = Shader_FindGeneric(name, QR_VULKAN);
+		}
+		if (variant)
+		{
+			p = variant;
+			vk_screendepth.msbound = true;
+			Shader_ReleaseGeneric(variant);
+		}
+	}
+
 	// Both alias paths must avoid writing a missing descriptor or a 2D fallback.
 	if (p->name && !strncmp(p->name, arrayprog, sizeof(arrayprog)-1) &&
 			(!p->name[sizeof(arrayprog)-1] || p->name[sizeof(arrayprog)-1] == '#') &&
@@ -6377,12 +6551,17 @@ static void BE_DrawMeshChain_Body(void)
 				vk_nested_refract++;
 		}
 	}
+	else if (VKBE_ScreenWater(altshader))
+	{	// FTESurf Patch 2490: one colour and depth copy per view, taken by its first screen-water batch
+		if (!VKBE_ScreenWaterCopied() && !T_Gen_CurrentRender(true))
+			return;
+	}
 	else if (altshader->flags & SHADER_HASCURRENTRENDER)
 	{
 		qboolean flat = VKBE_FlatRefractPane(altshader);
 		if (!(flat && vk.rendertarg == vkbe_flatcopytarget && TEXLOADED(*VKBE_CurrentRenderSlot())))
 		{
-			if (!T_Gen_CurrentRender())
+			if (!T_Gen_CurrentRender(false))
 				return; // Don't sample a stale copy from another view.
 			if (flat)
 				vkbe_flatcopytarget = vk.rendertarg;
@@ -8456,9 +8635,9 @@ void VKBE_RT_Gen(struct vk_rendertarg *targ, vk_image_t *colour, uint32_t width,
 		DebugSetName(VK_OBJECT_TYPE_IMAGE, (uint64_t)targ->mscolour.image, "RT MS Colour");
 		VK_AllocateBindImageMemory(&targ->mscolour, true);
 	}
-	else
-		depth_imginfo.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;	//vk_init.c VK_SceneDepthKeep copies the scene's
+	depth_imginfo.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;	//vk_init.c VK_SceneDepthKeep copies the scene's, P2490 screen water any
 	VkAssert(vkCreateImage(vk.device, &depth_imginfo, vkallocationcb, &targ->depth.image));
+	targ->depth.usage = depth_imginfo.usage;	//P2490: VKBE_CopyScreenDepth checks it
 	DebugSetName(VK_OBJECT_TYPE_IMAGE, (uint64_t)targ->depth.image,
 		targ == &shaderstate.water[r_refdef.recurse].reflection ? "Water Reflection Depth" :
 		targ == &shaderstate.water[r_refdef.recurse].refraction ? "Water Refraction Depth" : "RT Depth");
@@ -10158,7 +10337,7 @@ static qboolean BE_GenerateRefraction(batch_t *batch, shader_t *bs)
 	else if (refraction)
 	{
 		R_DrawPortal(batch, cl.worldmodel->batches, NULL, 3, false, NULL, false, false);
-		shaderstate.tex_refraction = T_Gen_CurrentRender() ? *VKBE_CurrentRenderSlot() : r_nulltex;
+		shaderstate.tex_refraction = T_Gen_CurrentRender(false) ? *VKBE_CurrentRenderSlot() : r_nulltex;
 	}
 	/*
 	if (bs->flags & SHADER_HASRIPPLEMAP)

@@ -22,7 +22,7 @@ assert be.index('VKBE_DrawChildScene();') < be.index('r_refdef = oldrefdef;', be
 sky = be[be.index('if (sky->meshes > sky->firstmesh && R_DrawSkyroom'):]
 assert sky.index('cl_numvisedicts = count;') < sky.index('BE_ClearView(false)')
 assert 'return r_refdef.recurse ? VKBE_NestedRefractTexture() : *VKBE_CurrentRenderSlot();' in be
-assert 'slot = VKBE_CurrentRenderSlot();' in function(be, 'static qboolean T_Gen_CurrentRender(void)')
+assert 'slot = VKBE_CurrentRenderSlot();' in function(be, 'static qboolean T_Gen_CurrentRender(qboolean screendepth)')
 assert 'if (pass->texgen != T_GEN_CURRENTRENDER || r_refdef.recurse)' in be
 
 code = r'''

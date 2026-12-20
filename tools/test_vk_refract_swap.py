@@ -20,7 +20,7 @@ def function(text, name):
     return text[start:text.index('\n}', start)+2]+'\n'
 
 
-tgen = function(be, 'static qboolean T_Gen_CurrentRender(void)')
+tgen = function(be, 'static qboolean T_Gen_CurrentRender(qboolean screendepth)')
 # The trade replaces only the copy, after the pass ended and before it resumes; a new copy image is resolvable.
 assert tgen.index('vkCmdEndRenderPass(targ->cbuf);') < tgen.index('VKBE_SwapCurrentRender(targ, img, slot, resolved)') \
     < tgen.index('vkCmdCopyImage(') < tgen.index('vkCmdBeginRenderPass(targ->cbuf, &targ->restartinfo')
