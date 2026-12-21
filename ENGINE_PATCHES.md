@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2576 — Prepare dust, precipitation and additive faces before the first water view (Vulkan client)
+
+**Problem.** A 74-map opening survey found dust stalls at different exposure gains and snow appearing in two render targets. On surf_happyhands the first reflection also compiled a lightmapped additive face: the world scan ends at BLEND, before ADDITIVE. Together those cost a 54 ms frame.
+
+**Change.** Use the stock material pass to queue each registered dust and map snow program with its actual state and gain. Include additive lightmapped materials, not all opaque faces. Same queue limits and draw paths. Extra work at load: 5, 4, 1 and 4 more queued keys in the four samples below.
+
+**Verified.** Linux RTX 2080 SUPER, 1080p Vulkan 4x MSAA full effects off-season. P2575 versus this change, fresh caches per client, same four maps in order, 8.5 seconds each from replay start plus repeat, r_spikes 1. Worst first-pass frame: surf_happyhands 53.75 to 12.70 ms, surf_lt_unicorn 14.58 to 4.97, surf_whiteout 11.32 to 4.88, surf_forgotten 15.31 to 3.24. The targeted draw-time builds disappeared; Happyhands still compiled vmt/detail (11.71 ms). No sustained FPS or map loading gain claimed. All 15 test_vk scripts passed, including captured blend, winding, offset and nonmatching-family controls.
+
 ## Patch 2575 — Speed blur on Vulkan (client engine)
 
 **Problem.** The Graphics speed blur switch and the camera velocity from the game reached Vulkan, but only OpenGL drew the effect.

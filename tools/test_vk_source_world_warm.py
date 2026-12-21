@@ -809,6 +809,37 @@ int main(void)
         clear();
         p.name="vmt/refractanimx";
         assert(!VKBE_WarmSourceMaterial(&s,target,0,false));
+        {
+            // P2576: tags here are not interchangeable. Keep each registered
+            // program's flags and the scene/capture formats from actual draws.
+            shader_t particles = s;
+            particles.remapto = &particles;
+            particles.sort = SHADER_SORT_ADDITIVE;
+            particles.flags = SHADER_POLYGONOFFSET;
+            particles.passes[0].shaderbits = SBITS_MISC_FULLRATE | SBITS_SRCBLEND_ONE | SBITS_DSTBLEND_ONE_MINUS_SRC_ALPHA;
+            p.name = "ftesurf_motes#GAIN=1.8";
+            assert(VKBE_WarmSourceMaterial(&particles,target,0,false)==1);
+            assert(VKBE_WarmSourceMaterial(&particles,0,0,false)==1);
+            assert(!VKBE_WarmSourceMaterial(&particles,0,0,false));
+            assert(BE_FindPipeline(&p,0x40,0x400062,target) && BE_FindPipeline(&p,0x40,0x400062,0));
+            clear();
+            particles.flags = 0;
+            p.name = "ftesurf_psnow";
+            assert(VKBE_WarmSourceMaterial(&particles,target,0,false)==1);
+            assert(BE_FindPipeline(&p,0,0x400062,target));
+            clear();
+            p.name = "ftesurf_psnow_extra";
+            assert(!VKBE_WarmSourceMaterial(&particles,target,0,false));
+            p.name = "vmt/lightmapped#ADDITIVE";
+            particles.flags = SHADER_CULL_FRONT;
+            particles.passes[0].shaderbits = SBITS_MISC_FULLRATE | SBITS_SRCBLEND_ONE | SBITS_DSTBLEND_ONE;
+            assert(VKBE_WarmSourceMaterial(&particles,0,SHADER_CULL_FLIP,false)==1);
+            assert(BE_FindPipeline(&p,SHADER_CULL_BACK,0x400022,0));
+            clear();
+            particles.sort = SHADER_SORT_OPAQUE;
+            assert(!VKBE_WarmSourceMaterial(&particles,0,0,false));
+            puts("PASS: registered dust gain, map snow and additive lightmapped captures; no opaque fanout");
+        }
         p.name="vmt/twotexture#SCROLL=1";
         s.passes[0].shaderbits = SBITS_SRCBLEND_SRC_ALPHA | SBITS_DSTBLEND_ONE;
         assert(VKBE_WarmSourceMaterial(&s,target,0,true)==1);
