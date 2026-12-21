@@ -461,6 +461,7 @@ qboolean R_SourceRefractIntoAir(const refdef_t *outer, const batch_t *batch, int
 qboolean R_SourceWaterViewBatch(batch_t *batch, batch_t **capture, shader_t **shader, unsigned int *need);
 qboolean R_SourceWaterLodCheap(const batch_t *batch);
 qboolean R_SourceWaterViewMulti(void);	//P2505
+qboolean GLR_BatchPlane(batch_t *batch, plane_t *out);
 static qboolean sourcewaterview;
 static unsigned int sourcewaterheld;
 
@@ -471,6 +472,14 @@ struct vk_water_history_key
 {
 	model_t *world;
 	shader_t *shader;
+	// P2571: an inline brush owns its mesh in local space. The entity slot itself
+	// is recycled every frame. Changing either the transform or the clip mode
+	// invalidates old captures even when the plane and mesh pointers match.
+	const model_t *owner;
+	int ownerkey;
+	vec3_t origin, axis[3];
+	float scale;
+	qboolean multiplane;
 	int server, viewentity, area, cluster, cluster2, flags, samples, mode, novis;
 	unsigned int meshes, shadergen, batchgen, need, fbwidth, fbheight, rw, rh, tw, th;
 	unsigned int msaa, depthformat, colourformat, sceneflags;
@@ -9878,15 +9887,29 @@ static qboolean BE_WaterSameKey(const struct vk_water_key *a, const struct vk_wa
 		a->contents == b->contents && a->noents == b->noents;
 }
 
-static qboolean BE_WaterKey(batch_t *batch, struct vk_water_key *key)
+static qboolean BE_WaterKey(batch_t *batch, struct vk_water_key *key, qboolean shared)
 {
 	extern cvar_t r_waterviews;
 	model_t *world = cl.worldmodel;
 	const mesh_t *mesh = batch->mesh[batch->firstmesh];
 	if (!r_waterviews.ival || !world || world->fromgame != fg_new || !world->funcs.InfoForPoint ||
-		batch->ent != &r_worldentity || batch->buildmeshes || (batch->shader->flags & (SHADER_AGEN_PORTAL | SHADER_HASPORTAL)) ||
+		batch->buildmeshes || (batch->shader->flags & (SHADER_AGEN_PORTAL | SHADER_HASPORTAL)) ||
 		r_refdef.forcevis || r_voidview || !mesh || !mesh->xyz_array || !mesh->numvertexes)
 		return false;
+	if (batch->ent != &r_worldentity)
+	{
+#ifdef GLQUAKE
+		// Only the shared first writer has a history key including its owner.
+		// Match the world-space plane used both for selection and for clipping.
+		const entity_t *e = batch->ent;
+		if (!shared || !e || !e->model || e->model->type != mod_brush || e->model->submodelof != world ||
+			(e->scale > 0 && e->scale != 1) || !GLR_BatchPlane(batch, &key->plane))
+			return false;
+		return DotProduct(r_refdef.vieworg, key->plane.normal) - key->plane.dist >= -r_refdef.mindist;
+#else
+		return false;
+#endif
+	}
 	if (mesh->normals_array)
 		VectorCopy(mesh->normals_array[0], key->plane.normal);
 	else
@@ -10248,12 +10271,22 @@ static qboolean BE_GenerateRefraction(batch_t *batch, shader_t *bs)
 			r_refdef.playerview == &cl.playerview[0] && !r_refdef.rt_destcolour[0].texname[0] &&
 			!r_refdef.rt_depth.texname[0] && !(bs->flags & SHADER_AGEN_PORTAL) &&
 			!batch->firstmesh && batch->meshes && batch->meshes <= countof(vk_water_history.members) &&
-			drawrefract && BE_WaterKey(batch, &refract);
+			drawrefract && BE_WaterKey(batch, &refract, true);
 		if (remember)
 		{
 			extern unsigned int r_shadergeneration, r_batchgeneration;
 			memset(&key, 0, sizeof(key));
 			key.world = cl.worldmodel;
+			key.multiplane = R_SourceWaterViewMulti();
+			if (batch->ent != &r_worldentity)
+			{
+				const entity_t *e = batch->ent;
+				key.owner = e->model;
+				key.ownerkey = e->keynum;
+				VectorCopy(e->origin, key.origin);
+				memcpy(key.axis, e->axis, sizeof(key.axis));
+				key.scale = e->scale;
+			}
 			key.server = cl.servercount;
 			key.viewentity = r_refdef.playerview->viewentity;
 			key.shader = bs;
@@ -10297,7 +10330,7 @@ static qboolean BE_GenerateRefraction(batch_t *batch, shader_t *bs)
 		}
 	}
 #endif
-	eligible = !level && !shared && (reflection || texcapture) && BE_WaterKey(batch, &reflect);
+	eligible = !level && !shared && (reflection || texcapture) && BE_WaterKey(batch, &reflect, false);
 	if (eligible)
 	{
 		model_t *world = cl.worldmodel;

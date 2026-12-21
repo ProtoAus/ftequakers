@@ -23,6 +23,7 @@ source=r'''
 #define Con_Printf(...) ((void)0)
 enum {VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL=1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL=2, SHADER_HASREFLECT=4, SHADER_HASREFRACTDEPTH=8};
 typedef int qboolean, model_t, mesh_t;
+typedef float vec3_t[3];
 typedef unsigned char qbyte;
 #define MAX_MAP_AREA_BYTES 32
 typedef struct { const char *name; } shader_t;
@@ -90,6 +91,9 @@ int main(void){
     realtime=10.008;
 #define REJECT(change) do {struct vk_water_history_key k=key;struct vk_water_targets w=water; float v[16],e[3];memcpy(v,id,sizeof(v));memcpy(e,eye,sizeof(e));change;assert(!VKBE_KeepWater(&k,&w,members,v,e));assert(vk_water_history.frame==0 && !vk_water_history.refract.reused && !vk_water_history.reflect.reused);}while(0)
     REJECT(members[1]=table+2);members[1]=table+1;
+    // P2571: a translated inline brush can keep its plane and all the same mesh pointers.
+    REJECT(k.owner=&world);REJECT(k.ownerkey=1);REJECT(k.multiplane=true);
+    REJECT(k.origin[0]=32);REJECT(k.axis[1][1]=1);REJECT(k.scale=2);
     REJECT(k.shadergen++);REJECT(k.batchgen++);REJECT(k.areabits[31]++);REJECT(k.novis++);REJECT(k.areabitsknown++);
     REJECT(k.msaa++);REJECT(k.sceneflags++);REJECT(k.colourformat++);REJECT(k.depthformat++);REJECT(k.mode++);REJECT(k.plane[3]++);
     REJECT(e[0]=.0001f);REJECT(e[2]=2000);REJECT(v[0]=.99f);REJECT(v[8]=NAN);REJECT(k.projection[0]=.01f);

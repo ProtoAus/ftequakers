@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2571 — Reuse reflective water captures on inline brushes (Vulkan client)
+
+**Problem.** Greatriver has brush-entity water, not world water. P2505 shared a pair of captures within a frame, but the Vulkan history key excluded every non-world owner, so even a stationary player paid for two extra views every frame. GL could keep them.
+
+**Change.** Admit only the shared Source capture's inline brush from the current world. Use the portal's transformed plane, not its local mesh coordinates. Key the model and entity number, origin, axes, scale and multi-plane refraction clipping by value, never a recycled entity slot. Keep the existing visibility, mesh membership, motion, depth, time, view, owner and consumer gates. Nonshared captures still exclude entity water. No change to resolution, quality settings or default capture rate.
+
+**Verified.** Linux NVIDIA, headless Wayland, 1920x1080 4x MSAA. On surf_greatriver_xtreme_v4 the pre-change warm control redrew both 960x540 targets on every logged frame. Same-build `r_capturerate` 0 vs 60, alternating order: on the CT overlook 372 vs 507 fps, back at spawn 553 vs 801 fps (2.7 s samples). Across four pairs the mean absolute RGB difference stayed below one level in the central 1700x700 crop with animated water. Separate movement run exercised shifted and rotated captures and returned to spawn. `tools/test_vk_water_owner.py` runs the production transform and eligibility gates. `tools/test_vk_water_history.py` rejects owner, transform and clipping changes even with identical mesh pointers. All 14 test_vk scripts passed.
+
 ## Patch 2570 — Prepare the first weapon impact and muzzle flash (Vulkan client)
 
 **Problem.** Registering the art wasn't enough. Vulkan still compiled effects in the first attack frame. A draw in a single-sample offscreen view didn't exercise the main view's keys.
