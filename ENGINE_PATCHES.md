@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2555 — Lost Vulkan window at startup (client engine)
+
+**Problem.** A reported `VK_ERROR_SURFACE_LOST_KHR` at swapchain creation exited through Sys_Error if there was no previous swapchain. Simply returning false from creation tells VK_Init to retry the same dead surface as if the window were minimized.
+
+**Change.** Check the surface queries before consuming their results. Surface loss at a query or creation marks video for reinitialization: at startup fail the video mode so renderer selection can continue, during a rebuild use the existing video restart path. A zero-sized window still defers. This does not turn memory or device errors into successes.
+
+**Verified.** Linux NVIDIA, private headless Wayland compositor. A test-only compiler wrapper replaced the driver result at `vkCreateSwapchainKHR` with surface loss on every call: control exited 1 and wrote the fatal report; candidate failed both Vulkan attempts, initialized GL and ran the final console marker, exit 0 and no fatal report. Normal uninstrumented Vulkan startup also reached the marker. Not a real driver disconnect, Windows test or an in-game resize test.
+
 ## Patch 2544-2550 — Battle Surf: ball lag compensation, whack timing, fall and jump checks, F as use, breakables, impact sounds (game only)
 
 **Problem.** Lex, 21 Dec, after the P2539 latency audit's leftovers: baseballs were not lag-compensated; the whack was judged on packet arrival; the fall dizzy was checked once a server frame; a dizzy body's jump was not stopped on the server. Also: the share key should be +use in Battle/Bomb Surf; bats, sticks, lances and hit balls should damage breakables (50/75/150, 25), once a swing; and surfaces should make CS:S impact sounds.

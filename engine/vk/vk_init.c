@@ -790,22 +790,44 @@ static qboolean VK_CreateSwapChain(void)
 			BOOST_SFLOAT	= 128;
 		}
 
-		VkAssert(vkGetPhysicalDeviceSurfaceFormatsKHR(vk.gpu, vk.surface, &fmtcount, NULL));
-		surffmts = malloc(sizeof(VkSurfaceFormatKHR)*fmtcount);
-		VkAssert(vkGetPhysicalDeviceSurfaceFormatsKHR(vk.gpu, vk.surface, &fmtcount, surffmts));
-
-		VkAssert(vkGetPhysicalDeviceSurfacePresentModesKHR(vk.gpu, vk.surface, &presentmodes, NULL));
-		presentmode = malloc(sizeof(VkPresentModeKHR)*presentmodes);
-		VkAssert(vkGetPhysicalDeviceSurfacePresentModesKHR(vk.gpu, vk.surface, &presentmodes, presentmode));
-
-		err = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(vk.gpu, vk.surface, &surfcaps);
+		// P2555: a window can disappear between any two queries. Never
+		// consume an unwritten count or keep querying a lost surface.
+		const char *query = "vkGetPhysicalDeviceSurfaceFormatsKHR";
+		surffmts = NULL;
+		presentmode = NULL;
+		err = vkGetPhysicalDeviceSurfaceFormatsKHR(vk.gpu, vk.surface, &fmtcount, NULL);
+		if (err == VK_SUCCESS)
+		{
+			surffmts = malloc(sizeof(VkSurfaceFormatKHR)*fmtcount);
+			err = vkGetPhysicalDeviceSurfaceFormatsKHR(vk.gpu, vk.surface, &fmtcount, surffmts);
+		}
+		if (err == VK_SUCCESS)
+		{
+			query = "vkGetPhysicalDeviceSurfacePresentModesKHR";
+			err = vkGetPhysicalDeviceSurfacePresentModesKHR(vk.gpu, vk.surface, &presentmodes, NULL);
+		}
+		if (err == VK_SUCCESS)
+		{
+			presentmode = malloc(sizeof(VkPresentModeKHR)*presentmodes);
+			err = vkGetPhysicalDeviceSurfacePresentModesKHR(vk.gpu, vk.surface, &presentmodes, presentmode);
+		}
+		if (err == VK_SUCCESS)
+		{
+			query = "vkGetPhysicalDeviceSurfaceCapabilitiesKHR";
+			err = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(vk.gpu, vk.surface, &surfcaps);
+		}
 		if (err != VK_SUCCESS || !surfcaps.currentExtent.width || !surfcaps.currentExtent.height)
 		{
 			free(presentmode);
 			free(surffmts);
-			if (err != VK_SUCCESS)
-				Sys_Error("vkGetPhysicalDeviceSurfaceCapabilitiesKHR failed with error %s\n", VK_VKErrorToString(err));
-			return false; // minimized: retry only when the drawable can be presented again
+			if (err == VK_ERROR_SURFACE_LOST_KHR)
+			{
+				Con_Printf(CON_WARNING"%s failed with error %s\n", query, VK_VKErrorToString(err));
+				vk.devicelost = true;
+			}
+			else if (err != VK_SUCCESS && err != VK_INCOMPLETE)
+				Sys_Error("%s failed with error %s\n", query, VK_VKErrorToString(err));
+			return false; // retry a minimized window or a changing format/mode list
 		}
 
 		swapinfo.surface = vk.surface;
@@ -1030,7 +1052,9 @@ static qboolean VK_CreateSwapChain(void)
         case VK_ERROR_SURFACE_LOST_KHR:
         case VK_ERROR_NATIVE_WINDOW_IN_USE_KHR:
         case VK_ERROR_INITIALIZATION_FAILED:
-			if (swapinfo.oldSwapchain)
+			if (err == VK_ERROR_SURFACE_LOST_KHR)
+				vk.devicelost = true;
+			if (swapinfo.oldSwapchain || vk.devicelost)
 				Con_Printf(CON_WARNING"vkCreateSwapchainKHR(%u * %u) failed with error %s\n", swapinfo.imageExtent.width, swapinfo.imageExtent.height, VK_VKErrorToString(err));
 			else
 				Sys_Error("vkCreateSwapchainKHR(%u * %u) failed with error %s\n", swapinfo.imageExtent.width, swapinfo.imageExtent.height, VK_VKErrorToString(err));
@@ -7468,6 +7492,8 @@ qboolean VK_Init(rendererstate_t *info, const char *const*sysextnames, unsigned 
 		}
 #endif
 	}
+	else if (vk.devicelost)
+		return false; // try another mode/backend; only in-game loss needs a vid_restart
 	if (info->srgb > 0 && (vid.flags & VID_SRGB_FB))
 		vid.flags |= VID_SRGBAWARE;
 
