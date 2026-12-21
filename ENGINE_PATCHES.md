@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2556 — Second prediction report on one map (game and tools only)
+
+**Problem.** A previous capture leaves `pe_file_native` set. The next job's first poll checks an old ring deadline before opening the context. Even a complete second dump is rejected locally; the lobby never sees a request.
+
+**Change.** Start each upload in the context phase, keeping the ring timeout and validation intact. In triage distinguish a PM_NORMAL / PM_NONE boundary when the prediction, seed, consecutive acknowledgements and received position agree on it. This is not a verdict about why movement stopped or resumed. Do not suppress captures or relax replay admission.
+
+**Verified.** Linux client and dedicated server, all three QC builds at zero warnings. `test_prederr_upload.py --repeat` made two unpredicted moves 65 seconds apart. Before: two local dumps, one lobby report. After: two complete reports including 437/437 and 512/512 command rows. Inline transport tested, not a live HTTP upload. 49 report-reader and triage tests passed, including missing and contradictory evidence controls.
+
 ## Patch 2555 — Lost Vulkan window at startup (client engine)
 
 **Problem.** A reported `VK_ERROR_SURFACE_LOST_KHR` at swapchain creation exited through Sys_Error if there was no previous swapchain. Simply returning false from creation tells VK_Init to retry the same dead surface as if the window were minimized.
