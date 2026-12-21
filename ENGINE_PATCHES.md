@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2557 — Embedded material filename bytes and missing includes (engine, HL2 plugin, mapdeps)
+
+**Problem.** Some BSPs and their materials refer to the original single-byte names stored in the embedded ZIP. The ZIP reader converts unflagged names from CP437 to UTF-8, so a reference with the original byte no longer matches. The dependency scanner also folded accented characters that the engine treats as distinct bytes. Separately the missing-assets file called a patch material unparseable without naming its absent include.
+
+**Change.** In unprefixed BSP archives only, add a second lookup for unflagged, non-ASCII VMT/VTF names under materials/. The regular spelling has priority in both cached and direct searches. Both names point to one archive member; no extra enumerated files. Mirror that in `tools/mapdeps.py`. Preserve a missing include's name with the parent in the bounded unparsed list, without changing HUD policy or substituting assets.
+
+**Verified.** Linux client, dedicated server and HL2 plugin built. Isolated GL map loads with external packs off: Fruits 104 to 103 missing materials, Vegetables 90 to 87. Only the four packed names (415 + 32 + 310 + 106 world faces) left the reports. Filtered image lists showed the corresponding base images loaded; not a pixel comparison. Lodypreview's counts stayed unchanged; four patch records now point to the same absent skybox VMT. Three embedded archive tests plus six existing map dependency tests passed. No Windows or release-pack test.
+
 ## Patch 2556 — Second prediction report on one map (game and tools only)
 
 **Problem.** A previous capture leaves `pe_file_native` set. The next job's first poll checks an old ring deadline before opening the context. Even a complete second dump is rejected locally; the lobby never sees a request.

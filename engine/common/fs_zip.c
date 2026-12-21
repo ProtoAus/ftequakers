@@ -726,6 +726,17 @@ typedef struct
 #define ZFL_COMPRESSIONTYPE (ZFL_STORED|ZFL_CORRUPT|ZFL_DEFLATED|ZFL_DEFLATE64D|ZFL_BZIP2|ZFL_LZMA)
 
 
+// P2557: the BSP and its embedded VMTs can refer to the original filename
+// bytes, not the ZIP reader's CP437 -> UTF-8 spelling. Keep both lookups on
+// the same member; enumeration, checksums and ordinary ZIPs stay unchanged.
+struct zipmaterialalias
+{
+	struct zipmaterialalias *next;
+	zpackfile_t *file;
+	fsbucket_t bucket;
+	char name[sizeof(((zpackfile_t *)0)->name)];
+};
+
 typedef struct zipfile_s
 {
 	searchpathfuncs_t pub;
@@ -733,6 +744,7 @@ typedef struct zipfile_s
 	char			filename[MAX_OSPATH];
 	unsigned int	numfiles;
 	zpackfile_t		*files;
+	struct zipmaterialalias *materials;
 
 	//spanned zips are weird.
 	//the starting zip is usually the last one, but should be null to simplify ref tracking.
@@ -764,6 +776,15 @@ static void QDECL FSZIP_UnclosePath(searchpathfuncs_t *handle)
 	zipfile_t *zip = (void*)handle;
 	FTE_Atomic32_Inc(&zip->references);
 }
+static void FSZIP_FreeMaterialAliases(zipfile_t *zip)
+{
+	while (zip->materials)
+	{
+		struct zipmaterialalias *alias = zip->materials;
+		zip->materials = alias->next;
+		Z_Free(alias);
+	}
+}
 static void QDECL FSZIP_ClosePath(searchpathfuncs_t *handle)
 {
 	size_t s;
@@ -785,6 +806,7 @@ static void QDECL FSZIP_ClosePath(searchpathfuncs_t *handle)
 	}
 	Z_Free(zip->spans);
 	Sys_DestroyMutex(zip->mutex);
+	FSZIP_FreeMaterialAliases(zip);
 	if (zip->files)
 		Z_Free(zip->files);
 	Z_Free(zip);
@@ -800,6 +822,9 @@ static void QDECL FSZIP_BuildHash(searchpathfuncs_t *handle, int depth, void (QD
 			continue;
 		AddFileHash(depth, zip->files[i].name, &zip->files[i].bucket, &zip->files[i]);
 	}
+	// Exact names win at equal depth. Match the uncached search order below.
+	for (struct zipmaterialalias *a = zip->materials; a; a = a->next)
+		AddFileHash(depth, a->name, &a->bucket, a->file);
 }
 static unsigned int QDECL FSZIP_FLocate(searchpathfuncs_t *handle, flocation_t *loc, const char *filename, void *hashedresult)
 {
@@ -827,6 +852,13 @@ static unsigned int QDECL FSZIP_FLocate(searchpathfuncs_t *handle, flocation_t *
 				break;
 			}
 		}
+		if (!pf)
+			for (struct zipmaterialalias *a = zip->materials; a; a = a->next)
+				if (!Q_strcasecmp(a->name, filename))
+				{
+					pf = a->file;
+					break;
+				}
 	}
 
 	if (pf)
@@ -2291,6 +2323,33 @@ unsigned short ibmtounicode[256] =
 	0x2261,0x00B1,0x2265,0x2264,0x2320,0x2321,0x00F7,0x2248,0x00B0,0x2219,0x00B7,0x221A,0x207F,0x00B2,0x25A0,0x00A0,	//0xf0(maths, printable)
 };
 
+static struct zipmaterialalias *FSZIP_MaterialAlias(zpackfile_t *file, const struct zipcentralentry *entry)
+{
+	char raw[sizeof(file->name)];
+	unsigned int j;
+	qboolean high = false;
+	struct zipmaterialalias *alias;
+	if ((entry->gflags & (1u<<11)) || (file->flags & (ZFL_CORRUPT|ZFL_SYMLINK)) ||
+		entry->fname_len < 15 || entry->fname_len >= sizeof(raw) || strncmp(file->name, "materials/", 10))
+		return NULL;
+	for (j = 0; j < entry->fname_len; j++)
+	{
+		unsigned char c = entry->fname[j];
+		if (c < 32 || c == 127)
+			return NULL;
+		high |= c >= 128;
+		raw[j] = c == '\\' ? '/' : c;
+	}
+	raw[j] = 0;
+	if (!high || strstr(raw, "/../") || (Q_strcasecmp(raw+j-4, ".vmt") && Q_strcasecmp(raw+j-4, ".vtf")))
+		return NULL;
+	alias = Z_Malloc(sizeof(*alias));
+	alias->file = file;
+	Q_strlwr(raw);
+	memcpy(alias->name, raw, j+1);
+	return alias;
+}
+
 static qboolean FSZIP_EnumerateCentralDirectory(zipfile_t *zip, struct zipinfo *info, const char *prefix)
 {
 	qboolean success = false;
@@ -2300,6 +2359,8 @@ static qboolean FSZIP_EnumerateCentralDirectory(zipfile_t *zip, struct zipinfo *
 	unsigned int i, caseflag;
 	char *casechar;
 	qboolean tasprobe = COM_CheckParm("-tas-vfs-probe") != 0;
+	qboolean bsp = !prefix && !Q_strcasecmp(COM_GetFileExtension(zip->filename, NULL), ".bsp");
+	struct zipmaterialalias **nextalias = &zip->materials;
 	//lazily read the entire thing.
 	qbyte *centraldir = BZ_Malloc(info->centraldir_size);
 	if (centraldir)
@@ -2394,17 +2455,26 @@ static qboolean FSZIP_EnumerateCentralDirectory(zipfile_t *zip, struct zipinfo *
 				f->flags = entry.flags|caseflag;
 				f->mtime = entry.mtime;
 
+				if (bsp)
+				{
+					*nextalias = FSZIP_MaterialAlias(f, &entry);
+					if (*nextalias)
+						nextalias = &(*nextalias)->next;
+				}
+
 				f++;
 			}
 
 			success = i == zip->numfiles;
 			if (!success)
 			{
+				FSZIP_FreeMaterialAliases(zip);
 				Z_Free(zip->files);
 				zip->files = NULL;
 				zip->numfiles = 0;
 			}
-			zip->numfiles = f - zip->files;
+			else
+				zip->numfiles = f - zip->files;
 		}
 	}
 

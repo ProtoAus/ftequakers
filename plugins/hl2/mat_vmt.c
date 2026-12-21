@@ -323,6 +323,7 @@ char vmt_stat_missing_name[VMT_MISSING_LIST][MAX_QPATH];
 //mounted, the other wants this plugin to understand a key it does not.
 int vmt_stat_unparsed;
 char vmt_stat_unparsed_name[VMT_MISSING_LIST][MAX_QPATH];
+char vmt_stat_unparsed_include[VMT_MISSING_LIST][MAX_QPATH];
 //Unsupported classes resolve and parse, but can still draw a missing-image fallback.
 static char vmt_unsupported_material[VMT_MISSING_LIST][MAX_QPATH];
 static char vmt_unsupported_class[VMT_MISSING_LIST][64];
@@ -6586,7 +6587,11 @@ static qboolean Shader_LoadVMT(parsestate_t *ps, const char *filename, void (*Lo
 				if (!VMT_CensusSeen(vmt_stat_unparsed_name, vmt_stat_unparsed, vmtname))
 				{
 					if (vmt_stat_unparsed < VMT_MISSING_LIST)
+					{
 						Q_strlcpy(vmt_stat_unparsed_name[vmt_stat_unparsed], vmtname, MAX_QPATH);
+						// P2557: the parent exists, but another file it needs may not.
+						Q_strlcpy(vmt_stat_unparsed_include[vmt_stat_unparsed], st.missinginclude, MAX_QPATH);
+					}
 					vmt_stat_unparsed++;
 				}
 			}

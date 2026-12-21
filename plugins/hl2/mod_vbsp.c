@@ -139,6 +139,7 @@ static qboolean vmt_miss_quiet;	//FTESurf Patch 1560: every load-time miss is li
 extern char vmt_stat_missing_name[VMT_MISSING_LIST][MAX_QPATH];
 extern int vmt_stat_unparsed;	//FTESurf Patch 181, found but would not parse -- a different fault
 extern char vmt_stat_unparsed_name[VMT_MISSING_LIST][MAX_QPATH];
+extern char vmt_stat_unparsed_include[VMT_MISSING_LIST][MAX_QPATH];
 void Mat_VMT_ResetStats (void);
 extern qboolean vmt_hdrmap;	//FTESurf Patch 2308, mat_vmt.c
 extern qboolean vmt_ldrprobes;	//P2402: baked probes with LDR lighting (not unlit or cubemapdefault)
@@ -9340,7 +9341,7 @@ static void VBSP_AssetSnapshot(model_t *mod)
 	struct tm *utc = gmtime(&now);
 	int i, state = (int)cvarfuncs->GetFloat("fs_automount_state");
 	int unparsed = min(vmt_unparsed_atload, VMT_MISSING_LIST);
-	size_t at, size = sizeof(spec) + sizeof(nogame) + 1024 + vmt_miss_reasons*(MAX_QPATH+256) + unparsed*(MAX_QPATH+48);
+	size_t at, size = sizeof(spec) + sizeof(nogame) + 1024 + vmt_miss_reasons*(MAX_QPATH+256) + unparsed*(2*MAX_QPATH+64);
 	char *text = plugfuncs->GMalloc(&mod->memgroup, size);
 
 	prv->asset_models = cvarfuncs->GetNVFDG("mod_unresolved", NULL, 0, NULL, NULL);
@@ -9373,7 +9374,16 @@ static void VBSP_AssetSnapshot(model_t *mod)
 	}
 	for (i = 0; i < unparsed; i++)
 	{
-		Q_snprintfz(text+at, size-at, "%s\tfound but did not parse; using defaults\n", vmt_stat_unparsed_name[i]);
+		if (*vmt_stat_unparsed_include[i])
+		{
+			char leaf[MAX_QPATH], *c;
+			Q_strlcpy(leaf, vmt_stat_unparsed_include[i], sizeof(leaf));
+			for (c = leaf; *c; ++c)
+				if ((unsigned char)*c < 32 || *c == 127) *c = '?';
+			Q_snprintfz(text+at, size-at, "%s\tfound; missing include: %s.vmt\n", vmt_stat_unparsed_name[i], leaf);
+		}
+		else
+			Q_snprintfz(text+at, size-at, "%s\tfound but did not parse; using defaults\n", vmt_stat_unparsed_name[i]);
 		at += strlen(text+at);
 	}
 	if (vmt_census_atload > vmt_miss_reasons || vmt_unparsed_atload > unparsed)
