@@ -5397,6 +5397,24 @@ static qboolean VKBE_CanWarmWorld(const model_t *world)
 		vk.backbuf_count && vk.multisamplebits && world && world->loadstate == MLS_LOADED &&
 		(world->engineflags & MDLF_SOURCEBSP) && !world->submodelof;
 }
+// P2570: the weapon flash, impact flecks and projected cuts use the main view's
+// render pass even on foggy maps. A single-sample offscreen draw won't warm it.
+static void VKBE_WarmWeaponEffects(unsigned int target, unsigned int flip)
+{
+	extern cvar_t r_halfrate;
+	const unsigned int full = r_halfrate.ival ? 0 : SBITS_MISC_FULLRATE;
+	program_t *p = Shader_FindGeneric("default2d", QR_VULKAN);
+	if (p)
+	{
+		VKBE_WarmSourcePipeline(p, 0, full | SBITS_SRCBLEND_ONE | SBITS_DSTBLEND_ONE, 0, target, false);
+		Shader_ReleaseGeneric(p);
+	}
+	VKBE_WarmSourcePipeline(shaderstate.programfixedemu[0], 0,
+		full | SBITS_SRCBLEND_SRC_ALPHA | SBITS_DSTBLEND_ONE_MINUS_SRC_ALPHA, 0, target, false);
+	VKBE_WarmSourcePipeline(shaderstate.programfixedemu[1], BE_PipelineFlags(SHADER_CULL_FRONT | SHADER_POLYGONOFFSET, flip),
+		full | SBITS_SRCBLEND_DST_COLOR | SBITS_DSTBLEND_SRC_COLOR, 0, target, false);
+}
+
 // Emitters and progless geometry can first appear in a water view. Predict
 // only their common stock keys; no new shader_t or texture registrations.
 static void VKBE_WarmEffectView(unsigned int target, unsigned int flip, qboolean capture)
@@ -5693,6 +5711,8 @@ void VKBE_SourceWorldMapActive(void)
 		if (phase == active)
 		{
 			VKBE_WarmVisibleMaterials(target, flip, fogged, reflects, reflecttarget, refracts, &scanned);
+			if (shaderstate.programfixedemu[0] && vkwarm.count < VK_WARM_JOBS && Sys_DoubleTime() < deadline)
+				VKBE_WarmWeaponEffects(target, flip);
 			if (fogged && scanned < 65536 && vkwarm.count < VK_WARM_JOBS && Sys_DoubleTime() < deadline)
 			{
 				VKBE_WarmEffectView(target, flip, false);

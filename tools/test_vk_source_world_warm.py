@@ -135,7 +135,7 @@ entity_t r_worldentity;
 #define Q_snprintfz snprintf
 #undef Q_strncpyz
 #define Q_strncpyz(d, s, n) snprintf(d, n, "%s", s)
-static program_t sunvariant, sky, flakes, sprite, twice, motes, depthprog;
+static program_t sunvariant, sky, flakes, sprite, twice, motes, depthprog, flash;
 #undef Cvar_FindVar
 static cvar_t test_cva, test_cvb, mapfog;
 static int mapfog_registered;
@@ -152,6 +152,7 @@ program_t *Shader_FindGeneric(char *name, int qrtype)
     assert(qrtype == QR_VULKAN);
     if (!strcmp(name, "vmt/skyface")) return sky.vert ? &sky : NULL;
     if (!strcmp(name, "ftesurf_snow")) return flakes.vert ? &flakes : NULL;
+    if (!strcmp(name, "default2d")) return flash.vert ? &flash : NULL;
     if (!strcmp(name, "defaultsprite")) return sprite.vert ? &sprite : NULL;
     if (!strcmp(name, "defaultsprite#TWICE")) return twice.vert ? &twice : NULL;
     if (!strcmp(name, "ftesurf_motes#GAIN=1")) return motes.vert ? &motes : NULL;
@@ -160,7 +161,7 @@ program_t *Shader_FindGeneric(char *name, int qrtype)
     ++sunlookups;
     return sunvariant.vert ? &sunvariant : NULL;
 }
-void Shader_ReleaseGeneric(program_t *prog) { assert(prog == &sunvariant || prog == &sky || prog == &flakes || prog==&sprite || prog==&twice || prog==&motes || prog==&depthprog); }
+void Shader_ReleaseGeneric(program_t *prog) { assert(prog == &sunvariant || prog == &sky || prog == &flakes || prog==&sprite || prog==&twice || prog==&motes || prog==&depthprog || prog==&flash); }
 #undef qrenderer
 #define qrenderer QR_VULKAN
 #undef Sys_IsMainThread
@@ -802,6 +803,18 @@ int main(void)
             n=0;VKBE_WarmPlainFades(target,0,&n);
             assert(vkwarm.count==11 && jobs[10].bits==fade && jobs[10].perm==(target|PERMUTATION_FOG));
             assert(!p.pipelines && !sprite.pipelines && !motes.pipelines);
+            // First flash, tile flecks and knife cuts: the main target, no fog key.
+            flash = p;
+            VKBE_WarmWeaponEffects(target, 0);
+            VKBE_WarmWeaponEffects(target, 0);
+            assert(vkwarm.count==14);
+            assert(jobs[11].p==&flash && jobs[11].bits==0x400022 && jobs[11].flags==0);
+            assert(jobs[12].p==&p && jobs[12].bits==0x400065 && jobs[12].flags==0);
+            assert(jobs[13].p==&flat && jobs[13].bits==0x400093 && jobs[13].flags==0x48);
+            assert(jobs[11].perm==target && jobs[12].perm==target && jobs[13].perm==target);
+            // Subsequent brush-only map tests count every compile; leave no weapon programs loaded.
+            flash.vert = NULL;
+            shaderstate.programfixedemu[0] = shaderstate.programfixedemu[1] = NULL;
             vkwarm.job=NULL;vkwarm.count=0;
         }
         puts("PASS: non-VC fade, deadline, scan limit, two-texture, stock emitter and fixed capture keys");

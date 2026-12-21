@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2570 — Prepare the first weapon impact and muzzle flash (Vulkan client)
+
+**Problem.** Registering the art wasn't enough. Vulkan still compiled effects in the first attack frame. A draw in a single-sample offscreen view didn't exercise the main view's keys.
+
+**Change.** Add the three observed main-view keys (flash, flecks and projected cut) to the existing bounded warm queue. No draw-path change.
+
+**Verified.** Linux, RTX 2080 SUPER, Vulkan, surf_pools. With QC preparation alone r_spikes 2 still saw a 3.79 ms fixedemu and 7.76 ms default2d compile on the first knife contact and USP shot. With these keys: neither on attack, 249/249 warm jobs, cuts, bullet marks and three flashes. Equipping a weapon can still compile model materials. Not an average FPS result. Fake-driver key/dedup checks in test_vk_source_world_warm.py.
+
 ## Patch 2568 — Sun shadows on opaque inline brushes (Vulkan client)
 
 **Problem.** At 43.3 s in the bhop_canals replay the branches cast onto the wall and the bank but stopped at the yellow-green surface. The tree masks were in the atlas. The surface over the bank is itself an inline brush (`func_water_analog`, opaque lightmapped material), and Vulkan swapped only world faces to the receiving program.
@@ -8,6 +16,14 @@
 
 **Verified.** Linux NVIDIA, Wayland 1280x720 4x, shadows 2. Matched replay, OpenGL and Vulkan: the tree shadows now cross the surface. Mean absolute RGB difference from GL in the 414x313 foreground crop fell from 13.67 to 1.58 levels out of 255. The `lightmapped_propsun#warp` key was a warm hit. All 13 test_vk scripts passed including the opaque, fade, refraction, non-inline and warm-key checks in test_vk_source_world_warm.py.
 
+## Patch 2567 — First contact and knife inspect variants (client game only)
+
+**Problem.** First contact loaded surface and sound scripts, materials and marks synchronously. Only Butterfly used multiple inspect clips; the catalog ignored sequence weights.
+
+**Change.** Prepare the contact materials, sounds and muzzle model at load. Recheck the optional CS:S audio mount during draw. Read the v49 sequence weights in the catalog generator, select among available clips, warm their events and send the choice over the existing spectator event.
+
+**Verified.** Linux Vulkan, surf_pools, installed assets and ALSA null. The first measured knife contact took 7 ms in QC before preparation, then 0.1–0.2 ms. Forced rolls exercised all three Butterfly clips, both sides of the Skeleton, Falchion and Survival thresholds, M9 and CS:S fallback. See cfg/test/p2567-strike.cfg.
+
 ## Patch 2566 — Skip repeat sprite visibility rejects (client game only)
 
 **Problem.** On surf_fairy, Sprite_Draw walked 460 sprites each frame, including hundreds whose PVS tests had already failed. QuakeC also took vector lengths even with distance culling off.
@@ -15,6 +31,14 @@
 **Change.** Keep the complete material lists and unlink a sprite or env_lightglow from their working copy only after the existing PVS rejection. Restore on the next visibility epoch (including a changed portal eye), gate change or sprite table edit. Keep survivor order and leave the separate sky and glare sweeps alone. Guard the sprite and beam distance checks explicitly. The sprite debug PVS count includes cached exclusions even if another test would now also skip a slot.
 
 **Verified.** Linux RTX 2080 SUPER, Vulkan, 1080p 4x MSAA full effects, off-season. Same warm seed, 5–29 s into a Fairy replay, AB then BA on the 0.2.4 engine. Average client QC time fell 1.04 to 0.97 and 0.97 to 0.94 ms/frame. Average FPS 517 to 533 and 543 to 553. No frames over 16 ms; worst single frame went both ways. Not a cold-start or general FPS claim. Exact QC draw-list helper test: 46,934 checks, zero failures, including epoch renewal, gate changes and template reuse. No engine change.
+
+## Patch 2565 — Keep the launch in the final replay (client game only)
+
+**Problem.** Battle and Bomb Surf played the recorded approach and switched at impact to a live body already 1.1 seconds into its flight. The translucent round result also covered part of the inset title on short screens.
+
+**Change.** Keep recording through the launch in the existing bounded ring, with absolute skeletons for simulated bodies. Sample camera and pose at the same delayed time, following the hip across origin rebases. Keep the last pose if physics retires. Reset for the next round. Fit the title and draw its opaque panel over the result banner.
+
+**Verified.** Local Linux GL lobby, surf_greatriver_xtreme_v4, bat versus bot and Bomb Surf serve timeout. Sampled live and delayed hip positions diverged; the replay showed the launch pose at about 1.1 seconds and followed the fall. Checked 960-wide title and body screenshots. See cfg/test/p2565-final.cfg.
 
 ## Patch 2564 — Vulkan prepares unbaked distance fades and linked portals (client engine)
 
