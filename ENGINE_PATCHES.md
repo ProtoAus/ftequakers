@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2566 — Skip repeat sprite visibility rejects (client game only)
+
+**Problem.** On surf_fairy, Sprite_Draw walked 460 sprites each frame, including hundreds whose PVS tests had already failed. QuakeC also took vector lengths even with distance culling off.
+
+**Change.** Keep the complete material lists and unlink a sprite or env_lightglow from their working copy only after the existing PVS rejection. Restore on the next visibility epoch (including a changed portal eye), gate change or sprite table edit. Keep survivor order and leave the separate sky and glare sweeps alone. Guard the sprite and beam distance checks explicitly. The sprite debug PVS count includes cached exclusions even if another test would now also skip a slot.
+
+**Verified.** Linux RTX 2080 SUPER, Vulkan, 1080p 4x MSAA full effects, off-season. Same warm seed, 5–29 s into a Fairy replay, AB then BA on the 0.2.4 engine. Average client QC time fell 1.04 to 0.97 and 0.97 to 0.94 ms/frame. Average FPS 517 to 533 and 543 to 553. No frames over 16 ms; worst single frame went both ways. Not a cold-start or general FPS claim. Exact QC draw-list helper test: 46,934 checks, zero failures, including epoch renewal, gate changes and template reuse. No engine change.
+
 ## Patch 2564 — Vulkan prepares unbaked distance fades and linked portals (client engine)
 
 **Problem.** On a cold bhop_canals replay, foliage, tinted props and a client-drawn func_lod wall built new alpha pipelines mid-run, even though the opaque and baked-colour keys were already there. The first linked portal needed both its face and a single-sample sky depth mask. The two expensive wall keys alone took 59 and 37 ms to build; these are not GPU shading costs.
