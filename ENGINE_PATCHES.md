@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2568 — Sun shadows on opaque inline brushes (Vulkan client)
+
+**Problem.** At 43.3 s in the bhop_canals replay the branches cast onto the wall and the bank but stopped at the yellow-green surface. The tree masks were in the atlas. The surface over the bank is itself an inline brush (`func_water_analog`, opaque lightmapped material), and Vulkan swapped only world faces to the receiving program.
+
+**Change.** Select the existing lightmapped/transition `_propsun` variant for opaque inline models too, retaining the entity transform. Predict it when warming brush batches. Keep the solid prop caster walk alias-only. No shadow pass added. A blended, faded, alpha-tested or reflective/refractive surface still fails the opaque gate.
+
+**Verified.** Linux NVIDIA, Wayland 1280x720 4x, shadows 2. Matched replay, OpenGL and Vulkan: the tree shadows now cross the surface. Mean absolute RGB difference from GL in the 414x313 foreground crop fell from 13.67 to 1.58 levels out of 255. The `lightmapped_propsun#warp` key was a warm hit. All 13 test_vk scripts passed including the opaque, fade, refraction, non-inline and warm-key checks in test_vk_source_world_warm.py.
+
 ## Patch 2566 — Skip repeat sprite visibility rejects (client game only)
 
 **Problem.** On surf_fairy, Sprite_Draw walked 460 sprites each frame, including hundreds whose PVS tests had already failed. QuakeC also took vector lengths even with distance culling off.

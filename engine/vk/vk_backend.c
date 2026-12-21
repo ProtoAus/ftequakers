@@ -5146,7 +5146,7 @@ static qboolean VKBE_WarmBatchProgram(const char *name, qboolean capture)
 // render targets or batches. A wrong prediction costs a cache entry, not a draw.
 // sunvariant: instead the _propsun program the sun pass swaps opaque world
 // lightmapped/transition to (BE_TrySetupMeshProgram), with the same key.
-// submodel: a brush entity's batch (FTESurf Patch 2479), drawn with neither the sun swap nor the fog fade.
+// submodel: a brush entity's batch (FTESurf Patch 2479), with separate fade prediction.
 static int VKBE_WarmSourceBatch(const batch_t *batch, unsigned int target, unsigned int flip, qboolean fog, qboolean sunvariant, qboolean capture, qboolean submodel)
 {
 	const shader_t *s = batch->shader;
@@ -5154,8 +5154,6 @@ static int VKBE_WarmSourceBatch(const batch_t *batch, unsigned int target, unsig
 	program_t *p;
 	unsigned int flags, bits, perm;
 	if ((batch->flags & ~(BEF_DISPLACEMENT | BEF_NOSHADOWS)) || batch->skin || !s || s->remapto != s || !s->numpasses || !s->defaulttextures || s->wireframe)
-		return 0;
-	if (submodel && sunvariant)
 		return 0;
 	pass = &s->passes[0];
 	p = s->prog ? s->prog : pass->prog;
@@ -5171,7 +5169,15 @@ static int VKBE_WarmSourceBatch(const batch_t *batch, unsigned int target, unsig
 	if (sunvariant)
 	{
 #ifdef RTLIGHTS
-		// The draw tests the applied bits; with no batch flags they are the pass's own.
+		// P2568: an inline brush has no live entity yet but uses the world's opaque
+		// receiver program. Check its material and flags here; fades stay separate.
+		batch_t receiver;
+		if (submodel)
+		{
+			receiver = *batch;
+			receiver.ent = &r_worldentity;
+			batch = &receiver;
+		}
 		if (batch->ent == &r_worldentity && VKBE_SourceSunOpaque(batch, s, p, pass->shaderbits))
 		{
 			const char *family = VKBE_SourceSunProgramIs(p->name, "vmt/lightmapped") ? "vmt/lightmapped" : "vmt/transition";
@@ -5795,12 +5801,15 @@ static qboolean VKBE_SourceSunOpaque(const batch_t *batch, const shader_t *shade
 		strstr(name, "#MASK") || strstr(name, "#ALPHA"))
 		return false;
 
-	if (ent == &r_worldentity)
+	if (ent != &r_worldentity && (ent->flags & (RF_ADDITIVE | RF_TRANSLUCENT | RF_NODEPTHTEST | RF_WEAPONMODEL |
+		RF_DEPTHHACK | RF_FIRSTPERSON | RF_EXTERNALMODEL | RF_XFLIP | RF_FPFADE)))
+		return false;
+	// FTESurf Patch 2568: opaque inline brushes have the world's lightmap but
+	// their own model transform (e.g. Canals' func_water_analog slime surface).
+	if (ent == &r_worldentity || (ent->model && ent->model->type == mod_brush && ent->model->submodelof))
 		return VKBE_SourceSunProgramIs(name, "vmt/lightmapped") || VKBE_SourceSunProgramIs(name, "vmt/transition");
 
 	return ent->model && ent->model->type == mod_alias && (ent->model->engineflags & MDLF_SOURCEPITCH) &&
-		!(ent->flags & (RF_ADDITIVE | RF_TRANSLUCENT | RF_NODEPTHTEST | RF_WEAPONMODEL |
-			RF_DEPTHHACK | RF_FIRSTPERSON | RF_EXTERNALMODEL | RF_XFLIP | RF_FPFADE)) &&
 		VKBE_SourceSunProgramIs(name, "vmt/vertexlit");
 }
 #endif
@@ -5950,8 +5959,7 @@ static qboolean BE_TrySetupMeshProgram(program_t *p, shaderpass_t *pass, unsigne
 	{
 		if (sun->program)
 			p = sun->program;
-		else if (shaderstate.curentity == &r_worldentity && (VKBE_SourceSunProgramIs(p->name, "vmt/lightmapped") ||
-				VKBE_SourceSunProgramIs(p->name, "vmt/transition")))
+		else if (VKBE_SourceSunProgramIs(p->name, "vmt/lightmapped") || VKBE_SourceSunProgramIs(p->name, "vmt/transition"))
 		{
 			const char *family = VKBE_SourceSunProgramIs(p->name, "vmt/lightmapped") ? "vmt/lightmapped" : "vmt/transition";
 			const char *suffix = p->name + strlen(family);
@@ -12042,7 +12050,8 @@ static int VKBE_SourceSunDrawCasters(struct vk_sun_walk walk, qboolean props, co
 		if (!shader || !ent || !shader->numpasses || list->meshes <= list->firstmesh ||
 			(props ? ent == &r_worldentity : ent != &r_worldentity) ||
 			(list->flags & BEF_NOSHADOWS) || (shader->flags & SHADER_NOSHADOWS) ||
-			(props && (!ent->model || (ent->flags & RF_NOSHADOW) || (ent->model->engineflags & (MDLF_NOSHADOWS | MDLF_FLAME)))))
+			// P2568: inline brushes can receive, not join the rigid prop caster pass.
+			(props && (!ent->model || ent->model->type != mod_alias || (ent->flags & RF_NOSHADOW) || (ent->model->engineflags & (MDLF_NOSHADOWS | MDLF_FLAME)))))
 			continue;
 		program = shader->prog ? shader->prog : shader->passes[0].prog;
 		if ((count && VKBE_SourceSunWorldCovers(selected, count, list)) ||

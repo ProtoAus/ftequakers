@@ -873,7 +873,7 @@ int main(void)
             vkwarm.count = 0; vkwarm.job = NULL;
             puts("PASS: P2564 linked portal face and single-sample depth mask");
         }
-        {   // A brush entity's own batch (surf_tendies' *12/*70/*72/*162): its key, no sun variant; a fade or additive
+        {   // A brush entity's own batch (surf_tendies' *12/*70/*72/*162): ordinary and sun keys; a fade or additive
             // blend from its baseline or the packet just read; the plain shared program faded regardless.
             static model_t sub;
             static shader_t bs;
@@ -887,6 +887,7 @@ int main(void)
             const unsigned int badd = SBITS_SRCBLEND_SRC_ALPHA | SBITS_DSTBLEND_ONE;
             bp = p; bp.pipelines = NULL; bp.name = "vmt/lightmapped#SCROLL=1"; bp.supportedpermutations = 0;
             bp.sourcecutoutcoverage = bp.sourcelinearblend = false;
+            sunvariant = bp; // same texture and coverage permutations as the base program
             bs = s; bs.remapto = bb.shader = &bs; bs.passes[0].prog = &bp; bs.prog = NULL; bs.flags = SHADER_CULL_FRONT;
             bs.passes[0].shaderbits = SBITS_MISC_DEPTHWRITE; bs.materialnofog = true;
             sub.submodelof = &world; sub.loadstate = MLS_LOADED; sub.batches[SHADER_SORT_OPAQUE] = &bb;
@@ -901,9 +902,26 @@ int main(void)
             r_mapready_predict.value = 10;
             before = creates;
             VKBE_SourceWorldMapActive();
-            assert(creates == before + 1 && sunlookups == looks);
+            assert(creates == before + 2 && sunlookups == looks + 1);
             assert(BE_FindPipeline(&bp, SHADER_CULL_FRONT, SBITS_MISC_DEPTHWRITE, target) && !bp.pipelines->next);
+            assert(BE_FindPipeline(&sunvariant, SHADER_CULL_FRONT, SBITS_MISC_DEPTHWRITE, target));
+            assert(!strcmp(sunname, "vmt/lightmapped_propsun#SCROLL=1") && !bb.ent);
             free(bp.pipelines); bp.pipelines = NULL;
+            free(sunvariant.pipelines); sunvariant.pipelines = NULL;
+            entity_t ent = {0}; ent.model = &sub; sub.type = mod_brush; bb.ent = &ent;
+            bb.flags = BEF_NOSHADOWS; // casts nothing, can still receive
+            assert(VKBE_SourceSunOpaque(&bb, &bs, &bp, bits));
+            assert(!VKBE_SourceSunOpaque(&bb, &bs, &bp, bfade));
+            bs.flags |= SHADER_HASREFRACT;
+            assert(!VKBE_SourceSunOpaque(&bb, &bs, &bp, bits));
+            bs.flags &= ~SHADER_HASREFRACT;
+            ent.flags = RF_TRANSLUCENT;
+            assert(!VKBE_SourceSunOpaque(&bb, &bs, &bp, bits));
+            ent.flags = 0; sub.submodelof = NULL;
+            assert(!VKBE_SourceSunOpaque(&bb, &bs, &bp, bits));
+            sub.submodelof = &world; bb.flags = 0; bb.ent = NULL;
+            sun_expected = false; looks = sunlookups;
+            puts("PASS: P2568 inline opaque sun receiver and warm key, not faded, refractive or standalone brushes");
             // P2564: before any packet, a client-only func_lod can fade a specialized brush.
             world.entities_raw = "{\"classname\" \"func_lod\" \"model\" \"*2\"}";
             before = creates;
