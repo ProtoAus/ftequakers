@@ -23,6 +23,15 @@ typedef struct
 	int vbspgeopick;			//Mover 18: pick a VBSP box sweep's plane by unadjusted entry.
 	int oldscale;				//Patch 2150: 1 = a BIH_MODELSCALED prop traces its scale-1 hull (Source movers below 19); appended likewise
 } bih_tstate_t;
+#if defined(__GNUC__) || defined(__clang__)
+#define FTE_TLS __thread
+#define FTE_TLS_OK
+#elif defined(_MSC_VER)
+#define FTE_TLS __declspec(thread)
+#define FTE_TLS_OK
+#else
+#define FTE_TLS		/* no per-thread storage: tas_rollout_batch keeps to one thread */
+#endif
 extern FTE_TLS bih_tstate_t *bih_ts;
 size_t BIH_ThreadStateSize(void);
 void BIH_ThreadState(void *state);	//NULL: the main one

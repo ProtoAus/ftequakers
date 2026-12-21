@@ -18,6 +18,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 
 */
 
+
 #define BUTTON_ATTACK 1
 #define BUTTON_JUMP 2
 #define BUTTON_DUCK 8		//FTESurf: Source IN_DUCK. Only read by pm_source.c.
@@ -401,9 +402,18 @@ extern	movevars_t		movevars;
 extern	playermove_t	pmove;
 //Patch 1467: the movement code reads pmove and movevars through these (pm_thread.h): the globals above unless
 //a tas_rollout_batch worker bound its own
-extern	FTE_TLS playermove_t	*pm_ctx;
-extern	FTE_TLS movevars_t		*mv_ctx;
-extern	FTE_TLS int				pm_threadabort;	//a worker met something only the main thread may do (a model load)
+#if defined(__GNUC__) || defined(__clang__)
+#define FTE_TLS __thread
+#define FTE_TLS_OK
+#elif defined(_MSC_VER)
+#define FTE_TLS __declspec(thread)
+#define FTE_TLS_OK
+#else
+#define FTE_TLS		/* no per-thread storage: tas_rollout_batch keeps to one thread */
+#endif
+extern FTE_TLS playermove_t	*pm_ctx;
+extern FTE_TLS movevars_t		*mv_ctx;
+extern FTE_TLS int				pm_threadabort;	//a worker met something only the main thread may do (a model load)
 void PM_PrepareThreads(void);				//main thread, before workers move: lazy lookups done
 void PM_InitBoxHull(void);
 void PM_NoclipStep(vec3_t direction, float speed, float dt);
