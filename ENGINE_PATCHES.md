@@ -1,5 +1,25 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2539 — Battle Surf latency audit: the knock on the mover, no steering enforced, an early dizzy (game only)
+
+**Problem.** Lex, 21 Dec: is all the dizzy and player state client-predicted? Latency must not make the mode feel bad. A read-only audit and rigs at 150-200 ms found the worst case: a ball hit in the air held the victim and flew them in QC (`Battle_Fall`), so their view snapped back by speed x round trip (151 units at 200 ms), stepped through the flight and jumped again (68) at the hand-back to the mover after 0.6 s; observers saw the body hang (a held body adds no pose samples).
+
+**Change.** `Battle_Dizzy`: an airborne hit adds the knock to the velocity and the body stays on the mover. `Battle_MaxSpeed` (from `SV_PreThinkCommand`, after `.maxspeed`) runs a dizzy unheld body at 0.01 (0 reads as the default in `PMSrc_MaxSpeedForInputs`), so keys still sent steer nothing; jumps are not stopped. The unreliable ball event and a new `BTL_BALL_FALL` start a provisional dizzy on every client (`btl_pdz`, `BTL_DIZZY_GUESS`) until the reliable `*bdz` confirms it; the input block (`Battle_NoCtl`), seat, shake (eased in over 0.25 s) and birds (skipping ahead to end with it) follow it. `WP_SwingInputFrame` predicts no swing while dizzy, frozen or out. Your own body sits and gets its birds in third person (`QP_SelfFrame`). Left: BACKLOG.md "Battle Surf latency audit".
+
+**Verified.** Linux GL rig, 200 ms (sv_minping), a view-jump trace: the air hit now gives one correction of 17-55 units, no steps and no hand-back. +moveleft after the hit from a client without the input block: 18 units of drift with `Battle_MaxSpeed` off, none with it. Regressions at 150 ms (falls, pickups, stick). WOS 8553a935.
+
+## Patch 2538 — A stick to pick up in Battle Surf (game only)
+
+**Change.** Lex, 21 Dec: the map's AWPs are sticks to pick up (`btl_stickp`, `ENTWIRE_BTLSTICK` 21), longer than the bat (`FS_WEAPON_STICK`), in place of the bat and the balls (they drop round you, none picked up while held), dropped where a knockout, side change or leaving finds the holder; floating, bobbing and turning under a fake spotlight (additive cone, floor pool, a shadowless light); back each round. The taker's pickup is shown at once.
+
+**Verified.** Rig at 200 ms: shown, confirmed after 0.195 s, 2 balls dropped, none taken while held, a stick knockout, the dropped stick 30 over the floor (traced with the ball mask: greatriver's spawn floor is a grate a world pass misses). WOS 2aa73496.
+
+## Patch 2537 — Baseballs where the map's weapons were (game only)
+
+**Change.** `SV_OnEntityNoSpawnFunction` records each `weapon_*` (`Battle_SpotAdd`, reset in `SV_EntityReset`); each warm-up and round puts a resting ball on the floor under each (greatriver: 104 spots, 95 balls, 5 sticks), up to 3 a player (2 at the start; `BTL_BALLS_CAP` 192). Your pickups are shown at once (`Battle_PickFrame`), counted bottom left. Resting balls are a model (`models/ftesurf/baseball.iqm`, tools/baseball_model.py) added by `addentity`.
+
+**Verified.** Rig at 200 ms: a walked-into ball shown at once, confirmed after 0.216 s. A view of the rifle racks: 100 fps with the polygon balls, 157-162 with the model, 155-166 with none (llvmpipe). WOS 2aa73496.
+
 ## Patch 2536 — Every dizzy landing slides, ball-hit flights too (game only)
 
 **Problem.** Lex, 21 Dec, after P2535: a player a ball knocked through the air still stopped dead where the flight landed; "make them all slide".
