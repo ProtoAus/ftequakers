@@ -4309,6 +4309,10 @@ static void BE_BindPipeline(program_t *p, unsigned int shaderflags, unsigned int
 {
 	struct pipeline_s *pipe;
 	blendflags = BE_PipelineBlend(blendflags);
+	// FTESurf Patch 2572: match GL's per-draw override. Use the ordinary no-cull
+	// key even in a mirrored view; don't modify a shared material or its warm keys.
+	if (shaderstate.flags & BEF_FORCETWOSIDED)
+		shaderflags &= ~(SHADER_CULL_FRONT | SHADER_CULL_BACK);
 	shaderflags = BE_PipelineFlags(shaderflags, r_refdef.flipcull);
 	permu |= shaderstate.modepermutation;
 	if (!shaderstate.shadowpass && shaderstate.curshader && shaderstate.curshader->wireframe && vk.fillmodenonsolid)

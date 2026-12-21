@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2572 — Two-sided scene polygons on Vulkan (client engine)
+
+**Problem.** CSQC's DRAWFLAG_TWOSIDED reached the Vulkan batch but never affected culling. A face could vanish from one side even though the same polygon appeared in GL.
+
+**Change.** vk_backend.c clears only the two cull bits at bind time when BEF_FORCETWOSIDED is set. Normal and mirrored views use the natural no-cull key before lookup. No material mutation, extra draw or change to the next ordinary face.
+
+**Verified.** Linux NVIDIA 1280x720, 4x MSAA. A local CSQC arm drew four single-winding triangles in one camera, two of each winding. Before/after Vulkan and OpenGL each showed one ordinary triangle. The forced pair went from one to both on Vulkan, matching GL's colour-mask counts (5171 and 5364 pixels). tools/test_vk_source_world_warm.py also checks winding flip, polygon offset, no-cull reuse and next-draw restoration.
+
 ## Patch 2571 — Reuse reflective water captures on inline brushes (Vulkan client)
 
 **Problem.** Greatriver has brush-entity water, not world water. P2505 shared a pair of captures within a frame, but the Vulkan history key excluded every non-world owner, so even a stationary player paid for two extra views every frame. GL could keep them.

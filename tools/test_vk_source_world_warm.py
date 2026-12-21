@@ -92,7 +92,7 @@ fixture = r'''
 static struct { unsigned int flipcull; } scene;
 static struct {
     struct { VkPipeline activepipeline; } rc;
-    unsigned int modepermutation, forcebeflags;
+    unsigned int modepermutation, forcebeflags, flags;
     backendmode_t mode;
     program_t *programfixedemu[2];
     shader_t *curshader;
@@ -384,6 +384,36 @@ int main(void)
     BE_BindPipeline(&p, s.flags, bits, perm, true);
     assert(p.pipelines && !p.pipelines->pipeline && !shaderstate.rc.activepipeline && creates == 5 && binds == 1);
     clear();
+    // P2572: both face choices share the no-cull pipeline, including a reflected
+    // view. The next ordinary draw must select its original pipeline again.
+    {
+        const unsigned int offset = SHADER_POLYGONOFFSET;
+        const unsigned saved_creates = creates, saved_binds = binds;
+        unsigned before;
+        VkPipeline normal, both;
+        status = VK_SUCCESS;
+        scene.flipcull = 0;
+        BE_BindPipeline(&p, s.flags | offset, bits, perm, false);
+        normal = shaderstate.rc.activepipeline;
+        before = creates;
+        shaderstate.flags = BEF_FORCETWOSIDED | BEF_NOSHADOWS;
+        BE_BindPipeline(&p, s.flags | offset, bits, perm, false);
+        both = shaderstate.rc.activepipeline;
+        assert(normal && both && both != normal && creates == before + 1);
+        assert(BE_FindPipeline(&p, offset, bits, perm | target)->pipeline == both);
+        scene.flipcull = SHADER_CULL_FLIP;
+        BE_BindPipeline(&p, SHADER_CULL_BACK | offset, bits, perm, false);
+        assert(shaderstate.rc.activepipeline == both && creates == before + 1);
+        shaderstate.flags = 0;
+        BE_BindPipeline(&p, offset, bits, perm, false);
+        assert(shaderstate.rc.activepipeline == both && creates == before + 1);
+        BE_BindPipeline(&p, SHADER_CULL_BACK | offset, bits, perm, false);
+        assert(shaderstate.rc.activepipeline == normal && creates == before + 1);
+        clear();
+        creates = saved_creates; binds = saved_binds;
+        shaderstate.rc.activepipeline = VK_NULL_HANDLE;
+        puts("PASS: P2572 forced two-sided, flipped winding, offset and next normal draw");
+    }
     // Real scheduling with a deterministic clock: no work until opted in,
     // no work off the main thread, no new call after the deadline.
     status = VK_SUCCESS;
