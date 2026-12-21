@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2579 — Skip proven blocked model-light rays (HL2 client plugin)
+
+**Problem.** On surf_centipedes at 6.9 s, models in the 3D sky arrived together and traced hundreds of mostly blocked world lights each. The opaque CPU hitch repeated on warm caches without any pipeline creation.
+
+**Change.** Store up to 2048 large axis-aligned boxes from the light occluder tree's own opaque world brushes. Only accept six exact planes inside the world bounds. On dense light sets, after seven eligible rays, pick up to six nearby walls per sample. Reject a point or spot ray only if its own segment crosses a wall's interior with margin. Everything uncertain uses the original trace. No changes to movement, visibility, light selection, cache timing, the sun or surface emitters. hl2_lt_lightwalls 0 uses all original traces; 2 checks the shortcut against the original result. Shared by GL and Vulkan.
+
+**Verified.** Linux NVIDIA Vulkan 1080p 4× MSAA, six 5.3 s replays from 4 s (0/1/1/0/1/0). Median worst frame 23.03 to 9.83 ms, 0.1% tail mean 11.35 to 5.66 ms. Mode 2 reported no disagreement in at least 730,000 Vulkan and 170,000 GL checks. Animated sky models change even between paused controls, so not a pixel-identity claim. tools/test_vbsp_lightwalls.py checked 150,000 segments including all axes, and covers map bounds and near misses. Refreshed the model-lighting fixture for current Source state and added explicit source sample/cache assertions. Both lighting scripts and all 16 Vulkan scripts passed.
+
 ## Patch 2578 — Cull linked-door views to the opening on Vulkan (client engine)
 
 **Problem.** At 150.8 s in the Canals replay the first open door view took 6.6–7.2 ms of CPU time drawing the far scene. Its target was already allocated, the skyroom took under 0.1 ms and the spike repeated on warm caches.

@@ -1,0 +1,104 @@
+#!/usr/bin/env python3
+"""P2579: a wall may only skip a light trace when the segment crosses a real occluder."""
+from pathlib import Path
+import subprocess
+import tempfile
+
+hl2 = Path(__file__).resolve().parents[1] / 'plugins/hl2'
+source = (hl2 / 'mod_vbsp.c').read_text()
+load = source[source.index('static void VBSP_BuildOccluderBIH('):source.index('static void VBSP_BuildLightBIH(')]
+assert load.index('if (!prv->brushlightopaque[') < load.index('l->type == BIH_BRUSH') < load.index('VBSP_LightWallBox(')
+assert 'prv->numlightwalls < VBSP_LIGHTWALL_MAX' in load
+assert 'wl->type != VWL_SURFACE && VBSP_LightWallBlocked(walls, point, wl->origin)' in source
+assert '!report && visbits && prv->numlightwalls && hl2_lt_occlusion && hl2_lt_occlusion->ival' in source
+
+fixture = r'''
+#include <assert.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <string.h>
+#define max(a,b) ((a)>(b)?(a):(b))
+typedef float vec3_t[3];
+typedef bool qboolean;
+typedef struct { vec3_t normal; float dist; } mplane_t;
+typedef struct { mplane_t *plane; } q2cbrushside_t;
+typedef struct { vec3_t absmins, absmaxs; int numsides; q2cbrushside_t *brushside; } q2cbrush_t;
+typedef struct { vec3_t mins, maxs; } model_t;
+#include "vbsp_lightwalls.h"
+
+// Independently clip against all six planes, using no tolerance or midpoint.
+static bool crosses(const q2cbrush_t *brush, const vec3_t a, const vec3_t b)
+{
+    double enter=0, leave=1;
+    for (int i=0;i<brush->numsides;i++) {
+        const mplane_t *p=brush->brushside[i].plane;
+        double d0=-p->dist, d1=d0;
+        for (int j=0;j<3;j++) { d0+=p->normal[j]*a[j]; d1+=p->normal[j]*b[j]; }
+        if (d0>0 && d1>0) return false;
+        if (d0>0) enter=fmax(enter,d0/(d0-d1));
+        if (d1>0) leave=fmin(leave,d0/(d0-d1));
+    }
+    return enter<leave;
+}
+static uint32_t seed=2579;
+static float offset(void)
+{
+    seed=seed*1664525u+1013904223u;
+    return (int)(seed>>8)*(2048.0f/16777216.0f)-1024;
+}
+int main(void)
+{
+    model_t world={{-32768,-32768,-32768},{32768,32768,32768}};
+    mplane_t planes[6]={0}; q2cbrushside_t sides[6];
+    q2cbrush_t b={{-512,-512,0},{512,512,4},6,sides};
+    struct vbsp_lightwall box;
+    for(int i=0;i<6;i++) {
+        sides[i].plane=&planes[i];
+        planes[i].normal[i/2]=(i&1)?1:-1;
+        planes[i].dist=(i&1)?b.absmaxs[i/2]:-b.absmins[i/2];
+    }
+    assert(VBSP_LightWallBox(&box,&b,&world));
+    world.maxs[1]=100; // recursive BIH walk can cull this box, even on a direct crossing
+    assert(!VBSP_LightWallBox(&box,&b,&world)); world.maxs[1]=32768;
+    planes[3].normal[0]=.001f; assert(!VBSP_LightWallBox(&box,&b,&world)); planes[3].normal[0]=0;
+    b.numsides=5; assert(!VBSP_LightWallBox(&box,&b,&world)); b.numsides=6;
+    sides[0].plane=&planes[1]; assert(!VBSP_LightWallBox(&box,&b,&world)); sides[0].plane=&planes[0];
+    b.absmaxs[0]=520; assert(!VBSP_LightWallBox(&box,&b,&world)); b.absmaxs[0]=512;
+    assert(VBSP_LightWallBox(&box,&b,&world));
+    vec3_t a={0,0,-8}, z={0,0,8};
+    const struct vbsp_lightwall *hits[6]={NULL};
+    assert(!VBSP_LightWallBlocked(hits,a,z));
+    VBSP_LightWallPick(&box,1,a,hits); assert(VBSP_LightWallBlocked(hits,a,z));
+    z[2]=-1; assert(!VBSP_LightWallBlocked(hits,a,z)); z[2]=8;
+    a[1]=z[1]=511.99f; assert(!VBSP_LightWallBlocked(hits,a,z));
+    a[1]=z[1]=0; z[0]=32769; assert(!VBSP_LightWallBlocked(hits,a,z));
+    unsigned blocked=0;
+    for(int axis=0;axis<3;axis++) {
+        for(int j=0;j<3;j++) {
+            float origin=j==axis ? -30000:29000;
+            planes[2*j].dist=-(b.absmins[j]=origin);
+            planes[2*j+1].dist=b.absmaxs[j]=origin+(j==axis?1:1024);
+        }
+        assert(VBSP_LightWallBox(&box,&b,&world));
+        for(int i=0;i<50000;i++) {
+            for(int j=0;j<3;j++) {
+                float mid=.5f*(b.absmins[j]+b.absmaxs[j]);
+                a[j]=mid+offset(); z[j]=mid+offset();
+            }
+            memset(hits,0,sizeof(hits)); VBSP_LightWallPick(&box,1,a,hits);
+            if (VBSP_LightWallBlocked(hits,a,z)) {
+                assert(crosses(&b,a,z)); blocked++;
+            }
+        }
+    }
+    assert(blocked>20000);
+    printf("PASS: %u proven blockers in 150000 rays, world bounds, grazes, malformed and oblique boxes\n",blocked);
+}
+'''
+with tempfile.TemporaryDirectory() as tmp:
+    exe = Path(tmp) / 'walls'
+    subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-O2', '-I', hl2,
+                    '-x', 'c', '-', '-lm', '-o', exe], input=fixture, text=True, check=True)
+    subprocess.run([exe], check=True)
