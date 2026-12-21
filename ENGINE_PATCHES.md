@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2573 — Prepare waterfall and fire pipelines on Vulkan (client engine)
+
+**Problem.** The stock material predictor recognized refract but not refractanim, leaving the first animated waterfall and the same material in another render target to compile on the draw thread. Fire could also show up mid-run with an unprepared flame and clear sprite pass.
+
+**Change.** Include loaded vmt/refractanim materials in the same scene and capture predictions as vmt/refract. On maps mentioning "env_fire", prepare the main-view premultiplied flame and both unfogged stock sprite keys under the existing limits. The fogged sprite path shares the same helper. No new draw path, shader variant or time budget.
+
+**Verified.** Linux RTX 2080 SUPER, 1080p 4x MSAA Vulkan full effects off-season, r_spikes 1, fresh client and driver caches per arm, same pair of 0–8.5 s replay openings against P2572. Fairy: two in-play refractanim builds (17.16 and 18.52 ms) to none; worst frame 21.73 to 7.26 ms. Pantheon, second map in both arms: flame and sprite (8.97 and 9.25 ms) to none; worst frame 11.46 to 4.99 ms. 292 to 298 and 131 to 134 queued at load, respectively. Two cheap unlit misses remain on Fairy. These are first-visit samples, not whole routes or a load-time win. Matched pipeline keys separately at r_spikes 2. All 14 test_vk scripts passed including clear/capture targets, non-fire maps, deduplication and deadline.
+
 ## Patch 2572 — Two-sided scene polygons on Vulkan (client engine)
 
 **Problem.** CSQC's DRAWFLAG_TWOSIDED reached the Vulkan batch but never affected culling. A face could vanish from one side even though the same polygon appeared in GL.

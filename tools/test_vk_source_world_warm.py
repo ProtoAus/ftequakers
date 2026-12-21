@@ -135,7 +135,7 @@ entity_t r_worldentity;
 #define Q_snprintfz snprintf
 #undef Q_strncpyz
 #define Q_strncpyz(d, s, n) snprintf(d, n, "%s", s)
-static program_t sunvariant, sky, flakes, sprite, twice, motes, depthprog, flash;
+static program_t sunvariant, sky, flakes, sprite, twice, motes, depthprog, flash, flame;
 #undef Cvar_FindVar
 static cvar_t test_cva, test_cvb, mapfog;
 static int mapfog_registered;
@@ -153,6 +153,7 @@ program_t *Shader_FindGeneric(char *name, int qrtype)
     if (!strcmp(name, "vmt/skyface")) return sky.vert ? &sky : NULL;
     if (!strcmp(name, "ftesurf_snow")) return flakes.vert ? &flakes : NULL;
     if (!strcmp(name, "default2d")) return flash.vert ? &flash : NULL;
+    if (!strcmp(name, "ftesurf_flame")) return flame.vert ? &flame : NULL;
     if (!strcmp(name, "defaultsprite")) return sprite.vert ? &sprite : NULL;
     if (!strcmp(name, "defaultsprite#TWICE")) return twice.vert ? &twice : NULL;
     if (!strcmp(name, "ftesurf_motes#GAIN=1")) return motes.vert ? &motes : NULL;
@@ -161,7 +162,7 @@ program_t *Shader_FindGeneric(char *name, int qrtype)
     ++sunlookups;
     return sunvariant.vert ? &sunvariant : NULL;
 }
-void Shader_ReleaseGeneric(program_t *prog) { assert(prog == &sunvariant || prog == &sky || prog == &flakes || prog==&sprite || prog==&twice || prog==&motes || prog==&depthprog || prog==&flash); }
+void Shader_ReleaseGeneric(program_t *prog) { assert(prog == &sunvariant || prog == &sky || prog == &flakes || prog==&sprite || prog==&twice || prog==&motes || prog==&depthprog || prog==&flash || prog==&flame); }
 #undef qrenderer
 #define qrenderer QR_VULKAN
 #undef Sys_IsMainThread
@@ -795,6 +796,16 @@ int main(void)
         assert(!BE_FindPipeline(&p, SHADER_CULL_FRONT, brush, target | PERMUTATION_FOG));
         puts("PASS: fogged brush fades, bumped and plain, no capture/clear/specialized fanout");
         clear();
+        p.sourcelinearblend = p.sourcecutoutcoverage = false;
+        p.name="vmt/refractanim#OPAQUE#SCROLL=1";
+        s.passes[0].shaderbits=brush|SBITS_MISC_DEPTHWRITE;
+        assert(VKBE_WarmSourceMaterial(&s,target,0,false)==1);
+        assert(VKBE_WarmSourceMaterial(&s,0,0,false)==1);
+        assert(BE_FindPipeline(&p,SHADER_CULL_FRONT,s.passes[0].shaderbits,target));
+        assert(BE_FindPipeline(&p,SHADER_CULL_FRONT,s.passes[0].shaderbits,0));
+        clear();
+        p.name="vmt/refractanimx";
+        assert(!VKBE_WarmSourceMaterial(&s,target,0,false));
         p.name="vmt/twotexture#SCROLL=1";
         s.passes[0].shaderbits = SBITS_SRCBLEND_SRC_ALPHA | SBITS_DSTBLEND_ONE;
         assert(VKBE_WarmSourceMaterial(&s,target,0,true)==1);
@@ -842,6 +853,23 @@ int main(void)
             assert(jobs[12].p==&p && jobs[12].bits==0x400065 && jobs[12].flags==0);
             assert(jobs[13].p==&flat && jobs[13].bits==0x400093 && jobs[13].flags==0x48);
             assert(jobs[11].perm==target && jobs[12].perm==target && jobs[13].perm==target);
+            // P2573: no extra fire work for empty, unrelated or expired maps.
+            flame=p;
+            VKBE_WarmFire(target,0,NULL);
+            VKBE_WarmFire(target,0,"\"env_firesource\"");
+            vkwarm.deadline=now;
+            VKBE_WarmFire(target,0,"\"env_fire\"");
+            assert(vkwarm.count==14);
+            vkwarm.deadline=now+50;
+            VKBE_WarmFire(target,0,"\"env_fire\"");
+            VKBE_WarmFire(target,0,"\"env_fire\"");
+            assert(vkwarm.count==17);
+            assert(jobs[14].p==&flame && jobs[14].bits==0x400062 && jobs[14].flags==0x40);
+            assert(jobs[15].p==&sprite && jobs[15].bits==0x400025 && jobs[15].flags==0x48);
+            assert(jobs[16].p==&twice && jobs[16].bits==0x400065 && jobs[16].flags==0x48);
+            assert(jobs[14].perm==target && jobs[15].perm==target && jobs[16].perm==target);
+            flame.vert=NULL;
+            puts("PASS: clear main-view fire and sprites, no fog variant, deduplicated and budgeted");
             // Subsequent brush-only map tests count every compile; leave no weapon programs loaded.
             flash.vert = NULL;
             shaderstate.programfixedemu[0] = shaderstate.programfixedemu[1] = NULL;

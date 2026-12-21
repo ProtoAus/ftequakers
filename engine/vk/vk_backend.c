@@ -5319,6 +5319,7 @@ static int VKBE_WarmSourceMaterial(const shader_t *s, unsigned int target, unsig
 	prop = VKBE_SourceSunProgramIs(p->name, "vmt/vertexlit");
 	if (!prop && !((s->flags & SHADER_POLYGONOFFSET) && VKBE_SourceSunProgramIs(p->name, "vmt/lightmapped")) &&
 		!VKBE_SourceSunProgramIs(p->name, "vmt/unlit") && !VKBE_SourceSunProgramIs(p->name, "vmt/refract") &&
+		!VKBE_SourceSunProgramIs(p->name, "vmt/refractanim") && // P2573: Fairy's waterfalls in the scene and captures
 		!VKBE_SourceSunProgramIs(p->name, "vmt/unlitreflect") && !VKBE_SourceSunProgramIs(p->name, "vmt/lmreflect") &&	//FTESurf Patch 2479: model signs
 		!VKBE_SourceSunProgramIs(p->name, "vmt/twotexture") && !VKBE_SourceSunProgramIs(p->name, "ftesurf_snow"))
 		return 0;
@@ -5428,6 +5429,45 @@ static void VKBE_WarmWeaponEffects(unsigned int target, unsigned int flip)
 		full | SBITS_SRCBLEND_DST_COLOR | SBITS_DSTBLEND_SRC_COLOR, 0, target, false);
 }
 
+// P2573: env_fire can first appear well into the route. Its main-view flame and
+// sprites can draw without fog even when the loading view had fog (Pantheon).
+static void VKBE_WarmSprites(unsigned int target, unsigned int flip, unsigned int perm)
+{
+	extern cvar_t r_halfrate;
+	const unsigned int full = r_halfrate.ival ? 0 : SBITS_MISC_FULLRATE;
+	const unsigned int flags = BE_PipelineFlags(SHADER_CULL_FRONT | SHADER_POLYGONOFFSET, flip);
+	unsigned int i;
+	for (i = 0; i < 2; ++i)
+	{
+		program_t *p;
+		if (vkwarm.count >= VK_WARM_JOBS || Sys_DoubleTime() >= vkwarm.deadline)
+			return;
+		p = Shader_FindGeneric(i ? "defaultsprite#TWICE" : "defaultsprite", QR_VULKAN);
+		if (p)
+		{
+			VKBE_WarmSourcePipeline(p, flags, full | SBITS_SRCBLEND_SRC_ALPHA |
+				(i ? SBITS_DSTBLEND_ONE_MINUS_SRC_ALPHA : SBITS_DSTBLEND_ONE), perm, target, false);
+			Shader_ReleaseGeneric(p);
+		}
+	}
+}
+
+static void VKBE_WarmFire(unsigned int target, unsigned int flip, const char *entities)
+{
+	extern cvar_t r_halfrate;
+	program_t *p;
+	if (!entities || vkwarm.count >= VK_WARM_JOBS || !strstr(entities, "\"env_fire\"") || Sys_DoubleTime() >= vkwarm.deadline)
+		return;
+	p = Shader_FindGeneric("ftesurf_flame", QR_VULKAN);
+	if (p)
+	{
+		VKBE_WarmSourcePipeline(p, SHADER_POLYGONOFFSET, (r_halfrate.ival ? 0 : SBITS_MISC_FULLRATE) |
+			SBITS_SRCBLEND_ONE | SBITS_DSTBLEND_ONE_MINUS_SRC_ALPHA, 0, target, false);
+		Shader_ReleaseGeneric(p);
+	}
+	VKBE_WarmSprites(target, flip, 0);
+}
+
 // Emitters and progless geometry can first appear in a water view. Predict
 // only their common stock keys; no new shader_t or texture registrations.
 static void VKBE_WarmEffectView(unsigned int target, unsigned int flip, qboolean capture)
@@ -5438,7 +5478,6 @@ static void VKBE_WarmEffectView(unsigned int target, unsigned int flip, qboolean
 	const unsigned int additive = full | SBITS_SRCBLEND_SRC_ALPHA | SBITS_DSTBLEND_ONE;
 	const unsigned int front = BE_PipelineFlags(SHADER_CULL_FRONT, flip);
 	program_t *p;
-	unsigned int i;
 	extern cvar_t r_fog_progless;
 	if (r_fog_progless.ival)
 	{
@@ -5447,19 +5486,7 @@ static void VKBE_WarmEffectView(unsigned int target, unsigned int flip, qboolean
 		if (!capture)
 			VKBE_WarmSourcePipeline(shaderstate.programfixedemu[0], front, opaque, PERMUTATION_FOG, target, false);
 	}
-	for (i = 0; i < 2; ++i)
-	{
-		if (vkwarm.count >= VK_WARM_JOBS || Sys_DoubleTime() >= vkwarm.deadline)
-			return;
-		p = Shader_FindGeneric(i ? "defaultsprite#TWICE" : "defaultsprite", QR_VULKAN);
-		if (p)
-		{
-			VKBE_WarmSourcePipeline(p, front | SHADER_POLYGONOFFSET,
-				i ? (full | SBITS_SRCBLEND_SRC_ALPHA | SBITS_DSTBLEND_ONE_MINUS_SRC_ALPHA) : additive,
-				PERMUTATION_FOG, target, false);
-			Shader_ReleaseGeneric(p);
-		}
-	}
+	VKBE_WarmSprites(target, flip, PERMUTATION_FOG);
 	if (capture && vkwarm.count < VK_WARM_JOBS && Sys_DoubleTime() < vkwarm.deadline)
 	{
 		p = Shader_FindGeneric("ftesurf_motes#GAIN=1", QR_VULKAN);
@@ -5726,6 +5753,8 @@ void VKBE_SourceWorldMapActive(void)
 			VKBE_WarmVisibleMaterials(target, flip, fogged, reflects, reflecttarget, refracts, &scanned);
 			if (shaderstate.programfixedemu[0] && vkwarm.count < VK_WARM_JOBS && Sys_DoubleTime() < deadline)
 				VKBE_WarmWeaponEffects(target, flip);
+			if (scanned < 65536)
+				VKBE_WarmFire(target, flip, world->entities_raw);
 			if (fogged && scanned < 65536 && vkwarm.count < VK_WARM_JOBS && Sys_DoubleTime() < deadline)
 			{
 				VKBE_WarmEffectView(target, flip, false);
