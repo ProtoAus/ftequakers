@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2574 — Prepare scrolling fades and back-facing sun masks (Vulkan client)
+
+**Problem.** Three keys were still created during the first Canals run, even with P2564: a two-layer scrolling material drawn faded, a two-sided RGB-masked depth pass and the other winding of a foliage mask.
+
+**Change.** vk_backend.c predicts up to four distinct main-target scrolling fades, the fallback depth key and up to four complementary alpha-shadow keys on a depth-clamped sun. The original shader, winding and blend semantics are unchanged. The same queue, deduplication, time and job limits apply.
+
+**Verified.** Linux NVIDIA, fresh engine and driver caches, bhop_canals same 162.18 s replay, 1280x720 4x MSAA, shadows 2, r_spikes 2. A/B on P2572: 6 first-use builds / 9.65 ms to 3 / 1.61 ms. All three targeted keys were warm hits. Queue 907 to 913, no failures. Two defaultfill keys and a small unlit effect remain. Not an overall frametime win: a separate 81.99 ms frame had a 76.65 ms acquire wait, no compiles. Rebuilt with P2573; tools/test_vk_source_world_warm.py exercises the distinct-key cap, no reflected duplication, plain depth and masked variants, including negative controls.
+
 ## Patch 2573 — Prepare waterfall and fire pipelines on Vulkan (client engine)
 
 **Problem.** The stock material predictor recognized refract but not refractanim, leaving the first animated waterfall and the same material in another render target to compile on the draw thread. Fire could also show up mid-run with an unprepared flame and clear sprite pass.

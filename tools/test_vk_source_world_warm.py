@@ -93,6 +93,7 @@ static struct { unsigned int flipcull; } scene;
 static struct {
     struct { VkPipeline activepipeline; } rc;
     unsigned int modepermutation, forcebeflags, flags;
+    shader_t *depthonly;
     backendmode_t mode;
     program_t *programfixedemu[2];
     shader_t *curshader;
@@ -1398,12 +1399,46 @@ int main(void)
         puts("PASS: P2487 posed materials from loaded skeletal models (GPU bone limit, mapped surfaces, switch off), SKELETAL key after each plain one");
     }
 
+    {   // P2574: first four distinct main-view scrolling fades, not per-capture keys.
+        struct vk_warmjob jobs[VK_WARM_JOBS] = {{0}};
+        program_t layer[7] = {0};
+        shader_t material[8] = {0}, *list[8];
+        texnums_t plaintex = {0};
+        unsigned int scanned = 0, fades = 0;
+        for (int i = 0; i < 8; i++) {
+            program_t *prog = &layer[i ? i-1 : 0];
+            prog->stockvkprogram = true; prog->refs = 3; prog->vert = prog->frag = (VkShaderModule)1;
+            prog->name = i == 2 ? "vmt/twotexture#SCROLL=1,0#FRAMES=2" : "vmt/twotexture#SCROLL2=0,-1";
+            list[i] = material[i].remapto = &material[i];
+            material[i].passes[0].prog = prog; material[i].uses = material[i].numpasses = 1;
+            material[i].defaulttextures = &plaintex; material[i].flags = SHADER_CULL_FRONT;
+            material[i].passes[0].shaderbits = SBITS_MISC_DEPTHWRITE | SBITS_MISC_FULLRATE;
+            if (i == 3) material[i].passes[0].shaderbits |= SBITS_SRCBLEND_SRC_ALPHA | SBITS_DSTBLEND_ONE;
+        }
+        r_shaders = list; r_numshaders = 8; vkwarm.count = 0; vkwarm.job = jobs; vkwarm.deadline = now + 100;
+        memset(vkwarm_hash, 0, sizeof(vkwarm_hash));
+        VKBE_WarmVisibleMaterials(0,0,false,true,target,false,&scanned);
+        for (unsigned int j = 0; j < vkwarm.count; ++j)
+            if ((jobs[j].bits & SBITS_BLEND_BITS) == (SBITS_SRCBLEND_SRC_ALPHA | SBITS_DSTBLEND_ONE_MINUS_SRC_ALPHA)) {
+                assert(jobs[j].p != &layer[1] && jobs[j].p != &layer[2]);
+                assert(!jobs[j].perm && jobs[j].flags == SHADER_CULL_FRONT && (jobs[j].bits & SBITS_MISC_FULLRATE));
+                fades++;
+            }
+        assert(fades == 4);
+        puts("PASS: P2574 main-view scrolling fades, no duplicate or reflected expansion");
+    }
     {   // P2503: a masked prop's sun caster -- its depth override, clamped, in the sun atlas -- when the sun casts
         struct vk_warmjob jobs[VK_WARM_JOBS] = {{0}};
         program_t mp = {0}, dp = {0};
         shader_t mm = {0}, ov = {0};
         shader_t *list[] = {&mm};
-        unsigned int scanned = 0, i, found = 0;
+        unsigned int scanned = 0, i, found = 0, faces = 0;
+        shader_t fallback = {0};
+        program_t solid = {0};
+        solid.name = "depthonly"; solid.stockvkprogram = true; solid.vert = solid.frag = (VkShaderModule)1;
+        fallback.prog = &solid; fallback.numpasses = 1;
+        fallback.passes[0].shaderbits = SBITS_MASK_RED | SBITS_MASK_GREEN | SBITS_MASK_BLUE | SBITS_MISC_DEPTHWRITE;
+        shaderstate.depthonly = &fallback;
         mp.vert = mp.frag = dp.vert = dp.frag = (VkShaderModule)1;
         mp.name = "vmt/vertexlit#MASK=0.5"; mp.stockvkprogram = true; mp.supportedpermutations = PERMUTATION_FOG; mp.refs = 3;
         dp.name = "depthonly#ALPHASHADOW#MASK=0.5"; dp.stockvkprogram = true;
@@ -1420,21 +1455,25 @@ int main(void)
             if (jobs[i].p == &dp)
             {
                 assert(jobs[i].perm == (PERMUTATION_BEM_DEPTHONLY | PERMUTATION_SUN_DEPTH_CLAMP));
-                assert(jobs[i].flags == SHADER_CULL_FRONT && (jobs[i].bits & SBITS_MISC_DEPTHWRITE));
+                assert(jobs[i].bits & SBITS_MISC_DEPTHWRITE);
+                faces |= jobs[i].flags;
                 ++found;
             }
-        assert(found == 1);
+        assert(found == 2 && faces == (SHADER_CULL_FRONT | SHADER_CULL_BACK));
+        assert(jobs[0].p == &solid && !jobs[0].flags && jobs[0].bits == fallback.passes[0].shaderbits);
+        assert(jobs[0].perm == (PERMUTATION_BEM_DEPTHONLY | PERMUTATION_SUN_DEPTH_CLAMP));
         // No depth clamp (the caster would not be drawn clamped) or no sun expected: no caster key.
         vk.depthclamp = false;
         vkwarm.count = 0; memset(vkwarm_hash, 0, sizeof(vkwarm_hash)); scanned = 0;
         VKBE_WarmVisibleMaterials(target, 0, false, false, 0, false, &scanned);
         for (i = 0; i < vkwarm.count; ++i)
-            assert(jobs[i].p != &dp);
+            assert(jobs[i].p != &dp && jobs[i].p != &solid);
         vk.depthclamp = true; sun_expected = false;
         vkwarm.count = 0; memset(vkwarm_hash, 0, sizeof(vkwarm_hash)); scanned = 0;
         VKBE_WarmVisibleMaterials(target, 0, false, false, 0, false, &scanned);
         for (i = 0; i < vkwarm.count; ++i)
-            assert(jobs[i].p != &dp);
+            assert(jobs[i].p != &dp && jobs[i].p != &solid);
+        shaderstate.depthonly = NULL;
         vk.depthclamp = false;
         vkwarm.job = NULL; vkwarm.count = 0; memset(vkwarm_hash, 0, sizeof(vkwarm_hash));
         puts("PASS: P2503 masked prop sun caster keys (depth override, clamped, material culling) only with a clamped sun");

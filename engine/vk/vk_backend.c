@@ -5535,9 +5535,16 @@ static void VKBE_WarmPlainFades(unsigned int target, unsigned int flip, unsigned
 static void VKBE_WarmVisibleMaterials(unsigned int target, unsigned int flip, qboolean fogged,
 	qboolean reflects, unsigned int reflecttarget, qboolean refracts, unsigned int *scanned)
 {
-	unsigned int group, material;
+	unsigned int group, material, scrollkeys = 0;
 #ifdef RTLIGHTS
 	const qboolean sunprops = vk.depthclamp && VKBE_WarmExpectsSun();	// P2503
+	unsigned int maskkeys = 0;
+	if (sunprops && shaderstate.depthonly && shaderstate.depthonly->numpasses)
+	{
+		// FTESurf Patch 2574: the fallback caster masks RGB, not alpha like the sky mask.
+		VKBE_WarmSourcePipeline(shaderstate.depthonly->prog, 0, BE_PipelineBlend(shaderstate.depthonly->passes[0].shaderbits),
+			0, PERMUTATION_BEM_DEPTHONLY | PERMUTATION_SUN_DEPTH_CLAMP, false);
+	}
 #endif
 	if (vkwarm.count < VK_WARM_JOBS)
 	{	// FTESurf Patch 2479: the main view's sky faces too, not only the captures' (first sight of the sky: 6.5 ms)
@@ -5594,6 +5601,21 @@ static void VKBE_WarmVisibleMaterials(unsigned int target, unsigned int flip, qb
 				}
 				continue;
 			}
+			// P2574: a scrolling two-layer material can fade without a networked brush.
+			// Predict just the main-view key, even when its target bits are zero.
+			if (scrollkeys < 4 && p->stockvkprogram && p->name && VKBE_SourceSunProgramIs(p->name, "vmt/twotexture") &&
+				(strstr(p->name, "#SCROLL=") || strstr(p->name, "#SCROLL2=")) && !strstr(p->name, "#FRAMES") &&
+				s->remapto == s && !s->wireframe && s->defaulttextures)
+			{
+				unsigned int bits = BE_PipelineBlend(s->passes[0].shaderbits);
+				if ((bits & (SBITS_BLEND_BITS | SBITS_MISC_DEPTHWRITE)) == SBITS_MISC_DEPTHWRITE)
+				{
+					unsigned int fade = (bits & ~(SBITS_MISC_DEPTHWRITE | SBITS_ATEST_BITS)) |
+						SBITS_SRCBLEND_SRC_ALPHA | SBITS_DSTBLEND_ONE_MINUS_SRC_ALPHA;
+					if (VKBE_WarmSourcePipeline(p, BE_PipelineFlags(s->flags, flip), fade, 0, target, true) > 0)
+						scrollkeys++;
+				}
+			}
 			vkwarm_posed = vkwarm_posedcount && VKBE_WarmIsPosed(s);
 			VKBE_WarmSourceMaterial(s, target, flip, fogged);
 #ifdef RTLIGHTS
@@ -5604,8 +5626,15 @@ static void VKBE_WarmVisibleMaterials(unsigned int target, unsigned int flip, qb
 			{
 				const shader_t *o = s->bemoverrides[bemoverride_depthonly];
 				const unsigned int keep = SHADER_CULL_FRONT | SHADER_CULL_BACK | SHADER_POLYGONOFFSET;
-				VKBE_WarmSourcePipeline(o->prog, BE_PipelineFlags((o->flags & ~keep) | (s->flags & keep), 0),
-					BE_PipelineBlend(o->passes[0].shaderbits), 0, PERMUTATION_BEM_DEPTHONLY | PERMUTATION_SUN_DEPTH_CLAMP, false);
+				const unsigned int flags = (o->flags & ~keep) | (s->flags & keep);
+				const unsigned int bits = BE_PipelineBlend(o->passes[0].shaderbits);
+				const unsigned int depth = PERMUTATION_BEM_DEPTHONLY | PERMUTATION_SUN_DEPTH_CLAMP;
+				VKBE_WarmSourcePipeline(o->prog, BE_PipelineFlags(flags, 0), bits, 0, depth, false);
+				// P2574: the back face of a masked sheet can be the first caster seen at sunset.
+				if (maskkeys < 4 && (flags & SHADER_CULL_FRONT) && o->prog->name &&
+					VKBE_SourceSunProgramIs(o->prog->name, "depthonly") && strstr(o->prog->name, "#ALPHASHADOW") &&
+					VKBE_WarmSourcePipeline(o->prog, BE_PipelineFlags(flags, SHADER_CULL_FLIP), bits, 0, depth, false) > 0)
+					maskkeys++;
 			}
 #endif
 			// Plain non-baked props can first fade minutes into the run. The
