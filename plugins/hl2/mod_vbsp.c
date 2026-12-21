@@ -556,6 +556,9 @@ typedef struct vbspinfo_s
 	qboolean		*brushlightopaque;
 	qboolean		*brushvisopaque;	//FTESurf Patch 879: ...and hides what is behind it (VBSP_CONTENTS_LIGHTONLY)
 	model_t			*wl_trace_model;	//unregistered world-only light BIH; map-owned
+	struct vbsp_lightwall *lightwalls;
+	int numlightwalls;
+	unsigned int lightwall_checks, lightwall_misses;
 	model_t			*vis_trace_model;	//FTESurf Patch 799: draw-only occluders, built on first request
 	qboolean		vis_built;
 	qboolean		wl_tried;	//FTESurf Patch 879: the occluder tree was built, or asked for once
@@ -9182,6 +9185,7 @@ there.  The same sharp edge already exists on r_glsl_rtenvsphere (vertexlit.glsl
 static cvar_t *hl2_lt_fold;
 static cvar_t *hl2_lt_min;
 static cvar_t *hl2_lt_occlusion;
+static cvar_t *hl2_lt_lightwalls;
 static cvar_t *hl2_lt_vcache, *hl2_lt_vbudget;	//FTESurf Patch 1283
 /*
 FTESurf Patch 233: WHAT IS THIS NAME, AND WILL I EVER SEE IT.
@@ -9444,6 +9448,8 @@ static void VBSP_MissingFile(model_t *mod, qboolean loading)
 		Con_Printf(CON_WARNING "  The whole list is saved in %s\n", path);
 }
 
+#include "vbsp_lightwalls.h"
+
 /* Patch 509: movement's NativeTrace includes the receiver prop itself, omits
  * NOHULL displacements and obeys movement-only collision switches. Build a
  * separate world-only tree. No prop shadow meshes or inline movers are present;
@@ -9461,6 +9467,9 @@ static void VBSP_BuildOccluderBIH(model_t *mod, const char *why)
 
 	for (i = 0; i < prv->numdisplacements; i++)
 		count += prv->displacements[i].numindexes/3;
+	prv->numlightwalls = 0;
+	if (prv->numworldlights >= 128 && sub->num_brushes > 0)
+		prv->lightwalls = plugfuncs->GMalloc(&mod->memgroup, sizeof(*prv->lightwalls)*min(sub->num_brushes, VBSP_LIGHTWALL_MAX));
 	leafs = l = plugfuncs->Malloc(sizeof(*l)*(count ? count : 1));
 	for (i = 0; i < (size_t)sub->num_brushes; i++)
 	{
@@ -9469,6 +9478,9 @@ static void VBSP_BuildOccluderBIH(model_t *mod, const char *why)
 			continue;
 		VBSP_BrushLeaf(prv, l, sub->firstbrush+i);
 		l->data.contents = prv->brushvisopaque[sub->firstbrush+i] ? FTECONTENTS_SOLID : VBSP_CONTENTS_LIGHTONLY;
+		if (l->type == BIH_BRUSH && prv->lightwalls && prv->numlightwalls < VBSP_LIGHTWALL_MAX &&
+			VBSP_LightWallBox(&prv->lightwalls[prv->numlightwalls], b, mod))
+			prv->numlightwalls++;
 		VectorCopy(b->absmins, l->mins);
 		VectorCopy(b->absmaxs, l->maxs);
 		l++;
@@ -15617,13 +15629,36 @@ static qboolean VBSP_LightPointSourceEx(struct model_s *model, const vec3_t poin
 			}
 			visbits = prv->wl_pvs.buffer;
 		}
+		const struct vbsp_lightwall *walls[6] = {NULL};
+		const int mode = !report && visbits && prv->numlightwalls && hl2_lt_occlusion && hl2_lt_occlusion->ival &&
+			hl2_lt_lightwalls ? hl2_lt_lightwalls->ival : 0;
+		int rays = 0;
 		for (i = 0; visbits && i < (int)prv->numworldlights; i++)
 		{
 			const struct vworldlight_s *wl = &prv->worldlights[i];
 			int c = wl->cluster;
 			if (c >= model->numclusters || !(visbits[c>>3] & (1<<(c&7))))
 				continue;
-			if (VBSP_WorldLightRatio(wl, point, dir) <= 0 || !VBSP_WorldLightVisible(model, point, wl))
+			if (VBSP_WorldLightRatio(wl, point, dir) <= 0)
+				continue;
+			// Don't scan the walls for sparse light sets. Surface emitters use
+			// an offset endpoint; test only the original point/spot segment.
+			if (mode && wl->type != VWL_SURFACE && ++rays == 8)
+				VBSP_LightWallPick(prv->lightwalls, prv->numlightwalls, point, walls);
+			if (rays >= 8 && wl->type != VWL_SURFACE && VBSP_LightWallBlocked(walls, point, wl->origin))
+			{
+				qboolean visible;
+				if (mode == 1)
+					continue;
+				visible = VBSP_WorldLightVisible(model, point, wl);
+				if (visible)
+					prv->lightwall_misses++;
+				if (!(++prv->lightwall_checks % 10000) || (visible && prv->lightwall_misses <= 8))
+					Con_Printf("hl2_lt_lightwalls: %u checked, %u differed\n", prv->lightwall_checks, prv->lightwall_misses);
+				if (!visible)
+					continue;
+			}
+			else if (!VBSP_WorldLightVisible(model, point, wl))
 				continue;
 			VBSP_SrcLightFromWorld(wl, &l);
 			l.atten = VBSP_SrcLightAtten(&l, point);
@@ -17525,6 +17560,7 @@ qboolean VBSP_Init(void)
 		*/
 		cvarfuncs->GetNVFDG("hl2_lt_baked_scale", "2", 0, "Overbright applied to VRAD's baked static prop lighting. 2 is the same factor gl_overbright already gives the world lightmap and which model lighting has never had; 1 is the raw baked value, as VRAD wrote it.", MAPOPTIONS);
 		hl2_lt_occlusion = cvarfuncs->GetNVFDG("hl2_lt_occlusion", "1", 0, "Trace local worldlights against opaque world brushes and ray-collidable displacements before lighting models. Independent of movement collision. No prop/mover shadows or sky tracing. Live; 0 restores PVS-only lighting for comparison.", MAPOPTIONS);
+		hl2_lt_lightwalls = cvarfuncs->GetNVFDG("hl2_lt_lightwalls", "1", 0, "Reject model-light rays through solid world boxes. 0 original traces, 1 on, 2 compare against the original traces.", MAPOPTIONS);
 		hl2_lt_vcache = cvarfuncs->GetNVFDG("hl2_lt_vcache", "1", 0, "Saves frames on lighting of moving models. 0 full lighting each time, 1 on, 2 checks accuracy (slow).", MAPOPTIONS);
 		hl2_lt_vbudget = cvarfuncs->GetNVFDG("hl2_lt_vbudget", "32", 0, "Debug: lights checked per moving model each time. From 1 to 256. Higher is more accurate but slower.", MAPOPTIONS);
 		hl2_lt_blend = cvarfuncs->GetNVFDG("hl2_lt_blend", "1", 0, "Prop lighting from the surrounding area. 1 blends nearby samples like Source, 0 uses the nearest one.", MAPOPTIONS);

@@ -92,7 +92,8 @@ fixture = r'''
 static struct { unsigned int flipcull; } scene;
 static struct {
     struct { VkPipeline activepipeline; } rc;
-    unsigned int modepermutation, forcebeflags;
+    unsigned int modepermutation, forcebeflags, flags;
+    shader_t *depthonly;
     backendmode_t mode;
     program_t *programfixedemu[2];
     shader_t *curshader;
@@ -120,7 +121,7 @@ cvar_t r_xflip, v_gamma, v_contrast, v_contrastboost, v_brightness, v_shadows, r
 static model_t world;
 unsigned int r_numshaders;
 shader_t **r_shaders;
-cvar_t vk_prop_cache, r_halfrate;
+cvar_t vk_prop_cache, r_halfrate, r_speedblur, r_taa;
 static double now, clockstep = 0.25;
 static qboolean main_thread;
 #undef cl
@@ -135,7 +136,7 @@ entity_t r_worldentity;
 #define Q_snprintfz snprintf
 #undef Q_strncpyz
 #define Q_strncpyz(d, s, n) snprintf(d, n, "%s", s)
-static program_t sunvariant, sky, flakes, sprite, twice, motes, depthprog;
+static program_t sunvariant, sky, flakes, sprite, twice, motes, depthprog, flash, flame, blur, blurms;
 #undef Cvar_FindVar
 static cvar_t test_cva, test_cvb, mapfog;
 static int mapfog_registered;
@@ -152,6 +153,10 @@ program_t *Shader_FindGeneric(char *name, int qrtype)
     assert(qrtype == QR_VULKAN);
     if (!strcmp(name, "vmt/skyface")) return sky.vert ? &sky : NULL;
     if (!strcmp(name, "ftesurf_snow")) return flakes.vert ? &flakes : NULL;
+    if (!strcmp(name, "default2d")) return flash.vert ? &flash : NULL;
+    if (!strcmp(name, "ftesurf_speedblur")) return &blur;
+    if (!strcmp(name, "ftesurf_speedblur_ms")) return &blurms;
+    if (!strcmp(name, "ftesurf_flame")) return flame.vert ? &flame : NULL;
     if (!strcmp(name, "defaultsprite")) return sprite.vert ? &sprite : NULL;
     if (!strcmp(name, "defaultsprite#TWICE")) return twice.vert ? &twice : NULL;
     if (!strcmp(name, "ftesurf_motes#GAIN=1")) return motes.vert ? &motes : NULL;
@@ -160,7 +165,7 @@ program_t *Shader_FindGeneric(char *name, int qrtype)
     ++sunlookups;
     return sunvariant.vert ? &sunvariant : NULL;
 }
-void Shader_ReleaseGeneric(program_t *prog) { assert(prog == &sunvariant || prog == &sky || prog == &flakes || prog==&sprite || prog==&twice || prog==&motes || prog==&depthprog); }
+void Shader_ReleaseGeneric(program_t *prog) { assert(prog == &sunvariant || prog == &sky || prog == &flakes || prog==&sprite || prog==&twice || prog==&motes || prog==&depthprog || prog==&flash || prog==&flame || prog==&blur || prog==&blurms); }
 #undef qrenderer
 #define qrenderer QR_VULKAN
 #undef Sys_IsMainThread
@@ -383,6 +388,36 @@ int main(void)
     BE_BindPipeline(&p, s.flags, bits, perm, true);
     assert(p.pipelines && !p.pipelines->pipeline && !shaderstate.rc.activepipeline && creates == 5 && binds == 1);
     clear();
+    // P2572: both face choices share the no-cull pipeline, including a reflected
+    // view. The next ordinary draw must select its original pipeline again.
+    {
+        const unsigned int offset = SHADER_POLYGONOFFSET;
+        const unsigned saved_creates = creates, saved_binds = binds;
+        unsigned before;
+        VkPipeline normal, both;
+        status = VK_SUCCESS;
+        scene.flipcull = 0;
+        BE_BindPipeline(&p, s.flags | offset, bits, perm, false);
+        normal = shaderstate.rc.activepipeline;
+        before = creates;
+        shaderstate.flags = BEF_FORCETWOSIDED | BEF_NOSHADOWS;
+        BE_BindPipeline(&p, s.flags | offset, bits, perm, false);
+        both = shaderstate.rc.activepipeline;
+        assert(normal && both && both != normal && creates == before + 1);
+        assert(BE_FindPipeline(&p, offset, bits, perm | target)->pipeline == both);
+        scene.flipcull = SHADER_CULL_FLIP;
+        BE_BindPipeline(&p, SHADER_CULL_BACK | offset, bits, perm, false);
+        assert(shaderstate.rc.activepipeline == both && creates == before + 1);
+        shaderstate.flags = 0;
+        BE_BindPipeline(&p, offset, bits, perm, false);
+        assert(shaderstate.rc.activepipeline == both && creates == before + 1);
+        BE_BindPipeline(&p, SHADER_CULL_BACK | offset, bits, perm, false);
+        assert(shaderstate.rc.activepipeline == normal && creates == before + 1);
+        clear();
+        creates = saved_creates; binds = saved_binds;
+        shaderstate.rc.activepipeline = VK_NULL_HANDLE;
+        puts("PASS: P2572 forced two-sided, flipped winding, offset and next normal draw");
+    }
     // Real scheduling with a deterministic clock: no work until opted in,
     // no work off the main thread, no new call after the deadline.
     status = VK_SUCCESS;
@@ -641,6 +676,33 @@ int main(void)
         assert(BE_FindPipeline(&p, SHADER_CULL_FRONT, bits, baked));
         assert(BE_FindPipeline(&p, SHADER_CULL_FRONT, fade, baked));
         clear();
+        {   // P2564: simple props fade unbaked too, both in the main view and in water.
+            texnums_t simple = {0};
+            texnums_t *saved = s.defaulttextures;
+            char *oldname = p.name;
+            s.defaulttextures = &simple;
+            p.name = "vmt/vertexlit#COLOR=1,1,1";
+            assert(VKBE_WarmSourceMaterial(&s, target, 0, false) == 4);
+            assert(BE_FindPipeline(&p, SHADER_CULL_FRONT, fade, target));
+            assert(BE_FindPipeline(&p, SHADER_CULL_FRONT, fade, target | PERMUTATION_VC | PERMUTATION_VERTEX_COLOUR_UNORM8));
+            assert(VKBE_WarmSourceMaterial(&s, 0, SHADER_CULL_FLIP, false) == 4);
+            assert(BE_FindPipeline(&p, SHADER_CULL_BACK, fade, 0));
+            clear();
+            p.name = "vmt/unlit#MASK=0.5#MASKLT";
+            assert(VKBE_WarmSourceMaterial(&s, target, 0, false) == 2);
+            assert(BE_FindPipeline(&p, SHADER_CULL_FRONT, bits, target | PERMUTATION_SOURCE_CUTOUT_COVERAGE));
+            assert(BE_FindPipeline(&p, SHADER_CULL_FRONT, fade, target));
+            assert(!BE_FindPipeline(&p, SHADER_CULL_FRONT, fade, target | PERMUTATION_SOURCE_LINEAR_BLEND));
+            clear();
+            p.sourcecutoutcoverage = false;
+            p.name = "vmt/unlit";
+            assert(VKBE_WarmSourceMaterial(&s, target, 0, false) == 1);
+            clear();
+            p.sourcecutoutcoverage = true;
+            p.name = oldname;
+            s.defaulttextures = saved;
+            puts("PASS: P2564 clear unbaked prop and masked unlit fades, no forced coverage or linear blend");
+        }
         s.uses = 0;
         assert(!VKBE_WarmSourceMaterial(&s, 0, 0, true));
         s.uses = 1;
@@ -737,6 +799,47 @@ int main(void)
         assert(!BE_FindPipeline(&p, SHADER_CULL_FRONT, brush, target | PERMUTATION_FOG));
         puts("PASS: fogged brush fades, bumped and plain, no capture/clear/specialized fanout");
         clear();
+        p.sourcelinearblend = p.sourcecutoutcoverage = false;
+        p.name="vmt/refractanim#OPAQUE#SCROLL=1";
+        s.passes[0].shaderbits=brush|SBITS_MISC_DEPTHWRITE;
+        assert(VKBE_WarmSourceMaterial(&s,target,0,false)==1);
+        assert(VKBE_WarmSourceMaterial(&s,0,0,false)==1);
+        assert(BE_FindPipeline(&p,SHADER_CULL_FRONT,s.passes[0].shaderbits,target));
+        assert(BE_FindPipeline(&p,SHADER_CULL_FRONT,s.passes[0].shaderbits,0));
+        clear();
+        p.name="vmt/refractanimx";
+        assert(!VKBE_WarmSourceMaterial(&s,target,0,false));
+        {
+            // P2576: tags here are not interchangeable. Keep each registered
+            // program's flags and the scene/capture formats from actual draws.
+            shader_t particles = s;
+            particles.remapto = &particles;
+            particles.sort = SHADER_SORT_ADDITIVE;
+            particles.flags = SHADER_POLYGONOFFSET;
+            particles.passes[0].shaderbits = SBITS_MISC_FULLRATE | SBITS_SRCBLEND_ONE | SBITS_DSTBLEND_ONE_MINUS_SRC_ALPHA;
+            p.name = "ftesurf_motes#GAIN=1.8";
+            assert(VKBE_WarmSourceMaterial(&particles,target,0,false)==1);
+            assert(VKBE_WarmSourceMaterial(&particles,0,0,false)==1);
+            assert(!VKBE_WarmSourceMaterial(&particles,0,0,false));
+            assert(BE_FindPipeline(&p,0x40,0x400062,target) && BE_FindPipeline(&p,0x40,0x400062,0));
+            clear();
+            particles.flags = 0;
+            p.name = "ftesurf_psnow";
+            assert(VKBE_WarmSourceMaterial(&particles,target,0,false)==1);
+            assert(BE_FindPipeline(&p,0,0x400062,target));
+            clear();
+            p.name = "ftesurf_psnow_extra";
+            assert(!VKBE_WarmSourceMaterial(&particles,target,0,false));
+            p.name = "vmt/lightmapped#ADDITIVE";
+            particles.flags = SHADER_CULL_FRONT;
+            particles.passes[0].shaderbits = SBITS_MISC_FULLRATE | SBITS_SRCBLEND_ONE | SBITS_DSTBLEND_ONE;
+            assert(VKBE_WarmSourceMaterial(&particles,0,SHADER_CULL_FLIP,false)==1);
+            assert(BE_FindPipeline(&p,SHADER_CULL_BACK,0x400022,0));
+            clear();
+            particles.sort = SHADER_SORT_OPAQUE;
+            assert(!VKBE_WarmSourceMaterial(&particles,0,0,false));
+            puts("PASS: registered dust gain, map snow and additive lightmapped captures; no opaque fanout");
+        }
         p.name="vmt/twotexture#SCROLL=1";
         s.passes[0].shaderbits = SBITS_SRCBLEND_SRC_ALPHA | SBITS_DSTBLEND_ONE;
         assert(VKBE_WarmSourceMaterial(&s,target,0,true)==1);
@@ -775,6 +878,50 @@ int main(void)
             n=0;VKBE_WarmPlainFades(target,0,&n);
             assert(vkwarm.count==11 && jobs[10].bits==fade && jobs[10].perm==(target|PERMUTATION_FOG));
             assert(!p.pipelines && !sprite.pipelines && !motes.pipelines);
+            // First flash, tile flecks and knife cuts: the main target, no fog key.
+            flash = p;
+            VKBE_WarmWeaponEffects(target, 0);
+            VKBE_WarmWeaponEffects(target, 0);
+            assert(vkwarm.count==14);
+            assert(jobs[11].p==&flash && jobs[11].bits==0x400022 && jobs[11].flags==0);
+            assert(jobs[12].p==&p && jobs[12].bits==0x400065 && jobs[12].flags==0);
+            assert(jobs[13].p==&flat && jobs[13].bits==0x400093 && jobs[13].flags==0x48);
+            assert(jobs[11].perm==target && jobs[12].perm==target && jobs[13].perm==target);
+            // P2573: no extra fire work for empty, unrelated or expired maps.
+            flame=p;
+            VKBE_WarmFire(target,0,NULL);
+            VKBE_WarmFire(target,0,"\"env_firesource\"");
+            vkwarm.deadline=now;
+            VKBE_WarmFire(target,0,"\"env_fire\"");
+            assert(vkwarm.count==14);
+            vkwarm.deadline=now+50;
+            VKBE_WarmFire(target,0,"\"env_fire\"");
+            VKBE_WarmFire(target,0,"\"env_fire\"");
+            assert(vkwarm.count==17);
+            assert(jobs[14].p==&flame && jobs[14].bits==0x400062 && jobs[14].flags==0x40);
+            assert(jobs[15].p==&sprite && jobs[15].bits==0x400025 && jobs[15].flags==0x48);
+            assert(jobs[16].p==&twice && jobs[16].bits==0x400065 && jobs[16].flags==0x48);
+            assert(jobs[14].perm==target && jobs[15].perm==target && jobs[16].perm==target);
+            flame.vert=NULL;
+            puts("PASS: clear main-view fire and sprites, no fog variant, deduplicated and budgeted");
+            // P2575: only the selected depth input; the output is never multisampled.
+            blur=blurms=p;
+            sh_config.texfmt[PTI_RGBA16F]=true;
+            VKBE_WarmSpeedBlur(target); assert(vkwarm.count==17);
+            r_speedblur.ival=1; vkwarm.deadline=now;
+            VKBE_WarmSpeedBlur(target); assert(vkwarm.count==17);
+            vkwarm.deadline=now+5;
+            VKBE_WarmSpeedBlur(target); VKBE_WarmSpeedBlur(target); VKBE_WarmSpeedBlur(0);
+            assert(vkwarm.count==19 && jobs[17].p==&blurms && jobs[18].p==&blur);
+            r_taa.ival=1;
+            VKBE_WarmSpeedBlur(0); assert(vkwarm.count==20 && jobs[19].p==&blur);
+            for (int i=17;i<20;++i)
+                assert(jobs[i].flags==8 && jobs[i].bits==0x420000 && jobs[i].perm==(i==18 ? 0 : PERMUTATION_BEM_FP16));
+            r_taa.ival=r_speedblur.ival=0;
+            puts("PASS: opt-in speed blur, matching depth input, single-sample LDR, HDR and TAA targets");
+            // Subsequent brush-only map tests count every compile; leave no weapon programs loaded.
+            flash.vert = NULL;
+            shaderstate.programfixedemu[0] = shaderstate.programfixedemu[1] = NULL;
             vkwarm.job=NULL;vkwarm.count=0;
         }
         puts("PASS: non-VC fade, deadline, scan limit, two-texture, stock emitter and fixed capture keys");
@@ -822,7 +969,31 @@ int main(void)
             cp.cvardata = NULL; cp.cvardatasize = 0;
             assert(VKBE_WarmResolveCvars(&cp, out));
         }
-        {   // A brush entity's own batch (surf_tendies' *12/*70/*72/*162): its key, no sun variant; a fade or additive
+        {   // P2564: a linked portal's face keeps the main target, its sky mask draws into the plain view.
+            shader_t ps = {0}, *list[] = {&ps};
+            program_t face = p;
+            struct vk_warmjob jobs[VK_WARM_JOBS] = {{0}};
+            unsigned int scanned = 0;
+            face.name = "ftesurf_portal"; face.pipelines = NULL; face.refs = 3;
+            face.sourcecutoutcoverage = face.sourcelinearblend = false;
+            ps.uses = ps.numpasses = 1; ps.remapto = &ps;
+            ps.passes[0].prog = &face; ps.passes[0].shaderbits = bits;
+            depthprog = face; depthprog.name = "depthonly";
+            r_shaders = list; r_numshaders = 1; r_halfrate.ival = 0;
+            vkwarm.count = 0; vkwarm.job = jobs; vkwarm.deadline = now + 100;
+            memset(vkwarm_hash, 0, sizeof(vkwarm_hash));
+            VKBE_WarmVisibleMaterials(target,0,false,false,0,false,&scanned);
+            qboolean foundface = false, foundmask = false;
+            for (unsigned int i = 0; i < vkwarm.count; ++i) {
+                if (jobs[i].p == &face && jobs[i].perm == target && jobs[i].bits == bits) foundface = true;
+                if (jobs[i].p == &depthprog && !jobs[i].perm && jobs[i].bits == (SBITS_MISC_FULLRATE|SBITS_MISC_DEPTHWRITE|SBITS_MASK_BITS)) foundmask = true;
+            }
+            assert(foundface && foundmask);
+            depthprog.vert = NULL; r_numshaders = 0; r_shaders = NULL;
+            vkwarm.count = 0; vkwarm.job = NULL;
+            puts("PASS: P2564 linked portal face and single-sample depth mask");
+        }
+        {   // A brush entity's own batch (surf_tendies' *12/*70/*72/*162): ordinary and sun keys; a fade or additive
             // blend from its baseline or the packet just read; the plain shared program faded regardless.
             static model_t sub;
             static shader_t bs;
@@ -836,6 +1007,7 @@ int main(void)
             const unsigned int badd = SBITS_SRCBLEND_SRC_ALPHA | SBITS_DSTBLEND_ONE;
             bp = p; bp.pipelines = NULL; bp.name = "vmt/lightmapped#SCROLL=1"; bp.supportedpermutations = 0;
             bp.sourcecutoutcoverage = bp.sourcelinearblend = false;
+            sunvariant = bp; // same texture and coverage permutations as the base program
             bs = s; bs.remapto = bb.shader = &bs; bs.passes[0].prog = &bp; bs.prog = NULL; bs.flags = SHADER_CULL_FRONT;
             bs.passes[0].shaderbits = SBITS_MISC_DEPTHWRITE; bs.materialnofog = true;
             sub.submodelof = &world; sub.loadstate = MLS_LOADED; sub.batches[SHADER_SORT_OPAQUE] = &bb;
@@ -850,9 +1022,35 @@ int main(void)
             r_mapready_predict.value = 10;
             before = creates;
             VKBE_SourceWorldMapActive();
-            assert(creates == before + 1 && sunlookups == looks);
+            assert(creates == before + 2 && sunlookups == looks + 1);
             assert(BE_FindPipeline(&bp, SHADER_CULL_FRONT, SBITS_MISC_DEPTHWRITE, target) && !bp.pipelines->next);
+            assert(BE_FindPipeline(&sunvariant, SHADER_CULL_FRONT, SBITS_MISC_DEPTHWRITE, target));
+            assert(!strcmp(sunname, "vmt/lightmapped_propsun#SCROLL=1") && !bb.ent);
             free(bp.pipelines); bp.pipelines = NULL;
+            free(sunvariant.pipelines); sunvariant.pipelines = NULL;
+            entity_t ent = {0}; ent.model = &sub; sub.type = mod_brush; bb.ent = &ent;
+            bb.flags = BEF_NOSHADOWS; // casts nothing, can still receive
+            assert(VKBE_SourceSunOpaque(&bb, &bs, &bp, bits));
+            assert(!VKBE_SourceSunOpaque(&bb, &bs, &bp, bfade));
+            bs.flags |= SHADER_HASREFRACT;
+            assert(!VKBE_SourceSunOpaque(&bb, &bs, &bp, bits));
+            bs.flags &= ~SHADER_HASREFRACT;
+            ent.flags = RF_TRANSLUCENT;
+            assert(!VKBE_SourceSunOpaque(&bb, &bs, &bp, bits));
+            ent.flags = 0; sub.submodelof = NULL;
+            assert(!VKBE_SourceSunOpaque(&bb, &bs, &bp, bits));
+            sub.submodelof = &world; bb.flags = 0; bb.ent = NULL;
+            sun_expected = false; looks = sunlookups;
+            puts("PASS: P2568 inline opaque sun receiver and warm key, not faded, refractive or standalone brushes");
+            // P2564: before any packet, a client-only func_lod can fade a specialized brush.
+            world.entities_raw = "{\"classname\" \"func_lod\" \"model\" \"*2\"}";
+            before = creates;
+            VKBE_SourceWorldMapActive();
+            assert(creates == before + 2 && BE_FindPipeline(&bp, SHADER_CULL_FRONT, bfade, target));
+            assert(!BE_FindPipeline(&bp, SHADER_CULL_FRONT, bfade, 0)); // dry map
+            while (bp.pipelines) { struct pipeline_s *nx = bp.pipelines->next; free(bp.pipelines); bp.pipelines = nx; }
+            world.entities_raw = NULL;
+            puts("PASS: P2564 client-only LOD brush fade without a baseline");
             base[1].modelindex = 2; base[1].trans = 100;
             base[2].modelindex = 2; base[2].trans = 255; base[2].effects = NQEF_ADDITIVE;
             base[0].modelindex = MAX_PRECACHE_MODELS; base[0].trans = 1;  // out of range: ignored
@@ -903,6 +1101,7 @@ int main(void)
             shader_t *one[] = {&ps};
             unsigned int before;
             const unsigned int vbits = SBITS_MISC_DEPTHWRITE;
+            const unsigned int fade = SBITS_SRCBLEND_SRC_ALPHA | SBITS_DSTBLEND_ONE_MINUS_SRC_ALPHA;
             pp = p; pp.pipelines = NULL; pp.name = "vmt/vertexlit"; pp.supportedpermutations = PERMUTATION_FOG;
             pp.sourcecutoutcoverage = pp.sourcelinearblend = false;
             ps = s; ps.remapto = &ps; ps.prog = NULL; ps.passes[0].prog = &pp; ps.uses = 2; ps.flags = SHADER_CULL_FRONT;
@@ -934,7 +1133,9 @@ int main(void)
             assert(bp.pipelines->permu == target);  // the clear key first
             // the fogged alternate also brings the existing fogged brush fade of the plain shared world material
             assert(BE_FindPipeline(&bp, SHADER_CULL_FRONT, SBITS_SRCBLEND_SRC_ALPHA | SBITS_DSTBLEND_ONE_MINUS_SRC_ALPHA, target | PERMUTATION_FOG));
-            assert(creates == before + 4);
+            assert(BE_FindPipeline(&pp, SHADER_CULL_FRONT, fade, target));
+            assert(!BE_FindPipeline(&pp, SHADER_CULL_FRONT, fade, target | PERMUTATION_FOG));
+            assert(creates == before + 5);
             while (bp.pipelines) { struct pipeline_s *nx = bp.pipelines->next; free(bp.pipelines); bp.pipelines = nx; }
             while (pp.pipelines) { struct pipeline_s *nx = pp.pipelines->next; free(pp.pipelines); pp.pipelines = nx; }
             mapfog.value = 1;
@@ -1246,12 +1447,46 @@ int main(void)
         puts("PASS: P2487 posed materials from loaded skeletal models (GPU bone limit, mapped surfaces, switch off), SKELETAL key after each plain one");
     }
 
+    {   // P2574: first four distinct main-view scrolling fades, not per-capture keys.
+        struct vk_warmjob jobs[VK_WARM_JOBS] = {{0}};
+        program_t layer[7] = {0};
+        shader_t material[8] = {0}, *list[8];
+        texnums_t plaintex = {0};
+        unsigned int scanned = 0, fades = 0;
+        for (int i = 0; i < 8; i++) {
+            program_t *prog = &layer[i ? i-1 : 0];
+            prog->stockvkprogram = true; prog->refs = 3; prog->vert = prog->frag = (VkShaderModule)1;
+            prog->name = i == 2 ? "vmt/twotexture#SCROLL=1,0#FRAMES=2" : "vmt/twotexture#SCROLL2=0,-1";
+            list[i] = material[i].remapto = &material[i];
+            material[i].passes[0].prog = prog; material[i].uses = material[i].numpasses = 1;
+            material[i].defaulttextures = &plaintex; material[i].flags = SHADER_CULL_FRONT;
+            material[i].passes[0].shaderbits = SBITS_MISC_DEPTHWRITE | SBITS_MISC_FULLRATE;
+            if (i == 3) material[i].passes[0].shaderbits |= SBITS_SRCBLEND_SRC_ALPHA | SBITS_DSTBLEND_ONE;
+        }
+        r_shaders = list; r_numshaders = 8; vkwarm.count = 0; vkwarm.job = jobs; vkwarm.deadline = now + 100;
+        memset(vkwarm_hash, 0, sizeof(vkwarm_hash));
+        VKBE_WarmVisibleMaterials(0,0,false,true,target,false,&scanned);
+        for (unsigned int j = 0; j < vkwarm.count; ++j)
+            if ((jobs[j].bits & SBITS_BLEND_BITS) == (SBITS_SRCBLEND_SRC_ALPHA | SBITS_DSTBLEND_ONE_MINUS_SRC_ALPHA)) {
+                assert(jobs[j].p != &layer[1] && jobs[j].p != &layer[2]);
+                assert(!jobs[j].perm && jobs[j].flags == SHADER_CULL_FRONT && (jobs[j].bits & SBITS_MISC_FULLRATE));
+                fades++;
+            }
+        assert(fades == 4);
+        puts("PASS: P2574 main-view scrolling fades, no duplicate or reflected expansion");
+    }
     {   // P2503: a masked prop's sun caster -- its depth override, clamped, in the sun atlas -- when the sun casts
         struct vk_warmjob jobs[VK_WARM_JOBS] = {{0}};
         program_t mp = {0}, dp = {0};
         shader_t mm = {0}, ov = {0};
         shader_t *list[] = {&mm};
-        unsigned int scanned = 0, i, found = 0;
+        unsigned int scanned = 0, i, found = 0, faces = 0;
+        shader_t fallback = {0};
+        program_t solid = {0};
+        solid.name = "depthonly"; solid.stockvkprogram = true; solid.vert = solid.frag = (VkShaderModule)1;
+        fallback.prog = &solid; fallback.numpasses = 1;
+        fallback.passes[0].shaderbits = SBITS_MASK_RED | SBITS_MASK_GREEN | SBITS_MASK_BLUE | SBITS_MISC_DEPTHWRITE;
+        shaderstate.depthonly = &fallback;
         mp.vert = mp.frag = dp.vert = dp.frag = (VkShaderModule)1;
         mp.name = "vmt/vertexlit#MASK=0.5"; mp.stockvkprogram = true; mp.supportedpermutations = PERMUTATION_FOG; mp.refs = 3;
         dp.name = "depthonly#ALPHASHADOW#MASK=0.5"; dp.stockvkprogram = true;
@@ -1268,21 +1503,25 @@ int main(void)
             if (jobs[i].p == &dp)
             {
                 assert(jobs[i].perm == (PERMUTATION_BEM_DEPTHONLY | PERMUTATION_SUN_DEPTH_CLAMP));
-                assert(jobs[i].flags == SHADER_CULL_FRONT && (jobs[i].bits & SBITS_MISC_DEPTHWRITE));
+                assert(jobs[i].bits & SBITS_MISC_DEPTHWRITE);
+                faces |= jobs[i].flags;
                 ++found;
             }
-        assert(found == 1);
+        assert(found == 2 && faces == (SHADER_CULL_FRONT | SHADER_CULL_BACK));
+        assert(jobs[0].p == &solid && !jobs[0].flags && jobs[0].bits == fallback.passes[0].shaderbits);
+        assert(jobs[0].perm == (PERMUTATION_BEM_DEPTHONLY | PERMUTATION_SUN_DEPTH_CLAMP));
         // No depth clamp (the caster would not be drawn clamped) or no sun expected: no caster key.
         vk.depthclamp = false;
         vkwarm.count = 0; memset(vkwarm_hash, 0, sizeof(vkwarm_hash)); scanned = 0;
         VKBE_WarmVisibleMaterials(target, 0, false, false, 0, false, &scanned);
         for (i = 0; i < vkwarm.count; ++i)
-            assert(jobs[i].p != &dp);
+            assert(jobs[i].p != &dp && jobs[i].p != &solid);
         vk.depthclamp = true; sun_expected = false;
         vkwarm.count = 0; memset(vkwarm_hash, 0, sizeof(vkwarm_hash)); scanned = 0;
         VKBE_WarmVisibleMaterials(target, 0, false, false, 0, false, &scanned);
         for (i = 0; i < vkwarm.count; ++i)
-            assert(jobs[i].p != &dp);
+            assert(jobs[i].p != &dp && jobs[i].p != &solid);
+        shaderstate.depthonly = NULL;
         vk.depthclamp = false;
         vkwarm.job = NULL; vkwarm.count = 0; memset(vkwarm_hash, 0, sizeof(vkwarm_hash));
         puts("PASS: P2503 masked prop sun caster keys (depth override, clamped, material culling) only with a clamped sun");

@@ -756,7 +756,7 @@ cvar_t r_taa_jitter							= CVARFD("r_taa_jitter", "1", CVAR_ARCHIVE, "How far r
 cvar_t r_taa_reset							= CVARFD("r_taa_reset", "64", CVAR_ARCHIVE, "Distance in units a camera jump (like a teleport) must exceed to restart r_taa blending.");
 cvar_t r_taa_motion							= CVARFD("r_taa_motion", "8", CVAR_ARCHIVE, "Pixels of motion per frame at which r_taa stops blending. Lower reduces ghosting when moving fast. 0 always blends.");
 //FTESurf Patch 2276: speed blur (OpenGL)
-cvar_t r_speedblur							= CVARFD("r_speedblur", "0", CVAR_ARCHIVE, "Motion blur from your own speed, only when moving, not turning. 0 off, 1 on. OpenGL only.");
+cvar_t r_speedblur							= CVARFD("r_speedblur", "0", CVAR_ARCHIVE, "Motion blur from your own speed, only when moving, not turning. 0 off, 1 on. OpenGL and Vulkan.");
 cvar_t r_speedblur_shutter					= CVARFD("r_speedblur_shutter", "0.012", CVAR_ARCHIVE, "Strength of the speed blur, as seconds of movement shown in each streak.");
 cvar_t r_speedblur_minspeed					= CVARFD("r_speedblur_minspeed", "900", CVAR_ARCHIVE, "Speed in units per second below which there is no speed blur.");
 cvar_t r_speedblur_fullspeed				= CVARFD("r_speedblur_fullspeed", "1600", CVAR_ARCHIVE, "Speed in units per second at which speed blur reaches full strength.");

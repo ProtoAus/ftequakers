@@ -2920,6 +2920,8 @@ static struct vk_rendertarg *VK_TAA_Pass(struct vk_rendertarg *scene)
 	return &vktaa.out;
 }
 
+#include "vk_speedblur.h"
+
 void VK_SetupViewPortProjection(qboolean flipy, const float eyematrix[12], const float fovoverrides[4], const float projmatrix[16])
 {
 	float fov_x, fov_y;
@@ -3029,14 +3031,16 @@ void VK_SetupViewPortProjection(qboolean flipy, const float eyematrix[12], const
 		Matrix4x4_CM_Projection_Offset(r_refdef.m_projection_std, fov_l, fov_r, fov_d, fov_u, r_refdef.mindist, r_refdef.maxdist, false);
 		Matrix4x4_CM_Projection_Offset(r_refdef.m_projection_view, -fovv_x/2, fovv_x/2, -fovv_y/2, fovv_y/2, r_refdef.mindist, r_refdef.maxdist, false);
 	}
-	if (vktaa.jitter && !flipy && !eyematrix && !projmatrix && r_refdef.useperspective)
-		VK_TAA_SetupView();	//FTESurf Patch 2203: before the copy, so portal and water views share the offset (as GL)
-	memcpy(r_refdef.m_projection_noclip, r_refdef.m_projection_std, sizeof(r_refdef.m_projection_noclip));	//GL Patch 771: a portal view's 3D sky ignores the door's oblique near plane
-
+	// The viewmodel limit is defined by the squeezed depth, not the world far plane.
 	r_refdef.m_projection_view[2+4*0] *= 0.333;
 	r_refdef.m_projection_view[2+4*1] *= 0.333;
 	r_refdef.m_projection_view[2+4*2] *= 0.333;
 	r_refdef.m_projection_view[2+4*3] *= 0.333;
+	if (speedblur.capture && !flipy && !eyematrix && !projmatrix && r_refdef.useperspective)
+		R_SpeedBlur_Capture();
+	if (vktaa.jitter && !flipy && !eyematrix && !projmatrix && r_refdef.useperspective)
+		VK_TAA_SetupView();	//FTESurf Patch 2203: before the copy, so portal and water views share the offset (as GL)
+	memcpy(r_refdef.m_projection_noclip, r_refdef.m_projection_std, sizeof(r_refdef.m_projection_noclip));	//GL Patch 771: a portal view's 3D sky ignores the door's oblique near plane
 }
 
 static void VK_Set2D_Target(const struct vk_rendertarg *t2d, qboolean keepclip)
@@ -3148,6 +3152,7 @@ static void VK_Shutdown_PostProc(void)
 			VKBE_RT_Gen(&postproc[i], NULL, 0, 0, true, RT_IMAGEFLAGS);
 		for (i = 0; i < countof(vkfsr_rt); i++)	//FTESurf Patch 2371
 			VKBE_RT_Gen(&vkfsr_rt[i], NULL, 0, 0, true, RT_IMAGEFLAGS);
+		VKBE_RT_Gen(&vkspeedblur_rt, NULL, 0, 0, true, RT_IMAGEFLAGS);
 		VK_R_BloomShutdown();
 	}
 
@@ -3157,6 +3162,8 @@ static void VK_Shutdown_PostProc(void)
 	vk.scenepp_waterwarp = NULL;
 	vk.scenepp_antialias = NULL;
 	vktaa.valid = false;	//FTESurf Patch 2203: rt/$taa0/1 go with the textures
+	memset(&speedblur, 0, sizeof(speedblur));
+	vkspeedblur_shader[0] = vkspeedblur_shader[1] = NULL;
 	if (vk_sourceoverlay_shader)
 		R_UnloadShader(vk_sourceoverlay_shader);
 	vk_sourceoverlay_shader = NULL;
@@ -4135,6 +4142,8 @@ void	VK_R_RenderView				(void)
 	const qboolean rtview = *dest ? strcmp(dest, "megascreeny") != 0 : *r_refdef.rt_depth.texname != 0;
 	qboolean scenedepth, forcedtarget, hdrview;
 	qboolean taaview = false;	//FTESurf Patch 2203: r_taa jitters and blends this view
+	qboolean blurview, blurpass = false;
+	struct vk_rendertarg *blurscene = NULL;
 	qboolean fsrview;	//FTESurf Patch 2371: r_upscale's FSR upscales this view
 
 	VKBE_ScreenWaterNewView();	//FTESurf Patch 2490: screen water copies once per view
@@ -4386,7 +4395,16 @@ void	VK_R_RenderView				(void)
 	//that add past 1 (overbright lightmaps, additive glows) do not clip until the end. Vulkan's float scene format is
 	//RGBA16F alone: any nonzero value (a named format included) means it. Not into a CSQC target (its own format).
 	hdrview = !rtview && r_hdr_framebuffer.ival != 0;
-	forcedtarget = (scenedepth || taaview || hdrview) && !(r_refdef.flags & RDF_RENDERSCALE);
+	// FTESurf Patch 2575: keep the target even while slow. Never rebuild it on a speed crossing.
+	blurview = r_speedblur.ival && !scr_disabled_for_loading && !rtview && !(r_refdef.flags & RDF_NOWORLDMODEL) &&
+		r_refdef.stereomethod == STEREO_OFF && r_refdef.useperspective && !vid.vr && !r_refdef.recurse &&
+		speedblur.view_frame != scr_frame_serial;
+	if (blurview)
+	{
+		speedblur.view_frame = scr_frame_serial;
+		blurpass = R_SpeedBlur_Begin() > 0;
+	}
+	forcedtarget = (scenedepth || taaview || hdrview || blurview) && !(r_refdef.flags & RDF_RENDERSCALE);
 	if (forcedtarget)
 		r_refdef.flags |= RDF_RENDERSCALE;
 
@@ -4419,7 +4437,12 @@ void	VK_R_RenderView				(void)
 	}
 	else
 	{
+		speedblur.capture = blurpass;
+		speedblur.captured = false;
 		VK_SetupViewPortProjection(false, NULL, NULL, NULL);
+		speedblur.capture = false;
+		if (blurpass && rt != rtscreen)
+			blurscene = rt;
 
 		if (rt != rtscreen)
 		{
@@ -4496,6 +4519,8 @@ void	VK_R_RenderView				(void)
 	vktaa.jitter = false;	//FTESurf Patch 2203
 	if (taaview && rt != rtscreen)
 		rt = VK_TAA_Pass(rt);	//first, on the scene as drawn (as GL)
+	if (blurscene)
+		rt = VK_SpeedBlur_Pass(rt, blurscene);	// post-TAA colour, original scene depth
 	if (fsrview && rt != rtscreen)
 		rt = VK_FSR_Pass(rt, rtscreen, &screenrect);	//FTESurf Patch 2371: then FSR (rtscreen if it drew the screen)
 

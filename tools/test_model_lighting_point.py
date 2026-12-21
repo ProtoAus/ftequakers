@@ -29,6 +29,8 @@ PRELUDE = r'''
 #include <stdio.h>
 #include <string.h>
 #include <stdarg.h>
+#include <stdlib.h>
+#define BZ_Malloc malloc
 typedef float vec3_t[3];
 typedef float vec4_t[4];
 typedef int qboolean;
@@ -49,14 +51,19 @@ static void VectorNormalize(vec3_t v) { float l=Length(v); if(l) VectorScale(v,1
 #define countof(a) (sizeof(a)/sizeof((a)[0]))
 enum { MDLF_SOURCEBSP=1,MDLF_SOURCEPITCH=2,MDLF_FLAME=4,MDLF_EZQUAKEFBCHEAT=8,
  RF_WEAPONMODEL=16,RF_FULLBRIGHT=32,RF_WEAPONMODELNOBOB=64,RF_DEPTHHACK=128,Q2RF_GLOW=256,
- MF_ROTATE=512,RDF_NOWORLDMODEL=1,CP_QUAKEWORLD=1,mod_alias=1,
+ MF_ROTATE=512,RF_NOSHADOW=1024,RF_NOSHADOWRECV=2048,RF_LIGHTNOSUN=4096,
+ MLS_LOADED=1,RDF_NOWORLDMODEL=1,CP_QUAKEWORLD=1,mod_alias=1,
  PTI_E5BGR9=1,PTI_RGBA16F,PTI_RGBA32F,RQUANT_MODELLIGHTSAMPLE };
 typedef struct { int ival; float value; } cvar_t;
 typedef struct model_s model_t;
-struct model_s { int engineflags,type,flags; const char *name; void *proplights;
+typedef struct { qboolean hasillum; vec3_t illumposition; } galiasinfo_t;
+struct model_s { int engineflags,type,flags,loadstate; const char *name; void *proplights,*meshinfo;
+ qboolean lightfoldnosun;
+ qboolean (*LightPointSource)(model_t*,const vec3_t,qboolean,float*);
  void (*LightPointFold)(model_t*,const vec3_t,vec3_t,vec3_t,vec3_t);
  struct { void (*LightPointValues)(model_t*,const vec3_t,vec3_t,vec3_t,vec3_t); } funcs; };
 typedef struct { vec3_t origin,angles,axis[3],light_dir,light_avg,light_range,light_cube[6],light_samplepoint;
+ vec4_t srclight[SRCLIGHT_VEC4S]; float scale;
  int light_known,vertlightverts,flags,keynum,playerindex; model_t *model; void *vertlightcolors,*vertlightbytes; } entity_t;
 static struct { model_t *worldmodel; int deathmatch,hexen2pickups; double time,servertime; } cl;
 static struct { int protocol; float allow_fbskins; } cls;
@@ -64,7 +71,7 @@ static struct { vec3_t vieworg; int flags; } r_refdef;
 static vec3_t vpn={1,0,0},vright={0,1,0},vup={0,0,1};
 static double realtime;
 static unsigned int r_modellight_seq=1;
-static cvar_t r_modellight_cache,r_modellight_fallback,r_modellight_moverate,r_viewmodel_lightrate,
+static cvar_t r_srclight,r_modellight_cache,r_modellight_fallback,r_modellight_moverate,r_viewmodel_lightrate,
  r_propvertexlight,r_fullbright,r_fb_models,ruleset_allow_fbmodels,r_viewmodel_maxlight,
  r_propvertexlight_minlight,r_prop_minlight,r_vertexdlights,r_dynamic,r_fullbrightSkins,gl_overbright_models;
 static int r_softwarebanding,r_dlightlightmaps,rtlights_first;
@@ -88,6 +95,13 @@ static void CoordinateSample(model_t*m,const vec3_t p,vec3_t s,vec3_t a,vec3_t d
  Sample(m,p,s,a,d);
  VectorClear(s); VectorClear(a);
  if(p[2]!=firstz) s[0]=p[2];
+}
+static int srcsamples;
+cvar_t r_shadows_viewmodel;
+qboolean Sh_LiveSunExpected(void) { return false; }
+qboolean Sh_LiveSunCascades(void) { return false; }
+static qboolean SourceSample(model_t*m,const vec3_t p,qboolean nosun,float *out) {
+ assert(!nosun); srcsamples++; out[0]=p[0]; out[3]=1; return true;
 }
 static void FoldSample(model_t*m,const vec3_t p,vec3_t s,vec3_t a,vec3_t d) {
  Sample(m,p,s,a,d); s[0]+=70;
@@ -160,8 +174,13 @@ int main(void) {
  reset(); calc(other); assert(nsamples==0);
  r_modellight_seq++; reset(); calc(other); assert(nsamples==1);
  model.engineflags=MDLF_SOURCEPITCH; world.LightPointFold=FoldSample;
+ r_srclight.ival=1; world.LightPointSource=SourceSample;
  reset(); calc(other); assert(nsamples==1 && fabsf(input.light_avg[0]-100/255.0f)<1e-6f); // fold key/output
+ assert(srcsamples==1 && input.srclight[0][0]==other[0] && input.srclight[0][3]==1);
+ memset(input.srclight,0,sizeof(input.srclight));
  reset(); calc(other); assert(nsamples==0);
+ assert(srcsamples==1 && input.srclight[0][0]==other[0] && input.srclight[0][3]==1);
+ r_srclight.ival=0;
  model.engineflags=0; reset(); calc(other); assert(nsamples==1);
  reset(); calc(NULL); assert(nsamples==1);
  settling.ival=1; reset(); calc(other); assert(nsamples==1);
@@ -256,7 +275,8 @@ def main():
         assert 'PF_Fixme' in record and 'D("' + signature + '"' in record
     header = (ROOT / 'engine/client/render.h').read_text()
     pending = next(line for line in header.splitlines() if line.startswith('#define MODEL_LIGHT_PENDING_POINT '))
-    generated = PRELUDE + pending + '\n' + body + DRAW_PRELUDE
+    lighting = '\n'.join(line for line in header.splitlines() if line.startswith(('#define SRCLIGHT_MAX', '#define SRCLIGHT_VEC4S')))
+    generated = lighting + '\n' + PRELUDE + pending + '\n' + body + DRAW_PRELUDE
     for sig in ('static void PF_R_AddEntityLightingPoint(',
                 'static void QCBUILTIN PF_R_AddEntityLightingOrigin(',
                 'static void QCBUILTIN PF_R_AddEntityLightingOffset('):

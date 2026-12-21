@@ -1,5 +1,117 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2579 — Skip proven blocked model-light rays (HL2 client plugin)
+
+**Problem.** On surf_centipedes at 6.9 s, models in the 3D sky arrived together and traced hundreds of mostly blocked world lights each. The opaque CPU hitch repeated on warm caches without any pipeline creation.
+
+**Change.** Store up to 2048 large axis-aligned boxes from the light occluder tree's own opaque world brushes. Only accept six exact planes inside the world bounds. On dense light sets, after seven eligible rays, pick up to six nearby walls per sample. Reject a point or spot ray only if its own segment crosses a wall's interior with margin. Everything uncertain uses the original trace. No changes to movement, visibility, light selection, cache timing, the sun or surface emitters. hl2_lt_lightwalls 0 uses all original traces; 2 checks the shortcut against the original result. Shared by GL and Vulkan.
+
+**Verified.** Linux NVIDIA Vulkan 1080p 4× MSAA, six 5.3 s replays from 4 s (0/1/1/0/1/0). Median worst frame 23.03 to 9.83 ms, 0.1% tail mean 11.35 to 5.66 ms. Mode 2 reported no disagreement in at least 730,000 Vulkan and 170,000 GL checks. Animated sky models change even between paused controls, so not a pixel-identity claim. tools/test_vbsp_lightwalls.py checked 150,000 segments including all axes, and covers map bounds and near misses. Refreshed the model-lighting fixture for current Source state and added explicit source sample/cache assertions. Both lighting scripts and all 16 Vulkan scripts passed.
+
+## Patch 2578 — Cull linked-door views to the opening on Vulkan (client engine)
+
+**Problem.** At 150.8 s in the Canals replay the first open door view took 6.6–7.2 ms of CPU time drawing the far scene. Its target was already allocated, the skyroom took under 0.1 ms and the spike repeated on warm caches.
+
+**Change.** Vulkan now uses GL's P2151 side planes for the stock linked door. Keep the full resolution, original screen projection, exit clip and recursion settings. Exclude warped portal-gun views, custom cameras without the stock shader, remaps, deforms, second poses, skinned meshes and reduced targets. A near crossing, mismatched projection or full-screen door still gets the full walk. The existing r_portal_aperturecull 0 disables the optimization; r_portal_aperturestats reports coverage.
+
+**Verified.** Linux NVIDIA bhop_canals, 4× MSAA, portal open. At 1080p with fixed exposure, four captures at each of 150.00, 150.85, 151.50 and 152.10 s (0/8/8/0 margin) matched pixel for pixel. At 151.50 the far view used 557 draws instead of 864. At 720p, six alternating 5.3 s replays from 148 s: median CPU time per door 0.957 to 0.707 ms, median largest reported opaque CPU spike 7.44 to 3.18 ms. Local comparisons, not whole-map FPS. All 16 tools/test_vk*.py scripts passed, including clipped and retained points, shader/pose exclusions and full-view fallbacks.
+
+## Patch 2576 — Prepare dust, precipitation and additive faces before the first water view (Vulkan client)
+
+**Problem.** A 74-map opening survey found dust stalls at different exposure gains and snow appearing in two render targets. On surf_happyhands the first reflection also compiled a lightmapped additive face: the world scan ends at BLEND, before ADDITIVE. Together those cost a 54 ms frame.
+
+**Change.** Use the stock material pass to queue each registered dust and map snow program with its actual state and gain. Include additive lightmapped materials, not all opaque faces. Same queue limits and draw paths. Extra work at load: 5, 4, 1 and 4 more queued keys in the four samples below.
+
+**Verified.** Linux RTX 2080 SUPER, 1080p Vulkan 4x MSAA full effects off-season. P2575 versus this change, fresh caches per client, same four maps in order, 8.5 seconds each from replay start plus repeat, r_spikes 1. Worst first-pass frame: surf_happyhands 53.75 to 12.70 ms, surf_lt_unicorn 14.58 to 4.97, surf_whiteout 11.32 to 4.88, surf_forgotten 15.31 to 3.24. The targeted draw-time builds disappeared; Happyhands still compiled vmt/detail (11.71 ms). No sustained FPS or map loading gain claimed. All 15 test_vk scripts passed, including captured blend, winding, offset and nonmatching-family controls.
+
+## Patch 2575 — Speed blur on Vulkan (client engine)
+
+**Problem.** The Graphics speed blur switch and the camera velocity from the game reached Vulkan, but only OpenGL drew the effect.
+
+**Change.** Share the unjittered camera, speed ramp and shutter math with GL. Capture after squeezing the viewmodel depth range, before TAA jitter. Use the original scene depth (sample zero with MSAA) and the post-TAA colour, before upscaling and HUD. Keep a single-sample result at source precision so crossing the threshold does not change the FSR target format. Leave TAA history untouched. Prepare the matching pipeline at map load only when enabled. Default still off.
+
+**Verified.** Linux NVIDIA, 1280×720, bhop_canals replay at 43.3 s, 4× MSAA. Held velocity with r_speedblur_debug 3, alternating zero and 12 ms shutters: horizontal contrast on the near bank fell from 4.44 to 1.94 on P2574 GL and 4.47 to 1.94 on Vulkan. Signed changes on that crop correlated at 0.9975. Normal pause matched off. Also exercised 4× MSAA plus TAA and single-sample LDR at 75% scale with FSR. All three cases used the prepared pipeline. All 15 tools/test_vk*.py scripts passed, including speed, pause, projection, depth, job key and pass order checks. All 89 packed programs passed spirv-val. Not tested on Windows or with the Vulkan validation layer.
+
+## Patch 2574 — Prepare scrolling fades and back-facing sun masks (Vulkan client)
+
+**Problem.** Three keys were still created during the first Canals run, even with P2564: a two-layer scrolling material drawn faded, a two-sided RGB-masked depth pass and the other winding of a foliage mask.
+
+**Change.** vk_backend.c predicts up to four distinct main-target scrolling fades, the fallback depth key and up to four complementary alpha-shadow keys on a depth-clamped sun. The original shader, winding and blend semantics are unchanged. The same queue, deduplication, time and job limits apply.
+
+**Verified.** Linux NVIDIA, fresh engine and driver caches, bhop_canals same 162.18 s replay, 1280x720 4x MSAA, shadows 2, r_spikes 2. A/B on P2572: 6 first-use builds / 9.65 ms to 3 / 1.61 ms. All three targeted keys were warm hits. Queue 907 to 913, no failures. Two defaultfill keys and a small unlit effect remain. Not an overall frametime win: a separate 81.99 ms frame had a 76.65 ms acquire wait, no compiles. Rebuilt with P2573; tools/test_vk_source_world_warm.py exercises the distinct-key cap, no reflected duplication, plain depth and masked variants, including negative controls.
+
+## Patch 2573 — Prepare waterfall and fire pipelines on Vulkan (client engine)
+
+**Problem.** The stock material predictor recognized refract but not refractanim, leaving the first animated waterfall and the same material in another render target to compile on the draw thread. Fire could also show up mid-run with an unprepared flame and clear sprite pass.
+
+**Change.** Include loaded vmt/refractanim materials in the same scene and capture predictions as vmt/refract. On maps mentioning "env_fire", prepare the main-view premultiplied flame and both unfogged stock sprite keys under the existing limits. The fogged sprite path shares the same helper. No new draw path, shader variant or time budget.
+
+**Verified.** Linux RTX 2080 SUPER, 1080p 4x MSAA Vulkan full effects off-season, r_spikes 1, fresh client and driver caches per arm, same pair of 0–8.5 s replay openings against P2572. Fairy: two in-play refractanim builds (17.16 and 18.52 ms) to none; worst frame 21.73 to 7.26 ms. Pantheon, second map in both arms: flame and sprite (8.97 and 9.25 ms) to none; worst frame 11.46 to 4.99 ms. 292 to 298 and 131 to 134 queued at load, respectively. Two cheap unlit misses remain on Fairy. These are first-visit samples, not whole routes or a load-time win. Matched pipeline keys separately at r_spikes 2. All 14 test_vk scripts passed including clear/capture targets, non-fire maps, deduplication and deadline.
+
+## Patch 2572 — Two-sided scene polygons on Vulkan (client engine)
+
+**Problem.** CSQC's DRAWFLAG_TWOSIDED reached the Vulkan batch but never affected culling. A face could vanish from one side even though the same polygon appeared in GL.
+
+**Change.** vk_backend.c clears only the two cull bits at bind time when BEF_FORCETWOSIDED is set. Normal and mirrored views use the natural no-cull key before lookup. No material mutation, extra draw or change to the next ordinary face.
+
+**Verified.** Linux NVIDIA 1280x720, 4x MSAA. A local CSQC arm drew four single-winding triangles in one camera, two of each winding. Before/after Vulkan and OpenGL each showed one ordinary triangle. The forced pair went from one to both on Vulkan, matching GL's colour-mask counts (5171 and 5364 pixels). tools/test_vk_source_world_warm.py also checks winding flip, polygon offset, no-cull reuse and next-draw restoration.
+
+## Patch 2571 — Reuse reflective water captures on inline brushes (Vulkan client)
+
+**Problem.** Greatriver has brush-entity water, not world water. P2505 shared a pair of captures within a frame, but the Vulkan history key excluded every non-world owner, so even a stationary player paid for two extra views every frame. GL could keep them.
+
+**Change.** Admit only the shared Source capture's inline brush from the current world. Use the portal's transformed plane, not its local mesh coordinates. Key the model and entity number, origin, axes, scale and multi-plane refraction clipping by value, never a recycled entity slot. Keep the existing visibility, mesh membership, motion, depth, time, view, owner and consumer gates. Nonshared captures still exclude entity water. No change to resolution, quality settings or default capture rate.
+
+**Verified.** Linux NVIDIA, headless Wayland, 1920x1080 4x MSAA. On surf_greatriver_xtreme_v4 the pre-change warm control redrew both 960x540 targets on every logged frame. Same-build `r_capturerate` 0 vs 60, alternating order: on the CT overlook 372 vs 507 fps, back at spawn 553 vs 801 fps (2.7 s samples). Across four pairs the mean absolute RGB difference stayed below one level in the central 1700x700 crop with animated water. Separate movement run exercised shifted and rotated captures and returned to spawn. `tools/test_vk_water_owner.py` runs the production transform and eligibility gates. `tools/test_vk_water_history.py` rejects owner, transform and clipping changes even with identical mesh pointers. All 14 test_vk scripts passed.
+
+## Patch 2570 — Prepare the first weapon impact and muzzle flash (Vulkan client)
+
+**Problem.** Registering the art wasn't enough. Vulkan still compiled effects in the first attack frame. A draw in a single-sample offscreen view didn't exercise the main view's keys.
+
+**Change.** Add the three observed main-view keys (flash, flecks and projected cut) to the existing bounded warm queue. No draw-path change.
+
+**Verified.** Linux, RTX 2080 SUPER, Vulkan, surf_pools. With QC preparation alone r_spikes 2 still saw a 3.79 ms fixedemu and 7.76 ms default2d compile on the first knife contact and USP shot. With these keys: neither on attack, 249/249 warm jobs, cuts, bullet marks and three flashes. Equipping a weapon can still compile model materials. Not an average FPS result. Fake-driver key/dedup checks in test_vk_source_world_warm.py.
+
+## Patch 2568 — Sun shadows on opaque inline brushes (Vulkan client)
+
+**Problem.** At 43.3 s in the bhop_canals replay the branches cast onto the wall and the bank but stopped at the yellow-green surface. The tree masks were in the atlas. The surface over the bank is itself an inline brush (`func_water_analog`, opaque lightmapped material), and Vulkan swapped only world faces to the receiving program.
+
+**Change.** Select the existing lightmapped/transition `_propsun` variant for opaque inline models too, retaining the entity transform. Predict it when warming brush batches. Keep the solid prop caster walk alias-only. No shadow pass added. A blended, faded, alpha-tested or reflective/refractive surface still fails the opaque gate.
+
+**Verified.** Linux NVIDIA, Wayland 1280x720 4x, shadows 2. Matched replay, OpenGL and Vulkan: the tree shadows now cross the surface. Mean absolute RGB difference from GL in the 414x313 foreground crop fell from 13.67 to 1.58 levels out of 255. The `lightmapped_propsun#warp` key was a warm hit. All 13 test_vk scripts passed including the opaque, fade, refraction, non-inline and warm-key checks in test_vk_source_world_warm.py.
+
+## Patch 2567 — First contact and knife inspect variants (client game only)
+
+**Problem.** First contact loaded surface and sound scripts, materials and marks synchronously. Only Butterfly used multiple inspect clips; the catalog ignored sequence weights.
+
+**Change.** Prepare the contact materials, sounds and muzzle model at load. Recheck the optional CS:S audio mount during draw. Read the v49 sequence weights in the catalog generator, select among available clips, warm their events and send the choice over the existing spectator event.
+
+**Verified.** Linux Vulkan, surf_pools, installed assets and ALSA null. The first measured knife contact took 7 ms in QC before preparation, then 0.1–0.2 ms. Forced rolls exercised all three Butterfly clips, both sides of the Skeleton, Falchion and Survival thresholds, M9 and CS:S fallback. See cfg/test/p2567-strike.cfg.
+
+## Patch 2566 — Skip repeat sprite visibility rejects (client game only)
+
+**Problem.** On surf_fairy, Sprite_Draw walked 460 sprites each frame, including hundreds whose PVS tests had already failed. QuakeC also took vector lengths even with distance culling off.
+
+**Change.** Keep the complete material lists and unlink a sprite or env_lightglow from their working copy only after the existing PVS rejection. Restore on the next visibility epoch (including a changed portal eye), gate change or sprite table edit. Keep survivor order and leave the separate sky and glare sweeps alone. Guard the sprite and beam distance checks explicitly. The sprite debug PVS count includes cached exclusions even if another test would now also skip a slot.
+
+**Verified.** Linux RTX 2080 SUPER, Vulkan, 1080p 4x MSAA full effects, off-season. Same warm seed, 5–29 s into a Fairy replay, AB then BA on the 0.2.4 engine. Average client QC time fell 1.04 to 0.97 and 0.97 to 0.94 ms/frame. Average FPS 517 to 533 and 543 to 553. No frames over 16 ms; worst single frame went both ways. Not a cold-start or general FPS claim. Exact QC draw-list helper test: 46,934 checks, zero failures, including epoch renewal, gate changes and template reuse. No engine change.
+
+## Patch 2565 — Keep the launch in the final replay (client game only)
+
+**Problem.** Battle and Bomb Surf played the recorded approach and switched at impact to a live body already 1.1 seconds into its flight. The translucent round result also covered part of the inset title on short screens.
+
+**Change.** Keep recording through the launch in the existing bounded ring, with absolute skeletons for simulated bodies. Sample camera and pose at the same delayed time, following the hip across origin rebases. Keep the last pose if physics retires. Reset for the next round. Fit the title and draw its opaque panel over the result banner.
+
+**Verified.** Local Linux GL lobby, surf_greatriver_xtreme_v4, bat versus bot and Bomb Surf serve timeout. Sampled live and delayed hip positions diverged; the replay showed the launch pose at about 1.1 seconds and followed the fall. Checked 960-wide title and body screenshots. See cfg/test/p2565-final.cfg.
+
+## Patch 2564 — Vulkan prepares unbaked distance fades and linked portals (client engine)
+
+**Problem.** On a cold bhop_canals replay, foliage, tinted props and a client-drawn func_lod wall built new alpha pipelines mid-run, even though the opaque and baked-colour keys were already there. The first linked portal needed both its face and a single-sample sky depth mask. The two expensive wall keys alone took 59 and 37 ms to build; these are not GPU shading costs.
+
+**Change.** vk_backend.c: predict the clear, unbaked fade of simple vertexlit and masked unlit materials in the main and water views. Keep the pass's full-rate state, not its depth write, alpha test, cutout coverage or authored blend specialization. Prepare the loaded portal face and its depth mask. CSQC's func_lod isn't in the baseline or packet; on maps mentioning it, allow up to 32 spare queue slots for brush fades after higher-priority jobs, still subject to the shared deadline and scan cap. No draw, quality or cache lifetime changes.
+
+**Verified.** Linux NVIDIA, headless Wayland, 1280x720 4x MSAA, shadows 2, no fog, fresh engine and driver caches per arm, same 162.18 s Canals replay, r_spikes 2. Control at f9df4738a: 20 draw-time pipeline creations/202 ms; with fades: 8/22 ms; including the portal: 6/10 ms. The long wall compiles disappeared, both new runs had no frame over 33 ms. Prep 838 → 903 jobs, 4.07 → 4.13 s on the loading card, zero failed jobs or background waits. Not an average-FPS claim: frame rates varied, including a 94 ms present wait in the control. A scrolling two-texture fade and minor effects still compile. tools/test_vk_source_world_warm.py checks clear vs fog, masked unlit, unbaked vs baked and no-packet brush fades.
+
 ## Patch 2543 — 64 players: measured, not landed (no change)
 
 **Finding.** Lex, 21 Dec, asked for a 64-player Battle Surf. QP_NET_SLOTS (sh_defs.qc) is one of three 32-player caps: FS_MAXPLAYERS (sv_timer.qc: the timer, TAS, prediction-error and share arrays, the trigger touch masks) and FS_SLCLIENTS (sv_saveloc.qc) crash the server at the 33rd player (SV_WarpOpRows: rec_sl_nb[33]). With all three at 64 in a test build, 63 bots on a private NanoPi server (Battle Surf, greatriver, pinned to one core): an A76 core held tick at 81-87% (12-13 ms of 15), an A55 core saturated (97%, game clock 0.90-1.14, 540 ms response). Bots have no network sends, so real players cost more. Not landed: 64 needs the evidence code's caps raised under review, the per-player server work cut, and Battle lobbies pinned to the A76 cores. Recipe: FTESurf-worktrees/lexlist-1221-cc (dbg_apply.py, the Pi's /srv/nvme/agent-work/mp-pi-1221-cc run2.sh).
