@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2544-2550 — Battle Surf: ball lag compensation, whack timing, fall and jump checks, F as use, breakables, impact sounds (game only)
+
+**Problem.** Lex, 21 Dec, after the P2539 latency audit's leftovers: baseballs were not lag-compensated; the whack was judged on packet arrival; the fall dizzy was checked once a server frame; a dizzy body's jump was not stopped on the server. Also: the share key should be +use in Battle/Bomb Surf; bats, sticks, lances and hit balls should damage breakables (50/75/150, 25), once a swing; and surfaces should make CS:S impact sounds.
+
+**Change.** P2544: a whacked ball's targets are rewound by the thrower's view lag (Stick_ViewAge + drawing delay, `btl_blag`) through `Stick_HistAt` for the whole flight. P2545: toss and swing are stamped with their click's command tick (`Battle_CommandFrame`, per command) and the verdict uses the ticks between; the client judges by `cltime`. P2546: the fall check is per command, and a jump straight out of a hard fall without floor contact counts as the landing. P2547: a dizzy slide's jump is put back on the floor. P2548: `share` presses +use (`.button5`) in Battle/Bomb Surf. P2549: a swing's first touch of the world or a breakable (`Stick_WorldTouch`, sv_stick.qc; target-less swings now sample the world) damages breakables; a hit ball once a flight; Battle/Bomb Surf break past `lobby_mapedits`, hide and mend each round. P2550: `STICK_EV_WALL` (69) and `BTL_BALL_IMPACT` play the surface's CS:S bullet impact through `CF_Contact` (new `nomark`).
+
+**Verified.** Linux GL rigs on greatriver: two clients at 200 ms with a strafing target, compensated throws hit 297-304 ms back, uncompensated miss (2/2 each); late whacks under 30% loss, old server 1 of 5 whacked, new 2 of 2; jumps undone while sliding (~6 a dizzy, the first ~100 ms); share held use 0.1 s; a bat swing broke a glass pane with one touch, mended at the next round; glass, concrete and tile impact sounds. The per-frame fall miss and a ground-band hop could not be reproduced (by reading). WOS 56d7ee1c.
+
 ## Patch 2539 — Battle Surf latency audit: the knock on the mover, no steering enforced, an early dizzy (game only)
 
 **Problem.** Lex, 21 Dec: is all the dizzy and player state client-predicted? Latency must not make the mode feel bad. A read-only audit and rigs at 150-200 ms found the worst case: a ball hit in the air held the victim and flew them in QC (`Battle_Fall`), so their view snapped back by speed x round trip (151 units at 200 ms), stepped through the flight and jumped again (68) at the hand-back to the mover after 0.6 s; observers saw the body hang (a held body adds no pose samples).
