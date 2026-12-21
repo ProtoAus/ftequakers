@@ -5252,7 +5252,8 @@ static int VKBE_WarmBrushVariant(const batch_t *batch, unsigned int target, unsi
 	if ((batch->flags & ~(BEF_DISPLACEMENT | BEF_NOSHADOWS)) || batch->skin || !s || s->remapto != s || !s->numpasses || !s->defaulttextures || s->wireframe)
 		return 0;
 	p = s->prog ? s->prog : s->passes[0].prog;
-	if (!p || !p->stockvkprogram || !p->vert || !p->frag || !p->name || !VKBE_WarmBatchProgram(p->name, capture))
+	if (!p || !p->stockvkprogram || !p->vert || !p->frag || !p->name ||
+		(!VKBE_WarmBatchProgram(p->name, capture) && !VKBE_SourceSunProgramIs(p->name, "vmt/twotexture")))
 		return 0;
 	// A fade can also come from QC or a later packet (surf_tendies' *71): the plain shared program is always
 	// predicted faded on brush entities, as on the world when fogged; it is a few keys.
@@ -5313,6 +5314,15 @@ static int VKBE_WarmSourceMaterial(const shader_t *s, unsigned int target, unsig
 	if (VKBE_SourceSunProgramIs(p->name, "vmt/unlit") && (bits & SBITS_DSTBLEND_BITS) == SBITS_DSTBLEND_ONE)
 		queued += VKBE_WarmSourcePipeline(p, flags, (bits & ~(SBITS_MISC_DEPTHWRITE | SBITS_BLEND_BITS | SBITS_ATEST_BITS)) |
 			SBITS_SRCBLEND_SRC_ALPHA | SBITS_DSTBLEND_ONE, perm, target, true);
+	// FTESurf Patch 2564: foliage cards and tinted props also fade without VC or a
+	// colour stream, including in water. Don't multiply bump/env variants by every view.
+	if ((prop || (p->sourcecutoutcoverage && VKBE_SourceSunProgramIs(p->name, "vmt/unlit"))) &&
+		!perm && (bits & SBITS_MISC_DEPTHWRITE) && !(bits & SBITS_BLEND_BITS))
+	{
+		unsigned int fade = (bits & ~(SBITS_MISC_DEPTHWRITE | SBITS_ATEST_BITS)) |
+			SBITS_SRCBLEND_SRC_ALPHA | SBITS_DSTBLEND_ONE_MINUS_SRC_ALPHA;
+		queued += VKBE_WarmSourcePipeline(p, flags, fade, perm, target, true);
+	}
 	// VC is a shader permutation. UNORM8 is a vertex format, not masked
 	// by supportedpermutations. A wrong guess must not change a draw key.
 	if (prop && (p->supportedpermutations & PERMUTATION_VC))
@@ -5495,7 +5505,7 @@ static void VKBE_WarmVisibleMaterials(unsigned int target, unsigned int flip, qb
 		for (material = 0; material < r_numshaders; material++)
 		{
 			const shader_t *s = r_shaders[material];
-			const program_t *p;
+			program_t *p;
 			vkwarm_posed = false;
 			if (*scanned >= 65536 || vkwarm.count >= VK_WARM_JOBS || Sys_DoubleTime() >= vkwarm.deadline)
 				return;
@@ -5505,6 +5515,21 @@ static void VKBE_WarmVisibleMaterials(unsigned int target, unsigned int flip, qb
 			p = s->prog ? s->prog : s->passes[0].prog;
 			if (!p || ((s->uses > 1 || p->refs > 2) != (group == 0)))
 				continue;
+			// FTESurf Patch 2564: a loaded linked portal draws its face in the scene only.
+			// Its view also needs the single-sample sky depth mask, even on a 4x scene.
+			if (p && p->stockvkprogram && p->name && !strcmp(p->name, "ftesurf_portal") && s->remapto == s)
+			{
+				program_t *depth;
+				extern cvar_t r_halfrate;
+				VKBE_WarmSourcePipeline(p, BE_PipelineFlags(s->flags, flip), BE_PipelineBlend(s->passes[0].shaderbits), 0, target, false);
+				if (target && (depth = Shader_FindGeneric("depthonly", QR_VULKAN)) != NULL)
+				{
+					VKBE_WarmSourcePipeline(depth, BE_PipelineFlags(SHADER_CULL_FRONT, flip),
+						(r_halfrate.ival ? 0 : SBITS_MISC_FULLRATE) | SBITS_MISC_DEPTHWRITE | SBITS_MASK_BITS, 0, 0, false);
+					Shader_ReleaseGeneric(depth);
+				}
+				continue;
+			}
 			vkwarm_posed = vkwarm_posedcount && VKBE_WarmIsPosed(s);
 			VKBE_WarmSourceMaterial(s, target, flip, fogged);
 #ifdef RTLIGHTS
@@ -5717,6 +5742,29 @@ void VKBE_SourceWorldMapActive(void)
 					}
 				}
 			}
+		}
+	}
+	// FTESurf Patch 2564: CSQC draws func_lod brushes itself. Neither the baseline nor
+	// the incoming packet predicts their alpha. Spend only spare slots on brush fades,
+	// after known entity, sun and water keys, and only for the scene and its refraction.
+	if (world->entities_raw && strstr(world->entities_raw, "func_lod"))
+	{
+		unsigned int stop = min(VK_WARM_JOBS, vkwarm.count + 32);
+		for (mi = 1; mi < MAX_PRECACHE_MODELS && vkwarm.count < stop; mi++)
+		{
+			const model_t *m = cl.model_precache[mi];
+			if (!m || m == world || m->submodelof != world || m->loadstate != MLS_LOADED || (bmode && bmode[mi]))
+				continue;
+			for (sort = SHADER_SORT_PORTAL; sort <= SHADER_SORT_BLEND; sort++)
+				for (b = m->batches[sort]; b; b = b->next)
+				{
+					if (scanned >= 65536 || vkwarm.count >= stop || Sys_DoubleTime() >= deadline)
+						goto done;
+					scanned++;
+					queued += VKBE_WarmBrushVariant(b, target, flip, fogged, false, VK_WARM_BMODEL_FADE);
+					if (refracts && target && vkwarm.count < stop)
+						queued += VKBE_WarmBrushVariant(b, 0, flip, fogged, true, VK_WARM_BMODEL_FADE);
+				}
 		}
 	}
 

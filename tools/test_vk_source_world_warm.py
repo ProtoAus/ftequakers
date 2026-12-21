@@ -641,6 +641,33 @@ int main(void)
         assert(BE_FindPipeline(&p, SHADER_CULL_FRONT, bits, baked));
         assert(BE_FindPipeline(&p, SHADER_CULL_FRONT, fade, baked));
         clear();
+        {   // P2564: simple props fade unbaked too, both in the main view and in water.
+            texnums_t simple = {0};
+            texnums_t *saved = s.defaulttextures;
+            char *oldname = p.name;
+            s.defaulttextures = &simple;
+            p.name = "vmt/vertexlit#COLOR=1,1,1";
+            assert(VKBE_WarmSourceMaterial(&s, target, 0, false) == 4);
+            assert(BE_FindPipeline(&p, SHADER_CULL_FRONT, fade, target));
+            assert(BE_FindPipeline(&p, SHADER_CULL_FRONT, fade, target | PERMUTATION_VC | PERMUTATION_VERTEX_COLOUR_UNORM8));
+            assert(VKBE_WarmSourceMaterial(&s, 0, SHADER_CULL_FLIP, false) == 4);
+            assert(BE_FindPipeline(&p, SHADER_CULL_BACK, fade, 0));
+            clear();
+            p.name = "vmt/unlit#MASK=0.5#MASKLT";
+            assert(VKBE_WarmSourceMaterial(&s, target, 0, false) == 2);
+            assert(BE_FindPipeline(&p, SHADER_CULL_FRONT, bits, target | PERMUTATION_SOURCE_CUTOUT_COVERAGE));
+            assert(BE_FindPipeline(&p, SHADER_CULL_FRONT, fade, target));
+            assert(!BE_FindPipeline(&p, SHADER_CULL_FRONT, fade, target | PERMUTATION_SOURCE_LINEAR_BLEND));
+            clear();
+            p.sourcecutoutcoverage = false;
+            p.name = "vmt/unlit";
+            assert(VKBE_WarmSourceMaterial(&s, target, 0, false) == 1);
+            clear();
+            p.sourcecutoutcoverage = true;
+            p.name = oldname;
+            s.defaulttextures = saved;
+            puts("PASS: P2564 clear unbaked prop and masked unlit fades, no forced coverage or linear blend");
+        }
         s.uses = 0;
         assert(!VKBE_WarmSourceMaterial(&s, 0, 0, true));
         s.uses = 1;
@@ -822,6 +849,30 @@ int main(void)
             cp.cvardata = NULL; cp.cvardatasize = 0;
             assert(VKBE_WarmResolveCvars(&cp, out));
         }
+        {   // P2564: a linked portal's face keeps the main target, its sky mask draws into the plain view.
+            shader_t ps = {0}, *list[] = {&ps};
+            program_t face = p;
+            struct vk_warmjob jobs[VK_WARM_JOBS] = {{0}};
+            unsigned int scanned = 0;
+            face.name = "ftesurf_portal"; face.pipelines = NULL; face.refs = 3;
+            face.sourcecutoutcoverage = face.sourcelinearblend = false;
+            ps.uses = ps.numpasses = 1; ps.remapto = &ps;
+            ps.passes[0].prog = &face; ps.passes[0].shaderbits = bits;
+            depthprog = face; depthprog.name = "depthonly";
+            r_shaders = list; r_numshaders = 1; r_halfrate.ival = 0;
+            vkwarm.count = 0; vkwarm.job = jobs; vkwarm.deadline = now + 100;
+            memset(vkwarm_hash, 0, sizeof(vkwarm_hash));
+            VKBE_WarmVisibleMaterials(target,0,false,false,0,false,&scanned);
+            qboolean foundface = false, foundmask = false;
+            for (unsigned int i = 0; i < vkwarm.count; ++i) {
+                if (jobs[i].p == &face && jobs[i].perm == target && jobs[i].bits == bits) foundface = true;
+                if (jobs[i].p == &depthprog && !jobs[i].perm && jobs[i].bits == (SBITS_MISC_FULLRATE|SBITS_MISC_DEPTHWRITE|SBITS_MASK_BITS)) foundmask = true;
+            }
+            assert(foundface && foundmask);
+            depthprog.vert = NULL; r_numshaders = 0; r_shaders = NULL;
+            vkwarm.count = 0; vkwarm.job = NULL;
+            puts("PASS: P2564 linked portal face and single-sample depth mask");
+        }
         {   // A brush entity's own batch (surf_tendies' *12/*70/*72/*162): its key, no sun variant; a fade or additive
             // blend from its baseline or the packet just read; the plain shared program faded regardless.
             static model_t sub;
@@ -853,6 +904,15 @@ int main(void)
             assert(creates == before + 1 && sunlookups == looks);
             assert(BE_FindPipeline(&bp, SHADER_CULL_FRONT, SBITS_MISC_DEPTHWRITE, target) && !bp.pipelines->next);
             free(bp.pipelines); bp.pipelines = NULL;
+            // P2564: before any packet, a client-only func_lod can fade a specialized brush.
+            world.entities_raw = "{\"classname\" \"func_lod\" \"model\" \"*2\"}";
+            before = creates;
+            VKBE_SourceWorldMapActive();
+            assert(creates == before + 2 && BE_FindPipeline(&bp, SHADER_CULL_FRONT, bfade, target));
+            assert(!BE_FindPipeline(&bp, SHADER_CULL_FRONT, bfade, 0)); // dry map
+            while (bp.pipelines) { struct pipeline_s *nx = bp.pipelines->next; free(bp.pipelines); bp.pipelines = nx; }
+            world.entities_raw = NULL;
+            puts("PASS: P2564 client-only LOD brush fade without a baseline");
             base[1].modelindex = 2; base[1].trans = 100;
             base[2].modelindex = 2; base[2].trans = 255; base[2].effects = NQEF_ADDITIVE;
             base[0].modelindex = MAX_PRECACHE_MODELS; base[0].trans = 1;  // out of range: ignored
@@ -903,6 +963,7 @@ int main(void)
             shader_t *one[] = {&ps};
             unsigned int before;
             const unsigned int vbits = SBITS_MISC_DEPTHWRITE;
+            const unsigned int fade = SBITS_SRCBLEND_SRC_ALPHA | SBITS_DSTBLEND_ONE_MINUS_SRC_ALPHA;
             pp = p; pp.pipelines = NULL; pp.name = "vmt/vertexlit"; pp.supportedpermutations = PERMUTATION_FOG;
             pp.sourcecutoutcoverage = pp.sourcelinearblend = false;
             ps = s; ps.remapto = &ps; ps.prog = NULL; ps.passes[0].prog = &pp; ps.uses = 2; ps.flags = SHADER_CULL_FRONT;
@@ -934,7 +995,9 @@ int main(void)
             assert(bp.pipelines->permu == target);  // the clear key first
             // the fogged alternate also brings the existing fogged brush fade of the plain shared world material
             assert(BE_FindPipeline(&bp, SHADER_CULL_FRONT, SBITS_SRCBLEND_SRC_ALPHA | SBITS_DSTBLEND_ONE_MINUS_SRC_ALPHA, target | PERMUTATION_FOG));
-            assert(creates == before + 4);
+            assert(BE_FindPipeline(&pp, SHADER_CULL_FRONT, fade, target));
+            assert(!BE_FindPipeline(&pp, SHADER_CULL_FRONT, fade, target | PERMUTATION_FOG));
+            assert(creates == before + 5);
             while (bp.pipelines) { struct pipeline_s *nx = bp.pipelines->next; free(bp.pipelines); bp.pipelines = nx; }
             while (pp.pipelines) { struct pipeline_s *nx = pp.pipelines->next; free(pp.pipelines); pp.pipelines = nx; }
             mapfog.value = 1;

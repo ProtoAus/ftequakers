@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2564 — Vulkan prepares unbaked distance fades and linked portals (client engine)
+
+**Problem.** On a cold bhop_canals replay, foliage, tinted props and a client-drawn func_lod wall built new alpha pipelines mid-run, even though the opaque and baked-colour keys were already there. The first linked portal needed both its face and a single-sample sky depth mask. The two expensive wall keys alone took 59 and 37 ms to build; these are not GPU shading costs.
+
+**Change.** vk_backend.c: predict the clear, unbaked fade of simple vertexlit and masked unlit materials in the main and water views. Keep the pass's full-rate state, not its depth write, alpha test, cutout coverage or authored blend specialization. Prepare the loaded portal face and its depth mask. CSQC's func_lod isn't in the baseline or packet; on maps mentioning it, allow up to 32 spare queue slots for brush fades after higher-priority jobs, still subject to the shared deadline and scan cap. No draw, quality or cache lifetime changes.
+
+**Verified.** Linux NVIDIA, headless Wayland, 1280x720 4x MSAA, shadows 2, no fog, fresh engine and driver caches per arm, same 162.18 s Canals replay, r_spikes 2. Control at f9df4738a: 20 draw-time pipeline creations/202 ms; with fades: 8/22 ms; including the portal: 6/10 ms. The long wall compiles disappeared, both new runs had no frame over 33 ms. Prep 838 → 903 jobs, 4.07 → 4.13 s on the loading card, zero failed jobs or background waits. Not an average-FPS claim: frame rates varied, including a 94 ms present wait in the control. A scrolling two-texture fade and minor effects still compile. tools/test_vk_source_world_warm.py checks clear vs fog, masked unlit, unbaked vs baked and no-packet brush fades.
+
 ## Patch 2543 — 64 players: measured, not landed (no change)
 
 **Finding.** Lex, 21 Dec, asked for a 64-player Battle Surf. QP_NET_SLOTS (sh_defs.qc) is one of three 32-player caps: FS_MAXPLAYERS (sv_timer.qc: the timer, TAS, prediction-error and share arrays, the trigger touch masks) and FS_SLCLIENTS (sv_saveloc.qc) crash the server at the 33rd player (SV_WarpOpRows: rec_sl_nb[33]). With all three at 64 in a test build, 63 bots on a private NanoPi server (Battle Surf, greatriver, pinned to one core): an A76 core held tick at 81-87% (12-13 ms of 15), an A55 core saturated (97%, game clock 0.90-1.14, 540 ms response). Bots have no network sends, so real players cost more. Not landed: 64 needs the evidence code's caps raised under review, the per-player server work cut, and Battle lobbies pinned to the A76 cores. Recipe: FTESurf-worktrees/lexlist-1221-cc (dbg_apply.py, the Pi's /srv/nvme/agent-work/mp-pi-1221-cc run2.sh).
