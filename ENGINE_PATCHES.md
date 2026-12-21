@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2551-2554 — Battle Surf: many players, doors on battle maps, own impact sounds, shadow colour (game only)
+
+**Problem.** Peer ea57b0's NanoPi profile of a 64-slot Battle Surf: the top bar ran off screen past ~16 a side, and the stick/ball pickup loops called Battle_Player/Battle_Alive per item per slot every frame. Lex, 21 Dec: greatriver's Topdoor2 never opened (func_door state-only off its map rules); the swinger and thrower heard their own wall impacts a round trip late; no player shadows on greatriver.
+
+**Change.** P2551: one player list a frame (Battle_Count); a resting ball skips its pickup tests until the nearest player could reach it at 4000 u/s, at most 0.25 s; the top bar's faces shrink to fit, then "+N". P2552: on Battle/Bomb Surf maps a door no rule admits moves with Source's travel (movedir, size less lip; rotating by distance) from its first Open/Close, SF_DOOR_PTOUCH opens it, a block reverses it (wait -1 keeps pushing). P2553: the client plays its own swing's wall touch (the server's shaft samples on its predicted body) and its whacked ball's bounces (on the drawn path); the server leaves the thrower out. P2554: no shadow_control = shadow colour 0.3 (cl_sun.qc); 3 x sky ambient + 0.3 had made it white on 14 of 23 installed sunlit maps.
+
+**Verified.** Linux GL rigs on greatriver: Topdoor2 opens from its pad (walk-through reached y 1620 against 1391 on the old progs), blocked closing reverses; own impact sounds all client-side at 200 ms (no server echo); shadows on vs off changed 4 pixels under the player before, 26819 after; 95 resting balls 6365 full pickup loops a second -> 190-380 distance checks, pickups confirmed; 15 a side on the top bar. WOS c91c4a21.
+
 ## Patch 2557 — Embedded material filename bytes and missing includes (engine, HL2 plugin, mapdeps)
 
 **Problem.** Some BSPs and their materials refer to the original single-byte names stored in the embedded ZIP. The ZIP reader converts unflagged names from CP437 to UTF-8, so a reference with the original byte no longer matches. The dependency scanner also folded accented characters that the engine treats as distinct bytes. Separately the missing-assets file called a patch material unparseable without naming its absent include.
