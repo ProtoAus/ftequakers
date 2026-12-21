@@ -1,5 +1,29 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2535 — A hard landing slides before you sit dizzy (game only)
+
+**Problem.** Lex, 21 Dec: a fall dizzy (P2525) stopped the body dead where it landed; he wanted it to slide with normal ground friction.
+
+**Change.** `Battle_Frame` (sv_battle.qc): a fall dizzy holds (`Battle_Dizzy`) and at once releases the body to the mover with its horizontal speed (`btl_slide`), so the mover's own friction, steps, slopes and triggers apply; it is held seated once it moves under 5 u/s. The slide is published (`*bdz` "<end> s") and the client sends no move or jump while it reads one (cl_battle.qc `Battle_InputFrame`), so its prediction matches. Input sent before the client reads it (one round trip) still moves the body. A ball hit's flight still sits where it lands. `battle fallme <down> [forward] [x y z [yaw]]` for tests.
+
+**Verified.** Linux GL rig on surf_greatriver_xtreme_v4 (battle-1219-cc rig/d3, d6, d7): with back and jump held from 60 ms after the landing, 600 u/s slides 132 units and sits after 0.75 to 0.76 s (friction 4) in 8 of 10 runs. The other two ended at the same spot (back 7 units, 0.89 s); the traced one took the held jump and back in the slide's first frame, before the client knew (that command carried them, every later one was zero). A control without the client's block: the held back key kept the body walking until the dizzy ended, 1100 units down a ledge.
+
+## Patch 2534 — Landing in water never makes you dizzy (game only)
+
+**Problem.** Lex, 21 Dec: in CS a landing in even a foot of water takes all the fall damage, so a hard landing in water should not dizzy.
+
+**Change.** Any water level (feet in water, as CS:S `CheckFalling`'s `GetWaterLevel() > 0`) clears the fall's latched speed (`btl_airvz`). greatriver's water is `func_water_analog` (SOLID_BSP, `skin` CONTENT_WATER), which the mover's water level reads.
+
+**Verified.** Rig: falls at 1444 and 1456 u/s into greatriver's 8 to 15 unit deep water (models 31 and 85) land at water level 1 with no dizzy; the same falls with the check compiled out dizzy.
+
+## Patch 2533 — The dizzy birds tweet (game only)
+
+**Problem.** Lex, 21 Dec: a bird twerping sound for the birds circling a dizzy head, for the 3 seconds.
+
+**Change.** `ragman/dizzy_birds.wav` (3.0 s, 22 kHz, synthesized by tools/battle_sounds.py: three birds, a tweet-tweet, a dipping twerp and a trill, fading out), started by `Battle_Birds` (cl_battle.qc) on a per-slot sound entity at each new dizzy (`*bdz`): placed on the body (`Body_Find`, SOUNDFLAG_FOLLOW) for others, unplaced for your own; stopped if the dizzy ends early. Nothing plays when the file is missing (a lobby's csprogs ahead of the client). release.ps1 ships it.
+
+**Verified.** Rig dev lines: birds start on your own dizzy and on a bot's (at its head), and are cut by a knockout mid-dizzy (`battle selfko`). The rig client runs -nosound; the sound itself is for Lex's ear.
+
 ## Patch 2532 — The body reaches for the ramp with a bat in hand (game only)
 
 **Problem.** Lex, 21 Dec: on surf_greatriver_xtreme_v4 (the Battle Surf map) the body mostly did not put a hand on the ramp it rode. The reach itself works there: sliding without a weapon on a 56 degree ramp it planted fully (weight 1) as the brace built, and over Tripex's surf_kvas world record replay it was planted (weight above 0.5) on 87% of riding frames. With a bat, stick or lance in hand (Battle Surf) `RM_Skim` multiplied the weight by the hands' swap (`rm_hold`), which chased `side * rm_brace` at 5 a second and so counted the brace twice: the glove took about 0.47 s to plant, longer than many Battle Surf ramp rides.
