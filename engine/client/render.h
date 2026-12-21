@@ -550,6 +550,7 @@ void GLR_InitEfrags (void);
 void GLR_RenderView (void);		// must set r_refdef first
 								// called whenever r_refdef or vid change
 qboolean GLR_DrawPortal(struct batch_s *batch, struct batch_s **blist, struct batch_s *depthmasklist[2], int portaltype);	//FTESurf Patch 206: false when it refused to draw, so the caller does not mask an aperture with nothing behind it
+void R_PortalApertureFrustum(struct batch_s *batch, const refdef_t *outer, float *vmat);
 qboolean GLR_PortalWouldDraw(struct batch_s *batch);	//FTESurf Patch 206: the same verdict, without rendering -- for the two depth-mask loops
 qboolean GLR_PortalWouldDrawAt(struct batch_s *batch, int level);	//...and at an explicit recursion level, for the loop that runs after the increment
 void GLR_PortalBudgetBegin(struct batch_s **worldlist, struct batch_s *dynamiclist);	//FTESurf Patch 206: pick this view's r_portalmaxviews portals, largest first

@@ -10876,6 +10876,31 @@ static void VKBE_DrawChildScene(void)
 	// The caller restores the entire parent refdef, including skip bounds.
 }
 
+#if defined(GLQUAKE) && defined(CSQC_DAT)
+// Only the stock linked door samples the far view at the fragment's screen
+// position. The portal gun warps UVs; animated vertices can leave xyz_array's bounds.
+static qboolean VKBE_DoorAperture(const batch_t *batch)
+{
+	const shader_t *s = batch->shader;
+	const program_t *p;
+	unsigned int i;
+	if (!s || s->remapto != s || s->numpasses != 1 || s->numdeforms || s->portalfboscale != 1 ||
+		!batch->mesh || batch->firstmesh >= batch->meshes || !batch->ent ||
+		(batch->ent->flags & (RF_DEPTHHACK | RF_WEAPONMODEL | RF_XFLIP)) || batch->ent->scale < 0)
+		return false;
+	p = s->prog ? s->prog : s->passes[0].prog;
+	if (!p || !p->stockvkprogram || !p->name || strcmp(p->name, "ftesurf_portal"))
+		return false;
+	for (i = batch->firstmesh; i < batch->meshes; i++)
+	{
+		const mesh_t *m = batch->mesh[i];
+		if (!m || m->numbones || m->xyz2_array)
+			return false;
+	}
+	return true;
+}
+#endif
+
 static void R_DrawPortal(batch_t *batch, batch_t **blist, batch_t *depthmasklist[2], int portaltype, qboolean reflectnoents, qbyte *waterpvs, qboolean sourcewater, qboolean sharedwater)
 {
 	entity_t *view;
@@ -10895,6 +10920,9 @@ static void R_DrawPortal(batch_t *batch, batch_t **blist, batch_t *depthmasklist
 	const int oldarea = r_viewarea, oldcluster = r_viewcluster, oldcluster2 = r_viewcluster2;
 	vec3_t oldvpn, oldright, oldup, oldorigin;
 	qboolean portalview, waterinportal;
+#if defined(GLQUAKE) && defined(CSQC_DAT)
+	qboolean door = false;
+#endif
 
 	if (r_refdef.recurse >= R_MAX_RECURSE-1)
 		return;
@@ -11044,6 +11072,9 @@ static void R_DrawPortal(batch_t *batch, batch_t **blist, batch_t *depthmasklist
 #ifdef CSQC_DAT
 		if (CSQC_SetupToRenderPortal(batch->ent->keynum, &exitclip))
 		{
+#ifdef GLQUAKE
+			door = portalview && VKBE_DoorAperture(batch);
+#endif
 			Matrix4x4_CM_ModelViewMatrixFromAxis(vmat, vpn, vright, vup, r_refdef.vieworg);
 			if (DotProduct(exitclip.normal, exitclip.normal) > 0.99f)
 				plane = exitclip;
@@ -11149,9 +11180,15 @@ static void R_DrawPortal(batch_t *batch, batch_t **blist, batch_t *depthmasklist
 		qglClipPlane(GL_CLIP_PLANE0, glplane);
 		qglEnable(GL_CLIP_PLANE0);
 	}
-*/	//fixme: we can probably scissor a smaller frusum
+*/
 	R_SetFrustum (r_refdef.m_projection_std, vmat);
 #ifdef GLQUAKE
+	// A linked door samples the far view only through its aperture. Keep the
+	// full target and projection; restrict only the CPU walk, before oblique Z.
+#ifdef CSQC_DAT
+	if (door)
+		R_PortalApertureFrustum(batch, &oldrefdef, vmat);
+#endif
 	//FTESurf Patch 2505: a shared refraction serving water on several planes is not cut at its own (gl_backend.c wv->multi)
 	if (r_refdef.frustum_numplanes < MAXFRUSTUMPLANES && !(sharedwater && (portaltype == 2 || portaltype == 3) && R_SourceWaterViewMulti()))
 #else

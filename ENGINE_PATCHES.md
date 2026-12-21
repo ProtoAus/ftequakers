@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2578 — Cull linked-door views to the opening on Vulkan (client engine)
+
+**Problem.** At 150.8 s in the Canals replay the first open door view took 6.6–7.2 ms of CPU time drawing the far scene. Its target was already allocated, the skyroom took under 0.1 ms and the spike repeated on warm caches.
+
+**Change.** Vulkan now uses GL's P2151 side planes for the stock linked door. Keep the full resolution, original screen projection, exit clip and recursion settings. Exclude warped portal-gun views, custom cameras without the stock shader, remaps, deforms, second poses, skinned meshes and reduced targets. A near crossing, mismatched projection or full-screen door still gets the full walk. The existing r_portal_aperturecull 0 disables the optimization; r_portal_aperturestats reports coverage.
+
+**Verified.** Linux NVIDIA bhop_canals, 4× MSAA, portal open. At 1080p with fixed exposure, four captures at each of 150.00, 150.85, 151.50 and 152.10 s (0/8/8/0 margin) matched pixel for pixel. At 151.50 the far view used 557 draws instead of 864. At 720p, six alternating 5.3 s replays from 148 s: median CPU time per door 0.957 to 0.707 ms, median largest reported opaque CPU spike 7.44 to 3.18 ms. Local comparisons, not whole-map FPS. All 16 tools/test_vk*.py scripts passed, including clipped and retained points, shader/pose exclusions and full-view fallbacks.
+
 ## Patch 2576 — Prepare dust, precipitation and additive faces before the first water view (Vulkan client)
 
 **Problem.** A 74-map opening survey found dust stalls at different exposure gains and snow appearing in two render targets. On surf_happyhands the first reflection also compiled a lightmapped additive face: the world scan ends at BLEND, before ADDITIVE. Together those cost a 54 ms frame.

@@ -2156,7 +2156,7 @@ void R_PortalApertureStats_f(void)
 		r_apstats.off, r_apstats.mesh, r_apstats.proj, r_apstats.behind, r_apstats.whole);
 	memset(&r_apstats, 0, sizeof(r_apstats));
 }
-static void R_PortalApertureFrustum(batch_t *batch, const refdef_t *outer, float *vmat)
+void R_PortalApertureFrustum(batch_t *batch, const refdef_t *outer, float *vmat)
 {
 	float mvp[16], v[4], c[4], k[4], scale, mx, my;
 	float x0 = 1, x1 = -1, y0 = 1, y1 = -1;
