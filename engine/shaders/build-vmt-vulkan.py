@@ -99,14 +99,15 @@ def main():
                  'milk_present', 'milk_resolve', 'milk_scene', 'milk_shafts', 'milk_sky', 'milk_skygen', 'milk_specview',
                  'milk_vessel', 'milk_warp', 'milk_wave', 'ftesurf_aura_mask', 'ftesurf_aura_comp', 'ftesurf_aura_shell', 'ftesurf_taa',
                  'ftesurf_fsr', 'ftesurf_xmasgrade', 'ftesurf_motes', 'ftesurf_flame', 'ftesurf_smoke', 'ftesurf_psnow', 'ftesurf_raceghost',
-                 'ftesurf_depthms'):
+                 'ftesurf_depthms', 'ftesurf_speedblur'):
         programs[name] = (sources / f'{name}.glsl').read_text()
-    # r_taa (P2203) under vid_multisample: the same program reading the multisampled scene depth's sample 0.
-    taa = programs['ftesurf_taa']
-    if taa.count(' depth=1 ') != 1:
-        raise ValueError('Expected one depth=1 sampler in ftesurf_taa')
-    programs['ftesurf_taa_ms'] = taa.replace(' depth=1 ', ' depth:2DMS=1 ', 1).replace(
-        '#include "sys/defs.h"', '#define TAA_MSDEPTH\n#include "sys/defs.h"', 1)
+    # P2203/P2575: with vid_multisample the same passes read sample 0 of the scene depth directly.
+    for name, define in (('ftesurf_taa', 'TAA_MSDEPTH'), ('ftesurf_speedblur', 'SPEEDBLUR_MSDEPTH')):
+        source = programs[name]
+        if source.count(' depth=1') != 1 or source.count('#include "sys/defs.h"') != 1:
+            raise ValueError(f'Expected one depth=1 sampler and defs.h in {name}')
+        programs[name + '_ms'] = source.replace(' depth=1', ' depth:2DMS=1', 1).replace(
+            '#include "sys/defs.h"', f'#define {define}\n#include "sys/defs.h"', 1)
     with tempfile.TemporaryDirectory(prefix='vk-vmt-') as tmp:
         directory = Path(tmp)
         packer_source = (ROOT / 'makevulkanblob.c').read_text()

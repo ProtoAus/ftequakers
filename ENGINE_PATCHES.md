@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2575 — Speed blur on Vulkan (client engine)
+
+**Problem.** The Graphics speed blur switch and the camera velocity from the game reached Vulkan, but only OpenGL drew the effect.
+
+**Change.** Share the unjittered camera, speed ramp and shutter math with GL. Capture after squeezing the viewmodel depth range, before TAA jitter. Use the original scene depth (sample zero with MSAA) and the post-TAA colour, before upscaling and HUD. Keep a single-sample result at source precision so crossing the threshold does not change the FSR target format. Leave TAA history untouched. Prepare the matching pipeline at map load only when enabled. Default still off.
+
+**Verified.** Linux NVIDIA, 1280×720, bhop_canals replay at 43.3 s, 4× MSAA. Held velocity with r_speedblur_debug 3, alternating zero and 12 ms shutters: horizontal contrast on the near bank fell from 4.44 to 1.94 on P2574 GL and 4.47 to 1.94 on Vulkan. Signed changes on that crop correlated at 0.9975. Normal pause matched off. Also exercised 4× MSAA plus TAA and single-sample LDR at 75% scale with FSR. All three cases used the prepared pipeline. All 15 tools/test_vk*.py scripts passed, including speed, pause, projection, depth, job key and pass order checks. All 89 packed programs passed spirv-val. Not tested on Windows or with the Vulkan validation layer.
+
 ## Patch 2574 — Prepare scrolling fades and back-facing sun masks (Vulkan client)
 
 **Problem.** Three keys were still created during the first Canals run, even with P2564: a two-layer scrolling material drawn faded, a two-sided RGB-masked depth pass and the other winding of a foliage mask.

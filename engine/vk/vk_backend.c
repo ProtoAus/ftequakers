@@ -5411,6 +5411,25 @@ static qboolean VKBE_CanWarmWorld(const model_t *world)
 		vk.backbuf_count && vk.multisamplebits && world && world->loadstate == MLS_LOADED &&
 		(world->engineflags & MDLF_SOURCEBSP) && !world->submodelof;
 }
+// P2575: the first fast run down a ramp should not pay for this pipeline.
+// MSAA changes the depth input, but the output is single-sampled, as in FSR.
+static void VKBE_WarmSpeedBlur(unsigned int target)
+{
+	extern cvar_t r_speedblur, r_halfrate, r_taa;
+	program_t *p;
+	if (!r_speedblur.ival || vkwarm.count >= VK_WARM_JOBS || Sys_DoubleTime() >= vkwarm.deadline)
+		return;
+	p = Shader_FindGeneric((target & PERMUTATION_BEM_MULTISAMPLE) ? "ftesurf_speedblur_ms" : "ftesurf_speedblur", QR_VULKAN);
+	if (p)
+	{
+		if (r_taa.ival && sh_config.texfmt[PTI_RGBA16F])
+			target |= PERMUTATION_BEM_FP16;
+		VKBE_WarmSourcePipeline(p, SHADER_CULL_FRONT, SBITS_MISC_NODEPTHTEST | (r_halfrate.ival ? 0 : SBITS_MISC_FULLRATE),
+			0, target & PERMUTATION_BEM_FP16, false);
+		Shader_ReleaseGeneric(p);
+	}
+}
+
 // P2570: the weapon flash, impact flecks and projected cuts use the main view's
 // render pass even on foggy maps. A single-sample offscreen draw won't warm it.
 static void VKBE_WarmWeaponEffects(unsigned int target, unsigned int flip)
@@ -5774,6 +5793,7 @@ void VKBE_SourceWorldMapActive(void)
 				VKBE_WarmBrushMode(bmode, &cl.currentpackentities->entities[mi]);
 	}
 	vkwarm.deadline = deadline;
+	VKBE_WarmSpeedBlur(target);
 	for (phase = 0; phase <= phases; phase++)
 	{
 		// After the active captures but before their alternate fog keys.

@@ -121,7 +121,7 @@ cvar_t r_xflip, v_gamma, v_contrast, v_contrastboost, v_brightness, v_shadows, r
 static model_t world;
 unsigned int r_numshaders;
 shader_t **r_shaders;
-cvar_t vk_prop_cache, r_halfrate;
+cvar_t vk_prop_cache, r_halfrate, r_speedblur, r_taa;
 static double now, clockstep = 0.25;
 static qboolean main_thread;
 #undef cl
@@ -136,7 +136,7 @@ entity_t r_worldentity;
 #define Q_snprintfz snprintf
 #undef Q_strncpyz
 #define Q_strncpyz(d, s, n) snprintf(d, n, "%s", s)
-static program_t sunvariant, sky, flakes, sprite, twice, motes, depthprog, flash, flame;
+static program_t sunvariant, sky, flakes, sprite, twice, motes, depthprog, flash, flame, blur, blurms;
 #undef Cvar_FindVar
 static cvar_t test_cva, test_cvb, mapfog;
 static int mapfog_registered;
@@ -154,6 +154,8 @@ program_t *Shader_FindGeneric(char *name, int qrtype)
     if (!strcmp(name, "vmt/skyface")) return sky.vert ? &sky : NULL;
     if (!strcmp(name, "ftesurf_snow")) return flakes.vert ? &flakes : NULL;
     if (!strcmp(name, "default2d")) return flash.vert ? &flash : NULL;
+    if (!strcmp(name, "ftesurf_speedblur")) return &blur;
+    if (!strcmp(name, "ftesurf_speedblur_ms")) return &blurms;
     if (!strcmp(name, "ftesurf_flame")) return flame.vert ? &flame : NULL;
     if (!strcmp(name, "defaultsprite")) return sprite.vert ? &sprite : NULL;
     if (!strcmp(name, "defaultsprite#TWICE")) return twice.vert ? &twice : NULL;
@@ -163,7 +165,7 @@ program_t *Shader_FindGeneric(char *name, int qrtype)
     ++sunlookups;
     return sunvariant.vert ? &sunvariant : NULL;
 }
-void Shader_ReleaseGeneric(program_t *prog) { assert(prog == &sunvariant || prog == &sky || prog == &flakes || prog==&sprite || prog==&twice || prog==&motes || prog==&depthprog || prog==&flash || prog==&flame); }
+void Shader_ReleaseGeneric(program_t *prog) { assert(prog == &sunvariant || prog == &sky || prog == &flakes || prog==&sprite || prog==&twice || prog==&motes || prog==&depthprog || prog==&flash || prog==&flame || prog==&blur || prog==&blurms); }
 #undef qrenderer
 #define qrenderer QR_VULKAN
 #undef Sys_IsMainThread
@@ -871,6 +873,21 @@ int main(void)
             assert(jobs[14].perm==target && jobs[15].perm==target && jobs[16].perm==target);
             flame.vert=NULL;
             puts("PASS: clear main-view fire and sprites, no fog variant, deduplicated and budgeted");
+            // P2575: only the selected depth input; the output is never multisampled.
+            blur=blurms=p;
+            sh_config.texfmt[PTI_RGBA16F]=true;
+            VKBE_WarmSpeedBlur(target); assert(vkwarm.count==17);
+            r_speedblur.ival=1; vkwarm.deadline=now;
+            VKBE_WarmSpeedBlur(target); assert(vkwarm.count==17);
+            vkwarm.deadline=now+5;
+            VKBE_WarmSpeedBlur(target); VKBE_WarmSpeedBlur(target); VKBE_WarmSpeedBlur(0);
+            assert(vkwarm.count==19 && jobs[17].p==&blurms && jobs[18].p==&blur);
+            r_taa.ival=1;
+            VKBE_WarmSpeedBlur(0); assert(vkwarm.count==20 && jobs[19].p==&blur);
+            for (int i=17;i<20;++i)
+                assert(jobs[i].flags==8 && jobs[i].bits==0x420000 && jobs[i].perm==(i==18 ? 0 : PERMUTATION_BEM_FP16));
+            r_taa.ival=r_speedblur.ival=0;
+            puts("PASS: opt-in speed blur, matching depth input, single-sample LDR, HDR and TAA targets");
             // Subsequent brush-only map tests count every compile; leave no weapon programs loaded.
             flash.vert = NULL;
             shaderstate.programfixedemu[0] = shaderstate.programfixedemu[1] = NULL;
