@@ -16,6 +16,14 @@
 
 **Verified.** greatriver, 31 bots riding with bats, VK 1080p, same run toggling the cvar: behind the camera 1.66 -> 0.75 ms a frame of entity setup; facing them at ~800-1900 u 1.5 -> 1.3 ms (the rest of a visible body's cost is its props, items and labels). A counter of the decisions showed ~85% of poses skipped facing and nearly all behind. Three review rounds.
 
+## Patch 2559-2563 — Battle Surf: deadly hurts, monitors, no forward release, jail buttons, hitting balls back (P2560 hl2 plugin; the rest game only)
+
+**Problem.** Lex, 21 Dec after 0.2.3: a lethal trigger_hurt (greatriver's AFK pit) did nothing in Battle Surf; "ropes, decals" not drawn (they were: the server census misled me; the real gap was func_monitor, whose _rt_Camera screen drew black); the pre-strafe assist released +forward on jump in Battle/Bomb Surf; share (F) could not press greatriver's jail buttons (inside vent-duct props); and he wanted thrown balls hit back (a parry catches fire, 20% faster each time) and balls hit off the ground, all smooth at ping.
+
+**Change.** P2560 (plugins/hl2/mat_vmt.c): `_rt_Camera` is exempt from the missing-image colour fallback and VMT_BaseImage returns `$rt:base` for it, so vmt/rt's s_diffuse is the camera target csprogs cl_monitor.qc renders (256x256, at most 15 Hz, nearest monitor within 1536 in the view's PVS). Game: P2559 lethal hurts knock out by Source's pulses; P2561 run_prestrafe off on battle maps; P2562 +use through a prop to a button it encloses, swings press damage buttons; P2563 swing samples hit flying balls where the swinger saw them (rewound flight segments) and resting ones, a parry x1.2 and burning, the server holding a ball that reaches a bat-holder for their ping, the client showing the hit and its flight at once.
+
+**Verified.** Linux GL rigs on greatriver: monitor screen checkerboard with monitors never on, the camera's picture with them on (engine + plugin from this commit, host build recipe); parries 4/4 shown and 4/4 confirmed at 150 ms, chain 1676 -> 2416 u/s (x1.2), ground chip shown and confirmed 8-9 units off; AFK pit knockout (500 + platform drop); jail button pressed through the duct.
+
 ## Patch 2540 — Bat, stick, lance and baseball hits follow the drawn body (game only)
 
 **Problem.** Lex, 21 Dec: "the current hitboxes stay in a pretty static pose ... It would be nice if the hitboxes followed the ramp riding pose, and the leaning and swinging." Stick_BodyAt tested six upright capsules turned by yaw. Measured against the drawn Ragdoll Man (joint outside every capsule, 19k samples of bots on greatriver): riding, the braced glove 11 u out in every sample and the median worst joint 12 u; in the air both gloves ~12 u out (the arms balance 29 u wide); knees 5-7 u out in most poses.

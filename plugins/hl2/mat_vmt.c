@@ -3292,6 +3292,8 @@ static const char *VMT_BaseImage(const vmtstate_t *st)
 		return VMT_MissPatternImage(st->misspat - 1, 'd');	//FTESurf Patch 1824
 	if (st->nobasetex)
 		return "$whiteimage";
+	if (!Q_strcasecmp(st->tex[0].name, "_rt_Camera"))
+		return "$rt:base";	//FTESurf Patch 2560: vmt/rt samples s_diffuse, the camera's render target (csprogs cl_monitor.qc)
 	Q_snprintfz(img, sizeof(img), "%s%s.vtf", strcmp(st->tex[0].name, "materials/")?"materials/":"", st->tex[0].name);
 	return img;
 }
@@ -3477,7 +3479,9 @@ static void Shader_GenerateFromVMT(parsestate_t *ps, vmtstate_t *st, const char 
 	stand for and draws nothing; $alphatest and $translucent (a fence, a window) draw half see-through, as
 	their average alpha cannot be read without the image. Water and Refract keep their own handling.
 	*/
-	if (!st->nobasetex && *st->tex[0].name && !VMT_OwnImageExists(st->tex[0].name) &&
+	//FTESurf Patch 2560: _rt_Camera is the monitor's render target (the rt arm below, drawn by csprogs cl_monitor.qc), not a
+	//file: a func_monitor's screen drew black here
+	if (!st->nobasetex && *st->tex[0].name && !VMT_OwnImageExists(st->tex[0].name) && Q_strcasecmp(st->tex[0].name, "_rt_Camera") &&
 	    Q_strncasecmp(st->type, "Water", 5) && Q_strncasecmp(st->type, "Refract", 7) && Q_strncasecmp(st->type, "Sky", 3))
 	{
 		float rgb[3], tint[3], c[3];
