@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2536 — Every dizzy landing slides, ball-hit flights too (game only)
+
+**Problem.** Lex, 21 Dec, after P2535: a player a ball knocked through the air still stopped dead where the flight landed; "make them all slide".
+
+**Change.** `Battle_Fall` (sv_battle.qc) returns the horizontal speed a held flight lands with, and `Battle_Slide` (shared with P2535's fall dizzy) hands the body to the mover with it; a flight that flew on past 0.6 s slides where it lands too. A hit while standing still sits in place (P2511). The no-steering flag is set at the hit (`btl_noctl`, `*bdz` "<end> n"), so a held flight lands with the client already sending no move; it is dropped while a flight flies on (air steering as before) and set again when that flight lands. `battle fallme`'s yaw also turns the view (for `ballme`).
+
+**Verified.** Linux GL rig over greatriver's pool (rig/d8, d9): a ball hit in the air lands and slides on at 300 u/s, 61.7 units in 0.55 to 0.58 s; with back and jump held from before the hit, 330 u/s and 68.7 units in about 0.6 s, at the same spot in 3 of 3 runs; a long flight flies on, lands and slides; a standing hit sits; P2535's fall slide unchanged (132 units). WOS 6c4d712f.
+
 ## Patch 2535 — A hard landing slides before you sit dizzy (game only)
 
 **Problem.** Lex, 21 Dec: a fall dizzy (P2525) stopped the body dead where it landed; he wanted it to slide with normal ground friction.
