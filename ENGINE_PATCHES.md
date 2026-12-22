@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2594 — Skip inactive Battle sound checks (client QC only)
+
+**Problem.** Even outside Battle, the dizzy bird sounds checked all 32 player slots each view. The compiled QC evaluated both slot queries despite the earlier mode test.
+
+**Change.** Return before scanning when the mode or sound is off and no slot needs cleanup. Track outstanding sounds through their half-second tail. During Battle, check the remaining dizzy time once per eligible slot. The audio rules and server are unchanged.
+
+**Verified.** Linux native QC builds, no warnings, same menu and server bytes. On a software GL client in normal play, the function ran 32,476 vs 161 VM statements across 23 views with no remaining knockout or dizzy lookups. A separate QC VM comparison with stubbed audio passed 50,997 checks, including 62 starts, 51 cuts, follow, prediction, expiry, mode changes and idle frames. Not an audible multiplayer or FPS test.
+
 ## Patch 2593 — Greatriver's first jail door removed in Battle/Bomb Surf (game only)
 
 **Problem.** Lex, 22 Dec: on surf_greatriver_xtreme_v4 the func_door `Jailt\xFCr1` (model `*139`, origin 584 -1584 1541.55; opened by the button `*26`) should not be there in Battle Surf or Bomb Surf.
