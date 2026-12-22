@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2593 — Greatriver's first jail door removed in Battle/Bomb Surf (game only)
+
+**Problem.** Lex, 22 Dec: on surf_greatriver_xtreme_v4 the func_door `Jailt\xFCr1` (model `*139`, origin 584 -1584 1541.55; opened by the button `*26`) should not be there in Battle Surf or Bomb Surf.
+
+**Change.** sv_entities.qc SV_BattleDropDoor, called first in SV_SpawnDoor: on that map name, a func_door with model `*139` whose targetname starts `Jailt` is removed at spawn when Battle_MapKind(mapname) is nonzero (the P2559 spawn-time check), with a `battle: ... removed (P2593)` server line. The name's `\xFC` is one Latin-1 byte in the lump, so only the ASCII prefix is compared. Its button's outputs then resolve to nothing (SV_IODeliver returns). Normal surf on the map, and the second cell's door `Jailt\xFCr2` (`*8`), are unchanged.
+
+**Verified.** Dedicated server (0.2.4 Linux release fteqw-sv64 + hl2 plugin, map sha256 2bbe2744...06db), saves of all edicts after spawn: sv_battle 0 keeps 7 func_door with `*139` at 584 -1584 1541.55 and prints nothing; sv_battle 1 and 2 print the line once and save 6 func_door, `*139` left only in the model precache table, `*8` and the button `*26` kept, no QC error. Build 0 warnings.
+
 ## Patch 2587 — Layered model refraction in OpenGL order (Vulkan client)
 
 **Problem.** Submitting the near model first could hide the farther glass. A marking in a later mesh on the same model was drawn before the glass, so the screen copy already included it. The glass tinted the marking as if it were behind the pane.
