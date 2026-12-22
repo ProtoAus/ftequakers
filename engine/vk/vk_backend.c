@@ -5317,6 +5317,30 @@ static qboolean VKBE_WarmDetailSkin(const shader_t *s, const model_t *world)
 		mesh->ofsskins->frame && mesh->ofsskins->frame->shader == s;
 }
 
+// FTESurf Patch 2583: GLBE_SubmitNearestSome drops a flat pane's depth write even
+// with r_nearestsort 0. This is independent of sharing the primary view's copy:
+// nested panes also test against the scene, not against a previous flat pane.
+static qboolean VKBE_NearestRefract(const shader_t *s, const program_t *p)
+{
+	return s && p && p->stockvkprogram && s->sort == SHADER_SORT_NEAREST && (s->flags & SHADER_HASCURRENTRENDER) &&
+		!(s->flags & (SHADER_HASREFLECT | SHADER_HASREFRACT | SHADER_HASRIPPLEMAP | SHADER_HASPORTAL | SHADER_SKY)) &&
+		s->numpasses && s->passes[0].texgen == T_GEN_CURRENTRENDER &&
+		(s->prog == p || (!s->prog && s->passes[0].prog == p && s->passes[0].numMergedPasses == s->numpasses)) &&
+		VKBE_IsRefractProgram(p->name);
+}
+
+static unsigned int VKBE_PaneBits(const program_t *p, unsigned int bits)
+{
+	const batch_t *b = shaderstate.curbatch;
+	if ((bits & SBITS_MISC_DEPTHWRITE) && shaderstate.mode == BEM_STANDARD && !shaderstate.shadowpass &&
+		!(shaderstate.forcebeflags & BEF_FORCENODEPTH) && b && b != &shaderstate.dummybatch && b->ent &&
+		!(b->flags & (BEF_UNDERBLEND | BEF_VIEWMODEL)) && // scene polys outside the ordinary pane list
+		(b->ent == &r_worldentity || !b->ent->model || b->ent->model->type == mod_brush) &&
+		b->shader == shaderstate.curshader && VKBE_NearestRefract(b->shader, p))
+		return bits & ~SBITS_MISC_DEPTHWRITE;
+	return bits;
+}
+
 static int VKBE_WarmSourceMaterial(const shader_t *s, unsigned int target, unsigned int flip, qboolean fog)
 {
 	program_t *p;
@@ -5348,6 +5372,9 @@ static int VKBE_WarmSourceMaterial(const shader_t *s, unsigned int target, unsig
 	if (fog && !s->materialnofog)
 		perm |= PERMUTATION_FOG;
 	queued = VKBE_WarmSourcePipeline(p, flags, bits, perm, target, false);
+	// The same material can be drawn on both a model and a flat pane.
+	if ((bits & SBITS_MISC_DEPTHWRITE) && VKBE_NearestRefract(s, p))
+		queued += VKBE_WarmSourcePipeline(p, flags, bits & ~SBITS_MISC_DEPTHWRITE, perm, target, false);
 	// FTESurf Patch 2479: light glows (sprites/light_glow02_add_noz on surf_tendies and surf_hallow) draw their
 	// additive unlit material with the additive blend forced (BEF_FORCEADDITIVE), in the main view and in water's views.
 	if (VKBE_SourceSunProgramIs(p->name, "vmt/unlit") && (bits & SBITS_DSTBLEND_BITS) == SBITS_DSTBLEND_ONE)
@@ -6023,6 +6050,7 @@ static void VKBE_BindBones(qboolean posed)
 static qboolean BE_TrySetupMeshProgram(program_t *p, shaderpass_t *pass, unsigned int shaderbits, unsigned int idxcount, unsigned int vertexpermu, qboolean optional)
 {
 	int perm = 0;
+	unsigned int bits;
 	qboolean refract;
 	vec4_t refractrect;
 	texid_t animatedtex = NULL, animatednormal = NULL;
@@ -6152,7 +6180,9 @@ static qboolean BE_TrySetupMeshProgram(program_t *p, shaderpass_t *pass, unsigne
 
 	{
 		extern cvar_t r_alphacoverage, r_linearblend;
-		unsigned int bits = VKBE_ApplyShaderBits(pass->shaderbits);
+		bits = VKBE_ApplyShaderBits(pass->shaderbits);
+		if (refract)
+			bits = VKBE_PaneBits(p, bits);
 		//FTESurf Patch 2191: the material pass's own blend, as GLBE_LinearBlend reads pass->shaderbits: an entity
 		//faded by renderamt (BEF_FORCETRANSPARENT, bhop_eazy's glass walls) blends in display values on GL.
 		if (p->sourcelinearblend && r_linearblend.ival && shaderstate.mode == BEM_STANDARD &&
@@ -6343,7 +6373,6 @@ static qboolean BE_TrySetupMeshProgram(program_t *p, shaderpass_t *pass, unsigne
 			shaderstate.curbatch->buildmeshes == R_GAlias_DrawBatch ? 1 : 2;
 		const batch_t *batch = shaderstate.curbatch;
 		const vbo_t *vbo = shaderstate.batchvbo;
-		const unsigned int bits = VKBE_ApplyShaderBits(pass->shaderbits);
 		const unsigned int serial = ++vk_prop_run_serial;
 		vk_draw_counts[view][group].draws++;
 		vk_draw_counts[view][group].indices += idxcount;

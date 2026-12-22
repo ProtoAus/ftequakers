@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2583 — Keep mist visible across flat refraction (Vulkan client)
+
+**Problem.** The waterfalls on surf_fairy hid the mist at their base. Like overlapping glass panes, they wrote depth even though OpenGL draws flat screen refractions without updating the depth buffer. The next layer could fail its depth test before its colour was drawn.
+
+**Change.** Drop just the write for stock NEAREST vmt/refract and vmt/refractanim screen passes on flat world and brush geometry. Still test against the opaque scene. Leave model panes, water targets, other passes and the choice of shared or individual screen copies alone. Prepare both pipeline states for the main scene and captures: a prop can use the same material.
+
+**Verified.** Linux RTX 2080 SUPER, 1080p 4x MSAA, same 18 s replay camera on surf_fairy. Mean absolute RGB channel difference from OpenGL in the mist (x 192–863, y 864–971) fell from 65.27 to 6.72 of 255; the effects animate even when paused. A two-pane fixture matched GL in both submission orders with r_nearestsort 0 and 1, including the opaque bar in front. Warm-up queued 274 instead of 262 pipelines on Fairy after Boreas. No first-use refraction compile in either 8.5 s run from 13 s. Not a speedup claim. All 16 tools/test_vk scripts passed.
+
 ## Patch 2580 — Grass materials ready before the first frame (Vulkan and HL2 client plugin)
 
 **Problem.** Grass cells were created in the first rendered view. The material predictor had already run, leaving a 12 ms compile when the first blades came into view on surf_happyhands.

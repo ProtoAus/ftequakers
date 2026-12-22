@@ -97,6 +97,7 @@ static struct {
     backendmode_t mode;
     program_t *programfixedemu[2];
     shader_t *curshader;
+    batch_t *curbatch, dummybatch;
     qboolean shadowpass;
 } shaderstate;
 #undef r2d_coverage
@@ -296,7 +297,8 @@ static VKAPI_ATTR void VKAPI_CALL mock_destroy_pipeline(VkDevice d, VkPipeline p
 }
 PFN_vkDestroyPipeline vkDestroyPipeline = mock_destroy_pipeline;
 char *VK_VKErrorToString(VkResult err) { (void)err; return "error"; }
-''' + section('/*FTESurf Patch 2487: the materials skeletal models draw posed', '#ifdef RTLIGHTS\n// VKBE_RecordSourceSun') + section(
+''' + section('static qboolean VKBE_IsRefractProgram(', 'cvar_t vk_gpu_skinning =') + section(
+    '/*FTESurf Patch 2487: the materials skeletal models draw posed', '#ifdef RTLIGHTS\n// VKBE_RecordSourceSun') + section(
     '// Like GL prediction', '\n#ifdef RTLIGHTS\nstatic qboolean VKBE_SourceSunOpaque(const batch_t *batch, const shader_t *shader, const program_t *program, unsigned int bits)\n{') + r'''
 static program_t p;
 static shader_t s;
@@ -809,6 +811,79 @@ int main(void)
         clear();
         p.name="vmt/refractanimx";
         assert(!VKBE_WarmSourceMaterial(&s,target,0,false));
+        {
+            // P2583: one registered material can draw on a wall and on a prop.
+            // Only the flat batch drops its write; both still test against the scene.
+            static model_t model;
+            entity_t ent = {0};
+            shader_t pane = s;
+            batch_t b = {0};
+            const unsigned int write = brush | SBITS_MISC_DEPTHWRITE;
+            pane.remapto = b.shader = &pane;
+            pane.flags |= SHADER_HASCURRENTRENDER;
+            pane.sort = SHADER_SORT_NEAREST;
+            pane.prog = NULL;
+            pane.passes[0].prog = &p;
+            pane.passes[0].texgen = T_GEN_CURRENTRENDER;
+            pane.passes[0].numMergedPasses = pane.numpasses = 4;
+            b.ent = &r_worldentity;
+            shaderstate.mode = BEM_STANDARD;
+            shaderstate.curshader = &pane;
+            shaderstate.curbatch = &b;
+            assert(VKBE_PaneBits(&p, write) == write);  // lookalike
+            p.name = "vmt/refractanim#OPAQUE#SCROLL=1";
+            assert(VKBE_WarmSourceMaterial(&pane,target,0,false)==2);
+            assert(!VKBE_WarmSourceMaterial(&pane,target,0,false));
+            assert(VKBE_WarmSourceMaterial(&pane,0,0,false)==2);
+            assert(BE_FindPipeline(&p,SHADER_CULL_FRONT,write,target));
+            assert(BE_FindPipeline(&p,SHADER_CULL_FRONT,brush,target));
+            assert(BE_FindPipeline(&p,SHADER_CULL_FRONT,write,0));
+            assert(BE_FindPipeline(&p,SHADER_CULL_FRONT,brush,0));
+            assert(VKBE_PaneBits(&p, write) == brush);
+            assert(pane.passes[0].shaderbits == write);
+            p.name = "vmt/refract#OPAQUE";
+            b.ent = &ent;
+            assert(VKBE_PaneBits(&p, write) == brush);
+            ent.model = &model;
+            model.type = mod_brush;
+            assert(VKBE_PaneBits(&p, write) == brush);
+            model.type = mod_alias;
+            assert(VKBE_PaneBits(&p, write) == write);
+            b.ent = &r_worldentity;
+            b.flags = BEF_UNDERBLEND;
+            assert(VKBE_PaneBits(&p, write) == write);
+            b.flags = BEF_VIEWMODEL;
+            assert(VKBE_PaneBits(&p, write) == write);
+            b.flags = 0;
+            p.stockvkprogram = false;
+            assert(VKBE_PaneBits(&p, write) == write);
+            p.stockvkprogram = true;
+            shaderstate.mode = BEM_DEPTHONLY;
+            assert(VKBE_PaneBits(&p, write) == write);
+            shaderstate.mode = BEM_STANDARD;
+            shaderstate.shadowpass = true;
+            assert(VKBE_PaneBits(&p, write) == write);
+            shaderstate.shadowpass = false;
+            shaderstate.dummybatch = b;
+            shaderstate.curbatch = &shaderstate.dummybatch;
+            assert(VKBE_PaneBits(&p, write) == write);
+            shaderstate.curbatch = &b;
+            pane.flags |= SHADER_HASREFLECT;
+            assert(VKBE_PaneBits(&p, write) == write);
+            pane.flags &= ~SHADER_HASREFLECT;
+            pane.passes[0].numMergedPasses--;
+            assert(VKBE_PaneBits(&p, write) == write);
+            pane.passes[0].numMergedPasses++;
+            pane.sort = SHADER_SORT_BLEND;
+            assert(VKBE_PaneBits(&p, write) == write);
+            pane.sort = SHADER_SORT_NEAREST;
+            pane.passes[0].texgen = T_GEN_DIFFUSE;
+            assert(VKBE_PaneBits(&p, write) == write);
+            shaderstate.curbatch = NULL;
+            shaderstate.curshader = NULL;
+            clear();
+            puts("PASS: flat refraction tests without writing; prop and capture keys retained");
+        }
         {
             // P2580: detail skins can survive a level change or slot reuse.
             model_t cell = {0};
