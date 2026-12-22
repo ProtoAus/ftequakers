@@ -483,11 +483,24 @@ uniform float cvar_r_renderscale;
 		{
 			vec2 q = wp.xy * (1.0/9.0);	//no height shift: planks a unit apart would seam
 			vec3 hd = snow_noise_d(q);
+			//FTESurf Patch 2633: the same drifts and grain at 4x the resolution (Lex: "more pixels per grid"): a
+			//quarter-cell octave in the drifts' relief (2.25 units) and in the grain (0.75), turned off both grids, each
+			//faded out before its cells shrink to a few pixels
+			float r2 = 1.0 - smoothstep(0.22, 0.55, foot);
+			if (r2 > 0.0)
+			{
+				vec3 h4 = snow_noise_d(vec2(q.x * 0.8 - q.y * 0.6, q.x * 0.6 + q.y * 0.8) * 4.0 + 7.31);
+				hd += vec3(h4.x - 0.5, 4.0 * vec2(h4.y * 0.8 + h4.z * 0.6, h4.z * 0.8 - h4.y * 0.6)) * (0.14 * r2);
+			}
 			float h = hd.x;
 			float lit = dot(hd.yz, vec2(0.14, 0.1));	//the slope along one side's light (0.2 units of the cell)
 			float wind = sin(fract(dot(wp.xy, vec2(0.6, 0.8)) * (1.0/14.0)) * 6.2831853 + mid * 9.0 + big * 4.0);
 			float r3 = 1.0 - smoothstep(0.35, 0.8, foot);
-			c *= 1.0 + (lit * 0.6 + wind * 0.025 + (h - 0.5) * 0.05) * r9 + (snow_noise(wp.xy * (1.0/3.0)) - 0.5) * 0.07 * r3;
+			float g3 = (snow_noise(wp.xy * (1.0/3.0)) - 0.5) * 0.07 * r3;
+			float r1 = 1.0 - smoothstep(0.12, 0.27, foot);
+			if (r1 > 0.0)
+				g3 += (snow_noise(vec2(wp.x * 0.6 + wp.y * 0.8, wp.y * 0.6 - wp.x * 0.8) * (4.0/3.0) + 3.17) - 0.5) * 0.05 * r1;
+			c *= 1.0 + (lit * 0.6 + wind * 0.025 + (h - 0.5) * 0.05) * r9 + g3;
 			c *= vec3(1.0) - vec3(0.03, 0.015, 0.0) * clamp(-lit * 6.0, 0.0, 1.0) * r9;	//hollows a little bluer
 		}
 #ifndef GL_ES
@@ -562,8 +575,9 @@ uniform float cvar_r_renderscale;
 #endif
 		vec3 lmv = lightmap_fragment();
 #ifdef SNOWCOVER
+		vec3 snowbase = diffuse_f.rgb;
 		if (snowk > 0.0)
-			diffuse_f.rgb = mix(diffuse_f.rgb, snowc * snow_light(lmv), snowk);	//before the sun's terms: its tint is the indirect's
+			diffuse_f.rgb = mix(snowbase, snowc * snow_light(lmv), snowk);
 #endif
 		float rnmlin = -1.0;	//FTESurf Patch 1781: set once the radiosity weights are in lmv
 		//the world's e_lmscale also carries 2^gl_overbright (its texels are stored that much smaller, Surf_LightmapShift --
@@ -627,6 +641,12 @@ uniform float cvar_r_renderscale;
 		#endif
 			lml += sun;
 			lmv = shk * mix(lml * 12.92, 1.055 * pow(lml, vec3(1.0/2.4)) - 0.055, step(0.0031308, lml));
+	#ifdef SNOWCOVER
+			//FTESurf Patch 2634: the tint is taken off the sun too. Against the indirect alone (P2287) a blue sky's
+			//correction warmed the snow under a warm sun as well: salmon on surf_colin_blaster_69000 and bhop_canals
+			if (snowk > 0.0)
+				diffuse_f.rgb = mix(snowbase, snowc * snow_light(lmv), snowk);
+	#endif
 		}
 #ifdef FAKESHADOWS
 		else

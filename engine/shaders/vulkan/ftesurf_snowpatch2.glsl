@@ -23,11 +23,14 @@ layout(location=4) varying float pressed;
 layout(location=5) varying float floorh;
 #define e_origin m_model[3].xyz
 
+// P2633: `precise` as source_floor_snow.h's SnowHash (P2531): unfused per call site, a corner hashed differently in
+// neighbouring cells and the noise seamed along its grid (bands, and diagonal lines on the turned octaves)
 float snow_hash(vec2 p)
 {
-	vec3 q = fract(vec3(p.xyx) * 0.1031);
+	precise vec3 q = fract(vec3(p.xyx) * 0.1031);
 	q += dot(q, q.yzx + 33.33);
-	return fract((q.x + q.y) * q.z);
+	precise float h = fract((q.x + q.y) * q.z);
+	return h;
 }
 float snow_noise(vec2 p)
 {
@@ -36,6 +39,15 @@ float snow_noise(vec2 p)
 	f = f * f * (3.0 - 2.0 * f);
 	return mix(mix(snow_hash(i), snow_hash(i + vec2(1.0, 0.0)), f.x),
 		mix(snow_hash(i + vec2(0.0, 1.0)), snow_hash(i + vec2(1.0, 1.0)), f.x), f.y);
+}
+//Patch 2633: snow_noise and its slope, as defaultwall.glsl's snow_noise_d
+vec3 snow_noise_d(vec2 p)
+{
+	vec2 i = floor(p);
+	vec2 f = fract(p);
+	vec2 u = f * f * (3.0 - 2.0 * f), du = 6.0 * f * (1.0 - f);
+	float a = snow_hash(i), b = snow_hash(i + vec2(1.0, 0.0)), c = snow_hash(i + vec2(0.0, 1.0)), k = a - b - c + snow_hash(i + vec2(1.0, 1.0));
+	return vec3(a + (b - a) * u.x + (c - a) * u.y + k * u.x * u.y, du * vec2(b - a + k * u.y, c - a + k * u.x));
 }
 
 #ifdef VERTEX_SHADER
@@ -108,9 +120,10 @@ vec3 snow_light(vec3 light)
 
 void main()
 {
+	vec3 wp = e_origin + lpos;
+	vec2 jx = dFdx(wp.xy), jy = dFdy(wp.xy);	//Patch 2633: before the discard (derivatives)
 	if (present < 0.5)
 		discard;
-	vec3 wp = e_origin + lpos;
 	// defaultwall's snow_cover albedo, on the FLOOR's height, so the colour meets the floor snow at the edge
 	vec2 p = wp.xy + floorh * vec2(0.37, 0.23);
 	float big = snow_noise(p * (1.0/384.0));
@@ -119,6 +132,30 @@ void main()
 	float d = length(e_eyepos - lpos);
 	float grain = (snow_noise(p * 0.2) - 0.5) * (1.0 - smoothstep(256.0, 768.0, d));
 	vec3 c = vec3(0.91, 0.93, 0.97) * (0.95 + 0.14 * (big - 0.5) + 0.06 * (fine - 0.5) + 0.08 * grain);
+	// Patch 2633: the floor snow's close-range detail (snow_cover, P2531 and its 4x octaves), so a start's deep snow
+	// has the same drifts, grain and resolution as the floor round it
+	float foot = max(length(jx), length(jy));
+	float r9 = 1.0 - smoothstep(1.0, 2.5, foot);
+	if (r9 > 0.0)
+	{
+		vec2 q = wp.xy * (1.0/9.0);
+		vec3 hd = snow_noise_d(q);
+		float r2 = 1.0 - smoothstep(0.22, 0.55, foot);
+		if (r2 > 0.0)
+		{
+			vec3 h4 = snow_noise_d(vec2(q.x * 0.8 - q.y * 0.6, q.x * 0.6 + q.y * 0.8) * 4.0 + 7.31);
+			hd += vec3(h4.x - 0.5, 4.0 * vec2(h4.y * 0.8 + h4.z * 0.6, h4.z * 0.8 - h4.y * 0.6)) * (0.14 * r2);
+		}
+		float lit2 = dot(hd.yz, vec2(0.14, 0.1));
+		float wind = sin(fract(dot(wp.xy, vec2(0.6, 0.8)) * (1.0/14.0)) * 6.2831853 + mid * 9.0 + big * 4.0);
+		float r3 = 1.0 - smoothstep(0.35, 0.8, foot);
+		float g3 = (snow_noise(wp.xy * (1.0/3.0)) - 0.5) * 0.07 * r3;
+		float r1 = 1.0 - smoothstep(0.12, 0.27, foot);
+		if (r1 > 0.0)
+			g3 += (snow_noise(vec2(wp.x * 0.6 + wp.y * 0.8, wp.y * 0.6 - wp.x * 0.8) * (4.0/3.0) + 3.17) - 0.5) * 0.05 * r1;
+		c *= 1.0 + (lit2 * 0.6 + wind * 0.025 + (hd.x - 0.5) * 0.05) * r9 + g3;
+		c *= vec3(1.0) - vec3(0.03, 0.015, 0.0) * clamp(-lit2 * 6.0, 0.0, 1.0) * r9;
+	}
 	// packed snow in a trench is a little denser and bluer
 	c *= mix(vec3(1.0), vec3(0.82, 0.87, 0.95), clamp(pressed * 1.3, 0.0, 1.0));
 	// relief: light from high up, flat = 1, so the trenches and banks read without changing the overall level

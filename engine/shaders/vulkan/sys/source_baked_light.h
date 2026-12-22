@@ -88,8 +88,10 @@ vec3 SourceBakedLight(vec2 lightmap_uv, float rnm, float snow, out vec3 indirect
 	sunlight *= rnm;
 #endif
 	linearLM += w_source_sunlm.rgb * sunlight;
-	return k * mix(12.92 * linearLM, 1.055 * pow(linearLM, vec3(1.0 / 2.4)) - 0.055,
+	// Patch 2634: the snow takes the tint off this total, the sun's included (GL lightmapped.glsl).
+	indirect = k * mix(12.92 * linearLM, 1.055 * pow(linearLM, vec3(1.0 / 2.4)) - 0.055,
 			step(0.0031308, linearLM));
+	return indirect;
 }
 
 #endif
