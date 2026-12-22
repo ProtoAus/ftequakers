@@ -5521,10 +5521,12 @@ static void VKBE_WarmSpeedBlur(unsigned int target)
 
 // P2570: the weapon flash, impact flecks and projected cuts use the main view's
 // render pass even on foggy maps. A single-sample offscreen draw won't warm it.
-static void VKBE_WarmWeaponEffects(unsigned int target, unsigned int flip)
+static void VKBE_WarmWeaponEffects(unsigned int target, unsigned int flip, qboolean fog)
 {
-	extern cvar_t r_halfrate;
+	extern cvar_t r_halfrate, r_fog_progless;
 	const unsigned int full = r_halfrate.ival ? 0 : SBITS_MISC_FULLRATE;
+	const unsigned int flags = BE_PipelineFlags(SHADER_CULL_FRONT | SHADER_POLYGONOFFSET, flip);
+	const unsigned int decal = full | SBITS_SRCBLEND_DST_COLOR | SBITS_DSTBLEND_SRC_COLOR;
 	program_t *p = Shader_FindGeneric("default2d", QR_VULKAN);
 	if (p)
 	{
@@ -5533,8 +5535,11 @@ static void VKBE_WarmWeaponEffects(unsigned int target, unsigned int flip)
 	}
 	VKBE_WarmSourcePipeline(shaderstate.programfixedemu[0], 0,
 		full | SBITS_SRCBLEND_SRC_ALPHA | SBITS_DSTBLEND_ONE_MINUS_SRC_ALPHA, 0, target, false);
-	VKBE_WarmSourcePipeline(shaderstate.programfixedemu[1], BE_PipelineFlags(SHADER_CULL_FRONT | SHADER_POLYGONOFFSET, flip),
-		full | SBITS_SRCBLEND_DST_COLOR | SBITS_DSTBLEND_SRC_COLOR, 0, target, false);
+	VKBE_WarmSourcePipeline(shaderstate.programfixedemu[1], flags, decal, 0, target, false);
+	// P2643: this is also the map decal blend. The fogged water views have a
+	// different target; a seek can reach the first main-view decal well into play.
+	if (fog && r_fog_progless.ival)
+		VKBE_WarmSourcePipeline(shaderstate.programfixedemu[1], flags, decal, PERMUTATION_FOG, target, false);
 }
 
 // P2573: env_fire can first appear well into the route. Its main-view flame and
@@ -5894,7 +5899,7 @@ void VKBE_SourceWorldMapActive(void)
 		{
 			VKBE_WarmVisibleMaterials(target, flip, fogged, reflects, reflecttarget, refracts, &scanned);
 			if (shaderstate.programfixedemu[0] && vkwarm.count < VK_WARM_JOBS && Sys_DoubleTime() < deadline)
-				VKBE_WarmWeaponEffects(target, flip);
+				VKBE_WarmWeaponEffects(target, flip, fogged);
 			if (scanned < 65536)
 				VKBE_WarmFire(target, flip, world->entities_raw);
 			if (fogged && scanned < 65536 && vkwarm.count < VK_WARM_JOBS && Sys_DoubleTime() < deadline)

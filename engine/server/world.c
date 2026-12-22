@@ -4057,6 +4057,40 @@ static qboolean GenerateCollisionMesh_BSP(world_t *world, model_t *mod, wedict_t
 }
 
 #include "com_mesh.h"
+// P2643: a Source surface can address the model's entire vertex array. Don't
+// copy all of it into every surface of the collision mesh. Keep vertex order
+// within each surface and never weld across materials or LODs: Box3D uses
+// index pairs, not positions, to identify shared edges.
+static int CollisionMesh_PackSurface(const mesh_t *mesh, int *remap,
+	float *verts, int *elements, unsigned int base, float sc, const vec3_t center)
+{
+	int i, count = 0;
+	if (mesh->numindexes % 3)
+		return -1;
+	memset(remap, 0, mesh->numvertexes * sizeof(*remap));
+	for (i = 0; i < mesh->numindexes; i++)
+	{
+		if ((unsigned int)mesh->indexes[i] >= (unsigned int)mesh->numvertexes)
+			return -1;
+		remap[mesh->indexes[i]] = 1;
+	}
+	for (i = 0; i < mesh->numvertexes; i++)
+		if (remap[i])
+		{
+			vec3_t vs;
+			VectorScale(mesh->xyz_array[i], sc, vs);
+			VectorSubtract(vs, center, (verts + 3*(base+count)));
+			remap[i] = base + count++;
+		}
+	for (i = 0; i < mesh->numindexes; i += 3)
+	{
+		elements[i+0] = remap[mesh->indexes[i+2]];
+		elements[i+1] = remap[mesh->indexes[i+1]];
+		elements[i+2] = remap[mesh->indexes[i+0]];
+	}
+	return count;
+}
+
 static qboolean GenerateCollisionMesh_Alias(world_t *world, model_t *mod, wedict_t *ed, vec3_t geomcenter)
 {
 	mesh_t mesh;
@@ -4068,6 +4102,8 @@ static qboolean GenerateCollisionMesh_Alias(world_t *world, model_t *mod, wedict
 	int *ptr_elements;
 	float *ptr_verts;
 	float sc;	//nettest Patch 70: entity scale
+	unsigned int packed = 0, largest = 0;
+	int *remap = NULL;
 
 	numverts = 0;
 	numindexes = 0;
@@ -4083,6 +4119,8 @@ static qboolean GenerateCollisionMesh_Alias(world_t *world, model_t *mod, wedict
 	{
 		numverts += inf->numverts;
 		numindexes += inf->numindexes;
+		packed += min(inf->numverts, inf->numindexes);
+		largest = max(largest, inf->numverts);
 		inf = inf->nextsurf;
 	}
 
@@ -4091,8 +4129,18 @@ static qboolean GenerateCollisionMesh_Alias(world_t *world, model_t *mod, wedict
 		Con_DPrintf("entity %i (classname %s) has no geometry\n", NUM_FOR_EDICT(world->progs, (edict_t*)ed), PR_GetString(world->progs, ed->v->classname));
 		return false;
 	}
+#if defined(HAVE_CLIENT) && defined(CSQC_DAT)
+	// Both load-time preparation and later checks must use the same layout.
+	// Leave server physics, small meshes and dense vertex streams alone.
+	if ((mod->engineflags & MDLF_SOURCEPITCH) && numverts >= 4096 && packed <= numverts / 2)
+	{
+		extern world_t csqc_world;
+		if (world == &csqc_world)
+			remap = BZF_Malloc(largest * sizeof(*remap));
+	}
+#endif
 	ptr_elements = (int*)BZ_Malloc(numindexes*sizeof(*ptr_elements));
-	ptr_verts = (float*)BZ_Malloc(numverts*sizeof(vec3_t));
+	ptr_verts = (float*)BZ_Malloc((remap ? packed : numverts)*sizeof(vec3_t));
 
 	numverts = 0;
 	numindexes = 0;
@@ -4101,23 +4149,43 @@ static qboolean GenerateCollisionMesh_Alias(world_t *world, model_t *mod, wedict
 	while(inf)
 	{
 		Alias_GAliasBuildMesh(&mesh, NULL, inf, surfnum++, &re, false);
-		for (i = 0; i < mesh.numvertexes; i++)
-		{	//Patch 70: vert*sc - geomcenter (geomcenter already scaled)
-			vec3_t vs; VectorScale(mesh.xyz_array[i], sc, vs);
-			VectorSubtract(vs, geomcenter, (ptr_verts + 3*(numverts+i)));
-		}
-		for (i = 0; i < mesh.numindexes; i+=3)
+		if (remap)
 		{
-			//flip the triangles as we go
-			ptr_elements[numindexes+i+0] = numverts+mesh.indexes[i+2];
-			ptr_elements[numindexes+i+1] = numverts+mesh.indexes[i+1];
-			ptr_elements[numindexes+i+2] = numverts+mesh.indexes[i+0];
+			int n = -1;
+			if ((unsigned int)mesh.numvertexes == inf->numverts && (unsigned int)mesh.numindexes == inf->numindexes)
+				n = CollisionMesh_PackSurface(&mesh, remap, ptr_verts, ptr_elements + numindexes, numverts, sc, geomcenter);
+			if (n < 0)
+			{
+				BZ_Free(remap);
+				BZ_Free(ptr_elements);
+				BZ_Free(ptr_verts);
+				Alias_FlushCache();
+				return false;
+			}
+			numverts += n;
 		}
-		numverts += inf->numverts;
+		else
+		{
+			for (i = 0; i < mesh.numvertexes; i++)
+			{	//Patch 70: vert*sc - geomcenter (geomcenter already scaled)
+				vec3_t vs; VectorScale(mesh.xyz_array[i], sc, vs);
+				VectorSubtract(vs, geomcenter, (ptr_verts + 3*(numverts+i)));
+			}
+			for (i = 0; i < mesh.numindexes; i+=3)
+			{
+				//flip the triangles as we go
+				ptr_elements[numindexes+i+0] = numverts+mesh.indexes[i+2];
+				ptr_elements[numindexes+i+1] = numverts+mesh.indexes[i+1];
+				ptr_elements[numindexes+i+2] = numverts+mesh.indexes[i+0];
+			}
+			numverts += inf->numverts;
+		}
 		numindexes += inf->numindexes;
 		inf = inf->nextsurf;
 	}
 
+	if (remap)
+		BZ_Free(remap);
 	Alias_FlushCache();	//it got built using an entity on the stack, make sure other stuff doesn't get hurt.
 
 	ed->rbe.element3i = ptr_elements;

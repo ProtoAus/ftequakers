@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2643 — Smaller prop collision meshes and fogged decals before play (client engine)
+
+**Problem.** After P2637, the bhop_canals turn around 137 s could still stall when the client's prop data had been paged out. Box3D already reused the collision trees. But it checked each one against a freshly posed mesh, and the mesh builder copied the entire vertex array for each surface even when only a few vertices were referenced. One 35-surface model produced 139,125 positions for 12,720 triangles. Seeking directly to the last part of the route also exposed a fogged Vulkan decal pipeline normally created before the replay started.
+
+**Change.** For large, sparse Source meshes in the client world, pack the referenced vertices in order for each surface separately. Keep the same winding, edge identities, scale, pose, LODs, degenerate cleanup and byte comparisons. No welding or server physics changes. The same model now stores 9,911 positions. Both renderers benefit. Vulkan prepares the main-view fogged multiply decal as well as the water and clear variants.
+
+**Verified.** Linux RTX 2080 SUPER, fog and 4x MSAA, shadows off. A test-only cold-data probe after seeking to 110 s discarded no geometry: it asked Linux to page out the large props' vertex and index buffers. Major faults in the turn's burst fell from 1,011 to 311, the affected frame from 11.77 to 8.63 ms. All three meshes reused with the same triangle counts. Without the probe, the 1x replay sampled 54,964 frames, none over 16 ms, maximum 8.40 ms, zero draw-time pipeline builds. The unmodified low-paging control also stayed under 16 ms. That doesn't establish a fix for the earlier isolated 36 s spike or a bound under arbitrary memory pressure. Both Box3D scripts and all 20 Vulkan scripts passed, including a server-reference comparison at both index widths, also run with GCC ASan/UBSan. Windows not tested.
+
 ## Patch 2640 — Battle/Bomb Surf follow-ups: third-person lap pose, ragdolls on the floor, late bomb clicks, window splats (game only)
 
 **Problem.** Checks of P2619/P2621/P2632 after they went live. The dizzy lap pose had been seen in first person only: in third person the bat stood upright over the seated body. A standing player's swing never reached a ragdoll on the floor (the shaft ends ~18 units above it at Stick_Pitch's 58-degree limit). An oil splat hung in front of the sky at greatriver's windows: `glass/combinegl`, not the sky. A click 0.1 s after the bomb landed still died, though nobody reacts that fast.

@@ -1007,8 +1007,8 @@ int main(void)
             assert(!p.pipelines && !sprite.pipelines && !motes.pipelines);
             // First flash, tile flecks and knife cuts: the main target, no fog key.
             flash = p;
-            VKBE_WarmWeaponEffects(target, 0);
-            VKBE_WarmWeaponEffects(target, 0);
+            VKBE_WarmWeaponEffects(target, 0, false);
+            VKBE_WarmWeaponEffects(target, 0, false);
             assert(vkwarm.count==14);
             assert(jobs[11].p==&flash && jobs[11].bits==0x400022 && jobs[11].flags==0);
             assert(jobs[12].p==&p && jobs[12].bits==0x400065 && jobs[12].flags==0);
@@ -1046,6 +1046,15 @@ int main(void)
                 assert(jobs[i].flags==8 && jobs[i].bits==0x420000 && jobs[i].perm==(i==18 ? 0 : PERMUTATION_BEM_FP16));
             r_taa.ival=r_speedblur.ival=0;
             puts("PASS: opt-in speed blur, matching depth input, single-sample LDR, HDR and TAA targets");
+            // P2643: main-view decals, not covered by the single-sample water target.
+            r_fog_progless.ival=0;
+            VKBE_WarmWeaponEffects(target,0,true);
+            assert(vkwarm.count==20);
+            r_fog_progless.ival=1;
+            VKBE_WarmWeaponEffects(target,0,true);
+            VKBE_WarmWeaponEffects(target,0,true);
+            assert(vkwarm.count==21 && jobs[20].p==&flat && jobs[20].bits==0x400093);
+            assert(jobs[20].perm==(target|PERMUTATION_FOG) && jobs[20].flags==0x48);
             // Subsequent brush-only map tests count every compile; leave no weapon programs loaded.
             flash.vert = NULL;
             shaderstate.programfixedemu[0] = shaderstate.programfixedemu[1] = NULL;
