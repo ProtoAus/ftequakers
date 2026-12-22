@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2622 — Swing during a timed run; only a run that counts is protected from hits (server and client QC)
+
+**Problem.** Lex, 22 Dec: "when you start a run YOU can't swing the bat? Can you allow people to swing when they start a run, just don't allow people to swing at people in the middle of a run, if they are in practice mode tho, it's ok to allow them to be hit." Stick_Playing refused every swing at TS_RUNNING (P2441) and WP_SwingInputFrame stopped predicting there; the same predicate kept practice runs from being hit.
+
+**Change.** sh_defs.qc FS_RunProtected(state, flags): running and FS_RunClass not RC_PRACTICE/RC_CHEAT (clean, segment, TAS, unknown count). sv_stick.qc Stick_Ready (the old test without the run clause) gates SV_StickFrame and Stick_Advance; Stick_Playing = Stick_Ready && !FS_RunProtected gates targets (Stick_Nearby, unchanged), the hit camera and the target history. Stick_Cue/Stick_WallCue send to the swinger in its own run and skip only other protected viewers; Pose_SendCrash skips stick scenes only for them. cl_weapon.qc predicts swings in a run. A swing does not change its swinger's velocity, so a clean run's movement and evidence are unaffected.
+
+**Verified.** Linux 0.2.5 client, listen server, surf_666, cfg/test/p2622batrun.cfg, fteqcc 0 warnings, qcframes ok, +attack held while walking out of the start. Subject: predicted swing at 17.925 echoed by the server (seq 40) between "Player starts" and the teleport re-arm. Control (P2620 tree): no swing in that window; the next one after the re-arm. The target rules (clean runner not hit, practice runner hit) were not driven; lextest.md P2622. The client's Stick_SoundEvent still drops stick cues on a running client (BattleSurf session's region; asked to accept its own).
+
 ## Patch 2620 — Chat commands without a prefix; bat, stick, lance and gun chat words (server and client QC)
 
 **Problem.** Lex, 22 Dec: chat commands should work without `!`, `.` or `/`: "just 'r' or 'b 4' works", and `bat`, `stick`, `lance` should equip those items and `gun` open the weapon workshop.
