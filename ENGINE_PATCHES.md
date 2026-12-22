@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2625 — Drag the F3 report window by its title bar (client QC only)
+
+**Problem.** Lex, 22 Dec: "f3 window is not moveable, this UI menu isn't movable." Report_Draw always centred the panel (868x540 at 720p).
+
+**Change.** cl_report.qc: mouse-1 on the title bar (left of Discard draft) drags the panel, kept on screen; the corner is saved as a screen fraction in archived hud_report_x/y (-1 centred). `report resetpos` centres it; harness `report pos` and local-only `report inject abs|down|up` (CL_InputEvent). The sending-status panel stays centred.
+
+**Verified.** Linux 0.2.5 client, 1276x691 window, cfg/test/p2625report.cfg, fteqcc 0 warnings: title drag 204 75 -> 54 151 (y clamped to 691 - 540), a body drag left it, close/reopen kept it, resetpos returned 204 75; screenshot shows the moved panel.
+
 ## Patch 2624 — Battle Surf: bigger baseballs, a glow and long trail, reverb hit sounds (game + 6 wavs)
 
 **Problem.** Lex, 23 Dec (local): baseballs 20% bigger, the hitbox that knocks a player 50% bigger than that ("it's fine it's generous"), a more visible trail (longer, sooner, at lower speed), a subtle white glow; reverb on ball and player hits so they sound bigger. Before: ball box 3 (drawn 3.12); a flight knocked a body within the shaft-reach w-0 branch (1.65; 2.2 after P2621); the trail began at 500 u/s at 0.35 alpha and 0.05 s long.
