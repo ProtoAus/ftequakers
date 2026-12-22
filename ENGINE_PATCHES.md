@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2609 — Visual guidance for Trick Surf (client and server QC)
+
+**Problem.** The target diamond did not show how large the current trigger was or which way to turn before leaving it.
+
+**Change.** Send only two bounding boxes with a player's step change. Render the edges, soft faces and dashed order hint as depth-tested world geometry. The required box breathes gold over 2.6 s; the blue preview stays dim and a hit flashes green. The HUD keeps a turn cue and checks sight to numbered anchors. The dashed line isn't a recorded trajectory. The box can enclose empty space on a slope. Actual brush contacts still decide progress. `cl_trickguide` selects full (2), current only (1), or off (0), also available in the browser. No engine change.
+
+**Checked.** Rendered Fish on Christmas Jungle including the first two hits and a turn away from the target. Compact #14039 finished with the guide and showed up under mine. Checked the route guide, boxes only and off settings. These were local runs, not replay validation.
+
 ## Patch 2608 — Follow a replay from above (website only)
 
 **Problem.** The ramp analogy obscured what the server compares. The timing-zone screenshot explained something players already know.
