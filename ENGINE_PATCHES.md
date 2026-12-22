@@ -8,6 +8,14 @@
 
 **Verified.** Dedicated server (0.2.4 Linux release fteqw-sv64 + hl2 plugin, map sha256 2bbe2744...06db), saves of all edicts after spawn: sv_battle 0 keeps 7 func_door with `*139` at 584 -1584 1541.55 and prints nothing; sv_battle 1 and 2 print the line once and save 6 func_door, `*139` left only in the model precache table, `*8` and the button `*26` kept, no QC error. Build 0 warnings.
 
+## Patch 2590 — Skip cleared frustum bits in the Source world walk (HL2 client plugin)
+
+**Problem.** Each node still scanned the full list of plane numbers whenever any plane remained. In a sample of 6,068,244 nonempty masks, 1,952,074 had only one bit set.
+
+**Change.** Both the normal and no-vis walks now visit set bits in ascending order, with a portable forward scan where trailing-zero count is unavailable. Keep the same plane tests, early rejects and child masks, including with `hl2_clipflags 0`.
+
+**Verified.** Linux native plugin. GCC and Clang ASan/UBSan each passed 4,194,304 combinations per implementation, comparing visit order, decision and child mask. A diagnostic build matched the old scan on the sampled masks above during Vulkan openings and repeats on Undergrowth, Sodacity and Canals. Alternating traversal times had small differences (median paired savings 0.2 to 2.1% by segment), not a frame-rate result. Plain plugin passed Undergrowth on retry; a 536 ms image wait invalidated the first run's endpoint. Also passed the visibility marker, cube and light wall tests.
+
 ## Patch 2588 — Point to a stage or bonus (client and menu QC only)
 
 **Problem.** Picking a particular start meant knowing the map's stage and bonus numbers and typing a command. Main and Stage 1 can even share a start without arming the same run.

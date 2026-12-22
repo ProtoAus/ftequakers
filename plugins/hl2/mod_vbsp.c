@@ -11081,6 +11081,34 @@ static model_t *vbsp_blendmod;
 				(void*)(s)->sbatch, (s)->sbatch?(int)(s)->sbatch->meshes:-1, (s)->sbatch?(int)((s)->sbatch->maxmeshes*R_MAX_RECURSE):0); \
 	} while(0)
 
+// P2590: most boxes have already cleared most of the frustum at their
+// ancestors. Visit only the remaining planes, in the original order. The
+// mask passed to children changes only for planes wholly in front.
+static inline qboolean VBSP_ClipNode(const mnode_t *node, unsigned int *clipflags)
+{
+	unsigned int pending = *clipflags, i = 0;
+	while (pending)
+	{
+#if defined(__GNUC__) || defined(__clang__)
+		i = __builtin_ctz(pending);
+#else
+		while (!(pending & (1u << i)))
+			i++;
+#endif
+		switch (BOX_ON_PLANE_SIDE(node->minmaxs, node->minmaxs+3, &refdef->frustum[i]))
+		{
+		case 2:
+			return false;
+		case 1:
+			if (hl2_clipflags->ival)
+				*clipflags &= ~(1u << i);
+			break;
+		}
+		pending &= pending - 1;
+	}
+	return true;
+}
+
 //FTESurf Patch 831: clipflags, one bit a frustum plane still to test. A node's box wholly in front
 //of a plane holds its children's, so they skip it (BoxOnPlaneSide was 4.7% of a surf_demise frame).
 static void VBSP_RecursiveWorldNode (model_t *model, mnode_t *node, unsigned int clipflags)
@@ -11098,24 +11126,8 @@ static void VBSP_RecursiveWorldNode (model_t *model, mnode_t *node, unsigned int
 
 	if ((node->visframe & vbsp_nodemask) != vbsp_nodesequence)
 		return;
-	if (clipflags)
-	{
-		int i;
-		for (i = 0; i < refdef->frustum_numplanes; i++)
-		{
-			if (!(clipflags & (1u<<i)))
-				continue;
-			switch (BOX_ON_PLANE_SIDE (node->minmaxs, node->minmaxs+3, &refdef->frustum[i]))
-			{
-			case 2:
-				return;
-			case 1:
-				if (hl2_clipflags->ival)
-					clipflags &= ~(1u<<i);
-				break;
-			}
-		}
-	}
+	if (clipflags && !VBSP_ClipNode(node, &clipflags))
+		return;
 
 // if a leaf node, draw stuff
 	if (node->contents != -1)
@@ -12152,24 +12164,8 @@ static void VBSP_UnvisedWorldNode(const vbspinfo_t *prv, mnode_t *node, unsigned
 	{
 		if (node->contents == FTECONTENTS_SOLID)
 			return;
-		if (clipflags)
-		{
-			int i;
-			for (i = 0; i < refdef->frustum_numplanes; i++)
-			{
-				if (!(clipflags & (1u<<i)))
-					continue;
-				switch (BOX_ON_PLANE_SIDE (node->minmaxs, node->minmaxs+3, &refdef->frustum[i]))
-				{
-				case 2:
-					return;
-				case 1:
-					if (hl2_clipflags->ival)
-						clipflags &= ~(1u<<i);
-					break;
-				}
-			}
-		}
+		if (clipflags && !VBSP_ClipNode(node, &clipflags))
+			return;
 		if (node->contents != -1)
 		{	//a leaf
 			mleaf_t *leaf = (mleaf_t *)node;
