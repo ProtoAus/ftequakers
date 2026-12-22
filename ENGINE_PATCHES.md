@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2586 — Pack terrain indices eight at a time (Vulkan client)
+
+**Problem.** Nonconsecutive world surfaces need their local triangle indices rebased into one stream. On Undergrowth the scalar loop was 6.36% of sampled main-thread CPU time. Six was the most common count, but most bytes came from much longer meshes.
+
+**Change.** Use a fixed six-index loop for the common small case. Add the base to eight 16-bit indices per step on SSE2, keeping the scalar remainder and portable path. Read actual indices, not inferred quad topology. No extra storage or cache changes.
+
+**Verified.** Linux native build, all 17 test_vk scripts. Shuffled lists compared byte for byte with scalar rebasing (3,136 cases each at 16 and 32 bits, also Clang ASan and UBSan). GCC -O2 isolated CPU test, synthetic mixes weighted by measured mesh counts: median ns/index 0.462 to 0.234 (Undergrowth), 0.597 to 0.417 (Canals), 1.084 to 1.032 (Sodacity). Live 1080p Vulkan Undergrowth and Sodacity openings and repeats completed. Desktop activity interrupted an earlier comparison, timings varied and a 31.55 ms opaque spike remains on Undergrowth. No overall frame-rate or low-percentile gain established.
+
 ## Patch 2585 — Separate Vulkan image waits and sorted particle time (client)
 
 **Problem.** The running frame report's acquire wait includes cleanup and waiting for the submission thread, not just the Vulkan fence. Steam can cost more GPU time than all the other transparent draws, yet the scene profiler ended before sorted particles ran.

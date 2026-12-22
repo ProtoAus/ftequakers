@@ -5,6 +5,9 @@
 #include "gl_draw.h"
 #include "shader.h"
 #include "renderque.h"
+#if defined(__SSE2__) || defined(_M_X64)
+#include <emmintrin.h>
+#endif
 #ifdef RTLIGHTS
 #include "r_suncascade.h"
 #include "vk_sun_prop_bounds.h"
@@ -382,13 +385,38 @@ void VKBE_WorldIndexStats_f(void)
 
 static void BE_PackWorldIndices(index_t *dst, mesh_t **meshes, unsigned int n)
 {
-	unsigned int i, j;
+	unsigned int i;
 	for (i = 0; i < n; ++i)
 	{
 		const mesh_t *m = meshes[i];
-		for (j = 0; j < m->numindexes; ++j)
-			dst[j] = m->indexes[j] + m->vbofirstvert;
-		dst += m->numindexes;
+		const index_t *src = m->indexes;
+		const unsigned int base = m->vbofirstvert, count = m->numindexes;
+		unsigned int j = 0;
+		// P2586: six is the most common count. Keep the actual winding
+		// and indices, including when the mesh isn't a quad.
+		if (count == 6)
+		{
+			for (; j < 6; ++j)
+				dst[j] = src[j] + base;
+			dst += 6;
+			continue;
+		}
+		// Larger meshes dominate the bytes on terrain-heavy maps. Neither
+		// end needs alignment beyond index_t. Don't read across the tail.
+#if (defined(__SSE2__) || defined(_M_X64)) && sizeof_index_t == 2
+		if (count >= 8)
+		{
+			const __m128i bias = _mm_set1_epi16((short)base);
+			for (; j <= count - 8; j += 8)
+			{
+				__m128i v = _mm_loadu_si128((const __m128i *)(src + j));
+				_mm_storeu_si128((__m128i *)(dst + j), _mm_add_epi16(v, bias));
+			}
+		}
+#endif
+		for (; j < count; ++j)
+			dst[j] = src[j] + base;
+		dst += count;
 	}
 }
 
