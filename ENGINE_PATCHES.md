@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2584 — Reuse visibility marks across sky and water views (HL2 client plugin)
+
+**Problem.** The main view, 3D sky and alternating water views kept replacing each other's visibility marks even when the set of visible clusters stayed the same. On surf_undergrowth that cost about 2,765 leaf visits per frame, mostly repeats.
+
+**Change.** Use four independent generation fields in the existing node and leaf marks. Compare the actual map-owned copies of the visibility bytes, not the water view's buffer address. On wrap clear only that field across the entire tree. Area and frustum tests still run in every view. No model layout or renderer API change.
+
+**Verified.** Linux native HL2, Vulkan 1080p 4x MSAA full effects off-season. Undergrowth 0–8.5 s repeat, instrumented marker about 77 to 2 microseconds per frame and 2,765 to 54 leaf visits. Separate uninstrumented P2580 comparisons in both orders: 511 to 532 and 518 to 536 average fps on repeat, no consistent Canals or Sodacity FPS gain. The final integration on P2583 passed the same three replays; timing was noisy. A diagnostic plugin independently walked every leaf and ancestor with zero mark mismatches across 50,500 views (4,293 forced). test_vbsp_marks.py under GCC and Clang passed 816,984 node and leaf checks each, including generation wrap, fallback walk and mutable forced visibility. No full-map or Windows claim.
+
 ## Patch 2583 — Keep mist visible across flat refraction (Vulkan client)
 
 **Problem.** The waterfalls on surf_fairy hid the mist at their base. Like overlapping glass panes, they wrote depth even though OpenGL draws flat screen refractions without updating the depth buffer. The next layer could fail its depth test before its colour was drawn.
