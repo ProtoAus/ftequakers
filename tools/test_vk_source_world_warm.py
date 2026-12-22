@@ -133,6 +133,7 @@ cvar_t vk_gpu_skinning;
 entity_state_t *cl_baselines;
 int cl_baselines_count;
 entity_t r_worldentity;
+shader_t *shader_draw_fill_trans;
 #undef Q_snprintfz
 #define Q_snprintfz snprintf
 #undef Q_strncpyz
@@ -695,6 +696,16 @@ int main(void)
             assert(BE_FindPipeline(&p, SHADER_CULL_FRONT, bits, target | PERMUTATION_SOURCE_CUTOUT_COVERAGE));
             assert(BE_FindPipeline(&p, SHADER_CULL_FRONT, fade, target));
             assert(!BE_FindPipeline(&p, SHADER_CULL_FRONT, fade, target | PERMUTATION_SOURCE_LINEAR_BLEND));
+            clear();
+            // P2637: fog stays on a faded cutout, but coverage and authored alpha do not.
+            assert(VKBE_WarmSourceMaterial(&s, target, 0, true) == 2);
+            assert(BE_FindPipeline(&p, SHADER_CULL_FRONT, bits, target | PERMUTATION_FOG | PERMUTATION_SOURCE_CUTOUT_COVERAGE));
+            assert(BE_FindPipeline(&p, SHADER_CULL_FRONT, fade, target | PERMUTATION_FOG));
+            clear();
+            s.materialnofog = true;
+            assert(VKBE_WarmSourceMaterial(&s, target, 0, true) == 2);
+            assert(BE_FindPipeline(&p, SHADER_CULL_FRONT, fade, target));
+            s.materialnofog = false;
             clear();
             p.sourcecutoutcoverage = false;
             p.name = "vmt/unlit";
@@ -1281,9 +1292,10 @@ int main(void)
             gs = s; gs.remapto = gb.shader = &gs; gs.prog = NULL; gs.passes[0].prog = &gp; gs.uses = 1; gs.flags = SHADER_CULL_FRONT;
             gs.materialnofog = true; gs.numpasses = 1;
             gs.passes[0].shaderbits = SBITS_SRCBLEND_ONE | SBITS_DSTBLEND_ONE;
-            assert(VKBE_WarmSourceMaterial(&gs, target, 0, false) == 2);
+            assert(VKBE_WarmSourceMaterial(&gs, target, 0, false) == 3);
             assert(BE_FindPipeline(&gp, SHADER_CULL_FRONT, SBITS_SRCBLEND_ONE | SBITS_DSTBLEND_ONE, target));
             assert(BE_FindPipeline(&gp, SHADER_CULL_FRONT, add, target));
+            assert(BE_FindPipeline(&gp, SHADER_CULL_FRONT, add | SBITS_MISC_NODEPTHTEST, target));
             while (gp.pipelines) { struct pipeline_s *nx = gp.pipelines->next; free(gp.pipelines); gp.pipelines = nx; }
             gs.passes[0].shaderbits = SBITS_SRCBLEND_SRC_ALPHA | SBITS_DSTBLEND_ONE_MINUS_SRC_ALPHA;
             assert(VKBE_WarmSourceMaterial(&gs, target, 0, false) == 1);
@@ -1302,7 +1314,24 @@ int main(void)
             assert(!VKBE_WarmProglessBatch(&gb, target, 0, true));
             free(emu.pipelines); free(emuflat.pipelines);
             shaderstate.programfixedemu[0] = e0; shaderstate.programfixedemu[1] = e1;
-            assert(creates == before + 5);
+            assert(creates == before + 6);
+        }
+        {   // P2637: scene lines in a reflected view use fill_trans, not every defaultfill.
+            const unsigned int linebits = SBITS_MASK_ALPHA | SBITS_MISC_FULLRATE |
+                SBITS_SRCBLEND_SRC_ALPHA | SBITS_DSTBLEND_ONE_MINUS_SRC_ALPHA;
+            program_t fill = p;
+            shader_t lines = s;
+            lines.remapto = &lines; lines.uses = lines.numpasses = 1;
+            lines.prog = &fill; lines.flags = SHADER_CULL_FRONT;
+            lines.passes[0].shaderbits = linebits;
+            fill.name = "defaultfill"; fill.pipelines = NULL;
+            fill.sourcelinearblend = fill.sourcecutoutcoverage = false;
+            assert(!VKBE_WarmSourceMaterial(&lines, 0, SHADER_CULL_FLIP, true));
+            shader_draw_fill_trans = &lines;
+            assert(VKBE_WarmSourceMaterial(&lines, 0, SHADER_CULL_FLIP, true) == 1);
+            assert(BE_FindPipeline(&fill, SHADER_CULL_BACK, linebits | SBITS_LINES, 0));
+            shader_draw_fill_trans = NULL;
+            free(fill.pipelines);
         }
         {   // The main view's sky faces and the sky's depth mask, not only the captures'.
             unsigned int scanned = 0, before = creates;
@@ -1590,6 +1619,20 @@ int main(void)
             }
         assert(fades == 4);
         puts("PASS: P2574 main-view scrolling fades, no duplicate or reflected expansion");
+        // P2637: both scroll layers can fade in fog. Keep the cap and respect $nofog.
+        for (int i = 0; i < 7; ++i) layer[i].supportedpermutations = PERMUTATION_FOG;
+        material[4].materialnofog = true;
+        vkwarm.count = scanned = fades = 0;
+        memset(vkwarm_hash, 0, sizeof(vkwarm_hash));
+        VKBE_WarmVisibleMaterials(target,0,true,true,0,false,&scanned);
+        for (unsigned int j = 0; j < vkwarm.count; ++j)
+            if ((jobs[j].bits & SBITS_BLEND_BITS) == (SBITS_SRCBLEND_SRC_ALPHA | SBITS_DSTBLEND_ONE_MINUS_SRC_ALPHA)) {
+                assert(jobs[j].perm == (target | (jobs[j].p == &layer[3] ? 0 : PERMUTATION_FOG)));
+                assert(jobs[j].flags == SHADER_CULL_FRONT);
+                ++fades;
+            }
+        assert(fades == 4);
+        puts("PASS: P2637 fogged and no-fog fades, glow depth override and mirrored line keys");
     }
     {   // P2503: a masked prop's sun caster -- its depth override, clamped, in the sun atlas -- when the sun casts
         struct vk_warmjob jobs[VK_WARM_JOBS] = {{0}};

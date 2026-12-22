@@ -5371,22 +5371,28 @@ static unsigned int VKBE_PaneBits(const program_t *p, unsigned int bits)
 
 static int VKBE_WarmSourceMaterial(const shader_t *s, unsigned int target, unsigned int flip, qboolean fog)
 {
+	extern shader_t *shader_draw_fill_trans;
 	program_t *p;
 	unsigned int flags, bits, perm;
 	int queued;
-	qboolean prop;
+	qboolean prop, unlit;
 	if (!s || !s->uses || s->remapto != s || !s->numpasses || !s->defaulttextures || s->wireframe)
 		return 0;
 	p = s->prog ? s->prog : s->passes[0].prog;
 	if (!p || !p->name || !p->stockvkprogram)
 		return 0;
+	// P2637: CSQC scene lines use fill_trans too, including in both water views.
+	if (s == shader_draw_fill_trans && !strcmp(p->name, "defaultfill"))
+		return VKBE_WarmSourcePipeline(p, BE_PipelineFlags(s->flags, flip),
+			BE_PipelineBlend(s->passes[0].shaderbits) | SBITS_LINES, 0, target, false);
 	prop = VKBE_SourceSunProgramIs(p->name, "vmt/vertexlit");
+	unlit = VKBE_SourceSunProgramIs(p->name, "vmt/unlit");
 	// P2576: the world batch scan stops at BLEND, before ADDITIVE. Include
 	// lightmapped additive faces in the material walk for both water views.
 	// P2610: the same gap leaves additive emissive faces to compile in play.
 	if (!prop && !(((s->flags & SHADER_POLYGONOFFSET) || s->sort == SHADER_SORT_ADDITIVE) && VKBE_SourceSunProgramIs(p->name, "vmt/lightmapped")) &&
 		!(s->sort == SHADER_SORT_ADDITIVE && VKBE_SourceSunProgramIs(p->name, "vmt/emissive")) &&
-		!VKBE_SourceSunProgramIs(p->name, "vmt/unlit") && !VKBE_SourceSunProgramIs(p->name, "vmt/refract") &&
+		!unlit && !VKBE_SourceSunProgramIs(p->name, "vmt/refract") &&
 		!VKBE_SourceSunProgramIs(p->name, "vmt/refractanim") && // P2573: Fairy's waterfalls in the scene and captures
 		// P2580: grass skins can outlive the map. Only predict an active cell's
 		// own skin, not a previous use of the same *detail/N model slot.
@@ -5407,13 +5413,20 @@ static int VKBE_WarmSourceMaterial(const shader_t *s, unsigned int target, unsig
 		queued += VKBE_WarmSourcePipeline(p, flags, bits & ~SBITS_MISC_DEPTHWRITE, perm, target, false);
 	// FTESurf Patch 2479: light glows (sprites/light_glow02_add_noz on surf_tendies and surf_hallow) draw their
 	// additive unlit material with the additive blend forced (BEF_FORCEADDITIVE), in the main view and in water's views.
-	if (VKBE_SourceSunProgramIs(p->name, "vmt/unlit") && (bits & SBITS_DSTBLEND_BITS) == SBITS_DSTBLEND_ONE)
-		queued += VKBE_WarmSourcePipeline(p, flags, (bits & ~(SBITS_MISC_DEPTHWRITE | SBITS_BLEND_BITS | SBITS_ATEST_BITS)) |
-			SBITS_SRCBLEND_SRC_ALPHA | SBITS_DSTBLEND_ONE, perm, target, true);
+	if (unlit && (bits & SBITS_DSTBLEND_BITS) == SBITS_DSTBLEND_ONE)
+	{
+		unsigned int add = (bits & ~(SBITS_MISC_DEPTHWRITE | SBITS_BLEND_BITS | SBITS_ATEST_BITS)) |
+			SBITS_SRCBLEND_SRC_ALPHA | SBITS_DSTBLEND_ONE;
+		queued += VKBE_WarmSourcePipeline(p, flags, add, perm, target, true);
+		// P2637: cl_sprites can also force DRAWFLAG_NODEPTHTEST on vertex-coloured glows.
+		if (strstr(p->name, "#VERTEXCOL") && !(add & SBITS_MISC_NODEPTHTEST))
+			queued += VKBE_WarmSourcePipeline(p, flags, add | SBITS_MISC_NODEPTHTEST, perm, target, true);
+	}
 	// FTESurf Patch 2564: foliage cards and tinted props also fade without VC or a
-	// colour stream, including in water. Don't multiply bump/env variants by every view.
-	if ((prop || (p->sourcecutoutcoverage && VKBE_SourceSunProgramIs(p->name, "vmt/unlit"))) &&
-		!perm && (bits & SBITS_MISC_DEPTHWRITE) && !(bits & SBITS_BLEND_BITS))
+	// colour stream, including in water. P2637: fog is not an extra texture on a
+	// masked card. Keep it for the fade, without multiplying bump/env variants.
+	if (((prop && !perm) || (unlit && p->sourcecutoutcoverage && !(perm & ~PERMUTATION_FOG))) &&
+		(bits & SBITS_MISC_DEPTHWRITE) && !(bits & SBITS_BLEND_BITS))
 	{
 		unsigned int fade = (bits & ~(SBITS_MISC_DEPTHWRITE | SBITS_ATEST_BITS)) |
 			SBITS_SRCBLEND_SRC_ALPHA | SBITS_DSTBLEND_ONE_MINUS_SRC_ALPHA;
@@ -5707,7 +5720,11 @@ static void VKBE_WarmVisibleMaterials(unsigned int target, unsigned int flip, qb
 				{
 					unsigned int fade = (bits & ~(SBITS_MISC_DEPTHWRITE | SBITS_ATEST_BITS)) |
 						SBITS_SRCBLEND_SRC_ALPHA | SBITS_DSTBLEND_ONE_MINUS_SRC_ALPHA;
-					if (VKBE_WarmSourcePipeline(p, BE_PipelineFlags(s->flags, flip), fade, 0, target, true) > 0)
+					// P2637: a fade changes blend/depth state, not the material's fog or textures.
+					unsigned int perm = VKBE_TexturePermutations(s->defaulttextures);
+					if (fogged && !s->materialnofog)
+						perm |= PERMUTATION_FOG;
+					if (VKBE_WarmSourcePipeline(p, BE_PipelineFlags(s->flags, flip), fade, perm, target, true) > 0)
 						scrollkeys++;
 				}
 			}

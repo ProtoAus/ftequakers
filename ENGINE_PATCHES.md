@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2637 — Prepare the first-use draws on bhop_canals (Vulkan client and OpenGL route list)
+
+**Problem.** On the 162.18 s replay Vulkan compiled five pipelines during play. Two transparent draws at about 19 and 60 s accounted for most of the time. A masked card's fade excluded fogged materials and the scrolling two-layer fade always predicted a clear view. Water views also missed lines with both winding orders and a glow with the depth test off. On OpenGL the instanced fogged prop variant was in the general map list, but the route list could consume the time available first.
+
+**Change.** Keep fog on simple masked fades and use the scrolling material's texture and fog bits for its fade. Prepare the line mode of fill_trans and the depth override of additive vertex-coloured glows, using the current view and existing queue, caps and deadline. Move `230 vmt/vertexlit` up in priority by including it in the Canals OpenGL route list. No map-name test in the renderer, draw changes or new settings.
+
+**Verified.** Linux RTX 2080 SUPER, empty driver and Vulkan caches, fog, 4x MSAA, shadows off, 1280x720. Normal speed: five draw-time builds (27.09 ms) to zero; 1,015 to 1,025 queued, no warm errors or draw waits. Separate 4x trace matched all five former misses to actual warm hits. OpenGL 4x: the route list compiled one more program variant; one in-play compile (49.87 ms) to zero. All 20 test_vk scripts and route seed checks passed. Not hitch-free: three frames over 16 ms at normal speed after the change (max 21.19 ms), with major page faults around the last turn. Accelerated runs also saw server spikes. Windows not tested.
+
 ## Patch 2641 — The rocket launcher as an account gift, item 21 (game + surfd)
 
 **Problem.** Lex wants to hand the P2635 rocket launcher out from the admin panel. Item ids stop at 20: an old lobby's Inv_SVApply refuses any id past 20 and any list longer than 20 (so it would drop a player's whole inventory), and the csprogs refuse a rewards word past 131071.
