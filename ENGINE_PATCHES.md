@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2606 — How we check a run (website only)
+
+**Problem.** The page described replay checks without showing players what the server has to reproduce.
+
+**Change.** Label the two timing zones in the surf_rise screenshot. Let players scrub six seconds of the existing public surf_utopia run and compare height with horizontal speed. Keep the explanation and report link usable without the graph. No engine or verification changes.
+
+**Verified.** Local Chromium at 320–1440 px: keyboard, pointer and emulated touch. At 48 seconds the recording shows a 1,945-unit climb from 45.60 and a speed drop from 3,539 to 2,685. Checked the previous text-only page, missing recording and disabled scripts. Navigation, focused copy/brand and release-library checks passed. Unrelated homepage download and board title assertions still fail. No live publication.
+
 ## Patch 2604 — Greatriver's grenade switch dispenses a baseball (server QC only)
 
 **Problem.** Lex, 22 Dec: can the grenade switch dispense a baseball? The map does have a weapon_hegrenade named weapon. The generic weapon handler turned it into a static pickup above the switch and removed it before temp1 could capture it. Pressing nadeone sent ForceSpawn to deagle1 with no member to copy.
