@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2617 — Wait for the menu to refresh the map browser (menu QC only)
+
+**Problem.** The menu polled the directory every minute during play. A new list could trigger a full browser rebuild from the HTTP completion callback, even after the menu closed. The engine runs the callback on its command timer, so the hitch showed up under input, not networking or Vulkan.
+
+**Change.** Keep catalogue deadlines ticking. During connected play with the menu hidden, defer directory, map media and GoldSrc requests, processing of bounded replies, validation slices and queued map-size checks. Resume on opening the menu or disconnecting. Keep forced join checks, downloads and zones independent. Write validated directory rows with `buf_writefile`. No engine, server or client QC changes.
+
+**Verified.** Linux, same client and server QC, delayed loopback list of 2,193 rows delivered after menu close. Worst frame in the targeted 2.9 s window: Vulkan 243.17 to 6.16 ms; OpenGL 224.49 to 26.20 ms (remaining spike 25.45 ms graphics). The work moved: reopening still took 239/256 ms. Selected map and cache bytes matched. The next poll due at 60 s waited for reopen. Native multi-frame test covered timeout, late and rejected replies, dependency fetch and pause/resume. All three programs compiled without warnings. Not an FPS claim or a physical-display test.
+
 ## Patch 2616 — Shared replay controls and Trick Surf HUD (client QC only)
 
 **Problem.** Trick Surf had a separate strip at the bottom with no speed slider or clickable timeline. Its next target was lost among the other readouts and even a single record took up a six-row board.
