@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2627 — A red top-left line when the weapon or body you take out has no model (client QC only)
+
+**Problem.** Lex, 22 Dec: "warn people when they don't have a weapon/player model that they try to spawn in the top left in red, like the asset missing thing on tab." A knife or gun whose game was missing drew nothing and a chosen Quake body without Quake fell back to Ragdoll Man, each with only a console line; P2282's reason showed only with TAB held.
+
+**Change.** cl_assetnote.qc AN_SpawnDraw (from the HUD's second layer in cl_main.qc): a change of the weapon you hold (knife, USP, Scout, Glock; your own stats, cl_viewweapon on) or of the body key (cl_ragdoll_player, qp_checked, Beta House) schedules AN_SpawnCheck 1.5 s later. It reruns AN_Knife/AN_Gun/AN_Body for that item alone, rechecks each second while a mount is still AN_PENDING (6 tries), adds Quake-chosen-but-Ragdoll-Man (qp_checked 1 with qp_ragman), and draws one red line top left for 8 s, e.g. "Your USP needs Counter-Strike: Source, which is not installed". Same text at most once a minute; hidden under TAB's own list; hud_assets 0 turns it off. Forces TAB's list to refresh (an_next) since it shares AN_*'s arrays.
+
+**Verified.** Linux 0.2.5 client without Steam, cl_ragdoll_player 1, cfg/test/p2627missing.cfg, fteqcc 0 warnings: the Quake body, USP and knife lines printed, and the screenshot shows the USP line top left in red. Control build: none. Not seen with a game installed but failing to mount (AN_UNLOADED) or a CS:GO Legacy row.
+
 ## Patch 2625 — Drag the F3 report window by its title bar (client QC only)
 
 **Problem.** Lex, 22 Dec: "f3 window is not moveable, this UI menu isn't movable." Report_Draw always centred the panel (868x540 at 720p).
