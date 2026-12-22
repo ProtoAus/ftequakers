@@ -291,6 +291,8 @@ static cvar_t fs_portal_mounts = CVARFD("fs_portal_mounts", "0", CVAR_NOSET|CVAR
 #ifndef SERVERONLY
 static cvar_t fs_legacy_viewmodels = CVARFD("fs_legacy_viewmodels", "0", CVAR_NOSET|CVAR_NOSAVE|CVAR_NOTFROMSERVER, "Installed CS:GO Legacy viewmodel aliases ready (local session only).");
 static cvar_t fs_css_weapon_assets = CVARFD("fs_css_weapon_assets", "0", CVAR_NOSET|CVAR_NOSAVE|CVAR_NOTFROMSERVER, "Installed Counter-Strike: Source viewmodel mount: 0 not requested, 1 mounted, -1 unavailable. Session only.");
+static cvar_t fs_rocket_assets = CVARFD("fs_rocket_assets", "0", CVAR_NOSET|CVAR_NOSAVE|CVAR_NOTFROMSERVER, "Rocket launcher assets from installed Steam games, this session: 0 not requested, -1 none found, else bits 1 Quake, 2 Quake remaster, 4 Team Fortress 2.");
+static double fs_rocket_assets_retry[2];
 static const char fs_knife_texture_alias[] = "materials/ftesurf/knife_legacy_t.vtf";
 static cvar_t fs_knife_texture = CVARFD("fs_knife_texture", "0", CVAR_NOSET|CVAR_NOSAVE|CVAR_NOTFROMSERVER, "Engine-maintained readiness of the private installed Legacy Original-knife texture. No caller path or downloaded asset.");
 #endif
@@ -11175,6 +11177,95 @@ static qboolean FS_Addon_MountQuakePlayer(const char *syspath)
 	}
 	return true;
 }
+
+#ifndef SERVERONLY
+// The rocket launcher's own files from the player's Steam Quake, renamed into
+// progs/wos_rl/<q1|qr>/ and sound/wos_rl/<q1|qr>/ so nothing else in either pak is reachable.
+static const char *FS_Addon_RocketAsset(const char *name, const char *const (*paths)[2], size_t count)
+{
+	size_t i;
+	for (i = 0; i < count; i++)
+		if (!Q_strcasecmp(name, paths[i][0]))
+			return paths[i][1];
+	return NULL;
+}
+static const char *FS_Addon_RocketQ1Name(const char *name)
+{
+	static const char *const paths[][2] = {
+		{"progs/v_rock2.mdl", "progs/wos_rl/q1/v_rock2.mdl"},
+		{"progs/missile.mdl", "progs/wos_rl/q1/missile.mdl"},
+		{"progs/s_explod.spr", "progs/wos_rl/q1/s_explod.spr"},
+		{"sound/weapons/sgun1.wav", "sound/wos_rl/q1/sgun1.wav"},
+		{"sound/weapons/r_exp3.wav", "sound/wos_rl/q1/r_exp3.wav"},
+	};
+	return FS_Addon_RocketAsset(name, paths, countof(paths));
+}
+static const char *FS_Addon_RocketQRName(const char *name)
+{
+	static const char *const paths[][2] = {
+		{"progs/v_rock2.md5mesh", "progs/wos_rl/qr/v_rock2.md5mesh"},
+		{"progs/v_rock2.md5anim", "progs/wos_rl/qr/v_rock2.md5anim"},
+		{"progs/v_rock2_00_00.lmp", "progs/wos_rl/qr/v_rock2_00_00.lmp"},
+		{"progs/missile.md5mesh", "progs/wos_rl/qr/missile.md5mesh"},
+		{"progs/missile.md5anim", "progs/wos_rl/qr/missile.md5anim"},
+		{"progs/missile_00_00.lmp", "progs/wos_rl/qr/missile_00_00.lmp"},
+		{"progs/s_explod.spr", "progs/wos_rl/qr/s_explod.spr"},
+		{"sound/weapons/sgun1.wav", "sound/wos_rl/qr/sgun1.wav"},
+		{"sound/weapons/r_exp3.wav", "sound/wos_rl/qr/r_exp3.wav"},
+	};
+	return FS_Addon_RocketAsset(name, paths, countof(paths));
+}
+
+// One pak, its allowlist, and the file that proves the set is there. True when mounted (now or before).
+static qboolean FS_Addon_MountRocketPak(const char *purepath, const char *syspath, const char *(*assetname)(const char *), const char *proof)
+{
+	searchpath_t *s, *oldpaths = NULL;
+	searchpathfuncs_t *pak;
+	vfsfile_t *file;
+	flocation_t loc;
+
+	for (s = com_searchpaths; s; s = s->next)
+		if (!strcmp(s->purepath, purepath))
+			return true;
+	file = VFSOS_Open(syspath, "rb");
+	if (!file)
+		return false;
+	pak = FSPAK_LoadAssets(file, purepath, assetname);
+	if (!pak)
+	{
+		VFS_CLOSE(file);
+		return false;
+	}
+	if (!pak->FindFile(pak, &loc, proof, NULL))
+	{
+		pak->ClosePath(pak);
+		return false;
+	}
+	FS_AddPathHandleOrigin(&oldpaths, purepath, syspath, pak, "",
+		SPF_ADDON|SPF_COPYPROTECTED|SPF_PRIVATE|SPF_UNTRUSTED, 0, FSORIGIN_OSFILE, 0, 0, syspath, "");
+	return true;
+}
+
+// Bits: 1 Quake (id1 PAK0), 2 the remaster (rerelease/id1/pak0).
+static int FS_Addon_MountRocketQuake(void)
+{
+	static const char *const q1paks[] = {"PAK0.PAK", "pak0.pak"};
+	char dir[MAX_OSPATH], path[MAX_OSPATH];
+	int found = 0;
+	size_t i;
+
+	for (i = 0; i < countof(q1paks) && !(found & 1); i++)
+		if (Sys_SteamHasFile(dir, sizeof(dir), "Quake/id1", q1paks[i]) &&
+		    Q_snprintfz(path, sizeof(path), "%s/%s", dir, q1paks[i]) < sizeof(path) &&
+		    FS_Addon_MountRocketPak("quake-rocket", path, FS_Addon_RocketQ1Name, "progs/wos_rl/q1/v_rock2.mdl"))
+			found |= 1;
+	if (Sys_SteamHasFile(dir, sizeof(dir), "Quake/rerelease/id1", "pak0.pak") &&
+	    Q_snprintfz(path, sizeof(path), "%s/pak0.pak", dir) < sizeof(path) &&
+	    FS_Addon_MountRocketPak("quake-rocket-remaster", path, FS_Addon_RocketQRName, "progs/wos_rl/qr/v_rock2.md5mesh"))
+		found |= 2;
+	return found;
+}
+#endif
 #endif
 
 static void FS_Addon_MountEpisode(const char *momentum, const char *bundled, char *spec, char *installed)
@@ -12058,6 +12149,8 @@ static void FS_SessionMounts_Forget(void)
 #ifndef SERVERONLY
 	fs_css_weapon_assets_retry = 0;
 	Cvar_ForceSet(&fs_css_weapon_assets, "0");
+	fs_rocket_assets_retry[0] = fs_rocket_assets_retry[1] = 0;
+	Cvar_ForceSet(&fs_rocket_assets, "0");
 	Cvar_ForceSet(&fs_legacy_viewmodels, "0");
 	Cvar_ForceSet(&fs_knife_texture, "0");
 #endif
@@ -14378,6 +14471,65 @@ static void FS_CSSWeaponMount_f(void)
 	Con_Printf(mounted ? "fs_css_weapon_mount: CS:S assets ready (session only)\n" :
 		"fs_css_weapon_mount: installed Counter-Strike: Source assets not found\n");
 }
+
+// The rocket launcher's models and sounds, fixed to the installed Steam games (as fs_css_weapon_mount):
+// no arguments, no saved mount, never a server's choice, nothing on a pure server. fs_rocket_mount: Quake
+// and its remaster (two pak allowlists); fs_rocket_tf2_mount: TF2's misc/texture/sound packs whole, at the
+// lowest priority as fs_portal_mount's, asked for only when TF2's look is chosen (a large pack directory).
+static void FS_RocketMount_f(void)
+{
+	char path[MAX_OSPATH];
+	qboolean tf2 = !strcmp(Cmd_Argv(0), "fs_rocket_tf2_mount");
+	int found = fs_rocket_assets.ival > 0 ? fs_rocket_assets.ival : 0, want = tf2 ? 4 : 3;
+	double now;
+
+	if (Cmd_Argc() != 1)
+	{
+		Con_Printf("%s: takes no arguments\n", Cmd_Argv(0));
+		return;
+	}
+	if (fs_puremode >= 2)
+	{
+		if (!found)
+			Cvar_ForceSet(&fs_rocket_assets, "-1");
+		Con_Printf("%s: not available on a pure server\n", Cmd_Argv(0));
+		return;
+	}
+	now = Sys_DoubleTime();
+	if (Cmd_IsInsecure() && now < fs_rocket_assets_retry[tf2])
+		return;
+	fs_rocket_assets_retry[tf2] = now + 30;
+	if (fs_thread_mutex && !Sys_LockMutex(fs_thread_mutex))
+		return;
+	found &= ~want;
+	if (!tf2)
+	{
+#ifdef PACKAGE_Q1PAK
+		found |= FS_Addon_MountRocketQuake();
+#endif
+	}
+	else if (Sys_SteamHasFile(path, sizeof(path), "Team Fortress 2/tf", "tf2_misc_dir.vpk") &&
+	         FS_Addon_MountSourcePack("steam:Team Fortress 2/tf", path, "tf2_misc_dir.vpk"))
+	{
+		FS_Addon_MountSourcePack("steam:Team Fortress 2/tf", path, "tf2_textures_dir.vpk");
+		FS_Addon_MountSourcePack("steam:Team Fortress 2/tf", path, "tf2_sound_misc_dir.vpk");
+		found |= 4;
+	}
+	if (fs_thread_mutex)
+		Sys_UnlockMutex(fs_thread_mutex);
+	if (found & 1 && !FS_FLocateFile("progs/wos_rl/q1/v_rock2.mdl", FSLF_IFFOUND, NULL))
+		found &= ~1;
+	if (found & 2 && !FS_FLocateFile("progs/wos_rl/qr/v_rock2.md5mesh", FSLF_IFFOUND, NULL))
+		found &= ~2;
+	if (found & 4 && !FS_FLocateFile("models/weapons/v_models/v_rocketlauncher_soldier.mdl", FSLF_IFFOUND, NULL))
+		found &= ~4;
+	Cvar_ForceSet(&fs_rocket_assets, found ? va("%d", found) : "-1");
+	if (tf2)
+		Con_Printf("%s: Team Fortress 2 %s (session only)\n", Cmd_Argv(0), (found & 4) ? "ready" : "not installed");
+	else
+		Con_Printf("%s: Quake %s, Quake remaster %s (session only)\n", Cmd_Argv(0),
+			(found & 1) ? "ready" : "not installed", (found & 2) ? "ready" : "not installed");
+}
 #endif
 
 static void FS_Unload_f(void)
@@ -14746,6 +14898,9 @@ void COM_InitFilesystem (void)
 	Cmd_AddCommandD("fs_portal2_mount", FS_PortalMount_f, "Mount installed Portal 2 weapon assets for this session.");
 	Cmd_AddCommandD("fs_css_weapon_mount", FS_CSSWeaponMount_f, "Request the installed Steam CS:S asset pack for this session. No paths/arguments, downloads, or saved mounts.");
 	Cvar_Register(&fs_css_weapon_assets, "Filesystem");
+	Cmd_AddCommandD("fs_rocket_mount", FS_RocketMount_f, "Mount the rocket launcher's models and sounds from installed Steam Quake and its remaster for this session. No arguments or saved mounts.");
+	Cmd_AddCommandD("fs_rocket_tf2_mount", FS_RocketMount_f, "Mount installed Team Fortress 2's packs for the rocket launcher's TF2 look, this session. No arguments or saved mounts.");
+	Cvar_Register(&fs_rocket_assets, "Filesystem");
 #endif
 	Cmd_AddCommandD("fs_unload",  FS_Unload_f,  "Remove a game you added with fs_load. Use: <game>.");
 	Cmd_AddCommandD("fs_loadlist",FS_LoadList_f, "List the games you added with fs_load.");
