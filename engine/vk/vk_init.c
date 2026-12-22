@@ -2695,7 +2695,7 @@ void	VK_R_DeInit					(void)
 }
 
 /*FTESurf Patch 2203: r_taa on Vulkan, GL's Patch 2183 (gl_rmain.c R_TAA_*: read its comment). The same Halton jitter,
-  the same matrices from the unjittered camera, the same resets and the same shader (shaders/vulkan/sys/taa.h), with:
+  the same matrices from the unjittered camera, the same resets and the same shader (shaders/vulkan/ftesurf_taa.glsl), with:
   - the pass drawn into rt/$taa0/1 through VKBE_RT2D_BindTexture (GL: an FBO around them);
   - the scene target's own depth read in place (DEPTH_STENCIL_READ_ONLY_OPTIMAL around the pass) rather than a resolved
     copy; with vid_multisample ftesurf_taa_ms reads the multisampled depth's sample 0 (GL resolves depth by a blit);
@@ -2708,6 +2708,7 @@ static struct
 	float jx, jy;				//this frame's offset, in clip units
 	double curpv[16];			//this view's unjittered projection * view
 	double curpvfar[16];		//and with the view's translation removed: a point infinitely far away
+	float vmdepth;				//viewmodel depth limit of the captured view
 	float fardepth;				//window depth 1024 units ahead (the far answer is tried beyond it)
 	double prevpvfar[16];
 	qboolean curpvset;
@@ -2720,6 +2721,7 @@ static struct
 	const model_t *world;
 	qboolean valid;
 	unsigned int seq, parity;
+	shader_t *shader[2][2];		//single/MS depth, then which history target to write
 	struct vk_rendertarg out;	//the output texture, as the source of the post-processing after it
 } vktaa;
 static void VK_TAA_MatMul(const double *a, const double *b, double *out)
@@ -2784,6 +2786,7 @@ static void VK_TAA_SetupView(void)
 		v[i] = r_refdef.m_view[i];
 	}
 	VK_TAA_MatMul(p, v, vktaa.curpv);
+	vktaa.vmdepth = R_ViewmodelDepthLimit(r_refdef.m_projection_view);	//FTESurf Patch 2591: after the depth squeeze, as on GL
 	{	//the window depth of a point 1024 units ahead, by this projection (ftetransform keeps GL's window depth)
 		double cz = p[10] * -1024.0 + p[14], cw = p[11] * -1024.0 + p[15];
 		vktaa.fardepth = (cw > 0) ? 0.5 * (cz / cw) + 0.5 : 2;
@@ -2816,6 +2819,30 @@ static void VK_TAA_DepthLayout(struct vk_rendertarg *rt, qboolean read)
 	vkEndCommandBuffer(cbuf);
 	VK_Submit_Work(cbuf, VK_NULL_HANDLE, 0, VK_NULL_HANDLE, VK_NULL_HANDLE, NULL, NULL);
 }
+// R_RegisterShader takes a reference even on a hit. As on GL, keep one per
+// variant until the shader registry goes away, not one per frame.
+static shader_t *VK_TAA_Shader(qboolean ms, unsigned int parity)
+{
+	shader_t **slot = &vktaa.shader[ms][parity];
+	if (!*slot)
+		*slot = R_RegisterShader(va(ms ? "fte_taams%u" : "fte_taa%u", parity), SUF_NONE, va(
+			"{\n"
+				"program %s\n"
+				"affine\n"
+				"{\n"
+					"map $sourcecolour\n"
+					"nodepthtest\n"
+				"}\n"
+				"{\n"
+					"map $sourcedepth\n"
+				"}\n"
+				"{\n"
+					"map $rt:rt/$taa%u\n"
+				"}\n"
+			"}\n", ms ? "ftesurf_taa_ms" : "ftesurf_taa", !parity));
+	return *slot;
+}
+
 //the pass: right after the scene target ends, before any other post-processing. Returns the blended frame's target.
 static struct vk_rendertarg *VK_TAA_Pass(struct vk_rendertarg *scene)
 {
@@ -2835,21 +2862,7 @@ static struct vk_rendertarg *VK_TAA_Pass(struct vk_rendertarg *scene)
 	//both targets first: the shader maps the other one by name
 	R2D_RT_Configure(parity ? "rt/$taa0" : "rt/$taa1", w, h, PTI_RGBA16F, RT_IMAGEFLAGS);
 	out = R2D_RT_Configure(parity ? "rt/$taa1" : "rt/$taa0", w, h, PTI_RGBA16F, RT_IMAGEFLAGS);
-	sh = R_RegisterShader(va(ms ? "fte_taams%u" : "fte_taa%u", parity), SUF_NONE, va(
-		"{\n"
-			"program %s\n"
-			"affine\n"
-			"{\n"
-				"map $sourcecolour\n"
-				"nodepthtest\n"
-			"}\n"
-			"{\n"
-				"map $sourcedepth\n"
-			"}\n"
-			"{\n"
-				"map $rt:rt/$taa%u\n"
-			"}\n"
-		"}\n", ms ? "ftesurf_taa_ms" : "ftesurf_taa", !parity));
+	sh = VK_TAA_Shader(ms, parity);
 	if (!TEXVALID(out) || !out->vkimage || !sh || !sh->prog)
 		return scene;
 	VectorSubtract(r_refdef.vieworg, vktaa.prevorg, moved);
@@ -2876,7 +2889,7 @@ static struct vk_rendertarg *VK_TAA_Pass(struct vk_rendertarg *scene)
 	else
 		reset = true;
 	params[0] = reset ? 1 : bound(0.02, r_taa_blend.value, 1);
-	params[1] = 0.3333;	//GL's viewmodel depth range: window depth 0..1/3
+	params[1] = vktaa.vmdepth;
 	params[2] = vktaa.fardepth;
 	params[3] = max(0, r_taa_motion.value);
 	Vector4Set(size, w, h, 0, 0);
@@ -3161,7 +3174,7 @@ static void VK_Shutdown_PostProc(void)
 	vkfsr_easu = vkfsr_rcas = NULL;	//FTESurf Patch 2371
 	vk.scenepp_waterwarp = NULL;
 	vk.scenepp_antialias = NULL;
-	vktaa.valid = false;	//FTESurf Patch 2203: rt/$taa0/1 go with the textures
+	memset(&vktaa, 0, sizeof(vktaa));	//rt/$taa0/1 and the resolve shaders go with the registry
 	memset(&speedblur, 0, sizeof(speedblur));
 	vkspeedblur_shader[0] = vkspeedblur_shader[1] = NULL;
 	if (vk_sourceoverlay_shader)

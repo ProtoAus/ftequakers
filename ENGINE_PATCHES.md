@@ -32,6 +32,14 @@
 
 **Verified.** The release dedicated Linux engine and a separate socket client played each short drill to completion from rest. Fish advanced through the booster and restarted; moving by setpos interrupted it. The menu listed only three builds with Show all off. Isolated ARM lobby spawns also passed on all three, normal surf_dune (60 zones) and Battle Surf (P2593). Full 19-step Fish playthrough and official rules parity are not established.
 
+## Patch 2591 — Keep the weapon with the camera in Vulkan TAA (client)
+
+**Problem.** Turning with temporal anti-aliasing moved the previous image of the hands and weapon with the scenery. Vulkan scales the viewmodel's clip depth before mapping it to window depth, so the weapon is above the old 1/3 cutoff. The resolve also registered a shader every frame. Even a registry hit takes another reference.
+
+**Change.** Capture the squeezed projection's depth limit with the camera, as OpenGL does. Reuse the resolve shader for each depth sampler and history target, and forget those references when the renderer frees the registry. No change to the projection, jitter, defaults or shader code.
+
+**Verified.** Linux Vulkan, turning in place with `r_taa_debug 2` at 1280x720, 4x MSAA: the weapon region had 0 stationary pixels before, 16,797 after, 16,878 on OpenGL. Hiding the weapon gave 0 on both, with motion still visible on the world. All 19 Vulkan scripts passed. `test_vk_taa_viewmodel.py` also passed with ASan/UBSan: finite and infinite far planes, both depth samplers, four registrations in 10,000 alternating requests and four fresh registrations after reset. MinGW compiled vk_init.c; no Windows runtime test.
+
 ## Patch 2590 — Skip cleared frustum bits in the Source world walk (HL2 client plugin)
 
 **Problem.** Each node still scanned the full list of plane numbers whenever any plane remained. In a sample of 6,068,244 nonempty masks, 1,952,074 had only one bit set.
