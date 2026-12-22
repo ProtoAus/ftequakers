@@ -40,6 +40,14 @@
 
 **Verified.** Linux, Canals at 1080p 4x. A fixed cable-heavy view with two captures per setting, including ropes off, matched within one channel level at 13,991 stable rope pixels on Vulkan and 13,774 on OpenGL. Also checked Vulkan with the builtin absent. Three interleaved four-second windows per path, Vulkan without function profiling: median client QC time 0.80 to 0.73 ms and median of window-average FPS 244 to 251. A moving replay was noisy; its worst 28.10 ms frame spent 25.29 ms waiting for an image. No general FPS or hitch claim. GCC and Clang ASan/UBSan checked geometry, colour, UVs, indices, strides, batch splits and invalid inputs. Standalone QC VM: 22,448 candidate checks, no visible span lost. All three VMs built without warnings. MinGW client object compiled; no Windows runtime test.
 
+## Patch 2600 — Trick Surf catalogues and personal practice (server and client QC)
+
+**Problem.** P2592 knew three introductory drills and Fish. There was no way to choose another route, follow a long sequence in the HUD, or see a personal finish again.
+
+**Change.** Import operator-supplied trick.surf sequences against three exact BSPs. Resolve named brushes, keep order, repeats, scoped passthrough and launch caps. No map edits or remote calls in the movement loop. The server checks the map and pack, binds actual triggers, counts fresh contacts per player, and records only unranked practice. Search and filter six rows at a time; choose, retry, follow the marker and see split progress. Store favourites, finishes, time and speed by verified lobby binding or local listen player. Missing packs retain the starter set; a wrong digest is not an empty pack. No engine, race protocol or build-number change.
+
+**Verified.** NoDeploy QC clean. The stock client downloaded the new CSQC from a dedicated server; Fish reached 2/19. On Compact forward movement finished #14039 in 3.781 s and the completed filter changed 0 to 1. A separate listen run reloaded a 3.795 s PB and two favourites on process restart. Missing and altered packs exercised separately. Isolated ARM checks bound 685/685, 750/750 and 462/462 brushes for 5,435 / 885 / 614 routes. Dune and Greatriver stayed out of the mode. One unavailable Jungle route (#6031) excluded. This checks bindings and representative routes, not human completion of all 6,934, trick.surf scoring equivalence, or a public leaderboard.
+
 ## Patch 2599 — Greatriver switches in Battle and Bomb Surf (server QC only)
 
 **Problem.** Lex, 22 Dec: let F, swings and baseballs press the buttons without opening the jail doors directly or skipping the puzzle. Some switches lack Use Activates or Damage Activates. An ordinary use trace also misses grate brushes, including Bridge1. The final bridge switch locks itself, Bridge2 and Bridge3 before their top callbacks; a locked callback could leave the button going up forever.
