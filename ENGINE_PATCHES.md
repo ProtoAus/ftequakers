@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2629 — Story chapter 1 shows the stick and bat it grants (menu QC only)
+
+**Problem.** Lex, 22 Dec: "give the spraycans based on story completion, everyone has them all I think?" They already are: surfd inventory.py STORY grants chapter N's can when chapter N opens (chapters 2-9: Green .. Rainbow, Beta House at 8), and the live database (read-only, 22 Dec 18:3x UTC) shows 10 of 45 accounts with any can besides the free Red and 3 with all 11. What was wrong is the Story screen: Sty_Reward drew CAN_RED + chapter, so chapter 1 advertised the Red can everyone holds, while it grants the wooden stick and bat on the first medal (P2485).
+
+**Change.** m_story.qc Sty_Reward returns BASEBALL_BAT for story chapter 1 (icon, "Stick and bat on first medal"); m_story_editor.qc labels it "First Story medal, with the wooden stick". No backend change.
+
+**Verified.** fteqcc 0 warnings. The ladder needs the live directory, so the row was not drawn by a rig: lextest.md P2629.
+
 ## Patch 2628 — Profile records: Main + bonuses by default, stages behind a switch (client/menu QC, surfd)
 
 **Problem.** Lex, 22 Dec: "looking at a profile, filter just main and bonues completes as an option, most people don't want to see so many stages, just the important ones." The records list shows every ranked row; stage boards outnumber main and bonus rows.
