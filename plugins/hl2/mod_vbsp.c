@@ -9084,11 +9084,11 @@ overflowed record passed the PVS test from nearly every view (P257's fail-open; 
 for two of ahop_coast's) -- other stages' cliffs drew behind the sky. Source links a displacement to every leaf it
 reaches; this keeps every cluster and real area its box reaches instead. An empty cluster list means "never visible".
 */
-static void VBSP_DispOwnLists(model_t *mod, dispinfo_t *d)
+static void VBSP_DispOwnLists(model_t *mod, dispinfo_t *d, const float *mins, const float *maxs)
 {
 	int *leafs = plugfuncs->Malloc(sizeof(*leafs) * (mod->numleafs + 1)), n, i, c, a;
 	unsigned int k, nc = 0, na = 0;
-	n = VBSP_BoxLeafnums(mod, d->aamin, d->aamax, leafs, mod->numleafs, NULL);
+	n = VBSP_BoxLeafnums(mod, mins, maxs, leafs, mod->numleafs, NULL);
 	d->pvsclusters = plugfuncs->GMalloc(&mod->memgroup, sizeof(*d->pvsclusters) * (n + 1));
 	d->pvsareas = plugfuncs->GMalloc(&mod->memgroup, sizeof(*d->pvsareas) * (n + 1));
 	for (i = 0; i < n; i++)
@@ -16662,9 +16662,19 @@ static qboolean VBSP_LoadModel(model_t *mod, qbyte *mod_base, size_t filelen, ch
 		unsigned int own = 0;
 		for (i = 0; i < prv->numdisplacements; i++)
 		{
-			VBSP_FindTouchedLeafs(mod, &prv->displacements[i].pvs, prv->displacements[i].aamin, prv->displacements[i].aamax);
-			if (prv->displacements[i].pvs.num_leafs == -1)
-				VBSP_DispOwnLists(mod, &prv->displacements[i]), own++;
+			dispinfo_t *d = &prv->displacements[i];
+			vec3_t mins, maxs;
+			int j;
+			//FTESurf Patch 2642: a unit wider than the mesh, as entities link. A flat displacement's box has no thickness and
+			//lies ON a node plane, where BOX_ON_PLANE_SIDE answers one side only: into the solid under it, so never drawn.
+			for (j = 0; j < 3; j++)
+			{
+				mins[j] = d->aamin[j] - 1;
+				maxs[j] = d->aamax[j] + 1;
+			}
+			VBSP_FindTouchedLeafs(mod, &d->pvs, mins, maxs);
+			if (d->pvs.num_leafs == -1)
+				VBSP_DispOwnLists(mod, d, mins, maxs), own++;
 		}
 		if (own)
 			Con_DPrintf("%s: %u of %u displacements reach past pvscache's 32 clusters and carry their own lists (P1626)\n",
