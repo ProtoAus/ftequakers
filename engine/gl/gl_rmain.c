@@ -4049,10 +4049,10 @@ void GLR_RenderView (void)
 	}
 
 	// No off-camera information on remote servers. Never trace a portal, HUD, VR or secondary view.
-	if (rays.world && (r_raytrace.ival <= 0 || r_raytrace_strength.value <= 0 || rays.serial != r_map_serial ||
+	if (rays.world && (!Ray_Enabled() || rays.serial != r_map_serial ||
 		(!cls.demoplayback && cls.netchan.remote_address.type != NA_LOOPBACK)))
 		Ray_Release();
-	if (r_raytrace.ival > 0 && r_raytrace_strength.value > 0 && !scr_disabled_for_loading && !dofbo &&
+	if (Ray_Enabled() && !scr_disabled_for_loading && !dofbo &&
 		(cls.demoplayback || (cls.state == ca_active && cls.netchan.remote_address.type == NA_LOOPBACK)) &&
 		cl.worldmodel && (cl.worldmodel->engineflags & MDLF_SOURCEBSP) && cl.worldmodel->surfaces &&
 		!(r_refdef.flags & RDF_NOWORLDMODEL) && r_refdef.stereomethod == STEREO_OFF && !vid.vr &&

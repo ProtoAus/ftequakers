@@ -1,5 +1,6 @@
 !!ver 130-450
 !!samps scene=0 depth=1 tree=2 albedo=3 baked=4
+!!samps =COMPOSITEGI transport=5
 
 // FTESurf Patch 2589: mirror rays through the static world, not a screen-space march.
 #include "sys/defs.h"
@@ -22,7 +23,7 @@ vec4 readTree(int i)
 int traceRay(vec3 pos, vec3 dir, inout float farT, int end, out vec3 normal, out vec2 bary)
 {
 	vec3 inv = mix(vec3(1e20), 1.0 / dir, greaterThan(abs(dir), vec3(1e-20)));
-	int best = -1, node = 28;
+	int best = -1, node = 191;
 	for (int walk = 0; node < end && walk < 4096; walk++)
 	{
 		vec4 lo = readTree(node), hi = readTree(node+1);
@@ -61,7 +62,7 @@ int traceRay(vec3 pos, vec3 dir, inout float farT, int end, out vec3 normal, out
 	}
 	if (best >= 0)
 		normal = normalize(normal);
-	return node < end ? -1 : best;
+	return node < end ? -2 : best; // exhausted walks are not proof of visibility
 }
 
 vec4 tile(sampler2D atlas, float index, float side, vec2 uv)
@@ -183,6 +184,18 @@ float haze(float distanceFog, vec4 fog, float alpha)
 	return fog.z == 4.0 ? f*f : f;
 }
 
+// P2603: transport is evaluated at one third resolution on each axis.
+// Use the same camera reconstruction and atlas shading as the mirror pass.
+#if defined(TRACEGI) || defined(COMPOSITEGI)
+const float mediumDensity = 0.000105;
+const float mediumRange = 2400.0;
+vec3 viewVector(vec2 uv, vec4 right, vec4 up, vec4 forward)
+{
+	vec2 ndc = uv*2.0-1.0+vec2(right.w,up.w);
+	return forward.xyz+right.xyz*ndc.x+up.xyz*ndc.y;
+}
+#endif
+
 // Source has already baked the diffuse light. Only add the broad specular
 // response and a single scattering sample near the closest point on the
 // visible camera segment. Light colour, cone and attenuation are from the BSP.
@@ -201,6 +214,190 @@ vec3 irradiance(int i, vec3 toLight)
 	return energy/(1.0+energy);
 }
 
+#ifdef TRACEGI
+// Fixed low-discrepancy hemispheres: no previous camera, random frame seed
+// or progressive history to smear a cut. Cosine sampling cancels N.L / pi.
+float rotation(vec2 pixel)
+{
+	return fract(52.982 * fract(dot(pixel,vec2(0.06711056,0.00583715))));
+}
+
+vec3 diffuseBounce(vec3 p, vec3 n, vec4 layoutInfo, float scale, int samples, bool bumps)
+{
+	vec3 tangent = normalize(cross(n,abs(n.z) > 0.9 ? vec3(0,1,0) : vec3(0,0,1)));
+	vec3 bitangent = cross(n,tangent);
+	vec3 sum = vec3(0.0);
+	float angle = 6.2831853*rotation(gl_FragCoord.xy);
+	for (int s=0; s<samples; s++)
+	{
+		float r2 = (float(s)+0.5)/float(samples);
+		float phi = angle + 2.3999632*float(s);
+		vec3 ray = n*sqrt(1.0-r2)+(tangent*cos(phi)+bitangent*sin(phi))*sqrt(r2);
+		vec3 other;
+		vec2 bary;
+		float reach = 1400.0;
+		int hit = traceRay(p,ray,reach,int(layoutInfo.z),other,bary);
+		if (hit < 0)
+			continue;
+		float base = readTree(hit).w;
+		if (base == -1.0)
+			continue;
+		vec3 radiance = base == -2.0 ? sky(ray,layoutInfo.x,vec3(0)) : shade(hit,bary,layoutInfo.xy,scale,bumps);
+		// Limit the extra bounce to nearby surfaces. Source lightmaps already
+		// contain the long-range ambient; don't count it again at every hit.
+		float local = 1.0-smoothstep(96.0,1400.0,reach);
+		sum += min(radiance*radiance,vec3(1.5))*local;
+	}
+	return sum/float(samples);
+}
+
+// Single scattering in a finite homogeneous medium. Stratify in angle around
+// each lamp to concentrate shadow rays where the inverse-square term peaks.
+// Integrate the actual interval in world units, including both transmittances.
+vec3 volumeLight(vec3 eye, vec3 dir, float limit, vec4 options, vec4 layoutInfo, float scale)
+{
+	int end = int(layoutInfo.z);
+	float density = mediumDensity*options.y;
+	int steps = int(options.z*0.5)+2;
+	float jitter = 0.15+0.70*rotation(gl_FragCoord.xy);
+	vec3 sum = vec3(0.0);
+	// Ambient in-scattering: sample the actual radiance arriving from the
+	// walls at stratified distances. A point light baked into them is not
+	// an emitter floating in the room. Uniform directions for isotropic fog.
+	float integral = 1.0-exp(-density*limit);
+	float phi = 6.2831853*rotation(gl_FragCoord.yx);
+	for (int s=0; s<steps; s++)
+	{
+		float u = (float(s)+jitter)/float(steps);
+		float t = -log(1.0-integral*u)/max(density,1e-8);
+		float z = 2.0*fract(0.75487767*float(s)+jitter)-1.0;
+		float r = sqrt(max(0.0,1.0-z*z));
+		vec3 ray = vec3(r*cos(phi),r*sin(phi),z);
+		phi += 2.3999632;
+		float reach = 4096.0;
+		vec3 other;
+		vec2 bary;
+		int hit = traceRay(eye+dir*t,ray,reach,end,other,bary);
+		if (hit < 0 || readTree(hit).w == -1.0)
+			continue;
+		vec3 light = readTree(hit).w == -2.0 ? sky(ray,layoutInfo.x,vec3(0)) : shade(hit,bary,layoutInfo.xy,scale,false);
+		sum += min(light*light,vec3(0.65))*(integral*exp(-density*reach)/float(steps));
+	}
+	vec3 sun = max(readTree(29).xyz,vec3(0.0));
+	for (int k=-1; k<int(options.w); k++)
+	{
+		bool distant = k < 0;
+		vec3 sunDir = readTree(30).xyz;
+		if (distant && (dot(sun,sun) <= 0.0 || dot(sunDir,sunDir) < 0.01))
+			continue;
+		int i = 31+5*k;
+		float visibility = distant ? 1.0 : smoothstep(0.0,0.8,readTree(i+4).x);
+		vec3 source = distant ? normalize(sunDir) : readTree(i+1).xyz-eye;
+		float centre = dot(source,dir);
+		float radius = max(96.0,length(source-centre*dir));
+		float a = atan(-centre/radius), b = atan((limit-centre)/radius);
+		float start = 0.0;
+		for (int s=0; s<steps; s++)
+		{
+			float q = float(s+1)/float(steps);
+			float stop = distant ? q*limit : clamp(centre+radius*tan(mix(a,b,q)),start,limit);
+			float t = mix(start,stop,jitter);
+			float optical = exp(-density*start)-exp(-density*stop);
+			start = stop;
+			vec3 toLight = distant ? source : source-t*dir;
+			float dist = distant ? 0.0 : length(toLight);
+			vec3 ld = distant ? source : toLight/max(dist,0.001);
+			vec3 energy = distant ? sun/(1.0+sun) : irradiance(i,toLight);
+			// Forward-scattering Henyey-Greenstein lobe, g = 0.45.
+			float phase = 0.7975*pow(max(0.3025,1.2025-0.9*dot(ld,dir)),-1.5);
+			// Do not flash the screen on a flight directly through a BSP point
+			// emitter. Soften its near-field core and fade the first few metres.
+			float core = distant ? 1.0 : mix(0.28,1.0,smoothstep(0.0,104.0,dist));
+			float nearFade = smoothstep(12.0,168.0,t);
+			vec3 contribution = energy*(visibility*optical*phase*exp(-density*dist)*nearFade*core);
+			if (max(max(contribution.r,contribution.g),contribution.b) < 0.000002)
+				continue;
+			vec3 other;
+			vec2 bary;
+			float reach = distant ? 65536.0 : dist-0.1;
+			int hit = traceRay(eye+dir*t,ld,reach,end,other,bary);
+			if ((!distant && hit == -1) || (distant && hit >= 0 && readTree(hit).w == -2.0))
+				sum += contribution;
+		}
+	}
+	return sum;
+}
+
+void main()
+{
+	gl_FragColor = vec4(0.0);
+	vec4 options = readTree(28);
+	bool volume = tc.x >= 0.5;
+	vec2 uv = vec2(fract(2.0*tc.x),tc.y);
+	vec4 eye = readTree(0), forward = readTree(3), settings = readTree(4), layoutInfo = readTree(5);
+	vec3 v = viewVector(uv,readTree(1),readTree(2),forward);
+	float z = texture2D(s_depth,uv).r;
+	float dz = fwidth(z);
+	if (z <= eye.w || (volume ? options.y : options.x) <= 0.0)
+		return;
+	float depth = z >= 1.0 ? 60000.0 : clamp(settings.x/(2.0*z-1.0+forward.w),0.0,60000.0);
+	vec3 dir = normalize(v);
+	if (volume)
+	{
+		vec3 light = volumeLight(eye.xyz,dir,min(depth*length(v),mediumRange),options,layoutInfo,settings.w);
+		gl_FragColor = vec4(light,depth);
+		return;
+	}
+	if (z >= 1.0)
+		return;
+	float slope = dz*depth*depth*length(v)/abs(settings.x);
+	float tolerance = 0.15+depth*0.0004+min(slope,depth*0.04);
+	vec3 pos = eye.xyz+v*depth-tolerance*dir;
+	float d = 2.0*tolerance;
+	vec3 n;
+	vec2 bary;
+	int surface = traceRay(pos,dir,d,int(layoutInfo.z),n,bary);
+	if (surface < 0 || readTree(surface).w < 0.0)
+		return;
+	vec3 p = pos+dir*d+n*0.06;
+	vec3 bounce = diffuseBounce(p,n,layoutInfo,settings.w,int(options.z),readTree(11).x > 0.0);
+	gl_FragColor = vec4(bounce,depth);
+}
+#else
+#ifdef COMPOSITEGI
+// Separate half-float fields, alpha = linear eye depth. Reject points across
+// depth discontinuities and, for indirect light, across the receiving plane.
+vec3 resolveLight(bool volume, float depth, vec3 n, vec3 v, vec4 right, vec4 up, vec4 forward)
+{
+	ivec2 size = textureSize(s_transport,0);
+	size.x /= 2;
+	vec2 centre = tc*vec2(size)-0.5;
+	ivec2 pixel = ivec2(floor(centre+0.5));
+	vec3 sum = vec3(0.0);
+	float total = 0.0;
+	for (int y=-2; y<=2; y++)
+		for (int x=-2; x<=2; x++)
+		{
+			ivec2 p = clamp(pixel+ivec2(x,y),ivec2(0),size-1);
+			vec4 tap = texelFetch(s_transport,p+ivec2(volume ? size.x : 0,0),0);
+			if (tap.w <= 0.0)
+				continue;
+			vec2 offset = vec2(p)-centre;
+			float weight = exp(-0.32*dot(offset,offset));
+			float error = abs(tap.w-depth)/max(2.0,depth*0.09);
+			if (!volume)
+			{
+				vec3 w = viewVector((vec2(p)+0.5)/vec2(size),right,up,forward);
+				error = max(error,abs(dot(w*tap.w-v*depth,n))/max(0.75,depth*0.003));
+			}
+			weight *= 1.0-smoothstep(0.25,1.0,error);
+			sum += weight*tap.rgb;
+			total += weight;
+		}
+	return sum/max(total,0.25);
+}
+#endif
+
 vec3 lamps(vec3 p, vec3 n, vec3 view, vec3 eye, float polish, int count, int end, vec4 fog, float alpha)
 {
 	vec3 sum = vec3(0.0), other;
@@ -215,9 +412,13 @@ vec3 lamps(vec3 p, vec3 n, vec3 view, vec3 eye, float polish, int count, int end
 		vec3 bisector = ray-view;
 		float halfDot = clamp(dot(n,bisector)/max(length(bisector),0.0001),0.0,1.0);
 		float spec = max(dot(n,ray),0.0)*pow(halfDot,mix(12.0,56.0,polish));
-		if (reach > 0.0 && spec > 0.001 && traceRay(p,ray,reach,end,other,bary) < 0)
+		if (reach > 0.0 && spec > 0.001 && traceRay(p,ray,reach,end,other,bary) == -1)
 			sum += irradiance(i,l)*spec*mix(0.055,0.15,polish);
 		float t = dot(light-eye,view);
+#ifdef COMPOSITEGI
+		if (readTree(28).y > 0.0 || readTree(i).w < 0.5) // no bare point-light halos in movie lighting
+			continue;
+#endif
 		if (fog.z > 0.0 && t > 0.0 && t < length(p-eye))
 		{
 			vec3 from = eye+view*t;
@@ -228,7 +429,7 @@ vec3 lamps(vec3 p, vec3 n, vec3 view, vec3 eye, float polish, int count, int end
 			if (mist > 0.0001)
 			{
 				reach = radius-0.1;
-				if (radius < 0.1 || traceRay(from,l/radius,reach,end,other,bary) < 0)
+				if (radius < 0.1 || traceRay(from,l/radius,reach,end,other,bary) == -1)
 					sum += irradiance(i,l)*mist*0.6;
 			}
 		}
@@ -296,14 +497,28 @@ void main()
 	float z = texture2D(s_depth,tc).r;
 	float dz = fwidth(z);
 	vec4 eye = readTree(0);
-	if (z <= eye.w || z >= 1.0)
+	if (z <= eye.w)
 		return;
 	vec4 right = readTree(1), up = readTree(2), forward = readTree(3);
 	vec4 settings = readTree(4);
 	vec2 ndc = tc*2.0 - 1.0 + vec2(right.w,up.w);
 	vec3 v = forward.xyz + right.xyz*ndc.x + up.xyz*ndc.y;
-	float distanceToPlane = settings.x / (2.0*z - 1.0 + forward.w);
+	float distanceToPlane = z >= 1.0 ? 60000.0 : settings.x / (2.0*z - 1.0 + forward.w);
 	vec3 dir = normalize(v);
+#ifdef COMPOSITEGI
+	vec4 lighting = readTree(28);
+	float attenuation = 1.0;
+	vec3 scatter = vec3(0.0);
+	if (lighting.y > 0.0)
+	{
+		attenuation = exp(-mediumDensity*lighting.y*min(mediumRange,distanceToPlane*length(v)));
+		scatter = resolveLight(true,distanceToPlane,vec3(0),v,right,up,forward);
+		vec3 lit = src.rgb*src.rgb*attenuation+scatter;
+		gl_FragColor = vec4(grade(sqrt(max(lit,vec3(0))),layoutInfo.w),src.a);
+	}
+#endif
+	if (z >= 1.0)
+		return;
 	// Constrain a short primary segment to raster depth. Require a real world
 	// surface there so a foreground player does not turn into a mirror.
 	// MSAA resolves a subpixel depth sample, not necessarily the centre.
@@ -327,14 +542,22 @@ void main()
 	float course = smoothstep(0.12,0.55,n.z);
 	vec3 point = pos + dir*d + n*0.04;
 	vec3 result = src.rgb * src.rgb;
-	if (options.y > 0.0)
+#ifdef COMPOSITEGI
+	if (lighting.x > 0.0 && readTree(surface).w >= 0.0)
+	{
+		vec3 albedo = tile(s_albedo,readTree(surface).w,layoutInfo.x,fract(hitUV(surface,bary).xy)).rgb;
+		vec3 bounce = resolveLight(false,distanceToPlane,n,v,right,up,forward);
+		result += lighting.x*albedo*albedo*bounce*(1.0-primaryFog)*(1.0-mirrors);
+	}
+#endif
+	if (options.y > 0.0 && settings.y > 0.0)
 	{
 		float visibility = (1.0-primaryFog)*(1.0-mirrors);
 		result *= 1.0 - options.y*visibility*contact(point,n,end);
 	}
 	vec3 throughput = vec3(1.0);
 	vec3 layer = result;
-	for (int bounce = 0; bounce < int(settings.z); bounce++)
+	for (int bounce = 0; settings.y > 0.0 && bounce < int(settings.z); bounce++)
 	{
 		vec4 mat = readTree(surface+6);
 		vec2 uv = hitUV(surface,bary).xy;
@@ -413,6 +636,10 @@ void main()
 		if (isSky || fogged >= 1.0)
 			break;
 	}
+#ifdef COMPOSITEGI
+	result = result*attenuation+scatter;
+#endif
 	gl_FragColor = vec4(grade(sqrt(max(result,vec3(0.0))),layoutInfo.w),src.a);
 }
-#endif
+#endif // TRACEGI
+#endif // FRAGMENT_SHADER
