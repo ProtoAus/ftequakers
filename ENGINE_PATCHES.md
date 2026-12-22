@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2628 — Profile records: Main + bonuses by default, stages behind a switch (client/menu QC, surfd)
+
+**Problem.** Lex, 22 Dec: "looking at a profile, filter just main and bonues completes as an option, most people don't want to see so many stages, just the important ones." The records list shows every ranked row; stage boards outnumber main and bonus rows.
+
+**Change.** cl_profile.qc (csprogs and menu.dat): a "Main + bonuses / With stages" switch above the list; archived ui_profile_stages (0 default = main + bonuses; registered with the literal 32, the menu has no CVAR_ARCHIVE). Profile_RowsArg adds `legs=main`; ParseMore accepts a page whose `rows_legs` echo matches or is absent. Without the echo (surfd before this generation) Profile_Rows stops at the first leg > 0 row and caps the total there: surfd sorts main, bonuses, stages (_row_group) and the other filters keep that order. A cvar changed in the other VM or the console asks again. surfd.py /api/board?player=: `legs=main` keeps leg 0 rows, other values 400, echo `rows_legs`; pending for the next generation (tools/backend-pending.md).
+
+**Verified.** surfd test_profile_filters.py class Legs (3 tests; the same file against origin/main's surfd: 2 failures, 1 error); whole file 12 OK. Linux 0.2.5 client against a seeded local surfd (3 maps x main, bonus, 4 stages; cfg/test/p2628profile.cfg): subject 6 rows, then 18 with stages; subject vs origin/main's surfd 6 then 18 (client cut); control client 18. Screenshot shows the switch and the 6 main/bonus rows.
+
 ## Patch 2627 — A red top-left line when the weapon or body you take out has no model (client QC only)
 
 **Problem.** Lex, 22 Dec: "warn people when they don't have a weapon/player model that they try to spawn in the top left in red, like the asset missing thing on tab." A knife or gun whose game was missing drew nothing and a chosen Quake body without Quake fell back to Ragdoll Man, each with only a console line; P2282's reason showed only with TAB held.
