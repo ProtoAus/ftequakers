@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2599 — Greatriver switches in Battle and Bomb Surf (server QC only)
+
+**Problem.** Lex, 22 Dec: let F, swings and baseballs press the buttons without opening the jail doors directly or skipping the puzzle. Some switches lack Use Activates or Damage Activates. An ordinary use trace also misses grate brushes, including Bridge1. The final bridge switch locks itself, Bridge2 and Bridge3 before their top callbacks; a locked callback could leave the button going up forever.
+
+**Change.** On surf_greatriver_xtreme_v4 in either battle mode, include grates for the use trace and route swings through the same button press as F and baseballs. All 14 physical switches have OnPressed. Keep the vent prop fallback, locks and waits. Let a relocked switch finish its timer without sending OnIn. No changes to door inputs, weapon availability or P2593: the old switch still targets only the removed door.
+
+**Verified.** On the actual BSP, a dedicated-server test VM drove SV_UseFrame, Stick_WorldTouch (bat, stick and lance lengths) and Battle_BallFly in both modes. The old VM missed presses and stuck on a repeat. All switches now press when eligible. Direct hits on the remaining cell and exit did nothing; the switches opened them and their timers closed them. Out-of-order bridge hits did not unlock anything; two complete sequences toggled the bridge twice. Normal surf use and melee controls held. Injecting a hit does not grant the weapon. The original grenade maker has no weapon template member in this game, so pressing it does not give a CS:S grenade. No client test.
+
 ## Patch 2598 — Find more walls blocking groups of model lights (HL2 client plugin)
 
 **Problem.** On Undergrowth, four models took 3.57 ms to light on one frame. All 648 remaining local light rays were blocked. The closest box in a direction can end short of a whole group of lights.
