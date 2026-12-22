@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2616 — Shared replay controls and Trick Surf HUD (client QC only)
+
+**Problem.** Trick Surf had a separate strip at the bottom with no speed slider or clickable timeline. Its next target was lost among the other readouts and even a single record took up a six-row board.
+
+**Change.** Draw both replay viewers with one bar. Share the camera and close buttons, elapsed and total time, timeline, playback speed and held strafe navigation. Keep the two clocks, camera modes and recording formats separate. Trick playback shows the current step and holds at the finish for review or restart. Highlight the next gate, separate the personal best from the selected line and fit lobby standings to the page. No server or engine change.
+
+**Verified.** Linux server, client and menu compiled without warnings. Compared Compact before and after in OpenGL. With a 3.585 s recording, synthetic input through the client chain selected Watch #1, changed camera while paused, sought to 1.7925 s, set 2.5x and reset to 1x, scrubbed, restarted and released the cursor. Ordinary demo navigation passed 44 probes, 69 events and 38 negative controls. Physical controls and readability at the player's settings remain human checks.
+
 ## Patch 2615 — Demo controls and cheaper route markers (client QC only)
 
 **Problem.** Space changed cameras instead of pausing. The demo player searched thousands of samples for every visible marker even though all shared one publication time.
