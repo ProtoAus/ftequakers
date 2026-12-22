@@ -32,6 +32,14 @@
 
 **Verified.** Linux native build. GCC and Clang ASan/UBSan each passed 12,321 cache checks. A Vulkan diagnostic alternated the order of both implementations with the lower trace cache off: 1,733 calls matched on Canals and Centipedes. Canals reused 126 of 203 samples on the opening pass and 152 of 196 on repeat. Total time in that function was 46.24 to 15.56 ms and 47.87 to 8.95 ms over those passes. No hits on Centipedes. Normal trace settings also passed on Canals, including 296 live checks. No overall FPS claim.
 
+## Patch 2601 — Less client work drawing Source ropes (client QC and engine)
+
+**Problem.** Canals has 235 static spans. Every frame the client walked the full list and built each visible quad with four vertex calls and a polygon end. Ropes_Draw was one of the three largest QC self times in 19 of 24 slow frames in a profiled replay.
+
+**Change.** On maps with more than 24 spans and a distance limit, keep a second list in draw order. Allow 513 extra units, refresh after 512 units of camera travel or any range or map change. Run the original distance, cone, PVS and detail checks on this frame's view. The optional R_RopeSpan builtin emits the same four corners per segment through the existing polygon fan and batch split. Older engines still draw in QC. Set `vbsp_ropes_native 0` to force both the full walk and scripted geometry.
+
+**Verified.** Linux, Canals at 1080p 4x. A fixed cable-heavy view with two captures per setting, including ropes off, matched within one channel level at 13,991 stable rope pixels on Vulkan and 13,774 on OpenGL. Also checked Vulkan with the builtin absent. Three interleaved four-second windows per path, Vulkan without function profiling: median client QC time 0.80 to 0.73 ms and median of window-average FPS 244 to 251. A moving replay was noisy; its worst 28.10 ms frame spent 25.29 ms waiting for an image. No general FPS or hitch claim. GCC and Clang ASan/UBSan checked geometry, colour, UVs, indices, strides, batch splits and invalid inputs. Standalone QC VM: 22,448 candidate checks, no visible span lost. All three VMs built without warnings. MinGW client object compiled; no Windows runtime test.
+
 ## Patch 2599 — Greatriver switches in Battle and Bomb Surf (server QC only)
 
 **Problem.** Lex, 22 Dec: let F, swings and baseballs press the buttons without opening the jail doors directly or skipping the puzzle. Some switches lack Use Activates or Damage Activates. An ordinary use trace also misses grate brushes, including Bridge1. The final bridge switch locks itself, Bridge2 and Bridge3 before their top callbacks; a locked callback could leave the button going up forever.
