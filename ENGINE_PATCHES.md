@@ -16,6 +16,14 @@
 
 **Verified.** In matching 1276 by 691 software GL captures the rim measured 438 pixels across before and 382 after, still centred. Checked the eight-slice and double-digit layouts. The rendered wheel test passed stage and bonus picks, Main versus Stage 1, cancellation and paging. All three QC builds had zero warnings and qcframes passed.
 
+## Patch 2595 — Material response, light and fog in movie reflections (OpenGL client)
+
+**Problem.** P2589 reflected flat triangles with a broad, uniform sheen even on rough stone. The world had baked lighting, but the rays did not see the normal map, directional response, lamp highlights or the fog on the longer reflected path.
+
+**Change.** The movie BVH keeps the Source bump, direction and envmap mask tiles. Use the normal or ssbump basis for reflection and directional lightmaps, the material's tint/mask as a polish cue and a more grazing response (strength now 0.42; the intentional mirror room still ends at 1). Prefer the lit framebuffer for depth-confirmed hits with a small depth-aware footprint, otherwise shade the first baked style. Fog the whole path with the current blended fog. Four short visibility rays add contact shading. The camera's Source lighting sample supplies up to four local lamps for occlusion-tested highlights and a single scattering estimate, not a volumetric solve. The local selection can change with the view. No new dynamic geometry or full path lighting. `r_raytrace_bump`, `r_raytrace_contact`, `r_raytrace_lamps` independently control the additions. `r_raytrace_grade` is an optional movie colour curve, default 0. No new work in the normal scene path.
+
+**Verified.** Linux NVIDIA OpenGL, 4x MSAA, local surf_spectra replay, 66068 triangles, 7084 bumped and directional faces, 6185 masked, four lights. At 3.5 s, fixed exposure, strength 0.42, the ungraded mean absolute RGB change from stock was 2.09/255 vs 10.39 for the old 0.72 preview; toggling lamps, contact and bump separately changed 131009, 9139 and 149767 RGB pixels. Off restored exact 28 s RGB. The first fog/grade test overlapped the engine's one-second fog blend; after waiting for it, clear/fog/clear, grade reset and normal/2x/normal all returned to exact RGB at 50 s. Recorded 180 frames of the movie preset at 1920x1080 down to 1280x720. `python tools/test_raytrace_bvh.py` checks the shader reader against the C layout and exercises the builder under ASan/UBSan. No Windows, Vulkan or speed claim.
+
 ## Patch 2594 — Skip inactive Battle sound checks (client QC only)
 
 **Problem.** Even outside Battle, the dizzy bird sounds checked all 32 player slots each view. The compiled QC evaluated both slot queries despite the earlier mode test.

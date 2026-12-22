@@ -1,19 +1,22 @@
 /* FTESurf Patch 2589: local movie reflections. Included by gl_rmain.c.
  * Build from the render meshes, not collision brushes or the current PVS.
- * A flat, threaded BVH fits in an ordinary float texture. Only its first six
- * texels change with the camera. The two atlases snapshot loaded materials
- * and the first baked light style; no readback or material binds per ray. */
-extern cvar_t r_raytrace, r_raytrace_strength, gl_overbright;
+ * A flat, threaded BVH fits in an ordinary float texture. Only the header
+ * updates each frame. Two atlases snapshot loaded materials and the first
+ * baked light style and its direction; no readback or material binds per ray. */
+extern cvar_t r_raytrace, r_raytrace_strength, r_raytrace_bump, r_raytrace_contact;
+extern cvar_t r_raytrace_lamps, r_raytrace_grade, gl_overbright;
+extern cvar_t r_fog_linear, r_fog_source, r_fog_exp2, r_fog_radial;
 
 #define RAY_WIDTH 2048
 #define RAY_LIMIT 524288
-#define RAY_HEADER 9 // camera, settings and three pairs of skybox faces
+#define RAY_HEADER 28 // camera, settings, skybox, fog, shading and four local lights
+#define RAY_STRIDE 7
 #define RAY_FLAGS ((RT_IMAGEFLAGS & ~IF_LINEAR) | IF_NEAREST | IF_NOSRGB)
 
 typedef struct
 {
 	vec3_t centre;
-	vec4_t data[6]; // position and two edges (w: base tile, light tile, reflective), then three pairs of UVs
+	vec4_t data[RAY_STRIDE]; // position and edges (w: base, light, polish), UV pairs, material tiles
 } raytri_t;
 
 typedef struct
@@ -30,7 +33,7 @@ static struct
 	quint64_t serial, frame;
 	const model_t *world;
 	qboolean capture, captured, ready;
-	vec4_t camera[6];
+	vec4_t camera[RAY_HEADER];
 } rays;
 
 static int Ray_Tile(rayatlas_t *atlas, texid_t image)
@@ -104,7 +107,7 @@ static int Ray_Node(vec4_t *tree, int at, raytri_t *tri, int n)
 	if (n <= 4)
 	{
 		hi[3] = n;
-		for (i = 0; i < n; i++, next += 6)
+		for (i = 0; i < n; i++, next += RAY_STRIDE)
 			memcpy(tree + next, tri[i].data, sizeof(tri[i].data));
 	}
 	else
@@ -134,12 +137,37 @@ static qboolean Ray_Surface(const msurface_t *s)
 		!(s->sbatch->shader->flags & (SHADER_NODRAW | SHADER_BLEND | SHADER_HASREFRACT | SHADER_HASREFLECT));
 }
 
+// P2595: use the same mask conventions as vmt/lightmapped. Tile indices
+// are shared with albedo; the negative values select an alpha channel.
+static float Ray_Material(const shader_t *shader, rayatlas_t *base, vec4_t material)
+{
+	const texnums_t *maps = shader->defaulttextures;
+	const char *args = shader->prog && shader->prog->name ? shader->prog->name : "";
+	const char *tint = strstr(args, "#ENVTINT=");
+	float r, g, b;
+	material[0] = maps ? Ray_Tile(base, maps->bump) : -1;
+	material[2] = -1;
+	material[3] = strstr(args, "#SSBUMP") != NULL;
+	if (!(shader->flags & SHADER_HASREFLECTCUBE))
+		return 0;
+	if (strstr(args, "#ENVFROMMASK") && maps)
+		material[2] = Ray_Tile(base, maps->reflectmask);
+	else if (strstr(args, "#ENVFROMBASE"))
+		material[2] = -2;
+	else if (strstr(args, "#ENVFROMNORM"))
+		material[2] = -3;
+	// The artist's cubemap scale is a cue, not a physical roughness value.
+	if (tint && sscanf(tint, "#ENVTINT=%f,%f,%f", &r, &g, &b) == 3)
+		return bound(0, max(r, max(g,b)), 1);
+	return 1;
+}
+
 static qboolean Ray_Build(const model_t *world)
 {
 	rayatlas_t base = {0}, lm = {0};
 	const msurface_t *surfs = world->surfaces + world->firstmodelsurface;
 	const skydome_t *sky = R_StaticSkybox();
-	int i, j, k, count = 0, n = 0, end, height;
+	int i, j, k, count = 0, n = 0, end, height, bumped = 0, directional = 0, glossy = 0, masked = 0;
 	raytri_t *tris;
 	vec4_t *tree;
 	for (i = 0; i < world->nummodelsurfaces; i++)
@@ -163,6 +191,8 @@ static qboolean Ray_Build(const model_t *world)
 		const msurface_t *s = &surfs[i];
 		const mesh_t *m = s->mesh;
 		int tex, light, page;
+		vec4_t material = {-1,-1,-1,0};
+		float polish = 0;
 		if (!Ray_Surface(s))
 			continue;
 		// On Source maps SURF_DRAWBACKGROUND means OFFNODE, including ramp faces, not sky.
@@ -172,6 +202,16 @@ static qboolean Ray_Build(const model_t *world)
 			tex = m->st_array && s->sbatch->shader->defaulttextures ? Ray_Tile(&base, s->sbatch->shader->defaulttextures->base) : -1;
 		page = s->sbatch->lightmap[0];
 		light = m->lmst_array[0] && page >= 0 && page < numlightmaps && lightmap[page] ? Ray_Tile(&lm, lightmap[page]->lightmap_texture) : -1;
+		if (tex >= 0)
+		{
+			polish = Ray_Material(s->sbatch->shader, &base, material);
+			if (light >= 0 && material[0] >= 0 && lightmap[page]->hasdeluxe && page+1 < numlightmaps && lightmap[page+1])
+				material[1] = Ray_Tile(&lm, lightmap[page+1]->lightmap_texture);
+			bumped += material[0] >= 0;
+			directional += material[1] >= 0;
+			glossy += polish > 0;
+			masked += material[2] != -1;
+		}
 		for (j = 0; j <= m->numindexes-3; j += 3)
 		{
 			raytri_t *t = &tris[n];
@@ -196,12 +236,13 @@ static qboolean Ray_Build(const model_t *world)
 			}
 			t->data[0][3] = tex;
 			t->data[1][3] = light;
-			t->data[2][3] = (s->sbatch->shader->flags & SHADER_HASREFLECTCUBE) ? 1 : 0;
+			t->data[2][3] = polish;
+			memcpy(t->data[6], material, sizeof(material));
 			n++;
 		}
 	}
-	// At most 2*n-1 nodes of two texels each, plus six texels per triangle.
-	height = (RAY_HEADER + 10*n + RAY_WIDTH-1)/RAY_WIDTH;
+	// At most 2*n-1 nodes of two texels each, plus the packed triangles.
+	height = (RAY_HEADER + (4+RAY_STRIDE)*n + RAY_WIDTH-1)/RAY_WIDTH;
 	tree = n ? calloc(height * RAY_WIDTH, sizeof(*tree)) : NULL;
 	if (!tree)
 	{
@@ -210,7 +251,7 @@ static qboolean Ray_Build(const model_t *world)
 	}
 	for (i = 0; i < 6; i++)
 	{
-		float *face = tree[6+i/2] + 2*(i%2);
+		float *face = rays.camera[6+i/2] + 2*(i%2);
 		face[0] = sky ? Ray_Tile(&base, sky->farbox_textures[i]) : -1;
 		face[1] = sky && sky->farbox_tscale[i] > 0 ? sky->farbox_tscale[i] : 1;
 	}
@@ -232,6 +273,7 @@ static qboolean Ray_Build(const model_t *world)
 	rays.camera[5][1] = lm.side;
 	rays.camera[5][2] = end;
 	Con_Printf("r_raytrace: %i static triangles, %i texture tiles, %i lightmap pages\n", n, base.count, lm.count);
+	Con_Printf("r_raytrace: %i bumped, %i directional, %i reflective, %i masked faces, %i local lights\n", bumped, directional, glossy, masked, (int)rays.camera[11][3]);
 	return true;
 }
 
@@ -263,6 +305,31 @@ static void Ray_Camera(void)
 	rays.camera[4][0] = p[14];
 	rays.camera[4][1] = bound(0, r_raytrace_strength.value, 1);
 	rays.camera[4][2] = bound(1, r_raytrace.ival, 2);
+	// Capture the actual blended world fog, not the map's startup entity or
+	// the 2D view. Modes: 0 off, 1/2 exponential, 3 linear, 4 Source linear.
+	R_ExposedFogColour(rays.camera[9]);
+	rays.camera[9][3] = r_refdef.globalfog.alpha;
+	rays.camera[10][0] = r_refdef.globalfog.depthbias;
+	rays.camera[10][1] = r_refdef.globalfog.density;
+	rays.camera[10][2] = !r_refdef.globalfog.density ? 0 : r_fog_linear.ival ? (r_fog_source.ival ? 4 : 3) : (r_fog_exp2.ival ? 2 : 1);
+	rays.camera[10][3] = r_fog_radial.ival > 0;
+	rays.camera[5][3] = bound(0, r_raytrace_grade.value, 1);
+	rays.camera[11][0] = r_raytrace_bump.ival != 0;
+	rays.camera[11][1] = bound(0, r_raytrace_contact.value, 1);
+	rays.camera[11][2] = bound(0, r_raytrace_lamps.value, 2);
+	rays.camera[11][3] = 0;
+	// Ask the same Source light cache that lights models. These are the
+	// camera's strongest visible local lights, not all the lights in the map.
+	if (rays.camera[11][2] > 0 && cl.worldmodel->LightPointSource)
+	{
+		vec4_t lights[SRCLIGHT_VEC4S];
+		if (cl.worldmodel->LightPointSource(cl.worldmodel, r_origin, true, (float*)lights))
+		{
+			int count = bound(0, (int)lights[0][3]-1, min(4,SRCLIGHT_MAX));
+			rays.camera[11][3] = count;
+			memcpy(rays.camera+12, lights+6, count*4*sizeof(vec4_t));
+		}
+	}
 	rays.captured = true;
 }
 
