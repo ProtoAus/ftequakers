@@ -560,6 +560,7 @@ typedef struct vbspinfo_s
 	qboolean		*brushvisopaque;	//FTESurf Patch 879: ...and hides what is behind it (VBSP_CONTENTS_LIGHTONLY)
 	model_t			*wl_trace_model;	//unregistered world-only light BIH; map-owned
 	struct vbsp_lightwall *lightwalls;
+	struct vbsp_lightindex *lightindex;
 	int numlightwalls;
 	unsigned int lightwall_checks, lightwall_misses;
 #ifdef HAVE_CLIENT
@@ -9476,7 +9477,11 @@ static void VBSP_BuildOccluderBIH(model_t *mod, const char *why)
 		count += prv->displacements[i].numindexes/3;
 	prv->numlightwalls = 0;
 	if (prv->numworldlights >= 128 && sub->num_brushes > 0)
+	{
 		prv->lightwalls = plugfuncs->GMalloc(&mod->memgroup, sizeof(*prv->lightwalls)*min(sub->num_brushes, VBSP_LIGHTWALL_MAX));
+		prv->lightindex = plugfuncs->GMalloc(&mod->memgroup, sizeof(*prv->lightindex));
+		prv->lightindex->boxes = plugfuncs->GMalloc(&mod->memgroup, sizeof(*prv->lightindex->boxes)*min(sub->num_brushes, VBSP_LIGHTBOX_MAX));
+	}
 	leafs = l = plugfuncs->Malloc(sizeof(*l)*(count ? count : 1));
 	for (i = 0; i < (size_t)sub->num_brushes; i++)
 	{
@@ -9485,12 +9490,27 @@ static void VBSP_BuildOccluderBIH(model_t *mod, const char *why)
 			continue;
 		VBSP_BrushLeaf(prv, l, sub->firstbrush+i);
 		l->data.contents = prv->brushvisopaque[sub->firstbrush+i] ? FTECONTENTS_SOLID : VBSP_CONTENTS_LIGHTONLY;
-		if (l->type == BIH_BRUSH && prv->lightwalls && prv->numlightwalls < VBSP_LIGHTWALL_MAX &&
-			VBSP_LightWallBox(&prv->lightwalls[prv->numlightwalls], b, mod))
-			prv->numlightwalls++;
+		if (l->type == BIH_BRUSH && prv->lightwalls)
+		{
+			struct vbsp_lightwall box;
+			if (VBSP_LightWallBox(&box, b, mod))
+			{
+				if (prv->numlightwalls < VBSP_LIGHTWALL_MAX && VBSP_LightWallLarge(&box))
+					prv->lightwalls[prv->numlightwalls++] = box;
+				if (prv->lightindex->count < VBSP_LIGHTBOX_MAX)
+					VBSP_LightBoxAdd(prv->lightindex, &box);
+			}
+		}
 		VectorCopy(b->absmins, l->mins);
 		VectorCopy(b->absmaxs, l->maxs);
 		l++;
+	}
+	// P2605: no large walls means the search never runs on this map.
+	if (prv->lightindex && !prv->numlightwalls)
+	{
+		plugfuncs->GFree(&mod->memgroup, prv->lightindex->boxes);
+		plugfuncs->GFree(&mod->memgroup, prv->lightindex);
+		prv->lightindex = NULL;
 	}
 	for (i = 0; i < prv->numdisplacements; i++)
 	{
@@ -14374,7 +14394,7 @@ is exactly "compile the shader that reads this cube", the cube has no other
 consumer that is ever injected, and one value driving both halves is the Patch 304
 lesson.  hl2_cubelight 0 is therefore bit-for-bit today, including this.
 */
-static qboolean VBSP_WorldLightVisible(model_t *mod, const vec3_t point, const struct vworldlight_s *wl)
+static qboolean VBSP_WorldLightTrace(model_t *mod, const vec3_t point, const struct vworldlight_s *wl, struct vbsp_lightindex *learn)
 {
 	vbspinfo_t *prv = mod->meshinfo;
 	vec3_t end, zero = {0, 0, 0};
@@ -14390,7 +14410,14 @@ static qboolean VBSP_WorldLightVisible(model_t *mod, const vec3_t point, const s
 		VectorMA(end, 0.125f, wl->normal, end);
 	prv->wl_trace_model->funcs.NativeTrace(prv->wl_trace_model, 0, NULLFRAMESTATE,
 		NULL, point, end, zero, zero, false, FTECONTENTS_SOLID|VBSP_CONTENTS_LIGHTONLY, &tr);
+	if (learn && !tr.startsolid && !tr.allsolid && tr.fraction < 1)
+		VBSP_LightBoxLearn(learn, wl - prv->worldlights, point, end, tr.plane.normal, tr.plane.dist);
 	return !tr.startsolid && !tr.allsolid && tr.fraction == 1;
+}
+
+static qboolean VBSP_WorldLightVisible(model_t *mod, const vec3_t point, const struct vworldlight_s *wl)
+{
+	return VBSP_WorldLightTrace(mod, point, wl, NULL);
 }
 
 /*FTESurf Patch 1722: Source's light cache admits emit_skylight to a model only when a trace from it toward the sun
@@ -15717,7 +15744,7 @@ static qboolean VBSP_LightPointSourceEx(struct model_s *model, const vec3_t poin
 			if (mode && wl->type != VWL_SURFACE && ++rays == 8)
 				VBSP_LightWallPick(prv->lightwalls, prv->numlightwalls, point, walls.nearby);
 			if (rays >= 8 && wl->type != VWL_SURFACE &&
-				VBSP_LightWallBlocked(&walls, point, wl->origin, prv->lightwalls, prv->numlightwalls))
+				VBSP_LightWallBlocked(&walls, point, wl->origin, prv->lightwalls, prv->numlightwalls, prv->lightindex, i))
 			{
 				qboolean visible;
 				if (mode == 1)
@@ -15730,7 +15757,7 @@ static qboolean VBSP_LightPointSourceEx(struct model_s *model, const vec3_t poin
 				if (!visible)
 					continue;
 			}
-			else if (!VBSP_WorldLightVisible(model, point, wl))
+			else if (!VBSP_WorldLightTrace(model, point, wl, rays >= 8 && wl->type != VWL_SURFACE ? prv->lightindex : NULL))
 				continue;
 			VBSP_SrcLightFromWorld(wl, &l);
 			l.atten = VBSP_SrcLightAtten(&l, point);

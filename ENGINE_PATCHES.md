@@ -16,6 +16,14 @@
 
 **Verified.** Local Chromium at 320–1440 px: keyboard, pointer and emulated touch. At 48 seconds the recording shows a 1,945-unit climb from 45.60 and a speed drop from 3,539 to 2,685. Checked the previous text-only page, missing recording and disabled scripts. Navigation, focused copy/brand and release-library checks passed. Unrelated homepage download and board title assertions still fail. No live publication.
 
+## Patch 2605 — Check likely blockers first for moving models (HL2 client plugin)
+
+**Problem.** On Centipedes, one view can light 29 moving models. Exact sample reuse cannot help when the points move, but many of the rays to a particular light still cross the same wall.
+
+**Change.** Use the last trace plane to suggest a box to check for this light. Test the current segment against the interior of a certified opaque brush before skipping any trace. Limit the index to 4,096 boxes, 2,048 hints and 16 candidates per lookup. No hit result is reused. No changes to collision or the shaders.
+
+**Verified.** Linux native build, 150,000 test segments with GCC and Clang ASan/UBSan. The Vulkan diagnostic matched complete lighting results and reduced Centipedes lighting CPU time 24.5% on first pass and 29.0% on repeat. Independent trace checks: 370,000 with no disagreements. The expensive frame near 6.9 s was shorter in both orders of a plugin comparison. Overall FPS varied, and the first emissive pipeline still costs about 11 ms.
+
 ## Patch 2604 — Greatriver's grenade switch dispenses a baseball (server QC only)
 
 **Problem.** Lex, 22 Dec: can the grenade switch dispense a baseball? The map does have a weapon_hegrenade named weapon. The generic weapon handler turned it into a static pickup above the switch and removed it before temp1 could capture it. Pressing nadeone sent ForceSpawn to deagle1 with no member to copy.
