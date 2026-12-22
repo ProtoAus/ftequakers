@@ -5305,6 +5305,18 @@ static int VKBE_WarmBrushVariant(const batch_t *batch, unsigned int target, unsi
 // compile the same group of prop materials together, with a different target
 // format and winding from the main scene. Only speculate on live, stock
 // programs; never load a model or touch a batch to predict its colours.
+static qboolean VKBE_WarmDetailSkin(const shader_t *s, const model_t *world)
+{
+	const model_t *cell = s->model;
+	const galiasinfo_t *mesh;
+	if (!world || !cell || cell->datasequence != world->datasequence || cell->loadstate != MLS_LOADED ||
+		cell->type != mod_alias || strncmp(cell->publicname, "*detail/", 8))
+		return false;
+	mesh = cell->meshinfo;
+	return mesh && mesh->numskins && mesh->ofsskins && mesh->ofsskins->numframes &&
+		mesh->ofsskins->frame && mesh->ofsskins->frame->shader == s;
+}
+
 static int VKBE_WarmSourceMaterial(const shader_t *s, unsigned int target, unsigned int flip, qboolean fog)
 {
 	program_t *p;
@@ -5322,6 +5334,9 @@ static int VKBE_WarmSourceMaterial(const shader_t *s, unsigned int target, unsig
 	if (!prop && !(((s->flags & SHADER_POLYGONOFFSET) || s->sort == SHADER_SORT_ADDITIVE) && VKBE_SourceSunProgramIs(p->name, "vmt/lightmapped")) &&
 		!VKBE_SourceSunProgramIs(p->name, "vmt/unlit") && !VKBE_SourceSunProgramIs(p->name, "vmt/refract") &&
 		!VKBE_SourceSunProgramIs(p->name, "vmt/refractanim") && // P2573: Fairy's waterfalls in the scene and captures
+		// P2580: grass skins can outlive the map. Only predict an active cell's
+		// own skin, not a previous use of the same *detail/N model slot.
+		!(VKBE_SourceSunProgramIs(p->name, "vmt/detail") && VKBE_WarmDetailSkin(s, cl.worldmodel)) &&
 		// P2576: use the registered mote gain and precipitation program, including clear captures.
 		!VKBE_SourceSunProgramIs(p->name, "ftesurf_motes") && !VKBE_SourceSunProgramIs(p->name, "ftesurf_psnow") &&
 		!VKBE_SourceSunProgramIs(p->name, "vmt/unlitreflect") && !VKBE_SourceSunProgramIs(p->name, "vmt/lmreflect") &&	//FTESurf Patch 2479: model signs

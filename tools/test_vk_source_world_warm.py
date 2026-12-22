@@ -810,6 +810,36 @@ int main(void)
         p.name="vmt/refractanimx";
         assert(!VKBE_WarmSourceMaterial(&s,target,0,false));
         {
+            // P2580: detail skins can survive a level change or slot reuse.
+            model_t cell = {0};
+            galiasinfo_t mesh = {0};
+            galiasskin_t skin = {0};
+            skinframe_t frame = {0};
+            shader_t grass = s;
+            p.name = "vmt/detail#MAXD=1200#FADE=400#TEXOPACITY";
+            grass.model = &cell;
+            grass.remapto = &grass;
+            grass.flags = 0;
+            grass.passes[0].shaderbits = SBITS_MISC_FULLRATE | SBITS_MISC_DEPTHWRITE;
+            strcpy(cell.publicname, "*detail/3");
+            cell.type = mod_alias; cell.loadstate = MLS_LOADED;
+            cell.meshinfo = &mesh; mesh.numskins = 1; mesh.ofsskins = &skin;
+            skin.numframes = 1; skin.frame = &frame; frame.shader = &grass;
+            cell.datasequence = cl.worldmodel->datasequence + 1;
+            assert(!VKBE_WarmSourceMaterial(&grass,target,0,false));
+            cell.datasequence = cl.worldmodel->datasequence;
+            cell.loadstate = MLS_LOADING;
+            assert(!VKBE_WarmSourceMaterial(&grass,target,0,false));
+            cell.loadstate = MLS_LOADED;
+            frame.shader = &s;
+            assert(!VKBE_WarmSourceMaterial(&grass,target,0,false));
+            frame.shader = &grass;
+            assert(VKBE_WarmSourceMaterial(&grass,target,0,false)==1);
+            assert(BE_FindPipeline(&p,0,0x410000,target));
+            clear();
+            puts("PASS: current detail cell warms its exact cutout; old maps, reused skins and unfinished cells excluded");
+        }
+        {
             // P2576: tags here are not interchangeable. Keep each registered
             // program's flags and the scene/capture formats from actual draws.
             shader_t particles = s;

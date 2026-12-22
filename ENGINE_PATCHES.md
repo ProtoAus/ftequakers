@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2580 — Grass materials ready before the first frame (Vulkan and HL2 client plugin)
+
+**Problem.** Grass cells were created in the first rendered view. The material predictor had already run, leaving a 12 ms compile when the first blades came into view on surf_happyhands.
+
+**Change.** When Vulkan Source effects and pipeline warm-up are on, build enabled detail cells with the other props on the main thread. Let normal alias loading resolve the actual skin. Predict the stock vmt/detail program for a loaded cell only if it belongs to the current model sequence and still uses that skin. Otherwise a later map without grass could pay to warm an old cell. The lazy path remains for disabled warm-up and purged models.
+
+**Verified.** Linux, RTX 2080 SUPER, 1080p 4x MSAA Vulkan full effects off-season, fresh caches each arm. First 8.5 s of a Happyhands replay against P2579: worst frame 13.21 to 3.73 ms, 0.1% low 255 to 345 fps. Two more keys at load; no detail compilation in the run. At 3 s both builds showed 4 drawn, 4 distant and 2 outside the PVS. With hl2_detail 0 no cells built; Undergrowth and Sodacity after Happyhands had no detail compiles and the original 449 and 667 queued keys. All 16 test_vk scripts passed including unfinished and reused detail model slots. Not a load-time or full-route claim.
+
 ## Patch 2579 — Skip proven blocked model-light rays (HL2 client plugin)
 
 **Problem.** On surf_centipedes at 6.9 s, models in the 3D sky arrived together and traced hundreds of mostly blocked world lights each. The opaque CPU hitch repeated on warm caches without any pipeline creation.

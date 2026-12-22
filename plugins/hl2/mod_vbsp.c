@@ -9769,6 +9769,9 @@ static void VBSP_PublishStaticMissing(model_t *world, model_t **list, size_t n)
 }
 
 static cvar_t *hl2_lt_prewarm;	//Patch 1364's, defined with its warm below; read by Patch 1501 here
+#ifdef HAVE_CLIENT
+static void VBSP_DetailBuild(model_t *mod);
+#endif
 static void VBSP_BuildBIHMain(void *ctx, void *unusedp, size_t unuseda, size_t unusedb)
 {	//NOTE: must be on main thread because we're waiting for submodels for their size.
 	model_t		*mod = ctx;
@@ -9792,6 +9795,16 @@ static void VBSP_BuildBIHMain(void *ctx, void *unusedp, size_t unuseda, size_t u
 	model_t **sprpmiss;	//FTESurf Patch 1604, one slot per prop like phyprobe
 	size_t sprpmisses = 0;
 	qboolean vbsp_dispwindtype = cvarfuncs->GetFloat("pm_sourceversion") >= 13;	//FTESurf Patch 1630: the exe knows BIH_TRIANGLE_REWOUND
+
+#ifdef HAVE_CLIENT
+	// P2580: detail cells are alias models too. Queue their ordinary main-thread
+	// finalization with the props, before Vulkan predicts the map's pipelines.
+	// Leave construction lazy when disabled; DetailDraw still handles purge/reload.
+	if (prv->detailraw && !prv->detailbuilt && hl2_detail && hl2_detail->ival &&
+		vk_source_effects_active && vk_source_effects_active->ival && cvarfuncs->GetFloat("vk_source_world_warm") > 0 &&
+		cvarfuncs->GetFloat("r_glsl_warm") && cvarfuncs->GetFloat("r_mapready_predict") > 0)
+		VBSP_DetailBuild(mod);
+#endif
 
 	//FTESurf Patch 1501: every prop model, not only the solid ones below, starts loading now, while the map does,
 	//so r_mapready waits for them and warms their shaders; before, the rest loaded in the frame that first drew them,
