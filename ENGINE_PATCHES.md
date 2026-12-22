@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2614 — Save-lock bursts and rewind history across loads (client and server QC)
+
+**Problem.** The fourth fast step from mid-list could run past the acknowledged preview window. The command still moved the server but the local body waited for its reply. Repeats waited a round trip even for known destinations. A new recorder on a cold load could leave the client browsing a visible prefix the server could no longer cut.
+
+**Change.** Six additional optional rows carry poses and clocks tied to the exact cursor, out to six saves either way. Let held repeats pipeline up to four known steps, retaining refusal, charge and unknown-row guards. Both movement hooks look up the carried command by full sequence instead of scanning 64 slots per piece, with a fallback for an old alias. Keep the authoritative reset when a trigger might change the leg or start. Bind the cold cutoff to the load event, not a later save. Earlier visible rows use existing sampled practice saves and resumes, never a client-supplied time. Keep native rewind on retained history, TAS and running ESC. No native binaries or new save format.
+
+**Checks.** `tools/test_savelock_burst.py` runs 1,001 dedicated VM checks. With 15 distinct rows on surf_dune, six next then six previous taps spaced 50 ms apart under load, the unpatched 508 ms run corrected three times each way by 45 units. The 510 and 809 ms patched runs carried all twelve steps and both releases without a position correction in those bursts. Teleport to held load and reset acted at 510 ms. A cold 510 ms control showed the 0.36 s point but refused it. At 809 ms, S saved that point with its 260 u/s sampled velocity; the later save and head resume kept their time. This is not a guarantee under arbitrary loss or outside the engine's command history. See P2614 in AGENT_NOTES.md and lextest.md.
+
 ## Patch 2612 — Follow and replay the fastest Trick Surf line (client and server QC)
 
 **Problem.** An ordered pair of triggers cannot show how a surfer took a ramp. A time and finish speed cannot reconstruct that path after the fact.
