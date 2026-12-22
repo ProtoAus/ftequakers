@@ -16,6 +16,14 @@
 
 **Verified.** Linux native plugin. GCC and Clang ASan/UBSan each passed 4,194,304 combinations per implementation, comparing visit order, decision and child mask. A diagnostic build matched the old scan on the sampled masks above during Vulkan openings and repeats on Undergrowth, Sodacity and Canals. Alternating traversal times had small differences (median paired savings 0.2 to 2.1% by segment), not a frame-rate result. Plain plugin passed Undergrowth on retry; a 536 ms image wait invalidated the first run's endpoint. Also passed the visibility marker, cube and light wall tests.
 
+## Patch 2589 — Ray-traced reflections for replay footage (OpenGL client)
+
+**Problem.** A baked cubemap cannot follow a moving camera over a ramp. Screen-space reflections would also lose the scenery as soon as it left the picture. Blending a mirror over every surface made the walls look transparent.
+
+**Change.** On a local Source map or demo, `r_raytrace 1` traces one reflection and `2` traces up to two. Off by default, not saved or accepted from a server. Match primary hits to the resolved depth (allow for MSAA sample slope), then intersect world render triangles in a threaded BVH before TAA, motion blur and HUD. Shade from snapshots of loaded base textures, first lightmaps and static sky faces. Use an angle-dependent tinted coat on upward-facing surfaces. `r_raytrace_strength` defaults to 0.48; above 0.8 intentionally blends toward a mirror room. Static world only: no moving entities, props, particles, live glass or full material synthesis in the rays. At most 524288 triangles, 1024 tiles per atlas, 4096 traversal steps per ray; unsupported views, failed scene setup or exhausted traversals keep the original surface. Toggle off/on to rebuild a snapshot after changing materials.
+
+**Verified.** Linux NVIDIA OpenGL, surf_spectra local replay, `r_christmas 0`, 4x MSAA: 66068 triangles, 50 texture tiles, one lightmap page. At 28 s, 960x540, two bounces changed 277503 pixels from off but none in a 355x77 wall region; one vs two changed 40554. Off again gave a byte-identical PNG. Checked other angles and 2x render scale. Matched 181-frame HUD-free H.264 recordings (1920x1080 to 1280x720) show the far opening reflected in the floor with the side wall still solid. The BVH test checks bounds, skip links and triangle coverage under ASan/UBSan. No Windows, VR, remote server or performance claim.
+
 ## Patch 2588 — Point to a stage or bonus (client and menu QC only)
 
 **Problem.** Picking a particular start meant knowing the map's stage and bonus numbers and typing a command. Main and Stage 1 can even share a start without arming the same run.

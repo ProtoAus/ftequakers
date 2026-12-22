@@ -755,6 +755,9 @@ cvar_t r_taa_clip							= CVARFD("r_taa_clip", "1.25", CVAR_ARCHIVE, "How far ol
 cvar_t r_taa_jitter							= CVARFD("r_taa_jitter", "1", CVAR_ARCHIVE, "How far r_taa shifts the camera each frame, in pixels. 0 only blends.");
 cvar_t r_taa_reset							= CVARFD("r_taa_reset", "64", CVAR_ARCHIVE, "Distance in units a camera jump (like a teleport) must exceed to restart r_taa blending.");
 cvar_t r_taa_motion							= CVARFD("r_taa_motion", "8", CVAR_ARCHIVE, "Pixels of motion per frame at which r_taa stops blending. Lower reduces ghosting when moving fast. 0 always blends.");
+//FTESurf Patch 2589: local demo reflections (OpenGL)
+cvar_t r_raytrace = CVARFD("r_raytrace", "0", CVAR_NOSAVE|CVAR_NOTFROMSERVER, "Cinematic mirror reflections on static Source geometry. OpenGL, local maps and demos only. 0 off, 1 one bounce, 2 two bounces. Expensive, for recording.");
+cvar_t r_raytrace_strength = CVARFD("r_raytrace_strength", "0.48", CVAR_NOSAVE|CVAR_NOTFROMSERVER, "Amount of polished reflection, 0 off to 1 mirror. Stronger at grazing angles.");
 //FTESurf Patch 2276: speed blur (OpenGL)
 cvar_t r_speedblur							= CVARFD("r_speedblur", "0", CVAR_ARCHIVE, "Motion blur from your own speed, only when moving, not turning. 0 off, 1 on. OpenGL and Vulkan.");
 cvar_t r_speedblur_shutter					= CVARFD("r_speedblur_shutter", "0.012", CVAR_ARCHIVE, "Strength of the speed blur, as seconds of movement shown in each streak.");
@@ -1988,6 +1991,8 @@ void Renderer_Init(void)
 		R_TAA_Init();
 	}
 #endif
+	Cvar_Register (&r_raytrace, GRAPHICALNICETIES);
+	Cvar_Register (&r_raytrace_strength, GRAPHICALNICETIES);
 	Cvar_Register (&r_speedblur, GRAPHICALNICETIES);	//FTESurf Patch 2276
 	Cvar_Register (&r_speedblur_shutter, GRAPHICALNICETIES);
 	Cvar_Register (&r_speedblur_minspeed, GRAPHICALNICETIES);

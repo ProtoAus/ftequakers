@@ -395,6 +395,8 @@ static texid_t R_TAA_Pass(texid_t sourcetex, texid_t sourcedepth, qboolean lw2vi
 	return out;
 }
 
+#include "gl_raytrace.h"
+
 //FTESurf Patch 2276: r_speedblur. Motion blur from the camera's movement alone: each pixel's point (from its depth)
 //is projected again from the camera moved back by half the streak, and the pass averages along that line both ways.
 #include "../client/r_speedblur.h"
@@ -564,6 +566,8 @@ void GL_ShutdownPostProcessing(void)
 	GLBE_FBO_Destroy(&taa.fbo);	//FTESurf Patch 2183
 	taa.valid = false;
 	GLBE_FBO_Destroy(&speedblur_fbo);	//FTESurf Patch 2276
+	GLBE_FBO_Destroy(&rays.fbo);
+	memset(&rays, 0, sizeof(rays));
 	GLBE_FBO_Destroy(&fsr.fbo);	//FTESurf Patch 2365
 	GL_LateWarp2_Shutdown();	//FTESurf Patch 1928: the presenter stops and hands the window back first
 	GLBE_FBO_Destroy(&fbo_lwhud);	//FTESurf Patch 1914 (Destroy hands the window back first)
@@ -1101,6 +1105,8 @@ static void R_SetupGL (const float eyematrix[12]/*can be null*/, const vec4_t fo
 			R_SpeedBlur_Capture();	//FTESurf Patch 2276: unjittered, so before r_taa's offset
 		if (taa.jitter && !projmatrix && r_refdef.useperspective)
 			R_TAA_SetupView();	//FTESurf Patch 2183: before the copy, so portal and water views share the offset
+		if (rays.capture && !rays.captured && !projmatrix && !r_refdef.recurse)
+			Ray_Camera();
 		memcpy(r_refdef.m_projection_noclip, r_refdef.m_projection_std, sizeof(r_refdef.m_projection_noclip));	//FTESurf Patch 771: portal views inherit it unclipped
 
 		GL_ViewportUpdate();
@@ -3732,6 +3738,7 @@ void GLR_RenderView (void)
 	shader_t *uwpostproc = scenepp_waterwarp;	//FTESurf Patch 1013
 	float renderscale;	//extreme, but whatever
 	qboolean taaview = false;	//FTESurf Patch 2183: r_taa jitters and blends this view
+	qboolean rayview = false;	//FTESurf Patch 2589
 	qboolean sbview = false;	//FTESurf Patch 2276: r_speedblur blurs this view
 	qboolean fsrview = false;	//FTESurf Patch 2365: r_upscale's FSR upscales this view
 	int oldfbo = 0;
@@ -4041,6 +4048,23 @@ void GLR_RenderView (void)
 		sbview = R_SpeedBlur_Begin() > 0;
 	}
 
+	// No off-camera information on remote servers. Never trace a portal, HUD, VR or secondary view.
+	if (rays.world && (r_raytrace.ival <= 0 || r_raytrace_strength.value <= 0 || rays.serial != r_map_serial ||
+		(!cls.demoplayback && cls.netchan.remote_address.type != NA_LOOPBACK)))
+		Ray_Release();
+	if (r_raytrace.ival > 0 && r_raytrace_strength.value > 0 && !scr_disabled_for_loading && !dofbo &&
+		(cls.demoplayback || (cls.state == ca_active && cls.netchan.remote_address.type == NA_LOOPBACK)) &&
+		cl.worldmodel && (cl.worldmodel->engineflags & MDLF_SOURCEBSP) && cl.worldmodel->surfaces &&
+		!(r_refdef.flags & RDF_NOWORLDMODEL) && r_refdef.stereomethod == STEREO_OFF && !vid.vr &&
+		(!LateWarp_Capturing() || lwcapture) && r_refdef.useperspective && rays.frame != scr_frame_serial &&
+		!gl_config.gles && gl_config.arb_shader_objects && gl_config.ext_framebuffer_objects &&
+		sh_config.texture_non_power_of_two_pic && sh_config.texfmt[PTI_RGBA32F] && sh_config.texture2d_maxsize >= 4096 &&
+		gl_config.maxglslversion >= 130)
+	{
+		rays.frame = scr_frame_serial;
+		rayview = fbdepth = forcedfb = true;
+	}
+
 	fsrview = r_upscale.ival == 1 && renderscale > 0 && renderscale < 1 && !dofbo && !vid.vr &&
 		r_refdef.stereomethod == STEREO_OFF && r_refdef.useperspective && gl_config.arb_shader_objects &&
 		gl_config.ext_framebuffer_objects && sh_config.texture_non_power_of_two_pic && gl_config.maxglslversion >= 130;
@@ -4281,7 +4305,7 @@ void GLR_RenderView (void)
 	{
 		if (taaview)
 			taastats.skipwhy = "a cubemap view";	//Patch 2278: r_taa_stats
-		lwcapture = taaview = sbview = fsrview = false;	//not one perspective camera
+		lwcapture = taaview = sbview = rayview = fsrview = false;	//not one perspective camera
 	}
 	else
 	{
@@ -4289,6 +4313,9 @@ void GLR_RenderView (void)
 			taastats.skipwhy = "no scene colour or depth target";	//Patch 2278: r_taa_stats
 		taaview = taaview && TEXVALID(sourcetex) && TEXVALID(sourcedepth);
 		sbview = sbview && TEXVALID(sourcetex) && TEXVALID(sourcedepth);
+		rayview = rayview && TEXVALID(sourcetex) && TEXVALID(sourcedepth);
+		rays.capture = rayview;
+		rays.captured = false;
 		speedblur.capture = sbview;	//FTESurf Patch 2276
 		speedblur.captured = false;
 		if (taaview)
@@ -4310,6 +4337,7 @@ void GLR_RenderView (void)
 		GLBudget_Set(GPUB_WAIT);	//FTESurf Patch 782: the world walk is CPU; the first batch ends the wait
 		R_RenderScene (lwguard ? lwcrop : NULL);
 		taa.jitter = false;	//FTESurf Patch 2183
+		rays.capture = false;
 		speedblur.capture = false;	//FTESurf Patch 2276
 		if (lwcapture)
 			LateWarp_ViewDrawn();	//FTESurf Patch 1914: the camera it was drawn with
@@ -4364,6 +4392,8 @@ void GLR_RenderView (void)
 	GLBE_RenderToTextureUpdate2d(false);
 	GL_Set2D (2);
 
+	if (rayview)
+		sourcetex = Ray_Pass(sourcetex, sourcedepth, rtflags);
 	if (taaview)
 	{
 		texid_t resolved = R_TAA_Pass(sourcetex, sourcedepth, lw2view);	//first, on the full scene as drawn

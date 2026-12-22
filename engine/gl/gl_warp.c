@@ -137,6 +137,11 @@ void R_SkyShutdown(void)
 	forcedsky = NULL;
 }
 
+const skydome_t *R_StaticSkybox(void)
+{
+	return forcedsky && !cl.skyrotate ? forcedsky->skydome : NULL;
+}
+
 //lets the backend know which fallback envmap it can use.
 texid_t R_GetDefaultEnvmap(void)
 {
