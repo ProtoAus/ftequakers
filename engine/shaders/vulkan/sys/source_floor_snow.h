@@ -72,11 +72,23 @@ vec4 SourceFloorSnow()
 	{
 		vec2 q = wp.xy * (1.0/9.0);	//no height shift: planks a unit apart would seam
 		vec3 hd = SnowNoiseD(q);
+		// Patch 2633: 4x the resolution, as GL's snow_cover: quarter-cell octaves in the relief (2.25 units)
+		// and the grain (0.75), turned off both grids, faded out before their cells shrink to a few pixels.
+		float r2 = 1.0 - smoothstep(0.22, 0.55, foot);
+		if (r2 > 0.0)
+		{
+			vec3 h4 = SnowNoiseD(vec2(q.x * 0.8 - q.y * 0.6, q.x * 0.6 + q.y * 0.8) * 4.0 + 7.31);
+			hd += vec3(h4.x - 0.5, 4.0 * vec2(h4.y * 0.8 + h4.z * 0.6, h4.z * 0.8 - h4.y * 0.6)) * (0.14 * r2);
+		}
 		float h = hd.x;
 		float lit = dot(hd.yz, vec2(0.14, 0.1));	// the slope along one side's light (0.2 units of the cell)
 		float wind = sin(fract(dot(wp.xy, vec2(0.6, 0.8)) * (1.0/14.0)) * 6.2831853 + mid * 9.0 + big * 4.0);
 		float r3 = 1.0 - smoothstep(0.35, 0.8, foot);
-		albedo *= 1.0 + (lit * 0.6 + wind * 0.025 + (h - 0.5) * 0.05) * r9 + (SnowNoise(wp.xy * (1.0/3.0)) - 0.5) * 0.07 * r3;
+		float g3 = (SnowNoise(wp.xy * (1.0/3.0)) - 0.5) * 0.07 * r3;
+		float r1 = 1.0 - smoothstep(0.12, 0.27, foot);
+		if (r1 > 0.0)
+			g3 += (SnowNoise(vec2(wp.x * 0.6 + wp.y * 0.8, wp.y * 0.6 - wp.x * 0.8) * (4.0/3.0) + 3.17) - 0.5) * 0.05 * r1;
+		albedo *= 1.0 + (lit * 0.6 + wind * 0.025 + (h - 0.5) * 0.05) * r9 + g3;
 		albedo *= vec3(1.0) - vec3(0.03, 0.015, 0.0) * clamp(-lit * 6.0, 0.0, 1.0) * r9;
 	}
 
