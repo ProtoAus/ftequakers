@@ -16,6 +16,14 @@
 
 **Verified.** Dedicated server (0.2.4 Linux release fteqw-sv64 + hl2 plugin, map sha256 2bbe2744...06db), saves of all edicts after spawn: sv_battle 0 keeps 7 func_door with `*139` at 584 -1584 1541.55 and prints nothing; sv_battle 1 and 2 print the line once and save 6 func_door, `*139` left only in the model precache table, `*8` and the button `*26` kept, no QC error. Build 0 warnings.
 
+## Patch 2592 — Trick Surf practice on three CS:S maps (server and menu QC only)
+
+**Problem.** The new Trick Surf maps have named brushes rather than race zones. World of Surf discarded unwired triggers and hid unzoned maps. Older variants do not have the same geometry.
+
+**Change.** Only the three named builds with matching server checksums and complete, active route brushes play a practice drill. Consume entries once per player command; repeated objectives require another entry. Christmas Jungle also has guided Fish practice, not a competitive timer. Default Maps has a Trick Surf filter, and lobby 10 adds those maps without losing its previous rotation. No engine or network change.
+
+**Verified.** The release dedicated Linux engine and a separate socket client played each short drill to completion from rest. Fish advanced through the booster and restarted; moving by setpos interrupted it. The menu listed only three builds with Show all off. Isolated ARM lobby spawns also passed on all three, normal surf_dune (60 zones) and Battle Surf (P2593). Full 19-step Fish playthrough and official rules parity are not established.
+
 ## Patch 2590 — Skip cleared frustum bits in the Source world walk (HL2 client plugin)
 
 **Problem.** Each node still scanned the full list of plane numbers whenever any plane remained. In a sample of 6,068,244 nonempty masks, 1,952,074 had only one bit set.
