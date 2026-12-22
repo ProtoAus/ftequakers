@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2604 — Greatriver's grenade switch dispenses a baseball (server QC only)
+
+**Problem.** Lex, 22 Dec: can the grenade switch dispense a baseball? The map does have a weapon_hegrenade named weapon. The generic weapon handler turned it into a static pickup above the switch and removed it before temp1 could capture it. Pressing nadeone sent ForceSpawn to deagle1 with no member to copy.
+
+**Change.** Keep that grenade for the map's template in Battle Surf only. On each maker copy drop an unowned, harmless baseball from the chute itself. The grenade's relative offset starts a ball inside the wall. The ordinary pickup, carrying limit, switch wait and round cleanup still apply. No new protocol or client work.
+
+**Verified.** Dedicated test VM on surf_greatriver_xtreme_v4: originally 95 balls before and after a press, zero template members. Now 94 plus one per press by F, swing (bat, stick and lance hit paths) or baseball. Each dropped to the floor after 1.5 s and a bot collected it. A full inventory or stick prevented pickup. Locked and busy presses did nothing; next press at eight seconds worked (six-second wait plus two 0.8 s moves). Reset restored 94 and no dispenser pickup. Bomb Surf and ordinary surf controls stayed at zero. Not visually checked in a client.
+
 ## Patch 2602 — Reuse exact model lighting at the same point (HL2 client plugin)
 
 **Problem.** Even when a model stands still, its approximate lighting can need another pass. This also repeated the separate exact calculation for the Source shader. On Canals, many models sampled the same points over and over.
