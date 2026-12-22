@@ -2,10 +2,26 @@
 """Exercise the movie renderer's real BVH builder, independent of a window or map."""
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 
-src = (Path(__file__).resolve().parents[1] / 'engine/gl/gl_raytrace.h').read_text()
+engine = Path(__file__).resolve().parents[1] / 'engine'
+src = (engine / 'gl/gl_raytrace.h').read_text()
+shader = (engine / 'shaders/glsl/ftesurf_raytrace.glsl').read_text()
+# The GL 1.30 reader addresses a flat array using the C writer's layout.
+# Changing a header or vertex stride in just one of them scrambles every ray.
+def define(name):
+    return int(re.search(r'^#define ' + name + r' (\d+)', src, re.M)[1])
+
+
+width, header, stride = map(define, ('RAY_WIDTH', 'RAY_HEADER', 'RAY_STRIDE'))
+assert width == 1 << (width.bit_length() - 1)
+assert f'ivec2(i & {width-1}, i >> {width.bit_length()-1})' in shader
+assert f'node = {header};' in shader and header >= 12+4*4
+assert f'min(node,first+{4*stride}); i += {stride}' in shader
+assert stride == 7 and 'readTree(surface+6)' in shader
+assert shader.count('vec4 readTree(') == 1
 geometry = src[src.index('#define RAY_WIDTH'):src.index('} raytri_t;') + len('} raytri_t;')]
 builder = src[src.index('static int Ray_Node('):src.index('static qboolean Ray_Surface(')]
 fixture = r'''
@@ -34,8 +50,8 @@ static int walk(vec4_t *tree, int node, int limit, int parent, int *seen, int n)
         int right = walk(tree,node+2,end,node,seen,n);
         assert(walk(tree,right,end,node,seen,n) == end);
     } else {
-        assert(end == node+2+6*count);
-        for (int i=node+2; i<end; i+=6) {
+        assert(end == node+2+RAY_STRIDE*count);
+        for (int i=node+2; i<end; i+=RAY_STRIDE) {
             int id = tree[i][3];
             assert(id>=0 && id<n && !seen[id]++);
             for (int j=0; j<3; j++)
@@ -55,7 +71,7 @@ int main(void)
             int n = sizes[s];
             raytri_t *t = calloc(n,sizeof(*t));
             int *seen = calloc(n,sizeof(*seen));
-            int limit = RAY_HEADER + 10*n;
+            int limit = RAY_HEADER + (4+RAY_STRIDE)*n;
             vec4_t *tree = calloc(limit,sizeof(*tree));
             assert(t && tree && seen);
             for (int i=0; i<n; i++) {

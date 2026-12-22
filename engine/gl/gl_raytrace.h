@@ -1,19 +1,23 @@
 /* FTESurf Patch 2589: local movie reflections. Included by gl_rmain.c.
  * Build from the render meshes, not collision brushes or the current PVS.
- * A flat, threaded BVH fits in an ordinary float texture. Only its first six
- * texels change with the camera. The two atlases snapshot loaded materials
- * and the first baked light style; no readback or material binds per ray. */
-extern cvar_t r_raytrace, r_raytrace_strength, gl_overbright;
+ * A flat, threaded BVH fits in an ordinary float texture. Only the header
+ * updates each frame. Two atlases snapshot loaded materials and the first
+ * baked light style and its direction; no readback or material binds per ray. */
+extern cvar_t r_raytrace, r_raytrace_strength, r_raytrace_bump, r_raytrace_contact;
+extern cvar_t r_raytrace_lamps, r_raytrace_grade, gl_overbright;
+extern cvar_t r_raytrace_gi, r_raytrace_volume, r_raytrace_samples;
+extern cvar_t r_fog_linear, r_fog_source, r_fog_exp2, r_fog_radial;
 
 #define RAY_WIDTH 2048
 #define RAY_LIMIT 524288
-#define RAY_HEADER 9 // camera, settings and three pairs of skybox faces
+#define RAY_HEADER 191 // 28 camera/surface + 3 transport/sun + 32 volume lights of 5 texels each
+#define RAY_STRIDE 7
 #define RAY_FLAGS ((RT_IMAGEFLAGS & ~IF_LINEAR) | IF_NEAREST | IF_NOSRGB)
 
 typedef struct
 {
 	vec3_t centre;
-	vec4_t data[6]; // position and two edges (w: base tile, light tile, reflective), then three pairs of UVs
+	vec4_t data[RAY_STRIDE]; // position and edges (w: base, light, polish), UV pairs, material tiles
 } raytri_t;
 
 typedef struct
@@ -25,12 +29,13 @@ typedef struct
 static struct
 {
 	fbostate_t fbo;
-	shader_t *shader;
-	texid_t tree, base, light, view;
+	shader_t *shader, *transport, *compose;
+	texid_t tree, base, light, view, lighting;
+	qboolean lightingwarned;
 	quint64_t serial, frame;
 	const model_t *world;
 	qboolean capture, captured, ready;
-	vec4_t camera[6];
+	vec4_t camera[RAY_HEADER];
 } rays;
 
 static int Ray_Tile(rayatlas_t *atlas, texid_t image)
@@ -104,7 +109,7 @@ static int Ray_Node(vec4_t *tree, int at, raytri_t *tri, int n)
 	if (n <= 4)
 	{
 		hi[3] = n;
-		for (i = 0; i < n; i++, next += 6)
+		for (i = 0; i < n; i++, next += RAY_STRIDE)
 			memcpy(tree + next, tri[i].data, sizeof(tri[i].data));
 	}
 	else
@@ -134,12 +139,37 @@ static qboolean Ray_Surface(const msurface_t *s)
 		!(s->sbatch->shader->flags & (SHADER_NODRAW | SHADER_BLEND | SHADER_HASREFRACT | SHADER_HASREFLECT));
 }
 
+// P2595: use the same mask conventions as vmt/lightmapped. Tile indices
+// are shared with albedo; the negative values select an alpha channel.
+static float Ray_Material(const shader_t *shader, rayatlas_t *base, vec4_t material)
+{
+	const texnums_t *maps = shader->defaulttextures;
+	const char *args = shader->prog && shader->prog->name ? shader->prog->name : "";
+	const char *tint = strstr(args, "#ENVTINT=");
+	float r, g, b;
+	material[0] = maps ? Ray_Tile(base, maps->bump) : -1;
+	material[2] = -1;
+	material[3] = strstr(args, "#SSBUMP") != NULL;
+	if (!(shader->flags & SHADER_HASREFLECTCUBE))
+		return 0;
+	if (strstr(args, "#ENVFROMMASK") && maps)
+		material[2] = Ray_Tile(base, maps->reflectmask);
+	else if (strstr(args, "#ENVFROMBASE"))
+		material[2] = -2;
+	else if (strstr(args, "#ENVFROMNORM"))
+		material[2] = -3;
+	// The artist's cubemap scale is a cue, not a physical roughness value.
+	if (tint && sscanf(tint, "#ENVTINT=%f,%f,%f", &r, &g, &b) == 3)
+		return bound(0, max(r, max(g,b)), 1);
+	return 1;
+}
+
 static qboolean Ray_Build(const model_t *world)
 {
 	rayatlas_t base = {0}, lm = {0};
 	const msurface_t *surfs = world->surfaces + world->firstmodelsurface;
 	const skydome_t *sky = R_StaticSkybox();
-	int i, j, k, count = 0, n = 0, end, height;
+	int i, j, k, count = 0, n = 0, end, height, bumped = 0, directional = 0, glossy = 0, masked = 0;
 	raytri_t *tris;
 	vec4_t *tree;
 	for (i = 0; i < world->nummodelsurfaces; i++)
@@ -163,6 +193,8 @@ static qboolean Ray_Build(const model_t *world)
 		const msurface_t *s = &surfs[i];
 		const mesh_t *m = s->mesh;
 		int tex, light, page;
+		vec4_t material = {-1,-1,-1,0};
+		float polish = 0;
 		if (!Ray_Surface(s))
 			continue;
 		// On Source maps SURF_DRAWBACKGROUND means OFFNODE, including ramp faces, not sky.
@@ -172,6 +204,16 @@ static qboolean Ray_Build(const model_t *world)
 			tex = m->st_array && s->sbatch->shader->defaulttextures ? Ray_Tile(&base, s->sbatch->shader->defaulttextures->base) : -1;
 		page = s->sbatch->lightmap[0];
 		light = m->lmst_array[0] && page >= 0 && page < numlightmaps && lightmap[page] ? Ray_Tile(&lm, lightmap[page]->lightmap_texture) : -1;
+		if (tex >= 0)
+		{
+			polish = Ray_Material(s->sbatch->shader, &base, material);
+			if (light >= 0 && material[0] >= 0 && lightmap[page]->hasdeluxe && page+1 < numlightmaps && lightmap[page+1])
+				material[1] = Ray_Tile(&lm, lightmap[page+1]->lightmap_texture);
+			bumped += material[0] >= 0;
+			directional += material[1] >= 0;
+			glossy += polish > 0;
+			masked += material[2] != -1;
+		}
 		for (j = 0; j <= m->numindexes-3; j += 3)
 		{
 			raytri_t *t = &tris[n];
@@ -196,12 +238,13 @@ static qboolean Ray_Build(const model_t *world)
 			}
 			t->data[0][3] = tex;
 			t->data[1][3] = light;
-			t->data[2][3] = (s->sbatch->shader->flags & SHADER_HASREFLECTCUBE) ? 1 : 0;
+			t->data[2][3] = polish;
+			memcpy(t->data[6], material, sizeof(material));
 			n++;
 		}
 	}
-	// At most 2*n-1 nodes of two texels each, plus six texels per triangle.
-	height = (RAY_HEADER + 10*n + RAY_WIDTH-1)/RAY_WIDTH;
+	// At most 2*n-1 nodes of two texels each, plus the packed triangles.
+	height = (RAY_HEADER + (4+RAY_STRIDE)*n + RAY_WIDTH-1)/RAY_WIDTH;
 	tree = n ? calloc(height * RAY_WIDTH, sizeof(*tree)) : NULL;
 	if (!tree)
 	{
@@ -210,7 +253,7 @@ static qboolean Ray_Build(const model_t *world)
 	}
 	for (i = 0; i < 6; i++)
 	{
-		float *face = tree[6+i/2] + 2*(i%2);
+		float *face = rays.camera[6+i/2] + 2*(i%2);
 		face[0] = sky ? Ray_Tile(&base, sky->farbox_textures[i]) : -1;
 		face[1] = sky && sky->farbox_tscale[i] > 0 ? sky->farbox_tscale[i] : 1;
 	}
@@ -232,6 +275,7 @@ static qboolean Ray_Build(const model_t *world)
 	rays.camera[5][1] = lm.side;
 	rays.camera[5][2] = end;
 	Con_Printf("r_raytrace: %i static triangles, %i texture tiles, %i lightmap pages\n", n, base.count, lm.count);
+	Con_Printf("r_raytrace: %i bumped, %i directional, %i reflective, %i masked faces, %i local lights\n", bumped, directional, glossy, masked, (int)rays.camera[11][3]);
 	return true;
 }
 
@@ -242,9 +286,68 @@ static void Ray_Release(void)
 	if (rays.base) Image_UnloadTexture(rays.base);
 	if (rays.light) Image_UnloadTexture(rays.light);
 	if (rays.view) Image_UnloadTexture(rays.view);
-	rays.tree = rays.base = rays.light = rays.view = NULL;
+	if (rays.lighting) Image_UnloadTexture(rays.lighting);
+	rays.tree = rays.base = rays.light = rays.view = rays.lighting = NULL;
 	rays.world = NULL;
 	rays.ready = false;
+}
+
+static qboolean Ray_Enabled(void)
+{
+	return r_raytrace.ival > 0 && (r_raytrace_strength.value > 0 || r_raytrace_gi.value > 0 || r_raytrace_volume.value > 0);
+}
+
+// The strongest spots at a moving point can change discontinuously.
+// For scattering, blend the spots of fixed probes on a tetrahedral grid
+// instead. Shared vertices agree at cell boundaries, without frame history.
+static int Ray_VolumeLights(const vec3_t origin, int count)
+{
+	vec3_t corner, fraction;
+	int order[3] = {0,1,2};
+	int i, j, vertex;
+	for (i = 0; i < 3; i++)
+	{
+		corner[i] = floor(origin[i]/192.0)*192.0;
+		fraction[i] = (origin[i]-corner[i])/192.0;
+		for (j = i; j > 0 && fraction[order[j]] > fraction[order[j-1]]; j--)
+		{
+			int swap = order[j];
+			order[j] = order[j-1];
+			order[j-1] = swap;
+		}
+	}
+	for (vertex = 0; vertex <= 3; vertex++)
+	{
+		vec4_t lights[SRCLIGHT_VEC4S];
+		float weight = (vertex ? fraction[order[vertex-1]] : 1) - (vertex < 3 ? fraction[order[vertex]] : 0);
+		int n;
+		if (vertex)
+			corner[order[vertex-1]] += 192;
+		if (weight <= 0 || !cl.worldmodel->LightPointSource(cl.worldmodel, corner, true, (float *)lights))
+			continue;
+		n = bound(0, (int)lights[0][3]-1, min(4,SRCLIGHT_MAX));
+		for (i = 0; i < n; i++)
+		{
+			const void *src = lights+6+4*i;
+			// Bare point lights are invisible bake helpers on many Source maps.
+			// Their diffuse contribution comes through the lit world, not halos.
+			if (lights[6+4*i][3] != 1)
+				continue;
+			for (j = 0; j < count; j++)
+				if (!memcmp(src, rays.camera+31+5*j, 4*sizeof(vec4_t)))
+					break;
+			if (j == count)
+			{
+				if (count == 32)
+					continue;
+				memcpy(rays.camera+31+5*j, src, 4*sizeof(vec4_t));
+				rays.camera[35+5*j][0] = 0;
+				count++;
+			}
+			rays.camera[35+5*j][0] += weight;
+		}
+	}
+	return count;
 }
 
 static void Ray_Camera(void)
@@ -263,13 +366,117 @@ static void Ray_Camera(void)
 	rays.camera[4][0] = p[14];
 	rays.camera[4][1] = bound(0, r_raytrace_strength.value, 1);
 	rays.camera[4][2] = bound(1, r_raytrace.ival, 2);
+	// Capture the actual blended world fog, not the map's startup entity or
+	// the 2D view. Modes: 0 off, 1/2 exponential, 3 linear, 4 Source linear.
+	R_ExposedFogColour(rays.camera[9]);
+	rays.camera[9][3] = r_refdef.globalfog.alpha;
+	rays.camera[10][0] = r_refdef.globalfog.depthbias;
+	rays.camera[10][1] = r_refdef.globalfog.density;
+	rays.camera[10][2] = !r_refdef.globalfog.density ? 0 : r_fog_linear.ival ? (r_fog_source.ival ? 4 : 3) : (r_fog_exp2.ival ? 2 : 1);
+	rays.camera[10][3] = r_fog_radial.ival > 0;
+	rays.camera[5][3] = bound(0, r_raytrace_grade.value, 1);
+	rays.camera[11][0] = r_raytrace_bump.ival != 0;
+	rays.camera[11][1] = bound(0, r_raytrace_contact.value, 1);
+	rays.camera[11][2] = bound(0, r_raytrace_lamps.value, 2);
+	rays.camera[28][0] = bound(0, r_raytrace_gi.value, 2);
+	rays.camera[28][1] = bound(0, r_raytrace_volume.value, 2);
+	rays.camera[28][2] = bound(4, r_raytrace_samples.ival, 32);
+	rays.camera[11][3] = 0;
+	if (rays.camera[11][2] > 0 && cl.worldmodel->LightPointSource)
+	{
+		vec4_t lights[SRCLIGHT_VEC4S];
+		if (cl.worldmodel->LightPointSource(cl.worldmodel, r_origin, true, (float*)lights))
+		{
+			int count = bound(0, (int)lights[0][3]-1, min(4,SRCLIGHT_MAX));
+			rays.camera[11][3] = count;
+			memcpy(rays.camera+12, lights+6, count*4*sizeof(vec4_t));
+		}
+	}
+	rays.camera[28][3] = 0;
+	if (rays.camera[28][1] > 0)
+	{
+		if (cl.worldmodel->LightPointSource)
+		{
+			vec3_t sample;
+			int count;
+			VectorMA(r_origin, 96, vpn, sample);
+			count = Ray_VolumeLights(sample, 0);
+			VectorMA(r_origin, 640, vpn, sample);
+			rays.camera[28][3] = Ray_VolumeLights(sample, count);
+		}
+#ifdef RTLIGHTS
+		{
+			extern cvar_t r_shadows_sunlm, r_shadows_sundir;
+			VectorCopy(r_shadows_sunlm.vec4, rays.camera[29]);
+			VectorNegate(r_shadows_sundir.vec4, rays.camera[30]);
+		}
+#endif
+	}
 	rays.captured = true;
+}
+
+// Same camera and depth for both passes. No current render target is also
+// sampled; restore FBO and viewport on failure before trying the old pass.
+static qboolean Ray_Draw(shader_t *shader, texid_t out, texid_t scene, texid_t depth)
+{
+	int oldfbo;
+	qboolean ok;
+	GLBE_FBO_Sources(scene, depth);
+	oldfbo = GLBE_FBO_Update(&rays.fbo, 0, &out, 1, r_nulltex, out->width, out->height, 0);
+	ok = qglCheckFramebufferStatusEXT(GL_FRAMEBUFFER_EXT) == GL_FRAMEBUFFER_COMPLETE_EXT;
+	if (ok)
+	{
+		qglViewport(0, 0, out->width, out->height);
+		R2D_ScalePic(0, 0, vid.fbvwidth, vid.fbvheight, shader);
+		if (R2D_Flush)
+			R2D_Flush();
+	}
+	GLBE_FBO_Pop(oldfbo);
+	GL_ViewportUpdate();
+	return ok;
+}
+
+static shader_t *Ray_Shader(const char *name, const char *variant, qboolean lighting)
+{
+	return R_RegisterShader(name, SUF_NONE, va(
+		"{\nprogram ftesurf_raytrace%s\naffine\n"
+		"{\nmap $sourcecolour\nnodepthtest\n}\n"
+		"{\nmap $sourcedepth\n}\n"
+		"{\nmap $rt:rt/$raytree\n}\n"
+		"{\nmap $rt:rt/$raybase\n}\n"
+		"{\nmap $rt:rt/$raylight\n}\n%s}\n", variant,
+		lighting ? "{\nmap $rt:rt/$raytransport\n}\n" : ""));
+}
+
+static qboolean Ray_Transport(texid_t scene, texid_t depth)
+{
+	int w = (scene->width+2)/3, h = (scene->height+2)/3;
+	if (!sh_config.texfmt[PTI_RGBA16F])
+		return false;
+	// Two side-by-side fields. Diffuse irradiance needs the full-res receiver
+	// albedo; in-scattered light must not be tinted by that surface.
+	rays.lighting = R2D_RT_Configure("rt/$raytransport", 2*w, h, PTI_RGBA16F, RAY_FLAGS);
+	if (!TEXLOADED(rays.lighting) || rays.lighting->format != PTI_RGBA16F)
+		return false;
+	if (!rays.transport)
+	{
+		rays.transport = Ray_Shader("fte_raytransport", "#TRACEGI", false);
+		Con_Printf("r_raytrace: lighting %ix%i, GI %.2f, volume %.2f, %i samples, %i spotlights, sun %s\n",
+			w, h, rays.camera[28][0], rays.camera[28][1], (int)rays.camera[28][2], (int)rays.camera[28][3],
+			DotProduct(rays.camera[29], rays.camera[29]) > 0 ? "on" : "off");
+	}
+	if (!rays.compose)
+		rays.compose = Ray_Shader("fte_raycompose", "#COMPOSITEGI", true);
+	if (!rays.transport || !rays.transport->prog || rays.transport->numpasses != 5 ||
+		!rays.compose || !rays.compose->prog || rays.compose->numpasses != 6)
+		return false;
+	return Ray_Draw(rays.transport, rays.lighting, scene, depth);
 }
 
 static texid_t Ray_Pass(texid_t scene, texid_t depth, unsigned int flags)
 {
 	texid_t out;
-	int oldfbo;
+	shader_t *shader;
 	if (!rays.captured || !TEXVALID(scene) || !TEXVALID(depth))
 		return scene;
 	if (R2D_Flush)
@@ -285,37 +492,31 @@ static texid_t Ray_Pass(texid_t scene, texid_t depth, unsigned int flags)
 	}
 	if (!rays.ready)
 		return scene;
-	if (!rays.shader)
-		rays.shader = R_RegisterShader("fte_raytrace", SUF_NONE,
-			"{\nprogram ftesurf_raytrace\naffine\n"
-			"{\nmap $sourcecolour\nnodepthtest\n}\n"
-			"{\nmap $sourcedepth\n}\n"
-			"{\nmap $rt:rt/$raytree\n}\n"
-			"{\nmap $rt:rt/$raybase\n}\n"
-			"{\nmap $rt:rt/$raylight\n}\n}\n");
-	if (!rays.shader || !rays.shader->prog || rays.shader->numpasses != 5)
-		return scene;
+	shader = NULL;
 	// R_UpdateHDR runs during the world draw, after the camera was set up.
 	rays.camera[4][3] = (cl.worldmodel->engineflags & MDLF_NEEDOVERBRIGHT) ? 1 << bound(0, gl_overbright.ival, 2) : 1;
 	if (r_refdef.hdr_value > 0)
 		rays.camera[4][3] *= r_refdef.hdr_value;
 	GL_MTBind(0, GL_TEXTURE_2D, rays.tree);
 	qglTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, countof(rays.camera), 1, GL_RGBA, GL_FLOAT, rays.camera);
-	rays.view = out = R2D_RT_Configure("rt/$rayview", scene->width, scene->height, scene->format, flags);
-	if (!TEXLOADED(out))
-		return scene;
-	GLBE_FBO_Sources(scene, depth);
-	oldfbo = GLBE_FBO_Update(&rays.fbo, 0, &out, 1, r_nulltex, scene->width, scene->height, 0);
-	if (qglCheckFramebufferStatusEXT(GL_FRAMEBUFFER_EXT) == GL_FRAMEBUFFER_COMPLETE_EXT)
+	if (rays.camera[28][0] > 0 || rays.camera[28][1] > 0)
 	{
-		qglViewport(0, 0, scene->width, scene->height);
-		R2D_ScalePic(0, 0, vid.fbvwidth, vid.fbvheight, rays.shader);
-		if (R2D_Flush)
-			R2D_Flush();
+		if (Ray_Transport(scene, depth))
+			shader = rays.compose;
+		else if (!rays.lightingwarned)
+		{
+			rays.lightingwarned = true;
+			Con_Printf(CON_WARNING "r_raytrace: transport unavailable; using reflections only\n");
+		}
 	}
-	else
-		out = scene;
-	GLBE_FBO_Pop(oldfbo);
-	GL_ViewportUpdate();
-	return out;
+	if (!shader)
+	{
+		if (!rays.shader)
+			rays.shader = Ray_Shader("fte_raytrace", "", false);
+		shader = rays.shader;
+		if (!shader || !shader->prog || shader->numpasses != 5 || rays.camera[4][1] <= 0)
+			return scene;
+	}
+	rays.view = out = R2D_RT_Configure("rt/$rayview", scene->width, scene->height, scene->format, flags);
+	return TEXLOADED(out) && Ray_Draw(shader, out, scene, depth) ? out : scene;
 }

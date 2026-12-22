@@ -2210,15 +2210,13 @@ void VARGS Q_strlcatfz (char *dest, size_t *offset, size_t size, const char *fmt
 	va_end (argptr);
 	*offset += strlen(dest);
 }
-struct programpermu_s *Shader_LoadPermutation(program_t *prog, unsigned int p)
+static struct programpermu_s *Shader_BeginPermutation(program_t *prog, unsigned int p)
 {
 	const char *permutationdefines[3];
 	struct programpermu_s *pp;
 	size_t n, pn = 0;
 	char defines[8192];
 	size_t offset;
-	qboolean fail = false;
-	double ready_start = (mapready.observing && !mapready.warming) ? Sys_DoubleTime() : 0;
 
 	extern cvar_t r_glsl_pbr, gl_specular, gl_specular_power;
 	extern cvar_t r_shadows_throwfade;	//nettest: contact-shadow gap fade, injected alongside FAKESHADOWS
@@ -2229,8 +2227,6 @@ struct programpermu_s *Shader_LoadPermutation(program_t *prog, unsigned int p)
 	extern cvar_t r_shadows_propshadows_max;	//nettest Phase-1: how many perspective prop cells the atlas carries
 	extern cvar_t r_shadows_propshadows_worldmask;	//Patch 120: halves the live cell budget -- must be mirrored below
 
-	if (~prog->supportedpermutations & p)
-		return NULL;	//o.O
 	pp = Z_Malloc(sizeof(*pp));
 	pp->permutation = p;
 	*defines = 0;
@@ -2357,14 +2353,25 @@ struct programpermu_s *Shader_LoadPermutation(program_t *prog, unsigned int p)
 	permutationdefines[pn++] = NULL;
 
 	if (!sh_config.pCreateProgram(prog, pp, prog->shaderver, permutationdefines, prog->shadertext, prog->tess?prog->shadertext:NULL, prog->tess?prog->shadertext:NULL, prog->geom?prog->shadertext:NULL, prog->shadertext, prog->warned, NULL))
-		prog->warned = fail = true;
+	{
+		prog->warned = true;
+		Z_Free(pp);
+		return NULL;
+	}
+	return pp;
+}
 
-	//extra loop to validate the programs actually linked properly.
-	//delaying it like this gives certain threaded drivers a chance to compile them all while we're messing around with other junk
-	if (!fail && sh_config.pValidateProgram && !sh_config.pValidateProgram(prog, pp, prog->warned, NULL))
-		prog->warned = fail = true;
-
-	if (!fail && sh_config.pProgAutoFields)
+static struct programpermu_s *Shader_FinishPermutation(program_t *prog, struct programpermu_s *pp)
+{
+	if (!pp)
+		return NULL;
+	if (sh_config.pValidateProgram && !sh_config.pValidateProgram(prog, pp, prog->warned, NULL))
+	{
+		prog->warned = true;
+		Z_Free(pp);
+		return NULL;
+	}
+	if (sh_config.pProgAutoFields)
 	{
 		char *cvarnames[64+1];
 		int cvartypes[64];
@@ -2381,12 +2388,17 @@ struct programpermu_s *Shader_LoadPermutation(program_t *prog, unsigned int p)
 		cvarnames[i] = NULL; //no more
 		sh_config.pProgAutoFields(prog, pp, cvarnames, cvartypes);
 	}
-	MapReady_Compiled(prog, p, ready_start, fail);
-	if (fail)
-	{
-		Z_Free(pp);
+	return pp;
+}
+
+struct programpermu_s *Shader_LoadPermutation(program_t *prog, unsigned int p)
+{
+	double start = (mapready.observing && !mapready.warming) ? Sys_DoubleTime() : 0;
+	struct programpermu_s *pp;
+	if (~prog->supportedpermutations & p)
 		return NULL;
-	}
+	pp = Shader_FinishPermutation(prog, Shader_BeginPermutation(prog, p));
+	MapReady_Compiled(prog, p, start, !pp);
 	return pp;
 }
 
@@ -5970,12 +5982,75 @@ void R_MapReadyInfo_f(void)
 //pass 0 is the list; 1 (Patch 1574, small programs whole) and 2 (Patch 1578, fog variants) are speculative and counted
 //apart, so the listed closure (ready-closure) means what it did
 #define MAPREADY_COUNT(n) (*(pass == 4 ? &mapready.prop##n : pass == 3 ? &mapready.pred##n : pass == 2 ? &mapready.fog##n : pass ? &mapready.whole##n : &mapready.n))++
-static void MapReady_WarmPerm(program_t *prog, unsigned int p, unsigned int *seen, double deadline, int pass)
+// The driver can link several programs at once. Keep unfinished links private:
+// checking link status or looking up uniforms waits for that program. Finish the
+// batch before a loading-screen redraw, a new pass, or returning to the game.
+#define MAPREADY_PRIORITY 5
+typedef struct {
+	unsigned int count, limit;
+	struct {
+		program_t *prog;
+		struct programpermu_s *variant;
+		unsigned int perm;
+		int pass;
+	} links[8];
+} mapready_batch_t;
+
+static void MapReady_FinishBatch(mapready_batch_t *batch)
 {
+	unsigned int i;
+	for (i = 0; i < batch->count; i++)
+	{
+		program_t *prog = batch->links[i].prog;
+		unsigned int p = batch->links[i].perm;
+		int pass = batch->links[i].pass;
+		struct programpermu_s *variant;
+		MapReady_KeepAlive();
+		variant = Shader_FinishPermutation(prog, batch->links[i].variant);
+		if (pass == MAPREADY_PRIORITY)
+		{
+			if (variant) mapready.prioritycompiled++;
+			else mapready.priorityfailed++; // ordinary passes may retry
+		}
+		else if (variant)
+			MAPREADY_COUNT(compiled);
+		else
+		{
+			variant = prog->permu[0];
+			MAPREADY_COUNT(failed);
+		}
+		prog->permu[p] = variant;
+	}
+	batch->count = 0;
+}
+
+static void MapReady_Submit(mapready_batch_t *batch, program_t *prog, unsigned int p, int pass)
+{
+	unsigned int i = batch->count++;
+	MapReady_KeepAlive();
+	batch->links[i].prog = prog;
+	batch->links[i].perm = p;
+	batch->links[i].pass = pass;
+	batch->links[i].variant = (~prog->supportedpermutations & p) ? NULL : Shader_BeginPermutation(prog, p);
+	if (batch->count >= batch->limit || Sys_DoubleTime() >= mapready.nextprogress)
+		MapReady_FinishBatch(batch);
+}
+
+static void MapReady_WarmPerm(mapready_batch_t *batch, program_t *prog, unsigned int p, unsigned int *seen, double deadline, int pass)
+{
+	unsigned int i;
 	if (!p || (seen[p >> 5] & (1u << (p & 31))))
 		return;
 	seen[p >> 5] |= 1u << (p & 31);
 	MAPREADY_COUNT(eligible);
+	// Distinct materials can request the same still-linking permutation.
+	if (!prog->permu[p] && pass == 3)
+		for (i = 0; i < batch->count; i++)
+			if (batch->links[i].prog == prog && batch->links[i].perm == p)
+			{
+				MapReady_FinishBatch(batch);
+				break;
+			}
 	if (prog->permu[p])
 	{
 		if (prog->permu[p] == prog->permu[0])
@@ -5990,16 +6065,8 @@ static void MapReady_WarmPerm(program_t *prog, unsigned int p, unsigned int *see
 		MAPREADY_COUNT(pending);
 		return;
 	}
-	MapReady_KeepAlive();
-	prog->permu[p] = Shader_LoadPermutation(prog, p);
-	if (!prog->permu[p])
-	{
-		prog->permu[p] = prog->permu[0];
-		MAPREADY_COUNT(failed);
-	}
-	else
-		MAPREADY_COUNT(compiled);
-	if (pass != 4 && !mapready.propdeadline)
+	MapReady_Submit(batch, prog, p, pass);
+	if (!batch->count && pass != 4 && !mapready.propdeadline)
 		MapReady_Progress(pass == 2 ? "fog" : pass == 3 ? "materials" : "effects");
 }
 #undef MAPREADY_COUNT
@@ -6022,16 +6089,6 @@ static program_t *MapReady_PriorityLookup(program_t **programs, unsigned int cou
 		match = prog;
 	}
 	return match;
-}
-static qboolean MapReady_PriorityTry(program_t *prog, unsigned int p)
-{
-	struct programpermu_s *variant;
-	MapReady_KeepAlive();
-	variant = Shader_LoadPermutation(prog, p);
-	if (!variant)
-		return false; // leave the empty slot so the ordinary path can retry
-	prog->permu[p] = variant;
-	return true;
 }
 // Reject a malformed route list before letting it replace ordinary map priority.
 static qboolean MapReady_ValidRoute(const char *line, const char *header)
@@ -6067,7 +6124,7 @@ static qboolean MapReady_ValidRoute(const char *line, const char *header)
 	return entries != 0;
 }
 
-static qboolean MapReady_Priority(program_t **programs, unsigned int count, double deadline, qboolean route)
+static qboolean MapReady_Priority(mapready_batch_t *batch, program_t **programs, unsigned int count, double deadline, qboolean route)
 {
 	struct { unsigned int perm; const char *name; } tried[MAPREADY_PRIORITY_ENTRIES];
 	char stem[MAX_QPATH], path[MAX_QPATH+32], header[128], *buf, *line, *nl, *name, *end;
@@ -6150,12 +6207,12 @@ static qboolean MapReady_Priority(program_t **programs, unsigned int count, doub
 		}
 		else if (Sys_DoubleTime() >= deadline)
 			mapready.prioritypending++;
-		else if (MapReady_PriorityTry(prog, p))
-			mapready.prioritycompiled++;
 		else
-			mapready.priorityfailed++;
-		MapReady_Progress(route ? "route" : "map");
+			MapReady_Submit(batch, prog, p, MAPREADY_PRIORITY);
+		if (!batch->count)
+			MapReady_Progress(route ? "route" : "map");
 	}
+	MapReady_FinishBatch(batch);
 	BZ_Free(buf);
 	return ntried != 0;
 }
@@ -6195,7 +6252,7 @@ static unsigned int MapReady_TexBits(const texnums_t *tn)
 		tp |= PERMUTATION_REFLECTCUBEMASK;
 	return tp;
 }
-static void MapReady_Predict(double deadline, qboolean withfog, qboolean secondary, unsigned int shadowbit, qboolean shadowonly)
+static void MapReady_Predict(mapready_batch_t *batch, double deadline, qboolean withfog, qboolean secondary, unsigned int shadowbit, qboolean shadowonly)
 {
 	unsigned int seen[(PERMUTATIONS + 31) / 32];
 	unsigned int i, j, tp, perm;
@@ -6225,12 +6282,13 @@ static void MapReady_Predict(double deadline, qboolean withfog, qboolean seconda
 				continue;	//permutation 0: compiled with the program
 			mapready.pred++;
 			memset(seen, 0, sizeof(seen));
-			MapReady_WarmPerm(prog, perm, seen, deadline, 3);
+			MapReady_WarmPerm(batch, prog, perm, seen, deadline, 3);
 			if (mapready.trace)
 				Con_Printf("mapready trace: predict%s %x of %x %s for %s\n", secondary ? " (second)" : "",
 					perm, prog->supportedpermutations, prog->name, s->name);
 		}
 	}
+	MapReady_FinishBatch(batch);
 }
 /*FTESurf Patch 2232: a static prop as the hl2 plugin lights it in its first frame (FTESurfMapReady/1): each surface's
   material with the batch bits BE_RenderMeshProgram adds for it -- baked per-vertex light (PERMUTATION_VC) and, for a model
@@ -6240,6 +6298,7 @@ static void MapReady_Predict(double deadline, qboolean withfog, qboolean seconda
 static void GLSLWarm_PropShader(void *ctx, shader_t *s, texnums_t *skin)
 {
 	unsigned int seen[(PERMUTATIONS + 31) / 32];
+	mapready_batch_t single = {.limit = 1}; // already drawing; never defer a prop
 	unsigned int bits = *(unsigned int*)ctx, tp, j, perm;
 	program_t *prog;
 	tp = bits | MapReady_TexBits(skin ? skin : s->defaulttextures);
@@ -6259,14 +6318,14 @@ static void GLSLWarm_PropShader(void *ctx, shader_t *s, texnums_t *skin)
 		if (perm)
 		{
 			mapready.prop++;
-			MapReady_WarmPerm(prog, perm, seen, mapready.propdeadline, 4);
+			MapReady_WarmPerm(&single, prog, perm, seen, mapready.propdeadline, 4);
 			if (mapready.trace)
 				Con_Printf("mapready trace: prop %x of %x %s for %s\n", perm, prog->supportedpermutations,
 					prog->name, s->name);
 		}
 		// The material prediction lacks the VC/instancing bits of the actual prop.
 		if ((prog->supportedpermutations & PERMUTATION_FAKESHADOWS) && Sys_DoubleTime() < mapready.propdeadline)
-			MapReady_WarmPerm(prog, perm ^ PERMUTATION_FAKESHADOWS, seen, mapready.propdeadline, 3);
+			MapReady_WarmPerm(&single, prog, perm ^ PERMUTATION_FAKESHADOWS, seen, mapready.propdeadline, 3);
 	}
 }
 #define PLUGMAPREADY_VC			1	//plugins/plugin.h, FTESurfMapReady/1
@@ -6292,6 +6351,7 @@ void GLSLWarm_MapActive(void)
 {
 	unsigned int i, j, perm;
 	int count = 0, capacity;
+	mapready_batch_t batch = {.limit = 1};
 	unsigned int seen[(PERMUTATIONS + 31) / 32];
 	shader_t *s;
 	program_t *prog, **programs;
@@ -6308,6 +6368,10 @@ void GLSLWarm_MapActive(void)
 		mapready.state = !r_glsl_warm.ival ? "disabled" : "unsupported";
 	else
 	{
+#ifdef GLQUAKE
+		if (gl_config.arb_parallel_shader_compile)
+			batch.limit = countof(batch.links);
+#endif
 		mapready.nextprogress = start + 0.25;
 		SCR_ShaderPrep("start", 0, 0);
 		GLSLWarm_Load();
@@ -6343,13 +6407,13 @@ void GLSLWarm_MapActive(void)
 			// which still holds entries the route lacks; what the route compiled counts as available there.
 			if (r_mapready_routeprepare.value > 0)
 			{
-				mapready.routepriority = MapReady_Priority(programs, count,
+				mapready.routepriority = MapReady_Priority(&batch, programs, count,
 					start + bound(0, r_mapready_routeprepare.value, 20), true);
 				mapready.routeentries = mapready.priority;
 				mapready.routecompiled = mapready.prioritycompiled;
 				mapready.routepending = mapready.prioritypending;
 			}
-			MapReady_Priority(programs, count, deadline, false);
+			MapReady_Priority(&batch, programs, count, deadline, false);
 			if (!glslwarm_mem)	//no list: nothing known to close over; set after the walk above, which stops at overflow
 				mapready.overflow = true;
 			for (i = 0; i < (unsigned int)count; i++)
@@ -6369,8 +6433,9 @@ void GLSLWarm_MapActive(void)
 				memset(seen, 0, sizeof(seen));
 				for (perm = 1; perm < PERMUTATIONS; perm++)
 					if (w->bits[perm >> 5] & (1u << (perm & 31)))
-						MapReady_WarmPerm(prog, perm & prog->supportedpermutations, seen, deadline, 0);
+						MapReady_WarmPerm(&batch, prog, perm & prog->supportedpermutations, seen, deadline, 0);
 			}
+			MapReady_FinishBatch(&batch);
 			/*FTESurf Patch 1574: then, with what is left of the budget, every combination of each small program's bits.
 			  A water material's defines are part of its program's name, so on a map not played before no list knows its
 			  water, which compiled mid-run on first sight (38 ms cold a permutation); and a program only ever drawn at
@@ -6390,8 +6455,9 @@ void GLSLWarm_MapActive(void)
 				mapready.whole++;
 				memset(seen, 0, sizeof(seen));
 				for (sub = sp; sub; sub = (sub - 1) & sp)
-					MapReady_WarmPerm(prog, sub, seen, deadline, 1);
+					MapReady_WarmPerm(&batch, prog, sub, seen, deadline, 1);
 			}
+			MapReady_FinishBatch(&batch);
 			/*FTESurf Patch 1578: last, where fog can be drawn, the other fog variant of each listed permutation of the larger
 			  programs (fogged if listed without, and the reverse: no-fog surfaces and fog switched off), and the fog-only
 			  one (permutation 0 is never listed). The list is every map's, so a permutation seen only unfogged compiled
@@ -6411,12 +6477,13 @@ void GLSLWarm_MapActive(void)
 					continue;	//no fog, or every combination warmed above
 				mapready.fog++;
 				memset(seen, 0, sizeof(seen));
-				MapReady_WarmPerm(prog, PERMUTATION_FOG, seen, deadline, 2);
+				MapReady_WarmPerm(&batch, prog, PERMUTATION_FOG, seen, deadline, 2);
 				w = glslwarm_mem ? Hash_Get(&glslwarm_hash, prog->name) : NULL;
 				for (perm = 1; w && perm < PERMUTATIONS; perm++)
 					if (w->bits[perm >> 5] & (1u << (perm & 31)))
-						MapReady_WarmPerm(prog, (perm & sp) ^ PERMUTATION_FOG, seen, deadline, 2);
+						MapReady_WarmPerm(&batch, prog, (perm & sp) ^ PERMUTATION_FOG, seen, deadline, 2);
 			}
+			MapReady_FinishBatch(&batch);
 			/*FTESurf Patch 2220: last, the permutation each material in use will be drawn with (MapReady_Predict), in
 			  r_mapready_predict seconds of their own beyond the budget the passes above share: on a first visit the material
 			  programs alone outrun 6 s (bhop_uncanny: 89 compiles, ~80 ms each, so the 4 hitches of a 20 s roam stayed at 6 s
@@ -6432,12 +6499,12 @@ void GLSLWarm_MapActive(void)
 				if (r_fakeshadows)
 					shadowbit = PERMUTATION_FAKESHADOWS;
 #endif
-				MapReady_Predict(pdeadline, airfog, false, shadowbit, false);
+				MapReady_Predict(&batch, pdeadline, airfog, false, shadowbit, false);
 				if (mapready.fogged)
-					MapReady_Predict(pdeadline, !airfog, true, shadowbit, false);
+					MapReady_Predict(&batch, pdeadline, !airfog, true, shadowbit, false);
 				// Warm the other shadow mode only with time left in the existing budget.
 				if (Sys_DoubleTime() < pdeadline && Shader_PermutationEnabled(PERMUTATION_FAKESHADOWS))
-					MapReady_Predict(pdeadline, airfog, false, shadowbit ^ PERMUTATION_FAKESHADOWS, true);
+					MapReady_Predict(&batch, pdeadline, airfog, false, shadowbit ^ PERMUTATION_FAKESHADOWS, true);
 			}
 			// Diagnostic only, after the compile passes so printing cannot spend
 			// the budget that selected the ready permutations.

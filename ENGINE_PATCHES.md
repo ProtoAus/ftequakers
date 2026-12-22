@@ -1,5 +1,175 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2617 — Wait for the menu to refresh the map browser (menu QC only)
+
+**Problem.** The menu polled the directory every minute during play. A new list could trigger a full browser rebuild from the HTTP completion callback, even after the menu closed. The engine runs the callback on its command timer, so the hitch showed up under input, not networking or Vulkan.
+
+**Change.** Keep catalogue deadlines ticking. During connected play with the menu hidden, defer directory, map media and GoldSrc requests, processing of bounded replies, validation slices and queued map-size checks. Resume on opening the menu or disconnecting. Keep forced join checks, downloads and zones independent. Write validated directory rows with `buf_writefile`. No engine, server or client QC changes.
+
+**Verified.** Linux, same client and server QC, delayed loopback list of 2,193 rows delivered after menu close. Worst frame in the targeted 2.9 s window: Vulkan 243.17 to 6.16 ms; OpenGL 224.49 to 26.20 ms (remaining spike 25.45 ms graphics). The work moved: reopening still took 239/256 ms. Selected map and cache bytes matched. The next poll due at 60 s waited for reopen. Native multi-frame test covered timeout, late and rejected replies, dependency fetch and pause/resume. All three programs compiled without warnings. Not an FPS claim or a physical-display test.
+
+## Patch 2616 — Shared replay controls and Trick Surf HUD (client QC only)
+
+**Problem.** Trick Surf had a separate strip at the bottom with no speed slider or clickable timeline. Its next target was lost among the other readouts and even a single record took up a six-row board.
+
+**Change.** Draw both replay viewers with one bar. Share the camera and close buttons, elapsed and total time, timeline, playback speed and held strafe navigation. Keep the two clocks, camera modes and recording formats separate. Trick playback shows the current step and holds at the finish for review or restart. Highlight the next gate, separate the personal best from the selected line and fit lobby standings to the page. No server or engine change.
+
+**Verified.** Linux server, client and menu compiled without warnings. Compared Compact before and after in OpenGL. With a 3.585 s recording, synthetic input through the client chain selected Watch #1, changed camera while paused, sought to 1.7925 s, set 2.5x and reset to 1x, scrubbed, restarted and released the cursor. Ordinary demo navigation passed 44 probes, 69 events and 38 negative controls. Physical controls and readability at the player's settings remain human checks.
+
+## Patch 2615 — Demo controls and cheaper route markers (client QC only)
+
+**Problem.** Space changed cameras instead of pausing. The demo player searched thousands of samples for every visible marker even though all shared one publication time.
+
+**Change.** Space, a Jump bind or Enter toggles playback. Move the camera selector to the old play button and show paused state separately. Share a cached shape between the two slider grips. Use the first sample's age for a single published batch, keeping individual event times and the live trail path. No new engine or recording format.
+
+**Verified.** Linux client, server and menu compiled without warnings. Isolated listen-server navigation: 44 probes, 69 input events and three real UI hit tests; unchanged build failed Space. 38 grader controls passed. Matched 18,171 mark alpha evaluations against the previous lookup with seeks, reopen and reveal on/off. Two replay intervals twice each on a fixed Vulkan build: combined route and player drawing cost fell 11–12% per view. Not a whole-game FPS claim. No physical-device or live-lobby test.
+
+## Patch 2614 — Save-lock bursts and rewind history across loads (client and server QC)
+
+**Problem.** The fourth fast step from mid-list could run past the acknowledged preview window. The command still moved the server but the local body waited for its reply. Repeats waited a round trip even for known destinations. A new recorder on a cold load could leave the client browsing a visible prefix the server could no longer cut.
+
+**Change.** Six additional optional rows carry poses and clocks tied to the exact cursor, out to six saves either way. Let held repeats pipeline up to four known steps, retaining refusal, charge and unknown-row guards. Both movement hooks look up the carried command by full sequence instead of scanning 64 slots per piece, with a fallback for an old alias. Keep the authoritative reset when a trigger might change the leg or start. Bind the cold cutoff to the load event, not a later save. Earlier visible rows use existing sampled practice saves and resumes, never a client-supplied time. Keep native rewind on retained history, TAS and running ESC. No native binaries or new save format.
+
+**Checks.** `tools/test_savelock_burst.py` runs 1,001 dedicated VM checks. With 15 distinct rows on surf_dune, six next then six previous taps spaced 50 ms apart under load, the unpatched 508 ms run corrected three times each way by 45 units. The 510 and 809 ms patched runs carried all twelve steps and both releases without a position correction in those bursts. Teleport to held load and reset acted at 510 ms. A cold 510 ms control showed the 0.36 s point but refused it. At 809 ms, S saved that point with its 260 u/s sampled velocity; the later save and head resume kept their time. This is not a guarantee under arbitrary loss or outside the engine's command history. See P2614 in AGENT_NOTES.md and lextest.md.
+
+## Patch 2613 — Prepare OpenGL shaders together and shorten map sign-on (client engine)
+
+**Problem.** The driver already caches shader code and the game remembers which variants to request. On a cache miss, though, the client waited for each link before submitting the next one. Also the QW server sends the next batch of map state in response to a client packet, while the client used a legacy 80 ms keepalive even on a fast connection.
+
+**Change.** When ARB_parallel_shader_compile is available, ask for up to eight compiler threads and submit up to eight links before checking them. The hint and the batch were both needed on the test driver. Only publish validated programs with their uniforms set. Drain at phase boundaries, before a progress redraw and on a duplicate material request. Deadlines stop new submissions; outstanding links still finish. Keep first-frame prop preparation and ordinary draws synchronous. No new disk format or change to the warm lists. `gl_ext_GL_ARB_parallel_shader_compile 0` before renderer startup selects the serial path.
+
+Once the world is loaded on an FTE Source-physics QW server, allow up to 50 Hz during sign-on, subject to the usual rate caps. `cl_fastsignon 0` restores the old cadence. No change to downloads, active command pacing, protocol or server code.
+
+**Checked.** Linux RTX 2080 SUPER, dedicated server on a local socket, 1280x720, 100 fps cap. Single comparisons, no network latency simulation. Canals server spawn took about 2.8 s separately. On the P2610 base, `scr_loadtimes` cold OpenGL client total 36.2 to 26.0 s, including shader warm list 17.3 to 10.0 s. Both prepared all 224 matched route entries, with three late compiles in the short turn after joining. From connect command to spawn callback, about 41 to 31 s: first-frame work continues past the load timer. With copies of the same primed driver cache the list took 0.78 s either way and total fell from 15.5 to 12.8 s. About 8 s remains in world loading and material/model setup, not the shader list. The client received game state in 0.84 instead of 3.33 s (20 instead of 80 ms packets), including on Vulkan, where shader preparation was unchanged. This does not guarantee a hitch-free full run or a faster server spawn. Native Linux build, Win64 client cross-build, `tools/test_signon_rate.py` and the game's `tools/test_mapreadiness.py` (59 checks).
+
+## Patch 2612 — Follow and replay the fastest Trick Surf line (client and server QC)
+
+**Problem.** An ordered pair of triggers cannot show how a surfer took a ramp. A time and finish speed cannot reconstruct that path after the fact.
+
+**Change.** Save timed movement, view angles, duck and discontinuities for each trick’s fastest new completion and the runner’s personal best. Send a selected line privately in chunks after the client has the route. The fastest recording replaces the dotted guide; a tie keeps the first line. The browser offers a racing ghost, first-person and chase playback, and lobby standings by time, speed or finishes. Each lobby, map and catalogue has its own practice data. These are not ranked race demos. No engine change.
+
+**Verified.** Linux server, client and menu QC compiled without warnings. Two clients completed a Compact trick in 3.795, 3.585 and 3.795 s. Both received the faster path; the slower repeat left it intact. Tested a tie, switching replays, repeated backup rotation and a damaged recording on the dedicated server. Checked a fresh download by a stock client, local restart with PB, ghost, paused chase and first-person views. Isolated ARM spawns loaded all three catalogues (5,435, 885 and 614 routes) and left ordinary race and battle maps out of Trick Surf. Not a playthrough of every route.
+
+## Patch 2611 — Don't restart Vulkan when the renderer took the last ready image (client)
+
+**Problem.** On threaded NVIDIA Wayland with VSync off, the submit worker can poll for another image while one is ready. If the renderer takes that image before the poll returns NOT_READY or TIMEOUT, the queue looks empty. Rebuilding the swapchain then is unnecessary: a frame still owns the image and will present it. The old acquire timer also couldn't tell a slow driver request from a slow handoff.
+
+**Change.** Count images acquired but not yet presented on the producer. On the immediate, threaded acquire-fence path, a missed poll requests recovery only if none remain. Keep out-of-date, device-loss and other error handling. Publish each slot's index and timings together; `vk_gpu_profile` reports queue, submit, present and next-image times for the same slot as the worst CPU acquire. No extra requests by default. Experimental `vk_acquire_refill 1` tries to regain lost prefetch for 16 frames after a wait of at least 0.5 ms; `2` always tries. At most one zero-timeout spare after publishing a replacement, never above the initial image allowance. `0` disables the experiment, not the fix.
+
+**Verified.** Linux native build and 20 Vulkan tests. The fake driver forces both poll results during consumption, checks genuine last-image failure, restart and error paths and 100,000 threaded publications across wrap; also passed Clang ASan/UBSan. On Canals the default completed all six thread, VSync and triple-buffer transitions with presentation feedback, one recreation each and no extra polls. MinGW client object compiled; no Windows runtime or Khronos validation layer. A Fairy waterfall trace spent 5.10 of 5.17 ms in the driver request. The optional burst improved the 0.1% tail there but not on Canals or Tensor2, so it stays off. No claim that the original rare stalls are gone.
+
+## Patch 2610 — Prepare additive emissive materials before play (Vulkan client)
+
+**Problem.** Additive faces sort after the world warm-up scan ends. The first glow in Centipedes still needed a Vulkan pipeline about 0.8 seconds into the run.
+
+**Change.** Include additive `vmt/emissive` materials in the existing bounded material pass. Use their real blend, culling, fog and target settings. No change to how the scene draws.
+
+**Verified.** Native Linux builds and all 19 Vulkan test scripts. With key logging, the unmodified client compiled key `8 400022 3020` in play (10.12 ms). The new client queued 49 jobs instead of 48, compiled that key during loading and reused it in play. No first-use compiles in either 8.5-second pass, also without key logging. Plain run worst frames 6.83 and 7.66 ms. This moves work into loading, not a claim of faster loading or higher average FPS.
+
+## Patch 2609 — Visual guidance for Trick Surf (client and server QC)
+
+**Problem.** The target diamond did not show how large the current trigger was or which way to turn before leaving it.
+
+**Change.** Send only two bounding boxes with a player's step change. Render the edges, soft faces and dashed order hint as depth-tested world geometry. The required box breathes gold over 2.6 s; the blue preview stays dim and a hit flashes green. The HUD keeps a turn cue and checks sight to numbered anchors. The dashed line isn't a recorded trajectory. The box can enclose empty space on a slope. Actual brush contacts still decide progress. `cl_trickguide` selects full (2), current only (1), or off (0), also available in the browser. No engine change.
+
+**Checked.** Rendered Fish on Christmas Jungle including the first two hits and a turn away from the target. Compact #14039 finished with the guide and showed up under mine. Checked the route guide, boxes only and off settings. These were local runs, not replay validation.
+
+## Patch 2608 — Follow a replay from above (website only)
+
+**Problem.** The ramp analogy obscured what the server compares. The timing-zone screenshot explained something players already know.
+
+**Change.** Describe input playback directly. Replace the screenshot with a plan view of the same six-second recording as the height graph. One player controls both views. No changes to engine or verification.
+
+**Verified.** In local Chromium, checked all 101 plotted positions against the public recording, played the excerpt, paused, resumed and reached 51 s. Scrubbing by pointer, keys and emulated touch moved both views. Checked 320–1440 px, missing data, disabled scripts and the previous page. Focused copy, brand, navigation and release-library checks passed. Not published live.
+
+## Patch 2607 — Ray tracing and LateWarp in Settings (menu QC only)
+
+**Problem.** The simpler Graphics page left out LateWarp. Recording with reflections, bounced light and haze took several console commands.
+
+**Change.** Two searchable rows below Reflection AA. Ray tracing offers Off, On (one bounce) and Extra (two, with grading, diffuse light and haze) for local OpenGL maps and replays. Only a click queues the fixed local preset. Check for described, protected switches: even `set` on a registered switch clears its engine-created flag. LateWarp uses the existing mode setter. No renderer, engine pin or default changes.
+
+**Verified.** Linux QC build and qcframes, zero warnings. With the P2603 OpenGL client at 1280x720 the old menu showed 14 rows and neither control. At 720p and 1080p `p2607-settings.cfg` got 16, preserved a custom strength on open and checked both modes, Extra to On, Off and confirmed Reset graphics. At 960x540 each search found one working row. The saved profile kept LateWarp 2 and no ray settings. A pre-GI client showed Needs newer engine without creating the missing cvar. No latency measurement.
+
+## Patch 2606 — How we check a run (website only)
+
+**Problem.** The page described replay checks without showing players what the server has to reproduce.
+
+**Change.** Label the two timing zones in the surf_rise screenshot. Let players scrub six seconds of the existing public surf_utopia run and compare height with horizontal speed. Keep the explanation and report link usable without the graph. No engine or verification changes.
+
+**Verified.** Local Chromium at 320–1440 px: keyboard, pointer and emulated touch. At 48 seconds the recording shows a 1,945-unit climb from 45.60 and a speed drop from 3,539 to 2,685. Checked the previous text-only page, missing recording and disabled scripts. Navigation, focused copy/brand and release-library checks passed. Unrelated homepage download and board title assertions still fail. No live publication.
+
+## Patch 2605 — Check likely blockers first for moving models (HL2 client plugin)
+
+**Problem.** On Centipedes, one view can light 29 moving models. Exact sample reuse cannot help when the points move, but many of the rays to a particular light still cross the same wall.
+
+**Change.** Use the last trace plane to suggest a box to check for this light. Test the current segment against the interior of a certified opaque brush before skipping any trace. Limit the index to 4,096 boxes, 2,048 hints and 16 candidates per lookup. No hit result is reused. No changes to collision or the shaders.
+
+**Verified.** Linux native build, 150,000 test segments with GCC and Clang ASan/UBSan. The Vulkan diagnostic matched complete lighting results and reduced Centipedes lighting CPU time 24.5% on first pass and 29.0% on repeat. Independent trace checks: 370,000 with no disagreements. The expensive frame near 6.9 s was shorter in both orders of a plugin comparison. Overall FPS varied, and the first emissive pipeline still costs about 11 ms.
+
+## Patch 2604 — Greatriver's grenade switch dispenses a baseball (server QC only)
+
+**Problem.** Lex, 22 Dec: can the grenade switch dispense a baseball? The map does have a weapon_hegrenade named weapon. The generic weapon handler turned it into a static pickup above the switch and removed it before temp1 could capture it. Pressing nadeone sent ForceSpawn to deagle1 with no member to copy.
+
+**Change.** Keep that grenade for the map's template in Battle Surf only. On each maker copy drop an unowned, harmless baseball from the chute itself. The grenade's relative offset starts a ball inside the wall. The ordinary pickup, carrying limit, switch wait and round cleanup still apply. No new protocol or client work.
+
+**Verified.** Dedicated test VM on surf_greatriver_xtreme_v4: originally 95 balls before and after a press, zero template members. Now 94 plus one per press by F, swing (bat, stick and lance hit paths) or baseball. Each dropped to the floor after 1.5 s and a bot collected it. A full inventory or stick prevented pickup. Locked and busy presses did nothing; next press at eight seconds worked (six-second wait plus two 0.8 s moves). Reset restored 94 and no dispenser pickup. Bomb Surf and ordinary surf controls stayed at zero. Not visually checked in a client.
+
+## Patch 2603 — Diffuse bounce and participating media for movie views (OpenGL client)
+
+**Problem.** P2595 reflected static geometry but did not trace diffuse colour transfer. The single closest-point fog estimate and a first integrated point-light version produced floating blobs around invisible bake lights. Map flare overlays are a separate effect.
+
+**Change.** Opt in with `r_raytrace_gi` and `r_raytrace_volume` (0..2 each, both off by default) while `r_raytrace` is on. With either enabled, reflection strength 0 permits lighting alone. `r_raytrace_samples` 4..32 (default 12) controls the cosine-weighted diffuse samples and scales integration steps. Trace a local extra bounce from the lit static world; this supplements the bake, not an unbiased path tracer. For air, sample incoming radiance from walls and sky along the view ray, attenuate with distance and trace shadows toward actual spotlights and a map sun when the engine has sun-page data. No bare point emitters in the volume. Blend spot candidates on two tetrahedral probe grids along the view; no prior-frame history. The two fields share one RGBA16F target at one third each axis with linear depth in alpha. Depth/plane-aware reconstruction keeps the receiving texture sharp. Grade once before TAA and HUD. Unsupported lighting targets fall back to the mirror pass. Normal play retains the old path.
+
+**Verified.** Linux NVIDIA OpenGL, local surf_spectra replay, 4x MSAA: previous binary vs new with both settings zero matched exact RGB at five cameras. At 28 s, strength 0.48 and grade 0.8, GI 1 alone changed 273864 pixels, volume 1 alone 480275; 4/12/32 samples, repeated camera, master off/on, 2x scale and resets acted. At 49.6 s the floating circles in the early point-light prototype are absent. Preview explicitly disabled the map's three native lightglows as well. Recorded 180 frames, 1920x1080 to 1280x720, 16 samples. Mesa exercised spot selection; an oversized capture there filled only a quarter on both the old and new binaries, not reproduced with matching window size. No sun-page visual, performance, Windows or Vulkan claim. `python tools/test_raytrace_bvh.py` and `python tools/test_raytrace_transport.py` cover the layout, BVH and bounded probe solver under ASan/UBSan, plus fragment variants when glslangValidator is installed.
+
+## Patch 2602 — Reuse exact model lighting at the same point (HL2 client plugin)
+
+**Problem.** Even when a model stands still, its approximate lighting can need another pass. This also repeated the separate exact calculation for the Source shader. On Canals, many models sampled the same points over and over.
+
+**Change.** Keep 128 exact answers per eligible map (46 KiB), not per entity. Match all coordinate bits, sun inclusion and ambient blending. Skip the table for submodels, adjustable Strata fill, suppressed lights, absent world trees and the wall comparison path. The approximate pass still runs. `hl2_lt_srcmemo` is 1 by default, 0 bypasses the table, 2 recomputes and checks.
+
+**Verified.** Linux native build. GCC and Clang ASan/UBSan each passed 12,321 cache checks. A Vulkan diagnostic alternated the order of both implementations with the lower trace cache off: 1,733 calls matched on Canals and Centipedes. Canals reused 126 of 203 samples on the opening pass and 152 of 196 on repeat. Total time in that function was 46.24 to 15.56 ms and 47.87 to 8.95 ms over those passes. No hits on Centipedes. Normal trace settings also passed on Canals, including 296 live checks. No overall FPS claim.
+
+## Patch 2601 — Less client work drawing Source ropes (client QC and engine)
+
+**Problem.** Canals has 235 static spans. Every frame the client walked the full list and built each visible quad with four vertex calls and a polygon end. Ropes_Draw was one of the three largest QC self times in 19 of 24 slow frames in a profiled replay.
+
+**Change.** On maps with more than 24 spans and a distance limit, keep a second list in draw order. Allow 513 extra units, refresh after 512 units of camera travel or any range or map change. Run the original distance, cone, PVS and detail checks on this frame's view. The optional R_RopeSpan builtin emits the same four corners per segment through the existing polygon fan and batch split. Older engines still draw in QC. Set `vbsp_ropes_native 0` to force both the full walk and scripted geometry.
+
+**Verified.** Linux, Canals at 1080p 4x. A fixed cable-heavy view with two captures per setting, including ropes off, matched within one channel level at 13,991 stable rope pixels on Vulkan and 13,774 on OpenGL. Also checked Vulkan with the builtin absent. Three interleaved four-second windows per path, Vulkan without function profiling: median client QC time 0.80 to 0.73 ms and median of window-average FPS 244 to 251. A moving replay was noisy; its worst 28.10 ms frame spent 25.29 ms waiting for an image. No general FPS or hitch claim. GCC and Clang ASan/UBSan checked geometry, colour, UVs, indices, strides, batch splits and invalid inputs. Standalone QC VM: 22,448 candidate checks, no visible span lost. All three VMs built without warnings. MinGW client object compiled; no Windows runtime test.
+
+## Patch 2600 — Trick Surf catalogues and personal practice (server and client QC)
+
+**Problem.** P2592 knew three introductory drills and Fish. There was no way to choose another route, follow a long sequence in the HUD, or see a personal finish again.
+
+**Change.** Import operator-supplied trick.surf sequences against three exact BSPs. Resolve named brushes, keep order, repeats, scoped passthrough and launch caps. No map edits or remote calls in the movement loop. The server checks the map and pack, binds actual triggers, counts fresh contacts per player, and records only unranked practice. Search and filter six rows at a time; choose, retry, follow the marker and see split progress. Store favourites, finishes, time and speed by verified lobby binding or local listen player. Missing packs retain the starter set; a wrong digest is not an empty pack. No engine, race protocol or build-number change.
+
+**Verified.** NoDeploy QC clean. The stock client downloaded the new CSQC from a dedicated server; Fish reached 2/19. On Compact forward movement finished #14039 in 3.781 s and the completed filter changed 0 to 1. A separate listen run reloaded a 3.795 s PB and two favourites on process restart. Missing and altered packs exercised separately. Isolated ARM checks bound 685/685, 750/750 and 462/462 brushes for 5,435 / 885 / 614 routes. Dune and Greatriver stayed out of the mode. One unavailable Jungle route (#6031) excluded. This checks bindings and representative routes, not human completion of all 6,934, trick.surf scoring equivalence, or a public leaderboard.
+
+## Patch 2599 — Greatriver switches in Battle and Bomb Surf (server QC only)
+
+**Problem.** Lex, 22 Dec: let F, swings and baseballs press the buttons without opening the jail doors directly or skipping the puzzle. Some switches lack Use Activates or Damage Activates. An ordinary use trace also misses grate brushes, including Bridge1. The final bridge switch locks itself, Bridge2 and Bridge3 before their top callbacks; a locked callback could leave the button going up forever.
+
+**Change.** On surf_greatriver_xtreme_v4 in either battle mode, include grates for the use trace and route swings through the same button press as F and baseballs. All 14 physical switches have OnPressed. Keep the vent prop fallback, locks and waits. Let a relocked switch finish its timer without sending OnIn. No changes to door inputs, weapon availability or P2593: the old switch still targets only the removed door.
+
+**Verified.** On the actual BSP, a dedicated-server test VM drove SV_UseFrame, Stick_WorldTouch (bat, stick and lance lengths) and Battle_BallFly in both modes. The old VM missed presses and stuck on a repeat. All switches now press when eligible. Direct hits on the remaining cell and exit did nothing; the switches opened them and their timers closed them. Out-of-order bridge hits did not unlock anything; two complete sequences toggled the bridge twice. Normal surf use and melee controls held. Injecting a hit does not grant the weapon. The original grenade maker has no weapon template member in this game, so pressing it does not give a CS:S grenade. No client test.
+
+## Patch 2598 — Find more walls blocking groups of model lights (HL2 client plugin)
+
+**Problem.** On Undergrowth, four models took 3.57 ms to light on one frame. All 648 remaining local light rays were blocked. The closest box in a direction can end short of a whole group of lights.
+
+**Change.** For one lighting sample, try another box on every eighth miss. Keep up to four extra boxes and stop searching after two unsuccessful scans. Each ray must cross the interior of a proven opaque brush itself, as in P2579. Otherwise trace normally. Also make the native plugin rebuild when the wall header changes.
+
+**Verified.** Native Linux build and lighting tests, including 150,000 segments with GCC and Clang ASan/UBSan. A Vulkan diagnostic alternated old and new solves on identical inputs with the trace cache off. Output matched byte for byte. On Undergrowth, full local visibility queries fell from 2,497 to 1,386 on each pass and total time for the 19 solves fell 32% on both. Centipedes was roughly flat. Mode 2 checked at least 340,000 skipped traces without disagreement. Both maps also ran at normal settings. A desktop game interrupted the plain control. In a further run with P2591, Canals passed but a 545 ms image acquire wait invalidated the first Undergrowth endpoint. No FPS claim.
+
+## Patch 2597 — Simpler Settings: a General section, six sections in all (menu QC only)
+
+**Problem.** Settings had ten sections (Graphics 49 rows, Christmas 34, Ragdoll four pages), so new players could not find the handful they change. Lex 22 Dec: a General tab with the common settings, one surf-sound slider, Christmas as one choice, a shorter Graphics list, and no Christmas, Menu scene, Performance, In-game sky or Ragdoll tabs.
+
+**Change.** m_settings.qc: sections General, Graphics, Audio, Controls, Key bindings, Online & privacy (numbers are rail order; MSet_Order gone). General: sensitivity, both turn speeds, Volume, Surf sounds, FPS limit, VSync, Shader warm-up, Christmas, In-game sky, Player model, Body limit (cl_ragdoll_max), Crashes (cl_ragdoll_crash). The four it shares with Controls/Audio are skipped in search, so each row is found once. Surf sounds writes sfx_ramp = 0.7 t, sfx_air = t, sfx_strafe = t (100% = the stock mix) and reads the largest of air, strafe and ramp/0.7; wind onset, sound choices and stereo keep their cvars. Christmas is Off|On|On + snow patches over r_christmas and r_xmas_snowpatch: Off writes 0; turning it on picks Auto (2) inside cl_winter.qc's season (1 Dec - 8 Jan, r_christmas_date honoured) and 1 outside it, and keeps an existing 1 or 2; Xmas_Migrate runs before the write as the old tab did. m_setgfx.qc: menu rows are two lists of Gfx_Def numbers instead of Gfx_TabRows — the main twelve (render scale, upscaler, AA, reflection AA, water, glass, shadows, prop distance, reflections, post-process, bloom, speed blur), then twenty more behind a session-only More settings toggle (shown in a search). LateWarp, prop/model lighting, Lightmap, Areaportals, Tool brushes, Animated and Grass distance are left to the in-game panel (gfx_menu, X), which is unchanged; Reset all still resets every row and now sits last. Old `ui_settings` words (christmas, scene, speed, sky, ragdoll), `hud_ragdoll` and the milk VISUALS screen open General. m_setxmas.qc removed. No csprogs, server, engine or cvar default change.
+
+**Verified.** Linux fteqcc 0 warnings on all three progs, qcframes clean. Owned headless-sway rig, software GL, WOS-Client 0.2.4 engine, menu.dat b28f55fc..., disposable offline profile, `cfg/test/p2597-settings.cfg` at 1920x1080: General draws 13 rows (824 px, no scroll), Graphics 14 then 34 with More, Audio 6, Controls 6. One Surf sounds step down gave sfx_ramp 0.665, sfx_air 0.95, sfx_strafe 0.95. With r_christmas_date 1222, On + snow patches kept r_christmas 2 and set r_xmas_snowpatch 1; Off wrote 0; On wrote 2 with patches 0; with 0315, On wrote 1. Sky 0->1, Crashes 1->0, Body limit 5->4. `ui_settings christmas` and `hud_ragdoll crashes` opened General. Control: the same cfg on the 0.2.4 menu changed none of those and printed the old sections (Graphics 49 rows, Christmas 34, Audio 12, Controls 10). The P2440 settings arm (its Christmas step now searches "xmas" on General) passes at 1920x1080 and 1280x720: J bound to +jumpduck from a search, W still bound after the gap right-click, render scale stepped 1->0.77 (720p, where that row is a stepper), an explicit Christmas Off kept while snow layers migrate 2->1, cl_maxfps untouched by caret keys. Screenshots checked by eye. Not checked: Windows, a real player's saved config, the Vulkan renderer's Graphics rows.
+
 ## Patch 2596 — Smaller stage wheel (client QC only)
 
 **Problem.** The stage wheel covered too much of the map.
@@ -7,6 +177,14 @@
 **Change.** Scale the radius to 27% of the shorter screen dimension instead of 31%. The pointer and labels follow the ring. Mouse thresholds and the selection angles stay the same.
 
 **Verified.** In matching 1276 by 691 software GL captures the rim measured 438 pixels across before and 382 after, still centred. Checked the eight-slice and double-digit layouts. The rendered wheel test passed stage and bonus picks, Main versus Stage 1, cancellation and paging. All three QC builds had zero warnings and qcframes passed.
+
+## Patch 2595 — Material response, light and fog in movie reflections (OpenGL client)
+
+**Problem.** P2589 reflected flat triangles with a broad, uniform sheen even on rough stone. The world had baked lighting, but the rays did not see the normal map, directional response, lamp highlights or the fog on the longer reflected path.
+
+**Change.** The movie BVH keeps the Source bump, direction and envmap mask tiles. Use the normal or ssbump basis for reflection and directional lightmaps, the material's tint/mask as a polish cue and a more grazing response (strength now 0.42; the intentional mirror room still ends at 1). Prefer the lit framebuffer for depth-confirmed hits with a small depth-aware footprint, otherwise shade the first baked style. Fog the whole path with the current blended fog. Four short visibility rays add contact shading. The camera's Source lighting sample supplies up to four local lamps for occlusion-tested highlights and a single scattering estimate, not a volumetric solve. The local selection can change with the view. No new dynamic geometry or full path lighting. `r_raytrace_bump`, `r_raytrace_contact`, `r_raytrace_lamps` independently control the additions. `r_raytrace_grade` is an optional movie colour curve, default 0. No new work in the normal scene path.
+
+**Verified.** Linux NVIDIA OpenGL, 4x MSAA, local surf_spectra replay, 66068 triangles, 7084 bumped and directional faces, 6185 masked, four lights. At 3.5 s, fixed exposure, strength 0.42, the ungraded mean absolute RGB change from stock was 2.09/255 vs 10.39 for the old 0.72 preview; toggling lamps, contact and bump separately changed 131009, 9139 and 149767 RGB pixels. Off restored exact 28 s RGB. The first fog/grade test overlapped the engine's one-second fog blend; after waiting for it, clear/fog/clear, grade reset and normal/2x/normal all returned to exact RGB at 50 s. Recorded 180 frames of the movie preset at 1920x1080 down to 1280x720. `python tools/test_raytrace_bvh.py` checks the shader reader against the C layout and exercises the builder under ASan/UBSan. No Windows, Vulkan or speed claim.
 
 ## Patch 2594 — Skip inactive Battle sound checks (client QC only)
 
@@ -31,6 +209,14 @@
 **Change.** Only the three named builds with matching server checksums and complete, active route brushes play a practice drill. Consume entries once per player command; repeated objectives require another entry. Christmas Jungle also has guided Fish practice, not a competitive timer. Default Maps has a Trick Surf filter, and lobby 10 adds those maps without losing its previous rotation. No engine or network change.
 
 **Verified.** The release dedicated Linux engine and a separate socket client played each short drill to completion from rest. Fish advanced through the booster and restarted; moving by setpos interrupted it. The menu listed only three builds with Show all off. Isolated ARM lobby spawns also passed on all three, normal surf_dune (60 zones) and Battle Surf (P2593). Full 19-step Fish playthrough and official rules parity are not established.
+
+## Patch 2591 — Keep the weapon with the camera in Vulkan TAA (client)
+
+**Problem.** Turning with temporal anti-aliasing moved the previous image of the hands and weapon with the scenery. Vulkan scales the viewmodel's clip depth before mapping it to window depth, so the weapon is above the old 1/3 cutoff. The resolve also registered a shader every frame. Even a registry hit takes another reference.
+
+**Change.** Capture the squeezed projection's depth limit with the camera, as OpenGL does. Reuse the resolve shader for each depth sampler and history target, and forget those references when the renderer frees the registry. No change to the projection, jitter, defaults or shader code.
+
+**Verified.** Linux Vulkan, turning in place with `r_taa_debug 2` at 1280x720, 4x MSAA: the weapon region had 0 stationary pixels before, 16,797 after, 16,878 on OpenGL. Hiding the weapon gave 0 on both, with motion still visible on the world. All 19 Vulkan scripts passed. `test_vk_taa_viewmodel.py` also passed with ASan/UBSan: finite and infinite far planes, both depth samplers, four registrations in 10,000 alternating requests and four fresh registrations after reset. MinGW compiled vk_init.c; no Windows runtime test.
 
 ## Patch 2590 — Skip cleared frustum bits in the Source world walk (HL2 client plugin)
 

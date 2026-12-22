@@ -235,6 +235,7 @@ typedef struct {
 	qboolean arb_framebuffer_srgb;
 //	qboolean arb_fragment_program;
 	qboolean arb_shader_objects;
+	qboolean arb_parallel_shader_compile;
 	qboolean arb_shadow;
 	qboolean arb_depth_texture;
 	qboolean ext_stencil_wrap;

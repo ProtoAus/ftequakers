@@ -757,7 +757,15 @@ cvar_t r_taa_reset							= CVARFD("r_taa_reset", "64", CVAR_ARCHIVE, "Distance i
 cvar_t r_taa_motion							= CVARFD("r_taa_motion", "8", CVAR_ARCHIVE, "Pixels of motion per frame at which r_taa stops blending. Lower reduces ghosting when moving fast. 0 always blends.");
 //FTESurf Patch 2589: local demo reflections (OpenGL)
 cvar_t r_raytrace = CVARFD("r_raytrace", "0", CVAR_NOSAVE|CVAR_NOTFROMSERVER, "Cinematic mirror reflections on static Source geometry. OpenGL, local maps and demos only. 0 off, 1 one bounce, 2 two bounces. Expensive, for recording.");
-cvar_t r_raytrace_strength = CVARFD("r_raytrace_strength", "0.48", CVAR_NOSAVE|CVAR_NOTFROMSERVER, "Amount of polished reflection, 0 off to 1 mirror. Stronger at grazing angles.");
+cvar_t r_raytrace_strength = CVARFD("r_raytrace_strength", "0.42", CVAR_NOSAVE|CVAR_NOTFROMSERVER, "Material reflection amount; 0 leaves just GI or volume when enabled, 1 is the deliberately exaggerated mirror room.");
+// FTESurf Patch 2603: optional indirect diffuse and single-scattered light.
+cvar_t r_raytrace_gi = CVARFD("r_raytrace_gi", "0", CVAR_NOSAVE|CVAR_NOTFROMSERVER, "Extra diffuse colour bounce from the lit static world. 0 off to 2 strong. Requires r_raytrace.");
+cvar_t r_raytrace_volume = CVARFD("r_raytrace_volume", "0", CVAR_NOSAVE|CVAR_NOTFROMSERVER, "Trace light through a scattering medium, shadowed by static world geometry. 0 off to 2 dense. Requires r_raytrace.");
+cvar_t r_raytrace_samples = CVARFD("r_raytrace_samples", "12", CVAR_NOSAVE|CVAR_NOTFROMSERVER, "Cinematic lighting quality, 4 to 32 diffuse samples per lighting pixel. Also scales volume steps. Higher is slower.");
+cvar_t r_raytrace_grade = CVARFD("r_raytrace_grade", "0", CVAR_NOSAVE|CVAR_NOTFROMSERVER, "Optional movie contrast and colour curve, 0 neutral to 1 full. Only while tracing.");
+cvar_t r_raytrace_lamps = CVARFD("r_raytrace_lamps", "1", CVAR_NOSAVE|CVAR_NOTFROMSERVER, "Local map light highlights and scattering in fog, 0 off to 2 strong. Does not change the baked diffuse lighting.");
+cvar_t r_raytrace_bump = CVARFD("r_raytrace_bump", "1", CVAR_NOSAVE|CVAR_NOTFROMSERVER, "Use Source normal maps to bend reflections and directional lightmaps to shade ray hits.");
+cvar_t r_raytrace_contact = CVARFD("r_raytrace_contact", "0.65", CVAR_NOSAVE|CVAR_NOTFROMSERVER, "Near-field ray-traced contact shading, 0 off to 1 strong. Costs extra rays.");
 //FTESurf Patch 2276: speed blur (OpenGL)
 cvar_t r_speedblur							= CVARFD("r_speedblur", "0", CVAR_ARCHIVE, "Motion blur from your own speed, only when moving, not turning. 0 off, 1 on. OpenGL and Vulkan.");
 cvar_t r_speedblur_shutter					= CVARFD("r_speedblur_shutter", "0.012", CVAR_ARCHIVE, "Strength of the speed blur, as seconds of movement shown in each streak.");
@@ -1993,6 +2001,13 @@ void Renderer_Init(void)
 #endif
 	Cvar_Register (&r_raytrace, GRAPHICALNICETIES);
 	Cvar_Register (&r_raytrace_strength, GRAPHICALNICETIES);
+	Cvar_Register (&r_raytrace_bump, GRAPHICALNICETIES);
+	Cvar_Register (&r_raytrace_contact, GRAPHICALNICETIES);
+	Cvar_Register (&r_raytrace_lamps, GRAPHICALNICETIES);
+	Cvar_Register (&r_raytrace_grade, GRAPHICALNICETIES);
+	Cvar_Register (&r_raytrace_gi, GRAPHICALNICETIES);
+	Cvar_Register (&r_raytrace_volume, GRAPHICALNICETIES);
+	Cvar_Register (&r_raytrace_samples, GRAPHICALNICETIES);
 	Cvar_Register (&r_speedblur, GRAPHICALNICETIES);	//FTESurf Patch 2276
 	Cvar_Register (&r_speedblur_shutter, GRAPHICALNICETIES);
 	Cvar_Register (&r_speedblur_minspeed, GRAPHICALNICETIES);

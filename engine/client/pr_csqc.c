@@ -2046,6 +2046,68 @@ void QCBUILTIN PF_R_PolygonEnd(pubprogfuncs_t *prinst, struct globalvars_s *pr_g
 	csqc_poly_startidx = cl_numstrisidx;
 }
 
+// FTESurf P2601: cl_ropes.qc's parabolic span, after R_BeginPolygon.
+// shape = (4 * sag, half width, V per subdivision). Keep the same four
+// vertices per fan: EndPolygon handles material batching and the 32k split.
+static void QCBUILTIN PF_R_RopeSpan(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	VM_VECTORARG(eye, OFS_PARM0);
+	VM_VECTORARG(p0, OFS_PARM1);
+	VM_VECTORARG(dp, OFS_PARM2);
+	VM_VECTORARG(shape, OFS_PARM3);
+	VM_VECTORARG(rgb, OFS_PARM4);
+	float count = G_FLOAT(OFS_PARM5), step = G_FLOAT(OFS_PARM6);
+	vec3_t pos, tangent, dir, side, minus = {0}, plus = {0};
+	float v = 0;
+	int prev, k;
+
+	G_FLOAT(OFS_RETURN) = 0;
+	if (prinst->callargc != 7 || !csqc_poly_shader || csqc_poly_2d || R2D_Flush != CSQC_PolyFlush ||
+		cl_numstrisvert != csqc_poly_startvert || !(count >= 4 && count <= 16) || count != (int)count ||
+		(step != 1 && step != 2))
+		return;
+
+	for (prev = k = 0; ; prev = k, k = min(k + (int)step, (int)count))
+	{
+		float f = k / count;
+		VectorMA(p0, f, dp, pos);
+		pos[2] -= shape[0] * f * (1 - f);
+		VectorCopy(dp, tangent);
+		tangent[2] -= shape[0] * (1 - 2*f);
+		VectorSubtract(eye, pos, dir);
+		CrossProduct(tangent, dir, side);
+		VectorNormalize(side);
+		VectorScale(side, shape[1], side);
+		if (k)
+		{
+			unsigned int i, first = cl_numstrisvert;
+			if (first + 4 > cl_maxstrisvert)
+				cl_stris_ExpandVerts(first + 64);
+			VectorCopy(minus, cl_strisvertv[first]);
+			VectorCopy(plus, cl_strisvertv[first+1]);
+			Vector2Set(cl_strisvertt[first], 0, v);
+			Vector2Set(cl_strisvertt[first+1], 1, v);
+			v += shape[2] * (k - prev);	// an odd final segment can be shorter
+			Vector2Set(cl_strisvertt[first+2], 1, v);
+			Vector2Set(cl_strisvertt[first+3], 0, v);
+			VectorAdd(pos, side, cl_strisvertv[first+2]);
+			VectorSubtract(pos, side, cl_strisvertv[first+3]);
+			for (i = first; i < first + 4; i++)
+			{
+				VectorCopy(rgb, cl_strisvertc[i]);
+				cl_strisvertc[i][3] = 1;
+			}
+			cl_numstrisvert += 4;
+			PF_R_PolygonEnd(prinst, pr_globals);
+		}
+		if (k == count)
+			break;
+		VectorSubtract(pos, side, minus);
+		VectorAdd(pos, side, plus);
+	}
+	G_FLOAT(OFS_RETURN) = 1;
+}
+
 //input is a line of verts, output is a quad strip
 void QCBUILTIN PF_R_PolygonEndRibbon(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
 {
@@ -8318,6 +8380,7 @@ static struct {
 	{"R_PolygonVertex",			PF_R_PolygonVertex,	307},				// #307 void(vector org, vector texcoords, vector rgb, float alpha) R_PolygonVertex (EXT_CSQC_???)
 	{"R_EndPolygon",			PF_R_PolygonEnd,	308},				// #308 void() R_EndPolygon (EXT_CSQC_???)
 	{"R_EndPolygonRibbon",		PF_R_PolygonEndRibbon, 0},
+	{"R_RopeSpan",				PF_R_RopeSpan,			0},
 	{"addtrisoup_simple",		PF_R_AddTrisoup_Simple,	0},
 
 	{"getproperty",				PF_R_GetViewFlag,	309},				// #309 vector/float(float property) getproperty (EXT_CSQC_1)

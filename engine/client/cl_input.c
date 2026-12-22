@@ -3560,6 +3560,25 @@ static void CL_SendUserinfoUpdate(void)
 		cls.userinfosync.keys[0].syncpos += sendsize;
 }
 
+static cvar_t cl_fastsignon = CVARFD("cl_fastsignon", "1", CVAR_NOTFROMSERVER|CVAR_NOSAVE, "Acknowledge map sign-on packets at up to 50 Hz on World of Surf servers. 0 keeps the legacy 12.5 Hz keepalive.");
+
+static float CL_SignonRate(void)
+{
+#ifdef IRCCONNECT
+	if (cls.netchan.remote_address.type == NA_IRC)
+		return 0.5f;
+#endif
+	// QW prespawn sends a batch per client packet. Only speed up after the
+	// world has loaded on FTE Source servers; mvdsv needs the slow keepalive.
+	if (cl_fastsignon.ival && !runningindepphys && cls.state == ca_onserver &&
+		cls.protocol == CP_QUAKEWORLD && !cl.sendprespawn &&
+		cl.worldmodel && cl.worldmodel->loadstate == MLS_LOADED &&
+		movevars.physicsmode == PHYSMODE_SOURCE && cl_netfps.value > 12.5f &&
+		!strncmp(InfoBuf_ValueForKey(&cl.serverinfo, "*version"), "FTE ", 4))
+		return min(50.0f, cl_netfps.value);
+	return 12.5f;
+}
+
 void CL_SendCmd (double frametime, qboolean mainloop)
 {
 	sizebuf_t	buf;
@@ -3845,21 +3864,13 @@ void CL_SendCmd (double frametime, qboolean mainloop)
 		else 
 	#endif
 		{
-			// while we're not playing send a slow keepalive fullsend to stop mvdsv from screwing up
 			if (cls.state < ca_active && !cls.download)
-			{
-				#ifdef IRCCONNECT	//don't spam irc.
-				if (cls.netchan.remote_address.type == NA_IRC)
-					wantfps = 0.5;
-				else
-				#endif
-					wantfps = 12.5;
-			}
+				wantfps = CL_SignonRate();
 			if (!runningindepphys && (cl_netfps.value > 0 || !fullsend))
 			{
 				/*FTESurf P252: the snapped path only once we are actually
 				  playing -- above, `wantfps` may have been replaced by the
-				  12.5 Hz connect-time keepalive, and movevars is not the
+				  connect-time keepalive, and movevars is not the
 				  server's until then either.*/
 				if (snapms > 0 && cls.state == ca_active)
 					cl_tickslotms = snapms;
@@ -4264,6 +4275,7 @@ void CL_InitInput (void)
 	Cvar_Register (&cl_c2spps, inputnetworkcvargroup);
 	Cvar_Register (&cl_queueimpulses, inputnetworkcvargroup);
 	Cvar_Register (&cl_netfps, inputnetworkcvargroup);
+	Cvar_Register (&cl_fastsignon, inputnetworkcvargroup);
 	Cvar_Register (&cl_netfps_snap, inputnetworkcvargroup);	//FTESurf Patch 252
 	Cvar_Register (&cl_tickinput, inputnetworkcvargroup);	//FTESurf Patch 2275
 	Cvar_Register (&cl_tickinput_trace, inputnetworkcvargroup);
