@@ -1214,6 +1214,18 @@ static qboolean GL_CheckExtensions (void *(*getglfunction) (char *name))
 		qglGetIntegerv(GL_MAX_VERTEX_ATTRIBS_ARB, &gl_config.maxattribs);
 	}
 
+	gl_config.arb_parallel_shader_compile = false;
+	if (gl_config.arb_shader_objects && GL_CheckExtension("GL_ARB_parallel_shader_compile"))
+	{
+		void (APIENTRY *setthreads)(GLuint) = (void *)getglext("glMaxShaderCompilerThreadsARB");
+		if (setthreads)
+		{
+			// NVIDIA links serially without the hint even when we submit a batch.
+			setthreads(8);
+			gl_config.arb_parallel_shader_compile = true;
+		}
+	}
+
 	if (gl_config.glversion >= 4.5)	//the core version
 		qglGetGraphicsResetStatus = (void *)getglext("glGetGraphicsResetStatus");
 	else if (GL_CheckExtension("GL_ARB_robustness"))	//desktop extension

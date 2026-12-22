@@ -8,6 +8,16 @@
 
 **Checks.** `tools/test_savelock_burst.py` runs 1,001 dedicated VM checks. With 15 distinct rows on surf_dune, six next then six previous taps spaced 50 ms apart under load, the unpatched 508 ms run corrected three times each way by 45 units. The 510 and 809 ms patched runs carried all twelve steps and both releases without a position correction in those bursts. Teleport to held load and reset acted at 510 ms. A cold 510 ms control showed the 0.36 s point but refused it. At 809 ms, S saved that point with its 260 u/s sampled velocity; the later save and head resume kept their time. This is not a guarantee under arbitrary loss or outside the engine's command history. See P2614 in AGENT_NOTES.md and lextest.md.
 
+## Patch 2613 — Prepare OpenGL shaders together and shorten map sign-on (client engine)
+
+**Problem.** The driver already caches shader code and the game remembers which variants to request. On a cache miss, though, the client waited for each link before submitting the next one. Also the QW server sends the next batch of map state in response to a client packet, while the client used a legacy 80 ms keepalive even on a fast connection.
+
+**Change.** When ARB_parallel_shader_compile is available, ask for up to eight compiler threads and submit up to eight links before checking them. The hint and the batch were both needed on the test driver. Only publish validated programs with their uniforms set. Drain at phase boundaries, before a progress redraw and on a duplicate material request. Deadlines stop new submissions; outstanding links still finish. Keep first-frame prop preparation and ordinary draws synchronous. No new disk format or change to the warm lists. `gl_ext_GL_ARB_parallel_shader_compile 0` before renderer startup selects the serial path.
+
+Once the world is loaded on an FTE Source-physics QW server, allow up to 50 Hz during sign-on, subject to the usual rate caps. `cl_fastsignon 0` restores the old cadence. No change to downloads, active command pacing, protocol or server code.
+
+**Checked.** Linux RTX 2080 SUPER, dedicated server on a local socket, 1280x720, 100 fps cap. Single comparisons, no network latency simulation. Canals server spawn took about 2.8 s separately. On the P2610 base, `scr_loadtimes` cold OpenGL client total 36.2 to 26.0 s, including shader warm list 17.3 to 10.0 s. Both prepared all 224 matched route entries, with three late compiles in the short turn after joining. From connect command to spawn callback, about 41 to 31 s: first-frame work continues past the load timer. With copies of the same primed driver cache the list took 0.78 s either way and total fell from 15.5 to 12.8 s. About 8 s remains in world loading and material/model setup, not the shader list. The client received game state in 0.84 instead of 3.33 s (20 instead of 80 ms packets), including on Vulkan, where shader preparation was unchanged. This does not guarantee a hitch-free full run or a faster server spawn. Native Linux build, Win64 client cross-build, `tools/test_signon_rate.py` and the game's `tools/test_mapreadiness.py` (59 checks).
+
 ## Patch 2612 — Follow and replay the fastest Trick Surf line (client and server QC)
 
 **Problem.** An ordered pair of triggers cannot show how a surfer took a ramp. A time and finish speed cannot reconstruct that path after the fact.
