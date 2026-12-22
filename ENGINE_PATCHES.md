@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2587 — Layered model refraction in OpenGL order (Vulkan client)
+
+**Problem.** Submitting the near model first could hide the farther glass. A marking in a later mesh on the same model was drawn before the glass, so the screen copy already included it. The glass tinted the marking as if it were behind the pane.
+
+**Change.** With `r_nearestsort 1`, order model panes by transformed bounds centre, far to near, retaining input order on ties. Hold each later transparent alias layer for its last preceding pane on that entity, then draw those layers in mesh order. Leave foreground draws last even when the only glass is a brush. As in OpenGL, water captures omit the sorted model panes and keep the layers in their regular sorts. Only schedule pointers for this view: no list rewrites, early mesh builds or changes to screen copies. `r_nearestsort 0` retains the old path.
+
+**Verified.** Linux NVIDIA, 4x MSAA. Two original model panels, one with a blue strip, in both submission orders. On the overlap the strip's blue was 14 or 76 of 255 before, 255 after and in GL. Five sampled regions matched GL within one level per channel on average in both orders. Sorting off retained the previous Vulkan pixels in the same regions, including the preexisting difference from GL on the strip. This tests the case, not a specific map's art. The pane planner test also passed under ASan and UBSan.
+
 ## Patch 2586 — Pack terrain indices eight at a time (Vulkan client)
 
 **Problem.** Nonconsecutive world surfaces need their local triangle indices rebased into one stream. On Undergrowth the scalar loop was 6.36% of sampled main-thread CPU time. Six was the most common count, but most bytes came from much longer meshes.

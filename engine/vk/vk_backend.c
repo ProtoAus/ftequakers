@@ -11454,11 +11454,15 @@ static void BE_SubmitMeshesPortals(batch_t **worldlist, batch_t *dynamiclist)
 	}
 }
 
+#include "vk_pane_order.h"
+
 batch_t *Surf_ViewBlendRuns(batch_t **worldbatches);	//r_surf.c, FTESurf Patch 2307
 void VKBE_SubmitMeshes (batch_t **worldbatches, batch_t **blist, int first, int stop)
 {
 	extern void R_SkyboxSortBegin(void);
 	extern void R_SkyroomBoxBackstop(void);	//FTESurf Patch 2306
+	batch_t **orderedlists[SHADER_SORT_COUNT] = {0};
+	batch_t **paneorder = VKBE_PaneOrder(blist, first, stop, orderedlists);
 	int i;
 
 	for (i = first; i < stop; i++)
@@ -11485,10 +11489,12 @@ void VKBE_SubmitMeshes (batch_t **worldbatches, batch_t **blist, int first, int 
 			else
 				BE_SubmitMeshesSortList(i == SHADER_SORT_BLEND ? Surf_ViewBlendRuns(worldbatches) : worldbatches[i], NULL);	//Patch 2307
 		}
-		BE_SubmitMeshesSortList(blist[i], NULL);
+		BE_SubmitMeshesSortList(blist[i], orderedlists[i]);
 		if (i == SHADER_SORT_SKY && shaderstate.mode == BEM_STANDARD)
 			R_SkyroomBoxBackstop();	//a sky room view with no sky face in front still gets its box
 	}
+	if (paneorder)
+		BZ_Free(paneorder);
 }
 
 #ifdef RTLIGHTS
