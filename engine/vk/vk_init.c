@@ -13,7 +13,7 @@ cvar_t vk_stagingbuffers						= CVARFD ("vk_stagingbuffers",			"", CVAR_RENDERER
 static cvar_t vk_submissionthread				= CVARD	("vk_submissionthread",			"", "Execute submits+presents on a thread dedicated to executing them. This may be a significant speedup on certain drivers.");
 static cvar_t vk_debug							= CVARFD("vk_debug",					"0", CVAR_VIDEOLATCH, "Register a debug handler to display driver/layer messages. 2 enables the standard validation layers.");
 static cvar_t vk_dualqueue						= CVARFD("vk_dualqueue",				"", CVAR_VIDEOLATCH, "Attempt to use a separate queue for presentation. Blank for default.");
-static cvar_t vk_gpu_profile = CVARD("vk_gpu_profile", "0", "Log completed Vulkan backbuffer, scene and first reflection/refraction spans (every N frames; 0 disables). Excludes acquire/present.");
+static cvar_t vk_gpu_profile = CVARD("vk_gpu_profile", "0", "Log completed Vulkan GPU spans including the sorted render queue, and the slowest CPU acquire split into preparation, ring and fence time (every N frames; 0 disables). GPU spans exclude acquire/present.");
 /*FTESurf Patch 2169: the three Source paths GL always draws, on.  Off, a Source map with HDR lighting stayed at exposure 1
   where GL meters it (surf_dragonfall's floor 38 against GL's 51; 51 with this on; MSAA, bloom and r_dither each off still
   meter), and the eye in Source water saw clear water where GL draws the volume's fog and $underwateroverlay (surf_tensor2:
@@ -5329,6 +5329,9 @@ qboolean VK_SCR_GrabBackBuffer(void)
 {
 	VkSemaphore sem;
 	RSpeedLocals();
+	const qboolean profile = vk.timestampbits && vk_gpu_profile.ival > 0;
+	double prepared = 0, ready = 0;
+	unsigned int retries = 0;
 
 	if (vk.frame)	//erk, we already have one...
 		return true;
@@ -5348,6 +5351,8 @@ qboolean VK_SCR_GrabBackBuffer(void)
 		vk.unusedframes = newframe;
 	}
 
+	if (profile)
+		prepared = Sys_DoubleTime();
 	while (vk.acquirenext == vk.acquirelast)
 	{	//we're still waiting for the render thread to increment acquirelast.
 		//shouldn't really happen, but can if the gpu is slow.
@@ -5374,6 +5379,8 @@ qboolean VK_SCR_GrabBackBuffer(void)
 #endif
 	}
 
+	if (profile)
+		ready = Sys_DoubleTime();
 	if (vk.acquirefences[vk.acquirenext%ACQUIRELIMIT] != VK_NULL_HANDLE)
 	{
 		//wait for the queued acquire to actually finish
@@ -5411,7 +5418,10 @@ qboolean VK_SCR_GrabBackBuffer(void)
 				VkResult err = vkWaitForFences(vk.device, 1, &vk.acquirefences[vk.acquirenext%ACQUIRELIMIT], VK_FALSE, ns);
 
 				if (err == VK_SUCCESS)
+				{
+					retries = timeouts;
 					break;
+				}
 				else if (err == VK_TIMEOUT)
 				{
 					if (++timeouts >= shortwaits + 5 || (shortwaits && Sys_DoubleTime() >= deadline))
@@ -5474,8 +5484,14 @@ qboolean VK_SCR_GrabBackBuffer(void)
 	vk.frame->profileactive = vk.frame->profilescenerecorded = false;
 	vk.frame->profilewatermask = vk.frame->profilestagemask = 0;
 	vk.frame->profiletarget = NULL;
-	if (vk.timestampbits && vk_gpu_profile.ival > 0)
+	if (profile)
 	{
+		// P2585: measure the consumer's existing vkph.wait interval. Ring time
+		// precedes the fence wait; fence time includes reset and reading the index.
+		vk.frame->profileacquire.prep = prepared - vkph.waitstart;
+		vk.frame->profileacquire.ring = ready - prepared;
+		vk.frame->profileacquire.fence = vkph.wait - (ready - vkph.waitstart);
+		vk.frame->profileacquire.timeouts = retries;
 		if (!vk.frame->profilepool)
 		{
 			VkQueryPoolCreateInfo qi = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
@@ -5497,6 +5513,7 @@ qboolean VK_SCR_GrabBackBuffer(void)
 		vk.profileframes = vk.profilesceneframes = 0;
 		memset(vk.profilewater, 0, sizeof(vk.profilewater));
 		memset(vk.profilestages, 0, sizeof(vk.profilestages));
+		memset(&vk.profileworst, 0, sizeof(vk.profileworst));
 	}
 	VK_PipelineHud_FrameStart();	//FTESurf Patch 2204
 
@@ -5598,6 +5615,11 @@ static qboolean VK_ProfileSpan(VkQueryPool pool, unsigned int start, double *ms)
 	return true;
 }
 
+static double VK_AcquireSeconds(const struct vk_acquire_profile *a)
+{
+	return a->prep + a->ring + a->fence;
+}
+
 void VK_Presented(void *fw)
 {
 	struct vk_presented *pres = fw;
@@ -5623,9 +5645,18 @@ void VK_Presented(void *fw)
 		}
 		if (frame->profilescenerecorded && VK_ProfileSpan(frame->profilepool, 2, &vk.profilescenems))
 			++vk.profilesceneframes;
-		if (VK_ProfileSpan(frame->profilepool, 0, &vk.profilems) &&
-			++vk.profileframes >= (unsigned int)vk_gpu_profile.ival)
+		if (VK_ProfileSpan(frame->profilepool, 0, &vk.profilems))
 		{
+			if (VK_AcquireSeconds(&frame->profileacquire) > VK_AcquireSeconds(&vk.profileworst))
+				vk.profileworst = frame->profileacquire;
+			++vk.profileframes;
+		}
+		if (vk.profileframes >= (unsigned int)vk_gpu_profile.ival)
+		{
+			const struct vk_acquire_profile *a = &vk.profileworst;
+			Con_Printf("vk_gpu_profile: worst CPU acquire %.3f ms (prep %.3f, ring %.3f, fence %.3f, %u timeouts)\n",
+				1000 * VK_AcquireSeconds(a), 1000 * a->prep, 1000 * a->ring, 1000 * a->fence, a->timeouts);
+			memset(&vk.profileworst, 0, sizeof(vk.profileworst));
 			if (vk.profilesceneframes)
 				Con_Printf("vk_gpu_profile: %.3f ms scene RTT (%u), %.3f ms backbuffer (%u) GPU span\n",
 					vk.profilescenems / vk.profilesceneframes, vk.profilesceneframes,
@@ -5642,7 +5673,7 @@ void VK_Presented(void *fw)
 			}
 			if (frame->profilescenerecorded && frame->profilestagemask)
 			{
-				static const char *const names[VK_PROFILE_SCENE_STAGES] = {"sky", "opaque", "transparent", "realtime lights"};
+				static const char *const names[VK_PROFILE_SCENE_STAGES] = {"sky", "opaque", "transparent", "realtime lights", "render queue"};
 				for (i = 0; i < VK_PROFILE_SCENE_STAGES; ++i)
 				{
 					unsigned int n = vk.profilestages[i].samples;

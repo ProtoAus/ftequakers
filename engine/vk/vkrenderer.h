@@ -353,9 +353,14 @@ extern struct vulkaninfo_s
 	unsigned int profileframes, profilesceneframes;
 	struct { double gpu, cpu; unsigned int samples; } profilewater[2];
 #define VK_PROFILE_SCENE_FIRST 8
-#define VK_PROFILE_SCENE_STAGES 4
+#define VK_PROFILE_SCENE_STAGES 5
 #define VK_PROFILE_QUERY_COUNT (VK_PROFILE_SCENE_FIRST + 2 * VK_PROFILE_SCENE_STAGES)
 	struct { double ms; unsigned int samples; } profilestages[VK_PROFILE_SCENE_STAGES];
+	// P2585: one real frame's breakdown, not independent maxima from different frames.
+	struct vk_acquire_profile {
+		double prep, ring, fence;
+		unsigned int timeouts;
+	} profileworst;
 
 	//we have a ringbuffer for acquires
 #define ACQUIRELIMIT 8
@@ -433,6 +438,7 @@ extern struct vulkaninfo_s
 		qboolean profileactive, profilescenerecorded;
 		unsigned int profilewatermask, profilestagemask;
 		double profilewatercpu[2];
+		struct vk_acquire_profile profileacquire;
 		struct vk_rendertarg *profiletarget;
 		unsigned int phframe;	//FTESurf Patch 2204: r_pipelinehud's tag for this frame (R_PipelineHud_Frame at submit), 0 none
 		VkQueryPool phpool;		//its GPU timestamps: at the frame's first submit, at the end of the main buffer

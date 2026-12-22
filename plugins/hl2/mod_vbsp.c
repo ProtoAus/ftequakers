@@ -73,7 +73,7 @@ static refdef_t *refdef;
 
 static vec3_t modelorg;
 static qbyte *frustumvis;
-static int vbsp_nodesequence; //to track which nodes need walking
+static int vbsp_nodemask, vbsp_nodesequence; // P2584: current view's field in the node and leaf marks
 static int vbsp_surfsequence; //so we don't draw the same surface if its found multiple ways
 
 //FTESurf Build 8: how much of the world walk the AREA test is throwing away.
@@ -86,9 +86,6 @@ static int vbsp_leaf_invis, vbsp_leaf_areakill;
    claim is a measurement and not an assertion.  marks = calls that ran the loop
    (i.e. cache misses); markleaves = leaves visited across them. */
 static int vbsp_mark_runs, vbsp_mark_leaves;
-/* FTESurf Patch 273: which recursion level's marks the node tree currently holds.
-   -1 means "a forcevis view's, i.e. nobody's", so every level re-marks. */
-static int vbsp_markowner = -1;
 
 r_qrenderer_t qrenderer = QR_OPENGL;
 
@@ -518,6 +515,12 @@ typedef struct vbspinfo_s
 		int memocluster[2], memoarea, memoflood, memonoareas;
 		unsigned int memogen;	//FTESurf Patch 1889: counts the memo's resets, so a prop candidate list knows its answers stand
 	} vcache[R_MAX_RECURSE];
+	struct
+	{
+		qbyte *row;
+		int stamp;
+	} marks[4]; // P2584: main, nested, two alternating forced views
+	unsigned int lastforced;
 
 	/*
 	FTESurf Patch 273 -- leaves bucketed by cluster, so VBSP_MarkLeaves walks the
@@ -9769,6 +9772,9 @@ static void VBSP_PublishStaticMissing(model_t *world, model_t **list, size_t n)
 }
 
 static cvar_t *hl2_lt_prewarm;	//Patch 1364's, defined with its warm below; read by Patch 1501 here
+#ifdef HAVE_CLIENT
+static void VBSP_DetailBuild(model_t *mod);
+#endif
 static void VBSP_BuildBIHMain(void *ctx, void *unusedp, size_t unuseda, size_t unusedb)
 {	//NOTE: must be on main thread because we're waiting for submodels for their size.
 	model_t		*mod = ctx;
@@ -9792,6 +9798,16 @@ static void VBSP_BuildBIHMain(void *ctx, void *unusedp, size_t unuseda, size_t u
 	model_t **sprpmiss;	//FTESurf Patch 1604, one slot per prop like phyprobe
 	size_t sprpmisses = 0;
 	qboolean vbsp_dispwindtype = cvarfuncs->GetFloat("pm_sourceversion") >= 13;	//FTESurf Patch 1630: the exe knows BIH_TRIANGLE_REWOUND
+
+#ifdef HAVE_CLIENT
+	// P2580: detail cells are alias models too. Queue their ordinary main-thread
+	// finalization with the props, before Vulkan predicts the map's pipelines.
+	// Leave construction lazy when disabled; DetailDraw still handles purge/reload.
+	if (prv->detailraw && !prv->detailbuilt && hl2_detail && hl2_detail->ival &&
+		vk_source_effects_active && vk_source_effects_active->ival && cvarfuncs->GetFloat("vk_source_world_warm") > 0 &&
+		cvarfuncs->GetFloat("r_glsl_warm") && cvarfuncs->GetFloat("r_mapready_predict") > 0)
+		VBSP_DetailBuild(mod);
+#endif
 
 	//FTESurf Patch 1501: every prop model, not only the solid ones below, starts loading now, while the map does,
 	//so r_mapready waits for them and warms their shaders; before, the rest loaded in the frame that first drew them,
@@ -11065,6 +11081,34 @@ static model_t *vbsp_blendmod;
 				(void*)(s)->sbatch, (s)->sbatch?(int)(s)->sbatch->meshes:-1, (s)->sbatch?(int)((s)->sbatch->maxmeshes*R_MAX_RECURSE):0); \
 	} while(0)
 
+// P2590: most boxes have already cleared most of the frustum at their
+// ancestors. Visit only the remaining planes, in the original order. The
+// mask passed to children changes only for planes wholly in front.
+static inline qboolean VBSP_ClipNode(const mnode_t *node, unsigned int *clipflags)
+{
+	unsigned int pending = *clipflags, i = 0;
+	while (pending)
+	{
+#if defined(__GNUC__) || defined(__clang__)
+		i = __builtin_ctz(pending);
+#else
+		while (!(pending & (1u << i)))
+			i++;
+#endif
+		switch (BOX_ON_PLANE_SIDE(node->minmaxs, node->minmaxs+3, &refdef->frustum[i]))
+		{
+		case 2:
+			return false;
+		case 1:
+			if (hl2_clipflags->ival)
+				*clipflags &= ~(1u << i);
+			break;
+		}
+		pending &= pending - 1;
+	}
+	return true;
+}
+
 //FTESurf Patch 831: clipflags, one bit a frustum plane still to test. A node's box wholly in front
 //of a plane holds its children's, so they skip it (BoxOnPlaneSide was 4.7% of a surf_demise frame).
 static void VBSP_RecursiveWorldNode (model_t *model, mnode_t *node, unsigned int clipflags)
@@ -11080,26 +11124,10 @@ static void VBSP_RecursiveWorldNode (model_t *model, mnode_t *node, unsigned int
 	if (node->contents == FTECONTENTS_SOLID)
 		return;		// solid
 
-	if (node->visframe != vbsp_nodesequence)
+	if ((node->visframe & vbsp_nodemask) != vbsp_nodesequence)
 		return;
-	if (clipflags)
-	{
-		int i;
-		for (i = 0; i < refdef->frustum_numplanes; i++)
-		{
-			if (!(clipflags & (1u<<i)))
-				continue;
-			switch (BOX_ON_PLANE_SIDE (node->minmaxs, node->minmaxs+3, &refdef->frustum[i]))
-			{
-			case 2:
-				return;
-			case 1:
-				if (hl2_clipflags->ival)
-					clipflags &= ~(1u<<i);
-				break;
-			}
-		}
-	}
+	if (clipflags && !VBSP_ClipNode(node, &clipflags))
+		return;
 
 // if a leaf node, draw stuff
 	if (node->contents != -1)
@@ -11197,6 +11225,64 @@ static void VBSP_RecursiveWorldNode (model_t *model, mnode_t *node, unsigned int
 // recurse down the back side
 	VBSP_RecursiveWorldNode (model, node->children[!side], clipflags);
 }
+
+// P2584: the main view, sky room and two water views used to evict each
+// other's marks every frame. Divide the existing zero-initialized visframe
+// into four independent generations, leaving the sign bit unused. The tree
+// and cluster membership are immutable; compare the actual PVS bytes, not
+// the mutable forcedvis pointer. Frustum and area tests still run every view.
+static qboolean VBSP_SelectMarks(model_t *model, const qbyte *vis, int lane)
+{
+	static const int masks[4] = {0xff, 0x7f00, 0x7f8000, 0x7f800000};
+	static const int steps[4] = {1, 1<<8, 1<<15, 1<<23};
+	vbspinfo_t *prv = model->meshinfo;
+	size_t n = ((size_t)model->numclusters + 7) >> 3;
+	int mask, stamp;
+	qboolean match;
+	if (lane == 2)
+	{
+		// Reflections and refractions usually alternate. Try the older
+		// forced slot first. If neither matches, that's the one to replace.
+		int recent = lane + prv->lastforced;
+		lane = recent ^ 1;
+		match = prv->marks[lane].stamp && (!n || !memcmp(prv->marks[lane].row, vis, n));
+		if (!match && prv->marks[recent].stamp && (!n || !memcmp(prv->marks[recent].row, vis, n)))
+		{
+			lane = recent;
+			match = true;
+		}
+		prv->lastforced = lane - 2;
+	}
+	else
+		match = prv->marks[lane].stamp && (!n || !memcmp(prv->marks[lane].row, vis, n));
+	vbsp_nodemask = mask = masks[lane];
+	stamp = prv->marks[lane].stamp;
+	if (match)
+	{
+		vbsp_nodesequence = stamp;
+		return true;
+	}
+	if (n)
+	{
+		if (!prv->marks[lane].row)
+			prv->marks[lane].row = plugfuncs->GMalloc(&model->memgroup, n);
+		memcpy(prv->marks[lane].row, vis, n);
+	}
+	if (stamp == mask)
+	{
+		// Before reusing stamp 1, invalidate even the branches we haven't
+		// reached in a long time. Other views' generations are still live.
+		size_t i;
+		for (i = 0; i < (size_t)model->numnodes; i++)
+			model->nodes[i].visframe &= ~mask;
+		for (i = 0; i < (size_t)model->numleafs; i++)
+			model->leafs[i].visframe &= ~mask;
+		stamp = 0;
+	}
+	vbsp_nodesequence = prv->marks[lane].stamp = stamp + steps[lane];
+	return false;
+}
+
 static qbyte *VBSP_MarkLeaves (model_t *model, int clusters[2])
 {
 	vbspinfo_t	*prv = (vbspinfo_t*)model->meshinfo;
@@ -11282,6 +11368,7 @@ static qbyte *VBSP_MarkLeaves (model_t *model, int clusters[2])
 		player's view on the next frame.  vcache is now per level, so that hazard
 		is gone and both views can keep their decompressed PVS.
 
+		Historical constraint before P2584 (VBSP_SelectMarks):
 		BUT NOT THEIR NODE MARKS, and this is the trap.  node->visframe is one int
 		and vbsp_nodesequence is one global, so the tree can only hold ONE view's
 		marks at a time -- whichever marked last.  Simply returning early on a vis
@@ -11306,11 +11393,7 @@ static qbyte *VBSP_MarkLeaves (model_t *model, int clusters[2])
 		if (vis &&
 			prv->vcache[lvl].viewcluster[0] == clusters[0] &&
 			prv->vcache[lvl].viewcluster[1] == clusters[1])
-		{
-			if (vbsp_markowner == lvl)
-				return vis;			//our PVS *and* our marks: nothing to do
-			goto remark;			//our PVS, someone else's marks
-		}
+			goto remark;
 
 		if (clusters[1] != clusters[0])	// may have to combine two clusters because of solid water boundaries
 		{
@@ -11325,9 +11408,8 @@ static qbyte *VBSP_MarkLeaves (model_t *model, int clusters[2])
 		prv->vcache[lvl].viewcluster[1] = clusters[1];
 	}
 remark:
-	vbsp_markowner = refdef->forcevis ? -1 : lvl;	//forcevis marks belong to nobody
-
-	vbsp_nodesequence++;
+	if (VBSP_SelectMarks(model, vis, refdef->forcevis ? 2 : !!lvl))
+		return vis;
 	vbsp_mark_runs++;
 
 	/*
@@ -11362,6 +11444,7 @@ remark:
 	in a bucket by the precompute.  If the two ever disagree, this is a bug and
 	not a tuning question.
 
+	Historical P273 trade-off (P2584 uses four packed fields instead):
 	NOT DONE, deliberately: giving each recursion level its own cache slot.  That
 	needs node->visframe to become per-recursion, and R_MAX_RECURSE is 6
 	(render.h:272) on a field shared with Q1/Q2/Doom -- +20 bytes on both mnode_t
@@ -11398,9 +11481,9 @@ remark:
 					node = (mnode_t *)&model->leafs[prv->clusterleafs[k]];
 					do
 					{
-						if (node->visframe == vbsp_nodesequence)
+						if ((node->visframe & vbsp_nodemask) == vbsp_nodesequence)
 							break;
-						node->visframe = vbsp_nodesequence;
+						node->visframe = (node->visframe & ~vbsp_nodemask) | vbsp_nodesequence;
 						node = node->parent;
 					} while (node);
 				}
@@ -11419,9 +11502,9 @@ remark:
 			node = (mnode_t *)leaf;
 			do
 			{
-				if (node->visframe == vbsp_nodesequence)
+				if ((node->visframe & vbsp_nodemask) == vbsp_nodesequence)
 					break;
-				node->visframe = vbsp_nodesequence;
+				node->visframe = (node->visframe & ~vbsp_nodemask) | vbsp_nodesequence;
 				node = node->parent;
 			} while (node);
 		}
@@ -12081,24 +12164,8 @@ static void VBSP_UnvisedWorldNode(const vbspinfo_t *prv, mnode_t *node, unsigned
 	{
 		if (node->contents == FTECONTENTS_SOLID)
 			return;
-		if (clipflags)
-		{
-			int i;
-			for (i = 0; i < refdef->frustum_numplanes; i++)
-			{
-				if (!(clipflags & (1u<<i)))
-					continue;
-				switch (BOX_ON_PLANE_SIDE (node->minmaxs, node->minmaxs+3, &refdef->frustum[i]))
-				{
-				case 2:
-					return;
-				case 1:
-					if (hl2_clipflags->ival)
-						clipflags &= ~(1u<<i);
-					break;
-				}
-			}
-		}
+		if (clipflags && !VBSP_ClipNode(node, &clipflags))
+			return;
 		if (node->contents != -1)
 		{	//a leaf
 			mleaf_t *leaf = (mleaf_t *)node;

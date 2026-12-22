@@ -5,6 +5,9 @@
 #include "gl_draw.h"
 #include "shader.h"
 #include "renderque.h"
+#if defined(__SSE2__) || defined(_M_X64)
+#include <emmintrin.h>
+#endif
 #ifdef RTLIGHTS
 #include "r_suncascade.h"
 #include "vk_sun_prop_bounds.h"
@@ -382,13 +385,38 @@ void VKBE_WorldIndexStats_f(void)
 
 static void BE_PackWorldIndices(index_t *dst, mesh_t **meshes, unsigned int n)
 {
-	unsigned int i, j;
+	unsigned int i;
 	for (i = 0; i < n; ++i)
 	{
 		const mesh_t *m = meshes[i];
-		for (j = 0; j < m->numindexes; ++j)
-			dst[j] = m->indexes[j] + m->vbofirstvert;
-		dst += m->numindexes;
+		const index_t *src = m->indexes;
+		const unsigned int base = m->vbofirstvert, count = m->numindexes;
+		unsigned int j = 0;
+		// P2586: six is the most common count. Keep the actual winding
+		// and indices, including when the mesh isn't a quad.
+		if (count == 6)
+		{
+			for (; j < 6; ++j)
+				dst[j] = src[j] + base;
+			dst += 6;
+			continue;
+		}
+		// Larger meshes dominate the bytes on terrain-heavy maps. Neither
+		// end needs alignment beyond index_t. Don't read across the tail.
+#if (defined(__SSE2__) || defined(_M_X64)) && sizeof_index_t == 2
+		if (count >= 8)
+		{
+			const __m128i bias = _mm_set1_epi16((short)base);
+			for (; j <= count - 8; j += 8)
+			{
+				__m128i v = _mm_loadu_si128((const __m128i *)(src + j));
+				_mm_storeu_si128((__m128i *)(dst + j), _mm_add_epi16(v, bias));
+			}
+		}
+#endif
+		for (; j < count; ++j)
+			dst[j] = src[j] + base;
+		dst += count;
 	}
 }
 
@@ -5305,6 +5333,42 @@ static int VKBE_WarmBrushVariant(const batch_t *batch, unsigned int target, unsi
 // compile the same group of prop materials together, with a different target
 // format and winding from the main scene. Only speculate on live, stock
 // programs; never load a model or touch a batch to predict its colours.
+static qboolean VKBE_WarmDetailSkin(const shader_t *s, const model_t *world)
+{
+	const model_t *cell = s->model;
+	const galiasinfo_t *mesh;
+	if (!world || !cell || cell->datasequence != world->datasequence || cell->loadstate != MLS_LOADED ||
+		cell->type != mod_alias || strncmp(cell->publicname, "*detail/", 8))
+		return false;
+	mesh = cell->meshinfo;
+	return mesh && mesh->numskins && mesh->ofsskins && mesh->ofsskins->numframes &&
+		mesh->ofsskins->frame && mesh->ofsskins->frame->shader == s;
+}
+
+// FTESurf Patch 2583: GLBE_SubmitNearestSome drops a flat pane's depth write even
+// with r_nearestsort 0. This is independent of sharing the primary view's copy:
+// nested panes also test against the scene, not against a previous flat pane.
+static qboolean VKBE_NearestRefract(const shader_t *s, const program_t *p)
+{
+	return s && p && p->stockvkprogram && s->sort == SHADER_SORT_NEAREST && (s->flags & SHADER_HASCURRENTRENDER) &&
+		!(s->flags & (SHADER_HASREFLECT | SHADER_HASREFRACT | SHADER_HASRIPPLEMAP | SHADER_HASPORTAL | SHADER_SKY)) &&
+		s->numpasses && s->passes[0].texgen == T_GEN_CURRENTRENDER &&
+		(s->prog == p || (!s->prog && s->passes[0].prog == p && s->passes[0].numMergedPasses == s->numpasses)) &&
+		VKBE_IsRefractProgram(p->name);
+}
+
+static unsigned int VKBE_PaneBits(const program_t *p, unsigned int bits)
+{
+	const batch_t *b = shaderstate.curbatch;
+	if ((bits & SBITS_MISC_DEPTHWRITE) && shaderstate.mode == BEM_STANDARD && !shaderstate.shadowpass &&
+		!(shaderstate.forcebeflags & BEF_FORCENODEPTH) && b && b != &shaderstate.dummybatch && b->ent &&
+		!(b->flags & (BEF_UNDERBLEND | BEF_VIEWMODEL)) && // scene polys outside the ordinary pane list
+		(b->ent == &r_worldentity || !b->ent->model || b->ent->model->type == mod_brush) &&
+		b->shader == shaderstate.curshader && VKBE_NearestRefract(b->shader, p))
+		return bits & ~SBITS_MISC_DEPTHWRITE;
+	return bits;
+}
+
 static int VKBE_WarmSourceMaterial(const shader_t *s, unsigned int target, unsigned int flip, qboolean fog)
 {
 	program_t *p;
@@ -5322,6 +5386,9 @@ static int VKBE_WarmSourceMaterial(const shader_t *s, unsigned int target, unsig
 	if (!prop && !(((s->flags & SHADER_POLYGONOFFSET) || s->sort == SHADER_SORT_ADDITIVE) && VKBE_SourceSunProgramIs(p->name, "vmt/lightmapped")) &&
 		!VKBE_SourceSunProgramIs(p->name, "vmt/unlit") && !VKBE_SourceSunProgramIs(p->name, "vmt/refract") &&
 		!VKBE_SourceSunProgramIs(p->name, "vmt/refractanim") && // P2573: Fairy's waterfalls in the scene and captures
+		// P2580: grass skins can outlive the map. Only predict an active cell's
+		// own skin, not a previous use of the same *detail/N model slot.
+		!(VKBE_SourceSunProgramIs(p->name, "vmt/detail") && VKBE_WarmDetailSkin(s, cl.worldmodel)) &&
 		// P2576: use the registered mote gain and precipitation program, including clear captures.
 		!VKBE_SourceSunProgramIs(p->name, "ftesurf_motes") && !VKBE_SourceSunProgramIs(p->name, "ftesurf_psnow") &&
 		!VKBE_SourceSunProgramIs(p->name, "vmt/unlitreflect") && !VKBE_SourceSunProgramIs(p->name, "vmt/lmreflect") &&	//FTESurf Patch 2479: model signs
@@ -5333,6 +5400,9 @@ static int VKBE_WarmSourceMaterial(const shader_t *s, unsigned int target, unsig
 	if (fog && !s->materialnofog)
 		perm |= PERMUTATION_FOG;
 	queued = VKBE_WarmSourcePipeline(p, flags, bits, perm, target, false);
+	// The same material can be drawn on both a model and a flat pane.
+	if ((bits & SBITS_MISC_DEPTHWRITE) && VKBE_NearestRefract(s, p))
+		queued += VKBE_WarmSourcePipeline(p, flags, bits & ~SBITS_MISC_DEPTHWRITE, perm, target, false);
 	// FTESurf Patch 2479: light glows (sprites/light_glow02_add_noz on surf_tendies and surf_hallow) draw their
 	// additive unlit material with the additive blend forced (BEF_FORCEADDITIVE), in the main view and in water's views.
 	if (VKBE_SourceSunProgramIs(p->name, "vmt/unlit") && (bits & SBITS_DSTBLEND_BITS) == SBITS_DSTBLEND_ONE)
@@ -6008,6 +6078,7 @@ static void VKBE_BindBones(qboolean posed)
 static qboolean BE_TrySetupMeshProgram(program_t *p, shaderpass_t *pass, unsigned int shaderbits, unsigned int idxcount, unsigned int vertexpermu, qboolean optional)
 {
 	int perm = 0;
+	unsigned int bits;
 	qboolean refract;
 	vec4_t refractrect;
 	texid_t animatedtex = NULL, animatednormal = NULL;
@@ -6137,7 +6208,9 @@ static qboolean BE_TrySetupMeshProgram(program_t *p, shaderpass_t *pass, unsigne
 
 	{
 		extern cvar_t r_alphacoverage, r_linearblend;
-		unsigned int bits = VKBE_ApplyShaderBits(pass->shaderbits);
+		bits = VKBE_ApplyShaderBits(pass->shaderbits);
+		if (refract)
+			bits = VKBE_PaneBits(p, bits);
 		//FTESurf Patch 2191: the material pass's own blend, as GLBE_LinearBlend reads pass->shaderbits: an entity
 		//faded by renderamt (BEF_FORCETRANSPARENT, bhop_eazy's glass walls) blends in display values on GL.
 		if (p->sourcelinearblend && r_linearblend.ival && shaderstate.mode == BEM_STANDARD &&
@@ -6328,7 +6401,6 @@ static qboolean BE_TrySetupMeshProgram(program_t *p, shaderpass_t *pass, unsigne
 			shaderstate.curbatch->buildmeshes == R_GAlias_DrawBatch ? 1 : 2;
 		const batch_t *batch = shaderstate.curbatch;
 		const vbo_t *vbo = shaderstate.batchvbo;
-		const unsigned int bits = VKBE_ApplyShaderBits(pass->shaderbits);
 		const unsigned int serial = ++vk_prop_run_serial;
 		vk_draw_counts[view][group].draws++;
 		vk_draw_counts[view][group].indices += idxcount;
@@ -11382,11 +11454,15 @@ static void BE_SubmitMeshesPortals(batch_t **worldlist, batch_t *dynamiclist)
 	}
 }
 
+#include "vk_pane_order.h"
+
 batch_t *Surf_ViewBlendRuns(batch_t **worldbatches);	//r_surf.c, FTESurf Patch 2307
 void VKBE_SubmitMeshes (batch_t **worldbatches, batch_t **blist, int first, int stop)
 {
 	extern void R_SkyboxSortBegin(void);
 	extern void R_SkyroomBoxBackstop(void);	//FTESurf Patch 2306
+	batch_t **orderedlists[SHADER_SORT_COUNT] = {0};
+	batch_t **paneorder = VKBE_PaneOrder(blist, first, stop, orderedlists);
 	int i;
 
 	for (i = first; i < stop; i++)
@@ -11413,10 +11489,12 @@ void VKBE_SubmitMeshes (batch_t **worldbatches, batch_t **blist, int first, int 
 			else
 				BE_SubmitMeshesSortList(i == SHADER_SORT_BLEND ? Surf_ViewBlendRuns(worldbatches) : worldbatches[i], NULL);	//Patch 2307
 		}
-		BE_SubmitMeshesSortList(blist[i], NULL);
+		BE_SubmitMeshesSortList(blist[i], orderedlists[i]);
 		if (i == SHADER_SORT_SKY && shaderstate.mode == BEM_STANDARD)
 			R_SkyroomBoxBackstop();	//a sky room view with no sky face in front still gets its box
 	}
+	if (paneorder)
+		BZ_Free(paneorder);
 }
 
 #ifdef RTLIGHTS
@@ -13657,10 +13735,15 @@ void VKBE_DrawWorld (batch_t **worldbatches)
 	shaderstate.identitylighting = 1;
 	BE_RotateForEntity(&r_worldentity, NULL);
 
+	// P2585: sorted particles (notably steam) run after the transparent lists.
+	if (profilestages)
+		VKBE_ProfileWorldStage(4, false);
 	if (r_refdef.recurse)
 		RQ_RenderBatch();
 	else
 		RQ_RenderBatchClear();
+	if (profilestages)
+		VKBE_ProfileWorldStage(4, true);
 }
 
 void VKBE_VBO_Begin(vbobctx_t *ctx, size_t maxsize)

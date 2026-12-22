@@ -28,6 +28,9 @@ fixture = r'''
 #include "vkrenderer.h"
 #include "shader.h"
 #include "r_suncascade.h"
+#if defined(__SSE2__) || defined(_M_X64)
+#include <emmintrin.h>
+#endif
 #include <assert.h>
 #include <string.h>
 #include <stdio.h>

@@ -357,6 +357,7 @@ typedef struct
 	//texture -- nothing about it says it is half a face.  1 means "no transform".
 	float			farbox_tscale[6];
 } skydome_t;
+const skydome_t *R_StaticSkybox(void);
 
 enum{
 	#define PERMUTATION_GENERIC	0

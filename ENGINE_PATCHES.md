@@ -1,5 +1,101 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2594 — Skip inactive Battle sound checks (client QC only)
+
+**Problem.** Even outside Battle, the dizzy bird sounds checked all 32 player slots each view. The compiled QC evaluated both slot queries despite the earlier mode test.
+
+**Change.** Return before scanning when the mode or sound is off and no slot needs cleanup. Track outstanding sounds through their half-second tail. During Battle, check the remaining dizzy time once per eligible slot. The audio rules and server are unchanged.
+
+**Verified.** Linux native QC builds, no warnings, same menu and server bytes. On a software GL client in normal play, the function ran 32,476 vs 161 VM statements across 23 views with no remaining knockout or dizzy lookups. A separate QC VM comparison with stubbed audio passed 50,997 checks, including 62 starts, 51 cuts, follow, prediction, expiry, mode changes and idle frames. Not an audible multiplayer or FPS test.
+
+## Patch 2593 — Greatriver's first jail door removed in Battle/Bomb Surf (game only)
+
+**Problem.** Lex, 22 Dec: on surf_greatriver_xtreme_v4 the func_door `Jailt\xFCr1` (model `*139`, origin 584 -1584 1541.55; opened by the button `*26`) should not be there in Battle Surf or Bomb Surf.
+
+**Change.** sv_entities.qc SV_BattleDropDoor, called first in SV_SpawnDoor: on that map name, a func_door with model `*139` whose targetname starts `Jailt` is removed at spawn when Battle_MapKind(mapname) is nonzero (the P2559 spawn-time check), with a `battle: ... removed (P2593)` server line. The name's `\xFC` is one Latin-1 byte in the lump, so only the ASCII prefix is compared. Its button's outputs then resolve to nothing (SV_IODeliver returns). Normal surf on the map, and the second cell's door `Jailt\xFCr2` (`*8`), are unchanged.
+
+**Verified.** Dedicated server (0.2.4 Linux release fteqw-sv64 + hl2 plugin, map sha256 2bbe2744...06db), saves of all edicts after spawn: sv_battle 0 keeps 7 func_door with `*139` at 584 -1584 1541.55 and prints nothing; sv_battle 1 and 2 print the line once and save 6 func_door, `*139` left only in the model precache table, `*8` and the button `*26` kept, no QC error. Build 0 warnings.
+
+## Patch 2592 — Trick Surf practice on three CS:S maps (server and menu QC only)
+
+**Problem.** The new Trick Surf maps have named brushes rather than race zones. World of Surf discarded unwired triggers and hid unzoned maps. Older variants do not have the same geometry.
+
+**Change.** Only the three named builds with matching server checksums and complete, active route brushes play a practice drill. Consume entries once per player command; repeated objectives require another entry. Christmas Jungle also has guided Fish practice, not a competitive timer. Default Maps has a Trick Surf filter, and lobby 10 adds those maps without losing its previous rotation. No engine or network change.
+
+**Verified.** The release dedicated Linux engine and a separate socket client played each short drill to completion from rest. Fish advanced through the booster and restarted; moving by setpos interrupted it. The menu listed only three builds with Show all off. Isolated ARM lobby spawns also passed on all three, normal surf_dune (60 zones) and Battle Surf (P2593). Full 19-step Fish playthrough and official rules parity are not established.
+
+## Patch 2590 — Skip cleared frustum bits in the Source world walk (HL2 client plugin)
+
+**Problem.** Each node still scanned the full list of plane numbers whenever any plane remained. In a sample of 6,068,244 nonempty masks, 1,952,074 had only one bit set.
+
+**Change.** Both the normal and no-vis walks now visit set bits in ascending order, with a portable forward scan where trailing-zero count is unavailable. Keep the same plane tests, early rejects and child masks, including with `hl2_clipflags 0`.
+
+**Verified.** Linux native plugin. GCC and Clang ASan/UBSan each passed 4,194,304 combinations per implementation, comparing visit order, decision and child mask. A diagnostic build matched the old scan on the sampled masks above during Vulkan openings and repeats on Undergrowth, Sodacity and Canals. Alternating traversal times had small differences (median paired savings 0.2 to 2.1% by segment), not a frame-rate result. Plain plugin passed Undergrowth on retry; a 536 ms image wait invalidated the first run's endpoint. Also passed the visibility marker, cube and light wall tests.
+
+## Patch 2589 — Ray-traced reflections for replay footage (OpenGL client)
+
+**Problem.** A baked cubemap cannot follow a moving camera over a ramp. Screen-space reflections would also lose the scenery as soon as it left the picture. Blending a mirror over every surface made the walls look transparent.
+
+**Change.** On a local Source map or demo, `r_raytrace 1` traces one reflection and `2` traces up to two. Off by default, not saved or accepted from a server. Match primary hits to the resolved depth (allow for MSAA sample slope), then intersect world render triangles in a threaded BVH before TAA, motion blur and HUD. Shade from snapshots of loaded base textures, first lightmaps and static sky faces. Use an angle-dependent tinted coat on upward-facing surfaces. `r_raytrace_strength` defaults to 0.48; above 0.8 intentionally blends toward a mirror room. Static world only: no moving entities, props, particles, live glass or full material synthesis in the rays. At most 524288 triangles, 1024 tiles per atlas, 4096 traversal steps per ray; unsupported views, failed scene setup or exhausted traversals keep the original surface. Toggle off/on to rebuild a snapshot after changing materials.
+
+**Verified.** Linux NVIDIA OpenGL, surf_spectra local replay, `r_christmas 0`, 4x MSAA: 66068 triangles, 50 texture tiles, one lightmap page. At 28 s, 960x540, two bounces changed 277503 pixels from off but none in a 355x77 wall region; one vs two changed 40554. Off again gave a byte-identical PNG. Checked other angles and 2x render scale. Matched 181-frame HUD-free H.264 recordings (1920x1080 to 1280x720) show the far opening reflected in the floor with the side wall still solid. The BVH test checks bounds, skip links and triangle coverage under ASan/UBSan. No Windows, VR, remote server or performance claim.
+
+## Patch 2588 — Point to a stage or bonus (client and menu QC only)
+
+**Problem.** Picking a particular start meant knowing the map's stage and bonus numbers and typing a command. Main and Stage 1 can even share a start without arming the same run.
+
+**Change.** Hold B for a wheel built from the current zone starts. Point and release to use the existing `goto` path; scroll for more starts. Centre release, Escape, losing focus or changing maps cancels. The key strip follows the binding set in either key menu. No new assets, engine or protocol changes.
+
+**Verified.** Before: B unbound, `goto s3` worked. Linux rendered listen game: Stage 2, Bonus 1, Stage 1 and Main, then page three on an 18-stage map landed on Stage 15. Centre, Escape, paging without re-aiming and the open key panel did not warp. Native input through an isolated Wayland seat caught a first version that rejected keys set by the panel. With the fix, B held the view still, its release landed on Stage 2, free mouse turned again, and a panel rebind to J selected Bonus 1. All three QC targets built without warnings; qcframes clean.
+
+## Patch 2587 — Layered model refraction in OpenGL order (Vulkan client)
+
+**Problem.** Submitting the near model first could hide the farther glass. A marking in a later mesh on the same model was drawn before the glass, so the screen copy already included it. The glass tinted the marking as if it were behind the pane.
+
+**Change.** With `r_nearestsort 1`, order model panes by transformed bounds centre, far to near, retaining input order on ties. Hold each later transparent alias layer for its last preceding pane on that entity, then draw those layers in mesh order. Leave foreground draws last even when the only glass is a brush. As in OpenGL, water captures omit the sorted model panes and keep the layers in their regular sorts. Only schedule pointers for this view: no list rewrites, early mesh builds or changes to screen copies. `r_nearestsort 0` retains the old path.
+
+**Verified.** Linux NVIDIA, 4x MSAA. Two original model panels, one with a blue strip, in both submission orders. On the overlap the strip's blue was 14 or 76 of 255 before, 255 after and in GL. Five sampled regions matched GL within one level per channel on average in both orders. Sorting off retained the previous Vulkan pixels in the same regions, including the preexisting difference from GL on the strip. This tests the case, not a specific map's art. The pane planner test also passed under ASan and UBSan.
+
+## Patch 2586 — Pack terrain indices eight at a time (Vulkan client)
+
+**Problem.** Nonconsecutive world surfaces need their local triangle indices rebased into one stream. On Undergrowth the scalar loop was 6.36% of sampled main-thread CPU time. Six was the most common count, but most bytes came from much longer meshes.
+
+**Change.** Use a fixed six-index loop for the common small case. Add the base to eight 16-bit indices per step on SSE2, keeping the scalar remainder and portable path. Read actual indices, not inferred quad topology. No extra storage or cache changes.
+
+**Verified.** Linux native build, all 17 test_vk scripts. Shuffled lists compared byte for byte with scalar rebasing (3,136 cases each at 16 and 32 bits, also Clang ASan and UBSan). GCC -O2 isolated CPU test, synthetic mixes weighted by measured mesh counts: median ns/index 0.462 to 0.234 (Undergrowth), 0.597 to 0.417 (Canals), 1.084 to 1.032 (Sodacity). Live 1080p Vulkan Undergrowth and Sodacity openings and repeats completed. Desktop activity interrupted an earlier comparison, timings varied and a 31.55 ms opaque spike remains on Undergrowth. No overall frame-rate or low-percentile gain established.
+
+## Patch 2585 — Separate Vulkan image waits and sorted particle time (client)
+
+**Problem.** The running frame report's acquire wait includes cleanup and waiting for the submission thread, not just the Vulkan fence. Steam can cost more GPU time than all the other transparent draws, yet the scene profiler ended before sorted particles ran.
+
+**Change.** With `vk_gpu_profile N`, show the slowest completed CPU acquire in each window of N frames, split into preparation, waiting for the ring entry and waiting for its fence (including reset), with that frame's timeout count. Time the main scene's sorted render queue separately. Read the timestamp pair after submission completion, without an extra wait. No presentation, queue depth or particle changes.
+
+**Verified.** Linux NVIDIA Wayland, 1080p 4x MSAA. Six alternating 2.9 s passes at 16.9 s on surf_fairy, `vk_gpu_profile 32`: 340 window totals matched their components within rounding. A 6.046 ms acquire spent 6.039 ms in the ring; another spent 1.921 of 1.975 ms at the fence. Peak sorted queue time averaged over 32 frames was 2.342 ms with steam, 0.000 ms with emitters off as a control. All 16 Vulkan test scripts passed. These are diagnostic timings, not a speedup.
+
+## Patch 2584 — Reuse visibility marks across sky and water views (HL2 client plugin)
+
+**Problem.** The main view, 3D sky and alternating water views kept replacing each other's visibility marks even when the set of visible clusters stayed the same. On surf_undergrowth that cost about 2,765 leaf visits per frame, mostly repeats.
+
+**Change.** Use four independent generation fields in the existing node and leaf marks. Compare the actual map-owned copies of the visibility bytes, not the water view's buffer address. On wrap clear only that field across the entire tree. Area and frustum tests still run in every view. No model layout or renderer API change.
+
+**Verified.** Linux native HL2, Vulkan 1080p 4x MSAA full effects off-season. Undergrowth 0–8.5 s repeat, instrumented marker about 77 to 2 microseconds per frame and 2,765 to 54 leaf visits. Separate uninstrumented P2580 comparisons in both orders: 511 to 532 and 518 to 536 average fps on repeat, no consistent Canals or Sodacity FPS gain. The final integration on P2583 passed the same three replays; timing was noisy. A diagnostic plugin independently walked every leaf and ancestor with zero mark mismatches across 50,500 views (4,293 forced). test_vbsp_marks.py under GCC and Clang passed 816,984 node and leaf checks each, including generation wrap, fallback walk and mutable forced visibility. No full-map or Windows claim.
+
+## Patch 2583 — Keep mist visible across flat refraction (Vulkan client)
+
+**Problem.** The waterfalls on surf_fairy hid the mist at their base. Like overlapping glass panes, they wrote depth even though OpenGL draws flat screen refractions without updating the depth buffer. The next layer could fail its depth test before its colour was drawn.
+
+**Change.** Drop just the write for stock NEAREST vmt/refract and vmt/refractanim screen passes on flat world and brush geometry. Still test against the opaque scene. Leave model panes, water targets, other passes and the choice of shared or individual screen copies alone. Prepare both pipeline states for the main scene and captures: a prop can use the same material.
+
+**Verified.** Linux RTX 2080 SUPER, 1080p 4x MSAA, same 18 s replay camera on surf_fairy. Mean absolute RGB channel difference from OpenGL in the mist (x 192–863, y 864–971) fell from 65.27 to 6.72 of 255; the effects animate even when paused. A two-pane fixture matched GL in both submission orders with r_nearestsort 0 and 1, including the opaque bar in front. Warm-up queued 274 instead of 262 pipelines on Fairy after Boreas. No first-use refraction compile in either 8.5 s run from 13 s. Not a speedup claim. All 16 tools/test_vk scripts passed.
+
+## Patch 2580 — Grass materials ready before the first frame (Vulkan and HL2 client plugin)
+
+**Problem.** Grass cells were created in the first rendered view. The material predictor had already run, leaving a 12 ms compile when the first blades came into view on surf_happyhands.
+
+**Change.** When Vulkan Source effects and pipeline warm-up are on, build enabled detail cells with the other props on the main thread. Let normal alias loading resolve the actual skin. Predict the stock vmt/detail program for a loaded cell only if it belongs to the current model sequence and still uses that skin. Otherwise a later map without grass could pay to warm an old cell. The lazy path remains for disabled warm-up and purged models.
+
+**Verified.** Linux, RTX 2080 SUPER, 1080p 4x MSAA Vulkan full effects off-season, fresh caches each arm. First 8.5 s of a Happyhands replay against P2579: worst frame 13.21 to 3.73 ms, 0.1% low 255 to 345 fps. Two more keys at load; no detail compilation in the run. At 3 s both builds showed 4 drawn, 4 distant and 2 outside the PVS. With hl2_detail 0 no cells built; Undergrowth and Sodacity after Happyhands had no detail compiles and the original 449 and 667 queued keys. All 16 test_vk scripts passed including unfinished and reused detail model slots. Not a load-time or full-route claim.
+
 ## Patch 2579 — Skip proven blocked model-light rays (HL2 client plugin)
 
 **Problem.** On surf_centipedes at 6.9 s, models in the 3D sky arrived together and traced hundreds of mostly blocked world lights each. The opaque CPU hitch repeated on warm caches without any pipeline creation.
