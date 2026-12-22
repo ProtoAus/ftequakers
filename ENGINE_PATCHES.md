@@ -8,6 +8,14 @@
 
 **Verified.** In local Chromium, checked all 101 plotted positions against the public recording, played the excerpt, paused, resumed and reached 51 s. Scrubbing by pointer, keys and emulated touch moved both views. Checked 320–1440 px, missing data, disabled scripts and the previous page. Focused copy, brand, navigation and release-library checks passed. Not published live.
 
+## Patch 2607 — Ray tracing and LateWarp in Settings (menu QC only)
+
+**Problem.** The simpler Graphics page left out LateWarp. Recording with reflections, bounced light and haze took several console commands.
+
+**Change.** Two searchable rows below Reflection AA. Ray tracing offers Off, On (one bounce) and Extra (two, with grading, diffuse light and haze) for local OpenGL maps and replays. Only a click queues the fixed local preset. Check for described, protected switches: even `set` on a registered switch clears its engine-created flag. LateWarp uses the existing mode setter. No renderer, engine pin or default changes.
+
+**Verified.** Linux QC build and qcframes, zero warnings. With the P2603 OpenGL client at 1280x720 the old menu showed 14 rows and neither control. At 720p and 1080p `p2607-settings.cfg` got 16, preserved a custom strength on open and checked both modes, Extra to On, Off and confirmed Reset graphics. At 960x540 each search found one working row. The saved profile kept LateWarp 2 and no ray settings. A pre-GI client showed Needs newer engine without creating the missing cvar. No latency measurement.
+
 ## Patch 2606 — How we check a run (website only)
 
 **Problem.** The page described replay checks without showing players what the server has to reproduce.
