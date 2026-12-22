@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2596 — Smaller stage wheel (client QC only)
+
+**Problem.** The stage wheel covered too much of the map.
+
+**Change.** Scale the radius to 27% of the shorter screen dimension instead of 31%. The pointer and labels follow the ring. Mouse thresholds and the selection angles stay the same.
+
+**Verified.** In matching 1276 by 691 software GL captures the rim measured 438 pixels across before and 382 after, still centred. Checked the eight-slice and double-digit layouts. The rendered wheel test passed stage and bonus picks, Main versus Stage 1, cancellation and paging. All three QC builds had zero warnings and qcframes passed.
+
 ## Patch 2594 — Skip inactive Battle sound checks (client QC only)
 
 **Problem.** Even outside Battle, the dizzy bird sounds checked all 32 player slots each view. The compiled QC evaluated both slot queries despite the earlier mode test.
