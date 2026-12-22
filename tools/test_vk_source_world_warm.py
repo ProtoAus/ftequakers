@@ -941,9 +941,20 @@ int main(void)
             assert(VKBE_WarmSourceMaterial(&particles,0,SHADER_CULL_FLIP,false)==1);
             assert(BE_FindPipeline(&p,SHADER_CULL_BACK,0x400022,0));
             clear();
+            p.name = "vmt/emissive#ENVSRCMASK#ADDITIVE";
+            p.supportedpermutations = PERMUTATION_FOG;
+            assert(VKBE_WarmSourceMaterial(&particles,target,0,true)==1);
+            assert(BE_FindPipeline(&p,SHADER_CULL_FRONT,0x400022,target|PERMUTATION_FOG));
+            assert(!VKBE_WarmSourceMaterial(&particles,target,0,true));
+            clear();
+            p.name = "vmt/emissive_extra#ADDITIVE";
+            assert(!VKBE_WarmSourceMaterial(&particles,target,0,true));
             particles.sort = SHADER_SORT_OPAQUE;
+            p.name = "vmt/emissive";
+            assert(!VKBE_WarmSourceMaterial(&particles,target,0,true));
+            p.name = "vmt/lightmapped#ADDITIVE";
             assert(!VKBE_WarmSourceMaterial(&particles,0,0,false));
-            puts("PASS: registered dust gain, map snow and additive lightmapped captures; no opaque fanout");
+            puts("PASS: registered dust gain, map snow, fogged additive emissive and lightmapped captures; no opaque fanout");
         }
         p.name="vmt/twotexture#SCROLL=1";
         s.passes[0].shaderbits = SBITS_SRCBLEND_SRC_ALPHA | SBITS_DSTBLEND_ONE;

@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2610 — Prepare additive emissive materials before play (Vulkan client)
+
+**Problem.** Additive faces sort after the world warm-up scan ends. The first glow in Centipedes still needed a Vulkan pipeline about 0.8 seconds into the run.
+
+**Change.** Include additive `vmt/emissive` materials in the existing bounded material pass. Use their real blend, culling, fog and target settings. No change to how the scene draws.
+
+**Verified.** Native Linux builds and all 19 Vulkan test scripts. With key logging, the unmodified client compiled key `8 400022 3020` in play (10.12 ms). The new client queued 49 jobs instead of 48, compiled that key during loading and reused it in play. No first-use compiles in either 8.5-second pass, also without key logging. Plain run worst frames 6.83 and 7.66 ms. This moves work into loading, not a claim of faster loading or higher average FPS.
+
 ## Patch 2609 — Visual guidance for Trick Surf (client and server QC)
 
 **Problem.** The target diamond did not show how large the current trigger was or which way to turn before leaving it.

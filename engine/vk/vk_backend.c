@@ -5383,7 +5383,9 @@ static int VKBE_WarmSourceMaterial(const shader_t *s, unsigned int target, unsig
 	prop = VKBE_SourceSunProgramIs(p->name, "vmt/vertexlit");
 	// P2576: the world batch scan stops at BLEND, before ADDITIVE. Include
 	// lightmapped additive faces in the material walk for both water views.
+	// P2610: the same gap leaves additive emissive faces to compile in play.
 	if (!prop && !(((s->flags & SHADER_POLYGONOFFSET) || s->sort == SHADER_SORT_ADDITIVE) && VKBE_SourceSunProgramIs(p->name, "vmt/lightmapped")) &&
+		!(s->sort == SHADER_SORT_ADDITIVE && VKBE_SourceSunProgramIs(p->name, "vmt/emissive")) &&
 		!VKBE_SourceSunProgramIs(p->name, "vmt/unlit") && !VKBE_SourceSunProgramIs(p->name, "vmt/refract") &&
 		!VKBE_SourceSunProgramIs(p->name, "vmt/refractanim") && // P2573: Fairy's waterfalls in the scene and captures
 		// P2580: grass skins can outlive the map. Only predict an active cell's
