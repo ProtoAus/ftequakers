@@ -13701,10 +13701,15 @@ void VKBE_DrawWorld (batch_t **worldbatches)
 	shaderstate.identitylighting = 1;
 	BE_RotateForEntity(&r_worldentity, NULL);
 
+	// P2585: sorted particles (notably steam) run after the transparent lists.
+	if (profilestages)
+		VKBE_ProfileWorldStage(4, false);
 	if (r_refdef.recurse)
 		RQ_RenderBatch();
 	else
 		RQ_RenderBatchClear();
+	if (profilestages)
+		VKBE_ProfileWorldStage(4, true);
 }
 
 void VKBE_VBO_Begin(vbobctx_t *ctx, size_t maxsize)

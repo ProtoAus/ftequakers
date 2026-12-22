@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2585 — Separate Vulkan image waits and sorted particle time (client)
+
+**Problem.** The running frame report's acquire wait includes cleanup and waiting for the submission thread, not just the Vulkan fence. Steam can cost more GPU time than all the other transparent draws, yet the scene profiler ended before sorted particles ran.
+
+**Change.** With `vk_gpu_profile N`, show the slowest completed CPU acquire in each window of N frames, split into preparation, waiting for the ring entry and waiting for its fence (including reset), with that frame's timeout count. Time the main scene's sorted render queue separately. Read the timestamp pair after submission completion, without an extra wait. No presentation, queue depth or particle changes.
+
+**Verified.** Linux NVIDIA Wayland, 1080p 4x MSAA. Six alternating 2.9 s passes at 16.9 s on surf_fairy, `vk_gpu_profile 32`: 340 window totals matched their components within rounding. A 6.046 ms acquire spent 6.039 ms in the ring; another spent 1.921 of 1.975 ms at the fence. Peak sorted queue time averaged over 32 frames was 2.342 ms with steam, 0.000 ms with emitters off as a control. All 16 Vulkan test scripts passed. These are diagnostic timings, not a speedup.
+
 ## Patch 2584 — Reuse visibility marks across sky and water views (HL2 client plugin)
 
 **Problem.** The main view, 3D sky and alternating water views kept replacing each other's visibility marks even when the set of visible clusters stayed the same. On surf_undergrowth that cost about 2,765 leaf visits per frame, mostly repeats.
