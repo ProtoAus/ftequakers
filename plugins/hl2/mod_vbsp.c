@@ -562,6 +562,10 @@ typedef struct vbspinfo_s
 	struct vbsp_lightwall *lightwalls;
 	int numlightwalls;
 	unsigned int lightwall_checks, lightwall_misses;
+#ifdef HAVE_CLIENT
+	struct vbsp_srcsample *srcsamples;
+	unsigned int src_hits, src_misses, src_bad;
+#endif
 	model_t			*vis_trace_model;	//FTESurf Patch 799: draw-only occluders, built on first request
 	qboolean		vis_built;
 	qboolean		wl_tried;	//FTESurf Patch 879: the occluder tree was built, or asked for once
@@ -9188,7 +9192,7 @@ there.  The same sharp edge already exists on r_glsl_rtenvsphere (vertexlit.glsl
 static cvar_t *hl2_lt_fold;
 static cvar_t *hl2_lt_min;
 static cvar_t *hl2_lt_occlusion;
-static cvar_t *hl2_lt_lightwalls;
+static cvar_t *hl2_lt_lightwalls, *hl2_lt_srcmemo;
 static cvar_t *hl2_lt_vcache, *hl2_lt_vbudget;	//FTESurf Patch 1283
 /*
 FTESurf Patch 233: WHAT IS THIS NAME, AND WILL I EVER SEE IT.
@@ -15775,9 +15779,70 @@ static qboolean VBSP_LightPointSourceEx(struct model_s *model, const vec3_t poin
 			Con_Printf("[srclight] cube %i %g %g %g\n", i, out[i*4], out[i*4+1], out[i*4+2]);
 	return true;
 }
+
+// P2602: the fold can refine its estimates each second. The Source shader
+// sample alongside it is exact: it traces only the map's immutable world
+// tree, not props or movers. Share it across refreshes and entity slots.
+#define VBSP_SRC_SAMPLES 128
+struct vbsp_srcsample
+{
+	vec3_t point;
+	unsigned int flags;	// zero = empty
+	float state[4*SRCLIGHT_VEC4S];
+};
+
 static qboolean VBSP_LightPointSource(struct model_s *model, const vec3_t point, qboolean nosun, float *out)
 {
-	return VBSP_LightPointSourceEx(model, point, nosun, out, false);
+	vbspinfo_t *prv = model->meshinfo;
+	struct vbsp_srcsample *slot;
+	unsigned int h = 0, flags;
+	int i, mode = hl2_lt_srcmemo ? hl2_lt_srcmemo->ival : 0;
+	qboolean hit, ok;
+
+	// Only ordinary world lighting. Strata's additional fill is adjustable;
+	// keep wall comparison and disabled-occlusion modes on the original path.
+	if ((mode != 1 && mode != 2) || !prv || !prv->srcsamples || model->submodelof ||
+		!prv->wl_trace_model || prv->wl_suppress || !hl2_lt_worldlight || !hl2_lt_worldlight->ival ||
+		!hl2_lt_occlusion || !hl2_lt_occlusion->ival || !hl2_lt_lightwalls || hl2_lt_lightwalls->ival != 1)
+		return VBSP_LightPointSourceEx(model, point, nosun, out, false);
+
+	flags = 1u | (nosun ? 2u : 0) | (hl2_lt_sun && hl2_lt_sun->ival ? 4u : 0) |
+		(!hl2_lt_blend || hl2_lt_blend->ival ? 8u : 0);
+	for (i = 0; i < 3; i++)
+	{
+		unsigned int bits;
+		memcpy(&bits, point+i, sizeof(bits));
+		h = (h ^ bits) * 16777619u;
+	}
+	slot = &prv->srcsamples[(h ^ (h >> 16)) & (VBSP_SRC_SAMPLES-1)];
+	hit = slot->flags == flags && !memcmp(point, slot->point, sizeof(slot->point));
+	if (hit && mode == 1)
+	{
+		memcpy(out, slot->state, sizeof(slot->state));
+		return true;
+	}
+	ok = VBSP_LightPointSourceEx(model, point, nosun, out, false);
+	if (mode == 2)
+	{
+		qboolean bad = hit && (!ok || memcmp(out, slot->state, sizeof(slot->state)));
+		if (hit)
+			prv->src_hits++;
+		else
+			prv->src_misses++;
+		if (bad)
+			prv->src_bad++;
+		if (!((prv->src_hits + prv->src_misses) % 32) || (bad && prv->src_bad <= 8))
+			Con_Printf("hl2_lt_srcmemo: %u checked, %u misses, %u differed\n", prv->src_hits, prv->src_misses, prv->src_bad);
+	}
+	if (ok)
+	{
+		memcpy(slot->point, point, sizeof(slot->point));
+		memcpy(slot->state, out, sizeof(slot->state));
+		slot->flags = flags;
+	}
+	else if (hit)
+		slot->flags = 0;
+	return ok;
 }
 #else
 static void VBSP_LightPointValues	(struct model_s *model, const vec3_t point, vec3_t res_diffuse, vec3_t res_ambient, vec3_t res_dir)
@@ -16542,7 +16607,11 @@ static qboolean VBSP_LoadModel(model_t *mod, qbyte *mod_base, size_t filelen, ch
 	if (vbsp_tail1717)
 		mod->LightPointFold			= VBSP_LightPointFold;	//FTESurf Patch 1717
 	if (vbsp_tail1919)
+	{
 		mod->LightPointSource		= VBSP_LightPointSource;	//FTESurf Patch 1919
+		if (prv->numworldlights && !prv->numstrfill && qrenderer != QR_NONE)
+			prv->srcsamples = plugfuncs->GMalloc(&mod->memgroup, VBSP_SRC_SAMPLES*sizeof(*prv->srcsamples));
+	}
 	if (vbsp_tail2293)
 		mod->LightPointLightmap		= VBSP_LightPointLightmap;	//FTESurf Patch 2293
 //	mod->funcs.StainNode			= VBSP_StainNode;
@@ -17628,6 +17697,7 @@ qboolean VBSP_Init(void)
 		*/
 		cvarfuncs->GetNVFDG("hl2_lt_baked_scale", "2", 0, "Overbright applied to VRAD's baked static prop lighting. 2 is the same factor gl_overbright already gives the world lightmap and which model lighting has never had; 1 is the raw baked value, as VRAD wrote it.", MAPOPTIONS);
 		hl2_lt_occlusion = cvarfuncs->GetNVFDG("hl2_lt_occlusion", "1", 0, "Trace local worldlights against opaque world brushes and ray-collidable displacements before lighting models. Independent of movement collision. No prop/mover shadows or sky tracing. Live; 0 restores PVS-only lighting for comparison.", MAPOPTIONS);
+		hl2_lt_srcmemo = cvarfuncs->GetNVFDG("hl2_lt_srcmemo", "1", 0, "Reuse exact Source model lighting at identical sample points. 0 off, 1 on, 2 recompute and compare.", MAPOPTIONS);
 		hl2_lt_lightwalls = cvarfuncs->GetNVFDG("hl2_lt_lightwalls", "1", 0, "Reject model-light rays through solid world boxes. 0 original traces, 1 on, 2 compare against the original traces.", MAPOPTIONS);
 		hl2_lt_vcache = cvarfuncs->GetNVFDG("hl2_lt_vcache", "1", 0, "Saves frames on lighting of moving models. 0 full lighting each time, 1 on, 2 checks accuracy (slow).", MAPOPTIONS);
 		hl2_lt_vbudget = cvarfuncs->GetNVFDG("hl2_lt_vbudget", "32", 0, "Debug: lights checked per moving model each time. From 1 to 256. Higher is more accurate but slower.", MAPOPTIONS);

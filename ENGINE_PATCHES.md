@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2602 — Reuse exact model lighting at the same point (HL2 client plugin)
+
+**Problem.** Even when a model stands still, its approximate lighting can need another pass. This also repeated the separate exact calculation for the Source shader. On Canals, many models sampled the same points over and over.
+
+**Change.** Keep 128 exact answers per eligible map (46 KiB), not per entity. Match all coordinate bits, sun inclusion and ambient blending. Skip the table for submodels, adjustable Strata fill, suppressed lights, absent world trees and the wall comparison path. The approximate pass still runs. `hl2_lt_srcmemo` is 1 by default, 0 bypasses the table, 2 recomputes and checks.
+
+**Verified.** Linux native build. GCC and Clang ASan/UBSan each passed 12,321 cache checks. A Vulkan diagnostic alternated the order of both implementations with the lower trace cache off: 1,733 calls matched on Canals and Centipedes. Canals reused 126 of 203 samples on the opening pass and 152 of 196 on repeat. Total time in that function was 46.24 to 15.56 ms and 47.87 to 8.95 ms over those passes. No hits on Centipedes. Normal trace settings also passed on Canals, including 296 live checks. No overall FPS claim.
+
 ## Patch 2599 — Greatriver switches in Battle and Bomb Surf (server QC only)
 
 **Problem.** Lex, 22 Dec: let F, swings and baseballs press the buttons without opening the jail doors directly or skipping the puzzle. Some switches lack Use Activates or Damage Activates. An ordinary use trace also misses grate brushes, including Bridge1. The final bridge switch locks itself, Bridge2 and Bridge3 before their top callbacks; a locked callback could leave the button going up forever.
