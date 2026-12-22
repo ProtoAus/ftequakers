@@ -8,11 +8,21 @@
 
 **Verified.** 0.2.5 Linux release client + fteqw-sv64, greatriver, sv_battle 1, fteqcc 0 warnings, qcframes ok, rebased on P2620/P2622. `battle gotomodel *26 34` and `*7`: each swing logged `touched func_button` once plus the vent-duct prop it sits in and the world once; 49 buttons/breakables listed. First-person screenshots at ages 0.18/0.25/0.32: the bat crosses the middle of the screen, at the crosshair at 0.25. Held dizzy: the first-person bat lies across the bottom of the screen. A swing that knocked a bot out logged a ragdoll hit on its own fresh body (now excluded). Not seen in a client: the third-person lap pose, batting an older ragdoll, the Bomb Surf miss gate, the hitbox fan.
 
+## Patch 2623 — The map list keeps its scroll after a download or catalogue refresh (menu QC only)
+
+**Problem.** A player: "a qol of life update could maybe be to make the map scroll bar position stay the same once a map finishes downloading". ui_maplist_changed reloads and refilters, and ui_refilter always scrolls to the top; a finished download, the map-media, GoldSrc and directory refreshes all call it. Only a GoldSrc package restored the scroll.
+
+**Change.** m_main.qc ui_maplist_changed keeps ms_scroll across the reload (the scroll view clamps it at draw), cancelling a held course-table row first as P1740's refilter does; Dl_Tick's two GoldSrc-only restores go. Harness handle `ui_maplist scroll [y]`.
+
+**Verified.** Linux 0.2.5 client, 2356 rows from the shipped catalogue, cfg/test/p2623scroll.cfg, fteqcc 0 warnings: subject 2000 before and after `ui_goldsrc need 0` (which calls ui_maplist_changed); control (origin/main + the handle only) 2000 then 0. A real download was not driven.
+
 ## Patch 2622 — Swing during a timed run; only a run that counts is protected from hits (server and client QC)
 
 **Problem.** Lex, 22 Dec: "when you start a run YOU can't swing the bat? Can you allow people to swing when they start a run, just don't allow people to swing at people in the middle of a run, if they are in practice mode tho, it's ok to allow them to be hit." Stick_Playing refused every swing at TS_RUNNING (P2441) and WP_SwingInputFrame stopped predicting there; the same predicate kept practice runs from being hit.
 
 **Change.** sh_defs.qc FS_RunProtected(state, flags): running and FS_RunClass not RC_PRACTICE/RC_CHEAT (clean, segment, TAS, unknown count). sv_stick.qc Stick_Ready (the old test without the run clause) gates SV_StickFrame and Stick_Advance; Stick_Playing = Stick_Ready && !FS_RunProtected gates targets (Stick_Nearby, unchanged), the hit camera and the target history. Stick_Cue/Stick_WallCue send to the swinger in its own run and skip only other protected viewers; Pose_SendCrash skips stick scenes only for them. cl_weapon.qc predicts swings in a run. A swing does not change its swinger's velocity, so a clean run's movement and evidence are unaffected.
+
+**Follow-up.** P2621's Stick_TouchThing (breakables outside Battle, greatriver buttons) returns first for a protected swinger, so a clean run breaks and presses nothing by swinging (WOS fd9f923a).
 
 **Verified.** Linux 0.2.5 client, listen server, surf_666, cfg/test/p2622batrun.cfg, fteqcc 0 warnings, qcframes ok, +attack held while walking out of the start. Subject: predicted swing at 17.925 echoed by the server (seq 40) between "Player starts" and the teleport re-arm. Control (P2620 tree): no swing in that window; the next one after the re-arm. The target rules (clean runner not hit, practice runner hit) were not driven; lextest.md P2622. The client's Stick_SoundEvent still drops stick cues on a running client (BattleSurf session's region; asked to accept its own).
 
