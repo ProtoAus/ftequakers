@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2612 — Follow and replay the fastest Trick Surf line (client and server QC)
+
+**Problem.** An ordered pair of triggers cannot show how a surfer took a ramp. A time and finish speed cannot reconstruct that path after the fact.
+
+**Change.** Save timed movement, view angles, duck and discontinuities for each trick’s fastest new completion and the runner’s personal best. Send a selected line privately in chunks after the client has the route. The fastest recording replaces the dotted guide; a tie keeps the first line. The browser offers a racing ghost, first-person and chase playback, and lobby standings by time, speed or finishes. Each lobby, map and catalogue has its own practice data. These are not ranked race demos. No engine change.
+
+**Verified.** Linux server, client and menu QC compiled without warnings. Two clients completed a Compact trick in 3.795, 3.585 and 3.795 s. Both received the faster path; the slower repeat left it intact. Tested a tie, switching replays, repeated backup rotation and a damaged recording on the dedicated server. Checked a fresh download by a stock client, local restart with PB, ghost, paused chase and first-person views. Isolated ARM spawns loaded all three catalogues (5,435, 885 and 614 routes) and left ordinary race and battle maps out of Trick Surf. Not a playthrough of every route.
+
 ## Patch 2611 — Don't restart Vulkan when the renderer took the last ready image (client)
 
 **Problem.** On threaded NVIDIA Wayland with VSync off, the submit worker can poll for another image while one is ready. If the renderer takes that image before the poll returns NOT_READY or TIMEOUT, the queue looks empty. Rebuilding the swapchain then is unnecessary: a frame still owns the image and will present it. The old acquire timer also couldn't tell a slow driver request from a slow handoff.
