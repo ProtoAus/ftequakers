@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2598 — Find more walls blocking groups of model lights (HL2 client plugin)
+
+**Problem.** On Undergrowth, four models took 3.57 ms to light on one frame. All 648 remaining local light rays were blocked. The closest box in a direction can end short of a whole group of lights.
+
+**Change.** For one lighting sample, try another box on every eighth miss. Keep up to four extra boxes and stop searching after two unsuccessful scans. Each ray must cross the interior of a proven opaque brush itself, as in P2579. Otherwise trace normally. Also make the native plugin rebuild when the wall header changes.
+
+**Verified.** Native Linux build and lighting tests, including 150,000 segments with GCC and Clang ASan/UBSan. A Vulkan diagnostic alternated old and new solves on identical inputs with the trace cache off. Output matched byte for byte. On Undergrowth, full local visibility queries fell from 2,497 to 1,386 on each pass and total time for the 19 solves fell 32% on both. Centipedes was roughly flat. Mode 2 checked at least 340,000 skipped traces without disagreement. Both maps also ran at normal settings. A desktop game interrupted the plain control. In a further run with P2591, Canals passed but a 545 ms image acquire wait invalidated the first Undergrowth endpoint. No FPS claim.
+
 ## Patch 2596 — Smaller stage wheel (client QC only)
 
 **Problem.** The stage wheel covered too much of the map.

@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """P2579: a wall may only skip a light trace when the segment crosses a real occluder."""
 from pathlib import Path
+import os
+import shlex
 import subprocess
 import tempfile
 
@@ -9,7 +11,7 @@ source = (hl2 / 'mod_vbsp.c').read_text()
 load = source[source.index('static void VBSP_BuildOccluderBIH('):source.index('static void VBSP_BuildLightBIH(')]
 assert load.index('if (!prv->brushlightopaque[') < load.index('l->type == BIH_BRUSH') < load.index('VBSP_LightWallBox(')
 assert 'prv->numlightwalls < VBSP_LIGHTWALL_MAX' in load
-assert 'wl->type != VWL_SURFACE && VBSP_LightWallBlocked(walls, point, wl->origin)' in source
+assert 'rays >= 8 && wl->type != VWL_SURFACE && VBSP_LightWallBlocked(&walls, point, wl->origin,' in ' '.join(source.split())
 assert '!report && visbits && prv->numlightwalls && hl2_lt_occlusion && hl2_lt_occlusion->ival' in source
 
 fixture = r'''
@@ -68,12 +70,36 @@ int main(void)
     b.absmaxs[0]=520; assert(!VBSP_LightWallBox(&box,&b,&world)); b.absmaxs[0]=512;
     assert(VBSP_LightWallBox(&box,&b,&world));
     vec3_t a={0,0,-8}, z={0,0,8};
-    const struct vbsp_lightwall *hits[6]={NULL};
-    assert(!VBSP_LightWallBlocked(hits,a,z));
-    VBSP_LightWallPick(&box,1,a,hits); assert(VBSP_LightWallBlocked(hits,a,z));
-    z[2]=-1; assert(!VBSP_LightWallBlocked(hits,a,z)); z[2]=8;
-    a[1]=z[1]=511.99f; assert(!VBSP_LightWallBlocked(hits,a,z));
-    a[1]=z[1]=0; z[0]=32769; assert(!VBSP_LightWallBlocked(hits,a,z));
+    struct vbsp_lightwall_search hits={0};
+    assert(!VBSP_LightWallBlocked(&hits,a,z,&box,1));
+    VBSP_LightWallPick(&box,1,a,hits.nearby); assert(VBSP_LightWallBlocked(&hits,a,z,&box,1));
+    z[2]=-1; assert(!VBSP_LightWallBlocked(&hits,a,z,&box,1)); z[2]=8;
+    a[1]=z[1]=511.99f; assert(!VBSP_LightWallBlocked(&hits,a,z,&box,1));
+    a[1]=z[1]=0; z[0]=32769; assert(!VBSP_LightWallBlocked(&hits,a,z,&box,1));
+
+    // Five off-axis boxes. The closer sixth one wins the initial pick but
+    // every target here misses it. Discover four, then fall back to traces.
+    struct vbsp_lightwall bank[6];
+    for(int i=0;i<6;i++) {
+        bank[i]=box;
+        bank[i].lo[0]+=i*1200; bank[i].hi[0]+=i*1200;
+    }
+    memset(&hits,0,sizeof(hits));
+    VBSP_LightWallPick(bank,6,a,hits.nearby);
+    assert(hits.nearby[5]==bank);
+    for(int j=1;j<=4;j++) {
+        z[0]=1920*j; // z=2 at 5/8 of the segment
+        for(int i=0;i<7;i++) assert(!VBSP_LightWallBlocked(&hits,a,z,bank,6));
+        assert(VBSP_LightWallBlocked(&hits,a,z,bank,6));
+        assert(hits.numextra==j && hits.extra[j-1]==&bank[j]);
+        assert(VBSP_LightWallBlocked(&hits,a,z,bank,6));
+    }
+    z[0]=1920*5;
+    for(int i=0;i<80;i++) assert(!VBSP_LightWallBlocked(&hits,a,z,bank,6));
+    z[0]=1920; z[1]=2000; assert(!VBSP_LightWallBlocked(&hits,a,z,bank,6));
+    memset(&hits,0,sizeof(hits));
+    for(int i=0;i<80;i++) assert(!VBSP_LightWallBlocked(&hits,a,z,bank,6));
+    assert(hits.misses==16 && !hits.numextra);
     unsigned blocked=0;
     for(int axis=0;axis<3;axis++) {
         for(int j=0;j<3;j++) {
@@ -87,8 +113,16 @@ int main(void)
                 float mid=.5f*(b.absmins[j]+b.absmaxs[j]);
                 a[j]=mid+offset(); z[j]=mid+offset();
             }
-            memset(hits,0,sizeof(hits)); VBSP_LightWallPick(&box,1,a,hits);
-            if (VBSP_LightWallBlocked(hits,a,z)) {
+            memset(&hits,0,sizeof(hits)); VBSP_LightWallPick(&box,1,a,hits.nearby);
+            struct vbsp_lightwall_search alternate={0};
+            alternate.misses=7;
+            bool learned=VBSP_LightWallBlocked(&alternate,a,z,&box,1);
+            if(learned) {
+                assert(crosses(&b,a,z));
+                assert(VBSP_LightWallBlocked(&alternate,z,a,&box,1));
+            }
+            if (VBSP_LightWallBlocked(&hits,a,z,&box,1)) {
+                assert(learned);
                 assert(crosses(&b,a,z)); blocked++;
             }
         }
@@ -99,6 +133,6 @@ int main(void)
 '''
 with tempfile.TemporaryDirectory() as tmp:
     exe = Path(tmp) / 'walls'
-    subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-O2', '-I', hl2,
+    subprocess.run([*shlex.split(os.environ.get('CC', 'cc')), '-std=c11', '-Wall', '-Wextra', '-Werror', '-O2', '-I', hl2,
                     '-x', 'c', '-', '-lm', '-o', exe], input=fixture, text=True, check=True)
     subprocess.run([exe], check=True)

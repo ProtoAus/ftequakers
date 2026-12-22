@@ -15696,7 +15696,7 @@ static qboolean VBSP_LightPointSourceEx(struct model_s *model, const vec3_t poin
 			}
 			visbits = prv->wl_pvs.buffer;
 		}
-		const struct vbsp_lightwall *walls[6] = {NULL};
+		struct vbsp_lightwall_search walls = {0};
 		const int mode = !report && visbits && prv->numlightwalls && hl2_lt_occlusion && hl2_lt_occlusion->ival &&
 			hl2_lt_lightwalls ? hl2_lt_lightwalls->ival : 0;
 		int rays = 0;
@@ -15711,8 +15711,9 @@ static qboolean VBSP_LightPointSourceEx(struct model_s *model, const vec3_t poin
 			// Don't scan the walls for sparse light sets. Surface emitters use
 			// an offset endpoint; test only the original point/spot segment.
 			if (mode && wl->type != VWL_SURFACE && ++rays == 8)
-				VBSP_LightWallPick(prv->lightwalls, prv->numlightwalls, point, walls);
-			if (rays >= 8 && wl->type != VWL_SURFACE && VBSP_LightWallBlocked(walls, point, wl->origin))
+				VBSP_LightWallPick(prv->lightwalls, prv->numlightwalls, point, walls.nearby);
+			if (rays >= 8 && wl->type != VWL_SURFACE &&
+				VBSP_LightWallBlocked(&walls, point, wl->origin, prv->lightwalls, prv->numlightwalls))
 			{
 				qboolean visible;
 				if (mode == 1)

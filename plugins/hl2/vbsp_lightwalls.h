@@ -79,7 +79,34 @@ static void VBSP_LightWallPick(const struct vbsp_lightwall *walls, int count, co
 	}
 }
 
-static qboolean VBSP_LightWallBlocked(const struct vbsp_lightwall *const *nearby, const vec3_t start, const vec3_t end)
+static inline qboolean VBSP_LightWallCrosses(const struct vbsp_lightwall *w, const vec3_t start, const vec3_t end)
+{
+	double t, x, y;
+	int a = w->axis, b, c;
+	if (!((start[a] < w->lo[a] && end[a] > w->hi[a]) ||
+		(start[a] > w->hi[a] && end[a] < w->lo[a])))
+		return false;
+	// An interior point on this exact segment, well away from grazing
+	// contacts and BIH rounding. The midpoint plane is inside the brush.
+	t = (0.5*((double)w->lo[a] + w->hi[a]) - start[a]) / ((double)end[a] - start[a]);
+	b = (a+1)%3;
+	c = (a+2)%3;
+	x = start[b] + t*((double)end[b] - start[b]);
+	y = start[c] + t*((double)end[c] - start[c]);
+	return x > w->lo[b] && x < w->hi[b] && y > w->lo[c] && y < w->hi[c];
+}
+
+// P2598: the nearest wall in a direction may end short of a whole bank
+// of lights. For this sample only, remember up to four other boxes found
+// across actual rays. Recheck the full segment, never reuse a hit result.
+struct vbsp_lightwall_search
+{
+	const struct vbsp_lightwall *nearby[6], *extra[4];
+	int numextra, misses;
+};
+
+static qboolean VBSP_LightWallBlocked(struct vbsp_lightwall_search *s, const vec3_t start, const vec3_t end,
+	const struct vbsp_lightwall *walls, int count)
 {
 	int a;
 	for (a = 0; a < 3; a++)
@@ -87,21 +114,21 @@ static qboolean VBSP_LightWallBlocked(const struct vbsp_lightwall *const *nearby
 			return false;
 	for (a = 0; a < 3; a++)
 	{
-		const struct vbsp_lightwall *w = nearby[2*a + (end[a] > start[a])];
-		double t, x, y;
-		int b, c;
-		if (!w || !((start[a] < w->lo[a] && end[a] > w->hi[a]) ||
-			(start[a] > w->hi[a] && end[a] < w->lo[a])))
-			continue;
-		// An interior point on this exact segment, well away from grazing
-		// contacts and BIH rounding. The midpoint plane is inside the brush.
-		t = (0.5*((double)w->lo[a] + w->hi[a]) - start[a]) / ((double)end[a] - start[a]);
-		b = (a+1)%3;
-		c = (a+2)%3;
-		x = start[b] + t*((double)end[b] - start[b]);
-		y = start[c] + t*((double)end[c] - start[c]);
-		if (x > w->lo[b] && x < w->hi[b] && y > w->lo[c] && y < w->hi[c])
+		const struct vbsp_lightwall *w = s->nearby[2*a + (end[a] > start[a])];
+		if (w && VBSP_LightWallCrosses(w, start, end))
 			return true;
 	}
+	for (a = 0; a < s->numextra; a++)
+		if (VBSP_LightWallCrosses(s->extra[a], start, end))
+			return true;
+	// Sample every eighth miss. Stop after two fruitless scans: on open
+	// maps, repeatedly looking for another box can cost more than tracing.
+	if (s->numextra < 4 && s->misses < 8*(s->numextra+2) && !(++s->misses % 8))
+		for (a = 0; a < count; a++)
+			if (VBSP_LightWallCrosses(&walls[a], start, end))
+			{
+				s->extra[s->numextra++] = &walls[a];
+				return true;
+			}
 	return false;
 }
