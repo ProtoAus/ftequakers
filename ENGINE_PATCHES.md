@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2641 — The rocket launcher as an account gift, item 21 (game + surfd)
+
+**Problem.** Lex wants to hand the P2635 rocket launcher out from the admin panel. Item ids stop at 20: an old lobby's Inv_SVApply refuses any id past 20 and any list longer than 20 (so it would drop a player's whole inventory), and the csprogs refuse a rewards word past 131071.
+
+**Change.** surfd: ROCKET = 21 ('Rocket launcher', 'prop'), its own additive account_arms table (CHECK item=21, created by ensure_arms_schema at startup, as P2485's account_gear), in owned()/grant_progress/item_table; for_wire sends it only to a reader asking gear=1 and rl=1 (public profiles too: their readers skip ids past their ITEM_LAST); the menu presence's gifts drop it without rl=1; equip refuses it ("type rocket"). Lobby QC: sv_social's poll and sv_inventory's equip ask with rl=1; Inv_SVApply takes id 21 (a prop, never equipped) and lists of 21, leases it for 30 s (inv_rocket_until, read by SV_RocketOwned on a lobby), and only gives bit 17 to a csprogs that said `cap 7`. Client: cap 7, rewards up to 262143; sh_unlock ROCKET_LAUNCHER 21 (ITEM_LAST), a gift prop with its name, blurb, tint and a diagonal launcher icon; Unl_Command "rocket" so Inventory and the unlock card draw it. Menu: presence asks with rl=1.
+
+**Verified.** surfd test_inventory.py (36, a new test: granted, revoked, never on the wire without gear and rl, refused by equip, the poll and the inventory route with and without rl) and test_social.py (93) pass; the new test fails against a for_wire with the rl gate removed. fteqcc 0 warnings for all three VMs. Not run: a lobby with a mock surfd (tools/inventory_smoke.py is Windows-only), the grid drawing.
+
 ## Patch 2635 — Quake's rocket launcher: mounted from Steam Quake, rocket jumps and pushes outside a counting run (engine + game)
 
 **Problem.** Lex, 22 Dec: an admin-given rocket launcher drawn from the player's own Quake (original and remaster) with Quake's effects, particles and dynamic lights, rocket jumps and pushes on other players following practice mode but never in an actual run, a style cvar, and TF2's as an extra. Nothing could reach Quake's launcher files (the quake-player mount allowlists six avatar files), and the game had no projectile, blast or radius push.
