@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2608 — Follow a replay from above (website only)
+
+**Problem.** The ramp analogy obscured what the server compares. The timing-zone screenshot explained something players already know.
+
+**Change.** Describe input playback directly. Replace the screenshot with a plan view of the same six-second recording as the height graph. One player controls both views. No changes to engine or verification.
+
+**Verified.** In local Chromium, checked all 101 plotted positions against the public recording, played the excerpt, paused, resumed and reached 51 s. Scrubbing by pointer, keys and emulated touch moved both views. Checked 320–1440 px, missing data, disabled scripts and the previous page. Focused copy, brand, navigation and release-library checks passed. Not published live.
+
 ## Patch 2606 — How we check a run (website only)
 
 **Problem.** The page described replay checks without showing players what the server has to reproduce.
