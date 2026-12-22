@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2620 — Chat commands without a prefix; bat, stick, lance and gun chat words (server and client QC)
+
+**Problem.** Lex, 22 Dec: chat commands should work without `!`, `.` or `/`: "just 'r' or 'b 4' works", and `bat`, `stick`, `lance` should equip those items and `gun` open the weapon workshop.
+
+**Change.** sh_chatcmd.qc ChatCmd_Bare: a whole line that is exactly a command form gets the `!` before ChatCmd_Normalize's other rules: m/s/b/r with no tail or a digits tail (`b4` too), the empty-tail ChatCmd_ServerWord words (trick and battle words only where those modes run), one-word tails for nominate/spec/time, setstart set/clear/status, `trick off`, `tricks N`/`route N`, and empty-tail bat/stick/lance/gun. Anything longer stays chat ("r u ok"). Server, prediction (WarpOp_Chat) and the global-room check all read the normaliser, so a bare line warps, is predicted and stays in its lobby like the `!` form. sv_player.qc normalises before Trick_Chat (it read raw text, so `/tricks` or `.tricks` missed it), and answers `!bat/!stick/!lance/!gun` with a stuffcmd so a 0.2.5 client gets the words from the lobby. cl_chat.qc Chat_Console takes a bare line as typed; cl_weaponui.qc adds console `gun` (toggle the workshop).
+
+**Verified.** Linux 0.2.5 client, listen server on surf_666, cfg/test/p2620chat.cfg, fteqcc 0 warnings, qcframes ok. Subject: `r` start, `b 3`/`b3`/split `cmd say b 3` bonus 3, `s 2` stage 2, `rtv` vote reply, `cmd say gun` workshop open 1, `bat` and `stick` selected, `/r` restart; "r u ok" and "hello" said. Control (origin/main before the patch, same cfg): every bare line said as chat, `/r` restarted. The chatbox's own Enter path (Chat_Console) was not driven; a `say` bind reaches the lobby fallback.
+
 ## Patch 2619 — Battle/Bomb Surf: second jail door, no swing on respawn, empty-lobby reset, round ragdolls, no sky decals (game only)
 
 **Problem.** Lex, 23 Dec (local): greatriver's second jail door (`Jailt\xFCr2`, `*8`, button `*7`) makes the cell too hard to leave; a player reported "my baseball bat swings every time i respawn"; a spectator camera change swung the bat or played the knife/gun draw; an emptied battle lobby kept its old score; ragdolls stayed across rounds; blood/oil decals landed on the skybox.
