@@ -101,7 +101,8 @@ vec4 SourceFloorSnow()
 
 vec3 SourceSnowAlbedo(vec3 base, vec4 snow, vec3 indirect)
 {
-	// Take half the baked tint off the snow before the direct sun is added.
+	// Take half the light's tint off the snow: SourceBakedLight's indirect, which on a sun-page map is the
+	// total with the sun (Patch 2634; the indirect alone turned sunlit snow salmon).
 	float luma = dot(indirect, vec3(0.299, 0.587, 0.114));
 	vec3 light = mix(vec3(1.0), vec3(luma) / max(indirect, vec3(0.25 * luma + 1e-4)), 0.5);
 	return mix(base, snow.rgb * light, snow.a);

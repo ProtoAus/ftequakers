@@ -505,8 +505,9 @@ varying vec2 lm1, lm2, lm3;
 		/* deluxemapping isn't working on Source BSP yet, FIXME */
 		vec3 lmv = lightmap_fragment();
 #ifdef SNOWCOVER
+		vec3 snowbase = diffuse_f.rgb;
 		if (snowk > 0.0)
-			diffuse_f.rgb = mix(diffuse_f.rgb, snowc * snow_light(lmv), snowk);	//before the sun's terms: its tint is the indirect's
+			diffuse_f.rgb = mix(snowbase, snowc * snow_light(lmv), snowk);
 #endif
 		float rnmlin = -1.0;	//FTESurf Patch 1781: set once the radiosity weights are in lmv
 		//the world's e_lmscale also carries 2^gl_overbright (its texels are stored that much smaller, Surf_LightmapShift --
@@ -573,6 +574,12 @@ varying vec2 lm1, lm2, lm3;
 		#endif
 			lml += sun;
 			lmv = shk * mix(lml * 12.92, 1.055 * pow(lml, vec3(1.0/2.4)) - 0.055, step(0.0031308, lml));
+	#ifdef SNOWCOVER
+			//FTESurf Patch 2634: the tint is taken off the sun too. Against the indirect alone (P2287) a blue sky's
+			//correction warmed the snow under a warm sun as well: salmon on surf_colin_blaster_69000 and bhop_canals
+			if (snowk > 0.0)
+				diffuse_f.rgb = mix(snowbase, snowc * snow_light(lmv), snowk);
+	#endif
 		}
 #ifdef FAKESHADOWS
 		else

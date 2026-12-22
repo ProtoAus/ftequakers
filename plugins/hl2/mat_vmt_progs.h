@@ -569,8 +569,9 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "#endif\n"
 "vec3 lmv = lightmap_fragment();\n"
 "#ifdef SNOWCOVER\n"
+"vec3 snowbase = diffuse_f.rgb;\n"
 "if (snowk > 0.0)\n"
-"diffuse_f.rgb = mix(diffuse_f.rgb, snowc * snow_light(lmv), snowk); //before the sun's terms: its tint is the indirect's\n"
+"diffuse_f.rgb = mix(snowbase, snowc * snow_light(lmv), snowk);\n"
 "#endif\n"
 "float rnmlin = -1.0; //FTESurf Patch 1781: set once the radiosity weights are in lmv\n"
 //the world's e_lmscale also carries 2^gl_overbright (its texels are stored that much smaller, Surf_LightmapShift --
@@ -634,6 +635,12 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "#endif\n"
 "lml += sun;\n"
 "lmv = shk * mix(lml * 12.92, 1.055 * pow(lml, vec3(1.0/2.4)) - 0.055, step(0.0031308, lml));\n"
+"#ifdef SNOWCOVER\n"
+//FTESurf Patch 2634: the tint is taken off the sun too. Against the indirect alone (P2287) a blue sky's
+//correction warmed the snow under a warm sun as well: salmon on surf_colin_blaster_69000 and bhop_canals
+"if (snowk > 0.0)\n"
+"diffuse_f.rgb = mix(snowbase, snowc * snow_light(lmv), snowk);\n"
+"#endif\n"
 "}\n"
 "#ifdef FAKESHADOWS\n"
 "else\n"
@@ -1526,8 +1533,9 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 /* deluxemapping isn't working on Source BSP yet, FIXME */
 "vec3 lmv = lightmap_fragment();\n"
 "#ifdef SNOWCOVER\n"
+"vec3 snowbase = diffuse_f.rgb;\n"
 "if (snowk > 0.0)\n"
-"diffuse_f.rgb = mix(diffuse_f.rgb, snowc * snow_light(lmv), snowk); //before the sun's terms: its tint is the indirect's\n"
+"diffuse_f.rgb = mix(snowbase, snowc * snow_light(lmv), snowk);\n"
 "#endif\n"
 "float rnmlin = -1.0; //FTESurf Patch 1781: set once the radiosity weights are in lmv\n"
 //the world's e_lmscale also carries 2^gl_overbright (its texels are stored that much smaller, Surf_LightmapShift --
@@ -1594,6 +1602,12 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "#endif\n"
 "lml += sun;\n"
 "lmv = shk * mix(lml * 12.92, 1.055 * pow(lml, vec3(1.0/2.4)) - 0.055, step(0.0031308, lml));\n"
+"#ifdef SNOWCOVER\n"
+//FTESurf Patch 2634: the tint is taken off the sun too. Against the indirect alone (P2287) a blue sky's
+//correction warmed the snow under a warm sun as well: salmon on surf_colin_blaster_69000 and bhop_canals
+"if (snowk > 0.0)\n"
+"diffuse_f.rgb = mix(snowbase, snowc * snow_light(lmv), snowk);\n"
+"#endif\n"
 "}\n"
 "#ifdef FAKESHADOWS\n"
 "else\n"
