@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2611 — Don't restart Vulkan when the renderer took the last ready image (client)
+
+**Problem.** On threaded NVIDIA Wayland with VSync off, the submit worker can poll for another image while one is ready. If the renderer takes that image before the poll returns NOT_READY or TIMEOUT, the queue looks empty. Rebuilding the swapchain then is unnecessary: a frame still owns the image and will present it. The old acquire timer also couldn't tell a slow driver request from a slow handoff.
+
+**Change.** Count images acquired but not yet presented on the producer. On the immediate, threaded acquire-fence path, a missed poll requests recovery only if none remain. Keep out-of-date, device-loss and other error handling. Publish each slot's index and timings together; `vk_gpu_profile` reports queue, submit, present and next-image times for the same slot as the worst CPU acquire. No extra requests by default. Experimental `vk_acquire_refill 1` tries to regain lost prefetch for 16 frames after a wait of at least 0.5 ms; `2` always tries. At most one zero-timeout spare after publishing a replacement, never above the initial image allowance. `0` disables the experiment, not the fix.
+
+**Verified.** Linux native build and 20 Vulkan tests. The fake driver forces both poll results during consumption, checks genuine last-image failure, restart and error paths and 100,000 threaded publications across wrap; also passed Clang ASan/UBSan. On Canals the default completed all six thread, VSync and triple-buffer transitions with presentation feedback, one recreation each and no extra polls. MinGW client object compiled; no Windows runtime or Khronos validation layer. A Fairy waterfall trace spent 5.10 of 5.17 ms in the driver request. The optional burst improved the 0.1% tail there but not on Canals or Tensor2, so it stays off. No claim that the original rare stalls are gone.
+
 ## Patch 2610 — Prepare additive emissive materials before play (Vulkan client)
 
 **Problem.** Additive faces sort after the world warm-up scan ends. The first glow in Centipedes still needed a Vulkan pipeline about 0.8 seconds into the run.

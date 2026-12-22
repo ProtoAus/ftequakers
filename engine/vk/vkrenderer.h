@@ -360,6 +360,13 @@ extern struct vulkaninfo_s
 	struct vk_acquire_profile {
 		double prep, ring, fence;
 		unsigned int timeouts;
+		// The producer is the earlier present that returned this slot, not this frame.
+		struct vk_acquire_source {
+			double queued, submit, submitted, present, presented, request, returned;
+			unsigned int serial, credits, misses, refilled;
+			qboolean blocking;
+		} source;
+		double prepared, ready;
 	} profileworst;
 
 	//we have a ringbuffer for acquires
@@ -367,6 +374,9 @@ extern struct vulkaninfo_s
 	VkSemaphore acquiresemaphores[ACQUIRELIMIT];
 	VkFence acquirefences[ACQUIRELIMIT];
 	uint32_t acquirebufferidx[ACQUIRELIMIT];
+	struct vk_acquire_source acquiresource[ACQUIRELIMIT];
+	unsigned int acquirecredits, acquiremisses, acquirelimit, acquirerefilled;
+	unsigned int acquireburst;
 	unsigned int acquirenext;			//first usable buffer, but we still need to wait on its fence (accessed on main thread).
 	volatile unsigned int acquirelast;	//last buffer that we have successfully asked to aquire (set inside the submission thread).
 	//acquirenext <= acquirelast, acquirelast-acquirenext<=ACQUIRELIMIT
@@ -439,6 +449,8 @@ extern struct vulkaninfo_s
 		unsigned int profilewatermask, profilestagemask;
 		double profilewatercpu[2];
 		struct vk_acquire_profile profileacquire;
+		struct vk_acquire_source profilesubmit;
+		int refill;	// 0 legacy; 1 guard missed polls; 2 guard and try a spare
 		struct vk_rendertarg *profiletarget;
 		unsigned int phframe;	//FTESurf Patch 2204: r_pipelinehud's tag for this frame (R_PipelineHud_Frame at submit), 0 none
 		VkQueryPool phpool;		//its GPU timestamps: at the frame's first submit, at the end of the main buffer

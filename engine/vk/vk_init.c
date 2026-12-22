@@ -13,7 +13,7 @@ cvar_t vk_stagingbuffers						= CVARFD ("vk_stagingbuffers",			"", CVAR_RENDERER
 static cvar_t vk_submissionthread				= CVARD	("vk_submissionthread",			"", "Execute submits+presents on a thread dedicated to executing them. This may be a significant speedup on certain drivers.");
 static cvar_t vk_debug							= CVARFD("vk_debug",					"0", CVAR_VIDEOLATCH, "Register a debug handler to display driver/layer messages. 2 enables the standard validation layers.");
 static cvar_t vk_dualqueue						= CVARFD("vk_dualqueue",				"", CVAR_VIDEOLATCH, "Attempt to use a separate queue for presentation. Blank for default.");
-static cvar_t vk_gpu_profile = CVARD("vk_gpu_profile", "0", "Log completed Vulkan GPU spans including the sorted render queue, and the slowest CPU acquire split into preparation, ring and fence time (every N frames; 0 disables). GPU spans exclude acquire/present.");
+static cvar_t vk_gpu_profile = CVARD("vk_gpu_profile", "0", "Log completed Vulkan GPU spans including the sorted render queue, and the slowest CPU acquire with its submission, presentation and image request timings (every N frames; 0 disables). GPU spans exclude acquire/present.");
 /*FTESurf Patch 2169: the three Source paths GL always draws, on.  Off, a Source map with HDR lighting stayed at exposure 1
   where GL meters it (surf_dragonfall's floor 38 against GL's 51; 51 with this on; MSAA, bloom and r_dither each off still
   meter), and the eye in Source water saw clear water where GL draws the volume's fog and $underwateroverlay (surf_tensor2:
@@ -21,6 +21,7 @@ static cvar_t vk_gpu_profile = CVARD("vk_gpu_profile", "0", "Log completed Vulka
 static cvar_t vk_sourceoverlay = CVARD("vk_sourceoverlay", "1", "Vulkan only: draw the underwater overlay in Source water. 0 off, 1 on.");
 static cvar_t vk_sourcewaterfog = CVARD("vk_sourcewaterfog", "1", "Vulkan only: Source water fog underwater. 0 uses normal air fog.");
 static cvar_t vk_source_autoexposure = CVARD("vk_source_autoexposure", "1", "Vulkan only: Source HDR auto-exposure when auto-exposure is on. 0 keeps fixed exposure.");
+static cvar_t vk_acquire_refill = CVARD("vk_acquire_refill", "0", "NVIDIA Wayland immediate: experimental extra image poll after a missed prefetch. 0 off, 1 after a slow wait, 2 always try. The restart fix stays on.");
 static cvar_t vk_busywait						= CVARD ("vk_busywait",					"", "Force busy waiting until the GPU finishes doing its thing.");
 static cvar_t vk_waitfence						= CVARD ("vk_waitfence",				"", "Waits on fences, instead of semaphores. This is more likely to result in gpu stalls while the cpu waits.");
 static cvar_t vk_usememorypools					= CVARFD("vk_usememorypools",			"",	CVAR_VIDEOLATCH, "Allocates memory pools for sub allocations. Vulkan has a limit to the number of memory allocations allowed so this should always be enabled, however at this time FTE is unable to reclaim pool memory, and would require periodic vid_restarts to flush them.");
@@ -109,6 +110,7 @@ void VK_RegisterVulkanCvars(void)
 	Cvar_Register (&vk_sourceoverlay, VKRENDEREROPTIONS);
 	Cvar_Register (&vk_sourcewaterfog, VKRENDEREROPTIONS);
 	Cvar_Register (&vk_source_autoexposure, VKRENDEREROPTIONS);
+	Cvar_Register (&vk_acquire_refill, VKRENDEREROPTIONS);
 	Cvar_Register (&vk_busywait,				VKRENDEREROPTIONS);
 	Cvar_Register (&vk_waitfence,				VKRENDEREROPTIONS);
 	Cvar_Register (&vk_usememorypools,			VKRENDEREROPTIONS);
@@ -671,6 +673,9 @@ static qboolean VK_CreateSwapChain(void)
 	vk_waitfence.modified = false;
 	vid_multisample.modified = false;
 
+	vk.acquireburst = 0;
+	memset(vk.acquiresource, 0, sizeof(vk.acquiresource));
+	vk.acquirecredits = vk.acquiremisses = vk.acquirelimit = vk.acquirerefilled = 0;
 	vk.triplebuffer = vid_triplebuffer.ival;
 	vk.vsync = vid_vsync.ival;
 
@@ -1101,6 +1106,10 @@ static qboolean VK_CreateSwapChain(void)
 			VkAssert(vkAcquireNextImageKHR(vk.device, vk.swapchain, UINT64_MAX, vk.acquiresemaphores[vk.acquirelast%ACQUIRELIMIT], vk.acquirefences[vk.acquirelast%ACQUIRELIMIT], &vk.acquirebufferidx[vk.acquirelast%ACQUIRELIMIT]));
 			vk.acquirelast++;
 		}
+		vk.acquirelimit = vk.acquirecredits = vk.acquirelast;
+		if (vk_gpu_profile.ival > 0)
+			Con_Printf("Vulkan WSI: %u images, minimum %u, prefetch %u, %s, %s\n", vk.backbuf_count, surfcaps.minImageCount, vk.acquirecredits,
+				pipelineinfo.vkpresent, vk.acquirefences[0] ? "fence" : "semaphore");
 	}
 
 	oldms = vk.multisamplebits;
@@ -5338,12 +5347,56 @@ static void VK_PipelineHud_FrameDone(struct vkframe *frame)
 	}
 }
 
+// P2611: publish the index and its producer timings together. The other
+// direction protects the slot until its fence and metadata have been consumed.
+static unsigned int VK_AcquireRead(const volatile unsigned int *seq)
+{
+#if defined(__GNUC__)
+	return __atomic_load_n(seq, __ATOMIC_ACQUIRE);
+#elif defined(_MSC_VER)
+	return _InterlockedCompareExchange((volatile long *)seq, 0, 0);
+#else
+	return *seq;
+#endif
+}
+static void VK_AcquireAdvance(volatile unsigned int *seq)
+{
+#if defined(__GNUC__)
+	__atomic_store_n(seq, __atomic_load_n(seq, __ATOMIC_RELAXED) + 1, __ATOMIC_RELEASE);
+#elif defined(_MSC_VER)
+	_InterlockedIncrement((volatile long *)seq);
+#else
+	(*seq)++;
+#endif
+}
+
+// A spare poll on every frame costs driver work even on CPU-bound maps.
+// Allow a short burst after the wait exceeds one 500 us fence interval.
+// This budget belongs to the rendering thread, not the submission worker.
+static int VK_AcquirePolicy(qboolean eligible, int mode, double waited)
+{
+	if (!eligible || mode != 1)
+	{
+		vk.acquireburst = 0;
+		if (!eligible)
+			return 0;
+		return mode == 2 ? 2 : 1;
+	}
+	if (waited >= 0.0005)
+		vk.acquireburst = 16;
+	if (!vk.acquireburst)
+		return 1;	// avoid spurious restart, no extra driver call
+	--vk.acquireburst;
+	return 2;
+}
+
 qboolean VK_SCR_GrabBackBuffer(void)
 {
 	VkSemaphore sem;
 	RSpeedLocals();
 	const qboolean profile = vk.timestampbits && vk_gpu_profile.ival > 0;
 	double prepared = 0, ready = 0;
+	struct vk_acquire_source source;
 	unsigned int retries = 0;
 
 	if (vk.frame)	//erk, we already have one...
@@ -5366,7 +5419,7 @@ qboolean VK_SCR_GrabBackBuffer(void)
 
 	if (profile)
 		prepared = Sys_DoubleTime();
-	while (vk.acquirenext == vk.acquirelast)
+	while (vk.acquirenext == VK_AcquireRead(&vk.acquirelast))
 	{	//we're still waiting for the render thread to increment acquirelast.
 		//shouldn't really happen, but can if the gpu is slow.
 		if (vk.neednewswapchain)
@@ -5454,7 +5507,9 @@ qboolean VK_SCR_GrabBackBuffer(void)
 	vkph.wait = Sys_DoubleTime() - vkph.waitstart;	//FTESurf Patch 2204
 
 	sem = vk.acquiresemaphores[vk.acquirenext%ACQUIRELIMIT];
-	vk.acquirenext++;
+	if (profile)
+		source = vk.acquiresource[vk.acquirenext%ACQUIRELIMIT];
+	VK_AcquireAdvance(&vk.acquirenext);
 
 	//grab the first unused
 	Sys_LockConditional(vk.submitcondition);
@@ -5505,6 +5560,9 @@ qboolean VK_SCR_GrabBackBuffer(void)
 		vk.frame->profileacquire.ring = ready - prepared;
 		vk.frame->profileacquire.fence = vkph.wait - (ready - vkph.waitstart);
 		vk.frame->profileacquire.timeouts = retries;
+		vk.frame->profileacquire.source = source;
+		vk.frame->profileacquire.prepared = prepared;
+		vk.frame->profileacquire.ready = ready;
 		if (!vk.frame->profilepool)
 		{
 			VkQueryPoolCreateInfo qi = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
@@ -5669,6 +5727,15 @@ void VK_Presented(void *fw)
 			const struct vk_acquire_profile *a = &vk.profileworst;
 			Con_Printf("vk_gpu_profile: worst CPU acquire %.3f ms (prep %.3f, ring %.3f, fence %.3f, %u timeouts)\n",
 				1000 * VK_AcquireSeconds(a), 1000 * a->prep, 1000 * a->ring, 1000 * a->fence, a->timeouts);
+			if (a->source.returned)
+			{
+				const struct vk_acquire_source *s = &a->source;
+				Con_Printf("vk_gpu_profile: producer %u (credits %u, misses %u, %s) queue %.3f submit %.3f gap %.3f present %.3f next %.3f ms; returned vs ring start %+.3f ms, observed %.3f ms later; refills %u\n",
+					s->serial, s->credits, s->misses, s->blocking ? "blocking" : "poll",
+					1000*(s->submit-s->queued), 1000*(s->submitted-s->submit), 1000*(s->present-s->submitted),
+					1000*(s->presented-s->present), 1000*(s->returned-s->request),
+					1000*(s->returned-a->prepared), 1000*(a->ready-s->returned), s->refilled);
+			}
 			memset(&vk.profileworst, 0, sizeof(vk.profileworst));
 			if (vk.profilesceneframes)
 				Con_Printf("vk_gpu_profile: %.3f ms scene RTT (%u), %.3f ms backbuffer (%u) GPU span\n",
@@ -5891,6 +5958,10 @@ qboolean	VK_SCR_UpdateScreen			(void)
 		vk.frameendjobs = NULL;
 
 		phsubmit = Sys_DoubleTime();	//FTESurf Patch 2204: the frame's CPU work ends here (GL: the swap starts)
+		if (vk.frame->profileactive)
+			vk.frame->profilesubmit.queued = phsubmit;
+		vk.frame->refill = VK_AcquirePolicy(vk_short_acquire_wait && vk.submitthread && vk.dopresent == VK_DoPresent &&
+			vk.acquirefences[0], vk_acquire_refill.ival, vkph.wait);
 		VK_Submit_Work(vk.rendertarg->cbuf, vk.frame->acquiresemaphore, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, vk.frame->backbuf->presentsemaphore, vk.frame->finishedfence, vk.frame, &fw->fw);
 	}
 
@@ -6125,9 +6196,11 @@ void VK_DoPresent(struct vkframe *theframe)
 {
 	VkResult err;
 	uint32_t framenum;
+	struct vk_acquire_source *source;
 	VkPresentInfoKHR presinfo = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
 	if (!theframe)
 		return;	//used to ensure that the queue is flushed at shutdown
+	source = (vk.dopresent == VK_DoPresent && theframe->profileactive) ? &theframe->profilesubmit : NULL;
 	framenum = theframe->backbuf - vk.backbufs;
 	presinfo.waitSemaphoreCount = 1;
 	presinfo.pWaitSemaphores = &theframe->backbuf->presentsemaphore;
@@ -6145,7 +6218,11 @@ void VK_DoPresent(struct vkframe *theframe)
 #endif
 	{
 		RSpeedMark();
+		if (source)
+			source->present = Sys_DoubleTime();
 		err = vkQueuePresentKHR(vk.queue_present, &presinfo);
+		if (source)
+			source->presented = Sys_DoubleTime();
 		RSpeedEnd(RSPEED_PRESENT);
 	}
 	{
@@ -6162,26 +6239,56 @@ void VK_DoPresent(struct vkframe *theframe)
 		}
 		else
 		{
-			int r = vk.acquirelast%ACQUIRELIMIT;
-			uint64_t timeout = (vk.acquirelast==vk.acquirenext)?UINT64_MAX:0;	//
+			// P2611: only the producer accounts for images not yet presented.
+			// A ring entry consumed during a poll may be drawing or queued.
+			qboolean refill = false;
+			int r;
+			uint64_t timeout;
+			--vk.acquirecredits;
+		request:
+			r = vk.acquirelast%ACQUIRELIMIT;
+			timeout = !refill && vk.acquirelast == VK_AcquireRead(&vk.acquirenext) ? UINT64_MAX : 0;
+			if (source)
+				source->request = Sys_DoubleTime();
 			err = vkAcquireNextImageKHR(vk.device, vk.swapchain, timeout, vk.acquiresemaphores[r], vk.acquirefences[r], &vk.acquirebufferidx[r]);
 			switch(err)
 			{
-			case VK_SUBOPTIMAL_KHR:	//success, but with a warning.
-				vk.neednewswapchain = true;
-				vk.acquirelast++;
-				break;
-			case VK_SUCCESS:	//success
-				vk.acquirelast++;
+			case VK_SUBOPTIMAL_KHR:
+			case VK_SUCCESS:
+				++vk.acquirecredits;
+				if (refill)
+					++vk.acquirerefilled;
+				if (source)
+				{
+					source->returned = Sys_DoubleTime();
+					source->serial = vk.acquirelast;
+					source->credits = vk.acquirecredits;
+					source->misses = vk.acquiremisses;
+					source->refilled = vk.acquirerefilled;
+					source->blocking = timeout != 0;
+					vk.acquiresource[r] = *source;
+				}
+				else
+					vk.acquiresource[r].returned = 0;
+				VK_AcquireAdvance(&vk.acquirelast);
+				if (err == VK_SUBOPTIMAL_KHR)
+					vk.neednewswapchain = true;
+				else if (!refill && theframe->refill == 2 && vk.acquirecredits < vk.acquirelimit)
+				{
+					// Do not sample the main thread's restart flag here. Teardown
+					// joins this worker before draining its published images.
+					refill = true;	// publish first, then one nonblocking attempt
+					goto request;
+				}
 				break;
 
-			//we gave the presentation engine an image, but its refusing to give us one back.
-			//logically this means the implementation lied about its VkSurfaceCapabilitiesKHR::minImageCount
 			case VK_TIMEOUT:	//'success', yet still no result
 			case VK_NOT_READY:
-				//no idea how to handle. let it slip?
-				if (vk.acquirelast == vk.acquirenext)
-					vk.neednewswapchain = true;	//slipped too much
+				++vk.acquiremisses;
+				// A real last-image miss needs recovery. A poll losing a race
+				// with the consumer does not: that frame still owes us a present.
+				if (theframe->refill ? !vk.acquirecredits : vk.acquirelast == VK_AcquireRead(&vk.acquirenext))
+					vk.neednewswapchain = true;
 				break;
 
 			case VK_ERROR_OUT_OF_DATE_KHR:
@@ -6261,7 +6368,11 @@ static void VK_Submit_DoWork(void)
 	if (subcount || waitfence)
 	{
 		RSpeedMark();
+		if (present && present->profileactive)
+			present->profilesubmit.submit = Sys_DoubleTime();
 		err = vkQueueSubmit(subqueue, subcount, subinfo, waitfence);
+		if (present && present->profileactive)
+			present->profilesubmit.submitted = Sys_DoubleTime();
 		if (err)
 		{
 			if (!vk.devicelost)
