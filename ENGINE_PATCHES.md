@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2615 — Demo controls and cheaper route markers (client QC only)
+
+**Problem.** Space changed cameras instead of pausing. The demo player searched thousands of samples for every visible marker even though all shared one publication time.
+
+**Change.** Space, a Jump bind or Enter toggles playback. Move the camera selector to the old play button and show paused state separately. Share a cached shape between the two slider grips. Use the first sample's age for a single published batch, keeping individual event times and the live trail path. No new engine or recording format.
+
+**Verified.** Linux client, server and menu compiled without warnings. Isolated listen-server navigation: 44 probes, 69 input events and three real UI hit tests; unchanged build failed Space. 38 grader controls passed. Matched 18,171 mark alpha evaluations against the previous lookup with seeks, reopen and reveal on/off. Two replay intervals twice each on a fixed Vulkan build: combined route and player drawing cost fell 11–12% per view. Not a whole-game FPS claim. No physical-device or live-lobby test.
+
 ## Patch 2614 — Save-lock bursts and rewind history across loads (client and server QC)
 
 **Problem.** The fourth fast step from mid-list could run past the acknowledged preview window. The command still moved the server but the local body waited for its reply. Repeats waited a round trip even for known destinations. A new recorder on a cold load could leave the client browsing a visible prefix the server could no longer cut.
