@@ -5163,8 +5163,14 @@ static void Shader_GenerateFromVMT(parsestate_t *ps, vmtstate_t *st, const char 
 			Q_strlcatfz(script, &offset, sizeof(script), "\t}\n");
 			//After the opaque world, decals and see-through surfaces, before the unlit-decal and banner sorts
 			//that particles and Source fire smoke draw in without depth (underwater painted over them).
+			//FTESurf Patch 2654: and the nearest baked cubemap for what its march finds off screen, whether or not the
+			//material names one ($envmap is absent where the author relied on the mirror view).
 			if (wmode == 5)
+			{
 				Q_strlcatfz(script, &offset, sizeof(script), "\tsort seethrough\n");
+				if ((!*st->envmap || !Q_strcasecmp(st->envmap, "env_cubemap")) && (!hl2_envcubemap || hl2_envcubemap->ival))
+					st->wantenvcube = true;
+			}
 			//FTESurf Patch 868: Source water reflects entities only under $reflectentities.
 			if (!st->water_reflectents)
 				Q_strlcatfz(script, &offset, sizeof(script), "\tfte_reflectnoentities\n");
