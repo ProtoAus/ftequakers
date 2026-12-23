@@ -4657,6 +4657,9 @@ static void Cmd_set_f(void)
 		}
 		if (Cmd_CvarRestricted(was))
 			return;
+		//FTESurf: Cvar_Get2 would put a private value (fs_basepath...) in the userinfo or serverinfo before any refusal below
+		if (was && (was->flags & CVAR_NOUNSAFEEXPAND) && Cmd_IsInsecure())
+			forceflags &= ~(CVAR_USERINFO|CVAR_SERVERINFO);
 	}
 	var = Cvar_Get2 (name, text, CVAR_TEAMPLAYTAINT|forceflags, desc, "Custom variables");
 
