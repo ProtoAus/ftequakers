@@ -5503,7 +5503,7 @@ void CL_ReadPacket(void)
 }
 static void CL_ReadPacket_Body(void)
 {
-	if (!qrenderer)
+	if (!qrenderer || !cls.sockets)	//a packet before this one can have closed them
 		return;
 
 #ifdef HAVE_DTLS

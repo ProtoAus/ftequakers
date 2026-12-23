@@ -9601,7 +9601,7 @@ static void CLQ2EX_LocPrint(int targetseat)
 	qbyte level = flags&7;
 	qboolean broadcast = !!(flags & (1<<3));	//meaningful clientside for splitscreen, at least with centerprints.
 	qboolean nonotify = flags & (1<<4);
-	unsigned short count, a, numargs;
+	int count, a, numargs;
 	const char *arg[256];
 	static char formatted[8192];
 	char inputs[8192];
@@ -9609,7 +9609,7 @@ static void CLQ2EX_LocPrint(int targetseat)
 	char *s;
 	arg[0] = MSG_ReadString();
 	count = MSG_ReadByte();
-	for (a = 1; a <= count && a < countof(arg); )
+	for (a = 1; a <= count && a < countof(arg) && !msg_badread; )
 	{
 		if (sizeof(inputs)-ofs-1 < 2)
 			break;	//MSG_ReadStringBuffer has no limit for size 0 (and writes 2 bytes for 1); the rest are skipped below
@@ -9629,7 +9629,7 @@ static void CLQ2EX_LocPrint(int targetseat)
 			break;
 	}
 	numargs = a;	//arg[0..numargs-1] were read; the rest are not set
-	for (; a <= count; a++)
+	for (; a <= count && !msg_badread; a++)
 		MSG_ReadString(); //don't lose space, though we can't buffer it.
 
 	TL_Reformat(com_language, formatted, sizeof(formatted), numargs, arg);
