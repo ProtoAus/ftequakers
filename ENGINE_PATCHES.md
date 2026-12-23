@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2650 — Ray tracing on any server (OpenGL client engine)
+
+**Problem.** Lex, 23 Dec: ray tracing was tried on stream and "not much happened"; then "why can't it work on lobbies? that seems silly requirement, allow it to work". P2589 traced only a replay or a loopback game, and nothing on screen said so: on a lobby the Settings row changed and the picture didn't. Replays watched from a lobby were refused too, by the same test (read, not run).
+
+**Change.** gl_rmain.c GLR_RenderView drops the loopback test from both the start and the release of the pass; any active connection will do. The rays only meet the map's own static triangles, so a reflection can't show a player, a door or anything else the server sent. Still OpenGL only, main view only, off at each start (CVAR_NOSAVE, CVAR_NOTFROMSERVER). r_raytrace's description and the menu row's text say what it costs instead of where it works.
+
+**Verified.** Linux, RTX 2080 SUPER, 1920x1080, 4x MSAA, a client joined over UDP to a dedicated server on surf_greatriver_xtreme_v4. The 0.2.5 client: On and Extra changed no more than two Off shots differ (about 1% of pixels by more than 8/255), no scene built. This build: 48,427 triangles built, On changed 8.5% and Extra 29.0% against 1.0% between two Off shots; the pillars reflect in the floor. With it on, a changelevel rebuilt the scene for the new map and a disconnect was clean. Cost, 0.2.5 client on local maps, Off / On / Extra fps: greatriver 406 / 16 / 7, xmasjungle 190 / 19 / 10, boreas_css 549 / 103 / 32, spectra 957 / 63 / 15. Not checked: Windows, other GPUs, a full lobby. Vulkan still has no ray tracing.
+
 ## Patch 2649 — Battle and Bomb Surf's Red team is a reddish orange (game only)
 
 **Problem.** Lex, 23 Dec, on the orange Red team: "make it slightly redish and make it say red" (the name went back in P2646).

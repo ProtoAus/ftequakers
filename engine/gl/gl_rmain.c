@@ -4048,12 +4048,12 @@ void GLR_RenderView (void)
 		sbview = R_SpeedBlur_Begin() > 0;
 	}
 
-	// No off-camera information on remote servers. Never trace a portal, HUD, VR or secondary view.
-	if (rays.world && (!Ray_Enabled() || rays.serial != r_map_serial ||
-		(!cls.demoplayback && cls.netchan.remote_address.type != NA_LOOPBACK)))
+	// Never trace a portal, HUD, VR or secondary view. P2650: any server, as the rays only meet the map's own static
+	// triangles: a reflection can't show a player or anything else the server sent that is out of view.
+	if (rays.world && (!Ray_Enabled() || rays.serial != r_map_serial))
 		Ray_Release();
 	if (Ray_Enabled() && !scr_disabled_for_loading && !dofbo &&
-		(cls.demoplayback || (cls.state == ca_active && cls.netchan.remote_address.type == NA_LOOPBACK)) &&
+		(cls.demoplayback || cls.state == ca_active) &&
 		cl.worldmodel && (cl.worldmodel->engineflags & MDLF_SOURCEBSP) && cl.worldmodel->surfaces &&
 		!(r_refdef.flags & RDF_NOWORLDMODEL) && r_refdef.stereomethod == STEREO_OFF && !vid.vr &&
 		(!LateWarp_Capturing() || lwcapture) && r_refdef.useperspective && rays.frame != scr_frame_serial &&
