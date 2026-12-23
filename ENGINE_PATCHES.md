@@ -1,5 +1,14 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2651 — A second map, votes and !maps on the Battle and Bomb Surf lobbies (game only)
+
+**Problem.** Lex, 23 Dec: add surf_greatriver_xdre4m to Battle Surf and Bomb Surf, let each map play for about an hour, allow RTV and nominate as in the normal mode. P2528 had left one map in lobby_maps, and sv_lobby.qc runs no clock or vote on a list of one. With votes on, P2638's !maps would also have let one player take the only Battle lobby to an ordinary surf map.
+
+**Change.** lobby11.cfg and lobby12.cfg list both maps (lobby_cycle 3600 as before), lobby.cfg's lobby_battle_maps too. sv_entities.qc SV_GreatriverMap: P2599's switch rules and P2604's dispenser cover xdre4m, which has six grenade makers (deagle1-6, temp1-6, weapon and weapon2-6) where xtreme_v4 has one; Battle_DispenseBall takes any of them. sv_mapmenu.qc Maps_Battle: on an sv_battle lobby, !maps lists and accepts only maps that play the mode, and a full name that doesn't gets a line saying so.
+
+**Verified.** Dedicated server with the lobbies' own cfgs plus a joined client, both modes: !nextmap, !timeleft, !maps (two rows), !map surf_kitsune refused with the reason, !nominate, !rtv (change after 10 s), the end vote and its extra hour. With the clock cut short and nobody voting, each lobby went to xdre4m and back to xtreme_v4 by itself.
+On xdre4m, all six dispenser switches drop one ball each by F, swing and baseball; jail switches by F and swing. ARM spawns of the staged files over the live game: both maps in both modes, Trick Surf and a race map clean. fteqcc 0 warnings; csprogs byte-identical to the live one. Not checked: whether the two sides start fairly on xdre4m, the map's own touch trigger on five of the dispensers (this game presses buttons by F, bat or ball only), a full lobby.
+
 ## Patch 2650 — Ray tracing on any server (OpenGL client engine)
 
 **Problem.** Lex, 23 Dec: ray tracing was tried on stream and "not much happened"; then "why can't it work on lobbies? that seems silly requirement, allow it to work". P2589 traced only a replay or a loopback game, and nothing on screen said so: on a lobby the Settings row changed and the picture didn't. Replays watched from a lobby were refused too, by the same test (read, not run).
