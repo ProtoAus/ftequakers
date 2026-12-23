@@ -962,6 +962,8 @@ void Media_RemoveTrack(const char *fname)
 #if !defined(NOMEDIAMENU) && !defined(NOBUILTINMENUS)
 void M_Media_Add_f (void)
 {
+	if (Cmd_IsInsecure())
+		return;	//the local user's
 	char *fname = Cmd_Argv(1);
 
 	if (!loadedtracknames)
@@ -976,6 +978,8 @@ void M_Media_Add_f (void)
 }
 void M_Media_Remove_f (void)
 {
+	if (Cmd_IsInsecure())
+		return;	//the local user's
 	char *fname = Cmd_Argv(1);
 
 	if (Cmd_Argc() == 1)

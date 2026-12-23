@@ -1673,7 +1673,7 @@ qboolean R_LoadRTLights(void)
 	rtlights_max = RTL_FIRST;
 
 	COM_StripExtension(cl.worldmodel->name, fname, sizeof(fname));
-	strncat(fname, ".rtlights", MAX_QPATH-1);
+	Q_strncatz(fname, ".rtlights", sizeof(fname));
 
 	file = COM_LoadTempFile(fname, 0, NULL);
 	if (file)
@@ -1855,7 +1855,7 @@ static void R_SaveRTLights_f(void)
 		return;
 	}
 	COM_StripExtension(cl.worldmodel->name, fname, sizeof(fname));
-	strncat(fname, ".rtlights", MAX_QPATH-1);
+	Q_strncatz(fname, ".rtlights", sizeof(fname));
 
 	FS_CreatePath(fname, FS_GAMEONLY);
 	f = FS_OpenVFS(fname, "wb", FS_GAMEONLY);

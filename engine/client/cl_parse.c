@@ -8281,7 +8281,7 @@ static void CL_ParseStuffCmd(char *msg, int destsplit)	//this protects stuffcmds
 			int i;
 			char *mname;
 			Cmd_TokenizeString(stufftext+7, false, false);
-			for (i = 0; i < Cmd_Argc(); i++)
+			for (i = 0; i < Cmd_Argc() && i < MAX_VWEP_MODELS; i++)
 			{
 				mname = Cmd_Argv(i);
 				if (strcmp(mname, "-"))

@@ -574,6 +574,8 @@ void Cam_Unlock(playerview_t *pv)
 
 void Cam_Lock(playerview_t *pv, int playernum)
 {
+	if ((unsigned int)playernum >= MAX_CLIENTS)
+		return;	//"cmd ptrack N" and the server's own track requests: the number is an index from here on
 	if (Cam_TourneyTrackOnly(pv) && !Cam_Trackable(pv, playernum))
 		return;
 	pv->cam_lastviewtime = -1000;	//allow the wallcam to re-snap as soon as it can

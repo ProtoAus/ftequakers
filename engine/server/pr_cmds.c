@@ -13786,6 +13786,8 @@ void PR_DumpPlatform_f(void)
 #elif defined(NOQCDESCRIPTIONS) && NOQCDESCRIPTIONS > 1
 	Con_Printf("This command is not available in this build, sorry.\n");
 #else
+	if (Cmd_IsInsecure())
+		return;	//writes source files
 	//eg: pr_dumpplatform -FFTE -TCS -O csplat
 
 	/*const char *keywords[] =

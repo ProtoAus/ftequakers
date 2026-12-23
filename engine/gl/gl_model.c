@@ -2217,7 +2217,7 @@ static void Mod_FinishTexture(model_t *mod, texture_t *tx, const char *loadname,
 		//find the *
 		if (!*gl_shadeq1_name.string || !strcmp(gl_shadeq1_name.string, "*"))
 			;
-		else if (!(star = strchr(gl_shadeq1_name.string, '*')) || (strlen(gl_shadeq1_name.string)+strlen(tx->name)+1>=sizeof(altname)))	//it's got to fit.
+		else if (!(star = strchr(gl_shadeq1_name.string, '*')) || (strlen(gl_shadeq1_name.string)+strlen(shadername)+1>=sizeof(altname)))	//it's got to fit.
 			shadername = gl_shadeq1_name.string;
 		else
 		{

@@ -545,7 +545,7 @@ static char *Macro_Weapons (void) {
 	macro_buf[0] = 0;
 
 	if (cl.playerview[SP].stats[STAT_ITEMS] & IT_LIGHTNING)
-		strcpy(macro_buf, tp_name_lg.string);
+		Q_strncpyz(macro_buf, tp_name_lg.string, sizeof(macro_buf));
 	if (cl.playerview[SP].stats[STAT_ITEMS] & IT_ROCKET_LAUNCHER)
 		MacroBuf_strcat_with_separator (tp_name_rl.string);
 	if (cl.playerview[SP].stats[STAT_ITEMS] & IT_GRENADE_LAUNCHER)
@@ -790,7 +790,7 @@ static char *Macro_Need (void)
 		|| ((cl.playerview[SP].stats[STAT_ITEMS] & IT_ARMOR3) && cl.playerview[SP].stats[STAT_ARMOR] < tp_need_ra.value)
 		|| (!(cl.playerview[SP].stats[STAT_ITEMS] & (IT_ARMOR1|IT_ARMOR2|IT_ARMOR3))
 			&& (tp_need_ga.value || tp_need_ya.value || tp_need_ra.value)))
-		strcpy (macro_buf, tp_name_armor.string);
+		Q_strncpyz (macro_buf, tp_name_armor.string, sizeof(macro_buf));
 
 	// check health
 	if (tp_need_health.value && cl.playerview[SP].stats[STAT_HEALTH] < tp_need_health.value) {
@@ -1462,7 +1462,7 @@ static char *TP_ParseMacroString (char *s)
 				continue;
 			}
 			if (i + strlen(macro_string) >= MAX_MACRO_STRING-1)
-				Sys_Error("TP_ParseMacroString: macro string length > MAX_MACRO_STRING)");
+				break;	//the values can come from a server: cut the message, do not close the game
 			strcpy (&buf[i], macro_string);
 			i += strlen(macro_string);
 			s += 4;	// skip %[<char>]
@@ -1522,7 +1522,7 @@ static char *TP_ParseMacroString (char *s)
 					continue;
 			}
 			if (i + strlen(macro_string) >= MAX_MACRO_STRING-1)
-				Sys_Error("TP_ParseMacroString: macro string length > MAX_MACRO_STRING)");
+				break;	//the values can come from a server: cut the message, do not close the game
 			strcpy (&buf[i], macro_string);
 			i += strlen(macro_string);
 			s += 2;	// skip % and letter
@@ -2980,7 +2980,7 @@ void TP_ParsePlayerInfo(player_state_t *oldstate, player_state_t *state, player_
 		else if (!(state->effects & (QWEF_FLAG1|QWEF_FLAG2)) && (oldstate->effects & (QWEF_FLAG1|QWEF_FLAG2)))
 		{
 			vars.lastdrop_time = realtime;
-			strcpy (vars.lastdroploc, Macro_Location());
+			Q_strncpyz (vars.lastdroploc, Macro_Location(), sizeof(vars.lastdroploc));
 		}
 	}
 }
@@ -3461,10 +3461,10 @@ void TP_UpdateAutoStatus(void)
 	if (!*vars.autoteamstatus && !vars.health)
 	{
 		if (cls.state != ca_active)
-			strcpy(vars.autoteamstatus, newstatus);
+			Q_strncpyz(vars.autoteamstatus, newstatus, sizeof(vars.autoteamstatus));
 		return;	//don't start it with a death (stops spamming of locations when we originally connect, before spawning)
 	}
-	strcpy(vars.autoteamstatus, newstatus);
+	Q_strncpyz(vars.autoteamstatus, newstatus, sizeof(vars.autoteamstatus));
 
 	if (strpbrk(tp_autostatus.string, ";\n\r"))
 		return;	//don't take risks (Patch 1086: CSQC's cvar_set can put a newline here)
@@ -3504,7 +3504,7 @@ void TP_StatChanged (int stat, int value)
 			vars.droppedweapon = pv->stats[STAT_ACTIVEWEAPON];
 
 			vars.deathtrigger_time = realtime;
-			strcpy (vars.lastdeathloc, Macro_Location());
+			Q_strncpyz (vars.lastdeathloc, Macro_Location(), sizeof(vars.lastdeathloc));
 
 			CountNearbyPlayers(true);
 			vars.last_numenemies = vars.numenemies;
@@ -3536,7 +3536,7 @@ void TP_StatChanged (int stat, int value)
 		if (!pv->spectator && cl.teamfortress && ~value & vars.items & (IT_KEY1|IT_KEY2))
 		{
 			vars.lastdrop_time = realtime;
-			strcpy (vars.lastdroploc, Macro_Location());
+			Q_strncpyz (vars.lastdroploc, Macro_Location(), sizeof(vars.lastdroploc));
 		}
 
 		vars.olditems = vars.items;

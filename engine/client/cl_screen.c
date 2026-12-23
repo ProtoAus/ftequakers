@@ -5299,6 +5299,8 @@ static void SCR_ScreenShot_VR_f(void)
 	qboolean fail = false;
 	extern cvar_t r_projection, r_stereo_separation, r_stereo_convergence;
 	qboolean stereo;
+	if (Cmd_IsInsecure())
+		return;	//as the other screenshot commands
 	VectorCopy(r_refdef.viewangles, baseang);
 
 	if (width <= 2)
@@ -5309,8 +5311,8 @@ static void SCR_ScreenShot_VR_f(void)
 	if (step <= 0)
 		step = 5;
 
-	buffer[0] = BZF_Malloc (width*height*2*px);
-	buffer[1] = (qbyte*)buffer[0] + width*height*px;
+	buffer[0] = BZF_Malloc ((size_t)width*height*2*px);
+	buffer[1] = (qbyte*)buffer[0] + (size_t)width*height*px;
 
 	if (strstr (screenyname, "..") || strchr(screenyname, ':') || *screenyname == '.' || *screenyname == '/')
 		screenyname = "";
@@ -5401,7 +5403,7 @@ static void SCR_ScreenShot_VR_f(void)
 		case TF_BGRA32:
 			for (y = 0; y < height; y++)
 			for (x = lx; x < rx; x++)
-				((unsigned int*)buffer)[y*width + x] = ((unsigned int*)buf)[y*width + x];
+				((unsigned int*)buffer[1])[y*width + x] = ((unsigned int*)buf)[y*width + x];
 			break;
 		case TF_RGB24:
 			for (y = 0; y < height; y++)
@@ -5476,6 +5478,7 @@ static void SCR_ScreenShot_Cubemap_Internal(vec3_t origin, int size, const char 
 	unsigned int bb, bw, bh, bd;
 	refdef_t oldrefdef;
 
+	memset(&mips, 0, sizeof(mips));	//no first picture (Vulkan): needfree is read below
 	if (!cls.state || !cl.worldmodel || cl.worldmodel->loadstate != MLS_LOADED)
 	{
 		Con_Printf("Please start a map first\n");
@@ -5687,11 +5690,15 @@ void SCR_ScreenShot_Cubemap(vec3_t origin, int size)
 
 static void SCR_ScreenShot_Cubemap_f(void)
 {
+	if (Cmd_IsInsecure())
+		return;
 	SCR_ScreenShot_Cubemap_Internal(NULL, atoi(Cmd_Argv(2)), Cmd_Argv(1), "%s/%i_%i_%i", false);
 }
 
 static void SCR_ScreenShot_Envmap_f(void)
 {
+	if (Cmd_IsInsecure())
+		return;
 	SCR_ScreenShot_Cubemap_Internal(NULL, atoi(Cmd_Argv(2)), Cmd_Argv(1), "%s/%i_%i_%i", true);
 }
 

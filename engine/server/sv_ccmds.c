@@ -1709,7 +1709,7 @@ static void SV_KickSlot_f (void)
 	if (!sv.state)
 		return;
 
-	if (clnum < sv.allocated_client_slots && svs.clients[clnum].state)
+	if (clnum >= 0 && clnum < sv.allocated_client_slots && svs.clients[clnum].state)
 	{
 		cl = &svs.clients[clnum];
 
@@ -3166,8 +3166,8 @@ void SV_Serverinfo_f (void)
 		value[sizeof(value)-1] = '\0';
 		for (i = 3; i < Cmd_Argc(); i++)
 		{
-			strncat(value, " ", sizeof(value)-1);
-			strncat(value, Cmd_Argv(i), sizeof(value)-1);
+			Q_strncatz(value, " ", sizeof(value));
+			Q_strncatz(value, Cmd_Argv(i), sizeof(value));
 		}
 
 		InfoBuf_SetValueForKey (&svs.info, Cmd_Argv(1), value);
@@ -7855,6 +7855,8 @@ static void SV_HeldAirTest_f(void)
 
 static void SV_RecSim_f (void)
 {
+	if (Cmd_IsInsecure() && !isDedicated)
+		return;	//the local user's files; a dedicated server's own progs may
 	SV_RecSim_Run(Cmd_Argv(1), atoi(Cmd_Argv(2)), false, NULL);
 }
 
@@ -7877,6 +7879,8 @@ extern cvar_t sv_stopspeed, sv_accelerate, sv_airaccelerate, sv_wateraccelerate,
 extern cvar_t sv_gravity, sv_maxspeed, pm_autobunny, pm_walkspeed;
 static void SV_StepSim_f (void)
 {
+	if (Cmd_IsInsecure() && !isDedicated)
+		return;	//the local user's files; a dedicated server's own progs may
 	char *buf, *p, *end, line[1024];
 	size_t fsz, len;
 	vfsfile_t *out;
@@ -8064,6 +8068,8 @@ static void SV_StepSim_f (void)
 //timer's zone scan, ending in one VERIFY line.
 static void SV_RecVerify_f (void)
 {
+	if (Cmd_IsInsecure() && !isDedicated)
+		return;	//the local user's files; a dedicated server's own progs may
 	const char *challenge = Cmd_Argv(2);
 	/* The private runner supplies a fresh128-bit token; legacy calls stay valid. */
 	if (strlen(challenge) != 33 || challenge[0] != 'b' || strspn(challenge, "0123456789abcdef") != 33)

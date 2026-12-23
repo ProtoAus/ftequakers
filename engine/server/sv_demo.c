@@ -44,6 +44,8 @@ extern float olddemotime;
 #endif
 void SV_LoadClientDemo_f (void)
 {
+	if (Cmd_IsInsecure() && !isDedicated)
+		return;	//the local user's files; a dedicated server's own progs may
 	int i;
 	char demoname[MAX_OSPATH];
 	client_t *ohc;
@@ -75,7 +77,7 @@ void SV_LoadClientDemo_f (void)
 	svd.demofile = FS_OpenVFS(demoname, "rb", FS_GAME);
 	if (!svd.demofile)	//try with a different path
 		svd.demofile = FS_OpenVFS(va("demos/%s", demoname), "rb", FS_GAME);
-	com_filesize = VFS_GETLEN(svd.demofile);
+	com_filesize = svd.demofile?VFS_GETLEN(svd.demofile):0;
 
 	if (!svd.demofile)
 	{

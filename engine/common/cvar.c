@@ -1249,13 +1249,13 @@ Cvar_SetValue
 */
 void Cvar_SetValue (cvar_t *var, float value)
 {
-	char	val[32];
+	char	val[64];	//%f of a large float is up to 47 characters
 	char *e, *p;
 
 //	if (value == (int)value)
 //		sprintf (val, "%i",(int)value);	//make it look nicer.
 //	else
-		sprintf (val, "%f",value);
+		Q_snprintfz (val, sizeof(val), "%f",value);
 	p = strchr(val, '.');
 	if (p)
 	{
@@ -1275,7 +1275,7 @@ void Cvar_ForceSetValue (cvar_t *var, float value)
 //	if (value == (int)value)
 //		sprintf (val, "%i",(int)value);	//make it look nicer.
 //	else
-		sprintf (val, "%g",value);
+		Q_snprintfz (val, sizeof(val), "%g",value);
 	Cvar_ForceSet (var, val);
 }
 

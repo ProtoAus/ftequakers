@@ -449,7 +449,7 @@ qboolean Cbuf_AddText (const char *text, int level)	//FTESurf: false when the te
 		return true;
 	}
 
-	if (level > sizeof(cmd_text)/sizeof(cmd_text[0]) || level < 0)
+	if (level >= sizeof(cmd_text)/sizeof(cmd_text[0]) || level < 0)
 	{
 		Con_Printf("Bad execution level\n");
 		return false;	//reject.
@@ -584,7 +584,7 @@ void Cbuf_InsertText (const char *text, int level, qboolean addnl)
 	char	*temp;
 	int		templen;
 
-	if (level > sizeof(cmd_text)/sizeof(cmd_text[0]) || level < 0)
+	if (level >= sizeof(cmd_text)/sizeof(cmd_text[0]) || level < 0)
 	{
 		Con_Printf("Bad execution level\n");
 		return;	//reject.
@@ -794,7 +794,7 @@ void Cbuf_ExecuteLevel (int level)
 				if (text[i] == '\\' && quotes==2)
 				{
 					//skip over both chars if its something embedded.
-					if (text[i+1] == '\"' || text[i+1] == '\\')
+					if (i+1 < cmd_text[level].buf.cursize && (text[i+1] == '\"' || text[i+1] == '\\'))
 					{
 						i++;
 						continue;
@@ -807,7 +807,7 @@ void Cbuf_ExecuteLevel (int level)
 				quotes = true;
 				continue;
 			}
-			else if (text[i] == '\\' && text[i+1] == '\"')
+			else if (text[i] == '\\' && i+1 < cmd_text[level].buf.cursize && text[i+1] == '\"')
 			{	//escaped quoted string.
 				quotes = 2;
 				i++;
@@ -3596,7 +3596,21 @@ A complete command line has been parsed, so try to execute it
 FIXME: lookupnoadd the token to speed search?
 ============
 */
+int cmd_execdepth;	//commands running inside commands (if blocks, p1/p2): each level needs 64-130 KB of stack. Host_Frame clears it after an abort.
+static void Cmd_ExecuteString_Depth (const char *text, int level);
 void Cmd_ExecuteString (const char *text, int level)
+{
+	if (cmd_execdepth >= 8)
+	{
+		Con_Printf ("Commands nested too deep\n");
+		return;
+	}
+	cmd_execdepth++;
+	Cmd_ExecuteString_Depth (text, level);
+	if (cmd_execdepth > 0)
+		cmd_execdepth--;
+}
+static void Cmd_ExecuteString_Depth (const char *text, int level)
 {
 	//WARNING: PF_checkcommand should match the order.
 	cmd_function_t	*cmd;
@@ -3671,6 +3685,11 @@ void Cmd_ExecuteString (const char *text, int level)
 			{	//double up dollars, to prevent expansion when its actually execed.
 				if (*ignoringquoteswasstupid == '$')
 				{
+					if (strlen(dest)+1 >= sizeof(dest))
+					{	//no room for another: cut here rather than leave one undoubled
+						*ignoringquoteswasstupid = 0;
+						break;
+					}
 					memmove(ignoringquoteswasstupid+1, ignoringquoteswasstupid, strlen(ignoringquoteswasstupid)+1);
 					ignoringquoteswasstupid++;
 				}
@@ -3889,7 +3908,22 @@ static qboolean is_true (const char *c)
 #define IF_PRI_MAX 12
 #define IFPUNCT "(,{})~\':;=!><&|+*/-"
 static const char *If_Token(const char *func, const char **end, int pri);
+static const char *If_Token_Term_Depth(const char *func, const char **end);
 static const char *If_Token_Term(const char *func, const char **end)
+{
+	static int depth;
+	const char *r;
+	if (depth >= 32)
+	{	//brackets, ! or eval nested without end
+		*end = func + strlen(func);
+		return "";
+	}
+	depth++;
+	r = If_Token_Term_Depth(func, end);
+	depth--;
+	return r;
+}
+static const char *If_Token_Term_Depth(const char *func, const char **end)
 {
 	const char *s, *s2;
 	cvar_t *var;
@@ -4111,7 +4145,7 @@ static const char *If_Operator(int op, const char *left, const char *right)
 		return retfloat(atof(left)/atof(right));
 	case IFOP_MOD:
 		r = atoi(right);
-		if (r)
+		if (r && r != -1)	//INT_MIN % -1 traps; x % -1 is 0
 			return retfloat(atoi(left)%r);
 		else
 			return retfloat(0);

@@ -1881,10 +1881,8 @@ static void COM_Dir_f (void)
 
 	if (Cmd_Argc()>2)
 	{
-		strncat(match, "/*.", sizeof(match)-1);
-		match[sizeof(match)-1] = '\0';
-		strncat(match, Cmd_Argv(2), sizeof(match)-1);
-		match[sizeof(match)-1] = '\0';
+		Q_strncatz(match, "/*.", sizeof(match));
+		Q_strncatz(match, Cmd_Argv(2), sizeof(match));
 	}
 //	else
 //		strncat(match, "/*", sizeof(match)-1);

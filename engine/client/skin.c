@@ -637,10 +637,10 @@ void	Skin_AllSkins_f (void)
 void Skin_FlushSkin(char *name)
 {
 	int i;
-	char sname[16]="";
+	char sname[MAX_QPATH]="";
 	if (strncmp(name, "skins/", 6))
 		return;
-	Q_strncpyz(sname, (name + 6), strlen(name+6)-3);
+	COM_StripExtension(name + 6, sname, sizeof(sname));
 	for (i=0 ; i<numskins ; i++)
 	{
 		if (!strcmp(skins[i].name, sname))

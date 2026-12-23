@@ -1807,6 +1807,7 @@ void CL_Record_f (void)
 {
 	int		c;
 	char	name[MAX_OSPATH];
+	char	autoname[MAX_OSPATH];
 	sizebuf_t	buf;
 	qbyte	buf_data[MAX_OVERALLMSGLEN];
 	int n, i;
@@ -1866,7 +1867,8 @@ void CL_Record_f (void)
 	}
 	else
 	{	//automagically generate a name
-		fname = TP_GenerateDemoName();
+		Q_strncpyz(autoname, TP_GenerateDemoName(), sizeof(autoname));	//a va() string: the file lookups below reuse those
+		fname = autoname;
 	}
 
 	while((p = strstr(fname, "..")))
@@ -3252,6 +3254,8 @@ void CL_QTVPlay_Establish (const char *host, const char *password, const char *c
 
 void CL_QTVPlay_f (void)
 {
+	if (Cmd_IsInsecure())
+		return;	//the local user's
 	char *host;
 	const char *password;
 	char *streamid;
@@ -3305,11 +3309,15 @@ void CL_QTVPlay_f (void)
 
 void CL_QTVList_f (void)
 {
+	if (Cmd_IsInsecure())
+		return;	//the local user's
 	CL_QTVPlay_Establish(Cmd_Argv(1), Cmd_Argv(2), "SOURCELIST\n");
 }
 
 void CL_QTVDemos_f (void)
 {
+	if (Cmd_IsInsecure())
+		return;	//the local user's
 	CL_QTVPlay_Establish(Cmd_Argv(1), Cmd_Argv(2), "DEMOLIST\n");
 }
 

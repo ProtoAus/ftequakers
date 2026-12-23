@@ -7991,8 +7991,11 @@ double Host_Frame (double time)
 	int hostwork_depth;
 	double capturestep;		//FTESurf Patch 1747
 
+	extern int cmd_execdepth;
+
 	RSpeedLocals();
 
+	cmd_execdepth = 0;	//a QC error can leave a command by longjmp (host_abort, mp_abort)
 	if (setjmp (host_abort) )
 	{
 		cl_readingpacket = 0;	//FTESurf Patch 2022: jumped out of a packet; whatever delivered it is gone too

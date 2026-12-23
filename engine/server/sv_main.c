@@ -5190,6 +5190,8 @@ cvar_t	filterban = CVARD("filterban", "1", "If 0, players will be kicked by defa
 //this is to combat tunneling
 void SV_OpenRoute_f(void)
 {
+	if (Cmd_IsInsecure() && !isDedicated)
+		return;	//the local user's files; a dedicated server's own progs may
 	netadr_t to;
 	char data[64];
 

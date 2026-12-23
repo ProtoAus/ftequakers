@@ -2787,6 +2787,8 @@ char *SV_MVDTxTNum(char *buffer, int bufferlen, int num)
 
 void SV_MVDRemove_f (void)
 {
+	if (Cmd_IsInsecure() && !isDedicated)
+		return;	//the local user's files; a dedicated server's own progs may
 	char name[MAX_MVD_NAME], *ptr;
 	char path[MAX_OSPATH];
 	int i;
@@ -2863,6 +2865,8 @@ void SV_MVDRemove_f (void)
 
 void SV_MVDRemoveNum_f (void)
 {
+	if (Cmd_IsInsecure() && !isDedicated)
+		return;	//the local user's files; a dedicated server's own progs may
 	int		num;
 	char namebuf[MAX_QPATH];
 	char	*val, *name;
@@ -2905,6 +2909,8 @@ void SV_MVDRemoveNum_f (void)
 
 void SV_MVDInfoAdd_f (void)
 {
+	if (Cmd_IsInsecure() && !isDedicated)
+		return;	//the local user's files; a dedicated server's own progs may
 	char namebuf[MAX_QPATH];
 	char *name, *args, path[MAX_OSPATH];
 	vfsfile_t *f;
@@ -2973,6 +2979,8 @@ void SV_MVDInfoAdd_f (void)
 
 void SV_MVDInfoRemove_f (void)
 {
+	if (Cmd_IsInsecure() && !isDedicated)
+		return;	//the local user's files; a dedicated server's own progs may
 	char namebuf[MAX_QPATH];
 	char *name, path[MAX_OSPATH];
 
