@@ -1,5 +1,39 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2662 — Bomb Surf: you must be looking at the bomb when you click (game only)
+
+**Problem.** Lex, 23 Dec: a swing should only meet the bomb if you look into the half circle it comes from at the start of the swing. "Currently you can look away and swing, it's a bit too easy."
+
+**Cause.** The swing's reach is a ball round the chest. The one facing test ran at contact, on the view at that moment, and never for the player the bomb had landed on, so a click made facing away still hit it.
+
+**Change.** Stick_Press keeps the click's own view (stick_wlook). Bomb_FaceWay finds the bomb from the chest as that player's screen drew it at the click; closer than 60 units it steps back along the flight, so a bomb already on top of you is judged by the way it came in. Bomb_InFront (sh_defs.qc, both sides): the yaw half circle, or the half space ahead when looking steeply; a bomb within 24 units level with you always counts. The client leaves a margin of 4 units + 4%, so it never shows a hit the server refuses. Serves are exempt. Bots turn to within 80 degrees and get the same test. The hitbox display says "behind you at the click".
+
+**Verified.** A delay proxy at 16, 120 and 350 ms: 11 of 11 well-timed clicks aimed 0 to 80 degrees off the bomb hit and 5 of 5 at 100 or 180 were refused for it (two more, at 120 ms, came 0.6 s early and missed on time). No hit was shown that the server then refused. The old server gave the same 100 and 180 degree clicks as hits. Bots still rally. fteqcc 0 warnings.
+
+**Residuals.** Rig swings only.
+
+## Patch 2661 — Bats, sticks and lance in third person, one whoosh a swing, the ball hand's scoop, sticks that stay on the map (game only)
+
+**Problem.** Lex, 23 Dec: the stance holds the bat too high; a queued attack in third person plays its sound twice and cuts the swing short; the bat resting on the shoulder clips the chest, more when leaning; the hand should dip and scoop up a ball; a tossed ball glows at once; the map sticks' light should shine upwards and a dropped stick must be there for someone else; a swing looking up or down covers "a fraction of a circle".
+
+**Cause.**
+- Swing: Stick_Frame added the view's pitch to the shaft's at every yaw, so a pitched swing was a narrow cone rather than a tilted circle.
+- Sound: the server frees a queued press at 0.69 s of commands, the client draws it at 0.72 s. First person adopted such a swing; third person never ran that code, so the server's swing played and the client then predicted it again.
+- Rest: the pose was set in the look's axes, while the chest under it leans and turns with the spine.
+- Sticks: one dropped over a drop or inside a kill or teleport trigger fell out of reach.
+
+**Change.**
+- sh_defs.qc Stick_Tip turns the shaft and hands about the sideways axis by the view's pitch, for all three weapons, on the server too. The rest and wind-up keys sit lower.
+- WP_SwingInputFrame adopts an undrawn server swing in every view, and holds a queued press back until the client draws its swing.
+- RM_REST_HAND and RM_RestAngles are laid on the chest bone (RM_SwingGrip), one weight per shoulder, blended.
+- Battle_PickAge: a new ball dips the hand (0.2 s), then scoops it up from under the middle of the screen (0.44 s), in both views.
+- Battle_DrawToss glows once the ball is hit or has fallen below the swing's window.
+- Battle_Spotlight is a cone from the floor up. Battle_StickLands tests the column under a dropped stick; a lost one goes back to its holder's last standing place.
+
+**Verified.** Seven queued presses and a mash in third person: 19 swings gave 20 whooshes at 4 ms of ping and 24 at 16 ms in the old build, 5 of its drawn swings taken back; now 19 at 4, 16, 120 and 300 ms, and with the stick, the lance, right clicks and in first person at 16 ms. Holds, taps and tosses as in P2659, none taken back at 350 ms. A stick let go over the river: the old build left it inside the trigger at the bottom; now it came back and the other player took it. One dropped on the spawn floor stayed there and was taken. Screenshots: all three weapons at -45, 0 and 45 degrees in both views, the rest from three sides at five pitches and running, ducked and falling, the scoop, the glow, the light. tools/stick_curve.py checks shaft speed and helmet clearance at five pitches. fteqcc 0 warnings.
+
+**Residuals.** Stills and counts, not a person's eye on the motion. The shoulder rest was not shot while surfing a ramp. First person's resting pose is unchanged.
+
 ## Patch 2660 — Bomb Surf: a swing window that shrinks with each hit, fair at 350 ms (game only)
 
 **Problem.** Lex, 23 Dec: the timing for the swings should get tighter with every hit, until about ten, when it has to be perfect, and a parried fireball should halve it. "This only really works if we actually correctly support people with 350ping with jitter." Also: no warm-up, out-until-next-round or other centre white text in both modes.
