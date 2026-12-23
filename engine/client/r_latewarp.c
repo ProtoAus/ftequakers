@@ -6,7 +6,7 @@
 #include "r_latewarp.h"
 
 static void QDECL LW_Changed(struct cvar_s *var, char *oldvalue);	//FTESurf Patch 2319
-static cvar_t r_latewarp = CVARFCD("r_latewarp", "0", CVAR_ARCHIVE|CVAR_NOTFROMSERVER, LW_Changed, "OpenGL: 0 off, 1 turn to the newest mouse input before swapping, 2 also follow movement and present independently on Wayland (1 elsewhere). Display only. Changes during a recorded run apply next run.");
+static cvar_t r_latewarp = CVARFCD("r_latewarp", "0", CVAR_ARCHIVE|CVAR_NOTFROMSERVER, LW_Changed, "0 off, 1 turn to the newest mouse input before swapping, 2 (OpenGL; 1 on Vulkan) also follow movement and present independently on Wayland (1 elsewhere). Display only. Changes during a recorded run apply next run.");
 // P2375: keep the numeric max field in .view and journal declarations. -1 means no LateWarp turn limit.
 #define LW_UNLIMITED -1.f
 static cvar_t r_latewarp_overscan = CVARFD("r_latewarp_overscan", "0", CVAR_ARCHIVE|CVAR_NOTFROMSERVER,
@@ -195,12 +195,15 @@ static void QDECL LW_Changed(struct cvar_s *var, char *oldvalue)
 	int want = bound(0, var->ival, 2), was = oldvalue ? bound(0, atoi(oldvalue), 2) : 0;
 	if (want == was || qrenderer == QR_NONE)
 		return;	//(the saved value arriving at start-up is not a change anyone typed)
-	if (qrenderer != QR_OPENGL)
+	if (qrenderer != QR_OPENGL && qrenderer != QR_VULKAN)
 	{
 		if (want)
-			Con_Printf("r_latewarp: OpenGL only (vid_renderer gl); this renderer draws without it\n");
+			Con_Printf("r_latewarp: OpenGL and Vulkan only; this renderer draws without it\n");
+		return;
 	}
-	else if (lwrun.recording && want != lwrun.mode)
+	if (want == 2 && qrenderer == QR_VULKAN)	//FTESurf Patch 2657
+		Con_Printf("r_latewarp 2: the presenter is OpenGL only; Vulkan warps each frame once, as r_latewarp 1\n");
+	if (lwrun.recording && want != lwrun.mode)
 		Con_Printf("r_latewarp %i: applies from your next run; this run started with r_latewarp %i (reset or go back to the start)\n", want, lwrun.mode);
 }
 
@@ -611,6 +614,13 @@ static void LW_BuildMesh(const float *H, qboolean flipt)
 	lw_mesh.colors4f_array[0] = lw_rgba;
 	lw_mesh.indexes = lw_idx;
 }
+//FTESurf Patch 2657: Vulkan has no e_latewarp uniform; its shader takes the same four numbers as the vertex colour
+static void LW_MeshParams(void)
+{
+	int v;
+	for (v = 0; v < LW_NV; v++)
+		Vector4Copy(r_latewarp_params, lw_rgba[v]);
+}
 
 /*The composite, on the real window in 2D with its colour cleared: the scene, warped (or not), then the HUD layer over it
   as premultiplied coverage. A frame whose main view did not qualify drew everything into the HUD layer, which then lands
@@ -633,6 +643,8 @@ void LateWarp_DrawComposite(texid_t scene, texid_t scenedepth, texid_t hud, qboo
 					"program latewarp\n"
 					"{\n"
 						"map $diffuse\n"
+						"rgbgen exactvertex\n"
+						"alphagen vertex\n"
 						"nodepthtest\n"
 					"}\n"
 				"}\n");
@@ -641,6 +653,8 @@ void LateWarp_DrawComposite(texid_t scene, texid_t scenedepth, texid_t hud, qboo
 			s->defaulttextures->base = scene;
 			s->defaulttextures->fullbright = depth ? scenedepth : r_whiteimage;
 			r_latewarp_params[0] = depth ? lw.vmdepth : 0;	//Patch 2278: was a fixed 1/3 in the shader
+			if (qrenderer == QR_VULKAN)
+				LW_MeshParams();
 			if (R2D_Flush)
 				R2D_Flush();
 			BE_DrawMesh_Single(s, &lw_mesh, NULL, r2d_be_flags);

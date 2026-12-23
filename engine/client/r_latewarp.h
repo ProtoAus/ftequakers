@@ -7,7 +7,7 @@ camera rotation, so the remap is exact for every depth); the HUD is drawn on top
 player sees is up to one frame's render time fresher. Nothing the game simulates, sends or records
 changes: the warp only reads input, and the next frame consumes it exactly as it would have.
 
-This file is the renderer-neutral half. A backend (gl/ now, vk/ later) provides four redirects;
+This file is the renderer-neutral half. A backend (gl/, and vk/ since Patch 2657) provides four redirects;
 everything else -- deciding, the input look-ahead, the matrix and the composite draw -- is here.
 
 THE BACKEND CONTRACT, in frame order. A Vulkan port implements the same four points:
@@ -26,12 +26,11 @@ THE BACKEND CONTRACT, in frame order. A Vulkan port implements the same four poi
   4. After the swap, LateWarp_FrameEnd(swapstart, target).
 
 Shader: "latewarp" is a builtin program, shaders/glsl/latewarp.glsl for GL and shaders/vulkan/latewarp.glsl
-for Vulkan (that unused shader would need the same homogeneous divide as GL before a port). GL's vertex texcoord is
+for Vulkan (Patch 2657; it takes e_latewarp's four numbers as the mesh's vertex colour). The vertex texcoord is
 the warped source numerator, its lightmap texcoord the pixel's own. e_latewarp.yzw is the denominator in the latter's
 coordinates. s_diffuse is the scene, s_fullbright the scene's depth (white: none), and
 it holds the viewmodel where it was drawn: depth under e_latewarp.x (Patch 2278: R_ViewmodelDepthLimit of the captured
-view, ~0.667 on GL; a fixed 1/3 before, which held almost none of it). A Vulkan port sets it the same way (Vulkan's
-viewmodel band is [0.33, 0.667): shaders/vulkan/latewarp.glsl's VIEWMODEL_DEPTH 1/3 is wrong there too).
+view, ~0.667 on GL; a fixed 1/3 before, which held almost none of it; on Vulkan the band is [0.33, 0.667)).
 */
 #ifndef R_LATEWARP_H
 #define R_LATEWARP_H

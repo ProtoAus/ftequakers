@@ -756,7 +756,7 @@ cvar_t r_taa_jitter							= CVARFD("r_taa_jitter", "1", CVAR_ARCHIVE, "How far r
 cvar_t r_taa_reset							= CVARFD("r_taa_reset", "64", CVAR_ARCHIVE, "Distance in units a camera jump (like a teleport) must exceed to restart r_taa blending.");
 cvar_t r_taa_motion							= CVARFD("r_taa_motion", "8", CVAR_ARCHIVE, "Pixels of motion per frame at which r_taa stops blending. Lower reduces ghosting when moving fast. 0 always blends.");
 //FTESurf Patch 2589: local demo reflections (OpenGL)
-cvar_t r_raytrace = CVARFD("r_raytrace", "0", CVAR_NOSAVE|CVAR_NOTFROMSERVER, "Cinematic mirror reflections on static Source geometry. OpenGL, local maps and demos only. 0 off, 1 one bounce, 2 two bounces. Expensive, for recording.");
+cvar_t r_raytrace = CVARFD("r_raytrace", "0", CVAR_NOSAVE|CVAR_NOTFROMSERVER, "Cinematic mirror reflections on static Source geometry, OpenGL only. 0 off, 1 one bounce, 2 two bounces. Very expensive, made for recording.");
 cvar_t r_raytrace_strength = CVARFD("r_raytrace_strength", "0.42", CVAR_NOSAVE|CVAR_NOTFROMSERVER, "Material reflection amount; 0 leaves just GI or volume when enabled, 1 is the deliberately exaggerated mirror room.");
 // FTESurf Patch 2603: optional indirect diffuse and single-scattered light.
 cvar_t r_raytrace_gi = CVARFD("r_raytrace_gi", "0", CVAR_NOSAVE|CVAR_NOTFROMSERVER, "Extra diffuse colour bounce from the lit static world. 0 off to 2 strong. Requires r_raytrace.");

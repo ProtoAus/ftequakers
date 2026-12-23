@@ -1,5 +1,180 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2662 — Bomb Surf: you must be looking at the bomb when you click (game only)
+
+**Problem.** Lex, 23 Dec: a swing should only meet the bomb if you look into the half circle it comes from at the start of the swing. "Currently you can look away and swing, it's a bit too easy."
+
+**Cause.** The swing's reach is a ball round the chest. The one facing test ran at contact, on the view at that moment, and never for the player the bomb had landed on, so a click made facing away still hit it.
+
+**Change.** Stick_Press keeps the click's own view (stick_wlook). Bomb_FaceWay finds the bomb from the chest as that player's screen drew it at the click; closer than 60 units it steps back along the flight, so a bomb already on top of you is judged by the way it came in. Bomb_InFront (sh_defs.qc, both sides): the yaw half circle, or the half space ahead when looking steeply; a bomb within 24 units level with you always counts. The client leaves a margin of 4 units + 4%, so it never shows a hit the server refuses. Serves are exempt. Bots turn to within 80 degrees and get the same test. The hitbox display says "behind you at the click".
+
+**Verified.** A delay proxy at 16, 120 and 350 ms: 11 of 11 well-timed clicks aimed 0 to 80 degrees off the bomb hit and 5 of 5 at 100 or 180 were refused for it (two more, at 120 ms, came 0.6 s early and missed on time). No hit was shown that the server then refused. The old server gave the same 100 and 180 degree clicks as hits. Bots still rally. fteqcc 0 warnings.
+
+**Residuals.** Rig swings only.
+
+## Patch 2661 — Bats, sticks and lance in third person, one whoosh a swing, the ball hand's scoop, sticks that stay on the map (game only)
+
+**Problem.** Lex, 23 Dec: the stance holds the bat too high; a queued attack in third person plays its sound twice and cuts the swing short; the bat resting on the shoulder clips the chest, more when leaning; the hand should dip and scoop up a ball; a tossed ball glows at once; the map sticks' light should shine upwards and a dropped stick must be there for someone else; a swing looking up or down covers "a fraction of a circle".
+
+**Cause.**
+- Swing: Stick_Frame added the view's pitch to the shaft's at every yaw, so a pitched swing was a narrow cone rather than a tilted circle.
+- Sound: the server frees a queued press at 0.69 s of commands, the client draws it at 0.72 s. First person adopted such a swing; third person never ran that code, so the server's swing played and the client then predicted it again.
+- Rest: the pose was set in the look's axes, while the chest under it leans and turns with the spine.
+- Sticks: one dropped over a drop or inside a kill or teleport trigger fell out of reach.
+
+**Change.**
+- sh_defs.qc Stick_Tip turns the shaft and hands about the sideways axis by the view's pitch, for all three weapons, on the server too. The rest and wind-up keys sit lower.
+- WP_SwingInputFrame adopts an undrawn server swing in every view, and holds a queued press back until the client draws its swing.
+- RM_REST_HAND and RM_RestAngles are laid on the chest bone (RM_SwingGrip), one weight per shoulder, blended.
+- Battle_PickAge: a new ball dips the hand (0.2 s), then scoops it up from under the middle of the screen (0.44 s), in both views.
+- Battle_DrawToss glows once the ball is hit or has fallen below the swing's window.
+- Battle_Spotlight is a cone from the floor up. Battle_StickLands tests the column under a dropped stick; a lost one goes back to its holder's last standing place.
+
+**Verified.** Seven queued presses and a mash in third person: 19 swings gave 20 whooshes at 4 ms of ping and 24 at 16 ms in the old build, 5 of its drawn swings taken back; now 19 at 4, 16, 120 and 300 ms, and with the stick, the lance, right clicks and in first person at 16 ms. Holds, taps and tosses as in P2659, none taken back at 350 ms. A stick let go over the river: the old build left it inside the trigger at the bottom; now it came back and the other player took it. One dropped on the spawn floor stayed there and was taken. Screenshots: all three weapons at -45, 0 and 45 degrees in both views, the rest from three sides at five pitches and running, ducked and falling, the scoop, the glow, the light. tools/stick_curve.py checks shaft speed and helmet clearance at five pitches. fteqcc 0 warnings.
+
+**Residuals.** Stills and counts, not a person's eye on the motion. The shoulder rest was not shot while surfing a ramp. First person's resting pose is unchanged.
+
+## Patch 2660 — Bomb Surf: a swing window that shrinks with each hit, fair at 350 ms (game only)
+
+**Problem.** Lex, 23 Dec: the timing for the swings should get tighter with every hit, until about ten, when it has to be perfect, and a parried fireball should halve it. "This only really works if we actually correctly support people with 350ping with jitter." Also: no warm-up, out-until-next-round or other centre white text in both modes.
+
+**Cause.** The old window was one fixed grace, judged at the server's own time with the reader's ping taken off, so jitter moved it by up to its own size. The client drew the bomb by CSQC `time`, which steps with the packets.
+
+**Change.** sh_defs.qc Bomb_Timing(hits, fire, grace), used by both sides, gives the earliest and latest click around the landing: 0.38 s before to grace + 0.05 s after at the serve, 0.30-0.20 s before from the tenth hit, half that width about its middle on fire. ENTWIRE_BOMB3 (23) adds the server's time, the landing time and the reader's measured delay to BOMB2. The client keeps a smooth bomb clock from it (Bomb_Clock), and a click reports the moment it showed (sview slot 0). The server checks that moment against the ping (Bomb_Off) and rewinds the swinger's chest to it. The blast waits for a click still on its way (Bomb_Pending, at most BOMB_HEAR 0.45 s). The client draws the bomb relative to where you were at that moment (Bomb_ToMe) and shows a hit only when the same window holds with 10 ms to spare. The incoming bar runs on time and marks the window.
+
+**Verified.** Dedicated server and clients through a UDP delay proxy, 56 swings, first click of each trial: at ten hits a click counted from 0.20 to about 0.34 s before contact, both at 20 ms and at 350 ms + 100 ms jitter; on fire 0.23 to about 0.32. (A swing's own sweep is why the early end passes 0.30.) At the serve up to 0.40 s before and 0.14 s after, at 350 ms + 60 ms jitter + 1% loss. No hit was shown and then refused; two were shown a little late, at the early edge. fteqcc 0 warnings.
+
+**Residuals.** Rig swings only: no full lobby and no real 350 ms player yet.
+
+## Patch 2659 — Bat, stick, lance and ball: animations, one swing a press, loose props (game only)
+
+**Problem.** Lex, 23 Dec: the first-person swing goes half way across and twists at the wrist; the toss is a plain up and down and the next ball pops in; the ball sits in the hand, low and stiff; the bat should rest by the neck; sway hits a cap in quick flicks and the bat flickers above 3000 u/s; hitbox display full of gaps; held attack double-sounds or restarts; swings should hit physics props; balls should glow only in the air; two xdre4m jail doors should go; Settings > Controls is redundant.
+
+**Cause.** The first-person swing reused the third-person hand path. Held attack: the server ran its cooldown on packets and the client on its own clock, so they disagreed on each repeat and the client's swing was taken back. The hitbox display drew only the samples that arrived as events. Sway was a hard clamp, and the third-person lag reset itself on a 64-unit step, which 3000+ u/s passes between frames.
+
+**Change.** cl_weapon.qc Stick_ViewKey: view-space keys for all three weapons in both directions, with the contact part on the server's own swing line. WP_Motion and RM_SwingLag are stiffer springs with a soft limit. Stick_Press (sv_stick.qc) runs once per movement command and takes one swing per press, wp_used mirrors it, and a client that missed a server swing adopts it. HB_EV_STEP (75) sends the inputs of each sweep step, so the client redraws the same samples; neighbouring slabs share a normal. Battle_HandLift is the ball hand's one clock for both views. sv_props.qc: prop_physics* become knockable bodies in local games and Battle/Bomb Surf, back each round: a box of the model's bounds, its corner contacts solved together in six passes, at rest once it has hardly moved for 0.4 s. Ranked lobbies keep them still, since they are solid to a run. SV_BattleDropDoor removes *9 and *10 on xdre4m. m_settings.qc drops Controls; its rows are on General.
+
+**Verified.** Battle at 20 ms and at 350 ms + 100 ms jitter: a hold is 1 swing, 4 taps 4, 1.6 s of spam 3, none taken back, and client and server counts equal (old build: a hold 5, 2 taken back). At 3700 u/s no sway axis reverses in either view (old: up to 4 per axis). Peak gun sway 1.36-1.39 where the old clamp held it at 0.57. The turtle on xdre4m knocked by the bat both ways, the stick and the lance, at rest about 2 s later, and back next round. Screenshots of all three weapons' swings both ways, the toss, the rest pose, the hitbox sheets and the settings pages. fteqcc 0 warnings.
+
+**Residuals.** Stills and traces, not a person's eye on the motion. Settings change with the next client release.
+
+## Patch 2658 — OpenGL's full water reflection keeps the coast and the sky
+
+**Problem.** With `hl2_water 2` on OpenGL the open sea on ahop_coast (90 s into the replay) reflects black where Vulkan reflects sky.
+
+**Cause.** Patch 287's `r_portalareas` (1 in default.cfg) recalculates the visible areas from the nested view's eye. That is right for a door, but GLR_DrawPortal did it for water mirrors as well, whose eye is under the water. There it stood in area 22, below the sea floor, and the coast is area 21: the reflection kept 149 world faces and no sky, against 992 and 342 on Vulkan, which has always done this for doors only.
+
+**Change.** gl_rmain.c: only a door's view (`capturekind` 0) recalculates its areas; a water or glass capture keeps the outer view's.
+
+**Verified.** Linux, RTX 2080 SUPER, 1920x1080, the same paused replay before and after: the open water goes from 9,21,23 to sky colour as on Vulkan, and the 30 s and 60 s views change no more than two runs differ. Cost at one sea view: 1.69 ms a frame against 1.67 before, inside the spread between runs. Not checked: doors with water in view (the door's path is unchanged by reading).
+
+## Patch 2657 — r_latewarp 1 on Vulkan
+
+**Problem.** LateWarp (Patch 1914) turns the finished picture to the newest mouse position just before it is shown, on OpenGL only.
+
+**Change.** vk_init.c: from the frame's first 2D to the composite, a HUD layer with coverage alpha stands in for the window (`vk.window`), and the main view's finished picture goes to a scene target. Both are warped onto the backbuffer just before its submit. latewarp.glsl is rewritten for Vulkan with GL's maths; its parameters travel as vertex colour. The gates, the journal and the `.view` header are the shared r_latewarp.c, unchanged, with GL's order: the mode is latched before CSQC writes a run's header. `r_latewarp 2` (the presenter) stays OpenGL only and acts as 1 on Vulkan. gl_vidnt.c hooks up the late mouse read for Vulkan on Windows.
+
+**Verified.** Linux, RTX 2080 SUPER, 1920x1080, 4x MSAA. Turned by 6 degrees yaw and 2 pitch by the warp against the camera really turned there: mean difference 6.76 on Vulkan and 6.93 on OpenGL, 60.2 unwarped (a chain-link fence, so the resampling shows). On but not turned equals off within noise (0.09). Across `vid_restart`, with and without the submit thread, together with DLSS and Reflex: no errors, same picture. Cost at one sea view, on and off alternated three times: 1.41 and 1.38 ms a frame, inside the spread between runs. Windows: compiled, not run. Not checked: a recorded run on Vulkan, the validation layers (not installed here).
+
+## Patch 2656 — Less input lag on Vulkan: a frame queue limit and NVIDIA Reflex
+
+**Problem.** With no FPS cap, Vulkan read the mouse and then waited for the graphics card, so finished frames queued up with old input in them. OpenGL has limited that queue since Patch 2234; Vulkan did not.
+
+**Change.** vk_lowlatency.inc: each frame's last submit raises a timeline semaphore, and the next frame waits for it before reading time and input (`sys_framepacing_uncapped`, default 1, now covers Vulkan). `vk_reflex` 1 or 2 (default 0, saved) lets the NVIDIA driver choose the moment instead (VK_NV_low_latency2, with VK_KHR_present_id). `vk_reflex_stats` prints the waits and the driver's own figures. Neither reads, changes or delays input. Without Vulkan 1.2 both stay off.
+
+**Verified.** Linux, RTX 2080 SUPER, one fixed view of ahop_coast at 1920x1080, 4x MSAA, uncapped. Limited by the card (`r_renderscale 2`), the limit off and on alternated three times, then again in the other order: input to shown 8.1 and 6.9 ms off, 5.6 and 5.5 on, at the same average (1.97/2.03 and 1.83/1.84 ms a frame) and 1% lows (238/240 and 277/316 fps). At normal scale there is no queue and both measure the same (2.5-2.7 ms). Reflex, one reading: 8.3 ms where the limit had 7.7 and neither 11.6. Live toggles, `vid_restart` and `vk_submissionthread 0`: no timeouts, no Vulkan errors. Windows: compiled, not run.
+
+## Patch 2655 — Optional DLSS on Vulkan, with the player's own files
+
+**Problem.** Lex wants DLSS as a tech demo for people who bring their own DLL.
+
+**Change.** `vk_dlss` (default 0, saved): 1 Quality, 2 DLAA, 3 Balanced, 4 Performance, 5 Ultra Performance, on the main view. The engine loads a small companion library (source and build scripts in tools/dlss) and NVIDIA's runtime from a `dlss` folder beside the executable, and only from there or from two absolute command-line paths. No NVIDIA file is in the repository. It needs an RTX card and `vid_multisample 0`; motion vectors follow the camera only, so moving players and props have none. If it cannot run, the console says why once.
+
+**Verified.** Linux, RTX 2080 SUPER, driver 620.85.02, runtime 310.9.16: all five modes on ahop_coast at 1920x1080 from 640x360 to 1920x1080, edges anti-aliased, HUD at full size. Without the folder, and with 4x MSAA, the normal picture and the reason. On this card in a light view it costs more than it saves: 1.33 ms a frame off, 3.15 Quality, 3.78 Performance. Windows: the engine compiles; the companion and DLSS itself were not run there.
+
+## Patch 2654 — Screen-space water that reflects the shore and the sky
+
+**Problem.** `hl2_water 5`, the reflection that needs no second view of the map, drew most open water as a flat dark sheet.
+
+**Change.** water.glsl and vmt/water.template: the reflected ray is the one the full mirror would show at that rippled point, followed in up to 32 even screen steps of at least 4 pixels and 5 halvings, passing behind nearer objects. Water under 2% reflective (looked down into) is not searched. Sky counts as a hit. A ray that leaves the screen fades to the map's baked cubemap, or to the water's fog colour without one (mat_vmt.c asks for the cubemap). The built-in Vulkan and GL programs are regenerated.
+
+**Verified.** Linux, RTX 2080 SUPER, 1920x1080, ahop_coast at 30, 60 and 90 s, mean difference from the full mirror over the water, old and new: OpenGL 64.5/88.6/25.0 to 8.2/12.9/12.0, Vulkan 67.7/91.1/37.4 to 8.4/12.2/14.9. Graphics card time at one sea view: Vulkan 1.22 ms (old mode 5 1.11, full mirror 1.01), OpenGL 1.75 (1.77, 0.70), so here the mirror is still the cheaper one. Still missing by design: anything off the screen or hidden behind something nearer.
+
+## Patch 2653 — Battle and Bomb Surf at twice the frame rate with a full lobby (game only)
+
+**Problem.** Lex, 23 Dec: audit the Battle/Bomb Surf maps' performance; is greatriver v4's water, put on every side of its volumes, reflecting and refracting more than it should? With 24 players a frame took 5.96 ms. Bomb Surf also stalled 12-15 ms about once a second.
+
+**Cause.** Not the water: all 142 water surfaces (33 planes) share one reflection and one refraction, 0.1-0.4 ms a frame at 1920x1200 and up to about 0.8 ms at the widest view. 7 of the 29 water pieces are full boxes; a test copy without their 70 extra faces was no faster (1.79 against 1.62 ms, inside the spread of repeats). v4 has no visibility data, but the world is only 0.1-0.4 ms of GPU. The time went to baseballs: each one held, thrown or hit was 216 QC polygons rebuilt every frame. The stall: Bomb_GlowPass always gave its view a depth texture, while the main view uses a depth renderbuffer unless r_scenedepth, r_latewarp, r_taa, r_speedblur or r_raytrace needs the texture. Both go through fbo_gameview, which GLBE_FBO_Update destroys and rebuilds at each change of depth kind: twice a frame.
+
+**Change.** cl_battle.qc Battle_BallModel draws those balls as baseball.iqm, the resting ball's model, through one reused entity. cl_bomb.qc: Bomb_Glow is one 14-vertex fan (was 12 polygons); Bomb_GlowPass takes the main view's depth kind (Bomb_GlowDepthTex; Vulkan keeps the texture), is skipped with the bomb off screen, and draws its wings at the bomb's own beat.
+
+**Verified.** RTX 2080 SUPER, GL, 1920x1200, 24 players on v4. Balls, old and new alternated three times in one run from one view: 6.06/5.93/5.88 ms against 2.85/2.86/2.83. Glow, the depth kind switched within one run: 12.4-15.2 ms worst frame in the seconds it drew mismatched, 3.4-4.2 matched, no stall either way under r_latewarp 1 or r_taa 1. Screenshots: glow on, off, old and new; GL and Vulkan, both modes. fteqcc 0 warnings.
+
+**Residuals.** An engine that kept one framebuffer per depth kind would need no matching in QC. Stalls were seen only on NVIDIA GL; AMD and Intel are not measured.
+
+## Patch 2652 — The robot's own arms and hands in first person (game only)
+
+**Problem.** Lex, 23 Dec: do the first-person hands follow your body's colour? They also look small, not as chunky as the robot's own. They were drawn gloves; only the sleeve took the team colour in Battle/Bomb Surf, and it was grey elsewhere.
+
+**Change.** cl_weapon.qc Stick_RobotArm draws ragman.iqm with an absolute skeleton in which every bone but that arm's is zeroed, at 0.72, in the view (RF_VIEWMODEL), with the viewed player's colormap, side light and paint. The hand is a second entity, so the white glove takes no side tint. The drawn glove stays for a client without the model. With cl_viewweapon_left the ball moves to the right hand, since each arm has one skeleton.
+
+**Verified.** Screenshots: Red and Blue, swing at several ages, toss, fov 110, left-handed, two hands on the bat in Bomb Surf, a normal surf map with a colour change, the fallback glove; Vulkan in Battle and Bomb Surf. fteqcc 0 warnings.
+
+**Residuals.** Not looked at: the lance, the dizzy lap in first person, a Beta House body.
+
+## Patch 2651 — A second map, votes and !maps on the Battle and Bomb Surf lobbies (game only)
+
+**Problem.** Lex, 23 Dec: add surf_greatriver_xdre4m to Battle Surf and Bomb Surf, let each map play for about an hour, allow RTV and nominate as in the normal mode. P2528 had left one map in lobby_maps, and sv_lobby.qc runs no clock or vote on a list of one. With votes on, P2638's !maps would also have let one player take the only Battle lobby to an ordinary surf map.
+
+**Change.** lobby11.cfg and lobby12.cfg list both maps (lobby_cycle 3600 as before), lobby.cfg's lobby_battle_maps too. sv_entities.qc SV_GreatriverMap: P2599's switch rules and P2604's dispenser cover xdre4m, which has six grenade makers (deagle1-6, temp1-6, weapon and weapon2-6) where xtreme_v4 has one; Battle_DispenseBall takes any of them. sv_mapmenu.qc Maps_Battle: on an sv_battle lobby, !maps lists and accepts only maps that play the mode, and a full name that doesn't gets a line saying so.
+
+**Verified.** Dedicated server with the lobbies' own cfgs plus a joined client, both modes: !nextmap, !timeleft, !maps (two rows), !map surf_kitsune refused with the reason, !nominate, !rtv (change after 10 s), the end vote and its extra hour. With the clock cut short and nobody voting, each lobby went to xdre4m and back to xtreme_v4 by itself.
+On xdre4m, all six dispenser switches drop one ball each by F, swing and baseball; jail switches by F and swing. ARM spawns of the staged files over the live game: both maps in both modes, Trick Surf and a race map clean. fteqcc 0 warnings; csprogs byte-identical to the live one. Not checked: whether the two sides start fairly on xdre4m, the map's own touch trigger on five of the dispensers (this game presses buttons by F, bat or ball only), a full lobby.
+
+## Patch 2650 — Ray tracing on any server (OpenGL client engine)
+
+**Problem.** Lex, 23 Dec: ray tracing was tried on stream and "not much happened"; then "why can't it work on lobbies? that seems silly requirement, allow it to work". P2589 traced only a replay or a loopback game, and nothing on screen said so: on a lobby the Settings row changed and the picture didn't. Replays watched from a lobby were refused too, by the same test (read, not run).
+
+**Change.** gl_rmain.c GLR_RenderView drops the loopback test from both the start and the release of the pass; any active connection will do. The rays only meet the map's own static triangles, so a reflection can't show a player, a door or anything else the server sent. Still OpenGL only, main view only, off at each start (CVAR_NOSAVE, CVAR_NOTFROMSERVER). r_raytrace's description and the menu row's text say what it costs instead of where it works.
+
+**Verified.** Linux, RTX 2080 SUPER, 1920x1080, 4x MSAA, a client joined over UDP to a dedicated server on surf_greatriver_xtreme_v4. The 0.2.5 client: On and Extra changed no more than two Off shots differ (about 1% of pixels by more than 8/255), no scene built. This build: 48,427 triangles built, On changed 8.5% and Extra 29.0% against 1.0% between two Off shots; the pillars reflect in the floor. With it on, a changelevel rebuilt the scene for the new map and a disconnect was clean. Cost, 0.2.5 client on local maps, Off / On / Extra fps: greatriver 406 / 16 / 7, xmasjungle 190 / 19 / 10, boreas_css 549 / 103 / 32, spectra 957 / 63 / 15. Not checked: Windows, other GPUs, a full lobby. Vulkan still has no ray tracing.
+
+## Patch 2649 — Battle and Bomb Surf's Red team is a reddish orange (game only)
+
+**Problem.** Lex, 23 Dec, on the orange Red team: "make it slightly redish and make it say red" (the name went back in P2646).
+
+**Change.** cl_battledefs.qc: Battle_Ink's red is '1 0.4 0.2' and Battle_BodyLight warms Red bodies with .colormod '1.15 0.66 0.7' over the orange and yellow colormap rows, because R_FetchPlayerColour's reds stop at 127 0 0, the dark red P2632 replaced. The tint is taken off again when the entity's colormap is no longer Red's. The first-person legs copy it, and sv_battle.qc's chat ink is ^xf63.
+
+**Verified.** surf_greatriver_xtreme_v4, one client and a bot, the old and two new tints side by side: body at 130 and 65 units, kill feed, win banner, killcam, own body, gloves and team menu; a player switching Red to Blue loses the tint. fteqcc 0 warnings, qcframes clean. OpenGL only; Vulkan and Bomb Surf were not run.
+
+## Patch 2648 — Load Vulkan glow, smoke, wireframe and finish pipelines before surfing
+
+**Problem.** A first look at water could build three versions of the same glow in one frame (25.92 ms on surf_hallow). On surf_happyhands the smoke programs weren't registered until after the warm-up, and the first additive animated sign took 55.46 ms to compile. Wireframe materials and a player skin could first draw near the finish.
+
+**Change.** Use the map's sun and fire entities, water targets and winding to predict glow draws. Include fire and smoke in captures, additive animated materials, the scene skin and the fixed-function substitutes for wireframe world, brush and model materials. Client QC registers only the smoke shaders the map needs before Vulkan scans its materials. Particle definitions and repair still run as before. No map-specific selectors or changes to the loading budget, display policy or OpenGL. A sanitizer run also caught a leaked queue in the fatal device-loss test: free it before reporting the error, keeping the program name for the diagnostic.
+
+**Verified.** Linux NVIDIA, nested Wayland, fresh caches per run, 1280×720, 4x MSAA, water, fog enabled, shadows off. Normal-speed replays with pipeline keys logged: surf_olivia 3 in-play builds to 0, surf_hallow 3 to 0, surf_tendies 1 to 0, surf_happyhands 8 to 0. All 15 keys appeared as warm hits. Olivia's worst frame fell from 25.98 to 12.34 ms. On Happyhands the queue grew from 296 to 312, with zero failures. The last run peaked at 11.41 ms vs 58.51 before. On surf_anomaly the wireframe prop added one job (78 to 79), replacing a 32.16 ms build with a warm hit. A separate 21.01 ms frame spent 17.58 ms on the local server. Intermittent waits for a swapchain image remain: earlier patched runs had a 415.52 ms frame on Happyhands and a 74.69 ms frame on Hallow. No general frame-time guarantee. Native build and 20 Vulkan tests passed.
+
+## Patch 2647 — A chapter's spray can needs a medal on every level of it (surfd + menu wording; game only)
+
+**Problem.** Lex, 22 Dec: "give the spraycans based on story completion, everyone has them all I think?" The live count that day (read only): 45 accounts, 10 with any extra can, 3 with all 11. Nobody got them for free, but a can came when its chapter OPENED (a trophy total from earlier chapters), so one could be held without playing any of its levels. Lex, 23 Dec: "bronze on each is enough to get the can on the chapter".
+
+**Change.** surfd.py _story_calc lists, per chapter, the levels that ask a medal (`need`): the ones that count toward the bars (timed, a live challenge, inside their dates), less unlisted ones, since the player cannot see those. inventory.chapter_rewards grants a spray can when the player has any medal on all of them. The chapter's own trophy gate no longer matters for a can. An empty `need` (missing or untimed catalogue) grants nothing. Unchanged: stick and bat (first Story medal). Beta House was left alone at first, see the follow-up. grant_progress still only adds, so every can already granted stays, and adding a map to a chapter only affects players without its can. Menu: the chapter row reads "Green can: medals on 3 of 5", the inventory "Finish Story chapter 2"; the level info gained an unlisted field so the count matches the server's.
+
+**Verified.** test_inventory 38 and test_story 59 pass; with the old rule put back, the three tests that state the new one fail. The other suites give the same results as main (the two-thread migration check in test_helped/test_pad/test_segs fails now and then on both). fteqcc 0 warnings. The Story page against tools/story_fixture.py, looked at: Green 5 of 5 and 4 of 5, Mint 3 of 4, Sky 1 of 4, equal to counts worked out from the server's reply, with a "coming soon" and a "no zones yet" level left out. Not looked at: the catalogue editor's text, a dated or unlisted level.
+
+**Follow-up, 23 Dec.** Lex wanted Beta House under the same rule, so chapter 8 now asks a medal on each of its levels too; only the stick and bat keep "first Story medal". Looked at on the Story page: "Beta House: medals on 5 of 5" on a locked chapter, equal to the server's reply, and a chapter with no levels shows only its reward's name (the first push would have said "medals on 0 of 0"). Events 4 offers one level today, so one medal earns Peach until more of its maps are named and zoned.
+
+**Not covered.** The old menus say "Story chapter 2" and stay correct enough. The medal reply still only announces a chapter opening, not a can.
+
+## Patch 2646 — Battle and Bomb Surf teams are called Red and Blue again (game only)
+
+**Problem.** P2632 gave the BTL_RED side bright orange colours, as Lex's list asked, and also renamed it Orange. Lex, 23 Dec: "na, just red/blue".
+
+**Change.** cl_battle.qc and sv_battle.qc only: the team menu, the scoreboard header and its Join button, the win banner, the round and join lines and `battle status` say Red. The body colours, the HUD ink and the chat ink are P2632's; `!red`, `!blue` and `team orange` still work.
+
+**Verified.** One client and a bot on surf_greatriver_xtreme_v4: team menu, scoreboard, win banner, second round and the chat lines read back Red / Blue. fteqcc 0 warnings, qcframes clean. Bomb Surf uses the same strings and was not run separately.
+
 ## Patch 2645 — CS:GO skin changes and knife re-equips without a stall; GPU audit of the hands (client QC only)
 
 **Problem.** Lex, 22 Dec: "the game has poor performance with many of the hands/arm skins/scout/knife/hand models". P2639 showed their per-frame QC is ~30 us at most; the GPU side and first-use hitches were unmeasured. Measured (0.2.5 client, dedicated socket, surf_beginner spawn view, RTX 2080 Super, 1920x1200, r_budget_dump GPU timestamps, two rounds, the second in reverse): GL no MSAA, GPU per frame 0.470 ms with no viewmodel; CS:S knife +0.040, butterfly bare arms +0.030, + sporty gloves +0.040, + balkan sleeve +0.050, + Crimson Web / Fade / Doppler on knife and gloves +0.060 / +0.070 / +0.060, CS:GO USP-S +0.040, SSG 08 +0.050 (zoomed +0.070), CS:S Scout +0.040 (zoomed +0.040); round-to-round spread <= 0.010. MSAA 4: 0.550 base, at most +0.085 (painted set). Vulkan (wlvk): r_budget has no GPU figures on this driver ("gpu n/a"); its CPU-bound frame went 0.65 -> 1.04-1.13 ms with the painted knife and the SSG 08. Textures: CS:GO-standard BC1/BC3 with mips, 2048^2 at most (5.3 MB); all tested loadouts together raise r_imagelist's total from 145.7 to 226.1 MB. Nothing on the GPU approaches 0.3 ms at 1920x1200 here. The hitches did: first equips (butterfly 85-92 ms, USP-S 58-66, SSG 08 88-107, model + textures + 3-6 shader compiles), a kit's first use (26-39 ms, 2-4 compiles), and, with no compile or upload, switching back to a skin already shown (11.3 ms) or taking the knife out again (16.6-17.3 ms): r_spikes 2 put them in PK_Has, an fopen per kit texture (~17 per skin build) every time a skin was built.
@@ -3996,6 +4171,24 @@ Verified on Linux: fresh 4× map smoke on Canals and Pantheon, a live Vulkan por
 - Quake II protocol name, server silent: no q2e probe in 30 s. With 1, and unpatched: the probe from about 16 s.
 - The server's `stuffcmd` of `cl_q2e_enable 1`, `set`, `seta` and `toggle` each print "Server tried setting cl_q2e_enable cvar". The value stays 0, and a stuffed `connect q2e://` is refused.
 - Client and server build clean, with the base's warning counts (86 and 51) and none in the changed lines.
+
+## Patch 2213 — Momentum imports share one request budget and pause together (surfd + tools; with Patches 2208 and 2209)
+
+**Problem.** The importers paced themselves separately, so one could keep asking Momentum's API while another had just been told to slow down. Idle boards were re-asked in rotation with nobody looking at them, and a finished player import walked the whole history again.
+
+**Change.** P2208: momfetch.py api_exchange puts momwatch, mapwatch and mapnew behind one lock and one state file (data/.momentum-api.json): 10 board attempts per 15 minutes, and a 429 or 503 pauses all three for at least an hour, longer after repeats or a longer Retry-After. P2209: linked accounts' own records come first; a finished import is rechecked weekly from its newest page only (momprofiles.scan_mode, additive), and boards are asked for only when a lobby, a web view in the last 24 hours or Fetch wants them. P2213: every wait is held to a day, and an unreadable state file becomes one recorded day's pause instead of a permanent one.
+
+**Verified.** Live in surfd since 6 Dec 2026 (gen2208, gen2209, gen2212); the source only reached main on 23 Dec. momwatch.py, momprofile.py, momfetch.py and mapnew.py on main are byte-identical to the live runtime's. On 22 Dec a 429 at about 16:21 UTC paused every tick until 17:28, with no refusal in the 77 ticks after it. momwatch, momprofile, fetchq, momrate, mapwatch, mapnew, accounts, momboards, momgrab, momrequest and mombhop_hl1 suites pass offline; test_mompriority fails the same way with and without this change.
+
+**Not covered.** main's mapwatch.py also has P1600's host holds, which the server's held copy does not. That combination passes its suite and has not run live.
+
+## Patch 2212 — Game board rows name only public ids (surfd only)
+
+**Problem.** /api/board sent each row's stored player id to the game. For an account that is its SteamID64, which is public; for a run from an install with no account it was the install's guid, which is never meant to be published. A run with a blank name was also stored under that guid.
+
+**Change.** surfd.py board_player lets a SteamID64 through and sends "" for anything else; an older row whose name is its own id reads "player". submit_run stores a blank name as "player". Counts, order, pictures, profile links and the own-row mark of linked players are unchanged.
+
+**Verified.** Live in surfd since 6 Dec 2026 (gen2212); the source reached main on 23 Dec, with board_player identical to the live copy. That day three live boards (18 rows) carried SteamID64s only and no guid anywhere in the reply. test_boardids passes, and fails on the code before it. Every other surfd suite gives the same result with and without the change, apart from the two-thread migration check in test_segs that fails now and then (see Patch 2647).
 
 ## Patch 2207 — Skies no longer go missing a few maps into a session
 

@@ -395,34 +395,82 @@ void main (void)
 	//at the horizon; full Fresnel replacement is reserved for live reflection.
 	fres *= 0.65;
 #elif defined(SCREEN) && defined(DEPTH)
-	// FTESurf Patch 1020: no reflection render -- march the reflected ray through the view's depth copy, steps
-	// growing from 4 units; a hit samples the colour copy, a ray that leaves the screen or finds nothing the fog colour.
+	// FTESurf Patch 1020: no reflection render -- find the reflection in the view's own copy.
+	// FTESurf Patch 2654: the ray is the one mode 2's mirror view has at this pixel's rippled coordinate (lstc - n*...),
+	// not a bounce off the bumped normal, so both modes ripple alike. The view ray and 1/distance are affine on screen
+	// across the plane. (uv, 1/distance) along the ray is a straight segment on screen, out to infinity: walk it in even
+	// pixels to the screen's edge, bisect the first step behind something, and go on when that was only a foreground
+	// object. Sky needs no hit. What the screen does not show comes from the baked cubemap, else the fog colour.
+	// A step is at least 4 pixels, and water under 2% reflective (looked down into) is not walked at all.
 	{
-		vec3 rd = reflect(-viewdir, worldnormal);
 		vec3 up = normalize(norm);
-		rd = normalize(rd + up * max(0.0, 0.05 - dot(rd, up)));	// a bumped normal never aims it under the plane
-		vec3 rp = wpos;
-		float rs = 4.0;
-		vec2 huv = vec2(-1.0);
-		for (int ri = 0; ri < 24; ri++)
+		vec2 off = clamp(stc - n.st * float(STRENGTH_REFL) * float(r_glsl_turbscale_reflect) * distortion, 0.0, 1.0) - stc;
+		vec3 vray = -eye * invs;	// eye to surface, forward distance 1
+		vec2 rk = off * dstc / max(dstc * dstc, vec2(1e-12));
+		vec3 rturn = dFdx(vray) * rk.x + dFdy(vray) * rk.y;
+		float drop = -dot(off, invgrad);
+		float keep = drop > 0.75 * invs ? 0.75 * invs / drop : 1.0;	// never over the plane's horizon
+		vray += rturn * keep;
+		vec3 rd = reflect(vray, up);
+		vec4 c0 = m_projection * (m_view * vec4(wpos + eye + vray / (invs - drop * keep), 1.0));
+		vec4 c1 = m_projection * (m_view * vec4(rd, 0.0));
+		bool away = c1.w > 1e-4;
+		if (!away)	// towards the eye: stop a unit before its plane
+			c1 = c0 + c1 * ((c0.w - 1.0) / max(-c1.w, 1e-4));
+		vec3 ra = vec3(c0.xy / c0.w * 0.5 + 0.5, 1.0 / c0.w);
+		vec3 rb = vec3(c1.xy / c1.w * 0.5 + 0.5, away ? 0.0 : 1.0 / c1.w) - ra;
+		vec2 rlim = (step(vec2(0.0), rb.xy) - ra.xy) / (abs(rb.xy) + 1e-9) * sign(rb.xy);
+		float smax = 1.0;
+		if (rb.x != 0.0) smax = min(smax, rlim.x);
+		if (rb.y != 0.0) smax = min(smax, rlim.y);
+		float slast = 0.0, conf = 0.0;
+		vec2 huv = stc;
+		bool behind = false;
+		vec2 rpix = rb.xy * smax / max(abs(dstc), vec2(1e-6));
+		float rsteps = clamp(ceil(length(rpix) / 4.0), 4.0, 32.0);
+		if (smax > 0.0 && fres > 0.02)
+		for (int ri = 1; ri <= 32; ri++)
 		{
-			rp += rd * rs;
-			rs *= 1.35;
-			vec4 rc4 = m_projection * (m_view * vec4(rp, 1.0));
-			if (rc4.w <= 1.0)
+			if (float(ri) > rsteps)
 				break;
-			vec2 ruv = rc4.xy / rc4.w * 0.5 + 0.5;
-			if (ruv.x < 0.0 || ruv.y < 0.0 || ruv.x > 1.0 || ruv.y > 1.0)
-				break;
-			float sd = eyeDepth(texture2D(s_refractdepth, ruv).r);
-			if (rc4.w > sd + 0.5)
+			float sn = smax * float(ri) / rsteps;
+			vec3 rp = ra + rb * sn;
+			bool bh = rp.z * eyeDepth(texture2D(s_refractdepth, rp.xy).r) < 0.999;
+			if (bh && !behind)
 			{
-				if (rc4.w - sd < rs * 2.0)
-					huv = ruv;
-				break;
+				float lo = slast, hi = sn;
+				for (int rj = 0; rj < 5; rj++)
+				{
+					float mid = (lo + hi) * 0.5;
+					vec3 mp = ra + rb * mid;
+					if (mp.z * eyeDepth(texture2D(s_refractdepth, mp.xy).r) < 0.999)
+						hi = mid;
+					else
+						lo = mid;
+				}
+				rp = ra + rb * hi;
+				float hz = texture2D(s_refractdepth, rp.xy).r;
+				float rw = 1.0 / max(rp.z, 1e-6);
+				if (hz >= 0.99999 || rw - eyeDepth(hz) < 16.0 + 0.05 * rw)
+				{
+					huv = rp.xy;
+					conf = 1.0;
+					break;
+				}
 			}
+			behind = bh;
+			slast = sn;
 		}
-		refl = (huv.x >= 0.0 ? texture2D(s_refract, huv).rgb : vec3(FOGTINT)) * vec3(TINT_REFL);
+		vec2 hedge = min(huv, 1.0 - huv);
+		conf *= clamp(min(hedge.x, hedge.y) * 16.0, 0.0, 1.0) * clamp((fres - 0.02) * 50.0, 0.0, 1.0);
+		vec3 miss = vec3(FOGTINT);
+#ifdef REFLECTCUBEMASK
+		// A map without baked cubemaps binds a black one: all of its smallest mip is 0.
+		if (conf < 1.0 && dot(textureCube(s_reflectcube, vec3(0.0, 0.0, 1.0), 16.0).rgb + textureCube(s_reflectcube, vec3(1.0, 0.0, 0.0), 16.0).rgb +
+				textureCube(s_reflectcube, vec3(0.0, -1.0, 0.0), 16.0).rgb, vec3(1.0)) > 0.0)
+			miss = textureCube(s_reflectcube, rd).rgb;
+#endif
+		refl = mix(miss, texture2D(s_refract, huv).rgb, conf) * vec3(TINT_REFL);
 	}
 #else
 	refl = texture2D(s_reflect, clamp(lstc - n.st * float(STRENGTH_REFL) * float(r_glsl_turbscale_reflect) * distortion, 0.0, 1.0)).rgb * vec3(TINT_REFL);

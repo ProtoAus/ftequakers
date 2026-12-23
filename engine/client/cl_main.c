@@ -7804,6 +7804,15 @@ float CL_MaxFPSFloor(float fps)
 }
 
 extern qboolean r_spikes_on;	//cl_screen.c
+//FTESurf Patch 2656: tells NVIDIA Reflex where this frame reads its input
+static void CL_LowLatencyInput(void)
+{
+#ifdef VKQUAKE
+	extern void VK_LowLatency_Input(void);
+	if (qrenderer == QR_VULKAN)
+		VK_LowLatency_Input();
+#endif
+}
 qboolean cl_frameuncapped;	//FTESurf Patch 2234: no frame cap this frame (sys_framepacing_uncapped bounds the GPU queue then)
 double Host_Frame (double time)
 {
@@ -8103,6 +8112,7 @@ double Host_Frame (double time)
 		extern qboolean cmd_spikes;
 		double t0 = Sys_DoubleTime(), t1, t2;
 		R_PipelineHud_FrameInput();	//FTESurf Patch 2197
+		CL_LowLatencyInput();
 		Sys_SendKeyEvents ();	//from windowing system (sys_win.c splits pipe and pump)
 		t1 = Sys_DoubleTime();
 		INS_Move();
@@ -8118,6 +8128,7 @@ double Host_Frame (double time)
 	else
 	{
 	R_PipelineHud_FrameInput();	//FTESurf Patch 2197: the frame's input read starts now
+	CL_LowLatencyInput();
 	Sys_SendKeyEvents ();	//from windowing system
 	INS_Move();				//from things that need special polling
 

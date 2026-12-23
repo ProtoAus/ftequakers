@@ -2358,7 +2358,7 @@ static qboolean BE_InPortalTarget(void)
 // cropped image, another player's view, or stale map/target data.
 static texid_t *VKBE_CurrentRenderSlot(void)
 {
-	if (vk.frame && vk.frame->backbuf && vk.rendertarg && vk.rendertarg->cbuf == vk.frame->backbuf->cbuf)
+	if (vk.frame && vk.frame->backbuf && vk.rendertarg && vk.rendertarg->cbuf == vk.window->cbuf)
 		return &shaderstate.tex_directrender;
 	return &shaderstate.tex_currentrender;
 }
@@ -4352,8 +4352,9 @@ static void BE_BindPipeline(program_t *p, unsigned int shaderflags, unsigned int
 	}
 	else if (shaderstate.mode == BEM_DEPTHONLY)
 		blendflags |= SBITS_MASK_BITS;	// depth prepass in a colour-bearing render pass
-	else if (r2d_coverage && (shaderstate.forcebeflags & BEF_FORCENODEPTH))
+	else if ((r2d_coverage && (shaderstate.forcebeflags & BEF_FORCENODEPTH)) || vk.rendertarg->coverage)
 	{	// FTESurf Patch 871: 2D (VKBE_Set2D) writes a coverage target's alpha whatever the pass masks
+		// (Patch 2657: and, as on GL, everything drawn into r_latewarp's HUD layer)
 		blendflags &= ~SBITS_MASK_ALPHA;
 		permu |= PERMUTATION_BEM_COVERAGE;
 	}
@@ -5155,7 +5156,11 @@ static void VKBE_WarmRunJobs(unsigned int *built, unsigned int *failed)
 				continue;
 			j->state = VKWARM_DONE;
 			if (j->err == VK_ERROR_DEVICE_LOST)
-				Sys_Error("%s creating pipeline %s for material <map preparation>.\n", VK_VKErrorToString(j->err), j->p->name);
+			{
+				const char *name = j->p->name;	// owned by the program, not the detached queue
+				BZ_Free(job);
+				Sys_Error("%s creating pipeline %s for material <map preparation>.\n", VK_VKErrorToString(VK_ERROR_DEVICE_LOST), name);
+			}
 			if (VKBE_WarmLink(j))
 				(*built)++;
 		}
@@ -5257,14 +5262,17 @@ static int VKBE_WarmSourceBatch(const batch_t *batch, unsigned int target, unsig
 	return VKBE_WarmSourcePipeline(p, flags, bits, perm, target, false);
 }
 
-// FTESurf Patch 2479: a world or brush entity batch with no program (a Source overlay material on surf_tendies'
-// *170) draws each pass with the fixed-function stand-in, flat when the pass colour is constant.
-static int VKBE_WarmProglessBatch(const batch_t *batch, unsigned int target, unsigned int flip, qboolean fog)
+// FTESurf Patch 2479: a material with no program draws each pass with
+// the fixed-function stand-in, flat when the pass colour is constant.
+static int VKBE_WarmProglessMaterial(const shader_t *s, unsigned int target, unsigned int flip, qboolean fog)
 {
-	const shader_t *s = batch->shader;
 	int queued = 0, i;
-	if ((batch->flags & ~(BEF_DISPLACEMENT | BEF_NOSHADOWS)) || batch->skin || !s || s->remapto != s || !s->numpasses || s->prog || s->wireframe)
+	if (!s || s->remapto != s || !s->numpasses || s->prog)
 		return 0;
+	// P2648: material lines are a raster state, not a program permutation.
+	// Match BE_BindPipeline, including its filled fallback on limited devices.
+	if (s->wireframe && vk.fillmodenonsolid)
+		target |= PERMUTATION_MATERIAL_LINES;
 	for (i = 0; i < s->numpasses; i++)
 	{
 		const shaderpass_t *pass = &s->passes[i];
@@ -5275,6 +5283,13 @@ static int VKBE_WarmProglessBatch(const batch_t *batch, unsigned int target, uns
 			(fog && !s->materialnofog) ? PERMUTATION_FOG : 0, target, false);
 	}
 	return queued;
+}
+
+static int VKBE_WarmProglessBatch(const batch_t *batch, unsigned int target, unsigned int flip, qboolean fog)
+{
+	if ((batch->flags & ~(BEF_DISPLACEMENT | BEF_NOSHADOWS)) || batch->skin)
+		return 0;
+	return VKBE_WarmProglessMaterial(batch->shader, target, flip, fog);
 }
 
 // FTESurf Patch 2479: a brush entity drawn faded (its renderamt, RF_TRANSLUCENT) or additive forces that blend
@@ -5391,7 +5406,8 @@ static int VKBE_WarmSourceMaterial(const shader_t *s, unsigned int target, unsig
 	// lightmapped additive faces in the material walk for both water views.
 	// P2610: the same gap leaves additive emissive faces to compile in play.
 	if (!prop && !(((s->flags & SHADER_POLYGONOFFSET) || s->sort == SHADER_SORT_ADDITIVE) && VKBE_SourceSunProgramIs(p->name, "vmt/lightmapped")) &&
-		!(s->sort == SHADER_SORT_ADDITIVE && VKBE_SourceSunProgramIs(p->name, "vmt/emissive")) &&
+		!(s->sort == SHADER_SORT_ADDITIVE && (VKBE_SourceSunProgramIs(p->name, "vmt/emissive") ||
+			VKBE_SourceSunProgramIs(p->name, "vmt/animated"))) &&
 		!unlit && !VKBE_SourceSunProgramIs(p->name, "vmt/refract") &&
 		!VKBE_SourceSunProgramIs(p->name, "vmt/refractanim") && // P2573: Fairy's waterfalls in the scene and captures
 		// P2580: grass skins can outlive the map. Only predict an active cell's
@@ -5542,6 +5558,34 @@ static void VKBE_WarmWeaponEffects(unsigned int target, unsigned int flip, qbool
 		VKBE_WarmSourcePipeline(shaderstate.programfixedemu[1], flags, decal, PERMUTATION_FOG, target, false);
 }
 
+// P2648: sun and fire glows can register their materials on first sight.
+// Water captures use the same blend but different targets and winding.
+static void VKBE_WarmSunGlow(unsigned int target, unsigned int flip, qboolean reflects,
+	unsigned int reflecttarget, qboolean refracts, const char *entities)
+{
+	extern cvar_t r_halfrate;
+	const cvar_t *depth;
+	unsigned int flags, bits;
+	program_t *p;
+	if (!entities || vkwarm.count >= VK_WARM_JOBS || Sys_DoubleTime() >= vkwarm.deadline ||
+		(!strstr(entities, "\"env_sun\"") && !strstr(entities, "\"env_fire\"")))
+		return;
+	p = Shader_FindGeneric("vmt/unlit#ADDITIVE#VERTEXCOL#VERTEXALPHA", QR_VULKAN);
+	if (!p)
+		return;
+	flags = BE_PipelineFlags(SHADER_CULL_FRONT, flip);
+	bits = (r_halfrate.ival ? 0 : SBITS_MISC_FULLRATE) | SBITS_SRCBLEND_SRC_ALPHA | SBITS_DSTBLEND_ONE;
+	depth = Cvar_FindVar("vbsp_sun_depth");
+	if (depth && !depth->ival && strstr(entities, "\"env_sun\""))
+		VKBE_WarmSourcePipeline(p, flags, bits | SBITS_MISC_NODEPTHTEST, 0, target, true);
+	VKBE_WarmSourcePipeline(p, flags, bits, 0, target, true);
+	if (refracts)
+		VKBE_WarmSourcePipeline(p, flags, bits, 0, 0, true);
+	if (reflects)
+		VKBE_WarmSourcePipeline(p, BE_PipelineFlags(SHADER_CULL_FRONT, flip ^ SHADER_CULL_FLIP), bits, 0, reflecttarget, true);
+	Shader_ReleaseGeneric(p);
+}
+
 // P2573: env_fire can first appear well into the route. Its main-view flame and
 // sprites can draw without fog even when the loading view had fog (Pantheon).
 static void VKBE_WarmSprites(unsigned int target, unsigned int flip, unsigned int perm)
@@ -5565,7 +5609,7 @@ static void VKBE_WarmSprites(unsigned int target, unsigned int flip, unsigned in
 	}
 }
 
-static void VKBE_WarmFire(unsigned int target, unsigned int flip, const char *entities)
+static void VKBE_WarmFire(unsigned int target, unsigned int flip, qboolean capture, const char *entities)
 {
 	extern cvar_t r_halfrate;
 	program_t *p;
@@ -5574,11 +5618,19 @@ static void VKBE_WarmFire(unsigned int target, unsigned int flip, const char *en
 	p = Shader_FindGeneric("ftesurf_flame", QR_VULKAN);
 	if (p)
 	{
-		VKBE_WarmSourcePipeline(p, SHADER_POLYGONOFFSET, (r_halfrate.ival ? 0 : SBITS_MISC_FULLRATE) |
-			SBITS_SRCBLEND_ONE | SBITS_DSTBLEND_ONE_MINUS_SRC_ALPHA, 0, target, false);
+		const unsigned int bits = (r_halfrate.ival ? 0 : SBITS_MISC_FULLRATE) |
+			SBITS_SRCBLEND_ONE | SBITS_DSTBLEND_ONE_MINUS_SRC_ALPHA;
+		VKBE_WarmSourcePipeline(p, SHADER_POLYGONOFFSET, bits, 0, target, false);
+		if (capture)
+			VKBE_WarmSourcePipeline(p, SHADER_POLYGONOFFSET, bits, 0, 0, false);
 		Shader_ReleaseGeneric(p);
 	}
 	VKBE_WarmSprites(target, flip, 0);
+	if (capture)
+	{
+		VKBE_WarmSprites(0, flip, 0);
+		VKBE_WarmSprites(0, flip ^ SHADER_CULL_FLIP, 0);
+	}
 }
 
 // Emitters and progless geometry can first appear in a water view. Predict
@@ -5697,7 +5749,14 @@ static void VKBE_WarmVisibleMaterials(unsigned int target, unsigned int flip, qb
 			if (!s || !s->uses || !s->numpasses)
 				continue;
 			p = s->prog ? s->prog : s->passes[0].prog;
-			if (!p || ((s->uses > 1 || p->refs > 2) != (group == 0)))
+			if (!p)
+			{
+				// P2648: prop materials aren't in the world or brush batch lists.
+				if (!group && s->wireframe)
+					VKBE_WarmProglessMaterial(s, target, flip, fogged);
+				continue;
+			}
+			if ((s->uses > 1 || p->refs > 2) != (group == 0))
 				continue;
 			// FTESurf Patch 2564: a loaded linked portal draws its face in the scene only.
 			// Its view also needs the single-sample sky depth mask, even on a 4x scene.
@@ -5713,6 +5772,27 @@ static void VKBE_WarmVisibleMaterials(unsigned int target, unsigned int flip, qb
 					Shader_ReleaseGeneric(depth);
 				}
 				continue;
+			}
+			// P2648: use the smoke programs registered by Emit_LoadForMap,
+			// not a second copy of the per-class shader parameters.
+			if (p->stockvkprogram && p->name && VKBE_SourceSunProgramIs(p->name, "ftesurf_smoke") && s->remapto == s)
+			{
+				extern cvar_t r_halfrate;
+				unsigned int bits = (r_halfrate.ival ? 0 : SBITS_MISC_FULLRATE) |
+					SBITS_SRCBLEND_ONE | SBITS_DSTBLEND_ONE_MINUS_SRC_ALPHA;
+				VKBE_WarmSourcePipeline(p, SHADER_POLYGONOFFSET, bits, 0, target, false);
+				if (reflects || refracts)
+					VKBE_WarmSourcePipeline(p, SHADER_POLYGONOFFSET, bits, 0, 0, false);
+			}
+			// The plain skin at the end of a run uses a different target to the menu.
+			if (p->stockvkprogram && p->name && !strcmp(p->name, "defaultskin") &&
+				s->remapto == s && !s->wireframe && (s->passes[0].shaderbits & SBITS_MISC_DEPTHWRITE))
+			{
+				extern cvar_t r_halfrate;
+				unsigned int bits = (r_halfrate.ival ? 0 : SBITS_MISC_FULLRATE) |
+					SBITS_MISC_DEPTHWRITE | SBITS_SRCBLEND_ONE | SBITS_DSTBLEND_ZERO;
+				VKBE_WarmSourcePipeline(p, BE_PipelineFlags(s->flags, flip), bits,
+					fogged && !s->materialnofog ? PERMUTATION_FOG : 0, target, false);
 			}
 			// P2574: a scrolling two-layer material can fade without a networked brush.
 			// Predict just the main-view key, even when its target bits are zero.
@@ -5901,7 +5981,10 @@ void VKBE_SourceWorldMapActive(void)
 			if (shaderstate.programfixedemu[0] && vkwarm.count < VK_WARM_JOBS && Sys_DoubleTime() < deadline)
 				VKBE_WarmWeaponEffects(target, flip, fogged);
 			if (scanned < 65536)
-				VKBE_WarmFire(target, flip, world->entities_raw);
+			{
+				VKBE_WarmFire(target, flip, reflects || refracts, world->entities_raw);
+				VKBE_WarmSunGlow(target, flip, reflects, reflecttarget, refracts, world->entities_raw);
+			}
 			if (fogged && scanned < 65536 && vkwarm.count < VK_WARM_JOBS && Sys_DoubleTime() < deadline)
 			{
 				VKBE_WarmEffectView(target, flip, false);
@@ -9744,7 +9827,7 @@ void VKBE_RenderToTextureUpdate2d(qboolean destchanged)
 	}
 	//only from the frame's own 2D, where VKBE_RT_Begin may pause the backbuffer's pass (not outside a frame,
 	//e.g. CSQC_RendererRestarted). A refused switch leaves the draws where they were going.
-	if (!vk.frame || (vk.rendertarg != vk.frame->backbuf && !VKBE_RT2D_Bound()))
+	if (!vk.frame || (vk.rendertarg != vk.window && !VKBE_RT2D_Bound()))
 		return;
 	tex = R2D_RT_GetTexture(name, &width, &height);
 	//2D ignores depth, so it stays in the entry a 3D view into the same texture left bound
@@ -9779,7 +9862,7 @@ qboolean VKBE_RT3D_Bind(void)
 	struct vk_rt2d_s *e;
 	static qboolean warned;
 
-	if (!vk.frame || (vk.rendertarg != vk.frame->backbuf && !VKBE_RT2D_Bound()))
+	if (!vk.frame || (vk.rendertarg != vk.window && !VKBE_RT2D_Bound()))
 		return false;
 	col = *name ? R2D_RT_GetTexture(name, &cw, &ch) : NULL;
 	if (col && *r_refdef.rt_depth.texname)
@@ -9821,7 +9904,7 @@ void VKBE_RT2D_Release(void)
 qboolean VKBE_RT2D_BindTexture(texid_t tex)
 {
 	struct vk_rt2d_s *e;
-	if (!vk.frame || (vk.rendertarg != vk.frame->backbuf && !VKBE_RT2D_Bound()))
+	if (!vk.frame || (vk.rendertarg != vk.window && !VKBE_RT2D_Bound()))
 		return false;
 	e = VKBE_RT2D_Prepare(tex, NULL);
 	if (!e)
@@ -10446,7 +10529,7 @@ static qboolean BE_GenerateRefraction(batch_t *batch, shader_t *bs)
 		// overwrite a pending read, or an earlier direct writer clobber a new seed.
 		// Only the first top-level view, on its own offscreen command buffer, can hold.
 		remember = compatible && !sourcewaterheld && sourcewater && (cl.worldmodel->engineflags & MDLF_SOURCEBSP) &&
-			vk.frame && vk.frame->backbuf && scene->cbuf != vk.frame->backbuf->cbuf && vk_water_history.views == 1 &&
+			vk.frame && vk.frame->backbuf && scene->cbuf != vk.window->cbuf && vk_water_history.views == 1 &&
 			!level && !r_secondaryview && !r_refdef.insideportal && !r_refdef.capturekind &&
 			r_refdef.stereomethod == STEREO_OFF && !(r_refdef.flags & (RDF_FISHEYE|RDF_NOWORLDMODEL|RDF_WORLDONLY)) &&
 			!scene->cubeface && !vid.vr && cl.splitclients == 1 &&

@@ -732,7 +732,7 @@ qboolean Sys_FramePaceDrainActive(void)
 {
 	extern qboolean cl_frameuncapped;
 	return Sys_FramePacePresentActive() || (sys_framepacing.ival == 5 && qrenderer == QR_OPENGL && g_pred_start > 0) ||
-		(sys_framepacing_uncapped.ival && cl_frameuncapped && qrenderer == QR_OPENGL);	//FTESurf Patch 2234
+		(sys_framepacing_uncapped.ival && cl_frameuncapped && (qrenderer == QR_OPENGL || qrenderer == QR_VULKAN));	//FTESurf Patch 2234; Vulkan: Patch 2656
 }
 //FTESurf Patch 2197: r_pipelinehud's pacing column (sys_linux.c and sys_win.c alike)
 const char *Sys_FramePacing_Describe(void)
