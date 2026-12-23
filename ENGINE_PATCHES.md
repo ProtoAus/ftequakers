@@ -1,5 +1,27 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2653 — Battle and Bomb Surf at twice the frame rate with a full lobby (game only)
+
+**Problem.** Lex, 23 Dec: audit the Battle/Bomb Surf maps' performance; is greatriver v4's water, put on every side of its volumes, reflecting and refracting more than it should? With 24 players a frame took 5.96 ms. Bomb Surf also stalled 12-15 ms about once a second.
+
+**Cause.** Not the water: all 142 water surfaces (33 planes) share one reflection and one refraction, 0.1-0.4 ms a frame at 1920x1200 and up to about 0.8 ms at the widest view. 7 of the 29 water pieces are full boxes; a test copy without their 70 extra faces was no faster (1.79 against 1.62 ms, inside the spread of repeats). v4 has no visibility data, but the world is only 0.1-0.4 ms of GPU. The time went to baseballs: each one held, thrown or hit was 216 QC polygons rebuilt every frame. The stall: Bomb_GlowPass always gave its view a depth texture, while the main view uses a depth renderbuffer unless r_scenedepth, r_latewarp, r_taa, r_speedblur or r_raytrace needs the texture. Both go through fbo_gameview, which GLBE_FBO_Update destroys and rebuilds at each change of depth kind: twice a frame.
+
+**Change.** cl_battle.qc Battle_BallModel draws those balls as baseball.iqm, the resting ball's model, through one reused entity. cl_bomb.qc: Bomb_Glow is one 14-vertex fan (was 12 polygons); Bomb_GlowPass takes the main view's depth kind (Bomb_GlowDepthTex; Vulkan keeps the texture), is skipped with the bomb off screen, and draws its wings at the bomb's own beat.
+
+**Verified.** RTX 2080 SUPER, GL, 1920x1200, 24 players on v4. Balls, old and new alternated three times in one run from one view: 6.06/5.93/5.88 ms against 2.85/2.86/2.83. Glow, the depth kind switched within one run: 12.4-15.2 ms worst frame in the seconds it drew mismatched, 3.4-4.2 matched, no stall either way under r_latewarp 1 or r_taa 1. Screenshots: glow on, off, old and new; GL and Vulkan, both modes. fteqcc 0 warnings.
+
+**Residuals.** An engine that kept one framebuffer per depth kind would need no matching in QC. Stalls were seen only on NVIDIA GL; AMD and Intel are not measured.
+
+## Patch 2652 — The robot's own arms and hands in first person (game only)
+
+**Problem.** Lex, 23 Dec: do the first-person hands follow your body's colour? They also look small, not as chunky as the robot's own. They were drawn gloves; only the sleeve took the team colour in Battle/Bomb Surf, and it was grey elsewhere.
+
+**Change.** cl_weapon.qc Stick_RobotArm draws ragman.iqm with an absolute skeleton in which every bone but that arm's is zeroed, at 0.72, in the view (RF_VIEWMODEL), with the viewed player's colormap, side light and paint. The hand is a second entity, so the white glove takes no side tint. The drawn glove stays for a client without the model. With cl_viewweapon_left the ball moves to the right hand, since each arm has one skeleton.
+
+**Verified.** Screenshots: Red and Blue, swing at several ages, toss, fov 110, left-handed, two hands on the bat in Bomb Surf, a normal surf map with a colour change, the fallback glove; Vulkan in Battle and Bomb Surf. fteqcc 0 warnings.
+
+**Residuals.** Not looked at: the lance, the dizzy lap in first person, a Beta House body.
+
 ## Patch 2651 — A second map, votes and !maps on the Battle and Bomb Surf lobbies (game only)
 
 **Problem.** Lex, 23 Dec: add surf_greatriver_xdre4m to Battle Surf and Bomb Surf, let each map play for about an hour, allow RTV and nominate as in the normal mode. P2528 had left one map in lobby_maps, and sv_lobby.qc runs no clock or vote on a list of one. With votes on, P2638's !maps would also have let one player take the only Battle lobby to an ordinary surf map.
