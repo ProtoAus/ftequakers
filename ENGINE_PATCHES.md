@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2646 — Battle and Bomb Surf teams are called Red and Blue again (game only)
+
+**Problem.** P2632 gave the BTL_RED side bright orange colours, as Lex's list asked, and also renamed it Orange. Lex, 23 Dec: "na, just red/blue".
+
+**Change.** cl_battle.qc and sv_battle.qc only: the team menu, the scoreboard header and its Join button, the win banner, the round and join lines and `battle status` say Red. The body colours, the HUD ink and the chat ink are P2632's; `!red`, `!blue` and `team orange` still work.
+
+**Verified.** One client and a bot on surf_greatriver_xtreme_v4: team menu, scoreboard, win banner, second round and the chat lines read back Red / Blue. fteqcc 0 warnings, qcframes clean. Bomb Surf uses the same strings and was not run separately.
+
 ## Patch 2645 — CS:GO skin changes and knife re-equips without a stall; GPU audit of the hands (client QC only)
 
 **Problem.** Lex, 22 Dec: "the game has poor performance with many of the hands/arm skins/scout/knife/hand models". P2639 showed their per-frame QC is ~30 us at most; the GPU side and first-use hitches were unmeasured. Measured (0.2.5 client, dedicated socket, surf_beginner spawn view, RTX 2080 Super, 1920x1200, r_budget_dump GPU timestamps, two rounds, the second in reverse): GL no MSAA, GPU per frame 0.470 ms with no viewmodel; CS:S knife +0.040, butterfly bare arms +0.030, + sporty gloves +0.040, + balkan sleeve +0.050, + Crimson Web / Fade / Doppler on knife and gloves +0.060 / +0.070 / +0.060, CS:GO USP-S +0.040, SSG 08 +0.050 (zoomed +0.070), CS:S Scout +0.040 (zoomed +0.040); round-to-round spread <= 0.010. MSAA 4: 0.550 base, at most +0.085 (painted set). Vulkan (wlvk): r_budget has no GPU figures on this driver ("gpu n/a"); its CPU-bound frame went 0.65 -> 1.04-1.13 ms with the painted knife and the SSG 08. Textures: CS:GO-standard BC1/BC3 with mips, 2048^2 at most (5.3 MB); all tested loadouts together raise r_imagelist's total from 145.7 to 226.1 MB. Nothing on the GPU approaches 0.3 ms at 1920x1200 here. The hitches did: first equips (butterfly 85-92 ms, USP-S 58-66, SSG 08 88-107, model + textures + 3-6 shader compiles), a kit's first use (26-39 ms, 2-4 compiles), and, with no compile or upload, switching back to a skin already shown (11.3 ms) or taking the knife out again (16.6-17.3 ms): r_spikes 2 put them in PK_Has, an fopen per kit texture (~17 per skin build) every time a skin was built.
