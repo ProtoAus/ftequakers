@@ -2598,14 +2598,14 @@ static qboolean Con_UndoStep(conundo_t *from, int *fromn, conundo_t *to, int *to
 	return true;
 }
 
-char *cl_csqcclipboard;	//FTESurf: the last text csprogs put on the clipboard (pr_clcmd.c), or NULL
-//FTESurf: the same text, line ends aside (the system clipboard may turn \n into \r\n)
+char *cl_csqcclipboard[2];	//FTESurf: the last text csprogs put on each clipboard (CBT_*, pr_clcmd.c), or NULL
+//FTESurf: the same text, line ends and non-ASCII bytes aside (the system clipboard may re-encode both)
 static qboolean Key_SameClipText(const char *a, const char *b)
 {
 	for (;;)
 	{
-		while (*a == '\r') a++;
-		while (*b == '\r') b++;
+		while (*a == '\r' || (*a & 0x80)) a++;
+		while (*b == '\r' || (*b & 0x80)) b++;
 		if (*a != *b)
 			return false;
 		if (!*a)
@@ -2626,7 +2626,8 @@ static void Key_ConsolePaste(void *ctx, const char *utf8)
 			  pasted there if it holds more than one command, and any paste that does leaves the caret at its
 			  start, so its first command is the part in view.*/
 			multi = strpbrk(utf8, ";\n\r") != NULL;
-			if (multi && cl_csqcclipboard && Key_SameClipText(utf8, cl_csqcclipboard))
+			if (multi && ((cl_csqcclipboard[CBT_CLIPBOARD] && Key_SameClipText(utf8, cl_csqcclipboard[CBT_CLIPBOARD])) ||
+						  (cl_csqcclipboard[CBT_SELECTION] && Key_SameClipText(utf8, cl_csqcclipboard[CBT_SELECTION]))))
 			{
 				Con_Printf("The game's scripts put that text on the clipboard and it holds more than one command, so it isn't pasted here.\n");
 				return;

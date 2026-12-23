@@ -11359,6 +11359,8 @@ qboolean CSQC_ConsoleLink(char *text, char *info)
 	void *pr_globals;
 	if (!csqcprogs || !csqcg.CSQC_ConsoleLink)
 		return false;
+	if (strstr(info, "\\code\\"))
+		return false;	//FTESurf: the engine's own (Cmd_LinkTag, the player footer): csprogs must not learn the code
 
 	pr_globals = PR_globals(csqcprogs, PR_CURRENT);
 	(((string_t *)pr_globals)[OFS_PARM1] = PR_TempString(csqcprogs, info));
