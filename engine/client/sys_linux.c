@@ -1086,7 +1086,7 @@ static int Sys_EnumerateFiles2 (const char *truepath, int apathofs, const char *
 				ent = readdir(dir);
 				if (!ent)
 					break;
-				if (*ent->d_name != '.')
+				if (*ent->d_name != '.' && !strpbrk(ent->d_name, "*?"))	//such a name would be a pattern again
 				{
 #ifdef _DIRENT_HAVE_D_TYPE
 					if (ent->d_type != DT_DIR && ent->d_type != DT_UNKNOWN)

@@ -2494,7 +2494,7 @@ static void QCBUILTIN PF_cl_changelevel (pubprogfuncs_t *prinst, struct globalva
 	if (sv.active || !cls.state)
 	{
 		char buf[1024];
-		Cbuf_AddText(va("changelevel %s\n", COM_QuotedString(nextmap, buf, sizeof(buf), false)), RESTRICT_INSECURE);
+		Cbuf_AddText(va("changelevel %s\n", COM_QuotedString(nextmap, buf, sizeof(buf), false)), sv.active?RESTRICT_INSECURE:RESTRICT_LOCAL);	//only the menu's own code may start a game
 	}
 #endif
 }

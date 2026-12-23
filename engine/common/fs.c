@@ -2889,6 +2889,8 @@ static void COM_CalcHash_Thread(void *ctx, void *fname, size_t a, size_t b)
 }
 static void COM_CalcHash_f(void)
 {
+	if (Cmd_IsInsecure())
+		return;	//the local user's own command
 	if (Cmd_Argc() != 2)
 		Con_Printf("%s <FILENAME>: computes various hashes of the specified file\n", Cmd_Argv(0));
 	else
@@ -4789,9 +4791,17 @@ qboolean FS_RemoveTree(searchpathfuncs_t *pathhandle, const char *fname)
 }
 
 //create a path for the given filename (dir-only must have trailing slash)
+//a directory named with a wildcard can't be listed again: every path to it reads as a pattern
+qboolean FS_PatternInDirectory(const char *fname)
+{
+	const char *w = strpbrk(fname, "*?");
+	return w && strpbrk(w, "/\\");
+}
 void FS_CreatePath(const char *pname, enum fs_relative relativeto)
 {
 	char fullname[MAX_OSPATH];
+	if (relativeto != FS_SYSTEM && FS_PatternInDirectory(pname))
+		return;
 	if (!FS_SystemPath(pname, relativeto, fullname, sizeof(fullname)))
 		return;
 

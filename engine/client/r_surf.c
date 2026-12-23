@@ -4113,8 +4113,8 @@ void R_WaterInfo_f(void)
 	{
 		if (!(m->surfaces[i].flags & SURF_DRAWTURB))
 			continue;
-		if (i >= m->submodels[0].firstface && i < m->submodels[0].firstface+m->submodels[0].numfaces)
-			worldliquid++;
+		if (!m->submodels || (i >= m->submodels[0].firstface && i < m->submodels[0].firstface+m->submodels[0].numfaces))
+			worldliquid++;	//only the quake/halflife loader fills submodels
 		else
 			entliquid++;
 		if (m->surfaces[i].flags & SURF_NODRAW)
@@ -4174,7 +4174,7 @@ void R_WaterInfo_f(void)
 	//tessellated pool is the product of the two counts and reads as nonsense.
 	{
 		int sm, a, b, dbl, entdbl = 0;
-		for (sm = 0; sm < m->numsubmodels; sm++)
+		for (sm = 0; m->submodels && sm < m->numsubmodels; sm++)
 		{
 			int first = m->submodels[sm].firstface;
 			int last  = first + m->submodels[sm].numfaces;

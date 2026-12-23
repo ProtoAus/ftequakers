@@ -743,6 +743,7 @@ void FS_FlushFSHashWritten(const char *fname);
 void FS_FlushFSHashRemoved(const char *fname);
 void FS_FlushFSHashFull(void);	//too much/unknown changed...
 void FS_CreatePath(const char *pname, enum fs_relative relativeto);
+qboolean FS_PatternInDirectory(const char *fname);
 qboolean FS_Rename(const char *oldf, const char *newf, enum fs_relative relativeto);	//0 on success, non-0 on error
 qboolean FS_Rename2(const char *oldf, const char *newf, enum fs_relative oldrelativeto, enum fs_relative newrelativeto);
 qboolean FS_Remove(const char *fname, enum fs_relative relativeto);	//0 on success, non-0 on error

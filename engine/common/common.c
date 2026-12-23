@@ -6641,8 +6641,8 @@ void COM_WorkerFullSync(void)
 	Sys_LockConditional(com_workercondition[WG_MAIN]);
 	do
 	{
-		if (!COM_HasWork())
-		{
+		if (!com_work_head[WG_MAIN])
+		{	//ask even while loader work is queued: a worker answers only once it is out of work, and that work may post nothing to wake us
 			Sys_UnlockConditional(com_workercondition[WG_MAIN]);
 			Sys_LockConditional(com_workercondition[WG_LOADER]);
 			repeat = false;
@@ -6833,7 +6833,9 @@ static void QDECL COM_WorkerCount_Change(cvar_t *var, char *oldvalue)
 		if (i >= count)
 		{
 			//higher thread indexes need to die.
+			Sys_LockConditional(com_workercondition[WG_LOADER]);	//a worker reads this under the lock before it sleeps
 			com_worker[i].request = WR_DIE;	//flag them all to die
+			Sys_UnlockConditional(com_workercondition[WG_LOADER]);
 		}
 		else
 		{

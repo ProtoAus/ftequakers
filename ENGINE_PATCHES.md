@@ -10,6 +10,11 @@
 - Downloads and HTTP: a server-started download saves only data, in the download area. Replies, cookies, redirects and decoded sizes are bounded; a download begun on https stays there. Clean-up closes only what it opened. uri_get reports a 404 from a host a redirect named as 502.
 - Client sockets: packet lengths are checked before reading; a close during packet handling waits until the packet is done.
 - Buffers and commands: text expansion ($name) and about twenty console commands stop at the end of their buffers; commands nested more than 8 deep are refused, and a server's or csprogs' lines are dropped after 20000 in one frame. Commands that remove demos, open QTV links, write a map's cubemaps, start a recorded map or quit ignore lines from a server or csprogs. Player names in say and tell matching, key numbers, model names and default file extensions keep to their buffers.
+- Loader threads: waiting for all loading to finish asks the loaders for an answer while their jobs are still queued. It used to ask only once the queue was empty, and slept for good if the last jobs had nothing to report. fs_hash ignores lines from a server or csprogs; lowering worker_count sets the stop flag under the loaders' lock. A sound whose name starts with * reports its failure like any other.
+- Local games: a server or csprogs can change the map of a game that runs on this machine, but not start one (map and its variants, mapcluster), and can't run pm_dettest. Recording names stay inside their buffer.
+- Folders: a folder with * or ? in its name is no longer created or searched (Linux); searching one never ended. Saves refuse such names; unsavegame is the local user's.
+- r_waterinfo works on maps whose loader keeps no submodel table (Source, Quake 2/3).
+- QC debugger: a breakpoint on a builtin function is refused; breakpoint, watchpoint and profile_ssqc are the local user's.
 - Server list and other protocols: only replies that were asked for are taken, inside their fields. Quake II and III servers need cl_q2q3_enable 1.
 - Maps and particles: a map's worldspawn sets only how sky fog and liquids are drawn; particle files are read as data.
 - Server: a connection's work, log lines, queued downloads and voice have limits; an oversized broadcast message is dropped instead of ending the server.

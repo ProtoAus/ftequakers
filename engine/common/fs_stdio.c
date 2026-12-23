@@ -374,7 +374,7 @@ static int QDECL FSSTDIO_RebuildFSHash(const char *filename, qofs_t filesize, ti
 	{	//this is actually a directory
 
 		char childpath[256];
-		if (!Q_snprintfz(childpath, sizeof(childpath), "%s*", filename))
+		if (!strpbrk(filename, "*?") && !Q_snprintfz(childpath, sizeof(childpath), "%s*", filename))	//a name with these is a pattern, not a path
 			Sys_EnumerateFiles(sp->rootpath, childpath, FSSTDIO_RebuildFSHash, data, spath);
 		return true;
 	}
@@ -394,7 +394,7 @@ static unsigned int QDECL FSSTDIO_CreateLoc(searchpathfuncs_t *handle, flocation
 	stdiopath_t *sp = (void*)handle;
 	char	*ofs;
 
-	if (fs_readonly)
+	if (fs_readonly || FS_PatternInDirectory(filename))
 		return FF_NOTFOUND;
 
 	loc->len = 0;

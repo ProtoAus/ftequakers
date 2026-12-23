@@ -1065,6 +1065,12 @@ void SV_Map_f (void)
 	cvar_t *profile = Cvar_FindVar("sv_movementprofile");
 	const char *requested = profile ? (profile->latched_string ? profile->latched_string : profile->string) : "";
 
+	if (Cmd_IsInsecure() && !isDedicated && sv.state == ss_dead)
+	{	//a server or its csprogs changes the map of a game that runs here, it doesn't start one
+		Con_Printf("Blocking insecure command: %s\n", cmd);
+		return;
+	}
+
 	if (*requested && strcmp(requested, "default") && !PM_ProfileBySelector(requested))
 	{
 		Con_Printf(CON_ERROR "Refusing map: sv_movementprofile %s is unknown or not acceptance-qualified\n", requested);
@@ -4439,6 +4445,8 @@ static void SV_DetTest_Run (void);
 static void SV_DetTest_f (void)
 {	//Patch 1266: reads the probe record after its traces, which a cached trace does not write
 	extern int bih_probe_readers;
+	if (Cmd_IsInsecure() && !isDedicated)
+		return;	//its counts come from the command
 	bih_probe_readers++;
 	SV_DetTest_Run();
 	bih_probe_readers--;

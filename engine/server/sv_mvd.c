@@ -1940,9 +1940,12 @@ char *SV_CleanName (unsigned char *name)
 	char *out = text;
 	const char *chartbl = SV_GenCleanTable();
 
+	if (!*name)
+		return "_";
+
 	*out = chartbl[*name++];
 
-	while (*name && out - text < sizeof(text))
+	while (*name && out - text < sizeof(text)-2)	//room for one more and the end
 		if (*out == '_' && chartbl[*name] == '_')
 			name++;
 		else *++out = chartbl[*name++];
@@ -2064,6 +2067,7 @@ void SV_MVD_Record_f (void)
 	if (!MVD_CheckSpace(Cmd_FromGamecode()))
 		return;
 
+	*newname = 0;	//a long suffix leaves no room for the name
 	Q_strncpyz(newname, va("%s%s", sv_demoPrefix.string, SV_CleanName(Cmd_Argv(1))),
 			sizeof(newname) - strlen(sv_demoSuffix.string) - 5);
 	Q_strncatz(newname, sv_demoSuffix.string, MAX_MVD_NAME);

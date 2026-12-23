@@ -1633,6 +1633,11 @@ static void PR_BreakPoint_f(void)
 	char *filename = Cmd_Argv(1);
 	int line = atoi(Cmd_Argv(2));
 
+	if (Cmd_IsInsecure())
+	{
+		Con_Printf("%s is not permitted from untrusted commands\n", Cmd_Argv(0));
+		return;
+	}
 	if (!svprogfuncs)
 	{
 		Con_Printf("Start the server first\n");
@@ -1657,6 +1662,11 @@ static void PR_WatchPoint_f(void)
 	if (!*variable)
 		variable = NULL;
 
+	if (Cmd_IsInsecure())
+	{
+		Con_Printf("%s is not permitted from untrusted commands\n", Cmd_Argv(0));
+		return;
+	}
 	if (!svprogfuncs)
 	{
 		Con_Printf("Start the server first\n");
@@ -1690,6 +1700,8 @@ static void PR_WatchPoint_f(void)
 
 static void PR_SSProfile_f(void)
 {
+	if (Cmd_IsInsecure())
+		return;
 	if (svprogfuncs && svprogfuncs->DumpProfile)
 		if (!svprogfuncs->DumpProfile(svprogfuncs, !atof(Cmd_Argv(1))))
 			Con_Printf("Enabled ssqc profiling. Re-execute %s to see the results.\n", Cmd_Argv(0));
