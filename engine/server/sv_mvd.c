@@ -1801,6 +1801,12 @@ void SV_MVD_SendInitialGamestate(mvddest_t *dest)
 
 		SV_SendClientPrespawnInfo(&demo.recorder);
 		SV_MVD_WriteReliables(false);
+		DestFlush(true);	//the csprogs alone can be larger than the cache
+		if (!sv.mvdrecording)
+		{	//a write failed and that ended the recording: the recorder is empty now
+			singledest = NULL;
+			return;
+		}
 	}
 
 // send current status of all other players
