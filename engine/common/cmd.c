@@ -2398,6 +2398,8 @@ char *Cmd_ExpandString (const char *data, char *dest, int destlen, int *accessle
 						break;
 					if (c == ' ' && buf[0] != '{')
 						break;
+					if (i >= sizeof(buf)-2)
+						break;	//FTESurf: no cvar or macro has a name this long
 					data++;
 					buf[i++] = c;
 					buf[i] = 0;
@@ -2422,7 +2424,7 @@ char *Cmd_ExpandString (const char *data, char *dest, int destlen, int *accessle
 			if (str)
 			{
 				// check buffer size
-				if (len + strlen(str) >= destlen-1)
+				if (len + strlen(str) + strlen(buf+name_length) >= destlen-1)
 					break;
 
 				strcpy(&dest[len], str);

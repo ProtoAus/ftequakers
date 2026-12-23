@@ -4173,6 +4173,11 @@ void CL_Packet_f (void)
 	send[0] = send[1] = send[2] = send[3] = 0xff;
 
 	l = strlen (in);
+	if (l > sizeof(send)-5)
+	{	//FTESurf: it can come from the server. The escapes only make it shorter.
+		Con_Printf ("packet: contents too long\n");
+		return;
+	}
 	for (i=0 ; i<l ; i++)
 	{
 		if (in[i] == '\\' && in[i+1] == 'n')
