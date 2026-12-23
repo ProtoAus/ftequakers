@@ -577,6 +577,7 @@ struct programpermu_s
 	} h;
 #endif
 #ifdef GLQUAKE
+	struct programpermu_s *rayvariant, *raytemporal;	// lazy GL material variants, self on failure
 	int factorsuniform;
 	int instuniform[3];	//FTESurf Patch 831: s_instdata, s_instvc, e_instbase
 	int lampuniform[6];	//FTESurf Patch 2166: s_lamptable, e_lampcount, e_lampidx, e_instlampbase; 2171: e_lampfill; 2180: e_lampfillbox (gl_backend.c GLBE_BindLamps)
@@ -601,6 +602,7 @@ typedef struct programshared_s
 	unsigned explicitsyms:1;	//avoid defining symbol names that'll conflict with other glsl (any fte-specific names must have an fte_ prefix)
 	unsigned tess:1;			//has a tessellation control+evaluation shader
 	unsigned geom:1;			//has a geometry shader
+	unsigned raymaterial:1;	// Source shader with a replaceable environment lookup
 	unsigned rayquery:1;		//needs a top-level acceleration structure.
 	unsigned warned:1;			//one of the permutations of this shader has already been warned about. don't warn about all of them because that's potentially spammy.
 	unsigned stockglsldepth:1;	// actual engine-embedded, unmodified GL depthonly program; refreshed on reload
@@ -861,6 +863,12 @@ void Shader_ShaderList_f(void);
 
 program_t *Shader_FindGeneric(char *name, int qrtype);
 struct programpermu_s *Shader_LoadPermutation(program_t *prog, unsigned int p);
+#ifdef GLQUAKE
+void GLR_InitRayHistoryAPI(void *(*getproc)(char *name));
+const char *GLR_MaterialRayLibrary(void);
+qboolean GLR_RayHistoryActive(void);
+struct programpermu_s *Shader_RayPermutation(program_t *prog, struct programpermu_s *base, const char *library, qboolean temporal);
+#endif
 void Shader_ReleaseGeneric(program_t *prog);
 
 image_t *Mod_CubemapForOrigin(model_t *wmodel, vec3_t org);

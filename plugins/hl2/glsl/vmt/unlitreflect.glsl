@@ -73,6 +73,9 @@ void main()
 	vec3 ray = reflect(incident, normalize(normal));
 	ray = (m_model * vec4(ray, 0.0)).xyz;
 	vec3 rgb = textureCube(s_reflectcube, ray).rgb;
+#ifdef FTE_MATERIAL_RAYS
+	rgb = materialReflection(v_eyepos + (m_model * vec4(incident, 0.0)).xyz, ray, rgb);
+#endif
 	float alpha = float(ALPHA);
 #ifdef BASE
 	vec2 btc = tex_c + e_time * vec2(SCROLL);

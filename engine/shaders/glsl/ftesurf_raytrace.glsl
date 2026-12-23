@@ -12,18 +12,31 @@ void main()
 	gl_Position = ftetransform();
 }
 #endif
+// The GL material variant includes the library from this guard on.
+#ifdef FTE_MATERIAL_RAYS
+uniform sampler2D s_tree, s_albedo, s_baked;
+#endif
 #ifdef FRAGMENT_SHADER
 vec4 readTree(int i)
 {
 	return texelFetch(s_tree, ivec2(i & 2047, i >> 11), 0);
 }
 
-// Threaded preorder: an internal hit falls into the left child. The right
-// child follows the whole left subtree, a miss skips to the stored end.
-int traceRay(vec3 pos, vec3 dir, inout float farT, int end, out vec3 normal, out vec2 bary)
+// Ray_Pack: boxes first, three geometry texels per triangle, then five
+// shading texels per triangle. The hit is a triangle ordinal, not a texel.
+vec4 readHit(int hit, int field)
+{
+	if (field < 3)
+		return readTree(int(readTree(5).z) + 3*hit + field);
+	return readTree(int(readTree(30).w) + 5*hit + field-3);
+}
+
+// Threaded preorder. The first hit is sufficient for a finite visibility
+// query; keep strict nearest-hit and original tie order for everything else.
+int walkRay(vec3 pos, vec3 dir, inout float farT, int end, out vec3 normal, out vec2 bary, bool anyHit)
 {
 	vec3 inv = mix(vec3(1e20), 1.0 / dir, greaterThan(abs(dir), vec3(1e-20)));
-	int best = -1, node = 191;
+	int best = -1, node = 198;
 	for (int walk = 0; node < end && walk < 4096; walk++)
 	{
 		vec4 lo = readTree(node), hi = readTree(node+1);
@@ -31,28 +44,28 @@ int traceRay(vec3 pos, vec3 dir, inout float farT, int end, out vec3 normal, out
 		vec3 near3 = min(a,b), far3 = max(a,b);
 		float entry = max(max(near3.x, near3.y), max(0.0, near3.z));
 		float exitT = min(min(far3.x, far3.y), min(farT, far3.z));
-		int first = node+2;
-		node = int(lo.w);
-		if (entry > exitT)
+		bool miss = entry > exitT;
+		node = miss ? int(lo.w) : node+2;
+		if (miss || hi.w == 0.0)
 			continue;
-		if (hi.w == 0.0)
+		int key = int(hi.w)-1;
+		int first = key >> 2;
+		for (int i = first; i <= first + (key & 3); i++)
 		{
-			node = first;
-			continue;
-		}
-		for (int i = first; i < min(node,first+28); i += 7)
-		{
-			vec3 e1 = readTree(i+1).xyz, e2 = readTree(i+2).xyz;
+			int at = end + 3*i;
+			vec3 e1 = readTree(at+1).xyz, e2 = readTree(at+2).xyz;
 			vec3 p = cross(dir, e2);
 			float det = dot(e1,p);
 			if (abs(det) < 1e-7)
 				continue;
-			vec3 t = pos - readTree(i).xyz;
+			vec3 t = pos - readTree(at).xyz;
 			vec3 q = cross(t,e1);
 			vec2 uv = vec2(dot(t,p),dot(dir,q)) / det;
 			float d = dot(e2,q) / det;
 			if (min(uv.x,uv.y) >= -0.00001 && uv.x + uv.y <= 1.00001 && d > 0.003 && d < farT)
 			{
+				if (anyHit)
+					return i;
 				best = i;
 				farT = d;
 				bary = uv;
@@ -63,6 +76,18 @@ int traceRay(vec3 pos, vec3 dir, inout float farT, int end, out vec3 normal, out
 	if (best >= 0)
 		normal = normalize(normal);
 	return node < end ? -2 : best; // exhausted walks are not proof of visibility
+}
+
+int traceRay(vec3 pos, vec3 dir, inout float farT, int end, out vec3 normal, out vec2 bary)
+{
+	return walkRay(pos,dir,farT,end,normal,bary,false);
+}
+
+bool unblocked(vec3 pos, vec3 dir, float reach, int end)
+{
+	vec3 unused;
+	vec2 uv;
+	return walkRay(pos,dir,reach,end,unused,uv,true) == -1;
 }
 
 vec4 tile(sampler2D atlas, float index, float side, vec2 uv)
@@ -104,7 +129,7 @@ vec3 sky(vec3 d, float side, vec3 fallback)
 const mat3 basis = mat3(vec3(0.816497,0.0,0.577350),vec3(-0.408248,0.707107,0.577350),vec3(-0.408248,-0.707107,0.577350));
 vec4 hitUV(int i, vec2 b)
 {
-	return readTree(i+3)*(1.0-b.x-b.y) + readTree(i+4)*b.x + readTree(i+5)*b.y;
+	return readHit(i,3)*(1.0-b.x-b.y) + readHit(i,4)*b.x + readHit(i,5)*b.y;
 }
 
 vec4 bumpTile(vec4 mat, vec2 uv, float side)
@@ -114,12 +139,12 @@ vec4 bumpTile(vec4 mat, vec2 uv, float side)
 
 vec3 bend(int i, vec3 n, vec3 bump, bool ssbump, float strength)
 {
-	vec2 a = readTree(i+4).xy - readTree(i+3).xy;
-	vec2 b = readTree(i+5).xy - readTree(i+3).xy;
+	vec2 a = readHit(i,4).xy - readHit(i,3).xy;
+	vec2 b = readHit(i,5).xy - readHit(i,3).xy;
 	float det = a.x*b.y-b.x*a.y;
 	if (abs(det) < 1e-10)
 		return n;
-	vec3 e = readTree(i+1).xyz, f = readTree(i+2).xyz;
+	vec3 e = readHit(i,1).xyz, f = readHit(i,2).xyz;
 	vec3 s = normalize((e*b.y-f*a.y)*sign(det));
 	vec3 t = normalize((f*a.x-e*b.x)*sign(det));
 	// t follows increasing texture V (down), so DX green already points along t.
@@ -129,23 +154,59 @@ vec3 bend(int i, vec3 n, vec3 bump, bool ssbump, float strength)
 
 float finish(int i, vec4 mat, vec2 uv, float normalAlpha, float side)
 {
-	float mask = 1.0, base = readTree(i).w;
+	float mask = 1.0, base = readHit(i,0).w;
 	if (mat.z >= 0.0)
 		mask = tile(s_albedo,mat.z,side,fract(uv)).r;
 	else if (mat.z == -2.0 && base >= 0.0)
 		mask = 1.0-tile(s_albedo,base,side,fract(uv)).a;
 	else if (mat.z == -3.0)
 		mask = normalAlpha;
-	return clamp(readTree(i+2).w*mask,0.0,1.0);
+	return clamp(readHit(i,2).w*mask,0.0,1.0);
+}
+
+// Mirror the VMT's two base maps and $seamless_scale projection. At a
+// secondary hit the triangle supplies the plane, not screen derivatives.
+vec3 rayBase(float index, float side, vec2 uv, vec3 coord, vec3 weights)
+{
+	if (weights.x < 0.0)
+		return tile(s_albedo,index,side,fract(uv)).rgb;
+	return weights.x*tile(s_albedo,index,side,fract(coord.zy)).rgb
+	     + weights.y*tile(s_albedo,index,side,fract(coord.xz)).rgb
+	     + weights.z*tile(s_albedo,index,side,fract(coord.xy)).rgb;
+}
+
+vec3 hitAlbedo(int hit, vec2 b, vec2 uv, float side)
+{
+	vec4 terrain = readHit(hit,7);
+	vec3 coord = vec3(0.0), weights = vec3(-1.0);
+	if (terrain.x != 0.0)
+	{
+		vec3 e = readHit(hit,1).xyz, f = readHit(hit,2).xyz;
+		coord = (readHit(hit,0).xyz + b.x*e + b.y*f)*terrain.x;
+		vec3 normal = normalize(cross(e,f));
+		weights = normal*normal;
+	}
+	vec3 base = rayBase(readHit(hit,0).w,side,uv,coord,weights);
+	if (terrain.y < 0.0)
+		return base;
+	ivec3 alpha = (ivec3(int(terrain.w)) >> ivec3(0,8,16)) & 255;
+	float blend = dot(vec3(1.0-b.x-b.y,b),vec3(alpha))/255.0;
+	if (terrain.z >= 0.0)
+	{
+		vec2 modulate = tile(s_albedo,terrain.z,side,fract(uv)).rg;
+		float lo = max(0.0,modulate.g-modulate.r), hi = min(1.0,modulate.g+modulate.r);
+		blend = hi > lo ? smoothstep(lo,hi,blend) : step(lo,blend);
+	}
+	return mix(base,rayBase(terrain.y,side,uv,coord,weights),blend);
 }
 
 // Baked direct and indirect lighting, plus the directional response of the
 // first light style when the map has both a bump texture and a deluxe page.
 vec3 shade(int hit, vec2 b, vec2 sides, float scale, bool bumps)
 {
-	vec4 uv = hitUV(hit,b), mat = readTree(hit+6);
-	float base = readTree(hit).w, page = readTree(hit+1).w;
-	vec3 colour = base < 0.0 ? vec3(0.45) : tile(s_albedo,base,sides.x,fract(uv.xy)).rgb;
+	vec4 uv = hitUV(hit,b), mat = readHit(hit,6);
+	float base = readHit(hit,0).w, page = readHit(hit,1).w;
+	vec3 colour = base < 0.0 ? vec3(0.45) : hitAlbedo(hit,b,uv.xy,sides.x);
 	if (page < 0.0)
 		return colour;
 	colour *= tile(s_baked,page,sides.y,uv.zw).rgb*scale;
@@ -184,6 +245,238 @@ float haze(float distanceFog, vec4 fog, float alpha)
 	return fog.z == 4.0 ? f*f : f;
 }
 
+#ifdef FTE_MATERIAL_RAYS
+// Replace incident radiance, not the finished pixel. The caller still owns
+// the normal, masks, tint, Fresnel, exposure and eye-to-surface fog. An
+// unshaded hit or an exhausted tree walk is not a black reflection.
+vec4 freshReflection(vec3 origin, vec3 direction)
+{
+	vec4 settings = readTree(4), atlas = readTree(5), options = readTree(11);
+	vec4 mist = readTree(9), fog = readTree(10);
+	if (dot(direction,direction) < 1e-10)
+		return vec4(0.0);
+	vec3 dir = normalize(direction);
+	vec3 pos = origin + dir*0.06;
+	vec4 result = vec4(0.0);
+	float weight = 1.0, path = 0.0;
+	for (int bounce = 0; bounce < int(settings.z); bounce++)
+	{
+		float d = 65536.0;
+		vec3 n;
+		vec2 bary;
+		int surface = traceRay(pos,dir,d,int(atlas.z),n,bary);
+		if (surface < 0 || readHit(surface,0).w == -1.0)
+			break;
+		bool isSky = readHit(surface,0).w == -2.0;
+		vec3 next = isSky ? sky(dir,atlas.x,vec3(-1.0))*readTree(29).w : shade(surface,bary,atlas.xy,settings.w,options.x > 0.0);
+		if (next.r < 0.0)
+			break;
+		path += d;
+		float f = haze(path,fog,mist.w);
+		vec3 colour = mix(next,mist.rgb,f);
+		if (fog.z == 4.0)
+			colour = pow(mix(pow(max(next,vec3(0)),vec3(2.2)),pow(max(mist.rgb,vec3(0)),vec3(2.2)),f),vec3(1.0/2.2));
+		result = vec4(mix(result.rgb,colour*settings.y,weight),1.0);
+		if (isSky || f >= 1.0 || bounce+1 >= int(settings.z))
+			break;
+		// Only another polished material can send the ray on again.
+		vec4 mat = readHit(surface,6);
+		vec2 uv = hitUV(surface,bary).xy;
+		vec4 bump = bumpTile(mat,uv,atlas.x);
+		weight = finish(surface,mat,uv,bump.a,atlas.x);
+		if (weight <= 0.0)
+			break;
+		vec3 normal = options.x > 0.0 && mat.x >= 0.0 ? bend(surface,n,bump.rgb,mat.w > 0.0,0.32) : n;
+		pos += dir*d + n*0.04;
+		vec3 reflected = reflect(dir,normal);
+		dir = dot(reflected,n) > 0.001 ? reflected : reflect(dir,n);
+	}
+	return result;
+}
+
+vec4 freshTransmission(vec3 origin, vec3 dir, bool entering);
+
+#ifdef FTE_TEMPORAL_RAYS
+// Only enabled for world shaders without discard or gl_FragDepth. Early
+// tests keep hidden fragments from tracing and occupying a history slot.
+layout(early_fragment_tests) in;
+struct RayRecord
+{
+	uint stamp;
+	uint depthTag; // positive forward depth; low four mantissa bits hold kind and age
+	uint direction;
+	uint rg;
+	uint ba; // reflection validity or transmitted distance, not framebuffer alpha
+};
+layout(std430,binding=0) readonly buffer PrevRays { RayRecord previousRay[]; };
+layout(std430,binding=1) buffer NextRays { RayRecord nextRay[]; };
+
+// Preserve the original traced direction through skips, not the last
+// frame's direction: many small turns must not bypass the cone check.
+vec2 foldRay(vec2 p)
+{
+	return (1.0-abs(p.yx))*mix(vec2(-1),vec2(1),greaterThanEqual(p,vec2(0)));
+}
+uint packRay(vec3 d)
+{
+	vec2 p = d.xy/dot(abs(d),vec3(1));
+	return packSnorm2x16(d.z < 0.0 ? foldRay(p) : p);
+}
+vec3 unpackRay(uint bits)
+{
+	vec2 p = unpackSnorm2x16(bits);
+	vec3 d = vec3(p,1.0-abs(p.x)-abs(p.y));
+	if (d.z < 0.0) d.xy = foldRay(p);
+	return normalize(d);
+}
+
+// Reproject the actual world surface, not the reflection hit or a moving
+// screen capture. Missing, uncovered and mismatched samples always retrace.
+bool rayHistory(vec3 origin, vec3 dir, uint kind, ivec2 size, uint stamp, float cone,
+	out vec4 colour, out uint age, out uint packedDir)
+{
+	vec3 dp = origin-readTree(192).xyz;
+	vec4 right = readTree(193), up = readTree(194);
+	float depth = dot(dp,readTree(195).xyz);
+	if (!(depth > 0.0)) return false;
+	vec2 ndc = vec2(dot(dp,right.xyz),dot(dp,up.xyz))/depth - vec2(right.w,up.w);
+	vec2 pixel = (ndc*0.5+0.5)*vec2(size);
+	if (!all(greaterThanEqual(pixel,vec2(0))) || !all(lessThan(pixel,vec2(size)))) return false;
+	ivec2 p = ivec2(pixel);
+	int slot = (p.x+p.y*size.x)*2 + int(kind>>1u);
+	RayRecord r = previousRay[slot];
+	float oldDepth = uintBitsToFloat(r.depthTag & ~15u);
+	if (r.stamp != stamp-1u || (r.depthTag & 3u) != kind ||
+		abs(oldDepth-depth) > max(0.08,0.002*depth) || dot(dir,unpackRay(r.direction)) < cone)
+		return false;
+	colour = vec4(unpackHalf2x16(r.rg),unpackHalf2x16(r.ba));
+	age = (r.depthTag >> 2u) & 3u;
+	packedDir = r.direction;
+	return true;
+}
+
+vec4 temporalRay(vec3 origin, vec3 direction, uint kind)
+{
+	if (!(dot(direction,direction) > 1e-10)) return vec4(0);
+	vec3 dir = normalize(direction);
+	vec4 schedule = readTree(191), tuning = readTree(196);
+	ivec2 size = ivec2(schedule.xy), p = ivec2(gl_FragCoord.xy);
+	uint stamp = uint(schedule.z), period = uint(schedule.w);
+	bool inside = all(greaterThanEqual(p,ivec2(0))) && all(lessThan(p,size));
+	vec4 old = vec4(0), result;
+	uint age = 0u, packedDir = 0u;
+	bool valid = inside && period > 0u && rayHistory(origin,dir,kind,size,stamp,tuning.y,old,age,packedDir);
+	// Keep adjacent lanes together during the long tree walk. Alternate
+	// diagonal tiles at half rate, all four phases at quarter rate. Age
+	// also caps reuse when camera motion carries a sample between tiles.
+	uvec2 tile = uvec2(p) >> 3u;
+	uint phase = ((tile.x^tile.y)&1u) + 2u*(tile.y&1u);
+	bool reuse = valid && age+1u < period && ((phase^stamp)&(period-1u)) != 0u;
+	if (reuse)
+	{
+		result = old;
+		age++;
+	}
+	else
+	{
+		result = kind < 2u ? freshReflection(origin,direction) : freshTransmission(origin,direction,kind==2u);
+		// Never mix in a miss or stale refraction distance. Bound the old
+		// contribution at contrast edges even when directions still agree.
+		if (valid && result.a > 0.0 && old.a > 0.0 && abs(result.a-old.a) <= result.a*0.02)
+		{
+			vec3 extent = 0.02+0.15*abs(result.rgb);
+			result.rgb += tuning.x*clamp(old.rgb-result.rgb,-extent,extent);
+		}
+		packedDir = packRay(dir);
+		age = 0u;
+	}
+	float depth = dot(origin-readTree(0).xyz,readTree(3).xyz);
+	if (inside && depth > 0.0 && all(lessThanEqual(abs(result),vec4(65504))))
+	{
+		int slot = (p.x+p.y*size.x)*2 + int(kind>>1u);
+		// Multiple surfaces or MSAA invocations may share one pixel. Only
+		// one may write the payload. No reader until next frame's barrier.
+		if (atomicExchange(nextRay[slot].stamp,stamp) != stamp)
+		{
+			nextRay[slot].depthTag = (floatBitsToUint(depth)&~15u) | (age<<2u) | kind;
+			nextRay[slot].direction = packedDir;
+			nextRay[slot].rg = packHalf2x16(result.rg);
+			nextRay[slot].ba = packHalf2x16(result.ba);
+		}
+	}
+	if (tuning.z > 0.0)
+		return vec4(reuse ? vec3(0,2,0) : vec3(2,0,0),max(1.0,result.a));
+	return result;
+}
+#endif
+
+vec4 traceReflection(vec3 origin, vec3 direction)
+{
+#ifdef FTE_TEMPORAL_RAYS
+#ifdef FTE_WATER_RAYS
+	return temporalRay(origin,direction,1u);
+#else
+	return temporalRay(origin,direction,0u);
+#endif
+#else
+	return freshReflection(origin,direction);
+#endif
+}
+
+vec4 traceTransmission(vec3 origin, vec3 direction, bool entering)
+{
+#ifdef FTE_TEMPORAL_RAYS
+	return temporalRay(origin,direction,entering ? 2u : 3u);
+#else
+	return freshTransmission(origin,direction,entering);
+#endif
+}
+
+vec3 materialReflection(vec3 origin, vec3 direction, vec3 fallback)
+{
+#ifdef FTE_WATER_RAYS
+	// Water calls this for the cheap LOD leg, then traceReflection with
+	// a different normal for the live leg. Reserve the slot for live water.
+	vec4 hit = freshReflection(origin,direction);
+#else
+	vec4 hit = traceReflection(origin,direction);
+#endif
+	return hit.a > 0.0 ? hit.rgb : fallback;
+}
+
+// ENVBUILT compensates for an unbuilt probe, never for a live hit.
+vec3 materialEnvironment(vec3 origin, vec3 direction, vec3 fallback, inout float probeScale)
+{
+	vec4 hit = traceReflection(origin,direction);
+	if (hit.a <= 0.0)
+		return fallback;
+	probeScale = 1.0;
+	// Atlas lighting and fog are exposed. The Source envmap calculation
+	// expects unexposed RGB and applies the view's scale after the tint.
+	return hit.rgb / readTree(29).w;
+}
+
+// The water shader applies its own absorption using this path length.
+// Do not scale transmission by the specular strength or fog it twice.
+vec4 freshTransmission(vec3 origin, vec3 dir, bool entering)
+{
+	vec4 atlas = readTree(5);
+	float d = 65536.0;
+	vec3 n;
+	vec2 bary;
+	int surface = traceRay(origin+dir*0.06,dir,d,int(atlas.z),n,bary);
+	if (surface < 0 || readHit(surface,0).w == -1.0)
+		return vec4(0.0);
+	if (readHit(surface,0).w == -2.0)
+	{
+		if (entering)
+			return vec4(0.0);
+		vec3 c = sky(dir,atlas.x,vec3(-1.0));
+		return c.r < 0.0 ? vec4(0.0) : vec4(c*readTree(29).w,d);
+	}
+	return vec4(shade(surface,bary,atlas.xy,readTree(4).w,readTree(11).x > 0.0),d+0.06);
+}
+#else
 // P2603: transport is evaluated at one third resolution on each axis.
 // Use the same camera reconstruction and atlas shading as the mirror pass.
 #if defined(TRACEGI) || defined(COMPOSITEGI)
@@ -239,7 +532,7 @@ vec3 diffuseBounce(vec3 p, vec3 n, vec4 layoutInfo, float scale, int samples, bo
 		int hit = traceRay(p,ray,reach,int(layoutInfo.z),other,bary);
 		if (hit < 0)
 			continue;
-		float base = readTree(hit).w;
+		float base = readHit(hit,0).w;
 		if (base == -1.0)
 			continue;
 		vec3 radiance = base == -2.0 ? sky(ray,layoutInfo.x,vec3(0)) : shade(hit,bary,layoutInfo.xy,scale,bumps);
@@ -278,9 +571,9 @@ vec3 volumeLight(vec3 eye, vec3 dir, float limit, vec4 options, vec4 layoutInfo,
 		vec3 other;
 		vec2 bary;
 		int hit = traceRay(eye+dir*t,ray,reach,end,other,bary);
-		if (hit < 0 || readTree(hit).w == -1.0)
+		if (hit < 0 || readHit(hit,0).w == -1.0)
 			continue;
-		vec3 light = readTree(hit).w == -2.0 ? sky(ray,layoutInfo.x,vec3(0)) : shade(hit,bary,layoutInfo.xy,scale,false);
+		vec3 light = readHit(hit,0).w == -2.0 ? sky(ray,layoutInfo.x,vec3(0)) : shade(hit,bary,layoutInfo.xy,scale,false);
 		sum += min(light*light,vec3(0.65))*(integral*exp(-density*reach)/float(steps));
 	}
 	vec3 sun = max(readTree(29).xyz,vec3(0.0));
@@ -320,8 +613,8 @@ vec3 volumeLight(vec3 eye, vec3 dir, float limit, vec4 options, vec4 layoutInfo,
 			vec3 other;
 			vec2 bary;
 			float reach = distant ? 65536.0 : dist-0.1;
-			int hit = traceRay(eye+dir*t,ld,reach,end,other,bary);
-			if ((!distant && hit == -1) || (distant && hit >= 0 && readTree(hit).w == -2.0))
+			int hit = walkRay(eye+dir*t,ld,reach,end,other,bary,!distant);
+			if ((!distant && hit == -1) || (distant && hit >= 0 && readHit(hit,0).w == -2.0))
 				sum += contribution;
 		}
 	}
@@ -357,7 +650,7 @@ void main()
 	vec3 n;
 	vec2 bary;
 	int surface = traceRay(pos,dir,d,int(layoutInfo.z),n,bary);
-	if (surface < 0 || readTree(surface).w < 0.0)
+	if (surface < 0 || readHit(surface,0).w < 0.0)
 		return;
 	vec3 p = pos+dir*d+n*0.06;
 	vec3 bounce = diffuseBounce(p,n,layoutInfo,settings.w,int(options.z),readTree(11).x > 0.0);
@@ -400,8 +693,7 @@ vec3 resolveLight(bool volume, float depth, vec3 n, vec3 v, vec4 right, vec4 up,
 
 vec3 lamps(vec3 p, vec3 n, vec3 view, vec3 eye, float polish, int count, int end, vec4 fog, float alpha)
 {
-	vec3 sum = vec3(0.0), other;
-	vec2 bary;
+	vec3 sum = vec3(0.0);
 	for (int k=0; k<count; k++)
 	{
 		int i = 12+4*k;
@@ -412,7 +704,7 @@ vec3 lamps(vec3 p, vec3 n, vec3 view, vec3 eye, float polish, int count, int end
 		vec3 bisector = ray-view;
 		float halfDot = clamp(dot(n,bisector)/max(length(bisector),0.0001),0.0,1.0);
 		float spec = max(dot(n,ray),0.0)*pow(halfDot,mix(12.0,56.0,polish));
-		if (reach > 0.0 && spec > 0.001 && traceRay(p,ray,reach,end,other,bary) == -1)
+		if (reach > 0.0 && spec > 0.001 && unblocked(p,ray,reach,end))
 			sum += irradiance(i,l)*spec*mix(0.055,0.15,polish);
 		float t = dot(light-eye,view);
 #ifdef COMPOSITEGI
@@ -429,7 +721,7 @@ vec3 lamps(vec3 p, vec3 n, vec3 view, vec3 eye, float polish, int count, int end
 			if (mist > 0.0001)
 			{
 				reach = radius-0.1;
-				if (radius < 0.1 || traceRay(from,l/radius,reach,end,other,bary) == -1)
+				if (radius < 0.1 || unblocked(from,l/radius,reach,end))
 					sum += irradiance(i,l)*mist*0.6;
 			}
 		}
@@ -452,30 +744,10 @@ float contact(vec3 p, vec3 n, int end)
 		vec3 other;
 		vec2 uv;
 		int hit = traceRay(p,ray,reach,end,other,uv);
-		if (hit >= 0 && readTree(hit).w != -2.0)
+		if (hit >= 0 && readHit(hit,0).w != -2.0)
 			amount += 1.0-smoothstep(0.0,44.0,reach);
 	}
 	return 0.25*amount;
-}
-
-// A rough finish gathers a small footprint on the reflected surface, not
-// a blur of the entire frame. Reject taps on other depth layers.
-vec3 gatherLight(vec2 uv, float depth, float radius, float scale, float bias)
-{
-	vec3 lit = textureLod(s_scene,uv,0.0).rgb*2.0;
-	float weight = 2.0;
-	vec2 stepUV = vec2(radius)/vec2(textureSize(s_scene,0));
-	for (int k = 0; k < 4; k++)
-	{
-		vec2 offset = k < 2 ? vec2(0.91,0.38) : vec2(-0.38,0.91);
-		vec2 p = uv + stepUV*offset*(k%2 == 0 ? 1.0 : -1.0);
-		float z = textureLod(s_depth,p,0.0).r;
-		float dz = abs(scale/(2.0*z-1.0+bias)-depth);
-		float w = 1.0-smoothstep(0.0,max(1.0,0.02*depth),dz);
-		lit += w*textureLod(s_scene,p,0.0).rgb;
-		weight += w;
-	}
-	return lit/weight;
 }
 
 // Optional movie look, applied once before the game's bloom and UI. Keep
@@ -531,110 +803,41 @@ void main()
 	vec2 bary;
 	int end = int(layoutInfo.z);
 	int surface = traceRay(pos, dir, d, end, n, bary);
-	if (surface < 0 || readTree(surface).w == -2.0)
+	if (surface < 0 || readHit(surface,0).w == -2.0)
 		return;
 	vec4 mist = readTree(9), fog = readTree(10), options = readTree(11);
 	float path = distanceToPlane * (fog.w > 0.0 ? length(v) : 1.0);
 	float primaryFog = haze(path,fog,mist.w);
 	if (primaryFog >= 1.0)
 		return;
-	float mirrors = smoothstep(0.80,1.0,settings.y);
-	float course = smoothstep(0.12,0.55,n.z);
 	vec3 point = pos + dir*d + n*0.04;
 	vec3 result = src.rgb * src.rgb;
 #ifdef COMPOSITEGI
-	if (lighting.x > 0.0 && readTree(surface).w >= 0.0)
+	if (lighting.x > 0.0 && readHit(surface,0).w >= 0.0)
 	{
-		vec3 albedo = tile(s_albedo,readTree(surface).w,layoutInfo.x,fract(hitUV(surface,bary).xy)).rgb;
+		vec3 albedo = hitAlbedo(surface,bary,hitUV(surface,bary).xy,layoutInfo.x);
 		vec3 bounce = resolveLight(false,distanceToPlane,n,v,right,up,forward);
-		result += lighting.x*albedo*albedo*bounce*(1.0-primaryFog)*(1.0-mirrors);
+		result += lighting.x*albedo*albedo*bounce*(1.0-primaryFog);
 	}
 #endif
 	if (options.y > 0.0 && settings.y > 0.0)
 	{
-		float visibility = (1.0-primaryFog)*(1.0-mirrors);
-		result *= 1.0 - options.y*visibility*contact(point,n,end);
+		result *= 1.0 - options.y*(1.0-primaryFog)*contact(point,n,end);
 	}
-	vec3 throughput = vec3(1.0);
-	vec3 layer = result;
-	for (int bounce = 0; settings.y > 0.0 && bounce < int(settings.z); bounce++)
+	if (settings.y > 0.0 && options.w > 0.0)
 	{
-		vec4 mat = readTree(surface+6);
+		vec4 mat = readHit(surface,6);
 		vec2 uv = hitUV(surface,bary).xy;
 		vec4 bump = bumpTile(mat,uv,layoutInfo.x);
 		float polish = finish(surface,mat,uv,bump.a,layoutInfo.x);
-		float grazing = clamp(1.0+dot(n,dir),0.0,1.0);
 		vec3 normal = n;
 		if (options.x > 0.0 && mat.x >= 0.0)
 		{
 			float fade = 1.0-smoothstep(400.0,2200.0,path);
-			normal = bend(surface,n,bump.rgb,mat.w > 0.0,0.32*fade*(1.0-mirrors));
+			normal = bend(surface,n,bump.rgb,mat.w > 0.0,0.32*fade);
 		}
-		if (bounce == 0 && options.w > 0.0)
-		{
-			vec3 spec = lamps(point,normal,dir,eye.xyz,polish,int(options.w),end,fog,mist.a);
-			result += spec*options.z*(1.0-primaryFog)*(1.0-mirrors);
-			layer = result;
-		}
-		float mask = bounce == 0 ? course : mix(0.22,1.0,smoothstep(0.12,0.55,n.z));
-		float fresnel = mix(0.055,1.0,pow(grazing,3.0));
-		float f = settings.y*mix(mask*mix(0.35,1.0,polish)*fresnel,1.0,mirrors);
-		if (f < 0.0001)
-			break;
-		pos = point;
-		vec3 reflected = reflect(dir,normal);
-		dir = dot(reflected,n) > 0.001 ? reflected : reflect(dir,n);
-		d = 65536.0;
-		surface = traceRay(pos, dir, d, end, n, bary);
-		if (surface < 0)
-			break;
-		bool isSky = readTree(surface).w == -2.0;
-		point = pos + dir*d + n*0.04;
-		path += d;
-		float fogged = haze(path,fog,mist.w);
-		vec3 next = isSky ? sky(dir,layoutInfo.x,src.rgb) : shade(surface,bary,layoutInfo.xy,settings.w,options.x > 0.0);
-		// A depth-confirmed on-camera hit can reuse the actual lit pixel,
-		// including dynamic lights. Never sample a foreground occluder or HUD.
-		vec3 delta = point-eye.xyz;
-		float viewZ = dot(delta,forward.xyz);
-		if (!isSky && viewZ > 0.0)
-		{
-			vec2 xy = vec2(dot(delta,right.xyz)/dot(right.xyz,right.xyz),dot(delta,up.xyz)/dot(up.xyz,up.xyz));
-			vec2 uvHit = (xy/viewZ-vec2(right.w,up.w))*0.5+0.5;
-			float edge = max(abs(uvHit.x-0.5),abs(uvHit.y-0.5));
-			if (edge < 0.5)
-			{
-				float observed = textureLod(s_depth,uvHit,0.0).r;
-				float observedZ = settings.x/(2.0*observed-1.0+forward.w);
-				float err = abs(observedZ-viewZ)/max(0.5,viewZ*0.003);
-				if (observed > eye.w && observed < 1.0 && err < 1.0)
-				{
-					float w = (1.0-smoothstep(0.42,0.5,edge))*(1.0-smoothstep(0.3,1.0,err));
-					float already = haze(fog.w > 0.0 ? length(delta) : viewZ,fog,mist.w);
-					float radius = 0.004*float(textureSize(s_scene,0).y)*d/max(1.0,path);
-					vec3 lit = gatherLight(uvHit,viewZ,radius*(1.0-polish)*(1.0-mirrors),settings.x,forward.w);
-					// Undo the shorter view's fog before applying the whole path's once.
-					// Deep haze has lost its detail; fall back to the baked sample.
-					if (already < 0.75)
-					{
-						float gamma = fog.z == 4.0 ? 2.2 : 1.0;
-						vec3 clear = pow(max(lit,vec3(0)),vec3(gamma))-already*pow(max(mist.rgb,vec3(0)),vec3(gamma));
-						lit = pow(max(clear/(1.0-already),vec3(0.0)),vec3(1.0/gamma));
-						next = mix(next,lit,w*(1.0-smoothstep(0.25,0.75,already)));
-					}
-				}
-			}
-		}
-		vec3 colour = mix(next,mist.rgb,fogged);
-		if (fog.z == 4.0)
-			colour = pow(mix(pow(max(next,vec3(0)),vec3(2.2)),pow(max(mist.rgb,vec3(0)),vec3(2.2)),fogged),vec3(1.0/2.2));
-		vec3 radiance = colour*colour;
-		// Energy-conserving layers. A miss leaves the last surface alone.
-		throughput *= f;
-		result += throughput * (radiance-layer);
-		layer = radiance;
-		if (isSky || fogged >= 1.0)
-			break;
+		vec3 spec = lamps(point,normal,dir,eye.xyz,polish,int(options.w),end,fog,mist.a);
+		result += spec*options.z*(1.0-primaryFog);
 	}
 #ifdef COMPOSITEGI
 	result = result*attenuation+scatter;
@@ -642,4 +845,5 @@ void main()
 	gl_FragColor = vec4(grade(sqrt(max(result,vec3(0.0))),layoutInfo.w),src.a);
 }
 #endif // TRACEGI
+#endif // FTE_MATERIAL_RAYS
 #endif // FRAGMENT_SHADER

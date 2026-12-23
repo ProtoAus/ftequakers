@@ -50,6 +50,9 @@
 !!cvar3f r_snowcover_slope=0.73 0.78
 
 #include "sys/defs.h"
+#ifdef FTE_MATERIAL_RAYS
+varying vec3 rayOrigin;
+#endif
 
 #if !defined(NOSNOW) && !defined(ADDITIVE)
 	#define SNOWCOVER	//FTESurf Patch 2287: floor snow, r_snowcover (mat_vmt.c sets NOSNOW on decals and see-through materials)
@@ -153,6 +156,9 @@ varying vec2 lm1, lm2, lm3;
 		lightmapped_init();
 		tex_c = v_texcoord + e_time * vec2(SCROLL);
 		gl_Position = ftetransform();
+	#ifdef FTE_MATERIAL_RAYS
+		rayOrigin = (m_model * vec4(v_position.xyz, 1.0)).xyz;
+	#endif
 		vex_color = v_colour;
 	#ifdef SNOWCOVER
 		{	//FTESurf Patch 2287: world position and normal's z (a decal's scene tris have no normal: 0, no snow)
@@ -715,6 +721,14 @@ varying vec2 lm1, lm2, lm3;
 		vec3 cube_c = reflect(normalize(-eyevector), normal_f.rgb);
 		cube_c = cube_c.x * invsurface[0] + cube_c.y * invsurface[1] + cube_c.z * invsurface[2];
 		cube_c = (m_model * vec4(cube_c.xyz, 0.0)).xyz;
+		vec3 envLight = textureCube(s_reflectcube, cube_c).rgb;
+		float probeScale = ENVBUILT;
+	#ifdef FTE_MATERIAL_RAYS
+		// The legacy transition term ignores ENVTINT, but both paths
+		// multiply by the mask and snow coverage.
+		if ((refl) != 0.0 && snowk != 1.0)
+			envLight = materialEnvironment(rayOrigin, cube_c, envLight, probeScale);
+	#endif
 	//FTESurf Patch 268 B: Source's envmap term, under #ENVSRCSPEC --
 	//    spec  = cube * mask;
 	//    spec *= tint;
@@ -730,16 +744,16 @@ varying vec2 lm1, lm2, lm3;
 	//FTESurf Patch 1811: in LINEAR light, as Source: cube * mask * tint, contrast, saturation, then the tonemap scale (the
 	//exposure, r_autoexposure_sky^2.2) and the add onto the linear diffuse, encoded after (this cube is sRGB-encoded).
 	#ifdef ENVSRCSPEC
-		vec3 cube_tint = vec3(ENVTINT) * ENVBUILT;	//FTESurf Patch 2320
+		vec3 cube_tint = vec3(ENVTINT) * probeScale;	//FTESurf Patch 2320
 		vec3 cube_sat = vec3(ENVSAT);
-		vec3 spec = pow(textureCube(s_reflectcube, cube_c).rgb, vec3(2.2)) * (1.0 - snowk) * vec3(refl,refl,refl);	//snow is matte
+		vec3 spec = pow(envLight, vec3(2.2)) * (1.0 - snowk) * vec3(refl,refl,refl);	//snow is matte
 		spec *= cube_tint;
 		spec = mix(spec, spec*spec, float(ENVCONTRAST));
 		spec = mix(vec3(dot(spec, vec3(0.299,0.587,0.114))), spec, cube_sat.r);
 		diffuse_f.rgb = pow(pow(max(diffuse_f.rgb, vec3(0.0)), vec3(2.2)) + spec * pow(cvar_r_autoexposure_sky, 2.2), vec3(1.0/2.2));
 	//FTESurf Patch 268 B: without #ENVSRCSPEC, today's line, verbatim.
 	#else
-		diffuse_f.rgb = pow(pow(max(diffuse_f.rgb, vec3(0.0)), vec3(2.2)) + (pow(textureCube(s_reflectcube, cube_c).rgb, vec3(2.2)) * (1.0 - snowk) * vec3(refl,refl,refl)) * pow(cvar_r_autoexposure_sky, 2.2) * ENVBUILT, vec3(1.0/2.2));
+		diffuse_f.rgb = pow(pow(max(diffuse_f.rgb, vec3(0.0)), vec3(2.2)) + (pow(envLight, vec3(2.2)) * (1.0 - snowk) * vec3(refl,refl,refl)) * pow(cvar_r_autoexposure_sky, 2.2) * probeScale, vec3(1.0/2.2));
 	//FTESurf Patch 268 B: end of the ENVSRCSPEC wrapper.
 	#endif
 #endif

@@ -38,6 +38,9 @@
 !!cvardf r_skipDiffuse
 
 #include "sys/defs.h"
+#ifdef FTE_MATERIAL_RAYS
+varying vec3 rayOrigin;
+#endif
 
 //FTESurf Patch 831: a run of identical props in one draw. gl_backend.c packs each prop's
 //per-entity values, 18 RGBA32F texels a prop from e_instbase (layout at GLBE_SubmitInstancedRun),
@@ -308,6 +311,13 @@ uniform float cvar_hl2_envmap_unbuilt, cvar_hl2_cubemaps_unbuilt;	//FTESurf Patc
 			instcube();
 		#endif
 	#endif
+	#ifdef FTE_MATERIAL_RAYS
+		#ifdef INSTANCED
+		rayOrigin = (m_model * vec4(w, 0.0)).xyz + inst_origin;
+		#else
+		rayOrigin = (m_model * vec4(w, 1.0)).xyz;
+		#endif
+	#endif
 		norm = n = normalize(n);
 	#ifdef LAMPS
 		{	//world position, and the normal through the inverse of the prop's scale (rtlight.glsl #SOURCERT)
@@ -567,8 +577,23 @@ uniform float cvar_hl2_envmap_unbuilt, cvar_hl2_cubemaps_unbuilt;	//FTESurf Patc
 	//FTESurf Patch 268 B: end of the ENVSRCMASK wrapper.
 	#endif
 
-		vec3 cube_tint = vec3(ENVTINT) * ENVBUILT;	//FTESurf Patch 2320
+		float probeScale = ENVBUILT;	//FTESurf Patch 2320
 		vec3 cube_sat = vec3(ENVSAT);
+	#if r_glsl_rtenvsphere == 1
+		vec3 r = reflect(normalize(-eyevector), normal_f.rgb);
+		vec2 sphereCoord = 0.5 + r.xy * 0.5;
+		vec3 cube_t = texture2D(s_rtenvsphere, sphereCoord).rgb * 0.5;
+	#else
+		vec3 cube_c = reflect(-eyevector, normal_f.rgb);
+		cube_c = cube_c.x * invsurface[0] + cube_c.y * invsurface[1] + cube_c.z * invsurface[2];
+		cube_c = (m_model * vec4(cube_c.xyz, 0.0)).xyz;
+		vec3 cube_t = textureCube(s_reflectcube, cube_c).rgb;
+		#ifdef FTE_MATERIAL_RAYS
+		if ((refl) != 0.0 && any(notEqual(vec3(ENVTINT), vec3(0.0))))
+			cube_t = materialEnvironment(rayOrigin, cube_c, cube_t, probeScale);
+		#endif
+	#endif
+		vec3 cube_tint = vec3(ENVTINT) * probeScale;
 
 	//FTESurf Patch 268 B: Source's envmap term, under #ENVSRCSPEC --
 	//    spec  = cube * mask;
@@ -583,33 +608,12 @@ uniform float cvar_hl2_envmap_unbuilt, cvar_hl2_cubemaps_unbuilt;	//FTESurf Patc
 	//FTESurf Patch 1811: in LINEAR light, as Source: cube * mask * tint, contrast, saturation, then the tonemap scale (the
 	//exposure, r_autoexposure_sky^2.2) and the add onto the linear diffuse (after the lighting multiply under ENVSRCPOST; before it, the lighting carries the exposure), encoded after (this cube is sRGB-encoded).
 	#ifdef ENVSRCSPEC
-		#if r_glsl_rtenvsphere == 1
-		vec3 r = reflect(normalize(-eyevector), normal_f.rgb);
-		vec2 sphereCoord = 0.5 + r.xy * 0.5;
-		spec = texture2D(s_rtenvsphere, sphereCoord).rgb * 0.5;
-		#else
-		vec3 cube_c = reflect(-eyevector, normal_f.rgb);
-		cube_c = cube_c.x * invsurface[0] + cube_c.y * invsurface[1] + cube_c.z * invsurface[2];
-		cube_c = (m_model * vec4(cube_c.xyz, 0.0)).xyz;
-		spec = textureCube(s_reflectcube, cube_c).rgb;
-		#endif
-		spec = pow(spec, vec3(2.2)) * vec3(refl,refl,refl);
+		spec = pow(cube_t, vec3(2.2)) * vec3(refl,refl,refl);
 		spec *= cube_tint;
 		spec = mix(spec, spec*spec, float(ENVCONTRAST));
 		spec = mix(vec3(dot(spec, vec3(0.299,0.587,0.114))), spec, cube_sat.r);
 	//FTESurf Patch 268 B: without #ENVSRCSPEC, today's term, verbatim.
 	#else
-
-	#if r_glsl_rtenvsphere == 1
-		vec3 r = reflect(normalize(-eyevector), normal_f.rgb);
-		vec2 sphereCoord = 0.5 + r.xy * 0.5;
-		vec3 cube_t = texture2D(s_rtenvsphere, sphereCoord).rgb * 0.5;
-	#else
-		vec3 cube_c = reflect(-eyevector, normal_f.rgb);
-		cube_c = cube_c.x * invsurface[0] + cube_c.y * invsurface[1] + cube_c.z * invsurface[2];
-		cube_c = (m_model * vec4(cube_c.xyz, 0.0)).xyz;
-		vec3 cube_t = textureCube(s_reflectcube, cube_c).rgb;
-	#endif
 
 		cube_t = env_saturation(pow(cube_t, vec3(2.2)), cube_sat.r) * cube_tint;
 		spec = cube_t * vec3(refl,refl,refl);

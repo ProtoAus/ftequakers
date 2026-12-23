@@ -71,7 +71,12 @@ void main()
 	vec3 tn = normalize(vec3(nrm.r, 1.0 - nrm.g, nrm.b) - 0.5);
 	vec3 ray = reflect(incident, normalize(invsurface * tn));
 	ray = (m_model * vec4(ray, 0.0)).xyz;
-	vec3 spec = textureCube(s_reflectcube, ray).rgb * nrm.a * vec3(ENVTINT);
+	vec3 spec = textureCube(s_reflectcube, ray).rgb;
+#ifdef FTE_MATERIAL_RAYS
+	if (nrm.a != 0.0 && any(notEqual(vec3(ENVTINT), vec3(0.0))))
+		spec = materialReflection(v_eyepos + (m_model * vec4(incident, 0.0)).xyz, ray, spec);
+#endif
+	spec *= nrm.a * vec3(ENVTINT);
 	spec = mix(spec, spec * spec, float(ENVCONTRAST));
 	spec = mix(vec3(dot(spec, vec3(0.299, 0.587, 0.114))), spec, vec3(ENVSAT));
 #ifndef NOFOG
