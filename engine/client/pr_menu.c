@@ -2474,6 +2474,11 @@ static void QCBUILTIN PF_M_setkeybind(pubprogfuncs_t *prinst, struct globalvars_
 		PF_cl_setkeybind(prinst, pr_globals);
 }
 
+static void QCBUILTIN PF_M_video_renderer(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	G_FLOAT(OFS_RETURN) = R_MenuRenderer(G_FLOAT(OFS_PARM0), true);
+}
+
 // Local menu only. Share the six selectors and value limits with the in-game picker.
 static void QCBUILTIN PF_M_latewarp_option(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
 {
@@ -2949,6 +2954,7 @@ static struct {
 	{"localcmd",				PF_localcmd,				13},
 	{"friends_sign",			PF_m_friends_sign,			0},
 	{"localcmd_local",			PF_M_localcmd_local,		0},
+	{"video_renderer",			PF_M_video_renderer,		0},
 	{"latewarp_option",			PF_M_latewarp_option,		0},
 	{"latewarp_target",			PF_M_latewarp_target,		0},
 	{"cvar",					PF_menu_cvar,				14},

@@ -3617,14 +3617,53 @@ void R_RestartRenderer (rendererstate_t *newr)
 //	M_Reinit();
 }
 
+static qboolean R_ForceWaylandVulkan(void)
+{
+#if defined(__linux__) && defined(VKQUAKE) && defined(WAYLANDQUAKE)
+	const char *wantvulkan = getenv("WOS_VULKAN");
+	return wantvulkan && !strcmp(wantvulkan, "1") && !COM_CheckParm("-dedicated");
+#else
+	return false;
+#endif
+}
+
+// P2675: the real backend can differ from the preference (automatic, alias,
+// fallback). Both panels share the engine's video latch, not a second cvar.
+int R_MenuRenderer(float action, qboolean local)
+{
+	const char *pending = vid_renderer.latched_string;
+	if (action == 0)
+		return qrenderer == QR_OPENGL ? 1 : qrenderer == QR_VULKAN ? 2 : 0;
+	if (action == -1)
+	{
+		if (R_ForceWaylandVulkan())
+			return -1;
+		if (pending && (!stricmp(pending, "gl") || !stricmp(pending, "opengl")))
+			return 1;
+		if (pending && (!stricmp(pending, "vk") || !stricmp(pending, "vulkan") || !stricmp(pending, "wlvk")))
+			return 2;
+		return 0;
+	}
+	if (!local)
+		return 0;
+	if (action == 3)
+	{
+		// Never tear down a VM while it's handling input or drawing a frame.
+		Cbuf_InsertText("vid_restart\n", RESTRICT_LOCAL, false);
+		return 1;
+	}
+	// vid_renderer can include a driver path. Do not accept QC strings.
+	if ((action != 1 && action != 2) || R_ForceWaylandVulkan())
+		return 0;
+	Cvar_Set(&vid_renderer, action == 1 ? "gl" : "vk");
+	return 1;
+}
+
 void R_RestartRenderer_f (void)
 {
 	double time;
 	rendererstate_t newr;
 	char *requested;
-#if defined(__linux__) && defined(VKQUAKE) && defined(WAYLANDQUAKE)
-	const char *wantvulkan;
-#endif
 
 	if (r_blockvidrestart)
 	{
@@ -3634,13 +3673,8 @@ void R_RestartRenderer_f (void)
 	}
 
 	Cvar_ApplyLatches(CVAR_VIDEOLATCH|CVAR_RENDERERLATCH, false);
-	requested = vid_renderer.string;
-#if defined(__linux__) && defined(VKQUAKE) && defined(WAYLANDQUAKE)
 	// A local launcher opt-in survives vid_restart without archiving a Vulkan setting.
-	wantvulkan = getenv("WOS_VULKAN");
-	if (wantvulkan && !strcmp(wantvulkan, "1") && !COM_CheckParm("-dedicated"))
-		requested = "wlvk";
-#endif
+	requested = R_ForceWaylandVulkan() ? "wlvk" : vid_renderer.string;
 	if (!R_BuildRenderstate(&newr, requested))
 	{
 		Con_Printf("vid_renderer \"%s\" unsupported. Using default.\n", requested);

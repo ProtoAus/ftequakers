@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2675 — Switch renderers from Graphics
+
+**Problem.** Changing the renderer needed console commands. The saved preference alone cannot tell a panel which backend actually started, and the protected renderer setting can also take a driver path.
+
+**Change.** A named MENU/CSQC builtin reads the actual renderer and pending choice. The only writes are fixed `gl` and `vk` values on the existing video latch. A separate action queues `vid_restart` outside the VM callback. CSQC can act only on a real mouse press or a local console command. The Linux `WOS_VULKAN=1` override still wins. No protocol change.
+
+**Verified.** Linux and Windows x64 clients built. All three QC programs compiled without warnings. Settings clicks on Linux selected OpenGL while Vulkan stayed active, cancelled it, then restarted into OpenGL and back into Vulkan. In a map, hud_gfx clicks made the same round trip. Checked both driver logs and images of the active renderer label. Initial cold restart exceeded the short test timeout and an early screenshot was black; waiting for rendered frames produced two good GL images and a good Vulkan return. Windows runtime remains untested.
+
 ## Patch 2674 — Hardware ray queries for Source reflections and water on Vulkan
 
 **Problem.** P2664 ran on OpenGL. Vulkan's optional shadow acceleration structure neither traced material rays nor identified the hit texture and lightmap. A reflection could not use that path to recover geometry outside the view.

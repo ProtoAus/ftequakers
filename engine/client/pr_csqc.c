@@ -7887,6 +7887,7 @@ static void QCBUILTIN PF_cl_acct_browse (pubprogfuncs_t *prinst, struct globalva
 static void QCBUILTIN PF_cl_sys_openfolder (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
 static void QCBUILTIN PF_cl_tasrev_sign (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
 static void QCBUILTIN PF_cs_movementprofile_switch (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
+static void QCBUILTIN PF_cs_video_renderer(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
 static void QCBUILTIN PF_cs_latewarp_set (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
 static void QCBUILTIN PF_cs_latewarp_target (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
 void CL_Receipt_VM(qboolean made);
@@ -8488,6 +8489,7 @@ static struct {
 	{"sys_openfolder",			PF_cl_sys_openfolder,		0},		//FTESurf Patch 1797: float(string gamepath)
 	{"tasrev_sign",				PF_cl_tasrev_sign,			0},		//FTESurf P1090: string(string sha, string parent, string mapcrc, float from, float to)
 	{"latewarp_target",	PF_cs_latewarp_target,	0},	// P2368: -1 without presenter, 0 without auto cap
+	{"video_renderer",	PF_cs_video_renderer,	0},
 	{"latewarp_set",	PF_cs_latewarp_set,	0},	// P2368: old 0/1 selectors
 	{"latewarp_option",	PF_cs_latewarp_set,	0},	// P2375: extended tab (old engines treat every nonzero selector as cap)
 	{"movementprofile_switch",	PF_cs_movementprofile_switch,	0},		//FTESurf P1598: float(string mode)
@@ -11125,6 +11127,13 @@ static void QCBUILTIN PF_cl_tasrev_sign (pubprogfuncs_t *prinst, struct globalva
 		RETURN_TSTRING(out);
 	else
 		RETURN_TSTRING("");
+}
+
+// P2675: read-only outside a local console command or an actual mouse press.
+static void QCBUILTIN PF_cs_video_renderer(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	G_FLOAT(OFS_RETURN) = R_MenuRenderer(G_FLOAT(OFS_PARM0),
+		(CSQC_RealKey() && csqc_realkey_code == K_MOUSE1) || csqc_cmdlevel == RESTRICT_LOCAL);
 }
 
 // P2368: like the mode picker below. Never queue arbitrary text or relax CVAR_NOTFROMSERVER.
