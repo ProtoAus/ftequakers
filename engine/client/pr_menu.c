@@ -3352,6 +3352,7 @@ static struct {
 	{"uri_post",				PF_uri_get,					513},
 	{"uri_postfile",			PF_uri_postfile,			0},	//FTESurf Patch 1746: menu only (a file body)
 	{"uri_progress",			PF_uri_progress,			0},
+	{"uri_review",				PF_uri_review,				0},	//FTESurf Patch 2398: menu only (the game review token)
 	{"sys_openfiledialog",		PF_m_sys_openfiledialog,	0},	//FTESurf Patch 1746
 	{"sys_dlss_link",			PF_m_sys_dlss_link,			0},	//FTESurf Patch 2670: MENU only, no URL argument
 	{"tokenize_console",		PF_tokenize_console,		514},

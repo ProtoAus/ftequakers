@@ -1690,6 +1690,16 @@ static void Cmd_Alias_f (void)
 			return;
 		}
 	}
+	//FTESurf Patch 2398: a private cvar's name typed by the player reaches the cvar, not an alias from a server or its game code
+	if (Cmd_IsInsecure())
+	{
+		cvar_t *pv = Cvar_FindVar(s);
+		if (pv && (pv->flags & CVAR_NOUNSAFEEXPAND))
+		{
+			Con_Printf(S_COLOR_RED"alias %s: refused, that is a private cvar\n", s);
+			return;
+		}
+	}
 	if (!cl_aliasoverlap.value)
 	{	//aliases take precedence over cvars (while cvars can be set via 'set'), so user's choice.
 		if (Cvar_FindVar (s))
@@ -4605,6 +4615,11 @@ static void Cmd_set_f(void)
 		forceflags |= CVAR_ARCHIVE;
 
 	Q_strncpyz(name, Cmd_Argv(1), sizeof(name));
+	if (!Q_strcasecmp(name, "ui_review_token"))
+	{	//FTESurf Patch 2398: the game review token is never a cvar (pr_bgcmd.c UI_ReviewToken_f)
+		Con_Printf("%s: ui_review_token is not a cvar: type ui_review_token <token>\n", Cmd_Argv(0));
+		return;
+	}
 
 	if (!strcmp(Cmd_Argv(0), "setfl") || Cmd_FromGamecode())	//AARGHHHH!!! Q2 set command is different
 	{

@@ -1265,11 +1265,95 @@ int Con_Navigate(console_t *con, const char *line)
 	return 2;
 }
 
+/*FTESurf Patch 2398 (review round 2): where a game review token (wosr1_ + 43 url-safe characters) sits in a typed
+  line. 0: none. 1: the line is exactly `ui_review_token <token>` (after an optional / or \, the token optionally
+  quoted). 2: anywhere else (a typo, a bare paste, `cmd ...`, chat): such a line is refused, never echoed or kept.*/
+static qboolean Con_TokenChar(char c)
+{
+	return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '-' || c == '_';
+}
+int Con_ReviewTokenLine(const char *line)
+{
+	const char *s, *t, *tok = NULL;
+	int n, found = 0;
+	for (s = line; (s = strstr(s, "wosr1_")); s++)
+	{
+		for (t = s + 6, n = 0; n < 43 && Con_TokenChar(*t); t++, n++)
+			;
+		if (n == 43)
+		{
+			found++;
+			tok = s;
+		}
+	}
+	if (!found)
+		return 0;
+	if (found > 1)
+		return 2;
+	t = line;
+	while (*t == ' ' || *t == '\t')
+		t++;
+	if (*t == '/' || *t == '\\')
+		t++;
+	if (Q_strncasecmp(t, "ui_review_token", 15) || (t[15] != ' ' && t[15] != '\t'))
+		return 2;
+	t += 15;
+	while (*t == ' ' || *t == '\t')
+		t++;
+	n = (*t == '"');
+	t += n;
+	if (t != tok)
+		return 2;
+	t += 49;
+	if (Con_TokenChar(*t) || (n && *t++ != '"'))
+		return 2;
+	while (*t == ' ' || *t == '\t' || *t == '\r' || *t == '\n')
+		t++;
+	return *t ? 2 : 1;
+}
+
+/*FTESurf Patch 2398: a typed line that sets a secret (the ui_review_token command, or a CVAR_NOUNSAFEEXPAND cvar:
+  rcon_password, password) runs as a command whatever cl_chatmode says (never as chat), echoes without its value,
+  and is not kept in conhistory.txt (a root .txt any VM can read). A second command on the line is refused.*/
+static qboolean Con_PrivateCvarLine(const char *line)
+{
+	char name[128];
+	const char *rest;
+	cvar_t *v;
+	if (*line == '/' || *line == '\\')
+		line++;
+	rest = COM_ParseOut(line, name, sizeof(name));
+	if (rest && (!Q_strcasecmp(name, "set") || !Q_strcasecmp(name, "seta")))
+		rest = COM_ParseOut(rest, name, sizeof(name));
+	if (rest && !Q_strcasecmp(name, "ui_review_token"))
+		v = NULL;
+	else
+	{
+		v = rest ? Cvar_FindVar(name) : NULL;
+		if (!v || !(v->flags & CVAR_NOUNSAFEEXPAND))
+			return false;
+	}
+	while (*rest == ' ' || *rest == '\t')
+		rest++;
+	if (!*rest)
+		return false;		//no value: the ordinary line, which shows it hidden
+	if (strchr(line, ';') || strchr(line, '\n') || strchr(line, '$'))
+		Con_Printf(CON_WARNING "%s: set it on a line of its own (not run, not kept)\n", v ? v->name : name);
+	else
+	{	//a command (ui_review_token) beats any alias of the same name in Cmd_ExecuteString
+		Cbuf_AddText(line, RESTRICT_LOCAL);
+		Cbuf_AddText("\n", RESTRICT_LOCAL);
+		Con_Printf("^4%s ^9<value hidden>^7\n", v ? v->name : name);
+	}
+	return true;
+}
+
 //lines typed at the main console enter here
 int Con_ExecuteLine(console_t *con, const char *line)
 {
 	qboolean waschat = false;
 	char *deutf8 = NULL;
+	const char *typed;
 	if (com_parseutf8.ival <= 0)
 	{
 		unsigned int unicode;
@@ -1289,6 +1373,20 @@ int Con_ExecuteLine(console_t *con, const char *line)
 	if (con_commandmatch)
 		con_commandmatch=1;
 	Con_Footerf(con, false, "");
+
+	for (typed = line; *typed == ' '; typed++)
+		;	//line itself keeps its spaces: a leading one means chat, below
+	if (Con_ReviewTokenLine(typed) == 2)
+	{	//P2398 round 2: never chat, CSQC_ConsoleCommand or the history
+		Con_Printf(CON_WARNING "That line holds a game review token: not run, not kept. Type ui_review_token <token> on its own.\n");
+		free(deutf8);
+		return 2;
+	}
+	if (Con_PrivateCvarLine(typed))
+	{
+		free(deutf8);
+		return 2;	//P2398: not kept in the history
+	}
 
 	if (cls.state >= ca_connected && cl_chatmode.value == 2)
 	{
@@ -3943,6 +4041,12 @@ void Key_Message (int key, int unicode)
 
 	if (key == K_ENTER || key == K_KP_ENTER || key == K_GP_DIAMOND_CONFIRM)
 	{
+		if (chat_buffer && chat_buffer[0] && Con_ReviewTokenLine(chat_buffer))
+		{	//P2398 round 2: a game review token is never said
+			Con_Printf(CON_WARNING "That holds a game review token: not sent.\n");
+			chat_buffer[0] = 0;
+			chat_bufferpos = 0;
+		}
 		if (chat_buffer && chat_buffer[0])
 		{	//send it straight into the command.
 			const char *line = chat_buffer;

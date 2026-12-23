@@ -1124,6 +1124,7 @@ void HTTPDL_Establish(struct dl_download *dl)
 	char *cookies = "";
 #endif
 	const char *uri;
+	char auth[256] = "";
 	const char *url = dl->redir;
 	if (!*url)
 		url = dl->url;
@@ -1193,9 +1194,12 @@ void HTTPDL_Establish(struct dl_download *dl)
 #ifdef COOKIECOOKIECOOKIE
 	Cookie_Regurgitate(con->server, con->secure, cookies, sizeof(cookies));
 #endif
+	//FTESurf Patch 2398: the credential goes to the url it was made for, never to a redirect's target
+	if (dl->authorization && !*dl->redir)
+		Q_snprintfz(auth, sizeof(auth), "Authorization: %s\r\n", dl->authorization);
 	if (dl->postdata || dl->postfile)
 	{
-		size_t head = 1024 + strlen(uri) + strlen(con->server) + strlen(cookies) + strlen(dl->postmimetype);
+		size_t head = 1024 + strlen(uri) + strlen(con->server) + strlen(cookies) + strlen(auth) + strlen(dl->postmimetype);
 		const char *m;
 		for (m = dl->postmimetype; *m; m++)
 			if ((unsigned char)*m < ' ' || *m == 0x7f)
@@ -1213,6 +1217,7 @@ void HTTPDL_Establish(struct dl_download *dl)
 			"POST %s HTTP/1.1\r\n"
 			"Host: %s\r\n"
 			/*Cookie:*/ "%s"
+			/*Authorization:*/ "%s"
 			"Content-Length: %u\r\n"
 			"Content-Type: %s\r\n"
 			"Connection: close\r\n"
@@ -1220,7 +1225,7 @@ void HTTPDL_Establish(struct dl_download *dl)
 			"Accept-Encoding: %s\r\n"
 #endif
 			"User-Agent: "FULLENGINENAME"\r\n"
-			"\r\n", uri, con->server, cookies, (unsigned int)(dl->postlen + dl->postfilelen), dl->postmimetype
+			"\r\n", uri, con->server, cookies, auth, (unsigned int)(dl->postlen + dl->postfilelen), dl->postmimetype
 #ifdef AVAIL_GZDEC
 			, dl->identityonly ? "identity" : "gzip"
 #endif
@@ -1254,12 +1259,13 @@ void HTTPDL_Establish(struct dl_download *dl)
 			"GET %s HTTP/1.1\r\n"
 			"Host: %s\r\n"
 			/*Cookie:*/ "%s"
+			/*Authorization:*/ "%s"
 			"Connection: close\r\n"			//theoretically, this is not needed. but as our code will basically do it anyway, it might as well be here FIXME: implement connection reuse.
 #ifdef AVAIL_GZDEC
 			"Accept-Encoding: gzip\r\n"
 #endif
 			"User-Agent: "FULLENGINENAME"\r\n"
-			"\r\n", uri, con->server, cookies);
+			"\r\n", uri, con->server, cookies, auth);
 		con->bufferused = strlen(con->buffer);
 	}
 	con->contentlength = -1;
@@ -1686,6 +1692,12 @@ void DL_Close(struct dl_download *dl)
 		VFS_CLOSE(dl->file);
 	if (dl->postdata)
 		BZ_Free(dl->postdata);
+	if (dl->authorization)
+	{	//P2398
+		memset(dl->authorization, 0, strlen(dl->authorization));
+		Z_Free(dl->authorization);
+		dl->authorization = NULL;
+	}
 	if (dl->postfile)	//FTESurf Patch 1746
 		VFS_CLOSE(dl->postfile);
 	dl->postfile = NULL;
