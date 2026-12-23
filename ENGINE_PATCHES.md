@@ -1,5 +1,17 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2674 — Hardware ray queries for Source reflections and water on Vulkan
+
+**Problem.** P2664 ran on OpenGL. Vulkan's optional shadow acceleration structure neither traced material rays nor identified the hit texture and lightmap. A reflection could not use that path to recover geometry outside the view.
+
+**Change.** `r_raytrace 1` enables nearest-hit fragment queries on supported Vulkan devices, `2` allows a second reflection off glossy geometry. Default `0` and strength zero keep stock materials. `r_raytrace_vk` is read-only device support, not evidence of an active map. `r_raytrace_vk_debug 1` colours reflection hits red and transmission hits green before material weighting. `vk_khr_ray_query 0` disables queries at device creation. No vendor SDK. The OpenGL lighting and temporal controls are not Vulkan modes.
+
+Build a separate static world BLAS/TLAS and matching primitive records after lightmaps exist. Delay first use past submission of the build. Invalidate on map, shader or batch changes, retire on the frame queue and refresh image descriptors behind the frame fence. Ten embedded variants keep the original VMT arguments, masks, Source sun and depth sample types. Water uses the captured colour only where interpolated depth agrees with the refracted hit. Fix the sampled-only depth copy's layout (01210). Misses retain the original environment or water fallback.
+
+Limits: world brushes and displacements, not entities or props. Hit colour approximates base, terrain blend and baked light, not the full shader or alpha test. The 96-image table drops extra layers and unrepresented bases stop rays without a replacement. Over 524288 triangles or unsupported hardware keeps normal materials. No denoiser or performance claim.
+
+**Verified.** Linux clean build, `python tools/test_vk_material_rays.py` (10 variant/control pairs) and actual RTX 2080 SUPER Vulkan captures. 136413 triangles, 12 images, 19.6 MiB scene. Both push descriptors with 4x MSAA and regular descriptors without MSAA showed both hit colours and different second-bounce pixels. Off restored identical RGB. Disabled-device control stayed identical even in debug. Shader reload restored the same image; switching levels built a new 65374-triangle scene. Khronos validation reported no VUID in the corrected runs. See `cfg/test/p2674-rays.cfg` in the paired game. Windows, other drivers and motion judgement not verified.
+
 ## Patch 2672 — Compare DLSS NR and prepare a personal Windows install
 
 **Problem.** Players had to change settings to compare images, and a browser download alone does not provide FTE's companion.

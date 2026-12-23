@@ -526,6 +526,8 @@ int generatevulkanblobs(struct blobheader *blob, size_t maxblobsize, const char 
 	fprintf(temp, "#version 460 core\n");
 	if (rayquery)
 		fprintf(temp, "#extension GL_EXT_ray_query : require\n");
+	if (rayquery == 3)
+		fprintf(temp, "#extension GL_EXT_nonuniform_qualifier : require\n");
 	fclose(temp);
 
 	snprintf(command, sizeof(command),
@@ -536,14 +538,14 @@ int generatevulkanblobs(struct blobheader *blob, size_t maxblobsize, const char 
 		"cpp %s -I%s -DVULKAN -DFRAGMENT_SHADER -P >> %s && "
 
 		/*convert to spir-v (annoyingly we have no control over the output file names*/
-		"glslangValidator -g0 -V -l -d %s %s"
+		"glslangValidator -g0 -V %s-l -d %s %s"
 
 		/*strip stuff out, so drivers don't glitch out from stuff that we don't use*/
 //		" && spirv-remap -i vert.spv frag.spv -o vulkan/remap"
 
 		,tempname, incpath, tempvert	//vertex shader args
 		,tempname, incpath, tempfrag	//fragment shader args
-		,tempvert, tempfrag);			//compile/link args.
+		,rayquery ? "--target-env vulkan1.2 " : "", tempvert, tempfrag);	//compile/link args.
 
 	system(command);
 
@@ -553,6 +555,8 @@ int generatevulkanblobs(struct blobheader *blob, size_t maxblobsize, const char 
 
 	if (rayquery)
 		blob->permutations |= 1u<<31;
+	if (rayquery == 3)
+		blob->permutations |= 1u<<30; // material rays also use descriptor set 1
 	return 1;
 }
 
@@ -563,7 +567,7 @@ int main(int argc, const char **argv)
 	FILE *v, *f, *o;
 	char proto[8192];
 	char line[256];
-	int rayquery = (argc>=4)?!!strstr(argv[3], "rq"):0;
+	int rayquery = (argc>=4)?(!strcmp(argv[3], "mrq") ? 3 : !!strstr(argv[3], "rq")):0;
 	int r = 1;
 
 	if (argc == 1)

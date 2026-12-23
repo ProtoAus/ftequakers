@@ -1137,7 +1137,10 @@ static void VK_FinishProg(program_t *prog, const char *name)
 	}
 
 	{
-		VkDescriptorSetLayout sets[1] = {prog->desclayout};
+		VkDescriptorSetLayout sets[2] = {prog->desclayout, VK_NULL_HANDLE};
+#ifdef VK_KHR_ray_query
+		sets[1] = vk.raysetlayout;
+#endif
 		VkPipelineLayout layout;
 		VkPushConstantRange push[1];
 		VkPipelineLayoutCreateInfo pipeLayoutCreateInfo = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
@@ -1146,9 +1149,9 @@ static void VK_FinishProg(program_t *prog, const char *name)
 		push[0].size = sizeof(vec4_t);
 
 		pipeLayoutCreateInfo.flags = 0;
-		pipeLayoutCreateInfo.setLayoutCount = countof(sets);
+		pipeLayoutCreateInfo.setLayoutCount = prog->materialquery ? 2 : 1;
 		pipeLayoutCreateInfo.pSetLayouts = sets;
-		pipeLayoutCreateInfo.pushConstantRangeCount = !strcmp(name, "fixedemu_flat") || VKBE_IsRefractProgram(name);
+		pipeLayoutCreateInfo.pushConstantRangeCount = prog->materialquery || !strcmp(name, "fixedemu_flat") || VKBE_IsRefractProgram(name);
 		pipeLayoutCreateInfo.pPushConstantRanges = push;
 		VkAssert(vkCreatePipelineLayout(vk.device, &pipeLayoutCreateInfo, vkallocationcb, &layout));
 		prog->layout = layout;
@@ -1176,7 +1179,11 @@ qboolean VK_LoadBlob(program_t *prog, void *blobdata, const char *name)
 
 	prog->supportedpermutations = blob->permutations;
 #define VKPERMUTATION_RAYQUERY			(1u<<31)
-	if (blob->permutations&~((PERMUTATIONS-1)|VKPERMUTATION_RAYQUERY))
+#define VKPERMUTATION_MATERIALQUERY		(1u<<30)
+	prog->materialquery = false;
+	if ((blob->permutations&VKPERMUTATION_MATERIALQUERY) && !(blob->permutations&VKPERMUTATION_RAYQUERY))
+		return false;
+	if (blob->permutations&~((PERMUTATIONS-1)|VKPERMUTATION_RAYQUERY|VKPERMUTATION_MATERIALQUERY))
 	{
 		Con_Printf("Blob %s has unknown permutations\n", name);
 		return false;
@@ -1197,7 +1204,12 @@ qboolean VK_LoadBlob(program_t *prog, void *blobdata, const char *name)
 			Con_Printf(CON_ERROR"Blob %s requires vk_khr_acceleration_structure\n", name);
 			return false;
 		}
-		prog->supportedpermutations&=~VKPERMUTATION_RAYQUERY;
+		if (blob->permutations&VKPERMUTATION_MATERIALQUERY)
+		{
+			if (!vk.raysetlayout) return false;
+			prog->materialquery = true;
+		}
+		prog->supportedpermutations&=~(VKPERMUTATION_RAYQUERY|VKPERMUTATION_MATERIALQUERY);
 		prog->rayquery = true;
 #endif
 	}
@@ -1416,6 +1428,9 @@ static void VKBE_StrataInpass(int on)
 #endif
 
 static void VKBE_ScreenWaterReset(void);
+#ifdef VK_KHR_ray_query
+static void VMR_Init(void);
+#endif
 void VKBE_Init(void)
 {
 	int i;
@@ -1426,6 +1441,9 @@ void VKBE_Init(void)
 	be_maxpasses = 1;
 	memset(&shaderstate, 0, sizeof(shaderstate));
 	VKBE_ScreenWaterReset();	//FTESurf Patch 2490: its textures went with the last renderer
+#ifdef VK_KHR_ray_query
+	VMR_Init();
+#endif
 	shaderstate.inited = true;
 	for (i = 0; i < MAXRLIGHTMAPS; i++)
 		shaderstate.dummybatch.lightmap[i] = -1;
@@ -1823,6 +1841,8 @@ void VKBE_InitFramePools(struct vkframe *frame)
 	for (i = 0; i < DB_MAX; i++)
 		frame->dynbufs[i] = NULL;
 	frame->descpools = vk.khr_push_descriptor?NULL:VKBE_CreateDescriptorPool();
+	frame->raypool = VK_NULL_HANDLE;
+	frame->rayset = VK_NULL_HANDLE;
 
 
 	frame->numcbufs = 0;
@@ -1903,6 +1923,10 @@ static VkDeviceAddress VKBE_GetBufferDeviceAddress(VkBuffer buf)
 	VkBufferDeviceAddressInfo info = {VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, NULL, buf};
 	return vkGetBufferDeviceAddress(vk.device, &info);
 }
+
+#ifdef VK_KHR_ray_query
+#include "vk_material_rays.h"
+#endif
 
 struct blasgeom_s
 {
@@ -2243,6 +2267,9 @@ void VKBE_RestartFrame(void)
 	}
 
 #ifdef VK_KHR_acceleration_structure
+#ifdef VK_KHR_ray_query
+	VMR_Frame();
+#endif
 	if (vk.khr_ray_query && r_worldentity.model && shaderstate.needtlas)
 		shaderstate.tlas = VKBE_GenerateTLAS();
 	else
@@ -2257,6 +2284,10 @@ void VKBE_ShutdownFramePools(struct vkframe *frame)
 	struct descpool *dp;
 	uint32_t i;
 
+	if (frame->raypool)
+		vkDestroyDescriptorPool(vk.device,frame->raypool,NULL);
+	frame->raypool = VK_NULL_HANDLE;
+	frame->rayset = VK_NULL_HANDLE;
 	vk_refract_world = NULL;
 #ifdef GLQUAKE
 	vk_water_history.key.world = NULL;	// swapchain rebuild without full shutdown
@@ -2323,6 +2354,9 @@ void VKBE_Shutdown(void)
 	Shader_ReleaseGeneric(shaderstate.programfixedemu[1]);
 
 	shaderstate.inited = false;
+#ifdef VK_KHR_ray_query
+	VMR_Shutdown();
+#endif
 #ifdef RTLIGHTS
 	VK_TerminateShadowMap();
 #endif
@@ -2762,9 +2796,10 @@ static void VKBE_CopyScreenDepth(struct vk_rendertarg *targ)
 	region.extent.height = targ->height;
 	region.extent.depth = 1;
 	vkCmdCopyImage(targ->cbuf, targ->depth.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+	// The copy is only a sampled image, never a depth attachment (VUID 01210).
 	set_image_layout(targ->cbuf, dst->image, aspect, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-		VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
-	dst->layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+		VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+	dst->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 	set_image_layout(targ->cbuf, targ->depth.image, aspect, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT,
 		VK_PIPELINE_STAGE_TRANSFER_BIT, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, depthaccess, depthstages);	// the resumed pass loads it
 	vk_screendepth.targ = targ;
@@ -6328,7 +6363,48 @@ static qboolean BE_TrySetupMeshProgram(program_t *p, shaderpass_t *pass, unsigne
 			!shaderstate.shadowpass && !(shaderstate.flags & BEF_FORCENODEPTH) &&
 			(shaderstate.modepermutation & PERMUTATION_BEM_MULTISAMPLE) && !(bits & SBITS_BLEND_BITS))
 			perm |= PERMUTATION_SOURCE_CUTOUT_COVERAGE;
-		BE_BindPipeline(p, shaderbits, bits, perm | vertexpermu, optional);
+#ifdef VK_KHR_ray_query
+		// Preserve the original pass, its MS depth sampler and Source sun variant.
+		if (p->materialquery) return false; // private siblings are never standalone materials
+		if (vmr.ready && p->stockvkprogram && shaderstate.mode == BEM_STANDARD && !shaderstate.shadowpass &&
+			shaderstate.curentity == &r_worldentity && !r_refdef.recurse && !r_secondaryview && !vid.vr &&
+			!(r_refdef.flags & RDF_NOWORLDMODEL) && !r_refdef.insideportal && !r_refdef.capturekind && VMR_Current() &&
+			r_raytrace.ival > 0 && r_raytrace_strength.value > 0 && p->name)
+		{
+			static const char *families[] = {"vmt/water","vmt/water_ms","vmt/wateranim","vmt/wateranim_ms",
+				"vmt/unlitreflect","vmt/lmreflect","vmt/lightmapped","vmt/transition","vmt/lightmapped_propsun","vmt/transition_propsun"};
+			int f;
+			for (f=0; f<countof(families); ++f)
+			{
+				char name[1024];
+				program_t *variant;
+				if (!VKBE_SourceSunProgramIs(p->name,families[f])) continue;
+				if (f>=6 && !(perm & PERMUTATION_REFLECTCUBEMASK)) break;
+				if (strlen(p->name)+sizeof("_mrq") > sizeof(name)) break;
+				Q_snprintfz(name,sizeof(name),"%s_mrq%s",families[f],p->name+strlen(families[f]));
+				variant = Shader_FindGeneric(name, QR_VULKAN);
+				if (!variant) break;
+				if (variant->stockvkprogram && variant->materialquery && variant->defaulttextures == p->defaulttextures &&
+					variant->numsamplers == p->numsamplers && variant->supportedpermutations == p->supportedpermutations)
+				{
+					BE_BindPipeline(variant,shaderbits,bits,perm|vertexpermu,true);
+					if (shaderstate.rc.activepipeline)
+					{
+						p = variant;
+						if (!(vmr.logged & (1u<<f)))
+						{
+							vmr.logged |= 1u<<f;
+							Con_DPrintf("Vulkan material rays: bound %s_mrq\n",families[f]);
+						}
+					}
+				}
+				Shader_ReleaseGeneric(variant);
+				break;
+			}
+		}
+#endif
+		if (!p->materialquery)
+			BE_BindPipeline(p, shaderbits, bits, perm | vertexpermu, optional);
 	}
 	if (!shaderstate.rc.activepipeline)
 		return false;	//err, something bad happened.
@@ -6360,7 +6436,15 @@ static qboolean BE_TrySetupMeshProgram(program_t *p, shaderpass_t *pass, unsigne
 		BE_SetupUBODescriptor(set, descs, desc++, &shaderstate.ubo_light);
 #endif
 #ifdef VK_KHR_acceleration_structure
-		if (p->rayquery)	//an alternative to shadowmaps...
+#ifdef VK_KHR_ray_query
+		if (p->materialquery)
+		{
+			if (!vmr.ready || !vmr.scene.tlas) return false;
+			BE_SetupAccelerationDescriptor(set, descs, desc++, &descas);
+			descas.pAccelerationStructures = &vmr.scene.tlas;
+		}
+#endif
+		if (p->rayquery && !p->materialquery)	//an alternative to shadowmaps...
 		{
 			shaderstate.needtlas = true;
 			if (!shaderstate.tlas)
@@ -6494,6 +6578,15 @@ static qboolean BE_TrySetupMeshProgram(program_t *p, shaderpass_t *pass, unsigne
 	if (!vk.khr_push_descriptor)
 		vkCmdBindDescriptorSets(vk.rendertarg->cbuf, VK_PIPELINE_BIND_POINT_GRAPHICS, p->layout, 0, countof(shaderstate.rc.descriptorsets), shaderstate.rc.descriptorsets, 0, NULL);
 
+#ifdef VK_KHR_ray_query
+	if (p->materialquery)
+	{
+		vec4_t settings = {bound(0,r_raytrace_strength.value,2), r_raytrace.ival,
+			(1<<bound(0,gl_overbright.ival,2))*shaderstate.identitylighting, r_raytrace_vk_debug.ival > 0};
+		vkCmdBindDescriptorSets(vk.rendertarg->cbuf,VK_PIPELINE_BIND_POINT_GRAPHICS,p->layout,1,1,&vk.frame->rayset,0,NULL);
+		vkCmdPushConstants(vk.rendertarg->cbuf,p->layout,VK_SHADER_STAGE_FRAGMENT_BIT,0,sizeof(settings),settings);
+	}
+#endif
 	if (refract)
 		vkCmdPushConstants(vk.rendertarg->cbuf, p->layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(refractrect), refractrect);
 

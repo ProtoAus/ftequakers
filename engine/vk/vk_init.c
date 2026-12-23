@@ -44,7 +44,7 @@ static cvar_t vK_khr_fragment_shading_rate		= CVARFD("vK_khr_fragment_shading_ra
 static cvar_t vk_ext_astc_decode_mode			= CVARFD("vk_ext_astc_decode_mode",		"",	CVAR_VIDEOLATCH, "Enables reducing texture cache sizes for LDR ASTC-compressed textures.");
 #endif
 #ifdef VK_KHR_ray_query
-static cvar_t vk_khr_ray_query					= CVARFD("vk_khr_ray_query",			"",	CVAR_VIDEOLATCH, "Required for the use of hardware raytraced shadows.");
+static cvar_t vk_khr_ray_query					= CVARFD("vk_khr_ray_query",			"",	CVAR_VIDEOLATCH, "Required for Vulkan hardware material rays and raytraced shadows. Empty uses the device capability; 0 disables both on restart.");
 #endif
 extern cvar_t vid_srgb, vid_vsync, vid_triplebuffer, r_stereo_method, vid_multisample, vid_bpp;
 
@@ -7774,8 +7774,34 @@ qboolean VK_Init(rendererstate_t *info, const char *const*sysextnames, unsigned 
 	}
 
 #ifdef VK_KHR_ray_query
-	if ((vk.khr_ray_query && !vk.khr_acceleration_structure) || vk.apiversion < VK_API_VERSION_1_2)
-		vk.khr_ray_query = false;	//doesn't make sense.
+	// An advertised extension doesn't guarantee the corresponding feature
+	// bits. Never make device creation depend on an optional graphics effect.
+	vk.materialqueries = false;
+	if (vk.khr_ray_query && vk.khr_acceleration_structure && vk.khr_deferred_host_operations &&
+		vk.apiversion >= VK_API_VERSION_1_2 && (queueprops[vk.queuefam[0]].queueFlags & VK_QUEUE_COMPUTE_BIT))
+	{
+		PFN_vkGetPhysicalDeviceFeatures2 getfeatures = (PFN_vkGetPhysicalDeviceFeatures2)vkGetInstanceProcAddr(vk.instance, "vkGetPhysicalDeviceFeatures2");
+		PFN_vkGetPhysicalDeviceProperties2 getprops = (PFN_vkGetPhysicalDeviceProperties2)vkGetInstanceProcAddr(vk.instance, "vkGetPhysicalDeviceProperties2");
+		VkPhysicalDeviceRayQueryFeaturesKHR rq = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR};
+		VkPhysicalDeviceAccelerationStructureFeaturesKHR as = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR, &rq};
+		VkPhysicalDeviceVulkan12Features f12 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &as};
+		VkPhysicalDeviceFeatures2 f = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &f12};
+		VkPhysicalDeviceAccelerationStructurePropertiesKHR limits = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR};
+		VkPhysicalDeviceProperties2 prop = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &limits};
+		if (getfeatures && getprops)
+		{
+			getfeatures(vk.gpu, &f);
+			getprops(vk.gpu, &prop);
+		}
+		vk.khr_ray_query = rq.rayQuery && as.accelerationStructure && f12.bufferDeviceAddress;
+		vk.rayscratchalign = limits.minAccelerationStructureScratchOffsetAlignment;
+		vk.raymaxtriangles = min(limits.maxPrimitiveCount, 524288u);
+		vk.materialqueries = vk.khr_ray_query && f12.shaderSampledImageArrayNonUniformIndexing &&
+			vk.rayscratchalign && vk.raymaxtriangles && limits.maxGeometryCount && limits.maxInstanceCount &&
+			limits.maxDescriptorSetAccelerationStructures && limits.maxPerStageDescriptorAccelerationStructures;
+	}
+	else
+		vk.khr_ray_query = false;
 #endif
 #ifdef VK_KHR_acceleration_structure
 	if ((vk.khr_acceleration_structure && !vk.khr_ray_query) || vk.apiversion < VK_API_VERSION_1_2)
@@ -7937,6 +7963,7 @@ qboolean VK_Init(rendererstate_t *info, const char *const*sysextnames, unsigned 
 			rayquery.pNext = next;
 			next = &rayquery;	//now linked
 			rayquery.rayQuery = true;
+			vk12features.shaderSampledImageArrayNonUniformIndexing = vk.materialqueries;
 		}
 #endif
 #ifdef VK_KHR_acceleration_structure
