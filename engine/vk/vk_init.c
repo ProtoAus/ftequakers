@@ -6,6 +6,7 @@
 #include "renderque.h"	//is anything still using this?
 
 #include "vr.h"
+#include "r_latewarp.h"	//FTESurf Patch 2657
 
 extern qboolean vid_isfullscreen;
 
@@ -3875,7 +3876,7 @@ static qboolean VKAE_Begin(void)
 			VKAE_Reset();
 		return false;
 	}
-	if (r_refdef.recurse || (r_refdef.flags & RDF_NOWORLDMODEL) || !vk.frame || vk.rendertarg != vk.frame->backbuf ||
+	if (r_refdef.recurse || (r_refdef.flags & RDF_NOWORLDMODEL) || !vk.frame || vk.rendertarg != vk.window ||
 		r_refdef.vrect.width < vid.width/2 || r_refdef.vrect.height < vid.height/2)
 		return false;
 	if (cl.worldmodel != vkae.world || cl.servercount != vkae.servercount)
@@ -4277,7 +4278,77 @@ static qboolean VK_SceneDepthKeep(struct vk_rendertarg *rt)
 	return true;
 }
 
+/*FTESurf Patch 2657: r_latewarp 1 on Vulkan; client/r_latewarp.h has the contract, gl_rmain.c the GL half. From the
+  frame's first 2D to the composite, vklw_hud stands in for the window (vk.window) and takes every 2D draw as coverage;
+  the main view's finished passes go to vklw_scene instead. Both record into command buffers of their own, submitted as
+  they end, so the backbuffer's (submitted last) can sample them: just before it is, both land there, warped.
+  r_latewarp 2's presenter is OpenGL only: 2 acts as 1 here, as it does on GL where the presenter cannot run.*/
+static struct vk_rendertarg vklw_hud, vklw_scene;
+static qboolean vklw_view;	//the view being drawn is the one that goes to vklw_scene
+static texid_t vklw_depth;	//its depth, for the viewmodel
+static void VK_R_RenderView_Window(void);
+static void VK_LateWarp_TargetEnd(struct vk_rendertarg *targ)
+{
+	if (R2D_Flush)
+		R2D_Flush();
+	VKBE_FlushDynamicBuffers();	//VKBE_RT_End submits now, ahead of the frame-end flush of these vertices
+	VKBE_RT_End(targ);
+}
+static void VK_LateWarp_FrameBegin(void)
+{
+	vklw_depth = NULL;
+	if (vid.vr || vk.rendertarg != vk.window || !LateWarp_FrameBegin(true))
+		return;
+	//its alpha is the HUD's coverage: a 10-bit window's format keeps two bits of that
+	vklw_hud.rpassflags = (vk.backbufformat == VK_FORMAT_A2B10G10R10_UNORM_PACK32 ||
+		vk.backbufformat == VK_FORMAT_A2R10G10B10_UNORM_PACK32) ? RP_RGBA8 : 0;
+	VKBE_RT_Gen(&vklw_hud, NULL, vk.window->width, vk.window->height, true, RT_IMAGEFLAGS);	//cleared to nothing
+	vklw_hud.coverage = true;
+	VKBE_RT_Begin(&vklw_hud);
+	vk.window = &vklw_hud;
+	VK_Set2D();
+}
+static void VK_LateWarp_Composite(void)
+{
+	if (vk.window != &vklw_hud)
+		return;
+	VK_LateWarp_TargetEnd(&vklw_hud);
+	vk.window = vk.frame->backbuf;
+	VK_Set2D();
+	if (!LateWarp_SceneDrawn())
+	{	//no scene covers the window: the HUD layer lands on black
+		VkClearAttachment clr = {VK_IMAGE_ASPECT_COLOR_BIT, 0, {.color = {.float32 = {0, 0, 0, 1}}}};
+		VkClearRect rect = {{{0, 0}, {vk.window->width, vk.window->height}}, 0, 1};
+		vkCmdClearAttachments(vk.rendertarg->cbuf, 1, &clr, 1, &rect);
+	}
+	LateWarp_DrawComposite(LateWarp_SceneDrawn() ? &vklw_scene.q_colour : r_nulltex, vklw_depth, &vklw_hud.q_colour, false);
+}
+static void VK_LateWarp_Shutdown(void)
+{
+	VKBE_RT_Gen(&vklw_hud, NULL, 0, 0, false, RT_IMAGEFLAGS);
+	VKBE_RT_Gen(&vklw_scene, NULL, 0, 0, false, RT_IMAGEFLAGS);
+	vklw_depth = NULL;
+}
 void	VK_R_RenderView				(void)
+{
+	if (vk.frame && vk.window == &vklw_hud && vk.rendertarg == vk.window && vid.fbpwidth && vid.fbpheight && LateWarp_ViewQualifies())
+	{
+		VKBE_RT_Gen(&vklw_scene, NULL, vklw_hud.width, vklw_hud.height, false, RT_IMAGEFLAGS);
+		VKBE_RT_Begin(&vklw_scene);
+		vk.window = &vklw_scene;
+		vklw_view = true;
+		VK_R_RenderView_Window();
+		vklw_view = false;
+		VKBE_RT2D_Release();
+		VK_LateWarp_TargetEnd(&vklw_scene);
+		vk.window = &vklw_hud;
+		VK_Set2D();	//back to the HUD layer for CSQC's HUD
+	}
+	else
+		VK_R_RenderView_Window();
+}
+
+static void VK_R_RenderView_Window(void)
 {
 	extern unsigned int r_viewcontents;
 	struct vk_rendertarg *rt, *rtscreen;
@@ -4574,7 +4645,7 @@ void	VK_R_RenderView				(void)
 
 	//FTESurf Patch 1230 (gl_rmain.c's fbdepth): r_scenedepth keeps this view's depth, so it goes through a target
 	//even when nothing else needs one. With MSAA too since P2489 (VK_SceneDepthResolve draws its sample 0).
-	scenedepth = !rtview && r_scenedepth.ival && !(r_refdef.flags & RDF_NOWORLDMODEL);
+	scenedepth = !rtview && (r_scenedepth.ival || vklw_view) && !(r_refdef.flags & RDF_NOWORLDMODEL);
 	//FTESurf Patch 2491: GL's r_hdr_framebuffer (gl_rmain.c forcedfb): the view goes through a float target, so passes
 	//that add past 1 (overbright lightmaps, additive glows) do not clip until the end. Vulkan's float scene format is
 	//RGBA16F alone: any nonzero value (a named format included) means it. Not into a CSQC target (its own format).
@@ -4618,6 +4689,8 @@ void	VK_R_RenderView				(void)
 	{
 		r_refdef.flags &= ~RDF_FISHEYE;
 		taaview = fsrview = motionview = dlssview = false;	//not one perspective camera
+		if (vklw_view)
+			LateWarp_ViewDrawn();	//FTESurf Patch 2657: composited as drawn
 	}
 	else
 	{
@@ -4704,6 +4777,8 @@ void	VK_R_RenderView				(void)
 //			if (cl.worldmodel)
 //				P_DrawParticles ();
 //		}
+		if (vklw_view)
+			LateWarp_ViewDrawn();	//FTESurf Patch 2657: the camera it is drawn with
 		VK_R_DrawScene(vk_draw_census.ival && !rtview && !r_refdef.recurse && !(r_refdef.flags & RDF_NOWORLDMODEL));
 
 		vk.rendertarg->depthcleared = false;
@@ -4713,9 +4788,20 @@ void	VK_R_RenderView				(void)
 		if (rt != rtscreen)
 			VKBE_RT_End(rt);
 		//as GL, not when target views could not match this camera (the underwater wobble)
-		if (scenedepth && rt != rtscreen && !((r_refdef.flags & RDF_UNDERWATER) && !(r_refdef.flags & RDF_WATERWARP) && !sourcebsp) &&
-			VK_SceneDepthKeep(rt))
-			VK_SceneDepthDrawn(1);
+		if (scenedepth && rt != rtscreen)
+		{
+			const qboolean samecamera = !((r_refdef.flags & RDF_UNDERWATER) && !(r_refdef.flags & RDF_WATERWARP) && !sourcebsp);
+			if ((samecamera || vklw_view) && VK_SceneDepthKeep(rt))
+			{
+				if (samecamera && r_scenedepth.ival)
+					VK_SceneDepthDrawn(1);
+				if (vklw_view)
+				{	//FTESurf Patch 2657: the composite holds the viewmodel by it
+					unsigned int w, h;
+					vklw_depth = R2D_RT_GetTexture("rt/$lastgameviewdepth", &w, &h);
+				}
+			}
+		}
 	}
 	vktaa.jitter = false;	//FTESurf Patch 2203
 	if ((motionview || (dlssview && vktaa.curpvset)) && rt != rtscreen)
@@ -5727,7 +5813,7 @@ qboolean VK_SCR_GrabBackBuffer(void)
 	VkAssert(vkResetFences(vk.device, 1, &vk.frame->finishedfence));
 
 	vk.frame->backbuf = &vk.backbufs[vk.bufferidx];
-	vk.rendertarg = vk.frame->backbuf;
+	vk.rendertarg = vk.window = vk.frame->backbuf;
 
 	vk.frame->numcbufs = 0;
 	vk.rendertarg->cbuf = VK_AllocFrameCBuf();
@@ -6083,18 +6169,30 @@ qboolean	VK_SCR_UpdateScreen			(void)
 
 	// A loading callback can be reached from texture work inside a normal draw.
 	// Never acquire/submit a second frame while the current one is being built.
-	if (vk.frame || !VK_SCR_GrabBackBuffer())
+	if (vk.frame)
+		return false;
+	{
+		extern qboolean scr_loadingpumping;
+		if (!scr_loadingpumping)
+		{	//FTESurf Patch 2657, as GL_LateWarp_FrameReset: before CSQC writes a run's .view header
+			LateWarp_RunLatch();
+			LateWarp_FrameAbort();
+		}
+	}
+	if (!VK_SCR_GrabBackBuffer())
 		return false;
 
 	++scr_frame_serial;
 	VKBE_Set2D(true);
 	VKBE_SelectDLight(NULL, vec3_origin, NULL, 0);
 
+	VK_LateWarp_FrameBegin();	//FTESurf Patch 2657
 	VK_PaintScreen();
 	VKBE_RT2D_Release();
 
 	if (R2D_Flush)
 		R2D_Flush();
+	VK_LateWarp_Composite();	//FTESurf Patch 2657: reads the mouse once more
 
 	vkCmdEndRenderPass(vk.rendertarg->cbuf);
 
@@ -6189,6 +6287,7 @@ qboolean	VK_SCR_UpdateScreen			(void)
 	VK_FencedCheck();
 
 	VID_SwapBuffers();
+	LateWarp_FrameEnd(phsubmit, 0);	//FTESurf Patch 2657
 	if (R_PipelineHud_Active())
 	{	//FTESurf Patch 2204: the image wait at the frame's start is its swap wait (VK_PipelineHud_FrameStart's comment)
 		double now = Sys_DoubleTime();
@@ -8024,6 +8123,7 @@ void VK_Shutdown(void)
 		VKBE_RT_Gen(&postproc[i], NULL, 0, 0, false, RT_IMAGEFLAGS);
 	for (i = 0; i < countof(vkfsr_rt); i++)	//FTESurf Patch 2371
 		VKBE_RT_Gen(&vkfsr_rt[i], NULL, 0, 0, false, RT_IMAGEFLAGS);
+	VK_LateWarp_Shutdown();	//FTESurf Patch 2657
 	VK_R_BloomShutdown();
 
 	if (vk.cmdpool)

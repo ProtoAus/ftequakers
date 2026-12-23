@@ -292,6 +292,8 @@ struct vk_rendertarg
 	qboolean externalimage;
 	qboolean sampleddepth;	//depth is a CSQC texture's: DEPTH_STENCIL_READ_ONLY_OPTIMAL outside the pass (VKBE_RT_Begin/End)
 
+	qboolean coverage;	//FTESurf Patch 2657: r_latewarp's HUD layer: 2D writes premultiplied coverage (Patch 871) into it
+
 	struct vk_rendertarg *prevtarg;
 };
 struct vk_rendertarg_cube
@@ -436,6 +438,7 @@ extern struct vulkaninfo_s
 	} *dynbuf[DB_MAX];
 	struct vk_rendertarg *backbufs;
 	struct vk_rendertarg *rendertarg;
+	struct vk_rendertarg *window;	//FTESurf Patch 2657: what stands for the window: frame->backbuf, or an r_latewarp layer
 	struct vkframe {
 		struct vkframe *next;
 		struct dynbuffer *dynbufs[DB_MAX];

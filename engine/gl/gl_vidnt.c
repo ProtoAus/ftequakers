@@ -3652,7 +3652,7 @@ qboolean Win32VID_Init (rendererstate_t *info, unsigned char *palette, int mode)
 	return true;
 }
 
-#ifdef USE_WGL
+#if defined(USE_WGL) || defined(VKQUAKE)	//FTESurf Patch 2657: Vulkan too
 /*FTESurf Patch 1914: r_latewarp's read just before the swap: raw mouse reports only (WM_INPUT -> INS_RawInput_Read ->
   in_generic.c's ring, drained by IN_Commands next frame). Nothing else is taken off the queue: Sys_SendKeyEvents keeps
   every other message for the frame start. Without raw input (in_rawinput 0) the cursor is polled in INS_Move and the
@@ -3664,6 +3664,8 @@ static void GLVID_LateWarpPump(void)
 	while (PeekMessage(&msg, NULL, WM_INPUT, WM_INPUT, PM_REMOVE))
 		DispatchMessage(&msg);
 }
+#endif
+#ifdef USE_WGL
 qboolean GLVID_Init (rendererstate_t *info, unsigned char *palette)
 {
 	qboolean ok = Win32VID_Init(info, palette, MODE_WGL);
@@ -3752,7 +3754,9 @@ rendererinfo_t eglrendererinfo =
 #ifdef VKQUAKE
 static qboolean VKVID_Init (rendererstate_t *info, unsigned char *palette)
 {
-	return Win32VID_Init(info, palette, MODE_VULKAN);
+	qboolean ok = Win32VID_Init(info, palette, MODE_VULKAN);
+	latewarp_pumpinput = ok ? GLVID_LateWarpPump : NULL;	//FTESurf Patch 2657 (GLVID_Shutdown clears it)
+	return ok;
 }
 
 rendererinfo_t vkrendererinfo =

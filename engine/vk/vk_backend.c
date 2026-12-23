@@ -2358,7 +2358,7 @@ static qboolean BE_InPortalTarget(void)
 // cropped image, another player's view, or stale map/target data.
 static texid_t *VKBE_CurrentRenderSlot(void)
 {
-	if (vk.frame && vk.frame->backbuf && vk.rendertarg && vk.rendertarg->cbuf == vk.frame->backbuf->cbuf)
+	if (vk.frame && vk.frame->backbuf && vk.rendertarg && vk.rendertarg->cbuf == vk.window->cbuf)
 		return &shaderstate.tex_directrender;
 	return &shaderstate.tex_currentrender;
 }
@@ -4352,8 +4352,9 @@ static void BE_BindPipeline(program_t *p, unsigned int shaderflags, unsigned int
 	}
 	else if (shaderstate.mode == BEM_DEPTHONLY)
 		blendflags |= SBITS_MASK_BITS;	// depth prepass in a colour-bearing render pass
-	else if (r2d_coverage && (shaderstate.forcebeflags & BEF_FORCENODEPTH))
+	else if ((r2d_coverage && (shaderstate.forcebeflags & BEF_FORCENODEPTH)) || vk.rendertarg->coverage)
 	{	// FTESurf Patch 871: 2D (VKBE_Set2D) writes a coverage target's alpha whatever the pass masks
+		// (Patch 2657: and, as on GL, everything drawn into r_latewarp's HUD layer)
 		blendflags &= ~SBITS_MASK_ALPHA;
 		permu |= PERMUTATION_BEM_COVERAGE;
 	}
@@ -9826,7 +9827,7 @@ void VKBE_RenderToTextureUpdate2d(qboolean destchanged)
 	}
 	//only from the frame's own 2D, where VKBE_RT_Begin may pause the backbuffer's pass (not outside a frame,
 	//e.g. CSQC_RendererRestarted). A refused switch leaves the draws where they were going.
-	if (!vk.frame || (vk.rendertarg != vk.frame->backbuf && !VKBE_RT2D_Bound()))
+	if (!vk.frame || (vk.rendertarg != vk.window && !VKBE_RT2D_Bound()))
 		return;
 	tex = R2D_RT_GetTexture(name, &width, &height);
 	//2D ignores depth, so it stays in the entry a 3D view into the same texture left bound
@@ -9861,7 +9862,7 @@ qboolean VKBE_RT3D_Bind(void)
 	struct vk_rt2d_s *e;
 	static qboolean warned;
 
-	if (!vk.frame || (vk.rendertarg != vk.frame->backbuf && !VKBE_RT2D_Bound()))
+	if (!vk.frame || (vk.rendertarg != vk.window && !VKBE_RT2D_Bound()))
 		return false;
 	col = *name ? R2D_RT_GetTexture(name, &cw, &ch) : NULL;
 	if (col && *r_refdef.rt_depth.texname)
@@ -9903,7 +9904,7 @@ void VKBE_RT2D_Release(void)
 qboolean VKBE_RT2D_BindTexture(texid_t tex)
 {
 	struct vk_rt2d_s *e;
-	if (!vk.frame || (vk.rendertarg != vk.frame->backbuf && !VKBE_RT2D_Bound()))
+	if (!vk.frame || (vk.rendertarg != vk.window && !VKBE_RT2D_Bound()))
 		return false;
 	e = VKBE_RT2D_Prepare(tex, NULL);
 	if (!e)
@@ -10528,7 +10529,7 @@ static qboolean BE_GenerateRefraction(batch_t *batch, shader_t *bs)
 		// overwrite a pending read, or an earlier direct writer clobber a new seed.
 		// Only the first top-level view, on its own offscreen command buffer, can hold.
 		remember = compatible && !sourcewaterheld && sourcewater && (cl.worldmodel->engineflags & MDLF_SOURCEBSP) &&
-			vk.frame && vk.frame->backbuf && scene->cbuf != vk.frame->backbuf->cbuf && vk_water_history.views == 1 &&
+			vk.frame && vk.frame->backbuf && scene->cbuf != vk.window->cbuf && vk_water_history.views == 1 &&
 			!level && !r_secondaryview && !r_refdef.insideportal && !r_refdef.capturekind &&
 			r_refdef.stereomethod == STEREO_OFF && !(r_refdef.flags & (RDF_FISHEYE|RDF_NOWORLDMODEL|RDF_WORLDONLY)) &&
 			!scene->cubeface && !vid.vr && cl.splitclients == 1 &&
