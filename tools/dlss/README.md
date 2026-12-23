@@ -4,6 +4,8 @@ World of Surf has two independent experimental Vulkan effects: **DLSS SR** (upsc
 
 ## Where do I get the files?
 
+**CachyOS / Linux x86-64:** [set up native DLSS](#native-linux-setup). Use the Linux game, not Proton, for DLAA and Super Resolution. No Windows PC, full engine checkout or NVIDIA developer account needed.
+
 **Windows x64:** try the [guided setup](#guided-setup-windows-x64) first. For manual installation use **Settings → Graphics → Get DLSS files** or the links below. The runtime buttons ask for confirmation before opening a download in your browser. The game never runs an installer.
 
 **First, check the companion.** `fte-ngx-sr.dll` (Windows) or `fte-ngx-sr.so` (Linux) is the game's bridge, **not** an NVIDIA download. This repository provides [its source](ngx_sr.c) and build tools, not a prebuilt binary. If you don't have it, follow [the Windows NR build guide](#make-the-drop-in-folder-locally) or [the SR-only instructions](#building-the-companion) below. For NR you need the updated companion. Don't download an unrelated DLL with the same name.
@@ -15,6 +17,24 @@ World of Surf has two independent experimental Vulkan effects: **DLSS SR** (upsc
 | Super Resolution or DLAA, Linux x86-64 | [NVIDIA GitHub: libnvidia-ngx-dlss.so.310.9.16](https://raw.githubusercontent.com/NVIDIA/DLSS/v310.9.16/lib/Linux_x86_64/rel/libnvidia-ngx-dlss.so.310.9.16) (57 MiB) | Keep the versioned file, then run `ln -s libnvidia-ngx-dlss.so.310.9.16 libnvidia-ngx-dlss.so` inside `dlss`. |
 
 You don't need a copy of another game. You can use either effect independently. See [NVIDIA's SR licence](https://github.com/NVIDIA/DLSS/blob/v310.9.16/LICENSE.txt) and `LICENSE.txt` inside the NR archive before use. The NR URL comes from the RTX Remix [package list](https://github.com/NVIDIAGameWorks/dxvk-remix/blob/main/packman-external.xml) and [download host configuration](https://github.com/NVIDIAGameWorks/dxvk-remix/blob/main/scripts-common/packman/config.packman.xml).
+
+## Native Linux setup
+
+**For a fast RTX card, try DLAA first.** It keeps the scene at native resolution. If you need more frames, try Quality instead. Neither is DLSS 5 Neural Rendering.
+
+1. Close World of Surf. Use a current NVIDIA driver, Vulkan and the native Linux game (0.2.7 or newer). On CachyOS you need `python`, `gcc`, `bash` and `curl`. The helper does not install system packages.
+2. [Save setup-linux.py](https://raw.githubusercontent.com/ProtoAus/ftequakers/main/tools/dlss/setup-linux.py) to Downloads. You can [inspect the code](setup-linux.py) first. Run it from a terminal **without sudo**:
+
+   ```sh
+   python3 -I ~/Downloads/setup-linux.py
+   ```
+
+3. Select the folder containing `ftesurf64` (no `.exe`) and confirm. You can also pass the folder as an argument. If you run from inside the game folder, it selects that folder. The helper downloads the NVIDIA runtime (57 MiB) plus about 3 MiB of build inputs, checks pinned SHA-256 hashes and builds only the companion. It does not change graphics settings.
+4. Launch the game on Vulkan. In **Settings → Graphics**, set **Anti-aliasing** to **Off** and **DLSS** to **DLAA** or **Quality**. Apply any requested video restart. In a map, look for `[DLSS SR] DLAA` or `[DLSS SR] Quality` with render sizes in the console. Newer builds also show **Active**; 0.2.7 has no status command.
+
+If you already downloaded the Linux runtime, add `--runtime ~/Downloads/libnvidia-ngx-dlss.so.310.9.16`. Use `--check` to check local files without downloading. This checks the companion against its local build receipt, not against an NVIDIA signature. The installer refuses different files. To undo a fresh install, close the game and remove only the files it added under `dlss/`: `fte-ngx-sr.so`, `fte-ngx-sr.so.sha256`, `libnvidia-ngx-dlss.so.310.9.16` and `LICENSE-DLSS.txt`.
+
+**What about Neural Rendering on an RTX 50 series?** The NVIDIA NR package linked here contains a Windows DLL, not a Linux runtime. The native client cannot load that DLL, and the Windows build of World of Surf 0.2.7 does not have the NR pass either. A newer Windows client plus the Windows companion and runtime under Proton is experimental, not a verified installation path. Keep your native install separate.
 
 ## Guided setup (Windows x64)
 
