@@ -6806,6 +6806,8 @@ static void PR_uri_get_callback(struct dl_download *dl)
 	ctx.selfnum = dl->user_num;
 	ctx.spawncount = dl->user_sequence;
 	ctx.response = dl->replycode;
+	if (ctx.response == 404 && *dl->redir)
+		ctx.response = 502;	//FTESurf: the address asked does know it, the host it pointed to doesn't: not the asked server's own "no such thing"
 	ctx.file = dl->file;
 	dl->file = NULL;	//steal the file pointer, so the download code can't close it before we can read it.
 
