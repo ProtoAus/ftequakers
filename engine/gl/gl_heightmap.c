@@ -9023,6 +9023,8 @@ void Mod_Terrain_Create_f(void)
 	vfsfile_t *file;
 	model_t mod;
 	memset(&mod, 0, sizeof(mod));
+	if (Cmd_IsInsecure())
+		return;	//writes a map file
 	if (Cmd_Argc() < 2)
 	{
 		Con_Printf("%s: NAME \"DESCRIPTION\" SKYNAME DEFAULTGROUNDTEX DEFAULTHEIGHT DEFAULTWATER DEFAULTWATERHEIGHT seed\nGenerates a fresh maps/foo.hmp file. You may wish to edit it with notepad later to customise it. You will need csaddon.dat in order to edit the actual terrain.\n", Cmd_Argv(0));

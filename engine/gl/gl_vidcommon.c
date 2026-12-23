@@ -2411,7 +2411,7 @@ static qboolean GLSlang_GenerateIncludes(struct glslparts_s *glsl, const char *s
 		if (!strncmp(incname, "cvar/", 5))
 		{
 			cvar_t *var = Cvar_Get(incname+5, "0", 0, "shader cvars");
-			if (var)
+			if (var && !(var->flags & CVAR_NOUNSAFEEXPAND))
 			{
 				var->flags |= CVAR_SHADERSYSTEM;
 				if (!GLSlang_GenerateIncludes(glsl, var->string, NULL, 0))
@@ -3262,7 +3262,7 @@ static void GLSlang_ProgAutoFields(program_t *prog, struct programpermu_s *pp, c
 		}
 		else
 		{
-			cvar_t *ref = Cvar_FindVar(cvarnames[i]);
+			cvar_t *ref = Shader_FindCvar(cvarnames[i]);
 			if (!ref)
 				continue;	//shouldn't happen...
 

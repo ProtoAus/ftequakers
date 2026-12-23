@@ -10414,6 +10414,8 @@ void SVNET_AddPort_f(void)
 	char *s = Cmd_Argv(1);
 	char *conname = Cmd_Argv(2);
 
+	if (Cmd_IsInsecure())
+		return;
 	if (!*s && !*conname)
 	{
 		Con_Printf("Active Server ports:\n");

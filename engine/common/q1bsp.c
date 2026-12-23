@@ -3850,6 +3850,8 @@ void Mod_BSPX_Strip_f(void)
 	int i;
 	struct bspxrw ctx;
 	qboolean found = false;
+	if (Cmd_IsInsecure())
+		return;	//writes the map file
 	if (Cmd_Argc() != 3)
 		Con_Printf("%s FILENAME NAME: removes an extended lump from the named bsp file\n", Cmd_Argv(0));
 	else if (Mod_BSPXRW_Read(&ctx, Cmd_Argv(1)))
@@ -3899,6 +3901,8 @@ static void Mod_BSPX_Injest_f(void)
 	struct bspxrw ctx;
 	qboolean found = false;
 	qofs_t sz;
+	if (Cmd_IsInsecure())
+		return;	//writes the map file
 	if (Cmd_Argc() <= 2)
 		Con_Printf("%s FILENAME <all|LUMPNAMELIST>: inserts external supplementary resources into the bsp. "CON_WARNING"REMEMBER TO BACK-UP FIRST!\n", Cmd_Argv(0));
 	else if (Mod_BSPXRW_Read(&ctx, Cmd_Argv(1)))

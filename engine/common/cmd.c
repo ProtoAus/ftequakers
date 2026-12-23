@@ -1820,10 +1820,15 @@ static void Cmd_AliasEdit_f (void)
 {
 	char *alias = Cmd_AliasExist(Cmd_Argv(1), RESTRICT_LOCAL);
 	char quotedalias[2048];
+	if (Cmd_IsInsecure())
+		return;	//FTESurf: the input line is the player's, Enter runs it as typed
 	if (alias)
 	{
 		COM_QuotedString(alias, quotedalias, sizeof(quotedalias), false);
-		Key_ConsoleReplace(va("alias %s %s", Cmd_Argv(1), quotedalias));
+		if (Cmd_OutsideTextSafe(Cmd_Argv(1), false))
+			Key_ConsoleReplace(va("alias %s %s", Cmd_Argv(1), quotedalias));
+		else
+			Con_Printf("That alias has a name a command can't take\n");
 	}
 	else
 		Con_Printf("Not an alias\n");

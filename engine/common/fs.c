@@ -1140,6 +1140,7 @@ static qboolean FS_GamedirIsOkay(const char *path, qboolean verbose)
 		!Q_strncasecmp(path, "help", 4) ||		//don't pollute this
 		!Q_strncasecmp(path, "bin", 3) ||		//if scripts try executing stuff here then we want to make extra sure that we don't allow writing anything within it.
 		!Q_strncasecmp(path, "lib", 3) ||		//same deal
+		!Q_strncasecmp(path, "dlss", 4) ||		//FTESurf: the player's own library files (vk_dlss)
 		!Q_strncasecmp(path, "httpq", 5))		//FTESurf Patch 1704: run evidence waiting for upload (cl_receipt.c); never a gamedir or package
 	{
 		if (verbose)
@@ -10431,9 +10432,9 @@ static void FS_ChangeGame_f(void)
 		{
 			man = mod->manifest;
 			if (man)
-				Con_Printf("\t^[%s\\tip\\%s\n%s\\type\\fs_changegame \"%u\" //%s%s^] (%s)\n", mod->description?mod->description:man->formalname, man->installation, man->filename?man->filename:"<INTERNAL>", i+1, man->filename, Cmd_LinkTag(man->filename, NULL), man->basedir?man->basedir:"not installed");
+				Con_Printf("\t^[Game %u\\type\\fs_changegame \"%u\"%s^]: %s (%s, %s, %s)\n", i+1, i+1, Cmd_LinkTag(NULL, NULL), mod->description?mod->description:man->formalname, man->installation, man->filename?man->filename:"<INTERNAL>", man->basedir?man->basedir:"not installed");	//FTESurf: a mod's own words stay out of the link
 			else
-				Con_Printf("\t^[%s\\type\\gamedir \"%s\"%s^]\n", mod->description?mod->description:mod->gamedir, mod->gamedir, Cmd_LinkTag(mod->gamedir, NULL));
+				Con_Printf("\t^[%s\\type\\gamedir \"%s\"%s^]%s%s\n", mod->gamedir, mod->gamedir, Cmd_LinkTag(mod->gamedir, NULL), mod->description?": ":"", mod->description?mod->description:"");
 		}
 	}
 	else

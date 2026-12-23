@@ -1207,6 +1207,14 @@ void QCBUILTIN PF_SubConGetSet (pubprogfuncs_t *prinst, struct globalvars_s *pr_
 		//null if it doesn't exist
 		return;
 	}
+#ifdef CSQC_DAT
+	{
+		extern world_t csqc_world;
+		extern console_t *con_main;
+		if (con == con_main && prinst == csqc_world.progs)
+			value = NULL;	//FTESurf: the player's own console, csprogs may only read its state
+	}
+#endif
 	if (!strcmp(field, "title"))
 	{
 		RETURN_TSTRING(con->title);

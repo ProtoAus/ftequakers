@@ -2393,6 +2393,12 @@ void CL_Rcon_f (void)
 	int		i;
 	netadr_t	to;
 
+	if (Cmd_IsInsecure())
+	{	//FTESurf: the player's password signs only what the player typed
+		Con_DPrintf("rcon: only from the player's own console\n");
+		return;
+	}
+
 	i = 1;
 	password = rcon_password.string;
 	if (!*password)	//FIXME: this is strange...
@@ -4123,7 +4129,7 @@ void CL_Packet_f (void)
 	}
 
 
-	if (Cmd_FromGamecode())	//some mvdsv servers stuffcmd a packet command which lets them know which ip the client is from.
+	if (Cmd_IsInsecure())	//some mvdsv servers stuffcmd a packet command which lets them know which ip the client is from.
 	{						//unfortunatly, 50% of servers are badly configured resulting in them poking local services that THEY MUST NOT HAVE ACCESS TO.
 		const char *addrdesc;
 		const char *realdesc;
@@ -4135,16 +4141,19 @@ void CL_Packet_f (void)
 
 		if (!NET_CompareAdr(&adr, &cls.netchan.remote_address))
 		{
-			if (NET_ClassifyAddress(&adr, &addrdesc) < ASCOPE_LAN)
+			enum addressscope_e scope = NET_ClassifyAddress(&adr, &addrdesc);
+			enum addressscope_e realscope = NET_ClassifyAddress(&cls.netchan.remote_address, &realdesc);
+			if (scope < ASCOPE_LAN || scope < realscope)	//FTESurf: nor a LAN address for a server outside the LAN
 			{
-				if (NET_ClassifyAddress(&cls.netchan.remote_address, &realdesc) < ASCOPE_LAN)
+				if (realscope < ASCOPE_LAN)
 				{	//this isn't necessarily buggy... but its still a potential exploit so we need to block it regardless.
 					Con_Printf (CON_WARNING "Ignoring buggy %s realip request for %s server.\n", addrdesc, realdesc);
+					return;
 				}
 				else
 				{
 					adr = cls.netchan.remote_address;
-					Con_Printf (CON_WARNING "Ignoring buggy %s realip request, sending to %s server instead.\n", addrdesc, realdesc);
+					Con_Printf (CON_WARNING "Ignoring buggy %s realip request, sending to %s server instead.\n", addrdesc, realdesc?realdesc:"this");
 				}
 			}
 		}
@@ -4202,7 +4211,7 @@ void CL_Packet_f (void)
 		return;
 	NET_SendPacket (cls.sockets, out-send, send, &adr);
 
-	if (Cmd_FromGamecode())
+	if (Cmd_IsInsecure())
 	{
 		//realip
 		char *temp = Z_Malloc(strlen(in)+1);

@@ -4157,7 +4157,7 @@ static VkResult BE_CreatePipeline(program_t *p, unsigned int shaderflags, unsign
 		}
 		else
 		{
-			var = cvars ? cvars[k++] : Cvar_FindVar(name);
+			var = cvars ? cvars[k++] : Shader_FindCvar(name);
 			if (var)
 			{
 				for (u = 0; u < size && u < 4; u++)
@@ -4661,7 +4661,7 @@ static qboolean VKBE_WarmResolveCvars(const program_t *p, cvar_t **out)
 		{
 			if (k >= VK_WARM_CVARS)
 				return false;
-			out[k++] = Cvar_FindVar(name);
+			out[k++] = Shader_FindCvar(name);
 		}
 		cvardata += 4*size;
 	}

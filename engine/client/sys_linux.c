@@ -440,6 +440,8 @@ static void Sys_Register_File_Associations_f(void)
 	char scheme[MAX_OSPATH];
 	const char *schemes = fs_manifest->schemes;
 
+	if (Cmd_IsInsecure())
+		return;
 	if (1)
 	{	//user
 		const char *data = getenv("XDG_DATA_HOME");

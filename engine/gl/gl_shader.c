@@ -498,6 +498,13 @@ static float Com_FloatArgument(const char *shadername, char *arg, size_t arglen,
 	}
 	return def;	//not present.
 }
+//FTESurf: a map's or a server's shader names the cvar it reads, so one whose value is hidden isn't found (as cvar_string)
+cvar_t *Shader_FindCvar(const char *name)
+{
+	cvar_t *var = Cvar_FindVar(name);
+	return (var && (var->flags & CVAR_NOUNSAFEEXPAND)) ? NULL : var;
+}
+
 #define Shader_FloatArgument(s,k) (Com_FloatArgument(s->name,k,strlen(k),0))
 
 
@@ -768,7 +775,9 @@ static qboolean Shader_EvaluateCondition(shader_t *shader, const char **ptr)
 		else
 		{
 			cv = Cvar_Get(token, "", 0, "Shader Conditions");
-			if (cv)
+			if (cv && (cv->flags & CVAR_NOUNSAFEEXPAND))
+				lhs = 0;
+			else if (cv)
 			{
 				cv->flags |= CVAR_SHADERSYSTEM;
 				lhs = cv->value;
@@ -880,7 +889,7 @@ static float Shader_ParseFloat(shader_t *shader, const char **ptr, float default
 		else
 		{
 			cvar_t *var;
-			var = Cvar_FindVar(token+1);
+			var = Shader_FindCvar(token+1);
 			if (var)
 			{
 				if (*var->string)
@@ -906,7 +915,7 @@ static void Shader_ParseVector(shader_t *shader, const char **ptr, vec3_t v)
 	if (*token == '$')
 	{
 		cvar_t *var;
-		var = Cvar_FindVar(token+1);
+		var = Shader_FindCvar(token+1);
 		if (!var)
 		{
 			v[0] = 1;
@@ -1118,7 +1127,7 @@ qboolean Shader_ParseSkySides (char *shadername, char *texturename, texid_t *ima
 	if (*texturename == '$')
 	{
 		cvar_t *v;
-		v = Cvar_FindVar(texturename+1);
+		v = Shader_FindCvar(texturename+1);
 		if (v)
 			texturename = v->string;
 	}
@@ -2682,7 +2691,7 @@ static qboolean Shader_LoadPermutations(char *name, program_t *prog, char *scrip
 				else
 					strcpy(valuebuf, "0");
 				var = Cvar_Get(namebuf, valuebuf, CVAR_SHADERSYSTEM, "GLSL Variables");
-				if (var)
+				if (var && !(var->flags & CVAR_NOUNSAFEEXPAND))
 				{
 					var->flags |= CVAR_SHADERSYSTEM;
 					if (srgb)

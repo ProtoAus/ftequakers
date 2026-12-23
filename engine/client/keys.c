@@ -907,6 +907,8 @@ in particular not con_commandmatch, so ENTER still means "run my line".
 static void Key_ConSetLine (const char *s);
 static void Key_ConSetText_f (void)
 {
+	if (Cmd_IsInsecure())
+		return;	//FTESurf: the input line is the player's, Enter runs it as typed
 	Key_ConSetLine(Cmd_Argc() > 1 ? Cmd_Args() : "");
 	Key_UpdateCompletionDesc();
 	con_commandmatch = 0;	//Patch 846: after, since that sets row 1 (seen highlighted in p846popup)
