@@ -9761,6 +9761,8 @@ static enum addressscope_e NET_ClassifyAddressipv4(int ip, const char **outdesc)
 		scope = ASCOPE_LAN, desc = localtext("private");
 	else if ((ip&BigLong(0xffc00000)) == BigLong(0x64400000))	//100.64.x.x/10
 		scope = ASCOPE_LAN, desc = localtext("CGNAT");
+	else if ((ip&BigLong(0xe0000000)) == BigLong(0xe0000000))	//224.x.x.x/4 and up: multicast, reserved, broadcast
+		scope = ASCOPE_LINK, desc = localtext("multicast");
 	else if (ip == BigLong(0x00000000))	//0.0.0.0/32
 		scope = ASCOPE_HOST, desc = "any";
 
@@ -9791,6 +9793,10 @@ enum addressscope_e NET_ClassifyAddress(netadr_t *adr, const char **outdesc)
 			scope = ASCOPE_HOST, desc = "localhost";
 		else if (memcmp(adr->address.ip6, "\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0", 16) == 0)	//::
 			scope = ASCOPE_HOST, desc = "any";
+		else if (adr->address.ip6[0] == 0xff)	//ff00::/8
+			scope = ASCOPE_LINK, desc = localtext("multicast");
+		else if (memcmp(adr->address.ip6, "\0\x64\xff\x9b\0\0\0\0\0\0\0\0", 12) == 0)	//64:ff9b::x.y.z.w
+			scope = NET_ClassifyAddressipv4(*(int*)(adr->address.ip6+12), &desc);
 		else if (memcmp(adr->address.ip6, "\0\0\0\0\0\0\0\0\0\0\xff\xff", 12) == 0)	//::ffff:x.y.z.w
 		{
 			scope = NET_ClassifyAddressipv4(*(int*)(adr->address.ip6+12), &desc);

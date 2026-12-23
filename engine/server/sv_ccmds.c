@@ -1545,10 +1545,10 @@ void SV_Map_f (void)
 #ifdef NQPROT
 		if (dpcompat_nopreparse.ival)
 		{	//wipe broadcasts here...
-			sv.reliable_datagram.cursize = 0;
-			sv.datagram.cursize = 0;
-			sv.nqreliable_datagram.cursize = 0;
-			sv.nqdatagram.cursize = 0;
+			SZ_Clear(&sv.reliable_datagram);
+			SZ_Clear(&sv.datagram);
+			SZ_Clear(&sv.nqreliable_datagram);
+			SZ_Clear(&sv.nqdatagram);
 		}
 #endif
 

@@ -127,8 +127,8 @@ void SV_LoadClientDemo_f (void)
 	olddemotime = realtime;
 	while (SV_ReadMVD())
 	{
-		sv.datagram.cursize = 0;
-		sv.reliable_datagram.cursize = 0;
+		SZ_Clear(&sv.datagram);
+		SZ_Clear(&sv.reliable_datagram);
 	}
 
 	//if we did need reconnect, continue needing it cos I can't be bothered to play with multiple buffers etc.
