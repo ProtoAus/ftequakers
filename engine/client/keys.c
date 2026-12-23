@@ -4551,10 +4551,11 @@ void Key_Bind_f (void)
 			if (alias)
 			{
 				COM_QuotedString(alias, quotedalias, sizeof(quotedalias), false);
-				Con_Printf ("^[\"%s\"\\type\\bind %s %s^] = ^[\"%s\"\\type\\alias %s %s^]%s\n", keyname, Cmd_Argv(1), quotedbind, keybindings[b][modifier], keybindings[b][modifier], quotedalias, leveldesc);
+				Con_Printf ("^[\"%s\"\\type\\bind %s %s%s^]", keyname, Cmd_Argv(1), quotedbind, Cmd_LinkTag(Cmd_Argv(1), keybindings[b][modifier]));
+				Con_Printf (" = ^[\"%s\"\\type\\alias %s %s%s^]%s\n", keybindings[b][modifier], keybindings[b][modifier], quotedalias, Cmd_LinkTag(keybindings[b][modifier], alias), leveldesc);
 			}
 			else
-				Con_Printf ("^[\"%s\"\\type\\bind %s %s^] = \"%s\"%s\n", keyname, keybindings[b][modifier], Cmd_Argv(1), keybindings[b][modifier], leveldesc);
+				Con_Printf ("^[\"%s\"\\type\\bind %s %s%s^] = \"%s\"%s\n", keyname, Cmd_Argv(1), quotedbind, Cmd_LinkTag(Cmd_Argv(1), keybindings[b][modifier]), keybindings[b][modifier], leveldesc);
 		}
 		else
 			Con_Printf ("\"%s\" is not bound\n", keyname);

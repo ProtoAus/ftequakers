@@ -2079,7 +2079,7 @@ int QDECL Plug_List_Print(const char *fname, qofs_t fsize, time_t modtime, void 
 				if (!Q_strncasecmp(plug->filename, parm, strlen(parm)) && !Q_strcasecmp(plug->filename+strlen(parm), fname))
 					return true;
 			}
-			Con_Printf("^[^1%s%s\\type\\plug_load %s\\^]: not loaded\n", (const char*)parm, fname, plugname+((!Q_strncasecmp(plugname,PLUGINPREFIX, strlen(PLUGINPREFIX)))?strlen(PLUGINPREFIX):0));
+			Con_Printf("^[^1%s%s\\type\\plug_load %s%s^]: not loaded\n", (const char*)parm, fname, plugname+((!Q_strncasecmp(plugname,PLUGINPREFIX, strlen(PLUGINPREFIX)))?strlen(PLUGINPREFIX):0), Cmd_LinkTag(plugname, NULL));
 		}
 	}
 	return true;
@@ -2097,9 +2097,9 @@ void Plug_List_f(void)
 	Con_Printf("Loaded plugins:\n");
 	for (plug = plugs; plug; plug = plug->next)
 		if (plug->lib && FS_DisplayPath(plug->filename, FS_SYSTEM, displaypath, sizeof(displaypath)))
-			Con_Printf("^[^2%s\\type\\plug_close %s\\^]: loaded\n", displaypath, plug->name);
+			Con_Printf("^[^2%s\\type\\plug_close %s%s^]: loaded\n", displaypath, plug->name, Cmd_LinkTag(plug->name, NULL));
 		else
-			Con_Printf("^[^2%s\\type\\plug_close %s\\^]: loaded\n", plug->filename, plug->name);
+			Con_Printf("^[^2%s\\type\\plug_close %s%s^]: loaded\n", plug->filename, plug->name, Cmd_LinkTag(plug->name, NULL));
 
 	if (staticplugins[0].name)
 	{

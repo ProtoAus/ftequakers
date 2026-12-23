@@ -612,27 +612,27 @@ static int Con_BuildCompletion(console_t *con, const char *text, int maxrows)
 			{
 				/*Never turn completion into a password/key disclosure surface.*/
 				if (strcmp(def, cur))
-					Con_PushCompletion(con, va("^[^%i/%s^]  ^3<value hidden>^7  ^9(default hidden)^7", col, c->completions[i].text));
+					Con_PushCompletion(con, va("^[^%i/%s%s^]  ^3<value hidden>^7  ^9(default hidden)^7", col, c->completions[i].text, Cmd_LinkTag(c->completions[i].text, NULL)));
 				else
-					Con_PushCompletion(con, va("^[^%i/%s^]  ^9<value hidden> (default)^7", col, c->completions[i].text));
+					Con_PushCompletion(con, va("^[^%i/%s%s^]  ^9<value hidden> (default)^7", col, c->completions[i].text, Cmd_LinkTag(c->completions[i].text, NULL)));
 			}
 			else if (Cvar_ServerValue(var))
 			{	/*FTESurf Patch 1641: on a remote server the row shows the value the game runs.*/
 				Con_EscapeConsoleMarkup(Cvar_ServerValue(var), safecur, sizeof(safecur));
-				Con_PushCompletion(con, va("^[^%i/%s^]  ^3\"%s\"^7  ^9(on the server)^7", col, c->completions[i].text, safecur));
+				Con_PushCompletion(con, va("^[^%i/%s%s^]  ^3\"%s\"^7  ^9(on the server)^7", col, c->completions[i].text, Cmd_LinkTag(c->completions[i].text, NULL), safecur));
 			}
 			else
 			{
 				Con_EscapeConsoleMarkup(def, safedef, sizeof(safedef));
 				Con_EscapeConsoleMarkup(cur, safecur, sizeof(safecur));
 				if (strcmp(def, cur))
-					Con_PushCompletion(con, va("^[^%i/%s^]  ^3\"%s\"^7  ^9(default \"%s\")^7", col, c->completions[i].text, safecur, safedef));
+					Con_PushCompletion(con, va("^[^%i/%s%s^]  ^3\"%s\"^7  ^9(default \"%s\")^7", col, c->completions[i].text, Cmd_LinkTag(c->completions[i].text, NULL), safecur, safedef));
 				else
-					Con_PushCompletion(con, va("^[^%i/%s^]  ^9\"%s\" (default)^7", col, c->completions[i].text, safedef));
+					Con_PushCompletion(con, va("^[^%i/%s%s^]  ^9\"%s\" (default)^7", col, c->completions[i].text, Cmd_LinkTag(c->completions[i].text, NULL), safedef));
 			}
 		}
 		else
-			Con_PushCompletion(con, va("^[^%i/%s^]", col, c->completions[i].text));
+			Con_PushCompletion(con, va("^[^%i/%s%s^]", col, c->completions[i].text, Cmd_LinkTag(c->completions[i].text, NULL)));
 	}
 
 	/*
@@ -2776,7 +2776,7 @@ int Con_DrawInput (console_t *con, qboolean focused, int left, int right, int y,
 //			if (desc)
 //				end = COM_ParseFunString((COLOR_GREEN<<CON_FGSHIFT), va("^[^%i/%s\\tip\\%s^]\t", col, cmd, desc), s+con->completionline->length, (con->completionline->maxlength-con->completionline->length)*sizeof(maskedtext[0]), true);
 //			else
-				end = COM_ParseFunString((COLOR_GREEN<<CON_FGSHIFT), va("^[^%i/%s^]\t", col, cmd), s+con->completionline->length, (con->completionline->maxlength-con->completionline->length)*sizeof(maskedtext[0]), true);
+				end = COM_ParseFunString((COLOR_GREEN<<CON_FGSHIFT), va("^[^%i/%s%s^]\t", col, cmd, Cmd_LinkTag(cmd, NULL)), s+con->completionline->length, (con->completionline->maxlength-con->completionline->length)*sizeof(maskedtext[0]), true);
 			con->completionline->length = end - s;
 		}
 		if (c->extra)

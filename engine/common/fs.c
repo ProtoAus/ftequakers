@@ -10431,9 +10431,9 @@ static void FS_ChangeGame_f(void)
 		{
 			man = mod->manifest;
 			if (man)
-				Con_Printf("\t^[%s\\tip\\%s\n%s\\type\\fs_changegame \"%u\" //%s^] (%s)\n", mod->description?mod->description:man->formalname, man->installation, man->filename?man->filename:"<INTERNAL>", i+1, man->filename, man->basedir?man->basedir:"not installed");
+				Con_Printf("\t^[%s\\tip\\%s\n%s\\type\\fs_changegame \"%u\" //%s%s^] (%s)\n", mod->description?mod->description:man->formalname, man->installation, man->filename?man->filename:"<INTERNAL>", i+1, man->filename, Cmd_LinkTag(man->filename, NULL), man->basedir?man->basedir:"not installed");
 			else
-				Con_Printf("\t^[%s\\type\\gamedir \"%s\"^]\n", mod->description?mod->description:mod->gamedir, mod->gamedir);
+				Con_Printf("\t^[%s\\type\\gamedir \"%s\"%s^]\n", mod->description?mod->description:mod->gamedir, mod->gamedir, Cmd_LinkTag(mod->gamedir, NULL));
 		}
 	}
 	else
