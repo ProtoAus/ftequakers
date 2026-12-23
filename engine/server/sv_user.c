@@ -76,6 +76,7 @@ evalc_t	evalc_mtick, evalc_mtickrate, evalc_mcarry;	//FTESurf Patch 325
 evalc_t	evalc_mstamina;	//Patch 1589
 static evalc_t evalc_cs16_lastbatch, evalc_cs16_nativepost;
 static void SV_PostRunCmdImpl(void);
+static qboolean SV_ClientMayPrint(client_t *c);	//FTESurf P1998: a connection's lines on the console are limited
 evalc_t	evalc_pmepoch, evalc_physcrc, evalc_portalx, evalc_portalorg, evalc_portalvel;	//FTESurf Patch 346
 static evalc_t evalc_gunportalx;
 evalc_t	evalc_pmhold;		//FTESurf Patch 380
@@ -1712,14 +1713,16 @@ void SVQ2_ConfigStrings_f (void)
 
 	if (host_client->state != cs_connected)
 	{
-		Con_DPrintf ("configstrings not valid -- already spawned\n");
+		if (developer.ival && SV_ClientMayPrint(host_client))
+			Con_DPrintf ("configstrings not valid -- already spawned\n");
 		return;
 	}
 
 	// handle the case of a level changing while a client was connecting
 	if ( atoi(Cmd_Argv(1)) != svs.spawncount )
 	{
-		Con_DPrintf ("SV_Configstrings_f from different level\n");
+		if (developer.ival && SV_ClientMayPrint(host_client))
+			Con_DPrintf ("SV_Configstrings_f from different level\n");
 		SV_New_f ();
 		return;
 	}
@@ -1821,14 +1824,16 @@ void SVQ2_BaseLines_f (void)
 
 	if (host_client->state != cs_connected)
 	{
-		Con_Printf ("baselines not valid -- already spawned\n");
+		if (SV_ClientMayPrint(host_client))
+			Con_Printf ("baselines not valid -- already spawned\n");
 		return;
 	}
 
 	// handle the case of a level changing while a client was connecting
 	if ( atoi(Cmd_Argv(1)) != svs.spawncount )
 	{
-		Con_Printf ("SV_Baselines_f from different level\n");
+		if (SV_ClientMayPrint(host_client))
+			Con_Printf ("SV_Baselines_f from different level\n");
 		SV_New_f ();
 		return;
 	}
@@ -2732,19 +2737,22 @@ void SVQW_PreSpawn_f (void)
 
 	if (host_client->state != cs_connected)
 	{
-		Con_Printf ("prespawn not valid -- already spawned\n");
+		if (SV_ClientMayPrint(host_client))
+			Con_Printf ("prespawn not valid -- already spawned\n");
 		return;
 	}
 	if (host_client->prespawn_stage != PRESPAWN_MAPCHECK)
 	{
-		Con_Printf("Wrong stage for prespawn command\n");
+		if (SV_ClientMayPrint(host_client))
+			Con_Printf("Wrong stage for prespawn command\n");
 		return;
 	}
 
 	// handle the case of a level changing while a client was connecting
 	if ( atoi(Cmd_Argv(1)) != svs.spawncount)
 	{
-		Con_Printf ("SV_PreSpawn_f from different level\n");
+		if (SV_ClientMayPrint(host_client))
+			Con_Printf ("SV_PreSpawn_f from different level\n");
 		//FIXME: we shouldn't need the following line.
 		SV_New_f ();
 		return;
@@ -2798,7 +2806,8 @@ void SVQW_Spawn_f (void)
 
 	if (host_client->state != cs_connected)
 	{
-		Con_Printf ("Spawn not valid -- already spawned\n");
+		if (SV_ClientMayPrint(host_client))
+			Con_Printf ("Spawn not valid -- already spawned\n");
 		return;
 	}
 	if (host_client->prespawn_stage <= PRESPAWN_SPAWN)
@@ -2811,7 +2820,8 @@ void SVQW_Spawn_f (void)
 // handle the case of a level changing while a client was connecting
 	if ( atoi(Cmd_Argv(1)) != svs.spawncount)
 	{
-		Con_Printf ("SV_Spawn_f from different level\n");
+		if (SV_ClientMayPrint(host_client))
+			Con_Printf ("SV_Spawn_f from different level\n");
 		SV_New_f ();
 		return;
 	}
@@ -3286,7 +3296,8 @@ void SV_Begin_f (void)
 	// handle the case of a level changing while a client was connecting
 	if ( atoi(Cmd_Argv(1)) != svs.spawncount)
 	{	//check this first, because SV_New_f does nothing for a client that's already spawned.
-		Con_Printf ("SV_Begin_f from different level\n");
+		if (SV_ClientMayPrint(host_client))
+			Con_Printf ("SV_Begin_f from different level\n");
 		SV_New_f ();
 		return;
 	}
@@ -7282,7 +7293,8 @@ static void SVNQ_Spawn_f (void)
 
 	if (host_client->state != cs_connected)
 	{
-		Con_Printf ("spawn not valid -- already spawned\n");
+		if (SV_ClientMayPrint(host_client))
+			Con_Printf ("spawn not valid -- already spawned\n");
 		return;
 	}
 
@@ -8124,17 +8136,13 @@ static qboolean SV_ClientQCAdmit(size_t bytes)
   echo is now cut short, and a connection's echoes are limited to sv_cmdecho_rate a second (sv_cmdecho_burst at once);
   the number held back is printed with its next echo. Measured honest clients: at most 11 commands a second (37 in 10 s)
   outside downloads, whose nextdl commands come at up to 1,900 a second.*/
-static cvar_t sv_cmdecho_rate = CVARD("sv_cmdecho_rate", "20", "FTESurf P1998: developer echoes of one connection's commands a second; the rest are counted. 0: no limit.");
+static cvar_t sv_cmdecho_rate = CVARD("sv_cmdecho_rate", "20", "FTESurf P1998: console lines about one connection's commands a second; the rest are counted. 0: no limit.");
 static cvar_t sv_cmdecho_burst = CVARD("sv_cmdecho_burst", "100", "FTESurf P1998: ...this many at once.");
-static void SV_CommandEcho(client_t *c, const char *s)
+//takes one of the connection's lines; false if it has none left (counted, and the count is printed with its next line)
+static qboolean SV_ClientMayPrint(client_t *c)
 {
-	int level = (c->netchan.remote_address.type==NA_LOOPBACK)?2:1;
-	extern cvar_t log_developer;
-	char text[132];
 	double now, burst;
 
-	if (developer.ival < level && !log_developer.ival)
-		return;	//Con_DLPrintf would not print it
 	if (sv_cmdecho_rate.value > 0)
 	{
 		now = Sys_DoubleTime();
@@ -8151,16 +8159,27 @@ static void SV_CommandEcho(client_t *c, const char *s)
 		if (c->cmdecho_tokens < 1)
 		{
 			c->cmdecho_held++;
-			return;
+			return false;
 		}
 		c->cmdecho_tokens -= 1;
 	}
 	if (c->cmdecho_held)
 	{
-		Con_DLPrintf(level, "(%u commands from %s not shown)\n", c->cmdecho_held, c->name);
+		Con_Printf("(%u lines about %s not shown)\n", c->cmdecho_held, c->name);
 		c->cmdecho_held = 0;
 	}
-	Con_DLPrintf(level, "Client command: %s\n", SV_OutsideText(s, text, sizeof(text)));
+	return true;
+}
+static void SV_CommandEcho(client_t *c, const char *s)
+{
+	int level = (c->netchan.remote_address.type==NA_LOOPBACK)?2:1;
+	extern cvar_t log_developer;
+	char text[132];
+
+	if (developer.ival < level && !log_developer.ival)
+		return;	//Con_DLPrintf would not print it
+	if (SV_ClientMayPrint(c))
+		Con_DLPrintf(level, "Client command: %s\n", SV_OutsideText(s, text, sizeof(text)));
 }
 
 static void SV_ExecuteUserCommandRun (const char *s, qboolean fromQC, qboolean indebt)
@@ -8301,7 +8320,8 @@ static void SV_ExecuteUserCommandRun (const char *s, qboolean fromQC, qboolean i
 			return;
 		}
 #endif
-		Con_DPrintf ("Bad user command: %s\n", Cmd_Argv(0));	//FTESurf: developer only, a packet can hold 20,000 of them
+		if (developer.ival && SV_ClientMayPrint(host_client))
+			Con_DPrintf ("Bad user command: %s\n", Cmd_Argv(0));	//FTESurf: developer only, a packet can hold 20,000 of them
 	}
 
 	host_client = oldhost;
@@ -11350,7 +11370,8 @@ static void SV_ExecuteClientMessageBody (client_t *cl)
 
 					if (calculatedChecksum != checksum)
 					{
-						Con_DPrintf ("Failed command checksum for %s(%d) (%d != %d)\n",
+						if (developer.ival && SV_ClientMayPrint(cl))
+							Con_DPrintf ("Failed command checksum for %s(%d) (%d != %d)\n",
 							split->name, split->netchan.incoming_sequence, checksum, calculatedChecksum);
 						break;
 					}
@@ -11774,7 +11795,8 @@ nextseat:
 
 					if (calculatedChecksum != checksum)
 					{
-						Con_DPrintf ("Failed command checksum for %s(%d) (%d != %d)\n",
+						if (developer.ival && SV_ClientMayPrint(cl))
+							Con_DPrintf ("Failed command checksum for %s(%d) (%d != %d)\n",
 							cl->name, cl->netchan.incoming_sequence, checksum, calculatedChecksum);
 						return;
 					}
