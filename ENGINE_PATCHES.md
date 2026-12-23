@@ -1,5 +1,37 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2672 — Compare DLSS NR and prepare a personal Windows install
+
+**Problem.** Players had to change settings to compare images, and a browser download alone does not provide FTE's companion.
+
+**Change.** Hold +dlss_compare to show the input to NR. The model keeps running to preserve history; SR settings and intensity do not change. Two keys can hold it, release restores the enhanced image. Ask NGX for both extension count and array in the same call. The Windows setup helper confirms the download, verifies pinned hashes and NVIDIA runtime signatures, builds and probes a missing companion locally and does not replace different files. The optional Windows CI check is manual, requires explicit SDK authorization, and publishes no artifacts. No vendor files in the source tree.
+
+**Verified.** Linux and Windows clients built, three QC programs compiled without warnings. The Linux SR SDK returned the required instance extension in one call. Menu clicks added and cleared a J binding, the tooltip changed to Hold J, B stayed bound. Observed that menu bindings run at the restricted client level; the comparison command accepts that level but not server commands. Diagnostic Vulkan colour checks switched from NR to SR, stayed there on releasing one of two holds, restored NR on releasing both, and showed the real failure status when NR failed. Offline PowerShell tests covered hash refusal, first install, merge and rollback. Mocked SR setup checked preview, cancellation, signature rejection and repeat install. No hosted run, Windows setup, MSVC link or model execution here.
+
+## Patch 2671 — Correct DLSS NR colour, jitter and feature lifetime
+
+**Problem.** Unbounded colour, missing guide jitter, duplicate same-size handles and incomplete outputs could break NR. Exposure sampling followed the input flags instead of the returned FP16 format.
+
+**Change.** Companion ABI 4 passes render-pixel jitter. Prepare a bounded SDR proxy, apply the NR change to the original scene before bloom, retain highlight energy, handle allocation failures and synchronize future writes. Keep NR history separate from feature creation. Older companions still work for SR via ABI 2.
+
+**Verified.** Both shaders built and validated; SDK helper test with jitter and zero jitter, Windows companion objects with and without NR, Linux ABI probes. Diagnostic GPU test initially caught a black frame despite Active; corrected the second texture binding. Native, TAA, SR, 1.25 highlight with DLAA and forced NR failure matched expected colours within two codes for over 95% of pixels. One NR handle across mode changes, zero at shutdown.
+
+## Patch 2670 — Get DLSS files in Graphics
+
+**Problem.** The file names did not tell players where to get the right runtimes.
+
+**Change.** A MENU-only builtin knows three fixed HTTPS destinations, not arbitrary URLs. The Graphics page links the companion guide, platform SR runtime and Windows NR archive. Downloads need a second click. A real press and release gates desktop browser requests.
+
+**Verified.** Confirmed the three -nobrowse URLs in order through menu clicks. Checked response signatures and Linux/Windows binary destinations. Real desktop handoff untested.
+
+## Patch 2668 — Optional Vulkan DLSS 5 Neural Rendering and vendor colours
+
+**Problem.** P2655 only invoked Super Resolution; dropping in a Neural Rendering runtime could not add a pass.
+
+**Change.** Separate SR/NR discovery, extension requirements, lifetimes and read-only renderer statuses. vk_dlss_nr 0 (default), 1 Subtle, 2 Medium, 3 Full; native or resolved scene with original depth and camera motion before the HUD. The Graphics panels show green NVIDIA and red AMD labels. No bundled SDK or runtime.
+
+**Verified.** Menu clicks 0/1/2/3/0 with stable SR, Reflex, MSAA and scale. Diagnostic Vulkan pass preserved HUD and SR on NR failure. Still experimental: actual NVIDIA output, Windows setup, moving objects and performance need a supported card. No individual object vectors or native Linux NR runtime.
+
 ## Patch 2664 — OpenGL rays replace the reflection in the Source material (client + hl2 plugin + menu)
 
 **Problem.** A floor could show both the map's cubemap and another reflection. Turning up the strength made even rock and snow look like mirrors.

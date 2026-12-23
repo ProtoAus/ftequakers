@@ -113,6 +113,12 @@ def main():
             raise ValueError(f'Expected one depth=1 sampler and defs.h in {name}')
         programs[name + '_ms'] = source.replace(' depth=1', ' depth:2DMS=1', 1).replace(
             '#include "sys/defs.h"', f'#define {define}\n#include "sys/defs.h"', 1)
+    # P2671: use the same SDR shoulder on the way into NR and when restoring scene highlights.
+    signal = (sources / 'ftesurf_nr_signal.glsl').read_text()
+    if not signal.startswith('!!samps scene=0\n'):
+        raise ValueError('Expected a single scene sampler in ftesurf_nr_signal')
+    programs['ftesurf_nr_signal'] = signal
+    programs['ftesurf_nr_restore'] = signal.replace('!!samps scene=0\n', '!!samps scene=0 enhanced=1\n#define NR_RESTORE\n', 1)
     motion = (sources / 'ftesurf_camera_motion.glsl').read_text()
     depth_sampler = '!!samps depth=0\n'
     if not motion.startswith(depth_sampler):

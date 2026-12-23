@@ -7,6 +7,9 @@
 #include "../../engine/vk/vk_dlss_api.h"
 #include "nvsdk_ngx_helpers.h"
 #include "nvsdk_ngx_helpers_vk.h"
+#ifdef FTE_DLSS_NR
+#include "nvsdk_ngx_helpers_dlssnr_vk.h"
+#endif
 
 #ifdef _WIN32
 #include <windows.h>
@@ -75,16 +78,31 @@ static int paths(const char *path)
 	return 1;
 }
 
-static int extensions(VkInstance instance, VkPhysicalDevice gpu, uint32_t *count, VkExtensionProperties **out)
+static int feature_extensions(NVSDK_NGX_Feature feature, VkInstance instance, VkPhysicalDevice gpu,
+	uint32_t *count, VkExtensionProperties **out)
 {
 	NVSDK_NGX_FeatureDiscoveryInfo info = {
-		NVSDK_NGX_Version_API, NVSDK_NGX_Feature_SuperSampling,
+		NVSDK_NGX_Version_API, feature,
 		{NVSDK_NGX_Application_Identifier_Type_Project_Id, {.ProjectDesc = {project, NVSDK_NGX_ENGINE_TYPE_CUSTOM, "FTE Vulkan"}}},
 		appdata, &common
 	};
+#ifdef _WIN32
+	wchar_t file[4096];
+	const wchar_t *name = feature == NVSDK_NGX_Feature_SuperSampling ? L"nvngx_dlss.dll" : L"nvngx_dlssnr.dll";
+	if (swprintf(file, sizeof(file)/sizeof(*file), L"%ls\\%ls", runtime, name) < 0 || GetFileAttributesW(file) == INVALID_FILE_ATTRIBUTES)
+	{
+		snprintf(status, sizeof(status), "Missing %ls", name);
+		return 0;
+	}
+#endif
 	if (gpu)
 		return result("device extensions", NVSDK_NGX_VULKAN_GetFeatureDeviceExtensionRequirements(instance, gpu, &info, count, out));
 	return result("instance extensions", NVSDK_NGX_VULKAN_GetFeatureInstanceExtensionRequirements(&info, count, out));
+}
+
+static int extensions(VkInstance instance, VkPhysicalDevice gpu, uint32_t *count, VkExtensionProperties **out)
+{
+	return feature_extensions(NVSDK_NGX_Feature_SuperSampling, instance, gpu, count, out);
 }
 
 static int init(VkInstance instance, VkPhysicalDevice gpu, VkDevice dev, PFN_vkGetInstanceProcAddr gipa, PFN_vkGetDeviceProcAddr gdpa)
@@ -168,6 +186,74 @@ static int draw(VkCommandBuffer cmd, void *feature, const struct fte_ngx_image *
 	return result("evaluate", NGX_VULKAN_EVALUATE_DLSS_EXT(cmd, feature, params, &in));
 }
 
+#ifdef FTE_DLSS_NR
+// The helpers write caller-owned resource pointers into the parameter block. Never feed
+// SR state (or last frame's NR resources) back into another feature's create/evaluate.
+static NVSDK_NGX_Parameter *nr_params;
+
+static int nr_extensions(VkInstance instance, VkPhysicalDevice gpu, uint32_t *count, VkExtensionProperties **out)
+{
+	return feature_extensions(NVSDK_NGX_Feature_DLSSNR, instance, gpu, count, out);
+}
+
+static int nr_available(void)
+{
+	int available = 0, update = 0, reason = 0;
+	if (!params)
+		return 0;
+	if (NVSDK_NGX_SUCCEED(NVSDK_NGX_Parameter_GetI(params, NVSDK_NGX_Parameter_DLSSNR_Available, &available)) && available)
+		return result("NR parameters", NVSDK_NGX_VULKAN_AllocateParameters(&nr_params)) && nr_params != NULL;
+	NVSDK_NGX_Parameter_GetI(params, NVSDK_NGX_Parameter_DLSSNR_NeedsUpdatedDriver, &update);
+	NVSDK_NGX_Parameter_GetI(params, NVSDK_NGX_Parameter_DLSSNR_FeatureInitResult, &reason);
+	if (update)
+		snprintf(status, sizeof(status), "Update NVIDIA driver");
+	else
+		snprintf(status, sizeof(status), "NR unavailable on this GPU/driver (NGX 0x%08x)", (unsigned)reason);
+	return 0;
+}
+
+static int nr_create(VkCommandBuffer cmd, uint32_t width, uint32_t height, void **feature)
+{
+	NVSDK_NGX_DLSSNR_Create_Params in = {width, height};
+	NVSDK_NGX_Handle *handle = NULL;
+	int ok = result("NR create", NGX_VULKAN_CREATE_DLSSNR_EXT1(device, cmd, 1, 1, &handle, nr_params, &in));
+	if (ok && !handle)
+		snprintf(status, sizeof(status), "NR create returned no handle");
+	*feature = ok ? handle : NULL;
+	return ok && handle != NULL;
+}
+
+static int nr_draw(VkCommandBuffer cmd, void *feature, const struct fte_ngx_image *colour, const struct fte_ngx_image *depth,
+	const struct fte_ngx_image *motion, const struct fte_ngx_image *output, float intensity, int reset,
+	float jitter_x, float jitter_y)
+{
+	NVSDK_NGX_Resource_VK c = resource(colour, false), d = resource(depth, false);
+	NVSDK_NGX_Resource_VK m = resource(motion, false), o = resource(output, true);
+	NVSDK_NGX_VK_DLSSNR_Eval_Params in = {0};
+	in.pInColor = &c;
+	in.pInOutput = &o;
+	in.pInDepth = &d;
+	in.pInMVec = &m;
+	in.InColorSubrectSize.Width = in.InOutputSubrectSize.Width = colour->width;
+	in.InColorSubrectSize.Height = in.InOutputSubrectSize.Height = colour->height;
+	// With Super Resolution the guides are still in render pixels, not display pixels.
+	in.InDepthSubrectSize.Width = in.InMVecSubrectSize.Width = depth->width;
+	in.InDepthSubrectSize.Height = in.InMVecSubrectSize.Height = depth->height;
+	in.InMVecScaleX = in.InMVecScaleY = 1.0f;
+	// NR's helper doesn't have jitter fields. The guides come from the jittered
+	// render grid even if the colour has already gone through SR or TAA.
+	NVSDK_NGX_Parameter_SetF(nr_params, NVSDK_NGX_Parameter_Jitter_Offset_X, jitter_x);
+	NVSDK_NGX_Parameter_SetF(nr_params, NVSDK_NGX_Parameter_Jitter_Offset_Y, jitter_y);
+	in.InEnabled = 1;
+	in.InReset = reset;
+	in.InIntensity = intensity;
+	in.InLocalToneStrength = in.InLocalStructureStrength = 1.0f;
+	in.InUseAutoMask = 1;
+	in.InSkinStructureStrength = 0.5f;
+	return result("NR evaluate", NGX_VULKAN_EVALUATE_DLSSNR_EXT(cmd, feature, nr_params, &in));
+}
+#endif
+
 static void release(void *feature)
 {
 	NVSDK_NGX_VULKAN_ReleaseFeature(feature);
@@ -175,6 +261,11 @@ static void release(void *feature)
 
 static void shutdown_ngx(void)
 {
+#ifdef FTE_DLSS_NR
+	if (nr_params)
+		NVSDK_NGX_VULKAN_DestroyParameters(nr_params);
+	nr_params = NULL;
+#endif
 	if (params)
 		NVSDK_NGX_VULKAN_DestroyParameters(params);
 	if (device)
@@ -190,6 +281,15 @@ static const char *error(void)
 
 EXPORT const struct fte_ngx_api *FTE_NGX_GetAPI(unsigned int abi)
 {
-	static const struct fte_ngx_api api = {paths, extensions, init, size, create, draw, release, shutdown_ngx, error};
-	return abi == FTE_NGX_ABI ? &api : NULL;
+	static const struct fte_ngx_nr_api api = {
+		{paths, extensions, init, size, create, draw, release, shutdown_ngx, error},
+#ifdef FTE_DLSS_NR
+		nr_extensions, nr_available, nr_create, nr_draw
+#endif
+	};
+#ifdef FTE_DLSS_NR
+	if (abi == FTE_NGX_NR_ABI)
+		return &api.sr;
+#endif
+	return abi == FTE_NGX_ABI ? &api.sr : NULL;
 }

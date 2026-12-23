@@ -2591,6 +2591,9 @@ static unsigned int mp_pastevm;	/*moves whenever this VM is shut*/
 static unsigned int mp_paste_text[MP_PASTE_MAX];
 static int mp_paste_chars;	/*a line taken and not yet given*/
 qboolean IN_RealKeyDown(void);	/*in_generic.c, Patch 625*/
+// P2670: MENU buttons consume their release on the following draw, not in MP_KeyEvent.
+static int mp_dlss_press;
+static qboolean mp_dlss_release;
 int CL_PasteLine(const char *utf8, unsigned int *out, int max);	/*pr_clcmd.c*/
 void CL_PasteAsk(void (*give)(const unsigned int *text, int chars, unsigned int vm), unsigned int vm);
 void CL_PasteDrop(void (*give)(const unsigned int *text, int chars, unsigned int vm));
@@ -2923,6 +2926,7 @@ static void QCBUILTIN PF_m_friends_sign(pubprogfuncs_t *prinst, struct globalvar
 }
 
 static void QCBUILTIN PF_m_sys_openfiledialog(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);	//FTESurf Patch 1746
+static void QCBUILTIN PF_m_sys_dlss_link(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
 static struct {
 	char *name;
 	builtin_t bifunc;
@@ -3343,6 +3347,7 @@ static struct {
 	{"uri_postfile",			PF_uri_postfile,			0},	//FTESurf Patch 1746: menu only (a file body)
 	{"uri_progress",			PF_uri_progress,			0},
 	{"sys_openfiledialog",		PF_m_sys_openfiledialog,	0},	//FTESurf Patch 1746
+	{"sys_dlss_link",			PF_m_sys_dlss_link,			0},	//FTESurf Patch 2670: MENU only, no URL argument
 	{"tokenize_console",		PF_tokenize_console,		514},
 	{"argv_start_index",		PF_argv_start_index,		515},
 	{"argv_end_index",			PF_argv_end_index,			516},
@@ -3560,6 +3565,8 @@ static qboolean MP_KeyEvent(menu_t *menu, qboolean isdown, unsigned int devid, i
 	if (isdown)
 	{
 		mp_key_code = key;
+		if (IN_RealKeyDown() && (key == K_MOUSE1 || key == K_ENTER || key == K_GP_A || key == K_TOUCH))
+			mp_dlss_press = key;
 #ifndef NOBUILTINMENUS
 #ifdef _DEBUG
 		if (key == 'c')
@@ -3581,6 +3588,11 @@ static qboolean MP_KeyEvent(menu_t *menu, qboolean isdown, unsigned int devid, i
 		if (key && !(mpkeysdown[key>>3] & (1<<(key&7))))
 			return false;
 		mpkeysdown[key>>3] &= ~(1<<(key&7));
+		if (key && key == mp_dlss_press)
+		{
+			mp_dlss_press = 0;
+			mp_dlss_release = true;
+		}
 	}
 
 	menutime = Sys_DoubleTime();
@@ -3678,6 +3690,8 @@ void MP_Shutdown (void)
 #endif
 
 	Cmd_RemoveCommands(MP_ConsoleCommand_f);
+	mp_dlss_press = 0;
+	mp_dlss_release = false;
 	mp_pastevm++;	/*Patch 667: a line read or asked for is not the next VM's*/
 	mp_paste_chars = 0;
 	memset(mp_paste_text, 0, sizeof(mp_paste_text));
@@ -4234,6 +4248,54 @@ static void QCBUILTIN PF_m_sys_openfiledialog(pubprogfuncs_t *prinst, struct glo
 	G_FLOAT(OFS_RETURN) = 1;
 }
 
+#if defined(_WIN32) && !defined(WINRT)
+#include <shellapi.h>
+#endif
+// P2670: only these public HTTPS destinations. Neither QC, console text nor a server
+// supplies an address. The browser handles downloads; FTE never installs or executes them.
+static void QCBUILTIN PF_m_sys_dlss_link(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	const char *url;
+	float which = G_FLOAT(OFS_PARM0);
+	G_FLOAT(OFS_RETURN) = 0;
+	if (which == 1)
+		url = "https://github.com/ProtoAus/ftequakers/tree/main/tools/dlss";
+	else if (which == 2)
+#ifdef _WIN32
+		url = "https://raw.githubusercontent.com/NVIDIA/DLSS/v310.9.16/lib/Windows_x86_64/rel/nvngx_dlss.dll";
+#else
+		url = "https://raw.githubusercontent.com/NVIDIA/DLSS/v310.9.16/lib/Linux_x86_64/rel/libnvidia-ngx-dlss.so.310.9.16";
+#endif
+	else if (which == 3)
+		url = "https://d1oqksizpb0e3d.cloudfront.net/rtx-remix-ngx_sdk_dlnr@2.7z";
+	else
+		return;
+	if (COM_CheckParm("-nobrowse"))
+	{
+		Con_Printf("sys_dlss_link: %s (-nobrowse: not opened)\n", url);
+		G_FLOAT(OFS_RETURN) = 1;
+		return;
+	}
+	if (!mp_dlss_release || !Key_Dest_Has(kdm_menu) || cls.demoplayback)
+		return;
+	mp_dlss_release = false;
+#if defined(_WIN32) && !defined(WINRT)
+	G_FLOAT(OFS_RETURN) = (INT_PTR)ShellExecuteA(NULL, "open", url, NULL, NULL, SW_SHOWNORMAL) > 32;
+#elif defined(__linux__) && !defined(ANDROID) && !defined(FTE_TARGET_WEB)
+	if (MP_InPath("xdg-open"))
+	{
+		pid_t pid = fork();
+		if (pid == 0)
+		{
+			execlp("xdg-open", "xdg-open", url, (char *)NULL);
+			_exit(127);
+		}
+		G_FLOAT(OFS_RETURN) = pid > 0;
+	}
+#endif
+	Con_Printf("sys_dlss_link: %s\n", url);
+}
+
 void MP_CoreDump_f(void)
 {
 	if (Cmd_IsInsecure())
@@ -4478,6 +4540,7 @@ void MP_Draw(void)
 		PR_ExecuteProgram(menu_world.progs, mpfuncs.draw);
 		Plug_NativeUI_End(menu_world.progs);
 	}
+	mp_dlss_release = false;
 	inmenuprogs--;
 }
 
