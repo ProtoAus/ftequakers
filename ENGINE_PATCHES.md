@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2649 — Battle and Bomb Surf's Red team is a reddish orange (game only)
+
+**Problem.** Lex, 23 Dec, on the orange Red team: "make it slightly redish and make it say red" (the name went back in P2646).
+
+**Change.** cl_battledefs.qc: Battle_Ink's red is '1 0.4 0.2' and Battle_BodyLight warms Red bodies with .colormod '1.15 0.66 0.7' over the orange and yellow colormap rows, because R_FetchPlayerColour's reds stop at 127 0 0, the dark red P2632 replaced. The tint is taken off again when the entity's colormap is no longer Red's. The first-person legs copy it, and sv_battle.qc's chat ink is ^xf63.
+
+**Verified.** surf_greatriver_xtreme_v4, one client and a bot, the old and two new tints side by side: body at 130 and 65 units, kill feed, win banner, killcam, own body, gloves and team menu; a player switching Red to Blue loses the tint. fteqcc 0 warnings, qcframes clean. OpenGL only; Vulkan and Bomb Surf were not run.
+
 ## Patch 2647 — A chapter's spray can needs a medal on every level of it (surfd + menu wording; game only)
 
 **Problem.** Lex, 22 Dec: "give the spraycans based on story completion, everyone has them all I think?" The live count that day (read only): 45 accounts, 10 with any extra can, 3 with all 11. Nobody got them for free, but a can came when its chapter OPENED (a trophy total from earlier chapters), so one could be held without playing any of its levels. Lex, 23 Dec: "bronze on each is enough to get the can on the chapter".
