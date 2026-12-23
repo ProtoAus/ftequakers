@@ -2491,6 +2491,12 @@ const char *Cmd_TokenizeString (const char *text, qboolean expandmacros, qboolea
 
 	cmd_argc = 0;
 
+	if (!text)
+	{	//no text, no arguments
+		Cmd_Args_Set(NULL, 0);
+		return NULL;
+	}
+
 	while (1)
 	{
 // skip whitespace up to a \n
