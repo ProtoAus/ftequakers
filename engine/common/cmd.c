@@ -695,6 +695,7 @@ void Cbuf_ExecuteLevel (int level)
 	char	linebuf[65536], *line;
 	qboolean	comment;
 	int		quotes;
+	int		lines = 0;
 
 	while (cmd_text[level].buf.cursize)
 	{
@@ -863,6 +864,13 @@ void Cbuf_ExecuteLevel (int level)
 			Cmd_ExecuteString (line, level);
 		if (line != linebuf)
 			free(line);
+
+		if (level >= RESTRICT_INSECURE && ++lines >= 20000)
+		{	//an alias that queues itself: the player still has to be able to leave
+			Con_Printf (CON_WARNING "Commands from the server or the game code never ended: dropped\n");
+			cmd_text[level].buf.cursize = 0;
+			break;
+		}
 	}
 
 	/*
