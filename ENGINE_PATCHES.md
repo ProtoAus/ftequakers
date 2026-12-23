@@ -1,5 +1,29 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2398 — Two quit crashes; the admin Review tab and its token (client, menu and client QC)
+
+**Problem.** Quitting sometimes ended in SIGSEGV: `Sys_LockConditional` from `COM_WorkerThread`. At quit R_ShutdownRenderer's filesystem flush recreates the loader threads, and their conditions were destroyed moments later while a late thread was still starting. A second quit crash shows in headless rigs: EGL_UnloadLibrary unmapped Mesa while an llvmpipe thread still ran. Separately, Lex (17 Dec) asked to work the anti-cheat review queue from inside the game, and `uri_get` cannot send a credential that QC must not see.
+
+**Change.**
+- `COM_DestroyWorkerThread` waits until every created thread has been joined; `com_workerstopping` makes `COM_WorkerUnlock` create none from then on. A loader that died on an error holds it for 2 s at most. The conditions are never freed, and the switch of main-thread work to inline happens under its lock, so a late post is queued rather than lost.
+- `EGL_UnloadLibrary` only forgets its handles; the libraries stay mapped.
+- `ui_review_token <token>` / `""` is a command, never a cvar: refused for server, CSQC and other insecure lines, prints only set or not set. The token sits in a static buffer and in FS_ROOT's `review_token` (0600 on Linux), outside every game path. `ui_review_origin` (NOTFROMSERVER, default https://play.proto.bar; http only to loopback).
+- `ui_review_id`, `_map`, `_start` and `_sha` name the copy the tab is opening. They are engine settings (NOTFROMSERVER), so only the player's own menu sets them.
+- Menu-only builtin `uri_review(path, id, mime, data)`: that origin + a `/admin/api/game/` path with `Authorization: Bearer <token>`, sent only to the original address, never after a redirect, and wiped at close.
+- A typed console line that holds a review token or sets a private cvar runs as a command or not at all: never chat, echoed as `<value hidden>`, not kept in conhistory.txt. Crash records leave typed lines out (they echo in blue since P1644). A server or its game code can't make an alias named like a private cvar.
+- Menu `m_review.qc`: a REVIEW tab while a token is set. It lists the queue with its reasons and marker times, downloads one copy, checks it against the server's sha256, opens its map locally paused at the marker (cl_watch.qc `Watch_ReviewPending`), and sends Approve or Reject after a mouse confirm with the listed filing stamp and digest. None of it runs on a remote server or a demo. A request with no answer is given up after 30 s (a download after 240).
+- surfd's half (`/admin/api/game/*`, the website's token card) has been live since 16 Dec.
+
+**Verified.** On top of patch-2672, headless rigs with synthetic runs only.
+- Loader threads: the code of common.c in a harness with a start delay of up to 12 ms: patch-2663 crashed in 60 of 60 quits; this in 0 of 100, and 0 of 100 in each of seven other arms (no delay, work after the destroy, relock, another thread's posts), and 0 of 160 under ASan.
+- Client quits (llvmpipe): the released 0.2.7 Linux client ended in SIGSEGV 27 of 27 times, all but two of them in the EGL unload; this 0 of 40, from the menu and from a map.
+- Review tab against a loopback copy of today's live surfd code: test menu 33/33, shipping menu 19/19 (console and ui_key lines can't download, open or decide). A server that never answers: 13/13, the tab is usable again after 30 s. The token is in no client log, console history or server log.
+- Private settings: the server and client arms pass; game code can't set the four `ui_review_*` settings, the player can. Typed-line and crash-record filters: unit arms pass, and lines typed with a real key layout in a client on a map behave (a leading space still means chat).
+- Windows client under Wine: 13 quits from the menu and a map with exit code 0, the token is kept across restarts.
+- fteqcc 0 new warnings; qwprogs unchanged.
+
+**Residuals.** Not run on real Windows. A thread posting work without pause during quit still holds it up, as before.
+
 ## Patch 2681 — No compile stalls on a map's first visit in Vulkan
 
 **Problem.** The first visit to bhop_canals in Vulkan still compiled one shader pipeline in the middle of play. Fading props were prepared without fog, because fog was counted as an extra texture, so the first fogged fade in water had to be built on the spot. Changing `r_dither` also rebuilt every world shader, although only the last brightness pass reads it.
@@ -75,6 +99,7 @@ Build a separate static world BLAS/TLAS and matching primitive records after lig
 Limits: world brushes and displacements, not entities or props. Hit colour approximates base, terrain blend and baked light, not the full shader or alpha test. The 96-image table drops extra layers and unrepresented bases stop rays without a replacement. Over 524288 triangles or unsupported hardware keeps normal materials. No denoiser or performance claim.
 
 **Verified.** Linux clean build, `python tools/test_vk_material_rays.py` (10 variant/control pairs) and actual RTX 2080 SUPER Vulkan captures. 136413 triangles, 12 images, 19.6 MiB scene. Both push descriptors with 4x MSAA and regular descriptors without MSAA showed both hit colours and different second-bounce pixels. Off restored identical RGB. Disabled-device control stayed identical even in debug. Shader reload restored the same image; switching levels built a new 65374-triangle scene. Khronos validation reported no VUID in the corrected runs. See `cfg/test/p2674-rays.cfg` in the paired game. Windows, other drivers and motion judgement not verified.
+
 
 ## Patch 2672 — Compare DLSS NR and prepare a personal Windows install
 
