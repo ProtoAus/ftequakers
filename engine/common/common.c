@@ -760,11 +760,11 @@ float Q_atof (const char *str)
 attempts to remove leet strange chars from a name
 the resulting string is not intended to be visible to humans, but this functions results can be matched against each other.
 */
-void deleetstring(char *result, const char *leet)
+void deleetstring(char *result, size_t resultsize, const char *leet)
 {
-	char *s = result;
+	char *s = result, *end = result + resultsize-1;
 	const unsigned char *s2 = (const unsigned char*)leet;
-	while(*s2)
+	while(*s2 && s < end)
 	{
 		if (*s2 == 0xff)
 		{
@@ -3185,7 +3185,7 @@ qboolean COM_RequireExtension(char *path, const char *extension, int maxlen)
 		if (elen+1 > maxlen)
 			Sys_Error("extension longer than path buffer");
 		okay = false;
-		plen = maxlen - 1+elen;
+		plen = maxlen - (1+elen);
 	}
 
 	//do the copy

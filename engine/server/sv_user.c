@@ -6300,28 +6300,20 @@ int VoteCount(char *command, int id)	//all of one command
 
 void VoteCheckTimes(void)
 {
-	voteinfo_t *vote, *prev;
-	prev = NULL;
-	for (vote = voteinfo; vote; )
+	voteinfo_t *vote, *prev = NULL, *next;
+	for (vote = voteinfo; vote; vote = next)
 	{
+		next = vote->next;
 		if (vote->timeout < realtime)
 		{
 			if (prev)
-				prev->next = vote->next;
+				prev->next = next;
 			else
-				voteinfo = vote->next;
-
+				voteinfo = next;
 			Z_Free(vote);
-
-			if (prev)
-				vote = prev;
-			else
-				vote = voteinfo;
 		}
 		else
 			prev = vote;
-
-		vote = vote->next;
 	}
 }
 

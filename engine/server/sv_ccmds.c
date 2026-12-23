@@ -209,8 +209,8 @@ client_t *SV_GetClientForString(const char *name, int *id)
 			continue;
 
 
-		deleetstring(niceclname, cl->name);
-		deleetstring(nicename, name);
+		deleetstring(niceclname, sizeof(niceclname), cl->name);
+		deleetstring(nicename, sizeof(nicename), name);
 
 		if (strstr(niceclname, nicename))
 		{

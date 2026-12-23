@@ -447,7 +447,7 @@ int Q_strcasecmp (const char *s1, const char *s2);
 int Q_strstopcasecmp(const char *s1start, const char *s1end, const char *s2);
 int	Q_atoi (const char *str);
 float Q_atof (const char *str);
-void deleetstring(char *result, const char *leet);
+void deleetstring(char *result, size_t resultsize, const char *leet);	//cut at resultsize
 
 
 //============================================================================

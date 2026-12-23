@@ -3096,7 +3096,7 @@ void SV_DoDirectConnect(svconnectinfo_t *fte_restrict info)
 	SV_FixupName(name, temp.namebuf, sizeof(temp.namebuf));
 	name = temp.namebuf;
 
-	deleetstring(basic, name);
+	deleetstring(basic, sizeof(basic), name);
 	if (!*basic || strstr(basic, "console"))
 		name = "unnamed";	//have fun dudes.
 
@@ -6776,7 +6776,7 @@ void SV_DeDupeName(const char *val, client_t *cl, char *newname, size_t newnames
 	}
 
 	//strip weirdness
-	deleetstring(basic, newname);
+	deleetstring(basic, sizeof(basic), newname);
 
 
 	if (!cl || cl->protocol != SCP_BAD)
