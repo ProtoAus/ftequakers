@@ -4082,6 +4082,14 @@ Verified on Linux: fresh 4× map smoke on Canals and Pantheon, a live Vulkan por
 
 **Not covered.** main's mapwatch.py also has P1600's host holds, which the server's held copy does not. That combination passes its suite and has not run live.
 
+## Patch 2212 — Game board rows name only public ids (surfd only)
+
+**Problem.** /api/board sent each row's stored player id to the game. For an account that is its SteamID64, which is public; for a run from an install with no account it was the install's guid, which is never meant to be published. A run with a blank name was also stored under that guid.
+
+**Change.** surfd.py board_player lets a SteamID64 through and sends "" for anything else; an older row whose name is its own id reads "player". submit_run stores a blank name as "player". Counts, order, pictures, profile links and the own-row mark of linked players are unchanged.
+
+**Verified.** Live in surfd since 6 Dec 2026 (gen2212); the source reached main on 23 Dec, with board_player identical to the live copy. That day three live boards (18 rows) carried SteamID64s only and no guid anywhere in the reply. test_boardids passes, and fails on the code before it. Every other surfd suite gives the same result with and without the change, apart from the two-thread migration check in test_segs that fails now and then (see Patch 2647).
+
 ## Patch 2207 — Skies no longer go missing a few maps into a session
 
 **Problem.** After several map changes in one session, a map's sky could draw as the missing-texture checker on OpenGL or black on Vulkan, while the same map loaded alone was fine. Lobbies change maps all session, so players saw it. The sky shader was registered on an earlier map and is found again by R_RegisterShader. Image_Purge had unloaded its six face images when a map in between did not use that sky (Patch 1548 keeps only the sky in use). The faces are still the same image_t, so R_LoadSky's "even one face present" test passed, and nothing loaded them again.
