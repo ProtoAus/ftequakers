@@ -15,6 +15,7 @@ static cvar_t vk_debug							= CVARFD("vk_debug",					"0", CVAR_VIDEOLATCH, "Reg
 static cvar_t vk_dualqueue						= CVARFD("vk_dualqueue",				"", CVAR_VIDEOLATCH, "Attempt to use a separate queue for presentation. Blank for default.");
 static cvar_t vk_gpu_profile = CVARD("vk_gpu_profile", "0", "Log completed Vulkan GPU spans including the sorted render queue, and the slowest CPU acquire with its submission, presentation and image request timings (every N frames; 0 disables). GPU spans exclude acquire/present.");
 static cvar_t vk_dlss = CVARFD("vk_dlss", "0", CVAR_ARCHIVE, "Experimental Vulkan DLSS Super Resolution: 0 off, 1 Quality, 2 DLAA (native size), 3 Balanced, 4 Performance, 5 Ultra Performance. NVIDIA RTX only, with your own DLSS files in the dlss folder and vid_multisample 0.");
+#include "vk_lowlatency.inc"
 static cvar_t vk_motion_preview = CVARD("vk_motion_preview", "0", "Preview camera-only motion vectors in the Vulkan main view. Native scale and no MSAA. 2 also logs history resets. Does not enable DLSS.");
 /*FTESurf Patch 2169: the three Source paths GL always draws, on.  Off, a Source map with HDR lighting stayed at exposure 1
   where GL meters it (surf_dragonfall's floor 38 against GL's 51; 51 with this on; MSAA, bloom and r_dither each off still
@@ -71,6 +72,13 @@ void VK_RegisterVulkanCvars(void)
 	}
 	Cvar_Register (&vk_motion_preview, VKRENDEREROPTIONS);
 	Cvar_Register (&vk_dlss, VKRENDEREROPTIONS);
+	Cvar_Register (&vk_reflex, VKRENDEREROPTIONS);	//FTESurf Patch 2656
+#ifdef VKLAT_REFLEX
+	Cvar_Register (&vk_nv_low_latency2, VKRENDEREROPTIONS);
+#endif
+#ifdef VK_API_VERSION_1_2
+	Cmd_AddCommandD("vk_reflex_stats", VK_LowLatency_Stats_f, "How long Vulkan frames waited to start since the last call, and with vk_reflex the driver's own input lag figures.");
+#endif
 	Cvar_Register (&vk_draw_census, VKRENDEREROPTIONS);
 #ifdef RTLIGHTS
 	Cvar_Register (&vk_source_light_groups, VKRENDEREROPTIONS);
@@ -654,6 +662,9 @@ static qboolean VK_CreateSwapChain(void)
 	VkPresentModeKHR *presentmode;
 	VkSurfaceCapabilitiesKHR surfcaps;
 	VkSwapchainCreateInfoKHR swapinfo = {VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
+#ifdef VKLAT_REFLEX
+	VkSwapchainLatencyCreateInfoNV latencyinfo = {VK_STRUCTURE_TYPE_SWAPCHAIN_LATENCY_CREATE_INFO_NV};	//FTESurf Patch 2656
+#endif
 	uint32_t i, curpri, preaquirecount;
 	VkSwapchainKHR newvkswapchain;
 	VkImage *images;
@@ -1047,6 +1058,16 @@ static qboolean VK_CreateSwapChain(void)
 			VK_DestroySwapChain();
 		swapinfo.oldSwapchain = vk.swapchain;
 
+#ifdef VKLAT_REFLEX
+		vklat.swapchain = VK_LowLatency_WantReflex();	//FTESurf Patch 2656
+		vklat.mode = 0;
+		if (vklat.swapchain)
+		{
+			latencyinfo.pNext = swapinfo.pNext;
+			latencyinfo.latencyModeEnable = VK_TRUE;
+			swapinfo.pNext = &latencyinfo;
+		}
+#endif
 		newvkswapchain = VK_NULL_HANDLE;
 		err = vkCreateSwapchainKHR(vk.device, &swapinfo, vkallocationcb, &newvkswapchain);
 		switch(err)
@@ -5772,6 +5793,9 @@ qboolean VK_SCR_GrabBackBuffer(void)
 		memset(&vk.profileworst, 0, sizeof(vk.profileworst));
 	}
 	VK_PipelineHud_FrameStart();	//FTESurf Patch 2204
+#ifdef VK_API_VERSION_1_2
+	VK_LowLatency_FrameBegin();	//FTESurf Patch 2656
+#endif
 
 	if (!(vk.rendertarg->rpassflags & RP_PRESENTABLE))
 	{
@@ -6004,6 +6028,14 @@ qboolean	VK_SCR_UpdateScreen			(void)
 	if ((vk.allowsubmissionthread && vk_submissionthread.modified) || vid_vsync.modified || vk_waitfence.modified || vid_triplebuffer.modified || vid_srgb.modified || vid_multisample.modified)
 		vk.neednewswapchain = true;
 
+#ifdef VKLAT_REFLEX
+	if (vk.khr_swapchain && vklat.wanted != VK_LowLatency_WantReflex())	//FTESurf Patch 2656: a swapchain is made with or without it
+	{
+		vklat.wanted = VK_LowLatency_WantReflex();
+		vk.neednewswapchain = true;
+	}
+#endif
+
 	if (vk.devicelost)
 	{	//vkQueueSubmit returning vk_error_device_lost means we give up and try resetting everything.
 		//if someone's installing new drivers then wait a little time before reloading everything, in the hope that any other dependant files got copied. or something.
@@ -6162,6 +6194,10 @@ qboolean	VK_SCR_UpdateScreen			(void)
 		double now = Sys_DoubleTime();
 		R_PipelineHud_Swap(phsubmit - vkph.wait, now, phbehind);
 	}
+#ifdef VK_API_VERSION_1_2
+	VK_LowLatency_Report();	//FTESurf Patch 2656
+	VK_LowLatency_Wait();	//last: the next frame's time and input are read after it
+#endif
 
 #ifdef TEXTEDITOR
 	if (editormodal)
@@ -6383,9 +6419,15 @@ void VK_DoPresent(struct vkframe *theframe)
 	uint32_t framenum;
 	struct vk_acquire_source *source;
 	VkPresentInfoKHR presinfo = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+#ifdef VKLAT_REFLEX
+	VkPresentIdKHR presentid;
+#endif
 	if (!theframe)
 		return;	//used to ensure that the queue is flushed at shutdown
 	source = (vk.dopresent == VK_DoPresent && theframe->profileactive) ? &theframe->profilesubmit : NULL;
+#ifdef VKLAT_REFLEX
+	VK_LowLatency_PresentStart(theframe, &presinfo, &presentid);	//FTESurf Patch 2656
+#endif
 	framenum = theframe->backbuf - vk.backbufs;
 	presinfo.waitSemaphoreCount = 1;
 	presinfo.pWaitSemaphores = &theframe->backbuf->presentsemaphore;
@@ -6408,6 +6450,9 @@ void VK_DoPresent(struct vkframe *theframe)
 		err = vkQueuePresentKHR(vk.queue_present, &presinfo);
 		if (source)
 			source->presented = Sys_DoubleTime();
+#ifdef VKLAT_REFLEX
+		VK_LowLatency_PresentEnd(theframe);	//FTESurf Patch 2656
+#endif
 		RSpeedEnd(RSPEED_PRESENT);
 	}
 	{
@@ -6507,7 +6552,14 @@ static void VK_Submit_DoWork(void)
 	VkCommandBuffer cbuf[64];
 	VkSemaphore wsem[64];
 	VkPipelineStageFlags wsemstageflags[64];
-	VkSemaphore ssem[64];
+	VkSemaphore ssem[64][2];
+#ifdef VK_API_VERSION_1_2
+	VkTimelineSemaphoreSubmitInfo timeline;	//FTESurf Patch 2656: the frame's last submit, one a call
+	uint64_t timelinevalues[2];
+#endif
+#ifdef VKLAT_REFLEX
+	VkLatencySubmissionPresentIdNV latid[64];
+#endif
 
 	VkQueue	subqueue = NULL;
 	VkSubmitInfo subinfo[64];
@@ -6535,8 +6587,21 @@ static void VK_Submit_DoWork(void)
 		subinfo[subcount].pCommandBuffers = &cbuf[subcount];
 		cbuf[subcount] = work->cmdbuf;
 		subinfo[subcount].signalSemaphoreCount = work->semsignal?1:0;
-		subinfo[subcount].pSignalSemaphores = &ssem[subcount];
-		ssem[subcount] = work->semsignal;
+		subinfo[subcount].pSignalSemaphores = ssem[subcount];
+		ssem[subcount][0] = work->semsignal;
+#ifdef VKLAT_REFLEX
+		if (work->latid && vklat.mode)
+		{
+			latid[subcount].sType = VK_STRUCTURE_TYPE_LATENCY_SUBMISSION_PRESENT_ID_NV;
+			latid[subcount].pNext = NULL;
+			latid[subcount].presentID = work->latid;
+			subinfo[subcount].pNext = &latid[subcount];
+		}
+#endif
+#ifdef VK_API_VERSION_1_2
+		if (work->present)
+			VK_LowLatency_Submit(&subinfo[subcount], ssem[subcount], &timeline, timelinevalues, work->present);
+#endif
 		waitfence = work->fencesignal;
 		fencedwork = work->fencedwork;
 		subqueue = work->queue;
@@ -6572,6 +6637,10 @@ static void VK_Submit_DoWork(void)
 	{
 		vk.dopresent(present);
 	}
+#ifdef VKLAT_REFLEX
+	if (present)
+		VK_LowLatency_Skipped(present);	//FTESurf Patch 2656
+#endif
 	
 	Sys_LockConditional(vk.submitcondition);
 
@@ -6632,6 +6701,8 @@ void VK_Submit_Work(VkCommandBuffer cmdbuf, VkSemaphore semwait, VkPipelineStage
 		Sys_LockConditional(vk.submitcondition);	//annoying, but required for it to be reliable with respect to other things.
 	}
 #endif
+
+	work->latid = vk.frame ? vk.frame->latid : 0;	//FTESurf Patch 2656: under the lock, so they never run backwards in the queue
 
 	//add it on the end in a lazy way.
 	for (link = &vk.work; *link; link = &(*link)->next)
@@ -6981,6 +7052,10 @@ qboolean VK_Init(rendererstate_t *info, const char *const*sysextnames, unsigned 
 		{&vk.khr_dedicated_allocation,		VK_KHR_DEDICATED_ALLOCATION_EXTENSION_NAME,		&vk_khr_dedicated_allocation,	true, NULL, NULL},
 		{&vk.khr_push_descriptor,			VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME,			&vk_khr_push_descriptor,		true, NULL, NULL},
 		{&vk.amd_rasterization_order,		VK_AMD_RASTERIZATION_ORDER_EXTENSION_NAME,		&vk_amd_rasterization_order,	false, NULL, NULL},
+#ifdef VKLAT_REFLEX
+		{&vk.khr_present_id,				VK_KHR_PRESENT_ID_EXTENSION_NAME,				&vk_nv_low_latency2,			true, NULL, NULL},	//FTESurf Patch 2656
+		{&vk.nv_low_latency2,				VK_NV_LOW_LATENCY_2_EXTENSION_NAME,				&vk_nv_low_latency2,			true, NULL, NULL},
+#endif
 #ifdef VK_EXT_calibrated_timestamps
 		{&vk.ext_calibrated_timestamps,		VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME,	&vk_ext_calibrated_timestamps,	true, NULL, NULL},	//FTESurf Patch 2204
 #endif
@@ -7540,6 +7615,10 @@ qboolean VK_Init(rendererstate_t *info, const char *const*sysextnames, unsigned 
 	if ((vk.khr_acceleration_structure && !vk.khr_ray_query) || vk.apiversion < VK_API_VERSION_1_2)
 		vk.khr_acceleration_structure = false;	//not useful.
 #endif
+#ifdef VKLAT_REFLEX
+	if (!vk.khr_present_id || !vk.nv_low_latency2 || !vk.khr_swapchain || vk.apiversion < VK_API_VERSION_1_2)	//FTESurf Patch 2656
+		vk.khr_present_id = vk.nv_low_latency2 = false;
+#endif
 #ifdef VK_KHR_fragment_shading_rate
 	if (vk.apiversion < VK_API_VERSION_1_2)	//too lazy to check its requesite extensions. vk12 is enough.
 		vk.khr_fragment_shading_rate = false;
@@ -7565,6 +7644,9 @@ qboolean VK_Init(rendererstate_t *info, const char *const*sysextnames, unsigned 
 #endif
 #ifdef VK_API_VERSION_1_2
 		VkPhysicalDeviceVulkan12Features vk12features = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+#endif
+#ifdef VKLAT_REFLEX
+		VkPhysicalDevicePresentIdFeaturesKHR presentidfeature = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR};
 #endif
 		memset(&features, 0, sizeof(features));
 
@@ -7705,9 +7787,18 @@ qboolean VK_Init(rendererstate_t *info, const char *const*sysextnames, unsigned 
 			vk12features.bufferDeviceAddress = true;	//we also need this feature.
 		}
 #endif
+#ifdef VKLAT_REFLEX
+		if (vk.nv_low_latency2)
+		{
+			presentidfeature.pNext = next;
+			next = &presentidfeature;
+			presentidfeature.presentId = true;
+		}
+#endif
 #ifdef VK_API_VERSION_1_2
 		if (vk.apiversion >= VK_API_VERSION_1_2)
 		{
+			vk12features.timelineSemaphore = true;	//FTESurf Patch 2656: every 1.2 device has it
 			vk12features.pNext = next;
 			next = &vk12features;
 		}
@@ -7788,6 +7879,13 @@ qboolean VK_Init(rendererstate_t *info, const char *const*sysextnames, unsigned 
 	vkGetDeviceQueue(vk.device, vk.queuefam[0], vk.queuenum[0], &vk.queue_render);
 	vkGetDeviceQueue(vk.device, vk.queuefam[1], vk.queuenum[1], &vk.queue_present);
 	VK_DLSS_Init();
+#ifdef VKLAT_REFLEX
+	vklat.device = vk.nv_low_latency2;	//FTESurf Patch 2656
+#endif
+#ifdef VK_API_VERSION_1_2
+	if (vk.apiversion >= VK_API_VERSION_1_2)
+		VK_LowLatency_Init();
+#endif
 
 	vrsetup.vk.instance = vk.instance;
 	vrsetup.vk.device = vk.device;
@@ -7918,6 +8016,9 @@ void VK_Shutdown(void)
 	VK_FreeUploadFences();
 	VK_FreeTextureStages();
 	VK_DLSS_Shutdown();
+#ifdef VK_API_VERSION_1_2
+	VK_LowLatency_Shutdown();	//FTESurf Patch 2656
+#endif
 
 	for (i = 0; i < countof(postproc); i++)
 		VKBE_RT_Gen(&postproc[i], NULL, 0, 0, false, RT_IMAGEFLAGS);

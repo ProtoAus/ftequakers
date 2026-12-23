@@ -318,6 +318,7 @@ extern struct vulkaninfo_s
 	qboolean		khr_dedicated_allocation;		//standardised version of the above where the driver decides whether a resource is worth a dedicated allocation.
 	qboolean		khr_push_descriptor;			//more efficient descriptor streaming
 	qboolean		amd_rasterization_order;		//allows primitives to draw in any order
+	qboolean		khr_present_id, nv_low_latency2;	//FTESurf Patch 2656: NVIDIA Reflex (vk_reflex)
 	qboolean		ext_calibrated_timestamps;		//FTESurf Patch 2204: GPU timestamps on the CPU's clock (r_pipelinehud)
 #ifdef VK_EXT_astc_decode_mode
 	qboolean		ext_astc_decode_mode;			//small perf boost
@@ -452,6 +453,7 @@ extern struct vulkaninfo_s
 		struct vk_acquire_source profilesubmit;
 		int refill;	// 0 legacy; 1 guard missed polls; 2 guard and try a spare
 		struct vk_rendertarg *profiletarget;
+		uint64_t latid;	//FTESurf Patch 2656: this frame's number, for vk_lowlatency.inc
 		unsigned int phframe;	//FTESurf Patch 2204: r_pipelinehud's tag for this frame (R_PipelineHud_Frame at submit), 0 none
 		VkQueryPool phpool;		//its GPU timestamps: at the frame's first submit, at the end of the main buffer
 		qboolean phtimed;
@@ -515,6 +517,7 @@ extern struct vulkaninfo_s
 
 		struct vk_fencework *fencedwork;
 		struct vkframe *present;
+		uint64_t latid;	//FTESurf Patch 2656: the frame it belongs to, 0 none
 	} *work;
 	void *submitthread;
 	void *submitcondition;
