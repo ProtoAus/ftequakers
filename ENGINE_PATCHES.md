@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2665 — Battle/Bomb Surf: third-person poses, glass, solo blast camera and hitboxes (client QC only)
+
+**Problem.** The ball stayed high on duck. The steepest surf faces lost the reach and the planted boot. A world bat drew over the spawn window, a solo explosion could leave the first-person bat up, and the hitbox legend obscured the view.
+
+**Change.** RM_SwingGrip lowers the hull-relative ball target with the crouch. RM_Ramp admits the mover's 0.1 normal Z and finds an uncached remote face with a shallow box just inside the hull rim; the old centre ray could end above the surface. Correct the box end to the actual plane before solving the hand and boot. A movement contact is still required. Solid world bats use fill_opaque before glass, not the empty polygon shader (fill_trans); viewmodels, fades and glow masks keep their paths. A local Bomb Surf launch with nobody to spectate no longer needs wall crashes or joke screens. Leave the held camera when the knockout clears. Remove only the hitbox legend and verdict text, keeping the server events, debug console and 3D shapes. No movement, combat, server or engine changes.
+
+**Verified.** Isolated Linux 0.2.6 client, Greatriver. Solo bombpitch with jokes and wall crashes off: old view kept the bat; new view showed the launch and retired at warm-up respawn (3 s). Matched bot through the spawn pane: the bat took the glass tint; hitboxes drew boxes and capsules without text. Test-only CSQC sampling of the solved bones: standing wrist Z 10.5, ducked 0.9 instead of 10.5. Both soles met the plane in 280 settled poses through 45 degrees, already correct in the original angle sweep. All 32 local/remote ramp cases at 48, 72, 82 and 84 degrees reached with the near palm and boot (old: 20 of 32); 86 degrees and no-slide controls did not. Also traced the actual Greatriver face (normal Z 0.11845) and saw a full brace on a live slide. No claim about every moving transition or renderer. Zero compiler warnings, qcframes and qcprec clean.
+
 ## Patch 2683 — The engine of 0.2.8
 
 Patch 2398 on top of Patch 2681, with no other source change. The number is only the pin: it tells this build from the Patch 2681 one.
