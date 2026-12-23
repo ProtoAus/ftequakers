@@ -432,7 +432,11 @@ static qboolean QDECL FS_GZ_Dec_Close(vfsfile_t *f)
 	if (n->compress)
 		qdeflate(&n->strm, Z_FINISH);
 	else
+	{	//only what is still held back: the last write's input may be gone, and what followed the end of the stream is no data
+		n->strm.next_in = NULL;
+		n->strm.avail_in = 0;
 		qinflate(&n->strm, Z_FINISH);
+	}
 	if (n->strm.next_out != n->out)
 		VFS_WRITE(n->outfile, n->out, n->strm.next_out-n->out);
 

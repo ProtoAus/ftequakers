@@ -344,8 +344,10 @@ void HTTP_Cleanup(struct dl_download *dl)
 		if (con->stream)
 			VFS_CLOSE(con->stream);
 		con->stream = NULL;
-		if (con->file && con->file != dl->file)
-			VFS_CLOSE(con->file);	//FTESurf: a gzip decoder left open by a failed download (it leaked)
+		if (con->decodelimit)
+			con->decodelimit->over = true;	//dl->file may be closed already: closing the decoder writes nothing more to it
+		if (con->gzip && con->file)
+			VFS_CLOSE(con->file);	//FTESurf: a gzip decoder left open by a failed download (it leaked). any other con->file is dl->file, its owner's
 		con->file = NULL;
 		free(con->decodelimit);
 		free(con->buffer);
