@@ -6171,7 +6171,7 @@ float SV_Frame (void)
 	if (sv.multicast.cursize)
 	{
 		Con_TPrintf("Unterminated multicast\n");
-		sv.multicast.cursize=0;
+		SZ_Clear (&sv.multicast);
 	}
 
 	// move autonomous things around if enough time has passed
@@ -6228,7 +6228,7 @@ float SV_Frame (void)
 		if (sv.multicast.cursize)
 		{
 			Con_TPrintf("Unterminated multicast\n");
-			sv.multicast.cursize=0;
+			SZ_Clear (&sv.multicast);
 		}
 
 #ifndef SERVERONLY

@@ -77,6 +77,7 @@ evalc_t	evalc_mstamina;	//Patch 1589
 static evalc_t evalc_cs16_lastbatch, evalc_cs16_nativepost;
 static void SV_PostRunCmdImpl(void);
 static qboolean SV_ClientMayPrint(client_t *c);	//FTESurf P1998: a connection's lines on the console are limited
+static qboolean SV_ClientMayDPrint(client_t *c);	//...the same for Con_DPrintf lines
 evalc_t	evalc_pmepoch, evalc_physcrc, evalc_portalx, evalc_portalorg, evalc_portalvel;	//FTESurf Patch 346
 static evalc_t evalc_gunportalx;
 evalc_t	evalc_pmhold;		//FTESurf Patch 380
@@ -1713,7 +1714,7 @@ void SVQ2_ConfigStrings_f (void)
 
 	if (host_client->state != cs_connected)
 	{
-		if (developer.ival && SV_ClientMayPrint(host_client))
+		if (SV_ClientMayDPrint(host_client))
 			Con_DPrintf ("configstrings not valid -- already spawned\n");
 		return;
 	}
@@ -1721,7 +1722,7 @@ void SVQ2_ConfigStrings_f (void)
 	// handle the case of a level changing while a client was connecting
 	if ( atoi(Cmd_Argv(1)) != svs.spawncount )
 	{
-		if (developer.ival && SV_ClientMayPrint(host_client))
+		if (SV_ClientMayDPrint(host_client))
 			Con_DPrintf ("SV_Configstrings_f from different level\n");
 		SV_New_f ();
 		return;
@@ -2812,7 +2813,8 @@ void SVQW_Spawn_f (void)
 	}
 	if (host_client->prespawn_stage <= PRESPAWN_SPAWN)
 	{
-		Con_Printf ("%s sent spawn without prespawn!\n", host_client->name);
+		if (SV_ClientMayPrint(host_client))
+			Con_Printf ("%s sent spawn without prespawn!\n", host_client->name);
 		SV_New_f ();
 		return;
 	}
@@ -3305,7 +3307,8 @@ void SV_Begin_f (void)
 	//'spawn' sets up their entity, so don't start them without it. q2 doesn't have that command.
 	if (!ISQ2CLIENT(host_client) && (!controller->spawnfinished || controller->spawnfinishedcount != svs.spawncount))
 	{
-		Con_DPrintf ("%s sent begin without spawn\n", host_client->name);
+		if (SV_ClientMayDPrint(host_client))
+			Con_DPrintf ("%s sent begin without spawn\n", host_client->name);
 		if (host_client == controller && host_client->prespawn_stage == PRESPAWN_INVALID)
 			SV_New_f ();	//they haven't started joining. otherwise let them carry on.
 		return;
@@ -7387,7 +7390,8 @@ static void SVNQ_Begin_f (void)
 	//FTESurf: nq sets up the entity in 'spawn', so don't start them without it (as SV_Begin_f).
 	if (!host_client->spawnfinished || host_client->spawnfinishedcount != svs.spawncount)
 	{
-		Con_DPrintf ("%s sent begin without spawn\n", host_client->name);
+		if (SV_ClientMayDPrint(host_client))
+			Con_DPrintf ("%s sent begin without spawn\n", host_client->name);
 		return;
 	}
 	host_client->spawnfinished = false;
@@ -8070,7 +8074,7 @@ static void SV_QCAcctSkip(client_t *c)
   In debt, 16 at once and 4 a second still run (and are still charged); past that they are skipped like the rest.*/
 static qboolean SV_QCAcctJoinStep(client_t *c, const char *s)
 {
-	static const char *const steps[] = {"download", "dlsize", "enablecsqc", "setinfo"};
+	static const char *const steps[] = {"download", "enablecsqc", "setinfo"};
 	size_t i, n;
 
 	for (i = 0; i < countof(steps); i++)
@@ -8191,6 +8195,11 @@ static qboolean SV_ClientMayPrint(client_t *c)
 		c->cmdecho_held = 0;
 	}
 	return true;
+}
+static qboolean SV_ClientMayDPrint(client_t *c)
+{
+	extern cvar_t log_developer;
+	return (developer.ival || log_developer.ival) && SV_ClientMayPrint(c);
 }
 static void SV_CommandEcho(client_t *c, const char *s)
 {
@@ -8342,7 +8351,7 @@ static void SV_ExecuteUserCommandRun (const char *s, qboolean fromQC, qboolean i
 			return;
 		}
 #endif
-		if (developer.ival && SV_ClientMayPrint(host_client))
+		if (SV_ClientMayDPrint(host_client))
 			Con_DPrintf ("Bad user command: %s\n", Cmd_Argv(0));	//FTESurf: developer only, a packet can hold 20,000 of them
 	}
 
@@ -11392,7 +11401,7 @@ static void SV_ExecuteClientMessageBody (client_t *cl)
 
 					if (calculatedChecksum != checksum)
 					{
-						if (developer.ival && SV_ClientMayPrint(cl))
+						if (SV_ClientMayDPrint(cl))
 							Con_DPrintf ("Failed command checksum for %s(%d) (%d != %d)\n",
 							split->name, split->netchan.incoming_sequence, checksum, calculatedChecksum);
 						break;
@@ -11817,7 +11826,7 @@ nextseat:
 
 					if (calculatedChecksum != checksum)
 					{
-						if (developer.ival && SV_ClientMayPrint(cl))
+						if (SV_ClientMayDPrint(cl))
 							Con_DPrintf ("Failed command checksum for %s(%d) (%d != %d)\n",
 							cl->name, cl->netchan.incoming_sequence, checksum, calculatedChecksum);
 						return;
