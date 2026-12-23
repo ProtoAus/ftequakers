@@ -24,6 +24,48 @@
 
 **Residuals.** Stills and traces, not a person's eye on the motion. Settings change with the next client release.
 
+## Patch 2658 — OpenGL's full water reflection keeps the coast and the sky
+
+**Problem.** With `hl2_water 2` on OpenGL the open sea on ahop_coast (90 s into the replay) reflects black where Vulkan reflects sky.
+
+**Cause.** Patch 287's `r_portalareas` (1 in default.cfg) recalculates the visible areas from the nested view's eye. That is right for a door, but GLR_DrawPortal did it for water mirrors as well, whose eye is under the water. There it stood in area 22, below the sea floor, and the coast is area 21: the reflection kept 149 world faces and no sky, against 992 and 342 on Vulkan, which has always done this for doors only.
+
+**Change.** gl_rmain.c: only a door's view (`capturekind` 0) recalculates its areas; a water or glass capture keeps the outer view's.
+
+**Verified.** Linux, RTX 2080 SUPER, 1920x1080, the same paused replay before and after: the open water goes from 9,21,23 to sky colour as on Vulkan, and the 30 s and 60 s views change no more than two runs differ. Cost at one sea view: 1.69 ms a frame against 1.67 before, inside the spread between runs. Not checked: doors with water in view (the door's path is unchanged by reading).
+
+## Patch 2657 — r_latewarp 1 on Vulkan
+
+**Problem.** LateWarp (Patch 1914) turns the finished picture to the newest mouse position just before it is shown, on OpenGL only.
+
+**Change.** vk_init.c: from the frame's first 2D to the composite, a HUD layer with coverage alpha stands in for the window (`vk.window`), and the main view's finished picture goes to a scene target. Both are warped onto the backbuffer just before its submit. latewarp.glsl is rewritten for Vulkan with GL's maths; its parameters travel as vertex colour. The gates, the journal and the `.view` header are the shared r_latewarp.c, unchanged, with GL's order: the mode is latched before CSQC writes a run's header. `r_latewarp 2` (the presenter) stays OpenGL only and acts as 1 on Vulkan. gl_vidnt.c hooks up the late mouse read for Vulkan on Windows.
+
+**Verified.** Linux, RTX 2080 SUPER, 1920x1080, 4x MSAA. Turned by 6 degrees yaw and 2 pitch by the warp against the camera really turned there: mean difference 6.76 on Vulkan and 6.93 on OpenGL, 60.2 unwarped (a chain-link fence, so the resampling shows). On but not turned equals off within noise (0.09). Across `vid_restart`, with and without the submit thread, together with DLSS and Reflex: no errors, same picture. Cost at one sea view, on and off alternated three times: 1.41 and 1.38 ms a frame, inside the spread between runs. Windows: compiled, not run. Not checked: a recorded run on Vulkan, the validation layers (not installed here).
+
+## Patch 2656 — Less input lag on Vulkan: a frame queue limit and NVIDIA Reflex
+
+**Problem.** With no FPS cap, Vulkan read the mouse and then waited for the graphics card, so finished frames queued up with old input in them. OpenGL has limited that queue since Patch 2234; Vulkan did not.
+
+**Change.** vk_lowlatency.inc: each frame's last submit raises a timeline semaphore, and the next frame waits for it before reading time and input (`sys_framepacing_uncapped`, default 1, now covers Vulkan). `vk_reflex` 1 or 2 (default 0, saved) lets the NVIDIA driver choose the moment instead (VK_NV_low_latency2, with VK_KHR_present_id). `vk_reflex_stats` prints the waits and the driver's own figures. Neither reads, changes or delays input. Without Vulkan 1.2 both stay off.
+
+**Verified.** Linux, RTX 2080 SUPER, one fixed view of ahop_coast at 1920x1080, 4x MSAA, uncapped. Limited by the card (`r_renderscale 2`), the limit off and on alternated three times, then again in the other order: input to shown 8.1 and 6.9 ms off, 5.6 and 5.5 on, at the same average (1.97/2.03 and 1.83/1.84 ms a frame) and 1% lows (238/240 and 277/316 fps). At normal scale there is no queue and both measure the same (2.5-2.7 ms). Reflex, one reading: 8.3 ms where the limit had 7.7 and neither 11.6. Live toggles, `vid_restart` and `vk_submissionthread 0`: no timeouts, no Vulkan errors. Windows: compiled, not run.
+
+## Patch 2655 — Optional DLSS on Vulkan, with the player's own files
+
+**Problem.** Lex wants DLSS as a tech demo for people who bring their own DLL.
+
+**Change.** `vk_dlss` (default 0, saved): 1 Quality, 2 DLAA, 3 Balanced, 4 Performance, 5 Ultra Performance, on the main view. The engine loads a small companion library (source and build scripts in tools/dlss) and NVIDIA's runtime from a `dlss` folder beside the executable, and only from there or from two absolute command-line paths. No NVIDIA file is in the repository. It needs an RTX card and `vid_multisample 0`; motion vectors follow the camera only, so moving players and props have none. If it cannot run, the console says why once.
+
+**Verified.** Linux, RTX 2080 SUPER, driver 620.85.02, runtime 310.9.16: all five modes on ahop_coast at 1920x1080 from 640x360 to 1920x1080, edges anti-aliased, HUD at full size. Without the folder, and with 4x MSAA, the normal picture and the reason. On this card in a light view it costs more than it saves: 1.33 ms a frame off, 3.15 Quality, 3.78 Performance. Windows: the engine compiles; the companion and DLSS itself were not run there.
+
+## Patch 2654 — Screen-space water that reflects the shore and the sky
+
+**Problem.** `hl2_water 5`, the reflection that needs no second view of the map, drew most open water as a flat dark sheet.
+
+**Change.** water.glsl and vmt/water.template: the reflected ray is the one the full mirror would show at that rippled point, followed in up to 32 even screen steps of at least 4 pixels and 5 halvings, passing behind nearer objects. Water under 2% reflective (looked down into) is not searched. Sky counts as a hit. A ray that leaves the screen fades to the map's baked cubemap, or to the water's fog colour without one (mat_vmt.c asks for the cubemap). The built-in Vulkan and GL programs are regenerated.
+
+**Verified.** Linux, RTX 2080 SUPER, 1920x1080, ahop_coast at 30, 60 and 90 s, mean difference from the full mirror over the water, old and new: OpenGL 64.5/88.6/25.0 to 8.2/12.9/12.0, Vulkan 67.7/91.1/37.4 to 8.4/12.2/14.9. Graphics card time at one sea view: Vulkan 1.22 ms (old mode 5 1.11, full mirror 1.01), OpenGL 1.75 (1.77, 0.70), so here the mirror is still the cheaper one. Still missing by design: anything off the screen or hidden behind something nearer.
+
 ## Patch 2653 — Battle and Bomb Surf at twice the frame rate with a full lobby (game only)
 
 **Problem.** Lex, 23 Dec: audit the Battle/Bomb Surf maps' performance; is greatriver v4's water, put on every side of its volumes, reflecting and refracting more than it should? With 24 players a frame took 5.96 ms. Bomb Surf also stalled 12-15 ms about once a second.
