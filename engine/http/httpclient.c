@@ -1270,6 +1270,9 @@ qboolean HTTPDL_Poll(struct dl_download *dl)
 	/*failed previously*/
 	if (dl->status == DL_FAILED)
 		return false;
+	/*done already: HTTP_CL_Think polls once more after a download thread ended*/
+	if (dl->status == DL_FINISHED)
+		return false;
 
 	if (!dl->ctx)
 	{
