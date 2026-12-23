@@ -8027,6 +8027,7 @@ static void SV_QCAcctDecay(client_t *c)
 		c->qcacct_temps = owe * max(0, sv_clientqc_temps.value);
 		c->qcacct_ms = owe * max(0, sv_clientqc_ms.value);
 		c->qcacct_skips = 0;
+		c->qcacct_steps = 0;
 		return;
 	}
 	dt = now - c->qcacct_time;
@@ -8039,6 +8040,7 @@ static void SV_QCAcctDecay(client_t *c)
 	c->qcacct_temps = max(0, c->qcacct_temps - dt*max(0, sv_clientqc_tempsrate.value));
 	c->qcacct_ms = max(0, c->qcacct_ms - dt*max(0, sv_clientqc_msrate.value));
 	c->qcacct_skips = max(0, c->qcacct_skips - dt*max(0, sv_clientqc_skipsrate.value));
+	c->qcacct_steps = max(0, c->qcacct_steps - dt*4);
 }
 static qboolean SV_QCAcctInDebt(client_t *c)
 {
@@ -8063,6 +8065,26 @@ static void SV_QCAcctSkip(client_t *c)
 		c->drop = true;
 		msg_badread = true;	//every client message loop stops reading this packet and drops them
 	}
+}
+/*FTESurf: a client sends these once and never again: skipping one stalls a join that a big download has put in debt.
+  In debt, 16 at once and 4 a second still run (and are still charged); past that they are skipped like the rest.*/
+static qboolean SV_QCAcctJoinStep(client_t *c, const char *s)
+{
+	static const char *const steps[] = {"download", "dlsize", "enablecsqc", "setinfo"};
+	size_t i, n;
+
+	for (i = 0; i < countof(steps); i++)
+	{
+		n = strlen(steps[i]);
+		if (!strncmp(s, steps[i], n) && (!s[n] || s[n] == ' '))
+		{
+			if (c->qcacct_steps >= 16)
+				return false;
+			c->qcacct_steps += 1;
+			return true;
+		}
+	}
+	return false;
 }
 static void SV_QCAcctBegin(qcacctmark_t *m)
 {
@@ -8331,7 +8353,7 @@ static void SV_ExecuteUserCommandRun (const char *s, qboolean fromQC, qboolean i
 /*FTESurf P2077: everything a client's command costs -- echo, tokenizing, length checks, the QC parse, and the engine
   command's own body (setinfo, kill, dl...; they ran after the QC's cost was taken, and the engine-only ones were never
   measured) -- goes on its connection's P2080 account. What is skipped while in debt is unchanged: QC-bound commands,
-  never "drop" or an engine-only one. Measured honest clients use at most 13 ms a second of the 150 ms a second the
+  never "drop", an engine-only one or a few join steps a second (SV_QCAcctJoinStep). Measured honest clients use at most 13 ms a second of the 150 ms a second the
   account earns back (x86-64, nextdl downloads included).*/
 static void SV_ExecuteUserCommandBody (const char *s, qboolean fromQC)
 {
@@ -8348,7 +8370,7 @@ static void SV_ExecuteUserCommandBody (const char *s, qboolean fromQC)
 
 	//FTESurf P2080 D2: in debt, its QC-bound commands are skipped before they are even tokenized...
 	indebt = SV_QCAcctInDebt(SV_QCOwner());
-	if (indebt && !strcmp(s, "drop"))
+	if (indebt && (!strcmp(s, "drop") || SV_QCAcctJoinStep(SV_QCOwner(), s)))
 		indebt = false;	//leaving is always allowed (or it stays a ghost until the timeout)
 	if (indebt && SV_CommandMayReachQC(s))
 	{
