@@ -780,10 +780,12 @@ void SV_SetupNetworkBuffers(qboolean bigcoords)
 
 	sv.reliable_datagram.maxsize = sizeof(sv.reliable_datagram_buf);
 	sv.reliable_datagram.data = sv.reliable_datagram_buf;
+	sv.reliable_datagram.allowoverflow = true;
 	sv.reliable_datagram.prim = svs.netprim;
 
 	sv.multicast.maxsize = sizeof(sv.multicast_buf);
 	sv.multicast.data = sv.multicast_buf;
+	sv.multicast.allowoverflow = true;
 	sv.multicast.prim = svs.netprim;
 
 #ifdef NQPROT
@@ -794,10 +796,12 @@ void SV_SetupNetworkBuffers(qboolean bigcoords)
 
 	sv.nqreliable_datagram.maxsize = sizeof(sv.nqreliable_datagram_buf);
 	sv.nqreliable_datagram.data = sv.nqreliable_datagram_buf;
+	sv.nqreliable_datagram.allowoverflow = true;
 	sv.nqreliable_datagram.prim = svs.netprim;
 
 	sv.nqmulticast.maxsize = sizeof(sv.nqmulticast_buf);
 	sv.nqmulticast.data = sv.nqmulticast_buf;
+	sv.nqmulticast.allowoverflow = true;
 	sv.nqmulticast.prim = svs.netprim;
 #endif
 

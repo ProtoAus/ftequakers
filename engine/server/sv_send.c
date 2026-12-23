@@ -576,6 +576,16 @@ void VARGS SV_BroadcastCommand (const char *fmt, ...)
 }
 
 
+//a shared buffer that got more than it holds has lost its start: what is left in it is no message.
+static void SV_DropOverflowed (sizebuf_t *buf, const char *name)
+{
+	if (buf->overflowed)
+	{
+		Con_Printf("WARNING: %s overflowed, not sent\n", name);
+		SZ_Clear (buf);
+	}
+}
+
 /*
 =================
 SV_Multicast
@@ -602,6 +612,11 @@ void SV_MulticastProtExt(vec3_t origin, multicast_t to, int dimension_mask, int 
 	int seat;
 	qboolean	andspecs = false;
 	extern cvar_t sv_nopvs;
+
+	SV_DropOverflowed(&sv.multicast, "Multicast message");
+#ifdef NQPROT
+	SV_DropOverflowed(&sv.nqmulticast, "Multicast message");
+#endif
 
 	if (!sv.multicast.cursize 
 #ifdef NQPROT
@@ -3209,6 +3224,11 @@ void SV_FlushBroadcasts (void)
 {
 	client_t *client;
 	int j;
+
+	SV_DropOverflowed(&sv.reliable_datagram, "Reliable datagram");
+#ifdef NQPROT
+	SV_DropOverflowed(&sv.nqreliable_datagram, "Reliable datagram");
+#endif
 	// append the broadcast messages to each client messages
 	for (j=0, client = svs.clients ; j<svs.allocated_client_slots ; j++, client++)
 	{
@@ -3690,12 +3710,6 @@ void SV_UpdateToReliableMessages (void)
 		}
 	}
 #endif
-
-	if (sv.reliable_datagram.overflowed)
-	{
-		Con_Printf("WARNING: Reliable datagram overflowed\n");
-		SZ_Clear (&sv.reliable_datagram);
-	}
 
 	if (sv.datagram.overflowed)
 		SZ_Clear (&sv.datagram);
