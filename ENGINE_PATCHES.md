@@ -4050,6 +4050,16 @@ Verified on Linux: fresh 4× map smoke on Canals and Pantheon, a live Vulkan por
 - The server's `stuffcmd` of `cl_q2e_enable 1`, `set`, `seta` and `toggle` each print "Server tried setting cl_q2e_enable cvar". The value stays 0, and a stuffed `connect q2e://` is refused.
 - Client and server build clean, with the base's warning counts (86 and 51) and none in the changed lines.
 
+## Patch 2213 — Momentum imports share one request budget and pause together (surfd + tools; with Patches 2208 and 2209)
+
+**Problem.** The importers paced themselves separately, so one could keep asking Momentum's API while another had just been told to slow down. Idle boards were re-asked in rotation with nobody looking at them, and a finished player import walked the whole history again.
+
+**Change.** P2208: momfetch.py api_exchange puts momwatch, mapwatch and mapnew behind one lock and one state file (data/.momentum-api.json): 10 board attempts per 15 minutes, and a 429 or 503 pauses all three for at least an hour, longer after repeats or a longer Retry-After. P2209: linked accounts' own records come first; a finished import is rechecked weekly from its newest page only (momprofiles.scan_mode, additive), and boards are asked for only when a lobby, a web view in the last 24 hours or Fetch wants them. P2213: every wait is held to a day, and an unreadable state file becomes one recorded day's pause instead of a permanent one.
+
+**Verified.** Live in surfd since 6 Dec 2026 (gen2208, gen2209, gen2212); the source only reached main on 23 Dec. momwatch.py, momprofile.py, momfetch.py and mapnew.py on main are byte-identical to the live runtime's. On 22 Dec a 429 at about 16:21 UTC paused every tick until 17:28, with no refusal in the 77 ticks after it. momwatch, momprofile, fetchq, momrate, mapwatch, mapnew, accounts, momboards, momgrab, momrequest and mombhop_hl1 suites pass offline; test_mompriority fails the same way with and without this change.
+
+**Not covered.** main's mapwatch.py also has P1600's host holds, which the server's held copy does not. That combination passes its suite and has not run live.
+
 ## Patch 2207 — Skies no longer go missing a few maps into a session
 
 **Problem.** After several map changes in one session, a map's sky could draw as the missing-texture checker on OpenGL or black on Vulkan, while the same map loaded alone was fine. Lobbies change maps all session, so players saw it. The sky shader was registered on an earlier map and is found again by R_RegisterShader. Image_Purge had unloaded its six face images when a map in between did not use that sky (Patch 1548 keeps only the sky in use). The faces are still the same image_t, so R_LoadSky's "even one face present" test passed, and nothing loaded them again.
