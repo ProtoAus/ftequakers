@@ -2058,7 +2058,7 @@ int QDECL Plug_List_Print(const char *fname, qofs_t fsize, time_t modtime, void 
 		for (u = 0; u < countof(knownarch); u++)
 		{
 			size_t al = strlen(knownarch[u]);
-			if (!Q_strncasecmp(fname+nl-al, knownarch[u], al))
+			if (nl >= al && !Q_strncasecmp(fname+nl-al, knownarch[u], al))
 			{
 				nl -= al;
 				break;

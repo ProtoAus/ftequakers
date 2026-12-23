@@ -1098,6 +1098,14 @@ model_t *Mod_FindName (const char *name)
 {
 	int		i;
 	model_t	*mod;
+	char	cut[sizeof(mod->publicname)];
+
+	if (strlen(name) >= sizeof(cut))
+	{	//no file has such a name: a cut one is reported as missing like any other.
+		Con_Printf(CON_WARNING"model name is too long: %.100s...\n", name);
+		Q_strncpyz(cut, name, sizeof(cut));
+		name = cut;
+	}
 	
 //	if (!name[0])
 //		Sys_Error ("Mod_ForName: NULL name");
@@ -1125,14 +1133,6 @@ model_t *Mod_FindName (const char *name)
 				Sys_UnlockMutex(com_resourcemutex);
 #endif
 				Sys_Error ("mod_numknown == MAX_MOD_KNOWN");
-				return NULL;
-			}
-			if (strlen(name) >= sizeof(mod->publicname))
-			{
-#ifdef LOADERTHREAD
-				Sys_UnlockMutex(com_resourcemutex);
-#endif
-				Sys_Error ("model name is too long: %s", name);
 				return NULL;
 			}
 			memset(mod, 0, sizeof(model_t));	//clear the old model as the renderers use the same globals

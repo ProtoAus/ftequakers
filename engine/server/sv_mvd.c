@@ -2791,7 +2791,7 @@ void SV_MVDRemove_f (void)
 		return;	//the local user's files; a dedicated server's own progs may
 	char name[MAX_MVD_NAME], *ptr;
 	char path[MAX_OSPATH];
-	int i;
+	int i, j;
 	mvddest_t *active;
 
 	if (Cmd_Argc() != 2)
@@ -2811,7 +2811,7 @@ void SV_MVDRemove_f (void)
 
 		dir = Sys_listdemos(sv_demoDir.string, true, SORT_BY_DATE);
 		list = dir->files;
-		for (i = 0;i < dir->numfiles; list++)
+		for (i = 0, j = 0; j < dir->numfiles; j++, list++)
 		{
 			if (strstr(list->name, ptr))
 			{

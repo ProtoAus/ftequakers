@@ -1,5 +1,25 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2663 — Outside text, downloads, replies and commands are checked (client and server)
+
+**Problem.** The client and the server took several kinds of input from the network, from maps and from game code on trust: message and reply lengths, file names, text that ends up in a command, and settings.
+
+**Change.** One set of fixes, each in its own commit under its own number (P1963-P2077).
+
+- Text and commands: text from outside enters a command only as one checked argument (Cmd_OutsideTextSafe, Cbuf_AddOutsideArg). A console link types into the input line only if the engine made it (Cmd_LinkTag). Commands that write files, send rcon or edit the input line ignore lines from a server or csprogs. A cvar marked CVAR_NOUNSAFEEXPAND is not read for them, and not by a shader either.
+- Downloads and HTTP: a server-started download saves only data, in the download area. Replies, cookies, redirects and decoded sizes are bounded; a download begun on https stays there. Clean-up closes only what it opened. uri_get reports a 404 from a host a redirect named as 502.
+- Client sockets: packet lengths are checked before reading; a close during packet handling waits until the packet is done.
+- Buffers and commands: text expansion ($name) and about twenty console commands stop at the end of their buffers; commands nested more than 8 deep are refused, and a server's or csprogs' lines are dropped after 20000 in one frame. Commands that remove demos, open QTV links, write a map's cubemaps, start a recorded map or quit ignore lines from a server or csprogs. Player names in say and tell matching, key numbers, model names and default file extensions keep to their buffers.
+- Server list and other protocols: only replies that were asked for are taken, inside their fields. Quake II and III servers need cl_q2q3_enable 1.
+- Maps and particles: a map's worldspawn sets only how sky fog and liquids are drawn; particle files are read as data.
+- Server: a connection's work, log lines, queued downloads and voice have limits; an oversized broadcast message is dropped instead of ending the server.
+
+**Behaviour that differs.** cl_q2q3_enable 0 and cl_q2e_enable 0 by default. Graphics presets, DTLS settings, saved download addresses and master servers change only from the player's own console or menu. A custom bind made in the Controls menu does not expand private macros.
+
+**Verified.** Each fix has a test that fails on patch-2658 and passes here; both builds; the World of Surf menu, downloads, joins and recordings with the paired game code.
+
+**Residuals.** Lines about unknown senders share one log allowance.
+
 ## Patch 2662 — Bomb Surf: you must be looking at the bomb when you click (game only)
 
 **Problem.** Lex, 23 Dec: a swing should only meet the bomb if you look into the half circle it comes from at the start of the swing. "Currently you can look away and swing, it's a bit too easy."

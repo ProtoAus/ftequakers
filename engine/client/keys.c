@@ -4086,7 +4086,8 @@ int Key_StringToKeynum (const char *str, int *modifier)
 	{
 		if (k >= 'A' && k <= 'Z')
 			k += 'a'-'A';
-		return k;
+		if (k > 0 && k < K_MAX)
+			return k;
 	}
 	return -1;
 }

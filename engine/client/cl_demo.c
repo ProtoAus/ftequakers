@@ -1192,6 +1192,8 @@ void CL_RecordMap_f (void)
 	char mapname[MAX_QPATH];
 	char demoext[8];
 
+	if (Cmd_IsInsecure())
+		return;	//only the local user starts a game
 	if (Cmd_Argc() < 3)
 	{
 		Con_Printf("%s: demoname mapname\n", Cmd_Argv(0));

@@ -694,6 +694,8 @@ void CL_Quit_f (void)
 {
 	if (!host_initialized)
 		return;
+	if (Cmd_IsInsecure())
+		return;	//only the local user closes the game
 
 	/*
 	FTESurf Patch 211: `quit` always quits.  No prompt, no menu, no argument.

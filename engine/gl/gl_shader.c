@@ -441,7 +441,7 @@ skipwhite:
 			if (c=='\"' || !c)
 			{
 				com_token[len] = 0;
-				*data_p = data;
+				*data_p = c?data:data-1;	//stay on the terminator
 				return com_token;
 			}
 			if (len < MAX_TOKEN_CHARS)

@@ -3756,6 +3756,16 @@ static void Mod_FindCubemaps(qboolean build)
 
 static void Mod_FindCubemaps_f(void)
 {
+	if (Cmd_IsInsecure())
+	{
+		Con_Printf("%s is not permitted from untrusted commands\n", Cmd_Argv(0));
+		return;
+	}
+	if (!cl.worldmodel || cl.worldmodel->loadstate != MLS_LOADED)
+	{
+		Con_Printf("No world loaded\n");
+		return;
+	}
 	Mod_FindCubemaps(false);
 }
 
@@ -3763,6 +3773,11 @@ static void Mod_BuildCubemaps_f(void)
 {
 	size_t i;
 
+	if (Cmd_IsInsecure())
+	{
+		Con_Printf("%s is not permitted from untrusted commands\n", Cmd_Argv(0));
+		return;
+	}
 	if (!cls.state || !cl.worldmodel || cl.worldmodel->loadstate != MLS_LOADED)
 	{
 		Con_Printf("Please start a map first\n");

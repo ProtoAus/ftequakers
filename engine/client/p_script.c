@@ -4371,8 +4371,13 @@ static void P_ReadPointFile_f (void)
 	int pt_pointfile;
 	unsigned int spawned = 0, total = 0;
 
+	if (!cl.worldmodel)
+	{
+		Con_Printf("No world loaded\n");
+		return;
+	}
 	COM_StripExtension(cl.worldmodel->name, name, sizeof(name));
-	strcat(name, ".pts");
+	Q_strncatz(name, ".pts", sizeof(name));
 
 	f = FS_OpenVFS(name, "rb", FS_GAME);
 	if (!f)
