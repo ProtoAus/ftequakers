@@ -25,6 +25,14 @@ On xdre4m, all six dispenser switches drop one ball each by F, swing and basebal
 
 **Verified.** surf_greatriver_xtreme_v4, one client and a bot, the old and two new tints side by side: body at 130 and 65 units, kill feed, win banner, killcam, own body, gloves and team menu; a player switching Red to Blue loses the tint. fteqcc 0 warnings, qcframes clean. OpenGL only; Vulkan and Bomb Surf were not run.
 
+## Patch 2648 — Load Vulkan glow, smoke, wireframe and finish pipelines before surfing
+
+**Problem.** A first look at water could build three versions of the same glow in one frame (25.92 ms on surf_hallow). On surf_happyhands the smoke programs weren't registered until after the warm-up, and the first additive animated sign took 55.46 ms to compile. Wireframe materials and a player skin could first draw near the finish.
+
+**Change.** Use the map's sun and fire entities, water targets and winding to predict glow draws. Include fire and smoke in captures, additive animated materials, the scene skin and the fixed-function substitutes for wireframe world, brush and model materials. Client QC registers only the smoke shaders the map needs before Vulkan scans its materials. Particle definitions and repair still run as before. No map-specific selectors or changes to the loading budget, display policy or OpenGL. A sanitizer run also caught a leaked queue in the fatal device-loss test: free it before reporting the error, keeping the program name for the diagnostic.
+
+**Verified.** Linux NVIDIA, nested Wayland, fresh caches per run, 1280×720, 4x MSAA, water, fog enabled, shadows off. Normal-speed replays with pipeline keys logged: surf_olivia 3 in-play builds to 0, surf_hallow 3 to 0, surf_tendies 1 to 0, surf_happyhands 8 to 0. All 15 keys appeared as warm hits. Olivia's worst frame fell from 25.98 to 12.34 ms. On Happyhands the queue grew from 296 to 312, with zero failures. The last run peaked at 11.41 ms vs 58.51 before. On surf_anomaly the wireframe prop added one job (78 to 79), replacing a 32.16 ms build with a warm hit. A separate 21.01 ms frame spent 17.58 ms on the local server. Intermittent waits for a swapchain image remain: earlier patched runs had a 415.52 ms frame on Happyhands and a 74.69 ms frame on Hallow. No general frame-time guarantee. Native build and 20 Vulkan tests passed.
+
 ## Patch 2647 — A chapter's spray can needs a medal on every level of it (surfd + menu wording; game only)
 
 **Problem.** Lex, 22 Dec: "give the spraycans based on story completion, everyone has them all I think?" The live count that day (read only): 45 accounts, 10 with any extra can, 3 with all 11. Nobody got them for free, but a can came when its chapter OPENED (a trophy total from earlier chapters), so one could be held without playing any of its levels. Lex, 23 Dec: "bronze on each is enough to get the can on the chapter".
