@@ -2821,8 +2821,13 @@ qboolean GLR_DrawPortal(batch_t *batch, batch_t **blist, batch_t *depthmasklist[
 	  oldrefdef at :2085 below, and areabits/areabitsknown are members of it, so
 	  the near view's areas are put back with everything else.  A map with no
 	  areas has one area reachable from anywhere and is unaffected either way.
+
+	  FTESurf Patch 2658: a door's view only (capturekind 0), as Vulkan's R_DrawPortal. A water mirror's eye is
+	  below the water, often in another area (ahop_coast at 90 s: area 22 under the sea floor, the coast is 21),
+	  so its reflection lost everything above: 149 world faces and no sky, against 992 and 342 with the
+	  outer view's areas.
 	*/
-	if (r_portalareas.ival)
+	if (r_portalareas.ival && !r_refdef.capturekind)
 		r_refdef.areabitsknown = false;
 
 	Surf_SetupFrame();
