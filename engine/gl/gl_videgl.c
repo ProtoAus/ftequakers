@@ -156,14 +156,12 @@ static qboolean EGL_CheckExtension(const char *extname)
 	}
 }
 
+/*FTESurf Patch 2398: the EGL and GLES libraries stay mapped. Mesa's driver threads (llvmpipe's rasterizers,
+  measured with egl_headless) can outlive eglTerminate; at quit dlclose ran the driver's finalizers and unmapped
+  its code under them: SIGSEGV in libgallium on a thread named llvmpipe-0, the main thread in dlclose. A
+  later EGL_LoadLibrary (a renderer restart) gets the same handles back from the loader.*/
 void EGL_UnloadLibrary(void)
 {
-	if (egllibrary)
-		Sys_CloseLibrary(egllibrary);
-	if (egllibrary == eslibrary)
-		eslibrary = NULL;
-	if (eslibrary)
-		Sys_CloseLibrary(eslibrary);
 	eslibrary = egllibrary = NULL;
 }
 
