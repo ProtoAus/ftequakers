@@ -11204,6 +11204,7 @@ static const char *FS_Addon_RocketQ1Name(const char *name)
 {
 	static const char *const paths[][2] = {
 		{"progs/v_rock2.mdl", "progs/wos_rl/q1/v_rock2.mdl"},
+		{"progs/g_rock2.mdl", "progs/wos_rl/q1/g_rock2.mdl"},
 		{"progs/missile.mdl", "progs/wos_rl/q1/missile.mdl"},
 		{"progs/s_explod.spr", "progs/wos_rl/q1/s_explod.spr"},
 		{"sound/weapons/sgun1.wav", "sound/wos_rl/q1/sgun1.wav"},
@@ -11215,6 +11216,7 @@ static const char *FS_Addon_RocketQRName(const char *name)
 {
 	static const char *const paths[][2] = {
 		{"progs/v_rock2.md5mesh", "progs/wos_rl/qr/v_rock2.md5mesh"},
+		{"progs/g_rock2.mdl", "progs/wos_rl/qr/g_rock2.mdl"},
 		{"progs/v_rock2.md5anim", "progs/wos_rl/qr/v_rock2.md5anim"},
 		{"progs/v_rock2_00_00.lmp", "progs/wos_rl/qr/v_rock2_00_00.lmp"},
 		{"progs/missile.md5mesh", "progs/wos_rl/qr/missile.md5mesh"},

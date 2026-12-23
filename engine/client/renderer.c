@@ -573,7 +573,7 @@ cvar_t net_graphpos							= CVARFD("net_graphpos", "1", CVAR_ARCHIVE, "Where net
 cvar_t net_graphheight						= CVARFD("net_graphheight", "8", CVAR_ARCHIVE, "How far net_graph sits above the bottom of the screen, in pixels.");
 extern cvar_t r_lerpmuzzlehack;
 extern cvar_t mod_h2holey_bugged, mod_halftexel, mod_nomipmap;
-extern cvar_t mod_quake_nearest;	//FTESurf Patch 2294
+extern cvar_t mod_model_nearest, mod_quake_nearest;	//FTESurf Patch 2294
 cvar_t r_nolerp								= CVARF	("r_nolerp", "0", CVAR_ARCHIVE);
 cvar_t r_noframegrouplerp					= CVARF	("r_noframegrouplerp", "0", CVAR_ARCHIVE);
 cvar_t r_nolightdir							= CVARF	("r_nolightdir", "0", CVAR_ARCHIVE);
@@ -1348,6 +1348,7 @@ void GLRenderer_Init(void)
 	Cvar_Register (&mod_halftexel, GLRENDEREROPTIONS);
 	Cvar_Register (&mod_nomipmap, GLRENDEREROPTIONS);
 #endif
+	Cvar_Register (&mod_model_nearest, GLRENDEREROPTIONS);
 	Cvar_Register (&mod_quake_nearest, GLRENDEREROPTIONS);	//FTESurf Patch 2294
 	Cvar_Register (&r_lerpmuzzlehack, GLRENDEREROPTIONS);
 	Cvar_Register (&r_noframegrouplerp, GLRENDEREROPTIONS);

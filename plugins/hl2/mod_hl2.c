@@ -1499,7 +1499,7 @@ qboolean QDECL Mod_LoadHL2Model (model_t *mod, void *buffer, size_t fsize)
 			memcpy(ctx.bones[i].inverse, in[i].inverse, sizeof(float)*12);	//use the provided value, but should match modfuncs->M3x4_Invert(ctx.basepose+12*i, ctx.bones[i].inverse);
 		}
 
-		// P2412. Only these scoped world aliases are fixed to the robot's
+		// P2412, P2667. Only these held meshes are fixed to the robot's
 		// hand. Their reference/dropped sequences move the attachment root;
 		// rendering the bind pose keeps the VVD in its original coordinates.
 		// Do not bypass Legacy's clip requirement for any viewmodel.
@@ -1510,7 +1510,9 @@ qboolean QDECL Mod_LoadHL2Model (model_t *mod, void *buffer, size_t fsize)
 			!Q_strcasecmp(mod->name, "models/ftesurf/css/w_pist_usp.mdl") ||
 			!Q_strcasecmp(mod->name, "models/ftesurf/css/w_pist_usp_silencer.mdl") ||
 			!Q_strcasecmp(mod->name, "models/ftesurf/pg1/w_portalgun.mdl") ||
-			!Q_strcasecmp(mod->name, "models/ftesurf/pg2/w_portalgun.mdl"))
+			!Q_strcasecmp(mod->name, "models/ftesurf/pg2/w_portalgun.mdl") ||
+			!Q_strcasecmp(mod->name, "models/weapons/w_models/w_rocketlauncher.mdl") ||
+			!Q_strcasecmp(mod->name, "models/weapons/c_models/c_bet_rocketlauncher/c_bet_rocketlauncher.mdl"))
 		{
 			galiasanimation_t *bind = ctx.ofs_animations = plugfuncs->GMalloc(&mod->memgroup, sizeof(*bind));
 			ctx.num_animations = 1;

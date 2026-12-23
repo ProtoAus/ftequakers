@@ -3724,6 +3724,14 @@ static void Shader_DiffuseMap(parsestate_t *ps, const char **ptr)
 {
 	char *token = Shader_ParseSensString(ptr);
 	unsigned int flags = Shader_SetImageFlags (ps, ps->pass, &token, 0);
+	// An explicit diffusemap (notably a Source VMT) binds the skin before
+	// Mod_LoadAliasShaders builds its default textures. Honour explicit linear
+	// sampling and leave world, UI, cubemap and render-target filtering alone.
+	if (ps->s->model && ps->s->model->type == mod_alias && !(flags & (IF_LINEAR|IF_RENDERTARGET|IF_TEXTYPEMASK)))
+	{
+		extern unsigned int Mod_PlayerSkinFilter(const model_t *mod);
+		flags |= Mod_PlayerSkinFilter(ps->s->model);
+	}
 	ps->s->defaulttextures->base = Shader_FindImage(ps, token, flags);
 
 	Q_strncpyz(ps->s->defaulttextures->mapname, token, sizeof(ps->s->defaulttextures->mapname));

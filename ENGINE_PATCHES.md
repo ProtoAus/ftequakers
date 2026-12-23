@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2667 — Launcher poses, skin filtering and smoke order; Trick Surf, Bomb Surf, preview and player chart (engine + game + site)
+
+**Problem.** Lex saw a pistol report and a cheer when firing a rocket, reversed TF2 smoke, inconsistent bob, square Quake particles and a shrinking preview with a square dunce cap. Trick Surf counted the start as 1 and disqualified ramp chatter. Bomb Surf's timing cue could lag or announce an unconfirmed hit, its aura could survive a renderer change incorrectly, and the knockout view could cut through geometry. The homepage had no online chart.
+
+**Change.** Give the robot a two-hand launcher and recoil; consume the pose but not the pistol sound. Mount the Quake pickup alias from either installed game and fix the two TF2 held meshes in bind pose. Style 3 is the centred Original from the viewer's TF2 files; keep 0/1/2. Use shared motion and round Quake particles. Point sample model skins by default (r_model_nearest; keep the player override). Keep the far-to-near order of each render queue batch instead of filling it backwards. No rocket physics or light offset change. Fix preview framing, cone and icon. Start Trick Surf at zero and allow matching named spine/top and same-ramp reentry under 500 ms without advancing the route. Use time-aligned Bomb Surf motion and confirmed contact audio, refresh target support on renderer changes and constrain the inset to the victim's side of obstructions. Aggregate fresh linked menu/lobby accounts and lobby-reported guest totals, not bots; sample anonymous totals every five minutes for the homepage's last 24 hours. No new identification of unlinked menu users.
+
+**Verified.** Linux engine and HL2 plugin built, all three VMs compiled without warnings. Isolated EGL practice showed all four carried launchers and the centred Original after the bind-pose fix. A live trace used the blend queue; 800 scrambled particles across two passes went from 1,600 misplaced draws to zero. Quake's explosion was 8 units back along the shot. Synthetic route and QC timing, feedback, capability and camera checks, cap geometry/projection checks, social, heartbeat, chart and site tests passed. No claim of physical GPU or Windows parity, audible playback, a full lobby, real 300 ms jitter, GL/Vulkan swaps, operator map label coverage, or browser/live service verification. See lextest.md.
+
 ## Patch 2665 — Battle/Bomb Surf: third-person poses, glass, solo blast camera and hitboxes (client QC only)
 
 **Problem.** The ball stayed high on duck. The steepest surf faces lost the reach and the planted boot. A world bat drew over the spawn window, a solo explosion could leave the first-person bat up, and the hitbox legend obscured the view.
