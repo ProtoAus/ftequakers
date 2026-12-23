@@ -1,5 +1,15 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2647 — A chapter's spray can needs a medal on every level of it (surfd + menu wording; game only)
+
+**Problem.** Lex, 22 Dec: "give the spraycans based on story completion, everyone has them all I think?" The live count that day (read only): 45 accounts, 10 with any extra can, 3 with all 11. Nobody got them for free, but a can came when its chapter OPENED (a trophy total from earlier chapters), so one could be held without playing any of its levels. Lex, 23 Dec: "bronze on each is enough to get the can on the chapter".
+
+**Change.** surfd.py _story_calc lists, per chapter, the levels that ask a medal (`need`): the ones that count toward the bars (timed, a live challenge, inside their dates), less unlisted ones, since the player cannot see those. inventory.chapter_rewards grants a spray can when the player has any medal on all of them. The chapter's own trophy gate no longer matters for a can. An empty `need` (missing or untimed catalogue) grants nothing. Not cans, so unchanged: stick and bat (first Story medal), Beta House (chapter 8 opens). grant_progress still only adds, so every can already granted stays, and adding a map to a chapter only affects players without its can. Menu: the chapter row reads "Green can: medals on 3 of 5", the inventory "Finish Story chapter 2"; the level info gained an unlisted field so the count matches the server's.
+
+**Verified.** test_inventory 38 and test_story 59 pass; with the old rule put back, the three tests that state the new one fail. The other suites give the same results as main (the two-thread migration check in test_helped/test_pad/test_segs fails now and then on both). fteqcc 0 warnings. The Story page against tools/story_fixture.py, looked at: Green 5 of 5 and 4 of 5, Mint 3 of 4, Sky 1 of 4, equal to counts worked out from the server's reply, with a "coming soon" and a "no zones yet" level left out. Not looked at: a locked chapter's row, the catalogue editor's text, a dated or unlisted level.
+
+**Not covered.** The old menus say "Story chapter 2" and stay correct enough. The medal reply still only announces a chapter opening, not a can.
+
 ## Patch 2646 — Battle and Bomb Surf teams are called Red and Blue again (game only)
 
 **Problem.** P2632 gave the BTL_RED side bright orange colours, as Lex's list asked, and also renamed it Orange. Lex, 23 Dec: "na, just red/blue".
