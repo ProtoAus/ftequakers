@@ -1,5 +1,29 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2660 — Bomb Surf: a swing window that shrinks with each hit, fair at 350 ms (game only)
+
+**Problem.** Lex, 23 Dec: the timing for the swings should get tighter with every hit, until about ten, when it has to be perfect, and a parried fireball should halve it. "This only really works if we actually correctly support people with 350ping with jitter." Also: no warm-up, out-until-next-round or other centre white text in both modes.
+
+**Cause.** The old window was one fixed grace, judged at the server's own time with the reader's ping taken off, so jitter moved it by up to its own size. The client drew the bomb by CSQC `time`, which steps with the packets.
+
+**Change.** sh_defs.qc Bomb_Timing(hits, fire, grace), used by both sides, gives the earliest and latest click around the landing: 0.38 s before to grace + 0.05 s after at the serve, 0.30-0.20 s before from the tenth hit, half that width about its middle on fire. ENTWIRE_BOMB3 (23) adds the server's time, the landing time and the reader's measured delay to BOMB2. The client keeps a smooth bomb clock from it (Bomb_Clock), and a click reports the moment it showed (sview slot 0). The server checks that moment against the ping (Bomb_Off) and rewinds the swinger's chest to it. The blast waits for a click still on its way (Bomb_Pending, at most BOMB_HEAR 0.45 s). The client draws the bomb relative to where you were at that moment (Bomb_ToMe) and shows a hit only when the same window holds with 10 ms to spare. The incoming bar runs on time and marks the window.
+
+**Verified.** Dedicated server and clients through a UDP delay proxy, 56 swings, first click of each trial: at ten hits a click counted from 0.20 to about 0.34 s before contact, both at 20 ms and at 350 ms + 100 ms jitter; on fire 0.23 to about 0.32. (A swing's own sweep is why the early end passes 0.30.) At the serve up to 0.40 s before and 0.14 s after, at 350 ms + 60 ms jitter + 1% loss. No hit was shown and then refused; two were shown a little late, at the early edge. fteqcc 0 warnings.
+
+**Residuals.** Rig swings only: no full lobby and no real 350 ms player yet.
+
+## Patch 2659 — Bat, stick, lance and ball: animations, one swing a press, loose props (game only)
+
+**Problem.** Lex, 23 Dec: the first-person swing goes half way across and twists at the wrist; the toss is a plain up and down and the next ball pops in; the ball sits in the hand, low and stiff; the bat should rest by the neck; sway hits a cap in quick flicks and the bat flickers above 3000 u/s; hitbox display full of gaps; held attack double-sounds or restarts; swings should hit physics props; balls should glow only in the air; two xdre4m jail doors should go; Settings > Controls is redundant.
+
+**Cause.** The first-person swing reused the third-person hand path. Held attack: the server ran its cooldown on packets and the client on its own clock, so they disagreed on each repeat and the client's swing was taken back. The hitbox display drew only the samples that arrived as events. Sway was a hard clamp, and the third-person lag reset itself on a 64-unit step, which 3000+ u/s passes between frames.
+
+**Change.** cl_weapon.qc Stick_ViewKey: view-space keys for all three weapons in both directions, with the contact part on the server's own swing line. WP_Motion and RM_SwingLag are stiffer springs with a soft limit. Stick_Press (sv_stick.qc) runs once per movement command and takes one swing per press, wp_used mirrors it, and a client that missed a server swing adopts it. HB_EV_STEP (75) sends the inputs of each sweep step, so the client redraws the same samples; neighbouring slabs share a normal. Battle_HandLift is the ball hand's one clock for both views. sv_props.qc: prop_physics* become knockable bodies in local games and Battle/Bomb Surf, back each round: a box of the model's bounds, its corner contacts solved together in six passes, at rest once it has hardly moved for 0.4 s. Ranked lobbies keep them still, since they are solid to a run. SV_BattleDropDoor removes *9 and *10 on xdre4m. m_settings.qc drops Controls; its rows are on General.
+
+**Verified.** Battle at 20 ms and at 350 ms + 100 ms jitter: a hold is 1 swing, 4 taps 4, 1.6 s of spam 3, none taken back, and client and server counts equal (old build: a hold 5, 2 taken back). At 3700 u/s no sway axis reverses in either view (old: up to 4 per axis). Peak gun sway 1.36-1.39 where the old clamp held it at 0.57. The turtle on xdre4m knocked by the bat both ways, the stick and the lance, at rest about 2 s later, and back next round. Screenshots of all three weapons' swings both ways, the toss, the rest pose, the hitbox sheets and the settings pages. fteqcc 0 warnings.
+
+**Residuals.** Stills and traces, not a person's eye on the motion. Settings change with the next client release.
+
 ## Patch 2653 — Battle and Bomb Surf at twice the frame rate with a full lobby (game only)
 
 **Problem.** Lex, 23 Dec: audit the Battle/Bomb Surf maps' performance; is greatriver v4's water, put on every side of its volumes, reflecting and refracting more than it should? With 24 players a frame took 5.96 ms. Bomb Surf also stalled 12-15 ms about once a second.
