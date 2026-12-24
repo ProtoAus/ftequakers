@@ -1,5 +1,17 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2695 — Steam's controller layout on a Wayland desktop, and room for its keyboard (client engine, menu QC)
+
+**Problem.** A Steam Deck player on 0.2.10: started from Steam in Desktop Mode, the left stick and the d-pad did the same thing, or nothing reached the game; Steam's keyboard opened behind the game. Steam gives a game its own controller layout only while it sees that game's window in front, and it sees X11 windows only. SteamOS 3.8's Desktop Mode is a Wayland session, where the game took a Wayland window, so Steam kept its Desktop layout: stick and d-pad are both the arrow keys and its virtual pad says nothing (controller_base/desktop_neptune.vdf). KWin keeps the active full-screen window above windows that are only "keep above", which is what Steam's keyboard is.
+
+**Change.** in_evdev.c, EVDEV_SteamLayouts: Steam started the game (SDL_GAMECONTROLLER_ALLOW_STEAM_VIRTUAL_GAMEPAD), there is an X display, and a controller is there or the machine is a Deck (DMI product Jupiter or Galileo). Then WL_GetPriority says 0, so `gl` and `vk` take the X11 window. `wlgl` and `wlvk` by name still mean Wayland. Such a window also stays full screen when focus goes (FocusOut used to shrink it to 640x480), as Steam's own windows take focus often.
+
+`vid_keyboardroom` (1): while a text field, chat, the console or a key binding waits for the keyboard, the game is a maximized window and lets go of the pointer; half a second after, it is full screen again. 1 is on a Deck in Desktop Mode, 2 is always, 0 is never. textfield_active without a size says that a key is wanted rather than text: no input method opens. `in_steamdesktop` (read only) is 1 on a Deck in Desktop Mode when Steam did not start the game; Settings, Controller then says to hold the Menu button, which is how Steam's desktop layout becomes a gamepad.
+
+**Verified.** KWin 6.8.4 with Xwayland, the shipped 0.2.10 beside this build, simulated pads, Steam's environment, a Deck by a bound DMI file. 0.2.10: X11 sees no window of ours in front, and none of a keep-above window over the game. Now: the game's window with its process id, OpenGL and Vulkan; that window is all visible while a field is open or a key is bound, and full screen is back after. Bound in Settings and tried on surf_beginner: d-pad up goes to the spawn, stick up walks. Without Steam, or without a controller on a PC, nothing changes. gamescope as before. Builds with GCC 10, and for Windows.
+
+**Residuals.** Steam itself was not run: that its layout follows an X11 window rests on Steam's tracker (steam-for-linux 10632, 8604) and on two other projects' Deck reports. A controller switched on after a Steam start on a PC gets a line in the console asking for vid_restart. "No buttons at all" in Game Mode was not reproduced.
+
 ## Patch 2694 — The engine of 0.2.10
 
 Patch 2693 merged with Patch 2692. One source change: `in_evdev.c` no longer includes `input.h` a second time (`quakedef.h` has it already). GCC 13 and later accept the repeated enum; the GCC 10 that release builds use does not. Before landing client C code, compile it with the release build's GCC 10 too.

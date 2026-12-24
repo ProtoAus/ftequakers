@@ -2927,13 +2927,14 @@ static void uninstall_grabs(void)
 	}
 }
 
+static qboolean x11_room;	//FTESurf Patch 2695: out of full screen for an on-screen keyboard, which needs the pointer
 static void UpdateGrabs(void)
 {
 	qboolean wantmgrabs, allownullcursor;
 	Cursor wantcursor;
 
 	wantmgrabs = (fullscreenflags&FULLSCREEN_ACTIVE) || !!in_windowed_mouse.value;
-	if (!vid.activeapp)
+	if (!vid.activeapp || x11_room)
 		wantmgrabs = false;
 	allownullcursor = wantmgrabs;	//this says whether we can possibly want it. if false then we disallow the null cursor. Yes, this might break mods that do their own sw cursors. such mods are flawed in other ways too.
 	if (!vrui.enabled && Key_MouseShouldBeFree())
@@ -5116,6 +5117,53 @@ static void X11_SteamKeyboard(void)
 }
 #endif
 
+#if !defined(NO_X11) && defined(__linux__)
+/*FTESurf Patch 2695: an on-screen keyboard that is a normal window (Steam's in Desktop Mode) opens behind the window in front when
+  that is full screen. While something is typed the game is a maximized window instead (EVDEV_KeyboardRoom says when).*/
+static void X11_KeyboardRoom(void)
+{
+	qboolean EVDEV_KeyboardRoom(void);
+	static Window of;
+	qboolean want = EVDEV_KeyboardRoom() && (fullscreenflags & FULLSCREEN_WM) && (fullscreenflags & FULLSCREEN_ACTIVE);
+	XEvent xev;
+	if (of != vid_window)
+	{	//a new window starts as it was asked for
+		of = vid_window;
+		x11_room = false;
+	}
+	if (want == x11_room || (!vid.activeapp && !want))
+		return;	//(out of focus it stays as it is until the player is back)
+	x11_room = want;
+	memset(&xev, 0, sizeof(xev));
+	xev.type = ClientMessage;
+	xev.xclient.window = vid_window;
+	xev.xclient.message_type = x11.pXInternAtom(vid_dpy, "_NET_WM_STATE", False);
+	xev.xclient.format = 32;
+	if (want)
+	{	//first, so that it does not pass through its small size
+		xev.xclient.data.l[0] = 1;	//add
+		xev.xclient.data.l[1] = x11.pXInternAtom(vid_dpy, "_NET_WM_STATE_MAXIMIZED_VERT", False);
+		xev.xclient.data.l[2] = x11.pXInternAtom(vid_dpy, "_NET_WM_STATE_MAXIMIZED_HORZ", False);
+		x11.pXSendEvent(vid_dpy, DefaultRootWindow(vid_dpy), False, SubstructureNotifyMask, &xev);
+	}
+	xev.xclient.data.l[0] = !want;
+	xev.xclient.data.l[1] = x11.pXInternAtom(vid_dpy, "_NET_WM_STATE_FULLSCREEN", False);
+	xev.xclient.data.l[2] = 0;
+	x11.pXSendEvent(vid_dpy, DefaultRootWindow(vid_dpy), False, SubstructureNotifyMask, &xev);
+	x11.pXFlush(vid_dpy);
+	Con_DPrintf("%s full screen for the keyboard\n", want?"Left":"Back to");
+}
+//Full screen by the window manager needs no leaving when focus goes. Under Steam that is often: its overlay, menu and keyboard.
+static qboolean X11_StaysFullscreen(void)
+{
+	qboolean EVDEV_SteamLayouts(void);
+	return (fullscreenflags & FULLSCREEN_WM) && !(fullscreenflags & (FULLSCREEN_VMODE|FULLSCREEN_XRANDR|FULLSCREEN_LEGACY)) && EVDEV_SteamLayouts();
+}
+#else
+#define X11_KeyboardRoom()
+#define X11_StaysFullscreen() false
+#endif
+
 void Sys_SendKeyEvents(void)
 {
 #ifndef CLIENTONLY
@@ -5162,6 +5210,7 @@ void Sys_SendKeyEvents(void)
 		while (x11.pXPending(vid_dpy))
 			GetEvent();
 		X11_SteamKeyboard();
+		X11_KeyboardRoom();
 
 		if (modeswitchpending && modeswitchtime < Sys_Milliseconds())
 		{
@@ -5209,7 +5258,7 @@ void Sys_SendKeyEvents(void)
 			if (modeswitchpending < 0)
 			{
 				//leave fullscreen mode
-		 		if (!COM_CheckParm("-stayactive"))
+		 		if (!COM_CheckParm("-stayactive") && !X11_StaysFullscreen())
  				{	//a parameter that leaves the program fullscreen if you taskswitch.
  					//sounds pointless, works great with two moniters. :D
 #ifdef USE_VMODE

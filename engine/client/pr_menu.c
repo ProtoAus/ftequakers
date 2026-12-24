@@ -2488,8 +2488,14 @@ static void QCBUILTIN PF_M_latewarp_option(pubprogfuncs_t *prinst, struct global
 }
 
 //FTESurf Patch 2687: void(vector pos, vector size) textfield_active: a field with the keyboard is being drawn (each frame).
+//Patch 2695: without a size, a key press is wanted rather than text.
 void QCBUILTIN PF_cl_textfield_active(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
 {
+	if (!G_FLOAT(OFS_PARM1+0) && !G_FLOAT(OFS_PARM1+1))
+	{
+		vid.textkey = true;
+		return;
+	}
 	vid.textfield_rect[0] = G_FLOAT(OFS_PARM0+0);
 	vid.textfield_rect[1] = G_FLOAT(OFS_PARM0+1);
 	vid.textfield_rect[2] = G_FLOAT(OFS_PARM1+0);

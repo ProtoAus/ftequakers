@@ -36,6 +36,8 @@
 #define VENDOR_VALVE 0x28de
 #define PRODUCT_STEAMVIRTUAL 0x11ff
 
+static cvar_t in_steamdesktop = CVARFD("in_steamdesktop", "0", CVAR_NOSET|CVAR_NOSAVE, "1: a Steam Deck in Desktop Mode, and Steam did not start the game: it sends the controls as keys and a mouse until its Menu button is held.");
+static cvar_t vid_keyboardroom = CVARFD("vid_keyboardroom", "1", CVAR_ARCHIVE, "Leaves full screen while you type or bind a key: an on-screen keyboard opens behind a full-screen game.\n0: never\n1: on a Steam Deck in Desktop Mode\n2: always");
 static cvar_t in_gamepad = CVARFD("in_gamepad", "1", CVAR_ARCHIVE, "Reads game controllers. Those plugged in later are picked up.\n0: ignore them.");
 
 enum
@@ -461,6 +463,58 @@ static qboolean EV_WorthOpening(const char *node)
 	return (strtoul(word[i], NULL, 16) >> (BTN_GAMEPAD%(8*sizeof(long)))) & 1;
 }
 
+/*FTESurf Patch 2695: Steam sends a game its own controller layout only while it sees the game's window in front, and Steam sees X11
+  windows only. In front of a Wayland window it keeps its desktop layout: on a Steam Deck the stick and the d-pad are both the arrow
+  keys, and its virtual pad says nothing. SteamOS 3.8's Desktop Mode is a Wayland session. So what Steam started, with a controller
+  there, takes X11 (WL_GetPriority). Game Mode has no Wayland for games and was right already.*/
+static qboolean EV_DeckDesktop(void)
+{
+	static int is = -1;
+	if (is < 0)
+	{
+		char buf[32];
+		int fd = open("/sys/class/dmi/id/product_name", O_RDONLY|O_CLOEXEC), len = 0;
+		const char *gs = getenv("GAMESCOPE_WAYLAND_DISPLAY");
+		if (fd >= 0)
+		{
+			len = read(fd, buf, sizeof(buf)-1);
+			close(fd);
+		}
+		buf[max(0,len)] = 0;
+		is = (!strcmp(buf, "Jupiter\n") || !strcmp(buf, "Galileo\n")) && !(gs && *gs);	//the LCD and the OLED Deck
+	}
+	return is;
+}
+qboolean EVDEV_SteamLayouts(void)
+{
+	const char *steam = getenv("SDL_GAMECONTROLLER_ALLOW_STEAM_VIRTUAL_GAMEPAD");
+	const char *x = getenv("DISPLAY");
+	struct dirent *e;
+	qboolean found;
+	DIR *d;
+	if (!steam || !*steam || *steam == '0' || !x || !*x)
+		return false;
+	found = EV_DeckDesktop();
+	if (!found && (d = opendir(EVDIR)))
+	{
+		while (!found && (e = readdir(d)))
+			found = !strncmp(e->d_name, "event", 5) && EV_WorthOpening(e->d_name);
+		closedir(d);
+	}
+	return found;
+}
+//whether the window should leave full screen for now
+qboolean EVDEV_KeyboardRoom(void)
+{
+	static double until;
+	double now = Sys_DoubleTime();
+	if (!vid.activeapp || !vid_keyboardroom.ival || (vid_keyboardroom.ival == 1 && !EV_DeckDesktop()))
+		until = 0;
+	else if (vid.textfield || vid.textkey || vid.ime_allow)
+		until = now + 0.5;	//from one field to the next it stays
+	return now < until;
+}
+
 static void EV_MapAxes(struct evpad_s *p, const unsigned long *absbits, const unsigned long *keybits)
 {
 	int i, rx = -1, ry = -1, lt = -1, rt = -1;
@@ -541,6 +595,9 @@ static void EV_TryOpen(const char *node)
 				EV_Close(&evpad[i], NULL);
 	EV_MapAxes(p, absbits, keybits);
 	Con_Printf("Controller found: %s\n", p->name);
+	if (p->id.vendor == VENDOR_VALVE && p->id.product == PRODUCT_STEAMVIRTUAL && EVDEV_SteamLayouts() &&
+		currentrendererstate.renderer && strstr(currentrendererstate.renderer->description, "Wayland"))
+		Con_Printf("Steam cannot see this window and keeps its desktop layout: vid_restart, or start the game with the controller on\n");
 	Con_DPrintf("%s: %04x/%04x\n", path, p->id.vendor, p->id.product);
 }
 
@@ -695,6 +752,10 @@ void EVDEV_Init(void)
 	for (i = 0; i < countof(evpad); i++)
 		evpad[i].fd = -1;
 	Cvar_Register(&in_gamepad, "input controls");
+	Cvar_Register(&in_steamdesktop, "input controls");
+	if (EV_DeckDesktop() && !EVDEV_SteamLayouts())
+		Cvar_ForceSet(&in_steamdesktop, "1");
+	Cvar_Register(&vid_keyboardroom, "input controls");
 }
 void EVDEV_Shutdown(void)
 {

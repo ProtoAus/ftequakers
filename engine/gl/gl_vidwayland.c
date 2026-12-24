@@ -420,6 +420,7 @@ static struct wdisplay_s
 	struct zwp_text_input_manager_v3 *text_input_manager;
 	struct zwp_text_input_v3 *text_input;
 	qboolean text_input_focus, text_input_on;
+	qboolean keyboardroom;	//FTESurf Patch 2695: out of full screen for an on-screen keyboard
 	int text_input_rect[4];
 	char *text_input_commit;		//applied at `done`
 	uint32_t text_input_delete[2];
@@ -3212,11 +3213,34 @@ void WL_PresenterFrameWait(double timeoutsecs, volatile int *quit)
   a frame callback), so under sys_framepacing's wait a frame drained input up to a refresh old. False unless Wayland is
   the live backend (WL_DeInit clears w). A lost connection is left for the swap's own pump to find and restart.*/
 void LW2_MarkFrameStart(void);	//FTESurf Patch 1928: gl_latewarp2.c
+#if defined(XDG_SHELL_NAME) && defined(__linux__)
+//FTESurf Patch 2695: as X11_KeyboardRoom, for a game that Steam did not start
+static void WL_KeyboardRoom(void)
+{
+	qboolean EVDEV_KeyboardRoom(void);
+	qboolean want = EVDEV_KeyboardRoom();
+	if (!w.xdg_toplevel || want == w.keyboardroom || (want && !w.fullscreen) || (!want && !vid.activeapp))
+		return;
+	w.keyboardroom = want;
+	if (want)
+	{
+		xdg_toplevel_set_maximized(w.xdg_toplevel);
+		xdg_toplevel_unset_fullscreen(w.xdg_toplevel);
+	}
+	else
+		xdg_toplevel_set_fullscreen(w.xdg_toplevel, NULL);
+	pwl_display_flush(w.display);
+	Con_DPrintf("%s full screen for the keyboard\n", want?"Left":"Back to");
+}
+#else
+#define WL_KeyboardRoom()
+#endif
 qboolean WL_SendKeyEvents(void)
 {
 	if (!w.display)
 		return false;
 	WL_PumpEvents(0);
+	WL_KeyboardRoom();
 #ifdef GLQUAKE
 	if (wl_lw2forward)
 		LW2_MarkFrameStart();	//FTESurf Patch 1928: what this frame's IN_Commands is about to consume
@@ -3893,6 +3917,13 @@ static int WL_GetPriority(void)
 	char *dpyname = getenv("WAYLAND_DISPLAY");
 	if (!dpyname || !*dpyname)
 		return 0;	//P1602: no compositor to talk to (a tty, su), so GLX takes "gl"
+#if defined(__linux__) && !defined(NO_X11)
+	{
+		qboolean EVDEV_SteamLayouts(void);
+		if (EVDEV_SteamLayouts())
+			return 0;	//FTESurf Patch 2695: Steam only sees X11 windows (in_evdev.c)
+	}
+#endif
 	if (stype)
 	{
 		if (!strcmp(stype, "wayland"))

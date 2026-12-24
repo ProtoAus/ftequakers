@@ -8445,7 +8445,7 @@ double Host_Frame (double time)
 			{
 				RSpeedMark();
 				vid.ime_allow = false;
-				vid.textfield = false;
+				vid.textfield = vid.textkey = false;
 				vrui.enabled |= cl_vrui_force.ival || (vrflags&VRF_UIACTIVE);
 				P_LoadedCensus("frame");	//FTESurf Patch 272: effect-set census once per frame, loading screens included.
 				if (SCR_UpdateScreen())
