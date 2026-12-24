@@ -9,8 +9,24 @@ typedef struct
 {
 	float vx, vy, forward, side, maxspeed, accel, dt, surface;
 	float aircap, friction, stopspeed, amount, duckspeed;
-	int ground, ducked;
+	int ground, ducked, sourceversion;
 } sv_tas_guide_t;
+
+/* A change of hull can re-probe the surface mid-tick. Keep the authored
+ * preset on those edges; in steady dry flight mover 24 carries friction. */
+static float SV_TASAirSurface(int version, int ducked, int ducking, int wantsduck,
+	float vz, float carried)
+{
+	if (version < 24) return vz > 0 && vz <= 140 ? .25f : 1;
+	if (ducking || !!ducked != !!wantsduck) return 0;
+	return carried;
+}
+
+static float SV_TASInputScale(int version, int ground, int ducked, float duckspeed)
+{
+	if (!ducked || (!ground && version < 24)) return 1;
+	return duckspeed > 0 ? duckspeed : .34f;
+}
 
 /* Cache the actual body word, not integer degrees from a naked macro cast.
  * Signed rounding precedes the defined unsigned wrap, including negative yaw. */
@@ -31,7 +47,7 @@ static double SV_TASGuideScore(const sv_tas_guide_t *g, unsigned short yaw)
 	float speed, control, after, cap, add, impulse;
 	x /= norm; y /= norm;
 	if (wish > g->maxspeed) wish = g->maxspeed;
-	if (g->ground && g->ducked) wish *= g->duckspeed > 0 ? g->duckspeed : .34f;
+	wish *= SV_TASInputScale(g->sourceversion,g->ground,g->ducked,g->duckspeed);
 	if (g->ground)
 	{
 		speed = sqrtf(vx*vx+vy*vy);
@@ -67,13 +83,13 @@ static int SV_TASGuideYaw(const sv_tas_guide_t *g, unsigned short *yaw)
 	if (!g->side || g->maxspeed <= 0 || g->accel <= 0 ||
 		g->dt <= 0 || g->dt > .02f || g->surface <= 0 || g->aircap <= 0 ||
 		g->friction < 0 || g->stopspeed < 0 || g->amount < 0 || g->amount > 4 ||
-		(g->ground && g->ducked && g->duckspeed > 1))
+		SV_TASInputScale(g->sourceversion,g->ground,g->ducked,g->duckspeed) > 1)
 		return 0;
 	speed = sqrt((double)g->vx*g->vx + (double)g->vy*g->vy);
 	if (speed < .0001) return 0; /* no bearing: retain the actual view */
 	wish = sqrt((double)g->forward*g->forward + (double)g->side*g->side);
 	if (wish > g->maxspeed) wish = g->maxspeed;
-	if (g->ground && g->ducked) wish *= g->duckspeed > 0 ? g->duckspeed : .34f;
+	wish *= SV_TASInputScale(g->sourceversion,g->ground,g->ducked,g->duckspeed);
 	if (g->ground)
 	{
 		double control = speed < g->stopspeed ? g->stopspeed : speed;
