@@ -16,6 +16,14 @@
 
 **Verified.** Fine contrast per 40-pixel row, floor at pitch 23 and 8 on surf_beginner, 1080p: P2633 0.18-1.00%, P2678 0.53-0.97%, now 0.70-0.97%, the same in Linux GL and Vulkan. Offline against 16x supersampling the error stays at or under what the close-up snow already has (0.07%). EGL footprint sweep and nine Vulkan programs pass. Not measured: frame time. In motion and on Windows it still needs a human look.
 
+## Patch 2679 — One generated Christmas snow for every map (client QC and packaging only)
+
+**Problem.** Falling snow already came from live upward traces, but the client and the player package still carried an older path for a few maps: baked sky masks, hand-placed props, mist, ice, weather and their sounds. It was used on a handful of maps and only at Christmas.
+
+**Change.** Keep only the rolling mask (`r_snow_indoor 1` still means unmasked). Remove the baked mask lookup, the old flake model fallback, the per-map winter prop lists, `cl_weather.qc` and the snow footstep kind that needed them. The release no longer ships those files and its deny list and `test_shipguard.py` refuse them. The generated decorations at start and stage zones stay. No engine or shader source changed.
+
+**Verified.** surf_frost on Linux, OpenGL and Vulkan, beside the released 0.2.7: the same open cells under open sky, at a roof edge and in the roofed start room (3594, 1991, 2600), and matching pictures. Snow off, snow indoors, out of season, deep snow and a renderer switch each behave. Without `ftesurf_snow2.glsl` OpenGL draws no snow and Vulkan uses its built-in copy. Against 0.2.7 the player files shrink by 8.6 MB. Not run on Windows, nor on the other maps that had a baked mask.
+
 ## Patch 2669 — Light a map's props while it loads, and faster animation on the CPU
 
 **Problem.** On dense Source maps, groups of props sent as normal entities were lit the first time they came into view: 7 to 15 ms frames at the same places on every run (bhop_canals 32, 57 and 100 s). Animated models moved their vertices one number at a time on the CPU.
