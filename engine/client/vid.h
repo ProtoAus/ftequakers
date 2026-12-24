@@ -123,6 +123,9 @@ typedef struct
 	float			forcecursorpos[2];	//in physical pixels
 
 	struct plugvrfuncs_s *vr;	//how do deal with VR contexts.
+
+	qboolean		textfield;			//FTESurf Patch 2687: QC drew a text field with the keyboard this frame. Unlike ime_allow it leaves X11's XIM alone.
+	float			textfield_rect[4];	//x, y, width, height (virtual coords)
 } viddef_t;
 
 extern	viddef_t	vid;				// global video state

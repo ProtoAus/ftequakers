@@ -7890,6 +7890,7 @@ static void QCBUILTIN PF_cs_movementprofile_switch (pubprogfuncs_t *prinst, stru
 static void QCBUILTIN PF_cs_video_renderer(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
 static void QCBUILTIN PF_cs_latewarp_set (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
 static void QCBUILTIN PF_cs_latewarp_target (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
+void QCBUILTIN PF_cl_textfield_active (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
 void CL_Receipt_VM(qboolean made);
 void CL_Receipt_VMCode(const void *data, size_t len);
 static qboolean csqc_realkey;	/*and its two budgets: see CSQC_KeyPress*/
@@ -8487,6 +8488,7 @@ static struct {
 	{"acct_browse",				PF_cl_acct_browse,			0},		//FTESurf Patch 625: float(string opener)
 	{"sys_openfolder",			PF_cl_sys_openfolder,		0},		//FTESurf Patch 1797: float(string gamepath)
 	{"tasrev_sign",				PF_cl_tasrev_sign,			0},		//FTESurf P1090: string(string sha, string parent, string mapcrc, float from, float to)
+	{"textfield_active",	PF_cl_textfield_active,	0},	// P2687: pr_menu.c
 	{"latewarp_target",	PF_cs_latewarp_target,	0},	// P2368: -1 without presenter, 0 without auto cap
 	{"video_renderer",	PF_cs_video_renderer,	0},
 	{"latewarp_set",	PF_cs_latewarp_set,	0},	// P2368: old 0/1 selectors

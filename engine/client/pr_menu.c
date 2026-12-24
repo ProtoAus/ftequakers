@@ -2487,6 +2487,16 @@ static void QCBUILTIN PF_M_latewarp_option(pubprogfuncs_t *prinst, struct global
 		LateWarp_MenuSet((int)option, G_FLOAT(OFS_PARM1));
 }
 
+//FTESurf Patch 2687: void(vector pos, vector size) textfield_active: a field with the keyboard is being drawn (each frame).
+void QCBUILTIN PF_cl_textfield_active(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	vid.textfield_rect[0] = G_FLOAT(OFS_PARM0+0);
+	vid.textfield_rect[1] = G_FLOAT(OFS_PARM0+1);
+	vid.textfield_rect[2] = G_FLOAT(OFS_PARM1+0);
+	vid.textfield_rect[3] = G_FLOAT(OFS_PARM1+1);
+	vid.textfield = true;
+}
+
 static void QCBUILTIN PF_M_latewarp_target(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
 {
 	G_FLOAT(OFS_RETURN) = latewarp2_active ? LateWarp2_AutoCap() : -1;
@@ -2957,6 +2967,7 @@ static struct {
 	{"video_renderer",			PF_M_video_renderer,		0},
 	{"latewarp_option",			PF_M_latewarp_option,		0},
 	{"latewarp_target",			PF_M_latewarp_target,		0},
+	{"textfield_active",		PF_cl_textfield_active,		0},
 	{"cvar",					PF_menu_cvar,				14},
 	{"cvar_set",				PF_menu_cvar_set,			15},
 	{"dprint",					PF_dprint,					16},

@@ -60,6 +60,7 @@ extern cvar_t vid_conautoscale;
 //protocol names...
 #define WP_POINTER_CONSTRAINTS_NAME "zwp_pointer_constraints_v1"
 #define WP_RELATIVE_POINTER_MANAGER_NAME "zwp_relative_pointer_manager_v1"
+#define WP_TEXT_INPUT_MANAGER_NAME "zwp_text_input_manager_v3"	//FTESurf Patch 2687
 #define ORG_KDE_KWIN_SERVER_DECORATION_MANAGER_NAME "org_kde_kwin_server_decoration_manager"	//used only when the XDG one is missing
 #define XDG_DECORATION_MANAGER_NAME "zxdg_decoration_manager_v1"
 #define WP_FRACTIONAL_SCALE_MANAGER_NAME "wp_fractional_scale_manager_v1"
@@ -106,6 +107,7 @@ static int (*pwl_proxy_add_listener)(struct wl_proxy *proxy, void (**implementat
 
 static const struct wl_interface		*pwl_keyboard_interface;
 static const struct wl_interface		*pwl_pointer_interface;
+static const struct wl_interface		*pwl_touch_interface;	//FTESurf Patch 2687
 static const struct wl_interface		*pwl_compositor_interface;
 static const struct wl_interface		*pwl_region_interface;
 static const struct wl_interface		*pwl_surface_interface;
@@ -150,6 +152,7 @@ static dllfunction_t waylandexports_wl[] =
 	{(void**)&pwl_proxy_add_listener,					"wl_proxy_add_listener"},
 	{(void**)&pwl_keyboard_interface,					"wl_keyboard_interface"},
 	{(void**)&pwl_pointer_interface,					"wl_pointer_interface"},
+	{(void**)&pwl_touch_interface,						"wl_touch_interface"},
 	{(void**)&pwl_compositor_interface,					"wl_compositor_interface"},
 	{(void**)&pwl_region_interface,						"wl_region_interface"},
 	{(void**)&pwl_surface_interface,					"wl_surface_interface"},
@@ -267,6 +270,7 @@ static inline void pwl_surface_set_buffer_scale(struct wl_surface *wl_surface, i
 #else
 #define pwl_keyboard_interface		&wl_keyboard_interface
 #define pwl_pointer_interface		&wl_pointer_interface
+#define pwl_touch_interface			&wl_touch_interface
 #define pwl_compositor_interface	&wl_compositor_interface
 #define pwl_registry_interface		&wl_registry_interface
 #define pwl_region_interface		&wl_region_interface
@@ -380,6 +384,9 @@ static struct wdisplay_s
 	uint32_t cursorserial;	//required for updating the cursor image
 	struct cursorinfo_s *cursor;
 	struct wl_keyboard *keyboard;
+	struct wl_touch *touch;		//FTESurf Patch 2687
+	qboolean touch_down, touch_press;	//a finger is down (touch_id); its K_MOUSE1 was sent
+	int32_t touch_id;
 	struct wl_seat *seat;
 	uint32_t inputserial;	//latest key/button/enter serial; set_selection needs one the compositor gave us
 
@@ -407,6 +414,15 @@ static struct wdisplay_s
 	//because wayland really doesn't help when it comes to various keymaps
 	struct xkb_context *xkb_context;
 	struct xkb_state *xkb_state;
+	qboolean keymap_symbolic;		//FTESurf Patch 2687: a virtual keyboard's own keymap; its keycodes say nothing about the key
+	unsigned short downqkey[256];	//what each scancode's press was sent as, for its release: the keymap can change in between
+	//FTESurf Patch 2687: zwp_text_input_v3, how on-screen keyboards and input methods open and type
+	struct zwp_text_input_manager_v3 *text_input_manager;
+	struct zwp_text_input_v3 *text_input;
+	qboolean text_input_focus, text_input_on;
+	int text_input_rect[4];
+	char *text_input_commit;		//applied at `done`
+	uint32_t text_input_delete[2];
 	//to try to fix mouse stuff
 	qboolean relative_mouse_active;
 #ifdef WP_POINTER_CONSTRAINTS_NAME
@@ -1981,6 +1997,44 @@ static inline int zwp_locked_pointer_v1_add_listener(struct zwp_locked_pointer_v
 static inline struct zwp_locked_pointer_v1 *zwp_pointer_constraints_v1_lock_pointer(struct zwp_pointer_constraints_v1 *zwp_pointer_constraints_v1, struct wl_surface *surface, struct wl_pointer *pointer, struct wl_region *region, uint32_t lifetime)		{return (struct zwp_locked_pointer_v1 *) pwl_proxy_marshal_constructor((struct wl_proxy *) zwp_pointer_constraints_v1, ZWP_POINTER_CONSTRAINTS_V1_LOCK_POINTER, pzwp_locked_pointer_v1_interface, NULL, surface, pointer, region, lifetime);}
 #endif
 
+/*FTESurf Patch 2687: an on-screen keyboard may bring its own keymap (zwp_virtual_keyboard_v1: wvkbd, squeekboard, wtype) and
+  number its keys as it likes, so the scancode table read its first letter as Escape. No evdev keymap moves most of these five;
+  an option that swaps one of them (caps:swapescape) keeps the table.*/
+static qboolean WL_KeymapIsSymbolic(struct xkb_state *state)
+{
+	static const struct {uint32_t key; xkb_keysym_t sym;} fixed[] =
+	{{1,XKB_KEY_Escape}, {14,XKB_KEY_BackSpace}, {28,XKB_KEY_Return}, {57,XKB_KEY_space}, {105,XKB_KEY_Left}};
+	int i, same = 0;
+	for (i = 0; i < countof(fixed); i++)
+		same += (pxkb_state_key_get_one_sym(state, fixed[i].key+8) == fixed[i].sym);
+	return same < 3;
+}
+static uint32_t WL_KeysymToQKey(xkb_keysym_t sym)
+{
+	static const struct {xkb_keysym_t sym; unsigned short qkey;} map[] =
+	{
+		{XKB_KEY_Escape,K_ESCAPE}, {XKB_KEY_BackSpace,K_BACKSPACE}, {XKB_KEY_Tab,K_TAB}, {XKB_KEY_ISO_Left_Tab,K_TAB},
+		{XKB_KEY_Return,K_ENTER}, {XKB_KEY_KP_Enter,K_KP_ENTER}, {XKB_KEY_Delete,K_DEL}, {XKB_KEY_Insert,K_INS},
+		{XKB_KEY_Home,K_HOME}, {XKB_KEY_End,K_END}, {XKB_KEY_Page_Up,K_PGUP}, {XKB_KEY_Page_Down,K_PGDN},
+		{XKB_KEY_Left,K_LEFTARROW}, {XKB_KEY_Right,K_RIGHTARROW}, {XKB_KEY_Up,K_UPARROW}, {XKB_KEY_Down,K_DOWNARROW},
+		{XKB_KEY_Shift_L,K_LSHIFT}, {XKB_KEY_Shift_R,K_RSHIFT}, {XKB_KEY_Control_L,K_LCTRL}, {XKB_KEY_Control_R,K_RCTRL},
+		{XKB_KEY_Alt_L,K_LALT}, {XKB_KEY_Alt_R,K_RALT}, {XKB_KEY_ISO_Level3_Shift,K_RALT},
+		{XKB_KEY_Super_L,K_LWIN}, {XKB_KEY_Super_R,K_RWIN}, {XKB_KEY_Menu,K_APP}, {XKB_KEY_Caps_Lock,K_CAPSLOCK},
+		{XKB_KEY_Num_Lock,K_KP_NUMLOCK}, {XKB_KEY_Scroll_Lock,K_SCRLCK}, {XKB_KEY_Print,K_PRINTSCREEN}, {XKB_KEY_Pause,K_PAUSE},
+		{XKB_KEY_F1,K_F1}, {XKB_KEY_F2,K_F2}, {XKB_KEY_F3,K_F3}, {XKB_KEY_F4,K_F4}, {XKB_KEY_F5,K_F5}, {XKB_KEY_F6,K_F6},
+		{XKB_KEY_F7,K_F7}, {XKB_KEY_F8,K_F8}, {XKB_KEY_F9,K_F9}, {XKB_KEY_F10,K_F10}, {XKB_KEY_F11,K_F11}, {XKB_KEY_F12,K_F12},
+	};
+	int i;
+	if (sym >= 'A' && sym <= 'Z')
+		return sym - 'A' + 'a';
+	if (sym >= ' ' && sym < 127)
+		return sym;	//keysyms and qkeys are both ascii here
+	for (i = 0; i < countof(map); i++)
+		if (map[i].sym == sym)
+			return map[i].qkey;
+	return 0;
+}
+
 static void WL_keyboard_handle_keymap(void *data, struct wl_keyboard *keyboard, uint32_t format, int fd, uint32_t size)
 {
 	struct wdisplay_s *d = data;
@@ -1992,9 +2046,15 @@ static void WL_keyboard_handle_keymap(void *data, struct wl_keyboard *keyboard, 
 		{
 			keymap = pxkb_keymap_new_from_string (d->xkb_context, keymap_string, XKB_KEYMAP_FORMAT_TEXT_V1, XKB_KEYMAP_COMPILE_NO_FLAGS);
 			munmap (keymap_string, size);
-			pxkb_state_unref (d->xkb_state);
-			d->xkb_state = pxkb_state_new (keymap);
-			pxkb_keymap_unref (keymap);
+			if (keymap)
+			{
+				pxkb_state_unref (d->xkb_state);
+				d->xkb_state = pxkb_state_new (keymap);
+				pxkb_keymap_unref (keymap);
+				d->keymap_symbolic = d->xkb_state && WL_KeymapIsSymbolic(d->xkb_state);	//FTESurf Patch 2687
+				if (d->keymap_symbolic)
+					Con_DPrintf("Wayland: keymap without evdev keycodes, keys follow their symbols\n");
+			}
 		}
 	}
 
@@ -2014,6 +2074,7 @@ static void WL_keyboard_handle_leave(void *data, struct wl_keyboard *keyboard, u
 	struct wdisplay_s *d = data;
 	Con_DPrintf("Wayland: keyboard focus out\n");
 	d->repeat_held = false;
+	memset(d->downqkey, 0, sizeof(d->downqkey));
 	vid.activeapp = false;
 	IN_KeyEvent(0, false, -1, 0);	//aka: release all, so we're not left with alt held, etc.
 }
@@ -2065,14 +2126,20 @@ static void WL_keyboard_handle_key(void *data, struct wl_keyboard *keyboard, uin
 	uint32_t qkey;
 	uint32_t ukey;
 
-	if (key < sizeof(waylandinputsucksbighairydonkeyballs)/sizeof(waylandinputsucksbighairydonkeyballs[0]))
+	if (state != WL_KEYBOARD_KEY_STATE_PRESSED && key < countof(d->downqkey) && d->downqkey[key])
+		qkey = d->downqkey[key];	//FTESurf Patch 2687: as it was pressed
+	else if (d->keymap_symbolic && d->xkb_state)
+		qkey = WL_KeysymToQKey(pxkb_state_key_get_one_sym(d->xkb_state, key+8));
+	else if (key < sizeof(waylandinputsucksbighairydonkeyballs)/sizeof(waylandinputsucksbighairydonkeyballs[0]))
 		qkey = waylandinputsucksbighairydonkeyballs[key];
 	else
 		qkey = 0;
 	if (!qkey)
 		Con_DPrintf("WLScancode %#x has no mapping\n", key);
+	if (key < countof(d->downqkey))
+		d->downqkey[key] = (state == WL_KEYBOARD_KEY_STATE_PRESSED)?qkey:0;
 
-	if (d->xkb_context)
+	if (d->xkb_state)
 	{
 		if (state == WL_KEYBOARD_KEY_STATE_PRESSED)
 		{
@@ -2119,7 +2186,8 @@ static void WL_keyboard_handle_key(void *data, struct wl_keyboard *keyboard, uin
 static void WL_keyboard_handle_modifiers(void *data, struct wl_keyboard *keyboard, uint32_t serial, uint32_t mods_depressed, uint32_t mods_latched, uint32_t mods_locked, uint32_t group)
 {
 	struct wdisplay_s *s = data;
-	pxkb_state_update_mask (s->xkb_state, mods_depressed, mods_latched, mods_locked, 0, 0, group);
+	if (s->xkb_state)
+		pxkb_state_update_mask (s->xkb_state, mods_depressed, mods_latched, mods_locked, 0, 0, group);
 }
 
 static const struct wl_keyboard_listener keyboard_listener =
@@ -2131,6 +2199,203 @@ static const struct wl_keyboard_listener keyboard_listener =
 	WL_keyboard_handle_modifiers,
 	WL_keyboard_handle_repeat_info	//wl_seat v4
 };
+
+#ifdef WP_TEXT_INPUT_MANAGER_NAME
+/*FTESurf Patch 2687: zwp_text_input_v3. KWin (SteamOS desktop mode) and other compositors only open an on-screen keyboard for a
+  window that says a text field is active, and then it types whole strings instead of keys. vid.ime_allow (console, chat) and
+  vid.textfield (a QC field, textfield_active) are set again by each frame that draws one.*/
+#define ZWP_TEXT_INPUT_MANAGER_V3_DESTROY 0
+#define ZWP_TEXT_INPUT_MANAGER_V3_GET_TEXT_INPUT 1
+#define ZWP_TEXT_INPUT_V3_DESTROY 0
+#define ZWP_TEXT_INPUT_V3_ENABLE 1
+#define ZWP_TEXT_INPUT_V3_DISABLE 2
+#define ZWP_TEXT_INPUT_V3_SET_CONTENT_TYPE 5
+#define ZWP_TEXT_INPUT_V3_SET_CURSOR_RECTANGLE 6
+#define ZWP_TEXT_INPUT_V3_COMMIT 7
+static const struct wl_interface *pzwp_text_input_v3_interface;
+static void WL_TextInput_Tap(int qkey, int unicode, unsigned int count)
+{	//with the control character the real key has: the menus' fields read Enter from it
+	for (count = min(count, 128); count; count--)
+	{
+		IN_KeyEvent(0, true, qkey, unicode);
+		IN_KeyEvent(0, false, qkey, 0);
+	}
+}
+static void WL_TextInput_Clear(struct wdisplay_s *d)
+{
+	Z_Free(d->text_input_commit);
+	d->text_input_commit = NULL;
+	d->text_input_delete[0] = d->text_input_delete[1] = 0;
+}
+static void WL_text_input_enter(void *data, struct zwp_text_input_v3 *ti, struct wl_surface *surface)
+{
+	struct wdisplay_s *d = data;
+	d->text_input_focus = true;
+	d->text_input_on = false;	//state is per focus
+}
+static void WL_text_input_leave(void *data, struct zwp_text_input_v3 *ti, struct wl_surface *surface)
+{
+	struct wdisplay_s *d = data;
+	WL_TextInput_Clear(d);
+	if (d->text_input_on)
+	{
+		pwl_proxy_marshal((struct wl_proxy *)ti, ZWP_TEXT_INPUT_V3_DISABLE);
+		pwl_proxy_marshal((struct wl_proxy *)ti, ZWP_TEXT_INPUT_V3_COMMIT);
+	}
+	d->text_input_focus = d->text_input_on = false;
+}
+static void WL_text_input_preedit(void *data, struct zwp_text_input_v3 *ti, const char *text, int32_t begin, int32_t end)
+{	//not shown: the content type asks for no prediction, and an input method shows its own candidates
+}
+static void WL_text_input_commit(void *data, struct zwp_text_input_v3 *ti, const char *text)
+{
+	struct wdisplay_s *d = data;
+	Z_Free(d->text_input_commit);
+	d->text_input_commit = text?Z_StrDup(text):NULL;
+}
+static void WL_text_input_delete(void *data, struct zwp_text_input_v3 *ti, uint32_t before, uint32_t after)
+{
+	struct wdisplay_s *d = data;
+	d->text_input_delete[0] = before;
+	d->text_input_delete[1] = after;
+}
+static void WL_text_input_done(void *data, struct zwp_text_input_v3 *ti, uint32_t serial)
+{
+	struct wdisplay_s *d = data;
+	const char *c = d->text_input_commit;
+	if (d->text_input_on)	//text sent while no field is open is dropped, never a key for the game
+	{
+		WL_TextInput_Tap(K_BACKSPACE, 8, d->text_input_delete[0]);
+		WL_TextInput_Tap(K_DEL, 127, d->text_input_delete[1]);
+		while (c && *c)
+		{
+			int error;
+			unsigned int uc = utf8_decode(&error, c, &c);
+			if (error)
+				continue;
+			if (uc == '\n' || uc == '\r')
+				WL_TextInput_Tap(K_ENTER, 13, 1);
+			else if (uc >= ' ' && uc != 127)
+			{	//a character without a key, as XIM's: it cannot run a bind
+				IN_KeyEvent(0, true, 0, uc);
+				IN_KeyEvent(0, false, 0, 0);
+			}
+		}
+	}
+	WL_TextInput_Clear(d);
+}
+struct zwp_text_input_v3_listener
+{
+	void (*enter)(void *data, struct zwp_text_input_v3 *ti, struct wl_surface *surface);
+	void (*leave)(void *data, struct zwp_text_input_v3 *ti, struct wl_surface *surface);
+	void (*preedit_string)(void *data, struct zwp_text_input_v3 *ti, const char *text, int32_t begin, int32_t end);
+	void (*commit_string)(void *data, struct zwp_text_input_v3 *ti, const char *text);
+	void (*delete_surrounding_text)(void *data, struct zwp_text_input_v3 *ti, uint32_t before, uint32_t after);
+	void (*done)(void *data, struct zwp_text_input_v3 *ti, uint32_t serial);
+};
+static const struct zwp_text_input_v3_listener text_input_listener =
+{
+	WL_text_input_enter,
+	WL_text_input_leave,
+	WL_text_input_preedit,
+	WL_text_input_commit,
+	WL_text_input_delete,
+	WL_text_input_done
+};
+static void WL_BindTextInputManager(struct wl_registry *registry, uint32_t id)
+{
+	static const struct wl_interface *types[8];
+	static const struct wl_message manager_requests[] = {
+		{ "destroy", "", types + 0 },
+		{ "get_text_input", "no", types + 4 },
+	};
+	static const struct wl_interface manager_interface = {
+		WP_TEXT_INPUT_MANAGER_NAME, 1,
+		2, manager_requests,
+		0, NULL,
+	};
+	static const struct wl_message text_input_requests[] = {
+		{ "destroy", "", types + 0 },
+		{ "enable", "", types + 0 },
+		{ "disable", "", types + 0 },
+		{ "set_surrounding_text", "sii", types + 0 },
+		{ "set_text_change_cause", "u", types + 0 },
+		{ "set_content_type", "uu", types + 0 },
+		{ "set_cursor_rectangle", "iiii", types + 0 },
+		{ "commit", "", types + 0 },
+	};
+	static const struct wl_message text_input_events[] = {
+		{ "enter", "o", types + 6 },
+		{ "leave", "o", types + 6 },
+		{ "preedit_string", "?sii", types + 0 },
+		{ "commit_string", "?s", types + 0 },
+		{ "delete_surrounding_text", "uu", types + 0 },
+		{ "done", "u", types + 0 },
+	};
+	static const struct wl_interface text_input_interface = {
+		"zwp_text_input_v3", 1,
+		8, text_input_requests,
+		6, text_input_events,
+	};
+	types[4] = &text_input_interface;	//0-3 stay NULL: plain arguments
+	types[5] = pwl_seat_interface;
+	types[6] = pwl_surface_interface;
+	pzwp_text_input_v3_interface = &text_input_interface;
+	w.text_input_manager = pwl_registry_bind(registry, id, &manager_interface, 1);
+}
+static void WL_TextInput_Frame(void)
+{
+	qboolean want = vid.textfield || vid.ime_allow;
+	int rect[4];
+	if (!w.text_input && w.text_input_manager && w.seat)
+	{
+		w.text_input = (struct zwp_text_input_v3 *)pwl_proxy_marshal_constructor((struct wl_proxy *)w.text_input_manager, ZWP_TEXT_INPUT_MANAGER_V3_GET_TEXT_INPUT, pzwp_text_input_v3_interface, NULL, w.seat);
+		if (w.text_input)
+			pwl_proxy_add_listener((struct wl_proxy *)w.text_input, (void (**)(void)) &text_input_listener, &w);
+	}
+	if (!w.text_input || !w.text_input_focus)
+		return;
+	if (!want)
+	{
+		if (w.text_input_on)
+		{
+			pwl_proxy_marshal((struct wl_proxy *)w.text_input, ZWP_TEXT_INPUT_V3_DISABLE);
+			pwl_proxy_marshal((struct wl_proxy *)w.text_input, ZWP_TEXT_INPUT_V3_COMMIT);
+			w.text_input_on = false;
+			WL_TextInput_Clear(&w);
+		}
+		return;
+	}
+	//virtual 2d units -> surface units
+	if (vid.textfield)
+	{
+		rect[0] = vid.textfield_rect[0]*w.truewidth/max(1,vid.width);
+		rect[1] = vid.textfield_rect[1]*w.trueheight/max(1,vid.height);
+		rect[2] = vid.textfield_rect[2]*w.truewidth/max(1,vid.width);
+		rect[3] = vid.textfield_rect[3]*w.trueheight/max(1,vid.height);
+	}
+	else
+	{
+		rect[0] = vid.ime_position[0]*w.truewidth/max(1,vid.width);
+		rect[1] = vid.ime_position[1]*w.trueheight/max(1,vid.height);
+		rect[2] = 1;
+		rect[3] = 8;
+	}
+	if (w.text_input_on && !memcmp(rect, w.text_input_rect, sizeof(rect)))
+		return;
+	if (!w.text_input_on)
+	{
+		pwl_proxy_marshal((struct wl_proxy *)w.text_input, ZWP_TEXT_INPUT_V3_ENABLE);
+		pwl_proxy_marshal((struct wl_proxy *)w.text_input, ZWP_TEXT_INPUT_V3_SET_CONTENT_TYPE, 0, 0);	//no prediction, normal text
+		Con_DPrintf("Wayland: text field open\n");
+	}
+	pwl_proxy_marshal((struct wl_proxy *)w.text_input, ZWP_TEXT_INPUT_V3_SET_CURSOR_RECTANGLE, rect[0], rect[1], rect[2], rect[3]);
+	pwl_proxy_marshal((struct wl_proxy *)w.text_input, ZWP_TEXT_INPUT_V3_COMMIT);
+	memcpy(w.text_input_rect, rect, sizeof(rect));
+	w.text_input_on = true;
+}
+#endif
+
 /*Patch 387: Wayland's grant (in_generic.c Patch 301/326). 1 = relative-pointer and pointer-constraints
   exist, so a LOCKED pointer reads unaccelerated deltas. Unlocked (menus, in_windowed_mouse 0, a refused
   lock) the view takes absolute, compositor-accelerated drag-look -- the same caveat as in_windowed_mouse 0
@@ -2162,6 +2427,63 @@ qboolean WL_EnumerateDevices(void *ctx, void(*callback)(void *ctx, const char *t
 		callback(ctx, "mouse", (in_rawmice_live > 0)?"wayland-relative-pointer":"wayland", NULL);
 	return true;
 }
+/*FTESurf Patch 2687: a touchscreen is a mouse for the menus: the first finger points and presses. A window that does not take
+  wl_touch gets nothing at all from KWin 6 (Steam Deck, desktop mode), and KWin opens its on-screen keyboard only after a touch.
+  While the game has the mouse, touches do nothing.*/
+static void WL_touch_point(struct wdisplay_s *s, wl_fixed_t sx, wl_fixed_t sy)
+{
+	s->mousex = wl_fixed_to_double(sx);
+	s->mousey = wl_fixed_to_double(sy);
+	IN_MouseMove(0, true, wl_fixed_to_double(sx)*WL_BufferScale(), wl_fixed_to_double(sy)*WL_BufferScale() - s->csdsize, 0, 0);
+}
+static void WL_touch_handle_down(void *data, struct wl_touch *touch, uint32_t serial, uint32_t time, struct wl_surface *surface, int32_t id, wl_fixed_t x, wl_fixed_t y)
+{
+	struct wdisplay_s *s = data;
+	s->inputserial = serial;
+	if (s->touch_down)
+		return;	//another finger
+	s->touch_down = true;
+	s->touch_id = id;
+	if (s->relative_mouse_active || vrui.enabled || !Key_MouseShouldBeFree() || wl_fixed_to_double(y)*WL_BufferScale() < s->csdsize)
+		return;
+	WL_touch_point(s, x, y);
+	s->touch_press = true;
+	IN_KeyEvent(0, true, K_MOUSE1, 0);
+}
+static void WL_touch_release(struct wdisplay_s *s)
+{
+	if (s->touch_press)
+		IN_KeyEvent(0, false, K_MOUSE1, 0);
+	s->touch_down = s->touch_press = false;
+}
+static void WL_touch_handle_up(void *data, struct wl_touch *touch, uint32_t serial, uint32_t time, int32_t id)
+{
+	struct wdisplay_s *s = data;
+	if (s->touch_down && s->touch_id == id)
+		WL_touch_release(s);
+}
+static void WL_touch_handle_motion(void *data, struct wl_touch *touch, uint32_t time, int32_t id, wl_fixed_t x, wl_fixed_t y)
+{
+	struct wdisplay_s *s = data;
+	if (s->touch_press && s->touch_id == id && !s->relative_mouse_active)
+		WL_touch_point(s, x, y);
+}
+static void WL_touch_handle_frame(void *data, struct wl_touch *touch)
+{
+}
+static void WL_touch_handle_cancel(void *data, struct wl_touch *touch)
+{	//the compositor took the touch for a gesture
+	WL_touch_release(data);
+}
+static const struct wl_touch_listener touch_listener =
+{	//the seat is bound at version 4
+	WL_touch_handle_down,
+	WL_touch_handle_up,
+	WL_touch_handle_motion,
+	WL_touch_handle_frame,
+	WL_touch_handle_cancel
+};
+
 static void WL_seat_handle_capabilities(void *data, struct wl_seat *seat, enum wl_seat_capability caps)
 {
 	struct wdisplay_s *s = data;
@@ -2202,6 +2524,19 @@ static void WL_seat_handle_capabilities(void *data, struct wl_seat *seat, enum w
 		pwl_keyboard_destroy(s->keyboard);
 		s->keyboard = NULL;
 		s->repeat_held = false;
+	}
+
+	if ((caps & WL_SEAT_CAPABILITY_TOUCH) && !s->touch)
+	{	//FTESurf Patch 2687
+		s->touch = (struct wl_touch *)pwl_proxy_marshal_constructor((struct wl_proxy *) seat, WL_SEAT_GET_TOUCH, pwl_touch_interface, NULL);
+		if (s->touch)
+			pwl_proxy_add_listener((struct wl_proxy *) s->touch, (void (**)(void)) &touch_listener, s);
+	}
+	else if (!(caps & WL_SEAT_CAPABILITY_TOUCH) && s->touch)
+	{
+		WL_touch_release(s);
+		pwl_proxy_destroy((struct wl_proxy *) s->touch);
+		s->touch = NULL;
 	}
 	WL_PublishGrant();	//Patch 387
 }
@@ -2656,6 +2991,10 @@ Con_DLPrintf(0, "Wayland Interface %s id %u version %u\n", interface, id, versio
 	else if (strcmp(interface, WP_POINTER_CONSTRAINTS_NAME) == 0)
 		WL_BindPointerConstraintsManager(registry, id);
 #endif
+#ifdef WP_TEXT_INPUT_MANAGER_NAME
+	else if (strcmp(interface, WP_TEXT_INPUT_MANAGER_NAME) == 0)
+		WL_BindTextInputManager(registry, id);
+#endif
 /*	else if (!strcmp(interface, "input_device"))
 		display_add_input(id);
 */
@@ -3065,6 +3404,9 @@ static void WL_SwapBuffers(void)
 		break;
 	}
 	WL_KeyRepeat();
+#ifdef WP_TEXT_INPUT_MANAGER_NAME
+	WL_TextInput_Frame();
+#endif
 
 	//if the game wants absolute mouse positions...
 	wantabs = !vid.activeapp || (!vrui.enabled && Key_MouseShouldBeFree()) || !in_windowed_mouse.value;
@@ -3468,6 +3810,11 @@ static void WL_DeInit(void)
 #endif
 	//P1602: role objects before their surface, or wlroots answers "surface was destroyed before its role object"
 	WL_DropCursorShapeDevice();
+#ifdef WP_TEXT_INPUT_MANAGER_NAME
+	WL_TextInput_Clear(&w);
+	WL_DestroyObject(w.text_input, ZWP_TEXT_INPUT_V3_DESTROY);
+	WL_DestroyObject(w.text_input_manager, ZWP_TEXT_INPUT_MANAGER_V3_DESTROY);
+#endif
 #ifdef XDG_DECORATION_MANAGER_NAME
 	WL_DestroyObject(w.xdg_decoration, 0);	//zxdg_toplevel_decoration_v1.destroy, before its toplevel
 #endif

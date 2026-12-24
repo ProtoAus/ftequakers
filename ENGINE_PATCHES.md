@@ -1,5 +1,15 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2687 — On-screen keyboards and touch on Wayland; a name only for lobbies (client engine + menu)
+
+**Problem.** A player on a Steam Deck in desktop mode could not type: the first launch asked for a name, even to play offline, and no keyboard opened. KWin raises its on-screen keyboard only after a touch and only for a window that enables zwp_text_input_v3; the engine did not, and a window without wl_touch gets nothing at all from a touch. Virtual keyboards with their own keymap (wtype, wvkbd, squeekboard) were read through the evdev scancode table, so their letters became other keys, the first one Escape (P1642 backlog).
+
+**Change.** gl_vidwayland.c: zwp_text_input_v3 is enabled while a text field is drawn (vid.ime_allow, or the new vid.textfield from the QC builtin textfield_active(pos, size) in menu and CSQC) and disabled after it; committed text arrives as characters without a key, so it cannot run a bind, and is dropped when no field is open. wl_touch: the first finger is the menus' mouse; while the game has the mouse, touches do nothing. A keymap that moves most of Escape, BackSpace, Return, space and Left is keyed by keysym; a release repeats its press's key. No crash without libxkbcommon's state. X11's XIM is unchanged. Menu: sui_text_input reports its box, the name gate runs only for a launch that will ask for a lobby, and the ray tracing row says the GPU or driver lacks support.
+
+**Verified.** Linux engine and all three VMs built without new warnings; the changed shared files compile for win64. KWin 6.8.4 with Plasma Keyboard in a sandbox, tapped through a virtual touchscreen, 0.2.9 as control: before, a tap did nothing; after, the field took focus, the keyboard opened, and letters, Backspace, space and Shift arrived, windowed and full screen, with real keys beside them. Enter behaves as a real Enter key does in both. In a map: chat opened the keyboard, sent the line and closed it; a touch in play pressed nothing, a click did. labwc with wtype: "surfer Bob 7!", BackSpace, Left, Home and End exact; 0.2.9 typed none of it. Offline terms, and online terms with Play online off, start surf_beginner without a name; online still asks. Not run on a Steam Deck, in Game Mode, or with Steam's own keyboard.
+
+**Ray tracing on AMD (no change).** The Vulkan material rays gate has no vendor check: Mesa 25.2.7 RADV on a null device passes it as Van Gogh (the Deck) and fails it as Navi 10. The 0.2.9 client built and bound its rays on lavapipe without errors. No picture from an AMD card yet.
+
 ## Patch 2685 — The engine of 0.2.9
 
 Patch 2667 and Patch 2665 on top of Patch 2683, with no other source change. The number is only the pin.
