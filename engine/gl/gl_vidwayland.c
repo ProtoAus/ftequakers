@@ -1052,7 +1052,7 @@ static void WL_ApplySize(void)
 #ifdef VKQUAKE
 	// Keep the drawable and the renderer's pixel dimensions in step. Wayland WSI
 	// can keep presenting the old extent without reporting OUT_OF_DATE.
-	if (qrenderer == QR_VULKAN && vk.swapchain && (bw != (int)vid.pixelwidth || bh != (int)vid.pixelheight))
+	if (qrenderer == QR_VULKAN && (vk.swapchain || latewarp2_active) && (bw != (int)vid.pixelwidth || bh != (int)vid.pixelheight))
 		vk.neednewswapchain = true;
 #endif
 	if (w.truewidth != w.destwidth || w.trueheight != w.destheight)
@@ -3081,6 +3081,10 @@ static qboolean WL_PumpEvents(int timeoutms)
 static struct wl_event_queue *wl_lw2queue;
 static struct wl_surface *wl_lw2surface;	//a wrapper of w.surface on wl_lw2queue
 static struct wl_callback *wl_lw2frame;		//presenter thread only
+qboolean WL_PresenterWindow(void)
+{
+	return w.display && w.surface;
+}
 qboolean WL_PresenterUsable(void)
 {
 	return w.display && w.surface && !w.csdsize && pwl_display_create_queue && pwl_proxy_set_queue &&
@@ -3412,7 +3416,9 @@ static void WL_SwapBuffers(void)
 		WL_PipelineInfo();	//FTESurf Patch 2197; feedback is asked for by VK_DoPresent (Patch 2204)
 		pipelineinfo.tearing = -1;	//FTESurf Patch 2204: not asked here; the swapchain's present mode decides
 		w.vkframepacing = !*vid_vsync.string || vid_vsync.ival > 0;	//FTESurf Patch 2206: GL's P1602 condition
-		if (w.vkframepacing)
+		if (latewarp2_active)
+			w.waylandisblocking = false;	//FTESurf Patch 2700: the presenter waits for the compositor, not this thread
+		else if (w.vkframepacing)
 		{	//VK_DoPresent asks for the callback (WL_VKFrameCallback); the next frame waits for it in WL_MayRefresh
 			w.waylandisblocking = true;
 			w.frameasked = Sys_DoubleTime();

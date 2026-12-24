@@ -12,6 +12,7 @@
 static cvar_t vk_reflex = CVARFD("vk_reflex", "0", CVAR_ARCHIVE, "NVIDIA Reflex (Vulkan renderer, NVIDIA cards): starts each frame as late as it can, so it shows your newest mouse movement. 0 off, 1 on, 2 on and asks the card to keep its clocks up. Can cost a little fps.");
 //FTESurf Patch 2696: vk_init.c VK_LateWarp_WaitScene
 static cvar_t vk_latewarp_wait = CVARFD("vk_latewarp_wait", "1", CVAR_ARCHIVE|CVAR_NOTFROMSERVER, "With r_latewarp on Vulkan: wait until the graphics card has drawn the frame before reading the mouse for the turn, for less lag. 0 off, 1 only in the time your FPS cap or vsync leaves over, 2 always (least lag, can cost a lot of fps).");
+static cvar_t vk_latewarp_split = CVARFD("vk_latewarp_split", "1", CVAR_NOTFROMSERVER, "With r_latewarp 2 on Vulkan: a view that takes the graphics card long is sent to it in several jobs, so the presenter gets its turn between them. 0 is for testing.");	//Patch 2700
 #if defined(VK_NV_low_latency2) && defined(VK_KHR_present_id) && defined(VK_API_VERSION_1_2)
 #define VKLAT_REFLEX
 static cvar_t vk_nv_low_latency2 = CVARFD("vk_nv_low_latency2", "", CVAR_VIDEOLATCH, "Allows the driver extension that vk_reflex needs.");
@@ -54,7 +55,7 @@ static void VK_LowLatency_Mark(uint64_t frame, VkLatencyMarkerNV marker)
 }
 static qboolean VK_LowLatency_WantReflex(void)
 {
-	return vklat.device && vk_reflex.ival > 0;
+	return vklat.device && vk_reflex.ival > 0 && !VKLW2_Wanted();	//FTESurf Patch 2700: the presenter's swapchain is not the frames'
 }
 //main thread, a swapchain exists: vk_reflex 1 <-> 2. (0 <-> on needs a new swapchain: VK_SCR_UpdateScreen.)
 static void VK_LowLatency_Mode(void)
@@ -120,6 +121,8 @@ static void VK_LowLatency_Wait(void)
 #endif
 	{
 		int depth = Sys_FramePaceDrainActive() ? Sys_FramePaceDrainDepth() : 0;
+		if (VKLW2_Wanted() && (depth <= 0 || depth > 2))
+			depth = 2;	//FTESurf Patch 2700: nothing else limits it with no swapchain image to wait for, and four sets are only enough then
 		if (depth <= 0 || vklat.frame < depth)
 			return;
 		wait.pSemaphores = &vklat.gpu;

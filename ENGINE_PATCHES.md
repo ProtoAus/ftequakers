@@ -40,6 +40,32 @@
 
 **Residuals.** Oblique near planes (portal views, reflections) still round z and w apart. A shader that rebuilds a position from depth uses the old row: about 0.12% too near at 10,000 units, under two depth steps. `r_sky_forcedepth_push` and the submodel offsets stay OpenGL only.
 
+## Patch 2700 — LateWarp's Presenter on Vulkan, and no pause when the window's images are made again (client engine, menu QC)
+
+**Problem.** Lex, 25 Dec: wants `r_latewarp 2`, the Presenter, on Vulkan too. It was OpenGL only; Vulkan ran `r_latewarp 1` instead. Found on the way: on Vulkan every new swapchain (vsync or Reflex on or off, now the Presenter) froze the game for 1.2 to 1.4 s, because R2D_Console_Resize has every font loaded again.
+
+**Change.** vk_latewarp2.inc, Linux with Wayland. While the Presenter runs, the renderer draws into images of its own and a thread owns the window's swapchain. Each present takes the newest finished frame, reads the mouse, and a compute shader (vk_latewarp2.comp; tools/vk_latewarp2_spv.sh makes the header) turns it, moves it with the player by depth, and lays the HUD on top. The code OpenGL and Vulkan share (gate, input, pacing, statistics) is in r_latewarp2.h.
+- Showing a picture needs the graphics queue, which changes hands only between two jobs. A view that takes the card long is therefore sent in pieces of about 1.5 ms (`vk_latewarp_split`, for tests). A 10 ms frame in one job: 143 presents a second, 40 ms late. In 8 jobs: 357, 3 ms.
+- A thread compiles the shader the first time (1.3 s, once per driver version), with `r_latewarp 1` until then.
+- Reflex is off while the Presenter runs: the swapchain is not the frames'. The queue is held to 2 frames instead.
+- Fonts stay when the drawable's size did not change.
+- `r_latewarp_overscan` and `r_latewarp_posgrid` stay OpenGL only (the shader follows every pixel and needs no grid). The menu says so.
+
+What a run records is unchanged: the mode is latched at the run's start and declared by CSQC, and the .view keeps the simulated angles.
+
+**Verified.** Linux, RTX 2080 SUPER, 1920x1080, ahop_coast, nested compositor at 240 Hz.
+- 60 fps cap, 1000 Hz virtual mouse: 231 presents a second, each turned to the mouse.
+- A card that cannot keep up, uncapped. `r_renderscale 4`: 164 presents a second, mouse read to picture drawn 1.0 ms (mode 1: 107 shown, 7.7 ms). `r_renderscale 3` with MSAA 4: 195 and 1.0 ms (mode 1: 96 and 7.4 ms).
+- The cost there is the game's own fps: 156 against 154 in mode 1 and 191 off; with MSAA 127 against 194 and 207.
+- Pictures: unturned as without it (0.21 of 255; two pictures without it differ by 0.25), turned as mode 1 (0.01), moved 24 units 23.6 from the real camera there (43.3 when not moved).
+- Switching: one new swapchain, slowest frame 17 to 29 ms with and without Reflex; vsync the same. Text as before after vsync, the Presenter, a restart and a new text size.
+- vid_restart, MSAA, no submit thread, FSR, a new map, the menu, OpenGL and back, screenshots.
+- Merged with P2697 to P2704: with FSR 3.1 at 0.67x and at 1x, 230 to 232 presents a second at a 60 fps cap; FSR 4 falls back as before. FSR 3.1 itself stops the game for 0.7 to 1.6 s when it starts or its size changes, LateWarp on or off.
+- A recorded run without cheats: latched, declared, no restart at the start line, a change waits for the next run.
+- Builds with GCC 10 and for Windows (there 2 is 1).
+
+**Residuals.** Not tried on a real monitor, on AMD or Intel, or on X11 (mode 1 there). No finished run, so no run file from Vulkan was looked at. Where something moves out of the way the hole is filled from beside it; it shows most on thin things (a chain-link fence) and at the edge you turn towards, which is stretched. OpenGL's Presenter has an old fault, not touched here: on a full card without a cap it takes almost no new frames (1 of 720 at `r_renderscale 2`) and only turns the old one.
+
 ## Patch 2699 — Bomb Surf: out is out, also alone (client QC only)
 
 **Problem.** Lex: alone in Bomb Surf the bomb blows you up and the ragdoll says "Press any key to get up". With nobody to spectate the server only holds you (Battle_Hold) until battle_warmko, so the crash camera was the ordinary one: any key, `firstperson`, a restart or a load dismissed it, and the first-person view stood there with the bat.
@@ -99,7 +125,7 @@ Engine: Mod_PlayerSkinFilter leaves TF2's four launcher and rocket models at Sou
 
 Warped against the real camera 6 degrees away the difference is as before (15.2; 60.9 unwarped). Through vid_restart, with and without the submit thread and Reflex, vsync, and OpenGL and back. Windows: compiled, not run.
 
-**Residuals.** With a cap the card cannot reach, the wait runs out of time and the old lag stays (5 ms at `r_renderscale 3`). Turning only: clicks and movement keep the frame's first read. `r_latewarp 2`'s presenter, which would help when the frame rate is under the monitor's, is still OpenGL only. No recorded run was checked on Vulkan. Reflex measured no better than the frame queue limit of Patch 2656 on these views.
+**Residuals.** With a cap the card cannot reach, the wait runs out of time and the old lag stays (5 ms at `r_renderscale 3`). Turning only: clicks and movement keep the frame's first read. `r_latewarp 2`'s presenter, which helps when the frame rate is under the monitor's, came to Vulkan with Patch 2700. No recorded run was checked on Vulkan. Reflex measured no better than the frame queue limit of Patch 2656 on these views.
 
 ## Patch 2695 — Steam's controller layout on a Wayland desktop, and room for its keyboard (client engine, menu QC)
 

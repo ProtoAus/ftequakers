@@ -2655,7 +2655,7 @@ static qboolean VKBE_SwapCurrentRender(struct vk_rendertarg *targ, vk_image_t *i
 {
 	vk_image_t t;
 	VkFramebuffer fb;
-	if (!vk_refract_swap.ival || !resolved || slot != &shaderstate.tex_currentrender || !VKBE_RefractPrimaryView() ||
+	if (!vk_refract_swap.ival || !resolved || targ->shared || slot != &shaderstate.tex_currentrender || !VKBE_RefractPrimaryView() ||
 		targ->cubeface || targ->externalimage || !targ->framebuffer || !targ->restartinfo.renderPass ||
 		!(img->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) || !(targ->colour.usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) ||
 		img->vkformat != targ->colour.vkformat || img->width != targ->width || img->height != targ->height ||
@@ -9206,6 +9206,8 @@ void VKBE_RT_Gen(struct vk_rendertarg *targ, vk_image_t *colour, uint32_t width,
 	colour_imginfo.queueFamilyIndexCount = 0;
 	colour_imginfo.pQueueFamilyIndices = NULL;
 	colour_imginfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+	if (targ->shared && !targ->externalimage)
+		VK_LateWarp2_Share(&colour_imginfo);	//FTESurf Patch 2700
 	if (targ->externalimage)
 	{
 		targ->colour.image = colour->image;
@@ -9220,6 +9222,9 @@ void VKBE_RT_Gen(struct vk_rendertarg *targ, vk_image_t *colour, uint32_t width,
 	}
 
 	depth_imginfo = colour_imginfo;
+	depth_imginfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	depth_imginfo.queueFamilyIndexCount = 0;
+	depth_imginfo.pQueueFamilyIndices = NULL;
 	depth_imginfo.format = vk.depthformat;
 	depth_imginfo.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT|VK_IMAGE_USAGE_SAMPLED_BIT;
 	if (targ->rpassflags&RP_MULTISAMPLE)
@@ -11035,6 +11040,34 @@ cvar_t vk_opaquelist = CVARFD("vk_opaquelist", "1", CVAR_NOTFROMSERVER,
 	"Skip empty Source world batches. 0 full walk, 1 sparse, 2 check order against the full walk.");
 #include "vk_opaque_list.h"
 
+/*FTESurf Patch 2700: the card gets what this view has so far, and the view goes on in a new command buffer. Between two
+  jobs r_latewarp 2's presenter, and the desktop, get their turn on it.*/
+static struct vk_rendertarg *vk_splitview;	//the main view's target while it may be cut
+static void VKBE_SplitView(void)
+{
+	const VkPipelineStageFlags stages = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+		VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+	struct vk_rendertarg *targ = vk.rendertarg;
+	VkCommandBufferBeginInfo begin = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+	VkMemoryBarrier resume = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+
+	vkCmdEndRenderPass(targ->cbuf);
+	vkEndCommandBuffer(targ->cbuf);
+	VKBE_FlushDynamicBuffers();
+	VK_Submit_Work(targ->cbuf, VK_NULL_HANDLE, 0, VK_NULL_HANDLE, VK_NULL_HANDLE, NULL, NULL);
+
+	targ->cbuf = VK_AllocFrameCBuf();
+	begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+	vkBeginCommandBuffer(targ->cbuf, &begin);
+	VKBE_ResetPushState();
+	shaderstate.rc.activepipeline = VK_NULL_HANDLE;
+	resume.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+	resume.dstAccessMask = resume.srcAccessMask | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
+	vkCmdPipelineBarrier(targ->cbuf, stages, stages, 0, 1, &resume, 0, NULL, 0, NULL);
+	vkCmdBeginRenderPass(targ->cbuf, &targ->restartinfo, VK_SUBPASS_CONTENTS_INLINE);
+	BE_WaterViewport(r_refdef.pxrect);
+}
+
 static void BE_SubmitMeshesSortList(batch_t *sortlist, batch_t **ordered)
 {
 	extern int r_skyroomlevel;
@@ -11115,6 +11148,8 @@ static void BE_SubmitMeshesSortList(batch_t *sortlist, batch_t **ordered)
 		}
 		else
 			VKBE_SubmitBatch(batch);
+		if (vk_splitview && vk_splitview == vk.rendertarg && !r_refdef.recurse && shaderstate.mode == BEM_STANDARD && VK_LateWarp2_Cut())
+			VKBE_SplitView();
 	}
 	VKBE_DrawRigidRun(&run);
 }
@@ -13171,7 +13206,7 @@ static void VKBE_ShutdownSunKept(void)
 	for (i = 0; i < countof(vk_sun_kept); ++i)
 		if (vk_sun_kept[i].image.image)
 		{
-			vkDeviceWaitIdle(vk.device);
+			VK_WaitIdle();
 			break;
 		}
 	for (i = 0; i < countof(vk_sun_kept); ++i)
@@ -13189,7 +13224,7 @@ static qboolean VKBE_SunKeptImage(struct vk_sun_kept *k, unsigned int size)
 	if (k->image.image && k->imagesize == size)
 		return k->framebuffer != VK_NULL_HANDLE;
 	if (k->image.image)
-		vkDeviceWaitIdle(vk.device);	// a settings change: an earlier frame may still copy from it
+		VK_WaitIdle();	// a settings change: an earlier frame may still copy from it
 	VKBE_DestroySunKept(k);
 	k->imagesize = size;
 	if (size > vk.limits.maxImageDimension2D || size > vk.limits.maxFramebufferWidth || size > vk.limits.maxFramebufferHeight)
@@ -13946,6 +13981,8 @@ void VKBE_DrawWorld (batch_t **worldbatches)
 	}
 	if (profilestages)
 		VKBE_ProfileWorldStage(0, true);
+	if (!r_refdef.recurse)	//FTESurf Patch 2700
+		vk_splitview = worldbatches && r_refdef.scenevis && !(r_refdef.flags & RDF_NOWORLDMODEL) && VK_LateWarp2_ViewBegin() ? vk.rendertarg : NULL;
 	if (r_refdef.scenevis)
 	{
 #ifdef GLQUAKE
@@ -14052,6 +14089,11 @@ void VKBE_DrawWorld (batch_t **worldbatches)
 		shaderstate.identitylightmap = 1;
 		VKBE_SubmitMeshes(NULL, batches, SHADER_SORT_PORTAL, SHADER_SORT_COUNT);
 		RSpeedEnd(RSPEED_TRANSPARENTS);
+	}
+	if (!r_refdef.recurse && vk_splitview)
+	{
+		VK_LateWarp2_ViewEnd();
+		vk_splitview = NULL;
 	}
 
 #ifdef GLQUAKE

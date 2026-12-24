@@ -21,6 +21,20 @@ static cvar_t vk_dlss_status = CVARFD("vk_dlss_status", "", CVAR_NOSET|CVAR_NOSA
 static cvar_t vk_dlss_nr_status = CVARFD("vk_dlss_nr_status", "", CVAR_NOSET|CVAR_NOSAVE, "Vulkan DLSS NR availability or last world view status.");
 static cvar_t vk_fsr_status = CVARFD("vk_fsr_status", "", CVAR_NOSET|CVAR_NOSAVE, "Vulkan FSR 3.1 and FSR 4 (r_upscale 3 and 4): what runs, or why it does not.");
 static cvar_t vk_fsr4_status = CVARFD("vk_fsr4_status", "", CVAR_NOSET|CVAR_NOSAVE, "AMD FSR 4 (r_upscale 4): empty where it can never run (it needs 64-bit Windows and a Radeon), else Ready or what is missing.");
+#include "r_latewarp2.h"	//FTESurf Patch 2700
+static int vk_shotreqs;
+static void VK_AcquireAdvance(volatile unsigned int *index);
+#if defined(LATEWARP2_PRESENTER) && defined(VK_API_VERSION_1_2)
+#define VKLW2
+//vk_latewarp2.inc
+static qboolean VKLW2_Wanted(void);
+static void VKLW2_Stop(void);
+static qboolean VKLW2_Open(const VkSurfaceCapabilitiesKHR *surf, const VkPresentModeKHR *modes, uint32_t nummodes,
+	const VkSurfaceFormatKHR *formats, uint32_t numformats, uint32_t w, uint32_t h);
+static qboolean VKLW2_Start(void);
+#else
+#define VKLW2_Wanted() false
+#endif
 #include "vk_lowlatency.inc"
 #include "vk_smoothmotion.inc"
 static cvar_t vk_motion_preview = CVARD("vk_motion_preview", "0", "Preview camera-only motion vectors in the Vulkan main view. Native scale and no MSAA. 2 also logs history resets. Does not enable DLSS.");
@@ -111,6 +125,7 @@ void VK_RegisterVulkanCvars(void)
 	Cmd_AddCommandD("-dlss_compare", VK_DLSS_Compare_f, "Release to see Neural Rendering again.");
 	Cvar_Register (&vk_reflex, VKRENDEREROPTIONS);	//FTESurf Patch 2656
 	Cvar_Register (&vk_latewarp_wait, VKRENDEREROPTIONS);	//FTESurf Patch 2696
+	Cvar_Register (&vk_latewarp_split, VKRENDEREROPTIONS);	//FTESurf Patch 2700
 #ifdef VK_SMOOTHMOTION
 	Cvar_Register (&vk_smooth_motion, VKRENDEREROPTIONS);	//FTESurf Patch 2693
 	Cvar_Register (&vk_smooth_motion_status, VKRENDEREROPTIONS);
@@ -601,10 +616,13 @@ static void VK_DestroySwapChain(void)
 		VK_Submit_DoWork();
 		Sys_UnlockConditional(vk.submitcondition);
 	}
+#ifdef VKLW2
+	VKLW2_Stop();	//FTESurf Patch 2700: the presenter lives as long as its swapchain
+#endif
 	if (vk.dopresent)
 		vk.dopresent(NULL);
 	if (vk.device)
-		vkDeviceWaitIdle(vk.device);
+		VK_WaitIdle();
 	// Frame callbacks may also be drained for an unsubmitted frame here.
 	VKAE_ReleaseBuffer();
 	/*while (vk.aquirenext < vk.aquirelast)
@@ -633,7 +651,7 @@ static void VK_DestroySwapChain(void)
 
 	//wait for it to all finish first...
 	if (vk.device)
-		vkDeviceWaitIdle(vk.device);
+		VK_WaitIdle();
 #if 0	//don't bother waiting as they're going to be destroyed anyway, and we're having a lot of fun with drivers that don't bother signalling them on teardown
 	vk.acquirenext = vk.acquirelast;
 #else
@@ -661,6 +679,8 @@ static void VK_DestroySwapChain(void)
 		if (vk.backbufs[i].colour.view)
 			vkDestroyImageView(vk.device, vk.backbufs[i].colour.view, vkallocationcb);
 		vk.backbufs[i].colour.view = VK_NULL_HANDLE;
+		if (vk.backbufs[i].colour.mem.memory)	//FTESurf Patch 2700: an off-screen one is ours, not a swapchain's
+			VK_DestroyVkTexture(&vk.backbufs[i].colour);
 		VK_DestroyVkTexture(&vk.backbufs[i].depth);
 		VK_DestroyVkTexture(&vk.backbufs[i].mscolour);
 		vkDestroySemaphore(vk.device, vk.backbufs[i].presentsemaphore, vkallocationcb);
@@ -696,9 +716,64 @@ static void VK_DestroySwapChain(void)
 	vk.backbuf_count = 0;
 }
 
+//off-screen backbuffers: headless, or r_latewarp 2's presenter has the window (FTESurf Patch 2700, split out of VK_CreateSwapChain)
+static void VK_CreateOffscreenImages(VkImage *images, VkDeviceMemory *memories, uint32_t count, uint32_t width, uint32_t height)
+{
+	uint32_t i;
+	for (i = 0; i < count; i++)
+	{
+		VkMemoryRequirements mem_reqs;
+		VkMemoryAllocateInfo memAllocInfo = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+		VkMemoryDedicatedAllocateInfoKHR khr_mdai = {VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO_KHR};
+		VkImageCreateInfo ici = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+
+		ici.flags = 0;
+		ici.imageType = VK_IMAGE_TYPE_2D;
+		ici.format = vk.backbufformat;
+		ici.extent.width = width;
+		ici.extent.height = height;
+		ici.extent.depth = 1;
+		ici.mipLevels = 1;
+		ici.arrayLayers = 1;
+		ici.samples = VK_SAMPLE_COUNT_1_BIT;
+		ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+		ici.usage = VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT|VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+		ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+		ici.queueFamilyIndexCount = 0;
+		ici.pQueueFamilyIndices = NULL;
+		ici.initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+
+		VkAssert(vkCreateImage(vk.device, &ici, vkallocationcb, &images[i]));
+		DebugSetName(VK_OBJECT_TYPE_IMAGE, (uint64_t)images[i], "backbuffer");
+
+		vkGetImageMemoryRequirements(vk.device, images[i], &mem_reqs);
+
+		memAllocInfo.allocationSize = mem_reqs.size;
+		memAllocInfo.memoryTypeIndex = vk_find_memory_try(mem_reqs.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+		if (memAllocInfo.memoryTypeIndex == ~0)
+			memAllocInfo.memoryTypeIndex = vk_find_memory_try(mem_reqs.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+		if (memAllocInfo.memoryTypeIndex == ~0)
+			memAllocInfo.memoryTypeIndex = vk_find_memory_try(mem_reqs.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+		if (memAllocInfo.memoryTypeIndex == ~0)
+			memAllocInfo.memoryTypeIndex = vk_find_memory_require(mem_reqs.memoryTypeBits, 0);
+
+		if (vk.khr_dedicated_allocation)
+		{
+			khr_mdai.pNext = memAllocInfo.pNext;
+			khr_mdai.image = images[i];
+			memAllocInfo.pNext = &khr_mdai;
+		}
+
+		VkAssert(vkAllocateMemory(vk.device, &memAllocInfo, vkallocationcb, &memories[i]));
+		DebugSetName(VK_OBJECT_TYPE_DEVICE_MEMORY, (uint64_t)memories[i], "VK_CreateSwapChain");
+		VkAssert(vkBindImageMemory(vk.device, images[i], memories[i], 0));
+	}
+}
+
 static qboolean VK_CreateSwapChain(void)
 {
 	qboolean reloadshaders = false;
+	qboolean offscreen = false;	//FTESurf Patch 2700
 	uint32_t fmtcount;
 	VkSurfaceFormatKHR *surffmts;
 	uint32_t presentmodes;
@@ -722,7 +797,10 @@ static qboolean VK_CreateSwapChain(void)
 	VkFormat olddepthformat = vk.depthformat;
 
 	vk.dopresent(NULL);	//make sure they're all pushed through.
-
+#ifdef VKLW2
+	if (vk.khr_swapchain && vk.backbuf_count && !vk.swapchain)
+		VK_DestroySwapChain();	//FTESurf Patch 2700: r_latewarp 2's presenter had the window
+#endif
 
 	vid_vsync.modified = false;
 	vid_triplebuffer.modified = false;
@@ -775,54 +853,7 @@ static qboolean VK_CreateSwapChain(void)
 			vk.acquirelast++;
 		}
 
-		for (i = 0; i < vk.backbuf_count; i++)
-		{
-			VkMemoryRequirements mem_reqs;
-			VkMemoryAllocateInfo memAllocInfo = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-			VkMemoryDedicatedAllocateInfoKHR khr_mdai = {VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO_KHR};
-			VkImageCreateInfo ici = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
-
-			ici.flags = 0;
-			ici.imageType = VK_IMAGE_TYPE_2D;
-			ici.format = vk.backbufformat;
-			ici.extent.width = vid.pixelwidth;
-			ici.extent.height = vid.pixelheight;
-			ici.extent.depth = 1;
-			ici.mipLevels = 1;
-			ici.arrayLayers = 1;
-			ici.samples = VK_SAMPLE_COUNT_1_BIT;
-			ici.tiling = VK_IMAGE_TILING_OPTIMAL;
-			ici.usage = VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT|VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-			ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-			ici.queueFamilyIndexCount = 0;
-			ici.pQueueFamilyIndices = NULL;
-			ici.initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-
-			VkAssert(vkCreateImage(vk.device, &ici, vkallocationcb, &images[i]));
-			DebugSetName(VK_OBJECT_TYPE_IMAGE, (uint64_t)images[i], "backbuffer");
-
-			vkGetImageMemoryRequirements(vk.device, images[i], &mem_reqs);
-
-			memAllocInfo.allocationSize = mem_reqs.size;
-			memAllocInfo.memoryTypeIndex = vk_find_memory_try(mem_reqs.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-			if (memAllocInfo.memoryTypeIndex == ~0)
-				memAllocInfo.memoryTypeIndex = vk_find_memory_try(mem_reqs.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-			if (memAllocInfo.memoryTypeIndex == ~0)
-				memAllocInfo.memoryTypeIndex = vk_find_memory_try(mem_reqs.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
-			if (memAllocInfo.memoryTypeIndex == ~0)
-				memAllocInfo.memoryTypeIndex = vk_find_memory_require(mem_reqs.memoryTypeBits, 0);
-
-			if (vk.khr_dedicated_allocation)
-			{
-				khr_mdai.pNext = memAllocInfo.pNext;
-				khr_mdai.image = images[i];
-				memAllocInfo.pNext = &khr_mdai;
-			}
-
-			VkAssert(vkAllocateMemory(vk.device, &memAllocInfo, vkallocationcb, &memories[i]));
-			DebugSetName(VK_OBJECT_TYPE_DEVICE_MEMORY, (uint64_t)memories[i], "VK_CreateSwapChain");
-			VkAssert(vkBindImageMemory(vk.device, images[i], memories[i], 0));
-		}
+		VK_CreateOffscreenImages(images, memories, vk.backbuf_count, vid.pixelwidth, vid.pixelheight);
 	}
 	else
 	{	//using vulkan's presentation engine.
@@ -1094,8 +1125,36 @@ static qboolean VK_CreateSwapChain(void)
 			}
 		}
 
+#ifdef VKLW2
+		if (VKLW2_Wanted())
+		{	//FTESurf Patch 2700: the presenter's swapchain instead, off-screen backbuffers for us
+			VK_DestroySwapChain();	//a window has one swapchain at a time
+			offscreen = VKLW2_Open(&surfcaps, presentmode, presentmodes, surffmts, fmtcount, swapinfo.imageExtent.width, swapinfo.imageExtent.height);
+		}
+#endif
 		free(presentmode);
 		free(surffmts);
+		if (offscreen)
+		{
+			vk_short_acquire_wait = false;
+#ifdef VKLAT_REFLEX
+			vklat.swapchain = false;
+			vklat.mode = 0;
+#endif
+			vk.backbuf_count = 3;
+			images = calloc(vk.backbuf_count, sizeof(VkImage));
+			memories = calloc(vk.backbuf_count, sizeof(VkDeviceMemory));
+			VK_CreateOffscreenImages(images, memories, vk.backbuf_count, swapinfo.imageExtent.width, swapinfo.imageExtent.height);
+			vk.acquirenext = 0;
+			for (i = 0; i < ACQUIRELIMIT; i++)
+			{	//nothing to wait for: VKLW2_DoPresent hands each one back
+				vk.acquirefences[i] = VK_NULL_HANDLE;
+				vk.acquiresemaphores[i] = VK_NULL_HANDLE;
+				vk.acquirebufferidx[i] = i % vk.backbuf_count;
+			}
+			vk.acquirelast = vk.acquirelimit = vk.acquirecredits = vk.backbuf_count;
+			goto havebackbuffers;
+		}
 
 		if (vid_isfullscreen)	//nvidia really doesn't like this. its fine when windowed though.
 			VK_DestroySwapChain();
@@ -1178,6 +1237,7 @@ static qboolean VK_CreateSwapChain(void)
 		if (vk_gpu_profile.ival > 0)
 			Con_Printf("Vulkan WSI: %u images, minimum %u, prefetch %u, %s, %s\n", vk.backbuf_count, surfcaps.minImageCount, vk.acquirecredits,
 				pipelineinfo.vkpresent, vk.acquirefences[0] ? "fence" : "semaphore");
+havebackbuffers:;
 	}
 
 	oldms = vk.multisamplebits;
@@ -1378,11 +1438,26 @@ static qboolean VK_CreateSwapChain(void)
 	free(images);
 	free(memories);
 
-	vid.pixelwidth = swapinfo.imageExtent.width;
-	vid.pixelheight = swapinfo.imageExtent.height;
-	Con_DPrintf("Vulkan: drawable %ux%u\n", swapinfo.imageExtent.width, swapinfo.imageExtent.height);
-	R2D_Console_Resize();
+	{	//FTESurf Patch 2700: R2D_Console_Resize has every font loaded again, 1.2 s in the next frame, for vsync or the
+		//presenter going on or off too: not when the fonts there are were loaded for this very size
+		extern cvar_t con_textsize;
+		static unsigned int fontwidth, fontheight;
+		const int width = vid.width, height = vid.height;
+		const qboolean same = font_default && !con_textsize.modified &&
+			fontwidth == swapinfo.imageExtent.width && fontheight == swapinfo.imageExtent.height &&
+			vid.pixelwidth == fontwidth && vid.pixelheight == fontheight;
+		vid.pixelwidth = fontwidth = swapinfo.imageExtent.width;
+		vid.pixelheight = fontheight = swapinfo.imageExtent.height;
+		Con_DPrintf("Vulkan: drawable %ux%u\n", swapinfo.imageExtent.width, swapinfo.imageExtent.height);
+		R2D_Console_Resize();
+		if (same && vid.width == width && vid.height == height)
+			con_textsize.modified = false;
+	}
 
+#ifdef VKLW2
+	if (offscreen)
+		return VKLW2_Start();	//FTESurf Patch 2700
+#endif
 	return true;
 }
 
@@ -2583,7 +2658,8 @@ qboolean VK_LoadTextureMips (texid_t tex, const struct pendingtextureinfo *mips)
 	{
 		// This upload path uses a buffer-to-image copy even for textures
 		// carrying IF_RENDERTARGET (for example a renderable UI image).
-		target = VK_CreateTexture2DArray(mips->mip[0].width, mips->mip[0].height, layers, mipcount, encoding, mips->type, rtusage, tex->ident);
+		target = VK_CreateTexture2DArray(mips->mip[0].width, mips->mip[0].height, layers, mipcount, encoding, mips->type,
+			rtusage | ((rtusage && encoding == PTI_R32F) ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0), tex->ident);	//Patch 2700: VKLW2_KeepDepth copies the scene's
 
 		if (target.mem.memory == VK_NULL_HANDLE || target.view == VK_NULL_HANDLE)
 		{
@@ -4379,8 +4455,11 @@ static qboolean VK_SceneDepthKeep(struct vk_rendertarg *rt)
   frame's first 2D to the composite, vklw_hud stands in for the window (vk.window) and takes every 2D draw as coverage;
   the main view's finished passes go to vklw_scene instead. Both record into command buffers of their own, submitted as
   they end, so the backbuffer's (submitted last) can sample them: just before it is, both land there, warped.
-  r_latewarp 2's presenter is OpenGL only: 2 acts as 1 here, as it does on GL where the presenter cannot run.*/
-static struct vk_rendertarg vklw_hud, vklw_scene;
+  With r_latewarp 2's presenter (FTESurf Patch 2700, vk_latewarp2.inc) both are its next set's instead, and nothing is
+  composited here. Where it cannot run, 2 acts as 1, as on GL.*/
+static struct vk_rendertarg vklw_ownhud, vklw_ownscene;
+static struct vk_rendertarg *vklw_hud = &vklw_ownhud, *vklw_scene = &vklw_ownscene;
+#include "vk_latewarp2.inc"
 /*FTESurf Patch 2696: the composite's mouse read used to come as soon as the frame was recorded, with the graphics card
   still to draw it, so on a busy card the turn was 2 to 4 ms old when it reached the screen. The composite can first wait
   for a fence behind the scene and the HUD (both already submitted): then only its own full-screen draw comes after the
@@ -4451,31 +4530,55 @@ static void VK_LateWarp_TargetEnd(struct vk_rendertarg *targ)
 static void VK_LateWarp_FrameBegin(void)
 {
 	vklw_depth = NULL;
-	if (vid.vr || vk.rendertarg != vk.window || !LateWarp_FrameBegin(true))
+	vklw_hud = &vklw_ownhud;
+	vklw_scene = &vklw_ownscene;
+	if (vid.vr || vk.rendertarg != vk.window)
+		return;
+#ifdef VKLW2
+	if (lw2.engaged)
+	{	//everything the frame draws goes to the set, also when nothing is to be turned
+		struct vklw2set_s *s = VKLW2_Back();
+		LateWarp_FrameBegin(true);
+		vklw_hud = &s->hud;
+		vklw_scene = &s->scene;
+	}
+	else
+#endif
+	if (!LateWarp_FrameBegin(true))
 		return;
 	//its alpha is the HUD's coverage: a 10-bit window's format keeps two bits of that
-	vklw_hud.rpassflags = (vk.backbufformat == VK_FORMAT_A2B10G10R10_UNORM_PACK32 ||
+	vklw_hud->rpassflags = (vk.backbufformat == VK_FORMAT_A2B10G10R10_UNORM_PACK32 ||
 		vk.backbufformat == VK_FORMAT_A2R10G10B10_UNORM_PACK32) ? RP_RGBA8 : 0;
-	VKBE_RT_Gen(&vklw_hud, NULL, vk.window->width, vk.window->height, true, RT_IMAGEFLAGS);	//cleared to nothing
-	vklw_hud.coverage = true;
-	VKBE_RT_Begin(&vklw_hud);
-	vk.window = &vklw_hud;
+	VKBE_RT_Gen(vklw_hud, NULL, vk.window->width, vk.window->height, true, RT_IMAGEFLAGS);	//cleared to nothing
+	vklw_hud->coverage = true;
+	VKBE_RT_Begin(vklw_hud);
+	vk.window = vklw_hud;
 	VK_Set2D();
 }
 static void VK_LateWarp_Composite(void)
 {
-	if (vk.window != &vklw_hud)
+	if (vk.window != vklw_hud)
 		return;
-	VK_LateWarp_TargetEnd(&vklw_hud);
+	VK_LateWarp_TargetEnd(vklw_hud);
 	vk.window = vk.frame->backbuf;
 	VK_Set2D();
+#ifdef VKLW2
+	if (lw2.engaged)
+	{
+		LateWarp_Snapshot(&vklw2.back->snap);
+		if (vk_shotreqs)	//a screenshot reads the backbuffer: the frame as drawn
+			LateWarp_DrawStill(LateWarp_SceneDrawn() ? &vklw_scene->q_colour : r_nulltex, &vklw_hud->q_colour, false);
+		LateWarp_FrameAbort();
+		return;
+	}
+#endif
 	if (!LateWarp_SceneDrawn())
 	{	//no scene covers the window: the HUD layer lands on black
 		VkClearAttachment clr = {VK_IMAGE_ASPECT_COLOR_BIT, 0, {.color = {.float32 = {0, 0, 0, 1}}}};
 		VkClearRect rect = {{{0, 0}, {vk.window->width, vk.window->height}}, 0, 1};
 		vkCmdClearAttachments(vk.rendertarg->cbuf, 1, &clr, 1, &rect);
 	}
-	LateWarp_DrawComposite(LateWarp_SceneDrawn() ? &vklw_scene.q_colour : r_nulltex, vklw_depth, &vklw_hud.q_colour, false);
+	LateWarp_DrawComposite(LateWarp_SceneDrawn() ? &vklw_scene->q_colour : r_nulltex, vklw_depth, &vklw_hud->q_colour, false);
 }
 static void VK_LateWarp_Shutdown(void)
 {	//the device is idle
@@ -4484,23 +4587,28 @@ static void VK_LateWarp_Shutdown(void)
 		vkDestroyFence(vk.device, vklw_fence, vkallocationcb);
 	vklw_fence = VK_NULL_HANDLE;
 	vklw_fencebusy = false;
-	VKBE_RT_Gen(&vklw_hud, NULL, 0, 0, false, RT_IMAGEFLAGS);
-	VKBE_RT_Gen(&vklw_scene, NULL, 0, 0, false, RT_IMAGEFLAGS);
+	VKBE_RT_Gen(&vklw_ownhud, NULL, 0, 0, false, RT_IMAGEFLAGS);
+	VKBE_RT_Gen(&vklw_ownscene, NULL, 0, 0, false, RT_IMAGEFLAGS);
+	vklw_hud = &vklw_ownhud;
+	vklw_scene = &vklw_ownscene;
+#ifdef VKLW2
+	VKLW2_Shutdown();
+#endif
 	vklw_depth = NULL;
 }
 void	VK_R_RenderView				(void)
 {
-	if (vk.frame && vk.window == &vklw_hud && vk.rendertarg == vk.window && vid.fbpwidth && vid.fbpheight && LateWarp_ViewQualifies())
+	if (vk.frame && vk.window == vklw_hud && vk.rendertarg == vk.window && vid.fbpwidth && vid.fbpheight && LateWarp_ViewQualifies())
 	{
-		VKBE_RT_Gen(&vklw_scene, NULL, vklw_hud.width, vklw_hud.height, false, RT_IMAGEFLAGS);
-		VKBE_RT_Begin(&vklw_scene);
-		vk.window = &vklw_scene;
+		VKBE_RT_Gen(vklw_scene, NULL, vklw_hud->width, vklw_hud->height, false, RT_IMAGEFLAGS);
+		VKBE_RT_Begin(vklw_scene);
+		vk.window = vklw_scene;
 		vklw_view = true;
 		VK_R_RenderView_Window();
 		vklw_view = false;
 		VKBE_RT2D_Release();
-		VK_LateWarp_TargetEnd(&vklw_scene);
-		vk.window = &vklw_hud;
+		VK_LateWarp_TargetEnd(vklw_scene);
+		vk.window = vklw_hud;
 		VK_Set2D();	//back to the HUD layer for CSQC's HUD
 	}
 	else
@@ -4979,6 +5087,15 @@ static void VK_R_RenderView_Window(void)
 		if (scenedepth && rt != rtscreen)
 		{
 			const qboolean samecamera = !((r_refdef.flags & RDF_UNDERWATER) && !(r_refdef.flags & RDF_WATERWARP) && !sourcebsp);
+#ifdef VKLW2
+			if (vklw_view && lw2.engaged && !(rt->rpassflags & RP_MULTISAMPLE))
+			{	//FTESurf Patch 2700: the presenter's set keeps its own; the shared copy only for who else reads it
+				VKLW2_KeepDepth(rt->depth.image, rt->depth.layout, vk.depthformat, rt->width, rt->height);
+				if (samecamera && r_scenedepth.ival && VK_SceneDepthKeep(rt))
+					VK_SceneDepthDrawn(1);
+			}
+			else
+#endif
 			if ((samecamera || vklw_view) && VK_SceneDepthKeep(rt))
 			{
 				if (samecamera && r_scenedepth.ival)
@@ -4987,6 +5104,10 @@ static void VK_R_RenderView_Window(void)
 				{	//FTESurf Patch 2657: the composite holds the viewmodel by it
 					unsigned int w, h;
 					vklw_depth = R2D_RT_GetTexture("rt/$lastgameviewdepth", &w, &h);
+#ifdef VKLW2
+					if (lw2.engaged && TEXVALID(vklw_depth) && vklw_depth->vkimage && (vklw_depth->vkimage->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT))
+						VKLW2_KeepDepth(vklw_depth->vkimage->image, vklw_depth->vkimage->layout, vklw_depth->vkimage->vkformat, rt->width, rt->height);
+#endif
 				}
 			}
 		}
@@ -5291,7 +5412,7 @@ static struct
 	vkshotgot_t got;
 	void *ctx;
 } vk_shotreq[8];
-static int vk_shotreqs;
+static int vk_shotreqs;	//(and near the top: VK_LateWarp_Composite asks)
 typedef struct
 {
 	vkshotgot_t got;
@@ -5773,6 +5894,12 @@ static double VK_PipelineHud_GPUSeconds(uint64_t ticks)
 		ticks &= (1ULL << vk.timestampbits) - 1;
 	return (double)ticks * vk.limits.timestampPeriod / 1e9;
 }
+#ifdef VKLW2
+static double VK_PipelineHud_GPUToCPU(uint64_t ticks)	//seconds as Sys_DoubleTime; 0: not calibrated (the HUD is off)
+{
+	return vkph.nextcal > 0 ? VK_PipelineHud_GPUSeconds(ticks) + vkph.offset : 0;
+}
+#endif
 //end of VK_SCR_GrabBackBuffer: the frame's first GPU timestamp, ahead of everything the frame submits
 static void VK_PipelineHud_FrameStart(void)
 {
@@ -6350,14 +6477,6 @@ qboolean	VK_SCR_UpdateScreen			(void)
 	if ((vk.allowsubmissionthread && vk_submissionthread.modified) || vid_vsync.modified || vk_waitfence.modified || vid_triplebuffer.modified || vid_srgb.modified || vid_multisample.modified)
 		vk.neednewswapchain = true;
 
-#ifdef VKLAT_REFLEX
-	if (vk.khr_swapchain && vklat.wanted != VK_LowLatency_WantReflex())	//FTESurf Patch 2656: a swapchain is made with or without it
-	{
-		vklat.wanted = VK_LowLatency_WantReflex();
-		vk.neednewswapchain = true;
-	}
-#endif
-
 	if (vk.devicelost)
 	{	//vkQueueSubmit returning vk_error_device_lost means we give up and try resetting everything.
 		//if someone's installing new drivers then wait a little time before reloading everything, in the hope that any other dependant files got copied. or something.
@@ -6367,6 +6486,26 @@ qboolean	VK_SCR_UpdateScreen			(void)
 		Cmd_ExecuteString("vid_restart", RESTRICT_LOCAL);
 		return false;
 	}
+
+	{
+		extern qboolean scr_loadingpumping;
+		if (!scr_loadingpumping && !vk.frame)
+		{	//FTESurf Patch 2657, as GL_LateWarp_FrameReset: before CSQC writes a run's .view header
+			LateWarp_RunLatch();
+			LateWarp_FrameAbort();
+#ifdef VKLW2
+			VKLW2_Refresh();	//FTESurf Patch 2700: may ask for another swapchain
+#endif
+		}
+	}
+
+#ifdef VKLAT_REFLEX
+	if (vk.khr_swapchain && vklat.wanted != VK_LowLatency_WantReflex())	//FTESurf Patch 2656: a swapchain is made with or without it (after VKLW2_Refresh: one new swapchain for both)
+	{
+		vklat.wanted = VK_LowLatency_WantReflex();
+		vk.neednewswapchain = true;
+	}
+#endif
 
 	if (vk.neednewswapchain && !vk.frame)
 	{
@@ -6390,7 +6529,7 @@ qboolean	VK_SCR_UpdateScreen			(void)
 		}
 		if (vk.dopresent)
 			vk.dopresent(NULL);
-		vkDeviceWaitIdle(vk.device);
+		VK_WaitIdle();
 		if (!VK_CreateSwapChain())
 			return false;
 		vk.neednewswapchain = false;
@@ -6407,14 +6546,6 @@ qboolean	VK_SCR_UpdateScreen			(void)
 	// Never acquire/submit a second frame while the current one is being built.
 	if (vk.frame)
 		return false;
-	{
-		extern qboolean scr_loadingpumping;
-		if (!scr_loadingpumping)
-		{	//FTESurf Patch 2657, as GL_LateWarp_FrameReset: before CSQC writes a run's .view header
-			LateWarp_RunLatch();
-			LateWarp_FrameAbort();
-		}
-	}
 	if (!VK_SCR_GrabBackBuffer())
 		return false;
 
@@ -6513,6 +6644,15 @@ qboolean	VK_SCR_UpdateScreen			(void)
 			vk.frame->profilesubmit.queued = phsubmit;
 		vk.frame->refill = VK_AcquirePolicy(vk_short_acquire_wait && vk.submitthread && vk.dopresent == VK_DoPresent &&
 			vk.acquirefences[0], vk_acquire_refill.ival, vkph.wait);
+#ifdef VKLW2
+		if (lw2.engaged)
+		{	//FTESurf Patch 2700: nothing of ours is presented; the presenter shows the set from when the card has drawn it
+			const uint64_t drawn = vk.frame->latid;
+			VK_Submit_Work(vk.rendertarg->cbuf, VK_NULL_HANDLE, 0, VK_NULL_HANDLE, vk.frame->finishedfence, vk.frame, &fw->fw);
+			VKLW2_Publish(drawn);
+		}
+		else
+#endif
 		VK_Submit_Work(vk.rendertarg->cbuf, vk.frame->acquiresemaphore, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, vk.frame->backbuf->presentsemaphore, vk.frame->finishedfence, vk.frame, &fw->fw);
 	}
 
@@ -6911,6 +7051,10 @@ static void VK_Submit_DoWork(void)
 		work = vk.work;
 		if (subcount && subqueue != work->queue)
 			break;
+#ifdef VKLW2
+		if (subcount && lw2.engaged)
+			break;	//FTESurf Patch 2700: job by job, so the presenter's gets in between
+#endif
 		subinfo[subcount].sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
 		subinfo[subcount].pNext = NULL;
 		subinfo[subcount].waitSemaphoreCount = work->semwait?1:0;
@@ -7057,7 +7201,7 @@ void VK_Submit_Sync(void)
 {
 	Sys_LockConditional(vk.submitcondition);
 	//FIXME: 
-	vkDeviceWaitIdle(vk.device); //just in case
+	VK_WaitIdle(); //just in case
 	Sys_UnlockConditional(vk.submitcondition);
 }
 
@@ -7361,6 +7505,7 @@ qboolean VK_EnumerateDevices (void *usercontext, void(*callback)(void *context, 
 qboolean VK_Init(rendererstate_t *info, const char *const*sysextnames, unsigned int numsysext, qboolean (*createSurface)(void), void (*dopresent)(struct vkframe *theframe))
 {
 	VkQueueFamilyProperties *queueprops;
+	uint32_t numqueueprops = 0;
 	VkResult err;
 	VkApplicationInfo app;
 	VkInstanceCreateInfo inst_info;
@@ -7852,6 +7997,7 @@ qboolean VK_Init(rendererstate_t *info, const char *const*sysextnames, unsigned 
 		vkGetPhysicalDeviceQueueFamilyProperties(vk.gpu, &queue_count, NULL);
 		queueprops = malloc(sizeof(VkQueueFamilyProperties)*queue_count);	//Oh how I wish I was able to use C99.
 		vkGetPhysicalDeviceQueueFamilyProperties(vk.gpu, &queue_count, queueprops);
+		numqueueprops = queue_count;
 
 		vk.queuefam[0] = ~0u;
 		vk.queuefam[1] = ~0u;
@@ -7995,7 +8141,7 @@ qboolean VK_Init(rendererstate_t *info, const char *const*sysextnames, unsigned 
 		const char *devextensions[1+countof(knowndevexts)+FTE_NGX_EXT_LIMIT+8];
 		unsigned int numdevextensions = 0;
 		float queue_priorities[2] = {0.8, 1.0};
-		VkDeviceQueueCreateInfo queueinf[2] = {{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO},{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO}};
+		VkDeviceQueueCreateInfo queueinf[3] = {{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO},{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO},{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO}};
 		VkDeviceCreateInfo devinf = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
 		VkPhysicalDeviceFeatures features;
 		VkPhysicalDeviceFeatures avail;
@@ -8087,6 +8233,9 @@ qboolean VK_Init(rendererstate_t *info, const char *const*sysextnames, unsigned 
 		queueinf[1].queueFamilyIndex = vk.queuefam[1];
 		queueinf[1].queueCount = 1;
 		queueinf[1].pQueuePriorities = &queue_priorities[1];
+#ifdef VKLW2
+		VKLW2_ChooseQueues(queueprops, numqueueprops, avail.shaderStorageImageWriteWithoutFormat && avail.shaderStorageImageExtendedFormats);	//FTESurf Patch 2700
+#endif
 
 		if (vk.queuefam[0] == vk.queuefam[1])
 		{
@@ -8111,6 +8260,19 @@ qboolean VK_Init(rendererstate_t *info, const char *const*sysextnames, unsigned 
 			devinf.queueCreateInfoCount = 2;
 			Con_DPrintf("Using separate queue families\n");
 		}
+#ifdef VKLW2
+		if (vklw2.family >= 0)
+		{	//FTESurf Patch 2700: a compute queue for r_latewarp 2's presenter, and one it may present on
+			features.shaderStorageImageWriteWithoutFormat = true;
+			features.shaderStorageImageExtendedFormats = true;	//r32f
+			if (vklw2.presentfamily == vk.queuefam[0])
+				queueinf[0].queueCount = 2;
+			queueinf[devinf.queueCreateInfoCount].queueFamilyIndex = vklw2.family;
+			queueinf[devinf.queueCreateInfoCount].queueCount = 1;
+			queueinf[devinf.queueCreateInfoCount].pQueuePriorities = &queue_priorities[1];
+			devinf.queueCreateInfoCount++;
+		}
+#endif
 
 		if (queueprops[vk.queuefam[0]].queueFlags & VK_QUEUE_COMPUTE_BIT)
 			VK_FSR3_Features(&avail, &features, &vk12features, &next, devextensions, &numdevextensions, countof(devextensions));	//FTESurf Patch 2697
@@ -8257,6 +8419,9 @@ qboolean VK_Init(rendererstate_t *info, const char *const*sysextnames, unsigned 
 		VK_LowLatency_Init();
 #endif
 	latewarp_waitscene = VK_LateWarp_WaitScene;	//FTESurf Patch 2696
+#ifdef VKLW2
+	VKLW2_InitDevice();	//FTESurf Patch 2700
+#endif
 
 	vrsetup.vk.instance = vk.instance;
 	vrsetup.vk.device = vk.device;

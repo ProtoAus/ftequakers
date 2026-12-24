@@ -9,16 +9,16 @@ engine = Path(__file__).resolve().parents[1] / 'engine'
 core = (engine / 'client/r_latewarp.c').read_text()
 src = (engine / 'gl/gl_latewarp2.c').read_text()
 shared = re.search(r'^float LateWarp_Look\(.*?^}', core, re.S | re.M)[0]
-look = re.search(r'^static float LW2_Look\(.*?^}', src, re.S | re.M)[0]
+look = re.search(r'^float LW2_Look\(.*?^}', src, re.S | re.M)[0]
 program = r'''
 #include <math.h>
 #include <assert.h>
 #include <stdio.h>
 #define bound(a,b,c) ((b)<(a)?(a):((b)>(c)?(c):(b)))
-typedef struct {float minpitch,maxpitch,viewpitch,pitchpercount,yawpercount;} latewarp_snap_t;
+typedef struct {float minpitch,maxpitch,viewpitch,pitchpercount,yawpercount,debugturn[2];} latewarp_snap_t;
 ''' + shared + '\n' + look + r'''
 int main(void) {
-    latewarp_snap_t s = {-70,80,0,0.5f,-0.5f};
+    latewarp_snap_t s = {-70,80,0,0.5f,-0.5f,{0,0}};
     double total[2]={-4,0},consumed[2]={0};
     float p,y;
     assert(LW2_Look(&s,total,consumed,&p,&y)==2 && p==0 && y==2);

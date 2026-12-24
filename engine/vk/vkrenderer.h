@@ -293,6 +293,7 @@ struct vk_rendertarg
 	qboolean externalimage;
 	qboolean sampleddepth;	//depth is a CSQC texture's: DEPTH_STENCIL_READ_ONLY_OPTIMAL outside the pass (VKBE_RT_Begin/End)
 
+	qboolean shared;	//FTESurf Patch 2700: the presenter's compute queue reads the colour too
 	qboolean coverage;	//FTESurf Patch 2657: r_latewarp's HUD layer: 2D writes premultiplied coverage (Patch 871) into it
 
 	struct vk_rendertarg *prevtarg;
@@ -558,6 +559,11 @@ uint32_t vk_find_memory_try(uint32_t typeBits, VkFlags requirements_mask);
 uint32_t vk_find_memory_require(uint32_t typeBits, VkFlags requirements_mask);
 
 void VK_DoPresent(struct vkframe *theframe);
+void VK_WaitIdle(void);								//FTESurf Patch 2700: vkDeviceWaitIdle beside r_latewarp 2's presenter
+void VK_LateWarp2_Share(VkImageCreateInfo *info);	//an image the presenter's queue reads too
+qboolean VK_LateWarp2_ViewBegin(void);	//the main view in pieces, for the presenter's sake
+qboolean VK_LateWarp2_Cut(void);
+void VK_LateWarp2_ViewEnd(void);
 
 qboolean VK_EnumerateDevices (void *usercontext, void(*callback)(void *context, const char *devicename, const char *outputname, const char *desc), const char *descprefix, PFN_vkGetInstanceProcAddr vk_GetInstanceProcAddr);
 qboolean VK_Init(rendererstate_t *info, const char *const*sysextname, unsigned int numsysext, qboolean (*createSurface)(void), void (*dopresent)(struct vkframe *theframe));
