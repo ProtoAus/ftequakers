@@ -22,6 +22,30 @@
 
 **Residuals.** Oblique near planes (portal views, reflections) still round z and w apart. A shader that rebuilds a position from depth uses the old row: about 0.12% too near at 10,000 units, under two depth steps. `r_sky_forcedepth_push` and the submodel offsets stay OpenGL only.
 
+## Patch 2699 — Bomb Surf: out is out, also alone (client QC only)
+
+**Problem.** Lex: alone in Bomb Surf the bomb blows you up and the ragdoll says "Press any key to get up". With nobody to spectate the server only holds you (Battle_Hold) until battle_warmko, so the crash camera was the ordinary one: any key, `firstperson`, a restart or a load dismissed it, and the first-person view stood there with the bat.
+
+**Change.** QP_Out: knocked out (`*bko`), or in Bomb Surf launched and the flag not seen yet (the bat never hits a player there, so a launch is a knockout). While it holds, no key route ends the crash camera (QP_KeyCut), no hint is drawn, the camera stays past its own time with hud_crash_hold 0, and the mouse still orbits it. The respawn ends it. With somebody standing the server spectates as before; where it offers no spectating (fs_spec 0, a local game with bots) Battle_AnyoneToWatch now says nobody, so your own crash camera plays there too instead of an empty first-person view. Out, no bat, crown or aura is drawn for the body that is not there.
+
+Milk_Supported believed `vid_renderer`, which still says vk after Vulkan failed to start and the engine fell back to OpenGL. The aura shaders then named Vulkan's programs, which OpenGL does not have, and Bomb Surf's composite drew its mask over the whole view: black with a white bomb. It now asks for the running renderer (FTESURF_VK_SNOW2, and FTESURF_RENDERTARGETS_2D on engines newer than it).
+
+**Verified.** Linux client, surf_beginner, sv_battle 2, 0.2.10 beside this build. Alone, OpenGL and Vulkan: 0.2.10 logs "crash: skipped by key" 0.8 s after the blast and stands there with the bat; now a key, firstperson and restart do nothing, no hint shows, and the ragdoll view lasts the 3 s to the respawn, also with hud_crash_hold 0. Always first person: no bat while out. A local game with a bot: your own ragdoll view instead of an empty one. The same with lobby_enable 1 (fs_spec 1): both builds watch the bot in third person, its bat in its hands. With a compositor Vulkan cannot present to, 0.2.10 falls back to OpenGL and goes black with a white bomb; this build does not.
+
+**Residuals.** Alone a time out lasts battle_warmko, 3 s: server side, not changed. `ragdoll_clear`, a test command, still ends the view.
+
+## Patch 2698 — Rocket launchers: grips, the remaster's fire frames, filtering, The Original's size (client engine and client QC)
+
+**Problem.** Lex: the third-person hands miss the handles; the remaster's launcher does not move when fired; TF2's launchers are point sampled as Quake's are, while the two Quake fireballs are not; The Original fills the screen. Measured: TF2's right hand 10 units behind the grip, The Original's about 4 above it, Quake's left hand 8 short of the front handle.
+
+**Change.** RM_Launcher (cl_carry.qc) has each mesh's two handles, measured on the vertices, the place of the rear one from the shoulders and the chest's turn (TF2 40 degrees with the tube on the shoulder, Quake 55). RM_Grip puts the middle of each glove, not the wrist, on its handle; RM_ShowProp seats the mesh by the same numbers. `rl_v_rock2.md5`'s `frames` splits the remaster's md5anim into 7 single-pose frames, so moving the time inside frame 0 did nothing: it now steps frames as Quake's does. The Original is drawn at 0.62, a little farther out.
+
+Engine: Mod_PlayerSkinFilter leaves TF2's four launcher and rocket models at Source's filtering. Mod_LoadSpriteFrame gives `progs/wos_rl/` sprites the same filter as the launchers (r_model_nearest), so both Quake fireballs are point sampled. `rl_demo orbit P Y` (developer 1) turns the third-person camera for shots.
+
+**Verified.** Linux client, OpenGL and Vulkan, all four looks. With a temporary print of the solved bones, the middle of each glove was 0.00 units from its handle in ten poses (level, 40 and 80 degrees up and down, turned, crouched, running, in the air, firing) for Quake, TF2 and The Original; the remaster holds Quake's mesh. Shots before and after: the remaster's launcher widens and flames when fired, The Original's fins went from 29% to 18% of the screen's width, both fireballs have hard pixels, TF2's skins do not. Builds with GCC 10 (Debian 11).
+
+**Residuals.** Other players' bodies use the same code but were not looked at. Not run on Windows. The sparks of Quake's explosion are round discs of the particle script and were left alone.
+
 ## Patch 2697 — AMD FSR 3.1 on Vulkan, and FSR 4 through AMD's DLLs (client engine, menu and client QC)
 
 **Problem.** Lex: "3.1 and 4 if possible for people who can use it." The only temporal upscaler was DLSS, which needs an RTX card and files the player installs. Everyone else had FSR 1, which only sharpens the frame it is given.

@@ -4889,10 +4889,21 @@ static int Mod_CountSkinFiles(model_t *mod)
 // other nearest samplers (palettes, UI, depth). Keep colour layers in step.
 unsigned int Mod_PlayerSkinFilter(const model_t *mod)
 {
+	static const char *const smooth[] = {
+		"models/weapons/v_models/v_rocketlauncher_soldier.mdl",
+		"models/weapons/w_models/w_rocketlauncher.mdl",
+		"models/weapons/w_models/w_rocket.mdl",
+		"models/weapons/c_models/c_bet_rocketlauncher/c_bet_rocketlauncher.mdl",
+	};
+	size_t i;
 	if (!Q_strcasecmp(mod->name, "models/ragman/ragman.iqm") ||
 		!Q_strcasecmp(mod->name, "models/wos_quake/avatar.md5") ||
 		!Q_strcasecmp(mod->name, "models/wos_quake/crash.md5"))
 		return mod_quake_nearest.ival ? IF_NEAREST | (qrenderer == QR_VULKAN ? IF_POINTMIP : 0) : 0;
+	//FTESurf Patch 2698 (Lex): TF2's launchers and their rocket keep Source's own filtering; Quake's stay point sampled.
+	for (i = 0; i < countof(smooth); i++)
+		if (!Q_strcasecmp(mod->name, smooth[i]))
+			return 0;
 	return mod_model_nearest.ival ? IF_NEAREST : 0;
 }
 

@@ -8142,6 +8142,7 @@ void Mod_LoadSpriteShaders(model_t *spr)
 }
 
 #ifdef SPRMODELS
+unsigned int Mod_PlayerSkinFilter(const model_t *mod);	//com_mesh.c
 /*
 =================
 Mod_LoadSpriteFrame
@@ -8200,7 +8201,8 @@ static void * Mod_LoadSpriteFrame (model_t *mod, void *pin, void *pend, mspritef
 		Q_snprintfz(name, sizeof(name), "%s_%i.tga", mod->name, framenum);
 	else
 		Q_snprintfz(name, sizeof(name), "%s_%i_%i.tga", mod->name, framenum, subframe);
-	pspriteframe->image = Image_GetTexture(name, "sprites", IF_NOMIPMAP|IF_NOGAMMA|IF_CLAMP|IF_PREMULTIPLYALPHA, dataptr, palette, width, height, lowresfmt);
+	//FTESurf Patch 2698 (Lex): the rocket launcher's two Quake fireballs (fs_rocket_mount) are point sampled, as its models are.
+	pspriteframe->image = Image_GetTexture(name, "sprites", IF_NOMIPMAP|(!strncmp(mod->name, "progs/wos_rl/", 13)?Mod_PlayerSkinFilter(mod):0)|IF_NOGAMMA|IF_CLAMP|IF_PREMULTIPLYALPHA, dataptr, palette, width, height, lowresfmt);
 
 	return (void *)((qbyte *)(pinframe+1) + size);
 }
