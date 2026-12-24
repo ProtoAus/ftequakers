@@ -5473,10 +5473,10 @@ static int VKBE_WarmSourceMaterial(const shader_t *s, unsigned int target, unsig
 		if (strstr(p->name, "#VERTEXCOL") && !(add & SBITS_MISC_NODEPTHTEST))
 			queued += VKBE_WarmSourcePipeline(p, flags, add | SBITS_MISC_NODEPTHTEST, perm, target, true);
 	}
-	// FTESurf Patch 2564: foliage cards and tinted props also fade without VC or a
-	// colour stream, including in water. P2637: fog is not an extra texture on a
-	// masked card. Keep it for the fade, without multiplying bump/env variants.
-	if (((prop && !perm) || (unlit && p->sourcecutoutcoverage && !(perm & ~PERMUTATION_FOG))) &&
+	// P2669: a fogged, unbaked prop can fade in a water capture too. The
+	// spare plain-fade pass covers only the main target. As for masked cards,
+	// keep fog on the fade without multiplying bump/env texture variants.
+	if ((prop || (unlit && p->sourcecutoutcoverage)) && !(perm & ~PERMUTATION_FOG) &&
 		(bits & SBITS_MISC_DEPTHWRITE) && !(bits & SBITS_BLEND_BITS))
 	{
 		unsigned int fade = (bits & ~(SBITS_MISC_DEPTHWRITE | SBITS_ATEST_BITS)) |

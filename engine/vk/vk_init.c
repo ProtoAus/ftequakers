@@ -4957,16 +4957,14 @@ static void VK_R_RenderView_Window(void)
 		// Like GL, apply user display gamma after the authored colour grade.
 		if (r_refdef.flags & RDF_SCENEGAMMA)
 		{
-			shader_t *s = R_RegisterShader("fte_scenegamma", 0,
-				"{\n"
-					"program ftesurf_scenegamma\n"
-					"affine\n"
-					"{\n"
-						"map $sourcecolour\n"
-						"nodepthtest\n"
-					"}\n"
-				"}\n"
-				);
+			// A cvar specialisation marks r_dither CVAR_SHADERSYSTEM and a
+			// toggle then reloads every world program. Only this pass needs
+			// the value. Cache both static programs under distinct materials.
+#define VK_SCENE_GAMMA(arg) "{\nprogram ftesurf_scenegamma" arg "\naffine\n{\nmap $sourcecolour\nnodepthtest\n}\n}\n"
+			shader_t *s = r_dither.value > 0 ?
+				R_RegisterShader("fte_scenegamma_dither", 0, VK_SCENE_GAMMA("#DITHER")) :
+				R_RegisterShader("fte_scenegamma", 0, VK_SCENE_GAMMA(""));
+#undef VK_SCENE_GAMMA
 
 			r_refdef.flags &= ~RDF_SCENEGAMMA;
 			vk.sourcecolour = &rt->q_colour;

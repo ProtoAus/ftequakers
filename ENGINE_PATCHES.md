@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2681 — No compile stalls on a map's first visit in Vulkan
+
+**Problem.** The first visit to bhop_canals in Vulkan still compiled one shader pipeline in the middle of play. Fading props were prepared without fog, because fog was counted as an extra texture, so the first fogged fade in water had to be built on the spot. Changing `r_dither` also rebuilt every world shader, although only the last brightness pass reads it.
+
+**Change.** Prepare the fogged fade of every plain prop, for the main view and for water. The scene brightness pass now has one fixed program with dither and one without, instead of a program that depends on the setting. Vulkan only.
+
+**Verified.** bhop_canals 143-152 s in Linux Vulkan (RTX 2080 SUPER, 4x MSAA) with empty engine and driver caches, one run each: compiles during play 1 (16.8 ms) -> 0. From a dither switch through that stretch: 101 -> 56; the ones checked among the rest belong to the other scene picture format, which is not prepared ahead. Seven surf_beginner pictures with dither on and off at two gamma levels differ from the previous build only as much as two pictures of the same build do. Frame times were not recorded for this build. Eight Vulkan unit tests pass. Win64 client cross-built, not run.
+
 ## Patch 2680 — An even grain across the Christmas snow
 
 **Problem.** After Patch 2678 the snow was sharp underfoot and sharp far away, with a soft band between: the 0.1875-unit crystals had faded before the 0.75-unit grain was strong enough to replace them.
