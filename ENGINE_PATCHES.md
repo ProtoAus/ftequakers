@@ -1,5 +1,15 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2693 — NVIDIA Smooth Motion as a setting (Vulkan on Linux; client engine + menu and client QC)
+
+**Problem.** The NVIDIA driver can show a generated frame between two real ones on an RTX 40 or newer, but on Linux only through a launch option (NVPRESENT_ENABLE_SMOOTH_MOTION=1), which nobody finds.
+
+**Change.** vk/vk_smoothmotion.inc: `vk_smooth_motion` (0, archived) puts that variable into the environment just before vkCreateInstance, where the Vulkan loader reads it to add the driver's own layer, VK_LAYER_NV_present, and takes it out again when turned off. So a change waits for vid_restart. A variable the player set is left alone. `vk_smooth_motion_status` (read only) says why it can't run (card older than RTX 40, by PCI id; driver without the layer), that a restart is due, or that the driver loaded it. Settings > Graphics and the X panel show it as Smooth Motion with Restart video on the same row. Linux only: Windows has this switch in the NVIDIA app, so the row is not there.
+
+**Verified.** Linux Vulkan client on driver 620.85.02. In a test build that accepts any NVIDIA card, turning it on and restarting video loaded libnvidia-present, turning it off and restarting did not, and both settings screens showed each state. The real build on an RTX 2080 SUPER says it needs an RTX 40 and does not offer the restart.
+
+**Residuals.** No RTX 40 or 50 here: the generated frames themselves, their pacing and the added lag have not been seen. "Loaded by the NVIDIA driver" is as much as the engine can know.
+
 ## Patch 2691 — A controller in a map's windows and in spectate; spectate clicks (client QC only)
 
 **Problem.** The windows a map opens over itself (HUD editor, key panel, results, board, replay) take a mouse, and spectate swallowed the sticks. Testing that found an older fault: Mouse 1 and 2 turn by default, and Spec_InputEvent dropped every turn key before it looked for a click, so with default binds a real mouse could not change the watched player either (0.2.9 too).

@@ -20,6 +20,7 @@ static cvar_t vk_dlss_nr = CVARFD("vk_dlss_nr", "0", CVAR_ARCHIVE, "Experimental
 static cvar_t vk_dlss_status = CVARFD("vk_dlss_status", "", CVAR_NOSET|CVAR_NOSAVE, "Vulkan DLSS SR availability or last world view status.");
 static cvar_t vk_dlss_nr_status = CVARFD("vk_dlss_nr_status", "", CVAR_NOSET|CVAR_NOSAVE, "Vulkan DLSS NR availability or last world view status.");
 #include "vk_lowlatency.inc"
+#include "vk_smoothmotion.inc"
 static cvar_t vk_motion_preview = CVARD("vk_motion_preview", "0", "Preview camera-only motion vectors in the Vulkan main view. Native scale and no MSAA. 2 also logs history resets. Does not enable DLSS.");
 /*FTESurf Patch 2169: the three Source paths GL always draws, on.  Off, a Source map with HDR lighting stayed at exposure 1
   where GL meters it (surf_dragonfall's floor 38 against GL's 51; 51 with this on; MSAA, bloom and r_dither each off still
@@ -105,6 +106,10 @@ void VK_RegisterVulkanCvars(void)
 	Cmd_AddCommandD("+dlss_compare", VK_DLSS_Compare_f, "Hold to view the scene without Neural Rendering. SR stays on; NR keeps running for instant comparison, not benchmarking.");
 	Cmd_AddCommandD("-dlss_compare", VK_DLSS_Compare_f, "Release to see Neural Rendering again.");
 	Cvar_Register (&vk_reflex, VKRENDEREROPTIONS);	//FTESurf Patch 2656
+#ifdef VK_SMOOTHMOTION
+	Cvar_Register (&vk_smooth_motion, VKRENDEREROPTIONS);	//FTESurf Patch 2693
+	Cvar_Register (&vk_smooth_motion_status, VKRENDEREROPTIONS);
+#endif
 #ifdef VKLAT_REFLEX
 	Cvar_Register (&vk_nv_low_latency2, VKRENDEREROPTIONS);
 #endif
@@ -7061,6 +7066,9 @@ qboolean VK_CreateInstance(vrsetup_t *info, char *vrexts, void *result)
 		*vrexts++ = 0;
 	}
 
+#ifdef VK_SMOOTHMOTION
+	VK_SmoothMotion_Request();
+#endif
 	err = vkCreateInstance(&inst_info, vkallocationcb, &vk.instance);
 	if (err == VK_ERROR_LAYER_NOT_PRESENT && inst_info.enabledLayerCount>0 && !strcmp(inst_info.ppEnabledLayerNames[inst_info.enabledLayerCount-1], "VK_LAYER_KHRONOS_validation"))
 	{	//if we can't do debugging then just try to create a context without it.
@@ -7576,6 +7584,9 @@ qboolean VK_Init(rendererstate_t *info, const char *const*sysextnames, unsigned 
 					vk_nvidia_wayland = true;
 #endif
 
+#ifdef VK_SMOOTHMOTION
+		VK_SmoothMotion_Device(props.properties.vendorID, props.properties.deviceID);
+#endif
 		vk.apiversion = props.properties.apiVersion;
 		if (vk.apiversion > app.apiVersion)
 			vk.apiversion = app.apiVersion;	//cap it to the instance version...
