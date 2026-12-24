@@ -41,6 +41,69 @@ vec3 SnowNoiseD(vec2 p)
 	return vec3(a + (b - a) * u.x + (c - a) * u.y + k * u.x * u.y, du * vec2(b - a + k * u.y, c - a + k * u.x));
 }
 
+// P2678: powder value and analytic slope. Mix the four lattice corners together
+// in one vector. Binary fractions keep shared corner coordinates identical;
+// no extra texture, per-frame seed or view-dependent phase.
+vec3 snow_powder(vec2 p)
+{
+	vec2 i = floor(p), f = fract(p);
+	vec4 v = fract(vec4(i, i + 1.0) * (vec4(191.0, 281.0, 191.0, 281.0) / 1024.0));
+	vec4 x = v.xzxz, y = v.yyww;
+	vec4 h = fract((x * x + y) * (y * y + x) * 251.0);
+	vec2 u = f * f * (3.0 - 2.0 * f), du = 6.0 * f * (1.0 - f);
+	vec2 b = h.yz - h.x;
+	float k = (h.w - h.z) - b.x;
+	return vec3((h.x - 0.5) + dot(b, u) + k * u.x * u.y, du * (b + k * u.yx));
+}
+// P2678: procedural mip rolloff. Foot is the RMS projected pixel width on
+// the snow, not distance to the camera. Slope needs a wider filter than
+// value noise. Each band reaches zero smoothly before we skip its work.
+vec3 snow_detail(vec2 xy, vec2 p, float big, float mid, float fine, float foot)
+{
+	float grain = snow_powder(p * 0.2).x * (1.0 - smoothstep(0.0, 5.0 * 0.65, foot));
+	vec3 c = vec3(0.91, 0.93, 0.97) * (0.95 + 0.14 * (big - 0.5) + 0.06 * (fine - 0.5) + 0.08 * grain);
+	float r9 = 1.0 - smoothstep(0.0, 9.0 * 0.42, foot);
+	if (r9 > 0.0)
+	{
+		// P2531/P2633: keep the original broad drifts, relief and wind.
+		vec2 q = xy * (1.0/9.0);
+		vec3 hd = SnowNoiseD(q);
+		float r2 = 1.0 - smoothstep(0.0, 2.25 * 0.42, foot);
+		if (r2 > 0.0)
+		{
+			mat2 turn = mat2(0.8, 0.6, -0.6, 0.8);
+			vec3 h4 = snow_powder(turn * q * 4.0 + 7.31);
+			hd += vec3(h4.x, 4.0 * (h4.yz * turn)) * (0.14 * r2);
+		}
+		// One more quarter-cell octave. Rotate its slope back into world space.
+		vec2 scatter = vec2(0.0);
+		float r16 = 1.0 - smoothstep(0.0, 0.5625 * 0.42, foot);
+		if (r16 > 0.0)
+		{
+			mat2 turn = mat2(12.0, -5.0, 5.0, 12.0) * (1.0/13.0);
+			vec3 h16 = snow_powder(turn * xy * (16.0/9.0) + 17.3);
+			hd.yz += (h16.yz * turn) * (0.52 * r16);
+			scatter = h16.yz * 0.26;	// unfiltered: the crystal positions must not move with the eye
+		}
+		float relief = dot(hd.yz, vec2(0.14, 0.1));
+		float wind = sin(fract(dot(xy, vec2(0.6, 0.8)) * (1.0/14.0)) * 6.2831853 + mid * 9.0 + big * 4.0);
+		float g = snow_powder(xy * (1.0/3.0)).x * 0.07 * (1.0 - smoothstep(0.0, 3.0 * 0.65, foot));
+		float r1 = 1.0 - smoothstep(0.0, 0.75 * 0.65, foot);
+		if (r1 > 0.0)
+			g += snow_powder(mat2(0.6, -0.8, 0.8, 0.6) * xy * (4.0/3.0) + 3.17).x * (0.065 * r1);
+		float dust = 1.0 - smoothstep(0.0, 0.1875 * 0.70, foot);
+		if (dust > 0.0)
+		{
+			float ice = snow_powder(mat2(0.28, 0.96, -0.96, 0.28) * xy * (16.0/3.0) + 5.76 + scatter).x;
+			// Bright tips, softer troughs; compensate the mean of the squared noise.
+			g += (ice * (0.24 + 0.22 * ice) - 0.010) * dust;
+		}
+		c *= 1.0 + (relief * 0.6 + wind * 0.025 + (hd.x - 0.5) * 0.05) * r9 + g;
+		c *= vec3(1.0) - vec3(0.03, 0.015, 0.0) * clamp(-relief * 6.0, 0.0, 1.0) * r9;
+	}
+	return c;
+}
+
 // Called before any cutout discard. Derivatives belong to uniform control flow.
 vec4 SourceFloorSnow()
 {
@@ -61,40 +124,12 @@ vec4 SourceFloorSnow()
 	k *= clamp((big * 0.55 + mid * 0.3 + fine * 0.15 + a - 1.0) * 5.0 + a, 0.0, 1.0);
 	vec3 eye = (m_model * vec4(e_eyepos, 1.0)).xyz - wp;
 	float d = length(eye);
-	float grain = (SnowNoise(p * 0.2) - 0.5) * (1.0 - smoothstep(256.0, 768.0, d));
-	vec3 albedo = vec3(0.91, 0.93, 0.97) * (0.95 + 0.14 * (big - 0.5) + 0.06 * (fine - 0.5) + 0.08 * grain);
-	// P2531: close-range detail, as GL's snow_cover: 9-unit drifts lit from one side, wind ripples and a 3-unit
-	// grain, faded by the world units a pixel covers. The ripple's phase is wrapped first: sin() of a world
-	// position (~5000 rad) drew hard-edged bands on NVIDIA.
-	float foot = max(length(jx), length(jy));
-	float r9 = 1.0 - smoothstep(1.0, 2.5, foot);
-	if (r9 > 0.0)
-	{
-		vec2 q = wp.xy * (1.0/9.0);	//no height shift: planks a unit apart would seam
-		vec3 hd = SnowNoiseD(q);
-		// Patch 2633: 4x the resolution, as GL's snow_cover: quarter-cell octaves in the relief (2.25 units)
-		// and the grain (0.75), turned off both grids, faded out before their cells shrink to a few pixels.
-		float r2 = 1.0 - smoothstep(0.22, 0.55, foot);
-		if (r2 > 0.0)
-		{
-			vec3 h4 = SnowNoiseD(vec2(q.x * 0.8 - q.y * 0.6, q.x * 0.6 + q.y * 0.8) * 4.0 + 7.31);
-			hd += vec3(h4.x - 0.5, 4.0 * vec2(h4.y * 0.8 + h4.z * 0.6, h4.z * 0.8 - h4.y * 0.6)) * (0.14 * r2);
-		}
-		float h = hd.x;
-		float lit = dot(hd.yz, vec2(0.14, 0.1));	// the slope along one side's light (0.2 units of the cell)
-		float wind = sin(fract(dot(wp.xy, vec2(0.6, 0.8)) * (1.0/14.0)) * 6.2831853 + mid * 9.0 + big * 4.0);
-		float r3 = 1.0 - smoothstep(0.35, 0.8, foot);
-		float g3 = (SnowNoise(wp.xy * (1.0/3.0)) - 0.5) * 0.07 * r3;
-		float r1 = 1.0 - smoothstep(0.12, 0.27, foot);
-		if (r1 > 0.0)
-			g3 += (SnowNoise(vec2(wp.x * 0.6 + wp.y * 0.8, wp.y * 0.6 - wp.x * 0.8) * (4.0/3.0) + 3.17) - 0.5) * 0.05 * r1;
-		albedo *= 1.0 + (lit * 0.6 + wind * 0.025 + (h - 0.5) * 0.05) * r9 + g3;
-		albedo *= vec3(1.0) - vec3(0.03, 0.015, 0.0) * clamp(-lit * 6.0, 0.0, 1.0) * r9;
-	}
+	float foot = sqrt(0.5 * (dot(jx, jx) + dot(jy, jy)));
+	vec3 albedo = snow_detail(wp.xy, p, big, mid, fine, foot);
 
 	// Subpixel crystals fade before their projected footprint starts aliasing.
 	float det = jx.x * jy.y - jx.y * jy.x;
-	float fade = (1.0 - smoothstep(384.0, 896.0, d)) * (1.0 - smoothstep(0.3, 0.6, max(length(jx), length(jy))));
+	float fade = (1.0 - smoothstep(384.0, 896.0, d)) * (1.0 - smoothstep(0.12, 0.6, foot));
 	if (k > 0.0 && fade > 0.0 && abs(det) > 1e-6)
 	{
 		vec2 grid = floor(wp.xy * (1.0/3.0));

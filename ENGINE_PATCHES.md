@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2678 — Finer Christmas floor snow and a smoother fade
+
+**Problem.** The snow still looked soft underfoot, with a visible change in grain looking along a floor. It is procedural, not a mipmapped albedo image.
+
+**Change.** Keep the large drifts. Add 0.5625-unit relief and 0.1875-unit powder to floors and deep snow. Mix four corners together, scatter the crystals using the unfiltered slope and fade each band over its projected pixel footprint. Take derivatives before cutout discards. No new textures, passes or changes to the footprint data.
+
+**Verified.** Linux GL/Vulkan, normal and deep snow at four pitches; snow-off control crops unchanged. EGL sweep: largest step 1/255 per 1/256 octave. Two 1080p test pairs per API: close-up mean frame cost rose 0.01–0.05 ms. Nine Vulkan programs validated. Win64 client and HL2 cross-built, not run. Motion at speed still needs a human check.
+
 ## Patch 2677 — Select the mounted avatar without a helper config
 
 **Problem.** `quake on` depended on a helper config in the player package. The KSF demo shortcuts referenced sample clips not included in the game. Voice artwork was filed with thumbnails, and successful ramp wear downloads left a duplicate temporary file.
