@@ -1,5 +1,9 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2683 — The engine of 0.2.8
+
+Patch 2398 on top of Patch 2681, with no other source change. The number is only the pin: it tells this build from the Patch 2681 one.
+
 ## Patch 2398 — Two quit crashes; the admin Review tab and its token (client, menu and client QC)
 
 **Problem.** Quitting sometimes ended in SIGSEGV: `Sys_LockConditional` from `COM_WorkerThread`. At quit R_ShutdownRenderer's filesystem flush recreates the loader threads, and their conditions were destroyed moments later while a late thread was still starting. A second quit crash shows in headless rigs: EGL_UnloadLibrary unmapped Mesa while an llvmpipe thread still ran. Separately, Lex (17 Dec) asked to work the anti-cheat review queue from inside the game, and `uri_get` cannot send a credential that QC must not see.
@@ -14,7 +18,7 @@
 - Menu `m_review.qc`: a REVIEW tab while a token is set. It lists the queue with its reasons and marker times, downloads one copy, checks it against the server's sha256, opens its map locally paused at the marker (cl_watch.qc `Watch_ReviewPending`), and sends Approve or Reject after a mouse confirm with the listed filing stamp and digest. None of it runs on a remote server or a demo. A request with no answer is given up after 30 s (a download after 240).
 - surfd's half (`/admin/api/game/*`, the website's token card) has been live since 16 Dec.
 
-**Verified.** On top of patch-2672, headless rigs with synthetic runs only.
+**Verified.** Headless rigs with synthetic runs only, on top of patch-2681 (the loader-thread harness on patch-2672).
 - Loader threads: the code of common.c in a harness with a start delay of up to 12 ms: patch-2663 crashed in 60 of 60 quits; this in 0 of 100, and 0 of 100 in each of seven other arms (no delay, work after the destroy, relock, another thread's posts), and 0 of 160 under ASan.
 - Client quits (llvmpipe): the released 0.2.7 Linux client ended in SIGSEGV 27 of 27 times, all but two of them in the EGL unload; this 0 of 40, from the menu and from a map.
 - Review tab against a loopback copy of today's live surfd code: test menu 33/33, shipping menu 19/19 (console and ui_key lines can't download, open or decide). A server that never answers: 13/13, the tab is usable again after 30 s. The token is in no client log, console history or server log.
