@@ -4,7 +4,7 @@ World of Surf has two independent experimental Vulkan effects: **DLSS SR** (upsc
 
 ## Where do I get the files?
 
-**CachyOS / Linux x86-64:** [set up native DLSS](#native-linux-setup). Use the Linux game, not Proton, for DLAA and Super Resolution. No Windows PC, full engine checkout or NVIDIA developer account needed.
+**CachyOS / Linux x86-64:** [set up native DLSS](#native-linux-setup) for DLAA and Super Resolution in the Linux game. For Neural Rendering there is [one command](#neural-rendering-on-linux-proton) that sets up the Windows game under Proton. No Windows PC, full engine checkout or NVIDIA developer account needed.
 
 **Windows x64:** try the [guided setup](#guided-setup-windows-x64) first. For manual installation use **Settings → Graphics → Get DLSS files** or the links below. The runtime buttons ask for confirmation before opening a download in your browser. The game never runs an installer.
 
@@ -34,7 +34,21 @@ You don't need a copy of another game. You can use either effect independently. 
 
 If you already downloaded the Linux runtime, add `--runtime ~/Downloads/libnvidia-ngx-dlss.so.310.9.16`. Use `--check` to check local files without downloading. This checks the companion against its local build receipt, not against an NVIDIA signature. The installer refuses different files. To undo a fresh install, close the game and remove only the files it added under `dlss/`: `fte-ngx-sr.so`, `fte-ngx-sr.so.sha256`, `libnvidia-ngx-dlss.so.310.9.16` and `LICENSE-DLSS.txt`.
 
-**What about Neural Rendering on an RTX 50 series?** The NVIDIA NR package linked here contains a Windows DLL, not a Linux runtime. The native client cannot load that DLL, and the Windows build of World of Surf 0.2.7 does not have the NR pass either. A newer Windows client plus the Windows companion and runtime under Proton is experimental, not a verified installation path. Keep your native install separate.
+## Neural Rendering on Linux (Proton)
+
+NVIDIA ships DLSS 5 Neural Rendering as a Windows DLL only, so the Linux game can't use it. [setup-proton-nr.py](setup-proton-nr.py) sets up the Windows game under Proton instead, in a folder of its own. **Experimental:** the game, the companion and DLSS SR are tested this way on an RTX 2080 SUPER, but Neural Rendering itself still needs a report from a card that supports it (RTX 50 series).
+
+```sh
+curl -fLO https://raw.githubusercontent.com/ProtoAus/ftequakers/main/tools/dlss/setup-proton-nr.py && python3 -I setup-proton-nr.py
+```
+
+1. Run it as yourself, **without sudo**. On CachyOS or Arch it offers to install the packages it lacks (`umu-launcher`, `clang`, `lld`, `mingw-w64-crt`, `mingw-w64-headers`, `7zip`).
+2. It lists the downloads (about 450 MiB from World of Surf and NVIDIA), asks once, checks each file's SHA-256 and compiles the companion on your PC. Everything goes into `~/Games/WorldofSurf-NR`; add another folder to the command to change that.
+3. Start **World of Surf (Neural Rendering)** from your app menu. It starts on Vulkan with anti-aliasing off and Neural Rendering on Subtle. Change it in **Settings → Graphics**, where the line under **DLSS 5 NR** says **Active** or why not.
+
+Your Steam libraries are found by themselves, so Counter-Strike: Source and Half-Life 2 textures work. The menu entry also updates the game when a new version is out. Settings, saves and sign-in are separate from your Linux install, which stays as it is. Run the script again to repair it, or with `--check` to only look. To remove it, delete the folder and `~/.local/share/applications/worldofsurf-nr.desktop`.
+
+If it doesn't start or stays off, `proton.log` in that folder and `game/ftesurf/logs/qconsole.log` have the reason (look for `[DLSS NR]`).
 
 ## Guided setup (Windows x64)
 
