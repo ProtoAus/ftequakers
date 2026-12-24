@@ -27,7 +27,7 @@ typedef bool qboolean;
 typedef struct {
     struct vbsp_srcsample *srcsamples;
     unsigned src_hits, src_misses, src_bad;
-    int wl_suppress, wl_trace_model;
+    int wl_suppress, wl_trace_model, srcwide;
 } vbspinfo_t;
 struct model_s { vbspinfo_t *meshinfo; int submodelof, map; };
 typedef struct { int ival; } cvar_t;
@@ -50,7 +50,7 @@ static qboolean VBSP_LightPointSourceEx(struct model_s *m, const vec3_t point, q
 }
 '''
 checks = r'''
-static struct vbsp_srcsample slots[2][VBSP_SRC_SAMPLES];
+static struct vbsp_srcsample slots[2][VBSP_SRC_WIDE];
 static vbspinfo_t maps[2];
 static struct model_s model;
 static vec3_t p;
@@ -96,6 +96,29 @@ int main(void)
         p[0]=40000+(i%13); p[1]=i; p[2]=-(i%19);
         check(-1);
     }
+    for (int i=VBSP_SRC_SAMPLES;i<VBSP_SRC_WIDE;i++) assert(!slots[1][i].flags);
+    // Fill one wide probe chain across the end of the array. Invalidate its head
+    // in compare mode, check through the hole, reuse the hole, then overflow.
+    maps[1].srcwide=1;
+    memset(slots[1],0,sizeof(slots[1]));
+    float keys[10]; int found=0;
+    p[1]=p[2]=0;
+    for (unsigned i=0;found<10;i++) {
+        assert(i<1000000);
+        unsigned h=0;
+        p[0]=(float)i;
+        for(int a=0;a<3;a++) {
+            unsigned bits; memcpy(&bits,p+a,sizeof(bits)); h=(h^bits)*16777619u;
+        }
+        if (((h^(h>>16)) & (VBSP_SRC_WIDE-1))==VBSP_SRC_WIDE-1) keys[found++]=p[0];
+    }
+    for(int i=0;i<8;i++) {p[0]=keys[i]; check(1);}
+    for(int i=0;i<8;i++) {p[0]=keys[i]; check(0);}
+    p[0]=keys[0]; cv[0].ival=2; fail=1; check(1); fail=0; cv[0].ival=1;
+    p[0]=keys[7]; check(0); p[0]=keys[8]; check(1); check(0);
+    p[0]=keys[9]; check(1); check(0); p[0]=keys[8]; check(1);
+    p[0]=keys[6]; check(0); nosun=false; check(1); check(0);
+    for (int i=0;i<12000;i++) {p[0]=i; check(-1);check(0);}
     printf("PASS: %d point, mode, map, failure, collision and stale-result checks\n", checks);
 }
 '''

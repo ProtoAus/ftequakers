@@ -630,6 +630,12 @@ void CL_MakeActive(char *gamename)
 		GLBE_CaptureTargets_MapActive();
 	}
 #endif
+#if defined(GLQUAKE) || defined(VKQUAKE)
+	{
+		void R_WarmSourceModelLights(void);
+		R_WarmSourceModelLights();
+	}
+#endif
 #ifdef CSQC_DAT
 	SCR_LoadTimesStage("qc collector buffers");	//FTESurf Patch 1451: their pages here, not in the first collection
 	CSQC_PrewarmGC();

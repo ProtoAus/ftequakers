@@ -377,6 +377,7 @@ cvar_t r_fb_bmodels							= CVARAFD("r_fb_bmodels", "1",
 cvar_t r_fb_models							= CVARAFD  ("r_fb_models", "1",
 													"gl_fb_models", CVAR_SEMICHEAT, "Enables the use of lumas on models. Note that if ruleset_allow_fbmodels is enabled, then all models are unconditionally fullbright in deathmatch, because cheaters would set up their models like that anyway, hurrah for beating them at their own game. QuakeWorld players suck.");
 cvar_t gl_overbright_models					= CVARFD("gl_overbright_models", "0", CVAR_SEMICHEAT|CVAR_ARCHIVE, "Doubles the brightness of models, to match QuakeSpasm's misfeature of the same name.");
+cvar_t r_srclight_warm = CVARFD("r_srclight_warm", "1", CVAR_NOSAVE|CVAR_NOTFROMSERVER, "Light the props of a dense Source map while it loads instead of when they first come into view. Same lighting, fewer hitches. From the next map: 0 off, 1 on (up to about 0.15 s of loading), 2 only the larger lighting cache.");
 cvar_t r_srclight						= CVARD ("r_srclight", "1", "Lights Source models the way Source does, from nearby lights. 0 simpler lighting, 1 Source style.");
 cvar_t r_modellight_moverate				= CVARD ("r_modellight_moverate", "1", "How many times a second moving models on Source maps re-check the light on them. Lower is faster. 0 every frame.");
 cvar_t r_viewmodel_lightrate				= CVARFD("r_viewmodel_lightrate", "60", CVAR_ARCHIVE, "How many times a second your held weapon re-checks the light on it. Lower is faster. 0 every frame.");
@@ -2173,6 +2174,7 @@ void Renderer_Init(void)
 	Cvar_Register (&r_viewmodel_maxlight, GRAPHICALNICETIES);
 	Cvar_Register (&r_viewmodel_lightrate, GRAPHICALNICETIES);	//FTESurf Patch 1280
 	Cvar_Register (&r_modellight_moverate, GRAPHICALNICETIES);	//FTESurf Patch 1398
+	Cvar_Register (&r_srclight_warm, GRAPHICALNICETIES);
 	Cvar_Register (&r_srclight, GRAPHICALNICETIES);	//FTESurf Patch 1919
 	Cvar_Register (&r_modellight_fallback, GRAPHICALNICETIES);
 	Cvar_Register (&r_modellight_bilinear, GRAPHICALNICETIES);

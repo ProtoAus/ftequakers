@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2669 — Light a map's props while it loads, and faster animation on the CPU
+
+**Problem.** On dense Source maps, groups of props sent as normal entities were lit the first time they came into view: 7 to 15 ms frames at the same places on every run (bhop_canals 32, 57 and 100 s). Animated models moved their vertices one number at a time on the CPU.
+
+**Change.** `r_srclight_warm` (default 1): on maps with 128 or more lights, take the exact lighting sample of every such prop at the end of loading, up to 1536 props and about 150 ms. The HL2 plugin keeps 2048 exact samples instead of 128 there (+690 KiB). A sample is reused only for the identical point and flags; anything else is computed as before. `r_pose_simd` (default 1): SSE2 for the CPU mesh builder and Vulkan's animated shadow casters, with byte-identical output. Client only. Engine and plugin ship together; either one alone just skips the warm-up.
+
+**Verified.** bhop_canals replay on Linux (RTX 2080 SUPER, 360 fps cap), the three hitch spots and an animation stretch, both settings together, four runs off and three on in OpenGL, three and three in Vulkan, in balanced order, on the same code over Patch 2663. Median worst frame at the three spots: OpenGL 12.1/7.9/9.4 -> 9.1/5.3/6.1 ms, Vulkan 9.5/7.7/7.7 -> 5.6/4.6/5.1 ms. 0.1% low 107 -> 124 and 130 -> 140 fps, average 308 -> 325 and 341 -> 350. Main-thread instructions in the 32 s OpenGL frame, three runs off and four on: 82-104 -> 54-59 million. One OpenGL run with it on, and one earlier, still had a longer frame there, 15.4 and 27.5 ms; the four later runs did not repeat it, cause unknown. Warm-up: canals 64-111 ms, surf_mesa_revo 11 ms, surf_undergrowth 0. `hl2_lt_srcmemo 2` recomputed the reused lights: 0 differed. Pictures on and off differ only in an animated character, less than two runs with the same settings. Pose kernels byte-identical to the old code; GCC and Clang ASan/UBSan. Win64 client and HL2 plugin cross-built, not run.
+
 ## Patch 2678 — Finer Christmas floor snow and a smoother fade
 
 **Problem.** The snow still looked soft underfoot, with a visible change in grain looking along a floor. It is procedural, not a mipmapped albedo image.

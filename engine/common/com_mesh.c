@@ -2,6 +2,10 @@
 
 #include "com_bih.h"
 #include "com_mesh.h"
+#include "pose_rigid.h"
+#ifdef FTE_POSE_SIMD
+cvar_t r_pose_simd = CVARFD("r_pose_simd", "1", CVAR_NOTFROMSERVER, "Move animated models' vertices four numbers at a time on the CPU. The result is identical. 0 one at a time, 1 on.");
+#endif
 
 #ifdef __F16C__
 #ifdef _MSC_VER
@@ -508,6 +512,14 @@ static void Alias_TransformVerticies_VNST(const float *bonepose, int vertcount, 
 	int i, j;
 	const float *matrix, *matrix1;
 	float mat[12];
+#ifdef FTE_POSE_SIMD
+	if (r_pose_simd.ival && sizeof(vecV_t) == 4*sizeof(float))
+	{
+		Pose_Transform(bonepose, vertcount, bidx, weights, xyzin, xyzout,
+			normin, normout, sdirin, sdirout, tdirin, tdirout);
+		return;
+	}
+#endif
 	for (i = 0; i < vertcount; i++, bidx+=4, weights+=4)
 	{
 		matrix = &bonepose[12*bidx[0]];
@@ -12067,6 +12079,9 @@ static qboolean QDECL Mod_LoadObjModel(model_t *mod, void *buffer, size_t fsize)
 
 void Alias_Register(void)
 {
+#ifdef FTE_POSE_SIMD
+	Cvar_Register(&r_pose_simd, NULL);
+#endif
 	Cvar_Register(&r_skel_spinebend, NULL);	//nettest Patch 36
 	Cvar_Register(&r_skel_blendnormalize, NULL);	//nettest warp fix (IQM frame-blend renormalize)
 	Cvar_Register(&r_showragdoll, NULL);	//nettest ragdoll debug draw toggle

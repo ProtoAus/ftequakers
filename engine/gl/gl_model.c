@@ -1551,7 +1551,7 @@ static void Mod_LoadModelWorker (void *ctx, void *data, size_t a, size_t b)
 
 	//clear out any old state.
 	memset(&mod->loadstate+1, 0, sizeof(*mod) - (qintptr_t)(&((model_t*)NULL)->loadstate+1));
-	mod->engineflags &= ~(MDLF_SOURCEPITCH|MDLF_SOURCEBSP|MDLF_SOURCEHDR|MDLF_SOURCEHASHDR|MDLF_GOLDSRCBSP);	//FTESurf Patch 1027: engineflags sits before loadstate; a reload may not be Source (Patch 1764: or HDR)
+	mod->engineflags &= ~(MDLF_SOURCEPITCH|MDLF_SOURCEBSP|MDLF_SOURCEHDR|MDLF_SOURCEHASHDR|MDLF_SOURCEWIDEMEMO|MDLF_GOLDSRCBSP);	//FTESurf Patch 1027: engineflags sits before loadstate; a reload may not be Source (Patch 1764: or HDR)
 
 	if (!*mod->publicname)
 	{

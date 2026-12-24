@@ -1597,6 +1597,67 @@ static qboolean R_SampleModelSrcLight(entity_t *e, model_t *clmodel, const float
 	}
 	return false;
 }
+
+// P2669: decor sent as normal entities is not in the BSP's static prop warm.
+// Use already received baselines only as hints for the plugin's exact cache.
+// Never assign entity lighting, wait on a model or touch the approximate fold.
+void R_WarmSourceModelLights(void)
+{
+	extern cvar_t r_srclight_warm, r_shadows;
+	cvar_t *memo, *walls, *occlusion, *lights, *blend;
+	entity_t hint;
+	qboolean nosun;
+	int i, attempts = 0, solved = 0;
+	double begin;
+	if (r_srclight_warm.value != 1 || !r_srclight.ival || !cl_baselines || !cl.worldmodel ||
+		cl.worldmodel->loadstate != MLS_LOADED || !(cl.worldmodel->engineflags & MDLF_SOURCEBSP) ||
+		!(cl.worldmodel->engineflags & MDLF_SOURCEWIDEMEMO) || !cl.worldmodel->LightPointSource || !cl.worldmodel->LightPointFold ||
+		(qrenderer != QR_OPENGL && qrenderer != QR_VULKAN))
+		return;
+	memo = Cvar_FindVar("hl2_lt_srcmemo");
+	walls = Cvar_FindVar("hl2_lt_lightwalls");
+	occlusion = Cvar_FindVar("hl2_lt_occlusion");
+	lights = Cvar_FindVar("hl2_lt_worldlight");
+	// Never send speculative points through the legacy integer leaf-grid path.
+	blend = Cvar_FindVar("hl2_lt_blend");
+	if (!blend || !blend->ival || !memo || (memo->ival != 1 && memo->ival != 2) || !walls || walls->ival != 1 ||
+		!occlusion || !occlusion->ival || !lights || !lights->ival)
+		return;
+	SCR_LoadTimesStage("Source model lights");
+	begin = Sys_DoubleTime();
+	// Predict the common cascade permutation (Sh_ShadowMapsAsked). Don't
+	// build the sun mesh here. A different decision at draw is a cache miss.
+	nosun = r_shadows.value == 2 || (r_shadows.value == -1 && qrenderer == QR_OPENGL);
+	memset(&hint, 0, sizeof(hint));
+	for (i = 1; i < cl_baselines_count && attempts < 1536; ++i)
+	{
+		const entity_state_t *state = &cl_baselines[i];
+		unsigned int idx = state->modelindex;
+		model_t *model;
+		int a;
+		if (!idx || idx >= countof(cl.model_precache) || (unsigned int)i <= cl.allocated_client_slots)
+			continue;
+		model = cl.model_precache[idx];
+		if (!model || model->loadstate != MLS_LOADED || model->type != mod_alias || !R_ModelLightFold(model))
+			continue;
+		for (a = 0; a < 3; a++)
+			if (!(fabs(state->origin[a]) <= 1048576 && fabs(state->angles[a]) <= 360))
+				break;
+		if (a != 3)
+			continue;
+		if (Sys_DoubleTime() - begin >= .150)
+			break;
+		VectorCopy(state->origin, hint.origin);
+		hint.scale = state->scale / 16.0f;
+		AngleVectors(state->angles, hint.axis[0], hint.axis[1], hint.axis[2]);
+		VectorInverse(hint.axis[1]);
+		attempts++;
+		if (R_SampleModelSrcLight(&hint, model, NULL, nosun, hint.srclight))
+			solved++;
+	}
+	Con_Printf("r_srclight_warm: %d of %d samples, %.2f ms\n", solved, attempts, (Sys_DoubleTime()-begin)*1000);
+}
+
 //the sample is taken when the fold's is (cache, its bucket: the fold resampled unless cachehit) and kept beside it
 //nosun: whether vertexlit.glsl adds the live cascade sun to this model, by gl_backend.c BE_NoShadowRecv's rule for who takes
 //the cascades (this runs for world models only, never RF_WEAPONMODEL); then the state leaves the sun out

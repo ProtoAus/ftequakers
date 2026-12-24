@@ -6763,10 +6763,22 @@ static struct
 	vec3_t *basis;	// normals, s and t: three runs of maxverts
 } vkcpuskin;
 
+#include "../common/pose_rigid.h"
 static void VKBE_PoseVertices(const mesh_t *m, vecV_t *xyz, vec3_t *norm, vec3_t *sdir, vec3_t *tdir)
 {
 	int i, j, k;
 	float mat[12];
+#ifdef FTE_POSE_SIMD
+	if (r_pose_simd.ival && m->numvertexes > 0 && sizeof(vecV_t) == 4*sizeof(float) &&
+		((!norm && !sdir && !tdir) || (norm && sdir && tdir)))
+	{
+		Pose_Transform(m->bones, m->numvertexes, m->bonenums[0], m->boneweights[0], m->xyz_array[0], xyz[0],
+			norm ? m->normals_array[0] : NULL, (float *)norm,
+			sdir ? m->snormals_array[0] : NULL, (float *)sdir,
+			tdir ? m->tnormals_array[0] : NULL, (float *)tdir);
+		return;
+	}
+#endif
 	for (i = 0; i < m->numvertexes; ++i)
 	{
 		const boneidx_t *b = m->bonenums[i];
