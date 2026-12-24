@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2704 — The portal gun's crosshair (client QC)
+
+**Problem.** The portal gun's own crosshair was the missing texture for a whole session: red and blue blocks on OpenGL, nothing on Vulkan. PG_Reticle drew `ftesurf_pg_reticle` in the frame the gun came out, one step before `fs_portal_mount` added Portal's files. A material keeps the texture it found first. Without Portal installed it could never be right.
+
+**Change.** PG_Assets, which already guards the portal ring and particles this way, also looks for materials/sprites/hud/portal_crosshairs.vtf. Until it is there, PG_Reticle leaves the picture alone and the HUD draws the player's normal crosshair.
+
+**Verified.** OpenGL and Vulkan, the old build beside this one, surf_colin_blaster_69000: blocks or nothing before; now Portal's crosshair at the first draw with either gun, with both portals up, after the knife and back, and after a map change. With no Portal folder: the normal crosshair. At the sizes of 900p to 1440p both renderers draw it whole; in a 720p window the centre ring loses its right edge to scaling, as the picture has one-pixel lines.
+
 ## Patch 2703 — FSR 4 installs with one click (client engine, menu QC)
 
 **Problem.** FSR 4 needs two AMD files in `fsr/` beside the game (P2697), found and copied by hand. Lex: "a click download install like the Nvidia ones? make it super easy".
