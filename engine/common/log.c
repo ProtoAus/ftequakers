@@ -257,11 +257,11 @@ static void Con_TailAdd (const char *s)
 	con_tail[con_tail_n % CON_TAIL][con_tail_len] = 0;
 }
 
-//Typed commands (echoed with ']') and anything that names a secret stay out of a record that may be sent on.
+//Typed commands (echoed with ']', in blue "^4" since P1644) and anything that names a secret stay out of a record that may be sent on.
 static qboolean Con_TailSecret (const char *l)
 {
-	return *l == ']' || Q_strcasestr(l, "password") || Q_strcasestr(l, "key=") ||
-	       Q_strcasestr(l, "token") || Q_strcasestr(l, "secret");
+	return *l == ']' || (l[0] == '^' && l[1] == '4') || Q_strcasestr(l, "password") || Q_strcasestr(l, "key=") ||
+	       Q_strcasestr(l, "token") || Q_strcasestr(l, "secret") || Q_strcasestr(l, "wosr1_") || Q_strcasestr(l, "rcon");
 }
 
 //FTESurf Patch 1417: Sys_Error showed its text in the dialog and nowhere else.  Into the console log (when on)
@@ -858,7 +858,7 @@ qboolean CertLog_ConnectOkay(const char *hostname, void *cert, size_t certsize, 
 	if (!l && !trusted)
 	{	//cert is new, but we don't care about full trust. don't bother to prompt when the user doesn't much care.
 		//(but do pin so we at least know when its MITMed after the fact)
-		Con_Printf(CON_WARNING"Auto-Pinning certificate for %s."CON_DEFAULT" ^[/seta %s 2^]+ for actual security.\n", hostname, net_enable_dtls.name);
+		Con_Printf(CON_WARNING"Auto-Pinning certificate for %s."CON_DEFAULT" ^[/seta %s 2%s^]+ for actual security.\n", hostname, net_enable_dtls.name, Cmd_LinkTag(NULL, NULL));
 		if (certsize)
 			Base64_EncodeBlockURI(digest, CalcHash(&hash_certfp, digest, sizeof(digest), cert, certsize), fp, sizeof(fp));
 		else
@@ -914,7 +914,7 @@ qboolean CertLog_ConnectOkay(const char *hostname, void *cert, size_t certsize, 
 		return false;	//can't connect yet...
 	}
 	else if (!l->trusted)
-		Con_Printf(CON_WARNING"Server certificate for %s was previously auto-pinned."CON_DEFAULT" ^[/seta %s 2^]+ for actual security.\n", hostname, net_enable_dtls.name);
+		Con_Printf(CON_WARNING"Server certificate for %s was previously auto-pinned."CON_DEFAULT" ^[/seta %s 2%s^]+ for actual security.\n", hostname, net_enable_dtls.name, Cmd_LinkTag(NULL, NULL));
 	return true;
 }
 #endif

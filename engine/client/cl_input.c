@@ -83,7 +83,7 @@ int CL_TargettedSplit(qboolean nowrap)
 	if (con_splitmodifier > 0)
 		return (con_splitmodifier - 1) % mod;
 	else if (cl_forceseat.ival > 0)
-		return (cl_forceseat.ival-1) % cl.splitclients;
+		return (cl_forceseat.ival-1) % mod;
 	else
 		return 0;
 }

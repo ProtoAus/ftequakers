@@ -76,6 +76,8 @@ evalc_t	evalc_mtick, evalc_mtickrate, evalc_mcarry;	//FTESurf Patch 325
 evalc_t	evalc_mstamina;	//Patch 1589
 static evalc_t evalc_cs16_lastbatch, evalc_cs16_nativepost;
 static void SV_PostRunCmdImpl(void);
+static qboolean SV_ClientMayPrint(client_t *c);	//FTESurf P1998: a connection's lines on the console are limited
+static qboolean SV_ClientMayDPrint(client_t *c);	//...the same for Con_DPrintf lines
 evalc_t	evalc_pmepoch, evalc_physcrc, evalc_portalx, evalc_portalorg, evalc_portalvel;	//FTESurf Patch 346
 static evalc_t evalc_gunportalx;
 evalc_t	evalc_pmhold;		//FTESurf Patch 380
@@ -353,8 +355,12 @@ int SV_PMSrcVer(const float *pin)
 		return 15;
 	//Patch 2150: v19 collides scaled static props at their scale; a server records 18 on a map without any
 	//(SV_SourceVersion), and a 19 pin there (hand-made, or a plugin mismatch) moves as 18.
+	// P2676: replay the recorded Surf rules even if this map's live mode changed.
+	// Conversely, never promote an older linked-door recording to the Surf mover.
+	if (pin[0] == 24)
+		return 24;
 	if (pin[0] == 23)
-		return SV_SourceVersion();
+		return sv.linkeddoors ? 23 : (sv.world.worldmodel && sv.world.worldmodel->scaledprops ? 19 : 18);
 	if (pin[0] == 22)
 		return sv.linkeddoors ? 22 : (sv.world.worldmodel && sv.world.worldmodel->scaledprops ? 19 : 18);
 	if (pin[0] == 21)
@@ -980,6 +986,14 @@ void SV_New_f (void)
 			SV_DropClient(host_client);
 			return;
 		}
+	}
+	// A version pin tells a client what to predict, not whether it knows how.
+	if (movevars.physicsmode == PHYSMODE_SOURCE && SV_SourceVersion() == 24 &&
+		atoi(InfoBuf_ValueForKey(&host_client->userinfo, "*pmsource")) < 24)
+	{
+		SV_ClientPrintf(host_client, PRINT_HIGH, "Surf movement 24 requires an updated World of Surf client. Please update and reconnect.\n");
+		SV_DropClient(host_client);
+		return;
 	}
 	if (movevars.physicsmode == PHYSMODE_AG &&
 		strcmp(InfoBuf_ValueForKey(&host_client->userinfo, "*agmove"), "1"))
@@ -1712,14 +1726,16 @@ void SVQ2_ConfigStrings_f (void)
 
 	if (host_client->state != cs_connected)
 	{
-		Con_DPrintf ("configstrings not valid -- already spawned\n");
+		if (SV_ClientMayDPrint(host_client))
+			Con_DPrintf ("configstrings not valid -- already spawned\n");
 		return;
 	}
 
 	// handle the case of a level changing while a client was connecting
 	if ( atoi(Cmd_Argv(1)) != svs.spawncount )
 	{
-		Con_DPrintf ("SV_Configstrings_f from different level\n");
+		if (SV_ClientMayDPrint(host_client))
+			Con_DPrintf ("SV_Configstrings_f from different level\n");
 		SV_New_f ();
 		return;
 	}
@@ -1821,14 +1837,16 @@ void SVQ2_BaseLines_f (void)
 
 	if (host_client->state != cs_connected)
 	{
-		Con_Printf ("baselines not valid -- already spawned\n");
+		if (SV_ClientMayPrint(host_client))
+			Con_Printf ("baselines not valid -- already spawned\n");
 		return;
 	}
 
 	// handle the case of a level changing while a client was connecting
 	if ( atoi(Cmd_Argv(1)) != svs.spawncount )
 	{
-		Con_Printf ("SV_Baselines_f from different level\n");
+		if (SV_ClientMayPrint(host_client))
+			Con_Printf ("SV_Baselines_f from different level\n");
 		SV_New_f ();
 		return;
 	}
@@ -2732,19 +2750,22 @@ void SVQW_PreSpawn_f (void)
 
 	if (host_client->state != cs_connected)
 	{
-		Con_Printf ("prespawn not valid -- already spawned\n");
+		if (SV_ClientMayPrint(host_client))
+			Con_Printf ("prespawn not valid -- already spawned\n");
 		return;
 	}
 	if (host_client->prespawn_stage != PRESPAWN_MAPCHECK)
 	{
-		Con_Printf("Wrong stage for prespawn command\n");
+		if (SV_ClientMayPrint(host_client))
+			Con_Printf("Wrong stage for prespawn command\n");
 		return;
 	}
 
 	// handle the case of a level changing while a client was connecting
 	if ( atoi(Cmd_Argv(1)) != svs.spawncount)
 	{
-		Con_Printf ("SV_PreSpawn_f from different level\n");
+		if (SV_ClientMayPrint(host_client))
+			Con_Printf ("SV_PreSpawn_f from different level\n");
 		//FIXME: we shouldn't need the following line.
 		SV_New_f ();
 		return;
@@ -2798,12 +2819,14 @@ void SVQW_Spawn_f (void)
 
 	if (host_client->state != cs_connected)
 	{
-		Con_Printf ("Spawn not valid -- already spawned\n");
+		if (SV_ClientMayPrint(host_client))
+			Con_Printf ("Spawn not valid -- already spawned\n");
 		return;
 	}
 	if (host_client->prespawn_stage <= PRESPAWN_SPAWN)
 	{
-		Con_Printf ("%s sent spawn without prespawn!\n", host_client->name);
+		if (SV_ClientMayPrint(host_client))
+			Con_Printf ("%s sent spawn without prespawn!\n", host_client->name);
 		SV_New_f ();
 		return;
 	}
@@ -2811,7 +2834,8 @@ void SVQW_Spawn_f (void)
 // handle the case of a level changing while a client was connecting
 	if ( atoi(Cmd_Argv(1)) != svs.spawncount)
 	{
-		Con_Printf ("SV_Spawn_f from different level\n");
+		if (SV_ClientMayPrint(host_client))
+			Con_Printf ("SV_Spawn_f from different level\n");
 		SV_New_f ();
 		return;
 	}
@@ -3286,7 +3310,8 @@ void SV_Begin_f (void)
 	// handle the case of a level changing while a client was connecting
 	if ( atoi(Cmd_Argv(1)) != svs.spawncount)
 	{	//check this first, because SV_New_f does nothing for a client that's already spawned.
-		Con_Printf ("SV_Begin_f from different level\n");
+		if (SV_ClientMayPrint(host_client))
+			Con_Printf ("SV_Begin_f from different level\n");
 		SV_New_f ();
 		return;
 	}
@@ -3294,7 +3319,8 @@ void SV_Begin_f (void)
 	//'spawn' sets up their entity, so don't start them without it. q2 doesn't have that command.
 	if (!ISQ2CLIENT(host_client) && (!controller->spawnfinished || controller->spawnfinishedcount != svs.spawncount))
 	{
-		Con_DPrintf ("%s sent begin without spawn\n", host_client->name);
+		if (SV_ClientMayDPrint(host_client))
+			Con_DPrintf ("%s sent begin without spawn\n", host_client->name);
 		if (host_client == controller && host_client->prespawn_stage == PRESPAWN_INVALID)
 			SV_New_f ();	//they haven't started joining. otherwise let them carry on.
 		return;
@@ -3405,7 +3431,9 @@ void SV_DarkPlacesDownloadAck(client_t *cl)
 	if (!cl->download)
 		return;
 
-	if (start == cl->downloadsize && !size)
+	//FTESurf P2025: finishing hashes the whole file, so only once the client has asked for the data (sv_startdownload)
+	//and acknowledged all of it; an early "all done" is handled as packet loss below.
+	if (start == cl->downloadsize && !size && cl->downloadstarted && cl->downloadacked == cl->downloadsize)
 	{
 		char *s;
 		const hashfunc_t *hfunc = &hash_crc16;
@@ -4104,22 +4132,24 @@ void SV_VoiceReadPacket(void)
 	struct voice_ring_s *ring;
 	unsigned short bytes;
 	client_t *cl;
+	unsigned char data[sizeof(voice.ring[0].data)];
 	unsigned char gen = MSG_ReadByte();
 	unsigned char seq = MSG_ReadByte();
 	/*read the data from the client*/
 	bytes = MSG_ReadShort();
-	ring = &voice.ring[voice.write & (VOICE_RING_SIZE-1)];
 	//voice data does not get echoed to the sender unless sv_voip_echo is on too, which is rarely the case, so no worries about leaking the mute+deaf talking-to-yourself thing
-	if (bytes > sizeof(ring->data) || (host_client->penalties & (BAN_MUTE|BAN_VMUTE)) || !sv_voip.ival)
+	//FTESurf P2068: only a player who has joined may talk (cs_connected clients were heard by everyone)
+	if (bytes > sizeof(data) || (host_client->penalties & (BAN_MUTE|BAN_VMUTE)) || !sv_voip.ival || host_client->state != cs_spawned)
 	{
 		MSG_ReadSkip(bytes);
 		return;
 	}
-	else
-	{
-		voice.write++;
-		MSG_ReadData(ring->data, bytes);
-	}
+	MSG_ReadData(data, bytes);
+	if (msg_badread)
+		return;	//FTESurf P2068: cut off, so it is never queued (the reader then drops the sender)
+	ring = &voice.ring[voice.write & (VOICE_RING_SIZE-1)];
+	voice.write++;
+	memcpy(ring->data, data, bytes);
 
 	ring->datalen = bytes;
 	ring->sender = host_client - svs.clients;
@@ -4854,7 +4884,8 @@ void SV_DownloadSize_f(void)
 #ifdef MVD_RECORDING
 
 #ifdef HAVE_LEGACY
-void SV_DownloadQueueAdd(client_t *client, const char *name)
+#define SV_DLQUEUE_MAX 32	//FTESurf P2032: demos that may wait in the queue (each one added copies the whole queue)
+qboolean SV_DownloadQueueAdd(client_t *client, const char *name)
 {
 	if (!client->dlqueue)
 	{
@@ -4863,9 +4894,17 @@ void SV_DownloadQueueAdd(client_t *client, const char *name)
 	}
 	else
 	{
+		const char *c;
+		unsigned int queued = 1;
+		for (c = client->dlqueue; *c; c++)
+			if (*c == '\\')
+				queued++;
+		if (queued >= SV_DLQUEUE_MAX)
+			return false;
 		Z_StrCat(&client->dlqueue, "\\");
 		Z_StrCat(&client->dlqueue, name);
 	}
+	return true;
 }
 void SV_DownloadQueueNext(client_t *client)
 {
@@ -4960,7 +4999,11 @@ void SV_DemoDownload_f(void)
 		else if (!(host_client->protocol & PEXT_CHUNKEDDOWNLOADS) || !strncmp(InfoBuf_ValueForKey(&host_client->userinfo, "*client"), "ezQuake", 7))
 		{	//chunked downloads was built around the client being in control (because only it knows which files are needed)
 			//but ezquake never implemented that part
-			SV_DownloadQueueAdd(host_client, va("demos/%s", mvdname));
+			if (!SV_DownloadQueueAdd(host_client, va("demos/%s", mvdname)))
+			{
+				SV_ClientPrintf (host_client, PRINT_HIGH, "Download queue is full (%i demos)\n", SV_DLQUEUE_MAX);
+				break;
+			}
 			continue;
 		}
 #endif
@@ -6269,28 +6312,20 @@ int VoteCount(char *command, int id)	//all of one command
 
 void VoteCheckTimes(void)
 {
-	voteinfo_t *vote, *prev;
-	prev = NULL;
-	for (vote = voteinfo; vote; )
+	voteinfo_t *vote, *prev = NULL, *next;
+	for (vote = voteinfo; vote; vote = next)
 	{
+		next = vote->next;
 		if (vote->timeout < realtime)
 		{
 			if (prev)
-				prev->next = vote->next;
+				prev->next = next;
 			else
-				voteinfo = vote->next;
-
+				voteinfo = next;
 			Z_Free(vote);
-
-			if (prev)
-				vote = prev;
-			else
-				vote = voteinfo;
 		}
 		else
 			prev = vote;
-
-		vote = vote->next;
 	}
 }
 
@@ -7265,7 +7300,8 @@ static void SVNQ_Spawn_f (void)
 
 	if (host_client->state != cs_connected)
 	{
-		Con_Printf ("spawn not valid -- already spawned\n");
+		if (SV_ClientMayPrint(host_client))
+			Con_Printf ("spawn not valid -- already spawned\n");
 		return;
 	}
 
@@ -7358,7 +7394,8 @@ static void SVNQ_Begin_f (void)
 	//FTESurf: nq sets up the entity in 'spawn', so don't start them without it (as SV_Begin_f).
 	if (!host_client->spawnfinished || host_client->spawnfinishedcount != svs.spawncount)
 	{
-		Con_DPrintf ("%s sent begin without spawn\n", host_client->name);
+		if (SV_ClientMayDPrint(host_client))
+			Con_DPrintf ("%s sent begin without spawn\n", host_client->name);
 		return;
 	}
 	host_client->spawnfinished = false;
@@ -7998,6 +8035,7 @@ static void SV_QCAcctDecay(client_t *c)
 		c->qcacct_temps = owe * max(0, sv_clientqc_temps.value);
 		c->qcacct_ms = owe * max(0, sv_clientqc_ms.value);
 		c->qcacct_skips = 0;
+		c->qcacct_steps = 0;
 		return;
 	}
 	dt = now - c->qcacct_time;
@@ -8010,6 +8048,7 @@ static void SV_QCAcctDecay(client_t *c)
 	c->qcacct_temps = max(0, c->qcacct_temps - dt*max(0, sv_clientqc_tempsrate.value));
 	c->qcacct_ms = max(0, c->qcacct_ms - dt*max(0, sv_clientqc_msrate.value));
 	c->qcacct_skips = max(0, c->qcacct_skips - dt*max(0, sv_clientqc_skipsrate.value));
+	c->qcacct_steps = max(0, c->qcacct_steps - dt*4);
 }
 static qboolean SV_QCAcctInDebt(client_t *c)
 {
@@ -8034,6 +8073,26 @@ static void SV_QCAcctSkip(client_t *c)
 		c->drop = true;
 		msg_badread = true;	//every client message loop stops reading this packet and drops them
 	}
+}
+/*FTESurf: a client sends these once and never again: skipping one stalls a join that a big download has put in debt.
+  In debt, 16 at once and 4 a second still run (and are still charged); past that they are skipped like the rest.*/
+static qboolean SV_QCAcctJoinStep(client_t *c, const char *s)
+{
+	static const char *const steps[] = {"download", "enablecsqc", "setinfo"};
+	size_t i, n;
+
+	for (i = 0; i < countof(steps); i++)
+	{
+		n = strlen(steps[i]);
+		if (!strncmp(s, steps[i], n) && (!s[n] || s[n] == ' '))
+		{
+			if (c->qcacct_steps >= 16)
+				return false;
+			c->qcacct_steps += 1;
+			return true;
+		}
+	}
+	return false;
 }
 static void SV_QCAcctBegin(qcacctmark_t *m)
 {
@@ -8103,26 +8162,67 @@ static qboolean SV_ClientQCAdmit(size_t bytes)
 	return true;
 }
 
-static void SV_ExecuteUserCommandBody (const char *s, qboolean fromQC)
+/*FTESurf P1998: at developer 1 (how the lobbies run) every client command was echoed whole and without a limit. Each
+  echo is now cut short, and a connection's echoes are limited to sv_cmdecho_rate a second (sv_cmdecho_burst at once);
+  the number held back is printed with its next echo. Measured honest clients: at most 11 commands a second (37 in 10 s)
+  outside downloads, whose nextdl commands come at up to 1,900 a second.*/
+static cvar_t sv_cmdecho_rate = CVARD("sv_cmdecho_rate", "20", "FTESurf P1998: console lines about one connection's commands a second; the rest are counted. 0: no limit.");
+static cvar_t sv_cmdecho_burst = CVARD("sv_cmdecho_burst", "100", "FTESurf P1998: ...this many at once.");
+//takes one of the connection's lines; false if it has none left (counted, and the count is printed with its next line)
+static qboolean SV_ClientMayPrint(client_t *c)
+{
+	double now, burst;
+
+	if (sv_cmdecho_rate.value > 0)
+	{
+		now = Sys_DoubleTime();
+		burst = max(1, sv_cmdecho_burst.value);
+		if (!c->cmdecho_open)
+		{
+			c->cmdecho_open = true;
+			c->cmdecho_tokens = burst;
+			c->cmdecho_time = now;
+		}
+		if (now > c->cmdecho_time)
+			c->cmdecho_tokens = min(burst, c->cmdecho_tokens + (now - c->cmdecho_time) * sv_cmdecho_rate.value);
+		c->cmdecho_time = now;
+		if (c->cmdecho_tokens < 1)
+		{
+			c->cmdecho_held++;
+			return false;
+		}
+		c->cmdecho_tokens -= 1;
+	}
+	if (c->cmdecho_held)
+	{
+		Con_Printf("(%u lines about %s not shown)\n", c->cmdecho_held, c->name);
+		c->cmdecho_held = 0;
+	}
+	return true;
+}
+static qboolean SV_ClientMayDPrint(client_t *c)
+{
+	extern cvar_t log_developer;
+	return (developer.ival || log_developer.ival) && SV_ClientMayPrint(c);
+}
+static void SV_CommandEcho(client_t *c, const char *s)
+{
+	int level = (c->netchan.remote_address.type==NA_LOOPBACK)?2:1;
+	extern cvar_t log_developer;
+	char text[132];
+
+	if (developer.ival < level && !log_developer.ival)
+		return;	//Con_DLPrintf would not print it
+	if (SV_ClientMayPrint(c))
+		Con_DLPrintf(level, "Client command: %s\n", SV_OutsideText(s, text, sizeof(text)));
+}
+
+static void SV_ExecuteUserCommandRun (const char *s, qboolean fromQC, qboolean indebt)
 {
 	ucmd_t	*u;
 	client_t *oldhost = host_client;
-	qboolean indebt;
 
-	if (host_client->state < cs_connected)
-		return;
-
-	//FTESurf P2080 D2: in debt, its QC-bound commands are skipped before they are even tokenized...
-	indebt = !fromQC && SV_QCAcctInDebt(SV_QCOwner());
-	if (indebt && !strcmp(s, "drop"))
-		indebt = false;	//leaving is always allowed (or it stays a ghost until the timeout)
-	if (indebt && SV_CommandMayReachQC(s))
-	{
-		SV_QCAcctSkip(SV_QCOwner());
-		return;
-	}
-
-	Con_DLPrintf((host_client->netchan.remote_address.type==NA_LOOPBACK)?2:1, "Client command: %s\n", s);
+	SV_CommandEcho(SV_QCOwner(), s);	//FTESurf P1998
 
 	Cmd_TokenizeString (s, false, false);
 	if (indebt && !SV_IsEngineOnly(Cmd_Argv(0)))
@@ -8158,13 +8258,10 @@ static void SV_ExecuteUserCommandBody (const char *s, qboolean fromQC)
 				}
 				if (!fromQC)
 				{
-					qcacctmark_t m;	//FTESurf P2080 D2
-					SV_QCAcctBegin(&m);
 					if (u->func)
 						u->func();
 					if (host_client->spawned)
 						PR_KrimzonParseCommand(s);
-					SV_QCAcctEnd(&m);
 				}
 				host_client = oldhost;
 				return;
@@ -8176,12 +8273,7 @@ static void SV_ExecuteUserCommandBody (const char *s, qboolean fromQC)
 			}
 			if (!fromQC && !u->noqchandling)
 			{
-				qcacctmark_t m;	//FTESurf P2080 D2
-				qboolean parsed;
-				SV_QCAcctBegin(&m);
-				parsed = PR_KrimzonParseCommand(s);	//KRIMZON_SV_PARSECLIENTCOMMAND has the opportunity to parse out certain commands.
-				SV_QCAcctEnd(&m);
-				if (parsed)
+				if (PR_KrimzonParseCommand(s))	//KRIMZON_SV_PARSECLIENTCOMMAND has the opportunity to parse out certain commands.
 				{
 					host_client = oldhost;
 					return;
@@ -8212,12 +8304,7 @@ static void SV_ExecuteUserCommandBody (const char *s, qboolean fromQC)
 		}
 		if (!fromQC)
 		{
-			qcacctmark_t m;	//FTESurf P2080 D2
-			qboolean parsed;
-			SV_QCAcctBegin(&m);
-			parsed = PR_UserCmd(s);			//Q2 and MVDSV command handling only happens if the engine didn't recognise it.
-			SV_QCAcctEnd(&m);
-			if (parsed)
+			if (PR_UserCmd(s))			//Q2 and MVDSV command handling only happens if the engine didn't recognise it.
 			{
 				host_client = oldhost;
 				return;
@@ -8268,11 +8355,45 @@ static void SV_ExecuteUserCommandBody (const char *s, qboolean fromQC)
 			return;
 		}
 #endif
-		Con_DPrintf ("Bad user command: %s\n", Cmd_Argv(0));	//FTESurf: developer only, a packet can hold 20,000 of them
+		if (SV_ClientMayDPrint(host_client))
+			Con_DPrintf ("Bad user command: %s\n", Cmd_Argv(0));	//FTESurf: developer only, a packet can hold 20,000 of them
 	}
 
 	host_client = oldhost;
 	SV_EndRedirect ();
+}
+
+/*FTESurf P2077: everything a client's command costs -- echo, tokenizing, length checks, the QC parse, and the engine
+  command's own body (setinfo, kill, dl...; they ran after the QC's cost was taken, and the engine-only ones were never
+  measured) -- goes on its connection's P2080 account. What is skipped while in debt is unchanged: QC-bound commands,
+  never "drop", an engine-only one or a few join steps a second (SV_QCAcctJoinStep). Measured honest clients use at most 13 ms a second of the 150 ms a second the
+  account earns back (x86-64, nextdl downloads included).*/
+static void SV_ExecuteUserCommandBody (const char *s, qboolean fromQC)
+{
+	qboolean indebt;
+	qcacctmark_t m;
+
+	if (host_client->state < cs_connected)
+		return;
+	if (fromQC)
+	{	//QC asked for it: its cost is on the account of whatever the QC is running for (a client message, or none)
+		SV_ExecuteUserCommandRun(s, true, false);
+		return;
+	}
+
+	//FTESurf P2080 D2: in debt, its QC-bound commands are skipped before they are even tokenized...
+	indebt = SV_QCAcctInDebt(SV_QCOwner());
+	if (indebt && (!strcmp(s, "drop") || SV_QCAcctJoinStep(SV_QCOwner(), s)))
+		indebt = false;	//leaving is always allowed (or it stays a ghost until the timeout)
+	if (indebt && SV_CommandMayReachQC(s))
+	{
+		SV_QCAcctSkip(SV_QCOwner());
+		return;
+	}
+
+	SV_QCAcctBegin(&m);
+	SV_ExecuteUserCommandRun(s, false, indebt);
+	SV_QCAcctEnd(&m);
 }
 
 void SV_ExecuteUserCommand (const char *s, qboolean fromQC)
@@ -10802,11 +10923,19 @@ void SV_ReadQCRequest(void)
 			break;
 		case ev_pointer:
 			args[i] = 'p';
+			//FTESurf P2070: refused, its argument slot would keep an older value and its data would be read as more
+			//arguments, so the whole request is refused (the reader drops the sender, as for any malformed request)
 			if (i == 0 || args[i-1] != 'i')
-				break;	//requires the last to have been an int
+			{	//requires the last to have been an int (its length)
+				msg_badread = true;
+				return;
+			}
 			e = G_UINT(OFS_PARM0+(i-1)*3);
 			if (e < 0 || e > 1<<16)
-				break;	//and not excessive
+			{	//and not excessive
+				msg_badread = true;
+				return;
+			}
 			if (e > net_message.cursize - MSG_GetReadCount())
 			{	//don't allocate anything for data that isn't there.
 				msg_badread = true;
@@ -10902,6 +11031,19 @@ done:
 	SV_QCAcctEnd(&m);	//FTESurf P2080 D2: what reading it and running it cost
 }
 
+//FTESurf P2036: a -1 ack asks for every entity to be sent again, which marks them in a scan of every entity slot
+//(max_net_ents, up to 32,767). Until the server sends that client something more the marks can't change, so further
+//-1 acks in between (a packet can hold thousands) skip the scan.
+static qboolean SV_ResendAllDue(client_t *cl)
+{
+	if (cl->resendall_done && cl->resendall_seq == cl->netchan.outgoing_sequence && cl->resendall_unrel == cl->netchan.outgoing_unreliable)
+		return false;
+	cl->resendall_done = true;
+	cl->resendall_seq = cl->netchan.outgoing_sequence;
+	cl->resendall_unrel = cl->netchan.outgoing_unreliable;
+	return true;
+}
+
 static double SVFTE_ExecuteClientMove(client_t *controller, unsigned int moveseq)
 {
 	client_t *split = controller;
@@ -10940,7 +11082,7 @@ static double SVFTE_ExecuteClientMove(client_t *controller, unsigned int moveseq
 		if (msg_badread)
 			return 0;
 		controller->delta_sequence = ack;
-		if (controller->delta_sequence == -1)
+		if (controller->delta_sequence == -1 && SV_ResendAllDue(controller))
 		{
 			unsigned int e;
 			if (controller->pendingdeltabits)
@@ -11263,7 +11405,8 @@ static void SV_ExecuteClientMessageBody (client_t *cl)
 
 					if (calculatedChecksum != checksum)
 					{
-						Con_DPrintf ("Failed command checksum for %s(%d) (%d != %d)\n",
+						if (SV_ClientMayDPrint(cl))
+							Con_DPrintf ("Failed command checksum for %s(%d) (%d != %d)\n",
 							split->name, split->netchan.incoming_sequence, checksum, calculatedChecksum);
 						break;
 					}
@@ -11432,7 +11575,7 @@ static void SV_ExecuteClientMessageBody (client_t *cl)
 #endif
 		case clcdp_ackframe:
 			cl->delta_sequence = MSG_ReadLong();
-			if (cl->delta_sequence == -1)
+			if (cl->delta_sequence == -1 && SV_ResendAllDue(cl))
 			{
 				unsigned int e;
 				if (cl->pendingdeltabits)
@@ -11687,7 +11830,8 @@ nextseat:
 
 					if (calculatedChecksum != checksum)
 					{
-						Con_DPrintf ("Failed command checksum for %s(%d) (%d != %d)\n",
+						if (SV_ClientMayDPrint(cl))
+							Con_DPrintf ("Failed command checksum for %s(%d) (%d != %d)\n",
 							cl->name, cl->netchan.incoming_sequence, checksum, calculatedChecksum);
 						return;
 					}
@@ -12202,7 +12346,7 @@ void SVNQ_ExecuteClientMessage (client_t *cl)
 
 		case clcdp_ackframe:
 			cl->delta_sequence = MSG_ReadLong();
-			if (cl->delta_sequence == -1)
+			if (cl->delta_sequence == -1 && SV_ResendAllDue(cl))
 			{
 				unsigned int e;
 				if (cl->pendingdeltabits)
@@ -12307,6 +12451,8 @@ void SV_UserInit (void)
 	Cvar_Register (&sv_clientqc_startshare, cvargroup_servercontrol);	//FTESurf P2080
 	Cvar_Register (&sv_clientqc_skips, cvargroup_servercontrol);	//FTESurf P2080
 	Cvar_Register (&sv_clientqc_skipsrate, cvargroup_servercontrol);	//FTESurf P2080
+	Cvar_Register (&sv_cmdecho_rate, cvargroup_servercontrol);	//FTESurf P1998
+	Cvar_Register (&sv_cmdecho_burst, cvargroup_servercontrol);	//FTESurf P1998
 	Cvar_Register (&sv_floodprotect_silencetime, cvargroup_servercontrol);
 	Cvar_Register (&sv_floodprotect_suicide, cvargroup_servercontrol);
 	Cvar_Register (&sv_floodprotect_sendmessage, cvargroup_servercontrol);

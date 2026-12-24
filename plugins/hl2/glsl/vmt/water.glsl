@@ -169,6 +169,31 @@ float waterDepth(vec2 uv, float surfaceDepthAtUV)
 {
 	return max(0.0, eyeDepth(texture2D(s_refractdepth, uv).r) - surfaceDepthAtUV);
 }
+
+#ifdef FTE_MATERIAL_RAYS
+// Depth is nearest-filtered. Testing one texel against a subpixel hit
+// alternates between the capture and atlas in stripes on a sloping floor.
+// Interpolate window depth (affine on a plane), rejecting silhouettes.
+float hitConfidence(vec2 uv, float distanceZ)
+{
+	ivec2 size = textureSize(s_refractdepth, 0);
+	vec2 px = uv * vec2(size) - 0.5;
+	ivec2 p = ivec2(floor(px));
+	if (any(lessThan(p, ivec2(0))) || any(greaterThanEqual(p+1, size)))
+		return 0.0;
+	vec4 z = vec4(texelFetch(s_refractdepth, p, 0).r,
+	              texelFetch(s_refractdepth, p+ivec2(1,0), 0).r,
+	              texelFetch(s_refractdepth, p+ivec2(0,1), 0).r,
+	              texelFetch(s_refractdepth, p+1, 0).r);
+	float farZ = max(max(z.x,z.y),max(z.z,z.w));
+	float nearZ = min(min(z.x,z.y),min(z.z,z.w));
+	if (farZ >= 1.0 || eyeDepth(farZ) - eyeDepth(nearZ) > max(2.0, 0.06 * distanceZ))
+		return 0.0;
+	vec2 row = mix(z.xz, z.yw, fract(px.x));
+	float err = abs(eyeDepth(mix(row.x, row.y, fract(px.y))) - distanceZ);
+	return 1.0 - smoothstep(0.25, 1.0, err / max(0.5, 0.003 * distanceZ));
+}
+#endif
 #endif
 
 void main (void)
@@ -324,7 +349,13 @@ void main (void)
 #else
 	float cheapf = pow(1.0 - clamp(dot(worldnormal, viewdir), 0.0, 1.0), 5.0);
 #endif
-	cheap = mix(cheap, textureCube(s_reflectcube, reflect(-viewdir, worldnormal)).rgb * vec3(TINT_REFL), cheapf);
+	vec3 cheapRay = reflect(-viewdir, worldnormal);
+	vec3 cheapEnv = textureCube(s_reflectcube, cheapRay).rgb;
+#ifdef FTE_MATERIAL_RAYS
+	if (lodf > 0.0)
+		cheapEnv = materialReflection(v_eyepos - eye, cheapRay, cheapEnv);
+#endif
+	cheap = mix(cheap, cheapEnv * vec3(TINT_REFL), cheapf);
 #endif
 	if (lode > 0.0 && lodd >= lode)
 	{
@@ -356,6 +387,50 @@ void main (void)
 	depth = waterDepth(rc, 1.0 / invr);
 #endif
 	refr = texture2D(s_refract, clamp(refractUV, 0.0, 1.0)).rgb;
+#if defined(FTE_MATERIAL_RAYS) && defined(DEPTH)
+	// From the actual interface (not last frame's projected capture UV).
+	// Orient the smooth plane toward the eye and reject ripple normals that
+	// would send a transmitted ray back out of the water or vice versa.
+	vec3 surface = v_eyepos - eye;
+	vec3 plane = faceforward(normalize(norm), -viewdir, norm);
+	vec3 wave = faceforward(worldnormal, -viewdir, worldnormal);
+	if (dot(plane, wave) <= 0.0)
+		wave = plane;
+#ifdef UNDERWATER
+	bool entering = false;
+#else
+	bool entering = topside;
+#endif
+	float amount = clamp(float(STRENGTH_REFR) * float(r_glsl_turbscale_refract), 0.0, 1.0);
+	vec3 refrNormal = normalize(mix(plane, wave, amount * distortion * rfall));
+	vec3 transmitted = refract(-viewdir, refrNormal, mix(1.0, entering ? 0.75 : 1.333333, amount));
+	bool totalReflection = dot(transmitted, transmitted) < 1e-8;
+	if (!totalReflection && dot(transmitted, plane) < 0.0)
+	{
+		vec4 through = traceTransmission(surface, transmitted, entering);
+		if (through.a > 0.0)
+		{
+			refr = through.rgb;
+			depth = through.a;
+			// The atlas cannot reproduce e.g. WorldVertexTransition, decals or
+			// moving lights. Reuse the capture's shading only at the *traced*
+			// point, and only if the capture actually sees that depth.
+			vec4 hit = m_projection * (m_view * vec4(surface + transmitted * depth, 1.0));
+#if defined(FTE_CAPTUREFIX) && !defined(SCREEN)
+			hit = m_capturefix * hit;
+#ifdef FTE_CAPTUREPARALLAX
+			hit += m_captureshift;
+#endif
+#endif
+			if (hit.w > 1.0 && all(lessThan(abs(hit.xy), vec2(hit.w))))
+			{
+				vec2 uv = hit.xy / hit.w * 0.5 + 0.5;
+				float confidence = hitConfidence(uv, hit.w);
+				refr = mix(refr, textureLod(s_refract, uv, 0.0).rgb, confidence);
+			}
+		}
+	}
+#endif
 	vec3 dbg_refr = refr;
 #if defined(DEPTH) && !defined(UNDERWATER)
 	float fogw = topside ? clamp(depth / float(FOGRANGE), 0.0, 1.0) : 1.0;
@@ -384,6 +459,17 @@ void main (void)
 	fres *= clamp((fogw - 0.05) * 20.0, 0.0, 1.0);
 #endif
 	vec3 dbg_fogged = refr;
+#if defined(FTE_MATERIAL_RAYS) && defined(DEPTH)
+	float ripple = clamp(float(STRENGTH_REFL) * float(r_glsl_turbscale_reflect) * distortion, 0.0, 1.0);
+	vec3 reflected = reflect(-viewdir, normalize(mix(plane, wave, ripple)));
+	if (dot(reflected, plane) <= 0.0)
+		reflected = reflect(-viewdir, plane);
+	if (totalReflection)
+		fres = 1.0;
+	vec4 live = vec4(0.0);
+	if (fres > 0.0 || cvar_hl2_waterdebug == 3.0)
+		live = traceReflection(surface, reflected);
+#endif
 
 #ifdef LQWATER
 #ifdef REFLECTCUBEMASK
@@ -400,7 +486,7 @@ void main (void)
 	// not a bounce off the bumped normal, so both modes ripple alike. The view ray and 1/distance are affine on screen
 	// across the plane. (uv, 1/distance) along the ray is a straight segment on screen, out to infinity: walk it in even
 	// pixels to the screen's edge, bisect the first step behind something, and go on when that was only a foreground
-	// object. Sky needs no hit. What the screen does not show comes from the baked cubemap, else the fog colour.
+	// object. Sky needs no hit. Off screen, use the baked cubemap or fog colour.
 	// A step is at least 4 pixels, and water under 2% reflective (looked down into) is not walked at all.
 	{
 		vec3 up = normalize(norm);
@@ -428,6 +514,9 @@ void main (void)
 		bool behind = false;
 		vec2 rpix = rb.xy * smax / max(abs(dstc), vec2(1e-6));
 		float rsteps = clamp(ceil(length(rpix) / 4.0), 4.0, 32.0);
+#ifdef FTE_MATERIAL_RAYS
+		if (live.a == 0.0)
+#endif
 		if (smax > 0.0 && fres > 0.02)
 		for (int ri = 1; ri <= 32; ri++)
 		{
@@ -476,6 +565,11 @@ void main (void)
 	refl = texture2D(s_reflect, clamp(lstc - n.st * float(STRENGTH_REFL) * float(r_glsl_turbscale_reflect) * distortion, 0.0, 1.0)).rgb * vec3(TINT_REFL);
 #endif
 
+#if defined(FTE_MATERIAL_RAYS) && defined(DEPTH)
+	// Choose one source. The existing SSR / planar / cheap path owns misses.
+	if (live.a > 0.0)
+		refl = live.rgb * vec3(TINT_REFL);
+#endif
 	if (cvar_hl2_waterdebug > 0.5)
 	{
 		int dm = int(cvar_hl2_waterdebug + 0.5);

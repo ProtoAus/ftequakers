@@ -171,11 +171,11 @@ static void QDECL TP_EnemyColor_CB (struct cvar_s *var, char *oldvalue);
 #define TP_CVARS \
 	TP_SKIN_CVARS \
 	TP_NAME_CVARS \
-	static TP_CVAR(cl_fakename,		"");	\
+	static TP_CVARF(cl_fakename,		"", CVAR_NOTFROMSERVER);	/*FTESurf P1984: expanded in the player's own team chat*/ \
 	TP_CVAR(cl_parseSay,		"1");	\
 	TP_CVAR(cl_parseFunChars,		"1");	\
 	TP_CVAR(cl_triggers,		"1");	\
-	static TP_CVAR(tp_autostatus,		"");	/* things which will not always change, but are useful */ \
+	static TP_CVARF(tp_autostatus,		"", CVAR_NOTFROMSERVER);	/* things which will not always change, but are useful. FTESurf P1984: sent as the player's chat */ \
 	TP_CVAR(tp_forceTriggers,		"0");	\
 	TP_CVAR(tp_loadlocs,		"1");	\
 	static TP_CVAR(tp_soundtrigger,		"~");	\
@@ -184,10 +184,12 @@ static void QDECL TP_EnemyColor_CB (struct cvar_s *var, char *oldvalue);
 
 //create the globals for all the TP cvars.
 #define TP_CVAR(name,def) cvar_t	name = CVAR(#name, def)
+#define TP_CVARF(name,def,flags) cvar_t	name = CVARF(#name, def, flags)
 #define TP_CVARC(name,def,call) cvar_t name = CVARC(#name, def, call)
 #define TP_CVARAC(name,def,name2,call) cvar_t name = CVARAFC(#name, def, #name2, 0, call)
 TP_CVARS;
 #undef TP_CVAR
+#undef TP_CVARF
 #undef TP_CVARC
 #undef TP_CVARAC
 
@@ -543,7 +545,7 @@ static char *Macro_Weapons (void) {
 	macro_buf[0] = 0;
 
 	if (cl.playerview[SP].stats[STAT_ITEMS] & IT_LIGHTNING)
-		strcpy(macro_buf, tp_name_lg.string);
+		Q_strncpyz(macro_buf, tp_name_lg.string, sizeof(macro_buf));
 	if (cl.playerview[SP].stats[STAT_ITEMS] & IT_ROCKET_LAUNCHER)
 		MacroBuf_strcat_with_separator (tp_name_rl.string);
 	if (cl.playerview[SP].stats[STAT_ITEMS] & IT_GRENADE_LAUNCHER)
@@ -788,7 +790,7 @@ static char *Macro_Need (void)
 		|| ((cl.playerview[SP].stats[STAT_ITEMS] & IT_ARMOR3) && cl.playerview[SP].stats[STAT_ARMOR] < tp_need_ra.value)
 		|| (!(cl.playerview[SP].stats[STAT_ITEMS] & (IT_ARMOR1|IT_ARMOR2|IT_ARMOR3))
 			&& (tp_need_ga.value || tp_need_ya.value || tp_need_ra.value)))
-		strcpy (macro_buf, tp_name_armor.string);
+		Q_strncpyz (macro_buf, tp_name_armor.string, sizeof(macro_buf));
 
 	// check health
 	if (tp_need_health.value && cl.playerview[SP].stats[STAT_HEALTH] < tp_need_health.value) {
@@ -1460,7 +1462,7 @@ static char *TP_ParseMacroString (char *s)
 				continue;
 			}
 			if (i + strlen(macro_string) >= MAX_MACRO_STRING-1)
-				Sys_Error("TP_ParseMacroString: macro string length > MAX_MACRO_STRING)");
+				break;	//the values can come from a server: cut the message, do not close the game
 			strcpy (&buf[i], macro_string);
 			i += strlen(macro_string);
 			s += 4;	// skip %[<char>]
@@ -1520,7 +1522,7 @@ static char *TP_ParseMacroString (char *s)
 					continue;
 			}
 			if (i + strlen(macro_string) >= MAX_MACRO_STRING-1)
-				Sys_Error("TP_ParseMacroString: macro string length > MAX_MACRO_STRING)");
+				break;	//the values can come from a server: cut the message, do not close the game
 			strcpy (&buf[i], macro_string);
 			i += strlen(macro_string);
 			s += 2;	// skip % and letter
@@ -1842,7 +1844,7 @@ char *TP_LocationName (const vec3_t location)
 	}
 
 	recursive = true;
-	level = Cmd_ExecLevel;
+	level = max(Cmd_ExecLevel, RESTRICT_INSECURE);	//FTESurf P1984: a .loc file's text (it may come with a map): no secret cvars
 	Cmd_ExpandString (locdata[minnum].name, buf, sizeof(buf), &level, false, true, false);
 	recursive = false;
 
@@ -2978,7 +2980,7 @@ void TP_ParsePlayerInfo(player_state_t *oldstate, player_state_t *state, player_
 		else if (!(state->effects & (QWEF_FLAG1|QWEF_FLAG2)) && (oldstate->effects & (QWEF_FLAG1|QWEF_FLAG2)))
 		{
 			vars.lastdrop_time = realtime;
-			strcpy (vars.lastdroploc, Macro_Location());
+			Q_strncpyz (vars.lastdroploc, Macro_Location(), sizeof(vars.lastdroploc));
 		}
 	}
 }
@@ -3191,8 +3193,9 @@ static float TP_RankPoint(item_vis_t *visitem)
 
 static char *Utils_TF_ColorToTeam_Failsafe(int color)
 {
-	int i, j, teamcounts[8], numteamsseen = 0, best = -1;
+	int i, j, numteamsseen = 0, best = -1;
 	char *teams[MAX_CLIENTS];
+	int teamcounts[MAX_CLIENTS];	//as many as teams: every player can name a different team
 
 	memset(teams, 0, sizeof(teams));
 	memset(teamcounts, 0, sizeof(teamcounts));
@@ -3458,10 +3461,10 @@ void TP_UpdateAutoStatus(void)
 	if (!*vars.autoteamstatus && !vars.health)
 	{
 		if (cls.state != ca_active)
-			strcpy(vars.autoteamstatus, newstatus);
+			Q_strncpyz(vars.autoteamstatus, newstatus, sizeof(vars.autoteamstatus));
 		return;	//don't start it with a death (stops spamming of locations when we originally connect, before spawning)
 	}
-	strcpy(vars.autoteamstatus, newstatus);
+	Q_strncpyz(vars.autoteamstatus, newstatus, sizeof(vars.autoteamstatus));
 
 	if (strpbrk(tp_autostatus.string, ";\n\r"))
 		return;	//don't take risks (Patch 1086: CSQC's cvar_set can put a newline here)
@@ -3501,7 +3504,7 @@ void TP_StatChanged (int stat, int value)
 			vars.droppedweapon = pv->stats[STAT_ACTIVEWEAPON];
 
 			vars.deathtrigger_time = realtime;
-			strcpy (vars.lastdeathloc, Macro_Location());
+			Q_strncpyz (vars.lastdeathloc, Macro_Location(), sizeof(vars.lastdeathloc));
 
 			CountNearbyPlayers(true);
 			vars.last_numenemies = vars.numenemies;
@@ -3533,7 +3536,7 @@ void TP_StatChanged (int stat, int value)
 		if (!pv->spectator && cl.teamfortress && ~value & vars.items & (IT_KEY1|IT_KEY2))
 		{
 			vars.lastdrop_time = realtime;
-			strcpy (vars.lastdroploc, Macro_Location());
+			Q_strncpyz (vars.lastdroploc, Macro_Location(), sizeof(vars.lastdroploc));
 		}
 
 		vars.olditems = vars.items;
@@ -3730,12 +3733,14 @@ void TP_Init (void)
 
 	//register all the TeamPlay cvars.
 #define TP_CVAR(name,def) Cvar_Register (&name,	TEAMPLAYVARS);
+#define TP_CVARF(name,def,flags) Cvar_Register (&name,	TEAMPLAYVARS);
 #define TP_CVARC(name,def,callback) Cvar_Register (&name, TEAMPLAYVARS);
 #define TP_CVARAC(name,def,name2,callback) Cvar_Register (&name, TEAMPLAYVARS);
 #define static
 	TP_CVARS;
 #undef static
 #undef TP_CVAR
+#undef TP_CVARF
 #undef TP_CVARC
 #undef TP_CVARAC
 
@@ -3826,7 +3831,10 @@ void CL_Say (qboolean team, char *extra)
 
 	suppress = false;
 
-	s = TP_ParseMacroString (Cmd_Args());
+	if (Cmd_IsInsecure())	//FTESurf P1984: no %-macros (game state) in chat a server or csqc sends as the player
+		s = Cmd_Args();
+	else
+		s = TP_ParseMacroString (Cmd_Args());
 	Q_strncpyz (text, TP_ParseFunChars (s), sizeof(text));
 
 	sendtext[0] = 0;
@@ -3836,7 +3844,8 @@ void CL_Say (qboolean team, char *extra)
 		char buf[1024];
 		int level = Cmd_ExecLevel;
 		Cmd_ExpandString (cl_fakename.string, buf, sizeof(buf), &level, false, true, true);
-		strcpy (buf, TP_ParseMacroString (buf));
+		if (!Cmd_IsInsecure())	//FTESurf: as the message above
+			strcpy (buf, TP_ParseMacroString (buf));
 		Q_snprintfz (sendtext, sizeof(sendtext), "\x0d%s: ", TP_ParseFunChars(buf));
 	}
 

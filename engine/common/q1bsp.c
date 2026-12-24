@@ -3756,6 +3756,16 @@ static void Mod_FindCubemaps(qboolean build)
 
 static void Mod_FindCubemaps_f(void)
 {
+	if (Cmd_IsInsecure())
+	{
+		Con_Printf("%s is not permitted from untrusted commands\n", Cmd_Argv(0));
+		return;
+	}
+	if (!cl.worldmodel || cl.worldmodel->loadstate != MLS_LOADED)
+	{
+		Con_Printf("No world loaded\n");
+		return;
+	}
 	Mod_FindCubemaps(false);
 }
 
@@ -3763,6 +3773,11 @@ static void Mod_BuildCubemaps_f(void)
 {
 	size_t i;
 
+	if (Cmd_IsInsecure())
+	{
+		Con_Printf("%s is not permitted from untrusted commands\n", Cmd_Argv(0));
+		return;
+	}
 	if (!cls.state || !cl.worldmodel || cl.worldmodel->loadstate != MLS_LOADED)
 	{
 		Con_Printf("Please start a map first\n");
@@ -3850,6 +3865,8 @@ void Mod_BSPX_Strip_f(void)
 	int i;
 	struct bspxrw ctx;
 	qboolean found = false;
+	if (Cmd_IsInsecure())
+		return;	//writes the map file
 	if (Cmd_Argc() != 3)
 		Con_Printf("%s FILENAME NAME: removes an extended lump from the named bsp file\n", Cmd_Argv(0));
 	else if (Mod_BSPXRW_Read(&ctx, Cmd_Argv(1)))
@@ -3899,6 +3916,8 @@ static void Mod_BSPX_Injest_f(void)
 	struct bspxrw ctx;
 	qboolean found = false;
 	qofs_t sz;
+	if (Cmd_IsInsecure())
+		return;	//writes the map file
 	if (Cmd_Argc() <= 2)
 		Con_Printf("%s FILENAME <all|LUMPNAMELIST>: inserts external supplementary resources into the bsp. "CON_WARNING"REMEMBER TO BACK-UP FIRST!\n", Cmd_Argv(0));
 	else if (Mod_BSPXRW_Read(&ctx, Cmd_Argv(1)))

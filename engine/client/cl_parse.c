@@ -630,12 +630,118 @@ static qboolean CL_GoldSrc_Canonical(const char *filename, const char *localname
 	return !strcmp(filename, url);
 }
 
+#ifdef WEBCLIENT
+static qboolean CL_WebDownloadToGamedir(const char *localname);
+#endif
+static qboolean CL_DownloadExtIs(const char *ext, const char *end, const char *const *list)
+{	//ext..end as COM_GetFileExtension gives it (".bsp", or "" for none)
+	size_t len;
+	if (*ext++ != '.')
+		return false;
+	len = end - ext;
+	for (; *list; list++)
+		if (strlen(*list) == len && !Q_strncasecmp(ext, *list, len))
+			return true;
+	return false;
+}
+//FTESurf Patch 1974: what a download a server (or its csprogs) can start may be saved as: data the engine reads, in
+//the download area. No programs, scripts or configs (anything exec'd or loaded as code); packages only into this
+//install's own download cache, where they mount untrusted; nothing written over outside the download area. Not
+//applied to the player's own `download` or the menu's map download (DLLF_USEREXPLICIT).
+static qboolean CL_DownloadAllowed(const char *localname, unsigned int flags)
+{
+	static const char *const data[] = {
+		"bsp", "lit", "lux", "ent", "rtlights", "vis", "loc", "nav", "aas", "hms",	//worlds and their data
+		"mdl", "md2", "md3", "md5mesh", "md5anim", "iqm", "psk", "psa", "dpm", "zym", "spr", "sp2", "spr32", "obj",
+		"vvd", "vtx", "phy", "ani", "skin",											//models (Source: vvd vtx phy ani)
+		"pcx", "tga", "png", "jpg", "jpeg", "bmp", "lmp", "wal", "dds", "ktx", "ktx2", "vtf", "vmt", "shader", "wad",
+		"wav", "ogg", "mp3", "flac", "opus",
+		"mvd", "qwd", "dem",														//mvdsv's `download demos/<name>.mvd`
+		NULL};
+	static const char *const packages[] = {"pak", "pk3", "pk4", "pkz", "pkx", "iwd", "kpf", NULL};
+	static const char *const demos[] = {"mvd", "qwd", "dem", NULL};
+	static const char *const gz[] = {"gz", NULL};
+	const char *extend = localname + strlen(localname);
+	const char *ext = COM_GetFileExtension(localname, extend);
+
+	if (flags & DLLF_USEREXPLICIT)
+		return true;
+
+	if (!Q_strncasecmp(localname, "package/", 8))
+	{	//package/<this install's base>/dlcache/<name>.<package>[.<hash>] (FS_GenCachedPakName): not a gamedir's
+		//own packages, which mount trusted, nor a folder the server names
+		const char *dir = localname+8, *rest = strchr(dir, '/'), *name, *h;
+		char dirname[64];
+		if (!rest || Q_strncasecmp(rest, "/dlcache/", 9) || (size_t)(rest - dir) >= sizeof(dirname))
+			return false;
+		Q_strncpyz(dirname, dir, rest - dir + 1);
+		if (FS_GamedirIdentityInstall() && !FS_GamedirAlias(dirname))
+			return false;
+		if (flags & DLLF_OVERWRITE)
+			return false;
+		name = rest + 9;
+		ext = COM_GetFileExtension(name, extend);
+		if (*ext && !CL_DownloadExtIs(ext, extend, packages))
+		{	//a hash after the package's own extension
+			for (h = ext+1; (*h >= '0' && *h <= '9') || (*h >= 'a' && *h <= 'f'); h++)
+				;
+			if (h == extend && h > ext+1)
+			{
+				extend = ext;
+				ext = COM_GetFileExtension(name, extend);
+			}
+		}
+		return CL_DownloadExtIs(ext, extend, packages);
+	}
+
+	if (CL_DownloadExtIs(ext, extend, gz))
+	{	//only a compressed demo
+		extend = ext;
+		ext = COM_GetFileExtension(localname, extend);
+		if (!CL_DownloadExtIs(ext, extend, demos))
+			return false;
+	}
+	if (CL_DownloadExtIs(ext, extend, packages))
+		return CL_GoldSrc_InDir(localname);	//only the catalogue's (CL_EnqueDownload checked); loose ones elsewhere are not mounted anyway
+	if (!Q_strcasecmp(ext, ".dat"))
+	{	//client gamecode only as csprogsvers/<crc>.dat, which loads only when its checksum is the server's
+		const char *h;
+		if (Q_strncasecmp(localname, "csprogsvers/", 12))
+			return false;
+		for (h = localname+12; (*h >= '0' && *h <= '9') || (*h >= 'a' && *h <= 'f') || (*h >= 'A' && *h <= 'F'); h++)
+			;
+		if (h == localname+12 || h != ext)
+			return false;
+	}
+	else if (!CL_DownloadExtIs(ext, extend, data))
+		return false;
+
+	if (flags & DLLF_OVERWRITE)
+	{	//only inside the download area: skins/ is the basegame's folder (DL_Begun), a web map lands in the gamedir
+		if (!Q_strncasecmp(localname, "skins/", 6))
+			return false;
+#ifdef WEBCLIENT
+		if ((flags & DLLF_TRYWEB) && CL_WebDownloadToGamedir(localname))
+			return false;
+#endif
+	}
+	return true;
+}
+
 qboolean CL_EnqueDownload(const char *filename, const char *localname, unsigned int flags)
 {
 	extern cvar_t cl_downloads;
 	downloadlist_t *dl;
 	qboolean webdl = false;
 	char ext[8];
+	//FTESurf: before any check, a name that does not fit its queue entry is refused: the entry's cut copy is what
+	//would be fetched (rname) and written, renamed and placed (localname)
+	if (strlen(filename) >= sizeof(dl->rname) || (localname && strlen(localname) >= sizeof(dl->localname)))
+	{
+		CL_DownloadFailed(filename, NULL, DLFAIL_UNTRIED);
+		Con_Printf("Denying download of \"%.64s\"... (name too long)\n", filename);
+		return false;
+	}
 	//FTESurf Patch 1656: downloads/goldsrc/ holds only packages checked against the catalogue; nothing else may write
 	//there (a server-named file, a package/ local name, the download command). Every enqueue comes through here.
 	if (CL_GoldSrc_InDir(localname ? localname : filename) && !CL_GoldSrc_Canonical(filename, localname))
@@ -666,6 +772,7 @@ qboolean CL_EnqueDownload(const char *filename, const char *localname, unsigned 
 #ifdef CSQC_DAT
 	    || QC_DataPath(localname)	//ftesurf (P1099, P1102): nothing downloaded goes in data/
 #endif
+	    || !CL_DownloadAllowed(localname, flags)	//FTESurf Patch 1974
 	    )
 	{
 		CL_DownloadFailed(filename, NULL, DLFAIL_UNTRIED);
@@ -1030,7 +1137,7 @@ static void CL_SendDownloadStartRequest(downloadlist_t *pending)
 		  DL_Abort a tempname, because DL_Abort's QDL_COMPLETED arm also does
 		  FS_Remove(dl->dclname) and dclname/prefixbytes are set only on the
 		  netchan path -- a web qdownload carries "" there.*/
-		char webtmp[MAX_QPATH];
+		char webtmp[MAX_OSPATH];	//FTESurf: was MAX_QPATH, which cut a long name's stem before adding ".tmp"
 		COM_StripExtension(localname, webtmp, sizeof(webtmp)-5);
 		Q_strncatz(webtmp, ".tmp", sizeof(webtmp));
 
@@ -1397,7 +1504,7 @@ qboolean	CL_CheckOrEnqueDownloadFile (const char *filename, const char *localnam
 		Con_TPrintf ("Unable to download %s in record mode.\n", filename);
 #if defined(MVD_RECORDING) && defined(HAVE_SERVER)
 		if (sv_demoAutoRecord.ival)
-			Con_TPrintf ("Note that ^[%s\\cmd\\%s 0\\^] is enabled.\n", sv_demoAutoRecord.name, sv_demoAutoRecord.name);
+			Con_TPrintf ("Note that ^[%s\\type\\%s 0%s^] is enabled.\n", sv_demoAutoRecord.name, sv_demoAutoRecord.name, Cmd_LinkTag(NULL, NULL));	//FTESurf: a click puts the command on the input line (a cmd link sent it to the server)
 #endif
 		return true;
 	}
@@ -1462,6 +1569,12 @@ qboolean	CL_CheckOrEnqueDownloadFile (const char *filename, const char *localnam
 				Q_snprintfz(weburl, sizeof(weburl), "%s%s", cl_download_mapsrc.string, filename+5);
 			filename = weburl;
 			flags |= DLLF_TRYWEB|DLLF_ALLOWWEB;
+		}
+		if ((flags & DLLF_TRYWEB) && strlen(filename) >= sizeof(((downloadlist_t*)NULL)->rname))
+		{	//FTESurf: a web address too long for the queue entry (CL_EnqueDownload refuses it): over the game
+			//connection, as a failed web fetch of its cut copy did before
+			filename = fname;
+			flags &= ~(DLLF_TRYWEB|DLLF_ALLOWWEB);
 		}
 	}
 
@@ -3697,6 +3810,13 @@ static void CL_ParseDownload (qboolean zlib)
 			CL_DownloadFailed(dl->remotename, dl, DLFAIL_SERVERFILE);
 		return;
 	}
+	if (size + (zlib?2:0) > (int)net_message.cursize - (int)MSG_GetReadCount())
+	{	//FTESurf: a block longer than the message that holds it (it was written from past the message's end)
+		Con_Printf("Download block of %i bytes in a shorter message\n", size);
+		CL_DownloadFailed(dl->remotename, dl, DLFAIL_CORRUPTED);
+		MSG_ReadSkip(size);
+		return;
+	}
 
 	// open the file if not opened yet
 	if (dl->method == DL_QWPENDING)
@@ -3736,6 +3856,8 @@ static void CL_ParseDownload (qboolean zlib)
 			s.next_out = cdata;
 			s.avail_out = sizeof(cdata);
 			zerr = inflate(&s, Z_FULL_FLUSH);
+			if (s.total_out > ulen)
+				Host_EndGame ("CL_ParseZDownload: block inflates past its size");	//FTESurf: was unlimited
 			VFS_WRITE (dl->file, cdata, s.total_out - done);
 			done = s.total_out;
 			if (zerr == Z_STREAM_END)
@@ -3847,6 +3969,11 @@ static void CLDP_ParseDownloadData(void)
 		}
 		else if (start+size < dl->completedbytes)
 			;	//already completed this data
+		else if (start+size > dl->size)
+		{	//FTESurf: past the size it began with (that stopped nowhere)
+			CL_DownloadFailed(dl->remotename, dl, DLFAIL_CORRUPTED);
+			return;
+		}
 		else
 		{
 			int offset = dl->completedbytes-start;	//we may already have completed some chunk already
@@ -3870,8 +3997,7 @@ static void CLDP_ParseDownloadData(void)
 static void CLDP_ParseDownloadBegin(char *s)
 {
 	qdownload_t *dl = cls.download;
-	char buffer[8192];
-	qofs_t size, pos, chunk;
+	qofs_t size;
 	char *fname;
 	Cmd_TokenizeString(s, false, false);
 	size = (qofs_t)strtoull(Cmd_Argv(1), NULL, 0);
@@ -3932,6 +4058,12 @@ static void CLDP_ParseDownloadBegin(char *s)
 		return;
 	}
 
+	if (size > 0x7fffffff)
+	{	//FTESurf: the server's word for the size; past 2 GiB is refused
+		Con_Printf("Download of %s refused: %"PRIu64" bytes\n", fname, (quint64_t)size);
+		CL_DownloadFailed(dl->remotename, dl, DLFAIL_SERVERFILE);
+		return;
+	}
 	dl->sizeunknown = false;
 	dl->size = size;
 	if (!DL_Begun(dl))
@@ -3941,17 +4073,8 @@ static void CLDP_ParseDownloadBegin(char *s)
 	}
 
 	CL_SendClientCommand(true, "sv_startdownload");
-
-	//fill the file with 0 bytes, for some reason
-	memset(buffer, 0, sizeof(buffer));
-	for (pos = 0, chunk = 1; chunk; pos += chunk)
-	{
-		chunk = size - pos;
-		if (chunk > sizeof(buffer))
-			chunk = sizeof(buffer);
-		VFS_WRITE(dl->file, buffer, chunk);
-	}
-	VFS_SEEK(dl->file, 0);
+	//FTESurf: no zero-fill of `size` bytes first (on the main thread, write errors ignored): the data comes in order
+	//from the start (CLDP_ParseDownloadData never writes past a gap), and CLDP_ParseDownloadFinished checks what came.
 }
 
 static void CLDP_ParseDownloadFinished(char *s)
@@ -4793,7 +4916,7 @@ void CL_ParseEstablished(void)
 			security = localtext("^["S_COLOR_RED"plain-text\\tip\\"CON_WARNING"Do not type passwords as they can potentially be seen by network sniffers^]");
 
 		Con_Printf ("\r");
-		Con_TPrintf ("Connected to ^["S_COLOR_BLUE"%s"S_COLOR_GRAY"%s\\type\\connect %s%s^] (%s).\n", cls.servername, fp, cls.servername, fp, security);
+		Con_TPrintf ("Connected to ^["S_COLOR_BLUE"%s"S_COLOR_GRAY"%s\\type\\connect %s%s%s^] (%s).\n", cls.servername, fp, cls.servername, fp, Cmd_LinkTag(cls.servername, fp), security);
 	}
 }
 
@@ -4991,6 +5114,11 @@ static void CLNQ_ParseServerData(void)		//Doesn't change gamedir - use with caut
 			str = MSG_ReadString();
 		cl.allocated_client_slots = MSG_ReadPlayer();
 	}
+	if (cl.allocated_client_slots > MAX_CLIENTS)
+	{	//before anything (like the game folder change) can loop over cl.players
+		cl.allocated_client_slots = MAX_CLIENTS;
+		Con_Printf ("\nWarning, this server supports more than %i clients, additional clients will do bad things\n", MAX_CLIENTS);
+	}
 	if (str)
 	{
 		const char *dir = CL_ServerGamedir(str);
@@ -5001,11 +5129,6 @@ static void CLNQ_ParseServerData(void)		//Doesn't change gamedir - use with caut
 	}
 	else
 		*cl_servergamedir = 0;
-	if (cl.allocated_client_slots > MAX_CLIENTS)
-	{
-		cl.allocated_client_slots = MAX_CLIENTS;
-		Con_Printf ("\nWarning, this server supports more than %i clients, additional clients will do bad things\n", MAX_CLIENTS);
-	}
 
 	cl.splitclients = 1;
 
@@ -5248,22 +5371,25 @@ static void CLQEX_ParsePrompt(void)
 }
 static char *CLQEX_ReadStrings(void)
 {
-	unsigned short count = MSG_ReadShort(), a;
+	unsigned short count = MSG_ReadShort(), a, numargs;
 	const char *arg[256];
 	static char formatted[8192];
 	char inputs[65536];
 	size_t ofs = 0;
 	for (a = 0; a < count && a < countof(arg); )
 	{
+		if (sizeof(inputs)-ofs-1 < 2)
+			break;	//MSG_ReadStringBuffer has no limit for size 0 (and writes 2 bytes for 1); the rest are skipped below
 		arg[a++] = MSG_ReadStringBuffer(inputs+ofs, sizeof(inputs)-ofs-1);
 		ofs += strlen(inputs+ofs)+1;
 		if (ofs >= sizeof(inputs))
 			break;
 	}
+	numargs = a;	//arg[0..numargs-1] were read; the rest are not set (and count can pass countof(arg))
 	for (; a < count; a++)
 		MSG_ReadString(); //don't lose space, though we can't buffer it.
 
-	TL_Reformat(com_language, formatted, sizeof(formatted), a, arg);
+	TL_Reformat(com_language, formatted, sizeof(formatted), numargs, arg);
 	return formatted;
 }
 
@@ -5857,10 +5983,10 @@ static void CLQ2_UpdateConfigString (unsigned int i, char *s)
 	else if (i > Q2EXCS_STATUSBAR && i < Q2EXCS_AIRACCEL)
 		; //trailing statusbar
 	else if (i == Q2EXCS_MAXCLIENTS)
-	{
-		i = atoi(s);
-		if (i > 1)
-			cl.allocated_client_slots = i;
+	{	//cl.players has MAX_CLIENTS entries (and i is unsigned)
+		int slots = atoi(s);
+		if (slots > 1)
+			cl.allocated_client_slots = min(slots, MAX_CLIENTS);
 	}
 	else if (i >= Q2EXCS_LIGHTS && i < Q2EXCS_LIGHTS+Q2EXMAX_LIGHTSTYLES)
 	{
@@ -7588,6 +7714,7 @@ void CL_PrintChat(player_info_t *plr, char *msg, int plrflags)
 	extern cvar_t cl_parsewhitetext;
 	qboolean memessage = false;
 	char fullchatmessage[2048];
+	char safename[256];
 
 	fullchatmessage[0] = 0;
 	/*if (plrflags & TPM_FAKED)
@@ -7672,6 +7799,7 @@ void CL_PrintChat(player_info_t *plr, char *msg, int plrflags)
 		TTS_SayChatString(&msg);
 #endif
 
+		name = (char*)Con_LinkSafeName(name, safename, sizeof(safename));	//FTESurf: inside the engine's own link
 		if (plrflags & (TPM_TEAM|TPM_OBSERVEDTEAM)) // for team chat don't highlight the name, just the brackets
 		{
 			Q_strncatz(fullchatmessage, va("(^[^7%s%s^d\\player\\%i^])", name_coloured?"^m":"", name, (int)(plr-cl.players)), sizeof(fullchatmessage));
@@ -7857,7 +7985,8 @@ static void CL_PrintStandardMessage(char *msgtext, int printlevel)
 				c = '0' + CL_PlayerColor(foundp, &coloured);
 
 			// print name
-			Q_strncatz(fullmessage, va("^[%s^%c%s^d\\player\\%i^]", coloured?"^m":"", c, foundp->name, (int)(foundp - cl.players)), sizeof(fullmessage));
+			char safename[256];	//FTESurf: the name inside the engine's own link
+			Q_strncatz(fullmessage, va("^[%s^%c%s^d\\player\\%i^]", coloured?"^m":"", c, Con_LinkSafeName(foundp->name, safename, sizeof(safename)), (int)(foundp - cl.players)), sizeof(fullmessage));
 		}
 		else
 			break; //nope, can't find anyone in there...
@@ -8152,7 +8281,7 @@ static void CL_ParseStuffCmd(char *msg, int destsplit)	//this protects stuffcmds
 			int i;
 			char *mname;
 			Cmd_TokenizeString(stufftext+7, false, false);
-			for (i = 0; i < Cmd_Argc(); i++)
+			for (i = 0; i < Cmd_Argc() && i < MAX_VWEP_MODELS; i++)
 			{
 				mname = Cmd_Argv(i);
 				if (strcmp(mname, "-"))
@@ -9457,8 +9586,8 @@ static char *CLQ2EX_ReformatBinds(int seat, const char *source, char *buffer, si
 
 		rep = va("<%s> %s\n", key, rep);
 
-		if (s+strlen(rep) >= buffer+buffersize)
-			rep = "";	//would overflow, just strip it out instead.
+		if ((size_t)(s-buffer)+strlen(rep)+strlen(e)+1 > buffersize)
+			rep = "";	//would overflow (with the text after it), just strip it out instead.
 		memmove(s+strlen(rep), e, strlen(e)+1);
 		memcpy(s, rep, strlen(rep));
 		s += strlen(rep);
@@ -9472,7 +9601,7 @@ static void CLQ2EX_LocPrint(int targetseat)
 	qbyte level = flags&7;
 	qboolean broadcast = !!(flags & (1<<3));	//meaningful clientside for splitscreen, at least with centerprints.
 	qboolean nonotify = flags & (1<<4);
-	unsigned short count, a;
+	int count, a, numargs;
 	const char *arg[256];
 	static char formatted[8192];
 	char inputs[8192];
@@ -9480,8 +9609,10 @@ static void CLQ2EX_LocPrint(int targetseat)
 	char *s;
 	arg[0] = MSG_ReadString();
 	count = MSG_ReadByte();
-	for (a = 1; a <= count && a < countof(arg); )
+	for (a = 1; a <= count && a < countof(arg) && !msg_badread; )
 	{
+		if (sizeof(inputs)-ofs-1 < 2)
+			break;	//MSG_ReadStringBuffer has no limit for size 0 (and writes 2 bytes for 1); the rest are skipped below
 		arg[a] = MSG_ReadStringBuffer(inputs+ofs, sizeof(inputs)-ofs-1);
 		if (!strncmp(arg[a], "##P", 3))
 		{
@@ -9497,10 +9628,11 @@ static void CLQ2EX_LocPrint(int targetseat)
 		if (ofs >= sizeof(inputs))
 			break;
 	}
-	for (; a <= count; a++)
+	numargs = a;	//arg[0..numargs-1] were read; the rest are not set
+	for (; a <= count && !msg_badread; a++)
 		MSG_ReadString(); //don't lose space, though we can't buffer it.
 
-	TL_Reformat(com_language, formatted, sizeof(formatted), a, arg);
+	TL_Reformat(com_language, formatted, sizeof(formatted), numargs, arg);
 
 	if (level == 4)
 	{	//'typewriter'...
@@ -10770,7 +10902,7 @@ void CLNQ_ParseServerMessage (void)
 				MSG_ReadString();
 			else
 			{
-				strcpy(cl.players[u].name, MSG_ReadString());
+				Q_strncpyz(cl.players[u].name, MSG_ReadString(), sizeof(cl.players[u].name));
 				if (*cl.players[u].name)
 					cl.players[u].userid = u+1;
 				InfoBuf_SetValueForKey(&cl.players[u].userinfo, "name", cl.players[u].name);
@@ -11081,7 +11213,8 @@ void CLNQ_ParseServerMessage (void)
 				qbyte chatcolour = MSG_ReadByte();
 				char *pcols[] = {S_COLOR_WHITE,S_COLOR_GREEN,S_COLOR_CYAN, S_COLOR_YELLOW};
 				char *ccols[] = {S_COLOR_WHITE,S_COLOR_CYAN};	//say, say_team
-				Con_Printf("^[%s%s"/*"\\player\\%i"*/"^]: ", pcols[plcolour%countof(pcols)], MSG_ReadString());
+				char safename[256];	//FTESurf: the server's text inside the engine's own link
+				Con_Printf("^[%s%s"/*"\\player\\%i"*/"^]: ", pcols[plcolour%countof(pcols)], Con_LinkSafeName(MSG_ReadString(), safename, sizeof(safename)));
 				Con_Printf("%s%s\n", ccols[chatcolour%countof(ccols)], MSG_ReadString());
 				break;
 			}

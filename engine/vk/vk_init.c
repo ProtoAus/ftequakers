@@ -16,7 +16,11 @@ static cvar_t vk_debug							= CVARFD("vk_debug",					"0", CVAR_VIDEOLATCH, "Reg
 static cvar_t vk_dualqueue						= CVARFD("vk_dualqueue",				"", CVAR_VIDEOLATCH, "Attempt to use a separate queue for presentation. Blank for default.");
 static cvar_t vk_gpu_profile = CVARD("vk_gpu_profile", "0", "Log completed Vulkan GPU spans including the sorted render queue, and the slowest CPU acquire with its submission, presentation and image request timings (every N frames; 0 disables). GPU spans exclude acquire/present.");
 static cvar_t vk_dlss = CVARFD("vk_dlss", "0", CVAR_ARCHIVE, "Experimental Vulkan DLSS Super Resolution: 0 off, 1 Quality, 2 DLAA (native size), 3 Balanced, 4 Performance, 5 Ultra Performance. NVIDIA RTX only, with your own DLSS files in the dlss folder and vid_multisample 0.");
+static cvar_t vk_dlss_nr = CVARFD("vk_dlss_nr", "0", CVAR_ARCHIVE, "Experimental NVIDIA DLSS 5 Neural Rendering: 0 off, 1 Subtle, 2 Medium, 3 Full. Windows Vulkan, compatible RTX, NR companion and runtime, MSAA off. Independent of vk_dlss.");
+static cvar_t vk_dlss_status = CVARFD("vk_dlss_status", "", CVAR_NOSET|CVAR_NOSAVE, "Vulkan DLSS SR availability or last world view status.");
+static cvar_t vk_dlss_nr_status = CVARFD("vk_dlss_nr_status", "", CVAR_NOSET|CVAR_NOSAVE, "Vulkan DLSS NR availability or last world view status.");
 #include "vk_lowlatency.inc"
+#include "vk_smoothmotion.inc"
 static cvar_t vk_motion_preview = CVARD("vk_motion_preview", "0", "Preview camera-only motion vectors in the Vulkan main view. Native scale and no MSAA. 2 also logs history resets. Does not enable DLSS.");
 /*FTESurf Patch 2169: the three Source paths GL always draws, on.  Off, a Source map with HDR lighting stayed at exposure 1
   where GL meters it (surf_dragonfall's floor 38 against GL's 51; 51 with this on; MSAA, bloom and r_dither each off still
@@ -41,12 +45,35 @@ static cvar_t vK_khr_fragment_shading_rate		= CVARFD("vK_khr_fragment_shading_ra
 static cvar_t vk_ext_astc_decode_mode			= CVARFD("vk_ext_astc_decode_mode",		"",	CVAR_VIDEOLATCH, "Enables reducing texture cache sizes for LDR ASTC-compressed textures.");
 #endif
 #ifdef VK_KHR_ray_query
-static cvar_t vk_khr_ray_query					= CVARFD("vk_khr_ray_query",			"",	CVAR_VIDEOLATCH, "Required for the use of hardware raytraced shadows.");
+static cvar_t vk_khr_ray_query					= CVARFD("vk_khr_ray_query",			"",	CVAR_VIDEOLATCH, "Required for Vulkan hardware material rays and raytraced shadows. Empty uses the device capability; 0 disables both on restart.");
 #endif
 extern cvar_t vid_srgb, vid_vsync, vid_triplebuffer, r_stereo_method, vid_multisample, vid_bpp;
 
 texid_t r_blackcubeimage, r_whitecubeimage;
 
+
+// P2672: a momentary visual A/B, not a settings change. A second binding
+// can hold the comparison after the first releases. A plain '-' clears both.
+static int vk_dlss_comparekeys[2];
+static void VK_DLSS_Compare_f(void)
+{
+	int key;
+	// Menu bindings run at RESTRICT_INSECURE. This command only selects a
+	// pre-rendered image, never modifies a setting or loads code. Reject the server.
+	if (Cmd_FromGamecode())
+		return;
+	key = Cmd_Argc() > 1 ? atoi(Cmd_Argv(1)) : -1;
+	if (Cmd_Argv(0)[0] == '-')
+	{
+		if (key == -1 || vk_dlss_comparekeys[0] == key) vk_dlss_comparekeys[0] = 0;
+		if (key == -1 || vk_dlss_comparekeys[1] == key) vk_dlss_comparekeys[1] = 0;
+	}
+	else if (key && key != vk_dlss_comparekeys[0] && key != vk_dlss_comparekeys[1])
+	{
+		if (!vk_dlss_comparekeys[0]) vk_dlss_comparekeys[0] = key;
+		else if (!vk_dlss_comparekeys[1]) vk_dlss_comparekeys[1] = key;
+	}
+}
 
 void VK_RegisterVulkanCvars(void)
 {
@@ -73,7 +100,16 @@ void VK_RegisterVulkanCvars(void)
 	}
 	Cvar_Register (&vk_motion_preview, VKRENDEREROPTIONS);
 	Cvar_Register (&vk_dlss, VKRENDEREROPTIONS);
+	Cvar_Register (&vk_dlss_nr, VKRENDEREROPTIONS);
+	Cvar_Register (&vk_dlss_status, VKRENDEREROPTIONS);
+	Cvar_Register (&vk_dlss_nr_status, VKRENDEREROPTIONS);
+	Cmd_AddCommandD("+dlss_compare", VK_DLSS_Compare_f, "Hold to view the scene without Neural Rendering. SR stays on; NR keeps running for instant comparison, not benchmarking.");
+	Cmd_AddCommandD("-dlss_compare", VK_DLSS_Compare_f, "Release to see Neural Rendering again.");
 	Cvar_Register (&vk_reflex, VKRENDEREROPTIONS);	//FTESurf Patch 2656
+#ifdef VK_SMOOTHMOTION
+	Cvar_Register (&vk_smooth_motion, VKRENDEREROPTIONS);	//FTESurf Patch 2693
+	Cvar_Register (&vk_smooth_motion_status, VKRENDEREROPTIONS);
+#endif
 #ifdef VKLAT_REFLEX
 	Cvar_Register (&vk_nv_low_latency2, VKRENDEREROPTIONS);
 #endif
@@ -3310,6 +3346,7 @@ static void VK_Shutdown_PostProc(void)
 	// The shader registry is freed even when Wayland retains the Vulkan state.
 	vk.scenepp_rescale = NULL;
 	vkfsr_easu = vkfsr_rcas = NULL;	//FTESurf Patch 2371
+	vkdlss.signal = vkdlss.restore = NULL;	//P2671: registry-owned shaders
 	vk.scenepp_waterwarp = NULL;
 	vk.scenepp_antialias = NULL;
 	memset(&vktaa, 0, sizeof(vktaa));	//rt/$taa0/1 and the resolve shaders go with the registry
@@ -4365,7 +4402,7 @@ static void VK_R_RenderView_Window(void)
 	const char *dest = r_refdef.rt_destcolour[0].texname;
 	const qboolean rtview = *dest ? strcmp(dest, "megascreeny") != 0 : *r_refdef.rt_depth.texname != 0;
 	qboolean scenedepth, forcedtarget, hdrview;
-	qboolean motionview, temporalview, dlssview = false;
+	qboolean motionview, temporalview, nrview, dlssview = false;
 	float dlssjx = 0, dlssjy = 0, motionvm = 0;
 	double motionpv[16] = {0};
 	vec3_t motionorg = {0}, motionforward = {0};
@@ -4595,10 +4632,13 @@ static void VK_R_RenderView_Window(void)
 	}
 	screenrect = r_refdef.pxrect;
 	dlssview = temporalview && !motionview && vk_dlss.ival && VK_DLSS_Size(vk_dlss.ival, screenrect);
-	if (!vk_dlss.ival)
-		VK_DLSS_Why(true);	//off: forget what was said
-	else if (!rtview && !*dest && !r_refdef.recurse && !(r_refdef.flags & RDF_NOWORLDMODEL) && !scr_disabled_for_loading)
-		VK_DLSS_Why(dlssview);
+	nrview = temporalview && !motionview && vkdlss.nr.available && vk_dlss_nr.ival >= 1 && vk_dlss_nr.ival <= 3;
+	if (!rtview && !*dest && !r_refdef.recurse && !(r_refdef.flags & RDF_NOWORLDMODEL) && !scr_disabled_for_loading &&
+		(!vkmotion.valid || vkmotion.lastframe != vkmotion.frame))
+	{
+		VK_DLSS_View(&vkdlss.sr, vk_dlss.ival, dlssview);
+		VK_DLSS_View(&vkdlss.nr, vk_dlss_nr.ival, nrview);
+	}
 	if (taaview && dlssview)
 		vktaa.valid = false;
 	if (dlssview)
@@ -4659,7 +4699,7 @@ static void VK_R_RenderView_Window(void)
 		speedblur.view_frame = scr_frame_serial;
 		blurpass = R_SpeedBlur_Begin() > 0;
 	}
-	forcedtarget = (scenedepth || taaview || hdrview || blurview || motionview) && !(r_refdef.flags & RDF_RENDERSCALE);
+	forcedtarget = (scenedepth || taaview || hdrview || blurview || motionview || nrview) && !(r_refdef.flags & RDF_RENDERSCALE);
 	if (forcedtarget)
 		r_refdef.flags |= RDF_RENDERSCALE;
 
@@ -4688,7 +4728,7 @@ static void VK_R_RenderView_Window(void)
 	if (!rtview && !(r_refdef.flags & RDF_NOWORLDMODEL) && VK_R_RenderScene_Cubemap(rt))
 	{
 		r_refdef.flags &= ~RDF_FISHEYE;
-		taaview = fsrview = motionview = dlssview = false;	//not one perspective camera
+		taaview = fsrview = motionview = dlssview = nrview = false;	//not one perspective camera
 		if (vklw_view)
 			LateWarp_ViewDrawn();	//FTESurf Patch 2657: composited as drawn
 	}
@@ -4700,7 +4740,7 @@ static void VK_R_RenderView_Window(void)
 		speedblur.capture = false;
 		if (blurpass && rt != rtscreen)
 			blurscene = rt;
-		if (motionview || dlssview)
+		if (motionview || dlssview || nrview)
 		{
 			double view[16], proj[16];
 			int i;
@@ -4709,8 +4749,15 @@ static void VK_R_RenderView_Window(void)
 				view[i] = r_refdef.m_view[i];
 				proj[i] = r_refdef.m_projection_std[i];
 			}
-			if (dlssview && vktaa.curpvset)
+			if ((dlssview || taaview) && vktaa.curpvset)
+			{
 				memcpy(motionpv, vktaa.curpv, sizeof(motionpv));
+				if (taaview)
+				{
+					dlssjx = -0.5f * vktaa.jx * rt->width;
+					dlssjy = 0.5f * vktaa.jy * rt->height;
+				}
+			}
 			else
 				VK_TAA_MatMul(proj, view, motionpv);
 			motionvm = R_ViewmodelDepthLimit(r_refdef.m_projection_view);
@@ -4804,21 +4851,46 @@ static void VK_R_RenderView_Window(void)
 		}
 	}
 	vktaa.jitter = false;	//FTESurf Patch 2203
-	if ((motionview || (dlssview && vktaa.curpvset)) && rt != rtscreen)
+	if ((motionview || nrview || dlssview) && rt != rtscreen)
 	{
 		qboolean reset;
 		float dt = bound(0.0, (realtime - vkmotion.lasttime) * 1000.0, 250.0);
-		texid_t motion = VK_MotionVectors(rt, &screenrect, motionpv, motionorg, motionforward, dlssview, dlssjx, dlssjy, motionvm, &reset);
-		if (motion && dlssview)
+		struct vk_rendertarg *scene = rt;
+		texid_t motion = VK_MotionVectors(scene, &screenrect, motionpv, motionorg, motionforward, dlssview || nrview, dlssjx, dlssjy, motionvm, &reset);
+		if (!motion || (dlssview && !vktaa.curpvset))
 		{
-			struct vk_rendertarg *up = VK_DLSS_Pass(rt, motion, reset, dlssjx, dlssjy, dt);
-			if (up != rt)
-				r_refdef.flags &= ~RDF_ANTIALIAS;
-			rt = up;
+			if (dlssview) VK_DLSS_Failed(&vkdlss.sr, "Motion inputs unavailable");
+			if (nrview) VK_DLSS_Failed(&vkdlss.nr, "Motion inputs unavailable");
 		}
-		else if (dlssview)
-			VK_DLSS_Fallback("motion inputs unavailable");
-		else if (motion && VK_MotionPreview(motion))
+		else if (dlssview || nrview)
+		{
+			if (dlssview)
+			{
+				rt = VK_DLSS_Pass(&vkdlss.sr, scene, rt, motion, reset, dlssjx, dlssjy, dt);
+				if (rt != scene)
+					r_refdef.flags &= ~RDF_ANTIALIAS;
+			}
+			else if (taaview)
+			{
+				rt = VK_TAA_Pass(scene);
+				taaview = false;
+			}
+			if (nrview)
+			{
+				if (dlssview && rt == scene)	// failed SR left a jittered, low-resolution scene
+					VK_DLSS_View(&vkdlss.nr, 0, false);
+				else
+				{
+					struct vk_rendertarg *enhanced = VK_DLSS_Pass(&vkdlss.nr, scene, rt, motion, reset, dlssjx, dlssjy, dt);
+					// Keep NR history warm and all other settings unchanged while showing the original.
+					if (enhanced != rt && (vk_dlss_comparekeys[0] || vk_dlss_comparekeys[1]))
+						VK_DLSS_Status(&vkdlss.nr, "Comparing: NR off");
+					else
+						rt = enhanced;
+				}
+			}
+		}
+		else if (VK_MotionPreview(motion))
 		{
 			if (forcedtarget)
 				r_refdef.flags &= ~RDF_RENDERSCALE;
@@ -4890,16 +4962,14 @@ static void VK_R_RenderView_Window(void)
 		// Like GL, apply user display gamma after the authored colour grade.
 		if (r_refdef.flags & RDF_SCENEGAMMA)
 		{
-			shader_t *s = R_RegisterShader("fte_scenegamma", 0,
-				"{\n"
-					"program ftesurf_scenegamma\n"
-					"affine\n"
-					"{\n"
-						"map $sourcecolour\n"
-						"nodepthtest\n"
-					"}\n"
-				"}\n"
-				);
+			// A cvar specialisation marks r_dither CVAR_SHADERSYSTEM and a
+			// toggle then reloads every world program. Only this pass needs
+			// the value. Cache both static programs under distinct materials.
+#define VK_SCENE_GAMMA(arg) "{\nprogram ftesurf_scenegamma" arg "\naffine\n{\nmap $sourcecolour\nnodepthtest\n}\n}\n"
+			shader_t *s = r_dither.value > 0 ?
+				R_RegisterShader("fte_scenegamma_dither", 0, VK_SCENE_GAMMA("#DITHER")) :
+				R_RegisterShader("fte_scenegamma", 0, VK_SCENE_GAMMA(""));
+#undef VK_SCENE_GAMMA
 
 			r_refdef.flags &= ~RDF_SCENEGAMMA;
 			vk.sourcecolour = &rt->q_colour;
@@ -5801,7 +5871,7 @@ qboolean VK_SCR_GrabBackBuffer(void)
 	//grab the first unused
 	Sys_LockConditional(vk.submitcondition);
 	// Use rendered-frame continuity, not host ticks (which can advance without acquiring a backbuffer).
-	if (vk_motion_preview.ival || (vk_dlss.ival && vkdlss.active))
+	if (vk_motion_preview.ival || (vk_dlss.ival && vkdlss.sr.available) || (vk_dlss_nr.ival && vkdlss.nr.available))
 		++vkmotion.frame;
 	else
 		vkmotion.valid = false;
@@ -6996,6 +7066,9 @@ qboolean VK_CreateInstance(vrsetup_t *info, char *vrexts, void *result)
 		*vrexts++ = 0;
 	}
 
+#ifdef VK_SMOOTHMOTION
+	VK_SmoothMotion_Request();
+#endif
 	err = vkCreateInstance(&inst_info, vkallocationcb, &vk.instance);
 	if (err == VK_ERROR_LAYER_NOT_PRESENT && inst_info.enabledLayerCount>0 && !strcmp(inst_info.ppEnabledLayerNames[inst_info.enabledLayerCount-1], "VK_LAYER_KHRONOS_validation"))
 	{	//if we can't do debugging then just try to create a context without it.
@@ -7511,6 +7584,9 @@ qboolean VK_Init(rendererstate_t *info, const char *const*sysextnames, unsigned 
 					vk_nvidia_wayland = true;
 #endif
 
+#ifdef VK_SMOOTHMOTION
+		VK_SmoothMotion_Device(props.properties.vendorID, props.properties.deviceID);
+#endif
 		vk.apiversion = props.properties.apiVersion;
 		if (vk.apiversion > app.apiVersion)
 			vk.apiversion = app.apiVersion;	//cap it to the instance version...
@@ -7679,7 +7755,7 @@ qboolean VK_Init(rendererstate_t *info, const char *const*sysextnames, unsigned 
 			}
 		}
 		vk.timestampbits = queueprops[vk.queuefam[0]].timestampValidBits;
-		if (vkdlss.eligible && !(queueprops[vk.queuefam[0]].queueFlags & VK_QUEUE_COMPUTE_BIT))
+		if (VK_DLSS_Any() && !(queueprops[vk.queuefam[0]].queueFlags & VK_QUEUE_COMPUTE_BIT))
 			VK_DLSS_Fallback("graphics queue does not support compute");
 	}
 
@@ -7707,8 +7783,34 @@ qboolean VK_Init(rendererstate_t *info, const char *const*sysextnames, unsigned 
 	}
 
 #ifdef VK_KHR_ray_query
-	if ((vk.khr_ray_query && !vk.khr_acceleration_structure) || vk.apiversion < VK_API_VERSION_1_2)
-		vk.khr_ray_query = false;	//doesn't make sense.
+	// An advertised extension doesn't guarantee the corresponding feature
+	// bits. Never make device creation depend on an optional graphics effect.
+	vk.materialqueries = false;
+	if (vk.khr_ray_query && vk.khr_acceleration_structure && vk.khr_deferred_host_operations &&
+		vk.apiversion >= VK_API_VERSION_1_2 && (queueprops[vk.queuefam[0]].queueFlags & VK_QUEUE_COMPUTE_BIT))
+	{
+		PFN_vkGetPhysicalDeviceFeatures2 getfeatures = (PFN_vkGetPhysicalDeviceFeatures2)vkGetInstanceProcAddr(vk.instance, "vkGetPhysicalDeviceFeatures2");
+		PFN_vkGetPhysicalDeviceProperties2 getprops = (PFN_vkGetPhysicalDeviceProperties2)vkGetInstanceProcAddr(vk.instance, "vkGetPhysicalDeviceProperties2");
+		VkPhysicalDeviceRayQueryFeaturesKHR rq = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR};
+		VkPhysicalDeviceAccelerationStructureFeaturesKHR as = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR, &rq};
+		VkPhysicalDeviceVulkan12Features f12 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &as};
+		VkPhysicalDeviceFeatures2 f = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &f12};
+		VkPhysicalDeviceAccelerationStructurePropertiesKHR limits = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR};
+		VkPhysicalDeviceProperties2 prop = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &limits};
+		if (getfeatures && getprops)
+		{
+			getfeatures(vk.gpu, &f);
+			getprops(vk.gpu, &prop);
+		}
+		vk.khr_ray_query = rq.rayQuery && as.accelerationStructure && f12.bufferDeviceAddress;
+		vk.rayscratchalign = limits.minAccelerationStructureScratchOffsetAlignment;
+		vk.raymaxtriangles = min(limits.maxPrimitiveCount, 524288u);
+		vk.materialqueries = vk.khr_ray_query && f12.shaderSampledImageArrayNonUniformIndexing &&
+			vk.rayscratchalign && vk.raymaxtriangles && limits.maxGeometryCount && limits.maxInstanceCount &&
+			limits.maxDescriptorSetAccelerationStructures && limits.maxPerStageDescriptorAccelerationStructures;
+	}
+	else
+		vk.khr_ray_query = false;
 #endif
 #ifdef VK_KHR_acceleration_structure
 	if ((vk.khr_acceleration_structure && !vk.khr_ray_query) || vk.apiversion < VK_API_VERSION_1_2)
@@ -7785,7 +7887,7 @@ qboolean VK_Init(rendererstate_t *info, const char *const*sysextnames, unsigned 
 				Con_DPrintf("Unavailable %s.\n", knowndevexts[e].name);
 		}
 
-		if (vkdlss.eligible)
+		if (VK_DLSS_Any())
 		{
 			VkPhysicalDeviceProperties props;
 			vkGetPhysicalDeviceProperties(vk.gpu, &props);
@@ -7802,7 +7904,7 @@ qboolean VK_Init(rendererstate_t *info, const char *const*sysextnames, unsigned 
 				else
 					VK_DLSS_Fallback("cannot enumerate device extensions");
 				free(ext);
-				if (vkdlss.eligible)
+				if (VK_DLSS_Any())
 				{
 					features.shaderStorageImageExtendedFormats = avail.shaderStorageImageExtendedFormats;
 					features.shaderStorageImageReadWithoutFormat = avail.shaderStorageImageReadWithoutFormat;
@@ -7870,6 +7972,7 @@ qboolean VK_Init(rendererstate_t *info, const char *const*sysextnames, unsigned 
 			rayquery.pNext = next;
 			next = &rayquery;	//now linked
 			rayquery.rayQuery = true;
+			vk12features.shaderSampledImageArrayNonUniformIndexing = vk.materialqueries;
 		}
 #endif
 #ifdef VK_KHR_acceleration_structure

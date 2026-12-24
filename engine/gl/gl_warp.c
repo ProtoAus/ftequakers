@@ -398,7 +398,7 @@ static int QDECL R_ForceSky_Enumerated (const char *name, qofs_t flags, time_t m
 			if (ctx->ctx)
 				ctx->ctx->cb(base, NULL, NULL, ctx->ctx);
 			else
-				Con_Printf("\t^[%s\\type\\%s %s^]\n", base, r_skyboxname.name, base);
+				Con_Printf("\t^[%s\\type\\%s %s%s^]\n", base, r_skyboxname.name, base, Cmd_LinkTag(base, NULL));
 		}
 	}
 	return true;

@@ -84,7 +84,7 @@ static cvar_t	net_enable_kexlobby			= CVARD("net_enable_"KEXLOBBY,			"0", "If en
 #endif
 #ifdef HAVE_CLIENT
 //FTESurf Patch 2089: the client side of the same transport, off until the player turns it on. Servers, maps and gamecode cannot set it.
-static cvar_t	cl_q2e_enable				= CVARFD("cl_q2e_enable",				"0", CVAR_ARCHIVE|CVAR_NOTFROMSERVER, "Allows connections to Quake II rerelease LAN servers: the connectq2e command, "KEXLOBBY":// addresses, a redirect to one, and the "KEXLOBBY" probe on Quake II connects.\n0: off (default); such connections are refused, never tried as plain udp. 1: on.\nOnly you can set this.");
+static cvar_t	cl_q2e_enable				= CVARFD("cl_q2e_enable",				"0", CVAR_ARCHIVE|CVAR_NOTFROMSERVER, "Allows connections to Quake II rerelease LAN servers: the connectq2e command, "KEXLOBBY":// addresses, a redirect to one, and the "KEXLOBBY" probe on Quake II connects.\n0: off (default); such connections are refused, never tried as plain udp. 1: on.\nJoining also needs cl_q2q3_enable 1 (Quake II and III servers).\nOnly you can set this.");
 #endif
 #endif
 
@@ -177,10 +177,11 @@ static void QDECL NET_Enable_DTLS_Changed(struct cvar_s *var, char *oldvalue)
 	}
 #endif
 }
-cvar_t net_enable_dtls		= CVARAFCD("net_enable_dtls", "", "sv_listen_dtls", 0, NET_Enable_DTLS_Changed, "Controls serverside dtls support.\n0: dtls blocked, not advertised.\n1: clientside choice.\n2: used where possible (recommended setting).\n3: disallow non-dtls clients (sv_port_tcp should be eg tls://[::]:27500 to also disallow unencrypted tcp connections).");
-cvar_t dtls_psk_hint		= CVARFD("dtls_psk_hint", "", CVAR_NOUNSAFEEXPAND, "For DTLS-PSK handshakes. This specifies the public server identity.");
-cvar_t dtls_psk_user		= CVARFD("dtls_psk_user", "", CVAR_NOUNSAFEEXPAND, "For DTLS-PSK handshakes. This specifies the username to use when the client+server's hints match.");
-cvar_t dtls_psk_key			= CVARFD("dtls_psk_key",  "", CVAR_NOUNSAFEEXPAND, "For DTLS-PSK handshakes. This specifies the hexadecimal key which must match between client+server. Will only be used when client+server's hint settings match.");
+//FTESurf Patch 1976-tls: NOTFROMSERVER on these four: whether to encrypt, how far to trust a certificate, and the PSK identity.
+cvar_t net_enable_dtls		= CVARAFCD("net_enable_dtls", "", "sv_listen_dtls", CVAR_NOTFROMSERVER, NET_Enable_DTLS_Changed, "Controls serverside dtls support.\n0: dtls blocked, not advertised.\n1: clientside choice.\n2: used where possible (recommended setting).\n3: disallow non-dtls clients (sv_port_tcp should be eg tls://[::]:27500 to also disallow unencrypted tcp connections).");
+cvar_t dtls_psk_hint		= CVARFD("dtls_psk_hint", "", CVAR_NOTFROMSERVER|CVAR_NOUNSAFEEXPAND, "For DTLS-PSK handshakes. This specifies the public server identity.");
+cvar_t dtls_psk_user		= CVARFD("dtls_psk_user", "", CVAR_NOTFROMSERVER|CVAR_NOUNSAFEEXPAND, "For DTLS-PSK handshakes. This specifies the username to use when the client+server's hints match.");
+cvar_t dtls_psk_key			= CVARFD("dtls_psk_key",  "", CVAR_NOTFROMSERVER|CVAR_NOUNSAFEEXPAND, "For DTLS-PSK handshakes. This specifies the hexadecimal key which must match between client+server. Will only be used when client+server's hint settings match.");
 #endif
 
 #ifdef HAVE_CLIENT
@@ -238,7 +239,7 @@ static void NET_TLS_Provider_Changed(struct cvar_s *var, char *oldvalue)
 			{
 				if (!found++)
 					Con_Printf("%s: \"%s\" not loaded, valid values are:", var->name, var->string);
-				Con_Printf(" ^[%s\\type\\%s %s^]", cryptolib[i]->drivername, var->name, cryptolib[i]->drivername);
+				Con_Printf(" ^[%s\\type\\%s %s%s^]", cryptolib[i]->drivername, var->name, cryptolib[i]->drivername, Cmd_LinkTag(cryptolib[i]->drivername, NULL));
 			}
 		if (!found)
 			Con_Printf("%s: no tls plugins loaded", var->name);
@@ -9760,6 +9761,8 @@ static enum addressscope_e NET_ClassifyAddressipv4(int ip, const char **outdesc)
 		scope = ASCOPE_LAN, desc = localtext("private");
 	else if ((ip&BigLong(0xffc00000)) == BigLong(0x64400000))	//100.64.x.x/10
 		scope = ASCOPE_LAN, desc = localtext("CGNAT");
+	else if ((ip&BigLong(0xe0000000)) == BigLong(0xe0000000))	//224.x.x.x/4 and up: multicast, reserved, broadcast
+		scope = ASCOPE_LINK, desc = localtext("multicast");
 	else if (ip == BigLong(0x00000000))	//0.0.0.0/32
 		scope = ASCOPE_HOST, desc = "any";
 
@@ -9780,7 +9783,7 @@ enum addressscope_e NET_ClassifyAddress(netadr_t *adr, const char **outdesc)
 	{
 		if ((*(int*)adr->address.ip6&BigLong(0xffc00000)) == BigLong(0xfe800000))	//fe80::/10
 			scope = ASCOPE_LINK, desc = localtext("link-local");
-		else if ((*(int*)adr->address.ip6&BigLong(0xfe000000)) == BigLong(0xfc00000))	//fc::/7
+		else if ((*(int*)adr->address.ip6&BigLong(0xfe000000)) == BigLong(0xfc000000))	//fc00::/7
 			scope = ASCOPE_LAN, desc = localtext("ULA/private");
 		else if (*(int*)adr->address.ip6 == BigLong(0x20010000)) //2001::/32
 			scope = ASCOPE_NET, desc = "toredo";
@@ -9790,6 +9793,10 @@ enum addressscope_e NET_ClassifyAddress(netadr_t *adr, const char **outdesc)
 			scope = ASCOPE_HOST, desc = "localhost";
 		else if (memcmp(adr->address.ip6, "\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0", 16) == 0)	//::
 			scope = ASCOPE_HOST, desc = "any";
+		else if (adr->address.ip6[0] == 0xff)	//ff00::/8
+			scope = ASCOPE_LINK, desc = localtext("multicast");
+		else if (memcmp(adr->address.ip6, "\0\x64\xff\x9b\0\0\0\0\0\0\0\0", 12) == 0)	//64:ff9b::x.y.z.w
+			scope = NET_ClassifyAddressipv4(*(int*)(adr->address.ip6+12), &desc);
 		else if (memcmp(adr->address.ip6, "\0\0\0\0\0\0\0\0\0\0\xff\xff", 12) == 0)	//::ffff:x.y.z.w
 		{
 			scope = NET_ClassifyAddressipv4(*(int*)(adr->address.ip6+12), &desc);
@@ -10413,6 +10420,8 @@ void SVNET_AddPort_f(void)
 	char *s = Cmd_Argv(1);
 	char *conname = Cmd_Argv(2);
 
+	if (Cmd_IsInsecure())
+		return;
 	if (!*s && !*conname)
 	{
 		Con_Printf("Active Server ports:\n");

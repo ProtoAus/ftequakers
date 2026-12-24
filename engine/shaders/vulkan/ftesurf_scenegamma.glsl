@@ -1,6 +1,6 @@
 !!samps 1
 !!cvarf shadows=0
-!!cvarf r_dither=1
+!!argb dither=false
 
 // Scene-only counterpart of the GL defaultgammacb pass. Keep the stock
 // Vulkan defaultgammacb program for whole-screen gamma fallbacks.
@@ -32,7 +32,7 @@ void main()
 	// Stable spatial dither, bounded to half an 8-bit step. Pixels at
 	// or below the black toe get no noise. The viewport origin is Vulkan's.
 	float noise = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) - 0.5;
-	float changed = (lift > 0.0 || vc.r != 1.0 || vc.g != 1.0 || vc.b != 0.0 || vc.a != 1.0 || cvar_r_dither > 0.0) ? 1.0 : 0.0;
+	float changed = (lift > 0.0 || vc.r != 1.0 || vc.g != 1.0 || vc.b != 0.0 || vc.a != 1.0 || arg_dither) ? 1.0 : 0.0;
 	gl_FragColor = vec4(t + vec3(noise * changed * toe / 255.0), 1.0);
 }
 #endif

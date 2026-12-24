@@ -242,7 +242,7 @@ static qboolean SV_LegacySavegame (const char *savename, qboolean verbose)
 		return false;
 	}
 
-	sprintf (name, "%s", savename);
+	Q_strncpyz (name, savename, sizeof(name));
 	COM_RequireExtension (name, ".sav", sizeof(name));	//do NOT allow .pak etc
 	if (!FS_DisplayPath(name, FS_GAMEONLY, native, sizeof(native)))
 		return false;
@@ -1512,6 +1512,11 @@ void SV_Savegame_f (void)
 			Con_TPrintf ("Relative pathnames are not allowed\n");
 			return;
 		}
+		if (strpbrk(savename, "*?"))
+		{
+			Con_Printf("%s: a name can't have * or ? in it\n", Cmd_Argv(0));
+			return;
+		}
 		//make sure the name is valid, eg if its omitted.
 		if (!*savename || strstr(savename, ".."))
 			savename = "quick";
@@ -2447,7 +2452,12 @@ void SV_DeleteSavegame_f (void)
 	const char *fname;
 	flocation_t loc;
 
-	if (!*savename || *savename == '.' || strchr(savename, '/') || strchr(savename, '\\'))
+	if (Cmd_IsInsecure())
+	{
+		Con_Printf("%s: local console only\n", Cmd_Argv(0));
+		return;
+	}
+	if (!*savename || *savename == '.' || strpbrk(savename, "/\\*?"))
 	{
 		Con_Printf("\"%s\" is not a valid saved game name to delete\n", savename);
 		return;

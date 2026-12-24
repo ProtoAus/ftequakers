@@ -330,6 +330,11 @@ extern struct vulkaninfo_s
 #endif
 #ifdef VK_KHR_ray_query
 	qboolean		khr_ray_query;
+	// P2674: optional material ray queries need more than shadow rays.
+	qboolean		materialqueries;
+	uint32_t		rayscratchalign;
+	uint32_t		raymaxtriangles;
+	VkDescriptorSetLayout raysetlayout;
 #endif
 	qboolean		fillmodenonsolid;	// VK_POLYGON_MODE_LINE allowed (r_wireframe, `fte_wireframe` materials)
 	qboolean		depthclamp;	// optional core feature for orthographic sun casters
@@ -443,6 +448,8 @@ extern struct vulkaninfo_s
 		struct vkframe *next;
 		struct dynbuffer *dynbufs[DB_MAX];
 		struct descpool *descpools;
+		VkDescriptorPool raypool;
+		VkDescriptorSet rayset; // updated only after this frame's fence
 		VkSemaphore acquiresemaphore;
 		VkCommandBuffer *cbufs;
 		size_t			numcbufs;

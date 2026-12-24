@@ -577,6 +577,8 @@ static void PDECL PR_SSQC_Relocated(pubprogfuncs_t *pr, char *oldb, char *newb, 
 		if (svs.clients[i].team >= oldb && svs.clients[i].team < oldb+oldlen)
 			svs.clients[i].team += newb - oldb;
 	}
+	if (pr->user.tempstringbase >= oldb && pr->user.tempstringbase < oldb+oldlen)
+		pr->user.tempstringbase += newb - oldb;	//the tempstring pool (pr_tempstringcount) moved with the block
 }
 
 //int QCEditor (char *filename, int line, int nump, char **parms);
@@ -1631,6 +1633,11 @@ static void PR_BreakPoint_f(void)
 	char *filename = Cmd_Argv(1);
 	int line = atoi(Cmd_Argv(2));
 
+	if (Cmd_IsInsecure())
+	{
+		Con_Printf("%s is not permitted from untrusted commands\n", Cmd_Argv(0));
+		return;
+	}
 	if (!svprogfuncs)
 	{
 		Con_Printf("Start the server first\n");
@@ -1655,6 +1662,11 @@ static void PR_WatchPoint_f(void)
 	if (!*variable)
 		variable = NULL;
 
+	if (Cmd_IsInsecure())
+	{
+		Con_Printf("%s is not permitted from untrusted commands\n", Cmd_Argv(0));
+		return;
+	}
 	if (!svprogfuncs)
 	{
 		Con_Printf("Start the server first\n");
@@ -1688,6 +1700,8 @@ static void PR_WatchPoint_f(void)
 
 static void PR_SSProfile_f(void)
 {
+	if (Cmd_IsInsecure())
+		return;
 	if (svprogfuncs && svprogfuncs->DumpProfile)
 		if (!svprogfuncs->DumpProfile(svprogfuncs, !atof(Cmd_Argv(1))))
 			Con_Printf("Enabled ssqc profiling. Re-execute %s to see the results.\n", Cmd_Argv(0));
@@ -13784,6 +13798,8 @@ void PR_DumpPlatform_f(void)
 #elif defined(NOQCDESCRIPTIONS) && NOQCDESCRIPTIONS > 1
 	Con_Printf("This command is not available in this build, sorry.\n");
 #else
+	if (Cmd_IsInsecure())
+		return;	//writes source files
 	//eg: pr_dumpplatform -FFTE -TCS -O csplat
 
 	/*const char *keywords[] =

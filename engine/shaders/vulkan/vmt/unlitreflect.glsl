@@ -48,6 +48,9 @@ void main()
 {
 	vec3 ray = (m_model * vec4(reflect(incident, normalize(normal)), 0.0)).xyz;
 	vec3 rgb = textureCube(s_reflectcube, ray).rgb;
+#ifdef RAY_QUERY
+	rgb = RayEnvironment((m_model * vec4(incident+e_eyepos,1)).xyz, ray, rgb);
+#endif
 	float alpha = arg_alpha;
 	float coverage = -1.0;
 	// Without #BASE the base is Source's TEXTURE_BLACK.

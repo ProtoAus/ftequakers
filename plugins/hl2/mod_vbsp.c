@@ -565,6 +565,7 @@ typedef struct vbspinfo_s
 	unsigned int lightwall_checks, lightwall_misses;
 #ifdef HAVE_CLIENT
 	struct vbsp_srcsample *srcsamples;
+	qboolean srcwide;
 	unsigned int src_hits, src_misses, src_bad;
 #endif
 	model_t			*vis_trace_model;	//FTESurf Patch 799: draw-only occluders, built on first request
@@ -10292,6 +10293,11 @@ static void VBSP_BuildBIHMain(void *ctx, void *unusedp, size_t unuseda, size_t u
 	VBSP_PublishStaticMissing(mod, sprpmiss, sprpmisses);	//FTESurf Patch 1604
 	plugfuncs->Free(sprpmiss);
 	VBSP_BuildLightBIH(mod);
+#ifdef HAVE_CLIENT
+	// Only advertise warming to the engine once the world-only tree is ready.
+	if (prv->srcsamples && prv->srcwide && prv->wl_trace_model)
+		mod->engineflags |= MDLF_SOURCEWIDEMEMO;
+#endif
 	prv->vis_trace_model = NULL;	//FTESurf Patch 799
 	prv->vis_built = false;
 	prv->vis_basetrace = mod->funcs.NativeTrace;
@@ -15811,6 +15817,7 @@ static qboolean VBSP_LightPointSourceEx(struct model_s *model, const vec3_t poin
 // sample alongside it is exact: it traces only the map's immutable world
 // tree, not props or movers. Share it across refreshes and entity slots.
 #define VBSP_SRC_SAMPLES 128
+#define VBSP_SRC_WIDE 2048
 struct vbsp_srcsample
 {
 	vec3_t point;
@@ -15841,8 +15848,30 @@ static qboolean VBSP_LightPointSource(struct model_s *model, const vec3_t point,
 		memcpy(&bits, point+i, sizeof(bits));
 		h = (h ^ bits) * 16777619u;
 	}
-	slot = &prv->srcsamples[(h ^ (h >> 16)) & (VBSP_SRC_SAMPLES-1)];
+	h ^= h >> 16;
+	slot = &prv->srcsamples[h & (prv->srcwide ? VBSP_SRC_WIDE-1 : VBSP_SRC_SAMPLES-1)];
 	hit = slot->flags == flags && !memcmp(point, slot->point, sizeof(slot->point));
+	// A map's worth of stationary props at activation, not just a view. Search
+	// past holes (a verification miss can invalidate an entry). Replace home
+	// if all probes are occupied. Neither a collision nor movement is a hit.
+	if (prv->srcwide && !hit)
+	{
+		struct vbsp_srcsample *empty = slot->flags ? NULL : slot;
+		for (i = 1; i < 8; i++)
+		{
+			struct vbsp_srcsample *p = &prv->srcsamples[(h+i) & (VBSP_SRC_WIDE-1)];
+			if (p->flags == flags && !memcmp(point, p->point, sizeof(p->point)))
+			{
+				slot = p;
+				hit = true;
+				break;
+			}
+			if (!p->flags && !empty)
+				empty = p;
+		}
+		if (!hit && empty)
+			slot = empty;
+	}
 	if (hit && mode == 1)
 	{
 		memcpy(out, slot->state, sizeof(slot->state));
@@ -16637,7 +16666,11 @@ static qboolean VBSP_LoadModel(model_t *mod, qbyte *mod_base, size_t filelen, ch
 	{
 		mod->LightPointSource		= VBSP_LightPointSource;	//FTESurf Patch 1919
 		if (prv->numworldlights && !prv->numstrfill && qrenderer != QR_NONE)
-			prv->srcsamples = plugfuncs->GMalloc(&mod->memgroup, VBSP_SRC_SAMPLES*sizeof(*prv->srcsamples));
+		{
+			float warm = cvarfuncs->GetFloat("r_srclight_warm");
+			prv->srcwide = (warm == 1 || warm == 2) && prv->numworldlights >= 128;
+			prv->srcsamples = plugfuncs->GMalloc(&mod->memgroup, (prv->srcwide ? VBSP_SRC_WIDE : VBSP_SRC_SAMPLES)*sizeof(*prv->srcsamples));
+		}
 	}
 	if (vbsp_tail2293)
 		mod->LightPointLightmap		= VBSP_LightPointLightmap;	//FTESurf Patch 2293

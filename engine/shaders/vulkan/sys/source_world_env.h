@@ -4,12 +4,18 @@
 // prop sun and seamless; the mat3 takes 8-10.
 layout(location=7) varying vec3 env_eye;	// eye - vertex in (s, t, n)
 layout(location=8) varying mat3 env_surface;
+#ifdef RAY_QUERY
+layout(location=13) varying vec3 env_world;
+#endif
 
 #ifdef VERTEX_SHADER
 void SourceEnvVertex()
 {
 	if (REFLECTCUBEMASK)
 	{
+#ifdef RAY_QUERY
+		env_world = (m_model * vec4(v_position,1.0)).xyz;
+#endif
 		env_surface = mat3(v_svector, v_tvector, v_normal);
 		vec3 eye = e_eyepos - v_position;
 		env_eye = vec3(dot(eye, v_svector), dot(eye, v_tvector), dot(eye, v_normal));
@@ -39,7 +45,12 @@ vec3 SourceEnvAdd(vec3 rgb, vec3 normal, float mask)
 {
 	vec3 dir = env_surface * reflect(-env_eye, normal);
 	dir = (m_model * vec4(dir, 0.0)).xyz;
-	vec3 cube = pow(textureCube(s_reflectcube, dir).rgb, vec3(2.2));
+	vec3 environment = textureCube(s_reflectcube, dir).rgb;
+#ifdef RAY_QUERY
+	if (mask > 0.0 && any(greaterThan(arg_envtint,vec3(0))))
+		environment = RayEnvironment(env_world, dir, environment);
+#endif
+	vec3 cube = pow(environment, vec3(2.2));
 	// The scale belongs before the nonlinear contrast operation.
 	vec3 tint = arg_envtint * (arg_envdefault ? source_envscale : 1.0);
 	vec3 spec;

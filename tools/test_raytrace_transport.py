@@ -11,7 +11,9 @@ engine = Path(__file__).resolve().parents[1] / 'engine'
 source = (engine / 'gl/gl_raytrace.h').read_text()
 shader = (engine / 'shaders/glsl/ftesurf_raytrace.glsl').read_text()
 header = int(re.search(r'^#define RAY_HEADER (\d+)', source, re.M)[1])
-assert header == 31 + 5*32 and f'node = {header};' in shader
+first = int(re.search(r'^#define RAY_FIRST (\d+)', source, re.M)[1])
+assert header == 31 + 5*32 + 6 and first == header+1 and f'node = {first};' in shader
+assert 'rays.camera[30][3] = end + RAY_GEOMETRY*n;' in source and 'int(readTree(30).w)' in shader
 assert '!!samps =COMPOSITEGI transport=5' in shader
 assert 'int i = 31+5*k;' in shader
 

@@ -40,8 +40,10 @@ static int SV_TASPlanOverlay(client_t *cl, edict_t *e, usercmd_t *cmd)
 			g.ground=ground; g.ducked=cl->pmsrc.ducked; g.duckspeed=movevars.duckspeed;
 			g.accel=ground?movevars.accelerate:movevars.airaccelerate;
 			g.dt=SV_TASCurrentTick();
+			g.sourceversion=movevars.sourceversion;
 			g.surface=ground?cl->pmsrc.surfacefriction:
-				((e->v->velocity[2]>0 && e->v->velocity[2]<=140)?.25f:1);
+				SV_TASAirSurface(g.sourceversion,g.ducked,cl->pmsrc.ducking,
+					in.buttons & 2,e->v->velocity[2],cl->pmsrc.surfacefriction);
 			g.aircap=movevars.maxairspeed>0?movevars.maxairspeed:30;
 			g.friction=movevars.friction; g.stopspeed=movevars.stopspeed; g.amount=p->planamount;
 			if (SV_TASStrafeUnclipped(g.vx,g.vy,e->v->velocity[2],
@@ -57,18 +59,24 @@ static int SV_TASPlanOverlay(client_t *cl, edict_t *e, usercmd_t *cmd)
 	else if (p->planmode == SV_PLAN_LEFT || p->planmode == SV_PLAN_RIGHT)
 	{
 		in.angle[YAW] = (short)p->planyaw; // ground/launch follows the last authored head
-		friction = e->v->velocity[2] > 0 && e->v->velocity[2] <= 140 ? 0.25f : 1.0f;
+		friction = SV_TASAirSurface(movevars.sourceversion,cl->pmsrc.ducked,cl->pmsrc.ducking,
+			in.buttons & 2,e->v->velocity[2],cl->pmsrc.surfacefriction);
 		/* Use the preset at contacts, water/ladders/slide limits and state changes.
 		 * Never advertise an air optimum for a ground or collision operation. */
 		if (!e->v->fixangle && !((int)e->v->flags & (FL_ONGROUND | FL_WATERJUMP)) && e->v->waterlevel < 2 &&
-			cl->pmsrc.waterjumpremaining == 0 && !cl->pmsrc.srcladder && cl->pmsrc.surfacefriction == friction &&
+			cl->pmsrc.waterjumpremaining == 0 && !cl->pmsrc.srcladder && friction > 0 && cl->pmsrc.surfacefriction == friction &&
 			!SV_TASInputField(e, "run_momlimit") && !SV_TASInputField(e, "run_momslide") &&
 			e->xv->gravitydir[0] == 0 && e->xv->gravitydir[1] == 0 &&
 			(e->xv->gravitydir[2] == 0 || e->xv->gravitydir[2] == -1))
 		{
+			float maxwish;
 			buttons = (in.buttons & 4) ? BUTTON_SPEED : 0;
-			wishspeed = PMSrc_MaxSpeedForInputs(PM_NORMAL, buttons, cl->pmsrc.stamina);
+			maxwish = PMSrc_MaxSpeedForInputs(PM_NORMAL, buttons, cl->pmsrc.stamina);
+			wishspeed = maxwish;
 			if (wishspeed > 450) wishspeed = 450; // fixed full-key strength, not unbounded input
+			wishspeed *= SV_TASInputScale(movevars.sourceversion,0,cl->pmsrc.ducked,movevars.duckspeed);
+			// PMSrc_WishDir clamps again after scaling, including custom scales above 1.
+			if (wishspeed > maxwish) wishspeed = maxwish;
 			cap = movevars.maxairspeed > 0 ? movevars.maxairspeed : 30;
 			tick = movevars.ticrate > 0 ? movevars.ticrate : SV_TAS_TICK;
 			side = p->planmode == SV_PLAN_LEFT ? -1 : 1;

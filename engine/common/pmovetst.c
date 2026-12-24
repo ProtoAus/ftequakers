@@ -1353,6 +1353,21 @@ static qboolean PM_ContactWallTrace(physent_t *world, const physent_t *p, vec3_t
 	return false;
 }
 
+// 22/23 were selected only on linked-door maps. On ordinary Surf, 24 must
+// keep the old world/prop tie, even if a portal gun placed a contact disc.
+static qboolean PM_WorldOnlyCarve(void)
+{
+	int i;
+	if (movevars.physicsmode != PHYSMODE_SOURCE || movevars.sourceversion < 22)
+		return false;
+	if (movevars.sourceversion < 24)
+		return true;
+	for (i = 1; i < pmove.numphysent; i++)
+		if (pmove.physents[i].isportal == 1)
+			return true;
+	return false;
+}
+
 qboolean PM_TestPlayerPosition (vec3_t pos, qboolean ignoreportals)
 {
 	int			i, j;
@@ -1417,7 +1432,7 @@ qboolean PM_TestPlayerPosition (vec3_t pos, qboolean ignoreportals)
 					  and that is a trap waiting for the next edit.
 					*/
 					int jstart = pm_portalcsg_scanall.ival ? 0 : i+1;
-					if (i && movevars.physicsmode == PHYSMODE_SOURCE && movevars.sourceversion >= 22)
+					if (i && PM_WorldOnlyCarve())
 						return false; // never carve a packet solid at the exit
 					for (j = jstart; j < pmove.numphysent && trace.allsolid; j++)
 					{
@@ -1591,7 +1606,7 @@ static trace_t PM_TraceHullInternal(vec3_t start, vec3_t end, unsigned int solid
 	physent_t	*pe;
 	vec3_t rimclear;
 	qboolean rim = false;
-	qboolean worldonly = movevars.physicsmode == PHYSMODE_SOURCE && movevars.sourceversion >= 22;
+	qboolean worldonly = PM_WorldOnlyCarve();
 	trace_t obstacle;
 	obstacle.startsolid = false;
 	obstacle.fraction = 1;

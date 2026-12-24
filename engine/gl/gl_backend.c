@@ -5909,6 +5909,26 @@ static void BE_RenderMeshProgram(const shader_t *shader, const shaderpass_t *pas
 	}
 	be_instdraw = !!(perm & PERMUTATION_INSTANCED);
 
+	if (p->raymaterial && shaderstate.mode == BEM_STANDARD && !shaderstate.force2d &&
+		!r_refdef.recurse && !r_refdef.capturekind && !(r_refdef.flags & (RDF_NOWORLDMODEL|RDF_WORLDONLY)) &&
+		!(shaderstate.curentity->flags & RF_WEAPONMODEL))
+	{
+		const char *library = GLR_MaterialRayLibrary();
+		// Respect the live cubemap switches and the actual compiled permutation.
+		// Live water has a refraction pass even on maps without a cubemap.
+		if (library && ((permu->permutation & PERMUTATION_REFLECTCUBEMASK) ||
+			!strncmp(p->name, "vmt/unlitreflect", 16) || !strncmp(p->name, "vmt/water#", 10) ||
+			!strncmp(p->name, "vmt/wateranim#", 14)))
+		{
+			// No motion vectors for entities. Only force early fragment tests on
+			// audited world programs without discard, alpha coverage or depth writes in GLSL.
+			qboolean temporal = GLR_RayHistoryActive() && shaderstate.curentity == &r_worldentity &&
+				!(pass->shaderbits & (SBITS_ATEST_BITS|SBITS_MISC_NODEPTHTEST)) && !Q_strcasestr(p->name, "#MASKLT") &&
+				(!strncmp(p->name, "vmt/water#", 10) || !strncmp(p->name, "vmt/wateranim#", 14) ||
+				 !strncmp(p->name, "vmt/lightmapped#", 16) || !strncmp(p->name, "vmt/transition#", 15));
+			permu = Shader_RayPermutation(p, permu, library, temporal);
+		}
+	}
 	GL_SelectProgram(permu->h.glsl.handle);
 	if (be_instdraw)
 		GLBE_BindInstanceData(permu);

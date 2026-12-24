@@ -290,8 +290,9 @@ typedef struct
 /* Version 20 keeps a player's upright hull above the sill of a rolled door.
    Version 21 keeps it between the jambs of an upright door.
    Version 22 checks a lateral fit before a quarter-turn.
-   Version 23 commits a jamb fit only with its crossing. */
-#define PMSRC_VERSION 23
+   Version 23 commits a jamb fit only with its crossing.
+   Version 24 uses Momentum's airborne duck crop and carried surface friction in Surf. */
+#define PMSRC_VERSION 24
 
 typedef struct {
 	//standard quakeworld

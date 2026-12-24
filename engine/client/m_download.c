@@ -4823,7 +4823,7 @@ static void PM_Pkg_ListSources(qboolean onlyenabled)
 			Con_Printf("%s ", pm_source[i].url);	//disable
 
 		if (pm_source[i].flags & SRCFL_USER)
-			Con_Printf("- ^[[Delete]\\type\\pkg remsource \"%s\"^]\n", pm_source[i].url);
+			Con_Printf("- ^[[Delete]\\type\\pkg remsource \"%s\"%s^]\n", pm_source[i].url, Cmd_LinkTag(pm_source[i].url, NULL));
 		else
 			Con_Printf("(implicit)\n");
 	}
@@ -4904,9 +4904,9 @@ static void PM_Pkg_ListPackage(package_t *p, const char **category)
 	}
 
 	if (!(p->flags&DPF_MARKED) && p == PM_FindPackage(p->name))
-		Con_Printf(" ^[[Add]\\type\\pkg add %s;pkg apply^]", COM_QuotedString(p->name, quoted, sizeof(quoted), false));
+		Con_Printf(" ^[[Add]\\type\\pkg add %s;pkg apply%s^]", COM_QuotedString(p->name, quoted, sizeof(quoted), false), Cmd_LinkTag(p->name, NULL));
 	if ((p->flags&DPF_MARKED) && p == PM_MarkedPackage(p->name, DPF_MARKED))
-		Con_Printf(" ^[[Remove]\\type\\pkg rem %s;pkg apply^]", COM_QuotedString(p->name, quoted, sizeof(quoted), false));
+		Con_Printf(" ^[[Remove]\\type\\pkg rem %s;pkg apply%s^]", COM_QuotedString(p->name, quoted, sizeof(quoted), false), Cmd_LinkTag(p->name, NULL));
 
 
 	if (p->flags & DPF_SIGNATUREACCEPTED)
@@ -4974,7 +4974,7 @@ void PM_Command_f(void)
 	const char *key;
 	qboolean quiet = false;
 
-	if (Cmd_FromGamecode())
+	if (Cmd_IsInsecure())	//FTESurf P1966: servers and game code alike (csprogs' localcmd is insecure, not gamecode)
 	{
 		Con_Printf("%s may not be used from gamecode\n", Cmd_Argv(0));
 		return;
@@ -6080,8 +6080,7 @@ static qboolean MD_MapKey (struct menucustom_s *c, struct emenu_s *m, int key, u
 		{
 			if (dep == map)
 			{
-				char quoted[MAX_QPATH*2];
-				Cbuf_AddText(va("map %s\n", COM_QuotedString(va("%s:%s", p->name, map->name), quoted, sizeof(quoted), false)), RESTRICT_LOCAL);
+				Cbuf_AddOutsideArg("map", va("%s:%s", p->name, map->name), false, RESTRICT_LOCAL);	//FTESurf P1971: names from a package list
 				return true;
 			}
 		}

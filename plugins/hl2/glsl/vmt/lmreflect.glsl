@@ -80,7 +80,11 @@ void main()
 	f = 0.0;
 	vec3 refl = vec3(0.0);
 #elif defined(CUBEREFL)
-	vec3 refl = textureCube(s_reflectcube, (m_model * vec4(reflect(incident, wn), 0.0)).xyz).rgb;
+	vec3 ray = (m_model * vec4(reflect(incident, wn), 0.0)).xyz;
+	vec3 refl = textureCube(s_reflectcube, ray).rgb;
+#ifdef FTE_MATERIAL_RAYS
+	refl = materialReflection(v_eyepos + (m_model * vec4(incident, 0.0)).xyz, ray, refl);
+#endif
 #else
 	vec3 refl = texture2D(s_reflection, clamp(lsc + tn.xy * (nrm.a * float(REFLAMOUNT)), 0.0, 1.0)).rgb;
 #endif

@@ -441,7 +441,7 @@ skipwhite:
 			if (c=='\"' || !c)
 			{
 				com_token[len] = 0;
-				*data_p = data;
+				*data_p = c?data:data-1;	//stay on the terminator
 				return com_token;
 			}
 			if (len < MAX_TOKEN_CHARS)
@@ -498,6 +498,13 @@ static float Com_FloatArgument(const char *shadername, char *arg, size_t arglen,
 	}
 	return def;	//not present.
 }
+//FTESurf: a map's or a server's shader names the cvar it reads, so one whose value is hidden isn't found (as cvar_string)
+cvar_t *Shader_FindCvar(const char *name)
+{
+	cvar_t *var = Cvar_FindVar(name);
+	return (var && (var->flags & CVAR_NOUNSAFEEXPAND)) ? NULL : var;
+}
+
 #define Shader_FloatArgument(s,k) (Com_FloatArgument(s->name,k,strlen(k),0))
 
 
@@ -768,7 +775,9 @@ static qboolean Shader_EvaluateCondition(shader_t *shader, const char **ptr)
 		else
 		{
 			cv = Cvar_Get(token, "", 0, "Shader Conditions");
-			if (cv)
+			if (cv && (cv->flags & CVAR_NOUNSAFEEXPAND))
+				lhs = 0;
+			else if (cv)
 			{
 				cv->flags |= CVAR_SHADERSYSTEM;
 				lhs = cv->value;
@@ -880,7 +889,7 @@ static float Shader_ParseFloat(shader_t *shader, const char **ptr, float default
 		else
 		{
 			cvar_t *var;
-			var = Cvar_FindVar(token+1);
+			var = Shader_FindCvar(token+1);
 			if (var)
 			{
 				if (*var->string)
@@ -906,7 +915,7 @@ static void Shader_ParseVector(shader_t *shader, const char **ptr, vec3_t v)
 	if (*token == '$')
 	{
 		cvar_t *var;
-		var = Cvar_FindVar(token+1);
+		var = Shader_FindCvar(token+1);
 		if (!var)
 		{
 			v[0] = 1;
@@ -1118,7 +1127,7 @@ qboolean Shader_ParseSkySides (char *shadername, char *texturename, texid_t *ima
 	if (*texturename == '$')
 	{
 		cvar_t *v;
-		v = Cvar_FindVar(texturename+1);
+		v = Shader_FindCvar(texturename+1);
 		if (v)
 			texturename = v->string;
 	}
@@ -2210,9 +2219,12 @@ void VARGS Q_strlcatfz (char *dest, size_t *offset, size_t size, const char *fmt
 	va_end (argptr);
 	*offset += strlen(dest);
 }
-static struct programpermu_s *Shader_BeginPermutation(program_t *prog, unsigned int p)
+static struct programpermu_s *Shader_BeginPermutation(program_t *prog, unsigned int p, const char *raylib, qboolean temporal)
 {
 	const char *permutationdefines[3];
+	char *fragment = prog->shadertext;
+	int version = prog->shaderver;
+	qboolean created;
 	struct programpermu_s *pp;
 	size_t n, pn = 0;
 	char defines[8192];
@@ -2348,11 +2360,31 @@ static struct programpermu_s *Shader_BeginPermutation(program_t *prog, unsigned 
 		if (r_deluxemapping && V_WorldHasDeluxe())	//Patch 883: not cl.worldmodel, which a restart leaves dangling
 			Q_strlcatfz(defines, &offset, sizeof(defines), "#define DELUXE\n");
 	}
+	if (raylib)
+	{
+		// Reuse the postprocess program's traversal and atlas decoder, not its
+		// sampler layout. Keep the ordinary material (including its GLSL version)
+		// intact for captures, RT off, or a driver that can't link this variant.
+		size_t len = strlen(raylib) + strlen(prog->shadertext) + 2;
+		fragment = BZ_Malloc(len);
+		Q_snprintfz(fragment, len, "%s\n%s", raylib, prog->shadertext);
+		Q_strlcatfz(defines, &offset, sizeof(defines), "#define FTE_MATERIAL_RAYS\n");
+		if (temporal)
+		{
+			Q_strlcatfz(defines, &offset, sizeof(defines), "#define FTE_TEMPORAL_RAYS\n");
+			if (!strncmp(prog->name, "vmt/water", 9))
+				Q_strlcatfz(defines, &offset, sizeof(defines), "#define FTE_WATER_RAYS\n");
+		}
+		version = max(version, temporal ? 430 : 130);
+	}
 	permutationdefines[pn++] = defines;
 	permutationdefines[pn++] = prog->preshade;
 	permutationdefines[pn++] = NULL;
 
-	if (!sh_config.pCreateProgram(prog, pp, prog->shaderver, permutationdefines, prog->shadertext, prog->tess?prog->shadertext:NULL, prog->tess?prog->shadertext:NULL, prog->geom?prog->shadertext:NULL, prog->shadertext, prog->warned, NULL))
+	created = sh_config.pCreateProgram(prog, pp, version, permutationdefines, prog->shadertext, prog->tess?prog->shadertext:NULL, prog->tess?prog->shadertext:NULL, prog->geom?prog->shadertext:NULL, fragment, prog->warned, NULL);
+	if (raylib)
+		BZ_Free(fragment);
+	if (!created)
 	{
 		prog->warned = true;
 		Z_Free(pp);
@@ -2397,10 +2429,44 @@ struct programpermu_s *Shader_LoadPermutation(program_t *prog, unsigned int p)
 	struct programpermu_s *pp;
 	if (~prog->supportedpermutations & p)
 		return NULL;
-	pp = Shader_FinishPermutation(prog, Shader_BeginPermutation(prog, p));
+	pp = Shader_FinishPermutation(prog, Shader_BeginPermutation(prog, p, NULL, false));
 	MapReady_Compiled(prog, p, start, !pp);
 	return pp;
 }
+
+#ifdef GLQUAKE
+struct programpermu_s *Shader_RayPermutation(program_t *prog, struct programpermu_s *base, const char *library, qboolean temporal)
+{
+	if (temporal)
+	{
+		if (!base->raytemporal)
+		{
+			base->raytemporal = Shader_FinishPermutation(prog, Shader_BeginPermutation(prog, base->permutation, library, true));
+			if (!base->raytemporal)
+			{
+				base->raytemporal = base;
+				Con_Printf(CON_WARNING "r_raytrace: using full rays for %s\n", prog->name);
+			}
+			else
+				Con_DPrintf("r_raytrace: temporal material %s (%x)\n", prog->name, base->permutation);
+		}
+		if (base->raytemporal != base)
+			return base->raytemporal;
+	}
+	if (!base->rayvariant)
+	{
+		base->rayvariant = Shader_FinishPermutation(prog, Shader_BeginPermutation(prog, base->permutation, library, false));
+		if (!base->rayvariant)
+		{
+			base->rayvariant = base;
+			Con_Printf(CON_WARNING "r_raytrace: keeping normal material for %s\n", prog->name);
+		}
+		else
+			Con_DPrintf("r_raytrace: material %s (%x)\n", prog->name, base->permutation);
+	}
+	return base->rayvariant;
+}
+#endif
 
 qboolean Shader_PermutationEnabled(unsigned int bit)
 {
@@ -2682,7 +2748,7 @@ static qboolean Shader_LoadPermutations(char *name, program_t *prog, char *scrip
 				else
 					strcpy(valuebuf, "0");
 				var = Cvar_Get(namebuf, valuebuf, CVAR_SHADERSYSTEM, "GLSL Variables");
-				if (var)
+				if (var && !(var->flags & CVAR_NOUNSAFEEXPAND))
 				{
 					var->flags |= CVAR_SHADERSYSTEM;
 					if (srgb)
@@ -2892,6 +2958,7 @@ static qboolean Shader_LoadPermutations(char *name, program_t *prog, char *scrip
 			script++;
 	}
 	prog->shadertext = Z_StrDup(script);
+	prog->raymaterial = qrtype == QR_OPENGL && !strncmp(name, "vmt/", 4) && strstr(script, "FTE_MATERIAL_RAYS");
 
 	if (qrenderer == qrtype && ver < 150)
 		prog->tess = cantess = false;	//GL_ARB_tessellation_shader requires glsl 150(gl3.2) (or glessl 3.1). nvidia complains about layouts if you try anyway
@@ -3657,6 +3724,14 @@ static void Shader_DiffuseMap(parsestate_t *ps, const char **ptr)
 {
 	char *token = Shader_ParseSensString(ptr);
 	unsigned int flags = Shader_SetImageFlags (ps, ps->pass, &token, 0);
+	// An explicit diffusemap (notably a Source VMT) binds the skin before
+	// Mod_LoadAliasShaders builds its default textures. Honour explicit linear
+	// sampling and leave world, UI, cubemap and render-target filtering alone.
+	if (ps->s->model && ps->s->model->type == mod_alias && !(flags & (IF_LINEAR|IF_RENDERTARGET|IF_TEXTYPEMASK)))
+	{
+		extern unsigned int Mod_PlayerSkinFilter(const model_t *mod);
+		flags |= Mod_PlayerSkinFilter(ps->s->model);
+	}
 	ps->s->defaulttextures->base = Shader_FindImage(ps, token, flags);
 
 	Q_strncpyz(ps->s->defaulttextures->mapname, token, sizeof(ps->s->defaulttextures->mapname));
@@ -6031,7 +6106,7 @@ static void MapReady_Submit(mapready_batch_t *batch, program_t *prog, unsigned i
 	batch->links[i].prog = prog;
 	batch->links[i].perm = p;
 	batch->links[i].pass = pass;
-	batch->links[i].variant = (~prog->supportedpermutations & p) ? NULL : Shader_BeginPermutation(prog, p);
+	batch->links[i].variant = (~prog->supportedpermutations & p) ? NULL : Shader_BeginPermutation(prog, p, NULL, false);
 	if (batch->count >= batch->limit || Sys_DoubleTime() >= mapready.nextprogress)
 		MapReady_FinishBatch(batch);
 }

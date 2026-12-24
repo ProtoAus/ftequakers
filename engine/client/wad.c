@@ -1061,6 +1061,91 @@ qboolean Wad_NextDownload (void)
 }
 #endif
 
+/*FTESurf P1973: a map's fog key is a list of numbers. Each one is read here and only
+  numbers go to the fog command, queued as before; the key's own text never does.
+  The fog command reads six at most, so later numbers are dropped. A key with
+  anything else in it (or a number past +-1e6, inf or nan) is ignored.*/
+static void Mod_QueueMapFog(const char *command, const char *text)
+{
+	char out[256], num[64], *end;
+	int count = 0;
+	size_t len;
+	double v;
+
+	Q_strncpyz(out, command, sizeof(out));
+	for (;;)
+	{
+		while (*text == ' ' || *text == '\t')
+			text++;
+		if (!*text)
+			break;
+		len = strcspn(text, " \t");
+		if (len >= sizeof(num))
+			break;
+		memcpy(num, text, len);
+		num[len] = 0;
+		text += len;
+		v = strtod(num, &end);
+		if (end == num || *end || !(v >= -1e6 && v <= 1e6))
+			break;
+		if (count++ < 6)
+			Q_strncatz(out, va(" %.17g", v), sizeof(out));
+	}
+	if (*text)
+		Con_Printf(CON_WARNING "ignoring the map's %s key: it is not a list of numbers\n", command);
+	else if (count)
+	{
+		Cbuf_AddText(out, RESTRICT_INSECURE);
+		Cbuf_AddText("\n", RESTRICT_INSECURE);
+	}
+}
+
+/*FTESurf P1976: the only settings a map may change: how sky fog and the liquids draw (what its
+  skyfog/wateralpha/.. keys set), each from one number, kept in range. Cvar_LockFromServer keeps
+  the player's own value, which a saved config writes and CL_ClearState puts back, so none of
+  these may carry CVAR_NOSET, a latch or a cheat flag (Cvar_Set could not restore them).*/
+static const struct
+{
+	const char *name;
+	float min, max;
+	qboolean integer;
+} mod_mapcvars[] =
+{
+	{"r_skyfog", 0, 1},
+	{"r_wateralpha", 0, 1}, {"r_slimealpha", 0, 1}, {"r_lavaalpha", 0, 1}, {"r_telealpha", 0, 1},
+	{"r_waterstyle", 0, 3, true}, {"r_slimestyle", 0, 3, true}, {"r_lavastyle", 0, 3, true}, {"r_telestyle", 0, 3, true},
+};
+#define MAPCVAR_REFUSE (CVAR_NOSET|CVAR_NOTFROMSERVER|CVAR_CHEAT|CVAR_SEMICHEAT|CVAR_MAPLATCH|CVAR_VIDEOLATCH|CVAR_RENDERERLATCH|CVAR_RULESETLATCH|CVAR_USERINFO|CVAR_SERVERINFO)
+static void Mod_SetMapCvar(const char *name, const char *text)
+{
+	cvar_t *var;
+	char *end;
+	double v;
+	size_t i;
+
+	for (i = 0; i < countof(mod_mapcvars); i++)
+		if (!Q_strcasecmp(name, mod_mapcvars[i].name))
+			break;
+	var = (i < countof(mod_mapcvars))?Cvar_FindVar(mod_mapcvars[i].name):NULL;
+	if (!var || (var->flags & MAPCVAR_REFUSE))
+	{
+		Con_DPrintf("ignoring the map's setting for %s: maps may not change it\n", name);
+		return;
+	}
+	v = strtod(text, &end);
+	while (*end == ' ' || *end == '\t')
+		end++;
+	if (end == text || *end || !(v >= -1e6 && v <= 1e6))
+	{
+		Con_DPrintf("ignoring the map's setting for %s: it is not a number\n", name);
+		return;
+	}
+	v = bound(mod_mapcvars[i].min, v, mod_mapcvars[i].max);
+	if (mod_mapcvars[i].integer)
+		v = (int)v;
+	Cvar_LockFromServer(var, va("%g", v));
+}
+
 void Mod_ParseInfoFromEntityLump(model_t *wmodel)	//actually, this should be in the model code.
 {
 	char token[4096];
@@ -1116,55 +1201,33 @@ void Mod_ParseInfoFromEntityLump(model_t *wmodel)	//actually, this should be in 
 #endif
 		}
 		else if (!strcmp("skyfog", key)) //override cvars so mappers don't end up hacking cvars and fucking over configs (at least in other engines).
-			Cvar_LockFromServer(&r_skyfog, token);
+			Mod_SetMapCvar(r_skyfog.name, token);
 		else if (!strcmp("fog", key) || !strcmp("airfog", key))	//q1 extension. FIXME: should be made temporary.
-		{
-			key[0] = 'f';
-			key[1] = 'o';
-			key[2] = 'g';
-			key[3] = ' ';
-			Q_strncpyz(key+4, token, sizeof(key)-4);
-			Cbuf_AddText(key, RESTRICT_INSECURE);
-			Cbuf_AddText("\n", RESTRICT_INSECURE);
-		}
+			Mod_QueueMapFog("fog", token);
 		else if (!strcmp("waterfog", key))	//q1 extension. FIXME: should be made temporary.
-		{
-			memcpy(key, "waterfog ", 9);
-			Q_strncpyz(key+9, token, sizeof(key)-9);
-			Cbuf_AddText(key, RESTRICT_INSECURE);
-			Cbuf_AddText("\n", RESTRICT_INSECURE);
-		}
+			Mod_QueueMapFog("waterfog", token);
 		else if (!strcmp("skyroomfog", key))	//q1 extension. FIXME: should be made temporary.
-		{
-			memcpy(key, "skyroomfog ", 11);
-			Q_strncpyz(key+11, token, sizeof(key)-11);
-			Cbuf_AddText(key, RESTRICT_INSECURE);
-			Cbuf_AddText("\n", RESTRICT_INSECURE);
-		}
+			Mod_QueueMapFog("skyroomfog", token);
 		else if (!strncmp("cvar_", key, 5)) //override cvars so mappers don't end up hacking cvars and fucking over configs (at least in other engines).
-		{
-			cvar_t *var = Cvar_FindVar(key+5);
-			if (var && !(var->flags & CVAR_NOTFROMSERVER))
-				Cvar_LockFromServer(var, token);
-		}
+			Mod_SetMapCvar(key+5, token);	//FTESurf P1976: only those in mod_mapcvars
 		else if (!strcmp("wateralpha", key)) //override cvars so mappers don't end up hacking cvars and fucking over configs (at least in other engines).
 		{
-			Cvar_LockFromServer(&r_wateralpha, token);
+			Mod_SetMapCvar(r_wateralpha.name, token);
 			Cvar_LockFromServer(&r_waterstyle, "1");	//force vanilla-style water too.
 		}
 		else if (!strcmp("slimealpha", key))
 		{
-			Cvar_LockFromServer(&r_slimealpha, token);
+			Mod_SetMapCvar(r_slimealpha.name, token);
 			Cvar_LockFromServer(&r_slimestyle, "1");
 		}
 		else if (!strcmp("lavaalpha", key))
 		{
-			Cvar_LockFromServer(&r_lavaalpha, token);
+			Mod_SetMapCvar(r_lavaalpha.name, token);
 			Cvar_LockFromServer(&r_lavastyle, "1");
 		}
 		else if (!strcmp("telealpha", key))
 		{
-			Cvar_LockFromServer(&r_telealpha, token);
+			Mod_SetMapCvar(r_telealpha.name, token);
 			Cvar_LockFromServer(&r_telestyle, "1");
 		}
 		else if (!strcmp("skyroom", key)) // for Quake mappers that lack the proper tools

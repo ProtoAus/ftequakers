@@ -1030,7 +1030,7 @@ static void S_LoadSoundWorker (void *ctx, void *ctxdata, size_t forcedecode, siz
 		}
 		else
 		{
-			Con_SafePrintf ("Couldn't load %s\n", namebuffer);
+			Con_SafePrintf ("Couldn't load %s\n", name);
 			COM_AddWork(WG_MAIN, S_LoadedOrFailed, s, NULL, SLS_FAILED, 0);
 			return;
 		}
@@ -1058,7 +1058,7 @@ static void S_LoadSoundWorker (void *ctx, void *ctxdata, size_t forcedecode, siz
 		if (*name == '*')	//q2 sexed sounds
 		{
 			//clq2_parsestartsound detects this also, and should not try playing these sounds.
-			s->loadstate = SLS_FAILED;
+			COM_AddWork(WG_MAIN, S_LoadedOrFailed, s, NULL, SLS_FAILED, 0);	//the main thread may be waiting for it
 			return;
 		}
 

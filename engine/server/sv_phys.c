@@ -60,6 +60,7 @@ cvar_t	sv_airaccelerate	 = CVAR( "sv_airaccelerate", "0.7");
 cvar_t	sv_wateraccelerate	 = CVAR( "sv_wateraccelerate", "10");
 static int sv_agprofile; //map-spawn authority, never derived from raw pm_physicsmode
 static int sv_profilekind; //Patch 1589: PMPROFILE_* applied at map spawn
+static char pms_appliedmode[32]; // Resolved once at map spawn, before mover selection.
 static cvar_t sv_movementprofile = CVARFD("sv_movementprofile", "", CVAR_NOTFROMSERVER|CVAR_MAPLATCH, "Server setting: unranked movement style, set when the map starts. Empty for normal; ag-100, ag-250, ag-1000, cs16, hl2-pre, hl2-post.");
 static cvar_t sv_lobby_race_next = CVARFD("sv_lobby_race_next", "", CVAR_NOTFROMSERVER, "One-shot public lobby assignment (mode:map), consumed at map spawn.");
 static cvar_t sv_goldsrcprofile = CVARFD("sv_goldsrcprofile", "ag-250", CVAR_NOTFROMSERVER|CVAR_MAPLATCH, "Server setting: movement style on GoldSrc maps: ag-100, ag-250, ag-1000 or cs16. Not used on tournament servers.");
@@ -122,7 +123,7 @@ cvar_t	pm_sourcebounce		 = CVARFD("pm_sourcebounce", "0", CVAR_SERVERINFO, "sv_b
 cvar_t	pm_maxvelocity		 = CVARFD("pm_maxvelocity", "0", CVAR_SERVERINFO, "DEPRECATED override for the per-axis velocity clamp. 0 (the default) means follow sv_maxvelocity, which is the only such cvar Momentum has. Set non-zero only to make the player's clamp differ from every other entity's.");
 cvar_t	pm_standheight		 = CVARFD("pm_standheight", "62", CVAR_SERVERINFO, "Standing hull height. Momentum's g_ViewVectorsMom is 62 (mom_gamerules.cpp:36) - NOT CS:S's 72, which is what FTESurf shipped up to build 40. Note the eye at pm_viewheight 64 is deliberately ABOVE the crown.");
 cvar_t	pm_duckheight		 = CVARFD("pm_duckheight", "45", CVAR_SERVERINFO, "Ducked hull height. Momentum is 45 (mom_gamerules.cpp:39). The hull shrinks by 17, but the mid-air origin only moves by pm_viewscale times that - see pm_viewscale.");
-cvar_t	pm_duckspeed		 = CVARFD("pm_duckspeed", "0.34", CVAR_SERVERINFO, "Move-value scale while ducked and grounded. CS:S uses 0.34, giving 85 u/s from a 250 u/s run.");
+cvar_t	pm_duckspeed		 = CVARFD("pm_duckspeed", "0.34", CVAR_SERVERINFO, "Crouched input scale. Surf mover 24 applies it in flight too (0.34 times 260 gives 88.4).");
 cvar_t	pm_viewheight		 = CVARFD("pm_viewheight", "64", CVAR_SERVERINFO, "Eye height above the feet while standing (Source VEC_VIEW). The eye slides between this and pm_duckviewheight over the crouch, on a SimpleSpline.");
 cvar_t	pm_duckviewheight	 = CVARFD("pm_duckviewheight", "47", CVAR_SERVERINFO, "Eye height above the feet while ducked (Source VEC_DUCK_VIEW). Momentum is 47 (mom_gamerules.cpp:40).");
 cvar_t	pm_viewscale		 = CVARFD("pm_viewscale", "0.5", CVAR_SERVERINFO, "Momentum's IGameMode::GetViewScale(), 0.5 for every CS-based mode. Ducking in MID-AIR moves the origin by this fraction of (pm_standheight - pm_duckheight), so the hull shrinks from the top AND the bottom - 8.5 units each at 62/45 - rather than lifting the feet by the whole 17. 1 is the pre-build-41 behaviour, which lifted the feet by the full difference and left the head where it was. 0 is treated as unset and falls back to 0.5.");
@@ -3022,11 +3023,53 @@ void SV_ReportMoveVars(void)
   the plugin found none in (or an older plugin that did not count) it is mover 18 exactly, and the pins say 18: runs there
   stay on one board with older 18 runs, and readers that know 18 keep vouching for them.  The world's static props are
   fixed by the BSP, unlike entity props (mover 17's review 1), so the run and its replay agree on which.*/
+static qboolean sv_surf24;
+
+// Battle_Listed in sv_battle.qc uses case-insensitive space-delimited words.
+static qboolean SV_SurfModeListed(const char *list, const char *name)
+{
+	size_t n = strlen(name);
+	if (!n)
+		return false;
+	while (*list)
+	{
+		if (!Q_strncasecmp(list, name, n) && (!list[n] || list[n] == ' '))
+			return true;
+		list = strchr(list, ' ');
+		if (!list)
+			break;
+		list++;
+	}
+	return false;
+}
+
+static qboolean SV_OrdinarySurf(void)
+{
+	char name[MAX_QPATH];
+	const char *maps;
+	if (sv_profilekind != PMPROFILE_NONE || strcmp(pms_appliedmode, "surf"))
+		return false;
+	SV_BareMapName(svs.name, name, sizeof(name));
+	// Reserve the three practice maps even if a pack fails to load (sh_tricks.qc).
+	if (!Q_strcasecmp(name, "surf_trick_xmasjungle_b16_v4") || !Q_strcasecmp(name, "surf_trick_appreciation_b09") ||
+		!Q_strcasecmp(name, "surf_trick_compact_b04"))
+		return false;
+	if (SV_SurfModeListed(Cvar_VariableString("lobby_bomb_maps"), name) ||
+		SV_SurfModeListed(Cvar_VariableString("lobby_battle_maps"), name))
+		return false;
+	if (!Cvar_VariableValue("sv_battle"))
+		return true;
+	maps = Cvar_VariableString("lobby_maps");
+	return *maps && !SV_SurfModeListed(maps, name);
+}
+
 int SV_SourceVersion(void)
 {
-	if (PMSRC_VERSION == 23 && !sv.linkeddoors)
-		return sv.world.worldmodel && sv.world.worldmodel->scaledprops ? 19 : 18;
-	return PMSRC_VERSION;
+	if (sv_surf24)
+		return 24;
+	if (sv.linkeddoors)
+		return 23;
+	return sv.world.worldmodel && sv.world.worldmodel->scaledprops ? 19 : 18;
 }
 
 /* Select once from the spawn text, not from the current set of open doors.
@@ -3086,6 +3129,8 @@ static void SV_ScanLinkedDoors(const char *entities)
 
 void SV_SelectPortalMover(const char *entities)
 {
+	// Latch the QC overrides once, before the serverinfo pin and the first command.
+	sv_surf24 = SV_OrdinarySurf();
 	sv.linkeddoors = sv.rolleddoors = false;
 	if (Q_strcasestr(entities, "linked_portal_door"))
 		SV_ScanLinkedDoors(entities);
@@ -3789,7 +3834,6 @@ static void SV_ClearGamemodeOverrides(qboolean restore)
 	memset(pms_over, 0, sizeof(pms_over));
 }
 
-static char pms_appliedmode[32];	/*"" when the base ruleset is running*/
 static char pms_appliedsrc[16];		/*forced / mapmeta / name / none*/
 static char pms_appliedfile[MAX_QPATH];
 
@@ -4229,6 +4273,7 @@ static void SV_ApplyGamemodeModes(const char *mapname, qboolean race_ahop)
 	qboolean havemeta;
 
 	SV_ClearGamemodeOverrides(true);
+	sv_surf24 = false;
 	*pms_appliedmode = *pms_appliedsrc = *pms_appliedfile = 0;
 	*pms_appliedmapfile = 0;
 	pms_mapover = 0;

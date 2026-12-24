@@ -566,6 +566,7 @@ void GL_ShutdownPostProcessing(void)
 	GLBE_FBO_Destroy(&taa.fbo);	//FTESurf Patch 2183
 	taa.valid = false;
 	GLBE_FBO_Destroy(&speedblur_fbo);	//FTESurf Patch 2276
+	Ray_HistoryRelease();
 	GLBE_FBO_Destroy(&rays.fbo);
 	memset(&rays, 0, sizeof(rays));
 	GLBE_FBO_Destroy(&fsr.fbo);	//FTESurf Patch 2365
@@ -4057,6 +4058,8 @@ void GLR_RenderView (void)
 	// triangles: a reflection can't show a player or anything else the server sent that is out of view.
 	if (rays.world && (!Ray_Enabled() || rays.serial != r_map_serial))
 		Ray_Release();
+	else if (rayhistory.width && (r_raytrace_temporal.ival <= 0 || r_raytrace_strength.value <= 0))
+		Ray_HistoryRelease();
 	if (Ray_Enabled() && !scr_disabled_for_loading && !dofbo &&
 		(cls.demoplayback || cls.state == ca_active) &&
 		cl.worldmodel && (cl.worldmodel->engineflags & MDLF_SOURCEBSP) && cl.worldmodel->surfaces &&
@@ -4343,6 +4346,8 @@ void GLR_RenderView (void)
 		R_RenderScene (lwguard ? lwcrop : NULL);
 		taa.jitter = false;	//FTESurf Patch 2183
 		rays.capture = false;
+		if (rayview)
+			Ray_HistoryEnd();
 		speedblur.capture = false;	//FTESurf Patch 2276
 		if (lwcapture)
 			LateWarp_ViewDrawn();	//FTESurf Patch 1914: the camera it was drawn with

@@ -546,6 +546,7 @@ ELSEIF(UNIX AND NOT FTE_USE_SDL)	#linux(ish)
 
 		engine/client/cd_linux.c
 		engine/gl/gl_vidlinuxglx.c
+		engine/client/in_evdev.c
 		engine/gl/gl_videgl.c
 
 #		engine/gl/gl_vidrpi.c

@@ -158,6 +158,7 @@ enum
 	CONF_NOWRAP			= 1u<<7,
 	CONF_KEEPSELECTION	= 1u<<8,	//there's text selected, keep it selected.
 	CONF_BACKSELECTION	= 1u<<9,	//a hint that the text was selected from the end
+	CONF_FROMCSQC		= 1u<<10,	//FTESurf: csprogs printed to, drew or fed input to it: its links are csprogs' own (keys.c)
 };
 typedef struct console_s
 {
@@ -296,7 +297,9 @@ void VARGS Con_DLPrintf (int level, const char *fmt, ...) LIKEPRINTF(2);	//devel
 void VARGS Con_ThrottlePrintf (float *timer, int developerlevel, const char *fmt, ...) LIKEPRINTF(3); //for spammed warnings, so they don't spam prints with every single frame/call. the timer arg should be a static local.
 void VARGS Con_SafePrintf (const char *fmt, ...) LIKEPRINTF(1);
 void Con_Footerf(console_t *con, qboolean append, const char *fmt, ...) LIKEPRINTF(3); 
+void Con_InputShowAll(conchar_t *c, conchar_t *end);	//FTESurf: the input line, drawn and measured whole
 const char *Con_EscapeConsoleMarkup(const char *text, char *out, size_t outsize);
+const char *Con_LinkSafeName(const char *name, char *out, size_t outsize);	//FTESurf: a name inside a link the engine makes
 void Con_Clear_f (void);
 void Con_DrawNotify (void);
 void Con_ClearNotify (void);

@@ -1179,7 +1179,7 @@ static int GetPSKForServer(gnutls_session_t sess, char **username, gnutls_datum_
 			{
 				if (strcmp(svhint, dtls_psk_user.string) || CalcHashInt(&hash_sha1, dtls_psk_key.string, strlen(dtls_psk_key.string)) != 0x3dd348e4)
 				{
-					Con_Printf(CON_WARNING	"Possible QEx Server, please set your ^[%s\\type\\%s^] and ^[%s\\type\\%s^] cvars correctly, their current values are likely to crash the server.\n", dtls_psk_user.name,dtls_psk_user.name, dtls_psk_key.name,dtls_psk_key.name);
+					Con_Printf(CON_WARNING	"Possible QEx Server, please set your ^[%s\\type\\%s%s^] and ^[%s\\type\\%s%s^] cvars correctly, their current values are likely to crash the server.\n", dtls_psk_user.name,dtls_psk_user.name,Cmd_LinkTag(NULL, NULL), dtls_psk_key.name,dtls_psk_key.name,Cmd_LinkTag(NULL, NULL));
 					return -1; //don't report anything.
 				}
 			}

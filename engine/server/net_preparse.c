@@ -2075,6 +2075,7 @@ void NPP_QWFlush(void)
 		if (multicastpos)
 		{
 			int qwsize;
+			qboolean qwoverflowed = sv.multicast.overflowed;	//FTESurf: the multicast call clears it with the size
 			vec3_t org;
 			int coordsize = (destprim->coordtype&0xf);
 			coorddata cd;
@@ -2087,9 +2088,10 @@ void NPP_QWFlush(void)
 			org[2] = MSG_FromCoord(cd, coordsize);
 
 			qwsize = sv.multicast.cursize;
-			sv.multicast.cursize = 0;
+			SZ_Clear(&sv.multicast);
 			SV_MulticastProtExt(org, multicasttype, pr_global_struct->dimension_send, requireextension, 0);
 			sv.multicast.cursize = qwsize;
+			sv.multicast.overflowed = qwoverflowed;
 		}
 		writedest = NULL;
 	}

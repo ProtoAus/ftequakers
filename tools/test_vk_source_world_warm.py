@@ -48,7 +48,8 @@ swap = body(INIT, 'static qboolean VK_CreateSwapChain(void)')
 samples = swap[swap.index('oldms = vk.multisamplebits;'):swap.index('rpassflags = RP_PRESENTABLE;')]
 assert samples.count('vk.multisamplebits =') == 1 and samples.index('VKBE_WarmFinish(false);') < samples.index('vk.multisamplebits = samples;')
 create = body(SOURCE, 'static VkResult BE_CreatePipeline(')
-assert 'var = cvars ? cvars[k++] : Cvar_FindVar(name);' in create and create.count('Cvar_FindVar') == 1
+assert 'var = cvars ? cvars[k++] : Shader_FindCvar(name);' in create
+assert create.count('Shader_FindCvar') == 1 and 'Cvar_FindVar' not in create
 
 
 def section(start, stop):
@@ -158,6 +159,7 @@ static cvar_t *mock_findvar(const char *name)
     return !strcmp(name, "test_cva") ? &test_cva : !strcmp(name, "test_cvb") ? &test_cvb : NULL;
 }
 #define Cvar_FindVar mock_findvar
+#define Shader_FindCvar mock_findvar
 static char sunname[512];
 static int sunlookups;
 program_t *Shader_FindGeneric(char *name, int qrtype)
@@ -327,6 +329,9 @@ static void clear(void)
 }
 int main(void)
 {
+    // P2657: the bind path consults the current target's coverage flag.
+    static struct vk_rendertarg scene_target;
+    vk.rendertarg = &scene_target;
     batch_t batch = {0};
     const unsigned int target = PERMUTATION_BEM_FP16 | PERMUTATION_BEM_MULTISAMPLE;
     const unsigned int bits = SBITS_MISC_DEPTHWRITE;
@@ -703,6 +708,24 @@ int main(void)
             assert(VKBE_WarmSourceMaterial(&s, 0, SHADER_CULL_FLIP, false) == 4);
             assert(BE_FindPipeline(&p, SHADER_CULL_BACK, fade, 0));
             clear();
+            // P2669: Canals fogged refraction and mirror, plain format,
+            // forced blend. Never reuse the main FP16/MSAA or baked key.
+            assert(VKBE_WarmSourceMaterial(&s, target, 0, true) == 4);
+            assert(!BE_FindPipeline(&p, SHADER_CULL_FRONT, fade, PERMUTATION_FOG));
+            assert(VKBE_WarmSourceMaterial(&s, 0, 0, true) == 4);
+            assert(BE_FindPipeline(&p, SHADER_CULL_FRONT, fade, PERMUTATION_FOG));
+            assert(!BE_FindPipeline(&p, SHADER_CULL_FRONT, fade, PERMUTATION_FOG | PERMUTATION_SOURCE_LINEAR_BLEND));
+            assert(!VKBE_WarmSourceMaterial(&s, 0, 0, true));
+            assert(VKBE_WarmSourceMaterial(&s, 0, SHADER_CULL_FLIP, true) == 4);
+            assert(BE_FindPipeline(&p, SHADER_CULL_BACK, fade, PERMUTATION_FOG));
+            clear();
+            s.materialnofog = true;
+            assert(VKBE_WarmSourceMaterial(&s, 0, 0, true) == 4);
+            assert(BE_FindPipeline(&p, SHADER_CULL_FRONT, fade, 0));
+            assert(!BE_FindPipeline(&p, SHADER_CULL_FRONT, fade, PERMUTATION_FOG));
+            s.materialnofog = false;
+            clear();
+            puts("PASS: P2669 unbaked prop fades in both water views, retaining fog and winding");
             p.name = "vmt/unlit#MASK=0.5#MASKLT";
             assert(VKBE_WarmSourceMaterial(&s, target, 0, false) == 2);
             assert(BE_FindPipeline(&p, SHADER_CULL_FRONT, bits, target | PERMUTATION_SOURCE_CUTOUT_COVERAGE));

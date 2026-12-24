@@ -2493,7 +2493,10 @@ sfx_t *S_FindName (const char *name, qboolean create, qboolean syspath)
 		Sys_Error ("S_FindName: NULL\n");
 
 	if (Q_strlen(name) >= MAX_OSPATH)
-		Sys_Error ("Sound name too long: %s", name);
+	{
+		Con_DPrintf ("Sound name too long\n");
+		return NULL;
+	}
 
 // see if already loaded
 	for (i=0 ; i < num_sfx ; i++)
@@ -2504,7 +2507,10 @@ sfx_t *S_FindName (const char *name, qboolean create, qboolean syspath)
 		}
 
 	if (num_sfx == MAX_SFX)
-		Sys_Error ("S_FindName: out of sfx_t");
+	{
+		Con_DPrintf ("S_FindName: out of sfx_t\n");
+		return NULL;	//`play` with new names reaches this
+	}
 
 	if (create && known_sfx)
 	{
@@ -2609,7 +2615,7 @@ sfx_t *S_PrecacheSound2 (const char *name, qboolean syspath)
 	sfx = S_FindName (name, true, syspath);
 
 // cache it in
-	if (snd_precache.ival && snd_precache.ival != 2 && sndcardinfo)
+	if (sfx && snd_precache.ival && snd_precache.ival != 2 && sndcardinfo)
 		S_LoadSound (sfx, true);
 
 	return sfx;
@@ -4380,6 +4386,8 @@ void S_RawAudio(int sourceid, const qbyte *data, int speed, int samples, int cha
 
 		if (!s->sfx)
 			s->sfx = S_FindName(va("***stream_%i***", i), true, false);
+		if (!s->sfx)
+			return;	//the sound table is full
 		s->sfx->decoder.buf = s;
 		s->sfx->decoder.decodedata = S_Raw_Locate;
 		s->sfx->decoder.ended = S_Raw_Ended;

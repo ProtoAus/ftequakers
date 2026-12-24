@@ -115,7 +115,7 @@ void Cmd_AddMacro(char *s, char *(*f)(void), int disputableintentions)
 		macro_count++;
 }
 
-static char *TP_MacroString (char *s, int *newaccesslevel, int *len)
+static char *TP_MacroString (char *s, int maxaccesslevel, int *newaccesslevel, int *len)
 {
 	int i;
 	macro_command_t	*macro;
@@ -125,6 +125,10 @@ static char *TP_MacroString (char *s, int *newaccesslevel, int *len)
 		macro = &macro_commands[i];
 		if (!Q_strcasecmp(s, macro->name))
 		{
+			//FTESurf P1984: text from a server or csqc gets no game-state (teamplay) macros; maxaccesslevel
+			//is the text's own level, which a taint below may have lowered in *newaccesslevel.
+			if (macro->disputableintentions && maxaccesslevel >= RESTRICT_INSECURE)
+				return NULL;
 #ifdef HAVE_CLIENT
 			if (macro->disputableintentions)
 				if (!tp_disputablemacros.ival)
@@ -435,20 +439,20 @@ Cbuf_AddText
 Adds command text at the end of the buffer
 ============
 */
-void Cbuf_AddText (const char *text, int level)
+qboolean Cbuf_AddText (const char *text, int level)	//FTESurf: false when the text was refused
 {
 	int		l;
 
 	if (!Sys_IsMainThread())
 	{
 		COM_AddWork(WG_MAIN, Cbuf_WorkerAddText, NULL, Z_StrDup(text), level, 0);
-		return;
+		return true;
 	}
 
-	if (level > sizeof(cmd_text)/sizeof(cmd_text[0]) || level < 0)
+	if (level >= sizeof(cmd_text)/sizeof(cmd_text[0]) || level < 0)
 	{
 		Con_Printf("Bad execution level\n");
-		return;	//reject.
+		return false;	//reject.
 	}
 
 	l = Q_strlen (text);
@@ -467,7 +471,7 @@ void Cbuf_AddText (const char *text, int level)
 		if (newmax > cmd_maxbuffersize.ival && cmd_maxbuffersize.ival)
 		{
 			Con_TPrintf ("%s: overflow\n", "Cbuf_AddText");
-			return;
+			return false;
 		}
 		while (newmax < cmd_text[level].buf.cursize + l)
 			newmax*=2;
@@ -475,6 +479,94 @@ void Cbuf_AddText (const char *text, int level)
 		cmd_text[level].buf.maxsize = newmax;
 	}
 	SZ_Write (&cmd_text[level].buf, text, Q_strlen (text));
+	return true;
+}
+
+/*
+FTESurf P1971: can text from outside (a server, a player, a list, a link or a file)
+be one quoted argument? Nothing in it may end the quotes or the line, be expanded
+($), or split a command that something queues again without its quotes (;).
+A \ only in file names, and never last: with dpcompat_console, \" inside quotes
+reads as a quote.
+*/
+qboolean Cmd_OutsideTextSafe (const char *text, qboolean ispath)
+{
+	const unsigned char *s = (const unsigned char *)text;
+	if (!s || !*s)
+		return false;
+	for (; *s; s++)
+	{
+		if (*s < ' ' || *s == 127 || *s == '"' || *s == '$' || *s == ';')
+			return false;
+		if (*s == '\\' && (!ispath || !s[1]))
+			return false;
+	}
+	return true;
+}
+/*
+FTESurf: the engine's own \type\ and / console links carry a random code, and keys.c acts on
+those links only with it: text from a server, a player or csprogs can't put a line in the
+console's input. A part of a link that came from elsewhere (a name, a value) gets the code only
+if it could be one argument of one command.
+*/
+const char *Cmd_LinkCode(void)
+{
+	static char code[33];
+#ifdef HAVE_CLIENT
+	if (!*code)
+	{
+		qbyte rnd[16];
+		int i;
+		if (Sys_RandomBytes(rnd, sizeof(rnd)))
+			for (i = 0; i < sizeof(rnd); i++)
+				Q_snprintfz(code+i*2, sizeof(code)-i*2, "%02x", rnd[i]);
+	}
+#endif
+	return code;	//empty if there is none: no such link acts
+}
+const char *Cmd_LinkTag(const char *part1, const char *part2)
+{
+	static char tag[48];
+	if ((part1 && *part1 && !Cmd_OutsideTextSafe(part1, false)) || (part2 && *part2 && !Cmd_OutsideTextSafe(part2, false)))
+		return "";
+	if (!*Cmd_LinkCode())
+		return "";
+	Q_snprintfz(tag, sizeof(tag), "\\code\\%s", Cmd_LinkCode());
+	return tag;
+}
+
+static qboolean Cbuf_AddOutside (const char *command, const char *text, qboolean ispath, qboolean quoted, int level)
+{
+	size_t len;
+	char *line;
+	if (!Cmd_OutsideTextSafe(text, ispath))
+	{
+		Con_Printf(CON_WARNING "%s: not run, its text has characters a command can't take\n", command);
+		return false;
+	}
+	len = strlen(command) + strlen(text) + 8;
+	line = Z_Malloc(len);
+	Q_snprintfz(line, len, quoted?"\n%s \"%s\"\n":"\n%s %s\n", command, text);
+	Cbuf_AddText(line, level);	//one piece: nothing queued from elsewhere can land inside it
+	Z_Free(line);
+	return true;
+}
+/*
+FTESurf P1971: queues `command "text"` on a line of its own, or nothing if the text
+fails Cmd_OutsideTextSafe. The text isn't printed.
+*/
+qboolean Cbuf_AddOutsideArg (const char *command, const char *text, qboolean ispath, int level)
+{
+	return Cbuf_AddOutside(command, text, ispath, true, level);
+}
+/*
+FTESurf P1971: the same, without the quotes, for commands that read all their
+arguments as one text (say keeps quotes it is given). Text that passes still
+makes one command, and nothing in it is expanded.
+*/
+qboolean Cbuf_AddOutsideText (const char *command, const char *text, int level)
+{
+	return Cbuf_AddOutside(command, text, false, false, level);
 }
 
 
@@ -492,7 +584,7 @@ void Cbuf_InsertText (const char *text, int level, qboolean addnl)
 	char	*temp;
 	int		templen;
 
-	if (level > sizeof(cmd_text)/sizeof(cmd_text[0]) || level < 0)
+	if (level >= sizeof(cmd_text)/sizeof(cmd_text[0]) || level < 0)
 	{
 		Con_Printf("Bad execution level\n");
 		return;	//reject.
@@ -603,6 +695,7 @@ void Cbuf_ExecuteLevel (int level)
 	char	linebuf[65536], *line;
 	qboolean	comment;
 	int		quotes;
+	int		lines = 0;
 
 	while (cmd_text[level].buf.cursize)
 	{
@@ -702,7 +795,7 @@ void Cbuf_ExecuteLevel (int level)
 				if (text[i] == '\\' && quotes==2)
 				{
 					//skip over both chars if its something embedded.
-					if (text[i+1] == '\"' || text[i+1] == '\\')
+					if (i+1 < cmd_text[level].buf.cursize && (text[i+1] == '\"' || text[i+1] == '\\'))
 					{
 						i++;
 						continue;
@@ -715,7 +808,7 @@ void Cbuf_ExecuteLevel (int level)
 				quotes = true;
 				continue;
 			}
-			else if (text[i] == '\\' && text[i+1] == '\"')
+			else if (text[i] == '\\' && i+1 < cmd_text[level].buf.cursize && text[i+1] == '\"')
 			{	//escaped quoted string.
 				quotes = 2;
 				i++;
@@ -771,6 +864,13 @@ void Cbuf_ExecuteLevel (int level)
 			Cmd_ExecuteString (line, level);
 		if (line != linebuf)
 			free(line);
+
+		if (level >= RESTRICT_INSECURE && ++lines >= 20000)
+		{	//an alias that queues itself: the player still has to be able to leave
+			Con_Printf (CON_WARNING "Commands from the server or the game code never ended: dropped\n");
+			cmd_text[level].buf.cursize = 0;
+			break;
+		}
 	}
 
 	/*
@@ -984,12 +1084,15 @@ static const char *defaulttouchcfg =
 //FTESurf Patch 377: a config whose winning copy is in an fs_load addon mount (Momentum, CS:S,
 //HL2, <gamedir>/downloads) belongs to that game and counts as missing.  Momentum's
 //cfg/config.cfg (`unbindall`, then its own binds) ran at every boot via the P330 fallback.
+//FTESurf P1972: so does one packed inside the current map (SPF_TEMPORARY).
+//FTESurf: and, for a server's or csqc's exec, one in a downloaded or server-referenced package.
 static qboolean Cmd_ExecLocate(const char *name, flocation_t *loc, char *skipped, size_t skippedsize)
 {
 	char withcfg[MAX_OSPATH];
+	unsigned int skip = SPF_ADDON|SPF_TEMPORARY|(Cmd_IsInsecure()?SPF_UNTRUSTED|SPF_SERVER:0);
 	if (FS_FLocateFile(name, FSLF_IFFOUND|FSLF_IGNOREPURE, loc))
 	{
-		if (!(loc->search->flags & SPF_ADDON))
+		if (!(loc->search->flags & skip))
 			return true;
 		if (!*skipped)
 			Q_snprintfz(skipped, skippedsize, "%s/%s", loc->search->logicalpath, name);
@@ -997,7 +1100,7 @@ static qboolean Cmd_ExecLocate(const char *name, flocation_t *loc, char *skipped
 	Q_snprintfz(withcfg, sizeof(withcfg), "%s.cfg", name);
 	if (FS_FLocateFile(withcfg, FSLF_IFFOUND, loc))
 	{
-		if (!(loc->search->flags & SPF_ADDON))
+		if (!(loc->search->flags & skip))
 			return true;
 		if (!*skipped)
 			Q_snprintfz(skipped, skippedsize, "%s/%s", loc->search->logicalpath, withcfg);
@@ -1154,7 +1257,7 @@ static void Cmd_Exec_f (void)
 	else if (*skipped)
 	{	//P377: silent at boot, where cl_warncmd is 0
 		if (cl_warncmd.ival || developer.ival)
-			Con_Printf("not execing %s: it belongs to a mounted game\n", skipped);
+			Con_Printf("not execing %s: it belongs to a mounted game, the map or a downloaded package\n", skipped);
 		return;
 	}
 #if defined(HAVE_LEGACY) && defined(HAVE_CLIENT)
@@ -1587,6 +1690,16 @@ static void Cmd_Alias_f (void)
 			return;
 		}
 	}
+	//FTESurf Patch 2398: a private cvar's name typed by the player reaches the cvar, not an alias from a server or its game code
+	if (Cmd_IsInsecure())
+	{
+		cvar_t *pv = Cvar_FindVar(s);
+		if (pv && (pv->flags & CVAR_NOUNSAFEEXPAND))
+		{
+			Con_Printf(S_COLOR_RED"alias %s: refused, that is a private cvar\n", s);
+			return;
+		}
+	}
 	if (!cl_aliasoverlap.value)
 	{	//aliases take precedence over cvars (while cvars can be set via 'set'), so user's choice.
 		if (Cvar_FindVar (s))
@@ -1725,10 +1838,15 @@ static void Cmd_AliasEdit_f (void)
 {
 	char *alias = Cmd_AliasExist(Cmd_Argv(1), RESTRICT_LOCAL);
 	char quotedalias[2048];
+	if (Cmd_IsInsecure())
+		return;	//FTESurf: the input line is the player's, Enter runs it as typed
 	if (alias)
 	{
 		COM_QuotedString(alias, quotedalias, sizeof(quotedalias), false);
-		Key_ConsoleReplace(va("alias %s %s", Cmd_Argv(1), quotedalias));
+		if (Cmd_OutsideTextSafe(Cmd_Argv(1), false))
+			Key_ConsoleReplace(va("alias %s %s", Cmd_Argv(1), quotedalias));
+		else
+			Con_Printf("That alias has a name a command can't take\n");
 	}
 	else
 		Con_Printf("Not an alias\n");
@@ -1868,9 +1986,9 @@ static void Cmd_AliasList_f (void)
 		if (!num)
 			Con_TPrintf("Alias list:\n");
 		if (cmd->execlevel)
-			Con_Printf(S_COLOR_TRANS"(%2i)(%2i) "S_COLOR_WHITE"^[%s\\type\\/%s^]\n", (int)(cmd->restriction?cmd->restriction:rcon_level.ival), cmd->execlevel, cmd->name, cmd->name);
+			Con_Printf(S_COLOR_TRANS"(%2i)(%2i) "S_COLOR_WHITE"^[%s\\type\\/%s%s^]\n", (int)(cmd->restriction?cmd->restriction:rcon_level.ival), cmd->execlevel, cmd->name, cmd->name, Cmd_LinkTag(cmd->name, NULL));
 		else
-			Con_Printf(S_COLOR_TRANS "(%2i)     "S_COLOR_WHITE"^[%s\\type\\/%s^]\n", (int)(cmd->restriction?cmd->restriction:rcon_level.ival), cmd->name, cmd->name);
+			Con_Printf(S_COLOR_TRANS "(%2i)     "S_COLOR_WHITE"^[%s\\type\\/%s%s^]\n", (int)(cmd->restriction?cmd->restriction:rcon_level.ival), cmd->name, cmd->name, Cmd_LinkTag(cmd->name, NULL));
 		num++;
 	}
 	if (num)
@@ -2145,7 +2263,9 @@ static const char *Cmd_ExpandCvar(char *cvarterm, int maxaccesslevel, int *newac
 	}
 	else if ( (var = Cvar_FindVar(cvarname)) != NULL )
 	{
-		if (var->restriction <= maxaccesslevel && !((var->flags & CVAR_NOUNSAFEEXPAND) && Cmd_IsInsecure()))
+		//FTESurf P1984: maxaccesslevel is the level of the text being expanded; Cmd_ExecuteString expands
+		//a buffered line before it sets Cmd_ExecLevel, so both are tested.
+		if (var->restriction <= maxaccesslevel && !((var->flags & CVAR_NOUNSAFEEXPAND) && (Cmd_IsInsecure() || maxaccesslevel >= RESTRICT_INSECURE)))
 		{
 			ret = var->string;
 
@@ -2269,7 +2389,7 @@ char *Cmd_ExpandString (const char *data, char *dest, int destlen, int *accessle
 				bestvar = NULL;
 				if ((str = Cmd_ExpandCvar(buf+1+striptrailing, expandcvars?maxaccesslevel:-999, accesslevel, true, &var_length)))
 					bestvar = str;
-				if (expandmacros && (str = TP_MacroString (buf+1+striptrailing, accesslevel, &var_length)))
+				if (expandmacros && (str = TP_MacroString (buf+1+striptrailing, maxaccesslevel, accesslevel, &var_length)))
 					bestvar = str;
 				str = bestvar;
 				if (*data == '}')
@@ -2296,12 +2416,14 @@ char *Cmd_ExpandString (const char *data, char *dest, int destlen, int *accessle
 						break;
 					if (c == ' ' && buf[0] != '{')
 						break;
+					if (i >= sizeof(buf)-2)
+						break;	//FTESurf: no cvar or macro has a name this long
 					data++;
 					buf[i++] = c;
 					buf[i] = 0;
 					if ((str = Cmd_ExpandCvar(buf+striptrailing, expandcvars?maxaccesslevel:-999, accesslevel, false, &var_length)))
 						bestvar = str, best_length=var_length;
-					if (expandmacros && (str = TP_MacroString (buf+striptrailing, accesslevel, &var_length)))
+					if (expandmacros && (str = TP_MacroString (buf+striptrailing, maxaccesslevel, accesslevel, &var_length)))
 						bestvar = str, best_length=var_length;
 				}
 
@@ -2320,7 +2442,7 @@ char *Cmd_ExpandString (const char *data, char *dest, int destlen, int *accessle
 			if (str)
 			{
 				// check buffer size
-				if (len + strlen(str) >= destlen-1)
+				if (len + strlen(str) + strlen(buf+name_length) >= destlen-1)
 					break;
 
 				strcpy(&dest[len], str);
@@ -2378,6 +2500,12 @@ const char *Cmd_TokenizeString (const char *text, qboolean expandmacros, qboolea
 		Z_Free (cmd_argv[i]);
 
 	cmd_argc = 0;
+
+	if (!text)
+	{	//no text, no arguments
+		Cmd_Args_Set(NULL, 0);
+		return NULL;
+	}
 
 	while (1)
 	{
@@ -3269,16 +3397,16 @@ static void Cmd_Apropos_f (void)
 		{
 			COM_QuotedString(var->latched_string, latchedvalue, sizeof(latchedvalue), false);
 			if (d)
-				Con_TPrintf("cvar ^[^2%s\\type\\%s^]: %s (effective %s): ^3%s\n", name,name, latchedvalue, escapedvalue, d);
+				Con_TPrintf("cvar ^[^2%s\\type\\%s%s^]: %s (effective %s): ^3%s\n", name,name,Cmd_LinkTag(name, NULL), latchedvalue, escapedvalue, d);
 			else
-				Con_TPrintf("cvar ^[^2%s\\type\\%s^]: %s (effective %s): ^3no description\n", name,name, latchedvalue, escapedvalue);
+				Con_TPrintf("cvar ^[^2%s\\type\\%s%s^]: %s (effective %s): ^3no description\n", name,name,Cmd_LinkTag(name, NULL), latchedvalue, escapedvalue);
 		}
 		else
 		{
 			if (d)
-				Con_TPrintf("cvar ^[^2%s\\type\\%s^]: %s : ^3%s\n", name,name, escapedvalue, d);
+				Con_TPrintf("cvar ^[^2%s\\type\\%s%s^]: %s : ^3%s\n", name,name,Cmd_LinkTag(name, NULL), escapedvalue, d);
 			else
-				Con_TPrintf("cvar ^[^2%s\\type\\%s^]: %s : ^3no description\n", name,name, escapedvalue);
+				Con_TPrintf("cvar ^[^2%s\\type\\%s%s^]: %s : ^3no description\n", name,name,Cmd_LinkTag(name, NULL), escapedvalue);
 		}
 	}
 
@@ -3293,9 +3421,9 @@ static void Cmd_Apropos_f (void)
 			continue;
 
 		if (d)
-			Con_TPrintf("command ^[^2%s\\type\\%s^]: ^3%s\n", cmd->name,cmd->name, d);
+			Con_TPrintf("command ^[^2%s\\type\\%s%s^]: ^3%s\n", cmd->name,cmd->name,Cmd_LinkTag(cmd->name, NULL), d);
 		else
-			Con_TPrintf("command ^[^2%s\\type\\%s^]: ^3no description\n", cmd->name,cmd->name);
+			Con_TPrintf("command ^[^2%s\\type\\%s%s^]: ^3no description\n", cmd->name,cmd->name,Cmd_LinkTag(cmd->name, NULL));
 	}
 	//FIXME: add aliases.
 }
@@ -3492,7 +3620,21 @@ A complete command line has been parsed, so try to execute it
 FIXME: lookupnoadd the token to speed search?
 ============
 */
+int cmd_execdepth;	//commands running inside commands (if blocks, p1/p2): each level needs 64-130 KB of stack. Host_Frame clears it after an abort.
+static void Cmd_ExecuteString_Depth (const char *text, int level);
 void Cmd_ExecuteString (const char *text, int level)
+{
+	if (cmd_execdepth >= 8)
+	{
+		Con_Printf ("Commands nested too deep\n");
+		return;
+	}
+	cmd_execdepth++;
+	Cmd_ExecuteString_Depth (text, level);
+	if (cmd_execdepth > 0)
+		cmd_execdepth--;
+}
+static void Cmd_ExecuteString_Depth (const char *text, int level)
 {
 	//WARNING: PF_checkcommand should match the order.
 	cmd_function_t	*cmd;
@@ -3567,6 +3709,11 @@ void Cmd_ExecuteString (const char *text, int level)
 			{	//double up dollars, to prevent expansion when its actually execed.
 				if (*ignoringquoteswasstupid == '$')
 				{
+					if (strlen(dest)+1 >= sizeof(dest))
+					{	//no room for another: cut here rather than leave one undoubled
+						*ignoringquoteswasstupid = 0;
+						break;
+					}
 					memmove(ignoringquoteswasstupid+1, ignoringquoteswasstupid, strlen(ignoringquoteswasstupid)+1);
 					ignoringquoteswasstupid++;
 				}
@@ -3785,7 +3932,22 @@ static qboolean is_true (const char *c)
 #define IF_PRI_MAX 12
 #define IFPUNCT "(,{})~\':;=!><&|+*/-"
 static const char *If_Token(const char *func, const char **end, int pri);
+static const char *If_Token_Term_Depth(const char *func, const char **end);
 static const char *If_Token_Term(const char *func, const char **end)
+{
+	static int depth;
+	const char *r;
+	if (depth >= 32)
+	{	//brackets, ! or eval nested without end
+		*end = func + strlen(func);
+		return "";
+	}
+	depth++;
+	r = If_Token_Term_Depth(func, end);
+	depth--;
+	return r;
+}
+static const char *If_Token_Term_Depth(const char *func, const char **end)
 {
 	const char *s, *s2;
 	cvar_t *var;
@@ -3913,7 +4075,8 @@ static const char *If_Token_Term(const char *func, const char **end)
 			var = Cvar_FindVar(com_token);	//for consistancy.
 		if (var)
 		{
-			if ((var->restriction?var->restriction:rcon_level.ival) > Cmd_ExecLevel)
+			if ((var->restriction?var->restriction:rcon_level.ival) > Cmd_ExecLevel ||
+				((var->flags & CVAR_NOUNSAFEEXPAND) && Cmd_IsInsecure()))	//FTESurf P1984: as $ expansion
 			{
 				Con_Printf("Console script attempted to read restricted cvar %s\n", var->name);
 				s2 = "RESTRICTED";
@@ -4006,7 +4169,7 @@ static const char *If_Operator(int op, const char *left, const char *right)
 		return retfloat(atof(left)/atof(right));
 	case IFOP_MOD:
 		r = atoi(right);
-		if (r)
+		if (r && r != -1)	//INT_MIN % -1 traps; x % -1 is 0
 			return retfloat(atoi(left)%r);
 		else
 			return retfloat(0);
@@ -4319,6 +4482,17 @@ skipblock:
 	If_Token_Clear(ts);
 }
 
+//FTESurf: a CVAR_NOUNSAFEEXPAND cvar's value is not read for an insecure caller (as Cmd_ExpandCvar).
+static qboolean Cmd_CvarSecret(cvar_t *v)
+{
+	if (v && (v->flags & CVAR_NOUNSAFEEXPAND) && Cmd_IsInsecure())
+	{
+		Con_Printf ("%s: %s is not readable from a server or csqc\n", Cmd_Argv(0), v->name);
+		return true;
+	}
+	return false;
+}
+
 static void Cmd_Vstr_f( void )
 {
 	char	*v;
@@ -4329,6 +4503,8 @@ static void Cmd_Vstr_f( void )
 		return;
 	}
 
+	if (Cmd_CvarSecret(Cvar_FindVar(Cmd_Argv(1))))
+		return;
 	v = Cvar_VariableString(Cmd_Argv(1));
 	Cbuf_InsertText(v, Cmd_ExecLevel, true);
 }
@@ -4369,6 +4545,8 @@ static void Cmd_toggle_f(void)
 		Con_Printf ("variable %s is readonly\n", v->name);
 		return;
 	}
+	if (Cmd_CvarSecret(v))	//it compares the value
+		return;
 
 	if (Cmd_Argc() >= 3)
 	{
@@ -4437,6 +4615,11 @@ static void Cmd_set_f(void)
 		forceflags |= CVAR_ARCHIVE;
 
 	Q_strncpyz(name, Cmd_Argv(1), sizeof(name));
+	if (!Q_strcasecmp(name, "ui_review_token"))
+	{	//FTESurf Patch 2398: the game review token is never a cvar (pr_bgcmd.c UI_ReviewToken_f)
+		Con_Printf("%s: ui_review_token is not a cvar: type ui_review_token <token>\n", Cmd_Argv(0));
+		return;
+	}
 
 	if (!strcmp(Cmd_Argv(0), "setfl") || Cmd_FromGamecode())	//AARGHHHH!!! Q2 set command is different
 	{
@@ -4544,6 +4727,9 @@ static void Cmd_set_f(void)
 		}
 		if (Cmd_CvarRestricted(was))
 			return;
+		//FTESurf: Cvar_Get2 would put a private value (fs_basepath...) in the userinfo or serverinfo before any refusal below
+		if (was && (was->flags & CVAR_NOUNSAFEEXPAND) && Cmd_IsInsecure())
+			forceflags &= ~(CVAR_USERINFO|CVAR_SERVERINFO);
 	}
 	var = Cvar_Get2 (name, text, CVAR_TEAMPLAYTAINT|forceflags, desc, "Custom variables");
 
@@ -4630,7 +4816,8 @@ static void Cvar_Inc_f (void)
 	}
 	if (Cmd_CvarRestricted(var))
 		return;
-
+	if (Cmd_CvarSecret(var))
+		return;
 
 	delta = (c == 3) ? atof (Cmd_Argv(2)) : 1;
 
@@ -4675,6 +4862,12 @@ static void Cvar_Watch_f(void)
 	cvar_t *var;
 	cvar_group_t *grp;
 	extern cvar_group_t *cvar_groups;
+
+	if (Cmd_IsInsecure())	//FTESurf: watching prints every new value, secrets included
+	{
+		Con_Printf ("%s: not permitted from a server or csqc\n", Cmd_Argv(0));
+		return;
+	}
 
 	if (!strcmp(cvarname, ""))
 	{

@@ -1478,6 +1478,12 @@ void FPS_Preset_f (void)
 	int i;
 	qboolean doreload = true;
 
+	if (Cmd_IsInsecure())
+	{	//FTESurf: a preset restarts the filesystem and the renderer and saves settings: the player's (or manifest's) choice
+		Con_Printf("%s is not available to servers or csqc\n", Cmd_Argv(0));
+		return;
+	}
+
 	if (!*arg)
 	{
 		M_Menu_Preset_f();
@@ -4361,7 +4367,7 @@ static qboolean M_ModelViewerKey(struct menucustom_s *c, struct emenu_s *m, int 
 	else if (key == K_SPACE)
 	{
 		if (*mods->shaderfile)
-			Cbuf_AddText(va("\nedit %s\n", mods->shaderfile), RESTRICT_LOCAL);
+			Cbuf_AddOutsideArg("edit", mods->shaderfile, true, RESTRICT_LOCAL);	//FTESurf P1971: a file's name
 		return true;
 	}
 	else

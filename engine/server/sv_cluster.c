@@ -616,6 +616,8 @@ void MSV_MapCluster_Setup(const char *landingmap, qboolean use_database, qboolea
 }
 void MSV_MapCluster_f(void)
 {
+	if (Cmd_IsInsecure() && !isDedicated)
+		return;	//starts a server
 	MSV_MapCluster_Setup(Cmd_Argv(1), atoi(Cmd_Argv(2)), false);
 }
 void MSV_Shutdown(void)

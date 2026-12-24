@@ -1586,6 +1586,8 @@ void Sys_MakeCodeWriteable (void *startaddr, unsigned long length)
 void Sys_DoFileAssociations(int elevated, const char *scheme);
 void Sys_Register_File_Associations_f(void)
 {
+	if (Cmd_IsInsecure())
+		return;
 	if (!Q_strcasecmp(Cmd_Argv(1), "quiet"))
 		Sys_DoFileAssociations(2, fs_manifest->schemes);	//current user only.
 	else

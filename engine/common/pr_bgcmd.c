@@ -19,6 +19,10 @@
 #elif defined(__unix__) || defined(__APPLE__)
 #include <errno.h>
 #include <sys/stat.h>
+#ifndef _WIN32
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 #endif
 
 #define VMUTF8 utf8_enable.ival
@@ -55,6 +59,18 @@ cvar_t pr_gc_threaded = CVARFD("pr_gc_threaded", "0", CVAR_NOSET|CVAR_NOSAVE, "S
 cvar_t pr_gc_writewatch = CVARFD("pr_gc_writewatch", "1", CVAR_NOSAVE, "Debug: faster game script memory cleanup. 1 on, 0 off, 2 also checks it. Applies when the game loads.");
 cvar_t	pr_sourcedir = CVARD("pr_sourcedir", "src", "Subdirectory where your qc source is located. Used by the internal compiler and qc debugging functionality.");
 cvar_t pr_enable_uriget = CVARD("pr_enable_uriget", "1", "Allows gamecode to make direct http requests");
+#if defined(MENU_DAT) && !defined(SERVERONLY) && defined(WEBCLIENT)
+//FTESurf Patch 2398: where the Review tab sends the game review token (the token itself is not a cvar: see
+//UI_ReviewToken_f). https://host[:port], or http to loopback for a local test server.
+static cvar_t ui_review_origin = CVARFD("ui_review_origin", "https://play.proto.bar", CVAR_NOTFROMSERVER,
+	"Where the Review tab sends the game review token: https://host[:port], or http://127.0.0.1:port for a local test server.");
+//The copy the menu's Review tab opened and its map, for the client's game code after the map change. Set by the player's own menu only.
+static cvar_t ui_review_id = CVARFD("ui_review_id", "", CVAR_NOTFROMSERVER|CVAR_NOSAVE, "The review copy the Review tab is opening.");
+static cvar_t ui_review_map = CVARFD("ui_review_map", "", CVAR_NOTFROMSERVER|CVAR_NOSAVE, "The map of ui_review_id.");
+static cvar_t ui_review_start = CVARFD("ui_review_start", "", CVAR_NOTFROMSERVER|CVAR_NOSAVE, "When the Review tab opened ui_review_id.");
+static cvar_t ui_review_sha = CVARFD("ui_review_sha", "", CVAR_NOTFROMSERVER|CVAR_NOSAVE, "The sha256 of ui_review_id's file.");
+static void UI_ReviewToken_f(void);
+#endif
 cvar_t pr_enable_profiling = CVARD("pr_enable_profiling", "0", "Enables profiling support. Will run more slowly. Change the map and then use the profile_ssqc/profile_csqc commands to see the results.");
 #ifdef HAVE_CLIENT
 cvar_t pr_precachepic_slow = CVARD("pr_precachepic_slow", "0", "Legacy setting. Should be set to 0 where supported.");
@@ -118,6 +134,25 @@ void PF_Common_RegisterCvars(void)
 	Cvar_Register (&pr_gc_writewatch, cvargroup_progs);
 #ifdef WEBCLIENT
 	Cvar_Register (&pr_enable_uriget, cvargroup_progs);
+#endif
+#if defined(MENU_DAT) && !defined(SERVERONLY) && defined(WEBCLIENT)
+	Cvar_Register (&ui_review_origin, cvargroup_progs);
+	Cvar_Register (&ui_review_id, cvargroup_progs);
+	Cvar_Register (&ui_review_map, cvargroup_progs);
+	Cvar_Register (&ui_review_start, cvargroup_progs);
+	Cvar_Register (&ui_review_sha, cvargroup_progs);
+	{	//review round 2: a cvar of the name (a config line, an old build) would block the command: empty it, keep it
+		//out of configs and gamecode, and say so
+		cvar_t *v = Cvar_FindVar("ui_review_token");
+		if (v)
+		{
+			v->flags |= CVAR_NOUNSAFEEXPAND|CVAR_NOTFROMSERVER|CVAR_NOSAVE;
+			Cvar_ForceSet(v, "");
+			Con_Printf(CON_WARNING "ui_review_token was set as a cvar and is now empty: type ui_review_token <token> in the console\n");
+		}
+	}
+	if (!Cmd_Exists("ui_review_token"))
+		Cmd_AddCommandD("ui_review_token", UI_ReviewToken_f, "Admins: ui_review_token <token> keeps the game review token from the website (Admin > Review) for the Review tab; ui_review_token \"\" forgets it. Only from your own console.");
 #endif
 	Cvar_Register (&pr_enable_profiling, cvargroup_progs);
 	Cvar_Register (&pr_sourcedir, cvargroup_progs);
@@ -629,8 +664,16 @@ int PR_DPrintf (const char *fmt, ...)
 	return PR_Print(true, msg);
 }
 
-#define MAX_TEMPSTRS	((int)pr_tempstringcount.value)
-#define MAXTEMPBUFFERLEN	((int)pr_tempstringsize.value)
+//Both settings are floats, and a map's worldspawn keys can force them after a VM starts: never cast NaN, an infinity
+//or a value outside int's range, and keep a pool's slot size and count as they were when it was made (in prinst->user).
+static int PR_TempStringSetting(float v, int lo, int hi, int nan)
+{
+	if (v != v)
+		return nan;
+	return (v < lo) ? lo : (v > hi) ? hi : (int)v;
+}
+#define MAX_TEMPSTRS		PR_TempStringSetting(pr_tempstringcount.value, 0, 1024, 0)
+#define MAXTEMPBUFFERLEN	PR_TempStringSetting(pr_tempstringsize.value, 256, 65536, 4096)	//PF_InitTempStrings' floor is 256
 string_t PR_TempString(pubprogfuncs_t *prinst, const char *str)
 {
 	char *tmp;
@@ -640,16 +683,17 @@ string_t PR_TempString(pubprogfuncs_t *prinst, const char *str)
 	if (!str || !*str)
 		return 0;
 
-	if (prinst->user.tempstringnum == MAX_TEMPSTRS)
+	if (prinst->user.tempstringnum >= prinst->user.tempstringcount)
 		prinst->user.tempstringnum = 0;
-	tmp = prinst->user.tempstringbase + (prinst->user.tempstringnum++)*MAXTEMPBUFFERLEN;
+	tmp = prinst->user.tempstringbase + (prinst->user.tempstringnum++)*prinst->user.tempstringsize;
 
-	Q_strncpyz(tmp, str, MAXTEMPBUFFERLEN);
+	Q_strncpyz(tmp, str, prinst->user.tempstringsize);
 	return tmp - prinst->stringtable;
 }
 
 void PF_InitTempStrings(pubprogfuncs_t *prinst)
 {
+	char *base;
 	if (pr_tempstringcount.value > 0 && pr_tempstringcount.value < 2)
 		pr_tempstringcount.value = 2;
 	if (pr_tempstringsize.value < 256)
@@ -657,10 +701,21 @@ void PF_InitTempStrings(pubprogfuncs_t *prinst)
 	pr_tempstringcount.flags |= CVAR_NOSET;
 	pr_tempstringsize.flags |= CVAR_NOSET;
 
-	if (pr_tempstringcount.value >= 2)
-		prinst->user.tempstringbase = prinst->AddString(prinst, "", MAXTEMPBUFFERLEN*MAX_TEMPSTRS, false);
-	else
-		prinst->user.tempstringbase = 0;
+	prinst->user.tempstringcount = MAX_TEMPSTRS;
+	prinst->user.tempstringsize = MAXTEMPBUFFERLEN;
+	prinst->user.tempstringbase = 0;
+	if (prinst->user.tempstringcount >= 2)
+	{	//a VM block without room ends the engine (Sys_Error) rather than failing, so check first. +256: the allocator's header and rounding
+		unsigned int need = prinst->user.tempstringsize*prinst->user.tempstringcount + 256;
+		if (prinst->stringtablesize >= prinst->stringtablemaxsize || prinst->stringtablemaxsize - prinst->stringtablesize <= need)
+			Con_Printf(CON_WARNING "pr_tempstringcount: no room for %u bytes of tempstrings in this VM; not used\n", need);
+		else
+		{
+			base = prinst->AddString(prinst, "", prinst->user.tempstringsize*prinst->user.tempstringcount, false);
+			if (base != prinst->stringtable)	//AddString's answer when its free list looks corrupt
+				prinst->user.tempstringbase = base;
+		}
+	}
 	prinst->user.tempstringnum = 0;
 }
 
@@ -2912,7 +2967,8 @@ qboolean QC_MenuTable(const char *name)
 		"mapmedia.tmp", "mapdl.txt", "mapdl.net.txt", "mapdl.net.tmp", "mapmeta_override.txt",
 		"mapparticles.txt", "mapwr.txt",
 		"goldsrc.net.txt", "goldsrc.net.tmp", "wadcolours.net.txt", "wadcolours.net.tmp",	//FTESurf Patch 1656, 1660
-		"consent.txt"};	//FTESurf Patch 1704: the menu's record of the terms, which sets rec_terms (cl_receipt.c's upload gate)
+		"consent.txt",	//FTESurf Patch 1704: the menu's record of the terms, which sets rec_terms (cl_receipt.c's upload gate)
+		"mapbuild.txt"};	//FTESurf P1978: the menu's choice of build per map
 	const char *s = name, *seg;
 	size_t i;
 	if (!name || !QC_TasprojSeg(&s, "data", false))
@@ -2939,6 +2995,38 @@ qboolean QC_DataPath(const char *name)
 }
 #endif
 
+#if defined(CSQC_DAT) && !defined(SERVERONLY)
+/*FTESurf P1978: files only the engine, the menu or this PC's own game server write and read back: parked
+  runs and evidence (data/parts, data/evidence, and a movement profile's under data/experimental/<profile>/),
+  the TAS export folder, the shader warm list and the crash record. Our csprogs writes none of them. Segments
+  are read as QC_TasprojSeg reads them; QC_MenuTable already refuses a first segment with '~' (8.3 names).*/
+static qboolean QC_EngineOwned(const char *name)
+{
+	const char *s = name, *t, *b, *e;
+	if (!name || !QC_TasprojSeg(&s, "data", false))
+		return false;
+	t = s;
+	if (QC_TasprojSeg(&t, "parts", false) || (t = s, QC_TasprojSeg(&t, "evidence", false)) || (t = s, QC_TasprojSeg(&t, "tasnative", false)))
+		return true;
+	t = s;
+	if (QC_TasprojSeg(&t, "experimental", false))
+	{
+		QC_TasprojSeg(&t, "", false);	//the profile, whatever its name
+		b = t;
+		if (QC_TasprojSeg(&t, "parts", false) || (t = b, QC_TasprojSeg(&t, "evidence", false)))
+			return true;
+	}
+	t = s;
+	if (QC_TasprojSeg(&t, "crash", false) && QC_TasprojSeg(&t, "error.txt", false))
+		return true;
+	for (b = s; *b == '/' || *b == '\\' || *b == ' '; b++)
+		;
+	for (e = b; *e && *e != '/' && *e != '\\'; e++)
+		;
+	return e - b >= 9 && !Q_strncasecmp(b, "glslwarm.", 9);	//.txt, .bak and its temp files
+}
+#endif
+
 /*Patch 1086: CSQC is whatever the server sent, and cfg/ is exec'd at local level
   (cfg/default.cfg every boot), so CSQC may read cfg/ but not write, copy into,
   rename or remove it.  Ours never writes there; menu QC owns settings/server.cfg.
@@ -2955,6 +3043,11 @@ static qboolean QC_CfgChangeDenied(pubprogfuncs_t *prinst, const char *fixedname
 	if (prinst == csqc_world.progs && fixedname && QC_MenuTable(fixedname))
 	{
 		Con_Printf("qcfopen(\"%s\"): csqc may not change the menu's files (map tables, consent)\n", fixedname);
+		return true;
+	}
+	if (prinst == csqc_world.progs && fixedname && QC_EngineOwned(fixedname))
+	{	//FTESurf P1978
+		Con_Printf("qcfopen(\"%s\"): csqc may not change the engine's or this PC's game server's own files\n", fixedname);
 		return true;
 	}
 #endif
@@ -5053,10 +5146,11 @@ void QCBUILTIN PF_infoadd (pubprogfuncs_t *prinst, struct globalvars_s *pr_globa
 	const char *key = PR_GetStringOfs(prinst, OFS_PARM1);
 	const char *value = PF_VarString(prinst, 2, pr_globals);
 	char temp[8192];
+	int size = min(MAXTEMPBUFFERLEN, (int)sizeof(temp));	//pr_tempstringsize is only a setting
 
-	Q_strncpyz(temp, info, MAXTEMPBUFFERLEN);
+	Q_strncpyz(temp, info, size);
 
-	Info_SetValueForStarKey(temp, key, value, MAXTEMPBUFFERLEN);
+	Info_SetValueForStarKey(temp, key, value, size);
 
 	RETURN_TSTRING(temp);
 }
@@ -5222,8 +5316,8 @@ void QCBUILTIN PF_strconv (pubprogfuncs_t *prinst, struct globalvars_s *pr_globa
 
 	//UTF-8-FIXME: cope with utf+^U etc
 
-	if (len >= MAXTEMPBUFFERLEN)
-		len = MAXTEMPBUFFERLEN-1;
+	if (len >= min(MAXTEMPBUFFERLEN, (int)sizeof(resbuf)))	//pr_tempstringsize is only a setting
+		len = min(MAXTEMPBUFFERLEN, (int)sizeof(resbuf))-1;
 
 	for (i = 0; i < len; i++, string++, result++)	//should this be done backwards?
 	{
@@ -5808,7 +5902,8 @@ void QCBUILTIN PF_strftime (pubprogfuncs_t *prinst, struct globalvars_s *pr_glob
 	else if (!strcmp(in, "%F"))
 		in = "%Y-%m-%d";
 
-	strftime(result, sizeof(result), in, tm);
+	if (!tm || !strftime(result, sizeof(result), in, tm))
+		*result = 0;	//didn't fit (or no time): the buffer's contents are undefined
 
 	RETURN_TSTRING(result);
 }
@@ -6666,6 +6761,7 @@ void QCBUILTIN PF_uri_unescape  (pubprogfuncs_t *prinst, struct globalvars_s *pr
 }
 
 #ifdef WEBCLIENT
+#define URI_GET_MAXREPLY (64u<<20)	//FTESurf: a reply given to QC as one string (and its download size limit)
 typedef struct
 {
 	world_t *w;
@@ -6705,14 +6801,28 @@ static void PR_uri_get_callback2(int iarg, void *data)
 			G_INT(OFS_PARM3) = 0;
 
 			if (ctx->file)
-			{
-				len = VFS_GETLEN(ctx->file);
-				G_INT(OFS_PARM2) = prinst->AllocTempString(prinst, &buffer, len+1);
-				len = VFS_READ(ctx->file, buffer, len);
-				if (len < 0)
-					len = 0;
-				buffer[len] = 0;
-				G_INT(OFS_PARM3) = len;
+			{	//FTESurf: the length is the reply's (a gzip one decodes to what the server says): qofs_t, at most
+				//URI_GET_MAXREPLY, and read whole or not at all (as int it could go negative or wrap the allocation)
+				qofs_t flen = VFS_GETLEN(ctx->file);
+				buffer = NULL;
+				len = -1;
+				if (flen <= URI_GET_MAXREPLY)
+				{
+					G_INT(OFS_PARM2) = prinst->AllocTempString(prinst, &buffer, (unsigned int)flen+1);
+					if (G_INT(OFS_PARM2) && buffer)
+						len = VFS_READ(ctx->file, buffer, (int)flen);
+				}
+				if (len < 0 || (qofs_t)len != flen)
+				{
+					Con_Printf("uri_get: reply of %"PRIu64" bytes not delivered (at most %u)\n", (quint64_t)flen, (unsigned int)URI_GET_MAXREPLY);
+					G_FLOAT(OFS_PARM1) = 413;
+					G_INT(OFS_PARM2) = 0;
+				}
+				else
+				{
+					buffer[len] = 0;
+					G_INT(OFS_PARM3) = len;
+				}
 			}
 
 			PR_ExecuteProgram(prinst, func);
@@ -6731,6 +6841,8 @@ static void PR_uri_get_callback(struct dl_download *dl)
 	ctx.selfnum = dl->user_num;
 	ctx.spawncount = dl->user_sequence;
 	ctx.response = dl->replycode;
+	if (ctx.response == 404 && *dl->redir)
+		ctx.response = 502;	//FTESurf: the address asked does know it, the host it pointed to doesn't: not the asked server's own "no such thing"
 	ctx.file = dl->file;
 	dl->file = NULL;	//steal the file pointer, so the download code can't close it before we can read it.
 
@@ -6840,6 +6952,7 @@ void QCBUILTIN PF_uri_get  (pubprogfuncs_t *prinst, struct globalvars_s *pr_glob
 		dl->user_num = *w->g.self;
 		dl->user_sequence = w->spawncount;
 		dl->isquery = true;
+		dl->sizelimit = URI_GET_MAXREPLY;	//FTESurf: no more than the callback hands to QC (was 2 GiB)
 
 #ifdef MULTITHREAD
 		DL_CreateThread(dl, NULL, NULL);
@@ -6931,6 +7044,7 @@ void QCBUILTIN PF_uri_postfile(pubprogfuncs_t *prinst, struct globalvars_s *pr_g
 	dl->postgzip = !!(flags & 1);
 	dl->posttotal = headlen + len;
 	dl->redircount = 11;	//the client's redirect guard refuses the first: a body never follows one
+	dl->sizelimit = URI_GET_MAXREPLY;	//FTESurf: its reply goes to the same callback
 	dl->user_ctx = w;
 	dl->user_float = id;
 	dl->user_num = *w->g.self;
@@ -6946,6 +7060,184 @@ void QCBUILTIN PF_uri_postfile(pubprogfuncs_t *prinst, struct globalvars_s *pr_g
 	G_FLOAT(OFS_RETURN) = 1;
 #endif
 }
+
+#if defined(MENU_DAT) && !defined(SERVERONLY) && defined(WEBCLIENT)
+static qboolean UI_ReviewTokenValid(const char *t)
+{	//gametoken.py's shape: wosr1_ and 43 url-safe characters
+	size_t i, n = strlen(t);
+	if (n != 49 || strncmp(t, "wosr1_", 6))
+		return false;
+	for (i = 6; i < n; i++)
+		if (!isalnum((unsigned char)t[i]) && t[i] != '-' && t[i] != '_')
+			return false;
+	return true;
+}
+static qboolean UI_ReviewOriginValid(const char *o)
+{	//https://host[:port], or http:// to loopback only; nothing after the authority
+	const char *h;
+	if (!strncmp(o, "https://", 8))
+		h = o + 8;
+	else if (!strncmp(o, "http://127.0.0.1:", 17) || !strncmp(o, "http://localhost:", 17))
+		h = o + 7;
+	else
+		return false;
+	if (!*h || strlen(h) > 200)
+		return false;
+	for (; *h; h++)
+		if (!isalnum((unsigned char)*h) && *h != '.' && *h != '-' && *h != ':')
+			return false;
+	return true;
+}
+/*FTESurf Patch 2398: the game review token is not a cvar: a cvar is reachable by `$` expansion, vstr, set_calc,
+  aliases, cvarlist and resets, and a server or its CSQC drives all of those. It lives here, is set only by the
+  ui_review_token command from the player's own console (never a server, CSQC or other insecure line, never before
+  the game files are up), and is kept in FS_ROOT's review_token: outside every game path, so no VM can open it
+  whatever the name is spelt as.*/
+#define UI_REVIEW_FILE "review_token"
+static char ui_review_tok[64];
+static qboolean ui_review_loaded;
+static void UI_ReviewToken_Load(void)
+{
+	char line[64];
+	int len;
+	vfsfile_t *f;
+	if (ui_review_loaded || !FS_GameIsInitialised())
+		return;
+	ui_review_loaded = true;
+	f = FS_OpenVFS(UI_REVIEW_FILE, "rb", FS_ROOT);
+	if (!f)
+		return;
+	len = VFS_READ(f, line, sizeof(line) - 1);
+	VFS_CLOSE(f);
+	if (len <= 0)
+		return;
+	line[len] = 0;
+	while (len > 0 && (line[len-1] == '\n' || line[len-1] == '\r' || line[len-1] == ' '))
+		line[--len] = 0;
+	if (UI_ReviewTokenValid(line))
+		Q_strncpyz(ui_review_tok, line, sizeof(ui_review_tok));
+	memset(line, 0, sizeof(line));
+}
+static void UI_ReviewToken_f(void)
+{
+	char line[64];
+#ifndef _WIN32
+	char native[MAX_OSPATH];
+#endif
+	const char *t;
+	if (Cmd_IsInsecure() || Cmd_FromGamecode())
+	{
+		Con_Printf("ui_review_token: only from your own console\n");
+		return;
+	}
+	if (!FS_GameIsInitialised())
+	{
+		Con_Printf("ui_review_token: the game files are not up yet; set it from the console\n");
+		return;
+	}
+	UI_ReviewToken_Load();
+	if (Cmd_Argc() < 2)
+	{
+		Con_Printf("ui_review_token: %s\n", *ui_review_tok ? "set" : "not set");
+		return;
+	}
+	t = Cmd_Argv(1);
+	if (!*t)
+	{
+		memset(ui_review_tok, 0, sizeof(ui_review_tok));
+		FS_Remove(UI_REVIEW_FILE, FS_ROOT);
+		Con_Printf("ui_review_token: forgotten\n");
+		return;
+	}
+	if (!UI_ReviewTokenValid(t))
+	{
+		Con_Printf(CON_WARNING "ui_review_token: that is not a game review token (wosr1_...): not kept\n");
+		return;
+	}
+	Q_strncpyz(ui_review_tok, t, sizeof(ui_review_tok));
+	Q_snprintfz(line, sizeof(line), "%s\n", t);
+#ifndef _WIN32
+	{	//created 0600, and narrowed before a byte is written if it already existed wider
+		int fd = -1;
+		size_t len = strlen(line);
+		if (FS_SystemPath(UI_REVIEW_FILE, FS_ROOT, native, sizeof(native)))
+			fd = open(native, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+		if (fd < 0 || fchmod(fd, 0600) || write(fd, line, len) != (ssize_t)len)
+			Con_Printf(CON_WARNING "ui_review_token: could not write it to disk; it lasts until you quit\n");
+		if (fd >= 0)
+			close(fd);
+	}
+#else
+	if (!FS_WriteFile(UI_REVIEW_FILE, line, strlen(line), FS_ROOT))
+		Con_Printf(CON_WARNING "ui_review_token: could not write it to disk; it lasts until you quit\n");
+#endif
+	memset(line, 0, sizeof(line));
+	Con_Printf("ui_review_token: kept for the Review tab\n");
+}
+/*FTESurf Patch 2398: float(string path, float id, optional string mimetype, optional string data) uri_review
+  The menu's admin review requests: ui_review_origin + path (only /admin/api/game/...), carrying
+  "Authorization: Bearer <the token>" (UI_ReviewToken_f), never followed through a redirect. The menu never sees it.
+  path "" sends nothing and answers 1 when a token is set. Replies reach URI_Get_Callback as uri_get's do.*/
+void QCBUILTIN PF_uri_review(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	world_t *w = prinst->parms->user;
+	const char *path = PR_GetStringOfs(prinst, OFS_PARM0);
+	float id = G_FLOAT(OFS_PARM1);
+	const char *mimetype = (prinst->callargc >= 3)?PR_GetStringOfs(prinst, OFS_PARM2):"";
+	const char *data = (prinst->callargc >= 4)?PR_GetStringOfs(prinst, OFS_PARM3):"";
+	char url[1024], bearer[64];
+	struct dl_download *dl;
+	size_t datalen = strlen(data);
+	const char *c;
+
+	G_FLOAT(OFS_RETURN) = 0;
+	UI_ReviewToken_Load();
+	if (!UI_ReviewTokenValid(ui_review_tok))
+		return;
+	if (!*path)
+	{
+		G_FLOAT(OFS_RETURN) = 1;
+		return;
+	}
+	if (!pr_enable_uriget.ival || strncmp(path, "/admin/api/game/", 16) || strstr(path, "..") || datalen > 4096
+		|| strlen(mimetype) >= sizeof(dl->postmimetype) || HTTP_CL_GetActiveDownloads() > 32)
+		return;
+	for (c = path; *c; c++)
+		if (*c <= ' ' || *c == '#' || *c == '\\' || *c >= 0x7f)
+			return;
+	if (!UI_ReviewOriginValid(ui_review_origin.string))
+	{
+		Con_Printf("uri_review: ui_review_origin must be https://host or http://127.0.0.1:port\n");
+		return;
+	}
+	if (Q_snprintfz(url, sizeof(url), "%s%s", ui_review_origin.string, path))
+		return;		//truncated
+	dl = HTTP_CL_Get(url, NULL, PR_uri_get_callback);
+	if (!dl)
+		return;
+	Q_snprintfz(bearer, sizeof(bearer), "Bearer %s", ui_review_tok);
+	dl->authorization = Z_StrDup(bearer);
+	memset(bearer, 0, sizeof(bearer));
+	dl->redircount = 11;	//the client's redirect guard refuses the first one
+	dl->sizelimit = URI_GET_MAXREPLY;
+	if (*mimetype)
+	{
+		Q_strncpyz(dl->postmimetype, mimetype, sizeof(dl->postmimetype));
+		dl->postdata = BZ_Malloc(datalen+1);
+		memcpy(dl->postdata, data, datalen+1);
+		dl->postlen = datalen;
+	}
+	dl->user_ctx = w;
+	dl->user_float = id;
+	dl->user_num = *w->g.self;
+	dl->user_sequence = w->spawncount;
+	dl->isquery = true;
+#ifdef MULTITHREAD
+	DL_CreateThread(dl, NULL, NULL);
+#endif
+	G_FLOAT(OFS_RETURN) = 1;
+}
+#endif
 /*FTESurf Patch 1746: vector(float id) uri_progress -- an upload's KiB sent, KiB to send, and its phase
   (0 waiting, 1 compressing, 2 sending, 3 sent, waiting for the reply); '0 0 -1' when no upload has that id.*/
 void QCBUILTIN PF_uri_progress(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)

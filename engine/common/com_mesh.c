@@ -2,6 +2,10 @@
 
 #include "com_bih.h"
 #include "com_mesh.h"
+#include "pose_rigid.h"
+#ifdef FTE_POSE_SIMD
+cvar_t r_pose_simd = CVARFD("r_pose_simd", "1", CVAR_NOTFROMSERVER, "Move animated models' vertices four numbers at a time on the CPU. The result is identical. 0 one at a time, 1 on.");
+#endif
 
 #ifdef __F16C__
 #ifdef _MSC_VER
@@ -42,7 +46,8 @@ cvar_t mod_h2holey_bugged					= CVARD ("mod_h2holey_bugged", "0", "Hexen2's hole
 cvar_t mod_halftexel						= CVARD ("mod_halftexel", "1", "Offset texture coords by a half-texel, for compatibility with glquake and the majority of engine forks.");
 cvar_t mod_nomipmap							= CVARD ("mod_nomipmap", "0", "Disables the use of mipmaps on quake1 mdls, consistent with its original software renderer.");
 #endif
-//FTESurf Patch 2294: Lex wants the Quake remaster player point-filtered, like Quake.
+// P2667: ordinary alias skins. The P2294 avatar setting remains independent.
+cvar_t mod_model_nearest = CVARFD("r_model_nearest", "1", CVAR_ARCHIVE, "Point sample model skins (including weapon and projectile models). Reload video to apply. Ragdoll and Quake players use r_ragdoll_nearest separately.");
 cvar_t mod_quake_nearest						= CVARAFD("r_ragdoll_nearest", "1", "r_quake_nearest", CVAR_ARCHIVE, "Point sample the Ragdoll Man and Quake player skins up close, with filtered mipmaps at a distance and at grazing angles. 0 uses normal model filtering. Reload video (vid_reload) to apply.");
 #ifdef MODELFMT_OBJ
 cvar_t mod_obj_orientation					= CVARD("mod_obj_orientation", "1", "Controls how the model's axis are interpreted.\n0: x=forward, z=up (Quake)\n1: x=forward, y=up\n2: z=forward, y=up");
@@ -508,6 +513,14 @@ static void Alias_TransformVerticies_VNST(const float *bonepose, int vertcount, 
 	int i, j;
 	const float *matrix, *matrix1;
 	float mat[12];
+#ifdef FTE_POSE_SIMD
+	if (r_pose_simd.ival && sizeof(vecV_t) == 4*sizeof(float))
+	{
+		Pose_Transform(bonepose, vertcount, bidx, weights, xyzin, xyzout,
+			normin, normout, sdirin, sdirout, tdirin, tdirout);
+		return;
+	}
+#endif
 	for (i = 0; i < vertcount; i++, bidx+=4, weights+=4)
 	{
 		matrix = &bonepose[12*bidx[0]];
@@ -4876,13 +4889,11 @@ static int Mod_CountSkinFiles(model_t *mod)
 // other nearest samplers (palettes, UI, depth). Keep colour layers in step.
 unsigned int Mod_PlayerSkinFilter(const model_t *mod)
 {
-	if (!mod_quake_nearest.ival)
-		return 0;
-	if (Q_strcasecmp(mod->name, "models/ragman/ragman.iqm") &&
-		Q_strcasecmp(mod->name, "models/wos_quake/avatar.md5") &&
-		Q_strcasecmp(mod->name, "models/wos_quake/crash.md5"))
-		return 0;
-	return IF_NEAREST | (qrenderer == QR_VULKAN ? IF_POINTMIP : 0);
+	if (!Q_strcasecmp(mod->name, "models/ragman/ragman.iqm") ||
+		!Q_strcasecmp(mod->name, "models/wos_quake/avatar.md5") ||
+		!Q_strcasecmp(mod->name, "models/wos_quake/crash.md5"))
+		return mod_quake_nearest.ival ? IF_NEAREST | (qrenderer == QR_VULKAN ? IF_POINTMIP : 0) : 0;
+	return mod_model_nearest.ival ? IF_NEAREST : 0;
 }
 
 void Mod_LoadAliasShaders(model_t *mod)
@@ -12067,6 +12078,9 @@ static qboolean QDECL Mod_LoadObjModel(model_t *mod, void *buffer, size_t fsize)
 
 void Alias_Register(void)
 {
+#ifdef FTE_POSE_SIMD
+	Cvar_Register(&r_pose_simd, NULL);
+#endif
 	Cvar_Register(&r_skel_spinebend, NULL);	//nettest Patch 36
 	Cvar_Register(&r_skel_blendnormalize, NULL);	//nettest warp fix (IQM frame-blend renormalize)
 	Cvar_Register(&r_showragdoll, NULL);	//nettest ragdoll debug draw toggle

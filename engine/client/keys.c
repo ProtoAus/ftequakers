@@ -58,7 +58,15 @@ unsigned int	keydown[K_MAX];	//	bitmask, for each device (to block autorepeat bi
 char *releasecommand[K_MAX][MAX_INDEVS];	//this is the console command to be invoked when the key is released. should free it.
 qbyte releasecommandlevel[K_MAX][MAX_INDEVS];	//and this is the cbuf level it is to be run at.
 #ifdef CSQC_DAT
-static qboolean weaponmouseheld[2][MAX_INDEVS];
+static const int weaponkeys[4] = {K_MOUSE1, K_MOUSE2, K_GP_RIGHT_TRIGGER, K_GP_LEFT_TRIGGER};	//attack, attack2: FTESurf Patch 2688 added the triggers
+static qboolean weaponmouseheld[4][MAX_INDEVS];
+static int Key_WeaponKey(int key)
+{
+	int i;
+	for (i = countof(weaponkeys)-1; i >= 0 && weaponkeys[i] != key; i--)
+		;
+	return i;
+}
 qboolean CSQC_WeaponMouse(void);
 qboolean CSQC_ConsoleKeyText(void);
 #endif
@@ -907,6 +915,8 @@ in particular not con_commandmatch, so ENTER still means "run my line".
 static void Key_ConSetLine (const char *s);
 static void Key_ConSetText_f (void)
 {
+	if (Cmd_IsInsecure())
+		return;	//FTESurf: the input line is the player's, Enter runs it as typed
 	Key_ConSetLine(Cmd_Argc() > 1 ? Cmd_Args() : "");
 	Key_UpdateCompletionDesc();
 	con_commandmatch = 0;	//Patch 846: after, since that sets row 1 (seen highlighted in p846popup)
@@ -1263,11 +1273,95 @@ int Con_Navigate(console_t *con, const char *line)
 	return 2;
 }
 
+/*FTESurf Patch 2398 (review round 2): where a game review token (wosr1_ + 43 url-safe characters) sits in a typed
+  line. 0: none. 1: the line is exactly `ui_review_token <token>` (after an optional / or \, the token optionally
+  quoted). 2: anywhere else (a typo, a bare paste, `cmd ...`, chat): such a line is refused, never echoed or kept.*/
+static qboolean Con_TokenChar(char c)
+{
+	return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '-' || c == '_';
+}
+int Con_ReviewTokenLine(const char *line)
+{
+	const char *s, *t, *tok = NULL;
+	int n, found = 0;
+	for (s = line; (s = strstr(s, "wosr1_")); s++)
+	{
+		for (t = s + 6, n = 0; n < 43 && Con_TokenChar(*t); t++, n++)
+			;
+		if (n == 43)
+		{
+			found++;
+			tok = s;
+		}
+	}
+	if (!found)
+		return 0;
+	if (found > 1)
+		return 2;
+	t = line;
+	while (*t == ' ' || *t == '\t')
+		t++;
+	if (*t == '/' || *t == '\\')
+		t++;
+	if (Q_strncasecmp(t, "ui_review_token", 15) || (t[15] != ' ' && t[15] != '\t'))
+		return 2;
+	t += 15;
+	while (*t == ' ' || *t == '\t')
+		t++;
+	n = (*t == '"');
+	t += n;
+	if (t != tok)
+		return 2;
+	t += 49;
+	if (Con_TokenChar(*t) || (n && *t++ != '"'))
+		return 2;
+	while (*t == ' ' || *t == '\t' || *t == '\r' || *t == '\n')
+		t++;
+	return *t ? 2 : 1;
+}
+
+/*FTESurf Patch 2398: a typed line that sets a secret (the ui_review_token command, or a CVAR_NOUNSAFEEXPAND cvar:
+  rcon_password, password) runs as a command whatever cl_chatmode says (never as chat), echoes without its value,
+  and is not kept in conhistory.txt (a root .txt any VM can read). A second command on the line is refused.*/
+static qboolean Con_PrivateCvarLine(const char *line)
+{
+	char name[128];
+	const char *rest;
+	cvar_t *v;
+	if (*line == '/' || *line == '\\')
+		line++;
+	rest = COM_ParseOut(line, name, sizeof(name));
+	if (rest && (!Q_strcasecmp(name, "set") || !Q_strcasecmp(name, "seta")))
+		rest = COM_ParseOut(rest, name, sizeof(name));
+	if (rest && !Q_strcasecmp(name, "ui_review_token"))
+		v = NULL;
+	else
+	{
+		v = rest ? Cvar_FindVar(name) : NULL;
+		if (!v || !(v->flags & CVAR_NOUNSAFEEXPAND))
+			return false;
+	}
+	while (*rest == ' ' || *rest == '\t')
+		rest++;
+	if (!*rest)
+		return false;		//no value: the ordinary line, which shows it hidden
+	if (strchr(line, ';') || strchr(line, '\n') || strchr(line, '$'))
+		Con_Printf(CON_WARNING "%s: set it on a line of its own (not run, not kept)\n", v ? v->name : name);
+	else
+	{	//a command (ui_review_token) beats any alias of the same name in Cmd_ExecuteString
+		Cbuf_AddText(line, RESTRICT_LOCAL);
+		Cbuf_AddText("\n", RESTRICT_LOCAL);
+		Con_Printf("^4%s ^9<value hidden>^7\n", v ? v->name : name);
+	}
+	return true;
+}
+
 //lines typed at the main console enter here
 int Con_ExecuteLine(console_t *con, const char *line)
 {
 	qboolean waschat = false;
 	char *deutf8 = NULL;
+	const char *typed;
 	if (com_parseutf8.ival <= 0)
 	{
 		unsigned int unicode;
@@ -1287,6 +1381,20 @@ int Con_ExecuteLine(console_t *con, const char *line)
 	if (con_commandmatch)
 		con_commandmatch=1;
 	Con_Footerf(con, false, "");
+
+	for (typed = line; *typed == ' '; typed++)
+		;	//line itself keeps its spaces: a leading one means chat, below
+	if (Con_ReviewTokenLine(typed) == 2)
+	{	//P2398 round 2: never chat, CSQC_ConsoleCommand or the history
+		Con_Printf(CON_WARNING "That line holds a game review token: not run, not kept. Type ui_review_token <token> on its own.\n");
+		free(deutf8);
+		return 2;
+	}
+	if (Con_PrivateCvarLine(typed))
+	{
+		free(deutf8);
+		return 2;	//P2398: not kept in the history
+	}
 
 	if (cls.state >= ca_connected && cl_chatmode.value == 2)
 	{
@@ -1552,9 +1660,90 @@ void Key_ConsoleReplace(const char *instext)
 	Key_ConsoleInsert(instext);
 }
 
+/*
+FTESurf P1971: Kick and Ban name the player by number, never by name: a name can
+hold anything. A server's own console takes digits as a userid
+(SV_GetClientForString); clientkick takes the slot.
+*/
+static void Key_KickOrBan(unsigned int player, qboolean ban)
+{
+#ifndef CLIENTONLY
+	if (sv.active)
+	{
+		client_t *svcl = (player < sv.allocated_client_slots) ? &svs.clients[player] : NULL;
+		if (!svcl || svcl->state < cs_connected)
+			return;
+		if (!ban)
+			Cbuf_AddText(va("\nclientkick %u\n", player), RESTRICT_LOCAL);
+		else if (svcl->userid > 0)	//saved games restore 0
+			Cbuf_AddText(va("\nban %i QuickBan\n", svcl->userid), RESTRICT_LOCAL);
+		return;
+	}
+#endif
+	if (cls.protocol == CP_NETQUAKE)
+	{	//NetQuake's kick reads a bare number as a name: "kick # <n>" is its player number, from 1. It has no ban by number.
+		if (!ban)
+			Cbuf_AddText(va("\nrcon kick # %u\n", player+1), RESTRICT_LOCAL);
+		return;
+	}
+	if (cl.players[player].userid > 0)
+		Cbuf_AddText(va("\nrcon %s %i%s\n", ban?"ban":"kick", cl.players[player].userid, ban?" QuickBan":""), RESTRICT_LOCAL);
+}
+
+/*
+FTESurf P1970: a link's text can come from a server or from another player (chat,
+names, prints), so a link only ever runs its own command, with its text as data.
+The footer's actions carry a code that only the footer knows: a link from anywhere
+else can't ask for them. A code lasts until the next footer; Kick and Ban use it up.
+*/
+static struct
+{
+	char code[33];
+	int player;
+	int userid;
+} key_footer = {"", -1};
+static void Key_FooterNewCode(unsigned int player)
+{
+	qbyte rnd[16];
+	int i;
+	memset(&key_footer, 0, sizeof(key_footer));
+	key_footer.player = -1;
+	if (!Sys_RandomBytes(rnd, sizeof(rnd)))
+		return;	//no code: the footer's actions do nothing
+	for (i = 0; i < sizeof(rnd); i++)
+		Q_snprintfz(key_footer.code+i*2, sizeof(key_footer.code)-i*2, "%02x", rnd[i]);
+	key_footer.player = player;
+	key_footer.userid = cl.players[player].userid;
+}
+//FTESurf: no footer action outlives the connection it was made on (CL_Disconnect)
+void Key_FooterReset(void)
+{
+	memset(&key_footer, 0, sizeof(key_footer));
+	key_footer.player = -1;
+}
+static qboolean Key_FooterCodeOK(unsigned int player, const char *info)
+{
+	return *key_footer.code && key_footer.player == player && key_footer.userid == cl.players[player].userid &&
+		!strcmp(Info_ValueForKey(info, "code"), key_footer.code);
+}
+//FTESurf: a link that types into the console's input line (Enter runs it as typed) must be one the engine made (Cmd_LinkTag)
+static qboolean Key_LinkTypes(const char *info)
+{
+	if (*Cmd_LinkCode() && !strcmp(Info_ValueForKey(info, "code"), Cmd_LinkCode()))
+		return true;
+	Con_Printf("That link asks to type a command, so it does nothing.\n");
+	return false;
+}
+//FTESurf P1970: may a link's text name a file to play, view or list? No system paths (#), and nothing with a scheme or a package (:).
+static qboolean Key_LinkGamePath(const char *c)
+{
+	return Cmd_OutsideTextSafe(c, false) && *c != '#' && !strchr(c, ':');
+}
+
 void Key_DefaultLinkClicked(console_t *con, char *text, char *info)
 {
 	char *c;
+	char safename[256];	//FTESurf: a name inside the engine's own link (Con_LinkSafeName)
 	/*the engine supports specific default links*/
 	/*we don't support everything. a: there's no point. b: unbindall links are evil.*/
 	c = Info_ValueForKey(info, "player");
@@ -1568,17 +1757,19 @@ void Key_DefaultLinkClicked(console_t *con, char *text, char *info)
 		c = Info_ValueForKey(info, "action");
 		if (*c)
 		{
-			if (!strcmp(c, "mute"))
+			if (!Key_FooterCodeOK(player, info))
+				Con_Printf("That link didn't come from this game's player list, so it does nothing.\n");
+			else if (!strcmp(c, "mute"))
 			{
 				if (!cl.players[player].vignored)
 				{
 					cl.players[player].vignored = true;
-					Con_Printf("^[%s\\player\\%i^] muted\n", cl.players[player].name, player);
+					Con_Printf("^[%s\\player\\%i^] muted\n", Con_LinkSafeName(cl.players[player].name, safename, sizeof(safename)), player);
 				}
 				else
 				{
 					cl.players[player].vignored = false;
-					Con_Printf("^[%s\\player\\%i^] unmuted\n", cl.players[player].name, player);
+					Con_Printf("^[%s\\player\\%i^] unmuted\n", Con_LinkSafeName(cl.players[player].name, safename, sizeof(safename)), player);
 				}
 			}
 			else if (!strcmp(c, "ignore"))
@@ -1587,49 +1778,41 @@ void Key_DefaultLinkClicked(console_t *con, char *text, char *info)
 				{
 					cl.players[player].ignored = true;
 					cl.players[player].vignored = true;
-					Con_Printf("^[%s\\player\\%i^] ignored\n", cl.players[player].name, player);
+					Con_Printf("^[%s\\player\\%i^] ignored\n", Con_LinkSafeName(cl.players[player].name, safename, sizeof(safename)), player);
 				}
 				else
 				{
 					cl.players[player].ignored = false;
 					cl.players[player].vignored = false;
-					Con_Printf("^[%s\\player\\%i^] unignored\n", cl.players[player].name, player);
+					Con_Printf("^[%s\\player\\%i^] unignored\n", Con_LinkSafeName(cl.players[player].name, safename, sizeof(safename)), player);
 				}
 			}
 			else if (!strcmp(c, "spec"))
 			{
 				Cam_TrackPlayer(0, "spectate", cl.players[player].name);
 			}
-			else if (!strcmp(c, "kick"))
+			else if (!strcmp(c, "kick") || !strcmp(c, "ban"))
 			{
-#ifndef CLIENTONLY
-				if (sv.active)
-				{
-					//use the q3 command, because we can.
-					Cbuf_AddText(va("\nclientkick %i\n", player), RESTRICT_LOCAL);
-				}
-				else
-#endif
-					Cbuf_AddText(va("\nrcon kick %s\n", cl.players[player].name), RESTRICT_LOCAL);
+				memset(&key_footer, 0, sizeof(key_footer));	//once
+				key_footer.player = -1;
+				Key_KickOrBan(player, !strcmp(c, "ban"));
 			}
-			else if (!strcmp(c, "ban"))
-			{
-#ifndef CLIENTONLY
-				if (sv.active)
-				{
-					//use the q3 command, because we can.
-					Cbuf_AddText(va("\nbanname %s QuickBan\n", cl.players[player].name), RESTRICT_LOCAL);
-				}
-				else
-#endif
-					Cbuf_AddText(va("\nrcon banname %s QuickBan\n", cl.players[player].name), RESTRICT_LOCAL);
+			else if (!strcmp(c, "jointeam"))
+			{	//the team is the server's text
+				if (Cmd_OutsideTextSafe(cl.players[player].team, false))
+					Cbuf_AddOutsideArg("cmd setinfo team", cl.players[player].team, false, RESTRICT_LOCAL);
 			}
+			else if (!strcmp(c, "kill") || !strcmp(c, "disconnect") || !strcmp(c, "noclip") || !strcmp(c, "fly") || !strcmp(c, "god"))
+				Cbuf_AddText(va("\ncmd %s\n", c), RESTRICT_LOCAL);	//only these fixed words
+			else if (!strcmp(c, "give"))
+				Cbuf_AddText("\nimpulse 9\n", RESTRICT_LOCAL);
 			return;
 		}
 		if (!con)
 			return;	//can't do footers
 
-		Con_Footerf(con, false, "^m#^m ^[%s\\player\\%i^]: %if %ims", cl.players[player].name, player, cl.players[player].frags, cl.players[player].ping);
+		Key_FooterNewCode(player);
+		Con_Footerf(con, false, "^m#^m ^[%s\\player\\%i^]: %if %ims", Con_LinkSafeName(cl.players[player].name, safename, sizeof(safename)), player, cl.players[player].frags, cl.players[player].ping);
 
 		for (i = 0; i < cl.splitclients; i++)
 		{
@@ -1645,17 +1828,18 @@ void Key_DefaultLinkClicked(console_t *con, char *text, char *info)
 			if (cl.playerview[0].spectator || cls.demoplayback==DPB_MVD)
 			{
 				//we're spectating, or an mvd
-				Con_Footerf(con, true, " ^[Spectate\\player\\%i\\action\\spec^]", player);
+				Con_Footerf(con, true, " ^[Spectate\\player\\%i\\action\\spec\\code\\%s^]", player, key_footer.code);
 			}
 			else
 			{
 				//we're playing.
-				if (cls.protocol == CP_QUAKEWORLD && strcmp(cl.players[cl.playerview[0].playernum].team, cl.players[player].team))
-					Con_Footerf(con, true, " ^[[Join Team %s]\\cmd\\setinfo team %s^]", cl.players[player].team, cl.players[player].team);
+				if (cls.protocol == CP_QUAKEWORLD && strcmp(cl.players[cl.playerview[0].playernum].team, cl.players[player].team) &&
+					Cmd_OutsideTextSafe(cl.players[player].team, false) && !strchr(cl.players[player].team, '^'))	//FTESurf P1970: shown in the link
+					Con_Footerf(con, true, " ^[[Join Team %s]\\player\\%i\\action\\jointeam\\code\\%s^]", cl.players[player].team, player, key_footer.code);
 			}
-			Con_Footerf(con, true, " ^[%sgnore\\player\\%i\\action\\ignore^]", cl.players[player].ignored?"Uni":"I", player);
+			Con_Footerf(con, true, " ^[%sgnore\\player\\%i\\action\\ignore\\code\\%s^]", cl.players[player].ignored?"Uni":"I", player, key_footer.code);
 	//		if (cl_voip_play.ival)
-				Con_Footerf(con, true, " ^[%sute\\player\\%i\\action\\mute^]", cl.players[player].vignored?"Unm":"M",  player);
+				Con_Footerf(con, true, " ^[%sute\\player\\%i\\action\\mute\\code\\%s^]", cl.players[player].vignored?"Unm":"M",  player, key_footer.code);
 
 			if (!cls.demoplayback && (*rcon_password.string
 #ifndef CLIENTONLY
@@ -1663,18 +1847,17 @@ void Key_DefaultLinkClicked(console_t *con, char *text, char *info)
 #endif
 				))
 			{
-				Con_Footerf(con, true, " ^[Kick\\player\\%i\\action\\kick^]", player);
-				Con_Footerf(con, true, " ^[Ban\\player\\%i\\action\\ban^]", player);
+				Con_Footerf(con, true, " ^[Kick\\player\\%i\\action\\kick\\code\\%s^]", player, key_footer.code);
+#ifndef CLIENTONLY
+				if (sv.active || cls.protocol != CP_NETQUAKE)	//NetQuake has no remote ban by number (Key_KickOrBan)
+#else
+				if (cls.protocol != CP_NETQUAKE)
+#endif
+					Con_Footerf(con, true, " ^[Ban\\player\\%i\\action\\ban\\code\\%s^]", player, key_footer.code);
 			}
 		}
 		else
 		{
-			char cmdprefix[6];
-//			if (i == 0)
-				*cmdprefix = 0;
-//			else
-//				snprintf(cmdprefix, sizeof(cmdprefix), "%i ", i+1);
-
 			//hey look! its you!
 
 			if (i || cl.playerview[i].spectator || cls.demoplayback)
@@ -1683,41 +1866,44 @@ void Key_DefaultLinkClicked(console_t *con, char *text, char *info)
 			}
 			else
 			{
-				Con_Footerf(con, true, " ^[Suicide\\cmd\\%skill^]", cmdprefix);
+				//FTESurf P1970: footer actions with its code, as cmd links from outside don't run
+				Con_Footerf(con, true, " ^[Suicide\\player\\%i\\action\\kill\\code\\%s^]", player, key_footer.code);
 	#ifndef CLIENTONLY
 				if (!sv.state)
-					Con_Footerf(con, true, " ^[Disconnect\\cmd\\disconnect^]");
+					Con_Footerf(con, true, " ^[Disconnect\\player\\%i\\action\\disconnect\\code\\%s^]", player, key_footer.code);
 				if (cls.allow_cheats || (sv.state && sv.allocated_client_slots == 1))
 	#else
-				Con_Footerf(con, true, " ^[Disconnect\\cmd\\disconnect^]");
+				Con_Footerf(con, true, " ^[Disconnect\\player\\%i\\action\\disconnect\\code\\%s^]", player, key_footer.code);
 				if (cls.allow_cheats)
 	#endif
 				{
-					Con_Footerf(con, true, " ^[Noclip\\cmd\\%snoclip^]", cmdprefix);
-					Con_Footerf(con, true, " ^[Fly\\cmd\\%sfly^]", cmdprefix);
-					Con_Footerf(con, true, " ^[God\\cmd\\%sgod^]", cmdprefix);
-					Con_Footerf(con, true, " ^[Give\\impulse\\9^]");
+					Con_Footerf(con, true, " ^[Noclip\\player\\%i\\action\\noclip\\code\\%s^]", player, key_footer.code);
+					Con_Footerf(con, true, " ^[Fly\\player\\%i\\action\\fly\\code\\%s^]", player, key_footer.code);
+					Con_Footerf(con, true, " ^[God\\player\\%i\\action\\god\\code\\%s^]", player, key_footer.code);
+					Con_Footerf(con, true, " ^[Give\\player\\%i\\action\\give\\code\\%s^]", player, key_footer.code);
 				}
 			}
 		}
 		return;
 	}
+	//FTESurf P1970: from here on the text may be anyone's. Each key runs its one command with the text as its
+	//argument (Cbuf_AddOutsideArg refuses quotes, $, ; and control characters), or does nothing.
 	c = Info_ValueForKey(info, "menu");
-	if (*c && !strchr(c, ';') && !strchr(c, '\n'))
+	if (*c)
 	{
-		Cbuf_AddText(va("\nmenu_cmd conlink %s\n", c), RESTRICT_LOCAL);
+		Cbuf_AddOutsideArg("menu_cmd conlink", c, false, RESTRICT_LOCAL);
 		return;
 	}
 	c = Info_ValueForKey(info, "connect");
-	if (*c && !strchr(c, ';') && !strchr(c, '\n'))
+	if (*c)
 	{
-		Cbuf_AddText(va("\nconnect \"%s\"\n", c), RESTRICT_LOCAL);
+		Cbuf_AddOutsideArg("connect", c, false, RESTRICT_LOCAL);
 		return;
 	}
 	c = Info_ValueForKey(info, "join");
-	if (*c && !strchr(c, ';') && !strchr(c, '\n'))
+	if (*c)
 	{
-		Cbuf_AddText(va("\njoin \"%s\"\n", c), RESTRICT_LOCAL);
+		Cbuf_AddOutsideArg("join", c, false, RESTRICT_LOCAL);
 		return;
 	}
 	/*c = Info_ValueForKey(info, "url");
@@ -1727,55 +1913,59 @@ void Key_DefaultLinkClicked(console_t *con, char *text, char *info)
 		return;
 	}*/
 	c = Info_ValueForKey(info, "observe");
-	if (*c && !strchr(c, ';') && !strchr(c, '\n'))
+	if (*c)
 	{
-		Cbuf_AddText(va("\nobserve \"%s\"\n", c), RESTRICT_LOCAL);
+		Cbuf_AddOutsideArg("observe", c, false, RESTRICT_LOCAL);
 		return;
 	}
 	c = Info_ValueForKey(info, "qtv");
-	if (*c && !strchr(c, ';') && !strchr(c, '\n'))
+	if (*c)
 	{
-		Cbuf_AddText(va("\nqtvplay \"%s\"\n", c), RESTRICT_LOCAL);
+		Cbuf_AddOutsideArg("qtvplay", c, false, RESTRICT_LOCAL);
 		return;
 	}
 	c = Info_ValueForKey(info, "demo");
-	if (*c && !strchr(c, ';') && !strchr(c, '\n'))
-	{
-		Cbuf_AddText(va("\nplaydemo \"%s\"\n", c), RESTRICT_LOCAL);
+	if (*c)
+	{	//game paths only: playdemo also takes web addresses and system paths
+		if (Key_LinkGamePath(c))
+			Cbuf_AddOutsideArg("playdemo", c, false, RESTRICT_LOCAL);
 		return;
 	}
 #ifndef CLIENTONLY
 	c = Info_ValueForKey(info, "map");
-	if (*c && !strchr(c, ';') && !strchr(c, '\n'))
-	{
-		Cbuf_AddText(va("\nmap \"%s\"\n", c), RESTRICT_LOCAL);
+	if (*c)
+	{	//map package:name downloads a package
+		if (Key_LinkGamePath(c))
+			Cbuf_AddOutsideArg("map", c, false, RESTRICT_LOCAL);
 		return;
 	}
 #endif
 #ifndef NOBUILTINMENUS
 	c = Info_ValueForKey(info, "modelviewer");
-	if (*c && !strchr(c, ';') && !strchr(c, '\n'))
+	if (*c)
 	{
-		Cbuf_AddText(va("\nmodelviewer \"%s\"\n", c), RESTRICT_LOCAL);
+		if (Key_LinkGamePath(c))
+			Cbuf_AddOutsideArg("modelviewer", c, false, RESTRICT_LOCAL);
 		return;
 	}
 #endif
 	c = Info_ValueForKey(info, "type");
 	if (*c)
 	{
-		Key_ConsoleReplace(c);
+		if (Key_LinkTypes(info))
+			Key_ConsoleReplace(c);
 		return;
 	}
 	c = Info_ValueForKey(info, "cmd");
-	if (*c && !strchr(c, ';') && !strchr(c, '\n'))
-	{
-		Cbuf_AddText(va("\ncmd %s\n", c), RESTRICT_LOCAL);
+	if (*c)
+	{	//any command for the server, as the player: not from text that may be anyone's
+		Con_Printf("That link asks to send a command, so it does nothing.\n");
 		return;
 	}
 	c = Info_ValueForKey(info, "say");
-	if (*c && !strchr(c, ';') && !strchr(c, '\n'))
+	if (*c)
 	{
-		Cbuf_AddText(va("\nsay %s\n", c), RESTRICT_LOCAL);
+		Cbuf_AddOutsideText("say", c, RESTRICT_LOCAL);
 		return;
 	}
 	c = Info_ValueForKey(info, "echo");
@@ -1785,53 +1975,62 @@ void Key_DefaultLinkClicked(console_t *con, char *text, char *info)
 		return;
 	}
 	c = Info_ValueForKey(info, "dir");
-	if (*c && !strchr(c, ';') && !strchr(c, '\n'))
+	if (*c)
 	{
-		Cbuf_AddText(va("\necho Contents of %s:\ndir \"%s\"\n", c, c), RESTRICT_LOCAL);
+		if (Key_LinkGamePath(c))
+		{
+			Con_Printf("Contents of %s:\n", c);
+			Cbuf_AddOutsideArg("dir", c, false, RESTRICT_LOCAL);
+		}
 		return;
 	}
 #ifdef TEXTEDITOR
 	c = Info_ValueForKey(info, "edit");
-	if (*c && !strchr(c, ';') && !strchr(c, '\n'))
-	{
-		Cbuf_AddText(va("\nedit \"%s\"\n", c), RESTRICT_LOCAL);
+	if (*c)
+	{	//file:line
+		if (Cmd_OutsideTextSafe(c, false) && *c != '#')
+			Cbuf_AddOutsideArg("edit", c, false, RESTRICT_LOCAL);
 		return;
 	}
 #endif
 #ifdef SUBSERVERS
 	c = Info_ValueForKey(info, "ssv");
-	if (*c && !strchr(c, ';') && !strchr(c, '\n'))
-	{
-		Cbuf_AddText(va("\nssv \"%s\"\n", c), RESTRICT_LOCAL);
+	if (*c)
+	{	//a node number
+		if (strspn(c, "0123456789") == strlen(c) && strlen(c) < 10)
+			Cbuf_AddText(va("\nssv %s\n", c), RESTRICT_LOCAL);
 		return;
 	}
 #endif
 #ifdef SUPPORT_ICE
 	c = Info_ValueForKey(info, "ice");
-	if (*c && !strchr(c, ';') && !strchr(c, '\n'))
+	if (*c)
 	{
-		Cbuf_AddText(va("\nnet_ice_show \"%s\"\n", c), RESTRICT_LOCAL);
+		Cbuf_AddOutsideArg("net_ice_show", c, false, RESTRICT_LOCAL);
 		return;
 	}
 #endif
 	c = Info_ValueForKey(info, "impulse");
-	if (*c && !strchr(c, ';') && !strchr(c, '\n'))
-	{
-		Cbuf_AddText(va("\nimpulse %s\n", c), RESTRICT_LOCAL);
+	if (*c)
+	{	//a number
+		if (strspn(c, "0123456789") == strlen(c) && strlen(c) <= 3)
+			Cbuf_AddText(va("\nimpulse %s\n", c), RESTRICT_LOCAL);
 		return;
 	}
 #ifdef HAVE_MEDIA_DECODER
 	c = Info_ValueForKey(info, "film");
-	if (*c && !strchr(c, ';') && !strchr(c, '\n'))
+	if (*c)
 	{
-		Cbuf_AddText(va("\nplayfilm \"%s\"\n", c), RESTRICT_LOCAL);
+		if (Key_LinkGamePath(c))
+			Cbuf_AddOutsideArg("playfilm", c, false, RESTRICT_LOCAL);
 		return;
 	}
 #endif
 	c = Info_ValueForKey(info, "playaudio");
-	if (*c && !strchr(c, ';') && !strchr(c, '\n'))
+	if (*c)
 	{
-		S_StartSound(0, 0x7ffffffe, S_PrecacheSound(c), NULL, NULL, 1, ATTN_NONE, 0, 0, CF_NOSPACIALISE);
+		if (Key_LinkGamePath(c))
+			S_StartSound(0, 0x7ffffffe, S_PrecacheSound(c), NULL, NULL, 1, ATTN_NONE, 0, 0, CF_NOSPACIALISE);
 		return;
 	}
 	c = Info_ValueForKey(info, "desc");
@@ -1849,6 +2048,8 @@ void Key_DefaultLinkClicked(console_t *con, char *text, char *info)
 	if (*text == '/')
 	{
 		int tlen;
+		if (!Key_LinkTypes(info))
+			return;
 		if (!cl_chatmode.ival)
 			text++;	//NQ should generally not bother with the / in commands.
 		tlen = info - text;
@@ -1890,6 +2091,13 @@ void Key_HandleConsoleLink(console_t *con, char *buffer)
 			{
 				//okay, its a valid link that they clicked
 				*end = 0;
+#ifdef CSQC_DAT
+				if (con && (con->flags & CONF_FROMCSQC))
+				{	//FTESurf: csprogs drove this console, so its links are csprogs' own (pr_menu.c)
+					CSQC_ConsoleLink(buffer+2, info);
+					break;
+				}
+#endif
 #ifdef PLUGINS	//plugins can use these window things like popup menus.
 				if (con && !Plug_ConsoleLink(buffer+2, info, con->name))
 #endif
@@ -1938,7 +2146,7 @@ void Key_ConsoleRelease(console_t *con, int key, unsigned int unicode)
 			Con_Footerf(con, false, "");
 			if (!buffer)
 				return;
-			if (keydown[K_SHIFT])
+			if (keydown[K_SHIFT] && !(con->flags & CONF_FROMCSQC))	//FTESurf: not a csprogs console's text into the input line
 			{
 				int len;
 				len = strlen(buffer);
@@ -2498,19 +2706,51 @@ static qboolean Con_UndoStep(conundo_t *from, int *fromn, conundo_t *to, int *to
 	return true;
 }
 
+char *cl_csqcclipboard[2];	//FTESurf: the last text csprogs put on each clipboard (CBT_*, pr_clcmd.c), or NULL
+//FTESurf: the same text, line ends and non-ASCII bytes aside (the system clipboard may re-encode both)
+static qboolean Key_SameClipText(const char *a, const char *b)
+{
+	for (;;)
+	{
+		while (*a == '\r' || (*a & 0x80)) a++;
+		while (*b == '\r' || (*b & 0x80)) b++;
+		if (*a != *b)
+			return false;
+		if (!*a)
+			return true;
+		a++, b++;
+	}
+}
 static void Key_ConsolePaste(void *ctx, const char *utf8)
 {
 	unsigned char **line = ctx;
 	int *linepos = ((line == &chat_buffer)?&chat_bufferpos:&key_linepos);
 	if (utf8 && *utf8)
 	{	//FTESurf Patch 1642: a paste replaces the selection
+		int start;
+		qboolean multi = false;
+		if (line == &key_lines[edit_line])
+		{	/*FTESurf: the console's line runs as typed. Text csprogs put on the clipboard (pr_clcmd.c) isn't
+			  pasted there if it holds more than one command, and any paste that does leaves the caret at its
+			  start, so its first command is the part in view.*/
+			multi = strpbrk(utf8, ";\n\r") != NULL;
+			if (multi && ((cl_csqcclipboard[CBT_CLIPBOARD] && Key_SameClipText(utf8, cl_csqcclipboard[CBT_CLIPBOARD])) ||
+						  (cl_csqcclipboard[CBT_SELECTION] && Key_SameClipText(utf8, cl_csqcclipboard[CBT_SELECTION]))))
+			{
+				Con_Printf("The game's scripts put that text on the clipboard and it holds more than one command, so it isn't pasted here.\n");
+				return;
+			}
+		}
 		if (line == &key_lines[edit_line] && !con_undo_inkey)
 		{	//FTESurf Patch 1644: an asynchronous paste, after its key's own record
 			Con_UndoRecord((char*)*line, *linepos, key_selanchor);
 			con_undo_typed = -1;
 		}
 		Key_LineDeleteSelection(line, 0, linepos);
+		start = *linepos;
 		Key_EntryInsert(line, linepos, utf8);
+		if (multi)
+			*linepos = start;
 		key_caretmoved = realtime;
 	}
 }
@@ -3809,6 +4049,12 @@ void Key_Message (int key, int unicode)
 
 	if (key == K_ENTER || key == K_KP_ENTER || key == K_GP_DIAMOND_CONFIRM)
 	{
+		if (chat_buffer && chat_buffer[0] && Con_ReviewTokenLine(chat_buffer))
+		{	//P2398 round 2: a game review token is never said
+			Con_Printf(CON_WARNING "That holds a game review token: not sent.\n");
+			chat_buffer[0] = 0;
+			chat_bufferpos = 0;
+		}
 		if (chat_buffer && chat_buffer[0])
 		{	//send it straight into the command.
 			const char *line = chat_buffer;
@@ -3952,7 +4198,8 @@ int Key_StringToKeynum (const char *str, int *modifier)
 	{
 		if (k >= 'A' && k <= 'Z')
 			k += 'a'-'A';
-		return k;
+		if (k > 0 && k < K_MAX)
+			return k;
 	}
 	return -1;
 }
@@ -4420,10 +4667,11 @@ void Key_Bind_f (void)
 			if (alias)
 			{
 				COM_QuotedString(alias, quotedalias, sizeof(quotedalias), false);
-				Con_Printf ("^[\"%s\"\\type\\bind %s %s^] = ^[\"%s\"\\type\\alias %s %s^]%s\n", keyname, Cmd_Argv(1), quotedbind, keybindings[b][modifier], keybindings[b][modifier], quotedalias, leveldesc);
+				Con_Printf ("^[\"%s\"\\type\\bind %s %s%s^]", keyname, Cmd_Argv(1), quotedbind, Cmd_LinkTag(Cmd_Argv(1), keybindings[b][modifier]));
+				Con_Printf (" = ^[\"%s\"\\type\\alias %s %s%s^]%s\n", keybindings[b][modifier], keybindings[b][modifier], quotedalias, Cmd_LinkTag(keybindings[b][modifier], alias), leveldesc);
 			}
 			else
-				Con_Printf ("^[\"%s\"\\type\\bind %s %s^] = \"%s\"%s\n", keyname, keybindings[b][modifier], Cmd_Argv(1), keybindings[b][modifier], leveldesc);
+				Con_Printf ("^[\"%s\"\\type\\bind %s %s%s^] = \"%s\"%s\n", keyname, Cmd_Argv(1), quotedbind, Cmd_LinkTag(Cmd_Argv(1), keybindings[b][modifier]), keybindings[b][modifier], leveldesc);
 		}
 		else
 			Con_Printf ("\"%s\" is not bound\n", keyname);
@@ -4836,7 +5084,7 @@ void Key_Event (unsigned int devid, int key, unsigned int unicode, qboolean down
 		if (CSQC_KeyPress(key, unicode, down, devid))
 		{
 			// A panel may take the event, but a gameplay press still needs its release.
-			if (down || (key != K_MOUSE1 && key != K_MOUSE2) || !weaponmouseheld[key == K_MOUSE2][devid%MAX_INDEVS])
+			if (down || Key_WeaponKey(key) < 0 || !weaponmouseheld[Key_WeaponKey(key)][devid%MAX_INDEVS])
 				return;
 		}
 #endif
@@ -4951,8 +5199,8 @@ void Key_Event (unsigned int devid, int key, unsigned int unicode, qboolean down
 			Menu_KeyEvent (false, devid, key, unicode);
 
 #ifdef CSQC_DAT
-		if (key == K_MOUSE1 || key == K_MOUSE2)
-			weaponmouseheld[key == K_MOUSE2][devid%MAX_INDEVS] = false;
+		if (Key_WeaponKey(key) >= 0)
+			weaponmouseheld[Key_WeaponKey(key)][devid%MAX_INDEVS] = false;
 #endif
 		uc = releasecommand[key][devid%MAX_INDEVS];
 		if (uc)	//this wasn't down, so don't crash on bad commands.
@@ -5076,12 +5324,12 @@ void Key_Event (unsigned int devid, int key, unsigned int unicode, qboolean down
 	dc = NULL;
 	bl = 0;
 #ifdef CSQC_DAT
-	if ((key == K_MOUSE1 || key == K_MOUSE2) && Key_Dest_Has(kdm_game) && !Key_Dest_Has_Higher(kdm_game) &&
-	    !IN_Touch_MouseIsAbs(devid) && CSQC_WeaponMouse())
+	if (Key_WeaponKey(key) >= 0 && Key_Dest_Has(kdm_game) && !Key_Dest_Has_Higher(kdm_game) &&
+	    ((key != K_MOUSE1 && key != K_MOUSE2) || !IN_Touch_MouseIsAbs(devid)) && CSQC_WeaponMouse())
 	{
-		dc = key == K_MOUSE1 ? "+attack" : "+attack2";
+		dc = (key == K_MOUSE1 || key == K_GP_RIGHT_TRIGGER) ? "+attack" : "+attack2";
 		bl = RESTRICT_LOCAL;
-		weaponmouseheld[key == K_MOUSE2][devid%MAX_INDEVS] = true;
+		weaponmouseheld[Key_WeaponKey(key)][devid%MAX_INDEVS] = true;
 	}
 #endif
 	//try bindmaps if they're set
@@ -5126,27 +5374,10 @@ void Key_Event (unsigned int devid, int key, unsigned int unicode, qboolean down
 			bkey = K_LWIN;
 			break;
 
-		//gamepad buttons should get fallbacks out of the box, even if they're not initially listed on the binds menu.
-		//these may be redefined later...
-		case K_GP_LEFT_SHOULDER:	dc = "+jump";			goto defaultedbind;	//qs: impulse 12 (should be 11 for qw...)
-		case K_GP_RIGHT_SHOULDER:	dc = "+weaponwheel";	goto defaultedbind;	//qs: impulse 10
-		case K_GP_LEFT_TRIGGER:		dc = "+button3";		goto defaultedbind;	//qs: jump
-		case K_GP_RIGHT_TRIGGER:	dc = "+attack";			goto defaultedbind;	//qs: +attack
-		case K_GP_START:			dc = "togglemenu";		goto defaultedbind;
-		case K_GP_A:				dc = "impulse 10";		goto defaultedbind;
-		case K_GP_B:				dc = "+button4";		goto defaultedbind;
-		case K_GP_X:				dc = "+button5";		goto defaultedbind;
-		case K_GP_Y:				dc = "+button6";		goto defaultedbind;
-		case K_GP_BACK:				dc = "+showscores";		goto defaultedbind;
-		case K_GP_UNKNOWN:			dc = "+button8";		goto defaultedbind;
-		case K_GP_DPAD_UP:			dc = "+forward";		goto defaultedbind;
-		case K_GP_DPAD_DOWN:		dc = "+back";			goto defaultedbind;
-		case K_GP_DPAD_LEFT:		dc = "+moveleft";		goto defaultedbind;
-		case K_GP_DPAD_RIGHT:		dc = "+moveright";		goto defaultedbind;
+		//FTESurf Patch 2689: the menu writes the controller's default binds, so one that was cleared there does nothing.
+		//Only the way to the menu stays.
+		case K_GP_START:
 		case K_GP_GUIDE:			dc = "togglemenu";		goto defaultedbind;
-
-		case K_GP_LEFT_STICK:		dc = "+movedown";		goto defaultedbind;
-		case K_GP_RIGHT_STICK:
 		default:
 			break;
 		}
@@ -5259,9 +5490,9 @@ void Key_ClearStates (void)
 
 #ifdef CSQC_DAT
 	int m, key;
-	for (m = 0; m < 2; ++m)
+	for (m = 0; m < countof(weaponkeys); ++m)
 	{
-		key = m ? K_MOUSE2 : K_MOUSE1;
+		key = weaponkeys[m];
 		for (i = 0; i < MAX_INDEVS; ++i)
 		{
 			if (!weaponmouseheld[m][i])

@@ -1160,9 +1160,108 @@ static void P_ResetToDefaults(part_type_t *ptype)
 
 void Cmd_if_f(void);
 
+/*
+FTESurf P1972: a particle set's file is particle data. P_LoadParticleSet keeps its
+text here and queues only "r_partfile <id>", so sets still load in order with the
+built-in ones; r_partfile parses the text itself. While it does, the block parser
+takes its lines from the file (split as Cbuf_GetNext splits them), so none of the
+file's text reaches the command buffer. A typed or exec'd r_part reads the buffer.
+*/
+typedef struct partfile_s
+{
+	struct partfile_s *next;
+	unsigned int id;
+	qboolean weak;
+	size_t size;	//counted in part_filebytes
+	char *text;
+	char name[1];
+} partfile_t;
+static partfile_t *part_files;		//waiting for their r_partfile, oldest first
+static size_t part_filebytes;		//held by part_files and part_filecur; see PART_MAXWAITING
+static partfile_t *part_filecur;	//being parsed (still set at a command's start only if an error jumped out of the parse)
+static unsigned int part_fileseq;
+static const char *part_filetext;	//the rest of part_filecur's text while it is parsed, else NULL
+static const char *part_fileline;	//the start of the line P_GetLine last returned from it
+
+static char *P_GetLine(qboolean ignoresemicolon)
+{
+	static char line[1024];	//Cbuf_GetNext's limit
+	const char *start, *s;
+	char *text;
+	int quotes;
+	qboolean comment;
+
+	if (!part_filetext)
+		return Cbuf_GetNext(Cmd_ExecLevel, ignoresemicolon);
+
+	do
+	{
+		start = part_fileline = part_filetext;
+		quotes = 0;
+		comment = false;
+		for (s = start; *s && *s != '\n'; s++)
+		{
+			if (*s == '"')
+				quotes++;
+			if (!(quotes&1) && !comment && s[0] == '/' && s[1] == '/')
+				comment = true;
+			if (!(quotes&1) && !comment && *s == ';' && !ignoresemicolon)
+				break;
+		}
+		if (s - start >= sizeof(line)-1)
+		{	//that physical line is skipped; the rest of the file is still read
+			Con_Printf("Statement too long\n");
+			s = strchr(start, '\n');
+			part_filetext = s?s+1:start + strlen(start);
+			text = "";
+			continue;
+		}
+		memcpy(line, start, s - start);
+		line[s - start] = 0;
+		part_filetext = *s?s+1:s;
+
+		text = line;
+		while (*text == ' ' || *text == '\t')
+			text++;
+	} while (!*text && *part_filetext);
+	return text;
+}
+static void P_PutLineBack(char *line)
+{
+	if (part_filetext)
+		part_filetext = part_fileline;
+	else
+		Cbuf_InsertText(line, Cmd_ExecLevel, true);
+}
+static void P_FreeParticleFile(partfile_t *pf)
+{
+	part_filebytes -= pf->size;
+	BZ_Free(pf->text);
+	Z_Free(pf);
+}
+static void P_DropWaitingFiles(void)
+{	//their sets were forgotten with the effects; the queued r_partfile lines find nothing
+	partfile_t *pf;
+	while ((pf = part_files))
+	{
+		part_files = pf->next;
+		P_FreeParticleFile(pf);
+	}
+}
+static void P_AbandonParticleFile(void)
+{
+	if (!part_filecur)
+		return;
+	P_FreeParticleFile(part_filecur);
+	part_filecur = NULL;
+	part_filetext = part_fileline = NULL;
+	*part_parsenamespace = 0;
+	part_parseweak = false;
+}
+
 //Uses FTE's multiline console stuff.
 //This is the function that loads the effect descriptions (via console).
-void P_ParticleEffect_f(void)
+static void P_ParseEffect(void)
 {
 	char *var, *value;
 	char *buf;
@@ -1187,12 +1286,12 @@ void P_ParticleEffect_f(void)
 		return;
 	}
 
-	buf = Cbuf_GetNext(Cmd_ExecLevel, false);
+	buf = P_GetLine(false);
 	while (*buf && *buf <= ' ')
 		buf++;	//no whitespace please.
 	if (*buf != '{')
 	{
-		Cbuf_InsertText(buf, Cmd_ExecLevel, true);
+		P_PutLineBack(buf);
 		Con_Printf("This is a multiline command and should be used within config files\n");
 		return;
 	}
@@ -1217,7 +1316,7 @@ void P_ParticleEffect_f(void)
 		Con_DPrintf("r_part %s: discarded (%s)\n", var, pe_script_enabled?"weak parse, a user-loaded effect of that name exists":"the scripted particle system is not running yet");
 		while(1)
 		{
-			buf = Cbuf_GetNext(Cmd_ExecLevel, false);
+			buf = P_GetLine(false);
 			if (!*buf)
 				return;
 
@@ -1291,7 +1390,7 @@ void P_ParticleEffect_f(void)
 
 	while(1)
 	{
-		buf = Cbuf_GetNext(Cmd_ExecLevel, false);
+		buf = P_GetLine(false);
 		if (!*buf)
 		{
 			Con_Printf("Unexpected end of buffer with effect %s\n", ptype->name);
@@ -1303,7 +1402,7 @@ void P_ParticleEffect_f(void)
 		if (*buf == '}')
 			break;
 
-		Cmd_TokenizeString(buf, true, true);
+		Cmd_TokenizeString(buf, !part_filetext, true);	//P1972: no $ expansion in a file's text
 		var = Cmd_Argv(0);
 		value = Cmd_Argv(1);
 
@@ -1311,7 +1410,10 @@ void P_ParticleEffect_f(void)
 		if (!strcmp(var, "if"))
 		{
 			//cheesy way to handle if statements inside particle configs.
-			Cmd_if_f();
+			if (part_filetext)	//P1972: its branches would be commands
+				Con_Printf(CON_WARNING "%s.%s: \"if\" is ignored in a particle file\n", ptype->config, ptype->name);
+			else
+				Cmd_if_f();
 		}
 		else if (!strcmp(var, "shader"))
 		{
@@ -1319,7 +1421,7 @@ void P_ParticleEffect_f(void)
 				Q_strncpyz(ptype->texname, value, sizeof(ptype->texname));
 			else
 				Q_strncpyz(ptype->texname, ptype->name, sizeof(ptype->texname));
-			buf = Cbuf_GetNext(Cmd_ExecLevel, true);
+			buf = P_GetLine(true);
 			while (*buf && *buf <= ' ')
 				buf++;	//no leading whitespace please.
 			if (*buf == '{')
@@ -1332,7 +1434,7 @@ void P_ParticleEffect_f(void)
 				str[2] = 0;
 				while(nest)
 				{
-					buf = Cbuf_GetNext(Cmd_ExecLevel, true);
+					buf = P_GetLine(true);
 					if (!*buf)
 					{
 						Con_Printf("Unexpected end of buffer with effect %s\n", ptype->name);
@@ -1354,7 +1456,7 @@ void P_ParticleEffect_f(void)
 				BZ_Free(str);
 			}
 			else
-				Cbuf_InsertText(buf, Cmd_ExecLevel, true);
+				P_PutLineBack(buf);
 		}
 		else if (!strcmp(var, "texture") || !strcmp(var, "linear_texture") || !strcmp(var, "nearest_texture") || !strcmp(var, "nearesttexture"))
 		{
@@ -2493,6 +2595,52 @@ parsefluid:
 
 	if ((ptype->looks.type == PT_BEAM||ptype->looks.type == PT_VBEAM) && !setbeamlen)
 		ptype->rotationstartmin = 1/128.0;
+}
+
+void P_ParticleEffect_f(void)
+{
+	P_AbandonParticleFile();
+	P_ParseEffect();
+}
+
+//FTESurf P1972: r_partfile <id>, queued by P_LoadParticleSet. Only "r_part <name>" blocks are read.
+void P_ParticleFile_f(void)
+{
+	unsigned int id = strtoul(Cmd_Argv(1), NULL, 10);
+	partfile_t *pf, **link;
+	qboolean warned = false;
+	char *line;
+
+	P_AbandonParticleFile();
+	for (link = &part_files; (pf = *link); link = &pf->next)
+	{
+		if (pf->id == id)
+			break;
+	}
+	if (!pf)
+		return;
+	*link = pf->next;
+
+	part_filecur = pf;
+	Q_strncpyz(part_parsenamespace, pf->name, sizeof(part_parsenamespace));
+	part_parseweak = pf->weak;
+	part_filetext = pf->text;
+	while (*(line = P_GetLine(false)))
+	{
+		Cmd_TokenizeString(line, false, false);
+		if (Cmd_Argc() == 2 && !Q_strcasecmp(Cmd_Argv(0), "r_part"))
+			P_ParseEffect();
+		else if (Cmd_Argc() && !warned)
+		{
+			warned = true;
+			Con_Printf(CON_WARNING "particles/%s.cfg: only \"r_part <name>\" blocks are read; other lines (the first: \"%s\") are ignored\n", pf->name, Cmd_Argv(0));
+		}
+	}
+	part_filecur = NULL;
+	part_filetext = part_fileline = NULL;
+	*part_parsenamespace = 0;
+	part_parseweak = false;
+	P_FreeParticleFile(pf);
 }
 
 qboolean PScript_Query(int typenum, int body, char *outstr, int outstrlen)
@@ -3770,6 +3918,7 @@ static void PScript_Shutdown (void)
 	pe_size3			= P_INVALID;
 	pe_defaulttrail		= P_INVALID;
 
+	P_DropWaitingFiles();	//P1972
 	while(loadedconfigs)
 	{
 		pcfg_t *cfg;
@@ -3892,21 +4041,90 @@ static void P_ExportBuiltinSet_f(void)
 }
 #endif
 
+/*FTESurf P1972: set names come from servers, csqc, models, maps and a saved r_particledesc,
+  so one may not name a path: particles/<name>.cfg is the only file a set can read.*/
+static qboolean P_SetNameSafe(const char *name)
+{
+	size_t i;
+	if (*name == '.' || strstr(name, ".."))
+		return false;
+	for (i = 0; name[i]; i++)
+	{
+		char c = name[i];
+		if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.'))
+			return false;
+	}
+	return i > 0 && i < MAX_QPATH-16;	//room for particles/ and .cfg
+}
+#define PART_MAXFILE (1024*1024)
+#define PART_MAXWAITING (4*1024*1024)	//all queued files together, until their r_partfile lines run (the largest World of Surf file is 145 KB)
+static qboolean P_QueueParticleFile(const char *name, qboolean implicit, int level)
+{
+	char path[MAX_QPATH];
+	char *file, *text;
+	size_t len;
+	qofs_t size;
+	partfile_t *pf, **link;
+
+	Q_snprintfz(path, sizeof(path), "particles/%s.cfg", name);
+	size = FS_LoadFile(path, (void**)&file);
+	if (!file)
+		return false;
+	text = file;
+	if (size >= 3 && !memcmp(text, "\xef\xbb\xbf", 3))
+		text += 3;	//as exec
+	len = strlen(text);	//to the first zero, as the buffer took it
+	if (len > PART_MAXFILE)
+	{
+		Con_Printf(CON_WARNING "%s is too big to load as particles (%u bytes, %u at most)\n", path, (unsigned)len, PART_MAXFILE);
+		FS_FreeFile(file);
+		return true;	//found: no fallback set
+	}
+	if (len + strlen(name) > PART_MAXWAITING - part_filebytes)
+	{	//as the command buffer refused text past its limit, the set stays unloaded until the next map
+		Con_Printf(CON_WARNING "%s not loaded: %u bytes of particle sets are already waiting to load\n", path, (unsigned)part_filebytes);
+		FS_FreeFile(file);
+		return true;
+	}
+	pf = Z_Malloc(sizeof(*pf) + strlen(name));
+	pf->text = BZ_Malloc(len+1);
+	memcpy(pf->text, text, len+1);
+	FS_FreeFile(file);
+	pf->id = ++part_fileseq;
+	pf->weak = implicit;
+	pf->size = len + strlen(name);
+	part_filebytes += pf->size;
+	strcpy(pf->name, name);
+	for (link = &part_files; *link; link = &(*link)->next)
+		;
+	*link = pf;
+	if (!Cbuf_AddText(va("\nr_partfile %u\n", pf->id), level))
+	{	//the buffer is full: nothing would ever parse it
+		*link = NULL;
+		P_FreeParticleFile(pf);
+	}
+	return true;
+}
+
 static qboolean P_LoadParticleSet(char *name, qboolean implicit, qboolean showwarning)
 {
-	char *file;
 	int i;
 	int restrictlevel = Cmd_FromGamecode() ? RESTRICT_SERVER : RESTRICT_LOCAL;
 	pcfg_t *cfg;
 
 	if (!*name)
 		return false;
+	if (!P_SetNameSafe(name))
+	{
+		Con_DPrintf("particle set name refused: only letters, digits, _ - and . (%.32s)\n", name);
+		return false;
+	}
 
 	//protect against configs being loaded multiple times. this can easily happen with namespaces (especially if an effect is missing).
 	for (cfg = loadedconfigs; cfg; cfg = cfg->next)
 	{
 		//already loaded?
-		if (!strcmp(cfg->name, name))
+		if (!Q_strcasecmp(cfg->name, name))	//FTESurf: as the file system finds the file
 			return false;
 	}
 	cfg = Z_Malloc(sizeof(*cfg) + strlen(name));
@@ -3945,20 +4163,7 @@ static qboolean P_LoadParticleSet(char *name, qboolean implicit, qboolean showwa
 		}
 	}
 
-	if (!strncmp(name, "./", 2))
-		FS_LoadFile(va("%s.cfg", name+2), (void**)&file);
-	else
-		FS_LoadFile(va("particles/%s.cfg", name), (void**)&file);
-	if (!file && strchr(name, '/'))
-		FS_LoadFile(va("%s.cfg", name), (void**)&file);
-	if (file)
-	{
-		Cbuf_AddText(va("\nr_part namespace %s %i\n", name, implicit), restrictlevel);
-		Cbuf_AddText(file, restrictlevel);
-		Cbuf_AddText("\nr_part namespace \"\" 0\n", restrictlevel);
-		FS_FreeFile(file);
-	}
-	else
+	if (!P_QueueParticleFile(name, implicit, restrictlevel))	//P1972: never the buffer itself
 	{
 #ifdef HAVE_LEGACY
 		if (!strcmp(name, "effectinfo"))
@@ -4090,6 +4295,7 @@ static void R_Particles_KillAllEffects(void)
 		fallback = NULL;
 	}
 
+	P_DropWaitingFiles();	//P1972
 	while(loadedconfigs)
 	{
 		cfg = loadedconfigs;
@@ -4165,8 +4371,13 @@ static void P_ReadPointFile_f (void)
 	int pt_pointfile;
 	unsigned int spawned = 0, total = 0;
 
+	if (!cl.worldmodel)
+	{
+		Con_Printf("No world loaded\n");
+		return;
+	}
 	COM_StripExtension(cl.worldmodel->name, name, sizeof(name));
-	strcat(name, ".pts");
+	Q_strncatz(name, ".pts", sizeof(name));
 
 	f = FS_OpenVFS(name, "rb", FS_GAME);
 	if (!f)

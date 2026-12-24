@@ -644,6 +644,7 @@ static struct partalias_s
 } *partaliaslist;
 
 void P_ParticleEffect_f(void);
+void P_ParticleFile_f(void);
 static void P_ParticleEffectAlias_f(void);
 
 void P_InitParticleSystem(void)
@@ -687,6 +688,7 @@ void P_InitParticleSystem(void)
 	//always registered to suck up stray r_part commands even when the scripted system is not active.
 #ifdef PSET_SCRIPT
 	Cmd_AddCommand("r_part", P_ParticleEffect_f);
+	Cmd_AddCommandD("r_partfile", P_ParticleFile_f, "Internal: parses a queued particle set file.");	//FTESurf P1972
 #endif
 	Cmd_AddCommand("r_partredirect", P_ParticleEffectAlias_f);
 

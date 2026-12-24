@@ -478,9 +478,9 @@ showhelp:
 			else
 				col = S_COLOR_YELLOW;	//cvar is changed, but won't be saved to a config so w/e.
 			if (cmd->flags & CVAR_NOUNSAFEEXPAND)
-				Con_Printf("^[%s%s\\type\\%s\\tip\\<Current value is hidden>\n\n"S_COLOR_YELLOW"%s^]", col, cmd->name, cmd->name, cmd->description?cmd->description:"");	//cvar is changed, but won't be saved to a config so w/e.
+				Con_Printf("^[%s%s\\type\\%s%s\\tip\\<Current value is hidden>\n\n"S_COLOR_YELLOW"%s^]", col, cmd->name, cmd->name, Cmd_LinkTag(cmd->name, NULL), cmd->description?cmd->description:"");	//cvar is changed, but won't be saved to a config so w/e.
 			else
-				Con_Printf("^[%s%s\\type\\%s %s\\tip\\Default: %s\nCurrent: %s\n\n"S_COLOR_YELLOW"%s^]", col, cmd->name, cmd->name,cmd->string, cmd->defaultstr,cmd->string, cmd->description?cmd->description:"");	//cvar is changed, but won't be saved to a config so w/e.
+				Con_Printf("^[%s%s\\type\\%s %s%s\\tip\\Default: %s\nCurrent: %s\n\n"S_COLOR_YELLOW"%s^]", col, cmd->name, cmd->name,cmd->string, Cmd_LinkTag(cmd->name, cmd->string), cmd->defaultstr,cmd->string, cmd->description?cmd->description:"");	//cvar is changed, but won't be saved to a config so w/e.
 			total++;
 
 			// print current value
@@ -1249,13 +1249,13 @@ Cvar_SetValue
 */
 void Cvar_SetValue (cvar_t *var, float value)
 {
-	char	val[32];
+	char	val[64];	//%f of a large float is up to 47 characters
 	char *e, *p;
 
 //	if (value == (int)value)
 //		sprintf (val, "%i",(int)value);	//make it look nicer.
 //	else
-		sprintf (val, "%f",value);
+		Q_snprintfz (val, sizeof(val), "%f",value);
 	p = strchr(val, '.');
 	if (p)
 	{
@@ -1275,7 +1275,7 @@ void Cvar_ForceSetValue (cvar_t *var, float value)
 //	if (value == (int)value)
 //		sprintf (val, "%i",(int)value);	//make it look nicer.
 //	else
-		sprintf (val, "%g",value);
+		Q_snprintfz (val, sizeof(val), "%g",value);
 	Cvar_ForceSet (var, val);
 }
 
@@ -1630,6 +1630,8 @@ qboolean	Cvar_Command (cvar_t *v, int level)
 // perform a variable print or set
 	if (Cmd_Argc() == 1)
 	{
+		if ((v->flags & CVAR_NOUNSAFEEXPAND) && level >= RESTRICT_INSECURE)
+			return true;	//FTESurf: no secret's value on screen for a server or csqc (as Cmd_ExpandCvar)
 		const char *sval = Cvar_ServerValue(v);	//FTESurf Patch 1641
 		if (sval)
 		{

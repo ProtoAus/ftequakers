@@ -399,8 +399,10 @@ static cvar_t fs_gamepath			= CVARAFD	("fs_gamepath"/*q3ish*/, "", "fs_gamedir"/
 static cvar_t fs_basepath			= CVARAFD	("fs_basepath"/*q3*/,    "", "fs_basedir"/*q2*/, CVAR_NOUNSAFEEXPAND|CVAR_NOSET|CVAR_NOSAVE, "Provided for Q2/Q3 compat. System path of the base directory.");
 static cvar_t fs_homepath			= CVARAFD	("fs_homepath"/*q3ish*/, "", "fs_homedir"/*q2ish*/, CVAR_NOUNSAFEEXPAND|CVAR_NOSET|CVAR_NOSAVE, "Provided for Q2/Q3 compat. System path of the base directory.");
 static cvar_t dpcompat_ignoremodificationtimes = CVARAFD("fs_packageprioritisation", "1", "dpcompat_ignoremodificationtimes", CVAR_NOUNSAFEEXPAND|CVAR_NOSAVE, "Favours the package that is:\n0: Most recently modified\n1: Is alphabetically last (favour z over a, 9 over 0).");
-cvar_t	fs_dlURL					= CVARAFD(/*ioq3*/"sv_dlURL", "", /*dp*/"sv_curl_defaulturl", CVAR_SERVERINFO|IFWEB(CVAR_NOSAVE,CVAR_ARCHIVE), "Provides clients with an external url from which they can obtain pk3s/packages from an external http server instead of having to download over udp.");
-cvar_t  cl_download_mapsrc			= CVARFD("cl_download_mapsrc", "", CVAR_ARCHIVE, "Specifies an http location prefix for map downloads. EG: \"http://example.com/path/gamemaps/\"");
+//FTESurf Patch 1979: NOTFROMSERVER: both are saved and both pick where later downloads come from (cl_parse.c falls
+//back to the client's own sv_dlURL), so a server or its csprogs must not change them.
+cvar_t	fs_dlURL					= CVARAFD(/*ioq3*/"sv_dlURL", "", /*dp*/"sv_curl_defaulturl", CVAR_NOTFROMSERVER|CVAR_SERVERINFO|IFWEB(CVAR_NOSAVE,CVAR_ARCHIVE), "Provides clients with an external url from which they can obtain pk3s/packages from an external http server instead of having to download over udp.");
+cvar_t  cl_download_mapsrc			= CVARFD("cl_download_mapsrc", "", CVAR_NOTFROMSERVER|CVAR_ARCHIVE, "Specifies an http location prefix for map downloads. EG: \"http://example.com/path/gamemaps/\"");
 cvar_t	fs_mapmaterials				= CVARFD("fs_mapmaterials", "1", CVAR_NOTFROMSERVER, "Let a map's own packed materials override the same files from games. 1 on, 0 off. Applies on the next map load.");
 int active_fs_cachetype;
 static int fs_referencetype;
@@ -1138,6 +1140,7 @@ static qboolean FS_GamedirIsOkay(const char *path, qboolean verbose)
 		!Q_strncasecmp(path, "help", 4) ||		//don't pollute this
 		!Q_strncasecmp(path, "bin", 3) ||		//if scripts try executing stuff here then we want to make extra sure that we don't allow writing anything within it.
 		!Q_strncasecmp(path, "lib", 3) ||		//same deal
+		!Q_strncasecmp(path, "dlss", 4) ||		//FTESurf: the player's own library files (vk_dlss)
 		!Q_strncasecmp(path, "httpq", 5))		//FTESurf Patch 1704: run evidence waiting for upload (cl_receipt.c); never a gamedir or package
 	{
 		if (verbose)
@@ -1681,9 +1684,9 @@ static void COM_Path_f (void)
 	if (fs_hidesyspaths.ival)
 	{
 		if (isDedicated)
-			Con_Printf("External paths are hidden, ^[fs_hidesyspaths 0^7 to unhide\\type\\set fs_hidesyspaths 0;path^]\n");
+			Con_Printf("External paths are hidden, ^[fs_hidesyspaths 0^7 to unhide\\type\\set fs_hidesyspaths 0;path%s^]\n", Cmd_LinkTag(NULL, NULL));
 		else
-			Con_Printf("External paths are hidden, ^[click to unhide\\type\\set fs_hidesyspaths 0;path^]\n");
+			Con_Printf("External paths are hidden, ^[click to unhide\\type\\set fs_hidesyspaths 0;path%s^]\n", Cmd_LinkTag(NULL, NULL));
 	}
 
 	if (com_purepaths || fs_puremode)
@@ -1878,10 +1881,8 @@ static void COM_Dir_f (void)
 
 	if (Cmd_Argc()>2)
 	{
-		strncat(match, "/*.", sizeof(match)-1);
-		match[sizeof(match)-1] = '\0';
-		strncat(match, Cmd_Argv(2), sizeof(match)-1);
-		match[sizeof(match)-1] = '\0';
+		Q_strncatz(match, "/*.", sizeof(match));
+		Q_strncatz(match, Cmd_Argv(2), sizeof(match));
 	}
 //	else
 //		strncat(match, "/*", sizeof(match)-1);
@@ -2888,6 +2889,8 @@ static void COM_CalcHash_Thread(void *ctx, void *fname, size_t a, size_t b)
 }
 static void COM_CalcHash_f(void)
 {
+	if (Cmd_IsInsecure())
+		return;	//the local user's own command
 	if (Cmd_Argc() != 2)
 		Con_Printf("%s <FILENAME>: computes various hashes of the specified file\n", Cmd_Argv(0));
 	else
@@ -4788,9 +4791,17 @@ qboolean FS_RemoveTree(searchpathfuncs_t *pathhandle, const char *fname)
 }
 
 //create a path for the given filename (dir-only must have trailing slash)
+//a directory named with a wildcard can't be listed again: every path to it reads as a pattern
+qboolean FS_PatternInDirectory(const char *fname)
+{
+	const char *w = strpbrk(fname, "*?");
+	return w && strpbrk(w, "/\\");
+}
 void FS_CreatePath(const char *pname, enum fs_relative relativeto)
 {
 	char fullname[MAX_OSPATH];
+	if (relativeto != FS_SYSTEM && FS_PatternInDirectory(pname))
+		return;
 	if (!FS_SystemPath(pname, relativeto, fullname, sizeof(fullname)))
 		return;
 
@@ -10429,9 +10440,9 @@ static void FS_ChangeGame_f(void)
 		{
 			man = mod->manifest;
 			if (man)
-				Con_Printf("\t^[%s\\tip\\%s\n%s\\type\\fs_changegame \"%u\" //%s^] (%s)\n", mod->description?mod->description:man->formalname, man->installation, man->filename?man->filename:"<INTERNAL>", i+1, man->filename, man->basedir?man->basedir:"not installed");
+				Con_Printf("\t^[Game %u\\type\\fs_changegame \"%u\"%s^]: %s (%s, %s, %s)\n", i+1, i+1, Cmd_LinkTag(NULL, NULL), mod->description?mod->description:man->formalname, man->installation, man->filename?man->filename:"<INTERNAL>", man->basedir?man->basedir:"not installed");	//FTESurf: a mod's own words stay out of the link
 			else
-				Con_Printf("\t^[%s\\type\\gamedir \"%s\"^]\n", mod->description?mod->description:mod->gamedir, mod->gamedir);
+				Con_Printf("\t^[%s\\type\\gamedir \"%s\"%s^]%s%s\n", mod->gamedir, mod->gamedir, Cmd_LinkTag(mod->gamedir, NULL), mod->description?": ":"", mod->description?mod->description:"");
 		}
 	}
 	else
@@ -11193,6 +11204,7 @@ static const char *FS_Addon_RocketQ1Name(const char *name)
 {
 	static const char *const paths[][2] = {
 		{"progs/v_rock2.mdl", "progs/wos_rl/q1/v_rock2.mdl"},
+		{"progs/g_rock2.mdl", "progs/wos_rl/q1/g_rock2.mdl"},
 		{"progs/missile.mdl", "progs/wos_rl/q1/missile.mdl"},
 		{"progs/s_explod.spr", "progs/wos_rl/q1/s_explod.spr"},
 		{"sound/weapons/sgun1.wav", "sound/wos_rl/q1/sgun1.wav"},
@@ -11204,6 +11216,7 @@ static const char *FS_Addon_RocketQRName(const char *name)
 {
 	static const char *const paths[][2] = {
 		{"progs/v_rock2.md5mesh", "progs/wos_rl/qr/v_rock2.md5mesh"},
+		{"progs/g_rock2.mdl", "progs/wos_rl/qr/g_rock2.mdl"},
 		{"progs/v_rock2.md5anim", "progs/wos_rl/qr/v_rock2.md5anim"},
 		{"progs/v_rock2_00_00.lmp", "progs/wos_rl/qr/v_rock2_00_00.lmp"},
 		{"progs/missile.md5mesh", "progs/wos_rl/qr/missile.md5mesh"},
@@ -14873,7 +14886,7 @@ qboolean FS_FileIsAddonOnly(const char *name)
 	flocation_t loc;
 	memset(&loc, 0, sizeof(loc));
 	FS_FLocateFile(name, FSLF_IFFOUND, &loc);
-	return (loc.search && (loc.search->flags & SPF_ADDON));
+	return (loc.search && (loc.search->flags & (SPF_ADDON|SPF_TEMPORARY)));	//FTESurf P1972: the files exec skips
 }
 
 void COM_InitFilesystem (void)

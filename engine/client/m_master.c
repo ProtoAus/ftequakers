@@ -878,7 +878,8 @@ static qboolean SL_Key	(emenu_t *menu, int key, unsigned int unicode)
 		else if (key == 't')
 		{
 dostream:
-			Cbuf_AddText(va("qtvplay \"%s\"\n", Info_ValueForKey(server->moreinfo->info, "qtvstream")), RESTRICT_LOCAL);
+			if (!Cbuf_AddOutsideArg("qtvplay", Info_ValueForKey(server->moreinfo->info, "qtvstream"), false, RESTRICT_LOCAL))	//FTESurf P1971: the server's text
+				return true;
 			M_RemoveAllMenus(true);
 			return true;
 		}
@@ -895,26 +896,29 @@ dojoin:
 				Cbuf_AddText("spectator 0\n", RESTRICT_LOCAL);
 			}
 
-			//which connect command are we using?
+			{	//FTESurf P1971: the address, as one argument. Its broker id comes from a master server's list.
+				const char *command = "connect";
+				char address[2048];
 #ifdef NQPROT
-			if ((server->special & SS_PROTOCOLMASK) == SS_QEPROT)
-				Cbuf_AddText("connectqe ", RESTRICT_LOCAL);
-			else
+				if ((server->special & SS_PROTOCOLMASK) == SS_QEPROT)
+					command = "connectqe";
 #endif
-				Cbuf_AddText("connect ", RESTRICT_LOCAL);
-
-			//output the server's address
-			Cbuf_AddText(va("%s", Master_ServerToString(buf, sizeof(buf), server)), RESTRICT_LOCAL);
+				Q_strncpyz(address, Master_ServerToString(buf, sizeof(buf), server), sizeof(address));
 #ifdef HAVE_PACKET
-			if (serverpreview == SVPV_ROUTE || key == 'b')
-			{	//and postfix it with routing info if we're going for a proxied route.
-				if (serverpreview != SVPV_ROUTE)
-					Master_FindRoute(server->adr);
-				for (server = server->prevpeer; server; server = server->prevpeer)
-					Cbuf_AddText(va("@%s", Master_ServerToString(buf, sizeof(buf), server)), RESTRICT_LOCAL);
-			}
+				if (serverpreview == SVPV_ROUTE || key == 'b')
+				{	//and postfix it with routing info if we're going for a proxied route.
+					if (serverpreview != SVPV_ROUTE)
+						Master_FindRoute(server->adr);
+					for (server = server->prevpeer; server; server = server->prevpeer)
+					{
+						Q_strncatz(address, "@", sizeof(address));
+						Q_strncatz(address, Master_ServerToString(buf, sizeof(buf), server), sizeof(address));
+					}
+				}
 #endif
-			Cbuf_AddText("\n", RESTRICT_LOCAL);
+				if (strlen(address) >= sizeof(address)-1 || !Cbuf_AddOutsideArg(command, address, false, RESTRICT_LOCAL))
+					return true;
+			}
 
 
 			M_RemoveAllMenus(true);
@@ -927,20 +931,21 @@ dojoin:
 		}
 		else if (server && (key == 'v' || key == 'c'))	//say to current server
 		{
-			char *s;
-			char safename[128];
+			//FTESurf P1971: a server picks its own name, so it's said (or copied) without anything a command
+			//can't take.
+			unsigned char *s;
+			char safename[128], line[512];
 			Q_strncpyz(safename, server->name, sizeof(safename));
-			//ALWAYS sanitize your inputs.
-			while((s = strchr(safename, ';')))
-				*s = ' ';
-			while((s = strchr(safename, '\n')))
-				*s = ' ';
+			for (s = (unsigned char *)safename; *s; s++)
+				if (*s < ' ' || *s == 127 || *s == '"' || *s == '$' || *s == ';' || *s == '\\')
+					*s = ' ';
+			Q_snprintfz(line, sizeof(line), "%s - %s", safename, Master_ServerToString(buf, sizeof(buf), server));
+			if (!Cmd_OutsideTextSafe(line, false))
+				return true;
 			if (key == 'c')
-				Sys_SaveClipboard(CBT_CLIPBOARD, va("%s - %s\n", server->name, Master_ServerToString(buf, sizeof(buf), server)));
-			else if (ctrldown)
-				Cbuf_AddText(va("say_team %s - %s\n", server->name, Master_ServerToString(buf, sizeof(buf), server)), RESTRICT_LOCAL);
+				Sys_SaveClipboard(CBT_CLIPBOARD, va("%s\n", line));
 			else
-				Cbuf_AddText(va("say %s - %s\n", server->name, Master_ServerToString(buf, sizeof(buf), server)), RESTRICT_LOCAL);
+				Cbuf_AddOutsideText(ctrldown?"say_team":"say", line, RESTRICT_LOCAL);
 			return true;
 		}
 		//eat (nearly) all keys
@@ -1398,10 +1403,10 @@ static void M_QuickConnect_PreDraw(emenu_t *menu)
 
 #ifdef NQPROT
 			if ((best->special & SS_PROTOCOLMASK) == SS_QEPROT)
-				Cbuf_AddText(va("connectqe %s\n", Master_ServerToString(adr, sizeof(adr), best)), RESTRICT_LOCAL);
+				Cbuf_AddOutsideArg("connectqe", Master_ServerToString(adr, sizeof(adr), best), false, RESTRICT_LOCAL);	//FTESurf P1971
 			else
 #endif
-				Cbuf_AddText(va("join %s\n", Master_ServerToString(adr, sizeof(adr), best)), RESTRICT_LOCAL);
+				Cbuf_AddOutsideArg("join", Master_ServerToString(adr, sizeof(adr), best), false, RESTRICT_LOCAL);	//FTESurf P1971
 
 			M_ToggleMenu_f();
 			return;

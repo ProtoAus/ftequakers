@@ -7887,8 +7887,10 @@ static void QCBUILTIN PF_cl_acct_browse (pubprogfuncs_t *prinst, struct globalva
 static void QCBUILTIN PF_cl_sys_openfolder (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
 static void QCBUILTIN PF_cl_tasrev_sign (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
 static void QCBUILTIN PF_cs_movementprofile_switch (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
+static void QCBUILTIN PF_cs_video_renderer(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
 static void QCBUILTIN PF_cs_latewarp_set (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
 static void QCBUILTIN PF_cs_latewarp_target (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
+void QCBUILTIN PF_cl_textfield_active (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
 void CL_Receipt_VM(qboolean made);
 void CL_Receipt_VMCode(const void *data, size_t len);
 static qboolean csqc_realkey;	/*and its two budgets: see CSQC_KeyPress*/
@@ -7996,8 +7998,7 @@ static void QCBUILTIN PF_quake_player_physics(pubprogfuncs_t *prinst, struct glo
 	{
 #ifdef STATIC_BOX3D
 		extern cvar_t cl_quake_player;
-		// After a cold restart the preference and mount persist, but a
-		// fresh process has not executed quake_player.cfg's plug_load.
+		// The preference and mount persist across restarts, not the physics plugin.
 		// FTESurf Patch 2309: a nonzero argument (Source ragdolls) needs no Quake preference.
 		if ((!cl_quake_player.ival && !(prinst->callargc > 0 && G_FLOAT(OFS_PARM0))) || (!csqc_world.rbe && !Plug_EnsureQuakeBox3D()))
 			return;
@@ -8487,7 +8488,9 @@ static struct {
 	{"acct_browse",				PF_cl_acct_browse,			0},		//FTESurf Patch 625: float(string opener)
 	{"sys_openfolder",			PF_cl_sys_openfolder,		0},		//FTESurf Patch 1797: float(string gamepath)
 	{"tasrev_sign",				PF_cl_tasrev_sign,			0},		//FTESurf P1090: string(string sha, string parent, string mapcrc, float from, float to)
+	{"textfield_active",	PF_cl_textfield_active,	0},	// P2687: pr_menu.c
 	{"latewarp_target",	PF_cs_latewarp_target,	0},	// P2368: -1 without presenter, 0 without auto cap
+	{"video_renderer",	PF_cs_video_renderer,	0},
 	{"latewarp_set",	PF_cs_latewarp_set,	0},	// P2368: old 0/1 selectors
 	{"latewarp_option",	PF_cs_latewarp_set,	0},	// P2375: extended tab (old engines treat every nonzero selector as cap)
 	{"movementprofile_switch",	PF_cs_movementprofile_switch,	0},		//FTESurf P1598: float(string mode)
@@ -11127,6 +11130,13 @@ static void QCBUILTIN PF_cl_tasrev_sign (pubprogfuncs_t *prinst, struct globalva
 		RETURN_TSTRING("");
 }
 
+// P2675: read-only outside a local console command or an actual mouse press.
+static void QCBUILTIN PF_cs_video_renderer(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	G_FLOAT(OFS_RETURN) = R_MenuRenderer(G_FLOAT(OFS_PARM0),
+		(CSQC_RealKey() && csqc_realkey_code == K_MOUSE1) || csqc_cmdlevel == RESTRICT_LOCAL);
+}
+
 // P2368: like the mode picker below. Never queue arbitrary text or relax CVAR_NOTFROMSERVER.
 static void QCBUILTIN PF_cs_latewarp_set(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
 {
@@ -11359,6 +11369,8 @@ qboolean CSQC_ConsoleLink(char *text, char *info)
 	void *pr_globals;
 	if (!csqcprogs || !csqcg.CSQC_ConsoleLink)
 		return false;
+	if (strstr(info, "\\code\\"))
+		return false;	//FTESurf: the engine's own (Cmd_LinkTag, the player footer): csprogs must not learn the code
 
 	pr_globals = PR_globals(csqcprogs, PR_CURRENT);
 	(((string_t *)pr_globals)[OFS_PARM1] = PR_TempString(csqcprogs, info));

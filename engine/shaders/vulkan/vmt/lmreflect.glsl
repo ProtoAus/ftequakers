@@ -54,6 +54,10 @@ void main()
 		f = 0.0;
 		refl = vec3(0.0);
 	}
+#ifdef RAY_QUERY
+	if (f > 0.0)
+		refl = RayEnvironment((m_model * vec4(incident+e_eyepos,1)).xyz, (m_model * vec4(reflect(incident,wn),0)).xyz, refl);
+#endif
 	refl *= arg_refltint;
 	if (arg_blended)
 		gl_FragColor = vec4(fog3(refl), f);

@@ -54,7 +54,7 @@ void Host_FinishLoading(void);
 cvar_t	cl_crypt_rcon = CVARFD("cl_crypt_rcon", "1", CVAR_ARCHIVE|CVAR_NOTFROMSERVER, "Controls whether to send a hash instead of sending your rcon password as plain-text. Set to 1 for security, or 0 for backwards compatibility.\nYour command and any responses will still be sent as plain text.\nInstead, it is recommended to use rcon ONLY via dtls/tls/wss connections.");	//CVAR_NOTFROMSERVER prevents evil servers from degrading it to send plain-text passwords.
 cvar_t	rcon_password = CVARF("rcon_password", "", CVAR_NOUNSAFEEXPAND|CVAR_NOTFROMSERVER);	//FTESurf P1598: a server may not set it
 
-cvar_t	rcon_address = CVARF("rcon_address", "", CVAR_NOUNSAFEEXPAND);
+cvar_t	rcon_address = CVARF("rcon_address", "", CVAR_NOUNSAFEEXPAND|CVAR_NOTFROMSERVER);	//FTESurf: as rcon_password: where rcon sends it
 
 cvar_t	cl_timeout = CVAR("cl_timeout", "60");
 
@@ -139,6 +139,10 @@ cvar_t	record_flush = CVARD("record_flush", "0", "If set, explicitly flushes dem
 cvar_t cl_demospeed = CVARF("cl_demospeed", "1", 0);
 cvar_t	cl_demoreel = CVARFD("cl_demoreel", "0", CVAR_SAVE, "When enabled, the engine will begin playing a demo loop on startup.");
 
+#if defined(Q2CLIENT) || defined(Q3CLIENT)
+static cvar_t cl_q2q3_enable = CVARFD("cl_q2q3_enable", "0", CVAR_ARCHIVE|CVAR_NOTFROMSERVER, "Allows joining Quake II and Quake III servers (a server's reply picks the protocol).\n0: off (default); their replies are ignored. Local games are not affected. 1: on.\nOnly you can set this.");
+#define CL_Q2Q3_OFF_TEXT "Quake II/III servers are off; set cl_q2q3_enable 1 to allow"
+#endif
 cvar_t cl_loopbackprotocol = CVARD("cl_loopbackprotocol", "qw", "Which protocol to use for single-player/the internal client. Should be one of: qw, qwid, nqid, nq, fitz, bjp3, dp6, dp7, auto. If 'auto', will use qw protocols for qw mods, and nq protocols for nq mods.");
 #ifdef FTE_TARGET_WEB
 static cvar_t cl_verify_urischeme = CVARAFD("cl_verify_urischeme", "2", "cl_verify_qwprotocol"/*ezquake, inappropriate for misc schemes*/, CVAR_NOSAVE/*checked at startup, so its only really default.cfg that sets it*/, "0: Do nothing.\n1: Check whether our protocol scheme is registered and prompt the user to register associations.\n2: Always re-register on every startup, without prompting. Sledgehammer style.");
@@ -239,7 +243,7 @@ static void CL_QuakeAvatar_f(void)
 		if (!Q_strcasecmp(Cmd_Argv(0), "ragdoll"))
 			Cbuf_InsertText("seta cl_ragdoll_player 2\n", RESTRICT_LOCAL, false);
 		else
-			Cbuf_InsertText("exec quake_player.cfg\n", RESTRICT_LOCAL, false);
+			Cbuf_InsertText("fs_load quake-player\nseta cl_ragdoll_player 1\n", RESTRICT_LOCAL, false);
 	}
 	else
 		Con_Printf("usage: %s [on|off]\n", Cmd_Argv(0));
@@ -626,6 +630,12 @@ void CL_MakeActive(char *gamename)
 		GLBE_CaptureTargets_MapActive();
 	}
 #endif
+#if defined(GLQUAKE) || defined(VKQUAKE)
+	{
+		void R_WarmSourceModelLights(void);
+		R_WarmSourceModelLights();
+	}
+#endif
 #ifdef CSQC_DAT
 	SCR_LoadTimesStage("qc collector buffers");	//FTESurf Patch 1451: their pages here, not in the first collection
 	CSQC_PrewarmGC();
@@ -690,6 +700,8 @@ void CL_Quit_f (void)
 {
 	if (!host_initialized)
 		return;
+	if (Cmd_IsInsecure())
+		return;	//only the local user closes the game
 
 	/*
 	FTESurf Patch 211: `quit` always quits.  No prompt, no menu, no argument.
@@ -1266,6 +1278,23 @@ static void CL_ResolveServer(void *vctx, void *data, size_t a, size_t b)
 
 	COM_AddWork(WG_MAIN, CL_ResolvedServer, ctx, data, a, b);
 }
+#if defined(Q2CLIENT) || defined(Q3CLIENT)
+static qboolean CL_Q2Q3Allowed(void)
+{	//a remote reply may only switch us to Quake II or III code when the player turned that on
+	static float throttle;
+	if (cl_q2q3_enable.ival || net_from.type == NA_LOOPBACK)
+		return true;
+	if (connectinfo.trying && CL_IsPendingServerAddress(&net_from))
+		Con_ThrottlePrintf(&throttle, 0, CON_WARNING CL_Q2Q3_OFF_TEXT "\n");
+	return false;
+}
+#endif
+#ifdef Q3CLIENT
+static qboolean CL_Q3Loaded(void)
+{	//anything that switches to Quake 3 needs the plugin's client half (it may be missing, unloaded, or a server-only build)
+	return q3 && q3->cl.SendConnectPacket && q3->cl.Established && q3->cl.ParseServerMessage;
+}
+#endif
 qboolean CL_IsPendingServerAddress(netadr_t *adr)
 {
 	size_t i;
@@ -1291,6 +1320,71 @@ Resend a connect message if the last one has timed out
 
 =================
 */
+/*FTESurf Patch 2022: CL_ReadPacket can disconnect, but whatever handed it the packet (NET_ReadPackets' loop over the
+  collection, an ICE or stream handler, NET_Tick) goes on using the collection and that connection after it returns.
+  While that runs, closing detaches instead: cls.sockets (or its "conn" route) is let go at once, as before, so a new
+  connection never shares it, and the detached one is closed by CL_ReadPackets once nothing is reading.*/
+static int cl_readingpacket;
+static ftenet_connections_t *cl_detachedcols[8];
+static ftenet_generic_connection_t *cl_detachedconns[8];
+static void CL_CloseSockets(qboolean all)
+{
+	size_t i, j;
+	if (!cls.sockets)
+		return;
+	if (!cl_readingpacket)
+	{
+		if (all)
+			NET_CloseClient();
+#ifdef TCPCONNECT
+		else	//disconnects it, without disconnecting the others.
+			FTENET_AddToCollection(cls.sockets, "conn", NULL, NA_INVALID, NP_DGRAM);
+#endif
+		return;
+	}
+	if (all)
+	{
+		for (i = 0; i < countof(cl_detachedcols) && cl_detachedcols[i]; i++)
+			;
+		if (i == countof(cl_detachedcols))
+			return;	//left open (leaks) rather than freed under a reader
+		cl_detachedcols[i] = cls.sockets;
+		cls.sockets = NULL;
+		return;
+	}
+#ifdef TCPCONNECT
+	for (j = 0; j < MAX_CONNECTIONS; j++)
+		if (cls.sockets->conn[j] && !strcmp(cls.sockets->conn[j]->name, "conn"))
+		{
+			for (i = 0; i < countof(cl_detachedconns) && cl_detachedconns[i]; i++)
+				;
+			if (i == countof(cl_detachedconns))
+				return;
+			cl_detachedconns[i] = cls.sockets->conn[j];
+			cls.sockets->conn[j] = NULL;
+		}
+#endif
+	(void)j;
+}
+static void CL_CloseDetachedSockets(void)
+{
+	size_t i;
+	if (cl_readingpacket)
+		return;
+	for (i = 0; i < countof(cl_detachedconns); i++)	//first: their owner may be a detached collection
+		if (cl_detachedconns[i])
+		{
+			cl_detachedconns[i]->Close(cl_detachedconns[i]);
+			cl_detachedconns[i] = NULL;
+		}
+	for (i = 0; i < countof(cl_detachedcols); i++)
+		if (cl_detachedcols[i])
+		{
+			FTENET_CloseCollection(cl_detachedcols[i]);
+			cl_detachedcols[i] = NULL;
+		}
+}
+
 void CL_CheckForResend (void)
 {
 	char	data[2048];
@@ -1391,7 +1485,14 @@ void CL_CheckForResend (void)
 			}
 #ifdef Q3CLIENT
 			else if (!strcmp(lbp, "q3"))
+			{
+				if (!CL_Q3Loaded())
+				{
+					CL_ConnectAbort("Quake 3 plugin not loaded\n");
+					return;
+				}
 				cls.protocol = CP_QUAKE3;
+			}
 #endif
 #ifdef NQPROT
 			else if (!strcmp(lbp, "random"))
@@ -1846,7 +1947,7 @@ void CL_CheckForResend (void)
 		{
 			CL_ConnectAbort ("Unable to connect to %s, giving up\n", cls.servername);
 
-			NET_CloseClient();
+			CL_CloseSockets(true);	//FTESurf Patch 2022: was NET_CloseClient (a KEX or ICE reply runs this inside a read)
 		}
 	}
 }
@@ -1926,10 +2027,12 @@ static void CL_BeginServerConnect(char *chain, int port, qboolean noproxy, enum 
 					memmove(sl, sl+5, strlen(sl+5)+1);
 				}
 				else if (!strncmp(sl, "/qtvplay", 5))
-				{
-					char buf[256];
+				{	//FTESurf: at the level connect came from, the address as one checked argument
 					*sl = 0;
-					Cmd_ExecuteString(va("qtvplay %s\n", COM_QuotedString(schemeend+3, buf,sizeof(buf), false)), RESTRICT_LOCAL);
+					if (Cmd_OutsideTextSafe(schemeend+3, false) && strlen(schemeend+3) < 1024)
+						Cmd_ExecuteString(va("qtvplay \"%s\"\n", schemeend+3), Cmd_ExecLevel ? Cmd_ExecLevel : RESTRICT_LOCAL);
+					else
+						Con_Printf("connect: that qtvplay address can't be used\n");
 					return;
 				}
 				else if (!strncmp(sl, "/", 1) && (sl[1] == 0 || sl[1]=='?'))
@@ -2271,10 +2374,15 @@ void CL_IRCConnect_f (void)
 #ifdef TCPCONNECT
 void CL_TCPConnect_f (void)
 {
+	if (!Cmd_OutsideTextSafe(Cmd_Argv(1), false) || strlen(Cmd_Argv(1)) > 1024)	//FTESurf P1971: queued again, without the quotes it had
+	{
+		Con_Printf("%s: that address can't be used\n", Cmd_Argv(0));
+		return;
+	}
 	if (!Q_strcasecmp(Cmd_Argv(0), "tlsconnect"))
-		Cbuf_InsertText(va("connect tls://%s", Cmd_Argv(1)), Cmd_ExecLevel, true);
+		Cbuf_InsertText(va("connect \"tls://%s\"", Cmd_Argv(1)), Cmd_ExecLevel, true);
 	else
-		Cbuf_InsertText(va("connect tcp://%s", Cmd_Argv(1)), Cmd_ExecLevel, true);
+		Cbuf_InsertText(va("connect \"tcp://%s\"", Cmd_Argv(1)), Cmd_ExecLevel, true);
 }
 #endif
 
@@ -2292,6 +2400,12 @@ void CL_Rcon_f (void)
 	char	*password;
 	int		i;
 	netadr_t	to;
+
+	if (Cmd_IsInsecure())
+	{	//FTESurf: the player's password signs only what the player typed
+		Con_DPrintf("rcon: only from the player's own console\n");
+		return;
+	}
 
 	i = 1;
 	password = rcon_password.string;
@@ -2782,6 +2896,7 @@ void CL_Disconnect (const char *reason)
 	int i;
 
 	CL_PasteDrop(NULL);	//cancel clipboard data before either VM or connection changes
+	Key_FooterReset();	//FTESurf: the player footer's actions belong to this connection
 	if (reason)
 		Cvar_Set(&cl_disconnectreason, reason);
 
@@ -2911,10 +3026,7 @@ void CL_Disconnect (const char *reason)
 		Z_Free(v);
 	}
 
-#ifdef TCPCONNECT
-	//disconnects it, without disconnecting the others.
-	FTENET_AddToCollection(cls.sockets, "conn", NULL, NA_INVALID, NP_DGRAM);
-#endif
+	CL_CloseSockets(false);	//FTESurf Patch 2022: was here directly
 
 	Cvar_ForceSet(&cl_servername, "");
 
@@ -2940,7 +3052,7 @@ void CL_Disconnect_f (void)
 
 	CL_Disconnect (NULL);
 	CL_ConnectAbort(NULL);
-	NET_CloseClient();
+	CL_CloseSockets(true);	//FTESurf Patch 2022: was NET_CloseClient here
 
 	(void)CSQC_UnconnectedInit();
 }
@@ -3025,7 +3137,8 @@ void CL_Users_f (void)
 	{
 		if (cl.players[i].name[0])
 		{
-			Con_TPrintf ("%6i %4i ^[%s\\player\\%i^]\n", cl.players[i].userid, cl.players[i].frags, cl.players[i].name, i);
+			char safename[256];	//FTESurf: the name inside the engine's own link
+			Con_TPrintf ("%6i %4i ^[%s\\player\\%i^]\n", cl.players[i].userid, cl.players[i].frags, Con_LinkSafeName(cl.players[i].name, safename, sizeof(safename)), i);
 			c++;
 		}
 	}
@@ -3335,7 +3448,7 @@ void CL_PakDownloads(int mode)
 	char *s = cl.serverpackhashes;
 	int i;
 
-	if (!cl.serverpakschanged || !mode)
+	if (!cl.serverpakschanged || !mode || !cl.serverpacknames)
 		return;
 
 	Cmd_TokenizeString(cl.serverpacknames, false, false);
@@ -4024,7 +4137,7 @@ void CL_Packet_f (void)
 	}
 
 
-	if (Cmd_FromGamecode())	//some mvdsv servers stuffcmd a packet command which lets them know which ip the client is from.
+	if (Cmd_IsInsecure())	//some mvdsv servers stuffcmd a packet command which lets them know which ip the client is from.
 	{						//unfortunatly, 50% of servers are badly configured resulting in them poking local services that THEY MUST NOT HAVE ACCESS TO.
 		const char *addrdesc;
 		const char *realdesc;
@@ -4036,16 +4149,19 @@ void CL_Packet_f (void)
 
 		if (!NET_CompareAdr(&adr, &cls.netchan.remote_address))
 		{
-			if (NET_ClassifyAddress(&adr, &addrdesc) < ASCOPE_LAN)
+			enum addressscope_e scope = NET_ClassifyAddress(&adr, &addrdesc);
+			enum addressscope_e realscope = NET_ClassifyAddress(&cls.netchan.remote_address, &realdesc);
+			if (scope < ASCOPE_LAN || scope < realscope)	//FTESurf: nor a LAN address for a server outside the LAN
 			{
-				if (NET_ClassifyAddress(&cls.netchan.remote_address, &realdesc) < ASCOPE_LAN)
+				if (realscope < ASCOPE_LAN)
 				{	//this isn't necessarily buggy... but its still a potential exploit so we need to block it regardless.
 					Con_Printf (CON_WARNING "Ignoring buggy %s realip request for %s server.\n", addrdesc, realdesc);
+					return;
 				}
 				else
 				{
 					adr = cls.netchan.remote_address;
-					Con_Printf (CON_WARNING "Ignoring buggy %s realip request, sending to %s server instead.\n", addrdesc, realdesc);
+					Con_Printf (CON_WARNING "Ignoring buggy %s realip request, sending to %s server instead.\n", addrdesc, realdesc?realdesc:"this");
 				}
 			}
 		}
@@ -4065,6 +4181,11 @@ void CL_Packet_f (void)
 	send[0] = send[1] = send[2] = send[3] = 0xff;
 
 	l = strlen (in);
+	if (l > sizeof(send)-5)
+	{	//FTESurf: it can come from the server. The escapes only make it shorter.
+		Con_Printf ("packet: contents too long\n");
+		return;
+	}
 	for (i=0 ; i<l ; i++)
 	{
 		if (in[i] == '\\' && in[i+1] == 'n')
@@ -4103,7 +4224,7 @@ void CL_Packet_f (void)
 		return;
 	NET_SendPacket (cls.sockets, out-send, send, &adr);
 
-	if (Cmd_FromGamecode())
+	if (Cmd_IsInsecure())
 	{
 		//realip
 		char *temp = Z_Malloc(strlen(in)+1);
@@ -4494,7 +4615,8 @@ static void CL_ConnectionlessPacket_Connection(char *tokens)
 			else if (!strncmp(com_token, "map=", 4))
 				SCR_ImageName(com_token+4);
 			else if (!strncmp(com_token, "dlserver=", 9))
-				Q_strncpyz(cls.downloadurl, com_token+9, sizeof(cls.downloadurl));
+				;	//FTESurf Patch 1979: ignored: it was never cleared, so it outlived the server that sent it.
+					//A server's own sv_dlURL serverinfo key still works.
 			else if (!strcmp(com_token, STRINGIFY(PROTOCOL_VERSION_Q2EX)))
 				connectinfo.subprotocol = atoi(com_token);
 			else
@@ -4560,15 +4682,19 @@ void CL_ConnectionlessPacket (void)
 	int		c;
 	char	adr[MAX_ADR_SIZE];
 
-	MSG_BeginReading (&net_message, msg_nullnetprim);
-	MSG_ReadLong ();        // skip the -1
+	if (net_message.cursize < 4)
+		return;	//FTESurf: shorter than its own header (the rest would be a previous packet's bytes)
 
-	Cmd_TokenizeString(net_message.data+4, false, false);
-
+	//FTESurf: ended before anything reads it as text, the tokenizer included
 	if (net_message.cursize == sizeof(net_message_buffer))
 		net_message.data[sizeof(net_message_buffer)-1] = '\0';
 	else
 		net_message.data[net_message.cursize] = '\0';
+
+	MSG_BeginReading (&net_message, msg_nullnetprim);
+	MSG_ReadLong ();        // skip the -1
+
+	Cmd_TokenizeString(net_message.data+4, false, false);
 
 #ifdef PLUGINS
 	if (Plug_ConnectionlessClientPacket(net_message.data+4, net_message.cursize-4))
@@ -4704,6 +4830,8 @@ void CL_ConnectionlessPacket (void)
 #ifdef Q3CLIENT
 		if (!strcmp(com_token, "onnectResponse"))
 		{
+			if (!CL_Q3Loaded() || !CL_Q2Q3Allowed())
+				return;	//can't be ours: we never asked for Quake 3 without it
 			connectinfo.protocol = CP_QUAKE3;
 			CL_ConnectionlessPacket_Connection(s);
 			return;
@@ -4712,6 +4840,8 @@ void CL_ConnectionlessPacket (void)
 #ifdef Q2CLIENT
 		if (!strcmp(com_token, "lient_connect"))
 		{
+			if (!CL_Q2Q3Allowed())
+				return;
 			connectinfo.protocol = CP_QUAKE2;
 			CL_ConnectionlessPacket_Connection(s);
 			return;
@@ -4733,6 +4863,13 @@ void CL_ConnectionlessPacket (void)
 		{
 			/*Quake3 - "\xff\xff\xff\xffchallengeResponse challenge [clchallenge protover]" (no \n)*/
 #ifdef Q3CLIENT
+			if (!CL_Q3Loaded())
+			{
+				Con_Printf("\nUnable to connect to Quake3: its plugin is not loaded\n");
+				return;
+			}
+			if (!CL_Q2Q3Allowed())
+				return;
 			if (connectinfo.protocol == CP_QUAKE3 || connectinfo.protocol == CP_UNKNOWN)
 			{
 				/*throttle*/
@@ -4794,6 +4931,8 @@ void CL_ConnectionlessPacket (void)
 			}
 
 #ifdef Q2CLIENT
+			if (!CL_Q2Q3Allowed())
+				return;
 			if (connectinfo.protocol == CP_QUAKE2 || connectinfo.protocol == CP_UNKNOWN)
 			{
 				connectinfo.protocol = CP_QUAKE2;
@@ -4960,7 +5099,7 @@ void CL_ConnectionlessPacket (void)
 			{
 				Cvar_Set(&cl_disconnectreason, va("DTLS is disabled, but server requires it. not connecting\n"));
 				connectinfo.trying = false;
-				Con_Printf("DTLS is disabled, but server requires it. Set ^[/net_enable_dtls 1^] before connecting again.\n");
+				Con_Printf("DTLS is disabled, but server requires it. Set ^[/net_enable_dtls 1%s^] before connecting again.\n", Cmd_LinkTag(NULL, NULL));
 				return;
 			}
 		}
@@ -5094,12 +5233,14 @@ void CL_ConnectionlessPacket (void)
 					Con_Printf("%u.%u.%u.%u:%u\n", b[0], b[1], b[2], b[3], b[5]|(b[4]<<8));
 					b+=6;
 				}
-				else if (*b == '/')
-				{
+				else if (*b == '/' && b+19 <= net_message.data+net_message.cursize)
+				{	//FTESurf: the whole 19-byte record is there
 					b+=1;
 					Con_Printf("[%04x:%04x:%04x:%04x:%04x:%04x:%04x:%04x]:%u\n", (b[0]<<8)|b[1], (b[2]<<8)|b[3], (b[4]<<8)|b[5], (b[6]<<8)|b[7], (b[8]<<8)|b[9], (b[10]<<8)|b[11], (b[12]<<8)|b[13], (b[14]<<8)|b[15], b[17]|(b[16]<<8));
 					b+=18;
 				}
+				else
+					break;	//FTESurf: anything else (or a short record) ends it; it looped here forever
 			}
 			return;
 		}
@@ -5139,7 +5280,7 @@ void CL_ConnectionlessPacket (void)
 				connectinfo.time = 0;	//send a new challenge NOW.
 			}
 			else
-				CL_ConnectAbort("Unable to initialise dtls driver. You may need to adjust tls_provider or disable dtls with ^[/net_enable_dtls 0^]\n");	//this is a local issue, and not a result on remote packets.
+				CL_ConnectAbort("Unable to initialise dtls driver. You may need to adjust tls_provider or disable dtls with ^[/net_enable_dtls 0%s^]\n", Cmd_LinkTag(NULL, NULL));	//this is a local issue, and not a result on remote packets.
 #else
 			Con_Printf ("dtlsopened (unsupported)\n");
 #endif
@@ -5375,13 +5516,20 @@ void CLNQ_ConnectionlessPacket(void)
 void CL_MVDUpdateSpectator (void);
 void CL_WriteDemoMessage (sizebuf_t *msg, int payloadoffset);
 
+static void CL_ReadPacket_Body(void);
 void CL_ReadPacket(void)
 {
-	if (!qrenderer)
+	cl_readingpacket++;	//FTESurf Patch 2022 (a longjmp out is reset in Host_Frame)
+	CL_ReadPacket_Body();
+	cl_readingpacket--;
+}
+static void CL_ReadPacket_Body(void)
+{
+	if (!qrenderer || !cls.sockets)	//a packet before this one can have closed them
 		return;
 
 #ifdef HAVE_DTLS
-	if (*(int *)net_message.data != -1)
+	if (net_message.cursize >= 4 && *(int *)net_message.data != -1)	//FTESurf: a shorter one has no header to read
 		if (NET_DTLS_Decode(cls.sockets))
 			if (!net_message.cursize)
 				return;
@@ -5413,7 +5561,7 @@ void CL_ReadPacket(void)
 	//
 	// remote command packet
 	//
-	if (*(int *)net_message.data == -1)
+	if (net_message.cursize >= 4 && *(int *)net_message.data == -1)
 	{
 		CL_ConnectionlessPacket ();
 		return;
@@ -5530,13 +5678,19 @@ CL_ReadPackets
 */
 void CL_ReadPackets (void)
 {
+	CL_CloseDetachedSockets();	//FTESurf Patch 2022: one let go during NET_Tick
 	if	(cls.demoplayback != DPB_NONE)
 	{
 		while(CL_GetDemoMessage())
 			CL_ReadPacket();
 	}
 	else
+	{
+		cl_readingpacket++;	//its connections' own code runs between packets too (KEX, ICE replies)
 		NET_ReadPackets(cls.sockets);
+		cl_readingpacket--;
+	}
+	CL_CloseDetachedSockets();
 
 	//
 	// check timeout
@@ -6341,6 +6495,7 @@ void CL_Init (void)
 		cls.userinfo[seat].ChangeCB = CL_UserinfoChanged;
 		InfoBuf_SetStarKey (&cls.userinfo[seat], "*ver", ver);
 		InfoBuf_SetStarKey (&cls.userinfo[seat], "*agmove", "1");
+		InfoBuf_SetStarKey (&cls.userinfo[seat], "*pmsource", STRINGIFY(PMSRC_VERSION));
 		InfoBuf_SetStarKey (&cls.userinfo[seat], "*pmprofile", STRINGIFY(PMPROFILE_CLIENTVERSION));	//Patch 1589; 1591 = AG autohop
 		InfoBuf_SetStarKey (&cls.userinfo[seat], "*phasebin", "1");	//FTESurf Patch 1942: svcfte_sourcephase
 	}
@@ -6537,6 +6692,9 @@ void CL_Init (void)
 
 #ifndef SERVERONLY
 	Cvar_Register (&cl_loopbackprotocol,			cl_controlgroup);
+#if defined(Q2CLIENT) || defined(Q3CLIENT)
+	Cvar_Register (&cl_q2q3_enable,				cl_controlgroup);
+#endif
 #endif
 	Cvar_Register (&cl_verify_urischeme,			cl_controlgroup);
 
@@ -7285,7 +7443,7 @@ done:
 		{
 			//play directly via system path, no prompts needed
 			FS_FixupGamedirForExternalFile(f->fname, loadcommand, sizeof(loadcommand));
-			Cbuf_AddText(va("playdemo \"%s\"\n", loadcommand), RESTRICT_LOCAL);
+			Cbuf_AddOutsideArg("playdemo", loadcommand, true, RESTRICT_LOCAL);	//FTESurf P1971: a file name can hold anything
 		}
 		goto done;
 	}
@@ -7296,11 +7454,13 @@ done:
 		if (FS_FixupGamedirForExternalFile(f->fname, qname, sizeof(qname)) && !Q_strncasecmp(qname, "maps/", 5))
 		{
 			COM_StripExtension(qname+5, loadcommand, sizeof(loadcommand));
-			Cbuf_AddText(va("map \"%s\"\n", loadcommand), RESTRICT_LOCAL);
+			Cbuf_AddOutsideArg("map", loadcommand, true, RESTRICT_LOCAL);	//FTESurf P1971
 			goto done;
 		}
 
-		Q_snprintfz(loadcommand, sizeof(loadcommand), "map \"%s\"\n", shortname);
+		*loadcommand = 0;	//FTESurf P1971: installed, but not started, if its name can't be a command's
+		if (Cmd_OutsideTextSafe(shortname, false))
+			Q_snprintfz(loadcommand, sizeof(loadcommand), "map \"%s\"\n", shortname);
 		Q_snprintfz(displayname, sizeof(displayname), "map: %s", shortname);
 		Q_snprintfz(qname, sizeof(qname), "maps/%s.bsp", shortname);
 	}
@@ -7359,7 +7519,7 @@ done:
 		if (!FS_FixupGamedirForExternalFile(f->fname, loadcommand, sizeof(loadcommand)))
 			Con_TPrintf("%s is not within the current gamedir\n", f->fname);
 		else
-			Cbuf_AddText(va("modelviewer \"%s\"\n", loadcommand), RESTRICT_LOCAL);
+			Cbuf_AddOutsideArg("modelviewer", loadcommand, true, RESTRICT_LOCAL);	//FTESurf P1971
 		goto done;
 	}
 	else if (f->flags & HRF_ARCHIVE)
@@ -7596,7 +7756,6 @@ qboolean Host_RunFile(const char *fname, int nlen, vfsfile_t *file)
 			//we'll chop off any non-auth prefix, its just so we can handle multiple protocols via a single uri scheme.
 			char *t, *cmd, *args;
 			const char *url;
-			char buffer[8192];
 			const char *schemestart = strchr(fname, ':');
 			int schemelen, urilen;
 
@@ -7617,12 +7776,11 @@ qboolean Host_RunFile(const char *fname, int nlen, vfsfile_t *file)
 				slen = strlen(netschemes[i]);
 				if (schemelen == slen && !strncmp(schemestart, netschemes[i], slen))
 				{
-					char quoted[8192];
 					char *t = Z_Malloc(urilen+1);
 					memcpy(t, schemestart, urilen);
 					t[urilen] = 0;
 
-					Cbuf_AddText(va("connect %s\n", COM_QuotedString(t, quoted, sizeof(quoted), false)), RESTRICT_LOCAL);
+					Cbuf_AddOutsideArg("connect", t, false, RESTRICT_LOCAL);	//FTESurf P1971: one argument, or nothing
 
 					if(file)
 						VFS_CLOSE(file);
@@ -7640,7 +7798,6 @@ qboolean Host_RunFile(const char *fname, int nlen, vfsfile_t *file)
 			t[urilen] = 0;
 			url = t+schemelen;
 
-			*buffer = 0;
 			for (args = t+schemelen; *args; args++)
 			{
 				if (*args == '?')
@@ -7658,18 +7815,15 @@ qboolean Host_RunFile(const char *fname, int nlen, vfsfile_t *file)
 				}
 			}
 
-			//quote the url safely.
-			url = COM_QuotedString(url, buffer, sizeof(buffer), false);
-
-			//now figure out what the command actually was
+			//now figure out what the command actually was. FTESurf P1971: the url as one argument, or nothing.
 			if (!Q_strcasecmp(cmd, "join"))
-				Cbuf_AddText(va("join %s\n", url), RESTRICT_LOCAL);
+				Cbuf_AddOutsideArg("join", url, false, RESTRICT_LOCAL);
 			else if (!Q_strcasecmp(cmd, "spectate") || !strcmp(cmd, "observe"))
-				Cbuf_AddText(va("observe %s\n", url), RESTRICT_LOCAL);
+				Cbuf_AddOutsideArg("observe", url, false, RESTRICT_LOCAL);
 			else if (!Q_strcasecmp(cmd, "qtvplay"))
-				Cbuf_AddText(va("qtvplay %s\n", url), RESTRICT_LOCAL);
+				Cbuf_AddOutsideArg("qtvplay", url, false, RESTRICT_LOCAL);
 			else if (!*cmd || !Q_strcasecmp(cmd, "connect"))
-				Cbuf_AddText(va("connect %s\n", url), RESTRICT_LOCAL);
+				Cbuf_AddOutsideArg("connect", url, false, RESTRICT_LOCAL);
 			else
 				Con_Printf("Unknown url command: %s\n", cmd);
 
@@ -7846,10 +8000,14 @@ double Host_Frame (double time)
 	int hostwork_depth;
 	double capturestep;		//FTESurf Patch 1747
 
+	extern int cmd_execdepth;
+
 	RSpeedLocals();
 
+	cmd_execdepth = 0;	//a QC error can leave a command by longjmp (host_abort, mp_abort)
 	if (setjmp (host_abort) )
 	{
+		cl_readingpacket = 0;	//FTESurf Patch 2022: jumped out of a packet; whatever delivered it is gone too
 #ifdef CSQC_DAT
 		{	/*FTESurf Patch 625: if this was a QC error inside the key handler,
 			  the "a device's key is being delivered" flags were jumped past.*/
@@ -7961,7 +8119,9 @@ double Host_Frame (double time)
 #ifdef PLUGINS
 	Plug_Tick();
 #endif
+	cl_readingpacket++;	//FTESurf Patch 2022: ICE delivers packets and transfers from here
 	NET_Tick();
+	cl_readingpacket--;
 	if (spike_enabled)
 		spike_early = Sys_DoubleTime();
 
@@ -8285,6 +8445,7 @@ double Host_Frame (double time)
 			{
 				RSpeedMark();
 				vid.ime_allow = false;
+				vid.textfield = false;
 				vrui.enabled |= cl_vrui_force.ival || (vrflags&VRF_UIACTIVE);
 				P_LoadedCensus("frame");	//FTESurf Patch 272: effect-set census once per frame, loading screens included.
 				if (SCR_UpdateScreen())
@@ -8612,8 +8773,8 @@ static int CL_StartupConfigDepth(const char *name)
 	flocation_t loc;
 	int depth = FS_FLocateFile(name, FSLF_DEEPONFAILURE|FSLF_DONTREFERENCE|FSLF_IGNOREPURE, &loc);
 
-	// Match exec's initial lookup and its refusal to run scripts from addon mounts.
-	if (!loc.search || (loc.search->flags & SPF_ADDON))
+	// Match exec's initial lookup and its refusal to run scripts from addon mounts and maps.
+	if (!loc.search || (loc.search->flags & (SPF_ADDON|SPF_TEMPORARY)))
 		return FDEPTH_MISSING;
 	return depth;
 }

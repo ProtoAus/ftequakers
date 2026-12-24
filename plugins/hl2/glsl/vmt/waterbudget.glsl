@@ -82,6 +82,12 @@ void main ()
 	normal = normalize(tangenttoworld * normalize(n));
 #endif
 	vec3 viewdir = normalize(eye);
+#ifdef REFLECTCUBEMASK
+	vec3 envLight = textureCube(s_reflectcube, reflect(-viewdir, normal)).rgb;
+#ifdef FTE_MATERIAL_RAYS
+	envLight = materialReflection(v_eyepos - eye, reflect(-viewdir, normal), envLight);
+#endif
+#endif
 	if (dot(normal, viewdir) < 0.0)
 		normal = -normal;
 #ifdef CHEAPOPAQUE
@@ -94,7 +100,7 @@ void main ()
 #else
 	float f = pow(1.0 - clamp(dot(normal, viewdir), 0.0, 1.0), 5.0);
 #endif
-	cheap = mix(cheap, textureCube(s_reflectcube, reflect(-viewdir, normal)).rgb * vec3(TINT_REFL), f);
+	cheap = mix(cheap, envLight * vec3(TINT_REFL), f);
 #endif
 	gl_FragColor = vec4(fog3(cheap), 1.0);
 	return;
@@ -105,7 +111,7 @@ void main ()
 	vec3 colour = vec3(FOGTINT) * shade;
 	float alpha = float(ALPHA);
 #ifdef REFLECTCUBEMASK
-	vec3 reflected = textureCube(s_reflectcube, reflect(-viewdir, normal)).rgb * vec3(TINT_REFL);
+	vec3 reflected = envLight * vec3(TINT_REFL);
 	//A baked cube can have dark faces unrelated to the live sky. Retain
 	//water body colour at grazing angles instead of becoming a black rim.
 	colour = mix(colour, reflected, 0.65 * fresnel);

@@ -26,7 +26,9 @@ def compile_shader(name, text, directory, packer):
     work.mkdir()
     (work / 'sys').symlink_to(ROOT / 'vulkan' / 'sys', target_is_directory=True)
     (work / 'source.glsl').write_text(text)
-    result = subprocess.run((packer, './source.glsl', 'program.fvb'), cwd=work,
+    material = name.endswith('_mrq')
+    options = ['mrq'] if material else []
+    result = subprocess.run([packer, './source.glsl', 'program.fvb', *options], cwd=work,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     if result.returncode or 'error:' in result.stdout.lower() or 'not generated' in result.stdout.lower():
         raise RuntimeError(f'{name}: {result.stdout}')
@@ -36,7 +38,7 @@ def compile_shader(name, text, directory, packer):
         raise ValueError(f'{name}: invalid shader blob')
     for filename, data in (('vertex.spv', blob[v:f]), ('fragment.spv', blob[f:])):
         (work / filename).write_bytes(data)
-        run('spirv-val', '--target-env', 'vulkan1.0', filename, cwd=work)
+        run('spirv-val', '--target-env', 'vulkan1.2' if material else 'vulkan1.0', filename, cwd=work)
     lines = [f'{{QR_VULKAN, -1, "{name}",']
     for offset in range(0, len(blob), 32):
         lines.append('"' + ''.join(f'\\x{byte:02x}' for byte in blob[offset:offset+32]) + '"')
@@ -84,6 +86,13 @@ def main():
         # P2490: hl2_water 5 (#SCREEN) under vid_multisample reads the view's multisampled depth copy (sample 0).
         programs[f'vmt/{name}_ms'] = (f'!!samps refr=0 refl=1 depth:2DMS=2 {bump} reflectcube\n' +
                                     template.replace('/* WATER_VARIANT */', ('#define WATER_ANIM\n' if animate else '') + '#define WATER_DEPTHMS'))
+    # Hardware queries stay out of ordinary blobs: unsupported devices
+    # must never create a shader module with RayQueryKHR capability.
+    for family in ('water', 'water_ms', 'wateranim', 'wateranim_ms', 'lightmapped', 'transition',
+                   'lightmapped_propsun', 'transition_propsun', 'unlitreflect', 'lmreflect'):
+        src = programs['vmt/' + family]
+        programs['vmt/' + family + '_mrq'] = src.replace('#include "sys/defs.h"',
+            '#include "sys/defs.h"\n#include "sys/material_rays.h"', 1)
     # Match the number of actual 3D LUTs. An inactive sampler cannot take
     # the usual 2D fallback; do not declare descriptors for absent LUT passes.
     ccorrect = (sources / 'vmt' / 'ccorrect.template').read_text()
@@ -113,6 +122,12 @@ def main():
             raise ValueError(f'Expected one depth=1 sampler and defs.h in {name}')
         programs[name + '_ms'] = source.replace(' depth=1', ' depth:2DMS=1', 1).replace(
             '#include "sys/defs.h"', f'#define {define}\n#include "sys/defs.h"', 1)
+    # P2671: use the same SDR shoulder on the way into NR and when restoring scene highlights.
+    signal = (sources / 'ftesurf_nr_signal.glsl').read_text()
+    if not signal.startswith('!!samps scene=0\n'):
+        raise ValueError('Expected a single scene sampler in ftesurf_nr_signal')
+    programs['ftesurf_nr_signal'] = signal
+    programs['ftesurf_nr_restore'] = signal.replace('!!samps scene=0\n', '!!samps scene=0 enhanced=1\n#define NR_RESTORE\n', 1)
     motion = (sources / 'ftesurf_camera_motion.glsl').read_text()
     depth_sampler = '!!samps depth=0\n'
     if not motion.startswith(depth_sampler):

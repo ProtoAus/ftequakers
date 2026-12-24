@@ -377,6 +377,7 @@ cvar_t r_fb_bmodels							= CVARAFD("r_fb_bmodels", "1",
 cvar_t r_fb_models							= CVARAFD  ("r_fb_models", "1",
 													"gl_fb_models", CVAR_SEMICHEAT, "Enables the use of lumas on models. Note that if ruleset_allow_fbmodels is enabled, then all models are unconditionally fullbright in deathmatch, because cheaters would set up their models like that anyway, hurrah for beating them at their own game. QuakeWorld players suck.");
 cvar_t gl_overbright_models					= CVARFD("gl_overbright_models", "0", CVAR_SEMICHEAT|CVAR_ARCHIVE, "Doubles the brightness of models, to match QuakeSpasm's misfeature of the same name.");
+cvar_t r_srclight_warm = CVARFD("r_srclight_warm", "1", CVAR_NOSAVE|CVAR_NOTFROMSERVER, "Light the props of a dense Source map while it loads instead of when they first come into view. Same lighting, fewer hitches. From the next map: 0 off, 1 on (up to about 0.15 s of loading), 2 only the larger lighting cache.");
 cvar_t r_srclight						= CVARD ("r_srclight", "1", "Lights Source models the way Source does, from nearby lights. 0 simpler lighting, 1 Source style.");
 cvar_t r_modellight_moverate				= CVARD ("r_modellight_moverate", "1", "How many times a second moving models on Source maps re-check the light on them. Lower is faster. 0 every frame.");
 cvar_t r_viewmodel_lightrate				= CVARFD("r_viewmodel_lightrate", "60", CVAR_ARCHIVE, "How many times a second your held weapon re-checks the light on it. Lower is faster. 0 every frame.");
@@ -572,7 +573,7 @@ cvar_t net_graphpos							= CVARFD("net_graphpos", "1", CVAR_ARCHIVE, "Where net
 cvar_t net_graphheight						= CVARFD("net_graphheight", "8", CVAR_ARCHIVE, "How far net_graph sits above the bottom of the screen, in pixels.");
 extern cvar_t r_lerpmuzzlehack;
 extern cvar_t mod_h2holey_bugged, mod_halftexel, mod_nomipmap;
-extern cvar_t mod_quake_nearest;	//FTESurf Patch 2294
+extern cvar_t mod_model_nearest, mod_quake_nearest;	//FTESurf Patch 2294
 cvar_t r_nolerp								= CVARF	("r_nolerp", "0", CVAR_ARCHIVE);
 cvar_t r_noframegrouplerp					= CVARF	("r_noframegrouplerp", "0", CVAR_ARCHIVE);
 cvar_t r_nolightdir							= CVARF	("r_nolightdir", "0", CVAR_ARCHIVE);
@@ -756,15 +757,22 @@ cvar_t r_taa_jitter							= CVARFD("r_taa_jitter", "1", CVAR_ARCHIVE, "How far r
 cvar_t r_taa_reset							= CVARFD("r_taa_reset", "64", CVAR_ARCHIVE, "Distance in units a camera jump (like a teleport) must exceed to restart r_taa blending.");
 cvar_t r_taa_motion							= CVARFD("r_taa_motion", "8", CVAR_ARCHIVE, "Pixels of motion per frame at which r_taa stops blending. Lower reduces ghosting when moving fast. 0 always blends.");
 //FTESurf Patch 2589: local demo reflections (OpenGL)
-cvar_t r_raytrace = CVARFD("r_raytrace", "0", CVAR_NOSAVE|CVAR_NOTFROMSERVER, "Cinematic mirror reflections on static Source geometry, OpenGL only. 0 off, 1 one bounce, 2 two bounces. Very expensive, made for recording.");
-cvar_t r_raytrace_strength = CVARFD("r_raytrace_strength", "0.42", CVAR_NOSAVE|CVAR_NOTFROMSERVER, "Material reflection amount; 0 leaves just GI or volume when enabled, 1 is the deliberately exaggerated mirror room.");
+cvar_t r_raytrace = CVARFD("r_raytrace", "0", CVAR_NOSAVE|CVAR_NOTFROMSERVER, "Trace Source reflections and water refraction against the static world. 0 off, 1 one bounce, 2 up to two. Vulkan needs hardware ray queries; GL uses shader traversal.");
+cvar_t r_raytrace_strength = CVARFD("r_raytrace_strength", "1", CVAR_NOSAVE|CVAR_NOTFROMSERVER, "Traced reflection brightness before the material's mask and tint, 1 full. 0 restores normal reflections and leaves optional GI or volume.");
 // FTESurf Patch 2603: optional indirect diffuse and single-scattered light.
 cvar_t r_raytrace_gi = CVARFD("r_raytrace_gi", "0", CVAR_NOSAVE|CVAR_NOTFROMSERVER, "Extra diffuse colour bounce from the lit static world. 0 off to 2 strong. Requires r_raytrace.");
 cvar_t r_raytrace_volume = CVARFD("r_raytrace_volume", "0", CVAR_NOSAVE|CVAR_NOTFROMSERVER, "Trace light through a scattering medium, shadowed by static world geometry. 0 off to 2 dense. Requires r_raytrace.");
 cvar_t r_raytrace_samples = CVARFD("r_raytrace_samples", "12", CVAR_NOSAVE|CVAR_NOTFROMSERVER, "Cinematic lighting quality, 4 to 32 diffuse samples per lighting pixel. Also scales volume steps. Higher is slower.");
 cvar_t r_raytrace_grade = CVARFD("r_raytrace_grade", "0", CVAR_NOSAVE|CVAR_NOTFROMSERVER, "Optional movie contrast and colour curve, 0 neutral to 1 full. Only while tracing.");
 cvar_t r_raytrace_lamps = CVARFD("r_raytrace_lamps", "1", CVAR_NOSAVE|CVAR_NOTFROMSERVER, "Local map light highlights and scattering in fog, 0 off to 2 strong. Does not change the baked diffuse lighting.");
-cvar_t r_raytrace_bump = CVARFD("r_raytrace_bump", "1", CVAR_NOSAVE|CVAR_NOTFROMSERVER, "Use Source normal maps to bend reflections and directional lightmaps to shade ray hits.");
+cvar_t r_raytrace_bump = CVARFD("r_raytrace_bump", "1", CVAR_NOSAVE|CVAR_NOTFROMSERVER, "Use directional lightmaps and normal maps at ray hits, including the second bounce. The visible material uses its own normal map.");
+cvar_t r_raytrace_vk = CVARFD("r_raytrace_vk", "0", CVAR_NOSET|CVAR_NOSAVE|CVAR_NORESET, "Read-only: Vulkan hardware material ray queries are available on this device.");
+cvar_t r_raytrace_vk_debug = CVARFD("r_raytrace_vk_debug", "0", CVAR_NOSAVE|CVAR_NOTFROMSERVER, "Show Vulkan query hits before material tint: reflections red, transmitted water rays green. Misses retain their original shading.");
+cvar_t r_raytrace_temporal = CVARFD("r_raytrace_temporal", "0", CVAR_NOSAVE|CVAR_NOTFROMSERVER, "Adaptive reflection and water ray sampling on desktop OpenGL 4.3. 0 full, 1 half, 2 quarter in stable views. Retraces changes. Costs 80 bytes per scene pixel.");
+cvar_t r_raytrace_history = CVARFD("r_raytrace_history", "0.35", CVAR_NOSAVE|CVAR_NOTFROMSERVER, "Weight of compatible history on refreshed rays, 0 to 0.75. Set r_raytrace_temporal 0 to disable all reuse.");
+cvar_t r_raytrace_cone = CVARFD("r_raytrace_cone", "0.35", CVAR_NOSAVE|CVAR_NOTFROMSERVER, "Maximum ray direction change in degrees for temporal reuse, 0.05 to 2. Lower for less trailing, higher for more reuse.");
+cvar_t r_raytrace_motion = CVARFD("r_raytrace_motion", "8", CVAR_NOSAVE|CVAR_NOTFROMSERVER, "Bypass temporal ray processing above this many world units of camera travel per frame. 0 disables the speed cutoff. Camera cuts still reset history.");
+cvar_t r_raytrace_temporal_debug = CVARFD("r_raytrace_temporal_debug", "0", CVAR_NOSAVE|CVAR_NOTFROMSERVER, "Tint temporal rays green when reused or red when traced. Material masks and tint still apply.");
 cvar_t r_raytrace_contact = CVARFD("r_raytrace_contact", "0.65", CVAR_NOSAVE|CVAR_NOTFROMSERVER, "Near-field ray-traced contact shading, 0 off to 1 strong. Costs extra rays.");
 //FTESurf Patch 2276: speed blur (OpenGL)
 cvar_t r_speedblur							= CVARFD("r_speedblur", "0", CVAR_ARCHIVE, "Motion blur from your own speed, only when moving, not turning. 0 off, 1 on. OpenGL and Vulkan.");
@@ -1340,6 +1348,7 @@ void GLRenderer_Init(void)
 	Cvar_Register (&mod_halftexel, GLRENDEREROPTIONS);
 	Cvar_Register (&mod_nomipmap, GLRENDEREROPTIONS);
 #endif
+	Cvar_Register (&mod_model_nearest, GLRENDEREROPTIONS);
 	Cvar_Register (&mod_quake_nearest, GLRENDEREROPTIONS);	//FTESurf Patch 2294
 	Cvar_Register (&r_lerpmuzzlehack, GLRENDEREROPTIONS);
 	Cvar_Register (&r_noframegrouplerp, GLRENDEREROPTIONS);
@@ -2001,6 +2010,13 @@ void Renderer_Init(void)
 #endif
 	Cvar_Register (&r_raytrace, GRAPHICALNICETIES);
 	Cvar_Register (&r_raytrace_strength, GRAPHICALNICETIES);
+	Cvar_Register (&r_raytrace_vk, GRAPHICALNICETIES);
+	Cvar_Register (&r_raytrace_vk_debug, GRAPHICALNICETIES);
+	Cvar_Register (&r_raytrace_temporal, GRAPHICALNICETIES);
+	Cvar_Register (&r_raytrace_history, GRAPHICALNICETIES);
+	Cvar_Register (&r_raytrace_cone, GRAPHICALNICETIES);
+	Cvar_Register (&r_raytrace_motion, GRAPHICALNICETIES);
+	Cvar_Register (&r_raytrace_temporal_debug, GRAPHICALNICETIES);
 	Cvar_Register (&r_raytrace_bump, GRAPHICALNICETIES);
 	Cvar_Register (&r_raytrace_contact, GRAPHICALNICETIES);
 	Cvar_Register (&r_raytrace_lamps, GRAPHICALNICETIES);
@@ -2159,6 +2175,7 @@ void Renderer_Init(void)
 	Cvar_Register (&r_viewmodel_maxlight, GRAPHICALNICETIES);
 	Cvar_Register (&r_viewmodel_lightrate, GRAPHICALNICETIES);	//FTESurf Patch 1280
 	Cvar_Register (&r_modellight_moverate, GRAPHICALNICETIES);	//FTESurf Patch 1398
+	Cvar_Register (&r_srclight_warm, GRAPHICALNICETIES);
 	Cvar_Register (&r_srclight, GRAPHICALNICETIES);	//FTESurf Patch 1919
 	Cvar_Register (&r_modellight_fallback, GRAPHICALNICETIES);
 	Cvar_Register (&r_modellight_bilinear, GRAPHICALNICETIES);
@@ -3603,14 +3620,53 @@ void R_RestartRenderer (rendererstate_t *newr)
 //	M_Reinit();
 }
 
+static qboolean R_ForceWaylandVulkan(void)
+{
+#if defined(__linux__) && defined(VKQUAKE) && defined(WAYLANDQUAKE)
+	const char *wantvulkan = getenv("WOS_VULKAN");
+	return wantvulkan && !strcmp(wantvulkan, "1") && !COM_CheckParm("-dedicated");
+#else
+	return false;
+#endif
+}
+
+// P2675: the real backend can differ from the preference (automatic, alias,
+// fallback). Both panels share the engine's video latch, not a second cvar.
+int R_MenuRenderer(float action, qboolean local)
+{
+	const char *pending = vid_renderer.latched_string;
+	if (action == 0)
+		return qrenderer == QR_OPENGL ? 1 : qrenderer == QR_VULKAN ? 2 : 0;
+	if (action == -1)
+	{
+		if (R_ForceWaylandVulkan())
+			return -1;
+		if (pending && (!stricmp(pending, "gl") || !stricmp(pending, "opengl")))
+			return 1;
+		if (pending && (!stricmp(pending, "vk") || !stricmp(pending, "vulkan") || !stricmp(pending, "wlvk")))
+			return 2;
+		return 0;
+	}
+	if (!local)
+		return 0;
+	if (action == 3)
+	{
+		// Never tear down a VM while it's handling input or drawing a frame.
+		Cbuf_InsertText("vid_restart\n", RESTRICT_LOCAL, false);
+		return 1;
+	}
+	// vid_renderer can include a driver path. Do not accept QC strings.
+	if ((action != 1 && action != 2) || R_ForceWaylandVulkan())
+		return 0;
+	Cvar_Set(&vid_renderer, action == 1 ? "gl" : "vk");
+	return 1;
+}
+
 void R_RestartRenderer_f (void)
 {
 	double time;
 	rendererstate_t newr;
 	char *requested;
-#if defined(__linux__) && defined(VKQUAKE) && defined(WAYLANDQUAKE)
-	const char *wantvulkan;
-#endif
 
 	if (r_blockvidrestart)
 	{
@@ -3620,13 +3676,8 @@ void R_RestartRenderer_f (void)
 	}
 
 	Cvar_ApplyLatches(CVAR_VIDEOLATCH|CVAR_RENDERERLATCH, false);
-	requested = vid_renderer.string;
-#if defined(__linux__) && defined(VKQUAKE) && defined(WAYLANDQUAKE)
 	// A local launcher opt-in survives vid_restart without archiving a Vulkan setting.
-	wantvulkan = getenv("WOS_VULKAN");
-	if (wantvulkan && !strcmp(wantvulkan, "1") && !COM_CheckParm("-dedicated"))
-		requested = "wlvk";
-#endif
+	requested = R_ForceWaylandVulkan() ? "wlvk" : vid_renderer.string;
 	if (!R_BuildRenderstate(&newr, requested))
 	{
 		Con_Printf("vid_renderer \"%s\" unsupported. Using default.\n", requested);
@@ -3660,17 +3711,17 @@ static void R_EnumeratedRenderer(void *ctx, const char *devname, const char *out
 	dev = COM_QuotedString(dev, quoteddesc,sizeof(quoteddesc), false);
 
 	if (*outputname)
-		Con_Printf("^[%s (%s, %s)\\type\\/setrenderer %s^]^7: %s%s\n",
+		Con_Printf("^[%s (%s, %s)\\type\\/setrenderer %s%s^]^7: %s%s\n",
 			r->name[0], devname, outputname,	//link text
-			dev,	//link itself.
+			dev, Cmd_LinkTag(dev, NULL),	//link itself.
 			desc, iscurrent?" ^2(current)":"");
 	else if (*devname)
-		Con_Printf("^[%s (%s)\\type\\/setrenderer %s^]^7: %s%s\n",
+		Con_Printf("^[%s (%s)\\type\\/setrenderer %s%s^]^7: %s%s\n",
 			r->name[0], devname,	//link text
-			dev,	//link itself.
+			dev, Cmd_LinkTag(dev, NULL),	//link itself.
 			desc, iscurrent?" ^2(current)":"");
 	else
-		Con_Printf("^[%s\\type\\/setrenderer %s^]^7: %s%s\n", r->name[0], dev, r->description, iscurrent?" ^2(current)":"");
+		Con_Printf("^[%s\\type\\/setrenderer %s%s^]^7: %s%s\n", r->name[0], dev, Cmd_LinkTag(dev, NULL), r->description, iscurrent?" ^2(current)":"");
 }
 
 void R_SetRenderer_f (void)

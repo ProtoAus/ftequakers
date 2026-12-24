@@ -10,8 +10,10 @@ extern cvar_t r_fog_linear, r_fog_source, r_fog_exp2, r_fog_radial;
 
 #define RAY_WIDTH 2048
 #define RAY_LIMIT 524288
-#define RAY_HEADER 191 // 28 camera/surface + 3 transport/sun + 32 volume lights of 5 texels each
-#define RAY_STRIDE 7
+#define RAY_HEADER 197 // 28 camera/surface + 3 transport/sun + 32x5 volume lights + 6 temporal
+#define RAY_FIRST 198 // align the two-texel boxes, leaving one pad after the header
+#define RAY_GEOMETRY 3
+#define RAY_STRIDE 8
 #define RAY_FLAGS ((RT_IMAGEFLAGS & ~IF_LINEAR) | IF_NEAREST | IF_NOSRGB)
 
 typedef struct
@@ -31,12 +33,15 @@ static struct
 	fbostate_t fbo;
 	shader_t *shader, *transport, *compose;
 	texid_t tree, base, light, view, lighting;
-	qboolean lightingwarned;
+	qboolean lightingwarned, materialunits;
+	const char *library;
 	quint64_t serial, frame;
 	const model_t *world;
-	qboolean capture, captured, ready;
-	vec4_t camera[RAY_HEADER];
+	qboolean capture, captured, ready, uploaded;
+	vec4_t camera[RAY_HEADER], lastcamera[RAY_HEADER];
 } rays;
+
+#include "gl_rayhistory.h"
 
 static int Ray_Tile(rayatlas_t *atlas, texid_t image)
 {
@@ -83,53 +88,149 @@ static qboolean Ray_Atlas(rayatlas_t *atlas, const char *name, int tile, texid_t
 	return true;
 }
 
-// Preorder: a box miss jumps over the whole subtree. A leaf fits four triangles.
-// Split near the middle of the widest axis. Bound recursion even for coincident centres.
-static int Ray_Node(vec4_t *tree, int at, raytri_t *tri, int n)
+// A few long walls can put the midpoint of the widest axis outside the
+// cluster of triangle centres. Splitting by mesh order there gives two
+// overlapping boxes that almost every ray has to walk. Spend a little more
+// time once at map load to minimise expected triangle tests (binned SAH).
+#define RAY_BINS 8
+typedef struct
 {
-	int i, j, mid = 0, axis = 0, next = at + 2;
-	float split;
-	float *lo = tree[at], *hi = tree[at+1];
-	VectorCopy(tri->data[0], lo);
-	VectorCopy(lo, hi);
+	vec3_t lo, hi;
+	int count;
+} raybox_t;
+
+static void Ray_Include(raybox_t *box, const raybox_t *add)
+{
+	int j;
+	if (!box->count)
+		*box = *add;
+	else if (add->count)
+	{
+		for (j = 0; j < 3; j++)
+		{
+			box->lo[j] = min(box->lo[j], add->lo[j]);
+			box->hi[j] = max(box->hi[j], add->hi[j]);
+		}
+		box->count += add->count;
+	}
+}
+
+static float Ray_Cost(const raybox_t *box)
+{
+	float x = box->hi[0]-box->lo[0], y = box->hi[1]-box->lo[1], z = box->hi[2]-box->lo[2];
+	return box->count * (x*y + x*z + y*z);
+}
+
+static int Ray_Bin(float value, float start, float scale)
+{
+	float b = (value-start)*scale;
+	return b > 0 ? (b < RAY_BINS ? (int)b : RAY_BINS-1) : 0;
+}
+
+static int Ray_Partition(raytri_t *tri, int n, float *lo, float *hi)
+{
+	raybox_t bins[3][RAY_BINS] = {0}, total = {0};
+	vec3_t start, stop, scale;
+	int i, j, axis = -1, cut = 0, mid = 0;
+	float best = 0;
+	VectorCopy(tri->centre, start);
+	VectorCopy(start, stop);
+	for (i = 1; i < n; i++)
+		for (j = 0; j < 3; j++)
+		{
+			start[j] = min(start[j], tri[i].centre[j]);
+			stop[j] = max(stop[j], tri[i].centre[j]);
+		}
+	for (j = 0; j < 3; j++)
+		scale[j] = stop[j] > start[j] ? RAY_BINS/(stop[j]-start[j]) : 0;
 	for (i = 0; i < n; i++)
+	{
+		raybox_t t;
+		t.count = 1;
 		for (j = 0; j < 3; j++)
 		{
 			float p = tri[i].data[0][j], a = tri[i].data[1][j], b = tri[i].data[2][j];
-			lo[j] = min(lo[j], p + min(0, min(a,b)));
-			hi[j] = max(hi[j], p + max(0, max(a,b)));
+			t.lo[j] = p + min(0, min(a,b));
+			t.hi[j] = p + max(0, max(a,b));
 		}
+		Ray_Include(&total, &t);
+		if (n > 4)
+			for (j = 0; j < 3; j++)
+				if (scale[j])
+					Ray_Include(&bins[j][Ray_Bin(tri[i].centre[j], start[j], scale[j])], &t);
+	}
 	for (j = 0; j < 3; j++)
 	{
-		lo[j] -= 0.015625f;
-		hi[j] += 0.015625f;
-		if (hi[j]-lo[j] > hi[axis]-lo[axis])
-			axis = j;
+		raybox_t left = {0}, right = {0};
+		float suffix[RAY_BINS];
+		lo[j] = total.lo[j] - 0.015625f;
+		hi[j] = total.hi[j] + 0.015625f;
+		if (!scale[j] || n <= 4)
+			continue;
+		for (i = RAY_BINS-1; i > 0; i--)
+		{
+			Ray_Include(&right, &bins[j][i]);
+			suffix[i] = Ray_Cost(&right);
+		}
+		for (i = 1; i < RAY_BINS; i++)
+		{
+			float cost;
+			Ray_Include(&left, &bins[j][i-1]);
+			cost = Ray_Cost(&left) + suffix[i];
+			if (axis < 0 || cost < best)
+			{
+				best = cost;
+				axis = j;
+				cut = i;
+			}
+		}
 	}
-	if (n <= 4)
-	{
-		hi[3] = n;
-		for (i = 0; i < n; i++, next += RAY_STRIDE)
-			memcpy(tree + next, tri[i].data, sizeof(tri[i].data));
-	}
-	else
-	{
-		hi[3] = 0;
-		split = (lo[axis]+hi[axis]) * 0.5f;
+	if (axis >= 0)
 		for (i = 0; i < n; i++)
-			if (tri[i].centre[axis] < split)
+			if (Ray_Bin(tri[i].centre[axis], start[axis], scale[axis]) < cut)
 			{
 				raytri_t t = tri[i];
 				tri[i] = tri[mid];
 				tri[mid++] = t;
 			}
-		if (mid < (n+7)/8 || n-mid < (n+7)/8)
-			mid = n/2;
-		next = Ray_Node(tree, next, tri, mid);
-		next = Ray_Node(tree, next, tri + mid, n-mid);
+	// Bound the recursion even with coincident centres or isolated outliers.
+	return mid < (n+15)/16 || n-mid < (n+15)/16 ? n/2 : mid;
+}
+
+// Keep boxes contiguous: every intersected node advances exactly two
+// texels. hi.w is zero for a branch or 4*firstTriangle + count for a
+// leaf. At RAY_LIMIT even the last key is exactly representable in float.
+static int Ray_Node(vec4_t *tree, int at, raytri_t *tri, int first, int n)
+{
+	int next = at + 2;
+	float *lo = tree[at], *hi = tree[at+1];
+	int mid = Ray_Partition(tri+first, n, lo, hi);
+	if (n <= 4)
+		hi[3] = 4*first + n;
+	else
+	{
+		hi[3] = 0;
+		next = Ray_Node(tree, next, tri, first, mid);
+		next = Ray_Node(tree, next, tri, first+mid, n-mid);
 	}
 	lo[3] = next;
 	return next;
+}
+
+// Only fetch position and edges while searching. Keep the five UV and
+// material texels for each triangle together in a separate shading block.
+static int Ray_Pack(vec4_t *tree, raytri_t *tri, int n)
+{
+	int i, end = Ray_Node(tree, RAY_FIRST, tri, 0, n);
+	vec4_t *geometry = tree + end, *material = geometry + n*RAY_GEOMETRY;
+	for (i = 0; i < n; i++)
+	{
+		memcpy(geometry, tri[i].data, RAY_GEOMETRY*sizeof(vec4_t));
+		memcpy(material, tri[i].data+RAY_GEOMETRY, (RAY_STRIDE-RAY_GEOMETRY)*sizeof(vec4_t));
+		geometry += RAY_GEOMETRY;
+		material += RAY_STRIDE-RAY_GEOMETRY;
+	}
+	return end;
 }
 
 static qboolean Ray_Surface(const msurface_t *s)
@@ -141,12 +242,23 @@ static qboolean Ray_Surface(const msurface_t *s)
 
 // P2595: use the same mask conventions as vmt/lightmapped. Tile indices
 // are shared with albedo; the negative values select an alpha channel.
-static float Ray_Material(const shader_t *shader, rayatlas_t *base, vec4_t material)
+static float Ray_Material(const shader_t *shader, rayatlas_t *base, vec4_t material, vec4_t terrain)
 {
 	const texnums_t *maps = shader->defaulttextures;
 	const char *args = shader->prog && shader->prog->name ? shader->prog->name : "";
 	const char *tint = strstr(args, "#ENVTINT=");
+	const char *seam = strstr(args, "#SEAMLESS=");
 	float r, g, b;
+	// WorldVertexTransition hits below water can be the second base entirely.
+	// The blend map uses ordinary UVs even on triplanar materials.
+	if (seam)
+		terrain[0] = atof(seam+10);
+	if (maps && !strncmp(args, "vmt/transition", 14) && !strstr(args, "#NOBLEND"))
+	{
+		terrain[1] = Ray_Tile(base, maps->upperoverlay);
+		if (strstr(args, "#BLENDMOD"))
+			terrain[2] = Ray_Tile(base, maps->loweroverlay);
+	}
 	material[0] = maps ? Ray_Tile(base, maps->bump) : -1;
 	material[2] = -1;
 	material[3] = strstr(args, "#SSBUMP") != NULL;
@@ -193,7 +305,7 @@ static qboolean Ray_Build(const model_t *world)
 		const msurface_t *s = &surfs[i];
 		const mesh_t *m = s->mesh;
 		int tex, light, page;
-		vec4_t material = {-1,-1,-1,0};
+		vec4_t material = {-1,-1,-1,0}, terrain = {0,-1,-1,0};
 		float polish = 0;
 		if (!Ray_Surface(s))
 			continue;
@@ -206,7 +318,7 @@ static qboolean Ray_Build(const model_t *world)
 		light = m->lmst_array[0] && page >= 0 && page < numlightmaps && lightmap[page] ? Ray_Tile(&lm, lightmap[page]->lightmap_texture) : -1;
 		if (tex >= 0)
 		{
-			polish = Ray_Material(s->sbatch->shader, &base, material);
+			polish = Ray_Material(s->sbatch->shader, &base, material, terrain);
 			if (light >= 0 && material[0] >= 0 && lightmap[page]->hasdeluxe && page+1 < numlightmaps && lightmap[page+1])
 				material[1] = Ray_Tile(&lm, lightmap[page+1]->lightmap_texture);
 			bumped += material[0] >= 0;
@@ -217,12 +329,19 @@ static qboolean Ray_Build(const model_t *world)
 		for (j = 0; j <= m->numindexes-3; j += 3)
 		{
 			raytri_t *t = &tris[n];
+			unsigned int blend = 0;
 			for (k = 0; k < 3; k++)
 			{
 				int v = m->indexes[j+k];
 				if (v < 0 || v >= m->numvertexes)
 					break;
 				VectorCopy(m->xyz_array[v], t->data[k]);
+				// Three Source alpha bytes fit exactly in one float mantissa.
+				if (terrain[1] >= 0)
+				{
+					float alpha = m->colors4f_array[0] ? m->colors4f_array[0][v][3] : 1;
+					blend |= (unsigned int)(bound(0, alpha, 1)*255+0.5f) << (8*k);
+				}
 				if (tex >= 0)
 					memcpy(t->data[3+k], m->st_array[v], sizeof(vec2_t));
 				if (light >= 0)
@@ -240,11 +359,13 @@ static qboolean Ray_Build(const model_t *world)
 			t->data[1][3] = light;
 			t->data[2][3] = polish;
 			memcpy(t->data[6], material, sizeof(material));
+			terrain[3] = blend;
+			memcpy(t->data[7], terrain, sizeof(terrain));
 			n++;
 		}
 	}
 	// At most 2*n-1 nodes of two texels each, plus the packed triangles.
-	height = (RAY_HEADER + (4+RAY_STRIDE)*n + RAY_WIDTH-1)/RAY_WIDTH;
+	height = (RAY_FIRST + (4+RAY_STRIDE)*n + RAY_WIDTH-1)/RAY_WIDTH;
 	tree = n ? calloc(height * RAY_WIDTH, sizeof(*tree)) : NULL;
 	if (!tree)
 	{
@@ -257,9 +378,10 @@ static qboolean Ray_Build(const model_t *world)
 		face[0] = sky ? Ray_Tile(&base, sky->farbox_textures[i]) : -1;
 		face[1] = sky && sky->farbox_tscale[i] > 0 ? sky->farbox_tscale[i] : 1;
 	}
-	end = Ray_Node(tree, RAY_HEADER, tris, n);
+	end = Ray_Pack(tree, tris, n);
 	free(tris);
-	height = (end + RAY_WIDTH-1)/RAY_WIDTH;
+	rays.uploaded = false;
+	height = (end + RAY_STRIDE*n + RAY_WIDTH-1)/RAY_WIDTH;
 	rays.tree = R2D_RT_Configure("rt/$raytree", RAY_WIDTH, height, PTI_RGBA32F, RAY_FLAGS);
 	if (!TEXLOADED(rays.tree) || rays.tree->format != PTI_RGBA32F)
 	{
@@ -274,6 +396,7 @@ static qboolean Ray_Build(const model_t *world)
 	rays.camera[5][0] = base.side;
 	rays.camera[5][1] = lm.side;
 	rays.camera[5][2] = end;
+	rays.camera[30][3] = end + RAY_GEOMETRY*n; // xyz is the sun direction
 	Con_Printf("r_raytrace: %i static triangles, %i texture tiles, %i lightmap pages\n", n, base.count, lm.count);
 	Con_Printf("r_raytrace: %i bumped, %i directional, %i reflective, %i masked faces, %i local lights\n", bumped, directional, glossy, masked, (int)rays.camera[11][3]);
 	return true;
@@ -281,6 +404,7 @@ static qboolean Ray_Build(const model_t *world)
 
 static void Ray_Release(void)
 {
+	Ray_HistoryRelease();
 	GLBE_FBO_Destroy(&rays.fbo);
 	if (rays.tree) Image_UnloadTexture(rays.tree);
 	if (rays.base) Image_UnloadTexture(rays.base);
@@ -295,6 +419,54 @@ static void Ray_Release(void)
 static qboolean Ray_Enabled(void)
 {
 	return r_raytrace.ival > 0 && (r_raytrace_strength.value > 0 || r_raytrace_gi.value > 0 || r_raytrace_volume.value > 0);
+}
+
+// The first view populates the static atlases after the world's lightmaps
+// have been uploaded. Until then, and on a failed build, use ordinary VMTs.
+const char *GLR_MaterialRayLibrary(void)
+{
+	return rays.capture && rays.captured ? rays.library : NULL;
+}
+
+// Updating a texture still being sampled by the world pass can serialise
+// the GPU. Usually the material draw and the postprocess have exactly the
+// same header. Compare the data, not just frame numbers: HDR can change
+// between the two, and building a new tree overwrites its header.
+static void Ray_UploadCamera(void)
+{
+	if (rays.uploaded && !memcmp(rays.lastcamera, rays.camera, sizeof(rays.camera)))
+		return;
+	GL_MTBind(0, GL_TEXTURE_2D, rays.tree);
+	qglTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, countof(rays.camera), 1, GL_RGBA, GL_FLOAT, rays.camera);
+	memcpy(rays.lastcamera, rays.camera, sizeof(rays.camera));
+	rays.uploaded = true;
+}
+
+static void Ray_BindMaterials(void)
+{
+	program_t *prog = rays.shader ? rays.shader->prog : NULL;
+	rays.library = NULL;
+	if (!rays.ready || !rays.materialunits || rays.world != cl.worldmodel || rays.serial != r_map_serial ||
+		!TEXLOADED(rays.tree) || !TEXLOADED(rays.base) || !TEXLOADED(rays.light) ||
+		!prog || !prog->shadertext || rays.camera[4][1] <= 0)
+		return;
+	rays.library = strstr(prog->shadertext, "#ifdef FTE_MATERIAL_RAYS");
+	if (!rays.library)
+		return;
+	// The VMT environment path applies this exposure itself. Keep it
+	// alongside the last completed HDR scale for the material hit decoder.
+	rays.camera[29][3] = r_autoexposure_sky.value > 0 ? r_autoexposure_sky.value : 1;
+	Ray_HistoryBegin();
+	Ray_UploadCamera();
+	// These combined units aren't material pass indices. Do not index the
+	// lazy-bind cache with them.
+	GL_SelectTexture(SHADER_TMU_MAX);
+	qglBindTexture(GL_TEXTURE_2D, rays.tree->num);
+	GL_SelectTexture(SHADER_TMU_MAX+1);
+	qglBindTexture(GL_TEXTURE_2D, rays.base->num);
+	GL_SelectTexture(SHADER_TMU_MAX+2);
+	qglBindTexture(GL_TEXTURE_2D, rays.light->num);
+	GL_SelectTexture(0);
 }
 
 // The strongest spots at a moving point can change discontinuously.
@@ -412,6 +584,7 @@ static void Ray_Camera(void)
 		}
 #endif
 	}
+	Ray_BindMaterials();
 	rays.captured = true;
 }
 
@@ -484,8 +657,14 @@ static texid_t Ray_Pass(texid_t scene, texid_t depth, unsigned int flags)
 	if (rays.world != cl.worldmodel || rays.serial != r_map_serial ||
 		(rays.ready && (!TEXLOADED(rays.tree) || !TEXLOADED(rays.base) || !TEXLOADED(rays.light))))
 	{
+		GLint units = 0;
+		qglGetIntegerv(GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS_ARB, &units);
+		rays.materialunits = units >= SHADER_TMU_MAX+3;
+		if (!rays.materialunits)
+			Con_Printf(CON_WARNING "r_raytrace: insufficient texture units, keeping material reflections\n");
 		rays.world = cl.worldmodel;
 		rays.serial = r_map_serial;
+		Ray_HistoryRelease();
 		rays.ready = Ray_Build(cl.worldmodel);
 		if (!rays.ready)
 			Con_Printf(CON_WARNING "r_raytrace: no reflection scene; keeping the normal view\n");
@@ -497,8 +676,14 @@ static texid_t Ray_Pass(texid_t scene, texid_t depth, unsigned int flags)
 	rays.camera[4][3] = (cl.worldmodel->engineflags & MDLF_NEEDOVERBRIGHT) ? 1 << bound(0, gl_overbright.ival, 2) : 1;
 	if (r_refdef.hdr_value > 0)
 		rays.camera[4][3] *= r_refdef.hdr_value;
-	GL_MTBind(0, GL_TEXTURE_2D, rays.tree);
-	qglTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, countof(rays.camera), 1, GL_RGBA, GL_FLOAT, rays.camera);
+	if (!rays.shader)
+		rays.shader = Ray_Shader("fte_raytrace", "", false);
+	// No second specular coat on the resolved image. Only lighting and
+	// grading still need a postprocess; plain reflections finish in the VMT.
+	if (rays.camera[28][0] <= 0 && rays.camera[28][1] <= 0 && rays.camera[5][3] <= 0 &&
+		(rays.camera[4][1] <= 0 || (rays.camera[11][1] <= 0 && rays.camera[11][3] <= 0)))
+		return scene;
+	Ray_UploadCamera();
 	if (rays.camera[28][0] > 0 || rays.camera[28][1] > 0)
 	{
 		if (Ray_Transport(scene, depth))
@@ -511,8 +696,6 @@ static texid_t Ray_Pass(texid_t scene, texid_t depth, unsigned int flags)
 	}
 	if (!shader)
 	{
-		if (!rays.shader)
-			rays.shader = Ray_Shader("fte_raytrace", "", false);
 		shader = rays.shader;
 		if (!shader || !shader->prog || shader->numpasses != 5 || rays.camera[4][1] <= 0)
 			return scene;

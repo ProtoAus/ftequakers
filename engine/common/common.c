@@ -760,11 +760,11 @@ float Q_atof (const char *str)
 attempts to remove leet strange chars from a name
 the resulting string is not intended to be visible to humans, but this functions results can be matched against each other.
 */
-void deleetstring(char *result, const char *leet)
+void deleetstring(char *result, size_t resultsize, const char *leet)
 {
-	char *s = result;
+	char *s = result, *end = result + resultsize-1;
 	const unsigned char *s2 = (const unsigned char*)leet;
-	while(*s2)
+	while(*s2 && s < end)
 	{
 		if (*s2 == 0xff)
 		{
@@ -3185,7 +3185,7 @@ qboolean COM_RequireExtension(char *path, const char *extension, int maxlen)
 		if (elen+1 > maxlen)
 			Sys_Error("extension longer than path buffer");
 		okay = false;
-		plen = maxlen - 1+elen;
+		plen = maxlen - (1+elen);
 	}
 
 	//do the copy
@@ -4096,7 +4096,12 @@ static void COM_BiDi_Parse(conchar_t *fte_restrict start, size_t length)
 	for (i = 0; i < length; i++)
 	{
 		c = start[i] & CON_CHARMASK;
-		if (c >= bidi_charcount)
+		if ((start[i] & CON_LONGCHAR_MASK) == CON_LONGCHAR && i+1 < length)
+		{	//a char past 0xffff is two conchars: one neutral run keeps them together (and in order, below)
+			fl[i++] = BIDI_NEUTRAL;
+			fl[i] = BIDI_NEUTRAL;
+		}
+		else if (c >= bidi_charcount)
 			fl[i] = BIDI_NEUTRAL;
 		else
 			fl[i] = bidi_chartype[c];
@@ -4128,7 +4133,7 @@ static void COM_BiDi_Parse(conchar_t *fte_restrict start, size_t length)
 			else
 				run = para;
 
-			while(runstart <= i)
+			while(runstart <= i && runstart < length)	//i is length when the run reaches the end
 				fl[runstart++] = run;
 			i++;
 		}
@@ -4158,6 +4163,16 @@ static void COM_BiDi_Parse(conchar_t *fte_restrict start, size_t length)
 					swap = start[runstart+j];
 					start[runstart+j] = start[i-j-1];
 					start[i-j-1] = swap;
+				}
+				for (j = runstart; j+1 < i; j++)
+				{	//each long char's lead conchar now follows its second: swap them back
+					if ((start[j+1] & CON_LONGCHAR_MASK) == CON_LONGCHAR)
+					{
+						swap = start[j];
+						start[j] = start[j+1];
+						start[j+1] = swap;
+						j++;
+					}
 				}
 			}
 			run = next;
@@ -4253,8 +4268,10 @@ conchar_t *COM_ParseFunString(conchar_t defaultflags, const char *str, conchar_t
 				continue;
 			}
 		}
-		if (ezquakemess && *str == '^')
+		if (ezquakemess && *str == '^' && str[1])	//a last ^ is plain text, not the end of the string
 		{
+			if (!--outsize)
+				break;
 			str++;
 			uc = (unsigned char)(*str++);
 			*out++ = (uc | ext) ^ CON_2NDCHARSETTEXT;
@@ -5138,7 +5155,7 @@ skipwhite:
 			i-=1;
 
 			macro = Cvar_FindVar(name);
-			if (macro)	//got one...
+			if (macro && !(macro->flags & CVAR_NOUNSAFEEXPAND))	//got one... (FTESurf P1984: never a secret; some callers tokenize outside text)
 			{
 				if (len+strlen(macro->string)-(i+1) >= tokenlen-1)	//give up.
 				{
@@ -5583,7 +5600,9 @@ void COM_ParsePlusSets (qboolean docbuf)
 
 		if (docbuf)
 		{
-			if (c == 3 && (!strcmp(com_argv[i], "+set") || !strcmp(com_argv[i], "+seta") ||
+			if (c == 3 && !Q_strcasecmp(com_argv[i+1], "ui_review_token"))
+				;	//P2398: never a cvar; the early pass already said so
+			else if (c == 3 && (!strcmp(com_argv[i], "+set") || !strcmp(com_argv[i], "+seta") ||
 				!strcmp(com_argv[i], "-set") || !strcmp(com_argv[i], "-seta")))
 			{
 				char buf[8192];
@@ -5605,7 +5624,9 @@ void COM_ParsePlusSets (qboolean docbuf)
 		}
 		else
 		{
-			if (c == 3 && (!strcmp(com_argv[i], "+set") || !strcmp(com_argv[i], "+seta")))
+			if (c == 3 && !Q_strcasecmp(com_argv[i+1], "ui_review_token"))
+				Con_Printf("ui_review_token is not a cvar and is not taken from the command line: type it in the console\n");
+			else if (c == 3 && (!strcmp(com_argv[i], "+set") || !strcmp(com_argv[i], "+seta")))
 			{
 #if defined(Q2CLIENT) || defined(Q2SERVER)
 				if (!strcmp("basedir", com_argv[i+1]))
@@ -6218,6 +6239,7 @@ static cvar_t worker_sleeptime = CVARFD("worker_sleeptime", "0", CVAR_NOTFROMSER
 /*multithreading worker thread stuff*/
 void *com_resourcemutex;
 static int com_liveworkers[WG_COUNT];
+static qboolean com_workerstopping;	//P2398: COM_DestroyWorkerThread has begun: no worker may be created, and after it no thread but the main one runs main-thread work
 static void *com_workercondition[WG_COUNT];
 int com_hadwork[WG_COUNT];
 static volatile int com_workeracksequence;
@@ -6266,8 +6288,13 @@ void COM_InsertWork(wgroup_t tg, void(*func)(void *ctx, void *data, size_t a, si
 	//no worker there, just do it immediately on this thread instead of pushing it to the worker.
 	if (!com_liveworkers[tg] || (tg!=WG_MAIN && com_workererror))
 	{
-		func(ctx, data, a, b);
-		return;
+		if (!(tg == WG_MAIN && com_workerstopping && !Sys_IsMainThread()))
+		{
+			func(ctx, data, a, b);
+			return;
+		}
+		//P2398: after COM_DestroyWorkerThread another thread's post (ffmpeg's finish, a file dialog) is queued for the
+		//main thread's next pump, never run on that thread; the conditions outlive the destroy for this
 	}
 
 	//build the work
@@ -6300,8 +6327,12 @@ void COM_AddWork(wgroup_t tg, void(*func)(void *ctx, void *data, size_t a, size_
 	//no worker there, just do it immediately on this thread instead of pushing it to the worker.
 	if (!com_liveworkers[tg] || (tg!=WG_MAIN && com_workererror))
 	{
-		func(ctx, data, a, b);
-		return;
+		if (!(tg == WG_MAIN && com_workerstopping && !Sys_IsMainThread()))
+		{
+			func(ctx, data, a, b);
+			return;
+		}
+		//P2398: as COM_InsertWork
 	}
 
 	//build the work
@@ -6527,9 +6558,10 @@ void COM_AssertMainThread(const char *msg)
 #endif
 void COM_DestroyWorkerThread(void)
 {
-	int i;
+	int i, idle = 0;
 	if (!com_resourcemutex)
 		return;
+	com_workerstopping = true;	//P2398: a main-thread job run below that locks and unlocks the workers must not restart them
 //	com_workererror = false;
 	Sys_LockConditional(com_workercondition[WG_LOADER]);
 	for (i = 0; i < WORKERTHREADS; i++)
@@ -6540,15 +6572,34 @@ void COM_DestroyWorkerThread(void)
 	while(COM_DoWork(WG_LOADER, false))	//finish any work that got posted to it that it neglected to finish.
 		;
 	COM_WorkerFullSync();
+	/*FTESurf Patch 2398: FullSync returns at once while no worker has started (com_liveworkers counts a thread
+	  only once it runs), and COM_WorkerUnlock may have just created them all: at quit R_ShutdownRenderer's
+	  filesystem flush does, moments before SV_Shutdown gets here. A late starter then locked the condition
+	  destroyed below: SIGSEGV in Sys_LockConditional from COM_WorkerThread, on a fraction of quits. Every
+	  created thread sees WR_DIE when it runs and posts COM_WorkerSync_WorkerStopped, which joins it.*/
+	for (;;)
+	{
+		for (i = 0; i < WORKERTHREADS && !com_worker[i].thread; i++)
+			;
+		if (i == WORKERTHREADS)
+			break;
+		if (!COM_DoWork(WG_MAIN, false))
+		{
+			if (com_workererror && ++idle > 2000)
+				break;	//a loader died on an error, maybe with a lock another one waits for: don't hold quit
+			Sys_Sleep(0.001);
+		}
+	}
 	while(COM_DoWork(WG_MAIN, false))
 		;
 
-	for (i = 0; i < WG_COUNT; i++)
-	{
-		if (com_workercondition[i])
-			Sys_DestroyConditional(com_workercondition[i]);
-		com_workercondition[i] = NULL;
-	}
+	/*P2398 review round 2: main-thread work from here on runs inline on the main thread (another thread's is queued
+	  for it), switched under the lock so a racing post either queues before or sees the switch. The conditions are
+	  not freed: a thread already past its liveworkers check still locks a live one (5/300 crashed when they were).*/
+	Sys_LockConditional(com_workercondition[WG_MAIN]);
+	com_liveworkers[WG_MAIN] = 0;
+	Sys_UnlockConditional(com_workercondition[WG_MAIN]);
+	//no drain after the switch: a thread that keeps posting would hold quit here (the review's racepost arm)
 
 	Sys_DestroyMutex(com_resourcemutex);
 	com_resourcemutex = NULL;
@@ -6587,6 +6638,12 @@ void COM_WorkerUnlock(void)
 {
 	qboolean restarted = false;
 	int i;
+	if (!com_resourcemutex || com_workerstopping)
+	{	//P2398: during or after COM_DestroyWorkerThread a new worker never sees WR_DIE (or locks a freed condition)
+		while (COM_DoWork(WG_LOADER, false))
+			;
+		return;
+	}
 	for (i = 0; i < WORKERTHREADS; i++)
 	{
 		if (i >= worker_count.ival)
@@ -6624,8 +6681,8 @@ void COM_WorkerFullSync(void)
 	Sys_LockConditional(com_workercondition[WG_MAIN]);
 	do
 	{
-		if (!COM_HasWork())
-		{
+		if (!com_work_head[WG_MAIN])
+		{	//ask even while loader work is queued: a worker answers only once it is out of work, and that work may post nothing to wake us
 			Sys_UnlockConditional(com_workercondition[WG_MAIN]);
 			Sys_LockConditional(com_workercondition[WG_LOADER]);
 			repeat = false;
@@ -6816,7 +6873,9 @@ static void QDECL COM_WorkerCount_Change(cvar_t *var, char *oldvalue)
 		if (i >= count)
 		{
 			//higher thread indexes need to die.
+			Sys_LockConditional(com_workercondition[WG_LOADER]);	//a worker reads this under the lock before it sleeps
 			com_worker[i].request = WR_DIE;	//flag them all to die
+			Sys_UnlockConditional(com_workercondition[WG_LOADER]);
 		}
 		else
 		{

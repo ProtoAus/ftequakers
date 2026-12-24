@@ -343,6 +343,82 @@ static void Con_FreeCompletion(console_t *con)
   Carets introduce native markup and &c can introduce legacy colour markup, so
   both are encoded without changing what is displayed. Controls and quoting are
   made visible so one value cannot manufacture extra rows or ambiguous quotes.*/
+/*
+FTESurf: a player's name as the display text of a link the engine makes (^[name\player\N^]).
+It looks the same, but makes no link of its own and doesn't end the engine's: ^[ and ^] (and
+a bracket after an escaped ^) are written with a code, codes that read as \ have their ^
+escaped, and a raw \ (which would start the link's keys) is shown as /. The name itself is
+kept as it is everywhere else.
+*/
+static int Con_HexDigit(char c)
+{
+	if (c >= '0' && c <= '9') return c - '0';
+	if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+	if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+	return -1;
+}
+const char *Con_LinkSafeName(const char *name, char *out, size_t outsize)
+{
+	static const char hex[] = "0123456789ABCDEF";
+	size_t o = 0;
+	conchar_t buf[1024], *t, *e;
+	unsigned int fl, cp;
+	if (!outsize)
+		return out;
+	while (*name && o + 9 < outsize)
+	{
+		char bracket = 0;
+		if (name[0] == '^' && name[1] == '^')
+		{	//an escaped caret: stays one, and a bracket after it is written with a code
+			out[o++] = '^'; out[o++] = '^';
+			name += 2;
+			if (*name == '[' || *name == ']')
+				bracket = *name++;
+		}
+		else if (name[0] == '^' && (name[1] == '[' || name[1] == ']'))
+		{	//link markup: shown as the two characters it is
+			out[o++] = '^'; out[o++] = '^';
+			bracket = name[1];
+			name += 2;
+		}
+		else
+		{
+			if (name[0] == '^' && (name[1] == 'U' || name[1] == '{'))
+			{	//a code that reads as \ is shown as the code
+				unsigned int v = 0;
+				int i, n = 0, d;
+				for (i = 2; (d = Con_HexDigit(name[i])) >= 0 && n < (name[1] == 'U' ? 4 : 8); i++, n++)
+					v = v*16 + d;
+				if (v == '\\' && (name[1] == 'U' ? n == 4 : n > 0))
+					out[o++] = '^';
+			}
+			out[o++] = (*name == '\\') ? '/' : *name;	//a raw \ would start the link's keys
+			name++;
+			continue;
+		}
+		if (bracket)
+		{
+			out[o++] = '^'; out[o++] = 'U'; out[o++] = '0'; out[o++] = '0';
+			out[o++] = hex[(bracket>>4)&15]; out[o++] = hex[bracket&15];
+		}
+	}
+	out[o] = 0;
+	//what it reads as must hold no \ and no link markup; if anything slipped past, plain text instead
+	e = COM_ParseFunString(CON_WHITEMASK, out, buf, sizeof(buf), 0);
+	for (t = buf; t < e; )
+	{
+		t = Font_Decode(t, &fl, &cp);
+		if (cp == '\\' || (fl & CON_HIDDEN) || (!(fl & CON_RICHFORECOLOUR) && (fl & CON_LINKSPECIAL)))
+		{
+			for (o = 0; out[o]; o++)
+				if (out[o] == '^' || out[o] == '\\')
+					out[o] = '_';
+			break;
+		}
+	}
+	return out;
+}
+
 const char *Con_EscapeConsoleMarkup(const char *text, char *out, size_t outsize)
 {
 	char *dst = out;
@@ -536,27 +612,27 @@ static int Con_BuildCompletion(console_t *con, const char *text, int maxrows)
 			{
 				/*Never turn completion into a password/key disclosure surface.*/
 				if (strcmp(def, cur))
-					Con_PushCompletion(con, va("^[^%i/%s^]  ^3<value hidden>^7  ^9(default hidden)^7", col, c->completions[i].text));
+					Con_PushCompletion(con, va("^[^%i/%s%s^]  ^3<value hidden>^7  ^9(default hidden)^7", col, c->completions[i].text, Cmd_LinkTag(c->completions[i].text, NULL)));
 				else
-					Con_PushCompletion(con, va("^[^%i/%s^]  ^9<value hidden> (default)^7", col, c->completions[i].text));
+					Con_PushCompletion(con, va("^[^%i/%s%s^]  ^9<value hidden> (default)^7", col, c->completions[i].text, Cmd_LinkTag(c->completions[i].text, NULL)));
 			}
 			else if (Cvar_ServerValue(var))
 			{	/*FTESurf Patch 1641: on a remote server the row shows the value the game runs.*/
 				Con_EscapeConsoleMarkup(Cvar_ServerValue(var), safecur, sizeof(safecur));
-				Con_PushCompletion(con, va("^[^%i/%s^]  ^3\"%s\"^7  ^9(on the server)^7", col, c->completions[i].text, safecur));
+				Con_PushCompletion(con, va("^[^%i/%s%s^]  ^3\"%s\"^7  ^9(on the server)^7", col, c->completions[i].text, Cmd_LinkTag(c->completions[i].text, NULL), safecur));
 			}
 			else
 			{
 				Con_EscapeConsoleMarkup(def, safedef, sizeof(safedef));
 				Con_EscapeConsoleMarkup(cur, safecur, sizeof(safecur));
 				if (strcmp(def, cur))
-					Con_PushCompletion(con, va("^[^%i/%s^]  ^3\"%s\"^7  ^9(default \"%s\")^7", col, c->completions[i].text, safecur, safedef));
+					Con_PushCompletion(con, va("^[^%i/%s%s^]  ^3\"%s\"^7  ^9(default \"%s\")^7", col, c->completions[i].text, Cmd_LinkTag(c->completions[i].text, NULL), safecur, safedef));
 				else
-					Con_PushCompletion(con, va("^[^%i/%s^]  ^9\"%s\" (default)^7", col, c->completions[i].text, safedef));
+					Con_PushCompletion(con, va("^[^%i/%s%s^]  ^9\"%s\" (default)^7", col, c->completions[i].text, Cmd_LinkTag(c->completions[i].text, NULL), safedef));
 			}
 		}
 		else
-			Con_PushCompletion(con, va("^[^%i/%s^]", col, c->completions[i].text));
+			Con_PushCompletion(con, va("^[^%i/%s%s^]", col, c->completions[i].text, Cmd_LinkTag(c->completions[i].text, NULL)));
 	}
 
 	/*
@@ -1708,8 +1784,11 @@ void Con_PrintCon (console_t *con, const char *txt, unsigned int parseflags)
 				char timeasc[64];
 				conchar_t timecon[64], *timeconend;
 				time_t rawtime;
+				struct tm *tm;
 				time (&rawtime);
-				strftime(timeasc, sizeof(timeasc), con_timeformat.string, localtime (&rawtime));
+				tm = localtime (&rawtime);
+				if (!tm || !strftime(timeasc, sizeof(timeasc), con_timeformat.string, tm))
+					*timeasc = 0;	//didn't fit: the buffer's contents are undefined
 				timeconend = COM_ParseFunString(con->defaultcharbits, timeasc, timecon, sizeof(timecon), false);
 				Con_InsertConChars(con, con->current, con->current->length, timecon, timeconend-timecon);
 			}
@@ -2135,6 +2214,7 @@ static int Con_InputWidthTo(console_t *con, unsigned char *text, int b)
 	text[b] = 0;
 	end = COM_ParseFunString(CON_WHITEMASK, text, start, (countof(buf) - (start-buf) - 1) * sizeof(buf[0]), PFS_KEEPMARKUP | PFS_FORCEUTF8);
 	text[b] = saved;
+	Con_InputShowAll(start, end);	//FTESurf: measured as Con_DrawInput draws it
 	for (c = buf; c < end; )
 	{
 		c = Font_Decode(c, &codeflags, &codepoint);
@@ -2187,6 +2267,30 @@ static void Con_InputBlock(int px, int py, int pw, int ph)
 	R2D_FillBlock((px*(float)vid.width)/(float)vid.rotpixelwidth, (py*vid.height)/(float)vid.rotpixelheight,
 				  (pw*vid.width)/(float)vid.rotpixelwidth, (ph*vid.height)/(float)vid.rotpixelheight);
 	R2D_Flush();
+}
+
+/*
+FTESurf: the input line runs as it is written, so every character of it is drawn:
+no hidden link text, no backgrounds, no black text. Typed colours still show, apart from
+black and backgrounds.
+*/
+void Con_InputShowAll(conchar_t *c, conchar_t *end)
+{
+	for (; c < end && *c; c++)
+	{
+		*c &= ~CON_HIDDEN;
+		if (*c & CON_RICHFORECOLOUR)
+		{
+			if (((*c >> CON_RICHRSHIFT) & 15) + ((*c >> CON_RICHGSHIFT) & 15) + ((*c >> CON_RICHBSHIFT) & 15) < 12)
+				*c = (*c & ~(CON_RICHFOREMASK|CON_RICHFORECOLOUR)) | CON_WHITEMASK;	//too dark to read
+		}
+		else if (!(*c & CON_LONGCHAR))	//a long char's flags are in the next one
+		{
+			*c &= ~(CON_NONCLEARBG|CON_BGMASK);
+			if ((*c & CON_FGMASK) == (COLOR_BLACK << CON_FGSHIFT))
+				*c = (*c & ~CON_FGMASK) | CON_WHITEMASK;
+		}
+	}
 }
 
 int Con_DrawInput (console_t *con, qboolean focused, int left, int right, int y, int top, qboolean selactive, int selsx, int selex, int selsy, int seley, int mx, int my)
@@ -2399,6 +2503,7 @@ int Con_DrawInput (console_t *con, qboolean focused, int left, int right, int y,
 	}
 */
 
+	Con_InputShowAll(textstart, endmtext);	//FTESurf: draw all of what Enter runs
 	if ((char*)endmtext == (char*)(maskedtext-2) + sizeof(maskedtext))
 		endmtext[-1] = CON_WHITEMASK | '+' | CON_NONCLEARBG;
 	endmtext[1] = 0;
@@ -2671,7 +2776,7 @@ int Con_DrawInput (console_t *con, qboolean focused, int left, int right, int y,
 //			if (desc)
 //				end = COM_ParseFunString((COLOR_GREEN<<CON_FGSHIFT), va("^[^%i/%s\\tip\\%s^]\t", col, cmd, desc), s+con->completionline->length, (con->completionline->maxlength-con->completionline->length)*sizeof(maskedtext[0]), true);
 //			else
-				end = COM_ParseFunString((COLOR_GREEN<<CON_FGSHIFT), va("^[^%i/%s^]\t", col, cmd), s+con->completionline->length, (con->completionline->maxlength-con->completionline->length)*sizeof(maskedtext[0]), true);
+				end = COM_ParseFunString((COLOR_GREEN<<CON_FGSHIFT), va("^[^%i/%s%s^]\t", col, cmd, Cmd_LinkTag(cmd, NULL)), s+con->completionline->length, (con->completionline->maxlength-con->completionline->length)*sizeof(maskedtext[0]), true);
 			con->completionline->length = end - s;
 		}
 		if (c->extra)

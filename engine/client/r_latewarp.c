@@ -23,6 +23,8 @@ qboolean latewarp2_active;
 static void LW_Shot_f(void)
 {	//Patch 1928: what the presenter shows, warp included (screenshot reads the main thread's frame, before any warp)
 	char name[MAX_QPATH];
+	if (Cmd_IsInsecure())
+		return;
 	if (!latewarp2_shot)
 	{
 		Con_Printf("r_latewarp_shot: only while r_latewarp 2 runs (see r_latewarp_stats)\n");

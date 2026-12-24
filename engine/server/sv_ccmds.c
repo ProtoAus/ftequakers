@@ -209,8 +209,8 @@ client_t *SV_GetClientForString(const char *name, int *id)
 			continue;
 
 
-		deleetstring(niceclname, cl->name);
-		deleetstring(nicename, name);
+		deleetstring(niceclname, sizeof(niceclname), cl->name);
+		deleetstring(nicename, sizeof(nicename), name);
 
 		if (strstr(niceclname, nicename))
 		{
@@ -1065,6 +1065,12 @@ void SV_Map_f (void)
 	cvar_t *profile = Cvar_FindVar("sv_movementprofile");
 	const char *requested = profile ? (profile->latched_string ? profile->latched_string : profile->string) : "";
 
+	if (Cmd_IsInsecure() && !isDedicated && sv.state == ss_dead)
+	{	//a server or its csprogs changes the map of a game that runs here, it doesn't start one
+		Con_Printf("Blocking insecure command: %s\n", cmd);
+		return;
+	}
+
 	if (*requested && strcmp(requested, "default") && !PM_ProfileBySelector(requested))
 	{
 		Con_Printf(CON_ERROR "Refusing map: sv_movementprofile %s is unknown or not acceptance-qualified\n", requested);
@@ -1545,10 +1551,10 @@ void SV_Map_f (void)
 #ifdef NQPROT
 		if (dpcompat_nopreparse.ival)
 		{	//wipe broadcasts here...
-			sv.reliable_datagram.cursize = 0;
-			sv.datagram.cursize = 0;
-			sv.nqreliable_datagram.cursize = 0;
-			sv.nqdatagram.cursize = 0;
+			SZ_Clear(&sv.reliable_datagram);
+			SZ_Clear(&sv.datagram);
+			SZ_Clear(&sv.nqreliable_datagram);
+			SZ_Clear(&sv.nqdatagram);
 		}
 #endif
 
@@ -1709,7 +1715,7 @@ static void SV_KickSlot_f (void)
 	if (!sv.state)
 		return;
 
-	if (clnum < sv.allocated_client_slots && svs.clients[clnum].state)
+	if (clnum >= 0 && clnum < sv.allocated_client_slots && svs.clients[clnum].state)
 	{
 		cl = &svs.clients[clnum];
 
@@ -3166,8 +3172,8 @@ void SV_Serverinfo_f (void)
 		value[sizeof(value)-1] = '\0';
 		for (i = 3; i < Cmd_Argc(); i++)
 		{
-			strncat(value, " ", sizeof(value)-1);
-			strncat(value, Cmd_Argv(i), sizeof(value)-1);
+			Q_strncatz(value, " ", sizeof(value));
+			Q_strncatz(value, Cmd_Argv(i), sizeof(value));
 		}
 
 		InfoBuf_SetValueForKey (&svs.info, Cmd_Argv(1), value);
@@ -4427,6 +4433,9 @@ static void SV_DetPinMover(model_t *world, int fixrampbugs, int sourceversion, q
 	movevars.airaccelerate = 1000;
 	movevars.maxairspeed   = 30;
 	movevars.jumpvelocity  = 289.0f;
+	// P2676: a freshly spawned dedicated server has not run a client cmd
+	// yet. Pin its historical value, not whatever prediction last left here.
+	movevars.autobunny     = false;
 	movevars.maxspeed      = 320;
 	movevars.entgravity    = 1;
 	movevars.fixrampbugs   = fixrampbugs;
@@ -4439,6 +4448,8 @@ static void SV_DetTest_Run (void);
 static void SV_DetTest_f (void)
 {	//Patch 1266: reads the probe record after its traces, which a cached trace does not write
 	extern int bih_probe_readers;
+	if (Cmd_IsInsecure() && !isDedicated)
+		return;	//its counts come from the command
 	bih_probe_readers++;
 	SV_DetTest_Run();
 	bih_probe_readers--;
@@ -4457,6 +4468,8 @@ static void SV_DetTest_Run (void)
 	int                fixwins = 0, wrapwins = 0;	//Patch 888
 	int                propwins = 0;					//Patch 764
 	unsigned long long hpickmover = SV_DETHASH_INIT;	//Patch 1255
+	unsigned long long hsurf24 = SV_DETHASH_INIT;
+	int surfduck = 0;
 	unsigned long long hride[2] = {SV_DETHASH_INIT, SV_DETHASH_INIT};
 	unsigned int       seedpick;
 	int                picksamples, rides = 0, ridediff = 0, picktouch = 0, ridetouch[2] = {0, 0};
@@ -4535,18 +4548,29 @@ static void SV_DetTest_Run (void)
 	   Patch 764: both at mover 6, which they had run at live; pass 2 is
 	   `propmover`, the walk at 2 on mover 7.  Patch 813: pass 3 is `pinmover`,
 	   the same walk on mover 8.  Patch 888: pass 4 is `fixmover`, on mover 9.
-	   Patch 1255: pass 5 is `pickmover`, on mover 12, and the only one that collides. */
+	   Patch 1255: pass 5 is `pickmover`, on mover 12, with collision.
+	   P2676: pass 6 repeats those inputs with Surf tuning and duck edges. */
 	seedrerun = seed;
-	for (pass = 0; pass < 6; pass++)
+	for (pass = 0; pass < 7; pass++)
 	{
 		movevars_t savemv = movevars;
 		playermove_t savepm = pmove;
-		unsigned long long *hm = (pass == 5) ? &hpickmover : (pass == 4) ? &hfixmover : (pass == 3) ? &hpinmover : (pass == 2) ? &hpropmover : pass ? &hsrcmover : &hmover;
+		unsigned long long *hashes[] = {&hmover, &hsrcmover, &hpropmover, &hpinmover, &hfixmover, &hpickmover, &hsurf24};
+		static const int versions[] = {6, 6, 7, 8, 9, 12, 24};
+		unsigned long long *hm = hashes[pass];
 
 		if (pass)
 			seed = seedrerun;
 
-		SV_DetPinMover(world, pass ? 2 : 1, (pass == 5) ? 12 : (pass == 4) ? 9 : (pass == 3) ? 8 : (pass == 2) ? 7 : 6, pass == 5);
+		SV_DetPinMover(world, pass ? 2 : 1, versions[pass], pass >= 5);
+		if (pass == 6)
+		{
+			movevars.autobunny = true;
+			movevars.maxspeed = 260;
+			movevars.airaccelerate = 150;
+			movevars.duckspeed = 0.34f;
+			movevars.jumpvelocity = 301.9933774f;
+		}
 
 		/* Start in the middle of the world's box, well above the floor, so the
 		   first few ticks are a fall onto whatever is there rather than a
@@ -4554,7 +4578,7 @@ static void SV_DetTest_Run (void)
 		   collide with nothing anyway; pickmover starts on the first prop contact.) */
 		for (k = 0; k < 3; k++)
 			pmove.origin[k] = (float)((lo[k] + hi[k]) / 2);
-		if (pass == 5 && dp.npts)
+		if (pass >= 5 && dp.npts)
 			VectorCopy(dp.pts[0], pmove.origin);
 
 		for (i = 0; i < ntick; i++)
@@ -4564,6 +4588,8 @@ static void SV_DetTest_Run (void)
 			pmove.cmd.sidemove     = (short)(SV_DetRange(&seed, -40, 40) * 8);
 			pmove.cmd.upmove       = 0;
 			pmove.cmd.buttons      = (SV_DetRand(&seed) & 8) ? BUTTON_JUMP : 0;
+			if (pass == 6 && (i & 16))
+				pmove.cmd.buttons |= BUTTON_DUCK;
 			pmove.cmd.angles[0]    = (short)SV_DetRange(&seed, -4096, 4096);
 			pmove.cmd.angles[1]    = (short)SV_DetRange(&seed, -32768, 32767);
 			pmove.cmd.angles[2]    = 0;
@@ -4578,6 +4604,13 @@ static void SV_DetTest_Run (void)
 			*hm = SV_DetHash(*hm, pmove.origin,   sizeof(pmove.origin));
 			*hm = SV_DetHash(*hm, pmove.velocity, sizeof(pmove.velocity));
 			*hm = SV_DetHash(*hm, &pmove.onground, sizeof(pmove.onground));
+			if (pass == 6)
+			{
+				*hm = SV_DetHash(*hm, &pmove.surfacefriction, sizeof(pmove.surfacefriction));
+				*hm = SV_DetHash(*hm, &pmove.ducked, sizeof(pmove.ducked));
+				if (!pmove.onground && pmove.ducked)
+					surfduck++;
+			}
 			if (pass == 5 && (bih_probe_seq != seq0 || pmove.onground))
 				picktouch++;	//Patch 1255: a trace hit something, so the walk's hash can mean something
 
@@ -4765,6 +4798,7 @@ static void SV_DetTest_Run (void)
 	Con_Printf("^5pm_dettest^7 picktrace %016llx  pick changed %i of %i traces, %i near %i prop contacts\n",
 	           dp.h, dp.changed, picksamples, picksamples - ntrace*4, dp.npts);
 	Con_Printf("^5pm_dettest^7 pickmover %016llx  touched %i of %i ticks\n", hpickmover, picktouch, ntick);
+	Con_Printf("^5pm_dettest^7 surf24 %016llx  airborne duck %i of %i ticks\n", hsurf24, surfduck, ntick);
 	Con_Printf("^5pm_dettest^7 ride11 %016llx  ride12 %016llx  rides %i, %i differ, touched %i (11) %i (12) of %i ticks\n",
 	           hride[0], hride[1], rides, ridediff, ridetouch[0], ridetouch[1], rides * PMDET_RIDETICKS);
 }
@@ -7855,6 +7889,8 @@ static void SV_HeldAirTest_f(void)
 
 static void SV_RecSim_f (void)
 {
+	if (Cmd_IsInsecure() && !isDedicated)
+		return;	//the local user's files; a dedicated server's own progs may
 	SV_RecSim_Run(Cmd_Argv(1), atoi(Cmd_Argv(2)), false, NULL);
 }
 
@@ -7877,6 +7913,8 @@ extern cvar_t sv_stopspeed, sv_accelerate, sv_airaccelerate, sv_wateraccelerate,
 extern cvar_t sv_gravity, sv_maxspeed, pm_autobunny, pm_walkspeed;
 static void SV_StepSim_f (void)
 {
+	if (Cmd_IsInsecure() && !isDedicated)
+		return;	//the local user's files; a dedicated server's own progs may
 	char *buf, *p, *end, line[1024];
 	size_t fsz, len;
 	vfsfile_t *out;
@@ -8064,6 +8102,8 @@ static void SV_StepSim_f (void)
 //timer's zone scan, ending in one VERIFY line.
 static void SV_RecVerify_f (void)
 {
+	if (Cmd_IsInsecure() && !isDedicated)
+		return;	//the local user's files; a dedicated server's own progs may
 	const char *challenge = Cmd_Argv(2);
 	/* The private runner supplies a fresh128-bit token; legacy calls stay valid. */
 	if (strlen(challenge) != 33 || challenge[0] != 'b' || strspn(challenge, "0123456789abcdef") != 33)

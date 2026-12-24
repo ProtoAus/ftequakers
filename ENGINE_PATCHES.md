@@ -1,5 +1,288 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2694 — The engine of 0.2.10
+
+Patch 2693 merged with Patch 2692. One source change: `in_evdev.c` no longer includes `input.h` a second time (`quakedef.h` has it already). GCC 13 and later accept the repeated enum; the GCC 10 that release builds use does not. Before landing client C code, compile it with the release build's GCC 10 too.
+
+## Patch 2693 — NVIDIA Smooth Motion as a setting (Vulkan on Linux; client engine + menu and client QC)
+
+**Problem.** The NVIDIA driver can show a generated frame between two real ones on an RTX 40 or newer, but on Linux only through a launch option (NVPRESENT_ENABLE_SMOOTH_MOTION=1), which nobody finds.
+
+**Change.** vk/vk_smoothmotion.inc: `vk_smooth_motion` (0, archived) puts that variable into the environment just before vkCreateInstance, where the Vulkan loader reads it to add the driver's own layer, VK_LAYER_NV_present, and takes it out again when turned off. So a change waits for vid_restart. A variable the player set is left alone. `vk_smooth_motion_status` (read only) says why it can't run (card older than RTX 40, by PCI id; driver without the layer), that a restart is due, or that the driver loaded it. Settings > Graphics and the X panel show it as Smooth Motion with Restart video on the same row. Linux only: Windows has this switch in the NVIDIA app, so the row is not there.
+
+**Verified.** Linux Vulkan client on driver 620.85.02. In a test build that accepts any NVIDIA card, turning it on and restarting video loaded libnvidia-present, turning it off and restarting did not, and both settings screens showed each state. The real build on an RTX 2080 SUPER says it needs an RTX 40 and does not offer the restart.
+
+**Residuals.** No RTX 40 or 50 here: the generated frames themselves, their pacing and the added lag have not been seen. "Loaded by the NVIDIA driver" is as much as the engine can know.
+
+## Patch 2692 — Controller rumble: ramp speed and the strafe warning (client engine, client and menu QC)
+
+**Problem.** gp_rumble was an empty function on Windows and Linux. On Windows INS_ReadJoystick also told every pad the two xinput_*vibrator cvars each frame, 0 by default, which would have undone any rumble.
+
+**Change.** Linux (in_evdev.c): force feedback as SDL does it, one FF_RUMBLE effect given a new strength and played. Giving one to Steam's virtual pad waits for Steam to answer (uinput.c), so a thread with its own file does it and only the newest strength is sent; it also closes the pad's file, which waits the same way. Windows (in_win.c): INS_RumbleUpdate runs each frame from INS_Commands, joins the cvars and the game's request, and calls XInputSetState only for a change. Both stop when the time is up, the window is left, input restarts or the game quits.
+
+QC: SurfSfx_Frame keeps your own slide level (ramp speed) and strafe warning level before the volume settings; PadRumble_Frame (cl_pad.qc) puts the first on the heavy motor and the second on the light one, in words of 0.4 s so nothing can leave a motor on. It needs neither the sounds (CS:S's) nor their volumes, but sfx_strafe_threshold still says when a strafe is too sharp. It plays only while a controller is what plays: a key or mouse press ends it, a stick brings it back. pad_rumble, 0 to 1, 0.6 by default, is Settings, Controller, Rumble; changing it gives a short pulse. surfsfx_info prints the levels.
+
+**Verified.** VM, Linux 6.18, real uinput: 68 checks, 16 new: strengths, length, end, focus, 25 replugs, a pad without motors; with answers delayed by 150 ms the slowest frame took 0.01 ms, and turning the pad off no longer waits (431 ms before the thread closed the file). Client on GL and Vulkan with a simulated pad: on surf_beginner's first ramp the heavy motor rose with speed, the light one followed strafes turned too fast and not gentle ones, the same with the sounds muted or not installed; nothing at 0, in the menu, after a key press or unplugged. Slide and strafe sound levels match 0.2.9's. Windows client under Wine with a simulated XInput pad: the same ramp, silence on focus loss, in_restart, menu and quit; 18 calls where 0.2.9 made 747.
+
+**Residuals.** Nobody has felt it: no physical pad, no Steam Deck. The strengths are a first guess.
+
+## Patch 2691 — A controller in a map's windows and in spectate; spectate clicks (client QC only)
+
+**Problem.** The windows a map opens over itself (HUD editor, key panel, results, board, replay) take a mouse, and spectate swallowed the sticks. Testing that found an older fault: Mouse 1 and 2 turn by default, and Spec_InputEvent dropped every turn key before it looked for a click, so with default binds a real mouse could not change the watched player either (0.2.9 too).
+
+**Change.** cl_pad.qc, called from CSQC_InputEvent and CSQC_UpdateView. While a window holds the cursor (UI_CursorHeld) the right stick moves a drawn pointer, A is Mouse 1, X Mouse 2, B Escape and the D-pad the wheel; in spectate RT/LT step, Y is Space and the stick turns the camera at the player's own controller speeds. A press nobody takes still runs the button's bind, and a release always pairs with its press. A key being bound sees the button itself. Spec_InputEvent lets Mouse 1 and 2 step before the turn-key rule, except in the countdown.
+
+**Verified.** Simulated pad in the client: the pointer moved, the view stayed still under it, the HUD editor and key panel opened and closed, and the stick turned the view again after. Spectate with Battle Surf bots: D-pad to the spectators, then Y, RT, LT and A each did their step, and the stick turned the camera. Real X11 clicks with default binds: 0.2.9 stayed on one player for three clicks, this moved on, on and back.
+
+**Residuals.** A replay was not driven by pad. B in spectate was run only in Battle Surf, where a player who is out stays a watcher by design.
+
+## Patch 2690 — Steam's keyboard and the full-screen size in Game Mode (client engine, X11)
+
+**Problem.** Game Mode is an X11 session under gamescope, which offers no input method, so a text field there opened no keyboard. Exclusive full screen with no size set took the smallest mode Xwayland lists, 320x200.
+
+**Change.** gl_vidlinuxglx.c asks Steam by URL, as SDL does: `steam://open/keyboard` when a text field takes focus or is pressed again, `steam://close/keyboard` when it ends. Only where Steam says so (SDL_ENABLE_STEAM_SCREEN_KEYBOARD, else SteamDeck); started with posix_spawn and without Steam's LD_PRELOAD. In the RandR 1.1 path a size of 0 now means the desktop's.
+
+**Verified.** gamescope 3.17 (headless, 1280x800) with a stand-in for xdg-open, OpenGL and Vulkan: one request when the field is pressed, one more on a second press, a close when it is left, none before; typed letters arrive. Borderless (the default) and exclusive both fill 1280x800; exclusive was 320x200 before.
+
+**Residuals.** Steam's real keyboard was not part of the test.
+
+## Patch 2689 — Controller settings and default buttons (engine fallbacks + menu and client QC)
+
+**Problem.** Pads had no page in Settings and no sensible defaults: an unbound button ran Quake fallbacks compiled into keys.c (`impulse 10`, `+button4`), and binding one meant using the keyboard list.
+
+**Change.** keys.c keeps only the Menu/Guide fallback (togglemenu); the menu writes the default binds once per install (`ui_padbinds`), and an install that already binds a pad button keeps its own plus the useful old fallbacks. The QC half is in the game's repository.
+
+**Verified.** First start, an old config without pad binds and one with its own: right each time, and a button cleared afterwards stays cleared after a restart. By pad alone: the first-start terms, the settings sections, bind, clear and back. By mouse and keyboard, binding a key works as before and the keyboard list refuses a pad button. In Battle Surf the D-pad picked a team, RT swung the bat and LT threw a ball.
+
+## Patch 2688 — Game controllers on Linux (client engine)
+
+**Problem.** The Linux client read no controller at all: neither Wayland nor X11 carries them, and the `INS_*` hooks were empty. A Steam Deck had no buttons or sticks without a Steam layout that types keys.
+
+**Change.** New client/in_evdev.c, used by both window backends. It reads /dev/input/event* devices that have BTN_GAMEPAD and says what in_win.c's XInput code says: the same six axes, K_GP_* keys, player slots and `joy` device lines, so binds, dead zones, the journal and the controller mark (Patch 1694) see no difference.
+- Buttons follow the kernel's gamepad.rst with SDL's per-maker exceptions (Sony and Nintendo drivers report X/Y by place; Valve, Sony and xpad each use BTN_TRIGGER_HAPPY their own way). The Deck's own controls and grips are mapped, its trackpads are not sticks.
+- inotify picks up pads plugged in later. An unplug or lost focus releases every held button and zeroes the axes. After SYN_DROPPED the state is asked for and only the differences are sent.
+- Steam: SDL_GAMECONTROLLER_IGNORE_DEVICES and _EXCEPT are honoured, so a Deck's own controls do not arrive twice beside Steam's virtual pad. In a game Steam did not start, that virtual pad is used only when no real one can be opened.
+- Nodes that are no pad are told apart by sysfs and never opened (closing one can take the kernel tens of ms).
+- `in_gamepad` (1, archived) turns it off. in_generic.c is unchanged. The weapon override of Mouse 1/2 (`CSQC_WeaponMouse`) also covers the right and left trigger, on Windows too.
+
+**Verified.** The file itself, linked into a small static harness, against uinput devices in a VM running Linux 6.18: 52 of 52 checks (Xbox, DualSense, Deck with new and old grip codes, every button and axis, hot plug, unplug while held, focus loss, queue overflow, the Steam copy and both ignore lists, keyboard/mouse/flight stick left alone); 0.9 us a frame idle. In the client with simulated devices (GL and Vulkan, 0.2.9 as control): walks, turns, jumps, releases on unplug; two journals pass hidcheck and name the pad. The Windows client, server and plugins build.
+
+**Residuals.** Not run on a Steam Deck or with a physical pad. No rumble (nothing in the game asks for it). Devices that only call themselves joysticks (flight sticks, very old pads) are ignored, as with XInput.
+
+## Patch 2687 — On-screen keyboards and touch on Wayland; a name only for lobbies (client engine + menu)
+
+**Problem.** A player on a Steam Deck in desktop mode could not type: the first launch asked for a name, even to play offline, and no keyboard opened. KWin raises its on-screen keyboard only after a touch and only for a window that enables zwp_text_input_v3; the engine did not, and a window without wl_touch gets nothing at all from a touch. Virtual keyboards with their own keymap (wtype, wvkbd, squeekboard) were read through the evdev scancode table, so their letters became other keys, the first one Escape (P1642 backlog).
+
+**Change.** gl_vidwayland.c: zwp_text_input_v3 is enabled while a text field is drawn (vid.ime_allow, or the new vid.textfield from the QC builtin textfield_active(pos, size) in menu and CSQC) and disabled after it; committed text arrives as characters without a key, so it cannot run a bind, and is dropped when no field is open. wl_touch: the first finger is the menus' mouse; while the game has the mouse, touches do nothing. A keymap that moves most of Escape, BackSpace, Return, space and Left is keyed by keysym; a release repeats its press's key. No crash without libxkbcommon's state. X11's XIM is unchanged. Menu: sui_text_input reports its box, the name gate runs only for a launch that will ask for a lobby, and the ray tracing row says the GPU or driver lacks support.
+
+**Verified.** Linux engine and all three VMs built without new warnings; the changed shared files compile for win64. KWin 6.8.4 with Plasma Keyboard in a sandbox, tapped through a virtual touchscreen, 0.2.9 as control: before, a tap did nothing; after, the field took focus, the keyboard opened, and letters, Backspace, space and Shift arrived, windowed and full screen, with real keys beside them. Enter behaves as a real Enter key does in both. In a map: chat opened the keyboard, sent the line and closed it; a touch in play pressed nothing, a click did. labwc with wtype: "surfer Bob 7!", BackSpace, Left, Home and End exact; 0.2.9 typed none of it. Offline terms, and online terms with Play online off, start surf_beginner without a name; online still asks. Not run on a Steam Deck, in Game Mode, or with Steam's own keyboard.
+
+**Ray tracing on AMD (no change).** The Vulkan material rays gate has no vendor check: Mesa 25.2.7 RADV on a null device passes it as Van Gogh (the Deck) and fails it as Navi 10. The 0.2.9 client built and bound its rays on lavapipe without errors. No picture from an AMD card yet.
+
+## Patch 2685 — The engine of 0.2.9
+
+Patch 2667 and Patch 2665 on top of Patch 2683, with no other source change. The number is only the pin.
+
+## Patch 2667 — Launcher poses, skin filtering and smoke order; Trick Surf, Bomb Surf, preview and player chart (engine + game + site)
+
+**Problem.** Lex saw a pistol report and a cheer when firing a rocket, reversed TF2 smoke, inconsistent bob, square Quake particles and a shrinking preview with a square dunce cap. Trick Surf counted the start as 1 and disqualified ramp chatter. Bomb Surf's timing cue could lag or announce an unconfirmed hit, its aura could survive a renderer change incorrectly, and the knockout view could cut through geometry. The homepage had no online chart.
+
+**Change.** Give the robot a two-hand launcher and recoil; consume the pose but not the pistol sound. Mount the Quake pickup alias from either installed game and fix the two TF2 held meshes in bind pose. Style 3 is the centred Original from the viewer's TF2 files; keep 0/1/2. Use shared motion and round Quake particles. Point sample model skins by default (r_model_nearest; keep the player override). Keep the far-to-near order of each render queue batch instead of filling it backwards. No rocket physics or light offset change. Fix preview framing, cone and icon. Start Trick Surf at zero and allow matching named spine/top and same-ramp reentry under 500 ms without advancing the route. Use time-aligned Bomb Surf motion and confirmed contact audio, refresh target support on renderer changes and constrain the inset to the victim's side of obstructions. Aggregate fresh linked menu/lobby accounts and lobby-reported guest totals, not bots; sample anonymous totals every five minutes for the homepage's last 24 hours. No new identification of unlinked menu users.
+
+**Verified.** Linux engine and HL2 plugin built, all three VMs compiled without warnings. Isolated EGL practice showed all four carried launchers and the centred Original after the bind-pose fix. A live trace used the blend queue; 800 scrambled particles across two passes went from 1,600 misplaced draws to zero. Quake's explosion was 8 units back along the shot. Synthetic route and QC timing, feedback, capability and camera checks, cap geometry/projection checks, social, heartbeat, chart and site tests passed. No claim of physical GPU or Windows parity, audible playback, a full lobby, real 300 ms jitter, GL/Vulkan swaps, operator map label coverage, or browser/live service verification. See lextest.md.
+
+## Patch 2665 — Battle/Bomb Surf: third-person poses, glass, solo blast camera and hitboxes (client QC only)
+
+**Problem.** The ball stayed high on duck. The steepest surf faces lost the reach and the planted boot. A world bat drew over the spawn window, a solo explosion could leave the first-person bat up, and the hitbox legend obscured the view.
+
+**Change.** RM_SwingGrip lowers the hull-relative ball target with the crouch. RM_Ramp admits the mover's 0.1 normal Z and finds an uncached remote face with a shallow box just inside the hull rim; the old centre ray could end above the surface. Correct the box end to the actual plane before solving the hand and boot. A movement contact is still required. Solid world bats use fill_opaque before glass, not the empty polygon shader (fill_trans); viewmodels, fades and glow masks keep their paths. A local Bomb Surf launch with nobody to spectate no longer needs wall crashes or joke screens. Leave the held camera when the knockout clears. Remove only the hitbox legend and verdict text, keeping the server events, debug console and 3D shapes. No movement, combat, server or engine changes.
+
+**Verified.** Isolated Linux 0.2.6 client, Greatriver. Solo bombpitch with jokes and wall crashes off: old view kept the bat; new view showed the launch and retired at warm-up respawn (3 s). Matched bot through the spawn pane: the bat took the glass tint; hitboxes drew boxes and capsules without text. Test-only CSQC sampling of the solved bones: standing wrist Z 10.5, ducked 0.9 instead of 10.5. Both soles met the plane in 280 settled poses through 45 degrees, already correct in the original angle sweep. All 32 local/remote ramp cases at 48, 72, 82 and 84 degrees reached with the near palm and boot (old: 20 of 32); 86 degrees and no-slide controls did not. Also traced the actual Greatriver face (normal Z 0.11845) and saw a full brace on a live slide. No claim about every moving transition or renderer. Zero compiler warnings, qcframes and qcprec clean.
+
+## Patch 2683 — The engine of 0.2.8
+
+Patch 2398 on top of Patch 2681, with no other source change. The number is only the pin: it tells this build from the Patch 2681 one.
+
+## Patch 2398 — Two quit crashes; the admin Review tab and its token (client, menu and client QC)
+
+**Problem.** Quitting sometimes ended in SIGSEGV: `Sys_LockConditional` from `COM_WorkerThread`. At quit R_ShutdownRenderer's filesystem flush recreates the loader threads, and their conditions were destroyed moments later while a late thread was still starting. A second quit crash shows in headless rigs: EGL_UnloadLibrary unmapped Mesa while an llvmpipe thread still ran. Separately, Lex (17 Dec) asked to work the anti-cheat review queue from inside the game, and `uri_get` cannot send a credential that QC must not see.
+
+**Change.**
+- `COM_DestroyWorkerThread` waits until every created thread has been joined; `com_workerstopping` makes `COM_WorkerUnlock` create none from then on. A loader that died on an error holds it for 2 s at most. The conditions are never freed, and the switch of main-thread work to inline happens under its lock, so a late post is queued rather than lost.
+- `EGL_UnloadLibrary` only forgets its handles; the libraries stay mapped.
+- `ui_review_token <token>` / `""` is a command, never a cvar: refused for server, CSQC and other insecure lines, prints only set or not set. The token sits in a static buffer and in FS_ROOT's `review_token` (0600 on Linux), outside every game path. `ui_review_origin` (NOTFROMSERVER, default https://play.proto.bar; http only to loopback).
+- `ui_review_id`, `_map`, `_start` and `_sha` name the copy the tab is opening. They are engine settings (NOTFROMSERVER), so only the player's own menu sets them.
+- Menu-only builtin `uri_review(path, id, mime, data)`: that origin + a `/admin/api/game/` path with `Authorization: Bearer <token>`, sent only to the original address, never after a redirect, and wiped at close.
+- A typed console line that holds a review token or sets a private cvar runs as a command or not at all: never chat, echoed as `<value hidden>`, not kept in conhistory.txt. Crash records leave typed lines out (they echo in blue since P1644). A server or its game code can't make an alias named like a private cvar.
+- Menu `m_review.qc`: a REVIEW tab while a token is set. It lists the queue with its reasons and marker times, downloads one copy, checks it against the server's sha256, opens its map locally paused at the marker (cl_watch.qc `Watch_ReviewPending`), and sends Approve or Reject after a mouse confirm with the listed filing stamp and digest. None of it runs on a remote server or a demo. A request with no answer is given up after 30 s (a download after 240).
+- surfd's half (`/admin/api/game/*`, the website's token card) has been live since 16 Dec.
+
+**Verified.** Headless rigs with synthetic runs only, on top of patch-2681 (the loader-thread harness on patch-2672).
+- Loader threads: the code of common.c in a harness with a start delay of up to 12 ms: patch-2663 crashed in 60 of 60 quits; this in 0 of 100, and 0 of 100 in each of seven other arms (no delay, work after the destroy, relock, another thread's posts), and 0 of 160 under ASan.
+- Client quits (llvmpipe): the released 0.2.7 Linux client ended in SIGSEGV 27 of 27 times, all but two of them in the EGL unload; this 0 of 40, from the menu and from a map.
+- Review tab against a loopback copy of today's live surfd code: test menu 33/33, shipping menu 19/19 (console and ui_key lines can't download, open or decide). A server that never answers: 13/13, the tab is usable again after 30 s. The token is in no client log, console history or server log.
+- Private settings: the server and client arms pass; game code can't set the four `ui_review_*` settings, the player can. Typed-line and crash-record filters: unit arms pass, and lines typed with a real key layout in a client on a map behave (a leading space still means chat).
+- Windows client under Wine: 13 quits from the menu and a map with exit code 0, the token is kept across restarts.
+- fteqcc 0 new warnings; qwprogs unchanged.
+
+**Residuals.** Not run on real Windows. A thread posting work without pause during quit still holds it up, as before.
+
+## Patch 2681 — No compile stalls on a map's first visit in Vulkan
+
+**Problem.** The first visit to bhop_canals in Vulkan still compiled one shader pipeline in the middle of play. Fading props were prepared without fog, because fog was counted as an extra texture, so the first fogged fade in water had to be built on the spot. Changing `r_dither` also rebuilt every world shader, although only the last brightness pass reads it.
+
+**Change.** Prepare the fogged fade of every plain prop, for the main view and for water. The scene brightness pass now has one fixed program with dither and one without, instead of a program that depends on the setting. Vulkan only.
+
+**Verified.** bhop_canals 143-152 s in Linux Vulkan (RTX 2080 SUPER, 4x MSAA) with empty engine and driver caches, one run each: compiles during play 1 (16.8 ms) -> 0. From a dither switch through that stretch: 101 -> 56; the ones checked among the rest belong to the other scene picture format, which is not prepared ahead. Seven surf_beginner pictures with dither on and off at two gamma levels differ from the previous build only as much as two pictures of the same build do. Frame times were not recorded for this build. Eight Vulkan unit tests pass. Win64 client cross-built, not run.
+
+## Patch 2680 — An even grain across the Christmas snow
+
+**Problem.** After Patch 2678 the snow was sharp underfoot and sharp far away, with a soft band between: the 0.1875-unit crystals had faded before the 0.75-unit grain was strong enough to replace them.
+
+**Change.** Raise the 0.75-unit grain from 0.065 to 0.115 as the projected pixel footprint grows from 0.05 to 0.2 units, in all six copies of `snow_detail`. The noise value was already computed there: no new lookup, texture or pass.
+
+**Verified.** Fine contrast per 40-pixel row, floor at pitch 23 and 8 on surf_beginner, 1080p: P2633 0.18-1.00%, P2678 0.53-0.97%, now 0.70-0.97%, the same in Linux GL and Vulkan. Offline against 16x supersampling the error stays at or under what the close-up snow already has (0.07%). EGL footprint sweep and nine Vulkan programs pass. Not measured: frame time. In motion and on Windows it still needs a human look.
+
+## Patch 2679 — One generated Christmas snow for every map (client QC and packaging only)
+
+**Problem.** Falling snow already came from live upward traces, but the client and the player package still carried an older path for a few maps: baked sky masks, hand-placed props, mist, ice, weather and their sounds. It was used on a handful of maps and only at Christmas.
+
+**Change.** Keep only the rolling mask (`r_snow_indoor 1` still means unmasked). Remove the baked mask lookup, the old flake model fallback, the per-map winter prop lists, `cl_weather.qc` and the snow footstep kind that needed them. The release no longer ships those files and its deny list and `test_shipguard.py` refuse them. The generated decorations at start and stage zones stay. No engine or shader source changed.
+
+**Verified.** surf_frost on Linux, OpenGL and Vulkan, beside the released 0.2.7: the same open cells under open sky, at a roof edge and in the roofed start room (3594, 1991, 2600), and matching pictures. Snow off, snow indoors, out of season, deep snow and a renderer switch each behave. Without `ftesurf_snow2.glsl` OpenGL draws no snow and Vulkan uses its built-in copy. Against 0.2.7 the player files shrink by 8.6 MB. Not run on Windows, nor on the other maps that had a baked mask.
+
+## Patch 2669 — Light a map's props while it loads, and faster animation on the CPU
+
+**Problem.** On dense Source maps, groups of props sent as normal entities were lit the first time they came into view: 7 to 15 ms frames at the same places on every run (bhop_canals 32, 57 and 100 s). Animated models moved their vertices one number at a time on the CPU.
+
+**Change.** `r_srclight_warm` (default 1): on maps with 128 or more lights, take the exact lighting sample of every such prop at the end of loading, up to 1536 props and about 150 ms. The HL2 plugin keeps 2048 exact samples instead of 128 there (+690 KiB). A sample is reused only for the identical point and flags; anything else is computed as before. `r_pose_simd` (default 1): SSE2 for the CPU mesh builder and Vulkan's animated shadow casters, with byte-identical output. Client only. Engine and plugin ship together; either one alone just skips the warm-up.
+
+**Verified.** bhop_canals replay on Linux (RTX 2080 SUPER, 360 fps cap), the three hitch spots and an animation stretch, both settings together, four runs off and three on in OpenGL, three and three in Vulkan, in balanced order, on the same code over Patch 2663. Median worst frame at the three spots: OpenGL 12.1/7.9/9.4 -> 9.1/5.3/6.1 ms, Vulkan 9.5/7.7/7.7 -> 5.6/4.6/5.1 ms. 0.1% low 107 -> 124 and 130 -> 140 fps, average 308 -> 325 and 341 -> 350. Main-thread instructions in the 32 s OpenGL frame, three runs off and four on: 82-104 -> 54-59 million. One OpenGL run with it on, and one earlier, still had a longer frame there, 15.4 and 27.5 ms; the four later runs did not repeat it, cause unknown. Warm-up: canals 64-111 ms, surf_mesa_revo 11 ms, surf_undergrowth 0. `hl2_lt_srcmemo 2` recomputed the reused lights: 0 differed. Pictures on and off differ only in an animated character, less than two runs with the same settings. Pose kernels byte-identical to the old code; GCC and Clang ASan/UBSan. Win64 client and HL2 plugin cross-built, not run.
+
+## Patch 2678 — Finer Christmas floor snow and a smoother fade
+
+**Problem.** The snow still looked soft underfoot, with a visible change in grain looking along a floor. It is procedural, not a mipmapped albedo image.
+
+**Change.** Keep the large drifts. Add 0.5625-unit relief and 0.1875-unit powder to floors and deep snow. Mix four corners together, scatter the crystals using the unfiltered slope and fade each band over its projected pixel footprint. Take derivatives before cutout discards. No new textures, passes or changes to the footprint data.
+
+**Verified.** Linux GL/Vulkan, normal and deep snow at four pitches; snow-off control crops unchanged. EGL sweep: largest step 1/255 per 1/256 octave. Two 1080p test pairs per API: close-up mean frame cost rose 0.01–0.05 ms. Nine Vulkan programs validated. Win64 client and HL2 cross-built, not run. Motion at speed still needs a human check.
+
+## Patch 2677 — Select the mounted avatar without a helper config
+
+**Problem.** `quake on` depended on a helper config in the player package. The KSF demo shortcuts referenced sample clips not included in the game. Voice artwork was filed with thumbnails, and successful ramp wear downloads left a duplicate temporary file.
+
+**Change.** In the same local-only command buffer, mount `quake-player`, then archive `cl_ragdoll_player 1`. The disable branch, Ragman default and mounted-content checks are unchanged. Pair this with the game package that omits both configs and seeds the voice PNGs under `gfx/icons`. New wear bakes choose the smaller lossless PNG. The client publishes validated geometry by rename instead of writing a second copy. No protocol or replay changes.
+
+**Verified.** Linux build, Windows cross-build and isolated Linux command test without either config: Ragman, on, off, bare toggle, Ragman produced 2, 1, 2, 1, 2. The package check rejects the previous executable and accepts the rebuilt client. Both 0.2.7 archives have the same 1,522 game paths. All twelve voice PNGs matched the previous hashes. Re-encoding all 26 masks kept every RGBA byte and saved 708,473 bytes in the measurement. Real mounted content, native Windows and the next packaged release are separate checks.
+
+## Patch 2676 — Crouched Surf steering and replay viewing copies
+
+**Problem.** Momentum reduces airborne crouch input, including on press and release. The 30-unit projected speed cap does not hide full input when steering against existing velocity. Reclassifying friction after the last half-step of gravity also shifted its airborne boundaries. Replay downloads included much more than the viewer needs.
+
+**Change.** Use mover 24 for ordinary Surf. Keep the ground probe, carry dry-flight friction and scale crouch input rather than velocity. Keep the historical pins for other modes, including Battle, Bomb and Trick Surf. Preserve standardized jumping and world-first collision ties on unlinked maps. Advertise client support and require it to play on mover 24. Exact saves still require the original mover. Pair with the matching HUD and readers. TAS steering models the cropped input and carried friction in steady flight; on airborne posture transitions it keeps the authored heading. Native replay downloads now give viewers directions, poses, events and corrected slow playback timing, not the original command stream. Local cameras can still be recovered. Viewing copies cannot replace original recordings for analysis.
+
+**Verified.** Paired movement probes on two maps, airborne press and release, self-test and determinism controls, old-client refusal, original and projected replay playback and seeking on Linux. Windows cross-build only. Update the client and recording readers before enabling new Surf servers. No change to the QC build number.
+
+## Patch 2675 — Switch renderers from Graphics
+
+**Problem.** Changing the renderer needed console commands. The saved preference alone cannot tell a panel which backend actually started, and the protected renderer setting can also take a driver path.
+
+**Change.** A named MENU/CSQC builtin reads the actual renderer and pending choice. The only writes are fixed `gl` and `vk` values on the existing video latch. A separate action queues `vid_restart` outside the VM callback. CSQC can act only on a real mouse press or a local console command. The Linux `WOS_VULKAN=1` override still wins. No protocol change.
+
+**Verified.** Linux and Windows x64 clients built. All three QC programs compiled without warnings. Settings clicks on Linux selected OpenGL while Vulkan stayed active, cancelled it, then restarted into OpenGL and back into Vulkan. In a map, hud_gfx clicks made the same round trip. Checked both driver logs and images of the active renderer label. Initial cold restart exceeded the short test timeout and an early screenshot was black; waiting for rendered frames produced two good GL images and a good Vulkan return. Windows runtime remains untested.
+
+## Patch 2674 — Hardware ray queries for Source reflections and water on Vulkan
+
+**Problem.** P2664 ran on OpenGL. Vulkan's optional shadow acceleration structure neither traced material rays nor identified the hit texture and lightmap. A reflection could not use that path to recover geometry outside the view.
+
+**Change.** `r_raytrace 1` enables nearest-hit fragment queries on supported Vulkan devices, `2` allows a second reflection off glossy geometry. Default `0` and strength zero keep stock materials. `r_raytrace_vk` is read-only device support, not evidence of an active map. `r_raytrace_vk_debug 1` colours reflection hits red and transmission hits green before material weighting. `vk_khr_ray_query 0` disables queries at device creation. No vendor SDK. The OpenGL lighting and temporal controls are not Vulkan modes.
+
+Build a separate static world BLAS/TLAS and matching primitive records after lightmaps exist. Delay first use past submission of the build. Invalidate on map, shader or batch changes, retire on the frame queue and refresh image descriptors behind the frame fence. Ten embedded variants keep the original VMT arguments, masks, Source sun and depth sample types. Water uses the captured colour only where interpolated depth agrees with the refracted hit. Fix the sampled-only depth copy's layout (01210). Misses retain the original environment or water fallback.
+
+Limits: world brushes and displacements, not entities or props. Hit colour approximates base, terrain blend and baked light, not the full shader or alpha test. The 96-image table drops extra layers and unrepresented bases stop rays without a replacement. Over 524288 triangles or unsupported hardware keeps normal materials. No denoiser or performance claim.
+
+**Verified.** Linux clean build, `python tools/test_vk_material_rays.py` (10 variant/control pairs) and actual RTX 2080 SUPER Vulkan captures. 136413 triangles, 12 images, 19.6 MiB scene. Both push descriptors with 4x MSAA and regular descriptors without MSAA showed both hit colours and different second-bounce pixels. Off restored identical RGB. Disabled-device control stayed identical even in debug. Shader reload restored the same image; switching levels built a new 65374-triangle scene. Khronos validation reported no VUID in the corrected runs. See `cfg/test/p2674-rays.cfg` in the paired game. Windows, other drivers and motion judgement not verified.
+
+
+## Patch 2672 — Compare DLSS NR and prepare a personal Windows install
+
+**Problem.** Players had to change settings to compare images, and a browser download alone does not provide FTE's companion.
+
+**Change.** Hold +dlss_compare to show the input to NR. The model keeps running to preserve history; SR settings and intensity do not change. Two keys can hold it, release restores the enhanced image. Ask NGX for both extension count and array in the same call. The Windows setup helper confirms the download, verifies pinned hashes and NVIDIA runtime signatures, builds and probes a missing companion locally and does not replace different files. The optional Windows CI check is manual, requires explicit SDK authorization, and publishes no artifacts. No vendor files in the source tree.
+
+**Verified.** Linux and Windows clients built, three QC programs compiled without warnings. The Linux SR SDK returned the required instance extension in one call. Menu clicks added and cleared a J binding, the tooltip changed to Hold J, B stayed bound. Observed that menu bindings run at the restricted client level; the comparison command accepts that level but not server commands. Diagnostic Vulkan colour checks switched from NR to SR, stayed there on releasing one of two holds, restored NR on releasing both, and showed the real failure status when NR failed. Offline PowerShell tests covered hash refusal, first install, merge and rollback. Mocked SR setup checked preview, cancellation, signature rejection and repeat install. No hosted run, Windows setup, MSVC link or model execution here.
+
+## Patch 2671 — Correct DLSS NR colour, jitter and feature lifetime
+
+**Problem.** Unbounded colour, missing guide jitter, duplicate same-size handles and incomplete outputs could break NR. Exposure sampling followed the input flags instead of the returned FP16 format.
+
+**Change.** Companion ABI 4 passes render-pixel jitter. Prepare a bounded SDR proxy, apply the NR change to the original scene before bloom, retain highlight energy, handle allocation failures and synchronize future writes. Keep NR history separate from feature creation. Older companions still work for SR via ABI 2.
+
+**Verified.** Both shaders built and validated; SDK helper test with jitter and zero jitter, Windows companion objects with and without NR, Linux ABI probes. Diagnostic GPU test initially caught a black frame despite Active; corrected the second texture binding. Native, TAA, SR, 1.25 highlight with DLAA and forced NR failure matched expected colours within two codes for over 95% of pixels. One NR handle across mode changes, zero at shutdown.
+
+## Patch 2670 — Get DLSS files in Graphics
+
+**Problem.** The file names did not tell players where to get the right runtimes.
+
+**Change.** A MENU-only builtin knows three fixed HTTPS destinations, not arbitrary URLs. The Graphics page links the companion guide, platform SR runtime and Windows NR archive. Downloads need a second click. A real press and release gates desktop browser requests.
+
+**Verified.** Confirmed the three -nobrowse URLs in order through menu clicks. Checked response signatures and Linux/Windows binary destinations. Real desktop handoff untested.
+
+## Patch 2668 — Optional Vulkan DLSS 5 Neural Rendering and vendor colours
+
+**Problem.** P2655 only invoked Super Resolution; dropping in a Neural Rendering runtime could not add a pass.
+
+**Change.** Separate SR/NR discovery, extension requirements, lifetimes and read-only renderer statuses. vk_dlss_nr 0 (default), 1 Subtle, 2 Medium, 3 Full; native or resolved scene with original depth and camera motion before the HUD. The Graphics panels show green NVIDIA and red AMD labels. No bundled SDK or runtime.
+
+**Verified.** Menu clicks 0/1/2/3/0 with stable SR, Reflex, MSAA and scale. Diagnostic Vulkan pass preserved HUD and SR on NR failure. Still experimental: actual NVIDIA output, Windows setup, moving objects and performance need a supported card. No individual object vectors or native Linux NR runtime.
+
+## Patch 2664 — OpenGL rays replace the reflection in the Source material (client + hl2 plugin + menu)
+
+**Problem.** A floor could show both the map's cubemap and another reflection. Turning up the strength made even rock and snow look like mirrors.
+
+**Cause.** The old pass blended a ray into finished scene colour. At that point there was no way to recover the original contribution of the VMT's mask, cubemap, or a water capture, and even a surface with no reflective finish got a share.
+
+**Change.** Build a GL variant only for a drawing material that needs it. Feed the traced colour into the environment lookup before the VMT's normal mask, tint, contrast and saturation. A miss, unavailable atlas, first build frame or failed variant keeps the ordinary lookup. `r_raytrace_strength` now scales the traced light (1 default, 0 restores the old sources), not the whole surface. The full-screen pass keeps lighting, contact and grading but no reflection. Extra's second bounce requires a reflective finish. Rays see the static world, including seamless base projections and WorldVertexTransition blends, not actors or props. The ordinary draws still handle portals, captures and the viewmodel.
+
+Live water traces the reflection and the transmitted ray separately. Use the latter's path length for absorption and, where the depth agrees at its projected hit, the capture's shading. Interpolate window depth on a slope; one nearest texel gave alternating stripes on the floor. The usual screen, planar, refraction or cubemap result serves misses. Cheap opaque water stays opaque. Captures still cost their normal renders. No Vulkan, protocol or server change.
+
+**Speed.** Build the static tree using eight bins per axis and the surface area of each group instead of halving in mesh order when the widest axis is a bad split. This moves work to the initial build. Skip rays whose material mask guarantees zero reflection and avoid uploading an unchanged camera block between passes. Fast keeps On's full-resolution reflections and transmission but skips the separate contact and lamp pass. On and Extra keep their lighting. The menu smoke checks that leaving Fast restores it.
+
+The old tree interleaved boxes with eight texels per triangle. Pack the boxes together in preorder, then the positions and edges, then the remaining five shading texels per triangle. This improves locality without reducing precision, changing traversal order or adding a sampler. A finite ray towards a local light can stop at its first blocker. Keep nearest hits for the sun, contact falloff, reflections, transmission and indirect light. Reaching the walk limit still does not prove visibility.
+
+**Optional temporal sampling.** Desktop GL 4.3, `r_raytrace_temporal 0` (default) keeps the full path. `1` refreshes half the tiles per stable frame, `2` a quarter. Only eligible world lightmapped, transition and water draws participate. Motion raises the refresh rate. Above `r_raytrace_motion` world units/frame (8 by default), switch back to the ordinary shader: too few rays agree to cover the history cost. Zero disables this speed check, not cut detection. Debug still draws fresh rays red. Project the actual surface into the previous jittered camera, rejecting missing stamps, different ray types, depth or direction disagreement. Refresh after at most three skipped frames. On refresh, bound the old colour contribution and always take the new path length. No sampling of prior scene colour, no reduction in the resolution of the game, capture textures, contact shadows or transport. Two SSBOs cost 80 bytes per rendered pixel total (158 MiB at 1080p); unsupported drivers, oversized views, allocation failure and failed temporal permutations fall back to full tracing. An 8x8 refresh pattern can show on moving reflections. `r_raytrace_cone` sets the maximum angular error in degrees (0.35), `r_raytrace_history` the blend weight on refresh (0.35); zero weight alone still skips rays. `r_raytrace_temporal_debug 1` shows fresh red/reused green before material shading. Session-only controls.
+
+**Checked.** Linux full build, four tools/test_raytrace_*.py checks including synthetic EGL hit/miss colours, transmission, terrain, slope, occlusion, coplanar ties, sky, strict shadow endpoints and walk exhaustion. Temporal tests cover GL allocation and reset, camera cuts and gaps, both 8x8 tile schedules, both ray layers, diagonal reprojection, stale stamps, strength changes, isolation of the cheap water leg, depth/direction/side/bounds rejection and refreshed colour. OpenGL on the 2080 SUPER: on surf_spectra the panels changed, the matte centre did not; disabling the cubemap pass stopped that change. On surf_boreas both water debug legs changed; screen and full traced reflection were within 4/255 in the fixed water crop. The two captures still differ under water. Strength zero and switching off restored the reference, including after water mode changes. Also exercised Extra and ahop_coast. A separate flat world-face test on those three maps (30,000 rays each, no displacement subdivision) found 70–74% fewer candidate triangles, no different first-hit distances. This counts work, not FPS.
+
+Compared with the eight-bin tree before packing and early shadow exits, a paused 1280x720 OpenGL view of surf_boreas took 18.46 to 17.33 ms per frame on Fast, 24.47 to 23.09 on On (two equal intervals) and 48.68 to 46.24 on Extra. Maximum channel difference 4/255. On surf_spectra only a HUD number changed, but the timing differences changed sign when reversing the test order. Short fixed views on one 2080 SUPER, not a general gameplay speedup.
+
+With packing enabled, two more paused Fast comparisons on the same hardware and water view gave 17.12–17.47 ms with temporal off, 16.68–16.70 at half refresh and 15.05–15.20 at quarter refresh. At quarter, 111–116 pixels out of 921600 differed by more than 4/255 on any channel (one or two exceeded 16/255). Disabling restored an identical image. Also checked strength changes, a camera cut and moving forward. The moving camera reached different positions after equal frame counts; do not use those runs as a speed comparison. Fast movement with the cutoff looked much like full tracing in cost. No Windows or VR test.
+
+## Patch 2663 — Outside text, downloads, replies and commands are checked (client and server)
+
+**Problem.** The client and the server took several kinds of input from the network, from maps and from game code on trust: message and reply lengths, file names, text that ends up in a command, and settings.
+
+**Change.** One set of fixes, each in its own commit under its own number (P1963-P2077).
+
+- Text and commands: text from outside enters a command only as one checked argument (Cmd_OutsideTextSafe, Cbuf_AddOutsideArg). A console link types into the input line only if the engine made it (Cmd_LinkTag). Commands that write files, send rcon or edit the input line ignore lines from a server or csprogs. A cvar marked CVAR_NOUNSAFEEXPAND is not read for them, and not by a shader either.
+- Downloads and HTTP: a server-started download saves only data, in the download area. Replies, cookies, redirects and decoded sizes are bounded; a download begun on https stays there. Clean-up closes only what it opened. uri_get reports a 404 from a host a redirect named as 502.
+- Client sockets: packet lengths are checked before reading; a close during packet handling waits until the packet is done.
+- Buffers and commands: text expansion ($name) and about twenty console commands stop at the end of their buffers; commands nested more than 8 deep are refused, and a server's or csprogs' lines are dropped after 20000 in one frame. Commands that remove demos, open QTV links, write a map's cubemaps, start a recorded map or quit ignore lines from a server or csprogs. Player names in say and tell matching, key numbers, model names and default file extensions keep to their buffers.
+- Loader threads: waiting for all loading to finish asks the loaders for an answer while their jobs are still queued. It used to ask only once the queue was empty, and slept for good if the last jobs had nothing to report. fs_hash ignores lines from a server or csprogs; lowering worker_count sets the stop flag under the loaders' lock. A sound whose name starts with * reports its failure like any other.
+- Local games: a server or csprogs can change the map of a game that runs on this machine, but not start one (map and its variants, mapcluster), and can't run pm_dettest. Recording names stay inside their buffer.
+- Folders: a folder with * or ? in its name is no longer searched (Linux); searching one never ended. Saves and written game files don't create one. Saves refuse such names; unsavegame is the local user's.
+- r_waterinfo works on maps whose loader keeps no submodel table (Source, Quake 2/3).
+- QC debugger: a breakpoint on a builtin function is refused; breakpoint, watchpoint and profile_ssqc are the local user's.
+- Server list and other protocols: only replies that were asked for are taken, inside their fields. Quake II and III servers need cl_q2q3_enable 1.
+- Maps and particles: a map's worldspawn sets only how sky fog and liquids are drawn; particle files are read as data.
+- Server: a connection's work, log lines, queued downloads and voice have limits; an oversized broadcast message is dropped instead of ending the server.
+
+**Behaviour that differs.** cl_q2q3_enable 0 and cl_q2e_enable 0 by default. Graphics presets, DTLS settings, saved download addresses and master servers change only from the player's own console or menu. A custom bind made in the Controls menu does not expand private macros.
+
+**Verified.** Each fix has a test that fails on patch-2658 and passes here; both builds; the World of Surf menu, downloads, joins and recordings with the paired game code.
+
+**Residuals.** Lines about unknown senders share one log allowance.
+
 ## Patch 2662 — Bomb Surf: you must be looking at the bomb when you click (game only)
 
 **Problem.** Lex, 23 Dec: a swing should only meet the bomb if you look into the half circle it comes from at the start of the swing. "Currently you can look away and swing, it's a bit too easy."

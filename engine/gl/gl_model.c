@@ -1098,6 +1098,14 @@ model_t *Mod_FindName (const char *name)
 {
 	int		i;
 	model_t	*mod;
+	char	cut[sizeof(mod->publicname)];
+
+	if (strlen(name) >= sizeof(cut))
+	{	//no file has such a name: a cut one is reported as missing like any other.
+		Con_Printf(CON_WARNING"model name is too long: %.100s...\n", name);
+		Q_strncpyz(cut, name, sizeof(cut));
+		name = cut;
+	}
 	
 //	if (!name[0])
 //		Sys_Error ("Mod_ForName: NULL name");
@@ -1125,14 +1133,6 @@ model_t *Mod_FindName (const char *name)
 				Sys_UnlockMutex(com_resourcemutex);
 #endif
 				Sys_Error ("mod_numknown == MAX_MOD_KNOWN");
-				return NULL;
-			}
-			if (strlen(name) >= sizeof(mod->publicname))
-			{
-#ifdef LOADERTHREAD
-				Sys_UnlockMutex(com_resourcemutex);
-#endif
-				Sys_Error ("model name is too long: %s", name);
 				return NULL;
 			}
 			memset(mod, 0, sizeof(model_t));	//clear the old model as the renderers use the same globals
@@ -1551,7 +1551,7 @@ static void Mod_LoadModelWorker (void *ctx, void *data, size_t a, size_t b)
 
 	//clear out any old state.
 	memset(&mod->loadstate+1, 0, sizeof(*mod) - (qintptr_t)(&((model_t*)NULL)->loadstate+1));
-	mod->engineflags &= ~(MDLF_SOURCEPITCH|MDLF_SOURCEBSP|MDLF_SOURCEHDR|MDLF_SOURCEHASHDR|MDLF_GOLDSRCBSP);	//FTESurf Patch 1027: engineflags sits before loadstate; a reload may not be Source (Patch 1764: or HDR)
+	mod->engineflags &= ~(MDLF_SOURCEPITCH|MDLF_SOURCEBSP|MDLF_SOURCEHDR|MDLF_SOURCEHASHDR|MDLF_SOURCEWIDEMEMO|MDLF_GOLDSRCBSP);	//FTESurf Patch 1027: engineflags sits before loadstate; a reload may not be Source (Patch 1764: or HDR)
 
 	if (!*mod->publicname)
 	{
@@ -2217,7 +2217,7 @@ static void Mod_FinishTexture(model_t *mod, texture_t *tx, const char *loadname,
 		//find the *
 		if (!*gl_shadeq1_name.string || !strcmp(gl_shadeq1_name.string, "*"))
 			;
-		else if (!(star = strchr(gl_shadeq1_name.string, '*')) || (strlen(gl_shadeq1_name.string)+strlen(tx->name)+1>=sizeof(altname)))	//it's got to fit.
+		else if (!(star = strchr(gl_shadeq1_name.string, '*')) || (strlen(gl_shadeq1_name.string)+strlen(shadername)+1>=sizeof(altname)))	//it's got to fit.
 			shadername = gl_shadeq1_name.string;
 		else
 		{

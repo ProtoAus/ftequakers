@@ -1801,6 +1801,12 @@ void SV_MVD_SendInitialGamestate(mvddest_t *dest)
 
 		SV_SendClientPrespawnInfo(&demo.recorder);
 		SV_MVD_WriteReliables(false);
+		DestFlush(true);	//the csprogs alone can be larger than the cache
+		if (!sv.mvdrecording)
+		{	//a write failed and that ended the recording: the recorder is empty now
+			singledest = NULL;
+			return;
+		}
 	}
 
 // send current status of all other players
@@ -1934,9 +1940,12 @@ char *SV_CleanName (unsigned char *name)
 	char *out = text;
 	const char *chartbl = SV_GenCleanTable();
 
+	if (!*name)
+		return "_";
+
 	*out = chartbl[*name++];
 
-	while (*name && out - text < sizeof(text))
+	while (*name && out - text < sizeof(text)-2)	//room for one more and the end
 		if (*out == '_' && chartbl[*name] == '_')
 			name++;
 		else *++out = chartbl[*name++];
@@ -2058,6 +2067,7 @@ void SV_MVD_Record_f (void)
 	if (!MVD_CheckSpace(Cmd_FromGamecode()))
 		return;
 
+	*newname = 0;	//a long suffix leaves no room for the name
 	Q_strncpyz(newname, va("%s%s", sv_demoPrefix.string, SV_CleanName(Cmd_Argv(1))),
 			sizeof(newname) - strlen(sv_demoSuffix.string) - 5);
 	Q_strncatz(newname, sv_demoSuffix.string, MAX_MVD_NAME);
@@ -2787,9 +2797,11 @@ char *SV_MVDTxTNum(char *buffer, int bufferlen, int num)
 
 void SV_MVDRemove_f (void)
 {
+	if (Cmd_IsInsecure() && !isDedicated)
+		return;	//the local user's files; a dedicated server's own progs may
 	char name[MAX_MVD_NAME], *ptr;
 	char path[MAX_OSPATH];
-	int i;
+	int i, j;
 	mvddest_t *active;
 
 	if (Cmd_Argc() != 2)
@@ -2809,7 +2821,7 @@ void SV_MVDRemove_f (void)
 
 		dir = Sys_listdemos(sv_demoDir.string, true, SORT_BY_DATE);
 		list = dir->files;
-		for (i = 0;i < dir->numfiles; list++)
+		for (i = 0, j = 0; j < dir->numfiles; j++, list++)
 		{
 			if (strstr(list->name, ptr))
 			{
@@ -2863,6 +2875,8 @@ void SV_MVDRemove_f (void)
 
 void SV_MVDRemoveNum_f (void)
 {
+	if (Cmd_IsInsecure() && !isDedicated)
+		return;	//the local user's files; a dedicated server's own progs may
 	int		num;
 	char namebuf[MAX_QPATH];
 	char	*val, *name;
@@ -2905,6 +2919,8 @@ void SV_MVDRemoveNum_f (void)
 
 void SV_MVDInfoAdd_f (void)
 {
+	if (Cmd_IsInsecure() && !isDedicated)
+		return;	//the local user's files; a dedicated server's own progs may
 	char namebuf[MAX_QPATH];
 	char *name, *args, path[MAX_OSPATH];
 	vfsfile_t *f;
@@ -2973,6 +2989,8 @@ void SV_MVDInfoAdd_f (void)
 
 void SV_MVDInfoRemove_f (void)
 {
+	if (Cmd_IsInsecure() && !isDedicated)
+		return;	//the local user's files; a dedicated server's own progs may
 	char namebuf[MAX_QPATH];
 	char *name, path[MAX_OSPATH];
 

@@ -1207,6 +1207,14 @@ void QCBUILTIN PF_SubConGetSet (pubprogfuncs_t *prinst, struct globalvars_s *pr_
 		//null if it doesn't exist
 		return;
 	}
+#ifdef CSQC_DAT
+	{
+		extern world_t csqc_world;
+		extern console_t *con_main;
+		if (con == con_main && prinst == csqc_world.progs)
+			value = NULL;	//FTESurf: the player's own console, csprogs may only read its state
+	}
+#endif
 	if (!strcmp(field, "title"))
 	{
 		RETURN_TSTRING(con->title);
@@ -1311,6 +1319,17 @@ void QCBUILTIN PF_SubConGetSet (pubprogfuncs_t *prinst, struct globalvars_s *pr_
 		}
 	}
 }
+/*FTESurf: a console csprogs prints to, draws or feeds input to (other than the player's own) is csprogs': only
+  CSQC_ConsoleLink handles links clicked there, never the engine's handler, which acts as the player.*/
+static void PF_SubConMarkCSQC(pubprogfuncs_t *prinst, console_t *con)
+{
+#ifdef CSQC_DAT
+	extern world_t csqc_world;
+	extern console_t *con_main;	/*console.c*/
+	if (con && con != con_main && prinst == csqc_world.progs)
+		con->flags |= CONF_FROMCSQC;
+#endif
+}
 void QCBUILTIN PF_SubConPrintf (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
 {
 	char outbuf[4096];
@@ -1323,6 +1342,7 @@ void QCBUILTIN PF_SubConPrintf (pubprogfuncs_t *prinst, struct globalvars_s *pr_
 		if (!con)
 			return;
 	}
+	PF_SubConMarkCSQC(prinst, con);
 	PF_sprintf_internal(prinst, pr_globals, fmt, 2, outbuf, sizeof(outbuf));
 	Con_PrintCon(con, outbuf, con->parseflags);
 }
@@ -1336,6 +1356,7 @@ void QCBUILTIN PF_SubConDraw (pubprogfuncs_t *prinst, struct globalvars_s *pr_gl
 	world_t *world = prinst->parms->user;
 	if (!con)
 		return;
+	PF_SubConMarkCSQC(prinst, con);
 
 	if (world->g.drawfontscale)
 	{
@@ -1356,6 +1377,7 @@ void QCBUILTIN PF_SubConInput (pubprogfuncs_t *prinst, struct globalvars_s *pr_g
 	G_FLOAT(OFS_RETURN) = 0;
 	if (!con)
 		return;
+	PF_SubConMarkCSQC(prinst, con);
 	/*FTESurf Patch 667: QC HAS NO KEYS FOR THE PLAYER'S OWN CONSOLE.  Only the
 	  mouse was kept off it; a key QC was handling could be handed to its
 	  input line (Enter runs that line as the player) and a release to its
@@ -2452,12 +2474,27 @@ static void QCBUILTIN PF_M_setkeybind(pubprogfuncs_t *prinst, struct globalvars_
 		PF_cl_setkeybind(prinst, pr_globals);
 }
 
+static void QCBUILTIN PF_M_video_renderer(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	G_FLOAT(OFS_RETURN) = R_MenuRenderer(G_FLOAT(OFS_PARM0), true);
+}
+
 // Local menu only. Share the six selectors and value limits with the in-game picker.
 static void QCBUILTIN PF_M_latewarp_option(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
 {
 	float option = G_FLOAT(OFS_PARM0);
 	G_FLOAT(OFS_RETURN) = option >= 0 && option <= 5 && option == (int)option &&
 		LateWarp_MenuSet((int)option, G_FLOAT(OFS_PARM1));
+}
+
+//FTESurf Patch 2687: void(vector pos, vector size) textfield_active: a field with the keyboard is being drawn (each frame).
+void QCBUILTIN PF_cl_textfield_active(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	vid.textfield_rect[0] = G_FLOAT(OFS_PARM0+0);
+	vid.textfield_rect[1] = G_FLOAT(OFS_PARM0+1);
+	vid.textfield_rect[2] = G_FLOAT(OFS_PARM1+0);
+	vid.textfield_rect[3] = G_FLOAT(OFS_PARM1+1);
+	vid.textfield = true;
 }
 
 static void QCBUILTIN PF_M_latewarp_target(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
@@ -2472,7 +2509,7 @@ static void QCBUILTIN PF_cl_changelevel (pubprogfuncs_t *prinst, struct globalva
 	if (sv.active || !cls.state)
 	{
 		char buf[1024];
-		Cbuf_AddText(va("changelevel %s\n", COM_QuotedString(nextmap, buf, sizeof(buf), false)), RESTRICT_INSECURE);
+		Cbuf_AddText(va("changelevel %s\n", COM_QuotedString(nextmap, buf, sizeof(buf), false)), sv.active?RESTRICT_INSECURE:RESTRICT_LOCAL);	//only the menu's own code may start a game
 	}
 #endif
 }
@@ -2569,6 +2606,9 @@ static unsigned int mp_pastevm;	/*moves whenever this VM is shut*/
 static unsigned int mp_paste_text[MP_PASTE_MAX];
 static int mp_paste_chars;	/*a line taken and not yet given*/
 qboolean IN_RealKeyDown(void);	/*in_generic.c, Patch 625*/
+// P2670: MENU buttons consume their release on the following draw, not in MP_KeyEvent.
+static int mp_dlss_press;
+static qboolean mp_dlss_release;
 int CL_PasteLine(const char *utf8, unsigned int *out, int max);	/*pr_clcmd.c*/
 void CL_PasteAsk(void (*give)(const unsigned int *text, int chars, unsigned int vm), unsigned int vm);
 void CL_PasteDrop(void (*give)(const unsigned int *text, int chars, unsigned int vm));
@@ -2901,6 +2941,7 @@ static void QCBUILTIN PF_m_friends_sign(pubprogfuncs_t *prinst, struct globalvar
 }
 
 static void QCBUILTIN PF_m_sys_openfiledialog(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);	//FTESurf Patch 1746
+static void QCBUILTIN PF_m_sys_dlss_link(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
 static struct {
 	char *name;
 	builtin_t bifunc;
@@ -2923,8 +2964,10 @@ static struct {
 	{"localcmd",				PF_localcmd,				13},
 	{"friends_sign",			PF_m_friends_sign,			0},
 	{"localcmd_local",			PF_M_localcmd_local,		0},
+	{"video_renderer",			PF_M_video_renderer,		0},
 	{"latewarp_option",			PF_M_latewarp_option,		0},
 	{"latewarp_target",			PF_M_latewarp_target,		0},
+	{"textfield_active",		PF_cl_textfield_active,		0},
 	{"cvar",					PF_menu_cvar,				14},
 	{"cvar_set",				PF_menu_cvar_set,			15},
 	{"dprint",					PF_dprint,					16},
@@ -3320,7 +3363,9 @@ static struct {
 	{"uri_post",				PF_uri_get,					513},
 	{"uri_postfile",			PF_uri_postfile,			0},	//FTESurf Patch 1746: menu only (a file body)
 	{"uri_progress",			PF_uri_progress,			0},
+	{"uri_review",				PF_uri_review,				0},	//FTESurf Patch 2398: menu only (the game review token)
 	{"sys_openfiledialog",		PF_m_sys_openfiledialog,	0},	//FTESurf Patch 1746
+	{"sys_dlss_link",			PF_m_sys_dlss_link,			0},	//FTESurf Patch 2670: MENU only, no URL argument
 	{"tokenize_console",		PF_tokenize_console,		514},
 	{"argv_start_index",		PF_argv_start_index,		515},
 	{"argv_end_index",			PF_argv_end_index,			516},
@@ -3538,6 +3583,8 @@ static qboolean MP_KeyEvent(menu_t *menu, qboolean isdown, unsigned int devid, i
 	if (isdown)
 	{
 		mp_key_code = key;
+		if (IN_RealKeyDown() && (key == K_MOUSE1 || key == K_ENTER || key == K_GP_A || key == K_TOUCH))
+			mp_dlss_press = key;
 #ifndef NOBUILTINMENUS
 #ifdef _DEBUG
 		if (key == 'c')
@@ -3559,6 +3606,11 @@ static qboolean MP_KeyEvent(menu_t *menu, qboolean isdown, unsigned int devid, i
 		if (key && !(mpkeysdown[key>>3] & (1<<(key&7))))
 			return false;
 		mpkeysdown[key>>3] &= ~(1<<(key&7));
+		if (key && key == mp_dlss_press)
+		{
+			mp_dlss_press = 0;
+			mp_dlss_release = true;
+		}
 	}
 
 	menutime = Sys_DoubleTime();
@@ -3656,6 +3708,8 @@ void MP_Shutdown (void)
 #endif
 
 	Cmd_RemoveCommands(MP_ConsoleCommand_f);
+	mp_dlss_press = 0;
+	mp_dlss_release = false;
 	mp_pastevm++;	/*Patch 667: a line read or asked for is not the next VM's*/
 	mp_paste_chars = 0;
 	memset(mp_paste_text, 0, sizeof(mp_paste_text));
@@ -4212,6 +4266,54 @@ static void QCBUILTIN PF_m_sys_openfiledialog(pubprogfuncs_t *prinst, struct glo
 	G_FLOAT(OFS_RETURN) = 1;
 }
 
+#if defined(_WIN32) && !defined(WINRT)
+#include <shellapi.h>
+#endif
+// P2670: only these public HTTPS destinations. Neither QC, console text nor a server
+// supplies an address. The browser handles downloads; FTE never installs or executes them.
+static void QCBUILTIN PF_m_sys_dlss_link(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	const char *url;
+	float which = G_FLOAT(OFS_PARM0);
+	G_FLOAT(OFS_RETURN) = 0;
+	if (which == 1)
+		url = "https://github.com/ProtoAus/ftequakers/tree/main/tools/dlss";
+	else if (which == 2)
+#ifdef _WIN32
+		url = "https://raw.githubusercontent.com/NVIDIA/DLSS/v310.9.16/lib/Windows_x86_64/rel/nvngx_dlss.dll";
+#else
+		url = "https://raw.githubusercontent.com/NVIDIA/DLSS/v310.9.16/lib/Linux_x86_64/rel/libnvidia-ngx-dlss.so.310.9.16";
+#endif
+	else if (which == 3)
+		url = "https://d1oqksizpb0e3d.cloudfront.net/rtx-remix-ngx_sdk_dlnr@2.7z";
+	else
+		return;
+	if (COM_CheckParm("-nobrowse"))
+	{
+		Con_Printf("sys_dlss_link: %s (-nobrowse: not opened)\n", url);
+		G_FLOAT(OFS_RETURN) = 1;
+		return;
+	}
+	if (!mp_dlss_release || !Key_Dest_Has(kdm_menu) || cls.demoplayback)
+		return;
+	mp_dlss_release = false;
+#if defined(_WIN32) && !defined(WINRT)
+	G_FLOAT(OFS_RETURN) = (INT_PTR)ShellExecuteA(NULL, "open", url, NULL, NULL, SW_SHOWNORMAL) > 32;
+#elif defined(__linux__) && !defined(ANDROID) && !defined(FTE_TARGET_WEB)
+	if (MP_InPath("xdg-open"))
+	{
+		pid_t pid = fork();
+		if (pid == 0)
+		{
+			execlp("xdg-open", "xdg-open", url, (char *)NULL);
+			_exit(127);
+		}
+		G_FLOAT(OFS_RETURN) = pid > 0;
+	}
+#endif
+	Con_Printf("sys_dlss_link: %s\n", url);
+}
+
 void MP_CoreDump_f(void)
 {
 	if (Cmd_IsInsecure())
@@ -4456,6 +4558,7 @@ void MP_Draw(void)
 		PR_ExecuteProgram(menu_world.progs, mpfuncs.draw);
 		Plug_NativeUI_End(menu_world.progs);
 	}
+	mp_dlss_release = false;
 	inmenuprogs--;
 }
 

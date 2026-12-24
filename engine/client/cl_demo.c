@@ -1192,6 +1192,8 @@ void CL_RecordMap_f (void)
 	char mapname[MAX_QPATH];
 	char demoext[8];
 
+	if (Cmd_IsInsecure())
+		return;	//only the local user starts a game
 	if (Cmd_Argc() < 3)
 	{
 		Con_Printf("%s: demoname mapname\n", Cmd_Argv(0));
@@ -1807,6 +1809,7 @@ void CL_Record_f (void)
 {
 	int		c;
 	char	name[MAX_OSPATH];
+	char	autoname[MAX_OSPATH];
 	sizebuf_t	buf;
 	qbyte	buf_data[MAX_OVERALLMSGLEN];
 	int n, i;
@@ -1866,7 +1869,8 @@ void CL_Record_f (void)
 	}
 	else
 	{	//automagically generate a name
-		fname = TP_GenerateDemoName();
+		Q_strncpyz(autoname, TP_GenerateDemoName(), sizeof(autoname));	//a va() string: the file lookups below reuse those
+		fname = autoname;
 	}
 
 	while((p = strstr(fname, "..")))
@@ -2354,8 +2358,11 @@ void CL_PlayDemo_f (void)
 	demoname = Cmd_Argv(1);
 	if (*demoname == '#')
 	{
-		if (Cmd_FromGamecode())
+		if (Cmd_IsInsecure())	//FTESurf: a system path is for the player's own console, not csprogs' localcmd (30) either
+		{
+			Con_Printf("%s: system paths may not be used from gamecode\n", Cmd_Argv(0));
 			return;
+		}
 		CL_PlayDemo(demoname+1, true);
 	}
 	else
@@ -2779,7 +2786,7 @@ void CL_ParseQTVDescriptor(vfsfile_t *f, const char *name)
 			s = buffer+7;
 			while(*s && *s <= ' ')
 				s++;
-			Cbuf_AddText(va("qtvplay \"%s\"\n", s), Cmd_ExecLevel);
+			Cbuf_AddOutsideArg("qtvplay", s, false, Cmd_ExecLevel);	//FTESurf P1971: the file's text
 			break;
 		}
 		if (!strncmp(buffer, "Connect=", 8) || !strncmp(buffer, "Connect:", 8))
@@ -2794,7 +2801,7 @@ void CL_ParseQTVDescriptor(vfsfile_t *f, const char *name)
 			s = buffer+8;
 			while(*s && *s <= ' ')
 				s++;
-			Cbuf_AddText(va("connect \"%s\"\n", s), Cmd_ExecLevel);
+			Cbuf_AddOutsideArg("connect", s, false, Cmd_ExecLevel);	//FTESurf P1971: the file's text
 			break;
 		}
 		if (!strncmp(buffer, "Join=", 5) || !strncmp(buffer, "Join:", 5))
@@ -2809,7 +2816,7 @@ void CL_ParseQTVDescriptor(vfsfile_t *f, const char *name)
 			s = buffer+5;
 			while(*s && *s <= ' ')
 				s++;
-			Cbuf_AddText(va("join \"%s\"\n", s), Cmd_ExecLevel);
+			Cbuf_AddOutsideArg("join", s, false, Cmd_ExecLevel);	//FTESurf P1971: the file's text
 			break;
 		}
 		if (!strncmp(buffer, "Observe=", 8) || !strncmp(buffer, "Observe:", 8))
@@ -2824,7 +2831,7 @@ void CL_ParseQTVDescriptor(vfsfile_t *f, const char *name)
 			s = buffer+8;
 			while(*s && *s <= ' ')
 				s++;
-			Cbuf_AddText(va("observe \"%s\"\n", s), Cmd_ExecLevel);
+			Cbuf_AddOutsideArg("observe", s, false, Cmd_ExecLevel);	//FTESurf P1971: the file's text
 			break;
 		}
 	}
@@ -3067,8 +3074,9 @@ fail:
 						MC_AddPicture(sourcesmenu, 16, 4, 32, 144, "gfx/qplaque.lmp");
 						MC_AddCenterPicture(sourcesmenu, 4, 24, "gfx/p_option.lmp");
 					}
-					if (init_numplayers == true && init_numviewers == true)
-						MC_AddConsoleCommand(sourcesmenu, 42, 170, (sourcenum++)*8 + 32, va("%s (p%i, v%i)", *srchost?srchost:streamid, numplayers, numviewers), va("qtvplay %s@%s\n", streamid, qtv->hostname));
+					//FTESurf P1971: the proxy names its streams, and the button runs as typed
+					if (init_numplayers == true && init_numviewers == true && strlen(streamid) < 1024 && Cmd_OutsideTextSafe(va("%s@%s", streamid, qtv->hostname), false))
+						MC_AddConsoleCommand(sourcesmenu, 42, 170, (sourcenum++)*8 + 32, va("%s (p%i, v%i)", *srchost?srchost:streamid, numplayers, numviewers), va("qtvplay \"%s@%s\"\n", streamid, qtv->hostname));
 					//else
 					//	FIXME: add error message here
 #else
@@ -3248,6 +3256,8 @@ void CL_QTVPlay_Establish (const char *host, const char *password, const char *c
 
 void CL_QTVPlay_f (void)
 {
+	if (Cmd_IsInsecure())
+		return;	//the local user's
 	char *host;
 	const char *password;
 	char *streamid;
@@ -3301,11 +3311,15 @@ void CL_QTVPlay_f (void)
 
 void CL_QTVList_f (void)
 {
+	if (Cmd_IsInsecure())
+		return;	//the local user's
 	CL_QTVPlay_Establish(Cmd_Argv(1), Cmd_Argv(2), "SOURCELIST\n");
 }
 
 void CL_QTVDemos_f (void)
 {
+	if (Cmd_IsInsecure())
+		return;	//the local user's
 	CL_QTVPlay_Establish(Cmd_Argv(1), Cmd_Argv(2), "DEMOLIST\n");
 }
 

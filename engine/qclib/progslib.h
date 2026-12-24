@@ -245,6 +245,7 @@ struct pubprogfuncs_s
 	{
 		char	*tempstringbase;					//for engine's use. Store your base tempstring pointer here.
 		int		tempstringnum;						//for engine's use.
+		int		tempstringsize, tempstringcount;	//for engine's use: the pool's slot size and count (not in VM memory, where QC could change them)
 	} user;
 
 	//FTESurf Patch 800, appended so nothing above moves. SetProfiling takes effect only between calls

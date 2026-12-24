@@ -109,6 +109,7 @@ struct dl_download
 	//FTESurf Patch 1746: a body read from a file after postdata (uri_postfile); the thread owns and closes it.
 	//postgzip compresses it to a temp file on the download thread first. postsent/posttotal: request bytes written.
 	struct vfsfile_s *postfile;
+	char *authorization;		/*FTESurf Patch 2398: an Authorization header value (Z_Malloc'd); sent only to dl->url, never after a redirect*/
 	qofs_t postfilelen;
 	qboolean postgzip;
 	volatile int postphase;		/*0 waiting, 1 compressing, 2 sending, 3 sent*/

@@ -447,7 +447,7 @@ int Q_strcasecmp (const char *s1, const char *s2);
 int Q_strstopcasecmp(const char *s1start, const char *s1end, const char *s2);
 int	Q_atoi (const char *str);
 float Q_atof (const char *str);
-void deleetstring(char *result, const char *leet);
+void deleetstring(char *result, size_t resultsize, const char *leet);	//cut at resultsize
 
 
 //============================================================================
@@ -707,8 +707,12 @@ typedef struct vfsfile_s
 #define VFS_TELL(vf) ((vf)->Tell(vf))
 #define VFS_GETLEN(vf) ((vf)->GetLen(vf))
 #define VFS_SEEK(vf,pos) ((vf)->Seek(vf,pos))
-#define VFS_READ(vf,buffer,buflen) ((vf)->ReadBytes(vf,buffer,buflen))
-#define VFS_WRITE(vf,buffer,buflen) ((vf)->WriteBytes(vf,buffer,buflen))
+//FTESurf: a negative count is an error, not a huge size_t (fread, fwrite and memcpy behind ReadBytes/WriteBytes would take
+//it as one). Static inline because plugins include this header and cannot link an engine symbol.
+fte_inlinestatic int VFS_ReadChecked(vfsfile_t *vf, void *buffer, int len) {return (len < 0)?VFS_ERROR_UNSPECIFIED:vf->ReadBytes(vf,buffer,len);}
+fte_inlinestatic int VFS_WriteChecked(vfsfile_t *vf, const void *buffer, int len) {return (len < 0)?VFS_ERROR_UNSPECIFIED:vf->WriteBytes(vf,buffer,len);}
+#define VFS_READ(vf,buffer,buflen) VFS_ReadChecked(vf,buffer,buflen)
+#define VFS_WRITE(vf,buffer,buflen) VFS_WriteChecked(vf,buffer,buflen)
 #define VFS_FLUSH(vf) do{if((vf)->Flush)(vf)->Flush(vf);}while(0)
 #define VFS_PUTS(vf,s) do{const char *t=s;(vf)->WriteBytes(vf,t,strlen(t));}while(0)
 char *VFS_GETS(vfsfile_t *vf, char *buffer, size_t buflen);
@@ -739,6 +743,7 @@ void FS_FlushFSHashWritten(const char *fname);
 void FS_FlushFSHashRemoved(const char *fname);
 void FS_FlushFSHashFull(void);	//too much/unknown changed...
 void FS_CreatePath(const char *pname, enum fs_relative relativeto);
+qboolean FS_PatternInDirectory(const char *fname);
 qboolean FS_Rename(const char *oldf, const char *newf, enum fs_relative relativeto);	//0 on success, non-0 on error
 qboolean FS_Rename2(const char *oldf, const char *newf, enum fs_relative oldrelativeto, enum fs_relative newrelativeto);
 qboolean FS_Remove(const char *fname, enum fs_relative relativeto);	//0 on success, non-0 on error

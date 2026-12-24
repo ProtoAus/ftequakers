@@ -734,6 +734,12 @@ static void SV_SetMaster_f (void)
 {
 	int		i;
 
+	if (Cmd_IsInsecure())
+	{	//a server or its scripts may not pick which masters we ask (or tell)
+		Con_Printf("%s: not from a server or its scripts\n", Cmd_Argv(0));
+		return;
+	}
+
 	if (!strcmp(Cmd_Argv(1), "none"))
 	{
 		Cvar_Set(&sv_public, "0");	//go private.
@@ -1488,12 +1494,14 @@ float Master_ReadKeyFloat(serverinfo_t *server, unsigned int keynum)
 			return !!(server->special & SS_PROXY);
 		case SLKEY_CATEGORY:
 			return server->qccategory;
+		case SLKEY_TOOMANY:	//not a key: Master_ReadKeyString's default would come straight back here
+			return 0;
 
 		default:
 			return atof(Master_ReadKeyString(server, keynum));
 		}
 	}
-	else if (server->moreinfo)
+	else if (server->moreinfo && keynum-SLKEY_CUSTOM < countof(slist_keyname))	//scripts pick keynum
 		return atof(Info_ValueForKey(server->moreinfo->info, slist_keyname[keynum-SLKEY_CUSTOM]));
 
 	return 0;
@@ -2443,7 +2451,7 @@ void Master_CheckPollSockets(void)
 				serverinfo_t *selserver = selectedserver.inuse?Master_InfoForServer(&selectedserver.adr, selectedserver.brokerid):NULL;
 				serverinfo_t *info = Master_InfoForServer(&net_from, NULL);
 				info = Master_InfoForServer(&net_from, NULL);
-				if (selserver == info)
+				if (info && selserver == info && info->moreinfo)
 				{
 					char playeraddrbuf[256];
 					int playernum = MSG_ReadByte();
@@ -2454,6 +2462,8 @@ void Master_CheckPollSockets(void)
 					char *playeraddr = MSG_ReadStringBuffer(playeraddrbuf, sizeof(playeraddrbuf));
 					if (msg_badread)
 						continue;
+					if (playernum >= MAX_CLIENTS)
+						continue;	//no such slot in moreinfo->players
 
 					//might as well
 					IPLog_Add(playeraddr, playername);
@@ -2489,7 +2499,7 @@ void Master_CheckPollSockets(void)
 				serverinfo_t *info = Master_InfoForServer(&net_from, NULL);
 				char *s, *old;
 				info = Master_InfoForServer(&net_from, NULL);
-				if (selserver == info)
+				if (info && selserver == info && info->moreinfo)
 				{
 					s = MSG_ReadString();
 					if (msg_badread)
@@ -3352,6 +3362,15 @@ static void CL_ReadPingListEntry(serverinfo_t *info, netadrtype_t type, size_t *
 	if (NET_ClassifyAddress(&pa, NULL) >= ASCOPE_NET)
 	{
 		peer = Master_InfoForServer(&pa, NULL);
+		for (i = 0; peer && i < info->numpeers; i++)
+		{
+			if (info->peers[i].peer == peer)
+				break;
+		}
+		if (!peer)
+			i = info->numpeers;
+		if (i == *maxpeers && i+1+64 > (unsigned short)~0)
+			return;	//numpeers is 16-bit, and a proxy reply stores the 64 spare entries in it too
 		if (!peer)
 		{
 			//generate some lame peer node that we can use.
@@ -3366,11 +3385,6 @@ static void CL_ReadPingListEntry(serverinfo_t *info, netadrtype_t type, size_t *
 			firstserver = peer;
 		}
 
-		for (i = 0; i < info->numpeers; i++)
-		{
-			if (info->peers[i].peer == peer)
-				break;
-		}
 		if (i == *maxpeers)
 		{	//need a new one
 			info->numpeers = i+1;
@@ -3383,7 +3397,10 @@ static void CL_ReadPingListEntry(serverinfo_t *info, netadrtype_t type, size_t *
 static void CL_ReadPingList(void)
 {
 	serverinfo_t *info = Master_InfoForServer(&net_from, NULL);
-	size_t count = info->numpeers;
+	size_t count;
+	if (!info)
+		return;	//not a server we know
+	count = info->numpeers;
 	for(;;)
 	{
 		int type = MSG_ReadByte();
@@ -3399,6 +3416,31 @@ static void CL_ReadPingList(void)
 		Z_ReallocElements((void**)&info->peers, &count, info->numpeers, sizeof(*info->peers));
 		info->numpeers = count;
 	}
+}
+
+//true when we sent the matching request to this address: a list request (MT_MASTERUDP), a status request (MT_SINGLE),
+//or a broadcast, whose replies come from each lan server on the port it went to (MT_BCAST)
+//So: a broadcast reply counts only from a host, link-local or private address (NET_ClassifyAddress), and a lan
+//server on public addresses is not added that way; a listed server that answers from another address than the
+//listed one gets no second entry; quake3 globalservers/localservers replies count only when a matching master_t
+//exists: MasterInfo_Refresh adds the net_q3master cvars and the quake3 broadcast entry only when there is no
+//masters.txt, and a masters.txt that lists a quake3 master or a bcast entry makes one too.
+static qboolean Master_SentTo(netadr_t *from, enum mastertype_e type)
+{
+	master_t *mast;
+	for (mast = master; mast; mast = mast->next)
+	{
+		if (mast->mastertype != type)
+			continue;
+		if (type == MT_BCAST)
+		{
+			if (mast->adr.type == from->type && mast->adr.port == from->port && NET_ClassifyAddress(from, NULL) <= ASCOPE_LAN)
+				return true;
+		}
+		else if (NET_CompareAdr(&mast->adr, from))
+			return true;
+	}
+	return false;
 }
 
 //we got told about a server, parse it's info
@@ -3418,6 +3460,8 @@ static int CL_ReadServerInfo(char *msg, enum masterprotocol_e prototype, qboolea
 
 	if (!info)	//not found...
 	{
+		if (!favorite && !Master_SentTo(&net_from, MT_SINGLE) && !Master_SentTo(&net_from, MT_BCAST))
+			return false;	//not a server we listed or asked
 		if (atoi(Info_ValueForKey(msg, "sv_punkbuster")))
 			return false;	//never add servers that require punkbuster. :(
 //		if (atoi(Info_ValueForKey(msg, "sv_pure")))
@@ -3557,8 +3601,8 @@ static int CL_ReadServerInfo(char *msg, enum masterprotocol_e prototype, qboolea
 	info->numhumans = info->players - info->numbots;
 	info->freeslots = info->maxplayers - info->players;
 
-	strcpy(details.info, msg);
-	msg = msg+strlen(msg)+1;
+	Q_strncpyz(details.info, msg, sizeof(details.info));
+	msg = nl?nl:msg+strlen(msg);	//the player lines, or the end of the text when there are none
 
 	//clear player info. unless its an NQ server, which have some really annoying protocol to find out the players.
 	if ((info->special & (SS_PROTOCOLMASK|SS_GETINFO)) == SS_NETQUAKE)
@@ -3624,7 +3668,7 @@ static int CL_ReadServerInfo(char *msg, enum masterprotocol_e prototype, qboolea
 				details.players[clnum].time = atoi(token);
 				msg = token;
 				token = COM_Parse(token);
-				if (!*token)	//probably q2 response
+				if (!token || !*token)	//probably q2 response (NULL: nothing after the time)
 				{
 					//see if this is actually a Quake2 server.
 					token = strchr(msg+1, '\"');
@@ -3672,7 +3716,6 @@ static int CL_ReadServerInfo(char *msg, enum masterprotocol_e prototype, qboolea
 					}
 					else
 						Q_strncpyz(details.players[clnum].name, token+1, len);
-					details.players[clnum].name[len] = '\0';
 
 					token = strchr(msg+1, '\"');
 					if (!token)
@@ -3684,7 +3727,6 @@ static int CL_ReadServerInfo(char *msg, enum masterprotocol_e prototype, qboolea
 					if (len >= sizeof(details.players[clnum].skin))
 						len = sizeof(details.players[clnum].skin);
 					Q_strncpyz(details.players[clnum].skin, token+1, len);
-					details.players[clnum].skin[len] = '\0';
 
 					token = strchr(msg+1, ' ');
 					if (!token)
@@ -3706,7 +3748,6 @@ static int CL_ReadServerInfo(char *msg, enum masterprotocol_e prototype, qboolea
 							if (len >= sizeof(details.players[clnum].team))
 								len = sizeof(details.players[clnum].team);
 							Q_strncpyz(details.players[clnum].team, token+1, len);
-							details.players[clnum].team[len] = '\0';
 						}
 					}
 				}
@@ -3797,6 +3838,9 @@ void CL_MasterListParse(netadrtype_t adrtype, int type, qboolean slashpad)
 	int i;
 
 	char madr[MAX_ADR_SIZE];
+
+	if (!Master_SentTo(&net_from, MT_MASTERUDP))
+		return;	//only from a master we asked for a list
 
 	switch(adrtype)
 	{
@@ -4068,7 +4112,10 @@ void Net_Master_Init(void)
 {
 	int i;
 	for (i = 0; net_masterlist[i].cv.name; i++)
+	{
+		net_masterlist[i].cv.flags |= CVAR_NOTFROMSERVER;	//a server or its scripts may not pick which masters we ask (or tell)
 		Cvar_Register(&net_masterlist[i].cv, "master servers");
+	}
 #if defined(HAVE_SERVER) && defined(HAVE_LEGACY)
 	Cmd_AddCommand ("setmaster", SV_SetMaster_f);
 #endif

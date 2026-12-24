@@ -1027,6 +1027,8 @@ static qboolean GL_CheckExtensions (void *(*getglfunction) (char *name))
 	}
 #endif
 
+	GLR_InitRayHistoryAPI(getglfunction);
+
 	//ARB_map_buffer_range: core in gl3.0/gles3.0, the extension is backported, and thus no ARB postfix on functions.
 	qglMapBufferRange = qglUnmapBufferARB?(void *)getglext("glMapBufferRange"):NULL;
 
@@ -2411,7 +2413,7 @@ static qboolean GLSlang_GenerateIncludes(struct glslparts_s *glsl, const char *s
 		if (!strncmp(incname, "cvar/", 5))
 		{
 			cvar_t *var = Cvar_Get(incname+5, "0", 0, "shader cvars");
-			if (var)
+			if (var && !(var->flags & CVAR_NOUNSAFEEXPAND))
 			{
 				var->flags |= CVAR_SHADERSYSTEM;
 				if (!GLSlang_GenerateIncludes(glsl, var->string, NULL, 0))
@@ -3131,6 +3133,13 @@ static qboolean GLSlang_LoadBlob(program_t *prog, unsigned int permu, vfsfile_t 
 */
 }
 
+static void GLSlang_FreePermutation(struct programpermu_s *pp)
+{
+	qglDeleteProgramObject_(pp->h.glsl.handle);
+	BZ_Free(pp->parm);
+	Z_Free(pp);
+}
+
 static void GLSlang_DeleteProg(program_t *prog)
 {
 	unsigned int permu;
@@ -3144,14 +3153,11 @@ static void GLSlang_DeleteProg(program_t *prog)
 			if (pp == prog->permu[0] && permu)
 				continue;	//entry 0 (only) can get copied to avoid constant recompile failures (0 is always precompiled)
 
-			qglDeleteProgramObject_(pp->h.glsl.handle);
-			pp->h.glsl.handle = 0;
-
-			BZ_Free(pp->parm);
-			pp->parm = NULL;
-			pp->numparms = 0;
-
-			Z_Free(pp);
+			if (pp->raytemporal && pp->raytemporal != pp)
+				GLSlang_FreePermutation(pp->raytemporal);
+			if (pp->rayvariant && pp->rayvariant != pp)
+				GLSlang_FreePermutation(pp->rayvariant);
+			GLSlang_FreePermutation(pp);
 		}
 	}
 }
@@ -3262,7 +3268,7 @@ static void GLSlang_ProgAutoFields(program_t *prog, struct programpermu_s *pp, c
 		}
 		else
 		{
-			cvar_t *ref = Cvar_FindVar(cvarnames[i]);
+			cvar_t *ref = Shader_FindCvar(cvarnames[i]);
 			if (!ref)
 				continue;	//shouldn't happen...
 
@@ -3281,6 +3287,14 @@ static void GLSlang_ProgAutoFields(program_t *prog, struct programpermu_s *pp, c
 				pp->numparms++;
 			}
 		}
+	}
+
+	if (prog && prog->raymaterial)
+	{
+		// Combined texture units, outside the material, lamp and instancing slots.
+		qglUniform1iARB(qglGetUniformLocationARB(pp->h.glsl.handle, "s_tree"), SHADER_TMU_MAX);
+		qglUniform1iARB(qglGetUniformLocationARB(pp->h.glsl.handle, "s_albedo"), SHADER_TMU_MAX+1);
+		qglUniform1iARB(qglGetUniformLocationARB(pp->h.glsl.handle, "s_baked"), SHADER_TMU_MAX+2);
 	}
 
 	//now scan/set texture uniforms

@@ -1068,7 +1068,7 @@ int Netchan_Transmit (netchan_t *chan, int length, qbyte *data, int rate)
 	{
 		int targsize = min(chan->mtu_max, chan->mtu_cur+16);
 		int padsize = (hsz+targsize)-send.cursize;
-		if (padsize > 0 && targsize <= send.maxsize)
+		if (padsize > 0 && targsize <= send.maxsize && padsize <= send.maxsize - send.cursize)	//FTESurf P2026: the header counts too (send can't overflow)
 		{
 			if (chan->flags&NCF_CLIENT)
 				Q_memset (SZ_GetSpace(&send,padsize),clc_nop,padsize);

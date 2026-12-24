@@ -7152,7 +7152,7 @@ void Sh_PreGenerateLights(void)
 		{
 			r_shadow_realtime_world_lightmaps.value = 1;
 			if (!r_shadow_realtime_world_importlightentitiesfrommap.ival)
-				Con_Printf(CON_WARNING "No lights detected in map, ^[[and importing is disabled]\\type\\r_shadow_realtime_world_importlightentitiesfrommap 1^].\n");
+				Con_Printf(CON_WARNING "No lights detected in map, ^[[and importing is disabled]\\type\\r_shadow_realtime_world_importlightentitiesfrommap 1%s^].\n", Cmd_LinkTag(NULL, NULL));
 			else
 				Con_DPrintf("No lights detected in map.\n");
 		}

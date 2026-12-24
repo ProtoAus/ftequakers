@@ -1232,7 +1232,7 @@ int PDECL PR_ToggleBreakpoint(pubprogfuncs_t *ppf, const char *filename, int lin
 						stline = cp->linenums[i];
 						for (; ; i++)
 						{
-							if ((unsigned int)cp->linenums[i] != stline)
+							if (i >= cp->progs->numstatements || (unsigned int)cp->linenums[i] != stline)
 								break;
 
 							switch(cp->structtype)
@@ -1310,6 +1310,8 @@ int PDECL PR_ToggleBreakpoint(pubprogfuncs_t *ppf, const char *filename, int lin
 			{
 				if (!strcmp(f->s_name+progfuncs->funcs.stringtable, filename))
 				{
+					if (f->first_statement < 0 || f->first_statement >= (int)cp->progs->numstatements)
+						break;	//a builtin has no statement to stop at
 					i = f->first_statement;
 					switch(cp->structtype)
 					{
