@@ -4073,7 +4073,7 @@ void GLR_RenderView (void)
 		rayview = fbdepth = forcedfb = true;
 	}
 
-	fsrview = r_upscale.ival == 1 && renderscale > 0 && renderscale < 1 && !dofbo && !vid.vr &&
+	fsrview = r_upscale.ival >= 1 && renderscale > 0 && renderscale < 1 && !dofbo && !vid.vr &&
 		r_refdef.stereomethod == STEREO_OFF && r_refdef.useperspective && gl_config.arb_shader_objects &&
 		gl_config.ext_framebuffer_objects && sh_config.texture_non_power_of_two_pic && gl_config.maxglslversion >= 130;
 

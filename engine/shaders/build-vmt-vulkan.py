@@ -129,9 +129,9 @@ def main():
     programs['ftesurf_nr_signal'] = signal
     programs['ftesurf_nr_restore'] = signal.replace('!!samps scene=0\n', '!!samps scene=0 enhanced=1\n#define NR_RESTORE\n', 1)
     motion = (sources / 'ftesurf_camera_motion.glsl').read_text()
-    depth_sampler = '!!samps depth=0\n'
+    depth_sampler = '!!samps depth=0 skydepth=1\n'
     if not motion.startswith(depth_sampler):
-        raise ValueError('Expected one depth=0 sampler in ftesurf_camera_motion')
+        raise ValueError('Expected the depth and skydepth samplers in ftesurf_camera_motion')
     programs['ftesurf_camera_motion'] = motion
     programs['ftesurf_camera_motion_view'] = '!!samps motion=0\n#define MOTION_PREVIEW\n' + motion[len(depth_sampler):]
     if args.only:

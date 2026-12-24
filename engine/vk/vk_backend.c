@@ -2429,8 +2429,8 @@ static struct
 	unsigned int view;	// vk_screenview when copied
 	qboolean valid, ms;
 	qboolean msbound;	// this draw's program is a _ms variant (BE_TrySetupMeshProgram)
-	texid_t tex[2];	// single-sampled, multisampled
-	VkSampleCountFlagBits samples[2];	// what each image was made with (vid_multisample can change)
+	texid_t tex[3];	// single-sampled, multisampled; P2697: the 3D sky's (VKBE_CopySkyDepth)
+	VkSampleCountFlagBits samples[3];	// what each image was made with (vid_multisample can change)
 } vk_screendepth;
 static unsigned int vk_screenview;
 static void VKBE_ScreenWaterReset(void)
@@ -2701,18 +2701,19 @@ static qboolean VKBE_SwapCurrentRender(struct vk_rendertarg *targ, vk_image_t *i
 }
 
 // P2490: the depth copy's image, the scene depth's format and samples, sampled through a depth view.
-static vk_image_t *VKBE_ScreenDepthImage(const struct vk_rendertarg *targ, qboolean ms)
+static vk_image_t *VKBE_ScreenDepthImage(const struct vk_rendertarg *targ, unsigned int which)
 {
-	texid_t *slot = &vk_screendepth.tex[ms];
+	static const char *const names[] = {"***$currentdepth***", "***$currentdepth_ms***", "***$skydepth***"};
+	texid_t *slot = &vk_screendepth.tex[which];
 	VkImageCreateInfo ici = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
 	VkImageViewCreateInfo ivci = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
-	const VkSampleCountFlagBits samples = ms ? vk.multisamplebits : VK_SAMPLE_COUNT_1_BIT;
+	const VkSampleCountFlagBits samples = which == 1 ? vk.multisamplebits : VK_SAMPLE_COUNT_1_BIT;
 	vk_image_t *img;
 	if (!*slot)
-		*slot = Image_CreateTexture(ms ? "***$currentdepth_ms***" : "***$currentdepth***", NULL, IF_NEAREST|IF_CLAMP|IF_NOPURGE);
+		*slot = Image_CreateTexture(names[which], NULL, IF_NEAREST|IF_CLAMP|IF_NOPURGE);
 	img = (*slot)->vkimage;
 	if (img && img->width == targ->width && img->height == targ->height && img->vkformat == vk.depthformat &&
-		vk_screendepth.samples[ms] == samples)
+		vk_screendepth.samples[which] == samples)
 		return img;
 	VK_DestroyTexture(*slot);	// the old image may still be in flight: it goes at frame end
 	(*slot)->status = TEX_NOTLOADED;
@@ -2763,7 +2764,7 @@ static vk_image_t *VKBE_ScreenDepthImage(const struct vk_rendertarg *targ, qbool
 	img->width = targ->width;
 	img->height = targ->height;
 	img->layers = img->mipcount = 1;
-	vk_screendepth.samples[ms] = samples;
+	vk_screendepth.samples[which] = samples;
 	img->type = PTI_2D;
 	img->layout = VK_IMAGE_LAYOUT_UNDEFINED;
 	VK_CreateSampler(IF_NEAREST|IF_CLAMP, img);
@@ -2774,18 +2775,16 @@ static vk_image_t *VKBE_ScreenDepthImage(const struct vk_rendertarg *targ, qbool
 	(*slot)->status = TEX_LOADED;
 	return img;
 }
-// Inside T_Gen_CurrentRender's pass break: the ended pass left its depth as an attachment.
-static void VKBE_CopyScreenDepth(struct vk_rendertarg *targ)
+// Between render passes: the ended pass left its depth as an attachment.
+static qboolean VKBE_CopyDepth(struct vk_rendertarg *targ, unsigned int which)
 {
 	const VkPipelineStageFlags depthstages = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
 	const VkAccessFlags depthaccess = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-	const qboolean ms = (targ->rpassflags & RP_MULTISAMPLE) != 0;
 	const VkImageAspectFlags aspect = VKBE_DepthAspect();
 	vk_image_t *dst;
 	VkImageCopy region = {{0}};
-	vk_screendepth.valid = false;
-	if (!(targ->depth.usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) || !(dst = VKBE_ScreenDepthImage(targ, ms)))
-		return;
+	if (!(targ->depth.usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) || !(dst = VKBE_ScreenDepthImage(targ, which)))
+		return false;
 	set_image_layout(targ->cbuf, targ->depth.image, aspect, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, depthaccess, depthstages,
 		VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
 	set_image_layout(targ->cbuf, dst->image, aspect, dst->layout, dst->layout == VK_IMAGE_LAYOUT_UNDEFINED ? 0 : VK_ACCESS_SHADER_READ_BIT,
@@ -2802,10 +2801,47 @@ static void VKBE_CopyScreenDepth(struct vk_rendertarg *targ)
 	dst->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 	set_image_layout(targ->cbuf, targ->depth.image, aspect, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT,
 		VK_PIPELINE_STAGE_TRANSFER_BIT, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, depthaccess, depthstages);	// the resumed pass loads it
+	return true;
+}
+// Inside T_Gen_CurrentRender's pass break.
+static void VKBE_CopyScreenDepth(struct vk_rendertarg *targ)
+{
+	const qboolean ms = (targ->rpassflags & RP_MULTISAMPLE) != 0;
+	vk_screendepth.valid = false;
+	if (!VKBE_CopyDepth(targ, ms))
+		return;
 	vk_screendepth.targ = targ;
 	vk_screendepth.view = vk_screenview;
 	vk_screendepth.ms = ms;
 	vk_screendepth.valid = true;
+}
+
+/*FTESurf Patch 2697: the view clears the 3D sky's depth before it draws the world, so VK_MotionVectors had none for the
+  pixels that show the sky and called them still. Anything that keeps a history (DLSS, FSR 3.1) smeared the sky's trees
+  and buildings as soon as you moved. One depth copy in a pass break, only while such a pass runs.*/
+static qboolean vk_skydepth_want, vk_skydepth_have;
+void VKBE_WantSkyDepth(qboolean want)
+{
+	vk_skydepth_want = want;
+	vk_skydepth_have = false;
+}
+texid_t VKBE_SkyDepth(void)
+{
+	return vk_skydepth_have ? vk_screendepth.tex[2] : NULL;
+}
+static void VKBE_CopySkyDepth(void)
+{
+	struct vk_rendertarg *targ = vk.rendertarg;
+	if (!vk_skydepth_want || r_refdef.recurse || !targ || targ->externalimage || !targ->colour.image || !targ->depth.image ||
+		(targ->rpassflags & (RP_MULTISAMPLE|RP_VR|RP_PRESENTABLE)) || (targ->rpassflags & 3) == RP_DEPTHONLY)
+		return;
+	vk_skydepth_want = false;
+	vkCmdEndRenderPass(targ->cbuf);
+	set_image_layout(targ->cbuf, targ->colour.image, VK_IMAGE_ASPECT_COLOR_BIT,
+		VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+		VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+	vk_skydepth_have = VKBE_CopyDepth(targ, 2);
+	vkCmdBeginRenderPass(targ->cbuf, &targ->restartinfo, VK_SUBPASS_CONTENTS_INLINE);
 }
 
 static qboolean T_Gen_CurrentRender(qboolean screendepth)
@@ -13814,6 +13850,7 @@ void VKBE_DrawWorld (batch_t **worldbatches)
 				VectorCopy(oldvpn, vpn);
 				VectorCopy(oldright, vright);
 				VectorCopy(oldup, vup);
+				VKBE_CopySkyDepth();	//FTESurf Patch 2697
 				BE_ClearView(false);
 				if (developer.ival > 1)
 					Con_Printf("Vulkan: rendered Source sky camera\n");

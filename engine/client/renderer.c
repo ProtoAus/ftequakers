@@ -782,8 +782,8 @@ cvar_t r_speedblur_fullspeed				= CVARFD("r_speedblur_fullspeed", "1600", CVAR_A
 cvar_t r_speedblur_max						= CVARFD("r_speedblur_max", "0.05", CVAR_ARCHIVE, "Longest speed blur streak, as a fraction of screen height.");
 cvar_t r_speedblur_samples					= CVARFD("r_speedblur_samples", "16", CVAR_ARCHIVE, "Quality of speed blur, from 4 to 32. Higher is smoother but costs more frames.");
 cvar_t r_speedblur_debug					= CVARFD("r_speedblur_debug", "0", CVAR_NOSAVE, "Debug: 1 shows each pixel streak, 2 prints speed once a second, 3 keeps speed in a paused replay.");
-cvar_t r_upscale							= CVARFD("r_upscale", "1", CVAR_ARCHIVE, "How an r_renderscale below 1 is stretched to the screen. 0 bilinear, 1 AMD FSR 1 (edge-adaptive upscale and sharpening).");	//FTESurf Patch 2365
-cvar_t r_upscale_sharpen					= CVARFD("r_upscale_sharpen", "0.5", CVAR_ARCHIVE, "Sharpening after the r_upscale 1 upscale, 0 to 1. 0 skips the sharpening pass.");
+cvar_t r_upscale							= CVARFD("r_upscale", "1", CVAR_ARCHIVE, "How an r_renderscale below 1 is stretched to the screen. 0 bilinear, 1 AMD FSR 1 (edge-adaptive upscale and sharpening). Vulkan with vid_multisample 0 also has 3, AMD FSR 3.1 (rebuilds detail from earlier frames; at r_renderscale 1 it is anti-aliasing), and 4, AMD FSR 4 (64-bit Windows, a Radeon RX 6000 or newer and AMD's DLLs in the fsr folder). What cannot run uses the next one down; see vk_fsr_status.");	//FTESurf Patch 2365
+cvar_t r_upscale_sharpen					= CVARFD("r_upscale_sharpen", "0.5", CVAR_ARCHIVE, "Sharpening after an FSR upscale (r_upscale 1 and up), 0 to 1. 0 skips the sharpening pass.");
 cvar_t r_graphics							= CVARFD("r_graphics", "1", CVAR_ARCHIVE, "Turning this off will result in ascii-style rendering.");
 cvar_t r_postprocshader						= CVARD("r_postprocshader", "", "Specifies a custom shader to use as a post-processing shader");
 //FTESurf Patch 1230: machine-set by CSQC while a pass tests against the scene (the aura glow).

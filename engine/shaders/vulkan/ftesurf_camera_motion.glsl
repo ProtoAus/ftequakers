@@ -1,4 +1,4 @@
-!!samps depth=0
+!!samps depth=0 skydepth=1
 #include "sys/defs.h"
 
 layout(location=0) varying vec2 tc;
@@ -23,15 +23,26 @@ void main()
 	vec2 uv = (gl_FragCoord.xy - e_taasize.zw) / e_taasize.xy;
 	float d = texelFetch(s_depth, ivec2(gl_FragCoord.xy), 0).r;
 	gl_FragColor = vec4(0);
-	if (e_taaparams.x == 0.0 && d > e_taaparams.y && d < 1.0)
+	if (e_taaparams.x == 0.0 && d > e_taaparams.y)
 	{
 		// Projection is GL-style; image rows run downwards. Use raw depth at this pixel.
-		vec4 prev = m_taareproj * vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, d * 2.0 - 1.0, 1.0);
-		if (prev.w > 1e-5 && all(lessThanEqual(abs(prev.xyz), vec3(prev.w))))
+		vec4 clip = vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, d * 2.0 - 1.0, 1.0);
+		vec4 prev;
+		if (d >= 1.0)
+		{	// P2697: no world here, only the sky: the 3D sky's own depth, or a skybox at the far end
+			if (e_taaparams.z > 0.0)
+				clip.z = texelFetch(s_skydepth, ivec2(gl_FragCoord.xy), 0).r * 2.0 - 1.0;
+			prev = m_taareprojfar * clip;
+			prev.z = 0.0;
+		}
+		else
+			prev = m_taareproj * clip;
+		if (prev.w > 1e-5)
 		{
 			vec2 lastUV = vec2(prev.x, -prev.y) * (0.5 / prev.w) + 0.5;
-			// R/G: current-to-previous displacement in render pixels. B: valid projection, not visibility.
-			gl_FragColor = vec4((lastUV - uv) * e_taasize.xy, 1, 0);
+			// R/G: current-to-previous displacement in render pixels, also from outside the picture (P2697: an upscaler
+			// must know there is no history, not reuse this pixel's). B: valid projection, not visibility.
+			gl_FragColor = vec4((lastUV - uv) * e_taasize.xy, float(all(lessThanEqual(abs(prev.xyz), vec3(prev.w)))), 0);
 		}
 	}
 #endif

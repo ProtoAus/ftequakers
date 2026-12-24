@@ -1,5 +1,27 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2697 — AMD FSR 3.1 on Vulkan, and FSR 4 through AMD's DLLs (client engine, menu and client QC)
+
+**Problem.** Lex: "3.1 and 4 if possible for people who can use it." The only temporal upscaler was DLSS, which needs an RTX card and files the player installs. Everyone else had FSR 1, which only sharpens the frame it is given.
+
+**Change.**
+- `r_upscale 3`, Vulkan: FSR 3.1.4 from AMD's FidelityFX SDK v1.1.4 (MIT), in vk/fsr3 (its README lists every change), built as one C++ file (vk_fsr3.cpp) without the C++ runtime library. It runs at any `r_renderscale` up to 1, where it is anti-aliasing, and needs vid_multisample 0. `r_upscale_sharpen` applies. DLSS SR wins when both are on. Anything it can't do (OpenGL, MSAA, stereo, a card or driver without what it needs) falls back to FSR 1. `vk_fsr_status` says what runs or why not.
+- `r_upscale 4`: AMD's signed `amd_fidelityfx_loader_vk.dll` and `amd_fidelityfx_upscaler_vk.dll` (FSR SDK 2.4), which exist for 64-bit Windows only. The player puts them in `fsr/` beside the executable; they are loaded by full path and are not in this repository. On a Radeon with the files there, the device features AMD's sample asks for are enabled. `vk_fsr4_status` is empty where FSR 4 can never run, and the menu offers it only when it is not.
+- tools/fsr/build-shaders.py makes the shaders' SPIR-V. 16-bit ones only for the passes AMD uses them in: the SDK's 16-bit luma pyramid reads every pixel as black, which made the picture a third darker.
+- Motion of the sky, for DLSS too: pixels no world covers had zero motion, so a 3D sky's trees and hills smeared behind a moving view. VKBE_CopySkyDepth keeps the sky room's depth before it is cleared, and ftesurf_camera_motion places those pixels with the room's own camera; a skybox only turns. Motion is also written where the previous position was off screen.
+- `vk_gpu_profile` times the upscaler. The Upscaler row in both graphics menus has FSR 3.1 and FSR 4 with the live status.
+- Menu QC: Milk_Supported asks `video_renderer` which renderer runs. Menu engines answer checkextension by name alone, so since P2667 the main menu took OpenGL for Vulkan: it offered DLSS there and said ray tracing was not supported. The in-map panel was right.
+
+**Verified.** RTX 2080 SUPER, Linux, nested compositor, paused and playing board replays.
+- Picture: at 0.67x close to full size and clearly sharper than FSR 1; at 1x smoother edges than no anti-aliasing. ahop_coast's 3D-sky trees smeared at every scale before the sky change and are clean after it; bhop_canals is clean too. Same brightness as FSR 1. 16-bit and 32-bit shaders differ by at most 0.5 of 255 on average.
+- GPU time of the upscaler: 1080p 0.67 ms at 0.5x, 1.03 at 0.67x, 1.32 at 1x; 1440p 1.4, 1.5 to 1.7 and 2.3 to 2.8. The scene itself is lighter than that here, so FSR 3.1 costs frames: bhop_canals at 1440p 2.42 ms a frame at full size, 2.36 with FSR 1 at 0.67x, 2.82 with FSR 3.1 at 0.67x; with ray tracing 2.81, 2.70 and 2.99.
+- First use takes about 0.6 s to build its pipelines, a change of size about 12 ms. They are saved with the engine's pipeline cache.
+- Validation layer with synchronization checks, through scale changes, HDR, MSAA on and off, FSR 1 and back, vid_reload and quit: only WRITE_AFTER_PRESENT, which the engine before this patch reports as well.
+- GCC 10 (release chroot), GCC 16 and MinGW, no new warnings.
+- FSR 4 path: the Windows build under Wine 11 with AMD's two DLLs loaded them, changed size, switched to the built-in FSR 3.1 and quit without an error. On this card AMD's DLL runs its own FSR 3.1.6, as bright as the built-in one, 1.13 ms at 0.67x and 1.54 ms at 1x (1080p).
+
+**Residuals.** No Radeon or Intel card here: FSR 3.1 has only run on NVIDIA, and neither AMD's FSR 4 model nor the device features enabled for it have run at all. Players, props, movers and particles have no motion vectors of their own, so they can smear, and falling snow mostly disappears (no reactive mask). DLSS gets the same sky motion but was not run with it.
+
 ## Patch 2695 — Steam's controller layout on a Wayland desktop, and room for its keyboard (client engine, menu QC)
 
 **Problem.** A Steam Deck player on 0.2.10: started from Steam in Desktop Mode, the left stick and the d-pad did the same thing, or nothing reached the game; Steam's keyboard opened behind the game. Steam gives a game its own controller layout only while it sees that game's window in front, and it sees X11 windows only. SteamOS 3.8's Desktop Mode is a Wayland session, where the game took a Wayland window, so Steam kept its Desktop layout: stick and d-pad are both the arrow keys and its virtual pad says nothing (controller_base/desktop_neptune.vdf). KWin keeps the active full-screen window above windows that are only "keep above", which is what Steam's keyboard is.

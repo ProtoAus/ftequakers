@@ -362,7 +362,9 @@ extern struct vulkaninfo_s
 	struct { double gpu, cpu; unsigned int samples; } profilewater[2];
 #define VK_PROFILE_SCENE_FIRST 8
 #define VK_PROFILE_SCENE_STAGES 5
-#define VK_PROFILE_QUERY_COUNT (VK_PROFILE_SCENE_FIRST + 2 * VK_PROFILE_SCENE_STAGES)
+#define VK_PROFILE_UPSCALE (VK_PROFILE_SCENE_FIRST + 2 * VK_PROFILE_SCENE_STAGES)	//FTESurf Patch 2697
+#define VK_PROFILE_QUERY_COUNT (VK_PROFILE_UPSCALE + 2)
+	struct { double ms; unsigned int samples; } profileupscale;
 	struct { double ms; unsigned int samples; } profilestages[VK_PROFILE_SCENE_STAGES];
 	// P2585: one real frame's breakdown, not independent maxima from different frames.
 	struct vk_acquire_profile {
@@ -456,7 +458,7 @@ extern struct vulkaninfo_s
 		size_t			maxcbufs;
 		VkFence finishedfence;
 		VkQueryPool profilepool;
-		qboolean profileactive, profilescenerecorded;
+		qboolean profileactive, profilescenerecorded, profileupscaled;
 		unsigned int profilewatermask, profilestagemask;
 		double profilewatercpu[2];
 		struct vk_acquire_profile profileacquire;
@@ -679,6 +681,8 @@ qboolean	VK_SCR_UpdateScreen			(void);
 
 void	VKBE_RenderToTextureUpdate2d(qboolean destchanged);
 struct vk_rendertarg *VKBE_RT2D_Bound(void);	//the CSQC 2D target being drawn into, or NULL
+void	VKBE_WantSkyDepth(qboolean want);	//FTESurf Patch 2697: keep the 3D sky's depth of the view drawn next
+texid_t	VKBE_SkyDepth(void);			//and that copy, or NULL: no 3D sky was drawn
 void	VKBE_RT2D_Release(void);			//end a CSQC 2D target QC left bound (frame end)
 qboolean VKBE_RT2D_BindTexture(texid_t tex);	//FTESurf Patch 2203: draw the 2D into an R2D_RT_Configure texture
 void	VKBE_TAAUniforms(const float *reproj, const float *reprojfar, const float *params, const float *size);	//FTESurf Patch 2203

@@ -19,6 +19,8 @@ static cvar_t vk_dlss = CVARFD("vk_dlss", "0", CVAR_ARCHIVE, "Experimental Vulka
 static cvar_t vk_dlss_nr = CVARFD("vk_dlss_nr", "0", CVAR_ARCHIVE, "Experimental NVIDIA DLSS 5 Neural Rendering: 0 off, 1 Subtle, 2 Medium, 3 Full. Windows Vulkan, compatible RTX, NR companion and runtime, MSAA off. Independent of vk_dlss.");
 static cvar_t vk_dlss_status = CVARFD("vk_dlss_status", "", CVAR_NOSET|CVAR_NOSAVE, "Vulkan DLSS SR availability or last world view status.");
 static cvar_t vk_dlss_nr_status = CVARFD("vk_dlss_nr_status", "", CVAR_NOSET|CVAR_NOSAVE, "Vulkan DLSS NR availability or last world view status.");
+static cvar_t vk_fsr_status = CVARFD("vk_fsr_status", "", CVAR_NOSET|CVAR_NOSAVE, "Vulkan FSR 3.1 and FSR 4 (r_upscale 3 and 4): what runs, or why it does not.");
+static cvar_t vk_fsr4_status = CVARFD("vk_fsr4_status", "", CVAR_NOSET|CVAR_NOSAVE, "AMD FSR 4 (r_upscale 4): empty where it can never run (it needs 64-bit Windows and a Radeon), else Ready or what is missing.");
 #include "vk_lowlatency.inc"
 #include "vk_smoothmotion.inc"
 static cvar_t vk_motion_preview = CVARD("vk_motion_preview", "0", "Preview camera-only motion vectors in the Vulkan main view. Native scale and no MSAA. 2 also logs history resets. Does not enable DLSS.");
@@ -103,6 +105,8 @@ void VK_RegisterVulkanCvars(void)
 	Cvar_Register (&vk_dlss_nr, VKRENDEREROPTIONS);
 	Cvar_Register (&vk_dlss_status, VKRENDEREROPTIONS);
 	Cvar_Register (&vk_dlss_nr_status, VKRENDEREROPTIONS);
+	Cvar_Register (&vk_fsr_status, VKRENDEREROPTIONS);	//FTESurf Patch 2697
+	Cvar_Register (&vk_fsr4_status, VKRENDEREROPTIONS);	//FTESurf Patch 2697
 	Cmd_AddCommandD("+dlss_compare", VK_DLSS_Compare_f, "Hold to view the scene without Neural Rendering. SR stays on; NR keeps running for instant comparison, not benchmarking.");
 	Cmd_AddCommandD("-dlss_compare", VK_DLSS_Compare_f, "Release to see Neural Rendering again.");
 	Cvar_Register (&vk_reflex, VKRENDEREROPTIONS);	//FTESurf Patch 2656
@@ -257,6 +261,7 @@ static struct vk_rendertarg postproc[4];
 static unsigned int postproc_buf;
 static struct vk_rendertarg vkfsr_rt[2];	//FTESurf Patch 2371: VK_FSR_Pass's EASU and RCAS targets
 static shader_t *vkfsr_easu, *vkfsr_rcas;
+static float vk_fsr_lodbias;	//FTESurf Patch 2697: on top of d_lodbias while FSR 3.1 or 4 draws the view
 static char vk_sourceoverlay_name[MAX_QPATH];
 static shader_t *vk_sourceoverlay_shader;
 static struct vk_rendertarg_cube vk_rt_cubemap;
@@ -1488,7 +1493,7 @@ void VK_CreateSampler(unsigned int flags, vk_image_t *img)
 	lmsampinfo.addressModeU = clamptoedge?VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE:VK_SAMPLER_ADDRESS_MODE_REPEAT;
 	lmsampinfo.addressModeV = clamptoedge?VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE:VK_SAMPLER_ADDRESS_MODE_REPEAT;
 	lmsampinfo.addressModeW = clamptoedge?VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE:VK_SAMPLER_ADDRESS_MODE_REPEAT;
-	lmsampinfo.mipLodBias = vk.lodbias;
+	lmsampinfo.mipLodBias = vk.lodbias + vk_fsr_lodbias;	//FTESurf Patch 2697
 	lmsampinfo.anisotropyEnable = (!(flags & IF_NEAREST) || pointmip) && vk.max_anistophy > 1;
 	lmsampinfo.maxAnisotropy = vk.max_anistophy;
 	lmsampinfo.compareEnable = VK_FALSE;
@@ -3011,6 +3016,8 @@ static struct
 {
 	double prevpv[16];
 	vec3_t org, forward;
+	vec3_t sky;	// P2697: how far the view is from the 3D sky's camera, in the room's own units
+	qboolean room;	// there was one
 	pxrect_t rect;
 	int width, height;
 	const model_t *world;
@@ -3022,26 +3029,30 @@ static struct
 } vkmotion;
 
 // Generate a signed, pre-HUD camera-motion texture. This reconstructs static geometry only;
-// animated objects, 3D skies, refraction and portal contents need independent motion inputs.
+// animated objects, refraction and portal contents need independent motion inputs.
+//FTESurf Patch 2697: pixels no world covers show the sky. A 3D sky's own depth and camera place them (VKBE_CopySkyDepth);
+//a skybox is infinitely far away, so only turning moves it.
 static texid_t VK_MotionVectors(struct vk_rendertarg *scene, const pxrect_t *rect, const double *pv,
 	const vec3_t org, const vec3_t forward, qboolean dlss, float jx, float jy, float vmdepth, qboolean *reset)
 {
 	const int w = scene->width, h = scene->height;
 	texid_t motion, olddepth = vk.sourcedepth;
-	double inv[16], matrix[16];
-	float reproj[16] = {0}, params[4], size[4];
-	vec3_t moved;
+	double inv[16], matrix[16], skymatrix[16];
+	float reproj[16] = {0}, reprojsky[16] = {0}, params[4], size[4];
+	texid_t skydepth = VKBE_SkyDepth(), oldcolour = vk.sourcecolour;
+	vec3_t moved, sky = {0, 0, 0};
 	qboolean history;
 	int i;
 	VkFormatProperties props;
 
+	VKBE_WantSkyDepth(false);
 	vkGetPhysicalDeviceFormatProperties(vk.gpu, vk.depthformat, &props);
 	if (!(props.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) || !scene->depth.image ||
 		!scene->depth.view || !sh_config.texfmt[PTI_RGBA16F])
 		return NULL;
 	if (!vkmotion.write)
 		vkmotion.write = R_RegisterShader("fte_camera_motion", SUF_NONE,
-			"{ program ftesurf_camera_motion affine { map $sourcedepth nodepthtest } }");
+			"{ program ftesurf_camera_motion affine { map $sourcedepth nodepthtest } { map $sourcecolour } }");
 	if (!vkmotion.write || !vkmotion.write->prog)
 		return NULL;
 	motion = R2D_RT_Configure("rt/$camera_motion", w, h, PTI_RGBA16F, (RT_IMAGEFLAGS & ~IF_LINEAR) | IF_NEAREST);
@@ -3055,20 +3066,47 @@ static texid_t VK_MotionVectors(struct vk_rendertarg *scene, const pxrect_t *rec
 		vkmotion.rect.width == rect->width && vkmotion.rect.height == rect->height && vkmotion.width == w && vkmotion.height == h &&
 		DotProduct(forward, vkmotion.forward) >= 0.5f &&
 		DotProduct(moved, moved) <= r_taa_reset.value * r_taa_reset.value && VK_TAA_MatInvert(pv, inv);
+	if (r_refdef.skyroom_spin[3])
+		skydepth = NULL;	// a turning sky: as a skybox
+	if (skydepth)
+	{	// where R_DrawSkyroom put its camera
+		VectorSubtract(org, r_refdef.skyroom_pos, sky);
+		if (r_refdef.skyroom_scale > 0 && !IS_NAN(r_refdef.skyroom_scale))
+			for (i = 0; i < 3; i++)
+				sky[i] -= (org[i] - r_refdef.skyroom_eye[i]) / r_refdef.skyroom_scale;
+	}
 	if (history)
 	{
 		VK_TAA_MatMul(vkmotion.prevpv, inv, matrix);
 		for (i = 0; i < 16; i++)
 			reproj[i] = matrix[i];
+		// The sky's camera is the view's moved by that distance, so the previous view shifted by its change sees the sky.
+		if (!vkmotion.room)
+			skydepth = NULL;
+		memcpy(matrix, vkmotion.prevpv, sizeof(matrix));
+		for (i = 0; i < 3; i++)
+		{
+			const double shift = skydepth ? (double)vkmotion.sky[i] - sky[i] : (double)vkmotion.org[i] - org[i];
+			matrix[12] += vkmotion.prevpv[i*4+0] * shift;
+			matrix[13] += vkmotion.prevpv[i*4+1] * shift;
+			matrix[14] += vkmotion.prevpv[i*4+2] * shift;
+			matrix[15] += vkmotion.prevpv[i*4+3] * shift;
+		}
+		VK_TAA_MatMul(matrix, inv, skymatrix);
+		for (i = 0; i < 16; i++)
+			reprojsky[i] = skymatrix[i];
 	}
+	vkmotion.room = VectorLength(sky) > 0;
+	VectorCopy(sky, vkmotion.sky);
 	if (!history && !dlss && vk_motion_preview.ival == 2)
 		Con_Printf("[vk_motion_preview] history reset at rendered frame %u\n", vkmotion.frame);
 	*reset = !history;
-	Vector4Set(params, !history, vmdepth, 0, 0); // the weapon moves with the camera: no motion
+	Vector4Set(params, !history, vmdepth, !!skydepth, 0); // the weapon moves with the camera: no motion
 	Vector4Set(size, w, h, jx, jy);
 	VK_TAA_DepthLayout(scene, true);
-	VKBE_TAAUniforms(reproj, reproj, params, size);
+	VKBE_TAAUniforms(reproj, reprojsky, params, size);
 	vk.sourcedepth = &scene->q_depth;
+	vk.sourcecolour = skydepth ? skydepth : &scene->q_depth;
 	R2D_ImageColours(1, 1, 1, 1);
 	R2D_ScalePic(0, 0, vid.fbvwidth, vid.fbvheight, vkmotion.write);
 	if (R2D_Flush)
@@ -3076,6 +3114,7 @@ static texid_t VK_MotionVectors(struct vk_rendertarg *scene, const pxrect_t *rec
 	VKBE_RT2D_Release();
 	VKBE_TAAUniforms(NULL, NULL, NULL, NULL);
 	vk.sourcedepth = olddepth;
+	vk.sourcecolour = oldcolour;
 	VK_TAA_DepthLayout(scene, false);
 
 	memcpy(vkmotion.prevpv, pv, sizeof(vkmotion.prevpv));
@@ -3108,6 +3147,8 @@ static qboolean VK_MotionPreview(texid_t motion)
 	vk.sourcecolour = oldcolour;
 	return true;
 }
+
+#include "vk_fsr.inc"	//FTESurf Patch 2697
 
 void VK_SetupViewPortProjection(qboolean flipy, const float eyematrix[12], const float fovoverrides[4], const float projmatrix[16])
 {
@@ -4135,6 +4176,24 @@ static shader_t *VK_FSR_Shader(const char *name, const char *program)
 			"}\n"
 		"}\n", program));
 }
+//FTESurf Patch 2697: time DLSS SR and FSR for vk_gpu_profile, in command buffers of its own (a render pass is open in
+//theirs). FSR 1's last pass can be in the screen's, which counts as backbuffer time.
+static void VK_ProfileUpscale(qboolean end)
+{
+	VkCommandBufferBeginInfo begin = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+	VkCommandBuffer cmd;
+	if (!vk.frame || !vk.frame->profileactive || r_refdef.recurse || vk.frame->profileupscaled)
+		return;
+	begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+	cmd = VK_AllocFrameCBuf();
+	vkBeginCommandBuffer(cmd, &begin);
+	if (!end)
+		vkCmdResetQueryPool(cmd, vk.frame->profilepool, VK_PROFILE_UPSCALE, 2);
+	vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, vk.frame->profilepool, VK_PROFILE_UPSCALE + !!end);
+	vkEndCommandBuffer(cmd);
+	VK_Submit_Work(cmd, VK_NULL_HANDLE, 0, VK_NULL_HANDLE, VK_NULL_HANDLE, NULL, NULL);
+	vk.frame->profileupscaled = end;
+}
 static struct vk_rendertarg *VK_FSR_Pass(struct vk_rendertarg *source, struct vk_rendertarg *screen, const pxrect_t *rect)
 {
 	extern cvar_t r_capturelog;
@@ -4410,6 +4469,7 @@ static void VK_R_RenderView_Window(void)
 	qboolean blurview, blurpass = false;
 	struct vk_rendertarg *blurscene = NULL;
 	qboolean fsrview;	//FTESurf Patch 2371: r_upscale's FSR upscales this view
+	qboolean fsr3view = false;	//FTESurf Patch 2697: FSR 3.1 or 4 does (vk_fsr.inc)
 
 	VKBE_ScreenWaterNewView();	//FTESurf Patch 2490: screen water copies once per view
 	if (!rtview)
@@ -4602,7 +4662,7 @@ static void VK_R_RenderView_Window(void)
 		vktaa.jitter = true;
 		vktaa.curpvset = false;
 	}
-	fsrview = r_upscale.ival == 1 && renderscale > 0 && renderscale < 1 && !rtview && !(r_refdef.flags & RDF_NOWORLDMODEL) &&
+	fsrview = r_upscale.ival >= 1 && renderscale > 0 && renderscale < 1 && !rtview && !(r_refdef.flags & RDF_NOWORLDMODEL) &&
 		r_refdef.stereomethod == STEREO_OFF && r_refdef.useperspective && !vid.vr;
 
 	//
@@ -4632,14 +4692,16 @@ static void VK_R_RenderView_Window(void)
 	}
 	screenrect = r_refdef.pxrect;
 	dlssview = temporalview && !motionview && vk_dlss.ival && VK_DLSS_Size(vk_dlss.ival, screenrect);
+	fsr3view = temporalview && !motionview && !dlssview && VK_FSR3_Size(renderscale, &screenrect);
 	nrview = temporalview && !motionview && vkdlss.nr.available && vk_dlss_nr.ival >= 1 && vk_dlss_nr.ival <= 3;
 	if (!rtview && !*dest && !r_refdef.recurse && !(r_refdef.flags & RDF_NOWORLDMODEL) && !scr_disabled_for_loading &&
 		(!vkmotion.valid || vkmotion.lastframe != vkmotion.frame))
 	{
 		VK_DLSS_View(&vkdlss.sr, vk_dlss.ival, dlssview);
 		VK_DLSS_View(&vkdlss.nr, vk_dlss_nr.ival, nrview);
+		VK_FSR3_View(fsr3view);
 	}
-	if (taaview && dlssview)
+	if (taaview && (dlssview || fsr3view))
 		vktaa.valid = false;
 	if (dlssview)
 	{
@@ -4657,6 +4719,19 @@ static void VK_R_RenderView_Window(void)
 		r_refdef.pxrect.height = r_refdef.pxrect.maxheight = vkdlss.ih;
 	}
 
+	else if (fsr3view)
+	{	//FTESurf Patch 2697: the same, at r_renderscale
+		VK_FSR3_Jitter(&dlssjx, &dlssjy);
+		vktaa.jx = -2 * dlssjx / vkup.iw;
+		vktaa.jy = 2 * dlssjy / vkup.ih;
+		vktaa.jitter = true;
+		vktaa.curpvset = false;
+		taaview = false;
+		r_refdef.flags |= RDF_RENDERSCALE;
+		r_refdef.pxrect.width = vkup.iw;
+		r_refdef.pxrect.height = r_refdef.pxrect.maxheight = vkup.ih;
+	}
+
 	if (rtview)
 	{	//vrect is in the target's pixels (VK_Set2D gave CSQC its size)
 		const int w = rtscreen->width, h = rtscreen->height;
@@ -4668,7 +4743,7 @@ static void VK_R_RenderView_Window(void)
 		r_refdef.pxrect.maxheight = h;
 		screenrect = r_refdef.pxrect;
 	}
-	else if (!dlssview && (renderscale != 1.0 || vk.multisamplebits != VK_SAMPLE_COUNT_1_BIT))
+	else if (!dlssview && !fsr3view && (renderscale != 1.0 || vk.multisamplebits != VK_SAMPLE_COUNT_1_BIT))
 	{
 		r_refdef.flags |= RDF_RENDERSCALE;
 		if (renderscale < 0)
@@ -4728,7 +4803,7 @@ static void VK_R_RenderView_Window(void)
 	if (!rtview && !(r_refdef.flags & RDF_NOWORLDMODEL) && VK_R_RenderScene_Cubemap(rt))
 	{
 		r_refdef.flags &= ~RDF_FISHEYE;
-		taaview = fsrview = motionview = dlssview = nrview = false;	//not one perspective camera
+		taaview = fsrview = fsr3view = motionview = dlssview = nrview = false;	//not one perspective camera
 		if (vklw_view)
 			LateWarp_ViewDrawn();	//FTESurf Patch 2657: composited as drawn
 	}
@@ -4740,7 +4815,8 @@ static void VK_R_RenderView_Window(void)
 		speedblur.capture = false;
 		if (blurpass && rt != rtscreen)
 			blurscene = rt;
-		if (motionview || dlssview || nrview)
+		VKBE_WantSkyDepth(motionview || dlssview || fsr3view || nrview);	//FTESurf Patch 2697
+		if (motionview || dlssview || fsr3view || nrview)
 		{
 			double view[16], proj[16];
 			int i;
@@ -4749,7 +4825,9 @@ static void VK_R_RenderView_Window(void)
 				view[i] = r_refdef.m_view[i];
 				proj[i] = r_refdef.m_projection_std[i];
 			}
-			if ((dlssview || taaview) && vktaa.curpvset)
+			if (fsr3view)
+				VK_FSR3_Camera();
+			if ((dlssview || fsr3view || taaview) && vktaa.curpvset)
 			{
 				memcpy(motionpv, vktaa.curpv, sizeof(motionpv));
 				if (taaview)
@@ -4851,24 +4929,38 @@ static void VK_R_RenderView_Window(void)
 		}
 	}
 	vktaa.jitter = false;	//FTESurf Patch 2203
-	if ((motionview || nrview || dlssview) && rt != rtscreen)
+	if ((motionview || nrview || dlssview || fsr3view) && rt != rtscreen)
 	{
 		qboolean reset;
 		float dt = bound(0.0, (realtime - vkmotion.lasttime) * 1000.0, 250.0);
 		struct vk_rendertarg *scene = rt;
-		texid_t motion = VK_MotionVectors(scene, &screenrect, motionpv, motionorg, motionforward, dlssview || nrview, dlssjx, dlssjy, motionvm, &reset);
-		if (!motion || (dlssview && !vktaa.curpvset))
+		texid_t motion = VK_MotionVectors(scene, &screenrect, motionpv, motionorg, motionforward, dlssview || fsr3view || nrview, dlssjx, dlssjy, motionvm, &reset);
+		if (!motion || ((dlssview || fsr3view) && !vktaa.curpvset))
 		{
+			if (fsr3view) VK_FSR3_Failed("Motion inputs unavailable");
 			if (dlssview) VK_DLSS_Failed(&vkdlss.sr, "Motion inputs unavailable");
 			if (nrview) VK_DLSS_Failed(&vkdlss.nr, "Motion inputs unavailable");
 		}
-		else if (dlssview || nrview)
+		else if (dlssview || fsr3view || nrview)
 		{
 			if (dlssview)
 			{
+				VK_ProfileUpscale(false);
 				rt = VK_DLSS_Pass(&vkdlss.sr, scene, rt, motion, reset, dlssjx, dlssjy, dt);
+				VK_ProfileUpscale(true);
 				if (rt != scene)
 					r_refdef.flags &= ~RDF_ANTIALIAS;
+			}
+			else if (fsr3view)
+			{
+				VK_ProfileUpscale(false);
+				rt = VK_FSR3_Pass(scene, motion, reset, dlssjx, dlssjy, dt);
+				VK_ProfileUpscale(true);
+				if (rt != scene)
+				{
+					fsrview = false;	//else FSR 1 has it below
+					r_refdef.flags &= ~RDF_ANTIALIAS;
+				}
 			}
 			else if (taaview)
 			{
@@ -4877,7 +4969,7 @@ static void VK_R_RenderView_Window(void)
 			}
 			if (nrview)
 			{
-				if (dlssview && rt == scene)	// failed SR left a jittered, low-resolution scene
+				if ((dlssview || fsr3view) && rt == scene)	// failed SR left a jittered, low-resolution scene
 					VK_DLSS_View(&vkdlss.nr, 0, false);
 				else
 				{
@@ -4903,7 +4995,11 @@ static void VK_R_RenderView_Window(void)
 	if (blurscene && rt->width == blurscene->width && rt->height == blurscene->height)	// not over a DLSS upscale
 		rt = VK_SpeedBlur_Pass(rt, blurscene);	// post-TAA colour, original scene depth
 	if (fsrview && rt != rtscreen)
+	{
+		VK_ProfileUpscale(false);
 		rt = VK_FSR_Pass(rt, rtscreen, &screenrect);	//FTESurf Patch 2371: then FSR (rtscreen if it drew the screen)
+		VK_ProfileUpscale(true);
+	}
 
 	if (r_refdef.flags & RDF_ALLPOSTPROC)
 	{
@@ -5871,7 +5967,7 @@ qboolean VK_SCR_GrabBackBuffer(void)
 	//grab the first unused
 	Sys_LockConditional(vk.submitcondition);
 	// Use rendered-frame continuity, not host ticks (which can advance without acquiring a backbuffer).
-	if (vk_motion_preview.ival || (vk_dlss.ival && vkdlss.sr.available) || (vk_dlss_nr.ival && vkdlss.nr.available))
+	if (vk_motion_preview.ival || (vk_dlss.ival && vkdlss.sr.available) || (vk_dlss_nr.ival && vkdlss.nr.available) || (r_upscale.ival >= 3 && vkup.available))
 		++vkmotion.frame;
 	else
 		vkmotion.valid = false;
@@ -5911,7 +6007,7 @@ qboolean VK_SCR_GrabBackBuffer(void)
 		VKBE_ResetPushState();
 	}
 
-	vk.frame->profileactive = vk.frame->profilescenerecorded = false;
+	vk.frame->profileactive = vk.frame->profilescenerecorded = vk.frame->profileupscaled = false;
 	vk.frame->profilewatermask = vk.frame->profilestagemask = 0;
 	vk.frame->profiletarget = NULL;
 	if (profile)
@@ -5946,6 +6042,7 @@ qboolean VK_SCR_GrabBackBuffer(void)
 		vk.profileframes = vk.profilesceneframes = 0;
 		memset(vk.profilewater, 0, sizeof(vk.profilewater));
 		memset(vk.profilestages, 0, sizeof(vk.profilestages));
+		memset(&vk.profileupscale, 0, sizeof(vk.profileupscale));
 		memset(&vk.profileworst, 0, sizeof(vk.profileworst));
 	}
 	VK_PipelineHud_FrameStart();	//FTESurf Patch 2204
@@ -6079,6 +6176,8 @@ void VK_Presented(void *fw)
 				VK_ProfileSpan(frame->profilepool, VK_PROFILE_SCENE_FIRST + i * 2, &vk.profilestages[i].ms))
 				++vk.profilestages[i].samples;
 		}
+		if (frame->profileupscaled && VK_ProfileSpan(frame->profilepool, VK_PROFILE_UPSCALE, &vk.profileupscale.ms))
+			++vk.profileupscale.samples;
 		if (frame->profilescenerecorded && VK_ProfileSpan(frame->profilepool, 2, &vk.profilescenems))
 			++vk.profilesceneframes;
 		if (VK_ProfileSpan(frame->profilepool, 0, &vk.profilems))
@@ -6116,6 +6215,9 @@ void VK_Presented(void *fw)
 					Con_Printf("vk_gpu_profile: first %s %.3f ms GPU span, %.3f ms CPU recording (%u samples)\n",
 						i ? "refraction" : "reflection", vk.profilewater[i].gpu / n, vk.profilewater[i].cpu / n, n);
 			}
+			if (vk.profileupscale.samples)
+				Con_Printf("vk_gpu_profile: upscaler %.3f ms GPU span (%u samples)\n",
+					vk.profileupscale.ms / vk.profileupscale.samples, vk.profileupscale.samples);
 			if (frame->profilescenerecorded && frame->profilestagemask)
 			{
 				static const char *const names[VK_PROFILE_SCENE_STAGES] = {"sky", "opaque", "transparent", "realtime lights", "render queue"};
@@ -6128,6 +6230,7 @@ void VK_Presented(void *fw)
 			}
 			memset(vk.profilewater, 0, sizeof(vk.profilewater));
 			memset(vk.profilestages, 0, sizeof(vk.profilestages));
+			memset(&vk.profileupscale, 0, sizeof(vk.profileupscale));
 			vk.profilems = vk.profilescenems = 0;
 			vk.profileframes = vk.profilesceneframes = 0;
 		}
@@ -7826,7 +7929,7 @@ qboolean VK_Init(rendererstate_t *info, const char *const*sysextnames, unsigned 
 #endif
 
 	{
-		const char *devextensions[1+countof(knowndevexts)+FTE_NGX_EXT_LIMIT];
+		const char *devextensions[1+countof(knowndevexts)+FTE_NGX_EXT_LIMIT+8];
 		unsigned int numdevextensions = 0;
 		float queue_priorities[2] = {0.8, 1.0};
 		VkDeviceQueueCreateInfo queueinf[2] = {{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO},{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO}};
@@ -7946,6 +8049,8 @@ qboolean VK_Init(rendererstate_t *info, const char *const*sysextnames, unsigned 
 			Con_DPrintf("Using separate queue families\n");
 		}
 
+		if (queueprops[vk.queuefam[0]].queueFlags & VK_QUEUE_COMPUTE_BIT)
+			VK_FSR3_Features(&avail, &features, &vk12features, &next, devextensions, &numdevextensions, countof(devextensions));	//FTESurf Patch 2697
 		free(queueprops);
 
 		devinf.pQueueCreateInfos = queueinf;
@@ -8217,6 +8322,7 @@ void VK_Shutdown(void)
 	vk_shotdraining = false;
 	VK_FreeUploadFences();
 	VK_FreeTextureStages();
+	VK_FSR3_Shutdown();	//FTESurf Patch 2697
 	VK_DLSS_Shutdown();
 #ifdef VK_API_VERSION_1_2
 	VK_LowLatency_Shutdown();	//FTESurf Patch 2656
