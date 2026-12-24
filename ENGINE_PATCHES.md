@@ -1,5 +1,9 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2694 — The engine of 0.2.10
+
+Patch 2693 merged with Patch 2692. One source change: `in_evdev.c` no longer includes `input.h` a second time (`quakedef.h` has it already). GCC 13 and later accept the repeated enum; the GCC 10 that release builds use does not. Before landing client C code, compile it with the release build's GCC 10 too.
+
 ## Patch 2693 — NVIDIA Smooth Motion as a setting (Vulkan on Linux; client engine + menu and client QC)
 
 **Problem.** The NVIDIA driver can show a generated frame between two real ones on an RTX 40 or newer, but on Linux only through a launch option (NVPRESENT_ENABLE_SMOOTH_MOTION=1), which nobody finds.

@@ -8,7 +8,6 @@
   pads and most drivers are tested against SDL. SDL's environment variables are how Steam tells a game which devices it has
   taken over: without them the Steam Deck's own controls would arrive twice.*/
 #include "quakedef.h"
-#include "input.h"
 
 #ifdef __linux__
 #include <linux/input.h>
