@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2680 — An even grain across the Christmas snow
+
+**Problem.** After Patch 2678 the snow was sharp underfoot and sharp far away, with a soft band between: the 0.1875-unit crystals had faded before the 0.75-unit grain was strong enough to replace them.
+
+**Change.** Raise the 0.75-unit grain from 0.065 to 0.115 as the projected pixel footprint grows from 0.05 to 0.2 units, in all six copies of `snow_detail`. The noise value was already computed there: no new lookup, texture or pass.
+
+**Verified.** Fine contrast per 40-pixel row, floor at pitch 23 and 8 on surf_beginner, 1080p: P2633 0.18-1.00%, P2678 0.53-0.97%, now 0.70-0.97%, the same in Linux GL and Vulkan. Offline against 16x supersampling the error stays at or under what the close-up snow already has (0.07%). EGL footprint sweep and nine Vulkan programs pass. Not measured: frame time. In motion and on Windows it still needs a human look.
+
 ## Patch 2669 — Light a map's props while it loads, and faster animation on the CPU
 
 **Problem.** On dense Source maps, groups of props sent as normal entities were lit the first time they came into view: 7 to 15 ms frames at the same places on every run (bhop_canals 32, 57 and 100 s). Animated models moved their vertices one number at a time on the CPU.

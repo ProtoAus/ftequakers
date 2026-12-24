@@ -7932,7 +7932,8 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "float g = snow_powder(xy * (1.0/3.0)).x * 0.07 * (1.0 - smoothstep(0.0, 3.0 * 0.65, foot));\n"
 "float r1 = 1.0 - smoothstep(0.0, 0.75 * 0.65, foot);\n"
 "if (r1 > 0.0)\n"
-"g += snow_powder(mat2(0.6, -0.8, 0.8, 0.6) * xy * (4.0/3.0) + 3.17).x * (0.065 * r1);\n"
+// P2680: stronger where the crystals below have faded: no soft band between near and far.
+"g += snow_powder(mat2(0.6, -0.8, 0.8, 0.6) * xy * (4.0/3.0) + 3.17).x * ((0.065 + 0.05 * smoothstep(0.05, 0.2, foot)) * r1);\n"
 "float dust = 1.0 - smoothstep(0.0, 0.1875 * 0.70, foot);\n"
 "if (dust > 0.0)\n"
 "{\n"

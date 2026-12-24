@@ -90,7 +90,8 @@ vec3 snow_detail(vec2 xy, vec2 p, float big, float mid, float fine, float foot)
 		float g = snow_powder(xy * (1.0/3.0)).x * 0.07 * (1.0 - smoothstep(0.0, 3.0 * 0.65, foot));
 		float r1 = 1.0 - smoothstep(0.0, 0.75 * 0.65, foot);
 		if (r1 > 0.0)
-			g += snow_powder(mat2(0.6, -0.8, 0.8, 0.6) * xy * (4.0/3.0) + 3.17).x * (0.065 * r1);
+			// P2680: stronger where the crystals below have faded: no soft band between near and far.
+			g += snow_powder(mat2(0.6, -0.8, 0.8, 0.6) * xy * (4.0/3.0) + 3.17).x * ((0.065 + 0.05 * smoothstep(0.05, 0.2, foot)) * r1);
 		float dust = 1.0 - smoothstep(0.0, 0.1875 * 0.70, foot);
 		if (dust > 0.0)
 		{
