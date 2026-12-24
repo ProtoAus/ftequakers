@@ -58,6 +58,25 @@ static const int ev_axiskeys[EB_COUNT] =
 #define AX_NONE -1
 #define AX_HAT -2
 
+/*FTESurf Patch 2692: rumble. Giving an effect to Steam's virtual pad waits for Steam to answer (the kernel's uinput.c, up to 30
+  seconds), so that has a thread and a file of its own. The thread opens the node at a pad's first rumble and never touches evpad.*/
+static struct evff_s
+{
+	//under evff_cond
+	qboolean used;		//set by the main thread, cleared by the other
+	qboolean gone;		//the pad was closed
+	int padfd;			//and what it was read from: closing that waits for Steam as well
+	char node[32];
+	quint16_t low, high;
+	int length;			//milliseconds
+	unsigned int wanted, done;
+	int error;			//why it has none, for the main thread to say
+	//the thread's own
+	int fd;				//-1: not opened yet, -2: has no rumble
+	struct ff_effect fx;
+} evff[16];		//twice the pads: a closed one may still be waiting for its thread
+static void *evff_cond;
+
 static struct evpad_s
 {
 	int fd;				//-1: free
@@ -73,9 +92,11 @@ static struct evpad_s
 	int numheld;
 	unsigned int axisbuttons;	//1<<EB_*
 	qboolean dropped;	//the kernel's queue overflowed: ignore events up to the next report, then ask for the state
+	struct evff_s *ff;
+	double rumbleend;	//0: silent
 } evpad[8];
 static int ev_notify = -1;
-static qboolean ev_started, ev_rescan;
+static qboolean ev_started, ev_rescan, ev_norumble;
 
 static int EV_AllocateDevID(void)
 {	//as in_win.c: the first press gives a pad its player
@@ -156,9 +177,135 @@ static void EV_SendKey(struct evpad_s *p, int qkey, qboolean down)
 		p->held[i] = p->held[--p->numheld];
 	IN_KeyEvent(p->devid, down, qkey, 0);
 }
+
+static int EV_RumbleThread(void *unused)
+{
+	struct evff_s *f, now;
+	struct input_event play;
+	char path[64];
+	int err;
+	Sys_LockConditional(evff_cond);
+	for (;;)
+	{
+		for (f = evff; f < evff+countof(evff) && f->wanted == f->done; f++)
+			;
+		if (f == evff+countof(evff))
+		{
+			Sys_ConditionWait(evff_cond);
+			continue;
+		}
+		f->done = f->wanted;
+		now = *f;
+		Sys_UnlockConditional(evff_cond);
+
+		err = 0;
+		if (f->fd == -1 && !now.gone)
+		{
+			Q_snprintfz(path, sizeof(path), EVDIR"/%s", now.node);
+			f->fd = open(path, O_RDWR|O_NONBLOCK|O_CLOEXEC);
+			memset(&f->fx, 0, sizeof(f->fx));
+			f->fx.type = FF_RUMBLE;	//the kernel makes this a sine for a pad that only has those
+			f->fx.id = -1;
+			if (f->fd < 0)
+			{
+				err = errno;
+				f->fd = -2;
+			}
+		}
+		if (f->fd >= 0)
+		{	//as SDL does it, silence included: a new strength for the same effect, then play
+			f->fx.u.rumble.strong_magnitude = now.low;
+			f->fx.u.rumble.weak_magnitude = now.high;
+			f->fx.replay.length = now.length;
+			if (ioctl(f->fd, EVIOCSFF, &f->fx) < 0)
+			{
+				f->fx.id = -1;	//the driver may have lost it
+				if (ioctl(f->fd, EVIOCSFF, &f->fx) < 0)
+					err = errno;
+			}
+			if (!err)
+			{
+				memset(&play, 0, sizeof(play));
+				play.type = EV_FF;
+				play.code = f->fx.id;
+				play.value = 1;
+				if (write(f->fd, &play, sizeof(play)) < 0)
+					err = errno;
+			}
+			if (err || now.gone)
+			{
+				close(f->fd);	//stops what still plays
+				f->fd = -2;
+			}
+		}
+		if (now.gone)
+			close(now.padfd);
+
+		Sys_LockConditional(evff_cond);
+		if (err)
+			f->error = err;
+		if (now.gone)
+			f->used = false;
+	}
+	return 0;
+}
+static void EV_Rumble(struct evpad_s *p, unsigned int low, unsigned int high, unsigned int length, qboolean gone)
+{
+	struct evff_s *f = p->ff;
+	int i;
+	if (!f)
+	{
+		void *thread;
+		if (!(low|high))
+			return;
+		if (!evff_cond)
+		{
+			evff_cond = Sys_CreateConditional();
+			thread = evff_cond?Sys_CreateThread("rumble", EV_RumbleThread, NULL, THREADP_NORMAL, 0):NULL;
+			if (!thread)
+			{
+				Con_Printf("Controller rumble: no thread\n");
+				ev_norumble = true;
+				return;
+			}
+			Sys_DetachThread(thread);
+		}
+		if (ev_norumble)
+			return;
+		Sys_LockConditional(evff_cond);
+		for (i = 0; i < countof(evff) && evff[i].used; i++)
+			;
+		if (i < countof(evff))
+		{
+			f = p->ff = &evff[i];
+			f->used = true;
+			f->gone = false;
+			f->error = 0;
+			f->fd = -1;
+			Q_strncpyz(f->node, p->node, sizeof(f->node));
+		}
+		Sys_UnlockConditional(evff_cond);
+		if (!f)
+			return;
+	}
+	if (!(low|high) && !p->rumbleend && !gone)
+		return;	//is silent
+	Sys_LockConditional(evff_cond);
+	f->low = low;
+	f->high = high;
+	f->length = length;
+	f->gone = gone;
+	f->padfd = p->fd;
+	f->wanted++;
+	Sys_ConditionSignal(evff_cond);
+	Sys_UnlockConditional(evff_cond);
+	p->rumbleend = (low|high)?Sys_DoubleTime() + length/1000.0:0;
+}
+
 static void EV_ReleaseAll(struct evpad_s *p)
 {
 	int i;
+	EV_Rumble(p, 0, 0, 0, false);
 	while (p->numheld)
 		EV_SendKey(p, p->held[p->numheld-1], false);
 	p->axisbuttons = 0;
@@ -243,7 +390,11 @@ static void EV_Close(struct evpad_s *p, const char *why)
 	if (p->fd < 0)
 		return;
 	EV_ReleaseAll(p);
-	close(p->fd);
+	if (p->ff)
+		EV_Rumble(p, 0, 0, 0, true);	//closes it
+	else
+		close(p->fd);
+	p->ff = NULL;
 	p->fd = -1;
 	if (why)
 		Con_Printf("Controller %s: %s\n", why, p->name);
@@ -510,6 +661,13 @@ void EVDEV_Commands(void)
 		if (!vid.activeapp && wasactive)
 			EV_ReleaseAll(p);
 		EV_Read(p);
+		if (p->rumbleend && Sys_DoubleTime() >= p->rumbleend)
+			EV_Rumble(p, 0, 0, 0, false);	//the driver should have stopped it by now
+		if (p->ff && p->ff->error)
+		{
+			Con_DPrintf("No rumble on %s: %s\n", p->name, strerror(p->ff->error));
+			p->ff->error = 0;
+		}
 		if (p->fd < 0 || p->devid == DEVID_UNSET || !vid.activeapp)
 			continue;
 		for (a = 0; a < countof(p->axis); a++)
@@ -521,6 +679,16 @@ void EVDEV_Commands(void)
 		}
 	}
 	wasactive = vid.activeapp;
+}
+//replaces what the pad was doing; low is the heavy motor
+void EVDEV_Rumble(int id, quint16_t low, quint16_t high, quint32_t duration)
+{
+	int i;
+	if (!vid.activeapp || !duration)
+		low = high = 0;
+	for (i = 0; i < countof(evpad); i++)
+		if (evpad[i].fd >= 0 && evpad[i].devid == id && evpad[i].devid != DEVID_UNSET)
+			EV_Rumble(&evpad[i], low, high, min(duration, 0x7fff), false);
 }
 void EVDEV_Init(void)
 {
