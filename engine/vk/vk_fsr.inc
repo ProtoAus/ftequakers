@@ -20,6 +20,7 @@ static struct
 {
 	qboolean available;		// the device can run FSR 3.1
 	qboolean dll;			// AMD's FSR 4 files are there
+	qboolean offer4;		// the card could run FSR 4: the menu shows it, and installs what is missing
 	qboolean half;			// 16-bit shader maths is enabled
 	const char *no4;		// why r_upscale 4 is running FSR 3.1
 	char error4[160];
@@ -58,6 +59,150 @@ static void VK_FSR4_Status(const char *status)
 }
 
 #if defined(_WIN32) && defined(_WIN64)
+/* FTESurf Patch 2703: the menu's Install button. AMD's two DLLs, one exact version from AMD's own GitHub, into fsr/ beside
+ * the game. A file only gets its real name once its size and SHA-256 were right. No address comes from QC, a cvar or a
+ * server, and nothing starts without a click (PF_m_sys_fsr4_install). */
+#ifndef FSR4_URL
+#define FSR4_URL "https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/7539ae8b6568ad29ed78a753404351daf3b5cca7/Kits/FidelityFX/signedbin/"
+#endif
+static const struct
+{
+	const char *name;
+	unsigned int size;
+	const char *sha256;
+} vk_fsr4_files[] = {
+	{"amd_fidelityfx_loader_vk.dll", 39184, "38a56a01fb3565c0757d9f5c1e4e69de4b65e5f2e5769b323b200dc1f142bab9"},
+	{"amd_fidelityfx_upscaler_vk.dll", 36135696, "4a7e895af6e0b615d40a84d59eb8c2b1054ad91cdd0c739567940270d51bdab7"}
+};
+static struct
+{	// not in vkup: a download outlives a video restart
+	int active;		// files still coming
+	qboolean installed;	// since the renderer started, which has to start again to use them
+	const char *error;
+	volatile unsigned int bytes[countof(vk_fsr4_files)];	// each written by its own download's thread
+} vk_fsr4_get;
+
+struct vk_fsr4_out
+{	// counts what goes through it
+	vfsfile_t pub;
+	vfsfile_t *f;
+	volatile unsigned int *bytes;
+};
+static int QDECL VK_FSR4_Write(struct vfsfile_s *file, const void *buffer, int len)
+{
+	struct vk_fsr4_out *o = (struct vk_fsr4_out *)file;
+	len = VFS_WRITE(o->f, buffer, len);
+	if (len > 0)
+		*o->bytes += len;
+	return len;
+}
+static qboolean QDECL VK_FSR4_Close(struct vfsfile_s *file)
+{
+	struct vk_fsr4_out *o = (struct vk_fsr4_out *)file;
+	qboolean good = VFS_CLOSE(o->f);	// FS_Hash_ValidateWrites: false for a wrong size or checksum
+	Z_Free(o);
+	return good;
+}
+
+static qboolean VK_FSR4_HaveFiles(void)
+{
+	vfsfile_t *file;
+	unsigned int i;
+	for (i = 0; i < countof(vk_fsr4_files); i++)
+	{
+		if (!(file = FS_OpenVFS(va("fsr/%s", vk_fsr4_files[i].name), "rb", FS_BINARYPATH)))
+			return false;
+		VFS_CLOSE(file);
+	}
+	return true;
+}
+
+static void VK_FSR4_ShowInstall(void)
+{
+	double got = 0, all = 0;
+	unsigned int i;
+	if (!vkup.offer4 || vkup.dll)
+		return;
+	for (i = 0; i < countof(vk_fsr4_files); i++)
+	{
+		got += vk_fsr4_get.bytes[i];
+		all += vk_fsr4_files[i].size;
+	}
+	VK_FSR4_Status(vk_fsr4_get.active ? va("Downloading, %i%%", (int)(100 * got / all)) : vk_fsr4_get.installed ? "Installed" :
+		vk_fsr4_get.error ? vk_fsr4_get.error : "Not installed");
+}
+static void VK_FSR4_Tick(int iarg, void *data)
+{
+	if (!vk_fsr4_get.active)
+		return;
+	VK_FSR4_ShowInstall();
+	Cmd_AddTimer(0.25, VK_FSR4_Tick, 0, &iarg, sizeof(iarg));
+}
+static void VK_FSR4_Got(int iarg, void *data)
+{
+	const char *name = vk_fsr4_files[iarg >> 1].name;
+	char part[MAX_QPATH], file[MAX_QPATH];
+	Q_snprintfz(part, sizeof(part), "fsr/%s.part", name);
+	Q_snprintfz(file, sizeof(file), "fsr/%s", name);
+	if (iarg & 1)
+	{
+		FS_Remove(file, FS_BINARYPATH);	// Windows does not rename onto a file
+		if (!FS_Rename(part, file, FS_BINARYPATH))
+			vk_fsr4_get.error = "Cannot write to the fsr folder";
+	}
+	else
+	{
+		FS_Remove(part, FS_BINARYPATH);
+		vk_fsr4_get.error = "Download failed, try again";
+	}
+	if (--vk_fsr4_get.active)
+		return;
+	vk_fsr4_get.installed = !vk_fsr4_get.error;
+	if (vk_fsr4_get.error)
+		Con_Printf(CON_WARNING"[FSR] AMD's FSR 4 files: %s\n", vk_fsr4_get.error);
+	else
+		Con_Printf("[FSR] AMD's FSR 4 files are in the fsr folder; vid_restart to use them\n");
+	VK_FSR4_ShowInstall();
+}
+static void VK_FSR4_Fetched(struct dl_download *dl)
+{	// on the download's thread. Closing the file here is what checks it.
+	int iarg = dl->user_sequence << 1;
+	if (dl->file && VFS_CLOSE(dl->file) && dl->status == DL_FINISHED)
+		iarg |= 1;
+	dl->file = NULL;
+	Cmd_AddTimer(0, VK_FSR4_Got, iarg, &iarg, sizeof(iarg));
+}
+static void VK_FSR4_Fetch(int i)
+{
+	struct vk_fsr4_out *o;
+	struct dl_download *dl;
+	vfsfile_t *f = FS_OpenVFS(va("fsr/%s.part", vk_fsr4_files[i].name), "wb", FS_BINARYPATH);
+	vk_fsr4_get.bytes[i] = 0;
+	if (!f)
+	{
+		vk_fsr4_get.error = "Cannot write to the fsr folder";
+		return;
+	}
+	o = Z_Malloc(sizeof(*o));
+	o->pub.WriteBytes = VK_FSR4_Write;
+	o->pub.Close = VK_FSR4_Close;
+	o->pub.seekstyle = SS_UNSEEKABLE;
+	o->f = FS_Hash_ValidateWrites(f, vk_fsr4_files[i].name, vk_fsr4_files[i].size, &hash_sha2_256, vk_fsr4_files[i].sha256);
+	o->bytes = &vk_fsr4_get.bytes[i];
+	if (!(dl = HTTP_CL_Get(va(FSR4_URL"%s", vk_fsr4_files[i].name), NULL, VK_FSR4_Fetched)))
+	{
+		VFS_CLOSE(&o->pub);
+		vk_fsr4_get.error = "Download failed, try again";
+		return;
+	}
+	dl->user_sequence = i;
+	dl->file = &o->pub;
+	dl->isquery = true;	// the menu shows its progress
+	dl->sizelimit = vk_fsr4_files[i].size;
+	vk_fsr4_get.active++;
+	DL_CreateThread(dl, NULL, NULL);
+}
+
 static qboolean VK_FSR3_HaveExtension(const VkExtensionProperties *ext, unsigned int count, const char *name)
 {
 	while (count-- > 0)
@@ -66,6 +211,28 @@ static qboolean VK_FSR3_HaveExtension(const VkExtensionProperties *ext, unsigned
 	return false;
 }
 #endif
+
+// 0: nothing to install here. 1: AMD's files can be installed, and start does it. 2: they are coming. 3: restart video.
+int VK_FSR4_Install(qboolean start)
+{
+#if defined(_WIN32) && defined(_WIN64)
+	int i;
+	if (!vkup.offer4 || vkup.dll)
+		return 0;
+	if (vk_fsr4_get.active || vk_fsr4_get.installed)
+		return vk_fsr4_get.active ? 2 : 3;
+	if (!start)
+		return 1;
+	vk_fsr4_get.error = NULL;
+	for (i = 0; i < countof(vk_fsr4_files); i++)
+		VK_FSR4_Fetch(i);
+	VK_FSR4_ShowInstall();
+	VK_FSR4_Tick(0, NULL);
+	return vk_fsr4_get.active ? 2 : 1;
+#else
+	return 0;
+#endif
+}
 
 // Before the device is made: check what FSR 3.1's shaders need, and with AMD's DLLs there on an AMD card, enable what
 // FSR 4 looks for (AMD's sample framework, device_vk.cpp). The DLL only reads what the card supports, not what is on.
@@ -104,26 +271,22 @@ static void VK_FSR3_Features(const VkPhysicalDeviceFeatures *avail, VkPhysicalDe
 
 #if defined(_WIN32) && defined(_WIN64)
 	{
-		static const char *const need[] = {"amd_fidelityfx_loader_vk.dll", "amd_fidelityfx_upscaler_vk.dll"};
-		vfsfile_t *file;
-		unsigned int i;
 		vkup.no4 = "AMD's FSR 4 files are not in the fsr folder";
-		if (props.properties.vendorID == VK_FSR_AMD)
-			VK_FSR4_Status("Missing AMD's files in the fsr folder");
+		// -fsr4 offers it on any card, for testing: AMD's DLL runs its own FSR 3.1 where it has nothing newer
+		vkup.offer4 = props.properties.vendorID == VK_FSR_AMD || COM_CheckParm("-fsr4");
 		if (!FS_SystemPath("fsr", FS_BINARYPATH, vkup.dir, sizeof(vkup.dir)) || !VK_DLSS_Absolute(vkup.dir))
-			return;
-		for (i = 0; i < countof(need); i++)
+			vkup.offer4 = false;
+		else if (!vk_fsr4_get.active && VK_FSR4_HaveFiles())
 		{
-			if (!(file = FS_OpenVFS(va("fsr/%s", need[i]), "rb", FS_BINARYPATH)))
-				return;
-			VFS_CLOSE(file);
+			vkup.dll = true;
+			vkup.no4 = NULL;
+			vk_fsr4_get.installed = false;
+			if (vkup.offer4)
+				VK_FSR4_Status("Ready");
 		}
-		vkup.dll = true;
-		vkup.no4 = NULL;
-		if (props.properties.vendorID == VK_FSR_AMD)
-			VK_FSR4_Status("Ready");
+		VK_FSR4_ShowInstall();
 	}
-	if (props.properties.vendorID == VK_FSR_AMD)
+	if (vkup.dll && props.properties.vendorID == VK_FSR_AMD)
 	{
 		uint32_t count = 0;
 		VkExtensionProperties *ext = NULL;

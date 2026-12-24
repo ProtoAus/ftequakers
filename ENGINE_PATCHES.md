@@ -1,5 +1,15 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2703 — FSR 4 installs with one click (client engine, menu QC)
+
+**Problem.** FSR 4 needs two AMD files in `fsr/` beside the game (P2697), found and copied by hand. Lex: "a click download install like the Nvidia ones? make it super easy".
+
+**Change.** On a Radeon in the 64-bit Windows game on Vulkan, Settings, Graphics has a Get FSR 4 row until the files are there. Install calls the menu builtin `sys_fsr4_install(1)`. VK_FSR4_Install then downloads both DLLs from AMD's FidelityFX-SDK repository at the v2.4.0 commit into `fsr/*.part`; a file gets its real name only after its size and SHA-256 were right. As with sys_dlss_link, the addresses are in the engine and it needs a real click in the menu. The files stay AMD's own download: nothing is bundled or mirrored. `vk_fsr4_status` counts up while it downloads. Turn on sets `r_upscale 4` and `vid_multisample 0`, then restarts video, because the device has to be made again with the features FSR 4 looks for. `-fsr4` shows the row on any card, for testing. tools/fsr/README.md is the player guide.
+
+**Verified.** Windows build under Wine 11, RTX 2080 SUPER with `-fsr4`, real pointer clicks in a hidden display. From no `fsr` folder, FSR 1 and 2x MSAA: Install fetched both files with the right checksums, Turn on left `r_upscale 4` and MSAA 0, and a map ran on AMD's DLL (FSR 3.1.6 on this card). A wrong checksum, a wrong address and a file in the folder's place each gave a message, no DLL under its real name that failed its check, and the button again. Without `-fsr4` an NVIDIA card has no such row.
+
+**Residuals.** No Radeon here, so the row's own condition (vendor 0x1002) has not been seen working. If AMD ever removes that commit, the button fails and says so.
+
 ## Patch 2702 — Workshop skins on Vulkan (client engine, Vulkan)
 
 **Problem.** The Huntsman knife was black on Vulkan. `weapon_catalog` (knife and gun finishes), `glove_catalog` and `knife_skin` (bare arms under fingerless gloves) came after the last sweep of Vulkan programs: they had GLSL only, and a material without a program draws black. So no workshop finish showed on any knife, gun or glove, not only on the Huntsman. A sweep of qc/ftesurf/glsl against r_vmtvulkan.h found only these three missing that a Vulkan client can still ask for.

@@ -811,6 +811,7 @@ void	R_PushDlights				(void);
 void R_SetFrustum (float projmat[16], float viewmat[16]);
 void R_SetRenderer(rendererinfo_t *ri);
 int R_MenuRenderer(float action, qboolean local);
+int VK_FSR4_Install(qboolean start);	//FTESurf Patch 2703: vk_fsr.inc, only with VKQUAKE
 qboolean R_RegisterRenderer(void *module, rendererinfo_t *ri);
 struct plugvrfuncs_s;
 qboolean R_RegisterVRDriver(void *module, struct plugvrfuncs_s *vrfuncs);

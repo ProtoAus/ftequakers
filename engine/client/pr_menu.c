@@ -2948,6 +2948,7 @@ static void QCBUILTIN PF_m_friends_sign(pubprogfuncs_t *prinst, struct globalvar
 
 static void QCBUILTIN PF_m_sys_openfiledialog(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);	//FTESurf Patch 1746
 static void QCBUILTIN PF_m_sys_dlss_link(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
+static void QCBUILTIN PF_m_sys_fsr4_install(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
 static struct {
 	char *name;
 	builtin_t bifunc;
@@ -3372,6 +3373,7 @@ static struct {
 	{"uri_review",				PF_uri_review,				0},	//FTESurf Patch 2398: menu only (the game review token)
 	{"sys_openfiledialog",		PF_m_sys_openfiledialog,	0},	//FTESurf Patch 1746
 	{"sys_dlss_link",			PF_m_sys_dlss_link,			0},	//FTESurf Patch 2670: MENU only, no URL argument
+	{"sys_fsr4_install",		PF_m_sys_fsr4_install,		0},	//FTESurf Patch 2703: MENU only, no URL argument
 	{"tokenize_console",		PF_tokenize_console,		514},
 	{"argv_start_index",		PF_argv_start_index,		515},
 	{"argv_end_index",			PF_argv_end_index,			516},
@@ -4318,6 +4320,19 @@ static void QCBUILTIN PF_m_sys_dlss_link(pubprogfuncs_t *prinst, struct globalva
 	}
 #endif
 	Con_Printf("sys_dlss_link: %s\n", url);
+}
+
+// P2703: float(float start) sys_fsr4_install: VK_FSR4_Install (vk_fsr.inc). It starts from a real click in the menu only.
+static void QCBUILTIN PF_m_sys_fsr4_install(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+#ifdef VKQUAKE
+	qboolean start = G_FLOAT(OFS_PARM0) == 1 && mp_dlss_release && Key_Dest_Has(kdm_menu) && !cls.demoplayback;
+	if (start)
+		mp_dlss_release = false;
+	G_FLOAT(OFS_RETURN) = qrenderer == QR_VULKAN ? VK_FSR4_Install(start) : 0;
+#else
+	G_FLOAT(OFS_RETURN) = 0;
+#endif
 }
 
 void MP_CoreDump_f(void)
