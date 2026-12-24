@@ -479,6 +479,24 @@ static inline void R_ViewFovDepthProjection(float *out)
 	}
 }
 
+/*FTESurf Patch 2701: the projection the GPU's vertices go through. Matrix4x4_CM_Projection_Offset's infinite far plane keeps
+  its z row 2^-22 off the w row, so the GPU rounds z and w separately: at x 44000 a vertex's depth jittered by hundreds of
+  D24 steps as the view turned and beat every lift and polygon offset (ramp wear, portals). With the rows equal the errors
+  cancel in z/w. Every pass of a surface must use it (EQUAL depth tests). Not for anything that inverts the matrix or reads
+  a depth back: the 2^-22 keeps a cleared depth finite there.*/
+static inline void R_ExactDepthRow(float *proj)
+{
+	if (proj[11] == -1 && !proj[15] && !proj[2] && !proj[6] && proj[10] == (float)(1.0/(1<<22) - 1))
+		proj[10] = -1;
+}
+/*the same matrix for a reader that inverts it*/
+static inline void R_InvertibleDepthRow(float *out, const float *proj)
+{
+	memcpy(out, proj, sizeof(float)*16);
+	if (out[11] == -1 && !out[15] && !out[2] && !out[6] && out[10] == -1)
+		out[10] = (float)(1.0/(1<<22) - 1);
+}
+
 //r_surf.c
 extern quint64_t r_map_serial;
 void Surf_NewMap (struct model_s *worldmodel);

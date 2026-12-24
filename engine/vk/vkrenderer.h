@@ -100,6 +100,7 @@
 	VKFunc(CmdDrawIndexed)				\
 	VKFunc(CmdSetViewport)				\
 	VKFunc(CmdSetScissor)				\
+	VKFunc(CmdSetDepthBias)				\
 	VKFunc(CmdBindDescriptorSets)		\
 	VKFunc(CmdBindIndexBuffer)			\
 	VKFunc(CmdBindVertexBuffers)		\

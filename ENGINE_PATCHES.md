@@ -1,5 +1,27 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2702 — Workshop skins on Vulkan (client engine, Vulkan)
+
+**Problem.** The Huntsman knife was black on Vulkan. `weapon_catalog` (knife and gun finishes), `glove_catalog` and `knife_skin` (bare arms under fingerless gloves) came after the last sweep of Vulkan programs: they had GLSL only, and a material without a program draws black. So no workshop finish showed on any knife, gun or glove, not only on the Huntsman. A sweep of qc/ftesurf/glsl against r_vmtvulkan.h found only these three missing that a Vulkan client can still ask for.
+
+**Change.** The three are in shaders/vulkan and build-vmt-vulkan.py. GL reads their settings (`cl_wkit_*`, `cl_gkit_*`, `cl_wshop_*`) as uniforms, and Vulkan makes cvars into pipeline constants, so every kit change would have built a pipeline. They are a uniform block at binding 1 instead (VKBE_KitUniforms), read per draw as on GL because the QC sets them between a menu preview and the viewmodel. Binding 1 is the light block's, which these programs do not use, so no other draw pays. The material warm-up knows the three, posed.
+
+**Verified.** surf_colin_blaster_69000, headless, OpenGL beside Vulkan on an RTX card. The old build draws the Huntsman black. Now 14 knife views (Case Hardened by seed, pattern position and wear, Fade, plain paint, normal-mapped finishes, none), 12 glove kits on six glove models, bare fingers and 12 USP, Glock and Scout finishes look as on OpenGL. Builds with GCC 10, and for Windows.
+
+**Residuals.** The first draw of a newly picked finish builds its pipeline in play, 12 to 27 ms (a finish's constants are part of the program); two map changes later nothing was built again. Not run on AMD or Intel.
+
+## Patch 2701 — Ramp wear and portals no longer flicker (client engine, OpenGL and Vulkan)
+
+**Problem.** Ramp wear and portal gun portals flickered against the surface they lie on. Two causes:
+1. Both renderers. The infinite far plane keeps the projection's z row 2^-22 off its w row, so the GPU rounds z and w separately. Far from the map's origin (|x| 44,000 on surf_colin_blaster_69000) a vertex's depth jittered by hundreds of D24 steps as the view turned, more than any lift or polygon offset. Whole triangles of wear went.
+2. Vulkan only. It drew every polygon offset as -25/-0.05 and did not read `depthpush` (portals -8 and -2, the HL2 plugin's fake skies) or a static decal's two steps (P1218) at all, so a portal had none of the offset that keeps it in front of its wall.
+
+**Change.** R_ExactDepthRow (render.h) makes the two rows equal, so the errors cancel in z/w. Only the matrix vertices go through gets it, in both backends, instanced runs included. r_refdef's matrices keep the 2^-22: the frustum, inverse matrices and shaders that read a cleared depth need it finite (R_InvertibleDepthRow gives it back in GL). Vulkan pipelines with a polygon offset now take the amount per draw (VK_DYNAMIC_STATE_DEPTH_BIAS, VKBE_DepthBias, as GL's BE_PolyOffset), and a `depthpush` material warms that pipeline.
+
+**Verified.** surf_colin_blaster_69000, eight or 14 views 0.02 to 0.04 degrees apart per spot, lined up, the old build beside this one on P2697. Worst view, share missing: wear on far ramps 95% to 1.4% (Vulkan), 93% to 1.4% (OpenGL); portals on walls at x -32,000, 100% to 1.0% and 97% to 0.9% (without one spot whose 7 to 8% is an animated sign beside whole portals); portals on a ramp at x -44,000, 100% to 1.2% on Vulkan, and OpenGL held there before. The rest is edge pixels. bhop_canals with its water, surf_greatriver_xtreme_v4, surf_utopia with FSR 1 and FSR 3.1 on Vulkan and r_taa on OpenGL: no change but animated parts. Builds with GCC 10, and for Windows.
+
+**Residuals.** Oblique near planes (portal views, reflections) still round z and w apart. A shader that rebuilds a position from depth uses the old row: about 0.12% too near at 10,000 units, under two depth steps. `r_sky_forcedepth_push` and the submodel offsets stay OpenGL only.
+
 ## Patch 2697 — AMD FSR 3.1 on Vulkan, and FSR 4 through AMD's DLLs (client engine, menu and client QC)
 
 **Problem.** Lex: "3.1 and 4 if possible for people who can use it." The only temporal upscaler was DLSS, which needs an RTX card and files the player installs. Everyone else had FSR 1, which only sharpens the frame it is given.

@@ -783,6 +783,7 @@ typedef struct
 
 	//commandbuffer state, to avoid redundant state changes.
 	VkPipeline activepipeline;
+	float depthbias[2];	//FTESurf Patch 2701: units, slope; set since activepipeline was bound
 
 	float depthrange;
 
@@ -3901,7 +3902,7 @@ static int BE_PipelineRenderPass(unsigned int permu)
 // cvars: VKBE_WarmResolveCvars' results for p (any thread), or NULL to look them up (main thread only).
 static VkResult BE_CreatePipeline(program_t *p, unsigned int shaderflags, unsigned int blendflags, unsigned int permu, VkPipeline *result, qboolean quiet, VkPipelineCache cache, cvar_t *const *cvars)
 {
-	VkDynamicState dynamicStateEnables[2]={0};
+	VkDynamicState dynamicStateEnables[3]={0};
 	VkPipelineDynamicStateCreateInfo dyn = {VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
 	VkVertexInputBindingDescription vbinds[VK_BUFF_ALL] = {{0}};
 	VkVertexInputAttributeDescription vattrs[VK_BUFF_ALL] = {{0}};
@@ -4046,10 +4047,8 @@ static VkResult BE_CreatePipeline(program_t *p, unsigned int shaderflags, unsign
 	rs.rasterizerDiscardEnable = VK_FALSE;
 	if (shaderflags & SHADER_POLYGONOFFSET)
 	{
-		rs.depthBiasEnable = VK_TRUE;
-		rs.depthBiasConstantFactor = -25;//shader->polyoffset.unit;
-		rs.depthBiasClamp = 0;
-		rs.depthBiasSlopeFactor = -0.05;//shader->polyoffset.factor;
+		rs.depthBiasEnable = VK_TRUE;	//FTESurf Patch 2701: the amounts are the draw's (VKBE_DepthBias)
+		dynamicStateEnables[dyn.dynamicStateCount++] = VK_DYNAMIC_STATE_DEPTH_BIAS;
 	}
 	else
 		rs.depthBiasEnable = VK_FALSE;
@@ -4394,6 +4393,30 @@ static inline unsigned int BE_PipelineFlags(unsigned int flags, unsigned int fli
 		flags ^= flipcull;
 	return flags;
 }
+// FTESurf Patch 2701: a `depthpush` material draws with the polygon offset's pipelines, so it warms them.
+static inline unsigned int VKBE_WarmFlags(const shader_t *s, unsigned int flip)
+{
+	return BE_PipelineFlags(s->flags | (s->depthpush ? SHADER_POLYGONOFFSET : 0), flip);
+}
+// As GL's BE_PolyOffset: the material's polygonoffset and depthpush, and a static decal's two steps.
+static qboolean VKBE_DepthBias(unsigned int shaderflags, float *bias)
+{
+	const shader_t *s = shaderstate.curshader;
+	bias[0] = bias[1] = 0;
+	if (shaderflags & SHADER_POLYGONOFFSET)
+	{
+		const qboolean own = s && (s->flags & SHADER_POLYGONOFFSET);
+		bias[0] = own ? s->polyoffset.unit : -25;
+		bias[1] = own ? s->polyoffset.factor : -0.05;
+	}
+	if (s && !shaderstate.shadowpass)
+	{
+		bias[0] += s->depthpush;
+		if ((shaderstate.flags & BEF_DECALDEPTH) && !(s->flags & SHADER_POLYGONOFFSET))
+			bias[0] -= 2;
+	}
+	return bias[0] || bias[1];
+}
 static inline struct pipeline_s *BE_FindPipeline(program_t *p, unsigned int flags, unsigned int bits, unsigned int permu)
 {
 	struct pipeline_s *pipe;
@@ -4407,7 +4430,12 @@ static struct pipeline_s *VKBE_WarmTake(program_t *p, unsigned int flags, unsign
 static void BE_BindPipeline(program_t *p, unsigned int shaderflags, unsigned int blendflags, unsigned int permu, qboolean optional)
 {
 	struct pipeline_s *pipe;
+	float bias[2];
 	blendflags = BE_PipelineBlend(blendflags);
+	if (VKBE_DepthBias(shaderflags, bias))
+		shaderflags |= SHADER_POLYGONOFFSET;
+	else
+		shaderflags &= ~SHADER_POLYGONOFFSET;
 	// FTESurf Patch 2572: match GL's per-draw override. Use the ordinary no-cull
 	// key even in a mirrored view; don't modify a shared material or its warm keys.
 	if (shaderstate.flags & BEF_FORCETWOSIDED)
@@ -4447,6 +4475,14 @@ static void BE_BindPipeline(program_t *p, unsigned int shaderflags, unsigned int
 		shaderstate.rc.activepipeline = pipe->pipeline;
 		if (shaderstate.rc.activepipeline)
 			vkCmdBindPipeline(vk.rendertarg->cbuf, VK_PIPELINE_BIND_POINT_GRAPHICS, shaderstate.rc.activepipeline);
+		shaderstate.rc.depthbias[0] = shaderstate.rc.depthbias[1] = 0;	// a pipeline without the dynamic state undefines it
+	}
+	if ((shaderflags & SHADER_POLYGONOFFSET) && shaderstate.rc.activepipeline &&
+		(shaderstate.rc.depthbias[0] != bias[0] || shaderstate.rc.depthbias[1] != bias[1]))
+	{
+		shaderstate.rc.depthbias[0] = bias[0];
+		shaderstate.rc.depthbias[1] = bias[1];
+		vkCmdSetDepthBias(vk.rendertarg->cbuf, bias[0], 0, bias[1]);
 	}
 }
 
@@ -5279,7 +5315,7 @@ static int VKBE_WarmSourceBatch(const batch_t *batch, unsigned int target, unsig
 	bits = BE_PipelineBlend(pass->shaderbits);
 	if ((bits & SBITS_BLEND_BITS) && (bits & SBITS_BLEND_BITS) != (SBITS_SRCBLEND_SRC_ALPHA | SBITS_DSTBLEND_ONE_MINUS_SRC_ALPHA))
 		return 0;
-	flags = BE_PipelineFlags(s->flags, flip);
+	flags = VKBE_WarmFlags(s, flip);
 	perm = VKBE_TexturePermutations(s->defaulttextures);
 	if (fog && !s->materialnofog)
 		perm |= PERMUTATION_FOG;
@@ -5350,7 +5386,7 @@ static int VKBE_WarmProglessMaterial(const shader_t *s, unsigned int target, uns
 		program_t *p = shaderstate.programfixedemu[(pass->flags & SHADER_PASS_NOCOLORARRAY) ? 1 : 0];
 		if (pass->prog || !p)
 			return queued;
-		queued += VKBE_WarmSourcePipeline(p, BE_PipelineFlags(s->flags, flip), BE_PipelineBlend(pass->shaderbits),
+		queued += VKBE_WarmSourcePipeline(p, VKBE_WarmFlags(s, flip), BE_PipelineBlend(pass->shaderbits),
 			(fog && !s->materialnofog) ? PERMUTATION_FOG : 0, target, false);
 	}
 	return queued;
@@ -5395,7 +5431,7 @@ static int VKBE_WarmBrushVariant(const batch_t *batch, unsigned int target, unsi
 	if (!mode)
 		return 0;
 	bits = BE_PipelineBlend(s->passes[0].shaderbits);
-	flags = BE_PipelineFlags(s->flags, flip);
+	flags = VKBE_WarmFlags(s, flip);
 	perm = VKBE_TexturePermutations(s->defaulttextures);
 	if (fog && !s->materialnofog)
 		perm |= PERMUTATION_FOG;
@@ -5469,7 +5505,7 @@ static int VKBE_WarmSourceMaterial(const shader_t *s, unsigned int target, unsig
 		return 0;
 	// P2637: CSQC scene lines use fill_trans too, including in both water views.
 	if (s == shader_draw_fill_trans && !strcmp(p->name, "defaultfill"))
-		return VKBE_WarmSourcePipeline(p, BE_PipelineFlags(s->flags, flip),
+		return VKBE_WarmSourcePipeline(p, VKBE_WarmFlags(s, flip),
 			BE_PipelineBlend(s->passes[0].shaderbits) | SBITS_LINES, 0, target, false);
 	prop = VKBE_SourceSunProgramIs(p->name, "vmt/vertexlit");
 	unlit = VKBE_SourceSunProgramIs(p->name, "vmt/unlit");
@@ -5489,7 +5525,7 @@ static int VKBE_WarmSourceMaterial(const shader_t *s, unsigned int target, unsig
 		!VKBE_SourceSunProgramIs(p->name, "vmt/unlitreflect") && !VKBE_SourceSunProgramIs(p->name, "vmt/lmreflect") &&	//FTESurf Patch 2479: model signs
 		!VKBE_SourceSunProgramIs(p->name, "vmt/twotexture") && !VKBE_SourceSunProgramIs(p->name, "ftesurf_snow"))
 		return 0;
-	flags = BE_PipelineFlags(s->flags, flip);
+	flags = VKBE_WarmFlags(s, flip);
 	bits = BE_PipelineBlend(s->passes[0].shaderbits);
 	perm = VKBE_TexturePermutations(s->defaulttextures);
 	if (fog && !s->materialnofog)
@@ -5761,7 +5797,7 @@ static void VKBE_WarmPlainFades(unsigned int target, unsigned int flip, unsigned
 		bits = (bits & ~(SBITS_MISC_DEPTHWRITE | SBITS_ATEST_BITS)) |
 			SBITS_SRCBLEND_SRC_ALPHA | SBITS_DSTBLEND_ONE_MINUS_SRC_ALPHA;
 		perm = VKBE_TexturePermutations(s->defaulttextures) | PERMUTATION_FOG;
-		VKBE_WarmSourcePipeline(p, BE_PipelineFlags(s->flags, flip), bits, perm, target, true);
+		VKBE_WarmSourcePipeline(p, VKBE_WarmFlags(s, flip), bits, perm, target, true);
 	}
 }
 
@@ -5835,7 +5871,7 @@ static void VKBE_WarmVisibleMaterials(unsigned int target, unsigned int flip, qb
 			{
 				program_t *depth;
 				extern cvar_t r_halfrate;
-				VKBE_WarmSourcePipeline(p, BE_PipelineFlags(s->flags, flip), BE_PipelineBlend(s->passes[0].shaderbits), 0, target, false);
+				VKBE_WarmSourcePipeline(p, VKBE_WarmFlags(s, flip), BE_PipelineBlend(s->passes[0].shaderbits), 0, target, false);
 				if (target && (depth = Shader_FindGeneric("depthonly", QR_VULKAN)) != NULL)
 				{
 					VKBE_WarmSourcePipeline(depth, BE_PipelineFlags(SHADER_CULL_FRONT, flip),
@@ -5862,8 +5898,16 @@ static void VKBE_WarmVisibleMaterials(unsigned int target, unsigned int flip, qb
 				extern cvar_t r_halfrate;
 				unsigned int bits = (r_halfrate.ival ? 0 : SBITS_MISC_FULLRATE) |
 					SBITS_MISC_DEPTHWRITE | SBITS_SRCBLEND_ONE | SBITS_DSTBLEND_ZERO;
-				VKBE_WarmSourcePipeline(p, BE_PipelineFlags(s->flags, flip), bits,
+				VKBE_WarmSourcePipeline(p, VKBE_WarmFlags(s, flip), bits,
 					fogged && !s->materialnofog ? PERMUTATION_FOG : 0, target, false);
+			}
+			// P2702: the workshop skins, posed as the viewmodel draws them (a map change keeps the one in hand).
+			if (p->stockvkprogram && p->name && s->remapto == s && (VKBE_SourceSunProgramIs(p->name, "weapon_catalog") ||
+				VKBE_SourceSunProgramIs(p->name, "glove_catalog") || VKBE_SourceSunProgramIs(p->name, "knife_skin")))
+			{
+				extern cvar_t vk_gpu_skinning;
+				VKBE_WarmSourcePipeline(p, VKBE_WarmFlags(s, flip), BE_PipelineBlend(s->passes[0].shaderbits),
+					(fogged && !s->materialnofog ? PERMUTATION_FOG : 0) | (vk_gpu_skinning.ival ? PERMUTATION_SKELETAL : 0), target, false);
 			}
 			// P2574: a scrolling two-layer material can fade without a networked brush.
 			// Predict just the main-view key, even when its target bits are zero.
@@ -5880,7 +5924,7 @@ static void VKBE_WarmVisibleMaterials(unsigned int target, unsigned int flip, qb
 					unsigned int perm = VKBE_TexturePermutations(s->defaulttextures);
 					if (fogged && !s->materialnofog)
 						perm |= PERMUTATION_FOG;
-					if (VKBE_WarmSourcePipeline(p, BE_PipelineFlags(s->flags, flip), fade, perm, target, true) > 0)
+					if (VKBE_WarmSourcePipeline(p, VKBE_WarmFlags(s, flip), fade, perm, target, true) > 0)
 						scrollkeys++;
 				}
 			}
@@ -5916,7 +5960,7 @@ static void VKBE_WarmVisibleMaterials(unsigned int target, unsigned int flip, qb
 				{
 					unsigned int fade = (bits & ~(SBITS_MISC_DEPTHWRITE | SBITS_ATEST_BITS)) |
 						SBITS_SRCBLEND_SRC_ALPHA | SBITS_DSTBLEND_ONE_MINUS_SRC_ALPHA;
-					VKBE_WarmSourcePipeline(s->prog ? s->prog : s->passes[0].prog, BE_PipelineFlags(s->flags, flip),
+					VKBE_WarmSourcePipeline(s->prog ? s->prog : s->passes[0].prog, VKBE_WarmFlags(s, flip),
 						fade, VKBE_TexturePermutations(s->defaulttextures) | PERMUTATION_FOG, target, true);
 				}
 			}
@@ -6253,6 +6297,47 @@ static void VKBE_BindBones(qboolean posed)
 }
 #endif
 
+/*FTESurf Patch 2702: the workshop skins' live cvars (GL reads them as uniforms; as pipeline constants every kit change would
+  rebuild pipelines). They replace the light block, which a lit-by-entity program never reads, so no other draw pays for them.
+  Read per draw, as GL does: the CSQC sets them between a menu preview and the viewmodel. Order: kitblock in
+  shaders/vulkan/weapon_catalog.glsl and glove_catalog.glsl.*/
+static qboolean VKBE_KitUniforms(const program_t *p, VkDescriptorBufferInfo *info)
+{
+	static const char *const weapon[] = {"cl_wkit_state", "cl_wkit_opts3", "cl_wkit_opts4", "cl_wkit_place",
+		"cl_wkit_col0", "cl_wkit_col1", "cl_wkit_col2", "cl_wkit_col3"};
+	static const char *const editor[] = {"cl_wshop_x", "cl_wshop_y", "cl_wshop_rotation", "cl_wshop_scale", "cl_wshop_tint"};
+	static const char *const glove[] = {"cl_gkit_state", "cl_gkit_opts3", "cl_gkit_opts4", "cl_gkit_opts5", "cl_gkit_opts6",
+		"cl_gkit_opts7", "cl_gkit_place", "cl_gkit_col0", "cl_gkit_col1", "cl_gkit_col2", "cl_gkit_col3", "cl_gkit_col4",
+		"cl_gkit_col5", "cl_gkit_col6", "cl_gkit_col7"};
+	const char *const *names;
+	vec4_t block[15];
+	unsigned int i, count;
+	size_t bytes;
+	const cvar_t *var;
+	if (!p->stockvkprogram || !p->name || (p->name[0] != 'w' && p->name[0] != 'g'))
+		return false;
+	if (VKBE_SourceSunProgramIs(p->name, "weapon_catalog"))
+		names = weapon, count = countof(weapon);
+	else if (VKBE_SourceSunProgramIs(p->name, "glove_catalog"))
+		names = glove, count = countof(glove);
+	else
+		return false;
+	memset(block, 0, sizeof(block));
+	for (i = 0; i < count; i++)
+		if ((var = Cvar_FindVar(names[i])) != NULL)
+			VectorCopy(var->vec4, block[i]);
+	if (names == weapon)
+	{
+		for (i = 0; i < countof(editor); i++)
+			block[count + i/4][i&3] = (var = Cvar_FindVar(editor[i])) ? var->value : (i == 3);
+		count += 2;
+	}
+	bytes = count * sizeof(block[0]);
+	memcpy(VKBE_AllocateStreamingSpace(DB_UBO, VKBE_UniformSpan(bytes), &info->buffer, &info->offset), block, bytes);
+	info->range = bytes;
+	return true;
+}
+
 static qboolean BE_TrySetupMeshProgram(program_t *p, shaderpass_t *pass, unsigned int shaderbits, unsigned int idxcount, unsigned int vertexpermu, qboolean optional)
 {
 	int perm = 0;
@@ -6458,6 +6543,7 @@ static qboolean BE_TrySetupMeshProgram(program_t *p, shaderpass_t *pass, unsigne
 		VkWriteDescriptorSetAccelerationStructureKHR descas;
 #endif
 		VkDescriptorImageInfo imgs[MAX_TMUS], *img = imgs;
+		VkDescriptorBufferInfo kit;	//FTESurf Patch 2702
 		unsigned int i;
 		texid_t t;
 		if (!vk.khr_push_descriptor && !set)
@@ -6467,9 +6553,9 @@ static qboolean BE_TrySetupMeshProgram(program_t *p, shaderpass_t *pass, unsigne
 		//light / scene
 		BE_SetupUBODescriptor(set, descs, desc++, &shaderstate.ubo_entity);
 #ifdef RTLIGHTS
-		BE_SetupUBODescriptor(set, descs, desc++, sun ? &sun->uniform : &shaderstate.ubo_light);
+		BE_SetupUBODescriptor(set, descs, desc++, sun ? &sun->uniform : VKBE_KitUniforms(p, &kit) ? &kit : &shaderstate.ubo_light);
 #else
-		BE_SetupUBODescriptor(set, descs, desc++, &shaderstate.ubo_light);
+		BE_SetupUBODescriptor(set, descs, desc++, VKBE_KitUniforms(p, &kit) ? &kit : &shaderstate.ubo_light);
 #endif
 #ifdef VK_KHR_acceleration_structure
 #ifdef VK_KHR_ray_query
@@ -8526,17 +8612,13 @@ static void VKBE_EntityLightUniforms(vkcbuf_entity_t *fte_restrict cbe, const en
 
 static void VKBE_EntityMatrices(const entity_t *e, const model_t *mod, float *m, float *mvp)
 {
-	float *proj, modelview[16], viewfov[16];
+	float proj[16], modelview[16];
 
 	if (e->flags & RF_VIEWFOV)
-	{	//FTESurf Patch 2471: a DRAWFLAG_VIEWMODEL poly
-		R_ViewFovDepthProjection(viewfov);
-		proj = viewfov;
-	}
-	else if (e->flags & RF_DEPTHHACK)
-		proj = r_refdef.m_projection_view;
+		R_ViewFovDepthProjection(proj);	//FTESurf Patch 2471: a DRAWFLAG_VIEWMODEL poly
 	else
-		proj = r_refdef.m_projection_std;
+		memcpy(proj, (e->flags & RF_DEPTHHACK) ? r_refdef.m_projection_view : r_refdef.m_projection_std, sizeof(proj));
+	R_ExactDepthRow(proj);	//FTESurf Patch 2701
 
 	if ((e->flags & RF_WEAPONMODEL) && r_refdef.playerview->viewentity > 0)
 	{

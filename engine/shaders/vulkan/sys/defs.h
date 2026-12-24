@@ -62,7 +62,7 @@ layout(std140, binding=0) uniform entityblock
 #define W_USER
 #define e_lmscale (e_lmscales[0])
 
-#if !defined(SOURCE_RIGID_INSTANCING) && !defined(SOURCE_LIGHT_GROUP) && !defined(SOURCE_SUN_DEBUG)
+#if !defined(SOURCE_RIGID_INSTANCING) && !defined(SOURCE_LIGHT_GROUP) && !defined(SOURCE_SUN_DEBUG) && !defined(KIT_SETTINGS)
 layout(std140, binding=1) uniform lightblock
 {
 	mat4 l_cubematrix;
