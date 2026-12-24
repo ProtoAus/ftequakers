@@ -69,6 +69,10 @@ qboolean LateWarp_SceneDrawn(void);		//this frame's qualifying view has been cap
 //in_generic.c's event ring. It must never drain the ring (IN_Commands does that next frame) and must
 //not resize or restart anything. NULL: the warp sees only input already in the ring.
 extern void (*latewarp_pumpinput)(void);
+/*FTESurf Patch 2696: set by a backend that can hold the composite until the graphics card has drawn what it submitted
+  for this frame (Vulkan). The mouse read that follows is then only the composite's own draw older than the picture.
+  Called just before the pump, and only when the mouse is turning the view. NULL: read the mouse at once.*/
+extern void (*latewarp_waitscene)(void);
 
 /*FTESurf Patch 1928: r_latewarp 2. The renderer backend runs a presenter thread that shows the newest published frame
   re-turned to the mouse at the display rate; gl/gl_latewarp2.c is the GL/EGL/Wayland one. These are its core pieces.*/

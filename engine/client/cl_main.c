@@ -7967,6 +7967,7 @@ static void CL_LowLatencyInput(void)
 		VK_LowLatency_Input();
 #endif
 }
+double cl_framestart, cl_frameinterval;	//FTESurf Patch 2696: Sys_DoubleTime when this frame began, and the time until the next is due (0: no cap)
 qboolean cl_frameuncapped;	//FTESurf Patch 2234: no frame cap this frame (sys_framepacing_uncapped bounds the GPU queue then)
 double Host_Frame (double time)
 {
@@ -8222,6 +8223,8 @@ double Host_Frame (double time)
 	}
 	else
 		spare = 0;
+	cl_framestart = Sys_DoubleTime();	//FTESurf Patch 2696
+	cl_frameinterval = maxfps > 0 ? 1.0 / maxfps - spare : 0;
 	cl_tickclean = spare == 0;	//FTESurf Patch 2280: no carry into the next frame's time (CL_TickJournal)
 	host_frametime = (realtime-spare - oldrealtime)*cl.gamespeed;
 	oldrealtime = realtime-spare;

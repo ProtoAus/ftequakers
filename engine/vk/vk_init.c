@@ -110,6 +110,7 @@ void VK_RegisterVulkanCvars(void)
 	Cmd_AddCommandD("+dlss_compare", VK_DLSS_Compare_f, "Hold to view the scene without Neural Rendering. SR stays on; NR keeps running for instant comparison, not benchmarking.");
 	Cmd_AddCommandD("-dlss_compare", VK_DLSS_Compare_f, "Release to see Neural Rendering again.");
 	Cvar_Register (&vk_reflex, VKRENDEREROPTIONS);	//FTESurf Patch 2656
+	Cvar_Register (&vk_latewarp_wait, VKRENDEREROPTIONS);	//FTESurf Patch 2696
 #ifdef VK_SMOOTHMOTION
 	Cvar_Register (&vk_smooth_motion, VKRENDEREROPTIONS);	//FTESurf Patch 2693
 	Cvar_Register (&vk_smooth_motion_status, VKRENDEREROPTIONS);
@@ -4380,6 +4381,63 @@ static qboolean VK_SceneDepthKeep(struct vk_rendertarg *rt)
   they end, so the backbuffer's (submitted last) can sample them: just before it is, both land there, warped.
   r_latewarp 2's presenter is OpenGL only: 2 acts as 1 here, as it does on GL where the presenter cannot run.*/
 static struct vk_rendertarg vklw_hud, vklw_scene;
+/*FTESurf Patch 2696: the composite's mouse read used to come as soon as the frame was recorded, with the graphics card
+  still to draw it, so on a busy card the turn was 2 to 4 ms old when it reached the screen. The composite can first wait
+  for a fence behind the scene and the HUD (both already submitted): then only its own full-screen draw comes after the
+  read. vk_latewarp_wait 1 does so within the time a capped (or vsynced) frame has to spare, so the cap is still met;
+  if the card needs longer than that, the mouse is read when the time is up. 2 always waits: the CPU and the card then
+  take turns, which cost a quarter of the fps on an uncapped, card-limited view.*/
+#define VKLW_MARGIN 0.0005	//seconds left for the composite, the present and the next frame's early work
+static VkFence vklw_fence;
+static qboolean vklw_fencebusy;		//submitted and not yet seen to pass
+static void VK_LateWarp_WaitScene(void)
+{
+	extern double cl_framestart, cl_frameinterval;
+	double now = Sys_DoubleTime(), due = now + 0.05;
+	if (vk_latewarp_wait.ival <= 0 || vk.neednewswapchain || vk.devicelost)
+		return;
+	if (vk_latewarp_wait.ival == 1)
+	{
+		double interval = cl_frameinterval;
+		if (vid_vsync.ival > 0 && pipelineinfo.outputhz > 0)
+			interval = max(interval, 1.0 / pipelineinfo.outputhz);
+		if (interval <= 0)
+			return;
+		due = min(due, cl_framestart + interval - VKLW_MARGIN);
+	}
+	if (now >= due)
+		return;
+	if (!vklw_fence)
+	{
+		VkFenceCreateInfo info = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+		if (vkCreateFence(vk.device, &info, vkallocationcb, &vklw_fence) != VK_SUCCESS)
+		{
+			vklw_fence = VK_NULL_HANDLE;
+			return;
+		}
+		vklw_fencebusy = false;
+	}
+	if (vklw_fencebusy)
+	{	//an earlier frame ran out of time on it: usable again once it has passed
+		if (vkGetFenceStatus(vk.device, vklw_fence) != VK_SUCCESS)
+			return;
+		vkResetFences(vk.device, 1, &vklw_fence);
+	}
+	VK_Submit_Work(VK_NULL_HANDLE, VK_NULL_HANDLE, 0, VK_NULL_HANDLE, vklw_fence, NULL, NULL);
+	vklw_fencebusy = true;
+	for (; now < due; now = Sys_DoubleTime())
+	{	//short waits, as VK_SCR_GrabBackBuffer: NVIDIA on Wayland can sleep far past the signal in a long one
+		VkResult err = vkWaitForFences(vk.device, 1, &vklw_fence, VK_TRUE, (uint64_t)(min(due - now, 0.0005) * 1e9));
+		if (err == VK_SUCCESS)
+		{
+			vkResetFences(vk.device, 1, &vklw_fence);
+			vklw_fencebusy = false;
+			return;
+		}
+		if (err != VK_TIMEOUT)
+			return;
+	}
+}
 static qboolean vklw_view;	//the view being drawn is the one that goes to vklw_scene
 static texid_t vklw_depth;	//its depth, for the viewmodel
 static void VK_R_RenderView_Window(void);
@@ -4420,7 +4478,12 @@ static void VK_LateWarp_Composite(void)
 	LateWarp_DrawComposite(LateWarp_SceneDrawn() ? &vklw_scene.q_colour : r_nulltex, vklw_depth, &vklw_hud.q_colour, false);
 }
 static void VK_LateWarp_Shutdown(void)
-{
+{	//the device is idle
+	latewarp_waitscene = NULL;
+	if (vklw_fence)
+		vkDestroyFence(vk.device, vklw_fence, vkallocationcb);
+	vklw_fence = VK_NULL_HANDLE;
+	vklw_fencebusy = false;
 	VKBE_RT_Gen(&vklw_hud, NULL, 0, 0, false, RT_IMAGEFLAGS);
 	VKBE_RT_Gen(&vklw_scene, NULL, 0, 0, false, RT_IMAGEFLAGS);
 	vklw_depth = NULL;
@@ -8193,6 +8256,7 @@ qboolean VK_Init(rendererstate_t *info, const char *const*sysextnames, unsigned 
 	if (vk.apiversion >= VK_API_VERSION_1_2)
 		VK_LowLatency_Init();
 #endif
+	latewarp_waitscene = VK_LateWarp_WaitScene;	//FTESurf Patch 2696
 
 	vrsetup.vk.instance = vk.instance;
 	vrsetup.vk.device = vk.device;

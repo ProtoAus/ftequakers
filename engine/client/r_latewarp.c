@@ -41,6 +41,8 @@ static cvar_t r_latewarp_debugmove = CVARFD("r_latewarp_debugmove", "", CVAR_NOT
 static cvar_t r_latewarp_debugturn = CVARFD("r_latewarp_debugturn", "", CVAR_NOTFROMSERVER, "Testing: extra view turn as yaw pitch degrees added to every frame. Empty for none.");
 
 void (*latewarp_pumpinput)(void);
+void (*latewarp_waitscene)(void);	//FTESurf Patch 2696
+void R_PipelineHud_LateLook(double when);	//cl_screen.c
 extern unsigned int r2d_be_flags;
 float r_latewarp_params[4];	//Patch 2278: SP_E_LATEWARP, the composite's x: the viewmodel's depth limit (0: hold nothing)
 #define LW_CVARGROUP "Graphical Nicaties"	//renderer.c's GRAPHICALNICETIES
@@ -80,6 +82,8 @@ static struct
 	double sumbegin, sumswap;	//how much newer the warp's mouse read is than the frame's own (lower bounds)
 	unsigned int ages, swapages, paced;
 	double sumlate, maxlate;
+	unsigned int waits;	//Patch 2696: held for the scene's drawing to finish
+	double sumwait, maxwait;
 } lwstats;
 
 static const char *lw_whynames[LW_NUMWHY] =
@@ -551,12 +555,25 @@ static latewarp_why_t LW_ComputeWarp(float *H)
 
 	if (Key_Dest_Has(~kdm_game) || Key_MouseShouldBeFree())
 		return LW_INPUTFREE;	//(P1914 review) the cheap answers first: no window-system read with a menu or console up
+	if (latewarp_waitscene && IN_LateWarp_PendingLook(0, &dpitch, &dyaw, &events) == LW_WARPED)
+	{	//FTESurf Patch 2696: read now, the mouse would age by all the drawing the graphics card still has to do
+		double t = Sys_DoubleTime();
+		latewarp_waitscene();
+		t = Sys_DoubleTime() - t;
+		if (t > 0.00001)
+		{	//not one that had no time to spare
+			lwstats.waits++;
+			lwstats.sumwait += t;
+			lwstats.maxwait = max(lwstats.maxwait, t);
+		}
+	}
 	lw.tpeek = Sys_DoubleTime();
 	if (latewarp_pumpinput)
 		latewarp_pumpinput();
 	why = IN_LateWarp_PendingLook(0, &dpitch, &dyaw, &events);
 	if (why != LW_WARPED)
 		return why;
+	R_PipelineHud_LateLook(lw.tpeek);	//FTESurf Patch 2696
 	if (*r_latewarp_debugturn.string && LW_TestsAllowed())
 	{
 		float t[2] = {0, 0};
@@ -762,6 +779,8 @@ static void LW_Stats_f(void)
 	if (lwstats.paced)
 		Con_Printf("  swap start vs target: mean %+.1f us, max late %.1f us (%u paced)\n", lwstats.sumlate / lwstats.paced, lwstats.maxlate, lwstats.paced);
 	Con_Printf("  mouse read to swap: mean %.0f us, max %.0f us\n", lwstats.timed ? lwstats.sumus / lwstats.timed : 0, lwstats.maxus);
+	if (lwstats.waits)
+		Con_Printf("  waited for the scene to be drawn on %u frames: mean %.2f ms, max %.2f ms\n", lwstats.waits, lwstats.sumwait * 1000 / lwstats.waits, lwstats.maxwait * 1000);
 	Con_Printf("  mouse read newer than the frame's own by at least: %.2f ms since the frame began, %.2f ms since the previous swap\n",
 		lwstats.ages ? 1000 * lwstats.sumbegin / lwstats.ages : 0, lwstats.swapages ? 1000 * lwstats.sumswap / lwstats.swapages : 0);
 	Con_Printf("  pump: %s\n", latewarp_pumpinput ? "yes" : "none (this video driver: only input already queued)");

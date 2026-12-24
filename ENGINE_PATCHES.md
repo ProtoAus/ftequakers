@@ -86,6 +86,21 @@ Engine: Mod_PlayerSkinFilter leaves TF2's four launcher and rocket models at Sou
 
 **Residuals.** No Radeon or Intel card here: FSR 3.1 has only run on NVIDIA, and neither AMD's FSR 4 model nor the device features enabled for it have run at all. Players, props, movers and particles have no motion vectors of their own, so they can smear, and falling snow mostly disappears (no reactive mask). DLSS gets the same sky motion but was not run with it.
 
+## Patch 2696 — LateWarp on Vulkan reads the mouse after the frame is drawn (client engine)
+
+**Problem.** Lex, 25 Dec: LateWarp does not work on Vulkan, and Reflex has less lag. Patch 2657's warp did run and turned the picture correctly, but read the mouse as soon as the frame was recorded, with the graphics card still to draw it. And r_pipelinehud's "input to shown" counts from the frame's first mouse read, so no late read could ever show there.
+
+**Change.** r_latewarp.c calls `latewarp_waitscene`, when a backend sets it, just before its mouse read. vk_init.c's submits a fence behind the scene and the HUD, which are already on the queue, and waits for it; only the composite's own full-screen draw is left after the read. `vk_latewarp_wait` 1 (default) waits only within the time an FPS cap or vsync leaves over, less 0.5 ms, and then reads the mouse whether or not the card is done. 2 always waits. 0 is the old way. r_pipelinehud has a line for the turn's own lag, on OpenGL too, and r_latewarp_stats prints the wait. What a run records is unchanged: the read is the same one, later.
+
+**Verified.** Linux, RTX 2080 SUPER, 1920x1080, one view of ahop_coast, nested compositor. Mouse read to picture drawn, by GPU timestamps:
+- `r_renderscale 2`, cap 200: 1.8 ms before, 0.2 after; 200 fps both ways. With a 1000 Hz virtual mouse the late read caught 532 and 623 reports in 1.8 s before, 1042 and 1076 after.
+- `r_renderscale 0.5`, cap 340: about 0.3 before, 0.2 after; 340 fps both ways. That card has little left to do there.
+- `r_renderscale 2`, uncapped: 1 does nothing. 2 takes it from 2.7 to 0.2, and the fps from 473 to 333.
+
+Warped against the real camera 6 degrees away the difference is as before (15.2; 60.9 unwarped). Through vid_restart, with and without the submit thread and Reflex, vsync, and OpenGL and back. Windows: compiled, not run.
+
+**Residuals.** With a cap the card cannot reach, the wait runs out of time and the old lag stays (5 ms at `r_renderscale 3`). Turning only: clicks and movement keep the frame's first read. `r_latewarp 2`'s presenter, which would help when the frame rate is under the monitor's, is still OpenGL only. No recorded run was checked on Vulkan. Reflex measured no better than the frame queue limit of Patch 2656 on these views.
+
 ## Patch 2695 — Steam's controller layout on a Wayland desktop, and room for its keyboard (client engine, menu QC)
 
 **Problem.** A Steam Deck player on 0.2.10: started from Steam in Desktop Mode, the left stick and the d-pad did the same thing, or nothing reached the game; Steam's keyboard opened behind the game. Steam gives a game its own controller layout only while it sees that game's window in front, and it sees X11 windows only. SteamOS 3.8's Desktop Mode is a Wayland session, where the game took a Wayland window, so Steam kept its Desktop layout: stick and d-pad are both the arrow keys and its virtual pad says nothing (controller_base/desktop_neptune.vdf). KWin keeps the active full-screen window above windows that are only "keep above", which is what Steam's keyboard is.

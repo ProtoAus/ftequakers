@@ -1413,6 +1413,7 @@ static struct
 	{
 		unsigned int frame;
 		double input, swapstart, swapend, gpudone, gpuspan, shown, refresh;
+		double look;	//FTESurf Patch 2696: r_latewarp's later mouse read, 0 if this frame had none
 		float behind;
 		unsigned int flags;
 		int state;	//0 waiting, 1 shown, 2 discarded
@@ -1424,12 +1425,15 @@ static struct
 	int n, ngpu, nshown, ndiscard, nzerocopy, nvsync, nhwclock, nlat, nrefresh, nvarrefresh, ninterval;
 	double cpu, swap, gpuspan, gpulag, display, lat, latmax, refresh, interval, intervalmax, behind, behindmax, span;
 	double lcpu, lgpu;	//the shown frames' own parts, so the split adds up to their latency
+	int nlook, nlookgpu;	//Patch 2696
+	double look, looklatmax, lookgpu;
 	//the published averages
 	struct
 	{
 		qboolean have, havegpu, havepresent;
 		float cpu, swap, gpuspan, gpulag, display, lat, latmax, refreshms, interval, intervalmax, behind, behindmax;
 		float lcpu, lgpu;
+		float look, lookmax, lookgpu;
 		float shownps, discardps, zerocopy, vsync, hwclock;
 		qboolean varrefresh;
 	} pub;
@@ -1461,6 +1465,11 @@ static void R_PipelineHud_Fold(unsigned int frame)
 		ph.gpuspan += ph.f[s].gpuspan;
 		ph.gpulag += max(0, ph.f[s].gpudone - ph.f[s].swapstart);
 		end = max(end, ph.f[s].gpudone);
+		if (ph.f[s].look > 0)
+		{
+			ph.nlookgpu++;
+			ph.lookgpu += max(0, ph.f[s].gpudone - ph.f[s].look);
+		}
 	}
 	if (ph.f[s].state == 1)
 	{
@@ -1478,6 +1487,12 @@ static void R_PipelineHud_Fold(unsigned int frame)
 			double fin = bound(ph.f[s].swapstart, end, ph.f[s].shown);
 			ph.nlat++;
 			ph.lat += ph.f[s].shown - ph.f[s].input;
+			if (ph.f[s].look > 0)
+			{
+				ph.nlook++;
+				ph.look += ph.f[s].shown - ph.f[s].look;
+				ph.looklatmax = max(ph.looklatmax, ph.f[s].shown - ph.f[s].look);
+			}
 			ph.latmax = max(ph.latmax, ph.f[s].shown - ph.f[s].input);
 			ph.lcpu += ph.f[s].swapstart - ph.f[s].input;
 			ph.lgpu += fin - ph.f[s].swapstart;
@@ -1513,9 +1528,15 @@ static void R_PipelineHud_Publish(double now)
 		ph.pub.gpuspan = ph.gpuspan * 1000 / ph.ngpu;
 		ph.pub.gpulag = ph.gpulag * 1000 / ph.ngpu;
 	}
+	ph.pub.lookgpu = ph.nlookgpu ? ph.lookgpu * 1000 / ph.nlookgpu : 0;	//Patch 2696
 	if (ph.nshown + ph.ndiscard && span > 0)
 	{
 		ph.pub.havepresent = true;
+		if (ph.nlook)
+		{
+			ph.pub.look = ph.look * 1000 / ph.nlook;
+			ph.pub.lookmax = ph.looklatmax * 1000;
+		}
 		ph.pub.shownps = ph.nshown / span;
 		ph.pub.discardps = ph.ndiscard / span;
 		if (ph.nshown)
@@ -1543,6 +1564,8 @@ static void R_PipelineHud_Publish(double now)
 	ph.n = ph.ngpu = ph.nshown = ph.ndiscard = ph.nzerocopy = ph.nvsync = ph.nhwclock = ph.nlat = ph.nrefresh = ph.nvarrefresh = ph.ninterval = 0;
 	ph.cpu = ph.swap = ph.gpuspan = ph.gpulag = ph.display = ph.lat = ph.latmax = ph.refresh = ph.interval = ph.intervalmax = ph.behind = ph.behindmax = 0;
 	ph.lcpu = ph.lgpu = 0;
+	ph.nlook = ph.nlookgpu = 0;
+	ph.look = ph.looklatmax = ph.lookgpu = 0;
 }
 void R_PipelineHud_FrameInput(void)
 {
@@ -1565,6 +1588,14 @@ void R_PipelineHud_FrameInput(void)
 	memset(&ph.f[s], 0, sizeof(ph.f[s]));
 	ph.f[s].frame = ph.frame;
 	ph.f[s].input = now;
+}
+//FTESurf Patch 2696: r_latewarp read the mouse again for the frame being built. Input to shown counts from the frame's
+//first read, which is what clicks and movement get; turning the view gets this one.
+void R_PipelineHud_LateLook(double when)
+{
+	int s = ph.frame % PH_RING;
+	if (ph.on && ph.f[s].frame == ph.frame)
+		ph.f[s].look = when;
 }
 void R_PipelineHud_Swap(double swapstart, double swapend, float gpubehind)
 {
@@ -1696,6 +1727,9 @@ static int R_PipelineHud_Lines(char lines[][256], int maxlines, qboolean full)
 			Q_snprintfz(lines[n++], 256, "^3input to swap^7 %.1f ms%s  ^3(no presentation feedback here: the display's part is not measured)",
 				ph.pub.cpu, ph.pub.havegpu?va("  ^3gpu done^7 %.1f ms after the swap", ph.pub.gpulag):"");
 	}
+	if ((ph.pub.look > 0 || ph.pub.lookgpu > 0) && n < maxlines)	//FTESurf Patch 2696
+		Q_snprintfz(lines[n++], 256, "^3LateWarp, turning only: mouse to %s^7 %s  ^3mouse to drawn^7 %s ms", ph.pub.look > 0?"shown":"screen",
+			ph.pub.look > 0?va("%.1f ms (max %.1f)", ph.pub.look, ph.pub.lookmax):"not measured here", ph.pub.lookgpu > 0?va("%.2f", ph.pub.lookgpu):"?");
 	if (ph.pub.havepresent && n < maxlines)
 		Q_snprintfz(lines[n++], 256, "^3refresh^7 %s  ^3shown every^7 %.2f ms (max %.1f)  ^3vsynced^7 %.0f%%  ^3direct scanout^7 %.0f%%",
 			ph.pub.varrefresh?"not reported or variable":ph.pub.refreshms>0?va("%.2f ms (%.0f Hz)", ph.pub.refreshms, 1000/ph.pub.refreshms):"?",
@@ -1716,7 +1750,7 @@ static int R_PipelineHud_Lines(char lines[][256], int maxlines, qboolean full)
 }
 static void R_PipelineHud_Draw(void)
 {
-	char lines[10][256];
+	char lines[11][256];
 	const char *c;
 	int n, i, k, px, py;
 	float cw, adv, w = 0, x = 8, y = 8;
@@ -1749,7 +1783,7 @@ static void R_PipelineHud_Draw(void)
 }
 static void R_PipelineHud_Dump_f(void)
 {
-	char lines[10][256];
+	char lines[11][256];
 	int n, i;
 	n = R_PipelineHud_Lines(lines, countof(lines), true);
 	if (!ph.on)

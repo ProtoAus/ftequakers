@@ -10,6 +10,8 @@
     tell the driver where a frame's input, drawing and present are.
   Neither reads, changes or delays input itself; both only move the frame's start. No Vulkan 1.2: both stay off.*/
 static cvar_t vk_reflex = CVARFD("vk_reflex", "0", CVAR_ARCHIVE, "NVIDIA Reflex (Vulkan renderer, NVIDIA cards): starts each frame as late as it can, so it shows your newest mouse movement. 0 off, 1 on, 2 on and asks the card to keep its clocks up. Can cost a little fps.");
+//FTESurf Patch 2696: vk_init.c VK_LateWarp_WaitScene
+static cvar_t vk_latewarp_wait = CVARFD("vk_latewarp_wait", "1", CVAR_ARCHIVE|CVAR_NOTFROMSERVER, "With r_latewarp on Vulkan: wait until the graphics card has drawn the frame before reading the mouse for the turn, for less lag. 0 off, 1 only in the time your FPS cap or vsync leaves over, 2 always (least lag, can cost a lot of fps).");
 #if defined(VK_NV_low_latency2) && defined(VK_KHR_present_id) && defined(VK_API_VERSION_1_2)
 #define VKLAT_REFLEX
 static cvar_t vk_nv_low_latency2 = CVARFD("vk_nv_low_latency2", "", CVAR_VIDEOLATCH, "Allows the driver extension that vk_reflex needs.");
