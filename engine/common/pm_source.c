@@ -2840,19 +2840,31 @@ static float PMSrc_EffectiveMaxSpeed (void)
 }
 
 /*
-  Crop the move values while ducked and on the ground.
+  Scale move inputs, never the velocity the player already has.
   Base Source scales by 1/3; CS:S uses its own 0.34 speed modifier, which is
   what produces the familiar 85 u/s crouch speed from a 250 u/s run.
 */
+static void PMSrc_CropDuckMove (void)
+{
+	float frac = movevars.duckspeed > 0 ? movevars.duckspeed : PMSRC_DUCK_SPEED_MODIFIER;
+	pms_forwardmove *= frac;
+	pms_sidemove    *= frac;
+	pms_upmove      *= frac;
+}
+
 static void PMSrc_HandleDuckingSpeedCrop (void)
 {
 	if (pmove.ducked && pmove.onground)
-	{
-		float frac = movevars.duckspeed > 0 ? movevars.duckspeed : PMSRC_DUCK_SPEED_MODIFIER;
-		pms_forwardmove *= frac;
-		pms_sidemove    *= frac;
-		pms_upmove      *= frac;
-	}
+		PMSrc_CropDuckMove ();
+}
+
+// P2676: Momentum records the reduced wish on both edges of an airborne
+// crouch. Sample before Duck changes the hull. A ground takeoff already
+// passes through the ground crop; never charge it twice.
+static qboolean PMSrc_CropAirDuck (void)
+{
+	return movevars.sourceversion >= 24 && pmove.pm_type == PM_NORMAL &&
+		!pmove.onground && (pmove.ducked || (pmove.cmd.buttons & BUTTON_DUCK));
 }
 
 /*
@@ -4412,6 +4424,9 @@ static void PMSrc_LadderProbe (void)
 
 static void PMSrc_Tick (void)
 {
+	float carriedfriction = pmove.surfacefriction;
+	qboolean cropair;
+
 	/* Board telemetry, per tick (Patch 131).  rampcontact is re-derived by
 	   TryPlayerMove below, so clear it first; rampoff accumulates here and is
 	   zeroed there, which makes it "seconds since we last touched a ramp"
@@ -4504,6 +4519,15 @@ static void PMSrc_Tick (void)
 	   half way through -- Momentum's trigger state is likewise fixed for a tick. */
 	pms_slidetick = pms_slidecontact;
 
+	// P2676: the preceding tick classified the surface BEFORE FinishGravity.
+	// Keep the top probe for ground, water and slide detection, but don't
+	// shift the friction band by classifying dry flight again after gravity.
+	// A real posture change may reclassify below (FinishDuck/FinishUnDuck).
+	if (movevars.sourceversion >= 24 && pmove.pm_type == PM_NORMAL && !pmove.onground &&
+		pmove.waterlevel < 2 && !pmove.srcladder && !pms_slidetick)
+		pmove.surfacefriction = carriedfriction;
+
+	cropair = PMSrc_CropAirDuck ();
 	PMSrc_Duck ();
 	// Portal movement consumes this output during the tick. Derive it from
 	// this player's current posture, never a previous player's scratch value.
@@ -4531,6 +4555,8 @@ static void PMSrc_Tick (void)
 	}
 	pmove.onladder = false;
 
+	if (cropair && !pmove.onground && pmove.waterlevel < 2)
+		PMSrc_CropDuckMove ();
 	PMSrc_FullWalkMove ();
 }
 
@@ -7546,9 +7572,8 @@ static void PMSrc_SelfTest_f (void)
 	      quartered band is strictly 0 < vz <= 140.  It multiplies straight into
 	      AirAccelerate's accelspeed, so the gain there is a QUARTER.
 
-	    * HandleDuckingSpeedCrop is `ducked && onground`.  Crouched in the air --
-	      which is every crouched surfer, since surfing is never onground -- the
-	      move values are NOT cropped and the full 250 wishspeed applies.
+	    * Through mover 23, only ground moves are cropped. Surf 24 also
+	      crops the airborne input, including press and release.
 
 	  These drive the real functions with the real state rather than restating
 	  the rule, which is the only way this file can check the QC's copy of it.
@@ -7567,20 +7592,13 @@ static void PMSrc_SelfTest_f (void)
 		g1 = pmove.velocity[1];
 		PMSrc_Check ("air gain, friction 1", g1, 30, 0.0001f);
 
-		/* THE ANSWER, and it is not the one I expected: at CS:S settings the
-		   quarter DOES NOT BIND.  accelspeed is clamped to addspeed, addspeed
-		   can never exceed the 30 u/s cap, and
-
-		       150 * 250 * 0.015 * 0.25 = 140.6   >>   30
-
-		   so the gain is 30 at either friction.  This check is here to say that
-		   out loud: if it ever starts failing, either the cap or the tuning
-		   moved and the HUD's model needs revisiting with it. */
+		/* Perpendicular input needs only 30. Against the velocity the
+		   projection is negative, so addspeed can be much larger. */
 		pmove.surfacefriction = 0.25f;
 		VectorSet (pmove.velocity, 1000, 0, 0);
 		PMSrc_AirAccelerate (wishdir, 250, movevars.airaccelerate);
 		gq = pmove.velocity[1];
-		PMSrc_Check ("deadstrafe: no effect at aa=150", gq, g1, 0.0001f);
+		PMSrc_Check ("deadstrafe: perpendicular at aa=150", gq, g1, 0.0001f);
 
 		/* ...and that it DOES bind once the rate is the binding constraint,
 		   which is what makes carrying surfacefriction in the model worth
@@ -7608,11 +7626,7 @@ static void PMSrc_SelfTest_f (void)
 		edge = (-1.0f > 0 && -1.0f <= PMSRC_NON_JUMP_VELOCITY) ? 0.25f : 1.0f;
 		PMSrc_Check ("friction rule while falling", edge, 1.0f, 0.0001f);
 
-		/* The duck crop, straight through the real function.  Ground: cropped.
-		   Air: untouched -- which is the half the HUD had wrong.  Like the
-		   friction above it moves no displayed number at aa=150 (the air gain
-		   is capped at 30 for ws=85 and ws=250 alike); what it protects is the
-		   GROUND gain, 5*0.015*ws, where 85 and 250 are 6.4 against 18.8. */
+		/* Ground crop, legacy air and the Surf counter-steer budget. */
 		pmove.surfacefriction = 1.0f;
 		pmove.ducked = true;
 		pmove.onground = true;
@@ -7623,7 +7637,33 @@ static void PMSrc_SelfTest_f (void)
 		pmove.onground = false;
 		pms_forwardmove = 250; pms_sidemove = 0; pms_upmove = 0;
 		PMSrc_HandleDuckingSpeedCrop ();
-		PMSrc_Check ("duck crop in the air (none)", pms_forwardmove, 250, 0.001f);
+		PMSrc_Check ("ground crop leaves air alone", pms_forwardmove, 250, 0.001f);
+		{
+			int version = movevars.sourceversion, buttons = pmove.cmd.buttons;
+			movevars.sourceversion = 23;
+			pmove.cmd.buttons = BUTTON_DUCK;
+			PMSrc_Check ("old air duck keeps full input", PMSrc_CropAirDuck(), 0, 0);
+			movevars.sourceversion = 24;
+			PMSrc_Check ("surf air duck held", PMSrc_CropAirDuck(), 1, 0);
+			pms_forwardmove = 260;
+			PMSrc_CropDuckMove ();
+			PMSrc_Check ("surf duck wish", pms_forwardmove, 88.4f, 0.001f);
+			VectorSet (pmove.velocity, 0, -100, 0);
+			pmove.surfacefriction = 0.25f;
+			PMSrc_AirAccelerate (wishdir, pms_forwardmove, 150);
+			PMSrc_Check ("surf duck opposing input", pmove.velocity[1], -50.275f, 0.001f);
+			pmove.cmd.buttons = 0;
+			PMSrc_Check ("surf air duck release", PMSrc_CropAirDuck(), 1, 0);
+			pmove.ducked = false;
+			PMSrc_Check ("surf standing", PMSrc_CropAirDuck(), 0, 0);
+			pmove.cmd.buttons = BUTTON_DUCK;
+			PMSrc_Check ("surf air duck press", PMSrc_CropAirDuck(), 1, 0);
+			pmove.ducked = pmove.onground = true;
+			PMSrc_Check ("surf ground not double cropped", PMSrc_CropAirDuck(), 0, 0);
+			pmove.surfacefriction = 1;
+			movevars.sourceversion = version;
+			pmove.cmd.buttons = buttons;
+		}
 
 		pmove.ducked = saveduck;
 		pmove.onground = saveground;
@@ -7830,6 +7870,26 @@ static void PMSrc_SelfTest_f (void)
 		box = &pmove.physents[0];
 		VectorSet(box->mins, -128, -128, 68);
 		VectorSet(box->maxs, 128, 128, 100);
+		{
+			vec3_t up = {0, 0, 16};
+			int mode = movevars.physicsmode;
+			movevars.physicsmode = PHYSMODE_SOURCE;
+			pmove.physents[1] = *box;
+			pmove.numphysent = 2;
+			movevars.sourceversion = 18;
+			PMSrc_Check("ordinary tie: old world", PM_PlayerTrace(pmove.origin, up, MASK_PLAYERSOLID).entnum, 0, 0);
+			movevars.sourceversion = 23;
+			PMSrc_Check("legacy door tie: packet", PM_PlayerTrace(pmove.origin, up, MASK_PLAYERSOLID).entnum, 1, 0);
+			movevars.sourceversion = 24;
+			PMSrc_Check("ordinary Surf tie: world", PM_PlayerTrace(pmove.origin, up, MASK_PLAYERSOLID).entnum, 0, 0);
+			pmove.numphysent = 3;
+			pmove.physents[2].nonsolid = true;
+			pmove.physents[2].isportal = 1;
+			PMSrc_Check("linked Surf tie: packet", PM_PlayerTrace(pmove.origin, up, MASK_PLAYERSOLID).entnum, 1, 0);
+			pmove.numphysent = 1;
+			movevars.physicsmode = mode;
+			movevars.sourceversion = 11;
+		}
 		pmove.viewheight = 64;
 		PMSrc_ClipEye();
 		PMSrc_Check("P916 airborne roof: 12 clearance", pmove.viewheight, 56, 0.04f);

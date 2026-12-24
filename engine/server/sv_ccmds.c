@@ -4433,6 +4433,9 @@ static void SV_DetPinMover(model_t *world, int fixrampbugs, int sourceversion, q
 	movevars.airaccelerate = 1000;
 	movevars.maxairspeed   = 30;
 	movevars.jumpvelocity  = 289.0f;
+	// P2676: a freshly spawned dedicated server has not run a client cmd
+	// yet. Pin its historical value, not whatever prediction last left here.
+	movevars.autobunny     = false;
 	movevars.maxspeed      = 320;
 	movevars.entgravity    = 1;
 	movevars.fixrampbugs   = fixrampbugs;
@@ -4465,6 +4468,8 @@ static void SV_DetTest_Run (void)
 	int                fixwins = 0, wrapwins = 0;	//Patch 888
 	int                propwins = 0;					//Patch 764
 	unsigned long long hpickmover = SV_DETHASH_INIT;	//Patch 1255
+	unsigned long long hsurf24 = SV_DETHASH_INIT;
+	int surfduck = 0;
 	unsigned long long hride[2] = {SV_DETHASH_INIT, SV_DETHASH_INIT};
 	unsigned int       seedpick;
 	int                picksamples, rides = 0, ridediff = 0, picktouch = 0, ridetouch[2] = {0, 0};
@@ -4543,18 +4548,29 @@ static void SV_DetTest_Run (void)
 	   Patch 764: both at mover 6, which they had run at live; pass 2 is
 	   `propmover`, the walk at 2 on mover 7.  Patch 813: pass 3 is `pinmover`,
 	   the same walk on mover 8.  Patch 888: pass 4 is `fixmover`, on mover 9.
-	   Patch 1255: pass 5 is `pickmover`, on mover 12, and the only one that collides. */
+	   Patch 1255: pass 5 is `pickmover`, on mover 12, with collision.
+	   P2676: pass 6 repeats those inputs with Surf tuning and duck edges. */
 	seedrerun = seed;
-	for (pass = 0; pass < 6; pass++)
+	for (pass = 0; pass < 7; pass++)
 	{
 		movevars_t savemv = movevars;
 		playermove_t savepm = pmove;
-		unsigned long long *hm = (pass == 5) ? &hpickmover : (pass == 4) ? &hfixmover : (pass == 3) ? &hpinmover : (pass == 2) ? &hpropmover : pass ? &hsrcmover : &hmover;
+		unsigned long long *hashes[] = {&hmover, &hsrcmover, &hpropmover, &hpinmover, &hfixmover, &hpickmover, &hsurf24};
+		static const int versions[] = {6, 6, 7, 8, 9, 12, 24};
+		unsigned long long *hm = hashes[pass];
 
 		if (pass)
 			seed = seedrerun;
 
-		SV_DetPinMover(world, pass ? 2 : 1, (pass == 5) ? 12 : (pass == 4) ? 9 : (pass == 3) ? 8 : (pass == 2) ? 7 : 6, pass == 5);
+		SV_DetPinMover(world, pass ? 2 : 1, versions[pass], pass >= 5);
+		if (pass == 6)
+		{
+			movevars.autobunny = true;
+			movevars.maxspeed = 260;
+			movevars.airaccelerate = 150;
+			movevars.duckspeed = 0.34f;
+			movevars.jumpvelocity = 301.9933774f;
+		}
 
 		/* Start in the middle of the world's box, well above the floor, so the
 		   first few ticks are a fall onto whatever is there rather than a
@@ -4562,7 +4578,7 @@ static void SV_DetTest_Run (void)
 		   collide with nothing anyway; pickmover starts on the first prop contact.) */
 		for (k = 0; k < 3; k++)
 			pmove.origin[k] = (float)((lo[k] + hi[k]) / 2);
-		if (pass == 5 && dp.npts)
+		if (pass >= 5 && dp.npts)
 			VectorCopy(dp.pts[0], pmove.origin);
 
 		for (i = 0; i < ntick; i++)
@@ -4572,6 +4588,8 @@ static void SV_DetTest_Run (void)
 			pmove.cmd.sidemove     = (short)(SV_DetRange(&seed, -40, 40) * 8);
 			pmove.cmd.upmove       = 0;
 			pmove.cmd.buttons      = (SV_DetRand(&seed) & 8) ? BUTTON_JUMP : 0;
+			if (pass == 6 && (i & 16))
+				pmove.cmd.buttons |= BUTTON_DUCK;
 			pmove.cmd.angles[0]    = (short)SV_DetRange(&seed, -4096, 4096);
 			pmove.cmd.angles[1]    = (short)SV_DetRange(&seed, -32768, 32767);
 			pmove.cmd.angles[2]    = 0;
@@ -4586,6 +4604,13 @@ static void SV_DetTest_Run (void)
 			*hm = SV_DetHash(*hm, pmove.origin,   sizeof(pmove.origin));
 			*hm = SV_DetHash(*hm, pmove.velocity, sizeof(pmove.velocity));
 			*hm = SV_DetHash(*hm, &pmove.onground, sizeof(pmove.onground));
+			if (pass == 6)
+			{
+				*hm = SV_DetHash(*hm, &pmove.surfacefriction, sizeof(pmove.surfacefriction));
+				*hm = SV_DetHash(*hm, &pmove.ducked, sizeof(pmove.ducked));
+				if (!pmove.onground && pmove.ducked)
+					surfduck++;
+			}
 			if (pass == 5 && (bih_probe_seq != seq0 || pmove.onground))
 				picktouch++;	//Patch 1255: a trace hit something, so the walk's hash can mean something
 
@@ -4773,6 +4798,7 @@ static void SV_DetTest_Run (void)
 	Con_Printf("^5pm_dettest^7 picktrace %016llx  pick changed %i of %i traces, %i near %i prop contacts\n",
 	           dp.h, dp.changed, picksamples, picksamples - ntrace*4, dp.npts);
 	Con_Printf("^5pm_dettest^7 pickmover %016llx  touched %i of %i ticks\n", hpickmover, picktouch, ntick);
+	Con_Printf("^5pm_dettest^7 surf24 %016llx  airborne duck %i of %i ticks\n", hsurf24, surfduck, ntick);
 	Con_Printf("^5pm_dettest^7 ride11 %016llx  ride12 %016llx  rides %i, %i differ, touched %i (11) %i (12) of %i ticks\n",
 	           hride[0], hride[1], rides, ridediff, ridetouch[0], ridetouch[1], rides * PMDET_RIDETICKS);
 }

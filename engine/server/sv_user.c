@@ -355,8 +355,12 @@ int SV_PMSrcVer(const float *pin)
 		return 15;
 	//Patch 2150: v19 collides scaled static props at their scale; a server records 18 on a map without any
 	//(SV_SourceVersion), and a 19 pin there (hand-made, or a plugin mismatch) moves as 18.
+	// P2676: replay the recorded Surf rules even if this map's live mode changed.
+	// Conversely, never promote an older linked-door recording to the Surf mover.
+	if (pin[0] == 24)
+		return 24;
 	if (pin[0] == 23)
-		return SV_SourceVersion();
+		return sv.linkeddoors ? 23 : (sv.world.worldmodel && sv.world.worldmodel->scaledprops ? 19 : 18);
 	if (pin[0] == 22)
 		return sv.linkeddoors ? 22 : (sv.world.worldmodel && sv.world.worldmodel->scaledprops ? 19 : 18);
 	if (pin[0] == 21)
@@ -982,6 +986,14 @@ void SV_New_f (void)
 			SV_DropClient(host_client);
 			return;
 		}
+	}
+	// A version pin tells a client what to predict, not whether it knows how.
+	if (movevars.physicsmode == PHYSMODE_SOURCE && SV_SourceVersion() == 24 &&
+		atoi(InfoBuf_ValueForKey(&host_client->userinfo, "*pmsource")) < 24)
+	{
+		SV_ClientPrintf(host_client, PRINT_HIGH, "Surf movement 24 requires an updated World of Surf client. Please update and reconnect.\n");
+		SV_DropClient(host_client);
+		return;
 	}
 	if (movevars.physicsmode == PHYSMODE_AG &&
 		strcmp(InfoBuf_ValueForKey(&host_client->userinfo, "*agmove"), "1"))

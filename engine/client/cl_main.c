@@ -6489,6 +6489,7 @@ void CL_Init (void)
 		cls.userinfo[seat].ChangeCB = CL_UserinfoChanged;
 		InfoBuf_SetStarKey (&cls.userinfo[seat], "*ver", ver);
 		InfoBuf_SetStarKey (&cls.userinfo[seat], "*agmove", "1");
+		InfoBuf_SetStarKey (&cls.userinfo[seat], "*pmsource", STRINGIFY(PMSRC_VERSION));
 		InfoBuf_SetStarKey (&cls.userinfo[seat], "*pmprofile", STRINGIFY(PMPROFILE_CLIENTVERSION));	//Patch 1589; 1591 = AG autohop
 		InfoBuf_SetStarKey (&cls.userinfo[seat], "*phasebin", "1");	//FTESurf Patch 1942: svcfte_sourcephase
 	}
