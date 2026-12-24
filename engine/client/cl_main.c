@@ -243,7 +243,7 @@ static void CL_QuakeAvatar_f(void)
 		if (!Q_strcasecmp(Cmd_Argv(0), "ragdoll"))
 			Cbuf_InsertText("seta cl_ragdoll_player 2\n", RESTRICT_LOCAL, false);
 		else
-			Cbuf_InsertText("exec quake_player.cfg\n", RESTRICT_LOCAL, false);
+			Cbuf_InsertText("fs_load quake-player\nseta cl_ragdoll_player 1\n", RESTRICT_LOCAL, false);
 	}
 	else
 		Con_Printf("usage: %s [on|off]\n", Cmd_Argv(0));

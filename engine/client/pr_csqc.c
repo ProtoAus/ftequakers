@@ -7997,8 +7997,7 @@ static void QCBUILTIN PF_quake_player_physics(pubprogfuncs_t *prinst, struct glo
 	{
 #ifdef STATIC_BOX3D
 		extern cvar_t cl_quake_player;
-		// After a cold restart the preference and mount persist, but a
-		// fresh process has not executed quake_player.cfg's plug_load.
+		// The preference and mount persist across restarts, not the physics plugin.
 		// FTESurf Patch 2309: a nonzero argument (Source ragdolls) needs no Quake preference.
 		if ((!cl_quake_player.ival && !(prinst->callargc > 0 && G_FLOAT(OFS_PARM0))) || (!csqc_world.rbe && !Plug_EnsureQuakeBox3D()))
 			return;

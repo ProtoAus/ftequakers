@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2677 — Select the mounted avatar without a helper config
+
+**Problem.** `quake on` depended on a helper config in the player package. The KSF demo shortcuts referenced sample clips not included in the game. Voice artwork was filed with thumbnails, and successful ramp wear downloads left a duplicate temporary file.
+
+**Change.** In the same local-only command buffer, mount `quake-player`, then archive `cl_ragdoll_player 1`. The disable branch, Ragman default and mounted-content checks are unchanged. Pair this with the game package that omits both configs and seeds the voice PNGs under `gfx/icons`. New wear bakes choose the smaller lossless PNG. The client publishes validated geometry by rename instead of writing a second copy. No protocol or replay changes.
+
+**Verified.** Linux build, Windows cross-build and isolated Linux command test without either config: Ragman, on, off, bare toggle, Ragman produced 2, 1, 2, 1, 2. The package check rejects the previous executable and accepts the rebuilt client. Both 0.2.7 archives have the same 1,522 game paths. All twelve voice PNGs matched the previous hashes. Re-encoding all 26 masks kept every RGBA byte and saved 708,473 bytes in the measurement. Real mounted content, native Windows and the next packaged release are separate checks.
+
 ## Patch 2676 — Crouched Surf steering and replay viewing copies
 
 **Problem.** Momentum reduces airborne crouch input, including on press and release. The 30-unit projected speed cap does not hide full input when steering against existing velocity. Reclassifying friction after the last half-step of gravity also shifted its airborne boundaries. Replay downloads included much more than the viewer needs.
