@@ -1,5 +1,48 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2691 — A controller in a map's windows and in spectate; spectate clicks (client QC only)
+
+**Problem.** The windows a map opens over itself (HUD editor, key panel, results, board, replay) take a mouse, and spectate swallowed the sticks. Testing that found an older fault: Mouse 1 and 2 turn by default, and Spec_InputEvent dropped every turn key before it looked for a click, so with default binds a real mouse could not change the watched player either (0.2.9 too).
+
+**Change.** cl_pad.qc, called from CSQC_InputEvent and CSQC_UpdateView. While a window holds the cursor (UI_CursorHeld) the right stick moves a drawn pointer, A is Mouse 1, X Mouse 2, B Escape and the D-pad the wheel; in spectate RT/LT step, Y is Space and the stick turns the camera at the player's own controller speeds. A press nobody takes still runs the button's bind, and a release always pairs with its press. A key being bound sees the button itself. Spec_InputEvent lets Mouse 1 and 2 step before the turn-key rule, except in the countdown.
+
+**Verified.** Simulated pad in the client: the pointer moved, the view stayed still under it, the HUD editor and key panel opened and closed, and the stick turned the view again after. Spectate with Battle Surf bots: D-pad to the spectators, then Y, RT, LT and A each did their step, and the stick turned the camera. Real X11 clicks with default binds: 0.2.9 stayed on one player for three clicks, this moved on, on and back.
+
+**Residuals.** A replay was not driven by pad. B in spectate was run only in Battle Surf, where a player who is out stays a watcher by design.
+
+## Patch 2690 — Steam's keyboard and the full-screen size in Game Mode (client engine, X11)
+
+**Problem.** Game Mode is an X11 session under gamescope, which offers no input method, so a text field there opened no keyboard. Exclusive full screen with no size set took the smallest mode Xwayland lists, 320x200.
+
+**Change.** gl_vidlinuxglx.c asks Steam by URL, as SDL does: `steam://open/keyboard` when a text field takes focus or is pressed again, `steam://close/keyboard` when it ends. Only where Steam says so (SDL_ENABLE_STEAM_SCREEN_KEYBOARD, else SteamDeck); started with posix_spawn and without Steam's LD_PRELOAD. In the RandR 1.1 path a size of 0 now means the desktop's.
+
+**Verified.** gamescope 3.17 (headless, 1280x800) with a stand-in for xdg-open, OpenGL and Vulkan: one request when the field is pressed, one more on a second press, a close when it is left, none before; typed letters arrive. Borderless (the default) and exclusive both fill 1280x800; exclusive was 320x200 before.
+
+**Residuals.** Steam's real keyboard was not part of the test.
+
+## Patch 2689 — Controller settings and default buttons (engine fallbacks + menu and client QC)
+
+**Problem.** Pads had no page in Settings and no sensible defaults: an unbound button ran Quake fallbacks compiled into keys.c (`impulse 10`, `+button4`), and binding one meant using the keyboard list.
+
+**Change.** keys.c keeps only the Menu/Guide fallback (togglemenu); the menu writes the default binds once per install (`ui_padbinds`), and an install that already binds a pad button keeps its own plus the useful old fallbacks. The QC half is in the game's repository.
+
+**Verified.** First start, an old config without pad binds and one with its own: right each time, and a button cleared afterwards stays cleared after a restart. By pad alone: the first-start terms, the settings sections, bind, clear and back. By mouse and keyboard, binding a key works as before and the keyboard list refuses a pad button. In Battle Surf the D-pad picked a team, RT swung the bat and LT threw a ball.
+
+## Patch 2688 — Game controllers on Linux (client engine)
+
+**Problem.** The Linux client read no controller at all: neither Wayland nor X11 carries them, and the `INS_*` hooks were empty. A Steam Deck had no buttons or sticks without a Steam layout that types keys.
+
+**Change.** New client/in_evdev.c, used by both window backends. It reads /dev/input/event* devices that have BTN_GAMEPAD and says what in_win.c's XInput code says: the same six axes, K_GP_* keys, player slots and `joy` device lines, so binds, dead zones, the journal and the controller mark (Patch 1694) see no difference.
+- Buttons follow the kernel's gamepad.rst with SDL's per-maker exceptions (Sony and Nintendo drivers report X/Y by place; Valve, Sony and xpad each use BTN_TRIGGER_HAPPY their own way). The Deck's own controls and grips are mapped, its trackpads are not sticks.
+- inotify picks up pads plugged in later. An unplug or lost focus releases every held button and zeroes the axes. After SYN_DROPPED the state is asked for and only the differences are sent.
+- Steam: SDL_GAMECONTROLLER_IGNORE_DEVICES and _EXCEPT are honoured, so a Deck's own controls do not arrive twice beside Steam's virtual pad. In a game Steam did not start, that virtual pad is used only when no real one can be opened.
+- Nodes that are no pad are told apart by sysfs and never opened (closing one can take the kernel tens of ms).
+- `in_gamepad` (1, archived) turns it off. in_generic.c is unchanged. The weapon override of Mouse 1/2 (`CSQC_WeaponMouse`) also covers the right and left trigger, on Windows too.
+
+**Verified.** The file itself, linked into a small static harness, against uinput devices in a VM running Linux 6.18: 52 of 52 checks (Xbox, DualSense, Deck with new and old grip codes, every button and axis, hot plug, unplug while held, focus loss, queue overflow, the Steam copy and both ignore lists, keyboard/mouse/flight stick left alone); 0.9 us a frame idle. In the client with simulated devices (GL and Vulkan, 0.2.9 as control): walks, turns, jumps, releases on unplug; two journals pass hidcheck and name the pad. The Windows client, server and plugins build.
+
+**Residuals.** Not run on a Steam Deck or with a physical pad. No rumble (nothing in the game asks for it). Devices that only call themselves joysticks (flight sticks, very old pads) are ignored, as with XInput.
+
 ## Patch 2687 — On-screen keyboards and touch on Wayland; a name only for lobbies (client engine + menu)
 
 **Problem.** A player on a Steam Deck in desktop mode could not type: the first launch asked for a name, even to play offline, and no keyboard opened. KWin raises its on-screen keyboard only after a touch and only for a window that enables zwp_text_input_v3; the engine did not, and a window without wl_touch gets nothing at all from a touch. Virtual keyboards with their own keymap (wtype, wvkbd, squeekboard) were read through the evdev scancode table, so their letters became other keys, the first one Escape (P1642 backlog).

@@ -58,7 +58,15 @@ unsigned int	keydown[K_MAX];	//	bitmask, for each device (to block autorepeat bi
 char *releasecommand[K_MAX][MAX_INDEVS];	//this is the console command to be invoked when the key is released. should free it.
 qbyte releasecommandlevel[K_MAX][MAX_INDEVS];	//and this is the cbuf level it is to be run at.
 #ifdef CSQC_DAT
-static qboolean weaponmouseheld[2][MAX_INDEVS];
+static const int weaponkeys[4] = {K_MOUSE1, K_MOUSE2, K_GP_RIGHT_TRIGGER, K_GP_LEFT_TRIGGER};	//attack, attack2: FTESurf Patch 2688 added the triggers
+static qboolean weaponmouseheld[4][MAX_INDEVS];
+static int Key_WeaponKey(int key)
+{
+	int i;
+	for (i = countof(weaponkeys)-1; i >= 0 && weaponkeys[i] != key; i--)
+		;
+	return i;
+}
 qboolean CSQC_WeaponMouse(void);
 qboolean CSQC_ConsoleKeyText(void);
 #endif
@@ -5076,7 +5084,7 @@ void Key_Event (unsigned int devid, int key, unsigned int unicode, qboolean down
 		if (CSQC_KeyPress(key, unicode, down, devid))
 		{
 			// A panel may take the event, but a gameplay press still needs its release.
-			if (down || (key != K_MOUSE1 && key != K_MOUSE2) || !weaponmouseheld[key == K_MOUSE2][devid%MAX_INDEVS])
+			if (down || Key_WeaponKey(key) < 0 || !weaponmouseheld[Key_WeaponKey(key)][devid%MAX_INDEVS])
 				return;
 		}
 #endif
@@ -5191,8 +5199,8 @@ void Key_Event (unsigned int devid, int key, unsigned int unicode, qboolean down
 			Menu_KeyEvent (false, devid, key, unicode);
 
 #ifdef CSQC_DAT
-		if (key == K_MOUSE1 || key == K_MOUSE2)
-			weaponmouseheld[key == K_MOUSE2][devid%MAX_INDEVS] = false;
+		if (Key_WeaponKey(key) >= 0)
+			weaponmouseheld[Key_WeaponKey(key)][devid%MAX_INDEVS] = false;
 #endif
 		uc = releasecommand[key][devid%MAX_INDEVS];
 		if (uc)	//this wasn't down, so don't crash on bad commands.
@@ -5316,12 +5324,12 @@ void Key_Event (unsigned int devid, int key, unsigned int unicode, qboolean down
 	dc = NULL;
 	bl = 0;
 #ifdef CSQC_DAT
-	if ((key == K_MOUSE1 || key == K_MOUSE2) && Key_Dest_Has(kdm_game) && !Key_Dest_Has_Higher(kdm_game) &&
-	    !IN_Touch_MouseIsAbs(devid) && CSQC_WeaponMouse())
+	if (Key_WeaponKey(key) >= 0 && Key_Dest_Has(kdm_game) && !Key_Dest_Has_Higher(kdm_game) &&
+	    ((key != K_MOUSE1 && key != K_MOUSE2) || !IN_Touch_MouseIsAbs(devid)) && CSQC_WeaponMouse())
 	{
-		dc = key == K_MOUSE1 ? "+attack" : "+attack2";
+		dc = (key == K_MOUSE1 || key == K_GP_RIGHT_TRIGGER) ? "+attack" : "+attack2";
 		bl = RESTRICT_LOCAL;
-		weaponmouseheld[key == K_MOUSE2][devid%MAX_INDEVS] = true;
+		weaponmouseheld[Key_WeaponKey(key)][devid%MAX_INDEVS] = true;
 	}
 #endif
 	//try bindmaps if they're set
@@ -5366,27 +5374,10 @@ void Key_Event (unsigned int devid, int key, unsigned int unicode, qboolean down
 			bkey = K_LWIN;
 			break;
 
-		//gamepad buttons should get fallbacks out of the box, even if they're not initially listed on the binds menu.
-		//these may be redefined later...
-		case K_GP_LEFT_SHOULDER:	dc = "+jump";			goto defaultedbind;	//qs: impulse 12 (should be 11 for qw...)
-		case K_GP_RIGHT_SHOULDER:	dc = "+weaponwheel";	goto defaultedbind;	//qs: impulse 10
-		case K_GP_LEFT_TRIGGER:		dc = "+button3";		goto defaultedbind;	//qs: jump
-		case K_GP_RIGHT_TRIGGER:	dc = "+attack";			goto defaultedbind;	//qs: +attack
-		case K_GP_START:			dc = "togglemenu";		goto defaultedbind;
-		case K_GP_A:				dc = "impulse 10";		goto defaultedbind;
-		case K_GP_B:				dc = "+button4";		goto defaultedbind;
-		case K_GP_X:				dc = "+button5";		goto defaultedbind;
-		case K_GP_Y:				dc = "+button6";		goto defaultedbind;
-		case K_GP_BACK:				dc = "+showscores";		goto defaultedbind;
-		case K_GP_UNKNOWN:			dc = "+button8";		goto defaultedbind;
-		case K_GP_DPAD_UP:			dc = "+forward";		goto defaultedbind;
-		case K_GP_DPAD_DOWN:		dc = "+back";			goto defaultedbind;
-		case K_GP_DPAD_LEFT:		dc = "+moveleft";		goto defaultedbind;
-		case K_GP_DPAD_RIGHT:		dc = "+moveright";		goto defaultedbind;
+		//FTESurf Patch 2689: the menu writes the controller's default binds, so one that was cleared there does nothing.
+		//Only the way to the menu stays.
+		case K_GP_START:
 		case K_GP_GUIDE:			dc = "togglemenu";		goto defaultedbind;
-
-		case K_GP_LEFT_STICK:		dc = "+movedown";		goto defaultedbind;
-		case K_GP_RIGHT_STICK:
 		default:
 			break;
 		}
@@ -5499,9 +5490,9 @@ void Key_ClearStates (void)
 
 #ifdef CSQC_DAT
 	int m, key;
-	for (m = 0; m < 2; ++m)
+	for (m = 0; m < countof(weaponkeys); ++m)
 	{
-		key = m ? K_MOUSE2 : K_MOUSE1;
+		key = weaponkeys[m];
 		for (i = 0; i < MAX_INDEVS; ++i)
 		{
 			if (!weaponmouseheld[m][i])

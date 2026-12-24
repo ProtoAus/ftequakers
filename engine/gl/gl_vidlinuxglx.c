@@ -51,6 +51,7 @@ none of these issues will be fixed by a compositing window manager, because ther
 #include <stdio.h>
 #include <signal.h>
 #include <unistd.h>
+#include <spawn.h>
 
 #include <dlfcn.h>
 
@@ -1254,6 +1255,11 @@ static void XRandR_SelectMode(const char *devicename, int *x, int *y, int *width
 		best_dist = 9999999;
 		best_fit = -1;
 		best_rate = -1;
+		if (!*width || !*height)
+		{	//FTESurf Patch 2690: no size asked for is the desktop's, as above, not the smallest mode there is
+			*width = DisplayWidth(vid_dpy, scrnum);
+			*height = DisplayHeight(vid_dpy, scrnum);
+		}
 
 		for (i = 0; i < nummodes; i++)
 		{
@@ -2974,6 +2980,7 @@ static void ClearAllStates (void)
 //	IN_ClearStates ();
 }
 
+static qboolean steamkb_click;	//a press since X11_SteamKeyboard's last look
 static void GetEvent(void)
 {
 	XEvent event, rep;
@@ -3183,7 +3190,10 @@ static void GetEvent(void)
 			x11_corepressed |= 1u<<event.xbutton.button;	//Patch 387: its release must get through even if a grab starts first
 		b=-1;
 		if (event.xbutton.button == 1)
+		{
 			b = K_MOUSE1;
+			steamkb_click = true;
+		}
 		else if (event.xbutton.button == 2)
 			b = K_MOUSE3;
 		else if (event.xbutton.button == 3)
@@ -5053,6 +5063,59 @@ qboolean X11_GetDesktopParameters(int *width, int *height, int *bpp, int *refres
 
 
 
+#ifndef NO_X11
+/*FTESurf Patch 2690: Steam's keyboard, in its Game Mode and Big Picture. Those sessions are X11 (gamescope), where no input method
+  offers one; as SDL does, a text field asks Steam by its URL. gl_vidwayland.c has the desktops' own way.*/
+static void X11_SteamKeyboard_URL(const char *url)
+{
+	extern char **environ;
+	char *argv[] = {"xdg-open", (char*)url, NULL};
+	char **env;
+	int i, n;
+	pid_t pid;
+	for (n = 0; environ[n]; n++)
+		;
+	env = Z_Malloc((n+1)*sizeof(*env));
+	for (i = n = 0; environ[i]; i++)
+		if (strncmp(environ[i], "LD_PRELOAD=", 11))	//Steam's overlay is for the game
+			env[n++] = environ[i];
+	//not fork: that copies the page tables of a process this size. sys_linux.c reaps it.
+	i = posix_spawnp(&pid, argv[0], NULL, NULL, argv, env);
+	Con_DPrintf("Steam keyboard: %s%s%s\n", url, i?": ":"", i?strerror(i):"");
+	Z_Free(env);
+}
+static void X11_SteamKeyboard(void)
+{
+	static int usable = -1;
+	static qboolean shown;
+	qboolean want, click = steamkb_click;
+	const float *r = vid.textfield_rect;
+	steamkb_click = false;
+	if (usable < 0)
+	{
+		const char *e = getenv("SDL_ENABLE_STEAM_SCREEN_KEYBOARD");	//Steam sets it for what it starts in those modes
+		if (!e)
+			e = getenv("SteamDeck");	//and only this one before 2026
+		usable = e && *e && *e != '0';
+	}
+	if (!usable)
+		return;
+	want = vid.textfield && vid.activeapp;
+	if (!want)
+	{
+		if (shown)
+			X11_SteamKeyboard_URL("steam://close/keyboard");
+		shown = false;
+	}
+	else if (!shown || (click && mousecursor_x >= r[0] && mousecursor_x < r[0]+r[2] && mousecursor_y >= r[1] && mousecursor_y < r[1]+r[3]))
+	{	//a press on the field asks again: we are not told when the player puts the keyboard away
+		float sx = vid.pixelwidth/(float)max(1,vid.width), sy = vid.pixelheight/(float)max(1,vid.height);
+		X11_SteamKeyboard_URL(va("steam://open/keyboard?XPosition=%i&YPosition=%i&Width=%i&Height=%i&Mode=0", (int)(r[0]*sx), (int)(r[1]*sy), (int)(r[2]*sx), (int)(r[3]*sy)));
+		shown = true;
+	}
+}
+#endif
+
 void Sys_SendKeyEvents(void)
 {
 #ifndef CLIENTONLY
@@ -5098,6 +5161,7 @@ void Sys_SendKeyEvents(void)
 
 		while (x11.pXPending(vid_dpy))
 			GetEvent();
+		X11_SteamKeyboard();
 
 		if (modeswitchpending && modeswitchtime < Sys_Milliseconds())
 		{
@@ -5199,15 +5263,30 @@ qboolean WL_PublishGrant(void);
 qboolean WL_EnumerateDevices(void *ctx, void(*callback)(void *ctx, const char *type, const char *devicename, unsigned int *qdevid));
 #endif
 
-//these are done from the x11 event handler. we don't support evdev.
+#ifdef __linux__
+//FTESurf Patch 2688, in_evdev.c: game controllers
+void EVDEV_Commands(void);
+void EVDEV_Init(void);
+void EVDEV_Shutdown(void);
+void EVDEV_EnumerateDevices(void *ctx, void(*callback)(void *ctx, const char *type, const char *devicename, unsigned int *qdevid));
+enum controllertype_e EVDEV_GetControllerType(int id);
+#endif
+
+//keyboards and mice come from the wayland or x11 event handler.
 void INS_Move(void)
 {
 }
 void INS_Commands(void)
 {
+#ifdef __linux__
+	EVDEV_Commands();
+#endif
 }
 void INS_Init(void)
 {
+#ifdef __linux__
+	EVDEV_Init();
+#endif
 }
 void INS_ReInit(void)
 {	//Patch 387: in_restart and vid_restart republish the grant
@@ -5222,9 +5301,15 @@ void INS_ReInit(void)
 }
 void INS_Shutdown(void)
 {
+#ifdef __linux__
+	EVDEV_Shutdown();
+#endif
 }
 void INS_EnumerateDevices(void *ctx, void(*callback)(void *ctx, const char *type, const char *devicename, unsigned int *qdevid))
 {
+#ifdef __linux__
+	EVDEV_EnumerateDevices(ctx, callback);
+#endif
 #ifdef WAYLANDQUAKE
 	if (WL_EnumerateDevices(ctx, callback))
 		return;	//Patch 387
@@ -5272,7 +5357,11 @@ void INS_EnumerateDevices(void *ctx, void(*callback)(void *ctx, const char *type
 
 enum controllertype_e INS_GetControllerType(int id)
 {
+#ifdef __linux__
+	return EVDEV_GetControllerType(id);
+#else
 	return CONTROLLER_NONE;
+#endif
 }
 /* doubt this will ever happen to begin with */
 void INS_Rumble(int id, quint16_t amp_low, quint16_t amp_high, quint32_t duration)
