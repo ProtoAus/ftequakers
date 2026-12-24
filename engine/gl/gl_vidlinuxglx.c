@@ -5270,6 +5270,7 @@ void EVDEV_Init(void);
 void EVDEV_Shutdown(void);
 void EVDEV_EnumerateDevices(void *ctx, void(*callback)(void *ctx, const char *type, const char *devicename, unsigned int *qdevid));
 enum controllertype_e EVDEV_GetControllerType(int id);
+void EVDEV_Rumble(int id, quint16_t low, quint16_t high, quint32_t duration);
 #endif
 
 //keyboards and mice come from the wayland or x11 event handler.
@@ -5366,7 +5367,9 @@ enum controllertype_e INS_GetControllerType(int id)
 /* doubt this will ever happen to begin with */
 void INS_Rumble(int id, quint16_t amp_low, quint16_t amp_high, quint32_t duration)
 {
-	//Con_DPrintf(CON_WARNING "Rumble is unavailable on this platform\n");
+#ifdef __linux__
+	EVDEV_Rumble(id, amp_low, amp_high, duration);
+#endif
 }
 
 void INS_RumbleTriggers(int id, quint16_t left, quint16_t right, quint32_t duration)

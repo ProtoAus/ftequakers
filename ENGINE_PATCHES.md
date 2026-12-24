@@ -1,5 +1,17 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2692 — Controller rumble: ramp speed and the strafe warning (client engine, client and menu QC)
+
+**Problem.** gp_rumble was an empty function on Windows and Linux. On Windows INS_ReadJoystick also told every pad the two xinput_*vibrator cvars each frame, 0 by default, which would have undone any rumble.
+
+**Change.** Linux (in_evdev.c): force feedback as SDL does it, one FF_RUMBLE effect given a new strength and played. Giving one to Steam's virtual pad waits for Steam to answer (uinput.c), so a thread with its own file does it and only the newest strength is sent; it also closes the pad's file, which waits the same way. Windows (in_win.c): INS_RumbleUpdate runs each frame from INS_Commands, joins the cvars and the game's request, and calls XInputSetState only for a change. Both stop when the time is up, the window is left, input restarts or the game quits.
+
+QC: SurfSfx_Frame keeps your own slide level (ramp speed) and strafe warning level before the volume settings; PadRumble_Frame (cl_pad.qc) puts the first on the heavy motor and the second on the light one, in words of 0.4 s so nothing can leave a motor on. It needs neither the sounds (CS:S's) nor their volumes, but sfx_strafe_threshold still says when a strafe is too sharp. It plays only while a controller is what plays: a key or mouse press ends it, a stick brings it back. pad_rumble, 0 to 1, 0.6 by default, is Settings, Controller, Rumble; changing it gives a short pulse. surfsfx_info prints the levels.
+
+**Verified.** VM, Linux 6.18, real uinput: 68 checks, 16 new: strengths, length, end, focus, 25 replugs, a pad without motors; with answers delayed by 150 ms the slowest frame took 0.01 ms, and turning the pad off no longer waits (431 ms before the thread closed the file). Client on GL and Vulkan with a simulated pad: on surf_beginner's first ramp the heavy motor rose with speed, the light one followed strafes turned too fast and not gentle ones, the same with the sounds muted or not installed; nothing at 0, in the menu, after a key press or unplugged. Slide and strafe sound levels match 0.2.9's. Windows client under Wine with a simulated XInput pad: the same ramp, silence on focus loss, in_restart, menu and quit; 18 calls where 0.2.9 made 747.
+
+**Residuals.** Nobody has felt it: no physical pad, no Steam Deck. The strengths are a first guess.
+
 ## Patch 2691 — A controller in a map's windows and in spectate; spectate clicks (client QC only)
 
 **Problem.** The windows a map opens over itself (HUD editor, key panel, results, board, replay) take a mouse, and spectate swallowed the sticks. Testing that found an older fault: Mouse 1 and 2 turn by default, and Spec_InputEvent dropped every turn key before it looked for a click, so with default binds a real mouse could not change the watched player either (0.2.9 too).

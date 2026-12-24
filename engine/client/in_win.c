@@ -205,6 +205,9 @@ static struct wjoy_s {
 	DWORD	buttonstate;
 	DWORD	oldbuttonstate;
 	soundcardinfo_t *audiodev;
+	quint16_t rumblelow, rumblehigh;	//FTESurf Patch 2692: what the game asked for, until rumbleend
+	double rumbleend;
+	quint16_t motorleft, motorright;	//what the pad was last told
 } wjoy[MAX_JOYSTICKS];
 static int joy_count;
 
@@ -762,9 +765,60 @@ enum controllertype_e INS_GetControllerType(int id)
 	return CONTROLLER_NONE;	//no idea what you're talking about.
 }
 
+/*FTESurf Patch 2692: INS_ReadJoystick used to tell every pad the two cvars each frame, which are 0, so nothing else could use the
+  motors. XInput keeps a speed until it is told another, and the pads are only read while the window is active, so this runs each
+  frame from INS_Commands: it ends a rumble when its time is up or the window is left, and speaks only when something changed.*/
+static void INS_RumbleUpdate(qboolean silence)
+{
+#ifdef AVAIL_XINPUT
+	int j;
+	quint16_t left, right;
+	XINPUT_VIBRATION v;
+	if (!pXInputSetState)
+		return;
+	for (j = 0; j < joy_count; j++)
+	{
+		if (!wjoy[j].isxinput)
+			continue;
+		if (wjoy[j].devstate == DS_NOTPRESENT)
+		{	//one that comes back is silent
+			wjoy[j].motorleft = wjoy[j].motorright = 0;
+			wjoy[j].rumbleend = 0;
+			continue;
+		}
+		left = right = 0;
+		if (!silence && vid.activeapp && !Minimized && wjoy[j].devid != DEVID_UNSET)
+		{
+			left = bound(0, xinput_leftvibrator.value, 1) * 0xffff;
+			right = bound(0, xinput_rightvibrator.value, 1) * 0xffff;
+			if (wjoy[j].rumbleend > Sys_DoubleTime())
+			{
+				left = max(left, wjoy[j].rumblelow);
+				right = max(right, wjoy[j].rumblehigh);
+			}
+		}
+		if (left == wjoy[j].motorleft && right == wjoy[j].motorright)
+			continue;
+		v.wLeftMotorSpeed = left;
+		v.wRightMotorSpeed = right;
+		wjoy[j].motorleft = left;	//said once even if it fails: that is a pad that has gone, and asking those is slow
+		wjoy[j].motorright = right;
+		pXInputSetState(wjoy[j].id, &v);
+	}
+#endif
+}
+//replaces what the pad was doing; low is the heavy motor
 void INS_Rumble(int id, quint16_t amp_low, quint16_t amp_high, quint32_t duration)
 {
-	//Con_DPrintf(CON_WARNING "Rumble is unavailable on this platform\n");
+	int j;
+	for (j = 0; j < joy_count; j++)
+	{
+		if (wjoy[j].devid != id || wjoy[j].devid == DEVID_UNSET)
+			continue;
+		wjoy[j].rumblelow = amp_low;
+		wjoy[j].rumblehigh = amp_high;
+		wjoy[j].rumbleend = Sys_DoubleTime() + duration/1000.0;
+	}
 }
 
 void INS_RumbleTriggers(int id, quint16_t left, quint16_t right, quint32_t duration)
@@ -2486,6 +2540,7 @@ INS_Shutdown
 */
 void INS_Shutdown (void)
 {
+	INS_RumbleUpdate(true);
 	INS_DeactivateMouse ();
 	INS_ShowMouse ();
 
@@ -3826,6 +3881,7 @@ void INS_StartupJoystick (void)
 	MMRESULT	mmr;
 
  	// assume no joysticks
+	INS_RumbleUpdate(true);
 	joy_count = 0;
 
 #ifdef AVAIL_XINPUT
@@ -3927,6 +3983,7 @@ void INS_Commands (void)
 	unsigned int idx;
 	struct wjoy_s *joy;
 
+	INS_RumbleUpdate(false);
 	for (idx = 0; idx < joy_count; idx++)
 	{
 		joy = &wjoy[idx];
@@ -4033,7 +4090,6 @@ static qboolean INS_ReadJoystick (struct wjoy_s *joy)
 		if (joy->isxinput)
 		{
 			XINPUT_STATE xistate;
-			XINPUT_VIBRATION vibrator;
 			HRESULT hr;
 			memset(&xistate, 0, sizeof(xistate));
 			hr = pXInputGetState(joy->id, &xistate);
@@ -4097,10 +4153,6 @@ static qboolean INS_ReadJoystick (struct wjoy_s *joy)
 					IN_JoystickAxisEvent(joy->devid, GPAXIS_RT_RIGHT, xistate.Gamepad.sThumbRX / 32768.0);
 					IN_JoystickAxisEvent(joy->devid, GPAXIS_RT_DOWN, -xistate.Gamepad.sThumbRY / 32768.0);
 					IN_JoystickAxisEvent(joy->devid, GPAXIS_RT_TRIGGER, xistate.Gamepad.bRightTrigger/255.0);
-
-					vibrator.wLeftMotorSpeed = xinput_leftvibrator.value * 0xffff;
-					vibrator.wRightMotorSpeed = xinput_rightvibrator.value * 0xffff;
-					pXInputSetState(joy->id, &vibrator);
 				}
 				return true;
 			}
