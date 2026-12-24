@@ -1,5 +1,9 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2685 — The engine of 0.2.9
+
+Patch 2667 and Patch 2665 on top of Patch 2683, with no other source change. The number is only the pin.
+
 ## Patch 2667 — Launcher poses, skin filtering and smoke order; Trick Surf, Bomb Surf, preview and player chart (engine + game + site)
 
 **Problem.** Lex saw a pistol report and a cheer when firing a rocket, reversed TF2 smoke, inconsistent bob, square Quake particles and a shrinking preview with a square dunce cap. Trick Surf counted the start as 1 and disqualified ramp chatter. Bomb Surf's timing cue could lag or announce an unconfirmed hit, its aura could survive a renderer change incorrectly, and the knockout view could cut through geometry. The homepage had no online chart.
