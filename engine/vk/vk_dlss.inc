@@ -23,6 +23,7 @@ static struct
 	struct vk_dlss_pass sr, nr;
 	shader_t *signal, *restore;
 	int querymode, ow, oh;
+	qboolean modeok;
 	unsigned int iw, ih;
 } vkdlss;
 
@@ -195,7 +196,7 @@ static void VK_DLSS_Init(void)
 	if (vkdlss.sr.available)
 	{
 		VK_DLSS_Status(&vkdlss.sr, "Ready");
-		Con_Printf("[DLSS SR] ready (vk_dlss 1 = Quality, 2 = DLAA, 3 = Balanced, 4 = Performance, 5 = Ultra Performance)\n");
+		Con_Printf("[DLSS SR] ready (vk_dlss 1 = on, from r_renderscale)\n");
 	}
 	if (vkdlss.nr.available)
 	{
@@ -244,22 +245,27 @@ static void VK_DLSS_Shutdown(void)
 	VK_DLSS_Status(&vkdlss.nr, "");
 }
 
-static qboolean VK_DLSS_Size(int mode, pxrect_t rect)
+//FTESurf Patch 2710: the scene's size is r_renderscale's, as FSR's. NVIDIA's modes are fixed scales with a model tuned
+//for each (1, 0.667, 0.58, 0.5, 0.333): the nearest one's goes with ours. Smaller than a third is a third.
+static qboolean VK_DLSS_Size(float scale, pxrect_t rect)
 {
-	if (!vkdlss.sr.available || mode < FTE_NGX_QUALITY || mode > FTE_NGX_ULTRA || rect.width < 64 || rect.height < 32)
+	const int mode = scale > 0.99 ? FTE_NGX_DLAA : scale > 0.62 ? FTE_NGX_QUALITY : scale > 0.54 ? FTE_NGX_BALANCED :
+		scale > 0.41 ? FTE_NGX_PERFORMANCE : FTE_NGX_ULTRA;
+	if (!vkdlss.sr.available || !(scale > 0) || scale > 1 || rect.width < 64 || rect.height < 32)
 		return false;
 	if (mode != vkdlss.querymode || rect.width != vkdlss.ow || rect.height != vkdlss.oh)
 	{
 		vkdlss.querymode = mode;
 		vkdlss.ow = rect.width;
 		vkdlss.oh = rect.height;
-		if (!vkdlss.api->size(mode, rect.width, rect.height, &vkdlss.iw, &vkdlss.ih))
-		{
+		vkdlss.modeok = vkdlss.api->size(mode, rect.width, rect.height, &vkdlss.iw, &vkdlss.ih);
+		if (!vkdlss.modeok)
 			Con_Printf("[DLSS SR] %s for %dx%d\n", vkdlss.api->error(), rect.width, rect.height);
-			vkdlss.iw = vkdlss.ih = 0;
-		}
 	}
-	return vkdlss.iw >= 32 && vkdlss.ih >= 32 && vkdlss.iw <= rect.width && vkdlss.ih <= rect.height;
+	scale = max(scale, 1 / 3.0f);
+	vkdlss.iw = rect.width * scale;
+	vkdlss.ih = rect.height * scale;
+	return vkdlss.modeok && vkdlss.iw >= 32 && vkdlss.ih >= 32 && vkdlss.iw <= rect.width && vkdlss.ih <= rect.height;
 }
 
 static void VK_DLSS_Retire(void *job)
@@ -280,7 +286,7 @@ static void VK_DLSS_View(struct vk_dlss_pass *pass, int mode, qboolean running)
 	}
 	if (pass->available && !running)
 		VK_DLSS_Status(pass, !mode ? "Ready" : vk.multisamplebits != VK_SAMPLE_COUNT_1_BIT ?
-			"Turn off MSAA" : vk_motion_preview.ival ? "Turn off motion preview" : "Unsupported view or size");
+			"Turn off MSAA" : pass == &vkdlss.sr && r_renderscale.value > 1 ? "Needs a render scale of 1 or less" : vk_motion_preview.ival ? "Turn off motion preview" : "Unsupported view or size");
 }
 
 static struct fte_ngx_image VK_DLSS_Image(const vk_image_t *image, VkImageAspectFlags aspect)

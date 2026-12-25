@@ -435,10 +435,9 @@ static qboolean VK_FSR3_Size(float scale, const pxrect_t *rect)
 	return rect->width > 0 && rect->height > 0 && vkup.iw >= 64 && vkup.ih >= 32;
 }
 
-// This frame's offset in pixels: a longer pattern the more there is to fill in (AMD's 8 * scale squared).
-static void VK_FSR3_Jitter(float *jx, float *jy)
+// This frame's offset in pixels, for DLSS too: a longer pattern the more there is to fill in (AMD's and NVIDIA's 8 * ratio squared).
+static void VK_Upscale_Jitter(float ratio, float *jx, float *jy)
 {
-	const float ratio = (float)vkup.ow / vkup.iw;
 	const unsigned int phases = bound(8, (int)ceil(8 * ratio * ratio), 128);
 	const unsigned int phase = vkmotion.frame % phases + 1;
 	*jx = VK_TAA_Halton(phase, 2) - 0.5f;

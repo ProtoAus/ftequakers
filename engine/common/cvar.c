@@ -1000,7 +1000,10 @@ static cvar_t *Cvar_SetCore (cvar_t *var, const char *value, qboolean force)
 	if (var->flags & CVAR_SHADERSYSTEM)
 	{
 		if (var->string && value)
-			if (strcmp(var->string, value))
+			//FTESurf Patch 2710: shaders only read r_renderscale above 1 (lightmapped.glsl), and the reload stops the
+			//picture for seconds: a change below 1 needs none.
+			if (strcmp(var->string, value) && (strcmp(var->name, "r_renderscale") ||
+				fabs(atof(var->string)) > 1 || fabs(atof(value)) > 1))
 			{	//nettest Patch 141: name the cvar, so a per-map-load full shader
 				//re-parse can be traced to whatever changed.
 				extern const char *shader_needreload_why;

@@ -15,7 +15,7 @@ static cvar_t vk_submissionthread				= CVARD	("vk_submissionthread",			"", "Exec
 static cvar_t vk_debug							= CVARFD("vk_debug",					"0", CVAR_VIDEOLATCH, "Register a debug handler to display driver/layer messages. 2 enables the standard validation layers.");
 static cvar_t vk_dualqueue						= CVARFD("vk_dualqueue",				"", CVAR_VIDEOLATCH, "Attempt to use a separate queue for presentation. Blank for default.");
 static cvar_t vk_gpu_profile = CVARD("vk_gpu_profile", "0", "Log completed Vulkan GPU spans including the sorted render queue, and the slowest CPU acquire with its submission, presentation and image request timings (every N frames; 0 disables). GPU spans exclude acquire/present.");
-static cvar_t vk_dlss = CVARFD("vk_dlss", "0", CVAR_ARCHIVE, "Experimental Vulkan DLSS Super Resolution: 0 off, 1 Quality, 2 DLAA (native size), 3 Balanced, 4 Performance, 5 Ultra Performance. NVIDIA RTX only, with your own DLSS files in the dlss folder and vid_multisample 0.");
+static cvar_t vk_dlss = CVARFD("vk_dlss", "0", CVAR_ARCHIVE, "NVIDIA DLSS on Vulkan: 0 off, 1 on. The scene is drawn at r_renderscale (0.33 to 1) and DLSS makes it full size; at 1 it only smooths edges. NVIDIA RTX only, with your own DLSS files in the dlss folder and vid_multisample 0.");
 static cvar_t vk_dlss_nr = CVARFD("vk_dlss_nr", "0", CVAR_ARCHIVE, "Experimental NVIDIA DLSS 5 Neural Rendering: 0 off, 1 Subtle, 2 Medium, 3 Full. Windows Vulkan, compatible RTX, NR companion and runtime, MSAA off. Independent of vk_dlss.");
 static cvar_t vk_dlss_status = CVARFD("vk_dlss_status", "", CVAR_NOSET|CVAR_NOSAVE, "Vulkan DLSS SR availability or last world view status.");
 static cvar_t vk_dlss_nr_status = CVARFD("vk_dlss_nr_status", "", CVAR_NOSET|CVAR_NOSAVE, "Vulkan DLSS NR availability or last world view status.");
@@ -4862,7 +4862,7 @@ static void VK_R_RenderView_Window(void)
 		r_refdef.pxrect.maxheight = vid.pixelheight;
 	}
 	screenrect = r_refdef.pxrect;
-	dlssview = temporalview && !motionview && vk_dlss.ival && VK_DLSS_Size(vk_dlss.ival, screenrect);
+	dlssview = temporalview && !motionview && vk_dlss.ival && VK_DLSS_Size(renderscale, screenrect);
 	fsr3view = temporalview && !motionview && !dlssview && VK_FSR3_Size(renderscale, &screenrect);
 	nrview = temporalview && !motionview && vkdlss.nr.available && vk_dlss_nr.ival >= 1 && vk_dlss_nr.ival <= 3;
 	if (!rtview && !*dest && !r_refdef.recurse && !(r_refdef.flags & RDF_NOWORLDMODEL) && !scr_disabled_for_loading &&
@@ -4877,9 +4877,7 @@ static void VK_R_RenderView_Window(void)
 	if (dlssview)
 	{
 		// NGX gets jitter in pixel coordinates; motion excludes that jitter.
-		unsigned int phase = (vkmotion.frame % 24) + 1;
-		dlssjx = VK_TAA_Halton(phase, 2) - 0.5f;
-		dlssjy = VK_TAA_Halton(phase, 3) - 0.5f;
+		VK_Upscale_Jitter((float)vkdlss.ow / vkdlss.iw, &dlssjx, &dlssjy);
 		vktaa.jx = -2 * dlssjx / vkdlss.iw;
 		vktaa.jy = 2 * dlssjy / vkdlss.ih;
 		vktaa.jitter = true;
@@ -4892,7 +4890,7 @@ static void VK_R_RenderView_Window(void)
 
 	else if (fsr3view)
 	{	//FTESurf Patch 2697: the same, at r_renderscale
-		VK_FSR3_Jitter(&dlssjx, &dlssjy);
+		VK_Upscale_Jitter((float)vkup.ow / vkup.iw, &dlssjx, &dlssjy);
 		vktaa.jx = -2 * dlssjx / vkup.iw;
 		vktaa.jy = 2 * dlssjy / vkup.ih;
 		vktaa.jitter = true;
