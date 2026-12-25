@@ -2716,6 +2716,7 @@ void CL_ClearState (qboolean gamestart)
 	CL_ClearCustomTEnts();
 	Surf_ClearSceneCache();
 	CL_WipePersistentDecals();	//nettest: drop cached persistent lit decals on map change / disconnect
+	CL_WorldMesh_Free();	//FTESurf Patch 2717
 #ifdef HEXEN2
 	T_FreeInfoStrings();
 #endif

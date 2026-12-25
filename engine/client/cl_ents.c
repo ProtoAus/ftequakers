@@ -5664,6 +5664,391 @@ void CL_WipePersistentDecals(void)
 			CL_PersistDecal_FreeSlot(i);
 }
 
+/*
+FTESurf Patch 2717: a mesh that lies on the world and never changes (ramp wear, cl_rampwear.qc). csprogs hands it over once
+(worldmesh_set) and asks for it in each scene (worldmesh_draw). It sits in a buffer on the GPU; every view -- the main one,
+a portal, a water capture -- draws the surfaces that its own PVS, frustum and the reach let through. As loose polygons csprogs
+walked every triangle every frame, and a ramp of another stage showed its marks against your sky, because Source does not
+draw the ramp or the walls before it when their leaves are out of the PVS (Patch 1698 fixed the same for decals).
+*/
+typedef struct
+{
+	vec3_t mins, maxs;
+	unsigned int firstpart, numparts;	//leaf records; none: its place is not known and it is never culled by them
+	mesh_t mesh;
+} worldmeshsurf_t;
+static struct
+{
+	char shadername[MAX_QPATH];
+	shader_t *shader;		//NULL after a renderer restart, until csprogs asks again
+	model_t *world;			//its leaves and the buffer belong to this one
+	qboolean located;		//the leaf records are built (the world was loaded)
+	float reach;			//0: not asked for in this scene
+	unsigned int numsurfs, numverts;
+	worldmeshsurf_t *surfs;
+	mesh_t **list;			//what a view draws, numsurfs for each recursion level: an outer view is still drawing its own
+	pvscache_t *parts;
+	unsigned int numparts, maxparts;
+	vecV_t *coord;
+	vec2_t *st;
+	avec4_t *rgba;
+	index_t *index;			//each surface from 0
+	vbo_t vbo;
+	unsigned int drawn, offered;	//the last main view's
+} cl_worldmesh;
+
+#define WM_MAXPTS 64
+typedef struct
+{
+	model_t *w;
+	unsigned int *stamp, seq;		//by cluster: the last surface that has it
+	unsigned int n, max, found;
+	struct {int cluster, area;} *c;
+} worldmeshwalk_t;
+static void CL_WorldMesh_AddCluster(worldmeshwalk_t *k, int cluster, int area)
+{
+	if (cluster < 0 || cluster >= k->w->numclusters)
+		return;
+	k->found++;
+	if (k->stamp[cluster] == k->seq)
+		return;
+	k->stamp[cluster] = k->seq;
+	if (k->n == k->max)
+	{
+		k->max = k->max ? k->max*2 : 256;
+		k->c = BZ_Realloc(k->c, sizeof(*k->c)*k->max);
+	}
+	k->c[k->n].cluster = cluster;
+	k->c[k->n].area = area;
+	k->n++;
+}
+//every leaf a polygon passes through: cut by the nodes on the way down. The caller lifts it off its face.
+static void CL_WorldMesh_Walk(worldmeshwalk_t *k, const mnode_t *node, vec3_t *pt, int n)
+{
+	vec3_t side[2][WM_MAXPTS+4];
+	float d[WM_MAXPTS+4];
+	int i, j, c[2], front, back;
+	while (node->contents == -1)
+	{
+		for (i = 0, front = back = 0; i < n; i++)
+		{
+			d[i] = DotProduct(pt[i], node->plane->normal) - node->plane->dist;
+			front += d[i] > 0.01f;
+			back += d[i] < -0.01f;
+		}
+		if (front && !back)
+			node = node->children[0];
+		else if (back && !front)
+			node = node->children[1];
+		else if (!front || n >= WM_MAXPTS)
+		{	//in the plane itself, or too many corners to cut again: both sides
+			CL_WorldMesh_Walk(k, node->children[0], pt, n);
+			node = node->children[1];
+		}
+		else
+		{
+			c[0] = c[1] = 0;
+			for (i = 0; i < n; i++)
+			{
+				j = i+1 == n ? 0 : i+1;
+				if (d[i] >= 0)
+				{
+					VectorCopy(pt[i], side[0][c[0]]);
+					c[0]++;
+				}
+				if (d[i] <= 0)
+				{
+					VectorCopy(pt[i], side[1][c[1]]);
+					c[1]++;
+				}
+				if ((d[i] > 0 && d[j] < 0) || (d[i] < 0 && d[j] > 0))
+				{
+					vec3_t mid;
+					VectorInterpolate(pt[i], d[i] / (d[i]-d[j]), pt[j], mid);
+					VectorCopy(mid, side[0][c[0]]);
+					c[0]++;
+					VectorCopy(mid, side[1][c[1]]);
+					c[1]++;
+				}
+			}
+			if (c[0])
+				CL_WorldMesh_Walk(k, node->children[0], side[0], c[0]);
+			if (!c[1])
+				return;
+			pt = side[1];
+			n = c[1];
+			node = node->children[1];
+			if (node->contents == -1)
+			{	//side[] is written again by the next cut
+				CL_WorldMesh_Walk(k, node, pt, n);
+				return;
+			}
+		}
+	}
+	CL_WorldMesh_AddCluster(k, ((const mleaf_t*)node)->cluster, ((const mleaf_t*)node)->area);
+}
+//The leaf records, in the same form as an entity's, so the areas a door closes count as they do for those.
+static void CL_WorldMesh_Locate(void)
+{
+	worldmeshwalk_t k;
+	unsigned int s, i, j, a;
+	double t = Sys_DoubleTime();
+	unsigned int lost = 0;
+	memset(&k, 0, sizeof(k));
+	k.w = cl_worldmesh.world;
+	cl_worldmesh.located = true;
+	if (!(k.w->engineflags & MDLF_SOURCEBSP) || !k.w->nodes || k.w->numclusters <= 0 || !k.w->funcs.FindTouchedLeafs || !k.w->funcs.EdictInFatPVS)
+		return;
+	k.stamp = BZ_Malloc(sizeof(*k.stamp)*k.w->numclusters);
+	memset(k.stamp, 0, sizeof(*k.stamp)*k.w->numclusters);
+	for (s = 0; s < cl_worldmesh.numsurfs; s++)
+	{
+		worldmeshsurf_t *surf = &cl_worldmesh.surfs[s];
+		const vecV_t *v = cl_worldmesh.coord + surf->mesh.vbofirstvert;
+		qboolean known = true;
+		k.seq++;
+		k.n = 0;
+		for (i = 0; i+2 < (unsigned int)surf->mesh.numvertexes && known; i += 3)
+		{
+			vec3_t pt[3], e1, e2, nrm, lo, hi;
+			unsigned int side;
+			VectorSubtract(v[i+1], v[i], e1);
+			VectorSubtract(v[i+2], v[i], e2);
+			CrossProduct(e1, e2, nrm);
+			if (!VectorNormalize(nrm))
+				continue;	//no area
+			//the winding is not promised to face out, and one side of a face is solid, which has no cluster: ask both
+			k.found = 0;
+			for (side = 0; side < 2; side++)
+			{
+				for (j = 0; j < 3; j++)
+					VectorMA(v[i+j], side ? -0.5f : 0.5f, nrm, pt[j]);
+				CL_WorldMesh_Walk(&k, k.w->nodes, pt, 3);
+			}
+			if (!k.found)
+			{	//a displacement below its own brush's face: the leaves around it
+				pvscache_t pc;
+				ClearBounds(lo, hi);
+				for (j = 0; j < 3; j++)
+					AddPointToBounds(v[i+j], lo, hi);
+				for (j = 0; j < 3; j++)
+				{
+					lo[j] -= 16;
+					hi[j] += 16;
+				}
+				k.w->funcs.FindTouchedLeafs(k.w, &pc, lo, hi);
+				if (pc.num_leafs <= 0)
+					known = false;
+				else for (j = 0; j < (unsigned int)pc.num_leafs; j++)
+					CL_WorldMesh_AddCluster(&k, pc.leafnums[j], pc.areanum);
+			}
+		}
+		if (!known || !k.n)
+		{
+			lost++;
+			continue;
+		}
+		surf->firstpart = cl_worldmesh.numparts;
+		for (i = 0; i < k.n; i++)
+		{
+			pvscache_t *pc;
+			if (k.c[i].cluster < 0)
+				continue;	//filed
+			a = k.c[i].area;
+			pc = NULL;
+			for (j = i; j < k.n; j++)
+			{
+				if (k.c[j].cluster < 0 || (unsigned int)k.c[j].area != a)
+					continue;
+				if (!pc || pc->num_leafs == MAX_ENT_LEAFS)
+				{
+					if (cl_worldmesh.numparts == cl_worldmesh.maxparts)
+					{
+						cl_worldmesh.maxparts = cl_worldmesh.maxparts ? cl_worldmesh.maxparts*2 : 256;
+						cl_worldmesh.parts = BZ_Realloc(cl_worldmesh.parts, sizeof(*cl_worldmesh.parts)*cl_worldmesh.maxparts);
+					}
+					pc = &cl_worldmesh.parts[cl_worldmesh.numparts++];
+					memset(pc, 0, sizeof(*pc));
+					pc->areanum = a;
+				}
+				pc->leafnums[pc->num_leafs++] = k.c[j].cluster;
+				k.c[j].cluster = -1;
+			}
+		}
+		surf->numparts = cl_worldmesh.numparts - surf->firstpart;
+	}
+	BZ_Free(k.stamp);
+	BZ_Free(k.c);
+	Con_DPrintf("worldmesh: %u surfaces in %u leaf records, %u with no place, %.2f ms\n", cl_worldmesh.numsurfs, cl_worldmesh.numparts, lost, (Sys_DoubleTime()-t)*1000);
+}
+//The GPU's copy only (a renderer restart, a new map): the next draw makes it again.
+void CL_WorldMesh_Purge(void)
+{
+	if (cl_worldmesh.vbo.vertcount && qrenderer)
+	{
+		BE_VBO_Destroy(&cl_worldmesh.vbo.coord, cl_worldmesh.vbo.vbomem);
+		BE_VBO_Destroy(&cl_worldmesh.vbo.indicies, cl_worldmesh.vbo.ebomem);
+	}
+	memset(&cl_worldmesh.vbo, 0, sizeof(cl_worldmesh.vbo));
+	cl_worldmesh.shader = NULL;
+	cl_worldmesh.reach = 0;
+}
+void CL_WorldMesh_Free(void)
+{
+	CL_WorldMesh_Purge();
+	BZ_Free(cl_worldmesh.surfs);
+	BZ_Free(cl_worldmesh.list);
+	BZ_Free(cl_worldmesh.parts);
+	BZ_Free(cl_worldmesh.coord);
+	BZ_Free(cl_worldmesh.st);
+	BZ_Free(cl_worldmesh.rgba);
+	BZ_Free(cl_worldmesh.index);
+	memset(&cl_worldmesh, 0, sizeof(cl_worldmesh));
+}
+//verts: 9 floats each (xyz, st, rgba), three to a triangle, surface after surface; tris: each surface's triangle count
+qboolean CL_WorldMesh_Set(const char *shadername, const float *verts, const int *tris, unsigned int numsurfs, unsigned int numverts)
+{
+	unsigned int s, i, v;
+	CL_WorldMesh_Free();
+	if (!cl.worldmodel || !numsurfs || !numverts || numverts > MAX_INDICIES || strlen(shadername) >= sizeof(cl_worldmesh.shadername))
+		return false;
+	Q_strncpyz(cl_worldmesh.shadername, shadername, sizeof(cl_worldmesh.shadername));
+	cl_worldmesh.world = cl.worldmodel;
+	cl_worldmesh.numsurfs = numsurfs;
+	cl_worldmesh.numverts = numverts;
+	cl_worldmesh.surfs = BZ_Malloc(sizeof(*cl_worldmesh.surfs)*numsurfs);
+	memset(cl_worldmesh.surfs, 0, sizeof(*cl_worldmesh.surfs)*numsurfs);
+	cl_worldmesh.list = BZ_Malloc(sizeof(*cl_worldmesh.list)*numsurfs*R_MAX_RECURSE);
+	cl_worldmesh.coord = BZ_Malloc(sizeof(*cl_worldmesh.coord)*numverts);
+	cl_worldmesh.st = BZ_Malloc(sizeof(*cl_worldmesh.st)*numverts);
+	cl_worldmesh.rgba = BZ_Malloc(sizeof(*cl_worldmesh.rgba)*numverts);
+	cl_worldmesh.index = BZ_Malloc(sizeof(*cl_worldmesh.index)*numverts);
+	memset(cl_worldmesh.coord, 0, sizeof(*cl_worldmesh.coord)*numverts);
+	for (s = 0, v = 0; s < numsurfs; s++)
+	{
+		worldmeshsurf_t *surf = &cl_worldmesh.surfs[s];
+		mesh_t *m = &surf->mesh;
+		m->numvertexes = m->numindexes = tris[s]*3;	//the caller made sure these add up to numverts
+		m->vbofirstvert = m->vbofirstelement = v;
+		m->xyz_array = cl_worldmesh.coord+v;
+		m->st_array = cl_worldmesh.st+v;
+		m->colors4f_array[0] = cl_worldmesh.rgba+v;
+		m->indexes = cl_worldmesh.index+v;
+		ClearBounds(surf->mins, surf->maxs);
+		for (i = 0; i < (unsigned int)m->numvertexes; i++, v++, verts += 9)
+		{
+			VectorCopy(verts, cl_worldmesh.coord[v]);
+			Vector2Copy(verts+3, cl_worldmesh.st[v]);
+			Vector4Copy(verts+5, cl_worldmesh.rgba[v]);
+			cl_worldmesh.index[v] = i;
+			AddPointToBounds(verts, surf->mins, surf->maxs);
+		}
+	}
+	return true;
+}
+qboolean CL_WorldMesh_Draw(float reach)
+{
+	if (!cl_worldmesh.numsurfs || cl_worldmesh.world != cl.worldmodel || !qrenderer)
+		return false;
+	if (!cl_worldmesh.shader)
+		cl_worldmesh.shader = R_RegisterCustom(NULL, cl_worldmesh.shadername, 0, Shader_PolygonShader, NULL);
+	cl_worldmesh.reach = reach;
+	return true;
+}
+void CL_WorldMesh_Report(unsigned int *drawn, unsigned int *offered)
+{
+	*drawn = cl_worldmesh.drawn;
+	*offered = cl_worldmesh.offered;
+}
+static void CL_WorldMesh_Upload(void)
+{
+	vbobctx_t ctx;
+	unsigned int i, s, n = cl_worldmesh.numverts;
+	index_t *idx = BZ_Malloc(sizeof(*idx)*n);
+	for (s = 0; s < cl_worldmesh.numsurfs; s++)
+	{	//the GPU's count from the buffer's start
+		const mesh_t *m = &cl_worldmesh.surfs[s].mesh;
+		for (i = 0; i < (unsigned int)m->numindexes; i++)
+			idx[m->vbofirstelement+i] = m->vbofirstvert + m->indexes[i];
+	}
+	BE_VBO_Begin(&ctx, (sizeof(*cl_worldmesh.coord)+sizeof(*cl_worldmesh.st)+sizeof(*cl_worldmesh.rgba))*n);
+	BE_VBO_Data(&ctx, cl_worldmesh.coord, sizeof(*cl_worldmesh.coord)*n, &cl_worldmesh.vbo.coord);
+	BE_VBO_Data(&ctx, cl_worldmesh.st, sizeof(*cl_worldmesh.st)*n, &cl_worldmesh.vbo.texcoord);
+	BE_VBO_Data(&ctx, cl_worldmesh.rgba, sizeof(*cl_worldmesh.rgba)*n, &cl_worldmesh.vbo.colours[0]);
+	BE_VBO_Finish(&ctx, idx, sizeof(*idx)*n, &cl_worldmesh.vbo.indicies, &cl_worldmesh.vbo.vbomem, &cl_worldmesh.vbo.ebomem);
+	cl_worldmesh.vbo.colours_bytes = false;
+	cl_worldmesh.vbo.vertcount = cl_worldmesh.vbo.indexcount = n;
+	BZ_Free(idx);
+}
+//From BE_GenModelBatches, once a view, before the loose polygons join the lists: those are drawn over it, as before.
+void CL_WorldMesh_Emit(batch_t **batches)
+{
+	extern qboolean R_EntPVSSource(void);
+	const qbyte *vis = r_refdef.sceneentvis;
+	const int *areas = r_refdef.sceneareas;
+	shader_t *shader = cl_worldmesh.shader;
+	mesh_t **list;
+	batch_t *b;
+	unsigned int s, i, n = 0, offered = 0;
+	float reach = cl_worldmesh.reach, d;
+	if (!(reach > 0) || !shader || cl_worldmesh.world != cl.worldmodel || cl.worldmodel->loadstate != MLS_LOADED || r_refdef.recurse >= R_MAX_RECURSE)
+		return;
+	if ((unsigned int)shader->sort >= SHADER_SORT_COUNT)
+		return;
+	if (!cl_worldmesh.located)
+		CL_WorldMesh_Locate();
+	if (!R_EntPVSSource())
+		vis = NULL;
+	if (areas && (areas[0] < 1 || areas[1] <= 0))
+		areas = NULL;	//eye in solid: no area is connected to it (gl_alias.c)
+	list = cl_worldmesh.list + r_refdef.recurse*cl_worldmesh.numsurfs;
+	for (s = 0; s < cl_worldmesh.numsurfs; s++)
+	{
+		worldmeshsurf_t *surf = &cl_worldmesh.surfs[s];
+		for (i = 0, d = 0; i < 3; i++)
+		{	//from the eye to its box
+			float o = r_refdef.vieworg[i];
+			o = o < surf->mins[i] ? surf->mins[i]-o : o > surf->maxs[i] ? o-surf->maxs[i] : 0;
+			d += o*o;
+		}
+		if (d > reach*reach || R_CullBox(surf->mins, surf->maxs))
+			continue;
+		offered++;
+		if (vis && surf->numparts)
+		{
+			for (i = 0; i < surf->numparts; i++)
+				if (cl.worldmodel->funcs.EdictInFatPVS(cl.worldmodel, &cl_worldmesh.parts[surf->firstpart+i], vis, areas))
+					break;
+			if (i == surf->numparts)
+				continue;
+		}
+		list[n++] = &surf->mesh;
+	}
+	if (!r_refdef.recurse)
+	{
+		cl_worldmesh.drawn = n;
+		cl_worldmesh.offered = offered;
+	}
+	if (!n)
+		return;
+	b = BE_GetTempBatch();
+	if (!b)
+		return;
+	if (!cl_worldmesh.vbo.vertcount)
+		CL_WorldMesh_Upload();
+	memset(b, 0, sizeof(*b));
+	for (i = 0; i < MAXRLIGHTMAPS; i++)
+		b->lightmap[i] = -1;
+	b->ent = &r_worldentity;
+	b->mesh = list;
+	b->meshes = n;
+	b->vbo = &cl_worldmesh.vbo;
+	b->shader = shader;
+	b->flags = BEF_NOSHADOWS;
+	b->next = batches[shader->sort];
+	batches[shader->sort] = b;
+}
+
 void R_AddItemTimer(vec3_t shadoworg, float yaw, float radius, float percent, vec3_t rgb)
 {
 	vec3_t eang;
@@ -9182,6 +9567,7 @@ void CL_ClearEntityLists(void)
 	cl_numstrisidx = 0;
 	cl_numstrisvert = 0;
 	cl_numstris = 0;
+	cl_worldmesh.reach = 0;	//FTESurf Patch 2717
 }
 void CL_FreeVisEdicts(void)
 {

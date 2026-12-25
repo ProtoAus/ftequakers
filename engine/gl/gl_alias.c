@@ -4753,6 +4753,8 @@ void BE_GenModelBatches(batch_t **batches, const dlight_t *dl, unsigned int bemo
 	r_galias_depthpass = false;	//FTESurf Patch 1911
 	if (cl_numstris && !(r_refdef.flags & (RDF_DISABLEPARTICLES|RDF_WORLDONLY)))
 		BE_GenPolyBatches(batches);
+	if (bemode == BEM_STANDARD && !(r_refdef.flags & (RDF_DISABLEPARTICLES|RDF_WORLDONLY|RDF_NOWORLDMODEL)))
+		CL_WorldMesh_Emit(batches);	//FTESurf Patch 2717: first in its list, so under them
 
 	if (r_batchsort.ival == 2)
 	{	//one frame's report, every pass of it

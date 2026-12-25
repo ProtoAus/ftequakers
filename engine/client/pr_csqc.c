@@ -3558,6 +3558,56 @@ static int CS_PVSCluster(model_t *w, const vec3_t org, int *area)
 	}
 	return cluster;
 }
+//FTESurf Patch 2717: float(string shader, void *verts, int *tris, int surfs) worldmesh_set: cl_ents.c's static mesh on the
+//world, in place of the last one. verts: xyz, st, rgba (addtrisoup_simple's), three to a triangle, surface after surface;
+//tris: the triangles of each surface. 0: not taken. No surfaces: just drops it.
+static void QCBUILTIN PF_cs_worldmesh_set(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	const char *shadername = PR_GetStringOfs(prinst, OFS_PARM0);
+	unsigned int vertsptr = G_INT(OFS_PARM1), trisptr = G_INT(OFS_PARM2), surfs = G_INT(OFS_PARM3), s;
+	unsigned int size = prinst->stringtablesize;
+	size_t verts = 0;
+	const int *tris;
+	G_FLOAT(OFS_RETURN) = 0;
+	if (!surfs)
+	{
+		CL_WorldMesh_Free();
+		return;
+	}
+	if (!trisptr || (trisptr & 3) || trisptr >= size || surfs > (size-trisptr)/sizeof(int))
+	{
+		PR_BIError(prinst, "worldmesh_set: invalid surface pointer\n");
+		return;
+	}
+	tris = (const int*)(prinst->stringtable + trisptr);
+	for (s = 0; s < surfs; s++)
+	{
+		if (tris[s] < 0 || tris[s] > 0x1000000)
+		{
+			PR_BIError(prinst, "worldmesh_set: invalid triangle count\n");
+			return;
+		}
+		verts += (size_t)tris[s]*3;
+	}
+	if (!vertsptr || (vertsptr & 3) || vertsptr >= size || verts > (size-vertsptr)/(sizeof(float)*9))
+	{
+		PR_BIError(prinst, "worldmesh_set: invalid vertex pointer\n");
+		return;
+	}
+	G_FLOAT(OFS_RETURN) = CL_WorldMesh_Set(shadername, (const float*)(prinst->stringtable + vertsptr), tris, surfs, verts);
+}
+//float(float reach) worldmesh_draw: it joins this scene (clearscene takes it out), up to reach units from each view's eye.
+static void QCBUILTIN PF_cs_worldmesh_draw(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	G_FLOAT(OFS_RETURN) = CL_WorldMesh_Draw(G_FLOAT(OFS_PARM0));
+}
+//vector() worldmesh_stats: surfaces the last main view drew, and how many its reach and frustum offered
+static void QCBUILTIN PF_cs_worldmesh_stats(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	unsigned int drawn, offered;
+	CL_WorldMesh_Report(&drawn, &offered);
+	VectorSet(G_VECTOR(OFS_RETURN), drawn, offered, 0);
+}
 //FTESurf Patch 1907: float(vector eye) pvscluster: that cluster, so QC can renew checkpvs answers it caches the frame the
 //eye changes cluster; -2 when checkpvs is not judging by clusters (not a Source map under r_entpvs_source).
 static void QCBUILTIN PF_cs_pvscluster(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
@@ -8435,6 +8485,9 @@ static struct {
 	{"ui_native_plot_view",	PF_ui_native_plot_view,		0},
 	{"skysegment",			PF_cs_skysegment,		0},	//FTESurf Patch 1886
 	{"pvscluster",			PF_cs_pvscluster,		0},	//FTESurf Patch 1907
+	{"worldmesh_set",		PF_cs_worldmesh_set,	0},	//FTESurf Patch 2717
+	{"worldmesh_draw",		PF_cs_worldmesh_draw,	0},
+	{"worldmesh_stats",		PF_cs_worldmesh_stats,	0},
 	{"lines_width",			PF_cs_lines_width,		0},	//FTESurf Patch 645, pr_csqc_lines.inc
 	{"lines_segment",		PF_cs_lines_segment,	0},
 	{"lines_strip2d",		PF_cs_lines_strip2d,	0},

@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2717 — Ramp wear drawn by the engine, only on ramps you can see (engine client, client QC)
+
+**Problem.** Client QC handed the ramp marks to the renderer as loose polygons, one triangle at a time, every frame: 1.3 ms of script on surf_nyx (9,706 triangles), near half of the frame. It had no PVS test either. Source does not draw a ramp, or the walls in front of it, whose leaves are out of the PVS, so the marks of another stage's ramp hung in the sky (reported; surf_colin_blaster_69000, replay 0:02). Patch 1698 fixed the same for decals.
+
+**Change.** New CSQC builtins `worldmesh_set` (shader, vertices, triangles per surface: handed over once), `worldmesh_draw` (reach: joins this scene) and `worldmesh_stats`. The engine keeps the mesh in a buffer on the GPU, cuts each triangle down the BSP for its clusters and areas on the first draw, and in every view draws the surfaces its PVS, areas, frustum and `r_rampwear_distance` let through, as one batch. `r_entpvs_source 0` turns the PVS test off, as for entities. On an engine without the builtins the QC draws runs of neighbouring ramps with `addtrisoup_simple`, with no PVS test. `rampwear_status` says who draws, and how many ramps.
+
+**Verified.** i9-9900K, RTX 2080 SUPER, 1920x1080, one replay moment each, 0.2.13 then this. surf_nyx 0:03 and 0:06: Vulkan 2.83 to 1.33 ms and 3.22 to 1.19; OpenGL 3.46 to 1.93 and 3.41 to 1.79. surf_mesa at five moments: 1.05-1.72 to 0.98-1.04. The new QC on the 0.2.13 engine: 1.60 and 1.57. Of 152 ramps in front of the camera at 0:06, 74 can be seen. The scratch in the sky of surf_colin_blaster_69000 is gone and the marks on its ramps are not. Screenshots of surf_nyx and surf_mesa match 0.2.13's outside the HUD, the replay bar and animated effects. A vid_restart and a map change keep the marks, on both renderers. Not verified: a view through a portal or water; Windows.
+
 ## Patch 2716 — Trick Surf: trick.surf's acceleration, and wedge pads that boost (engine common/pm_source.c, cfg/maps)
 
 **Problem.** Players reported that a ground strafe on the Trick Surf maps stops near 290 u/s where trick.surf gives about 405. Patch 2618 set 100 Hz there and left surf's `sv_accelerate 5` and `sv_airaccelerate 150`. The maps' booster pads are wedges you run up and leave without a jump; `pm_fixslopes 2` (Patch 1709) takes that boost away in two places: StepMove keeps one attempt whole, and the uphill rule lands the launch back on the wedge a tick later.

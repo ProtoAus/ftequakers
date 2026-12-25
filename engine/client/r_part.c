@@ -475,6 +475,7 @@ void R_Clutter_Purge(void)
 {
 	size_t i, j;
 	cluttersector_t *sect;
+	CL_WorldMesh_Purge();	//FTESurf Patch 2717: freed and made again when these are
 	if (!qrenderer)
 		return;
 	for (i = 0; i < sizeof(cluttersector)/sizeof(cluttersector[0]); i++)
