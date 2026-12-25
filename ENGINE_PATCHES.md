@@ -16,7 +16,9 @@
 
 Every r_renderscale change reloaded all shaders, because lightmapped.glsl reads it (Patch 1218's mip fade). It only looks at values above 1, so Cvar_SetCore skips the reload when both values are at or below 1. The first change after joining a map stopped the picture for up to 11 s before; now a change takes one frame, as the old modes did.
 
-**Verified.** RTX 2080 SUPER, surf_tendies in a 1280x694 window: 0.33, 0.4, 0.5, 0.59, 0.67, 0.77, 0.9 and 1 all Active, input 426x231 to 1280x694; So are 0.36, 0.42, 0.45, 0.55, 0.63, 0.7, 0.85 and 0.95. 1.5 gives the message, less than a third is drawn at a third, and 0.5 works again after them. A settings file with mode 4 starts at 0.5x.
+**Verified.** RTX 2080 SUPER, surf_tendies in a 1280x694 window: 0.33, 0.4, 0.5, 0.59, 0.67, 0.77, 0.9 and 1 all Active, input 426x231 to 1280x694. So are 0.36, 0.42, 0.45, 0.55, 0.63, 0.7, 0.85 and 0.95. 1.5 gives the message, less than a third is drawn at a third, and 0.5 works again after them. A settings file with mode 4 starts at 0.5x. With 4x anti-aliasing saved, DLSS is Active, 4x stays set, and it is back when DLSS goes off or the renderer is OpenGL.
+
+**Left.** `r_projection` views, split screen and VR, which DLSS cannot draw, get one sample too while it is on. The network graph's "msaa" shows the setting, not what is used.
 
 ## Patch 2706 — The engine of 0.2.11
 
