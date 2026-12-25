@@ -81,7 +81,7 @@ Omit `-BuildCompanion` for a runtime-only install. Add `-WhatIf` to preview with
      nvngx_dlss.dll      optional, only for SR / DLAA
    ```
 
-2. Restart on Vulkan. In **Settings → Graphics**, turn **Anti-aliasing** off, then choose **DLSS 5 NR → Subtle**, **Medium** or **Full**. Search `NVIDIA` to find all three green settings. No console commands needed.
+2. Restart on Vulkan. In **Settings → Graphics**, choose **DLSS 5 NR → Subtle**, **Medium** or **Full**. Search `NVIDIA` to find all three green settings. No console commands needed.
 3. For a quick comparison assign **Compare DLSS NR (hold)** under **Settings → Key bindings**. Hold that key during a run to see the original picture, then release to restore the effect. SR and your chosen intensity stay unchanged. NR continues processing for an instant switch, so turn NR Off instead if you're measuring performance.
 4. Load a map. `Ready` means the driver offered the feature. `Active` means evaluation succeeded on the last eligible world view. Otherwise look under the setting for the reason. After replacing files, restart the game. Off goes back to the normal image without changing SR or your render scale.
 
@@ -101,7 +101,7 @@ The last path must not exist. This checks the NVIDIA runtime signature, builds t
 
 ## Super Resolution / DLAA (Windows x64 or Linux x86-64)
 
-You need an NVIDIA RTX card, the Vulkan renderer and `vid_multisample 0`.
+You need an NVIDIA RTX card and the Vulkan renderer. `vid_multisample` is not used while DLSS runs.
 
 1. Make a folder called `dlss` beside the game's executable.
 2. Put two files in it:

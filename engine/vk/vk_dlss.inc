@@ -293,8 +293,8 @@ static void VK_DLSS_View(struct vk_dlss_pass *pass, int mode, qboolean running)
 		pass->resolve = -2;	// reset history even if disabled for only one frame
 	}
 	if (pass->available && !running)
-		VK_DLSS_Status(pass, !mode ? "Ready" : vk.multisamplebits != VK_SAMPLE_COUNT_1_BIT ?
-			"Turn off MSAA" : pass == &vkdlss.sr && r_renderscale.value > 1 ? "Needs a render scale of 1 or less" : vk_motion_preview.ival ? "Turn off motion preview" : "Unsupported view or size");
+		VK_DLSS_Status(pass, !mode ? "Ready" : pass == &vkdlss.sr && r_renderscale.value > 1 ? "Needs a render scale of 1 or less" :
+			vk.multisamplebits != VK_SAMPLE_COUNT_1_BIT ? "Turn off MSAA" : vk_motion_preview.ival ? "Turn off motion preview" : "Unsupported view or size");
 }
 
 static struct fte_ngx_image VK_DLSS_Image(const vk_image_t *image, VkImageAspectFlags aspect)
