@@ -701,6 +701,15 @@ static int PMSrc_RNGFix (void)
 	return movevars.fixslopes >= 3 ? 3 : 2;
 }
 
+/* P2716: pm_fixslopes 2.5 is 2 without the two halves that take the boost off a wedge you run up and leave with no
+   jump, which Trick Surf's pads are built on. StepMove is Source's: the stepped speed AND the slide's upward speed
+   (off: mom_mv_fix_nojump_slope_boosts). The uphill rule waits for a held autohop jump; without one it would land
+   the launch back on the wedge a tick later. An engine from before reads 2.5 as 2. */
+static qboolean PMSrc_WedgeBoost (void)
+{
+	return PMSrc_RNGFix () == 2 && movevars.fixslopes > 2;
+}
+
 /* P1709: RNGFix's uphill rule (mom_gamemovement.cpp:2578-2614).  An airborne hit on a standable face
    we move into, whose clip would not gain 2D speed, is not taken: the move ends at the contact with the
    velocity whole, and CategorizePosition lands it.  Without it an uphill displacement taxes every hop. */
@@ -708,6 +717,8 @@ static qboolean PMSrc_RNGFixUphill (const trace_t *pm)
 {
 	vec3_t out, n;
 	if (PMSrc_RNGFix () != 2 || pmove.onground || pmove.waterlevel >= 2 || pms_slidetick || pmove.srcladder || pmove.onladder)
+		return false;
+	if (PMSrc_WedgeBoost () && !(movevars.autobunny && (pmove.cmd.buttons & BUTTON_JUMP)))
 		return false;
 	if (pm->allsolid || !(pm->fraction < 1.0f) || pm->plane.normal[2] < PMSrc_Standable () ||
 		pmove.velocity[2] > PMSRC_NON_JUMP_VELOCITY)
@@ -1915,7 +1926,7 @@ static void PMSrc_StepMove (vec3_t vecDestination, trace_t *trace)
 		return;
 
 	/* P1709: RNGFix keeps a flat attempt that leaves the ground rising (cpp:409). */
-	if (PMSrc_RNGFix () == 2 && pmove.velocity[2] > PMSRC_NON_JUMP_VELOCITY)
+	if (PMSrc_RNGFix () == 2 && !PMSrc_WedgeBoost () && pmove.velocity[2] > PMSRC_NON_JUMP_VELOCITY)
 		return;
 
 	VectorCopy (pmove.origin, vecDownPos);
@@ -1995,7 +2006,7 @@ static void PMSrc_StepMove (vec3_t vecDestination, trace_t *trace)
 		pms_tas_contact = contactDown;
 		pms_tas_wall = wallDown;
 	}
-	else if (PMSrc_RNGFix () != 2)
+	else if (PMSrc_RNGFix () != 2 || PMSrc_WedgeBoost ())
 	{	/* keep the stepped position, but the flat move's Z velocity (RNGFix keeps the stepped one whole) */
 		pmove.velocity[2] = vecDownVel[2];
 	}
