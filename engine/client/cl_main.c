@@ -109,7 +109,7 @@ cvar_t	lookspring = CVARFD("lookspring","0", CVAR_ARCHIVE, "Recentre the camera 
 cvar_t	lookstrafe = CVARFD("lookstrafe","0", CVAR_ARCHIVE, "Mouselook enables mouse strafing.");
 cvar_t	sensitivity = CVARF("sensitivity","10", CVAR_ARCHIVE);
 //FTESurf Patch 2712: the client code reads it. Its description tells that code this engine journals the scale (in_generic.c).
-cvar_t	zoom_sensitivity_ratio = CVARFD("zoom_sensitivity_ratio","1", CVAR_ARCHIVE, "Mouse speed through a scope, times Counter-Strike's own slowing (the scope's field of view over 90).");
+cvar_t	zoom_sensitivity_ratio = CVARFD("zoom_sensitivity_ratio","1", CVAR_ARCHIVE, "Mouse speed through a scope, times Counter-Strike's own slowing (the scope's field of view over 90). Patch 2712.");
 
 cvar_t cl_staticsounds = CVARF("cl_staticsounds", "1", CVAR_ARCHIVE);
 
