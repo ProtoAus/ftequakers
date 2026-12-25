@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2715 — The left stick's back in the air (client and menu QC)
+
+**Problem.** Move left and right share a stick with forward and back. In the air a sideways push that dips a little is also a pull back, which turns the wish direction and brakes. A keyboard has no such in-between (reported from a Steam Deck).
+
+**Change.** `pad_airback` (archived, 1): the share of a backward stick push that counts in the air, applied in CSQC_Input_Frame before the command is predicted and sent. Forward and sideways are untouched. Not on the ground (the predicted flag), on a ladder, swimming, in noclip or any other move type, and not while a key or button bound to +back is held. Settings, Controller, Back in the air, 0 to 100%. The input journal keeps the raw stick as before.
+
+**Verified.** Simulated pad, local game and a server on loopback, same numbers: a hop at 260 u/s, then the stick 20 degrees below left for 0.22 s: 241 forward and 85 sideways (256) at 1, 260 and 30 (262) at 0; straight back: -30 at 1, 260 at 0. The same at 0 and at 1: walking back from a standstill (-260), S held with the stick 12% down in the air, noclip (-1030), swimming (-208). The first cut read only the predicted ground flag, which is 0 where a teleport put you until you move, and could not walk back there; it now also takes the server flag while the vertical speed is 0. Ladders by reading only.
+
 ## Patch 2713 — Binding on a Steam Deck, and settings kept when Steam stops the game (client engine, menu QC, launcher)
 
 **Problem.** A Steam Deck player could not bind buttons on 0.2.10 and 0.2.11. Three causes. (1) Steam's layout decides whether a button arrives as a gamepad button or as a key; Settings, Controller refused keys and Settings, Key bindings refused buttons. (2) A bind made in Settings was written at the next map change or a normal quit only. Their log ends 4 of 7 Game Mode sessions with SIGINT, which is Steam's Exit game: the client treated it as a crash and called exit(1), so the binds were gone at the next start. SIGTERM and SIGHUP killed it with the same loss. (3) WOS-Launcher started without a terminal and with no saved update permission exited 1 with a message nobody sees (ftesurf.sh handles this itself and is what the player used).
