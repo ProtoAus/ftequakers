@@ -12,11 +12,11 @@
 
 **Problem.** Lex: `vk_dlss`'s five modes name a resolution with words, beside a Render scale setting that says it in numbers and that DLSS ignored.
 
-**Change.** `vk_dlss` is 0 or 1. The scene is drawn at `r_renderscale`, 0.33 to 1, as for FSR; NVIDIA's mode for the network is the nearest one, and the runtime takes sizes between its own. Outside that range the status says so. FSR's camera jitter length (VK_Upscale_Jitter) serves both. The menu moves an old mode to its scale once (`vk_dlss_rev`), turns MSAA off with DLSS and puts it back. On an older engine the menu keeps the five modes.
+**Change.** `vk_dlss` is 0 or 1. The scene is drawn at `r_renderscale`, 0.33 to 1, as for FSR; NVIDIA's mode for the network is the nearest one, and the runtime takes sizes between its own. Outside that range the status says so. FSR's camera jitter length (VK_Upscale_Jitter) serves both. The menu moves an old mode to its scale once (`vk_dlss_rev`). On an older engine it keeps the five modes. `vid_multisample` no longer stops DLSS: while DLSS or Neural Rendering is on and can run, the images are made with one sample (VK_DLSS_OneSample), and the setting keeps its value for OpenGL and for DLSS off. A menu that switched it off and on had to remember the level across restarts and renderers, and got that wrong in five ways in review.
 
 Every r_renderscale change reloaded all shaders, because lightmapped.glsl reads it (Patch 1218's mip fade). It only looks at values above 1, so Cvar_SetCore skips the reload when both values are at or below 1. The first change after joining a map stopped the picture for up to 11 s before; now a change takes one frame, as the old modes did.
 
-**Verified.** RTX 2080 SUPER, surf_tendies in a 1280x694 window: 0.33, 0.4, 0.5, 0.59, 0.67, 0.77, 0.9 and 1 all Active, input 426x231 to 1280x694; 1.5 and 0.2 give the message, and 0.5 works again after them. A settings file with mode 4 starts at 0.5x.
+**Verified.** RTX 2080 SUPER, surf_tendies in a 1280x694 window: 0.33, 0.4, 0.5, 0.59, 0.67, 0.77, 0.9 and 1 all Active, input 426x231 to 1280x694; So are 0.36, 0.42, 0.45, 0.55, 0.63, 0.7, 0.85 and 0.95. 1.5 gives the message, less than a third is drawn at a third, and 0.5 works again after them. A settings file with mode 4 starts at 0.5x.
 
 ## Patch 2706 — The engine of 0.2.11
 

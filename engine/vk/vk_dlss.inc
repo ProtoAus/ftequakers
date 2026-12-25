@@ -41,6 +41,14 @@ static void VK_DLSS_Failed(struct vk_dlss_pass *pass, const char *reason)
 	VK_DLSS_Status(pass, reason);
 }
 
+/*FTESurf Patch 2710: DLSS takes one sample a pixel, so vid_multisample waits while it is on and can run. The setting
+  keeps its value for OpenGL and for when DLSS is off.*/
+static qboolean VK_DLSS_OneSample(void)
+{
+	return (vkdlss.sr.available && vk_dlss.ival && r_renderscale.value > 0 && r_renderscale.value <= 1) ||
+		(vkdlss.nr.available && vk_dlss_nr.ival >= 1 && vk_dlss_nr.ival <= 3);
+}
+
 static qboolean VK_DLSS_Any(void)
 {
 	return vkdlss.sr.available || vkdlss.nr.available;

@@ -15,8 +15,8 @@ static cvar_t vk_submissionthread				= CVARD	("vk_submissionthread",			"", "Exec
 static cvar_t vk_debug							= CVARFD("vk_debug",					"0", CVAR_VIDEOLATCH, "Register a debug handler to display driver/layer messages. 2 enables the standard validation layers.");
 static cvar_t vk_dualqueue						= CVARFD("vk_dualqueue",				"", CVAR_VIDEOLATCH, "Attempt to use a separate queue for presentation. Blank for default.");
 static cvar_t vk_gpu_profile = CVARD("vk_gpu_profile", "0", "Log completed Vulkan GPU spans including the sorted render queue, and the slowest CPU acquire with its submission, presentation and image request timings (every N frames; 0 disables). GPU spans exclude acquire/present.");
-static cvar_t vk_dlss = CVARFD("vk_dlss", "0", CVAR_ARCHIVE, "NVIDIA DLSS on Vulkan: 0 off, 1 on. The scene is drawn at r_renderscale (0.33 to 1) and DLSS makes it full size; at 1 it only smooths edges. NVIDIA RTX only, with your own DLSS files in the dlss folder and vid_multisample 0.");
-static cvar_t vk_dlss_nr = CVARFD("vk_dlss_nr", "0", CVAR_ARCHIVE, "Experimental NVIDIA DLSS 5 Neural Rendering: 0 off, 1 Subtle, 2 Medium, 3 Full. Windows Vulkan, compatible RTX, NR companion and runtime, MSAA off. Independent of vk_dlss.");
+static cvar_t vk_dlss = CVARFD("vk_dlss", "0", CVAR_ARCHIVE, "NVIDIA DLSS on Vulkan: 0 off, 1 on. The scene is drawn at r_renderscale (0.33 to 1) and DLSS makes it full size; at 1 it only smooths edges. vid_multisample is not used meanwhile. NVIDIA RTX only, with your own DLSS files in the dlss folder.");
+static cvar_t vk_dlss_nr = CVARFD("vk_dlss_nr", "0", CVAR_ARCHIVE, "Experimental NVIDIA DLSS 5 Neural Rendering: 0 off, 1 Subtle, 2 Medium, 3 Full. Windows Vulkan, compatible RTX, NR companion and runtime. vid_multisample is not used meanwhile. Independent of vk_dlss.");
 static cvar_t vk_dlss_status = CVARFD("vk_dlss_status", "", CVAR_NOSET|CVAR_NOSAVE, "Vulkan DLSS SR availability or last world view status.");
 static cvar_t vk_dlss_nr_status = CVARFD("vk_dlss_nr_status", "", CVAR_NOSET|CVAR_NOSAVE, "Vulkan DLSS NR availability or last world view status.");
 static cvar_t vk_fsr_status = CVARFD("vk_fsr_status", "", CVAR_NOSET|CVAR_NOSAVE, "Vulkan FSR 3.1 and FSR 4 (r_upscale 3 and 4): what runs, or why it does not.");
@@ -277,6 +277,8 @@ static struct vk_rendertarg postproc[4];
 static unsigned int postproc_buf;
 static struct vk_rendertarg vkfsr_rt[2];	//FTESurf Patch 2371: VK_FSR_Pass's EASU and RCAS targets
 static shader_t *vkfsr_easu, *vkfsr_rcas;
+static qboolean vk_dlss_onesample;	//FTESurf Patch 2710: the images were made without vid_multisample, for DLSS
+static qboolean VK_DLSS_OneSample(void);
 static float vk_fsr_lodbias;	//FTESurf Patch 2697: on top of d_lodbias while FSR 3.1 or 4 draws the view
 static char vk_sourceoverlay_name[MAX_QPATH];
 static shader_t *vk_sourceoverlay_shader;
@@ -1244,7 +1246,8 @@ havebackbuffers:;
 
 	{	//FTESurf Patch 2479: the world warm-up's helpers read the sample count; assign it once, and stop them first if it changes
 		VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
-		if (vid_multisample.ival>1)
+		vk_dlss_onesample = VK_DLSS_OneSample();
+		if (vid_multisample.ival>1 && !vk_dlss_onesample)
 		{
 			VkSampleCountFlags fl = vk.limits.framebufferColorSampleCounts & vk.limits.framebufferDepthSampleCounts;
 //			Con_Printf("Warning: vulkan multisample does not work with rtlights or render targets etc etc\n");
@@ -6472,7 +6475,8 @@ qboolean	VK_SCR_UpdateScreen			(void)
 	VK_FencedCheck();
 
 	//a few cvars need some extra work if they're changed
-	if ((vk.allowsubmissionthread && vk_submissionthread.modified) || vid_vsync.modified || vk_waitfence.modified || vid_triplebuffer.modified || vid_srgb.modified || vid_multisample.modified)
+	if ((vk.allowsubmissionthread && vk_submissionthread.modified) || vid_vsync.modified || vk_waitfence.modified || vid_triplebuffer.modified || vid_srgb.modified || vid_multisample.modified ||
+		(vid_multisample.ival > 1 && vk_dlss_onesample != VK_DLSS_OneSample()))
 		vk.neednewswapchain = true;
 
 	if (vk.devicelost)

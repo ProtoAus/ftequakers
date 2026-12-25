@@ -4067,7 +4067,6 @@ void IN_MoveMouse(struct mouse_s *mouse, float *movements, int pnum, float frame
 	  and counts logged before them would be counts the angle never saw, which reads
 	  as a broken invariant on a clean client.  This is the last point at which
 	  mx/my are still integer device counts and the first at which they are final.*/
-	in_movescale = in_sensitivityscale;	//Patch 2712
 	IN_Journal_ViewDelta(mx, my,
 		(strafe_x?1:0) | (strafe_y?2:0) | ((Key_MouseShouldBeFree() || taslocked)?4:0));
 
@@ -4488,6 +4487,8 @@ void IN_MoveJoystick(struct joy_s *joy, float *movements, int pnum, float framet
 void IN_Move (float *nudgemovements, float *absmovements, int pnum, float frametime)
 {
 	int i;
+	if (pnum == 0)
+		in_movescale = in_sensitivityscale;	//Patch 2712: one for every pointer of the frame
 	for (i = 0; i < MAXPOINTERS; i++)
 		IN_MoveMouse(&ptr[i], nudgemovements, pnum, frametime);
 
