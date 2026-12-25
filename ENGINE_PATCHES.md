@@ -1,5 +1,23 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2712 — The scope slows the mouse (client engine, client and menu QC)
+
+**Problem.** The Scout's zoom changed the field of view and left the mouse alone, so the same hand movement crossed the narrow view 2.25 or 6 times faster.
+
+**Change.** CS:S's rule: WP_ScopeSens gives `setsensitivityscaler` the zoomed field of view over 90 (40 or 15 degrees), times the new archived cvar `zoom_sensitivity_ratio` (Settings, General, Scope sensitivity). Only your own scope counts, not a spectated one. The input journal writes the scale's changes as a `c` record under the header's name, `sensitivityscale`, because the scale is no cvar. The QC looks for the new cvar's description first and leaves the mouse alone on an older engine.
+
+**Verified.** Nested compositor, relative mouse, sensitivity 0.5: 0.0110 degrees a count with no zoom, 0.004889 and 0.001833 at the two zooms, 0.009778 at the first zoom with a ratio of 2, 0.0110 again after unzooming and after changing weapon.
+
+## Patch 2710 — DLSS draws at r_renderscale (client engine, menu and client QC)
+
+**Problem.** Lex: `vk_dlss`'s five modes name a resolution with words, beside a Render scale setting that says it in numbers and that DLSS ignored.
+
+**Change.** `vk_dlss` is 0 or 1. The scene is drawn at `r_renderscale`, 0.33 to 1, as for FSR; NVIDIA's mode for the network is the nearest one, and the runtime takes sizes between its own. Outside that range the status says so. FSR's camera jitter length (VK_Upscale_Jitter) serves both. The menu moves an old mode to its scale once (`vk_dlss_rev`), turns MSAA off with DLSS and puts it back. On an older engine the menu keeps the five modes.
+
+Every r_renderscale change reloaded all shaders, because lightmapped.glsl reads it (Patch 1218's mip fade). It only looks at values above 1, so Cvar_SetCore skips the reload when both values are at or below 1. The first change after joining a map stopped the picture for up to 11 s before; now a change takes one frame, as the old modes did.
+
+**Verified.** RTX 2080 SUPER, surf_tendies in a 1280x694 window: 0.33, 0.4, 0.5, 0.59, 0.67, 0.77, 0.9 and 1 all Active, input 426x231 to 1280x694; 1.5 and 0.2 give the message, and 0.5 works again after them. A settings file with mode 4 starts at 0.5x.
+
 ## Patch 2706 — The engine of 0.2.11
 
 Patch 2695 to Patch 2703 on top of Patch 2694, with no other source change. The number is only the pin.
