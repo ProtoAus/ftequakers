@@ -1,5 +1,9 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2706 — The engine of 0.2.11
+
+Patch 2695 to Patch 2703 on top of Patch 2694, with no other source change. The number is only the pin.
+
 ## Patch 2704 — The portal gun's crosshair (client QC)
 
 **Problem.** The portal gun's own crosshair was the missing texture for a whole session: red and blue blocks on OpenGL, nothing on Vulkan. PG_Reticle drew `ftesurf_pg_reticle` in the frame the gun came out, one step before `fs_portal_mount` added Portal's files. A material keeps the texture it found first. Without Portal installed it could never be right.
