@@ -167,6 +167,7 @@ typedef struct prinst_s
 	unsigned int maxfields;
 	unsigned int numfields;
 	fdef_t *field;	//biggest size
+	struct namehash_s *fieldhash;	//FTESurf Patch 2720: brought up to numfields by the next ED_FindField
 
 	int reorganisefields;
 
@@ -435,6 +436,10 @@ typedef struct progstate_s
 
 	progstructtype_t structtype;	//specifies the sized struct types above. FIXME: should probably just load as 32bit or something.
 
+	//FTESurf Patch 2720: names to definitions, made once the load has settled the names. NULL: look through them all.
+	struct namehash_s *globalhash;	//globaldefs32 only
+	struct namehash_s *functionhash;
+
 #ifdef QCJIT
 	struct jitstate *jit;
 #endif
@@ -583,6 +588,17 @@ pbool	PDECL PR_GetBuiltinCallInfo	(pubprogfuncs_t *ppf, int *builtinnum, char *f
 
 eval_t *PDECL PR_FindGlobal(pubprogfuncs_t *prfuncs, const char *globname, progsnum_t pnum, etype_t *type);
 ddef16_t *ED_FindTypeGlobalFromProgs16 (progfuncs_t *progfuncs, progstate_t *ps, const char *name, int type);
+//FTESurf Patch 2720: a table's names by hash; a chain runs in the table's order, so the first match is the one a scan finds.
+typedef struct namehash_s
+{
+	unsigned int mask;		//buckets-1
+	unsigned int max;		//entries there is room for
+	unsigned int count;		//table entries in it
+	unsigned int *next;		//[max], index+1 of the next in the chain, 0 ends it
+	unsigned int bucket[1];	//[mask+1] index+1, then next
+} namehash_t;
+void ED_HashProgsNames (progfuncs_t *progfuncs, progstate_t *ps);
+void ED_ForgetFieldNames (progfuncs_t *progfuncs);
 ddef32_t *ED_FindTypeGlobalFromProgs32 (progfuncs_t *progfuncs, progstate_t *ps, const char *name, int type);
 ddef16_t *ED_FindGlobalFromProgs16 (progfuncs_t *progfuncs, progstate_t *ps, const char *name);
 ddef32_t *ED_FindGlobalFromProgs32 (progfuncs_t *progfuncs, progstate_t *ps, const char *name);

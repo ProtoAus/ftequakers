@@ -6892,6 +6892,9 @@ void CL_Init (void)
 	Cmd_AddCommandD ("waterfog", CL_Fog_f, "waterfog <density> <red> <green> <blue> <alpha> <depthbias>");
 	Cmd_AddCommandD ("skyroomfog", CL_Fog_f, "skyroomfog <density> <red> <green> <blue> <alpha> <depthbias>");
 	Cmd_AddCommandD ("skygroup", CL_Skygroup_f, "Provides a way to associate a skybox name with a series of maps, so that the requested skybox will override on a per-map basis.");
+#if defined(CSQC_DAT) && defined(AVAIL_GZDEC)
+	Cmd_AddCommandD ("saves_compact", PF_SavesCompact_f, "Makes the save files you already have smaller, in the background. New saves are stored that way by themselves.");	//FTESurf Patch 2727
+#endif
 	Cmd_AddCommandD ("r_imagelist_wad", WAD_ImageList_f, "displays the available wad images.");
 //
 //  Windows commands
@@ -8057,6 +8060,9 @@ double Host_Frame (double time)
 	CL_Receipt_Think();
 	HTTP_CL_Think(NULL, NULL);
 #endif
+#if defined(CSQC_DAT) && defined(AVAIL_GZDEC)
+	PF_Pack_Frame();	//FTESurf Patch 2727
+#endif
 
 	if (r_blockvidrestart)
 	{
@@ -9214,6 +9220,9 @@ void Host_Shutdown(void)
 
 #ifdef CSQC_DAT
 	CSQC_Shutdown();
+#endif
+#if defined(CSQC_DAT) && defined(AVAIL_GZDEC)
+	PF_Pack_Shutdown();	//FTESurf Patch 2727
 #endif
 
 	S_Shutdown(true);

@@ -7972,6 +7972,7 @@ qboolean VK_Init(rendererstate_t *info, const char *const*sysextnames, unsigned 
 		case VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU:		type = "virtual"; break;
 		case VK_PHYSICAL_DEVICE_TYPE_CPU:				type = "software"; break;
 		}
+		Cvar_ForceSet(&vid_gpu_kind, (*type == '(')?"":type);	//FTESurf Patch 2726
 
 #ifdef VK_API_VERSION_1_2
 		if (*props12.driverInfo)

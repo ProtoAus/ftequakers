@@ -1,5 +1,85 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2727 — Save files kept gzipped (engine client common/pr_bgcmd.c, fs.c, client QC)
+
+**Problem.** Each save in a run stores the run so far as text, its line (`trail.txt`) and its camera (`run.view`): 14.8 MB for one late save on bhop_canals. One player's saves came to 2.0 GB, 1.7 of them these two files.
+
+**Change.** `file_pack(handle)`, a CSQC builtin, before the fclose of a file under `data/saves/`. fclose writes the plain file as before. A thread gzips the same bytes, unpacks them again and compares, writes the result beside the file and sees it onto the disk; the main thread puts it in the file's place in one step (`FS_Swap`: rename, or `MoveFileExW` with replace on Windows, where `FS_Rename` refuses). fopen with FILE_READ, buf_loadfile and fcopy unpack it, and refuse one cut short. Writing, renaming or removing the file first drops its job; a quit drops them all and those files stay plain. Files under 16 KB are left alone. `saves_compact` does the same, one file at a time in the background, for the saves already there; nothing converts them by itself. `data/runs` is never packed; the Python tools read text, so gunzip a save's `run.view` before handing it to one. `VFSSTDIO_Close` now fails when fclose does: a full disk could pass for a good write.
+
+**Verified.** bhop_canals: a save's 5,852 camera lines and its line come back whole after a map change. `saves_compact` over a copy of 8,923 save files, under 55 s: 4,113 packed, 1,998 to 717 MB, every file unpacks to the original's bytes. The game killed 9 and 16 s into it: every file whole, plain or packed. On a disk with 4 KB left: nothing changed, nothing left behind; with 24 KB left it works through all of them. A packed file cut short is refused with a message, and the run still resumes. 0.2.13 finds no header in a packed file: the run resumes, without its line and camera from before the save. `MoveFileExW` under Wine: replaces, and leaves the old file when someone has it open. Not verified: a Windows PC.
+
+## Patch 2726 — Graphics presets, and lighter settings on a first launch without a graphics card (engine, client and menu QC)
+
+**Problem.** One set of defaults for every PC. On bhop_canals their shadows alone take 1.4 of 3.2 ms at 3840x2160's pixels on an RTX 2080 SUPER. A player on graphics built into the processor had to find the costly rows among 40.
+
+**Change.** Settings, Graphics, Preset: Low, Medium, High (`gfx_menu preset low|medium|high`). They set shadows, anti-aliasing, reflection AA, prop distance, bloom, water and glass; High is a fresh install's. Medium: no shadows, 2x, no reflection AA, props to 20,000 units. Low adds no anti-aliasing, no bloom, dithered water and glass, props to 12,000. Anti-aliasing is left alone while DLSS or FSR 3 or 4 runs. `vid_gpu_kind`, read-only, says integrated, discrete, virtual or software: Vulkan's device type, or on OpenGL a guess from the name, empty when unsure. When the terms are accepted for the first time and every graphics setting is at its default, integrated graphics start on Medium and software rendering on Low.
+
+**Verified.** High, Medium, Low, fps. bhop_canals, Vulkan: 540, 905, 871; at render scale 2: 306, 609, 836. surf_demise, OpenGL: 420, 514, 551; at 2: 200, 266, 300. A click on Low in Settings sets all seven. First launch, asked for directly because the terms take only a real key or click: Mesa's llvmpipe goes to Low; the same with r_shadows already changed, and an NVIDIA card, stay as they are. The name guess is right or empty on 25 names. Not verified: a real integrated chip.
+
+## Patch 2725 — Script work that runs every frame for nothing (client QC)
+
+**Problem.** Standing still on bhop_canals, the client's script spent 0.65 ms of a 1.16 ms frame. Part of it answered questions whose answer had not changed: who of 64 slots is ready (four player keys a slot), which of the queued unlock cards comes next (none, nearly always), and what both hands of a body can touch (two traces a hand). The trail's 13,000 faded points were read again each frame.
+
+**Change.** `Unl_Next` returns at once when nothing is queued. The player list's slots are read ten times a second (`Players_HereFrame`). A hand that touches nothing feels for a wall twenty times a second, and not at all in the air; one that touches is still traced every frame. A trail's points leave its count once they have faded (`PTrail_DrawOne`), and slots without a trail cost no call.
+
+**Verified.** Vulkan, bhop_canals, standing: script 0.65 to 0.56 ms a frame, 861 to 937 fps. Of 3 s of script: RM_Hand 95 to 8 ms, Players_DrawHud with Players_Ready 81 to 9, Unl_Next 38 to 1, PTrail_DrawOne 68 to 46. A player who joins or leaves shows in the list up to 0.1 s later. Not verified: two clients on a server; hands on a wall by eye.
+
+## Patch 2724 — Prediction keeps what it knows about each object (engine common/pmovetst.c, com_bih.c)
+
+**Problem.** On bhop_canals, holding forward cost 1.9 ms of prediction a frame against 0.10 standing: 264 fps against 669. Every one of the map's 2,060 solid props near the player was turned into place and traced in full for every step of every predicted command. Patch 1424's shortcut, which skips a prop out of reach, refused 337 of its models because a side of their hulls is tilted by 1e-8.
+
+**Change.** The rotation of each object, its box and its model's reach are kept from trace to trace (`pm_keep`, two a slot: a local game's server and client lists take turns). An object is refused in its model's own frame before any hull is looked at. `BIH_LeafClaims` takes a side as axial when the tilt moves it at most half a unit over the model, and refuses models with a reach over 1,024 units, for which half a unit is not enough.
+
+**Verified.** Canals, forward and jump held 4 s, Vulkan: prediction 1.67 to 0.48 ms a frame, the frame 3.25 to 1.88 ms, 308 to 532 fps; full hull checks 1.35 million to 26,000 a second. `pm_physentcull 2` traces what would be skipped and counts what it touched: 23 million skips on surf_nyx, bhop_canals, surf_kitsune2, surf_instantdeath, ahop_follow_freeman and surf_lt_omnific, 0 touched. Not verified: played by hand.
+
+## Patch 2723 — A video restart during a map change no longer crashes or hangs (engine client)
+
+**Problem.** A video restart makes a new model table. The client's lists of models were made again only with a world loaded; between two maps there is none, and up to 200 slots still pointed into the freed table. The client's script runs on and traces against them. 0.2.13 crashed (`CS_FindModel` read the missing world's name); with that alone put right, OpenGL waited for ever for a "model" whose state read as loading.
+
+**Change.** `R_ApplyRenderer` empties those slots, or finds them again by name when the new map's lists are part way loaded. With a world, slots past the first empty name are emptied too. The places in `pr_csqc.c` that read the world's name through its model ask for the model first: `CS_FindModel`, `setmodel`, the late precaches, `SetAreaPortalState` and `getlight`.
+
+**Verified.** `vid_restart` at 0.1 to 3 s into fourteen map changes between surf_nyx and surf_kitsune2, and the sequence that crashed 0.2.13 (surf_starlight, surf_nyx, restarts in between), run through on Vulkan and OpenGL. A paused replay on surf_nyx looks the same as 0.2.13's after a map change, on both renderers and outside the HUD's numbers, and the same again after a restart.
+
+## Patch 2722 — Map loads: names in zips, lightmap pages, batches and prop hulls (engine, hl2 plugin)
+
+**Problem.** Four searches from the front of a list. A file looked up in a map's own zip compared its name with every entry (60 million compares for bhop_canals). A lightmap's place on its page was tried a column at a time. A surface's batch was found by walking all batches of its shader. The hulls of 2,060 props were built one after another.
+
+**Change.** An index of names per zip, built once at open. The lightmap allocator steps past the column that was in the way. Batches are found through a hash. Prop hulls are built across the CPU's cores.
+
+**Verified.** bhop_canals: 8,192 zip lookups give the entry the old search gives, 98 checksums of batch lists and lightmap places are equal, the hulls' checksum is equal built serially and in parallel (12,312 pieces, 315,655 planes).
+
+## Patch 2721 — Lightmaps are painted once, across cores (engine client)
+
+**Problem.** Every brush model painted its lightmaps as it loaded, and `Surf_NewMap` then painted all of them again, on one core.
+
+**Change.** A model that `Surf_NewMap` will paint is not painted at its own load. `Surf_NewMap` spreads the pages over the cores (`COM_ParallelFor`), one thread to a page.
+
+**Verified.** Checksums of the painted pages, serial against parallel: bhop_canals 138 pages, surf_kitsune2 98 (OpenGL), surf_nyx 2, all equal.
+
+## Patch 2720 — Map loads: the collision tree, script names and entity text (engine, client QC)
+
+**Problem.** Building the collision tree moved its leaves, over 60 bytes each, at every level of every sort. Every script field and function was found by comparing names down a list. Twenty-three script files each read the map's whole entity text, most of them for one class.
+
+**Change.** The sorts work on eight-byte keys and the leaves move once, and a big tree's branches are built side by side; the tree is the same one. Names go through a hash table. `getentitytoken` takes an optional class filter, and the engine skips entities outside it; `Lump_Walk` in `cl_lump.qc` passes it. An older engine ignores the second argument and hands over everything, and the scripts still check the class.
+
+**Verified.** 132 trees compared with the old builder's, 0 different; 32,768 name lookups, 0 wrong. The script's state after loading nine maps, 23,870 globals and every entity, old against new: only clocks, positions and round-robin counters differ, the same ones that differ between two runs of the old build.
+
+## Patch 2719 — Map loads: work spread over the CPU's cores (engine, hl2 plugin)
+
+**Problem.** Unpacking a map's LZMA lumps and tracing the light on its props ran on one core. On surf_starlight the light alone took 4.6 s, half of it in one frozen frame after the map appeared.
+
+**Change.** `COM_ParallelFor` runs a loop on up to eight threads, the caller included; the plugin gets it as `FTESurfParallel/1`, which an older engine does not have and the plugin then does without. LZMA lumps and prop light use it. `hl2_lt_workers 0` goes back to one core. Within `hl2_lt_prewarm`'s time, a quarter is kept for the props whose rays were not reached, and a prop with its rays is always finished. With `sys_clocktype 1` on Windows, two threads reading the clock at once no longer count as a wrap.
+
+**Verified.** The light's checksum is equal serial and parallel (surf_nyx, surf_starlight). surf_starlight's prop light: 4,616 to 929 ms. With `hl2_lt_prewarm 300`, too little for that map, 719 of 1,873 props are lit before the first frame. The Windows server loads surf_fantasy_css under Wine. Not verified: a Windows PC.
+
+## Patch 2718 — The physics floor is built beside the game (engine common/com_phys_box3d.c)
+
+**Problem.** The first frame after a load built the map's mesh for ragdolls and debris: a freeze of 0.25 s on small maps, 0.75 s on surf_nyx, 1.5 s on bhop_canals.
+
+**Change.** A worker builds it. What asks for the floor earlier waits for it, as before. `physics_box3d_mapworker 0` builds it in the frame.
+
+**Verified.** Patches 2718 to 2722 and 2725 together, 0.2.13 then this, Vulkan, one load each; the load, then the frozen frames after it. surf_nyx 6.35 s + 0.76, now 2.48 + 0.01; bhop_canals 12.64 + 1.48, now 8.24 + 0.12; surf_starlight 14.98 + 2.24, now 9.23 + 0.02; surf_kitsune2 4.68 + 0.28, now 3.64 + 0.05; surf_tensor2 3.58 + 0.23, now 3.26 + 0.03. A crashed Ragdoll Man breaks and comes to rest on the floor as before (surf_kitsune). Map changes and `vid_restart` while the worker runs: no crash on either renderer.
+
 ## Patch 2717 — Ramp wear drawn by the engine, only on ramps you can see (engine client, client QC)
 
 **Problem.** Client QC handed the ramp marks to the renderer as loose polygons, one triangle at a time, every frame: 1.3 ms of script on surf_nyx (9,706 triangles), near half of the frame. It had no PVS test either. Source does not draw a ramp, or the walls in front of it, whose leaves are out of the PVS, so the marks of another stage's ramp hung in the sky (reported; surf_colin_blaster_69000, replay 0:02). Patch 1698 fixed the same for decals.

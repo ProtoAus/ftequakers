@@ -98,6 +98,7 @@ static cvar_t *physics_box3d_maxlinearspeed;//clamp on body speed (prevents fly-
 static cvar_t *physics_box3d_unitscale;		//Quake units per real metre. Box3D's tolerances are metre-tuned; without this props jam/freeze at QU scale.
 static cvar_t *physics_box3d_decomp;		//1 = concave props use the multi-hull convex decomposition (many hull shapes/body); 0 = single convex hull.
 static cvar_t *physics_box3d_maxpieces;		//if a prop decomposes into more pieces than this, fall back to a single hull (bounds broadphase proxy count).
+static cvar_t *physics_box3d_mapworker;		//FTESurf Patch 2718: 1 = make the map's collision mesh on a worker thread
 static cvar_t *physics_box3d_debug;			//1 = verbose body-build + per-second sim tracing to the console.
 static cvar_t *physics_box3d_ragdoll_angulardamp;	//nettest: ragdoll limb angular damping (1/s) - stops the forever-sway
 static cvar_t *physics_box3d_ragdoll_lineardamp;	//nettest: ragdoll limb linear damping (1/s)
@@ -137,6 +138,7 @@ struct box3dctx_s
 #if defined(STATIC_BOX3D) && defined(CSQC_DAT)
 	box3dprops_t props;
 	qboolean propschecked;
+	qboolean mappending;		//FTESurf Patch 2718: the map's collision is still being made; nothing moves until then
 #endif
 };
 
@@ -195,9 +197,18 @@ static b3Filter Box3D_FilterForEdict(wedict_t *ed)
 //----------------------------------------------------------------------------
 // lifecycle
 //----------------------------------------------------------------------------
+#if defined(STATIC_BOX3D) && defined(CSQC_DAT) && (defined(Q2BSPS) || defined(Q3BSPS)) && defined(MULTITHREAD) && defined(FTE_TLS_OK)
+#define BOX3D_MAPBAKE	//FTESurf Patch 2718
+#endif
+void Box3D_MapBakeStop(void);
 static void QDECL World_Box3D_End(world_t *world)
 {
 	struct box3dctx_s *ctx = (struct box3dctx_s*)world->rbe;
+#ifdef BOX3D_MAPBAKE
+	extern world_t csqc_world;
+	if (world == &csqc_world)
+		Box3D_MapBakeStop();	//Patch 2718
+#endif
 	world->rbe = NULL;
 	// RemoveFromEntity already released the per-body geometry. The world
 	// still owns the static prop cache until all remaining shapes are gone.
@@ -333,6 +344,7 @@ typedef struct
 	float scale;
 	int capacity;
 	qboolean overflow;
+	const int *cancel;	//FTESurf Patch 2718: set by the main thread to give up early
 } box3dsource_t;
 
 static void Box3D_SourceFace(box3dsource_t *src, vecV_t *points, int count, const vec3_t origin)
@@ -383,6 +395,8 @@ static void Box3D_SourceBrush(void *ctx, const q2cbrush_t *brush)
 	int i;
 	// Exclude liquids and BODY-only .phy prop hulls. Source sky normally
 	// has SOLID contents; also accept explicitly sky-sided brushes.
+	if (src->cancel && *(volatile const int*)src->cancel)
+		return;
 	if (src->overflow || (brush->contents & MASK_WATER) || brush->numsides < 4 || brush->numsides > (int)countof(planes))
 		return;
 	if (!(brush->contents & (BOX3D_SOURCE_SOLID | FTECONTENTS_SKY)))
@@ -418,6 +432,121 @@ static void Box3D_SourceDisplacement(void *ctx, const vec_t *a, const vec_t *b, 
 	VectorCopy(b, points[1]);
 	VectorCopy(c, points[2]);
 	Box3D_SourceFace(ctx, points, 3, vec3_origin);
+}
+#endif
+
+#ifdef BOX3D_MAPBAKE
+#include "com_bih_ts.h"
+/*
+FTESurf Patch 2718: the map's own collision mesh (every brush cut to its faces, then sorted into a tree) is made on a
+worker thread. It took 0.25 to 2.2 seconds inside the first drawn frame, right after loading. The worker reads the loaded
+map's collision tree, which nothing changes until the model goes (Mod_Purge and Mod_ClearAll join it first), and writes only
+its own buffers. Until it is done the client's physics world is not stepped: dolls wait where they are.
+*/
+static struct
+{
+	void *thread, *cond;
+	int cancel;
+	qboolean done;			//guarded by cond while thread is set
+	model_t *model;
+	vec3_t center;
+	float scale;
+	qboolean overflow;		//more than Box3D_SourceFace takes: made the old way, from the drawn faces
+	int triangles, vertices;
+	b3MeshData *mesh;		//NULL with !overflow: the map has nothing solid
+	double ms;
+	bih_tstate_t flags;		//the tree's clip flags as the main thread has them
+} box3dbake;
+static int Box3D_MapBakeWorker(void *arg)
+{
+	double t = Sys_DoubleTime();
+	box3dsource_t src = {0};
+	struct bihenum_s en = {0};
+	vec3_t mins = {-1e9f,-1e9f,-1e9f}, maxs = {1e9f,1e9f,1e9f};
+	b3MeshData *mesh = NULL;
+	BIH_ThreadState(&box3dbake.flags);
+	VectorCopy(box3dbake.center, src.center);
+	src.scale = box3dbake.scale;
+	src.cancel = &box3dbake.cancel;
+	en.ctx = &src;
+	en.brush = Box3D_SourceBrush;
+	en.tri = Box3D_SourceDisplacement;
+	en.renderwinding = true;
+	BIH_EnumCollision(box3dbake.model, mins, maxs, &en);
+	if (!src.overflow && src.mesh.triangleCount && !*(volatile int*)&box3dbake.cancel)
+	{
+		src.mesh.identifyEdges = true;
+		mesh = b3CreateMesh(&src.mesh, NULL, 0);	//copies the buffers
+	}
+	BZ_Free(src.mesh.vertices);
+	BZ_Free(src.mesh.indices);
+	Sys_LockConditional(box3dbake.cond);
+	box3dbake.mesh = mesh;
+	box3dbake.overflow = src.overflow || (!mesh && src.mesh.triangleCount);
+	box3dbake.triangles = src.mesh.triangleCount;
+	box3dbake.vertices = src.mesh.vertexCount;
+	box3dbake.ms = (Sys_DoubleTime()-t)*1000;
+	box3dbake.done = true;
+	Sys_UnlockConditional(box3dbake.cond);
+	return 0;
+}
+//Before the map's model goes, or its physics world does: the worker is not left reading it.
+void Box3D_MapBakeStop(void)
+{
+	if (!box3dbake.model)
+		return;
+	if (box3dbake.thread)
+	{
+		*(volatile int*)&box3dbake.cancel = true;
+		Sys_WaitOnThread(box3dbake.thread);
+	}
+	if (box3dbake.mesh)
+		b3DestroyMesh(box3dbake.mesh);
+	box3dbake.thread = NULL;
+	box3dbake.mesh = NULL;
+	box3dbake.model = NULL;
+}
+//The client world's own map, as Box3D_GenerateMesh bakes it.
+static qboolean Box3D_MapBakes(world_t *world, model_t *model, wedict_t *ed, float scale, b3BodyType type)
+{
+	extern world_t csqc_world;
+	return physics_box3d_mapworker->ival && world == &csqc_world && model && model == world->worldmodel && type == b3_staticBody &&
+		ed->v->solid == SOLID_BSP && (model->engineflags & MDLF_SOURCEBSP) && model->cnodes && scale > 0;
+}
+//true once the mesh for these is there to take (or is known not to come). Starts the worker the first time.
+static qboolean Box3D_MapBakeReady(model_t *model, const vec3_t center, float scale)
+{
+	qboolean done;
+	if (box3dbake.model && (box3dbake.model != model || !VectorCompare(box3dbake.center, center) || box3dbake.scale != scale))
+		Box3D_MapBakeStop();
+	if (!box3dbake.model)
+	{
+		if (!box3dbake.cond)
+			box3dbake.cond = Sys_CreateConditional();
+		box3dbake.model = model;
+		VectorCopy(center, box3dbake.center);
+		box3dbake.scale = scale;
+		box3dbake.flags = *bih_ts;
+		box3dbake.cancel = false;
+		box3dbake.done = false;
+		box3dbake.overflow = true;	//no thread: Box3D_GenerateMesh, here
+		box3dbake.thread = box3dbake.cond ? Sys_CreateThread("map physics", Box3D_MapBakeWorker, NULL, THREADP_NORMAL, 0) : NULL;
+		return !box3dbake.thread;
+	}
+	if (!box3dbake.thread)
+		return true;
+	Sys_LockConditional(box3dbake.cond);
+	done = box3dbake.done;
+	Sys_UnlockConditional(box3dbake.cond);
+	if (!done)
+		return false;
+	Sys_WaitOnThread(box3dbake.thread);
+	box3dbake.thread = NULL;
+	return true;
+}
+#else
+void Box3D_MapBakeStop(void)
+{
 }
 #endif
 
@@ -588,6 +717,19 @@ static void World_Box3D_Frame_BodyFromEntity(world_t *world, wedict_t *ed)
 		b3ShapeId shape = {0};
 		float volume = 1.0f;
 		int numpieces = 1;		//>1 for a concave prop split into convex decomposition hulls
+#ifdef BOX3D_MAPBAKE
+		qboolean baked = false;	//FTESurf Patch 2718
+		if (geomtype == GEOMTYPE_TRIMESH && Box3D_MapBakes(world, model, ed, scale, bodytype))
+		{
+			VectorAvg(entmins, entmaxs, geomcenter);
+			if (!Box3D_MapBakeReady(model, geomcenter, scale))
+			{	//asked again before the next step
+				ctx->mappending = true;
+				return;
+			}
+			baked = !box3dbake.overflow;
+		}
+#endif
 
 		modified = true;
 		World_Box3D_RemoveFromEntity(world, ed);
@@ -715,6 +857,28 @@ static void World_Box3D_Frame_BodyFromEntity(world_t *world, wedict_t *ed)
 				//0 usable pieces -> fall through to the single-hull path below.
 			}
 
+#ifdef BOX3D_MAPBAKE
+			if (baked)
+			{
+				b3MeshData *mesh = box3dbake.mesh;
+				box3dgeom_t *g;
+				box3dbake.mesh = NULL;
+				Con_DPrintf("map physics: %i triangles in %.0f ms on a worker\n", box3dbake.triangles, box3dbake.ms);
+				if (!mesh)
+					return;	//nothing solid, as below
+				ed->rbe.numvertices = box3dbake.vertices;
+				ed->rbe.numtriangles = box3dbake.triangles;
+				Matrix4x4_RM_CreateTranslate(ed->rbe.offsetmatrix, geomcenter[0], geomcenter[1], geomcenter[2]);
+				g = Box3D_AllocGeom(1);
+				g->ismesh = true;
+				g->ptr[0] = mesh;
+				ed->rbe.geomdata = g;	// free via b3DestroyMesh on remove
+				shape = b3CreateMeshShape(body, &sd, mesh, (b3Vec3){1.0f,1.0f,1.0f});
+				volume = geomsize[0]*geomsize[1]*geomsize[2];
+				Box3D_MapBakeStop();	//taken
+				break;
+			}
+#endif
 			if (!Box3D_GenerateMesh(world, model, ed, geomcenter, scale, bodytype))
 			{
 				//brush entity built no collision surfaces (a Source func_* with no faces).
@@ -1220,6 +1384,9 @@ static void World_Box3D_FrameBegin(world_t *world, double gravity)
 	}
 
 	//1) copy entities -> bodies (create / update / destroy)
+#if defined(STATIC_BOX3D) && defined(CSQC_DAT)
+	ctx->mappending = false;	//Patch 2718
+#endif
 	for (i = 0; i < world->num_edicts; i++)
 	{
 		ed = (wedict_t*)EDICT_NUM_PB(world->progs, i);
@@ -1258,6 +1425,10 @@ static void QDECL World_Box3D_Frame(world_t *world, double frametime, double gra
 		return;
 
 	World_Box3D_FrameBegin(world, gravity);
+#if defined(STATIC_BOX3D) && defined(CSQC_DAT)
+	if (ctx->mappending)
+		return;	//Patch 2718: no floor yet
+#endif
 
 	//3) step.  Box3D sub-steps internally, so a SINGLE step call (unlike ODE's loop).
 	b3World_Step(ctx->world, (float)frametime, ctx->substeps);
@@ -1671,6 +1842,10 @@ static void QDECL World_Box3D_RagStepPrepare(world_t *world, double frametime, i
 static void QDECL World_Box3D_RagStep(world_t *world, double frametime)
 {
 	struct box3dctx_s *ctx = (struct box3dctx_s*)world->rbe;
+#if defined(STATIC_BOX3D) && defined(CSQC_DAT)
+	if (ctx->mappending)
+		return;	//Patch 2718: no floor yet
+#endif
 	b3World_Step(ctx->world, (float)frametime, ctx->substeps);
 }
 
@@ -1968,6 +2143,7 @@ static void Box3D_RegisterCvars(void)
 	physics_box3d_unitscale		= cvarfuncs->GetNVFDG("physics_box3d_unitscale",	"40",	0, "Quake units per real metre. Box3D's collision tolerances are metre-tuned; at Quake scale the default (1) makes them ~40x too tight and props jam/freeze. 40 suits ~64-unit props. Set before/at map (re)start. Raise if props jitter; lower if they sink/overlap.", "Box3D Physics");
 	physics_box3d_decomp		= cvarfuncs->GetNVFDG("physics_box3d_decomp",		"1",	0, "1 = CONCAVE dynamic props (rocks etc.) use the engine's convex DECOMPOSITION as many hull shapes on one body, so they collide + carry on their true shape (convex props decompose to 1 piece = ~free). 0 = one convex hull per prop (cheaper for a giant pile, but concave props collide bloated). Reload/re-spawn to apply.", "Box3D Physics");
 	physics_box3d_maxpieces		= cvarfuncs->GetNVFDG("physics_box3d_maxpieces",	"32",	0, "Cap on decomposition pieces (= collision shapes) per prop. A prop that splits into more than this uses a single hull instead. Each piece is its own broadphase proxy, so this bounds the per-frame cost of a big settling pile: lower it (e.g. 4) for smoother floods (coarser concave collision), raise it for the most accurate carried props. Reload/re-spawn to apply.", "Box3D Physics");
+	physics_box3d_mapworker		= cvarfuncs->GetNVFDG("physics_box3d_mapworker",	"1",	0, "Make the map's collision mesh for ragdolls on a worker thread. 0: in the first drawn frame, which freezes the game there for up to two seconds.", "Box3D Physics");
 	physics_box3d_debug			= cvarfuncs->GetNVFDG("physics_box3d_debug",		"0",	0, "1 = trace each physics body's build (verts/hull/mass/type) + a per-second awake-count/fall sample to the console.", "Box3D Physics");
 	physics_box3d_ragdoll_angulardamp = cvarfuncs->GetNVFDG("physics_box3d_ragdoll_angulardamp", "4",   0, "Angular damping (unitless 1/s) on ragdoll limbs so a swinging head/arm decays and the doll sleeps instead of swaying forever. ~4 settles in ~1.5s; lower = livelier/longer swing, higher = sluggish. Applies to newly-spawned ragdolls.", "Box3D Physics");
 	physics_box3d_ragdoll_lineardamp  = cvarfuncs->GetNVFDG("physics_box3d_ragdoll_lineardamp",  "0.4", 0, "Linear damping (unitless 1/s) on ragdoll limbs. Keep small (<0.5) so the initial collapse isn't slowed; helps hanging limbs settle. Applies to newly-spawned ragdolls.", "Box3D Physics");

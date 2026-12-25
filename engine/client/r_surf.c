@@ -42,9 +42,17 @@ extern cvar_t		r_ambient;
 
 model_t				*currentmodel;
 
-static size_t		maxblocksize;
-static vec3_t		*blocknormals;
-static unsigned		*blocklights;
+//FTESurf Patch 2721: a set for each of Surf_PaintLightmaps' threads. Outside it everything is set 0, the main thread's.
+static struct
+{
+	size_t		maxblocksize;
+	vec3_t		*blocknormals;
+	unsigned	*blocklights;
+} lmscratch[PARALLEL_MAX];
+static FTE_TLS int	lmscratch_mine;
+#define lm_blocksize	(lmscratch[lmscratch_mine].maxblocksize)
+#define lm_normals	(lmscratch[lmscratch_mine].blocknormals)
+#define lm_lights		(lmscratch[lmscratch_mine].blocklights)
 
 lightmapinfo_t **lightmap;
 int numlightmaps;
@@ -387,7 +395,7 @@ static void Surf_AddDynamicLights_Lum (msurface_t *surf)
 
 		l = 256*(cl_dlights[lnum].color[0]*NTSC_RED + cl_dlights[lnum].color[1]*NTSC_GREEN + cl_dlights[lnum].color[2]*NTSC_BLUE);
 
-		bl = blocklights;
+		bl = lm_lights;
 		for (t = 0 ; t<tmax ; t++)
 		{
 			td = (local[1] - (t<<surf->lmshift))*lmvecscale[1];
@@ -475,9 +483,9 @@ static void Surf_AddDynamicLightNorms (msurface_t *surf)
 					dist = td + (sd>>1);
 				if (dist < minlight)
 				{
-//					blocknormals[t*smax + s][0] -= (rad - dist)*(impact[0]-local[0])/8192.0;
-//					blocknormals[t*smax + s][1] -= (rad - dist)*(impact[1]-local[1])/8192.0;
-					blocknormals[t*smax + s][2] += 0.5*blocknormals[t*smax + s][2]*(rad - dist)/256;
+//					lm_normals[t*smax + s][0] -= (rad - dist)*(impact[0]-local[0])/8192.0;
+//					lm_normals[t*smax + s][1] -= (rad - dist)*(impact[1]-local[1])/8192.0;
+					lm_normals[t*smax + s][2] += 0.5*lm_normals[t*smax + s][2]*(rad - dist)/256;
 				}
 			}
 		}
@@ -547,7 +555,7 @@ static void Surf_AddDynamicLights_RGB (msurface_t *surf)
 			b = cl_dlights[lnum].color[2]*128;
 		}
 
-		bl = blocklights;
+		bl = lm_lights;
 		if (r < 0 || g < 0 || b < 0)
 		{
 			for (t = 0 ; t<tmax ; t++)
@@ -609,7 +617,7 @@ static void Surf_AddDynamicLights_RGB (msurface_t *surf)
 
 
 
-static void Surf_BuildDeluxMap (model_t *wmodel, msurface_t *surf, qbyte *dest, lightmapinfo_t *lm, vec3_t *blocknormals)
+static void Surf_BuildDeluxMap (model_t *wmodel, msurface_t *surf, qbyte *dest, lightmapinfo_t *lm, vec3_t *normals)
 {
 	int			smax, tmax;
 	int			i, j, size;
@@ -640,9 +648,9 @@ static void Surf_BuildDeluxMap (model_t *wmodel, msurface_t *surf, qbyte *dest, 
 	{
 		for (i=0 ; i<size ; i++)
 		{
-			blocknormals[i][0] = 0.9;//surf->orientation[2][0];
-			blocknormals[i][1] = 0.8;//surf->orientation[2][1];
-			blocknormals[i][2] = 1;//surf->orientation[2][2];
+			normals[i][0] = 0.9;//surf->orientation[2][0];
+			normals[i][1] = 0.8;//surf->orientation[2][1];
+			normals[i][2] = 1;//surf->orientation[2][2];
 		}
 		goto store;
 	}
@@ -650,9 +658,9 @@ static void Surf_BuildDeluxMap (model_t *wmodel, msurface_t *surf, qbyte *dest, 
 // clear to no light
 	for (i=0 ; i<size ; i++)
 	{
-		blocknormals[i][0] = 0;
-		blocknormals[i][1] = 0;
-		blocknormals[i][2] = 0;
+		normals[i][0] = 0;
+		normals[i][1] = 0;
+		normals[i][2] = 0;
 	}
 
 // add all the lightmaps
@@ -669,9 +677,9 @@ static void Surf_BuildDeluxMap (model_t *wmodel, msurface_t *surf, qbyte *dest, 
 				{
 					unsigned lm = ((unsigned int*)lightmap)[i];
 					intensity = max3(((lm>>0)&0x1ff),((lm>>9)&0x1ff),((lm>>18)&0x1ff)) * scale * (rgb9e5tab[lm>>27]*(1<<7));
-					blocknormals[i][0] += intensity*(deluxmap[i*3+0]-127);
-					blocknormals[i][1] += intensity*(deluxmap[i*3+1]-127);
-					blocknormals[i][2] += intensity*(deluxmap[i*3+2]-127);
+					normals[i][0] += intensity*(deluxmap[i*3+0]-127);
+					normals[i][1] += intensity*(deluxmap[i*3+1]-127);
+					normals[i][2] += intensity*(deluxmap[i*3+2]-127);
 				}
 				lightmap += size*4 + lmextra;	// skip to next lightmap
 				deluxmap += size*3;
@@ -685,9 +693,9 @@ static void Surf_BuildDeluxMap (model_t *wmodel, msurface_t *surf, qbyte *dest, 
 				for (i=0 ; i<size ; i++)
 				{
 					intensity = (lightmap[i*3]+lightmap[i*3+1]+lightmap[i*3+2]) * scale;
-					blocknormals[i][0] += intensity*(deluxmap[i*3+0]-127);
-					blocknormals[i][1] += intensity*(deluxmap[i*3+1]-127);
-					blocknormals[i][2] += intensity*(deluxmap[i*3+2]-127);
+					normals[i][0] += intensity*(deluxmap[i*3+0]-127);
+					normals[i][1] += intensity*(deluxmap[i*3+1]-127);
+					normals[i][2] += intensity*(deluxmap[i*3+2]-127);
 				}
 				lightmap += size*3;	// skip to next lightmap
 				deluxmap += size*3;
@@ -701,9 +709,9 @@ static void Surf_BuildDeluxMap (model_t *wmodel, msurface_t *surf, qbyte *dest, 
 				for (i=0 ; i<size ; i++)
 				{
 					intensity = (lightmap[i]) * scale;
-					blocknormals[i][0] += intensity*(deluxmap[i*3+0]-127);
-					blocknormals[i][1] += intensity*(deluxmap[i*3+1]-127);
-					blocknormals[i][2] += intensity*(deluxmap[i*3+2]-127);
+					normals[i][0] += intensity*(deluxmap[i*3+0]-127);
+					normals[i][1] += intensity*(deluxmap[i*3+1]-127);
+					normals[i][2] += intensity*(deluxmap[i*3+2]-127);
 				}
 				lightmap += size;	// skip to next lightmap
 				deluxmap += size*3;
@@ -729,7 +737,7 @@ store:
 			unsigned int *destl = (void*)dest, r;
 
 			stride = (lm->width-smax);
-			bnorm = blocknormals[0];
+			bnorm = normals[0];
 			for (i=0 ; i<tmax ; i++, destl += stride)
 			{
 				for (j=0 ; j<smax ; j++)
@@ -749,7 +757,7 @@ store:
 		break;
 	case PTI_BGRX8:
 		stride = (lm->width-smax)*4;
-		bnorm = blocknormals[0];
+		bnorm = normals[0];
 		for (i=0 ; i<tmax ; i++, dest += stride)
 		{
 			for (j=0 ; j<smax ; j++)
@@ -770,7 +778,7 @@ store:
 	case PTI_RGBX8:
 	case PTI_RGB8:
 		stride = (lm->width-smax)*lm->pixbytes;
-		bnorm = blocknormals[0];
+		bnorm = normals[0];
 		for (i=0 ; i<tmax ; i++, dest += stride)
 		{
 			for (j=0 ; j<smax ; j++)
@@ -1080,7 +1088,7 @@ static void Surf_StoreLightmap_RGB(qbyte *dest, unsigned int *bl, int smax, int 
 	case PTI_BGRA8:
 		stride = (lm->width-smax)<<2;
 
-		bl = blocklights;
+		bl = lm_lights;
 
 		for (i=0 ; i<tmax ; i++, dest += stride)
 		{
@@ -1362,7 +1370,7 @@ static void Surf_StoreLightmap_Lum(qbyte *dest, unsigned int *bl, int smax, int 
 ===============
 R_BuildLightMap
 
-Combine and scale multiple lightmaps into the 8.8 format in blocklights
+Combine and scale multiple lightmaps into the 8.8 format in lm_lights
 ===============
 */
 //FTESurf Patch 1275: a SURF_LMPAD block's edge texels copied into the one-texel border around it, so a
@@ -1391,7 +1399,8 @@ static void Surf_BuildLightMap (model_t *model, msurface_t *surf, int map, int s
 	unsigned	scalergb[3];
 	unsigned	scale;
 	int			maps;
-	unsigned	*bl;
+	unsigned	*bl, *lights;
+	vec3_t		*normals;
 	glRect_t	*theRect;
 	void		*dest;
 	void		*deluxedest = NULL;
@@ -1411,16 +1420,19 @@ static void Surf_BuildLightMap (model_t *model, msurface_t *surf, int map, int s
 	// Zero means no dynamic-light touch, not a contribution to remove on first draw.
 	surf->cached_dlight = (surf->dlightframe != 0 && surf->dlightframe == r_dlightframecount);
 
-	if (size > maxblocksize)
+	if (size > lm_blocksize)
 	{	//fixme: fill in?
 		//Threading: this should not be a problem, all surfaces should have been built from the main thread at map load so it should have maxed it there.
-		BZ_Free(blocklights);
-		BZ_Free(blocknormals);
+		BZ_Free(lm_lights);
+		BZ_Free(lm_normals);
 
-		maxblocksize = size;
-		blocknormals = BZ_Malloc(maxblocksize * sizeof(*blocknormals));	//already a vector
-		blocklights = BZ_Malloc(maxblocksize * 3*sizeof(*blocklights));
+		lm_blocksize = size;
+		lm_normals = BZ_Malloc(lm_blocksize * sizeof(*lm_normals));	//already a vector
+		lm_lights = BZ_Malloc(lm_blocksize * 3*sizeof(*lm_lights));
 	}
+
+	lights = lm_lights;
+	normals = lm_normals;
 
 	//make sure we flag the output rect properly.
 	theRect = &lm->rectchange;
@@ -1456,7 +1468,7 @@ static void Surf_BuildLightMap (model_t *model, msurface_t *surf, int map, int s
 
 		deluxedest = dlm->lightmaps + (surf->light_t[map] * dlm->width + surf->light_s[map]) * dlm->pixbytes;
 
-		Surf_BuildDeluxMap(model, surf, deluxedest, dlm, blocknormals);
+		Surf_BuildDeluxMap(model, surf, deluxedest, dlm, normals);
 	}
 
 	//nettest (SUNVIS): copy this face's baked sun-visibility block into the page at the SAME
@@ -1524,7 +1536,7 @@ static void Surf_BuildLightMap (model_t *model, msurface_t *surf, int map, int s
 		{
 			t = (-1-ambient)*255;
 			for (i=0 ; i<size*3 ; i++)
-				blocklights[i] = t;
+				lights[i] = t;
 			for (maps = 0 ; maps < MAXCPULIGHTMAPS ; maps++)
 			{
 				surf->cached_light[maps] = -1-ambient;
@@ -1534,7 +1546,7 @@ static void Surf_BuildLightMap (model_t *model, msurface_t *surf, int map, int s
 		else if (r_fullbright.value>0)	//not qw
 		{
 			for (i=0 ; i<size*3 ; i++)
-				blocklights[i] = r_fullbright.value*255*256;
+				lights[i] = r_fullbright.value*255*256;
 			if (!surf->samples)
 			{
 				surf->cached_light[0] = d_lightstylevalue[0];
@@ -1553,7 +1565,7 @@ static void Surf_BuildLightMap (model_t *model, msurface_t *surf, int map, int s
 		{
 			/*fullbright if map is not lit. but not overbright*/
 			for (i=0 ; i<size*3 ; i++)
-				blocklights[i] = 128*256;
+				lights[i] = 128*256;
 			//FTESurf Patch 1222: record the style, as the L8 path does, or Surf_RenderDynamicLightmaps
 			//rebuilds every visible face of an unlit map every frame (surf_leet_xl_beta7z: 3.2 ms a frame).
 			surf->cached_light[0] = d_lightstylevalue[0];
@@ -1563,7 +1575,7 @@ static void Surf_BuildLightMap (model_t *model, msurface_t *surf, int map, int s
 		{
 			/*no samples, but map is otherwise lit = pure black*/
 			for (i=0 ; i<size*3 ; i++)
-				blocklights[i] = 0;
+				lights[i] = 0;
 			surf->cached_light[0] = d_lightstylevalue[0];
 			surf->cached_colour[0] = cl_lightstyle[0].colourkey;
 		}
@@ -1572,12 +1584,12 @@ static void Surf_BuildLightMap (model_t *model, msurface_t *surf, int map, int s
 // clear to no light
 			t = ambient;
 			if (t == 0)
-				memset(blocklights, 0, size*3*sizeof(*bl));
+				memset(lights, 0, size*3*sizeof(*bl));
 			else
 			{
 				for (i=0 ; i<size*3 ; i++)
 				{
-					blocklights[i] = t;
+					lights[i] = t;
 				}
 			}
 
@@ -1600,9 +1612,9 @@ static void Surf_BuildLightMap (model_t *model, msurface_t *surf, int map, int s
 							{
 								unsigned int l = ((unsigned int*)src)[i];
 								float e = rgb9e5tab[l>>27]*(1<<7);
-								blocklights[i*3+0] += scalergb[0] * e * ((l>> 0)&0x1ff);
-								blocklights[i*3+1] += scalergb[1] * e * ((l>> 9)&0x1ff);
-								blocklights[i*3+2] += scalergb[2] * e * ((l>>18)&0x1ff);
+								lights[i*3+0] += scalergb[0] * e * ((l>> 0)&0x1ff);
+								lights[i*3+1] += scalergb[1] * e * ((l>> 9)&0x1ff);
+								lights[i*3+2] += scalergb[2] * e * ((l>>18)&0x1ff);
 							}
 						}
 						src += size*4 + lmextra;	// skip to next lightmap (past any extra luxel sets: Patch 268 D1)
@@ -1616,7 +1628,7 @@ static void Surf_BuildLightMap (model_t *model, msurface_t *surf, int map, int s
 						if (scale)
 						{
 							VectorScale(cl_lightstyle[surf->styles[maps]].colours, scale, scalergb);
-							bl = blocklights;
+							bl = lights;
 							for (i=0 ; i<size ; i++)
 							{
 								*bl++		+=   *src++ * scalergb[0];
@@ -1639,7 +1651,7 @@ static void Surf_BuildLightMap (model_t *model, msurface_t *surf, int map, int s
 						if (scale)
 						{
 							VectorScale(cl_lightstyle[surf->styles[maps]].colours, scale, scalergb);
-							bl = blocklights;
+							bl = lights;
 							for (i=0 ; i<size ; i++)
 							{
 								*bl++		+= *src * scalergb[0];
@@ -1661,7 +1673,7 @@ static void Surf_BuildLightMap (model_t *model, msurface_t *surf, int map, int s
 		if (!(r_refdef.flags & RDF_WORLDONLY) && surf->dlightframe == r_dlightframecount)
 			Surf_AddDynamicLights_RGB (surf);
 
-		Surf_StoreLightmap_RGB(dest, blocklights, smax, tmax, shift, stainsrc, lm);
+		Surf_StoreLightmap_RGB(dest, lights, smax, tmax, shift, stainsrc, lm);
 	}
 	else
 	{
@@ -1670,7 +1682,7 @@ static void Surf_BuildLightMap (model_t *model, msurface_t *surf, int map, int s
 		{
 			t = (-1-ambient)*255;
 			for (i=0 ; i<size ; i++)
-				blocklights[i] = t;
+				lights[i] = t;
 			for (maps = 0 ; maps < MAXCPULIGHTMAPS ; maps++)
 			{
 				surf->cached_light[maps] = -1-ambient;
@@ -1680,7 +1692,7 @@ static void Surf_BuildLightMap (model_t *model, msurface_t *surf, int map, int s
 		else if (r_fullbright.value > 0)
 		{	//r_fullbright is meant to be a scaler.
 			for (i=0 ; i<size ; i++)
-				blocklights[i] = r_fullbright.value*255*256;
+				lights[i] = r_fullbright.value*255*256;
 			if (!surf->samples)
 			{
 				surf->cached_light[0] = d_lightstylevalue[0];
@@ -1698,7 +1710,7 @@ static void Surf_BuildLightMap (model_t *model, msurface_t *surf, int map, int s
 		else if (!model->lightdata)
 		{	//no scalers here.
 			for (i=0 ; i<size ; i++)
-				blocklights[i] = 255*256;
+				lights[i] = 255*256;
 			surf->cached_light[0] = d_lightstylevalue[0];
 			surf->cached_colour[0] = cl_lightstyle[0].colourkey;
 		}
@@ -1706,7 +1718,7 @@ static void Surf_BuildLightMap (model_t *model, msurface_t *surf, int map, int s
 		else if (!surf->samples)
 		{
 			for (i=0 ; i<size*3 ; i++)
-				blocklights[i] = 0;
+				lights[i] = 0;
 			surf->cached_light[0] = d_lightstylevalue[0];
 			surf->cached_colour[0] = cl_lightstyle[0].colourkey;
 		}
@@ -1714,7 +1726,7 @@ static void Surf_BuildLightMap (model_t *model, msurface_t *surf, int map, int s
 		{
 // clear to no light
 			for (i=0 ; i<size ; i++)
-				blocklights[i] = 0;
+				lights[i] = 0;
 
 // add all the lightmaps
 			if (src)
@@ -1730,7 +1742,7 @@ static void Surf_BuildLightMap (model_t *model, msurface_t *surf, int map, int s
 						for (i=0 ; i<size ; i++)
 						{
 							unsigned int lm = ((unsigned int *)src)[i];
-							blocklights[i] += max3(((lm>>0)&0x1ff),((lm>>9)&0x1ff),((lm>>18)&0x1ff)) * scale * (rgb9e5tab[lm>>27]*(1<<7));
+							lights[i] += max3(((lm>>0)&0x1ff),((lm>>9)&0x1ff),((lm>>18)&0x1ff)) * scale * (rgb9e5tab[lm>>27]*(1<<7));
 						}
 						src += size*4 + lmextra;	// skip to next lightmap (Patch 268 D1)
 					}
@@ -1742,7 +1754,7 @@ static void Surf_BuildLightMap (model_t *model, msurface_t *surf, int map, int s
 						surf->cached_light[maps] = scale;	// 8.8 fraction
 						surf->cached_colour[maps] = cl_lightstyle[surf->styles[maps]].colourkey;
 						for (i=0 ; i<size ; i++)
-							blocklights[i] += max3(src[i*3],src[i*3+1],src[i*3+2]) * scale;
+							lights[i] += max3(src[i*3],src[i*3+1],src[i*3+2]) * scale;
 						src += size*3 + lmextra;	// skip to next lightmap (Patch 268 D1)
 					}
 					break;
@@ -1753,7 +1765,7 @@ static void Surf_BuildLightMap (model_t *model, msurface_t *surf, int map, int s
 						surf->cached_light[maps] = scale;	// 8.8 fraction
 						surf->cached_colour[maps] = cl_lightstyle[surf->styles[maps]].colourkey;
 						for (i=0 ; i<size ; i++)
-							blocklights[i] += src[i] * scale;
+							lights[i] += src[i] * scale;
 						src += size + lmextra;	// skip to next lightmap (Patch 268 D1)
 					}
 					break;
@@ -1764,7 +1776,7 @@ static void Surf_BuildLightMap (model_t *model, msurface_t *surf, int map, int s
 				Surf_AddDynamicLights_Lum (surf);
 		}
 
-		Surf_StoreLightmap_Lum(dest, blocklights, smax, tmax, shift, stainsrc, lm->width);
+		Surf_StoreLightmap_Lum(dest, lights, smax, tmax, shift, stainsrc, lm->width);
 	}
 	if (pad)
 	{
@@ -4821,11 +4833,12 @@ void Surf_Clear(model_t *mod)
 	Sh_PurgeShadowMeshes();
 #endif
 
-	BZ_Free(blocklights);
-	BZ_Free(blocknormals);
-	blocklights = NULL;
-	blocknormals = NULL;
-	maxblocksize = 0;
+	for (i = 0; i < countof(lmscratch); i++)
+	{
+		BZ_Free(lmscratch[i].blocklights);
+		BZ_Free(lmscratch[i].blocknormals);
+	}
+	memset(lmscratch, 0, sizeof(lmscratch));
 }
 
 uploadfmt_t Surf_NameToFormat(const char *nam)
@@ -5166,6 +5179,65 @@ int Surf_NewExternalLightmaps(int count, char *filepattern, qboolean deluxe)
 	return first;
 }
 
+/*FTESurf Patch 2721: a model's faces painted into their pages by every core. A job is one page (with the deluxe page
+  after it), so no two threads meet in a page, its changed rectangle or its flags; a face on one page belongs to one job.*/
+typedef struct
+{
+	model_t *m;
+	int shift, ambient;
+	int *surfs;		//the model's faces by page, in the model's order within one
+	int *first;		//[pages+1] where each page's begin
+} lmpaint_t;
+static void QDECL Surf_PaintLightmapPage (void *ctx, int worker, int idx)
+{
+	lmpaint_t *p = ctx;
+	int i, was = lmscratch_mine;
+	lmscratch_mine = worker;
+	for (i = p->first[idx]; i < p->first[idx+1]; i++)
+	{
+		Surf_BuildLightMap (p->m, p->m->surfaces + p->surfs[i], 0, p->shift, p->ambient, d_lightstylevalue);
+		if (!(i & 63))
+			SCR_LoadingPump();	//does nothing off the main thread
+	}
+	lmscratch_mine = was;
+}
+static qboolean Surf_PaintLightmaps (model_t *m, int shift)
+{
+	lmpaint_t p;
+	int i, j, page, pages = m->lightmaps.count, *at;
+	msurface_t *surf = m->surfaces + m->firstmodelsurface;
+	if (pages < 2 || m->nummodelsurfaces < 512 || r_stains.value)
+		return false;
+	for (i = 0; i < m->nummodelsurfaces; i++, surf++)
+	{
+		for (j = 1; j < MAXRLIGHTMAPS; j++)
+			if (surf->lightmaptexturenums[j] >= 0)
+				return false;	//faces on several pages (Quake 3's styles)
+		if (surf->dlightframe && surf->dlightframe == r_dlightframecount)
+			return false;
+	}
+	p.m = m;
+	p.shift = shift;
+	p.ambient = r_ambient.value*255;
+	p.first = Z_Malloc(sizeof(*p.first) * (pages+1 + pages));
+	p.surfs = BZ_Malloc(sizeof(*p.surfs) * m->nummodelsurfaces);
+	at = p.first + pages+1;
+	surf = m->surfaces + m->firstmodelsurface;
+	for (i = 0; i < m->nummodelsurfaces; i++)
+		if ((page = surf[i].lightmaptexturenums[0]) >= 0)
+			at[page - m->lightmaps.first]++;
+	for (i = 0; i < pages; i++)
+		p.first[i+1] = p.first[i] + at[i];
+	memcpy(at, p.first, sizeof(*at) * pages);
+	for (i = 0; i < m->nummodelsurfaces; i++)
+		if ((page = surf[i].lightmaptexturenums[0]) >= 0)
+			p.surfs[at[page - m->lightmaps.first]++] = m->firstmodelsurface + i;
+	COM_ParallelFor(Surf_PaintLightmapPage, &p, pages);
+	Z_Free(p.first);
+	BZ_Free(p.surfs);
+	return true;
+}
+
 void Surf_BuildModelLightmaps (model_t *m)
 {
 	int		i;
@@ -5425,9 +5497,16 @@ void Surf_BuildModelLightmaps (model_t *m)
 					continue;
 				}
 				surf->lightmaptexturenums[j] = surf->lightmaptexturenums[j] - m->lightmaps.first + newfirst;
-
-				Surf_BuildLightMap (m, surf, j, shift, r_ambient.value*255, d_lightstylevalue);
 			}
+		}
+		m->lightmaps.first = newfirst;
+		if (!Surf_PaintLightmaps(m, shift))	//FTESurf Patch 2721
+		for (i=0; i<m->nummodelsurfaces; i++)
+		{
+			surf = m->surfaces + i + m->firstmodelsurface;
+			for (j = 0; j < MAXRLIGHTMAPS; j++)
+				if (surf->lightmaptexturenums[j] >= 0)
+					Surf_BuildLightMap (m, surf, j, shift, r_ambient.value*255, d_lightstylevalue);
 			if (!(i & 63))
 				SCR_LoadingPump();	//FTESurf Patch 1244: a big world builds for ~1 s (surf_eternity 917 ms)
 		}
@@ -5598,6 +5677,15 @@ void Surf_BuildLightmaps (void)
 
 quint64_t r_map_serial;
 
+/*FTESurf Patch 2721: Surf_NewMap is on its way and paints every brush model that is loaded by then, so painting one as
+  it loads was the same work twice.  A server's map load always ends in the local client's Surf_NewMap; a client's own
+  runs from Surf_PreNewMap to it, unless the connection went away meanwhile.*/
+static qboolean surf_newmapcoming;
+qboolean Surf_NewMapPaints(void)
+{
+	return SCR_GetLoadingStage() == LS_SERVER || (surf_newmapcoming && cls.state != ca_disconnected);
+}
+
 /*
 ===============
 Surf_NewMap
@@ -5714,6 +5802,7 @@ void Surf_NewMap (model_t *worldmodel)
 TRACE(("dbg: Surf_NewMap: wiping them stains (getting the cloth out)\n"));
 	Surf_WipeStains();
 TRACE(("dbg: Surf_NewMap: building lightmaps\n"));
+	surf_newmapcoming = false;
 	Surf_BuildLightmaps ();
 
 
@@ -5779,6 +5868,7 @@ void Surf_PreNewMap(void)
 	r_viewcluster = -1;
 	r_viewcluster2 = -1;
 	surf_lastgoodworld = NULL;	//FTESurf P138: drop the void-PVS cache with the old world.
+	surf_newmapcoming = true;
 
 	shader_reload_why = "Surf_PreNewMap";
 	Shader_DoReload();

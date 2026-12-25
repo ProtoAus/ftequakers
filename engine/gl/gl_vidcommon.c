@@ -3637,6 +3637,43 @@ void GL_ForgetPointers(void)
 	memset(&gl_config, 0, sizeof(gl_config));
 }
 
+/*FTESurf Patch 2726: OpenGL only names its chip. Empty unless the name says which kind it is: a discrete card called
+  integrated would start on lower settings for nothing.*/
+static const char *GL_GPUKind(const char *name)
+{
+	static const char *soft[] = {"llvmpipe", "softpipe", "swrast", "SwiftShader", "GDI Generic", "Microsoft Basic Render"};
+	const char *s;
+	size_t i;
+
+	if (!name)
+		return "";
+	for (i = 0; i < countof(soft); i++)
+		if (Q_strcasestr(name, soft[i]))
+			return "software";
+	if (Q_strcasestr(name, "NVIDIA") || Q_strcasestr(name, "GeForce") || Q_strcasestr(name, "Quadro"))
+		return "discrete";
+	if (Q_strcasestr(name, "Intel"))
+	{	//the cards are Arc A770, B580; the ones in a processor Arc Graphics, Arc 140V, Iris, UHD, HD
+		for (s = Q_strcasestr(name, "Arc"); s && *s; s++)
+			if (*s == ' ' && (s[1] == 'A' || s[1] == 'B') && s[2] >= '0' && s[2] <= '9')
+				return "discrete";
+		return "integrated";
+	}
+	if (Q_strcasestr(name, "AMD Custom GPU"))
+		return "integrated";	//Steam Deck
+	if (Q_strcasestr(name, "Radeon"))
+	{
+		if (Q_strcasestr(name, "Radeon RX") || Q_strcasestr(name, "(TM) RX") || Q_strcasestr(name, "Radeon Pro") || Q_strcasestr(name, "FirePro"))
+			return "discrete";
+		if (Q_strcasestr(name, "Graphics"))
+			return "integrated";	//Radeon Graphics, Vega 8 Graphics, R5 Graphics
+		for (s = name; *s; s++)	//Radeon 780M; the laptop cards are RX 6800M
+			if (s[0] == ' ' && s[1] >= '1' && s[1] <= '9' && s[2] >= '0' && s[2] <= '9' && s[3] >= '0' && s[3] <= '9' && s[4] == 'M')
+				return "integrated";
+	}
+	return "";
+}
+
 //the vid routines have initialised a window, and now they are giving us a reference to some of of GetProcAddress to get pointers to the funcs.
 qboolean GL_Init(rendererstate_t *info, void *(*getglfunction) (char *name))
 {
@@ -3744,6 +3781,7 @@ qboolean GL_Init(rendererstate_t *info, void *(*getglfunction) (char *name))
 	Con_SafePrintf ("GL_VENDOR: %s\n", gl_vendor);
 	gl_renderer = qglGetString (GL_RENDERER);
 	Con_SafePrintf ("GL_RENDERER: %s\n", gl_renderer);
+	Cvar_ForceSet(&vid_gpu_kind, GL_GPUKind(gl_renderer));	//FTESurf Patch 2726
 
 	gl_version = qglGetString (GL_VERSION);
 	Con_SafePrintf ("GL_VERSION: %s\n", gl_version);

@@ -140,6 +140,17 @@ typedef struct
 	void (*WaitForCompletion)(void *priorityctx, int *address, int sleepwhilevalue);
 #define plugthreadfuncs_name "Threading"
 } plugthreadfuncs_t;
+//FTESurf Patch 2719: func(ctx, worker, idx) for every idx below count, on up to PARALLEL_MAX threads at once, the caller
+//one of them; returns when all are done. worker is below PARALLEL_MAX and no two calls at one time share it. For work that
+//shares nothing it writes. Traces see the caller's clip flags. One thread on a dedicated server, whose machine may run
+//others' games, and where there is no per-thread storage. An interface of its own, so an older exe answers NULL.
+#define PARALLEL_MAX 8
+typedef struct
+{
+	void (QDECL *For)(void (QDECL *func)(void *ctx, int worker, int idx), void *ctx, int count);
+#define plugparallelfuncs_name "FTESurfParallel/1"
+} plugparallelfuncs_t;
+void QDECL COM_ParallelFor(void (QDECL *func)(void *ctx, int worker, int idx), void *ctx, int count);
 
 #ifdef MULTITHREAD
 #if defined(_WIN32) && defined(_DEBUG)

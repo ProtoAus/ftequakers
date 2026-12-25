@@ -513,6 +513,7 @@ void Surf_Clear(struct model_s *mod);
 void Surf_BuildLightmaps(void);				//enables Surf_BuildModelLightmaps, calls it for each bsp.
 void Surf_ClearSceneCache(void);			//stops Surf_BuildModelLightmaps from working.
 void Surf_BuildModelLightmaps (struct model_s *m);	//rebuild lightmaps for a single bsp. beware of submodels.
+qboolean Surf_NewMapPaints(void);			//true while a map loads: Surf_NewMap will build them all.
 void Surf_RenderDynamicLightmaps (struct msurface_s *fa);
 void Surf_RenderAmbientLightmaps (struct msurface_s *fa, int ambient);
 int Surf_LightmapShift (struct model_s *model);
@@ -985,6 +986,7 @@ typedef struct
 	char vrroutput[32];		//connector name, when the driver supplied the state
 } pipelineinfo_t;
 extern pipelineinfo_t pipelineinfo;
+extern cvar_t vid_gpu_kind;	//FTESurf Patch 2726: set by whichever renderer starts
 qboolean R_PipelineHud_Active(void);
 void R_PipelineHud_FrameInput(void);	//the frame reads its input (cl_main.c)
 void R_PipelineHud_Swap(double swapstart, double swapend, float gpubehind);	//the frame's swap (gl_screen.c)

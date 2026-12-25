@@ -555,6 +555,7 @@ void Mod_ResortShaders(void)
 }
 #endif
 
+unsigned int mod_entitiesgen;	//FTESurf Patch 2720: goes up whenever some model's entity text is made or dropped
 const char *Mod_GetEntitiesString(model_t *mod)
 {
 	size_t vl;
@@ -569,6 +570,7 @@ const char *Mod_GetEntitiesString(model_t *mod)
 	{
 		if (mod->loadstate != MLS_LOADED)
 			return NULL;
+		mod_entitiesgen++;
 		mod->entities_raw = FS_LoadMallocFile(va("%s.ent", mod->name), NULL);
 		if (!mod->entities_raw)
 			mod->entities_raw = FS_LoadMallocFile(va("%s.ent", mod->name), NULL);
@@ -605,6 +607,7 @@ const char *Mod_GetEntitiesString(model_t *mod)
 	}
 	o[sz+0] = 0;
 
+	mod_entitiesgen++;
 	mod->entities_raw = o;
 	return mod->entities_raw;
 }
@@ -618,6 +621,7 @@ void Mod_SetEntitiesString(model_t *mod, const char *str, qboolean docopy)
 	mod->entityinfo = NULL;
 	Z_Free((char*)mod->entities_raw);
 	mod->entities_raw = NULL;
+	mod_entitiesgen++;
 
 	if (str)
 	{
@@ -724,8 +728,14 @@ Mod_ClearAll
 called before new content is loaded.
 */
 static int mod_datasequence;
+#ifdef STATIC_BOX3D
+void Box3D_MapBakeStop(void);	//FTESurf Patch 2718: a worker may be reading the map
+#endif
 void Mod_ClearAll (void)
 {
+#ifdef STATIC_BOX3D
+	Box3D_MapBakeStop();
+#endif
 #ifdef RUNTIMELIGHTING
 	RelightTerminate(NULL);
 #endif
@@ -867,6 +877,9 @@ void Mod_Purge(enum mod_purge_e ptype)
 	model_t	*mod;
 	qboolean unused;
 
+#ifdef STATIC_BOX3D
+	Box3D_MapBakeStop();
+#endif
 	for (i=0 , mod=mod_known ; i<mod_numknown ; i++, mod++)
 	{
 		unused = mod->datasequence != mod_datasequence;
@@ -1367,7 +1380,7 @@ void Mod_ModelLoaded(void *ctx, void *data, size_t a, size_t b)
 		//into the image/lightmap code with a zeroed sh_config and died.  A headless client has no use
 		//for them either -- Mod_LightmapAllocSurf already bails on isDedicated and stamps
 		//lightmaptexturenums = -1, so the rest of the engine is already expecting none.
-		if (qrenderer != QR_NONE)
+		if (qrenderer != QR_NONE && !Surf_NewMapPaints())	//FTESurf Patch 2721
 			Surf_BuildModelLightmaps(mod);
 	}
 	if (mod->type == mod_sprite)
@@ -4396,6 +4409,10 @@ static int Mod_Batches_Generate(model_t *mod)
 	batch_t *batch, *lbatch = NULL;
 	vec4_t plane;
 	image_t *envmap;
+	//FTESurf Patch 2722: this call's batches by what they draw, newest first as the lists are, so the search below finds the batch
+	//that walking a whole list found (0.2 s on bhop_canals). A list that already had batches is walked as before.
+	unsigned int heads[1024], hash, chain, numhashed = 0;
+	struct {batch_t *batch; unsigned int next;} *hashed;
 
 	int merge = mod->lightmaps.mergew*mod->lightmaps.mergeh;
 	if (!merge)
@@ -4415,6 +4432,12 @@ static int Mod_Batches_Generate(model_t *mod)
 	mod->lightmaps.height *= mod->lightmaps.mergeh;
 
 	mod->numbatches = 0;
+
+	for (sortid = 0; sortid < SHADER_SORT_COUNT && !mod->batches[sortid]; sortid++)
+		;
+	hashed = (sortid == SHADER_SORT_COUNT && mod->nummodelsurfaces > 0) ? BZ_Malloc(sizeof(*hashed)*mod->nummodelsurfaces) : NULL;
+	if (hashed)
+		memset(heads, 0, sizeof(heads));
 
 	//for each surface, find a suitable batch to insert it into.
 	//we use 'firstmesh' to avoid chucking out too many verts in a single vbo (gl2 hardware tends to have a 16bit limit)
@@ -4487,6 +4510,11 @@ static int Mod_Batches_Generate(model_t *mod)
 			plane[3] = 0;
 		}
 
+		hash = (unsigned int)((size_t)surf->texinfo->texture>>4)*2654435761u ^ (unsigned int)((size_t)shader>>4)*2246822519u ^
+			(unsigned int)((size_t)envmap>>4)*3266489917u ^ (unsigned int)lmmerge(surf->lightmaptexturenums[0])*668265263u ^ (unsigned int)sortid;
+		hash = (hash * 2654435761u) >> 22;
+		chain = hashed ? heads[hash] : 0;
+
 #ifdef NOBATCH
 		batch = NULL;
 		(void)lbatch;
@@ -4508,7 +4536,8 @@ static int Mod_Batches_Generate(model_t *mod)
 			batch = lbatch;
 		else
 		{
-			for (batch = mod->batches[sortid]; batch; batch = batch->next)
+			for (batch = hashed ? (chain ? hashed[chain-1].batch : NULL) : mod->batches[sortid]; batch;
+				batch = hashed ? ((chain = hashed[chain-1].next) ? hashed[chain-1].batch : NULL) : batch->next)
 			{
 				if (
 							batch->texture == surf->texinfo->texture &&
@@ -4570,6 +4599,12 @@ static int Mod_Batches_Generate(model_t *mod)
 			Vector4Copy(plane, batch->user.bmodel.plane);
 
 			mod->batches[sortid] = batch;
+			if (hashed)
+			{
+				hashed[numhashed].batch = batch;
+				hashed[numhashed].next = heads[hash];
+				heads[hash] = ++numhashed;
+			}
 		}
 		batch->user.bmodel.ebobatch = -1;
 
@@ -4579,6 +4614,7 @@ static int Mod_Batches_Generate(model_t *mod)
 
 		lbatch = batch;
 	}
+	BZ_Free(hashed);
 	return merge;
 #undef lmmerge
 }
@@ -4634,6 +4670,8 @@ void Mod_LightmapAllocBlock(lmalloc_t *lmallocator, int w, int h, unsigned short
 				*x = i;
 				*y = best = best2;
 			}
+			else
+				i += j;	//FTESurf Patch 2722: every place up to column i+j covers that column, too high for `best`, which only falls
 		}
 
 		if (best + h > lmallocator->height)

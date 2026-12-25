@@ -482,6 +482,7 @@ static int maxcsqcentities;
 static int csqcentsize;
 
 static const char *csqcmapentitydata;
+static void CSQC_EntText_Free(void);
 static qboolean csqcmapentitydataloaded;
 
 static unsigned int csqc_deprecated_warned;
@@ -775,7 +776,8 @@ static int CS_FindModel(const char *name, int *free)
 	if (!name || !*name)
 		return 0;
 
-	fixedname = Mod_FixName(name, csqc_world.worldmodel->publicname);
+	//FTESurf Patch 2723: a vid_restart while the map is changing leaves no world until the new one arrives
+	fixedname = Mod_FixName(name, csqc_world.worldmodel?csqc_world.worldmodel->publicname:NULL);
 
 	for (i = 1; i < MAX_CSMODELS; i++)
 	{
@@ -4262,7 +4264,7 @@ static model_t *csqc_setmodel(pubprogfuncs_t *prinst, csqcedict_t *ent, int mode
 			return NULL;
 		prinst->SetStringField(prinst, (void*)ent, &ent->v->model, cl.model_csqcname[-modelindex], true);
 		if (!cl.model_csqcprecache[-modelindex])
-			cl.model_csqcprecache[-modelindex] = Mod_ForName(Mod_FixName(cl.model_csqcname[-modelindex], csqc_world.worldmodel->publicname), MLV_WARN);
+			cl.model_csqcprecache[-modelindex] = Mod_ForName(Mod_FixName(cl.model_csqcname[-modelindex], csqc_world.worldmodel?csqc_world.worldmodel->publicname:NULL), MLV_WARN);
 		model = cl.model_csqcprecache[-modelindex];
 	}
 	else
@@ -4352,7 +4354,7 @@ static int PF_cs_PrecacheModel_Internal(pubprogfuncs_t *prinst, const char *mode
 		if (!strcmp(cl.model_name[i], modelname))
 		{
 			if (!cl.model_precache[i])
-				cl.model_precache[i] = Mod_ForName(Mod_FixName(modelname, csqc_world.worldmodel->publicname), MLV_WARN);
+				cl.model_precache[i] = Mod_ForName(Mod_FixName(modelname, csqc_world.worldmodel?csqc_world.worldmodel->publicname:NULL), MLV_WARN);
 			break;
 		}
 	}
@@ -4363,7 +4365,7 @@ static int PF_cs_PrecacheModel_Internal(pubprogfuncs_t *prinst, const char *mode
 	{
 		if (!freei)
 			Host_EndGame("CSQC ran out of model slots\n");
-		fixedname = Mod_FixName(modelname, csqc_world.worldmodel->publicname);
+		fixedname = Mod_FixName(modelname, csqc_world.worldmodel?csqc_world.worldmodel->publicname:NULL);
 		Q_strncpyz(cl.model_csqcname[-freei], fixedname, sizeof(cl.model_csqcname[-freei]));	//allocate a slot now
 		modelindex = freei;
 
@@ -5453,6 +5455,177 @@ static void QCBUILTIN PF_cs_runplayerphysics (pubprogfuncs_t *prinst, struct glo
 	*csqcg.time = oldtime;
 }
 
+/*FTESurf Patch 2720: getentitytoken("", "class1 class2* @named"): a walk of the map's text that meets only those
+  entities.  Three dozen scripts each read the whole text at map start for the few entities they want, a string made
+  and compared for every key of every entity.  Here the text is split once, with the parser and the pairing the scripts
+  use, and a walk goes from one wanted entity to the next.  What a walk gets is never less than asked for: the first
+  entity always comes (a script takes any at all to mean the text was there), and so does one with two classnames.*/
+enum
+{
+	ENTTEXT_NAMED	= 1,	//"@named": a targetname
+	ENTTEXT_BRUSH	= 2,	//"@brush": a model of the map's own, "*n"
+	ENTTEXT_IO		= 4,	//"@io": a key starting "on", which is every output
+	ENTTEXT_ALWAYS	= 8
+};
+typedef struct
+{
+	const char *start, *end;	//its "{", and past its "}"
+	unsigned int cls;			//index into enttext.cls, ~0u if none
+	unsigned int flags;
+} enttextent_t;
+typedef struct
+{
+	bucket_t buck;
+	unsigned int idx;
+	qboolean wanted;
+	char name[1];
+} enttextcls_t;
+static struct
+{
+	const char *text;	//Mod_GetEntitiesString's, not ours
+	unsigned int gen;	//mod_entitiesgen when it was split
+	enttextent_t *ent;
+	size_t num, max;
+	enttextcls_t **cls;
+	size_t numcls, maxcls;
+	qboolean odd;		//a key with no name: scripts take that for the entity's end, so only the text itself will do
+	qboolean filtering;
+	unsigned int wantflags;
+	size_t at;			//the entity csqcmapentitydata is in
+} enttext;
+char *QCC_COM_Parse (const char *data);
+extern char qcc_token[];
+static void CSQC_EntText_Free(void)
+{
+	size_t i;
+	for (i = 0; i < enttext.numcls; i++)
+		Z_Free(enttext.cls[i]);
+	Z_Free(enttext.cls);
+	Z_Free(enttext.ent);
+	memset(&enttext, 0, sizeof(enttext));
+}
+static void CSQC_EntText_Split(const char *text)
+{
+	const char *prev, *data = text;
+	enttextent_t *e;
+	enttextcls_t *c;
+	hashtable_t names;
+	bucket_t *buckets[256];
+	qboolean isclass, isname, ismodel;
+
+	CSQC_EntText_Free();
+	enttext.text = text;
+	enttext.gen = mod_entitiesgen;
+	memset(buckets, 0, sizeof(buckets));
+	Hash_InitTable(&names, countof(buckets), buckets);
+	for (;;)
+	{
+		prev = data;
+		data = QCC_COM_Parse(data);
+		if (!data || !*qcc_token)
+			return;		//the text's end, or what a script takes for it
+		if (strcmp(qcc_token, "{"))
+			continue;
+		if (enttext.num == enttext.max)
+			Z_ReallocElements((void**)&enttext.ent, &enttext.max, enttext.max?enttext.max*2:1024, sizeof(*enttext.ent));
+		e = &enttext.ent[enttext.num];
+		e->start = prev;
+		e->cls = ~0u;
+		e->flags = enttext.num?0:ENTTEXT_ALWAYS;
+		enttext.num++;
+		for (;;)
+		{
+			prev = data;
+			data = QCC_COM_Parse(data);
+			if (!data)
+			{
+				e->end = prev;
+				return;
+			}
+			if (!*qcc_token)
+			{
+				enttext.odd = true;
+				return;
+			}
+			if (!strcmp(qcc_token, "}"))
+				break;
+			isclass = !Q_strcasecmp(qcc_token, "classname");
+			isname = !Q_strcasecmp(qcc_token, "targetname");
+			ismodel = !Q_strcasecmp(qcc_token, "model");
+			if (!Q_strncasecmp(qcc_token, "on", 2))
+				e->flags |= ENTTEXT_IO;
+			prev = data;
+			data = QCC_COM_Parse(data);
+			if (!data)
+			{
+				e->end = prev;
+				return;
+			}
+			if (isname && *qcc_token)
+				e->flags |= ENTTEXT_NAMED;
+			else if (ismodel && *qcc_token == '*')
+				e->flags |= ENTTEXT_BRUSH;
+			else if (isclass && e->cls != ~0u)
+				e->flags |= ENTTEXT_ALWAYS;
+			else if (isclass)
+			{
+				c = Hash_GetInsensitive(&names, qcc_token);
+				if (!c)
+				{
+					if (enttext.numcls == enttext.maxcls)
+						Z_ReallocElements((void**)&enttext.cls, &enttext.maxcls, enttext.maxcls?enttext.maxcls*2:128, sizeof(*enttext.cls));
+					c = Z_Malloc(sizeof(*c) + strlen(qcc_token));
+					strcpy(c->name, qcc_token);
+					c->idx = enttext.numcls;
+					enttext.cls[enttext.numcls++] = c;
+					Hash_AddInsensitive(&names, c->name, c, &c->buck);
+				}
+				e->cls = c->idx;
+			}
+		}
+		e->end = data;
+	}
+}
+//Sets a walk of text up to meet what want names and nothing else.
+static void CSQC_EntText_Want(const char *text, const char *want)
+{
+	size_t i, len;
+	char word[128];
+	enttext.filtering = false;
+	if (!text)
+		return;
+	if (enttext.text != text || enttext.gen != mod_entitiesgen)
+		CSQC_EntText_Split(text);
+	if (enttext.odd || !enttext.num)
+		return;
+	enttext.wantflags = ENTTEXT_ALWAYS;
+	for (i = 0; i < enttext.numcls; i++)
+		enttext.cls[i]->wanted = false;
+	while ((want = COM_ParseOut(want, word, sizeof(word))))
+	{
+		len = strlen(word);
+		if (!strcmp(word, "@named"))
+			enttext.wantflags |= ENTTEXT_NAMED;
+		else if (!strcmp(word, "@brush"))
+			enttext.wantflags |= ENTTEXT_BRUSH;
+		else if (!strcmp(word, "@io"))
+			enttext.wantflags |= ENTTEXT_IO;
+		else if (len && word[len-1] == '*')
+		{
+			for (i = 0; i < enttext.numcls; i++)
+				if (!Q_strncasecmp(enttext.cls[i]->name, word, len-1))
+					enttext.cls[i]->wanted = true;
+		}
+		else if (*word == '@')
+			return;		//a later engine's: everything, which is always right
+		else for (i = 0; i < enttext.numcls; i++)
+			if (!Q_strcasecmp(enttext.cls[i]->name, word))
+				enttext.cls[i]->wanted = true;
+	}
+	enttext.at = 0;		//always wanted
+	csqcmapentitydata = enttext.ent[0].start;
+	enttext.filtering = true;
+}
 static void QCBUILTIN PF_cs_getentitytoken (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
 {
 	if (prinst->callargc)
@@ -5460,13 +5633,32 @@ static void QCBUILTIN PF_cs_getentitytoken (pubprogfuncs_t *prinst, struct globa
 		const char *s = PR_GetStringOfs(prinst, OFS_PARM0);
 		if (*s == 0 && csqc_world.worldmodel)
 		{
-			if (csqc_world.worldmodel->loadstate == MLS_LOADING)
+			if (csqc_world.worldmodel && csqc_world.worldmodel->loadstate == MLS_LOADING)
 				COM_WorkerPartialSync(csqc_world.worldmodel, &csqc_world.worldmodel->loadstate, MLS_LOADING);
 			s = Mod_GetEntitiesString(csqc_world.worldmodel);
 		}
 		csqcmapentitydata = s;
+		enttext.filtering = false;
+		if (prinst->callargc > 1 && !*PR_GetStringOfs(prinst, OFS_PARM0))
+			CSQC_EntText_Want(s, PR_GetStringOfs(prinst, OFS_PARM1));
 		G_INT(OFS_RETURN) = 0;
 		return;
+	}
+
+	if (enttext.filtering && csqcmapentitydata && csqcmapentitydata >= enttext.ent[enttext.at].end)
+	{
+		enttextent_t *e;
+		csqcmapentitydata = NULL;
+		if (enttext.gen == mod_entitiesgen)	//else the text may be gone
+		while (++enttext.at < enttext.num)
+		{
+			e = &enttext.ent[enttext.at];
+			if ((e->flags & enttext.wantflags) || (e->cls != ~0u && enttext.cls[e->cls]->wanted))
+			{
+				csqcmapentitydata = e->start;
+				break;
+			}
+		}
 	}
 
 	if (!csqcmapentitydata)
@@ -5476,8 +5668,6 @@ static void QCBUILTIN PF_cs_getentitytoken (pubprogfuncs_t *prinst, struct globa
 	}
 	else
 	{
-		char *QCC_COM_Parse (const char *data);
-		extern char qcc_token[];
 		csqcmapentitydata = QCC_COM_Parse(csqcmapentitydata);
 
 		if (!csqcmapentitydata)	//hit the end
@@ -6413,7 +6603,7 @@ static void QCBUILTIN PF_cs_OpenPortal (pubprogfuncs_t *prinst, struct globalvar
 	wedict_t *ent = G_WEDICT(prinst, OFS_PARM0);
 	int portal = ent->xv->style;
 	int area1 = ent->pvsinfo.areanum, area2 = ent->pvsinfo.areanum2;
-	if (csqc_world.worldmodel->funcs.SetAreaPortalState)
+	if (csqc_world.worldmodel && csqc_world.worldmodel->funcs.SetAreaPortalState)
 		csqc_world.worldmodel->funcs.SetAreaPortalState(csqc_world.worldmodel, portal, area1, area2, state);
 }
 
@@ -6513,7 +6703,7 @@ static void QCBUILTIN PF_cl_getlight (pubprogfuncs_t *prinst, struct globalvars_
 {
 	vec3_t ambient, diffuse, dir;
 
-	if (csqc_world.worldmodel->lightmaps.maxstyle >= cl_max_lightstyles || !csqc_world.worldmodel || csqc_world.worldmodel->loadstate != MLS_LOADED || !csqc_world.worldmodel->funcs.LightPointValues)
+	if (!csqc_world.worldmodel || csqc_world.worldmodel->lightmaps.maxstyle >= cl_max_lightstyles || csqc_world.worldmodel->loadstate != MLS_LOADED || !csqc_world.worldmodel->funcs.LightPointValues)
 		VectorSet(G_VECTOR(OFS_RETURN), 0, 0, 0);
 	else
 	{
@@ -8488,6 +8678,9 @@ static struct {
 	{"worldmesh_set",		PF_cs_worldmesh_set,	0},	//FTESurf Patch 2717
 	{"worldmesh_draw",		PF_cs_worldmesh_draw,	0},
 	{"worldmesh_stats",		PF_cs_worldmesh_stats,	0},
+#ifdef AVAIL_GZDEC
+	{"file_pack",			PF_file_pack,			0},	//FTESurf Patch 2727
+#endif
 	{"lines_width",			PF_cs_lines_width,		0},	//FTESurf Patch 645, pr_csqc_lines.inc
 	{"lines_segment",		PF_cs_lines_segment,	0},
 	{"lines_strip2d",		PF_cs_lines_strip2d,	0},
@@ -9274,6 +9467,7 @@ void CSQC_Shutdown(void)
 
 	csqcmapentitydata = NULL;
 	csqcmapentitydataloaded = false;
+	CSQC_EntText_Free();
 
 	in_sensitivityscale = 1;
 	csqc_world.num_edicts = 0;

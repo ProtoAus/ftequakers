@@ -691,6 +691,69 @@ qboolean FS_GZ_CompressFile(vfsfile_t *in, vfsfile_t *out, qofs_t expect, volati
 	*outlen = total;
 	return ok;
 }
+
+/*FTESurf Patch 2727: a block of memory as a gzip file, unpacked again and compared before it is handed back. NULL when
+  that fails, when it would save under a quarter, or once *stop is set. For any thread; free the result with BZ_Free.*/
+qbyte *FS_GZ_Pack(const qbyte *data, size_t len, size_t *outlen, const volatile qboolean *stop)
+{
+	static const size_t chunk = 256*1024;
+	z_stream strm;
+	size_t cap = len - len/4, at, n;
+	qbyte *out, *check;
+	int ret;
+
+	if (!ZLIB_LOADED() || !len || len > 0x40000000)
+		return NULL;
+	memset(&strm, 0, sizeof(strm));
+	if (qdeflateInit2(&strm, 6, Z_DEFLATED, MAX_WBITS|16, 8, Z_DEFAULT_STRATEGY) != Z_OK)
+		return NULL;
+	out = BZ_Malloc(cap + chunk);
+	check = out + cap;
+	strm.next_out = out;
+	strm.avail_out = cap;
+	for (at = 0, ret = Z_OK; ret == Z_OK && !*stop; at += n)
+	{
+		n = min(chunk, len - at);
+		strm.next_in = (qbyte*)data + at;
+		strm.avail_in = n;
+		ret = qdeflate(&strm, (at + n == len)?Z_FINISH:Z_NO_FLUSH);
+		if (ret == Z_OK && (strm.avail_in || at + n == len))
+			break;	//out of room
+	}
+	*outlen = cap - strm.avail_out;
+	qdeflateEnd(&strm);
+	if (ret != Z_STREAM_END)
+	{
+		BZ_Free(out);
+		return NULL;
+	}
+
+	memset(&strm, 0, sizeof(strm));
+	ret = Z_ERRNO;
+	at = 0;
+	if (qinflateInit2(&strm, MAX_WBITS|16) == Z_OK)
+	{
+		strm.next_in = out;
+		strm.avail_in = *outlen;
+		do
+		{
+			strm.next_out = check;
+			strm.avail_out = chunk;
+			ret = qinflate(&strm, Z_NO_FLUSH);
+			n = chunk - strm.avail_out;
+			if (n > len - at || memcmp(check, data + at, n))
+				ret = Z_DATA_ERROR;
+			at += n;
+		} while (ret == Z_OK && !*stop);
+		qinflateEnd(&strm);
+	}
+	if (ret != Z_STREAM_END || at != len)
+	{
+		BZ_Free(out);
+		return NULL;
+	}
+	return out;
+}
 #endif
 #endif
 
@@ -745,6 +808,8 @@ typedef struct zipfile_s
 	unsigned int	numfiles;
 	zpackfile_t		*files;
 	struct zipmaterialalias *materials;
+	unsigned int	*names;		//FTESurf Patch 2722: 1<<namebits chain heads, then each file's next; 0 ends a chain, n is files[n-1]
+	unsigned int	namebits;
 
 	//spanned zips are weird.
 	//the starting zip is usually the last one, but should be null to simplify ref tracking.
@@ -775,6 +840,41 @@ static void QDECL FSZIP_UnclosePath(searchpathfuncs_t *handle)
 {
 	zipfile_t *zip = (void*)handle;
 	FTE_Atomic32_Inc(&zip->references);
+}
+/*
+FTESurf Patch 2722: finding a file by name without the file system's own hash (a map's pak asked for a name that
+hash gives to another mount, P765) compared every name in the zip: 60 million compares over a load of bhop_canals.
+Names compare as Q_strcasecmp does, and a chain holds its files in the zip's order, so the same file answers.
+*/
+static unsigned int FSZIP_NameHash(const char *name, unsigned int bits)
+{
+	unsigned int h = 2166136261u;
+	int c;
+	while ((c = *name++))
+	{
+		if (c >= 'a' && c <= 'z')
+			c -= 'a' - 'A';
+		h = (h ^ (qbyte)c) * 16777619u;
+	}
+	return (h * 2654435761u) >> (32 - bits);
+}
+static void FSZIP_IndexNames(zipfile_t *zip)
+{
+	unsigned int i, *head, *next;
+	Z_Free(zip->names);
+	zip->names = NULL;
+	if (zip->numfiles < 16)
+		return;
+	for (zip->namebits = 4; zip->namebits < 20 && (1u<<zip->namebits) < zip->numfiles; )
+		zip->namebits++;
+	zip->names = Z_Malloc(sizeof(*zip->names) * ((1u<<zip->namebits) + zip->numfiles));
+	next = zip->names + (1u<<zip->namebits);
+	for (i = zip->numfiles; i-- > 0; )
+	{
+		head = &zip->names[FSZIP_NameHash(zip->files[i].name, zip->namebits)];
+		next[i] = *head;
+		*head = i+1;
+	}
 }
 static void FSZIP_FreeMaterialAliases(zipfile_t *zip)
 {
@@ -809,6 +909,7 @@ static void QDECL FSZIP_ClosePath(searchpathfuncs_t *handle)
 	FSZIP_FreeMaterialAliases(zip);
 	if (zip->files)
 		Z_Free(zip->files);
+	Z_Free(zip->names);
 	Z_Free(zip);
 }
 static void QDECL FSZIP_BuildHash(searchpathfuncs_t *handle, int depth, void (QDECL *AddFileHash)(int depth, const char *fname, fsbucket_t *filehandle, void *pathhandle))
@@ -842,7 +943,18 @@ static unsigned int QDECL FSZIP_FLocate(searchpathfuncs_t *handle, flocation_t *
 	}
 	else
 	{
-		for (i=0 ; i<zip->numfiles ; i++)	//look for the file
+		if (zip->names)
+		{	//FTESurf Patch 2722
+			const unsigned int *next = zip->names + (1u<<zip->namebits);
+			unsigned int n;
+			for (n = zip->names[FSZIP_NameHash(filename, zip->namebits)]; n; n = next[n-1])
+				if (!(zip->files[n-1].flags & ZFL_CORRUPT) && !Q_strcasecmp(zip->files[n-1].name, filename))
+				{
+					pf = &zip->files[n-1];
+					break;
+				}
+		}
+		else for (i=0 ; i<zip->numfiles ; i++)	//look for the file
 		{
 			if (!Q_strcasecmp (zip->files[i].name, filename))
 			{
@@ -2474,7 +2586,10 @@ static qboolean FSZIP_EnumerateCentralDirectory(zipfile_t *zip, struct zipinfo *
 				zip->numfiles = 0;
 			}
 			else
+			{
 				zip->numfiles = f - zip->files;
+				FSZIP_IndexNames(zip);
+			}
 		}
 	}
 

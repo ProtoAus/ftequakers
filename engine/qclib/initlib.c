@@ -2807,6 +2807,8 @@ static void PDECL PR_Shutdown(pubprogfuncs_t *ppf)
 
 	if (inst->inst.field)
 		f(inst->inst.field);
+	if (inst->inst.fieldhash)
+		f(inst->inst.fieldhash);	//FTESurf Patch 2720
 	if (inst->inst.shares)
 		f(inst->inst.shares);	//free memory
 	f(inst);

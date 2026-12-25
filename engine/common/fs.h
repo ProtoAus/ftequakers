@@ -146,4 +146,8 @@ vfsfile_t *FS_XZ_DecompressReadFilter(vfsfile_t *srcfile);
 #ifdef AVAIL_GZDEC
 vfsfile_t *FS_GZ_WriteFilter(vfsfile_t *outfile, qboolean autoclosefile, qboolean compress);
 qboolean FS_GZ_CompressFile(vfsfile_t *in, vfsfile_t *out, qofs_t expect, volatile qofs_t *progress, qofs_t *outlen);	//FTESurf Patch 1746
+qboolean FS_SwapPaths(const char *name, enum fs_relative relativeto, char *ospath, char *ostemp, size_t size);	//FTESurf Patch 2727
+qboolean FS_SwapWrite(const char *ostemp, const void *data, size_t len);	//any thread
+qboolean FS_Swap(const char *name, enum fs_relative relativeto, const char *ospath, const char *ostemp);
+qbyte *FS_GZ_Pack(const qbyte *data, size_t len, size_t *outlen, const volatile qboolean *stop);	//FTESurf Patch 2727
 #endif

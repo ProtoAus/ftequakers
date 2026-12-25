@@ -46,4 +46,6 @@ void BIH_ThreadState(void *state);	//NULL: the main one
 #define bih_probe_contents	(bih_ts->probe_contents)
 #define bih_probe_seq		(bih_ts->probe_seq)
 #define bih_probe_surf		(bih_ts->probe_surf)
+//FTESurf Patch 2724: BIH_LeafClaims answers for traces that reach at most half this far from their origin (pmovetst.c asks for no more)
+#define BIH_CLAIMREACH	1024.0f
 #endif

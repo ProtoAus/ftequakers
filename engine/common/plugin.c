@@ -2812,6 +2812,12 @@ static void *QDECL PlugBI_GetEngineInterface(const char *interfacename, size_t s
 	}
 #endif
 #ifdef HAVE_CLIENT
+	if (!strcmp(interfacename, plugparallelfuncs_name))	//FTESurf Patch 2719
+	{
+		static plugparallelfuncs_t funcs = {COM_ParallelFor};
+		if (structsize == sizeof(funcs))
+			return &funcs;
+	}
 	if (!strcmp(interfacename, plugmapmaterials_name))	//FTESurf Patch 2341
 	{
 		static plugmapmaterials_t funcs = {FS_AutoMountMaterials};

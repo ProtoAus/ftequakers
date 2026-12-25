@@ -58,6 +58,7 @@ extern qboolean hl2_bodyparts;	//FTESurf Patch 1440 (mod_hl2.c): model_t's bodyp
 static plugfsfuncs_t		*filefuncs;
 static plugmodfuncs_t		*modfuncs;
 static plugthreadfuncs_t	*threadfuncs;
+static plugparallelfuncs_t	*parallelfuncs;	//FTESurf Patch 2719: NULL on an older exe
 static plugloadingfuncs_t	*loadingfuncs;	//FTESurf Patch 1259: NULL before engine 1259 and on servers
 static plugmapmaterials_t	*mapmaterials;	//FTESurf Patch 2341: absent on older engines and servers
 static plugmapreadyfuncs_t	*mapreadyfuncs;	//FTESurf Patch 2232: NULL before engine 2232, on servers and off OpenGL
@@ -706,6 +707,7 @@ typedef struct vbspinfo_s
 	struct vlvc_s	*lvc;		//FTESurf Patch 1283: remembered light visibility (VBSP_LightCacheCube)
 	double		lvc_framespent;	//FTESurf Patch 1283: seconds of its light traces in this view (VBSP_PrepareFrame zeroes it)
 	qboolean	wl_exact;	//FTESurf Patch 1283: set round the static-prop solve and the census; they trace every light
+	const struct vbsp_propseen_s *wl_seen;	//FTESurf Patch 2719: this prop's lights, traced on the workers beforehand; or NULL
 
 	size_t numdisplacements;
 	dispinfo_t *displacements;
@@ -1007,8 +1009,9 @@ static void VBSP_PhyRotate(const struct bihtransform_s *trn, const float *m, vec
 //FTESurf Patch 1713: also a brush entity's vcollide (VBSP_VPhysAlt): `margin` stands every side that much
 //proud, and `contents` (per ledge, or NULL for FTECONTENTS_BODY) replaces the prop's.  A prop passes
 //0 and NULL, which builds exactly what it always did and counts in the prop statistics.
+//FTESurf Patch 2722: `lock` is held around the model's memory group and those counts, NULL when nothing runs beside it.
 static qboolean VBSP_PhyBrushesT(model_t *mod, const struct bihtransform_s *trn, const struct vbsp_phypieceset_s *pc,
-                                 float margin, const unsigned int *contents, q2cbrush_t **outbrushes, unsigned int *outnum)
+                                 float margin, const unsigned int *contents, q2cbrush_t **outbrushes, unsigned int *outnum, void *lock)
 {
 	size_t li, t, nb = 0;
 	int k, a, e, n, nw, *map = NULL;
@@ -1025,7 +1028,11 @@ static qboolean VBSP_PhyBrushesT(model_t *mod, const struct bihtransform_s *trn,
 	for (t = 0; t < pc->ledgestart[pc->numledges]; t++)
 		if (numxyz < (size_t)pc->idx[t]+1)
 			numxyz = (size_t)pc->idx[t]+1;
+	if (lock)
+		threadfuncs->LockMutex(lock);
 	brushes = plugfuncs->GMalloc(&mod->memgroup, sizeof(*brushes)*pc->numledges);
+	if (lock)
+		threadfuncs->UnlockMutex(lock);
 	map = plugfuncs->Malloc(sizeof(*map)*numxyz);
 	w = plugfuncs->Malloc(sizeof(*w)*maxtris*3);
 	pl = plugfuncs->Malloc(sizeof(*pl)*(maxtris*19+6));
@@ -1124,8 +1131,14 @@ static qboolean VBSP_PhyBrushesT(model_t *mod, const struct bihtransform_s *trn,
 			}
 		}
 
+		if (lock)
+			threadfuncs->LockMutex(lock);
 		planes = plugfuncs->GMalloc(&mod->memgroup, sizeof(*planes)*n);
 		b->brushside = plugfuncs->GMalloc(&mod->memgroup, sizeof(*b->brushside)*n);
+		if (!contents && planes && b->brushside)
+			vbsp_stat_phyplanes += n;
+		if (lock)
+			threadfuncs->UnlockMutex(lock);
 		if (!planes || !b->brushside)
 		{
 			ok = false;
@@ -1141,8 +1154,6 @@ static qboolean VBSP_PhyBrushesT(model_t *mod, const struct bihtransform_s *trn,
 			b->brushside[k].surface = &vbsp_physurface;
 		}
 		b->numsides = n;
-		if (!contents)
-			vbsp_stat_phyplanes += n;
 		b->contents = contents ? contents[li] : FTECONTENTS_BODY;	//what mod_hl2 gives the hull's triangles
 		ClearBounds(b->absmins, b->absmaxs);
 		for (k = 0; k < nw; k++)
@@ -1163,13 +1174,66 @@ static qboolean VBSP_PhyBrushesT(model_t *mod, const struct bihtransform_s *trn,
 	*outbrushes = brushes;
 	*outnum = nb;
 	if (!contents)
+	{
+		if (lock)
+			threadfuncs->LockMutex(lock);
 		vbsp_stat_phypieces += nb;
+		if (lock)
+			threadfuncs->UnlockMutex(lock);
+	}
 	return true;
 }
 static qboolean VBSP_PhyBrushes(model_t *mod, struct staticprop_s *sp, const struct vbsp_phypieceset_s *pc,
-                                q2cbrush_t **outbrushes, unsigned int *outnum)
+                                q2cbrush_t **outbrushes, unsigned int *outnum, void *lock)
 {
-	return VBSP_PhyBrushesT(mod, &sp->transform, pc, 0, NULL, outbrushes, outnum);
+	return VBSP_PhyBrushesT(mod, &sp->transform, pc, 0, NULL, outbrushes, outnum, lock);
+}
+
+//FTESurf Patch 2722: each prop's hulls depend on nothing but its place and its model's pieces, so they build side by side
+//(0.6 s of bhop_canals' load on one core).
+struct vbsp_phyjob_s
+{
+	model_t *mod;
+	struct staticprop_s *sp;
+	size_t piece;	//into VBSP_PhyPieces' cache, which `pieces` is
+	const struct vbsp_phypieces_s *pieces;
+	void *lock;
+	qboolean ok, fixok;
+};
+static void QDECL VBSP_PhyJob(void *ctx, int worker, int idx)
+{
+	struct vbsp_phyjob_s *job = (struct vbsp_phyjob_s*)ctx + idx;
+	const struct vbsp_phypieces_s *pc = &job->pieces[job->piece];
+	struct bihtransform_s *trn = &job->sp->transform;
+	if (!worker)
+		VBSP_LoadingPump();
+	job->ok = VBSP_PhyBrushes(job->mod, job->sp, &pc->old, &trn->phybrushes, &trn->numphybrushes, job->lock);
+	job->fixok = pc->wrapped && pc->fix.numledges && VBSP_PhyBrushes(job->mod, job->sp, &pc->fix, &trn->phyfixbrushes, &trn->numphyfixbrushes, job->lock);
+}
+static void VBSP_PhyJobs(struct vbsp_phyjob_s *jobs, size_t count)
+{
+	size_t i;
+	void *lock = (parallelfuncs && threadfuncs && count > 1) ? threadfuncs->CreateMutex() : NULL;
+	for (i = 0; i < count; i++)
+		jobs[i].lock = lock;
+	if (lock)
+	{
+		parallelfuncs->For(VBSP_PhyJob, jobs, count);
+		threadfuncs->DestroyMutex(lock);
+	}
+	else for (i = 0; i < count; i++)
+		VBSP_PhyJob(jobs, 0, i);
+	for (i = 0; i < count; i++)
+	{
+		if (jobs[i].ok)
+			vbsp_stat_phyprops++;
+		else
+			vbsp_stat_phyrefused++;
+		if (jobs[i].fixok)
+			vbsp_stat_phyfixprops++;
+		else if (jobs[i].pieces[jobs[i].piece].wrapped)
+			vbsp_stat_phyfixrefused++;	//Patch 888: refused or unusable leaves 0 brushes, and mover 9 traces the model's phyfixed tree
+	}
 }
 
 /*
@@ -1580,7 +1644,7 @@ static void VBSP_VPhysAlt(model_t *sub, const qbyte *solid, size_t len)
 		twin->type = sub->type;
 		twin->loadstate = MLS_LOADED;
 		ClearBounds(twin->mins, twin->maxs);	//sub's are still the world's here (*mod = *wmod)
-		if (VBSP_PhyBrushesT(twin, &trn, &pc, VBSP_VPHYS_MARGIN, cont, &brushes, &nb) &&
+		if (VBSP_PhyBrushesT(twin, &trn, &pc, VBSP_VPHYS_MARGIN, cont, &brushes, &nb, NULL) &&
 			(leafs = plugfuncs->Malloc(sizeof(*leafs)*nb)))
 		{
 			for (i = 0; i < nb; i++)
@@ -1647,7 +1711,7 @@ void VBSP_MDLVPhysAlt(model_t *mod)
 		twin->type = mod->type;
 		twin->loadstate = MLS_LOADED;
 		ClearBounds(twin->mins, twin->maxs);
-		if (VBSP_PhyBrushesT(twin, &trn, &pc, 0, cont, &brushes, &nb) &&
+		if (VBSP_PhyBrushesT(twin, &trn, &pc, 0, cont, &brushes, &nb, NULL) &&
 			(leafs = plugfuncs->Malloc(sizeof(*leafs)*nb)))
 		{
 			for (i = 0; i < nb; i++)
@@ -9812,6 +9876,8 @@ static void VBSP_BuildBIHMain(void *ctx, void *unusedp, size_t unuseda, size_t u
 	size_t phyprobes = 0;
 	struct vbsp_phypieces_s *phypiece = NULL;	//FTESurf Patch 764
 	size_t phypieces = 0;
+	struct vbsp_phyjob_s *phyjob = NULL;	//FTESurf Patch 2722
+	size_t phyjobs = 0;
 	struct vbsp_scaledhull_s *scaledhull = NULL;	//FTESurf Patch 2150, sized as phyprobe is
 	struct vbsp_woundhull_s *woundhull = NULL;
 	size_t scaledhulls = 0, woundhulls = 0;
@@ -9985,6 +10051,7 @@ static void VBSP_BuildBIHMain(void *ctx, void *unusedp, size_t unuseda, size_t u
 	phyprobe = prv->numstaticprops ? plugfuncs->Malloc(sizeof(*phyprobe)*prv->numstaticprops) : NULL;
 	phypieces = 0;	//FTESurf Patch 764, sized as phyprobe is
 	phypiece = prv->numstaticprops ? plugfuncs->Malloc(sizeof(*phypiece)*prv->numstaticprops) : NULL;
+	phyjob = phypiece ? plugfuncs->Malloc(sizeof(*phyjob)*prv->numstaticprops) : NULL;
 	//FTESurf Patch 2150: scaled hulls only on an exe that traces BIH_MODELSCALED, and only for .phy hulls (mode 1;
 	//2 and 3 are global overrides that never read the .phy's pieces)
 	if (vbsp_tail2150 && hl2_propcollision->ival == 1 && phypiece)
@@ -10171,21 +10238,18 @@ static void VBSP_BuildBIHMain(void *ctx, void *unusedp, size_t unuseda, size_t u
 		prv->staticprops[i].transform.phyfixbrushes = NULL;	//Patch 888
 		prv->staticprops[i].transform.numphyfixbrushes = 0;
 		prv->staticprops[i].transform.phyfix = false;
-		if (hl2_propcollision->ival == 1 && phypiece)
+		if (hl2_propcollision->ival == 1 && phypiece && phyjob)
 		{
 			struct vbsp_phypieces_s *pc = VBSP_PhyPieces(phypiece, &phypieces, l->data.mesh.model);
 			struct bihtransform_s *trn = &prv->staticprops[i].transform;
-			if (pc->ok && VBSP_PhyBrushes(mod, &prv->staticprops[i], &pc->old, &trn->phybrushes, &trn->numphybrushes))
-				vbsp_stat_phyprops++;
-			else if (pc->ok)
-				vbsp_stat_phyrefused++;
-			if (pc->ok && pc->wrapped)
-			{	//Patch 888: refused or unusable leaves 0 brushes, and mover 9 traces the model's phyfixed tree
-				trn->phyfix = true;
-				if (pc->fix.numledges && VBSP_PhyBrushes(mod, &prv->staticprops[i], &pc->fix, &trn->phyfixbrushes, &trn->numphyfixbrushes))
-					vbsp_stat_phyfixprops++;
-				else
-					vbsp_stat_phyfixrefused++;
+			if (pc->ok)
+			{	//FTESurf Patch 2722: built together after this loop
+				struct vbsp_phyjob_s *job = &phyjob[phyjobs++];
+				job->mod = mod;
+				job->sp = &prv->staticprops[i];
+				job->pieces = phypiece;
+				job->piece = pc - phypiece;
+				trn->phyfix = pc->wrapped;	//Patch 888
 			}
 			if (scaledhull)
 			{	//FTESurf Patch 2150: a prop placed at a scale also gets that scale's hull (a solid-6 prop asks for its .phy)
@@ -10208,12 +10272,12 @@ static void VBSP_BuildBIHMain(void *ctx, void *unusedp, size_t unuseda, size_t u
 						memcpy(st->axis, trn->axis, sizeof(st->axis));
 						VectorCopy(trn->origin, st->origin);
 						//the scale-1 pieces' statistics count these too: VBSP_PhyBrushesT adds to vbsp_stat_phypieces either way
-						VBSP_PhyBrushesT(mod, st, &h->old, 0, NULL, &st->phybrushes, &st->numphybrushes);
+						VBSP_PhyBrushesT(mod, st, &h->old, 0, NULL, &st->phybrushes, &st->numphybrushes, NULL);
 						if (pc->wrapped)
 						{
 							st->phyfix = true;
 							if (h->fix.numledges)
-								VBSP_PhyBrushesT(mod, st, &h->fix, 0, NULL, &st->phyfixbrushes, &st->numphyfixbrushes);
+								VBSP_PhyBrushesT(mod, st, &h->fix, 0, NULL, &st->phyfixbrushes, &st->numphyfixbrushes, NULL);
 						}
 						l->type = BIH_MODELSCALED;
 						sl->type = BIH_MODEL;
@@ -10264,6 +10328,8 @@ static void VBSP_BuildBIHMain(void *ctx, void *unusedp, size_t unuseda, size_t u
 		l->maxs[2] = prv->staticprops[i].ent.origin[2] + l->data.mesh.model->radius;
 		l++;
 	}
+	VBSP_PhyJobs(phyjob, phyjobs);	//FTESurf Patch 2722
+	plugfuncs->Free(phyjob);
 
 	modfuncs->BIH_Build(mod, bihleaf, l-bihleaf);
 	if (vbsp_tail2150)
@@ -12265,6 +12331,29 @@ static qboolean VBSP_PropCandidate(model_t *mod, struct staticprop_s *sent, size
 	return !(dist > fabs(r) + margin + 1);
 }
 
+//Patch 1096, below; also before the workers ask whether a prop has a bake (Patch 2719)
+static void VBSP_PropCheckBake(vbspinfo_t *prv, struct staticprop_s *sent, entity_t *src)
+{
+	if (sent->hasbaked && !sent->vhvchecked && src->model &&
+		src->model->loadstate == MLS_LOADED && src->model->meshinfo &&
+		(src->model->engineflags & MDLF_SOURCEPITCH))	//Mod_LoadHL2Model's: its galiasinfo_t has the fields
+	{
+		const galiasinfo_t *g = (const galiasinfo_t*)src->model->meshinfo;
+		sent->vhvchecked = true;
+		if (g->haschecksum && g->mdlchecksum != sent->vhvchecksum)
+		{
+			sent->hasbaked = false;
+			sent->vhvforeign = true;
+			if (sent->vcraw)
+				plugfuncs->Free(sent->vcraw);
+			sent->vcraw = NULL;
+			sent->vcrawverts = 0;
+			sent->vcgain = 1;
+			prv->lit_foreign++;
+		}
+	}
+}
+
 //FTESurf Patch 1364: one static prop's exact lighting solve (was inline in VBSP_PrepareFrame's prop loop).
 static void VBSP_PropSolveLight(model_t *mod, vbspinfo_t *prv, struct staticprop_s *sent, entity_t *src, refdef_t *r_refdef)
 {
@@ -12302,24 +12391,7 @@ static void VBSP_PropSolveLight(model_t *mod, vbspinfo_t *prv, struct staticprop
 	different colours and stripes.  Dropped here, once, the first frame
 	the model is loaded -- the prop then lights like an unbaked one.
 	*/
-	if (sent->hasbaked && !sent->vhvchecked && src->model &&
-		src->model->loadstate == MLS_LOADED && src->model->meshinfo &&
-		(src->model->engineflags & MDLF_SOURCEPITCH))	//Mod_LoadHL2Model's: its galiasinfo_t has the fields
-	{
-		const galiasinfo_t *g = (const galiasinfo_t*)src->model->meshinfo;
-		sent->vhvchecked = true;
-		if (g->haschecksum && g->mdlchecksum != sent->vhvchecksum)
-		{
-			sent->hasbaked = false;
-			sent->vhvforeign = true;
-			if (sent->vcraw)
-				plugfuncs->Free(sent->vcraw);
-			sent->vcraw = NULL;
-			sent->vcrawverts = 0;
-			sent->vcgain = 1;
-			prv->lit_foreign++;
-		}
-	}
+	VBSP_PropCheckBake(prv, sent, src);
 
 	VBSP_PropSamplePoint(mod, sent, sample);
 
@@ -12490,7 +12562,7 @@ frame: every prop model is requested and waited for (as VBSP_BuildVisualBIH does
 every prop is solved, within hl2_lt_prewarm ms.  A later lighting change re-solves lazily, as before.
 */
 static cvar_t *hl2_lt_prewarm;
-static struct {int solved, left, waiting, props, unlit; double ms, waitms; unsigned int lazy; double lazyms;} vbsp_lightwarm;
+static struct {int solved, left, waiting, props, unlit; double ms, waitms, tracems; unsigned int lazy; double lazyms;} vbsp_lightwarm;
 /*FTESurf Patch 2232: once the props are lit, name each distinct way they will be drawn to the engine (FTESurfMapReady/1):
   model, skin and body, with and without baked per-vertex light, and as an instanced run where the model is placed more
   than once, so those shader permutations compile now and not at first sight mid-run.*/
@@ -12544,10 +12616,125 @@ static void VBSP_PropPredict(vbspinfo_t *prv)
 	Con_DPrintf("hl2_lt_prewarm: %i prop forms named for shader warm-up\n", sent);
 }
 
+/*FTESurf Patch 2719: which world lights reach each prop, traced on every core before the solve above it adds them up on
+  this thread, light by light in the lump's order: the sums are the same bits. NULL: one core, nothing to trace, or
+  hl2_lt_workers 0. A prop not reached by `until` is traced by its own solve, as before.*/
+static cvar_t *hl2_lt_workers;
+struct vbsp_propseen_s
+{
+	qboolean want, done;
+	vec3_t point;
+	unsigned int count, *light;	//indices into prv->worldlights, ascending
+};
+static float VBSP_WorldLightRatio(const struct vworldlight_s *wl, const vec3_t point, vec3_t dir);
+static qboolean VBSP_WorldLightVisible(model_t *mod, const vec3_t point, const struct vworldlight_s *wl);
+typedef struct
+{
+	model_t *mod;
+	vbspinfo_t *prv;
+	struct vbsp_propseen_s *seen;
+	double until;
+	pvsbuffer_t pvs[PARALLEL_MAX];
+	int pvscluster[PARALLEL_MAX];
+	unsigned int *list[PARALLEL_MAX];
+} vbsp_proptrace_t;
+static void QDECL VBSP_PropTraceJob(void *arg, int worker, int idx)
+{
+	vbsp_proptrace_t *t = arg;
+	model_t *mod = t->mod;
+	vbspinfo_t *prv = t->prv;
+	const struct staticprop_s *sent = &prv->staticprops[idx];
+	struct vbsp_propseen_s *seen = &t->seen[idx];
+	int leafnum, cluster;
+	unsigned int i, n = 0;
+	const qbyte *vis;
+	if (!seen->want || plugfuncs->GetSeconds() >= t->until)
+		return;
+	VBSP_PropSamplePoint(mod, sent, seen->point);
+	leafnum = VBSP_PointLeafnum(mod, seen->point);
+	if (leafnum < 0 || leafnum >= mod->numleafs)
+		return;
+	cluster = mod->leafs[leafnum].cluster;
+	if (cluster < 0 || cluster >= mod->numclusters)
+		return;
+	if (!t->list[worker])
+	{
+		t->list[worker] = malloc(sizeof(*t->list[worker]) * prv->numworldlights);
+		t->pvs[worker].buffer = malloc(mod->pvsbytes);	//its own, so VBSP_ClusterPVS has nothing to grow
+		t->pvs[worker].buffersize = mod->pvsbytes;
+		t->pvscluster[worker] = -2;
+	}
+	if (!t->list[worker] || !t->pvs[worker].buffer)
+		return;
+	if (t->pvscluster[worker] != cluster)
+	{
+		VBSP_ClusterPVS(mod, cluster, &t->pvs[worker], PVM_REPLACE);
+		t->pvscluster[worker] = cluster;
+	}
+	vis = t->pvs[worker].buffer;
+	for (i = 0; i < prv->numworldlights; i++)
+	{	//the loop of VBSP_AddWorldLightCube
+		const struct vworldlight_s *wl = &prv->worldlights[i];
+		vec3_t dir;
+		int c = wl->cluster;
+		if (c >= mod->numclusters || !(vis[c>>3] & (1<<(c&7))))
+			continue;
+		if (VBSP_WorldLightRatio(wl, seen->point, dir) <= 0)
+			continue;
+		if (VBSP_WorldLightVisible(mod, seen->point, wl))
+			t->list[worker][n++] = i;
+	}
+	seen->light = malloc(sizeof(*seen->light) * (n ? n : 1));
+	if (!seen->light)
+		return;
+	memcpy(seen->light, t->list[worker], sizeof(*seen->light) * n);
+	seen->count = n;
+	seen->done = true;
+}
+static struct vbsp_propseen_s *VBSP_PropTraceLights(model_t *mod, vbspinfo_t *prv, double until)
+{
+	vbsp_proptrace_t t;
+	int i, wanted = 0;
+	if (!parallelfuncs || !hl2_lt_workers->ival || !prv->numstaticprops || !prv->numworldlights || !prv->worldlights || !prv->leaflight ||
+		!hl2_lt_worldlight || !hl2_lt_worldlight->ival || !hl2_lt_occlusion || !hl2_lt_occlusion->ival ||
+		!prv->wl_trace_model || mod->loadstate != MLS_LOADED)
+		return NULL;
+	memset(&t, 0, sizeof(t));
+	t.mod = mod;
+	t.prv = prv;
+	t.until = until;
+	t.seen = calloc(prv->numstaticprops, sizeof(*t.seen));
+	if (!t.seen)
+		return NULL;
+	for (i = 0; i < prv->numstaticprops; i++)
+	{
+		struct staticprop_s *sent = &prv->staticprops[i];
+		entity_t *src = &sent->ent;
+		if (src->light_known || !src->model || src->model->loadstate != MLS_LOADED)
+			continue;
+		VBSP_PropCheckBake(prv, sent, src);
+		//a prop with VRAD's own bake only takes these into its cube under hl2_cubelight (VBSP_LightPointCube)
+		if (sent->hasbaked && !(hl2_cubelight && hl2_cubelight->ival))
+			continue;
+		t.seen[i].want = true;
+		wanted++;
+	}
+	if (wanted)
+		parallelfuncs->For(VBSP_PropTraceJob, &t, prv->numstaticprops);
+	for (i = 0; i < PARALLEL_MAX; i++)
+	{
+		free(t.list[i]);
+		free(t.pvs[i].buffer);
+	}
+	return t.seen;
+}
+
 static void VBSP_PropLightWarm(model_t *mod, vbspinfo_t *prv, refdef_t *r_refdef)
 {
 	double t0, tw = plugfuncs->GetSeconds(), limit = hl2_lt_prewarm->value / 1000.0;
 	int i, unlit = 0;
+	unsigned int sum = 2166136261u;
+	struct vbsp_propseen_s *seen;
 	vbsp_lightwarm.solved = vbsp_lightwarm.left = vbsp_lightwarm.waiting = 0;
 	//request every model first so they load in parallel, then wait: props are solved in this one frame,
 	//not in whichever later frame each model arrives (where every copy would be solved at once)
@@ -12566,6 +12753,8 @@ static void VBSP_PropLightWarm(model_t *mod, vbspinfo_t *prv, refdef_t *r_refdef
 	}
 	t0 = plugfuncs->GetSeconds();	//the budget is for solving, not for the wait
 	vbsp_lightwarm.waitms = (t0 - tw) * 1000;
+	seen = VBSP_PropTraceLights(mod, prv, t0 + limit*0.75);	//time left for the props it does not reach
+	vbsp_lightwarm.tracems = (plugfuncs->GetSeconds() - t0) * 1000;
 	for (i = 0; i < prv->numstaticprops; i++)
 	{
 		struct staticprop_s *sent = &prv->staticprops[i];
@@ -12580,22 +12769,43 @@ static void VBSP_PropLightWarm(model_t *mod, vbspinfo_t *prv, refdef_t *r_refdef
 			vbsp_lightwarm.waiting++;
 			continue;
 		}
-		if (plugfuncs->GetSeconds() - t0 >= limit)
-		{
+		if (!(seen && seen[i].done) && plugfuncs->GetSeconds() - t0 >= limit)
+		{	//what has its rays costs next to nothing more
 			vbsp_lightwarm.left++;
 			continue;
 		}
+		prv->wl_seen = seen && seen[i].done ? &seen[i] : NULL;
 		VBSP_PropSolveLight(mod, prv, sent, src, r_refdef);
+		prv->wl_seen = NULL;
 		vbsp_lightwarm.solved++;
 		unlit--;
+	}
+	if (seen)
+	{
+		for (i = 0; i < prv->numstaticprops; i++)
+			free(seen[i].light);
+		free(seen);
 	}
 	vbsp_lightwarm.ms = (plugfuncs->GetSeconds() - t0) * 1000;
 	vbsp_lightwarm.props = (int)prv->numstaticprops;
 	vbsp_lightwarm.unlit = unlit;
 	prv->lightwarm_done = true;	//once per load; what is left (over budget, never loaded) lights lazily
 	VBSP_PropPredict(prv);
-	Con_DPrintf("hl2_lt_prewarm: %i props solved in %.1f ms, %i over budget, %i waiting for their model\n",
-			vbsp_lightwarm.solved, vbsp_lightwarm.ms, vbsp_lightwarm.left, vbsp_lightwarm.waiting);
+	for (i = 0; i < prv->numstaticprops; i++)
+	{	//FNV-1a of every prop's light, to compare hl2_lt_workers 0 and 1 by
+		const entity_t *e = &prv->staticprops[i].ent;
+		const float *f[4] = {e->light_avg, e->light_range, e->light_dir, e->light_cube[0]};
+		int k, j;
+		for (k = 0; k < 4; k++)
+			for (j = 0; j < (k == 3 ? 18 : 3); j++)
+			{
+				unsigned int bits;
+				memcpy(&bits, &f[k][j], sizeof(bits));
+				sum = (sum ^ bits) * 16777619u;
+			}
+	}
+	Con_DPrintf("hl2_lt_prewarm: %i props solved in %.1f ms (light rays %.1f, sum %08x), %i over budget, %i waiting for their model\n",
+			vbsp_lightwarm.solved, vbsp_lightwarm.ms, vbsp_lightwarm.tracems, sum, vbsp_lightwarm.left, vbsp_lightwarm.waiting);
 }
 static void VBSP_PropLightWarmInfo_f(void)
 {
@@ -14932,6 +15142,17 @@ static void VBSP_AddWorldLightCube (model_t *mod, const vec3_t point, vec3_t cub
 		return;
 	if (prv->wl_suppress && !ignoresuppress)
 		return;
+	if (prv->wl_seen && prv->wl_exact && !report && VectorEquals(point, prv->wl_seen->point))
+	{	//FTESurf Patch 2719: traced already
+		for (i = 0; i < prv->wl_seen->count; i++)
+		{
+			const struct vworldlight_s *wl = &prv->worldlights[prv->wl_seen->light[i]];
+			vec3_t dir;
+			float ratio = VBSP_WorldLightRatio(wl, point, dir);
+			VBSP_AddLightToCube(cube, wl, dir, ratio);
+		}
+		return;
+	}
 
 	leafnum = VBSP_PointLeafnum(mod, point);
 	if (leafnum < 0 || leafnum >= mod->numleafs)
@@ -16081,11 +16302,33 @@ deliberately NOT retired when drawing, even though the loader picks one: it pick
 FALLS BACK LDR->HDR the way VBSP_LoadLeafLight does, which is the exact three-way this rule was
 written around, so "the map is HDR" does not make the LDR half dead.
 */
+typedef struct
+{
+	size_t lump, insize, outsize;
+	const qbyte *in;	//Source's 17-byte header, then the stream
+	qbyte *out;
+	int res;
+	qboolean failed;
+} vbsp_lzmajob_t;
+static int QDECL VBSP_LzmaJobOrder(const void *a, const void *b)
+{
+	const vbsp_lzmajob_t *x = a, *y = b;
+	return (x->insize < y->insize) - (x->insize > y->insize);
+}
+static void QDECL VBSP_LzmaJob(void *ctx, int worker, int idx)
+{
+	vbsp_lzmajob_t *job = (vbsp_lzmajob_t*)ctx + idx;
+	SizeT destLen = job->outsize, srcLen = job->insize;
+	ELzmaStatus status;
+	job->res = LzmaDecode(job->out, &destLen, job->in + 17, &srcLen, job->in + 12, 5, LZMA_FINISH_END, &status, &vbsp_lzma_alloc);
+	job->failed = job->res != SZ_OK || destLen != job->outsize;
+}
 static qbyte *VBSP_DecompressLumps(model_t *mod, qbyte *mod_base, size_t filelen, dvbspheader_t *header, const qboolean *skiplump, size_t *outsize)
 {
 	size_t i, extra = 0, tail, saved = 0;
-	int anycompressed = 0, numskipped = 0;
+	int anycompressed = 0, numskipped = 0, numjobs, j;
 	qbyte *newbase;
+	vbsp_lzmajob_t jobs[HL2_MAXLUMPS];
 
 	for (i = 0; i < HL2_MAXLUMPS; i++)
 	{
@@ -16119,14 +16362,12 @@ static qbyte *VBSP_DecompressLumps(model_t *mod, qbyte *mod_base, size_t filelen
 	newbase = plugfuncs->GMalloc(&mod->memgroup, filelen + extra);
 	memcpy(newbase, mod_base, filelen);
 	tail = filelen;
+	numjobs = 0;
 	for (i = 0; i < HL2_MAXLUMPS; i++)
 	{
 		vlump_t *l = &header->lumps[i];
 		qbyte *d;
 		unsigned int actual, lzmasize;
-		SizeT destLen, srcLen;
-		ELzmaStatus status;
-		SRes res;
 		if (l->filelen < 17 || (size_t)l->fileofs + l->filelen > filelen)
 			continue;
 		if (skiplump && skiplump[i])
@@ -16142,17 +16383,28 @@ static qbyte *VBSP_DecompressLumps(model_t *mod, qbyte *mod_base, size_t filelen
 			Con_Printf(CON_ERROR "VBSP: lump %i LZMA stream overruns lump in %s\n", (int)i, mod->name);
 			return NULL;
 		}
-		destLen = actual;
-		srcLen  = lzmasize;
-		res = LzmaDecode(newbase + tail, &destLen, d + 17, &srcLen, d + 12, 5, LZMA_FINISH_END, &status, &vbsp_lzma_alloc);
-		if (res != SZ_OK || destLen != actual)
-		{
-			Con_Printf(CON_ERROR "VBSP: lump %i LZMA decode failed (%i) in %s\n", (int)i, (int)res, mod->name);
-			return NULL;
-		}
+		jobs[numjobs].lump = i;
+		jobs[numjobs].in = d;
+		jobs[numjobs].insize = lzmasize;
+		jobs[numjobs].out = newbase + tail;
+		jobs[numjobs].outsize = actual;
+		numjobs++;
 		l->fileofs = tail;	//point this lump at its decompressed copy in the tail
 		l->filelen = actual;
 		tail += actual;
+	}
+	//FTESurf Patch 2719: each lump is a stream of its own, so they decode side by side, the longest first
+	qsort(jobs, numjobs, sizeof(*jobs), VBSP_LzmaJobOrder);
+	if (parallelfuncs)
+		parallelfuncs->For(VBSP_LzmaJob, jobs, numjobs);
+	else for (j = 0; j < numjobs; j++)
+		VBSP_LzmaJob(jobs, 0, j);
+	for (j = 0; j < numjobs; j++)
+	{
+		if (!jobs[j].failed)
+			continue;
+		Con_Printf(CON_ERROR "VBSP: lump %i LZMA decode failed (%i) in %s\n", (int)jobs[j].lump, jobs[j].res, mod->name);
+		return NULL;
 	}
 	*outsize = filelen + extra;
 	return newbase;
@@ -17315,6 +17567,7 @@ qboolean VBSP_Init(void)
 	if (modfuncs && modfuncs->version != MODPLUGFUNCS_VERSION)
 		modfuncs = NULL;
 	threadfuncs = plugfuncs->GetEngineInterface(plugthreadfuncs_name, sizeof(*threadfuncs));
+	parallelfuncs = plugfuncs->GetEngineInterface(plugparallelfuncs_name, sizeof(*parallelfuncs));
 	loadingfuncs = plugfuncs->GetEngineInterface(plugloadingfuncs_name, sizeof(*loadingfuncs));
 	mapmaterials = plugfuncs->GetEngineInterface(plugmapmaterials_name, sizeof(*mapmaterials));
 	mapreadyfuncs = plugfuncs->GetEngineInterface(plugmapreadyfuncs_name, sizeof(*mapreadyfuncs));
@@ -17789,6 +18042,7 @@ qboolean VBSP_Init(void)
 		//"=1" on the cvardf line is only the fallback for a build where this
 		//plugin never loaded, which is a build with no vertexlit.glsl either.
 		hl2_lt_fold = cvarfuncs->GetNVFDG("hl2_lt_fold", "1", 0, "How the leaf ambient cube is folded into the shader's two lighting slots, for static props with no .vhv bake.\n0: the legacy fold -- the flat base is the mean PLUS the deviation toward the light, so a face turned away from every light still receives the bright-side level. Measured 13.6x too bright on tensor2's worst face. This is the falsifier and is bit-for-bit the pre-304 behaviour.\n1: default. The flat base is the level on the face turned AWAY from the dominant direction, the directional half is the difference to the face turned toward it, and vertexlit.glsl ramps between them with a HALF-lambert, as Source does on models. Mean error over a uniform sphere of normals falls from 1.037 to 0.283 stops on tensor2, and from 0.463 to 0.230 over 200 real leaf cubes.\n0/1 ONLY -- the value is compiled into the shader as a preprocessor constant, and a fraction would emit a float literal into an #if.", MAPOPTIONS);
+		hl2_lt_workers = cvarfuncs->GetNVFDG("hl2_lt_workers", "1", 0, "Trace the map's lights to its props on every core at map start. 0: on one.", "");
 		hl2_lt_prewarm = cvarfuncs->GetNVFDG("hl2_lt_prewarm", "3000", 0, "Milliseconds spent on prop lighting at map start so props do not hitch later. 0 off.", "");
 		cmdfuncs->AddCommand("hl2_lt_prewarm_info", VBSP_PropLightWarmInfo_f, "FTESurf Patch 1364: what the last hl2_lt_prewarm pass solved.");
 		hl2_lt_reusecube = cvarfuncs->GetNVFDG("hl2_lt_reusecube", "1", 0, "Reuse the exact unbaked static-prop lighting cube instead of tracing it twice. 0 keeps the original two queries. Dynamic/approximate, baked and other lighting functions retain their original paths.", "");

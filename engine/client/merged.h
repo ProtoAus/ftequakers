@@ -211,6 +211,7 @@ enum mlverbosity_e
 
 extern struct model_s *mod_known; //for evil people that want to do evil indexing.
 const char *Mod_GetEntitiesString(struct model_s *mod);
+extern unsigned int mod_entitiesgen;
 void Mod_SetEntitiesStringLen(struct model_s *mod, const char *str, size_t strsize);
 void Mod_SetEntitiesString(struct model_s *mod, const char *str, qboolean docopy);
 qboolean Mod_LoadEntitiesBlob(struct model_s *mod, const char *entdata, size_t entdatasize);	//initial read, with .ent file replacement etc
