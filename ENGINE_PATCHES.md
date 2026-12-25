@@ -1,5 +1,14 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2713 — Binding on a Steam Deck, and settings kept when Steam stops the game (client engine, menu QC, launcher)
+
+**Problem.** A Steam Deck player could not bind buttons on 0.2.10 and 0.2.11. Three causes. (1) Steam's layout decides whether a button arrives as a gamepad button or as a key; Settings, Controller refused keys and Settings, Key bindings refused buttons. (2) A bind made in Settings was written at the next map change or a normal quit only. Their log ends 4 of 7 Game Mode sessions with SIGINT, which is Steam's Exit game: the client treated it as a crash and called exit(1), so the binds were gone at the next start. SIGTERM and SIGHUP killed it with the same loss. (3) WOS-Launcher started without a terminal and with no saved update permission exited 1 with a message nobody sees (ftesurf.sh handles this itself and is what the player used).
+The same log shows a R5G6B5 swapchain every time: at the default `vid_bpp 0` a 24-bit format weighed 11 and a 16-bit one 16, and Mesa's Wayland surfaces, which gamescope's Vulkan layer uses, offer both.
+
+**Change.** SIGINT, SIGTERM and SIGHUP set a flag and the main loop quits as the console does (the server has since Patch 2164). A repeat 3 s later or more means the loop is stuck: SIGINT then prints its backtrace as before, the others exit. nohup keeps SIGHUP ignored. `vid_bpp 0` weighs as 24. Either bind page binds whatever arrives; one of the other kind is added to the row, never put in the slot's place, and from then on both pages list keys and buttons (mset_key_all, this session). Each bind runs `cfg_save` at once unless `cfg_save_auto` is 0. The Controller page has a Last press row with the name and kind of the last press. The launcher starts an installed game when it cannot ask, checks nothing and leaves permission unset; `--no-launch`, `--verify`, `--dry-run` and a folder with no game still refuse.
+
+**Verified.** gamescope (X11), 0.2.11 against this build, `cfg_save_auto 1` as shipped. A bind made in Settings, then SIGINT in the menu, SIGINT in a map, SIGTERM or SIGKILL: lost on 0.2.11, kept here (0.35 s to quit); a normal quit keeps it on both. `sensitivity`, which only the clean quit writes, after SIGINT or SIGTERM: lost, kept. SIGINT and SIGTERM 0.05 s apart during a map load: one clean quit, rc 0. Mesa's lavapipe on Wayland, vid_bpp 0: RGB565 buffers on 0.2.11, XRGB8888 here. Bind pages: 0 of 8 and 0 of 16 presses of the other kind on 0.2.11, 6 of 6 and 10 of 10 here, and as many of the page's own kind; Esc cancels, a click beside the slot cancels, on it is Mouse 1. Launcher, no terminal: exit 1 before, in a map after 8.8 s here. Simulated pads throughout; no real Deck.
+
 ## Patch 2712 — The scope slows the mouse (client engine, client and menu QC)
 
 **Problem.** The Scout's zoom changed the field of view and left the mouse alone, so the same hand movement crossed the narrow view 2.25 or 6 times faster.

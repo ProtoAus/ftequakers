@@ -1023,7 +1023,7 @@ static qboolean VK_CreateSwapChain(void)
 			case VK_FORMAT_B8G8R8A8_UNORM:
 			case VK_FORMAT_R8G8B8A8_UNORM:
 			case VK_FORMAT_A8B8G8R8_UNORM_PACK32:
-				priority = ((vid_bpp.ival>=24)?24:11)+BOOST_UNORM;
+				priority = ((vid_bpp.ival>=24||!vid_bpp.ival)?24:11)+BOOST_UNORM;	//FTESurf Patch 2713: unset is 24 bit; at 11 a 16 bit format (16 below) won on Mesa under gamescope
 				break;
 			case VK_FORMAT_B8G8R8A8_SNORM:
 			case VK_FORMAT_R8G8B8A8_SNORM:
@@ -1033,7 +1033,7 @@ static qboolean VK_CreateSwapChain(void)
 			case VK_FORMAT_B8G8R8A8_SRGB:
 			case VK_FORMAT_R8G8B8A8_SRGB:
 			case VK_FORMAT_A8B8G8R8_SRGB_PACK32:
-				priority = ((vid_bpp.ival>=24)?24:11)+BOOST_SRGB;
+				priority = ((vid_bpp.ival>=24||!vid_bpp.ival)?24:11)+BOOST_SRGB;
 				vk.srgbcapable = true;
 				break;
 			case VK_FORMAT_A2B10G10R10_UNORM_PACK32:

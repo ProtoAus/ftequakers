@@ -1489,6 +1489,38 @@ static void Friendly_Crash_Handler(int sig, siginfo_t *info, void *vcontext)
 	exit(1);
 }
 #endif
+
+/*FTESurf Patch 2713: Steam's Exit game stops us with SIGINT, a session's end with SIGTERM or SIGHUP. SIGINT was
+  a crash (exit(1)) and the others killed us, so binds and settings changed since the last map were never written.
+  The main loop now quits as the console `quit` does, like the server (Patch 2164). A repeat 3 s later means that
+  loop is stuck: SIGINT then prints the backtrace it always did. Sooner repeats are one stop sent twice.*/
+static volatile sig_atomic_t sys_quitsignal;
+static volatile time_t sys_quitsince;
+static void Sys_QuitSignal(int sig, siginfo_t *info, void *vcontext)
+{
+	time_t now = time(NULL);
+	if (!sys_quitsignal)
+	{
+		sys_quitsince = now;
+		sys_quitsignal = sig;
+	}
+	else if (now - sys_quitsince >= 3)
+	{
+#if defined(__linux__) && defined(__GLIBC__)
+		if (sig == SIGINT && !COM_CheckParm("-nodumpstack"))
+			Friendly_Crash_Handler(sig, info, vcontext);
+#endif
+		_exit(1);
+	}
+}
+static void Sys_CheckQuitSignal(void)
+{
+	if (sys_quitsignal)
+	{
+		Con_Printf("signal %i: quitting\n", (int)sys_quitsignal);
+		Sys_Quit();
+	}
+}
 // =======================================================================
 // Sleeps for microseconds
 // =======================================================================
@@ -1828,9 +1860,18 @@ int main (int c, const char **v)
 		sigaction(SIGILL, &act, NULL);
 		sigaction(SIGSEGV, &act, NULL);
 		sigaction(SIGBUS, &act, NULL);
-		sigaction(SIGINT, &act, NULL);
 	}
 #endif
+	{	//no SA_RESTART: the signal also cuts the frame's sleep short
+		struct sigaction act, was;
+		memset(&act, 0, sizeof(act));
+		act.sa_sigaction = Sys_QuitSignal;
+		act.sa_flags = SA_SIGINFO;
+		sigaction(SIGINT, &act, NULL);
+		sigaction(SIGTERM, &act, NULL);
+		if (!sigaction(SIGHUP, NULL, &was) && was.sa_handler != SIG_IGN)	//nohup
+			sigaction(SIGHUP, &act, NULL);
+	}
 
 	if (COM_CheckParm("-qcdebug"))
 	{
@@ -1955,6 +1996,7 @@ int main (int c, const char **v)
 		{
 			if (!isDedicated)
 				Sys_Error("Dedicated was cleared");
+			Sys_CheckQuitSignal();
 			NET_Sleep(delay, false);
 			delay = SV_Frame();
 		}
@@ -1978,6 +2020,8 @@ int main (int c, const char **v)
 		}
 #endif
 #endif
+
+		Sys_CheckQuitSignal();	//P2713
 
 // find time spent rendering last frame
 		newtime = Sys_DoubleTime ();
