@@ -20,7 +20,7 @@ You don't need a copy of another game. You can use either effect independently. 
 
 ## Native Linux setup
 
-**For a fast RTX card, try DLAA first.** It keeps the scene at native resolution. If you need more frames, try Quality instead. Neither is DLSS 5 Neural Rendering.
+**For a fast RTX card, try Render scale 1x first.** It keeps the scene at full resolution and only smooths edges. If you need more frames, lower it to 0.67x. Neither is DLSS 5 Neural Rendering.
 
 1. Close World of Surf. Use a current NVIDIA driver, Vulkan and the native Linux game (0.2.7 or newer). On CachyOS you need `python`, `gcc`, `bash` and `curl`. The helper does not install system packages.
 2. [Save setup-linux.py](https://raw.githubusercontent.com/ProtoAus/ftequakers/main/tools/dlss/setup-linux.py) to Downloads. You can [inspect the code](setup-linux.py) first. Run it from a terminal **without sudo**:
@@ -30,7 +30,7 @@ You don't need a copy of another game. You can use either effect independently. 
    ```
 
 3. Select the folder containing `ftesurf64` (no `.exe`) and confirm. You can also pass the folder as an argument. If you run from inside the game folder, it selects that folder. The helper downloads the NVIDIA runtime (57 MiB) plus about 3 MiB of build inputs, checks pinned SHA-256 hashes and builds only the companion. It does not change graphics settings.
-4. Launch the game on Vulkan. In **Settings → Graphics**, set **Anti-aliasing** to **Off** and **DLSS** to **DLAA** or **Quality**. Apply any requested video restart. In a map, look for `[DLSS SR] DLAA` or `[DLSS SR] Quality` with render sizes in the console. Newer builds also show **Active**; 0.2.7 has no status command.
+4. Launch the game on Vulkan. In **Settings → Graphics**, set **NVIDIA DLSS** to **On** and pick a **Render scale**: lower for more FPS, 1x for smooth edges only. 0.2.11 and older have named modes instead, and need **Anti-aliasing** set to **Off** by hand. In a map the row says **Active** or why not, and the console prints a `[DLSS SR]` line with the render sizes.
 
 If you already downloaded the Linux runtime, add `--runtime ~/Downloads/libnvidia-ngx-dlss.so.310.9.16`. Use `--check` to check local files without downloading. This checks the companion against its local build receipt, not against an NVIDIA signature. The installer refuses different files. To undo a fresh install, close the game and remove only the files it added under `dlss/`: `fte-ngx-sr.so`, `fte-ngx-sr.so.sha256`, `libnvidia-ngx-dlss.so.310.9.16` and `LICENSE-DLSS.txt`.
 
@@ -116,11 +116,9 @@ You need an NVIDIA RTX card, the Vulkan renderer and `vid_multisample 0`.
    | `vk_dlss` | Mode |
    |---|---|
    | 0 | Off (the default) |
-   | 1 | Quality |
-   | 2 | DLAA: full size, anti-aliasing only |
-   | 3 | Balanced |
-   | 4 | Performance |
-   | 5 | Ultra Performance |
+   | 1 | On: the scene is drawn at `r_renderscale` and DLSS enlarges it to the window |
+
+   `r_renderscale` (**Render scale** in Settings) can be anything from 0.33 to 1. 1 is full size, so DLSS only smooths edges (DLAA). In 0.2.11 and older `vk_dlss` has fixed sizes instead: 1 Quality (0.67), 2 DLAA (1), 3 Balanced (0.58), 4 Performance (0.5), 5 Ultra Performance (0.33).
 
    The console prints a `[DLSS SR]` line with the input and output sizes, or the reason DLSS is not running.
 
