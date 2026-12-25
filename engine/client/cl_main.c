@@ -108,6 +108,8 @@ cvar_t	cl_splitscreen = CVARD("cl_splitscreen", "0", "Enables splitscreen suppor
 cvar_t	lookspring = CVARFD("lookspring","0", CVAR_ARCHIVE, "Recentre the camera when the mouse-look is released.");
 cvar_t	lookstrafe = CVARFD("lookstrafe","0", CVAR_ARCHIVE, "Mouselook enables mouse strafing.");
 cvar_t	sensitivity = CVARF("sensitivity","10", CVAR_ARCHIVE);
+//FTESurf Patch 2712: the client code reads it. Its description tells that code this engine journals the scale (in_generic.c).
+cvar_t	zoom_sensitivity_ratio = CVARFD("zoom_sensitivity_ratio","1", CVAR_ARCHIVE, "Mouse speed through a scope, times Counter-Strike's own slowing (the scope's field of view over 90).");
 
 cvar_t cl_staticsounds = CVARF("cl_staticsounds", "1", CVAR_ARCHIVE);
 
@@ -6565,6 +6567,7 @@ void CL_Init (void)
 	Cvar_Register (&lookspring, cl_inputgroup);
 	Cvar_Register (&lookstrafe, cl_inputgroup);
 	Cvar_Register (&sensitivity, cl_inputgroup);
+	Cvar_Register (&zoom_sensitivity_ratio, cl_inputgroup);
 
 	Cvar_Register (&m_pitch, cl_inputgroup);
 	Cvar_Register (&m_yaw, cl_inputgroup);

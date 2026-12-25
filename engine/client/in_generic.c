@@ -1172,6 +1172,7 @@ static int			in_jrn_nolegacyreported;					/*Patch 307: the last effective suppre
 static cvar_t		*in_jrn_rcv[MAX_JRN_TRACKEDCVARS];	/*Patch 312: render AND input*/
 static int			in_jrn_rcvmod[MAX_JRN_TRACKEDCVARS];
 static int			in_jrn_rcvcount;
+static float		in_jrn_scale;	/*Patch 2712: in_sensitivityscale as last written*/
 static qboolean		in_jrn_full, in_jrn_synth;
 /*Patch 1116: SHA-256 of in_jrn_buf[0, in_jrn_hashed), fed as the journal grows, so its
   close hashes a tail instead of the whole run on the frame the run ends (5.9 ms for
@@ -1822,6 +1823,14 @@ static void IN_Journal_RenderCvars(double when)
 		in_jrn_rcvmod[i] = in_jrn_rcv[i]->modifiedcount;
 		Q_snprintfz(tail, sizeof(tail), "%s %s", in_jrn_rcv[i]->name,
 			COM_QuotedString(in_jrn_rcv[i]->string, quoted, sizeof(quoted), false));
+		IN_Journal_Line(when, "c", tail);
+	}
+	/*Patch 2712: a scope slows the mouse (setsensitivityscaler). The scale is no cvar, so its changes are a 'c' under
+	  the header's name; without one every scoped frame breaks the identity.*/
+	if (in_sensitivityscale != in_jrn_scale)
+	{
+		in_jrn_scale = in_sensitivityscale;
+		Q_snprintfz(tail, sizeof(tail), "sensitivityscale \"%.9g\"", in_jrn_scale);
 		IN_Journal_Line(when, "c", tail);
 	}
 }
@@ -3010,6 +3019,8 @@ static void IN_JournalBegin_f(void)
 		m_accel_offset.value,
 		m_accel_senscap.value);
 	IN_Journal_Raw(head);
+
+	in_jrn_scale = in_sensitivityscale;	/*Patch 2712*/
 
 	/*Patch 303: after the fixed block and before `begin`, so the header stays one
 	  run of key/value lines and a reader that stops at `begin` still sees them.
