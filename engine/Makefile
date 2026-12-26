@@ -840,7 +840,9 @@ CLIENT_OBJS = \
 
 VKQUAKE_OBJS =		\
 	vk_init.o	\
-	vk_backend.o
+	vk_backend.o	\
+	vk_fsr3.o	\
+	vk_fsr4.o
 
 GLQUAKE_OBJS =		\
 	gl_draw.o		\
@@ -2079,7 +2081,7 @@ ifneq ($(DEPCC),)
 endif
 	$(DO_CC) -I$(OUT_DIR)
 
-$(OUT_DIR)/%.o $(OUT_DIR)/%.d : %.cpp
+$(OUT_DIR)/%.o : %.cpp
 ifneq ($(DEPCXX),)
 	@-set -e; rm -f $@.d; \
 	$(DEPCXX) -MM $(ALL_CXXFLAGS) $< > $@.d.$$$$; \

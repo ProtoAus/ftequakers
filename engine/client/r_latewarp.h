@@ -60,6 +60,7 @@ qboolean LateWarp_FrameBegin(qboolean supported);	//supported: the backend can r
 qboolean LateWarp_ViewQualifies(void);
 void LateWarp_ViewDrawn(void);
 void LateWarp_DrawComposite(texid_t scene, texid_t scenedepth, texid_t hud, qboolean flipt);
+void LateWarp_DrawStill(texid_t scene, texid_t hud, qboolean flipt);	//FTESurf Patch 2700: unturned, for a screenshot
 void LateWarp_FrameEnd(double swapstart, double target);
 qboolean LateWarp_Capturing(void);		//between FrameBegin and FrameEnd of a capturing frame
 void LateWarp_FrameAbort(void);			//a frame that never reached its composite (the backend's per-frame reset)
@@ -69,6 +70,10 @@ qboolean LateWarp_SceneDrawn(void);		//this frame's qualifying view has been cap
 //in_generic.c's event ring. It must never drain the ring (IN_Commands does that next frame) and must
 //not resize or restart anything. NULL: the warp sees only input already in the ring.
 extern void (*latewarp_pumpinput)(void);
+/*FTESurf Patch 2696: set by a backend that can hold the composite until the graphics card has drawn what it submitted
+  for this frame (Vulkan). The mouse read that follows is then only the composite's own draw older than the picture.
+  Called just before the pump, and only when the mouse is turning the view. NULL: read the mouse at once.*/
+extern void (*latewarp_waitscene)(void);
 
 /*FTESurf Patch 1928: r_latewarp 2. The renderer backend runs a presenter thread that shows the newest published frame
   re-turned to the mouse at the display rate; gl/gl_latewarp2.c is the GL/EGL/Wayland one. These are its core pieces.*/
@@ -89,6 +94,7 @@ typedef struct
 	vec3_t velocity;			//the player's predicted velocity then
 	vec3_t debugmove;			//r_latewarp_debugmove: a fixed eye offset instead (tests)
 	float spin;					//r_latewarp_debugspin, degrees of yaw a second
+	float debugturn[2];			//r_latewarp_debugturn: a fixed extra yaw and pitch (tests)
 } latewarp_snap_t;
 latewarp_why_t LateWarp2_Gate(qboolean supported);	//main thread, each refresh
 void LateWarp_Snapshot(latewarp_snap_t *snap);		//main thread, before the swap

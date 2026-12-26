@@ -717,6 +717,8 @@ SET(FTE_GL_FILES
 SET(FTE_VK_FILES
 	engine/vk/vk_backend.c
 	engine/vk/vk_init.c
+	engine/vk/vk_fsr3.cpp
+	engine/vk/vk_fsr4.cpp
 )
 SET(FTE_QCVM_FILES
 	engine/qclib/comprout.c

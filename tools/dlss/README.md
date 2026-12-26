@@ -20,7 +20,7 @@ You don't need a copy of another game. You can use either effect independently. 
 
 ## Native Linux setup
 
-**For a fast RTX card, try DLAA first.** It keeps the scene at native resolution. If you need more frames, try Quality instead. Neither is DLSS 5 Neural Rendering.
+**For a fast RTX card, try Render scale 1x first.** It keeps the scene at full resolution and only smooths edges. If you need more frames, lower it to 0.67x. Neither is DLSS 5 Neural Rendering.
 
 1. Close World of Surf. Use a current NVIDIA driver, Vulkan and the native Linux game (0.2.7 or newer). On CachyOS you need `python`, `gcc`, `bash` and `curl`. The helper does not install system packages.
 2. [Save setup-linux.py](https://raw.githubusercontent.com/ProtoAus/ftequakers/main/tools/dlss/setup-linux.py) to Downloads. You can [inspect the code](setup-linux.py) first. Run it from a terminal **without sudo**:
@@ -30,7 +30,7 @@ You don't need a copy of another game. You can use either effect independently. 
    ```
 
 3. Select the folder containing `ftesurf64` (no `.exe`) and confirm. You can also pass the folder as an argument. If you run from inside the game folder, it selects that folder. The helper downloads the NVIDIA runtime (57 MiB) plus about 3 MiB of build inputs, checks pinned SHA-256 hashes and builds only the companion. It does not change graphics settings.
-4. Launch the game on Vulkan. In **Settings → Graphics**, set **Anti-aliasing** to **Off** and **DLSS** to **DLAA** or **Quality**. Apply any requested video restart. In a map, look for `[DLSS SR] DLAA` or `[DLSS SR] Quality` with render sizes in the console. Newer builds also show **Active**; 0.2.7 has no status command.
+4. Launch the game on Vulkan. In **Settings → Graphics**, set **NVIDIA DLSS** to **On** and pick a **Render scale**: lower for more FPS, 1x for smooth edges only. 0.2.11 and older have named modes instead, and need **Anti-aliasing** set to **Off** by hand. In a map the row says **Active** or why not, and the console prints a `[DLSS SR]` line with the render sizes.
 
 If you already downloaded the Linux runtime, add `--runtime ~/Downloads/libnvidia-ngx-dlss.so.310.9.16`. Use `--check` to check local files without downloading. This checks the companion against its local build receipt, not against an NVIDIA signature. The installer refuses different files. To undo a fresh install, close the game and remove only the files it added under `dlss/`: `fte-ngx-sr.so`, `fte-ngx-sr.so.sha256`, `libnvidia-ngx-dlss.so.310.9.16` and `LICENSE-DLSS.txt`.
 
@@ -55,7 +55,7 @@ If it doesn't start or stays off, `proton.log` in that folder and `game/ftesurf/
 1. Close the game. [Download the engine source ZIP for patch 2672](https://github.com/ProtoAus/ftequakers/archive/refs/tags/patch-2672.zip) or use a trusted checkout of this repository. Extract the **whole ZIP** somewhere outside the game. You do not need to build the engine.
 2. Open `tools\dlss` in the extracted folder. Double-click [`setup-windows.cmd`](setup-windows.cmd) and pick the game directory containing `ftesurf64.exe`, or drag that directory onto the script. Do not run as administrator.
 3. Choose **Both**, **NR only** or **SR only**, check the download summary, then confirm. The helper can fetch the runtimes itself; don't download them separately first.
-4. Start the game on Vulkan and open **Settings → Graphics**. Nothing is enabled automatically. [Try NR](#try-neural-rendering-windows-x64) or [choose an SR mode](#super-resolution--dlaa-windows-x64-or-linux-x86-64).
+4. Start the game on Vulkan and open **Settings → Graphics**. Nothing is enabled automatically. [Try NR](#try-neural-rendering-windows-x64) or [turn on DLSS](#super-resolution--dlaa-windows-x64-or-linux-x86-64).
 
 - Requires [PowerShell 7.4+](https://aka.ms/powershell) in Program Files. For NR or a first companion build also install [7-Zip](https://www.7-zip.org/) there.
 - **No companion yet?** The helper finds Visual Studio 2022 or its [Build Tools](https://visualstudio.microsoft.com/vs/older-downloads/) with **Desktop development with C++** and the Windows SDK. It fetches pinned headers and the NGX library, builds the two-effect companion and tests its interface locally. This uses the full 351 MiB NR archive for its headers even when only installing SR. If you already have the archive, the command below reuses it. For a smaller SR-only developer build see [Building the companion](#building-the-companion).
@@ -81,7 +81,7 @@ Omit `-BuildCompanion` for a runtime-only install. Add `-WhatIf` to preview with
      nvngx_dlss.dll      optional, only for SR / DLAA
    ```
 
-2. Restart on Vulkan. In **Settings → Graphics**, turn **Anti-aliasing** off, then choose **DLSS 5 NR → Subtle**, **Medium** or **Full**. Search `NVIDIA` to find all three green settings. No console commands needed.
+2. Restart on Vulkan. In **Settings → Graphics**, choose **DLSS 5 NR → Subtle**, **Medium** or **Full**. Search `NVIDIA` to find all three green settings. No console commands needed.
 3. For a quick comparison assign **Compare DLSS NR (hold)** under **Settings → Key bindings**. Hold that key during a run to see the original picture, then release to restore the effect. SR and your chosen intensity stay unchanged. NR continues processing for an instant switch, so turn NR Off instead if you're measuring performance.
 4. Load a map. `Ready` means the driver offered the feature. `Active` means evaluation succeeded on the last eligible world view. Otherwise look under the setting for the reason. After replacing files, restart the game. Off goes back to the normal image without changing SR or your render scale.
 
@@ -101,7 +101,7 @@ The last path must not exist. This checks the NVIDIA runtime signature, builds t
 
 ## Super Resolution / DLAA (Windows x64 or Linux x86-64)
 
-You need an NVIDIA RTX card, the Vulkan renderer and `vid_multisample 0`.
+You need an NVIDIA RTX card and the Vulkan renderer. `vid_multisample` is not used while DLSS runs.
 
 1. Make a folder called `dlss` beside the game's executable.
 2. Put two files in it:
@@ -116,11 +116,9 @@ You need an NVIDIA RTX card, the Vulkan renderer and `vid_multisample 0`.
    | `vk_dlss` | Mode |
    |---|---|
    | 0 | Off (the default) |
-   | 1 | Quality |
-   | 2 | DLAA: full size, anti-aliasing only |
-   | 3 | Balanced |
-   | 4 | Performance |
-   | 5 | Ultra Performance |
+   | 1 | On: the scene is drawn at `r_renderscale` and DLSS enlarges it to the window |
+
+   `r_renderscale` (**Render scale** in Settings) can be anything from 0.33 to 1. 1 is full size, so DLSS only smooths edges (DLAA). In 0.2.11 and older `vk_dlss` has fixed sizes instead: 1 Quality (0.67), 2 DLAA (1), 3 Balanced (0.58), 4 Performance (0.5), 5 Ultra Performance (0.33).
 
    The console prints a `[DLSS SR]` line with the input and output sizes, or the reason DLSS is not running.
 

@@ -212,7 +212,7 @@ function Install-Dlss {
         }
         if (Get-Process -Name ftesurf64 -ErrorAction SilentlyContinue) { throw 'Game started during setup. Close it and retry.' }
         Publish-DlssFiles $stage $dest $names
-        Write-Host 'Ready. Restart World of Surf on Vulkan. In Settings > Graphics set Anti-aliasing Off, then choose your DLSS mode.'
+        Write-Host 'Ready. Restart World of Surf on Vulkan. In Settings > Graphics set NVIDIA DLSS to On and pick a Render scale (0.2.11 and older: Anti-aliasing Off, then a DLSS mode).'
     } finally {
         if ($created -and [IO.Directory]::Exists($stage)) { Remove-Item -LiteralPath $stage -Recurse -Force }
         Remove-Item -LiteralPath $work -Recurse -Force

@@ -1995,38 +1995,12 @@ void QCBUILTIN PF_FindList (pubprogfuncs_t *prinst, struct globalvars_s *pr_glob
 ////////////////////////////////////////////////////
 //Cvars
 
-/*FTESurf Patch 1911: the game QC asks for the same few hundred cvars by name every frame, nearly all from string
-  constants whose address never changes.  A slot keyed by that address answers with one exact compare against the found
-  cvar's own name, instead of the case-insensitive hash (Hash_KeyInsensitive and the bucket's Q_strncasecmp: ~1.4% of a
-  bhop_canals frame).  A slot holds only a found cvar, and is trusted only while no cvar has been freed since it was
-  filled (cvar_freeepoch) and that cvar's name still equals the string exactly, so a reused buffer or a renamed lookup
-  falls through to the hash.  pr_cvarslots 0 = the hash every time.*/
-#define PFCV_SLOTS 1024
-static struct
-{
-	const char *str;
-	cvar_t *var;
-	unsigned int epoch;
-} pfcv_slot[PFCV_SLOTS];
-extern unsigned int cvar_freeepoch;
-cvar_t pr_cvarslots = CVARD("pr_cvarslots", "1", "Speeds up game script setting lookups. 1 on, 0 off.");
 cvar_t *PF_Cvar_FindOrGet(const char *var_name)
 {
 	const char *def;
 	cvar_t *var;
-	unsigned int h = (unsigned int)(((size_t)var_name >> 3) ^ ((size_t)var_name >> 13)) & (PFCV_SLOTS-1);
-
-	if (pfcv_slot[h].str == var_name && pfcv_slot[h].epoch == cvar_freeepoch && pr_cvarslots.ival &&
-		!strcmp(pfcv_slot[h].var->name, var_name))
-		return pfcv_slot[h].var;
 
 	var = Cvar_FindVar(var_name);
-	if (var && pr_cvarslots.ival)
-	{
-		pfcv_slot[h].str = var_name;
-		pfcv_slot[h].var = var;
-		pfcv_slot[h].epoch = cvar_freeepoch;
-	}
 	if (!var && pr_autocreatecvars.ival)
 	{
 		//this little chunk is so cvars dp creates are created with meaningful values
@@ -2248,12 +2222,9 @@ void QCBUILTIN PF_memalloc (pubprogfuncs_t *prinst, struct globalvars_s *pr_glob
 	if (size <= 0 || size > 0x01000000)
 		ptr = NULL;	//don't let them abuse things too much. values that are too large might overflow.
 	else
-		ptr = prinst->AddressableAlloc(prinst, size);
+		ptr = prinst->AddressableAlloc(prinst, size);	//cleared by PR_memalloc (FTESurf Patch 2731: it was again here)
 	if (ptr)
-	{
-		memset(ptr, 0, size);
 		G_INT(OFS_RETURN) = (char*)ptr - prinst->stringtable;
-	}
 	else
 	{
 		G_INT(OFS_RETURN) = 0;
@@ -2793,8 +2764,43 @@ typedef struct {
 	void *sha256context;
 	qofs_t sha256length, sha256count;
 	qboolean sha256failed;
+	qboolean pack;	//FTESurf Patch 2727: file_pack asked for it
 } pf_fopen_files_t;
 static pf_fopen_files_t pf_fopen_files[MAX_QC_FILES];
+#if defined(CSQC_DAT) && !defined(SERVERONLY) && defined(AVAIL_GZDEC)
+static void PF_Pack_Forget(const char *name);	//FTESurf Patch 2727, below
+//a save's file as it was written, when PF_Pack_Store has gzipped it since. Loose files are not unpacked by FS_OpenVFS.
+static vfsfile_t *PF_Pack_Open(const char *name, vfsfile_t *f)
+{
+	qbyte magic[2], tail[4];
+	qofs_t len;
+	if (!f || strncmp(name, "data/saves/", 11))
+		return f;
+	if (VFS_READ(f, magic, 2) != 2 || magic[0] != 0x1f || magic[1] != 0x8b)
+	{
+		VFS_SEEK(f, 0);
+		return f;
+	}
+	//its last four bytes say how long it unpacks: FS_DecompressGZip takes a file cut short for a shorter one
+	len = VFS_GETLEN(f);
+	if (len < 18 || !VFS_SEEK(f, len-4) || VFS_READ(f, tail, 4) != 4 || !VFS_SEEK(f, 0))
+	{
+		VFS_CLOSE(f);
+		return NULL;
+	}
+	f = FS_DecompressGZip(f, VFSPIPE_Open(1, true));	//closes it
+	if (f && (unsigned int)VFS_GETLEN(f) != (tail[0] | (tail[1]<<8) | (tail[2]<<16) | ((unsigned int)tail[3]<<24)))
+	{
+		Con_Printf(CON_WARNING"%s is damaged\n", name);
+		VFS_CLOSE(f);
+		return NULL;
+	}
+	return f;
+}
+#else
+#define PF_Pack_Forget(n)
+#define PF_Pack_Open(n,f) (f)
+#endif
 
 static void PF_FileHashFail(pf_fopen_files_t *f)
 {
@@ -3275,6 +3281,7 @@ void QCBUILTIN PF_fopen (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals
 				Q_strncpyz(pf_fopen_files[i].name, fallbackread, sizeof(pf_fopen_files[i].name));
 				pf_fopen_files[i].file = FS_OpenVFS(pf_fopen_files[i].name, "rb", FS_GAME);
 			}
+			pf_fopen_files[i].file = PF_Pack_Open(pf_fopen_files[i].name, pf_fopen_files[i].file);	//FTESurf Patch 2727
 			pf_fopen_files[i].ofs = 0;
 			if (pf_fopen_files[i].file)
 			{
@@ -3332,6 +3339,7 @@ void QCBUILTIN PF_fopen (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals
 	//directory that does not exist yet would fail at OPEN -- which reads as
 	//"recording is broken" rather than "the folder was not there".
 	case FRIK_FILE_WRITESTREAM:
+		PF_Pack_Forget(pf_fopen_files[i].name);
 		FS_CreatePath(pf_fopen_files[i].name, FS_GAMEONLY);
 		pf_fopen_files[i].file = FS_OpenVFS(pf_fopen_files[i].name, "wb", FS_GAMEONLY);
 		if (!pf_fopen_files[i].file)
@@ -3475,6 +3483,252 @@ static int PF_fopen_search (pubprogfuncs_t *prinst, const char *name, flocation_
 		return -1;
 }
 
+#if defined(CSQC_DAT) && !defined(SERVERONLY) && defined(AVAIL_GZDEC)
+/*
+FTESurf Patch 2727: a save's line and camera files, gzipped once they are written.
+
+Every save keeps the whole run up to it as text, and a long session reached 1.9 GB of them. fclose writes the plain file
+as it always has. The same bytes then go to a thread, which writes the small file beside it and sees that onto the disk;
+the main thread puts it in the plain one's place in one step (FS_Swap), so a crash, a power cut or a full disk leaves one
+of the two whole. PF_Pack_Open unpacks it for every script that opens it; FILE_APPEND, FILE_READNL and the
+mapped modes do not, and nothing opens a save's files so. All the rest runs on the main thread; whatever
+writes, renames or removes a file first drops its job. A quit drops them all: those files stay plain. An engine from
+before finds neither file's header in a packed one: a load there has no line, and no camera from before the save.
+*/
+#define PACK_MINSIZE	16384
+#define PACK_MAXQUEUE	(96*1024*1024)
+typedef struct packjob_s
+{
+	struct packjob_s *next;
+	char name[MAX_QPATH];	//empty: dropped
+	qbyte *data;
+	size_t len;
+	qbyte *packed;
+	size_t packedlen;
+	char ospath[MAX_OSPATH], ostemp[MAX_OSPATH];
+	qboolean written;	//ostemp is there, whole
+	volatile qboolean stop;
+	volatile qboolean done;
+} packjob_t;
+static packjob_t *pf_pack;	//the first is the one the thread has
+static void *pf_packthread;
+static size_t pf_packqueued;
+
+typedef struct packname_s
+{
+	struct packname_s *next;
+	char name[1];
+} packname_t;
+static packname_t *pf_compact;	//what saves_compact still has to look at
+static qboolean pf_compacting;
+static unsigned int pf_compactfiles, pf_compactseen;
+static double pf_compactfrom, pf_compactto;
+
+static qboolean PF_Pack_Allowed(const char *name)
+{
+	return !strncmp(name, "data/saves/", 11) && strlen(name) + 5 < MAX_QPATH;
+}
+static int PF_Pack_Thread(void *arg)
+{
+	packjob_t *j = arg;
+	j->packed = FS_GZ_Pack(j->data, j->len, &j->packedlen, &j->stop);
+	if (j->packed && !j->stop)
+		j->written = FS_SwapWrite(j->ostemp, j->packed, j->packedlen);
+	j->done = true;
+	return 0;
+}
+static void PF_Pack_Free(packjob_t *j)
+{
+	pf_packqueued -= j->len;
+	if (j->written)
+		Sys_remove(j->ostemp);	//dropped while it was being made
+	BZ_Free(j->data);
+	if (j->packed)
+		BZ_Free(j->packed);
+	Z_Free(j);
+}
+static void PF_Pack_Forget(const char *name)
+{
+	packjob_t **link = &pf_pack, *j;
+	while ((j = *link))
+	{
+		if (Q_strcasecmp(j->name, name))
+			link = &j->next;
+		else if (j == pf_pack && pf_packthread)
+		{	//the thread still reads it: PF_Pack_Frame frees it
+			j->stop = true;
+			*j->name = 0;
+			link = &j->next;
+		}
+		else
+		{
+			*link = j->next;
+			PF_Pack_Free(j);
+		}
+	}
+}
+//takes data over
+static void PF_Pack_Queue(const char *name, void *data, size_t len)
+{
+	packjob_t **link, *j;
+	if (len < PACK_MINSIZE || pf_packqueued + len > PACK_MAXQUEUE)
+	{
+		BZ_Free(data);
+		return;
+	}
+	j = Z_Malloc(sizeof(*j));
+	Q_strncpyz(j->name, name, sizeof(j->name));
+	j->data = data;
+	j->len = len;
+	pf_packqueued += len;
+	if (!FS_SwapPaths(name, FS_GAMEONLY, j->ospath, j->ostemp, sizeof(j->ospath)))
+	{
+		PF_Pack_Free(j);
+		return;
+	}
+	for (link = &pf_pack; *link; link = &(*link)->next)
+		;
+	*link = j;
+}
+static void PF_Pack_Store(packjob_t *j)
+{
+	vfsfile_t *f = FS_OpenVFS(j->name, "rb", FS_GAMEONLY);
+	qofs_t len = f?VFS_GETLEN(f):0;
+	if (f)
+		VFS_CLOSE(f);
+	if (len != j->len)
+		return;	//someone else wrote it since
+	j->written = false;	//FS_Swap leaves no temp behind either way
+	if (!FS_Swap(j->name, FS_GAMEONLY, j->ospath, j->ostemp))
+		return;	//someone is reading it, on Windows
+	if (!pf_compacting)
+		Con_DPrintf("%s: %u KB kept as %u\n", j->name, (unsigned int)(j->len>>10), (unsigned int)(j->packedlen>>10));
+	pf_compactfiles++;
+	pf_compactfrom += j->len;
+	pf_compactto += j->packedlen;
+}
+static void PF_Compact_Next(void)
+{	//one file a frame: a look at its first bytes, and all of it when it is plain
+	packname_t *n = pf_compact;
+	vfsfile_t *f;
+	qbyte *data;
+	size_t len;
+
+	if (!n)
+	{
+		pf_compacting = false;
+		Con_Printf("saves_compact: done. %u of %u files made smaller, %.1f MB to %.1f\n", pf_compactfiles, pf_compactseen, pf_compactfrom/1e6, pf_compactto/1e6);
+		return;
+	}
+	pf_compact = n->next;
+	f = FS_OpenVFS(n->name, "rb", FS_GAMEONLY);	//the file as it is, not unpacked
+	if (f)
+	{
+		len = VFS_GETLEN(f);
+		if (len >= PACK_MINSIZE && len <= PACK_MAXQUEUE)
+		{
+			data = BZ_Malloc(len);
+			if (VFS_READ(f, data, 2) == 2 && !(data[0] == 0x1f && data[1] == 0x8b) && VFS_READ(f, data+2, len-2) == (int)(len-2))
+				PF_Pack_Queue(n->name, data, len);
+			else
+				BZ_Free(data);
+		}
+		VFS_CLOSE(f);
+	}
+	if (!(++pf_compactseen % 500))
+		Con_Printf("saves_compact: %u files, %.1f MB to %.1f\n", pf_compactseen, pf_compactfrom/1e6, pf_compactto/1e6);
+	Z_Free(n);
+}
+void PF_Pack_Frame(void)
+{
+	packjob_t *j = pf_pack;
+	if (!j)
+	{
+		if (pf_compacting)
+			PF_Compact_Next();
+		return;
+	}
+	if (!pf_packthread)
+	{
+		pf_packthread = Sys_CreateThread("savepack", PF_Pack_Thread, j, THREADP_IDLE, 0);
+		if (pf_packthread)
+			return;
+	}
+	else if (!j->done)
+		return;
+	else
+	{
+		Sys_WaitOnThread(pf_packthread);
+		pf_packthread = NULL;
+		if (*j->name && j->written)
+			PF_Pack_Store(j);
+	}
+	pf_pack = j->next;
+	PF_Pack_Free(j);
+}
+void PF_Pack_Shutdown(void)
+{
+	packjob_t *j;
+	packname_t *n;
+	if (pf_packthread)
+	{
+		pf_pack->stop = true;
+		Sys_WaitOnThread(pf_packthread);
+		pf_packthread = NULL;
+	}
+	while ((j = pf_pack))
+	{
+		pf_pack = j->next;
+		PF_Pack_Free(j);
+	}
+	while ((n = pf_compact))
+	{
+		pf_compact = n->next;
+		Z_Free(n);
+	}
+	pf_compacting = false;
+}
+static int QDECL PF_Compact_Found(const char *fname, qofs_t fsize, time_t mtime, void *parm, searchpathfuncs_t *spath)
+{
+	packname_t *n;
+	if (fsize < PACK_MINSIZE || !PF_Pack_Allowed(fname))
+		return true;
+	n = Z_Malloc(sizeof(*n) + strlen(fname));
+	strcpy(n->name, fname);
+	n->next = pf_compact;
+	pf_compact = n;
+	return true;
+}
+void PF_SavesCompact_f(void)
+{
+	static const char *const pattern[] = {"data/saves/*/*/trail.txt", "data/saves/*/*/run.view", "data/saves/*/*/*/trail.txt", "data/saves/*/*/*/run.view"};
+	size_t i;
+	if (pf_compacting)
+	{
+		Con_Printf("saves_compact: %u files, %.1f MB to %.1f so far\n", pf_compactseen, pf_compactfrom/1e6, pf_compactto/1e6);
+		return;
+	}
+	pf_compactfiles = pf_compactseen = 0;
+	pf_compactfrom = pf_compactto = 0;
+	for (i = 0; i < countof(pattern); i++)
+		COM_EnumerateFiles(pattern[i], PF_Compact_Found, NULL);
+	pf_compacting = true;
+	Con_Printf("saves_compact: working through your saves. Play on; it says when it is done.\n");
+}
+//float(filestream f): before fclose of a FILE_WRITE file under data/saves/. True: it will be kept gzipped.
+void QCBUILTIN PF_file_pack (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	int fnum = G_FLOAT(OFS_PARM0) - FIRST_QC_FILE_INDEX;
+	G_FLOAT(OFS_RETURN) = false;
+	if (fnum < 0 || fnum >= MAX_QC_FILES || pf_fopen_files[fnum].prinst != prinst || pf_fopen_files[fnum].accessmode != FRIK_FILE_WRITE)
+		return;
+	if (!PF_Pack_Allowed(pf_fopen_files[fnum].name))
+		return;
+	pf_fopen_files[fnum].pack = true;
+	G_FLOAT(OFS_RETURN) = true;
+}
+#endif
+
 void PF_fclose_i (int fnum)
 {
 	if (fnum < 0 || fnum >= MAX_QC_FILES)
@@ -3492,6 +3746,7 @@ void PF_fclose_i (int fnum)
 	switch(pf_fopen_files[fnum].accessmode)
 	{
 	case FRIK_FILE_MMAP_RW:
+		PF_Pack_Forget(pf_fopen_files[fnum].name);
 		COM_WriteFile(pf_fopen_files[fnum].name, FS_GAMEONLY, pf_fopen_files[fnum].data, pf_fopen_files[fnum].len);
 		/*fall through*/
 	case FRIK_FILE_MMAP_READ:
@@ -3519,7 +3774,16 @@ void PF_fclose_i (int fnum)
 		break;
 	case FRIK_FILE_APPEND:
 	case FRIK_FILE_WRITE:
+		PF_Pack_Forget(pf_fopen_files[fnum].name);
+#if defined(CSQC_DAT) && !defined(SERVERONLY) && defined(AVAIL_GZDEC)
+		if (COM_WriteFile(pf_fopen_files[fnum].name, FS_GAMEONLY, pf_fopen_files[fnum].data, pf_fopen_files[fnum].len) && pf_fopen_files[fnum].pack)
+		{	//FTESurf Patch 2727
+			PF_Pack_Queue(pf_fopen_files[fnum].name, pf_fopen_files[fnum].data, pf_fopen_files[fnum].len);
+			break;
+		}
+#else
 		COM_WriteFile(pf_fopen_files[fnum].name, FS_GAMEONLY, pf_fopen_files[fnum].data, pf_fopen_files[fnum].len);
+#endif
 		BZ_Free(pf_fopen_files[fnum].data);
 		break;
 	case FRIK_FILE_INVALID:
@@ -4015,12 +4279,14 @@ void QCBUILTIN PF_fcopy (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals
 			src = FS_OpenVFS(srcname, "rb", FS_GAME);
 			if (!src)
 				src = FS_OpenVFS(fallbackread, "rb", FS_GAME);
+			src = PF_Pack_Open(srcname, src);	//FTESurf Patch 2727: appended to as text, maybe
 			if (src)
 			{
 				//FTESurf Patch 143: this said srcname, so fcopy(a,b) opened
 				//A for writing -- truncating the file it was asked to copy and
 				//then reading its own empty output. dstname is the whole point
 				//of the builtin.
+				PF_Pack_Forget(dstname);
 				dst = FS_OpenVFS(dstname, "wbp", FS_GAMEONLY);	//lets mark it as persistent. this is probably profile data after all.
 				if (dst)
 				{
@@ -4131,6 +4397,8 @@ void QCBUILTIN PF_frename (pubprogfuncs_t *prinst, struct globalvars_s *pr_globa
 	if (QC_FixFileName(srcname, &srcname, &fallbackread) && !QC_CfgChangeDenied(prinst, srcname) && !QC_TasprojDenied(prinst, srcname, false))
 		if (QC_FixFileName(dstname, &dstname, &fallbackwrite) && !QC_CfgChangeDenied(prinst, dstname) && !QC_TasprojDenied(prinst, dstname, false))
 		{
+			PF_Pack_Forget(srcname);
+			PF_Pack_Forget(dstname);
 			if (FS_Rename(srcname, dstname, FS_GAMEONLY))
 				G_FLOAT(OFS_RETURN) = 0;
 			else
@@ -4144,6 +4412,7 @@ void QCBUILTIN PF_fremove (pubprogfuncs_t *prinst, struct globalvars_s *pr_globa
 	G_FLOAT(OFS_RETURN) = -1; //some kind of dodgy path problem
 	if (QC_FixFileName(fname, &fname, &fallbackread) && !QC_CfgChangeDenied(prinst, fname) && !QC_TasprojDenied(prinst, fname, false))
 	{
+		PF_Pack_Forget(fname);
 		if (FS_Remove(fname, FS_GAMEONLY))
 			G_FLOAT(OFS_RETURN) = 0;
 		else
@@ -6514,6 +6783,7 @@ void QCBUILTIN PF_buf_loadfile  (pubprogfuncs_t *prinst, struct globalvars_s *pr
 	file = FS_OpenVFS(fname, "rb", FS_GAME);
 	if (!file && fallback)
 		file = FS_OpenVFS(fallback, "rb", FS_GAME);
+	file = PF_Pack_Open(fname, file);	//FTESurf Patch 2727
 	if (!file)
 		return;
 

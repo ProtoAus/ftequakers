@@ -748,6 +748,87 @@ void QCBUILTIN PF_CL_drawsubpic (pubprogfuncs_t *prinst, struct globalvars_s *pr
 
 	G_FLOAT(OFS_RETURN) = 1;
 }
+/*FTESurf Patch 2734: float(vector pos, vector size, float radius, vector colour, float alpha, vector pixelratio, float *made, string *names) drawroundbox
+  sh_ui.qc's _sui_round_draw: a box with rounded corners as the quarters of a disc and its opaque middle, the same quads
+  in the same order. made/names: by the disc's radius in pixels, 0 to 256 (sui_rnd_made, sui_rnd_name).
+  Returns the quads drawn; 0, nothing drawn: no radius, or the disc is not made yet, and the QC does it.*/
+void *PR_PointerToNative_MoInvalidate(pubprogfuncs_t *inst, pint_t ptr, size_t offset, size_t datasize);
+static float R_RoundBoxSnap (float v, float ratio)
+{	//an edge on a pixel boundary, a tie as the rasteriser takes it (_sui_rnd_snap)
+	return (float)ceil(v*ratio - 0.5f) / ratio;
+}
+void QCBUILTIN PF_CL_drawroundbox (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	float *pos = G_VECTOR(OFS_PARM0);
+	float *size = G_VECTOR(OFS_PARM1);
+	float radius = G_FLOAT(OFS_PARM2);
+	float *rgb = G_VECTOR(OFS_PARM3);
+	float alpha = G_FLOAT(OFS_PARM4);
+	float *ratio = G_VECTOR(OFS_PARM5);
+	float *made;
+	string_t *names;
+	float x, y, w, h, r, px, dw, dh, rx, by;
+	int quads = 4;
+	mpic_t *p;
+
+	G_FLOAT(OFS_RETURN) = 0;
+	if (!G_INT(OFS_PARM6) || !G_INT(OFS_PARM7))
+		return;
+	r = min(size[0], size[1]) * 0.5f;
+	r = min(radius, r);
+	if (!(r > 0) || !(ratio[0] > 0) || !(ratio[1] > 0))
+		return;
+	x = R_RoundBoxSnap(pos[0], ratio[0]);
+	y = R_RoundBoxSnap(pos[1], ratio[1]);
+	w = R_RoundBoxSnap(pos[0] + size[0], ratio[0]) - x;
+	h = R_RoundBoxSnap(pos[1] + size[1], ratio[1]) - y;
+	if (!(w > 0) || !(h > 0))
+		return;
+	dw = min(w, h) * 0.5f;
+	r = min(r, dw);
+
+	px = r * ratio[1] - 0.01f;	//_sui_rnd_step
+	if (px <= 32)
+		px = max(2, (float)ceil(px));
+	else if (px <= 64)
+		px = (float)ceil(px / 2) * 2;
+	else if (px <= 128)
+		px = (float)ceil(px / 8) * 8;
+	else
+		px = min(256, (float)ceil(px / 16) * 16);
+
+	made = PR_PointerToNative_MoInvalidate(prinst, G_INT(OFS_PARM6), 0, 257 * sizeof(float));
+	names = PR_PointerToNative_MoInvalidate(prinst, G_INT(OFS_PARM7), 0, 257 * sizeof(string_t));
+	if (!made || !names || !made[(int)px])
+		return;
+	p = R2D_SafeCachePic(PR_GetString(prinst, names[(int)px]));
+	if (!p || !R_GetShaderSizes(p, NULL, NULL, false))
+		return;
+
+	r2d_be_flags = PF_SelectDPDrawFlag(prinst, 0);
+	R2D_ImageColours(rgb[0], rgb[1], rgb[2], alpha);
+	dw = w - 2*r;
+	dh = h - 2*r;
+	rx = w - r;
+	by = h - r;
+	R2D_Image(x,		y,		r, r, 0,	0,		0.5,	0.5,	p);
+	R2D_Image(x + rx,	y,		r, r, 0.5,	0,		1,		0.5,	p);
+	R2D_Image(x,		y + by,	r, r, 0,	0.5,	0.5,	1,		p);
+	R2D_Image(x + rx,	y + by,	r, r, 0.5,	0.5,	1,		1,		p);
+	if (dw > 0)
+	{
+		R2D_Image(x + r,	y,		dw, h, 0.5, 0.5, 0.5, 0.5, p);
+		quads += 1;
+	}
+	if (dh > 0)
+	{
+		R2D_Image(x,		y + r,	r, dh, 0.5, 0.5, 0.5, 0.5, p);
+		R2D_Image(x + rx,	y + r,	r, dh, 0.5, 0.5, 0.5, 0.5, p);
+		quads += 2;
+	}
+	r2d_be_flags = 0;
+	G_FLOAT(OFS_RETURN) = quads;
+}
 void QCBUILTIN PF_CL_drawrotsubpic (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
 {
 	float *pivot = G_VECTOR(OFS_PARM0);
@@ -1162,7 +1243,7 @@ void QCBUILTIN PF_CL_drawgetimagesize (pubprogfuncs_t *prinst, struct globalvars
 	PF_CL_ImageSize(prinst, pr_globals, true);
 }
 
-static void QCBUILTIN PF_CL_drawgetimagesize_async (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+void QCBUILTIN PF_CL_drawgetimagesize_async (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
 {
 	PF_CL_ImageSize(prinst, pr_globals, false);
 }
@@ -2488,8 +2569,14 @@ static void QCBUILTIN PF_M_latewarp_option(pubprogfuncs_t *prinst, struct global
 }
 
 //FTESurf Patch 2687: void(vector pos, vector size) textfield_active: a field with the keyboard is being drawn (each frame).
+//Patch 2695: without a size, a key press is wanted rather than text.
 void QCBUILTIN PF_cl_textfield_active(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
 {
+	if (!G_FLOAT(OFS_PARM1+0) && !G_FLOAT(OFS_PARM1+1))
+	{
+		vid.textkey = true;
+		return;
+	}
 	vid.textfield_rect[0] = G_FLOAT(OFS_PARM0+0);
 	vid.textfield_rect[1] = G_FLOAT(OFS_PARM0+1);
 	vid.textfield_rect[2] = G_FLOAT(OFS_PARM1+0);
@@ -2942,6 +3029,7 @@ static void QCBUILTIN PF_m_friends_sign(pubprogfuncs_t *prinst, struct globalvar
 
 static void QCBUILTIN PF_m_sys_openfiledialog(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);	//FTESurf Patch 1746
 static void QCBUILTIN PF_m_sys_dlss_link(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
+static void QCBUILTIN PF_m_sys_fsr4_install(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals);
 static struct {
 	char *name;
 	builtin_t bifunc;
@@ -3302,6 +3390,7 @@ static struct {
 	{"drawstring",				PF_CL_drawcolouredstring,	467},
 	{"stringwidth",				PF_CL_stringwidth,			468},
 	{"drawsubpic",				PF_CL_drawsubpic,			469},
+	{"drawroundbox",			PF_CL_drawroundbox,			0},	//FTESurf Patch 2734
 	{"drawrotsubpic",			PF_CL_drawrotsubpic,		0},
 	{"drawtextfield",			PF_CL_DrawTextField,		0},
 
@@ -3366,6 +3455,7 @@ static struct {
 	{"uri_review",				PF_uri_review,				0},	//FTESurf Patch 2398: menu only (the game review token)
 	{"sys_openfiledialog",		PF_m_sys_openfiledialog,	0},	//FTESurf Patch 1746
 	{"sys_dlss_link",			PF_m_sys_dlss_link,			0},	//FTESurf Patch 2670: MENU only, no URL argument
+	{"sys_fsr4_install",		PF_m_sys_fsr4_install,		0},	//FTESurf Patch 2703: MENU only, no URL argument
 	{"tokenize_console",		PF_tokenize_console,		514},
 	{"argv_start_index",		PF_argv_start_index,		515},
 	{"argv_end_index",			PF_argv_end_index,			516},
@@ -4312,6 +4402,19 @@ static void QCBUILTIN PF_m_sys_dlss_link(pubprogfuncs_t *prinst, struct globalva
 	}
 #endif
 	Con_Printf("sys_dlss_link: %s\n", url);
+}
+
+// P2703: float(float start) sys_fsr4_install: VK_FSR4_Install (vk_fsr.inc). It starts from a real click in the menu only.
+static void QCBUILTIN PF_m_sys_fsr4_install(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+#ifdef VKQUAKE
+	qboolean start = G_FLOAT(OFS_PARM0) == 1 && mp_dlss_release && Key_Dest_Has(kdm_menu) && !cls.demoplayback;
+	if (start)
+		mp_dlss_release = false;
+	G_FLOAT(OFS_RETURN) = qrenderer == QR_VULKAN ? VK_FSR4_Install(start) : 0;
+#else
+	G_FLOAT(OFS_RETURN) = 0;
+#endif
 }
 
 void MP_CoreDump_f(void)

@@ -2636,6 +2636,8 @@ static quint64_t Sys_GetClock(quint64_t *freq)
 	{
 		static DWORD last;
 		DWORD cur = timeGetTime();
+		if (last > cur && last - cur < 0x80000000u)
+			cur = last;	//FTESurf Patch 2719: another thread read it a moment later. not a wrap, which is a jump back of nearly 2^32
 		if (last > cur)
 		{
 			timer_basetime -= (quint64_t)1 << 32;	//if it wrapped then try to compensate with the 64bit var that we do use so that Sys_DoubleTime won't suddenly go backwards

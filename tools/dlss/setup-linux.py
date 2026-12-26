@@ -195,7 +195,7 @@ def main():
         return
     dest, has_status = game_folder(folder)
     pending = plan(dest)
-    print(f'Native DLSS Quality / DLAA for {dest.parent} (not Neural Rendering)')
+    print(f'Native DLSS for {dest.parent} (not Neural Rendering)')
     if pending:
         print('Missing:', ', '.join(pending))
         if args.check:
@@ -234,11 +234,11 @@ def main():
             if dest.is_symlink() or plan(dest) != pending:
                 raise ValueError('The dlss folder changed during setup. Please retry.')
             publish(staged, dest, pending)
-    print('Local files verified. Start the game on Vulkan. In Graphics, set Anti-aliasing Off, then DLSS to DLAA or Quality.')
+    print('Local files verified. Start the game on Vulkan. In Settings, Graphics, set NVIDIA DLSS to On and pick a Render scale (0.2.11 and older: Anti-aliasing Off, then a DLSS mode).')
     if has_status:
         print('Check in a map: vk_dlss_status should say Active, not just Ready.')
     else:
-        print('Check the console in a map for [DLSS SR] DLAA or [DLSS SR] Quality and the render sizes.')
+        print('Check the console in a map for a [DLSS SR] line with the render sizes.')
 
 
 if __name__ == '__main__':

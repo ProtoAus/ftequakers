@@ -100,6 +100,7 @@
 	VKFunc(CmdDrawIndexed)				\
 	VKFunc(CmdSetViewport)				\
 	VKFunc(CmdSetScissor)				\
+	VKFunc(CmdSetDepthBias)				\
 	VKFunc(CmdBindDescriptorSets)		\
 	VKFunc(CmdBindIndexBuffer)			\
 	VKFunc(CmdBindVertexBuffers)		\
@@ -292,6 +293,7 @@ struct vk_rendertarg
 	qboolean externalimage;
 	qboolean sampleddepth;	//depth is a CSQC texture's: DEPTH_STENCIL_READ_ONLY_OPTIMAL outside the pass (VKBE_RT_Begin/End)
 
+	qboolean shared;	//FTESurf Patch 2700: the presenter's compute queue reads the colour too
 	qboolean coverage;	//FTESurf Patch 2657: r_latewarp's HUD layer: 2D writes premultiplied coverage (Patch 871) into it
 
 	struct vk_rendertarg *prevtarg;
@@ -362,7 +364,9 @@ extern struct vulkaninfo_s
 	struct { double gpu, cpu; unsigned int samples; } profilewater[2];
 #define VK_PROFILE_SCENE_FIRST 8
 #define VK_PROFILE_SCENE_STAGES 5
-#define VK_PROFILE_QUERY_COUNT (VK_PROFILE_SCENE_FIRST + 2 * VK_PROFILE_SCENE_STAGES)
+#define VK_PROFILE_UPSCALE (VK_PROFILE_SCENE_FIRST + 2 * VK_PROFILE_SCENE_STAGES)	//FTESurf Patch 2697
+#define VK_PROFILE_QUERY_COUNT (VK_PROFILE_UPSCALE + 2)
+	struct { double ms; unsigned int samples; } profileupscale;
 	struct { double ms; unsigned int samples; } profilestages[VK_PROFILE_SCENE_STAGES];
 	// P2585: one real frame's breakdown, not independent maxima from different frames.
 	struct vk_acquire_profile {
@@ -416,7 +420,16 @@ extern struct vulkaninfo_s
 		VkDeviceSize gaps;
 		VkDeviceSize memoryoffset;
 		VkDeviceSize memorysize;
-	} *mempools;
+
+		//FTESurf Patch 2742: a shared block (VK_BlockAlloc), whose memory is given back to its free list
+		int block;		//VKBLOCK_*, 0 for the pools above
+		void *mapped;	//VKBLOCK_STAGING
+		struct vk_memrange_s
+		{
+			VkDeviceSize ofs, size;
+		} *freeranges;	//in order, never touching
+		size_t numfreeranges, maxfreeranges;
+	} *mempools, *memblocks;
 
 	struct descpool
 	{
@@ -456,7 +469,7 @@ extern struct vulkaninfo_s
 		size_t			maxcbufs;
 		VkFence finishedfence;
 		VkQueryPool profilepool;
-		qboolean profileactive, profilescenerecorded;
+		qboolean profileactive, profilescenerecorded, profileupscaled;
 		unsigned int profilewatermask, profilestagemask;
 		double profilewatercpu[2];
 		struct vk_acquire_profile profileacquire;
@@ -555,6 +568,11 @@ uint32_t vk_find_memory_try(uint32_t typeBits, VkFlags requirements_mask);
 uint32_t vk_find_memory_require(uint32_t typeBits, VkFlags requirements_mask);
 
 void VK_DoPresent(struct vkframe *theframe);
+void VK_WaitIdle(void);								//FTESurf Patch 2700: vkDeviceWaitIdle beside r_latewarp 2's presenter
+void VK_LateWarp2_Share(VkImageCreateInfo *info);	//an image the presenter's queue reads too
+qboolean VK_LateWarp2_ViewBegin(void);	//the main view in pieces, for the presenter's sake
+qboolean VK_LateWarp2_Cut(void);
+void VK_LateWarp2_ViewEnd(void);
 
 qboolean VK_EnumerateDevices (void *usercontext, void(*callback)(void *context, const char *devicename, const char *outputname, const char *desc), const char *descprefix, PFN_vkGetInstanceProcAddr vk_GetInstanceProcAddr);
 qboolean VK_Init(rendererstate_t *info, const char *const*sysextname, unsigned int numsysext, qboolean (*createSurface)(void), void (*dopresent)(struct vkframe *theframe));
@@ -638,6 +656,8 @@ char *VK_VKErrorToString(VkResult err);	//helper for converting vulkan error cod
 
 qboolean VK_AllocatePoolMemory(uint32_t pooltype, VkDeviceSize memsize, VkDeviceSize poolalignment, vk_poolmem_t *mem);
 void VK_ReleasePoolMemory(vk_poolmem_t *mem);
+enum {VKBLOCK_BUFFER=1, VKBLOCK_IMAGE, VKBLOCK_STAGING};
+qboolean VK_BlockAlloc(int block, uint32_t memtype, const VkMemoryRequirements *req, vk_poolmem_t *mem);	//FTESurf Patch 2742
 qboolean VK_AllocateImageMemory(VkImage image, qboolean dedicated, vk_poolmem_t *mem);	//dedicated should normally be TRUE for render targets
 qboolean VK_AllocateBindImageMemory(vk_image_t *image, qboolean dedicated);	//dedicated should normally be TRUE for render targets
 struct stagingbuf
@@ -679,6 +699,8 @@ qboolean	VK_SCR_UpdateScreen			(void);
 
 void	VKBE_RenderToTextureUpdate2d(qboolean destchanged);
 struct vk_rendertarg *VKBE_RT2D_Bound(void);	//the CSQC 2D target being drawn into, or NULL
+void	VKBE_WantSkyDepth(qboolean want);	//FTESurf Patch 2697: keep the 3D sky's depth of the view drawn next
+texid_t	VKBE_SkyDepth(void);			//and that copy, or NULL: no 3D sky was drawn
 void	VKBE_RT2D_Release(void);			//end a CSQC 2D target QC left bound (frame end)
 qboolean VKBE_RT2D_BindTexture(texid_t tex);	//FTESurf Patch 2203: draw the 2D into an R2D_RT_Configure texture
 void	VKBE_TAAUniforms(const float *reproj, const float *reprojfar, const float *params, const float *size);	//FTESurf Patch 2203

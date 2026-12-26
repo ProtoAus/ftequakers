@@ -23,6 +23,7 @@ static struct
 	struct vk_dlss_pass sr, nr;
 	shader_t *signal, *restore;
 	int querymode, ow, oh;
+	qboolean modeok;
 	unsigned int iw, ih;
 } vkdlss;
 
@@ -38,6 +39,14 @@ static void VK_DLSS_Failed(struct vk_dlss_pass *pass, const char *reason)
 	Con_Printf("[DLSS %s] %s; skipping this effect\n", pass == &vkdlss.nr ? "NR" : "SR", reason);
 	pass->available = false;
 	VK_DLSS_Status(pass, reason);
+}
+
+/*FTESurf Patch 2710: DLSS takes one sample a pixel, so vid_multisample waits while it is on and can run. The setting
+  keeps its value for OpenGL and for when DLSS is off.*/
+static qboolean VK_DLSS_OneSample(void)
+{
+	return (vkdlss.sr.available && vk_dlss.ival && r_renderscale.value > 0 && r_renderscale.value <= 1) ||
+		(vkdlss.nr.available && vk_dlss_nr.ival >= 1 && vk_dlss_nr.ival <= 3);
 }
 
 static qboolean VK_DLSS_Any(void)
@@ -195,7 +204,7 @@ static void VK_DLSS_Init(void)
 	if (vkdlss.sr.available)
 	{
 		VK_DLSS_Status(&vkdlss.sr, "Ready");
-		Con_Printf("[DLSS SR] ready (vk_dlss 1 = Quality, 2 = DLAA, 3 = Balanced, 4 = Performance, 5 = Ultra Performance)\n");
+		Con_Printf("[DLSS SR] ready (vk_dlss 1 = on, from r_renderscale)\n");
 	}
 	if (vkdlss.nr.available)
 	{
@@ -244,22 +253,27 @@ static void VK_DLSS_Shutdown(void)
 	VK_DLSS_Status(&vkdlss.nr, "");
 }
 
-static qboolean VK_DLSS_Size(int mode, pxrect_t rect)
+//FTESurf Patch 2710: the scene's size is r_renderscale's, as FSR's. NVIDIA's modes are fixed scales with a model tuned
+//for each (1, 0.667, 0.58, 0.5, 0.333): the nearest one's goes with ours. Smaller than a third is a third.
+static qboolean VK_DLSS_Size(float scale, pxrect_t rect)
 {
-	if (!vkdlss.sr.available || mode < FTE_NGX_QUALITY || mode > FTE_NGX_ULTRA || rect.width < 64 || rect.height < 32)
+	const int mode = scale > 0.99 ? FTE_NGX_DLAA : scale > 0.62 ? FTE_NGX_QUALITY : scale > 0.54 ? FTE_NGX_BALANCED :
+		scale > 0.41 ? FTE_NGX_PERFORMANCE : FTE_NGX_ULTRA;
+	if (!vkdlss.sr.available || !(scale > 0) || scale > 1 || rect.width < 64 || rect.height < 32)
 		return false;
 	if (mode != vkdlss.querymode || rect.width != vkdlss.ow || rect.height != vkdlss.oh)
 	{
 		vkdlss.querymode = mode;
 		vkdlss.ow = rect.width;
 		vkdlss.oh = rect.height;
-		if (!vkdlss.api->size(mode, rect.width, rect.height, &vkdlss.iw, &vkdlss.ih))
-		{
+		vkdlss.modeok = vkdlss.api->size(mode, rect.width, rect.height, &vkdlss.iw, &vkdlss.ih);
+		if (!vkdlss.modeok)
 			Con_Printf("[DLSS SR] %s for %dx%d\n", vkdlss.api->error(), rect.width, rect.height);
-			vkdlss.iw = vkdlss.ih = 0;
-		}
 	}
-	return vkdlss.iw >= 32 && vkdlss.ih >= 32 && vkdlss.iw <= rect.width && vkdlss.ih <= rect.height;
+	scale = max(scale, 1 / 3.0f);
+	vkdlss.iw = rect.width * scale;
+	vkdlss.ih = rect.height * scale;
+	return vkdlss.modeok && vkdlss.iw >= 32 && vkdlss.ih >= 32 && vkdlss.iw <= rect.width && vkdlss.ih <= rect.height;
 }
 
 static void VK_DLSS_Retire(void *job)
@@ -279,8 +293,8 @@ static void VK_DLSS_View(struct vk_dlss_pass *pass, int mode, qboolean running)
 		pass->resolve = -2;	// reset history even if disabled for only one frame
 	}
 	if (pass->available && !running)
-		VK_DLSS_Status(pass, !mode ? "Ready" : vk.multisamplebits != VK_SAMPLE_COUNT_1_BIT ?
-			"Turn off MSAA" : vk_motion_preview.ival ? "Turn off motion preview" : "Unsupported view or size");
+		VK_DLSS_Status(pass, !mode ? "Ready" : pass == &vkdlss.sr && r_renderscale.value > 1 ? "Needs a render scale of 1 or less" :
+			vk.multisamplebits != VK_SAMPLE_COUNT_1_BIT ? "Turn off MSAA" : vk_motion_preview.ival ? "Turn off motion preview" : "Unsupported view or size");
 }
 
 static struct fte_ngx_image VK_DLSS_Image(const vk_image_t *image, VkImageAspectFlags aspect)

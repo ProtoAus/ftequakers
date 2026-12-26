@@ -106,7 +106,8 @@ static qboolean QDECL VFSSTDIO_Close(vfsfile_t *file)
 	qboolean success;
 	vfsstdiofile_t *intfile = (vfsstdiofile_t*)file;
 	success = !ferror(intfile->handle);
-	fclose(intfile->handle);
+	if (fclose(intfile->handle))
+		success = false;	//FTESurf Patch 2727: the last block is written here, and a full disk says so here
 	Z_Free(file);
 	return success;
 }

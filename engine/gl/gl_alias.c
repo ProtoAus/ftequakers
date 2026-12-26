@@ -4345,6 +4345,8 @@ typedef struct
 	pvscache_t *parts;
 	unsigned int nparts, maxparts;
 	unsigned int used;		//r_entpvssplit_seq when last asked, to pick which of a pair to replace
+	int frame;				//Patch 2729: the frame that first asked; the parts are made when a later frame asks again
+	qboolean split;			//Patch 2729: parts holds the answer
 } entpvssplit_t;
 #define R_ENTPVSSPLIT_SLOTS 128		//a power of two; probed in pairs
 static entpvssplit_t r_entpvssplit[R_ENTPVSSPLIT_SLOTS];
@@ -4409,8 +4411,40 @@ static entpvssplit_t *R_EntPVSSplitFind(model_t *wm, const vec3_t mins, const ve
 	VectorCopy(maxs, e->maxs);
 	e->nparts = 0;
 	e->used = r_entpvssplit_seq;
-	R_EntPVSSplitParts(e, mins, maxs, 0);
+	e->frame = cls.framecount;
+	e->split = false;
 	return e;
+}
+/*
+FTESurf Patch 2729: whether the box touches a leaf whose cluster is in pvs, by one walk down the tree. That is what the
+parts above answer (each part's record lists the clusters of the leaves it touches, and the parts cover the box), without
+making them: a brush that moves or turns has a new box every frame, never found its parts in the table, and split anew for
+every view (surf_demise: a fifth of the main thread). The walk is exact where a part past depth 8 fell back to its headnode.
+*/
+static qboolean R_BoxInPVS(const model_t *wm, int num, const float *mins, const float *maxs, const qbyte *pvs)
+{
+	const mnode_t *node;
+	int s;
+	for (;;)
+	{
+		if (num < 0)
+		{
+			s = wm->leafs[-1 - num].cluster;
+			return s >= 0 && s < wm->numclusters && (pvs[s>>3] & (1<<(s&7)));
+		}
+		node = wm->nodes + num;
+		s = BOX_ON_PLANE_SIDE(mins, maxs, node->plane);
+		if (s == 1)
+			num = node->childnum[0];
+		else if (s == 2)
+			num = node->childnum[1];
+		else
+		{
+			if (R_BoxInPVS(wm, node->childnum[0], mins, maxs, pvs))
+				return true;
+			num = node->childnum[1];
+		}
+	}
 }
 
 qboolean R_EntPVSSplit(model_t *wm, const vec3_t mins, const vec3_t maxs, const qbyte *pvs, int depth)
@@ -4423,6 +4457,16 @@ qboolean R_EntPVSSplit(model_t *wm, const vec3_t mins, const vec3_t maxs, const 
 	{	//Patch 1891
 		entpvssplit_t *e = R_EntPVSSplitFind(wm, mins, maxs);
 		unsigned int p;
+		if (!e->split)
+		{	//Patch 2729: parts only for a box that stays
+			if (e->frame == cls.framecount && (wm->engineflags & MDLF_SOURCEBSP) && wm->nodes && wm->leafs)
+			{
+				r_entpvs_splitq++;
+				return R_BoxInPVS(wm, wm->hulls[0].firstclipnode, mins, maxs, pvs);
+			}
+			R_EntPVSSplitParts(e, mins, maxs, 0);
+			e->split = true;
+		}
 		for (p = 0; p < e->nparts; p++)
 		{
 			r_entpvs_splitq++;
@@ -4753,6 +4797,8 @@ void BE_GenModelBatches(batch_t **batches, const dlight_t *dl, unsigned int bemo
 	r_galias_depthpass = false;	//FTESurf Patch 1911
 	if (cl_numstris && !(r_refdef.flags & (RDF_DISABLEPARTICLES|RDF_WORLDONLY)))
 		BE_GenPolyBatches(batches);
+	if (bemode == BEM_STANDARD && !(r_refdef.flags & (RDF_DISABLEPARTICLES|RDF_WORLDONLY|RDF_NOWORLDMODEL)))
+		CL_WorldMesh_Emit(batches);	//FTESurf Patch 2717: first in its list, so under them
 
 	if (r_batchsort.ival == 2)
 	{	//one frame's report, every pass of it

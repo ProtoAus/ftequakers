@@ -7,6 +7,138 @@ static bih_tstate_t bih_main_ts = {0, 0, 0, 0, -1};
 FTE_TLS bih_tstate_t *bih_ts = &bih_main_ts;
 size_t BIH_ThreadStateSize(void) { return sizeof(bih_tstate_t); }
 void BIH_ThreadState(void *state) { bih_ts = state ? state : &bih_main_ts; }
+
+//FTESurf Patch 2719: sys.h says what it promises. Here because a worker traces with the caller's clip flags.
+#if defined(MULTITHREAD) && defined(FTE_TLS_OK)
+#ifndef _WIN32
+#include <unistd.h>
+#endif
+typedef struct
+{
+	void (QDECL *func)(void *ctx, int worker, int idx);
+	void *ctx;
+	int count;
+	qatomic32_t next;
+	bih_tstate_t flags;
+} parallelfor_t;
+typedef struct
+{
+	parallelfor_t *job;
+	int worker;
+	void *thread;
+} parallelworker_t;
+static FTE_TLS int parallel_inside;
+static int COM_ParallelWorker(void *arg)
+{
+	parallelworker_t *w = arg;
+	parallelfor_t *job = w->job;
+	bih_tstate_t ts = job->flags;
+	int i;
+	BIH_ThreadState(&ts);
+	parallel_inside = true;
+	while ((i = FTE_Atomic32_Inc(&job->next) - 1) < job->count)
+		job->func(job->ctx, w->worker, i);
+	BIH_ThreadState(NULL);
+	return 0;
+}
+static int COM_ParallelThreads(void)
+{
+	static int cores;
+	if (!cores)
+	{
+#ifdef _WIN32
+		const char *e = getenv("NUMBER_OF_PROCESSORS");
+		int n = e ? atoi(e) : 1;
+#else
+		int n = sysconf(_SC_NPROCESSORS_ONLN);
+#endif
+		cores = bound(1, n, PARALLEL_MAX);
+	}
+	return (isDedicated || parallel_inside) ? 1 : cores;
+}
+void QDECL COM_ParallelFor(void (QDECL *func)(void *ctx, int worker, int idx), void *ctx, int count)
+{
+	parallelfor_t job;
+	parallelworker_t w[PARALLEL_MAX];
+	int i, n = min(COM_ParallelThreads(), count);
+	if (n > 1)
+	{
+		job.func = func;
+		job.ctx = ctx;
+		job.count = count;
+		job.next = 0;
+		job.flags = *bih_ts;
+		for (i = 1; i < n; i++)
+		{
+			w[i].job = &job;
+			w[i].worker = i;
+			w[i].thread = Sys_CreateThread("parallel", COM_ParallelWorker, &w[i], THREADP_NORMAL, 0);
+		}
+		parallel_inside = true;
+		while ((i = FTE_Atomic32_Inc(&job.next) - 1) < count)
+			func(ctx, 0, i);
+		parallel_inside = false;
+		for (i = 1; i < n; i++)
+			if (w[i].thread)
+				Sys_WaitOnThread(w[i].thread);
+		return;
+	}
+	for (i = 0; i < count; i++)
+		func(ctx, 0, i);
+}
+typedef struct
+{
+	void (QDECL *func)(void *ctx);
+	void *ctx;
+	void *thread;
+} asyncjob_t;
+static int COM_AsyncThread(void *arg)
+{
+	asyncjob_t *job = arg;
+	job->func(job->ctx);
+	return 0;
+}
+void *QDECL COM_AsyncStart(void (QDECL *func)(void *ctx), void *ctx)
+{
+	asyncjob_t *job;
+	if (COM_ParallelThreads() < 2)
+		return NULL;
+	job = malloc(sizeof(*job));
+	if (!job)
+		return NULL;
+	job->func = func;
+	job->ctx = ctx;
+	job->thread = Sys_CreateThread("async", COM_AsyncThread, job, THREADP_NORMAL, 0);
+	if (!job->thread)
+	{
+		free(job);
+		return NULL;
+	}
+	return job;
+}
+void QDECL COM_AsyncFinish(void *handle)
+{
+	asyncjob_t *job = handle;
+	if (!job)
+		return;
+	Sys_WaitOnThread(job->thread);
+	free(job);
+}
+#else
+void *QDECL COM_AsyncStart(void (QDECL *func)(void *ctx), void *ctx)
+{
+	return NULL;
+}
+void QDECL COM_AsyncFinish(void *handle)
+{
+}
+void QDECL COM_ParallelFor(void (QDECL *func)(void *ctx, int worker, int idx), void *ctx, int count)
+{
+	int i;
+	for (i = 0; i < count; i++)
+		func(ctx, 0, i);
+}
+#endif
 #ifndef SERVERONLY
 #include "glquake.h"
 #endif
@@ -570,7 +702,7 @@ extern cvar_t pm_rotatedboxhulls;	//FTESurf Patch 320, defined in common.c
 
 /*
 ==================
-BIH_TriangleBevels			FTESurf Patch 258
+BIH_TriangleBevel			FTESurf Patch 258
 
 The nine edge-cross-axis bevel planes that an AABB sweep against a triangle
 needs, and that this file has never built.
@@ -619,46 +751,99 @@ the unswept test still calls solid, and PMSrc_TryPlayerMove would clear velocity
 there.  One function means they cannot drift apart.
 ==================
 */
-static int BIH_TriangleBevels(mplane_t *out, const mplane_t *face, const float *p1, const float *p2, const float *p3)
+static qboolean BIH_TriangleBevel(mplane_t *out, const mplane_t *face, const float *const v[3], int e, int a)
 {
 	static const int ev[3][3] = {{0,1,2},{1,2,0},{2,0,1}};	//edge start, edge end, off-vertex
-	const float *v[3];
 	vec3_t edge, axis, n;
-	int e, a, count = 0;
 	float d, l;
 
-	v[0] = p1;
-	v[1] = p2;
-	v[2] = p3;
+	VectorSubtract(v[ev[e][1]], v[ev[e][0]], edge);
+	VectorClear(axis);
+	axis[a] = 1;
+	CrossProduct(edge, axis, n);
+	if (VectorNormalize(n) < 1e-5)
+		return false;	//edge is parallel to this axis; there is no such face
 
-	for (e = 0; e < 3; e++)
-	{
-		VectorSubtract(v[ev[e][1]], v[ev[e][0]], edge);
-		for (a = 0; a < 3; a++)
-		{
-			VectorClear(axis);
-			axis[a] = 1;
-			CrossProduct(edge, axis, n);
-			if (VectorNormalize(n) < 1e-5)
-				continue;	//edge is parallel to this axis; there is no such face
-
-			d = DotProduct(v[ev[e][0]], n);
-			if (DotProduct(v[ev[e][2]], n) > d)
-			{	//point it away from the triangle
-				VectorNegate(n, n);
-				d = -d;
-			}
-
-			l = DotProduct(n, face->normal);
-			if (l < 0)
-				d -= 4*l;	//also support the back of the four-unit slab
-
-			VectorCopy(n, out[count].normal);
-			out[count].dist = d;
-			count++;
-		}
+	d = DotProduct(v[ev[e][0]], n);
+	if (DotProduct(v[ev[e][2]], n) > d)
+	{	//point it away from the triangle
+		VectorNegate(n, n);
+		d = -d;
 	}
-	return count;
+
+	l = DotProduct(n, face->normal);
+	if (l < 0)
+		d -= 4*l;	//also support the back of the four-unit slab
+
+	VectorCopy(n, out->normal);
+	out->dist = d;
+	return true;
+}
+
+/*FTESurf Patch 2747: a triangle's planes, made one at a time as the clippers ask: the face, its back, the three edges,
+  then (bevels) the nine above.  Each needs a square root, all fourteen used to be made before the first was tested, and
+  most triangles near a move are out by the first or second.  The ramp fix's search (PMSrc_FindRecoveryPlane, 27 sweeps
+  a bump) spent 5 to 7 ms a move on them at the foot of a bhop_canals wall.*/
+typedef struct
+{
+	const float *v[3];
+	vec3_t edge1, edge2, edge3;
+	qboolean bevels;
+	int bevel;	//the next of the nine
+	int count;	//made so far
+	mplane_t planes[5+9];
+} bihtriplanes_t;
+static const mplane_t *BIH_TriangleNextPlane(bihtriplanes_t *t)
+{
+	mplane_t *p = &t->planes[t->count];
+	switch(t->count)
+	{
+	case 0:
+		VectorSubtract(t->v[0], t->v[1], t->edge1);
+		VectorSubtract(t->v[2], t->v[1], t->edge2);
+		VectorSubtract(t->v[0], t->v[2], t->edge3);
+		CrossProduct(t->edge1, t->edge2, p->normal);
+		VectorNormalize(p->normal);
+		p->dist = DotProduct(t->v[0], p->normal);
+		break;
+	case 1:
+		VectorNegate(t->planes[0].normal, p->normal);
+		p->dist = -t->planes[0].dist + 4;
+		break;
+
+	//determine edges
+	//FIXME: use adjacency info
+	case 2:
+		CrossProduct(t->edge1, t->planes[0].normal, p->normal);
+		VectorNormalize(p->normal);
+		p->dist = DotProduct(t->v[1], p->normal);
+		break;
+	case 3:
+		CrossProduct(t->planes[0].normal, t->edge2, p->normal);
+		VectorNormalize(p->normal);
+		p->dist = DotProduct(t->v[2], p->normal);
+		break;
+	case 4:
+		CrossProduct(t->planes[0].normal, t->edge3, p->normal);
+		VectorNormalize(p->normal);
+		p->dist = DotProduct(t->v[0], p->normal);
+		break;
+	default:
+		if (!t->bevels)
+			return NULL;
+		while (t->bevel < 9)
+		{
+			int b = t->bevel++;
+			if (BIH_TriangleBevel(p, &t->planes[0], t->v, b/3, b%3))
+			{
+				t->count++;
+				return p;
+			}
+		}
+		return NULL;
+	}
+	t->count++;
+	return p;
 }
 
 /*FTESurf Patch 1630: Patch 256 assumed a Source face's outward normal is (side ? -plane : +plane) and re-wound every
@@ -679,9 +864,7 @@ static void BIH_ClipToTriangle(struct bihtrace_s *fte_restrict tr, const struct 
 {
 	int i, j;
 	float *p1, *p2, *p3;
-	vec3_t edge1, edge2, edge3;
-	mplane_t planes[5+9];	//FTESurf Patch 258: +9 edge-cross-axis bevels
-	int numplanes;
+	bihtriplanes_t tri;
 	const mplane_t *plane;
 	vec3_t tmins, tmaxs;
 
@@ -692,6 +875,8 @@ static void BIH_ClipToTriangle(struct bihtrace_s *fte_restrict tr, const struct 
 	float		d1, d2;
 	qboolean	getout, startout;
 	float		f;
+	float		boxenter, boxleave;
+	qboolean	boxout;
 	static const mplane_t	bboxplanes[6] =
 	{
 		{{1, 0, 0}},
@@ -726,37 +911,63 @@ static void BIH_ClipToTriangle(struct bihtrace_s *fte_restrict tr, const struct 
 			return;
 	}
 
-	VectorSubtract(p1, p2, edge1);
-	VectorSubtract(p3, p2, edge2);
-	VectorSubtract(p1, p3, edge3);
-	CrossProduct(edge1, edge2, planes[0].normal);
-	VectorNormalize(planes[0].normal);
-	planes[0].dist = DotProduct(p1, planes[0].normal);
-	VectorNegate(planes[0].normal, planes[1].normal);
-	planes[1].dist = -planes[0].dist + 4;
+	/*FTESurf Patch 2747: the box's own six planes first, for a verdict of "no" only: they need no normal.  enterfrac only
+	  grows and leavefrac only falls, so once the enter is past the leave or past what the trace has already hit, no
+	  further plane can make this triangle count; the six are gone through again below, in their old place, for the
+	  triangles that remain, so that which plane is reported does not change.*/
+	boxenter = -1;
+	boxleave = 2;
+	boxout = false;
+	if (tr->shape)
+	{
+		for (i = 0; i < countof(bboxplanes); i++)
+		{
+			if (i < 3)
+			{	//positive normal
+				dist = tr->size.min[i];
+				dist = tmaxs[i] - dist;
+				d1 = tr->startpos[i] - dist;
+				d2 = tr->endpos[i] - dist;
+			}
+			else
+			{	//negative normal
+				j = i-3;
+				dist = -tr->size.max[j];
+				dist = -tmins[j] - dist;
+				d1 = -tr->startpos[j] - dist;
+				d2 = -tr->endpos[j] - dist;
+			}
+			if (d1 > 0)
+			{
+				if (d2 >= d1)
+					return;
+				boxout = true;
+			}
+			else if (d2 <= 0)
+				continue;
+			f = (d1) / (d1-d2);
+			if (d1 > d2)
+			{
+				if (f > boxenter)
+					boxenter = f;
+			}
+			else if (f < boxleave)
+				boxleave = f;
+		}
+		if (boxout && (boxenter > boxleave || boxenter > tr->trace.truefraction))
+			return;
+	}
 
-	//determine edges
-	//FIXME: use adjacency info
-	CrossProduct(edge1, planes[0].normal, planes[2].normal);
-	VectorNormalize(planes[2].normal);
-	planes[2].dist = DotProduct(p2, planes[2].normal);
-
-	CrossProduct(planes[0].normal, edge2, planes[3].normal);
-	VectorNormalize(planes[3].normal);
-	planes[3].dist = DotProduct(p3, planes[3].normal);
-
-	CrossProduct(planes[0].normal, edge3, planes[4].normal);
-	VectorNormalize(planes[4].normal);
-	planes[4].dist = DotProduct(p1, planes[4].normal);
-
-	/*FTESurf Patch 258 -- see the essay above BIH_TriangleBevels.  Only for a
+	tri.v[0] = p1;
+	tri.v[1] = p2;
+	tri.v[2] = p3;
+	tri.count = tri.bevel = 0;
+	/*FTESurf Patch 258 -- see the essay above BIH_TriangleBevel.  Only for a
 	  shaped trace: a point trace's Minkowski sum IS the prism, so the three
 	  in-plane planes above are already exact for it and these would be pure
 	  cost.  tr->shape is 0 for shape_ispoint, which is the same test the axial
 	  bevel block below uses. */
-	numplanes = 5;
-	if (tr->shape && pm_trisoup_bevels.ival)
-		numplanes += BIH_TriangleBevels(planes+numplanes, &planes[0], p1, p2, p3);
+	tri.bevels = tr->shape && pm_trisoup_bevels.ival;
 
 	nearfrac=0;
 	enterfrac = -1;
@@ -766,7 +977,7 @@ static void BIH_ClipToTriangle(struct bihtrace_s *fte_restrict tr, const struct 
 	getout = false;
 	startout = false;
 
-	for (i=0, plane = planes ; i<numplanes ; i++, plane++)	//FTESurf Patch 258: numplanes, not countof
+	while ((plane = BIH_TriangleNextPlane(&tri)))
 	{
 		calcdist(dist, plane)
 
@@ -802,6 +1013,8 @@ static void BIH_ClipToTriangle(struct bihtrace_s *fte_restrict tr, const struct 
 			if (f < leavefrac)
 				leavefrac = f;
 		}
+		if ((startout || boxout) && (enterfrac > leavefrac || enterfrac > boxleave || boxenter > leavefrac || enterfrac > tr->trace.truefraction))
+			return;	//Patch 2747
 	}
 
 	if (tr->shape)	//bevel the brush axially (to match the player's bbox), in case that wasn't already done
@@ -881,8 +1094,8 @@ static void BIH_ClipToTriangle(struct bihtrace_s *fte_restrict tr, const struct 
 
 			//FTESurf Patch 258: see the essay above this function.  u is always
 			//assigned by the test above, and is the bbox-plane index when it is
-			//in range; otherwise clipplane points into planes[].
-			bih_probe_plane = (u < countof(bboxplanes))?100+(int)u:(int)(clipplane-planes);
+			//in range; otherwise clipplane points into tri.planes[].
+			bih_probe_plane = (u < countof(bboxplanes))?100+(int)u:(int)(clipplane-tri.planes);
 			VectorCopy(clipplane->normal, bih_probe_norm);
 			VectorCopy(p1, bih_probe_tri[0]);
 			VectorCopy(p2, bih_probe_tri[1]);
@@ -910,9 +1123,7 @@ static void BIH_TestToTriangle(struct bihtrace_s *fte_restrict tr, const struct 
 {
 	int j;
 	float *p1, *p2, *p3;
-	vec3_t edge1, edge2, edge3;
-	mplane_t planes[5+9];	//FTESurf Patch 258: +9, and it MUST match BIH_ClipToTriangle
-	int numplanes;
+	bihtriplanes_t tri;	//FTESurf Patch 258: it MUST match BIH_ClipToTriangle
 	const mplane_t *plane;
 	vec3_t tmins, tmaxs;
 
@@ -953,42 +1164,7 @@ static void BIH_TestToTriangle(struct bihtrace_s *fte_restrict tr, const struct 
 			return;
 	}
 
-	VectorSubtract(p1, p2, edge1);
-	VectorSubtract(p3, p2, edge2);
-	VectorSubtract(p1, p3, edge3);
-	CrossProduct(edge1, edge2, planes[0].normal);
-	VectorNormalize(planes[0].normal);
-	planes[0].dist = DotProduct(p1, planes[0].normal);
-	VectorNegate(planes[0].normal, planes[1].normal);
-	planes[1].dist = -planes[0].dist + 4;
-
-	//determine edges
-	//FIXME: use adjacency info
-	CrossProduct(edge1, planes[0].normal, planes[2].normal);
-	VectorNormalize(planes[2].normal);
-	planes[2].dist = DotProduct(p2, planes[2].normal);
-
-	CrossProduct(planes[0].normal, edge2, planes[3].normal);
-	VectorNormalize(planes[3].normal);
-	planes[3].dist = DotProduct(p3, planes[3].normal);
-
-	CrossProduct(planes[0].normal, edge3, planes[4].normal);
-	VectorNormalize(planes[4].normal);
-	planes[4].dist = DotProduct(p1, planes[4].normal);
-
-	//FTESurf Patch 258: in lockstep with BIH_ClipToTriangle, via the same builder.
-	numplanes = 5;
-	if (tr->shape && pm_trisoup_bevels.ival)
-		numplanes += BIH_TriangleBevels(planes+numplanes, &planes[0], p1, p2, p3);
-
-	for (i=0, plane = planes; i<numplanes ; i++, plane++)
-	{
-		calcdist(dist, plane)
-		d1 = DotProduct (tr->startpos, plane->normal) - dist;
-		if (d1 > 0)
-			return;
-	}
-
+	//FTESurf Patch 2747: before the triangle's own planes, which need normals; any plane in front is a no
 	if (tr->shape)	//bevel the brush axially (to match the player's bbox), in case that wasn't already done
 	for (i=0, plane = bboxplanes; i<countof(bboxplanes) ; i++, plane++)
 	{
@@ -1007,6 +1183,20 @@ static void BIH_TestToTriangle(struct bihtrace_s *fte_restrict tr, const struct 
 		}
 
 		// if completely in front of face, no intersection
+		if (d1 > 0)
+			return;
+	}
+
+	//FTESurf Patch 258: in lockstep with BIH_ClipToTriangle, via the same builder.
+	tri.v[0] = p1;
+	tri.v[1] = p2;
+	tri.v[2] = p3;
+	tri.count = tri.bevel = 0;
+	tri.bevels = tr->shape && pm_trisoup_bevels.ival;
+	while ((plane = BIH_TriangleNextPlane(&tri)))
+	{
+		calcdist(dist, plane)
+		d1 = DotProduct (tr->startpos, plane->normal) - dist;
 		if (d1 > 0)
 			return;
 	}
@@ -2575,34 +2765,6 @@ static unsigned int BIH_NativeContents(struct model_s *mod, int hulloverride, co
   sort was the whole residual.  See ENGINE_PATCHES.md patches 322 and 323, and
   cfg/testrun/p322det.cfg, which is the falsifier for both.
 */
-static int QDECL BIH_Sort_X (const void *va, const void *vb)
-{
-	const struct bihleaf_s *a = va, *b = vb;
-	float am = a->maxs[0]+a->mins[0];
-	float bm = b->maxs[0]+b->mins[0];
-	if (am < bm) return -1;		/*ftesurf P323: 3-way, and NaN falls to 0*/
-	if (am > bm) return  1;
-	return 0;
-}
-static int QDECL BIH_Sort_Y (const void *va, const void *vb)
-{
-	const struct bihleaf_s *a = va, *b = vb;
-	float am = a->maxs[1]+a->mins[1];
-	float bm = b->maxs[1]+b->mins[1];
-	if (am < bm) return -1;		/*ftesurf P323: 3-way, and NaN falls to 0*/
-	if (am > bm) return  1;
-	return 0;
-}
-static int QDECL BIH_Sort_Z (const void *va, const void *vb)
-{
-	const struct bihleaf_s *a = va, *b = vb;
-	float am = a->maxs[2]+a->mins[2];
-	float bm = b->maxs[2]+b->mins[2];
-	if (am < bm) return -1;		/*ftesurf P323: 3-way, and NaN falls to 0*/
-	if (am > bm) return  1;
-	return 0;
-}
-
 /*
 ftesurf Patch 323: a stable bottom-up merge sort, replacing qsort.
 
@@ -2613,11 +2775,25 @@ file gave them, which is the same on every machine.  No libc is consulted.
 Bottom-up rather than recursive so there is one scratch buffer for the whole
 build and no per-node allocation; `scratch` must hold `numleafs` entries and is
 owned by BIH_Build.
+
+FTESurf Patch 2720: the same merges on eight-byte keys, then the leaves are moved once.  Moving whole leaves (over 60 bytes)
+at every level of every node's sort was most of a big map's build.  A merge takes the left run unless its key is greater,
+which is what `cmp <= 0` said, NaN included, so the order is the same one.
 */
-static void BIH_SortLeafs (struct bihleaf_s *leafs, size_t numleafs, struct bihleaf_s *scratch,
-                           int (QDECL *cmp) (const void *va, const void *vb))
+struct bihkey_s
 {
+	float v;	//twice the box's middle on the axis
+	unsigned int idx;
+};
+static void BIH_SortLeafs (struct bihleaf_s *leafs, size_t numleafs, struct bihleaf_s *scratch, struct bihkey_s *keys, int axis)
+{
+	struct bihkey_s *in = keys, *out = keys+numleafs, *t;
 	size_t width, i;
+	for (i = 0; i < numleafs; i++)
+	{
+		in[i].v = leafs[i].maxs[axis]+leafs[i].mins[axis];
+		in[i].idx = i;
+	}
 	for (width = 1; width < numleafs; width *= 2)
 	{
 		for (i = 0; i < numleafs; i += width*2)
@@ -2628,23 +2804,101 @@ static void BIH_SortLeafs (struct bihleaf_s *leafs, size_t numleafs, struct bihl
 			if (rend > numleafs) rend = numleafs;
 			while (l < lend && r < rend)
 			{
-				if (cmp(&leafs[l], &leafs[r]) <= 0)
-					scratch[o++] = leafs[l++];
-				else
-					scratch[o++] = leafs[r++];
+				unsigned int right = in[l].v > in[r].v;
+				out[o++] = in[right ? r : l];
+				r += right;
+				l += !right;
 			}
 			while (l < lend)
-				scratch[o++] = leafs[l++];
+				out[o++] = in[l++];
 			while (r < rend)
-				scratch[o++] = leafs[r++];
+				out[o++] = in[r++];
 		}
-		memcpy(leafs, scratch, numleafs*sizeof(*leafs));
+		t = in;
+		in = out;
+		out = t;
 	}
+	for (i = 0; i < numleafs; i++)
+		scratch[i] = leafs[in[i].idx];
+	memcpy(leafs, scratch, numleafs*sizeof(*leafs));
+}
+#endif
+#ifdef BIH_USEBIH
+//The two halves of a big node's build, either side of its children's (Patch 2720: apart, for BIH_BuildParallel).
+//First: which axis splits it, and its leaves in order along that.
+static void BIH_SplitNode (struct bihnode_s *node, struct bihleaf_s *leafs, size_t numleafs, struct bihleaf_s *scratch, struct bihkey_s *keys)
+{
+	struct bihbox_s bounds;
+	size_t i, j;
+	VectorCopy(leafs[0].mins, bounds.min);
+	VectorCopy(leafs[0].maxs, bounds.max);
+	for (i = 1; i < numleafs; i++)
+	{
+		for(j = 0; j < 3; j++)
+		{
+			if (bounds.min[j] > leafs[i].mins[j])
+				bounds.min[j] = leafs[i].mins[j];
+			if (bounds.max[j] < leafs[i].maxs[j])
+				bounds.max[j] = leafs[i].maxs[j];
+		}
+	}
+#if 1
+	{	//balanced by counts
+		vec3_t mid;
+		int onleft[3], onright[3], weight[3];
+		VectorAvg(bounds.max, bounds.min, mid);
+		VectorClear(onleft);
+		VectorClear(onright);
+		for (i = 0; i < numleafs; i++)
+		{
+			for (j = 0; j < 3; j++)
+			{	//ignore leafs that split the node.
+				if (leafs[i].maxs[j] < mid[j])
+					onleft[j]++;
+				if (mid[j] > leafs[i].mins[j])
+					onright[j]++;
+			}
+		}
+		for (j = 0; j < 3; j++)
+			weight[j] = onleft[j]+onright[j] - abs(onleft[j]-onright[j]);
+		//pick the most balanced.
+		if (weight[0] > weight[1] && weight[0] > weight[2])
+			node->type = BIH_X;
+		else if (weight[1] > weight[2])
+			node->type = BIH_Y;
+		else
+			node->type = BIH_Z;
+	}
+#else
+	{	//balanced by volume
+		vec3_t size;
+		VectorSubtract(bounds.max, bounds.min, size);
+		if (size[0] > size[1] && size[0] > size[2])
+			node->type = BIH_X;
+		else if (size[1] > size[2])
+			node->type = BIH_Y;
+		else
+			node->type = BIH_Z;*/
+	}
+#endif
+	BIH_SortLeafs(leafs, numleafs, scratch, keys, node->type-BIH_X);	/*ftesurf P323: was qsort*/
+}
+//Last: where each child's boxes end on that axis.
+static struct bihbox_s BIH_JoinNode (struct bihnode_s *node, const struct bihbox_s *left, const struct bihbox_s *right)
+{
+	struct bihbox_s bounds = *left;
+	node->bihnode.cmin[0] = left->min[node->type-BIH_X];
+	node->bihnode.cmax[0] = left->max[node->type-BIH_X];
+	node->bihnode.cmin[1] = right->min[node->type-BIH_X];
+	node->bihnode.cmax[1] = right->max[node->type-BIH_X];
+	AddPointToBounds(right->min, bounds.min, bounds.max);
+	AddPointToBounds(right->max, bounds.min, bounds.max);
+	return bounds;
 }
 #endif
 /*ftesurf P323: `scratch` (numleafs entries, owned by BIH_Build) is the stable
   sort's workspace -- threaded down rather than allocated per node.*/
-static struct bihbox_s BIH_BuildNode (struct bihnode_s *node, struct bihnode_s **freenodes, struct bihleaf_s *leafs, size_t numleafs, struct bihleaf_s *scratch)
+static struct bihbox_s BIH_BuildNode (struct bihnode_s *node, struct bihnode_s **freenodes, struct bihleaf_s *leafs, size_t numleafs, struct bihleaf_s *scratch, struct bihkey_s *keys)
 {
 	struct bihbox_s bounds;
 #ifndef SERVERONLY
@@ -2669,79 +2923,19 @@ static struct bihbox_s BIH_BuildNode (struct bihnode_s *node, struct bihnode_s *
 #ifdef BIH_USEBIH
 	else if (numleafs >= 8)	//the leaf just gives the brush pointer.
 	{
-		size_t i, j;
 		size_t numleft = numleafs / 2;	//this ends up splitting at the median point.
 		size_t numright = numleafs - numleft;
 		struct bihbox_s left, right;
 		struct bihnode_s *cnodes;
-		static int (QDECL *sorts[3]) (const void *va, const void *vb) = {BIH_Sort_X, BIH_Sort_Y, BIH_Sort_Z};
-		VectorCopy(leafs[0].mins, bounds.min);
-		VectorCopy(leafs[0].maxs, bounds.max);
-		for (i = 1; i < numleafs; i++)
-		{
-			for(j = 0; j < 3; j++)
-			{
-				if (bounds.min[j] > leafs[i].mins[j])
-					bounds.min[j] = leafs[i].mins[j];
-				if (bounds.max[j] < leafs[i].maxs[j])
-					bounds.max[j] = leafs[i].maxs[j];
-			}
-		}
-#if 1
-		{	//balanced by counts
-			vec3_t mid;
-			int onleft[3], onright[3], weight[3];
-			VectorAvg(bounds.max, bounds.min, mid);
-			VectorClear(onleft);
-			VectorClear(onright);
-			for (i = 0; i < numleafs; i++)
-			{
-				for (j = 0; j < 3; j++)
-				{	//ignore leafs that split the node.
-					if (leafs[i].maxs[j] < mid[j])
-						onleft[j]++;
-					if (mid[j] > leafs[i].mins[j])
-						onright[j]++;
-				}
-			}
-			for (j = 0; j < 3; j++)
-				weight[j] = onleft[j]+onright[j] - abs(onleft[j]-onright[j]);
-			//pick the most balanced.
-			if (weight[0] > weight[1] && weight[0] > weight[2])
-				node->type = BIH_X;
-			else if (weight[1] > weight[2])
-				node->type = BIH_Y;
-			else
-				node->type = BIH_Z;
-		}
-#else
-		{	//balanced by volume
-			vec3_t size;
-			VectorSubtract(bounds.max, bounds.min, size);
-			if (size[0] > size[1] && size[0] > size[2])
-				node->type = BIH_X;
-			else if (size[1] > size[2])
-				node->type = BIH_Y;
-			else
-				node->type = BIH_Z;*/
-		}
-#endif
-		BIH_SortLeafs(leafs, numleafs, scratch, sorts[node->type-BIH_X]);	/*ftesurf P323: was qsort*/
+		BIH_SplitNode(node, leafs, numleafs, scratch, keys);
 
 		cnodes = *freenodes;
 		*freenodes += 2;
 		node->bihnode.firstchild = cnodes - node;
-		left = BIH_BuildNode (cnodes+0, freenodes, leafs, numleft, scratch);
-		right = BIH_BuildNode (cnodes+1, freenodes, &leafs[numleft], numright, scratch);
+		left = BIH_BuildNode (cnodes+0, freenodes, leafs, numleft, scratch, keys);
+		right = BIH_BuildNode (cnodes+1, freenodes, &leafs[numleft], numright, scratch, keys);
 
-		node->bihnode.cmin[0] = left.min[node->type-BIH_X];
-		node->bihnode.cmax[0] = left.max[node->type-BIH_X];
-		node->bihnode.cmin[1] = right.min[node->type-BIH_X];
-		node->bihnode.cmax[1] = right.max[node->type-BIH_X];
-
-		bounds = left;
-		AddPointToBounds(right.min, bounds.min, bounds.max);
-		AddPointToBounds(right.max, bounds.min, bounds.max);
+		bounds = BIH_JoinNode(node, &left, &right);
 	}
 #endif
 #ifdef BIH_USEBVH
@@ -2752,7 +2946,6 @@ static struct bihbox_s BIH_BuildNode (struct bihnode_s *node, struct bihnode_s *
 		size_t numright = numleafs - numleft;
 		struct bihbox_s left, right;
 		struct bihnode_s *cnodes;
-		static int (QDECL *sorts[3]) (const void *va, const void *vb) = {CM_SortBIH_X, CM_SortBIH_Y, CM_SortBIH_Z};
 		VectorCopy(leafs[0].mins, bounds.min);
 		VectorCopy(leafs[0].maxs, bounds.max);
 		for (i = 1; i < numleafs; i++)
@@ -2804,13 +2997,13 @@ static struct bihbox_s BIH_BuildNode (struct bihnode_s *node, struct bihnode_s *
 				node->type = BVH_Z;*/
 		}
 #endif
-		BIH_SortLeafs(leafs, numleafs, scratch, sorts[node->type-BVH_X]);	/*ftesurf P323: was qsort*/
+		BIH_SortLeafs(leafs, numleafs, scratch, keys, node->type-BVH_X);	/*ftesurf P323: was qsort*/
 
 		cnodes = *freenodes;
 		*freenodes += 2;
 		node->bvhnode.firstchild = cnodes - node;
-		left = BIH_BuildNode (cnodes+0, freenodes, leafs, numleft, scratch);
-		right = BIH_BuildNode (cnodes+1, freenodes, &leafs[numleft], numright, scratch);
+		left = BIH_BuildNode (cnodes+0, freenodes, leafs, numleft, scratch, keys);
+		right = BIH_BuildNode (cnodes+1, freenodes, &leafs[numleft], numright, scratch, keys);
 
 		node->bvhnode.min[0] = min(left.min[0], right.min[0]);
 		node->bvhnode.min[1] = min(left.min[1], right.min[1]);
@@ -2838,16 +3031,88 @@ static struct bihbox_s BIH_BuildNode (struct bihnode_s *node, struct bihnode_s *
 		node->group.firstchild = cnodes - node;
 		node->group.numchildren = numleafs;
 
-		bounds = BIH_BuildNode(cnodes+0, freenodes, leafs+0, 1, scratch);
+		bounds = BIH_BuildNode(cnodes+0, freenodes, leafs+0, 1, scratch, keys);
 		for (i = 1; i < numleafs; i++)
 		{
-			cb = BIH_BuildNode(cnodes+i, freenodes, leafs+i, 1, scratch);
+			cb = BIH_BuildNode(cnodes+i, freenodes, leafs+i, 1, scratch, keys);
 			AddPointToBounds(cb.min, bounds.min, bounds.max);
 			AddPointToBounds(cb.max, bounds.min, bounds.max);
 		}
 	}
 	return bounds;
 }
+
+#ifdef BIH_USEBIH
+/*FTESurf Patch 2720: a big tree's branches built side by side.  A branch takes a number of nodes that follows from its
+  number of leaves alone, so each is told where its nodes start and the tree is, node for node, the one the recursion makes.*/
+#define BIH_PARLEVELS	4	//16 branches
+#define BIH_PARLEAFS	8192	//fewer: not worth the threads
+typedef struct
+{
+	struct bihnode_s *node, *freenodes;
+	struct bihleaf_s *leafs, *scratch;
+	struct bihkey_s *keys;
+	size_t numleafs;
+	struct bihbox_s bounds;
+} bihbranch_t;
+static size_t BIH_NodesBelow (size_t numleafs)
+{
+	if (numleafs == 1)
+		return 0;
+	if (numleafs < 8)
+		return numleafs;
+	return 2 + BIH_NodesBelow(numleafs/2) + BIH_NodesBelow(numleafs - numleafs/2);
+}
+static void QDECL BIH_SplitBranch (void *ctx, int worker, int idx)
+{
+	bihbranch_t *b = (bihbranch_t*)ctx + idx;
+	BIH_SplitNode(b->node, b->leafs, b->numleafs, b->scratch, b->keys);
+}
+static void QDECL BIH_BuildBranch (void *ctx, int worker, int idx)
+{
+	bihbranch_t *b = (bihbranch_t*)ctx + idx;
+	struct bihnode_s *freenodes = b->freenodes;
+	b->bounds = BIH_BuildNode(b->node, &freenodes, b->leafs, b->numleafs, b->scratch, b->keys);
+}
+static void BIH_BuildParallel (struct bihnode_s *nodes, struct bihnode_s **freenodes, struct bihleaf_s *leafs, size_t numleafs, struct bihleaf_s *scratch, struct bihkey_s *keys)
+{
+	bihbranch_t tree[(2<<BIH_PARLEVELS)-1], *b;	//a heap: the children of i are i*2+1 and i*2+2
+	int level, first, i;
+	memset(tree, 0, sizeof(tree));
+	tree[0].node = nodes;
+	tree[0].freenodes = *freenodes;
+	tree[0].leafs = leafs;
+	tree[0].scratch = scratch;
+	tree[0].keys = keys;
+	tree[0].numleafs = numleafs;
+	for (level = 0; level < BIH_PARLEVELS; level++)
+	{
+		first = (1<<level)-1;
+		COM_ParallelFor(BIH_SplitBranch, tree+first, 1<<level);
+		for (i = first; i < first+(1<<level); i++)
+		{
+			size_t numleft = tree[i].numleafs/2;
+			b = &tree[i*2+1];
+			tree[i].node->bihnode.firstchild = tree[i].freenodes - tree[i].node;
+			b[0] = b[1] = tree[i];
+			b[0].node = tree[i].freenodes+0;
+			b[1].node = tree[i].freenodes+1;
+			b[0].numleafs = numleft;
+			b[1].numleafs -= numleft;
+			b[0].freenodes = tree[i].freenodes+2;
+			b[1].freenodes = b[0].freenodes + BIH_NodesBelow(numleft);
+			b[1].leafs += numleft;
+			b[1].scratch += numleft;
+			b[1].keys += numleft*2;
+		}
+	}
+	first = (1<<BIH_PARLEVELS)-1;
+	COM_ParallelFor(BIH_BuildBranch, tree+first, 1<<BIH_PARLEVELS);
+	for (i = first-1; i >= 0; i--)
+		tree[i].bounds = BIH_JoinNode(tree[i].node, &tree[i*2+1].bounds, &tree[i*2+2].bounds);
+	*freenodes += BIH_NodesBelow(numleafs);
+}
+#endif
 
 #if defined(Q2BSPS) || defined(Q3BSPS)
 /*
@@ -3196,7 +3461,7 @@ typedef struct
   triangle has no area: its planes then have zero normals and a point trace is startsolid anywhere its box overlaps
   (review 3), so such a triangle leaves the tree unclaimed.  A brush is capped only by its own sides -- VBSP adds the
   six axial bevels, but nothing here enforces it (Patch 318 skips axial edges) -- so a brush must carry all six, at
-  its leaf box within a unit.  Any other leaf type, and any non-finite box, leaves the tree unclaimed.*/
+  its leaf box within a unit (P2724: or tilted from axial by next to nothing).  Any other leaf type, and any non-finite box, leaves the tree unclaimed.*/
 static qboolean BIH_LeafClaims (const struct bihleaf_s *leaf)
 {
 	int a, k;
@@ -3235,11 +3500,19 @@ static qboolean BIH_LeafClaims (const struct bihleaf_s *leaf)
 					continue;
 				for (a = 0; a < 3; a++)
 				{
-					if (pl->normal[(a+1)%3] != 0 || pl->normal[(a+2)%3] != 0)
+					/*FTESurf Patch 2724: a .phy's own face stands in for an axial side when it is within 1e-4 of one
+					  (VBSP_PhyPlane), and most props have such a face, tilted by 1e-8 or so: 337 of bhop_canals' models were
+					  left unclaimed by a test for exactly axial. A tilted side caps the box less exactly, by its tilt times how
+					  far along it a contact can be: the leaf's own size and BIH_CLAIMREACH for the trace's. Half a unit at most,
+					  which PM_REACHSLOP has room for beside the unit below; no claim is made for a bigger trace (pmovetst.c).*/
+					int u = (a+1)%3, v = (a+2)%3;
+					if (!(fabs(pl->normal[a]) > 0.9999f &&
+						fabs(pl->normal[u]) * (max(fabs(leaf->mins[u]), fabs(leaf->maxs[u])) + BIH_CLAIMREACH) +
+						fabs(pl->normal[v]) * (max(fabs(leaf->mins[v]), fabs(leaf->maxs[v])) + BIH_CLAIMREACH) <= 0.5f))
 						continue;
-					if (pl->normal[a] == 1 && fabs(pl->dist - leaf->maxs[a]) <= 1)
+					if (pl->normal[a] > 0 && fabs(pl->dist - leaf->maxs[a]) <= 1)
 						found |= 1u<<(a*2);
-					else if (pl->normal[a] == -1 && fabs(pl->dist + leaf->mins[a]) <= 1)
+					else if (pl->normal[a] < 0 && fabs(pl->dist + leaf->mins[a]) <= 1)
 						found |= 1u<<(a*2+1);
 				}
 			}
@@ -3255,6 +3528,7 @@ void BIH_Build (model_t *mod, struct bihleaf_s *leafs, size_t numleafs)
 	size_t numnodes, i;
 	struct bihnode_s *nodes, *tmpnodes;
 	struct bihleaf_s *scratch;
+	struct bihkey_s *keys;
 	bihhead_t *head;
 
 	if (!numleafs)
@@ -3288,7 +3562,14 @@ void BIH_Build (model_t *mod, struct bihleaf_s *leafs, size_t numleafs)
 		  before we return; the tree lives in mod->memgroup and never points
 		  into it.*/
 		scratch = BZ_Malloc(sizeof(*scratch)*numleafs);
-		BIH_BuildNode(nodes, &tmpnodes, leafs, numleafs, scratch);
+		keys = BZ_Malloc(sizeof(*keys)*numleafs*2);
+#ifdef BIH_USEBIH
+		if (numleafs >= BIH_PARLEAFS)
+			BIH_BuildParallel(nodes, &tmpnodes, leafs, numleafs, scratch, keys);
+		else
+#endif
+			BIH_BuildNode(nodes, &tmpnodes, leafs, numleafs, scratch, keys);
+		BZ_Free(keys);
 		BZ_Free(scratch);
 		if (tmpnodes > nodes+numnodes)
 			Sys_Error("CM_BuildBIH: generated wrong number of nodes");

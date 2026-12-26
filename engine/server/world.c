@@ -2479,7 +2479,7 @@ static void World_ClipToLinks (world_t *w, areagridlink_t *node, moveclip_t *cli
 	}
 }
 #if defined(HAVE_CLIENT) && defined(CSQC_DAT)
-cvar_t csqc_emptygrid = CVARD("csqc_emptygrid", "1", "Skip collision-routine calls for empty CSQC area-grid cells; occupied-cell order and trace behavior are unchanged.");
+cvar_t csqc_emptygrid = CVARD("csqc_emptygrid", "1", "Skip collision-routine calls for empty area-grid cells; occupied-cell order and trace behavior are unchanged.");
 cvar_t csqc_linewalk = CVARD("csqc_linewalk", "1", "Server setting: faster client script traces. 0 off, 1 on.");
 static struct {unsigned int traces, fallbacks, checked, differed; unsigned long long cells, boxcells, boxskips, traced, rebuilds, visits;} lw_stats;
 
@@ -2909,6 +2909,7 @@ static qboolean World_ClipToAllLinksFast (world_t *w, moveclip_t *clip)
 static void World_ClipToAllLinks (world_t *w, moveclip_t *clip)
 {
 	int ming[2], maxg[2], g[2];
+	qboolean skipempty = true;	//FTESurf Patch 2743: the server's world too
 #if defined(HAVE_CLIENT) && defined(CSQC_DAT)
 	extern world_t csqc_world;
 	if (csqc_linewalk.ival && w == &csqc_world && !lw_stalecount && World_LineWalkEligible(clip) && World_ClipToAllLinksFast(w, clip))
@@ -2920,28 +2921,15 @@ static void World_ClipToAllLinks (world_t *w, moveclip_t *clip)
 	CALCAREAGRIDBOUNDS(w, clip->boxmins, clip->boxmaxs);
 
 #if defined(HAVE_CLIENT) && defined(CSQC_DAT)
-	{
-		if (csqc_emptygrid.ival && w == &csqc_world)
-		{
-			areagridlink_t *node;
-			// Empty calls have no side effects. Keep every occupied head in order.
-			for (g[0] = ming[0]; g[0] < maxg[0]; g[0]++)
-				for (g[1] = ming[1]; g[1] < maxg[1]; g[1]++)
-				{
-					node = &w->gridareas[g[0] + g[1]*w->gridsize[0]];
-					if (node->l.next == &node->l)
-						continue;
-					World_ClipToLinks(w, node, clip);
-				}
-			return;
-		}
-	}
+	skipempty = !!csqc_emptygrid.ival;
 #endif
-
 	for (    g[0] = ming[0]; g[0] < maxg[0]; g[0]++)
 		for (g[1] = ming[1]; g[1] < maxg[1]; g[1]++)
-		{
-			World_ClipToLinks(w, &w->gridareas[g[0] + g[1]*w->gridsize[0]], clip);
+		{	// Empty calls have no side effects. Keep every occupied head in order.
+			areagridlink_t *node = &w->gridareas[g[0] + g[1]*w->gridsize[0]];
+			if (node->l.next == &node->l && skipempty)
+				continue;
+			World_ClipToLinks(w, node, clip);
 		}
 }
 

@@ -309,14 +309,107 @@ pbool ED_NameMatches(const char *candidate, const char *name)
 	return !strcmp(candidate+4, name+4);
 }
 
+/*FTESurf Patch 2720: finding a name by its hash. A map's start looks up thousands (every entity's keys and spawn
+  function, every autocvar and builtin) and each went through a whole table of up to tens of thousands.*/
+static unsigned int ED_HashName (const char *name)
+{
+	unsigned int h = 2166136261u;
+	for (; *name; name++)
+		h = (h ^ (unsigned char)*name) * 16777619u;
+	return h ^ (h>>15);
+}
+static size_t ED_NameHashSize (unsigned int count, unsigned int *buckets)
+{
+	for (*buckets = 64; *buckets < count; )
+		*buckets *= 2;
+	return sizeof(namehash_t) + ((size_t)*buckets + count)*sizeof(unsigned int);
+}
+static void ED_NameHashInit (namehash_t *h, unsigned int count, unsigned int buckets)
+{	//h is zeroed
+	h->mask = buckets-1;
+	h->max = count;
+	h->next = h->bucket + buckets;
+}
+void ED_HashProgsNames (progfuncs_t *progfuncs, progstate_t *ps)
+{
+	unsigned int i, b, buckets, n;
+	size_t size;
+	namehash_t *h;
+
+	ps->globalhash = NULL;
+	ps->functionhash = NULL;
+	if (ps->structtype != PST_DEFAULT && ps->structtype != PST_KKQWSV && ps->progs->numglobaldefs > 1)
+	{
+		n = ps->progs->numglobaldefs;
+		size = ED_NameHashSize(n, &buckets);
+		h = PRHunkAlloc(progfuncs, size, "globalnames");
+		ED_NameHashInit(h, n, buckets);
+		for (i = n-1; i >= 1; i--)	//backwards: each goes in front of the later ones
+		{
+			b = ED_HashName(ps->globaldefs32[i].s_name+progfuncs->funcs.stringtable) & h->mask;
+			h->next[i] = h->bucket[b];
+			h->bucket[b] = i+1;
+		}
+		h->count = n;
+		ps->globalhash = h;
+	}
+	if (ps->progs->numfunctions > 1)
+	{
+		n = ps->progs->numfunctions;
+		size = ED_NameHashSize(n, &buckets);
+		h = PRHunkAlloc(progfuncs, size, "functionnames");
+		ED_NameHashInit(h, n, buckets);
+		for (i = n-1; i >= 1; i--)
+		{
+			b = ED_HashName(ps->functions[i].s_name+progfuncs->funcs.stringtable) & h->mask;
+			h->next[i] = h->bucket[b];
+			h->bucket[b] = i+1;
+		}
+		h->count = n;
+		ps->functionhash = h;
+	}
+}
+void ED_ForgetFieldNames (progfuncs_t *progfuncs)
+{
+	if (prinst.fieldhash)
+		externs->memfree(prinst.fieldhash);
+	prinst.fieldhash = NULL;
+}
+static void ED_HashFieldNames (progfuncs_t *progfuncs)
+{	//fields are only ever added, until QC_InitShares forgets them all
+	namehash_t *h = prinst.fieldhash;
+	unsigned int buckets, *link;
+	size_t size;
+	if (!h || h->max < prinst.numfields)
+	{
+		ED_ForgetFieldNames(progfuncs);
+		size = ED_NameHashSize(prinst.numfields+prinst.numfields/2+64, &buckets);
+		h = externs->memalloc(size);
+		memset(h, 0, size);
+		ED_NameHashInit(h, prinst.numfields+prinst.numfields/2+64, buckets);
+		prinst.fieldhash = h;
+	}
+	for (; h->count < prinst.numfields; h->count++)
+	{
+		link = &h->bucket[ED_HashName(prinst.field[h->count].name) & h->mask];
+		while (*link)
+			link = &h->next[*link-1];
+		*link = h->count+1;
+	}
+}
+
 fdef_t *ED_FindField (progfuncs_t *progfuncs, const char *name)
 {
 	unsigned int			i;
 
-	for (i=0 ; i<prinst.numfields ; i++)
+	if (!prinst.numfields)
+		return NULL;
+	if (!prinst.fieldhash || prinst.fieldhash->count != prinst.numfields)
+		ED_HashFieldNames(progfuncs);
+	for (i = prinst.fieldhash->bucket[ED_HashName(name) & prinst.fieldhash->mask]; i; i = prinst.fieldhash->next[i-1])
 	{
-		if (ED_NameMatches(prinst.field[i].name, name))
-			return &prinst.field[i];
+		if (ED_NameMatches(prinst.field[i-1].name, name))
+			return &prinst.field[i-1];
 	}
 	return NULL;
 }
@@ -393,6 +486,16 @@ ddef32_t *ED_FindGlobalFromProgs32 (progfuncs_t *progfuncs, progstate_t *ps, con
 	ddef32_t		*def;
 	unsigned int			i;
 
+	if (ps->globalhash)
+	{
+		for (i = ps->globalhash->bucket[ED_HashName(name) & ps->globalhash->mask]; i; i = ps->globalhash->next[i-1])
+		{
+			def = &ps->globaldefs32[i-1];
+			if (ED_NameMatches(def->s_name+progfuncs->funcs.stringtable,name))
+				return def;
+		}
+		return NULL;
+	}
 	for (i=1 ; i<ps->progs->numglobaldefs ; i++)
 	{
 		def = &ps->globaldefs32[i];
@@ -431,9 +534,11 @@ ddef32_t *ED_FindTypeGlobalFromProgs32 (progfuncs_t *progfuncs, progstate_t *ps,
 	ddef32_t		*def;
 	unsigned int			i;
 
-	for (i=1 ; i<ps->progs->numglobaldefs ; i++)
-	{
-		def = &ps->globaldefs32[i];
+	for (i = ps->globalhash ? ps->globalhash->bucket[ED_HashName(name) & ps->globalhash->mask] : 2;
+		 ps->globalhash ? i != 0 : i <= ps->progs->numglobaldefs;
+		 i = ps->globalhash ? ps->globalhash->next[i-1] : i+1)
+	{	//i is one past the definition's index
+		def = &ps->globaldefs32[i-1];
 		if (ED_NameMatches(def->s_name+progfuncs->funcs.stringtable,name))
 		{
 			if (ps->types)
@@ -518,6 +623,17 @@ mfunction_t *ED_FindFunction (progfuncs_t *progfuncs, const char *name, progsnum
 	if (!pr_progstate[pnum].progs)
 		return NULL;
 
+	if (pr_progstate[pnum].functionhash)
+	{
+		namehash_t *h = pr_progstate[pnum].functionhash;
+		for (i = h->bucket[ED_HashName(name) & h->mask]; i; i = h->next[i-1])
+		{
+			func = &pr_progstate[pnum].functions[i-1];
+			if (ED_NameMatches(func->s_name+progfuncs->funcs.stringtable,name))
+				return func;
+		}
+		return NULL;
+	}
 	for (i=1 ; i<pr_progstate[pnum].progs->numfunctions ; i++)
 	{
 		func = &pr_progstate[pnum].functions[i];
@@ -2780,6 +2896,8 @@ pbool PR_ReallyLoadProgs (progfuncs_t *progfuncs, const char *filename, progstat
 	int *basictypetable;
 
 	current_progstate = progstate;
+	progstate->globalhash = NULL;	//FTESurf Patch 2720: this slot's last load's, if it failed
+	progstate->functionhash = NULL;
 
 	strcpy(current_progstate->filename, filename);
 
@@ -3698,6 +3816,8 @@ retry:
 				fnc2->first_statement = -externs->MapNamedBuiltin(&progfuncs->funcs, pr_progs->crc, PR_StringToNative(&progfuncs->funcs, fnc2->s_name));
 		}
 	}
+
+	ED_HashProgsNames(progfuncs, current_progstate);	//FTESurf Patch 2720: no name moves within the string table from here
 
 	eval = PR_FindGlobal(&progfuncs->funcs, "thisprogs", progstype, NULL);
 	if (eval)

@@ -108,6 +108,8 @@ cvar_t	cl_splitscreen = CVARD("cl_splitscreen", "0", "Enables splitscreen suppor
 cvar_t	lookspring = CVARFD("lookspring","0", CVAR_ARCHIVE, "Recentre the camera when the mouse-look is released.");
 cvar_t	lookstrafe = CVARFD("lookstrafe","0", CVAR_ARCHIVE, "Mouselook enables mouse strafing.");
 cvar_t	sensitivity = CVARF("sensitivity","10", CVAR_ARCHIVE);
+//FTESurf Patch 2712: the client code reads it. Its description tells that code this engine journals the scale (in_generic.c).
+cvar_t	zoom_sensitivity_ratio = CVARFD("zoom_sensitivity_ratio","1", CVAR_ARCHIVE, "Mouse speed through a scope, times Counter-Strike's own slowing (the scope's field of view over 90). Patch 2712.");
 
 cvar_t cl_staticsounds = CVARF("cl_staticsounds", "1", CVAR_ARCHIVE);
 
@@ -2714,6 +2716,7 @@ void CL_ClearState (qboolean gamestart)
 	CL_ClearCustomTEnts();
 	Surf_ClearSceneCache();
 	CL_WipePersistentDecals();	//nettest: drop cached persistent lit decals on map change / disconnect
+	CL_WorldMesh_Free();	//FTESurf Patch 2717
 #ifdef HEXEN2
 	T_FreeInfoStrings();
 #endif
@@ -6565,6 +6568,7 @@ void CL_Init (void)
 	Cvar_Register (&lookspring, cl_inputgroup);
 	Cvar_Register (&lookstrafe, cl_inputgroup);
 	Cvar_Register (&sensitivity, cl_inputgroup);
+	Cvar_Register (&zoom_sensitivity_ratio, cl_inputgroup);
 
 	Cvar_Register (&m_pitch, cl_inputgroup);
 	Cvar_Register (&m_yaw, cl_inputgroup);
@@ -6888,6 +6892,9 @@ void CL_Init (void)
 	Cmd_AddCommandD ("waterfog", CL_Fog_f, "waterfog <density> <red> <green> <blue> <alpha> <depthbias>");
 	Cmd_AddCommandD ("skyroomfog", CL_Fog_f, "skyroomfog <density> <red> <green> <blue> <alpha> <depthbias>");
 	Cmd_AddCommandD ("skygroup", CL_Skygroup_f, "Provides a way to associate a skybox name with a series of maps, so that the requested skybox will override on a per-map basis.");
+#if defined(CSQC_DAT) && defined(AVAIL_GZDEC)
+	Cmd_AddCommandD ("saves_compact", PF_SavesCompact_f, "Makes the save files you already have smaller, in the background. New saves are stored that way by themselves.");	//FTESurf Patch 2727
+#endif
 	Cmd_AddCommandD ("r_imagelist_wad", WAD_ImageList_f, "displays the available wad images.");
 //
 //  Windows commands
@@ -7967,6 +7974,7 @@ static void CL_LowLatencyInput(void)
 		VK_LowLatency_Input();
 #endif
 }
+double cl_framestart, cl_frameinterval;	//FTESurf Patch 2696: Sys_DoubleTime when this frame began, and the time until the next is due (0: no cap)
 qboolean cl_frameuncapped;	//FTESurf Patch 2234: no frame cap this frame (sys_framepacing_uncapped bounds the GPU queue then)
 double Host_Frame (double time)
 {
@@ -8051,6 +8059,9 @@ double Host_Frame (double time)
 //	FTP_ClientThink();
 	CL_Receipt_Think();
 	HTTP_CL_Think(NULL, NULL);
+#endif
+#if defined(CSQC_DAT) && defined(AVAIL_GZDEC)
+	PF_Pack_Frame();	//FTESurf Patch 2727
 #endif
 
 	if (r_blockvidrestart)
@@ -8222,6 +8233,8 @@ double Host_Frame (double time)
 	}
 	else
 		spare = 0;
+	cl_framestart = Sys_DoubleTime();	//FTESurf Patch 2696
+	cl_frameinterval = maxfps > 0 ? 1.0 / maxfps - spare : 0;
 	cl_tickclean = spare == 0;	//FTESurf Patch 2280: no carry into the next frame's time (CL_TickJournal)
 	host_frametime = (realtime-spare - oldrealtime)*cl.gamespeed;
 	oldrealtime = realtime-spare;
@@ -8243,6 +8256,8 @@ double Host_Frame (double time)
 		|| (cls.state < ca_active && worker_flush.ival && COM_HasWork())
 #endif
 		;
+	if (cls.state == ca_active && cl.worldmodel && cl.worldmodel->archive && cl.worldmodel->loadstate == MLS_LOADED && !COM_HasWork())
+		FSZIP_AheadEnd(cl.worldmodel->archive);	//FTESurf Patch 2739: what nothing read by now
 	RSpeedRemark();
 #ifdef LOADERTHREAD
 	{
@@ -8445,7 +8460,7 @@ double Host_Frame (double time)
 			{
 				RSpeedMark();
 				vid.ime_allow = false;
-				vid.textfield = false;
+				vid.textfield = vid.textkey = false;
 				vrui.enabled |= cl_vrui_force.ival || (vrflags&VRF_UIACTIVE);
 				P_LoadedCensus("frame");	//FTESurf Patch 272: effect-set census once per frame, loading screens included.
 				if (SCR_UpdateScreen())
@@ -9207,6 +9222,9 @@ void Host_Shutdown(void)
 
 #ifdef CSQC_DAT
 	CSQC_Shutdown();
+#endif
+#if defined(CSQC_DAT) && defined(AVAIL_GZDEC)
+	PF_Pack_Shutdown();	//FTESurf Patch 2727
 #endif
 
 	S_Shutdown(true);

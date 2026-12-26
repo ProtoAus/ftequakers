@@ -782,8 +782,8 @@ cvar_t r_speedblur_fullspeed				= CVARFD("r_speedblur_fullspeed", "1600", CVAR_A
 cvar_t r_speedblur_max						= CVARFD("r_speedblur_max", "0.05", CVAR_ARCHIVE, "Longest speed blur streak, as a fraction of screen height.");
 cvar_t r_speedblur_samples					= CVARFD("r_speedblur_samples", "16", CVAR_ARCHIVE, "Quality of speed blur, from 4 to 32. Higher is smoother but costs more frames.");
 cvar_t r_speedblur_debug					= CVARFD("r_speedblur_debug", "0", CVAR_NOSAVE, "Debug: 1 shows each pixel streak, 2 prints speed once a second, 3 keeps speed in a paused replay.");
-cvar_t r_upscale							= CVARFD("r_upscale", "1", CVAR_ARCHIVE, "How an r_renderscale below 1 is stretched to the screen. 0 bilinear, 1 AMD FSR 1 (edge-adaptive upscale and sharpening).");	//FTESurf Patch 2365
-cvar_t r_upscale_sharpen					= CVARFD("r_upscale_sharpen", "0.5", CVAR_ARCHIVE, "Sharpening after the r_upscale 1 upscale, 0 to 1. 0 skips the sharpening pass.");
+cvar_t r_upscale							= CVARFD("r_upscale", "1", CVAR_ARCHIVE, "How an r_renderscale below 1 is stretched to the screen. 0 bilinear, 1 AMD FSR 1 (edge-adaptive upscale and sharpening). Vulkan with vid_multisample 0 also has 3, AMD FSR 3.1 (rebuilds detail from earlier frames; at r_renderscale 1 it is anti-aliasing), and 4, AMD FSR 4 (64-bit Windows, a Radeon RX 6000 or newer and AMD's DLLs in the fsr folder). What cannot run uses the next one down; see vk_fsr_status.");	//FTESurf Patch 2365
+cvar_t r_upscale_sharpen					= CVARFD("r_upscale_sharpen", "0.5", CVAR_ARCHIVE, "Sharpening after an FSR upscale (r_upscale 1 and up), 0 to 1. 0 skips the sharpening pass.");
 cvar_t r_graphics							= CVARFD("r_graphics", "1", CVAR_ARCHIVE, "Turning this off will result in ascii-style rendering.");
 cvar_t r_postprocshader						= CVARD("r_postprocshader", "", "Specifies a custom shader to use as a post-processing shader");
 //FTESurf Patch 1230: machine-set by CSQC while a pass tests against the scene (the aura glow).
@@ -1228,6 +1228,7 @@ cvar_t vk_source_effects_active = CVARFD("vk_source_effects_active", "0", CVAR_N
   shadow maps as Vulkan does.*/
 cvar_t r_source_fullfx_active = CVARFD("r_source_fullfx_active", "0", CVAR_NOSET|CVAR_NOSAVE|CVAR_NOTFROMSERVER, "Read-only: shows whether the full Source effects (water, glass, bloom, shadow maps) are the renderer default.");
 // Patch 2394: for the hl2 plugin and the Graphics menu, which cannot tell what -1 means on the running renderer.
+cvar_t vid_gpu_kind = CVARFD("vid_gpu_kind", "", CVAR_NOSET|CVAR_NOSAVE|CVAR_NORESET|CVAR_NOTFROMSERVER, "Read-only: what kind of graphics chip the renderer runs on: discrete, integrated, virtual or software. Empty when it can't tell.");	//FTESurf Patch 2726
 cvar_t r_shadows_active = CVARFD("r_shadows_active", "0", CVAR_NOSET|CVAR_NOSAVE|CVAR_NOTFROMSERVER, "Read-only: 1 while r_shadows asks for shadow maps (2, or -1 where they are the renderer default).");
 static void R_ShadowsActiveUpdate(void)
 {
@@ -1921,6 +1922,7 @@ void Renderer_Init(void)
 	Cvar_Register (&r_waterstyle, GRAPHICALNICETIES);
 	Cvar_Register (&vk_source_effects_active, GRAPHICALNICETIES);
 	Cvar_Register (&r_source_fullfx_active, GRAPHICALNICETIES);	//FTESurf Patch 2284
+	Cvar_Register (&vid_gpu_kind, GRAPHICALNICETIES);	//FTESurf Patch 2726
 	Cvar_Register (&r_shadows_active, GRAPHICALNICETIES);	//FTESurf Patch 2394
 	Cvar_Register (&vk_source_effects, GRAPHICALNICETIES);
 	Cvar_Register (&hl2_water_shaderpolicy, GRAPHICALNICETIES);
@@ -3040,7 +3042,10 @@ TRACE(("dbg: R_ApplyRenderer: reloading ALL models\n"));
 		for (i=1 ; i<MAX_PRECACHE_MODELS ; i++)
 		{
 			if (!cl.model_name[i])
-				break;
+			{	//FTESurf Patch 2723: Mod_Init made a new model table, so a slot left alone points into the old one
+				cl.model_precache[i] = NULL;
+				continue;
+			}
 
 			TRACE(("dbg: R_ApplyRenderer: reloading model %s\n", cl.model_name[i]));
 
@@ -3072,7 +3077,10 @@ TRACE(("dbg: R_ApplyRenderer: reloading ALL models\n"));
 		for (i=1 ; i<MAX_CSMODELS ; i++)
 		{
 			if (!cl.model_csqcname[i][0])
-				break;
+			{
+				cl.model_csqcprecache[i] = NULL;
+				continue;
+			}
 
 			if (oldwm == cl.model_csqcprecache[i])
 				wmidx = -i;
@@ -3118,6 +3126,41 @@ TRACE(("dbg: R_ApplyRenderer: efrags\n"));
 //		Skin_FlushAll();
 		Skin_FlushPlayers();
 
+	}
+	else
+	{	/*FTESurf Patch 2723: no world, but the lists may hold models all the same, and they point into the model table
+		  that is gone.  Between two maps they are the last map's, and the client's script, which runs on, traced
+		  against them: a crash, or a wait without end for a "loading" model.  Those go; the new map fills its own.
+		  Part way through the new map's lists (sendprespawn), the slots filled so far are found again by name.*/
+		qboolean again = cl.sendprespawn;
+		CL_ClearEntityLists();
+		for (i=1 ; i<MAX_PRECACHE_MODELS ; i++)
+		{
+			if (!cl.model_precache[i])
+				continue;
+			if (!again || !cl.model_name[i])
+				cl.model_precache[i] = NULL;
+			else if (i == 1)
+				cl.model_precache[i] = Mod_ForName (cl.model_name[i], MLV_SILENT);
+			else
+				cl.model_precache[i] = Mod_FindName (Mod_FixName(cl.model_name[i], cl.model_name[1]));
+		}
+#ifdef HAVE_LEGACY
+		for (i=0 ; i<MAX_VWEP_MODELS ; i++)
+		{
+			if (cl.model_precache_vwep[i])
+				cl.model_precache_vwep[i] = (again && cl.model_name_vwep[i])?Mod_ForName (cl.model_name_vwep[i], MLV_SILENT):NULL;
+		}
+#endif
+#ifdef CSQC_DAT
+		for (i=1 ; i<MAX_CSMODELS ; i++)
+		{
+			if (cl.model_csqcprecache[i])
+				cl.model_csqcprecache[i] = (again && cl.model_csqcname[i][0])?Mod_ForName (Mod_FixName(cl.model_csqcname[i], cl.model_name[1]), MLV_SILENT):NULL;
+		}
+#endif
+		for (i = 0; i < cl.num_statics; i++)
+			cl_static_entities[i].ent.model = NULL;
 	}
 	V_WorldFreed(false);	//no world, or a Quake 3 one, or reloaded above
 

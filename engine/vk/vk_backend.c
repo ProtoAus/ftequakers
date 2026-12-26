@@ -783,6 +783,7 @@ typedef struct
 
 	//commandbuffer state, to avoid redundant state changes.
 	VkPipeline activepipeline;
+	float depthbias[2];	//FTESurf Patch 2701: units, slope; set since activepipeline was bound
 
 	float depthrange;
 
@@ -2429,8 +2430,8 @@ static struct
 	unsigned int view;	// vk_screenview when copied
 	qboolean valid, ms;
 	qboolean msbound;	// this draw's program is a _ms variant (BE_TrySetupMeshProgram)
-	texid_t tex[2];	// single-sampled, multisampled
-	VkSampleCountFlagBits samples[2];	// what each image was made with (vid_multisample can change)
+	texid_t tex[3];	// single-sampled, multisampled; P2697: the 3D sky's (VKBE_CopySkyDepth)
+	VkSampleCountFlagBits samples[3];	// what each image was made with (vid_multisample can change)
 } vk_screendepth;
 static unsigned int vk_screenview;
 static void VKBE_ScreenWaterReset(void)
@@ -2654,7 +2655,7 @@ static qboolean VKBE_SwapCurrentRender(struct vk_rendertarg *targ, vk_image_t *i
 {
 	vk_image_t t;
 	VkFramebuffer fb;
-	if (!vk_refract_swap.ival || !resolved || slot != &shaderstate.tex_currentrender || !VKBE_RefractPrimaryView() ||
+	if (!vk_refract_swap.ival || !resolved || targ->shared || slot != &shaderstate.tex_currentrender || !VKBE_RefractPrimaryView() ||
 		targ->cubeface || targ->externalimage || !targ->framebuffer || !targ->restartinfo.renderPass ||
 		!(img->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) || !(targ->colour.usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) ||
 		img->vkformat != targ->colour.vkformat || img->width != targ->width || img->height != targ->height ||
@@ -2701,18 +2702,19 @@ static qboolean VKBE_SwapCurrentRender(struct vk_rendertarg *targ, vk_image_t *i
 }
 
 // P2490: the depth copy's image, the scene depth's format and samples, sampled through a depth view.
-static vk_image_t *VKBE_ScreenDepthImage(const struct vk_rendertarg *targ, qboolean ms)
+static vk_image_t *VKBE_ScreenDepthImage(const struct vk_rendertarg *targ, unsigned int which)
 {
-	texid_t *slot = &vk_screendepth.tex[ms];
+	static const char *const names[] = {"***$currentdepth***", "***$currentdepth_ms***", "***$skydepth***"};
+	texid_t *slot = &vk_screendepth.tex[which];
 	VkImageCreateInfo ici = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
 	VkImageViewCreateInfo ivci = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
-	const VkSampleCountFlagBits samples = ms ? vk.multisamplebits : VK_SAMPLE_COUNT_1_BIT;
+	const VkSampleCountFlagBits samples = which == 1 ? vk.multisamplebits : VK_SAMPLE_COUNT_1_BIT;
 	vk_image_t *img;
 	if (!*slot)
-		*slot = Image_CreateTexture(ms ? "***$currentdepth_ms***" : "***$currentdepth***", NULL, IF_NEAREST|IF_CLAMP|IF_NOPURGE);
+		*slot = Image_CreateTexture(names[which], NULL, IF_NEAREST|IF_CLAMP|IF_NOPURGE);
 	img = (*slot)->vkimage;
 	if (img && img->width == targ->width && img->height == targ->height && img->vkformat == vk.depthformat &&
-		vk_screendepth.samples[ms] == samples)
+		vk_screendepth.samples[which] == samples)
 		return img;
 	VK_DestroyTexture(*slot);	// the old image may still be in flight: it goes at frame end
 	(*slot)->status = TEX_NOTLOADED;
@@ -2763,7 +2765,7 @@ static vk_image_t *VKBE_ScreenDepthImage(const struct vk_rendertarg *targ, qbool
 	img->width = targ->width;
 	img->height = targ->height;
 	img->layers = img->mipcount = 1;
-	vk_screendepth.samples[ms] = samples;
+	vk_screendepth.samples[which] = samples;
 	img->type = PTI_2D;
 	img->layout = VK_IMAGE_LAYOUT_UNDEFINED;
 	VK_CreateSampler(IF_NEAREST|IF_CLAMP, img);
@@ -2774,18 +2776,16 @@ static vk_image_t *VKBE_ScreenDepthImage(const struct vk_rendertarg *targ, qbool
 	(*slot)->status = TEX_LOADED;
 	return img;
 }
-// Inside T_Gen_CurrentRender's pass break: the ended pass left its depth as an attachment.
-static void VKBE_CopyScreenDepth(struct vk_rendertarg *targ)
+// Between render passes: the ended pass left its depth as an attachment.
+static qboolean VKBE_CopyDepth(struct vk_rendertarg *targ, unsigned int which)
 {
 	const VkPipelineStageFlags depthstages = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
 	const VkAccessFlags depthaccess = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-	const qboolean ms = (targ->rpassflags & RP_MULTISAMPLE) != 0;
 	const VkImageAspectFlags aspect = VKBE_DepthAspect();
 	vk_image_t *dst;
 	VkImageCopy region = {{0}};
-	vk_screendepth.valid = false;
-	if (!(targ->depth.usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) || !(dst = VKBE_ScreenDepthImage(targ, ms)))
-		return;
+	if (!(targ->depth.usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) || !(dst = VKBE_ScreenDepthImage(targ, which)))
+		return false;
 	set_image_layout(targ->cbuf, targ->depth.image, aspect, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, depthaccess, depthstages,
 		VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
 	set_image_layout(targ->cbuf, dst->image, aspect, dst->layout, dst->layout == VK_IMAGE_LAYOUT_UNDEFINED ? 0 : VK_ACCESS_SHADER_READ_BIT,
@@ -2802,10 +2802,47 @@ static void VKBE_CopyScreenDepth(struct vk_rendertarg *targ)
 	dst->layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 	set_image_layout(targ->cbuf, targ->depth.image, aspect, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT,
 		VK_PIPELINE_STAGE_TRANSFER_BIT, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, depthaccess, depthstages);	// the resumed pass loads it
+	return true;
+}
+// Inside T_Gen_CurrentRender's pass break.
+static void VKBE_CopyScreenDepth(struct vk_rendertarg *targ)
+{
+	const qboolean ms = (targ->rpassflags & RP_MULTISAMPLE) != 0;
+	vk_screendepth.valid = false;
+	if (!VKBE_CopyDepth(targ, ms))
+		return;
 	vk_screendepth.targ = targ;
 	vk_screendepth.view = vk_screenview;
 	vk_screendepth.ms = ms;
 	vk_screendepth.valid = true;
+}
+
+/*FTESurf Patch 2697: the view clears the 3D sky's depth before it draws the world, so VK_MotionVectors had none for the
+  pixels that show the sky and called them still. Anything that keeps a history (DLSS, FSR 3.1) smeared the sky's trees
+  and buildings as soon as you moved. One depth copy in a pass break, only while such a pass runs.*/
+static qboolean vk_skydepth_want, vk_skydepth_have;
+void VKBE_WantSkyDepth(qboolean want)
+{
+	vk_skydepth_want = want;
+	vk_skydepth_have = false;
+}
+texid_t VKBE_SkyDepth(void)
+{
+	return vk_skydepth_have ? vk_screendepth.tex[2] : NULL;
+}
+static void VKBE_CopySkyDepth(void)
+{
+	struct vk_rendertarg *targ = vk.rendertarg;
+	if (!vk_skydepth_want || r_refdef.recurse || !targ || targ->externalimage || !targ->colour.image || !targ->depth.image ||
+		(targ->rpassflags & (RP_MULTISAMPLE|RP_VR|RP_PRESENTABLE)) || (targ->rpassflags & 3) == RP_DEPTHONLY)
+		return;
+	vk_skydepth_want = false;
+	vkCmdEndRenderPass(targ->cbuf);
+	set_image_layout(targ->cbuf, targ->colour.image, VK_IMAGE_ASPECT_COLOR_BIT,
+		VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+		VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+	vk_skydepth_have = VKBE_CopyDepth(targ, 2);
+	vkCmdBeginRenderPass(targ->cbuf, &targ->restartinfo, VK_SUBPASS_CONTENTS_INLINE);
 }
 
 static qboolean T_Gen_CurrentRender(qboolean screendepth)
@@ -3865,7 +3902,7 @@ static int BE_PipelineRenderPass(unsigned int permu)
 // cvars: VKBE_WarmResolveCvars' results for p (any thread), or NULL to look them up (main thread only).
 static VkResult BE_CreatePipeline(program_t *p, unsigned int shaderflags, unsigned int blendflags, unsigned int permu, VkPipeline *result, qboolean quiet, VkPipelineCache cache, cvar_t *const *cvars)
 {
-	VkDynamicState dynamicStateEnables[2]={0};
+	VkDynamicState dynamicStateEnables[3]={0};
 	VkPipelineDynamicStateCreateInfo dyn = {VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
 	VkVertexInputBindingDescription vbinds[VK_BUFF_ALL] = {{0}};
 	VkVertexInputAttributeDescription vattrs[VK_BUFF_ALL] = {{0}};
@@ -4010,10 +4047,8 @@ static VkResult BE_CreatePipeline(program_t *p, unsigned int shaderflags, unsign
 	rs.rasterizerDiscardEnable = VK_FALSE;
 	if (shaderflags & SHADER_POLYGONOFFSET)
 	{
-		rs.depthBiasEnable = VK_TRUE;
-		rs.depthBiasConstantFactor = -25;//shader->polyoffset.unit;
-		rs.depthBiasClamp = 0;
-		rs.depthBiasSlopeFactor = -0.05;//shader->polyoffset.factor;
+		rs.depthBiasEnable = VK_TRUE;	//FTESurf Patch 2701: the amounts are the draw's (VKBE_DepthBias)
+		dynamicStateEnables[dyn.dynamicStateCount++] = VK_DYNAMIC_STATE_DEPTH_BIAS;
 	}
 	else
 		rs.depthBiasEnable = VK_FALSE;
@@ -4358,6 +4393,30 @@ static inline unsigned int BE_PipelineFlags(unsigned int flags, unsigned int fli
 		flags ^= flipcull;
 	return flags;
 }
+// FTESurf Patch 2701: a `depthpush` material draws with the polygon offset's pipelines, so it warms them.
+static inline unsigned int VKBE_WarmFlags(const shader_t *s, unsigned int flip)
+{
+	return BE_PipelineFlags(s->flags | (s->depthpush ? SHADER_POLYGONOFFSET : 0), flip);
+}
+// As GL's BE_PolyOffset: the material's polygonoffset and depthpush, and a static decal's two steps.
+static qboolean VKBE_DepthBias(unsigned int shaderflags, float *bias)
+{
+	const shader_t *s = shaderstate.curshader;
+	bias[0] = bias[1] = 0;
+	if (shaderflags & SHADER_POLYGONOFFSET)
+	{
+		const qboolean own = s && (s->flags & SHADER_POLYGONOFFSET);
+		bias[0] = own ? s->polyoffset.unit : -25;
+		bias[1] = own ? s->polyoffset.factor : -0.05;
+	}
+	if (s && !shaderstate.shadowpass)
+	{
+		bias[0] += s->depthpush;
+		if ((shaderstate.flags & BEF_DECALDEPTH) && !(s->flags & SHADER_POLYGONOFFSET))
+			bias[0] -= 2;
+	}
+	return bias[0] || bias[1];
+}
 static inline struct pipeline_s *BE_FindPipeline(program_t *p, unsigned int flags, unsigned int bits, unsigned int permu)
 {
 	struct pipeline_s *pipe;
@@ -4371,7 +4430,12 @@ static struct pipeline_s *VKBE_WarmTake(program_t *p, unsigned int flags, unsign
 static void BE_BindPipeline(program_t *p, unsigned int shaderflags, unsigned int blendflags, unsigned int permu, qboolean optional)
 {
 	struct pipeline_s *pipe;
+	float bias[2];
 	blendflags = BE_PipelineBlend(blendflags);
+	if (VKBE_DepthBias(shaderflags, bias))
+		shaderflags |= SHADER_POLYGONOFFSET;
+	else
+		shaderflags &= ~SHADER_POLYGONOFFSET;
 	// FTESurf Patch 2572: match GL's per-draw override. Use the ordinary no-cull
 	// key even in a mirrored view; don't modify a shared material or its warm keys.
 	if (shaderstate.flags & BEF_FORCETWOSIDED)
@@ -4411,6 +4475,14 @@ static void BE_BindPipeline(program_t *p, unsigned int shaderflags, unsigned int
 		shaderstate.rc.activepipeline = pipe->pipeline;
 		if (shaderstate.rc.activepipeline)
 			vkCmdBindPipeline(vk.rendertarg->cbuf, VK_PIPELINE_BIND_POINT_GRAPHICS, shaderstate.rc.activepipeline);
+		shaderstate.rc.depthbias[0] = shaderstate.rc.depthbias[1] = 0;	// a pipeline without the dynamic state undefines it
+	}
+	if ((shaderflags & SHADER_POLYGONOFFSET) && shaderstate.rc.activepipeline &&
+		(shaderstate.rc.depthbias[0] != bias[0] || shaderstate.rc.depthbias[1] != bias[1]))
+	{
+		shaderstate.rc.depthbias[0] = bias[0];
+		shaderstate.rc.depthbias[1] = bias[1];
+		vkCmdSetDepthBias(vk.rendertarg->cbuf, bias[0], 0, bias[1]);
 	}
 }
 
@@ -5243,7 +5315,7 @@ static int VKBE_WarmSourceBatch(const batch_t *batch, unsigned int target, unsig
 	bits = BE_PipelineBlend(pass->shaderbits);
 	if ((bits & SBITS_BLEND_BITS) && (bits & SBITS_BLEND_BITS) != (SBITS_SRCBLEND_SRC_ALPHA | SBITS_DSTBLEND_ONE_MINUS_SRC_ALPHA))
 		return 0;
-	flags = BE_PipelineFlags(s->flags, flip);
+	flags = VKBE_WarmFlags(s, flip);
 	perm = VKBE_TexturePermutations(s->defaulttextures);
 	if (fog && !s->materialnofog)
 		perm |= PERMUTATION_FOG;
@@ -5314,7 +5386,7 @@ static int VKBE_WarmProglessMaterial(const shader_t *s, unsigned int target, uns
 		program_t *p = shaderstate.programfixedemu[(pass->flags & SHADER_PASS_NOCOLORARRAY) ? 1 : 0];
 		if (pass->prog || !p)
 			return queued;
-		queued += VKBE_WarmSourcePipeline(p, BE_PipelineFlags(s->flags, flip), BE_PipelineBlend(pass->shaderbits),
+		queued += VKBE_WarmSourcePipeline(p, VKBE_WarmFlags(s, flip), BE_PipelineBlend(pass->shaderbits),
 			(fog && !s->materialnofog) ? PERMUTATION_FOG : 0, target, false);
 	}
 	return queued;
@@ -5359,7 +5431,7 @@ static int VKBE_WarmBrushVariant(const batch_t *batch, unsigned int target, unsi
 	if (!mode)
 		return 0;
 	bits = BE_PipelineBlend(s->passes[0].shaderbits);
-	flags = BE_PipelineFlags(s->flags, flip);
+	flags = VKBE_WarmFlags(s, flip);
 	perm = VKBE_TexturePermutations(s->defaulttextures);
 	if (fog && !s->materialnofog)
 		perm |= PERMUTATION_FOG;
@@ -5433,7 +5505,7 @@ static int VKBE_WarmSourceMaterial(const shader_t *s, unsigned int target, unsig
 		return 0;
 	// P2637: CSQC scene lines use fill_trans too, including in both water views.
 	if (s == shader_draw_fill_trans && !strcmp(p->name, "defaultfill"))
-		return VKBE_WarmSourcePipeline(p, BE_PipelineFlags(s->flags, flip),
+		return VKBE_WarmSourcePipeline(p, VKBE_WarmFlags(s, flip),
 			BE_PipelineBlend(s->passes[0].shaderbits) | SBITS_LINES, 0, target, false);
 	prop = VKBE_SourceSunProgramIs(p->name, "vmt/vertexlit");
 	unlit = VKBE_SourceSunProgramIs(p->name, "vmt/unlit");
@@ -5453,7 +5525,7 @@ static int VKBE_WarmSourceMaterial(const shader_t *s, unsigned int target, unsig
 		!VKBE_SourceSunProgramIs(p->name, "vmt/unlitreflect") && !VKBE_SourceSunProgramIs(p->name, "vmt/lmreflect") &&	//FTESurf Patch 2479: model signs
 		!VKBE_SourceSunProgramIs(p->name, "vmt/twotexture") && !VKBE_SourceSunProgramIs(p->name, "ftesurf_snow"))
 		return 0;
-	flags = BE_PipelineFlags(s->flags, flip);
+	flags = VKBE_WarmFlags(s, flip);
 	bits = BE_PipelineBlend(s->passes[0].shaderbits);
 	perm = VKBE_TexturePermutations(s->defaulttextures);
 	if (fog && !s->materialnofog)
@@ -5593,6 +5665,28 @@ static void VKBE_WarmWeaponEffects(unsigned int target, unsigned int flip, qbool
 		VKBE_WarmSourcePipeline(shaderstate.programfixedemu[1], flags, decal, PERMUTATION_FOG, target, false);
 }
 
+// FTESurf Patch 2744: ramp wear arrives from the server or the disk after loading and is drawn once a ramp that has some is in
+// view: 40 to 58 ms on the main thread, on 12 of 40 maps the only pipeline still built in the run.
+static void VKBE_WarmRampWear(unsigned int target, unsigned int flip, qboolean fog, qboolean reflects, unsigned int reflecttarget, qboolean refracts)
+{
+	extern cvar_t r_halfrate;
+	const cvar_t *on = Cvar_FindVar("r_rampwear");
+	const unsigned int bits = (r_halfrate.ival ? 0 : SBITS_MISC_FULLRATE) | SBITS_SRCBLEND_DST_COLOR | SBITS_DSTBLEND_SRC_COLOR;
+	const unsigned int flags = SHADER_CULL_FRONT | SHADER_POLYGONOFFSET, perm = fog ? PERMUTATION_FOG : 0;
+	program_t *p;
+	if (!on || !on->ival || vkwarm.count >= VK_WARM_JOBS || Sys_DoubleTime() >= vkwarm.deadline)
+		return;
+	p = Shader_FindGeneric("ftesurf_rampwear_v2", QR_VULKAN);
+	if (!p)
+		return;
+	VKBE_WarmSourcePipeline(p, BE_PipelineFlags(flags, flip), bits, perm, target, false);
+	if (refracts)
+		VKBE_WarmSourcePipeline(p, BE_PipelineFlags(flags, flip), bits, perm, 0, false);
+	if (reflects)
+		VKBE_WarmSourcePipeline(p, BE_PipelineFlags(flags, flip ^ SHADER_CULL_FLIP), bits, perm, reflecttarget, false);
+	Shader_ReleaseGeneric(p);
+}
+
 // P2648: sun and fire glows can register their materials on first sight.
 // Water captures use the same blend but different targets and winding.
 static void VKBE_WarmSunGlow(unsigned int target, unsigned int flip, qboolean reflects,
@@ -5725,7 +5819,7 @@ static void VKBE_WarmPlainFades(unsigned int target, unsigned int flip, unsigned
 		bits = (bits & ~(SBITS_MISC_DEPTHWRITE | SBITS_ATEST_BITS)) |
 			SBITS_SRCBLEND_SRC_ALPHA | SBITS_DSTBLEND_ONE_MINUS_SRC_ALPHA;
 		perm = VKBE_TexturePermutations(s->defaulttextures) | PERMUTATION_FOG;
-		VKBE_WarmSourcePipeline(p, BE_PipelineFlags(s->flags, flip), bits, perm, target, true);
+		VKBE_WarmSourcePipeline(p, VKBE_WarmFlags(s, flip), bits, perm, target, true);
 	}
 }
 
@@ -5799,7 +5893,7 @@ static void VKBE_WarmVisibleMaterials(unsigned int target, unsigned int flip, qb
 			{
 				program_t *depth;
 				extern cvar_t r_halfrate;
-				VKBE_WarmSourcePipeline(p, BE_PipelineFlags(s->flags, flip), BE_PipelineBlend(s->passes[0].shaderbits), 0, target, false);
+				VKBE_WarmSourcePipeline(p, VKBE_WarmFlags(s, flip), BE_PipelineBlend(s->passes[0].shaderbits), 0, target, false);
 				if (target && (depth = Shader_FindGeneric("depthonly", QR_VULKAN)) != NULL)
 				{
 					VKBE_WarmSourcePipeline(depth, BE_PipelineFlags(SHADER_CULL_FRONT, flip),
@@ -5826,8 +5920,16 @@ static void VKBE_WarmVisibleMaterials(unsigned int target, unsigned int flip, qb
 				extern cvar_t r_halfrate;
 				unsigned int bits = (r_halfrate.ival ? 0 : SBITS_MISC_FULLRATE) |
 					SBITS_MISC_DEPTHWRITE | SBITS_SRCBLEND_ONE | SBITS_DSTBLEND_ZERO;
-				VKBE_WarmSourcePipeline(p, BE_PipelineFlags(s->flags, flip), bits,
+				VKBE_WarmSourcePipeline(p, VKBE_WarmFlags(s, flip), bits,
 					fogged && !s->materialnofog ? PERMUTATION_FOG : 0, target, false);
+			}
+			// P2702: the workshop skins, posed as the viewmodel draws them (a map change keeps the one in hand).
+			if (p->stockvkprogram && p->name && s->remapto == s && (VKBE_SourceSunProgramIs(p->name, "weapon_catalog") ||
+				VKBE_SourceSunProgramIs(p->name, "glove_catalog") || VKBE_SourceSunProgramIs(p->name, "knife_skin")))
+			{
+				extern cvar_t vk_gpu_skinning;
+				VKBE_WarmSourcePipeline(p, VKBE_WarmFlags(s, flip), BE_PipelineBlend(s->passes[0].shaderbits),
+					(fogged && !s->materialnofog ? PERMUTATION_FOG : 0) | (vk_gpu_skinning.ival ? PERMUTATION_SKELETAL : 0), target, false);
 			}
 			// P2574: a scrolling two-layer material can fade without a networked brush.
 			// Predict just the main-view key, even when its target bits are zero.
@@ -5844,7 +5946,7 @@ static void VKBE_WarmVisibleMaterials(unsigned int target, unsigned int flip, qb
 					unsigned int perm = VKBE_TexturePermutations(s->defaulttextures);
 					if (fogged && !s->materialnofog)
 						perm |= PERMUTATION_FOG;
-					if (VKBE_WarmSourcePipeline(p, BE_PipelineFlags(s->flags, flip), fade, perm, target, true) > 0)
+					if (VKBE_WarmSourcePipeline(p, VKBE_WarmFlags(s, flip), fade, perm, target, true) > 0)
 						scrollkeys++;
 				}
 			}
@@ -5880,7 +5982,7 @@ static void VKBE_WarmVisibleMaterials(unsigned int target, unsigned int flip, qb
 				{
 					unsigned int fade = (bits & ~(SBITS_MISC_DEPTHWRITE | SBITS_ATEST_BITS)) |
 						SBITS_SRCBLEND_SRC_ALPHA | SBITS_DSTBLEND_ONE_MINUS_SRC_ALPHA;
-					VKBE_WarmSourcePipeline(s->prog ? s->prog : s->passes[0].prog, BE_PipelineFlags(s->flags, flip),
+					VKBE_WarmSourcePipeline(s->prog ? s->prog : s->passes[0].prog, VKBE_WarmFlags(s, flip),
 						fade, VKBE_TexturePermutations(s->defaulttextures) | PERMUTATION_FOG, target, true);
 				}
 			}
@@ -6015,6 +6117,7 @@ void VKBE_SourceWorldMapActive(void)
 			VKBE_WarmVisibleMaterials(target, flip, fogged, reflects, reflecttarget, refracts, &scanned);
 			if (shaderstate.programfixedemu[0] && vkwarm.count < VK_WARM_JOBS && Sys_DoubleTime() < deadline)
 				VKBE_WarmWeaponEffects(target, flip, fogged);
+			VKBE_WarmRampWear(target, flip, fogged, reflects, reflecttarget, refracts);
 			if (scanned < 65536)
 			{
 				VKBE_WarmFire(target, flip, reflects || refracts, world->entities_raw);
@@ -6216,6 +6319,47 @@ static void VKBE_BindBones(qboolean posed)
 	vkCmdBindVertexBuffers(vk.rendertarg->cbuf, VK_BUFF_BONENUMS, 2, buffers, offsets);
 }
 #endif
+
+/*FTESurf Patch 2702: the workshop skins' live cvars (GL reads them as uniforms; as pipeline constants every kit change would
+  rebuild pipelines). They replace the light block, which a lit-by-entity program never reads, so no other draw pays for them.
+  Read per draw, as GL does: the CSQC sets them between a menu preview and the viewmodel. Order: kitblock in
+  shaders/vulkan/weapon_catalog.glsl and glove_catalog.glsl.*/
+static qboolean VKBE_KitUniforms(const program_t *p, VkDescriptorBufferInfo *info)
+{
+	static const char *const weapon[] = {"cl_wkit_state", "cl_wkit_opts3", "cl_wkit_opts4", "cl_wkit_place",
+		"cl_wkit_col0", "cl_wkit_col1", "cl_wkit_col2", "cl_wkit_col3"};
+	static const char *const editor[] = {"cl_wshop_x", "cl_wshop_y", "cl_wshop_rotation", "cl_wshop_scale", "cl_wshop_tint"};
+	static const char *const glove[] = {"cl_gkit_state", "cl_gkit_opts3", "cl_gkit_opts4", "cl_gkit_opts5", "cl_gkit_opts6",
+		"cl_gkit_opts7", "cl_gkit_place", "cl_gkit_col0", "cl_gkit_col1", "cl_gkit_col2", "cl_gkit_col3", "cl_gkit_col4",
+		"cl_gkit_col5", "cl_gkit_col6", "cl_gkit_col7"};
+	const char *const *names;
+	vec4_t block[15];
+	unsigned int i, count;
+	size_t bytes;
+	const cvar_t *var;
+	if (!p->stockvkprogram || !p->name || (p->name[0] != 'w' && p->name[0] != 'g'))
+		return false;
+	if (VKBE_SourceSunProgramIs(p->name, "weapon_catalog"))
+		names = weapon, count = countof(weapon);
+	else if (VKBE_SourceSunProgramIs(p->name, "glove_catalog"))
+		names = glove, count = countof(glove);
+	else
+		return false;
+	memset(block, 0, sizeof(block));
+	for (i = 0; i < count; i++)
+		if ((var = Cvar_FindVar(names[i])) != NULL)
+			VectorCopy(var->vec4, block[i]);
+	if (names == weapon)
+	{
+		for (i = 0; i < countof(editor); i++)
+			block[count + i/4][i&3] = (var = Cvar_FindVar(editor[i])) ? var->value : (i == 3);
+		count += 2;
+	}
+	bytes = count * sizeof(block[0]);
+	memcpy(VKBE_AllocateStreamingSpace(DB_UBO, VKBE_UniformSpan(bytes), &info->buffer, &info->offset), block, bytes);
+	info->range = bytes;
+	return true;
+}
 
 static qboolean BE_TrySetupMeshProgram(program_t *p, shaderpass_t *pass, unsigned int shaderbits, unsigned int idxcount, unsigned int vertexpermu, qboolean optional)
 {
@@ -6422,6 +6566,7 @@ static qboolean BE_TrySetupMeshProgram(program_t *p, shaderpass_t *pass, unsigne
 		VkWriteDescriptorSetAccelerationStructureKHR descas;
 #endif
 		VkDescriptorImageInfo imgs[MAX_TMUS], *img = imgs;
+		VkDescriptorBufferInfo kit;	//FTESurf Patch 2702
 		unsigned int i;
 		texid_t t;
 		if (!vk.khr_push_descriptor && !set)
@@ -6431,9 +6576,9 @@ static qboolean BE_TrySetupMeshProgram(program_t *p, shaderpass_t *pass, unsigne
 		//light / scene
 		BE_SetupUBODescriptor(set, descs, desc++, &shaderstate.ubo_entity);
 #ifdef RTLIGHTS
-		BE_SetupUBODescriptor(set, descs, desc++, sun ? &sun->uniform : &shaderstate.ubo_light);
+		BE_SetupUBODescriptor(set, descs, desc++, sun ? &sun->uniform : VKBE_KitUniforms(p, &kit) ? &kit : &shaderstate.ubo_light);
 #else
-		BE_SetupUBODescriptor(set, descs, desc++, &shaderstate.ubo_light);
+		BE_SetupUBODescriptor(set, descs, desc++, VKBE_KitUniforms(p, &kit) ? &kit : &shaderstate.ubo_light);
 #endif
 #ifdef VK_KHR_acceleration_structure
 #ifdef VK_KHR_ray_query
@@ -7716,6 +7861,11 @@ void *VKBE_CreateStagingBuffer(struct stagingbuf *n, size_t size, VkBufferUsageF
 	// an explicit flush. Require coherent writes, not just host visibility.
 	memAllocInfo.memoryTypeIndex = vk_find_memory_require(VKBE_UploadMemoryTypes(&mem_reqs),
 		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+	if (VK_BlockAlloc(VKBLOCK_STAGING, memAllocInfo.memoryTypeIndex, &mem_reqs, &n->mem))	//FTESurf Patch 2742
+	{
+		VKBE_CheckUpload(vkBindBufferMemory(vk.device, n->buf, n->mem.memory, n->mem.offset), "bind staging");
+		return (char*)n->mem.pool->mapped + n->mem.offset;
+	}
 
 	VKBE_CheckUpload(vkAllocateMemory(vk.device, &memAllocInfo, vkallocationcb, &n->mem.memory), "allocate staging");
 	DebugSetName(VK_OBJECT_TYPE_DEVICE_MEMORY, (uint64_t)n->mem.memory, "VKBE_CreateStagingBuffer");
@@ -7745,7 +7895,8 @@ VkBuffer VKBE_FinishStaging(struct stagingbuf *n, vk_poolmem_t *mem)
 	VkAccessFlags readaccess = 0;
 	
 	//caller filled the staging buffer, and now wants to copy stuff to the gpu.
-	vkUnmapMemory(vk.device, n->mem.memory);
+	if (!n->mem.pool)
+		vkUnmapMemory(vk.device, n->mem.memory);
 
 	//create the hardware buffer
 	if (n->retbuf)
@@ -7770,7 +7921,8 @@ VkBuffer VKBE_FinishStaging(struct stagingbuf *n, vk_poolmem_t *mem)
 		vkGetBufferMemoryRequirements(vk.device, retbuf, &mem_reqs);
 		mem_reqs.memoryTypeBits = VKBE_UploadMemoryTypes(&mem_reqs);
 		first = vk_find_memory_require(mem_reqs.memoryTypeBits, 0);
-		if (!VK_AllocatePoolMemory(first, mem_reqs.size, mem_reqs.alignment, mem))
+		if (!VK_BlockAlloc(VKBLOCK_BUFFER, vk_find_memory_try(mem_reqs.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT), &mem_reqs, mem) &&
+			!VK_AllocatePoolMemory(first, mem_reqs.size, mem_reqs.alignment, mem))
 		{
 			VkMemoryAllocateInfo memAllocInfo = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
 			VkMemoryDedicatedAllocateInfoKHR khr_mdai = {VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO_KHR};
@@ -8490,17 +8642,13 @@ static void VKBE_EntityLightUniforms(vkcbuf_entity_t *fte_restrict cbe, const en
 
 static void VKBE_EntityMatrices(const entity_t *e, const model_t *mod, float *m, float *mvp)
 {
-	float *proj, modelview[16], viewfov[16];
+	float proj[16], modelview[16];
 
 	if (e->flags & RF_VIEWFOV)
-	{	//FTESurf Patch 2471: a DRAWFLAG_VIEWMODEL poly
-		R_ViewFovDepthProjection(viewfov);
-		proj = viewfov;
-	}
-	else if (e->flags & RF_DEPTHHACK)
-		proj = r_refdef.m_projection_view;
+		R_ViewFovDepthProjection(proj);	//FTESurf Patch 2471: a DRAWFLAG_VIEWMODEL poly
 	else
-		proj = r_refdef.m_projection_std;
+		memcpy(proj, (e->flags & RF_DEPTHHACK) ? r_refdef.m_projection_view : r_refdef.m_projection_std, sizeof(proj));
+	R_ExactDepthRow(proj);	//FTESurf Patch 2701
 
 	if ((e->flags & RF_WEAPONMODEL) && r_refdef.playerview->viewentity > 0)
 	{
@@ -9088,6 +9236,8 @@ void VKBE_RT_Gen(struct vk_rendertarg *targ, vk_image_t *colour, uint32_t width,
 	colour_imginfo.queueFamilyIndexCount = 0;
 	colour_imginfo.pQueueFamilyIndices = NULL;
 	colour_imginfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+	if (targ->shared && !targ->externalimage)
+		VK_LateWarp2_Share(&colour_imginfo);	//FTESurf Patch 2700
 	if (targ->externalimage)
 	{
 		targ->colour.image = colour->image;
@@ -9102,6 +9252,9 @@ void VKBE_RT_Gen(struct vk_rendertarg *targ, vk_image_t *colour, uint32_t width,
 	}
 
 	depth_imginfo = colour_imginfo;
+	depth_imginfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	depth_imginfo.queueFamilyIndexCount = 0;
+	depth_imginfo.pQueueFamilyIndices = NULL;
 	depth_imginfo.format = vk.depthformat;
 	depth_imginfo.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT|VK_IMAGE_USAGE_SAMPLED_BIT;
 	if (targ->rpassflags&RP_MULTISAMPLE)
@@ -10917,6 +11070,34 @@ cvar_t vk_opaquelist = CVARFD("vk_opaquelist", "1", CVAR_NOTFROMSERVER,
 	"Skip empty Source world batches. 0 full walk, 1 sparse, 2 check order against the full walk.");
 #include "vk_opaque_list.h"
 
+/*FTESurf Patch 2700: the card gets what this view has so far, and the view goes on in a new command buffer. Between two
+  jobs r_latewarp 2's presenter, and the desktop, get their turn on it.*/
+static struct vk_rendertarg *vk_splitview;	//the main view's target while it may be cut
+static void VKBE_SplitView(void)
+{
+	const VkPipelineStageFlags stages = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+		VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+	struct vk_rendertarg *targ = vk.rendertarg;
+	VkCommandBufferBeginInfo begin = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+	VkMemoryBarrier resume = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+
+	vkCmdEndRenderPass(targ->cbuf);
+	vkEndCommandBuffer(targ->cbuf);
+	VKBE_FlushDynamicBuffers();
+	VK_Submit_Work(targ->cbuf, VK_NULL_HANDLE, 0, VK_NULL_HANDLE, VK_NULL_HANDLE, NULL, NULL);
+
+	targ->cbuf = VK_AllocFrameCBuf();
+	begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+	vkBeginCommandBuffer(targ->cbuf, &begin);
+	VKBE_ResetPushState();
+	shaderstate.rc.activepipeline = VK_NULL_HANDLE;
+	resume.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+	resume.dstAccessMask = resume.srcAccessMask | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
+	vkCmdPipelineBarrier(targ->cbuf, stages, stages, 0, 1, &resume, 0, NULL, 0, NULL);
+	vkCmdBeginRenderPass(targ->cbuf, &targ->restartinfo, VK_SUBPASS_CONTENTS_INLINE);
+	BE_WaterViewport(r_refdef.pxrect);
+}
+
 static void BE_SubmitMeshesSortList(batch_t *sortlist, batch_t **ordered)
 {
 	extern int r_skyroomlevel;
@@ -10997,6 +11178,8 @@ static void BE_SubmitMeshesSortList(batch_t *sortlist, batch_t **ordered)
 		}
 		else
 			VKBE_SubmitBatch(batch);
+		if (vk_splitview && vk_splitview == vk.rendertarg && !r_refdef.recurse && shaderstate.mode == BEM_STANDARD && VK_LateWarp2_Cut())
+			VKBE_SplitView();
 	}
 	VKBE_DrawRigidRun(&run);
 }
@@ -13053,7 +13236,7 @@ static void VKBE_ShutdownSunKept(void)
 	for (i = 0; i < countof(vk_sun_kept); ++i)
 		if (vk_sun_kept[i].image.image)
 		{
-			vkDeviceWaitIdle(vk.device);
+			VK_WaitIdle();
 			break;
 		}
 	for (i = 0; i < countof(vk_sun_kept); ++i)
@@ -13071,7 +13254,7 @@ static qboolean VKBE_SunKeptImage(struct vk_sun_kept *k, unsigned int size)
 	if (k->image.image && k->imagesize == size)
 		return k->framebuffer != VK_NULL_HANDLE;
 	if (k->image.image)
-		vkDeviceWaitIdle(vk.device);	// a settings change: an earlier frame may still copy from it
+		VK_WaitIdle();	// a settings change: an earlier frame may still copy from it
 	VKBE_DestroySunKept(k);
 	k->imagesize = size;
 	if (size > vk.limits.maxImageDimension2D || size > vk.limits.maxFramebufferWidth || size > vk.limits.maxFramebufferHeight)
@@ -13814,6 +13997,7 @@ void VKBE_DrawWorld (batch_t **worldbatches)
 				VectorCopy(oldvpn, vpn);
 				VectorCopy(oldright, vright);
 				VectorCopy(oldup, vup);
+				VKBE_CopySkyDepth();	//FTESurf Patch 2697
 				BE_ClearView(false);
 				if (developer.ival > 1)
 					Con_Printf("Vulkan: rendered Source sky camera\n");
@@ -13827,6 +14011,8 @@ void VKBE_DrawWorld (batch_t **worldbatches)
 	}
 	if (profilestages)
 		VKBE_ProfileWorldStage(0, true);
+	if (!r_refdef.recurse)	//FTESurf Patch 2700
+		vk_splitview = worldbatches && r_refdef.scenevis && !(r_refdef.flags & RDF_NOWORLDMODEL) && VK_LateWarp2_ViewBegin() ? vk.rendertarg : NULL;
 	if (r_refdef.scenevis)
 	{
 #ifdef GLQUAKE
@@ -13933,6 +14119,11 @@ void VKBE_DrawWorld (batch_t **worldbatches)
 		shaderstate.identitylightmap = 1;
 		VKBE_SubmitMeshes(NULL, batches, SHADER_SORT_PORTAL, SHADER_SORT_COUNT);
 		RSpeedEnd(RSPEED_TRANSPARENTS);
+	}
+	if (!r_refdef.recurse && vk_splitview)
+	{
+		VK_LateWarp2_ViewEnd();
+		vk_splitview = NULL;
 	}
 
 #ifdef GLQUAKE

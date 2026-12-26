@@ -23,6 +23,10 @@
 #ifdef _WIN32
 #include "winquake.h"
 #endif
+#ifdef __unix__
+#include <errno.h>
+#include <unistd.h>	//fsync, FTESurf Patch 2727
+#endif
 
 
 
@@ -4750,6 +4754,65 @@ qboolean FS_Remove(const char *fname, enum fs_relative relativeto)
 		return true;
 	}
 	return false;
+}
+/*FTESurf Patch 2727: puts a file in another's place so that one of the two is whole on the disk at every moment, whatever
+  stops the game.  FS_SwapPaths, on the main thread, says where they are; FS_SwapWrite, on any thread, writes the new one
+  beside the old and sees it onto the disk; FS_Swap then puts it over the old one in one step, which FS_Rename does not do
+  on Windows.  A failure leaves the old file as it was.*/
+qboolean FS_SwapPaths(const char *name, enum fs_relative relativeto, char *ospath, char *ostemp, size_t size)
+{
+	char clean[MAX_QPATH];
+	if (fs_readonly)
+		return false;
+	name = FS_GetCleanPath(name, false, clean, sizeof(clean));
+	if (!name || !FS_SystemPath(name, relativeto, ospath, size) || strlen(ospath) + 5 > size || !FS_TASCheckOSOpen(ospath, "wb"))
+		return false;
+	Q_snprintfz(ostemp, size, "%s.tmp", ospath);
+	return true;
+}
+qboolean FS_SwapWrite(const char *ostemp, const void *data, size_t len)
+{
+	qboolean okay;
+#ifdef _WIN32
+	wchar_t wide[MAX_OSPATH];
+	DWORD put = 0;
+	HANDLE h = CreateFileW(widen(wide, sizeof(wide), ostemp), GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+	if (h == INVALID_HANDLE_VALUE)
+		return false;
+	okay = WriteFile(h, data, (DWORD)len, &put, NULL) && put == len && FlushFileBuffers(h);
+	if (!CloseHandle(h))
+		okay = false;
+#else
+	FILE *f = fopen(ostemp, "wb");
+	if (!f)
+		return false;
+	okay = fwrite(data, 1, len, f) == len && !fflush(f);
+#ifdef __unix__
+	if (okay && fsync(fileno(f)) && errno != EINVAL && errno != ENOSYS)	//those two: a filesystem without it
+		okay = false;
+#endif
+	if (fclose(f))
+		okay = false;
+#endif
+	if (!okay)
+		Sys_remove(ostemp);
+	return okay;
+}
+qboolean FS_Swap(const char *name, enum fs_relative relativeto, const char *ospath, const char *ostemp)
+{
+#ifdef _WIN32
+	wchar_t oldwide[MAX_OSPATH], newwide[MAX_OSPATH];
+	if (!MoveFileExW(widen(oldwide, sizeof(oldwide), ostemp), widen(newwide, sizeof(newwide), ospath), MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))
+#else
+	if (rename(ostemp, ospath))
+#endif
+	{
+		Sys_remove(ostemp);
+		return false;
+	}
+	if (relativeto >= FS_GAME)
+		FS_FlushFSHashWritten(name);
+	return true;
 }
 static int QDECL FS_RemoveTreeCallback(const char *fname, qofs_t fsize, time_t mtime, void *parm, searchpathfuncs_t *spath)
 {

@@ -204,6 +204,7 @@ void QC_InitShares(progfuncs_t *progfuncs)
 	}
 
 	prinst.numfields = 0;
+	ED_ForgetFieldNames(progfuncs);	//FTESurf Patch 2720
 	progfuncs->funcs.fieldadjust = 0;
 }
 

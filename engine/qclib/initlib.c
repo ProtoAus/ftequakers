@@ -543,7 +543,7 @@ static void *PDECL PR_memalloc (pubprogfuncs_t *ppf, unsigned int size)
 				}
 				else
 					prinst.mfreelist = n;
-				if (p->next)
+				if (np->next)	//FTESurf Patch 2731: was p->next, and p can be the block before by now: it then wrote at offset 4
 				{
 					p = (qcmemfreeblock_t*)(progfuncs->funcs.stringtable + np->next);
 					p->prev = n;
@@ -1978,7 +1978,8 @@ static pbool PR_QCGC_Snapshot(progfuncs_t *progfuncs, const size_t *ofs, const s
 	size_t used = prinst.addressableused, span = (used + 4095) & ~(size_t)4095, i;
 	qcww_count_t count;
 	qcww_gran_t gran;
-	unsigned int k;
+	unsigned int k, numgone = 0;
+	unsigned int gone[NOSTR_MAX][2];
 	if (!prinst.hunkwatch || externs->gcwritewatch <= 0 || !used)
 		return false;
 	if (prinst.gcmirrorcap < span)
@@ -2002,10 +2003,24 @@ static pbool PR_QCGC_Snapshot(progfuncs_t *progfuncs, const size_t *ofs, const s
 	if (prinst.gcnumnostr != prinst.numnostr || memcmp(prinst.gcnostr_start, prinst.nostr_start, sizeof(*prinst.nostr_start)*prinst.numnostr)
 		|| memcmp(prinst.gcnostr_end, prinst.nostr_end, sizeof(*prinst.nostr_end)*prinst.numnostr))
 	{
+		/*FTESurf Patch 2731: the mirror stays true outside the blocks it knew. One that is gone, or has other bounds, was never
+		  mirrored: its range is copied below with the written pages. (Any change used to copy the whole VM: 31 MB, 11 to 15 ms
+		  for bhop_canals' server.)*/
+		unsigned int j;
+		for (k = 0; k < prinst.gcnumnostr; k++)
+		{
+			for (j = 0; j < prinst.numnostr; j++)
+				if (prinst.nostr_start[j] == prinst.gcnostr_start[k] && prinst.nostr_end[j] == prinst.gcnostr_end[k])
+					break;
+			if (j == prinst.numnostr)
+			{
+				gone[numgone][0] = prinst.gcnostr_start[k];
+				gone[numgone++][1] = prinst.gcnostr_end[k];
+			}
+		}
 		prinst.gcnumnostr = prinst.numnostr;
 		memcpy(prinst.gcnostr_start, prinst.nostr_start, sizeof(*prinst.nostr_start)*prinst.numnostr);
 		memcpy(prinst.gcnostr_end, prinst.nostr_end, sizeof(*prinst.nostr_end)*prinst.numnostr);
-		prinst.gcmirrorused = 0;
 	}
 	count = prinst.gcpagescap;
 	if (QCGC_GETWRITEWATCH(prinst.addressablehunk, span, prinst.gcpages, &count, &gran) || gran != 4096 || count >= prinst.gcpagescap)
@@ -2023,6 +2038,8 @@ static pbool PR_QCGC_Snapshot(progfuncs_t *progfuncs, const size_t *ofs, const s
 		}
 		if (used > prinst.gcmirrorused)	//grown since: unwritten new pages hold what the block held, which the mirror never saw
 			PR_QCGC_MirrorRange(progfuncs, prinst.gcmirrorused, used, ofs, len, n);
+		for (k = 0; k < numgone; k++)
+			PR_QCGC_MirrorRange(progfuncs, gone[k][0], gone[k][1], ofs, len, n);
 	}
 	prinst.gcmirrorused = used;
 	if (externs->gcwritewatch == 2)
@@ -2807,6 +2824,8 @@ static void PDECL PR_Shutdown(pubprogfuncs_t *ppf)
 
 	if (inst->inst.field)
 		f(inst->inst.field);
+	if (inst->inst.fieldhash)
+		f(inst->inst.fieldhash);	//FTESurf Patch 2720
 	if (inst->inst.shares)
 		f(inst->inst.shares);	//free memory
 	f(inst);

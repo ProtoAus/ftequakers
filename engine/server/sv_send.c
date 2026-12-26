@@ -3924,6 +3924,7 @@ void SV_SendClientMessages (void)
 // update frags, names, etc
 	SV_UpdateToReliableMessages ();
 
+	SV_SendFlagsStale();	//FTESurf Patch 2736: and after everything below that can run QC
 // build individual updates
 	for (i=0, c = svs.clients ; i<svs.allocated_client_slots ; i++, c++)
 	{
@@ -3933,6 +3934,7 @@ void SV_SendClientMessages (void)
 		if (c->drop)
 		{
 			SV_DropClient(c);
+			SV_SendFlagsStale();
 			c->drop = false;
 			continue;
 		}
@@ -3973,6 +3975,7 @@ void SV_SendClientMessages (void)
 				cmd.buttons = c->lastcmd.buttons;
 				SV_RunCmd (&cmd, true);
 				SV_PostRunCmd();
+				SV_SendFlagsStale();
 				c->lastruncmd = (unsigned int)(sv.time*1000)-c->msecs;
 				if (stepmsec > c->msecs)
 					c->msecs = 0;
@@ -4053,6 +4056,7 @@ void SV_SendClientMessages (void)
 			c->send_message = true;
 			c->netchan.cleartime = 0;	// don't choke this message
 			SV_DropClient (c);
+			SV_SendFlagsStale();
 			continue;
 		}
 
@@ -4119,6 +4123,7 @@ void SV_SendClientMessages (void)
 		if (!c->send_message)
 			continue;
 		c->send_message = false;	// try putting this after choke?
+		SV_SendFlagsStale();
 
 		if (c->controller)
 			continue;	/*shouldn't have been set*/

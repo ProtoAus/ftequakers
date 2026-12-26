@@ -1172,6 +1172,8 @@ static int			in_jrn_nolegacyreported;					/*Patch 307: the last effective suppre
 static cvar_t		*in_jrn_rcv[MAX_JRN_TRACKEDCVARS];	/*Patch 312: render AND input*/
 static int			in_jrn_rcvmod[MAX_JRN_TRACKEDCVARS];
 static int			in_jrn_rcvcount;
+static float		in_movescale = 1;	/*Patch 2712: in_sensitivityscale as IN_MoveMouse last used it (cl_threadedphysics: drawing can change it meanwhile)*/
+static float		in_jrn_scale;	/*as last written*/
 static qboolean		in_jrn_full, in_jrn_synth;
 /*Patch 1116: SHA-256 of in_jrn_buf[0, in_jrn_hashed), fed as the journal grows, so its
   close hashes a tail instead of the whole run on the frame the run ends (5.9 ms for
@@ -1824,6 +1826,14 @@ static void IN_Journal_RenderCvars(double when)
 			COM_QuotedString(in_jrn_rcv[i]->string, quoted, sizeof(quoted), false));
 		IN_Journal_Line(when, "c", tail);
 	}
+	/*Patch 2712: a scope slows the mouse (setsensitivityscaler). The scale is no cvar, so its changes are a 'c' under
+	  the header's name; without one every scoped frame breaks the identity.*/
+	if (in_movescale != in_jrn_scale)
+	{
+		in_jrn_scale = in_movescale;
+		Q_snprintfz(tail, sizeof(tail), "sensitivityscale \"%.9g\"", in_jrn_scale);
+		IN_Journal_Line(when, "c", tail);
+	}
 }
 
 static void IN_Journal_Bypassed(double when)
@@ -2245,7 +2255,7 @@ static void IN_Journal_CheckIdentity(const float *viewangles)
 	if (m_filter.value || m_accel.value)
 	{	in_jrn_vskip++;	return; }	/*the identity is vacuous: see the essay above*/
 
-	sens = sensitivity.value * in_sensitivityscale;
+	sens = sensitivity.value * in_movescale;
 	if (!sens)
 	{	in_jrn_vskip++;	return; }
 
@@ -3010,6 +3020,8 @@ static void IN_JournalBegin_f(void)
 		m_accel_offset.value,
 		m_accel_senscap.value);
 	IN_Journal_Raw(head);
+
+	in_jrn_scale = in_movescale = in_sensitivityscale;	/*Patch 2712*/
 
 	/*Patch 303: after the fixed block and before `begin`, so the header stays one
 	  run of key/value lines and a reader that stops at `begin` still sees them.
@@ -4077,7 +4089,7 @@ void IN_MoveMouse(struct mouse_s *mouse, float *movements, int pnum, float frame
 	{
 		if (m_accel_style.ival && frametime)
 		{
-			float accelsens = sensitivity.value*in_sensitivityscale;
+			float accelsens = sensitivity.value*in_movescale;
 			float mousespeed = (sqrt (mx * mx + my * my)) / (1000.0f * (float) frametime);
 			mousespeed -= m_accel_offset.value;
 			if (mousespeed > 0)
@@ -4096,14 +4108,14 @@ void IN_MoveMouse(struct mouse_s *mouse, float *movements, int pnum, float frame
 		else
 		{
 			mouse_deltadist = sqrt(mx*mx + my*my);
-			mouse_x *= (mouse_deltadist*m_accel.value + sensitivity.value*in_sensitivityscale);
-			mouse_y *= (mouse_deltadist*m_accel.value + sensitivity.value*in_sensitivityscale);
+			mouse_x *= (mouse_deltadist*m_accel.value + sensitivity.value*in_movescale);
+			mouse_y *= (mouse_deltadist*m_accel.value + sensitivity.value*in_movescale);
 		}
 	}
 	else
 	{
-		mouse_x *= sensitivity.value*in_sensitivityscale;
-		mouse_y *= sensitivity.value*in_sensitivityscale;
+		mouse_x *= sensitivity.value*in_movescale;
+		mouse_y *= sensitivity.value*in_movescale;
 	}
 
 /*
@@ -4445,9 +4457,10 @@ void IN_MoveJoystick(struct joy_s *joy, float *movements, int pnum, float framet
 
 	//angle changes
 	VectorCopy(cl.playerview[pnum].viewanglechange, before);
-	cl.playerview[pnum].viewanglechange[PITCH] += joy_anglesens[0].value * jlook[0] * in_sensitivityscale;
-	cl.playerview[pnum].viewanglechange[YAW] -= joy_anglesens[1].value * jlook[1] * in_sensitivityscale;
-	cl.playerview[pnum].viewanglechange[ROLL] += joy_anglesens[2].value * jlook[2] * in_sensitivityscale;
+	//Patch 2712: jlook has in_sensitivityscale already
+	cl.playerview[pnum].viewanglechange[PITCH] += joy_anglesens[0].value * jlook[0];
+	cl.playerview[pnum].viewanglechange[YAW] -= joy_anglesens[1].value * jlook[1];
+	cl.playerview[pnum].viewanglechange[ROLL] += joy_anglesens[2].value * jlook[2];
 	if (pnum == 0 && in_jrn_buf && !in_jrn_full)
 		if (before[PITCH] != cl.playerview[pnum].viewanglechange[PITCH] ||
 			before[YAW] != cl.playerview[pnum].viewanglechange[YAW] ||
@@ -4474,6 +4487,8 @@ void IN_MoveJoystick(struct joy_s *joy, float *movements, int pnum, float framet
 void IN_Move (float *nudgemovements, float *absmovements, int pnum, float frametime)
 {
 	int i;
+	if (pnum == 0)
+		in_movescale = in_sensitivityscale;	//Patch 2712: one for every pointer of the frame
 	for (i = 0; i < MAXPOINTERS; i++)
 		IN_MoveMouse(&ptr[i], nudgemovements, pnum, frametime);
 

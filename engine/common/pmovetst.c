@@ -489,8 +489,16 @@ static void PM_HullTrace (model_t *model, qboolean usedecomp, vec3_t origin, vec
 	}
 }
 
-static qboolean PM_TransformedHullCheckFull (model_t *model, framestate_t *framestate, vec3_t start, vec3_t end, vec3_t player_mins, vec3_t player_maxs, trace_t *trace, vec3_t origin, vec3_t angles, float scale)
+static void PM_ModelAxes(const model_t *model, const vec3_t angles, vec3_t axis[3])
 {
+	if (model->type == mod_alias)
+		AngleVectorsMesh (angles, axis[0], axis[1], axis[2]);
+	else
+		AngleVectors (angles, axis[0], axis[1], axis[2]);
+	VectorNegate(axis[1], axis[1]);
+}
+static qboolean PM_TransformedHullCheckFull (model_t *model, framestate_t *framestate, vec3_t start, vec3_t end, vec3_t player_mins, vec3_t player_maxs, trace_t *trace, vec3_t origin, vec3_t angles, float scale, const vec3_t *axisfor)
+{	//axisfor (FTESurf Patch 2724): the axes the rotated branch below would make from these angles, or NULL to make them
 	vec3_t		start_l, end_l;
 	int i;
 	vec3_t		axis[3];
@@ -531,12 +539,9 @@ static qboolean PM_TransformedHullCheckFull (model_t *model, framestate_t *frame
 			//model's basis uses r_meshpitch/r_meshroll (AngleVectorsMesh), a brush uses raw. The
 			//client previously used raw here while the server applied meshpitch -> a mode-1
 			//(sv_prop_collision 1, per-triangle) prediction desync on a pitched prop. Now matched.
-			if (model->type == mod_alias)
-				AngleVectorsMesh (angles, axis[0], axis[1], axis[2]);
-			else
-				AngleVectors (angles, axis[0], axis[1], axis[2]);
-			VectorNegate(axis[1], axis[1]);
-			model->funcs.NativeTrace(model, 0, framestate, axis, start_l, end_l, player_mins, player_maxs, pmove.capsule, MASK_PLAYERSOLID, trace);
+			if (!axisfor)
+				PM_ModelAxes(model, angles, axis);
+			model->funcs.NativeTrace(model, 0, framestate, axisfor?axisfor:(const vec3_t*)axis, start_l, end_l, player_mins, player_maxs, pmove.capsule, MASK_PLAYERSOLID, trace);
 		}
 		else
 		{
@@ -617,6 +622,32 @@ static qboolean PM_GrowReach (vec3_t reach, const vec3_t mins, const vec3_t maxs
 	}
 	return true;
 }
+//FTESurf Patch 2724: the box of everything a box trace of the player's size can meet in this model, in its own frame: the
+//claims of PM_PhysentOutOfReach below, which says why each is made. False: no claim.
+static qboolean PM_AddLeafBox (const model_t *model, vec3_t mins, vec3_t maxs)
+{
+	vec3_t lo, hi;
+	int i;
+	if (model->loadstate != MLS_LOADED || !BIH_LeafBounds(model, lo, hi))
+		return false;
+	for (i = 0; i < 3; i++)
+	{
+		if (!isfinite(lo[i]) || !isfinite(hi[i]) || !isfinite(model->mins[i]) || !isfinite(model->maxs[i]))
+			return false;
+		mins[i] = min(mins[i], min(lo[i], model->mins[i]));
+		maxs[i] = max(maxs[i], max(hi[i], model->maxs[i]));
+	}
+	return true;
+}
+static qboolean PM_PhysentBox (const model_t *model, vec3_t mins, vec3_t maxs)
+{
+	if (model->numhullplanes >= 4 || model->numhulls > 0)
+		return false;	//(a point-sized player box would not use the hulls; it only loses the skip)
+	VectorSet(mins, 99999999, 99999999, 99999999);
+	VectorSet(maxs, -99999999, -99999999, -99999999);
+	return PM_AddLeafBox(model, mins, maxs) && (!model->phyfixed || PM_AddLeafBox(model->phyfixed, mins, maxs)) &&
+		(!model->vphysalt || PM_AddLeafBox(model->vphysalt, mins, maxs));
+}
 static qboolean PM_PhysentOutOfReach (model_t *model, const vec3_t start, const vec3_t end, const vec3_t player_mins, const vec3_t player_maxs, const vec3_t origin, float scale)
 {
 	vec3_t reach = {0, 0, 0}, mins, maxs, pr = {0, 0, 0};
@@ -652,7 +683,7 @@ static qboolean PM_PhysentOutOfReach (model_t *model, const vec3_t start, const 
 	PM_GrowReach(pr, player_mins, player_maxs);	//finite: checked above
 	r = sqrt(DotProduct(reach, reach)) * max(1, scale);
 	rho = sqrt(DotProduct(pr, pr));
-	if (!(r > 0) || !isfinite(r) || !isfinite(rho))
+	if (!(r > 0) || !isfinite(r) || !isfinite(rho) || 2*rho > BIH_CLAIMREACH)
 		return false;
 	r += 1.7320508f * rho + PM_REACHSLOP;
 	for (i = 0; i < 3; i++)
@@ -687,6 +718,17 @@ qboolean PM_PhysentReachesBox (const physent_t *pe, const vec3_t omins, const ve
 	}
 	return true;
 }
+static void PM_PhysentCheckSkip (const model_t *model, const vec3_t origin, const vec3_t start, const vec3_t end, qboolean hit, const trace_t *trace)
+{	//pm_physentcull 2: what a skipped trace found
+	pm_pec_checked++;
+	if (hit && (trace->fraction < 1 || trace->startsolid || trace->allsolid || trace->inwater))
+	{
+		if (pm_pec_bad++ < 8)
+			Con_Printf(CON_WARNING "pm_physentcull: %s at %g %g %g touched (fraction %g%s%s) from %g %g %g to %g %g %g\n",
+				model->name, origin[0], origin[1], origin[2], trace->fraction, trace->startsolid ? " startsolid" : "",
+				trace->allsolid ? " allsolid" : "", start[0], start[1], start[2], end[0], end[1], end[2]);
+	}
+}
 static qboolean PM_TransformedHullCheck (model_t *model, framestate_t *framestate, vec3_t start, vec3_t end, vec3_t player_mins, vec3_t player_maxs, trace_t *trace, vec3_t origin, vec3_t angles, float scale)
 {
 	qboolean hit, onmain = Sys_IsMainThread();
@@ -698,23 +740,140 @@ static qboolean PM_TransformedHullCheck (model_t *model, framestate_t *framestat
 				pm_pec_culled++;
 			return false;
 		}
-		hit = PM_TransformedHullCheckFull(model, framestate, start, end, player_mins, player_maxs, trace, origin, angles, scale);
+		hit = PM_TransformedHullCheckFull(model, framestate, start, end, player_mins, player_maxs, trace, origin, angles, scale, NULL);
 		if (onmain)
-		{
-			pm_pec_checked++;
-			if (hit && (trace->fraction < 1 || trace->startsolid || trace->allsolid || trace->inwater))
-			{
-				if (pm_pec_bad++ < 8)
-					Con_Printf(CON_WARNING "pm_physentcull: %s at %g %g %g touched (fraction %g%s%s) from %g %g %g to %g %g %g\n",
-						model->name, origin[0], origin[1], origin[2], trace->fraction, trace->startsolid ? " startsolid" : "",
-						trace->allsolid ? " allsolid" : "", start[0], start[1], start[2], end[0], end[1], end[2]);
-			}
-		}
+			PM_PhysentCheckSkip(model, origin, start, end, hit, trace);
 		return hit;
 	}
 	if (onmain)
 		pm_pec_traced++;
-	return PM_TransformedHullCheckFull(model, framestate, start, end, player_mins, player_maxs, trace, origin, angles, scale);
+	return PM_TransformedHullCheckFull(model, framestate, start, end, player_mins, player_maxs, trace, origin, angles, scale, NULL);
+}
+
+/*
+  FTESurf Patch 2724: what the check above works out again for every trace, kept per physent.
+
+  Pushing forward against bhop_canals' spawn ran 6,300 of these a frame, 1.7 ms of a 3.2 ms frame. Three quarters were
+  model checks that touched nothing: P1714's bound is a cube about the physent's origin, which a long turned prop fills with
+  mostly empty space, and each one made the prop's axes (six sines and cosines) and its reach again.
+
+  The bound here is P1714's own argument kept in the model's frame instead of turned into a cube: every claimed leaf is
+  capped by axial planes at its box grown by the trace's size, at most sqrt(2) rho on an axis, so a contact needs the trace
+  origin inside the model's box grown by that (sqrt(3) rho + PM_REACHSLOP, as there) along each of the model's axes.
+  Whatever that keeps gets the same trace from the same axes. pm_physentcull 2 re-traces what this skips too.
+
+  Kept until the physent's model, angles or scale, r_meshpitch/r_meshroll or any model's collision (BIH_CollisionEpoch: a
+  load, a purge, a rebuilt tree) changes. Two to a slot: a listen server's own moves list other physents. Main thread only.
+*/
+extern cvar_t r_meshpitch, r_meshroll;
+extern int BIH_CollisionEpoch(void);
+typedef struct
+{
+	const model_t *model;
+	unsigned int gen;		//0: nothing kept
+	float scale;
+	vec3_t angles;
+	qbyte claim, turned;
+	vec3_t mins, maxs;		//PM_PhysentBox, at the scale
+	vec3_t axis[3];
+} physentkeep_t;
+static physentkeep_t pm_keep[MAX_PHYSENTS][2];
+static qbyte pm_keeplast[MAX_PHYSENTS];
+static struct
+{
+	float meshpitch, meshroll;
+	int epoch;
+	vec3_t mins, maxs;		//the player box `grow` is of
+	float grow;				//how far outside a model's box the trace origin can be and still meet it; <0: no claim for this box
+} pm_keepkey;
+static unsigned int pm_keepgen;
+static physentkeep_t *PM_PhysentKeep (const physent_t *pe, size_t n)
+{
+	physentkeep_t *k = &pm_keep[n][pm_keeplast[n]];
+	int i, tries;
+	float s;
+	for (tries = 0; tries < 2; tries++, k = &pm_keep[n][pm_keeplast[n] ^= 1])
+		if (k->gen == pm_keepgen && k->model == pe->model && k->scale == pe->scale && !memcmp(k->angles, pe->angles, sizeof(vec3_t)))
+			return k;
+	k = &pm_keep[n][pm_keeplast[n] ^= 1];	//the one not used last
+	k->gen = pm_keepgen;
+	k->model = pe->model;
+	k->scale = pe->scale;
+	VectorCopy(pe->angles, k->angles);
+	k->turned = pe->angles[0] || pe->angles[1] || pe->angles[2];
+	if (k->turned)
+		PM_ModelAxes(pe->model, pe->angles, k->axis);
+	k->claim = PM_PhysentBox(pe->model, k->mins, k->maxs) && isfinite(pe->scale);
+	for (i = 0, s = max(1, pe->scale); i < 3 && k->claim; i++)
+	{
+		k->mins[i] = min(k->mins[i], k->mins[i]*s);
+		k->maxs[i] = max(k->maxs[i], k->maxs[i]*s);
+	}
+	return k;
+}
+static qboolean PM_PhysentHullCheck (const physent_t *pe, vec3_t start, vec3_t end, trace_t *trace)
+{
+	size_t n = pe - pmove.physents;
+	model_t *model = pe->model;
+	physentkeep_t *k;
+	vec3_t a, b;
+	float da, db;
+	int i;
+	qboolean hit;
+
+	if (!pm_physentcull.ival || !model || n >= MAX_PHYSENTS || !Sys_IsMainThread() ||
+		!isfinite(start[0]+start[1]+start[2]+end[0]+end[1]+end[2]+pe->origin[0]+pe->origin[1]+pe->origin[2]))
+		return PM_TransformedHullCheck(model, PE_FRAMESTATE, start, end, pmove.player_mins, pmove.player_maxs, trace, (float*)pe->origin, (float*)pe->angles, pe->scale);
+
+	if (!pm_keepgen || pm_keepkey.epoch != BIH_CollisionEpoch() ||
+		pm_keepkey.meshpitch != r_meshpitch.value || pm_keepkey.meshroll != r_meshroll.value)
+	{
+		pm_keepkey.meshpitch = r_meshpitch.value;
+		pm_keepkey.meshroll = r_meshroll.value;
+		pm_keepkey.epoch = BIH_CollisionEpoch();
+		if (!++pm_keepgen)
+		{
+			memset(pm_keep, 0, sizeof(pm_keep));
+			pm_keepgen = 1;
+		}
+	}
+	if (memcmp(pm_keepkey.mins, pmove.player_mins, sizeof(vec3_t)) || memcmp(pm_keepkey.maxs, pmove.player_maxs, sizeof(vec3_t)) || !pm_keepkey.grow)
+	{
+		vec3_t pr = {0, 0, 0};
+		float rho = PM_GrowReach(pr, pmove.player_mins, pmove.player_maxs) ? sqrt(DotProduct(pr, pr)) : BIH_CLAIMREACH;
+		VectorCopy(pmove.player_mins, pm_keepkey.mins);
+		VectorCopy(pmove.player_maxs, pm_keepkey.maxs);
+		pm_keepkey.grow = (2*rho <= BIH_CLAIMREACH) ? 1.7320508f * rho + PM_REACHSLOP : -1;
+	}
+
+	k = PM_PhysentKeep(pe, n);
+	if (k->claim && pm_keepkey.grow > 0 && !pmove.capsule)
+	{
+		float grow = pm_keepkey.grow;
+		VectorSubtract(start, pe->origin, a);
+		VectorSubtract(end, pe->origin, b);
+		for (i = 0; i < 3; i++)
+		{
+			da = k->turned ? DotProduct(a, k->axis[i]) : a[i];
+			db = k->turned ? DotProduct(b, k->axis[i]) : b[i];
+			if ((da > k->maxs[i]+grow && db > k->maxs[i]+grow) || (da < k->mins[i]-grow && db < k->mins[i]-grow))
+				break;
+		}
+		if (i < 3)
+		{
+			if (pm_physentcull.ival < 2)
+			{
+				pm_pec_culled++;
+				return false;
+			}
+			hit = PM_TransformedHullCheckFull(model, PE_FRAMESTATE, start, end, pmove.player_mins, pmove.player_maxs, trace, (float*)pe->origin, (float*)pe->angles, pe->scale, NULL);
+			PM_PhysentCheckSkip(model, pe->origin, start, end, hit, trace);
+			return hit;
+		}
+	}
+	pm_pec_traced++;
+	return PM_TransformedHullCheckFull(model, PE_FRAMESTATE, start, end, pmove.player_mins, pmove.player_maxs, trace, (float*)pe->origin, (float*)pe->angles, pe->scale,
+		k->turned ? (const vec3_t*)k->axis : NULL);
 }
 void PM_PhysentStats_f (void)
 {
@@ -1418,7 +1577,7 @@ qboolean PM_TestPlayerPosition (vec3_t pos, qboolean ignoreportals)
 		{
 			if (pe->model)
 			{
-				if (!PM_TransformedHullCheck (pe->model, PE_FRAMESTATE, pos, pos, pmove.player_mins, pmove.player_maxs, &trace, pe->origin, pe->angles, pe->scale))
+				if (!PM_PhysentHullCheck (pe, pos, pos, &trace))
 					continue;
 				if (trace.allsolid)
 				{
@@ -1771,7 +1930,7 @@ static trace_t PM_TraceHullInternal(vec3_t start, vec3_t end, unsigned int solid
 		else
 		{
 			// trace a line through the apropriate clipping hull
-			if (!PM_TransformedHullCheck (pe->model, PE_FRAMESTATE, start, end, pmove.player_mins, pmove.player_maxs, &trace, pe->origin, pe->angles, pe->scale))
+			if (!PM_PhysentHullCheck (pe, start, end, &trace))
 				continue;
 
 			if (!fit && i == 0 && (trace.startsolid || trace.fraction < 1))
@@ -1838,7 +1997,7 @@ static trace_t PM_TraceHullInternal(vec3_t start, vec3_t end, unsigned int solid
 							trace_t rest;
 							// Do not reuse the memo for the original start/end.
 							if (PM_TransformedHullCheckFull(pe->model, PE_FRAMESTATE, nearend, end, pmove.player_mins, pmove.player_maxs,
-								&rest, pe->origin, pe->angles, pe->scale))
+								&rest, pe->origin, pe->angles, pe->scale, NULL))
 							{
 								if (rest.startsolid || rest.allsolid)
 									continue;

@@ -479,6 +479,24 @@ static inline void R_ViewFovDepthProjection(float *out)
 	}
 }
 
+/*FTESurf Patch 2701: the projection the GPU's vertices go through. Matrix4x4_CM_Projection_Offset's infinite far plane keeps
+  its z row 2^-22 off the w row, so the GPU rounds z and w separately: at x 44000 a vertex's depth jittered by hundreds of
+  D24 steps as the view turned and beat every lift and polygon offset (ramp wear, portals). With the rows equal the errors
+  cancel in z/w. Every pass of a surface must use it (EQUAL depth tests). Not for anything that inverts the matrix or reads
+  a depth back: the 2^-22 keeps a cleared depth finite there.*/
+static inline void R_ExactDepthRow(float *proj)
+{
+	if (proj[11] == -1 && !proj[15] && !proj[2] && !proj[6] && proj[10] == (float)(1.0/(1<<22) - 1))
+		proj[10] = -1;
+}
+/*the same matrix for a reader that inverts it*/
+static inline void R_InvertibleDepthRow(float *out, const float *proj)
+{
+	memcpy(out, proj, sizeof(float)*16);
+	if (out[11] == -1 && !out[15] && !out[2] && !out[6] && out[10] == -1)
+		out[10] = (float)(1.0/(1<<22) - 1);
+}
+
 //r_surf.c
 extern quint64_t r_map_serial;
 void Surf_NewMap (struct model_s *worldmodel);
@@ -495,6 +513,7 @@ void Surf_Clear(struct model_s *mod);
 void Surf_BuildLightmaps(void);				//enables Surf_BuildModelLightmaps, calls it for each bsp.
 void Surf_ClearSceneCache(void);			//stops Surf_BuildModelLightmaps from working.
 void Surf_BuildModelLightmaps (struct model_s *m);	//rebuild lightmaps for a single bsp. beware of submodels.
+qboolean Surf_NewMapPaints(void);			//true while a map loads: Surf_NewMap will build them all.
 void Surf_RenderDynamicLightmaps (struct msurface_s *fa);
 void Surf_RenderAmbientLightmaps (struct msurface_s *fa, int ambient);
 int Surf_LightmapShift (struct model_s *model);
@@ -793,6 +812,7 @@ void	R_PushDlights				(void);
 void R_SetFrustum (float projmat[16], float viewmat[16]);
 void R_SetRenderer(rendererinfo_t *ri);
 int R_MenuRenderer(float action, qboolean local);
+int VK_FSR4_Install(qboolean start);	//FTESurf Patch 2703: vk_fsr.inc, only with VKQUAKE
 qboolean R_RegisterRenderer(void *module, rendererinfo_t *ri);
 struct plugvrfuncs_s;
 qboolean R_RegisterVRDriver(void *module, struct plugvrfuncs_s *vrfuncs);
@@ -966,6 +986,7 @@ typedef struct
 	char vrroutput[32];		//connector name, when the driver supplied the state
 } pipelineinfo_t;
 extern pipelineinfo_t pipelineinfo;
+extern cvar_t vid_gpu_kind;	//FTESurf Patch 2726: set by whichever renderer starts
 qboolean R_PipelineHud_Active(void);
 void R_PipelineHud_FrameInput(void);	//the frame reads its input (cl_main.c)
 void R_PipelineHud_Swap(double swapstart, double swapend, float gpubehind);	//the frame's swap (gl_screen.c)

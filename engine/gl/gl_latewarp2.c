@@ -18,24 +18,15 @@
 #include "glquake.h"
 #include "shader.h"
 #include "gl_videgl.h"
-#include "r_latewarp.h"
+#include "r_latewarp2.h"	//FTESurf Patch 2700: the half Vulkan's presenter shares
 
 #ifndef GL_ALREADY_SIGNALED
 #define GL_ALREADY_SIGNALED 0x911A
 #define GL_CONDITION_SATISFIED 0x911C
 #endif
 
-qboolean WL_PresenterUsable(void);		//gl_vidwayland.c
-qboolean WL_PresenterInputBegin(void);
-void WL_PresenterInputEnd(void);
-void WL_PresenterPumpInput(void);
-qboolean WL_PresenterWaitInput(double seconds);
-void WL_PresenterFrameRequest(void);
-void WL_PresenterFrameWait(double timeoutsecs, volatile int *quit);
-
 #define LW2_SETS	3
-#define LW2_FRESH	4		//in lw2.middle: the set there was published and not yet taken
-#define LW2_FQ		4096	//forward queue reports; ample for an 8 kHz mouse at 2 refreshes a second
+#define LW2_FRESH	4		//in lw2s.middle: the set there was published and not yet taken
 
 typedef struct
 {
@@ -51,55 +42,20 @@ typedef struct
 	GLsync readfence;
 } lw2set_t;
 
-typedef struct
-{
-	unsigned int presents, taken, late, turned, moved;
-	unsigned int edgeclamped;
-	double sumint, maxint, minint, sumdeg, maxdeg, summove, maxmove;
-} lw2stats_t;
-
 static struct
 {
 	//main thread
-	qboolean engaged;
 	int back;				//the set the main thread draws into
-	double retryat;			//a failed engage waits before trying again
-	double drained[2];		//forwarded counts moved into the input ring
-	double framestart[2];	//drained, as of this frame's input read
-	double framestartwall;	//Patch 1937: and when
-	unsigned int engages, failures, published;
-	latewarp_why_t lastwhy;
-	int vsync;				//live callback preference (atomic)
 	qboolean srgb;
 	fbostate_t srcdepthfbo, cropsrcfbo, cropdstfbo;
 	unsigned int scenew, sceneh;	//set only while post-processing this set's scene target
-
 	//shared
-	void *lock;				//middle, and each set's ownership changes with it
-	void *inlock;			//Patch 1938: a forwarded report's stamp and push, vs the main pump's drain-then-dispatch
 	int middle;				//set index | LW2_FRESH
-	int caphz;				//negative = VRR pacing, magnitude = effective presenter rate (atomic)
-	volatile int quit, state;	//presenter: 0 starting, 1 running, -1 failed, 2 stopped
-	void *thread;
 	lw2set_t set[LW2_SETS];
-	float fq[LW2_FQ][2];
-	double fqt[LW2_FQ];		//Patch 1938: each report's arrival (Sys_DoubleTime), the journal's stamp for it
-	qboolean fqs[LW2_FQ];	//Patch 1938: r_latewarp_debugspin's counts (dropped, never journalled, once the journal is open)
-	unsigned int fqhead, fqtail;	//atomics
-	volatile int shotreq;	//main asks; the presenter reads its next picture back
-	unsigned char *shotbuf;	//atomic
-	int shotw, shoth;
-	char shotname[MAX_QPATH];
-
 	//presenter thread
 	int front;
-	double total[2];		//every count received (and every debugspin count made)
-	double carry[2];		//counts a full forward queue could not take yet
-
-	// Stats is presenter-private. Publish a coherent snapshot under the existing handoff lock.
-	lw2stats_t stats, snapshot;
-	qboolean resetstats;
-} lw2;
+} lw2s;
+lw2shared_t lw2;
 
 /*---- forwarding: presenter thread -> main thread ----*/
 static __thread qboolean lw2_onpresenter;	//one producer: reports the main thread dispatches (queued before the move) go straight in
@@ -148,13 +104,26 @@ void LW2_ForwardMouse(float dx, float dy)	//presenter thread: gl_vidwayland.c's 
 	LW2_Push(dx, dy, Sys_DoubleTime(), false);
 	Sys_UnlockMutex(lw2.inlock);
 }
-static void LW2_ForwardSynth(float dx, float dy)	//presenter thread: r_latewarp_debugspin
+void LW2_ForwardSynth(float dx, float dy)	//presenter thread: r_latewarp_debugspin
 {
 	Sys_LockMutex(lw2.inlock);
 	lw2.total[0] += dx;
 	lw2.total[1] += dy;
 	LW2_Push(dx, dy, Sys_DoubleTime(), true);
 	Sys_UnlockMutex(lw2.inlock);
+}
+void LW2_ThreadBegin(void)
+{
+	lw2_onpresenter = true;
+}
+void LW2_FlushCarry(void)	//presenter thread: counts a full queue held back, without waiting for the next report
+{
+	if (lw2.carry[0] || lw2.carry[1])
+	{
+		Sys_LockMutex(lw2.inlock);
+		LW2_Push(0, 0, Sys_DoubleTime(), false);
+		Sys_UnlockMutex(lw2.inlock);
+	}
 }
 void LW2_InputLock(void)	//main thread: WL_PumpEvents, around drain-then-dispatch
 {
@@ -368,15 +337,15 @@ static qboolean LW2_Grid(int w, int h, int cell)
 }
 
 // P2375: no hidden remainder to smooth on handoff. A fresh scene has already consumed its own counts.
-static float LW2_Look(const latewarp_snap_t *sn, const double *total, const double *counts, float *dpitch, float *dyaw)
+float LW2_Look(const latewarp_snap_t *sn, const double *total, const double *counts, float *dpitch, float *dyaw)
 {
-	*dyaw = sn->yawpercount * (total[0] - counts[0]);
-	*dpitch = sn->pitchpercount * (total[1] - counts[1]);
+	*dyaw = sn->yawpercount * (total[0] - counts[0]) + sn->debugturn[0];
+	*dpitch = sn->pitchpercount * (total[1] - counts[1]) + sn->debugturn[1];
 	return LateWarp_Look(sn->viewpitch, sn->minpitch, sn->maxpitch, dpitch, dyaw);
 }
 
 // No distance cap. Keep the age guard: a stalled renderer is not evidence of continued motion.
-static float LW2_Move(const latewarp_snap_t *sn, double age, vec3_t move)
+float LW2_Move(const latewarp_snap_t *sn, double age, vec3_t move)
 {
 	float dt = bound(0, age, 0.25);
 	if (sn->debugmove[0] || sn->debugmove[1] || sn->debugmove[2])
@@ -389,6 +358,49 @@ static float LW2_Move(const latewarp_snap_t *sn, double age, vec3_t move)
 		return 0;
 	}
 	return VectorLength(move);
+}
+
+void LW2_CountTurn(const float *H, const vec2_t crop, float degrees)
+{
+	int i;
+	lw2.stats.turned++;
+	lw2.stats.sumdeg += degrees;
+	if (degrees > lw2.stats.maxdeg)
+		lw2.stats.maxdeg = degrees;
+	for (i = 0; i < 4; i++)
+	{
+		float x = (i & 1) ? crop[0] : -crop[0];
+		float y = (i & 2) ? crop[1] : -crop[1];
+		float z = H[6]*x + H[7]*y + H[8];
+		if (z <= 0 || fabsf(H[0]*x + H[1]*y + H[2]) > z || fabsf(H[3]*x + H[4]*y + H[5]) > z)
+		{
+			lw2.stats.edgeclamped++;
+			break;
+		}
+	}
+}
+void LW2_TakeStats(void)
+{
+	if (lw2.resetstats)
+	{
+		memset(&lw2.stats, 0, sizeof(lw2.stats));
+		lw2.resetstats = false;
+	}
+	lw2.snapshot = lw2.stats;
+}
+void LW2_CountPresent(double now, double *lastswap)
+{
+	if (lw2.stats.presents)
+	{
+		double iv = now - *lastswap;
+		lw2.stats.sumint += iv;
+		if (iv > lw2.stats.maxint) lw2.stats.maxint = iv;
+		if (!lw2.stats.minint || iv < lw2.stats.minint) lw2.stats.minint = iv;
+		if (lw2.stats.presents > 10 && iv > 1.5 * (lw2.stats.sumint / lw2.stats.presents))
+			lw2.stats.late++;
+	}
+	*lastswap = now;
+	lw2.stats.presents++;
 }
 
 static void LW2_Draw(const lw2set_t *s, double now)
@@ -408,24 +420,7 @@ static void LW2_Draw(const lw2set_t *s, double now)
 		if (mag > 0 && !LateWarp_Homography(sn->proj, sn->view, sn->angles, dpitch, dyaw, H))
 			dpitch = dyaw = mag = 0;
 		if (mag > 0)
-		{
-			int i;
-			lw2.stats.turned++;
-			lw2.stats.sumdeg += mag;
-			if (mag > lw2.stats.maxdeg)
-				lw2.stats.maxdeg = mag;
-			for (i = 0; i < 4; i++)
-			{
-				float x = (i & 1) ? s->crop[0] : -s->crop[0];
-				float y = (i & 2) ? s->crop[1] : -s->crop[1];
-				float z = H[6]*x + H[7]*y + H[8];
-				if (z <= 0 || fabsf(H[0]*x + H[1]*y + H[2]) > z || fabsf(H[3]*x + H[4]*y + H[5]) > z)
-				{
-					lw2.stats.edgeclamped++;
-					break;
-				}
-			}
-		}
+			LW2_CountTurn(H, s->crop, mag);
 	}
 
 	EGL_PresenterSize(&w, &h);
@@ -506,6 +501,7 @@ shot:
 		qglReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, buf);
 		lw2.shotw = w;
 		lw2.shoth = h;
+		lw2.shotstride = -w * 4;
 		lw2.shotreq = 0;
 		__atomic_store_n(&lw2.shotbuf, buf, __ATOMIC_RELEASE);
 	}
@@ -519,23 +515,18 @@ static qboolean LW2_Take(void)
 	qboolean fresh = false;
 	int m;
 	Sys_LockMutex(lw2.lock);
-	if (lw2.resetstats)
-	{
-		memset(&lw2.stats, 0, sizeof(lw2.stats));
-		lw2.resetstats = false;
-	}
-	lw2.snapshot = lw2.stats;
-	m = lw2.middle;
-	if ((m & LW2_FRESH) && lw2.set[m&3].framefence)
-		ready = qglClientWaitSync(lw2.set[m&3].framefence, 0, 0);
+	LW2_TakeStats();
+	m = lw2s.middle;
+	if ((m & LW2_FRESH) && lw2s.set[m&3].framefence)
+		ready = qglClientWaitSync(lw2s.set[m&3].framefence, 0, 0);
 	if ((m & LW2_FRESH) && (ready == GL_ALREADY_SIGNALED || ready == GL_CONDITION_SATISFIED))
 	{
-		lw2.set[lw2.front].readfence = qglFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
-		if (lw2.set[lw2.front].readfence) qglFlush();
+		lw2s.set[lw2s.front].readfence = qglFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+		if (lw2s.set[lw2s.front].readfence) qglFlush();
 		else qglFinish();
-		lw2.middle = lw2.front;
-		lw2.front = m & 3;
-		s = &lw2.set[lw2.front];
+		lw2s.middle = lw2s.front;
+		lw2s.front = m & 3;
+		s = &lw2s.set[lw2s.front];
 		if (s->framefence)
 			qglDeleteSync(s->framefence);
 		s->framefence = NULL;
@@ -580,11 +571,11 @@ static int LW2_Cap(void)
 {
 	return __atomic_load_n(&lw2.caphz, __ATOMIC_RELAXED);
 }
-static qboolean LW2_Callback(void)
+qboolean LW2_Callback(void)
 {
 	return __atomic_load_n(&lw2.vsync, __ATOMIC_RELAXED) && LW2_Cap() >= 0;
 }
-static void LW2_WaitForCap(double since, double lead)
+void LW2_WaitForCap(double since, double lead)
 {
 	while (!__atomic_load_n(&lw2.quit, __ATOMIC_ACQUIRE))
 	{
@@ -613,7 +604,7 @@ static int LW2_Thread(void *arg)
 	double lastdraw = -1, lastswap = -1, drawcost = 0.00004;
 	qboolean haveframe = false;
 	(void)arg;
-	lw2_onpresenter = true;
+	LW2_ThreadBegin();
 
 	if (!EGL_PresenterMakeCurrent(true, 0))	//never waits in the swap: gl_vidwayland.c's WL_PresenterFrameWait paces
 	{
@@ -650,7 +641,7 @@ static int LW2_Thread(void *arg)
 	qglDisable(GL_BLEND);
 	qglDisable(GL_SCISSOR_TEST);
 	qglDisable(GL_CULL_FACE);
-	if (lw2.srgb)
+	if (lw2s.srgb)
 		qglEnable(GL_FRAMEBUFFER_SRGB);
 	__atomic_store_n(&lw2.state, 1, __ATOMIC_RELEASE);
 
@@ -666,12 +657,7 @@ static int LW2_Thread(void *arg)
 		if (__atomic_load_n(&lw2.quit, __ATOMIC_ACQUIRE))
 			break;
 		WL_PresenterPumpInput();
-		if (lw2.carry[0] || lw2.carry[1])
-		{
-			Sys_LockMutex(lw2.inlock);
-			LW2_Push(0, 0, Sys_DoubleTime(), false);
-			Sys_UnlockMutex(lw2.inlock);
-		}
+		LW2_FlushCarry();
 		fresh = LW2_Take();
 		if (!fresh && !haveframe)
 		{	//Don't flash black or wait out an entire display interval before the first set is ready.
@@ -679,7 +665,7 @@ static int LW2_Thread(void *arg)
 			continue;
 		}
 		haveframe = true;
-		s = &lw2.set[lw2.front];
+		s = &lw2s.set[lw2s.front];
 
 		now = Sys_DoubleTime();
 		if (s->snap.spin && s->snap.warp && s->snap.yawpercount && lastdraw >= 0)
@@ -698,17 +684,7 @@ static int LW2_Thread(void *arg)
 			WL_PresenterFrameRequest();
 		now = Sys_DoubleTime();	//measure submissions, not when the compositor finishes its callback wait
 		EGL_PresenterSwap();
-		if (lw2.stats.presents)
-		{
-			double iv = now - lastswap;
-			lw2.stats.sumint += iv;
-			if (iv > lw2.stats.maxint) lw2.stats.maxint = iv;
-			if (!lw2.stats.minint || iv < lw2.stats.minint) lw2.stats.minint = iv;
-			if (lw2.stats.presents > 10 && iv > 1.5 * (lw2.stats.sumint / lw2.stats.presents))
-				lw2.stats.late++;
-		}
-		lastswap = now;
-		lw2.stats.presents++;
+		LW2_CountPresent(now, &lastswap);
 		if (callback)	//forwarding mouse reports as they arrive; a hidden surface gets ~10 presents a second
 			WL_PresenterFrameWait(0.1, &lw2.quit);
 	}
@@ -746,12 +722,12 @@ static void LW2_DeleteFences(void)
 	int i;
 	for (i = 0; i < LW2_SETS; i++)
 	{
-		if (lw2.set[i].framefence) qglDeleteSync(lw2.set[i].framefence);
-		if (lw2.set[i].readfence) qglDeleteSync(lw2.set[i].readfence);
-		lw2.set[i].framefence = lw2.set[i].readfence = NULL;
+		if (lw2s.set[i].framefence) qglDeleteSync(lw2s.set[i].framefence);
+		if (lw2s.set[i].readfence) qglDeleteSync(lw2s.set[i].readfence);
+		lw2s.set[i].framefence = lw2s.set[i].readfence = NULL;
 	}
 }
-static void LW2_StopThread(void)
+void LW2_StopThread(void)
 {
 	__atomic_store_n(&lw2.quit, 1, __ATOMIC_RELEASE);
 	if (lw2.thread)
@@ -760,7 +736,7 @@ static void LW2_StopThread(void)
 }
 static void LW2_Disengage(void)
 {
-	if (!lw2.engaged)
+	if (!lw2.engaged || lw2.backend != LW2_OPENGL)	//Patch 2700: the Vulkan presenter ends with its swapchain
 		return;
 	LW2_StopThread();
 	WL_PresenterInputEnd();	//forwarded reports first, then any still queued, all into the ring
@@ -770,7 +746,7 @@ static void LW2_Disengage(void)
 	GLBE_FBO_SetWindow(NULL, false);
 	GLBE_FBO_Push(NULL);
 }
-static void LW2_Stats(qboolean reset)
+void LW2_Stats(qboolean reset)
 {
 	lw2stats_t stats;
 	double n;
@@ -807,11 +783,21 @@ static void LW2_Stats(qboolean reset)
 		lw2.published, stats.taken, stats.taken ? (double)stats.presents / stats.taken : 0);
 	Con_Printf("  turned %u presents: mean %.3f deg, max %.3f deg; forwarded counts %.0f, %.0f\n", stats.turned,
 		stats.turned ? stats.sumdeg / stats.turned : 0, stats.maxdeg, lw2.drained[0], lw2.drained[1]);
+	if (stats.drawn)	//Patch 2700
+		Con_Printf("  mouse read to picture drawn: mean %.2f ms, max %.2f ms (%u of the presents, sampled)\n",
+			1000 * stats.sumdrawn / stats.drawn, 1000 * stats.maxdrawn, stats.drawn);
+	if (stats.gpus)
+		Con_Printf("  the turn itself: %.3f ms of the graphics card a present\n", 1000 * stats.sumgpu / stats.gpus);
+	if (lw2.switchtook)
+		Con_Printf("  switching it on took %.0f ms\n", 1000 * lw2.switchtook);
+	if (stats.views)
+		Con_Printf("  the world took the card %.2f ms, in %.1f pieces a frame; the longest piece %.2f ms\n",
+			1000 * stats.sumview / stats.views, (double)stats.pieces / stats.views, 1000 * stats.maxpiece);
 	Con_Printf("  rotation hit scene edges %u presents\n", stats.edgeclamped);
 	Con_Printf("  positional reprojection: moved %u presents, mean %.2f units, max %.2f\n", stats.moved,
 		stats.moved ? stats.summove / stats.moved : 0, stats.maxmove);
 }
-static void LW2_Shot(const char *name)
+void LW2_Shot(const char *name)
 {
 	if (!lw2.engaged)
 	{
@@ -821,29 +807,12 @@ static void LW2_Shot(const char *name)
 	Q_strncpyz(lw2.shotname, name, sizeof(lw2.shotname));
 	lw2.shotreq = 1;
 }
-static void LW2_Engage(void)
+void LW2_Reset(void)
 {
-	int i;
-	if (realtime < lw2.retryat)
-		return;
 	if (!lw2.lock)
 		lw2.lock = Sys_CreateMutex();
 	if (!lw2.inlock)
 		lw2.inlock = Sys_CreateMutex();
-	for (i = 0; i < LW2_SETS; i++)
-	{	//(the FBO states stay: reused across engages)
-		lw2set_t *s = &lw2.set[i];
-		Q_snprintfz(s->hudname, sizeof(s->hudname), "rt/$lw2hud%i", i);
-		Q_snprintfz(s->scenename, sizeof(s->scenename), "rt/$lw2scene%i", i);
-		Q_snprintfz(s->depthname, sizeof(s->depthname), "rt/$lw2depth%i", i);
-		s->hud = s->scene = s->depth = r_nulltex;
-		s->hasdepth = false;
-		memset(&s->snap, 0, sizeof(s->snap));
-		s->counts[0] = s->counts[1] = 0;
-	}
-	lw2.back = 0;
-	lw2.middle = 1;
-	lw2.front = 2;
 	lw2.quit = 0;
 	lw2.state = 0;
 	lw2.fqhead = lw2.fqtail = 0;
@@ -855,7 +824,46 @@ static void LW2_Engage(void)
 	lw2.resetstats = false;
 	memset(&lw2.stats, 0, sizeof(lw2.stats));
 	lw2.snapshot = lw2.stats;
-	lw2.srgb = !!(vid.flags & VID_SRGB_FB_LINEAR);
+}
+void LW2_LiveSettings(void)
+{
+	int cap = LateWarp2_Cap();
+	__atomic_store_n(&lw2.vsync, LateWarp2_SwapInterval() != 0, __ATOMIC_RELAXED);
+	__atomic_store_n(&lw2.caphz, cap < 0 ? -LateWarp2_AutoCap() : cap, __ATOMIC_RELAXED);
+}
+void LW2_WriteShot(void)
+{
+	unsigned char *shot = __atomic_load_n(&lw2.shotbuf, __ATOMIC_ACQUIRE);
+	if (shot)
+	{	//the presenter's picture, written here (rows bottom-up: a negative stride, as GLVID_GetRGBInfo hands it over)
+		void *buf = shot;
+		if (SCR_ScreenShot(lw2.shotname, FS_GAMEONLY, &buf, 1, lw2.shotstride, lw2.shotw, lw2.shoth, PTI_RGBA8, false))
+			Con_Printf("r_latewarp_shot: wrote %s (%ix%i)\n", lw2.shotname, lw2.shotw, lw2.shoth);
+		__atomic_store_n(&lw2.shotbuf, NULL, __ATOMIC_RELEASE);
+		BZ_Free(shot);
+	}
+}
+static void LW2_Engage(void)
+{
+	int i;
+	if (realtime < lw2.retryat)
+		return;
+	for (i = 0; i < LW2_SETS; i++)
+	{	//(the FBO states stay: reused across engages)
+		lw2set_t *s = &lw2s.set[i];
+		Q_snprintfz(s->hudname, sizeof(s->hudname), "rt/$lw2hud%i", i);
+		Q_snprintfz(s->scenename, sizeof(s->scenename), "rt/$lw2scene%i", i);
+		Q_snprintfz(s->depthname, sizeof(s->depthname), "rt/$lw2depth%i", i);
+		s->hud = s->scene = s->depth = r_nulltex;
+		s->hasdepth = false;
+		memset(&s->snap, 0, sizeof(s->snap));
+		s->counts[0] = s->counts[1] = 0;
+	}
+	lw2s.back = 0;
+	lw2s.middle = 1;
+	lw2s.front = 2;
+	LW2_Reset();
+	lw2s.srgb = !!(vid.flags & VID_SRGB_FB_LINEAR);
 
 	GLBE_FBO_SetWindow(NULL, false);
 	GLBE_FBO_Push(NULL);
@@ -873,6 +881,7 @@ static void LW2_Engage(void)
 				if (__atomic_load_n(&lw2.state, __ATOMIC_ACQUIRE) == 1)
 				{
 					lw2.engaged = latewarp2_active = true;
+					lw2.backend = LW2_OPENGL;
 					lw2.engages++;
 					Con_DPrintf("r_latewarp 2: presenter running (cap %d Hz, compositor pacing %s)\n",
 						abs(LW2_Cap()), LW2_Callback() ? "on" : "off");
@@ -893,7 +902,7 @@ static void LW2_Engage(void)
   the window and cleared. Everything drawn until the next publish lands in it.*/
 static void LW2_BindBack(void)
 {
-	lw2set_t *s = &lw2.set[lw2.back];
+	lw2set_t *s = &lw2s.set[lw2s.back];
 	unsigned int stencil = Sh_StencilShadowsActive();
 	texid_t hud;
 	if (s->readfence)
@@ -910,7 +919,7 @@ static void LW2_BindBack(void)
 	memset(&s->snap, 0, sizeof(s->snap));
 	s->hasdepth = false;
 	s->crop[0] = s->crop[1] = 1;
-	lw2.scenew = lw2.sceneh = 0;
+	lw2s.scenew = lw2s.sceneh = 0;
 	hud = R2D_RT_Configure(s->hudname, vid.pixelwidth, vid.pixelheight, LW2_Format(), RT_IMAGEFLAGS);
 	s->hud = hud;
 	GLBE_FBO_Update(&s->hudfbo, FBO_RB_DEPTH|(stencil?FBO_RB_STENCIL:0), &hud, 1, r_nulltex, vid.pixelwidth, vid.pixelheight, 0);
@@ -934,25 +943,14 @@ qboolean GL_LateWarp2_Engaged(void)
   set is the window from here.*/
 qboolean GL_LateWarp2_Refresh(void)
 {
-	unsigned char *shot = __atomic_load_n(&lw2.shotbuf, __ATOMIC_ACQUIRE);
-	if (shot)
-	{	//the presenter's picture, written here (rows bottom-up: a negative stride, as GLVID_GetRGBInfo hands it over)
-		void *buf = shot;
-		if (SCR_ScreenShot(lw2.shotname, FS_GAMEONLY, &buf, 1, -lw2.shotw * 4, lw2.shotw, lw2.shoth, PTI_RGBA8, false))
-			Con_Printf("r_latewarp_shot: wrote %s (%ix%i)\n", lw2.shotname, lw2.shotw, lw2.shoth);
-		__atomic_store_n(&lw2.shotbuf, NULL, __ATOMIC_RELEASE);
-		BZ_Free(shot);
-	}
-
-	lw2.scenew = lw2.sceneh = 0;	//an aborted scene must not leave GL_Set2D using its dimensions
+	LW2_WriteShot();
+	lw2s.scenew = lw2s.sceneh = 0;	//an aborted scene must not leave GL_Set2D using its dimensions
 	latewarp2_stats = LW2_Stats;	//r_latewarp_stats says why 2 stands aside too
 	latewarp2_shot = LW2_Shot;
 	lw2.lastwhy = LateWarp2_Gate(LW2_Supported());
 	if (lw2.lastwhy == LW_WARPED)
 	{
-		int cap = LateWarp2_Cap();
-		__atomic_store_n(&lw2.vsync, LateWarp2_SwapInterval() != 0, __ATOMIC_RELAXED);
-		__atomic_store_n(&lw2.caphz, cap < 0 ? -LateWarp2_AutoCap() : cap, __ATOMIC_RELAXED);
+		LW2_LiveSettings();
 		if (!lw2.engaged)
 			LW2_Engage();
 	}
@@ -975,10 +973,10 @@ void GL_LateWarp2_FrameBegin(void)
   the set, since rt/$lastgameviewdepth is drawn over by the next frame while the presenter may still show this one.*/
 void GL_LateWarp2_SceneSize(unsigned int *w, unsigned int *h)
 {
-	if (lw2.scenew && lw2.sceneh)
+	if (lw2s.scenew && lw2s.sceneh)
 	{
-		*w = lw2.scenew;
-		*h = lw2.sceneh;
+		*w = lw2s.scenew;
+		*h = lw2s.sceneh;
 	}
 }
 
@@ -987,9 +985,9 @@ void GL_LateWarp2_CropView(texid_t colour, texid_t depth, unsigned int w, unsign
 	int mx = (colour->width - w) / 2, my = (colour->height - h) / 2;
 	texid_t center = R2D_RT_Configure("rt/$lastgameview", w, h, colour->format, flags);
 	texid_t centerdepth = TEXVALID(depth) ? R2D_RT_Configure("rt/$lastgameviewdepth", w, h, depth->format, flags) : r_nulltex;
-	int old = GLBE_FBO_Update(&lw2.cropsrcfbo, 0, &colour, 1, depth, colour->width, colour->height, 0);
-	GLBE_FBO_Update(&lw2.cropdstfbo, 0, &center, 1, centerdepth, w, h, 0);
-	qglBindFramebufferEXT(GL_READ_FRAMEBUFFER, lw2.cropsrcfbo.fbo);
+	int old = GLBE_FBO_Update(&lw2s.cropsrcfbo, 0, &colour, 1, depth, colour->width, colour->height, 0);
+	GLBE_FBO_Update(&lw2s.cropdstfbo, 0, &center, 1, centerdepth, w, h, 0);
+	qglBindFramebufferEXT(GL_READ_FRAMEBUFFER, lw2s.cropsrcfbo.fbo);
 	qglBlitFramebufferEXT(mx, my, mx + w, my + h, 0, 0, w, h,
 		GL_COLOR_BUFFER_BIT | (TEXVALID(centerdepth) ? GL_DEPTH_BUFFER_BIT : 0), GL_NEAREST);
 	GLBE_FBO_Pop(old);
@@ -997,9 +995,9 @@ void GL_LateWarp2_CropView(texid_t colour, texid_t depth, unsigned int w, unsign
 
 void GL_LateWarp2_SceneBegin(texid_t depth, unsigned int w, unsigned int h, const vec2_t crop)
 {
-	lw2set_t *s = &lw2.set[lw2.back];
-	lw2.scenew = w;
-	lw2.sceneh = h;
+	lw2set_t *s = &lw2s.set[lw2s.back];
+	lw2s.scenew = w;
+	lw2s.sceneh = h;
 	s->crop[0] = crop ? crop[0] : 1;
 	s->crop[1] = crop ? crop[1] : 1;
 	s->scene = R2D_RT_Configure(s->scenename, w, h, LW2_Format(), RT_IMAGEFLAGS);
@@ -1009,9 +1007,9 @@ void GL_LateWarp2_SceneBegin(texid_t depth, unsigned int w, unsigned int h, cons
 	{	//same format both ends; NEAREST scales it when r_renderscale drew the view at another size
 		int old;
 		s->depth = R2D_RT_Configure(s->depthname, w, h, depth->format, IF_NOMIPMAP|IF_CLAMP|IF_NEAREST|IF_RENDERTARGET);
-		old = GLBE_FBO_Update(&lw2.srcdepthfbo, 0, NULL, 0, depth, depth->width, depth->height, 0);
+		old = GLBE_FBO_Update(&lw2s.srcdepthfbo, 0, NULL, 0, depth, depth->width, depth->height, 0);
 		GLBE_FBO_Update(&s->depthfbo, 0, NULL, 0, s->depth, w, h, 0);
-		qglBindFramebufferEXT(GL_READ_FRAMEBUFFER, lw2.srcdepthfbo.fbo);
+		qglBindFramebufferEXT(GL_READ_FRAMEBUFFER, lw2s.srcdepthfbo.fbo);
 		qglBlitFramebufferEXT(0, 0, depth->width, depth->height, 0, 0, w, h, GL_DEPTH_BUFFER_BIT, GL_NEAREST);
 		GLBE_FBO_Pop(old);	//both binding points back to what was bound
 		s->hasdepth = true;
@@ -1022,25 +1020,25 @@ void GL_LateWarp2_SceneBegin(texid_t depth, unsigned int w, unsigned int h, cons
 }
 void GL_LateWarp2_SceneEnd(void)
 {
-	lw2set_t *s = &lw2.set[lw2.back];
+	lw2set_t *s = &lw2s.set[lw2s.back];
 	if (R2D_Flush)
 		R2D_Flush();
 	GLBE_FBO_SetWindow(&s->hudfbo, true);
 	GLBE_FBO_Push(NULL);	//bound whatever the post-process chain left bound
-	lw2.scenew = lw2.sceneh = 0;
+	lw2s.scenew = lw2s.sceneh = 0;
 	if (s->crop[0] < 1 || s->crop[1] < 1)
 		GL_Set2D(false);	//the HUD has no guard band
 }
 //before the swap (gl_rmain.c GL_LateWarp_Composite): what the presenter needs of this frame
 void GL_LateWarp2_FrameSnapshot(void)
 {
-	LateWarp_Snapshot(&lw2.set[lw2.back].snap);
+	LateWarp_Snapshot(&lw2s.set[lw2s.back].snap);
 	LateWarp_FrameAbort();
 }
 //WL_SwapBuffers: this frame becomes the presenter's; the set that waited in the middle becomes the main thread's
 void GL_LateWarp2_Publish(void)
 {
-	lw2set_t *s = &lw2.set[lw2.back];
+	lw2set_t *s = &lw2s.set[lw2s.back];
 	int old;
 	if (R2D_Flush)
 		R2D_Flush();
@@ -1051,10 +1049,10 @@ void GL_LateWarp2_Publish(void)
 	if (s->framefence) qglFlush();
 	else qglFinish();
 	Sys_LockMutex(lw2.lock);
-	old = lw2.middle;
-	lw2.middle = lw2.back | LW2_FRESH;
+	old = lw2s.middle;
+	lw2s.middle = lw2s.back | LW2_FRESH;
 	Sys_UnlockMutex(lw2.lock);
-	lw2.back = old & 3;
+	lw2s.back = old & 3;
 	lw2.published++;
 	LW2_BindBack();	//a loading pump draws and swaps with no refresh top in between
 }
@@ -1065,16 +1063,16 @@ void GL_LateWarp2_Shutdown(void)
 	LW2_Disengage();
 	for (i = 0; i < LW2_SETS; i++)
 	{
-		if (lw2.set[i].hudfbo.fbo) GLBE_FBO_Destroy(&lw2.set[i].hudfbo);
-		if (lw2.set[i].scenefbo.fbo) GLBE_FBO_Destroy(&lw2.set[i].scenefbo);
-		if (lw2.set[i].depthfbo.fbo) GLBE_FBO_Destroy(&lw2.set[i].depthfbo);
+		if (lw2s.set[i].hudfbo.fbo) GLBE_FBO_Destroy(&lw2s.set[i].hudfbo);
+		if (lw2s.set[i].scenefbo.fbo) GLBE_FBO_Destroy(&lw2s.set[i].scenefbo);
+		if (lw2s.set[i].depthfbo.fbo) GLBE_FBO_Destroy(&lw2s.set[i].depthfbo);
 	}
-	if (lw2.srcdepthfbo.fbo)
-		GLBE_FBO_Destroy(&lw2.srcdepthfbo);
-	if (lw2.cropsrcfbo.fbo)
-		GLBE_FBO_Destroy(&lw2.cropsrcfbo);
-	if (lw2.cropdstfbo.fbo)
-		GLBE_FBO_Destroy(&lw2.cropdstfbo);
+	if (lw2s.srcdepthfbo.fbo)
+		GLBE_FBO_Destroy(&lw2s.srcdepthfbo);
+	if (lw2s.cropsrcfbo.fbo)
+		GLBE_FBO_Destroy(&lw2s.cropsrcfbo);
+	if (lw2s.cropdstfbo.fbo)
+		GLBE_FBO_Destroy(&lw2s.cropdstfbo);
 }
 #else
 //builds without the GL/EGL/Wayland trio: r_latewarp 2 acts as 1

@@ -4,13 +4,15 @@
 #ifndef SERVERONLY
 #include "shader.h"
 #include "r_latewarp.h"
+#include "r_latewarp2.h"
+//The menu looks for "Vulkan" in r_latewarp's description, and for "OpenGL or Vulkan" (Patch 2700: the presenter too).
 
 static void QDECL LW_Changed(struct cvar_s *var, char *oldvalue);	//FTESurf Patch 2319
-static cvar_t r_latewarp = CVARFCD("r_latewarp", "0", CVAR_ARCHIVE|CVAR_NOTFROMSERVER, LW_Changed, "0 off, 1 turn to the newest mouse input before swapping, 2 (OpenGL; 1 on Vulkan) also follow movement and present independently on Wayland (1 elsewhere). Display only. Changes during a recorded run apply next run.");
+static cvar_t r_latewarp = CVARFCD("r_latewarp", "0", CVAR_ARCHIVE|CVAR_NOTFROMSERVER, LW_Changed, "0 off, 1 turn to the newest mouse input before swapping, 2 also follow movement and present independently (OpenGL or Vulkan on Linux with Wayland; 1 elsewhere). Display only. Changes during a recorded run apply next run.");
 // P2375: keep the numeric max field in .view and journal declarations. -1 means no LateWarp turn limit.
 #define LW_UNLIMITED -1.f
 static cvar_t r_latewarp_overscan = CVARFD("r_latewarp_overscan", "0", CVAR_ARCHIVE|CVAR_NOTFROMSERVER,
-	"Mode 2 (Wayland OpenGL): render this percent of the screen's width/height extra on EACH edge (0-25). The visible FOV and HUD stay the same. More margin reduces edge smearing but costs GPU time.");
+	"Mode 2 on OpenGL only: render this percent of the screen's width/height extra on EACH edge (0-25). The visible FOV and HUD stay the same. More margin reduces edge smearing but costs GPU time.");
 static cvar_t r_latewarp_viewmodel = CVARFD("r_latewarp_viewmodel", "1", CVAR_ARCHIVE|CVAR_NOTFROMSERVER, "With r_latewarp, 1 keeps your weapon in place while the world turns, 0 turns everything.");
 static cvar_t r_latewarp_debugspin = CVARFD("r_latewarp_debugspin", "0", CVAR_NOTFROMSERVER, "Testing: degrees per second of fake view turn for r_latewarp 2.");
 static cvar_t r_latewarp_vsync = CVARFD("r_latewarp_vsync", "1", CVAR_ARCHIVE|CVAR_NOTFROMSERVER, "Mode 2: wait for compositor frame callbacks unless adaptive pacing is active. 0 skips the wait.");
@@ -36,11 +38,13 @@ static void LW_Shot_f(void)
 		Q_snprintfz(name, sizeof(name), "screenshots/latewarp2_%u.png", (unsigned int)(Sys_DoubleTime()*1000));
 	latewarp2_shot(name);
 }
-static cvar_t r_latewarp_posgrid = CVARFD("r_latewarp_posgrid", "8", CVAR_ARCHIVE|CVAR_NOTFROMSERVER, "Mode 2: depth mesh spacing in pixels, 2 to 32. Smaller is more exact but slower.");
+static cvar_t r_latewarp_posgrid = CVARFD("r_latewarp_posgrid", "8", CVAR_ARCHIVE|CVAR_NOTFROMSERVER, "Mode 2 on OpenGL: depth mesh spacing in pixels, 2 to 32. Smaller is more exact but slower. Vulkan follows every pixel.");
 static cvar_t r_latewarp_debugmove = CVARFD("r_latewarp_debugmove", "", CVAR_NOTFROMSERVER, "Testing: fixed mode 2 eye offset in x y z units.");
 static cvar_t r_latewarp_debugturn = CVARFD("r_latewarp_debugturn", "", CVAR_NOTFROMSERVER, "Testing: extra view turn as yaw pitch degrees added to every frame. Empty for none.");
 
 void (*latewarp_pumpinput)(void);
+void (*latewarp_waitscene)(void);	//FTESurf Patch 2696
+void R_PipelineHud_LateLook(double when);	//cl_screen.c
 extern unsigned int r2d_be_flags;
 float r_latewarp_params[4];	//Patch 2278: SP_E_LATEWARP, the composite's x: the viewmodel's depth limit (0: hold nothing)
 #define LW_CVARGROUP "Graphical Nicaties"	//renderer.c's GRAPHICALNICETIES
@@ -80,6 +84,8 @@ static struct
 	double sumbegin, sumswap;	//how much newer the warp's mouse read is than the frame's own (lower bounds)
 	unsigned int ages, swapages, paced;
 	double sumlate, maxlate;
+	unsigned int waits;	//Patch 2696: held for the scene's drawing to finish
+	double sumwait, maxwait;
 } lwstats;
 
 static const char *lw_whynames[LW_NUMWHY] =
@@ -203,8 +209,10 @@ static void QDECL LW_Changed(struct cvar_s *var, char *oldvalue)
 			Con_Printf("r_latewarp: OpenGL and Vulkan only; this renderer draws without it\n");
 		return;
 	}
-	if (want == 2 && qrenderer == QR_VULKAN)	//FTESurf Patch 2657
-		Con_Printf("r_latewarp 2: the presenter is OpenGL only; Vulkan warps each frame once, as r_latewarp 1\n");
+#ifndef LATEWARP2_PRESENTER
+	if (want == 2 && qrenderer == QR_VULKAN)	//FTESurf Patch 2657; Patch 2700 has it on Wayland (VKLW2_Refresh says when it cannot run)
+		Con_Printf("r_latewarp 2: the presenter needs Linux with Wayland; here each frame is warped once, as r_latewarp 1\n");
+#endif
 	if (lwrun.recording && want != lwrun.mode)
 		Con_Printf("r_latewarp %i: applies from your next run; this run started with r_latewarp %i (reset or go back to the start)\n", want, lwrun.mode);
 }
@@ -336,6 +344,9 @@ void LateWarp_Snapshot(latewarp_snap_t *snap)
 	snap->spin = LW_TestsAllowed() ? r_latewarp_debugspin.value : 0;
 	snap->viewmodel = !!r_latewarp_viewmodel.ival;
 	snap->posgrid = bound(2, r_latewarp_posgrid.ival, 32);
+	snap->debugturn[0] = snap->debugturn[1] = 0;	//Patch 2700: as mode 1's, for stills
+	if (*r_latewarp_debugturn.string && LW_TestsAllowed())
+		sscanf(r_latewarp_debugturn.string, "%f %f", &snap->debugturn[0], &snap->debugturn[1]);
 	VectorClear(snap->debugmove);
 	if (*r_latewarp_debugmove.string && LW_TestsAllowed())
 		sscanf(r_latewarp_debugmove.string, "%f %f %f", &snap->debugmove[0], &snap->debugmove[1], &snap->debugmove[2]);
@@ -551,12 +562,25 @@ static latewarp_why_t LW_ComputeWarp(float *H)
 
 	if (Key_Dest_Has(~kdm_game) || Key_MouseShouldBeFree())
 		return LW_INPUTFREE;	//(P1914 review) the cheap answers first: no window-system read with a menu or console up
+	if (latewarp_waitscene && IN_LateWarp_PendingLook(0, &dpitch, &dyaw, &events) == LW_WARPED)
+	{	//FTESurf Patch 2696: read now, the mouse would age by all the drawing the graphics card still has to do
+		double t = Sys_DoubleTime();
+		latewarp_waitscene();
+		t = Sys_DoubleTime() - t;
+		if (t > 0.00001)
+		{	//not one that had no time to spare
+			lwstats.waits++;
+			lwstats.sumwait += t;
+			lwstats.maxwait = max(lwstats.maxwait, t);
+		}
+	}
 	lw.tpeek = Sys_DoubleTime();
 	if (latewarp_pumpinput)
 		latewarp_pumpinput();
 	why = IN_LateWarp_PendingLook(0, &dpitch, &dyaw, &events);
 	if (why != LW_WARPED)
 		return why;
+	R_PipelineHud_LateLook(lw.tpeek);	//FTESurf Patch 2696
 	if (*r_latewarp_debugturn.string && LW_TestsAllowed())
 	{
 		float t[2] = {0, 0};
@@ -624,6 +648,31 @@ static void LW_MeshParams(void)
 		Vector4Copy(r_latewarp_params, lw_rgba[v]);
 }
 
+static void LW_DrawHud(texid_t hud, qboolean flipt)
+{
+	shader_t *s;
+	if (TEXVALID(hud))
+	{
+		s = R_RegisterShader("latewarp_hud", SUF_NONE,
+				"{\n"
+					"program default2d\n"
+					"{\n"
+						"map $diffuse\n"
+						"blendfunc gl_one gl_one_minus_src_alpha\n"
+						"nodepthtest\n"
+					"}\n"
+				"}\n");
+		if (s && s->defaulttextures)
+		{
+			s->defaulttextures->base = hud;
+			R2D_ImageColours(1, 1, 1, 1);
+			R2D_Image(0, 0, vid.width, vid.height, 0, flipt ? 1 : 0, 1, flipt ? 0 : 1, s);
+		}
+	}
+	if (R2D_Flush)
+		R2D_Flush();
+}
+
 /*The composite, on the real window in 2D with its colour cleared: the scene, warped (or not), then the HUD layer over it
   as premultiplied coverage. A frame whose main view did not qualify drew everything into the HUD layer, which then lands
   on the cleared window unchanged.*/
@@ -665,26 +714,30 @@ void LateWarp_DrawComposite(texid_t scene, texid_t scenedepth, texid_t hud, qboo
 	else if (lw.why == LW_WARPED)
 		lw.why = LW_NOVIEW;
 
-	if (TEXVALID(hud))
+	LW_DrawHud(hud, flipt);
+}
+/*FTESurf Patch 2700: the same two layers as drawn, nothing read or turned, while the presenter has the window: only for a
+  screenshot that wants the frame on the backbuffer.*/
+void LateWarp_DrawStill(texid_t scene, texid_t hud, qboolean flipt)
+{
+	if (lw.scenedrawn && TEXVALID(scene))
 	{
-		s = R_RegisterShader("latewarp_hud", SUF_NONE,
+		shader_t *s = R_RegisterShader("latewarp_still", SUF_NONE,
 				"{\n"
 					"program default2d\n"
 					"{\n"
 						"map $diffuse\n"
-						"blendfunc gl_one gl_one_minus_src_alpha\n"
 						"nodepthtest\n"
 					"}\n"
 				"}\n");
 		if (s && s->defaulttextures)
 		{
-			s->defaulttextures->base = hud;
+			s->defaulttextures->base = scene;
 			R2D_ImageColours(1, 1, 1, 1);
 			R2D_Image(0, 0, vid.width, vid.height, 0, flipt ? 1 : 0, 1, flipt ? 0 : 1, s);
 		}
 	}
-	if (R2D_Flush)
-		R2D_Flush();
+	LW_DrawHud(hud, flipt);
 }
 
 void LateWarp_FrameEnd(double now, double target)
@@ -762,6 +815,8 @@ static void LW_Stats_f(void)
 	if (lwstats.paced)
 		Con_Printf("  swap start vs target: mean %+.1f us, max late %.1f us (%u paced)\n", lwstats.sumlate / lwstats.paced, lwstats.maxlate, lwstats.paced);
 	Con_Printf("  mouse read to swap: mean %.0f us, max %.0f us\n", lwstats.timed ? lwstats.sumus / lwstats.timed : 0, lwstats.maxus);
+	if (lwstats.waits)
+		Con_Printf("  waited for the scene to be drawn on %u frames: mean %.2f ms, max %.2f ms\n", lwstats.waits, lwstats.sumwait * 1000 / lwstats.waits, lwstats.maxwait * 1000);
 	Con_Printf("  mouse read newer than the frame's own by at least: %.2f ms since the frame began, %.2f ms since the previous swap\n",
 		lwstats.ages ? 1000 * lwstats.sumbegin / lwstats.ages : 0, lwstats.swapages ? 1000 * lwstats.sumswap / lwstats.swapages : 0);
 	Con_Printf("  pump: %s\n", latewarp_pumpinput ? "yes" : "none (this video driver: only input already queued)");

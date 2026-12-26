@@ -1,5 +1,10 @@
 #include "quakedef.h"
 #include "fs.h"
+#ifdef _WIN32
+#include "winquake.h"	//GlobalMemoryStatusEx
+#else
+#include <unistd.h>		//sysconf
+#endif
 
 //raw-LZMA1 decode (zip compression method 14, used by Source/Strata packed BSP pakfiles). Lives in
 //fs_lzma.c so the LZMA SDK's 7z type universe never enters this translation unit. Returns 1 on success.
@@ -691,6 +696,69 @@ qboolean FS_GZ_CompressFile(vfsfile_t *in, vfsfile_t *out, qofs_t expect, volati
 	*outlen = total;
 	return ok;
 }
+
+/*FTESurf Patch 2727: a block of memory as a gzip file, unpacked again and compared before it is handed back. NULL when
+  that fails, when it would save under a quarter, or once *stop is set. For any thread; free the result with BZ_Free.*/
+qbyte *FS_GZ_Pack(const qbyte *data, size_t len, size_t *outlen, const volatile qboolean *stop)
+{
+	static const size_t chunk = 256*1024;
+	z_stream strm;
+	size_t cap = len - len/4, at, n;
+	qbyte *out, *check;
+	int ret;
+
+	if (!ZLIB_LOADED() || !len || len > 0x40000000)
+		return NULL;
+	memset(&strm, 0, sizeof(strm));
+	if (qdeflateInit2(&strm, 6, Z_DEFLATED, MAX_WBITS|16, 8, Z_DEFAULT_STRATEGY) != Z_OK)
+		return NULL;
+	out = BZ_Malloc(cap + chunk);
+	check = out + cap;
+	strm.next_out = out;
+	strm.avail_out = cap;
+	for (at = 0, ret = Z_OK; ret == Z_OK && !*stop; at += n)
+	{
+		n = min(chunk, len - at);
+		strm.next_in = (qbyte*)data + at;
+		strm.avail_in = n;
+		ret = qdeflate(&strm, (at + n == len)?Z_FINISH:Z_NO_FLUSH);
+		if (ret == Z_OK && (strm.avail_in || at + n == len))
+			break;	//out of room
+	}
+	*outlen = cap - strm.avail_out;
+	qdeflateEnd(&strm);
+	if (ret != Z_STREAM_END)
+	{
+		BZ_Free(out);
+		return NULL;
+	}
+
+	memset(&strm, 0, sizeof(strm));
+	ret = Z_ERRNO;
+	at = 0;
+	if (qinflateInit2(&strm, MAX_WBITS|16) == Z_OK)
+	{
+		strm.next_in = out;
+		strm.avail_in = *outlen;
+		do
+		{
+			strm.next_out = check;
+			strm.avail_out = chunk;
+			ret = qinflate(&strm, Z_NO_FLUSH);
+			n = chunk - strm.avail_out;
+			if (n > len - at || memcmp(check, data + at, n))
+				ret = Z_DATA_ERROR;
+			at += n;
+		} while (ret == Z_OK && !*stop);
+		qinflateEnd(&strm);
+	}
+	if (ret != Z_STREAM_END || at != len)
+	{
+		BZ_Free(out);
+		return NULL;
+	}
+	return out;
+}
 #endif
 #endif
 
@@ -712,6 +780,7 @@ typedef struct
 	time_t	mtime;
 	unsigned int		crc;
 	unsigned int		flags;
+	struct zipahead_s	*ahead;	//FTESurf Patch 2739: unpacked before anything asked, or being unpacked now (zip->aheadlock)
 } zpackfile_t;
 #define ZFL_DEFLATED	(1u<<0)	//need to use zlib
 #define ZFL_BZIP2		(1u<<1)	//bzip2 compression
@@ -745,6 +814,8 @@ typedef struct zipfile_s
 	unsigned int	numfiles;
 	zpackfile_t		*files;
 	struct zipmaterialalias *materials;
+	unsigned int	*names;		//FTESurf Patch 2722: 1<<namebits chain heads, then each file's next; 0 ends a chain, n is files[n-1]
+	unsigned int	namebits;
 
 	//spanned zips are weird.
 	//the starting zip is usually the last one, but should be null to simplify ref tracking.
@@ -759,7 +830,41 @@ typedef struct zipfile_s
 	vfsfile_t		*raw;
 
 	qatomic32_t		references;	//number of files open inside, so things don't crash if is closed in the wrong order.
+
+	void			*aheadlock;	//FTESurf Patch 2739: conditional, NULL until FSZIP_AheadStart
+	struct zipahead_s *aheads;
+	size_t			aheadcount, aheadbytes, aheadmax;
+	qboolean		aheadstop;
 } zipfile_t;
+
+/*FTESurf Patch 2739: a map's big packed files, unpacked by loader threads that would otherwise idle while the map's own
+  data loads (its light alone is ~2 s of one core on surf_affliction); the textures and models used to wait for all of that.
+  Only a read that wants the file's body takes part (FSZIP_LZMA_Fill): it takes a finished buffer over, waits for one being
+  unpacked, and calls off one not begun.  Header peeks neither take nor cancel.  Whatever nothing read is freed once the
+  map has loaded (FSZIP_AheadEnd), or with the pack.*/
+typedef struct zipahead_s
+{
+	enum {ZA_NONE, ZA_QUEUED, ZA_BUSY, ZA_DONE} state;
+	zpackfile_t *pf;
+	qbyte *data;	//ZA_DONE: the whole file
+	qboolean last;	//an HDR texture: most maps draw few of theirs, and a sky's can be 60 MB
+} zipahead_t;
+#define FSZIP_AHEAD_MIN		(32*1024)	//unpacked; smaller ones cost less than handing them over
+#define FSZIP_AHEAD_MAX		((size_t)384*1024*1024)	//unpacked and not yet read, at most; less where memory is short
+#define FSZIP_AHEAD_BODY	4096	//a read reaching past this wants the file, not its header
+static void FSZIP_AheadFree(zipfile_t *zip)	//locked, or the last reference
+{
+	size_t i;
+	zip->aheadstop = true;
+	for (i = 0; i < zip->aheadcount; i++)
+	{
+		if (zip->aheads[i].state == ZA_BUSY)
+			continue;	//its thread sees aheadstop
+		zip->aheads[i].state = ZA_NONE;
+		free(zip->aheads[i].data);
+		zip->aheads[i].data = NULL;
+	}
+}
 
 
 static void QDECL FSZIP_GetPathDetails(searchpathfuncs_t *handle, char *out, size_t outlen)
@@ -775,6 +880,41 @@ static void QDECL FSZIP_UnclosePath(searchpathfuncs_t *handle)
 {
 	zipfile_t *zip = (void*)handle;
 	FTE_Atomic32_Inc(&zip->references);
+}
+/*
+FTESurf Patch 2722: finding a file by name without the file system's own hash (a map's pak asked for a name that
+hash gives to another mount, P765) compared every name in the zip: 60 million compares over a load of bhop_canals.
+Names compare as Q_strcasecmp does, and a chain holds its files in the zip's order, so the same file answers.
+*/
+static unsigned int FSZIP_NameHash(const char *name, unsigned int bits)
+{
+	unsigned int h = 2166136261u;
+	int c;
+	while ((c = *name++))
+	{
+		if (c >= 'a' && c <= 'z')
+			c -= 'a' - 'A';
+		h = (h ^ (qbyte)c) * 16777619u;
+	}
+	return (h * 2654435761u) >> (32 - bits);
+}
+static void FSZIP_IndexNames(zipfile_t *zip)
+{
+	unsigned int i, *head, *next;
+	Z_Free(zip->names);
+	zip->names = NULL;
+	if (zip->numfiles < 16)
+		return;
+	for (zip->namebits = 4; zip->namebits < 20 && (1u<<zip->namebits) < zip->numfiles; )
+		zip->namebits++;
+	zip->names = Z_Malloc(sizeof(*zip->names) * ((1u<<zip->namebits) + zip->numfiles));
+	next = zip->names + (1u<<zip->namebits);
+	for (i = zip->numfiles; i-- > 0; )
+	{
+		head = &zip->names[FSZIP_NameHash(zip->files[i].name, zip->namebits)];
+		next[i] = *head;
+		*head = i+1;
+	}
 }
 static void FSZIP_FreeMaterialAliases(zipfile_t *zip)
 {
@@ -806,9 +946,16 @@ static void QDECL FSZIP_ClosePath(searchpathfuncs_t *handle)
 	}
 	Z_Free(zip->spans);
 	Sys_DestroyMutex(zip->mutex);
+	if (zip->aheadlock)
+	{	//every job holds a reference, so none is left
+		FSZIP_AheadFree(zip);
+		Sys_DestroyConditional(zip->aheadlock);
+		Z_Free(zip->aheads);
+	}
 	FSZIP_FreeMaterialAliases(zip);
 	if (zip->files)
 		Z_Free(zip->files);
+	Z_Free(zip->names);
 	Z_Free(zip);
 }
 static void QDECL FSZIP_BuildHash(searchpathfuncs_t *handle, int depth, void (QDECL *AddFileHash)(int depth, const char *fname, fsbucket_t *filehandle, void *pathhandle))
@@ -842,7 +989,18 @@ static unsigned int QDECL FSZIP_FLocate(searchpathfuncs_t *handle, flocation_t *
 	}
 	else
 	{
-		for (i=0 ; i<zip->numfiles ; i++)	//look for the file
+		if (zip->names)
+		{	//FTESurf Patch 2722
+			const unsigned int *next = zip->names + (1u<<zip->namebits);
+			unsigned int n;
+			for (n = zip->names[FSZIP_NameHash(filename, zip->namebits)]; n; n = next[n-1])
+				if (!(zip->files[n-1].flags & ZFL_CORRUPT) && !Q_strcasecmp(zip->files[n-1].name, filename))
+				{
+					pf = &zip->files[n-1];
+					break;
+				}
+		}
+		else for (i=0 ; i<zip->numfiles ; i++)	//look for the file
 		{
 			if (!Q_strcasecmp (zip->files[i].name, filename))
 			{
@@ -1605,15 +1763,53 @@ typedef struct
 	size_t usize, avail;
 	qofs_t pos;
 	void *stream;		//fs_lzma.c decoder, until the decode completes
+	zipfile_t *zip;		//FTESurf Patch 2739: referenced while this may take ahead's buffer over, else NULL
+	zipahead_t *ahead;
 	qboolean warned;
 	char name[MAX_OSPATH];
 } vfslzma_t;
 #define FSZIP_LZMA_AHEAD 1024	//VFS_GETS reads a byte a call: a .vmt decodes in one or two steps, a header read barely more
+static void FSZIP_LZMA_StreamDone(vfslzma_t *f)
+{
+	FS_LZMA_StreamEnd(f->stream);
+	f->stream = NULL;
+	Z_Free(f->cbuf);
+	f->cbuf = NULL;
+}
+static void FSZIP_LZMA_TakeAhead(vfslzma_t *f)
+{
+	zipfile_t *zip = f->zip;
+	zipahead_t *za = f->ahead;
+	qbyte *data = NULL;
+	Sys_LockConditional(zip->aheadlock);
+	while (za->state == ZA_BUSY)
+		Sys_ConditionWait(zip->aheadlock);
+	if (za->state == ZA_DONE)
+	{
+		data = za->data;
+		za->data = NULL;
+		zip->aheadbytes -= f->usize;
+	}
+	za->state = ZA_NONE;	//a queued one is called off: it would be unpacked twice
+	Sys_UnlockConditional(zip->aheadlock);
+	f->zip = NULL;
+	f->ahead = NULL;
+	FSZIP_ClosePath(&zip->pub);
+	if (data)
+	{
+		free(f->ubuf);
+		f->ubuf = data;
+		f->avail = f->usize;
+		FSZIP_LZMA_StreamDone(f);
+	}
+}
 static size_t FSZIP_LZMA_Fill(vfslzma_t *f, size_t want)
 {
 	size_t target;
 	if (want > f->usize)
 		want = f->usize;
+	if (f->ahead && want > FSZIP_AHEAD_BODY && f->stream)
+		FSZIP_LZMA_TakeAhead(f);
 	if (want > f->avail && f->stream)
 	{
 		target = max(want, f->avail + FSZIP_LZMA_AHEAD);
@@ -1632,12 +1828,7 @@ static size_t FSZIP_LZMA_Fill(vfslzma_t *f, size_t want)
 			f->avail = f->usize;
 		}
 		if (f->avail >= f->usize)
-		{	//all of it (or given up): the decoder and the compressed copy can go
-			FS_LZMA_StreamEnd(f->stream);
-			f->stream = NULL;
-			Z_Free(f->cbuf);
-			f->cbuf = NULL;
-		}
+			FSZIP_LZMA_StreamDone(f);	//all of it (or given up): the decoder and the compressed copy can go
 	}
 	return f->avail;
 }
@@ -1682,6 +1873,8 @@ static qboolean QDECL FSZIP_LZMA_Close(vfsfile_t *file)
 	FS_LZMA_StreamEnd(f->stream);
 	if (f->cbuf)
 		Z_Free(f->cbuf);
+	if (f->zip)
+		FSZIP_ClosePath(&f->zip->pub);
 	free(f->ubuf);
 	free(f);
 	return true;
@@ -1720,14 +1913,143 @@ static vfsfile_t *FSZIP_LZMA_Open(qbyte *cbuf, qofs_t csize, unsigned int propsl
 	}
 	f->avail = min(usize, 16);
 	if (f->avail >= f->usize)
-	{
-		FS_LZMA_StreamEnd(f->stream);
-		f->stream = NULL;
-		Z_Free(f->cbuf);
-		f->cbuf = NULL;
-	}
+		FSZIP_LZMA_StreamDone(f);
 	return &f->funcs;
 }
+//the packed bytes of an LZMA entry and its properties' size, or NULL
+static qbyte *FSZIP_LZMA_ReadPacked(zipfile_t *zip, qofs_t startpos, qofs_t csize, unsigned int *propslen)
+{
+	qbyte *cbuf = Z_Malloc(csize);
+	qboolean ok = false;
+	if (Sys_LockMutex(zip->mutex))
+	{
+		VFS_SEEK(zip->raw, startpos);
+		ok = (qofs_t)VFS_READ(zip->raw, cbuf, csize) == csize;
+		Sys_UnlockMutex(zip->mutex);
+	}
+	*propslen = ok ? (cbuf[2] | (cbuf[3]<<8)) : 0;
+	if (ok && csize >= (qofs_t)4 + *propslen && *propslen >= 5)
+		return cbuf;
+	Z_Free(cbuf);
+	return NULL;
+}
+
+#ifdef HAVE_CLIENT
+static void FSZIP_AheadJob(void *ctx, void *data, size_t a, size_t b)
+{
+	zipfile_t *zip = ctx;
+	zipahead_t *za = data;
+	zpackfile_t *pf = za->pf;
+	qofs_t startpos, csize;
+	unsigned int propslen;
+	qbyte *cbuf, *ubuf = NULL;
+	qboolean go;
+	Sys_LockConditional(zip->aheadlock);
+	go = za->state == ZA_QUEUED && !zip->aheadstop && zip->aheadbytes + pf->filelen <= zip->aheadmax;
+	za->state = go ? ZA_BUSY : ZA_NONE;
+	if (go)
+		zip->aheadbytes += pf->filelen;
+	Sys_UnlockConditional(zip->aheadlock);
+	if (go)
+	{
+		if (FSZIP_ValidateLocalHeader(zip, pf, &startpos, &csize) && csize >= 9 && (cbuf = FSZIP_LZMA_ReadPacked(zip, startpos, csize, &propslen)))
+		{
+			ubuf = malloc(pf->filelen);
+			if (ubuf && !FS_LZMA_DecodeRaw(ubuf, pf->filelen, cbuf+4+propslen, csize-4-propslen, cbuf+4, propslen))
+			{	//the reader finds out for itself, and says so
+				free(ubuf);
+				ubuf = NULL;
+			}
+			Z_Free(cbuf);
+		}
+		Sys_LockConditional(zip->aheadlock);
+		if (ubuf && zip->aheadstop)
+		{
+			free(ubuf);
+			ubuf = NULL;
+		}
+		if (!ubuf)
+			zip->aheadbytes -= pf->filelen;
+		za->data = ubuf;
+		za->state = ubuf ? ZA_DONE : ZA_NONE;
+		Sys_ConditionBroadcast(zip->aheadlock);
+		Sys_UnlockConditional(zip->aheadlock);
+	}
+	FSZIP_ClosePath(&zip->pub);
+}
+static size_t FSZIP_AheadMax(void)
+{	//all of it from 16 GB of memory, 200 MB with 8
+	unsigned long long total = 0;
+#if defined(_WIN32)
+	MEMORYSTATUSEX ms;
+	ms.dwLength = sizeof(ms);
+	if (GlobalMemoryStatusEx(&ms))
+		total = ms.ullTotalPhys;
+#elif defined(_SC_PHYS_PAGES) && defined(_SC_PAGESIZE)
+	long pages = sysconf(_SC_PHYS_PAGES), size = sysconf(_SC_PAGESIZE);
+	if (pages > 0 && size > 0)
+		total = (unsigned long long)pages * size;
+#endif
+	total /= 40;
+	return total > FSZIP_AHEAD_MAX ? FSZIP_AHEAD_MAX : total < 64*1024*1024 ? 64*1024*1024 : (size_t)total;
+}
+static int QDECL FSZIP_AheadSort(const void *a, const void *b)
+{	//the biggest first, so that the last threads finish together
+	const zipahead_t *x = a, *y = b;
+	if (x->last != y->last)
+		return x->last - y->last;
+	return (x->pf->filelen < y->pf->filelen) - (x->pf->filelen > y->pf->filelen);
+}
+void FSZIP_AheadStart(searchpathfuncs_t *handle)
+{
+	zipfile_t *zip = (void*)handle;
+	static const char *const exts[] = {".vtf", ".vvd", ".vtx", ".phy", ".vhv"};
+	unsigned int i, j;
+	size_t n = 0, l;
+	if (zip->pub.ClosePath != FSZIP_ClosePath || zip->aheadlock || COM_HasWorkers(WG_LOADER) < 2)
+		return;
+	zip->aheadmax = FSZIP_AheadMax();
+	for (i = 0; i < zip->numfiles; i++)
+	{
+		zpackfile_t *pf = &zip->files[i];
+		if ((pf->flags & ZFL_COMPRESSIONTYPE) != ZFL_LZMA || pf->filelen < FSZIP_AHEAD_MIN || pf->filelen > zip->aheadmax || pf->disknum != zip->thisdisk)
+			continue;
+		l = strlen(pf->name);
+		for (j = 0; j < countof(exts); j++)
+			if (l > 4 && !Q_strcasecmp(pf->name+l-4, exts[j]))
+				break;
+		if (j == countof(exts))
+			continue;
+		if (!zip->aheads)
+			zip->aheads = Z_Malloc(sizeof(*zip->aheads) * (zip->numfiles-i));
+		zip->aheads[n].state = ZA_QUEUED;
+		zip->aheads[n].last = l > 8 && !Q_strcasecmp(pf->name+l-8, ".hdr.vtf");
+		zip->aheads[n++].pf = pf;
+	}
+	if (!n)
+		return;
+	zip->aheadlock = Sys_CreateConditional();
+	zip->aheadcount = n;
+	qsort(zip->aheads, n, sizeof(*zip->aheads), FSZIP_AheadSort);
+	for (i = 0; i < n; i++)
+		zip->aheads[i].pf->ahead = &zip->aheads[i];
+	for (i = 0; i < n; i++)
+	{
+		FTE_Atomic32_Inc(&zip->references);
+		COM_AddWork(WG_LOADER, FSZIP_AheadJob, zip, &zip->aheads[i], 0, 0);
+	}
+}
+void FSZIP_AheadEnd(searchpathfuncs_t *handle)
+{
+	zipfile_t *zip = (void*)handle;
+	if (zip->pub.ClosePath != FSZIP_ClosePath || !zip->aheadlock || zip->aheadstop)
+		return;
+	Sys_LockConditional(zip->aheadlock);
+	Con_DPrintf("%s: %u KB unpacked ahead for nothing\n", zip->filename, (unsigned int)(zip->aheadbytes>>10));
+	FSZIP_AheadFree(zip);
+	Sys_UnlockConditional(zip->aheadlock);
+}
+#endif
 
 static vfsfile_t *QDECL FSZIP_OpenVFS(searchpathfuncs_t *handle, flocation_t *loc, const char *mode)
 {
@@ -1882,24 +2204,17 @@ static vfsfile_t *QDECL FSZIP_OpenVFS(searchpathfuncs_t *handle, flocation_t *lo
 
 		if (csize < 9 || !usize)
 			return NULL;
-		cbuf = Z_Malloc(csize);
-		if (Sys_LockMutex(zip->mutex))
-		{
-			VFS_SEEK(zip->raw, startpos);
-			if ((qofs_t)VFS_READ(zip->raw, cbuf, csize) != csize)
-				csize = 0;	//short read -> treat as decode failure below
-			Sys_UnlockMutex(zip->mutex);
-		}
-		else
-			csize = 0;
-
-		propslen = csize ? (cbuf[2] | (cbuf[3]<<8)) : 0;
-		if (csize >= (qofs_t)4+propslen && propslen >= 5)
+		cbuf = FSZIP_LZMA_ReadPacked(zip, startpos, csize, &propslen);
+		if (cbuf)
 			tmp = FSZIP_LZMA_Open(cbuf, csize, propslen, usize, COM_SkipPath(zip->filename), pf->name);	//owns cbuf
-		else
-			Z_Free(cbuf);
 		if (!tmp)
 			Con_Printf(CON_WARNING"%s:%s: zip-lzma decode failed\n", COM_SkipPath(zip->filename), pf->name);
+		else if (pf->ahead)
+		{
+			FTE_Atomic32_Inc(&zip->references);
+			((vfslzma_t*)tmp)->zip = zip;
+			((vfslzma_t*)tmp)->ahead = pf->ahead;
+		}
 		return tmp;
 	}
 
@@ -2474,7 +2789,10 @@ static qboolean FSZIP_EnumerateCentralDirectory(zipfile_t *zip, struct zipinfo *
 				zip->numfiles = 0;
 			}
 			else
+			{
 				zip->numfiles = f - zip->files;
+				FSZIP_IndexNames(zip);
+			}
 		}
 	}
 
