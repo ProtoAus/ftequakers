@@ -707,7 +707,7 @@ static int PMSrc_RNGFix (void)
    the launch back on the wedge a tick later. An engine from before reads 2.5 as 2. */
 static qboolean PMSrc_WedgeBoost (void)
 {
-	return PMSrc_RNGFix () == 2 && movevars.fixslopes > 2;
+	return false;	/* LOBBY BUILD of 26 Dec 2026 ONLY: P2716 ships with the next client (Lex). Until then 2.5 is 2 here, as in every client. */
 }
 
 /* P1709: RNGFix's uphill rule (mom_gamemovement.cpp:2578-2614).  An airborne hit on a standable face
