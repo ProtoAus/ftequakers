@@ -754,12 +754,16 @@ SET(FTE_COMMON_FILES
 	engine/common/fs_stdio.c
 	engine/common/fs_xz.c
 	engine/common/fs_zip.c
+	engine/common/fs_lzma.c
+	engine/common/LzmaDec.c
 	engine/common/gl_q2bsp.c
 	engine/common/huff.c
 	engine/common/log.c
 	engine/common/mathlib.c
 	engine/common/md4.c
 	engine/common/md5.c
+	engine/common/blake2b.c
+	engine/common/ed25519.c
 	engine/common/net_chan.c
 	engine/common/net_ice.c
 	engine/common/net_wins.c
@@ -774,7 +778,12 @@ SET(FTE_COMMON_FILES
 	engine/common/sha2.c
 	engine/common/translate.c
 	engine/common/zone.c
-
+	engine/common/pm_source.c
+	engine/common/pm_ag.c
+	engine/common/pm_ag_world.c
+	engine/server/pr_cmds.c
+	engine/common/qkupdate.c
+	engine/common/qkupdate.h
 	#important headers
 	engine/common/bothdefs.h
 	engine/common/config_fteqw.h
@@ -852,11 +861,26 @@ SET(FTE_COMMON_FILES
 	engine/server/server.h
 	#engine/server/svhl_gcapi.h
 	engine/server/sv_sql.h
+	engine/server/sv_held_session.h
+	engine/server/sv_held_session.c
+	engine/server/sv_held_ledger.h
+	engine/server/sv_held_ledger.c
+	engine/server/sv_held_replay.h
+	engine/server/sv_held_replay.c
+	engine/server/sv_held_file.h
+	engine/server/sv_held_file.c
+	engine/server/sv_held_coverage.h
+	engine/server/sv_held_coverage.c
+	engine/server/sv_held_replay.h
+	engine/server/sv_held_replay.c
+	engine/server/sv_held_clock.h
+	engine/server/sv_held_clock.c
+	engine/server/sv_held_initial.h
+	engine/server/sv_held_initial.c
 	#engine/sw/sw.h
 	#engine/sw/sw_spans.h
 	engine/vk/vkrenderer.h
 	engine/web/ftejslib.h
-
 
 	#sigh
 	engine/client/pr_skelobj.c
@@ -869,6 +893,7 @@ SET(FTE_COMMON_FILES
 	engine/gl/gl_hlmdl.c
 	engine/gl/gl_model.c
 	
+	engine/server/sv_user.c
 	engine/server/sv_move.c
 	engine/server/sv_phys.c
 	engine/server/world.c
@@ -881,7 +906,6 @@ SET(FTE_COMMON_FILES
 
 SET(FTE_SERVER_FILES
 	engine/server/net_preparse.c
-	engine/server/pr_cmds.c
 	engine/server/pr_lua.c
 	engine/server/pr_q1qvm.c
 	engine/server/savegame.c
@@ -898,7 +922,6 @@ SET(FTE_SERVER_FILES
 	engine/server/sv_rankin.c
 	engine/server/sv_send.c
 	engine/server/sv_sql.c
-	engine/server/sv_user.c
 #	engine/server/svhl_game.c
 #	engine/server/svhl_phys.c
 #	engine/server/svhl_world.c
@@ -919,6 +942,8 @@ SET(FTE_CLIENT_FILES
 	engine/client/cl_pred.c
 	engine/client/cl_screen.c
 	engine/client/cl_tent.c
+	engine/client/cl_receipt.c
+	engine/client/pr_csqc.c
 #	engine/client/clhl_game.c
 	engine/client/clq2_cin.c
 	engine/client/clq2_ents.c
@@ -958,6 +983,8 @@ SET(FTE_CLIENT_FILES
 	engine/client/snd_mix.c
 	engine/client/snd_vis.c
 	engine/client/snd_mp3.c
+	engine/client/snd_minimp3.c
+	engine/client/snd_flac.c
 	engine/client/snd_ov.c
 	engine/client/textedit.c
 	engine/client/valid.c

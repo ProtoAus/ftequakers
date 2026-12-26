@@ -299,6 +299,35 @@ JAVATOOL=$(JAVA_HOME)/bin/
 ANDROID_SCRIPT=android
 DO_CMAKE=cmake -DCMAKE_C_COMPILER="$(firstword $(CC))" -DCMAKE_C_FLAGS="$(wordlist 2,99,$(CC)) $(CPUOPTIMIZATIONS)" -DCMAKE_CXX_COMPILER="$(firstword $(CXX))" -DCMAKE_CXX_FLAGS="$(wordlist 2,99,$(CXX)) $(CPUOPTIMIZATIONS)" 
 
+ifeq ($(findstring msvc,$(FTE_TARGET)),msvc)
+	#msvc doesn't do -dumpmachine.
+	#we might as well get it to reuse the mingw libraries, if only because that makes those libraries easier to compile...
+	ifeq ($(FTE_TARGET),msvc32)
+		BITS?=32
+	else ifeq ($(FTE_TARGET),msvc64)
+		BITS?=64
+	endif
+	BITS?=32
+	ifeq ($(BITS),64)
+		ARCH?=x86_64-w64-mingw32
+	else
+		ARCH?=i686-w64-mingw32
+	endif
+else
+	#some idiot decided that -dumpmachine shouldn't respect -m32 etc.
+	#at the same time, -print-multiarch is not present, buggy, or just screwed in many gcc builds (ones that target a single arch will unhelpfully just give an empty string).
+	#so try multiarch first, and if that fails risk dumpmachine giving the wrong values.
+	#really we want dumpmachine's more specific cpu arch included here, so lets hope that idiot burns for all eternity. or something equally melodramatic.
+	ARCH:=$(shell $(CC) -print-multiarch 2>/dev/null)
+	ifneq ($(words $(ARCH)),1)
+		ARCH:=$(shell $(CC) -dumpmachine 2>/dev/null)
+	endif
+	#foo:=$(shell echo ARCH is $(ARCH) 1>&2 )
+endif
+
+ARCHLIBS:=$(NATIVE_ABSBASE_DIR)/libs-$(ARCH)
+$(shell test -d $(ARCHLIBS) && rm -rf $(ARCHLIBS))
+
 ifeq ($(DROID_ARCH),)
 	#armeabi armeabi-v7a arm64-v8a x86 x86_64 mips mips64
 	DROID_ARCH+=armeabi-v7a	#old 32bit android. yucky.
@@ -708,33 +737,6 @@ RELEASE_CFLAGS?=$(CPUOPTIMIZATIONS)
 #note: RELEASE_CFLAGS used to contain -ffast-math
 #however, its use resulted in the player getting stuck etc, so be warned if you try re-enabling it.
 #
-
-ifeq ($(findstring msvc,$(FTE_TARGET)),msvc)
-	#msvc doesn't do -dumpmachine.
-	#we might as well get it to reuse the mingw libraries, if only because that makes those libraries easier to compile...
-	ifeq ($(FTE_TARGET),msvc32)
-		BITS?=32
-	else ifeq ($(FTE_TARGET),msvc64)
-		BITS?=64
-	endif
-	BITS?=32
-	ifeq ($(BITS),64)
-		ARCH?=x86_64-w64-mingw32
-	else
-		ARCH?=i686-w64-mingw32
-	endif
-else
-	#some idiot decided that -dumpmachine shouldn't respect -m32 etc.
-	#at the same time, -print-multiarch is not present, buggy, or just screwed in many gcc builds (ones that target a single arch will unhelpfully just give an empty string).
-	#so try multiarch first, and if that fails risk dumpmachine giving the wrong values.
-	#really we want dumpmachine's more specific cpu arch included here, so lets hope that idiot burns for all eternity. or something equally melodramatic.
-	ARCH:=$(shell $(CC) -print-multiarch 2>/dev/null)
-	ifneq ($(words $(ARCH)),1)
-		ARCH:=$(shell $(CC) -dumpmachine 2>/dev/null)
-	endif
-	#foo:=$(shell echo ARCH is $(ARCH) 1>&2 )
-endif
-ARCHLIBS:=$(NATIVE_ABSBASE_DIR)/libs-$(ARCH)
 
 #incase our compiler doesn't support it (mingw)
 ifeq ($(shell LANG=c $(CC) -rdynamic 2>&1 | grep unrecognized),)
@@ -2566,7 +2568,7 @@ droid-help:
 
 $(BASE_DIR)/libs-$(ARCH)/SDL2-$(SDL2VER)/i686-w64-mingw32/bin/sdl2-config:
 	wget http://www.libsdl.org/release/SDL2-devel-$(SDL2VER)-mingw.tar.gz -O $(BASE_DIR)/sdl2.tar.gz
-	cd $(BASE_DIR)/libs-$(ARCH) && tar -xvzf $(BASE_DIR)/sdl2.tar.gz
+	mkdir -p $(BASE_DIR)/libs-$(ARCH) && cd $(BASE_DIR)/libs-$(ARCH) && tar -xvzf $(BASE_DIR)/sdl2.tar.gz
 	rm $(BASE_DIR)/sdl2.tar.gz
 $(BASE_DIR)/libs-$(ARCH)/SDL2-$(SDL2VER)/x86_64-w64-mingw32/bin/sdl2-config: $(BASE_DIR)/libs-$(ARCH)/SDL2-$(SDL2VER)/i686-w64-mingw32/bin/sdl2-config
 
