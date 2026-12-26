@@ -1,5 +1,21 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2805 — Trick Surf's triggers after a renderer restart (client QC)
+
+**Problem.** Found while testing P2804: after `vid_reload`, so after a change of video settings, every trick trigger was solid magenta (OpenGL) or black (Vulkan) until the next map. P2800 had made it worse: triggers show through walls.
+
+**Change.** The two materials are made with `shaderforname` once, at the map's start, and a restart frees them. `CSQC_RendererRestarted` makes them again, as it does the zones' outline.
+
+**Verified.** `vid_reload` with a trick picked, 1920x1080: before, solid magenta in the world and in the cameras on OpenGL; after, as before the restart, on OpenGL and, with the lobby pair and the released 0.2.13 client, on Vulkan.
+
+## Patch 2804 — Trick Surf: cameras on the next triggers in the TAB overview (client QC)
+
+**Problem.** Lex, 27 Dec: "I was thinking maybe of squishing the tab menu a little bit horizontally, we seem to have some room, and place some cameras looking at the triggers you need to hit. Maybe the camera can slowly rotate around the face 30degrees and then rotate back, so the player has some idea what ramps to hit."
+
+**Change.** `cl_trickcams.qc`: beside a narrower board (50 text sizes wide, from 66), up to six pictures of the next steps, four at 1080p. A camera faces its trigger's largest face, weighed by the side the player comes from, and swings 15 degrees either way over 11 s. Its place is searched once per step, at most 30 directions, five tries a frame while the board is up and one otherwise: free room along the whole swing, five points of the face in sight, never inside the trigger. A client trace also stops at brushes players pass through (a `func_brush` that is never solid, a teleporter's screen): a trigger held by one asks the map alone. A trigger inside a prop, or a search that finds nothing good, is looked for from outside: sight lines that end within 90 u of the face. A zone over 6,000 u wide shows the part nearest to where the player comes from. The pictures are render targets drawn after the main view as `Battle_Inset`'s are, one a frame, 120 a second at most, every other frame under 45 fps; bodies are left out, their predraw being the main view's. `TrCams_Warm` draws the map once from above into a 64 x 64 target as it loads, as P2798's: on Vulkan the first picture took 0.9 s, on the first TAB. With the mouse out the wheel moves them along the route. `hud_trick_cams 0`: none, and the old width. The board also keeps room for all of Recent finishes, which ran into its bottom line.
+
+**Verified.** In game against a server with the full packs, 1920x1080 and 1280x720, OpenGL and Vulkan, and the lobby pair with the released 0.2.13 client: no script errors. Every trigger of 42 tricks on the three maps (607): 522 show most of the face from a good distance, 83 less of it, 2 (floors 6,000 and 12,000 u wide) are hardly recognisable. RTX 2080 SUPER, board up, four pictures: capped at 120 fps no change; uncapped about 262 to 200 fps on OpenGL, where a single picture now and then took 10 to 13 ms, and no clear difference on Vulkan (about 320). First TAB of a map on Vulkan with nothing stored: one frame of 205 ms, from 918; the map's start has one of 1.0 s instead. Not tried by a person yet, nor on Windows or a slower card.
+
 ## Patch 2803 — A turn speed for the ground (engine client/cl_input.c, cl_pred.c, in_generic.c; menu and client QC; tools/hidcheck.py)
 
 **Problem.** Lex, 27 Dec: "We need a setting for "ground turn speed" that allows your +right +left to be modified to the ground turn speed, this is for the pre-strafe people do on tricksurfing." One `cl_yawspeed` served both: about 294 is right for a ground strafe on these maps and far too fast in the air.
