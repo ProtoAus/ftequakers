@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2790 — surf_courtyard on the Battle and Bomb Surf lobbies (lobby cfgs only)
+
+**Problem.** Lex, 26 Dec: "I made a new map surf_courtyard, put it on the bomb/battlesurf servers."
+
+**Change.** lobby11.cfg and lobby12.cfg list surf_courtyard third (an hour each, as before), lobby12.cfg's lobby_bomb_maps and lobby.cfg's lobby_battle_maps too. The BSP (a1ae9b8b, 26,475,460 bytes, BSP version 25) is in the Pi's map library. No QC or engine change. The live cfgs differ from main's in order and comments, so the live files were edited, not replaced by main's.
+
+**Verified.** ARM starts of the live server files with the new cfgs over them: courtyard in both modes, greatriver and a race map clean. Live since 26 Dec 12:03Z: only #11 and #12 restarted, both list three maps, the public download is the same file. The map has 16 spawns a side, so each side starts at its own. Its one weapon is an AWP: Battle Surf puts one stick there and no loose baseballs (P2537/P2538). Not checked: a round played on it, whether the sides are fair. The other ten lobbies read the new lobby_battle_maps at their next restart.
+
 ## Patch 2747 — A player against triangles: planes made only when needed (engine common/com_bih.c)
 
 **Problem.** A sweep made all fourteen planes of each triangle near it, thirteen square roots, and only then tested the first. Pressed against a wall at bhop_canals' start the ramp fix's search runs, 27 sweeps a bump: 5 to 7 ms for each move, on the client and on the server. Frames of 40 to 69 ms for most of a second.
