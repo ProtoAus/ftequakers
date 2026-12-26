@@ -1,5 +1,37 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2808 — Tournaments: only who plays the round has a body (server QC)
+
+**Problem.** Lex, 27 Dec: "I can see spectators in spawn when running in a tournament as floating ghosts." A knocked-out player kept a see-through body (Patch 2327) through the next map's warmup, while practising with !play, and until the automatic watching began; a competitor watching another kept a solid one where they had stood.
+
+**Change.** `Tour_Body`: in a match a player has a body only while they compete and do not watch. It comes back in the same frame when they stop watching.
+
+**Verified.** A real two-round tournament (own backend, server and two clients) on the same maps with the old and the new version: in round 2's warmup the knocked-out player stands at the spawn before, and nobody does now, in a full turn of the view. `tools/test_tournament_server.py` checks the bodies per role.
+
+## Patch 2807 — Tournaments: the knocked out blow up (server and client QC)
+
+**Problem.** Lex, 27 Dec: "when player get knocked out they need blow up."
+
+**Change.** When a player's role goes from competitor to eliminated they blow up 0.5 s later, one every 0.15 s (`Tour_BlowUp`): `BOMB_EV_BURST`, a bomb's blast and sounds on any map (up to eight at once, `Bomb_Burst`), and a body launched as a bomb's victim is. Their run ends, an overtime watch too, they are held in place, and their own view follows the body for 2.6 s before they go on to watch. A request to watch someone (the champion card makes one, once) waits for the end of it (`Tour_BlowWatch`). A client in a counting run sees the blast, not the body (Patch 2622).
+
+**Verified.** Real tournaments (own backend, server and two clients; two rounds, and a final) with the old and the new version: the winner sees the blast and the body fly and land, the knocked out follow their own body for 2.4 to 2.6 s, then watch the winner, also behind the champion card. No text over it (`QP_Out`). In Vulkan with an empty shader cache the first blast costs both players two frames, 50 to 54 and 28 ms. `tools/test_tournament_server.py` checks the blast, the hold and the waiting request; its two failures (a paused run, a check gap) are there without this change too. `tools/tournament_playtest.py` compiled with -O2, which no release does: its overlapping locals gave `QP_StartDoll` a wrong `failed` and ended the body camera at once. It builds without it now.
+
+## Patch 2806 — Battle/Bomb Surf: the round's last knockout in first person (client QC)
+
+**Problem.** Lex, 27 Dec: "the killcam should show the killer in first person, starting 1.5 seconds before the kill. And if you're the killer it should show the dier POV 1.5 sec before in first person, and then third person when they die."
+
+**Change.** The inset's recording keeps every standing player's eye, look, bat and swing with each of its frames (58 of them, 1.9 s; `Battle_RecEyes`), also of players not in sight. The replay starts 1.5 s before the knockout in the killer's eyes, their bat and hands drawn at that moment of the swing (`WP_ReplayHands`, a test `battle botswing`), stays there 1 s after it, then cuts to the outside. For the killer it is the victim's eyes, up to the hit. Blown up by nobody: their own. If the player looked through an outside camera then, the old outside view. Knockouts during a round keep the watching view.
+
+**Verified.** Filmed at four pictures a second in OpenGL and Vulkan, Battle and Bomb Surf: hit by a bot that swings, you see its view with the swing meeting you, your body flying off, and a second later the cut outside; hitting the bot, its view and the cut as it is launched; your own bomb, your own view. The inset is as wide as the screen's own view in first person, so that the bat is in it.
+
+## Patch 2799 — No rings on the countdown (client QC)
+
+**Problem.** Lex, 27 Dec: "Remove the ring on the 3-2-1 countdown on the tournament starts and the bombsurf/battlesurf starts, they look bad."
+
+**Change.** The rings round 3, 2, 1 and GO! are gone in `Battle_Centre` and `TFx_Centre`.
+
+**Verified.** The same tournament countdown filmed with the old and the new version: rings from 5 to GO! before, none now. The Battle Surf countdown filmed the same way: none.
+
 ## Patch 2805 — Trick Surf's triggers after a renderer restart (client QC)
 
 **Problem.** Found while testing P2804: after `vid_reload`, so after a change of video settings, every trick trigger was solid magenta (OpenGL) or black (Vulkan) until the next map. P2800 had made it worse: triggers show through walls.
@@ -40,7 +72,7 @@
 
 **Change.** The first knockout of a map was also the first time the engine drew the knockout inset's kind of render target and somebody's glow, and it built the shaders for both in that frame. Both are drawn once as the map starts: the map from above into a 64-pixel target (`Battle_WarmInset`), and your own body in black through the glow pass (`Battle_WarmGlow`). `battle_hitchlog <ms>` prints every frame longer than that, with the time since the last blast and knockout.
 
-**Verified.** Before (fecbacb2) and after, the longest frame of a first knockout. Vulkan on a first visit to a map, one client: 907 ms at the blast and 80 ms after it; now none over 25 ms on Greatriver and one frame of 45 to 52 ms at the first blast on surf_courtyard (three runs, cause not found); the map's start has one frame of 1.6 s instead (50 ms once the pipelines are stored). OpenGL: 50 to 55 ms, now 18 to 20.
+**Verified.** Before (fecbacb2) and after, the longest frame of a first knockout. Vulkan on a first visit to a map, one client: 907 ms at the blast and 80 ms after it; now none over 25 ms on Greatriver and one frame of 27 to 52 ms at the first blast on surf_courtyard (three runs, cause not found); the map's start has one frame of 1.6 s instead (50 ms once the pipelines are stored). OpenGL: 50 to 55 ms, now 18 to 20.
 
 ## Patch 2797 — Battle/Bomb Surf: everyone's trail and glow, and hits you hear across the map (client QC)
 
