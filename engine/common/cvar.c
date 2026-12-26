@@ -22,7 +22,14 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #include "quakedef.h"
 #include "shader.h"
 int cvar_physepoch = 1;	//FTESurf Patch 1720: bumped when a pm_ or bih_ cvar changes (cl_pred.c's prediction memo)
-unsigned int cvar_freeepoch = 1;	//FTESurf Patch 1911: bumped whenever a cvar is freed (PF_Cvar_FindOrGet's name slots)
+/*FTESurf Patch 2738 (was P1911's, for game script only): settings are asked for by name hundreds of times a frame, by the
+  game scripts, the renderer and the hl2 plugin, nearly always through a constant whose address never changes.  A slot
+  chosen by that address holds the cvar found last time and answers with one exact compare against its name, instead of the
+  case-insensitive hash and the bucket's compares.  The hash returns the oldest entry of a name, so adding a cvar never
+  changes a slot's answer; freeing one empties them all.  pr_cvarslots 0 = the hash every time.*/
+#define CVAR_SLOTS 4096
+static cvar_t *cvar_slot[CVAR_SLOTS];
+cvar_t pr_cvarslots = CVARD("pr_cvarslots", "1", "Speeds up looking up settings by name. 1 on, 0 off.");
 
 cvar_group_t *cvar_groups;
 
@@ -157,7 +164,13 @@ Cvar_FindVar
 */
 cvar_t *Cvar_FindVar (const char *var_name)
 {
-	return AHash_GetInsensitive(&cvar_hash, var_name);
+	cvar_t **slot = &cvar_slot[(((size_t)var_name * 0x9E3779B1u) >> 16) & (CVAR_SLOTS-1)], *var = *slot;
+	if (var && !strcmp(var->name, var_name) && pr_cvarslots.ival)
+		return var;
+	var = AHash_GetInsensitive(&cvar_hash, var_name);
+	if (var)
+		*slot = var;
+	return var;
 /*
 	cvar_group_t	*grp;
 	cvar_t	*var;
@@ -171,7 +184,6 @@ cvar_t *Cvar_FindVar (const char *var_name)
 				return var;
 		}
 */
-	return NULL;
 }
 
 static cvar_group_t *Cvar_FindGroup (const char *group_name)
@@ -629,7 +641,7 @@ void Cvar_GamedirChange(void)
 				if (var->name2)
 					AHash_RemoveDataInsensitive(&cvar_hash, var->name2, var);
 				Z_Free(var);
-				cvar_freeepoch++;	//FTESurf Patch 1911
+				memset(cvar_slot, 0, sizeof(cvar_slot));	//FTESurf Patch 2738
 				continue;
 			}
 			link = &(*link)->next;
@@ -1316,7 +1328,7 @@ unlinked:
 	if (tbf->name2)
 		AHash_RemoveDataInsensitive(&cvar_hash, tbf->name2, tbf);
 	Z_Free(tbf);
-	cvar_freeepoch++;	//FTESurf Patch 1911
+	memset(cvar_slot, 0, sizeof(cvar_slot));	//FTESurf Patch 2738
 }
 
 /*
@@ -1945,4 +1957,5 @@ void Cvar_Shutdown(void)
 		Z_Free(grp);
 	}
 	AHash_Cleanup(&cvar_hash);
+	memset(cvar_slot, 0, sizeof(cvar_slot));	//FTESurf Patch 2738
 }

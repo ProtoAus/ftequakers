@@ -5665,6 +5665,28 @@ static void VKBE_WarmWeaponEffects(unsigned int target, unsigned int flip, qbool
 		VKBE_WarmSourcePipeline(shaderstate.programfixedemu[1], flags, decal, PERMUTATION_FOG, target, false);
 }
 
+// FTESurf Patch 2744: ramp wear arrives from the server or the disk after loading and is drawn once a ramp that has some is in
+// view: 40 to 58 ms on the main thread, on 12 of 40 maps the only pipeline still built in the run.
+static void VKBE_WarmRampWear(unsigned int target, unsigned int flip, qboolean fog, qboolean reflects, unsigned int reflecttarget, qboolean refracts)
+{
+	extern cvar_t r_halfrate;
+	const cvar_t *on = Cvar_FindVar("r_rampwear");
+	const unsigned int bits = (r_halfrate.ival ? 0 : SBITS_MISC_FULLRATE) | SBITS_SRCBLEND_DST_COLOR | SBITS_DSTBLEND_SRC_COLOR;
+	const unsigned int flags = SHADER_CULL_FRONT | SHADER_POLYGONOFFSET, perm = fog ? PERMUTATION_FOG : 0;
+	program_t *p;
+	if (!on || !on->ival || vkwarm.count >= VK_WARM_JOBS || Sys_DoubleTime() >= vkwarm.deadline)
+		return;
+	p = Shader_FindGeneric("ftesurf_rampwear_v2", QR_VULKAN);
+	if (!p)
+		return;
+	VKBE_WarmSourcePipeline(p, BE_PipelineFlags(flags, flip), bits, perm, target, false);
+	if (refracts)
+		VKBE_WarmSourcePipeline(p, BE_PipelineFlags(flags, flip), bits, perm, 0, false);
+	if (reflects)
+		VKBE_WarmSourcePipeline(p, BE_PipelineFlags(flags, flip ^ SHADER_CULL_FLIP), bits, perm, reflecttarget, false);
+	Shader_ReleaseGeneric(p);
+}
+
 // P2648: sun and fire glows can register their materials on first sight.
 // Water captures use the same blend but different targets and winding.
 static void VKBE_WarmSunGlow(unsigned int target, unsigned int flip, qboolean reflects,
@@ -6095,6 +6117,7 @@ void VKBE_SourceWorldMapActive(void)
 			VKBE_WarmVisibleMaterials(target, flip, fogged, reflects, reflecttarget, refracts, &scanned);
 			if (shaderstate.programfixedemu[0] && vkwarm.count < VK_WARM_JOBS && Sys_DoubleTime() < deadline)
 				VKBE_WarmWeaponEffects(target, flip, fogged);
+			VKBE_WarmRampWear(target, flip, fogged, reflects, reflecttarget, refracts);
 			if (scanned < 65536)
 			{
 				VKBE_WarmFire(target, flip, reflects || refracts, world->entities_raw);
@@ -7838,6 +7861,11 @@ void *VKBE_CreateStagingBuffer(struct stagingbuf *n, size_t size, VkBufferUsageF
 	// an explicit flush. Require coherent writes, not just host visibility.
 	memAllocInfo.memoryTypeIndex = vk_find_memory_require(VKBE_UploadMemoryTypes(&mem_reqs),
 		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+	if (VK_BlockAlloc(VKBLOCK_STAGING, memAllocInfo.memoryTypeIndex, &mem_reqs, &n->mem))	//FTESurf Patch 2742
+	{
+		VKBE_CheckUpload(vkBindBufferMemory(vk.device, n->buf, n->mem.memory, n->mem.offset), "bind staging");
+		return (char*)n->mem.pool->mapped + n->mem.offset;
+	}
 
 	VKBE_CheckUpload(vkAllocateMemory(vk.device, &memAllocInfo, vkallocationcb, &n->mem.memory), "allocate staging");
 	DebugSetName(VK_OBJECT_TYPE_DEVICE_MEMORY, (uint64_t)n->mem.memory, "VKBE_CreateStagingBuffer");
@@ -7867,7 +7895,8 @@ VkBuffer VKBE_FinishStaging(struct stagingbuf *n, vk_poolmem_t *mem)
 	VkAccessFlags readaccess = 0;
 	
 	//caller filled the staging buffer, and now wants to copy stuff to the gpu.
-	vkUnmapMemory(vk.device, n->mem.memory);
+	if (!n->mem.pool)
+		vkUnmapMemory(vk.device, n->mem.memory);
 
 	//create the hardware buffer
 	if (n->retbuf)
@@ -7892,7 +7921,8 @@ VkBuffer VKBE_FinishStaging(struct stagingbuf *n, vk_poolmem_t *mem)
 		vkGetBufferMemoryRequirements(vk.device, retbuf, &mem_reqs);
 		mem_reqs.memoryTypeBits = VKBE_UploadMemoryTypes(&mem_reqs);
 		first = vk_find_memory_require(mem_reqs.memoryTypeBits, 0);
-		if (!VK_AllocatePoolMemory(first, mem_reqs.size, mem_reqs.alignment, mem))
+		if (!VK_BlockAlloc(VKBLOCK_BUFFER, vk_find_memory_try(mem_reqs.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT), &mem_reqs, mem) &&
+			!VK_AllocatePoolMemory(first, mem_reqs.size, mem_reqs.alignment, mem))
 		{
 			VkMemoryAllocateInfo memAllocInfo = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
 			VkMemoryDedicatedAllocateInfoKHR khr_mdai = {VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO_KHR};

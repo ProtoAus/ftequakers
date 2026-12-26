@@ -8642,6 +8642,7 @@ static struct {
 	{"r_uploadimage",			PF_CL_uploadimage,				0},
 	{"r_readimage",				PF_CL_readimage,				0},
 	{"drawgetimagesize",		PF_CL_drawgetimagesize,			318},		// #318 vector(string picname) draw_getimagesize (EXT_CSQC)
+	{"drawgetimagesize_async",	PF_CL_drawgetimagesize_async,	0},			//FTESurf Patch 2746: '0 0 0' while the picture loads, as menu QC has it
 	{"freepic",					PF_CL_free_pic,					319},		// #319 void(string name) freepic (EXT_CSQC)
 	{"spriteframe",				PF_cs_spriteframe,				0},
 //320
@@ -8694,6 +8695,7 @@ static struct {
 	{"stringwidth",				PF_CL_stringwidth,				327},	// #327 EXT_CSQC_'DARKPLACES'
 	{"drawsubpic",				PF_CL_drawsubpic,				328},	// #328 EXT_CSQC_'DARKPLACES'
 	{"drawrotsubpic",			PF_CL_drawrotsubpic,			0},
+	{"drawroundbox",			PF_CL_drawroundbox,				0},	//FTESurf Patch 2734
 #ifdef HAVE_LEGACY
 	{"drawrotpic_dp",			PF_CL_drawrotpic_dp,			329},
 #endif

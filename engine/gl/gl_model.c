@@ -713,7 +713,13 @@ void Mod_LoadMapArchive(model_t *mod, void *archivedata, size_t archivesize)
 			VFS_WRITE(f, archivedata, archivesize);
 			mod->archive = FSZIP_LoadArchive(f, NULL, mod->name, mod->name, NULL);
 			if (mod->archive)
+			{
 				FS_LoadMapPackFile(mod->name, mod->archive);	//give it to the filesystem to use.
+#ifndef SERVERONLY
+				if (qrenderer != QR_NONE)
+					FSZIP_AheadStart(mod->archive);
+#endif
+			}
 			else
 				VFS_CLOSE(f);	//give up.
 		}

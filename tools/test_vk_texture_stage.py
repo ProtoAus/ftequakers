@@ -32,6 +32,8 @@ static struct vulkaninfo_s mock_device;
 #define Con_Printf(...) ((void)0)
 #define VK_LoadDepthTarget(...) false
 #define VK_AtFrameEnd(...) abort()
+#define VK_BlockAlloc(...) false	// as with vk_memblocks 0; tools/test_vk_memblocks.py has the blocks
+#define VK_ReleasePoolMemory(mem) abort()
 #define VKBE_RT2D_Forget(tex) ((void)0)
 #define VK_CreateSampler(flags,img) ((img)->sampler=(VkSampler)1)
 static int images;

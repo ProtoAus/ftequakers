@@ -1613,6 +1613,7 @@ void SV_GibFilterInit(void);
 void SV_GibFilterPurge(void);
 void SV_CleanupEnts(void);
 void SV_ProcessSendFlags(client_t *c);
+void SV_SendFlagsStale(void);
 
 // Entry/header admission, not a maximum variable-length entity payload.
 #define SV_REPLACEMENT_ENTITY_ADMISSION 52

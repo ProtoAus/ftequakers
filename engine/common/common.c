@@ -6794,7 +6794,13 @@ void COM_WorkerPartialSync(void *priorityctx, int *address, int value)
 				qboolean did = COM_DoWork(WG_MAIN, false);
 				SCR_LoadingPump();	//throttled: after a run of uploads as well as while idle
 				if (!did)
-					Sys_Sleep(0.004);
+				{	//FTESurf Patch 2741: until a worker posts something, or it is time to look at the screen again. It slept
+					//4 ms whatever happened, once for nearly every model and texture of a map, one after another
+					Sys_LockConditional(com_workercondition[WG_MAIN]);
+					if (!com_work_head[WG_MAIN] && *address == value && !com_workererror)
+						Sys_ConditionWaitMs(com_workercondition[WG_MAIN], 4);
+					Sys_UnlockConditional(com_workercondition[WG_MAIN]);
+				}
 			}
 			return;
 		}
@@ -7698,9 +7704,72 @@ static qboolean InfoBuf_NeedsEncoding(const char *str, size_t size)
 	}
 	return false;
 }
+//FTESurf Patch 2728: this game's serverinfo has over 100 keys, and the movement code and QC read several of them for each
+//move and frame. The functions that add or remove a key keep the index, so a read never writes anything.
+#define INFOBUF_INDEXMIN 8	//fewer keys than this are compared one by one
+static unsigned int InfoBuf_HashName(const char *name)
+{
+	unsigned int h = 2166136261u;
+	while (*name)
+		h = (h ^ (qbyte)*name++) * 16777619u;
+	return h ^ (h>>15);
+}
+static void InfoBuf_IndexInsert(infobuf_t *info, size_t k)
+{
+	unsigned int i = InfoBuf_HashName(info->keys[k].name) & info->indexmask;
+	while (info->index[i])
+		i = (i+1) & info->indexmask;
+	info->index[i] = k+1;
+}
+//after keys were removed or replaced: every key number may have changed
+static void InfoBuf_Reindex(infobuf_t *info)
+{
+	size_t k, slots;
+	if (info->numkeys < INFOBUF_INDEXMIN)
+	{
+		Z_Free(info->index);
+		info->index = NULL;
+		info->indexmask = 0;
+		return;
+	}
+	for (slots = 32; slots < info->numkeys*3; slots *= 2)
+		;
+	if (!info->index || slots != (size_t)info->indexmask+1)
+	{
+		Z_Free(info->index);
+		info->index = Z_Malloc(slots*sizeof(*info->index));
+		info->indexmask = slots-1;
+	}
+	else
+		memset(info->index, 0, slots*sizeof(*info->index));
+	for (k = 0; k < info->numkeys; k++)
+		InfoBuf_IndexInsert(info, k);
+}
+//after a key was added at the end
+static void InfoBuf_IndexNewest(infobuf_t *info)
+{
+	if (info->index && info->numkeys*2 <= (size_t)info->indexmask+1)
+		InfoBuf_IndexInsert(info, info->numkeys-1);
+	else
+		InfoBuf_Reindex(info);
+}
 qboolean InfoBuf_FindKey (infobuf_t *info, const char *key, size_t *idx)
 {
 	size_t k;
+	if (info->index)
+	{
+		unsigned int i = InfoBuf_HashName(key) & info->indexmask;
+		for (; info->index[i]; i = (i+1) & info->indexmask)
+		{
+			k = info->index[i]-1;
+			if (!strcmp(info->keys[k].name, key))
+			{
+				*idx = k;
+				return true;
+			}
+		}
+		return false;
+	}
 	for (k = 0; k < info->numkeys; k++)
 	{
 		if (!strcmp(info->keys[k].name, key))
@@ -7762,6 +7831,7 @@ qboolean InfoBuf_RemoveKey (infobuf_t *info, const char *key)
 		info->totalsize -= strlen(info->keys[k].name)+2;
 		info->totalsize -= info->keys[k].size;
 		memmove(info->keys+k+0, info->keys+k+1, sizeof(*info->keys) * (info->numkeys-k));
+		InfoBuf_Reindex(info);
 
 		if (info->ChangeCB)
 			info->ChangeCB(info->ChangeCTX, kn);
@@ -7845,6 +7915,7 @@ qboolean InfoBuf_SyncReceive (infobuf_t *info, const char *key, size_t keysize, 
 		info->keys[k].size = 0;
 		info->keys[k].value = NULL;
 		info->totalsize += strlen(info->keys[k].name)+2;
+		InfoBuf_IndexNewest(info);
 	}
 	else
 	{
@@ -7905,6 +7976,7 @@ qboolean InfoBuf_SetStarBlobKey (infobuf_t *info, const char *key, const char *v
 		if (!ZF_ReallocElements((void**)&info->keys, &info->numkeys, info->numkeys+1, sizeof(*info->keys)))
 			return false; //out of memory!
 		info->keys[k].name = Z_StrDup(key);
+		InfoBuf_IndexNewest(info);
 
 		info->totalsize += strlen(info->keys[k].name)+2;
 	}
@@ -7964,6 +8036,7 @@ void InfoBuf_Clear(infobuf_t *info, qboolean all)
 		Z_Free(info->keys);
 		info->keys = NULL;
 	}
+	InfoBuf_Reindex(info);
 	info->totalsize = 0;
 }
 //the callback reports how much data it splurged.
@@ -8011,6 +8084,7 @@ void InfoBuf_Clone(infobuf_t *dest, infobuf_t *src)
 
 		dest->totalsize += strlen(dest->keys[k].name)+2+dest->keys[k].size;
 	}
+	InfoBuf_Reindex(dest);
 }
 void InfoBuf_FromString(infobuf_t *info, const char *infostring, qboolean append)
 {

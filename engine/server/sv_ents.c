@@ -4760,23 +4760,46 @@ void SV_WriteEntitiesToClient (client_t *client, sizebuf_t *msg, qboolean ignore
 	}
 }
 
+//FTESurf Patch 2736: the entities with SendFlags, from one walk that serves every client until QC may have run again.
+//Each client walked all of them for itself, on every wake: with nine players on surf_prosurf 5% of the server.
+static struct sendflagged_s
+{
+	unsigned int e;
+	qint64_t bits;
+} *sendflagged;
+static size_t numsendflagged, maxsendflagged;
+static qboolean sendflaggedvalid;
+void SV_SendFlagsStale(void)
+{
+	sendflaggedvalid = false;
+}
 //just goes and makes sure each client tracks all the right SendFlags.
 void SV_ProcessSendFlags(client_t *c)
 {
 	edict_t *ent;
 	unsigned int e, h = 0;
+	size_t i;
 	if (!c->csqcactive || !c->pendingcsqcbits)
 		return;
-	for (e=1 ; e<sv.world.num_edicts && e < c->max_net_ents; e++)
+	if (!sendflaggedvalid)
 	{
-		ent = EDICT_NUM_PB(svprogfuncs, e);
-		if (ED_ISFREE(ent))
-			continue;
-		if (ent->xv->SendFlags)
+		numsendflagged = 0;
+		for (e=1 ; e<sv.world.num_edicts; e++)
 		{
-			c->pendingcsqcbits[e] |= (qint64_t)ent->xv->SendFlags << SENDFLAGS_SHIFT;
-			h = e;
+			ent = EDICT_NUM_PB(svprogfuncs, e);
+			if (ED_ISFREE(ent) || !ent->xv->SendFlags)
+				continue;
+			if (numsendflagged == maxsendflagged)
+				Z_ReallocElements((void**)&sendflagged, &maxsendflagged, maxsendflagged*2+64, sizeof(*sendflagged));
+			sendflagged[numsendflagged].e = e;
+			sendflagged[numsendflagged++].bits = (qint64_t)ent->xv->SendFlags << SENDFLAGS_SHIFT;
 		}
+		sendflaggedvalid = true;
+	}
+	for (i = 0; i < numsendflagged && sendflagged[i].e < c->max_net_ents; i++)
+	{
+		h = sendflagged[i].e;
+		c->pendingcsqcbits[h] |= sendflagged[i].bits;
 	}
 	needcleanup = max(needcleanup, h);
 }

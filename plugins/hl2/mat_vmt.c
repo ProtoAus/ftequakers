@@ -765,8 +765,16 @@ static int VMT_MapColourSlot(const char *key, qboolean add)
 	return -1;
 }
 
+//FTESurf Patch 2740: VMT_MipFade's answer for a texture, kept until the next map.  Every material of a glass asked again, and each time a
+//quarter of the packed file was unpacked for it: 119 reads of three textures on surf_affliction, 0.2 s.
+static struct
+{
+	char name[MAX_QPATH];
+	qboolean fade;
+} vmt_mipfade[64];
 void Mat_VMT_MapColoursReset(void)
 {
+	memset(vmt_mipfade, 0, sizeof(vmt_mipfade));	//FTESurf Patch 2740
 	memset(vmt_mapcol, 0, sizeof(vmt_mapcol));
 }
 
@@ -1948,7 +1956,7 @@ between two of the first four levels was authored.  DXT1/DXT5, one frame, not a 
 is skipped past 256 KB (levels 1-3 still see the fade).  Block endpoints stand in for the texels.
 The image ends the file before v7.3; from it, it ends where the high-res resource entry says.
 */
-static qboolean VMT_MipFade(const char *name)
+static qboolean VMT_MipFadeRead(const char *name)
 {
 	char path[MAX_QPATH];
 	unsigned char hdr[80], *buf;
@@ -2040,6 +2048,23 @@ static qboolean VMT_MipFade(const char *name)
 	}
 	VFS_CLOSE(f);
 	return fade;
+}
+static qboolean VMT_MipFade(const char *name)
+{
+	unsigned int h = 0;
+	const char *c;
+	for (c = name; *c; c++)
+		h = h*31 + (unsigned char)*c;
+	h = (h ^ (h>>12)) % countof(vmt_mipfade);
+	if (!*name || strcmp(vmt_mipfade[h].name, name))
+	{
+		qboolean fade = VMT_MipFadeRead(name);
+		if (strlen(name) >= sizeof(vmt_mipfade[h].name))
+			return fade;
+		Q_strlcpy(vmt_mipfade[h].name, name, sizeof(vmt_mipfade[h].name));
+		vmt_mipfade[h].fade = fade;
+	}
+	return vmt_mipfade[h].fade;
 }
 
 /*

@@ -86,7 +86,52 @@ void QDECL COM_ParallelFor(void (QDECL *func)(void *ctx, int worker, int idx), v
 	for (i = 0; i < count; i++)
 		func(ctx, 0, i);
 }
+typedef struct
+{
+	void (QDECL *func)(void *ctx);
+	void *ctx;
+	void *thread;
+} asyncjob_t;
+static int COM_AsyncThread(void *arg)
+{
+	asyncjob_t *job = arg;
+	job->func(job->ctx);
+	return 0;
+}
+void *QDECL COM_AsyncStart(void (QDECL *func)(void *ctx), void *ctx)
+{
+	asyncjob_t *job;
+	if (COM_ParallelThreads() < 2)
+		return NULL;
+	job = malloc(sizeof(*job));
+	if (!job)
+		return NULL;
+	job->func = func;
+	job->ctx = ctx;
+	job->thread = Sys_CreateThread("async", COM_AsyncThread, job, THREADP_NORMAL, 0);
+	if (!job->thread)
+	{
+		free(job);
+		return NULL;
+	}
+	return job;
+}
+void QDECL COM_AsyncFinish(void *handle)
+{
+	asyncjob_t *job = handle;
+	if (!job)
+		return;
+	Sys_WaitOnThread(job->thread);
+	free(job);
+}
 #else
+void *QDECL COM_AsyncStart(void (QDECL *func)(void *ctx), void *ctx)
+{
+	return NULL;
+}
+void QDECL COM_AsyncFinish(void *handle)
+{
+}
 void QDECL COM_ParallelFor(void (QDECL *func)(void *ctx, int worker, int idx), void *ctx, int count)
 {
 	int i;
@@ -657,7 +702,7 @@ extern cvar_t pm_rotatedboxhulls;	//FTESurf Patch 320, defined in common.c
 
 /*
 ==================
-BIH_TriangleBevels			FTESurf Patch 258
+BIH_TriangleBevel			FTESurf Patch 258
 
 The nine edge-cross-axis bevel planes that an AABB sweep against a triangle
 needs, and that this file has never built.
@@ -706,46 +751,99 @@ the unswept test still calls solid, and PMSrc_TryPlayerMove would clear velocity
 there.  One function means they cannot drift apart.
 ==================
 */
-static int BIH_TriangleBevels(mplane_t *out, const mplane_t *face, const float *p1, const float *p2, const float *p3)
+static qboolean BIH_TriangleBevel(mplane_t *out, const mplane_t *face, const float *const v[3], int e, int a)
 {
 	static const int ev[3][3] = {{0,1,2},{1,2,0},{2,0,1}};	//edge start, edge end, off-vertex
-	const float *v[3];
 	vec3_t edge, axis, n;
-	int e, a, count = 0;
 	float d, l;
 
-	v[0] = p1;
-	v[1] = p2;
-	v[2] = p3;
+	VectorSubtract(v[ev[e][1]], v[ev[e][0]], edge);
+	VectorClear(axis);
+	axis[a] = 1;
+	CrossProduct(edge, axis, n);
+	if (VectorNormalize(n) < 1e-5)
+		return false;	//edge is parallel to this axis; there is no such face
 
-	for (e = 0; e < 3; e++)
-	{
-		VectorSubtract(v[ev[e][1]], v[ev[e][0]], edge);
-		for (a = 0; a < 3; a++)
-		{
-			VectorClear(axis);
-			axis[a] = 1;
-			CrossProduct(edge, axis, n);
-			if (VectorNormalize(n) < 1e-5)
-				continue;	//edge is parallel to this axis; there is no such face
-
-			d = DotProduct(v[ev[e][0]], n);
-			if (DotProduct(v[ev[e][2]], n) > d)
-			{	//point it away from the triangle
-				VectorNegate(n, n);
-				d = -d;
-			}
-
-			l = DotProduct(n, face->normal);
-			if (l < 0)
-				d -= 4*l;	//also support the back of the four-unit slab
-
-			VectorCopy(n, out[count].normal);
-			out[count].dist = d;
-			count++;
-		}
+	d = DotProduct(v[ev[e][0]], n);
+	if (DotProduct(v[ev[e][2]], n) > d)
+	{	//point it away from the triangle
+		VectorNegate(n, n);
+		d = -d;
 	}
-	return count;
+
+	l = DotProduct(n, face->normal);
+	if (l < 0)
+		d -= 4*l;	//also support the back of the four-unit slab
+
+	VectorCopy(n, out->normal);
+	out->dist = d;
+	return true;
+}
+
+/*FTESurf Patch 2747: a triangle's planes, made one at a time as the clippers ask: the face, its back, the three edges,
+  then (bevels) the nine above.  Each needs a square root, all fourteen used to be made before the first was tested, and
+  most triangles near a move are out by the first or second.  The ramp fix's search (PMSrc_FindRecoveryPlane, 27 sweeps
+  a bump) spent 5 to 7 ms a move on them at the foot of a bhop_canals wall.*/
+typedef struct
+{
+	const float *v[3];
+	vec3_t edge1, edge2, edge3;
+	qboolean bevels;
+	int bevel;	//the next of the nine
+	int count;	//made so far
+	mplane_t planes[5+9];
+} bihtriplanes_t;
+static const mplane_t *BIH_TriangleNextPlane(bihtriplanes_t *t)
+{
+	mplane_t *p = &t->planes[t->count];
+	switch(t->count)
+	{
+	case 0:
+		VectorSubtract(t->v[0], t->v[1], t->edge1);
+		VectorSubtract(t->v[2], t->v[1], t->edge2);
+		VectorSubtract(t->v[0], t->v[2], t->edge3);
+		CrossProduct(t->edge1, t->edge2, p->normal);
+		VectorNormalize(p->normal);
+		p->dist = DotProduct(t->v[0], p->normal);
+		break;
+	case 1:
+		VectorNegate(t->planes[0].normal, p->normal);
+		p->dist = -t->planes[0].dist + 4;
+		break;
+
+	//determine edges
+	//FIXME: use adjacency info
+	case 2:
+		CrossProduct(t->edge1, t->planes[0].normal, p->normal);
+		VectorNormalize(p->normal);
+		p->dist = DotProduct(t->v[1], p->normal);
+		break;
+	case 3:
+		CrossProduct(t->planes[0].normal, t->edge2, p->normal);
+		VectorNormalize(p->normal);
+		p->dist = DotProduct(t->v[2], p->normal);
+		break;
+	case 4:
+		CrossProduct(t->planes[0].normal, t->edge3, p->normal);
+		VectorNormalize(p->normal);
+		p->dist = DotProduct(t->v[0], p->normal);
+		break;
+	default:
+		if (!t->bevels)
+			return NULL;
+		while (t->bevel < 9)
+		{
+			int b = t->bevel++;
+			if (BIH_TriangleBevel(p, &t->planes[0], t->v, b/3, b%3))
+			{
+				t->count++;
+				return p;
+			}
+		}
+		return NULL;
+	}
+	t->count++;
+	return p;
 }
 
 /*FTESurf Patch 1630: Patch 256 assumed a Source face's outward normal is (side ? -plane : +plane) and re-wound every
@@ -766,9 +864,7 @@ static void BIH_ClipToTriangle(struct bihtrace_s *fte_restrict tr, const struct 
 {
 	int i, j;
 	float *p1, *p2, *p3;
-	vec3_t edge1, edge2, edge3;
-	mplane_t planes[5+9];	//FTESurf Patch 258: +9 edge-cross-axis bevels
-	int numplanes;
+	bihtriplanes_t tri;
 	const mplane_t *plane;
 	vec3_t tmins, tmaxs;
 
@@ -779,6 +875,8 @@ static void BIH_ClipToTriangle(struct bihtrace_s *fte_restrict tr, const struct 
 	float		d1, d2;
 	qboolean	getout, startout;
 	float		f;
+	float		boxenter, boxleave;
+	qboolean	boxout;
 	static const mplane_t	bboxplanes[6] =
 	{
 		{{1, 0, 0}},
@@ -813,37 +911,63 @@ static void BIH_ClipToTriangle(struct bihtrace_s *fte_restrict tr, const struct 
 			return;
 	}
 
-	VectorSubtract(p1, p2, edge1);
-	VectorSubtract(p3, p2, edge2);
-	VectorSubtract(p1, p3, edge3);
-	CrossProduct(edge1, edge2, planes[0].normal);
-	VectorNormalize(planes[0].normal);
-	planes[0].dist = DotProduct(p1, planes[0].normal);
-	VectorNegate(planes[0].normal, planes[1].normal);
-	planes[1].dist = -planes[0].dist + 4;
+	/*FTESurf Patch 2747: the box's own six planes first, for a verdict of "no" only: they need no normal.  enterfrac only
+	  grows and leavefrac only falls, so once the enter is past the leave or past what the trace has already hit, no
+	  further plane can make this triangle count; the six are gone through again below, in their old place, for the
+	  triangles that remain, so that which plane is reported does not change.*/
+	boxenter = -1;
+	boxleave = 2;
+	boxout = false;
+	if (tr->shape)
+	{
+		for (i = 0; i < countof(bboxplanes); i++)
+		{
+			if (i < 3)
+			{	//positive normal
+				dist = tr->size.min[i];
+				dist = tmaxs[i] - dist;
+				d1 = tr->startpos[i] - dist;
+				d2 = tr->endpos[i] - dist;
+			}
+			else
+			{	//negative normal
+				j = i-3;
+				dist = -tr->size.max[j];
+				dist = -tmins[j] - dist;
+				d1 = -tr->startpos[j] - dist;
+				d2 = -tr->endpos[j] - dist;
+			}
+			if (d1 > 0)
+			{
+				if (d2 >= d1)
+					return;
+				boxout = true;
+			}
+			else if (d2 <= 0)
+				continue;
+			f = (d1) / (d1-d2);
+			if (d1 > d2)
+			{
+				if (f > boxenter)
+					boxenter = f;
+			}
+			else if (f < boxleave)
+				boxleave = f;
+		}
+		if (boxout && (boxenter > boxleave || boxenter > tr->trace.truefraction))
+			return;
+	}
 
-	//determine edges
-	//FIXME: use adjacency info
-	CrossProduct(edge1, planes[0].normal, planes[2].normal);
-	VectorNormalize(planes[2].normal);
-	planes[2].dist = DotProduct(p2, planes[2].normal);
-
-	CrossProduct(planes[0].normal, edge2, planes[3].normal);
-	VectorNormalize(planes[3].normal);
-	planes[3].dist = DotProduct(p3, planes[3].normal);
-
-	CrossProduct(planes[0].normal, edge3, planes[4].normal);
-	VectorNormalize(planes[4].normal);
-	planes[4].dist = DotProduct(p1, planes[4].normal);
-
-	/*FTESurf Patch 258 -- see the essay above BIH_TriangleBevels.  Only for a
+	tri.v[0] = p1;
+	tri.v[1] = p2;
+	tri.v[2] = p3;
+	tri.count = tri.bevel = 0;
+	/*FTESurf Patch 258 -- see the essay above BIH_TriangleBevel.  Only for a
 	  shaped trace: a point trace's Minkowski sum IS the prism, so the three
 	  in-plane planes above are already exact for it and these would be pure
 	  cost.  tr->shape is 0 for shape_ispoint, which is the same test the axial
 	  bevel block below uses. */
-	numplanes = 5;
-	if (tr->shape && pm_trisoup_bevels.ival)
-		numplanes += BIH_TriangleBevels(planes+numplanes, &planes[0], p1, p2, p3);
+	tri.bevels = tr->shape && pm_trisoup_bevels.ival;
 
 	nearfrac=0;
 	enterfrac = -1;
@@ -853,7 +977,7 @@ static void BIH_ClipToTriangle(struct bihtrace_s *fte_restrict tr, const struct 
 	getout = false;
 	startout = false;
 
-	for (i=0, plane = planes ; i<numplanes ; i++, plane++)	//FTESurf Patch 258: numplanes, not countof
+	while ((plane = BIH_TriangleNextPlane(&tri)))
 	{
 		calcdist(dist, plane)
 
@@ -889,6 +1013,8 @@ static void BIH_ClipToTriangle(struct bihtrace_s *fte_restrict tr, const struct 
 			if (f < leavefrac)
 				leavefrac = f;
 		}
+		if ((startout || boxout) && (enterfrac > leavefrac || enterfrac > boxleave || boxenter > leavefrac || enterfrac > tr->trace.truefraction))
+			return;	//Patch 2747
 	}
 
 	if (tr->shape)	//bevel the brush axially (to match the player's bbox), in case that wasn't already done
@@ -968,8 +1094,8 @@ static void BIH_ClipToTriangle(struct bihtrace_s *fte_restrict tr, const struct 
 
 			//FTESurf Patch 258: see the essay above this function.  u is always
 			//assigned by the test above, and is the bbox-plane index when it is
-			//in range; otherwise clipplane points into planes[].
-			bih_probe_plane = (u < countof(bboxplanes))?100+(int)u:(int)(clipplane-planes);
+			//in range; otherwise clipplane points into tri.planes[].
+			bih_probe_plane = (u < countof(bboxplanes))?100+(int)u:(int)(clipplane-tri.planes);
 			VectorCopy(clipplane->normal, bih_probe_norm);
 			VectorCopy(p1, bih_probe_tri[0]);
 			VectorCopy(p2, bih_probe_tri[1]);
@@ -997,9 +1123,7 @@ static void BIH_TestToTriangle(struct bihtrace_s *fte_restrict tr, const struct 
 {
 	int j;
 	float *p1, *p2, *p3;
-	vec3_t edge1, edge2, edge3;
-	mplane_t planes[5+9];	//FTESurf Patch 258: +9, and it MUST match BIH_ClipToTriangle
-	int numplanes;
+	bihtriplanes_t tri;	//FTESurf Patch 258: it MUST match BIH_ClipToTriangle
 	const mplane_t *plane;
 	vec3_t tmins, tmaxs;
 
@@ -1040,42 +1164,7 @@ static void BIH_TestToTriangle(struct bihtrace_s *fte_restrict tr, const struct 
 			return;
 	}
 
-	VectorSubtract(p1, p2, edge1);
-	VectorSubtract(p3, p2, edge2);
-	VectorSubtract(p1, p3, edge3);
-	CrossProduct(edge1, edge2, planes[0].normal);
-	VectorNormalize(planes[0].normal);
-	planes[0].dist = DotProduct(p1, planes[0].normal);
-	VectorNegate(planes[0].normal, planes[1].normal);
-	planes[1].dist = -planes[0].dist + 4;
-
-	//determine edges
-	//FIXME: use adjacency info
-	CrossProduct(edge1, planes[0].normal, planes[2].normal);
-	VectorNormalize(planes[2].normal);
-	planes[2].dist = DotProduct(p2, planes[2].normal);
-
-	CrossProduct(planes[0].normal, edge2, planes[3].normal);
-	VectorNormalize(planes[3].normal);
-	planes[3].dist = DotProduct(p3, planes[3].normal);
-
-	CrossProduct(planes[0].normal, edge3, planes[4].normal);
-	VectorNormalize(planes[4].normal);
-	planes[4].dist = DotProduct(p1, planes[4].normal);
-
-	//FTESurf Patch 258: in lockstep with BIH_ClipToTriangle, via the same builder.
-	numplanes = 5;
-	if (tr->shape && pm_trisoup_bevels.ival)
-		numplanes += BIH_TriangleBevels(planes+numplanes, &planes[0], p1, p2, p3);
-
-	for (i=0, plane = planes; i<numplanes ; i++, plane++)
-	{
-		calcdist(dist, plane)
-		d1 = DotProduct (tr->startpos, plane->normal) - dist;
-		if (d1 > 0)
-			return;
-	}
-
+	//FTESurf Patch 2747: before the triangle's own planes, which need normals; any plane in front is a no
 	if (tr->shape)	//bevel the brush axially (to match the player's bbox), in case that wasn't already done
 	for (i=0, plane = bboxplanes; i<countof(bboxplanes) ; i++, plane++)
 	{
@@ -1094,6 +1183,20 @@ static void BIH_TestToTriangle(struct bihtrace_s *fte_restrict tr, const struct 
 		}
 
 		// if completely in front of face, no intersection
+		if (d1 > 0)
+			return;
+	}
+
+	//FTESurf Patch 258: in lockstep with BIH_ClipToTriangle, via the same builder.
+	tri.v[0] = p1;
+	tri.v[1] = p2;
+	tri.v[2] = p3;
+	tri.count = tri.bevel = 0;
+	tri.bevels = tr->shape && pm_trisoup_bevels.ival;
+	while ((plane = BIH_TriangleNextPlane(&tri)))
+	{
+		calcdist(dist, plane)
+		d1 = DotProduct (tr->startpos, plane->normal) - dist;
 		if (d1 > 0)
 			return;
 	}

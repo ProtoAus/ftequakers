@@ -1,5 +1,165 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2747 — A player against triangles: planes made only when needed (engine common/com_bih.c)
+
+**Problem.** A sweep made all fourteen planes of each triangle near it, thirteen square roots, and only then tested the first. Pressed against a wall at bhop_canals' start the ramp fix's search runs, 27 sweeps a bump: 5 to 7 ms for each move, on the client and on the server. Frames of 40 to 69 ms for most of a second.
+
+**Change.** The box's own six planes are tested first; they need no root. The triangle's planes are made one at a time, in the old order, and the sweep leaves as soon as no later plane can change the answer. Same planes, same arithmetic, same tie-breaks.
+
+**Verified.** `tools/test_bih_triangle.py`, old code beside new, 40 million sweeps: no bit differs. `pm_dettest` on 28 maps and 38 recordings replayed with `pm_verify`, patch-2727 and this: all output equal. Held at that spot: 60 to 296 fps, worst frame 69 to 19 ms. What is left is the walk over the surfaces there.
+
+## Patch 2746 — Ramp wear is fetched once, not on every visit (client QC; engine client/pr_csqc.c)
+
+**Problem.** Online, every visit to a map fetched its ramp wear picture again (2.7 to 5.1 MB of text for a large one) though the same file was in the cache. The script unpacked it over hundreds of frames, hashed it twice and read the whole geometry file three times in single frames. Freezes in the first second of play: surf_monolith 69 and 26 ms, surf_666 67 and 28 ms; on a first visit 120 and 153 ms.
+
+**Change.** When the server's geometry file equals the cached one and the picture is whole on disk (its last PNG chunk is there), nothing more happens. New geometry with a known picture fetches no picture. One reader checks and keeps the file as it goes: all of it in `CSQC_WorldLoaded`, a few dozen lines a frame in play, and what was drawn stays until it is done. Base64 is decoded sixteen characters at a time through a table; one hash, the picture's own, in a frame of its own. `drawgetimagesize_async`, which the menu had, is in CSQC too, so the first draw does not wait for the PNG. Half a picture is no longer registered: the repaired one shows at once. `rampwear_download` still fetches everything.
+
+**Verified.** surf_monolith and surf_666 on a stand-in server on loopback, the first 9 s, worst frame: known map 69 and 67 ms to 4 and 8, first visit 120 and 153 to 12 and 20 (what is left is the hash of a 3.8 MB picture). Known map: one request, of the geometry, instead of two. Also: a picture cut short, geometry cut short on disk, new geometry with the same picture, and a bad file from the server, which is refused and the old one kept. Not verified: the real server.
+
+## Patch 2745 — The server script's first collection at map start (engine server/sv_init.c)
+
+**Problem.** The string collector's first run copies the whole script memory. The client's is done behind the loading card (Patch 1451); a local game's server did its own in the first seconds of play: 31 MB, 11 ms on bhop_canals.
+
+**Change.** `SV_SpawnServer` ends with `PrewarmGC` for the server's script. A dedicated server does it only when somebody is there; an empty one keeps the memory free until it is needed.
+
+**Verified.** See Patch 2731: the server script's first start in play now takes 0.6 to 2.6 ms, not 11 to 15.
+
+## Patch 2744 — Ramp wear's shader is prepared during loading (engine vk/vk_backend.c)
+
+**Problem.** Of everything drawn on 40 maps, one pipeline was still built in play with a cold driver cache: ramp wear's, 40 to 58 ms on the main thread when the first ramp with wear came into view, on 12 of the maps.
+
+**Change.** `VKBE_WarmRampWear` queues it with the other effects: the main view's, and the water views' on a map with water. Off when `r_rampwear` is 0.
+
+**Verified.** surf_monolith with an empty driver cache, first 6 s, twice: worst frame 49.7 and 48.1 ms to 2.8 and 3.1; the first-use line for `ftesurf_rampwear_v2` is gone. OpenGL has its own list and is unchanged.
+
+## Patch 2743 — Server traces skip empty cells of the area grid (engine server/world.c)
+
+**Problem.** `World_ClipToAllLinks` called the clip routine for each cell a trace's box covers, and nearly all are empty. `csqc_emptygrid`'s skip was for the client script's world only. 4.4% of a surf_tensor2 frame.
+
+**Change.** The same test for every world. Occupied cells are visited in the same order; an empty call did nothing. `csqc_emptygrid 0` turns it off in the client.
+
+**Verified.** With Patch 2736's lobby figures. `csqc_emptygrid` 0 and 1 give the same moves by construction; not traced side by side.
+
+## Patch 2742 — Models and textures share blocks of graphics memory (engine vk/vk_init.c, vk_backend.c)
+
+**Problem.** Every model made four driver allocations and every texture two. Each is a trip into the kernel of 0.2 ms or more, one after another on the main thread: 1.1 s of surf_affliction's load. The visible world's index buffer and decals paid it in play.
+
+**Change.** `VK_BlockAlloc`: 32 MB blocks for buffers, images and staging apart, with a first-fit list of free ranges that merge when given back. A request over a quarter of a block (half for staging), or one no block can be had for, gets its own allocation as before. One empty block of a kind is kept. `vk_memblocks 0` turns it off.
+
+**Verified.** surf_affliction, map command to playable, same build: 6.98 and 6.84 s off, 6.43 and 5.76 on. Models' main thread time 738 to 58 ms, texture uploads 269 to 89. `tools/test_vk_memblocks.py` makes and frees 300,000 pieces at random with failing allocations, under the address sanitizer: no overlap, all merged, all freed. Six map changes and a video restart in one run: memory follows the maps as before, no error, pictures alike. Not verified: an AMD or Intel card, the validation layers (not installed here).
+
+## Patch 2741 — A load waiting for a worker wakes when it is done (engine common.c, sys_linux_threads.c, sys_win_threads.c)
+
+**Problem.** Behind the menu's loading screen, `COM_WorkerPartialSync` slept 4 ms whatever happened, for nearly every model and texture of a map in turn.
+
+**Change.** `Sys_ConditionWaitMs`: it waits for a worker to post something, 4 ms at most so that the screen still moves. Monotonic clock on Linux, `SleepConditionVariableCS` or its stand-in on Windows.
+
+**Verified.** With that screen up, warm driver cache, map command to playable, before and with Patches 2737 to 2742: bhop_canals 10.1 and 10.0 s to 5.7 and 6.6, surf_affliction 9.0 to 5.6, surf_prosurf 5.8 to 3.3 twice. The screen keeps moving. The Windows half compiles; not run on Windows.
+
+## Patch 2740 — A texture's mip fade is looked up once a map (plugins/hl2/mat_vmt.c)
+
+**Problem.** Each material that uses a texture opened it to read its fade value. On surf_affliction one glass texture was unpacked 47 times, about 200 ms.
+
+**Change.** `VMT_MipFade` remembers the answers by name until the next map.
+
+**Verified.** With Patches 2737 to 2742; the same materials on 4 maps.
+
+## Patch 2739 — A map's packed files are unpacked while its light loads (engine common/fs_zip.c, gl/gl_model.c)
+
+**Problem.** The light of a large map is one LZMA stream: 175 MB, 1.9 s of one core on surf_affliction. The loader threads had nothing to do until it was done, and the textures and models then waited for their own unpacking.
+
+**Change.** `FSZIP_AheadStart`: the loader threads unpack the map's LZMA-packed .vtf, .vvd, .vtx, .phy and .vhv files of 32 KB and more, largest first, HDR textures last, 384 MB at most, a fortieth of the machine's memory if that is less. A read past a file's first 4 KB takes the finished buffer, waits for one in work, or calls off one not begun. What nobody read is freed when the map is up.
+
+**Verified.** Map command to playable, warm driver cache, before and with Patches 2737 to 2742: surf_affliction 8.7 to 6.1 s, bhop_canals 9.4 to 8.3 without the menu's loading screen; with it see Patch 2741. Peak memory: surf_affliction alone 2.0 to 2.4 GB, changing from surf_prosurf to it 2.9 to 3.5. Unpacked for nothing: 93 MB on surf_affliction (two HDR skies), 8 on surf_prosurf, 0.1 on bhop_canals.
+
+## Patch 2738 — Settings looked up by name find their last answer (engine common/cvar.c)
+
+**Problem.** Renderer, server and plugin code asks for settings by name every frame. Patch 1911 remembered the script's lookups only; the rest hashed the name each time.
+
+**Change.** Patch 1911's memo is in `Cvar_FindVar`: by the name's address, trusted only after an exact compare with the setting's own name, emptied when one is freed. `pr_cvarslots 0` turns it off.
+
+**Verified.** gdb on surf_tensor2: all per-frame lookups by name go through it. Gain not measured on its own.
+
+## Patch 2737 — Map light is unpacked and converted on several cores (engine common/com_bih.c, plugin.c; plugins/hl2/mod_vbsp.c)
+
+**Problem.** surf_affliction's 43 million light samples were unpacked, converted, and split into bump and sun parts on one core, 3.3 s, while the rest of the map waited.
+
+**Change.** The light lump is unpacked on a thread of its own (`FTESurfAsync/1`, NULL on an older engine) while the geometry loads. Conversion, bump basis and sun page run through `COM_ParallelFor`; faces that share samples stay in order on one thread.
+
+**Verified.** Conversion 1.4 to 0.3 s. Checksums of all light data are equal, old plugin and new, on surf_affliction, bhop_canals, surf_prosurf, ahop_coast, surf_demise, surf_nyx and surf_tensor2.
+
+## Patch 2736 — One walk over the entities a wake, not one a player (engine server/sv_ents.c, sv_send.c; server QC)
+
+**Problem.** Each player's update walked every entity for changed SendFlags: 5% of a lobby with nine players on surf_prosurf. `SV_TpEyeThink` asked three questions of every teleporter for every eye.
+
+**Change.** The flagged entities are gathered once and serve every client until script may have run again. The teleporter's box is tested before the questions.
+
+**Verified.** surf_prosurf, 8 bots and a player, server CPU a second with Patches 2728, 2735, 2743 and 2747, two pairs: 292 to 227 ms, 290 to 252; surf_utopia 102 and 105, no change.
+
+## Patch 2735 — Whether a node is visible, from its cluster range (plugins/hl2/mod_vbsp.c)
+
+**Problem.** An entity too large for its leaf list is tested by walking the map's tree. Patch 273 kept the last answers by buffer; a lobby asks for each player in turn from one buffer, so each dropped the last one's: 9% of the server on surf_prosurf.
+
+**Change.** Each node knows the first and last cluster under it and whether any between is missing. No bit of the run set: hidden; one set and no gap: visible; else its children are asked. `hl2_pvscache 0` walks the tree.
+
+**Verified.** 1.6 million questions on surf_prosurf and surf_tensor2 answered both ways: 0 differ.
+
+## Patch 2734 — Rounded boxes drawn by the engine (engine client/pr_menu.c, pr_csqc.c; shared QC)
+
+**Problem.** The rounded box behind panels, the replay bar and chat was a script loop: about 5% of the client script while watching a replay.
+
+**Change.** The builtin draws the same pieces. The script does it on an older engine.
+
+**Verified.** Watching a replay on two maps, 4 s each, `_sui_round_draw` and its helpers: 406 and 484 ms to 104 and 115. The plain HUD does not use it, so ordinary play gains nothing. Pictures alike.
+
+## Patch 2733 — Mouse trail, score and sprite scripts do less per frame (client QC)
+
+**Problem.** The mouse trail drew 120 strokes a frame for a line of twenty pixels. The run line's labels walked every distance bucket, the leaderboard every line of its cache three times, and the sprite list looked at 256 sprites a frame at any frame rate.
+
+**Change.** A trail sample is a pixel of movement or more. Up to 16 labels go into one sorted list. The leaderboard walks only when a line waits for something. The sprite list looks at 256 a frame up to 240 fps and at fewer above, down to 32: the same number a second.
+
+**Verified.** Pictures alike. Gain not measured on its own; the mouse trail's needs a moving mouse, which the runs do not have.
+
+## Patch 2732 — Emitters out of view cost no script (client QC)
+
+**Problem.** `Emit_Frame` handled every emitter of the map each frame: 1.9% of the client script.
+
+**Change.** `Emit_Cands` keeps a list of those in the view's PVS and within reach plus a margin. It is made again when the PVS answers, the drawing distance or the emitters change, or the eye has moved 64 units.
+
+**Verified.** `Emit_Frame` in 4 s of play: surf_despair 323 and 329 ms to 131, surf_monolith 139 and 150 to 40, surf_tensor2 59 and 52 to 18. Pictures alike but for the particles' own randomness.
+
+## Patch 2731 — The run line's memory is taken at load; two collector faults (client QC; engine qclib/initlib.c, common/pr_bgcmd.c)
+
+**Problem.** The first run on a map took the line's 69 MB in one frame of play, 28 ms, and the next collection copied the script's whole memory again (13 MB, 4 ms). So did a block given back: 31 MB, 11 to 15 ms, for bhop_canals' server. Freeing script memory could write four bytes into the start of the memory: the free list tested one block's next and wrote through another's. `memalloc` cleared everything twice.
+
+**Change.** `Line_Alloc` runs at load. A block added or given back since the last collection no longer voids its copy; only a freed block's range is copied. The memory is the same as before once a run has started. The free list tests the block it writes to. One clear.
+
+**Verified.** bhop_canals, worst frame of the first 6 s, with Patches 2745 and 2747: 34.7 and 35.0 ms to 5.4 and 7.3. `pr_gc_writewatch 2` over three maps: 36 snapshots, 0 bytes differ.
+
+## Patch 2730 — Trigger prediction looks only at triggers near the player (client QC)
+
+**Problem.** `TG_PredictMove` and `TG_ChainStart` tested every trigger of the map for every predicted command: 3.7% of the client script, more at a high ping, where 7 to 8 commands are predicted again each frame.
+
+**Change.** Four short lists: triggers whose box meets the last sweep's box and a margin of a quarter second's travel plus 512 units, those the client owns, those that set speed, and those the player is in. All ascending, so everything fires in the old order.
+
+**Verified.** Each short list against the full one: surf_helljumper 12,943 boxes, surf_sodacity 95,523, two walks 4,476: 0 differ. `TG_PredictMove` and `TG_ChainStart` in 4 s of play: surf_monolith 389 and 404 ms to 31, surf_tensor2 239 and 235 to 22, surf_despair 65 to 14.
+
+## Patch 2729 — One walk to tell whether a moving brush can be seen (engine gl/gl_alias.c)
+
+**Problem.** Whether a moving or turning brush is in view was asked by splitting its box into parts and looking each up, for every view, every frame. On surf_demise a fifth of the main thread.
+
+**Change.** The box is walked down the tree once and stops at the first leaf in the PVS. Splitting it into parts, as before, is left to boxes that stay where they are: a brush that moved had a new box every frame and was split again for every view.
+
+**Verified.** 677,873 questions answered both ways: 0 differ. surf_demise 481 and 478 to 571 and 585 fps with all of Patches 2728 to 2740; worst frame 36 to 7 ms.
+
+## Patch 2728 — Server and player info read through an index (engine common/common.c)
+
+**Problem.** This game's serverinfo has over 100 keys. Movement and script read several for each move and compared them one by one.
+
+**Change.** From 8 keys on, `infobuf_t` keeps a hash index. The functions that add or remove a key keep it; a read never writes.
+
+**Verified.** With Patch 2736's lobby figures.
+
 ## Patch 2727 — Save files kept gzipped (engine client common/pr_bgcmd.c, fs.c, client QC)
 
 **Problem.** Each save in a run stores the run so far as text, its line (`trail.txt`) and its camera (`run.view`): 14.8 MB for one late save on bhop_canals. One player's saves came to 2.0 GB, 1.7 of them these two files.

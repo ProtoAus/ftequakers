@@ -2017,6 +2017,15 @@ MSV_OpenUserDatabase();
 	Con_ClearNotify();
 #endif
 
+	if (svs.gametype == GT_PROGS && svprogfuncs->PrewarmGC)
+	{	//FTESurf Patch 2745: the first collection copies the whole VM (bhop_canals: 31 MB, 11 ms): here and not in the first run.
+		//An empty lobby server can leave it, and the memory, until it is needed.
+		for (i = 0; i < sv.allocated_client_slots && svs.clients[i].state < cs_connected; i++)
+			;
+		if (!isDedicated || i < sv.allocated_client_slots)
+			svprogfuncs->PrewarmGC(svprogfuncs);
+	}
+
 #ifdef __GLIBC__
 	if (isDedicated)
 		malloc_trim(0);

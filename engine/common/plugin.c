@@ -2818,6 +2818,12 @@ static void *QDECL PlugBI_GetEngineInterface(const char *interfacename, size_t s
 		if (structsize == sizeof(funcs))
 			return &funcs;
 	}
+	if (!strcmp(interfacename, plugasyncfuncs_name))	//FTESurf Patch 2737
+	{
+		static plugasyncfuncs_t funcs = {COM_AsyncStart, COM_AsyncFinish};
+		if (structsize == sizeof(funcs))
+			return &funcs;
+	}
 	if (!strcmp(interfacename, plugmapmaterials_name))	//FTESurf Patch 2341
 	{
 		static plugmapmaterials_t funcs = {FS_AutoMountMaterials};

@@ -420,7 +420,16 @@ extern struct vulkaninfo_s
 		VkDeviceSize gaps;
 		VkDeviceSize memoryoffset;
 		VkDeviceSize memorysize;
-	} *mempools;
+
+		//FTESurf Patch 2742: a shared block (VK_BlockAlloc), whose memory is given back to its free list
+		int block;		//VKBLOCK_*, 0 for the pools above
+		void *mapped;	//VKBLOCK_STAGING
+		struct vk_memrange_s
+		{
+			VkDeviceSize ofs, size;
+		} *freeranges;	//in order, never touching
+		size_t numfreeranges, maxfreeranges;
+	} *mempools, *memblocks;
 
 	struct descpool
 	{
@@ -647,6 +656,8 @@ char *VK_VKErrorToString(VkResult err);	//helper for converting vulkan error cod
 
 qboolean VK_AllocatePoolMemory(uint32_t pooltype, VkDeviceSize memsize, VkDeviceSize poolalignment, vk_poolmem_t *mem);
 void VK_ReleasePoolMemory(vk_poolmem_t *mem);
+enum {VKBLOCK_BUFFER=1, VKBLOCK_IMAGE, VKBLOCK_STAGING};
+qboolean VK_BlockAlloc(int block, uint32_t memtype, const VkMemoryRequirements *req, vk_poolmem_t *mem);	//FTESurf Patch 2742
 qboolean VK_AllocateImageMemory(VkImage image, qboolean dedicated, vk_poolmem_t *mem);	//dedicated should normally be TRUE for render targets
 qboolean VK_AllocateBindImageMemory(vk_image_t *image, qboolean dedicated);	//dedicated should normally be TRUE for render targets
 struct stagingbuf

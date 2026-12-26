@@ -972,6 +972,8 @@ typedef struct
 	} *keys;
 	size_t numkeys;
 	size_t totalsize;	//so we can limit userinfo abuse.
+	unsigned int *index;	//FTESurf Patch 2728: key names by hash, key number + 1 in each used slot. NULL while there are few keys.
+	unsigned int indexmask;	//slots - 1
 
 	void (*ChangeCB)(void *context, const char *key);	//usually calls InfoSync_Add on all the interested parties.
 	void *ChangeCTX;

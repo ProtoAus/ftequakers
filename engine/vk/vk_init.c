@@ -48,6 +48,7 @@ static cvar_t vk_source_autoexposure = CVARD("vk_source_autoexposure", "1", "Vul
 static cvar_t vk_acquire_refill = CVARD("vk_acquire_refill", "0", "NVIDIA Wayland immediate: experimental extra image poll after a missed prefetch. 0 off, 1 after a slow wait, 2 always try. The restart fix stays on.");
 static cvar_t vk_busywait						= CVARD ("vk_busywait",					"", "Force busy waiting until the GPU finishes doing its thing.");
 static cvar_t vk_waitfence						= CVARD ("vk_waitfence",				"", "Waits on fences, instead of semaphores. This is more likely to result in gpu stalls while the cpu waits.");
+static cvar_t vk_memblocks						= CVARD ("vk_memblocks",				"1", "Lets models and textures share blocks of graphics memory, so that loading one does not stall the game. 1 on, 0 off.");	//FTESurf Patch 2742
 static cvar_t vk_usememorypools					= CVARFD("vk_usememorypools",			"",	CVAR_VIDEOLATCH, "Allocates memory pools for sub allocations. Vulkan has a limit to the number of memory allocations allowed so this should always be enabled, however at this time FTE is unable to reclaim pool memory, and would require periodic vid_restarts to flush them.");
 static cvar_t vk_khr_get_memory_requirements2	= CVARFD("vk_khr_get_memory_requirements2", "", CVAR_VIDEOLATCH, "Enable extended memory info querires");
 static cvar_t vk_khr_dedicated_allocation		= CVARFD("vk_khr_dedicated_allocation",	"", CVAR_VIDEOLATCH, "Flag vulkan memory allocations as dedicated, where applicable.");
@@ -183,6 +184,7 @@ void VK_RegisterVulkanCvars(void)
 	Cvar_Register (&vk_busywait,				VKRENDEREROPTIONS);
 	Cvar_Register (&vk_waitfence,				VKRENDEREROPTIONS);
 	Cvar_Register (&vk_usememorypools,			VKRENDEREROPTIONS);
+	Cvar_Register (&vk_memblocks,				VKRENDEREROPTIONS);
 
 	Cvar_Register (&vk_khr_get_memory_requirements2,VKRENDEREROPTIONS);
 	Cvar_Register (&vk_khr_dedicated_allocation,	VKRENDEREROPTIONS);
@@ -1681,9 +1683,156 @@ qboolean VK_AllocatePoolMemory(uint32_t pooltype, VkDeviceSize memsize, VkDevice
 	p->memoryoffset += memsize;
 	return true;
 }
+/*FTESurf Patch 2742: every model made four driver allocations (its vertices, its indices and a staging copy of each) and every
+  texture two, and each is a trip into the kernel of 0.2 ms or more, one after another on the main thread: 1.1 s of
+  surf_affliction's load.  The visible world's index buffer and decals pay it in play.  These now share 32 MB blocks, with a
+  first-fit list of the free ranges, so what a map or a finished upload gives back is used again.  Buffers, images and
+  staging never share a block (bufferImageGranularity); a big request, or one a block can't be had for, still gets its own
+  allocation.  One empty block of a kind is kept.  Main thread only, as VK_FencedBegin.*/
+#define VKBLOCK_SIZE	((VkDeviceSize)32*1024*1024)
+static void VK_BlockFree(struct vk_mempool_s *p)
+{
+	struct vk_mempool_s **link;
+	for (link = &vk.memblocks; *link; link = &(*link)->next)
+		if (*link == p)
+		{
+			*link = p->next;
+			break;
+		}
+	if (p->mapped)
+		vkUnmapMemory(vk.device, p->memory);
+	vkFreeMemory(vk.device, p->memory, vkallocationcb);
+	Z_Free(p->freeranges);
+	Z_Free(p);
+}
+static qboolean VK_BlockTake(struct vk_mempool_s *p, VkDeviceSize size, VkDeviceSize align, VkDeviceSize *ofs)
+{
+	size_t i;
+	for (i = 0; i < p->numfreeranges; i++)
+	{
+		struct vk_memrange_s *r = &p->freeranges[i];
+		VkDeviceSize start = (r->ofs+align-1)&~(align-1), end = r->ofs+r->size, pre = start - r->ofs, post;
+		if (start + size > end)
+			continue;
+		post = end - (start+size);
+		*ofs = start;
+		if (pre && post)
+		{
+			if (p->numfreeranges == p->maxfreeranges)
+			{
+				Z_ReallocElements((void**)&p->freeranges, &p->maxfreeranges, p->maxfreeranges*2, sizeof(*p->freeranges));
+				r = &p->freeranges[i];
+			}
+			memmove(r+2, r+1, sizeof(*r)*(p->numfreeranges-(i+1)));
+			p->numfreeranges++;
+			r->size = pre;
+			r++;
+		}
+		if (post)
+		{
+			r->ofs = start+size;
+			r->size = post;
+		}
+		else if (pre)
+			r->size = pre;
+		else
+		{
+			p->numfreeranges--;
+			memmove(r, r+1, sizeof(*r)*(p->numfreeranges-i));
+		}
+		return true;
+	}
+	return false;
+}
+qboolean VK_BlockAlloc(int block, uint32_t memtype, const VkMemoryRequirements *req, vk_poolmem_t *mem)
+{
+	struct vk_mempool_s *p;
+	VkDeviceSize align = max(req->alignment, 256), size = (req->size+255)&~(VkDeviceSize)255, ofs;
+	if (!vk_memblocks.ival || memtype == ~0u || !req->size || size > VKBLOCK_SIZE/((block == VKBLOCK_STAGING)?2:4))
+		return false;
+	for (p = vk.memblocks; p; p = p->next)
+		if (p->block == block && p->memtype == memtype && VK_BlockTake(p, size, align, &ofs))
+			break;
+	if (!p)
+	{
+		VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+		VkDeviceMemory memory;
+		void *mapped = NULL;
+		ai.allocationSize = VKBLOCK_SIZE;
+		ai.memoryTypeIndex = memtype;
+		if (vkAllocateMemory(vk.device, &ai, vkallocationcb, &memory) != VK_SUCCESS)
+			return false;
+		if (block == VKBLOCK_STAGING && vkMapMemory(vk.device, memory, 0, VKBLOCK_SIZE, 0, &mapped) != VK_SUCCESS)
+		{
+			vkFreeMemory(vk.device, memory, vkallocationcb);
+			return false;
+		}
+		DebugSetName(VK_OBJECT_TYPE_DEVICE_MEMORY, (uint64_t)memory, "VK_BlockAlloc");
+		p = Z_Malloc(sizeof(*p));
+		p->block = block;
+		p->memtype = memtype;
+		p->memory = memory;
+		p->memorysize = VKBLOCK_SIZE;
+		p->mapped = mapped;
+		Z_ReallocElements((void**)&p->freeranges, &p->maxfreeranges, 32, sizeof(*p->freeranges));
+		p->numfreeranges = 1;
+		p->freeranges[0].ofs = 0;
+		p->freeranges[0].size = VKBLOCK_SIZE;
+		p->next = vk.memblocks;
+		vk.memblocks = p;
+		VK_BlockTake(p, size, align, &ofs);
+	}
+	mem->pool = p;
+	mem->memory = p->memory;
+	mem->offset = ofs;
+	mem->size = size;
+	return true;
+}
+static void VK_BlockRelease(vk_poolmem_t *mem)
+{
+	struct vk_mempool_s *p = mem->pool, *o;
+	struct vk_memrange_s *r;
+	size_t i;
+	for (i = 0; i < p->numfreeranges && p->freeranges[i].ofs < mem->offset; i++)
+		;
+	if (i && p->freeranges[i-1].ofs+p->freeranges[i-1].size == mem->offset)
+	{
+		r = &p->freeranges[--i];
+		r->size += mem->size;
+	}
+	else
+	{
+		if (p->numfreeranges == p->maxfreeranges)
+			Z_ReallocElements((void**)&p->freeranges, &p->maxfreeranges, p->maxfreeranges*2, sizeof(*p->freeranges));
+		r = &p->freeranges[i];
+		memmove(r+1, r, sizeof(*r)*(p->numfreeranges-i));
+		p->numfreeranges++;
+		r->ofs = mem->offset;
+		r->size = mem->size;
+	}
+	if (i+1 < p->numfreeranges && r->ofs+r->size == r[1].ofs)
+	{
+		r->size += r[1].size;
+		p->numfreeranges--;
+		memmove(r+1, r+2, sizeof(*r)*(p->numfreeranges-(i+1)));
+	}
+	if (p->freeranges[0].size == p->memorysize)
+		for (o = vk.memblocks; o; o = o->next)
+			if (o != p && o->block == p->block && o->memtype == p->memtype && o->numfreeranges && o->freeranges[0].size == o->memorysize)
+			{
+				VK_BlockFree(p);
+				break;
+			}
+}
 void VK_ReleasePoolMemory(vk_poolmem_t *mem)
 {
-	if (mem->pool)
+	if (mem->pool && mem->pool->block)
+	{
+		VK_BlockRelease(mem);
+		mem->pool = NULL;
+		mem->memory = VK_NULL_HANDLE;
+	}
+	else if (mem->pool)
 	{
 		//FIXME: track power-of-two holes?
 		mem->pool->gaps += mem->size;
@@ -1724,7 +1873,8 @@ qboolean VK_AllocateImageMemory(VkImage image, qboolean dedicated, vk_poolmem_t 
 	if (pooltype == ~0)
 		pooltype = vk_find_memory_require(mem_reqs2.memoryRequirements.memoryTypeBits, 0);
 
-	if (!dedicated && VK_AllocatePoolMemory(pooltype, mem_reqs2.memoryRequirements.size, mem_reqs2.memoryRequirements.alignment, mem))
+	if (!dedicated && (VK_BlockAlloc(VKBLOCK_IMAGE, pooltype, &mem_reqs2.memoryRequirements, mem) ||
+		VK_AllocatePoolMemory(pooltype, mem_reqs2.memoryRequirements.size, mem_reqs2.memoryRequirements.alignment, mem)))
 		return true;	//got a shared allocation.
 	else
 	{	//make it dedicated one way or another.
@@ -2312,6 +2462,7 @@ struct texturestage
 	VkDeviceMemory memory;
 	VkDeviceSize capacity;
 	void *mapped;
+	vk_poolmem_t block;	//FTESurf Patch 2742: or in here (memory is then its)
 };
 struct stagepool
 {
@@ -2339,7 +2490,10 @@ static void VK_FreeTextureStage(struct texturestage *s)
 	if (s->mapped)
 		vkUnmapMemory(vk.device, s->memory);
 	vkDestroyBuffer(vk.device, s->buffer, vkallocationcb);
-	vkFreeMemory(vk.device, s->memory, vkallocationcb);
+	if (s->block.pool)
+		VK_ReleasePoolMemory(&s->block);
+	else
+		vkFreeMemory(vk.device, s->memory, vkallocationcb);
 }
 
 static void VK_TextureLoaded(void *ctx)
@@ -2401,6 +2555,20 @@ static qboolean VK_TextureStage(struct texturestage *s, const VkBufferCreateInfo
 	alloc.allocationSize = req.size;
 	alloc.memoryTypeIndex = vk_find_memory_try(req.memoryTypeBits,
 		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+	s->block.pool = NULL;
+	if (!reuse && VK_BlockAlloc(VKBLOCK_STAGING, alloc.memoryTypeIndex, &req, &s->block))
+	{
+		s->memory = s->block.memory;
+		s->mapped = NULL;
+		s->capacity = bci->size;
+		if (vkBindBufferMemory(vk.device, s->buffer, s->memory, s->block.offset) != VK_SUCCESS)
+		{
+			VK_FreeTextureStage(s);
+			return false;
+		}
+		*data = (char*)s->block.pool->mapped + s->block.offset;
+		return true;
+	}
 	if (alloc.memoryTypeIndex == ~0u || vkAllocateMemory(vk.device, &alloc, vkallocationcb, &s->memory) != VK_SUCCESS)
 	{
 		vkDestroyBuffer(vk.device, s->buffer, vkallocationcb);
@@ -2760,7 +2928,7 @@ qboolean VK_LoadTextureMips (texid_t tex, const struct pendingtextureinfo *mips)
 		vkCmdCopyBufferToImage(vkloadcmd, fence->stage.buffer, target.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
 		bci.size += bytes;
 	}
-	if (!fence->stage.mapped)
+	if (!fence->stage.mapped && !fence->stage.block.pool)
 		vkUnmapMemory(vk.device, fence->stage.memory);
 
 	//layouts are annoying. and weird.
@@ -8593,6 +8761,8 @@ void VK_Shutdown(void)
 		vk.mempools = vk.mempools->next;
 		Z_Free(l);
 	}
+	while (vk.memblocks)
+		VK_BlockFree(vk.memblocks);
 
 	if (vk.device)
 		vkDestroyDevice(vk.device, vkallocationcb);
