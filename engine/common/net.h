@@ -320,6 +320,14 @@ typedef struct
 	int			reliable_start;
 	qbyte		reliable_buf[MAX_OVERALLMSGLEN];	// unacked reliable message
 
+	/*FTESurf Patch 2788: where a reliable message of several packets may be cut (a new svc begins there): the ones being
+	  written and those of reliable_buf. One that got lost goes again with half as many parts, see Netchan_ReliablePart*/
+#define NETCHAN_MAXCUTS 48
+	unsigned short	message_cut[NETCHAN_MAXCUTS], reliable_cut[NETCHAN_MAXCUTS];
+	int			message_cuts, reliable_cuts;
+	int			reliable_sent;		//what the reliable under way holds of reliable_buf. 0: the rest goes with the next packet
+	int			reliable_window;	//parts that may go at once, 0: all
+
 // time and size data to calculate bandwidth
 //	int			outgoing_size[MAX_LATENT];
 //	double		outgoing_time[MAX_LATENT];
@@ -337,6 +345,7 @@ void Net_Master_Init(void);
 
 void Netchan_Init (void);
 size_t Netchan_GetMaxUnreliable(netchan_t *chan);
+void Netchan_MessageCut (netchan_t *chan, int next);
 int Netchan_Transmit (netchan_t *chan, int length, qbyte *data, int rate);
 void Netchan_OutOfBand (unsigned int ncflags, netadr_t *adr, int length, const qbyte *data);
 void VARGS Netchan_OutOfBandPrint (unsigned int ncflags, netadr_t *adr, char *format, ...) LIKEPRINTF(3);

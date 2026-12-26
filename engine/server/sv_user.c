@@ -1924,7 +1924,8 @@ void SVQW_Modellist_f (void)
   it: a round trip each, and up to 80 ms more, as a client that is loading answers 12.5 times a second. Each held some 720
   bytes, so surf_trick_xmasjungle's 25 KB took 35 of them: 4.4 seconds of every join and map change at 100 ms ping, 7.8 at
   200. A client that can put a split packet together again (NCF_FRAGABLE) gets as much at once as a new TCP connection
-  would. From its spawn on a message is one packet again: what is lost with a part of it is all of it.*/
+  would. From its spawn on a message is one packet again: what is lost with a part of it is all of it.
+  Patch 2788: until then one that did not arrive goes again in smaller parts (Netchan_MessageCut).*/
 #define SIGNON_PACKETS 10
 static void SV_SignonMessageSize(client_t *client)
 {
@@ -1945,7 +1946,7 @@ static void SV_SignonMessageSize(client_t *client)
 	}
 }
 
-void SV_SendClientPrespawnInfo(client_t *client)
+static void SV_WriteClientPrespawnInfo(client_t *client, int maxsize)
 {
 	qboolean started;
 	int i;
@@ -1953,29 +1954,8 @@ void SV_SendClientPrespawnInfo(client_t *client)
 	staticsound_state_t *sound;
 	edict_t *ent;
 	svcustomtents_t *ctent;
-	int maxsize;
 	//much of this function is written to fill packets enough to overflow them (assuming max packet sizes are large enough), but some bits are lazy and just backbuffer as needed.
 	//FIXME: have per-stage indicies, to allow returning to a previous stage when new precaches or whatever get added
-
-	SV_SignonMessageSize(client);
-
-	if (client->num_backbuf || client->prespawn_stage == PRESPAWN_COMPLETED)
-	{
-		//don't spam too much.
-		return;
-	}
-
-	//just because we CAN generate huge messages doesn't mean that we should.
-	//try to keep packets within reasonable sizes so that we don't trigger insane burst+packetloss on map changes.
-	maxsize = client->netchan.message.maxsize/2;
-	if (client->netchan.mtu_cur && maxsize > client->netchan.mtu_cur-200)
-	{
-		maxsize = client->netchan.mtu_cur-200;
-		if (maxsize < 500)
-			maxsize = 500;
-	}
-	if (client->signonmsgsize)
-		maxsize = client->netchan.message.maxsize - MAX_QWMSGLEN;	//room for what one step below writes
 
 	if (client->prespawn_stage == PRESPAWN_PROTOCOLSWITCH)
 	{
@@ -2766,6 +2746,42 @@ void SV_SendClientPrespawnInfo(client_t *client)
 			}
 		}
 	}
+}
+
+void SV_SendClientPrespawnInfo(client_t *client)
+{
+	sizebuf_t *msg = &client->netchan.message;
+	int maxsize, limit, was;
+
+	SV_SignonMessageSize(client);
+
+	if (client->num_backbuf || client->prespawn_stage == PRESPAWN_COMPLETED)
+	{
+		//don't spam too much.
+		return;
+	}
+
+	//just because we CAN generate huge messages doesn't mean that we should.
+	//try to keep packets within reasonable sizes so that we don't trigger insane burst+packetloss on map changes.
+	maxsize = (client->signonmsgsize?client->signonmsgsize:msg->maxsize)/2;
+	if (client->netchan.mtu_cur && maxsize > client->netchan.mtu_cur-200)
+	{
+		maxsize = client->netchan.mtu_cur-200;
+		if (maxsize < 500)
+			maxsize = 500;
+	}
+	if (!client->signonmsgsize)
+	{
+		SV_WriteClientPrespawnInfo(client, maxsize);
+		return;
+	}
+	limit = msg->maxsize - MAX_QWMSGLEN;	//room for what one step writes past its size
+	do
+	{	//as many of those as the message holds
+		was = msg->cursize;
+		Netchan_MessageCut(&client->netchan, maxsize);
+		SV_WriteClientPrespawnInfo(client, was + maxsize);
+	} while (msg->cursize > was && msg->cursize < limit && !client->num_backbuf && client->prespawn_stage != PRESPAWN_COMPLETED);
 }
 
 /*

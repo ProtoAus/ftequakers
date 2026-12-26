@@ -106,6 +106,14 @@
 
 **Verified.** ARM starts of the live server files with the new cfgs over them: courtyard in both modes, greatriver and a race map clean. Live since 26 Dec 12:03Z: only #11 and #12 restarted, both list three maps, the public download is the same file. The map has 16 spawns a side, so each side starts at its own. Its one weapon is an AWP: Battle Surf puts one stick there and no loose baseballs (P2537/P2538). Not checked: a round played on it, whether the sides are fair. The other ten lobbies read the new lobby_battle_maps at their next restart.
 
+## Patch 2788 — A sign-on message that did not arrive goes again in parts (engine common/net_chan.c, net.h, server/sv_user.c, sv_nchan.c, sv_send.c)
+
+**Problem.** Patch 2786 let a message of the sign-on hold ten packets. The netchan puts a split packet together only if all its parts come in the order they were sent, and it sends the same again until that happens. On a path that swaps packets of one burst (1 ms of random delay does) ten parts never come in order: players loaded surf_prosurf and never entered the game. Found by the performance session before any lobby had it.
+
+**Change.** The server notes in the message where a new command begins, a packet's worth apart. A message is sent again only when the client has acknowledged a later packet without it, so it can never take the lost one any more, and what goes under that number may be less: half as many parts, down to one packet, which is what each message was before Patch 2786. The rest is the next message, and every one that arrives lets one part more go at once. Nothing is noted outside the sign-on, and a client sees messages as before.
+
+**Verified.** surf_prosurf, stand-in client to the NanoPi at 90 ms: 0.40 s as with Patch 2786, before that 3.65. With 1 ms of random delay per packet: before Patch 2786 3.7 s, with it never, now 4.5; with 5 and 20 ms 4.3 and 4.8. 12% loss at 100 ms: 4.7 s before, now 2.5. What arrived is the same byte for byte in 24 joins that went in parts. A server with 31 players: 0.32 s, and 2.2 on the path that swaps packets. The released 0.2.13 client over that path: in after 8.6 and 10.7 s before Patch 2786, never with it, 7.9 and 9.6 now. The performance session's test, one drawing and eight other clients: nine of nine, twice.
+
 ## Patch 2787 — The lobby's client script arrives packed (engine client/cl_parse.c, common/fs_zip.c, fs.h, server/sv_init.c, sv_user.c, server.h)
 
 **Problem.** After every update of the lobbies' scripts each player fetches their `csprogs.dat` once, 8.2 MB in 1 KB pieces over the game connection. At 100 ms ping that kept the released client out of the game for 13 to 14 seconds: the pieces are asked for faster only as they arrive, starting at 30 a second, and the server sends no more than 1 MB a second (`sv_maxdrate`).

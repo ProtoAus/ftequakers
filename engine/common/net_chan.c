@@ -445,7 +445,7 @@ size_t Netchan_GetMaxUnreliable(netchan_t *chan)
 		&& chan->incoming_reliable_acknowledged != chan->reliable_sequence)
 	{	//we want to send a reliable...
 		if (chan->reliable_length)	//one will be resent
-			return chan->mtu_cur - chan->reliable_length;
+			return chan->mtu_cur - (chan->reliable_sent?chan->reliable_sent:chan->reliable_length);
 		if (chan->message.cursize)	//a new one will go out
 			return chan->mtu_cur - chan->message.cursize;
 	}
@@ -781,6 +781,25 @@ enum nqnc_packettype_e NQNetChan_Process(netchan_t *chan)
 }
 #endif
 
+/*FTESurf Patch 2788: a command of up to next bytes begins at the end of the message: one packet's worth from the last such
+  place at the latest is where it may be cut. A split packet arrives only if every part of it does, in the order sent:
+  on a path that swaps packets ten parts never do. The messages of the sign-on are that long (Patch 2786).*/
+void Netchan_MessageCut (netchan_t *chan, int next)
+{
+	int last = chan->message_cuts?chan->message_cut[chan->message_cuts-1]:0;
+	if (last > chan->message.cursize)
+		last = chan->message_cuts = 0;	//it was cleared
+	if (chan->message.cursize > last && chan->message.cursize-last + next > chan->mtu_cur-200 && chan->message_cuts < countof(chan->message_cut))
+		chan->message_cut[chan->message_cuts++] = chan->message.cursize;
+}
+//how much of reliable_buf goes in the next packet
+static int Netchan_ReliablePart (netchan_t *chan)
+{
+	if (!chan->reliable_window || chan->reliable_window > chan->reliable_cuts || NET_AddrIsReliable(&chan->remote_address))
+		return chan->reliable_length;
+	return chan->reliable_cut[chan->reliable_window-1];
+}
+
 /*
 ===============
 Netchan_Transmit
@@ -932,7 +951,17 @@ int Netchan_Transmit (netchan_t *chan, int length, qbyte *data, int rate)
 
 	if (chan->incoming_acknowledged > chan->last_reliable_sequence
 	&& chan->incoming_reliable_acknowledged != chan->reliable_sequence)
+	{
 		send_reliable = true;	//they acked a later packet without acking the reliable...
+		if (chan->reliable_cuts && chan->reliable_window != 1)
+		{	//FTESurf Patch 2788: ...and can never take it any more, so what goes under this number now may be less.
+			i = chan->reliable_cuts+1;
+			if (chan->reliable_window)
+				i = min(i, chan->reliable_window);
+			chan->reliable_window = max(1, i/2);
+			chan->reliable_sent = Netchan_ReliablePart(chan);
+		}
+	}
 
 // if the reliable transmit buffer is empty, copy the current message out
 	if (!chan->reliable_length && chan->message.cursize)
@@ -940,6 +969,14 @@ int Netchan_Transmit (netchan_t *chan, int length, qbyte *data, int rate)
 		memcpy (chan->reliable_buf, chan->message_buf, chan->message.cursize);
 		chan->reliable_length = chan->message.cursize;
 		chan->message.cursize = 0;
+		memcpy (chan->reliable_cut, chan->message_cut, sizeof(chan->reliable_cut));
+		chan->reliable_cuts = chan->message_cuts;
+		chan->message_cuts = 0;
+		chan->reliable_sent = 0;
+	}
+	if (chan->reliable_length && !chan->reliable_sent)
+	{	//a new one, or the rest of one that went in parts
+		chan->reliable_sent = Netchan_ReliablePart(chan);
 		chan->reliable_sequence ^= 1;
 		send_reliable = true;
 
@@ -1016,18 +1053,18 @@ int Netchan_Transmit (netchan_t *chan, int length, qbyte *data, int rate)
 // copy the reliable message to the packet first
 	if (send_reliable)
 	{
-		if (send.maxsize - send.cursize < chan->reliable_length)
+		if (send.maxsize - send.cursize < chan->reliable_sent)
 		{
 			if (!chan->fatal_error)
 			{
 				chan->fatal_error = true;
 				Con_TPrintf ("%s: Path MTU is lower than %u\n"
-					, NET_AdrToString (remote_adr, sizeof(remote_adr), &chan->remote_address), chan->reliable_length);
+					, NET_AdrToString (remote_adr, sizeof(remote_adr), &chan->remote_address), chan->reliable_sent);
 			}
 			chan->outgoing_sequence--;
 			return 0;
 		}
-		SZ_Write (&send, chan->reliable_buf, chan->reliable_length);
+		SZ_Write (&send, chan->reliable_buf, chan->reliable_sent);
 		chan->last_reliable_sequence = chan->outgoing_sequence;
 
 		if (chan->mtu_resends > 5)
@@ -1463,8 +1500,24 @@ qboolean Netchan_Process (netchan_t *chan)
 // if the current outgoing reliable message has been acknowledged
 // clear the buffer to make way for the next
 //
-	if (reliable_ack == (unsigned)chan->reliable_sequence)
-		chan->reliable_length = 0;	// it has been received
+	if (reliable_ack == (unsigned)chan->reliable_sequence && (chan->reliable_sent || !chan->reliable_length))
+	{	// it has been received
+		if (chan->reliable_window && chan->reliable_cuts >= chan->reliable_window)
+			chan->reliable_window++;
+		if (chan->reliable_sent < chan->reliable_length)
+		{	//FTESurf Patch 2788: a part of it has. What is left is the next one.
+			int i, cuts = 0;
+			for (i = 0; i < chan->reliable_cuts; i++)
+				if (chan->reliable_cut[i] > chan->reliable_sent)
+					chan->reliable_cut[cuts++] = chan->reliable_cut[i] - chan->reliable_sent;
+			chan->reliable_cuts = cuts;
+			chan->reliable_length -= chan->reliable_sent;
+			memmove(chan->reliable_buf, chan->reliable_buf + chan->reliable_sent, chan->reliable_length);
+		}
+		else
+			chan->reliable_length = chan->reliable_cuts = 0;
+		chan->reliable_sent = 0;
+	}
 
 //
 // if this message contains a reliable message, bump incoming_reliable_sequence 
