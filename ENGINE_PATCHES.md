@@ -18,6 +18,70 @@
 
 **Verified.** In game against a server with the full packs (5,435 tricks), OpenGL and Vulkan, 1920x1080 and 1280x720: triggers and labels through walls from the start, mid-route and after a failure; search, tier jumps, scrollbar, wheel, favourites, `!tricks fish` and `!tricks t5`; three retries within 14 u of each other, about 100 u before the edge, facing the same way; a server without a pack. No run was played through by a person.
 
+## Patch 2798 — Battle/Bomb Surf: how long a frame took after a blast (client QC)
+
+**Problem.** Two players, 27 Dec: "i lag every time i get blown up", "my game freezes, you can see it on replays".
+
+**Change.** The first knockout of a map was also the first time the engine drew the knockout inset's kind of render target and somebody's glow, and it built the shaders for both in that frame. Both are drawn once as the map starts: the map from above into a 64-pixel target (`Battle_WarmInset`), and your own body in black through the glow pass (`Battle_WarmGlow`). `battle_hitchlog <ms>` prints every frame longer than that, with the time since the last blast and knockout.
+
+**Verified.** Before (fecbacb2) and after, the longest frame of a first knockout. Vulkan on a first visit to a map, one client: 907 ms at the blast and 80 ms after it; now none over 25 ms on Greatriver and one frame of 45 to 52 ms at the first blast on surf_courtyard (three runs, cause not found); the map's start has one frame of 1.6 s instead (50 ms once the pipelines are stored). OpenGL: 50 to 55 ms, now 18 to 20.
+
+## Patch 2797 — Battle/Bomb Surf: everyone's trail and glow, and hits you hear across the map (client QC)
+
+**Problem.** Lex, 27 Dec: "add trails and glows to everyone in both surf modes, sort of like the Ice Aura ... the trail length and brightness is the same"; "make a volume floor for players or the bomb getting whacked, I want a distance whack to fade into a bassy hit you can hear from the other side of the planet".
+
+**Change.** `Battle_GlowInk(slot0)`: the player's colour in a free for all (lightened if dark), the side's in Red v Blue, where the bodies wear the side's colour (Patch 2529). Bodies feed `PTrail_Feed` with it and `BTL_TRAIL_LIFE`; the aura pass (`Inv_GlowPass`) runs once for all and `Inv_GlowDisc` colours it per body, with an additive halo from 448 to 1,152 units and beyond, or where the pass cannot run. The trails are 16 units wide and soft at the edge there (`ftesurf/ptrail_battle`; 4 units elsewhere): the thin line could not be seen on surf_courtyard's snow. `cl_battle_glow 0`: off. `Battle_FarHit(at, kind)`: a knockout, a bomb hit or a blast also plays at the ear, from its direction, silent within 350 units and in full from 1,500: the ball's catch at half speed (88% of it below 150 Hz) with a little of the impact. `cl_battle_farhits`: its loudness.
+
+**Verified.** Screenshots, OpenGL and Vulkan: glows from 350 to 1,400 units and the ribbons on snow show. Two bots in view, glow and trails on against off: 0.25 to 0.4 ms a frame on the test PC. A knockout 670 units away played its far hit at 0.28 of full, one at 3,345 in full.
+
+## Patch 2796 — Battle/Bomb Surf: free for all, by vote (server and client QC)
+
+**Problem.** Lex, 27 Dec: "make the battlesurf/bombsurf to be able to vote for FFA or TDM, we would need a new scoreboard designed for FFA and a top bar that supports it, and votes to support it".
+
+**Change.** `BTL_FFA` is one side whose members are each other's foes (`Battle_Foe`); `battle_ffa` is the lobby's own mode, `battle_ffa_voted` the players', until the lobby empties. `VOTE_MODE`: `!ffa`, `!tdm`, the board's button; more votes for than against within 15 s (typing it again or the number keys is a vote), at once for one alone, also in a lobby with one map; taken up between rounds (`Battle_ModeTurn`: scores start over, sides are dealt 1 2 2 1 by what they won). The round goes to the last one standing, at the clock's end to the most knockouts this round, else a draw. Bomb Surf: the bomb hunts everybody but who hit it last; your own hit again is the super hit. Serverinfo `battle` gains token 18, userinfo `*bw` the rounds won. The board is one list (two columns from 13 players) by rounds won, then knockouts, each row and picture in the player's colour.
+
+**Verified.** Two clients: `!ffa` opened the vote, the other's typed `!ffa` counted, 2 to 0, and the next round was a free for all with its board and bar and a winner; the same with one map in the lobby's list (it was refused there at first).
+
+## Patch 2795 — Battle/Bomb Surf: the top bar says who has the bomb (server and client QC)
+
+**Problem.** Lex, 27 Dec: "remove the text for the player is serving and put the indicator for who is serving in the top bar where the avatars are, and who it's tracking or who hit it, and who's holding it. I don't want text on the screen if I can help it."
+
+**Change.** The centre lines about serving, blowing up, being out and dizzy are gone, and the chat's "you have the bomb" and "dizzy!". `Battle_BombMark`: a yellow frame, a bomb and its draining time under the holder's picture; a red frame and crosshair under whoever it is after; a bat under whoever hit it last. The countdown, GO! and the winner's band stay.
+
+**Verified.** Screenshots with bots, both modes: serving, held, hunted and last hit show under the pictures; no centre line but the countdown, GO! and the winner's band.
+
+## Patch 2794 — Battle/Bomb Surf: the bat hits whoever is in front of you (server and client QC)
+
+**Problem.** Lex, 27 Dec: "audit the bat ... players do often have 300ping ... if you hit it on your screen, I would prefer if you get the hit. And even for me with 20ping traveling at high speed trying to swing at people is very difficult." A swing met a body only from 0.18 s after the click, for 0.14 s, on a 4-unit shaft that sweeps past; two players closing at 2,000 u/s are past each other by then. The hitbox drawn was the server's, a round trip old, so it trailed a surfer.
+
+**Change.** The swing is 0.65 s (0.72), its contact from 0.11 s. Battle Surf: from 0.05 to 0.29 s after the click whoever is within 75 degrees of where you look and within 88 units of your chest (stick 122, lance 190, up to 50 more when closing fast) is hit, the nearest first, not through a wall (`Stick_InFront`, both sides). The client tests it every frame, and the way since the last one, against the bodies it draws and plays the crack at once; the server tests each target where that screen drew it (Patch 2501's reports, taken up to 0.29 s after the click) and reaches 18 to 42 units further for a real client. Bodies had no speed on a player's client (only a spectator is sent one): `pb_mvel` takes it from their samples; the bomb's shown path leads with it too. Bomb Surf: reach 115 (100), the client's own hit plays its crack when shown, and the server takes it from 20 to 80 units further and 25 ms later. `hud_hitboxes` draws your zone on you, live. A bomb of your own that comes back at you (warm-up) was drawn a round trip ahead of the clock its next hit is judged on; the lead now runs out on its way back (`Bomb_PredNet`). The sv_cheats test: `battle flyby <speed> <side> <passes>` with `stick_test_swing <error s>`.
+
+**Verified.** `battle flyby` past the player at a set speed, clicks up to 0.05 s early or late; before = fecbacb2, clicking for its own swing. 2,000 u/s, hits of clicks: 20 ms 24 of 24 (before 0 of 24), 150 ms 22 of 22 (0 of 24), 300 ms 22 of 22 (0 of 24); each hit was also shown at once. About 950 u/s, 20 ms: 14 of 14 (5 of 14). 3,500 u/s: 15 of 15 at 20 ms, 22 of 24 at 60, 24 of 24 at 300. Bomb pitches: 6 of 6 at 20, 150 and 300 ms, none shown and refused (before, at 300 ms: 8 shown, 4 given).
+
+## Patch 2793 — Battle Surf: pickups, falls, dizzy view, dropped sticks (server and client QC, lobby cfg)
+
+**Problem.** Lex, 27 Dec: baseballs "90 units tall and 64 wide on the resting floor", glowing; a knocked-out player's stick "presents, but you don't get anything, also the player ragdolls with the stick"; "turn off the fall damage dizzy"; the toss "slightly easier"; "the baseball bat doesn't stay in your hands when you're dizzy".
+
+**Change.** `Battle_InPick`: the body's box against one 64 wide and 90 tall on the floor, both sides. `Battle_BallGlow`: two discs of light a ball. Sticks can be taken after a round too, and `RM_LooseThrow` throws none in Battle Surf: the pickup is the stick. `battle_falldizzy` 0. `BTL_WINDOW` 29 (22): 0.23 s of the fall for 0.17. The dizzy view turns the camera before the weapon is placed (`Battle_View` before `WP_Frame`).
+
+**Verified.** Server log and screenshots: a bot's stick dropped where it was knocked out, a second bot took it, was knocked out, and the player took it from there; no body kept a second one. Hit by a ball, the bat stays in both hands through the dizzy view. Bots pick balls up from the larger box.
+
+## Patch 2792 — Bomb Surf: the trail is no longer drawn over the bomb (client QC)
+
+**Problem.** Lex, 27 Dec: "the bomb/player trail always rendered in front of the bomb during bomb surf". The bomb's polygons wrote no depth and the trails are sorted after them.
+
+**Change.** Its solid parts use a `fill_opaque` shader, and trail points between the eye and the bomb fade (`Bomb_Veil`).
+
+**Verified.** Screenshots of a bomb coming at the player and flying away, OpenGL and Vulkan: the bomb is solid and in front of its trail in all of them.
+
+## Patch 2791 — Bomb Surf: the bomb gains speed in the air (server and client QC, lobby cfg)
+
+**Problem.** Lex, 27 Dec: "you can run away from the bomb forever at lower hit speeds, make it so if it's following the player for a bit it starts to speed up". I_NASCAR_I: "don't make the end result speed just become the next speed".
+
+**Change.** `Bomb_AirSpeed`: after `bomb_chasewait` (1 s) in the air it gains `bomb_chase` (110 u/s) a second, each second, on top of `bomb_creep`, up to 1.25 of `bomb_maxspeed`. The next hit multiplies the last hit's speed only: nothing the air added stays (the creep did, until now). Both sides fly it.
+
+**Verified.** Server and client, OpenGL, 40 ms: a bomb sent at 400 u/s did 834 when it was hit, and the hit sent it off at 480 (400 x 1.2). One sent at 60 u/s did 267, 375, 522 and 688 half a second apart and caught its player.
+
 ## Patch 2790 — surf_courtyard on the Battle and Bomb Surf lobbies (lobby cfgs only)
 
 **Problem.** Lex, 26 Dec: "I made a new map surf_courtyard, put it on the bomb/battlesurf servers."
