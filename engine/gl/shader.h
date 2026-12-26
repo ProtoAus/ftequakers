@@ -345,6 +345,25 @@ typedef struct shaderpass_s {
 #endif
 } shaderpass_t;
 
+// FTESurf Patch 2764: the pass gives every vertex the same colour (no vertex colour, normal or position is read).
+fte_inlinestatic qboolean Shader_PassOneColour(const shaderpass_t *pass)
+{
+	switch (pass->rgbgen)
+	{
+	case RGB_GEN_IDENTITY:
+	case RGB_GEN_IDENTITY_LIGHTING:
+	case RGB_GEN_IDENTITY_OVERBRIGHT:
+	case RGB_GEN_CONST:
+	case RGB_GEN_ENTITY:
+	case RGB_GEN_ONE_MINUS_ENTITY:
+	case RGB_GEN_WAVE:
+		return pass->alphagen == ALPHA_GEN_IDENTITY || pass->alphagen == ALPHA_GEN_CONST ||
+			pass->alphagen == ALPHA_GEN_ENTITY || pass->alphagen == ALPHA_GEN_WAVE;
+	default:
+		return false;
+	}
+}
+
 typedef struct
 {
 	texid_t			farbox_textures[6];

@@ -18,6 +18,7 @@
 #ifndef SERVERONLY
 
 #include "com_mesh.h"
+#include <float.h>
 
 #if defined(RTLIGHTS)
 static int numProjectedShadowVerts;
@@ -36,6 +37,94 @@ typedef struct
 } dmd2aliasframe_t;
 
 
+
+/*FTESurf Patch 2765: where on the screen an unposed alias surface can put pixels, for a Refract pane's screen copy. From
+  the vertices its indices use: a .mdl header's own bounds can leave geometry out.*/
+#define ALIASBOXES 256u
+static struct
+{
+	const vecV_t *xyz;
+	const index_t *indexes;
+	int numverts, numindexes;
+	vec3_t mins, maxs;
+} r_aliasboxes[ALIASBOXES];
+void R_AliasBoxesForget(void)
+{	//a mesh goes away: its arrays' addresses can come back with another's vertices
+	memset(r_aliasboxes, 0, sizeof(r_aliasboxes));
+}
+//rect: left, top, right, bottom in the view's framebuffer pixels, inside r_refdef.pxrect. False when it can't be told.
+qboolean R_AliasScreenRect(const batch_t *batch, const float *mvp, int *rect)
+{
+#ifdef SKELETALMODELS
+	const entity_t *e = batch->ent;
+	const galiasinfo_t *inf;
+	unsigned int n = batch->user.alias.surfrefs[0], i, j, slot;
+	float lo[2] = {FLT_MAX, FLT_MAX}, hi[2] = {-FLT_MAX, -FLT_MAX};
+	vec3_t mins, maxs;
+
+	if (batch->buildmeshes != R_GAlias_DrawBatch || !e || !e->model || e->model->type != mod_alias ||
+		(e->flags & (RF_PORTALSLICE | RF_DEPTHHACK | RF_WEAPONMODEL | RF_VIEWFOV)) || e->fatness)
+		return false;
+	for (inf = Mod_Extradata(e->model); inf && n--; )
+		inf = inf->nextsurf;
+	if (!inf || !inf->ofs_skel_xyz || inf->ofs_skel_weight || inf->nummorphs || inf->numverts <= 0 || inf->numindexes <= 0)
+		return false;	//only what Alias_GAliasBuildMesh hands on as it is
+	slot = (unsigned int)((quintptr_t)inf->ofs_indexes >> 4) * 2654435761u >> 24;	//0 to 255
+	if (r_aliasboxes[slot].xyz != inf->ofs_skel_xyz || r_aliasboxes[slot].indexes != inf->ofs_indexes ||
+		r_aliasboxes[slot].numverts != inf->numverts || r_aliasboxes[slot].numindexes != inf->numindexes)
+	{
+		r_aliasboxes[slot].xyz = NULL;
+		ClearBounds(mins, maxs);
+		for (i = 0; i < inf->numindexes; i++)
+		{
+			const float *v = inf->ofs_skel_xyz[inf->ofs_indexes[i]];
+			for (j = 0; j < 3; j++)
+			{
+				if (!(v[j] > -1e6f && v[j] < 1e6f))
+					return false;
+				mins[j] = min(mins[j], v[j]);
+				maxs[j] = max(maxs[j], v[j]);
+			}
+		}
+		VectorCopy(mins, r_aliasboxes[slot].mins);
+		VectorCopy(maxs, r_aliasboxes[slot].maxs);
+		r_aliasboxes[slot].xyz = inf->ofs_skel_xyz;
+		r_aliasboxes[slot].indexes = inf->ofs_indexes;
+		r_aliasboxes[slot].numverts = inf->numverts;
+		r_aliasboxes[slot].numindexes = inf->numindexes;
+	}
+	for (i = 0; i < 8; i++)
+	{
+		vec4_t v, c;
+		v[0] = (i&1) ? r_aliasboxes[slot].maxs[0] : r_aliasboxes[slot].mins[0];
+		v[1] = (i&2) ? r_aliasboxes[slot].maxs[1] : r_aliasboxes[slot].mins[1];
+		v[2] = (i&4) ? r_aliasboxes[slot].maxs[2] : r_aliasboxes[slot].mins[2];
+		v[3] = 1;
+		Matrix4x4_CM_Transform4(mvp, v, c);
+		if (!(c[3] >= 1))
+			return false;	//at or behind the eye
+		for (j = 0; j < 2; j++)
+		{
+			float f = c[j] / c[3];
+			f = bound(-2, f, 2);
+			lo[j] = min(lo[j], f);
+			hi[j] = max(hi[j], f);
+		}
+	}
+	//3 pixels to spare: rounding, a multisampled edge, a camera shifted within its pixel
+	rect[0] = r_refdef.pxrect.x + (int)floor((lo[0] + 1) * 0.5f * r_refdef.pxrect.width) - 3;
+	rect[1] = r_refdef.pxrect.y + (int)floor((1 - hi[1]) * 0.5f * r_refdef.pxrect.height) - 3;
+	rect[2] = r_refdef.pxrect.x + (int)ceil((hi[0] + 1) * 0.5f * r_refdef.pxrect.width) + 3;
+	rect[3] = r_refdef.pxrect.y + (int)ceil((1 - lo[1]) * 0.5f * r_refdef.pxrect.height) + 3;
+	rect[0] = bound(r_refdef.pxrect.x, rect[0], r_refdef.pxrect.x + r_refdef.pxrect.width);
+	rect[1] = bound(r_refdef.pxrect.y, rect[1], r_refdef.pxrect.y + r_refdef.pxrect.height);
+	rect[2] = bound(rect[0], rect[2], r_refdef.pxrect.x + r_refdef.pxrect.width);
+	rect[3] = bound(rect[1], rect[3], r_refdef.pxrect.y + r_refdef.pxrect.height);
+	return true;
+#else
+	return false;
+#endif
+}
 
 extern cvar_t gl_part_flame, r_fullbrightSkins, r_fb_models, ruleset_allow_fbmodels, gl_overbright_models, r_viewmodel_maxlight, r_modellight_fallback, r_modellight_cache;
 extern cvar_t r_viewmodel_lightrate, r_modellight_moverate, r_srclight;

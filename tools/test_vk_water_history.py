@@ -12,6 +12,9 @@ def extract(name):
     at=math.index(name);return math[at:math.index('\n}',at)+2]
 source=r'''
 #include <assert.h>
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 #include <string.h>
 #include <stdio.h>
 #include <stdbool.h>

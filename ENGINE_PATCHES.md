@@ -1,5 +1,37 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2813 — Four more shaders are ready before the first step (Vulkan; engine vk_backend.c)
+
+**Problem.** Found in a sweep of 296 maps, each on an empty shader cache: on 13 a shader was still built while the player walked, 4 to 19 ms each. The player's trail in the two views of water; flames, their sprites and smoke in a reflection of its own multisampled target; an animated budget water; and a water that reads no view of its own (`#CHEAPOPAQUE`), drawn inside another water's view.
+
+**Change.** Each is predicted at the map's start with the others, with the same limits on jobs and time.
+
+**Verified.** Empty cache, longest frame of the first steps: surf_ace 12.9 to 3.4 ms, df_forward and surf_lt_unicorn's two shaders of 8 and 4 ms are gone, so is surf_machine5's 16 ms water. Left there: one model with the stock skin, 55 ms in one frame, once for each new install or driver.
+
+## Patch 2812 — What hides a glow is worked out before the first step (HL2 plugin mod_vbsp.c)
+
+**Problem.** The first glow in view (a sprite, a light's halo, the sun) built the tree of everything that can hide one but stops no player: props without collision, displacements (P799). It took 4 to 14 ms of one frame on surf_starlight, on nearly every load, and up to 49 ms on surf_whiteout.
+
+**Change.** It is built after the props' light, behind the loading card, when all models are there. A map without a glow pays too: 0 to 3 ms on most of 14 maps, 12 on surf_fantasy_css, 49 on surf_whiteout, of a load of seconds. A server draws nothing and never builds it. With `hl2_lt_prewarm 0` it is built on first use, as before. The `developer 1` line says how long it took.
+
+**Verified.** surf_ferros and surf_starlight in turn, 7 times each: `Sprite_Glare` took up to 13.4 ms of a frame before, never over 1 now. The tree has the same props and triangles as before on every map compared.
+
+## Patch 2811 — A run's first server frame does a third less (server QC)
+
+**Problem.** The frame in which a player leaves the start writes the 256 samples before it into the recording: each row through four `sprintf`, two file writes and a hash of its own. 2 to 3 ms on a desktop, on 122 of 296 maps the slowest server frame of the sweep, and on a lobby everyone waits for it.
+
+**Change.** `SV_RecPadPut` writes the rows together and hashes them with one `buf_digestchain` (P2749). It leaves the case to the old loop, row by row, when a stage's copy is open, the run is slow practice or the engine has no such builtin. Every row takes three `sprintf` and one write.
+
+**Verified.** Four maps, twice each: that frame 2.49 to 1.75 ms on average with P2810; the rows' part alone 2.6 to 4.1 down to 0.6 to 0.7 under the profiler. Run, save and resume, streamed and buffered: the digest in four saves equals one worked out separately from their rows, 256 of them before the start in each. Not measured on the NanoPi.
+
+## Patch 2810 — Numbers become text ten times faster (engine common/pr_bgcmd.c)
+
+**Problem.** Scripts turn numbers into text all the time: the speed, the clock, every row of a recording. Each one built a format string and went through the C library's `snprintf`, about 330 ns.
+
+**Change.** `sprintf`'s plain `%d`, `%i`, `%g`, `%f` and `%.0f` to `%.6f`, and `ftos` of whole numbers, are written directly: a float times a power of ten up to 10^9 is exact in a double, so rounding it half to even gives the library's digits. A width, a flag, a 64-bit number, one too large or not a number: the library, as before.
+
+**Verified.** 1,486 million values, in eight formats, against the C library: not one differs. 27 ns each. Recordings and `pm_dettest` on 12 maps: the same bytes.
+
 ## Patch 2808 — Tournaments: only who plays the round has a body (server QC)
 
 **Problem.** Lex, 27 Dec: "I can see spectators in spawn when running in a tournament as floating ghosts." A knocked-out player kept a see-through body (Patch 2327) through the next map's warmup, while practising with !play, and until the automatic watching began; a competitor watching another kept a solid one where they had stood.
@@ -302,6 +334,56 @@
 Part of it is Patches 2707 to 2747, which the lobbies did not have yet. About 100 ms of each map change is the file index, made anew.
 
 These players send 66 packets a second. A client sends 100 on bhop and trick maps, and at that rate a full server (31 players that never stand still) answers later: xmasjungle 11 ms, 99% within 33, one A76 core at its limit; benchpressed 5.6 and 49. Several full servers at once on the four A76 cores, each map at its own rate, 27 Dec: with four (kitsune, utopia, xmasjungle, benchpressed; 124 players) the usual reply takes 1.2, 1.6, 11.5 and 4.9 ms and 99% come within 14, 15, 23 and 36. With six (lux and ace too; 186 players) it takes 5 to 17 ms, but 1% take longer than 50 to 280: four full servers are what the NanoPi carries smoothly. A core of its own for each server was no better than all four sharing them.
+
+## Patch 2769 — The PC builds are compiled for speed, not size (engine Makefile, common/mathlib.c)
+
+**Problem.** linux64 and win64 were built with -Os, which copies and clears small structs with `rep movs`/`rep stos`: some 30 cycles each before the first byte. The Vulkan block of one prop had seven of them.
+
+**Change.** -O2 -fno-strict-aliasing for both, client and server (the lobbies' arm64 server has had -O2 since Patch 2770; the HL2 plugin always did). No strict aliasing: the engine reads floats as ints and packets as structs through cast pointers all over. `Q_rsqrt`, where GCC warned of just that, uses a union.
+
+**Verified.** Eight maps, before and after in turn: Vulkan 1.99 to 1.91 ms on average, OpenGL 2.20 to 2.14; no map slower beyond noise. Movement bit for bit the same: `pm_dettest` and `pm_verify` on 12 maps on Linux; the Windows server under Wine, old build against new, on 14. Where no prop comes from a Steam game (Wine does not find those) Windows and Linux are equal too. No recursive function needs noticeably more stack. The Windows client drew two maps under Wine on both renderers. The exe is 2.3 MB larger. Not tested: a real Windows PC.
+
+## Patch 2768 — Less work for each prop on Vulkan (engine vk_backend.c, common/mathlib.c)
+
+**Problem.** Every prop gets a 2 KB block of uniforms: matrices, light, fog and more. A light's pass wrote it again for each prop it reached, though the view's own pass just had. bhop_naissancee_act1ab: 1,900 props, twice. Each block also took a general 4x4 inverse, two colour table lookups with six divisions, and a pow() of the frame's one exposure.
+
+**Change.** A light's pass finds the block the same view wrote for the same entity, model and flags, and uses that. The inverse is the short one for matrices without perspective. The colours and the exposure are worked out when they change. `Matrix4_Multiply` does four sums at a time, in the old order.
+
+**Verified.** With Patches 2767 and 2769, Vulkan, before and after in turn: bhop_naissancee_act1ab 4.63 to 3.88 ms, surf_demise 1.81 to 1.65, eight maps on average 1.96 to 1.79. 3 million random matrix products: every bit equal. The new inverse puts the eye within 0.010 units of the exact place, the old one within 0.008.
+
+**Tried and dropped.** Instancing equal props (`vk_rigid_props 1`): 560 draws fewer on surf_demise, no time gained, up to 0.2 ms more on the GPU. Building the block in normal memory first: no gain. Asking early for a leaf's surfaces in the world walk: 0.1%.
+
+## Patch 2767 — An unlit surface writes its colour for its own vertices only (Vulkan; engine vk_backend.c)
+
+**Problem.** A pass with one colour for everything that is not plain white (an unlit surface at an exposure other than 1) wrote it once for each vertex of the draw's buffer. For the world that is the whole map's: surf_undergrowth sent 2.7 MB a frame for two beams and a crystal. surf_trick_xmasjungle's 32 icicles wrote the same colour 120,000 times.
+
+**Change.** A world or brush surface writes just the vertices of the faces drawn. Props of one colour share what the frame's first wrote.
+
+**Verified.** surf_undergrowth 1.95 to 1.75 ms with Patches 2768 and 2769, 1.91 to 1.73 before them. The function took 5 to 6% of both maps' frames and is gone from the profile. Pictures: with Patch 2769's.
+
+## Patch 2766 — A multisampled scene is resolved straight into the screen copy (OpenGL; engine gl_backend.c)
+
+**Problem.** Each screen copy for a refracting prop resolved the multisampled scene into the scene's own single-sample image and copied that into `$currentrender`: a resolve, a copy and five framebuffer switches, 30 us of driver time however small the rectangle (P2198, P2765). 32 a frame on surf_trick_xmasjungle: 1 ms.
+
+**Change.** One resolve straight into `$currentrender`'s texture. OpenGL allows that only between equal formats, so the texture takes the scene's, with its alpha read as 1. The scene is 16-bit float, so the copy is now too; as GL_RGB it clamped what is brighter than white. Vulkan's copy was float already. `r_refract_copyrect 2` keeps the old way, for comparison; so do GLES, a card without texture swizzle and vid_multisample 0.
+
+**Verified.** 14 views on five maps, GL, 1080p, 4x MSAA, RTX 2080 SUPER: old way against new, both with P2765: surf_trick_xmasjungle 4.4 to 4.0 ms, surf_boreas 1.26 to 1.12, surf_pantheon 0.98 to 0.87, none slower. Pictures: still views at most 0.009 of 255 apart on average (4 at most, 8 beside moving snow), as close to Vulkan's as before. Not tested: AMD, Intel, Windows.
+
+## Patch 2765 — A refracting prop copies only what the one before it covered (engine gl_alias.c, gl_backend.c, vk_backend.c, vk_init.c, com_mesh.c)
+
+**Problem.** Source gives each refracting prop its own copy of the screen, so that it shows what is behind it, other such props too. surf_trick_xmasjungle's icicles have `$refractamount` 1: they can sample anywhere, so P2198's rectangle was the whole screen, and Vulkan had no rectangle at all. 32 whole copies a frame, 66 million pixels, each with a resolve of the multisampled scene.
+
+**Change.** Between two props of the sorted list only the first one's own pixels change, so the second copies just those. Where a prop can draw comes from the vertices its indices use (a .mdl header's bounds can leave geometry out; kept per surface, forgotten when any model goes away) and three pixels to spare. A posed model, one at the eye, a material that moves its vertices or anything drawn in between: a whole copy, as before. A whole copy after such a small pass first resolves all of it. On Vulkan, where the end of a pass resolves all of it, a prop that another one follows gets a pass no larger than itself. OpenGL keeps P2198's rectangle, cut to what is out of date. `vk_refract_rects 0` and `r_refract_copyrect 0` turn it off.
+
+**Verified.** The same 14 views, off and on in turn in one run, both renderers, with 4x MSAA and without. Copied pixels on surf_trick_xmasjungle 66.4 to 2.3 million a frame, surf_boreas 22.8 to 4.4. Vulkan with MSAA: surf_boreas 1.37 to 0.92 ms, surf_trick_xmasjungle 3.0 to 2.5; OpenGL 1.94 to 1.26 and 5.1 to 4.4. Without MSAA up to 0.25 ms. Pictures: surf_boreas's still views equal but for steps of 1 or 2 in 255; elsewhere off against on differs no more than off against off (moving water, snow). A slower card gains more, by the pixels saved. Not tested: AMD, Intel, Windows, the Vulkan validation layer, `r_latewarp 2` (off there).
+
+## Patch 2764 — Source's Refract draws from the GPU's own vertices on Vulkan (engine gl_shader.c, shader.h, vk_backend.c)
+
+**Problem.** A material without one shader-wide program is checked for old-style passes, which need their vertices built on the CPU. The check passed over a pass with a program but not over that pass's further maps, and took them for old-style passes. Refract is one program pass with three maps: every refracting prop and pane had all its vertices, colours and texture coordinates rebuilt each frame, 120,000 on surf_trick_xmasjungle.
+
+**Change.** The further maps are skipped with their pass, if it has one colour, or plain vertex colours, and ordinary texture coordinates. One colour for all vertices is worked out once, and white comes from a buffer that is there already.
+
+**Verified.** Vulkan, 29 views on twelve maps with such materials, before, after, before: surf_trick_xmasjungle 3.79, 2.98, 3.58 ms; all 29 on average 1.00, 0.92, 0.96. The pictures of before and after differ as much as two runs of before do (animated water). OpenGL draws these from the GPU's vertices already. Not tested: AMD, Intel, Windows.
 
 ## Patch 2763 — OpenGL: a prop sums only the shine-only lights that reach it (engine gl/gl_backend.c, gl_vidcommon.c, shader.h; HL2 vmt/vertexlit.glsl)
 

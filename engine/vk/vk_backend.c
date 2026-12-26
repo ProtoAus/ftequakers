@@ -2863,8 +2863,80 @@ static void VKBE_CopySkyDepth(void)
 	vkCmdBeginRenderPass(targ->cbuf, &targ->restartinfo, VK_SUBPASS_CONTENTS_INLINE);
 }
 
+/*FTESurf Patch 2765: consecutive Refract panes of one list copy only what changed since the last copy: what the pane before
+  covered. surf_trick_xmasjungle's 32 icicles each ended the pass, and so resolved the whole multisampled screen. A pane
+  that another one follows gets a pass of its own, no larger than itself, so that its end resolves no more than that.
+  Every pixel sampled is the same as a whole copy's.*/
+extern cvar_t vk_refract_rects;
+static struct
+{
+	qboolean active;	// a pane is being drawn
+	qboolean small;	// the pass is only as large as the pane (scissor too)
+	qboolean follows;	// the next batch is a pane too
+	qboolean known;	// rect holds all this pane can draw
+	unsigned int calls;	// the copies this pane asked for
+	qboolean whole;	// all of the copy may be out of date, or only:
+	int stale[4];	// left, top, right, bottom, empty when right <= left
+	int rect[4];
+} vk_panerun = {false, false, false, false, 0, true};
+static void BE_WaterViewport(pxrect_t rect);
+static void VKBE_PaneRunPass(struct vk_rendertarg *targ)
+{
+	const int *r = vk_panerun.rect;
+	if (vk_panerun.active && vk_panerun.follows && vk_panerun.known && vk_panerun.calls == 1 && (targ->rpassflags & RP_MULTISAMPLE) &&
+		r[2] > r[0] && r[3] > r[1] && (double)(r[2]-r[0]) * (r[3]-r[1]) < 0.5 * targ->width * targ->height)
+	{
+		VkRenderPassBeginInfo begin = targ->restartinfo;
+		begin.renderArea.offset.x = r[0];
+		begin.renderArea.offset.y = r[1];
+		begin.renderArea.extent.width = r[2] - r[0];
+		begin.renderArea.extent.height = r[3] - r[1];
+		vkCmdSetScissor(targ->cbuf, 0, 1, &begin.renderArea);
+		vkCmdBeginRenderPass(targ->cbuf, &begin, VK_SUBPASS_CONTENTS_INLINE);
+		vk_panerun.small = true;
+		return;
+	}
+	if (vk_panerun.small)
+		BE_WaterViewport(r_refdef.pxrect);
+	vk_panerun.small = false;
+	vkCmdBeginRenderPass(targ->cbuf, &targ->restartinfo, VK_SUBPASS_CONTENTS_INLINE);
+}
+// Before anything but a pane is drawn.
+static void VKBE_PaneRunEnd(void)
+{
+	vk_panerun.active = false;
+	vk_panerun.whole = true;
+	if (vk_panerun.small)
+	{	// the pass left it in the resumed one's layouts; its writes are ordered as T_Gen_CurrentRender does
+		const VkPipelineStageFlags stages = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+			VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+		VkMemoryBarrier resume = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+		resume.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+		resume.dstAccessMask = resume.srcAccessMask | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
+		vkCmdEndRenderPass(vk.rendertarg->cbuf);
+		vkCmdPipelineBarrier(vk.rendertarg->cbuf, stages, stages, 0, 1, &resume, 0, NULL, 0, NULL);
+		VKBE_PaneRunPass(vk.rendertarg);
+	}
+}
+static void VKBE_PaneRunDrawn(void)
+{
+	if (!vk_panerun.active || vk_panerun.calls != 1 || !vk_panerun.known)
+		vk_panerun.whole = true;
+	else if (vk_panerun.stale[2] <= vk_panerun.stale[0])
+		memcpy(vk_panerun.stale, vk_panerun.rect, sizeof(vk_panerun.stale));
+	else if (vk_panerun.rect[2] > vk_panerun.rect[0])
+	{
+		vk_panerun.stale[0] = min(vk_panerun.stale[0], vk_panerun.rect[0]);
+		vk_panerun.stale[1] = min(vk_panerun.stale[1], vk_panerun.rect[1]);
+		vk_panerun.stale[2] = max(vk_panerun.stale[2], vk_panerun.rect[2]);
+		vk_panerun.stale[3] = max(vk_panerun.stale[3], vk_panerun.rect[3]);
+	}
+	vk_panerun.active = false;
+}
+
 static qboolean T_Gen_CurrentRender(qboolean screendepth)
 {
+	qboolean part = false;	//Patch 2765
 	struct vk_rendertarg *targ = vk.rendertarg;
 	vk_image_t *img;
 	texid_t tex, *slot;
@@ -2912,6 +2984,16 @@ static qboolean T_Gen_CurrentRender(qboolean screendepth)
 		tex->width = targ->width;
 		tex->height = targ->height;
 		tex->status = TEX_LOADED;
+		vk_panerun.whole = true;
+	}
+
+	if (vk_panerun.active)
+	{
+		part = !vk_panerun.calls++ && !vk_panerun.whole && !screendepth && img->layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL &&
+			vk_panerun.stale[2] > vk_panerun.stale[0] && vk_panerun.stale[3] > vk_panerun.stale[1];
+		if (vk_panerun.small && !part)
+			VKBE_PaneRunEnd();	// ending the small pass resolves only its own part: the whole one first
+		vk_panerun.whole = false;
 	}
 
 	vkCmdEndRenderPass(targ->cbuf);
@@ -2933,7 +3015,7 @@ static qboolean T_Gen_CurrentRender(qboolean screendepth)
 				VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
 				VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
 
-	if (VKBE_SwapCurrentRender(targ, img, slot, resolved))
+	if (!part && VKBE_SwapCurrentRender(targ, img, slot, resolved))
 		;	// P2460: the resolve the ended pass just wrote IS the copy
 	else
 	// Copy the active single-sample colour (the resolve image for MSAA).
@@ -2956,6 +3038,13 @@ static qboolean T_Gen_CurrentRender(qboolean screendepth)
 		region.extent.width = targ->width;
 		region.extent.height = targ->height;
 		region.extent.depth = 1;
+		if (part)
+		{
+			region.srcOffset.x = region.dstOffset.x = vk_panerun.stale[0];
+			region.srcOffset.y = region.dstOffset.y = vk_panerun.stale[1];
+			region.extent.width = vk_panerun.stale[2] - vk_panerun.stale[0];
+			region.extent.height = vk_panerun.stale[3] - vk_panerun.stale[1];
+		}
 
 		set_image_layout(targ->cbuf, targ->colour.image, VK_IMAGE_ASPECT_COLOR_BIT,
 				colourlayout, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
@@ -2979,7 +3068,7 @@ static qboolean T_Gen_CurrentRender(qboolean screendepth)
 		VKBE_CopyScreenDepth(targ);	// P2490: the depth beside this colour copy
 	else
 		vk_screendepth.valid = false;	// the colour copy is no longer screen water's
-	vkCmdBeginRenderPass(targ->cbuf, &targ->restartinfo, VK_SUBPASS_CONTENTS_INLINE);
+	VKBE_PaneRunPass(targ);
 	vkbe_flatcopytarget = NULL;	// the capture image no longer holds the shared pane copy
 	if (VKBE_RefractPrimaryView() && !(r_refdef.flags & RDF_NOWORLDMODEL) &&
 		!r_refdef.pxrect.x && !r_refdef.pxrect.y && r_refdef.pxrect.width == targ->width && r_refdef.pxrect.height == targ->height)
@@ -2994,8 +3083,10 @@ static qboolean T_Gen_CurrentRender(qboolean screendepth)
 		extern unsigned int r_vs_copies;
 		extern double r_vs_copypixels;
 		r_vs_copies++;
-		r_vs_copypixels += (double)targ->width * targ->height;
+		r_vs_copypixels += part ? (double)(vk_panerun.stale[2] - vk_panerun.stale[0]) * (vk_panerun.stale[3] - vk_panerun.stale[1]) :
+			(double)targ->width * targ->height;
 	}
+	vk_panerun.stale[2] = vk_panerun.stale[0];
 	return true;
 }
 
@@ -3405,6 +3496,52 @@ static int VKBE_EntityBake(void)
 	return 0;
 }
 
+/*FTESurf Patch 2767: one colour for all of a draw's vertices, into streaming space. An unlit world surface named every
+  vertex of the world's shared buffer (surf_undergrowth: 2.7 MB a frame for two beams and a crystal): just its own faces'
+  are written, their indices read no others. Props of one colour share what an earlier draw of the frame wrote.*/
+static void BE_BindOneColour(unsigned int vertcount, const vec4_t colour, VkBuffer *buffer, VkDeviceSize *offset)
+{
+	static struct
+	{
+		vec4_t colour;
+		unsigned int epoch, count;
+		VkBuffer buffer;
+		VkDeviceSize offset;
+	} made[4];	// this frame's
+	static unsigned int next;
+	const entity_t *e = shaderstate.curbatch ? shaderstate.curbatch->ent : NULL;
+	vec4_t *fte_restrict map;
+	unsigned int i, mno;
+	if (shaderstate.batchvbo && e && (e == &r_worldentity || (e->model && e->model->type == mod_brush)))
+	{
+		map = VKBE_AllocateStreamingSpace(DB_VBO, vertcount * sizeof(vec4_t), buffer, offset);
+		for (mno = 0; mno < shaderstate.nummeshes; mno++)
+		{
+			const mesh_t *m = shaderstate.meshlist[mno];
+			const unsigned int end = min(vertcount, m->vbofirstvert + m->numvertexes);
+			for (i = m->vbofirstvert; i < end; i++)
+				Vector4Copy(colour, map[i]);
+		}
+		return;
+	}
+	for (i = 0; i < countof(made); i++)
+		if (made[i].epoch == vk_refract_epoch && made[i].count >= vertcount && !memcmp(made[i].colour, colour, sizeof(vec4_t)))
+		{
+			*buffer = made[i].buffer;
+			*offset = made[i].offset;
+			return;
+		}
+	map = VKBE_AllocateStreamingSpace(DB_VBO, vertcount * sizeof(vec4_t), buffer, offset);
+	for (i = 0; i < vertcount; i++)
+		Vector4Copy(colour, map[i]);
+	i = next++ % countof(made);
+	Vector4Copy(colour, made[i].colour);
+	made[i].epoch = vk_refract_epoch;
+	made[i].count = vertcount;
+	made[i].buffer = *buffer;
+	made[i].offset = *offset;
+}
+
 static void BE_GenerateColourMods(unsigned int vertcount, const shaderpass_t *pass, VkBuffer *buffer, VkDeviceSize *offset)
 {
 	const mesh_t *m = shaderstate.meshlist[0];
@@ -3459,6 +3596,18 @@ static void BE_GenerateColourMods(unsigned int vertcount, const shaderpass_t *pa
 				}
 			}
 		}
+	}
+	else if (Shader_PassOneColour(pass))
+	{	// FTESurf Patch 2764: worked out once. With a VBO the indices are the VBO's, so every vertex up to vertcount has it.
+		static avec4_t white = {1, 1, 1, 1};
+		avec4_t colour;
+		Vector4Copy(white, colour);
+		colourgen(pass, 1, NULL, &white, &colour, m);
+		alphagen(pass, 1, NULL, &white, &colour, m);
+		if (colour[0] == 1 && colour[1] == 1 && colour[2] == 1 && colour[3] == 1)
+			BE_BindWhiteColours(vertcount, buffer, offset);
+		else
+			BE_BindOneColour(vertcount, colour, buffer, offset);
 	}
 	else
 	{
@@ -5300,7 +5449,8 @@ static void VKBE_WarmRunJobs(unsigned int *built, unsigned int *failed)
 	}
 }
 
-// The Source programs a world or brush entity batch draws with as listed; water never into its own views.
+// The Source programs a world or brush entity batch draws with as listed; water never into its own views, but
+// a water that reads none (#CHEAPOPAQUE, Patch 2813) is part of another water's: surf_machine5, 16 ms at first sight.
 // FTESurf Patch 2479: animated (surf_tendies' credits, surf_hallow), unlitreflect (surf_tendies' signs),
 // imposter (WindowImposter, surf_hallow), lmreflect, emissive and the budget water programs were never predicted.
 static qboolean VKBE_WarmBatchProgram(const char *name, qboolean capture)
@@ -5309,8 +5459,9 @@ static qboolean VKBE_WarmBatchProgram(const char *name, qboolean capture)
 		VKBE_SourceSunProgramIs(name, "vmt/unlit") || VKBE_SourceSunProgramIs(name, "vmt/animated") ||
 		VKBE_SourceSunProgramIs(name, "vmt/unlitreflect") || VKBE_SourceSunProgramIs(name, "vmt/lmreflect") ||
 		VKBE_SourceSunProgramIs(name, "vmt/imposter") || VKBE_SourceSunProgramIs(name, "vmt/emissive") ||
-		(!capture && (VKBE_SourceSunProgramIs(name, "vmt/water") || VKBE_SourceSunProgramIs(name, "vmt/wateranim") ||
-			VKBE_SourceSunProgramIs(name, "vmt/waterbudget") || VKBE_SourceSunProgramIs(name, "vmt/watersheet")));
+		((!capture || strstr(name, "#CHEAPOPAQUE")) && (VKBE_SourceSunProgramIs(name, "vmt/water") || VKBE_SourceSunProgramIs(name, "vmt/wateranim") ||
+			VKBE_SourceSunProgramIs(name, "vmt/waterbudget") || VKBE_SourceSunProgramIs(name, "vmt/waterbudgetanim") ||
+			VKBE_SourceSunProgramIs(name, "vmt/watersheet")));
 }
 
 // Predict only the ordinary world pass, never manufacture receivers, materials,
@@ -5683,6 +5834,17 @@ static void VKBE_WarmWeaponEffects(unsigned int target, unsigned int flip, qbool
 		VKBE_WarmSourcePipeline(shaderstate.programfixedemu[1], flags, decal, PERMUTATION_FOG, target, false);
 }
 
+// FTESurf Patch 2813: a player's trail, and what else glows without a program, first met the water's views once they walked.
+static void VKBE_WarmWaterTrail(qboolean reflects, unsigned int reflecttarget, qboolean refracts)
+{
+	extern cvar_t r_halfrate;
+	const unsigned int additive = (r_halfrate.ival ? 0 : SBITS_MISC_FULLRATE) | SBITS_SRCBLEND_SRC_ALPHA | SBITS_DSTBLEND_ONE;
+	if (reflects)
+		VKBE_WarmSourcePipeline(shaderstate.programfixedemu[0], 0, additive, 0, reflecttarget, false);
+	if (refracts)
+		VKBE_WarmSourcePipeline(shaderstate.programfixedemu[0], 0, additive, 0, 0, false);
+}
+
 // FTESurf Patch 2744: ramp wear arrives from the server or the disk after loading and is drawn once a ramp that has some is in
 // view: 40 to 58 ms on the main thread, on 12 of 40 maps the only pipeline still built in the run.
 static void VKBE_WarmRampWear(unsigned int target, unsigned int flip, qboolean fog, qboolean reflects, unsigned int reflecttarget, qboolean refracts)
@@ -5756,7 +5918,8 @@ static void VKBE_WarmSprites(unsigned int target, unsigned int flip, unsigned in
 	}
 }
 
-static void VKBE_WarmFire(unsigned int target, unsigned int flip, qboolean capture, const char *entities)
+// Patch 2813: reflecttarget: the reflection's own target when it is neither the main view's nor the refraction's, else 0.
+static void VKBE_WarmFire(unsigned int target, unsigned int flip, qboolean capture, unsigned int reflecttarget, const char *entities)
 {
 	extern cvar_t r_halfrate;
 	program_t *p;
@@ -5770,9 +5933,13 @@ static void VKBE_WarmFire(unsigned int target, unsigned int flip, qboolean captu
 		VKBE_WarmSourcePipeline(p, SHADER_POLYGONOFFSET, bits, 0, target, false);
 		if (capture)
 			VKBE_WarmSourcePipeline(p, SHADER_POLYGONOFFSET, bits, 0, 0, false);
+		if (reflecttarget)
+			VKBE_WarmSourcePipeline(p, SHADER_POLYGONOFFSET, bits, 0, reflecttarget, false);
 		Shader_ReleaseGeneric(p);
 	}
 	VKBE_WarmSprites(target, flip, 0);
+	if (reflecttarget)
+		VKBE_WarmSprites(reflecttarget, flip ^ SHADER_CULL_FLIP, 0);
 	if (capture)
 	{
 		VKBE_WarmSprites(0, flip, 0);
@@ -5930,6 +6097,8 @@ static void VKBE_WarmVisibleMaterials(unsigned int target, unsigned int flip, qb
 				VKBE_WarmSourcePipeline(p, SHADER_POLYGONOFFSET, bits, 0, target, false);
 				if (reflects || refracts)
 					VKBE_WarmSourcePipeline(p, SHADER_POLYGONOFFSET, bits, 0, 0, false);
+				if (reflects && reflecttarget)	// Patch 2813
+					VKBE_WarmSourcePipeline(p, SHADER_POLYGONOFFSET, bits, 0, reflecttarget, false);
 			}
 			// The plain skin at the end of a run uses a different target to the menu.
 			if (p->stockvkprogram && p->name && !strcmp(p->name, "defaultskin") &&
@@ -6135,11 +6304,14 @@ void VKBE_SourceWorldMapActive(void)
 		{
 			VKBE_WarmVisibleMaterials(target, flip, fogged, reflects, reflecttarget, refracts, &scanned);
 			if (shaderstate.programfixedemu[0] && vkwarm.count < VK_WARM_JOBS && Sys_DoubleTime() < deadline)
+			{
 				VKBE_WarmWeaponEffects(target, flip, fogged);
+				VKBE_WarmWaterTrail(reflects, reflecttarget, refracts);
+			}
 			VKBE_WarmRampWear(target, flip, fogged, reflects, reflecttarget, refracts);
 			if (scanned < 65536)
 			{
-				VKBE_WarmFire(target, flip, reflects || refracts, world->entities_raw);
+				VKBE_WarmFire(target, flip, reflects || refracts, reflects ? reflecttarget : 0, world->entities_raw);
 				VKBE_WarmSunGlow(target, flip, reflects, reflecttarget, refracts, world->entities_raw);
 			}
 			if (fogged && scanned < 65536 && vkwarm.count < VK_WARM_JOBS && Sys_DoubleTime() < deadline)
@@ -8629,8 +8801,14 @@ static float VKBE_ModelExposureLinear(void)
 }
 static float VKBE_ModelExposure(void)
 {
+	static float last = 1, result = 1;	//FTESurf Patch 2768: every prop of a frame has the same
 	float e = VKBE_ModelExposureLinear();
-	return (e != 1) ? pow(e, 1/2.2) : 1;
+	if (e != last)
+	{
+		result = (e != 1) ? pow(e, 1/2.2) : 1;
+		last = e;
+	}
+	return result;
 }
 
 // GL's SP_E_L_AMBIENT, SP_E_L_MUL, SP_E_L_AMBIENTCUBE, SP_E_SRCLIGHT and SP_E_VLSCALE (gl_backend.c). Write-only: the
@@ -8845,13 +9023,82 @@ static void VKBE_EntityMatrices(const entity_t *e, const model_t *mod, float *m,
 	Matrix4_Multiply(proj, modelview, mvp);
 }
 
+/*FTESurf Patch 2768: a light's pass draws its props with the blocks the view's own pass wrote for them: the same entity,
+  model, flags, camera and frame. bhop_naissancee_act1ab wrote 1,900 twice.*/
+#define VK_ENTBLOCK_BITS 12
+static struct vk_entblock
+{
+	const entity_t *ent;
+	const model_t *mod;
+	unsigned int flags, view;
+	VkBuffer buffer;
+	VkDeviceSize offset;
+} vk_entblocks[1u << VK_ENTBLOCK_BITS];
+static unsigned int vk_entview, vk_entviews;	// the view whose opaque and light passes run, or 0; the last one's number
+
+// Matrix4_Invert for a matrix without a perspective row, as every entity's is.
+static qboolean VKBE_InvertEntity(const float *m, float *out)
+{
+	float det, c0, c1, c2;
+	if (m[3] || m[7] || m[11] || m[15] != 1)
+		return Matrix4_Invert(m, out);
+	c0 = m[5]*m[10] - m[9]*m[6];
+	c1 = m[9]*m[2] - m[1]*m[10];
+	c2 = m[1]*m[6] - m[5]*m[2];
+	det = m[0]*c0 + m[4]*c1 + m[8]*c2;
+	if (!det)
+		return false;
+	det = 1 / det;
+	out[0] = c0 * det;
+	out[1] = c1 * det;
+	out[2] = c2 * det;
+	out[3] = 0;
+	out[4] = (m[8]*m[6] - m[4]*m[10]) * det;
+	out[5] = (m[0]*m[10] - m[8]*m[2]) * det;
+	out[6] = (m[4]*m[2] - m[0]*m[6]) * det;
+	out[7] = 0;
+	out[8] = (m[4]*m[9] - m[8]*m[5]) * det;
+	out[9] = (m[8]*m[1] - m[0]*m[9]) * det;
+	out[10] = (m[0]*m[5] - m[4]*m[1]) * det;
+	out[11] = 0;
+	out[12] = -(out[0]*m[12] + out[4]*m[13] + out[8]*m[14]);
+	out[13] = -(out[1]*m[12] + out[5]*m[13] + out[9]*m[14]);
+	out[14] = -(out[2]*m[12] + out[6]*m[13] + out[10]*m[14]);
+	out[15] = 1;
+	return true;
+}
+
 static void VKBE_WriteEntity(const entity_t *e, const model_t *mod, const float *depthmvp)
 {
 	int i;
 	float m[16];
-	vkcbuf_entity_t *fte_restrict cbe = VKBE_AllocateStreamingSpace(DB_UBO, VKBE_UniformSpan(sizeof(*cbe)), &shaderstate.ubo_entity.buffer, &shaderstate.ubo_entity.offset);
+	struct vk_entblock *kept = NULL;
+	vkcbuf_entity_t *fte_restrict cbe;
+	if (vk_entview && !depthmvp && (shaderstate.mode == BEM_STANDARD || shaderstate.mode == BEM_LIGHT))
+	{
+		kept = &vk_entblocks[(unsigned int)((uintptr_t)e >> 4) * 2654435761u >> (32 - VK_ENTBLOCK_BITS)];
+		if (kept->view == vk_entview && kept->ent == e && kept->mod == mod && kept->flags == shaderstate.flags && shaderstate.mode == BEM_LIGHT)
+		{
+			shaderstate.ubo_entity.buffer = kept->buffer;
+			shaderstate.ubo_entity.offset = kept->offset;
+			shaderstate.ubo_entity.range = sizeof(*cbe);
+			shaderstate.curentity = e;
+			shaderstate.curtime = r_refdef.time - e->shaderTime;
+			return;
+		}
+	}
+	cbe = VKBE_AllocateStreamingSpace(DB_UBO, VKBE_UniformSpan(sizeof(*cbe)), &shaderstate.ubo_entity.buffer, &shaderstate.ubo_entity.offset);
 	shaderstate.ubo_entity.range = sizeof(*cbe);
 	shaderstate.curentity = e;
+	if (kept)
+	{
+		kept->view = vk_entview;
+		kept->ent = e;
+		kept->mod = mod;
+		kept->flags = shaderstate.flags;
+		kept->buffer = shaderstate.ubo_entity.buffer;
+		kept->offset = shaderstate.ubo_entity.offset;
+	}
 	// Stock rigid depthonly reads just the first mat4.
 	if (depthmvp)
 	{
@@ -8872,7 +9119,7 @@ static void VKBE_WriteEntity(const entity_t *e, const model_t *mod, const float 
 
 		// Streaming UBO memory may be uncached on the CPU. Compute the eye
 		// position from the local inverse rather than reading the UBO back.
-		if (!Matrix4_Invert(m, modelinverse))
+		if (!VKBE_InvertEntity(m, modelinverse))
 			Matrix4x4_Identity(modelinverse);
 		Matrix4x4_CM_Transform3(modelinverse, r_origin, cbe->e_eyepos);
 		memcpy(cbe->m_modelinv, modelinverse, sizeof(modelinverse));
@@ -8927,8 +9174,17 @@ static void VKBE_WriteEntity(const entity_t *e, const model_t *mod, const float 
 		Vector4Set(cbe->e_lmscale[i], sc, sc, sc, 1);
 	}
 
-	R_FetchPlayerColour(e->topcolour, cbe->e_uppercolour);		cbe->pad4 = 0;
-	R_FetchPlayerColour(e->bottomcolour, cbe->e_lowercolour);
+	{
+		static unsigned int top = ~0u, bottom = ~0u, frame;
+		static vec3_t topc, bottomc;	//FTESurf Patch 2768: nearly always the last prop's
+		if (e->topcolour != top || frame != host_framecount)
+			R_FetchPlayerColour(top = e->topcolour, topc);
+		if (e->bottomcolour != bottom || frame != host_framecount)
+			R_FetchPlayerColour(bottom = e->bottomcolour, bottomc);
+		frame = host_framecount;
+		VectorCopy(topc, cbe->e_uppercolour);		cbe->pad4 = 0;
+		VectorCopy(bottomc, cbe->e_lowercolour);
+	}
 	VectorCopy(e->glowmod, cbe->e_glowmod);
 	cbe->source_lightmap = r_lightmap.value;
 	cbe->source_envscale = VKBE_SourceEnvScale();
@@ -11102,6 +11358,19 @@ static qboolean vk_voidoverview;
 
 cvar_t vk_refract_swap = CVARFD("vk_refract_swap", "1", CVAR_NOTFROMSERVER,
 	"Faster glass and water refraction: the main view's own screen resolve becomes the screen copy, with no extra copy. 1 on, 0 off.");	//FTESurf Patch 2460
+cvar_t vk_refract_rects = CVARFD("vk_refract_rects", "1", CVAR_NOTFROMSERVER,
+	"Faster glass and ice: of several refracting props, each after the first copies only the part of the screen the last one covered. 1 on, 0 off.");	//FTESurf Patch 2765
+static qboolean VKBE_ModelPane(const batch_t *b);
+static qboolean VKBE_PaneRunBatch(const batch_t *b)
+{
+	const shader_t *s;
+	const program_t *p;
+	if (!b || !VKBE_ModelPane(b) || b->buildmeshes != R_GAlias_DrawBatch)
+		return false;
+	s = b->shader->remapto;
+	p = s->prog ? s->prog : s->passes[0].prog;
+	return p && VKBE_IsRefractProgram(p->name) && !s->numdeforms;
+}
 cvar_t vk_opaquelist = CVARFD("vk_opaquelist", "1", CVAR_NOTFROMSERVER,
 	"Skip empty Source world batches. 0 full walk, 1 sparse, 2 check order against the full walk.");
 #include "vk_opaque_list.h"
@@ -11142,11 +11411,16 @@ static void BE_SubmitMeshesSortList(batch_t *sortlist, batch_t **ordered)
 	const qboolean rigid = vk_rigid_props.ival && vk_prop_cache.ival && LittleLong(1) == 1 &&
 		shaderstate.mode == BEM_STANDARD && (!r_refdef.recurse || r_refdef.recurse == r_skyroomlevel) &&
 		cl.worldmodel && cl.worldmodel->fromgame == fg_new && !(r_refdef.flags & RDF_NOWORLDMODEL);
+	const qboolean panes = vk_refract_rects.ival && shaderstate.mode == BEM_STANDARD && !r_refdef.recurse && vk.rendertarg && !vk_splitview;	//Patch 2765
+	qboolean pane;
 	run.count = 0;
 	for (batch = ordered ? *ordered++ : sortlist; batch; batch = ordered ? *ordered++ : batch->next)
 	{
 		if (batch->meshes == batch->firstmesh)
 			continue;
+		pane = panes && VKBE_PaneRunBatch(batch);
+		if (!pane)
+			VKBE_PaneRunEnd();
 #ifdef RTLIGHTS
 		if (VKBE_TryReuseSourceReceiver(batch))
 		{
@@ -11208,7 +11482,18 @@ static void BE_SubmitMeshesSortList(batch_t *sortlist, batch_t **ordered)
 			if (VKBE_QueueRigidProp(&run, batch))
 				continue;
 		}
+		if (run.count)
+			VKBE_PaneRunEnd();
 		VKBE_DrawRigidRun(&run);
+		if (pane)
+		{
+			float m[16], mvp[16];
+			VKBE_EntityMatrices(batch->ent, batch->ent->model, m, mvp);
+			vk_panerun.known = R_AliasScreenRect(batch, mvp, vk_panerun.rect);
+			vk_panerun.follows = VKBE_PaneRunBatch(ordered ? *ordered : batch->next);
+			vk_panerun.calls = 0;
+			vk_panerun.active = true;
+		}
 
 		if (vk_scene_census)
 		{
@@ -11218,9 +11503,12 @@ static void BE_SubmitMeshesSortList(batch_t *sortlist, batch_t **ordered)
 		}
 		else
 			VKBE_SubmitBatch(batch);
+		if (pane)
+			VKBE_PaneRunDrawn();
 		if (vk_splitview && vk_splitview == vk.rendertarg && !r_refdef.recurse && shaderstate.mode == BEM_STANDARD && VK_LateWarp2_Cut())
 			VKBE_SplitView();
 	}
+	VKBE_PaneRunEnd();
 	VKBE_DrawRigidRun(&run);
 }
 
@@ -14091,9 +14379,13 @@ void VKBE_DrawWorld (batch_t **worldbatches)
 		}
 		else
 		{
+			const unsigned int outerview = vk_entview;	//FTESurf Patch 2768
 			VKBE_SelectMode(BEM_STANDARD);
 			if (profilestages)
 				VKBE_ProfileWorldStage(1, false);
+			if (!++vk_entviews)
+				vk_entviews = 1;
+			vk_entview = vk_entviews;
 #ifdef RTLIGHTS
 			{
 				struct vk_source_sun_view sun;
@@ -14136,6 +14428,7 @@ void VKBE_DrawWorld (batch_t **worldbatches)
 				VKBE_ProfileWorldStage(3, true);
 			RSpeedEnd(RSPEED_RTLIGHTS);
 #endif
+			vk_entview = outerview;
 		}
 
 		RSpeedRemark();

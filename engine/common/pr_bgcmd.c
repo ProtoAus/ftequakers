@@ -5751,13 +5751,71 @@ void QCBUILTIN PF_stof (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
 }
 
 //tstring(float input) ftos
+/*FTESurf Patch 2810: the numbers scripts print most, with the C library's digits at a tenth of its cost. A float times a
+  power of ten up to 10^9 is exact in a double (24 + 21 bits), so rounding that product half to even is what printf does.
+  o needs room for 32. NULL: not one of these, ask the C library.*/
+static const unsigned int pf_pow10[] = {1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000, 1000000000};
+static char *PF_PutUInt(char *o, quint64_t n, int digits)
+{	//at least digits of them
+	char tmp[24], *t = tmp+sizeof(tmp);
+	while (n || digits > 0)
+	{
+		*--t = '0' + n%10;
+		n /= 10;
+		digits--;
+	}
+	memcpy(o, t, tmp+sizeof(tmp) - t);
+	return o + (tmp+sizeof(tmp) - t);
+}
+static char *PF_PutFloat(char *o, float v, qboolean general, int decimals)
+{	//general: %g. otherwise %.*f
+	double a = fabs(v), r;
+	quint64_t n;
+	if (!(a < 1e9) || decimals > 6)
+		return NULL;	//or not a number
+	if (general)
+	{
+		if (a == (unsigned int)a && a < 1000000)
+			decimals = 0;
+		else if (a < 0.0001 || a >= 999999.5)
+			return NULL;	//with an exponent
+		else
+		{	//six digits
+			for (decimals = 5; decimals > 0 && a*pf_pow10[decimals] >= 1000000; decimals--)
+				;
+			for (; a*pf_pow10[decimals] < 100000; decimals++)
+				;
+		}
+	}
+	r = a*pf_pow10[decimals];
+	n = (quint64_t)r;
+	r -= n;
+	if (r > 0.5 || (r == 0.5 && (n & 1)))
+		n++;
+	if (general)
+		while (decimals && !(n%10))
+			n /= 10, decimals--;
+	if (signbit(v))
+		*o++ = '-';
+	o = PF_PutUInt(o, n/pf_pow10[decimals], 1);
+	if (decimals)
+	{
+		*o++ = '.';
+		o = PF_PutUInt(o, n%pf_pow10[decimals], decimals);
+	}
+	*o = 0;
+	return o;
+}
+
 void QCBUILTIN PF_ftos (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
 {
 	float	v;
 	char pr_string_temp[64];
 	v = G_FLOAT(OFS_PARM0);
 
-	if (v == (int)v)
+	if (v == (int)v && v >= 0)
+		*PF_PutUInt(pr_string_temp, (unsigned int)v, 1) = 0;	//FTESurf Patch 2810
+	else if (v == (int)v)
 		sprintf (pr_string_temp, "%d",(int)v);
 	else if (pr_brokenfloatconvert.value)
 		sprintf (pr_string_temp, "%5.1f",v);
@@ -9278,6 +9336,27 @@ nolength:
 
 				if(thisarg < 0)
 					thisarg = argpos++;
+
+				if (o < end - 32 && !is64bit && !flags && width < 0)
+				{	//FTESurf Patch 2810
+					char *n = NULL;
+					if (isfloat && (*s == 'g' || *s == 'f') && (precision < 0 || *s == 'f'))
+						n = PF_PutFloat(o, GETARG_FLOAT(thisarg), *s == 'g', precision < 0 ? 6 : precision);
+					else if ((*s == 'd' || *s == 'i') && precision < 0 && (!isfloat || fabs(GETARG_FLOAT(thisarg)) < 1e15))
+					{
+						qint64_t i = GETARG_SNUMERIC(qint64_t, thisarg);
+						n = o;
+						if (i < 0)
+							*n++ = '-';
+						n = PF_PutUInt(n, i < 0 ? -i : i, 1);
+					}
+					if (n)
+					{
+						o = n;
+						s++;
+						continue;
+					}
+				}
 
 				if(o < end - 1)
 				{

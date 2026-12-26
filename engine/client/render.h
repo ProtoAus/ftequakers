@@ -437,6 +437,8 @@ void BE_GenModelBatches(struct batch_s **batches, const struct dlight_s *dl, uns
 void R_GAliasFlushSkinCache(qboolean final);
 float R_SourceLODMetric(float z);
 void R_GAlias_DrawBatch(struct batch_s *batch);
+qboolean R_AliasScreenRect(const struct batch_s *batch, const float *mvp, int *rect);	//FTESurf Patch 2765
+void R_AliasBoxesForget(void);
 void R_FindEntLeafs(struct model_s *w, pvscache_t *pc, const vec3_t mins, const vec3_t maxs);	//FTESurf Patch 1823 (renderer.c)
 qboolean R_EntLeafsBox(const pvscache_t *pc, vec3_t mins, vec3_t maxs);
 qboolean R_EntPVSSplit(struct model_s *wm, const vec3_t mins, const vec3_t maxs, const qbyte *pvs, int depth);	//gl_alias.c

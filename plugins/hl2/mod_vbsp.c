@@ -9790,7 +9790,7 @@ static void VBSP_BuildLightBIH(model_t *mod)
  * props outside the collision tree (non-solid, or no hull) and NOHULL displacements, opaque ones
  * only, so a translucent prop such as a vol_light cone cannot hide its own lamp's glow.
  * surf_jumble's ramps are non-solid props over player clips, and its wall-light glows drew
- * through them.  Built on the first trace that asks, so a server never pays.
+ * through them.  Built after the props' light warm (Patch 2812), without one on the first trace that asks: a server never pays.
  */
 //0 opaque, else why not: 1 not loaded, 2 not a mesh, 3 no skin, 4 no shader, 5 see-through
 static int VBSP_PropModelOpaque(const entity_t *ent)
@@ -9847,6 +9847,7 @@ static void VBSP_BuildVisualBIH(model_t *mod)
 	size_t i, j, count = prv->numstaticprops, props = 0;
 	unsigned int why[6] = {0};
 	int w;
+	double t0 = plugfuncs->GetSeconds();
 
 	prv->vis_built = true;
 	for (i = 0; i < prv->numdisplacements; i++)
@@ -9926,8 +9927,8 @@ static void VBSP_BuildVisualBIH(model_t *mod)
 		mod->cnodes = collisionnodes;
 		mod->funcs = funcs;
 	}
-	Con_DPrintf("%s: glare occluders %u draw-only props (declined %u see-through, %u no shader, %u unloaded, %u other), %u displacement triangles\n",
-		mod->name, (unsigned)props, why[5], why[4], why[1], why[2]+why[3], (unsigned)((l-leafs) - props));
+	Con_DPrintf("%s: glare occluders %u draw-only props (declined %u see-through, %u no shader, %u unloaded, %u other), %u displacement triangles, %.1f ms\n",
+		mod->name, (unsigned)props, why[5], why[4], why[1], why[2]+why[3], (unsigned)((l-leafs) - props), (plugfuncs->GetSeconds() - t0) * 1000);
 	plugfuncs->Free(leafs);
 }
 
@@ -13446,7 +13447,11 @@ static void VBSP_PrepareFrame(model_t *mod, refdef_t *r_refdef, int area, int cl
 		}
 		//Patch 1364: before the prop loop, so no prop is first solved in the frame that sees it
 		if (!prv->lightwarm_done && hl2_lt_prewarm && hl2_lt_prewarm->value > 0)
+		{
 			VBSP_PropLightWarm(mod, prv, r_refdef);
+			if (!prv->vis_built)	//FTESurf Patch 2812: the first glow in view built it, 4 to 14 ms into the first steps
+				VBSP_BuildVisualBIH(mod);
+		}
 
 		/*
 		FTESurf Patch 1889: walk this level's candidate list instead of every prop while the list stands -- the

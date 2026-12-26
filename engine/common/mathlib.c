@@ -20,6 +20,9 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 // mathlib.c -- math primitives
 
 #include "quakedef.h"
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 #include <math.h>
 
 vec3_t vec3_origin = {0,0,0};
@@ -471,15 +474,14 @@ vec_t Length(const vec3_t v)
 
 float Q_rsqrt(float number)
 {
-	int i;
+	union {float f; int i;} u;	//FTESurf Patch 2769: was read through a cast pointer, which -O2 may drop
 	float x2, y;
 	const float threehalfs = 1.5F;
 
 	x2 = number * 0.5F;
-	y  = number;
-	i  = * (int *) &y;						// evil floating point bit level hacking
-	i  = 0x5f3759df - (i >> 1);               // what the fuck?
-	y  = * (float *) &i;
+	u.f = number;							// evil floating point bit level hacking
+	u.i = 0x5f3759df - (u.i >> 1);            // what the fuck?
+	y  = u.f;
 	y  = y * (threehalfs - (x2 * y * y));   // 1st iteration
 //	y  = y * (threehalfs - (x2 * y * y));   // 2nd iteration, this can be removed
 
@@ -1011,6 +1013,17 @@ float *Matrix4x4_CM_NewTranslation(float x, float y, float z)
 //be aware that this generates two sorts of matricies depending on order of a+b
 void Matrix4_Multiply(const float *a, const float *b, float *out)
 {
+#if defined(__SSE2__)
+	//FTESurf Patch 2768: a column at a time, the same sums in the same order: bit for bit the lines below
+	const __m128 a0 = _mm_loadu_ps(a), a1 = _mm_loadu_ps(a+4), a2 = _mm_loadu_ps(a+8), a3 = _mm_loadu_ps(a+12);
+	__m128 c[4];
+	int i;
+	for (i = 0; i < 4; i++)
+		c[i] = _mm_add_ps(_mm_add_ps(_mm_add_ps(_mm_mul_ps(a0, _mm_set1_ps(b[i*4])), _mm_mul_ps(a1, _mm_set1_ps(b[i*4+1]))),
+			_mm_mul_ps(a2, _mm_set1_ps(b[i*4+2]))), _mm_mul_ps(a3, _mm_set1_ps(b[i*4+3])));
+	for (i = 0; i < 4; i++)
+		_mm_storeu_ps(out + i*4, c[i]);
+#else
 	out[0]  = a[0] * b[0] + a[4] * b[1] + a[8] * b[2] + a[12] * b[3];
 	out[1]  = a[1] * b[0] + a[5] * b[1] + a[9] * b[2] + a[13] * b[3];
 	out[2]  = a[2] * b[0] + a[6] * b[1] + a[10] * b[2] + a[14] * b[3];
@@ -1030,6 +1043,7 @@ void Matrix4_Multiply(const float *a, const float *b, float *out)
 	out[13] = a[1] * b[12] + a[5] * b[13] + a[9] * b[14] + a[13] * b[15];
 	out[14] = a[2] * b[12] + a[6] * b[13] + a[10] * b[14] + a[14] * b[15];
 	out[15] = a[3] * b[12] + a[7] * b[13] + a[11] * b[14] + a[15] * b[15];
+#endif
 }
 
 void Matrix3x4_RM_Transform3(const float *matrix, const float *vector, float *product)

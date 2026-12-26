@@ -4591,6 +4591,7 @@ static void Mod_DefaultMesh(galiasinfo_t *galias, const char *name, unsigned int
 void Mod_DestroyMesh(galiasinfo_t *galias)
 {
 #ifndef SERVERONLY
+	R_AliasBoxesForget();	//FTESurf Patch 2765
 	if (!qrenderer || !BE_VBO_Destroy)
 		return;
 	while(galias)

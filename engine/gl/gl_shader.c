@@ -8281,7 +8281,13 @@ done:;
 		{
 			pass = &s->passes[i];
 			if (pass->prog)
+			{	//FTESurf Patch 2764: its further maps are samplers of the same draw, not passes. Taken for passes, Source's Refract (three
+				//maps) went through the CPU on Vulkan, each vertex, each frame: surf_trick_xmasjungle's icicles, 0.9 ms
+				if (!pass->numtcmods && pass->tcgen == TC_GEN_BASE && (Shader_PassOneColour(pass) ||
+					((pass->rgbgen == RGB_GEN_VERTEX_LIGHTING || pass->rgbgen == RGB_GEN_VERTEX_EXACT) && pass->alphagen == ALPHA_GEN_VERTEX)))
+					i += max(1, pass->numMergedPasses) - 1;
 				continue;
+			}
 			if (pass->numtcmods || (s->passes[i].tcgen != TC_GEN_BASE && s->passes[i].tcgen != TC_GEN_LIGHTMAP) || !(s->passes[i].flags & SHADER_PASS_NOCOLORARRAY))
 			{
 				s->flags |= SHADER_NEEDSARRAYS;

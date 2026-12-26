@@ -24,6 +24,9 @@ assert portal.index('R_ObliqueNearClip(') < portal.index('VKBE_DrawChildScene();
 
 fixture = r'''
 #include <assert.h>
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 #include <math.h>
 #include <stdbool.h>
 #include <stddef.h>

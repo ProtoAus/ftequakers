@@ -1781,6 +1781,7 @@ typedef struct
 	GLuint fbo, rbcolour, rbdepth;
 	int w, h, samples, key;	//key: the targets' upload formats
 	int uw, uh;				//the part this use draws: the reflection target only grows
+	int cfmt;				//the samples' colour format (Patch 2766)
 	int colnum, depnum;		//and their texture names
 	int ssfbo;				//the single-sample FBO it resolves into (gl_rmain.c's fbo_gameview, or a capture's)
 	int maxsamples;
@@ -1955,6 +1956,7 @@ static qboolean MSAA_Begin(bemsaa_t *t, int samples, texid_t col, texid_t depth,
 		t->h = h;
 		t->samples = samples;
 		t->key = key;
+		t->cfmt = cfmt;
 		t->colnum = col->num;
 		t->depnum = depnum;
 		t->checked = 0;
@@ -2139,8 +2141,147 @@ static qboolean GLBE_PaneCopyRect(int vwidth, int vheight, int *rx, int *ry, int
 	return true;
 }
 
+/*FTESurf Patch 2765: the sorted model panes (GLBE_SubmitNearest) copy only what changed since the last copy: what the
+  panes drawn after it covered. surf_trick_xmasjungle's 32 icicles ($refractamount 1: they can sample anywhere, so
+  Patch 2198's rectangle is the whole screen) resolved and copied the screen 32 times a frame. Every pixel sampled is the
+  same as a whole copy's.*/
+static struct
+{
+	qboolean active;	//a pane of the list is being drawn
+	unsigned int calls;	//the copies it asked for
+	qboolean whole;	//all of the copy may be out of date, or only:
+	int stale[4];	//left, top, right, bottom (from the top left), empty when right <= left
+} be_panerun;
+//cuts the wanted rectangle (GL's: from the bottom left) to what is out of date. False: nothing is.
+static qboolean GLBE_PaneRunCopy(int *rx, int *ry, int *rw, int *rh)
+{
+	int x0, y0, x1, y1, bottom = r_refdef.pxrect.maxheight;
+	if (!be_panerun.active)
+		return true;
+	if (be_panerun.calls++)
+		be_panerun.whole = true;	//its own first draw has changed the screen too
+	if (be_panerun.whole)
+	{
+		if (!*rx && !*ry && *rw == vid.fbpwidth && *rh == vid.fbpheight)
+		{
+			be_panerun.whole = false;
+			be_panerun.stale[2] = be_panerun.stale[0];
+		}
+		return true;
+	}
+	x0 = max(*rx, be_panerun.stale[0]);
+	x1 = min(*rx + *rw, be_panerun.stale[2]);
+	y0 = max(*ry, bottom - be_panerun.stale[3]);
+	y1 = min(*ry + *rh, bottom - be_panerun.stale[1]);
+	if (x1 <= x0 || y1 <= y0)
+		return false;
+	if (x0 == be_panerun.stale[0] && x1 == be_panerun.stale[2] && y0 == bottom - be_panerun.stale[3] && y1 == bottom - be_panerun.stale[1])
+		be_panerun.stale[2] = be_panerun.stale[0];
+	*rx = x0, *ry = y0, *rw = x1 - x0, *rh = y1 - y0;
+	return true;
+}
+static void GLBE_PaneRunDrawn(const batch_t *pane)
+{
+	const shader_t *sh = pane->shader->remapto ? pane->shader->remapto : pane->shader;
+	const program_t *prog = sh->prog ? sh->prog : sh->passes[0].prog;
+	float m[16], modelview[16], mvp[16];
+	int rect[4];
+	if (!be_panerun.active || be_panerun.calls != 1 || sh->numdeforms || !prog || !prog->name || strncmp(prog->name, "vmt/refract", 11))
+		be_panerun.whole = true;	//more than its own vertices, where they are
+	be_panerun.active = false;
+	if (be_panerun.whole)
+		return;
+	R_RotateForEntity(m, modelview, pane->ent, pane->ent->model);
+	Matrix4_Multiply(r_refdef.m_projection_std, modelview, mvp);
+	if (!R_AliasScreenRect(pane, mvp, rect))
+		be_panerun.whole = true;
+	else if (be_panerun.stale[2] <= be_panerun.stale[0])
+		memcpy(be_panerun.stale, rect, sizeof(rect));
+	else if (rect[2] > rect[0] && rect[3] > rect[1])
+	{
+		be_panerun.stale[0] = min(be_panerun.stale[0], rect[0]);
+		be_panerun.stale[1] = min(be_panerun.stale[1], rect[1]);
+		be_panerun.stale[2] = max(be_panerun.stale[2], rect[2]);
+		be_panerun.stale[3] = max(be_panerun.stale[3], rect[3]);
+	}
+}
+
+/*FTESurf Patch 2766: a multisampled scene's copy is one resolve straight into $currentrender's texture: the resolve target
+  in between took five framebuffer switches, a resolve and a copy, 30 us of driver time each, 32 a frame on
+  surf_trick_xmasjungle. A resolve needs the samples' own format, so the texture has it, its alpha read as 1 like GL_RGB's.
+  With a float scene the copy is float too then, as on Vulkan: GL_RGB clamped what is brighter than white.*/
+#ifndef GL_STATIC
+static GLuint be_currentfbo;	//only be_currentfbotex, $currentrender's storage
+static int be_currentfbotex;	//0: attach it first
+static qboolean be_currentfbobad, be_currentalpha1;	//its texture's alpha reads 1
+static void GLBE_CurrentFBOFree(void)
+{
+	if (be_currentfbo)
+		qglDeleteFramebuffersEXT(1, &be_currentfbo);
+	be_currentfbo = 0;
+	be_currentfbotex = 0;
+	be_currentfbobad = false;
+	be_currentalpha1 = false;
+}
+//the format $currentrender's storage needs for it, or 0
+static GLenum GLBE_ResolveFormat(GLenum fmt)
+{
+	static float asked; static qboolean swizzle;
+	if (asked != gl_config.glversion)
+	{
+		asked = gl_config.glversion;
+		swizzle = !gl_config_gles && (gl_config.glversion >= 3.3 || GL_CheckExtension("GL_ARB_texture_swizzle"));
+	}
+	if (r_refract_copyrect.ival != 1 || be_currentfbobad || !be_msaa.fbo)
+		return 0;
+	if (be_msaa.cfmt != GL_RGBA16F && be_msaa.cfmt != GL_RGBA8)
+		return 0;
+	if (fmt == GL_RGB)
+		return swizzle ? be_msaa.cfmt : 0;
+	return (fmt == be_msaa.cfmt) ? fmt : 0;
+}
+static qboolean GLBE_ResolveCurrent(int x, int y, int w, int h)
+{
+	bemsaa_t *t = &be_msaa;
+	if (r_refract_copyrect.ival != 1 || be_currentfbobad || !t->active || t->broken || shaderstate.fbo_current != t->fbo ||
+		be_currentfmt != t->cfmt || x + w > min(t->uw, be_currentw) || y + h > min(t->uh, be_currenth) ||
+		!(t->checked & GL_COLOR_BUFFER_BIT))	//the first resolve is error-checked, by MSAA_Blit
+		return false;
+	if (!be_currentfbotex)
+	{
+		GLenum status;
+		if (!be_currentfbo)
+			qglGenFramebuffersEXT(1, &be_currentfbo);
+		qglBindFramebufferEXT(GL_FRAMEBUFFER_EXT, be_currentfbo);
+		qglFramebufferTexture2DEXT(GL_FRAMEBUFFER_EXT, GL_COLOR_ATTACHMENT0_EXT, GL_TEXTURE_2D, shaderstate.temptexture->num, 0);
+		status = qglCheckFramebufferStatusEXT(GL_FRAMEBUFFER_EXT);
+		qglBindFramebufferEXT(GL_FRAMEBUFFER_EXT, t->fbo);
+		if (status != GL_FRAMEBUFFER_COMPLETE_EXT)
+		{
+			be_currentfbobad = true;
+			return false;
+		}
+		be_currentfbotex = shaderstate.temptexture->num;
+	}
+	if (be_scissoron)
+		qglDisable(GL_SCISSOR_TEST);
+	qglBindFramebufferEXT(GL_READ_FRAMEBUFFER, t->fbo);
+	qglBindFramebufferEXT(GL_DRAW_FRAMEBUFFER, be_currentfbo);
+	qglBlitFramebufferEXT(x, y, x+w, y+h, x, y, x+w, y+h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+	qglBindFramebufferEXT(GL_DRAW_FRAMEBUFFER, t->fbo);
+	if (be_scissoron)
+		qglEnable(GL_SCISSOR_TEST);
+	return true;
+}
+#else
+#define GLBE_CurrentFBOFree()
+#define GLBE_ResolveFormat(fmt) 0
+#define GLBE_ResolveCurrent(x,y,w,h) false
+#endif
+
 static void T_Gen_CurrentRender(int tmu, qboolean pane)
 {
+	GLenum resolvefmt;
 	int vwidth, vheight;
 	int pwidth = vid.fbpwidth;
 	int pheight = vid.fbpheight;
@@ -2192,6 +2333,9 @@ static void T_Gen_CurrentRender(int tmu, qboolean pane)
 		fmt = GL_SRGB8_EXT;
 	else
 		fmt = GL_RGB;
+	resolvefmt = GLBE_ResolveFormat(fmt);
+	if (resolvefmt)
+		fmt = resolvefmt;
 
 	// copy the scene to texture
 	if (!TEXVALID(shaderstate.temptexture))
@@ -2200,11 +2344,20 @@ static void T_Gen_CurrentRender(int tmu, qboolean pane)
 		qglGenTextures(1, &shaderstate.temptexture->num);
 	}
 	GL_MTBind(tmu, GL_TEXTURE_2D, shaderstate.temptexture);
-	if (be_currentw == vwidth && be_currenth == vheight && be_currentfmt == fmt &&
-		GLBE_PaneCopyRect(vwidth, vheight, &rx, &ry, &rw, &rh))
+	if (be_currentw != vwidth || be_currenth != vheight || be_currentfmt != fmt)
+		be_panerun.whole = true;
+	rx = ry = 0;
+	rw = vwidth;
+	rh = vheight;
+	GLBE_PaneCopyRect(vwidth, vheight, &rx, &ry, &rw, &rh);
+	if (!GLBE_PaneRunCopy(&rx, &ry, &rw, &rh))
+		return;
+	if (be_currentw == vwidth && be_currenth == vheight && be_currentfmt == fmt && (rw != vwidth || rh != vheight))
 	{	//FTESurf Patch 2198: a refractive model pane's own rectangle, into the storage already there
 		if (!shaderstate.force2d)
 			r_vs_copies++, r_vs_copypixels += (double)rw * rh;
+		if (GLBE_ResolveCurrent(rx, ry, rw, rh))
+			return;
 		msread = GLBE_SceneMSAA_ReadBegin(rx, ry, rw, rh, false);
 		qglCopyTexSubImage2D(GL_TEXTURE_2D, 0, rx, ry, rx, ry, rw, rh);
 		if (msread)
@@ -2213,6 +2366,8 @@ static void T_Gen_CurrentRender(int tmu, qboolean pane)
 	}
 	if (!shaderstate.force2d)	//FTESurf Patch 878: r_viewstats counts the scene's
 		r_vs_copies++, r_vs_copypixels += (double)vwidth * vheight;
+	if (be_currentw == vwidth && be_currenth == vheight && be_currentfmt == fmt && GLBE_ResolveCurrent(0, 0, vwidth, vheight))
+		return;
 	msread = GLBE_SceneMSAA_ReadBegin(0, 0, vwidth, vheight, false);	//FTESurf Patch 1260
 	//FTESurf Patch 866: copy into the storage the last copy allocated; CopyTexImage2D
 	//reallocated it for every batch that samples the screen (Refract at hl2_refract 1).
@@ -2223,6 +2378,14 @@ static void T_Gen_CurrentRender(int tmu, qboolean pane)
 		be_currentw = vwidth;
 		be_currenth = vheight;
 		be_currentfmt = fmt;
+#ifndef GL_STATIC
+		be_currentfbotex = 0;
+		if (resolvefmt || be_currentalpha1)
+		{
+			be_currentalpha1 = resolvefmt && !(vid.flags & VID_FP16);
+			qglTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_A, be_currentalpha1 ? GL_ONE : GL_ALPHA);
+		}
+#endif
 		qglCopyTexImage2D(GL_TEXTURE_2D, 0, fmt, 0, 0, vwidth, vheight, 0);
 		qglTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
 		qglTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
@@ -2699,6 +2862,7 @@ void GLBE_DestroyFBOs(void)
 		Image_DestroyTexture(shaderstate.temptexture);
 		shaderstate.temptexture = r_nulltex;
 	}
+	GLBE_CurrentFBOFree();	//FTESurf Patch 2766
 	be_currentw = be_currenth = 0;	//FTESurf Patch 866: the next copy allocates
 
 	//shadowmapping stuff
@@ -12188,6 +12352,8 @@ static void GLBE_SubmitPaneLayersFrom(const batch_t *pane, size_t start)
 }
 static void GLBE_SubmitPaneLayers(const batch_t *pane)
 {
+	if (be_panelayers)
+		be_panerun.whole = true;	//Patch 2765
 	GLBE_SubmitPaneLayersFrom(pane, 0);	//a pane pointer belongs to one view
 }
 static void GLBE_RestorePaneLayers(size_t start)
@@ -12232,11 +12398,15 @@ static void GLBE_SubmitNearest(batch_t *world, batch_t *dynamic)
 			n++;
 		}
 	qsort(panes, n, sizeof(*panes), GLBE_NearPaneCompare);
+	be_panerun.whole = true;
 	for (i = 0; i < n; i++)
 	{
 		one = *panes[i].batch;
 		one.next = NULL;
+		be_panerun.active = r_refract_copyrect.ival && !r_refdef.recurse;	//Patch 2765
+		be_panerun.calls = 0;
 		GLBE_SubmitMeshesSortList(&one);
+		GLBE_PaneRunDrawn(panes[i].batch);
 		GLBE_SubmitPaneLayers(panes[i].batch);	//Patch 1268
 	}
 	if (panes != stackpanes)
