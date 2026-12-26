@@ -1229,6 +1229,50 @@ static void CL_SendDownloadStartRequest(downloadlist_t *pending)
 //Do any reloading for the file that just reloaded.
 static void CL_AutoMountForConnectedMap(const char *worldname);
 static void CL_AutoMountForget_Map(void);
+/*FTESurf Patch 2787: a server that has its csprogs.dat packed says so in the serverinfo. Its packed copy is asked for once a
+  connection, where nothing is known to be wrong with it: every other pull of the file, a repeated one too, is the plain one.*/
+#define CSPROGS_PACKED "csprogs.dat.gz"
+static const char *CL_CSProgs_Remote(const char *csname)
+{
+	downloadlist_t *dl;
+	if (strcmp(csname, "csprogs.dat") || cls.protocol != CP_QUAKEWORLD || !*InfoBuf_ValueForKey(&cl.serverinfo, "*csprogsgz"))
+		return csname;
+	for (dl = cl.faileddownloads; dl; dl = dl->next)
+		if (!strcmp(dl->rname, CSPROGS_PACKED))
+			return csname;
+	return CSPROGS_PACKED;
+}
+/*...and it is unpacked in the temporary file, before that gets its name: nothing else ever sees the packed bytes. What is not
+  the file the serverinfo advertises is left as it is: it fails that check again where it is loaded, and is pulled plain.*/
+static void CL_CSProgs_Unpack(qdownload_t *dl)
+{
+	unsigned int sum = strtoul(InfoBuf_ValueForKey(&cl.serverinfo, "*csprogs"), NULL, 0);
+	size_t rawlen = strtoul(InfoBuf_ValueForKey(&cl.serverinfo, "*csprogssize"), NULL, 0);
+	size_t len = dl->size;
+	qbyte *buf;
+	vfsfile_t *f;
+	if (strcmp(dl->remotename, CSPROGS_PACKED) || !dl->file || !rawlen || rawlen > 64*1024*1024 || !len || len > rawlen)
+		return;
+	VFS_CLOSE(dl->file);
+	dl->file = NULL;
+	buf = BZ_Malloc(rawlen + len);
+	f = FS_OpenVFS(dl->tempname+dl->prefixbytes, "rb", dl->fsroot);
+	if (f)
+	{
+		qboolean ok = VFS_READ(f, buf + rawlen, len) == len;
+		VFS_CLOSE(f);
+		if (ok && FS_GZ_Unpack(buf + rawlen, len, buf, rawlen) && LittleLong(CalcHashInt(&hash_md4, buf, rawlen)) == sum &&
+			(f = FS_OpenVFS(dl->tempname+dl->prefixbytes, "wb", dl->fsroot)))
+		{
+			VFS_WRITE(f, buf, rawlen);
+			VFS_CLOSE(f);
+		}
+		else
+			Con_Printf("%s: not the file this server advertises\n", dl->remotename);
+	}
+	BZ_Free(buf);
+}
+
 void CL_DownloadFinished(qdownload_t *dl)
 {
 	int i;
@@ -1241,6 +1285,7 @@ void CL_DownloadFinished(qdownload_t *dl)
 	Q_strncpyz(filename, dl->localname, sizeof(filename));
 	Q_strncpyz(tempname, dl->tempname, sizeof(tempname));
 
+	CL_CSProgs_Unpack(dl);
 	DL_Abort(dl, QDL_COMPLETED);
 	localgame = false;
 #ifndef CLIENTONLY
@@ -2070,7 +2115,7 @@ static int CL_LoadModels(int stage, qboolean dontactuallyload)
 						if (CL_CheckOrEnqueDownloadFile(csname, str, DLLF_REQUIRED|DLLF_OVERWRITE))
 							return -1;	//re-pulling a fresh copy
 					}
-					if (CL_CheckOrEnqueDownloadFile(csname, str, DLLF_REQUIRED))
+					if (CL_CheckOrEnqueDownloadFile(CL_CSProgs_Remote(csname), str, DLLF_REQUIRED))
 						return -1;	//its kinda required
 				}
 				else
@@ -2597,7 +2642,7 @@ static void Sound_CheckDownloads (void)
 				//Patch 362: a matching local csprogs.dat needs no download (and CSQC_CheckDownload
 				//caches it).  Until 362's list-order fix this ran with no serverinfo, so never here.
 				if (!CSQC_CheckDownload(csname, chksum, strtoul(InfoBuf_ValueForKey(&cl.serverinfo, "*csprogssize"), NULL, 0)))
-					CL_CheckOrEnqueDownloadFile(csname, str, DLLF_REQUIRED);
+					CL_CheckOrEnqueDownloadFile(CL_CSProgs_Remote(csname), str, DLLF_REQUIRED);
 			}
 			else
 			{
@@ -3425,6 +3470,8 @@ static void CL_ParseChunkedDownload(qdownload_t *dl)
 		dl->sizeunknown = false;
 
 		dl->starttime = Sys_DoubleTime();
+		if (chunkrate < 200)	//FTESurf Patch 2787: 200 KB a second to begin with; from 30 it took over 3 seconds to get to 1 MB
+			chunkrate = 200;
 
 		/*
 		strcpy(cls.downloadname, svname);

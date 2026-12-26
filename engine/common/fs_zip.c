@@ -697,6 +697,26 @@ qboolean FS_GZ_CompressFile(vfsfile_t *in, vfsfile_t *out, qofs_t expect, volati
 	return ok;
 }
 
+/*FTESurf Patch 2787: a gzip file in memory that holds exactly outlen bytes. False for anything else, and never a byte past
+  outlen: for what came from a server.*/
+qboolean FS_GZ_Unpack(const qbyte *data, size_t len, qbyte *out, size_t outlen)
+{
+	z_stream strm;
+	int ret;
+	if (!ZLIB_LOADED() || len > 0x40000000 || outlen > 0x40000000)
+		return false;
+	memset(&strm, 0, sizeof(strm));
+	strm.next_in = (qbyte*)data;
+	strm.avail_in = len;
+	strm.next_out = out;
+	strm.avail_out = outlen;
+	if (qinflateInit2(&strm, MAX_WBITS|16) != Z_OK)
+		return false;
+	ret = qinflate(&strm, Z_FINISH);
+	qinflateEnd(&strm);
+	return ret == Z_STREAM_END && !strm.avail_out;
+}
+
 /*FTESurf Patch 2727: a block of memory as a gzip file, unpacked again and compared before it is handed back. NULL when
   that fails, when it would save under a quarter, or once *stop is set. For any thread; free the result with BZ_Free.*/
 qbyte *FS_GZ_Pack(const qbyte *data, size_t len, size_t *outlen, const volatile qboolean *stop)

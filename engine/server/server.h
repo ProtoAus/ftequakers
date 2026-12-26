@@ -491,6 +491,7 @@ typedef struct client_s
 	double			qcacct_steps;		//...and the join steps let through while it owed too much (SV_QCAcctJoinStep)
 	qboolean		resendall_done;		//FTESurf P2036: SV_ResendAllDue (sv_user.c): a -1 ack was handled since the netchan
 	int				resendall_seq, resendall_unrel;	//...was at these outgoing sequences
+	int				signonmsgsize;	//FTESurf Patch 2786: netchan.message.maxsize outside the sign-on; 0 while it is that
 	qboolean		cmdecho_open;		//FTESurf P1998: developer echo of its commands (sv_user.c SV_CommandEcho)
 	double			cmdecho_tokens, cmdecho_time;
 	unsigned int	cmdecho_held;
@@ -1428,6 +1429,7 @@ void MSV_OpenUserDatabase(void);
 // sv_init.c
 //
 void SV_SpawnServer (const char *server, const char *startspot, qboolean noents, qboolean usecinematic, int playerslots);
+vfsfile_t *SV_CSQCPack_Open(void);	//FTESurf Patch 2787
 void SV_UnspawnServer (void);
 void SV_FlushSignon (qboolean force);
 void SV_UpdateMaxPlayers(int newmax);

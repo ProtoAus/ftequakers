@@ -3391,6 +3391,11 @@ void SV_DoDirectConnect(svconnectinfo_t *fte_restrict info)
 		ncflags |= NCF_STUNAWARE;
 	Netchan_Setup (ncflags, &newcl->netchan, &info->adr, info->qport,
 					info->mtu?info->mtu:atoi(Info_ValueForKey (info->seat[0].info, "mtu")));
+	/*FTESurf Patch 2786: packets start at the size every path carries and the netchan's own probes grow them from there, a
+	  round trip each. Started at the size the client asked for, a path that silently drops those (some tunnels) lost the
+	  same reliable message six times before the netchan gave that size up.*/
+	if (newcl->netchan.flags & NCF_FRAGABLE)
+		newcl->netchan.mtu_cur = min(newcl->netchan.mtu_cur, newcl->netchan.mtu_min);
 
 #ifdef HUFFNETWORK
 	if (info->huffcrc)

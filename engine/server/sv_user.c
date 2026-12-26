@@ -1920,6 +1920,31 @@ void SVQW_Modellist_f (void)
 	host_client->prespawn_allow_modellist = true;
 }
 
+/*FTESurf Patch 2786: the sign-on goes out one reliable message at a time, and the next waits for the client to acknowledge
+  it: a round trip each, and up to 80 ms more, as a client that is loading answers 12.5 times a second. Each held some 720
+  bytes, so surf_trick_xmasjungle's 25 KB took 35 of them: 4.4 seconds of every join and map change at 100 ms ping, 7.8 at
+  200. A client that can put a split packet together again (NCF_FRAGABLE) gets as much at once as a new TCP connection
+  would. From its spawn on a message is one packet again: what is lost with a part of it is all of it.*/
+#define SIGNON_PACKETS 10
+static void SV_SignonMessageSize(client_t *client)
+{
+	netchan_t *chan = &client->netchan;
+	if (client->state >= cs_spawned)
+	{
+		if (client->signonmsgsize && !client->num_backbuf && chan->message.cursize <= client->signonmsgsize/2)
+		{
+			chan->message.maxsize = client->signonmsgsize;
+			client->signonmsgsize = 0;
+		}
+	}
+	else if (!client->signonmsgsize/*the probes raise mtu_cur meanwhile*/ && ISQWCLIENT(client) && (chan->flags & NCF_FRAGABLE)
+		&& chan->message.maxsize && chan->message.maxsize < SIGNON_PACKETS*chan->mtu_cur && SIGNON_PACKETS*chan->mtu_cur < sizeof(chan->message_buf)/2)
+	{
+		client->signonmsgsize = chan->message.maxsize;
+		chan->message.maxsize = SIGNON_PACKETS*chan->mtu_cur;
+	}
+}
+
 void SV_SendClientPrespawnInfo(client_t *client)
 {
 	qboolean started;
@@ -1931,6 +1956,8 @@ void SV_SendClientPrespawnInfo(client_t *client)
 	int maxsize;
 	//much of this function is written to fill packets enough to overflow them (assuming max packet sizes are large enough), but some bits are lazy and just backbuffer as needed.
 	//FIXME: have per-stage indicies, to allow returning to a previous stage when new precaches or whatever get added
+
+	SV_SignonMessageSize(client);
 
 	if (client->num_backbuf || client->prespawn_stage == PRESPAWN_COMPLETED)
 	{
@@ -1947,6 +1974,8 @@ void SV_SendClientPrespawnInfo(client_t *client)
 		if (maxsize < 500)
 			maxsize = 500;
 	}
+	if (client->signonmsgsize)
+		maxsize = client->netchan.message.maxsize - MAX_QWMSGLEN;	//room for what one step below writes
 
 	if (client->prespawn_stage == PRESPAWN_PROTOCOLSWITCH)
 	{
@@ -5096,9 +5125,14 @@ void SV_BeginDownload_f(void)
 		host_client->download = NULL;
 	}
 
-	result = SV_LocateDownload(name, &loc, &redirection, false);
+	if (!strcmp(name, "csprogs.dat.gz") && SV_AllowDownload("csprogs.dat") && (host_client->download = SV_CSQCPack_Open()))
+		result = 0;	//FTESurf Patch 2787: not a file, the packed copy of what the serverinfo advertises
+	else
+		result = SV_LocateDownload(name, &loc, &redirection, false);
 
-	if (result == DLERR_SV_PACKAGE)
+	if (host_client->download)
+		;
+	else if (result == DLERR_SV_PACKAGE)
 	{
 		//package download
 		result = 0;

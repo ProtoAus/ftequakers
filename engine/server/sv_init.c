@@ -19,6 +19,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 */
 
 #include "quakedef.h"
+#include "fs.h"
 #include "pr_common.h"
 #ifdef SQL
 #include "sv_sql.h"
@@ -48,6 +49,106 @@ extern cvar_t	sv_cheats;
 extern cvar_t	sv_bigcoords;
 extern cvar_t	sv_gamespeed;
 extern cvar_t	sv_csqc_progname;
+/*FTESurf Patch 2787: the client script this server advertises, as a gzip file: 1.7 MB instead of 8.2, once per player and
+  update. Packed from the very bytes whose checksum goes into the serverinfo; "*csprogsgz" appears there once it is ready. A
+  client that knows the key asks for csprogs.dat.gz (SV_BeginDownload_f), any other for csprogs.dat as before.
+  It has a thread of its own, begun once the map is up: on a loader thread the map load waited 0.4 seconds for it.*/
+static struct
+{
+	unsigned int sum;	//of the plain bytes
+	size_t rawlen;
+	qbyte *raw;	//still to pack
+	qbyte *data;	//NULL: not packed (yet)
+	size_t len;
+	unsigned int job;
+} sv_csqcpack;
+#ifdef MULTITHREAD
+typedef struct
+{
+	void *thread;
+	unsigned int job;
+	qbyte *raw, *data;
+	size_t rawlen, len;
+} csqcpackjob_t;
+static void SV_CSQCPack_Done(void *ctx, void *data, size_t a, size_t b)
+{
+	csqcpackjob_t *j = ctx;
+	Sys_WaitOnThread(j->thread);
+	BZ_Free(j->raw);
+	if (j->job == sv_csqcpack.job && j->data)
+	{
+		sv_csqcpack.data = j->data;
+		sv_csqcpack.len = j->len;
+		InfoBuf_SetValueForStarKey(&svs.info, "*csprogsgz", va("0x%x", (unsigned int)j->len));
+	}
+	else if (j->data)
+		BZ_Free(j->data);	//another file since
+	Z_Free(j);
+}
+static int SV_CSQCPack_Thread(void *arg)
+{
+	static const volatile qboolean never = false;
+	csqcpackjob_t *j = arg;
+	j->data = FS_GZ_Pack(j->raw, j->rawlen, &j->len, &never);
+	COM_AddWork(WG_MAIN, SV_CSQCPack_Done, j, NULL, 0, 0);
+	return 0;
+}
+#endif
+static void SV_CSQCPack_Start(void)
+{
+#ifdef MULTITHREAD
+	csqcpackjob_t *j;
+	if (!sv_csqcpack.raw)
+		return;
+	j = Z_Malloc(sizeof(*j));
+	j->job = sv_csqcpack.job;
+	j->raw = sv_csqcpack.raw;
+	j->rawlen = sv_csqcpack.rawlen;
+	sv_csqcpack.raw = NULL;
+	j->thread = Sys_CreateThread("csqcpack", SV_CSQCPack_Thread, j, THREADP_IDLE, 0);
+	if (!j->thread)
+	{
+		BZ_Free(j->raw);
+		Z_Free(j);
+	}
+#endif
+}
+static void SV_CSQCPack(const void *file, size_t len, unsigned int sum)
+{
+	if (file && sv_csqcpack.data && sv_csqcpack.sum == sum && sv_csqcpack.rawlen == len)
+	{	//the last map's
+		InfoBuf_SetValueForStarKey(&svs.info, "*csprogsgz", va("0x%x", (unsigned int)sv_csqcpack.len));
+		return;
+	}
+	InfoBuf_SetValueForStarKey(&svs.info, "*csprogsgz", "");
+	if (sv_csqcpack.data)
+		BZ_Free(sv_csqcpack.data);
+	if (sv_csqcpack.raw)
+		BZ_Free(sv_csqcpack.raw);
+	sv_csqcpack.data = sv_csqcpack.raw = NULL;
+	sv_csqcpack.job++;
+#ifdef MULTITHREAD
+	if (!file || !isDedicated)
+		return;
+	sv_csqcpack.sum = sum;
+	sv_csqcpack.rawlen = len;
+	sv_csqcpack.raw = BZ_Malloc(len);
+	memcpy(sv_csqcpack.raw, file, len);
+#endif
+}
+vfsfile_t *SV_CSQCPack_Open(void)
+{
+	vfsfile_t *f = sv_csqcpack.data?FS_OpenTemp():NULL;
+	if (f && VFS_WRITE(f, sv_csqcpack.data, sv_csqcpack.len) != sv_csqcpack.len)
+	{
+		VFS_CLOSE(f);
+		return NULL;
+	}
+	if (f)
+		VFS_SEEK(f, 0);
+	return f;
+}
+
 char sv_csqc_sha256[65];	/*P1090: the csprogs this map served, lowercase hex; "" for none*/
 extern cvar_t	sv_calcphs;
 extern cvar_t	sv_playerslots, maxclients, maxspectators;
@@ -1286,6 +1387,7 @@ void SV_SpawnServer (const char *server, const char *startspot, qboolean noents,
 		InfoBuf_SetValueForStarKey(&svs.info, "*csprogs", text);
 		sprintf(text, "0x%x", (unsigned int)fsz);
 		InfoBuf_SetValueForStarKey(&svs.info, "*csprogssize", text);
+		SV_CSQCPack(strcmp(csprogsname, "csprogs.dat")?NULL:file, fsz, sv.csqcchecksum);
 		if (strcmp(csprogsname, "csprogs.dat"))
 			InfoBuf_SetValueForStarKey(&svs.info, "*csprogsname", csprogsname);
 		else
@@ -1316,6 +1418,7 @@ void SV_SpawnServer (const char *server, const char *startspot, qboolean noents,
 					   "will get NO client gamecode (and so no HUD) until this is fixed.\n",
 					   csprogsname);
 		sv.csqcchecksum = 0;
+		SV_CSQCPack(NULL, 0, 0);
 		InfoBuf_SetValueForStarKey(&svs.info, "*csprogs", "");
 		InfoBuf_SetValueForStarKey(&svs.info, "*csprogssize", "");
 		InfoBuf_SetValueForStarKey(&svs.info, "*csprogsname", "");
@@ -1867,6 +1970,9 @@ MSV_OpenUserDatabase();
 	InfoBuf_SetValueForKey (&svs.info, "map", svs.name);
 	if (sv.allocated_client_slots != 1)
 		Con_TPrintf ("Server spawned.\n");	//misc filenotfounds can be misleading.
+#ifdef PEXT_CSQC
+	SV_CSQCPack_Start();
+#endif
 
 	if (!startspot)
 	{
