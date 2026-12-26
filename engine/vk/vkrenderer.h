@@ -635,6 +635,10 @@ void VKBE_SourceLightEntities(dlight_t *light, const vec3_t colour, const qbyte 
 void VKBE_SourceLightBarrier(void);
 void VKBE_DrawCrepuscularLight(dlight_t *dl, float *colour);
 extern cvar_t vk_source_light_groups, vk_source_light_group_stats;
+void VKBE_LampPass(const qbyte *vis, unsigned int ignoreflags);	//FTESurf Patch 2762: vk_rt_lamps.h
+qboolean VKBE_LampWhole(const dlight_t *dl);
+void VKBE_LampEnd(void);
+extern cvar_t vk_rt_lamps;
 
 struct vk_shadowbuffer;
 struct vk_shadowbuffer *VKBE_GenerateShadowBuffer(vecV_t *verts, int numverts, index_t *indicies, int numindicies, qboolean istemp);

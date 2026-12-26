@@ -303,6 +303,134 @@ Part of it is Patches 2707 to 2747, which the lobbies did not have yet. About 10
 
 These players send 66 packets a second. A client sends 100 on bhop and trick maps, and at that rate a full server (31 players that never stand still) answers later: xmasjungle 11 ms, 99% within 33, one A76 core at its limit; benchpressed 5.6 and 49. Several full servers at once on the four A76 cores, each map at its own rate, 27 Dec: with four (kitsune, utopia, xmasjungle, benchpressed; 124 players) the usual reply takes 1.2, 1.6, 11.5 and 4.9 ms and 99% come within 14, 15, 23 and 36. With six (lux and ace too; 186 players) it takes 5 to 17 ms, but 1% take longer than 50 to 280: four full servers are what the NanoPi carries smoothly. A core of its own for each server was no better than all four sharing them.
 
+## Patch 2763 — OpenGL: a prop sums only the shine-only lights that reach it (engine gl/gl_backend.c, gl_vidcommon.c, shader.h; HL2 vmt/vertexlit.glsl)
+
+**Problem.** Strata's specular-only lights are summed in the props' own pass (P2171), sorted by how far they are from the world, and each prop's draw summed them all up to the last one that reaches it. On bhop_naissancee_act1a 163 of them hang over props far outside the walls, a few props each, so nearly every pixel went through most of the table: up to 20 ms of GPU a frame. And every prop drawn in a run of copies carried five texels for lamps on every map, also where there are none.
+
+**Change.** A prop lists the ones that reach it, up to 16, as it already lists its lamps (`gl_lamplist_s::fidx`); with more it sums the table as before. Without a lamp table a run carries no lamp texels at all (`e_instlampbase` -1). `r_gl_rt_fill 2` sums as before, to compare.
+
+**Verified.** 24 fixed views on the two maps, 1080p, 4x MSAA, RTX 2080 SUPER, the build before against this one, the new one twice. act1a: 3.5 to 23.1 ms a frame before, 0.7 to 7.4 after (12.6 to 1.1, 18.0 to 1.4, 21.0 to 1.1 or 1.5). act1ab: 0.8 to 20.7 before, 0.6 to 10.8 after. Half of it or more is there with `r_gl_rt_fill 2` as well (21.0 to 5.8): the driver makes better code of the changed loop, why was not looked into. Pictures: list or whole table, not one pixel different; against the build before at most 0.0003 of 255 on average. Other maps are neither faster nor slower: 22 views on six, 1.50, 1.51 and 1.48 ms (before, after, before), same pictures. Not faster: the one view where a material that cannot sum them is lit (act1a, 7 ms, a pass for each light on the processor).
+
+## Patch 2762 — Vulkan sums the map's unshadowed lamps in one draw a prop, as OpenGL does (engine vk/vk_rt_lamps.h new, vk_backend.c, vk_init.c, vk_source_light_groups.h, vkrenderer.h, gl/gl_shadow.c, gl_backend.c, shader.h, r_vmtvulkan.h, shaders/vulkan/rtlight_lamps.glsl new)
+
+**Problem.** P2166 and P2171 were OpenGL only. On Vulkan each `light_rt` lamp and specular-only light in view walked the whole entity list and drew every prop it touches again: 61 walks and 8,202 draws a frame at the start of bhop_naissancee_act1ab, 17 ms; 105 ms at another spot. It also left lights out: a light was skipped when its own cluster was not in the view's PVS, though what it lights was.
+
+**Change.** Before the light loop the lights of the view go into one uniform block (`rtlight_lamps`, 64 KB), and each lit prop gets one additive draw that sums the ones reaching it; its list comes in the push constants. A wall sums the specular-only lights that reach the world. The lamps keep their own passes on the walls, a few faces each, and so does anything with a light program of its own (smoke, lit sprites). The terms, the order and the eligibility are OpenGL's. `vk_rt_lamps 0` goes back; 2 prints counts. Off with `r_glsl_pbr`, `vk_source_rt_basis 0`, VR, and a GPU with less than 64 KB of uniform range.
+
+**Verified.** 24 fixed views on the two maps, 1080p, 4x MSAA, RTX 2080 SUPER, off and on in one run, twice. act1ab: the start 9.4 to 3.5 ms, the worst 105 to 7.5, 117 to 8.1; act1a's worst 11.1 to 3.6. Most others gain too; one loses 0.2 ms, to lights that were left out before. Against OpenGL the pictures were off by up to 4.4 of 255 on average on act1a and 31 on act1ab, now 0.2 to 0.3 and at most 1.9. Two dark views outside act1ab's walls still differ from OpenGL in 4% of the pixels (red-lit props are brighter on Vulkan), before and after alike; why was not looked into. Eight other maps, 32 views: the same pictures within what two runs differ, 1.09, 1.10 and 1.13 ms (before, after, before). The Windows client, server and plugin build. Not tested: AMD, Intel, a Windows PC, the Vulkan validation layer.
+
+## Patch 2761 — The body near the start of bhop_canals is walk-through (cfg/maps entity fix)
+
+**Problem.** Lex, 27 Dec: that body should let a player through, as in CS:S. All 19 `prop_ragdoll` on the map are debris there (spawnflags 4). `SV_SpawnProp` makes a ragdoll non-solid unless the map writes `solid`, and this map writes 6, so the body (hammerid 1843, `arlene_ragdoll`) stood solid in the pose it was placed in, not where its doll fell. Pressing into it was also the most expensive spot known on any map: 9 ms after P2754.
+
+**Change.** `cfg/maps/entfix_bhop_canals.cfg` (P890) sets that one body's `solid` to 0. The other 18 on bhop_canals and nine headcrabs on ahop_outlands also carry 6 and stay solid; the eight on four other maps never were.
+
+**Verified.** The applier compiled out of the engine, on the map's real lump: 1 modified, 2,694 objects before and after, that one value different. In the game: dropped at 28 spots round it, the player came to rest on the body or was pushed off it at six with `sv_entfix 0`, and with the fix fell to the floor at all of them; the other 22 are the same. Walking through it goes straight on instead of being turned aside. Old saves and an old replay still open. The physent digest moves near the body: `pm_verify` refuses (cannot say) an older bhop_canals run unless the map is loaded with `sv_entfix 0`. Boards, times, replays and saves do not read it. The lobbies need the file too.
+
+## Patch 2760 — Materials that differ only in their tint share a shader: first visits without freezes (engine gl/gl_shader.c, gl_backend.c, gl_vidcommon.c, shader.h, client/renderer.c, vk/vk_backend.c, vk_rigid_props.h, vk_source_light_groups.h, shaders/vulkan, gl/r_vmtvulkan.h)
+
+**Problem.** A material's colour, reflection tint, saturation and contrast were part of its program's name, so each paint colour compiled the same 800 lines again, about 50 ms a permutation. On a first visit the warm-up behind the loading screen ran out of time and the rest compiled in view: surf_starlight's hangar has some 20 paints, 27 compiles, 1.1 s in the first second of play. Vulkan baked the same numbers into its pipelines; up to 717 were left for the helper threads, which took the CPU from the game meanwhile.
+
+**Change.** For `vmt/vertexlit`, `lightmapped`, `transition` and `unlit` the four numbers now come with the draw: a uniform on OpenGL, push constants on Vulkan (`sys/source_tints.h`, 11 blobs made again). The name keeps which of them are set (`#COLOR=MP_COL`), `shader_t::tints` the values (Shader_ShareTints). A tint of zero keeps its own program, which has no reflection at all. The two ray tracers read the reflection's strength from there too (`Shader_ReflectStrength`): they used to read it out of the program's name. The learned list and the per-map lists are read through the same rule, so what was learned about one tint counts for all: 2,305 learned permutations are 1,426. `r_glsl_sharetints 0` goes back. MASK, ALPHA and SCROLL stay in the name.
+
+**Verified.** Six maps, first visits, empty driver cache. OpenGL: compiles in play 36 to 6, worst frame surf_starlight 603 to 10 ms, surf_prosurf 141 to 19; warm-up surf_kitsune 10.2 to 5.8 s, surf_olivia 10.3 to 3.7, bhop_uncanny 10.2 to 3.5. Vulkan: pipelines 6,329 to 3,715, left after loading 2,081 to 95; surf_prosurf's worst frame 92 to 11 ms, bhop_canals' average 3.3 to 1.5. The same view with it on and off, 18 views on each renderer, also with `r_raytrace 1` and `vk_rigid_props 1`: what stands still differs by at most 1 in 255. The reflection strengths `r_raytrace 2` reads on OpenGL add up to the same on surf_prosurf, surf_vertigo and bhop_uncanny; on Vulkan that was not looked at. No cost at 4K. The driver compiles these programs once more after the update. Not tested: AMD, Intel, Windows, the Vulkan validation layer (not installed here).
+
+## Patch 2759 — Electric arcs are drawn by the engine, and only where they can be seen (engine client/pr_csqc.c; client QC cl_fx.qc)
+
+**Problem.** Every arc of a `point_tesla` or endless `env_beam` was built in script each frame, wherever it was: 0.4 ms of 1.5 on bhop_anomalous.
+
+**Change.** Builtin `R_ArcSpan` makes one arc's quads with the script's own arithmetic, its 3.14159 included. An arc whose reach is outside the view's PVS is skipped (`Fx_InPVS`); its sparks go on. An older engine keeps the script's loop.
+
+**Verified.** A build that made both and compared: 4.2 million quads on bhop_anomalous and surf_vertigo, none different. Average frame bhop_anomalous 2.53 to 2.08 ms, surf_vertigo 1.46 to 1.30.
+
+## Patch 2758 — Smoke volumes are sorted and built by the engine (engine client/pr_csqc.c; client QC cl_emit.qc)
+
+**Problem.** A `func_smokevolume` sorted its billboards and turned each to the eye in script, 0.35 ms a frame on ahop_outlands.
+
+**Change.** Builtin `smokevol_draw` does the sort, the distance and fade tests and the corners. An older engine keeps the script's loop.
+
+**Verified.** Both made and compared on seven spots of six maps: 1.34 million billboards, none different. Script time on ahop_outlands 1.21 to 0.87 ms a frame.
+
+## Patch 2757 — A zone's outline is one draw, not one an edge (client QC cl_zones.qc)
+
+**Problem.** The engine closes its batch around a two-vertex polygon, so each edge of each zone in view was a draw of its own, and four calls from script: about 100 draws with eight zones.
+
+**Change.** The outlines are built once as line lists (`Zone_BuildWires`), again when the zone table or a colour or alpha setting changes, and each zone is one `addtrisoup_simple`. `zone_lines 0`, `zone_fill` and the zone editor draw as before. Works on older engines.
+
+**Verified.** Old and new script, same views, OpenGL and Vulkan: default, x-ray, thickness, alpha, another colour, fill, no lines, every type, no bonus zones, editor open and after it closed. The picture is the same. Script time in a zone-heavy view 0.80 to 0.72 ms in one pair, inside the noise in the other.
+
+## Patch 2756 — The collector copies a script's growth in slices (engine qclib/initlib.c)
+
+**Problem.** The string collector works on a copy of the script's memory. What the memory grew by since the last collection was copied in one frame: bhop_sqee's server takes 34 MB more once its map runs, 11 ms in the first seconds of play.
+
+**Change.** When the copy is more than 2 MB behind, it catches up 1 MB at a time, one slice in 2 ms over all scripts (`PR_QCGC_MirrorAhead`), with each slice's write watch reset as it is copied. It is made with room for 48 MB more, not 16.
+
+**Verified.** The self-check, which compares the copy with the memory at each start: 351 collections over eight map loads, 0 bytes different. Longest collector step on bhop_sqee 10.8 to 2.1 ms, its worst frame 19.8 to 4.4; surf_trick_appreciation_b09 4.5 to 2.6. Four other maps: no clear change.
+
+## Patch 2755 — A run's receipt is signed in a tenth of a millisecond (engine common/ed25519.c)
+
+**Problem.** The client signs a receipt whenever a run ends, so at every restart too. The curve code, chosen for being short, took 1.46 ms for a signature, 3 for the first one, which also makes the key, in one frame.
+
+**Change.** Where the compiler has 128-bit integers a field element is five limbs of 51 bits, not sixteen of 16. The ladder, the constant-time swaps and the order of additions are the same code; the old form stays for other compilers.
+
+**Verified.** `tools/test_ed25519_fast.py` builds both forms from the one file: 20,000 keys and signatures, 85,000 verdicts on sound, damaged, forged and malformed ones, keys of small order and second spellings among them, and 45,000 field sums from Python's integers. No byte and no verdict differs. A signature 1.46 to 0.095 ms, a check 3.06 to 0.19. Not measured: ARM.
+
+## Patch 2754 — Pressed against a dense wall: the ramp fix's search ends at the first solid (engine common/com_bih.c, com_bih_ts.h, pmovetst.c, pm_source.c)
+
+**Problem.** The ramp fix tries 27 sweeps around a bump and drops each that starts in solid. At a body lying against a wall near bhop_canals' start 207 of 216 did, and each still walked all of its 2,900 triangles near the player: 7 ms a move, on the client and again on the server. Frames of 15 to 19 ms, what Patch 2747 had left.
+
+**Change.** `bih_solidends`, set for these sweeps only, ends the walk at the first solid it starts in. If a later object is hit nearer, all of the sweep is done again in full, because that hit takes the startsolid away. It stays off on heightmap terrain, and near a portal, whose carve can take it away too: `PMSrc_PortalNear` compares the sweeps' box with every portal's reach. The trace cache keeps the two kinds apart.
+
+**Verified.** A checking build did each sweep both ways: at the wall 6,480; then 4.2 million at random places about every object of bhop_canals, surf_kitsune, surf_nyx and surf_garden, half with a made-up portal near or far. None differs. With the portal test taken out 109 of a million do, so the check can fail. `pm_dettest` and `pm_verify` on eight maps equal patch-2747. Worst frame at that spot 19 to 9 ms, the slowest 1% 14 to 15 ms before and 7.5 now. The body is one the map marks as debris, which Counter-Strike lets you walk through and we do not: not changed.
+
+## Patch 2753 — Opening a replay no longer freezes the game (client QC cl_watch.qc)
+
+**Problem.** `replay` made everything about a run in one frame: input import, zones, samples, line and column tables, camera. 0.3 s for a run of a minute, 1.4 to 2 s for one of 20 minutes, up to 2.9 s for a run of 49.
+
+**Change.** Each of those steps does 8 ms a frame and goes on in the next; the page shows "Opening the replay 40%". Zones are found before the tables are made, so the tables are made once, not twice, and a box test skips regions the run was nowhere near. The seek index keeps the line numbers of the first pass. A command that needs the finished replay, and a save of its pose, finishes it first; with more than 60,000 samples it waits instead while the rest is done in slices of 250 ms, because the engine ends a script at 100 million steps in one call and a 44 minute import takes 71. Opening another one or stopping drops all of it. A misprediction while one opens is not reported (cl_prederr.qc).
+
+**Verified.** Every table old beside new, 79 files, 3.3 million values with the slices running: all equal. Ten interruptions (stop, another replay, seek at once, restart, load, scoreboard, menu, map change, `vid_restart`, disconnect): clean. Longest frame: 285,000 rows 1,660 to 110 ms; imports of 3:21 352 to 65, 7:49 519 to 71, 18:27 718 to 85, 49:36 1,962 to 172; surf_centipedes 319 to 39. Not tested: Vulkan, older engines.
+
+## Patch 2752 — Memory no longer grows with every map (engine client/r_surf.c, client/pr_menu.c)
+
+**Problem.** Two things made at each map start were never given back. A map with baked sun visibility has one more page beside each lightmap page; `Surf_FreeLightmap` freed neither its pixels nor its picture: 29 MB at every visit to bhop_canals, and as much for surf_kitsune2. `loadfont` loaded each size of a font again over the one already there, and `PR_ReleaseFonts` had its test the wrong way round and freed nothing: 28 fonts, 1.6 MB a map, and all their letters drawn again.
+
+**Change.** `Surf_FreeLightmap` frees both. A font size stays when it would come out the same (face, height in pixels, scale, outline, flags) and is freed when it is replaced. `PR_ReleaseFonts` releases what the script that ends held; a slot the menu holds too stays.
+
+**Verified.** Every block still alive was listed with its maker at each of twelve map changes (surf_monolith, bhop_canals, surf_kitsune2, four rounds, OpenGL). Before: lightmap pages of every earlier visit, 175 MB, and fonts of every earlier visit. Now: none. In use on surf_monolith, visits two to four: 1,002, 1,206, 1,218 MB before, 1,076, 1,025, 1,024 now. What the first visits still add is the driver's copy of each shader program, kept on purpose. Not measured: Windows, other drivers.
+
+## Patch 2751 — The save and load keys work after loading a long run (engine server/sv_user.c)
+
+**Problem.** The server gives each connection an allowance of script strings and time (Patch 2080) and skips, without a word, the commands of one that is over it. Loading a run in script made about ten strings a row: 417,595 for a run of 3:20, 2.1 million for one of 24 minutes, with 131,072 allowed and 32,768 a second earned back. In a local game too: for 9 seconds, or a minute, the player's next loads and saves were thrown away, the client waited 5 seconds for each answer and said "pending save lost its acknowledgement".
+
+**Change.** The game's own player (the loopback connection) is never over the allowance: there is nobody to protect from them. Everybody else's allowance is as it was. The load itself costs little now (Patch 2749).
+
+**Verified.** A script that goes to a save, saves and loads, every 1.5 s through 25 saves on bhop_canals: patch-2747 did 16 of its loads and lost 4 answers, 5 s each; now 44 and none lost. Strings for one load of the 24 minute run: 2,103,837 to 9,769, so it stays inside the allowance on a lobby too, once the lobby runs this engine.
+
+## Patch 2750 — The collector's copy survives the script's memory growing (engine qclib/initlib.c)
+
+**Problem.** The string collector works on a copy of the script's memory. Each time the script had grown since the last run, the copy was thrown away and made again in full. In play that hit about 15 s into every map: 23.4 MB on surf_monolith, 7 to 9 ms.
+
+**Change.** `PR_QCGC_Snapshot` grows the copy in place and keeps what is in it, so only the pages written since are copied. It takes a quarter more than it needs, at least 16 MB, and so grows less often.
+
+**Verified.** surf_monolith: the first copy in play went from 23.4 to 9.7 MB. `pr_gc_writewatch 2` compares every copy with the script's memory: 0 bytes differ in all of them, before and after growth.
+
+## Patch 2749 — Long runs save, load and restart without a freeze (engine common/pr_bgcmd.c; server and client QC)
+
+**Problem.** A run's rows are kept in a string buffer: 13,000 to 15,000 a minute. Every load in a run went through all of them in script, some ten string calls each, and every save after a load read the file back row by row. A run of 285,000 rows on bhop_canals: 730 ms for a load from disk, 514 ms for going back within the run, 749 ms for the first save after it.
+
+**Change.** Five builtins do whole buffers in one call: `buf_readlines` reads a file's lines, `buf_matchfile` compares a file with a buffer, `buf_digestchain` runs the row digest over a range, `buf_tally` counts the rows that begin with each of a list of words, `buf_diffcols` finds the rows in which two groups of numbers differ. The counts are also kept every 1024 rows, a few rows a packet while the run is played, so going back in a run counts from the nearest kept place. A string buffer grows by half its size and not by 256 rows. Same rows, same digests, same counts. Without the builtins the script does what it did.
+
+**Verified.** The old recount beside the new one in the game, 53 loads of real saves and of saves made from them, 1,800 to 285,000 rows, every field: none differs, from the start and from a kept place. Counting 105,000 rows went from 145 to 10 ms, 285,000 from 426 to 41, and going back within a run to under 1 ms. A run of 285,000 rows, longest frame: going to it 816 to 132 ms, a load 526 to 12, the first save after it 806 to 334, of which 292 is the checksum of an older save without a seal. New scripts on the patch-2747 engine: same saves, same loads.
+
+## Patch 2748 — The file index: faster to make, and seldom out of date (engine common/fs.c, fs_stdio.c, fs_win32.c)
+
+**Problem.** Every file name of every mounted folder and package is in one table, 360,000 on the test PC. Making it took 185 ms, once or more a map. One file written or removed asked every package for the name, 4 to 5 ms, several times for each save. A file made by its system path (the keys of a first start) marked the whole table out of date: until the next map each lookup asked every package in turn. A listing matched its pattern against every name of every package.
+
+**Change.** A name is hashed eight bytes at a time and a package's names keep their hash. A change of one file asks the folders only, unless another copy of that name was seen. A package knows which folders it holds, and a listing skips one that cannot match. On Linux a folder is read without asking for each file's details. A system path inside a mounted folder changes its own name, not the table. The loader's threads are no longer stopped and restarted for one name; a file that one of them makes (a Vulkan screenshot) is handed to the main thread, which alone changes the table. `fsbucket_t` has a new field: engine and HL2 plugin from one build, or files in a .gma are not found.
+
+**Verified.** A checking build compared the table with the old search in the game: 113,875 names at start and 359,977 in a map, 2,400 lookups after files were made, renamed and removed, and 400 listing patterns: none wrong. Making the table 185 to 54 ms, one name 4 to 5 ms to 0.1 to 0.3.
+
 ## Patch 2747 — A player against triangles: planes made only when needed (engine common/com_bih.c)
 
 **Problem.** A sweep made all fourteen planes of each triangle near it, thirteen square roots, and only then tested the first. Pressed against a wall at bhop_canals' start the ramp fix's search runs, 27 sweeps a bump: 5 to 7 ms for each move, on the client and on the server. Frames of 40 to 69 ms for most of a second.

@@ -2149,10 +2149,15 @@ static pbool PR_QCGC_Snapshot(progfuncs_t *progfuncs, const size_t *ofs, const s
 		return false;
 	if (prinst.gcmirrorcap < span)
 	{	//sized for the whole hunk, so offsets match; only the segments' pages are ever touched
-		size_t cap = span + span/8 + 65536;
-		free(prinst.gcmirror);
+		/*FTESurf Patch 2750: an eighth more was too little for surf_monolith's server, 19.7 MB when its map is up and 23.4
+		  once a run is recorded: the copy was thrown away and made again in play, 7 to 9 ms. Room nothing touches costs
+		  nothing, and what is mirrored already stays. P2756: bhop_sqee's server goes from 8.6 MB to 43.*/
+		size_t cap = span + (span/4 > 48*1024*1024 ? span/4 : 48*1024*1024);
+		char *grown = realloc(prinst.gcmirror, cap);
+		if (!grown)
+			free(prinst.gcmirror);
+		prinst.gcmirror = grown;
 		free(prinst.gcpages);
-		prinst.gcmirror = malloc(cap);
 		prinst.gcpages = malloc(sizeof(*prinst.gcpages) * (cap/4096 + 1));
 		if (!prinst.gcmirror || !prinst.gcpages)
 		{
@@ -2163,7 +2168,6 @@ static pbool PR_QCGC_Snapshot(progfuncs_t *progfuncs, const size_t *ofs, const s
 		}
 		prinst.gcmirrorcap = cap;
 		prinst.gcpagescap = cap/4096 + 1;
-		prinst.gcmirrorused = 0;
 	}
 	if (prinst.gcnumnostr != prinst.numnostr || memcmp(prinst.gcnostr_start, prinst.nostr_start, sizeof(*prinst.nostr_start)*prinst.numnostr)
 		|| memcmp(prinst.gcnostr_end, prinst.nostr_end, sizeof(*prinst.nostr_end)*prinst.numnostr))
@@ -2231,6 +2235,43 @@ static pbool PR_QCGC_Snapshot(progfuncs_t *progfuncs, const size_t *ofs, const s
 		}
 	}
 	return true;
+}
+/*FTESurf Patch 2756: what the hunk grew by since the last start, mirrored ahead of the next one a slice at a time. The
+  next start copied all of it in one frame: bhop_sqee's server script takes 34 MB more once its map runs, 11 ms in the
+  first seconds of play. Each slice's write watch is reset with its copy, so what is written there later is the next
+  start's, like any page below gcmirrorused. Only while the skipped blocks are the ones the mirror knows (a block that
+  came and went between two starts would leave a hole here), and never while a collection reads the mirror.*/
+#define QCGC_AHEAD (1024*1024)
+#define PR_QCGC_BEHIND(p) (prinst.gcmirrorused && !prinst.gccontext && prinst.addressableused > prinst.gcmirrorused + 2*QCGC_AHEAD)
+static void PR_QCGC_MirrorAhead(progfuncs_t *progfuncs)
+{
+	static double last;	//every VM's together: one slice in two milliseconds
+	double now;
+	size_t from = prinst.gcmirrorused & ~(size_t)4095, to = from + QCGC_AHEAD, ofs[NOSTR_MAX+1], len[NOSTR_MAX+1], copied;
+	qcww_count_t count = prinst.gcpagescap;
+	qcww_gran_t gran;
+	if (!prinst.hunkwatch || externs->usethreadedgc != 1 || externs->gcwritewatch <= 0 || to > prinst.gcmirrorcap || prinst.gcpagescap <= QCGC_AHEAD/4096)
+		return;
+	if (prinst.gcnumnostr != prinst.numnostr || memcmp(prinst.gcnostr_start, prinst.nostr_start, sizeof(*prinst.nostr_start)*prinst.numnostr)
+		|| memcmp(prinst.gcnostr_end, prinst.nostr_end, sizeof(*prinst.nostr_end)*prinst.numnostr))
+		return;
+	now = Sys_DoubleTime();
+	if (now < last + 0.002 && now >= last)
+		return;
+	last = now;
+	if (QCGC_GETWRITEWATCH(prinst.addressablehunk + from, QCGC_AHEAD, prinst.gcpages, &count, &gran) || gran != 4096)
+	{
+		prinst.gcmirrorused = 0;	//some pages' writes may be lost: the next start copies everything
+		return;
+	}
+	copied = pr_gc_copied;	//(the last start's, for r_spikes)
+	PR_QCGC_MirrorRange(progfuncs, from, to, ofs, len, PR_QCGC_Segments(progfuncs, ofs, len));
+	pr_gc_copied = copied;
+	prinst.gcmirrorused = to;
+	now = (Sys_DoubleTime() - now) * 1e6;
+	pr_gc_mainus += now;
+	if (pr_gc_worstus < now)
+		pr_gc_worstus = now;
 }
 /*FTESurf Patch 1481: the slot table's mirror brought up to the table -- its written pages, or all of it after an
   expansion (a new table) or the first time. False: the caller copies the table into the block, as before.*/
@@ -2395,6 +2436,10 @@ void PR_RunGC (progfuncs_t *progfuncs)
 		return;
 
 #ifdef THREADEDGC
+#ifdef QCGC_WATCHABLE
+	if (PR_QCGC_BEHIND(progfuncs))
+		PR_QCGC_MirrorAhead(progfuncs);	//FTESurf Patch 2756
+#endif
 	if (!prinst.gccontext)
 #endif
 	{

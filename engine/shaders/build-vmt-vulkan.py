@@ -72,6 +72,7 @@ def main():
                        ('rtlight_group_source', (sources / 'rtlight_group.glsl').read_text())):
         programs[name] = text.replace('#include "sys/defs.h"',
                                       '#define SOURCE_RT_WORLD_BASIS\n#include "sys/defs.h"', 1)
+    programs['rtlight_lamps'] = (sources / 'rtlight_lamps.glsl').read_text()  # P2762: vk/vk_rt_lamps.h
     # refractanim = refract's animated branch over a 2D-array normal map, as GL's vmt/refractanim.
     refract = programs['vmt/refract']
     if refract.count(' bump=1 ') != 1 or 'VMT_REFRACT_ANIMATED' not in refract:

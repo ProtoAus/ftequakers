@@ -318,7 +318,7 @@ void VKBE_SourceLightBarrier(void)
 				block->header[0] = n;
 				for (j = 0; j < n; ++j)
 					block->lanes[j] = vk_source_groups.light[r->lights[first + j]].lane;
-				if (BE_TrySetupMeshProgram(vk_source_groups.program, pass, VKBE_PassShaderFlags(r->ordinary, r->material), r->idxcount, r->vertexpermu, true))
+				if (BE_TrySetupMeshProgram(vk_source_groups.program, r->ordinary, pass, VKBE_PassShaderFlags(r->ordinary, r->material), r->idxcount, r->vertexpermu, true))
 				{
 					vkCmdDrawIndexed(vk.rendertarg->cbuf, r->idxcount, 1, r->idxfirst, 0, 0);
 					++vk_source_groups.stats.groups;
@@ -336,7 +336,7 @@ void VKBE_SourceLightBarrier(void)
 				const struct vk_source_light_record *l = &vk_source_groups.light[r->lights[first + j]];
 				shaderstate.ubo_light = l->ubo;
 				shaderstate.curdlight = l->light;
-				if (BE_SetupMeshProgram(r->ordinary->prog, pass, VKBE_PassShaderFlags(r->ordinary, r->material), r->idxcount, r->vertexpermu))
+				if (BE_SetupMeshProgram(r->ordinary->prog, r->ordinary, pass, VKBE_PassShaderFlags(r->ordinary, r->material), r->idxcount, r->vertexpermu))
 				{
 					vkCmdDrawIndexed(vk.rendertarg->cbuf, r->idxcount, 1, r->idxfirst, 0, 0);
 					if (grouped)
@@ -449,6 +449,10 @@ void VKBE_SourceLightEntities(dlight_t *light, const vec3_t colour, const qbyte 
 	extern cvar_t gl_specular;
 	float radius2, spec;
 	unsigned int i;
+#ifdef GLQUAKE
+	if (VKBE_LampEntities(light, pvs))
+		return;	//FTESurf Patch 2762
+#endif
 	if (!VKBE_SourceLightView())
 	{
 		VKBE_BaseEntTextures(pvs, NULL);

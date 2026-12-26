@@ -160,6 +160,118 @@ void R_MapReadyLate(unsigned int *compiles, unsigned int *images)
 	*images = mapready.lateimages;
 }
 
+/*P2760: a VMT's tint numbers are part of its program's name (#COLOR=0.86,0.89,0.92), so every paint colour was a program
+  of its own: the same 800 lines of GLSL compiled again, ~50 ms a permutation on a cold driver cache (surf_starlight:
+  a hangar's ~20 paints, 1.1 s in the first second of play). For the four big world/prop programs the numbers become
+  a uniform (Vulkan: push constants, sys/source_tints.h): the name keeps which are set (#COLOR=MP_COL) and shader_t::tints holds them, written per draw
+  (BE_RenderMeshProgram). A list from before is read through the same rule, so what it learned about one tint counts for
+  all of them. Only a define used as a plain expression can go this way: MASK (read back out of the name), SCROLL and
+  ALPHA (few values) stay.*/
+cvar_t r_glsl_sharetints = CVARFD("r_glsl_sharetints", "1", CVAR_SHADERSYSTEM|CVAR_NOTFROMSERVER|CVAR_NOSAVE, "Materials that differ only in their colour or reflection tint share one shader program. 0 compiles one for each.");
+static const struct {const char *key, *token; int vec, comp, count;} sharedtints[] =
+{
+	{"COLOR",		"MP_COL",	0, 0, 3},
+	{"ENVCONTRAST",	"MP_CON",	0, 3, 1},
+	{"ENVTINT",		"MP_TINT",	1, 0, 3},
+	{"ENVSAT",		"MP_SAT",	2, 0, 3},
+};
+#define SHAREDTINTS_DEFINES "uniform vec4 m_tints[3];\n#define MP_COL m_tints[0].rgb\n#define MP_CON m_tints[0].a\n#define MP_TINT m_tints[1].rgb\n#define MP_SAT m_tints[2].rgb\n"
+//the name to load for `name`: itself, or `out` with its tints taken out. s: gets their values; NULL: a list's name only.
+static const char *Shader_ShareTints(shader_t *s, const char *name, char *out, size_t outsize)
+{
+	static const char *const progs[] = {"vmt/vertexlit", "vmt/lightmapped", "vmt/transition", "vmt/unlit"};
+	const char *hash = strchr(name, '#'), *next, *eq;
+	size_t len, n;
+	unsigned int i, k, used = 0;
+	int c;
+	float v[3];
+	char *end;
+	if (!hash || !r_glsl_sharetints.ival || strlen(name) >= outsize)
+		return name;
+	for (i = 0; i < countof(progs); i++)
+		if (strlen(progs[i]) == (size_t)(hash - name) && !strncmp(name, progs[i], hash - name))
+			break;
+	if (i == countof(progs))
+		return name;
+	len = hash - name;
+	memcpy(out, name, len);
+	for (; *hash; hash = next)
+	{
+		next = strchr(hash + 1, '#');
+		if (!next)
+			next = hash + strlen(hash);
+		n = next - hash;
+		eq = memchr(hash, '=', n);
+		for (k = 0; eq && k < countof(sharedtints); k++)
+			if (strlen(sharedtints[k].key) == (size_t)(eq - hash - 1) && !Q_strncasecmp(hash + 1, sharedtints[k].key, eq - hash - 1))
+				break;
+		if (eq && k < countof(sharedtints) && !(used & (1u << k)))
+		{
+			for (c = 0; c < 3; c++)
+			{	//as the define reads: one number for each of the three, or three
+				v[c] = strtod(eq + 1, &end);
+				if (end == eq + 1 || !(v[c] > -65536 && v[c] < 65536) || (*end != ',' && end != next))
+					break;
+				eq = end;
+				if (end == next)
+					break;
+			}
+			if (end == next && (c == 0 || (c == 2 && sharedtints[k].count == 3)) && v[c] > -65536 && v[c] < 65536)
+			{
+				if (!c)
+					v[1] = v[2] = v[0];
+				//no tint at all: the compiler drops the whole reflection from its own program, a uniform's cannot
+				if (sharedtints[k].vec != 1 || v[0] || v[1] || v[2])
+				{
+					float *dst = s ? s->tints[sharedtints[k].vec] + sharedtints[k].comp : NULL;
+					//a second pass of this material with other numbers keeps its own program
+					if (!dst || !(s->tintbits & (1u << k)) || !memcmp(dst, v, sharedtints[k].count * sizeof(*v)))
+					{
+						if (dst)
+						{
+							memcpy(dst, v, sharedtints[k].count * sizeof(*v));
+							s->tintbits |= 1u << k;
+						}
+						used |= 1u << k;
+						Q_snprintfz(out + len, outsize - len, "#%s=%s", sharedtints[k].key, sharedtints[k].token);
+						len += strlen(out + len);
+						continue;
+					}
+				}
+			}
+		}
+		if (len + n >= outsize)
+			return name;
+		memcpy(out + len, hash, n);
+		len += n;
+	}
+	if (!used || len + 1 >= outsize)
+		return name;
+	out[len] = 0;
+	return out;
+}
+//how strongly a material reflects, 0 to 1, for the ray tracers: its tint's largest part, out of the name or out of tints
+float Shader_ReflectStrength(const shader_t *shader)
+{
+	const char *tint = shader->prog && shader->prog->name ? strstr(shader->prog->name, "#ENVTINT=") : NULL;
+	vec3_t c;
+	if (!tint)
+		return 1;
+	if (!strncmp(tint + 9, "MP_", 3))
+		VectorCopy(shader->tints[1], c);
+	else if (sscanf(tint, "#ENVTINT=%f,%f,%f", &c[0], &c[1], &c[2]) != 3)
+		return 1;
+	return bound(0, max(c[0], max(c[1], c[2])), 1);
+}
+//a list's name, rewritten where it stands (never longer: the tokens are shorter than a %f)
+static void Shader_ShareTintsList(char *name)
+{
+	char out[1024];
+	const char *n = Shader_ShareTints(NULL, name, out, sizeof(out));
+	if (n != name && strlen(n) <= strlen(name))
+		strcpy(name, n);
+}
+
 typedef struct glslwarm_s
 {
 	bucket_t bucket;
@@ -245,6 +357,7 @@ static void GLSLWarm_Read(const char *name, const char *fallback)
 		if (sp && sp != s)
 		{
 			*sp = 0;
+			Shader_ShareTintsList(sp + 1);	//P2760
 			GLSLWarm_Add(sp + 1, strtoul(s, NULL, 16));
 		}
 	}
@@ -2997,6 +3110,9 @@ static qboolean Shader_LoadPermutations(char *name, program_t *prog, char *scrip
 		prog->defaulttextures |=((1u<<S_DELUXEMAP1) | (1u<<S_DELUXEMAP2) | (1u<<S_DELUXEMAP3));
 #endif
 
+	if (qrtype == QR_OPENGL && strstr(name, "=MP_"))
+		Q_strlcatfz(prescript, &offset, sizeof(prescript), "%s", SHAREDTINTS_DEFINES);	//P2760
+
 	for (end = *name?strchr(name+1, '#'):NULL; end && *end; )
 	{
 		size_t startoffset=offset;
@@ -3580,6 +3696,11 @@ static void Shader_SLProgramName (shader_t *shader, shaderpass_t *pass, const ch
 			char newname[512];
 			Q_snprintfz(newname, sizeof(newname), "%s%s", Shader_ParseExactString(ptr), hash);
 			newprog = Shader_FindGeneric(newname, qrtype);
+		}
+		else if (qrtype == QR_OPENGL || qrtype == QR_VULKAN)
+		{	//P2760
+			char shared[1024];
+			newprog = Shader_FindGeneric((char*)Shader_ShareTints(shader, Shader_ParseExactString(ptr), shared, sizeof(shared)), qrtype);
 		}
 		else
 			newprog = Shader_FindGeneric(Shader_ParseExactString(ptr), qrtype);
@@ -4724,6 +4845,11 @@ static void Shaderpass_SLProgramName (shader_t *shader, shaderpass_t *pass, cons
 		char newname[512];
 		Q_snprintfz(newname, sizeof(newname), "%s%s", Shader_ParseExactString(ptr), hash);
 		pass->prog = Shader_FindGeneric(newname, qrtype);
+	}
+	else if (qrtype == QR_OPENGL || qrtype == QR_VULKAN)
+	{	//P2760
+		char shared[1024];
+		pass->prog = Shader_FindGeneric((char*)Shader_ShareTints(shader, Shader_ParseExactString(ptr), shared, sizeof(shared)), qrtype);
 	}
 	else
 		pass->prog = Shader_FindGeneric(Shader_ParseExactString(ptr), qrtype);
@@ -6263,6 +6389,7 @@ static qboolean MapReady_Priority(mapready_batch_t *batch, program_t **programs,
 			continue;
 		p = value;
 		name = end + 1;
+		Shader_ShareTintsList(name);	//P2760
 		for (i = 0; i < ntried; i++)
 			if (tried[i].perm == p && !strcmp(tried[i].name, name))
 				break;

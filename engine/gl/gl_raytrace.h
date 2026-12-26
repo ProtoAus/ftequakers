@@ -246,9 +246,7 @@ static float Ray_Material(const shader_t *shader, rayatlas_t *base, vec4_t mater
 {
 	const texnums_t *maps = shader->defaulttextures;
 	const char *args = shader->prog && shader->prog->name ? shader->prog->name : "";
-	const char *tint = strstr(args, "#ENVTINT=");
 	const char *seam = strstr(args, "#SEAMLESS=");
-	float r, g, b;
 	// WorldVertexTransition hits below water can be the second base entirely.
 	// The blend map uses ordinary UVs even on triplanar materials.
 	if (seam)
@@ -271,9 +269,7 @@ static float Ray_Material(const shader_t *shader, rayatlas_t *base, vec4_t mater
 	else if (strstr(args, "#ENVFROMNORM"))
 		material[2] = -3;
 	// The artist's cubemap scale is a cue, not a physical roughness value.
-	if (tint && sscanf(tint, "#ENVTINT=%f,%f,%f", &r, &g, &b) == 3)
-		return bound(0, max(r, max(g,b)), 1);
-	return 1;
+	return Shader_ReflectStrength(shader);
 }
 
 static qboolean Ray_Build(const model_t *world)

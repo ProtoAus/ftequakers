@@ -3190,6 +3190,10 @@ static void GLSlang_ProgAutoFields(program_t *prog, struct programpermu_s *pp, c
 	pp->parm = NULL;
 
 	pp->factorsuniform = qglGetUniformLocationARB(pp->h.glsl.handle, "factors");
+	pp->tintuniform = qglGetUniformLocationARB(pp->h.glsl.handle, "m_tints");	//P2760
+	if (pp->tintuniform == -1)
+		pp->tintuniform = qglGetUniformLocationARB(pp->h.glsl.handle, "m_tints[0]");
+	memset(pp->tintval, 0, sizeof(pp->tintval));
 	pp->instuniform[0] = qglGetUniformLocationARB(pp->h.glsl.handle, "s_instdata");	//FTESurf Patch 831
 	pp->instuniform[1] = qglGetUniformLocationARB(pp->h.glsl.handle, "s_instvc");
 	pp->instuniform[2] = qglGetUniformLocationARB(pp->h.glsl.handle, "e_instbase");
@@ -3203,6 +3207,9 @@ static void GLSlang_ProgAutoFields(program_t *prog, struct programpermu_s *pp, c
 	pp->lampuniform[5] = qglGetUniformLocationARB(pp->h.glsl.handle, "e_lampfillbox");	//FTESurf Patch 2180
 	if (pp->lampuniform[5] == -1)
 		pp->lampuniform[5] = qglGetUniformLocationARB(pp->h.glsl.handle, "e_lampfillbox[0]");
+	pp->lampuniform[6] = qglGetUniformLocationARB(pp->h.glsl.handle, "e_fillidx");	//FTESurf Patch 2763
+	if (pp->lampuniform[6] == -1)
+		pp->lampuniform[6] = qglGetUniformLocationARB(pp->h.glsl.handle, "e_fillidx[0]");
 	//FTESurf Patch 1262: only a program whose arguments ask for the alpha test (vmt/detail always does) turns its
 	//output alpha into coverage; a driver may report an unused uniform as active
 	pp->a2cuniform = (prog && prog->name && (strstr(prog->name, "#MASKLT") || !strncmp(prog->name, "vmt/detail", 10))) ?

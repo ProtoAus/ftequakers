@@ -242,6 +242,7 @@ struct bihtrace_s
 	vec3_t endpos;	//bounds.[min|max]
 	qboolean inphy;	//FTESurf Patch 1248: BIH_ClipBoxToBrush is clipping a .phy piece (set round the piece loop)
 	qboolean vbsp;	//The sweep's model was loaded by the Source BSP plugin.
+	qboolean solidends;	//FTESurf Patch 2754: nothing but startsolid matters once it is set
 	trace_t trace;
 };
 
@@ -1637,6 +1638,8 @@ static inline void BIH_WalkClip(const struct bihtrace_s *tr, const struct bihbox
 static void BIH_RecursiveTrace (struct bihtrace_s *fte_restrict tr, const struct bihnode_s *fte_restrict node, const struct bihbox_s *fte_restrict movesubbounds, const struct bihbox_s *fte_restrict nodebox)
 {
 	//if the tree were 1d, we wouldn't need to be so careful with the bounds, but if the trace is long then we want to avoid hitting all surfaces within that entire-map-encompassing move aabb
+	if (tr->solidends && tr->trace.startsolid)
+		return;	//FTESurf Patch 2754: no leaf takes startsolid back
 	switch(node->type)
 	{	//leaf
 #if defined(Q2BSPS) || defined(Q3BSPS)
@@ -2241,7 +2244,7 @@ static qboolean BIH_Trace(model_t *model, int forcehullnum, const framestate_t *
 	key.nodes = m->cnodes;
 	key.contents = contents;
 	key.forcehullnum = forcehullnum;
-	key.flags = (capsule?1u:0u) | (axis?2u:0u) | (bih_sourceclip?4u:0u) | (bih_phybrushes?8u:0u) | (bih_phyfix?16u:0u) | (bih_phypick?32u:0u) | (bih_oldwind?64u:0u) | (bih_vphys?128u:0u) | (bih_oldbevel?256u:0u) | (bih_vphysmdl?512u:0u) | (bih_vbspgeopick?1024u:0u) | (bih_oldscale?2048u:0u);
+	key.flags = (capsule?1u:0u) | (axis?2u:0u) | (bih_sourceclip?4u:0u) | (bih_phybrushes?8u:0u) | (bih_phyfix?16u:0u) | (bih_phypick?32u:0u) | (bih_oldwind?64u:0u) | (bih_vphys?128u:0u) | (bih_oldbevel?256u:0u) | (bih_vphysmdl?512u:0u) | (bih_vbspgeopick?1024u:0u) | (bih_oldscale?2048u:0u) | (bih_solidends?4096u:0u);
 	key.bevels = pm_trisoup_bevels.ival;
 	key.rotated = pm_rotatedboxhulls.ival;
 	VectorCopy(start, key.v+0);
@@ -2349,6 +2352,11 @@ static qboolean BIH_TraceUncached(model_t *model, int forcehullnum, const frames
 	// fill in a default trace
 	memset (&tr.trace, 0, sizeof(tr.trace));
 	tr.vbsp = !!(model->engineflags & MDLF_SOURCEBSP);
+	tr.solidends = bih_solidends && !bih_probe_readers && !pm_dispprobe.ival;	//Patch 2754 (the probe record is of the whole walk)
+#ifdef TERRAIN
+	if (model && model->terrain)
+		tr.solidends = false;	//its heightmap hit is compared with the whole walk's fraction
+#endif
 	tr.inphy = isvphys;	//Patch 1248: the prop-piece loop sets it, and a vphysalt sweep (Patch 1713)
 	tr.trace.fraction = tr.trace.truefraction = 1;
 	tr.trace.surface = &(nullsurface.c);

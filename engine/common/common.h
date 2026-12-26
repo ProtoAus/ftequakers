@@ -593,6 +593,9 @@ typedef struct searchpath_s
 	char origin_name[MAX_OSPATH];
 	char origin_root[MAX_OSPATH];
 	qboolean origin_policy_bound, origin_policy_private;
+	//FTESurf Patch 2748: the folders a package has files in, as a filter (fs.c FS_MayHold). Never known for a directory.
+	qboolean dirsknown;
+	unsigned int dirs[4096];
 } searchpath_t;
 typedef struct flocation_s{
 	struct searchpath_s	*search;			//used to say which filesystem driver to open the file from
@@ -741,6 +744,7 @@ char *FS_AbbreviateSize(char *buf, size_t bufsize, qofs_t fsize);	//just formats
 
 void FS_FlushFSHashWritten(const char *fname);
 void FS_FlushFSHashRemoved(const char *fname);
+void FS_FlushFSHashSystem(const char *osname);	//FTESurf Patch 2748: a file was written by its system path
 void FS_FlushFSHashFull(void);	//too much/unknown changed...
 void FS_CreatePath(const char *pname, enum fs_relative relativeto);
 qboolean FS_PatternInDirectory(const char *fname);

@@ -31,13 +31,16 @@
 !!argb envdefault=false
 !!argb nosnow=false
 !!argb additive=false
+!!argi tints=0
 
 // $bumpmap2 rides s_specular, as in GL. Not here: LIGHTSTYLED (never set for a
 // Source BSP) and FAKESHADOWS (see lightmapped.glsl); GL's transition has no
 // radiosity normal mapping.
 
 #define SOURCE_LM_BICUBIC
+#define SOURCE_TINTS
 #include "sys/defs.h"
+#include "sys/source_tints.h"
 #include "sys/source_baked_light.h"
 #include "sys/source_cutout.h"
 #include "sys/source_seamless.h"
@@ -86,7 +89,7 @@ void main()
 	float coverage = arg_masklt ? SourceCutoutCoverage(base.a, arg_mask) : -1.0;
 	vec3 indirect;
 	vec3 light = SourceBakedLight(lm, 1.0, snow.a, indirect);
-	vec3 tint = pow(max(arg_color, vec3(0.0)), vec3(1.0 / 2.2));
+	vec3 tint = pow(max(TINT_COLOR, vec3(0.0)), vec3(1.0 / 2.2));
 	if (snow.a > 0.0)
 	{
 		if (arg_vertexcol)

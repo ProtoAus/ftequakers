@@ -1045,6 +1045,38 @@ static qboolean PMSrc_SamePlaneAgain (const trace_t *tr, vec3_t planes[], int nu
 	return false;
 }
 
+/* FTESurf Patch 2754: can a portal have a say in a sweep of the player's box between
+   these corners?  PM_PortalCSG acts only where the sweep starts or ends within the box's
+   support of the portal's plane and inside its aperture grown by the box; the contact
+   kind (PM_ContactWallHull) within 32 of its plane and inside its oval, moved by at most
+   the standing height; a hit on the portal itself needs the sweep to cross that aperture.
+   All of it lies within `r` of the portal's origin on every axis.  A portal with a model,
+   or a number that is not one, counts as near. */
+static qboolean PMSrc_PortalNear (const vec3_t lo, const vec3_t hi, float grow)
+{
+	const physent_t *pe;
+	float r;
+	int i, k;
+
+	for (i = 0; i < pmove.numphysent; i++)
+	{
+		pe = &pmove.physents[i];
+		if (!pe->isportal)
+			continue;
+		if (pe->model)
+			return true;
+		r = 256 + 4*grow + 2*fabs(movevars.standheight) + 2*(fabs(pe->portalhalf[0]) + fabs(pe->portalhalf[1]));
+		for (k = 0; k < 3; k++)
+			r += 2*(fabs(pe->mins[k]) + fabs(pe->maxs[k])) + fabs(pmove.player_mins[k]) + fabs(pmove.player_maxs[k]);
+		for (k = 0; k < 3; k++)
+			if (pe->origin[k] + r < lo[k] || pe->origin[k] - r > hi[k])
+				break;
+		if (k == 3)
+			return true;
+	}
+	return false;
+}
+
 /*
 ==================
 PMSrc_FindRecoveryPlane   (cpp:2486)
@@ -1064,6 +1096,11 @@ than the last.  bumpcount is at least 1 here -- the caller can only reach this
 after a previous pass set stuck_on_ramp -- which matters, because at bumpcount 0
 every offset would be zero and this would be the same trace 27 times.
 
+Patch 2754: at the foot of a dense wall (bhop_canals) 207 of 216 sweeps started solid
+and were dropped below, after a walk over the whole wall each: 7 ms a tick.  Their walk
+ends at the first solid it starts in (bih_solidends).  Not near a portal: its carve can
+take a startsolid back (PMSrc_PortalNear).
+
 The hull growth is Momentum's, asymmetric and odd-looking, and copied as-is
 (cpp:2494-2509): half the offset on the trailing face and a quarter on the
 leading one.  The point is only that the probe box is bigger than the player, so
@@ -1079,10 +1116,18 @@ static qboolean PMSrc_FindRecoveryPlane (vec3_t start, vec3_t end, int bumpcount
 	float	retrace = PMSrc_RampRetrace ();
 	int		i, j, h, k;
 	int		found = 0;
+	qboolean solidends;
 
 	offsets[0] = (bumpcount * 2) * -retrace;
 	offsets[1] = 0.0f;
 	offsets[2] = (bumpcount * 2) *  retrace;
+
+	for (k = 0; k < 3; k++)
+	{
+		tstart[k] = min(start[k], end[k]) - offsets[2];
+		tend[k] = max(start[k], end[k]) + offsets[2];
+	}
+	solidends = !PMSrc_PortalNear (tstart, tend, offsets[2]);
 
 	VectorCopy (pmove.player_mins, savemins);
 	VectorCopy (pmove.player_maxs, savemaxs);
@@ -1112,7 +1157,9 @@ static qboolean PMSrc_FindRecoveryPlane (vec3_t start, vec3_t end, int bumpcount
 		VectorAdd (start, offset, tstart);
 		VectorSubtract (end, offset, tend);
 
+		bih_solidends = solidends;
 		tr = PMSrc_TraceHull (tstart, tend);
+		bih_solidends = 0;
 
 		/* Sane plane, and a real impact from a start that was not itself
 		   inside a brush -- otherwise we would be averaging in the same

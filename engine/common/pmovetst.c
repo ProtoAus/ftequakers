@@ -1767,6 +1767,7 @@ static trace_t PM_TraceHullInternal(vec3_t start, vec3_t end, unsigned int solid
 	qboolean rim = false;
 	qboolean worldonly = PM_WorldOnlyCarve();
 	trace_t obstacle;
+	qboolean solidended = false;	//FTESurf Patch 2754
 	obstacle.startsolid = false;
 	obstacle.fraction = 1;
 
@@ -2081,6 +2082,17 @@ static trace_t PM_TraceHullInternal(vec3_t start, vec3_t end, unsigned int solid
 			trace.startsolid = false;
 //		if (trace.startsolid)
 //			trace.fraction = 0;
+		if (bih_solidends)
+		{	//FTESurf Patch 2754: a walk that ended at startsolid has not found its own fraction, which a later physent's
+			//nearer hit is compared with below (and takes the startsolid away by). Such a hit: all of it again, in full.
+			if (trace.startsolid)
+				solidended = true;
+			else if (solidended && trace.fraction < 1)
+			{
+				bih_solidends = 0;
+				return PM_TraceHullInternal(start, end, solidmask, contact, fit);
+			}
+		}
 
 		// A world wall may still be carved. Save the nearest packet hit
 		// separately, even behind that wall: QC doors precede packet

@@ -451,6 +451,8 @@ static vfsfile_t *QDECL VFSW32_OpenInternal(vfsw32path_t *handle, const char *qu
 
 	if (!WinNT)
 	{
+		if (create)	//FTESurf Patch 2748: this branch never told the index of a new file
+			didexist = GetFileAttributesA(osname) != INVALID_FILE_ATTRIBUTES;
 		//FILE_SHARE_DELETE is not supported in 9x, sorry.
 		if (!create && write)
 			h = CreateFileA(osname, GENERIC_READ|GENERIC_WRITE, FILE_SHARE_READ,	NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -505,7 +507,7 @@ static vfsfile_t *QDECL VFSW32_OpenInternal(vfsw32path_t *handle, const char *qu
 		if (handle && quakename && handle->AddFileHash)
 			handle->AddFileHash(handle->hashdepth, quakename, NULL, handle);
 		else
-			FS_FlushFSHashFull();	//FIXME: no idea where this path is. if its inside a quake path, make sure it gets flushed properly. FIXME: his shouldn't be needed if we have change notifications working properly.
+			FS_FlushFSHashSystem(osname);	//FTESurf Patch 2748. FIXME: no idea where this path is. if its inside a quake path, make sure it gets flushed properly. FIXME: his shouldn't be needed if we have change notifications working properly.
 	}
 
 

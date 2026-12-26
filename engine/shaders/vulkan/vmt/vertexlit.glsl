@@ -33,6 +33,7 @@
 !!argb envdefault=0
 !!argb bumpcube=0
 !!argb ambientcube=0
+!!argi tints=0
 
 // Source VertexLitGeneric after GL plugins/hl2/glsl/vmt/vertexlit.glsl: diffuse,
 // static instance bake (VC), directional light on the half-Lambert fold,
@@ -42,7 +43,9 @@
 // live sun (and the fold or state that leaves the sun to it, Sh_LiveSunCascades),
 // the Strata .vhv sun share (VC alpha), r_glsl_rtenvsphere, GPU skinning; the
 // rigid instanced variant has no per-prop cube or state.
+#define SOURCE_TINTS
 #include "sys/defs.h"
+#include "sys/source_tints.h"
 #include "sys/source_cutout.h"
 #include "sys/source_linearblend.h"
 #define SOURCE_RADIAL_FOG
@@ -266,16 +269,16 @@ vec3 SourcePropEnvmap(vec3 n, float mask)
 {
 	vec3 dir = (m_model * vec4(reflect(mpos - e_eyepos, n), 0.0)).xyz;
 	vec3 cube = pow(textureCube(s_reflectcube, dir).rgb, vec3(2.2));
-	vec3 tint = arg_envtint * (arg_envdefault ? source_envscale : 1.0);
+	vec3 tint = TINT_ENVTINT * (arg_envdefault ? source_envscale : 1.0);
 	vec3 spec;
 	if (arg_envsrcspec)
 	{	// Source's order: mask, tint, contrast, saturation (Rec.601)
 		spec = cube * mask * tint;
-		spec = mix(spec, spec * spec, arg_envcontrast);
-		spec = mix(vec3(dot(spec, vec3(0.299, 0.587, 0.114))), spec, arg_envsat);
+		spec = mix(spec, spec * spec, TINT_ENVCONTRAST);
+		spec = mix(vec3(dot(spec, vec3(0.299, 0.587, 0.114))), spec, TINT_ENVSAT);
 	}
 	else	// FTE's older order: saturation (Rec.709), tint, mask
-		spec = mix(vec3(dot(cube, vec3(0.2126, 0.7152, 0.0722))), cube, arg_envsat) * tint * mask;
+		spec = mix(vec3(dot(cube, vec3(0.2126, 0.7152, 0.0722))), cube, TINT_ENVSAT) * tint * mask;
 	return spec;
 }
 
@@ -368,7 +371,7 @@ void main()
 
 	// VertexLitGeneric authors its diffuse tint as a display-space multiplier.
 	// Unlike LightmappedGeneric, this tint must not get another gamma conversion.
-	vec3 albedo = base.rgb * arg_color;
+	vec3 albedo = base.rgb * TINT_COLOR;
 	vec3 spec = vec3(0.0);
 #ifndef SOURCE_RIGID_INSTANCING
 	// The rigid variant has no per-prop m_model or e_eyepos.

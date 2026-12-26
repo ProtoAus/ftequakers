@@ -13,6 +13,7 @@
 	#define Con_Printf printf
 	#define fs_readonly true
 	#define FS_FlushFSHashFull()
+	#define FS_FlushFSHashSystem(n)
 	int Sys_EnumerateFiles (const char *gpath, const char *match, int (QDECL *func)(const char *fname, qofs_t fsize, time_t modtime, void *parm, searchpathfuncs_t *spath), void *parm, searchpathfuncs_t *spath) {return 0;}
 #else
 	#if !defined(_WIN32) || defined(FTE_SDL) || defined(WINRT) || defined(_XBOX)
@@ -292,7 +293,7 @@ vfsfile_t *VFSOS_Open(const char *osname, const char *mode)
 	qboolean needsflush;
 	f = VFSSTDIO_Open(osname, mode, &needsflush);
 	if (needsflush)
-		FS_FlushFSHashFull();
+		FS_FlushFSHashSystem(osname);	//FTESurf Patch 2748
 	return f;
 }
 #endif
@@ -382,11 +383,76 @@ static int QDECL FSSTDIO_RebuildFSHash(const char *filename, qofs_t filesize, ti
 	AddFileHash(sp->depth, filename, NULL, sp);
 	return true;
 }
+#if defined(__linux__) && !defined(WEBSVONLY)
+#include <dirent.h>
+#include <sys/stat.h>
+#if defined(_DIRENT_HAVE_D_TYPE)
+#define FSSTDIO_HASHTREE
+/*FTESurf Patch 2748: the same names in the same order as Sys_EnumerateFiles and FSSTDIO_RebuildFSHash, without asking the
+  disk for each file's size and date, which the table has no use for: the folder itself says which entries are folders.
+  Only a link, or a file system that does not say, is asked about.  path is the root and a slash, then the name built so far.*/
+static void FSSTDIO_HashFolder(stdiopath_t *sp, char *path, size_t size, size_t root, size_t len, void (QDECL *AddFileHash)(int depth, const char *fname, fsbucket_t *filehandle, void *pathhandle))
+{
+	struct dirent *ent;
+	struct stat st;
+	size_t nlen;
+	qboolean isdir;
+	DIR *dir = opendir(path);
+	if (!dir)
+		return;
+	while ((ent = readdir(dir)))
+	{
+		if (*ent->d_name == '.' || strchr(ent->d_name, '\\'))	//the latter is no match for a *
+			continue;
+		nlen = strlen(ent->d_name);
+		if (len + nlen + 2 > size)
+			continue;
+		memcpy(path+len, ent->d_name, nlen+1);
+		if (ent->d_type == DT_LNK || ent->d_type == DT_UNKNOWN)
+		{
+			if (stat(path, &st))
+				continue;	//a dead link
+			isdir = S_ISDIR(st.st_mode);
+		}
+		else
+			isdir = ent->d_type == DT_DIR;
+		if (!isdir)
+			AddFileHash(sp->depth, path+root, NULL, sp);
+		else if (!strpbrk(ent->d_name, "*?") && len-root+nlen+3 <= 256)
+		{
+			path[len+nlen] = '/';
+			path[len+nlen+1] = 0;
+			FSSTDIO_HashFolder(sp, path, size, root, len+nlen+1, AddFileHash);
+		}
+	}
+	closedir(dir);
+}
+static qboolean FSSTDIO_HashTree(stdiopath_t *sp, void (QDECL *AddFileHash)(int depth, const char *fname, fsbucket_t *filehandle, void *pathhandle))
+{
+	char path[MAX_OSPATH];
+	size_t len = strlen(sp->rootpath);
+	if (!len || len + 2 > sizeof(path))
+		return false;
+	memcpy(path, sp->rootpath, len+1);
+	if (path[len-1] != '/')
+	{
+		path[len++] = '/';
+		path[len] = 0;
+	}
+	FSSTDIO_HashFolder(sp, path, sizeof(path), len, len, AddFileHash);
+	return true;
+}
+#endif
+#endif
 static void QDECL FSSTDIO_BuildHash(searchpathfuncs_t *handle, int depth, void (QDECL *AddFileHash)(int depth, const char *fname, fsbucket_t *filehandle, void *pathhandle))
 {
 	stdiopath_t *sp = (void*)handle;
 	sp->depth = depth;
 	sp->AddFileHash = AddFileHash;
+#ifdef FSSTDIO_HASHTREE
+	if (FSSTDIO_HashTree(sp, AddFileHash))
+		return;
+#endif
 	Sys_EnumerateFiles(sp->rootpath, "*", FSSTDIO_RebuildFSHash, AddFileHash, handle);
 }
 

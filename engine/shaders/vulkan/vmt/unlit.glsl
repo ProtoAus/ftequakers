@@ -12,7 +12,10 @@
 !!argf alpha=1.0
 !!arg3f color=1.0 1.0 1.0
 !!arg2f scroll=0.0 0.0
+!!argi tints=0
+#define SOURCE_TINTS
 #include "sys/defs.h"
+#include "sys/source_tints.h"
 #include "sys/source_cutout.h"
 #define SOURCE_RADIAL_FOG
 #include "sys/fog.h"
@@ -32,7 +35,7 @@ void main()
 	vec4 c = texture2D(s_diffuse, tc);
 	float coverage = arg_masklt ? SourceCutoutCoverage(c.a, arg_mask) : -1.0;
 	// Source scales unlit RGB by the exposure before applying fog or blending.
-	c.rgb *= arg_color * e_colourident.rgb * e_unlit_exposure;
+	c.rgb *= TINT_COLOR * e_colourident.rgb * e_unlit_exposure;
 	c.a *= arg_alpha * e_colourident.a;
 	if (arg_vertexcol) c.rgb *= vertex.rgb;
 	if (arg_vertexalpha) c.a *= vertex.a;

@@ -208,17 +208,22 @@ uniform float cvar_hl2_envmap_unbuilt, cvar_hl2_cubemaps_unbuilt;	//FTESurf Patc
 #if __VERSION__ >= 140 && !defined(GL_ES) && !defined(BUMP)	//GLSL ES 3.00 has no samplerBuffer
 	#define LAMPS
 	#define LAMP_PER 16	//gl_backend.c GL_LAMP_PERENT
+	#define FILL_PER 16	//FTESurf Patch 2763: GL_FILL_PERENT, the specular-only lights a prop lists
 	uniform samplerBuffer s_lamptable;	//three texels a light: origin and r^2, colour and channel, Source falloff (Patch 2189)
-	#ifdef INSTANCED	//each prop's count and indices: 1 + LAMP_PER/4 texels from e_instlampbase (GLBE_SubmitInstancedRun)
+	#ifdef INSTANCED	//each prop's counts and indices: LAMP_TEXELS texels from e_instlampbase, -1 without a table (GLBE_SubmitInstancedRun)
 		uniform int e_instlampbase;
-		#define LAMP_COUNT (texelFetch(s_instdata, e_instlampbase + INST_ID*(1 + LAMP_PER/4)).x)
-		#define LAMP_IDX(k) (texelFetch(s_instdata, e_instlampbase + INST_ID*(1 + LAMP_PER/4) + 1 + (k)))
+		#define LAMP_TEXELS (1 + LAMP_PER/4 + FILL_PER/4)
+		#define LAMP_HEAD (e_instlampbase < 0 ? vec2(0.0) : texelFetch(s_instdata, e_instlampbase + INST_ID*LAMP_TEXELS).xy)
+		#define LAMP_IDX(k) (texelFetch(s_instdata, e_instlampbase + INST_ID*LAMP_TEXELS + 1 + (k)))
+		#define FILL_IDX(k) (texelFetch(s_instdata, e_instlampbase + INST_ID*LAMP_TEXELS + 1 + LAMP_PER/4 + (k)))
 		#define LAMP_ORIGIN inst_origin
 	#else
 		uniform float e_lampcount;
 		uniform vec4 e_lampidx[LAMP_PER/4];
-		#define LAMP_COUNT e_lampcount
+		#define LAMP_HEAD vec2(e_lampcount, e_lampfill.w)
 		#define LAMP_IDX(k) (e_lampidx[k])
+		uniform vec4 e_fillidx[FILL_PER/4];
+		#define FILL_IDX(k) (e_fillidx[k])
 		#define LAMP_ORIGIN (m_model[3].xyz)
 	#endif
 	varying vec3 lamp_w, lamp_n;
@@ -870,8 +875,9 @@ uniform float cvar_hl2_envmap_unbuilt, cvar_hl2_cubemaps_unbuilt;	//FTESurf Patc
 	outcol.rgb = fog3(outcol.rgb);
 #endif
 #ifdef LAMPS
-	float lcount = LAMP_COUNT;
-	if (lcount > 0.5 || e_lampfill.y > 0.5)
+	vec2 lhead = LAMP_HEAD;
+	float lcount = lhead.x, flisted = lhead.y;	//FTESurf Patch 2763: the specular-only ones this prop lists; -1: the table's first e_lampfill.y
+	if (lcount > 0.5 || (flisted < 0.0 ? e_lampfill.y : flisted) > 0.5)
 	{	//added after the fog, as the additive light pass is (fog3additive)
 		vec3 lbase = texture2D(s_diffuse, tex_c).rgb;	//rtlight's bases: no $color2, no colour mod
 		float ln2 = dot(lamp_n, lamp_n);
@@ -932,14 +938,14 @@ uniform float cvar_hl2_envmap_unbuilt, cvar_hl2_cubemaps_unbuilt;	//FTESurf Patc
 		//origin and r^2, colour and the spot's 1/tan^2(half cone) (0 a point light), the spot's axis, Source falloff (2189).  Strata gives a material
 		//with no specular map a rough dielectric response: GGX at roughness 1 (pi*D = 1, V = 0.5/(N.L+N.V)) with F0 0.04.
 		float lnv = max(dot(ln, leye), 1e-4);
-		float fcount = e_lampfill.y;
-		if (fcount > e_lampfill.z && (any(lessThan(lamp_w, e_lampfillbox[0].xyz)) || any(greaterThan(lamp_w, e_lampfillbox[1].xyz))))
+		float fcount = flisted < 0.0 ? e_lampfill.y : flisted;
+		if (flisted < 0.0 && fcount > e_lampfill.z && (any(lessThan(lamp_w, e_lampfillbox[0].xyz)) || any(greaterThan(lamp_w, e_lampfillbox[1].xyz))))
 			fcount = e_lampfill.z;	//FTESurf Patch 2180: out of reach of the lights past the world's
 		for (int i = 0; i < 256; ++i)
 		{
 			if (float(i) >= fcount)
 				break;
-			int fi = int(e_lampfill.x) + i * 4;
+			int fi = int(e_lampfill.x) + (flisted < 0.0 ? i : int(FILL_IDX(i / 4)[i - (i / 4) * 4])) * 4;
 			vec4 fp = texelFetch(s_lamptable, fi);
 			vec3 fd = fp.xyz - lamp_w;
 			float fd2 = dot(fd, fd);

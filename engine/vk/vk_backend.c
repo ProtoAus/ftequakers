@@ -79,6 +79,10 @@ static qboolean VKBE_IsRigidProgram(const char *name)
 	const size_t n = sizeof(VK_RIGID_PROGRAM) - 1;
 	return name && !strncmp(name, VK_RIGID_PROGRAM, n) && (name[n] == 0 || name[n] == '#');
 }
+static qboolean VKBE_IsLampProgram(const char *name)
+{	//FTESurf Patch 2762: vk_rt_lamps.h
+	return name && !strcmp(name, "rtlight_lamps");
+}
 static qboolean VKBE_IsAnimatedProgram(const char *name)
 {
 	static const char family[] = "vmt/animated";
@@ -816,6 +820,7 @@ typedef struct
 	unsigned int curlmode;
 	shader_t	*shader_rtlight[LSHADER_MODES];
 	shader_t	*shader_rtlight_group[2];
+	shader_t	*shader_rtlight_lamps;	//FTESurf Patch 2762
 	shader_t	*shader_rtlight_source[LSHADER_MODES], *active_rtlight;
 
 	program_t			*programfixedemu[2];
@@ -963,6 +968,8 @@ static float VK_ShaderReadArgument(const char *arglist, const char *arg, char ty
 				// single #TWICE or #GAIN argument may start at an odd address.
 				if (value)
 					var += arglen+2;
+				if (value && !strncmp(var, "MP_", 3))
+					return 0;	//P2760: the draw brings it (Shader_ShareTints); the program keeps its default
 				for (i = 0; i < size; i++)
 				{
 					char *end;
@@ -1147,12 +1154,14 @@ static void VK_FinishProg(program_t *prog, const char *name)
 		VkPipelineLayoutCreateInfo pipeLayoutCreateInfo = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
 		push[0].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
 		push[0].offset = 0;
-		push[0].size = sizeof(vec4_t);
+		push[0].size = prog->vktints ? sizeof(vec4_t) * (1 + MATERIAL_TINT_COUNT) : sizeof(vec4_t);	//P2760: sys/source_tints.h
+		if (VKBE_IsLampProgram(name))
+			push[0].size = 128;	//FTESurf Patch 2762: vk_rt_lamps.h, all that Vulkan promises
 
 		pipeLayoutCreateInfo.flags = 0;
 		pipeLayoutCreateInfo.setLayoutCount = prog->materialquery ? 2 : 1;
 		pipeLayoutCreateInfo.pSetLayouts = sets;
-		pipeLayoutCreateInfo.pushConstantRangeCount = prog->materialquery || !strcmp(name, "fixedemu_flat") || VKBE_IsRefractProgram(name);
+		pipeLayoutCreateInfo.pushConstantRangeCount = prog->materialquery || prog->vktints || !strcmp(name, "fixedemu_flat") || VKBE_IsRefractProgram(name) || VKBE_IsLampProgram(name);
 		pipeLayoutCreateInfo.pPushConstantRanges = push;
 		VkAssert(vkCreatePipelineLayout(vk.device, &pipeLayoutCreateInfo, vkallocationcb, &layout));
 		prog->layout = layout;
@@ -1250,6 +1259,7 @@ qboolean VK_LoadBlob(program_t *prog, void *blobdata, const char *name)
 	//FIXME: validate
 	prog->sourcecutoutcoverage = false;
 	prog->sourcelinearblend = false;
+	prog->vktints = false;
 	for (cvardata = prog->cvardata; cvardata < prog->cvardata + prog->cvardatasize; )
 	{
 		unsigned char type = cvardata[2], size = cvardata[3]-'0';
@@ -1266,6 +1276,14 @@ qboolean VK_LoadBlob(program_t *prog, void *blobdata, const char *name)
 			VK_ShaderReadArgument(name, cvarname, type, size, cvardata);
 			if (type == 'B' && size == 1 && !strcmp(cvarname, "linearblend"))
 				prog->sourcelinearblend = true;
+			if (type == 'I' && size == 1 && !strcmp(cvarname, "tints"))
+			{	//P2760: which of its tints come with the draw
+				int bits = (strstr(name, "#COLOR=MP_") ? 1 : 0) | (strstr(name, "#ENVCONTRAST=MP_") ? 2 : 0) |
+					(strstr(name, "#ENVTINT=MP_") ? 4 : 0) | (strstr(name, "#ENVSAT=MP_") ? 8 : 0);
+				prog->vktints = true;	//even for none of them: the block is in the module, so in the layout, and is to be set
+				bits = BigLong(bits);
+				memcpy(cvardata, &bits, sizeof(bits));
+			}
 			if (type == 'B' && size == 1 && !strcmp(cvarname, "cutoutcoverage") &&
 				(cvardata[0] || cvardata[1] || cvardata[2] || cvardata[3]))
 			{
@@ -6362,7 +6380,14 @@ static qboolean VKBE_KitUniforms(const program_t *p, VkDescriptorBufferInfo *inf
 	return true;
 }
 
-static qboolean BE_TrySetupMeshProgram(program_t *p, shaderpass_t *pass, unsigned int shaderbits, unsigned int idxcount, unsigned int vertexpermu, qboolean optional)
+//tints: the material whose numbers a shared program takes (P2760)
+#if defined(RTLIGHTS) && defined(GLQUAKE)
+static qboolean VKBE_LampFalloff(const dlight_t *dl, float *o);	//FTESurf Patch 2201
+static batch_t **vk_crep_world;	// (set round Sh_DrawLights, below)
+#include "vk_rt_lamps.h"	//FTESurf Patch 2762
+#endif
+
+static qboolean BE_TrySetupMeshProgram(program_t *p, const shader_t *tints, shaderpass_t *pass, unsigned int shaderbits, unsigned int idxcount, unsigned int vertexpermu, qboolean optional)
 {
 	int perm = 0;
 	unsigned int bits;
@@ -6735,6 +6760,12 @@ static qboolean BE_TrySetupMeshProgram(program_t *p, shaderpass_t *pass, unsigne
 #endif
 	if (refract)
 		vkCmdPushConstants(vk.rendertarg->cbuf, p->layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(refractrect), refractrect);
+#if defined(RTLIGHTS) && defined(GLQUAKE)
+	if (p == vk_lamps.prog)
+		vkCmdPushConstants(vk.rendertarg->cbuf, p->layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(vk_lamps.push), &vk_lamps.push);	//FTESurf Patch 2762
+#endif
+	if (p->vktints)
+		vkCmdPushConstants(vk.rendertarg->cbuf, p->layout, VK_SHADER_STAGE_FRAGMENT_BIT, sizeof(vec4_t), sizeof(tints->tints), tints->tints);
 
 	RQuantAdd(RQUANT_PRIMITIVEINDICIES, idxcount);
 	RQuantAdd(RQUANT_DRAWS, 1);
@@ -6860,9 +6891,9 @@ static void BE_BindWaterBasis(unsigned int vertcount, VkBuffer *buffers, VkDevic
 	}
 }
 
-static qboolean BE_SetupMeshProgram(program_t *p, shaderpass_t *pass, unsigned int shaderbits, unsigned int idxcount, unsigned int vertexpermu)
+static qboolean BE_SetupMeshProgram(program_t *p, const shader_t *tints, shaderpass_t *pass, unsigned int shaderbits, unsigned int idxcount, unsigned int vertexpermu)
 {
-	return BE_TrySetupMeshProgram(p, pass, shaderbits, idxcount, vertexpermu, false);
+	return BE_TrySetupMeshProgram(p, tints, pass, shaderbits, idxcount, vertexpermu, false);
 }
 
 // As GL (GL_CullFace, BE_PolyOffset): light and depth passes keep the material's culling and polygon offset.
@@ -7523,7 +7554,7 @@ static void BE_DrawMeshChain_Body(void)
 		if (vkskin)
 			vertexpermu |= PERMUTATION_SKELETAL;
 		vkCmdBindVertexBuffers(vk.rendertarg->cbuf, 0, VK_BUFF_MAX, vertexbuffers, vertexoffsets);
-		if (BE_SetupMeshProgram(altshader->prog, altshader->passes, shaderflags, idxcount, vertexpermu))
+		if (BE_SetupMeshProgram(altshader->prog, altshader, altshader->passes, shaderflags, idxcount, vertexpermu))
 		{
 //			vkCmdPushConstants(vk.rendertarg->cbuf, altshader->prog->layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(shaderstate.curtexnums->factors), shaderstate.curtexnums->factors);
 			vkCmdDrawIndexed(vk.rendertarg->cbuf, idxcount, 1, idxfirst, 0, 0);
@@ -7654,7 +7685,7 @@ static void BE_DrawMeshChain_Body(void)
 				if (vkskin)	//FTESurf Patch 2487: every pass's program poses (VKBE_ShaderPoses)
 					vertexpermu |= PERMUTATION_SKELETAL;
 				vkCmdBindVertexBuffers(vk.rendertarg->cbuf, 0, VK_BUFF_MAX, vertexbuffers, vertexoffsets);
-				if (BE_SetupMeshProgram(p->prog, p, shaderflags, idxcount, vertexpermu))
+				if (BE_SetupMeshProgram(p->prog, altshader, p, shaderflags, idxcount, vertexpermu))
 					vkCmdDrawIndexed(vk.rendertarg->cbuf, idxcount, 1, idxfirst, 0, 0);
 				continue;
 			}
@@ -7704,7 +7735,7 @@ static void BE_DrawMeshChain_Body(void)
 				vertexoffsets[VK_BUFF_COL] = 0;
 
 				vkCmdBindVertexBuffers(vk.rendertarg->cbuf, 0, VK_BUFF_MAX, vertexbuffers, vertexoffsets);
-				if (BE_SetupMeshProgram(shaderstate.programfixedemu[1], p, shaderflags, idxcount, 0))
+				if (BE_SetupMeshProgram(shaderstate.programfixedemu[1], altshader, p, shaderflags, idxcount, 0))
 				{
 					vkCmdPushConstants(vk.rendertarg->cbuf, shaderstate.programfixedemu[1]->layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(passcolour), passcolour);
 					vkCmdDrawIndexed(vk.rendertarg->cbuf, idxcount, 1, idxfirst, 0, 0);
@@ -7714,7 +7745,7 @@ static void BE_DrawMeshChain_Body(void)
 			{
 				BE_GenerateColourMods(vertcount, p, &vertexbuffers[VK_BUFF_COL], &vertexoffsets[VK_BUFF_COL]);
 				vkCmdBindVertexBuffers(vk.rendertarg->cbuf, 0, VK_BUFF_MAX, vertexbuffers, vertexoffsets);
-				if (BE_SetupMeshProgram(shaderstate.programfixedemu[0], p, shaderflags, idxcount, 0))
+				if (BE_SetupMeshProgram(shaderstate.programfixedemu[0], altshader, p, shaderflags, idxcount, 0))
 					vkCmdDrawIndexed(vk.rendertarg->cbuf, idxcount, 1, idxfirst, 0, 0);
 			}
 		}
@@ -8331,6 +8362,10 @@ void VKBE_UploadAllLightmaps(void)
 qboolean VKBE_LightCullModel(vec3_t org, model_t *model)
 {
 #ifdef RTLIGHTS
+#ifdef GLQUAKE
+	if (vk_lamps.uncull)
+		return false;	//FTESurf Patch 2762: one walk for every lamp
+#endif
 	if ((shaderstate.mode == BEM_LIGHT || shaderstate.mode == BEM_STENCIL || shaderstate.mode == BEM_DEPTHONLY))
 	{
 		float dist;
@@ -11133,6 +11168,10 @@ static void BE_SubmitMeshesSortList(batch_t *sortlist, batch_t **ordered)
 		if (batch->shader->flags & SHADER_NODLIGHT)
 			if (shaderstate.mode == BEM_LIGHT)
 				continue;
+#if defined(RTLIGHTS) && defined(GLQUAKE)
+		if (vk_lamps.walk && VKBE_LampDrew(batch))
+			continue;	//FTESurf Patch 2762
+#endif
 
 		if (batch->shader->flags & SHADER_SKY)
 		{
@@ -12295,7 +12334,7 @@ void VKBE_RenderShadowBuffer(struct vk_shadowbuffer *buf)
 	vkCmdBindIndexBuffer(vk.rendertarg->cbuf, buf->ibuffer, buf->ioffset, VK_INDEX_TYPE);
 	//depthonly binds s_diffuse from curtexnums, which may still point at a freed shader's textures here.
 	shaderstate.curtexnums = depthonlyshader->defaulttextures;
-	if (BE_SetupMeshProgram(depthonlyshader->prog, depthonlyshader->passes, 0, buf->numindicies, 0))
+	if (BE_SetupMeshProgram(depthonlyshader->prog, depthonlyshader, depthonlyshader->passes, 0, buf->numindicies, 0))
 		vkCmdDrawIndexed(vk.rendertarg->cbuf, buf->numindicies, 1, 0, 0, 0);
 }
 

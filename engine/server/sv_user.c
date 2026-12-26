@@ -8103,6 +8103,8 @@ static void SV_QCAcctDecay(client_t *c)
 static qboolean SV_QCAcctInDebt(client_t *c)
 {
 	SV_QCAcctDecay(c);
+	if (c->netchan.remote_address.type == NA_LOOPBACK)
+		return false;	//FTESurf Patch 2751: the game's own player. Loading a long run owed for up to a minute, and their save and load keys did nothing
 	return (sv_clientqc_bytes.value > 0 && c->qcacct_bytes > sv_clientqc_bytes.value)
 		|| (sv_clientqc_temps.value > 0 && c->qcacct_temps > sv_clientqc_temps.value)
 		|| (sv_clientqc_ms.value > 0 && c->qcacct_ms > sv_clientqc_ms.value);

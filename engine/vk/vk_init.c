@@ -139,6 +139,9 @@ void VK_RegisterVulkanCvars(void)
 #endif
 	Cvar_Register (&vk_draw_census, VKRENDEREROPTIONS);
 #ifdef RTLIGHTS
+#ifdef GLQUAKE
+	Cvar_Register (&vk_rt_lamps, VKRENDEREROPTIONS);
+#endif
 	Cvar_Register (&vk_source_light_groups, VKRENDEREROPTIONS);
 	Cvar_Register (&vk_source_light_group_stats, VKRENDEREROPTIONS);
 	{

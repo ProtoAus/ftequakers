@@ -4960,6 +4960,9 @@ static void Surf_FreeLightmap(lightmapinfo_t *lm)
 #endif
 		if (!lm->external)
 			Image_DestroyTexture(lm->lightmap_texture);
+		//FTESurf Patch 2752: a map with baked sun lost both at every visit, 29 MB for bhop_canals
+		Image_DestroyTexture(lm->sunvis_texture);
+		Z_Free(lm->sunvis_pixels);
 		BZ_Free(lm);
 	}
 }

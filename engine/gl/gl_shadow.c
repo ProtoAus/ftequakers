@@ -7564,6 +7564,10 @@ void Sh_DrawLights(qbyte *vis)
 	if (!ignoreflags)
 		return;
 
+#if defined(VKQUAKE) && defined(GLQUAKE)
+	if (qrenderer == QR_VULKAN)
+		VKBE_LampPass(vis, ignoreflags);	//FTESurf Patch 2762
+#endif
 //	if (r_refdef.recurse)
 	for (dl = cl_dlights+rtlights_first, i=rtlights_first; i<rtlights_max; i++, dl++)
 	{
@@ -7575,6 +7579,10 @@ void Sh_DrawLights(qbyte *vis)
 #ifdef GLQUAKE
 		if (qrenderer == QR_OPENGL && GLBE_FillLightSkip(dl))
 			continue;	//FTESurf Patch 2171: every lit draw of this view summed it (before any per-light work)
+#ifdef VKQUAKE
+		if (qrenderer == QR_VULKAN && VKBE_LampWhole(dl))
+			continue;	//FTESurf Patch 2762
+#endif
 #endif
 
 		if (!Sh_LightFrameColour(dl, i, colour))
@@ -7632,6 +7640,10 @@ void Sh_DrawLights(qbyte *vis)
 	}
 
 #ifdef GLQUAKE
+#ifdef VKQUAKE
+	if (qrenderer == QR_VULKAN)
+		VKBE_LampEnd();
+#endif
 	if (qrenderer == QR_OPENGL)
 		GLBE_FlushSourceLights(vis);
 	if (gl_config.arb_shader_objects || qrenderer == QR_VULKAN)	//Vulkan: VKBE_DrawCrepuscularLight

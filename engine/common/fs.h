@@ -20,6 +20,7 @@ typedef struct
 {
 	bucket_t buck;
 	int depth;	/*shallower files will remove deeper files*/
+	unsigned int hash;	/*FTESurf Patch 2748: fs.c's, 0 until the first BuildHash (in what was padding on 64-bit). A driver leaves it 0 and never changes the name.*/
 } fsbucket_t;
 extern hashtable_t filesystemhash;	//this table is the one to build your hash references into
 extern int fs_hash_dups;	//for tracking efficiency. no functional use.

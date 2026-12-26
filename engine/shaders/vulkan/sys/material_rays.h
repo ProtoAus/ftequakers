@@ -9,7 +9,12 @@ struct RayTriangle
 };
 layout(std430,set=1,binding=0) readonly buffer RayScene { RayTriangle triangles[]; };
 layout(set=1,binding=1) uniform sampler2D rayImages[96];
+#ifdef SOURCE_TINTS
+#define SOURCE_MATERIAL_RAYS
+layout(push_constant) uniform RaySettings { vec4 raySettings; vec4 m_tints[3]; };	// P2760: sys/source_tints.h
+#else
 layout(push_constant) uniform RaySettings { vec4 raySettings; };
+#endif
 
 vec4 RayIncident(vec3 origin, vec3 direction, bool through)
 {

@@ -3819,9 +3819,62 @@ void QCBUILTIN PF_fclose (pubprogfuncs_t *prinst, struct globalvars_s *pr_global
 	PF_fclose_i(fnum);
 }
 
-void QCBUILTIN PF_fgets (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+//one line of a file held in memory, without its \n and any \r. false: there is no more.
+static qboolean PF_fgets_internal (pf_fopen_files_t *f, char *out, size_t outsize)
 {
 	char c, *s, *o, *max, *eof;
+
+	o = out;
+	max = o + outsize-1;
+	s = f->data+f->ofs;
+	eof = f->data+f->len;
+
+	*o = 0;
+	if (s >= eof)
+		return false;	//EOF
+
+	{	//FTESurf Patch 2749: a plain line at once
+		char *nl = memchr(s, '\n', eof-s);
+		size_t len = (nl?nl:eof) - s;
+		if (len < outsize-1 && !memchr(s, '\r', len) && !memchr(s, 0, len))
+		{
+			memcpy(o, s, len);
+			o[len] = 0;
+			f->ofs += len + (nl?1:0);
+			return true;
+		}
+	}
+
+	while(s < eof)
+	{
+		c = *s++;
+		if (c == '\n')
+			break;
+		if (c == '\r')
+			continue;
+
+		if (c == 0)
+		{	//modified utf-8, woo. but don't double-encode other chars.
+			if (o+1 >= max)
+				break;
+			*o++ = 0xc0;
+			*o++ = 0x80;
+		}
+		else
+		{
+			if (o == max)
+				break;
+			*o++ = c;
+		}
+	}
+	*o = '\0';
+
+	f->ofs = s - f->data;
+	return true;
+}
+
+void QCBUILTIN PF_fgets (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
 	int fnum = G_FLOAT(OFS_PARM0) - FIRST_QC_FILE_INDEX;
 	char pr_string_temp[4096];
 
@@ -3880,44 +3933,10 @@ void QCBUILTIN PF_fgets (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals
 	else
 	{
 		//read up to the next \n, ignoring any \rs.
-		o = pr_string_temp;
-		max = o + sizeof(pr_string_temp)-1;
-		s = pf_fopen_files[fnum].data+pf_fopen_files[fnum].ofs;
-		eof = pf_fopen_files[fnum].data+pf_fopen_files[fnum].len;
-		
-		if (s >= eof)
-		{
+		if (!PF_fgets_internal(&pf_fopen_files[fnum], pr_string_temp, sizeof(pr_string_temp)))
 			G_INT(OFS_RETURN) = 0;	//EOF
-			return;
-		}
-
-		while(s < eof)
-		{
-			c = *s++;
-			if (c == '\n' && pf_fopen_files[fnum].accessmode != FRIK_FILE_READNL)
-				break;
-			if (c == '\r' && pf_fopen_files[fnum].accessmode != FRIK_FILE_READNL)
-				continue;
-
-			if (c == 0)
-			{	//modified utf-8, woo. but don't double-encode other chars.
-				if (o+1 >= max)
-					break;
-				*o++ = 0xc0;
-				*o++ = 0x80;
-			}
-			else
-			{
-				if (o == max)
-					break;
-				*o++ = c;
-			}
-		}
-		*o = '\0';
-
-		pf_fopen_files[fnum].ofs = s - pf_fopen_files[fnum].data;
-
-		RETURN_TSTRING(pr_string_temp);
+		else
+			RETURN_TSTRING(pr_string_temp);
 	}
 }
 
@@ -6588,7 +6607,7 @@ void QCBUILTIN PF_bufstr_set  (pubprogfuncs_t *prinst, struct globalvars_s *pr_g
 			return;
 		}
 		oldcount = strbuflist[bufno].allocated;
-		strbuflist[bufno].allocated = (index + 256);
+		strbuflist[bufno].allocated = (index + 256 + index/2);	//FTESurf Patch 2749: 256 at a time was a thousand copies for a long run's rows
 		strbuflist[bufno].strings = BZ_Realloc(strbuflist[bufno].strings, strbuflist[bufno].allocated*sizeof(char*));
 		memset(strbuflist[bufno].strings+oldcount, 0, (strbuflist[bufno].allocated - oldcount) * sizeof(char*));
 	}
@@ -6622,7 +6641,7 @@ static size_t PF_bufstr_add_internal(int bufno, const char *string, int appendon
 	{
 		int oldcount;
 		oldcount = strbuflist[bufno].allocated;
-		strbuflist[bufno].allocated = (index + 256);
+		strbuflist[bufno].allocated = (index + 256 + index/2);	//FTESurf Patch 2749: 256 at a time was a thousand copies for a long run's rows
 		strbuflist[bufno].strings = BZ_Realloc(strbuflist[bufno].strings, strbuflist[bufno].allocated*sizeof(char*));
 		memset(strbuflist[bufno].strings+oldcount, 0, (strbuflist[bufno].allocated - oldcount) * sizeof(char*));
 	}
@@ -6749,6 +6768,61 @@ static qboolean domatch(const char *str, const char *pattern, enum matchmethod_e
 		return wildcmp(pattern, str);
 	}
 }
+//string(strbuf buf, float first, float count, string word, float cols, float a, float b, float n) buf_diffcols
+//FTESurf Patch 2749: of the rows that begin with word and have cols words: "how many, the last, how many whose words a..a+n-1
+//and b..b+n-1 differ as numbers, the first of those"; -1 for a row there is none of. A row that tokenize might split
+//otherwise than at its blanks (a quote, a comment) makes the answer "": the caller has to read them itself.
+void QCBUILTIN PF_buf_diffcols (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	size_t bufno = G_FLOAT(OFS_PARM0)-BUFSTRBASE;
+	size_t first = max(0, G_FLOAT(OFS_PARM1)), count = max(0, G_FLOAT(OFS_PARM2)), i, len;
+	const char *word = PR_GetStringOfs(prinst, OFS_PARM3), *row, *s, *col[32];
+	int cols = G_FLOAT(OFS_PARM4), a = G_FLOAT(OFS_PARM5), b = G_FLOAT(OFS_PARM6), n = G_FLOAT(OFS_PARM7), c, k;
+	int rows = 0, last = -1, differ = 0, firstdiffer = -1;
+
+	G_INT(OFS_RETURN) = 0;
+	if (bufno >= strbufmax || strbuflist[bufno].prinst != prinst)
+		return;
+	if (cols < 1 || cols > countof(col) || a < 0 || b < 0 || n < 0 || n > cols || a > cols-n || b > cols-n)
+		return;
+	first = min(first, strbuflist[bufno].used);
+	count = min(count, strbuflist[bufno].used - first);
+	len = strlen(word);
+	for (i = first; i < first+count; i++)
+	{
+		row = strbuflist[bufno].strings[i];
+		if (!row || strncmp(row, word, len))
+			continue;
+		for (c = 0, s = row; *s; )
+		{
+			if (*s == ' ')
+			{
+				s++;
+				continue;
+			}
+			if (c < cols)
+				col[c] = s;
+			c++;
+			for (; *s && *s != ' '; s++)
+				if (!((*s >= '0' && *s <= '9') || (*s >= 'a' && *s <= 'z') || *s == '.' || *s == '-' || *s == '+'))
+					return;
+		}
+		if (c != cols)
+			continue;
+		rows++;
+		last = i;
+		for (k = 0; k < n; k++)
+		{
+			if ((float)atof(col[a+k]) != (float)atof(col[b+k]))
+			{
+				if (!differ++)
+					firstdiffer = i;
+				break;
+			}
+		}
+	}
+	RETURN_TSTRING(va("%i %i %i %i", rows, last, differ, firstdiffer));
+}
 void QCBUILTIN PF_bufstr_find  (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
 {
 	size_t bufno = G_FLOAT(OFS_PARM0)-BUFSTRBASE;
@@ -6845,7 +6919,7 @@ void QCBUILTIN PF_buf_writefile  (pubprogfuncs_t *prinst, struct globalvars_s *p
 	size_t fnum = G_FLOAT(OFS_PARM0) - FIRST_QC_FILE_INDEX;
 	size_t bufno = G_FLOAT(OFS_PARM1)-BUFSTRBASE;
 	char **strings;
-	int idx, midx;
+	int idx, midx, i;
 
 	G_FLOAT(OFS_RETURN) = 0;
 
@@ -6869,6 +6943,30 @@ void QCBUILTIN PF_buf_writefile  (pubprogfuncs_t *prinst, struct globalvars_s *p
 		midx = strbuflist[bufno].used - idx;
 	idx = bound(0, idx, (int)strbuflist[bufno].used);
 	midx = min(midx, (int)strbuflist[bufno].used);
+	if (pf_fopen_files[fnum].accessmode == FRIK_FILE_WRITE || pf_fopen_files[fnum].accessmode == FRIK_FILE_APPEND)
+	{	//FTESurf Patch 2749: a save writes every row of its run (285,000 in a 25 minute one). The room once, then the rows.
+		pf_fopen_files_t *f = &pf_fopen_files[fnum];
+		size_t total = 0, len;
+		char *o;
+		for (strings = strbuflist[bufno].strings, i = idx; i < midx; i++)
+			if (strings[i])
+				total += strlen(strings[i])+1;
+		if (f->ofs + total >= f->ofs && PF_fresizebuffer_internal(f, f->ofs + total))
+		{
+			for (o = f->data + f->ofs; idx < midx; idx++)
+			{
+				if (!strings[idx])
+					continue;
+				len = strlen(strings[idx]);
+				memcpy(o, strings[idx], len);
+				o += len;
+				*o++ = '\n';
+			}
+			f->ofs += total;
+			if (f->len < f->ofs)
+				f->len = f->ofs;
+		}
+	}
 	for(strings = strbuflist[bufno].strings; idx < midx; idx++)
 	{
 		if (strings[idx])
@@ -6878,6 +6976,229 @@ void QCBUILTIN PF_buf_writefile  (pubprogfuncs_t *prinst, struct globalvars_s *p
 		}
 	}
 	G_FLOAT(OFS_RETURN) = 1;
+}
+
+/*FTESurf Patch 2749: what the scripts did to each row of a run, for all of them at once.  A run is some 13,000 rows a
+  minute, and a load or a save in one went through every row two to four times, a builtin call and a copied string each.*/
+
+//float(filestream fh, strbuf buf, float max, optional float limit) buf_readlines
+//Appends lines of a file opened FILE_READ, as fgets gives them, blank ones too; max (0: all) at the most. With a limit, up to
+//the first line that is blank or whose number (stof) is above it, which counts as read. Returns how many were added.
+void QCBUILTIN PF_buf_readlines (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	size_t fnum = G_FLOAT(OFS_PARM0) - FIRST_QC_FILE_INDEX;
+	size_t bufno = G_FLOAT(OFS_PARM1)-BUFSTRBASE;
+	float max = G_FLOAT(OFS_PARM2);
+	qboolean limited = prinst->callargc > 3;
+	float limit = limited?G_FLOAT(OFS_PARM3):0;
+	pf_fopen_files_t *f;
+	char line[4096];
+	int count = 0;
+
+	G_FLOAT(OFS_RETURN) = 0;
+	if (bufno >= strbufmax || strbuflist[bufno].prinst != prinst)
+		return;
+	if (fnum >= MAX_QC_FILES || pf_fopen_files[fnum].prinst != prinst)
+		return;
+	f = &pf_fopen_files[fnum];
+	if (f->accessmode == FRIK_FILE_READ_DELAY)
+		PF_fread_internal(prinst, fnum, line, 0);	//the whole file into memory
+	if (f->accessmode != FRIK_FILE_READ)
+		return;
+	while (!(max > 0) || count < max)
+	{
+		if (!PF_fgets_internal(f, line, sizeof(line)))
+			break;
+		if (!*line && (limited || f->ofs >= f->len))
+			break;
+		if (limited && (float)atof(line) > limit)
+			break;
+		PF_bufstr_add_internal(bufno, line, true);
+		count++;
+	}
+	G_FLOAT(OFS_RETURN) = count;
+}
+
+//float(string filename, strbuf buf, float count) buf_matchfile
+//true when the file is exactly the buffer's first count rows: what buf_loadfile into another buffer and a compare of each would find.
+void QCBUILTIN PF_buf_matchfile (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	const char *fname = PR_GetStringOfs(prinst, OFS_PARM0);
+	size_t bufno = G_FLOAT(OFS_PARM1)-BUFSTRBASE;
+	size_t count = max(0, G_FLOAT(OFS_PARM2)), i, len, done;
+	const char *fallback, *row;
+	vfsfile_t *file;
+	char readbuf[65536];
+	int got = 0, at = 0, n;
+	qboolean match = true;
+
+	G_FLOAT(OFS_RETURN) = 0;
+	if (bufno >= strbufmax || strbuflist[bufno].prinst != prinst || count > strbuflist[bufno].used)
+		return;
+	if (!QC_FixFileName(fname, &fname, &fallback))
+		return;
+	if (QC_TasprojDenied(prinst, fname, false) || QC_TasprojDenied(prinst, fallback, false))
+		return;
+	file = FS_OpenVFS(fname, "rb", FS_GAME);
+	if (!file && fallback)
+		file = FS_OpenVFS(fallback, "rb", FS_GAME);
+	file = PF_Pack_Open(fname, file);
+	if (!file)
+		return;
+	for (i = 0; i < count && match; i++)
+	{
+		row = strbuflist[bufno].strings[i];
+		len = row?strlen(row):0;
+		if (!row || len >= 8191 || (len && row[len-1] == '\r') || memchr(row, '\n', len))
+		{	//not a line that reads back as it was
+			match = false;
+			break;
+		}
+		for (done = 0; done <= len; )
+		{
+			if (at == got)
+			{
+				at = 0;
+				got = VFS_READ(file, readbuf, sizeof(readbuf));
+				if (got <= 0)
+				{
+					got = 0;
+					match = false;
+					break;
+				}
+			}
+			if (done == len)
+			{
+				match = readbuf[at++] == '\n';
+				break;
+			}
+			n = min(got-at, (int)min(len-done, sizeof(readbuf)));
+			if (memcmp(readbuf+at, row+done, n))
+			{
+				match = false;
+				break;
+			}
+			at += n;
+			done += n;
+		}
+	}
+	if (match && at == got && VFS_READ(file, readbuf, 1) <= 0)
+		G_FLOAT(OFS_RETURN) = 1;
+	VFS_CLOSE(file);
+}
+
+//string(strbuf buf, float first, float count, string words) buf_tally
+//How many of the rows begin with each of words (one a line; a row counts for the first that fits), and the last such row's
+//index or -1: "n last n last ...". Up to 32 words.
+void QCBUILTIN PF_buf_tally (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	size_t bufno = G_FLOAT(OFS_PARM0)-BUFSTRBASE;
+	size_t first = max(0, G_FLOAT(OFS_PARM1)), count = max(0, G_FLOAT(OFS_PARM2)), i;
+	const char *words = PR_GetStringOfs(prinst, OFS_PARM3), *row;
+	struct {const char *text; size_t len; int n, last;} word[32];
+	int next[32], start[256], numwords = 0, w;
+	char out[32*24+1];
+	size_t o = 0;
+
+	G_INT(OFS_RETURN) = 0;
+	if (bufno >= strbufmax || strbuflist[bufno].prinst != prinst)
+		return;
+	first = min(first, strbuflist[bufno].used);	//rows past the end are empty, as bufstr_get has them
+	count = min(count, strbuflist[bufno].used - first);
+	for (i = 0; i < countof(start); i++)
+		start[i] = -1;
+	while (*words && numwords < countof(word))
+	{
+		word[numwords].text = words;
+		word[numwords].len = strcspn(words, "\n");
+		word[numwords].n = 0;
+		word[numwords].last = -1;
+		words += word[numwords].len;
+		if (*words)
+			words++;
+		numwords++;
+	}
+	for (w = numwords; w-- > 0; )
+	{	//by first letter, in their order: most rows begin with none of them
+		next[w] = start[(qbyte)*word[w].text];
+		start[(qbyte)*word[w].text] = w;
+	}
+	for (i = first; i < first+count; i++)
+	{
+		row = strbuflist[bufno].strings[i];
+		if (!row)
+			continue;
+		for (w = start[(qbyte)*row]; w >= 0; w = next[w])
+		{
+			if (!strncmp(row, word[w].text, word[w].len))
+			{
+				word[w].n++;
+				word[w].last = i;
+				break;
+			}
+		}
+	}
+	for (*out = 0, w = 0; w < numwords; w++)
+	{
+		Q_snprintfz(out+o, sizeof(out)-o, "%s%i %i", w?" ":"", word[w].n, word[w].last);
+		o += strlen(out+o);
+	}
+	RETURN_TSTRING(out);
+}
+
+//string(strbuf buf, float first, float count, string h, optional strbuf marks, optional float step) buf_digestchain
+//h = digest_hex("SHA256", h, "\n", row) for each row in turn. marks[n/step] gets it after every row n that is a multiple of step.
+void QCBUILTIN PF_buf_digestchain (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	size_t bufno = G_FLOAT(OFS_PARM0)-BUFSTRBASE;
+	size_t first = max(0, G_FLOAT(OFS_PARM1)), count = max(0, G_FLOAT(OFS_PARM2)), i, h, at;
+	const char *seed = PR_GetStringOfs(prinst, OFS_PARM3), *row;
+	size_t marks = (prinst->callargc > 5)?(size_t)(G_FLOAT(OFS_PARM4)-BUFSTRBASE):strbufmax;
+	size_t step = (prinst->callargc > 5)?max(0, G_FLOAT(OFS_PARM5)):0;
+	static const char hexdigit[] = "0123456789abcdef";
+	qbyte digest[DIGEST_MAXSIZE];
+	char hex[65];
+	void *ctx;
+
+	G_INT(OFS_RETURN) = 0;
+	if (bufno >= strbufmax || strbuflist[bufno].prinst != prinst)
+		return;
+	if (first+count > strbuflist[bufno].used || strlen(seed) != 64)
+		return;
+	if (marks >= strbufmax || strbuflist[marks].prinst != prinst || marks == bufno)
+		step = 0;
+	memcpy(hex, seed, 65);
+	ctx = alloca(hash_sha2_256.contextsize);
+	for (i = first; i < first+count; i++)
+	{
+		row = strbuflist[bufno].strings[i];
+		hash_sha2_256.init(ctx);
+		hash_sha2_256.process(ctx, hex, 64);
+		hash_sha2_256.process(ctx, "\n", 1);
+		if (row)
+			hash_sha2_256.process(ctx, row, strlen(row));
+		hash_sha2_256.terminate(digest, ctx);
+		for (h = 0; h < 32; h++)
+		{
+			hex[h*2+0] = hexdigit[digest[h]>>4];
+			hex[h*2+1] = hexdigit[digest[h]&15];
+		}
+		if (step && (i+1)%step == 0)
+		{
+			at = (i+1)/step;
+			while (strbuflist[marks].used < at)	//the ones before it: not known, as bufstr_set leaves them
+				PF_bufstr_add_internal(marks, "", true);
+			if (at < strbuflist[marks].used)
+			{
+				if (strbuflist[marks].strings[at])
+					Z_Free(strbuflist[marks].strings[at]);
+				strbuflist[marks].strings[at] = Z_StrDup(hex);
+			}
+			else
+				PF_bufstr_add_internal(marks, hex, true);
+		}
+	}
+	RETURN_TSTRING(hex);
 }
 
 //515's String functions

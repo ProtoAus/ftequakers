@@ -544,6 +544,7 @@ typedef struct {
 	unsigned int handle;
 } shaderprogparm_t;
 
+#define MATERIAL_TINT_COUNT 3	//P2760: vec4s of tint values, shader_t::tints
 struct programpermu_s
 {
 #if defined(GLQUAKE) || defined(D3DQUAKE)
@@ -580,11 +581,13 @@ struct programpermu_s
 	struct programpermu_s *rayvariant, *raytemporal;	// lazy GL material variants, self on failure
 	int factorsuniform;
 	int instuniform[3];	//FTESurf Patch 831: s_instdata, s_instvc, e_instbase
-	int lampuniform[6];	//FTESurf Patch 2166: s_lamptable, e_lampcount, e_lampidx, e_instlampbase; 2171: e_lampfill; 2180: e_lampfillbox (gl_backend.c GLBE_BindLamps)
+	int lampuniform[7];	//FTESurf Patch 2166: s_lamptable, e_lampcount, e_lampidx, e_instlampbase; 2171: e_lampfill; 2180: e_lampfillbox; 2763: e_fillidx (gl_backend.c GLBE_BindLamps)
 	int a2cuniform;		//FTESurf Patch 1262: e_alphacoverage, for an alpha-testing program (GLSlang_ProgAutoFields)
 	int a2cval;			//the value last written to it, -1 none
 	int lmsizeuniform;	//FTESurf Patch 1275: e_lmsize, the batch's lightmap page (w, h, 1/w, 1/h)
 	int lmsizew, lmsizeh;	//the size last written to it, 0 none
+	int tintuniform;	//P2760: m_tints, a shared program's tint values (Shader_ShareTints)
+	float tintval[MATERIAL_TINT_COUNT*4];	//the values last written to it (a new program's are 0)
 	int linuniform, linval;	//FTESurf Patch 1814: e_linearout and the value last written to it (-1 none)
 #endif
 	unsigned int permutation;
@@ -629,6 +632,7 @@ typedef struct programshared_s
 	struct pipeline_s *pipelines;
 	qboolean sourcecutoutcoverage;	// blob supports A2C and this material has an active cutout
 	qboolean sourcelinearblend;	// blob can remap straight alpha for display-space blending
+	qboolean vktints;	//P2760: blob takes a shared program's tints (sys/source_tints.h), pushed with every draw
 #endif
 } program_t;
 
@@ -776,6 +780,8 @@ struct shader_s
 	float waterlodend;		//FTESurf Patch 1729: `fte_waterlod <start> <end>` (stored max(start,end)) or `fte_waterlod map` (-1: r_cheapwaterstart/end); 0 none. GLBE_WaterLodCheap. Appended.
 	qboolean nonameguess;	//FTESurf Patch 1779: `fte_nonameguess` -- the material names every texture it uses: R_BuildDefaultTexnums does not look for <name>_luma/_glow. Appended.
 	unsigned int fillgood, fillbad;	//FTESurf Patch 2171: the main view whose world draws of it summed Strata's specular-only lights / did not (GLBE_FillWorldSkip). Appended.
+	vec4_t tints[MATERIAL_TINT_COUNT];	//P2760: the material's own numbers for a program shared with other tints (Shader_ShareTints): colour + reflection contrast, reflection tint, reflection saturation. Appended.
+	unsigned int tintbits;	//P2760: which of the four are set. Appended.
 
 	//arranged as a series of vec4s
 /*	struct
@@ -830,6 +836,7 @@ void R_RemapShader(const char *sourcename, const char *destname, float timeoffse
 
 void Shader_TouchTexnums(texnums_t *t);
 void Shader_TouchTextures(void);
+float Shader_ReflectStrength(const shader_t *shader);	//P2760
 
 cin_t *R_ShaderGetCinematic(shader_t *s);
 cin_t *R_ShaderFindCinematic(const char *name);
@@ -1024,6 +1031,11 @@ void GLBE_ClearVBO(vbo_t *vbo, qboolean dataonly);
 void GLBE_UpdateLightmaps(void);
 void GLBE_DrawWorld (batch_t **worldbatches);
 qboolean GLBE_LightCullModel(vec3_t org, model_t *model);
+#ifdef RTLIGHTS
+const float *GLBE_FillWorldBox(void);	//FTESurf Patch 2762: no GL in these three
+void GLBE_FillEntBox(const entity_t *e, float *b);
+float GLBE_BoxDist2(const float *b, const vec3_t p);
+#endif
 void GLBE_SelectEntity(entity_t *ent);
 qboolean GLBE_SelectDLight(dlight_t *dl, vec3_t colour, vec3_t axis[3], unsigned int lmode);
 void GLBE_Scissor(srect_t *rect);
