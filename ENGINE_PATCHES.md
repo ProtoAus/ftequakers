@@ -90,6 +90,30 @@
 
 **Verified.** ARM starts of the live server files with the new cfgs over them: courtyard in both modes, greatriver and a race map clean. Live since 26 Dec 12:03Z: only #11 and #12 restarted, both list three maps, the public download is the same file. The map has 16 spawns a side, so each side starts at its own. Its one weapon is an AWP: Battle Surf puts one stick there and no loose baseballs (P2537/P2538). Not checked: a round played on it, whether the sides are fair. The other ten lobbies read the new lobby_battle_maps at their next restart.
 
+## Patch 2785 — The script collector copies only what can hold text (engine qclib/initlib.c, pr_edict.c, progsint.h)
+
+**Problem.** A script's temporary strings are collected on another thread, from a copy of the VM's memory that the main thread makes. Where the kernel cannot report which pages were written (the NanoPi's 6.1) that copy is of everything, every time: 25.9 MB on surf_trick_xmasjungle_b16_v4, 12.9 ms on average and 22.6 at worst, several times a minute, and nobody's packet is answered meanwhile. 19 MB of it are 1,551 entities of 3,120 words each, of which 205 are strings. 4 MB are the stack for locals, empty between two script calls, and 1.4 MB the progs' own text.
+
+**Change.** In that path the copy leaves out the words of entity fields declared as float, vector, entity or function (a word another field also covers, and one no field covers, is still copied), the unused part of the locals stack, and the progs' string tables. The path with write watching (Windows, newer Linux kernels) is as before. `pr_gc_writewatch 2` compares each copy with the whole memory and prints what is lost; below 0 copies everything as before.
+
+**Verified.** On the NanoPi the copy is 2.5 MB on that map and 0.9 MB on surf_kitsune; a collection keeps the main thread 5.2 ms there (worst 7.5) instead of 12.9 (22.6), 2.1 on kitsune. `pr_gc_writewatch 2` on eight servers (kitsune with 8 and with 31 players, xmasjungle, two bhop maps, Battle Surf, Bomb Surf, surf_2pacisalive), players joining, saving, loading, deleting and opening the map list: 72 collections, nothing lost. A control that leaves out the string fields too loses 592 strings in one collection.
+
+## Patch 2784 — The map list no longer stops a lobby (engine common/pr_bgcmd.c, server QC)
+
+**Problem.** The first `!maps` on each map took 89 ms in one frame with 2,400 maps installed: the search compared each name it found with every one before it, and the list was then built 240 maps at a time.
+
+**Change.** The names found so far are kept in a hash index until the search ends. The list is built 80 maps at a time.
+
+**Verified.** The same `2206 installed maps listed`, the longest tick 9 to 13 ms. Old check beside new on 400 lists, 448,344 names with repeats in other letter case: every list equal, 5,602 ms against 28. The control, an index that sees letter case, gets 395 of them wrong.
+
+## Patch 2783 — sv_showwakes names the slow command (engine server/sv_main.c, sv_user.c)
+
+**Problem.** `sv_showwakes` said that one player's packet took long, not what was in it.
+
+**Change.** The line names the packet's slowest client command and its time, and the wake line has the CPU time of the send. It costs nothing while `sv_showwakes` is 0. Only a to z, 0 to 9 and _ of what the client sent are printed.
+
+**Verified.** It found the stalls of a save (four loader threads stopped and started again for each file written or removed). That one is fixed by P2748.
+
 ## Patch 2782 — The Vulkan client froze after many maps (engine vk/vk_backend.c)
 
 **Problem.** Since Patch 2479 the client keeps a table of the pipelines queued at a map's start, so that none is queued twice. It was never cleared: an entry of an earlier map counted as free as long as the queue was shorter than its number, and as live again after that. Each map filled more of the 4,096 places. Once a queue was long enough and no place was free, the search for one never ended, and the client stood still for good while loading. 0.2.13 does it at the 19th map of a tour of 27.

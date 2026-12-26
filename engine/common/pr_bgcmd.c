@@ -4540,6 +4540,8 @@ typedef struct prvmsearch_s {
 		time_t mtime;
 		searchpathfuncs_t *package;
 	} *entry;
+	unsigned int *index;		//FTESurf Patch 2784: entry+1 by name while it is filled, or NULL
+	unsigned int indexsize;		//a power of two, at least twice the entries
 	char *pattern;
 	unsigned int flags;
 	unsigned int fsflags;
@@ -4609,19 +4611,39 @@ static int QDECL search_name_sort(const void *av, const void *bv)
 	return ret;
 }
 
+unsigned int Hash_KeyInsensitive(const char *name, unsigned int modulus);
+/*FTESurf Patch 2784: whether the name is in the list already, and if not, where its place in the index is. Each name was
+  compared with every one before it: a search for maps/ *.bsp on the lobbies (2,400 maps) was 2.9 million compares, 75 ms
+  in one frame, on each map's first !maps.*/
+static qboolean search_known(prvmsearch_t *s, const char *name)
+{
+	unsigned int i;
+	if ((unsigned int)s->entries*2 >= s->indexsize)
+	{
+		unsigned int size = s->indexsize?s->indexsize*4:256, j;
+		unsigned int *index = Z_Malloc(sizeof(*index)*size);
+		for (j = 0; j < (unsigned int)s->entries; j++)
+		{
+			for (i = Hash_KeyInsensitive(s->entry[j].name, size); index[i]; i = (i+1)&(size-1))
+				;
+			index[i] = j+1;
+		}
+		Z_Free(s->index);
+		s->index = index;
+		s->indexsize = size;
+	}
+	for (i = Hash_KeyInsensitive(name, s->indexsize); s->index[i]; i = (i+1)&(s->indexsize-1))
+		if (!Q_strcasecmp(name, s->entry[s->index[i]-1].name))
+			return true;
+	s->index[i] = s->entries+1;	//the caller adds it
+	return false;
+}
 static int QDECL search_enumerate(const char *name, qofs_t fsize, time_t mtime, void *parm, searchpathfuncs_t *spath)
 {
 	prvmsearch_t *s = parm;
 
-	size_t i;
-	if (!(s->flags & QCSEARCH_ALLOWDUPES))
-	{
-		for (i = 0; i < s->entries; i++)
-		{
-			if (!Q_strcasecmp(name, s->entry[i].name))
-				return true;	//already in the list, apparently. try to avoid dupes.
-		}
-	}
+	if (!(s->flags & QCSEARCH_ALLOWDUPES) && search_known(s, name))
+		return true;	//already in the list, apparently. try to avoid dupes.
 
 	s->entry = BZ_Realloc(s->entry, ((s->entries+64)&~63) * sizeof(*s->entry));
 	s->entry[s->entries].name = BZ_Malloc(strlen(name)+1);
@@ -4705,6 +4727,9 @@ void QCBUILTIN PF_search_begin (pubprogfuncs_t *prinst, struct globalvars_s *pr_
 
 	Q_strncpyz(s->searchinfo.purepath, package?package:"", sizeof(s->searchinfo.purepath));
 	s->searchinfo.handle = COM_EnumerateFilesPackage(s->pattern, package?s->searchinfo.purepath:NULL, s->fsflags, search_enumerate, s);
+	Z_Free(s->index);	//P2784: the list is whole
+	s->index = NULL;
+	s->indexsize = 0;
 
 	if (flags&QCSEARCH_NAMESORT)
 		qsort(s->entry, s->entries, sizeof(*s->entry), search_name_sort);

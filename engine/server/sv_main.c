@@ -5237,7 +5237,7 @@ static struct
 } sv_readcycle;
 static void SV_ReadPacketBody(void);
 #ifdef SERVERONLY
-static cvar_t	sv_showwakes		= CVARD("sv_showwakes","0", "Debug: print every wake that kept the server busy for longer than this many ms, and on what.");	//FTESurf Patch 2771
+cvar_t	sv_showwakes		= CVARD("sv_showwakes","0", "Debug: print every wake that kept the server busy for longer than this many ms, and on what.");	//FTESurf Patch 2771
 static double SV_CPUTime(void)
 {
 #ifdef __linux__
@@ -5288,6 +5288,8 @@ void SV_ReadPacket(void)
 	double t0 = Sys_DoubleTime();
 #ifdef SERVERONLY
 	double c0 = SV_CPUTime();
+	sv_slowcmd.secs = 0;
+	*sv_slowcmd.name = 0;
 #endif
 
 #ifdef NEWSPEEDCHEATPROT
@@ -5303,7 +5305,7 @@ void SV_ReadPacket(void)
 	sv_readcycle.secs += t0;
 #ifdef SERVERONLY
 	if (sv_showwakes.value && t0*1000 > sv_showwakes.value/2)
-		Con_Printf("packet %.1f ms (cpu %.1f) from %s, time %.3f\n", t0*1000, (SV_CPUTime()-c0)*1000, NET_AdrToString((char[MAX_ADR_SIZE]){0}, MAX_ADR_SIZE, &net_from), sv.world.physicstime);
+		Con_Printf("packet %.1f ms (cpu %.1f) cmd %.1f %s from %s, time %.3f\n", t0*1000, (SV_CPUTime()-c0)*1000, sv_slowcmd.secs*1000, sv_slowcmd.name, NET_AdrToString((char[MAX_ADR_SIZE]){0}, MAX_ADR_SIZE, &net_from), sv.world.physicstime);
 #endif
 }
 
@@ -6090,7 +6092,7 @@ float SV_Frame (void)
 
 	double wakesend = sv_perf.send, wakeread, wakephys = 0, waketick = 0, wakepack = svs.stats.packets;
 #ifdef SERVERONLY
-	double wakecpu = 0;
+	double wakecpu = 0, sendcpu = 0;
 #endif
 	start = Sys_DoubleTime ();
 	svs.stats.idle += start - end;
@@ -6379,7 +6381,13 @@ float SV_Frame (void)
 		SV_CheckVars ();
 
 // send messages back to the clients that had packets read this frame
+#ifdef SERVERONLY
+		sendcpu = SV_CPUTime();
+#endif
 		SV_PERF(sv_perf.send, SV_SendClientMessages ());
+#ifdef SERVERONLY
+		sendcpu = SV_CPUTime() - sendcpu;
+#endif
 
 #ifdef MVD_RECORDING
 		SV_SendMVDMessage();
@@ -6441,7 +6449,7 @@ float SV_Frame (void)
 		}
 #ifdef SERVERONLY
 		if (sv_showwakes.value && busy*1000 > sv_showwakes.value)
-			Con_Printf("wake %.1f ms: poll %.1f pre %.1f read %.1f (%i) tick %.1f (cpu %.1f) send %.1f\n", busy*1000, (start-net_waketime)*1000, (wakeread-start)*1000, (wakephys-wakeread)*1000, (int)(svs.stats.packets-wakepack), waketick*1000, wakecpu*1000, (sv_perf.send-wakesend)*1000);
+			Con_Printf("wake %.1f ms: poll %.1f pre %.1f read %.1f (%i) tick %.1f (cpu %.1f) send %.1f (cpu %.1f)\n", busy*1000, (start-net_waketime)*1000, (wakeread-start)*1000, (wakephys-wakeread)*1000, (int)(svs.stats.packets-wakepack), waketick*1000, wakecpu*1000, (sv_perf.send-wakesend)*1000, sendcpu*1000);
 #endif
 		sv_perf.busy8 += busy > 0.008;
 	}

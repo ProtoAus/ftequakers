@@ -8396,11 +8396,33 @@ static void SV_ExecuteUserCommandBody (const char *s, qboolean fromQC)
 	SV_QCAcctEnd(&m);
 }
 
+#ifdef SERVERONLY
+sv_slowcmd_t sv_slowcmd;
+#endif
 void SV_ExecuteUserCommand (const char *s, qboolean fromQC)
 {
 	client_t *client = host_client;
 	SV_HeldSourceBoundary(client, fromQC ? HELD_EFFECT : HELD_COMMAND_ENTER);
 	if (!fromQC) SV_HeldSourceCommand(client,s,true);
+#ifdef SERVERONLY
+	if (!fromQC && sv_showwakes.value)
+	{	//FTESurf Patch 2783
+		double t = Sys_DoubleTime();
+		char name[sizeof(sv_slowcmd.name)];
+		size_t i;
+		for (i = 0; i < sizeof(name)-1 && ((s[i] >= 'a' && s[i] <= 'z') || (s[i] >= '0' && s[i] <= '9') || s[i] == '_'); i++)
+			name[i] = s[i];	//a client's text: only what a command's name is made of
+		name[i] = 0;
+		SV_ExecuteUserCommandBody(s, fromQC);
+		t = Sys_DoubleTime() - t;
+		if (t > sv_slowcmd.secs)
+		{
+			sv_slowcmd.secs = t;
+			memcpy(sv_slowcmd.name, name, sizeof(name));
+		}
+	}
+	else
+#endif
 	SV_ExecuteUserCommandBody(s, fromQC);
 	if (!fromQC) SV_HeldSourceCommand(client,s,false);
 	SV_HeldSourceBoundary(client, fromQC ? HELD_EFFECT : HELD_COMMAND_EXIT);

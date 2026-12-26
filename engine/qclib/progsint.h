@@ -226,6 +226,12 @@ typedef struct prinst_s
 	unsigned int nostr_start[NOSTR_MAX];
 	unsigned int nostr_end[NOSTR_MAX];
 
+	//FTESurf Patch 2785: what of an entity's fields the GC copies: runs of words {first, count}
+	unsigned int *gctextruns, gcnumtextruns, gctextwords;
+	unsigned int gctextfields, gctextsize;	//numfields and fields_size they were made for
+	unsigned int *gcents, gcentscap;	//the entities' blocks, hunk offsets in order
+	unsigned int fixedtext[4][2], numfixedtext;	//the progs' own strings, [start, end) hunk offsets
+
 #if (defined(_WIN32) && !defined(WINRT)) || defined(QCGC_LINUXWATCH)
 	#define QCGC_WATCHABLE	//FTESurf Patch 1605: these fields exist
 #endif

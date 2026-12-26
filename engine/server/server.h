@@ -1214,6 +1214,11 @@ elsewhere); asking for the next ones early lets them overlap. t: the edict 8 ahe
 #define ED_PREFETCH_FIELD(p) do { } while(0)
 #endif
 extern double net_waketime;	//when the last wait for packets ended (net_wins.c)
+#ifdef SERVERONLY
+extern	cvar_t	sv_showwakes;
+typedef struct {double secs; char name[24];} sv_slowcmd_t;	//FTESurf Patch 2783: the packet's slowest command, while sv_showwakes is on
+extern	sv_slowcmd_t sv_slowcmd;
+#endif
 #define SV_PERF(acc, call) do { double t_ = Sys_DoubleTime(); call; (acc) += Sys_DoubleTime() - t_; } while(0)
 
 extern	cvar_t	sv_mintic, sv_maxtic, sv_limittics;

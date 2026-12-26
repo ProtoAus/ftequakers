@@ -3220,6 +3220,11 @@ retry:
 	len=sizeof(char)*pr_progs->numstrings;
 	s = PRAddressableExtend(progfuncs, pr_strings, len, 0);
 	pr_strings = (char *)s;
+	if (prinst.numfixedtext < sizeof(prinst.fixedtext)/sizeof(prinst.fixedtext[0]))
+	{	//FTESurf Patch 2785: the GC has nothing to find in them
+		prinst.fixedtext[prinst.numfixedtext][0] = s - prinst.addressablehunk;
+		prinst.fixedtext[prinst.numfixedtext++][1] = s - prinst.addressablehunk + len;
+	}
 
 	len=sizeof(float)*pr_progs->numglobals;
 	s = PRAddressableExtend(progfuncs, pr_globals, len, sizeof(float)*2);
