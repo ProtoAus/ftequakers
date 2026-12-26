@@ -24,6 +24,9 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #endif
 
 #include <signal.h>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 #include <sys/types.h>
 #include <dlfcn.h>
 #include "quakedef.h"
@@ -1025,6 +1028,10 @@ int main(int argc, char *argv[])
 //	extern	int		net_socket;
 	char bindir[MAX_OSPATH];
 
+#ifdef __GLIBC__
+	mallopt(M_MXFAST, 0);	//FTESurf Patch 2774: small frees join at once, on the worker that frees a collection's 65,000
+							//strings; gathered in fastbins they were all joined by the main thread's next large malloc, 5-8 ms
+#endif
 	signal(SIGPIPE, SIG_IGN);
 	tcgetattr(STDIN_FILENO, &orig);
 	changes = orig;

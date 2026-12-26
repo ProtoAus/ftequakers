@@ -1779,8 +1779,18 @@ static q2mapsurface_t	nullsurface;
 
 static int		VBSP_NumInlineModels (model_t *model);
 static cmodel_t	*VBSP_InlineModel (model_t *model, char *name);
-static void VBSP_FinalizeBrush(model_t *mod, q2cbrush_t *brush);
-static q2cbrush_t *VBSP_FarBrushFix(model_t *mod, const q2cbrush_t *brush, q2cbrushside_t *sides, int numsides);	//Patch 1748
+typedef struct
+{
+	q2cbrush_t *brushes;
+	void *found;	//vbsp_bevels_t[count][2]: the brush's, then VBSP_FarBrushFix's
+	int count;
+	qboolean want, far;
+} vbsp_brushjob_t;
+#define BRUSHJOB_COUNT 64	//brushes a job
+static void QDECL VBSP_FinalizeBrushes(void *ctx, int worker, int idx);
+static void *VBSP_BevelSpace(int count);
+static void VBSP_BevelsFound(model_t *mod, q2cbrush_t *brush, void *space, int idx);
+static q2cbrush_t *VBSP_FarBrushFixed(model_t *mod, const q2cbrush_t *brush, q2cbrushside_t *sides, int numsides, void *space, int idx);
 static void	FloodAreaConnections (vbspinfo_t	*prv);
 
 /*
@@ -2961,6 +2971,7 @@ static qboolean VBSP_LoadBrushes (model_t *mod, qbyte *mod_base, vlump_t *l)
 	q2dbrush_t	*in;
 	q2cbrush_t	*out;
 	int			i, count;
+	vbsp_brushjob_t job;
 
 	in = (void *)(mod_base + l->fileofs);
 	if (l->filelen % sizeof(*in))
@@ -2991,11 +3002,26 @@ static qboolean VBSP_LoadBrushes (model_t *mod, qbyte *mod_base, vlump_t *l)
 	  lump -- there is no second pass to double-count. */
 	vbsp_stat_bevelbrushes = vbsp_stat_bevelplanes = vbsp_stat_bevelfull = 0;
 
-	for (i=0 ; i<count ; i++, out++, in++)
+	job.brushes = out;
+	job.count = count;
+	job.want = !hl2_brushbevels || hl2_brushbevels->ival;
+	job.far = job.want && prv->brushfarfix;
+	job.found = VBSP_BevelSpace(count);
+	if (!job.found)
+		return false;
+	for (i=0 ; i<count ; i++)
 	{
 		//FIXME: missing bounds checks
-		out->brushside = &prv->brushsides[LittleLong(in->firstside)];
-		out->numsides = LittleLong(in->numsides);
+		out[i].brushside = &prv->brushsides[LittleLong(in[i].firstside)];
+		out[i].numsides = LittleLong(in[i].numsides);
+	}
+	if (parallelfuncs)
+		parallelfuncs->For(VBSP_FinalizeBrushes, &job, (count+BRUSHJOB_COUNT-1)/BRUSHJOB_COUNT);
+	else for (i = 0; i*BRUSHJOB_COUNT < count; i++)
+		VBSP_FinalizeBrushes(&job, 0, i);
+
+	for (i=0 ; i<count ; i++, out++, in++)
+	{
 		prv->brushlightopaque[i] = !!(LittleLong(in->contents) & VBSP_MASK_LIGHTOPAQUE);
 		{	//FTESurf Patch 879: SOLID or MOVEABLE, or CONTENTS_OPAQUE with a side that draws (SURF_NODRAW 0x80)
 			unsigned int c = LittleLong(in->contents);
@@ -3007,10 +3033,11 @@ static qboolean VBSP_LoadBrushes (model_t *mod, qbyte *mod_base, vlump_t *l)
 			prv->brushvisopaque[i] = vis;
 		}
 		out->contents = VBSP_TranslateContentBits(prv, LittleLong(in->contents));
-		VBSP_FinalizeBrush(mod, out);
+		VBSP_BevelsFound(mod, out, job.found, i);
 		if (prv->brushfarfix)
-			prv->brushfarfix[i] = VBSP_FarBrushFix(mod, out, &prv->brushsides[LittleLong(in->firstside)], LittleLong(in->numsides));
+			prv->brushfarfix[i] = VBSP_FarBrushFixed(mod, out, &prv->brushsides[LittleLong(in->firstside)], LittleLong(in->numsides), job.found, i);
 	}
+	plugfuncs->Free(job.found);
 	if (prv->brushfarfix)
 	{	//counted from the table: two maps can load on worker threads at once (review)
 		unsigned int nfix = 0;
@@ -3432,6 +3459,13 @@ typedef struct
 //#define TIHL2_NOCHOP		0x4000
 //#define TIHL2_HITBOX		0x8000
 
+static unsigned int VBSP_TextureHash (const char *name)
+{	//a coarser fold than Q_strcasecmp's
+	unsigned int h = 2166136261u;
+	for (; *name; name++)
+		h = (h ^ ((unsigned char)*name|0x20)) * 16777619u;
+	return (h ^ (h>>15)) & 1023;
+}
 static qboolean VBSP_LoadTexInfo (model_t *mod, qbyte *mod_base, vlump_t *lumps, char *mapname)
 {	//texinfo->textures->stringoffsets->strings. gah, so many lumps just to find the texture name to use!
 	vbspinfo_t	*prv = (vbspinfo_t*)mod->meshinfo;
@@ -3444,6 +3478,7 @@ static qboolean VBSP_LoadTexInfo (model_t *mod, qbyte *mod_base, vlump_t *lumps,
 	unsigned int *stringoffsets = (void*)(mod_base + lumps[VLUMP_STRINGOFFSETS].fileofs);
 	char *strings = mod_base + lumps[VLUMP_STRINGDATA].fileofs;
 	unsigned int flags;
+	int texhash[1024], *texnext;	//FTESurf Patch 2778: index+1 of the first texture of a hash, then of the next
 
 	in = (void *)(mod_base + lumps[VLUMP_TEXINFO].fileofs);
 	if (lumps[VLUMP_TEXINFO].filelen % sizeof(*in))
@@ -3457,6 +3492,10 @@ static qboolean VBSP_LoadTexInfo (model_t *mod, qbyte *mod_base, vlump_t *lumps,
 
 	mod->textures = plugfuncs->GMalloc(&mod->memgroup, sizeof(texture_t *)*count);
 	texcount = 0;
+	memset(texhash, 0, sizeof(texhash));
+	texnext = plugfuncs->Malloc(sizeof(*texnext)*(count+1));
+	if (!texnext)
+		return false;
 
 	mod->texinfo = out;
 	mod->numtexinfo = count;
@@ -3653,15 +3692,15 @@ static qboolean VBSP_LoadTexInfo (model_t *mod, qbyte *mod_base, vlump_t *lumps,
 // 			out->flags |= TI_SKIP;
 
 		//compact the textures.
-		for (j=0; j < texcount; j++)
+		for (j = texhash[VBSP_TextureHash(sname)]; j; j = texnext[j-1])
 		{
-			if (!Q_strcasecmp(sname, mod->textures[j]->name))
+			if (!Q_strcasecmp(sname, mod->textures[j-1]->name))
 			{
-				out->texture = mod->textures[j];
+				out->texture = mod->textures[j-1];
 				break;
 			}
 		}
-		if (j == texcount)	//load a new one
+		if (!j)	//load a new one
 		{
 			out->texture = plugfuncs->GMalloc(&mod->memgroup, sizeof(texture_t));
 			Q_strncpyz(out->texture->name, sname, sizeof(out->texture->name));
@@ -3676,9 +3715,13 @@ static qboolean VBSP_LoadTexInfo (model_t *mod, qbyte *mod_base, vlump_t *lumps,
 				out->texture->vwidth = out->texture->vheight = 128;
 			}
 
+			j = VBSP_TextureHash(out->texture->name);
+			texnext[texcount] = texhash[j];
 			mod->textures[texcount++] = out->texture;
+			texhash[j] = texcount;
 		}
 	}
+	plugfuncs->Free(texnext);
 
 	mod->numtextures = texcount;
 
@@ -8347,26 +8390,32 @@ static qboolean VBSP_PlaneKnown (const vec4_t *list, int count, const vec3_t nor
 
 /*FTESurf Patch 1748: planes may be given relative to ofs (the windings then come out relative to it too); the
   bevels are stored absolute. stats: count into Patch 318's figures (the origin-frame pass only).*/
-static void VBSP_AddBrushBevels (model_t *mod, q2cbrush_t *brush, vec4_t *planes, const vec3_t ofs, qboolean stats)
+/*FTESurf Patch 2778: finding them is most of a map's brush work and reads only the brush, so VBSP_LoadBrushes does it on
+  several cores; VBSP_GiveBevels then allocates, on the loading thread and in the brushes' order.*/
+typedef struct
 {
-	vecV_t		   *wverts;
+	vec4_t *planes;		//malloc'd, NULL without any
+	int num;
+	qboolean full;		//ran out of room: none kept
+} vbsp_bevels_t;
+typedef struct
+{
+	vecV_t	wverts[VBSP_MAXWINDVERTS];
+	vec4_t	bevels[VBSP_MAXBEVELS];
+} vbsp_bevelwork_t;
+static void VBSP_FindBevels (const q2cbrush_t *brush, vec4_t *planes, vbsp_bevels_t *out, vbsp_bevelwork_t *work)
+{
+	vecV_t		   *wverts = work->wverts;
 	int				wfirst[VBSP_MAXBRUSHSIDES], wcount[VBSP_MAXBRUSHSIDES];
-	vec4_t		   *bevels;
+	vec4_t		   *bevels = work->bevels;
 	int				numbevels = 0, nverts = 0;
 	int				i, j, k, a, dir, v;
-	q2cbrushside_t *nside;
-	mplane_t	   *nplane;
 	vec3_t			edge, axis, normal;
 	float			dist, len;
 
-	wverts = plugfuncs->Malloc(sizeof(*wverts)*VBSP_MAXWINDVERTS);
-	bevels = plugfuncs->Malloc(sizeof(*bevels)*VBSP_MAXBEVELS);
-	if (!wverts || !bevels)
-	{
-		plugfuncs->Free(wverts);
-		plugfuncs->Free(bevels);
-		return;
-	}
+	out->planes = NULL;
+	out->num = 0;
+	out->full = false;
 
 	/*windings first.  The edge walk needs each face's own ring and the support
 	  test needs every point on the hull, and both come from the same pass. */
@@ -8379,9 +8428,8 @@ static void VBSP_AddBrushBevels (model_t *mod, q2cbrush_t *brush, vec4_t *planes
 		if (nverts >= VBSP_MAXWINDVERTS)
 		{	/*no room to be sure the support test sees the whole hull, and a
 			  support test that cannot see every point is not a support test. */
-			if (stats)
-				vbsp_stat_bevelfull++;
-			goto done;
+			out->full = true;
+			return;
 		}
 	}
 
@@ -8430,10 +8478,8 @@ static void VBSP_AddBrushBevels (model_t *mod, q2cbrush_t *brush, vec4_t *planes
 
 				if (numbevels == VBSP_MAXBEVELS)
 				{
-					if (stats)
-						vbsp_stat_bevelfull++;
-					numbevels = 0;
-					goto done;	/*all or nothing; a partial set is still a superset*/
+					out->full = true;
+					return;	/*all or nothing; a partial set is still a superset*/
 				}
 				VectorCopy (normal, bevels[numbevels]);
 				bevels[numbevels][3] = dist;
@@ -8442,8 +8488,22 @@ static void VBSP_AddBrushBevels (model_t *mod, q2cbrush_t *brush, vec4_t *planes
 		}
 	}
 
+	if (!numbevels || !(out->planes = plugfuncs->Malloc(sizeof(*bevels)*numbevels)))
+		return;
+	memcpy(out->planes, bevels, sizeof(*bevels)*numbevels);
+	out->num = numbevels;
+}
+static void VBSP_GiveBevels (model_t *mod, q2cbrush_t *brush, vbsp_bevels_t *found, const vec3_t ofs, qboolean stats)
+{
+	vec4_t		   *bevels = found->planes;
+	int				numbevels = found->num, i;
+	q2cbrushside_t *nside;
+	mplane_t	   *nplane;
+
+	if (stats && found->full)
+		vbsp_stat_bevelfull++;
 	if (!numbevels)
-		goto done;
+		return;
 
 	/*brushside[] points into the shared lump array, so the brush cannot grow in
 	  place -- give this one its own.  Planes likewise: the lump's are shared. */
@@ -8481,8 +8541,8 @@ static void VBSP_AddBrushBevels (model_t *mod, q2cbrush_t *brush, vec4_t *planes
 		vbsp_stat_bevelplanes += numbevels;
 	}
 done:
-	plugfuncs->Free(wverts);
 	plugfuncs->Free(bevels);
+	found->planes = NULL;
 }
 
 /*FTESurf Patch 1748: Fragment_ClipPlaneToBrush starts each face from a quad 32767 either side of the plane's point
@@ -8491,16 +8551,14 @@ done:
   brush 1903 traced as empty; players fell through the canal banks). A brush with all six axial planes (vbsp emits
   them on every brush) is rebuilt with its planes taken about its own centre, so the quad covers it. Kept beside the
   original in a BIH_BRUSHPAIR leaf: a Source mover below 16 still traces the old sides, so recorded runs verify.*/
-static q2cbrush_t *VBSP_FarBrushFix(model_t *mod, const q2cbrush_t *brush, q2cbrushside_t *sides, int numsides)
-{
-	vec3_t mins, maxs, c, corner;
-	vec4_t sp[VBSP_MAXBRUSHSIDES];
+static qboolean VBSP_FarBrush(const q2cbrushside_t *sides, int numsides, vec4_t *sp, vec3_t mins, vec3_t maxs, vec3_t c, qboolean *bevels)
+{	//FTESurf Patch 2778: whether it is one, its planes about its own centre, and whether that frame gives bevels
+	vec3_t corner;
 	int i, k, axes = 0;
 	qboolean far = false;
-	q2cbrush_t *fix;
 
 	if (numsides > VBSP_MAXBRUSHSIDES || (hl2_brushbevels && !hl2_brushbevels->ival))
-		return NULL;
+		return false;
 	for (i = 0; i < numsides; i++)
 	{
 		const mplane_t *pl = sides[i].plane;
@@ -8511,7 +8569,7 @@ static q2cbrush_t *VBSP_FarBrushFix(model_t *mod, const q2cbrush_t *brush, q2cbr
 		}
 	}
 	if (axes != 63)
-		return NULL;
+		return false;
 	for (i = 0; i < 8; i++)
 	{	/*a corner within 32000 of the origin keeps every face inside every quad (the in-plane part of a point is no
 		  longer than the point), so near brushes -- every brush on a classic Source map -- are left exactly as they were*/
@@ -8521,13 +8579,26 @@ static q2cbrush_t *VBSP_FarBrushFix(model_t *mod, const q2cbrush_t *brush, q2cbr
 			far = true;
 	}
 	if (!far)
-		return NULL;
+		return false;
 	VectorAvg(mins, maxs, c);
 	for (i = 0; i < numsides; i++)
 	{
 		VectorCopy(sides[i].plane->normal, sp[i]);
 		sp[i][3] = sides[i].plane->dist - DotProduct(sides[i].plane->normal, c);
 	}
+	VectorSubtract(maxs, c, corner);
+	*bevels = DotProduct(corner, corner) <= 32000.0f*32000.0f;	//else even its own frame cuts the windings: no bevels (pre-318)
+	return true;
+}
+static q2cbrush_t *VBSP_FarBrushFix(model_t *mod, const q2cbrush_t *brush, q2cbrushside_t *sides, int numsides, vbsp_bevels_t *found)
+{
+	vec3_t mins, maxs, c;
+	vec4_t sp[VBSP_MAXBRUSHSIDES];
+	qboolean bevels;
+	q2cbrush_t *fix;
+
+	if (!VBSP_FarBrush(sides, numsides, sp, mins, maxs, c, &bevels))
+		return NULL;
 	fix = plugfuncs->GMalloc(&mod->memgroup, sizeof(*fix));
 	if (!fix)
 		return NULL;
@@ -8536,9 +8607,7 @@ static q2cbrush_t *VBSP_FarBrushFix(model_t *mod, const q2cbrush_t *brush, q2cbr
 	fix->numsides = numsides;
 	VectorCopy(mins, fix->absmins);		/*exact: the axial planes bound a Source brush*/
 	VectorCopy(maxs, fix->absmaxs);
-	VectorSubtract(maxs, c, corner);
-	if (DotProduct(corner, corner) <= 32000.0f*32000.0f)	//else even its own frame cuts the windings: no bevels (pre-318)
-		VBSP_AddBrushBevels(mod, fix, sp, c, false);
+	VBSP_GiveBevels(mod, fix, found, c, false);	//none if its own frame gives none
 	return fix;
 }
 
@@ -8558,7 +8627,7 @@ static void VBSP_BrushLeaf(vbspinfo_t *prv, struct bihleaf_s *l, size_t idx)
 	}
 }
 
-static void VBSP_FinalizeBrush(model_t *mod, q2cbrush_t *brush)
+static void VBSP_FinalizeBrush(q2cbrush_t *brush, vbsp_bevels_t *found, vbsp_bevelwork_t *work)
 {
 	vecV_t verts[256];
 	vec4_t planes[VBSP_MAXBRUSHSIDES];
@@ -8597,8 +8666,41 @@ static void VBSP_FinalizeBrush(model_t *mod, q2cbrush_t *brush)
 	/*Patch 318.  After the bounds, because the runtime axial block reads
 	  absmins/absmaxs and those must describe the brush, not the beveled side
 	  list -- the bevels support the same hull, so the bounds do not change. */
-	if (!hl2_brushbevels || hl2_brushbevels->ival)
-		VBSP_AddBrushBevels(mod, brush, planes, vec3_origin, true);
+	if (work)
+		VBSP_FindBevels(brush, planes, found, work);
+}
+static void QDECL VBSP_FinalizeBrushes(void *ctx, int worker, int idx)
+{
+	vbsp_brushjob_t *job = ctx;
+	vbsp_bevels_t *found = job->found;
+	vbsp_bevelwork_t *work = job->want ? plugfuncs->Malloc(sizeof(*work)) : NULL;
+	int i = idx*BRUSHJOB_COUNT, end = min(i+BRUSHJOB_COUNT, job->count);
+	for (; i < end; i++)
+	{
+		q2cbrush_t *brush = &job->brushes[i];
+		vec4_t sp[VBSP_MAXBRUSHSIDES];
+		vec3_t mins, maxs, c;
+		qboolean bevels;
+		VBSP_FinalizeBrush(brush, &found[i*2], work);
+		if (job->far && work && VBSP_FarBrush(brush->brushside, brush->numsides, sp, mins, maxs, c, &bevels) && bevels)
+			VBSP_FindBevels(brush, sp, &found[i*2+1], work);
+	}
+	plugfuncs->Free(work);
+}
+static void *VBSP_BevelSpace(int count)
+{
+	vbsp_bevels_t *found = plugfuncs->Malloc(sizeof(*found)*2*(count+1));
+	if (found)
+		memset(found, 0, sizeof(*found)*2*(count+1));
+	return found;
+}
+static void VBSP_BevelsFound(model_t *mod, q2cbrush_t *brush, void *space, int idx)
+{
+	VBSP_GiveBevels(mod, brush, (vbsp_bevels_t*)space + idx*2, vec3_origin, true);
+}
+static q2cbrush_t *VBSP_FarBrushFixed(model_t *mod, const q2cbrush_t *brush, q2cbrushside_t *sides, int numsides, void *space, int idx)
+{
+	return VBSP_FarBrushFix(mod, brush, sides, numsides, (vbsp_bevels_t*)space + idx*2+1);
 }
 
 /*
@@ -16256,6 +16358,18 @@ static void VBSP_ComputeChecksum(model_t *mod, void *data, size_t length)
 	unsigned int checksum = LittleLong (filefuncs->BlockChecksum(data, length));
 	mod->checksum = mod->checksum2 = checksum;
 }
+//FTESurf Patch 2778: on a core of its own beside the load (50 ms of a trick map's). Nothing below writes to the file's bytes.
+typedef struct
+{
+	void *data, *async;
+	size_t length;
+	unsigned int checksum;
+} vbsp_filesum_t;
+static void QDECL VBSP_ChecksumJob(void *ctx)
+{
+	vbsp_filesum_t *sum = ctx;
+	sum->checksum = LittleLong (filefuncs->BlockChecksum(sum->data, sum->length));
+}
 
 //nettest: LZMA lump decompression (Source lump-compression, used by Strata BSP v25 and repacked classic
 //maps).  A compressed lump begins with a 17-byte Source header -- magic 'LZMA', u32 uncompressed size,
@@ -16404,7 +16518,9 @@ static qboolean VBSP_FinishLump(model_t *mod, vbsp_lzmajob_t *late)
 }
 /*FTESurf Patch 2737: with `late`, a big lighting lump is left decoding when this returns, for VBSP_FinishLump. It is one
   stream, so one core's work (surf_affliction: 1.9 s for 175 MB), and the map's materials and textures, which come next in
-  VBSP_LoadModel and keep the other cores busy, do not read it.*/
+  VBSP_LoadModel and keep the other cores busy, do not read it.
+  FTESurf Patch 2778: the brush entities' hulls likewise. Only VBSP_VPhysSolids reads them, last of all, and they are the longest
+  lump a server unpacks (200 of a trick map's 500 ms).*/
 static qbyte *VBSP_DecompressLumps(model_t *mod, qbyte *mod_base, size_t filelen, dvbspheader_t *header, const qboolean *skiplump, size_t *outsize, vbsp_lzmajob_t *late)
 {
 	size_t i, extra = 0, tail, saved = 0;
@@ -16478,8 +16594,8 @@ static qbyte *VBSP_DecompressLumps(model_t *mod, qbyte *mod_base, size_t filelen
 	//FTESurf Patch 2719: each lump is a stream of its own, so they decode side by side, the longest first
 	qsort(jobs, numjobs, sizeof(*jobs), VBSP_LzmaJobOrder);
 	j = 0;
-	if (late && asyncfuncs && numjobs && jobs[0].insize > 512*1024 &&
-		(jobs[0].lump == VLUMP_LIGHTING_LDR || jobs[0].lump == VLUMP_LIGHTING_HDR))
+	if (late && asyncfuncs && numjobs && (jobs[0].lump == VLUMP_PHYSCOLLIDE ? jobs[0].insize > 128*1024 :	//FTESurf Patch 2778
+		(jobs[0].insize > 512*1024 && (jobs[0].lump == VLUMP_LIGHTING_LDR || jobs[0].lump == VLUMP_LIGHTING_HDR))))
 	{
 		*late = jobs[0];
 		late->async = asyncfuncs->Start(VBSP_LzmaLate, late);
@@ -16795,6 +16911,7 @@ static qboolean VBSP_LoadModel(model_t *mod, qbyte *mod_base, size_t filelen, ch
 	vbsp_lzmajob_t latelump;	//FTESurf Patch 2737
 
 	latelump.async = NULL;
+	latelump.lump = 0;
 	VBSP_TranslateContentBits_Setup(prv);
 
 	mod->lightmaps.width = LMBLOCK_SIZE_MAX;
@@ -16890,7 +17007,7 @@ static qboolean VBSP_LoadModel(model_t *mod, qbyte *mod_base, size_t filelen, ch
 
 	//nettest: transparently decompress any LZMA-compressed lumps (repoints mod_base + rewrites the lump
 	//table, so every Load* below sees plain data).  Must run before LoadMapArchive / the Load* calls.
-	mod_base = VBSP_DecompressLumps(mod, mod_base, filelen, &header, lumpskip, &basesize, haverenderer?&latelump:NULL);
+	mod_base = VBSP_DecompressLumps(mod, mod_base, filelen, &header, lumpskip, &basesize, &latelump);
 	if (!mod_base)
 		return false;
 
@@ -16910,7 +17027,7 @@ static qboolean VBSP_LoadModel(model_t *mod, qbyte *mod_base, size_t filelen, ch
 	noerrors = noerrors && VBSP_LoadTexInfo			(mod, mod_base, header.lumps, loadname);
 	if (noerrors)	//takes the whole lump table: it also reads VLUMP_OVERLAYS, and it must run after
 		VBSP_LoadEntities							(mod, mod_base, header.lumps);	//VBSP_LoadTexInfo so nTexInfo resolves to a material name
-	if (!VBSP_FinishLump(mod, &latelump))	//FTESurf Patch 2737: always, also after an error: it writes into mod_base
+	if (latelump.lump != VLUMP_PHYSCOLLIDE && !VBSP_FinishLump(mod, &latelump))	//FTESurf Patch 2737: always, also after an error: it writes into mod_base
 		noerrors = false;
 #ifdef HAVE_CLIENT
 	if (noerrors && haverenderer)
@@ -16938,6 +17055,8 @@ static qboolean VBSP_LoadModel(model_t *mod, qbyte *mod_base, size_t filelen, ch
 		VBSP_LoadLeafWater							(mod, mod_base, &header.lumps[VLUMP_LEAFWATERDATA]);	//FTESurf Patch 1013
 	noerrors = noerrors && VBSP_LoadNodes			(mod, mod_base, &header.lumps[VLUMP_NODES]);
 	noerrors = noerrors && VBSP_LoadSubmodels		(mod, mod_base, &header.lumps[VLUMP_MODELS]);
+	if (!VBSP_FinishLump(mod, &latelump))	//FTESurf Patch 2778
+		noerrors = false;
 	prv->vpsolid = NULL;	//FTESurf Patch 1713: copied out (the decompressed lumps die with this function), into
 	prv->vplen = NULL;		//the model's group so a later failed load frees them too
 	if (noerrors && vbsp_tail1713)
@@ -17093,6 +17212,7 @@ static qboolean VBSP_LoadMap (model_t *mod, void *filein, size_t filelen)
 	unsigned int facesize = 0;
 #endif
 	vbspinfo_t	*prv;
+	vbsp_filesum_t	sum;	//FTESurf Patch 2778
 
 	filefuncs->FileBase (mod->name, loadname, sizeof(loadname));
 
@@ -17131,8 +17251,15 @@ static qboolean VBSP_LoadMap (model_t *mod, void *filein, size_t filelen)
 	case 25:	//nettest: Strata Source (Momentum/P2CE/etc). Widened 32-bit lumps + LZMA lump compression -- gated per lump.version below.
 	//case 27:	//'contagion'
 	//case 29:	//'titanfall'
+		sum.data = filein;
+		sum.length = filelen;
+		sum.async = asyncfuncs ? asyncfuncs->Start(VBSP_ChecksumJob, &sum) : NULL;
 		if (!VBSP_LoadModel(mod, filein, filelen, loadname))
+		{
+			if (sum.async)
+				asyncfuncs->Finish(sum.async);
 			return false;
+		}
 		break;
 	default:
 		Con_Printf (CON_ERROR "VBSP with unknown version (%s: %i should be 18, 19, 20, 21, or 25)\n"
@@ -17324,7 +17451,13 @@ static qboolean VBSP_LoadMap (model_t *mod, void *filein, size_t filelen)
 	  and had been hashing correctly all along.  That is also why it cannot be caught by
 	  spot-checking -- pick df_map and it works.
 	*/
-	VBSP_ComputeChecksum(wmod, filein, filelen);
+	if (sum.async)
+	{
+		asyncfuncs->Finish(sum.async);
+		wmod->checksum = wmod->checksum2 = sum.checksum;
+	}
+	else
+		VBSP_ComputeChecksum(wmod, filein, filelen);
 	return true;
 }
 

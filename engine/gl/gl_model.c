@@ -127,6 +127,11 @@ void Mod_LoadDoomSprite (model_t *mod);
 #endif
 
 #define	MAX_MOD_KNOWN	8192
+//FTESurf Patch 2778: mod_known by name. A map names each of its brush models, 1,400 on a trick map, and each name was compared
+//with every one before it (30 ms of the load). index+1; written under com_resourcemutex, read without it.
+static unsigned short mod_hash[2048], mod_hashnext[MAX_MOD_KNOWN];
+static unsigned short mod_freeslots;	//Patch 2780: index+1 of the first slot to use again; the next in mod_hashnext
+static void Mod_ForgetNames (void);
 model_t	*mod_known;
 int		mod_numknown;
 char mod_modifier[MAX_QPATH];	//postfix for ent files
@@ -935,7 +940,7 @@ void Mod_Init (qboolean initial)
 	{
 		Mod_ClearAll();	//shouldn't be needed
 		Mod_Purge(MP_RESET);//shouldn't be needed
-		mod_numknown = 0;
+		Mod_ForgetNames();
 #ifdef Q1BSPS
 		Q1BSP_Init();
 #endif
@@ -1050,7 +1055,7 @@ void Mod_Shutdown (qboolean final)
 	}
 	free(mod_known);
 	mod_known = NULL;
-	mod_numknown = 0;
+	Mod_ForgetNames();
 
 #ifndef SERVERONLY
 	r_worldentity.model = NULL;	//just in case.
@@ -1107,6 +1112,55 @@ void Mod_FileWritten (const char *filename)
 		}
 }
 
+static unsigned int Mod_HashName (const char *name)
+{
+	unsigned int h = 2166136261u;
+	for (; *name; name++)
+		h = (h ^ (unsigned char)*name) * 16777619u;
+	return (h ^ (h>>15)) & (countof(mod_hash)-1);
+}
+static model_t *Mod_FindKnown (const char *name, unsigned int hash)
+{
+#ifdef __GNUC__
+	unsigned int i = __atomic_load_n(&mod_hash[hash], __ATOMIC_ACQUIRE);
+#else
+	unsigned int i = *(volatile unsigned short*)&mod_hash[hash];
+#endif
+	for (; i; i = mod_hashnext[i-1])
+		if (!strcmp (mod_known[i-1].publicname, name) )
+			return &mod_known[i-1];
+	return NULL;
+}
+static void Mod_ForgetNames (void)
+{
+	mod_numknown = 0;
+	mod_freeslots = 0;
+	memset(mod_hash, 0, sizeof(mod_hash));
+}
+/*FTESurf Patch 2780: the table is full. Each map's brush models ("*12:maps/x.bsp") kept their slots for good, so a server died of
+  it at its 42nd map or so, with everybody on it. Take back those of maps long gone, unloaded since; on a dedicated server, which
+  keeps no model from one map to the next, any such model. Under com_resourcemutex. A thread reading a chain meanwhile can only
+  miss a name, and then looks again under the mutex.*/
+static void Mod_ReclaimSlots (void)
+{
+	unsigned int h, i;
+	unsigned short *link;
+	model_t *mod;
+	for (h = 0; h < countof(mod_hash); h++)
+		for (link = &mod_hash[h]; (i = *link); )
+		{
+			mod = &mod_known[i-1];
+			if (mod->loadstate == MLS_NOTLOADED && mod_datasequence - mod->datasequence >= (isDedicated ? 2 : 6) && (isDedicated || *mod->publicname == '*'))
+			{
+				*link = mod_hashnext[i-1];
+				mod_hashnext[i-1] = mod_freeslots;
+				mod_freeslots = i;
+			}
+			else
+				link = &mod_hashnext[i-1];
+		}
+}
+
 /*
 ==================
 Mod_FindName
@@ -1115,7 +1169,7 @@ Mod_FindName
 */
 model_t *Mod_FindName (const char *name)
 {
-	int		i;
+	unsigned int hash;
 	model_t	*mod;
 	char	cut[sizeof(mod->publicname)];
 
@@ -1132,21 +1186,28 @@ model_t *Mod_FindName (const char *name)
 //
 // search the currently loaded models
 //
-	for (i=0 , mod=mod_known ; i<mod_numknown ; i++, mod++)
-		if (!strcmp (mod->publicname, name) )
-			break;
-			
-	if (i == mod_numknown)
+	hash = Mod_HashName(name);
+	mod = Mod_FindKnown(name, hash);
+	if (!mod)
 	{
 #ifdef LOADERTHREAD
 		Sys_LockMutex(com_resourcemutex);
-		for (i=0 , mod=mod_known ; i<mod_numknown ; i++, mod++)
-			if (!strcmp (mod->publicname, name) )
-				break;
-		if (i == mod_numknown)
+		mod = Mod_FindKnown(name, hash);
+		if (!mod)
 		{
 #endif
-			if (mod_numknown == MAX_MOD_KNOWN)
+			unsigned int slot = mod_numknown;
+			if (slot == MAX_MOD_KNOWN)
+			{
+				if (!mod_freeslots)
+					Mod_ReclaimSlots();
+				if (mod_freeslots)
+				{
+					slot = mod_freeslots - 1;
+					mod_freeslots = mod_hashnext[slot];
+				}
+			}
+			if (slot == MAX_MOD_KNOWN)
 			{
 #ifdef LOADERTHREAD
 				Sys_UnlockMutex(com_resourcemutex);
@@ -1154,13 +1215,21 @@ model_t *Mod_FindName (const char *name)
 				Sys_Error ("mod_numknown == MAX_MOD_KNOWN");
 				return NULL;
 			}
+			mod = &mod_known[slot];
 			memset(mod, 0, sizeof(model_t));	//clear the old model as the renderers use the same globals
 			Q_strncpyz (mod->publicname, name, sizeof(mod->publicname));
 			Q_strncpyz (mod->name, name, sizeof(mod->name));
 			mod->loadstate = MLS_NOTLOADED;
-			mod_numknown++;
 			mod->particleeffect = -1;
 			mod->particletrail = -1;
+			mod_hashnext[slot] = mod_hash[hash];
+			if (slot == mod_numknown)
+				mod_numknown++;
+#ifdef __GNUC__
+			__atomic_store_n(&mod_hash[hash], (unsigned short)(slot+1), __ATOMIC_RELEASE);
+#else
+			*(volatile unsigned short*)&mod_hash[hash] = slot+1;
+#endif
 #ifdef LOADERTHREAD
 		}
 		Sys_UnlockMutex(com_resourcemutex);
@@ -1546,6 +1615,19 @@ static qboolean Mod_LoadImageSprite (model_t *mod, void *buffer, size_t fsize)	/
 }
 #endif	//!SERVERONLY
 
+//FTESurf Patch 2778: the map file's hash, beside its load
+typedef struct
+{
+	unsigned char *digest;
+	const unsigned char *data;
+	size_t size;
+	qboolean ok;
+} modfilehash_t;
+static void QDECL Mod_FileHashJob(void *ctx)
+{
+	modfilehash_t *h = ctx;
+	h->ok = CalcHash(&hash_sha2_256, h->digest, 32, h->data, h->size) == 32;
+}
 static void Mod_LoadModelWorker (void *ctx, void *data, size_t a, size_t b)
 {
 	model_t *mod = ctx;
@@ -1785,6 +1867,9 @@ static void Mod_LoadModelWorker (void *ctx, void *data, size_t a, size_t b)
 		}
 		if (i < countof(modelloaders))
 		{
+			modfilehash_t hash;
+			void *hashing = NULL;
+			qboolean loaded;
 			loader = modelloaders[i].load;
 			if (modelloaders[i].module && modelloaders[i].artifact_epoch && !memcmp(buf,"VBSP",4))
 			{
@@ -1793,11 +1878,20 @@ static void Mod_LoadModelWorker (void *ctx, void *data, size_t a, size_t b)
 				{
 					source->model = mod; source->module = modelloaders[i].module;
 					source->code = (void*)loader; source->loader_epoch = modelloaders[i].artifact_epoch;
-					if (CalcHash(&hash_sha2_256,source->bsp,32,(unsigned char*)buf,filesize) != 32)
-						{Mod_SourceArtifactFree(source); source = NULL;}
+					hash.digest = source->bsp;
+					hash.data = (unsigned char*)buf;
+					hash.size = filesize;
+					hash.ok = false;
+					hashing = COM_AsyncStart(Mod_FileHashJob, &hash);
+					if (!hashing)
+						Mod_FileHashJob(&hash);
 				}
 			}
-			if (!loader(mod, buf, filesize))
+			loaded = loader(mod, buf, filesize);
+			COM_AsyncFinish(hashing);
+			if (source && !hash.ok)
+				{Mod_SourceArtifactFree(source); source = NULL;}
+			if (!loaded)
 			{
 				Mod_SourceArtifactFree(source); source = NULL;
 				BZ_Free(buf);

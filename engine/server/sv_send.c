@@ -3925,6 +3925,7 @@ void SV_SendClientMessages (void)
 	SV_UpdateToReliableMessages ();
 
 	SV_SendFlagsStale();	//FTESurf Patch 2736: and after everything below that can run QC
+	SV_SnapshotPass(true);	//FTESurf Patch 2772
 // build individual updates
 	for (i=0, c = svs.clients ; i<svs.allocated_client_slots ; i++, c++)
 	{
@@ -3935,6 +3936,7 @@ void SV_SendClientMessages (void)
 		{
 			SV_DropClient(c);
 			SV_SendFlagsStale();
+			SV_SnapshotPass(true);
 			c->drop = false;
 			continue;
 		}
@@ -3976,6 +3978,7 @@ void SV_SendClientMessages (void)
 				SV_RunCmd (&cmd, true);
 				SV_PostRunCmd();
 				SV_SendFlagsStale();
+				SV_SnapshotPass(true);
 				c->lastruncmd = (unsigned int)(sv.time*1000)-c->msecs;
 				if (stepmsec > c->msecs)
 					c->msecs = 0;
@@ -4057,6 +4060,7 @@ void SV_SendClientMessages (void)
 			c->netchan.cleartime = 0;	// don't choke this message
 			SV_DropClient (c);
 			SV_SendFlagsStale();
+			SV_SnapshotPass(true);
 			continue;
 		}
 
@@ -4170,6 +4174,7 @@ void SV_SendClientMessages (void)
 	if (sv.mvdrecording)
 		SV_ProcessSendFlags(&demo.recorder);
 #endif
+	SV_SnapshotPass(false);
 	SV_CleanupEnts();
 }
 

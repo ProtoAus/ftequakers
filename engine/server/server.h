@@ -619,6 +619,7 @@ typedef struct client_s
 #endif
 	} frameunion;
 	packet_entities_t sentents;
+	unsigned int	*sentserial;			//FTESurf Patch 2775: which state sentents.entities[i] is; see SVFTE_EmitPacketEntities
 	unsigned int	*pendingdeltabits;
 	quint64_t		*pendingcsqcbits;
 	unsigned int	nextdeltaindex;			//splurged round-robin to deal with overflows
@@ -1196,8 +1197,23 @@ typedef struct
 	double	send;			//SV_SendClientMessages -- snapshot build + PVS
 	unsigned int ticks;		//physics ticks actually run
 	unsigned int frames;	//SV_Frame calls (ticks/frames = how often a tick fires)
+	double	late, latemax;	//FTESurf Patch 2771: how long after it was due a tick ran (with players), the worst
+	double	busy, busymax;	//from the wake (its packets are read there) to the end of SV_Frame, the worst
+	double	worst[6];		//that worst wake: packets at the wake, before the reads, reads, ticks, sending, the rest
+	unsigned int worstpackets;
+	unsigned int lateticks, late2, busy8;	//ticks counted in late; of them over 2 ms; wakes over 8 ms
 } sv_perf_t;
 extern sv_perf_t sv_perf;
+/*FTESurf Patch 2772: a walk over every entity is one cache miss after another (12 KB of fields each, the edict itself
+elsewhere); asking for the next ones early lets them overlap. t: the edict 8 ahead; f: field lines 4 ahead.*/
+#if defined(__GNUC__) && !defined(NOPREFETCH)
+#define ED_PREFETCH_EDICT(pf, i, n) do { if ((i)+8 < (n)) __builtin_prefetch(EDICT_NUM_PB(pf, (i)+8)); } while(0)
+#define ED_PREFETCH_FIELD(p) __builtin_prefetch(&(p))
+#else
+#define ED_PREFETCH_EDICT(pf, i, n) do { } while(0)
+#define ED_PREFETCH_FIELD(p) do { } while(0)
+#endif
+extern double net_waketime;	//when the last wait for packets ended (net_wins.c)
 #define SV_PERF(acc, call) do { double t_ = Sys_DoubleTime(); call; (acc) += Sys_DoubleTime() - t_; } while(0)
 
 extern	cvar_t	sv_mintic, sv_maxtic, sv_limittics;
@@ -1614,6 +1630,7 @@ void SV_GibFilterPurge(void);
 void SV_CleanupEnts(void);
 void SV_ProcessSendFlags(client_t *c);
 void SV_SendFlagsStale(void);
+void SV_SnapshotPass(qboolean inpass);	//FTESurf Patch 2772
 
 // Entry/header admission, not a maximum variable-length entity payload.
 #define SV_REPLACEMENT_ENTITY_ADMISSION 52

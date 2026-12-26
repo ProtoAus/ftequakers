@@ -1,5 +1,104 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2780 — A server no longer dies at its 42nd map or so (engine gl/gl_model.c)
+
+**Problem.** Every brush model of every map (`*12:maps/x.bsp`) took a slot in a table of 8,192 and kept it for good. A lobby changing its map 42 times in one run, 190 brush models a map, stopped with `mod_numknown == MAX_MOD_KNOWN` and everybody on it was dropped. The live 0.2.11 server does the same at the same map.
+
+**Change.** When the table is full, and only then, the slots of models that are unloaded and were last used at least two maps ago are used again. The client, which can reach the limit too, takes back brush models only, of six loads ago.
+
+**Verified.** One server through 128 map changes: all start, no error, memory levels off at about 300 MB. 40 of those maps loaded into used slots: `pm_dettest` gives a fresh server's 640 hashes. The client's half has not been driven to the limit.
+
+## Patch 2779 — Lobby scripts: zones, player list, room for 32 (server QC)
+
+**Problem.** On a map with many zones (surf_kitsune: 39) the timer's zone scan was a fifth of the script's time: every command swept the player against every zone. `SV_PlNext` outside StartFrame searched every entity of the map for the next player. And `maxclients` was never set: its default of 8 is what a join is checked against, so every lobby turned the ninth player away as full while `sv_playerslots` said 32.
+
+**Change.** A zone whose box the swept hull misses by more than a unit is passed over before the exact test, and the scan notes how far the nearest one is: until the player has moved that far, or a zone changes, the next scans are answered "none" at once. `SV_PlNext` walks the player slots only. `cfg/lobby/lobby.cfg` sets `maxclients 32`.
+
+**Verified.** Old scan beside new, 2.7 million sweeps on 7 maps (random walks and jumps, and 31 fake players), 4 to 19% of them touching a zone: every answer equal, 66 to 84% without a scan. The control, the noted distance made 31 units too long, gives 26,816 wrong. `SV_PlNext` beside `find()`: 1.2 million calls, equal. kitsune with 31 players: 7% fewer cycles, 13% fewer instructions.
+
+## Patch 2778 — Map loads on several cores on a dedicated server (engine common/com_bih.c, common/plugin.c, gl/gl_model.c, server/sv_init.c; HL2 plugin mod_vbsp.c)
+
+**Problem.** Patches 2719 and 2737 spread a load over the cores, but not on a dedicated server, and the plugin was only offered their interfaces in a client. A lobby loaded everything on one core. Two hashes of the whole map file, every brush's bevels, 2,000 texture names compared with each other, 1,400 model names compared with each other, all in a row.
+
+**Change.** A dedicated server uses as many threads as it may use cores; its helpers run at nice 5, for other lobbies have players on the same cores. The physics lump is unpacked beside the rest, both file hashes run beside the load, brush bounds and bevels are made in jobs of 64 brushes. Texture and model names go by hash. The client script's SHA-256 is not made on a dedicated server; nothing there reads it.
+
+**Verified.** 51 maps, compressed and plain, old plugin beside new: brushes, bevels, hulls, texture tables, file hashes: no difference (no broken control was run for this one). The map file mapped read-only: nothing writes to it. 20 players on kitsune while another server changes heavy maps on the same cores: reply gaps as without it (p99.9 30.6 ms against 31.6 with serial loads and 34.4 with none, within the noise).
+
+## Patch 2777 — SHA-256 with the CPU's own instructions on ARM (engine common/sha2.c)
+
+**Problem.** A lobby hashes 9 MB of scripts and the map file at every map's start, 80 ms for the scripts alone.
+
+**Change.** ARMv8's SHA-256 instructions where the CPU has them (asked at run time, Linux aarch64 only). About ten times as fast. Everything else keeps the C code.
+
+**Verified.** 3,000 digests (SHA-224, 256, 512, odd offsets, split writes) equal Python's hashlib. A control with one constant broken: 1,949 wrong.
+
+## Patch 2776 — A script load looks its fields up by hash (engine qclib/pr_edict.c, pr_multi.c)
+
+**Problem.** Loading the server's script looks 3,100 fields up by name and by offset, twice each, and each time went through all of them: 70 ms of a map's start on the NanoPi. The client's scripts pay it too.
+
+**Change.** Patch 2720's name hash is used while loading, one more is made for the script's own definitions, and a table by offset says which field came first and which vector covers it. A script that names an offset above a million is still looked through one by one.
+
+**Verified.** Old search beside new over many loads: 68,000 names, 30,000 definitions, 28,000 offsets, none differs.
+
+## Patch 2775 — One entity state for every player (engine server/sv_ents.c)
+
+**Problem.** A map's entity looks the same to every player and seldom changes, yet each reply built its 232 bytes from the entity's fields again, compared them with that client's copy of what it was last sent and wrote them back: 160 KB of cold memory a reply for 350 entities, a fifth of a full lobby's time.
+
+**Change.** An entity whose state asks nothing about the client is built once a send pass and gets a new serial number when it differs. Each client remembers the serial it was sent: the same serial means nothing to look at. Players, and whatever is hidden, attached, owned or drawn for one client only, are built for each client as before.
+
+**Verified.** Old path beside new, 110,000 replies and 22 million states: none differs. surf_trick_xmasjungle, 31 players, same load at once: 11,436 replies became 34,134, the usual gap between two 42 ms became 13.
+
+## Patch 2774 — The string collector skips the server's number tables (engine server/pr_cmds.c, sv_sys_unix.c, qclib; server QC)
+
+**Problem.** The collector copies and reads the whole script memory looking for strings: 112 MB on a full lobby, 34 ms on the main thread each time and 86 at worst, and nobody gets a reply meanwhile. Nearly all of it is recordings and saves, which are numbers.
+
+**Change.** `memnostrings` (Patch 763) is in the server's script too, and the tables of recordings, saves, tricks and prediction reports are marked with it (`sv_nummem.qc`). A lobby has a few for each player, so 256 may be marked, not 128. `M_MXFAST 0` on the dedicated server: 65,000 small blocks freed at once by the collector's thread no longer hold up the main thread's next allocation. `sv_perfdump` says what a collection costs.
+
+**Verified.** 31 players: 111.6 to 11.1 MB read, 33.6 to 4.6 ms a collection, worst 86 to 16.6. An older engine has no such builtin and the script does without.
+
+## Patch 2773 — An empty lobby ticks ten times a second (engine server/sv_main.c)
+
+**Problem.** Twelve lobbies, most of them empty, each ran 60 ticks a second for nobody: 6.6% of a small core each.
+
+**Change.** With nobody connected for a minute, ticks come every `sv_idletic` seconds (0.1; 0 turns it off). Any packet wakes the server at once.
+
+**Verified.** Beside the old engine for three minutes against a stand-in site: 6.6 to 1.2% of an A55; the one-second heartbeats, the map rotation (due at 130 s, done at 129.8) and the first joins as before.
+
+## Patch 2772 — One walk over the entities for all replies of a pass (engine server/sv_ents.c, sv_phys.c, sv_send.c)
+
+**Problem.** Every reply walked every entity to find those worth sending, each one a few cache misses in 12 KB of fields. With 31 players on surf_trick_xmasjungle that was 23% of the server.
+
+**Change.** The first reply of a send pass lists the entities anybody could be sent, and the others use the list. Each client still makes every test. That walk and the physics walk ask for the next entities' memory early.
+
+**Verified.** The list beside a walk over every entity, 70,000 replies and 22 million entities on three maps with 12 to 24 players: the same entities in the same order each time, with 938 of 1,535 looked at on xmasjungle and 141 of 240 on kitsune. A control that leaves one in 97 out: 348,239 wrong.
+
+## Patch 2771 — Ticks on time, and no wake that only reads (engine server/sv_main.c, common/net_wins.c)
+
+**Problem.** The server slept a whole tick from whenever its work ended, so a tick that a packet's wake just missed ran up to a tick late. And it read packets until the socket was empty, which on a full server it hardly ever is: one wake read for up to 50 ms, with no tick and no reply for anyone.
+
+**Change.** It sleeps until the next tick is due, to the microsecond (`epoll_pwait2`; whole milliseconds on a kernel before 5.11). Reads stop when a tick is due and go on right after it. A server that cannot keep up reads a little longer each time, so commands are not left behind. `sv_perfdump` says how late ticks ran and what the worst wake was busy with; `sv_showwakes <ms>` prints each one longer than that.
+
+**Verified.** With the whole set, below.
+
+## Patch 2770 — The lobbies' server is compiled for their processor (engine Makefile)
+
+**Problem.** The arm64 build was made for size and for any ARM.
+
+**Change.** `-O2 -mcpu=cortex-a76.cortex-a55+nofp16`, server and HL2 plugin. `-ffp-contract=off` stays.
+
+**Verified.** 11 to 15% fewer cycles for the same load; -O3, profile-guided builds and huge pages gave no more. Movement is bit for bit the same: `pm_dettest` on 64 maps (1,024 hashes) and 201 of the lobbies' recordings through `pm_verify` (140 replay and PASS), the live 0.2.11 server, the engine before these patches and this one: all output equal. A recording with one number changed is held.
+
+**Patches 2770 to 2780 together, NanoPi, one A76 core, fake players from the LAN.** Against the lobbies' engine of 0.2.11 and scripts of 0.2.13:
+
+| | live | now |
+|---|---|---|
+| Map change: surf_kitsune / surf_lux / bhop_arcane | 592 / 700 / 1601 ms | 150 / 250 / 587 ms |
+| surf_trick_xmasjungle_b16_v4 / bhop_canals | 1823 / 5568 ms | 708 / 1626 ms |
+| 8 players, million cycles a second: kitsune / benchpressed / xmasjungle / arcane | 737 / 1274 / 1620 / 1743 | 494 / 531 / 1134 / 1228 |
+| 31 players, usual reply time, same maps | 4.8 / 777 / 781 / 786 ms | 1.3 / 3.4 / 6.7 / 4.5 ms |
+
+Part of it is Patches 2707 to 2747, which the lobbies did not have yet. About 100 ms of each map change is the file index, made anew.
+
 ## Patch 2747 — A player against triangles: planes made only when needed (engine common/com_bih.c)
 
 **Problem.** A sweep made all fourteen planes of each triangle near it, thirteen square roots, and only then tested the first. Pressed against a wall at bhop_canals' start the ramp fix's search runs, 27 sweeps a bump: 5 to 7 ms for each move, on the client and on the server. Frames of 40 to 69 ms for most of a second.

@@ -398,6 +398,52 @@ static void ED_HashFieldNames (progfuncs_t *progfuncs)
 	}
 }
 
+/*FTESurf Patch 2776: a load looks every field up by name and by its offset in the progs, twice each, and each time went
+  through all of them: 3,100 fields, 70 ms of a map's start on the NanoPi.
+  index+1 of the first field of this name behind field[after-1]; 0: there is none.*/
+unsigned int ED_FieldNamed (progfuncs_t *progfuncs, const char *name, unsigned int after)
+{
+	unsigned int i;
+	if (!prinst.numfields)
+		return 0;
+	if (!prinst.fieldhash || prinst.fieldhash->count != prinst.numfields)
+		ED_HashFieldNames(progfuncs);
+	for (i = after ? prinst.fieldhash->next[after-1] : prinst.fieldhash->bucket[ED_HashName(name) & prinst.fieldhash->mask]; i; i = prinst.fieldhash->next[i-1])
+	{
+		if (!strcmp(prinst.field[i-1].name, name))
+			return i;
+	}
+	return 0;
+}
+//index of the first of the progs' own field definitions of this name; 0 (which is none) if there is none.
+unsigned int ED_FieldDefNamed32 (progfuncs_t *progfuncs, const char *strings, const char *name)
+{
+	namehash_t *h = current_progstate->fielddefhash;
+	unsigned int i, b, n = pr_progs->numfielddefs;
+	if (n <= 1)
+		return 0;
+	if (!h)
+	{
+		size_t size = ED_NameHashSize(n, &b);
+		h = PRHunkAlloc(progfuncs, size, "fieldnames");
+		ED_NameHashInit(h, n, b);
+		for (i = n-1; i >= 1; i--)
+		{
+			b = ED_HashName(pr_fielddefs32[i].s_name+strings) & h->mask;
+			h->next[i] = h->bucket[b];
+			h->bucket[b] = i+1;
+		}
+		h->count = n;
+		current_progstate->fielddefhash = h;
+	}
+	for (i = h->bucket[ED_HashName(name) & h->mask]; i; i = h->next[i-1])
+	{
+		if (!strcmp(pr_fielddefs32[i-1].s_name+strings, name))
+			return i-1;
+	}
+	return 0;
+}
+
 fdef_t *ED_FindField (progfuncs_t *progfuncs, const char *name)
 {
 	unsigned int			i;
@@ -2898,6 +2944,7 @@ pbool PR_ReallyLoadProgs (progfuncs_t *progfuncs, const char *filename, progstat
 	current_progstate = progstate;
 	progstate->globalhash = NULL;	//FTESurf Patch 2720: this slot's last load's, if it failed
 	progstate->functionhash = NULL;
+	progstate->fielddefhash = NULL;
 
 	strcpy(current_progstate->filename, filename);
 

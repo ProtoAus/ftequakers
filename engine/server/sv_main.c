@@ -59,6 +59,9 @@ cvar_t	sv_mintic					= CVARD("sv_mintic","0.013", "The minimum interval between 
 cvar_t	sv_mintic					= CVARD("sv_mintic","0", "The minimum interval between running physics frames.");	//client builds can think as often as they want.
 #endif
 cvar_t	sv_maxtic					= CVARD("sv_maxtic","0.1", "The maximum interval between running physics frames. If the value is too low, multiple physics interations might be run at a time (based upon sv_limittics). Set to 0 for fixed-interval ticks, which may be required if ODE is used.");//never run a tick slower than this
+#ifdef SERVERONLY
+static cvar_t	sv_idletic			= CVARD("sv_idletic","0.1", "Server setting: seconds between ticks once nobody has been connected for a minute. 0 keeps the full rate.");	//FTESurf Patch 2773
+#endif
 cvar_t	sv_limittics				= CVARD("sv_limittics","3", "The maximum number of ticks that may be run within a frame, to allow the server to catch up if it stalled or if sv_maxtic is too low.");//
 
 cvar_t	sv_nailhack					= CVARD("sv_nailhack","1", "If set to 1, disables the nail entity networking optimisation. This hack was popularised by qizmo which recommends it for better compression. Also allows clients to interplate nail positions and add trails.");
@@ -726,6 +729,8 @@ void SV_DropClient (client_t *drop)
 	if (drop->sentents.entities)
 	{
 		Z_Free(drop->sentents.entities);
+		Z_Free(drop->sentserial);
+		drop->sentserial = NULL;
 		memset(&drop->sentents.entities, 0, sizeof(drop->sentents.entities));
 	}
 
@@ -5223,8 +5228,26 @@ static struct
 	unsigned int id;					//client_t.readcycle compares with it
 	unsigned int packets, connectionless;
 	double secs;						//spent in SV_ReadPacket this cycle
+	/*FTESurf Patch 2771: reads stop once the next tick is due. They went on until the socket was empty, which on a
+	  full server it hardly ever is: one wake read for up to 50 ms, with no tick and no reply to anyone. What is left
+	  is read right after that tick. least: read for at least this long after a frame, more while packets pile up, so
+	  a server whose ticks alone fill the time still gets through them (and answers several with one reply).*/
+	double until, least;
+	qboolean cut;
 } sv_readcycle;
 static void SV_ReadPacketBody(void);
+#ifdef SERVERONLY
+static cvar_t	sv_showwakes		= CVARD("sv_showwakes","0", "Debug: print every wake that kept the server busy for longer than this many ms, and on what.");	//FTESurf Patch 2771
+static double SV_CPUTime(void)
+{
+#ifdef __linux__
+	struct timespec ts;
+	if (sv_showwakes.value && !clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts))
+		return ts.tv_sec + ts.tv_nsec/1000000000.0;
+#endif
+	return 0;
+}
+#endif
 
 static qboolean SV_GCCanStart(void)
 {
@@ -5236,6 +5259,11 @@ qboolean SV_PauseReads(void)
 		return true;
 	if (sv_readpause_ms.value > 0 && sv_readcycle.secs*1000 >= sv_readpause_ms.value)
 		return true;
+	if (sv_readcycle.until && Sys_DoubleTime() >= sv_readcycle.until)
+	{
+		sv_readcycle.cut = true;
+		return true;
+	}
 	if (SV_GCCanStart())
 	{	//each only while its threshold is at or above a trigger that can start (reset) the window, or it never clears
 		if (sv_readpause_bytes.ival > 0 && svprogparms.gcbytetrigger && (size_t)sv_readpause_bytes.ival >= svprogparms.gcbytetrigger
@@ -5258,6 +5286,9 @@ static void SV_NewReadCycle(void)
 void SV_ReadPacket(void)
 {
 	double t0 = Sys_DoubleTime();
+#ifdef SERVERONLY
+	double c0 = SV_CPUTime();
+#endif
 
 #ifdef NEWSPEEDCHEATPROT
 	SV_CreditMoveTime ();	// P2312: before any command this packet carries is charged
@@ -5268,7 +5299,12 @@ void SV_ReadPacket(void)
 		;	//discarded: a spoofed flood must not use up the cycle's budget for connected players
 	else
 		SV_ReadPacketBody();
-	sv_readcycle.secs += Sys_DoubleTime() - t0;
+	t0 = Sys_DoubleTime() - t0;
+	sv_readcycle.secs += t0;
+#ifdef SERVERONLY
+	if (sv_showwakes.value && t0*1000 > sv_showwakes.value/2)
+		Con_Printf("packet %.1f ms (cpu %.1f) from %s, time %.3f\n", t0*1000, (SV_CPUTime()-c0)*1000, NET_AdrToString((char[MAX_ADR_SIZE]){0}, MAX_ADR_SIZE, &net_from), sv.world.physicstime);
+#endif
 }
 
 //FTESurf P2071: Netchan_Process compares the whole address, so a client whose NAT moved its port gets the packet's
@@ -5942,6 +5978,9 @@ not.
 ==================
 */
 sv_perf_t sv_perf;
+extern double pr_gc_mainus, pr_gc_worstus;	//qclib initlib.c
+extern size_t pr_gc_scanned;
+extern unsigned int pr_gc_starts, pr_gc_dones;
 static void SV_PerfDump_f (void)
 {
 	unsigned int f = sv_perf.frames;
@@ -5965,6 +6004,30 @@ static void SV_PerfDump_f (void)
 	if (sv_perf.ticks)
 		Con_Printf("%12.2f us per TICK for physics (the per-tick cost, not the smeared one)\n",
 		           (sv_perf.physics*1000*1000.0)/sv_perf.ticks);
+	if (sv_perf.lateticks)
+		Con_Printf("%12.3f ms late, a tick with players (worst %.2f ms, %u of %u over 2 ms)\n",
+		           sv_perf.late*1000.0/sv_perf.lateticks, sv_perf.latemax*1000.0, sv_perf.late2, sv_perf.lateticks);
+	Con_Printf("%12.3f ms busy per wake (worst %.2f ms, %u over 8 ms)\n",
+	           sv_perf.busy*1000.0/f, sv_perf.busymax*1000.0, sv_perf.busy8);
+	if (pr_gc_starts)
+		Con_Printf("%12.3f ms for a script memory collection (%u, %.1f MB, worst start %.2f ms)\n",
+		           pr_gc_mainus/1000/pr_gc_starts, pr_gc_starts, pr_gc_scanned/1048576.0, pr_gc_worstus/1000);
+	pr_gc_mainus = pr_gc_worstus = 0;
+	pr_gc_starts = pr_gc_dones = 0;
+	if (svprogfuncs && sv.world.edicts)
+	{
+		unsigned int e, used = 0, sized = 0;
+		for (e = 0; e < sv.world.num_edicts; e++)
+		{
+			edict_t *ed = EDICT_NUM_PB(svprogfuncs, e);
+			used += !ED_ISFREE(ed);
+			sized += ed->fieldsize;
+		}
+		Con_Printf("%12u entities (%u in use), %u bytes of fields each, %.1f MB; script memory %.1f MB\n", (unsigned)sv.world.num_edicts, used,
+		           EDICT_NUM_PB(svprogfuncs, 0)->fieldsize, sized/1048576.0, svprogfuncs->stringtablesize/1048576.0);
+	}
+	Con_Printf("%12s that worst: packets at the wake %.1f, before reads %.1f, reads %.1f (%u packets), ticks %.1f, sending %.1f, rest %.1f ms\n", "",
+	           sv_perf.worst[0]*1000, sv_perf.worst[1]*1000, sv_perf.worst[2]*1000, sv_perf.worstpackets, sv_perf.worst[3]*1000, sv_perf.worst[4]*1000, sv_perf.worst[5]*1000);
 	Con_Printf("---- end sv_perfdump ----\n");
 
 	memset(&sv_perf, 0, sizeof(sv_perf));
@@ -5977,6 +6040,44 @@ SV_Frame
 ==================
 */
 double sv_capturestep = -1;	//FTESurf Patch 1747: set by Host_Frame for the next SV_Frame (cl_main.c)
+#ifdef SERVERONLY
+/*FTESurf Patch 2771: how long until the next tick is due. SV_Frame always asked for a whole tick's sleep, from
+whenever it ended: a tick that a packet's wake just missed ran up to a tick late, and an empty server ran 60 a second
+of the 66.7 it should. Patch 2773: with nobody connected for a minute ticks slow to sv_idletic. SV_Physics already lets
+time slide then, and any packet wakes the loop.*/
+static float SV_TickDelay(float delay, double now)
+{
+	static double lastuser;
+	double due;
+	int i;
+	if (sv.state < ss_active || sv.paused || sv.gamespeed <= 0)
+		return delay;
+	for (i = 0; i < sv.allocated_client_slots; i++)
+		if (svs.clients[i].state != cs_free)
+		{
+			lastuser = now;
+			break;
+		}
+	sv_readcycle.until = 0;
+	if (!lastuser || lastuser > now)
+		lastuser = now;	//a new server counts as just left: it may still be fetching or cleaning up
+	if (sv_idletic.value > delay && now - lastuser > 60)
+		return min(sv_idletic.value, 1);
+	due = sv.starttime + (sv.world.physicstime + max(sv_mintic.value, 0.001))/sv.gamespeed - now;
+	if (lastuser == now)
+	{
+		sv_readcycle.least = sv_readcycle.cut?min(sv_readcycle.least*2, 0.025):0.002;
+		sv_readcycle.until = now + max(due, sv_readcycle.least);
+		if (sv_readcycle.cut)
+		{	//the socket is edge-triggered: nothing but this wakes the loop for what was left in it
+			sv_readcycle.cut = false;
+			return 0;
+		}
+	}
+	return bound(0, due + 0.00002, delay);	//a hair past it, or the float above wakes just short and sleeps twice
+}
+#endif
+
 float SV_Frame (void)
 {
 	extern cvar_t pr_imitatemvdsv;
@@ -5987,6 +6088,7 @@ float SV_Frame (void)
 	float timedelta;
 	float delay;
 
+	double wakesend = sv_perf.send, wakeread, wakephys = 0, waketick = 0, wakecpu = 0, wakepack = svs.stats.packets;
 	start = Sys_DoubleTime ();
 	svs.stats.idle += start - end;
 	end = start;
@@ -6159,7 +6261,9 @@ float SV_Frame (void)
 #ifdef NEWSPEEDCHEATPROT
 	SV_CreditMoveTime ();	// P2312: a stall's time is in the bank before the commands queued during it are charged
 #endif
+	wakeread = Sys_DoubleTime();
 	isidle = !SV_ReadPackets (&delay);
+	wakephys = Sys_DoubleTime();
 	if (isDedicated)
 		NET_Tick();
 
@@ -6184,7 +6288,17 @@ float SV_Frame (void)
 		if (svs.gametype == GT_QUAKE2)
 			isidle = true;
 #endif
-		if (SV_Physics ())
+		qboolean ticked;
+		wakephys = Sys_DoubleTime();
+#ifdef SERVERONLY
+		wakecpu = SV_CPUTime();
+#endif
+		ticked = SV_Physics ();
+#ifdef SERVERONLY
+		wakecpu = SV_CPUTime() - wakecpu;
+#endif
+		waketick = Sys_DoubleTime() - wakephys;
+		if (ticked)
 		{
 			isidle = false;
 
@@ -6307,6 +6421,30 @@ float SV_Frame (void)
 	oldpackets = svs.stats.packets;
 
 	server_frametime += end-start;
+	if (net_waketime)
+	{
+		double busy = end - net_waketime;
+		sv_perf.busy += busy;
+		if (busy > sv_perf.busymax)
+		{
+			sv_perf.busymax = busy;
+			sv_perf.worst[0] = start - net_waketime;
+			sv_perf.worst[1] = wakeread - start;
+			sv_perf.worst[2] = wakephys - wakeread;
+			sv_perf.worst[3] = waketick;
+			sv_perf.worst[4] = sv_perf.send - wakesend;
+			sv_perf.worst[5] = busy - (sv_perf.worst[0]+sv_perf.worst[1]+sv_perf.worst[2]+sv_perf.worst[3]+sv_perf.worst[4]);
+			sv_perf.worstpackets = svs.stats.packets - wakepack;
+		}
+#ifdef SERVERONLY
+		if (sv_showwakes.value && busy*1000 > sv_showwakes.value)
+			Con_Printf("wake %.1f ms: poll %.1f pre %.1f read %.1f (%i) tick %.1f (cpu %.1f) send %.1f\n", busy*1000, (start-net_waketime)*1000, (wakeread-start)*1000, (wakephys-wakeread)*1000, (int)(svs.stats.packets-wakepack), waketick*1000, wakecpu*1000, (sv_perf.send-wakesend)*1000);
+#endif
+		sv_perf.busy8 += busy > 0.008;
+	}
+#ifdef SERVERONLY
+	delay = SV_TickDelay(delay, end);
+#endif
 	return delay;
 }
 
@@ -6443,6 +6581,10 @@ void SV_InitLocal (void)
 	Cvar_Register (&sv_mintic,	cvargroup_servercontrol);
 	Cvar_Register (&sv_maxtic,	cvargroup_servercontrol);
 	Cvar_Register (&sv_limittics,	cvargroup_servercontrol);
+#ifdef SERVERONLY
+	Cvar_Register (&sv_showwakes,	cvargroup_servercontrol);
+	Cvar_Register (&sv_idletic,	cvargroup_servercontrol);
+#endif
 
 	Cvar_Register (&fraglimit,	cvargroup_serverinfo);
 	Cvar_Register (&timelimit,	cvargroup_serverinfo);

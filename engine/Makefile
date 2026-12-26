@@ -34,7 +34,15 @@ STRIP?=strip
 STRIPFLAGS?=--strip-unneeded --remove-section=.comment
 
 VISIBILITY_FLAGS=-fvisibility=hidden	#just assume this for sanities sake. disable only for compilers that error.
+ifeq ($(FTE_TARGET),linux_arm64)
+#FTESurf Patch 2770: the only arm64 machine is the lobbies' RK3588S (four Cortex-A76, four A55). -O2 for it does the same
+#work in 11-15% fewer cycles than -Os for any ARM; -O3 was no better. nofp16: GCC widens float math to half's rules
+#(FLT_EVAL_METHOD 16) with it, which sv_held_clock.c refuses. Movement stays bit-identical (-ffp-contract below).
+CPUOPTIMIZATIONS=-O2 -mcpu=cortex-a76.cortex-a55+nofp16
+HL2_RELEASE_OPT ?= $(CPUOPTIMIZATIONS)
+else
 CPUOPTIMIZATIONS=-Os
+endif
 
 #FTESurf Patch 324: DO NOT REMOVE THIS, AND DO NOT ASSUME IT IS A MICRO-OPTIMISATION.
 #

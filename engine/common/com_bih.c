@@ -13,6 +13,31 @@ void BIH_ThreadState(void *state) { bih_ts = state ? state : &bih_main_ts; }
 #ifndef _WIN32
 #include <unistd.h>
 #endif
+#ifdef __linux__
+#include <sys/syscall.h>
+#include <sys/resource.h>
+#endif
+/*FTESurf Patch 2778: a dedicated server too, on the cores it may use (a lobby is moved between them as it runs). Its helpers
+  give way: the other lobbies' players are on the same cores.*/
+static int COM_ServerCores(void)
+{
+#ifdef __linux__
+	unsigned long mask[16];
+	int n = 0, i, len = syscall(SYS_sched_getaffinity, 0, sizeof(mask), mask);
+	for (i = 0; i < len/(int)sizeof(mask[0]); i++)
+		n += __builtin_popcountl(mask[i]);
+	return bound(1, n, PARALLEL_MAX);
+#else
+	return PARALLEL_MAX;
+#endif
+}
+static void COM_HelperThread(void)
+{
+#ifdef __linux__
+	if (isDedicated)
+		setpriority(PRIO_PROCESS, syscall(SYS_gettid), 5);
+#endif
+}
 typedef struct
 {
 	void (QDECL *func)(void *ctx, int worker, int idx);
@@ -34,6 +59,7 @@ static int COM_ParallelWorker(void *arg)
 	parallelfor_t *job = w->job;
 	bih_tstate_t ts = job->flags;
 	int i;
+	COM_HelperThread();
 	BIH_ThreadState(&ts);
 	parallel_inside = true;
 	while ((i = FTE_Atomic32_Inc(&job->next) - 1) < job->count)
@@ -54,7 +80,9 @@ static int COM_ParallelThreads(void)
 #endif
 		cores = bound(1, n, PARALLEL_MAX);
 	}
-	return (isDedicated || parallel_inside) ? 1 : cores;
+	if (parallel_inside)
+		return 1;
+	return isDedicated ? min(cores, COM_ServerCores()) : cores;
 }
 void QDECL COM_ParallelFor(void (QDECL *func)(void *ctx, int worker, int idx), void *ctx, int count)
 {
@@ -95,6 +123,7 @@ typedef struct
 static int COM_AsyncThread(void *arg)
 {
 	asyncjob_t *job = arg;
+	COM_HelperThread();
 	job->func(job->ctx);
 	return 0;
 }

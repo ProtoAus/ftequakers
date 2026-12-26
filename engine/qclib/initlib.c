@@ -1870,7 +1870,8 @@ static string_t PDECL PR_AllocTempStringLen			(pubprogfuncs_t *ppf, char **str, 
 	return (string_t)((unsigned int)i | STRING_TEMP);
 }
 //FTESurf Patch 1446: the collector's main-thread phases, for r_spikes (every VM; cl_screen.c reads and zeroes)
-double pr_gc_mainus;
+double pr_gc_mainus, pr_gc_worstus;	//FTESurf Patch 2771: the dearest start, and what the last one read (sv_perfdump)
+size_t pr_gc_scanned;
 unsigned int pr_gc_starts, pr_gc_dones;
 size_t pr_gc_bytes;
 #ifdef THREADEDGC
@@ -2282,7 +2283,11 @@ void PR_RunGC (progfuncs_t *progfuncs)
 			COM_InsertWork(WG_LOADER, PR_QCGC_Thread, gc, NULL, 0, 0);
 			if (externs->gcstats)
 				externs->gcstats->collecting = true;	//FTESurf P2080: until PR_QCGC_Finish
-			pr_gc_mainus += (Sys_DoubleTime() - gc_t0) * 1e6;
+			gc_t0 = (Sys_DoubleTime() - gc_t0) * 1e6;
+			pr_gc_mainus += gc_t0;
+			if (pr_gc_worstus < gc_t0)
+				pr_gc_worstus = gc_t0;
+			pr_gc_scanned = memsize;
 			pr_gc_starts++;
 			pr_gc_bytes = padded + (tabled ? 0 : sizeof(*gc->tempstrings)*gc->maxtemps);
 #ifdef QCGC_WATCHABLE
@@ -2826,6 +2831,8 @@ static void PDECL PR_Shutdown(pubprogfuncs_t *ppf)
 		f(inst->inst.field);
 	if (inst->inst.fieldhash)
 		f(inst->inst.fieldhash);	//FTESurf Patch 2720
+	if (inst->inst.fieldofs)
+		f(inst->inst.fieldofs);	//FTESurf Patch 2776
 	if (inst->inst.shares)
 		f(inst->inst.shares);	//free memory
 	f(inst);

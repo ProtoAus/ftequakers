@@ -2664,6 +2664,23 @@ void World_Physics_Frame(world_t *w)
 	//
 	for (i=0 ; i<w->num_edicts ; i++)
 	{
+#ifdef HAVE_SERVER
+		ED_PREFETCH_EDICT(w->progs, i, w->num_edicts);
+		if (i+4 < w->num_edicts)
+		{
+			wedict_t *next = (wedict_t*)EDICT_NUM_PB(w->progs, i+4);
+			if (next->v)
+			{
+				ED_PREFETCH_FIELD(next->v->movetype);
+				ED_PREFETCH_FIELD(next->v->nextthink);
+				ED_PREFETCH_FIELD(next->v->lastruntime);
+				ED_PREFETCH_FIELD(next->xv->customphysics);
+#ifdef HEXEN2
+				ED_PREFETCH_FIELD(next->xv->movechain);
+#endif
+			}
+		}
+#endif
 		ent = (wedict_t*)EDICT_NUM_PB(w->progs, i);
 		if (ED_ISFREE(ent))
 			continue;
@@ -2887,6 +2904,14 @@ qboolean SV_Physics (void)
 		if (!host_frametime)
 			continue;
 
+		if (!moved && (sv.spawned_client_slots || sv.spawned_observer_slots))
+		{	//FTESurf Patch 2771
+			double late = sv.time - sv.world.physicstime - mintic;
+			sv_perf.late += late;
+			sv_perf.latemax = max(sv_perf.latemax, late);
+			sv_perf.late2 += late > 0.002;
+			sv_perf.lateticks++;
+		}
 		moved = true;
 
 #ifdef HLSERVER

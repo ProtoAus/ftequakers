@@ -168,6 +168,7 @@ typedef struct prinst_s
 	unsigned int numfields;
 	fdef_t *field;	//biggest size
 	struct namehash_s *fieldhash;	//FTESurf Patch 2720: brought up to numfields by the next ED_FindField
+	struct fieldofs_s *fieldofs;	//FTESurf Patch 2776: by progs offset, the first field[] there and the first that covers it
 
 	int reorganisefields;
 
@@ -220,7 +221,7 @@ typedef struct prinst_s
 	struct edictrun_s **edicttable;
 
 	//FTESurf Patch 763: memnostrings' blocks, [start, end) hunk offsets sorted by start; the GC skips them
-#define NOSTR_MAX 128
+#define NOSTR_MAX 256	//FTESurf Patch 2774: was 128; a full lobby has a few a player
 	unsigned int numnostr;
 	unsigned int nostr_start[NOSTR_MAX];
 	unsigned int nostr_end[NOSTR_MAX];
@@ -439,6 +440,7 @@ typedef struct progstate_s
 	//FTESurf Patch 2720: names to definitions, made once the load has settled the names. NULL: look through them all.
 	struct namehash_s *globalhash;	//globaldefs32 only
 	struct namehash_s *functionhash;
+	struct namehash_s *fielddefhash;	//FTESurf Patch 2776: fielddefs32, made by the first QC_AddSharedFieldVar
 
 #ifdef QCJIT
 	struct jitstate *jit;
@@ -599,6 +601,15 @@ typedef struct namehash_s
 } namehash_t;
 void ED_HashProgsNames (progfuncs_t *progfuncs, progstate_t *ps);
 void ED_ForgetFieldNames (progfuncs_t *progfuncs);
+//FTESurf Patch 2776
+unsigned int ED_FieldNamed (progfuncs_t *progfuncs, const char *name, unsigned int after);
+unsigned int ED_FieldDefNamed32 (progfuncs_t *progfuncs, const char *strings, const char *name);
+typedef struct fieldofs_s
+{
+	unsigned int count;		//field[]s in it
+	unsigned int max;		//offsets there is room for
+	struct {unsigned int own, cover;} at[1];	//field[] index+1; cover: a vector's two later offsets count too
+} fieldofs_t;
 ddef32_t *ED_FindTypeGlobalFromProgs32 (progfuncs_t *progfuncs, progstate_t *ps, const char *name, int type);
 ddef16_t *ED_FindGlobalFromProgs16 (progfuncs_t *progfuncs, progstate_t *ps, const char *name);
 ddef32_t *ED_FindGlobalFromProgs32 (progfuncs_t *progfuncs, progstate_t *ps, const char *name);
