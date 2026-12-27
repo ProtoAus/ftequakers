@@ -2,9 +2,11 @@
 #define attribute in
 #define varying out
 
+// P2931: a surface's passes come from different programs and test for equal depth: a compiler may not round
+// their positions apart. OpenGL adds this to every program (gl_vidcommon.c).
 out gl_PerVertex
 {
-  vec4 gl_Position;
+  invariant vec4 gl_Position;
 };
 
 #else
@@ -57,7 +59,10 @@ layout(std140, binding=0) uniform entityblock
 	vec4 snow_style; // sparkle, glint, streak time and maximum pixels
 	vec4 snow_motion; // eye velocity, pixel size
 	vec4 snow_spin; // turn rate, view height in pixels
+#else
+	vec4 snow_pad[3]; // the C struct always has them
 #endif
+	vec4 w_mapsettings; // P2929: the map's cheap water start and end, bloom scale: a constant made each such map reload every shader
 };
 #define W_USER
 #define e_lmscale (e_lmscales[0])

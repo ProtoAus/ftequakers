@@ -743,6 +743,7 @@ typedef struct
 	vec4_t e_taaparams;
 	vec4_t e_taasize;	// xy: the scene's size in pixels (GL's e_sourcesize)
 	vec4_t snow_style, snow_motion, snow_spin;	// Appended so older shader offsets stay fixed.
+	vec4_t w_mapsettings;	// FTESurf Patch 2929: r_cheapwaterstart, r_cheapwaterend, r_bloom_mapscale
 } vkcbuf_entity_t;
 
 /*FTESurf Patch 2203: r_taa's uniforms (vk_init.c VK_TAA_Pass), copied into the entity block only while its pass draws;
@@ -902,6 +903,7 @@ cvar_t vk_source_sun_world_chunks = CVARFD("vk_source_sun_world_chunks", "-1", C
 	"Light-culled Source BSP shadows: -1 automatic (all cascades for Vulkan full effects); 0 camera only; 1 old near cell; 2 all cascades without clamp; 3 all, depth clamp if supported.");
 cvar_t vk_source_prop_shadows = CVARD("vk_source_prop_shadows", "-1", "Source shadow_control: visible rigid props cast on lightmapped world surfaces. -1: with vk_source_effects; 0: off; 1: on with r_shadows 2.");
 cvar_t vk_source_live_sun = CVARD("vk_source_live_sun", "-1", "Strata sun cascades (split lightmaps or sky floor) on eligible opaque world surfaces. -1: with vk_source_effects; 0: off; 1: on with r_shadows 2.");
+cvar_t vk_source_sun_doorways = CVARD("vk_source_sun_doorways", "1", "How many of the doorways and portals in view have live sun shadows of their own behind them, 1 to 3. The others are lit as the player's surroundings are, which is right for one that leads close by. Each more costs frame time.");	//FTESurf Patch 2934
 
 static qboolean VKBE_SourceEffectEnabled(const cvar_t *mode)
 {
@@ -917,13 +919,17 @@ struct vk_source_sun_atlas
 	VkDeviceMemory memory;
 	vk_image_t image;
 	image_t texture;
+	double used;	//FTESurf Patch 2934
+	VkDeviceSize bytes;	//FTESurf Patch 2927
 };
+static VkDeviceSize vk_sun_bytes;	//FTESurf Patch 2927: the video memory of every sun map there is
 
 struct vk_source_sun_view
 {
 	program_t *program;
 	texid_t atlas;
 	VkDescriptorBufferInfo uniform;
+	vec3_t eye;	//FTESurf Patch 2934
 };
 
 static struct vk_source_sun_view *vk_source_sun_view;
@@ -1720,8 +1726,7 @@ static struct dynbuffer *VKBE_AllocNewStreamingBuffer(struct dynbuffer **link, e
 			vkGetBufferMemoryRequirements(vk.device, n->devicebuf, &mem_reqs);
 			n->align = mem_reqs.alignment-1;
 			memAllocInfo.allocationSize = mem_reqs.size;
-			memAllocInfo.memoryTypeIndex = vk_find_memory_require(mem_reqs.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-			VKBE_CheckStreamingResult(vkAllocateMemory(vk.device, &memAllocInfo, vkallocationcb, &n->devicememory),
+			VKBE_CheckStreamingResult(VK_AllocateGpuMemory(mem_reqs.memoryTypeBits, &memAllocInfo, &n->devicememory),	//P2927
 				"allocate device memory", type, memAllocInfo.allocationSize);
 			DebugSetName(VK_OBJECT_TYPE_DEVICE_MEMORY, (uint64_t)n->devicememory, "DB_AUTOSTAGING");
 			VKBE_CheckStreamingResult(vkBindBufferMemory(vk.device, n->devicebuf, n->devicememory, 0),
@@ -1794,6 +1799,8 @@ static struct dynbuffer *VKBE_AllocNewStreamingBuffer(struct dynbuffer **link, e
 				result = vkAllocateMemory(vk.device, &memAllocInfo, vkallocationcb, &n->stagingmemory);
 			}
 		}
+		if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY && dynbuf_info[type].nomap)
+			result = VK_AllocateGpuMemory(mem_reqs.memoryTypeBits, &memAllocInfo, &n->stagingmemory);	//P2927
 		VKBE_CheckStreamingResult(result, "allocate streaming memory", type, memAllocInfo.allocationSize);
 		DebugSetName(VK_OBJECT_TYPE_DEVICE_MEMORY, (uint64_t)n->stagingmemory, dynbuf_info[type].name);
 		VKBE_CheckStreamingResult(vkBindBufferMemory(vk.device, n->stagingbuf, n->stagingmemory, 0),
@@ -1979,11 +1986,6 @@ void VKBE_Set2D(qboolean twodee)
 }
 
 #ifdef VK_KHR_acceleration_structure
-static void VKBE_DestroyTLAS(void *ctx)
-{
-	VkAccelerationStructureKHR *tlas = ctx;
-	vkDestroyAccelerationStructureKHR(vk.device, *tlas, vkallocationcb);
-}
 static VkDeviceAddress VKBE_GetBufferDeviceAddress(VkBuffer buf)
 {
 	VkBufferDeviceAddressInfo info = {VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, NULL, buf};
@@ -1994,316 +1996,135 @@ static VkDeviceAddress VKBE_GetBufferDeviceAddress(VkBuffer buf)
 #include "vk_material_rays.h"
 #endif
 
-struct blasgeom_s
+#ifdef VK_KHR_ray_query
+/*FTESurf Patch 2935: r_shadow_raytrace's world. It was built again every frame, in the screen's commands, which are
+  submitted after the scene's that ask it, and its barrier did not name the fragment shader. Built once a map now, and
+  asked from the next frame on, as vk_material_rays.h.*/
+static struct
 {
-	VkBuffer vertbuf;
-	VkBuffer idxbuf;
-	VkDeviceSize vertoffset;
-	VkDeviceSize idxoffset;
-	size_t numverts;
-	size_t numtris;
-};
-static qboolean VKBE_GenerateAccelerationMesh_BSP(model_t *mod, struct blasgeom_s *geom)
-{
-	unsigned int sno;
-	msurface_t *surf;
-	mesh_t *mesh;
-	unsigned int numverts;
-	unsigned int numindexes,i;
-	unsigned int *ptr_elements;
-	vec3_t *ptr_verts;
+	vmrscene_t scene;
+	model_t *world;
+	quint64_t serial;
+	unsigned int batchgen;
+} vk_shadowworld;
 
-	numverts = 0;
-	numindexes = 0;
+//The world's triangles, three points each. Without points only counts.
+static size_t VKBE_ShadowWorldTriangles(const model_t *mod, vec3_t *out)
+{
+	size_t n = 0;
+	int sno, i, k;
 	for (sno = 0; sno < mod->nummodelsurfaces; sno++)
 	{
-		surf = &mod->surfaces[sno+mod->firstmodelsurface];
+		const msurface_t *surf = &mod->surfaces[sno+mod->firstmodelsurface];
 		if (surf->flags & (SURF_DRAWSKY|SURF_DRAWTURB))
 			continue;
-
 		if (surf->mesh)
 		{
-			mesh = surf->mesh;
-			numverts += mesh->numvertexes;
-			numindexes += mesh->numindexes;
+			const mesh_t *mesh = surf->mesh;
+			if (!mesh->xyz_array || !mesh->indexes)
+				continue;
+			for (i = 0; i+2 < mesh->numindexes; i+=3, n++)
+				for (k = 0; out && k < 3; k++)
+					VectorCopy(mesh->xyz_array[mesh->indexes[i+k]], out[n*3+k]);
 		}
-		else if (surf->numedges > 2)
-		{
-			numverts += surf->numedges;
-			numindexes += (surf->numedges-2) * 3;
-		}
+		else if (mod->surfedges && mod->edges)
+			for (i = 2; i < surf->numedges; i++, n++)
+				for (k = 0; out && k < 3; k++)
+				{
+					const int lindex = mod->surfedges[surf->firstedge + (k ? i-2+k : 0)];
+					VectorCopy(mod->vertexes[mod->edges[abs(lindex)].v[lindex <= 0]].position, out[n*3+k]);
+				}
 	}
-	if (!numindexes)
+	return n;
+}
+
+static qboolean VKBE_BuildShadowWorld(const model_t *mod)
+{
+	VkCommandBuffer cmd = vk.rendertarg->cbuf;
+	vmrscene_t *s = &vk_shadowworld.scene;
+	vmrbuild_t bottom = {0}, top = {0};
+	VkAccelerationStructureDeviceAddressInfoKHR address = {VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR};
+	VkAccelerationStructureInstanceKHR *instance;
+	VkAccelerationStructureGeometryTrianglesDataKHR *tri = &bottom.geom.geometry.triangles;
+	VkAccelerationStructureGeometryInstancesDataKHR *instances = &top.geom.geometry.instances;
+	vmrbuffer_t upload = {0}, scratch = {0};
+	const VkDeviceSize mask = max(vk.rayscratchalign, 1)-1;
+	VkDeviceSize bytes;
+	void *mapped;
+	int i;
+	const size_t n = VKBE_ShadowWorldTriangles(mod, NULL);
+	if (!n || n > (256u<<20)/(3*sizeof(vec3_t)))
 		return false;
+	bytes = sizeof(*instance) + n*3*sizeof(vec3_t);
+	if (!VMR_Buffer(&upload, bytes, VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT|VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR, true) ||
+		(upload.address & 15) || vkMapMemory(vk.device, upload.memory, 0, bytes, 0, &mapped) != VK_SUCCESS)
+		goto fail;
+	instance = mapped;
+	memset(instance, 0, sizeof(*instance));
+	VKBE_ShadowWorldTriangles(mod, (vec3_t*)(instance+1));
 
-geom->idxoffset = geom->vertoffset = 0;
-	ptr_elements = VKBE_AllocateStreamingSpace(DB_ACCELERATIONMESHDATA, sizeof(*ptr_elements)*numindexes, &geom->idxbuf, &geom->idxoffset);
-	ptr_verts = VKBE_AllocateStreamingSpace(DB_ACCELERATIONMESHDATA, sizeof(*ptr_verts)*numverts, &geom->vertbuf, &geom->vertoffset);
-
-	numverts = 0;
-	numindexes = 0;
-
-	for (sno = 0; sno < mod->nummodelsurfaces; sno++)
-	{
-		surf = &mod->surfaces[sno+mod->firstmodelsurface];
-		if (surf->flags & (SURF_DRAWSKY|SURF_DRAWTURB))
-			continue;
-
-		if (surf->mesh)
-		{
-			mesh = surf->mesh;
-			for (i = 0; i < mesh->numvertexes; i++)
-				VectorCopy(mesh->xyz_array[i], ptr_verts[numverts+i]);
-			for (i = 0; i < mesh->numindexes; i+=3)
-			{
-				//flip the triangles as we go
-				ptr_elements[numindexes+i+0] = numverts+mesh->indexes[i+2];
-				ptr_elements[numindexes+i+1] = numverts+mesh->indexes[i+1];
-				ptr_elements[numindexes+i+2] = numverts+mesh->indexes[i+0];
-			}
-			numverts += mesh->numvertexes;
-			numindexes += i;
-		}
-		else if (surf->numedges > 2)
-		{
-			float *vec;
-			medge_t *edge;
-			int lindex;
-			for (i = 0; i < surf->numedges; i++)
-			{
-				lindex = mod->surfedges[surf->firstedge + i];
-
-				if (lindex > 0)
-				{
-					edge = &mod->edges[lindex];
-					vec = mod->vertexes[edge->v[0]].position;
-				}
-				else
-				{
-					edge = &mod->edges[-lindex];
-					vec = mod->vertexes[edge->v[1]].position;
-				}
-
-				VectorCopy(vec, ptr_verts[numverts+i]);
-			}
-			for (i = 2; i < surf->numedges; i++)
-			{
-				//quake is backwards, not ode
-				ptr_elements[numindexes++] = numverts+i;
-				ptr_elements[numindexes++] = numverts+i-1;
-				ptr_elements[numindexes++] = numverts;
-			}
-			numverts += surf->numedges;
-		}
-	}
-
-	geom->numverts = numverts;
-	geom->numtris = numindexes/3;
+	bottom.geom.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
+	tri->sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR;
+	tri->vertexFormat = VK_FORMAT_R32G32B32_SFLOAT;
+	tri->vertexData.deviceAddress = upload.address+sizeof(*instance);
+	tri->vertexStride = sizeof(vec3_t);
+	tri->maxVertex = n*3-1;
+	tri->indexType = VK_INDEX_TYPE_NONE_KHR;
+	if (!VMR_Prepare(&bottom, VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR, n, &s->bottom, &s->blas))
+		goto fail;
+	address.accelerationStructure = s->blas;
+	instance->accelerationStructureReference = vkGetAccelerationStructureDeviceAddressKHR(vk.device, &address);
+	instance->mask = 0x01;
+	instance->flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
+	for (i = 0; i < 3; i++)
+		instance->transform.matrix[i][i] = 1;
+	top.geom.geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR;
+	instances->sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR;
+	instances->data.deviceAddress = upload.address;
+	if (!VMR_Prepare(&top, VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR, 1, &s->top, &s->tlas) ||
+		!VMR_Buffer(&scratch, max(bottom.sizes.buildScratchSize,top.sizes.buildScratchSize)+mask, VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT|VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, false))
+		goto fail;
+	vkUnmapMemory(vk.device, upload.memory);
+	VMR_Record(cmd, &bottom, (scratch.address+mask)&~mask, false);
+	VMR_Record(cmd, &top, (scratch.address+mask)&~mask, true);
+	VK_AtFrameEnd(VMR_FreeBuffer, &scratch, sizeof(scratch));
+	VK_AtFrameEnd(VMR_FreeBuffer, &upload, sizeof(upload));
+	Con_DPrintf("Vulkan ray traced shadows: built %u triangles, %.1f MiB\n", (unsigned int)n,
+		(top.sizes.accelerationStructureSize+bottom.sizes.accelerationStructureSize)/1048576.0);
 	return true;
+fail:
+	VMR_FreeBuffer(&scratch);
+	VMR_FreeBuffer(&upload);
+	VMR_Destroy(s);
+	memset(s, 0, sizeof(*s));
+	return false;
 }
-static VkAccelerationStructureKHR VKBE_GenerateBLAS(model_t *mod)
+
+//Before the frame's first render pass.
+static void VKBE_ShadowWorldFrame(void)
 {
-	struct blasgeom_s geom = {VK_NULL_HANDLE,VK_NULL_HANDLE,0,0};
-	VkAccelerationStructureCreateInfoKHR asci = {VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR};
-	VkAccelerationStructureBuildGeometryInfoKHR asbgi = {VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR};
-	uint32_t maxPrimitiveCounts[1] = {0};
-	VkAccelerationStructureGeometryKHR asg[1];
-	VkAccelerationStructureBuildRangeInfoKHR asbri[1];
-	VkAccelerationStructureBuildRangeInfoKHR const *const asbrip = {asbri};
-
-	VkAccelerationStructureBuildSizesInfoKHR asbsi = {VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR};
-
-	VkBuffer transformbuf, scratchbuf;
-	VkDeviceSize transformoffset = 0;
-
-	//this is stupid. oh well.
-	VkTransformMatrixKHR *transform;
-	transform = VKBE_AllocateStreamingSpace(DB_ACCELERATIONINSTANCE, sizeof(*transform), &transformbuf, &transformoffset);
-	Vector4Set(transform->matrix[0], 1,0,0,0);
-	Vector4Set(transform->matrix[1], 0,1,0,0);
-	Vector4Set(transform->matrix[2], 0,0,1,0);
-
-	//FIXME: use of VKBE_AllocateStreamingSpace on the geomdata, transform, and blas storage itself mean we can only use this for a single frame, regenerating each time. which is wasteful for a blas that contains the entire worldmodel.
-	VKBE_GenerateAccelerationMesh_BSP(mod, &geom);
-
-	asg[0].sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR;
-	asg[0].pNext = NULL;
-	asg[0].flags = VK_GEOMETRY_OPAQUE_BIT_KHR;
-	asg[0].geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
-	asg[0].geometry.triangles.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR;
-	asg[0].geometry.triangles.pNext = NULL;
-	asg[0].geometry.triangles.vertexFormat = VK_FORMAT_R32G32B32_SFLOAT;
-	asg[0].geometry.triangles.vertexData.deviceAddress = VKBE_GetBufferDeviceAddress(geom.vertbuf);
-	asg[0].geometry.triangles.vertexStride = sizeof(vec3_t);
-	asg[0].geometry.triangles.maxVertex = geom.numverts;
-	asg[0].geometry.triangles.indexType = VK_INDEX_TYPE_UINT32;
-	asg[0].geometry.triangles.indexData.deviceAddress = VKBE_GetBufferDeviceAddress(geom.idxbuf);
-	asg[0].geometry.triangles.transformData.deviceAddress = VKBE_GetBufferDeviceAddress(transformbuf);
-
-	asbri[0].firstVertex = geom.vertoffset/sizeof(vec3_t);
-	asbri[0].primitiveCount = maxPrimitiveCounts[0] = geom.numtris;
-	asbri[0].primitiveOffset = geom.idxoffset;
-	asbri[0].transformOffset = transformoffset;
-
-	asci.createFlags = 0;
-	asci.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
-	asci.deviceAddress = 0;	//no overriding here.
-
-	asbgi.type = asci.type;
-	asbgi.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR /* | VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR*/;
-	asbgi.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
-	asbgi.srcAccelerationStructure = VK_NULL_HANDLE; //ignored here
-	asbgi.dstAccelerationStructure = VK_NULL_HANDLE; //filled in later
-	asbgi.geometryCount = countof(asg);
-	asbgi.pGeometries = asg;
-	asbgi.ppGeometries = NULL;	//too much indirection! oh noes!
-
-	VKBE_FlushDynamicBuffers();
-
-	vkGetAccelerationStructureBuildSizesKHR(vk.device, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &asbgi, maxPrimitiveCounts, &asbsi);
-	VKBE_AllocateStreamingSpace(DB_ACCELERATIONSTRUCT, asci.size = asbsi.accelerationStructureSize, &asci.buffer, &asci.offset);
-	VKBE_AllocateStreamingSpace(DB_ACCELERATIONSCRATCH, asbsi.buildScratchSize, &scratchbuf, NULL);
-	asbgi.scratchData.deviceAddress = VKBE_GetBufferDeviceAddress(scratchbuf);
-
-	vkCreateAccelerationStructureKHR(vk.device, &asci, vkallocationcb, &asbgi.dstAccelerationStructure);
-	DebugSetName(VK_OBJECT_TYPE_ACCELERATION_STRUCTURE_KHR, (uint64_t)asbgi.dstAccelerationStructure, "ShadowBLAS");
-	vkCmdBuildAccelerationStructuresKHR(vk.rendertarg->cbuf, 1, &asbgi, &asbrip);
-
+	extern cvar_t r_shadow_raytrace;
+	model_t *world = vk.khr_ray_query && r_shadow_raytrace.ival ? r_worldentity.model : NULL;
+	shaderstate.tlas = VK_NULL_HANDLE;
+	if (vk_shadowworld.world && (vk_shadowworld.world != world || vk_shadowworld.serial != r_map_serial || vk_shadowworld.batchgen != r_batchgeneration))
 	{
-		VkMemoryBarrier membarrier	= {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-		membarrier.srcAccessMask	= VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
-		membarrier.dstAccessMask	= VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR;
-		vkCmdPipelineBarrier(vk.rendertarg->cbuf, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, 0, 1, &membarrier, 0, NULL, 0, NULL);
+		if (vk_shadowworld.scene.tlas)
+			VK_AtFrameEnd(VMR_Destroy, &vk_shadowworld.scene, sizeof(vk_shadowworld.scene));
+		memset(&vk_shadowworld, 0, sizeof(vk_shadowworld));
 	}
-	return asbgi.dstAccelerationStructure;
+	if (vk_shadowworld.world)
+		shaderstate.tlas = vk_shadowworld.scene.tlas;	//none: it could not be built
+	else if (world && shaderstate.needtlas && world->loadstate == MLS_LOADED && world->surfaces && world->nummodelsurfaces)
+	{
+		vk_shadowworld.world = world;
+		vk_shadowworld.serial = r_map_serial;
+		vk_shadowworld.batchgen = r_batchgeneration;
+		if (!VKBE_BuildShadowWorld(world))
+			Con_Printf(CON_WARNING "Vulkan ray traced shadows: no usable world\n");
+	}
+	shaderstate.needtlas = false;
 }
-static VkAccelerationStructureKHR VKBE_GenerateTLAS(void)
-{
-	VkAccelerationStructureKHR blas = VKBE_GenerateBLAS(r_worldentity.model);
-	VkAccelerationStructureDeviceAddressInfoKHR blasinfo = {VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR, NULL, blas};
-	VkAccelerationStructureCreateInfoKHR asci = {VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR};
-	VkAccelerationStructureBuildGeometryInfoKHR asbgi = {VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR};
-	uint32_t maxPrimitiveCounts[1] = {0};
-	VkAccelerationStructureGeometryKHR asg[1];
-	VkAccelerationStructureBuildRangeInfoKHR asbri[1];
-	VkAccelerationStructureBuildRangeInfoKHR const *const asbrip = {asbri};
-
-	VkAccelerationStructureBuildSizesInfoKHR asbsi = {VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR};
-
-	VkBuffer instancesbuf, scratchbuf;
-	VkDeviceSize instancesofs = 0;
-	size_t numinstances = 1;
-	VkAccelerationStructureInstanceKHR *instances = VKBE_AllocateStreamingSpace(DB_ACCELERATIONINSTANCE, sizeof(*instances)*numinstances, &instancesbuf, &instancesofs);
-
-#if 0
-	batch_t **worldbatches = r_worldentity.model->batches; //FIXME
-	batch_t *batch;
-	int i, id = 0;
-	for (i = 0; i < SHADER_SORT_COUNT; i++)
-	{
-		if (worldbatches)
-		{
-			for (batch = worldbatches[i]; batch; batch = batch->next)
-			{
-				if (batch->meshes == batch->firstmesh)
-					continue;	//nothing to do...
-
-				if (batch->buildmeshes)
-					batch->buildmeshes(batch);
-
-				{
-					shader_t *shader = batch->shader;
-					unsigned int bf;
-					unsigned int nummeshes = batch->meshes - batch->firstmesh;
-					if (!nummeshes)
-						continue;
-
-					//ubo[id].stuff = ...;
-
-					VectorCopy(batch->ent->axis[0], instances->transform.matrix[0]);	instances->transform.matrix[0][3] = batch->ent->origin[0];
-					VectorCopy(batch->ent->axis[1], instances->transform.matrix[1]);	instances->transform.matrix[1][3] = batch->ent->origin[1];
-					VectorCopy(batch->ent->axis[2], instances->transform.matrix[2]);	instances->transform.matrix[2][3] = batch->ent->origin[2];
-					instances->instanceCustomIndex = id++;	//extra info
-					if (batch->shader->flags & SHADER_SKY)
-						instances->mask = 0x2;
-					else if (batch->shader->sort > SHADER_SORT_OPAQUE)
-						instances->mask = 0x4;
-					else
-						instances->mask = 0x1;
-					instances->instanceShaderBindingTableRecordOffset = shader->id;	//material id
-					if (shader->flags & SHADER_CULL_FRONT)
-						instances->flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FRONT_COUNTERCLOCKWISE_BIT_KHR;
-					else if (shader->flags & SHADER_CULL_BACK)
-						instances->flags = 0;
-					else
-						instances->flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
-					instances->accelerationStructureReference = batch->blas;	//no half measures
-				}
-			}
-		}
-		//and non-world too... may require temporary blas for lerping/skeletal models.
-	}
-#else
-	Vector4Set(instances->transform.matrix[0], 1,0,0,0);
-	Vector4Set(instances->transform.matrix[1], 0,1,0,0);
-	Vector4Set(instances->transform.matrix[2], 0,0,1,0);
-	instances->instanceCustomIndex = 0; //index into our ssbo... if we had one...
-	instances->mask = 0x01;
-	instances->instanceShaderBindingTableRecordOffset = 0;	//FIXME: alphamasked stuff needs a texture somehow
-	instances->flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR; //FIXME: optimise
-	instances->accelerationStructureReference = vkGetAccelerationStructureDeviceAddressKHR(vk.device, &blasinfo);
 #endif
-	asg[0].sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR;
-	asg[0].pNext = NULL;
-	asg[0].flags = VK_GEOMETRY_OPAQUE_BIT_KHR;
-	asg[0].geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR;
-	asg[0].geometry.instances.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR;
-	asg[0].geometry.instances.pNext = NULL;
-	asg[0].geometry.instances.arrayOfPointers = false;
-	asg[0].geometry.instances.data.deviceAddress = VKBE_GetBufferDeviceAddress(instancesbuf);
-
-	asbri[0].firstVertex = 0;
-	asbri[0].primitiveCount = maxPrimitiveCounts[0] = numinstances;
-	asbri[0].primitiveOffset = instancesofs;
-	asbri[0].transformOffset = 0;
-
-	asci.createFlags = 0;
-	asci.type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
-	asci.deviceAddress = 0;	//no overriding here.
-
-	asbgi.type = asci.type;
-	asbgi.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR /* | VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR*/;
-	asbgi.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
-	asbgi.srcAccelerationStructure = VK_NULL_HANDLE; //ignored here
-	asbgi.dstAccelerationStructure = VK_NULL_HANDLE; //filled in later
-	asbgi.geometryCount = countof(asg);
-	asbgi.pGeometries = asg;
-	asbgi.ppGeometries = NULL;	//too much indirection! oh noes!
-
-	VKBE_FlushDynamicBuffers();
-	vkGetAccelerationStructureBuildSizesKHR(vk.device, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &asbgi, maxPrimitiveCounts, &asbsi);
-	VKBE_AllocateStreamingSpace(DB_ACCELERATIONSTRUCT, asci.size = asbsi.accelerationStructureSize, &asci.buffer, &asci.offset);
-	VKBE_AllocateStreamingSpace(DB_ACCELERATIONSCRATCH, asbsi.buildScratchSize, &scratchbuf, NULL);
-	asbgi.scratchData.deviceAddress = VKBE_GetBufferDeviceAddress(scratchbuf);
-
-	vkCreateAccelerationStructureKHR(vk.device, &asci, vkallocationcb, &asbgi.dstAccelerationStructure);
-	DebugSetName(VK_OBJECT_TYPE_ACCELERATION_STRUCTURE_KHR, (uint64_t)asbgi.dstAccelerationStructure, "ShadowTLAS");
-	vkCmdBuildAccelerationStructuresKHR(vk.rendertarg->cbuf, 1, &asbgi, &asbrip);
-	VK_AtFrameEnd(VKBE_DestroyTLAS, &asbgi.dstAccelerationStructure, sizeof(asbgi.dstAccelerationStructure));	//clean up the tlas, each frame gets a new one.
-	VK_AtFrameEnd(VKBE_DestroyTLAS, &blas, sizeof(blas));	//clean up the tlas, each frame gets a new one.
-
-	{
-		VkMemoryBarrier membarrier	= {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-		membarrier.srcAccessMask	= VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
-		membarrier.dstAccessMask	= VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR;
-		vkCmdPipelineBarrier(vk.rendertarg->cbuf, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, 0, 1, &membarrier, 0, NULL, 0, NULL);
-	}
-	//FIXME: use a compute cbuf, add a fence to block the rtlight queries until this BVH is done.
-	//vkResetEvent
-	//vkCmdSetEvent
-	//vkCmdPipelineBarrier
-	return asbgi.dstAccelerationStructure;
-}
 #endif
 
 //called at the start of each frame
@@ -2331,16 +2152,21 @@ void VKBE_RestartFrame(void)
 		vkResetDescriptorPool(vk.device, vk.descpool->pool, 0);
 		vk.descpool->availsets = vk.descpool->totalsets;
 	}
+#ifdef RTLIGHTS
+	for (i = 2; i < countof(vk.frame->source_sun_atlas); i++)	//FTESurf Patch 2934: the second doorway is long gone
+		if (vk.frame->source_sun_atlas[i] && Sys_DoubleTime() - vk.frame->source_sun_atlas[i]->used > 30)
+		{
+			VKBE_DestroySourceSunAtlas(vk.frame->source_sun_atlas[i]);
+			Z_Free(vk.frame->source_sun_atlas[i]);
+			vk.frame->source_sun_atlas[i] = NULL;
+		}
+#endif
 
 #ifdef VK_KHR_acceleration_structure
 #ifdef VK_KHR_ray_query
 	VMR_Frame();
+	VKBE_ShadowWorldFrame();	//FTESurf Patch 2935
 #endif
-	if (vk.khr_ray_query && r_worldentity.model && shaderstate.needtlas)
-		shaderstate.tlas = VKBE_GenerateTLAS();
-	else
-		shaderstate.tlas = VK_NULL_HANDLE;
-	shaderstate.needtlas = false;
 #endif
 }
 
@@ -2359,10 +2185,11 @@ void VKBE_ShutdownFramePools(struct vkframe *frame)
 	vk_water_history.key.world = NULL;	// swapchain rebuild without full shutdown
 #endif
 #ifdef RTLIGHTS
-	VKBE_DestroySourceSunAtlas(frame->source_sun_atlas[0]);
-	VKBE_DestroySourceSunAtlas(frame->source_sun_atlas[1]);
-	Z_Free(frame->source_sun_atlas[0]);
-	Z_Free(frame->source_sun_atlas[1]);
+	for (i = 0; i < countof(frame->source_sun_atlas); i++)
+	{
+		VKBE_DestroySourceSunAtlas(frame->source_sun_atlas[i]);
+		Z_Free(frame->source_sun_atlas[i]);
+	}
 #endif
 	for (i = 0; i < DB_MAX; i++)
 	{
@@ -2431,6 +2258,8 @@ void VKBE_Shutdown(void)
 	shaderstate.inited = false;
 #ifdef VK_KHR_ray_query
 	VMR_Shutdown();
+	VMR_Destroy(&vk_shadowworld.scene);	//FTESurf Patch 2935
+	memset(&vk_shadowworld, 0, sizeof(vk_shadowworld));
 #endif
 #ifdef RTLIGHTS
 	VK_TerminateShadowMap();
@@ -5417,6 +5246,7 @@ static void VKBE_WarmFinishQueue(qboolean merge)
 #ifdef MULTITHREAD
 	if (merge)
 	{
+		VK_PipelineCacheLock(true);	//FTESurf Patch 2930
 		for (i = 0; i < vkwarm.ncaches; i++)
 		{
 			if (!vkwarm.caches[i])
@@ -5427,6 +5257,7 @@ static void VKBE_WarmFinishQueue(qboolean merge)
 			vkwarm.caches[i] = VK_NULL_HANDLE;
 		}
 		vkwarm.ncaches = 0;
+		VK_PipelineCacheLock(false);
 	}
 #endif
 }
@@ -6028,6 +5859,14 @@ static qboolean VKBE_WarmExpectsSun(void)
 		(VKBE_SourceEffectEnabled(&vk_source_prop_shadows) || VKBE_SourceEffectEnabled(&vk_source_live_sun));
 }
 #endif
+qboolean VKBE_LiveSunPredicted(void)	//FTESurf Patch 2928: Sh_LiveSunPredicted's
+{
+#ifdef RTLIGHTS
+	return VKBE_WarmExpectsSun();
+#else
+	return false;
+#endif
+}
 
 // Like GL prediction, run after shader reload and before leaving the loading card.
 // A compile already under way can exceed the deadline; none starts after it.
@@ -6447,6 +6286,7 @@ void VKBE_SourceWorldMapActive(void)
 	const batch_t *b;
 	// FTESurf Patch 2479: the last map's helpers stop here, behind the loading card, and their caches merge.
 	VKBE_WarmFinish(true);
+	VK_PipelineCacheSave();	//FTESurf Patch 2930
 	VKBE_LateMapActive();	//FTESurf Patch 2815
 	VKBE_StreamSpares();	//FTESurf Patch 2816
 	if (!VKBE_CanWarmWorld(cl.worldmodel))
@@ -8417,47 +8257,41 @@ VkBuffer VKBE_FinishStaging(struct stagingbuf *n, vk_poolmem_t *mem)
 	//sort out its memory
 	{
 		VkMemoryRequirements mem_reqs;
-		uint32_t first;
+		uint32_t types, t;
+		VkResult result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
 		vkGetBufferMemoryRequirements(vk.device, retbuf, &mem_reqs);
 		mem_reqs.memoryTypeBits = VKBE_UploadMemoryTypes(&mem_reqs);
-		first = vk_find_memory_require(mem_reqs.memoryTypeBits, 0);
-		if (!VK_BlockAlloc(VKBLOCK_BUFFER, vk_find_memory_try(mem_reqs.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT), &mem_reqs, mem) &&
-			!VK_AllocatePoolMemory(first, mem_reqs.size, mem_reqs.alignment, mem))
+		mem_reqs.size = max(1,mem_reqs.size);
+		// The upload source is host-visible; this destination is read by the
+		// GPU every draw. On discrete GPUs the first type may be system RAM.
+		// FTESurf Patch 2927: every type it may live in, in blocks each time (a refusal used to leave one of all the types).
+		for (types = mem_reqs.memoryTypeBits; result != VK_SUCCESS && (t = VK_NextGpuMemory(&types)) != ~0u; )
 		{
-			VkMemoryAllocateInfo memAllocInfo = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-			VkMemoryDedicatedAllocateInfoKHR khr_mdai = {VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO_KHR};
-
-			VkResult result;
-
-			// The upload source is host-visible; this destination is read by the
-			// GPU every draw. On discrete GPUs the first type may be system RAM.
-			// Leave optional shared pools alone (also used by tiled images).
-			mem_reqs.size = max(1,mem_reqs.size);
-			memAllocInfo.allocationSize = mem_reqs.size;
-			memAllocInfo.memoryTypeIndex = vk_find_memory_try(mem_reqs.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-			if (memAllocInfo.memoryTypeIndex == ~0u)
-				memAllocInfo.memoryTypeIndex = first;
-			if (vk.khr_dedicated_allocation)
+			if (VK_BlockAlloc(VKBLOCK_BUFFER, t, &mem_reqs, mem) || VK_AllocatePoolMemory(t, mem_reqs.size, mem_reqs.alignment, mem))
+				result = VK_SUCCESS;
+			else
 			{
-				khr_mdai.buffer = retbuf;
-				khr_mdai.pNext = memAllocInfo.pNext;
-				memAllocInfo.pNext = &khr_mdai;
+				VkMemoryAllocateInfo memAllocInfo = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+				VkMemoryDedicatedAllocateInfoKHR khr_mdai = {VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO_KHR};
+				memAllocInfo.allocationSize = mem_reqs.size;
+				if (vk.khr_dedicated_allocation)
+				{
+					khr_mdai.buffer = retbuf;
+					khr_mdai.pNext = memAllocInfo.pNext;
+					memAllocInfo.pNext = &khr_mdai;
+				}
+				mem->pool = NULL;
+				mem->offset = 0;
+				mem->size = mem_reqs.size;
+				mem->target = false;
+				result = VK_AllocateGpuMemory(1u<<t, &memAllocInfo, &mem->memory);
+				if (result == VK_SUCCESS)
+					DebugSetName(VK_OBJECT_TYPE_DEVICE_MEMORY, (uint64_t)mem->memory, "VKBE_FinishStaging");
+				else if (result != VK_ERROR_OUT_OF_DEVICE_MEMORY && result != VK_ERROR_OUT_OF_HOST_MEMORY)
+					break;
 			}
-
-			mem->pool = NULL;
-			mem->offset = 0;
-			mem->size = mem_reqs.size;
-			mem->memory = VK_NULL_HANDLE;
-
-			result = vkAllocateMemory(vk.device, &memAllocInfo, vkallocationcb, &mem->memory);
-			if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY && memAllocInfo.memoryTypeIndex != first)
-			{
-				memAllocInfo.memoryTypeIndex = first;
-				result = vkAllocateMemory(vk.device, &memAllocInfo, vkallocationcb, &mem->memory);
-			}
-			VKBE_CheckUpload(result, "allocate destination");
-			DebugSetName(VK_OBJECT_TYPE_DEVICE_MEMORY, (uint64_t)mem->memory, "VKBE_FinishStaging");
 		}
+		VKBE_CheckUpload(result, "allocate destination");
 		VKBE_CheckUpload(vkBindBufferMemory(vk.device, retbuf, mem->memory, mem->offset), "bind destination");
 	}
 	
@@ -9522,6 +9356,10 @@ static void VKBE_WriteEntity(const entity_t *e, const model_t *mod, const float 
 #endif
 	else
 		Vector4Set(cbe->e_taaparams, 0, 0, 0, 0);
+	{	//FTESurf Patch 2929
+		extern cvar_t r_cheapwaterstart, r_cheapwaterend, r_bloom_mapscale;
+		Vector4Set(cbe->w_mapsettings, r_cheapwaterstart.value, r_cheapwaterend.value, r_bloom_mapscale.value, 0);
+	}
 	Vector4Set(cbe->w_source_sunlm, 0, 0, 0, 1);
 #ifdef RTLIGHTS
 	if (cl.worldmodel && cl.worldmodel->fromgame == fg_new)
@@ -9832,7 +9670,7 @@ void VKBE_RT_Gen(struct vk_rendertarg *targ, vk_image_t *colour, uint32_t width,
 		depth_imginfo.samples = mscolour_imginfo.samples = mscolour_samples;
 		VkAssert(vkCreateImage(vk.device, &mscolour_imginfo, vkallocationcb, &targ->mscolour.image));
 		DebugSetName(VK_OBJECT_TYPE_IMAGE, (uint64_t)targ->mscolour.image, "RT MS Colour");
-		VK_AllocateBindImageMemory(&targ->mscolour, true);
+		VK_AllocateTargetMemory(&targ->mscolour);
 	}
 	depth_imginfo.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;	//vk_init.c VK_SceneDepthKeep copies the scene's, P2490 screen water any
 	VkAssert(vkCreateImage(vk.device, &depth_imginfo, vkallocationcb, &targ->depth.image));
@@ -9844,8 +9682,8 @@ void VKBE_RT_Gen(struct vk_rendertarg *targ, vk_image_t *colour, uint32_t width,
 	if (targ->externalimage)	//an external image is assumed to already have memory bound. don't allocate it elsewhere.
 		memset(&targ->colour.mem, 0, sizeof(targ->colour.mem));
 	else
-		VK_AllocateBindImageMemory(&targ->colour, true);
-	VK_AllocateBindImageMemory(&targ->depth, true);
+		VK_AllocateTargetMemory(&targ->colour);
+	VK_AllocateTargetMemory(&targ->depth);
 
 	{
 		VkImageViewCreateInfo ivci = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
@@ -10023,8 +9861,8 @@ void VKBE_RT_Gen_Cube(struct vk_rendertarg_cube *targ, uint32_t size)
 	VkAssert(vkCreateImage(vk.device, &depth_imginfo, vkallocationcb, &targ->depth.image));
 	DebugSetName(VK_OBJECT_TYPE_IMAGE, (uint64_t)targ->depth.image, "RT Cube Depth");
 
-	VK_AllocateBindImageMemory(&targ->colour, true);
-	VK_AllocateBindImageMemory(&targ->depth, true);
+	VK_AllocateTargetMemory(&targ->colour);
+	VK_AllocateTargetMemory(&targ->depth);
 
 //		set_image_layout(vk.frame->cbuf, targ->colour.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
 //		set_image_layout(vk.frame->cbuf, targ->depth.image, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
@@ -13018,10 +12856,8 @@ qboolean VKBE_BeginShadowmap(qboolean isspot, uint32_t width, uint32_t height)
 			VkMemoryAllocateInfo memAllocInfo = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
 			vkGetImageMemoryRequirements(vk.device, shad->image, &mem_reqs);
 			memAllocInfo.allocationSize = mem_reqs.size;
-			memAllocInfo.memoryTypeIndex = vk_find_memory_try(mem_reqs.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-			if (memAllocInfo.memoryTypeIndex == ~0)
-				memAllocInfo.memoryTypeIndex = vk_find_memory_require(mem_reqs.memoryTypeBits, 0);
-			VkAssert(vkAllocateMemory(vk.device, &memAllocInfo, vkallocationcb, &shad->memory));
+			if (VK_AllocateGpuMemory(mem_reqs.memoryTypeBits, &memAllocInfo, &shad->memory) != VK_SUCCESS)	//P2927
+				Sys_Error("Out of memory: no room for a shadow map");
 			DebugSetName(VK_OBJECT_TYPE_DEVICE_MEMORY, (uint64_t)shad->memory, "VKBE_BeginShadowmap");
 			VkAssert(vkBindImageMemory(vk.device, shad->image, shad->memory, 0));
 		}
@@ -13208,6 +13044,7 @@ static void VKBE_DestroySourceSunAtlas(struct vk_source_sun_atlas *atlas)
 	vkDestroyImageView(vk.device, atlas->image.view, vkallocationcb);
 	vkDestroyImage(vk.device, atlas->image.image, vkallocationcb);
 	vkFreeMemory(vk.device, atlas->memory, vkallocationcb);
+	vk_sun_bytes -= atlas->bytes;
 	memset(atlas, 0, sizeof(*atlas));
 }
 
@@ -13247,12 +13084,10 @@ static struct vk_source_sun_atlas *VKBE_GetSourceSunAtlas(unsigned int size, int
 		goto fail;
 	vkGetImageMemoryRequirements(vk.device, atlas->image.image, &req);
 	alloc.allocationSize = req.size;
-	alloc.memoryTypeIndex = vk_find_memory_try(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-	if (alloc.memoryTypeIndex == ~0u)
-		alloc.memoryTypeIndex = vk_find_memory_try(req.memoryTypeBits, 0);
-	if (alloc.memoryTypeIndex == ~0u || vkAllocateMemory(vk.device, &alloc, vkallocationcb, &atlas->memory) != VK_SUCCESS ||
+	if (VK_AllocateGpuMemory(req.memoryTypeBits, &alloc, &atlas->memory) != VK_SUCCESS ||	//P2927
 			vkBindImageMemory(vk.device, atlas->image.image, atlas->memory, 0) != VK_SUCCESS)
 		goto fail;
+	vk_sun_bytes += atlas->bytes = req.size;
 
 	view.image = atlas->image.image;
 	view.viewType = VK_IMAGE_VIEW_TYPE_2D;
@@ -13273,6 +13108,8 @@ static struct vk_source_sun_atlas *VKBE_GetSourceSunAtlas(unsigned int size, int
 		goto fail;
 	atlas->texture.vkimage = &atlas->image;
 	atlas->image.usage = image.usage;	// P2502: the kept world path checks for TRANSFER_DST
+	if (slot)
+		Con_DPrintf("Vulkan sun maps: %ux%u for doorway or second view %i\n", size, size, slot);
 	DebugSetName(VK_OBJECT_TYPE_IMAGE, (uint64_t)atlas->image.image, "Source sun diagnostic atlas");
 	return atlas;
 
@@ -13871,8 +13708,24 @@ struct vk_sun_kept
 	vk_image_t image;
 	VkDeviceMemory memory;
 	VkFramebuffer framebuffer;
+	VkDeviceSize bytes;	//FTESurf Patch 2927
 };
 static struct vk_sun_kept vk_sun_kept[R_SUN_MAX_CASCADES];
+//FTESurf Patch 2927: what the live sun's maps have still to get: the same at any resolution, and most of it comes after the
+//map's textures. A main view's map for each of three frames, and the four kept ones.
+VkDeviceSize VKBE_SunMemoryWanted(void)
+{
+	VkDeviceSize want = 0;
+	if (VKBE_WarmExpectsSun())
+	{
+		const VkDeviceSize size = max(VKBE_SourceSunSetting("r_shadows_res", 2048, 256, 8192), VKBE_SourceSunSetting("r_shadows_cascade_res", 4096, 256, 8192));
+		want = size*size*4*3;
+		if (vk_source_sun_kept.ival)
+			want += (size/2+384)*(size/2+384)*4*R_SUN_MAX_CASCADES;
+		want = want > vk_sun_bytes ? want - vk_sun_bytes : 0;
+	}
+	return want;
+}
 
 static void VKBE_DestroySunKept(struct vk_sun_kept *k)
 {
@@ -13884,6 +13737,7 @@ static void VKBE_DestroySunKept(struct vk_sun_kept *k)
 		vkDestroyImage(vk.device, k->image.image, vkallocationcb);
 	if (k->memory)
 		vkFreeMemory(vk.device, k->memory, vkallocationcb);
+	vk_sun_bytes -= k->bytes;
 	memset(k, 0, sizeof(*k));
 }
 static void VKBE_ShutdownSunKept(void)
@@ -13933,12 +13787,10 @@ static qboolean VKBE_SunKeptImage(struct vk_sun_kept *k, unsigned int size)
 	}
 	vkGetImageMemoryRequirements(vk.device, k->image.image, &req);
 	alloc.allocationSize = req.size;
-	alloc.memoryTypeIndex = vk_find_memory_try(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-	if (alloc.memoryTypeIndex == ~0u)
-		alloc.memoryTypeIndex = vk_find_memory_try(req.memoryTypeBits, 0);
-	if (alloc.memoryTypeIndex == ~0u || vkAllocateMemory(vk.device, &alloc, vkallocationcb, &k->memory) != VK_SUCCESS ||
+	if (VK_AllocateGpuMemory(req.memoryTypeBits, &alloc, &k->memory) != VK_SUCCESS ||	//P2927
 		vkBindImageMemory(vk.device, k->image.image, k->memory, 0) != VK_SUCCESS)
 		return false;
+	vk_sun_bytes += k->bytes = req.size;
 	view.image = k->image.image;
 	view.viewType = VK_IMAGE_VIEW_TYPE_2D;
 	view.format = image.format;
@@ -14060,6 +13912,29 @@ static qboolean VKBE_SecondSunView(void)
 {
 	return r_secondaryview || cl.splitclients > 1 || *r_refdef.rt_destcolour[0].texname || *r_refdef.rt_depth.texname;
 }
+/*FTESurf Patch 2934: the maps the view about to be drawn records its sun into, -1 when they are all taken: 0 is the main
+  view's. All the others share one: of two doorways in view the second is lit with the main view's, right near the player and
+  without shadows far away. vk_source_sun_doorways gives more of them their own, while the card has room.*/
+static int VKBE_SunSlot(void)
+{
+	vec3_t away;
+	int i;
+	if (!r_refdef.recurse && !VKBE_SecondSunView())
+		return (vk.frame->source_sun_recorded & 1) ? -1 : 0;
+	for (i = 1; i < countof(vk.frame->source_sun_atlas) && i <= max(1, vk_source_sun_doorways.ival); i++)
+	{
+		if (vk.frame->source_sun_recorded & (1u << i))
+			continue;
+		if (i > 1 && r_refdef.recurse && vk_source_sun_view)
+		{	//each costs a drawing of all that casts a shadow: not for two portals side by side
+			VectorSubtract(r_origin, vk_source_sun_view->eye, away);
+			if (VectorLength(away) < VKBE_SourceSunReach() * 0.5)
+				return -1;
+		}
+		return i == 1 || vk.frame->source_sun_atlas[i] || VK_MemoryPlenty() ? i : -1;
+	}
+	return -1;
+}
 /*FTESurf Patch 2845: gl_shadow.c Sh_LiveSunCascades for the view about to be drawn: props that take the cascades get the sun
   from them, so their own light must be folded without it. The settings half of VKBE_RecordSourceSun.*/
 static qboolean VKBE_LiveSunView(void)
@@ -14067,7 +13942,7 @@ static qboolean VKBE_LiveSunView(void)
 	const cvar_t *worldcast = Cvar_FindVar("r_shadows_worldcast"), *worldcull = Cvar_FindVar("r_shadows_worldcull");
 	const cvar_t *slots = Cvar_FindVar("r_shadows_slots"), *cascades = Cvar_FindVar("r_shadows_cascades");
 	const cvar_t *shadows = Cvar_FindVar("r_shadows");
-	if (!r_refdef.recurse && vk.frame && (vk.frame->source_sun_recorded & (VKBE_SecondSunView() ? 2 : 1)))
+	if (!r_refdef.recurse && vk.frame && VKBE_SunSlot() < 0)
 		return false;
 	if (vkwarm.background && !Media_Capturing())
 		return false;	// the sun variants are the last of the queue: until they are there props keep the sun in their own light
@@ -14157,10 +14032,10 @@ static qboolean VKBE_RecordSourceSun(batch_t **worldbatches, batch_t *props, bat
 	int keptoff[R_SUN_MAX_CASCADES][2];
 	//FTESurf Patch 2846: a portal's view and a second one get cascades round their own eye
 	const qboolean outer_view = !r_refdef.recurse && !VKBE_SecondSunView();
-	const int slot = outer_view ? 0 : 1;
+	const int slot = vk.frame ? VKBE_SunSlot() : -1;	//FTESurf Patch 2934
 	struct vk_rendertarg *target = vk.rendertarg, pass_target = {0};
 
-	if ((!debug && !prop_shadows && !world_shadows) || !vk.frame || (vk.frame->source_sun_recorded & (1u << slot)) ||
+	if ((!debug && !prop_shadows && !world_shadows) || slot < 0 ||
 			!cl.worldmodel || cl.worldmodel->type != mod_brush || vk_voidoverview ||
 			r_refdef.stereomethod != STEREO_OFF || r_refdef.m_projection_std[11] != -1 ||
 			r_refdef.m_projection_std[15] != 0 || (r_refdef.flags & (RDF_NOWORLDMODEL | RDF_WORLDONLY | RDF_FISHEYE)) ||
@@ -14264,6 +14139,8 @@ static qboolean VKBE_RecordSourceSun(batch_t **worldbatches, batch_t *props, bat
 		Shader_ReleaseGeneric(program);
 		return false;
 	}
+	atlas->used = Sys_DoubleTime();
+	VectorCopy(r_origin, sun->eye);	//what the cascades lie round
 	vk.frame->source_sun_recorded |= 1u << slot; // Do not overwrite an atlas recorded earlier in this frame.
 
 	memcpy(view, r_refdef.m_view, sizeof(view));

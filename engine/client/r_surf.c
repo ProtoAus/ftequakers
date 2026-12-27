@@ -5927,6 +5927,13 @@ void Surf_PreNewMap(void)
 	r_viewcluster = -1;
 	r_viewcluster2 = -1;
 	surf_lastgoodworld = NULL;	//FTESurf P138: drop the void-PVS cache with the old world.
+#ifdef VKQUAKE
+	if (!surf_newmapcoming && qrenderer == QR_VULKAN)
+	{	//FTESurf Patch 2927: once, before the map's first texture. A local game's server comes here first
+		extern void VK_MemoryNewMap(void);
+		VK_MemoryNewMap();
+	}
+#endif
 	surf_newmapcoming = true;
 
 	shader_reload_why = "Surf_PreNewMap";

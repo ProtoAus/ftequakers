@@ -3797,6 +3797,22 @@ qboolean Sh_LiveSunCascades(void)
 		r_shadows_sunfloor.vec4[0] + r_shadows_sunfloor.vec4[1] + r_shadows_sunfloor.vec4[2] > 0 &&
 		r_shadows_sunlm.vec4[0] + r_shadows_sunlm.vec4[1] + r_shadows_sunlm.vec4[2] > 0;
 }
+//FTESurf Patch 2928: will Sh_LiveSunCascades say yes once the map is in play? For what is prepared behind the loading card: the
+//plugin has the map's sun by then, the game's r_shadows_sunfloor and Vulkan's first sun pass come later.
+qboolean Sh_LiveSunPredicted(void)
+{
+	extern cvar_t r_shadows, r_shadows_sunlm, r_shadows_propselfshadow;
+	qboolean asked = Sh_ShadowMapsAsked(r_shadows.value) && r_shadows_cascades.ival > 1 && r_shadows_slots.ival <= 1;
+#ifdef VKQUAKE
+	if (qrenderer == QR_VULKAN)
+	{
+		extern qboolean VKBE_LiveSunPredicted(void);
+		asked = VKBE_LiveSunPredicted();
+	}
+#endif
+	return asked && r_shadows_propselfshadow.ival &&
+		r_shadows_sunlm.vec4[0] + r_shadows_sunlm.vec4[1] + r_shadows_sunlm.vec4[2] > 0;
+}
 qboolean Sh_LiveSunExpected(void)
 {
 	return r_shadows_livefold.ival && Sh_LiveSunCascades();

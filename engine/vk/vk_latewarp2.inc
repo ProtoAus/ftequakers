@@ -730,8 +730,10 @@ static void VKLW2_JoinMaker(void)
 	vklw2.maker = NULL;
 	if (vklw2.makercache)
 	{
+		VK_PipelineCacheLock(true);	//FTESurf Patch 2930
 		if (vk.pipelinecache)
 			vkMergePipelineCaches(vk.device, vk.pipelinecache, 1, &vklw2.makercache);	//into vulkan.pcache, for the next start
+		VK_PipelineCacheLock(false);
 		vkDestroyPipelineCache(vk.device, vklw2.makercache, vkallocationcb);
 		vklw2.makercache = VK_NULL_HANDLE;
 	}

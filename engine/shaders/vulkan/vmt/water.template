@@ -8,8 +8,6 @@
 !!cvarf hl2_waterrefractfalloff=512
 !!cvarf r_glsl_turbscale_reflect=1
 !!cvarf r_glsl_turbscale_refract=1
-!!cvarf r_cheapwaterstart=0
-!!cvarf r_cheapwaterend=0
 !!argb screen=false
 !!argb lqwater=false
 !!argb underwater=false
@@ -305,8 +303,8 @@ void main()
 	bool lodCut = false;
 	if (arg_cheaplod)
 	{
-		float lods = arg_cheaplodmap ? cvar_r_cheapwaterstart : arg_lodstart;
-		float lode = max(arg_cheaplodmap ? cvar_r_cheapwaterend : arg_lodend, lods);
+		float lods = arg_cheaplodmap ? w_mapsettings.x : arg_lodstart;
+		float lode = max(arg_cheaplodmap ? w_mapsettings.y : arg_lodend, lods);
 		float lodd = length(eye);
 		lodf = lode > 0.0 ? clamp((lodd - lods) / max(lode - lods, 0.001), 0.0, 1.0) : 0.0;
 		if (REFLECTCUBEMASK)

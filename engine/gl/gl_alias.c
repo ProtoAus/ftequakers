@@ -1711,7 +1711,8 @@ static qboolean R_SampleModelSrcLight(entity_t *e, model_t *clmodel, const float
 // Never assign entity lighting, wait on a model or touch the approximate fold.
 void R_WarmSourceModelLights(void)
 {
-	extern cvar_t r_srclight_warm, r_shadows;
+	extern cvar_t r_srclight_warm;
+	extern qboolean Sh_LiveSunPredicted(void);
 	cvar_t *memo, *walls, *occlusion, *lights, *blend;
 	entity_t hint;
 	qboolean nosun;
@@ -1733,9 +1734,9 @@ void R_WarmSourceModelLights(void)
 		return;
 	SCR_LoadTimesStage("Source model lights");
 	begin = Sys_DoubleTime();
-	// Predict the common cascade permutation (Sh_ShadowMapsAsked). Don't
-	// build the sun mesh here. A different decision at draw is a cache miss.
-	nosun = r_shadows.value == 2 || (r_shadows.value == -1 && qrenderer == QR_OPENGL);
+	// Predict the live sun. Don't build the sun mesh here. A different decision at draw is a cache miss.
+	// FTESurf Patch 2928: this was OpenGL's rule on Vulkan too, which kept 1000 samples nobody asked for again.
+	nosun = Sh_LiveSunPredicted();
 	memset(&hint, 0, sizeof(hint));
 	R_AnimateLight();	//FTESurf Patch 2817: r_modellight_seq as the first frame will have it
 	for (i = 1; i < cl_baselines_count && attempts < 1536; ++i)
@@ -1807,6 +1808,11 @@ static void R_ModelSrcLight(entity_t *e, model_t *clmodel, const float *samplepo
 		if (!modelsrclight)
 			modelsrclight = BZ_Malloc(sizeof(*modelsrclight) * MODELLIGHTCACHE_BUCKETS);
 		slot = modelsrclight[cache - modellightcache];
+		if (cachehit && cache->nosun != nosun && R_ModelLightFrameSpent())
+		{	//FTESurf Patch 2928: its turn has not come (see where cachehit is set). A state says itself if it has the sun
+			nosun = cache->nosun;
+			want = cache->src ? cache->src : nosun ? 2 : 1;
+		}
 		if (cachehit && cache->src == want)
 		{
 			memcpy(e->srclight, slot, sizeof(e->srclight));
@@ -1966,15 +1972,19 @@ static qboolean R_CalcModelLightingAtPoint(entity_t *e, model_t *clmodel, const 
 			{
 				qboolean exact;
 				qboolean spent = R_ModelLightFrameSpent();	//FTESurf Patch 2817
+				qboolean sunkept;
 				double age;
 				cache = &modellightcache[(unsigned int)e->keynum & (MODELLIGHTCACHE_BUCKETS-1)];
 				VectorSubtract(e->origin, cache->origin, moved);
 				age = realtime - cache->time;
+				//FTESurf Patch 2928: the live sun came or went. Every prop in view was sampled again in that one frame;
+				//now as many as a frame has time for, and the others keep their light, sun and all, until their turn.
+				sunkept = cache->nosun != nosun && spent;
 				//Identity fallback also depends on physical placement (fractional +24/-24 rounding).
 				exact = cache->alternate == (samplepoint != NULL) &&
 					VectorEquals(cache->origin, e->origin) &&
 					(!samplepoint || VectorEquals(cache->samplepoint, samplepoint)) && cache->fold == R_ModelLightFold(clmodel) &&
-					cache->nosun == nosun &&	//FTESurf Patch 1917
+					(cache->nosun == nosun || sunkept) &&	//FTESurf Patch 1917
 					(!R_ModelLightSettles() || (age >= 0 &&
 					 (spent || age < 1 + (e->keynum & 63) * (1/64.0))));	//Patch 1283; spread, not all in one frame
 				//FTESurf Patch 1398: on a Source map (where a sample traces world lights) a model that moved keeps the
@@ -1984,15 +1994,17 @@ static qboolean R_CalcModelLightingAtPoint(entity_t *e, model_t *clmodel, const 
 				//borrows it (two still ones would swap samples); keynum 0 temp entities never use it. Entities sharing
 				//keynum and model (same-model tag children of one parent; FTESurf's QC attaches none) still can.
 				own = !samplepoint && !cache->alternate && rate > 0 && e->keynum && cache->seq == r_modellight_seq && cache->keynum == e->keynum &&
-					cache->model == clmodel && cache->nosun == nosun && (cl.worldmodel->engineflags & MDLF_SOURCEBSP) && realtime >= cache->time;
+					cache->model == clmodel && (cache->nosun == nosun || sunkept) && (cl.worldmodel->engineflags & MDLF_SOURCEBSP) && realtime >= cache->time;
 				if (cache->seq == r_modellight_seq && (exact ||
 					(own && DotProduct(moved, moved) < 64*64 &&
 					 age < (0.75 + (e->keynum & 15) * (1/32.0)) * (spent ? 2 : 1) / rate)))
 				{
 					R_ModelLightShown(cache, shadelight, ambientlight, lightdir);
 					cachehit = true;	//fall through to the per-frame dlight/clamp tail
+					if (sunkept)
+						e->flags = (e->flags & ~RF_LIGHTNOSUN) | (cache->nosun ? RF_LIGHTNOSUN : 0);
 
-					if (r_modellight_cache.ival == 2 && exact && !R_ModelLightSettles() &&
+					if (r_modellight_cache.ival == 2 && exact && !sunkept && !R_ModelLightSettles() &&
 						(cache->blend <= 0 || realtime - cache->time >= cache->blend))
 					{	/*self-check: re-sample and prove the cached value is EXACT. Any
 						  hit here is a real cache bug (a missed invalidation), not a

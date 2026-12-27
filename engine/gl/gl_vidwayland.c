@@ -275,6 +275,7 @@ static inline void pwl_surface_set_buffer_scale(struct wl_surface *wl_surface, i
 #define pwl_registry_interface		&wl_registry_interface
 #define pwl_region_interface		&wl_region_interface
 #define pwl_surface_interface		&wl_surface_interface
+#define pwl_callback_interface		&wl_callback_interface
 #ifdef WL_SHELL_NAME
 #define pwl_shell_surface_interface	&wl_shell_surface_interface
 #define pwl_shell_interface			&wl_shell_interface
@@ -3804,6 +3805,27 @@ static void WL_DestroyObject(void *obj, uint32_t destroyop)
 	pwl_proxy_marshal((struct wl_proxy *) obj, destroyop);
 	pwl_proxy_destroy((struct wl_proxy *) obj);
 }
+static void WL_SyncDone(void *data, struct wl_callback *callback, uint32_t time)
+{
+	*(qboolean*)data = true;
+}
+static const struct wl_callback_listener wl_sync_listener = {
+	.done = WL_SyncDone,
+};
+/*FTESurf Patch 2926: wl_display_roundtrip for at most a second. It waits without an end, and quitting while the desktop was
+  frozen stopped here.*/
+static void WL_BriefRoundtrip(void)
+{
+	qboolean done = false;
+	const double until = Sys_DoubleTime() + 1;
+	struct wl_callback *sync = (struct wl_callback *)pwl_proxy_marshal_constructor((struct wl_proxy *)w.display, 0/*WL_DISPLAY_SYNC*/, pwl_callback_interface, NULL);
+	if (!sync)
+		return;
+	pwl_callback_add_listener(sync, &wl_sync_listener, &done);
+	while (!done && Sys_DoubleTime() < until && WL_PumpEvents(50))
+		;
+	pwl_proxy_destroy((struct wl_proxy *)sync);
+}
 static void WL_DeInit(void)
 {
 	latewarp_pumpinput = NULL;	//FTESurf Patch 1914
@@ -3883,8 +3905,8 @@ static void WL_DeInit(void)
 	if (w.compositor)	pwl_proxy_destroy((struct wl_proxy *) w.compositor);
 	if (w.registry)		pwl_proxy_destroy((struct wl_proxy *) w.registry);
 	if (w.display)
-	{	//let the server know everything before shutting it off (a roundtrip: a dispatch could wait forever for an event)
-		pwl_display_roundtrip(w.display);
+	{	//let the server know everything before shutting it off
+		WL_BriefRoundtrip();
 		pwl_display_disconnect(w.display);
 	}
 	Z_Free(w.csdcaption);

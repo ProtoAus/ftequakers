@@ -234,6 +234,7 @@ typedef struct
 	VkDeviceMemory memory;
 	size_t size;
 	size_t offset;
+	qboolean target;	//FTESurf Patch 2927: a picture the frame is drawn into (VK_MemoryRoom)
 } vk_poolmem_t;
 
 typedef struct vk_image_s
@@ -320,6 +321,7 @@ extern struct vulkaninfo_s
 
 	qboolean		khr_swapchain;					//aka: not headless. we're actually rendering stuff!
 	qboolean		khr_get_memory_requirements2;	//slightly richer info
+	qboolean		ext_memory_budget;				//FTESurf Patch 2927
 	qboolean		khr_dedicated_allocation;		//standardised version of the above where the driver decides whether a resource is worth a dedicated allocation.
 	qboolean		khr_push_descriptor;			//more efficient descriptor streaming
 	qboolean		amd_rasterization_order;		//allows primitives to draw in any order
@@ -393,6 +395,7 @@ extern struct vulkaninfo_s
 	unsigned int acquireburst;
 	unsigned int acquirenext;			//first usable buffer, but we still need to wait on its fence (accessed on main thread).
 	volatile unsigned int acquirelast;	//last buffer that we have successfully asked to aquire (set inside the submission thread).
+	volatile qboolean acquireowed;		//FTESurf Patch 2926: the submission thread gave up on the image a present is owed. Only a new swapchain brings it back.
 	//acquirenext <= acquirelast, acquirelast-acquirenext<=ACQUIRELIMIT
 
 	VkPipelineCache pipelinecache;
@@ -484,7 +487,7 @@ extern struct vulkaninfo_s
 		VkQueryPool phpool;		//its GPU timestamps: at the frame's first submit, at the end of the main buffer
 		qboolean phtimed;
 #ifdef RTLIGHTS
-		struct vk_source_sun_atlas *source_sun_atlas[2];	//FTESurf Patch 2846: the main view's, and one for a portal or a second view
+		struct vk_source_sun_atlas *source_sun_atlas[4];	//FTESurf Patch 2846: the main view's, the others (P2934) for doorways and second views
 		unsigned int source_sun_recorded;	//a bit each
 #endif
 		struct vk_frameend {
@@ -602,6 +605,8 @@ void VKBE_FlushDynamicBuffers(void);
 void VKBE_Set2D(qboolean twodee);
 void VKBE_ShutdownFramePools(struct vkframe *frame);
 void VKBE_Shutdown(void);
+void VK_PipelineCacheSave(void);	//FTESurf Patch 2930: vulkan.pcache, now and then
+void VK_PipelineCacheLock(qboolean lock);	//around vkMergePipelineCaches into the shared cache
 void VKBE_WarmFinish(qboolean merge);	//FTESurf Patch 2479: the world warm-up's helpers after the loading card
 void VKBE_ScreenWaterNewView(void);	//FTESurf Patch 2490
 void VKBE_WarmPoll(void);
@@ -668,6 +673,13 @@ enum {VKBLOCK_BUFFER=1, VKBLOCK_IMAGE, VKBLOCK_STAGING};
 qboolean VK_BlockAlloc(int block, uint32_t memtype, const VkMemoryRequirements *req, vk_poolmem_t *mem);	//FTESurf Patch 2742
 qboolean VK_AllocateImageMemory(VkImage image, qboolean dedicated, vk_poolmem_t *mem);	//dedicated should normally be TRUE for render targets
 qboolean VK_AllocateBindImageMemory(vk_image_t *image, qboolean dedicated);	//dedicated should normally be TRUE for render targets
+//FTESurf Patch 2927: when the card is full
+VkResult VK_AllocateGpuMemory(uint32_t typebits, VkMemoryAllocateInfo *ai, VkDeviceMemory *memory);	//video memory, else whatever else the GPU can use
+uint32_t VK_NextGpuMemory(uint32_t *typebits);	//the types to try for it, best first; ~0u when there are no more
+void VK_AllocateTargetMemory(vk_image_t *image);	//a picture no frame can do without
+void VK_MemoryNewMap(void);
+qboolean VK_MemoryPlenty(void);
+VkDeviceSize VKBE_SunMemoryWanted(void);
 struct stagingbuf
 {
 	VkBuffer buf;

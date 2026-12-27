@@ -1,5 +1,85 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2935 — Ray traced shadows build the map once (engine vk_backend.c, rq_rtlight)
+
+**Problem.** `r_shadow_raytrace` (off by default) built the whole map's ray tracing structure again every frame, in the screen's command buffer, which is submitted after the scene that asks it, and the barrier behind it did not name the fragment shader. Its built-in shader was also older than its source.
+
+**Change.** Built once a map and asked from the next frame on, with the buffers and barriers of `vk_material_rays.h`. The shader is built from today's source.
+
+**Verified.** Shadow maps against ray traced ones on the RTX 2080 SUPER at 1280x720: the frame times are the old build's (1.18 and 1.12 ms), the pictures alike, the validation layer (core and synchronisation) silent. Never run on a Radeon.
+
+## Patch 2934 — More doorways with live sun shadows of their own, a setting (engine vk_backend.c)
+
+**Problem.** Every view but the main one draws its sun shadow maps into the same place, so of two doorways (portals) in sight only the first has its own. The other is lit with the main view's, which cover the player's surroundings: right for a portal that leads close by, no live shadows behind one that leads far away.
+
+**Change.** `vk_source_sun_doorways` 2 or 3 gives as many their own, while the graphics card has room; one that leads close by never takes one. Unused for 30 seconds, their memory is given back. The default is 1, as it was.
+
+**Verified.** Off by default because it costs and nothing was seen for it: two portals and a far doorway on bhop_canals went from 6.4 to 7.8 ms, and in none of the scenes tried (portals on bhop_canals and bhop_2006isback, a portal beside two far doorways, two doorways on ahop_velocity) did the old picture lack a shadow. With it on the maps are made and the validation layer (core and synchronisation) is silent.
+
+## Patch 2933 — Intel's oldest graphics go to OpenGL (engine vk_init.c)
+
+**Problem.** Vulkan is the default on Linux. Mesa has a Vulkan driver for Ivy Bridge, Haswell and Bay Trail (2012 to 2014) that calls itself incomplete, and the game took it.
+
+**Change.** An Intel driver with conformance version 0 is passed over, as a software one is, and OpenGL draws. `vid_renderer "vulkan GPU0"` uses it all the same.
+
+**Verified.** Mesa's source (`hasvk`, `is_alpha`) sets version 0 for exactly these and nothing else. With a layer that makes the card answer as an HD 4400 with that version, the game says "incomplete, not used" and starts in OpenGL. Never run on such a computer.
+
+## Patch 2932 — Which graphics card (engine vk_init.c; menu)
+
+**Problem.** On a computer with two graphics cards only `vid_renderer "vulkan GPU1"` chose the other one.
+
+**Change.** `vk_gpu` holds a card's name, empty is automatic (the fastest kind). `vk_gpu_list` and `vk_gpu_active` are read-only and tell the menu, which shows a Graphics card row when there are two. A card that is not there any more counts as automatic.
+
+**Verified.** Two cards, one of them Mesa's software one under a layer: the list, a switch either way, a name that is not there (automatic) and the menu row. Not run on a computer with two real cards.
+
+## Patch 2931 — Every pass puts a vertex in the same place on Vulkan (shaders)
+
+**Problem.** Two shaders that work a position out in the same way may still differ in its last bit unless it is declared `invariant`. A second pass over a wall tests for equal depth, so on a driver that optimises the two differently it would speckle. OpenGL's shaders have had it all along.
+
+**Change.** `invariant gl_Position` in `sys/defs.h`. All 111 map and model programs and all 40 built-in ones are built again; `build-vmt-vulkan.py --builtin all` does the second kind, which had no tool.
+
+**Verified.** All 151 pass spirv-val. Twelve views on three maps look as before. No card here ever showed the speckle.
+
+## Patch 2930 — Built shaders survive a crash (engine vk_init.c, vk_backend.c)
+
+**Problem.** `vulkan.pcache` was only written by a clean exit, straight over the old file. After a crash, a power cut or a killed game everything built since the start was lost. A file cut short was worse: NVIDIA's driver crashes on it, so the game closed at every start until somebody deleted it.
+
+**Change.** Written behind the loading screen too when the maps before built any, on a thread of its own, as `vulkan.pcache.new`, which then takes the old one's place. A checksum stands in front, and the driver only gets a file that is whole. A file from an older game is not read: the shaders changed with this patch anyway.
+
+**Verified.** The game killed with SIGKILL in its second map: the next start, with the driver's own cache empty, takes all 14.3 MB. The file cut to 1 MB, with one byte changed, or from an older game: refused, and the game starts. The old way the cut file crashed it (SIGSEGV in the driver).
+
+## Patch 2929 — No shader reload at a map change for water and bloom (engine vk_backend.c, shaders)
+
+**Problem.** A map's cheap water distances and bloom size were compiled into the shaders, so going to a map with other values built all of them again: 846 ms from ahop_coast to Surf_Shimmer.
+
+**Change.** They are values the shaders read (`w_mapsettings`, at the end of the entity block).
+
+**Verified.** The same map changes: shaders are no longer built again for the water and bloom values. The validation layer is silent over five map changes.
+
+## Patch 2928 — Props' light made ready behind the loading screen is the light that is used (engine gl_alias.c, gl_shadow.c, vk_backend.c)
+
+**Problem.** Where the live sun lights the props, their own light is worked out without it. The loading screen worked it out with it, as OpenGL's rule said, so on Vulkan the props that came into view were lit again in play.
+
+**Change.** `Sh_LiveSunPredicted` asks the renderer that draws. When the rule does change in play (shadows turned on or off) the props change over within the frame's time budget, and one that waits keeps its old light whole.
+
+**Verified.** bhop_canals, two visits, default shadows: on the second, with the shaders built, 3 props were worked out in play, 60 before. On the very first visit there is no gain: until the sun's shaders are ready props need their light with the sun in it. OpenGL: the same counts and pictures as before.
+
+## Patch 2927 — A full graphics card (engine vk_init.c, vk_backend.c; client QC)
+
+**Problem.** Vulkan asks for memory and may be told no; OpenGL never is. A texture without memory was drawn from all the same: white props and walls, no message. A picture to draw into without memory faulted the card and closed the game. Seen with the card's memory capped: 950 MB and less at 1280x720. On a real 2 or 3 GB card with a browser open, or 4K on 4 GB, the same happens.
+
+**Change.** What the graphics card has no room for goes to the computer's memory, slower but right. Before that, the driver's own budget (`VK_EXT_memory_budget`) is watched: while the rest would not hold the frame's own pictures and the sun's shadow maps (280 MB at any resolution), a map's big textures load at half or a quarter of their size, none below 256. `vk_memory_saver 0` turns that off. The game tells the player once a map (`vk_memory_status`). Graphics built into the processor share the computer's memory and are left alone.
+
+**Verified.** The RTX 2080 SUPER under a layer that caps its memory and its budget, bhop_canals and then surf_kitsune, 1280x720. 2000 and 1200 MB: nothing changes. 950 MB: 18 textures of surf_kitsune at a smaller size and 144 MB in the computer's memory, none refused. 750 MB: 87 smaller and 103 MB on bhop_canals, 18 and 160 MB on surf_kitsune, the note on screen. 750 MB with a driver that does not tell its budget: 108 and 160 MB in the computer's memory. All pictures are right, no device was lost, the validation layer is silent. On the old build 950 MB gave white props and 700 MB closed the game. Not measured: how slow it gets on a real small card.
+
+## Patch 2926 — A frozen or crashed desktop does not take the game with it (engine vk_init.c, renderer.c, gl_vidwayland.c)
+
+**Problem.** Vulkan waited for the next picture without an end. When the Linux desktop crashed or froze, the game kept a whole processor core busy, ignored being told to quit, and saved no settings.
+
+**Change.** The wait goes in short pieces and ends when the game wants to go on without. After 2 seconds without a picture the game runs on and looks again each frame. When the desktop is gone for good it saves the settings and closes; it used to start a renderer without a window (`dedicated`, or `egl_headless`, where it played on unseen). Told to quit while the desktop is frozen, it waits for it 1 second for the goodbye (`WL_BriefRoundtrip`) and 3 for a picture vsync holds.
+
+**Verified.** A nested desktop killed, crashed (SIGSEGV), frozen (SIGSTOP), and frozen and woken, with and without vsync. Killed or crashed: the game saves and closes within 1 to 3.5 seconds. Frozen: 2 to 3% of one core instead of all of it, quits within 1.8 seconds, 3.5 with vsync; woken, the picture moves on. OpenGL closes as before when the desktop dies, but told to quit while it is frozen it still waits in the driver's `eglSwapBuffers`; a second request ends it. Not tried on KDE, GNOME or a Steam Deck.
+
 ## Patch 2918 — The Terrorist hands have skin on their fingers (QuakeC cl_knife_catalog.qc, cl_paintkit.qc)
 
 **Problem.** Lex: "fingers on the CS:GO view model are black on some of the models". One of the 31 arm models does it, "Terrorist (complete)" (t_arms.mdl): its fingers and forearms name a texture that is in the old CS:GO content, which is not on the search path. Black on OpenGL and Vulkan alike.

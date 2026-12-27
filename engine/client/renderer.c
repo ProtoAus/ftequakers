@@ -3654,6 +3654,12 @@ void R_RestartRenderer (rendererstate_t *newr)
 			for (i = 0; failed && i < countof(sorted); i++)
 			{
 				newr->renderer = sorted[i].r;
+				/*FTESurf Patch 2926: the desktop is gone. From a window, never on to a renderer without one (egl_headless
+				  and dedicated are at the end of the list): the game crashed, or played on where nobody could see it.
+				  Below it saves and closes.*/
+				if (sorted[i].pri <= 0 && newr->renderer && oldr.renderer && oldr.renderer->rtype != QR_NONE && oldr.renderer->rtype != QR_HEADLESS &&
+					(newr->renderer->rtype == QR_NONE || sorted[i].pri < 0))
+					continue;
 				if (newr->renderer && newr->renderer != skip && newr->renderer->rtype != QR_HEADLESS)
 				{
 					newr->width = asked.width;

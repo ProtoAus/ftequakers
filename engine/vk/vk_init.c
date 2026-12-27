@@ -53,8 +53,14 @@ static cvar_t vk_acquire_refill = CVARD("vk_acquire_refill", "0", "NVIDIA Waylan
 static cvar_t vk_busywait						= CVARD ("vk_busywait",					"", "Force busy waiting until the GPU finishes doing its thing.");
 static cvar_t vk_waitfence						= CVARD ("vk_waitfence",				"", "Waits on fences, instead of semaphores. This is more likely to result in gpu stalls while the cpu waits.");
 static cvar_t vk_memblocks						= CVARD ("vk_memblocks",				"1", "Lets models and textures share blocks of graphics memory, so that loading one does not stall the game. 1 on, 0 off.");	//FTESurf Patch 2742
+static cvar_t vk_gpu							= CVARFD("vk_gpu", "", CVAR_ARCHIVE|CVAR_NOTFROMSERVER, "Which graphics card Vulkan draws with, by its name in vk_gpu_list. Empty: the fastest kind. Needs a vid_restart.");	//FTESurf Patch 2932
+static cvar_t vk_gpu_list						= CVARFD("vk_gpu_list", "", CVAR_NOSET|CVAR_NOSAVE, "The graphics cards Vulkan can draw with here, with | between them.");
+static cvar_t vk_gpu_active						= CVARFD("vk_gpu_active", "", CVAR_NOSET|CVAR_NOSAVE, "The graphics card Vulkan draws with now.");
+static cvar_t vk_memory_saver					= CVARD ("vk_memory_saver",			"1", "When the graphics card is nearly full, a map's big textures load at a half or a quarter of their size. 0: at full size, from the computer's memory once the card has none left.");	//FTESurf Patch 2927
+static cvar_t vk_memory_status					= CVARFD("vk_memory_status", "", CVAR_NOSET|CVAR_NOSAVE, "What this map did without because the graphics card is full: \"small\" some textures are smaller, \"slow\" something is in the computer's memory. Empty: nothing.");
 static cvar_t vk_usememorypools					= CVARFD("vk_usememorypools",			"",	CVAR_VIDEOLATCH, "Allocates memory pools for sub allocations. Vulkan has a limit to the number of memory allocations allowed so this should always be enabled, however at this time FTE is unable to reclaim pool memory, and would require periodic vid_restarts to flush them.");
 static cvar_t vk_khr_get_memory_requirements2	= CVARFD("vk_khr_get_memory_requirements2", "", CVAR_VIDEOLATCH, "Enable extended memory info querires");
+static cvar_t vk_ext_memory_budget				= CVARFD("vk_ext_memory_budget",		"", CVAR_VIDEOLATCH, "Ask the driver how much graphics memory is left, other programs counted (vk_memory_saver).");	//FTESurf Patch 2927
 static cvar_t vk_khr_dedicated_allocation		= CVARFD("vk_khr_dedicated_allocation",	"", CVAR_VIDEOLATCH, "Flag vulkan memory allocations as dedicated, where applicable.");
 static cvar_t vk_khr_push_descriptor			= CVARFD("vk_khr_push_descriptor",		"", CVAR_VIDEOLATCH, "Enables better descriptor streaming.");
 static cvar_t vk_amd_rasterization_order		= CVARFD("vk_amd_rasterization_order",	"",	CVAR_VIDEOLATCH, "Enables the use of relaxed rasterization ordering, for a small speedup at the minor risk of a little zfighting.");
@@ -163,11 +169,12 @@ void VK_RegisterVulkanCvars(void)
 	Cvar_Register (&vk_source_sun_debug, VKRENDEREROPTIONS);
 	{
 		extern cvar_t vk_source_prop_shadows, vk_source_sun_flipcull, vk_source_live_sun, vk_source_sun_world_chunks, vk_source_sun_batch;
-		extern cvar_t vk_source_sun_volume, vk_source_sun_animated;
+		extern cvar_t vk_source_sun_volume, vk_source_sun_animated, vk_source_sun_doorways;
 		Cvar_Register(&vk_source_sun_volume, VKRENDEREROPTIONS);
 		Cvar_Register(&vk_source_sun_batch, VKRENDEREROPTIONS);
 		Cvar_Register(&vk_source_prop_shadows, VKRENDEREROPTIONS);
 		Cvar_Register(&vk_source_live_sun, VKRENDEREROPTIONS);
+		Cvar_Register(&vk_source_sun_doorways, VKRENDEREROPTIONS);
 		Cvar_Register(&vk_source_sun_world_chunks, VKRENDEREROPTIONS);
 		Cvar_Register(&vk_source_sun_flipcull, VKRENDEREROPTIONS);
 		Cvar_Register(&vk_source_sun_animated, VKRENDEREROPTIONS);
@@ -194,8 +201,14 @@ void VK_RegisterVulkanCvars(void)
 	Cvar_Register (&vk_waitfence,				VKRENDEREROPTIONS);
 	Cvar_Register (&vk_usememorypools,			VKRENDEREROPTIONS);
 	Cvar_Register (&vk_memblocks,				VKRENDEREROPTIONS);
+	Cvar_Register (&vk_gpu,						VKRENDEREROPTIONS);	//FTESurf Patch 2932
+	Cvar_Register (&vk_gpu_list,				VKRENDEREROPTIONS);
+	Cvar_Register (&vk_gpu_active,				VKRENDEREROPTIONS);
+	Cvar_Register (&vk_memory_saver,			VKRENDEREROPTIONS);	//FTESurf Patch 2927
+	Cvar_Register (&vk_memory_status,			VKRENDEREROPTIONS);
 
 	Cvar_Register (&vk_khr_get_memory_requirements2,VKRENDEREROPTIONS);
+	Cvar_Register (&vk_ext_memory_budget,			VKRENDEREROPTIONS);
 	Cvar_Register (&vk_khr_dedicated_allocation,	VKRENDEREROPTIONS);
 	Cvar_Register (&vk_khr_push_descriptor,			VKRENDEREROPTIONS);
 	Cvar_Register (&vk_amd_rasterization_order,		VKRENDEREROPTIONS);
@@ -628,6 +641,31 @@ static void VK_DrainFrameEnd(void)
 		Z_Free(job);
 	}
 }
+#ifdef MULTITHREAD
+static void VK_PipelineCacheWrite(void);
+static volatile qboolean vk_submitended;
+/*FTESurf Patch 2926: the submission thread waits in the driver for a frozen desktop, with vsync without an end. The game
+  could not quit then. Its settings are saved by now.*/
+static void VK_JoinSubmitThread(void)
+{
+	const double until = Sys_DoubleTime() + 3;
+	while (!host_initialized && !vk_submitended)
+	{
+		if (Sys_DoubleTime() > until)
+		{
+			Con_Printf("Vulkan: the window system does not answer. Closing without it.\n");
+			VK_PipelineCacheWrite();
+			Con_History_Save();
+			Log_ShutDown();
+			_Exit(0);
+		}
+		Sys_Sleep(0.005);
+	}
+	Sys_WaitOnThread(vk.submitthread);
+	vk.submitthread = NULL;
+	vk_submitended = false;
+}
+#endif
 static void VK_DestroySwapChain(void)
 {
 	uint32_t i;
@@ -642,8 +680,7 @@ static void VK_DestroySwapChain(void)
 	}
 	if (vk.submitthread)
 	{
-		Sys_WaitOnThread(vk.submitthread);
-		vk.submitthread = NULL;
+		VK_JoinSubmitThread();
 	}
 #endif
 	while (vk.work)
@@ -1242,10 +1279,17 @@ static qboolean VK_CreateSwapChain(void)
 			preaquirecount = 1;	//no real point asking for more.
 		else
 			preaquirecount = vk.backbuf_count;
+		vk.acquireowed = false;
 		/*-1 to hide any weird thread issues*/
 		while (vk.acquirelast < ACQUIRELIMIT-1 && vk.acquirelast < preaquirecount && vk.acquirelast <= vk.backbuf_count-surfcaps.minImageCount)
 		{
-			err = vkAcquireNextImageKHR(vk.device, vk.swapchain, UINT64_MAX, vk.acquiresemaphores[vk.acquirelast%ACQUIRELIMIT], vk.acquirefences[vk.acquirelast%ACQUIRELIMIT], &vk.acquirebufferidx[vk.acquirelast%ACQUIRELIMIT]);
+			err = vkAcquireNextImageKHR(vk.device, vk.swapchain, 1000000000u, vk.acquiresemaphores[vk.acquirelast%ACQUIRELIMIT], vk.acquirefences[vk.acquirelast%ACQUIRELIMIT], &vk.acquirebufferidx[vk.acquirelast%ACQUIRELIMIT]);
+			if (err == VK_TIMEOUT || err == VK_NOT_READY)
+			{	//FTESurf Patch 2926: a frozen desktop. One image is enough to draw with; without any, the next frame tries again.
+				if (vk.acquirelast)
+					break;
+				err = VK_ERROR_OUT_OF_DATE_KHR;
+			}
 			if (err < 0)
 			{	//resized since the query: the next frame makes another. No image, so no fence to wait for.
 				free(images);
@@ -1378,7 +1422,7 @@ havebackbuffers:;
 			}
 
 			//depth memory
-			VK_AllocateBindImageMemory(&vk.backbufs[i].depth, true);
+			VK_AllocateTargetMemory(&vk.backbufs[i].depth);
 
 			//depth view
 			{
@@ -1427,7 +1471,7 @@ havebackbuffers:;
 			}
 
 			//mscolour memory
-			VK_AllocateBindImageMemory(&vk.backbufs[i].mscolour, true);
+			VK_AllocateTargetMemory(&vk.backbufs[i].mscolour);
 
 			//mscolour view
 			{
@@ -1660,6 +1704,155 @@ void VK_UpdateFiltering(image_t *imagelist, int filtermip[3], int filterpic[3], 
 	}
 }
 
+/*FTESurf Patch 2927: the card's memory runs out: a small card, 4K, or a browser and a video beside the game. A picture that
+  could not get video memory was drawn from without any, so a map turned white, and a frame's own picture without any faulted
+  the card. What the GPU uses now goes to the computer's memory when there is no other: slower to read, but right. Before it
+  comes to that the driver's budget is watched, which counts other programs too. While what is left would not hold the
+  pictures a frame is drawn into, a map's big textures load at a half or a quarter of their size, and the last of it is kept
+  for the frame. Graphics built into the processor have one memory whatever the driver calls it: no smaller textures there.*/
+static struct
+{
+#ifdef VK_EXT_memory_budget
+	PFN_vkGetPhysicalDeviceMemoryProperties2 query;
+#endif
+	uint32_t heap;			//the video memory
+	qboolean onememory;
+	VkDeviceSize room;		//what the driver would still give when last asked, less what was taken since
+	VkDeviceSize taken;		//since then
+	VkDeviceSize targets;	//held by pictures frames are drawn into
+	double asked, refused;	//Sys_DoubleTime
+	unsigned int smaller, elsewhere;	//textures, things outside video memory: this map
+	VkDeviceSize elsewherebytes;
+	volatile int status, told;	//vk_memory_status: 1 "small", 2 "slow". Models get their memory on other threads too
+} vk_mem;
+static void VK_MemoryInit(void)
+{
+	VkPhysicalDeviceProperties props;
+	uint32_t t = vk_find_memory_try(~0u, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+	memset(&vk_mem, 0, sizeof(vk_mem));
+	vkGetPhysicalDeviceProperties(vk.gpu, &props);
+	vk_mem.onememory = t == ~0u || props.deviceType != VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
+	vk_mem.heap = t == ~0u ? 0 : vk.memory_properties.memoryTypes[t].heapIndex;
+#ifdef VK_EXT_memory_budget
+	if (vk.ext_memory_budget && vk.apiversion >= VK_API_VERSION_1_1)
+		vk_mem.query = (PFN_vkGetPhysicalDeviceMemoryProperties2)vkGetInstanceProcAddr(vk.instance, "vkGetPhysicalDeviceMemoryProperties2");
+#endif
+	Cvar_ForceSet(&vk_memory_status, "");
+}
+void VK_MemoryNewMap(void)
+{
+	vk_mem.smaller = vk_mem.elsewhere = 0;
+	vk_mem.elsewherebytes = 0;
+	vk_mem.asked = 0;
+	vk_mem.status = vk_mem.told = 0;
+	Cvar_ForceSet(&vk_memory_status, "");
+}
+//Bytes of video memory a texture could still take.
+static VkDeviceSize VK_MemoryRoom(void)
+{
+	const double now = Sys_DoubleTime();
+	if (vk_mem.refused && now - vk_mem.refused < 5)
+		return 0;
+#ifdef VK_EXT_memory_budget
+	if (vk_mem.query && (!vk_mem.asked || vk_mem.taken > 16u<<20 || now - vk_mem.asked > 1))
+	{
+		VkPhysicalDeviceMemoryBudgetPropertiesEXT budget = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+		VkPhysicalDeviceMemoryProperties2 props = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, &budget};
+		vk_mem.query(vk.gpu, &props);
+		vk_mem.room = budget.heapBudget[vk_mem.heap] > budget.heapUsage[vk_mem.heap] ? budget.heapBudget[vk_mem.heap] - budget.heapUsage[vk_mem.heap] : 0;
+		vk_mem.taken = 0;
+		vk_mem.asked = now;
+	}
+	if (vk_mem.query)
+		return vk_mem.room > vk_mem.taken ? vk_mem.room - vk_mem.taken : 0;
+#endif
+	return ~(VkDeviceSize)0;	//the driver does not say: until it refuses something
+}
+//0: plenty. 1: big textures at half size, 2: at a quarter, 3: and in the computer's memory.
+static int VK_MemoryLevel(void)
+{
+	VkDeviceSize room, need, pixels = (VkDeviceSize)vid.pixelwidth*vid.pixelheight;
+	if (vk_mem.onememory)
+		return 0;
+	room = VK_MemoryRoom();
+	//the scene, its depth, water and bloom: about 300 MB at 1080p, 1 GB at 4K. And the sun's shadow maps
+	need = pixels*(128 + 24*(max(1, vk.multisamplebits)-1));
+	need = ((VkDeviceSize)64<<20) + (need > vk_mem.targets ? need - vk_mem.targets : 0);
+#ifdef RTLIGHTS
+	need += VKBE_SunMemoryWanted();
+#endif
+	return room > need ? 0 : room > need/2 ? 1 : room > need/4 ? 2 : 3;
+}
+qboolean VK_MemoryPlenty(void)
+{
+	return !VK_MemoryLevel();
+}
+//Main thread, each frame.
+static void VK_MemoryTell(void)
+{
+	const int status = vk_mem.status;
+	static double next;
+	if (developer.ival && Sys_DoubleTime() > next)
+	{
+		next = Sys_DoubleTime() + 5;
+		Con_DLPrintf(2, "Vulkan memory: %u MB left%s, level %i, %u textures smaller, %u things (%u MB) in the computer's memory\n",
+			vk_mem.query ? (unsigned int)(VK_MemoryRoom()>>20) : 0, vk_mem.query ? "" : " (the driver does not say)", VK_MemoryLevel(),
+			vk_mem.smaller, vk_mem.elsewhere, (unsigned int)(vk_mem.elsewherebytes>>20));
+	}
+	if (vk_mem.told == status)
+		return;
+	if (!vk_mem.told)
+		Con_Printf(CON_WARNING "Your graphics card's memory is full. Some of this map's textures are smaller, or slower to draw. Closing other programs, a lower resolution or less anti-aliasing leaves more.\n");
+	vk_mem.told = status;
+	Cvar_ForceSet(&vk_memory_status, status == 2 ? "slow" : status ? "small" : "");
+}
+uint32_t VK_NextGpuMemory(uint32_t *typebits)
+{
+	uint32_t i, t;
+	for (i = 0; i < vk.memory_properties.memoryTypeCount; i++)
+		if (vk.memory_properties.memoryTypes[i].propertyFlags & (VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT|VK_MEMORY_PROPERTY_PROTECTED_BIT|
+				0x40/*DEVICE_COHERENT_AMD*/|0x80/*DEVICE_UNCACHED_AMD*/))
+			*typebits &= ~(1u<<i);
+	t = vk_find_memory_try(*typebits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+	if (t == ~0u)
+		t = vk_find_memory_try(*typebits, 0);
+	if (t != ~0u)
+		*typebits &= ~(1u<<t);
+	return t;
+}
+static void VK_MemoryTook(uint32_t type, VkDeviceSize size, VkResult err)
+{
+	if (vk.memory_properties.memoryTypes[type].heapIndex == vk_mem.heap)
+	{
+		if (err == VK_SUCCESS)
+			vk_mem.taken += size;
+		else if (err == VK_ERROR_OUT_OF_DEVICE_MEMORY && size <= vk.memory_properties.memoryHeaps[vk_mem.heap].size)
+			vk_mem.refused = Sys_DoubleTime();
+	}
+	else if (err == VK_SUCCESS && !vk_mem.onememory)
+	{
+		vk_mem.elsewhere++;
+		vk_mem.elsewherebytes += size;
+		vk_mem.status = 2;
+	}
+}
+VkResult VK_AllocateGpuMemory(uint32_t typebits, VkMemoryAllocateInfo *ai, VkDeviceMemory *memory)
+{
+	VkResult err = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+	uint32_t t;
+	*memory = VK_NULL_HANDLE;
+	while ((t = VK_NextGpuMemory(&typebits)) != ~0u)
+	{
+		ai->memoryTypeIndex = t;
+		err = vkAllocateMemory(vk.device, ai, vkallocationcb, memory);
+		VK_MemoryTook(t, ai->allocationSize, err);
+		if (err != VK_ERROR_OUT_OF_DEVICE_MEMORY && err != VK_ERROR_OUT_OF_HOST_MEMORY)
+			break;
+		*memory = VK_NULL_HANDLE;
+	}
+	return err;
+}
+
 qboolean VK_AllocatePoolMemory(uint32_t pooltype, VkDeviceSize memsize, VkDeviceSize poolalignment, vk_poolmem_t *mem)
 {
 	struct vk_mempool_s *p;
@@ -1784,6 +1977,8 @@ qboolean VK_BlockAlloc(int block, uint32_t memtype, const VkMemoryRequirements *
 		ai.memoryTypeIndex = memtype;
 		if (vkAllocateMemory(vk.device, &ai, vkallocationcb, &memory) != VK_SUCCESS)
 			return false;
+		if (block != VKBLOCK_STAGING)
+			VK_MemoryTook(memtype, VKBLOCK_SIZE, VK_SUCCESS);
 		if (block == VKBLOCK_STAGING && vkMapMemory(vk.device, memory, 0, VKBLOCK_SIZE, 0, &mapped) != VK_SUCCESS)
 		{
 			vkFreeMemory(vk.device, memory, vkallocationcb);
@@ -1863,6 +2058,8 @@ void VK_ReleasePoolMemory(vk_poolmem_t *mem)
 	}
 	else if (mem->memory)
 	{
+		if (mem->target)
+			vk_mem.targets -= min(vk_mem.targets, mem->size);
 		vkFreeMemory(vk.device, mem->memory, vkallocationcb);
 		mem->memory = VK_NULL_HANDLE;
 	}
@@ -1873,7 +2070,8 @@ void VK_ReleasePoolMemory(vk_poolmem_t *mem)
 //image memory is NOT expected to be host-visible. you'll get what vulkan gives you.
 qboolean VK_AllocateImageMemory(VkImage image, qboolean dedicated, vk_poolmem_t *mem)
 {
-	uint32_t pooltype;
+	uint32_t pooltype, types, tried = 0;
+	const qboolean target = dedicated;	//as asked for: the driver may want a texture of its own too
 	VkMemoryRequirements2KHR mem_reqs2 = {VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2_KHR};
 
 	if (!dedicated && vk.khr_get_memory_requirements2)
@@ -1891,22 +2089,31 @@ qboolean VK_AllocateImageMemory(VkImage image, qboolean dedicated, vk_poolmem_t 
 	else
 		vkGetImageMemoryRequirements(vk.device, image, &mem_reqs2.memoryRequirements);
 
-	pooltype = vk_find_memory_try(mem_reqs2.memoryRequirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-	if (pooltype == ~0)
-		pooltype = vk_find_memory_require(mem_reqs2.memoryRequirements.memoryTypeBits, 0);
-
-	if (!dedicated && (VK_BlockAlloc(VKBLOCK_IMAGE, pooltype, &mem_reqs2.memoryRequirements, mem) ||
-		VK_AllocatePoolMemory(pooltype, mem_reqs2.memoryRequirements.size, mem_reqs2.memoryRequirements.alignment, mem)))
-		return true;	//got a shared allocation.
-	else
-	{	//make it dedicated one way or another.
+	mem->target = target;
+	mem_reqs2.memoryRequirements.size = max(1,mem_reqs2.memoryRequirements.size);	//shouldn't really happen, but just in case...
+	types = mem_reqs2.memoryRequirements.memoryTypeBits;
+	if (!target && VK_MemoryLevel() >= 3)
+	{	//FTESurf Patch 2927: the last of the video memory is for the frame
+		uint32_t other = 0, i;
+		for (i = 0; i < vk.memory_properties.memoryTypeCount; i++)
+			if (vk.memory_properties.memoryTypes[i].heapIndex != vk_mem.heap)
+				other |= 1u<<i;
+		if (types & other)
+			types &= other;
+	}
+again:
+	while ((pooltype = VK_NextGpuMemory(&types)) != ~0u)
+	{
 		VkMemoryAllocateInfo memAllocInfo = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
 		VkMemoryDedicatedAllocateInfoKHR khr_mdai = {VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO_KHR};
 		VkResult err;
 
-		//shouldn't really happen, but just in case...
-		mem_reqs2.memoryRequirements.size = max(1,mem_reqs2.memoryRequirements.size);
+		tried |= 1u<<pooltype;
+		if (!dedicated && (VK_BlockAlloc(VKBLOCK_IMAGE, pooltype, &mem_reqs2.memoryRequirements, mem) ||
+			VK_AllocatePoolMemory(pooltype, mem_reqs2.memoryRequirements.size, mem_reqs2.memoryRequirements.alignment, mem)))
+			return true;	//got a shared allocation.
 
+		//make it dedicated one way or another.
 		memAllocInfo.allocationSize = mem_reqs2.memoryRequirements.size;
 		memAllocInfo.memoryTypeIndex = pooltype;
 		if (vk.khr_dedicated_allocation)
@@ -1922,11 +2129,24 @@ qboolean VK_AllocateImageMemory(VkImage image, qboolean dedicated, vk_poolmem_t 
 		mem->memory = VK_NULL_HANDLE;
 
 		err = vkAllocateMemory(vk.device, &memAllocInfo, vkallocationcb, &mem->memory);
-		if (err != VK_SUCCESS)
+		VK_MemoryTook(pooltype, mem->size, err);
+		if (err == VK_SUCCESS)
+		{
+			if (target)
+				vk_mem.targets += mem->size;
+			DebugSetName(VK_OBJECT_TYPE_DEVICE_MEMORY, (uint64_t)mem->memory, "VK_AllocateImageMemory");
+			return true;
+		}
+		mem->memory = VK_NULL_HANDLE;
+		if (err != VK_ERROR_OUT_OF_DEVICE_MEMORY && err != VK_ERROR_OUT_OF_HOST_MEMORY)
 			return false;
-		DebugSetName(VK_OBJECT_TYPE_DEVICE_MEMORY, (uint64_t)mem->memory, "VK_AllocateImageMemory");
-		return true;
 	}
+	if (tried && (types = mem_reqs2.memoryRequirements.memoryTypeBits & ~tried))
+	{	//the computer's memory was full: the card's last, then
+		tried = 0;
+		goto again;
+	}
+	return false;
 }
 qboolean VK_AllocateBindImageMemory(vk_image_t *image, qboolean dedicated)
 {
@@ -1936,6 +2156,11 @@ qboolean VK_AllocateBindImageMemory(vk_image_t *image, qboolean dedicated)
 		return true;
 	}
 	return false;	//out of memory?
+}
+void VK_AllocateTargetMemory(vk_image_t *image)
+{	//FTESurf Patch 2927: drawing into an image without memory faults the card
+	if (!VK_AllocateBindImageMemory(image, true))
+		Sys_Error("Out of memory: neither the graphics card nor the computer has room for the picture. Close other programs, or start with a lower resolution or less anti-aliasing.");
 }
 
 
@@ -2438,8 +2663,7 @@ void VK_FencedSync(void *work)
 		Sys_LockConditional(vk.submitcondition);	//annoying, but required for it to be reliable with respect to other things.
 		Sys_ConditionSignal(vk.submitcondition);
 		Sys_UnlockConditional(vk.submitcondition);
-		Sys_WaitOnThread(vk.submitthread);
-		vk.submitthread = NULL;
+		VK_JoinSubmitThread();
 
 		while (vk.work)
 		{
@@ -2450,7 +2674,7 @@ void VK_FencedSync(void *work)
 
 		//we know all work is synced now...
 
-		vk.neednewswapchain = nnsc;
+		vk.neednewswapchain = nnsc || vk.acquireowed;
 		vk.submitthread = Sys_CreateThread("vksubmission", VK_Submit_Thread, NULL, THREADP_HIGHEST, 0);
 	}
 #endif
@@ -2730,6 +2954,25 @@ static qboolean VK_LoadDepthTarget(texid_t tex, uint32_t width, uint32_t height,
 	return true;
 }
 
+//FTESurf Patch 2927: how many of its biggest mips a texture goes without. Its size as the game knows it stays.
+static int VK_TextureShrink(texid_t tex, const struct pendingtextureinfo *mips)
+{
+	int size, level, drop;
+	if ((mips->type != PTI_2D && mips->type != PTI_CUBE) || mips->mipcount < 4 || !mips->mip[0].data ||
+		(tex->flags & (IF_NOPICMIP|IF_NOMIPMAP|IF_UIPIC|IF_RENDERTARGET)) || !vk_memory_saver.ival)
+		return 0;
+	size = max(mips->mip[0].width, mips->mip[0].height);
+	if (size < 512 || !(level = VK_MemoryLevel()))
+		return 0;
+	drop = (level == 1) ? size >= 1024 : (size >= 1024) ? 2 : 1;	//nothing below 256
+	if (drop)
+	{
+		vk_mem.smaller++;
+		if (!vk_mem.status)
+			vk_mem.status = 1;
+	}
+	return drop;
+}
 qboolean VK_LoadTextureMips (texid_t tex, const struct pendingtextureinfo *mips)
 {
 	VkBufferCreateInfo bci = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
@@ -2746,7 +2989,9 @@ qboolean VK_LoadTextureMips (texid_t tex, const struct pendingtextureinfo *mips)
 	uint32_t layers, arraylayers;
 	VkDeviceSize copyalign;
 	const qboolean volume = mips->type == PTI_3D;
-	uint32_t mipcount = mips->mipcount;
+	struct pendingtextureinfo lower;
+	const int drop = VK_TextureShrink(tex, mips);
+	uint32_t mipcount;
 	// Use four-channel images for 24-bit source data (notably Source sky VTFs).
 	// A nominally loaded native BGR8 image sampled black on the tested driver.
 	qboolean expand24 = mips->encoding == PTI_RGB8 || mips->encoding == PTI_BGR8 ||
@@ -2762,6 +3007,14 @@ qboolean VK_LoadTextureMips (texid_t tex, const struct pendingtextureinfo *mips)
 		else
 			encoding = encoding == PTI_BGR8 ? PTI_BGRA8 : PTI_RGBA8;
 	}
+	if (drop)
+	{	//FTESurf Patch 2927
+		lower = *mips;
+		lower.mipcount -= drop;
+		memmove(lower.mip, lower.mip+drop, sizeof(lower.mip[0])*lower.mipcount);
+		mips = &lower;
+	}
+	mipcount = mips->mipcount;
 	switch(mips->type)
 	{
 	case PTI_2D:
@@ -5838,8 +6091,7 @@ void VKVID_FilmStop(void)
 			Sys_LockConditional(vk.submitcondition);
 			Sys_ConditionSignal(vk.submitcondition);
 			Sys_UnlockConditional(vk.submitcondition);
-			Sys_WaitOnThread(vk.submitthread);
-			vk.submitthread = NULL;
+			VK_JoinSubmitThread();
 		}
 #endif
 		if (!vk.submitthread)
@@ -6360,6 +6612,8 @@ static int VK_AcquirePolicy(qboolean eligible, int mode, double waited)
 	return 2;
 }
 
+#define VK_NOIMAGE_SECONDS 2.0
+#define VK_NOIMAGE_TEXT "Vulkan: no image from the window system for 2 seconds. Waiting for one.\n"
 qboolean VK_SCR_GrabBackBuffer(void)
 {
 	VkSemaphore sem;
@@ -6368,6 +6622,8 @@ qboolean VK_SCR_GrabBackBuffer(void)
 	double prepared = 0, ready = 0;
 	struct vk_acquire_source source;
 	unsigned int retries = 0;
+	static qboolean stuck;	//no image came for VK_NOIMAGE_SECONDS: look again each frame, let the game run on
+	double giveup = 0;
 
 	if (vk.frame)	//erk, we already have one...
 		return true;
@@ -6403,13 +6659,24 @@ qboolean VK_SCR_GrabBackBuffer(void)
 				Sys_UnlockConditional(vk.submitcondition);
 
 				//now wait+clean up the thread
-				Sys_WaitOnThread(vk.submitthread);
-				vk.submitthread = NULL;
+				VK_JoinSubmitThread();
 			}
 #endif
 			return false;
 		}
-		Sys_Sleep(0);	//o.O
+		{	//FTESurf Patch 2926: no image yet to wait for below, so P2841's limit was never reached
+			const double now = Sys_DoubleTime();
+			if (!giveup)
+				giveup = now + (stuck ? 0.05 : VK_NOIMAGE_SECONDS);
+			else if (now >= giveup)
+			{
+				if (!stuck)
+					Con_Printf(CON_WARNING VK_NOIMAGE_TEXT);
+				stuck = true;
+				return false;
+			}
+			Sys_Sleep(now >= giveup - VK_NOIMAGE_SECONDS + 0.02 ? 0.001 : 0);	//o.O
+		}
 #ifdef _WIN32
 		Sys_SendKeyEvents();
 #endif
@@ -6420,6 +6687,7 @@ qboolean VK_SCR_GrabBackBuffer(void)
 	if (vk.acquirefences[vk.acquirenext%ACQUIRELIMIT] != VK_NULL_HANDLE)
 	{
 		//wait for the queued acquire to actually finish
+		const double deadline = Sys_DoubleTime() + (stuck ? 0.05 : VK_NOIMAGE_SECONDS);
 		if (vk_busywait.ival)
 		{	//busy wait, to try to get the highest fps possible
 			for (;;)
@@ -6428,10 +6696,14 @@ qboolean VK_SCR_GrabBackBuffer(void)
 				{
 				case VK_SUCCESS:
 					break;	//hurrah
-				case VK_NOT_READY:
-					continue;	//keep going until its actually signaled. submission thread is probably just slow.
-				case VK_TIMEOUT:
-					continue;	//erk? this isn't a documented result here.
+				case VK_NOT_READY:	//keep going until its actually signaled. submission thread is probably just slow.
+				case VK_TIMEOUT:	//erk? this isn't a documented result here.
+					if (Sys_DoubleTime() < deadline)
+						continue;
+					if (!stuck)
+						Con_Printf(CON_WARNING VK_NOIMAGE_TEXT);
+					stuck = true;
+					return false;
 				case VK_ERROR_DEVICE_LOST:
 					VK_DeviceLost("vkGetFenceStatus", VK_ERROR_DEVICE_LOST);
 					return false;
@@ -6447,28 +6719,26 @@ qboolean VK_SCR_GrabBackBuffer(void)
 			// after a sub-ms frame. Retry short blocking waits on the SAME fence;
 			// a timeout never gives us an image. Back off for genuinely long waits.
 			const unsigned int shortwaits = vk_short_acquire_wait ? 32 : 0;
-			const double deadline = vk_short_acquire_wait ? Sys_DoubleTime() + 5.0 : 0;
 			unsigned int timeouts = 0;
-			static qboolean stuck;
 			for (;;)
 			{
-				uint64_t ns = stuck ? 50000000u : timeouts < shortwaits ? 500000u : 1000000000u;
+				uint64_t ns = stuck ? 50000000u : timeouts < shortwaits ? 500000u : 250000000u;
 				VkResult err = vkWaitForFences(vk.device, 1, &vk.acquirefences[vk.acquirenext%ACQUIRELIMIT], VK_FALSE, ns);
 
 				if (err == VK_SUCCESS)
 				{
 					retries = timeouts;
-					stuck = false;
 					break;
 				}
 				else if (err == VK_TIMEOUT)
 				{
 					if (stuck)
 						return false;
-					if (++timeouts >= shortwaits + 5 || (shortwaits && Sys_DoubleTime() >= deadline))
+					++timeouts;
+					if (Sys_DoubleTime() >= deadline)
 					{	//FTESurf Patch 2841: closed the game. A hidden window may get no image for as long as it is hidden:
 						//let the game run on, and look again each frame.
-						Con_Printf(CON_WARNING "Vulkan: no image from the window system for 5 seconds. Waiting for one.\n");
+						Con_Printf(CON_WARNING VK_NOIMAGE_TEXT);
 						stuck = true;
 						return false;
 					}
@@ -6481,6 +6751,7 @@ qboolean VK_SCR_GrabBackBuffer(void)
 		}
 		VkAssert(vkResetFences(vk.device, 1, &vk.acquirefences[vk.acquirenext%ACQUIRELIMIT]));
 	}
+	stuck = false;
 	vk.bufferidx = vk.acquirebufferidx[vk.acquirenext%ACQUIRELIMIT];
 	vkph.wait = Sys_DoubleTime() - vkph.waitstart;	//FTESurf Patch 2204
 
@@ -6602,6 +6873,7 @@ qboolean VK_SCR_GrabBackBuffer(void)
 	}
 	// Both frame-start clear passes transition the depth/stencil attachment from UNDEFINED.
 	VKBE_RestartFrame();
+	VK_MemoryTell();	//FTESurf Patch 2927
 
 	{
 		int rp = vk.frame->backbuf->rpassflags;
@@ -6864,8 +7136,7 @@ qboolean	VK_SCR_UpdateScreen			(void)
 			Sys_LockConditional(vk.submitcondition);	//annoying, but required for it to be reliable with respect to other things.
 			Sys_ConditionSignal(vk.submitcondition);
 			Sys_UnlockConditional(vk.submitcondition);
-			Sys_WaitOnThread(vk.submitthread);
-			vk.submitthread = NULL;
+			VK_JoinSubmitThread();
 		}
 #endif
 		//make sure any work is actually done BEFORE the swapchain gets destroyed
@@ -7291,6 +7562,30 @@ qboolean VK_FramePaceable(void)
 #endif
 }
 
+/*FTESurf Patch 2926: the image after a present. This waited without an end, so a desktop that froze or crashed held this
+  thread in the driver and the main thread with it: the game took a whole core, could not be told to quit and saved nothing.
+  The wait now goes in slices. It goes on for as long as the desktop takes (a hidden window may get no image until it is
+  shown), but once somebody waits for this thread to end it has half a second left. Without the image, acquireowed.*/
+#define VK_ACQUIRE_SLICE 50000000u
+static VkResult VK_AcquireImage(uint64_t timeout, int r)
+{
+	double giveup = 0;
+	for (;;)
+	{
+		VkResult err = vkAcquireNextImageKHR(vk.device, vk.swapchain, timeout, vk.acquiresemaphores[r], vk.acquirefences[r], &vk.acquirebufferidx[r]);
+		if (!timeout || (err != VK_TIMEOUT && err != VK_NOT_READY))
+			return err;
+		if (vk.neednewswapchain)
+		{
+			const double now = Sys_DoubleTime();
+			if (!giveup)
+				giveup = now + 0.5;
+			else if (now >= giveup)
+				return err;
+		}
+	}
+}
+
 void VK_DoPresent(struct vkframe *theframe)
 {
 	VkResult err;
@@ -7370,10 +7665,10 @@ void VK_DoPresent(struct vkframe *theframe)
 			--vk.acquirecredits;
 		request:
 			r = vk.acquirelast%ACQUIRELIMIT;
-			timeout = !refill && vk.acquirelast == VK_AcquireRead(&vk.acquirenext) ? UINT64_MAX : 0;
+			timeout = !refill && vk.acquirelast == VK_AcquireRead(&vk.acquirenext) ? VK_ACQUIRE_SLICE : 0;
 			if (source)
 				source->request = Sys_DoubleTime();
-			err = vkAcquireNextImageKHR(vk.device, vk.swapchain, timeout, vk.acquiresemaphores[r], vk.acquirefences[r], &vk.acquirebufferidx[r]);
+			err = VK_AcquireImage(timeout, r);
 			switch(err)
 			{
 			case VK_SUBOPTIMAL_KHR:
@@ -7408,6 +7703,8 @@ void VK_DoPresent(struct vkframe *theframe)
 			case VK_TIMEOUT:	//'success', yet still no result
 			case VK_NOT_READY:
 				++vk.acquiremisses;
+				if (timeout)
+					vk.acquireowed = true;
 				// A real last-image miss needs recovery. A poll losing a race
 				// with the consumer does not: that frame still owes us a present.
 				if (theframe->refill ? !vk.acquirecredits : vk.acquirelast == VK_AcquireRead(&vk.acquirenext))
@@ -7554,6 +7851,7 @@ int VK_Submit_Thread(void *arg)
 		VK_Submit_DoWork();
 	}
 	Sys_UnlockConditional(vk.submitcondition);
+	vk_submitended = true;
 	return true;
 }
 #endif
@@ -7579,8 +7877,7 @@ void VK_Submit_Work(VkCommandBuffer cmdbuf, VkSemaphore semwait, VkPipelineStage
 	{	//if we're trying to kill the submission thread, don't post work to it - instead wait for it to die cleanly then do it ourselves.
 		Sys_ConditionSignal(vk.submitcondition);
 		Sys_UnlockConditional(vk.submitcondition);
-		Sys_WaitOnThread(vk.submitthread);
-		vk.submitthread = NULL;
+		VK_JoinSubmitThread();
 		Sys_LockConditional(vk.submitcondition);	//annoying, but required for it to be reliable with respect to other things.
 	}
 #endif
@@ -7905,6 +8202,69 @@ qboolean VK_EnumerateDevices (void *usercontext, void(*callback)(void *context, 
 	return true;
 }
 
+/*FTESurf Patch 2930: the built shaders were only kept by a clean exit, and written over the old file. After a crash or a power
+  cut everything built since the start was lost, or the file was cut short: the next start stuttered through it all again.
+  They are saved behind the loading card too, when the last maps built any, on a thread of their own, and the finished file
+  takes the old one's place.*/
+#define VK_PCACHE_FILE "vulkan.pcache"
+static struct
+{
+	void *thread, *lock;	//lock: vkMergePipelineCaches must not meet the thread's read
+	volatile qboolean busy;
+	size_t saved;			//as the file has it
+} vk_pcache;
+/*In front of the file. NVIDIA's driver crashes on a file that was cut short, so the game died at every start until the file
+  was deleted: the driver only gets one that is whole. An older game sees another card's file and leaves it.*/
+struct vk_pcache_mark
+{
+	unsigned int length, version, vendor, device;	//as VkPipelineCacheHeaderVersionOne, of no card
+	unsigned int magic, size;
+	unsigned int hash[2];
+};
+#define VK_PCACHE_MAGIC 0x31534f57	//"WOS1"
+static struct vk_pcache_mark VK_PipelineCacheMark(const qbyte *data, size_t size)
+{
+	struct vk_pcache_mark mark = {sizeof(mark), VK_PIPELINE_CACHE_HEADER_VERSION_ONE, 0, 0, VK_PCACHE_MAGIC, (unsigned int)size};
+	unsigned long long h = 0xcbf29ce484222325ull, w;
+	size_t i;
+	for (i = 0; i < size; i += sizeof(w))
+	{
+		w = 0;
+		memcpy(&w, data + i, min(sizeof(w), size - i));
+		h = (h ^ w) * 0x100000001b3ull;
+		h ^= h >> 32;
+	}
+	mark.hash[0] = (unsigned int)h;
+	mark.hash[1] = (unsigned int)(h >> 32);
+	return mark;
+}
+void VK_PipelineCacheLock(qboolean lock)
+{
+	if (!vk_pcache.lock)
+		return;
+	if (lock)
+		Sys_LockMutex(vk_pcache.lock);
+	else
+		Sys_UnlockMutex(vk_pcache.lock);
+}
+/*FTESurf Patch 2933: Mesa's Vulkan for Intel's Ivy Bridge, Haswell and Bay Trail (2012 to 2014) says itself that it is
+  incomplete, by a conformance version of 0 (hasvk's is_alpha). Vulkan is the default on Linux, so those computers got it.
+  OpenGL draws there.*/
+static qboolean VK_IncompleteDriver(VkPhysicalDevice gpu, const VkPhysicalDeviceProperties *legacy, uint32_t instanceversion)
+{
+#ifdef VK_API_VERSION_1_2
+	VkPhysicalDeviceVulkan12Properties props12 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES};
+	VkPhysicalDeviceProperties2 props = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &props12};
+	PFN_vkGetPhysicalDeviceProperties2 query;
+	if (legacy->vendorID != 0x8086 || min(legacy->apiVersion, instanceversion) < VK_API_VERSION_1_2 ||
+		!(query = (PFN_vkGetPhysicalDeviceProperties2)vkGetInstanceProcAddr(vk.instance, "vkGetPhysicalDeviceProperties2")))
+		return false;
+	query(gpu, &props);
+	return !props12.conformanceVersion.major && !props12.conformanceVersion.minor;
+#else
+	return false;
+#endif
+}
 //initialise the vulkan instance, context, device, etc.
 qboolean VK_Init(rendererstate_t *info, const char *const*sysextnames, unsigned int numsysext, qboolean (*createSurface)(void), void (*dopresent)(struct vkframe *theframe))
 {
@@ -7937,6 +8297,9 @@ qboolean VK_Init(rendererstate_t *info, const char *const*sysextnames, unsigned 
 		{&vk.khr_swapchain,					VK_KHR_SWAPCHAIN_EXTENSION_NAME,				NULL,							true, NULL, " Nothing will be drawn!"},
 		{&vk.khr_get_memory_requirements2,	VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME,&vk_khr_get_memory_requirements2,true, NULL, NULL},
 		{&vk.khr_dedicated_allocation,		VK_KHR_DEDICATED_ALLOCATION_EXTENSION_NAME,		&vk_khr_dedicated_allocation,	true, NULL, NULL},
+#ifdef VK_EXT_memory_budget
+		{&vk.ext_memory_budget,				VK_EXT_MEMORY_BUDGET_EXTENSION_NAME,			&vk_ext_memory_budget,			true, NULL, NULL},	//FTESurf Patch 2927
+#endif
 		{&vk.khr_push_descriptor,			VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME,			&vk_khr_push_descriptor,		true, NULL, NULL},
 		{&vk.amd_rasterization_order,		VK_AMD_RASTERIZATION_ORDER_EXTENSION_NAME,		&vk_amd_rasterization_order,	false, NULL, NULL},
 #ifdef VKLAT_REFLEX
@@ -8176,6 +8539,7 @@ qboolean VK_Init(rendererstate_t *info, const char *const*sysextnames, unsigned 
 		VkPhysicalDevice *devs;
 		char *s = info->subrenderer;
 		int wantdev = -1;
+		char gpulist[1024] = "";	//FTESurf Patch 2932
 		if (*s)
 		{
 			if (!Q_strncasecmp(s, "GPU", 3))
@@ -8231,6 +8595,15 @@ qboolean VK_Init(rendererstate_t *info, const char *const*sysextnames, unsigned 
 				continue;
 			}
 
+			if (wantdev != i && Q_strcasecmp(props.deviceName, info->subrenderer) && VK_IncompleteDriver(devs[i], &props, app.apiVersion))
+			{	//FTESurf Patch 2933
+				Con_Printf(CON_WARNING "vulkan: the driver for \"%s\" is incomplete, not used (vid_renderer \"vulkan GPU%u\" uses it all the same)\n", props.deviceName, i);
+				continue;
+			}
+			//FTESurf Patch 2932: two of the same are one choice
+			if (!strstr(va("|%s|", gpulist), va("|%s|", props.deviceName)))
+				Q_strncatz(gpulist, va("%s%s", *gpulist?"|":"", props.deviceName), sizeof(gpulist));
+
 			if (!vk.gpu)
 			{
 				gpuidx = i;
@@ -8267,7 +8640,7 @@ qboolean VK_Init(rendererstate_t *info, const char *const*sysextnames, unsigned 
 			}
 			else
 			{
-				if (!Q_strcasecmp(props.deviceName, info->subrenderer))
+				if (!Q_strcasecmp(props.deviceName, *info->subrenderer?info->subrenderer:vk_gpu.string))	//FTESurf Patch 2932
 					pri = 0;
 			}
 
@@ -8279,6 +8652,7 @@ qboolean VK_Init(rendererstate_t *info, const char *const*sysextnames, unsigned 
 			}
 		}
 		free(devs);
+		Cvar_ForceSet(&vk_gpu_list, gpulist);
 
 		if (!vk.gpu)
 		{
@@ -8380,6 +8754,7 @@ qboolean VK_Init(rendererstate_t *info, const char *const*sysextnames, unsigned 
 		case VK_PHYSICAL_DEVICE_TYPE_CPU:				type = "software"; break;
 		}
 		Cvar_ForceSet(&vid_gpu_kind, (*type == '(')?"":type);	//FTESurf Patch 2726
+		Cvar_ForceSet(&vk_gpu_active, props.properties.deviceName);	//FTESurf Patch 2932
 
 #ifdef VK_API_VERSION_1_2
 		if (*props12.driverInfo)
@@ -8850,6 +9225,7 @@ qboolean VK_Init(rendererstate_t *info, const char *const*sysextnames, unsigned 
 	}
 
 	vkGetPhysicalDeviceMemoryProperties(vk.gpu, &vk.memory_properties);
+	VK_MemoryInit();	//FTESurf Patch 2927
 
 	{
 		VkCommandPoolCreateInfo cpci = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
@@ -8917,10 +9293,33 @@ qboolean VK_Init(rendererstate_t *info, const char *const*sysextnames, unsigned 
 	{
 		VkPipelineCacheCreateInfo pci = {VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
 		qofs_t size = 0;
-		pci.pInitialData = FS_MallocFile("vulkan.pcache", FS_ROOT, &size);
-		pci.initialDataSize = size;
+		qbyte *file = FS_MallocFile(VK_PCACHE_FILE, FS_ROOT, &size);
+		struct vk_pcache_mark mark;
+		if (file && size > sizeof(mark))
+		{
+			size -= sizeof(mark);
+			mark = VK_PipelineCacheMark(file + sizeof(mark), size);
+			if (!memcmp(&mark, file, sizeof(mark)))
+			{
+				pci.pInitialData = file + sizeof(mark);
+				pci.initialDataSize = size;
+			}
+		}
+		if (!pci.pInitialData)
+		{
+			if (file)
+				Con_DPrintf("Vulkan: %s is cut short, damaged or from an older version. The shaders are built again\n", VK_PCACHE_FILE);
+			size = 0;
+		}
 		VkAssert(vkCreatePipelineCache(vk.device, &pci, vkallocationcb, &vk.pipelinecache));
-		FS_FreeFile((void*)pci.pInitialData);
+		vk_pcache.saved = size;	//FTESurf Patch 2930
+		if (developer.ival)
+		{	//a file of another card or driver is refused without an error
+			size_t kept = 0;
+			vkGetPipelineCacheData(vk.device, vk.pipelinecache, &kept, NULL);
+			Con_DPrintf("Vulkan: %s has %u KB, the driver took %u KB\n", VK_PCACHE_FILE, (unsigned int)(size>>10), (unsigned int)(kept>>10));
+		}
+		FS_FreeFile(file);
 	}
 
 	if (VK_CreateSwapChain())
@@ -8946,6 +9345,66 @@ qboolean VK_Init(rendererstate_t *info, const char *const*sysextnames, unsigned 
 	if (!vk.khr_ray_query)
 		Cvar_LockUnsupportedRendererCvar(&r_shadow_raytrace, "0");
 	return true;
+}
+static void VK_PipelineCacheWrite(void)
+{
+	size_t size = 0;
+	void *data = NULL;
+	vfsfile_t *f;
+	qboolean ok = false;
+	VK_PipelineCacheLock(true);
+	if (vkGetPipelineCacheData(vk.device, vk.pipelinecache, &size, NULL) == VK_SUCCESS && size && size <= 0x7fffffff && (data = calloc(1, size)))	//valgrind says nvidia isn't initialising this.
+		ok = vkGetPipelineCacheData(vk.device, vk.pipelinecache, &size, data) == VK_SUCCESS;
+	VK_PipelineCacheLock(false);
+	if (ok && (f = FS_OpenVFS(VK_PCACHE_FILE".new", "wbp", FS_ROOT)))
+	{
+		const struct vk_pcache_mark mark = VK_PipelineCacheMark(data, size);
+		ok = VFS_WRITE(f, &mark, sizeof(mark)) == (int)sizeof(mark) && VFS_WRITE(f, data, size) == (int)size;
+		VFS_CLOSE(f);
+		if (ok && !FS_Rename(VK_PCACHE_FILE".new", VK_PCACHE_FILE, FS_ROOT))
+		{	//Windows does not rename over a file
+			FS_Remove(VK_PCACHE_FILE, FS_ROOT);
+			ok = FS_Rename(VK_PCACHE_FILE".new", VK_PCACHE_FILE, FS_ROOT);
+		}
+		if (ok)
+			vk_pcache.saved = size;
+		else
+			FS_Remove(VK_PCACHE_FILE".new", FS_ROOT);	//a full disk: the old file stays
+	}
+	free(data);
+}
+#ifdef MULTITHREAD
+static int VK_PipelineCacheThread(void *arg)
+{
+	VK_PipelineCacheWrite();
+	vk_pcache.busy = false;
+	return 0;
+}
+#endif
+static void VK_PipelineCacheJoin(void)
+{
+#ifdef MULTITHREAD
+	if (vk_pcache.thread)
+		Sys_WaitOnThread(vk_pcache.thread);
+	vk_pcache.thread = NULL;
+#endif
+}
+//Main thread, behind the loading card.
+void VK_PipelineCacheSave(void)
+{
+#ifdef MULTITHREAD
+	size_t size = 0;
+	if (!vk.pipelinecache || vk.devicelost || vk_pcache.busy ||
+		vkGetPipelineCacheData(vk.device, vk.pipelinecache, &size, NULL) != VK_SUCCESS || size < vk_pcache.saved + 65536)
+		return;
+	VK_PipelineCacheJoin();
+	if (!vk_pcache.lock && !(vk_pcache.lock = Sys_CreateMutex()))
+		return;
+	vk_pcache.busy = true;
+	vk_pcache.thread = Sys_CreateThread("vkpcache", VK_PipelineCacheThread, NULL, THREADP_IDLE, 0);
+	if (!vk_pcache.thread)
+		vk_pcache.busy = false;
+#endif
 }
 void VK_Shutdown(void)
 {
@@ -8981,16 +9440,10 @@ void VK_Shutdown(void)
 		vkDestroyCommandPool(vk.device, vk.cmdpool, vkallocationcb);
 	VK_DestroyRenderPasses();
 
+	VK_PipelineCacheJoin();
 	if (vk.pipelinecache)
 	{
-		size_t size;
-		if (VK_SUCCESS == vkGetPipelineCacheData(vk.device, vk.pipelinecache, &size, NULL))
-		{
-			void *ptr = Z_Malloc(size);	//valgrind says nvidia isn't initialising this.
-			if (VK_SUCCESS == vkGetPipelineCacheData(vk.device, vk.pipelinecache, &size, ptr))
-				FS_WriteFile("vulkan.pcache", ptr, size, FS_ROOT);
-			Z_Free(ptr);
-		}
+		VK_PipelineCacheWrite();
 		vkDestroyPipelineCache(vk.device, vk.pipelinecache, vkallocationcb);
 		vk.pipelinecache = VK_NULL_HANDLE;
 	}
