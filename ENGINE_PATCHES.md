@@ -109,6 +109,128 @@
 
 **Verified.** A real Tab key in the console: `exec bin`, `exec cfg/bin`, `exec test/p9` and `exec cfg/test/p9` each complete to a name that runs.
 
+## Patch 2903 — Bomb Surf: the bomb's beeps rise and fall with its flight (client QC)
+
+**Problem.** Lex, 28 Dec: "I want a basic doppler effect for the bomb ... I want it to be subtle, you can hear it, but natural enough it's not annoying." The Doppler setting covers world sounds, not this one.
+
+**Change.** `Bomb_Doppler`: the beep's pitch is multiplied by 1 + closing speed / 16000, held between 0.84 and 1.22 (sound's own 13500 u/s would double it at bomb speeds). `Bomb_DopplerFrame` keeps it right while a beep plays; the beeper follows the bomb (`SOUNDFLAG_FOLLOW`). On whether or not `snd_doppler` is.
+
+**Verified.** Printed on a rig (`bomb_debug`): base pitch 1.90, 1.98 closing at 671 u/s, 1.81 leaving at 810.
+
+## Patch 2902 — Dizzy: the view leaves the body (client QC)
+
+**Problem.** Lex: "Dizzy effect should make you third person like in TF2, smooth out and in like the crash."
+
+**Change.** `Battle_DizzyBoom`/`Battle_DizzyView`: 135 units behind and a little above in 0.4 s, back in 0.4 s before you can move, never through a wall (`QP_CamRoom`); with less than 80 units of room it goes above them instead. The aim is not touched. A first-person spectator sees the same. The dizzy sway is 0.45 of its size from outside.
+
+**Verified.** On a rig: out of the body in about 0.4 s, held behind it for the 3 s, back in first person as it stands up. On OpenGL and Vulkan, at 20 and 150 ms. With a wall behind it rises and looks down instead of staying in the head.
+
+## Patch 2901 — Dizzy: a ringing in the ears (client QC, one sound)
+
+**Problem.** Lex: "can you make a slight ringing/flashbang ringing sound too?"
+
+**Change.** `ragman/dizzy_ring.wav`, made by `tools/battle_sounds.py`: three close high tones that fade over the 3 seconds, for the dizzy player only, on `CHAN_BODY`. The file is looked for first, so a client without it stays silent.
+
+**Verified.** On a rig with a mixer that plays into nothing, `s_show 2` lists the ring beside the birds while dizzy, at 53 of their 71. It is heard once a client release carries the file.
+
+## Patch 2900 — The bat does not swing by itself (server and client QC)
+
+**Problem.** Lex: "EVERY TIME THE VIEW SWITCHES TO A NEW PLAYER THE BAT SWINGS. Or when I spawn in it swings sometimes?" The bat was drawn swinging on any change of the server's event count. A spawn sets the count to 0, and a watched player's count arrives some frames after the camera.
+
+**Change.** A change within 0.35 s of the bat coming into view, or to 0, is taken over without a swing. The server counts 1 to 31, so 0 is only ever a spawn (it was 0 to 31); `WP_FireFrame` and `WP_SwingInputFrame` count the same way.
+
+**Verified.** Three real clients on a rig, one of them out and stepping its first-person view through the others, who had swung three and five times: the build before drew five swings in seven steps, this one none (each change logged as "not drawn: arriving"). A swing on spawning did not happen on either build in two respawns after swings, so for that the rule is in place but not shown to help.
+
+## Patch 2899 — Battle and Bomb Surf: a slight halo, not a glow (client QC)
+
+**Problem.** Lex: "people glow to much in battle surf, the trails are way to hardcore. I wanted it to be more of a Counter-Strike 'We've added a slight halo for the players but it's almost un-noticable' but a big stronger ... in the distance they glow like a bulb. Same with the balls".
+
+**Change.** Players: the halo's ink at 0.34, its disc at 0.2, gone by 4200 units, colours 65 % team and part white, the light on the body 14 (`cl_battle_light`). Trails: 3 units wide (8), alpha 0.24, 0.6 s. Balls in the air about a third, on the ground about a quarter; the ball's streak 0.36 (0.6).
+
+**Verified.** Looked at on a rig at 150, 300, 600, 900 and 1300 units: an outline near, no bulb far. The same on Vulkan.
+
+## Patch 2898 — Knockout replays: every one, 2 seconds, through the right eyes (client QC)
+
+**Problem.** Lex: "WHEN i DIED IN BATTLESURF i DIDN'T SEE ANY REPLAY, I want to see the replay of the player who killed me in first person and on the hit, it going into third person. In bomb surf, it should show you the bomb homing in on you ... display the last 2 seconds (Increased from 1.5) and also ensure the replay correctly resets the ragdoll". Only a round's last knockout had one, and it drew the live ragdoll, already further on.
+
+**Change.** `Battle_RecFrame` keeps 96 frames of everyone: pose, launched body, balls, bomb. A replay (`Battle_ReplayStart`) starts at each knockout you are in and at a round's last, 2 seconds back: through the hitter's eyes with their bat, 0.1 s past the hit, then outside in 0.4 s and round the body. If you hit them, through theirs. A bomb: from behind and over it (no room there: from over it, else from the bomb itself), its holder's eyes before that. Only recorded bodies are drawn, and only as far as the ragdoll has been recorded, so a launch is always seen from its start. Others are drawn as late as that player saw them (`Battle_Rtt`), so the bat meets what it hit. 30 Hz and small while you still play.
+
+**Verified.** Pictures every 0.12 s on a rig, at 20 and 150 ms, OpenGL and Vulkan: knocked out by a bot while the round goes on (its eyes with the bat, the hit, outside 0.10 to 0.11 s after it, the body from its launch to rest), knocking one out (its eyes), a bomb hunting you and somebody else (behind it, into the victim, the body), and one that blows up in its holder's hands.
+
+## Patch 2897 — Bomb Surf: a stick where somebody blew up (server QC)
+
+**Problem.** Lex: "when someone dies make them drop a stick on their dead body."
+
+**Change.** `Battle_Knock`: a blast's victim leaves a stick beside the body unless they carried one (which drops as before). At most 12 lie about, the oldest goes.
+
+**Verified.** Seen on a rig, in the server's log and the picture, after a serve that ran out and after a hunt.
+
+## Patch 2896 — Free for all: the map's deathmatch spawns (server QC)
+
+**Problem.** Lex: "In the FFA mode for battlesurf/bombsurf i'm going to use info_player_deathmath and for the TDM modes im going to use info_player_counterterrorist info_player_terrorist. Make sure that if the deathmath spawn count it high enough to use them in FFA."
+
+**Change.** `Battle_Spot`: in a free for all the `info_player_deathmatch` entities are used when there are at least 4 and at least as many as players; else both teams' spawns, as before. Team modes use the teams' own. Developer 2 prints the spawn chosen.
+
+**Verified.** surf_courtyard with 8 and with 2 `info_player_deathmatch` added to its entities, five players: with 8 every start is one of the 8, with 2 it is one of the teams' 32.
+
+## Patch 2895 — Bomb Surf: the bat makes players dizzy (server and client QC)
+
+**Problem.** Lex: "allow hitting players in bombsurf gamemode, dizzy for 3seconds."
+
+**Change.** The bat's hit zone runs in Bomb Surf too; a hit dizzies as a baseball does (`battle_dizzy`), not whoever has the bomb, and not again until 1.5 s after they stand. A swing that met a player costs no recovery for missing the bomb. A serve given to a dizzy player counts from the end of it.
+
+**Verified.** On a rig: a hit shown and given, the bot dizzy for 3.0 s with the birds; a second swing at it at once does nothing.
+
+## Patch 2894 — Battle Surf: the fireball (server and client QC)
+
+**Problem.** Lex: "Can you add a new ball, the fireball, I want it to do the homing like a standard ball, but like 2x, and it be like 50% faster, and burning hot. Replace all weapon_hegrenade/s? on the map with this."
+
+**Change.** A ball kind (`btl_bkind`, `ENTWIRE_BALL2`): every hit 1.5 times as fast, drift 800 u/s², orange, in flames, with a light. `btl_fires` counts them inside the five; thrown first; with five balls one takes a baseball's place. Map `weapon_hegrenade`s spawn one, back 20 s after it is taken, as balls are.
+
+**Verified.** On a rig: picked up with full hands, thrown first, 2491 u/s off the bat, met and dizzied a bot 600 units away.
+
+## Patch 2893 — Battle Surf: a hit ball drifts to whom it was hit at (server and client QC)
+
+**Problem.** Lex: "Make it so when the player hit's their ball, it drifts in the direction of another player, it's currently to hard to dizzy players".
+
+**Change.** `Battle_Drift`: at the hit the server takes the foe in clear sight nearest the ball's way within a cone, and bends the flight towards where they will be by up to `battle_drift` (400 u/s²) until the first bounce. The client flies the same path (`Battle_BallTrack`, state field 19), so the ball is where it is drawn; the server keeps the ball's recent places (`Battle_RingPush`) for swings at it, as it can no longer be worked out from one start.
+
+**Verified.** Simulated over ranges, speeds and aim errors before choosing 400: players surfing at 300 to 1500 u/s, 4 degrees of aim error: 300 to 700 units away 62 % hit (32 without drift, 78 a fireball), 700 to 1300 units 46 % (11, 66), 1300 to 2200 units 31 % (2, 48). A shot further than 17 degrees from everyone does not bend.
+
+## Patch 2892 — Battle Surf: five balls (server and client QC, lobby cfg)
+
+**Problem.** Lex: "Give people the ability to hold 5 balls and spawn them in with 5."
+
+**Change.** `battle_balls` 5 (2), `BTL_MAXBALLS` 5 (3), the HUD's row of five.
+
+**Verified.** Five at the start of a round and in the HUD.
+
+## Patch 2891 — Battle Surf: sticks and lances are kept, and a stick leaves the balls (server and client QC)
+
+**Problem.** Lex: "battlesurf like to reset you to bat when the round ends, but let players keep their stick/lance if you collect it. Allow players to use sticks and balls at the same time, but not with the lance. Make the weapon_scout spawn a stick, and a weapon_awp spawn a lance. Make the Lance an item just like the stick."
+
+**Change.** `btl_stick` holds the weapon number and stays over rounds until its owner is knocked out, when it drops. The lance takes both hands: no balls while it is held. Map scouts are sticks, AWPs lances. Taking one drops the other. The box above the balls says which.
+
+**Verified.** Both picked up on a rig, balls kept with the stick and gone with the lance. The stick was in the hands in the next round too, and the bat was back after a knockout.
+
+## Patch 2890 — Battle Surf: the last word (server QC)
+
+**Problem.** Lex: "I'm concerned that what ever we did has given low ping players like myself a unfar advantage? Some players have 300ping". Hits are judged on what the hitter's screen showed at any ping. But of two who swing at the same moment the one with the lower ping arrives first, by about half the difference (140 ms at 20 against 300), and the other's swing, made in good faith, was thrown away with them.
+
+**Change.** Someone knocked out by a swing keeps the swing already under way, or a click sent before their screen could show the knockout (`input_servertime`). `Battle_LastWordStep` carries it through from where they were, against what they saw, and both can go down; a round waits for it. `battle_lastword 0` turns it off.
+
+**Verified.** Two real clients 58 units apart that swing on the same chat line, one at 20 ms and one at 300 (`rig/relay.py` holds its packets), seven rounds each. Without this the lower ping won all seven. With it six were a double knockout and one a win for the lower ping (the other's click came too late). At equal pings seven of seven were double.
+
+## Patch 2889 — Battle Surf: the bat takes timing again (server and client QC)
+
+**Problem.** Lex: "I noticed in battlesurf my bat hits were extremely quick and snappy in the latest update ... And I feel like maybe we lost some timing skill?" A player: "I think melee range probably gotta be nerfed". P2794's hit zone was open for 240 ms, almost from the click, and reached well past the bat.
+
+**Change.** The bat hits from 0.10 s (`STICK_HIT0`) to 0.24 s (`STICK_HIT1`) after the click, the time it takes to cross (0.05 to 0.29 before), 60 degrees to either side (75). Its reach is the weapon's own length and 8 units (a bat 88, a stick 122, a lance 190 before), at most 28 more for two bodies closing fast (50), and for a real player's lag 10 and at most 16 by speed (18 and 24). The same numbers on both sides, so a hit shown is still a hit given.
+
+Also found by those runs: a client reports which tick of the players near it its screen draws, but "near" grew only with its own speed. Somebody flying at a standing swinger was left out, and the server used its estimate (43 ms, 95 units at 2200 u/s, off at 300 ms): 2 of 7 shown hits were refused. `WP_SwingReport` now counts the closing speed.
+
+**Verified.** A bot flown past at 2200 u/s, one click a pass, the click 0, 50, 100, 150 or 200 ms early. Up to 100 ms early all but one hit is still shown and given; 200 ms early hits 12 to 15 of 18, where the build before hit every one. Shown against given over 67 shown hits at 20, 150 and 300 ms: none refused, one given that was not shown.
+
 ## Patch 2887 — Vulkan's sun shadows stay together while you move (engine vk_backend.c)
 
 **Problem.** Lex, on bhop_canals: "the shadows atlas was misaligned, they moved out of order of each other and made massive cuts in the shadow". Since P2502 Vulkan keeps the map's own shadows between frames and slides them as you move, along one of the two axes the wrong way: each cascade was off by twice the distance since it was last drawn, each by its own. Standing still, or just drawn, it was right, and P2502 was only checked in stills.
