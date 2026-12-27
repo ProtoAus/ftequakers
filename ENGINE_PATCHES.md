@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2814 — The other bodies, headcrabs and mattresses are walk-through too (cfg/maps entity fixes)
+
+**Problem.** P2761 made one body near the start of bhop_canals walk-through, as in CS:S. Lex, 27 Dec, about the other 27: "yes". They are 18 more `prop_ragdoll`s on bhop_canals (bodies, headcrabs, mattresses) and nine headcrabs on ahop_outlands. All are debris (spawnflags 4) that also carries `solid` 6, so each stood solid in the pose it was placed in, not where its doll fell.
+
+**Change.** `cfg/maps/entfix_bhop_canals.cfg` sets `solid` to 0 on every `prop_ragdoll` of the map, and the new `cfg/maps/entfix_ahop_outlands.cfg` does the same there. No other map has a solid one.
+
+**Verified.** The applier compiled out of the engine, on both real lumps: 19 and 9 objects modified, 2,694 and 933 objects before and after, only that value different. In the game the player was dropped at five or more spots round each of the 28, with `sv_entfix 0` and with the fix: 27 held the player up or pushed them aside before and let them fall to the floor now. The last, a corpse on bhop_canals, lies in a gap where no player fits. The physent digest moves near them, as in P2761: `pm_verify` refuses (cannot say) an older run on either map unless it is loaded with `sv_entfix 0`. The lobbies need both files together with the client.
+
 ## Patch 2813 — Four more shaders are ready before the first step (Vulkan; engine vk_backend.c)
 
 **Problem.** Found in a sweep of 296 maps, each on an empty shader cache: on 13 a shader was still built while the player walked, 4 to 19 ms each. The player's trail in the two views of water; flames, their sprites and smoke in a reflection of its own multisampled target; an animated budget water; and a water that reads no view of its own (`#CHEAPOPAQUE`), drawn inside another water's view.
