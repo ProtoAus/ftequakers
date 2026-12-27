@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2887 — Vulkan's sun shadows stay together while you move (engine vk_backend.c)
+
+**Problem.** Lex, on bhop_canals: "the shadows atlas was misaligned, they moved out of order of each other and made massive cuts in the shadow". Since P2502 Vulkan keeps the map's own shadows between frames and slides them as you move, along one of the two axes the wrong way: each cascade was off by twice the distance since it was last drawn, each by its own. Standing still, or just drawn, it was right, and P2502 was only checked in stills.
+
+**Change.** The sign in `VKBE_SunKeptWindow`. `R_SunCascadeProjection` already flips Y once.
+
+**Verified.** bhop_canals, 24 spots reached in ten quick steps, the kept shadows against ones drawn afresh (`vk_source_sun_kept 0`): the part of the picture that differs falls from up to 16.4% to 1.0% at most, where the player's own moving shadow is (two fresh pictures: up to 0.6%). OpenGL has no shadow out of place (its largest difference is the light level still settling). No message from the validation layer. tools/test_vk_sun_kept_window.py: 14,234 moves, none off; with the old sign 14,183 are.
+
 ## Patch 2886 — The console's list no longer covers the description (engine console.c)
 
 **Problem.** With no room under the console window, the list opens above the typing line, half over the description that is there.

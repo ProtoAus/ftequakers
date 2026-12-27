@@ -13950,9 +13950,9 @@ static qboolean VKBE_SunKeptWindow(const struct vk_sun_kept *k, const vec3_t ori
 	VectorSubtract(origin, k->anchor, d);
 	if (fabs(DotProduct(d, axes[0])) > halfdepth * drift)
 		return false;
-	// Viewport x follows axes[2]; Vulkan's flipped clip y runs against axes[1] (see the cascade's view and projection).
+	// Viewport x follows axes[2]; y follows axes[1]: R_SunCascadeProjection flips it once, Vulkan's clip again (P2887).
 	dx = lround(DotProduct(d, axes[2]) / scale);
-	dy = lround(-DotProduct(d, axes[1]) / scale);
+	dy = lround(DotProduct(d, axes[1]) / scale);
 	if (labs(dx) > margin || labs(dy) > margin)
 		return false;
 	*offx = margin + dx;
