@@ -4694,7 +4694,7 @@ static float VKBE_LineWidth(unsigned int blendflags, unsigned int permu)
 	float w = 1;
 	if (blendflags & SBITS_LINES)
 	{
-		if (shaderstate.curbatch && shaderstate.curbatch->buildmeshes == R_DB_Poly)
+		if (shaderstate.curbatch && (shaderstate.curbatch->buildmeshes == R_DB_Poly || shaderstate.curbatch->buildmeshes == Surf_BlendKeepMesh))	//the second: Patch 2856's
 			w = gl_line_width.value;
 		else if (shaderstate.curbatch == &shaderstate.dummybatch)
 			w = gl_2dline_width.value;
@@ -7681,7 +7681,7 @@ static void BE_DrawMeshChain_Body(void)
 	else if (altshader->flags & SHADER_HASCURRENTRENDER)
 	{
 		qboolean flat = VKBE_FlatRefractPane(altshader);
-		if (!(flat && vk.rendertarg == vkbe_flatcopytarget && TEXLOADED(*VKBE_CurrentRenderSlot())))
+		if (!(flat && vk.rendertarg == vkbe_flatcopytarget && TEXLOADED(*VKBE_CurrentRenderSlot()) && !(shaderstate.curbatch->flags & BEF_FRESHCOPY)))	//Patch 2856
 		{
 			if (!T_Gen_CurrentRender(false))
 				return; // Don't sample a stale copy from another view.
@@ -11698,7 +11698,8 @@ static void VKBE_SplitView(void)
 	BE_WaterViewport(r_refdef.pxrect);
 }
 
-static void BE_SubmitMeshesSortList(batch_t *sortlist, batch_t **ordered)
+//blend: ordered is its list (FTESurf Patch 2856)
+static void BE_SubmitMeshesSortList(batch_t *sortlist, batch_t **ordered, const blendorder_t *blend)
 {
 	extern int r_skyroomlevel;
 	batch_t *batch;
@@ -11708,13 +11709,34 @@ static void BE_SubmitMeshesSortList(batch_t *sortlist, batch_t **ordered)
 		cl.worldmodel && cl.worldmodel->fromgame == fg_new && !(r_refdef.flags & RDF_NOWORLDMODEL);
 	const qboolean panes = vk_refract_rects.ival && shaderstate.mode == BEM_STANDARD && !r_refdef.recurse && vk.rendertarg && !vk_splitview;	//Patch 2765
 	qboolean pane;
+	int known = 0;	//Patch 2856: the draws up to the blend order's next copy are 1: anywhere, 2: inside its rect
+	const unsigned char *copy = (blend && panes) ? blend->copy : NULL;
+	size_t at;
 	run.count = 0;
 	for (batch = ordered ? *ordered++ : sortlist; batch; batch = ordered ? *ordered++ : batch->next)
 	{
 		if (batch->meshes == batch->firstmesh)
 			continue;
-		pane = panes && VKBE_PaneRunBatch(batch);
-		if (!pane)
+		if (copy)
+		{	//Patch 2765's panes with all that is drawn before the next one
+			at = ordered - 1 - blend->list;
+			if (known && !vk_panerun.calls)
+				VKBE_PaneRunEnd();	//it did not draw after all
+			else if (known == 1 || (known && copy[at]))
+				VKBE_PaneRunDrawn();
+			if (known == 1 || !vk_panerun.active)
+				known = 0;
+			if (copy[at])
+			{
+				known = copy[at];
+				vk_panerun.known = vk_panerun.follows = known == 2;
+				memcpy(vk_panerun.rect, blend->rect[at], sizeof(vk_panerun.rect));
+				vk_panerun.calls = 0;
+				vk_panerun.active = true;
+			}
+		}
+		pane = panes && !known && VKBE_PaneRunBatch(batch);
+		if (!pane && !known)
 			VKBE_PaneRunEnd();
 #ifdef RTLIGHTS
 		if (VKBE_TryReuseSourceReceiver(batch))
@@ -12481,12 +12503,20 @@ void VKBE_SubmitMeshes (batch_t **worldbatches, batch_t **blist, int first, int 
 	extern void R_SkyroomBoxBackstop(void);	//FTESurf Patch 2306
 	batch_t **orderedlists[SHADER_SORT_COUNT] = {0};
 	batch_t **paneorder = VKBE_PaneOrder(blist, first, stop, orderedlists);
+	blendorder_t *blend;
 	int i;
 
 	for (i = first; i < stop; i++)
 	{
 		if (i == SHADER_SORT_SKY)
 			R_SkyboxSortBegin();
+		if (i == SHADER_SORT_BLEND && first > SHADER_SORT_SEETHROUGH && stop > SHADER_SORT_NEAREST && shaderstate.mode == BEM_STANDARD &&
+			(blend = Surf_BlendOrder(worldbatches, blist, orderedlists)))
+		{	//FTESurf Patch 2856: ADDITIVE and NEAREST with it
+			BE_SubmitMeshesSortList(NULL, blend->list, blend);
+			Surf_BlendOrderFree(blend);
+			break;
+		}
 		if (worldbatches)
 		{
 #ifdef GLQUAKE
@@ -12502,12 +12532,12 @@ void VKBE_SubmitMeshes (batch_t **worldbatches, batch_t **blist, int first, int 
 			{
 				unsigned int count;
 				batch_t **ordered = VKBE_OpaqueList(worldbatches, &count);
-				BE_SubmitMeshesSortList(worldbatches[i], ordered);
+				BE_SubmitMeshesSortList(worldbatches[i], ordered, NULL);
 			}
 			else
-				BE_SubmitMeshesSortList(i == SHADER_SORT_BLEND ? Surf_ViewBlendRuns(worldbatches) : worldbatches[i], NULL);	//Patch 2307
+				BE_SubmitMeshesSortList(i == SHADER_SORT_BLEND ? Surf_ViewBlendRuns(worldbatches) : worldbatches[i], NULL, NULL);	//Patch 2307
 		}
-		BE_SubmitMeshesSortList(blist[i], orderedlists[i]);
+		BE_SubmitMeshesSortList(blist[i], orderedlists[i], NULL);
 		if (i == SHADER_SORT_SKY && shaderstate.mode == BEM_STANDARD)
 			R_SkyroomBoxBackstop();	//a sky room view with no sky face in front still gets its box
 	}

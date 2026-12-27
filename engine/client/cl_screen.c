@@ -5096,7 +5096,12 @@ static void SCR_ScreenShot_f (void)
 		//Draw it now, as GL reads it now (`screenshot x; quit`, a cvar change after it); not in a recorded run, where
 		//the extra frame would add a .view row (Rec_ViewFrame): there the next frame is the shot.
 		if (!((int)cl.playerview[0].statsf[57] & 2))
+		{	//FTESurf Patch 2857: a whole frame from the console, not menuqc or csqc drawing where it may not (pr_menu.c)
+			qboolean oldwarndraw = r_refdef.warndraw;
+			r_refdef.warndraw = false;
 			SCR_UpdateScreen();
+			r_refdef.warndraw = oldwarndraw;
+		}
 		return;
 	}
 #endif

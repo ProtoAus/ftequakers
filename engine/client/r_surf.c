@@ -2268,11 +2268,14 @@ static void Surf_ChainStats_f(void)
 	surf_chainstats.sharedseq = shared;
 }
 static cvar_t r_blendsort_walk;	//FTESurf Patch 2307, below
+static void BT_Register(void);	//FTESurf Patch 2856, r_blendtree.h
+static void BT_Flush(void);
 static void Surf_BlendStats_f(void);
 void Surf_ChainRegister(void)
 {
 	Cvar_Register(&r_chainlist_verify, "Graphical Nicaties");	//renderer.c GRAPHICALNICETIES
 	Cvar_Register(&r_blendsort_walk, "Graphical Nicaties");	//FTESurf Patch 2307
+	BT_Register();
 	Cmd_AddCommandD("r_blendsort_walk_stats", Surf_BlendStats_f, "Debug: how r_blendsort_walk ordered the views since the last call.");
 	Cmd_AddCommandD("r_chainlist_stats", Surf_ChainStats_f, "Debug: show the r_chainlist_verify counts since the last call.");
 }
@@ -2769,6 +2772,8 @@ static void *Surf_BlendRuns(model_t *m, batch_t **batches)
 	surf_blendstats.runs += nruns;
 	return mem;
 }
+
+#include "r_blendtree.h"	//FTESurf Patch 2856
 
 /*
 FTESurf Patch 138: the last cluster pair we actually resolved for the PRIMARY view.
@@ -4678,7 +4683,7 @@ void Surf_DrawWorld (void)
 		//backwards for alpha.  Must be after the walk has filled the batches and
 		//before they are submitted.
 		Surf_SortBlendedChains(cl.worldmodel->batches);
-		blendruns = Surf_BlendRuns(cl.worldmodel, cl.worldmodel->batches);	//FTESurf Patch 2307
+		blendruns = BT_Ready() ? NULL : Surf_BlendRuns(cl.worldmodel, cl.worldmodel->batches);	//FTESurf Patch 2307, 2856
 
 		TRACE(("dbg: calling BE_DrawWorld\n"));
 		r_refdef.scenevis = surfvis;
@@ -4770,6 +4775,7 @@ void Surf_DeInit(void)
 
 	Alias_Shutdown();
 	Shader_ResetRemaps();
+	BT_Flush();	//FTESurf Patch 2856
 }
 
 void Surf_Clear(model_t *mod)
@@ -4805,6 +4811,8 @@ void Surf_Clear(model_t *mod)
 		mod->vbos = vbo->next;
 		BE_ClearVBO(vbo, false);
 	}
+	if (bt.model && (mod == bt.model || mod->submodelof == bt.model))
+		BT_Flush();	//FTESurf Patch 2856
 
 	if (!mod->submodelof)
 	{

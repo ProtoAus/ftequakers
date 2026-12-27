@@ -2179,6 +2179,20 @@ static qboolean GLBE_PaneRunCopy(int *rx, int *ry, int *rw, int *rh)
 	*rx = x0, *ry = y0, *rw = x1 - x0, *rh = y1 - y0;
 	return true;
 }
+static void GLBE_PaneRunStale(const int *rect)
+{	//rect has been drawn in since; NULL: anywhere
+	if (!rect)
+		be_panerun.whole = true;
+	else if (be_panerun.stale[2] <= be_panerun.stale[0])
+		memcpy(be_panerun.stale, rect, sizeof(be_panerun.stale));
+	else if (rect[2] > rect[0] && rect[3] > rect[1])
+	{
+		be_panerun.stale[0] = min(be_panerun.stale[0], rect[0]);
+		be_panerun.stale[1] = min(be_panerun.stale[1], rect[1]);
+		be_panerun.stale[2] = max(be_panerun.stale[2], rect[2]);
+		be_panerun.stale[3] = max(be_panerun.stale[3], rect[3]);
+	}
+}
 static void GLBE_PaneRunDrawn(const batch_t *pane)
 {
 	const shader_t *sh = pane->shader->remapto ? pane->shader->remapto : pane->shader;
@@ -2192,17 +2206,7 @@ static void GLBE_PaneRunDrawn(const batch_t *pane)
 		return;
 	R_RotateForEntity(m, modelview, pane->ent, pane->ent->model);
 	Matrix4_Multiply(r_refdef.m_projection_std, modelview, mvp);
-	if (!R_AliasScreenRect(pane, mvp, rect))
-		be_panerun.whole = true;
-	else if (be_panerun.stale[2] <= be_panerun.stale[0])
-		memcpy(be_panerun.stale, rect, sizeof(rect));
-	else if (rect[2] > rect[0] && rect[3] > rect[1])
-	{
-		be_panerun.stale[0] = min(be_panerun.stale[0], rect[0]);
-		be_panerun.stale[1] = min(be_panerun.stale[1], rect[1]);
-		be_panerun.stale[2] = max(be_panerun.stale[2], rect[2]);
-		be_panerun.stale[3] = max(be_panerun.stale[3], rect[3]);
-	}
+	GLBE_PaneRunStale(R_AliasScreenRect(pane, mvp, rect) ? rect : NULL);
 }
 
 /*FTESurf Patch 2766: a multisampled scene's copy is one resolve straight into $currentrender's texture: the resolve target
@@ -2299,7 +2303,7 @@ static void T_Gen_CurrentRender(int tmu, qboolean pane)
 	//r_refract_fbo 0 (pane FALSE), scripted shaders, particles and r_nearestsort 0 copy per batch.
 	if (pane && r_nearestsort.ival && !shaderstate.force2d && GLBE_FlatRefractPane())
 	{
-		if (be_flatcopied && TEXVALID(shaderstate.temptexture))
+		if (be_flatcopied && TEXVALID(shaderstate.temptexture) && !(shaderstate.curbatch->flags & BEF_FRESHCOPY))	//Patch 2856
 		{
 			GL_MTBind(tmu, GL_TEXTURE_2D, shaderstate.temptexture);
 			return;
@@ -4828,7 +4832,7 @@ static void BE_SubmitMeshChainDraw(qboolean usetesselation)
 		//2D drawline — the hit-marker reticle — draws through the dummybatch (gl_2dline_width);
 		//everything else (particle trails, etc.) stays 1px.  glLineWidth is driver-clamped (GLBE_Init).
 		float lw = 1;
-		if (shaderstate.curbatch && shaderstate.curbatch->buildmeshes == R_DB_Poly)
+		if (shaderstate.curbatch && (shaderstate.curbatch->buildmeshes == R_DB_Poly || shaderstate.curbatch->buildmeshes == Surf_BlendKeepMesh))
 			lw = bound(1, gl_line_width.value, gl_maxlinewidth);
 		else if (shaderstate.curbatch == &shaderstate.dummybatch)
 			lw = bound(1, gl_2dline_width.value, gl_maxlinewidth);
@@ -12425,6 +12429,52 @@ static void GLBE_SubmitNearest(batch_t *world, batch_t *dynamic)
 	GLBE_SubmitNearestSome(dynamic, GLBE_PickLate);
 }
 
+//FTESurf Patch 2856: the view's BLEND, ADDITIVE and NEAREST draws in one order. False: a bucket at a time, as before
+static qboolean GLBE_SubmitBlendOrder(batch_t **world)
+{
+	blendorder_t *o = Surf_BlendOrder(world, shaderstate.mbatches, NULL);
+	batch_t *stacksave[256], **save = stacksave;
+	unsigned int i, j, k;
+	const int *run = NULL;	//of the last copy: where all drawn since is
+	if (!o)
+		return false;
+	GLBudget_Set(GPUB_TRANSPARENT);
+	be_panerun.whole = true;
+	if (o->count > countof(stacksave))
+		save = BZ_Malloc(sizeof(*save) * o->count);
+	for (i = 0; i < o->count; i = j)
+	{	//neighbours of a kind as the list they would be; an entity's batch goes back to its own list after
+		for (j = i; j < o->count && o->kind[j] == o->kind[i] && (j == i || !o->copy[j]); j++)
+			save[j] = o->list[j]->next;
+		if (o->copy[i])
+		{	//Patch 2765's: a copy of what changed since the last one
+			GLBE_PaneRunStale(run);
+			run = (o->copy[i] == 2) ? o->rect[i] : NULL;
+			be_panerun.active = r_refract_copyrect.ival && !r_refdef.recurse;
+			be_panerun.calls = 0;
+		}
+		for (k = i; k < j; k++)
+			o->list[k]->next = (k+1 < j) ? o->list[k+1] : NULL;
+		if (o->kind[i] == BLENDORDER_NEAREST)
+			GLBE_SubmitNearest(NULL, o->list[i]);
+		else
+		{
+			be_nopanedepth = o->kind[i] == BLENDORDER_GLASS;	//GLBE_SubmitNearestSome
+			GLBE_SubmitMeshesSortList(o->list[i]);
+			be_nopanedepth = false;
+		}
+		if (o->copy[i] && (!be_panerun.active || be_panerun.calls != 1))
+			run = NULL;
+		be_panerun.active = false;
+		for (k = i; k < j; k++)
+			o->list[k]->next = save[k];
+	}
+	if (save != stacksave)
+		BZ_Free(save);
+	Surf_BlendOrderFree(o);
+	return true;
+}
+
 void R_SkyboxSortBegin(void);	//gl_warp.c, FTESurf Patch 1237
 void R_SkyroomBoxBackstop(void);	//gl_warp.c, FTESurf Patch 2306
 batch_t *Surf_ViewBlendRuns(batch_t **worldbatches);	//r_surf.c, FTESurf Patch 2307
@@ -12445,6 +12495,9 @@ void GLBE_SubmitMeshes (batch_t **worldbatches, int start, int stop)
 			layerstart = GLBE_DeferPaneLayers();
 			deferred = true;
 		}
+		if (i == SHADER_SORT_BLEND && stop >= SHADER_SORT_NEAREST && start > SHADER_SORT_SEETHROUGH && shaderstate.mode == BEM_STANDARD &&
+			GLBE_SubmitBlendOrder(worldbatches))
+			break;	//FTESurf Patch 2856: ADDITIVE and NEAREST with it
 		if (i == SHADER_SORT_BLEND && r_blendsort.ival == 2)
 		{
 			GLBudget_Set(GPUB_TRANSPARENT);

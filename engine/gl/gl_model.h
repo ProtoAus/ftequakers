@@ -1288,6 +1288,21 @@ static inline void Surf_ChainNote(model_t *m, struct batch_s *b)
 	}
 }
 
+//FTESurf Patch 2856: a view's see-through draws, back to front (client/r_blendtree.h)
+enum {BLENDORDER_BLEND, BLENDORDER_ADDITIVE, BLENDORDER_NEAREST,	//an entity's batch, as it stands in that sort's list
+	BLENDORDER_WORLD, BLENDORDER_GLASS};	//a batch of its own; and one of Refract glass
+typedef struct blendorder_s
+{
+	unsigned int count;
+	struct batch_s **list;	//NULL at the end
+	unsigned char *kind;
+	unsigned char *copy;	//1: takes a new screen copy. 2: and all drawn from it to the next copy is inside rect
+	int (*rect)[4];	//left, top, right, bottom in the view's framebuffer pixels
+} blendorder_t;
+blendorder_t *Surf_BlendOrder(struct batch_s **world, struct batch_s **things, struct batch_s ***ordered);
+void Surf_BlendOrderFree(blendorder_t *o);
+void Surf_BlendKeepMesh(struct batch_s *batch);
+
 //FTESurf Patch 2307: a world batch just given a mesh by the walk; logged when it is a blended one (see model_t.blendmark).
 static inline void Surf_BlendNote(model_t *m, struct batch_s *b)
 {

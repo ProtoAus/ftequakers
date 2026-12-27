@@ -72,6 +72,42 @@
 
 **Verified.** `make -n` after a touch of `bspfile.h`: the new rule compiles the plugin, the old one does nothing; without a touch the new rule does nothing. NanoPi, bhop_canals: engine e49a70601 with the plugin before it ends with that error at the first player, with its own plugin 12 players run without one.
 
+## Patch 2857 — A Vulkan screenshot prints no error (engine cl_screen.c)
+
+**Problem.** Lex, on Vulkan: `screenshot` could leave a red "Detected attempt to draw to framebuffer where framebuffer is not valid" in the console, and so in the picture (kitsune_005).
+
+**Change.** P2764's `screenshot` draws a whole frame from inside the console command, where `r_refdef.warndraw` says that QuakeC may not draw. It is now off for that frame and put back after it, as the other places that draw a frame of their own do.
+
+**Verified.** Vulkan, surf_kitsune and surf_gigapede, 7 screenshots each: none now.
+
+## Patch 2856 — Everything see-through in one back-to-front order (engine client/r_blendtree.h, r_surf.c, gl_backend.c, vk_backend.c)
+
+**Problem.** Lex, surf_kitsune and surf_gigapede on both renderers: far red glass over the near wall, zone lines in front of the glass, the trail behind it, a far pillar with holes, floors and walls that swap as you move. Two causes:
+- See-through things were drawn a kind at a time: the world's blended faces, then entities and script polygons, then additive ones, then Refract glass. Whatever sat in a later kind covered what was in front of it.
+- Inside the first kind, P2307's walk order leaves faces that cross, or share a leaf, in either order. OpenGL then repaired it a pair at a time, which cannot end where three faces lie over each other in a ring.
+
+**Change.** `r_blendtree 1` (the default; 0 is the old order; needs `r_blendsort` on, OpenGL's 2 leaves it out):
+- At the map's start its see-through faces, those of the world and of brush entities at rest, go once into a BSP tree of their own, split where one crosses another's plane. Read far side, node, near side, such a tree is exactly back to front from any eye. No map lists, no distances, nothing compared a frame.
+- What moves (zones, trails, script polygons, particles, moving brushes) is dropped down the tree into the gap it is in, and cut where it spans one, unless the slice would be under a pixel and a half on screen or, for a particle, an eighth of its size (32 units at most). What is off screen is left out. Past 6,000 cuts a view (`BT_CUTS`) the larger side has all of one. Models go by their centre.
+- Draws of one material join again when nothing between them overlaps on screen (`r_blendtree_merge`).
+- A Refract pane takes a new screen copy only when something drawn since the last one lies behind it, so glass now bends the glass behind it. The copy is of the part of the screen that needs it, through P2198's and P2765's pane runs. At most `r_blendtree_copies` (12) panes a view take one, the largest on screen; the rest bend the last copy, as all did before. 0: no limit.
+- Two draws are asked for their exact outlines only where rectangles round their spheres meet.
+- A map the tree cannot be made for keeps the old order; `r_blendtree_info` says so.
+- `r_blendtree_info` prints what the tree holds and costs. `r_blendtree_check 1` looks at every pair of flat things that overlap on screen and counts those drawn the wrong way round.
+
+**Verified.** Linux, NVIDIA. `r_blendtree_check 1` allows what the cutting allows, measured against the plane that parts the two.
+- All 301 maps from three views each: 8.7 million overlapping pairs on OpenGL and 7.1 million on Vulkan (there before the limit of screen copies went in), none the wrong way round. 41 of the maps have no see-through faces to order; none of the others kept the old order.
+- The camera moved over surf_kitsune and surf_gigapede in small steps: 5.6 million pairs on the two renderers, none. A restart, a renderer switch and map changes: 5.5 million, none.
+- The owner's 14 save views look right and the same on both. Vulkan validation with synchronisation, on those and on five maps with the most glass: no message.
+- Cost at 1080p, old order to new: surf_kitsune and surf_gigapede 0 to 0.05 ms more on Vulkan, 0.34 less to 0.08 more on OpenGL. The dearest views found, Vulkan: surf_trick_xmasjungle_b16_v4's spawn 2.0 to 3.5 ms (OpenGL 3.5 to 5.7), surf_fruits_css 0.8 to 1.7-2.3, surf_izded 0.7 to 1.6, surf_sidelines 0.7 to 1.5, surf_pantheon 1.8 to 2.5, surf_agony's spawn 2.0 to 2.1. In the sweeps the order took over 0.2 ms of the processor on 14 (Vulkan) and 11 (OpenGL) of the 301 maps.
+- Three faults only timing or a picture beside the old order showed, with no pair wrong:
+  - surf_agony's spawn took 53 ms: 270 sheets of fog a unit apart, every particle cut on every sheet, each cut working its corners out again from the first. A cut corner is now worked out once and slices too thin to see are not made.
+  - surf_sidelines took 7.2 ms: 143 screen copies at some 45 us each. Hence the limit.
+  - Vulkan drew zone lines one pixel wide: `VKBE_LineWidth` knows script polygons by their builder, and a cut one has another. A test on `buildmeshes == R_DB_Poly` must also take `Surf_BlendKeepMesh`.
+- The Windows client compiles. It has not been run. No AMD or Intel card was tried.
+
+**Left.** Models that cross a pane go by their centre. Particles among themselves keep their effect's order. Decals, and script particles with an unlit decal look, still go before everything see-through. A moving brush keeps the order of its own faces. Past the limit of screen copies a small pane shows no other glass behind it.
+
 ## Patch 2855 — Water in the 3D sky on Vulkan (engine vk_backend.c)
 
 **Problem.** A map can put its sea in the 3D sky room (ahop_coast). On Vulkan that water was left out: bare sky or ground out to the horizon. Water took its reflection and refraction only in the main view and in portals.
