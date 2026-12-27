@@ -1577,6 +1577,25 @@ static qboolean R_ModelLightSettles(void)
 	return vc && vc->ival;
 }
 
+//FTESurf Patch 2817: the time this frame's model light samples took so far. A room of props coming back into view asks
+//for all their once-a-second re-samples in one frame (37 props, 344 rays, 2.5 ms on bhop_canals): past
+//MODELLIGHT_FRAMETIME the ones that still have a usable sample keep it, and are asked in one of the next frames.
+#define MODELLIGHT_FRAMETIME 0.0002
+static double modellightframe, modellightspent;	//realtime (one value a frame), seconds
+static qboolean R_ModelLightFrameSpent(void)
+{
+	return modellightframe == realtime && modellightspent >= MODELLIGHT_FRAMETIME;
+}
+static void R_ModelLightFrameSpend(double start)
+{
+	if (modellightframe != realtime)
+	{
+		modellightframe = realtime;
+		modellightspent = 0;
+	}
+	modellightspent += Sys_DoubleTime() - start;
+}
+
 //FTESurf Patch 1280: every RF_WEAPONMODEL entity (knife, CS:GO arms, sleeve) samples r_refdef.vieworg, and on a
 //Source map each sample traces to every world light in range. One sample serves them all, kept while the eye is
 //still (re-sampled 4 times a second: the plugin's remembered light, Patch 1283, settles) and for up to
@@ -1696,8 +1715,8 @@ void R_WarmSourceModelLights(void)
 	cvar_t *memo, *walls, *occlusion, *lights, *blend;
 	entity_t hint;
 	qboolean nosun;
-	int i, attempts = 0, solved = 0;
-	double begin;
+	int i, attempts = 0, solved = 0, folds = 0;
+	double begin, foldtime = 0;
 	if (r_srclight_warm.value != 1 || !r_srclight.ival || !cl_baselines || !cl.worldmodel ||
 		cl.worldmodel->loadstate != MLS_LOADED || !(cl.worldmodel->engineflags & MDLF_SOURCEBSP) ||
 		!(cl.worldmodel->engineflags & MDLF_SOURCEWIDEMEMO) || !cl.worldmodel->LightPointSource || !cl.worldmodel->LightPointFold ||
@@ -1718,6 +1737,7 @@ void R_WarmSourceModelLights(void)
 	// build the sun mesh here. A different decision at draw is a cache miss.
 	nosun = r_shadows.value == 2 || (r_shadows.value == -1 && qrenderer == QR_OPENGL);
 	memset(&hint, 0, sizeof(hint));
+	R_AnimateLight();	//FTESurf Patch 2817: r_modellight_seq as the first frame will have it
 	for (i = 1; i < cl_baselines_count && attempts < 1536; ++i)
 	{
 		const entity_state_t *state = &cl_baselines[i];
@@ -1734,7 +1754,7 @@ void R_WarmSourceModelLights(void)
 				break;
 		if (a != 3)
 			continue;
-		if (Sys_DoubleTime() - begin >= .150)
+		if (Sys_DoubleTime() - begin - foldtime >= .150)
 			break;
 		VectorCopy(state->origin, hint.origin);
 		hint.scale = state->scale / 16.0f;
@@ -1743,8 +1763,34 @@ void R_WarmSourceModelLights(void)
 		attempts++;
 		if (R_SampleModelSrcLight(&hint, model, NULL, nosun, hint.srclight))
 			solved++;
+		if (r_modellight_cache.ival && foldtime < .100)
+		{	//FTESurf Patch 2817: and the model light beside it, which the first sight of a room of props sampled in one
+			//frame. Kept as the entity's own cache entry, whose checks (place, sun, light state) decide if it is used.
+			modellightcache_t *cache = &modellightcache[i & (MODELLIGHTCACHE_BUCKETS-1)];
+			double start = Sys_DoubleTime();
+			if (cache->seq != r_modellight_seq)
+			{
+				R_SampleModelLightEx(&hint, model, NULL, cache->shadelight, cache->ambientlight, cache->lightdir, nosun);
+				VectorCopy(cache->shadelight, cache->shade0);
+				VectorCopy(cache->ambientlight, cache->ambient0);
+				VectorCopy(cache->lightdir, cache->dir0);
+				cache->blend = 0;
+				cache->alternate = false;
+				VectorCopy(hint.origin, cache->origin);
+				cache->keynum = i;
+				cache->model = model;
+				cache->fold = true;
+				cache->nosun = nosun;
+				cache->src = 0;	//R_ModelSrcLight finds the sample above in the plugin's cache
+				cache->time = realtime;
+				cache->seq = r_modellight_seq;
+				folds++;
+			}
+			foldtime += Sys_DoubleTime() - start;
+		}
 	}
-	Con_Printf("r_srclight_warm: %d of %d samples, %.2f ms\n", solved, attempts, (Sys_DoubleTime()-begin)*1000);
+	Con_Printf("r_srclight_warm: %d of %d samples, %.2f ms; %d model lights, %.2f ms\n", solved, attempts,
+		(Sys_DoubleTime()-begin-foldtime)*1000, folds, foldtime*1000);
 }
 
 //the sample is taken when the fold's is (cache, its bucket: the fold resampled unless cachehit) and kept beside it
@@ -1767,8 +1813,12 @@ static void R_ModelSrcLight(entity_t *e, model_t *clmodel, const float *samplepo
 			return;
 		}
 	}
-	if (!R_SampleModelSrcLight(e, clmodel, samplepoint, nosun, e->srclight))
-		e->srclight[0][3] = 0;
+	{
+		double start = Sys_DoubleTime();
+		if (!R_SampleModelSrcLight(e, clmodel, samplepoint, nosun, e->srclight))
+			e->srclight[0][3] = 0;
+		R_ModelLightFrameSpend(start);	//FTESurf Patch 2817
+	}
 	if (slot && cache->seq == r_modellight_seq)
 	{
 		memcpy(slot, e->srclight, sizeof(e->srclight));
@@ -1915,15 +1965,18 @@ static qboolean R_CalcModelLightingAtPoint(entity_t *e, model_t *clmodel, const 
 			if (r_modellight_cache.ival)
 			{
 				qboolean exact;
+				qboolean spent = R_ModelLightFrameSpent();	//FTESurf Patch 2817
+				double age;
 				cache = &modellightcache[(unsigned int)e->keynum & (MODELLIGHTCACHE_BUCKETS-1)];
 				VectorSubtract(e->origin, cache->origin, moved);
+				age = realtime - cache->time;
 				//Identity fallback also depends on physical placement (fractional +24/-24 rounding).
 				exact = cache->alternate == (samplepoint != NULL) &&
 					VectorEquals(cache->origin, e->origin) &&
 					(!samplepoint || VectorEquals(cache->samplepoint, samplepoint)) && cache->fold == R_ModelLightFold(clmodel) &&
 					cache->nosun == nosun &&	//FTESurf Patch 1917
-					(!R_ModelLightSettles() || (realtime >= cache->time &&
-					 realtime - cache->time < 1 + (e->keynum & 63) * (1/64.0)));	//Patch 1283; spread, not all in one frame
+					(!R_ModelLightSettles() || (age >= 0 &&
+					 (spent || age < 1 + (e->keynum & 63) * (1/64.0))));	//Patch 1283; spread, not all in one frame
 				//FTESurf Patch 1398: on a Source map (where a sample traces world lights) a model that moved keeps the
 				//sample it wrote up to 1/rate s while within 64 units of where it was taken (P1280's rule for the view
 				//model), the interval spread by keynum so a swarm does not re-sample in one frame: surf_centipedes'
@@ -1934,7 +1987,7 @@ static qboolean R_CalcModelLightingAtPoint(entity_t *e, model_t *clmodel, const 
 					cache->model == clmodel && cache->nosun == nosun && (cl.worldmodel->engineflags & MDLF_SOURCEBSP) && realtime >= cache->time;
 				if (cache->seq == r_modellight_seq && (exact ||
 					(own && DotProduct(moved, moved) < 64*64 &&
-					 realtime - cache->time < (0.75 + (e->keynum & 15) * (1/32.0)) / rate)))
+					 age < (0.75 + (e->keynum & 15) * (1/32.0)) * (spent ? 2 : 1) / rate)))
 				{
 					R_ModelLightShown(cache, shadelight, ambientlight, lightdir);
 					cachehit = true;	//fall through to the per-frame dlight/clamp tail
@@ -1956,7 +2009,9 @@ static qboolean R_CalcModelLightingAtPoint(entity_t *e, model_t *clmodel, const 
 
 			if (!cachehit)
 			{
+				double start = Sys_DoubleTime();
 				R_SampleModelLightEx(e, clmodel, samplepoint, shadelight, ambientlight, lightdir, nosun);
+				R_ModelLightFrameSpend(start);
 				/*r_speeds "ModelLight Samples": props that actually re-walked the world
 				  lightmap this frame. ~0 in the good steady state; ~= visible-prop count
 				  with the cache off or when a flickering style defeats it globally; ticks

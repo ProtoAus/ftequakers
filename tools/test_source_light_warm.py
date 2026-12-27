@@ -62,6 +62,19 @@ static bool solve(model_t *m,const float *p,bool nosun,float *out) {
 static void AngleVectors(const float *angles,float *x,float *y,float *z) {
     assert(angles[0]==27); x[0]=1;y[1]=-1;z[2]=1;
 }
+#define MODELLIGHTCACHE_BUCKETS 4096
+static struct {unsigned seq;double time;bool alternate,fold,nosun;vec3_t samplepoint,origin,shadelight,ambientlight,lightdir,shade0,ambient0,dir0;
+    int keynum,src;model_t *model;float blend;} modellightcache_store[MODELLIGHTCACHE_BUCKETS];
+typedef __typeof__(modellightcache_store[0]) modellightcache_t;
+#define modellightcache modellightcache_store
+static cvar_t r_modellight_cache={1,1};
+static unsigned r_modellight_seq=1;
+static double realtime=9;
+static int folds_taken, animated;
+static void R_AnimateLight(void) {++animated;}
+static void R_SampleModelLightEx(entity_t *e, model_t *m, const float *p, vec3_t s, vec3_t a, vec3_t d, bool nosun) {
+    assert(e && m && !p && nosun==expect_nosun); ++folds_taken; for (int k=0;k<3;k++) {s[k]=1;a[k]=2;d[k]=3;}
+}
 '''
 checks = r'''
 static void expect(int n) {calls=0;R_WarmSourceModelLights();assert(calls==n);}
@@ -88,12 +101,21 @@ int main(void) {
     w.loadstate=0;expect(0);w.loadstate=1;
     cl_baselines=NULL;expect(0);cl_baselines=baselines;
     r_srclight.ival=0;expect(0);r_srclight.ival=1;
+    // Patch 2817: the entity's own model light entry beside it, once per light state
+    assert(animated>0 && folds_taken==1);
+    assert(modellightcache[9].seq==1 && modellightcache[9].keynum==9 && modellightcache[9].model==&mdl && modellightcache[9].fold &&
+        modellightcache[9].nosun && modellightcache[9].time==9 && modellightcache[9].dir0[0]==3 && VectorEquals(modellightcache[9].origin,valid.origin));
+    for (int i=1;i<9;i++) assert(!modellightcache[i].seq);
+    r_modellight_seq=2;expect(1);assert(folds_taken==2 && modellightcache[9].seq==2 && !modellightcache[9].nosun);
+    r_modellight_seq=3;r_modellight_cache.ival=0;expect(1);assert(folds_taken==2);r_modellight_cache.ival=1;
     allow=0;expect(5);assert(sample[2]==-37);allow=1;
     assert(!memcmp(&baselines[9],&valid,sizeof(valid)));
     for (int i=1;i<2000;i++) baselines[i]=valid;
     cl_baselines_count=2000;expect(1536);
+    r_modellight_seq=4;folds_taken=0;expect(1536);assert(folds_taken==1536);
     step=.08;expect(1);
-    puts("PASS: GL/VK activation gates, exact sample hints, transformed illumination point, retry ladder and budgets");
+    r_modellight_seq=5;folds_taken=0;step=.012;expect(6);assert(folds_taken==6);	// the entries' time is not taken from the samples' (else 5)
+    puts("PASS: GL/VK activation gates, exact sample hints, transformed illumination point, retry ladder, model light entries and budgets");
 }
 '''
 body = '\n'.join(function(name) for name in ['R_ModelLightFold', 'R_SampleModelSrcLight', 'R_WarmSourceModelLights'])

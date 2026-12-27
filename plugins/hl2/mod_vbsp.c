@@ -100,6 +100,7 @@ static cvar_t *hl2_unvisedcull;	//FTESurf Patch 2172
 static cvar_t *hl2_visdebug;	//Opt-in area/leaf-walk statistics, not visibility behavior.
 static cvar_t *hl2_pvscache;	//FTESurf Patch 273: memoise the headnode descent
 static cvar_t *hl2_pvsmemo;		//FTESurf Patch 1261: keep each level's prop and displacement PVS verdicts
+static cvar_t *hl2_occlusion;	//FTESurf Patch 2819: func_occluder
 static cvar_t *hl2_propcand;	//FTESurf Patch 1889: the eye's slack for a view's static-prop candidate list (0 = walk all)
 static cvar_t *hl2_displacement_scale;
 static cvar_t *hl2_favour_ldr;
@@ -355,7 +356,7 @@ enum hllumps_e
 	VLUMP_TEXINFO		= LUMP_TEXINFO,
 	VLUMP_FACES_LDR		= LUMP_FACES,
 	VLUMP_LIGHTING_LDR	= LUMP_LIGHTING,
-//	VLUMP_FOO			= 9,//LUMP_CLIPNODES
+	VLUMP_OCCLUSION		= 9,	//FTESurf Patch 2819: func_occluder (vbsp_occluders.h)
 	VLUMP_LEAFS			= LUMP_LEAFS,
 //	VLUMP_FOO			= 11,//LUMP_MARKSURFACES
 	VLUMP_EDGES			= LUMP_EDGES,
@@ -833,6 +834,8 @@ typedef struct vbspinfo_s
 		unsigned int	memogen;
 		qboolean		cascademap, valid;
 	} propcand[R_MAX_RECURSE];
+	struct vbsp_occluders_s *occluders;	//FTESurf Patch 2819: vbsp_occluders.h; NULL without any
+	vec3_t			(*propbox)[2];	//...and each prop's bounds in the world, once its model is there ([0][0] > [1][0]: not yet)
 	qbyte			*propverdict;	//FTESurf Patch 1889: each prop's PROPV_* on the last frame that drew props (was staticprop_s.lastverdict)
 } vbspinfo_t;
 
@@ -857,11 +860,12 @@ the one that matters is index 170.
 #define PROPV_PVS			4	//its leaves are not in the view PVS
 #define PROPV_FRUSTUM		5	//off-screen
 #define PROPV_UNVISITED		6	//the loop never reached it this frame
-#define PROPV_MAX			7
+#define PROPV_OCCLUDED		7	//behind a func_occluder (Patch 2819)
+#define PROPV_MAX			8
 static const char *vbsp_propverdict[PROPV_MAX] =
 {
 	"drawn", "model not loaded", "faded out", "beyond hl2_propdist",
-	"PVS culled", "frustum culled", "not visited"
+	"PVS culled", "frustum culled", "not visited", "behind an occluder"
 };
 static struct
 {
@@ -11218,6 +11222,39 @@ static qboolean VBSP_CullBox (vec3_t mins, vec3_t maxs)
 	return false;
 }
 
+#include "vbsp_occluders.h"
+
+//FTESurf Patch 2819: prop i's own box, its model's bounds turned and scaled into the world. NULL until the model is there.
+static vec3_t *VBSP_PropBox(model_t *mod, vbspinfo_t *prv, size_t i, const entity_t *src)
+{
+	vec3_t *box;
+	int a, b;
+	const float scale = src->scale > 0 ? src->scale : 1;
+	if (!prv->propbox)
+	{
+		size_t n;
+		prv->propbox = plugfuncs->GMalloc(&mod->memgroup, sizeof(*prv->propbox) * prv->numstaticprops);
+		for (n = 0; n < prv->numstaticprops; n++)
+			prv->propbox[n][0][0] = 1;
+	}
+	box = prv->propbox[i];
+	if (box[0][0] > box[1][0])
+	{
+		if (!src->model || src->model->loadstate != MLS_LOADED || src->model->mins[0] > src->model->maxs[0])
+			return NULL;
+		VectorCopy(src->origin, box[0]);
+		VectorCopy(src->origin, box[1]);
+		for (a = 0; a < 3; a++)
+			for (b = 0; b < 3; b++)
+			{
+				float v0 = src->axis[a][b] * src->model->mins[a] * scale, v1 = src->axis[a][b] * src->model->maxs[a] * scale;
+				box[0][b] += min(v0, v1);
+				box[1][b] += max(v0, v1);
+			}
+	}
+	return box;
+}
+
 //FTESurf Patch 1760: an off-screen static caster within r_shadows 2's reach still throws its shadow on screen,
 //so it is submitted (the main pass culls it again, gl_alias.c R_CullEntityBox).  The sun map is a cube of half-side
 //r_shadows_distance centred a third of it ahead of the eye (Sh_OrthoAlignToFrustum); with its edge fade and the throw
@@ -13528,6 +13565,7 @@ static void VBSP_PrepareFrame(model_t *mod, refdef_t *r_refdef, int area, int cl
 				memset(prv->propverdict, PROPV_UNVISITED, prv->numstaticprops);
 			}
 		}
+		VBSP_OccludersView(prv, r_refdef);	//FTESurf Patch 2819
 #define PROP_VERDICT(v) do { \
 			vbsp_propstat.n[PROPV_UNVISITED]--; \
 			vbsp_propstat.n[v]++; \
@@ -13658,6 +13696,19 @@ static void VBSP_PrepareFrame(model_t *mod, refdef_t *r_refdef, int area, int cl
 						continue;
 					}
 					shadowonly = true;	//Patch 1766: off screen, in reach -- the shadow passes only
+				}
+				else if (vbsp_occview.num)
+				{	//FTESurf Patch 2819
+					vec3_t *box = VBSP_PropBox(mod, prv, i, src);
+					if (box && VBSP_Occluded(r_refdef->vieworg, box[0], box[1]))
+					{
+						if (!VBSP_ShadowCasterInReach(src, r))
+						{
+							PROP_VERDICT(PROPV_OCCLUDED);
+							continue;
+						}
+						shadowonly = true;
+					}
 				}
 			}
 
@@ -14984,8 +15035,8 @@ static void VBSP_AddLightToCube(vec3_t cube[6], const struct vworldlight_s *wl, 
 #define VLVC_FIRST	128			//a first sample's budget
 #define VLVC_BURST	64			//a call whose untraced lights carry over VLVC_BURSTSHARE of the light
 #define VLVC_BURSTSHARE	0.1f
-#define VLVC_FRAMEMS	1.0		//light traces a view may spend before later samples in it are held to VLVC_LATE
-#define VLVC_CALLMS		0.5		//and one sample: a burst where traces are long stops here, the rest estimated
+#define VLVC_FRAMEMS	0.4		//(P2817; was 1.0) light traces a view may spend before later samples in it are held to VLVC_LATE
+#define VLVC_CALLMS		0.25	//(P2817; was 0.5) and one sample: a burst where traces are long stops here, the rest estimated
 #define VLVC_LATE		4
 struct vlvcslot_s
 {
@@ -17124,6 +17175,7 @@ static qboolean VBSP_LoadModel(model_t *mod, qbyte *mod_base, size_t filelen, ch
 		//after LoadFaces (needs surfaces + surfedges) and LoadDisplacements
 		//(needs surfdisp), before the batch builder reads surf->envmap.
 		VBSP_LoadCubemaps							(mod, mod_base, &header.lumps[VLUMP_CUBEMAPS]);
+		VBSP_LoadOccluders							(mod, mod_base, basesize, header.lumps);	//FTESurf Patch 2819
 	}
 	free(luxtable);
 #endif
@@ -17868,6 +17920,7 @@ qboolean VBSP_Init(void)
 		hl2_novis = cvarfuncs->GetNVFDG("r_novis", "0", 0, "Draw every leaf, ignoring the PVS. Diagnostic: makes a vis problem visible by removing vis.", MAPOPTIONS);
 		hl2_clipflags = cvarfuncs->GetNVFDG("hl2_clipflags", "1", 0, "Debug: faster culling of off-screen map parts. 0 turns the shortcut off to compare.", MAPOPTIONS);
 		hl2_unvisedcull = cvarfuncs->GetNVFDG("hl2_unvisedcull", "1", 0, "Hides off-screen parts of maps that have no visibility data. 0 draws them all, which is slower.", MAPOPTIONS);
+		hl2_occlusion = cvarfuncs->GetNVFDG("hl2_occlusion", "1", 0, "Props wholly behind a map's own occluders (func_occluder) are not drawn, as in Source. 0 draws them.", MAPOPTIONS);
 		hl2_propcand = cvarfuncs->GetNVFDG("hl2_propcand", "256", 0, "Debug: how far you can move in units before the map's prop list is rebuilt. 0 rebuilds every frame.", MAPOPTIONS);
 		hl2_pvsmemo = cvarfuncs->GetNVFDG("hl2_pvsmemo", "1", 0, "Debug: reuses visibility results between frames to save frames. 0 recomputes every frame.", MAPOPTIONS);
 		hl2_pvscache = cvarfuncs->GetNVFDG("hl2_pvscache", "1", 0, "Debug: reuses visibility results to speed up the server. 0 turns it off to check for culling bugs.", MAPOPTIONS);

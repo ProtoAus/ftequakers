@@ -374,6 +374,7 @@ static void R_Budget_Publish(double now)
 //FTESurf Patch 1444: r_budget's window averages hide a single slow frame; this keeps the slowest frames since
 //r_frametime_reset, each with its own self time per budget group and what else it did
 cvar_t r_spikes = CVARFD("r_spikes", "0", 0, "Debug: keep the slowest frames and what caused them. Use r_frametime_dump to list them. 0 off, 1 on.");
+cvar_t r_spikes_over = CVARFD("r_spikes_over", "0", 0, "Debug: with r_spikes, print every frame that took longer than this many milliseconds, when it ended and what it was made of. 0 prints none.");
 #define SPIKE_KEEP 8
 typedef struct
 {
@@ -470,6 +471,7 @@ static qboolean R_Spikes_QCProfile(void)
 	return false;
 #endif
 }
+static void R_Spikes_Groups(char *out, size_t outsize, const float *grp);
 //once a frame, from RSpeedShow before R_Budget_Sample (which clears rspeeds_self when it is on)
 static void R_Spikes_Sample(void)
 {
@@ -573,6 +575,21 @@ static void R_Spikes_Sample(void)
 	R_Spikes_InputClear();
 	if (!r_budget.ival)
 		memset(rspeeds_self, 0, sizeof(rspeeds_self));
+	if (r_spikes_over.value > 0 && f.ms > r_spikes_over.value)
+	{	//FTESurf Patch 2815: a profiler's samples are matched to the frame by its end (perf record -k CLOCK_MONOTONIC)
+		char groups[256];
+		double ended = now;
+#ifdef __linux__
+		struct timespec ts;
+		if (!clock_gettime(CLOCK_MONOTONIC, &ts))
+			ended = ts.tv_sec + ts.tv_nsec / 1e9;
+#endif
+		*groups = 0;
+		R_Spikes_Groups(groups, sizeof(groups), f.grp);
+		Con_Printf("slow frame: %.2f ms, ended %.6f:%s; largest %s %.2f; compiles %u%s%s\n", f.ms, ended, groups,
+			budget_groups[f.topg].m[f.topm].name, f.topms, f.compiles, *f.qcf[0] ? "; qc " : "",
+			*f.qcf[0] ? va("%s %.2f, %s %.2f, %s %.2f", f.qcf[0], f.qcms[0], f.qcf[1], f.qcms[1], f.qcf[2], f.qcms[2]) : "");
+	}
 	if (f.ms <= spk.s[SPIKE_KEEP-1].ms)
 		return;
 	for (c = 0; f.ms <= spk.s[c].ms; c++)
@@ -2243,6 +2260,7 @@ void CLSCR_Init(void)
 	Cvar_Register(&r_budget_window, cl_screengroup);
 	Cvar_Register(&r_budget_csqc, cl_screengroup);	//FTESurf Patch 800
 	Cvar_Register(&r_spikes, cl_screengroup);	//FTESurf Patch 1444
+	Cvar_Register(&r_spikes_over, cl_screengroup);
 	Cvar_Register(&r_frametime, cl_screengroup);	//FTESurf Patch 801
 	Cvar_Register(&r_frametime_seconds, cl_screengroup);
 	Cvar_Register(&r_frametime_window, cl_screengroup);

@@ -1654,6 +1654,10 @@ static void VKBE_CheckStreamingResult(VkResult result, const char *operation, en
 			(unsigned long long)size, VK_VKErrorToString(result));
 }
 
+#define VK_STREAM_BLOCK (1u<<20)
+// FTESurf Patch 2816: blocks made behind the loading card, for the first view that needs more than the frames' chains hold.
+// The driver takes 0.4 to 3 ms for one, and each frame in flight asked for its own, of up to three kinds, in the same frames.
+static struct dynbuffer *vk_streamspare[DB_MAX];
 static struct dynbuffer *VKBE_AllocNewStreamingBuffer(struct dynbuffer **link, enum dynbuf_e type, VkDeviceSize minsize)
 {
 	VkBufferCreateInfo bufinf = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
@@ -1663,11 +1667,24 @@ static struct dynbuffer *VKBE_AllocNewStreamingBuffer(struct dynbuffer **link, e
 	struct dynbuffer *n = Z_Malloc(sizeof(*n));
 	VkResult result;
 	qboolean usestaging = (vk_usedynamicstaging & (1u<<type))!=0;
+	extern cvar_t r_spikes;
+	const double start = r_spikes.ival ? Sys_DoubleTime() : 0;
+
+	if (vk_streamspare[type] && link != &vk_streamspare[type] && minsize <= VK_STREAM_BLOCK)
+	{
+		Z_Free(n);
+		n = vk_streamspare[type];
+		vk_streamspare[type] = n->next;
+		n->offset = n->flushed = 0;
+		n->next = *link;
+		*link = n;
+		return n;
+	}
 
 	while(1)
 	{
 		bufinf.flags = 0;
-		bufinf.size = n->size = (1u<<20);
+		bufinf.size = n->size = VK_STREAM_BLOCK;
 		bufinf.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 		bufinf.queueFamilyIndexCount = 0;
 		bufinf.pQueueFamilyIndices = NULL;
@@ -1786,7 +1803,27 @@ static struct dynbuffer *VKBE_AllocNewStreamingBuffer(struct dynbuffer **link, e
 		}
 		n->next = *link;
 		*link = n;
+		if (start && link != &vk_streamspare[type])
+			Con_Printf("Vulkan streaming block: %.2f ms %s %u KiB\n", (Sys_DoubleTime() - start) * 1000, dynbuf_info[type].name, (unsigned int)(n->size >> 10));
 		return n;
+	}
+}
+// Behind the loading card. What the frames took from it stays theirs, so later maps have little or nothing to add.
+static void VKBE_StreamSpares(void)
+{
+	static const struct {enum dynbuf_e type; unsigned int count;} want[] = {{DB_VBO, 6}, {DB_EBO, 3}, {DB_UBO, 6}};
+	unsigned int i, n;
+	for (i = 0; i < countof(want); i++)
+	{
+		const struct dynbuffer *b;
+		for (n = 0, b = vk_streamspare[want[i].type]; b; b = b->next)
+			n++;
+		for (; n < want[i].count; n++)
+		{	// written once here: the first touch of fresh graphics memory is slow too
+			struct dynbuffer *n2 = VKBE_AllocNewStreamingBuffer(&vk_streamspare[want[i].type], want[i].type, 0);
+			if (n2->ptr)
+				memset(n2->ptr, 0, n2->size);
+		}
 	}
 }
 static size_t VKBE_UniformSpan(size_t bytes)
@@ -2317,6 +2354,13 @@ void VKBE_ShutdownFramePools(struct vkframe *frame)
 #endif
 	for (i = 0; i < DB_MAX; i++)
 	{
+		while(vk_streamspare[i])
+		{	//FTESurf Patch 2816: the spares go with the first frame
+			db = vk_streamspare[i];
+			vk_streamspare[i] = db->next;
+			db->next = frame->dynbufs[i];
+			frame->dynbufs[i] = db;
+		}
 		while(frame->dynbufs[i])
 		{
 			db = frame->dynbufs[i];
@@ -4594,6 +4638,8 @@ static inline struct pipeline_s *BE_FindPipeline(program_t *p, unsigned int flag
 }
 
 static struct pipeline_s *VKBE_WarmTake(program_t *p, unsigned int flags, unsigned int bits, unsigned int perm);
+static qboolean VKBE_LateWanted(unsigned int bits);
+static struct pipeline_s *VKBE_LateFind(program_t *p, unsigned int flags, unsigned int bits, unsigned int perm, qboolean *leaveout);
 static void BE_BindPipeline(program_t *p, unsigned int shaderflags, unsigned int blendflags, unsigned int permu, qboolean optional)
 {
 	struct pipeline_s *pipe;
@@ -4626,6 +4672,16 @@ static void BE_BindPipeline(program_t *p, unsigned int shaderflags, unsigned int
 	}
 
 	pipe = BE_FindPipeline(p, shaderflags, blendflags, permu);
+	if (!pipe && VKBE_LateWanted(blendflags))
+	{	//FTESurf Patch 2815: built beside the game; until then this draw is left out
+		qboolean leaveout = false;
+		pipe = VKBE_LateFind(p, shaderflags, blendflags, permu, &leaveout);
+		if (leaveout)
+		{
+			shaderstate.rc.activepipeline = VK_NULL_HANDLE;	// the next draw binds its own again
+			return;
+		}
+	}
 	if (!pipe)
 		pipe = VKBE_WarmTake(p, shaderflags, blendflags, permu);	//FTESurf Patch 2479
 	if (!pipe)
@@ -5190,7 +5246,9 @@ static unsigned int VKBE_WarmLinkBuilt(void)
 // Main thread. Stops the helpers (one compiling finishes its key first) and links what they built.
 // merge: also fold their caches into vk.pipelinecache, which costs milliseconds: only behind a
 // loading card, before the swapchain's passes change, or at shutdown.
-void VKBE_WarmFinish(qboolean merge)
+static void VKBE_LateStop(program_t *prog);
+static void VKBE_LatePoll(void);
+static void VKBE_WarmFinishQueue(qboolean merge)
 {
 	extern cvar_t r_spikes;
 #ifdef MULTITHREAD
@@ -5237,6 +5295,12 @@ void VKBE_WarmFinish(qboolean merge)
 #endif
 }
 
+void VKBE_WarmFinish(qboolean merge)
+{
+	VKBE_LateStop(NULL);	//FTESurf Patch 2815
+	VKBE_WarmFinishQueue(merge);
+}
+
 // Main thread: a program is being deleted (VKBE_DeleteProg). Its keys not started are dropped, one a helper is
 // compiling is waited for, and what was built is linked so the deferred delete destroys it with the program.
 // Every other key keeps compiling: shaders are released and replaced in ordinary play (on surf_tendies a
@@ -5245,6 +5309,7 @@ void VKBE_WarmForget(program_t *prog)
 {
 	unsigned int i;
 	qboolean busy;
+	VKBE_LateStop(prog);	//FTESurf Patch 2815
 	if (!vkwarm.background)
 		return;
 	do
@@ -5273,6 +5338,7 @@ void VKBE_WarmPoll(void)
 {
 #ifdef MULTITHREAD
 	int alive;
+	VKBE_LatePoll();	//FTESurf Patch 2815
 	if (!vkwarm.background)
 		return;
 	VKBE_WarmLock();
@@ -5280,7 +5346,7 @@ void VKBE_WarmPoll(void)
 	VKBE_WarmUnlock();
 	VKBE_WarmLinkBuilt();
 	if (!alive)
-		VKBE_WarmFinish(false);
+		VKBE_WarmFinishQueue(false);
 #endif
 }
 
@@ -5328,6 +5394,8 @@ static struct pipeline_s *VKBE_WarmTake(program_t *p, unsigned int flags, unsign
 	}
 	return NULL;
 }
+
+#include "vk_late_pipelines.h"
 
 // NVIDIA compiles Vulkan pipelines in parallel (GL's driver serializes, see P2141);
 // a cold _propsun program costs ~190 ms, so one thread ran out of time on Canals.
@@ -5414,7 +5482,7 @@ static void VKBE_WarmRunJobs(unsigned int *built, unsigned int *failed)
 	for (i = 0; i < n; i++)
 		Sys_WaitOnThread(vkwarm.threads[i]);
 	vkwarm.nthreads = 0;
-	VKBE_WarmFinish(true);	// nothing in the background yet: merges the caches only
+	VKBE_WarmFinishQueue(true);	// nothing in the background yet: merges the caches only
 #endif
 	// Off the queue before anything can Sys_Error out of here.
 	{
@@ -6199,6 +6267,8 @@ void VKBE_SourceWorldMapActive(void)
 	const batch_t *b;
 	// FTESurf Patch 2479: the last map's helpers stop here, behind the loading card, and their caches merge.
 	VKBE_WarmFinish(true);
+	VKBE_LateMapActive();	//FTESurf Patch 2815
+	VKBE_StreamSpares();	//FTESurf Patch 2816
 	if (!VKBE_CanWarmWorld(cl.worldmodel))
 		return;
 	// A loading redraw may recreate the swapchain. Never pump inside the batch walk.
@@ -6399,6 +6469,7 @@ done:
 	if (bmode)
 		BZ_Free(bmode);
 	VKBE_WarmRunJobs(&built, &failed);	// owns and frees the queue, or leaves it to the helpers
+	VKBE_LateMapActive();
 	start = Sys_DoubleTime() - start;
 	// queued > created + failed: the budget ran out first.
 	Con_DPrintf("Vulkan world warm: %u scanned, %u queued, %u created, %u failed, %.2f ms\n", scanned, queued, built, failed, start * 1000);
