@@ -72,6 +72,22 @@
 
 **Verified.** `make -n` after a touch of `bspfile.h`: the new rule compiles the plugin, the old one does nothing; without a touch the new rule does nothing. NanoPi, bhop_canals: engine e49a70601 with the plugin before it ends with that error at the first player, with its own plugin 12 players run without one.
 
+## Patch 2858 — Map faces with nothing on them are not drawn (engine image.c, r_surf.c, r_blendtree.h, merged.h)
+
+**Problem.** Mappers put a see-through material with a completely transparent texture on collision copies of their ramps (`dev/invisible`, `pietu/invisible`, `tools/toolsinvisibledisplacement`). 36 of 301 maps have some, about 79,000 faces. They showed nothing, but were sorted and drawn: 4,200 of surf_trick_xmasjungle_b16_v4's 4,612 see-through ones, most of what P2856's order cost there.
+
+**Change.** A texture is marked when it loads if alpha is 0 in every texel of every mip (`image_t.allclear`; RGBA8, BC1 with alpha, BC2, BC3; other formats never). Every mip, as a fade texture (surf_666's `fades/mipmap_black`) is clear up close and black far away. `Surf_ShowsNothing` then leaves a material out if it blends by its own alpha, writes no depth and is drawn by `vmt/unlit` or `vmt/lightmapped`, whose alpha is the texture's times something. Not with `$basealphaenvmapmask` or an additive entity. The world's batches are emptied after the walk, brush entities' are not made, and the tree is built without them. `r_skipinvisible 0` draws them. The old order (`r_blendtree 0`) leaves them out too: `Surf_BlendRuns` skips a batch that was logged and then emptied.
+
+**Verified.** Linux, NVIDIA.
+- `Image_AllClear` against a separate decoder: 200,000 blocks, all agree.
+- The 36 maps and two with fade textures, three views each, both renderers, game paused: 195 of 228 pictures are the same with and without, outside the HUD's text. The others differ less than two pictures of the same setting do, but on three maps: edge pixels of surf_affliction's bent discs, a few specks of xmasjungle's leaves, and surf_sofia's zone lines (below).
+- 1080p, off to on: surf_trick_xmasjungle_b16_v4's spawn 3.65 to 2.49 ms on Vulkan and 5.77 to 4.15 on OpenGL, another view 2.62 to 2.18 and 3.91 to 2.96; surf_sofia 0.18 and 0.25 less; surf_nightingale up to 0.15 less. No difference on the rest, but surf_fairy's spawn: 0.05 to 0.07 more, as the other tree happens to need a third screen copy there.
+- `r_blendtree_check 1` on 20 of the maps on Vulkan and 13 on OpenGL, three views each, and through restarts, a renderer switch and map changes: 11.1 million overlapping pairs, none in the wrong order.
+- `r_blendtree 0` (13 maps) and OpenGL's `r_blendsort 2` (6): the same pictures with and without. Vulkan validation with synchronisation, six maps: no message. The build without test commands ran on both renderers.
+- The Windows client compiles. It has not been run. No AMD or Intel card was tried.
+
+**Left.** Moving things in one gap of the tree keep the order they came in. The invisible faces parted surf_sofia's zone lines from the haze at its spawn; without them the right end of the lines is drawn over it, about 20 of 255 darker.
+
 ## Patch 2857 — A Vulkan screenshot prints no error (engine cl_screen.c)
 
 **Problem.** Lex, on Vulkan: `screenshot` could leave a red "Detected attempt to draw to framebuffer where framebuffer is not valid" in the console, and so in the picture (kitsune_005).

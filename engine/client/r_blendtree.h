@@ -89,7 +89,7 @@ static struct
 {
 	model_t	*model;
 	quint64_t serial;
-	unsigned int gen, signature, stamp;
+	unsigned int gen, clears, signature, stamp;
 	double	nextbuild;
 	qboolean failed;
 	qboolean empty;	//as there is nothing to order
@@ -438,7 +438,7 @@ static int BT_ScreenShader(const shader_t *s)
 static qboolean BT_SortOf(const batch_t *b, qboolean forced)
 {
 	int sort;
-	if (!b->maxmeshes || !BT_SourceOk(b) || BT_ScreenShader(b->shader) < 0)
+	if (!b->maxmeshes || !BT_SourceOk(b) || BT_ScreenShader(b->shader) < 0 || Surf_ShowsNothing(b->shader))
 		return false;
 	sort = b->shader->sort;
 	return sort == SHADER_SORT_BLEND || sort == SHADER_SORT_ADDITIVE || sort == SHADER_SORT_NEAREST ||
@@ -745,6 +745,7 @@ static void BT_Rebuild(model_t *m, const btcount_t *count)
 	bt.model = m;
 	bt.serial = r_map_serial;
 	bt.gen = r_batchgeneration;
+	bt.clears = r_allclearimages;
 	bt.signature = count->sum;
 	bt.stamp = stamp;	//batches outlive nothing, but a stamp must never come round again
 	bt.failed = true;
@@ -875,15 +876,19 @@ static qboolean BT_Ready(void)
 	if (!r_blendtree.ival || !r_blendsort.ival || (qrenderer == QR_OPENGL && r_blendsort.ival == 2) || !r_nearestsort.ival ||
 		(qrenderer != QR_OPENGL && qrenderer != QR_VULKAN) || !m || m->loadstate != MLS_LOADED || m->type != mod_brush || !m->funcs.PrepareFrame)
 		return false;
-	if (bt.model != m || bt.serial != r_map_serial || bt.gen != r_batchgeneration)
+	if (bt.model != m || bt.serial != r_map_serial || bt.gen != r_batchgeneration || bt.clears != r_allclearimages || r_skipinvisible.modified)
 	{
 		if (bt.model == m && bt.serial == r_map_serial && realtime < bt.nextbuild)
 			return false;	//materials are still arriving
 		BT_EachBatch(m, BT_CountVisit, &count);
 		if (bt.model == m && bt.serial == r_map_serial && bt.signature == count.sum)
+		{
 			bt.gen = r_batchgeneration;
+			bt.clears = r_allclearimages;
+		}
 		else
 			BT_Rebuild(m, &count);
+		r_skipinvisible.modified = false;
 		bt.nextbuild = realtime + 0.25;
 	}
 	return !bt.failed;
@@ -2521,5 +2526,6 @@ static void BT_Register(void)
 	Cvar_Register(&r_blendtree_copies, "Graphical Nicaties");
 	Cvar_Register(&r_blendtree_check, "Graphical Nicaties");
 	Cvar_Register(&r_blendtree_things, "Graphical Nicaties");
+	Cvar_Register(&r_skipinvisible, "Graphical Nicaties");
 	Cmd_AddCommandD("r_blendtree_info", BT_Info_f, "Debug: the size of the see-through order's tree and what the views since the last call drew from it.");
 }

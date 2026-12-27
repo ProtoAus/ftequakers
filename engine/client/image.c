@@ -4841,6 +4841,72 @@ static void Image_FixupImageSize(texid_t tex, unsigned int w, unsigned int h, un
 	}
 	//FIXME: check loaded wad files too.
 }
+//FTESurf Patch 2858: is there nothing in it, at any size? A fade texture (surf_666's fades/mipmap_black) is clear only up
+//close. Nearly every texture answers with its first block. Formats not listed: no.
+unsigned int r_allclearimages;
+static qboolean Image_AllClear(const struct pendingtextureinfo *mips)
+{
+	unsigned int m, k;
+	size_t i, size;
+	for (m = 0; m < mips->mipcount; m++)
+	{
+		const qbyte *d = mips->mip[m].data;
+		size = mips->mip[m].datasize;
+		if (!d || !size)
+			return false;
+		switch(mips->encoding)
+		{
+		case PTI_RGBA8:
+		case PTI_RGBA8_SRGB:
+		case PTI_BGRA8:
+		case PTI_BGRA8_SRGB:
+			for (i = 3; i < size; i += 4)
+				if (d[i])
+					return false;
+			break;
+		case PTI_BC1_RGBA:
+		case PTI_BC1_RGBA_SRGB:	//three colours and a clear one, and only the clear one used
+			for (i = 0; i+8 <= size; i += 8)
+				if ((d[i]|(d[i+1]<<8)) > (d[i+2]|(d[i+3]<<8)) || (d[i+4]&d[i+5]&d[i+6]&d[i+7]) != 0xff)
+					return false;
+			break;
+		case PTI_BC2_RGBA:
+		case PTI_BC2_RGBA_SRGB:
+			for (i = 0; i+16 <= size; i += 16)
+				if (d[i]|d[i+1]|d[i+2]|d[i+3]|d[i+4]|d[i+5]|d[i+6]|d[i+7])
+					return false;
+			break;
+		case PTI_BC3_RGBA:
+		case PTI_BC3_RGBA_SRGB:	//two ends and 3 bits a texel; with the first end not above the second, 6 is 0 and 7 is 255
+			for (i = 0; i+16 <= size; i += 16)
+			{
+				quint64_t bits = 0;
+				for (k = 0; k < 6; k++)
+					bits |= (quint64_t)d[i+2+k] << (k*8);
+				for (k = 0; k < 16; k++, bits >>= 3)
+				{
+					unsigned int t = bits & 7;
+					if (t == 6 && d[i] <= d[i+1])
+						continue;
+					if ((t == 7 && d[i] <= d[i+1]) || (t != 1 && d[i]) || (t != 0 && d[i+1]))
+						return false;
+				}
+			}
+			break;
+		default:
+			return false;
+		}
+	}
+	return mips->mipcount > 0;
+}
+static void Image_SetAllClear(texid_t tex, qboolean clear)
+{
+	if (tex->allclear != clear)
+	{
+		tex->allclear = clear;
+		r_allclearimages++;
+	}
+}
 static void Image_LoadTextureMips(void *ctx, void *data, size_t a, size_t b)
 {
 	int i;
@@ -4909,6 +4975,7 @@ static void Image_LoadTextureMips(void *ctx, void *data, size_t a, size_t b)
 		tex->format = TF_INVALID;
 		tex->status = TEX_FAILED;
 	}
+	Image_SetAllClear(tex, tex->status == TEX_LOADED && Image_AllClear(mips));	//FTESurf Patch 2858
 
 	for (i = 0; i < mips->mipcount; i++)
 		if (mips->mip[i].needfree)
@@ -15274,6 +15341,7 @@ void Image_Upload			(texid_t tex, uploadfmt_t fmt, void *data, void *palette, in
 	Image_ChangeFormatFlags(&mips, flags, fmt, tex->ident);
 	if (rf)	//Patch 120d: NULL with no renderer applied (-dedicated); nowhere to upload to
 		rf->IMG_LoadTextureMips(tex, &mips);
+	Image_SetAllClear(tex, false);	//Patch 2858: it may change any frame
 	tex->format = fmt;
 	tex->width = width;
 	tex->height = height;

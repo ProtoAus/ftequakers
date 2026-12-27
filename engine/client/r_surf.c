@@ -2521,6 +2521,47 @@ static void Surf_PopChains(batch_t **batches)
 }
 
 /*
+FTESurf Patch 2858: a see-through material whose texture is clear everywhere shows nothing, whatever its light, fog, tint
+or alpha: every program below multiplies the texture's alpha and never adds to it. Mappers put such a material on the
+collision copies of their ramps (surf_trick_xmasjungle_b16_v4: 4,200 of its 4,612 see-through faces), and all of it was sorted
+and drawn. Not one that writes depth, and not under $basealphaenvmapmask, where the entity's alpha replaces the texture's.
+*/
+static cvar_t r_skipinvisible = CVARD("r_skipinvisible", "1", "Leaves out map faces whose texture is completely transparent. They show nothing either way. 0 draws them.");
+static qboolean Surf_ShowsNothing(const shader_t *s)
+{
+	const shader_t *r = s ? (s->remapto ? s->remapto : s) : NULL;
+	const char *n;
+	unsigned int bits;
+	if (!r || !r->defaulttextures || !r->defaulttextures->base || !r->defaulttextures->base->allclear)
+		return false;
+	if (!r_skipinvisible.ival || !r->prog || !r->prog->name || !r->numpasses || r->numdefaulttextures > 1 ||
+		((s->flags | r->flags) & (SHADER_SKY | SHADER_HASPORTAL | SHADER_HASREFLECT | SHADER_HASREFRACT | SHADER_HASRIPPLEMAP | SHADER_HASCURRENTRENDER)))
+		return false;
+	bits = r->passes[0].shaderbits;
+	if ((bits & SBITS_MISC_DEPTHWRITE) || (bits & SBITS_SRCBLEND_BITS) != SBITS_SRCBLEND_SRC_ALPHA ||
+		((bits & SBITS_DSTBLEND_BITS) != SBITS_DSTBLEND_ONE_MINUS_SRC_ALPHA && (bits & SBITS_DSTBLEND_BITS) != SBITS_DSTBLEND_ONE))
+		return false;
+	n = r->prog->name;
+	if (!strncmp(n, "vmt/unlit", 9))
+		n += 9;
+	else if (!strncmp(n, "vmt/lightmapped", 15))
+		n += 15;
+	else
+		return false;
+	return (!*n || *n == '#') && !strstr(n, "#ENVFROMBASE");
+}
+//after the walk: what this view's push and pop see is an empty batch
+static void Surf_DropInvisible(batch_t **batches)
+{
+	batch_t *b;
+	int i;
+	for (i = SHADER_SORT_BLEND; i <= SHADER_SORT_NEAREST; i++)
+		for (b = batches[i]; b; b = b->next)
+			if (b->meshes > b->firstmesh && Surf_ShowsNothing(b->shader))
+				b->meshes = b->firstmesh;
+}
+
+/*
 FTESurf Patch 218: put the blended world surfaces back into painter's order.
 
 The world walk emits FRONT-TO-BACK -- near child, then this node's surfaces, then
@@ -2709,10 +2750,14 @@ static void *Surf_BlendRuns(model_t *m, batch_t **batches)
 	//a batch is merged only when the log holds every mesh it has this view; the rest are barriers
 	for (b = batches[SHADER_SORT_BLEND]; b; b = b->next)
 	{
-		if (b->meshes <= b->firstmesh)
-			continue;
-		total += b->meshes - b->firstmesh;
 		k = b->user.bmodel.ebobatch;
+		if (b->meshes <= b->firstmesh)
+		{
+			if (k < n)
+				surf_blendcount[k] = ~0u;	//Patch 2858: dropped since it was logged
+			continue;
+		}
+		total += b->meshes - b->firstmesh;
 		if (k >= n || Surf_BlendBarrier(b) || surf_blendcount[k] != b->meshes - b->firstmesh)
 		{
 			if (k < n)
@@ -3458,6 +3503,8 @@ void Surf_GenBrushBatches(batch_t **batches, entity_t *ent)
 	for (i = 0; i < SHADER_SORT_COUNT; i++)
 	for (ob = model->batches[i]; ob; ob = ob->next)
 	{
+		if (i >= SHADER_SORT_BLEND && !(bef & BEF_FORCEADDITIVE) && Surf_ShowsNothing(ob->shader))
+			continue;	//FTESurf Patch 2858
 		b = BE_GetTempBatch();
 		if (!b)
 			continue;
@@ -4682,6 +4729,7 @@ void Surf_DrawWorld (void)
 		//FTESurf Patch 218: the world walk emitted these near-to-far, which is
 		//backwards for alpha.  Must be after the walk has filled the batches and
 		//before they are submitted.
+		Surf_DropInvisible(cl.worldmodel->batches);	//FTESurf Patch 2858
 		Surf_SortBlendedChains(cl.worldmodel->batches);
 		blendruns = BT_Ready() ? NULL : Surf_BlendRuns(cl.worldmodel, cl.worldmodel->batches);	//FTESurf Patch 2307, 2856
 
