@@ -80,6 +80,14 @@
 
 **Verified.** A nested desktop killed, crashed (SIGSEGV), frozen (SIGSTOP), and frozen and woken, with and without vsync. Killed or crashed: the game saves and closes within 1 to 3.5 seconds. Frozen: 2 to 3% of one core instead of all of it, quits within 1.8 seconds, 3.5 with vsync; woken, the picture moves on. OpenGL closes as before when the desktop dies, but told to quit while it is frozen it still waits in the driver's `eglSwapBuffers`; a second request ends it. Not tried on KDE, GNOME or a Steam Deck.
 
+## Patch 2919 — Ducking makes a rocket jump higher on every map (QuakeC sh_rocket.qc, sv_rocket.qc, cl_rocket.qc)
+
+**Problem.** Lex asked whether ducking adds to a rocket jump "like source". It did on jump_ and rj_ maps (P2916), not elsewhere: Quake's launcher pushes a crouched body no harder.
+
+**Change.** Lex, on adding it everywhere: "yes". Your own blast pushes 82/55 (1.49) as hard while you are ducked, on every map. Other players' blasts and direct hits stay Quake's. The server and the client's prediction read the same function.
+
+**Verified.** surf_beginner, the old and the new game code: a jump, then a rocket at the feet. Standing: 174 to 181 units up on both. Ducked: 180 before, 243 now (push 315 before, 470 now); crouched without a jump 113 before, 243 now. The predicted push equals the server's each time. jump_beef is unchanged (322 up, over the first wall).
+
 ## Patch 2918 — The Terrorist hands have skin on their fingers (QuakeC cl_knife_catalog.qc, cl_paintkit.qc)
 
 **Problem.** Lex: "fingers on the CS:GO view model are black on some of the models". One of the 31 arm models does it, "Terrorist (complete)" (t_arms.mdl): its fingers and forearms name a texture that is in the old CS:GO content, which is not on the search path. Black on OpenGL and Vulkan alike.
