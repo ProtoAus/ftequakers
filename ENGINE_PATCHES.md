@@ -217,6 +217,44 @@ The late ticks with 8 players are mostly the backend's, which shared the core in
 
 The same movement: `pm_dettest` on 64 maps and `pm_verify` of 195 recordings, 1,024 hashes and 195 verdicts (129 pass, 66 that neither engine can judge), none different. The old and the new tree walk run on every trace of 32 of those maps, 35 million, every field of the result compared: none differs; with the two children visited in the wrong order 13,434 of 9.6 million do. `sv_snapcheck 1` with 6 to 8 moving players on six maps, among them saves, loads, spectating, respawns, votes, the battle maps and a map change: no entity changed unmarked; with the mark of `OP_STOREF_F` taken out it reports 14. Each lobby's own configuration starts on it, 89 maps in one process give the hashes of a fresh one, and a join's 25 KB differ only in the version's name. The x86-64 build moves as the old one does on 15 maps too. Tried and not worth it: the scripts themselves, flat over 540 functions with nothing above 3% of the server.
 
+## Patch 2821 — OpenGL: no stop for a shader first met in play (gl/gl_late_programs.h, gl/gl_shader.c, gl/gl_backend.c, gl/gl_alias.c, gl/gl_vidcommon.c, client/renderer.c, plugins/plugin.h, plugins/hl2/mod_vbsp.c, FTESurf tools/test_mapreadiness.py)
+
+**Problem.** A program permutation the loading card had not linked was compiled and linked inside the frame that first drew
+it. On an empty driver cache bhop_canals stopped for up to 93 ms for skinned ragdolls and grouped props. P2815 ended this
+for Vulkan; OpenGL, the default on Windows, still stopped.
+
+**Change.** Two halves: need fewer, and do not wait for the rest.
+- The loading card asks every skin of every named model (server, client game, player weapons) for its permutation: SKELETAL
+  where Alias_GAliasBuildMesh would skin it on the graphics card, the server's models also INSTANCED, since several panels
+  of one model are drawn as one. These and the map's materials now come before the learned list, which is every map's. The
+  time they take is given back to the passes after them, so the card's limit is unchanged (r_mapready_budget plus
+  r_mapready_predict). A second request for a permutation already being linked no longer ends the batch.
+- Static props (P2232) link up to eight at a time: the plugin says that more follow (PLUGMAPREADY_MORE) and names NULL at
+  the end. An older plugin has them one at a time, as before.
+- A permutation still first met in play is linked by the driver's own threads (ARB or KHR_parallel_shader_compile). Until
+  then the nearest one that skins, instances, lights and fogs alike is drawn, a world face may borrow one with the other
+  fog, and a model or see-through surface without any is left out. At most 32 at once; no new one starts or finishes in a
+  frame that already spent 2 ms on them. The first half second of a map, 2D, captures and depth-only draws build at once.
+- gl_late_programs 0 is the old way. r_spikes 1 names each one built beside the game.
+
+**Measured and not used.** NVIDIA's threads do about two thirds of a link. The rest, 10 to 45 ms of processor time, is done
+by whichever thread asks for the result, and every GL call of the process waits for it. A helper thread with a shared
+context (worst frame 124 ms), one with its own context that hands over program binaries (98 ms) and a second process (6 to
+53 ms at the first draw) were no better; asking later, or by another call, costs the same. Not asking whether each shader
+compiled made the card no faster.
+
+**Verified.** RTX 2080 SUPER, Linux, a new empty driver cache each run, a recorded run through bhop_canals at six times
+speed: main 90 and 37 ms, with this patch no late permutation and no frame over 8 ms in four runs. With the warm-up off,
+nearly every shader late: worst 49 ms for 110, two frames over 33 ms for ten. surf_vitamin_e, surf_undergrowth,
+surf_monolith and surf_whiteout: none late before or after. Average speed on a filled
+cache, eleven runs each in turn: 3.67 ms a frame against 3.62 in the middle, equal means (3.68), and main with only 5 kB
+of unused code added 3.78 over four: where code sits, not what it does. A second visit's card took 6.5 s (main 6.7).
+vid_reload, vid_restart, gl_late_programs 0 and back, three map changes and quit with links under way: no
+error. Pictures of the first frame at six places with the warm-up off: no holes. Vulkan, same run: worst 8.2 ms. Windows
+build under Wine, OpenGL: worst 4.6 ms. test_mapreadiness.py (68 checks) has the new order, the props' batch and its end.
+Limits: a permutation nothing predicts can still cost one frame of up to about 45 ms on NVIDIA. Not tested: AMD or Intel
+drivers, a real Windows machine.
+
 ## Patch 2820 — Your legs show when you look down, at the default camera setting (client QC)
 
 **Problem.** P2438 promised players their robot's legs in first person, but they were drawn only with `cl_surf_camera 2`. The script asked `QP_Chase` whether the view is an outside one; since P2264 that only says that a camera cut is allowed, which it is at the default 0. Lex, 27 Dec, asked whether they should show: "yes, please do".

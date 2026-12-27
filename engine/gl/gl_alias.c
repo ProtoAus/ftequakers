@@ -3033,6 +3033,34 @@ void R_GAlias_EntityShaders(entity_t *e, void (*cb)(void *ctx, shader_t *s, texn
 	}
 }
 
+//FTESurf Patch 2821: every skin's shader of each surface of a loaded model, and whether it will be drawn with its bones on
+//the graphics card, as Alias_GAliasBuildMesh decides (MapReady_PredictModels)
+void R_GAlias_ModelShaders(model_t *mod, void (*cb)(void *ctx, shader_t *s, qboolean skeletal), void *ctx)
+{
+	galiasinfo_t *inf;
+	shader_t *s;
+	int i, j;
+	if (!mod || mod->type != mod_alias || mod->loadstate != MLS_LOADED)
+		return;
+	for (inf = Mod_Extradata(mod); inf; inf = inf->nextsurf)
+	{
+		qboolean bones = false;
+		if (!inf->numindexes)
+			continue;
+#ifdef SKELETALMODELS
+		bones = inf->numbones && inf->ofs_skel_idx && (!inf->ofs_skel_xyz || inf->ofs_skel_weight) && !inf->nummorphs &&
+			(inf->mappedbones || inf->numbones <= sh_config.max_gpu_bones);
+#endif
+		for (i = 0; i < inf->numskins; i++)
+			for (j = 0; j < inf->ofsskins[i].numframes; j++)
+			{
+				s = inf->ofsskins[i].frame[j].shader;
+				if (s && !(s->flags & SHADER_NODRAW))
+					cb(ctx, s, bones && R_GAlias_ShaderSkeletal(s));
+			}
+	}
+}
+
 //FTESurf Patch 2463: one surface's drawn shader (forcedshader wins) and skin, for a pass that builds its own batches
 shader_t *R_GAlias_SurfaceShader(entity_t *e, galiasinfo_t *inf, int surfnum, texnums_t **skin)
 {

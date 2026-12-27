@@ -12810,12 +12810,13 @@ static void VBSP_PropPredict(vbspinfo_t *prv)
 			entity_t *c = &prv->staticprops[order[k]].ent;
 			for (f = k + 1; f < j && !!prv->staticprops[order[f]].ent.vertlightbytes == !!c->vertlightbytes; f++)
 				;
-			mapreadyfuncs->PredictEntity(c, c->vertlightbytes ? PLUGMAPREADY_VC : 0);
+			mapreadyfuncs->PredictEntity(c, PLUGMAPREADY_MORE | (c->vertlightbytes ? PLUGMAPREADY_VC : 0));
 			if (instancing && f - k > 1)
-				mapreadyfuncs->PredictEntity(c, PLUGMAPREADY_INSTANCED | (c->vertlightbytes ? PLUGMAPREADY_VC : 0));
+				mapreadyfuncs->PredictEntity(c, PLUGMAPREADY_MORE | PLUGMAPREADY_INSTANCED | (c->vertlightbytes ? PLUGMAPREADY_VC : 0));
 			sent++;
 		}
 	}
+	mapreadyfuncs->PredictEntity(NULL, 0);	//Patch 2821: that was the last one
 	plugfuncs->Free(order);
 	Con_DPrintf("hl2_lt_prewarm: %i prop forms named for shader warm-up\n", sent);
 }

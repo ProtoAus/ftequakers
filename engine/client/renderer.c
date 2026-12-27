@@ -132,6 +132,7 @@ extern cvar_t r_vertexlight;
 extern cvar_t r_forceprogramify;
 extern cvar_t r_glsl_precache;
 extern cvar_t r_glsl_warm;	//FTESurf Patch 1277
+extern cvar_t gl_late_programs;	//FTESurf Patch 2821
 extern cvar_t r_mapready_budget, r_mapready_routeprepare, r_mapready_predict, r_glsl_sharetints;
 extern cvar_t r_halfrate;
 extern cvar_t dpcompat_nopremulpics;
@@ -2254,6 +2255,7 @@ void Renderer_Init(void)
 	Cvar_Register (&r_forceprogramify, GLRENDEREROPTIONS);
 	Cvar_Register (&r_glsl_precache, GLRENDEREROPTIONS);
 	Cvar_Register (&r_glsl_warm, GLRENDEREROPTIONS);
+	Cvar_Register (&gl_late_programs, GLRENDEREROPTIONS);	//FTESurf Patch 2821
 	Cvar_Register (&r_mapready_budget, GLRENDEREROPTIONS);
 	Cvar_Register (&r_mapready_predict, GLRENDEREROPTIONS);	//FTESurf Patch 2220
 	Cvar_Register (&r_glsl_sharetints, GLRENDEREROPTIONS);	//P2760

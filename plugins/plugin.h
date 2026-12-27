@@ -836,6 +836,7 @@ typedef struct
 //compile in its first frame instead of on first sight mid-run. Absent before 2232 and on servers.
 #define PLUGMAPREADY_VC			1	//baked per-vertex light
 #define PLUGMAPREADY_INSTANCED	2	//one of several copies of its model, drawn as an instanced run
+#define PLUGMAPREADY_MORE		4	//others follow, and at the end a NULL one
 typedef struct
 {
 	F(void,			PredictEntity,	(struct entity_s *ent, unsigned int flags));

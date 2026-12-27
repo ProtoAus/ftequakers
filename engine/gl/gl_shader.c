@@ -2547,6 +2547,8 @@ struct programpermu_s *Shader_LoadPermutation(program_t *prog, unsigned int p)
 	return pp;
 }
 
+#include "gl_late_programs.h"
+
 #ifdef GLQUAKE
 struct programpermu_s *Shader_RayPermutation(program_t *prog, struct programpermu_s *base, const char *library, qboolean temporal)
 {
@@ -3231,6 +3233,7 @@ static qboolean Shader_HasBuiltin(int qrtype, const char *name)
 }
 void Shader_UnloadProg(program_t *prog)
 {
+	Shader_LateDrop(prog);	//FTESurf Patch 2821
 	if (sh_config.pDeleteProg)
 		sh_config.pDeleteProg(prog);
 
@@ -6233,7 +6236,7 @@ static void MapReady_Submit(mapready_batch_t *batch, program_t *prog, unsigned i
 	batch->links[i].perm = p;
 	batch->links[i].pass = pass;
 	batch->links[i].variant = (~prog->supportedpermutations & p) ? NULL : Shader_BeginPermutation(prog, p, NULL, false);
-	if (batch->count >= batch->limit || Sys_DoubleTime() >= mapready.nextprogress)
+	if (batch->count >= batch->limit || (pass != 4 && Sys_DoubleTime() >= mapready.nextprogress))	//no redraw among the props
 		MapReady_FinishBatch(batch);
 }
 
@@ -6245,12 +6248,12 @@ static void MapReady_WarmPerm(mapready_batch_t *batch, program_t *prog, unsigned
 	seen[p >> 5] |= 1u << (p & 31);
 	MAPREADY_COUNT(eligible);
 	// Distinct materials can request the same still-linking permutation.
-	if (!prog->permu[p] && pass == 3)
+	if (!prog->permu[p] && pass >= 3)
 		for (i = 0; i < batch->count; i++)
 			if (batch->links[i].prog == prog && batch->links[i].perm == p)
 			{
-				MapReady_FinishBatch(batch);
-				break;
+				MAPREADY_COUNT(available);
+				return;
 			}
 	if (prog->permu[p])
 	{
@@ -6492,15 +6495,64 @@ static void MapReady_Predict(mapready_batch_t *batch, double deadline, qboolean 
 	}
 	MapReady_FinishBatch(batch);
 }
+/*FTESurf Patch 2821: and what the material alone cannot say, whether a model draws it with its bones. Every skin of every
+  model the server, the client game and the players' weapons have named: a ragdoll or a player first met in play compiled
+  its skinned permutation there (bhop_canals: vmt/vertexlit 0x10 and 0x18, up to 93 ms cold). The server's also as a run of
+  copies: several crates or panels of one model are drawn as one (0x200 and 0x209 there).*/
+typedef struct {
+	mapready_batch_t *batch;
+	double deadline;
+	unsigned int bits;	//fog and shadow mode
+	unsigned int run;	//PERMUTATION_INSTANCED where copies are drawn as one
+} mapready_models_t;
+static void MapReady_ModelShader(void *ctx, shader_t *s, qboolean skeletal)
+{
+	mapready_models_t *m = ctx;
+	unsigned int seen[(PERMUTATIONS + 31) / 32], tp, j, perm;
+	program_t *prog;
+	if (!s->defaulttextures)
+		return;
+	tp = m->bits | MapReady_TexBits(s->defaulttextures) | (skeletal ? PERMUTATION_SKELETAL : 0);
+	if (s->materialnofog)
+		tp &= ~PERMUTATION_FOG;
+	for (j = 0; j <= (unsigned int)s->numpasses && j <= SHADER_PASS_MAX; j++)
+	{
+		prog = j ? s->passes[j-1].prog : s->prog;
+		if (!prog || !prog->name || !prog->permu[0])
+			continue;
+		perm = tp & prog->supportedpermutations;
+		mapready.pred++;
+		memset(seen, 0, sizeof(seen));
+		MapReady_WarmPerm(m->batch, prog, perm, seen, m->deadline, 3);	//0: compiled with the program
+		MapReady_WarmPerm(m->batch, prog, perm | (m->run & prog->supportedpermutations), seen, m->deadline, 3);
+		if (mapready.trace)
+			Con_Printf("mapready trace: model %x of %x %s for %s\n", perm, prog->supportedpermutations, prog->name, s->name);
+	}
+}
+static void MapReady_PredictModels(mapready_batch_t *batch, double deadline, unsigned int bits)
+{
+	void R_GAlias_ModelShaders(model_t *mod, void (*cb)(void *ctx, shader_t *s, qboolean skeletal), void *ctx);
+	extern cvar_t r_instancing;
+	mapready_models_t m = {batch, deadline, bits, r_instancing.ival ? PERMUTATION_INSTANCED : 0};
+	int i;
+	for (i = 0; i < MAX_PRECACHE_MODELS; i++)
+		R_GAlias_ModelShaders(cl.model_precache[i], MapReady_ModelShader, &m);
+	m.run = 0;
+	for (i = 0; i < MAX_CSMODELS; i++)
+		R_GAlias_ModelShaders(cl.model_csqcprecache[i], MapReady_ModelShader, &m);
+	for (i = 0; i < MAX_VWEP_MODELS; i++)
+		R_GAlias_ModelShaders(cl.model_precache_vwep[i], MapReady_ModelShader, &m);
+	MapReady_FinishBatch(batch);
+}
 /*FTESurf Patch 2232: a static prop as the hl2 plugin lights it in its first frame (FTESurfMapReady/1): each surface's
   material with the batch bits BE_RenderMeshProgram adds for it -- baked per-vertex light (PERMUTATION_VC) and, for a model
   placed more than once, the instanced run (PERMUTATION_INSTANCED) -- and this frame's fog. These were what was left of a
   first visit's mid-run compiles after Patch 2220 (surf_olivia: vmt/vertexlit 0x121, 0x321, 0x220). Up to
   r_mapready_predict seconds per map; counted apart from late compiles.*/
+static mapready_batch_t mapready_props;	//FTESurf Patch 2821: finished before the world is drawn (GLSLWarm_PredictEntity)
 static void GLSLWarm_PropShader(void *ctx, shader_t *s, texnums_t *skin)
 {
 	unsigned int seen[(PERMUTATIONS + 31) / 32];
-	mapready_batch_t single = {.limit = 1}; // already drawing; never defer a prop
 	unsigned int bits = *(unsigned int*)ctx, tp, j, perm;
 	program_t *prog;
 	tp = bits | MapReady_TexBits(skin ? skin : s->defaulttextures);
@@ -6520,25 +6572,35 @@ static void GLSLWarm_PropShader(void *ctx, shader_t *s, texnums_t *skin)
 		if (perm)
 		{
 			mapready.prop++;
-			MapReady_WarmPerm(&single, prog, perm, seen, mapready.propdeadline, 4);
+			MapReady_WarmPerm(&mapready_props, prog, perm, seen, mapready.propdeadline, 4);
 			if (mapready.trace)
 				Con_Printf("mapready trace: prop %x of %x %s for %s\n", perm, prog->supportedpermutations,
 					prog->name, s->name);
 		}
 		// The material prediction lacks the VC/instancing bits of the actual prop.
 		if ((prog->supportedpermutations & PERMUTATION_FAKESHADOWS) && Sys_DoubleTime() < mapready.propdeadline)
-			MapReady_WarmPerm(&single, prog, perm ^ PERMUTATION_FAKESHADOWS, seen, mapready.propdeadline, 3);
+			MapReady_WarmPerm(&mapready_props, prog, perm ^ PERMUTATION_FAKESHADOWS, seen, mapready.propdeadline, 3);
 	}
 }
 #define PLUGMAPREADY_VC			1	//plugins/plugin.h, FTESurfMapReady/1
 #define PLUGMAPREADY_INSTANCED	2
+#define PLUGMAPREADY_MORE		4	//FTESurf Patch 2821: others follow, then a NULL one: the driver may build several at once
 void QDECL GLSLWarm_PredictEntity(entity_t *ent, unsigned int flags)
 {
 	void R_GAlias_EntityShaders(entity_t *e, void (*cb)(void *ctx, shader_t *s, texnums_t *skin), void *ctx);
 	unsigned int bits = ((flags & PLUGMAPREADY_VC) ? PERMUTATION_VC : 0) | ((flags & PLUGMAPREADY_INSTANCED) ? PERMUTATION_INSTANCED : 0);
 	qboolean warming = mapready.warming;
+	if (!ent && mapready_props.count && Sys_IsMainThread())
+	{	//FTESurf Patch 2821: the last prop was named
+		mapready.warming = true;
+		MapReady_FinishBatch(&mapready_props);
+		mapready.warming = warming;
+	}
 	if (!ent || qrenderer != QR_OPENGL || !r_glsl_warm.ival || r_mapready_predict.value <= 0 || !Sys_IsMainThread())
 		return;
+#ifdef GLQUAKE
+	mapready_props.limit = ((flags & PLUGMAPREADY_MORE) && gl_config.arb_parallel_shader_compile) ? countof(mapready_props.links) : 1;
+#endif
 	if (!mapready.propdeadline)
 		mapready.propdeadline = Sys_DoubleTime() + bound(0, r_mapready_predict.value, 10);
 	mapready.warming = true;	//not late compiles: these are the prediction's own
@@ -6560,6 +6622,9 @@ void GLSLWarm_MapActive(void)
 	glslwarm_t *w;
 	double start = Sys_DoubleTime();
 	double deadline = start + bound(0, r_mapready_budget.value, 10);
+	double pdeadline = deadline + bound(0, r_mapready_predict.value, 10), listdeadline = deadline;	//FTESurf Patch 2821
+	qboolean airfog;
+	unsigned int shadowbit = 0;
 	memset(&mapready, 0, sizeof(mapready));
 	mapready.trace = !!COM_CheckParm("-mapreadytrace");
 	mapready.epoch = start;
@@ -6618,6 +6683,22 @@ void GLSLWarm_MapActive(void)
 			MapReady_Priority(&batch, programs, count, deadline, false);
 			if (!glslwarm_mem)	//no list: nothing known to close over; set after the walk above, which stops at overflow
 				mapready.overflow = true;
+			mapready.fogged = MapReady_Fogged();
+			airfog = mapready.fogged && cl.fog[FOGTYPE_AIR].density;
+#ifdef RTLIGHTS
+			if (r_fakeshadows)
+				shadowbit = PERMUTATION_FAKESHADOWS;
+#endif
+			/*FTESurf Patch 2821: what this map's models and materials will be drawn with comes before the learned list, which
+			  is every map's: on an empty driver cache the list alone outran the time (bhop_canals: 252 permutations left).
+			  The time this takes is given back to the passes below, so all of them end when they did.*/
+			if (r_mapready_predict.value > 0)
+			{
+				double now = Sys_DoubleTime();
+				MapReady_PredictModels(&batch, pdeadline, shadowbit | (airfog ? PERMUTATION_FOG : 0));
+				MapReady_Predict(&batch, pdeadline, airfog, false, shadowbit, false);
+				listdeadline = min(pdeadline, deadline + (Sys_DoubleTime() - now));
+			}
 			for (i = 0; i < (unsigned int)count; i++)
 			{
 				prog = programs[i];
@@ -6635,7 +6716,7 @@ void GLSLWarm_MapActive(void)
 				memset(seen, 0, sizeof(seen));
 				for (perm = 1; perm < PERMUTATIONS; perm++)
 					if (w->bits[perm >> 5] & (1u << (perm & 31)))
-						MapReady_WarmPerm(&batch, prog, perm & prog->supportedpermutations, seen, deadline, 0);
+						MapReady_WarmPerm(&batch, prog, perm & prog->supportedpermutations, seen, listdeadline, 0);
 			}
 			MapReady_FinishBatch(&batch);
 			/*FTESurf Patch 1574: then, with what is left of the budget, every combination of each small program's bits.
@@ -6657,7 +6738,7 @@ void GLSLWarm_MapActive(void)
 				mapready.whole++;
 				memset(seen, 0, sizeof(seen));
 				for (sub = sp; sub; sub = (sub - 1) & sp)
-					MapReady_WarmPerm(&batch, prog, sub, seen, deadline, 1);
+					MapReady_WarmPerm(&batch, prog, sub, seen, listdeadline, 1);
 			}
 			MapReady_FinishBatch(&batch);
 			/*FTESurf Patch 1578: last, where fog can be drawn, the other fog variant of each listed permutation of the larger
@@ -6665,7 +6746,6 @@ void GLSLWarm_MapActive(void)
 			  one (permutation 0 is never listed). The list is every map's, so a permutation seen only unfogged compiled
 			  mid-run on a fogged map's first play (surf_null: vmt/vertexlit 0x128/0x328, vmt/refract 0x20, 10-16 ms each).
 			  cl.fog holds the map's fog by now: a Cbuf_Execute runs between CSQC_WorldLoaded's localcmd and activation.*/
-			mapready.fogged = MapReady_Fogged();
 			for (i = 0; mapready.fogged && i < (unsigned int)count; i++)
 			{
 				unsigned int sp, sub, bits = 0;
@@ -6679,14 +6759,15 @@ void GLSLWarm_MapActive(void)
 					continue;	//no fog, or every combination warmed above
 				mapready.fog++;
 				memset(seen, 0, sizeof(seen));
-				MapReady_WarmPerm(&batch, prog, PERMUTATION_FOG, seen, deadline, 2);
+				MapReady_WarmPerm(&batch, prog, PERMUTATION_FOG, seen, listdeadline, 2);
 				w = glslwarm_mem ? Hash_Get(&glslwarm_hash, prog->name) : NULL;
 				for (perm = 1; w && perm < PERMUTATIONS; perm++)
 					if (w->bits[perm >> 5] & (1u << (perm & 31)))
-						MapReady_WarmPerm(&batch, prog, (perm & sp) ^ PERMUTATION_FOG, seen, deadline, 2);
+						MapReady_WarmPerm(&batch, prog, (perm & sp) ^ PERMUTATION_FOG, seen, listdeadline, 2);
 			}
 			MapReady_FinishBatch(&batch);
-			/*FTESurf Patch 2220: last, the permutation each material in use will be drawn with (MapReady_Predict), in
+			/*FTESurf Patch 2220 (2821: the first of these now runs before the lists): the permutation each material in
+			  use will be drawn with (MapReady_Predict), in
 			  r_mapready_predict seconds of their own beyond the budget the passes above share: on a first visit the material
 			  programs alone outrun 6 s (bhop_uncanny: 89 compiles, ~80 ms each, so the 4 hitches of a 20 s roam stayed at 6 s
 			  and went at 10 s). First as the main view draws them now -- with fog only if the map's air fog is on at
@@ -6694,14 +6775,6 @@ void GLSLWarm_MapActive(void)
 			  every miss was unfogged) -- then, where fog can be drawn, the other way (water fog, the 3D sky and the captures).*/
 			if (r_mapready_predict.value > 0)
 			{
-				double pdeadline = deadline + bound(0, r_mapready_predict.value, 10);
-				qboolean airfog = mapready.fogged && cl.fog[FOGTYPE_AIR].density;
-				unsigned int shadowbit = 0;
-#ifdef RTLIGHTS
-				if (r_fakeshadows)
-					shadowbit = PERMUTATION_FAKESHADOWS;
-#endif
-				MapReady_Predict(&batch, pdeadline, airfog, false, shadowbit, false);
 				if (mapready.fogged)
 					MapReady_Predict(&batch, pdeadline, !airfog, true, shadowbit, false);
 				// Warm the other shadow mode only with time left in the existing budget.
@@ -6734,6 +6807,7 @@ void GLSLWarm_MapActive(void)
 	mapready.warming = false;
 	mapready.observing = true;
 	GLSLWarm_Save(); // loading boundary only, never late-work telemetry
+	Shader_LateMapActive();	//FTESurf Patch 2821
 	Con_DPrintf("mapready: %s compiled %i pending %i failed %i in %.1fms%s\n", mapready.state,
 		mapready.compiled, mapready.pending, mapready.failed, mapready.seconds*1000, mapready.budgethit ? " (budget)" : "");
 }
@@ -10829,6 +10903,7 @@ void Shader_DoReload(void)
 			return;
 		Con_DPrintf("Reloading shaders\n");
 	}
+	Shader_LateMapActive();	//FTESurf Patch 2821
 	r_shadergeneration++;	//Patch 1905: below the every-frame early return (GLSCR_UpdateScreen calls this each frame)
 	shader_reload_needed = false;
 	R2D_ImageColours(1,1,1,1);

@@ -1217,9 +1217,10 @@ static qboolean GL_CheckExtensions (void *(*getglfunction) (char *name))
 	}
 
 	gl_config.arb_parallel_shader_compile = false;
-	if (gl_config.arb_shader_objects && GL_CheckExtension("GL_ARB_parallel_shader_compile"))
-	{
-		void (APIENTRY *setthreads)(GLuint) = (void *)getglext("glMaxShaderCompilerThreadsARB");
+	if (gl_config.arb_shader_objects && (GL_CheckExtension("GL_ARB_parallel_shader_compile") || GL_CheckExtension("GL_KHR_parallel_shader_compile")))
+	{	//FTESurf Patch 2821: or the KHR one, the same but for the function's name
+		void (APIENTRY *setthreads)(GLuint) = GL_CheckExtension("GL_ARB_parallel_shader_compile") ?
+			(void *)getglext("glMaxShaderCompilerThreadsARB") : (void *)getglext("glMaxShaderCompilerThreadsKHR");
 		if (setthreads)
 		{
 			// NVIDIA links serially without the hint even when we submit a batch.
@@ -2987,6 +2988,7 @@ qboolean GLSlang_ValidateProgram(union programhandle_u *h, const char *name, qbo
 	return true;
 }
 
+qboolean glsl_nowait;	//FTESurf Patch 2821: asking for a shader's result waits for it; a failed one fails the link too
 union programhandle_u GLSlang_CreateProgram(program_t *prog, const char *name, int ver, const char **precompilerconstants, const char *vert, const char *cont, const char *eval, const char *geom, const char *frag, qboolean silent, vfsfile_t *blobfile)
 {
 	union programhandle_u ret;
@@ -3021,11 +3023,14 @@ union programhandle_u GLSlang_CreateProgram(program_t *prog, const char *name, i
 	cs = GLSlang_CreateShader(prog, name, ver, precompilerconstants, cont, GL_TESS_CONTROL_SHADER_ARB, silent);
 	es = GLSlang_CreateShader(prog, name, ver, precompilerconstants, eval, GL_TESS_EVALUATION_SHADER_ARB, silent);
 
-	fs = GLSlang_FinishShader(fs, name, GL_FRAGMENT_SHADER_ARB, &silent);
-	gs = GLSlang_FinishShader(gs, name, GL_GEOMETRY_SHADER_ARB, &silent);
-	vs = GLSlang_FinishShader(vs, name, GL_VERTEX_SHADER_ARB, &silent);
-	cs = GLSlang_FinishShader(cs, name, GL_TESS_CONTROL_SHADER_ARB, &silent);
-	es = GLSlang_FinishShader(es, name, GL_TESS_EVALUATION_SHADER_ARB, &silent);
+	if (!glsl_nowait)
+	{
+		fs = GLSlang_FinishShader(fs, name, GL_FRAGMENT_SHADER_ARB, &silent);
+		gs = GLSlang_FinishShader(gs, name, GL_GEOMETRY_SHADER_ARB, &silent);
+		vs = GLSlang_FinishShader(vs, name, GL_VERTEX_SHADER_ARB, &silent);
+		cs = GLSlang_FinishShader(cs, name, GL_TESS_CONTROL_SHADER_ARB, &silent);
+		es = GLSlang_FinishShader(es, name, GL_TESS_EVALUATION_SHADER_ARB, &silent);
+	}
 
 	if (!vs || !fs)
 		ret.glsl.handle = 0;
@@ -3133,7 +3138,7 @@ static qboolean GLSlang_LoadBlob(program_t *prog, unsigned int permu, vfsfile_t 
 */
 }
 
-static void GLSlang_FreePermutation(struct programpermu_s *pp)
+void GLSlang_FreePermutation(struct programpermu_s *pp)
 {
 	qglDeleteProgramObject_(pp->h.glsl.handle);
 	BZ_Free(pp->parm);

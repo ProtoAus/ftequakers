@@ -6061,6 +6061,18 @@ static void BE_RenderMeshProgram(const shader_t *shader, const shaderpass_t *pas
 		if (!permu)
 		{
 			void GLSLWarm_Note(const char *name, unsigned int perm);
+			qboolean Shader_LatePermutation(program_t *prog, unsigned int perm, qboolean mayleaveout, struct programpermu_s **use);
+			const batch_t *b = shaderstate.curbatch;
+			//FTESurf Patch 2821: in play the driver builds it beside the game. Only a scene draw that the next frame repeats
+			if (shaderstate.mode == BEM_STANDARD && b && !shaderstate.force2d && !(b->flags & BEF_FORCENODEPTH) &&
+				!(r_refdef.flags & RDF_NOWORLDMODEL) &&
+				Shader_LatePermutation(p, perm, ((pass->shaderbits & SBITS_BLEND_BITS) && !(pass->shaderbits & SBITS_MISC_DEPTHWRITE)) ||
+					(b->ent && b->ent != &r_worldentity && b->ent->model && b->ent->model->type == mod_alias), &permu))
+			{
+				if (!permu)
+					return;
+				break;
+			}
 			p->permu[perm] = permu = Shader_LoadPermutation(p, perm);
 			if (permu)
 				GLSLWarm_Note(p->name, perm);	//FTESurf Patch 1277: compiled at its next load
