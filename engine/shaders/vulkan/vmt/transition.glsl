@@ -30,6 +30,7 @@
 !!argb envsrcspec=false
 !!argb envdefault=false
 !!argb nosnow=false
+!!argb ldrlight=false
 !!argb additive=false
 !!argi tints=0
 
@@ -42,6 +43,7 @@
 #include "sys/defs.h"
 #include "sys/source_tints.h"
 #include "sys/source_baked_light.h"
+#include "sys/source_ldrlight.h"
 #include "sys/source_cutout.h"
 #include "sys/source_seamless.h"
 #include "sys/source_world_bump.h"
@@ -110,7 +112,14 @@ void main()
 	{
 		if (arg_vertexcol)
 			base.rgb *= vertex.rgb;
-		base.rgb = SourceSnowAlbedo(base.rgb * e_colourident.rgb * tint, snow, indirect) * light;
+		base.rgb = SourceSnowAlbedo(base.rgb * e_colourident.rgb * tint, snow, indirect);
+		base.rgb = arg_ldrlight ? SourceLDRLit(base.rgb, light, 1.0) : base.rgb * light;
+	}
+	else if (arg_ldrlight)
+	{
+		if (arg_vertexcol)
+			base.rgb *= vertex.rgb;
+		base.rgb = SourceLDRLit(base.rgb * e_colourident.rgb * tint, light, 1.0);
 	}
 	else
 	{

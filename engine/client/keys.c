@@ -781,6 +781,16 @@ static qboolean Key_HighlightIsCvar(void)
 	return Cvar_FindVar(pick) != NULL;
 }
 
+//FTESurf Patch 2885: a command you typed in full does not run in place of another row you highlighted.
+static qboolean Key_HighlightIsOther(const char *typed)
+{
+	cmd_completion_t *c;
+	if (!con_completionenter.ival || con_displaypossibilities.ival < 2 || con_commandmatch <= 0)
+		return false;
+	c = Cmd_Complete(typed, true);
+	return (size_t)con_commandmatch <= c->num && Q_strcasecmp(typed, c->completions[con_commandmatch-1].text);
+}
+
 /*
 FTESurf Patch 213: move the dropdown's highlight, and ONLY the highlight.
 
@@ -1193,6 +1203,69 @@ static void Key_ConSelfTest_f (void)
 #endif
 
 		Cvar_SetValue(mc, savemc);
+		Cmd_Complete(NULL, false);
+	}
+
+	/*FTESurf Patch 2885: letters anywhere in the name. "maxf" starts no name (cl_maxfps, menu_maxfps...).*/
+	if ((mc = Cvar_FindVar("con_completionsearch")))
+	{
+		int savesearch = mc->ival, i, r, last = 0, lost = 0, sorted = 1, starts;
+		cmd_completion_t *f;
+
+		Cvar_SetValue(mc, 0);
+		Cmd_Complete(NULL, false);
+		f = Cmd_Complete("maxf", true);
+		Key_ConCheck("search 0: \"maxf\" starts no name", f->num, 0);
+		Cmd_Complete(NULL, false);
+		f = Cmd_Complete("max", true);
+		n = f->num;
+		starts = Cmd_Complete("cl_", true)->num;
+		Cvar_SetValue(mc, 1);
+		Cmd_Complete(NULL, false);
+		f = Cmd_Complete("max", true);
+		Con_Printf ("  (\"max\": %i names start with it, %i have it anywhere; first \"%s\", last \"%s\")\n", n, (int)f->num, f->completions[0].text, f->completions[f->num-1].text);
+		for (i = 0; i < (int)f->num; i++)
+		{
+			const char *t = f->completions[i].text, *m = Q_strcasestr(t, "max");
+			if (!m)
+			{
+				lost++;
+				continue;
+			}
+			for (r = 3; m; m = Q_strcasestr(m+1, "max"))
+				if (m == t)
+					r = 0;
+				else if (r > 1 && (m[-1] == '_' || m[-1] == '.'))
+					r = min(r, (!m[3] || m[3] == '_' || m[3] == '.') ? 1 : 2);
+			if (r < last)
+				sorted = 0;
+			last = r;
+		}
+		Key_ConCheck("search 1: more names than before", (int)f->num > n, 1);
+		Key_ConCheck("... none without the letters", lost, 0);
+		Key_ConCheck("... starts with it, whole words, the rest", sorted, 1);
+		for (i = r = 0; i < (int)f->num; i++)
+			r += !strcmp(f->completions[i].text, "cl_maxfps");
+		Key_ConCheck("... cl_maxfps is there once", r, 1);
+		f = Cmd_Complete("maxf", true);
+		Key_ConCheck("no common prefix to add to the line", f->num > 0 && !f->guessed, 1);
+		Key_ConSetLine("maxf");
+		con_commandmatch = 0;
+		Key_Console(con, K_RIGHTARROW, 0);
+		Key_ConCheck("Right adds nothing: no green text", !strcmp(key_lines[edit_line], "maxf"), 1);
+		f = Cmd_Complete("cl_", true);
+		for (i = 0; i < (int)f->num && !Q_strncasecmp(f->completions[i].text, "cl_", 3); i++)
+			;
+		Key_ConCheck("a full list keeps all that start with it", i, starts);
+		//a command typed in full, another row picked: the pick is what is typed in
+		f = Cmd_Complete("map", true);
+		Key_ConSetLine("map");
+		con_commandmatch = 1;
+		Key_ConCheck("Enter on \"map\", its own row: runs it", !strcmp(f->completions[0].text, "map") && !Key_HighlightIsOther("map"), 1);
+		con_commandmatch = 2;
+		Key_ConCheck("... another row: takes that row", Key_HighlightIsOther("map") ? 1 : 0, 1);
+		con_commandmatch = 0;
+		Cvar_SetValue(mc, savesearch);
 		Cmd_Complete(NULL, false);
 	}
 
@@ -3513,7 +3586,7 @@ static qboolean Key_ConsoleKey (console_t *con, int key, unsigned int unicode)
 			if (*txt == '/')
 				txt++;
 
-			if ((shift||!Cmd_IsCommand(txt)) && Cmd_CompleteCommand(txt, true, true, con_commandmatch, NULL))
+			if ((shift||!Cmd_IsCommand(txt)||Key_HighlightIsOther(txt)) && Cmd_CompleteCommand(txt, true, true, con_commandmatch, NULL))
 			{
 				CompleteCommand (true, 1);
 				/*
@@ -3721,7 +3794,7 @@ static qboolean Key_ConsoleKey (console_t *con, int key, unsigned int unicode)
 			int cmdstart = (ctext[0] == '/')?1:0;
 			size_t typedlen = strlen(ctext+cmdstart);
 			const char *fname = Cmd_CompleteCommand(ctext+cmdstart, true, true, max(1, con_commandmatch), NULL);
-			if (fname && strlen(fname) < 256 && strlen(fname) > typedlen)
+			if (fname && strlen(fname) < 256 && strlen(fname) > typedlen && !Q_strncasecmp(fname, ctext+cmdstart, typedlen))	//P2885: as painted, only a name that starts with the text
 			{	//green really is on screen. now confirm CompleteCommand will actually act on it.
 				//(this Cmd_Complete hits the cached result the call above just built)
 				cmd_completion_t *cc = Cmd_Complete(ctext+cmdstart, true);

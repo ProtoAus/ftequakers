@@ -108,6 +108,7 @@ static cvar_t *hl2_lumpretire;	//FTESurf Patch 298
 static cvar_t *hl2_lightmap_repack;	//FTESurf Patch 281: see VBSP_RepackLighting
 static cvar_t *hl2_bumpstride;	//FTESurf Patch 268 D1: tag surfaces with their per-style luxel-set stride, see VBSP_ProbeLightmapStride
 static cvar_t *hl2_rnm;	//FTESurf Patch 1264: bumped faces lit by their basis maps, see VBSP_BuildRNM
+static cvar_t *hl2_ldrlight;	//P2883: maps with no HDR light lit as Source's LDR path does (#LDRLIGHT, VBSP_RNMJob)
 static cvar_t *hl2_sunpage;	//FTESurf Patch 1781: Strata's baked direct-sun page, see VBSP_BuildSunPage
 static cvar_t *hl2_dispnormals;	//FTESurf Patch 1781: displacement normals/tangents from the displaced grid, see VBSP_BuildSurfMesh
 static cvar_t *map_noareas;
@@ -143,6 +144,7 @@ extern char vmt_stat_unparsed_include[VMT_MISSING_LIST][MAX_QPATH];
 void Mat_VMT_ResetStats (void);
 extern qboolean vmt_hdrmap;	//FTESurf Patch 2308, mat_vmt.c
 extern qboolean vmt_ldrprobes;	//P2402: baked probes with LDR lighting (not unlit or cubemapdefault)
+extern qboolean vmt_ldrlight;	//P2883
 int Mat_VMT_ReportUnsupported(void);
 extern cvar_t *hl2_water, *hl2_waterlod, *hl2_refract, *hl2_translucent;
 cvar_t *vk_source_effects_active;
@@ -5743,6 +5745,21 @@ static void VBSP_SunPageToIndirect(model_t *mod, const vbsp_luxeltable_t *table)
 	Con_DPrintf("VBSP: %s: style 0 is the indirect light on %u faces (Strata sun page)\n", mod->name, (unsigned)faces);
 }
 
+/*P2883: a luxel's three basis maps as Source keeps them without HDR (LinearToBumpedLightmap): half the light's 1/2.2 power
+  in a byte, scaled a channel at a time so that they average to the FLAT map's byte, then read back through the sRGB curve.
+  On surf_anubis the flat map is about a fifth over the basis maps' mean, and that is the light Momentum shows.*/
+static void VBSP_LDRBasis(const qbyte *flat, float col[3][3])
+{
+	float sc = ldexp(1.0f, (signed char)flat[3]) / 255.0f, sum, k;
+	int b, c;
+	for (c = 0; c < 3; c++)
+	{
+		sum = col[0][c] + col[1][c] + col[2][c];
+		k = sum > 0 ? 3 * 0.5f * powf(flat[c] * sc, 1/2.2f) / sum : 0;
+		for (b = 0; b < 3; b++)
+			col[b][c] = M_SRGBToLinear(min(1, k * col[b][c]), 1.0);
+	}
+}
 static void QDECL VBSP_RNMJob(void *ctx, int worker, int idx)
 {
 	const vbsp_luxfaces_t *p = ctx;
@@ -5776,12 +5793,21 @@ static void QDECL VBSP_RNMJob(void *ctx, int worker, int idx)
 					col[b][0] = r[0]*sc;
 					col[b][1] = r[1]*sc;
 					col[b][2] = r[2]*sc;
+				}
+				if (vmt_ldrlight)
+					VBSP_LDRBasis(prv->lightraw + blk + 4*i, col);
+				for (b = 0; b < 3; b++)
+				{
 					l = 0.2126f*col[b][0] + 0.7152f*col[b][1] + 0.0722f*col[b][2];
 					for (c = 0; c < 3; c++)
 						d[c] += l * vbsp_bumpbasis[b][c];
 				}
 				for (c = 0; c < 3; c++)
+				{
 					mean[c] = (col[0][c] + col[1][c] + col[2][c]) * (1.0f/3);
+					if (vmt_ldrlight)	//back to the light whose #LDRLIGHT curve is this mean
+						mean[c] = 255 * powf(2 * M_LinearToSRGB(mean[c], 1.0), 2.2f);
+				}
 				VBSP_EncodeRGBE(mean, rgbe);
 				((unsigned int*)(mod->lightdata + blk))[i] = VBSP_ConvertLuxel(rgbe, p->table);
 				len = sqrt(d[0]*d[0] + d[1]*d[1] + d[2]*d[2]);
@@ -17014,6 +17040,7 @@ static qboolean VBSP_LoadModel(model_t *mod, qbyte *mod_base, size_t filelen, ch
 			mod->engineflags |= MDLF_SOURCEHASHDR;	// Patch 2403: bloom checks the map, not the user's lighting preference
 		usehdr = lit_hdr && !(hl2_favour_ldr->ival && lit_ldr);
 		vmt_hdrmap = usehdr;	//FTESurf Patch 2308: the materials' hdr?/ldr? keys and _hdr_dx9 blocks follow it
+		vmt_ldrlight = !usehdr && lit_ldr && hl2_ldrlight && hl2_ldrlight->ival;
 		vmt_ldrprobes = !usehdr && lit_ldr && VBSP_LumpRealLen(mod_base, filelen, &header.lumps[VLUMP_CUBEMAPS]);
 		if (usehdr)
 			mod->engineflags |= MDLF_SOURCEHDR;	//FTESurf Patch 1764: Source runs its auto-exposure on this lighting
@@ -17964,6 +17991,7 @@ qboolean VBSP_Init(void)
 		hl2_sunpage = cvarfuncs->GetNVFDG("hl2_sunpage", "1", CVAR_MAPLATCH, "Sharper live sun shadows on newer maps. 0 off, 1 on. Needs a map reload.", MAPOPTIONS);
 		cvarfuncs->GetNVFDG("hl2_sungate", "8", 0, "Stops stray sun light strips on newer maps with live sun shadows. Higher keeps more soft edges; 0 off.", MAPOPTIONS);
 		hl2_rnm = cvarfuncs->GetNVFDG("hl2_rnm", "1", CVAR_MAPLATCH, "Light bumped Source brush faces as Source does (radiosity normal mapping): the three basis lightmaps VRAD stores for a $bumpmap face, weighted by the normal map or $ssbump; needs r_deluxemapping. 0 shows the flat lightmap and no bump lighting (an $ssbump material still reflects off its own normal). Takes effect on a map reload.", MAPOPTIONS);
+		hl2_ldrlight = cvarfuncs->GetNVFDG("hl2_ldrlight", "1", CVAR_MAPLATCH, "Light maps that have no HDR lighting the way Source games do: dark places come out brighter. 0 is the old, darker look. A change shows once another map has been loaded in between.", MAPOPTIONS);
 		hl2_bumpstride = cvarfuncs->GetNVFDG("hl2_bumpstride", "1", CVAR_MAPLATCH, "Walk a Source map's lightstyles at the stride VRAD wrote them: a $bumpmap face stores four luxel sets per style (flat plus three radiosity-normal-map basis maps), and 150 library maps add a non-lightmap record after every style's sets.\n0: the old walk, which summed a basis map in as the next lightstyle at full brightness and never read the real one, on ~67,000 faces across 153 library maps.\n1: probe the layout per map and skip the extra sets (default). Faces then show their real second style -- brighter where it is a bright switchable light, darker where it is dim. Maps whose layout cannot be proven from the lighting lump size fall back to 0 and say so in the console.", MAPOPTIONS);
 		/*
 		FTESurf: hide the brushes Source hides.

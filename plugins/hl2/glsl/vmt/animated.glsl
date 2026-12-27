@@ -172,6 +172,20 @@ uniform float cvar_gl_overbright;
 #endif
 		return lightmaps;
 	}
+#ifdef LDRLIGHT
+	//FTESurf Patch 2883 (Lex: surf_anubis "a bit dark compared to momentum mod"): a map with no HDR light, lit as Source
+	//lights it. The light is kept as half its 1/2.2 power in a byte, read back through the sRGB curve, scaled by 2^2.2
+	//and multiplied in linear light: about a tenth more light in the dark, none in the bright. k: the light's display scale.
+	vec3 ldr_lit(vec3 tex, vec3 lmv, vec3 k, float bump)
+	{
+		vec3 l = max(lmv, vec3(0.0)) / k, t = max(tex, vec3(0.0));
+		l = mix(l / 12.92, pow((l + 0.055) / 1.055, vec3(2.4)), step(0.04045, l));
+		l = min(0.5 * pow(l, vec3(1.0/2.2)), vec3(1.0));
+		l = mix(l / 12.92, pow((l + 0.055) / 1.055, vec3(2.4)), step(0.04045, l)) * (4.5947934 * bump);
+		l *= mix(t / 12.92, pow((t + 0.055) / 1.055, vec3(2.4)), step(0.04045, t));
+		return k * mix(l * 12.92, 1.055 * pow(l, vec3(1.0/2.4)) - 0.055, step(0.0031308, l));
+	}
+#endif
 	#endif
 
 	void main (void)
@@ -231,7 +245,16 @@ uniform float cvar_gl_overbright;
 				al += cvar_r_shadows_sunlm * (1.0 - LMSAMPLE(s_sunvis, lm0).r);
 				alm = ak * mix(al * 12.92, 1.055 * pow(al, vec3(1.0/2.4)) - 0.055, step(0.0031308, al));
 			}
+	#ifdef LDRLIGHT
+	#ifdef LIGHTSTYLED
+		vec3 ldrk = max(e_lmscale[0].rgb / exp2(clamp(floor(cvar_gl_overbright), 0.0, 2.0)), vec3(1e-4));
+	#else
+		vec3 ldrk = max(e_lmscale.rgb / exp2(clamp(floor(cvar_gl_overbright), 0.0, 2.0)), vec3(1e-4));
+	#endif
+			diffuse_f.rgb = ldr_lit(diffuse_f.rgb, alm, ldrk, 1.0);
+	#else
 			diffuse_f.rgb *= alm;
+	#endif
 		}
 	#endif
 		diffuse_f.a *= float(ALPHA) * e_colourident.a;	//FTESurf Patch 1218: a fading prop or brush entity, as unlit.glsl

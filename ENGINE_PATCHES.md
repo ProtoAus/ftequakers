@@ -1,5 +1,37 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2886 — The console's list no longer covers the description (engine console.c)
+
+**Problem.** With no room under the console window, the list opens above the typing line, half over the description that is there.
+
+**Change.** It ends above the description.
+
+**Verified.** surf_anubis at 1280x720, where it always opens upwards, both renderers: the whole description shows between the two.
+
+## Patch 2885 — The console finds a command by any part of its name (engine cmd.c, keys.c, console.c; default.cfg)
+
+**Problem.** Typing `max` listed the names that start with it, so `fps_max` and `cl_maxfps` only came up for those who knew their first letters.
+
+**Change.** `con_completionsearch 1` (the game's default, the engine's is 0) lists every command, alias and setting with the letters anywhere in its name: first those that start with them, then those that have them as a whole word, then the start of a word, then the rest. The same order decides who gets the 256 places. Tab's common part and the green text come only from names that start with what you typed. In the list below the console the letters are white, the slash is gone, and a command shows the first line of its description; an alias shows the setting it stands for (`fps_max`: `cl_maxfps "300"`), never another text, which may hold a password. Enter on another row than the full command you typed now takes that row (it ran what was typed).
+
+**Verified.** `con_selftest`, 10 new checks, both renderers: `max` gives 73 names where it gave 5, none without the letters, in that order, and `cl_` still lists all its names first. Chat is decided by `Cmd_IsKnownName` and does not change. Windows builds; not run there.
+
+## Patch 2884 — The console opens empty (engine console.c; default.cfg)
+
+**Problem.** Closing the console and opening it again showed all the old text and the half-typed line.
+
+**Change.** `con_openclean 1` (the game's default, the engine's is 0): opening it again shows an empty console and typing line, however it was closed. The older text stays above, one scroll up, so an error printed while it was closed is not lost. The first opening after the start shows everything, and so does a console the engine opens itself to show an error.
+
+**Verified.** surf_anubis, both renderers: text printed before and while it was closed is gone at the next opening, text printed after shows. Page Up then shows it again, with the line printed while it was closed.
+
+## Patch 2883 — Maps without HDR light are lit as Source lights them (HL2 plugin mod_vbsp.c, mat_vmt.c, both renderers' shaders)
+
+**Problem.** surf_anubis looked darker than in Momentum. Its automatic exposure is not the reason: `mat_dynamic_tonemapping` 0 and 1 look the same there. Lex's pictures of two spots show why: dark parts are 10 to 20% brighter in Momentum, bright parts the same, and a bumped floor is 20 to 30% brighter.
+
+**Change.** Source keeps LDR light as half its 1/2.2 power in a byte, reads that back through the sRGB curve, scales it by 2^2.2 and multiplies in linear light. The surface shaders do the same on a map with no HDR light (`#LDRLIGHT`). For a bumped face Source also scales the three directional lightmaps until they average to the flat one; `VBSP_LDRBasis` does. `hl2_ldrlight 0` is the old look, once another map has been loaded in between: a map loaded twice in a row keeps what it read the first time, as with every load-time setting. The stored light, `light_here` and the map list keep their numbers.
+
+**Verified.** surf_anubis from the same two spots as Lex's pictures, blocks of 5x5 pixels without edges: the mean difference falls from 3.3 and 4.8 (of 255) to 0.7 and 1.3, Momentum's brightness over ours from 1.13 and 1.07 to 1.00 and 0.99, the same on OpenGL and Vulkan and with the live sun on. The darker the light, the more it adds: in both spots, the parts it raises by 25 to 40% also match within 2%, and the start of surf_driftless goes from 20 to 38 (not compared with Momentum). surf_weirdcore, which has HDR light, is as before, also when loaded after a map without it. surf_shady and bhop_2hrs change by 1%. Of the 301 maps on this PC 145 have no HDR light. Props and players keep their light: Source treats theirs another way.
+
 ## Patch 2882 — The map list says how bright a map is (menu QC, tools/maplight.py)
 
 **Problem.** A dark map cannot be told from a wrong picture: nothing says how much light its maker baked in.

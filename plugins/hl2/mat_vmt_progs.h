@@ -355,6 +355,20 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "#endif\n"
 "return lightmaps;\n"
 "}\n"
+"#ifdef LDRLIGHT\n"
+//FTESurf Patch 2883 (Lex: surf_anubis "a bit dark compared to momentum mod"): a map with no HDR light, lit as Source
+//lights it. The light is kept as half its 1/2.2 power in a byte, read back through the sRGB curve, scaled by 2^2.2
+//and multiplied in linear light: about a tenth more light in the dark, none in the bright. k: the light's display scale.
+"vec3 ldr_lit(vec3 tex, vec3 lmv, vec3 k, float bump)\n"
+"{\n"
+"vec3 l = max(lmv, vec3(0.0)) / k, t = max(tex, vec3(0.0));\n"
+"l = mix(l / 12.92, pow((l + 0.055) / 1.055, vec3(2.4)), step(0.04045, l));\n"
+"l = min(0.5 * pow(l, vec3(1.0/2.2)), vec3(1.0));\n"
+"l = mix(l / 12.92, pow((l + 0.055) / 1.055, vec3(2.4)), step(0.04045, l)) * (4.5947934 * bump);\n"
+"l *= mix(t / 12.92, pow((t + 0.055) / 1.055, vec3(2.4)), step(0.04045, t));\n"
+"return k * mix(l * 12.92, 1.055 * pow(l, vec3(1.0/2.4)) - 0.055, step(0.0031308, l));\n"
+"}\n"
+"#endif\n"
 
 //$seamless_scale sampling, as one macro so the base map and the bump map
 //cannot drift apart -- Source projects both through the same
@@ -721,8 +735,21 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "diffuse_f.rgb *= mix(cvar_r_shadows_color, vec3(1.0), shlit);\n"
 "}\n"
 "#endif\n"
-"diffuse_f.rgb *= lmv;\n"
+"#ifdef LDRLIGHT\n"
+"#ifdef LIGHTSTYLED\n"
+"vec3 ldrk = max(e_lmscale[0].rgb / shob, vec3(1e-4));\n"
+"#else\n"
+"vec3 ldrk = max(e_lmscale.rgb / shob, vec3(1e-4));\n"
+"#endif\n"
 "#if defined(DELUXE) && defined(BUMP)\n"
+"diffuse_f.rgb = ldr_lit(diffuse_f.rgb, lmv, ldrk, rnmlin < 0.0 ? mix(rnm_linear(), 1.0, snowk) : 1.0);\n"
+"#else\n"
+"diffuse_f.rgb = ldr_lit(diffuse_f.rgb, lmv, ldrk, 1.0);\n"
+"#endif\n"
+"#else\n"
+"diffuse_f.rgb *= lmv;\n"
+"#endif\n"
+"#if defined(DELUXE) && defined(BUMP) && !defined(LDRLIGHT)\n"
 "if (rnmlin < 0.0)\n"
 "diffuse_f.rgb *= mix(rnm_fragment(), 1.0, snowk); //FTESurf Patch 1264 (2287: not under snow)\n"
 "#endif\n"
@@ -1417,6 +1444,20 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 //displacement drew at 3/4 of the flat face beside it (surf_starvald's floor seam).
 "return lightmaps;\n"
 "}\n"
+"#ifdef LDRLIGHT\n"
+//FTESurf Patch 2883 (Lex: surf_anubis "a bit dark compared to momentum mod"): a map with no HDR light, lit as Source
+//lights it. The light is kept as half its 1/2.2 power in a byte, read back through the sRGB curve, scaled by 2^2.2
+//and multiplied in linear light: about a tenth more light in the dark, none in the bright. k: the light's display scale.
+"vec3 ldr_lit(vec3 tex, vec3 lmv, vec3 k, float bump)\n"
+"{\n"
+"vec3 l = max(lmv, vec3(0.0)) / k, t = max(tex, vec3(0.0));\n"
+"l = mix(l / 12.92, pow((l + 0.055) / 1.055, vec3(2.4)), step(0.04045, l));\n"
+"l = min(0.5 * pow(l, vec3(1.0/2.2)), vec3(1.0));\n"
+"l = mix(l / 12.92, pow((l + 0.055) / 1.055, vec3(2.4)), step(0.04045, l)) * (4.5947934 * bump);\n"
+"l *= mix(t / 12.92, pow((t + 0.055) / 1.055, vec3(2.4)), step(0.04045, t));\n"
+"return k * mix(l * 12.92, 1.055 * pow(l, vec3(1.0/2.4)) - 0.055, step(0.0031308, l));\n"
+"}\n"
+"#endif\n"
 
 "#ifdef SNOWCOVER\n"
 //FTESurf Patch 2287: procedural floor snow (ENGINE_PATCHES.md). The same block is in lightmapped.glsl and
@@ -1756,7 +1797,16 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "diffuse_f.rgb *= mix(cvar_r_shadows_color, vec3(1.0), shlit);\n"
 "}\n"
 "#endif\n"
+"#ifdef LDRLIGHT\n"
+"#ifdef LIGHTSTYLED\n"
+"vec3 ldrk = max(e_lmscale[0].rgb / shob, vec3(1e-4));\n"
+"#else\n"
+"vec3 ldrk = max(e_lmscale.rgb / shob, vec3(1e-4));\n"
+"#endif\n"
+"diffuse_f.rgb = ldr_lit(diffuse_f.rgb, lmv, ldrk, 1.0);\n"
+"#else\n"
 "diffuse_f.rgb *= lmv;\n"
+"#endif\n"
 
 /* CUBEMAPS ONLY */
 "#ifdef REFLECTCUBEMASK\n"
@@ -4122,6 +4172,20 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "#endif\n"
 "return lightmaps;\n"
 "}\n"
+"#ifdef LDRLIGHT\n"
+//FTESurf Patch 2883 (Lex: surf_anubis "a bit dark compared to momentum mod"): a map with no HDR light, lit as Source
+//lights it. The light is kept as half its 1/2.2 power in a byte, read back through the sRGB curve, scaled by 2^2.2
+//and multiplied in linear light: about a tenth more light in the dark, none in the bright. k: the light's display scale.
+"vec3 ldr_lit(vec3 tex, vec3 lmv, vec3 k, float bump)\n"
+"{\n"
+"vec3 l = max(lmv, vec3(0.0)) / k, t = max(tex, vec3(0.0));\n"
+"l = mix(l / 12.92, pow((l + 0.055) / 1.055, vec3(2.4)), step(0.04045, l));\n"
+"l = min(0.5 * pow(l, vec3(1.0/2.2)), vec3(1.0));\n"
+"l = mix(l / 12.92, pow((l + 0.055) / 1.055, vec3(2.4)), step(0.04045, l)) * (4.5947934 * bump);\n"
+"l *= mix(t / 12.92, pow((t + 0.055) / 1.055, vec3(2.4)), step(0.04045, t));\n"
+"return k * mix(l * 12.92, 1.055 * pow(l, vec3(1.0/2.4)) - 0.055, step(0.0031308, l));\n"
+"}\n"
+"#endif\n"
 "#endif\n"
 
 "void main (void)\n"
@@ -4181,7 +4245,16 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "al += cvar_r_shadows_sunlm * (1.0 - LMSAMPLE(s_sunvis, lm0).r);\n"
 "alm = ak * mix(al * 12.92, 1.055 * pow(al, vec3(1.0/2.4)) - 0.055, step(0.0031308, al));\n"
 "}\n"
+"#ifdef LDRLIGHT\n"
+"#ifdef LIGHTSTYLED\n"
+"vec3 ldrk = max(e_lmscale[0].rgb / exp2(clamp(floor(cvar_gl_overbright), 0.0, 2.0)), vec3(1e-4));\n"
+"#else\n"
+"vec3 ldrk = max(e_lmscale.rgb / exp2(clamp(floor(cvar_gl_overbright), 0.0, 2.0)), vec3(1e-4));\n"
+"#endif\n"
+"diffuse_f.rgb = ldr_lit(diffuse_f.rgb, alm, ldrk, 1.0);\n"
+"#else\n"
 "diffuse_f.rgb *= alm;\n"
+"#endif\n"
 "}\n"
 "#endif\n"
 "diffuse_f.a *= float(ALPHA) * e_colourident.a; //FTESurf Patch 1218: a fading prop or brush entity, as unlit.glsl\n"

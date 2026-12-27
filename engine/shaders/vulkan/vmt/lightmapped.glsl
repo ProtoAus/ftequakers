@@ -32,6 +32,7 @@
 !!argb envsrcspec=false
 !!argb envdefault=false
 !!argb nosnow=false
+!!argb ldrlight=false
 !!argb additive=false
 !!argi tints=0
 
@@ -47,6 +48,7 @@
 #include "sys/defs.h"
 #include "sys/source_tints.h"
 #include "sys/source_baked_light.h"
+#include "sys/source_ldrlight.h"
 #include "sys/source_cutout.h"
 #include "sys/source_linearblend.h"
 #include "sys/source_seamless.h"
@@ -96,11 +98,18 @@ void main()
 	if (BUMP)
 		source_sun_normal = normalize(mix(SourceBumpNormal(bump, true, arg_ssbump), vec3(0.0, 0.0, 1.0), snow.a));
 #endif
-	vec3 light = SourceBakedLight(lmtc, rnm, snow.a, indirect);
+	vec3 light = SourceBakedLight(lmtc, arg_ldrlight ? 1.0 : rnm, snow.a, indirect);	// P2883 takes rnm below
 	vec3 tint = pow(max(TINT_COLOR, vec3(0.0)), vec3(1.0 / 2.2));
 	vec3 rgb = base.rgb * light * e_colourident.rgb * tint;
 	if (snow.a > 0.0)
 		rgb = SourceSnowAlbedo(base.rgb * e_colourident.rgb * tint, snow, indirect) * light;
+	if (arg_ldrlight)
+	{
+		rgb = base.rgb * e_colourident.rgb * tint;
+		if (snow.a > 0.0)
+			rgb = SourceSnowAlbedo(rgb, snow, indirect);
+		rgb = SourceLDRLit(rgb, light, mix(rnm, 1.0, snow.a));
+	}
 #ifdef SOURCE_PROP_SUN
 	rgb *= PropSunMultiplier();
 #endif

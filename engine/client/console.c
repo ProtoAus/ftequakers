@@ -99,6 +99,8 @@ static cvar_t		con_savehistory = CVARD("con_savehistory", "1", "Write/update con
 //nettest: closing the console used to throw away where you were reading. It still has to DRAW the
 //live tail while hidden (that surface doubles as the notify overlay under con_window 1), so the
 //position is parked for the duration of the draw and restored immediately after.
+static cvar_t		con_openclean = CVARD("con_openclean", "0", "What the console shows when you open it again.\n0: everything printed so far.\n1: an empty console and an empty typing line. Scroll up to see the earlier text.");
+static float		con_cleantime;	//P2884: con_main hides the lines printed before this, until it is scrolled
 static cvar_t		con_keepscroll = CVARD("con_keepscroll", "1", "Remember the console scrollback position when you close the console, so reopening it lands where you left off. 0 = always reopen at the live end.");
 
 /*
@@ -283,6 +285,7 @@ static int			con_popupr;			//font space -- the same space Con_DrawConsoleLines a
 static int			con_popupb;			//Font_BeginString hand back.
 static int			con_popupwndb;		//FTESurf Patch 1647: the window's bottom edge (pixels) for a clean window, else 0
 static int			con_popupib;		//FTESurf Patch 1647: the input row's bottom; con_popupb may be the window's instead
+static int			con_popuptop;		//FTESurf Patch 2886: the top of the input row, or of the description above it: a list with no room below ends here
 /*The window scissor to put back afterwards. Con_DrawCompletionPopup is called
   from inside Con_DrawOneConsole -- see the essay on it for why it cannot simply
   be called at the end of Con_DrawConsole -- so it has to lift and restore the
@@ -493,6 +496,25 @@ static void Con_PushCompletion(console_t *con, const char *text)
 	con->completionline = nl;
 }
 
+//FTESurf Patch 2885: a row's name. In the popup (con_completiondown 2, whose clicks go by row) without the slash that makes
+//a console link a command, and with the letters you typed in white.
+static void Con_CompletionLabel(const char *name, const char *typed, int col, char *out, size_t outsize)
+{
+	const char *word = strrchr(typed, ' '), *m = NULL;
+	size_t skip = word ? word+1 - typed : 0;	//`map kits`: the last word, past "map " in the row too
+	if (con_completiondown.ival != 2)
+	{
+		Q_snprintfz(out, outsize, "/%s", name);
+		return;
+	}
+	if (typed[skip] && strlen(name) > skip)
+		m = Q_strcasestr(name+skip, typed+skip);
+	if (m)
+		Q_snprintfz(out, outsize, "%.*s^7%.*s^%i%s", (int)(m-name), name, (int)strlen(typed+skip), m, col, m+strlen(typed+skip));
+	else
+		Q_strncpyz(out, name, outsize);
+}
+
 /*
 FTESurf Patch 215: build the dropdown's rows.
 
@@ -599,9 +621,11 @@ static int Con_BuildCompletion(console_t *con, const char *text, int maxrows)
 	{
 		const char *choice;
 		cvar_t *var;
+		char label[256];
 		//note: if cl_chatmode is 0, then we shouldn't show the leading /, however that is how the console link stuff recognises it as command text, so we always display it.
 		int col = (con_commandmatch == i+1)?3:2;
 		choice = c->completions[i].repl ? c->completions[i].repl : c->completions[i].text;
+		Con_CompletionLabel(c->completions[i].text, text+cmdstart, col, label, sizeof(label));
 		var = Cvar_FindVar(choice);
 		if (var)
 		{
@@ -612,27 +636,44 @@ static int Con_BuildCompletion(console_t *con, const char *text, int maxrows)
 			{
 				/*Never turn completion into a password/key disclosure surface.*/
 				if (strcmp(def, cur))
-					Con_PushCompletion(con, va("^[^%i/%s%s^]  ^3<value hidden>^7  ^9(default hidden)^7", col, c->completions[i].text, Cmd_LinkTag(c->completions[i].text, NULL)));
+					Con_PushCompletion(con, va("^[^%i%s%s^]  ^3<value hidden>^7  ^9(default hidden)^7", col, label, Cmd_LinkTag(c->completions[i].text, NULL)));
 				else
-					Con_PushCompletion(con, va("^[^%i/%s%s^]  ^9<value hidden> (default)^7", col, c->completions[i].text, Cmd_LinkTag(c->completions[i].text, NULL)));
+					Con_PushCompletion(con, va("^[^%i%s%s^]  ^9<value hidden> (default)^7", col, label, Cmd_LinkTag(c->completions[i].text, NULL)));
 			}
 			else if (Cvar_ServerValue(var))
 			{	/*FTESurf Patch 1641: on a remote server the row shows the value the game runs.*/
 				Con_EscapeConsoleMarkup(Cvar_ServerValue(var), safecur, sizeof(safecur));
-				Con_PushCompletion(con, va("^[^%i/%s%s^]  ^3\"%s\"^7  ^9(on the server)^7", col, c->completions[i].text, Cmd_LinkTag(c->completions[i].text, NULL), safecur));
+				Con_PushCompletion(con, va("^[^%i%s%s^]  ^3\"%s\"^7  ^9(on the server)^7", col, label, Cmd_LinkTag(c->completions[i].text, NULL), safecur));
 			}
 			else
 			{
 				Con_EscapeConsoleMarkup(def, safedef, sizeof(safedef));
 				Con_EscapeConsoleMarkup(cur, safecur, sizeof(safecur));
 				if (strcmp(def, cur))
-					Con_PushCompletion(con, va("^[^%i/%s%s^]  ^3\"%s\"^7  ^9(default \"%s\")^7", col, c->completions[i].text, Cmd_LinkTag(c->completions[i].text, NULL), safecur, safedef));
+					Con_PushCompletion(con, va("^[^%i%s%s^]  ^3\"%s\"^7  ^9(default \"%s\")^7", col, label, Cmd_LinkTag(c->completions[i].text, NULL), safecur, safedef));
 				else
-					Con_PushCompletion(con, va("^[^%i/%s%s^]  ^9\"%s\" (default)^7", col, c->completions[i].text, Cmd_LinkTag(c->completions[i].text, NULL), safedef));
+					Con_PushCompletion(con, va("^[^%i%s%s^]  ^9\"%s\" (default)^7", col, label, Cmd_LinkTag(c->completions[i].text, NULL), safedef));
 			}
 		}
 		else
-			Con_PushCompletion(con, va("^[^%i/%s%s^]", col, c->completions[i].text, Cmd_LinkTag(c->completions[i].text, NULL)));
+		{
+			char about[128], safeval[64];
+			*about = 0;
+			if (con_completiondown.ival == 2 && Cmd_Describe(choice))	//P2885: what a command does. Not an alias: its text may hold a password
+			{
+				char line[96];
+				Q_strncpyz(line, localtext(Cmd_Describe(choice)), sizeof(line));
+				line[strcspn(line, "\r\n")] = 0;
+				Q_strncpyz(about, "  ^9", sizeof(about));
+				Con_EscapeConsoleMarkup(line, about+4, sizeof(about)-4);
+			}
+			else if (con_completiondown.ival == 2 && c->completions[i].desc && (var = Cvar_FindVar(c->completions[i].desc)) && !(var->flags & CVAR_NOUNSAFEEXPAND))
+			{	//another name for a cvar (alias fps_max cl_maxfps)
+				Con_EscapeConsoleMarkup(var->string, safeval, sizeof(safeval));
+				Q_snprintfz(about, sizeof(about), "  ^9%s \"%s\"", var->name, safeval);
+			}
+			Con_PushCompletion(con, va("^[^%i%s%s^]%s", col, label, Cmd_LinkTag(c->completions[i].text, NULL), about));
+		}
 	}
 
 	/*
@@ -1277,6 +1318,25 @@ void Con_History_Save(void)
 Con_ToggleConsole_f
 ================
 */
+//FTESurf Patch 2884 (Lex: closing and opening the console clears it): what every way of opening it does; how it was closed
+//(the key, Escape, the X) then makes no difference. The old lines stay above the empty view: an error printed while
+//it was closed is one scroll away. Not when the engine opens it to show one.
+static void Con_OpenClean(console_t *con)
+{
+	static qboolean opened;
+	if (con_openclean.ival && opened && con == con_main)
+	{
+		Key_ClearTyping();
+		con_commandmatch = 0;
+		Con_Footerf(con, false, "");
+		con->display = con->current;
+		con->displayscroll = 0;
+		con->selstartline = con->selendline = NULL;
+		con->flags &= ~CONF_KEEPSELECTION;
+		con_cleantime = realtime;
+	}
+	opened = true;
+}
 void Con_ToggleConsole_Force(void)
 {
 	console_t *con = Con_GetMain();
@@ -1295,6 +1355,7 @@ void Con_ToggleConsole_Force(void)
 		}
 		else
 		{
+			Con_OpenClean(con);
 			con_curwindow = con;
 			Key_Dest_Add(kdm_cwindows);
 			VRUI_SnapAngle();
@@ -1306,6 +1367,7 @@ void Con_ToggleConsole_Force(void)
 			Key_Dest_Remove(kdm_console);
 		else
 		{
+			Con_OpenClean(con);
 			Key_Dest_Add(kdm_console);
 			VRUI_SnapAngle();
 		}
@@ -1328,6 +1390,7 @@ void Con_ToggleConsole_f (void)
 	{
 		if (con_curwindow->buttonsdown == CB_CLOSE)
 			con_curwindow->buttonsdown = CB_NONE;
+		Con_OpenClean(con_curwindow);
 		Key_Dest_Add(kdm_cwindows);
 		return;
 	}
@@ -1550,6 +1613,7 @@ void Con_Init (void)
 	Cvar_Register (&con_window, "Console controls");
 	Cvar_Register (&con_savehistory, "Console controls");
 	Cvar_Register (&con_keepscroll, "Console controls");
+	Cvar_Register (&con_openclean, "Console controls");
 	//con_window_rect is registered at the TOP of this function -- Patch 213.
 	Cvar_Register (&con_window_titlepad, "Console controls");
 	Cvar_Register (&con_window_padding, "Console controls");
@@ -2395,6 +2459,7 @@ int Con_DrawInput (console_t *con, qboolean focused, int left, int right, int y,
 				con_popupr    = right;
 				con_popupb    = y + Font_CharHeight();	//the bottom the caller passed in
 				con_popupib   = con_popupb;
+				con_popuptop  = y;
 				if (con_popupwndb > con_popupb)
 					con_popupb = con_popupwndb;		//FTESurf Patch 1647: hang from the window's bottom edge (Patch 1663: on it, was 3 px below)
 			}
@@ -2680,6 +2745,8 @@ int Con_DrawInput (console_t *con, qboolean focused, int left, int right, int y,
 	if (con->footerline)
 	{
 		y = Con_DrawConsoleLines(con, con->footerline, 0, left, right, y, 0, selactive, selsx, selex, selsy, seley, 0);
+		if (con_popupcon == con)
+			con_popuptop = y;
 	}
 
 	/*
@@ -3362,6 +3429,7 @@ static int Con_DrawConsoleLines(console_t *con, conline_t *l, float displayscrol
 	unsigned int codeflags, codepoint;
 	float alphaval = 1;
 	float chop;
+	qboolean clean;
 
 	chop = displayscroll * Font_CharHeight();
 
@@ -3448,6 +3516,9 @@ static int Con_DrawConsoleLines(console_t *con, conline_t *l, float displayscrol
 		}
 	}
 
+	if (con_cleantime && con == con_main && (con->display != con->current || con->displayscroll))
+		con_cleantime = 0;	//P2884: scrolled up
+	clean = con_cleantime && con == con_main && l != con->completionline && l != con->footerline;
 	if (l && l == con->current && l->length == 0 && con->userline != l)
 		l = l->older;
 	for (; l; l = l->older)
@@ -3456,6 +3527,8 @@ static int Con_DrawConsoleLines(console_t *con, conline_t *l, float displayscrol
 		float picw=0, pich=0;
 		s = (conchar_t*)(l+1);
 
+		if (clean && l != con->current && l->time < con_cleantime)
+			break;	//P2884
 		if (lineagelimit)
 		{
 			alphaval = realtime - (l->time+lineagelimit);
@@ -4340,7 +4413,7 @@ static void Con_DrawCompletionPopup(console_t *con)
 		top = con_popupb + gap;			//the bottom of the input row: the popup starts here
 	top += pady;
 	if (top + h + pady > (int)vid.pixelheight)
-		top = con_popupib - ch - gap - pady - h;	//no room below: flip above the field, one row tall (Patch 1647: the field, not the window's bottom)
+		top = con_popuptop - gap - pady - h;	//no room below: flip above the field (Patch 1647: not the window's bottom) and the description over it
 	if (top - pady < 0)
 		top = pady;
 	bot = top + h;
