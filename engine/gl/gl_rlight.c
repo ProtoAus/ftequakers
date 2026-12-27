@@ -119,9 +119,8 @@ void R_UpdateHDR(vec3_t org)
 	else
 		r_refdef.hdr_value = 1;
 	{	//FTESurf Patch 1732: a fixed exposure on top (linear; the lightmap is sRGB, so its 1/2.2 power)
-		extern cvar_t r_exposure;
 		extern float r_autoexposure_value;	//FTESurf Patch 1764
-		float e = (r_exposure.value > 0) ? r_exposure.value : 1;
+		float e = R_FixedExposure();
 		if (!(r_refdef.flags & RDF_NOWORLDMODEL))
 			e *= r_autoexposure_value;	//not on a model preview without the world
 		if (e != 1)

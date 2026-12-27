@@ -825,6 +825,8 @@ void R_UpdateHDR(vec3_t org);
 #define SOURCE_AE_COLS 64
 extern cvar_t r_exposure, r_autoexposure, r_autoexposure_rate, r_autoexposure_current, r_autoexposure_sky, r_autoexposure_prebloom;
 extern float r_autoexposure_value;
+float R_MapBrightness(void);	//FTESurf Patch 2880: r_mapbrightness, in range
+float R_FixedExposure(void);	//r_exposure times that, linear
 double R_SourceExposureClock(void);	//FTESurf Patch 2318: the clock automatic exposure eases and samples on
 qboolean R_SourceExposureSampleDue(double now, double lastread, const vec3_t sampledorg);
 void R_SourceExposureApply(float *target, float measured, double captured, double integrated);

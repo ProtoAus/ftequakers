@@ -3598,7 +3598,7 @@ static void GLR_AutoExposureFrame(qboolean rtview, const float *crop, qboolean m
 			qglBindBufferARB(GL_PIXEL_PACK_BUFFER_ARB, 0);
 			ae_fence = qglFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
 			ae_pending = !!ae_fence;
-			ae_readexp = max(r_autoexposure_value * ((r_exposure.value > 0) ? r_exposure.value : 1), 0.01f);
+			ae_readexp = max(r_autoexposure_value * R_FixedExposure(), 0.01f);
 			if (vid.flags & VID_SRGBAWARE)	//linear shading: the 1/2.2 power R_UpdateHDR applies is a linear scale here
 				ae_readexp = pow(ae_readexp, 1/2.2);
 			ae_lastread = now;
@@ -3606,7 +3606,7 @@ static void GLR_AutoExposureFrame(qboolean rtview, const float *crop, qboolean m
 	}
 	r_autoexposure_value += (ae_target - r_autoexposure_value) * (1 - exp(-max(0, r_autoexposure_rate.value) * dt));
 	//the sky too, as Source's: the value only (the program reads it at draw time); its string stays "1"
-	r_autoexposure_sky.value = ae_skyvalue = pow(r_autoexposure_value * ((r_exposure.value > 0) ? r_exposure.value : 1), 1/2.2);
+	r_autoexposure_sky.value = ae_skyvalue = pow(r_autoexposure_value * R_FixedExposure(), 1/2.2);
 }
 
 /*FTESurf Patch 1914: r_latewarp's GL redirects; client/r_latewarp.h has the contract. From the first view of a frame to

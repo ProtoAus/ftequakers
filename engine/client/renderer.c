@@ -444,6 +444,16 @@ cvar_t r_linearblend						= CVARD("r_linearblend", "1", "Makes glass and see-thr
 cvar_t r_hdr_framebuffer					= CVARFCD("r_hdr_framebuffer", "0", CVAR_ARCHIVE, R_HDR_FramebufferFormat_Changed, "If enabled, the map will be rendered into a high-precision image framebuffer. This avoids issues with shaders that contribute more than 1 in any single pass (like overbrights). Can also be set to the name of an image format, to force rendering to that format first - interesting formats are L8, RGB565, B10G11R11F, and others.");
 cvar_t r_hdr_irisadaptation					= CVARF	("r_hdr_irisadaptation", "0", CVAR_ARCHIVE);
 cvar_t r_exposure							= CVARD	("r_exposure", "1", "Testing: fixed brightness scale for Source maps. 1 is normal.");
+//FTESurf Patch 2880: the player's own scale. The game sets r_exposure from some maps, so that one can't hold a choice.
+cvar_t r_mapbrightness						= CVARFD("r_mapbrightness", "1", CVAR_ARCHIVE, "Brightness of the map's light on walls, floors, props and players, 0.25 to 4. 1 is how the map was made, 2 lights up a dark map. Black stays black, unlike with brightness.");
+float R_MapBrightness(void)
+{
+	return (r_mapbrightness.value > 0) ? bound(0.25f, r_mapbrightness.value, 4) : 1;
+}
+float R_FixedExposure(void)
+{	//linear, without the automatic part (r_autoexposure_value)
+	return ((r_exposure.value > 0) ? r_exposure.value : 1) * R_MapBrightness();
+}
 //FTESurf Patch 1764: Source's auto-exposure, measured from the drawn frame.
 cvar_t r_autoexposure						= CVARD	("r_autoexposure", "0", "Source-style automatic brightness that adapts to the view. 0 off, 1 on. Only on Source maps with HDR lighting.");
 cvar_t r_autoexposure_min					= CVARD	("r_autoexposure_min", "0.5", "Lowest brightness the automatic exposure may use.");
@@ -498,7 +508,7 @@ void R_SourceExposureTrace(const char *renderer, const char *phase, double sampl
 		extern float demtime;
 		Con_Printf("[ae] %s %s f=%d demo=%.6f realtime=%.6f sample=%.6f sampled=%.6f current=%.6f target=%.6f fixed=%.6f view=%.1f %.1f %.1f\n",
 			renderer, phase, host_framecount, cls.demoplayback ? demtime : -1.0,
-			realtime, sampleclock, sampledexposure, r_autoexposure_value, target, r_exposure.value,
+			realtime, sampleclock, sampledexposure, r_autoexposure_value, target, R_FixedExposure(),
 			r_refdef.vieworg[0], r_refdef.vieworg[1], r_refdef.vieworg[2]);
 	}
 }
@@ -521,10 +531,12 @@ float R_SourceExposureMeasure(const qbyte *rows, int width, qboolean bgra, float
 	static float lin[256];
 	float samples[SOURCE_AE_ROWS * SOURCE_AE_COLS];
 	const int n = countof(samples), red = bgra ? 2 : 0, blue = bgra ? 0 : 2;
-	const float sat = r_autoexposure_hdrsat.value;
+	const float clip = 1 / readexposure, hdrsat = r_autoexposure_hdrsat.value;
+	//FTESurf Patch 2880: the player's scale clips more than bright windows, so what it clips is estimated below
+	const float sat = (R_MapBrightness() > 1) ? 0 : hdrsat;
 	double sum = 0;
 	float bright, target, lo;
-	int r, c;
+	int r, c, over;
 
 	if (!lin[255])
 		for (r = 0; r < 256; r++)
@@ -545,6 +557,16 @@ float R_SourceExposureMeasure(const qbyte *rows, int width, qboolean bgra, float
 		}
 	qsort(samples, n, sizeof(*samples), R_SourceExposureCmp);
 	bright = samples[(int)bound(0, (1 - r_autoexposure_bright.value) * (n-1), n-1)];
+	if (R_MapBrightness() > 1 && bright >= clip * 0.9f)
+	{	//the slope just under the clipped part carries on into it, up to a window's hdrsat. No step where clipping
+		//starts: one would keep the exposure swinging around it
+		float slope, share;
+		for (over = 0; over < n && samples[n-1-over] >= clip * 0.9f; over++)
+			;
+		slope = log(clip / max(samples[max(0, n-1 - over*4)], clip * 0.01f)) / log(4);
+		share = over / max(1, r_autoexposure_bright.value * (n-1) + 1);
+		bright = min(bright * pow(max(1, share), bound(0, slope, 1)), max(bright, hdrsat));
+	}
 	target = r_autoexposure_target.value / max(bright, 1e-4f);
 	if ((sum / n) * target < r_autoexposure_minavg.value)
 		target = r_autoexposure_minavg.value / max(sum / n, 1e-5);
@@ -1875,6 +1897,7 @@ void Renderer_Init(void)
 	Cvar_Register(&r_linearblend, GRAPHICALNICETIES);
 	Cvar_Register(&r_hdr_irisadaptation, GRAPHICALNICETIES);
 	Cvar_Register(&r_exposure, GRAPHICALNICETIES);	//FTESurf Patch 1732
+	Cvar_Register(&r_mapbrightness, GRAPHICALNICETIES);
 	Cvar_Register(&r_autoexposure, GRAPHICALNICETIES);	//FTESurf Patch 1764
 	Cvar_Register(&r_autoexposure_min, GRAPHICALNICETIES);
 	Cvar_Register(&r_autoexposure_max, GRAPHICALNICETIES);

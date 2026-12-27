@@ -9063,8 +9063,7 @@ static void VKBE_FogRadial(vec4_t out)
 // gl_backend.c BE_ModelExposureLinear/BE_ModelExposure: r_exposure reaches model light as R_UpdateHDR puts it on the lightmap.
 static float VKBE_ModelExposureLinear(void)
 {
-	extern cvar_t r_exposure;
-	return ((r_exposure.value > 0) ? r_exposure.value : 1) * ((r_refdef.flags & RDF_NOWORLDMODEL) ? 1 : r_autoexposure_value);
+	return R_FixedExposure() * ((r_refdef.flags & RDF_NOWORLDMODEL) ? 1 : r_autoexposure_value);
 }
 static float VKBE_ModelExposure(void)
 {

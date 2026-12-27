@@ -58,9 +58,8 @@ static qboolean be_instdraw;		//the program BE_RenderMeshProgram just bound is t
 //FTESurf Patch 1732: r_exposure on model light (R_UpdateHDR puts it on the lightmap)
 static float BE_ModelExposureLinear(void)
 {
-	extern cvar_t r_exposure;
 	extern float r_autoexposure_value;	//FTESurf Patch 1764
-	return ((r_exposure.value > 0) ? r_exposure.value : 1) * ((r_refdef.flags & RDF_NOWORLDMODEL) ? 1 : r_autoexposure_value);	//a model preview keeps the fixed one
+	return R_FixedExposure() * ((r_refdef.flags & RDF_NOWORLDMODEL) ? 1 : r_autoexposure_value);	//a model preview keeps the fixed one
 }
 static float BE_ModelExposure(void)
 {	//FTESurf Patch 2189: asked for twice a prop a frame, and its input changes at most once a frame (3.7% of NaissanceE's

@@ -4287,7 +4287,7 @@ static void VKAE_Reset(void)
 static qboolean VKAE_Begin(void)
 {
 	double now, dt;
-	float fixed = r_exposure.value > 0 ? r_exposure.value : 1;
+	float fixed = R_FixedExposure();
 	if (!vk_source_autoexposure.ival || !r_autoexposure.ival || !cl.worldmodel || !(cl.worldmodel->engineflags & MDLF_SOURCEHDR) || vid.vr)
 	{
 		if (vkae.world)
@@ -4405,7 +4405,7 @@ static qboolean VKAE_Copy(struct vk_rendertarg *screen, struct vk_rendertarg *so
 		return false;
 	read.generation = vkae.generation;
 	read.width = width;
-	read.exposure = max(r_autoexposure_value * (r_exposure.value > 0 ? r_exposure.value : 1), 0.01f);
+	read.exposure = max(r_autoexposure_value * R_FixedExposure(), 0.01f);
 	if (vid.flags & VID_SRGBAWARE)
 		read.exposure = pow(read.exposure, 1/2.2);
 

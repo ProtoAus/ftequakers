@@ -1,5 +1,29 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2882 — The map list says how bright a map is (menu QC, tools/maplight.py)
+
+**Problem.** A dark map cannot be told from a wrong picture: nothing says how much light its maker baked in.
+
+**Change.** `scripts/maplight.txt`, written by `tools/maplight.py` from the map files: the level that half of a map's lit surface stays under, as a white wall would show it (0 to 255), and where its brightest tenth starts. The list shows the first, with "(dark)" under 40. Surfaces at 2 or less do not count: walls' far sides come out all but black, and surf_heliosphere would read 0 instead of 211. No line for GoldSrc maps, whose light has another scale.
+
+**Verified.** The 2,418 maps of the lobby server: 2,367 lines, 51 with no baked light, 247 under 40, half under 77. surf_anubis 28, its brightest tenth from 59; `light_here` in the game says 28 and 54. 272 of the 273 maps also on another PC give the same numbers, the other is a different file. The list shows "light 28 (dark)" for it on both renderers.
+
+## Patch 2881 — light_here in plain words (engine view.c)
+
+**Problem.** `light_here` printed the lightmap's internals only, and a mean and peak for the whole surface, not the spot.
+
+**Change.** First the light at the spot, the surface's average and peak, and what is typical for the map, all 0 to 255; with an exposure or brightness, what of it reaches the screen. The internals print with a tag, as the test scripts call it.
+
+**Verified.** surf_anubis, a Half-Life themed Source map and de_dust2 (GoldSrc), both renderers: the same numbers for the same spot. The world's surfaces only, not doors and other brush entities.
+
+## Patch 2880 — Brightness for dark maps (engine renderer.c, both renderers; client and menu QC)
+
+**Problem.** `brightness` adds the same amount everywhere, so black turns grey. `r_exposure` scales the light as it should, but the game sets it from some maps, so it cannot hold a player's choice.
+
+**Change.** `r_mapbrightness` (saved, 0.25 to 4) scales the light on walls, props and players on top of `r_exposure`: a slider in Settings, Graphics, and a row in `gfx_menu`. On maps with automatic exposure it clips more of the view, which that measures. What it clips is estimated from the slope just under the clipped part: counted as a window (P1775) the exposure would swing around the point where clipping starts.
+
+**Verified.** surf_anubis at 1.5, 2 and 4, and at 0 and 9 (taken as 1 and 4): brighter without grey, the same on both renderers, and 2 looks as `r_exposure 2`. bhop_canals, six views, automatic exposure on: at 2 the view gets 1.7 to 2.3 times the light. In two of them the old rule (`r_exposure 2`) had the target jump between 0.80 and 1.79 and gave 1.6 to 1.8 times; now it stays within 0.5%. No message from the validation layer. Not compared with Momentum side by side.
+
 ## Patch 2871 — The HL2 plugin is built again when an engine header changes (plugins/Makefile)
 
 **Problem.** The plugin shares structs with the engine, and make did not know: after P2831 moved `pvscache_t`'s members, a tree that built the engine anew kept its older plugin, which read leaf numbers as areas. The game ended with "area > numareas" when the first player joined (a test tree, 27 Dec; the lobbies had both files from one build).
