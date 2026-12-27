@@ -396,6 +396,7 @@ qboolean WPhys_RunThink (world_t *w, wedict_t *ent)
 									// it is possible to start that way
 									// by a trigger with a local time.
 		ent->v->nextthink = 0;
+		ED_WRITTEN(w->progs, ent);
 		*w->g.time = thinktime;
 		w->Event_Think(w, ent);
 		return !ED_ISFREE(ent);
@@ -414,6 +415,7 @@ qboolean WPhys_RunThink (world_t *w, wedict_t *ent)
 									// it is possible to start that way
 									// by a trigger with a local time.
 		ent->v->nextthink = 0;
+		ED_WRITTEN(w->progs, ent);
 
 		*w->g.time = thinktime;
 		w->Event_Think(w, ent);
@@ -1336,6 +1338,7 @@ float	l;
 VectorCopy (ent->v->origin, oldorg);
 VectorCopy (ent->v->angles, oldang);
 		ent->v->nextthink = 0;
+		ED_WRITTEN(w->progs, ent);
 #if 1
 		*w->g.time = w->physicstime;
 		w->Event_Think(w, ent);
@@ -1579,6 +1582,7 @@ static void WPhys_Physics_Toss (world_t *w, wedict_t *ent)
 
 // move angles
 	VectorMA (ent->v->angles, host_frametime, ent->v->avelocity, ent->v->angles);
+	ED_WRITTEN(w->progs, ent);
 
 // move origin
 	VectorScale (ent->v->velocity, host_frametime, move);
@@ -2322,6 +2326,7 @@ void WPhys_MoveChain(world_t *w, wedict_t *ent, wedict_t *movechain, float *init
 		{
 			if ((int)movechain->v->flags & FL_MOVECHAIN_ANGLE)
 				VectorAdd(movechain->v->angles, moveang, movechain->v->angles);	//FIXME: axial only
+			ED_WRITTEN(w->progs, movechain);
 			if (!orgunchanged)
 			{
 				VectorAdd(movechain->v->origin, moveorg, movechain->v->origin);

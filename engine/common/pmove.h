@@ -410,6 +410,7 @@ void PM_InitBoxHull(void);
 void PM_NoclipStep(vec3_t direction, float speed, float dt);
 void PM_ThreadBind(playermove_t *pm, movevars_t *mv);	//NULL, NULL: the globals again
 size_t PM_ThreadStateSize(void);			//pmovetst.c's box hull and carve state
+void PM_PortalAxes(const vec3_t angles, vec3_t f, vec3_t r, vec3_t u);	//Patch 2835: AngleVectors, remembered; r and u may be NULL
 void PM_ThreadState(void *state);			//NULL: the main one
 size_t PMSrc_ThreadStateSize(void);			//pm_source.c's per-command state
 const void *PMSrc_MainState(void);

@@ -359,15 +359,16 @@ void QDECL AngleVectors (const vec3_t angles, vec3_t forward, vec3_t right, vec3
 	float		angle;
 	float		sr, sp, sy, cr, cp, cy;
 	
+	//FTESurf Patch 2835: most have no roll, and most brushes no pitch: the sine of a zero is that zero (its sign too), the cosine 1
 	angle = angles[YAW] * (M_PI*2 / 360);
-	sy = sin(angle);
-	cy = cos(angle);
+	sy = angle ? sin(angle) : angle;
+	cy = angle ? cos(angle) : 1;
 	angle = angles[PITCH] * (M_PI*2 / 360);
-	sp = sin(angle);
-	cp = cos(angle);
+	sp = angle ? sin(angle) : angle;
+	cp = angle ? cos(angle) : 1;
 	angle = angles[ROLL] * (M_PI*2 / 360);
-	sr = sin(angle);
-	cr = cos(angle);
+	sr = angle ? sin(angle) : angle;
+	cr = angle ? cos(angle) : 1;
 
 	if (forward)
 	{

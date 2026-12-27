@@ -250,7 +250,7 @@ static qboolean PM_PortalTransform(world_t *w, physent_t *pe, vec3_t org, vec3_t
 		// Stand just beyond the transfer plane so a deliberate reverse can
 		// cross it again, while one tick's remaining travel stays intact.
 		const float exitdepth = PM_CONTACT_WALL_TIP + 2 * PM_CONTACT_PLANE;
-		AngleVectors(pe->angles, f, NULL, NULL);
+		PM_PortalAxes(pe->angles, f, NULL, NULL);
 		if (PM_CONTACT_WALL_AXIAL(f) && PM_CONTACT_WALL_AXIAL(normal))
 		{
 			VectorAdd(rounded, centre, delta);
@@ -352,7 +352,7 @@ static void PM_ContactCenterFloorExit(const physent_t *pe, trace_t *exit, vec3_t
 	vec3_t centre, f, offset, step, shifted;
 	trace_t sweep;
 	float distance, gain;
-	AngleVectors(pe->angles, f, NULL, NULL);
+	PM_PortalAxes(pe->angles, f, NULL, NULL);
 	if (!PM_ContactFloorDrop(pe, f))
 		return;
 	VectorAdd(pmove.player_mins, pmove.player_maxs, centre);
@@ -401,7 +401,7 @@ static int PM_ContactPortalGuide(const trace_t *wall, unsigned int solidmask, ve
 		int k;
 		if (pe->isportal != PM_PORTAL_CONTACT || pe->nonsolid || pe->portalhalf[0] <= 0 || pe->portalhalf[1] <= 0)
 			continue;
-		AngleVectors(pe->angles, f, r, u);
+		PM_PortalAxes(pe->angles, f, r, u);
 		if (DotProduct(f, wall->plane.normal) < 0.999f)
 			continue;
 		// The oval guide must not pull a player through a solid side or lid.
@@ -461,7 +461,7 @@ static qboolean PM_FitTurn(const physent_t *p, vec3_t from, vec3_t start)
 	if (p->isportal == PM_PORTAL_CONTACT || movevars.physicsmode != PHYSMODE_SOURCE ||
 		movevars.sourceversion < 22 || p->portalhalf[0] <= 0 || fabsf(p->portaltransform[2][2]) < 0.99999f)
 		return true;
-	AngleVectors(p->angles, f, r, u);
+	PM_PortalAxes(p->angles, f, r, u);
 	if (fabsf(u[2]) < 0.99999f || !PM_CONTACT_WALL_AXIAL(f))
 		return true;
 	// The exit can be resized independently of the entry. Older QC may
@@ -514,7 +514,7 @@ trace_t	PM_PlayerTracePortals(vec3_t start, vec3_t end, unsigned int solidmask, 
 			float along, edge;
 			if (p->isportal != 1 || p->nonsolid || p->portalhalf[0] <= 0 || fabsf(p->portaltransform[2][2]) < 0.99999f)
 				continue;
-			AngleVectors(p->angles, f, r, u);
+			PM_PortalAxes(p->angles, f, r, u);
 			VectorSubtract(start, p->origin, delta);
 			VectorSubtract(end, start, step);
 			along = DotProduct(delta, f);

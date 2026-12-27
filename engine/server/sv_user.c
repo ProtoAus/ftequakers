@@ -8863,6 +8863,12 @@ static void AddLinksToPmove (world_t *w, wedict_t *player, areagridlink_t *node)
 	for (l = node->l.next ; l != &node->l ; l = next)
 	{
 		next = l->next;
+		for (i=0 ; i<3 ; i++)
+			if (((areagridlink_t*)l)->absmin[i] > pmove_maxs[i]
+			|| ((areagridlink_t*)l)->absmax[i] < pmove_mins[i])
+				break;
+		if (i != 3)
+			continue;
 		check = ((areagridlink_t*)l)->ed;
 
 		if (check->gridareasequence == areagridsequence)
@@ -8889,14 +8895,6 @@ static void AddLinksToPmove (world_t *w, wedict_t *player, areagridlink_t *node)
 			//|| (solid == SOLID_PHASEH2 && progstype == PROG_H2) //logically matches hexen2, but I hate it
 			)
 		{
-
-			for (i=0 ; i<3 ; i++)
-				if (check->v->absmin[i] > pmove_maxs[i]
-				|| check->v->absmax[i] < pmove_mins[i])
-					break;
-			if (i != 3)
-				continue;
-
 			if (!AddEntityToPmove(w, player, check))
 				break;
 		}

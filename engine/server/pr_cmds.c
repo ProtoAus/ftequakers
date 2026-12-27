@@ -344,6 +344,7 @@ static void ASMCALL StateOp (pubprogfuncs_t *prinst, float var, func_t func)
 		vars->nextthink = pr_global_struct->time+0.1;
 	vars->think = func;
 	vars->frame = var;
+	ED_WRITTEN(prinst, PROG_TO_EDICT(prinst, pr_global_struct->self));
 }
 #ifdef HEXEN2
 static void ASMCALL CStateOp (pubprogfuncs_t *prinst, float first, float last, func_t currentfunc)
@@ -358,6 +359,7 @@ static void ASMCALL CStateOp (pubprogfuncs_t *prinst, float first, float last, f
 	else
 		e->v->nextthink = pr_global_struct->time+0.1;
 	e->v->think = currentfunc;
+	ED_WRITTEN(prinst, e);
 
 	if (pr_global_ptrs->cycle_wrapped)
 		pr_global_struct->cycle_wrapped = false;
@@ -400,6 +402,7 @@ static void ASMCALL CWStateOp (pubprogfuncs_t *prinst, float first, float last, 
 	else
 		e->v->nextthink = pr_global_struct->time+0.1;
 	e->v->think = currentfunc;
+	ED_WRITTEN(prinst, e);
 
 	if (pr_global_ptrs->cycle_wrapped)
 		pr_global_struct->cycle_wrapped = false;
@@ -435,6 +438,7 @@ static void ASMCALL ThinkTimeOp (pubprogfuncs_t *prinst, edict_t *ed, float var)
 {
 	stdentvars_t *vars = ed->v;
 	vars->nextthink = pr_global_struct->time+var;
+	ED_WRITTEN(prinst, ed);
 }
 #endif
 
@@ -3257,6 +3261,7 @@ void PF_setmodel_Internal (pubprogfuncs_t *prinst, edict_t *e, const char *m)
 
 	prinst->SetStringField(prinst, e, &e->v->model, m, true);
 	e->v->modelindex = i;
+	ED_WRITTEN(prinst, e);
 
 	// if it is an inline model, get the size information for it
 	if (m && (m[0] == '*' || (*m&&progstype == PROG_H2)))

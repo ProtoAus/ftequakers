@@ -1595,6 +1595,7 @@ void QCBUILTIN PF_setattachment(pubprogfuncs_t *prinst, struct globalvars_s *pr_
 
 	e->xv->tag_entity = EDICT_TO_PROG(prinst, tagentity);
 	e->xv->tag_index = tagidx;
+	ED_WRITTEN(prinst, e);
 }
 
 #ifndef TERRAIN
@@ -8539,6 +8540,7 @@ void QCBUILTIN PF_changeyaw (pubprogfuncs_t *prinst, struct globalvars_s *pr_glo
 	ent = PROG_TO_WEDICT(prinst, *w->g.self);
 
 	World_changeyaw(ent);
+	ED_WRITTEN(prinst, ent);
 }
 
 //void() changepitch = #63;
@@ -8579,6 +8581,7 @@ void QCBUILTIN PF_changepitch (pubprogfuncs_t *prinst, struct globalvars_s *pr_g
 	}
 
 	ent->v->angles[0] = anglemod (current + move);
+	ED_WRITTEN(prinst, ent);
 }
 
 //float vectoyaw(vector, optional entity reference)
@@ -9650,6 +9653,7 @@ void QCBUILTIN PF_putentityfieldstring (pubprogfuncs_t *prinst, struct globalvar
 	{
 		eval = (eval_t *)&((float *)ent->v)[fdef[fidx].ofs];
 		G_FLOAT(OFS_RETURN) = prinst->ParseEval(prinst, eval, fdef[fidx].type, str);
+		ED_WRITTEN(prinst, ent);
 	}
 	else
 		G_FLOAT(OFS_RETURN) = 0;

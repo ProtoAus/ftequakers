@@ -2656,8 +2656,9 @@ static void SV_DiffReplacementStats(client_t *client, unsigned int m, int *stats
 				o = "";
 			if (!n)
 				n = "";
-			if (strcmp(o, n))
-				client->pendingstats[(i+MAX_CL_STATS)>>5u] |= 1u<<((i+MAX_CL_STATS)&0x1f);
+			if (!strcmp(o, n))
+				continue;	//FTESurf Patch 2836: ours is a copy of it already (it was freed and copied again for each reply)
+			client->pendingstats[(i+MAX_CL_STATS)>>5u] |= 1u<<((i+MAX_CL_STATS)&0x1f);
 			//FIXME: we could always just run the QCGC on the player's string stats too. wouldn't need string compares that way
 			if (client->statss[i])
 				Z_Free((void*)client->statss[i]);

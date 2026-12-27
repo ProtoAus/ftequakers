@@ -24,9 +24,10 @@ Sets everything to NULL
 */
 void PDECL QC_ClearEdict (pubprogfuncs_t *ppf, struct edict_s *ed)
 {
-//	progfuncs_t *progfuncs = (progfuncs_t*)ppf;
 	edictrun_t *e = (edictrun_t *)ed;
 	int num = e->entnum;
+	if (ppf->entwritten)
+		ppf->entwritten[num] = true;
 	memset (e->fields, 0, e->fieldsize);
 	e->ereftype = ER_ENTITY;
 	e->entnum = num;
@@ -85,6 +86,8 @@ struct edict_s *PDECL ED_AllocIndex (pubprogfuncs_t *ppf, unsigned int num, pboo
 	memset (e->fields, 0, e->fieldsize);
 
 	e->ereftype = object?ER_OBJECT:ER_ENTITY;
+	if (ppf->entwritten)
+		ppf->entwritten[num] = true;
 
 	if (externs->entspawn)
 		externs->entspawn((struct edict_s *) e, false);
@@ -194,6 +197,8 @@ void PDECL ED_Free (pubprogfuncs_t *ppf, struct edict_s *ed, pbool instant)
 
 	e->ereftype = ER_FREE;
 	e->freetime = instant?0:(float)*externs->gametime;
+	if (ppf->entwritten)
+		ppf->entwritten[e->entnum] = true;
 
 /*
 	ed->v.model = 0;
@@ -1762,6 +1767,8 @@ cont:
 
 	if (!init)
 		ent->ereftype = ER_FREE;
+	if (progfuncs->funcs.entwritten)
+		progfuncs->funcs.entwritten[ent->entnum] = true;
 
 	return data;
 }
@@ -2532,6 +2539,7 @@ int PDECL PR_LoadEnts(pubprogfuncs_t *ppf, const char *file, void *ctx, void (PD
 			sv_edicts=(struct edict_s *)&tempedict;
 			prinst.edicttable = (struct edictrun_s**)(progfuncs->funcs.edicttable = &sv_edicts);
 			progfuncs->funcs.edicttable_length = numents;
+			progfuncs->funcs.entwritten = NULL;	//until PR_InitEnts
 
 			sv_num_edicts = numents;	//should be fine
 

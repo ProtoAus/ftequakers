@@ -262,6 +262,9 @@ struct pubprogfuncs_s
 	void (PDECL *RestoreReserved)(pubprogfuncs_t *progfuncs);
 	//FTESurf P2080, appended: run the collector's start/finish check now if no QC is running (PR_RunGC's own rules)
 	void (PDECL *GCPoll)(pubprogfuncs_t *progfuncs);
+	//FTESurf Patch 2830, appended: by entity number, set by whatever may have changed a field of it: each write by QC here, and
+	//ED_WRITTEN for the engine's own. The server clears one as it looks (sv_ents.c). NULL: nothing keeps it.
+	unsigned char *entwritten;
 };
 
 typedef struct qcgcstats_s

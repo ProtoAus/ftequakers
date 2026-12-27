@@ -41,6 +41,9 @@ struct wedict_s
 #endif
 	/*the above is shared with ssqc*/
 };
+//FTESurf Patch 2830: for engine code that changes a field the network state is made of (SV_Snapshot_BuildStateQ1) and neither
+//links the entity nor runs its QC afterwards. A write that nobody marks is only seen up to a second later (SV_SnapshotCandidates).
+#define ED_WRITTEN(progs, ent) do { if ((progs)->entwritten) (progs)->entwritten[(ent)->entnum] = true; } while(0)
 
 // P2409: an opt-in second filter, not an alternative to dimension masks.
 // A private brush can only affect its player (or another of that player's

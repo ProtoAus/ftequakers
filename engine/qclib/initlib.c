@@ -1004,6 +1004,8 @@ int PDECL PR_InitEnts(pubprogfuncs_t *ppf, int max_ents)
 
 	prinst.edicttable = (struct edictrun_s**)(progfuncs->funcs.edicttable = PRHunkAlloc(progfuncs, prinst.maxedicts*sizeof(struct edicts_s *), "edicttable"));
 	progfuncs->funcs.edicttable_length = prinst.maxedicts;
+	progfuncs->funcs.entwritten = PRHunkAlloc(progfuncs, prinst.maxedicts+8, "entwritten");	//read by eights
+	memset(progfuncs->funcs.entwritten, true, prinst.maxedicts+8);
 	e = PRHunkAlloc(progfuncs, externs->edictsize, "edict0");
 	e->fieldsize = prinst.fields_size;
 	e->entnum = 0;
@@ -1078,6 +1080,7 @@ static void PDECL PR_Configure (pubprogfuncs_t *ppf, size_t addressable_size, in
 	prinst.profilingalert = Sys_GetClockRate();
 	progfuncs->funcs.edicttable_length = prinst.maxedicts = 0;
 	prinst.edicttable = (edictrun_t**)(progfuncs->funcs.edicttable = &sv_edicts);
+	progfuncs->funcs.entwritten = NULL;
 	sv_num_edicts = 0;	//set up a safty buffer so things won't go horribly wrong too often
 	sv_edicts=(struct edict_s *)&tempedict;
 	tempedict.readonly = true;

@@ -72,6 +72,7 @@ cvar_t	sv_nailhack					= CVARD("sv_nailhack","1", "If set to 1, disables the nai
 //be readable.  Two runs were spent concluding the feature was broken when it was
 //only the print that was off.
 cvar_t	sv_debug_animrate			= CVARD("sv_debug_animrate","0", "Report entities whose networked animation playback rate (.animrate) is not 1. Throttled to one line per second.");
+extern cvar_t sv_snapcheck;	//sv_ents.c, FTESurf Patch 2831
 cvar_t	sv_nopvs					= CVARD("sv_nopvs", "0", "Set to 1 to ignore pvs on the server. This can make wallhacks more dangerous, so should only be used for debugging.");
 cvar_t	sv_portalpvs				= CVARD("sv_portalpvs", "1", "Server setting: also send what is seen through open portals. 0 off (things seen through doors may be missing), 1 on.");
 cvar_t	fraglog_public				= CVARD("fraglog_public", "1", "Enables support for connectionless fraglog requests");
@@ -6801,6 +6802,7 @@ void SV_InitLocal (void)
 	Cvar_Register (&sv_nailhack, cvargroup_servercontrol);
 	Cvar_Register (&sv_debug_animrate, cvargroup_servercontrol);	//nettest Patch 155
 	Cvar_Register (&sv_nopvs, cvargroup_servercontrol);
+	Cvar_Register (&sv_snapcheck, cvargroup_servercontrol);
 	Cvar_Register (&sv_portalpvs, cvargroup_servercontrol);	//FTESurf Patch 802
 
 	Cmd_AddCommandD ("sv_perfdump", SV_PerfDump_f, "Debug: print server time split into game script, physics and sending data to players, then reset.");

@@ -1,5 +1,34 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patches 2830 to 2836 — Lobby servers: only what changed is looked at (engine server, qclib, world, pmove, com_bih; HL2 plugin and engine together)
+
+**Problem.** With a few players nearly every reply is a send pass of its own (P2772), so each one walked every entity of the map and built all their states again to find that none had changed: 45% of the server with 8 players on surf_trick_xmasjungle. The boxes that traces and movement test against lay in the entities' own memory, three cache misses for each one that was not even near. The rest was small and everywhere: a call for every node of a collision tree, locals saved one at a time, sines of zero, a portal's axes for every trace, stat strings freed and copied again for each reply.
+
+**Change.**
+- P2830: `entwritten`, a byte an entity in the script's interface, set by every write of a field by QC (`OP_STOREF_*`, `OP_ADDRESS`), by spawn, clear and free, by `World_LinkEdict`, and by `ED_WRITTEN` for the engine's few others.
+- P2831: the list of what can be sent stays from pass to pass, 64 bytes an entity with all that a reply asks of it (visibility, room, dimension, model, the state's serial). Only entities written since are looked at again. Eight others are, in turn, on each pass: a write that nobody marked would be sent late, not never. `sv_snapcheck 1` looks at all of them each time and prints any that changed unmarked.
+- P2832: `areagridlink_t` carries the entity's box, and `World_ClipToLinks`, `World_AreaForActor` and `AddLinksToPmove` test it first.
+- P2833: a script function's locals are saved and restored with one copy.
+- P2834: `BIH_RecursiveTrace` and `BIH_RecursiveTest` go round a loop for a node's only or last child, and the box's clip has a NEON form: the same tests, in the same order, with the same roundings.
+- P2835: no sine of a zero angle; a portal's axes are remembered by the bits of its angles.
+- P2836: a stat string that says the same is kept.
+
+`pvscache_t` and `areagridlink_t` changed, so an engine needs the plugin built with it.
+
+**Verified.** On the NanoPi against 0.2.14's lobby engine, side by side, all threads of a server on one A76 core, players at the client's own packet rate:
+
+| | core | usual reply | slowest 1% | ticks over 2 ms late |
+|---|---|---|---|---|
+| surf_trick_xmasjungle, 8 players (three rounds) | 53 to 62% → 27 to 36% | 1.3 to 1.7 → 0.7 to 0.8 ms | 9 to 11 → 8 to 10 ms | 7 to 21% → 6 to 16% |
+| the same, 31 players | 99% → 82% | 4.7 → 1.1 ms | 13.3 → 9.7 ms | 36% → 1% |
+| surf_kitsune, 8 players (three rounds) | 22 to 30% → 17 to 27% | 0.7 to 1.2 → 0.8 to 0.95 ms | about the same | about the same |
+| the same, 31 players | 64% → 63% | 1.0 → 0.9 ms | the same | 3% → 1% |
+| bhop_benchpressed, 8 players | 37% → 34% | 1.0 → 0.9 ms | the same | the same |
+
+The late ticks with 8 players are mostly the backend's, which shared the core in the first two rounds. Kitsune gains little because its time is the scripts', which this leaves alone.
+
+The same movement: `pm_dettest` on 64 maps and `pm_verify` of 195 recordings, 1,024 hashes and 195 verdicts (129 pass, 66 that neither engine can judge), none different. The old and the new tree walk run on every trace of 32 of those maps, 35 million, every field of the result compared: none differs; with the two children visited in the wrong order 13,434 of 9.6 million do. `sv_snapcheck 1` with 6 to 8 moving players on six maps, among them saves, loads, spectating, respawns, votes, the battle maps and a map change: no entity changed unmarked; with the mark of `OP_STOREF_F` taken out it reports 14. Each lobby's own configuration starts on it, 89 maps in one process give the hashes of a fresh one, and a join's 25 KB differ only in the version's name. The x86-64 build moves as the old one does on 15 maps too. Tried and not worth it: the scripts themselves, flat over 540 functions with nothing above 3% of the server.
+
 ## Patch 2819 — A map's own occluders hide the props behind them (HL2 plugin mod_vbsp.c, vbsp_occluders.h)
 
 **Problem.** A mapper can put `func_occluder` brushes inside walls and roofs: Source does not draw what lies wholly behind one. This engine never read them, so there every prop within the map's PVS and the view was drawn, seen or not. Six of our 300 maps have them (bhop_canals 54, ahop_follow_freeman and surf_and_subscribe 27 each, surf_legends 3, surf_undergrowth and surf_whiteout 1), two of them the heaviest: at one spot of surf_and_subscribe 836 of the 851 props drawn were behind a wall, at another 445 of 990.

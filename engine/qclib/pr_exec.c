@@ -549,8 +549,8 @@ static int ASMCALL PR_EnterFunction (progfuncs_t *progfuncs, mfunction_t *f, int
 		PR_RunError (&progfuncs->funcs, "PR_ExecuteProgram: locals stack overflow\n");
 	}
 
-	for (i=0 ; i < c ; i++)
-		prinst.localstack[prinst.localstack_used+i] = ((int *)pr_globals)[f->parm_start + i];
+	if (c > 0)
+		memcpy(&prinst.localstack[prinst.localstack_used], &((int *)pr_globals)[f->parm_start], c*sizeof(int));	//FTESurf Patch 2833: not one at a time
 	prinst.localstack_used += c;
 
 // copy parameters (set initial values)
@@ -576,7 +576,7 @@ PR_LeaveFunction
 */
 static int ASMCALL PR_LeaveFunction (progfuncs_t *progfuncs)
 {
-	int		i, c;
+	int		c;
 	prstack_t *st;
 
 	if (prinst.pr_depth <= 0)
@@ -591,8 +591,8 @@ static int ASMCALL PR_LeaveFunction (progfuncs_t *progfuncs)
 	if (prinst.localstack_used < 0)
 		PR_RunError (&progfuncs->funcs, "PR_ExecuteProgram: locals stack underflow\n");
 
-	for (i=0 ; i < c ; i++)
-		((int *)pr_globals)[prinst.pr_xfunction->parm_start + i] = prinst.localstack[prinst.localstack_used+i];
+	if (c > 0)
+		memcpy(&((int *)pr_globals)[prinst.pr_xfunction->parm_start], &prinst.localstack[prinst.localstack_used], c*sizeof(int));
 
 	PR_SwitchProgsParms(progfuncs, st->progsnum);
 	prinst.spushed = st->pushed;

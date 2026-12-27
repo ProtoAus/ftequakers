@@ -229,6 +229,7 @@ typedef struct
 {
 	link_t l;
 	void *ed;
+	float absmin[3], absmax[3];	//FTESurf Patch 2832: ed's, which only World_LinkEdict changes: most of a walk ends at the box, and each entity it went to for that was three more cache misses
 } areagridlink_t;
 #endif
 
