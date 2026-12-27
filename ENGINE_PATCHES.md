@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2871 — The HL2 plugin is built again when an engine header changes (plugins/Makefile)
+
+**Problem.** The plugin shares structs with the engine, and make did not know: after P2831 moved `pvscache_t`'s members, a tree that built the engine anew kept its older plugin, which read leaf numbers as areas. The game ended with "area > numareas" when the first player joined (a test tree, 27 Dec; the lobbies had both files from one build).
+
+**Change.** The engine's headers are prerequisites of the hl2 rule.
+
+**Verified.** `make -n` after a touch of `bspfile.h`: the new rule compiles the plugin, the old one does nothing; without a touch the new rule does nothing. NanoPi, bhop_canals: engine e49a70601 with the plugin before it ends with that error at the first player, with its own plugin 12 players run without one.
+
 ## Patches 2830 to 2836 — Lobby servers: only what changed is looked at (engine server, qclib, world, pmove, com_bih; HL2 plugin and engine together)
 
 **Problem.** With a few players nearly every reply is a send pass of its own (P2772), so each one walked every entity of the map and built all their states again to find that none had changed: 45% of the server with 8 players on surf_trick_xmasjungle. The boxes that traces and movement test against lay in the entities' own memory, three cache misses for each one that was not even near. The rest was small and everywhere: a call for every node of a collision tree, locals saved one at a time, sines of zero, a portal's axes for every trace, stat strings freed and copied again for each reply.
