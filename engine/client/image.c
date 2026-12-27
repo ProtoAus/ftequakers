@@ -14391,7 +14391,7 @@ qboolean Image_LoadTextureFromMemory(texid_t tex, int flags, const char *iname, 
 		if (vtfflags & 0x1)
 		{
 			sampling = IF_NEAREST;
-			if (qrenderer == QR_OPENGL && !(flags & (IF_UIPIC|IF_NOMIPMAP|IF_RENDERTARGET|IF_HDRDECOMPRESS)) &&
+			if ((qrenderer == QR_OPENGL || qrenderer == QR_VULKAN) && !(flags & (IF_UIPIC|IF_NOMIPMAP|IF_RENDERTARGET|IF_HDRDECOMPRESS)) &&
 				!(vtfflags & 0x4000) && !nomipalpha)
 				sampling |= IF_POINTMIP;
 		}

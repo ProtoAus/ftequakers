@@ -17,7 +17,6 @@
 #include "sys/defs.h"
 #include "sys/source_tints.h"
 #include "sys/source_cutout.h"
-#define SOURCE_RADIAL_FOG
 #include "sys/fog.h"
 layout(location=0) varying vec2 tc;
 layout(location=1) varying vec4 vertex;

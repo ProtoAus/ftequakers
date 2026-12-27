@@ -8,6 +8,162 @@
 
 **Verified.** `make -n` after a touch of `bspfile.h`: the new rule compiles the plugin, the old one does nothing; without a touch the new rule does nothing. NanoPi, bhop_canals: engine e49a70601 with the plugin before it ends with that error at the first player, with its own plugin 12 players run without one.
 
+## Patch 2855 — Water in the 3D sky on Vulkan (engine vk_backend.c)
+
+**Problem.** A map can put its sea in the 3D sky room (ahop_coast). On Vulkan that water was left out: bare sky or ground out to the horizon. Water took its reflection and refraction only in the main view and in portals.
+
+**Change.** OpenGL's rule (P1018): the sky's water samples the main view's last pictures, and draws its own until the map has some, or always with `r_waterskyroomcapture 1`.
+
+**Verified.** ahop_coast, three views out to sea: the mean difference from OpenGL falls from 4.7, 11.8 and 7.3 (of 255) to 1.3, 1.3 and 1.5, and the sea reaches the horizon. With `r_waterskyroomcapture 1` too. No message from the validation layer.
+
+## Patch 2854 — Trails and the plain player body on Vulkan (engine shaders/vulkan, pr_bgcmd.c; client QC)
+
+**Problem.** Two effects exist only as code inside csprogs, which Vulkan cannot compile: the edges of the trails (P772, P2797), and the plain player body, which fades out as it comes near your eye (`cl_playerfade`). It stands in where the Quake character or the Ragdoll Man is not used; those two keep their own material and do not fade on either renderer. On Vulkan a trail was a hard band and that body was black.
+
+**Change.** The same code as built-in programs, `ftesurf_playerfade` and `ftesurf_trail`, which the script asks for with `FTESURF_VK_GAMEFX2`.
+
+**Verified.** A second player in the plain body, straight ahead at five distances: the same colours and the same dots as on OpenGL, where 0.2.14 on Vulkan drew it black. A run's trail seen from the side: the same soft edge as on OpenGL. The Quake character: the same on all three.
+
+## Patch 2853 — sys_framepacing 5 on Vulkan (engine vk_init.c, sys_linux.c, sys_win.c)
+
+**Problem.** With an fps cap, OpenGL starts each frame its predicted render time before its slot and holds the swap to that slot (P1413, the default). On Vulkan the same setting did nothing: frames were presented whenever they were done, and nothing limited the queue under a cap.
+
+**Change.** The same plan on Vulkan. The frame is handed to the card at once, and the thread that presents waits for the slot, so the hold costs the game's own thread nothing. The previous frame's work on the card is waited for as with no cap (P2656). `vk_reflex`, `r_latewarp`, vsync and a present that itself waits turn it off, as they time the frames themselves. `sys_framepacing_stats` works on Vulkan. Mode 4 stays OpenGL's; on Vulkan it is mode 3.
+
+**Verified.** bhop_canals, one view, both renderers back to back; the time from one present to the next, its standard deviation:
+
+| limit | Vulkan, mode 5 | Vulkan, mode 1 (as before) | OpenGL, mode 5 |
+|---|---|---|---|
+| 200 fps | 5.000 ms, 0.004 | 5.000 ms, 0.337 | 5.000 ms, 0.098 |
+| 300 fps | 3.333 ms, 0.004 | | 3.333 ms, 0.132 |
+| 1000 fps (not reached) | 539 fps | 540 fps | 398 fps |
+
+The frames' starts are less even than their presents, by design. Not run on Windows, nor on a screen: the test's window is on no monitor.
+
+## Patch 2852 — Only the lightmap rows that changed are sent (Vulkan; engine vk_init.c, vk_backend.c)
+
+**Problem.** One flickering lamp sent its whole lightmap page to the card every time it changed, up to 2048x2048; OpenGL sends the changed rows. Lightmaps, which have no mipmaps, were also sampled with the anisotropic footprint, which reaches into neighbouring faces' light; OpenGL does that only for textures with mipmaps.
+
+**Change.** `VK_UpdateTextureRows` copies the changed rows into the page that is there. Anisotropy is for textures with more than one mipmap.
+
+**Verified.** surf_minuet, whose lamps flicker: the same picture, and no message from the validation layer with its synchronisation checks. No gain in frame time on this PC (0.54 ms before and after); a slower bus or larger pages were not measured.
+
+## Patch 2851 — Sharp props, and four settings Vulkan did not read (engine vk_init.c, vk_backend.c, client/cl_ents.c, client/image.c, common/com_mesh.c, gl_rmain.c)
+
+**Problem.** Props and trees at a distance were coarse, with dark rims. Models are point sampled (`r_model_nearest`, on by default). OpenGL still blends such a texture between its mipmaps and gives it the anisotropic filter; on Vulkan only the players' skins had that, everything else took one texel of one smaller mipmap. Source textures marked as point sampled lacked P1944's filtering too.
+
+`r_postprocess 0` left FXAA and a custom post shader on, `r_envcubemap 0` left the map's baked reflections on, a see-through weapon showed its own inside, a clipped 2D area that begins above the screen got the wrong height, and one wholly off it covered the screen. The test that prefers a colour space the renderer can write could never be true.
+
+The other way round, OpenGL drew ahop_outlands at half its brightness: the map's colour correction table (Episode Two's `cc_06a_1.raw`) is not in the packs the game finds, and OpenGL blended the missing table in as black. Vulkan leaves the correction out.
+
+**Change.** Each as on OpenGL, and OpenGL checks the tables as Vulkan does. `VK_CreateSampler` follows `GL_Texturemode_Apply` for every point sampled texture.
+
+**Verified.** ahop_coast's trees have their twigs and bhop_canals' props their grain, as on OpenGL; five views of surf_leidenfrost and surf_centipedes, whose textures are marked, came closer to it. The dark rims are gone, and the validation layer has no message. ahop_outlands on OpenGL: 0.6 of 255 from Vulkan's picture, where it was 22; surf_tensor2, whose two tables are there, looks as it did. surf_minuet, post effects and baked reflections switched one at a time: each changes the picture as much on Vulkan as on OpenGL. The see-through weapon, the clipped area and the colour space test have only been read, not seen.
+
+## Patch 2850 — Vulkan is the default on Linux (engine client/renderer.c, cl_main.c, sys_linux.c, vk_init.c; QC, configs)
+
+**Problem.** `default.cfg` set OpenGL on Linux, and the engine put it first with an empty `vid_renderer`. Vulkan was called a beta in the settings.
+
+**Change.** An empty `vid_renderer` takes Vulkan on Linux where the window system has both, and OpenGL when Vulkan will not start. `default.cfg` sets nothing. Players' configs had saved `gl` whether they had chosen it or not: it is emptied once (`cl_renderer_default_migrated`), with a line in the console; a choice made after that stays. A Vulkan driver that draws in software is not used (`-vksoftware` allows it), so a card without a Vulkan driver keeps OpenGL. Ways back: Settings, Renderer; `vid_renderer gl`; `WOS_OPENGL=1` in the environment, for a card on which Vulkan starts and then draws wrongly. A driver that takes the whole game down as it starts leaves `vulkan.starting` behind (written when Vulkan starts by default, removed after five seconds of frames or a proper quit); the next start finds it and uses OpenGL for that session, with a line in the console. Player reports and crash.log name the renderer that runs, not only the setting. The texts no longer say beta or "OpenGL only" where that is no longer so. Windows is as before.
+
+**Verified.** Five starts on this PC. A new install starts on Vulkan and prints nothing about it. A saved `gl` from before is emptied, the line is printed, and Vulkan starts. A `gl` chosen after that stays. `WOS_OPENGL=1` gives OpenGL and saves nothing. Vulkan made to fail while it starts (a test layer) ends in OpenGL, playable. The game killed (`kill -9`) in the middle of starting Vulkan: the next start is OpenGL and says why; `vulkan.starting` is gone after it, after an ordinary start and after a quit in the first seconds, and a second game started beside the first keeps Vulkan. A driver that draws in software has not been tried here.
+
+## Patch 2849 — Grass: distance and soft edges on Vulkan, the map's light on OpenGL (engine vk_backend.c, gl_alias.c, vmt/detail)
+
+**Problem.** `hl2_detail_dist` (P2308) culled grass farther out on Vulkan but still faded it at the map's own distance, so raising it only cost frame rate. Grass from a see-through atlas (ahop_coast) was dithered under multisampling too: dark dots where OpenGL has blades. OpenGL itself drew all grass unlit: since P262 a model's own colours are cleared before each draw, and grass keeps the map's light there, so tufts in the shade were as bright as in the sun.
+
+**Change.** The shader reads the setting, as on OpenGL, and gives the softness to the samples (alpha to coverage) whatever the atlas. OpenGL binds the grass's own colours again. The menu row is open on both.
+
+**Verified.** ahop_coast: the tufts are the same on both renderers near and far, at `hl2_detail_dist` 1 and 3, in the sun and in the shade; the worst 160x90 block of a view differs by 4.6 of 255. No message from the validation layer.
+
+## Patch 2848 — Detail textures and Christmas floor snow on GoldSrc maps (Vulkan; engine defaultwall, gl_model.c, pr_bgcmd.c)
+
+**Problem.** A GoldSrc map's `maps/<name>_detail.txt` textures (P2107) were read on OpenGL only. The Christmas mode's floor snow (`r_christmas`, P2287) was missing on GoldSrc maps on Vulkan. `tcmod transform` used one of its numbers twice and another never.
+
+**Change.** Vulkan's `defaultwall` takes the detail texture and the same snow, with its light, gloss and glow. The extension the game code asks (`FTESURF_SOURCE_FLOOR_SNOW`) says yes there. `tcmod transform` as in OpenGL.
+
+**Verified.** bhop_goldsrc2 with the Christmas mode on, two views: OpenGL and Vulkan differ by 0.4 and 0.6 of 255 on average, and Vulkan with and without the snow by 14 and 6.5. No map here has a detail file to look at: that half has only been compiled. `tcmod transform` has no map here either.
+
+## Patch 2847 — Players' shadows on GoldSrc maps, and blob shadows (Vulkan; engine vk_backend.c, gl_shadow.c, defaultwall)
+
+**Problem.** On GoldSrc maps players cast no shadow on Vulkan. `r_shadows` between 0 and 1, the dark spot under players and models, was OpenGL only.
+
+**Change.** GoldSrc walls have a program that reads the sun's shadow maps, drawn with players only, as `r_shadows_casters 1` does on OpenGL. Blobs are drawn on both.
+
+**Verified.** bhop_goldsrc2, your own body in third person: the same shadow and the same blob on both renderers. No message from the validation layer.
+
+## Patch 2846 — Live sun shadows through portals, in mirrors and in water (Vulkan; engine vk_backend.c)
+
+**Problem.** Only the main view had the live sun: seen through a portal or in a reflection the same ground had no shadows, or the baked ones.
+
+**Change.** A portal's view gets shadow maps of its own at half size, a reflection or refraction reads the main view's. The shadow pass has its own command buffer, sent first, so a water capture can read it. See-through faces keep the view's shadows. A view the script draws to a texture uses the portals' maps, not the main view's. A sun with fewer than four cascades is no longer refused. The live sun lights the bumped surface (GL's P1781).
+
+**Verified.** Looking through a door on bhop_2006isback: the sun's hard shadow behind it is the one that is there when you stand beyond the door. OpenGL shows it only from there; through the door it falls back to the map's soft baked one. The other ten door and tunnel views on that map and bhop_canals: as on OpenGL. No message from the validation layer.
+
+## Patch 2845 — Props are lit and shadowed by the live sun (Vulkan; engine vk_backend.c, vk_late_pipelines.h, vertexlit, source_propsun.h)
+
+**Problem.** On Vulkan props cast sun shadows but took none: a crate in a building's shadow stayed bright, and nothing fell on it. Faces with holes, faded and see-through ones took none either.
+
+**Change.** Every prop and face OpenGL shadows is drawn with the variant of its program that reads the shadow maps, with OpenGL's settings for the shadow's colour, the sun's own light and the offset that keeps a surface from shadowing itself. The variants are prepared at the map's start, after everything else; until they are all there props keep the sun in their own light, as before, so on a first visit they are there as early as before and take their shadows a little later. One met later still is drawn by its plain program for the moment it takes to build. The shadow code picks its cascade first and samples once instead of four times over: the same picture, and the world's program is built in 182 ms where it took 902.
+
+**Verified.** bhop_canals, six views with every shader ready: walls, ground and shadows as on OpenGL. The silo, containers and concrete blocks are brighter on Vulkan, because OpenGL's shadow map has acne on them (a regular pattern; the same in 0.2.14, see BACKLOG). First visit: the props wait for 19 late programs where they waited for 20, and no draw waits for a build (two did). The shadows on props cost about a tenth of the frame rate while live shadows are on (573 to 518 and 548 to 488 fps in two views), and nothing with them off; OpenGL draws the same views at 370 and 375 fps. No message from the validation layer.
+
+## Patch 2844 — Fog by distance, not by depth, on every Vulkan surface (engine shaders/vulkan)
+
+**Problem.** On Source maps fog goes by the distance from the eye (`r_fog_radial`). On Vulkan only the Source materials did that: players, weapons, sprites, snow, smoke and trails were fogged by their depth straight ahead, so toward the edges of the picture they stood out clearer than the wall behind them.
+
+**Change.** Every program takes the distance, except where OpenGL itself uses the depth (its fixed-function look-alike, `fixedemu`).
+
+**Verified.** bhop_goldsrc2 with fog from 40 to 900 units, by depth and by distance (`r_fog_radial` 1 and 2): 0.5 of 255 from OpenGL at most, on average. bhop_canals' own fog: the same (P2845's views). Players, snow and smoke at the edge of a foggy view have not been looked at one by one.
+
+## Patch 2843 — r_latewarp 2's image layouts, and what the device leaked at exit (Vulkan; engine vk_init.c, vk_latewarp2.inc)
+
+**Problem.** The validation layer, with `r_latewarp 2`: off-screen back buffers created in a layout an image may not be created in, a dispatch per frame with the tile image in no layout at all (when a frame needs no tiles), and at a renderer restart 72 objects still alive when the device went: late warp and bloom queue their targets for the end of a frame, and there was no such frame any more.
+
+**Change.** The images start undefined, the tile image is given its layout in both cases, and `VK_DrainFrameEnd` runs once more after those shutdowns.
+
+**Verified.** `r_latewarp 2` with four samples and a recording, core and synchronisation checks: no message, where the layer's limit of 400 was reached before.
+
+## Patch 2842 — Lines as thick on Vulkan as on OpenGL (engine vk_backend.c, vk_init.c)
+
+**Problem.** Every line was one pixel wide on Vulkan: zone outlines (`gl_line_width`, 2 by default), 2D lines (`gl_2dline_width`) and `r_wireframe_width`. A zone's edge drew thinner and dimmer.
+
+**Change.** `wideLines` where the card has it, and the width is the draw's (`VKBE_LineWidth`, a dynamic state), by OpenGL's rule. A card without it keeps one pixel.
+
+**Verified.** bhop_goldsrc2's zone outlines and `r_wireframe` at width 3, against OpenGL: 3 of 255 apart on average, where one-pixel lines were 13 apart. NVIDIA only.
+
+## Patch 2841 — A Vulkan failure no longer closes the game (engine vk_init.c, vk_backend.c, client/renderer.c)
+
+**Problem.** A lost device, a failed swapchain, surface, acquire, present or submit, a fence that never came and a pipeline that could not be made each ended in `Sys_Error`: the game closed with a message box.
+
+**Change.** They go through `VK_DeviceLost`: the renderer restarts with the map kept, half a second later the first time and 5 s from the second. The third loss within a minute changes to OpenGL for the session (`R_FallBackRenderer`), also over a later `vid_restart`, until another renderer is picked; the saved choice stays. A start that fails takes the engine's usual fallback list to OpenGL. A window system that gives no image for 5 s is a message, and the game goes on waiting. A surface whose pipeline cannot be made is not drawn, and it is asked for once. A loss while a map loads waits for the loader to finish. On Windows a start that fails is shut down again, as on Linux.
+
+**Verified.** A layer of my own that fails on order, on surf_tensor2: device lost at the 1,500th submit of every device (three restarts, then OpenGL, same map), no swapchain (starts in OpenGL), surface lost in acquire and in present (one restart, Vulkan again), and no image at all (the message, no exit). Each run reached the end of its script. A device lost in the middle of loading bhop_canals, at four different moments: the loader finishes, the renderer restarts, and the map is there. Not tried: a real driver reset, AMD, Intel, Windows.
+
+## Patch 2840 — Video recording on Vulkan (engine vk_init.c, client/m_mp3.c)
+
+**Problem.** `capture` wrote no frame on Vulkan, and the game hung: the copy was made from a target whose size it read as 0, and the off-screen film (`capturedemowidth`) was OpenGL only.
+
+**Change.** The film is a target of its own at the asked size, the frame is drawn into it, and the window shows it smaller with the progress panel. Each frame is copied on the card and read when its fence passes, as screenshots are (P2516), with spare buffers kept. A renderer restart or a resized window keeps an off-screen recording's size. HDR output is recorded in 8 bits, like screenshots.
+
+**Verified.** The same script on both renderers: a PNG sequence of 89 frames each, the same picture but for noise; ffmpeg at 1920x1080 and 1280x720 with sound, paused and continued (88 and 91, 62 and 62 frames); no validation message with core and synchronisation checks. A 1080p film recorded in a 720p window is whole on Vulkan; OpenGL's lacks the part outside the window (BACKLOG). A window resized while its own size is recorded stops the recording with a message, as on OpenGL.
+
+## Patch 2839 — r_projection with water in view crashed on Vulkan (engine vk_backend.c)
+
+**Problem.** A wide projection draws the view into a cube's faces. Water, glass or a portal in a face pauses that face's pass, and it was continued with no render pass: a crash inside the driver on surf_tensor2.
+
+**Change.** The face's target gets the resume pass when it begins.
+
+**Verified.** `r_projection 1` on surf_tensor2 and df_kool_frost, with and without multisampling: crashed before, drawn now, no validation message.
+
+## Patch 2838 — Guns and knives in the right hand on Vulkan (engine vk_backend.c)
+
+**Problem.** CS:S view models are made for the left hand and mirrored (`RF_XFLIP`). Vulkan ignored the flag: guns were in the left hand and `cl_righthand` did nothing.
+
+**Change.** The mirrored projection and winding, as in OpenGL.
+
+**Verified.** The usp and the knife, right and left, on both renderers: the same pictures. Before, both were wrong.
+
 ## Patches 2830 to 2836 — Lobby servers: only what changed is looked at (engine server, qclib, world, pmove, com_bih; HL2 plugin and engine together)
 
 **Problem.** With a few players nearly every reply is a send pass of its own (P2772), so each one walked every entity of the map and built all their states again to find that none had changed: 45% of the server with 8 players on surf_trick_xmasjungle. The boxes that traces and movement test against lay in the entities' own memory, three cache misses for each one that was not even near. The rest was small and everywhere: a call for every node of a collision tree, locals saved one at a time, sines of zero, a portal's axes for every trace, stat strings freed and copied again for each reply.

@@ -10105,6 +10105,11 @@ static qboolean check_source_floor_snow(extcheck_t *extcheck)
 	return (qrenderer == QR_OPENGL || qrenderer == QR_VULKAN) && m && m->loadstate == MLS_LOADED &&
 		(m->engineflags & MDLF_SOURCEBSP);
 }
+static qboolean check_floor_snow(extcheck_t *extcheck)	//FTESurf Patch 2848: GoldSrc's walls take it on Vulkan too
+{
+	const model_t *m = extcheck->world ? extcheck->world->worldmodel : NULL;
+	return check_source_floor_snow(extcheck) || (qrenderer == QR_VULKAN && m && m->loadstate == MLS_LOADED && m->fromgame == fg_halflife);
+}
 static qboolean check_source_floor_lightmap(extcheck_t *extcheck)
 {
 	return check_source_floor_snow(extcheck) && extcheck->world->worldmodel->LightPointLightmap != NULL;
@@ -10300,8 +10305,9 @@ qc_extension_t QSG_Extensions[] = {
 	{"FTESURF_SNOW_TILES", check_source_floor_snow, 0,{"snowtilecache"}, "Bounded session cache for unmarked Source floor tiles, plus CSQCRF_PVSBOX."},
 	{"FTESURF_VK_SNOW2", check_vk_snow, 0,{NULL}, "Vulkan supports the two-texel rolling roof mask in ftesurf_snow and the pressure/light grids of ftesurf_snowpatch2."},
 	{"FTESURF_VK_AURASHELL", check_vk_snow, 0,{NULL}, "Vulkan has a program for cl_inventory.qc's inline OpenGL aura shell: ftesurf_aura_shell (the body pushed out along its normals by colormod's red, ice blue at the entity's alpha). FTESurf Patch 2472."},
+	{"FTESURF_VK_GAMEFX2", check_vk_snow, 0,{NULL}, "FTESurf Patch 2854: Vulkan has ftesurf_playerfade#NEAR=#FAR= (cl_playerfade.qc) and ftesurf_trail[#SOFT] (cl_ptrail.qc)."},
 	{"FTESURF_VK_GAMEFX", check_vk_snow, 0,{NULL}, "Vulkan has programs for the csprogs' inline OpenGL ones: ftesurf_motes#GAIN= (func_dustmotes), ftesurf_flame (env_fire's sheet), ftesurf_smoke#FOUT=..#VISTA= (its smoke), ftesurf_psnow (func_precipitation snow) and ftesurf_raceghost#ALPHA=#NEAR=[#BLEND=1] (the race ghost)."},
-	{"FTESURF_SOURCE_FLOOR_SNOW", check_source_floor_snow, 0,{NULL}, "r_snowcover affects Source lightmapped and transition floors in the current world. Does not imply support for deformable snow patches."},
+	{"FTESURF_SOURCE_FLOOR_SNOW", check_floor_snow, 0,{NULL}, "r_snowcover affects Source lightmapped and transition floors, and on Vulkan GoldSrc walls, in the current world. Does not imply support for deformable snow patches."},
 	{"FTESURF_GETLIGHT_LIGHTMAP", NULL, 1,{"getlight"}, "CSQC getlight(org, 1): the world lightmap of the first lit face up to 96 units straight below org (style 0, getlight's 0..255 scale), as that floor is drawn. Elsewhere the usual getlight: no lit face there, or not a Source map (a Quake-format map's usual answer already comes from the lightmap below) (FTESurf P2293)."},
 	{"FTESURF_SOURCE_RAGDOLL", NULL, 0,{NULL}, "skel_ragupdate(e, \"dollsource [interp]\", pose) builds the ragdoll a Source model's .phy describes (solid boxes, ragdollconstraint limits) and returns 0 when it has none; quake_player_physics(1) starts the client physics without the Quake model preference (FTESurf Patch 2309)."},
 	{"FTESURF_MOTIONVEL", NULL, 0,{NULL}, "setproperty(VF_MOTIONVEL (229), velocity) gives this frame's main view the camera's velocity in units a second, for r_speedblur. Unset, the renderer estimates it from the camera's movement (FTESurf P2276)."},

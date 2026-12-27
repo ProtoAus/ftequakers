@@ -303,6 +303,9 @@ static void VKLW2_Record(int slotnum, uint32_t image, const struct vklw2set_s *s
 		vkCmdWriteTimestamp(cbuf, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, vklw2.queries, slotnum*2);
 	}
 	vkCmdBindDescriptorSets(cbuf, VK_PIPELINE_BIND_POINT_COMPUTE, vklw2.layout, 0, 1, &desc, 0, NULL);
+	//FTESurf Patch 2843: both dispatches are bound to both images, so both have their layout before the first
+	VKLW2_Barrier(cbuf, vklw2.image[image], compute, 0, VK_IMAGE_LAYOUT_UNDEFINED, compute, VK_ACCESS_SHADER_WRITE_BIT, VK_IMAGE_LAYOUT_GENERAL);
+	VKLW2_Barrier(cbuf, vklw2.tileimage.image, compute, 0, VK_IMAGE_LAYOUT_UNDEFINED, compute, VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT, VK_IMAGE_LAYOUT_GENERAL);
 	if (tiles)
 	{
 		VkMemoryBarrier mem = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
@@ -316,14 +319,12 @@ static void VKLW2_Record(int slotnum, uint32_t image, const struct vklw2set_s *s
 		mem.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
 		mem.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
 		vkCmdPipelineBarrier(cbuf, VK_PIPELINE_STAGE_TRANSFER_BIT, compute, 0, 1, &mem, 0, NULL, 0, NULL);
-		VKLW2_Barrier(cbuf, vklw2.tileimage.image, compute, 0, VK_IMAGE_LAYOUT_UNDEFINED, compute, VK_ACCESS_SHADER_WRITE_BIT, VK_IMAGE_LAYOUT_GENERAL);
 		vkCmdBindPipeline(cbuf, VK_PIPELINE_BIND_POINT_COMPUTE, vklw2.tiles);
 		vklw2.CmdDispatch(cbuf, (vklw2.tilesw + 7) / 8, (vklw2.tilesh + 7) / 8, 1);
 		mem.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
 		mem.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
 		vkCmdPipelineBarrier(cbuf, compute, compute, 0, 1, &mem, 0, NULL, 0, NULL);
 	}
-	VKLW2_Barrier(cbuf, vklw2.image[image], compute, 0, VK_IMAGE_LAYOUT_UNDEFINED, compute, VK_ACCESS_SHADER_WRITE_BIT, VK_IMAGE_LAYOUT_GENERAL);
 	vkCmdBindPipeline(cbuf, VK_PIPELINE_BIND_POINT_COMPUTE, vklw2.picture);
 	vklw2.CmdDispatch(cbuf, (vklw2.width + 7) / 8, (vklw2.height + 7) / 8, 1);
 	if (shot)

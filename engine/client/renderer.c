@@ -38,6 +38,7 @@ void GLBE_BlendTrace_f(void);
 static void R_RegisterBuiltinRenderers(void);
 void R_InitParticleTexture (void);
 void R_RestartRenderer (rendererstate_t *newr);
+void R_VulkanTrialOver(qboolean frame);
 static void R_UpdateRendererOpts(void);
 
 qboolean vid_isfullscreen;
@@ -432,7 +433,7 @@ cvar_t r_lightmap_bicubic				= CVARFCD ("r_lightmap_bicubic", "1", CVAR_ARCHIVE,
 cvar_t r_lightmap_bicubic_world			= CVARFD ("r_lightmap_bicubic_world", "0", CVAR_NOSAVE|CVAR_NOSET|CVAR_SHADERSYSTEM, "Set by the game; leave it alone. Remembers whether the current map's lighting suits smooth filtering.");
 static cvar_t r_snow_streaks			= CVARFD ("r_snow_streaks", "0", CVAR_ARCHIVE,
 	"Stretch falling snow into motion streaks. 0 draws round flakes, 1 uses r_snow_streak seconds. See capture_snow_streaks for video.");
-cvar_t r_snowcover						= CVARFD ("r_snowcover", "0", CVAR_NOSAVE, "Snow on floors. From 0 (none) to 1 (every floor). Ramps and walls stay clear. OpenGL and Vulkan Source world materials.");
+cvar_t r_snowcover						= CVARFD ("r_snowcover", "0", CVAR_NOSAVE, "Snow on floors. From 0 (none) to 1 (every floor). Ramps and walls stay clear.");
 cvar_t r_snowcover_slope				= CVARFD ("r_snowcover_slope", "0.73 0.78", CVAR_NOSAVE, "Two numbers setting how flat a surface must be to get snow: none below the first, full from the second.");
 cvar_t r_lightstylesmooth					= CVARF	("r_lightstylesmooth", "0", CVAR_ARCHIVE);
 cvar_t r_lightstylesmooth_limit				= CVAR	("r_lightstylesmooth_limit", "2");
@@ -912,7 +913,7 @@ cvar_t vid_conwidth							= CVARFD ("vid_conwidth", "0",
 //Patch 494: NOTFROMSERVER -- an archived value is loaded at RESTRICT_LOCAL on the
 //next launch, so a server-written "gl <dll>" here outlived Patch 488's gate.
 cvar_t vid_renderer							= CVARFD ("vid_renderer", "",
-													 CVAR_ARCHIVE | CVAR_VIDEOLATCH | CVAR_NOTFROMSERVER, "Specifies which backend is used. Values that might work are: sv (dedicated server), headless (null renderer), vk (vulkan), gl (opengl), egl (opengl es), d3d9 (direct3d 9), d3d11 (direct3d 11, with default hardware rendering), d3d11 warp (direct3d 11, with software rendering).");
+													 CVAR_ARCHIVE | CVAR_VIDEOLATCH | CVAR_NOTFROMSERVER, "Specifies which backend is used. Empty: Vulkan on Linux, OpenGL on Windows. Values that might work are: sv (dedicated server), headless (null renderer), vk (vulkan), gl (opengl), egl (opengl es), d3d9 (direct3d 9), d3d11 (direct3d 11, with default hardware rendering), d3d11 warp (direct3d 11, with software rendering).");
 cvar_t vid_renderer_opts					= CVARFD ("_vid_renderer_opts", NULL, CVAR_NOSET|CVAR_NOSAVE, "The possible video renderer apis, in \"value\" \"description\" pairs, for gamecode to read.");
 
 cvar_t vid_bpp								= CVARFD ("vid_bpp", "0",
@@ -1189,7 +1190,7 @@ static void R_ShadowsChanged(cvar_t *var, char *oldvalue)
 	R_ShadowsActiveUpdate();
 }
 // GL retains both receiver permutations; Vulkan selects an atlas/program at draw time.
-cvar_t r_shadows							= CVARFCD ("r_shadows", "-1", CVAR_ARCHIVE, R_ShadowsChanged, "-1: renderer default (shadow maps on OpenGL, eligible Source shadows with Vulkan beta effects). 0: off. 0 to 1: OpenGL blob opacity. 2: shadow maps where supported. Baked shadows are unchanged.");
+cvar_t r_shadows							= CVARFCD ("r_shadows", "-1", CVAR_ARCHIVE, R_ShadowsChanged, "-1: renderer default (shadow maps; on Vulkan with vk_source_effects). 0: off. 0 to 1: blob opacity. 2: shadow maps where supported. Baked shadows are unchanged.");
 //nettest: whether BRUSH entities (the inline "*N" submodels a map's func_ classes are made of)
 //cast shadows at all.  DEFAULT 0 = models only: doors, lifts, crates, buttons and invisible
 //clip/trigger brushwork stop casting, while the world itself and every model entity keep doing
@@ -1221,7 +1222,7 @@ cvar_t r_glsl_emissive						= CVARFD  ("r_glsl_emissive", "1", CVAR_SHADERSYSTEM
 cvar_t r_fastturbcolour						= CVARFD ("r_fastturbcolour", "0.1 0.2 0.3", CVAR_ARCHIVE, "The colour to use for water surfaces draw with r_waterstyle 0.");
 // Use the selected renderer, not the requested vid_renderer string (the driver can fall back).
 cvar_t vk_source_effects_active = CVARFD("vk_source_effects_active", "0", CVAR_NOSET|CVAR_NOSAVE|CVAR_NOTFROMSERVER,
-	"Read-only: whether Vulkan beta effect defaults are active on the running renderer.");
+	"Read-only: whether Vulkan's full effect defaults are active on the running renderer.");
 /*FTESurf Patch 2284: whether hl2_water -1 / hl2_refract -1 draw full Source water and glass (live reflection and
   refraction). OpenGL always does now (Lex, 12 Dec: its captures are cheap, r_capturerate); Vulkan with its beta effects
   on (Patch 2249). Patch 2394 (Lex, 16 Dec): r_bloom -1 and r_shadows -1 follow it too, so OpenGL defaults to bloom and
@@ -1243,7 +1244,7 @@ static void R_VulkanBetaEffectsChanged(cvar_t *var, char *oldvalue)
 	R_ShadowsActiveUpdate();
 }
 static cvar_t vk_source_effects = CVARFCD("vk_source_effects", "1", CVAR_ARCHIVE|CVAR_SHADERSYSTEM|CVAR_NOTFROMSERVER,
-	R_VulkanBetaEffectsChanged, "Vulkan beta: full Source water and glass, shadows and bloom. 0 simpler effects, 1 full. Not used by OpenGL.");
+	R_VulkanBetaEffectsChanged, "Vulkan: full Source water and glass, shadows and bloom. 0 simpler effects, 1 full. Not used by OpenGL.");
 // The plugin API masks CVAR_SHADERSYSTEM, so register material modes here first.
 static cvar_t hl2_water_shaderpolicy = CVARFD("hl2_water", "-1", CVAR_SHADERSYSTEM, "How Source water is drawn. -1 default, 0 flat see-through, 1 refraction, 2 refraction and reflection, 3 dithered, 4 cheap animated, 5 screen-space. Applies at once.");
 static cvar_t hl2_dither_alpha_shaderpolicy = CVARFD("hl2_dither_alpha", "1", CVAR_SHADERSYSTEM,
@@ -3230,7 +3231,26 @@ void R_ReloadRenderer_f (void)
 	Con_DPrintf("vid_reload time: %f\n", Sys_DoubleTime() - time);
 }
 
+//FTESurf Patch 2850: a way back that needs no menu, for a card on which Vulkan starts and then draws wrongly
+static qboolean R_ForceOpenGL(void)
+{
+	const char *wantgl = getenv("WOS_OPENGL");
+	return wantgl && !strcmp(wantgl, "1");
+}
+
+//FTESurf Patch 2850: with vid_renderer empty Linux takes Vulkan where the window system offers both
+static int R_PriorityForRenderer2(rendererinfo_t *r);
 static int R_PriorityForRenderer(rendererinfo_t *r)
+{
+	int pri = R_PriorityForRenderer2(r) * 2;
+#if defined(__linux__) && !defined(ANDROID)
+	if (pri > 0 && r->rtype == QR_VULKAN && !R_ForceOpenGL())
+		pri++;
+#endif
+	return pri;
+}
+
+static int R_PriorityForRenderer2(rendererinfo_t *r)
 {
 	if (r && r->name[0])
 	{
@@ -3313,7 +3333,7 @@ qboolean R_BuildRenderstate(rendererstate_t *newr, char *rendererstring)
 	}
 	else if (!*com_token)
 	{
-		int bestpri = -2;
+		int bestpri = -4;
 		int pri;
 		newr->renderer = NULL;
 		//I'd like to just qsort the renderers, but that isn't stable and might reorder gl+d3d etc.
@@ -3359,7 +3379,7 @@ qboolean R_BuildRenderstate(rendererstate_t *newr, char *rendererstring)
 	}
 	else
 	{
-		int bestpri = -2, pri;
+		int bestpri = -4, pri;
 		for (i = 0; i < countof(rendererinfo); i++)
 		{
 			if (!rendererinfo[i].ri || !rendererinfo[i].ri->description)
@@ -3660,9 +3680,84 @@ void R_RestartRenderer (rendererstate_t *newr)
 	Cvar_ApplyCallbacks(CVAR_RENDERERCALLBACK);
 	SCR_EndLoadingPlaque();
 
+	if (qrenderer != QR_VULKAN)
+		R_VulkanTrialOver(false);	//it could not start, and said so
 	TRACE(("dbg: R_RestartRenderer_f success\n"));
 //	M_Reinit();
 }
+
+//FTESurf Patch 2841: Vulkan keeps failing on this card. OpenGL from here on, without changing the saved choice.
+static char *r_fallbackfrom;	//the vid_renderer that kept failing: not tried again this session until another is picked
+qboolean R_FallBackRenderer(void)
+{
+#ifdef GLQUAKE
+	rendererstate_t newr;
+	if (!r_blockvidrestart && R_BuildRenderstate(&newr, "gl"))
+	{
+		Z_Free(r_fallbackfrom);
+		r_fallbackfrom = Z_StrDup(vid_renderer.string);
+		Con_Printf(CON_ERROR "Vulkan keeps failing: changing to OpenGL. Your video settings still say Vulkan.\n");
+		R_RestartRenderer(&newr);
+		return qrenderer == QR_OPENGL;
+	}
+#endif
+	return false;
+}
+
+static qboolean R_ForceWaylandVulkan(void);
+/*FTESurf Patch 2850: a driver that takes the game down with it as Vulkan starts would do that at every start. The first start
+  that takes Vulkan by default leaves a file with its process number, which goes after five seconds of frames or a proper quit.
+  A start that finds one whose game is gone uses OpenGL for the session; the start after it tries Vulkan again.*/
+#if defined(__linux__) && !defined(ANDROID) && defined(VKQUAKE) && defined(GLQUAKE)
+#include <signal.h>
+#include <unistd.h>
+#define VKTRIAL "vulkan.starting"
+static qboolean r_vktrial;
+static void R_VulkanTrial(void)
+{
+	static qboolean done;
+	char pid[32];
+	vfsfile_t *f;
+	int other = 0, len;
+	if (done || *vid_renderer.string || R_ForceOpenGL() || R_ForceWaylandVulkan())
+		return;
+	done = true;
+	if ((f = FS_OpenVFS(VKTRIAL, "rb", FS_ROOT)))
+	{
+		len = VFS_READ(f, pid, sizeof(pid)-1);
+		pid[max(0, len)] = 0;
+		VFS_CLOSE(f);
+		other = atoi(pid);
+		if (other <= 0 || other == getpid() || kill(other, 0))
+		{
+			FS_Remove(VKTRIAL, FS_ROOT);
+			Z_Free(r_fallbackfrom);
+			r_fallbackfrom = Z_StrDup("");
+			Con_Printf(CON_WARNING "The game closed as Vulkan started last time, so this time it uses OpenGL. To keep that, choose OpenGL in Settings > Video > Renderer.\n");
+			return;
+		}
+	}
+	Q_snprintfz(pid, sizeof(pid), "%i\n", (int)getpid());
+	r_vktrial = FS_WriteFile(VKTRIAL, pid, strlen(pid), FS_ROOT);
+}
+void R_VulkanTrialOver(qboolean frame)
+{
+	static double first;
+	if (!r_vktrial)
+		return;
+	if (frame && !first)
+		first = Sys_DoubleTime();
+	if (frame && Sys_DoubleTime() - first < 5)
+		return;
+	r_vktrial = false;
+	FS_Remove(VKTRIAL, FS_ROOT);
+}
+#else
+#define R_VulkanTrial()
+void R_VulkanTrialOver(qboolean frame)
+{
+}
+#endif
 
 static qboolean R_ForceWaylandVulkan(void)
 {
@@ -3683,7 +3778,7 @@ int R_MenuRenderer(float action, qboolean local)
 		return qrenderer == QR_OPENGL ? 1 : qrenderer == QR_VULKAN ? 2 : 0;
 	if (action == -1)
 	{
-		if (R_ForceWaylandVulkan())
+		if (R_ForceWaylandVulkan() || R_ForceOpenGL())
 			return -1;
 		if (pending && (!stricmp(pending, "gl") || !stricmp(pending, "opengl")))
 			return 1;
@@ -3700,9 +3795,11 @@ int R_MenuRenderer(float action, qboolean local)
 		return 1;
 	}
 	// vid_renderer can include a driver path. Do not accept QC strings.
-	if ((action != 1 && action != 2) || R_ForceWaylandVulkan())
+	if ((action != 1 && action != 2) || R_ForceWaylandVulkan() || R_ForceOpenGL())
 		return 0;
 	Cvar_Set(&vid_renderer, action == 1 ? "gl" : "vk");
+	Z_Free(r_fallbackfrom);	//asked for by hand: it may try again
+	r_fallbackfrom = NULL;
 	return 1;
 }
 
@@ -3720,8 +3817,11 @@ void R_RestartRenderer_f (void)
 	}
 
 	Cvar_ApplyLatches(CVAR_VIDEOLATCH|CVAR_RENDERERLATCH, false);
+	R_VulkanTrial();
 	// A local launcher opt-in survives vid_restart without archiving a Vulkan setting.
-	requested = R_ForceWaylandVulkan() ? "wlvk" : vid_renderer.string;
+	requested = R_ForceOpenGL() ? "gl" : R_ForceWaylandVulkan() ? "wlvk" : vid_renderer.string;	//FTESurf Patch 2850: WOS_OPENGL=1
+	if (r_fallbackfrom && !strcmp(r_fallbackfrom, vid_renderer.string))
+		requested = "gl";
 	if (!R_BuildRenderstate(&newr, requested))
 	{
 		Con_Printf("vid_renderer \"%s\" unsupported. Using default.\n", requested);

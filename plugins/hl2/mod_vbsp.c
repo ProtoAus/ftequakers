@@ -18058,7 +18058,7 @@ qboolean VBSP_Init(void)
 		cmdfuncs->AddCommand("hl2_spranim", Mat_VMT_SprAnim_f, "Lists the env_sprite flipbooks drawn at their own framerate (hl2_sprite_framerate) since the plugin loaded.");
 
 		hl2_detail = cvarfuncs->GetNVFDG("hl2_detail", "1", CVAR_ARCHIVE, "Draws the grass and small plants some maps scatter on the ground. 0 off, 1 on.", MAPOPTIONS);
-		hl2_detail_dist = cvarfuncs->GetNVFDG("hl2_detail_dist", "1", CVAR_ARCHIVE, "How far the grass and small plants draw, as a multiple of the map's own distance (1 = as in Source, usually 1200 units; up to 8). Higher costs frame rate on grassy maps. Live; OpenGL.", MAPOPTIONS);
+		hl2_detail_dist = cvarfuncs->GetNVFDG("hl2_detail_dist", "1", CVAR_ARCHIVE, "How far the grass and small plants draw, as a multiple of the map's own distance (1 = as in Source, usually 1200 units; up to 8). Higher costs frame rate on grassy maps. Live.", MAPOPTIONS);
 
 		hl2_propdist = cvarfuncs->GetNVFDG("hl2_propdist", "0", CVAR_ARCHIVE, "Maximum draw distance, in units, for static props that declare NO fade distance of their own -- which on some maps is all of them (surf_demise: 2350 of 2350, median distance from the start 24,185 units, and drawing them costs 4.11M of the frame's 5.2M draw indices).\n0: no limit -- draw every prop at any distance (default, and what shipped before).\n>0: skip props further away than this. Source applies its own r_propsmaxdist in the same situation, so a limit here is closer to the map author's intent than none; the trade is that distant scenery disappears, which on a wide-open map is part of the view. Props that set their own fade distance are unaffected either way.", MAPOPTIONS);
 

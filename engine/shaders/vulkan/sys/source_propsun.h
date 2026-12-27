@@ -8,19 +8,40 @@ layout(std140, binding=1) uniform source_sun_view
 	vec4 sun_colour; // w: ordinary=0, live split sun=1, floor-only=2 (rgb is the raw floor), baked sun only=3
 	vec4 sun_reach; // r_shadows_throwfade scaled to each cascade's depth range
 	vec4 sun_direct; // xyz: light direction toward sun; w: authored-sun gate
+	vec4 sun_props; // P2845, vmt/vertexlit: r_shadows_sunlm; w: 1 = the world casts too, so the sun itself is added
+	vec4 sun_floor; // P2845, vmt/vertexlit: r_shadows_sunfloor
+	vec4 sun_shade; // P2845, vmt/vertexlit: r_shadows_color; w: r_shadows_bias, what a model's own surface gets over r_shadows_worldbias, in units
 };
-layout(location=3) varying vec3 prop_sun_worldpos;
-layout(location=6) varying float prop_sun_ndl;
+#ifndef SOURCE_SUN_LOCATION
+#define SOURCE_SUN_LOCATION 3
+#define SOURCE_SUN_LOCATION_T 6
+#endif
+layout(location=SOURCE_SUN_LOCATION) varying vec3 prop_sun_worldpos;
+layout(location=SOURCE_SUN_LOCATION_T) varying vec3 prop_sun_t; // toward the sun in the surface's (s, t, n)
 
 #ifdef VERTEX_SHADER
+void SourceSunVertexAt(vec3 p, vec3 n)
+{
+	prop_sun_worldpos = (m_model * vec4(p, 1.0)).xyz;
+	prop_sun_t = vec3(dot((m_model * vec4(v_svector, 0.0)).xyz, sun_direct.xyz), dot((m_model * vec4(v_tvector, 0.0)).xyz, sun_direct.xyz),
+		dot(normalize((m_model * vec4(n, 0.0)).xyz), sun_direct.xyz));
+}
 void SourceSunVertex()
 {
-	prop_sun_worldpos = (m_model * vec4(v_position, 1.0)).xyz;
-	prop_sun_ndl = dot(normalize((m_model * vec4(v_normal, 0.0)).xyz), sun_direct.xyz);
+	SourceSunVertexAt(v_position, v_normal);
 }
 #endif
 
 #ifdef FRAGMENT_SHADER
+// P2846, GL's P1781: the live sun lights the bumped normal. Left alone it lights the surface's own.
+vec3 source_sun_normal = vec3(0.0, 0.0, 1.0);
+float SourceSunNdL()
+{
+	if (source_sun_normal.z == 1.0)
+		return max(prop_sun_t.z, 0.0); // no tangent in it: those are degenerate on a cliff
+	return max(dot(source_sun_normal, prop_sun_t) * inversesqrt(max(dot(prop_sun_t, prop_sun_t), 1e-8)), 0.0);
+}
+
 float PropSunCompare(ivec2 p, float z)
 {
 	return step(z, texelFetch(s_t0, p, 0).r);
@@ -42,6 +63,9 @@ float PropSunCell(int i, vec3 p, float edge)
 	ivec2 base = ivec2(floor(pixel));
 	vec2 f = fract(pixel);
 	float z = p.z - sun_rect[i].w;
+#ifdef SOURCE_SUN_MODEL
+	z -= sun_shade.w * 0.5 * length(vec3(sun_clip[i][0].z, sun_clip[i][1].z, sun_clip[i][2].z));
+#endif
 
 	// GL CascadeShadowFilter uses a 3x3 grid of bilinear depth comparisons.
 	// Collapse the overlapping comparisons into a separable 4x4 kernel;
@@ -65,10 +89,13 @@ float PropSunCell(int i, vec3 p, float edge)
 	return lit;
 }
 
+// Picks the cascades first and takes the taps outside the loop: drivers unroll it, and with the taps in
+// it four times over one of these programs took up to a second to compile (P2845).
 float PropSunVisibility()
 {
-	float lit = 1.0;
-	float prev = -1.0, blend = 0.0;
+	int cell = -1, next = -1;
+	vec3 pcell = vec3(0.0), pnext = vec3(0.0);
+	float ecell = 0.0, enext = 0.0;
 	for (int i = 0; i < 4; ++i)
 	{
 		if (sun_rect[i].z <= 0.0)
@@ -79,23 +106,24 @@ float PropSunVisibility()
 		float distance = max(edge.x, max(edge.y, edge.z));
 		if (distance >= (i == 3 ? 0.5 : 0.47))
 			continue;
-		lit = PropSunCell(i, p, distance);
-		if (prev >= 0.0)
+		if (cell >= 0)
 		{
-			lit = mix(prev, lit, blend);
-			prev = -1.0;
+			next = i;
+			pnext = p;
+			enext = distance;
 			break;
 		}
-		if (i < 3 && distance > 0.40)
-		{
-			prev = lit;
-			blend = (distance - 0.40) / 0.07;
-			continue;
-		}
-		break;
+		cell = i;
+		pcell = p;
+		ecell = distance;
+		if (i == 3 || distance <= 0.40)
+			break;
 	}
-	if (prev >= 0.0)
-		lit = prev;
+	if (cell < 0)
+		return 1.0;
+	float lit = PropSunCell(cell, pcell, ecell);
+	if (next >= 0)
+		lit = mix(lit, PropSunCell(next, pnext, enext), (ecell - 0.40) / 0.07);
 	return lit;
 }
 
@@ -106,43 +134,49 @@ vec3 PropSunMultiplier()
 
 float SourceSunNear()
 {
+	int cell = -1;
+	vec3 p = vec3(0.0);
 	for (int i = 0; i < 4; ++i)
 	{
 		if (sun_rect[i].z <= 0.0)
 			continue;
 		vec4 clip = sun_clip[i] * vec4(prop_sun_worldpos, 1.0);
-		vec3 p = 0.5 + 0.5 * vec3(clip.x, -clip.y, clip.z) / clip.w;
+		p = 0.5 + 0.5 * vec3(clip.x, -clip.y, clip.z) / clip.w;
 		vec3 edge = abs(p - 0.5);
-		if (max(edge.x, max(edge.y, edge.z)) >= 0.47)
-			continue;
-		vec2 pixel = (sun_rect[i].xy + p.xy * sun_rect[i].z) * vec2(textureSize(s_t0, 0)) - 0.5;
-		// The largest ring is at eight texels, still within the atlas inset.
-		float near_lit = 1.0;
-		for (int r = 3; r <= 8; r += 5)
-			for (int y = -1; y <= 1; ++y)
-				for (int x = -1; x <= 1; ++x)
-					if (x != 0 || y != 0)
-						near_lit = min(near_lit, PropSunBilinearCompare(pixel + vec2(x * r, y * r), p.z));
-		return near_lit;
+		if (max(edge.x, max(edge.y, edge.z)) < 0.47)
+		{
+			cell = i;
+			break;
+		}
 	}
-	return 1.0;
+	if (cell < 0)
+		return 1.0;
+	vec2 pixel = (sun_rect[cell].xy + p.xy * sun_rect[cell].z) * vec2(textureSize(s_t0, 0)) - 0.5;
+	// The largest ring is at eight texels, still within the atlas inset.
+	float near_lit = 1.0;
+	for (int r = 3; r <= 8; r += 5)
+		for (int y = -1; y <= 1; ++y)
+			for (int x = -1; x <= 1; ++x)
+				if (x != 0 || y != 0)
+					near_lit = min(near_lit, PropSunBilinearCompare(pixel + vec2(x * r, y * r), p.z));
+	return near_lit;
 }
 
 // rnm weighs the baked share only: GL multiplies its baked sun by the radiosity
 // weight before mixing in the live one, and gates by the unweighted bake.
 float SourceSunBakedWeight(float baked, float rnm)
 {
-	if (sun_colour.w == 3.0)
-		return baked * rnm * PropSunVisibility(); // Occlude direct light, never replace it.
-	if (sun_colour.w != 1.0)
+	if (sun_colour.w != 1.0 && sun_colour.w != 3.0)
 		return baked * rnm;
+	float lit = PropSunVisibility();
+	if (sun_colour.w == 3.0)
+		return baked * rnm * lit; // Occlude direct light, never replace it.
 	vec4 clip = sun_clip[3] * vec4(prop_sun_worldpos, 1.0);
 	vec3 edge = abs(clip.xyz / (2.0 * clip.w));
 	float live = 1.0 - clamp((max(edge.x, max(edge.y, edge.z)) - 0.30) / 0.05, 0.0, 1.0);
-	float lit = PropSunVisibility();
 	if (live <= 0.0 || lit <= 0.0)
 		return baked * rnm * lit;
-	float fullsun = 0.984 * pow(max(prop_sun_ndl, 0.0), 1.4);
+	float fullsun = 0.984 * pow(SourceSunNdL(), 1.4);
 	float gate = sun_direct.w > 0.0 ? clamp(baked * sun_direct.w / max(fullsun, 0.05), 0.0, 1.0) : 1.0;
 	if (gate < 1.0)
 		gate = mix(gate, 1.0, SourceSunNear());

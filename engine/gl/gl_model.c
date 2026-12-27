@@ -2357,7 +2357,7 @@ static void Mod_FinishTexture(model_t *mod, texture_t *tx, const char *loadname,
 			tx->shader = R_RegisterShader_Lightmap (mod, va("%s#HLWORLDOPAQUE", shadername));
 		}
 		else if (!strchr("{!*+~", *tx->name) && Q_strncasecmp(tx->name, "sky", 3) && (det = Mod_HLDetailFind(mod, tx->name)) &&
-			sh_config.progs_supported && qrenderer == QR_OPENGL)
+			sh_config.progs_supported && (qrenderer == QR_OPENGL || qrenderer == QR_VULKAN))
 		{	//FTESurf Patch 2231: the plain lightmapped wall (Shader_DefaultBSPLM's GLSL script) with its detail image; the name
 			//carries the image's hash, as another map's texture of the same name may list another image
 			tx->shader = R_RegisterShader(va("%s#HLDETAIL=%g,%g#%08x", shadername, det->xs, det->ys, Mod_HLDetailHash(det->img)), SUF_LIGHTMAP, va(

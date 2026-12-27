@@ -101,6 +101,7 @@
 	VKFunc(CmdSetViewport)				\
 	VKFunc(CmdSetScissor)				\
 	VKFunc(CmdSetDepthBias)				\
+	VKFunc(CmdSetLineWidth)				\
 	VKFunc(CmdBindDescriptorSets)		\
 	VKFunc(CmdBindIndexBuffer)			\
 	VKFunc(CmdBindVertexBuffers)		\
@@ -339,6 +340,7 @@ extern struct vulkaninfo_s
 	VkDescriptorSetLayout raysetlayout;
 #endif
 	qboolean		fillmodenonsolid;	// VK_POLYGON_MODE_LINE allowed (r_wireframe, `fte_wireframe` materials)
+	qboolean		widelines;	//FTESurf Patch 2842: lines wider than a pixel (gl_line_width, gl_2dline_width, r_wireframe_width)
 	qboolean		depthclamp;	// optional core feature for orthographic sun casters
 #ifdef VK_KHR_acceleration_structure
 	qboolean		khr_acceleration_structure;
@@ -477,12 +479,13 @@ extern struct vulkaninfo_s
 		int refill;	// 0 legacy; 1 guard missed polls; 2 guard and try a spare
 		struct vk_rendertarg *profiletarget;
 		uint64_t latid;	//FTESurf Patch 2656: this frame's number, for vk_lowlatency.inc
+		double presentat;	//FTESurf Patch 2853: not presented before this (Sys_DoubleTime), 0 at once
 		unsigned int phframe;	//FTESurf Patch 2204: r_pipelinehud's tag for this frame (R_PipelineHud_Frame at submit), 0 none
 		VkQueryPool phpool;		//its GPU timestamps: at the frame's first submit, at the end of the main buffer
 		qboolean phtimed;
 #ifdef RTLIGHTS
-		struct vk_source_sun_atlas *source_sun_atlas;
-		qboolean source_sun_recorded;
+		struct vk_source_sun_atlas *source_sun_atlas[2];	//FTESurf Patch 2846: the main view's, and one for a portal or a second view
+		unsigned int source_sun_recorded;	//a bit each
 #endif
 		struct vk_frameend {
 			struct vk_frameend *next;
@@ -568,6 +571,7 @@ uint32_t vk_find_memory_try(uint32_t typeBits, VkFlags requirements_mask);
 uint32_t vk_find_memory_require(uint32_t typeBits, VkFlags requirements_mask);
 
 void VK_DoPresent(struct vkframe *theframe);
+void VK_DeviceLost(const char *what, VkResult err);	//FTESurf Patch 2841: the next frame restarts the video
 void VK_WaitIdle(void);								//FTESurf Patch 2700: vkDeviceWaitIdle beside r_latewarp 2's presenter
 void VK_LateWarp2_Share(VkImageCreateInfo *info);	//an image the presenter's queue reads too
 qboolean VK_LateWarp2_ViewBegin(void);	//the main view in pieces, for the presenter's sake
@@ -690,6 +694,7 @@ void	VK_Draw_Shutdown(void);
 
 void	VK_UpdateFiltering			(image_t *imagelist, int filtermip[3], int filterpic[3], int mipcap[2], float lodbias, float anis);
 qboolean VK_LoadTextureMips			(texid_t tex, const struct pendingtextureinfo *mips);
+qboolean VK_UpdateTextureRows		(texid_t tex, uploadfmt_t encoding, int width, int height, const qbyte *pixels, int top, int rows);
 void    VK_DestroyTexture			(texid_t tex);
 void	VK_DestroyVkTexture			(vk_image_t *img);
 
@@ -716,5 +721,9 @@ void	VK_Set2D_Rebind(void);
 VkRenderPass VK_GetRenderPass(int pass);
 VkResult VK_TryGetRenderPass(int pass, VkRenderPass *handle);
 
-//improved rgb get that calls the callback when the data is actually available. used for video capture.
-void VKVID_QueueGetRGBData			(void (*gotrgbdata) (void *rgbdata, qintptr_t bytestride, size_t width, size_t height, enum uploadfmt fmt));
+//FTESurf Patch 2516/2840: the pixels of a finished frame, given when the card has drawn it. NULL: it could not be copied.
+typedef void (*vkshotgot_t) (void *ctx, void *rgbdata, qintptr_t bytestride, size_t width, size_t height, enum uploadfmt fmt, qboolean now);
+texid_t VKVID_FilmStart(unsigned int width, unsigned int height);	//a recording draws into a target of its own (vk_init.c)
+void VKVID_FilmGrab(vkshotgot_t got);
+qboolean VKVID_FilmShow(float green);
+void VKVID_FilmStop(void);

@@ -52,7 +52,6 @@
 #define epad7 w_depthprojection
 #include "sys/defs.h"
 #undef epad7
-#define SOURCE_RADIAL_FOG
 #include "sys/fog.h"
 layout(location=0) varying vec2 tc;
 layout(location=1) varying vec3 eye;

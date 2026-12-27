@@ -16,7 +16,6 @@
 // maps, and one Vulkan program cannot take both shapes (a 2D view on an array sampler is invalid).
 !!argb frames=false
 #include "sys/defs.h"
-#define SOURCE_RADIAL_FOG
 #include "sys/fog.h"
 layout(location=0) varying vec2 tc;
 layout(location=1) varying float eyedist;

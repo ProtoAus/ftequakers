@@ -53,7 +53,6 @@
 #include "sys/source_world_bump.h"
 #include "sys/source_world_env.h"
 #include "sys/source_floor_snow.h"
-#define SOURCE_RADIAL_FOG
 #include "sys/fog.h"
 
 layout(location=0) varying vec2 basetc;
@@ -93,6 +92,10 @@ void main()
 	vec4 bump = BUMP ? SourceBaseSample(s_normalmap, basetc) : vec4(0.5, 0.5, 1.0, 1.0);
 	float rnm = BUMP ? SourceRNMLinear(texture2D(s_deluxemap, lmtc).rgb, bump.rgb, arg_ssbump) : 1.0;
 	vec3 indirect;
+#ifdef SOURCE_PROP_SUN
+	if (BUMP)
+		source_sun_normal = normalize(mix(SourceBumpNormal(bump, true, arg_ssbump), vec3(0.0, 0.0, 1.0), snow.a));
+#endif
 	vec3 light = SourceBakedLight(lmtc, rnm, snow.a, indirect);
 	vec3 tint = pow(max(TINT_COLOR, vec3(0.0)), vec3(1.0 / 2.2));
 	vec3 rgb = base.rgb * light * e_colourident.rgb * tint;

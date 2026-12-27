@@ -2893,7 +2893,8 @@ double capturelastvideotime;	//time of last video frame
 int captureframe;
 fbostate_t capturefbo;
 int captureoldfbo;
-qboolean capturingfbo;
+qboolean capturingfbo;		//it draws into a target of its own size
+static int capturefilmwidth, capturefilmheight;
 texid_t	capturetexture;
 qboolean captureframeforce;
 
@@ -3952,15 +3953,15 @@ double Media_TweekCaptureFrameTime(double oldtime, double time)
 }
 
 #ifdef VKQUAKE
-static void Media_CapturedFrame (void *data, qintptr_t bytestride, size_t width, size_t height, enum uploadfmt fmt)
+static void Media_CapturedFrame (void *ctx, void *data, qintptr_t bytestride, size_t width, size_t height, enum uploadfmt fmt, qboolean now)
 {
-	if (currentcapture_funcs)
+	if (currentcapture_funcs && data)
 		currentcapture_funcs->capture_video(currentcapture_ctx, offscreen_captureframe, data, bytestride, width, height, fmt);
 	offscreen_captureframe++;
 }
 #endif
 
-#ifdef GLQUAKE
+#if defined(GLQUAKE) || defined(VKQUAKE)
 // P2330: realtime is a simulation clock and can start hours into a session.
 // Count submitted input frames (including blur subframes) at their actual rate.
 static double capture_duration, capture_wall, capture_lastwall;
@@ -4101,6 +4102,11 @@ void Media_RecordFrame (void)
 		}
 		else
 #endif
+#ifdef VKQUAKE
+		if (qrenderer == QR_VULKAN && VKVID_FilmShow(capturingfbo ? 1+0.2*sin(realtime) : 1) && capturingfbo)
+			Media_CaptureProgress(true);
+		else
+#endif
 			Draw_FunString((strlen(capturemessage.string)+1)*8, y, S_COLOR_RED "PAUSED");
 
 		if (captureframeforce && cls.demoplayback)
@@ -4236,7 +4242,7 @@ void Media_RecordFrame (void)
 #endif
 #ifdef VKQUAKE
 	if (qrenderer == QR_VULKAN)
-		VKVID_QueueGetRGBData(Media_CapturedFrame);
+		VKVID_FilmGrab(Media_CapturedFrame);
 	else
 #endif
 	{
@@ -4296,6 +4302,11 @@ skipframe:
 		vid.framebuffer = capturetexture;
 		GL_Set2D(false);
 	}
+	else
+#endif
+#ifdef VKQUAKE
+	if (qrenderer == QR_VULKAN && VKVID_FilmShow(capturingfbo ? 1+0.2*sin(realtime) : 1) && capturingfbo)
+		Media_CaptureProgress(false);
 	else
 #endif
 		Draw_FunString((strlen(capturemessage.string)+1)*8, y, S_COLOR_RED"RECORDING");
@@ -4476,31 +4487,9 @@ static void Media_FlushCapture(void)
 		}
 	}
 #endif
-#if 0//def VKQUAKE
-	if (pbo_format && qrenderer == QR_VULKAN)
-	{
-		int frame;
-		while (offscreen_captureframe < captureframe)
-		{
-			frame = offscreen_captureframe%countof(offscreen_queue);
-			qbyte *buffer;
-			qglBindBufferARB(GL_PIXEL_PACK_BUFFER_ARB, offscreen_queue[frame].pbo_handle);
-			buffer = qglMapBufferARB(GL_PIXEL_PACK_BUFFER_ARB, GL_READ_ONLY_ARB);
-			if (buffer)
-			{
-				currentcapture_funcs->capture_video(currentcapture_ctx, buffer, offscreen_captureframe, offscreen_queue[frame].width, offscreen_queue[frame].height, offscreen_queue[frame].format);
-				qglUnmapBufferARB(GL_PIXEL_PACK_BUFFER_ARB);
-			}
-			offscreen_captureframe++;
-		}
-
-		for (frame = 0; frame < countof(offscreen_queue); frame++)
-		{
-			if (offscreen_queue[frame].pbo_handle)
-				qglDeleteBuffersARB(1, &offscreen_queue[frame].pbo_handle);
-			memset(&offscreen_queue[frame], 0, sizeof(offscreen_queue[frame]));
-		}
-	}
+#ifdef VKQUAKE
+	if (qrenderer == QR_VULKAN)
+		VKVID_FilmStop();
 #endif
 
 #ifdef GLQUAKE
@@ -4537,27 +4526,46 @@ void Media_StopRecordFilm_f (void)
 
 	Cvar_ForceCallback(&vid_conautoscale);
 }
+//The target a recording draws into when its size is not the window's (0,0). Vulkan has one either way: a window can't be read back.
+static void Media_OpenFilm(int width, int height)
+{
+	capturingfbo = false;
+	if (width <= 0 || height <= 0)
+		width = height = 0;
+#ifdef GLQUAKE
+	if (width && qrenderer == QR_OPENGL && gl_config.ext_framebuffer_objects)
+	{
+		capturingfbo = true;
+		capturetexture = R2D_RT_Configure("$democapture", width, height, TF_BGRA32, RT_IMAGEFLAGS);
+		captureoldfbo = GLBE_FBO_Update(&capturefbo, FBO_RB_DEPTH|(Sh_StencilShadowsActive()?FBO_RB_STENCIL:0), &capturetexture, 1, r_nulltex, capturetexture->width, capturetexture->height, 0);
+	}
+#endif
+#ifdef VKQUAKE
+	if (qrenderer == QR_VULKAN)
+	{	//FTESurf Patch 2840
+		capturetexture = VKVID_FilmStart(width, height);
+		capturingfbo = capturetexture != NULL;
+	}
+#endif
+	if (capturingfbo)
+	{
+		capturefilmwidth = width;
+		capturefilmheight = height;
+		vid.fbpwidth = capturetexture->width;
+		vid.fbpheight = capturetexture->height;
+		vid.framebuffer = capturetexture;
+	}
+}
+
 void Media_VideoRestarting(void)
 {
 	Media_FlushCapture();
 }
 void Media_VideoRestarted(void)
-{
-#ifdef GLQUAKE
-	if (capturingfbo && qrenderer == QR_OPENGL && gl_config.ext_framebuffer_objects)
-	{	//restore it how it was, if we can.
-		int w = capturefbo.rb_size[0], h = capturefbo.rb_size[1];
-		capturingfbo = true;
-		capturetexture = R2D_RT_Configure("$democapture", w, h, TF_BGRA32, RT_IMAGEFLAGS);
-		captureoldfbo = GLBE_FBO_Update(&capturefbo, FBO_RB_DEPTH|(Sh_StencilShadowsActive()?FBO_RB_STENCIL:0), &capturetexture, 1, r_nulltex, capturetexture->width, capturetexture->height, 0);
-		vid.fbpwidth = capturetexture->width;
-		vid.fbpheight = capturetexture->height;
-		vid.framebuffer = capturetexture;
-	}
-	else
-#endif
-		capturingfbo = false;
-
+{	//restore it how it was, if we can.
+	if (!currentcapture_funcs)
+		return;
+	Media_OpenFilm(capturingfbo ? capturefilmwidth : 0, capturingfbo ? capturefilmheight : 0);
 	if (capturingfbo)
 		Cvar_ForceCallback(&vid_conautoscale);
 }
@@ -4642,20 +4650,10 @@ static void Media_RecordFilm (char *recordingname, qboolean demo)
 
 	vid.fbpwidth = vid.pixelwidth;
 	vid.fbpheight = vid.pixelheight;
-	if ((demo || capturefixed.ival) && capturewidth.ival && captureheight.ival)	//FTESurf Patch 1747: fixed live too
-	{
-#ifdef GLQUAKE
-		if (qrenderer == QR_OPENGL && gl_config.ext_framebuffer_objects)
-		{
-			capturingfbo = true;
-			capturetexture = R2D_RT_Configure("$democapture", capturewidth.ival, captureheight.ival, TF_BGRA32, RT_IMAGEFLAGS);
-			captureoldfbo = GLBE_FBO_Update(&capturefbo, FBO_RB_DEPTH|(Sh_StencilShadowsActive()?FBO_RB_STENCIL:0), &capturetexture, 1, r_nulltex, capturewidth.ival, captureheight.ival, 0);
-			vid.fbpwidth = capturetexture->width;
-			vid.fbpheight = capturetexture->height;
-			vid.framebuffer = capturetexture;
-		}
-#endif
-	}
+	if (demo || capturefixed.ival)	//FTESurf Patch 1747: fixed live too
+		Media_OpenFilm(capturewidth.ival, captureheight.ival);
+	else
+		Media_OpenFilm(0, 0);
 
 	offscreen_format = TF_INVALID;
 #ifdef GLQUAKE_PBOS
@@ -4667,11 +4665,6 @@ static void Media_RecordFilm (char *recordingname, qboolean demo)
 			offscreen_format = TF_BGR24;
 	}
 #endif
-#ifdef VKQUAKE
-//	if (qrenderer == QR_VULKAN)
-//		offscreen_format = TF_BGRA32;	//use the native format, the driver won't do byteswapping for us.
-#endif
-
 	// Use exactly the rate supplied to FFmpeg for simulation and audio time too.
 	// Other drivers keep their legacy timing and 1000 Hz limit.
 	rate = capturerate.value;
@@ -4679,7 +4672,7 @@ static void Media_RecordFilm (char *recordingname, qboolean demo)
 		rate = (int)bound(1, rate, (demo || cls.demoplayback || capturefixed.ival) ? capture_maxrate.ival : 1000);
 	captureframeinterval = 1.0 / (currentcapture_funcs == &capture_ffmpeg_funcs ? rate : min(rate, 1000));
 	recordingdemo = demo;
-#ifdef GLQUAKE
+#if defined(GLQUAKE) || defined(VKQUAKE)
 	capture_lastwall = capture_wall = capture_duration = 0;
 	if (!demo && capturefixed.ival && Cvar_VariableValue("vidrec_ready") == 1)
 	{

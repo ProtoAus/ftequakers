@@ -349,6 +349,10 @@ void Sys_Printf (char *fmt, ...)
 
 void Sys_Quit (void)
 {
+#ifndef SERVERONLY
+	extern void R_VulkanTrialOver(qboolean frame);
+	R_VulkanTrialOver(false);	//FTESurf Patch 2850
+#endif
 	Host_Shutdown();
 #ifndef __DJGPP__
 	if (!noconinput)
@@ -633,7 +637,7 @@ extern float CL_MaxFPSFloor(float fps);
   cl_maxfps 300, p50 3.33 ms, max 5.7 ms, while its views cost 1.1-1.7 ms.*/
 #include <time.h>
 static void Sys_FramePacing_Changed(cvar_t *var, char *oldval);
-static cvar_t sys_framepacing = CVARFCD("sys_framepacing", "5", CVAR_NOTFROMSERVER, Sys_FramePacing_Changed, "Smoother frame timing when you cap your FPS. 0 off, 1-3 more precise timing, 4-5 also hold frames for an even rhythm (OpenGL; 5 keeps latency low).");
+static cvar_t sys_framepacing = CVARFCD("sys_framepacing", "5", CVAR_NOTFROMSERVER, Sys_FramePacing_Changed, "Smoother frame timing when you cap your FPS. 0 off, 1-3 more precise timing, 4-5 also hold frames for an even rhythm (5 keeps latency low; on Vulkan 4 acts as 3).");
 static cvar_t sys_framepacing_quantile = CVARFD("sys_framepacing_quantile", "100", CVAR_NOTFROMSERVER, "Mode 5 pacing: how cautiously to start each frame, as a percent of recent frame times. 100 is safest; lower means less delay but more late frames.");
 static cvar_t sys_framepacing_drain = CVARFD("sys_framepacing_drain", "2", CVAR_NOTFROMSERVER,
 	"How far back the GPU is drained before a paced swap (sys_framepacing 4/5). 0 none, 1 this frame, 2 the previous frame (default), 3 two frames back.");
@@ -641,7 +645,7 @@ static cvar_t sys_framepacing_drain = CVARFD("sys_framepacing_drain", "2", CVAR_
 //surf_fairy stall): input lag, and the desktop compositor waited behind them ("the whole system lags", Lex)
 static cvar_t sys_framepacing_uncapped = CVARFD("sys_framepacing_uncapped", "1", CVAR_NOTFROMSERVER, "With no FPS cap, stop frames piling up behind the graphics card. 1 on (less input lag), 0 off.");
 #define PACE_RING 128
-static double g_present_ring[PACE_RING], g_last_present_t;
+static double g_present_ring[PACE_RING], g_last_present_t, g_prev_present_t;
 static int g_present_head, g_present_count;
 static double g_anchor_base, g_anchor_tpf;
 static double g_present_base, g_present_interval;
@@ -725,14 +729,23 @@ static qboolean g_pred_stale;
 static double g_swap_ring[SWAP_RING];
 static int g_swap_head, g_swap_count;
 static qboolean g_swap_blocks;
+#ifdef VKQUAKE
+extern qboolean VK_FramePaceable(void);	//FTESurf Patch 2853: vk_init.c
+#endif
 qboolean Sys_FramePacePredictActive(void)
 {
 	extern cvar_t vid_vsync;
+#ifdef VKQUAKE
+	if (qrenderer == QR_VULKAN)	//FTESurf Patch 2853
+		return sys_framepacing.ival == 5 && !vid_vsync.value && !g_swap_blocks && VK_FramePaceable();
+#endif
 	return sys_framepacing.ival == 5 && qrenderer == QR_OPENGL && !vid_vsync.value && !g_swap_blocks;
 }
 qboolean Sys_FramePaceDrainActive(void)
 {
 	extern qboolean cl_frameuncapped;
+	if (qrenderer == QR_VULKAN && !cl_frameuncapped && g_pred_laststart > 0 && Sys_FramePacePredictActive())
+		return true;	//FTESurf Patch 2853: its wait comes after the present is planned, so no start is pending
 	return Sys_FramePacePresentActive() || (sys_framepacing.ival == 5 && qrenderer == QR_OPENGL && g_pred_start > 0) ||
 		(sys_framepacing_uncapped.ival && cl_frameuncapped && (qrenderer == QR_OPENGL || qrenderer == QR_VULKAN));	//FTESurf Patch 2234; Vulkan: Patch 2656
 }
@@ -849,16 +862,22 @@ double Sys_FramePacePresentTarget(void)
 	}
 	return target;
 }
+void Sys_FramePace_Planned(double when)	//FTESurf Patch 2853: Vulkan presents on another thread. When this frame's is due, for the next plan
+{
+	g_last_present_t = when;
+}
 void Sys_FramePace_RecordPresent(double swapstart, double now)
 {
-	if (g_last_present_t > 0)
+	if (g_prev_present_t > 0)
 	{
-		g_present_ring[g_present_head] = now - g_last_present_t;
+		g_present_ring[g_present_head] = now - g_prev_present_t;
 		g_present_head = (g_present_head + 1) % PACE_RING;
 		if (g_present_count < PACE_RING)
 			g_present_count++;
 	}
-	g_last_present_t = now;
+	g_prev_present_t = now;
+	if (qrenderer != QR_VULKAN)
+		g_last_present_t = now;
 	if (swapstart > 0 && now >= swapstart)
 	{	//how long the swap itself blocked; mode 5 stands aside while it does
 		g_swap_ring[g_swap_head] = now - swapstart;
@@ -874,7 +893,7 @@ static void Sys_FramePacing_Changed(cvar_t *var, char *oldval)
 {
 	g_wait_head = g_wait_count = 0;
 	g_present_head = g_present_count = 0;
-	g_last_present_t = 0;
+	g_last_present_t = g_prev_present_t = 0;
 	g_anchor_base = g_anchor_tpf = 0;
 	g_pred_count = g_pred_head = 0;
 	g_pred_start = g_pred_target = g_pred_laststart = g_pred_ontime = 0;
@@ -886,7 +905,7 @@ static void Sys_FramePacing_Stats_f(void)
 	int i, n = g_present_count;
 	double sum = 0, sq = 0, avg;
 	Con_Printf("sys_framepacing %i (Linux, Patch 1607)%s\n", sys_framepacing.ival,
-		sys_framepacing.ival != 5 ? "" : Sys_FramePacePredictActive() ? " -- mode 5 pacing" : " -- mode 5 stands aside (vid_vsync, not OpenGL, or the swap blocks)");
+		sys_framepacing.ival != 5 ? "" : Sys_FramePacePredictActive() ? " -- mode 5 pacing" : " -- mode 5 stands aside (vid_vsync, a waiting swap, or on Vulkan r_latewarp or vk_reflex)");
 	if (sys_framepacing.ival == 5)
 		Con_Printf("  render time %.3f ms predicted (last %i), frames start %.3f ms before their slot\n",
 			Sys_FramePacePredicted() * 1000, g_pred_count, (Sys_FramePacePredicted() + 0.0005) * 1000);
@@ -1476,6 +1495,9 @@ static void Friendly_Crash_Handler(int sig, siginfo_t *info, void *vcontext)
 		#endif
 		"Binary: "__DATE__" "__TIME__"\n");
 #endif
+		write(fd, buffer, strlen(buffer));
+		//FTESurf Patch 2850
+		Q_snprintfz(buffer, sizeof(buffer), "Renderer: %s\n", qrenderer == QR_VULKAN ? "Vulkan" : qrenderer == QR_OPENGL ? "OpenGL" : "none");
 		write(fd, buffer, strlen(buffer));
 
 		backtrace_symbols_fd(array + firstframe, size - firstframe, fd);

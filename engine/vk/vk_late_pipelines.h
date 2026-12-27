@@ -81,9 +81,21 @@ static struct pipeline_s *VKBE_LateLink(int i)
 	if (j.err == VK_ERROR_DEVICE_LOST)
 		vk.devicelost = true;
 	if (r_spikes.ival)
-		Con_Printf("Vulkan built beside the game: %.2f ms, there after %.1f ms and %u draws left out: %s (%x %x %x)\n", j.ms,
+		Con_Printf("Vulkan built beside the game: %.2f ms, there after %.1f ms and %u draws without it: %s (%x %x %x)\n", j.ms,
 			(Sys_DoubleTime() - vklate.since[i]) * 1000, frames, j.p->name ? j.p->name : "<unnamed>", j.flags, j.bits, j.perm);
 	j.late = true;
+	if ((j.err || !j.handle) && !vk.devicelost)
+	{	//FTESurf Patch 2841: remembered as one that cannot be made, or the next draw asks for it again, for ever
+		struct pipeline_s *pipe = Z_Malloc(sizeof(*pipe)), **tail;
+		pipe->flags = j.flags;
+		pipe->blendbits = j.bits;
+		pipe->permu = j.perm;
+		for (tail = &j.p->pipelines; *tail; tail = &(*tail)->next)
+			;
+		*tail = pipe;
+		Con_Printf(CON_ERROR "%s creating pipeline %s: not drawn\n", VK_VKErrorToString(j.err), j.p->name);
+		return pipe;
+	}
 	return VKBE_WarmLink(&j);
 }
 

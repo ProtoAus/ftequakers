@@ -27,7 +27,6 @@
 !!argb nofog=false
 #include "sys/defs.h"
 #include "sys/source_cutout.h"
-#define SOURCE_RADIAL_FOG
 #include "sys/fog.h"
 layout(location=0) varying vec3 incident;
 layout(location=1) varying vec3 normal;

@@ -2778,6 +2778,11 @@ static qboolean R_GAlias_ShaderSkeletal(const shader_t *s)
 			return false;
 	return true;
 }
+static qboolean R_GAlias_ShaderDetail(const shader_t *s)	//FTESurf Patch 2849
+{
+	const program_t *p = s->prog ? s->prog : s->numpasses ? s->passes[0].prog : NULL;
+	return p && p->name && !strncmp(p->name, "vmt/detail", 10);
+}
 
 // P2439: clip the animated skin, not the bind pose or the bounding box.
 // A triangle cut by one plane becomes at most a quad. Reuse its original
@@ -2941,6 +2946,11 @@ void R_GAlias_DrawBatch(batch_t *batch)
 					// from this surface, never a previous mesh's scratch slice.
 					if ((e->flags & RF_FPFADE) && inf->ofs_rgbaf && mesh.numvertexes == inf->numverts)
 						batch->vbo->colours[0] = inf->vborgba;
+					else if (inf->ofs_rgbaub && !e->vertlightverts && mesh.numvertexes == inf->numverts && R_GAlias_ShaderDetail(batch->shader))
+					{	//FTESurf Patch 2849: grass has the map's light in its own colours: it was drawn unlit
+						batch->vbo->colours[0] = inf->vborgba;
+						batch->vbo->colours_bytes = true;
+					}
 					else if (inf->firstvert >= 0 && inf->firstvert + inf->numverts <= e->vertlightverts)
 					{
 						if (e->vertlightbytes)

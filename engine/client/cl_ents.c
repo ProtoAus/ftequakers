@@ -9109,7 +9109,7 @@ void CL_LinkViewModel(void)
 	CLQ1_AddPowerupShell(V_AddEntity(&ent), true, playereffects);
 
 	//small hack to mask depth so only the front faces of the weaponmodel appear (no glitchy intra faces).
-	if (alpha < 1 && qrenderer == QR_OPENGL)
+	if (alpha < 1 && (qrenderer == QR_OPENGL || qrenderer == QR_VULKAN))	//FTESurf Patch 2851: Vulkan too
 	{
 		ent.forcedshader = 	R_RegisterShader("viewmodeldepthmask", SUF_NONE,
 				"{\n"

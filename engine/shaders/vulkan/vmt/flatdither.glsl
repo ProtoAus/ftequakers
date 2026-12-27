@@ -6,7 +6,6 @@
 // half-pixel-centre pattern.
 !!argb water=false
 #include "sys/defs.h"
-#define SOURCE_RADIAL_FOG
 #include "sys/fog.h"
 layout(location=0) varying vec2 tc;
 layout(location=1) varying vec4 colour;

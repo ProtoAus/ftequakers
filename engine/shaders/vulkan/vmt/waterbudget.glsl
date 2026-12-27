@@ -16,6 +16,5 @@
 !!argb cheapopaque=false
 !!argb nofresnel=false
 #include "sys/defs.h"
-#define SOURCE_RADIAL_FOG
 #include "sys/fog.h"
 #include "sys/source_water_budget.h"

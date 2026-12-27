@@ -3943,16 +3943,22 @@ void GLR_RenderView (void)
 		if (postproc && *r_colourcorrection.string)
 		{
 			qboolean active = true;
+			int i, luts = 0;
 			if (!strncmp(r_colourcorrection.string, "ftesurf/cc/", 11))
 			{
 				float hue = Cvar_VariableValue("hl2_colour_hue");
+				luts = bound(0, (int)Cvar_VariableValue("hl2_colour_luts"), 4);
 				if (hue < -360)
 					hue = Cvar_VariableValue("hl2_colour_maphue");
-				active = (Cvar_VariableValue("hl2_colour_luts") > 0 && Cvar_VariableValue("hl2_colourcorrection") > 0) ||
+				active = (luts > 0 && Cvar_VariableValue("hl2_colourcorrection") > 0) ||
 					(hue != 0 && Cvar_VariableValue("hl2_colour_hue_strength") > 0);
 			}
 			if (active)
 				ccpostproc = R_RegisterCustom(NULL, r_colourcorrection.string, SUF_NONE, NULL, NULL);
+			//FTESurf Patch 2851: not without its tables, as on Vulkan. A missing one was blended in as black
+			for (i = 1; ccpostproc && i <= luts && i < ccpostproc->numpasses; i++)
+				if (!TEXLOADED(ccpostproc->passes[i].anim_frames[0]))
+					ccpostproc = NULL;
 		}
 		/*
 		FTESurf Patch 290: THE STAGE IS ONLY SWITCHED ON IF THE SHADER CAN ACTUALLY

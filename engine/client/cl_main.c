@@ -189,6 +189,10 @@ cvar_t	topcolor	= CVARF("topcolor",		"13",			CVAR_ARCHIVE | CVAR_USERINFO);
 cvar_t	bottomcolor	= CVARF("bottomcolor",	"12",			CVAR_ARCHIVE | CVAR_USERINFO);
 cvar_t	rate		= CVARAFD("rate", "200000", "_cl_rate"/*dp*/, CVAR_ARCHIVE | CVAR_USERINFO, "Requested gameplay download rate in bytes/sec. 0 uses the server's limit (unlimited if the server also sets sv_maxrate 0). Use cmd rate to see the effective limit.");
 #ifndef QUAKETC
+//FTESurf Patch 2850: Linux draws with Vulkan by default. default.cfg set "gl" there and configs saved it, chosen or not.
+static cvar_t cl_renderer_default_migrated = CVARFD("cl_renderer_default_migrated", "0", CVAR_ARCHIVE | CVAR_NOTFROMSERVER,
+	"Whether the old World of Surf OpenGL default on Linux has been migrated.");
+static qboolean cl_renderer_default_migration_pending;
 static cvar_t cl_rate_migrated = CVARFD("cl_rate_migrated", "0", CVAR_ARCHIVE | CVAR_NOTFROMSERVER, "Whether the old World of Surf default rate has been migrated.");
 static qboolean cl_rate_migration_pending;
 static cvar_t cl_shadow_default_migrated = CVARFD("cl_shadow_default_migrated", "0", CVAR_ARCHIVE | CVAR_NOTFROMSERVER,
@@ -283,6 +287,22 @@ static void CL_MigrateBloomDefault_f(void)
 	if (bloom && bloom->value == 0)
 		Cvar_Set(bloom, "-1");
 	cl_bloom_default_migration_pending = true;
+}
+
+static void CL_MigrateRendererDefault_f(void)
+{
+#if defined(__linux__) && !defined(ANDROID) && defined(VKQUAKE)
+	extern cvar_t vid_renderer;
+	if (Cmd_FromGamecode() || Cmd_IsInsecure() || cl_renderer_default_migrated.ival ||
+	    cl_renderer_default_migration_pending || Q_strcasecmp(FS_GamedirWireName(FS_GetGamedir(true)), "ftesurf"))
+		return;
+	if (!strcmp(vid_renderer.string, "gl"))
+	{
+		Cvar_Set(&vid_renderer, "");
+		Con_Printf("World of Surf draws with Vulkan on Linux now. Settings > Video > Renderer changes it back.\n");
+	}
+	cl_renderer_default_migration_pending = true;
+#endif
 }
 
 static void CL_MigrateFocusDefault_f(void)
@@ -6653,6 +6673,8 @@ void CL_Init (void)
 	Cmd_AddCommand ("cl_migrateshadowdefault", CL_MigrateShadowDefault_f);
 	Cvar_Register(&cl_bloom_default_migrated, "client console variables");	//FTESurf Patch 2394
 	Cmd_AddCommand ("cl_migratebloomdefault", CL_MigrateBloomDefault_f);
+	Cvar_Register(&cl_renderer_default_migrated, "client console variables");
+	Cmd_AddCommand ("cl_migraterendererdefault", CL_MigrateRendererDefault_f);	//FTESurf Patch 2850
 	Cvar_Register(&cl_focus_default_migrated, "client console variables");
 	Cmd_AddCommand ("cl_migratefocusdefault", CL_MigrateFocusDefault_f);	//FTESurf Patch 2317
 #endif
@@ -8874,7 +8896,7 @@ void CL_ExecInitialConfigs(char *resetcommand, qboolean fullvidrestart)
 		// After the saved profile; autoexec and final +set overrides win.
 		// Custom quake.rc/hexen.rc paths keep control of their own config order.
 		if (!Q_strcasecmp(FS_GamedirWireName(FS_GetGamedir(true)), "ftesurf"))
-			Cbuf_AddText ("cl_migrateratedefault\ncl_migrateshadowdefault\ncl_migratebloomdefault\ncl_migratefocusdefault\n", RESTRICT_LOCAL);
+			Cbuf_AddText ("cl_migrateratedefault\ncl_migrateshadowdefault\ncl_migratebloomdefault\ncl_migratefocusdefault\ncl_migraterendererdefault\n", RESTRICT_LOCAL);
 		if ((def != FDEPTH_MISSING || cfgdef != FDEPTH_MISSING) && !FS_FileIsAddonOnly("autoexec.cfg"))
 			Cbuf_AddText ("exec autoexec.cfg\n", RESTRICT_LOCAL);
 	}
@@ -8926,6 +8948,11 @@ void CL_ExecInitialConfigs(char *resetcommand, qboolean fullvidrestart)
 	{
 		Cvar_Set(&cl_bloom_default_migrated, "1");
 		cl_bloom_default_migration_pending = false;
+	}
+	if (cl_renderer_default_migration_pending)
+	{
+		Cvar_Set(&cl_renderer_default_migrated, "1");
+		cl_renderer_default_migration_pending = false;
 	}
 	if (cl_focus_default_migration_pending)
 	{

@@ -5,7 +5,6 @@
 // _rt_Camera monitors: the pass's `map $rt:base`, a custom slot named s_diffuse as in GL rt.glsl.
 !!samps diffuse=0
 #include "sys/defs.h"
-#define SOURCE_RADIAL_FOG
 #include "sys/fog.h"
 layout(location=0) varying vec2 tc;
 #ifdef VERTEX_SHADER

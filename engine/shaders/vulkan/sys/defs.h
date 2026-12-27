@@ -19,7 +19,7 @@ layout(std140, binding=0) uniform entityblock
 	vec3 e_eyepos;
 	float e_time;
 	vec3 e_light_ambient;	float e_unlit_exposure;
-	vec3 e_light_dir;	float epad2;
+	vec3 e_light_dir;	float e_noshadowrecv; // GL's: 1 takes no sun shadow, -1 does and its light has no sun in it
 	vec3 e_light_mul;	float epad3;
 	vec4 e_lmscales[4];
 	vec3 e_uppercolour;	float epad4;
@@ -48,7 +48,7 @@ layout(std140, binding=0) uniform entityblock
 	vec4 knife_pad[3]; // the C struct always has them: keeps w_fogsource at its offset
 #endif
 	vec4 w_fogsource; // x: Source fog blend (P2181), y: floor snow, zw: snow slope band
-	vec4 w_vhvsun; // P2200: r_shadows_vhvsun, linear sun per unit of a Strata .vhv alpha (GL's P1780)
+	vec4 w_vhvsun; // P2200: r_shadows_vhvsun, linear sun per unit of a Strata .vhv alpha (GL's P1780); w: P2849, hl2_detail_dist, 0.25 to 8
 	mat4 m_taareproj; // P2203: r_taa's pass only (GL's P2183 uniforms of the same names)
 	mat4 m_taareprojfar;
 	vec4 e_taaparams;
