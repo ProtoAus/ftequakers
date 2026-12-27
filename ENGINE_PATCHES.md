@@ -1,5 +1,114 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2918 — The Terrorist hands have skin on their fingers (QuakeC cl_knife_catalog.qc, cl_paintkit.qc)
+
+**Problem.** Lex: "fingers on the CS:GO view model are black on some of the models". One of the 31 arm models does it, "Terrorist (complete)" (t_arms.mdl): its fingers and forearms name a texture that is in the old CS:GO content, which is not on the search path. Black on OpenGL and Vulkan alike.
+
+**Change.** Those two materials take the texture from the mount the older knives already use (`materials/ftesurf/legacy/`), in the shader (`KCAT_BareSkin`).
+
+**Verified.** All 31 arm models photographed on both renderers: only this one was wrong; it has skin now. "Ghost Hands" has no hands by design.
+
+## Patch 2917 — The game installs updates by itself, and from inside a game (engine qkupdate.c, qkupdate.h; QuakeC m_update.qc, m_main.qc, m_settings.qc)
+
+**Problem.** A player: "u gotta add auto updates". The update was found at the title screen, but installing it was a page and a click away, and in a game nothing said there was one.
+
+**Change.**
+- Title screen: a new version is fetched as before, then a 15 second countdown restarts into it ("Restart now", "Later"). `ui_update_auto 0` (Settings, Online & privacy) leaves it to the player. Once for each version (`data/update_tried.txt`), so a failed install can't loop, and only for a version newer than the one that runs.
+- In a game: `update_check peek` every 10 minutes reads the signed list only (no files are hashed), and one note says a version is out. `update_restart comeback` (F2, "Update now") hands the launcher `+connect <server>` or `+map <map>`, so the player lands where they were. The launchers players have already accept both.
+
+**Verified.** A local feed one version ahead, release-style menu, launcher replaced by a recorder: the countdown ended the game and called the launcher once; the second start did not count again. From a map the launcher got `+map surf_beginner`, from a server `+connect` and its address. A plain restart in a game is still refused.
+
+## Patch 2916 — Rocket jump maps are playable: jump_* and rj_* (QuakeC sh_rocket.qc, sv_rocket.qc, sv_player.qc, sv_main.qc, cl_rocket.qc, cl_viewmodel.qc)
+
+**Problem.** A player on jump_beef "can't make the first jump which should be easy to clear". The map is for Team Fortress 2's rocket launcher; ours is Quake's, which lifts a crouched jump about 180 units where the wall is 304. The start doors open when a button is shot, and a rocket pressed nothing.
+
+**Change.** On maps named `jump_*` or `rj_*` the server sets `fs_rjmap`: everyone owns the launcher and starts with it in hand, a rocket pushes its owner by Team Fortress 2's rule (90 damage, half at 121 units, x5 on the ground, x6 in the air, x82/55 crouched), and presses the damage buttons within its blast. The client predicts the same rule (`RK_KnockTF`). A run with the launcher is practice, as before.
+
+**Verified.** jump_beef: a crouched rocket jump rises 415 units above the floor (0.2.15: 180) and lands on top of the first wall and crosses it; the three shoot-the-button doors open. Prediction misses are as rare as in 0.2.15.
+
+## Patch 2915 — Your own legs: more thigh, 20% solid, a switch (engine defaultskin.glsl (OpenGL and Vulkan), r_bishaders.h; portal.shader, legs.iqm; QuakeC cl_quakeplayer.qc, m_settings.qc)
+
+**Problem.** Lex: "They are in a weird state, I think they need to show more of the upperleg body, but also make the whole thing like 20% opacity. It's 'good' but gets in the way. Also a setting in settings to turn it off."
+
+**Change.**
+- The thighs fade out higher up, and the hips hang 5 units behind the eye.
+- `cl_legs_alpha` (0.2) with a slider, and `cl_legs` as a switch, both in Settings, General. Depth goes first and one blended layer follows, so a thigh over a shin is no darker than either.
+- Engine: a see-through model on a map with fog came out too dark. `fog4` scales the colour by its alpha for a premultiplied blend, and the blend did it again. `defaultskin` now fogs the colour and leaves the alpha alone; a solid model is the same as before.
+
+**Verified.** surf_beginner and surf_colin_blaster_69000 (fog), both renderers, 45 to 89 degrees down, standing, crouched and running, at 20, 35, 60 and 100%: pale shins and dark thighs at each, where the foggy map turned them grey before; nothing with the switch off. Every other built-in shader is byte for byte as it was.
+
+## Patch 2914 — The Quake player grunts, swings his axe and holds your guns (QuakeC cl_quakeplayer.qc, cl_carry.qc, cl_quakecrash.qc, cl_body.qc, cl_avatar.qc, cl_watch.qc, cl_trickcamera.qc; avatar.md5)
+
+**Problem.** Lex: the Quake player should grunt when hit and when he jumps, use the axe for the knife, and hold the guns and portal guns ("If you can remove the quake gun and place a portal gun there? but I think it's bolted to the model").
+
+**Change.** The gun and the axe are separate triangles of the same mesh, so avatar.md5 now lists them apart from the body: the axe is drawn with the knife and swings with his own attack frames, and any other weapon is the real model, in his fist. Quake's own sounds play for a jump, a hit and an axe strike, from the player's own copy (`cl_quake_voice`). What a player you stand inside holds is not drawn; his arms still are.
+
+**Verified.** Every weapon from the side and the front, still, running and firing, on both renderers. Between two players, one hears the other's jump, and a knife or USP hit makes him grunt.
+
+## Patch 2913 — Story mode follows a Steam link at once (QuakeC m_story.qc; surfd.py, test_story.py)
+
+**Problem.** Maps a player had beaten stayed unbeaten in Story after linking Steam, until a restart: the menu keeps its answer to "who am I" for ten minutes, and while connected it can't sign a new question.
+
+**Change.** The lobby already tells the client which account it plays as (its public mark). When that changes, the menu asks again: by the mark while connected (`/api/board?story=me&mark=`), signed otherwise. A backend without the question answers 400 and the menu asks when the player leaves the server.
+
+**Verified.** The backend's story tests, with a new one for the question (60 pass). NOT tried: a real Steam link in the game. Needs a surfd generation.
+
+## Patch 2912 — Animated flame particles show one picture at a time (HL2 plugin mat_vmt.c, spritecard.glsl (OpenGL and Vulkan), r_vmtvulkan.h; tools/pcf.py)
+
+**Problem.** Lex, on surf_joutsenlaulu: the flames "are red or green and raise up but they do not look like flames, more like snow flake". Their texture is a sheet of many pictures, and each particle showed the whole sheet.
+
+**Change.** `$sheet` materials go through a `spritecard` program that shows one picture and blends into the next, and `tools/pcf.py` writes each effect's sheet and speed (`texframe`, `texanim`) into its bake. 15 maps' bakes changed, by those lines only (`tools/p2912-bake.sha256`).
+
+**Verified.** surf_joutsenlaulu's green and red fires against 0.2.15, on both renderers: flames where there were faint rings.
+
+## Patch 2911 — Portals lie over paint, and never over another portal (portal.shader; QuakeC sv_portalgun.qc, cl_portalgun.qc)
+
+**Problem.** Lex: "Portals show on top of paint (paint currently shows on top of the portal)" and "portals should not place on top of other portals, including the other players".
+
+**Change.** Paint and portals had the same depth offset, so the order decided; portals now have a larger one. Placement tests every open portal on the map, not only the player's own.
+
+**Verified.** A painted wall with a portal through the middle of it, OpenGL and Vulkan: no paint inside it; with two players, each one's shot at the other's portal is refused.
+
+## Patch 2910 — Shared portals work both ways (QuakeC sv_share.qc, sv_portalgun.qc, cl_share.qc)
+
+**Problem.** Lex: "ATM a player could walk though my portals but I couldn't walk though theirs." A share linked only the one who accepted.
+
+**Change.** Accepting links both players to each other's pair, and either one stopping, leaving or putting the gun away ends that side.
+
+**Verified.** Two players in one lobby, surf_colin_blaster_69000. Before sharing, each walks into the other's portal and stays put (0 crossings). After it, each goes through the other's portal and through their own. When one puts the gun away or stops the share, both get the message, and the guest is stopped at the host's portal again.
+
+## Patch 2909 — Noclip is noclip in practice (QuakeC sv_warpop.qc, cl_warpop.qc)
+
+**Problem.** Lex: "if youre in pactice mode allow noclip instead of ghost being noclip."
+
+**Change.** The noclip key flies a ghost only while there is a run to protect. In practice, and with no run, it moves the player.
+
+**Verified.** surf_beginner in practice: the key moves the player himself, and again returns him to walking.
+
+## Patch 2908 — startpos, on the N key (QuakeC sh_keycfg.qc, cl_warpop.qc, sv_zones.qc; default.cfg)
+
+**Problem.** Lex: startpos should be a console command, bound to n and in the bind menu ("binding startpos to a button doesnt work"). It was a chat word only.
+
+**Change.** `startpos [set|clear|status]`, a row in Key bindings, and `bind n startpos`. Its messages say what to do.
+
+**Verified.** surf_beginner, the start zone: set by the command and by the N key, walked off, and the restart stood at the spot; status and clear answer; outside the zone it says where to stand.
+
+## Patch 2907 — gun and guns, with !, / or . (QuakeC sh_chatcmd.qc)
+
+**Problem.** Lex: "allow gun/s command with a s or without in chat with all ! / . varients."
+
+**Change.** Both words are the same command, with each of the three signs.
+
+**Verified.** All of them, and both words in the console, open the weapon workshop.
+
+## Patch 2906 — Completing exec gives a name that runs (engine cmd.c)
+
+**Problem.** Tab after `exec bin` gave `cfg/cfg/binds.cfg`, which could not be run: the file search already returns the folder, and the completion put it on again.
+
+**Change.** The name goes in as found.
+
+**Verified.** A real Tab key in the console: `exec bin`, `exec cfg/bin`, `exec test/p9` and `exec cfg/test/p9` each complete to a name that runs.
+
 ## Patch 2887 — Vulkan's sun shadows stay together while you move (engine vk_backend.c)
 
 **Problem.** Lex, on bhop_canals: "the shadows atlas was misaligned, they moved out of order of each other and made massive cuts in the shadow". Since P2502 Vulkan keeps the map's own shadows between frames and slides them as you move, along one of the two axes the wrong way: each cascade was off by twice the distance since it was last drawn, each by its own. Standing still, or just drawn, it was right, and P2502 was only checked in stills.

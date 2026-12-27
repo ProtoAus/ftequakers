@@ -127,6 +127,7 @@ typedef struct
 	unsigned		launcherstale;	//bit 0: WOS-Launcher on disk differs, bit 1: the pre-P1209 ftesurf-launcher
 	qboolean		launcherfloor;	//the feed passed the installed release's version floor (review: no-state and
 									//verify-only checks never refresh, so a replayed older feed cannot roll it back)
+	qboolean		peek;			//P2917: only "is there a newer release" (QKU_Work_Check)
 } qku_plan_t;
 
 static struct
@@ -1240,6 +1241,7 @@ struct qku_checkargs_s
 	unsigned int seq;
 	qboolean force;			//skip the version fast-path
 	qboolean verifyonly;	//hash every file on disk and only report
+	qboolean peek;			//P2917: is there a newer release? Nothing on disk but the ledger is read
 };
 
 static void QKU_Main_AdoptPlan(int iarg, void *data);
@@ -1307,6 +1309,7 @@ static void QKU_Work_Check(void *ctx, void *data, size_t a, size_t b)
 
 	(void)ctx; (void)a; (void)b;
 	plan->seq = args->seq;
+	plan->peek = args->peek;
 	plan->verdict = QKUS_ERROR;
 	memset(&st, 0, sizeof(st));
 
@@ -1388,6 +1391,17 @@ static void QKU_Work_Check(void *ctx, void *data, size_t a, size_t b)
 
 	if (qku_ftesurf && *st.version && QKU_FSVersionOlder(plan->version, st.version))
 	{ Q_strncpyz(plan->reason, "refusing an older signed release", sizeof(plan->reason)); goto done; }
+	if (args->peek)
+	{	//P2917: during play. A full check hashes every managed file, and nothing is installed in a game anyway:
+		//the restart goes through the launcher, which does its own full check.
+		plan->verdict = QKUS_UPTODATE;
+		if (*st.version && QKU_FSVersionOlder(st.version, plan->version))
+		{
+			Q_snprintfz(plan->reason, sizeof(plan->reason), "World of Surf %s is out", plan->version);
+			plan->verdict = QKUS_LAUNCHER;
+		}
+		goto done;
+	}
 	plan->launcherfloor = qku_ftesurf && *st.version && !args->verifyonly;
 	if (!qku_ftesurf && !args->force && !args->verifyonly && *st.version && !strcmp(st.version, plan->version))
 	{	//the O(1) fast path, and the case that runs 99% of the time
@@ -1587,6 +1601,7 @@ struct qku_fetchresult_s
 	unsigned int	seq;
 	qboolean		force;
 	qboolean		verifyonly;
+	qboolean		peek;
 	unsigned int	replycode;
 	unsigned int	gotsize;		//what the transfer produced, for diagnosing a "200 but nothing"
 	int				readsize;
@@ -1607,6 +1622,14 @@ static void QKU_Main_ManifestGot(int iarg, void *data)
 		return;
 	}
 
+	if (!r->text && r->peek)
+	{	//asked during play: nobody is waiting for the answer, and it is asked again
+		Con_DPrintf("update: no answer about a newer release (http %u)\n", r->replycode);
+		QKU_SetState(QKUS_IDLE);
+		Z_Free(r);
+		return;
+	}
+
 	if (!r->text)
 	{
 		QKU_Fail(QKUS_ERROR, "manifest fetch failed (http %u, %u bytes, read %i)",
@@ -1620,6 +1643,7 @@ static void QKU_Main_ManifestGot(int iarg, void *data)
 	args->seq = r->seq;
 	args->force = r->force;
 	args->verifyonly = r->verifyonly;
+	args->peek = r->peek;
 	Z_Free(r);
 
 	//JSON parse + 4,243-entry delta + a few file hashes: off the main thread so the menu does
@@ -1634,6 +1658,7 @@ static void QKU_ManifestNotify(struct dl_download *dl)
 	r->seq = dl->user_num;
 	r->force = (dl->user_sequence & 1) ? true : false;
 	r->verifyonly = (dl->user_sequence & 2) ? true : false;
+	r->peek = (dl->user_sequence & 4) ? true : false;
 	r->replycode = dl->replycode;
 
 	if (dl->file && dl->status != DL_FAILED)
@@ -1664,7 +1689,7 @@ static void QKU_ManifestNotify(struct dl_download *dl)
 	Cmd_AddTimer(0, QKU_Main_ManifestGot, 0, &r, sizeof(struct qku_fetchresult_s *));
 }
 
-static void QKU_BeginCheck(qboolean force, qboolean verifyonly)
+static void QKU_BeginCheck(qboolean force, qboolean verifyonly, qboolean peek)
 {
 	struct dl_download *dl;
 	const char *url = update_manifest_url.string;
@@ -1706,7 +1731,7 @@ static void QKU_BeginCheck(qboolean force, qboolean verifyonly)
 		return;
 	}
 	dl->user_num = qku.seq;
-	dl->user_sequence = (force?1:0) | (verifyonly?2:0);
+	dl->user_sequence = (force?1:0) | (verifyonly?2:0) | (peek?4:0);
 	dl->file = VFSPIPE_Open(1, false);
 	dl->isquery = true;			//keeps it out of the ingame download progress bar
 	dl->sizelimit = QKU_MAXMANIFEST;
@@ -1736,6 +1761,22 @@ static void QKU_Main_AdoptPlan(int iarg, void *data)
 	Q_strncpyz(qku.objectbase, plan->objectbase, sizeof(qku.objectbase));
 	if (*plan->version)
 		Cvar_ForceSet(&update_version, plan->version);
+
+	if (plan->peek)
+	{	//never an error, a download or a saved manifest: only "there is a newer one", or as before
+		if (plan->verdict == QKUS_LAUNCHER && *plan->version)
+			QKU_Fail(QKUS_LAUNCHER, "%s", plan->reason);
+		else
+		{
+			if (plan->verdict != QKUS_UPTODATE) Con_DPrintf("update: %s\n", plan->reason);
+			QKU_SetState(plan->verdict == QKUS_UPTODATE ? QKUS_UPTODATE : QKUS_IDLE);
+		}
+		QKU_FreePlanFiles(plan->files, plan->numfiles);
+		QKU_FreeStrings(plan->removed, plan->numremoved);
+		if (plan->envelope) Z_Free(plan->envelope);
+		Z_Free(plan);
+		return;
+	}
 
 	switch (plan->verdict)
 	{
@@ -3259,17 +3300,17 @@ static void QKU_Check_f(void)
 		if (!update_autocheck.ival || qku.autochecked)
 			return;
 		qku.autochecked = true;
-		QKU_BeginCheck(false, false);
+		QKU_BeginCheck(false, false, false);
 		return;
 	}
-	QKU_BeginCheck(!Q_strcasecmp(mode, "force"), false);
+	QKU_BeginCheck(!Q_strcasecmp(mode, "force"), false, !Q_strcasecmp(mode, "peek"));
 }
 
 static void QKU_Verify_f(void)
 {
 	if (qku_ftesurf && Cmd_IsInsecure() && !qku_menuaction) return;
 	Con_Printf("update: hashing the install against the manifest, this reads every file...\n");
-	QKU_BeginCheck(true, true);
+	QKU_BeginCheck(true, true, false);
 }
 
 static void QKU_Apply_f(void)
@@ -3361,13 +3402,47 @@ static void QKU_Permission(const char *v)
 static void QKU_Permission_f(void) { QKU_Permission(Cmd_Argv(1)); }
 
 // Fixed, local handoff: no URL/shell/arbitrary executable from the manifest or server.
-static void QKU_Restart_f(void)
+#ifdef HAVE_CLIENT
+//P2917: where the restarted game goes back to, as a word pair the launcher accepts (ftesurf_update.rs
+//game_args_allowed: at most 64 of [A-Za-z0-9_.:-], the first not punctuation). "" goes to the title.
+static qboolean QKU_ReturnWord(const char *s)
 {
+	size_t i;
+	for (i = 0; s[i]; i++)
+	{
+		if ((s[i] >= 'a' && s[i] <= 'z') || (s[i] >= 'A' && s[i] <= 'Z') || (s[i] >= '0' && s[i] <= '9') || s[i] == '_') continue;
+		if (i && strchr(".:-", s[i])) continue;
+		return false;
+	}
+	return i && i <= 64;
+}
+static const char *QKU_ReturnTo(char *value, size_t size)
+{
+	*value = 0;
+	if (cls.state != ca_active || cls.demoplayback) return "";
+#ifdef HAVE_SERVER
+	if (sv.state)
+	{
+		Q_strncpyz(value, svs.name, size);
+		return QKU_ReturnWord(value) ? "+map" : "";
+	}
+#endif
+	Q_strncpyz(value, cls.servername, size);
+	if (!QKU_ReturnWord(value)) NET_AdrToString(value, size, &cls.netchan.remote_address);
+	return QKU_ReturnWord(value) ? "+connect" : "";
+}
+#endif
+
+static void QKU_Restart(qboolean comeback)
+{
+	const char *verb = "";
+	char value[MAX_OSPATH];
 	char exe[MAX_OSPATH];
 	const char *launcher;
 	if ((Cmd_IsInsecure() && !qku_menuaction) || !qku_ftesurf || update_consent.ival != 1 || (qku.state != QKUS_RESTART && qku.state != QKUS_LAUNCHER)) return;
 #ifdef HAVE_CLIENT
-	if (cls.state != ca_disconnected) { QKU_Fail(qku.state, "Restart was not started: disconnect before restarting."); return; }
+	if (comeback) verb = QKU_ReturnTo(value, sizeof(value));
+	else if (cls.state != ca_disconnected) { QKU_Fail(qku.state, "Restart was not started: disconnect before restarting."); return; }
 #endif
 	launcher = QKU_LauncherName();	//FTESurf Patch 1209
 	if (!QKU_FSNoLinks(launcher) || !QKU_FSNoLinks(".ftesurf-updater/install.lock"))
@@ -3379,7 +3454,7 @@ static void QKU_Restart_f(void)
 		wchar_t wide[MAX_OSPATH*3];
 		STARTUPINFOW si = {0};
 		PROCESS_INFORMATION pi = {0};
-		Q_snprintfz(cmd, sizeof(cmd), "\"%s\" --dir \"%s.\" --wait-for-game --yes", exe, com_gamepath);
+		Q_snprintfz(cmd, sizeof(cmd), "\"%s\" --dir \"%s.\" --wait-for-game --yes%s%s%s", exe, com_gamepath, *verb?" -- ":"", verb, *verb?va(" %s", value):"");
 		if (!MultiByteToWideChar(CP_UTF8, 0, cmd, -1, wide, sizeof(wide)/sizeof(wide[0])))
 		{ QKU_Fail(qku.state, "Restart was not started: cannot encode the launcher path. Start the launcher manually."); return; }
 		si.cb = sizeof(si);
@@ -3402,7 +3477,7 @@ static void QKU_Restart_f(void)
 		{
 			close(fds[0]);
 			if (qku_fslock >= 0) close(qku_fslock);
-			execl(exe, exe, "--dir", com_gamepath, "--wait-for-game", "--yes", (char *)NULL);
+			execl(exe, exe, "--dir", com_gamepath, "--wait-for-game", "--yes", *verb?"--":(char *)NULL, verb, value, (char *)NULL);
 			err = 1;
 			do { result = write(fds[1], &err, sizeof(err)); } while (result < 0 && errno == EINTR);
 			_exit(result == sizeof(err) ? 127 : 126);
@@ -3418,23 +3493,27 @@ static void QKU_Restart_f(void)
 #endif
 	qku.error[0] = 0;
 	Cvar_ForceSet(&update_error, "");
+	if (*verb) Con_Printf("update: restarting to install, then %s %s\n", verb+1, value);
 	Cbuf_AddText("quit\n", RESTRICT_LOCAL);
 }
+static void QKU_Restart_f(void) { QKU_Restart(!Q_strcasecmp(Cmd_Argv(1), "comeback")); }
 
 // Invoked ONLY by the menu VM's native builtin, never the command dispatcher or CSQC.
 int QKU_MenuAction(int action)
 {
-	if (!qku_ftesurf || action < 0 || action > 6) return false;
+	if (!qku_ftesurf || action < 0 || action > 8) return false;
 	qku_menuaction = true;
 	switch (action)
 	{
-	case 0: if (!qku.autochecked && update_autocheck.ival) { qku.autochecked = true; QKU_BeginCheck(false, false); } break;
-	case 1: QKU_BeginCheck(true, false); break;
+	case 0: if (!qku.autochecked && update_autocheck.ival) { qku.autochecked = true; QKU_BeginCheck(false, false, false); } break;
+	case 1: QKU_BeginCheck(true, false, false); break;
 	case 2: QKU_Apply_f(); break;
 	case 3: QKU_Cancel_f(); break;
 	case 4: QKU_Permission("1"); break;
 	case 5: QKU_Permission("0"); break;
-	case 6: QKU_Restart_f(); break;
+	case 6: QKU_Restart(false); break;
+	case 7: QKU_Restart(true); break;	//P2917: also while connected, and back to the same server or map
+	case 8: QKU_BeginCheck(false, false, true); break;
 	}
 	qku_menuaction = false;
 	return true;
@@ -3502,9 +3581,9 @@ void QKU_Init(void)
 
 	//"update_info", not "update_status": a command and a cvar of the same name collide in
 	//Cmd_ExecuteString, and the cvar would win.
-	Cmd_AddCommandD("update_check",		QKU_Check_f,	"Check for a content update. \"force\" skips the version fast-path; \"auto\" is the once-per-run menu check and obeys update_autocheck.");
+	Cmd_AddCommandD("update_check",		QKU_Check_f,	"Check for a content update. \"force\" skips the version fast-path; \"auto\" is the once-per-run menu check and obeys update_autocheck; \"peek\" only asks whether there is a newer release.");
 	Cmd_AddCommandD("update_apply",		QKU_Apply_f,	"Download and install the pending update.");
-	Cmd_AddCommandD("update_restart", QKU_Restart_f, "Restart FTESurf through its local launcher to finish or install a complete update.");
+	Cmd_AddCommandD("update_restart", QKU_Restart_f, "Restart FTESurf through its local launcher to finish or install a complete update. \"comeback\" also works in a game, and returns to it.");
 	Cmd_AddCommandD("update_permission", QKU_Permission_f, "0 disables, 1 enables automatic updates in the game and launcher. No request occurs before consent.");
 	Cmd_AddCommandD("update_cancel",	QKU_Cancel_f,	"Abandon the pending check or download.");
 	Cmd_AddCommandD("update_info",		QKU_Info_f,		"Print what the updater currently knows.");

@@ -6410,3 +6410,43 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "#endif\n"
 },
 #endif
+#ifdef GLQUAKE
+{QR_OPENGL, 110, "vmt/spritecard",
+"!!ver 110\n"
+"!!samps img=0\n"
+//Source's SpriteCard with $addself (FTESurf Patch 2912): the texture premultiplied by its alpha and the
+//particle's, times $overbrightfactor, then added to itself (spritecard_ps2x's ADDSELF), drawn ONE /
+//ONE_MINUS_SRC_ALPHA with no fog. Source sums that in linear light; this writes the sum's own encoding and
+//the destination factor that is exact on black and on a 0.6 grey, as ftesurf_flame does (cl_emit.qc).
+"#ifndef OB\n"
+"#define OB 1.0\n"
+"#endif\n"
+"#ifndef ADDSELF\n"
+"#define ADDSELF 1.0\n"
+"#endif\n"
+"varying vec2 tc;\n"
+"varying vec4 vc;\n"
+"#ifdef VERTEX_SHADER\n"
+"attribute vec2 v_texcoord;\n"
+"attribute vec4 v_colour;\n"
+"void main()\n"
+"{\n"
+"tc = v_texcoord;\n"
+"vc = v_colour;\n"
+"gl_Position = ftetransform();\n"
+"}\n"
+"#endif\n"
+"#ifdef FRAGMENT_SHADER\n"
+"void main()\n"
+"{\n"
+"vec4 t = texture2D(s_img, tc);\n"
+"float a = clamp(vc.a, 0.0, 1.0);\n"
+"float pa = t.a * a;\n"
+"vec3 c = pow(clamp(t.rgb * vc.rgb, 0.0, 1.0), vec3(2.2)) * (float(OB) * pa * (1.0 + float(OB) * float(ADDSELF) * a));\n"
+"float m = dot(c, vec3(0.3, 0.59, 0.11));\n"
+"float k = (pow(0.325 * (1.0 - pa) + m, 0.4545) - pow(m, 0.4545)) / 0.6;\n"
+"gl_FragColor = vec4(pow(c, vec3(0.4545)), 1.0 - k);\n"
+"}\n"
+"#endif\n"
+},
+#endif

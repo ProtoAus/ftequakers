@@ -1450,39 +1450,10 @@ static int QDECL CompleteExecList (const char *name, qofs_t flags, time_t mtime,
 	return true;
 }
 /*
-  FTESurf Patch 330: the completion half of bare-name exec.  COM_EnumerateFiles
-  hands the callback the BASE name inside the pattern's directory, so each
-  subdirectory the exec fallback searches gets a callback that puts its own
-  directory back on the front -- the console then populates with a path that
-  works whether or not the fallback is what resolves it.  A partial that
-  already carries a directory ("cfg/test/p32") is served by the root
-  enumeration below, whose pattern is a path; the prefixed enumerations simply
-  match nothing for it.
+  FTESurf Patch 330: the completion half of bare-name exec: the directories the exec fallback searches are
+  listed too.  P2906: COM_EnumerateFiles hands the callback the path from the gamedir, "cfg/binds.cfg", so the
+  name goes to the console as it came.  The directory was put on the front a second time, "cfg/cfg/binds.cfg".
 */
-static int QDECL CompleteExecListCfg (const char *name, qofs_t flags, time_t mtime, void *parm, searchpathfuncs_t *spath)
-{
-	struct xcommandargcompletioncb_s *ctx = parm;
-	ctx->cb(va("cfg/%s", name), NULL, NULL, ctx);
-	return true;
-}
-static int QDECL CompleteExecListCfgTest (const char *name, qofs_t flags, time_t mtime, void *parm, searchpathfuncs_t *spath)
-{
-	struct xcommandargcompletioncb_s *ctx = parm;
-	ctx->cb(va("cfg/test/%s", name), NULL, NULL, ctx);
-	return true;
-}
-static int QDECL CompleteExecListCfgMaps (const char *name, qofs_t flags, time_t mtime, void *parm, searchpathfuncs_t *spath)
-{
-	struct xcommandargcompletioncb_s *ctx = parm;
-	ctx->cb(va("cfg/maps/%s", name), NULL, NULL, ctx);
-	return true;
-}
-static int QDECL CompleteExecListCfgLobby (const char *name, qofs_t flags, time_t mtime, void *parm, searchpathfuncs_t *spath)
-{
-	struct xcommandargcompletioncb_s *ctx = parm;
-	ctx->cb(va("cfg/lobby/%s", name), NULL, NULL, ctx);
-	return true;
-}
 static void Cmd_Exec_c(int argn, const char *partial, struct xcommandargcompletioncb_s *ctx)
 {
 	if (argn == 1)
@@ -1490,10 +1461,10 @@ static void Cmd_Exec_c(int argn, const char *partial, struct xcommandargcompleti
 		COM_EnumerateFiles(va("configs/%s*.cfg", partial), CompleteExecList, ctx);
 		COM_EnumerateFiles(va("%s*.cfg", partial), CompleteExecList, ctx);
 		COM_EnumerateFiles(va("%s*.rc", partial), CompleteExecList, ctx);
-		COM_EnumerateFiles(va("cfg/%s*.cfg", partial), CompleteExecListCfg, ctx);
-		COM_EnumerateFiles(va("cfg/test/%s*.cfg", partial), CompleteExecListCfgTest, ctx);
-		COM_EnumerateFiles(va("cfg/maps/%s*.cfg", partial), CompleteExecListCfgMaps, ctx);
-		COM_EnumerateFiles(va("cfg/lobby/%s*.cfg", partial), CompleteExecListCfgLobby, ctx);
+		COM_EnumerateFiles(va("cfg/%s*.cfg", partial), CompleteExecList, ctx);
+		COM_EnumerateFiles(va("cfg/test/%s*.cfg", partial), CompleteExecList, ctx);
+		COM_EnumerateFiles(va("cfg/maps/%s*.cfg", partial), CompleteExecList, ctx);
+		COM_EnumerateFiles(va("cfg/lobby/%s*.cfg", partial), CompleteExecList, ctx);
 	}
 }
 

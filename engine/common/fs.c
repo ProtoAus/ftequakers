@@ -11404,6 +11404,15 @@ static const char *FS_Addon_QuakeAssetName(const char *name)
 		{"sound/weapons/ax1.wav", "sound/wos_quake/axe.wav"},
 		{"sound/weapons/shotgn2.wav", "sound/wos_quake/shot.wav"},
 		{"sound/player/land.wav", "sound/wos_quake/step.wav"},
+		//FTESurf Patch 2914: his own voice (cl_quakeplayer.qc QP_Voice)
+		{"sound/player/plyrjmp8.wav", "sound/wos_quake/jump.wav"},
+		{"sound/player/pain1.wav", "sound/wos_quake/pain1.wav"},
+		{"sound/player/pain2.wav", "sound/wos_quake/pain2.wav"},
+		{"sound/player/pain3.wav", "sound/wos_quake/pain3.wav"},
+		{"sound/player/pain4.wav", "sound/wos_quake/pain4.wav"},
+		{"sound/player/pain5.wav", "sound/wos_quake/pain5.wav"},
+		{"sound/player/pain6.wav", "sound/wos_quake/pain6.wav"},
+		{"sound/player/axhit1.wav", "sound/wos_quake/axhit.wav"},
 	};
 	size_t i;
 	for (i = 0; i < countof(paths); i++)

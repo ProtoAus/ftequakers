@@ -133,6 +133,7 @@ void main ()
 		col.a = 1.0;	//alpha blending AND alpha testing usually looks stupid, plus it screws up our fog.
 	}
 
-	gl_FragColor = fog4(col);
+	// P2915: fog4 scales the colour by its alpha, and a blend then did it again: see-through models came out dark on foggy maps.
+	gl_FragColor = vec4(fog3(col.rgb), col.a);
 }
 #endif

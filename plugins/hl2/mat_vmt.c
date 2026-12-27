@@ -1371,6 +1371,7 @@ typedef struct
 	//same claim as silence, which the shader's own #ifndef default answers.
 	float envmapcontrast;
 	qboolean envmapcontrast_set;
+	float addself, overbright;	//FTESurf Patch 2912: SpriteCard's $addself and $overbrightfactor
 	float alphatestref;
 	float alphaval;		//FTESurf build 12: $alpha, 0 = not specified. The dither pass IS a pass, so a fractional one finally has somewhere to live.
 	float fogend;		//FTESurf build 12: $fogend, 0 = not specified. How far you can see INTO the water, which is the closest thing a Water VMT has to an opacity.
@@ -2810,6 +2811,10 @@ static char *VMT_ParseBlock(const char *fname, vmtstate_t *st, char *line)
 			*/
 			st->translucent = st->translucent_vmt = atoi(value) ? 1 : 0;
 		}
+		else if (!Q_strcasecmp(key, "$addself"))
+			st->addself = atof(value);		//FTESurf Patch 2912
+		else if (!Q_strcasecmp(key, "$overbrightfactor"))
+			st->overbright = atof(value);
 		else if (!Q_strcasecmp(key, "$additive"))
 		{
 			if (atoi(value))
@@ -4760,6 +4765,7 @@ static void Shader_GenerateFromVMT(parsestate_t *ps, vmtstate_t *st, const char 
 	}
 	else if (!Q_strcasecmp(st->type, "SpriteCard"))
 	{
+		qboolean addself;
 		/*
 		FTESurf: SpriteCard -- Source's PARTICLE shader, and the reason
 		surf_tensor2's portal particles were white.
@@ -4797,16 +4803,24 @@ static void Shader_GenerateFromVMT(parsestate_t *ps, vmtstate_t *st, const char 
 		(p_script.c:777) and a particle that writes depth punches a hole in
 		everything drawn after it.
 		*/
+		//FTESurf Patch 2912: with $addself Source multiplies by $overbrightfactor and adds the picture to itself,
+		//premultiplied (vmt/spritecard); a plain blend drew every Source flame as thin smoke. No $mod2x: another blend.
+		addself = st->addself > 0 && !st->additive && !st->mod2x;
+		if (addself)
+			Q_strlcatfz(script, &offset, sizeof(script), "\tprogram \"vmt/spritecard#OB=%g#ADDSELF=%g\"\n",
+						st->overbright > 0 ? st->overbright : 1, st->addself);
 		Q_strlcatfz(script, &offset, sizeof(script), "{\n");
 		Q_strlcatfz(script, &offset, sizeof(script),	"\tmap \"%s\"\n", VMT_BaseImage(st));
-		if (st->vertexcolor || !*st->color)
+		if (st->vertexcolor || addself || !*st->color)
 			Q_strlcatfz(script, &offset, sizeof(script),	"\trgbGen vertex\n");
-		if (st->vertexalpha || st->translucent || st->additive)
+		if (st->vertexalpha || addself || st->translucent || st->additive)
 			Q_strlcatfz(script, &offset, sizeof(script),	"\talphaGen vertex\n");
 		//Source's own order: additive wins, then translucency.  A SpriteCard
 		//with neither is still a particle, so it keeps an alpha blend rather
 		//than becoming an opaque quad.
-		if (st->additive)
+		if (addself)
+			Q_strlcatfz(script, &offset, sizeof(script),	"\tblendFunc gl_one gl_one_minus_src_alpha\n");
+		else if (st->additive)
 			Q_strlcatfz(script, &offset, sizeof(script),	"\tblendFunc add\n");
 		else
 			Q_strlcatfz(script, &offset, sizeof(script),	"\tblendFunc blend\n");
