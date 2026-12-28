@@ -10223,7 +10223,7 @@ void VKBE_RT_Begin(struct vk_rendertarg *targ)
 		inh.occlusionQueryEnable = VK_FALSE;
 		inh.queryFlags = 0;
 		inh.pipelineStatistics = 0;
-		vkBeginCommandBuffer(targ->cbuf, &begininf);
+		VkAssert(vkBeginCommandBuffer(targ->cbuf, &begininf));
 		VKBE_ResetPushState();
 	}
 #endif
@@ -10360,7 +10360,7 @@ void VKBE_RT_End(struct vk_rendertarg *targ)
 		vk.frame->profilescenerecorded = true;
 		vk.frame->profiletarget = NULL;
 	}
-	vkEndCommandBuffer(targ->cbuf);
+	VkAssert(vkEndCommandBuffer(targ->cbuf));
 
 	VK_Submit_Work(targ->cbuf, VK_NULL_HANDLE, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_NULL_HANDLE, VK_NULL_HANDLE, NULL, NULL);
 	
@@ -11720,13 +11720,13 @@ static void VKBE_SplitView(void)
 	VkMemoryBarrier resume = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
 
 	vkCmdEndRenderPass(targ->cbuf);
-	vkEndCommandBuffer(targ->cbuf);
+	VkAssert(vkEndCommandBuffer(targ->cbuf));
 	VKBE_FlushDynamicBuffers();
 	VK_Submit_Work(targ->cbuf, VK_NULL_HANDLE, 0, VK_NULL_HANDLE, VK_NULL_HANDLE, NULL, NULL);
 
 	targ->cbuf = VK_AllocFrameCBuf();
 	begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-	vkBeginCommandBuffer(targ->cbuf, &begin);
+	VkAssert(vkBeginCommandBuffer(targ->cbuf, &begin));
 	VKBE_ResetPushState();
 	VKBE_ForgetBound();
 	resume.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
@@ -14569,7 +14569,7 @@ static qboolean VKBE_RecordSourceSun(batch_t **worldbatches, batch_t *props, bat
 		begincmd.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
 		pass_target.rpassflags = target->rpassflags;
 		pass_target.cbuf = cmd = VK_AllocFrameCBuf();
-		vkBeginCommandBuffer(cmd, &begincmd);
+		VkAssert(vkBeginCommandBuffer(cmd, &begincmd));
 		vk.rendertarg = &pass_target;
 		VKBE_ForgetBound();
 		VKBE_ResetPushState();
@@ -14832,7 +14832,7 @@ static qboolean VKBE_RecordSourceSun(batch_t **worldbatches, batch_t *props, bat
 	currententity = builderentity;
 	VKBE_ForgetBound();
 	VKBE_ResetPushState();
-	vkEndCommandBuffer(cmd);
+	VkAssert(vkEndCommandBuffer(cmd));
 	if (!unused)
 	{
 		VKBE_FlushDynamicBuffers();

@@ -223,9 +223,10 @@
 #ifdef _DEBUG
 #define VkAssert(f) do {VkResult err = f; if (err) Sys_Error("%s == %s", #f, VK_VKErrorToString(err)); } while(0)
 #define VkWarnAssert(f) do {VkResult err = f; if (err) Con_Printf("%s == %s\n", #f, VK_VKErrorToString(err)); } while(0)
-#else
-#define VkAssert(f) f
-#define VkWarnAssert(f) f
+#else	//FTESurf Patch 2994: these threw the result away
+void VK_CallFailed(const char *call, VkResult err);
+#define VkAssert(f) do {VkResult vkcallerr = f; if (vkcallerr < 0) VK_CallFailed(#f, vkcallerr);} while(0)
+#define VkWarnAssert(f) do {VkResult vkcallerr = f; if (vkcallerr) VK_CallFailed(#f, vkcallerr);} while(0)
 #endif
 
 typedef struct

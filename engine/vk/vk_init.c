@@ -409,16 +409,16 @@ char *VK_VKErrorToString(VkResult err)
 	case VK_ERROR_INVALID_EXTERNAL_HANDLE_KHR:	return "VK_ERROR_INVALID_EXTERNAL_HANDLE_KHR";
 
 #ifdef VK_EXT_image_drm_format_modifier
-    case VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT:		return "VK_ERROR_OUT_OF_POOL_MEMORY_KHR";
+    case VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT:		return "VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT";
 #endif
 #ifdef VK_EXT_descriptor_indexing
-    case VK_ERROR_FRAGMENTATION_EXT:			return "VK_ERROR_OUT_OF_POOL_MEMORY_KHR";
+    case VK_ERROR_FRAGMENTATION_EXT:			return "VK_ERROR_FRAGMENTATION_EXT";
 #endif
 #ifdef VK_EXT_global_priority
-    case VK_ERROR_NOT_PERMITTED_EXT:			return "VK_ERROR_OUT_OF_POOL_MEMORY_KHR";
+    case VK_ERROR_NOT_PERMITTED_EXT:			return "VK_ERROR_NOT_PERMITTED_EXT";
 #endif
 #ifdef VK_EXT_buffer_device_address
-    case VK_ERROR_INVALID_DEVICE_ADDRESS_EXT:	return "VK_ERROR_OUT_OF_POOL_MEMORY_KHR";
+    case VK_ERROR_INVALID_DEVICE_ADDRESS_EXT:	return "VK_ERROR_INVALID_DEVICE_ADDRESS_EXT";
 #endif
 
 	//irrelevant parts of the enum
@@ -670,6 +670,32 @@ void VK_DeviceLost(const char *what, VkResult err)
 	vk.devicelost = true;
 	vk.neednewswapchain = true;
 }
+
+#ifndef _DEBUG
+/*FTESurf Patch 2994: a driver call failed that nothing handles. The released game did not say so anywhere: a picture stayed
+  black, or it crashed later somewhere else. Once for each place in the code, as some of them run every frame. Any thread.*/
+void VK_CallFailed(const char *call, VkResult err)
+{
+	static const char *volatile said[64];
+	size_t i;
+	if (err == VK_ERROR_DEVICE_LOST)
+	{
+		VK_DeviceLost(call, err);
+		return;
+	}
+	for (i = 0; i < countof(said); i++)
+	{
+		if (said[i] == call)
+			return;
+		if (!said[i])
+		{
+			said[i] = call;
+			Con_Printf(CON_WARNING "Vulkan: %s: %s\n", VK_VKErrorToString(err), call);
+			return;
+		}
+	}
+}
+#endif
 
 static qboolean vk_fencesidle;	//FTESurf Patch 2841: the card is idle: a fence that has not passed was never submitted
 static qboolean vk_shotdraining;	//FTESurf Patch 2516: the renderer is going (VK_R_DeInit, VK_Shutdown): a screenshot is written inline, not on a loader
@@ -1097,7 +1123,8 @@ static qboolean VK_CreateSwapChain(void)
 				priority = (vk.vsync?2:0) + 1;
 				break;
 			case VK_PRESENT_MODE_FIFO_RELAXED_KHR:
-				priority = (vk.vsync?2:0) + 2;	//strict vsync results in weird juddering if rtlights etc caues framerates to drop below the refreshrate. and nvidia just suck with vsync, so I'm not taking any chances.
+				//FTESurf Patch 2993: this one tears whenever a frame is late, and was taken for any vsync. Now as OpenGL: only for vid_vsync -1.
+				priority = (vid_vsync.ival < 0) ? 4 : 2;	//strict vsync results in weird juddering if rtlights etc caues framerates to drop below the refreshrate. and nvidia just suck with vsync, so I'm not taking any chances.
 				break;
 			}
 			if (priority > curpri)
@@ -2674,7 +2701,7 @@ void *VK_FencedBegin(void (*passed)(void *work), size_t worksize)
 	DebugSetName(VK_OBJECT_TYPE_COMMAND_BUFFER, (uint64_t)w->cbuf, "VK_FencedBegin");
 	cmdinf.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
 	cmdinf.pInheritanceInfo = &cmdinh;
-	vkBeginCommandBuffer(w->cbuf, &cmdinf);
+	VkAssert(vkBeginCommandBuffer(w->cbuf, &cmdinf));
 
 	w->Passed = passed;
 	w->next = NULL;
@@ -2688,7 +2715,7 @@ void VK_FencedSubmit(void *work)
 	struct vk_fencework *w = work;
 
 	if (w->cbuf)
-		vkEndCommandBuffer(w->cbuf);
+		VkAssert(vkEndCommandBuffer(w->cbuf));
 
 	//check if we can release anything yet.
 	VK_FencedCheck();
@@ -2730,7 +2757,7 @@ void VK_FencedSync(void *work)
 #endif
 
 	//fixme: waiting for the fence while it may still be getting created by the worker is unsafe.
-	vkWaitForFences(vk.device, 1, &w->fence, VK_FALSE, UINT64_MAX);
+	VkAssert(vkWaitForFences(vk.device, 1, &w->fence, VK_FALSE, UINT64_MAX));
 }
 
 //called to schedule the release of a resource that may be referenced by an active command buffer.
@@ -6848,7 +6875,7 @@ qboolean VK_SCR_GrabBackBuffer(void)
 		inh.occlusionQueryEnable = VK_FALSE;
 		inh.queryFlags = 0;
 		inh.pipelineStatistics = 0;
-		vkBeginCommandBuffer(vk.rendertarg->cbuf, &begininf);
+		VkAssert(vkBeginCommandBuffer(vk.rendertarg->cbuf, &begininf));
 		VKBE_ResetPushState();
 	}
 
@@ -7273,7 +7300,7 @@ qboolean	VK_SCR_UpdateScreen			(void)
 	if (vk.frame->profileactive)
 		vkCmdWriteTimestamp(vk.rendertarg->cbuf, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, vk.frame->profilepool, 1);
 	phbehind = VK_PipelineHud_FrameEnd();	//FTESurf Patch 2204
-	vkEndCommandBuffer(vk.rendertarg->cbuf);
+	VkAssert(vkEndCommandBuffer(vk.rendertarg->cbuf));
 
 	VKBE_FlushDynamicBuffers();
 
@@ -7758,7 +7785,10 @@ void VK_DoPresent(struct vkframe *theframe)
 					vk.acquireowed = true;
 				// A real last-image miss needs recovery. A poll losing a race
 				// with the consumer does not: that frame still owes us a present.
-				if (theframe->refill ? !vk.acquirecredits : vk.acquirelast == VK_AcquireRead(&vk.acquirenext))
+				// FTESurf Patch 2995: P2611 did this for NVIDIA on Wayland only. Elsewhere the ring was read again here, so an image the
+				// main thread took during the poll counted as the last one, and the whole swapchain was made anew. A poll (no timeout) is
+				// made only with an image left in the ring, so there it is never needed.
+				if (theframe->refill ? !vk.acquirecredits : timeout != 0)
 					vk.neednewswapchain = true;
 				break;
 
