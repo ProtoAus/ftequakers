@@ -1,5 +1,37 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2949 — An empty sun shadow map is not drawn (engine vk_backend.c)
+
+**Problem.** A map with sun shadows cleared its 4096x4096 shadow map every frame, and sent it to the card in a command buffer of its own, also where nothing in view cast a shadow. No receiver reads it then.
+
+**Change.** The commands are thrown away when no cell was drawn and no kept world map used or redrawn. The first map is always sent, because a receiver binds it whatever is in it. `vk_source_sun_skipempty 0` is the old way.
+
+**Verified.** With the clock stopped, pictures with and without are the same on 8 maps. A replay's player whose shadow is switched off leaves no trace, five views in which it shows. Card time: 0.017 ms a frame where nothing casts (surf_whiteout, surf_rookie, surf_boreas_css), nothing where something does. Standing in the sun your own body casts, so there it saves nothing.
+
+## Patch 2948 — Glass between see-through models copies only its part (client r_blendtree.h)
+
+**Problem.** A pane that bends the view needs a copy of what is behind it, for which the renderer ends the pass, resolves and starts again. The order (P2856) knows where map faces are, but called every model "anywhere on screen", so one vine between two waterfalls made that the whole screen.
+
+**Change.** A rigid model with one surface gets the rectangle round its real vertices (`R_AliasScreenRect`, P2765). Skinned, morphing, deformed and mirrored models and those that reach the eye still count as everywhere. Panes with only such models between them can share a copy too. `r_blendtree_models 0` is the old way. Both renderers read the same order.
+
+**Verified.** surf_olivia: 0.77 to 0.20 ms of card time for the restarts (six of eight were the whole screen), surf_boreas_css 0.29 to 0.24. Pictures with the clock stopped are the same with it on and off, 12 maps on Vulkan and 3 on OpenGL. OpenGL is not faster for it. On this PC surf_olivia waits for the processor, so its frame gains little.
+
+## Patch 2947 — Sun shadow filter reads four texels at a time (shaders source_propsun.h)
+
+**Problem.** The 3x3 filter over the sun shadow map took 16 single texel reads a pixel, and faces the baked sun does not reach took them as well, to multiply the result by nothing.
+
+**Change.** `textureGather` reads the same texels four at a time and compares them before they are filtered, with the same weights. A face without baked sun returns first. `r_vmtvulkan.h` is built again for the six `_propsun` programs.
+
+**Verified.** Card time of the scene pass on bhop_canals: 0.98 to 0.62, 0.53 to 0.47 and 0.50 to 0.45 ms; the frame there waits for the processor. Old, new and old build on three maps: the new one differs from the old no more than the old from itself, but for 0.02% of the pixels in one view of ahop_coast.
+
+## Patch 2946 — The scene in 10-bit colour on maps without HDR light (engine vk_init.c, vk_backend.c)
+
+**Problem.** The 3D view is drawn in 16-bit floats, 8 bytes a sample and four samples a pixel, on every map. The floats are for light above full white, which a map without HDR light has no use for.
+
+**Change.** `vk_scene_10bit` 1 (default) draws those maps in `A2B10G10R10_UNORM`. A brightness setting that darkens or lifts the dark a lot, the old bloom, TAA, DLSS, FSR 3 and 4, `r_hdr_framebuffer` and linear light keep floats. 2 takes maps with HDR light too, 0 none. A new pass flag, `RP_RGB10`, goes with the scene through bloom, FSR 1 and the speed blur. Chosen once a map, because pipelines depend on it.
+
+**Verified.** RTX 2080 SUPER, 1920x1200, 4x, old and new in turn, P2946 to P2949 together: surf_whiteout 0.95 to 0.86 ms a frame, surf_boreas_css 1.12 to 1.07, surf_olivia 1.52 to 1.46, surf_rookie the same; card time 10 to 15% less on all four. Pictures differ by one step of 255. As many pipelines are built as before, none in play. With HDR light (2): surf_garden 1.33 to 1.15, surf_mesa 0.92 to 0.82, bhop_canals nothing, and one view of bhop_canals is a tenth brighter. Not run on AMD, Intel or Windows.
+
 ## Patch 2935 — Ray traced shadows build the map once (engine vk_backend.c, rq_rtlight)
 
 **Problem.** `r_shadow_raytrace` (off by default) built the whole map's ray tracing structure again every frame, in the screen's command buffer, which is submitted after the scene that asks it, and the barrier behind it did not name the fragment shader. Its built-in shader was also older than its source.

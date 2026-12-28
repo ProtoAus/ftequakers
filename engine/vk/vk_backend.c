@@ -28,6 +28,7 @@
 #define PERMUTATION_MATERIAL_LINES (1u<<21)	// `fte_wireframe` material: triangles as lines, depth test kept (GL Patch 780)
 #define PERMUTATION_SUN_DEPTH_CLAMP (1u<<22)
 #define PERMUTATION_BEM_R32F (1u<<23)	// FTESurf Patch 2489: RP_R32F render pass
+#define PERMUTATION_BEM_RGB10 (1u<<24)	// FTESurf Patch 2946: RP_RGB10 render pass
 
 #undef BE_Init
 #undef BE_SelectMode
@@ -909,6 +910,7 @@ static qboolean VKBE_SourceEffectEnabled(const cvar_t *mode)
 {
 	return mode->ival == -1 ? vk_source_effects_active.ival != 0 : mode->ival != 0;
 }
+cvar_t vk_source_sun_skipempty = CVARD("vk_source_sun_skipempty", "1", "A sun shadow map with nothing in it is not cleared. 0: cleared every frame.");	//FTESurf Patch 2949
 cvar_t vk_source_sun_flipcull = CVARD("vk_source_sun_flipcull", "0", "Compare OpenGL's flipped material face selection in the prototype Source prop shadow pass.");
 cvar_t vk_source_sun_animated = CVARFD("vk_source_sun_animated", "1", CVAR_NOTFROMSERVER, "Sun shadows from players (your own body too, with r_shadow_playershadows), animated props and other models, as OpenGL draws them. 0 static Source props only.");
 
@@ -2876,7 +2878,8 @@ static qboolean T_Gen_CurrentRender(qboolean screendepth)
 	colourlayout = resolved ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
 
 	vk_refract_world = NULL;
-	format = (targ->rpassflags & RP_FP16) ? VK_FORMAT_R16G16B16A16_SFLOAT : vk.backbufformat;
+	format = (targ->rpassflags & RP_FP16) ? VK_FORMAT_R16G16B16A16_SFLOAT :
+		(targ->rpassflags & RP_RGB10) ? VK_FORMAT_A2B10G10R10_UNORM_PACK32 : vk.backbufformat;
 	slot = VKBE_CurrentRenderSlot();
 	if (!*slot)
 		*slot = Image_CreateTexture(slot == &shaderstate.tex_directrender ? "***$currentrender_direct***" : "***$currentrender***",
@@ -3972,6 +3975,8 @@ static int BE_PipelineRenderPass(unsigned int permu)
 		i |= RP_MULTISAMPLE;
 	if (permu&PERMUTATION_BEM_FP16)
 		i |= RP_FP16;
+	if (permu&PERMUTATION_BEM_RGB10)
+		i |= RP_RGB10;
 	if (permu&PERMUTATION_BEM_VR)
 		i |= RP_VR;
 	if (permu&PERMUTATION_BEM_RGBA8)
@@ -4556,7 +4561,7 @@ static void VKBE_PipelineKey(unsigned int *flags, unsigned int *bits, unsigned i
 		permu |= PERMUTATION_MATERIAL_LINES;	// GL draws shadow-map casters filled, as here
 	if (shaderstate.shadowpass)
 	{
-		permu &= ~(PERMUTATION_BEM_MULTISAMPLE | PERMUTATION_BEM_FP16 | PERMUTATION_BEM_VR | PERMUTATION_BEM_RGBA8 | PERMUTATION_BEM_R32F);
+		permu &= ~(PERMUTATION_BEM_MULTISAMPLE | PERMUTATION_BEM_FP16 | PERMUTATION_BEM_RGB10 | PERMUTATION_BEM_VR | PERMUTATION_BEM_RGBA8 | PERMUTATION_BEM_R32F);
 		permu |= PERMUTATION_BEM_DEPTHONLY;
 	}
 	else if (shaderstate.mode == BEM_DEPTHONLY)
@@ -5891,9 +5896,9 @@ static void VKBE_WarmSpeedBlur(unsigned int target)
 	if (p)
 	{
 		if (r_taa.ival && sh_config.texfmt[PTI_RGBA16F])
-			target |= PERMUTATION_BEM_FP16;
+			target = (target & ~PERMUTATION_BEM_RGB10) | PERMUTATION_BEM_FP16;
 		VKBE_WarmSourcePipeline(p, SHADER_CULL_FRONT, SBITS_MISC_NODEPTHTEST | (r_halfrate.ival ? 0 : SBITS_MISC_FULLRATE),
-			0, target & PERMUTATION_BEM_FP16, false);
+			0, target & (PERMUTATION_BEM_FP16|PERMUTATION_BEM_RGB10), false);
 		Shader_ReleaseGeneric(p);
 	}
 }
@@ -6308,8 +6313,11 @@ void VKBE_SourceWorldMapActive(void)
 		extern cvar_t r_hdr_framebuffer;
 		gamma |= r_hdr_framebuffer.ival != 0;
 	}
-	if (VK_SourceSceneFloat(gamma))
-		target |= PERMUTATION_BEM_FP16;
+	switch (VK_SourceSceneFormat(gamma))
+	{
+	case RP_FP16:	target |= PERMUTATION_BEM_FP16;		break;
+	case RP_RGB10:	target |= PERMUTATION_BEM_RGB10;	break;	//FTESurf Patch 2946
+	}
 	if (vk.multisamplebits != VK_SAMPLE_COUNT_1_BIT)
 		target |= PERMUTATION_BEM_MULTISAMPLE;
 	flip = r_xflip.ival ? SHADER_CULL_FLIP : 0;
@@ -8073,6 +8081,8 @@ void VKBE_SelectMode(backendmode_t mode)
 		shaderstate.modepermutation |= PERMUTATION_BEM_MULTISAMPLE;
 	if (vk.rendertarg->rpassflags & RP_FP16)
 		shaderstate.modepermutation |= PERMUTATION_BEM_FP16;
+	if (vk.rendertarg->rpassflags & RP_RGB10)
+		shaderstate.modepermutation |= PERMUTATION_BEM_RGB10;
 	if (vk.rendertarg->rpassflags & RP_VR)
 		shaderstate.modepermutation |= PERMUTATION_BEM_VR;
 	if (vk.rendertarg->rpassflags & RP_RGBA8)
@@ -9551,6 +9561,7 @@ void VKBE_RT_Gen(struct vk_rendertarg *targ, vk_image_t *colour, uint32_t width,
 	const VkSampleCountFlagBits mscolour_samples = (targ->rpassflags & RP_MULTISAMPLE) ? vk.multisamplebits : 0;
 	const VkFormat colourformat = colour ? colour->vkformat :
 		(targ->rpassflags & RP_FP16) ? VK_FORMAT_R16G16B16A16_SFLOAT :
+		(targ->rpassflags & RP_RGB10) ? VK_FORMAT_A2B10G10R10_UNORM_PACK32 :
 		(targ->rpassflags & RP_RGBA8) ? VK_FORMAT_R8G8B8A8_UNORM : vk.backbufformat;
 
 	if (colour)
@@ -14030,6 +14041,7 @@ static qboolean VKBE_RecordSourceSun(batch_t **worldbatches, batch_t *props, bat
 	unsigned int keptuse = 0, keptredraws = 0;	// FTESurf Patch 2502
 	static unsigned int keptlog;
 	int keptoff[R_SUN_MAX_CASCADES][2];
+	qboolean unused, keptdrawn = false;	//FTESurf Patch 2949
 	//FTESurf Patch 2846: a portal's view and a second one get cascades round their own eye
 	const qboolean outer_view = !r_refdef.recurse && !VKBE_SecondSunView();
 	const int slot = vk.frame ? VKBE_SunSlot() : -1;	//FTESurf Patch 2934
@@ -14204,7 +14216,7 @@ static qboolean VKBE_RecordSourceSun(batch_t **worldbatches, batch_t *props, bat
 				{
 					if (redrawn)
 						continue;
-					redrawn = true;
+					redrawn = keptdrawn = true;
 					if (!VKBE_SunKeptDraw(k, cmd, origin, axes, toward, radius, halfdepth, side, margin, clampdepth))
 						continue;
 					keptoff[i][0] = keptoff[i][1] = margin;
@@ -14380,10 +14392,17 @@ static qboolean VKBE_RecordSourceSun(batch_t **worldbatches, batch_t *props, bat
 	}
 
 	vkCmdEndRenderPass(cmd);
-	set_image_layout(cmd, atlas->image.image, aspect, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-		VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, depthstages,
-		VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
-	atlas->image.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+	/*FTESurf Patch 2949: nothing cast a shadow, so no receiver looks at this map (every sun_rect stays 0): the card need not
+	  clear it. A receiver with the live sun still binds it, so it must have been readable once.*/
+	unused = !cells && !keptuse && !keptdrawn && !debug && vk_source_sun_skipempty.ival &&
+		(!uniform.props[3] || atlas->image.layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+	if (!unused)
+	{
+		set_image_layout(cmd, atlas->image.image, aspect, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+			VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, depthstages,
+			VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+		atlas->image.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+	}
 
 	memcpy(r_refdef.m_view, view, sizeof(view));
 	memcpy(r_refdef.m_projection_std, projection, sizeof(projection));
@@ -14406,8 +14425,11 @@ static qboolean VKBE_RecordSourceSun(batch_t **worldbatches, batch_t *props, bat
 	shaderstate.rc.activepipeline = VK_NULL_HANDLE;
 	VKBE_ResetPushState();
 	vkEndCommandBuffer(cmd);
-	VKBE_FlushDynamicBuffers();
-	VK_Submit_Work(cmd, VK_NULL_HANDLE, 0, VK_NULL_HANDLE, VK_NULL_HANDLE, NULL, NULL);
+	if (!unused)
+	{
+		VKBE_FlushDynamicBuffers();
+		VK_Submit_Work(cmd, VK_NULL_HANDLE, 0, VK_NULL_HANDLE, VK_NULL_HANDLE, NULL, NULL);
+	}
 	vk.rendertarg = target;
 
 	keptlog += keptredraws;	// P2502

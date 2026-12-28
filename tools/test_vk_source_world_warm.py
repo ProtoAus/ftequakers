@@ -211,7 +211,7 @@ static qboolean custom_projection(void)
     ''' + PROJECTION + r'''
     return true;
 }
-#define VK_SourceSceneFloat(gamma) (gamma)
+#define VK_SourceSceneFormat(gamma) ((gamma) ? RP_FP16 : 0)
 #define V_UseSceneGamma() false
 static unsigned creates, binds, private_caches;
 static jmp_buf fatal;

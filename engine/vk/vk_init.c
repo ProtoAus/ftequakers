@@ -42,6 +42,7 @@ static qboolean VKLW2_Start(void);
 #include "vk_lowlatency.inc"
 #include "vk_smoothmotion.inc"
 static cvar_t vk_motion_preview = CVARD("vk_motion_preview", "0", "Preview camera-only motion vectors in the Vulkan main view. Native scale and no MSAA. 2 also logs history resets. Does not enable DLSS.");
+static cvar_t vk_scene_10bit = CVARFD("vk_scene_10bit", "1", CVAR_ARCHIVE|CVAR_NOTFROMSERVER, "Draws the 3D view in 10-bit colour, which is faster. 0 off: 16-bit. 1 where it looks the same: maps without HDR light. 2 also with HDR light: the glow around bright light is weaker and auto-exposure settles at another brightness. Applies on the next map.");	//FTESurf Patch 2946
 /*FTESurf Patch 2169: the three Source paths GL always draws, on.  Off, a Source map with HDR lighting stayed at exposure 1
   where GL meters it (surf_dragonfall's floor 38 against GL's 51; 51 with this on; MSAA, bloom and r_dither each off still
   meter), and the eye in Source water saw clear water where GL draws the volume's fog and $underwateroverlay (surf_tensor2:
@@ -115,6 +116,7 @@ void VK_RegisterVulkanCvars(void)
 		Cvar_Register(&vk_opaquelist, VKRENDEREROPTIONS);
 		Cvar_Register(&vk_refract_swap, VKRENDEREROPTIONS);	//FTESurf Patch 2460
 		Cvar_Register(&vk_refract_rects, VKRENDEREROPTIONS);	//FTESurf Patch 2765
+		Cvar_Register(&vk_scene_10bit, VKRENDEREROPTIONS);	//FTESurf Patch 2946
 		Cvar_Register(&vk_source_world_warm, VKRENDEREROPTIONS);
 		Cvar_Register(&vk_source_world_warm_threads, VKRENDEREROPTIONS);
 		Cvar_Register(&vk_source_world_warm_late, VKRENDEREROPTIONS);	//FTESurf Patch 2479
@@ -168,7 +170,7 @@ void VK_RegisterVulkanCvars(void)
 #ifdef RTLIGHTS
 	Cvar_Register (&vk_source_sun_debug, VKRENDEREROPTIONS);
 	{
-		extern cvar_t vk_source_prop_shadows, vk_source_sun_flipcull, vk_source_live_sun, vk_source_sun_world_chunks, vk_source_sun_batch;
+		extern cvar_t vk_source_prop_shadows, vk_source_sun_flipcull, vk_source_sun_skipempty, vk_source_live_sun, vk_source_sun_world_chunks, vk_source_sun_batch;
 		extern cvar_t vk_source_sun_volume, vk_source_sun_animated, vk_source_sun_doorways;
 		Cvar_Register(&vk_source_sun_volume, VKRENDEREROPTIONS);
 		Cvar_Register(&vk_source_sun_batch, VKRENDEREROPTIONS);
@@ -177,6 +179,7 @@ void VK_RegisterVulkanCvars(void)
 		Cvar_Register(&vk_source_sun_doorways, VKRENDEREROPTIONS);
 		Cvar_Register(&vk_source_sun_world_chunks, VKRENDEREROPTIONS);
 		Cvar_Register(&vk_source_sun_flipcull, VKRENDEREROPTIONS);
+		Cvar_Register(&vk_source_sun_skipempty, VKRENDEREROPTIONS);	//FTESurf Patch 2949
 		Cvar_Register(&vk_source_sun_animated, VKRENDEREROPTIONS);
 	}
 #endif
@@ -288,11 +291,43 @@ VkRenderPass VK_GetRenderPass(int pass);
 static void VK_Shutdown_PostProc(void);
 static void VKAE_ReleaseBuffer(void);
 static void VKAE_Reset(void);
-static VkSampleCountFlags vk_float_scene_samples;
+static VkSampleCountFlags vk_float_scene_samples, vk_rgb10_scene_samples;
 
-qboolean VK_SourceSceneFloat(qboolean scene_gamma)
+/*FTESurf Patch 2946: the scene in 10 bits a colour instead of 16-bit floats, half the memory to read, write and resolve at
+  four samples a pixel. It holds nothing brighter than full white, so a map without HDR light, bloom or a brightness control
+  that darkens looks the same. HDR light does not: a sample is cut at white before the four are averaged, so the edges of a
+  bright sky are darker, and the auto-exposure, which counts bright pixels, settles elsewhere (bhop_canals: the picture up to
+  a tenth brighter). Hence vk_scene_10bit 2 for those. Chosen once a map: another format builds the world's pipelines again.*/
+static qboolean VK_SceneTenBit(void)
 {
-	return scene_gamma && sh_config.texfmt[PTI_RGBA16F] && (vk_float_scene_samples & vk.multisamplebits);
+	extern cvar_t r_hdr_framebuffer, r_postprocess, r_taa, r_upscale;
+	static quint64_t serial;
+	static int tested = -1;
+	static qboolean tenbit;
+	const float gamma = max(v_gamma.value, 0.01f), power = v_gammainverted.ival ? gamma : 1/gamma;
+	const float boost = max(v_contrastboost.value, 0.01f);
+	if (!(vk_rgb10_scene_samples & vk.multisamplebits) || !cl.worldmodel || cl.worldmodel->loadstate != MLS_LOADED ||
+		r_hdr_framebuffer.ival || (vid.flags & (VID_SRGBAWARE|VID_FP16)) ||	//asked for, or linear light, which needs finer steps in the dark
+		r_taa.ival || vk_dlss.ival || vk_dlss_nr.ival || r_upscale.ival >= 3)	//what keeps a history has floats
+		return false;
+	if (serial == r_map_serial && tested == vk_scene_10bit.ival)
+		return tenbit;
+	serial = r_map_serial;
+	tested = vk_scene_10bit.ival;
+	tenbit = tested > 0 && (tested >= 2 || !(cl.worldmodel->engineflags & (MDLF_SOURCEHASHDR|MDLF_SOURCEHDR))) &&
+		(!r_postprocess.ival || !R_CanBloom() || R_SourceBloom());	//the old bloom wants what is above white
+	if (tenbit && V_UseSceneGamma())	//darker again: the light above white would show. Much brighter: the steps would
+		tenbit = v_contrast.value >= 1 && v_brightness.value >= 0 &&
+			v_contrast.value * power * pow(boost / 255, power - 1) * boost <= 6;
+	return tenbit;
+}
+unsigned int VK_SourceSceneFormat(qboolean scene_gamma)
+{
+	if (!scene_gamma)
+		return 0;
+	if (VK_SceneTenBit())
+		return RP_RGB10;
+	return (sh_config.texfmt[PTI_RGBA16F] && (vk_float_scene_samples & vk.multisamplebits)) ? RP_FP16 : 0;
 }
 static qboolean vk_nvidia_wayland, vk_short_acquire_wait;
 		
@@ -1331,6 +1366,8 @@ havebackbuffers:;
 		VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
 		vk_float_scene_samples = vkGetPhysicalDeviceImageFormatProperties(vk.gpu, VK_FORMAT_R16G16B16A16_SFLOAT,
 			VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, usage, 0, &fp16) == VK_SUCCESS ? fp16.sampleCounts : 0;
+		vk_rgb10_scene_samples = vkGetPhysicalDeviceImageFormatProperties(vk.gpu, VK_FORMAT_A2B10G10R10_UNORM_PACK32,
+			VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, usage | VK_IMAGE_USAGE_TRANSFER_DST_BIT, 0, &fp16) == VK_SUCCESS ? fp16.sampleCounts : 0;	//Patch 2946
 	}
 
 	rpassflags = RP_PRESENTABLE;
@@ -4638,7 +4675,7 @@ static qboolean VKAE_Copy(struct vk_rendertarg *screen, struct vk_rendertarg *so
 	struct vkae_read read;
 	int r;
 
-	if ((source->rpassflags & (RP_FP16 | RP_VR)) || (screen->rpassflags & RP_PRESENTABLE) ||
+	if ((source->rpassflags & (RP_COLOURMASK | RP_VR)) || (screen->rpassflags & RP_PRESENTABLE) ||
 		(!onscreen && layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) ||
 		x < 0 || y < 0 || width < SOURCE_AE_COLS || height < SOURCE_AE_ROWS ||
 		x + width > source->width || y + height > source->height)
@@ -4709,7 +4746,7 @@ static struct vk_rendertarg *VK_PostProcessTarget(struct vk_rendertarg *source,
 		while (target == source);
 		// Like GL, keep HDR values through all intermediate post passes.
 		// In particular the following bloom filter must see highlights above 1.
-		target->rpassflags = source->rpassflags & RP_FP16;
+		target->rpassflags = source->rpassflags & RP_COLOURMASK;
 		VKBE_RT_Gen(target, NULL, rect->width, rect->height, false, RT_IMAGEFLAGS);
 	}
 	if (r_capturelog.ival && !r_refdef.recurse)
@@ -4727,7 +4764,7 @@ static struct vk_rendertarg *VK_BloomPass(struct vk_rendertarg *rt, struct vk_re
 		return rt;
 	if (*sampleexposure && r_autoexposure_prebloom.ival && rt != screen)
 	{
-		if (rt->rpassflags & RP_FP16)
+		if (rt->rpassflags & RP_COLOURMASK)
 		{
 			// Use a display-format preview only for the 8-bit exposure sampler.
 			shader_t *preview = R_RegisterShader("fte_ae_preview", 0,
@@ -4808,7 +4845,7 @@ static struct vk_rendertarg *VK_FSR_Pass(struct vk_rendertarg *source, struct vk
 		Con_Printf("[capture] VK fsr %ux%u -> %ix%i%s\n", source->width, source->height, rect->width, rect->height,
 			sharpen ? (final ? " rcas-final" : " rcas") : "");
 
-	up->rpassflags = source->rpassflags & RP_FP16;	//the scene's precision, without its multisampling
+	up->rpassflags = source->rpassflags & RP_COLOURMASK;	//the scene's precision, without its multisampling
 	VKBE_RT_Gen(up, NULL, rect->width, rect->height, false, RT_IMAGEFLAGS);
 	vk.sourcecolour = &source->q_colour;
 	VKBE_RT_Begin(up);
@@ -5473,8 +5510,7 @@ static void VK_R_RenderView_Window(void)
 		rt->rpassflags = 0;
 		if (vk.multisamplebits!=VK_SAMPLE_COUNT_1_BIT)
 			rt->rpassflags |= RP_MULTISAMPLE;
-		if (VK_SourceSceneFloat(!!(r_refdef.flags & RDF_SCENEGAMMA) || hdrview))
-			rt->rpassflags |= RP_FP16;
+		rt->rpassflags |= VK_SourceSceneFormat(!!(r_refdef.flags & RDF_SCENEGAMMA) || hdrview);
 		VKBE_RT_Gen(rt, NULL, r_refdef.pxrect.width, r_refdef.pxrect.height, false, (r_renderscale.value < 0)?RT_IMAGEFLAGS-IF_LINEAR+IF_NEAREST:RT_IMAGEFLAGS);
 	}
 	else
@@ -5483,7 +5519,7 @@ static void VK_R_RenderView_Window(void)
 		extern cvar_t r_capturelog;
 		if (r_capturelog.ival && !r_refdef.recurse && !(r_refdef.flags & RDF_NOWORLDMODEL))
 			Con_Printf("[capture] VK scene-target %ix%i precision=%s\n", r_refdef.pxrect.width, r_refdef.pxrect.height,
-				(rt->rpassflags & RP_FP16) ? "fp16" : "non-fp16");
+				(rt->rpassflags & RP_FP16) ? "fp16" : (rt->rpassflags & RP_RGB10) ? "rgb10" : "non-fp16");
 	}
 
 	if (!rtview && !(r_refdef.flags & RDF_NOWORLDMODEL) && VK_R_RenderScene_Cubemap(rt))
@@ -7376,6 +7412,8 @@ VkResult VK_TryGetRenderPass(int pass, VkRenderPass *handle)
 	{
 		if (pass&RP_FP16)
 			attachments[color_reference.attachment].format = VK_FORMAT_R16G16B16A16_SFLOAT;
+		else if (pass&RP_RGB10)
+			attachments[color_reference.attachment].format = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
 		else if (pass&RP_RGBA8)
 			attachments[color_reference.attachment].format = VK_FORMAT_R8G8B8A8_UNORM;
 		else if (pass&RP_R32F)

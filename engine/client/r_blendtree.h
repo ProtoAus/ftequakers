@@ -38,6 +38,7 @@ extern unsigned int r_batchgeneration;	//gl_model.c
 static cvar_t r_blendtree = CVARFD("r_blendtree", "1", CVAR_ARCHIVE, "Draws glass, see-through walls, zones, trails and effects in one correct back-to-front order, from any angle. 1 on, 0 the old order. Needs r_blendsort 1.");
 static cvar_t r_blendtree_merge = CVARD("r_blendtree_merge", "1", "Debug: r_blendtree joins draws of one material when nothing between them overlaps. 0 off, 1 glass and moving things, 2 everything.");
 static cvar_t r_blendtree_copies = CVARFD("r_blendtree_copies", "12", CVAR_ARCHIVE, "How many panes of bending glass a view may show other glass behind them, the largest on screen first. The rest bend what the pane before them saw. Each costs a little of the graphics card. 0: all.");
+static cvar_t r_blendtree_models = CVARD("r_blendtree_models", "1", "Debug: r_blendtree knows how much of the screen a see-through model covers, so glass before and behind it copies only that part. 0: all of the screen.");
 static cvar_t r_blendtree_check = CVARD("r_blendtree_check", "0", "Debug: r_blendtree looks at every pair of flat see-through things that overlap on screen and counts those drawn in the wrong order (r_blendtree_info), except moving ones among themselves. Slow.");
 static cvar_t r_blendtree_things = CVARD("r_blendtree_things", "1", "Debug: r_blendtree also places moving things (models, zones, trails). 0 draws them after the map's see-through faces.");
 
@@ -1125,6 +1126,31 @@ static qboolean BT_RectsApart(const float *a, const float *b)
 {
 	return a[0] >= b[2] - 0.25f || b[0] >= a[2] - 0.25f || a[1] >= b[3] - 0.25f || b[1] >= a[3] - 0.25f;
 }
+/*FTESurf Patch 2948: a rigid model, the rectangle round its box. As "anywhere on screen" one vine between two waterfalls
+  made the renderers end the pass, and so resolve and copy, for all of the screen: surf_olivia did six a view.*/
+static qboolean BT_ModelShape(btview_t *v, const batch_t *b, btshape_t *s)
+{
+	const entity_t *e = b->ent;
+	float m[16], modelview[16], mvp[16];
+	int rect[4], i;
+	if (!r_blendtree_models.ival || !e || !e->model || (e->flags & RF_XFLIP) || b->meshes - b->firstmesh != 1 || b->shader->remapto->numdeforms)
+		return false;
+	R_RotateForEntity(m, modelview, e, e->model);
+	Matrix4_Multiply(r_refdef.m_projection_std, modelview, mvp);
+	if (!R_AliasScreenRect(b, mvp, rect))
+		return false;
+	if (rect[2] <= rect[0] || rect[3] <= rect[1])
+		return true;	//off screen: no corners
+	s->n = 4;
+	s->p = BT_Alloc(v, sizeof(vec2_t) * 4);
+	for (i = 0; i < 4; i++)
+	{
+		s->p[i][0] = rect[(i == 1 || i == 2) ? 2 : 0] - r_refdef.pxrect.x - v->w;
+		s->p[i][1] = v->h - (rect[(i >= 2) ? 1 : 3] - r_refdef.pxrect.y);
+	}
+	BT_ShapeBox(s);
+	return true;
+}
 static const btshape_t *BT_MemberShape(btview_t *v, btmember_t *m)
 {
 	const btsoup_t *s;
@@ -1146,8 +1172,9 @@ static const btshape_t *BT_MemberShape(btview_t *v, btmember_t *m)
 		return m->shape;
 	}
 	if (!m->item || !(s = m->item->soup))
-	{	//a model or a sprite: it may cover any of the screen
-		m->shape->all = true;
+	{	//a sprite may cover any of the screen
+		if (!m->item || !BT_ModelShape(v, m->item->batch, m->shape))
+			m->shape->all = true;
 		return m->shape;
 	}
 	if (m->numunits == 1)
@@ -2524,6 +2551,7 @@ static void BT_Register(void)
 	Cvar_Register(&r_blendtree, "Graphical Nicaties");
 	Cvar_Register(&r_blendtree_merge, "Graphical Nicaties");
 	Cvar_Register(&r_blendtree_copies, "Graphical Nicaties");
+	Cvar_Register(&r_blendtree_models, "Graphical Nicaties");
 	Cvar_Register(&r_blendtree_check, "Graphical Nicaties");
 	Cvar_Register(&r_blendtree_things, "Graphical Nicaties");
 	Cvar_Register(&r_skipinvisible, "Graphical Nicaties");

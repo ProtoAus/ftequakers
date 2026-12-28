@@ -26,7 +26,7 @@ for text, taa in ((vk, 'VK_TAA_SetupView();'), (gl, 'R_TAA_SetupView();')):
     assert text.index('m_projection_view[2+4*2] *= 0.333;') < text.index('R_SpeedBlur_Capture();') < text.index(taa)
 assert vk.index('rt = VK_TAA_Pass(') < vk.index('rt = VK_SpeedBlur_Pass(') < vk.index('rt = VK_FSR_Pass(')
 assert 'vk.sourcedepth = &scene->q_depth;' in post and 'vk.sourcecolour = &source->q_colour;' in post
-assert post.index('out->rpassflags = source->rpassflags & RP_FP16;') < post.index('VKBE_RT_Gen(out,') < post.index('VK_TAA_DepthLayout(scene, true)')
+assert post.index('out->rpassflags = source->rpassflags & RP_COLOURMASK;') < post.index('VKBE_RT_Gen(out,') < post.index('VK_TAA_DepthLayout(scene, true)')
 assert post.index('VK_TAA_DepthLayout(scene, true)') < post.index('VKBE_RT_Begin(out)') < post.index('R2D_ScalePic(') < post.index('VKBE_RT_End(out);') < post.index('VK_TAA_DepthLayout(scene, false)')
 assert 'VKBE_RT_Gen(&vkspeedblur_rt, NULL, 0, 0, true, RT_IMAGEFLAGS);' in vk
 fixture = r'''

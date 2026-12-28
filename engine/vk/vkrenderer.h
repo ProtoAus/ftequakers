@@ -512,7 +512,9 @@ extern struct vulkaninfo_s
 #define RP_RGBA8		(1u<<7)	// R8G8B8A8_UNORM colour, whatever the backbuffer is
 #define RP_R32F			(1u<<8)	// FTESurf Patch 2489: R32_SFLOAT colour (r_scenedepth's multisampled depth, VK_SceneDepthResolve)
 #define RP_LOADDEPTH	(1u<<9)	// FTESurf Patch 2502: RP_DEPTHONLY that loads its depth (the sun atlas over copied kept world cells)
-	VkRenderPass renderpass[1u<<10];
+#define RP_RGB10		(1u<<10)	// FTESurf Patch 2946: A2B10G10R10_UNORM colour, a scene that keeps no light above full white
+#define RP_COLOURMASK	(RP_FP16|RP_RGB10)	// the scene's precision, which its post-processing targets take over
+	VkRenderPass renderpass[1u<<11];
 	VkSwapchainKHR swapchain;
 	uint32_t bufferidx;
 
@@ -598,7 +600,7 @@ VkCommandBuffer VK_AllocFrameCBuf(void);
 void VK_Submit_Work(VkCommandBuffer cmdbuf, VkSemaphore semwait, VkPipelineStageFlags semwaitstagemask, VkSemaphore semsignal, VkFence fencesignal, struct vkframe *presentframe, struct vk_fencework *fencedwork);
 
 void VKBE_Init(void);
-qboolean VK_SourceSceneFloat(qboolean scene_gamma);
+unsigned int VK_SourceSceneFormat(qboolean scene_gamma);	//RP_FP16, RP_RGB10 or 0
 void VKBE_InitFramePools(struct vkframe *frame);
 void VKBE_RestartFrame(void);
 void VKBE_FlushDynamicBuffers(void);

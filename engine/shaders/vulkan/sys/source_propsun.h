@@ -47,21 +47,27 @@ float PropSunCompare(ivec2 p, float z)
 	return step(z, texelFetch(s_t0, p, 0).r);
 }
 
+// P2947: the four texels whose shared corner is c, compared: x (0,1), y (1,1), z (1,0), w (0,0). One fetch for
+// four: the 3x3 filter took 16 (bhop_canals 0.98 to 0.62 ms), the ring in SourceSunNear 64.
+vec4 PropSunGather(vec2 c, float z)
+{
+	return step(vec4(z), textureGather(s_t0, c / vec2(textureSize(s_t0, 0))));
+}
+
 float PropSunBilinearCompare(vec2 pixel, float z)
 {
-	ivec2 base = ivec2(floor(pixel));
-	vec2 f = fract(pixel);
-	float a = mix(PropSunCompare(base, z), PropSunCompare(base + ivec2(1, 0), z), f.x);
-	float b = mix(PropSunCompare(base + ivec2(0, 1), z), PropSunCompare(base + ivec2(1, 1), z), f.x);
-	return mix(a, b, f.y);
+	vec2 base = floor(pixel);
+	vec2 f = pixel - base;
+	vec4 g = PropSunGather(base + 1.0, z);
+	return mix(mix(g.w, g.z, f.x), mix(g.x, g.y, f.x), f.y);
 }
 
 float PropSunCell(int i, vec3 p, float edge)
 {
 	vec2 tc = sun_rect[i].xy + p.xy * sun_rect[i].z;
 	vec2 pixel = tc * vec2(textureSize(s_t0, 0)) - vec2(0.5);
-	ivec2 base = ivec2(floor(pixel));
-	vec2 f = fract(pixel);
+	vec2 base = floor(pixel);
+	vec2 f = pixel - base;
 	float z = p.z - sun_rect[i].w;
 #ifdef SOURCE_SUN_MODEL
 	z -= sun_shade.w * 0.5 * length(vec3(sun_clip[i][0].z, sun_clip[i][1].z, sun_clip[i][2].z));
@@ -71,12 +77,13 @@ float PropSunCell(int i, vec3 p, float edge)
 	// Collapse the overlapping comparisons into a separable 4x4 kernel;
 	// compare each texel *before* filtering (not a filter on raw depth).
 	// The atlas reserves a 16-texel inset, so these taps stay in this cell.
-	vec4 wx = vec4(1.0 - f.x, 1.0, 1.0, f.x);
-	vec4 wy = vec4(1.0 - f.y, 1.0, 1.0, f.y);
-	float lit = 0.0;
-	for (int y = 0; y < 4; ++y)
-		for (int x = 0; x < 4; ++x)
-			lit += wx[x] * wy[y] * PropSunCompare(base + ivec2(x - 1, y - 1), z);
+	vec2 a = 1.0 - f;
+	vec4 g00 = PropSunGather(base, z), g10 = PropSunGather(base + vec2(2.0, 0.0), z);
+	vec4 g01 = PropSunGather(base + vec2(0.0, 2.0), z), g11 = PropSunGather(base + vec2(2.0), z);
+	float lit = a.y * (a.x * g00.w + g00.z + g10.w + f.x * g10.z)
+		+ a.x * g00.x + g00.y + g10.x + f.x * g10.y
+		+ a.x * g01.w + g01.z + g11.w + f.x * g11.z
+		+ f.y * (a.x * g01.x + g01.y + g11.x + f.x * g11.y);
 	lit /= 9.0;
 	if (i == 3 && edge > 0.35)
 		lit = mix(lit, 1.0, min(1.0, (edge - 0.35) / 0.15));
@@ -168,6 +175,8 @@ float SourceSunBakedWeight(float baked, float rnm)
 {
 	if (sun_colour.w != 1.0 && sun_colour.w != 3.0)
 		return baked * rnm;
+	if (sun_colour.w == 3.0 && baked <= 0.0)
+		return 0.0;	// nothing to shade
 	float lit = PropSunVisibility();
 	if (sun_colour.w == 3.0)
 		return baked * rnm * lit; // Occlude direct light, never replace it.
