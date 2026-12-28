@@ -1103,6 +1103,8 @@ typedef enum {
 void Log_String (logtype_t lognum, const char *s);
 void Con_Log (const char *s);
 void Log_Fatal (const char *text);	//FTESurf Patch 1417
+void Log_CrashPath (void);	//FTESurf Patch 2976
+const char *Log_Crash (const char *what, const char *stack, const char **path);
 void Log_Init(void);
 void Log_ShutDown(void);
 #ifdef IPLOG

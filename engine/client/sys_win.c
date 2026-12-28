@@ -686,6 +686,66 @@ LONG CALLBACK nettest_CrashAddrLogger(PEXCEPTION_POINTERS ei)
 	return EXCEPTION_CONTINUE_SEARCH;
 }
 
+#ifndef CATCHCRASH
+//FTESurf Patch 2976: a crash no handler took leaves data/crash/error.txt, which the next start turns into a report the
+//player can send. The logger above sees every first chance, also the faults a driver catches itself. The exe and the DLLs
+//by name only: a path holds the player's name.
+static LPTOP_LEVEL_EXCEPTION_FILTER sys_crashnext;
+static const char *Sys_CrashWhere(void *addr, char *out, size_t outlen)
+{
+	MEMORY_BASIC_INFORMATION mbi;
+	char mod[MAX_PATH], *c, *file = mod;
+	if (!VirtualQuery(addr, &mbi, sizeof(mbi)) || !mbi.AllocationBase || !GetModuleFileNameA((HMODULE)mbi.AllocationBase, mod, sizeof(mod)))
+		Q_snprintfz(out, outlen, "%p", addr);
+	else
+	{
+		mod[sizeof(mod)-1] = 0;
+		for (c = mod; *c; c++)
+			if (*c == '\\' || *c == '/')
+				file = c+1;
+		Q_snprintfz(out, outlen, "%.60s +0x%llx", file, (unsigned long long)((char*)addr - (char*)mbi.AllocationBase));
+	}
+	return out;
+}
+static void Sys_CrashWrite(const char *what, const char *stack)
+{
+	static WCHAR wide[MAX_OSPATH];
+	const char *path, *rec = Log_Crash(what, stack, &path);
+	HANDLE h;
+	DWORD wrote;
+	if (!rec || !MultiByteToWideChar(CP_UTF8, 0, path, -1, wide, sizeof(wide)/sizeof(wide[0])))
+		return;
+	h = CreateFileW(wide, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+	if (h == INVALID_HANDLE_VALUE)
+		return;
+	WriteFile(h, rec, (DWORD)strlen(rec), &wrote, NULL);
+	CloseHandle(h);
+}
+static LONG WINAPI Sys_CrashReport(PEXCEPTION_POINTERS ei)
+{
+	static LONG busy;
+	static char stack[48*96], what[256];
+	static void *frames[40];
+	char where[96], *o = stack;
+	USHORT n, i;
+	if (!InterlockedExchange(&busy, 1))
+	{
+		Q_snprintfz(what, sizeof(what), "0x%08lx at %s, %s thread", (unsigned long)ei->ExceptionRecord->ExceptionCode,
+			Sys_CrashWhere(ei->ExceptionRecord->ExceptionAddress, where, sizeof(where)), Sys_IsMainThread() ? "main" : "another");
+		Sys_CrashWrite(what, "== no stack: walking it crashed too\n");
+		Q_snprintfz(o, sizeof(stack), "== the stack\n");
+		n = CaptureStackBackTrace(0, sizeof(frames)/sizeof(frames[0]), frames, NULL);
+		for (i = 0; i < n; i++)
+		{
+			o += strlen(o);
+			Q_snprintfz(o, stack+sizeof(stack)-o, "%s\n", Sys_CrashWhere(frames[i], where, sizeof(where)));
+		}
+		Sys_CrashWrite(what, stack);
+	}
+	return sys_crashnext ? sys_crashnext(ei) : EXCEPTION_CONTINUE_SEARCH;
+}
+#endif
+
 #ifdef CATCHCRASH
 #include "dbghelp.h"
 typedef BOOL (WINAPI *MINIDUMPWRITEDUMP) (
@@ -4976,6 +5036,16 @@ int WINAPI WinMain (HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLin
 		if (Sys_LoadLibrary("kernel32.dll", avehlogfuncs) && pAVEHlog)
 			pAVEHlog(1, nettest_CrashAddrLogger);
 	}
+#ifndef CATCHCRASH
+	{	//FTESurf Patch 2976, with some stack kept back so that running out of it is reported as well
+		BOOL (WINAPI *pSetThreadStackGuarantee)(PULONG);
+		ULONG keep = 64*1024;
+		dllfunction_t guar[] = {{(void*)&pSetThreadStackGuarantee, "SetThreadStackGuarantee"}, {NULL,NULL}};
+		if (Sys_LoadLibrary("kernel32.dll", guar) && pSetThreadStackGuarantee)
+			pSetThreadStackGuarantee(&keep);
+		sys_crashnext = SetUnhandledExceptionFilter(Sys_CrashReport);
+	}
+#endif
 #ifdef CATCHCRASH
 	LoadLibraryU ("DBGHELP");	//heap corruption can prevent loadlibrary from working properly, so do this in advance.
 #ifdef MSVC_SEH

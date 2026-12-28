@@ -428,6 +428,8 @@ void PMSrc_ThreadState(void *state);
    PM_ApplyPreInput never sees it. QC sets it only when predinput_version >= 1211:
    an older engine rejects the whole mask over an unknown bit. */
 #define PMPI_GRAVITY      32
+/* P2973: pmove.msec_carry, applied by the same function; predinput_version >= 2973. */
+#define PMPI_CARRY        64
 
 typedef struct
 {

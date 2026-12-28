@@ -313,7 +313,7 @@ static void CSQC_FindGlobals(qboolean nofuncs)
 		csqcg.predinput_apply = csqcg.predinput_origin = csqcg.predinput_velocity = NULL;
 		csqcg.predinput_onground = csqcg.predinput_pmtype = csqcg.predinput_forceduck = NULL;
 		csqcg.predinput_sequence_lo = csqcg.predinput_sequence_hi = csqcg.predinput_held = NULL;
-		csqcg.predinput_entgravity = csqcg.predinput_version = csqcg.predinput_noclipspeed = NULL;
+		csqcg.predinput_entgravity = csqcg.predinput_version = csqcg.predinput_noclipspeed = csqcg.predinput_carry = NULL;
 		csqcg.CSQC_PredictGroundVelocity = 0;
 		csqcg.predground_active = NULL;
 		csqcg.CSQC_PredictPlayerMove = 0;	//FTESurf P335: an untrusted module must not rewrite predicted movement
@@ -12781,7 +12781,7 @@ qboolean CSQC_PredictsHeld(void)
 int CSQC_PredictPlayerPreMove(int seat, const usercmd_t *cmd, float offsetmsec)
 {
 	pmpreinput_t input;
-	float flags, value, gravity = 0;
+	float flags, value, gravity = 0, carry = -1;
 	qboolean setgravity = false;
 	void *pr_globals;
 	int slot;
@@ -12814,7 +12814,9 @@ int CSQC_PredictPlayerPreMove(int seat, const usercmd_t *cmd, float offsetmsec)
 	if (csqcg.predinput_entgravity)
 		*csqcg.predinput_entgravity = movevars.entgravity;
 	if (csqcg.predinput_version)
-		*csqcg.predinput_version = 2241;
+		*csqcg.predinput_version = 2973;
+	if (csqcg.predinput_carry)
+		*csqcg.predinput_carry = pmove.msec_carry;
 	if (csqcg.predinput_noclipspeed)
 		*csqcg.predinput_noclipspeed = 0;
 	pr_globals = PR_globals(csqcprogs, PR_CURRENT);
@@ -12826,7 +12828,7 @@ int CSQC_PredictPlayerPreMove(int seat, const usercmd_t *cmd, float offsetmsec)
 
 	/* Check floats before casting; NaN/Inf/out-of-range casts are undefined. */
 	flags = *csqcg.predinput_apply;
-	if (IS_NAN(flags) || flags < 0 || flags > (PMPI_ALL | PMPI_GRAVITY) || flags != (int)flags)
+	if (IS_NAN(flags) || flags < 0 || flags > (PMPI_ALL | PMPI_GRAVITY | PMPI_CARRY) || flags != (int)flags)
 		goto invalid;
 	if ((int)flags & PMPI_GRAVITY)
 	{
@@ -12838,6 +12840,15 @@ int CSQC_PredictPlayerPreMove(int seat, const usercmd_t *cmd, float offsetmsec)
 		gravity = value;
 		setgravity = true;
 		flags = (int)flags & ~PMPI_GRAVITY;
+	}
+	if ((int)flags & PMPI_CARRY)
+	{
+		if (!csqcg.predinput_carry)
+			goto invalid;
+		carry = *csqcg.predinput_carry;
+		if (IS_NAN(carry) || carry < 0 || carry >= (movevars.ticrate < 0.001f ? 0.015f : movevars.ticrate))
+			carry = -1;	/* a save made at another tick rate: the server does not put it back either */
+		flags = (int)flags & ~PMPI_CARRY;
 	}
 	memset(&input, 0, sizeof(input));
 	input.flags = (int)flags;
@@ -12872,6 +12883,8 @@ int CSQC_PredictPlayerPreMove(int seat, const usercmd_t *cmd, float offsetmsec)
 	}
 	if (!PM_ApplyPreInput(&pmove, &input))
 		goto invalid;
+	if (carry >= 0)
+		pmove.msec_carry = carry;	/* P2973: a save's own, which the server's snapshot puts back */
 	if (setgravity)
 		movevars.entgravity = gravity;	/* this piece only: cl_pred.c resets it before the next */
 	if (csqcg.predinput_noclipspeed && movevars.noclipsmooth && (cmd->buttons & BUTTON_NOCLIP_SMOOTH) &&

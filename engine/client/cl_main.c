@@ -9240,6 +9240,7 @@ void Host_Init (quakeparms_t *parms)
 
 	Cvar_ParseWatches();
 	host_initialized = true;
+	Log_CrashPath();	//FTESurf Patch 2976
 	forcesaveprompt = false;
 
 #ifdef PLUGINS
