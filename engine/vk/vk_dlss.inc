@@ -8,7 +8,7 @@ struct vk_dlss_pass
 	VkExtensionProperties iext[FTE_NGX_EXT_LIMIT], dext[FTE_NGX_EXT_LIMIT];
 	qboolean available;
 	int mode, hdr, resolve;
-	unsigned int iw, ih;
+	unsigned int iw, ih, style, network;
 	VkFormat input_format;
 	void *feature, *retire;
 	vk_image_t output;
@@ -20,6 +20,7 @@ static struct
 	dllhandle_t *module;
 	const struct fte_ngx_api *api;
 	const struct fte_ngx_nr_api *nr_api;
+	void (*nr_choose)(unsigned int style, unsigned int network);	//NULL: an older companion
 	struct vk_dlss_pass sr, nr;
 	shader_t *signal, *restore, *change;
 	int querymode, ow, oh;
@@ -131,7 +132,11 @@ static void VK_DLSS_Load(void)
 	vkdlss.module = Sys_LoadLibrary(module, syms);
 	if (vkdlss.module && entry)
 	{
-		vkdlss.api = entry(FTE_NGX_NR_ABI);
+		vkdlss.api = entry(FTE_NGX_NR_CHOICE_ABI);
+		if (vkdlss.api)
+			vkdlss.nr_choose = ((const struct fte_ngx_nr_choice_api *)vkdlss.api)->choose;
+		else
+			vkdlss.api = entry(FTE_NGX_NR_ABI);
 		if (vkdlss.api)
 		{
 			vkdlss.nr_api = (const struct fte_ngx_nr_api *)vkdlss.api;
@@ -229,6 +234,9 @@ static void VK_DLSS_Init(void)
 	{
 		VK_DLSS_Status(&vkdlss.nr, "Ready");
 		Con_Printf("[DLSS NR] ready (vk_dlss_nr 1 = Subtle, 2 = Medium, 3 = Full)\n");
+		Cvar_ForceSet(&vk_dlss_nr_models, vkdlss.nr_choose ? "3" : "1");
+		if (!vkdlss.nr_choose && (vk_dlss_nr_model.ival || vk_dlss_nr_network.ival))
+			Con_Printf(CON_WARNING "[DLSS NR] this dlss/fte-ngx-sr.dll only has Model A. Run the DLSS setup again for the others\n");
 	}
 }
 
@@ -350,11 +358,11 @@ static void VK_DLSS_ChangeRead(void *job)
 		return;
 	nrchange.told = true;
 	if (sum < VK_DLSS_CHANGE_NONE)
-		Con_Printf(CON_WARNING "[DLSS NR] %s runs, but the picture stays the same (%.2f%% on average, %.1f%% at most)\n",
-			vk_dlss_nrname[bound(0, vkdlss.nr.mode, 3)], sum, top);
+		Con_Printf(CON_WARNING "[DLSS NR] %s, Model %c, network %u: runs, but the picture stays the same (%.2f%% on average, %.1f%% at most)\n",
+			vk_dlss_nrname[bound(0, vkdlss.nr.mode, 3)], 'A' + vkdlss.nr.style, vkdlss.nr.network, sum, top);
 	else
-		Con_Printf("[DLSS NR] %s changes the picture by %.1f%% on average, %.1f%% at most (vk_dlss_nr_split 0.5 shows both)\n",
-			vk_dlss_nrname[bound(0, vkdlss.nr.mode, 3)], sum, top);
+		Con_Printf("[DLSS NR] %s, Model %c, network %u: changes the picture by %.1f%% on average, %.1f%% at most (vk_dlss_nr_split 0.5 shows both)\n",
+			vk_dlss_nrname[bound(0, vkdlss.nr.mode, 3)], 'A' + vkdlss.nr.style, vkdlss.nr.network, sum, top);
 }
 
 static void VK_DLSS_Shutdown(void)
@@ -370,6 +378,7 @@ static void VK_DLSS_Shutdown(void)
 	memset(vk_dlss_comparekeys, 0, sizeof(vk_dlss_comparekeys));
 	VK_DLSS_Status(&vkdlss.sr, "");
 	VK_DLSS_Status(&vkdlss.nr, "");
+	Cvar_ForceSet(&vk_dlss_nr_models, "");
 }
 
 //FTESurf Patch 2710: the scene's size is r_renderscale's, as FSR's. NVIDIA's modes are fixed scales with a model tuned
@@ -548,6 +557,9 @@ static struct vk_rendertarg *VK_DLSS_Pass(struct vk_dlss_pass *pass, struct vk_r
 {
 	const qboolean nr = pass == &vkdlss.nr;
 	const int mode = nr ? vk_dlss_nr.ival : vkdlss.querymode;
+	//FTESurf Patch 3005: NVIDIA's style and network, two separate choices. Remix's "Model" is the style; it pins network 2.
+	const unsigned int style = nr && vkdlss.nr_choose ? bound(0, vk_dlss_nr_model.ival, 2) : 0;
+	const unsigned int network = nr && vkdlss.nr_choose ? bound(0, vk_dlss_nr_network.ival, 2) : 0;
 	const unsigned int ow = nr ? input->width : vkdlss.ow, oh = nr ? input->height : vkdlss.oh;
 	const int hdr = !!(input->rpassflags & RP_FP16);
 	const int resolve = input == scene ? 0 : (input == &vkdlss.sr.result ? vkdlss.sr.mode : -1);
@@ -572,10 +584,10 @@ static struct vk_rendertarg *VK_DLSS_Pass(struct vk_dlss_pass *pass, struct vk_r
 	pass->retire = NULL;
 	guides_changed = scene->width != pass->iw || scene->height != pass->ih || pass->hdr != hdr ||
 		pass->input_format != source->vkformat;
-	// Only output dimensions participate in NR creation. Guide changes invalidate
+	// Only the output's size and the network participate in NR creation. Guide changes invalidate
 	// history but must not create a duplicate live NR handle at the same display size.
 	if (!pass->feature || pass->output.width != ow || pass->output.height != oh ||
-		(!nr && (pass->mode != mode || guides_changed)))
+		pass->network != network || (!nr && (pass->mode != mode || guides_changed)))
 	{
 		VkImageFormatProperties props;
 		if (vkGetPhysicalDeviceImageFormatProperties(vk.gpu, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_TYPE_2D,
@@ -608,9 +620,13 @@ static struct vk_rendertarg *VK_DLSS_Pass(struct vk_dlss_pass *pass, struct vk_r
 		source = signal->vkimage;
 	}
 	// Even DLAA and native/TAA can be the same size yet have different temporal inputs.
-	if (guides_changed || mode != pass->mode || resolve != pass->resolve)
+	if (guides_changed || mode != pass->mode || resolve != pass->resolve || style != pass->style)
 		reset = true;
 	pass->mode = mode;
+	pass->style = style;
+	pass->network = network;
+	if (nr && vkdlss.nr_choose)
+		vkdlss.nr_choose(style, network);
 	pass->resolve = resolve;
 	cmd = VK_AllocFrameCBuf();
 	begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -691,7 +707,8 @@ static struct vk_rendertarg *VK_DLSS_Pass(struct vk_dlss_pass *pass, struct vk_r
 	{
 		static const char *modename[] = {"off", "Quality", "DLAA", "Balanced", "Performance", "Ultra Performance"};
 		if (nr)
-			Con_Printf("[DLSS NR] %s (intensity %.2f of 1) on %ux%u (history reset)\n", vk_dlss_nrname[bound(0, mode, 3)], mode / 3.0, ow, oh);
+			Con_Printf("[DLSS NR] %s (intensity %.2f of 1), Model %c, network %u, on %ux%u (history reset)\n",
+				vk_dlss_nrname[bound(0, mode, 3)], mode / 3.0, 'A' + style, network, ow, oh);
 		else
 			Con_Printf("[DLSS SR] %s %ux%u -> %ux%u (history reset)\n", modename[mode], colour.width, colour.height, ow, oh);
 	}

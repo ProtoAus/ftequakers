@@ -107,9 +107,11 @@ Pick **Full** first. One [independent test](https://github.com/deepbeepmeep/WanG
 Two seconds after you enter a map or change the setting, the console (and `ftesurf/logs/qconsole.log` with `-condebug`) says what reaches the screen:
 
 ```text
-[DLSS NR] Full (intensity 1.00 of 1) on 2560x1440 (history reset)
-[DLSS NR] Full changes the picture by 3.1% on average, 14.0% at most (vk_dlss_nr_split 0.5 shows both)
+[DLSS NR] Full (intensity 1.00 of 1), Model A, network 0, on 2560x1440 (history reset)
+[DLSS NR] Full, Model A, network 0: changes the picture by 3.1% on average, 14.0% at most (vk_dlss_nr_split 0.5 shows both)
 ```
+
+**DLSS 5 NR model** (A, B or C) appears under DLSS 5 NR while it runs: three looks from NVIDIA's file, the same three as in RTX Remix. Which one suits depends on the map, so compare them there; the percentage under DLSS 5 NR goes with the chosen one. If it says **Run the DLSS setup again**, `fte-ngx-sr.dll` is older than this choice. `vk_dlss_nr_network` in the console picks NVIDIA's network: `0` their default, `1` their first one, `2` the light one that RTX Remix uses. Compare the frame rate as well as the picture.
 
 `vk_dlss_nr_split 0.5` in the console shows the original left of a white line and Neural Rendering right of it, in one picture, for a screenshot. `0` turns that off. If the line says **the picture stays the same**, NR runs without an effect: please send us the log. These need a version newer than 0.2.17.
 
@@ -123,7 +125,7 @@ tools\dlss\prepare-nr-windows.cmd "C:\SDKs\DLSS-310.9.16" "C:\SDKs\Vulkan\Includ
 
 The last path must not exist. This checks the NVIDIA runtime signature, builds the companion, then prepares `MyNRBuild\dlss` with the two DLLs and licence notices. It does not change your game. The NR package is the `ngx_sdk_dlnr` dependency in [RTX Remix](https://github.com/NVIDIAGameWorks/dxvk-remix/blob/main/packman-external.xml); it must have `include\nvsdk_ngx_helpers_dlssnr_vk.h` and `lib\Windows_x86_64\rel\nvngx_dlssnr.dll`. To build just the companion, add the NR package root as a fourth argument to `build-sr-windows.cmd` below.
 
-`vk_dlss_nr` is 0/1/2/3 for Off/Subtle/Medium/Full. Check `vk_dlss_nr_status` and `vk_dlss_status` separately. This integration needs validation on supported Windows hardware; a successful SDK compile or a diagnostic companion is not an image-quality test.
+`vk_dlss_nr` is 0/1/2/3 for Off/Subtle/Medium/Full, `vk_dlss_nr_model` 0/1/2 for Model A/B/C. Check `vk_dlss_nr_status` and `vk_dlss_status` separately. This integration needs validation on supported Windows hardware; a successful SDK compile or a diagnostic companion is not an image-quality test.
 
 ## Super Resolution / DLAA (Windows x64 or Linux x86-64)
 
@@ -166,7 +168,7 @@ Windows, in an **x64 Native Tools Command Prompt for Visual Studio 2022** (MinGW
 tools\dlss\build-sr-windows.cmd "C:\SDKs\DLSS-310.9.16" "C:\SDKs\Vulkan\Include" "C:\WorldofSurf\dlss\fte-ngx-sr.dll"
 ```
 
-The engine requests ABI 4 (SR and NR, with camera jitter) first, then ABI 2 (SR only). A companion built against the earlier ABI 3 experiment still offers SR but **must be rebuilt for NR**. The new companion supports ABI 2 for older engines. See `engine/vk/vk_dlss_api.h`.
+The engine requests ABI 5 (ABI 4 plus the choice of NR model and network) first, then ABI 4 (SR and NR, with camera jitter), then ABI 2 (SR only). With an ABI 4 companion NR works, with Model A only. A companion built against the earlier ABI 3 experiment still offers SR but **must be rebuilt for NR**. The new companion supports ABI 2 for older engines. See `engine/vk/vk_dlss_api.h`.
 
 NR gets render-resolution motion, depth and jitter even when SR supplies full-resolution colour. Two extra FP16 draws prepare a bounded SDR input and apply the change to the original scene, retaining highlights for the game's exposure and bloom. This is an experimental colour transform, not a promise of HDR display support. Changing SR quality or NR intensity resets NR history without recreating it at an unchanged display size.
 

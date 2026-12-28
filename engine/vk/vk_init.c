@@ -17,6 +17,9 @@ static cvar_t vk_dualqueue						= CVARFD("vk_dualqueue",				"", CVAR_VIDEOLATCH,
 static cvar_t vk_gpu_profile = CVARD("vk_gpu_profile", "0", "Log completed Vulkan GPU spans including the sorted render queue, and the slowest CPU acquire with its submission, presentation and image request timings (every N frames; 0 disables). GPU spans exclude acquire/present.");
 static cvar_t vk_dlss = CVARFD("vk_dlss", "0", CVAR_ARCHIVE, "NVIDIA DLSS on Vulkan: 0 off, 1 on. The scene is drawn at r_renderscale (0.33 to 1) and DLSS makes it full size; at 1 it only smooths edges. vid_multisample is not used meanwhile. NVIDIA RTX only, with your own DLSS files in the dlss folder.");
 static cvar_t vk_dlss_nr = CVARFD("vk_dlss_nr", "0", CVAR_ARCHIVE, "Experimental NVIDIA DLSS 5 Neural Rendering: 0 off, 1 Subtle, 2 Medium, 3 Full. Windows Vulkan, compatible RTX, NR companion and runtime. vid_multisample is not used meanwhile. Independent of vk_dlss.");
+static cvar_t vk_dlss_nr_model = CVARFD("vk_dlss_nr_model", "0", CVAR_ARCHIVE, "Look of DLSS 5 Neural Rendering: 0 Model A, 1 Model B, 2 Model C, as in NVIDIA's RTX Remix. Which one suits depends on the map. Changes at once.");	//FTESurf Patch 3005
+static cvar_t vk_dlss_nr_network = CVARFD("vk_dlss_nr_network", "0", CVAR_ARCHIVE, "NVIDIA's network for DLSS 5 Neural Rendering: 0 their default, 1 their first one, 2 the light one that RTX Remix uses. Changes at once, with a short stop.");
+static cvar_t vk_dlss_nr_models = CVARFD("vk_dlss_nr_models", "", CVAR_NOSET|CVAR_NOSAVE, "How many Neural Rendering models can be chosen here: 3, or 1 with an older fte-ngx-sr.dll. Empty: it doesn't run.");
 static cvar_t vk_dlss_nr_split = CVARFD("vk_dlss_nr_split", "0", CVAR_NOSAVE, "Compare in one picture: left of this point (0.5 is the middle) the scene without Neural Rendering, right of it with. 0: off.");	//FTESurf Patch 3004
 static cvar_t vk_dlss_nr_change = CVARFD("vk_dlss_nr_change", "", CVAR_NOSET|CVAR_NOSAVE, "How much Neural Rendering changes the picture on average, in percent, measured every two seconds. Empty: not measured yet.");
 static cvar_t vk_dlss_status = CVARFD("vk_dlss_status", "", CVAR_NOSET|CVAR_NOSAVE, "Vulkan DLSS SR availability or last world view status.");
@@ -144,6 +147,9 @@ void VK_RegisterVulkanCvars(void)
 	Cvar_Register (&vk_dlss_nr, VKRENDEREROPTIONS);
 	Cvar_Register (&vk_dlss_status, VKRENDEREROPTIONS);
 	Cvar_Register (&vk_dlss_nr_status, VKRENDEREROPTIONS);
+	Cvar_Register (&vk_dlss_nr_model, VKRENDEREROPTIONS);	//FTESurf Patch 3005
+	Cvar_Register (&vk_dlss_nr_network, VKRENDEREROPTIONS);
+	Cvar_Register (&vk_dlss_nr_models, VKRENDEREROPTIONS);
 	Cvar_Register (&vk_dlss_nr_split, VKRENDEREROPTIONS);	//FTESurf Patch 3004
 	Cvar_Register (&vk_dlss_nr_change, VKRENDEREROPTIONS);
 	Cvar_Register (&vk_fsr_status, VKRENDEREROPTIONS);	//FTESurf Patch 2697

@@ -7,6 +7,7 @@
 
 #define FTE_NGX_ABI 2u
 #define FTE_NGX_NR_ABI 4u
+#define FTE_NGX_NR_CHOICE_ABI 5u
 #define FTE_NGX_EXT_LIMIT 32u
 #define FTE_NGX_QUALITY 1
 #define FTE_NGX_DLAA 2
@@ -46,6 +47,13 @@ struct fte_ngx_nr_api {
 	int (*draw)(VkCommandBuffer cmd, void *feature, const struct fte_ngx_image *colour, const struct fte_ngx_image *depth,
 		const struct fte_ngx_image *motion, const struct fte_ngx_image *output, float intensity, int reset,
 		float jitter_x, float jitter_y);
+};
+
+// ABI 5 is ABI 4 with this behind it. The style (0 to 2, what RTX Remix calls Model A to C) counts from
+// the next draw, the network (NVIDIA's render preset: 0 theirs, 1 A, 2 B) from the next create.
+struct fte_ngx_nr_choice_api {
+	struct fte_ngx_nr_api nr;
+	void (*choose)(unsigned int style, unsigned int network);
 };
 
 typedef const struct fte_ngx_api *(*fte_ngx_get_api_t)(unsigned int abi);
