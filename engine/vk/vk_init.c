@@ -2117,6 +2117,7 @@ qboolean VK_AllocateImageMemory(VkImage image, qboolean dedicated, vk_poolmem_t 
 {
 	uint32_t pooltype, types, tried = 0;
 	const qboolean target = dedicated;	//as asked for: the driver may want a texture of its own too
+	qboolean limited = false;
 	VkMemoryRequirements2KHR mem_reqs2 = {VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2_KHR};
 
 	if (!dedicated && vk.khr_get_memory_requirements2)
@@ -2144,7 +2145,10 @@ qboolean VK_AllocateImageMemory(VkImage image, qboolean dedicated, vk_poolmem_t 
 			if (vk.memory_properties.memoryTypes[i].heapIndex != vk_mem.heap)
 				other |= 1u<<i;
 		if (types & other)
+		{
 			types &= other;
+			limited = true;
+		}
 	}
 again:
 	while ((pooltype = VK_NextGpuMemory(&types)) != ~0u)
@@ -2186,9 +2190,10 @@ again:
 		if (err != VK_ERROR_OUT_OF_DEVICE_MEMORY && err != VK_ERROR_OUT_OF_HOST_MEMORY)
 			return false;
 	}
-	if (tried && (types = mem_reqs2.memoryRequirements.memoryTypeBits & ~tried))
-	{	//the computer's memory was full: the card's last, then
-		tried = 0;
+	if (limited)
+	{	//the computer's memory was full: the card's last, then. Once: both may be (Patch 2960)
+		limited = false;
+		types = mem_reqs2.memoryRequirements.memoryTypeBits & ~tried;
 		goto again;
 	}
 	return false;

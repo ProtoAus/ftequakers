@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2960 — A full PC and a full card, and a flat cube map (Vulkan vk_init.c, vk_backend.c)
+
+**Problem.** (1) Patch 2927 keeps the last of the video memory for the frame: a texture first asks the computer's memory, then the card's. When both refused, the retry started over, for good: the game froze at the map's start. Not in a release yet. (2) A material whose `$envmap` is a flat picture had it bound to a cube sampler, which Vulkan does not allow: `surf_citypop` packs a 64x64 picture as `environment maps/metal_generic_001`. Older than this release.
+
+**Change.** (1) The second round runs once, then the texture is left out. (2) What is not a cube reflects nothing: the black cube, where a program's cube is bound and for a plain `$reflectcube` pass. A cube render target now says it is one.
+
+**Verified.** RTX 2080 SUPER, Linux. A test layer with 750 MB of video memory and a computer's memory that refuses textures: before, 175 million refused requests for one texture in a minute and no way out; now `surf_tensor2` and `bhop_canals` load and play on, at such a size without a screenshot. `surf_citypop` under the validation layer with synchronisation checks: 11 messages before, none now; 18 other maps in a row have none. Windows build. Not run on AMD, Intel or Windows.
+
 ## Patch 2959 — The 10-bit scene on maps with HDR light too (Vulkan vk_init.c)
 
 **Problem.** Patch 2946 left maps with HDR light in 16-bit floats, because their picture changes: a sample is cut at white before the four of a pixel are averaged, so the edges of bright light glow less, and the auto-exposure settles elsewhere.

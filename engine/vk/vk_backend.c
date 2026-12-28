@@ -2396,6 +2396,14 @@ static qboolean VKBE_ScreenWaterCopied(void)
 	return vk_screendepth.valid && vk_screendepth.targ == vk.rendertarg && vk_screendepth.view == vk_screenview && !r_refdef.recurse;
 }
 
+//FTESurf Patch 2960: a material can name a flat picture where its cube map belongs (surf_citypop). A cube sampler may not
+//read one: no reflection, as OpenGL draws it.
+static texid_t BE_CubeOrBlack(texid_t tex)
+{
+	if (tex->vkimage && tex->vkimage->type != PTI_CUBE)
+		return r_blackcubeimage;
+	return tex;
+}
 static texid_t SelectPassTexture(const shaderpass_t *pass)
 {
 	struct vk_water_targets *water = &shaderstate.water[vk_skywater.shared && r_refdef.recurse == r_skyroomlevel ? 0 : r_refdef.recurse];
@@ -2437,9 +2445,9 @@ static texid_t SelectPassTexture(const shaderpass_t *pass)
 		// Strict no-op otherwise: TEXLOADED implies non-NULL, so when no sentinel
 		// was built (r_envcubemap_tex NULL) the added term is always true.
 		if (TEXLOADED(shaderstate.curtexnums->reflectcube) && shaderstate.curtexnums->reflectcube != r_envcubemap_tex)
-			return shaderstate.curtexnums->reflectcube;
+			return BE_CubeOrBlack(shaderstate.curtexnums->reflectcube);
 		else if (shaderstate.curbatch->envmap)
-			return shaderstate.curbatch->envmap;
+			return BE_CubeOrBlack(shaderstate.curbatch->envmap);
 		else
 			return r_blackcubeimage;	//FIXME
 	case T_GEN_REFLECTMASK:
@@ -7150,7 +7158,7 @@ static qboolean BE_TrySetupMeshProgram(program_t *p, const shader_t *tints, shad
 				t = shaderstate.curbatch->envmap;
 			else
 				t = r_blackcubeimage;	//FIXME
-			BE_SetupTextureDescriptor(t, r_blackcubeimage, set, descs, desc++, img++);
+			BE_SetupTextureDescriptor(BE_CubeOrBlack(t), r_blackcubeimage, set, descs, desc++, img++);
 		}
 		if (p->defaulttextures & (1u<<S_REFLECTMASK))
 			BE_SetupTextureDescriptor(shaderstate.curtexnums->reflectmask, r_whiteimage, set, descs, desc++, img++);
@@ -10097,11 +10105,13 @@ void VKBE_RT_Gen_Cube(struct vk_rendertarg_cube *targ, uint32_t size)
 		ivci.format = colour_imginfo.format;
 		ivci.image = targ->colour.image;
 		VkAssert(vkCreateImageView(vk.device, &ivci, vkallocationcb, &targ->colour.view));
+		targ->colour.type = PTI_CUBE;
 
 		ivci.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
 		ivci.format = depth_imginfo.format;
 		ivci.image = targ->depth.image;
 		VkAssert(vkCreateImageView(vk.device, &ivci, vkallocationcb, &targ->depth.view));
+		targ->depth.type = PTI_CUBE;
 	}
 
 	for (f = 0; f < 6; f++)
