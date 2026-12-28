@@ -42,7 +42,7 @@ static qboolean VKLW2_Start(void);
 #include "vk_lowlatency.inc"
 #include "vk_smoothmotion.inc"
 static cvar_t vk_motion_preview = CVARD("vk_motion_preview", "0", "Preview camera-only motion vectors in the Vulkan main view. Native scale and no MSAA. 2 also logs history resets. Does not enable DLSS.");
-static cvar_t vk_scene_10bit = CVARFD("vk_scene_10bit", "1", CVAR_ARCHIVE|CVAR_NOTFROMSERVER, "Draws the 3D view in 10-bit colour, which is faster. 0 off: 16-bit. 1 where it looks the same: maps without HDR light. 2 also with HDR light: the glow around bright light is weaker and auto-exposure settles at another brightness. Applies on the next map.");	//FTESurf Patch 2946
+static cvar_t vk_scene_10bit = CVARFD("vk_scene_10bit", "1", CVAR_ARCHIVE, "Vulkan only: 1 draws the 3D view in 10-bit colour, which is faster. 0 draws it in 16-bit: on maps with HDR light, bright edges glow a little more. The brightness settings, TAA, DLSS, FSR 3 and FSR 4 can need 16-bit and then get it.");	//FTESurf Patch 2946
 /*FTESurf Patch 2169: the three Source paths GL always draws, on.  Off, a Source map with HDR lighting stayed at exposure 1
   where GL meters it (surf_dragonfall's floor 38 against GL's 51; 51 with this on; MSAA, bloom and r_dither each off still
   meter), and the eye in Source water saw clear water where GL draws the volume's fog and $underwateroverlay (surf_tensor2:
@@ -303,9 +303,10 @@ static VkSampleCountFlags vk_float_scene_samples, vk_rgb10_scene_samples;
 
 /*FTESurf Patch 2946: the scene in 10 bits a colour instead of 16-bit floats, half the memory to read, write and resolve at
   four samples a pixel. It holds nothing brighter than full white, so a map without HDR light, bloom or a brightness control
-  that darkens looks the same. HDR light does not: a sample is cut at white before the four are averaged, so the edges of a
-  bright sky are darker, and the auto-exposure, which counts bright pixels, settles elsewhere (bhop_canals: the picture up to
-  a tenth brighter). Hence vk_scene_10bit 2 for those. Chosen once a map: another format builds the world's pipelines again.*/
+  that darkens looks the same. HDR light does not quite: a sample is cut at white before the four are averaged, so the edges
+  of a bright sky are darker, and the auto-exposure, which counts bright pixels, settles elsewhere (bhop_canals: the picture
+  up to a tenth brighter). Patch 2959: Lex takes that for the speed, and Settings has a switch.
+  Chosen once a map or when it is switched: another format builds the world's pipelines again.*/
 static qboolean VK_SceneTenBit(void)
 {
 	extern cvar_t r_hdr_framebuffer, r_postprocess, r_taa, r_upscale;
@@ -322,8 +323,7 @@ static qboolean VK_SceneTenBit(void)
 		return tenbit;
 	serial = r_map_serial;
 	tested = vk_scene_10bit.ival;
-	tenbit = tested > 0 && (tested >= 2 || !(cl.worldmodel->engineflags & (MDLF_SOURCEHASHDR|MDLF_SOURCEHDR))) &&
-		(!r_postprocess.ival || !R_CanBloom() || R_SourceBloom());	//the old bloom wants what is above white
+	tenbit = tested > 0 && (!r_postprocess.ival || !R_CanBloom() || R_SourceBloom());	//the old bloom wants what is above white
 	if (tenbit && V_UseSceneGamma())	//darker again: the light above white would show. Much brighter: the steps would
 		tenbit = v_contrast.value >= 1 && v_brightness.value >= 0 &&
 			v_contrast.value * power * pow(boost / 255, power - 1) * boost <= 6;

@@ -1,5 +1,30 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2959 — The 10-bit scene on maps with HDR light too (Vulkan vk_init.c)
+
+**Problem.** Patch 2946 left maps with HDR light in 16-bit floats, because their picture changes: a sample is cut at white before the four of a pixel are averaged, so the edges of bright light glow less, and the auto-exposure settles elsewhere.
+
+**Change.** Lex takes that for the speed. `vk_scene_10bit` 1 (default) draws every map in 10 bits a colour, 0 in 16-bit floats; the middle setting is gone. The game's settings have a row for it, so it is no longer `CVAR_NOTFROMSERVER`, which also stops the client's own game code. What needs floats still gets them: TAA, DLSS, FSR 3 and 4, the old bloom, `r_hdr_framebuffer`, linear light and a brightness setting that darkens.
+
+**Verified.** RTX 2080 SUPER, 4x anti-aliasing, paused replays, settings in mirrored order inside one run, two readings each, the frame's median in ms (8 bits is a private trial of the screen's own format):
+
+| View | 16-bit | 10-bit | 8-bit |
+|---|---|---|---|
+| surf_garden, 3840x2160 | 4.27 | 3.32 | 3.17 |
+| surf_mesa, 3840x2160 | 2.28 | 1.94 | 1.89 |
+| surf_boreas_css, 3840x2160 | 2.70 | 2.33 | 2.28 |
+| surf_olivia, 3840x2160 | 3.33 | 2.86 | 2.66 |
+| bhop_canals, 3840x2160 | 2.38 | 2.25 | 2.16 |
+| bhop_canals, 1920x1200 | 1.04 | 0.98 | 0.95 |
+| surf_whiteout, 1920x1200 | 0.90 | 0.83 | 0.84 |
+| surf_olivia, 1920x1200 | 1.12 | 1.09 | 1.14 |
+| surf_garden, 1920x1200 | 1.69 | 1.37 | 1.37 |
+| surf_mesa, 1920x1200 | 0.94 | 0.87 | 0.81 |
+
+surf_whiteout at 3840x2160 read 2.32 and 2.84 with 8 bits: too far apart to use.
+
+8 bits is not offered: 0 to 7% over 10 bits, for smooth dark areas that break into flat patches (surf_garden: neighbouring pixels of one colour 18% to 45%), because the dither comes after the scene. With the exposure held still, 10 and 16 bits differ by less than a tenth of a step of 255 on average on surf_garden and three maps without HDR light; the glow and the exposure are as Patch 2946 says. The row was clicked in Settings and stepped in `gfx_menu`, and the scene changed at once; with FSR 3 it says 16-bit. Not run on AMD, Intel or Windows.
+
 ## Patch 2952 — The unpacked lighting of big maps is kept on disk (HL2 plugin mod_vbsp.c)
 
 **Problem.** The largest lighting tables are one LZMA stream each, so one core's work however many there are: after P2944 still half of the map step on bhop_canals and more on surf_affliction, on every load.
