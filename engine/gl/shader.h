@@ -656,6 +656,7 @@ typedef struct programshared_s
 	unsigned int sunvariantepoch;	//this is shader_genericepoch
 	unsigned int sunfacts;	//what its name says to the live sun (VKBE_SunNameFacts), 0 while it has not been read
 	float sunmask;
+	unsigned int drawfacts;	//FTESurf Patch 2951: what its name says to every draw (VKBE_DrawFacts), 0 while it has not been read
 #endif
 } program_t;
 

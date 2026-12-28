@@ -8,6 +8,25 @@
 
 **Verified.** Second and later loads, main against this with P2943 and P2944, the same maps in the same order, two runs of each: bhop_canals 3.5 to 4.6 s against 2.7 to 2.8, surf_affliction 3.7 to 4.0 against 3.4 to 3.5 (one disturbed load of 6.0 on main left out). What is left there is mostly its textures. The read is 0.12 s for 167 MB, also from a cold SSD. Copies with a changed byte and cut short were unpacked again and replaced, and 200 MB and 0 MB limits kept to. Not tested: a hard disk, Windows.
 
+## Patch 2951 — Less repeated work for every draw (Vulkan vk_backend.c, vk_opaque_list.h; models on both renderers gl_alias.c)
+
+**Problem.** In heavy views a third of the main thread goes into draws, and much of that told the driver what it knew. A map's solid surfaces came in file order, so nearly every second draw changed the pipeline: 331 times a frame between 34 of them on ahop_coast. Every draw set its vertex and index buffers again, every prop the same empty bone block too, and every draw compared its program's name with about ten others.
+
+**Change.** Solid world surfaces are drawn grouped by what picks a pipeline (`vk_opaque_sort`, 1). The places are worked out once per map and never from the view, so nothing is sorted per frame and two faces in one plane resolve the same way every frame. Water, and what blends or writes no depth, comes last in the order it had. The list is now used on every Source map: it was only for sparse ones, and one water surface in view switched it off. Models are grouped by program and state before material, on OpenGL too. Buffers already bound are not bound again, and an index list's place goes into the draw's first index, so lists packed one after another share one bind (`vk_draw_reuse`, 1). `vk_partial_push` is on (1): of a draw's textures and values only the changed ones are sent. That gained nothing before, because it works between neighbours with one program. What a program's name means is read once (`VKBE_DrawFact`). A new place that starts a command buffer or binds a buffer itself must call `VKBE_ForgetBound` or clear `vk_bound`'s flags.
+
+**Verified.** Paused replays at 1920x1200 with 4x anti-aliasing and no frame cap, warm shader cache, old and new switched three times inside one run, medians (the names and the model grouping are in both, so the whole gain is a little larger):
+
+| View | Frame, old | Frame, new | Instructions, main thread |
+|---|---|---|---|
+| ahop_coast 0.7 | 1.28 ms | 1.14 ms | -10% |
+| surf_olivia 0.7 | 1.49 ms | 1.37 ms | -8% |
+| bhop_canals 0.3 | 1.18 ms | 1.09 ms | -8% |
+| surf_olivia 0.3 | 1.08 ms | 1.07 ms | -9% |
+| surf_whiteout 0.3 | 0.98 ms | 0.97 ms | -5% |
+| bhop_canals 0.7 (waits for the card) | 1.33 ms | 1.35 ms | -7% |
+
+ahop_coast 0.7, before `vk_partial_push`: pipeline changes 228 to 123, vertex buffer binds 531 to 202, index buffer binds 423 to 138. OpenGL, models only: 0 to 2% shorter. Exact pictures with the clock stopped, old against new on 17 maps at two places each: the same but for up to about 50 single pixels where two faces meet at the same depth. The Vulkan validation layer with synchronisation checks reported nothing on four maps. `tools/test_vk_opaque_list.py` checks the grouped order. Linux and Windows build. Not tested: a Radeon, Intel graphics, a real Windows PC.
+
 ## Patch 2950 — A frame limit for the title menu (engine cl_main.c, menu QC)
 
 **Change.** `fps_max_menu` (120; also `fps_max_ui`) while not in a game, connecting, loading or watching a demo. 0: `cl_maxfps`, as before. Settings finds it under "menu".

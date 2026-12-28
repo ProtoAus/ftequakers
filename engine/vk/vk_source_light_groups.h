@@ -304,6 +304,7 @@ void VKBE_SourceLightBarrier(void)
 		shaderstate.curtexnums = &r->tex;
 		shaderstate.curshader = r->material;
 		descriptorbatch.envmap = r->envmap;
+		vk_bound.vertexknown = vk_bound.indexknown = false;
 		vkCmdBindIndexBuffer(vk.rendertarg->cbuf, r->index, r->indexoffset, VK_INDEX_TYPE);
 		vkCmdBindVertexBuffers(vk.rendertarg->cbuf, 0, VK_BUFF_MAX, r->vertex, r->offsets);
 		for (first = 0; first < r->count; first += vk_source_groups.width)

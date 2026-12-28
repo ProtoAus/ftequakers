@@ -4418,7 +4418,7 @@ typedef struct
 	unsigned long long key;	//FTESurf Patch 2185: the order, precomputed: the batches are not touched while sorting
 	batch_t *b;
 } batchsort_t;
-//Patch 831's order: blended (late) last as they came; then non-alias as they came; then alias batches by shader, model,
+//Patch 831's order: blended (late) last as they came; then non-alias as they came; then alias batches by kind, shader, model,
 //surface and the rest.  A pointer's 64 bits hashed to a field: the fields only have to group equal values (a collision
 //merely splits a group), and comparing the key alone kept the qsort off the batches (13% of NaissanceE's shaft CPU before)
 static unsigned long long R_BatchSortHash(unsigned long long x, int bits)
@@ -4428,7 +4428,9 @@ static unsigned long long R_BatchSortHash(unsigned long long x, int bits)
 }
 static unsigned long long R_BatchSortKey(const batch_t *b, qboolean late)
 {
-	unsigned long long rest;
+	const shader_t *sh = b->shader->remapto ? b->shader->remapto : b->shader;
+	const texnums_t *t = b->skin ? b->skin : sh->defaulttextures;
+	unsigned long long rest, how;
 	if (late)
 		return 1ull << 63;
 	if (b->buildmeshes != R_GAlias_DrawBatch)
@@ -4438,8 +4440,16 @@ static unsigned long long R_BatchSortKey(const batch_t *b, qboolean late)
 	rest = rest * 0x100000001b3ull ^ (uintptr_t)b->envmap;
 	rest = rest * 0x100000001b3ull ^ (uintptr_t)b->fog;
 	rest = rest * 0x100000001b3ull ^ b->flags;
-	return (1ull << 62) | (R_BatchSortHash((uintptr_t)b->shader, 24) << 38) | (R_BatchSortHash((uintptr_t)b->ent->model, 20) << 18) |
-		R_BatchSortHash(rest, 18);
+	//FTESurf Patch 2951: first the materials that draw the same way (program, state, kinds of texture) together: one
+	//pipeline on Vulkan, one program on OpenGL
+	how = (uintptr_t)(sh->prog ? sh->prog : sh->numpasses ? sh->passes[0].prog : NULL);
+	how = how * 0x100000001b3ull ^ (sh->numpasses ? sh->passes[0].shaderbits : 0);
+	how = how * 0x100000001b3ull ^ (sh->flags & (SHADER_CULL_FRONT|SHADER_CULL_BACK|SHADER_POLYGONOFFSET)) ^ (sh->materialnofog ? 1 : 0);
+	if (t)
+		how = how * 0x100000001b3ull ^ ((t->bump ? 1 : 0) | (t->fullbright ? 2 : 0) | ((t->upperoverlay || t->loweroverlay) ? 4 : 0) |
+			((t->reflectcube || t->reflectmask) ? 8 : 0));
+	return (1ull << 62) | (R_BatchSortHash(how, 12) << 50) | (R_BatchSortHash((uintptr_t)b->shader, 18) << 32) |
+		(R_BatchSortHash((uintptr_t)b->ent->model, 16) << 16) | R_BatchSortHash(rest, 16);
 }
 //FTESurf Patch 2189: a stable radix sort on the key, a byte a pass (passes where every key has the same byte skipped):
 //equal keys keep the order they came in, exactly what Patch 2185's qsort did with its sequence tie-break.  glibc's qsort
