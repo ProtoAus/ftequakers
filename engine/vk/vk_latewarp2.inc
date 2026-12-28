@@ -405,7 +405,7 @@ static void VKLW2_Dead(VkResult err, const char *where)
 	if (err != VK_ERROR_OUT_OF_DATE_KHR && err != VK_SUBOPTIMAL_KHR)
 		Sys_Printf("r_latewarp 2: %s: %s\n", where, VK_VKErrorToString(err));
 	if (err == VK_ERROR_DEVICE_LOST || err == VK_ERROR_SURFACE_LOST_KHR)
-		vk.devicelost = true;
+		VK_DeviceLost(where, err);
 	__atomic_store_n(&vklw2.dead, 1, __ATOMIC_RELEASE);
 	vk.neednewswapchain = true;	//the main thread's next refresh stops this thread and makes another
 }
@@ -654,6 +654,8 @@ static const char *VKLW2_WhyNot(void)	//NULL: it can run
 		return "this graphics driver lacks what it needs";
 	if (vksmooth.loaded)
 		return "NVIDIA Smooth Motion shows the frames itself";
+	if (vkhdr.on)
+		return "the window is in HDR";	//FTESurf Patch 3012: the presenter's compute shaders write a normal picture
 	if (vid.vr || !vk.khr_swapchain || (vk.dopresent != VK_DoPresent && !lw2.engaged))
 		return "something else presents the frames";
 	if (!WL_PresenterUsable())
@@ -959,7 +961,7 @@ static void VKLW2_KeepDepth(VkImage src, VkImageLayout old, VkFormat format, uin
 		vkCmdCopyImage(cbuf, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, s->depth.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
 	}
 	set_image_layout(cbuf, src, aspect, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, old, fromaccess, from);
-	s->depth.layout = depth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+	s->depth.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;	//a copy, never an attachment, so not one of the depth layouts (VUID 01210)
 	set_image_layout(cbuf, s->depth.image, aspect, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
 		s->depth.layout, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
 	vkEndCommandBuffer(cbuf);

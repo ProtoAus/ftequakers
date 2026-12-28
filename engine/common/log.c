@@ -349,6 +349,19 @@ const char *Log_Crash (const char *what, const char *stack, const char **path)
 	return log_fatalrec;
 }
 
+//FTESurf Patch 3017: the graphics card stopped and the video restarts: the same record, but the game goes on, so a crash
+//after this may still replace it. what: the card's last work, or "".
+void Log_CardLost (const char *what)
+{
+	char line[512];
+	if (log_fatal || !FS_GameIsInitialised())
+		return;
+	Q_snprintfz(line, sizeof(line), "Sys_Error: the graphics card stopped and was restarted: %s, map %s\n", *what ? what : "no details",
+		(host_mapname.string && *host_mapname.string) ? host_mapname.string : "none");
+	Log_FatalRecord(line, "");
+	FS_WriteFile("data/crash/error.txt", log_fatalrec, strlen(log_fatalrec), FS_GAMEONLY);
+}
+
 void Con_Log (const char *s)
 {
 	Con_TailAdd(s);	//FTESurf Patch 1421

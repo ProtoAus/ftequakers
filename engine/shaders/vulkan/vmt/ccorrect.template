@@ -10,10 +10,12 @@
 #include "sys/defs.h"
 
 layout(location=0) varying vec2 tc;
+layout(location=1) flat varying float hdr;	//FTESurf Patch 3012: 2 with an HDR window, where light above white is not cut off
 #ifdef VERTEX_SHADER
 void main()
 {
 	tc = v_texcoord;
+	hdr = v_colour.a;
 	gl_Position = ftetransform();
 }
 #endif
@@ -33,6 +35,8 @@ vec3 shiftHue(vec3 rgb, float degrees)
 void main()
 {
 	vec4 scene = texture2D(s_screen, tc);
+	float above = hdr > 1.5 ? max(1.0, max(max(scene.r, scene.g), scene.b)) : 1.0;	//graded at white, and as bright as it was
+	scene.rgb /= above;
 	vec3 graded = vec3(0.0);
 	float weight = 0.0;
 #if LUT_COUNT > 0
@@ -73,6 +77,6 @@ void main()
 			shifted = mix(vec3(max(max(shifted.r, shifted.g), shifted.b)), shifted, arg_MAPSAT);
 		rgb = mix(rgb, shifted, strength);
 	}
-	gl_FragColor = vec4(rgb, scene.a);
+	gl_FragColor = vec4(rgb * above, scene.a);
 }
 #endif

@@ -576,6 +576,7 @@ static struct vk_rendertarg *VK_FSR3_Pass(struct vk_rendertarg *scene, texid_t m
 	cmd = VK_AllocFrameCBuf();
 	begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
 	vkBeginCommandBuffer(cmd, &begin);
+	VK_CardMark(cmd, "FSR 3.1 or 4");
 	set_image_layout(cmd, source->image, ca, read, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
 		VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, read, VK_ACCESS_SHADER_READ_BIT, compute);
 	set_image_layout(cmd, mv->vkimage->image, ca, read, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,

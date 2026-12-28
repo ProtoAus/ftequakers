@@ -294,6 +294,9 @@ struct vk_rendertarg
 	VkSemaphore presentsemaphore;
 	qboolean firstuse;
 	qboolean externalimage;
+	const char *name;	//FTESurf Patch 3017: a constant, for VK_CardMark
+	qboolean flat;	//FTESurf Patch 3018: its owner only draws full-screen passes into it: VKBE_RT_Gen gives it the shared depth
+	unsigned int flatgen;	//...of this vk_rt2d.depthgen; 0: a depth of its own
 	qboolean sampleddepth;	//depth is a CSQC texture's: DEPTH_STENCIL_READ_ONLY_OPTIMAL outside the pass (VKBE_RT_Begin/End)
 
 	qboolean shared;	//FTESurf Patch 2700: the presenter's compute queue reads the colour too
@@ -326,6 +329,9 @@ extern struct vulkaninfo_s
 	qboolean		khr_dedicated_allocation;		//standardised version of the above where the driver decides whether a resource is worth a dedicated allocation.
 	qboolean		khr_push_descriptor;			//more efficient descriptor streaming
 	qboolean		amd_rasterization_order;		//allows primitives to draw in any order
+	qboolean		amd_buffer_marker, ext_device_fault;	//FTESurf Patch 3017
+	qboolean		ext_hdr_metadata;	//FTESurf Patch 3012
+	qboolean		amd_anti_lag;					//FTESurf Patch 3016
 	qboolean		khr_present_id, nv_low_latency2;	//FTESurf Patch 2656: NVIDIA Reflex (vk_reflex)
 	qboolean		ext_calibrated_timestamps;		//FTESurf Patch 2204: GPU timestamps on the CPU's clock (r_pipelinehud)
 #ifdef VK_EXT_astc_decode_mode
@@ -577,6 +583,7 @@ uint32_t vk_find_memory_try(uint32_t typeBits, VkFlags requirements_mask);
 uint32_t vk_find_memory_require(uint32_t typeBits, VkFlags requirements_mask);
 
 void VK_DoPresent(struct vkframe *theframe);
+void VK_CardMark(VkCommandBuffer cmd, const char *what);	//FTESurf Patch 3017: what the card does from here on
 void VK_DeviceLost(const char *what, VkResult err);	//FTESurf Patch 2841: the next frame restarts the video
 void VK_WaitIdle(void);								//FTESurf Patch 2700: vkDeviceWaitIdle beside r_latewarp 2's presenter
 void VK_LateWarp2_Share(VkImageCreateInfo *info);	//an image the presenter's queue reads too
@@ -700,6 +707,8 @@ VkBuffer VKBE_FinishStaging(struct stagingbuf *n, vk_poolmem_t *memptr);
 void *VK_FencedBegin(void (*passed)(void *work), size_t worksize);
 void VK_FencedSubmit(void *work);
 void VK_FencedCheck(void);
+void VK_UploadSize(size_t bytes);	//FTESurf Patch 3013: between Begin and Submit
+void VK_UploadFlush(void);			//what was handed over so far goes to the card now
 void *VK_AtFrameEnd(void (*passed)(void *work), void *data, size_t worksize);
 
 
@@ -723,6 +732,9 @@ qboolean	VK_SCR_UpdateScreen			(void);
 
 void	VKBE_RenderToTextureUpdate2d(qboolean destchanged);
 struct vk_rendertarg *VKBE_RT2D_Bound(void);	//the CSQC 2D target being drawn into, or NULL
+void	VKBE_WantObjectMotion(qboolean want);	//FTESurf Patch 3014: the view drawn next collects what moves in it
+void	VKBE_DrawObjectMotion(const double *prevpv, const double *pv, const float *size);
+void	VKBE_ForgetObjectMotion(void);
 void	VKBE_WantSkyDepth(qboolean want);	//FTESurf Patch 2697: keep the 3D sky's depth of the view drawn next
 texid_t	VKBE_SkyDepth(void);			//and that copy, or NULL: no 3D sky was drawn
 void	VKBE_RT2D_Release(void);			//end a CSQC 2D target QC left bound (frame end)

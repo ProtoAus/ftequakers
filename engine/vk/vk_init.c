@@ -66,6 +66,14 @@ static cvar_t vk_memory_saver					= CVARD ("vk_memory_saver",			"1", "When the g
 static cvar_t vk_memory_status					= CVARFD("vk_memory_status", "", CVAR_NOSET|CVAR_NOSAVE, "What this map did without because the graphics card is full: \"small\" some textures are smaller, \"slow\" something is in the computer's memory. Empty: nothing.");
 static cvar_t vk_usememorypools					= CVARFD("vk_usememorypools",			"",	CVAR_VIDEOLATCH, "Allocates memory pools for sub allocations. Vulkan has a limit to the number of memory allocations allowed so this should always be enabled, however at this time FTE is unable to reclaim pool memory, and would require periodic vid_restarts to flush them.");
 static cvar_t vk_khr_get_memory_requirements2	= CVARFD("vk_khr_get_memory_requirements2", "", CVAR_VIDEOLATCH, "Enable extended memory info querires");
+static cvar_t vk_upload_groups = CVARFD("vk_upload_groups", "1", CVAR_NOTFROMSERVER, "Hand new textures and models to the graphics card in groups. 0: one at a time, for testing.");	//FTESurf Patch 3013
+//FTESurf Patch 3012: vk_hdr.inc
+static cvar_t vk_hdr = CVARFD("vk_hdr", "0", CVAR_ARCHIVE, "Vulkan only: HDR for a monitor that has it switched on. Lamps, the sky and the sun may be brighter than white. 0 off, 1 on.");
+static cvar_t vk_hdr_white = CVARFD("vk_hdr_white", "203", CVAR_ARCHIVE, "With vk_hdr: how bright white is, in nits.");
+static cvar_t vk_hdr_peak = CVARFD("vk_hdr_peak", "1000", CVAR_ARCHIVE, "With vk_hdr: the brightest your monitor can show, in nits.");
+static cvar_t vk_hdr_status = CVARFD("vk_hdr_status", "", CVAR_NOSET|CVAR_NOSAVE, "Read-only: whether HDR is on, or why it is not.");
+static cvar_t vk_amd_buffer_marker				= CVARFD("vk_amd_buffer_marker",		"", CVAR_VIDEOLATCH, "The card notes which pass it is on, so that a report of a card that stopped can say so.");	//FTESurf Patch 3017
+static cvar_t vk_ext_device_fault				= CVARFD("vk_ext_device_fault",			"", CVAR_VIDEOLATCH, "Ask the driver for details when the card stops.");
 static cvar_t vk_ext_memory_budget				= CVARFD("vk_ext_memory_budget",		"", CVAR_VIDEOLATCH, "Ask the driver how much graphics memory is left, other programs counted (vk_memory_saver).");	//FTESurf Patch 2927
 static cvar_t vk_khr_dedicated_allocation		= CVARFD("vk_khr_dedicated_allocation",	"", CVAR_VIDEOLATCH, "Flag vulkan memory allocations as dedicated, where applicable.");
 static cvar_t vk_khr_push_descriptor			= CVARFD("vk_khr_push_descriptor",		"", CVAR_VIDEOLATCH, "Enables better descriptor streaming.");
@@ -116,8 +124,9 @@ void VK_RegisterVulkanCvars(void)
 	Cvar_Register (&vk_debug,					VKRENDEREROPTIONS);
 	Cvar_Register (&vk_dualqueue,				VKRENDEREROPTIONS);
 	Cvar_Register (&vk_gpu_profile, VKRENDEREROPTIONS);
+	Cvar_Register (&vk_upload_groups, VKRENDEREROPTIONS);	//FTESurf Patch 3013
 	{
-		extern cvar_t vk_source_world_warm, vk_source_world_warm_threads, vk_source_world_warm_late, vk_late_pipelines, vk_opaquelist, vk_opaque_sort, vk_draw_reuse, vk_refract_swap, vk_refract_rects;
+		extern cvar_t vk_source_world_warm, vk_source_world_warm_threads, vk_source_world_warm_late, vk_late_pipelines, vk_object_motion, vk_opaquelist, vk_opaque_sort, vk_draw_reuse, vk_refract_swap, vk_refract_rects;
 		Cvar_Register(&vk_opaquelist, VKRENDEREROPTIONS);
 		Cvar_Register(&vk_opaque_sort, VKRENDEREROPTIONS);	//FTESurf Patch 2951
 		Cvar_Register(&vk_draw_reuse, VKRENDEREROPTIONS);
@@ -133,6 +142,7 @@ void VK_RegisterVulkanCvars(void)
 			Cvar_Register(&vk_source_world_warm_latethreads, VKRENDEREROPTIONS);
 		}
 		Cvar_Register(&vk_late_pipelines, VKRENDEREROPTIONS);	//FTESurf Patch 2815
+		Cvar_Register(&vk_object_motion, VKRENDEREROPTIONS);	//FTESurf Patch 3014
 		{
 			extern cvar_t vk_gpu_skinning, vk_source_sun_kept, vk_source_sun_reuse;
 			Cvar_Register(&vk_source_sun_kept, VKRENDEREROPTIONS);	//FTESurf Patch 2502
@@ -163,6 +173,7 @@ void VK_RegisterVulkanCvars(void)
 	Cvar_Register (&vk_smooth_motion, VKRENDEREROPTIONS);	//FTESurf Patch 2693
 	Cvar_Register (&vk_smooth_motion_status, VKRENDEREROPTIONS);
 #endif
+	Cvar_Register (&vk_amd_anti_lag, VKRENDEREROPTIONS);	//FTESurf Patch 3016
 #ifdef VKLAT_REFLEX
 	Cvar_Register (&vk_nv_low_latency2, VKRENDEREROPTIONS);
 #endif
@@ -229,6 +240,12 @@ void VK_RegisterVulkanCvars(void)
 	Cvar_Register (&vk_memory_status,			VKRENDEREROPTIONS);
 
 	Cvar_Register (&vk_khr_get_memory_requirements2,VKRENDEREROPTIONS);
+	Cvar_Register (&vk_hdr,							VKRENDEREROPTIONS);	//FTESurf Patch 3012
+	Cvar_Register (&vk_hdr_white,					VKRENDEREROPTIONS);
+	Cvar_Register (&vk_hdr_peak,					VKRENDEREROPTIONS);
+	Cvar_Register (&vk_hdr_status,					VKRENDEREROPTIONS);
+	Cvar_Register (&vk_amd_buffer_marker,			VKRENDEREROPTIONS);	//FTESurf Patch 3017
+	Cvar_Register (&vk_ext_device_fault,			VKRENDEREROPTIONS);
 	Cvar_Register (&vk_ext_memory_budget,			VKRENDEREROPTIONS);
 	Cvar_Register (&vk_khr_dedicated_allocation,	VKRENDEREROPTIONS);
 	Cvar_Register (&vk_khr_push_descriptor,			VKRENDEREROPTIONS);
@@ -310,6 +327,7 @@ static void VK_Shutdown_PostProc(void);
 static void VKAE_ReleaseBuffer(void);
 static void VKAE_Reset(void);
 static VkSampleCountFlags vk_float_scene_samples, vk_rgb10_scene_samples;
+#include "vk_hdr.inc"	//FTESurf Patch 3012
 
 /*FTESurf Patch 2946: the scene in 10 bits a colour instead of 16-bit floats, half the memory to read, write and resolve at
   four samples a pixel. It holds nothing brighter than full white, so a map without HDR light, bloom or a brightness control
@@ -325,7 +343,7 @@ static qboolean VK_SceneTenBit(void)
 	static qboolean tenbit;
 	const float gamma = max(v_gamma.value, 0.01f), power = v_gammainverted.ival ? gamma : 1/gamma;
 	const float boost = max(v_contrastboost.value, 0.01f);
-	if (!(vk_rgb10_scene_samples & vk.multisamplebits) || !cl.worldmodel || cl.worldmodel->loadstate != MLS_LOADED ||
+	if (vkhdr.on || !(vk_rgb10_scene_samples & vk.multisamplebits) || !cl.worldmodel || cl.worldmodel->loadstate != MLS_LOADED ||
 		r_hdr_framebuffer.ival || (vid.flags & (VID_SRGBAWARE|VID_FP16)) ||	//asked for, or linear light, which needs finer steps in the dark
 		r_taa.ival || vk_dlss.ival || vk_dlss_nr.ival || r_upscale.ival >= 3)	//what keeps a history has floats
 		return false;
@@ -341,7 +359,7 @@ static qboolean VK_SceneTenBit(void)
 }
 unsigned int VK_SourceSceneFormat(qboolean scene_gamma)
 {
-	if (!scene_gamma)
+	if (!scene_gamma && !vkhdr.on)
 		return 0;
 	if (VK_SceneTenBit())
 		return RP_RGB10;
@@ -673,10 +691,13 @@ static void VK_DestroyVkTexture_Delayed(void *w)
 /*FTESurf Patch 2841: the card, or our window on it, stopped working. This used to close the game in most places. The next
   VK_SCR_UpdateScreen restarts the video instead, and a card that keeps failing hands over to OpenGL; at start-up
   VK_Init fails and renderer.c tries the next renderer. Any thread.*/
+#include "vk_cardlost.inc"
 void VK_DeviceLost(const char *what, VkResult err)
 {
 	if (!vk.devicelost)
 		Con_Printf(CON_ERROR "Vulkan stopped working (%s: %s)\n", what, VK_VKErrorToString(err));
+	if (err == VK_ERROR_DEVICE_LOST && !__atomic_exchange_n(&vkcm.told, 1, __ATOMIC_ACQ_REL))
+		VK_CardLost_Tell();	//FTESurf Patch 3017
 	vk.devicelost = true;
 	vk.neednewswapchain = true;
 }
@@ -749,6 +770,7 @@ static void VK_DestroySwapChain(void)
 {
 	uint32_t i;
 
+	VK_UploadFlush();	//FTESurf Patch 3013: before the queue is drained: below, a fence that has not passed counts as never submitted
 #ifdef MULTITHREAD
 	if (vk.submitcondition)
 	{
@@ -829,7 +851,8 @@ static void VK_DestroySwapChain(void)
 		vk.backbufs[i].colour.view = VK_NULL_HANDLE;
 		if (vk.backbufs[i].colour.mem.memory)	//FTESurf Patch 2700: an off-screen one is ours, not a swapchain's
 			VK_DestroyVkTexture(&vk.backbufs[i].colour);
-		VK_DestroyVkTexture(&vk.backbufs[i].depth);
+		if (!i)	//FTESurf Patch 3018: one for all of them
+			VK_DestroyVkTexture(&vk.backbufs[i].depth);
 		VK_DestroyVkTexture(&vk.backbufs[i].mscolour);
 		vkDestroySemaphore(vk.device, vk.backbufs[i].presentsemaphore, vkallocationcb);
 	}
@@ -943,6 +966,8 @@ static qboolean VK_CreateSwapChain(void)
 
 	VkFormat oldformat = vk.backbufformat;
 	VkFormat olddepthformat = vk.depthformat;
+	VkFormat windowformat;	//vk.backbufformat, or HDR10's
+	qboolean hdr;
 
 	vk.dopresent(NULL);	//make sure they're all pushed through.
 #ifdef VKLW2
@@ -956,6 +981,8 @@ static qboolean VK_CreateSwapChain(void)
 	vk_submissionthread.modified = false;
 	vk_waitfence.modified = false;
 	vid_multisample.modified = false;
+	windowformat = VK_FORMAT_UNDEFINED;
+	hdr = false;
 
 	vk.acquireburst = 0;
 	memset(vk.acquiresource, 0, sizeof(vk.acquiresource));
@@ -1153,6 +1180,7 @@ static qboolean VK_CreateSwapChain(void)
 			if (!vk.swapchain)	//only warn on vid_restart, otherwise its annoying when resizing.
 				Con_Printf("Warning: vulkan graphics driver does not support VK_PRESENT_MODE_IMMEDIATE_KHR.\n");
 
+		hdr = VK_HDR_Choose(surffmts, &fmtcount);	//FTESurf Patch 3012
 		vk.srgbcapable = false;
 		swapinfo.imageColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
 		swapinfo.imageFormat = VK_FORMAT_UNDEFINED;
@@ -1269,8 +1297,20 @@ static qboolean VK_CreateSwapChain(void)
 			}
 		}
 
+		if (hdr != vkhdr.on)
+		{	//FTESurf Patch 3012: a Wayland window has one colour space at a time, so the old swapchain goes first
+			if (vk.swapchain)
+				VK_DestroySwapChain();
+			swapinfo.oldSwapchain = VK_NULL_HANDLE;
+			vkhdr.on = hdr;
+		}
+		if (hdr)
+		{
+			swapinfo.imageFormat = windowformat = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+			swapinfo.imageColorSpace = VK_COLOR_SPACE_HDR10_ST2084_EXT;
+		}
 #ifdef VKLW2
-		if (VKLW2_Wanted())
+		if (VKLW2_Wanted() && !hdr)
 		{	//FTESurf Patch 2700: the presenter's swapchain instead, off-screen backbuffers for us
 			VK_DestroySwapChain();	//a window has one swapchain at a time
 			offscreen = VKLW2_Open(&surfcaps, presentmode, presentmodes, surffmts, fmtcount, swapinfo.imageExtent.width, swapinfo.imageExtent.height);
@@ -1318,6 +1358,12 @@ static qboolean VK_CreateSwapChain(void)
 		err = vkCreateSwapchainKHR(vk.device, &swapinfo, vkallocationcb, &newvkswapchain);
 		if (err != VK_SUCCESS)
 		{	//with an old one (a window) the next frame tries again without it
+			if (hdr && err != VK_ERROR_DEVICE_LOST && err != VK_ERROR_SURFACE_LOST_KHR)
+			{	//FTESurf Patch 3012: a normal window then
+				vkhdr.refused = true;
+				VK_DestroySwapChain();
+				return false;
+			}
 			if (swapinfo.oldSwapchain && err != VK_ERROR_DEVICE_LOST && err != VK_ERROR_SURFACE_LOST_KHR)
 				Con_Printf(CON_WARNING"vkCreateSwapchainKHR(%u * %u) failed with error %s\n", swapinfo.imageExtent.width, swapinfo.imageExtent.height, VK_VKErrorToString(err));
 			else
@@ -1332,6 +1378,7 @@ static qboolean VK_CreateSwapChain(void)
 			VK_DestroySwapChain();
 		}
 		vk.swapchain = newvkswapchain;
+		VK_HDR_Tell();
 
 		VkAssert(vkGetSwapchainImagesKHR(vk.device, vk.swapchain, &vk.backbuf_count, NULL));
 		images = malloc(sizeof(VkImage)*vk.backbuf_count);
@@ -1442,6 +1489,10 @@ havebackbuffers:;
 		rpassflags &= ~RP_PRESENTABLE;
 		fb_info.attachmentCount = 2;
 	}
+	if (windowformat == VK_FORMAT_UNDEFINED)
+		windowformat = vk.backbufformat;
+	else
+		rpassflags |= RP_RGB10;	//FTESurf Patch 3012
 	fb_info.renderPass = VK_GetRenderPass(RP_FULLCLEAR|rpassflags);
 	fb_info.pAttachments = attachments;
 	fb_info.width = swapinfo.imageExtent.width;
@@ -1455,10 +1506,11 @@ havebackbuffers:;
 	{
 		VkImageViewCreateInfo ivci = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
 
+		vk.backbufs[i].rpassflags = rpassflags;
 		vk.backbufs[i].colour.image = images[i];
 		DebugSetName(VK_OBJECT_TYPE_IMAGE, (uint64_t)vk.backbufs[i].colour.image, "backbuffer");
 
-		ivci.format = vk.backbufformat;
+		ivci.format = windowformat;
 //		ivci.components.r = VK_COMPONENT_SWIZZLE_R;
 //		ivci.components.g = VK_COMPONENT_SWIZZLE_G;
 //		ivci.components.b = VK_COMPONENT_SWIZZLE_B;
@@ -1480,6 +1532,14 @@ havebackbuffers:;
 		vk.backbufs[i].firstuse = true;
 
 		//create the depth buffer texture. possibly multisampled.
+		//FTESurf Patch 3018: one for all images. Each frame clears it, and the render passes' dependency on earlier
+		//depth writes keeps the frames apart.
+		if (i)
+		{
+			vk.backbufs[i].depth = vk.backbufs[0].depth;
+			attachments[1] = vk.backbufs[0].depth.view;
+		}
+		else
 		{
 			//depth image
 			{
@@ -1535,7 +1595,7 @@ havebackbuffers:;
 				VkImageCreateInfo mscolourinfo = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
 				mscolourinfo.flags = 0;
 				mscolourinfo.imageType = VK_IMAGE_TYPE_2D;
-				mscolourinfo.format = vk.backbufformat;
+				mscolourinfo.format = windowformat;
 				mscolourinfo.extent.width = swapinfo.imageExtent.width;
 				mscolourinfo.extent.height = swapinfo.imageExtent.height;
 				mscolourinfo.extent.depth = 1;
@@ -1558,7 +1618,7 @@ havebackbuffers:;
 			//mscolour view
 			{
 				VkImageViewCreateInfo mscolourviewinfo = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
-				mscolourviewinfo.format = vk.backbufformat;
+				mscolourviewinfo.format = windowformat;
 				mscolourviewinfo.components.r = VK_COMPONENT_SWIZZLE_IDENTITY;
 				mscolourviewinfo.components.g = VK_COMPONENT_SWIZZLE_IDENTITY;
 				mscolourviewinfo.components.b = VK_COMPONENT_SWIZZLE_IDENTITY;
@@ -2656,8 +2716,56 @@ static void VK_FreeUploadFences(void)
 		vkDestroyFence(vk.device, vk_idleuploadfences[--vk_numidleuploadfences], vkallocationcb);
 }
 
+/*FTESurf Patch 3013: uploads go to the card in groups. Each texture, mesh and block of streamed data had a command buffer, a
+  fence and a vkQueueSubmit of its own: thousands in a map load, dozens in a frame with new things in sight. Now VK_FencedBegin
+  hands out one open command buffer to all of them, and it goes off
+  - ahead of anything else that is submitted (VK_Submit_Work), so the card sees the same order as before,
+  - once it holds VK_UPLOADS_COUNT uploads or VK_UPLOADS_BYTES of them, so the card starts early and memory comes back,
+  - before anybody asks whether an upload is done (VK_FencedCheck).
+  Each upload brings its own barriers, which work inside one command buffer as they did between two. Main thread only.*/
+#define VK_UPLOADS_COUNT 64
+#define VK_UPLOADS_BYTES (16u*1024*1024)
+struct vk_uploadgroup
+{
+	struct vk_fencework w;	//its command buffer is the uploads'
+	struct vk_fencework *items, **link;
+};
+static struct
+{
+	struct vk_uploadgroup *open;
+	unsigned int recording;	//begun and not yet handed over
+	unsigned int count;
+	size_t bytes;
+	unsigned int uploads, groups;	//VK_UploadCensus
+} vk_uploads;
+static void VK_UploadGroupDone(void *work)
+{
+	struct vk_uploadgroup *g = work;
+	struct vk_fencework *w;
+	while ((w = g->items))
+	{
+		g->items = w->next;
+		if (w->Passed)
+			w->Passed(w);
+		Z_Free(w);
+	}
+}
+void VK_UploadFlush(void)
+{
+	struct vk_uploadgroup *g = vk_uploads.open;
+	if (!g || vk_uploads.recording)
+		return;
+	vk_uploads.open = NULL;	//first: VK_Submit_Work comes here again
+	vk_uploads.count = vk_uploads.bytes = 0;
+	vk_uploads.groups++;
+	VkAssert(vkEndCommandBuffer(g->w.cbuf));
+	g->w.fence = VK_TakeUploadFence();
+	VK_Submit_Work(g->w.cbuf, VK_NULL_HANDLE, 0, VK_NULL_HANDLE, g->w.fence, NULL, &g->w);
+}
+
 void VK_FencedCheck(void)
 {
+	VK_UploadFlush();
 	while(vk.fencework)
 	{
 		VkResult err;
@@ -2700,45 +2808,61 @@ void VK_FencedCheck(void)
 void *VK_FencedBegin(void (*passed)(void *work), size_t worksize)
 {
 	struct vk_fencework *w = BZ_Malloc(worksize?worksize:sizeof(*w));
+	struct vk_uploadgroup *g = vk_uploads.open;
 
 	VkCommandBufferAllocateInfo cbai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
 	VkCommandBufferInheritanceInfo cmdinh = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO};
 	VkCommandBufferBeginInfo cmdinf = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-	cbai.commandPool = vk.cmdpool;
-	cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-	cbai.commandBufferCount = 1;
-	VkAssert(vkAllocateCommandBuffers(vk.device, &cbai, &w->cbuf));
-	DebugSetName(VK_OBJECT_TYPE_COMMAND_BUFFER, (uint64_t)w->cbuf, "VK_FencedBegin");
-	cmdinf.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-	cmdinf.pInheritanceInfo = &cmdinh;
-	VkAssert(vkBeginCommandBuffer(w->cbuf, &cmdinf));
+	if (!g)
+	{	//FTESurf Patch 3013
+		g = vk_uploads.open = Z_Malloc(sizeof(*g));
+		g->link = &g->items;
+		g->w.Passed = VK_UploadGroupDone;
+		cbai.commandPool = vk.cmdpool;
+		cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+		cbai.commandBufferCount = 1;
+		VkAssert(vkAllocateCommandBuffers(vk.device, &cbai, &g->w.cbuf));
+		DebugSetName(VK_OBJECT_TYPE_COMMAND_BUFFER, (uint64_t)g->w.cbuf, "VK_FencedBegin");
+		cmdinf.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+		cmdinf.pInheritanceInfo = &cmdinh;
+		VkAssert(vkBeginCommandBuffer(g->w.cbuf, &cmdinf));
+		VK_CardMark(g->w.cbuf, "uploads");
+	}
+	vk_uploads.recording++;
 
+	w->cbuf = g->w.cbuf;
+	w->fence = VK_NULL_HANDLE;
 	w->Passed = passed;
 	w->next = NULL;
 
 	return w;
 }
-//end+submit a commandbuffer, and set up a fence so we know when its complete. this is not within the context of any frame, so make sure any textures are safe to rewrite early...
+//hand an upload over: its group goes to the card, with a fence so we know when its complete. this is not within the context of any frame, so make sure any textures are safe to rewrite early...
 //completion can be signalled before the current frame finishes, so watch out for that too.
+static struct vk_uploadgroup *VK_UploadAdd(struct vk_fencework *w)
+{
+	struct vk_uploadgroup *g = vk_uploads.open;
+	*g->link = w;
+	g->link = &w->next;
+	vk_uploads.recording--;
+	vk_uploads.uploads++;
+	return g;
+}
+void VK_UploadSize(size_t bytes)
+{	//what the upload being recorded keeps in memory until it is done
+	vk_uploads.bytes += bytes;
+}
 void VK_FencedSubmit(void *work)
 {
-	struct vk_fencework *w = work;
-
-	if (w->cbuf)
-		VkAssert(vkEndCommandBuffer(w->cbuf));
-
-	//check if we can release anything yet.
-	VK_FencedCheck();
-
-	w->fence = VK_TakeUploadFence();
-
-	VK_Submit_Work(w->cbuf, VK_NULL_HANDLE, 0, VK_NULL_HANDLE, w->fence, NULL, w);
+	VK_UploadAdd(work);
+	if (++vk_uploads.count >= VK_UPLOADS_COUNT || vk_uploads.bytes >= VK_UPLOADS_BYTES || !vk_upload_groups.ival)
+		VK_FencedCheck();	//and see if we can release anything yet
 }
 
 void VK_FencedSync(void *work)
 {
-	struct vk_fencework *w = work;
-	VK_FencedSubmit(w);
+	struct vk_uploadgroup *g = VK_UploadAdd(work);
+	VK_UploadFlush();	//the group is freed in VK_FencedCheck, not before
 
 #ifdef MULTITHREAD
 	//okay, this is crazy, but it ensures that the work was submitted BEFORE the WaitForFence call.
@@ -2767,7 +2891,7 @@ void VK_FencedSync(void *work)
 #endif
 
 	//fixme: waiting for the fence while it may still be getting created by the worker is unsafe.
-	VkAssert(vkWaitForFences(vk.device, 1, &w->fence, VK_FALSE, UINT64_MAX));
+	VkAssert(vkWaitForFences(vk.device, 1, &g->w.fence, VK_FALSE, UINT64_MAX));
 }
 
 //called to schedule the release of a resource that may be referenced by an active command buffer.
@@ -2811,6 +2935,8 @@ static unsigned int atlas_requests, atlas_hits;
 
 void VK_UploadCensus(void)
 {
+	Con_Printf("  uploads: %u in %u groups\n", vk_uploads.uploads, vk_uploads.groups);
+	vk_uploads.uploads = vk_uploads.groups = 0;
 	Con_Printf("  4 MiB atlas updates: %u requests, %u reused, %u slots allocated\n",
 		atlas_requests, atlas_hits, atlas_stages.allocated);
 	atlas_requests = atlas_hits = 0;
@@ -3233,6 +3359,7 @@ qboolean VK_LoadTextureMips (texid_t tex, const struct pendingtextureinfo *mips)
 		VK_DestroyTexture(tex);	// defer the replaced image until its frame completes
 	fence = VK_FencedBegin(VK_TextureLoaded, sizeof(*fence));
 	fence->stage = stage;
+	VK_UploadSize(bci.size);
 	vkloadcmd = fence->w.cbuf;
 	{
 		VkImageMemoryBarrier imgbarrier = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
@@ -3366,6 +3493,7 @@ qboolean VK_UpdateTextureRows(texid_t tex, uploadfmt_t encoding, int width, int 
 
 	fence = VK_FencedBegin(VK_TextureLoaded, sizeof(*fence));
 	fence->stage = stage;
+	VK_UploadSize(bci.size);
 	barrier.image = img->image;
 	barrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
 	barrier.subresourceRange.levelCount = barrier.subresourceRange.layerCount = 1;
@@ -3699,8 +3827,8 @@ static struct
 	qboolean valid, dlss;
 } vkmotion;
 
-// Generate a signed, pre-HUD camera-motion texture. This reconstructs static geometry only;
-// animated objects, refraction and portal contents need independent motion inputs.
+// Generate a signed, pre-HUD motion texture. This reconstructs static geometry; VKBE_DrawObjectMotion adds what moves by
+// itself (P3014). Limbs, refraction and portal contents would need independent motion inputs.
 //FTESurf Patch 2697: pixels no world covers show the sky. A 3D sky's own depth and camera place them (VKBE_CopySkyDepth);
 //a skybox is infinitely far away, so only turning moves it.
 static texid_t VK_MotionVectors(struct vk_rendertarg *scene, const pxrect_t *rect, const double *pv,
@@ -3782,6 +3910,8 @@ static texid_t VK_MotionVectors(struct vk_rendertarg *scene, const pxrect_t *rec
 	R2D_ScalePic(0, 0, vid.fbvwidth, vid.fbvheight, vkmotion.write);
 	if (R2D_Flush)
 		R2D_Flush();
+	if (history)
+		VKBE_DrawObjectMotion(vkmotion.prevpv, pv, size);	//FTESurf Patch 3014
 	VKBE_RT2D_Release();
 	VKBE_TAAUniforms(NULL, NULL, NULL, NULL);
 	vk.sourcedepth = olddepth;
@@ -4076,6 +4206,7 @@ static void VK_Shutdown_PostProc(void)
 	R_UnloadShader(vkmotion.write);
 	R_UnloadShader(vkmotion.preview);
 	memset(&vkmotion, 0, sizeof(vkmotion));
+	VKBE_ForgetObjectMotion();	//FTESurf Patch 3014
 	if (vk_sourceoverlay_shader)
 		R_UnloadShader(vk_sourceoverlay_shader);
 	vk_sourceoverlay_shader = NULL;
@@ -4542,6 +4673,7 @@ void VK_R_RenderEye(texid_t image, const pxrect_t *viewport, const vec4_t fovove
 	VK_SetupViewPortProjection(false, eyematrix, fovoverride, projmatrix);
 
 	rt = &postproc[postproc_buf++%countof(postproc)];
+	rt->flat = false;
 	rt->rpassflags |= RP_VR;
 	VKBE_RT_Gen(rt, image?image->vkimage:NULL, 320, 200, false, RT_IMAGEFLAGS);
 	VKBE_RT_Begin(rt);
@@ -4695,6 +4827,7 @@ struct vkae_read
 	unsigned int generation;
 	int width;
 	qboolean bgra;
+	qboolean half;	//FTESurf Patch 3012: half floats, from HDR's stand-in for the window
 	float exposure;
 };
 
@@ -4705,7 +4838,19 @@ static void VKAE_Complete(void *data)
 	if (read->generation == vkae.generation && vk_source_autoexposure.ival && r_autoexposure.ival &&
 		vkae.world == cl.worldmodel && vkae.servercount == cl.servercount)
 	{
-		float measured = R_SourceExposureMeasure(vkae.mapped, read->width, read->bgra, read->exposure);
+		static qbyte px[SOURCE_AE_ROWS][SOURCE_AE_COLS][4];
+		float measured;
+		if (read->half)
+		{	//only the pixels the meter looks at, which are then the whole width
+			int r, c, i;
+			for (r = 0; r < SOURCE_AE_ROWS; r++)
+				for (c = 0; c < SOURCE_AE_COLS; c++)
+					for (i = 0; i < 3; i++)
+						px[r][c][i] = VK_HDR_Byte(((const unsigned short*)vkae.mapped)[(r * read->width + (c*2+1) * read->width / (SOURCE_AE_COLS*2)) * 4 + i]);
+			measured = R_SourceExposureMeasure(px[0][0], SOURCE_AE_COLS, false, read->exposure);
+		}
+		else
+			measured = R_SourceExposureMeasure(vkae.mapped, read->width, read->bgra, read->exposure);
 		R_SourceExposureApply(&vkae.target, measured, vkae.lastread, vkae.lastframe);
 		R_SourceExposureTrace("VK", "consume", vkae.lastread, read->exposure, vkae.target);
 	}
@@ -4725,7 +4870,8 @@ static qboolean VKAE_Copy(struct vk_rendertarg *screen, struct vk_rendertarg *so
 	struct vkae_read read;
 	int r;
 
-	if ((source->rpassflags & (RP_COLOURMASK | RP_VR)) || (screen->rpassflags & RP_PRESENTABLE) ||
+	read.half = onscreen && vkhdr.on && (source->rpassflags & RP_FP16);
+	if ((!read.half && (source->rpassflags & RP_COLOURMASK)) || (source->rpassflags & RP_VR) || (screen->rpassflags & RP_PRESENTABLE) ||
 		(!onscreen && layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) ||
 		x < 0 || y < 0 || width < SOURCE_AE_COLS || height < SOURCE_AE_ROWS ||
 		x + width > source->width || y + height > source->height)
@@ -4741,7 +4887,7 @@ static qboolean VKAE_Copy(struct vk_rendertarg *screen, struct vk_rendertarg *so
 	default:
 		return false;
 	}
-	if (!VKAE_EnsureBuffer((VkDeviceSize)width * 4 * SOURCE_AE_ROWS))
+	if (!VKAE_EnsureBuffer((VkDeviceSize)width * (read.half ? 8 : 4) * SOURCE_AE_ROWS))
 		return false;
 	read.generation = vkae.generation;
 	read.width = width;
@@ -4756,7 +4902,7 @@ static qboolean VKAE_Copy(struct vk_rendertarg *screen, struct vk_rendertarg *so
 		attachment, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
 	for (r = 0; r < SOURCE_AE_ROWS; ++r)
 	{
-		rows[r].bufferOffset = (VkDeviceSize)r * width * 4;
+		rows[r].bufferOffset = (VkDeviceSize)r * width * (read.half ? 8 : 4);
 		rows[r].imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
 		rows[r].imageSubresource.layerCount = 1;
 		rows[r].imageOffset.x = x;
@@ -4797,6 +4943,8 @@ static struct vk_rendertarg *VK_PostProcessTarget(struct vk_rendertarg *source,
 		// Like GL, keep HDR values through all intermediate post passes.
 		// In particular the following bloom filter must see highlights above 1.
 		target->rpassflags = source->rpassflags & RP_COLOURMASK;
+		target->flat = true;	//FTESurf Patch 3018
+		target->name = pass;
 		VKBE_RT_Gen(target, NULL, rect->width, rect->height, false, RT_IMAGEFLAGS);
 	}
 	if (r_capturelog.ival && !r_refdef.recurse)
@@ -4896,6 +5044,8 @@ static struct vk_rendertarg *VK_FSR_Pass(struct vk_rendertarg *source, struct vk
 			sharpen ? (final ? " rcas-final" : " rcas") : "");
 
 	up->rpassflags = source->rpassflags & RP_COLOURMASK;	//the scene's precision, without its multisampling
+	up->flat = sharp->flat = true;
+	up->name = sharp->name = "FSR 1";
 	VKBE_RT_Gen(up, NULL, rect->width, rect->height, false, RT_IMAGEFLAGS);
 	vk.sourcecolour = &source->q_colour;
 	VKBE_RT_Begin(up);
@@ -5163,7 +5313,7 @@ static void VK_LateWarp_Composite(void)
 	if (vk.window != vklw_hud)
 		return;
 	VK_LateWarp_TargetEnd(vklw_hud);
-	vk.window = vk.frame->backbuf;
+	vk.window = VK_HDR_Window();
 	VK_Set2D();
 #ifdef VKLW2
 	if (lw2.engaged)
@@ -5203,6 +5353,7 @@ void	VK_R_RenderView				(void)
 {
 	if (vk.frame && vk.window == vklw_hud && vk.rendertarg == vk.window && vid.fbpwidth && vid.fbpheight && LateWarp_ViewQualifies())
 	{
+		vklw_scene->rpassflags = vkhdr.on ? RP_FP16 : 0;	//FTESurf Patch 3012
 		VKBE_RT_Gen(vklw_scene, NULL, vklw_hud->width, vklw_hud->height, false, RT_IMAGEFLAGS);
 		VKBE_RT_Begin(vklw_scene);
 		vk.window = vklw_scene;
@@ -5557,6 +5708,8 @@ static void VK_R_RenderView_Window(void)
 		r_refdef.pxrect.x = 0;
 		r_refdef.pxrect.y = 0;
 		rt = &postproc[postproc_buf++%countof(postproc)];
+		rt->flat = false;	//the scene needs its depth
+		rt->name = "the view";
 		rt->rpassflags = 0;
 		if (vk.multisamplebits!=VK_SAMPLE_COUNT_1_BIT)
 			rt->rpassflags |= RP_MULTISAMPLE;
@@ -5588,6 +5741,7 @@ static void VK_R_RenderView_Window(void)
 		if (blurpass && rt != rtscreen)
 			blurscene = rt;
 		VKBE_WantSkyDepth(motionview || dlssview || fsr3view || nrview);	//FTESurf Patch 2697
+		VKBE_WantObjectMotion(motionview || dlssview || fsr3view || nrview);	//FTESurf Patch 3014
 		if (motionview || dlssview || fsr3view || nrview)
 		{
 			double view[16], proj[16];
@@ -5833,8 +5987,9 @@ static void VK_R_RenderView_Window(void)
 			rt = VK_PostProcessTarget(rt, rtscreen, &screenrect, "colour-grade");
 			if (rt != rtscreen)
 				VKBE_RT_Begin(rt);
-			R2D_ImageColours(1, 1, 1, 1);
+			R2D_ImageColours(1, 1, 1, vkhdr.on ? 2 : 1);	//FTESurf Patch 3012: 2 keeps the light above white
 			R2D_Image(r_refdef.vrect.x, r_refdef.vrect.y, r_refdef.vrect.width, r_refdef.vrect.height, 0, 0, 1, 1, colourpostproc);
+			R2D_ImageColours(1, 1, 1, 1);
 			if (R2D_Flush)
 				R2D_Flush();
 			if (rt != rtscreen)
@@ -6208,7 +6363,7 @@ char	*VKVID_GetRGBInfo			(int *bytestride, int *truevidwidth, int *truevidheight
 	//so yeah, 3 copies. life sucks.
 	//blit requires support for VK_IMAGE_USAGE_TRANSFER_DST_BIT on our image, which means we need optimal, which means we can't directly map it, which means we need the buffer copy too.
 	//this might be relaxed on mobile, but who really takes screenshots on mobiles anyway?!? anyway, video capture shouldn't be using this either way so top performance isn't a concern
-	if (VK_SCR_GrabBackBuffer())
+	if (!vkhdr.on && VK_SCR_GrabBackBuffer())	//FTESurf Patch 3012: an HDR window holds no picture to show elsewhere (screenshots and films do not come here)
 	{
 		VkImageLayout framebufferlayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;//vk.frame->backbuf->colour.layout;
 
@@ -6887,6 +7042,7 @@ qboolean VK_SCR_GrabBackBuffer(void)
 		inh.pipelineStatistics = 0;
 		VkAssert(vkBeginCommandBuffer(vk.rendertarg->cbuf, &begininf));
 		VKBE_ResetPushState();
+		VK_CardMark(vk.rendertarg->cbuf, "the window");	//FTESurf Patch 3017
 	}
 
 	vk.frame->profileactive = vk.frame->profilescenerecorded = vk.frame->profileupscaled = false;
@@ -7167,7 +7323,7 @@ qboolean	VK_SCR_UpdateScreen			(void)
 	VK_FencedCheck();
 
 	//a few cvars need some extra work if they're changed
-	if ((vk.allowsubmissionthread && vk_submissionthread.modified) || vid_vsync.modified || vk_waitfence.modified || vid_triplebuffer.modified || vid_srgb.modified || vid_multisample.modified ||
+	if ((vk.allowsubmissionthread && vk_submissionthread.modified) || vid_vsync.modified || vk_waitfence.modified || vid_triplebuffer.modified || vid_srgb.modified || vid_multisample.modified || vk_hdr.modified ||
 		(vid_multisample.ival > 1 && vk_dlss_onesample != VK_DLSS_OneSample()))
 		vk.neednewswapchain = true;
 
@@ -7181,6 +7337,8 @@ qboolean	VK_SCR_UpdateScreen			(void)
 		if (scr_loadingpumping)
 			return false;	//drawn from inside a loader, which still uses what a restart frees
 		losses = (losses && Sys_DoubleTime() - lasttime < 60) ? losses + 1 : 1;
+		if (vkcm.told)	//FTESurf Patch 3017: the game goes on, but the next start offers to send this
+			Log_CardLost(vkcm.what);
 		if (losses < 3 || !R_FallBackRenderer())
 		{
 			Sys_Sleep(losses > 1 ? 5 : 0.5);
@@ -7258,6 +7416,7 @@ qboolean	VK_SCR_UpdateScreen			(void)
 	VKBE_Set2D(true);
 	VKBE_SelectDLight(NULL, vec3_origin, NULL, 0);
 
+	VK_HDR_FrameBegin();	//FTESurf Patch 3012
 	VK_LateWarp_FrameBegin();	//FTESurf Patch 2657
 	VK_FilmBegin();	//FTESurf Patch 2840
 	VK_PaintScreen();
@@ -7267,6 +7426,7 @@ qboolean	VK_SCR_UpdateScreen			(void)
 		R2D_Flush();
 	VKVID_FilmShow(1);	//a loading screen ends the frame before Media_RecordFrame
 	VK_LateWarp_Composite();	//FTESurf Patch 2657: reads the mouse once more
+	VK_HDR_FrameEnd();	//FTESurf Patch 3012
 
 	vkCmdEndRenderPass(vk.rendertarg->cbuf);
 
@@ -7282,6 +7442,10 @@ qboolean	VK_SCR_UpdateScreen			(void)
 		vkshotgot_t got = vk_shotreq[0].got;
 		void *ctx = vk_shotreq[0].ctx;
 		memmove(vk_shotreq, vk_shotreq+1, sizeof(*vk_shotreq)*(--vk_shotreqs));
+		if (vkhdr.on)	//FTESurf Patch 3012: the frame before it became the monitor's own code
+			VK_RecordShot(vk.rendertarg->cbuf, &vkhdr.rt, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+				VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, got, ctx, false);
+		else
 		VK_RecordShot(vk.rendertarg->cbuf, vk.frame->backbuf,
 				(vk.frame->backbuf->rpassflags & RP_PRESENTABLE) ? VK_IMAGE_LAYOUT_PRESENT_SRC_KHR : fblayout,
 				VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, got, ctx, false);
@@ -7310,6 +7474,7 @@ qboolean	VK_SCR_UpdateScreen			(void)
 	if (vk.frame->profileactive)
 		vkCmdWriteTimestamp(vk.rendertarg->cbuf, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, vk.frame->profilepool, 1);
 	phbehind = VK_PipelineHud_FrameEnd();	//FTESurf Patch 2204
+	VK_CardMark(vk.rendertarg->cbuf, "the end of a frame");	//FTESurf Patch 3017
 	VkAssert(vkEndCommandBuffer(vk.rendertarg->cbuf));
 
 	VKBE_FlushDynamicBuffers();
@@ -7644,6 +7809,10 @@ qboolean VK_FramePaceable(void)
 	if (vklat.mode)
 		return false;
 #endif
+#ifdef VK_API_VERSION_1_2
+	if (vklat.antilag)
+		return false;
+#endif
 	return vk.dopresent == VK_DoPresent && !(latewarp && latewarp->ival) && !vid.vr;
 #else
 	return false;
@@ -7906,6 +8075,9 @@ static void VK_Submit_DoWork(void)
 
 	if (present && !errored)
 	{
+#ifdef VK_API_VERSION_1_2
+		VK_AntiLag_Present(present);	//FTESurf Patch 3016
+#endif
 		vk.dopresent(present);
 	}
 #ifdef VKLAT_REFLEX
@@ -7949,8 +8121,11 @@ int VK_Submit_Thread(void *arg)
 
 void VK_Submit_Work(VkCommandBuffer cmdbuf, VkSemaphore semwait, VkPipelineStageFlags semwaitstagemask, VkSemaphore semsignal, VkFence fencesignal, struct vkframe *presentframe, struct vk_fencework *fencedwork)
 {
-	struct vkwork_s *work = Z_Malloc(sizeof(*work));
+	struct vkwork_s *work;
 	struct vkwork_s **link;
+
+	VK_UploadFlush();	//FTESurf Patch 3013: the uploads handed over before this go first
+	work = Z_Malloc(sizeof(*work));
 
 	work->queue = vk.queue_render;
 	work->cmdbuf = cmdbuf;
@@ -8393,6 +8568,12 @@ qboolean VK_Init(rendererstate_t *info, const char *const*sysextnames, unsigned 
 #endif
 		{&vk.khr_push_descriptor,			VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME,			&vk_khr_push_descriptor,		true, NULL, NULL},
 		{&vk.amd_rasterization_order,		VK_AMD_RASTERIZATION_ORDER_EXTENSION_NAME,		&vk_amd_rasterization_order,	false, NULL, NULL},
+		{&vk.amd_buffer_marker,				VK_AMD_BUFFER_MARKER_EXTENSION_NAME,			&vk_amd_buffer_marker,			true, NULL, NULL},	//FTESurf Patch 3017
+#ifdef VK_EXT_device_fault
+		{&vk.ext_device_fault,				VK_EXT_DEVICE_FAULT_EXTENSION_NAME,				&vk_ext_device_fault,			true, NULL, NULL},
+#endif
+		{&vk.ext_hdr_metadata,				VK_EXT_HDR_METADATA_EXTENSION_NAME,				NULL,							true, NULL, NULL},	//FTESurf Patch 3012
+		{&vk.amd_anti_lag,					VK_AMD_ANTI_LAG_EXTENSION_NAME,					&vk_amd_anti_lag,				true, NULL, NULL},	//FTESurf Patch 3016
 #ifdef VKLAT_REFLEX
 		{&vk.khr_present_id,				VK_KHR_PRESENT_ID_EXTENSION_NAME,				&vk_nv_low_latency2,			true, NULL, NULL},	//FTESurf Patch 2656
 		{&vk.nv_low_latency2,				VK_NV_LOW_LATENCY_2_EXTENSION_NAME,				&vk_nv_low_latency2,			true, NULL, NULL},
@@ -8467,6 +8648,8 @@ qboolean VK_Init(rendererstate_t *info, const char *const*sysextnames, unsigned 
 #endif
 			if (!strcmp(ext[i].extensionName, VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME))
 				extensions[extensions_count++] = VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME;
+			else if (sysextnames && !strcmp(ext[i].extensionName, VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME))
+				extensions[extensions_count++] = VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME;	//FTESurf Patch 3012: without it the surface lists no HDR format
 			else if (sysextnames && !strcmp(ext[i].extensionName, VK_KHR_SURFACE_EXTENSION_NAME))
 			{
 				extensions[extensions_count++] = VK_KHR_SURFACE_EXTENSION_NAME;
@@ -8970,6 +9153,33 @@ qboolean VK_Init(rendererstate_t *info, const char *const*sysextnames, unsigned 
 		free(ext);
 	}
 
+	//FTESurf Patch 3016, 3017: a driver may list an extension and still not have its feature: asking for that fails the device
+	if (vk.amd_anti_lag || vk.ext_device_fault)
+	{
+		PFN_vkGetPhysicalDeviceFeatures2 getfeatures = vk.apiversion >= VK_API_VERSION_1_2 ? (PFN_vkGetPhysicalDeviceFeatures2)vkGetInstanceProcAddr(vk.instance, "vkGetPhysicalDeviceFeatures2") : NULL;
+		VkPhysicalDeviceFeatures2 f = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+		VkPhysicalDeviceAntiLagFeaturesAMD antilag = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ANTI_LAG_FEATURES_AMD};
+#ifdef VK_EXT_device_fault
+		VkPhysicalDeviceFaultFeaturesEXT fault = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT};
+		if (vk.ext_device_fault)
+		{
+			fault.pNext = f.pNext;
+			f.pNext = &fault;
+		}
+#endif
+		if (vk.amd_anti_lag)
+		{
+			antilag.pNext = f.pNext;
+			f.pNext = &antilag;
+		}
+		if (getfeatures)
+			getfeatures(vk.gpu, &f);
+		vk.amd_anti_lag = vk.amd_anti_lag && antilag.antiLag;
+#ifdef VK_EXT_device_fault
+		vk.ext_device_fault = vk.ext_device_fault && fault.deviceFault;
+#endif
+	}
+
 #ifdef VK_KHR_ray_query
 	// An advertised extension doesn't guarantee the corresponding feature
 	// bits. Never make device creation depend on an optional graphics effect.
@@ -9034,6 +9244,10 @@ qboolean VK_Init(rendererstate_t *info, const char *const*sysextnames, unsigned 
 #ifdef VK_API_VERSION_1_2
 		VkPhysicalDeviceVulkan12Features vk12features = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
 #endif
+#ifdef VK_EXT_device_fault
+		VkPhysicalDeviceFaultFeaturesEXT faultfeature = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT};
+#endif
+		VkPhysicalDeviceAntiLagFeaturesAMD antilagfeature = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ANTI_LAG_FEATURES_AMD};
 #ifdef VKLAT_REFLEX
 		VkPhysicalDevicePresentIdFeaturesKHR presentidfeature = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR};
 #endif
@@ -9197,6 +9411,20 @@ qboolean VK_Init(rendererstate_t *info, const char *const*sysextnames, unsigned 
 			vk12features.bufferDeviceAddress = true;	//we also need this feature.
 		}
 #endif
+#ifdef VK_EXT_device_fault
+		if (vk.ext_device_fault)	//FTESurf Patch 3017
+		{
+			faultfeature.pNext = next;
+			next = &faultfeature;
+			faultfeature.deviceFault = true;
+		}
+#endif
+		if (vk.amd_anti_lag)	//FTESurf Patch 3016
+		{
+			antilagfeature.pNext = next;
+			next = &antilagfeature;
+			antilagfeature.antiLag = true;
+		}
 #ifdef VKLAT_REFLEX
 		if (vk.nv_low_latency2)
 		{
@@ -9316,6 +9544,9 @@ qboolean VK_Init(rendererstate_t *info, const char *const*sysextnames, unsigned 
 	}
 
 	vkGetPhysicalDeviceMemoryProperties(vk.gpu, &vk.memory_properties);
+	VK_CardMark_Init(vk.amd_buffer_marker, vk.ext_device_fault);	//FTESurf Patch 3017
+	if (vk.ext_hdr_metadata)
+		vkhdr.SetHdrMetadata = (PFN_vkSetHdrMetadataEXT)vkGetDeviceProcAddr(vk.device, "vkSetHdrMetadataEXT");
 	VK_MemoryInit();	//FTESurf Patch 2927
 
 	{
@@ -9524,6 +9755,7 @@ void VK_Shutdown(void)
 	for (i = 0; i < countof(vkfsr_rt); i++)	//FTESurf Patch 2371
 		VKBE_RT_Gen(&vkfsr_rt[i], NULL, 0, 0, false, RT_IMAGEFLAGS);
 	VK_LateWarp_Shutdown();	//FTESurf Patch 2657
+	VK_HDR_Shutdown();	//FTESurf Patch 3012
 	VK_R_BloomShutdown();
 	VK_DrainFrameEnd();	//FTESurf Patch 2843: the targets above are only queued; they were leaked with the device
 
@@ -9551,7 +9783,10 @@ void VK_Shutdown(void)
 		VK_BlockFree(vk.memblocks);
 
 	if (vk.device)
+	{
+		VK_CardMark_Shutdown();	//FTESurf Patch 3017
 		vkDestroyDevice(vk.device, vkallocationcb);
+	}
 #ifdef VK_EXT_debug_utils
 	if (vk_debugucallback)
 	{

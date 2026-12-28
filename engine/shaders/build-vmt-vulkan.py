@@ -154,7 +154,7 @@ def main():
                  'milk_vessel', 'milk_warp', 'milk_wave', 'ftesurf_aura_mask', 'ftesurf_aura_comp', 'ftesurf_aura_shell', 'ftesurf_taa',
                  'ftesurf_fsr', 'ftesurf_xmasgrade', 'ftesurf_motes', 'ftesurf_flame', 'ftesurf_smoke', 'ftesurf_psnow', 'ftesurf_raceghost',
                  'ftesurf_playerfade', 'ftesurf_trail',
-                 'ftesurf_depthms', 'ftesurf_speedblur'):
+                 'ftesurf_depthms', 'ftesurf_speedblur', 'ftesurf_hdrout', 'ftesurf_object_motion'):
         programs[name] = (sources / f'{name}.glsl').read_text()
     # P2203/P2575: with vid_multisample the same passes read sample 0 of the scene depth directly.
     for name, define in (('ftesurf_taa', 'TAA_MSDEPTH'), ('ftesurf_speedblur', 'SPEEDBLUR_MSDEPTH')):

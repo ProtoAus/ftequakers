@@ -36,13 +36,14 @@ static qboolean VKBE_LateCan(void)
 }
 // Blended scene draws and models (1), or any scene draw (2), of a view the next frame draws again. The world's own
 // faces are not in 1: the void behind one would show, and the loading card prepares them all. In a water view they are
-// (P2999): a mirror without one wall for some frames, where the game used to wait for it.
+// (P2999): a mirror without one wall for some frames, where the game used to wait for it. So are decals (P3015): a wall is behind one.
 static qboolean VKBE_LateWanted(unsigned int bits)
 {
 	const batch_t *b = shaderstate.curbatch;
 	if (!VKBE_LateCan())
 		return false;
 	return vk_late_pipelines.ival > 1 || shaderstate.watercapture || ((bits & SBITS_BLEND_BITS) && !(bits & SBITS_MISC_DEPTHWRITE)) ||
+		(shaderstate.curshader && (shaderstate.curshader->flags & SHADER_POLYGONOFFSET)) || (shaderstate.flags & BEF_DECALDEPTH) ||
 		(b->ent && b->ent != &r_worldentity && b->ent->model && b->ent->model->type == mod_alias);
 }
 

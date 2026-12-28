@@ -8,8 +8,24 @@
     vkLatencySleepNV once after each present, so nothing else has the swapchain then; the driver raises the second
     semaphore when the next frame should start, and the main thread waits for that instead of the limit above. The marks
     tell the driver where a frame's input, drawing and present are.
-  Neither reads, changes or delays input itself; both only move the frame's start. No Vulkan 1.2: both stay off.*/
-static cvar_t vk_reflex = CVARFD("vk_reflex", "0", CVAR_ARCHIVE, "NVIDIA Reflex (Vulkan renderer, NVIDIA cards): starts each frame as late as it can, so it shows your newest mouse movement. 0 off, 1 on, 2 on and asks the card to keep its clocks up. Can cost a little fps.");
+  - vk_reflex on an AMD card, Anti-Lag (VK_AMD_anti_lag, FTESurf Patch 3016): the driver waits inside its own call, made
+    here for the frame to come, and is told again just before that frame's present.
+  None of them reads, changes or delays input itself; they only move the frame's start. No Vulkan 1.2: all stay off.*/
+#ifndef VK_AMD_anti_lag
+#define VK_AMD_anti_lag 1
+#define VK_AMD_ANTI_LAG_EXTENSION_NAME "VK_AMD_anti_lag"
+#define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ANTI_LAG_FEATURES_AMD ((VkStructureType)1000476000)
+#define VK_STRUCTURE_TYPE_ANTI_LAG_DATA_AMD ((VkStructureType)1000476001)
+#define VK_STRUCTURE_TYPE_ANTI_LAG_PRESENTATION_INFO_AMD ((VkStructureType)1000476002)
+typedef enum {VK_ANTI_LAG_MODE_DRIVER_CONTROL_AMD, VK_ANTI_LAG_MODE_ON_AMD, VK_ANTI_LAG_MODE_OFF_AMD, VK_ANTI_LAG_MODE_MAX_ENUM_AMD = 0x7FFFFFFF} VkAntiLagModeAMD;
+typedef enum {VK_ANTI_LAG_STAGE_INPUT_AMD, VK_ANTI_LAG_STAGE_PRESENT_AMD, VK_ANTI_LAG_STAGE_MAX_ENUM_AMD = 0x7FFFFFFF} VkAntiLagStageAMD;
+typedef struct {VkStructureType sType; void *pNext; VkBool32 antiLag;} VkPhysicalDeviceAntiLagFeaturesAMD;
+typedef struct {VkStructureType sType; void *pNext; VkAntiLagStageAMD stage; uint64_t frameIndex;} VkAntiLagPresentationInfoAMD;
+typedef struct {VkStructureType sType; const void *pNext; VkAntiLagModeAMD mode; uint32_t maxFPS; const VkAntiLagPresentationInfoAMD *pPresentationInfo;} VkAntiLagDataAMD;
+typedef void (VKAPI_PTR *PFN_vkAntiLagUpdateAMD)(VkDevice device, const VkAntiLagDataAMD *pData);
+#endif
+static cvar_t vk_amd_anti_lag = CVARFD("vk_amd_anti_lag", "", CVAR_VIDEOLATCH, "Allows the driver extension that vk_reflex needs on an AMD card.");
+static cvar_t vk_reflex = CVARFD("vk_reflex", "0", CVAR_ARCHIVE, "NVIDIA Reflex, or AMD Anti-Lag on an AMD card (Vulkan renderer): starts each frame as late as it can, so it shows your newest mouse movement. 0 off, 1 on, 2 on and asks an NVIDIA card to keep its clocks up. Can cost a little fps.");
 //FTESurf Patch 2696: vk_init.c VK_LateWarp_WaitScene
 static cvar_t vk_latewarp_wait = CVARFD("vk_latewarp_wait", "1", CVAR_ARCHIVE|CVAR_NOTFROMSERVER, "With r_latewarp on Vulkan: wait until the graphics card has drawn the frame before reading the mouse for the turn, for less lag. 0 off, 1 only in the time your FPS cap or vsync leaves over, 2 always (least lag, can cost a lot of fps).");
 static cvar_t vk_latewarp_split = CVARFD("vk_latewarp_split", "1", CVAR_NOTFROMSERVER, "With r_latewarp 2 on Vulkan: a view that takes the graphics card long is sent to it in several jobs, so the presenter gets its turn between them. 0 is for testing.");	//Patch 2700
@@ -28,6 +44,8 @@ static struct
 	unsigned int waits, timeouts;
 	PFN_vkWaitSemaphores WaitSemaphores;
 	PFN_vkSignalSemaphore SignalSemaphore;
+	PFN_vkAntiLagUpdateAMD AntiLag;	//FTESurf Patch 3016
+	volatile int antilag, antilagtold;	//wanted (main thread), and the driver was told so
 #ifdef VKLAT_REFLEX
 	qboolean device;		//the device has the extension
 	qboolean wanted;		//vk_reflex, as VK_SCR_UpdateScreen last saw it
@@ -77,6 +95,36 @@ static void VK_LowLatency_Mode(void)
 }
 #endif
 
+//FTESurf Patch 3016. stage INPUT: returns when the frame should start. Both stages of a frame name the same number.
+static void VK_AntiLag(VkAntiLagModeAMD mode, VkAntiLagStageAMD stage, uint64_t frame)
+{
+	VkAntiLagPresentationInfoAMD info = {VK_STRUCTURE_TYPE_ANTI_LAG_PRESENTATION_INFO_AMD};
+	VkAntiLagDataAMD data = {VK_STRUCTURE_TYPE_ANTI_LAG_DATA_AMD};
+	info.stage = stage;
+	info.frameIndex = frame;
+	data.mode = mode;
+	data.maxFPS = 0;	//cl_maxfps keeps its own time
+	data.pPresentationInfo = mode == VK_ANTI_LAG_MODE_ON_AMD ? &info : NULL;
+	vklat.AntiLag(vk.device, &data);
+}
+//main thread, between two frames
+static qboolean VK_AntiLag_Active(void)
+{
+	vklat.antilag = vklat.AntiLag && vk_reflex.ival > 0 && vk.khr_swapchain && !VKLW2_Wanted();	//its presenter's presents are not the frames'
+	return vklat.antilag;
+}
+//the thread that presents
+static void VK_AntiLag_Present(struct vkframe *frame)
+{
+	if (vklat.antilag && frame->latid)
+		VK_AntiLag(VK_ANTI_LAG_MODE_ON_AMD, VK_ANTI_LAG_STAGE_PRESENT_AMD, frame->latid);
+	else if (!vklat.antilag && vklat.antilagtold)
+	{	//back to the driver's own setting, as if the game had never asked. Here, so that no present still says On after it
+		vklat.antilagtold = false;
+		VK_AntiLag(VK_ANTI_LAG_MODE_DRIVER_CONTROL_AMD, 0, 0);
+	}
+}
+
 //the frame's input is about to be read (cl_main.c)
 void VK_LowLatency_Input(void)
 {
@@ -107,8 +155,10 @@ static void VK_LowLatency_Wait(void)
 	VkSemaphoreWaitInfo wait = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
 	uint64_t value = 0;
 	double start;
+	qboolean antilag;
 	if (!vklat.gpu || vk.neednewswapchain || vk.devicelost)
 		return;
+	antilag = VK_AntiLag_Active();
 	wait.semaphoreCount = 1;
 	wait.pValues = &value;
 #ifdef VKLAT_REFLEX
@@ -119,6 +169,7 @@ static void VK_LowLatency_Wait(void)
 	}
 	else
 #endif
+	if (!antilag)
 	{
 		int depth = Sys_FramePaceDrainActive() ? Sys_FramePaceDrainDepth() : 0;
 		if (VKLW2_Wanted() && (depth <= 0 || depth > 2))
@@ -129,7 +180,12 @@ static void VK_LowLatency_Wait(void)
 		value = vklat.frame - (depth - 1);	//as the OpenGL drain: 1 waits for this frame, 2 for the one before it
 	}
 	start = Sys_DoubleTime();
-	if (vklat.WaitSemaphores(vk.device, &wait, VKLAT_TIMEOUT) == VK_TIMEOUT)
+	if (antilag)
+	{
+		vklat.antilagtold = true;
+		VK_AntiLag(VK_ANTI_LAG_MODE_ON_AMD, VK_ANTI_LAG_STAGE_INPUT_AMD, vklat.frame + 1);
+	}
+	else if (vklat.WaitSemaphores(vk.device, &wait, VKLAT_TIMEOUT) == VK_TIMEOUT)
 		vklat.timeouts++;
 	start = Sys_DoubleTime() - start;
 	vklat.waits++;
@@ -212,7 +268,7 @@ static void VK_LowLatency_Stats_f(void)
 	Con_Printf("frame start waits: %u, average %.3f ms, worst %.3f ms, %u timed out (%s)\n", vklat.waits, vklat.waited * 1000 / n,
 		vklat.worst * 1000, vklat.timeouts,
 #ifdef VKLAT_REFLEX
-		vklat.mode > 1 ? "NVIDIA Reflex + Boost" : vklat.mode ? "NVIDIA Reflex" : !vklat.device ? "queue limit; no Reflex on this card or driver" :
+		vklat.antilag ? "AMD Anti-Lag" : vklat.mode > 1 ? "NVIDIA Reflex + Boost" : vklat.mode ? "NVIDIA Reflex" : !vklat.device ? "queue limit; no Reflex or Anti-Lag on this card or driver" :
 #endif
 		"queue limit");
 	vklat.waited = vklat.worst = vklat.waits = vklat.timeouts = 0;
@@ -263,6 +319,8 @@ static void VK_LowLatency_Init(void)
 #endif
 		return;
 	}
+	if (vk.amd_anti_lag)
+		vklat.AntiLag = (PFN_vkAntiLagUpdateAMD)vkGetDeviceProcAddr(vk.device, "vkAntiLagUpdateAMD");
 #ifdef VKLAT_REFLEX
 	if (!vklat.device)
 		return;

@@ -285,7 +285,7 @@ FFX_API size_t ffxGetScratchMemorySizeVK(VkPhysicalDevice physicalDevice, size_t
     uint32_t contextArraySize = FFX_ALIGN_UP(maxContexts * sizeof(BackendContext_VK::EffectContext), sizeof(uint32_t));
     
     return FFX_ALIGN_UP(sizeof(BackendContext_VK) + extensionPropArraySize + gpuJobDescArraySize + resourceViewArraySize + stagingRingBufferArraySize +
-                            pipelineArraySize + resourceArraySize + contextArraySize,
+                            pipelineArraySize + resourceArraySize + contextArraySize + alignof(BackendContext_VK::EffectContext),  // FTE: see pEffectContexts
                         sizeof(uint64_t));
 }
 
@@ -1423,6 +1423,8 @@ FfxErrorCode CreateBackendContextVK(FfxInterface* backendInterface, FfxEffect ef
         }
 
         // Map context array
+        // FTE: it is alignas(32) and stood wherever the arrays before it ended; GCC 16 stores into it with movaps, a crash
+        pMem = (uint8_t*)(((uintptr_t)pMem + alignof(BackendContext_VK::EffectContext) - 1) & ~(uintptr_t)(alignof(BackendContext_VK::EffectContext) - 1));
         backendContext->pEffectContexts = (BackendContext_VK::EffectContext*)pMem;
         memset(backendContext->pEffectContexts, 0, contextArraySize);
         pMem += contextArraySize;
