@@ -568,7 +568,11 @@ int SV_ReplacementEntityReserve(client_t *client)
 {
 	// The entity loop checks admission after the snapshot header. Leave room
 	// for the opcode, QW time, optional reset index and entity terminator.
-	int bytes = SV_REPLACEMENT_ENTITY_ADMISSION + 1 + 4 + 2 + 2;
+	// P2971: an entity for each local seat; SVFTE_EmitPacketEntities keeps that room for them.
+	int bytes = 1 + 4 + 2 + 2 - 8;	// 8: an update can be longer than the admission; the last one's is not reserved
+	client_t *own;
+	for (own = client; own; own = own->controlled)
+		bytes += (SV_REPLACEMENT_ENTITY_ADMISSION + 8) * ((own->spectator && own->spec_track > 0) ? 2 : 1);	// and whom they watch
 	if (client->fteprotocolextensions2 & PEXT2_VRINPUTS)
 	{
 		client_frame_t *acked = &client->frameunion.frames[client->delta_sequence & UPDATE_MASK];
@@ -1005,11 +1009,12 @@ static unsigned int SVFTE_DeltaPredCalcBits(entity_state_t *from, entity_state_t
 		bits |= UFP_SIDE;
 	if (to->u.q1.movement[2])
 		bits |= UFP_UP;
-	if (to->u.q1.velocity[0])
+	//P2970: the exact one, which is not zero below 1/8 either
+	if (to->u.q1.velocity[0] || to->u.q1.exactvelocity[0])
 		bits |= UFP_VELOCITYXY;
-	if (to->u.q1.velocity[1])
+	if (to->u.q1.velocity[1] || to->u.q1.exactvelocity[1])
 		bits |= UFP_VELOCITYXY;
-	if (to->u.q1.velocity[2])
+	if (to->u.q1.velocity[2] || to->u.q1.exactvelocity[2])
 		bits |= UFP_VELOCITYZ;
 	if (to->u.q1.msec)
 		bits |= UFP_MSEC;
@@ -1318,7 +1323,12 @@ static void SVFTE_WriteUpdate(unsigned int bits, entity_state_t *state, sizebuf_
 			MSG_WriteByte(msg, state->u.q1.pmovetype);
 		if (predbits & UFP_VELOCITYXY)
 		{	/*FTESurf: 32 bits when negotiated, so >4096 u/s stops wrapping*/
-			if (pext2 & PEXT2_BIGVELOCITY)
+			if (pext2 & PEXT2_EXACTVELOCITY)
+			{
+				MSG_WriteFloat(msg, state->u.q1.exactvelocity[0]);
+				MSG_WriteFloat(msg, state->u.q1.exactvelocity[1]);
+			}
+			else if (pext2 & PEXT2_BIGVELOCITY)
 			{
 				MSG_WriteLong(msg, state->u.q1.velocity[0]);
 				MSG_WriteLong(msg, state->u.q1.velocity[1]);
@@ -1331,7 +1341,9 @@ static void SVFTE_WriteUpdate(unsigned int bits, entity_state_t *state, sizebuf_
 		}
 		if (predbits & UFP_VELOCITYZ)
 		{
-			if (pext2 & PEXT2_BIGVELOCITY)
+			if (pext2 & PEXT2_EXACTVELOCITY)
+				MSG_WriteFloat(msg, state->u.q1.exactvelocity[2]);
+			else if (pext2 & PEXT2_BIGVELOCITY)
 				MSG_WriteLong(msg, state->u.q1.velocity[2]);
 			else
 				MSG_WriteShort(msg, state->u.q1.velocity[2]);
@@ -1870,12 +1882,22 @@ qboolean SVFTE_EmitPacketEntities(client_t *client, packet_entities_t *to, sizeb
 		}
 		for(j = 1; j < client->sentents.num_entities; j++)
 		{
+			client_t *seat;
+			unsigned int ownleft;
 			bits = client->pendingdeltabits[j];
 			if (!(bits & ~UF_SV_RESET2))	//skip while there's nothing to send (skip reset2 if there's no other changes, its only to reduce chances of the client getting 'new' entities containing just an origin)*/
 				continue;
-			if (msg->cursize + SV_REPLACEMENT_ENTITY_ADMISSION > msg->maxsize)
+			/*FTESurf Patch 2971: a full packet (a burst of stats: a restart, a load) had room for one entity, and a player
+			in an earlier slot took it. This packet still acknowledges the recipient's commands, so without their own body the
+			client went back to the one before it for a command. An earlier slot waits instead; it is in the next packet. The
+			player that a spectator watches counts too.*/
+			for (ownleft = 0, seat = client; seat; seat = seat->controlled)
+				ownleft += (seat->edict && seat->edict->entnum > j) + (seat->spectator && seat->spec_track > (int)j);
+			if (msg->cursize + SV_REPLACEMENT_ENTITY_ADMISSION + (SV_REPLACEMENT_ENTITY_ADMISSION+8)*ownleft > msg->maxsize)
 			{
 				overflow = true;
+				if (ownleft)
+					continue;
 				break; /*give up if it gets full. FIXME: bone data is HUGE.*/
 			}
 			if (outno >= outmax)
@@ -3665,6 +3687,8 @@ static void SV_EncodeVelocity(entity_state_t *state, edict_t *ent, client_t *cli
 		else if (v > lim)
 			v = lim;
 		state->u.q1.velocity[i] = (int)v;
+		//P2970: as the body has it, unless the bound above changed it
+		state->u.q1.exactvelocity[i] = (v == ent->v->velocity[i] * 8) ? ent->v->velocity[i] : v / 8;
 	}
 }
 
@@ -3684,6 +3708,7 @@ void SV_Snapshot_BuildStateQ1(entity_state_t *state, edict_t *ent, client_t *cli
 	state->u.q1.velocity[0] = 0;
 	state->u.q1.velocity[1] = 0;
 	state->u.q1.velocity[2] = 0;
+	VectorClear(state->u.q1.exactvelocity);
 
 	VectorCopy (ent->v->origin, state->origin);
 	VectorCopy (ent->v->angles, state->angles);

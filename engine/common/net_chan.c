@@ -281,7 +281,7 @@ unsigned int Net_PextMask(unsigned int protover, qboolean fornq)
 			//FTESurf Patch 812: the same omission as 125 and 141. Unoffered, the
 			//UFP_VELOCITY fields stayed 16-bit, SV_EncodeVelocity saturated every
 			//axis at 4095.9 u/s, and the client predicted slower than the server.
-			mask |= PEXT2_BIGVELOCITY;
+			mask |= PEXT2_BIGVELOCITY|PEXT2_EXACTVELOCITY;	//P2970
 		}
 
 		if (pext_infoblobs.ival)

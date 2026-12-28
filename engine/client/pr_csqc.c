@@ -7300,9 +7300,7 @@ void CSQC_EntStateToCSQC(unsigned int flags, float lerptime, entity_state_t *src
 	}
 
 	ent->v->movetype = src->u.q1.pmovetype;
-	ent->v->velocity[0] = src->u.q1.velocity[0] * (1/8.0);
-	ent->v->velocity[1] = src->u.q1.velocity[1] * (1/8.0);
-	ent->v->velocity[2] = src->u.q1.velocity[2] * (1/8.0);
+	VectorCopy(src->u.q1.exactvelocity, ent->v->velocity);	//P2970
 
 	if (model)
 	{

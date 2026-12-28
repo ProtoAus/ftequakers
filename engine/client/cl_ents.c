@@ -795,6 +795,7 @@ void CLFTE_ReadDelta(unsigned int entnum, entity_state_t *news, entity_state_t *
 	news->u.q1.velocity[0] = 0;
 	news->u.q1.velocity[1] = 0;
 	news->u.q1.velocity[2] = 0;
+	VectorClear(news->u.q1.exactvelocity);
 	if (bits & UF_PREDINFO)
 	{
 		predbits = MSG_ReadByte();
@@ -815,7 +816,12 @@ void CLFTE_ReadDelta(unsigned int entnum, entity_state_t *news, entity_state_t *
 			news->u.q1.pmovetype = MSG_ReadByte();
 		if (predbits & UFP_VELOCITYXY)
 		{	/*FTESurf: must mirror SV_WriteEntityState's width exactly*/
-			if (cls.fteprotocolextensions2 & PEXT2_BIGVELOCITY)
+			if (cls.fteprotocolextensions2 & PEXT2_EXACTVELOCITY)
+			{
+				news->u.q1.exactvelocity[0] = MSG_ReadFloat();
+				news->u.q1.exactvelocity[1] = MSG_ReadFloat();
+			}
+			else if (cls.fteprotocolextensions2 & PEXT2_BIGVELOCITY)
 			{
 				news->u.q1.velocity[0] = MSG_ReadLong();
 				news->u.q1.velocity[1] = MSG_ReadLong();
@@ -833,13 +839,27 @@ void CLFTE_ReadDelta(unsigned int entnum, entity_state_t *news, entity_state_t *
 		}
 		if (predbits & UFP_VELOCITYZ)
 		{
-			if (cls.fteprotocolextensions2 & PEXT2_BIGVELOCITY)
+			if (cls.fteprotocolextensions2 & PEXT2_EXACTVELOCITY)
+				news->u.q1.exactvelocity[2] = MSG_ReadFloat();
+			else if (cls.fteprotocolextensions2 & PEXT2_BIGVELOCITY)
 				news->u.q1.velocity[2] = MSG_ReadLong();
 			else
 				news->u.q1.velocity[2] = MSG_ReadShort();
 		}
 		else
 			news->u.q1.velocity[2] = 0;
+		if (cls.fteprotocolextensions2 & PEXT2_EXACTVELOCITY)
+		{	//P2970: the 1/8 field follows, for whatever still reads it
+			int k;
+			for (k = 0; k < 3; k++)
+			{
+				if (!isfinite(news->u.q1.exactvelocity[k]))
+					news->u.q1.exactvelocity[k] = 0;
+				news->u.q1.velocity[k] = (int)bound(-1073741824.0f, news->u.q1.exactvelocity[k] * 8, 1073741824.0f);
+			}
+		}
+		else
+			VectorScale(news->u.q1.velocity, 1/8.0f, news->u.q1.exactvelocity);
 		if (predbits & UFP_MSEC)
 			news->u.q1.msec = MSG_ReadByte();
 		else

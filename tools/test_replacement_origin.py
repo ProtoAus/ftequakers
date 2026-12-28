@@ -35,6 +35,8 @@ def extract(read):
     for name in ('SV_EmitDeltaEntIndex', 'SV_ReplacementEntityReserve', 'SV_RequeueFrame'):
         parts.append(body(server, name))
     parts.append(server[server.index('#define UF_SV_REMOVE'):server.index('/*dump out the delta from baseline')])
+    if '#define SERIAL_NONE' in server:  # P2775
+        parts.append(server[server.index('#define SERIAL_NONE'):server.index('qboolean SVFTE_EmitPacketEntities')])
     parts.append(body(server, 'SVFTE_EmitPacketEntities'))
     # P2455's origin-mask diagnostic (cl_ents.c) is read inside CLFTE_ReadDelta.
     parts += re.findall(r'^static struct \{[^\n]*\} cl_pred_delta\[[^\n]*;$', client, re.M)
@@ -62,6 +64,7 @@ def main():
         includes = ['-I' + str(ROOT / 'engine' / d) for d in ('client', 'common', 'gl', 'server', 'qclib')]
         subprocess.run([args.cc, '-std=gnu11', '-Os', '-DCONFIG_FILE_NAME=config_fteqw.h', '-DGLQUAKE',
                         '-DMULTITHREAD', '-Wall', '-Werror=implicit-function-declaration', '-Wno-pointer-sign',
+                        *(['-DOLDCODE'] if args.rev else []),  # the control lacks what a test names
                         '-Wno-unknown-pragmas', '-fno-strict-aliasing', '-I' + str(work), *includes,
                         str(Path(__file__).with_suffix('.c')),
                         '-lm', '-o', str(exe)], check=True, timeout=30)
