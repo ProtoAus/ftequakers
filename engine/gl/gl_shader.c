@@ -99,7 +99,7 @@ cvar_t r_glsl_warm = CVARFD("r_glsl_warm", "1", CVAR_ARCHIVE|CVAR_NOTFROMSERVER,
 #define GLSLWARM_SEED "glsl/warmseed.txt"	//FTESurf Patch 1282: the release's starter list, read beside this PC's
 #define GLSLWARM_MAX 65536					//permutations kept, all programs together
 cvar_t r_mapready_routeprepare = CVARFD("r_mapready_routeprepare", "18", CVAR_NOTFROMSERVER|CVAR_NOSAVE, "Seconds (0 to 20) spent preparing a map's graphics effects behind the loading screen. 0 skips it.");
-cvar_t r_mapready_predict = CVARFD("r_mapready_predict", "4", CVAR_ARCHIVE, "Extra seconds (0 to 10) at map start to prepare graphics effects ahead of time and avoid stutter. 0 skips it.");
+cvar_t r_mapready_predict = CVARFD("r_mapready_predict", "10", CVAR_ARCHIVE, "Extra seconds (0 to 10) at map start to prepare graphics effects ahead of time and avoid stutter. 0 skips it.");
 cvar_t r_mapready_budget = CVARFD("r_mapready_budget", "6", CVAR_ARCHIVE, "Seconds (0 to 10) at map start to load models, images and shaders so play is smooth.");
 static struct
 {

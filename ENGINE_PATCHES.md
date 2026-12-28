@@ -25,6 +25,14 @@ surf_whiteout at 3840x2160 read 2.32 and 2.84 with 8 bits: too far apart to use.
 
 8 bits is not offered: 0 to 7% over 10 bits, for smooth dark areas that break into flat patches (surf_garden: neighbouring pixels of one colour 18% to 45%), because the dither comes after the scene. With the exposure held still, 10 and 16 bits differ by less than a tenth of a step of 255 on average on surf_garden and three maps without HDR light; the glow and the exposure are as Patch 2946 says. The row was clicked in Settings and stepped in `gfx_menu`, and the scene changed at once; with FSR 3 it says 16-bit. Not run on AMD, Intel or Windows.
 
+## Patch 2953 — A map's baselines keep the whole model number (server sv_init.c)
+
+**Problem.** `SVQ1_CreateBaseline` kept the low byte of an entity's model index, with a FIXME from Quake. On a map with more than 255 models (75 of the 305 Source maps on the test PC: surf_olivia, surf_monolith, surf_tensor2, bhop_uncanny) prop 341's baseline named model 85. The picture was right, because the first update sends the real number, but what the client prepares from baselines while loading was prepared for the wrong model: `r_srclight_warm` said 0 of 0 samples on surf_olivia. Each prop then traced its light, about 0.1 ms, in the frame that first showed it.
+
+**Change.** The whole index. `SV_SendClientPrespawnInfo` already writes what each protocol can hold and leaves out what a client cannot take; every World of Surf client reads 16 bits.
+
+**Verified.** surf_olivia, the first look at 39 props lit by the map's lamps, two runs each, worst frame: Vulkan 13.5 and 13.6 ms before, 7.4 and 9.3 after (later looks 6 to 7); OpenGL 34.0 and 23.9 before, 15.7 and 16.3 after (later looks about 8; the rest is the driver's). Loading prepares 282 of 285 samples and takes some 40 ms more. 0.2.15 and this build joined servers of both kinds, all four pairs: every prop is there, the pictures differ only in the water and the text on the screen when just the server changes, and a 0.2.15 client on the new server prepares the 282 samples too. The lobbies have it once their engine is next changed; until then only that first look is slower there.
+
 ## Patch 2952 — The unpacked lighting of big maps is kept on disk (HL2 plugin mod_vbsp.c)
 
 **Problem.** The largest lighting tables are one LZMA stream each, so one core's work however many there are: after P2944 still half of the map step on bhop_canals and more on surf_affliction, on every load.
@@ -137,6 +145,21 @@ ahop_coast 0.7, before `vk_partial_push`: pipeline changes 228 to 123, vertex bu
 **Change.** What a program's name says is read once and kept with it, a body's bones go to the card once a frame for all cells, the casters of a view are listed once, and a cell's surfaces are one bit a batch. `vk_source_sun_reuse` adds up 1, 2 and 4 for these; 0: as before.
 
 **Verified.** With P2936 and P2937, bhop_canals went from 2.33 to 1.52 ms (median) on Vulkan. Shadow pictures alike. Four of the sun tests were extended and pass.
+
+## Patch 2938 — OpenGL may take longer over a map's shaders on the first visit (engine gl_shader.c, cl_main.c)
+
+**Problem.** `r_mapready_predict` gave the shaders a map will need 4 seconds behind the loading card. A slow processor ran out of time there, and the rest compiled in the run.
+
+**Change.** 10 seconds at most, and only as long as there is something to build. A saved 4 (the old default) becomes 10 once (`cl_prepare_default_migrated`); any other value stays. Vulkan does not change: Patch 2945's half second ends its wait first.
+
+**Verified.** OpenGL, bhop_canals, a first visit with an empty shader cache, the game held to two cores of an i9-9900K (four threads), a replay at six times its speed:
+
+| Limit | Average | Slowest 0.1% | Worst frame | Frames over 8 ms |
+|---|---|---|---|---|
+| 4 s, two runs | 2.35, 2.28 ms | 87.3, 82.9 ms | 90.2, 84.5 ms | 12, 12 |
+| 10 s, three runs | 1.76, 1.85, 1.84 ms | 5.1, 5.4, 5.9 ms | 5.2, 5.6, 6.5 ms | 0, 0, 0 |
+
+That first load takes about 6 seconds longer; the next ones do not. Not run on Windows or on a real slow PC.
 
 ## Patch 2937 — Your body moves 100 times a second while it casts a shadow (client QC)
 

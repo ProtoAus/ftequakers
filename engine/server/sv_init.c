@@ -376,7 +376,9 @@ void SVQ1_CreateBaseline (void)
 			if (!svent->baseline.modelindex)
 				svent->baseline.modelindex = playermodel;
 		}
-		svent->baseline.modelindex&=255;	//FIXME
+		//FTESurf Patch 2953: the whole index. This kept its low byte, so on a map with more than 255 models (surf_olivia) a prop's
+		//baseline named another model: what the client prepares from baselines while loading was prepared for the wrong one.
+		//SV_SendClientPrespawnInfo writes what each protocol can hold.
 
 		if (!svent->baseline.modelindex)
 		{

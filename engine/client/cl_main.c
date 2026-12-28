@@ -207,6 +207,10 @@ static qboolean cl_bloom_default_migration_pending;
 static cvar_t cl_focus_default_migrated = CVARFD("cl_focus_default_migrated", "0", CVAR_ARCHIVE | CVAR_NOTFROMSERVER,
 	"Whether the old World of Surf vid_minonfocusloss default has been migrated.");
 static qboolean cl_focus_default_migration_pending;
+//FTESurf Patch 2938: r_mapready_predict's default went 4 -> 10: a slow processor ran out of time on a map's first load.
+static cvar_t cl_prepare_default_migrated = CVARFD("cl_prepare_default_migrated", "0", CVAR_ARCHIVE | CVAR_NOTFROMSERVER,
+	"Whether the old World of Surf r_mapready_predict default has been migrated.");
+static qboolean cl_prepare_default_migration_pending;
 // Register before startup configs. Old binds and new menu controls must write
 // the same value, even before the first map starts CSQC.
 cvar_t cl_quake_player = CVARAFD("cl_ragdoll_player", "2", "cl_quake_player", CVAR_ARCHIVE | CVAR_NOTFROMSERVER,
@@ -316,6 +320,17 @@ static void CL_MigrateFocusDefault_f(void)
 	if (!strcmp(vid_minonfocusloss.string, "1"))
 		Cvar_Set(&vid_minonfocusloss, vid_minonfocusloss.enginevalue);
 	cl_focus_default_migration_pending = true;
+}
+
+static void CL_MigratePrepareDefault_f(void)
+{
+	extern cvar_t r_mapready_predict;
+	if (Cmd_FromGamecode() || Cmd_IsInsecure() || cl_prepare_default_migrated.ival ||
+	    cl_prepare_default_migration_pending || Q_strcasecmp(FS_GamedirWireName(FS_GetGamedir(true)), "ftesurf"))
+		return;
+	if (!strcmp(r_mapready_predict.string, "4"))
+		Cvar_Set(&r_mapready_predict, r_mapready_predict.enginevalue);
+	cl_prepare_default_migration_pending = true;
 }
 #endif
 static cvar_t	drate		= CVARFD("drate",		"3000000",	CVAR_ARCHIVE | CVAR_USERINFO, "A rough measure of the bandwidth to try to use while downloading (in bytes per second).");		// :)
@@ -6674,6 +6689,8 @@ void CL_Init (void)
 	Cvar_Register(&cl_shadow_default_migrated, "client console variables");
 	Cmd_AddCommand ("cl_migrateshadowdefault", CL_MigrateShadowDefault_f);
 	Cvar_Register(&cl_bloom_default_migrated, "client console variables");	//FTESurf Patch 2394
+	Cvar_Register(&cl_prepare_default_migrated, "client console variables");	//FTESurf Patch 2938
+	Cmd_AddCommand ("cl_migratepreparedefault", CL_MigratePrepareDefault_f);
 	Cmd_AddCommand ("cl_migratebloomdefault", CL_MigrateBloomDefault_f);
 	Cvar_Register(&cl_renderer_default_migrated, "client console variables");
 	Cmd_AddCommand ("cl_migraterendererdefault", CL_MigrateRendererDefault_f);	//FTESurf Patch 2850
@@ -8910,7 +8927,7 @@ void CL_ExecInitialConfigs(char *resetcommand, qboolean fullvidrestart)
 		// After the saved profile; autoexec and final +set overrides win.
 		// Custom quake.rc/hexen.rc paths keep control of their own config order.
 		if (!Q_strcasecmp(FS_GamedirWireName(FS_GetGamedir(true)), "ftesurf"))
-			Cbuf_AddText ("cl_migrateratedefault\ncl_migrateshadowdefault\ncl_migratebloomdefault\ncl_migratefocusdefault\ncl_migraterendererdefault\n", RESTRICT_LOCAL);
+			Cbuf_AddText ("cl_migrateratedefault\ncl_migrateshadowdefault\ncl_migratebloomdefault\ncl_migratefocusdefault\ncl_migraterendererdefault\ncl_migratepreparedefault\n", RESTRICT_LOCAL);
 		if ((def != FDEPTH_MISSING || cfgdef != FDEPTH_MISSING) && !FS_FileIsAddonOnly("autoexec.cfg"))
 			Cbuf_AddText ("exec autoexec.cfg\n", RESTRICT_LOCAL);
 	}
@@ -8967,6 +8984,11 @@ void CL_ExecInitialConfigs(char *resetcommand, qboolean fullvidrestart)
 	{
 		Cvar_Set(&cl_renderer_default_migrated, "1");
 		cl_renderer_default_migration_pending = false;
+	}
+	if (cl_prepare_default_migration_pending)
+	{
+		Cvar_Set(&cl_prepare_default_migrated, "1");
+		cl_prepare_default_migration_pending = false;
 	}
 	if (cl_focus_default_migration_pending)
 	{
