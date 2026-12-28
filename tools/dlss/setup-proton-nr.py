@@ -22,7 +22,7 @@ FEED = 'https://proto.bar/ftesurf/update.json'
 GAME = 'https://dl.proto.bar/ftesurf/ftesurf-{0}.7z'
 RAW = 'https://raw.githubusercontent.com'
 NVIDIA = RAW + '/NVIDIA/DLSS/v310.9.16'
-ENGINE = RAW + '/ProtoAus/ftequakers/d839250786c80c1eba61897890204e0c4e0e2724'
+ENGINE = RAW + '/ProtoAus/ftequakers/c5cf0a8bc69325f64dce6b2ecd15a5dfb01c223e'
 NR = ('https://d1oqksizpb0e3d.cloudfront.net/rtx-remix-ngx_sdk_dlnr@2.7z',
       '4bb8651b3ac2180f23df1f39422c489810a13d445a94dc836c876c18c93ecefe')
 VK_TAG = 'vulkan-sdk-1.3.275.0'
@@ -38,8 +38,8 @@ SR_FILES = {
     'LICENSE-DLSS.txt': ('LICENSE.txt', 'd4216e39ebef5f9b50a6712ebb37beeb5379862a67733a9999c651f21592aaf0'),
 }
 SOURCE = {
-    'engine/vk/vk_dlss_api.h': 'ef980c8210ba9ed172602d5de450168aa6d87b890dc7b73f764242db229d3472',
-    'tools/dlss/ngx_sr.c': '488999ef9d4afbcc1da83d8600add9fd02629190c6efa140292465c50c5a8d91',
+    'engine/vk/vk_dlss_api.h': 'b190e870080bb34c0bd494daf35d94fba397b4823afb5e3f499f9c3ee45a0960',
+    'tools/dlss/ngx_sr.c': 'c889ee658295135b0ce23b30b90f5b90439fa6f4a842c77941b8fea63a0fbf8f',
     'tools/dlss/msvc-shim.c': '1cf1cf7c3e7fe3eccc9e0bf5a645bae1bd34cb54af8c5d43bc895b052ec900f2',
 }
 SDK = {

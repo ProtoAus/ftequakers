@@ -16,7 +16,7 @@ import tempfile
 
 RAW = 'https://raw.githubusercontent.com'
 NVIDIA = RAW + '/NVIDIA/DLSS/v310.9.16'
-ENGINE = RAW + '/ProtoAus/ftequakers/4ce73684b96e6aed0ab11c69a7023e31d43aa65d'
+ENGINE = RAW + '/ProtoAus/ftequakers/c5cf0a8bc69325f64dce6b2ecd15a5dfb01c223e'
 VK_TAG = 'vulkan-sdk-1.3.275.0'
 VK_URL = f'https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/{VK_TAG}.tar.gz'
 VK_SHA = 'fcd2136a9feb0402820b334d8242773462cc47ed397aa20c8f4d04f7ea18d810'
@@ -29,8 +29,8 @@ FILES = {
     NOTICE: ('LICENSE.txt', 'd4216e39ebef5f9b50a6712ebb37beeb5379862a67733a9999c651f21592aaf0'),
 }
 SOURCE = {
-    'engine/vk/vk_dlss_api.h': 'ef980c8210ba9ed172602d5de450168aa6d87b890dc7b73f764242db229d3472',
-    'tools/dlss/ngx_sr.c': '488999ef9d4afbcc1da83d8600add9fd02629190c6efa140292465c50c5a8d91',
+    'engine/vk/vk_dlss_api.h': 'b190e870080bb34c0bd494daf35d94fba397b4823afb5e3f499f9c3ee45a0960',
+    'tools/dlss/ngx_sr.c': 'c889ee658295135b0ce23b30b90f5b90439fa6f4a842c77941b8fea63a0fbf8f',
     'tools/dlss/build-sr-linux.sh': 'cdbec1f4be51773af87baac623cda97a0731f4f9381b39629ba8ad39b9761440',
 }
 SDK = {
