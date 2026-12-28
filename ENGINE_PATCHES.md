@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2962 — pm_dettest gives one answer in a client too (sv_ccmds.c)
+
+**Problem.** The passes that touch the world (`pickmover`, `surf24`, `ride11`, `ride12`) read eight movement settings that `SV_DetPinMover` did not set: `edgefriction`, `slidefix`, `stepdown`, `slidyslopes`, `flags`, `fixslopes`, `fixedges`, `ladders`. They kept what the last move of the running game had left, the client's prediction or the server's. So one build gave two answers on surf_tensor2, bhop_canals, surf_boreas and surf_sandtrap2, by chance, and a comparison of two builds in a client could report a physics change that was none. A dedicated server always gave the same one.
+
+**Change.** Those passes pin the eight to the values a dedicated server has, so its recorded results stay valid. A test command only: no player's move goes through this function.
+
+**Verified.** Before: bhop_canals loaded four times in one client gave ride11 `197be9..` once and `f29bd1..` three times. After: surf_tensor2 and bhop_canals, four loads each, one answer for every line, equal to the dedicated server's. The dedicated server on surf_tensor2, bhop_canals, surf_boreas and surf_sandtrap2: all 80 lines as before the change. Two client builds with different compilers, 19 map loads: 323 lines, none different. Not run on the lobbies' ARM server.
+
 ## Patches 2993, 2994, 2995 — VSync that does not tear, driver errors in the log, no rebuild after a lost race (Vulkan vk_init.c, vk_backend.c, vkrenderer.h)
 
 **Problem.** (2993) Any `vid_vsync` took `FIFO_RELAXED`, which shows a late frame at once and tears. OpenGL does that only for negative values. (2994) `VkAssert` and `VkWarnAssert` threw the result away in a released build: 67 driver calls could fail without a word, and the results of eleven more, which begin, end or wait for work, were not looked at at all. Four error codes had another error's name. (2995) After a poll for the next image found none, the ring was read again to see whether it had been the last one. An image the main thread took during the poll looked the same, and the whole swapchain was made anew. Patch 2611 had cured that for NVIDIA on Wayland without vsync only.

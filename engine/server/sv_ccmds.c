@@ -4441,7 +4441,20 @@ static void SV_DetPinMover(model_t *world, int fixrampbugs, int sourceversion, q
 	movevars.fixrampbugs   = fixrampbugs;
 	movevars.sourceversion = sourceversion;
 	if (collide)
+	{
 		movevars.standheight = 62;	//the picks' hull, so a contact is a standing place
+		//FTESurf Patch 2962: the passes that touch the world read these too. They kept what the last move of the running
+		//game had left, the client's prediction or the server's, so one build gave two answers on the same map, by chance.
+		//Pinned to what a dedicated server has, whose recorded values stay.
+		movevars.edgefriction = 1;
+		movevars.slidefix     = false;
+		movevars.stepdown     = false;
+		movevars.slidyslopes  = false;
+		movevars.flags        = MOVEFLAG_VALID|MOVEFLAG_NOGRAVITYONGROUND;
+		movevars.fixslopes    = 2;
+		movevars.fixedges     = 0;
+		movevars.ladders      = 1;
+	}
 }
 
 static void SV_DetTest_Run (void);
