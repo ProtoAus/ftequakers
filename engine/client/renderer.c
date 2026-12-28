@@ -937,7 +937,7 @@ cvar_t vid_conwidth							= CVARFD ("vid_conwidth", "0",
 //Patch 494: NOTFROMSERVER -- an archived value is loaded at RESTRICT_LOCAL on the
 //next launch, so a server-written "gl <dll>" here outlived Patch 488's gate.
 cvar_t vid_renderer							= CVARFD ("vid_renderer", "",
-													 CVAR_ARCHIVE | CVAR_VIDEOLATCH | CVAR_NOTFROMSERVER, "Specifies which backend is used. Empty: Vulkan on Linux, OpenGL on Windows. Values that might work are: sv (dedicated server), headless (null renderer), vk (vulkan), gl (opengl), egl (opengl es), d3d9 (direct3d 9), d3d11 (direct3d 11, with default hardware rendering), d3d11 warp (direct3d 11, with software rendering).");
+													 CVAR_ARCHIVE | CVAR_VIDEOLATCH | CVAR_NOTFROMSERVER, "Specifies which backend is used. Empty: Vulkan on Linux, OpenGL on Windows (Vulkan with dlss/nvngx_dlssnr.dll there). Values that might work are: sv (dedicated server), headless (null renderer), vk (vulkan), gl (opengl), egl (opengl es), d3d9 (direct3d 9), d3d11 (direct3d 11, with default hardware rendering), d3d11 warp (direct3d 11, with software rendering).");
 cvar_t vid_renderer_opts					= CVARFD ("_vid_renderer_opts", NULL, CVAR_NOSET|CVAR_NOSAVE, "The possible video renderer apis, in \"value\" \"description\" pairs, for gamecode to read.");
 
 cvar_t vid_bpp								= CVARFD ("vid_bpp", "0",
@@ -3265,13 +3265,31 @@ static qboolean R_ForceOpenGL(void)
 	return wantgl && !strcmp(wantgl, "1");
 }
 
-//FTESurf Patch 2850: with vid_renderer empty Linux takes Vulkan where the window system offers both
+#if defined(_WIN32) && defined(VKQUAKE)
+//FTESurf Patch 3004: nobody has NVIDIA's Neural Rendering runtime in the dlss folder by accident, and it needs Vulkan
+static qboolean R_NeuralRuntime(void)
+{
+	static int there = -1;
+	vfsfile_t *f;
+	if (there < 0)
+	{
+		there = (f = FS_OpenVFS("dlss/nvngx_dlssnr.dll", "rb", FS_BINARYPATH)) != NULL;
+		if (f)
+			VFS_CLOSE(f);
+	}
+	return there;
+}
+#endif
 static int R_PriorityForRenderer2(rendererinfo_t *r);
+//FTESurf Patch 2850: with vid_renderer empty Linux takes Vulkan where the window system offers both
 static int R_PriorityForRenderer(rendererinfo_t *r)
 {
 	int pri = R_PriorityForRenderer2(r) * 2;
 #if defined(__linux__) && !defined(ANDROID)
 	if (pri > 0 && r->rtype == QR_VULKAN && !R_ForceOpenGL())
+		pri++;
+#elif defined(_WIN32) && defined(VKQUAKE)
+	if (pri > 0 && r->rtype == QR_VULKAN && !R_ForceOpenGL() && R_NeuralRuntime())
 		pri++;
 #endif
 	return pri;

@@ -17,6 +17,8 @@ static cvar_t vk_dualqueue						= CVARFD("vk_dualqueue",				"", CVAR_VIDEOLATCH,
 static cvar_t vk_gpu_profile = CVARD("vk_gpu_profile", "0", "Log completed Vulkan GPU spans including the sorted render queue, and the slowest CPU acquire with its submission, presentation and image request timings (every N frames; 0 disables). GPU spans exclude acquire/present.");
 static cvar_t vk_dlss = CVARFD("vk_dlss", "0", CVAR_ARCHIVE, "NVIDIA DLSS on Vulkan: 0 off, 1 on. The scene is drawn at r_renderscale (0.33 to 1) and DLSS makes it full size; at 1 it only smooths edges. vid_multisample is not used meanwhile. NVIDIA RTX only, with your own DLSS files in the dlss folder.");
 static cvar_t vk_dlss_nr = CVARFD("vk_dlss_nr", "0", CVAR_ARCHIVE, "Experimental NVIDIA DLSS 5 Neural Rendering: 0 off, 1 Subtle, 2 Medium, 3 Full. Windows Vulkan, compatible RTX, NR companion and runtime. vid_multisample is not used meanwhile. Independent of vk_dlss.");
+static cvar_t vk_dlss_nr_split = CVARFD("vk_dlss_nr_split", "0", CVAR_NOSAVE, "Compare in one picture: left of this point (0.5 is the middle) the scene without Neural Rendering, right of it with. 0: off.");	//FTESurf Patch 3004
+static cvar_t vk_dlss_nr_change = CVARFD("vk_dlss_nr_change", "", CVAR_NOSET|CVAR_NOSAVE, "How much Neural Rendering changes the picture on average, in percent, measured every two seconds. Empty: not measured yet.");
 static cvar_t vk_dlss_status = CVARFD("vk_dlss_status", "", CVAR_NOSET|CVAR_NOSAVE, "Vulkan DLSS SR availability or last world view status.");
 static cvar_t vk_dlss_nr_status = CVARFD("vk_dlss_nr_status", "", CVAR_NOSET|CVAR_NOSAVE, "Vulkan DLSS NR availability or last world view status.");
 static cvar_t vk_fsr_status = CVARFD("vk_fsr_status", "", CVAR_NOSET|CVAR_NOSAVE, "Vulkan FSR 3.1 and FSR 4 (r_upscale 3 and 4): what runs, or why it does not.");
@@ -142,6 +144,8 @@ void VK_RegisterVulkanCvars(void)
 	Cvar_Register (&vk_dlss_nr, VKRENDEREROPTIONS);
 	Cvar_Register (&vk_dlss_status, VKRENDEREROPTIONS);
 	Cvar_Register (&vk_dlss_nr_status, VKRENDEREROPTIONS);
+	Cvar_Register (&vk_dlss_nr_split, VKRENDEREROPTIONS);	//FTESurf Patch 3004
+	Cvar_Register (&vk_dlss_nr_change, VKRENDEREROPTIONS);
 	Cvar_Register (&vk_fsr_status, VKRENDEREROPTIONS);	//FTESurf Patch 2697
 	Cvar_Register (&vk_fsr4_status, VKRENDEREROPTIONS);	//FTESurf Patch 2697
 	Cmd_AddCommandD("+dlss_compare", VK_DLSS_Compare_f, "Hold to view the scene without Neural Rendering. SR stays on; NR keeps running for instant comparison, not benchmarking.");

@@ -169,6 +169,7 @@ def main():
         raise ValueError('Expected a single scene sampler in ftesurf_nr_signal')
     programs['ftesurf_nr_signal'] = signal
     programs['ftesurf_nr_restore'] = signal.replace('!!samps scene=0\n', '!!samps scene=0 enhanced=1\n#define NR_RESTORE\n', 1)
+    programs['ftesurf_nr_change'] = signal.replace('!!samps scene=0\n', '!!samps scene=0 enhanced=1\n#define NR_CHANGE\n', 1)
     motion = (sources / 'ftesurf_camera_motion.glsl').read_text()
     depth_sampler = '!!samps depth=0 skydepth=1\n'
     if not motion.startswith(depth_sampler):

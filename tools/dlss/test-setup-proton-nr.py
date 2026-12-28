@@ -51,9 +51,10 @@ class ProtonSetupTests(unittest.TestCase):
             (folder / name).parent.mkdir(parents=True, exist_ok=True)
             (folder / name).write_text(text)
 
-    def dlss(self, root, lack, work, archive):
-        (root / 'game/dlss').mkdir(exist_ok=True)
-        (root / 'game/dlss/done').touch()
+    def dlss(self, root, lack, work, archive, game=None):
+        game = game or root / 'game'
+        (game / 'dlss').mkdir(exist_ok=True)
+        (game / 'dlss/done').touch()
 
     def run_game(self, command, **how):
         if command[0] != 'umu-run':     # a desktop notification
@@ -115,6 +116,24 @@ class ProtonSetupTests(unittest.TestCase):
         with patch.object(setup, 'latest', side_effect=OSError):
             self.assertEqual(self.invoke('--play')[0], 0)
         self.assertEqual(len(self.runs), 3)
+
+    def test_files_for_a_copy_in_steam(self):
+        copy = self.home / 'WOS windows'
+        copy.mkdir()
+        with self.assertRaisesRegex(ValueError, 'no ftesurf64.exe'):
+            self.invoke('--files', str(copy))
+        (copy / 'ftesurf64.exe').write_text('mine')
+        self.assertEqual(self.invoke('--files', str(copy), '--check')[0], 1)
+        self.assertEqual(self.invoke('--files', str(copy), answer='')[0], 0)
+        self.assertFalse((copy / 'dlss').exists())
+        code, text = self.invoke('--files', str(copy))
+        self.assertEqual(code, 0)
+        self.assertIn('DLSS 5 NR > Full', text)
+        self.assertTrue((copy / 'dlss/done').exists())
+        self.assertEqual(self.invoke('--files', str(copy), '--check')[0], 0)
+        self.assertEqual((copy / 'ftesurf64.exe').read_text(), 'mine')
+        self.assertFalse(self.root.exists() or (self.home / '.local/share/applications').exists())
+        self.assertEqual(sorted(p.name for p in copy.iterdir()), ['dlss', 'ftesurf64.exe', 'steam_libraries.txt'])
 
     def test_steam_libraries(self):
         steam, other = self.home / '.local/share/Steam', self.home / 'disk/Steam Library'
