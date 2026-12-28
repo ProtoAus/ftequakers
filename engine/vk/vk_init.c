@@ -120,6 +120,11 @@ void VK_RegisterVulkanCvars(void)
 		Cvar_Register(&vk_source_world_warm, VKRENDEREROPTIONS);
 		Cvar_Register(&vk_source_world_warm_threads, VKRENDEREROPTIONS);
 		Cvar_Register(&vk_source_world_warm_late, VKRENDEREROPTIONS);	//FTESurf Patch 2479
+		{
+			extern cvar_t vk_source_world_warm_wait, vk_source_world_warm_latethreads;	//FTESurf Patch 2945
+			Cvar_Register(&vk_source_world_warm_wait, VKRENDEREROPTIONS);
+			Cvar_Register(&vk_source_world_warm_latethreads, VKRENDEREROPTIONS);
+		}
 		Cvar_Register(&vk_late_pipelines, VKRENDEREROPTIONS);	//FTESurf Patch 2815
 		{
 			extern cvar_t vk_gpu_skinning, vk_source_sun_kept, vk_source_sun_reuse;

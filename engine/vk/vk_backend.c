@@ -4919,6 +4919,12 @@ static unsigned int VKBE_WarmHash(const program_t *p, unsigned int flags, unsign
 	return k & (VK_WARM_HASH - 1);
 }
 
+//FTESurf Patch 2945: what is left when the map starts is built beside it, so the loading card need not wait for all of it: bhop_canals' first
+//visit has 1227 to build, 10 s on 8 threads of an i9-9900K. Old settings files hold the wait of the days before that (r_mapready_predict).
+cvar_t vk_source_world_warm_wait = CVARFD("vk_source_world_warm_wait", "0.5", CVAR_ARCHIVE | CVAR_NOTFROMSERVER,
+	"Vulkan: how many seconds (0 to 10) a map's first load waits for shaders. The rest are built while you play: longer loads show everything from the first moment.");
+cvar_t vk_source_world_warm_latethreads = CVARFD("vk_source_world_warm_latethreads", "3", CVAR_ARCHIVE | CVAR_NOTFROMSERVER,
+	"Vulkan: how many threads (1 to 7) build the shaders that are left while you play.");
 cvar_t vk_source_world_warm_late = CVARFD("vk_source_world_warm_late", "1", CVAR_ARCHIVE | CVAR_NOTFROMSERVER,
 	"Vulkan: pipelines the map's loading budget did not reach keep compiling on low-priority threads while you play, so the first sight of them does not stall a frame. 0 stops at the budget.");
 
@@ -5161,6 +5167,8 @@ static int VKBE_WarmWorker(void *ctx)
 		if (t >= vkwarm.deadline && (!ctx || !vkwarm.carryon))
 			break;
 #ifdef MULTITHREAD
+		if (ctx && !loading && (VkPipelineCache *)ctx - vkwarm.caches >= bound(1, vk_source_world_warm_latethreads.ival, VK_WARM_HELPERS))
+			break;	//FTESurf Patch 2945: the game wants the cores now
 		if (ctx && !loading && !lowered)
 		{
 			VKBE_WarmLowerPriority();
@@ -6355,6 +6363,10 @@ void VKBE_SourceWorldMapActive(void)
 	}
 	start = Sys_DoubleTime();
 	deadline = start + min(r_mapready_predict.value, 10);
+#ifdef MULTITHREAD
+	if (vk_source_world_warm_late.ival > 0 && vk_source_world_warm_threads.ival > 1)	//FTESurf Patch 2945
+		deadline = min(deadline, start + max(0.1, vk_source_world_warm_wait.value));
+#endif
 	VKBE_WarmFindPosed();	//FTESurf Patch 2487
 	gamma = r_dither.ival || (V_UseSceneGamma() && (v_gamma.value != 1 || v_contrast.value != 1 ||
 		v_contrastboost.value != 1 || v_brightness.value != 0 || v_shadows.value > 0));

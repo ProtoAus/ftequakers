@@ -1,5 +1,43 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 2952 — The unpacked lighting of big maps is kept on disk (HL2 plugin mod_vbsp.c)
+
+**Problem.** The largest lighting tables are one LZMA stream each, so one core's work however many there are: after P2944 still half of the map step on bhop_canals and more on surf_affliction, on every load.
+
+**Change.** A lighting table over 12 MB is written to `lightcache/` beside the game while the rest of the map loads, and read back on the next load. The name and the header hold a sum of the packed bytes and both sizes, and the data has a sum of its own: a damaged, short or foreign file is unpacked again and replaced. Lighting only, never anything a map plays by. `hl2_lightcache` (1000) is how many MB the copies may take, the oldest go first; 0 keeps none and deletes them at the next big map.
+
+**Verified.** Second and later loads, main against this with P2943 and P2944, the same maps in the same order, two runs of each: bhop_canals 3.5 to 4.6 s against 2.7 to 2.8, surf_affliction 3.7 to 4.0 against 3.4 to 3.5 (one disturbed load of 6.0 on main left out). What is left there is mostly its textures. The read is 0.12 s for 167 MB, also from a cold SSD. Copies with a changed byte and cut short were unpacked again and replaced, and 200 MB and 0 MB limits kept to. Not tested: a hard disk, Windows.
+
+## Patch 2950 — A frame limit for the title menu (engine cl_main.c, menu QC)
+
+**Change.** `fps_max_menu` (120; also `fps_max_ui`) while not in a game, connecting, loading or watching a demo. 0: `cl_maxfps`, as before. Settings finds it under "menu".
+
+**Verified.** The real title menu at 120 frames a second takes 10% of a core where 340 took 25%, and 6% at 60; in a map it is 340 again, and back in the menu 120. Loads take the same time, and map downloads have threads of their own.
+
+## Patch 2945 — Vulkan's loading card waits half a second for shaders, not four (engine vk_backend.c, vk_init.c)
+
+**Problem.** A map's first load waited up to `r_mapready_predict` (4 s) for its shaders, though what is left is built beside the game anyway (P2479, P2815). Up to seven threads did that, on all the cores the game needs.
+
+**Change.** `vk_source_world_warm_wait` (0.5 seconds) is Vulkan's limit, and `vk_source_world_warm_latethreads` (3) how many threads go on in play. OpenGL keeps its own wait: it cannot build beside the game.
+
+**Verified.** First visits on an empty shader cache, main against this with P2943 and P2944: bhop_canals 8.1 and 8.2 s against 4.0 to 4.4, surf_affliction 8.0 and 9.1 against 4.2 to 4.5. Going on to another map at once, the shaders still to build go with you: surf_kitsune 0.3 s after surf_affliction takes 1.2 s in place of 0.6, the two together 5.3 to 5.7 in place of 9.7. Timed from the first frame on, waits of 0.3, 1 and 2 seconds, two runs each on both maps and once on four cores of bhop_canals: no fewer slow frames with the longer ones (one or two over 16 ms as bhop_canals starts). What a short wait costs: some props, glass and people come up to half a second late the first time a map is ever loaded, compared in pictures. Not tested: a processor with two cores.
+
+## Patch 2944 — LZMA is unpacked a quarter faster (engine common/LzmaDec*, HL2 plugin)
+
+**Problem.** Nearly all Source maps are packed with LZMA, and the decoder was the C one of 2018.
+
+**Change.** LZMA SDK 26.01, and on x86-64 its assembly decoder, on Linux too: `LzmaDecOpt.h` is 7-Zip's LzmaDecOpt.asm written out for GCC and clang, the same 1,437 instructions. The plugin uses the engine's copy. Other processors use the SDK's C.
+
+**Verified.** The lighting of surf_affliction 1.83 to 1.36 s and of bhop_canals 1.38 to 0.98 s on one core, the same bytes. 777,600 streams, three quarters of them damaged, against the old decoder on Linux and as Windows code under Wine, with pages that may not be touched round every buffer: no difference. `tools/test_lzma_decoder.py` is a short form of it. Built with GCC 10, GCC 15 and MinGW.
+
+## Patch 2943 — The look at csprogs is kept between maps (engine pr_jit64.c)
+
+**Problem.** Before P2936 compiles anything it looks through all of csprogs, 35 ms of every load.
+
+**Change.** What it finds is kept for the next load. All it read is compared byte for byte first, never by a checksum, because a server can send its own csprogs.
+
+**Verified.** 35 ms to 0.8 from the second load on. 4,800 loads with one word of the program changed in most of them: what was kept was right every time it was used.
+
 ## Patch 2949 — An empty sun shadow map is not drawn (engine vk_backend.c)
 
 **Problem.** A map with sun shadows cleared its 4096x4096 shadow map every frame, and sent it to the card in a command buffer of its own, also where nothing in view cast a shadow. No receiver reads it then.

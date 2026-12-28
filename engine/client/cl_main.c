@@ -73,6 +73,7 @@ cvar_t	cl_maxfps	= CVARFD("cl_maxfps", "250", CVAR_ARCHIVE, "Highest frame rate 
 cvar_t	cl_launchintogame = CVARFD("cl_launchintogame", "0", CVAR_NOSAVE|CVAR_NORESET, "Engine-set: 1 when launched with a +connect/+map/demo command-line so the mod menu can skip its backdrop.");
 static cvar_t	cl_maxfps_slop	= CVARFD("cl_maxfps_slop", "3", CVAR_ARCHIVE, "If a frame is delayed (eg because of poor system timer precision), this is how much sooner to pretend the frame happened (in milliseconds). If it is set too low then the average framerate will drop below the target, while too high may result in excessively fast frames.");
 static cvar_t	cl_idlefps	= CVARAFD("cl_idlefps", "60", "cl_maxidlefps"/*dp*/, CVAR_ARCHIVE, "Highest frame rate while paused or the window is not focused. During your own run it is never below the tick rate.");
+static cvar_t	fps_max_menu = CVARAFD("fps_max_menu", "120", "fps_max_ui", CVAR_ARCHIVE, "Highest frame rate in the title menu, when you are not in a game. At least 30. Saves power and heat. 0 uses cl_maxfps there too.");	//FTESurf Patch 2950
 cvar_t	cl_yieldcpu = CVARFD("cl_yieldcpu", "1", CVAR_ARCHIVE, "Attempt to yield between frames. This can resolve issues with certain drivers and background software, but can mean less consistant frame times. Will reduce power consumption/heat generation so should be set on laptops or similar (over-hot/battery powered) devices.");
 cvar_t	cl_nopext	= CVARF("cl_nopext", "0", CVAR_ARCHIVE);
 static cvar_t	cl_pext_mask = CVAR("cl_pext_mask", "0xffffffff");
@@ -6581,6 +6582,7 @@ void CL_Init (void)
 	Cvar_Register (&cl_maxfps,	cl_screengroup);
 	Cvar_Register (&cl_maxfps_slop,	cl_screengroup);
 	Cvar_Register (&cl_idlefps, cl_screengroup);
+	Cvar_Register (&fps_max_menu, cl_screengroup);
 	Cvar_Register (&cl_yieldcpu, cl_screengroup);
 	Cvar_Register (&cl_timeout, cl_controlgroup);
 	Cvar_Register (&cl_vrui_force, cl_controlgroup);
@@ -8193,6 +8195,18 @@ double Host_Frame (double time)
 		/*gets buggy at times longer than 250ms (and 0/negative, obviously)*/
 		if (maxfps < 4)
 			maxfps = 4;
+	}
+
+	//FTESurf Patch 2950: not while connecting, loading or playing a demo: there every frame moves things on
+	if (cls.state == ca_disconnected && !connectinfo.trying && !cls.demoplayback && !cls.timedemo && !SCR_GetLoadingStage() &&
+#ifdef HAVE_SERVER
+		!sv.state &&
+#endif
+		fps_max_menu.value > 0)
+	{
+		float menufps = max(30, fps_max_menu.value);
+		if (maxfps <= 0 || maxfps > menufps)
+			maxfps = menufps;
 	}
 
 	if (vid.isminimized)

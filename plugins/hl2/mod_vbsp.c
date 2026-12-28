@@ -105,6 +105,7 @@ static cvar_t *hl2_propcand;	//FTESurf Patch 1889: the eye's slack for a view's 
 static cvar_t *hl2_displacement_scale;
 static cvar_t *hl2_favour_ldr;
 static cvar_t *hl2_lumpretire;	//FTESurf Patch 298
+static cvar_t *hl2_lightcache;	//FTESurf Patch 2952
 static cvar_t *hl2_lightmap_repack;	//FTESurf Patch 281: see VBSP_RepackLighting
 static cvar_t *hl2_bumpstride;	//FTESurf Patch 268 D1: tag surfaces with their per-style luxel-set stride, see VBSP_ProbeLightmapStride
 static cvar_t *hl2_rnm;	//FTESurf Patch 1264: bumped faces lit by their basis maps, see VBSP_BuildRNM
@@ -16571,6 +16572,9 @@ typedef struct
 	int res;
 	qboolean failed;
 	void *async;		//FTESurf Patch 2737: asyncfuncs' handle while it decodes on its own
+	quint64_t key;		//FTESurf Patch 2952: of the packed bytes, when a copy may be kept
+	double limit;		//bytes all copies may take; <0: no copies
+	qboolean kept, save;	//read from a copy; make one
 } vbsp_lzmajob_t;
 static int QDECL VBSP_LzmaJobOrder(const void *a, const void *b)
 {
@@ -16585,9 +16589,132 @@ static void QDECL VBSP_LzmaJob(void *ctx, int worker, int idx)
 	job->res = LzmaDecode(job->out, &destLen, job->in + 17, &srcLen, job->in + 12, 5, LZMA_FINISH_END, &status, &vbsp_lzma_alloc);
 	job->failed = job->res != SZ_OK || destLen != job->outsize;
 }
+/*FTESurf Patch 2952: a big lighting lump is kept on disk as it is unpacked (lightcache/ beside the game). It is one LZMA
+  stream, so a second and more of one core, and of the load, for the largest maps; reading it back is a tenth of that. Only
+  ever lighting: nothing of how a map plays comes from these files, and a damaged or foreign one is unpacked again.*/
+#define LIGHTCACHE_DIR "lightcache/"
+#define LIGHTCACHE_MIN (12*1024*1024)	//smaller ones unpack in a tenth of a second
+typedef struct
+{
+	char magic[8];
+	quint64_t key, sum, insize, outsize;
+} vbsp_lightcache_t;
+static quint64_t VBSP_LightSum(const qbyte *d, size_t n)	//four lanes of XXH64's round: 10 GB/s, so no more than the read
+{
+#define LROT(v,r) (((v)<<(r))|((v)>>(64-(r))))
+	const quint64_t p1 = 0x9E3779B185EBCA87ull, p2 = 0xC2B2AE3D27D4EB4Full, p3 = 0x165667B19E3779F9ull;
+	quint64_t l[4] = {p1+p2, p2, 0, 0-p1}, w[4], h;
+	size_t i, k;
+	for (i = 0; i + 32 <= n; i += 32)
+	{
+		memcpy(w, d+i, 32);
+		for (k = 0; k < 4; k++)
+			l[k] = LROT(l[k] + w[k]*p2, 31)*p1;
+	}
+	h = LROT(l[0], 1) + LROT(l[1], 7) + LROT(l[2], 12) + LROT(l[3], 18) + n;
+	for (k = 0; k < 4; k++)
+		h = (h ^ LROT(l[k]*p2, 31)*p1)*p1 + p3;
+	for (; i < n; i++)
+		h = LROT(h ^ d[i]*p3, 11)*p1;
+	h = (h ^ (h>>33))*p2;
+	h = (h ^ (h>>29))*p3;
+	return h ^ (h>>32);
+#undef LROT
+}
+static void VBSP_LightCacheName(const vbsp_lzmajob_t *job, char *name, size_t size, const char *ext)
+{
+	Q_snprintfz(name, size, LIGHTCACHE_DIR"%08x%08x.%s", (unsigned int)(job->key>>32), (unsigned int)job->key, ext);
+}
+static qboolean VBSP_LightCacheRead(vbsp_lzmajob_t *job)
+{
+	char name[MAX_QPATH];
+	vbsp_lightcache_t h;
+	vfsfile_t *f;
+	qboolean ok;
+	VBSP_LightCacheName(job, name, sizeof(name), "lux");
+	f = filefuncs->OpenVFS(name, "rb", FS_ROOT);
+	if (!f)
+		return false;
+	ok = VFS_GETLEN(f) == sizeof(h) + job->outsize && VFS_READ(f, &h, sizeof(h)) == sizeof(h) &&
+		!memcmp(h.magic, "WOSLUX1", 8) && h.key == job->key && h.insize == job->insize && h.outsize == job->outsize &&
+		VFS_READ(f, job->out, job->outsize) == (int)job->outsize && VBSP_LightSum(job->out, job->outsize) == h.sum;
+	VFS_CLOSE(f);
+	return ok;
+}
+typedef struct
+{
+	double total, room;
+	time_t oldest;
+	char name[MAX_QPATH];
+} vbsp_lightcachelist_t;
+static int QDECL VBSP_LightCacheFile(const char *fname, qofs_t fsize, time_t mtime, void *ctx, struct searchpathfuncs_s *package)
+{
+	vbsp_lightcachelist_t *l = ctx;
+	l->total += fsize;
+	if (strlen(fname) < sizeof(l->name) && (!*l->name || mtime < l->oldest))
+	{
+		l->oldest = mtime;
+		Q_strncpyz(l->name, fname, sizeof(l->name));
+	}
+	return true;
+}
+//deletes the oldest until this many bytes are left. Only names this file makes
+static void VBSP_LightCacheTrim(double room)
+{
+	vbsp_lightcachelist_t l;
+	int i;
+	for (i = 0; i < 1024; i++)
+	{
+		memset(&l, 0, sizeof(l));
+		filefuncs->EnumerateFiles(FS_ROOT, LIGHTCACHE_DIR"*.lu?", VBSP_LightCacheFile, &l);
+		if (l.total <= max(0, room) || !*l.name || !filefuncs->Remove(l.name, FS_ROOT))
+			break;
+	}
+}
+static void QDECL VBSP_LightCacheWrite(void *ctx)
+{
+	vbsp_lzmajob_t *job = ctx;
+	char tmp[MAX_QPATH], name[MAX_QPATH];
+	vbsp_lightcache_t h;
+	vfsfile_t *f;
+	qboolean ok;
+	VBSP_LightCacheTrim(job->limit - (sizeof(h) + job->outsize));
+	if (sizeof(h) + job->outsize > job->limit)
+		return;
+	memset(&h, 0, sizeof(h));
+	memcpy(h.magic, "WOSLUX1", 8);
+	h.key = job->key;
+	h.insize = job->insize;
+	h.outsize = job->outsize;
+	h.sum = VBSP_LightSum(job->out, job->outsize);
+	VBSP_LightCacheName(job, tmp, sizeof(tmp), "lut");
+	VBSP_LightCacheName(job, name, sizeof(name), "lux");
+	f = filefuncs->OpenVFS(tmp, "wb", FS_ROOT);
+	if (!f)
+		return;
+	ok = VFS_WRITE(f, &h, sizeof(h)) == sizeof(h) && VFS_WRITE(f, job->out, job->outsize) == (int)job->outsize;
+	ok = VFS_CLOSE(f) && ok;
+	if (ok)
+		filefuncs->Remove(name, FS_ROOT);	//Windows renames onto nothing only
+	if (!ok || !filefuncs->Rename(tmp, name, FS_ROOT))
+		filefuncs->Remove(tmp, FS_ROOT);
+}
 static void QDECL VBSP_LzmaLate(void *ctx)
 {
+	vbsp_lzmajob_t *job = ctx;
+	if (job->limit >= 0)
+	{
+		job->key = VBSP_LightSum(job->in, 17 + job->insize);
+		if (job->limit > 0 && VBSP_LightCacheRead(job))
+		{
+			job->kept = true;
+			job->res = SZ_OK;
+			job->failed = false;
+			return;
+		}
+	}
 	VBSP_LzmaJob(ctx, 0, 0);
+	job->save = !job->failed && job->limit >= 0;
 }
 static qboolean VBSP_FinishLump(model_t *mod, vbsp_lzmajob_t *late)
 {
@@ -16681,6 +16808,10 @@ static qbyte *VBSP_DecompressLumps(model_t *mod, qbyte *mod_base, size_t filelen
 		(jobs[0].insize > 512*1024 && (jobs[0].lump == VLUMP_LIGHTING_LDR || jobs[0].lump == VLUMP_LIGHTING_HDR))))
 	{
 		*late = jobs[0];
+		late->limit = -1;
+		late->kept = late->save = false;
+		if (jobs[0].lump != VLUMP_PHYSCOLLIDE && jobs[0].outsize >= LIGHTCACHE_MIN && jobs[0].outsize < 0x7fffff00 && hl2_lightcache)	//FTESurf Patch 2952
+			late->limit = bound(0, hl2_lightcache->value, 1024*1024)*1024*1024;
 		late->async = asyncfuncs->Start(VBSP_LzmaLate, late);
 		if (late->async)
 			j = 1;
@@ -16992,8 +17123,10 @@ static qboolean VBSP_LoadModel(model_t *mod, qbyte *mod_base, size_t filelen, ch
 	qboolean lumpskip[HL2_MAXLUMPS];
 	vbsp_luxeltable_t *luxtable = NULL;
 	vbsp_lzmajob_t latelump;	//FTESurf Patch 2737
+	void *keeplight = NULL;		//FTESurf Patch 2952
 
 	latelump.async = NULL;
+	latelump.kept = latelump.save = false;
 	latelump.lump = 0;
 	VBSP_TranslateContentBits_Setup(prv);
 
@@ -17113,6 +17246,10 @@ static qboolean VBSP_LoadModel(model_t *mod, qbyte *mod_base, size_t filelen, ch
 		VBSP_LoadEntities							(mod, mod_base, header.lumps);	//VBSP_LoadTexInfo so nTexInfo resolves to a material name
 	if (latelump.lump != VLUMP_PHYSCOLLIDE && !VBSP_FinishLump(mod, &latelump))	//FTESurf Patch 2737: always, also after an error: it writes into mod_base
 		noerrors = false;
+	else if (latelump.save)	//FTESurf Patch 2952: beside the rest of the map; nothing below writes to it
+		keeplight = asyncfuncs->Start(VBSP_LightCacheWrite, &latelump);
+	if (latelump.kept)
+		Con_DPrintf("%s: %.0f MB of lighting read from "LIGHTCACHE_DIR"\n", mod->name, latelump.outsize/(1024*1024.0));
 #ifdef HAVE_CLIENT
 	if (noerrors && haverenderer)
 		luxtable = VBSP_ConvertLighting			(mod);
@@ -17209,6 +17346,8 @@ static qboolean VBSP_LoadModel(model_t *mod, qbyte *mod_base, size_t filelen, ch
 #endif
 	noerrors = noerrors && VBSP_LoadGameLump		(mod, mod_base, &header.lumps[VLUMP_GAMELUMP]);
 
+	if (keeplight)
+		asyncfuncs->Finish(keeplight);	//FTESurf Patch 2952: it reads mod_base
 	if (!noerrors)
 		return false;
 #ifdef HAVE_SERVER
@@ -17952,6 +18091,7 @@ qboolean VBSP_Init(void)
 		hl2_propcand = cvarfuncs->GetNVFDG("hl2_propcand", "256", 0, "Debug: how far you can move in units before the map's prop list is rebuilt. 0 rebuilds every frame.", MAPOPTIONS);
 		hl2_pvsmemo = cvarfuncs->GetNVFDG("hl2_pvsmemo", "1", 0, "Debug: reuses visibility results between frames to save frames. 0 recomputes every frame.", MAPOPTIONS);
 		hl2_pvscache = cvarfuncs->GetNVFDG("hl2_pvscache", "1", 0, "Debug: reuses visibility results to speed up the server. 0 turns it off to check for culling bugs.", MAPOPTIONS);
+		hl2_lightcache = cvarfuncs->GetNVFDG("hl2_lightcache", "1000", CVAR_ARCHIVE, "Unpacked lighting of big maps is kept on disk so they load faster the next time: how many MB it may take. 0 keeps none.", MAPOPTIONS);
 		hl2_lumpretire = cvarfuncs->GetNVFDG("hl2_lumpretire", "1", CVAR_MAPLATCH, "Faster map loading by skipping map data that is not needed. 0 loads everything.", MAPOPTIONS);
 		/*
 		FTESurf Patch 223.  Was CVAR_RENDERERLATCH|CVAR_CHEAT -- two latch bits

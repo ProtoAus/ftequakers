@@ -1087,14 +1087,11 @@ static void J64_Free(struct jit64_s *j)
 }
 
 static int J64_CmpInt(const void *a, const void *b) {return *(const int*)a-*(const int*)b;}
-static struct jit64_s *J64_New(progfuncs_t *progfuncs)
+//what every word of the globals is (flag, tmp), and where the functions end
+static void J64_Analyse(struct jit64_s *j)
 {
-	struct jit64_s *j; progstate_t *ps = current_progstate; int i, k, ns = ps->progs->numstatements, nf = ps->progs->numfunctions, ng = ps->globals_bytes>>2, ml = 0, last = 0, *st, *own, n; unsigned char *lead; size_t data;
-	if (ps->structtype != PST_FTE32 || prinst.pr_typecurrent != 0 || progfuncs->funcs.numprogs > 1) return NULL;
-	j = calloc(1, sizeof(*j)); j->pf = progfuncs; j->ps = ps; j->st = pr_statements32; j->ns = ns; j->nf = nf; j->ng = ng; j->G = (int*)pr_globals; j->strings = progfuncs->funcs.stringtable;
-	j->flag = calloc(1, ng+16); j->fend = malloc((nf+1)*sizeof(int)); j->fn = calloc(nf+1, sizeof(*j->fn));
-	st = malloc((nf+1)*sizeof(int));
-	for (i = n = 0; i < nf; i++) {if (ps->functions[i].first_statement > 0) st[n++] = ps->functions[i].first_statement; if (ps->functions[i].locals > ml) ml = ps->functions[i].locals;}
+	progfuncs_t *progfuncs = j->pf; progstate_t *ps = j->ps; int i, k, ns = j->ns, nf = j->nf, ng = j->ng, last = 0, *st = malloc((nf+1)*sizeof(int)), *own, n; unsigned char *lead;
+	for (i = n = 0; i < nf; i++) if (ps->functions[i].first_statement > 0) st[n++] = ps->functions[i].first_statement;
 	st[n] = ns; qsort(st, n, sizeof(int), J64_CmpInt);
 	for (i = 0; i < nf; i++)
 	{	//where the next function starts
@@ -1155,7 +1152,6 @@ static struct jit64_s *J64_New(progfuncs_t *progfuncs)
 		if (ty == ev_field) j->flag[d->ofs] |= SF_IMM;
 		else if (!strcmp(PR_StringToNative(&progfuncs->funcs, d->s_name), "IMMEDIATE")) for (k = 0; k < (ty == ev_vector?3:1); k++) if (!(j->flag[d->ofs+k]&(SF_WRITTEN|SF_ADDR))) j->flag[d->ofs+k] |= SF_IMM;
 	}
-	j->map = malloc((ng+16)*sizeof(int)); memset(j->map, 0xff, (ng+16)*sizeof(int));
 	lead = malloc(ns+2);
 	for (i = 0; i < nf; i++) if (ps->functions[i].first_statement > 0 && j->fend[i] > ps->functions[i].first_statement)
 	{
@@ -1163,13 +1159,88 @@ static struct jit64_s *J64_New(progfuncs_t *progfuncs)
 		J64_Leaders(j, ps->functions[i].first_statement, n, lead, NULL); J64_Liveness(j, ps->functions+i, ps->functions[i].first_statement, n, lead, NULL, 1);
 	}
 	free(lead);
+	free(st);
+}
+
+/*FTESurf Patch 2943: J64_Analyse's answer, kept for the next map: it took 35 ms of every load, and nearly always the same csprogs comes again.
+All it read is compared byte for byte, never by a checksum: a server can send its own, made to look like another.*/
+static struct
+{
+	int ns, nf, nd, ng, tmp, lo, len, nfnc, *fk, *fend, *fnc;	//fk: FKN words a function; lo, len: the names' part of the string table
+	dstatement32_t *st; ddef32_t *defs; char *names; unsigned char *flag;
+} j64kept;
+#define FKN 7
+static int *J64_FnKey(const progstate_t *ps, int nf)
+{
+	int i, *k = malloc((size_t)(nf+1)*FKN*sizeof(int)), *o = k;
+	if (k) for (i = 0; i < nf; i++, o += FKN)
+	{
+		const mfunction_t *f = ps->functions+i;
+		o[0] = f->first_statement; o[1] = f->parm_start; o[2] = f->locals; o[3] = f->numparms; o[4] = f->s_name; memcpy(o+5, f->parm_size, 8);
+	}
+	return k;
+}
+//where the names of functions and globals lie, 0 when one is not in the string table proper
+static int J64_Names(progfuncs_t *progfuncs, const progstate_t *ps, int nf, int nd, int *lo, int *len)
+{
+	const ddef32_t *defs = ps->globaldefs32; unsigned a = ~0u, b = 0, v, z = (unsigned)prinst.addressableused; int i;
+	for (i = 0; i < nf+nd; i++)
+	{
+		v = i < nf?ps->functions[i].s_name:defs[i-nf].s_name;
+		if ((v & STRING_SPECMASK) == STRING_STATIC || (v & STRING_SPECMASK) == STRING_TEMP || v >= z) return 0;
+		if (v < a) a = v;
+		if (v > b) b = v;
+	}
+	if (a > b) return 0;
+	*lo = a; *len = b-a+strlen(progfuncs->funcs.stringtable+b)+1;
+	return 1;
+}
+static void J64_Forget(void)
+{
+	free(j64kept.fk); free(j64kept.fend); free(j64kept.fnc); free(j64kept.st); free(j64kept.defs); free(j64kept.names); free(j64kept.flag);
+	memset(&j64kept, 0, sizeof(j64kept));
+}
+static int J64_Recall(struct jit64_s *j)
+{
+	int lo, len, i, nd = j->ps->progs->numglobaldefs, *fk, ok;
+	if (!j64kept.flag || j64kept.ns != j->ns || j64kept.nf != j->nf || j64kept.nd != nd || j64kept.ng != j->ng || !J64_Names(j->pf, j->ps, j->nf, nd, &lo, &len) || lo != j64kept.lo || len != j64kept.len) return 0;
+	for (i = 0; i < j64kept.nfnc; i++) if (j->G[j64kept.fnc[i*2]] != j64kept.fnc[i*2+1]) return 0;
+	if (!(fk = J64_FnKey(j->ps, j->nf))) return 0;
+	ok = !memcmp(fk, j64kept.fk, (size_t)j->nf*FKN*sizeof(int)); free(fk);
+	if (!ok || memcmp(j->strings+lo, j64kept.names, len) || memcmp(j->ps->globaldefs32, j64kept.defs, (size_t)nd*sizeof(ddef32_t)) || memcmp(j->st, j64kept.st, (size_t)j->ns*sizeof(*j->st))) return 0;
+	memcpy(j->flag, j64kept.flag, j->ng+16); memcpy(j->fend, j64kept.fend, j->nf*sizeof(int)); j->tmp = j64kept.tmp;
+	return 1;
+}
+static void J64_Remember(struct jit64_s *j)
+{
+	int i, n, lo, len, nd = j->ps->progs->numglobaldefs;
+	J64_Forget();
+	if (!J64_Names(j->pf, j->ps, j->nf, nd, &lo, &len)) return;
+	for (i = n = 0; i < j->ng; i++) n += !!(j->flag[i]&SF_FNC);
+	j64kept.fk = J64_FnKey(j->ps, j->nf); j64kept.fend = malloc((j->nf+1)*sizeof(int)); j64kept.fnc = malloc((n+1)*2*sizeof(int)); j64kept.st = malloc((size_t)(j->ns+1)*sizeof(*j->st));
+	j64kept.defs = malloc((size_t)(nd+1)*sizeof(ddef32_t)); j64kept.names = malloc(len); j64kept.flag = malloc(j->ng+16);
+	if (!j64kept.fk || !j64kept.fend || !j64kept.fnc || !j64kept.st || !j64kept.defs || !j64kept.names || !j64kept.flag) {J64_Forget(); return;}
+	for (i = 0; i < j->ng; i++) if (j->flag[i]&SF_FNC) {j64kept.fnc[j64kept.nfnc*2] = i; j64kept.fnc[j64kept.nfnc*2+1] = j->G[i]; j64kept.nfnc++;}
+	memcpy(j64kept.fend, j->fend, j->nf*sizeof(int)); memcpy(j64kept.st, j->st, (size_t)j->ns*sizeof(*j->st)); memcpy(j64kept.defs, j->ps->globaldefs32, (size_t)nd*sizeof(ddef32_t));
+	memcpy(j64kept.names, j->strings+lo, len); memcpy(j64kept.flag, j->flag, j->ng+16);
+	j64kept.ns = j->ns; j64kept.nf = j->nf; j64kept.nd = nd; j64kept.ng = j->ng; j64kept.tmp = j->tmp; j64kept.lo = lo; j64kept.len = len;
+}
+
+static struct jit64_s *J64_New(progfuncs_t *progfuncs)
+{
+	struct jit64_s *j; progstate_t *ps = current_progstate; int i, ns = ps->progs->numstatements, nf = ps->progs->numfunctions, ng = ps->globals_bytes>>2, ml = 0; size_t data; double t = J64_Now();
+	if (ps->structtype != PST_FTE32 || prinst.pr_typecurrent != 0 || progfuncs->funcs.numprogs > 1) return NULL;
+	j = calloc(1, sizeof(*j)); j->pf = progfuncs; j->ps = ps; j->st = pr_statements32; j->ns = ns; j->nf = nf; j->ng = ng; j->G = (int*)pr_globals; j->strings = progfuncs->funcs.stringtable;
+	j->flag = calloc(1, ng+16); j->fend = malloc((nf+1)*sizeof(int)); j->fn = calloc(nf+1, sizeof(*j->fn));
+	for (i = 0; i < nf; i++) if (ps->functions[i].locals > ml) ml = ps->functions[i].locals;
+	j->map = malloc((ng+16)*sizeof(int)); memset(j->map, 0xff, (ng+16)*sizeof(int));
+	if (!J64_Recall(j)) {J64_Analyse(j); J64_Remember(j);}
 	data = ((size_t)(nf+JP_COUNT+64)*8+4095)&~(size_t)4095; j->memsize = data+(48u<<20);
 #ifdef _WIN32
 	j->mem = VirtualAlloc(NULL, j->memsize, MEM_RESERVE|MEM_COMMIT, PAGE_READWRITE);
 #else
 	j->mem = mmap(NULL, j->memsize, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE, -1, 0); if (j->mem == MAP_FAILED) j->mem = NULL;
 #endif
-	free(st);
 	if (!j->mem || (size_t)ml*MAX_STACK_DEPTH > LOCALSTACK_SIZE) {J64_Free(j); return NULL;}
 	j->pool = (void**)j->mem; j->tab = j->pool+JP_COUNT; j->code = j->mem+data; j->hotend = 28u<<20; j->cold = j->hotend; j->coldend = 48u<<20;
 	j->pool[JP_BUILTINS] = (void*)externs->globalbuiltins; j->pool[JP_SLOW] = (void*)J64_Slow; j->pool[JP_STRCMP] = (void*)J64_StrCmp; j->pool[JP_LAZY] = (void*)J64_Lazy;
@@ -1177,6 +1248,7 @@ static struct jit64_s *J64_New(progfuncs_t *progfuncs)
 	for (i = 0; i < nf; i++) j->tab[i] = j->code+j->lazyp;
 	if (!J64_Protect(j, 0, j->hot, 0)) {J64_Free(j); return NULL;}	//not allowed here: interpreted
 	J64_Unwind(j, 1);
+	j->tnew = J64_Now()-t;
 	return j;
 }
 
