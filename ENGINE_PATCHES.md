@@ -1,5 +1,29 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 3002 — No blob under the real shadow on Vulkan (vk_backend.c)
+
+**Problem.** With `r_shadows 2` saved, a player on Vulkan had the shadow map's shadow and the round blob. `Sh_ShadowModeChanged` picks one of the two when the config is read, and `qrenderer` is not Vulkan yet at that moment. OpenGL picks again in `Sh_CheckSettings` when its backend starts; Vulkan never did. Writing another value and 2 again cured it until the next start.
+
+**Change.** `VKBE_Init` picks again.
+
+**Verified.** RTX 2080 SUPER, Linux, the first picture after a start with `r_shadows 2`: surf_ambiguous, surf_beginner and surf_greatriver_xtreme_v4 had both shadows on Vulkan before; surf_beginner has the one now. OpenGL never had two. Value 1 still draws the blob.
+
+## Patch 3001 — A console window that works like any other (console.c, keys.c, console.h)
+
+**Problem.** The console window could only be resized by its left side and by two bars along the right and the bottom. The completion list hung from the window's bottom edge instead of the line it completes, and the window's place was lost on every start. `con_openclean 1` emptied the window with the typing line; Lex wanted only the line.
+
+**Change.** `con_window_clean 2` (the game sets it): every edge and corner resizes, `con_gripsize` wide and mostly outside the window, and lights up under the mouse. No bars; the scrollbar shows only when there is something to scroll. The typing line is a box and the list hangs 3 pixels under it, as wide as the box, or above it where there is no room. A double-click on the title fills the screen and goes back; dragging a full window gives it its size back. `con_window_rect` keeps the place when a drag ends. A window stops at its smallest size with the other edge in place. `con_openclean` 1 is the typing line alone, 2 what 1 was. `con_window_clean` 0 and 1 are as before.
+
+**Verified.** Real pointer events in a headless compositor, both renderers: right edge, bottom right corner, top edge, left edge and title each move the window by exactly the distance dragged, the opposite edge in place; double-click 1280x720 and back; pulled far too small it stops at 240x142. The place is there again after a restart, and in a 960x540 window it is moved and cut to fit. A line printed before the console was closed is still there when it opens again. `con_selftest`: 43 checks pass. `con_window_clean 1` looks as in 0.2.17.
+
+## Patch 2999 — The first knockout's replay does not stop the game (Vulkan vk_backend.c, vk_late_pipelines.h)
+
+**Problem.** With shadow maps on, a wall's shader with the sun in it exists once for each kind of view. Battle Surf's replay inset is a view of its own (`r_refdef.rt_destcolour`), so the first knockout built them all inside one frame. Water did the same when it first came into view: the map's load prepared those shaders only for water that is part of the world, and surf_courtyard's is a brush entity.
+
+**Change.** (1) A wall in a script's camera is drawn with its plain shader, without the live sun, until a helper thread has built the other; models have done that since Patch 2845. (2) A wall in a water view may be left out for those frames (`VKBE_LateWanted`). (3) The load's scan for water reads brush entities too.
+
+**Verified.** RTX 2080 SUPER, Linux, a Battle round on surf_courtyard with bots, the owner's settings and `r_shadows 2`, an empty shader cache. Before: 938 ms in one frame at the join, 807 ms right after the first knockout. After: no frame over 40 ms at either (the map's second frame takes 83 ms, as before); the wall shaders are there after 12 to 28 ms, in 1 to 16 draws without the sun. The load's own long frame went from 2.5 to 1.8 s. OpenGL has no such stop, before or after. With `vk_late_pipelines 0` everything is built on the spot as before.
+
 ## Patch 2962 — pm_dettest gives one answer in a client too (sv_ccmds.c)
 
 **Problem.** The passes that touch the world (`pickmover`, `surf24`, `ride11`, `ride12`) read eight movement settings that `SV_DetPinMover` did not set: `edgefriction`, `slidefix`, `stepdown`, `slidyslopes`, `flags`, `fixslopes`, `fixedges`, `ladders`. They kept what the last move of the running game had left, the client's prediction or the server's. So one build gave two answers on surf_tensor2, bhop_canals, surf_boreas and surf_sandtrap2, by chance, and a comparison of two builds in a client could report a physics change that was none. A dedicated server always gave the same one.

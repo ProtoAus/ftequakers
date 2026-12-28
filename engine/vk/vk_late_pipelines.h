@@ -26,16 +26,23 @@ static void VKBE_LateMapActive(void)
 	vklate.from = Sys_DoubleTime() + VK_LATE_WHOLE;
 }
 
+// Whether this draw is one of a view the next frame draws again, so that a helper may build what it needs.
+static qboolean VKBE_LateCan(void)
+{
+	const batch_t *b = shaderstate.curbatch;
+	return vk_late_pipelines.ival > 0 && shaderstate.mode == BEM_STANDARD && !shaderstate.shadowpass && b && b != &shaderstate.dummybatch &&
+		!(shaderstate.forcebeflags & BEF_FORCENODEPTH) && !(r_refdef.flags & RDF_NOWORLDMODEL) &&
+		cls.state == ca_active && vklate.from && Sys_DoubleTime() >= vklate.from && !vkwarm.loading && Sys_IsMainThread() && !Media_Capturing();
+}
 // Blended scene draws and models (1), or any scene draw (2), of a view the next frame draws again. The world's own
-// faces are not in 1: the void behind one would show, and the loading card prepares them all.
+// faces are not in 1: the void behind one would show, and the loading card prepares them all. In a water view they are
+// (P2999): a mirror without one wall for some frames, where the game used to wait for it.
 static qboolean VKBE_LateWanted(unsigned int bits)
 {
 	const batch_t *b = shaderstate.curbatch;
-	if (vk_late_pipelines.ival <= 0 || shaderstate.mode != BEM_STANDARD || shaderstate.shadowpass || !b || b == &shaderstate.dummybatch ||
-		(shaderstate.forcebeflags & BEF_FORCENODEPTH) || (r_refdef.flags & RDF_NOWORLDMODEL) ||
-		cls.state != ca_active || !vklate.from || Sys_DoubleTime() < vklate.from || vkwarm.loading || !Sys_IsMainThread() || Media_Capturing())
+	if (!VKBE_LateCan())
 		return false;
-	return vk_late_pipelines.ival > 1 || ((bits & SBITS_BLEND_BITS) && !(bits & SBITS_MISC_DEPTHWRITE)) ||
+	return vk_late_pipelines.ival > 1 || shaderstate.watercapture || ((bits & SBITS_BLEND_BITS) && !(bits & SBITS_MISC_DEPTHWRITE)) ||
 		(b->ent && b->ent != &r_worldentity && b->ent->model && b->ent->model->type == mod_alias);
 }
 
@@ -240,6 +247,7 @@ static struct pipeline_s *VKBE_LateFind(program_t *p, unsigned int flags, unsign
 }
 #else
 static void VKBE_LateMapActive(void) {}
+static qboolean VKBE_LateCan(void) {return false;}
 static qboolean VKBE_LateWanted(unsigned int bits) {return false;}
 static struct pipeline_s *VKBE_LateFind(program_t *p, unsigned int flags, unsigned int bits, unsigned int perm, qboolean *leaveout) {return NULL;}
 static void VKBE_LateStop(program_t *prog) {}

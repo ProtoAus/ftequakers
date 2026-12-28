@@ -1495,6 +1495,10 @@ void VKBE_Init(void)
 		vk_strata_inpass = -1;
 		VKBE_StrataInpass(!!(Sh_LightIgnoreFlags() & (LFLAG_REALTIMEMODE|LFLAG_NORMALMODE)));
 	}
+	{	//FTESurf Patch 3002: the config was read before the renderer was known, which left the blob under the real shadow
+		extern cvar_t r_shadows;
+		Sh_ShadowModeChanged(&r_shadows);
+	}
 #endif
 
 	//make sure the world draws correctly
@@ -4549,6 +4553,7 @@ static float VKBE_LineWidth(unsigned int blendflags, unsigned int permu)
 }
 
 static struct pipeline_s *VKBE_WarmTake(program_t *p, unsigned int flags, unsigned int bits, unsigned int perm);
+static qboolean VKBE_LateCan(void);
 static qboolean VKBE_LateWanted(unsigned int bits);
 static struct pipeline_s *VKBE_LateFind(program_t *p, unsigned int flags, unsigned int bits, unsigned int perm, qboolean *leaveout);
 // What a draw's pipeline is found by, from its material's flags and the view being drawn.
@@ -4589,7 +4594,7 @@ static void VKBE_PipelineKey(unsigned int *flags, unsigned int *bits, unsigned i
 
 static qboolean VKBE_WarmPending(program_t *p, unsigned int flags, unsigned int bits, unsigned int perm);
 extern cvar_t vk_late_pipelines;
-/*FTESurf Patch 2845: whether a model's sun variant can be drawn now (or is built on the spot, vk_late_pipelines 0). While
+/*FTESurf Patch 2845: whether a model's (or, in a water view or a script's camera, a wall's) sun variant can be drawn now (or is built on the spot, vk_late_pipelines 0). While
   a helper builds it the model draws with its plain program: without the live sun, where it used to be missing.*/
 static qboolean VKBE_SunPipelineReady(program_t *p, unsigned int shaderflags, unsigned int blendflags, unsigned int permu)
 {
@@ -4602,7 +4607,8 @@ static qboolean VKBE_SunPipelineReady(program_t *p, unsigned int shaderflags, un
 		return pipe->pipeline != VK_NULL_HANDLE;	// one that could not be made: the plain program for good
 	if (vk_late_pipelines.ival > 0 && !Media_Capturing() && VKBE_WarmPending(p, shaderflags, blendflags, permu))
 		return false;	// also in the map's first moments, before VKBE_LateWanted
-	if (VKBE_LateWanted(blendflags))
+	// FTESurf Patch 2999: a wall in a script's camera too (Battle's replay inset). It is not left out, its plain program draws it.
+	if (VKBE_LateWanted(blendflags) || (r_refdef.rt_destcolour[0].texname[0] && VKBE_LateCan()))
 		VKBE_LateFind(p, shaderflags, blendflags, permu, &building);
 	return !building;
 }
@@ -6501,13 +6507,21 @@ void VKBE_SourceWorldMapActive(void)
 	// Water's reflection and refraction views draw the same world into their own targets: no FP16, MSAA only
 	// on a reflection that matches the scene's samples (BE_GenerateRefraction), culling flipped in the mirror.
 	// First sight of water compiled them all at once (Canals 693 ms, 22 pipelines).
-	for (sort = SHADER_SORT_PORTAL; sort <= SHADER_SORT_BLEND; sort++)
-		for (b = world->batches[sort]; b; b = b->next)
-			if (b->shader && !(b->shader->flags & SHADER_HASPORTAL))
-			{
-				reflects |= !!(b->shader->flags & SHADER_HASREFLECT);
-				refracts |= !!(b->shader->flags & (SHADER_HASREFRACT | SHADER_HASREFRACTDEPTH));
-			}
+	// FTESurf Patch 2999: water built as a brush entity asks for the same views (surf_courtyard: 1.9 s of sun shaders
+	// in the frame that first saw it).
+	for (mi = 0; mi < MAX_PRECACHE_MODELS; mi++)
+	{
+		const model_t *m = mi ? cl.model_precache[mi] : world;
+		if (!m || (mi && (m == world || m->submodelof != world || m->loadstate != MLS_LOADED)))
+			continue;
+		for (sort = SHADER_SORT_PORTAL; sort <= SHADER_SORT_BLEND; sort++)
+			for (b = m->batches[sort]; b; b = b->next)
+				if (b->shader && !(b->shader->flags & SHADER_HASPORTAL))
+				{
+					reflects |= !!(b->shader->flags & SHADER_HASREFLECT);
+					refracts |= !!(b->shader->flags & (SHADER_HASREFRACT | SHADER_HASREFRACTDEPTH));
+				}
+	}
 	{
 		extern cvar_t r_reflectmultisample;
 		reflecttarget = (vk.multisamplebits > VK_SAMPLE_COUNT_1_BIT &&
@@ -6964,6 +6978,7 @@ static qboolean BE_TrySetupMeshProgram(program_t *p, const shader_t *tints, shad
 			if (variant)
 			{
 				if (variant->supportedpermutations == p->supportedpermutations && (shaderstate.watercapture ||
+					r_refdef.rt_destcolour[0].texname[0] ||	// P2999: the first knockout's replay stopped the game 0.8 s
 					(shaderstate.curentity->model && shaderstate.curentity->model->type == mod_alias)))
 					unlitsun = p;
 				p = variant;

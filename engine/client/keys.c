@@ -1616,7 +1616,7 @@ qboolean Key_GetConsoleSelectionBox(console_t *con, int *sx, int *sy, int *ex, i
 		//window's, so the drag has to map through the SAME two numbers or the thumb
 		//lands somewhere other than where you dropped it.
 		int top = Con_WindowTitleHeight();
-		float trkh = con->wnd_h - top - Con_WindowGripSize();	//Patch 213: the track stops above the bottom grip
+		float trkh = Con_WindowTrackHeight(con);	//Patch 213: the track stops above the bottom grip
 		float frac = (trkh > 0) ? (con->mousecursor[1] - top) / trkh : 0;
 		int target, n;
 		if (frac < 0) frac = 0;
@@ -1651,8 +1651,17 @@ qboolean Key_GetConsoleSelectionBox(console_t *con, int *sx, int *sy, int *ex, i
 	{
 		if (con_curwindow == con && con->buttonsdown)
 		{
+			float mw, mh, d;
+			Con_WindowMinSize(&mw, &mh);
 			if (con->buttonsdown == CB_MOVE)
 			{	//move window to track the cursor
+				if (Con_WindowPlain() && con->wnd_w >= vid.width && con->wnd_h >= vid.height && con->wnd_restore[2] &&
+					fabs(con->mousecursor[0]-con->mousedown[0]) + fabs(con->mousecursor[1]-con->mousedown[1]) > 6)
+				{	//FTESurf Patch 3001: a full-screen one gets its size back under the mouse
+					con->mousedown[0] *= con->wnd_restore[2] / con->wnd_w;
+					con->wnd_w = con->wnd_restore[2];
+					con->wnd_h = con->wnd_restore[3];
+				}
 				con->wnd_x += con->mousecursor[0] - con->mousedown[0];
 		//		con->mousedown[0] = con->mousecursor[0];
 				con->wnd_y += con->mousecursor[1] - con->mousedown[1];
@@ -1660,27 +1669,28 @@ qboolean Key_GetConsoleSelectionBox(console_t *con, int *sx, int *sy, int *ex, i
 			}
 			if (con->buttonsdown & CB_SIZELEFT)
 			{
-				if (con->wnd_w - (con->mousecursor[0] - con->mousedown[0]) >= 64)
-				{
-					con->wnd_w -= con->mousecursor[0] - con->mousedown[0];
-					con->wnd_x += con->mousecursor[0] - con->mousedown[0];
-				}
+				d = min(con->mousecursor[0] - con->mousedown[0], con->wnd_w - mw);	//FTESurf Patch 3001: stops at its smallest, the other edge stays
+				con->wnd_w -= d;
+				con->wnd_x += d;
+			}
+			if (con->buttonsdown & CB_SIZETOP)
+			{
+				d = min(con->mousecursor[1] - con->mousedown[1], con->wnd_h - mh);
+				d = max(d, -con->wnd_y);
+				con->wnd_h -= d;
+				con->wnd_y += d;
 			}
 			if (con->buttonsdown & CB_SIZERIGHT)
 			{
-				if (con->wnd_w + (con->mousecursor[0] - con->mousedown[0]) >= 64)
-				{
-					con->wnd_w += con->mousecursor[0] - con->mousedown[0];
-					con->mousedown[0] = con->mousecursor[0];
-				}
+				d = max(con->mousecursor[0] - con->mousedown[0], mw - con->wnd_w);
+				con->wnd_w += d;
+				con->mousedown[0] += d;
 			}
 			if (con->buttonsdown & CB_SIZEBOTTOM)
 			{
-				if (con->wnd_h + (con->mousecursor[1] - con->mousedown[1]) >= 64)
-				{
-					con->wnd_h += con->mousecursor[1] - con->mousedown[1];
-					con->mousedown[1] = con->mousecursor[1];
-				}
+				d = max(con->mousecursor[1] - con->mousedown[1], mh - con->wnd_h);
+				con->wnd_h += d;
+				con->mousedown[1] += d;
 			}
 		}
 		else
@@ -2287,7 +2297,11 @@ void Key_ConsoleRelease(console_t *con, int key, unsigned int unicode)
 		;	//will time out in the drawing code.
 	else
 //	if (con->buttonsdown == CB_MOVE)	//window title(move)
+	{
+		if ((con->flags & CONF_ISWINDOW) && (con->buttonsdown == CB_MOVE || (con->buttonsdown & CB_SIZEANY)))
+			Con_WindowSettled(con);
 		con->buttonsdown = CB_NONE;
+	}
 
 #ifdef HAVE_MEDIA_DECODER
 	if (con->backshader)
@@ -3086,7 +3100,7 @@ static int Key_ConsoleScrollStep(console_t *con, qboolean page, qboolean ctrl)
 		//literal 16 was "8px title + 8px bottom border" and has been wrong since
 		//Patch 211 made the bar as tall as its font -- PgUp then paged by more
 		//lines than were on screen and skipped some. Same box the scissor uses.
-		float px = (con->flags & CONF_ISWINDOW)?con->wnd_h-Con_WindowTitleHeight()-Con_WindowGripSize():con->vislines;
+		float px = (con->flags & CONF_ISWINDOW)?Con_WindowTrackHeight(con):con->vislines;
 		int overlap = con_pageoverlap.ival;
 		rows = (chv >= 1 && px > 0)?(int)(px/chv) - 2:24;	//24 = a sane guess if we've never been drawn
 		if (overlap < 0)
@@ -3231,7 +3245,8 @@ static qboolean Key_ConsoleKey (console_t *con, int key, unsigned int unicode)
 		*/
 		int wtop = (con->flags & CONF_ISWINDOW) ? Con_WindowTitleHeight() : 8;
 		int wsw = Con_WindowScrollWidth();
-		int wgr = Con_WindowGripSize();		//FTESurf Patch 213
+		int wgr = Con_WindowInset();		//FTESurf Patch 213
+		unsigned int edge = (con->flags & CONF_ISWINDOW) ? Con_WindowEdge(con, con->mousecursor[0]+CON_WNDBORDER, con->mousecursor[1]) : 0;	//Patch 3001
 		/*FTESurf Patch 846: a click on the completion popup types its row in. The popup
 		  hangs below the window, so the bounds test next ate the press: the hover
 		  underline was all it ever did.*/
@@ -3243,7 +3258,7 @@ static qboolean Key_ConsoleKey (console_t *con, int key, unsigned int unicode)
 			if (row >= 0)
 				return true;
 		}
-		if (con->flags & CONF_ISWINDOW)
+		if ((con->flags & CONF_ISWINDOW) && !edge)
 			if (con->mousecursor[0] < -CON_WNDBORDER || con->mousecursor[1] < 0 || con->mousecursor[0] > con->wnd_w || con->mousecursor[1] > con->wnd_h)
 				return true;
 		if (con == con_mouseover)
@@ -3255,7 +3270,9 @@ static qboolean Key_ConsoleKey (console_t *con, int key, unsigned int unicode)
 		}
 		con->mousedown[0] = con->mousecursor[0];
 		con->mousedown[1] = con->mousecursor[1];
-		if (con_mouseover && con->mousedown[1] < wtop)//(8.0*vid.height)/vid.pixelheight)
+		if (con_mouseover && edge)
+			con->buttonsdown = edge;
+		else if (con_mouseover && con->mousedown[1] < wtop)//(8.0*vid.height)/vid.pixelheight)
 		{
 			if ((key == K_MOUSE2||key==K_TOUCHLONG) && !(con->flags & CONF_ISWINDOW))
 			{
@@ -3272,6 +3289,17 @@ static qboolean Key_ConsoleKey (console_t *con, int key, unsigned int unicode)
 					con->buttonsdown = (con->mousedown[0] > con->wnd_w-CON_WNDBORDER-wtop)?CB_CLOSE:CB_MOVE;
 					if (con->buttonsdown == CB_CLOSE)
 						con->closekey = key;
+					else if (Con_WindowPlain())
+					{	//FTESurf Patch 3001: a double-click fills the screen, as on a desktop
+						if (realtime < con->mousedowntime + 0.4 && fabs(con->mousecursor[0]-olddown[0]) <= 3 && fabs(con->mousecursor[1]-olddown[1]) <= 3)
+						{
+							con->buttonsdown = CB_NONE;
+							con->mousedowntime = 0;
+							Con_WindowFull(con);
+						}
+						else
+							con->mousedowntime = realtime;
+					}
 				}
 			}
 		}
@@ -3331,7 +3359,9 @@ static qboolean Key_ConsoleKey (console_t *con, int key, unsigned int unicode)
 				//grip, so it starts wsw further left than the grip does -- and it
 				//moves inward with the grip rather than being eaten by it. (This
 				//arm is only reached when no grip claimed the click above.)
-				if (key == K_TOUCHSLIDE || con->mousecursor[0] > ((con->flags & CONF_ISWINDOW)?con->wnd_w-CON_WNDBORDER-wgr-wsw:vid.width-8))
+				if (key == K_TOUCHSLIDE || (con->mousecursor[0] > ((con->flags & CONF_ISWINDOW)?con->wnd_w-CON_WNDBORDER-wgr-wsw:vid.width-8) &&
+					(!(con->flags & CONF_ISWINDOW) || !Con_WindowPlain() || con->mousecursor[1] < wtop+Con_WindowTrackHeight(con))))	//Patch 3001: not beside the typing box
+
 				{	//just scroll the console up/down
 					if ((con->flags & CONF_ISWINDOW) && key != K_TOUCHSLIDE)
 						con->buttonsdown = CB_SCROLLBAR;	//nettest: window scrollbar = absolute thumb drag (drag down -> scroll down)

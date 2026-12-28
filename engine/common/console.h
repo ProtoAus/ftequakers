@@ -141,10 +141,12 @@ enum
 	CB_INPUTWORD	= 12,	//FTESurf Patch 1642: double-click on the input line: select the word (finished at the next draw)
 
 	//the flags part
+	CB_SIZETOP		= (1u<<27),	//FTESurf Patch 3001
 	CB_STALE		= (1u<<28),	//WAS held last frame - to make sure we still do stuff when released on the same frame.
 	CB_SIZELEFT		= (1u<<29),
 	CB_SIZERIGHT	= (1u<<30),
 	CB_SIZEBOTTOM	= (1u<<31),
+#define CB_SIZEANY (CB_SIZETOP|CB_SIZELEFT|CB_SIZERIGHT|CB_SIZEBOTTOM)
 };
 enum
 {
@@ -224,6 +226,7 @@ typedef struct console_s
 	qboolean mouseoninput;	//FTESurf Patch 1642: the last draw put the input line under the mouse
 	int inputorigin;		//FTESurf Patch 1642: ...and drew its first character at this pixel x
 	int inputanchor;		//FTESurf Patch 1642: where a CB_INPUTSEL drag selects from; -1 = the press point
+	float wnd_restore[4];	//FTESurf Patch 3001: x y w h before the title bar was double-clicked; [2] 0 = none
 
 	struct console_s *next;
 } console_t;
@@ -279,6 +282,14 @@ text inset with them.
 int Con_WindowTitleHeight(void);	//title bar height, in virtual pixels
 int Con_WindowScrollWidth(void);	//scrollbar strip width, in virtual pixels
 int Con_WindowGripSize(void);		//right/bottom resize grips, in virtual pixels
+//FTESurf Patch 3001 (con_window_clean 2): any edge resizes, the typing line is a box of its own
+qboolean Con_WindowPlain(void);
+int Con_WindowInset(void);		//what the right and bottom edges take from the inside
+unsigned int Con_WindowEdge(struct console_s *w, float x, float y);	//CB_SIZE* under a point measured from the window's corner
+float Con_WindowTrackHeight(struct console_s *w);	//the scrollbar's, and the log's
+void Con_WindowMinSize(float *w, float *h);
+void Con_WindowSettled(struct console_s *w);	//a drag ended
+void Con_WindowFull(struct console_s *w);	//fill the screen, or go back
 int Con_CompletionRowAt(console_t *con, float x, float y);	//FTESurf Patch 846: popup row under a point
 int Con_CompletionPopupRows(console_t *con, float *x, float *y, float *rowh);
 #define CON_WNDBORDER 8
