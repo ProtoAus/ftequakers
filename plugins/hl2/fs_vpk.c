@@ -392,6 +392,28 @@ static void QDECL FSVPK_ReadFile(searchpathfuncs_t *handle, flocation_t *loc, ch
 	VFS_CLOSE(f);
 }
 
+/*FTESurf Patch 2923: besides materials, the three models of Half-Life 2's rocket launcher (first person, held, its
+  missile), exact names: the stand-in for a player without Quake.  Collision, scripts and every other model stay out.*/
+static qboolean FSVPK_SharedVisual(const char *path, const char *name, const char *ext)
+{
+	static const char *const launcher[] = {"v_rpg", "w_rocket_launcher", "w_missile_launch"};
+	size_t i, l;
+	if (strstr(path, "..") || strchr(path, '\\') || strpbrk(name, "/\\"))
+		return false;
+	if (!Q_strcasecmp(path, "materials") || !Q_strncasecmp(path, "materials/", 10))
+		return !Q_strcasecmp(ext, "vmt") || !Q_strcasecmp(ext, "vtf");
+	if (Q_strcasecmp(path, "models/weapons"))
+		return false;
+	for (i = 0; i < countof(launcher); i++)
+	{
+		l = strlen(launcher[i]);
+		if (!Q_strncasecmp(name, launcher[i], l))
+			return (!name[l] && (!Q_strcasecmp(ext, "mdl") || !Q_strcasecmp(ext, "vvd"))) ||
+				(!Q_strcasecmp(name + l, ".dx90") && !Q_strcasecmp(ext, "vtx"));
+	}
+	return false;
+}
+
 static unsigned int FSVPK_WalkTree(vpk_t *vpk, const char *start, const char *end, qboolean visualonly)
 {	//the weird arrangement of these files is presumably an indicator of how source handles its file types.
 	const char *ext, *path, *name;
@@ -449,10 +471,8 @@ static unsigned int FSVPK_WalkTree(vpk_t *vpk, const char *start, const char *en
 				if (file->sentinel[0] != 0xff || file->sentinel[1] != 0xff)
 					return 0;	//sentinel failure
 				// Sibling-game packs are visual fallbacks, not a source of maps, models,
-				// scripts or collision. Only expose VMT/VTF files below materials/.
-				if (visualonly && ((Q_strcasecmp(path, "materials") && Q_strncasecmp(path, "materials/", 10)) ||
-					(Q_strcasecmp(ext, "vmt") && Q_strcasecmp(ext, "vtf")) ||
-					strstr(path, "..") || strchr(path, '\\') || strpbrk(name, "/\\")))
+				// scripts or collision. Only expose VMT/VTF files below materials/ (and the launcher's models).
+				if (visualonly && !FSVPK_SharedVisual(path, name, ext))
 					continue;
 				if (!vpk)
 					files++;

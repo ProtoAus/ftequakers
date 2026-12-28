@@ -3441,6 +3441,11 @@ static const char *FS_WithinFolder(const char *folder, const char *name)
 		;
 	return name;
 }
+static void FS_HashSystemFromThread(void *ctx, void *data, size_t a, size_t b)
+{
+	FS_FlushFSHashSystem(data);
+	Z_Free(data);
+}
 /*FTESurf Patch 2748: a file was made by its system path (the settings of a first start: a key, a certificate; a download).
   That marked the whole table out of date, and until the next map every lookup asked every path in turn: 10 ms a sound, model
   or picture not yet loaded, 190 ms for the noclip ghost.  A file in the game's own folder and in none of the mounted ones
@@ -3452,7 +3457,12 @@ void FS_FlushFSHashSystem(const char *osname)
 	char name[MAX_OSPATH];
 	int i;
 
-	if (com_fschanged || !Sys_IsMainThread())
+	if (!Sys_IsMainThread())
+	{	//FTESurf Patch 2924: vulkan.pcache, written on a thread after a map load (P2930), left the table out of date for the whole map: 3.5 ms a lookup
+		COM_AddWork(WG_MAIN, FS_HashSystemFromThread, NULL, Z_StrDup(osname), 0, 0);
+		return;
+	}
+	if (com_fschanged)
 	{
 		FS_FlushFSHashFull();
 		return;

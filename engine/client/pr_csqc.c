@@ -319,7 +319,7 @@ static void CSQC_FindGlobals(qboolean nofuncs)
 		csqcg.predmove_bvfired = csqcg.predmove_offset = NULL;
 		csqcg.predmove_bvset = csqcg.predmove_bvsetflag = csqcg.predmove_wasground = NULL;
 		csqcg.predmove_onground = csqcg.predmove_pmtype = csqcg.predmove_buttons = csqcg.predmove_fixangle = NULL;
-		csqcg.predmove_ticks = NULL;
+		csqcg.predmove_ticks = csqcg.predmove_viewheight = NULL;
 		csqcg.predmove_mins = csqcg.predmove_maxs = csqcg.predmove_anglesnap = csqcg.predmove_cmdangles = NULL;
 		csqcg.input_sequence = NULL;
 		csqcg.input_angles = csqcg.input_movevalues = csqcg.input_buttons = csqcg.input_impulse = csqcg.input_lightlevel = csqcg.input_servertime = NULL;
@@ -13055,6 +13055,8 @@ void CSQC_PredictPlayerMove(int seat, const usercmd_t *cmd, const float *preorig
 		VectorCopy(pmove.player_mins, csqcg.predmove_mins);
 	if (csqcg.predmove_maxs)
 		VectorCopy(pmove.player_maxs, csqcg.predmove_maxs);
+	if (csqcg.predmove_viewheight)	//FTESurf P2920
+		*csqcg.predmove_viewheight = pmove.viewheight;
 	if (csqcg.predmove_pmtype)
 		*csqcg.predmove_pmtype = pmove.pm_type;
 	if (csqcg.predmove_ticks)	//FTESurf P2305: a piece shorter than the tick left runs no tick but still touches

@@ -1350,6 +1350,7 @@ enum
 	globalfloat (predground_active)			/*P924: opt in to ground-carrier probes on this map*/ \
 	globalvector(predmove_mins)				/*FTESurf P335: player hull (ro)*/ \
 	globalvector(predmove_maxs)				/*FTESurf P335: player hull (ro)*/ \
+	globalfloat (predmove_viewheight)		/*FTESurf P2920: the eye above the origin this command left, a crouch's curve included: the server's view_ofs_z (ro)*/ \
 	globalfloat (predmove_pmtype)			/*FTESurf P335: pmove.pm_type of the command just run (ro)*/ \
 	globalfloat (predmove_ticks)			/*FTESurf P2305: mover ticks the piece just run completed (pmove.ticksrun); 0 = touches only (ro)*/ \
 	globalfloat (predmove_buttons)			/*FTESurf P335: cmd.buttons of the command just run (ro)*/ \

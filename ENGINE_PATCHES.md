@@ -80,6 +80,46 @@
 
 **Verified.** A nested desktop killed, crashed (SIGSEGV), frozen (SIGSTOP), and frozen and woken, with and without vsync. Killed or crashed: the game saves and closes within 1 to 3.5 seconds. Frozen: 2 to 3% of one core instead of all of it, quits within 1.8 seconds, 3.5 with vsync; woken, the picture moves on. OpenGL closes as before when the desktop dies, but told to quit while it is frozen it still waits in the driver's `eglSwapBuffers`; a second request ends it. Not tried on KDE, GNOME or a Steam Deck.
 
+## Patch 2924 — A file written on a thread no longer slows every lookup (engine fs.c)
+
+**Problem.** P2930 writes `vulkan.pcache` on a thread of its own after a map load. A file made by its system path off the main thread marked the whole table of file names out of date (P2748 left that case), and nothing builds it again before the next map. On Vulkan every sound, model and picture asked for while playing then went through every name of every pack: about 3.5 ms a lookup, 14 of the 19 ms of the frame a gun came out in. Not in any release.
+
+**Change.** The thread hands the name to the main thread, which works out what changed, as `FS_RebuildFSHash_Update` does.
+
+**Verified.** 1 ms wall-clock stacks on surf_beginner: before, 14 of the 19 ms of each gun's frame were lookups; after, those frames are under 7 ms. The Vulkan knife went from 49 to 9 ms with P2921 in both; 5 of the 9 are still lookups, of names that are searched in one pack only.
+
+## Patch 2923 — Everyone has the rocket launcher (plugin fs_vpk.c; server and client QC)
+
+**Problem.** Lex: "give every player the rocket item". It was a gift for linked accounts, and a player without Quake or Team Fortress 2 saw and heard nothing of it.
+
+**Change.** Everybody owns it, on lobbies and in local games, except in Battle and Bomb Surf. `sv_rocket_open 0` on a server goes back to the gift. Without either game it is Half-Life 2's launcher: the shared material mount (P2193's `fs_hl2_fallback`) lets the models `v_rpg`, `w_rocket_launcher` and `w_missile_launch` through as well, by exact name; its sounds were mounted already. With no Source game at all the trail, the blast and their light stay, with sounds of ours.
+
+**Verified.** The filter test (`tools/test_hl2_visual_fallback.py`): the nine files are found, six neighbours (collision, other names, other folders) are not, and 0.2.15's plugin finds none. In the game with only Counter-Strike: Source installed: in the hand, in flight, the blast, on the shoulder. With no game at all: trail, blast and light. A guest without an account takes it out in a lobby and jumps with it. Not run on Windows.
+
+## Patch 2922 — A weapon's first use does not stop the game (client QC)
+
+**Problem.** `setmodel` waits for a model that is still loading. A weapon that was not loaded with the map stopped the game when it was taken out, or when another player first came by with one.
+
+**Change.** The weapon's models are asked for on the loader's threads and it comes out when they are there, at most 3 seconds later. The same for the weapon in a player's hand, which also asked for a second game's models while the first ones were on their way.
+
+**Verified.** A knife this player never had out before (not preloaded, its pack open): slowest frame 37 ms on Vulkan and 194 on OpenGL, once; its skin and shaders are still built in that frame. Another player's knife with preloading off: 27 ms, with it on 14, which is frame pacing. The first map of a session loads longer with all five weapons, by 0.8 (Vulkan) to 1.2 seconds (OpenGL) with empty shader caches; the next map takes 0.4 to 0.5 seconds in all.
+
+## Patch 2921 — Your weapons load behind the loading screen (client QC)
+
+**Problem.** A user reported a stutter when he spawns with his knife. The first knife of a map mounted its pack, waited for the knife, gloves and sleeve, built their skins and shaders and sent the pictures to the graphics card, all in one frame: 343 ms on OpenGL, 805 ms on Vulkan.
+
+**Change.** `CSQC_WorldLoaded` opens the weapon packs that are installed, once a session, asks for all the models at once and sets their skins up, before the loading screen waits for models, pictures and shaders. The first frame, still behind it, draws each once, too small to see. `cl_weapon_used` remembers which of knife, USP, Scout, Glock and launcher this player has taken out; those are the ones. On a server the ones in other players' hands are loaded too. `cl_weapon_preload 0` turns it off.
+
+**Verified.** surf_beginner, a Butterfly with a finish, gloves and a sleeve, the slowest frame when it comes out: OpenGL 343 ms before, 10 now; Vulkan 805 before, 9 now (with P2924). USP, Glock, Scout and launcher after it: at most 7 ms on both (59 and 369 before). A second map: at most 6. A second player who joins a lobby and sees the first one take out each weapon: nothing but frame pacing.
+
+## Patch 2920 — Your own rocket is predicted exactly (engine pr_csqc.c, pr_common.h; client QC)
+
+**Problem.** After a rocket jump the position was corrected by 5 to 9 units. Three causes. In a local game the server's rocket could arrive before the client had decided its own shot, and the push was then applied twice. The push was worked out with the hull of an older command, so in the middle of a crouch it had the wrong strength, and on a map without triggers there was no hull at all. The eye the rocket leaves from came from the last server message, wrong during a crouch.
+
+**Change.** One shot is one rocket. The hull and the eye height are kept for each command and the blast reads the ones of the command before it, as the server does. The engine hands the game the predicted eye height (`predmove_viewheight`).
+
+**Verified.** surf_beginner, random shots with random movement keys, jumps and crouches, every correction over 0.25 units counted. OpenGL: 40 blasts at 0 ms and 30 at 100 ms ping, none corrected; Vulkan: 30 at 100 ms, none. With only the double push fixed 7 of 40 and 5 of 30 were, by 2.2 to 4.9 units, all in a crouch. jump_beef, with Team Fortress 2's push: 31 at 60 ms, none. Not tried on a real lobby.
+
 ## Patch 2919 — Ducking makes a rocket jump higher on every map (QuakeC sh_rocket.qc, sv_rocket.qc, cl_rocket.qc)
 
 **Problem.** Lex asked whether ducking adds to a rocket jump "like source". It did on jump_ and rj_ maps (P2916), not elsewhere: Quake's launcher pushes a crouched body no harder.
