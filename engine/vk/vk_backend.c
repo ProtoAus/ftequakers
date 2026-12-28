@@ -2295,6 +2295,7 @@ void VKBE_Shutdown(void)
 /*FTESurf Patch 2855: water in the 3D sky samples the main view's water pictures, whatever their age, as Source's does (GL's
   BE_SkyroomSharesWater). Before this map's first ones it draws its own.*/
 extern int r_skyroomlevel;
+static const model_t *vk_skymask_glass;	//FTESurf Patch 3022: the map whose 3D sky holds glass or water that samples the picture around it: always drawn whole
 static struct
 {
 	const model_t *world;	// whose pictures shaderstate.water[0] holds
@@ -3442,13 +3443,51 @@ static void BE_BindOneColour(unsigned int vertcount, const vec4_t colour, VkBuff
 		VkBuffer buffer;
 		VkDeviceSize offset;
 	} made[4];	// this frame's
-	static unsigned int next;
+	/*FTESurf Patch 3023: those faces' draws of one colour share a sheet of the frame. Each reserved the whole buffer's room
+	  for itself (surf_anomaly: ten waterfalls, 3 MB a frame), and the blocks for it were made in play. Writing the same
+	  colour again is harmless to a draw already recorded; memory that has to be flushed or copied is not shared.*/
+	static struct
+	{
+		vec4_t colour;
+		unsigned int epoch, count;
+		VkBuffer buffer;
+		VkDeviceSize offset;
+		vec4_t *map;
+	} sheet[4];
+	static unsigned int next, nextsheet, sheetverts;
+	static VkBuffer sheetvbo;
 	const entity_t *e = shaderstate.curbatch ? shaderstate.curbatch->ent : NULL;
-	vec4_t *fte_restrict map;
+	vec4_t *fte_restrict map = NULL;
 	unsigned int i, mno;
 	if (shaderstate.batchvbo && e && (e == &r_worldentity || (e->model && e->model->type == mod_brush)))
 	{
-		map = VKBE_AllocateStreamingSpace(DB_VBO, vertcount * sizeof(vec4_t), buffer, offset);
+		for (i = 0; i < countof(sheet) && !map; i++)
+			if (sheet[i].epoch == vk_refract_epoch && sheet[i].count >= vertcount && !memcmp(sheet[i].colour, colour, sizeof(vec4_t)))
+			{
+				map = sheet[i].map;
+				*buffer = sheet[i].buffer;
+				*offset = sheet[i].offset;
+			}
+		if (!map)
+		{
+			if (sheetvbo != shaderstate.batchvbo->coord.vk.buff)
+			{
+				sheetvbo = shaderstate.batchvbo->coord.vk.buff;
+				sheetverts = 0;
+			}
+			sheetverts = max(sheetverts, vertcount);	// as long as the longest so far, so the frame's others fit
+			map = VKBE_AllocateStreamingSpace(DB_VBO, sheetverts * sizeof(vec4_t), buffer, offset);
+			if (vk.dynbuf[DB_VBO]->stagingcoherent && vk.dynbuf[DB_VBO]->devicebuf == VK_NULL_HANDLE)
+			{
+				i = nextsheet++ % countof(sheet);
+				Vector4Copy(colour, sheet[i].colour);
+				sheet[i].epoch = vk_refract_epoch;
+				sheet[i].count = sheetverts;
+				sheet[i].buffer = *buffer;
+				sheet[i].offset = *offset;
+				sheet[i].map = map;
+			}
+		}
 		for (mno = 0; mno < shaderstate.nummeshes; mno++)
 		{
 			const mesh_t *m = shaderstate.meshlist[mno];
@@ -4626,6 +4665,7 @@ static qboolean VKBE_SunPipelineReady(program_t *p, unsigned int shaderflags, un
 #define DRAWNAME_SUNWORLD 256u
 #define DRAWNAME_SUNMODEL 512u
 #define DRAWNAME_ADDITIVE 1024u
+#define DRAWNAME_MASK 2048u	//has holes (FTESurf Patch 3022)
 static qboolean VKBE_SourceSunProgramIs(const char *name, const char *base);
 static unsigned int VKBE_ReadDrawFacts(program_t *p)
 {
@@ -4644,6 +4684,7 @@ static unsigned int VKBE_ReadDrawFacts(program_t *p)
 		VKBE_SourceSunProgramIs(name, "vmt/transition")) f |= DRAWNAME_SUNWORLD;
 	if (VKBE_SourceSunProgramIs(name, "vmt/vertexlit")) f |= DRAWNAME_SUNMODEL;
 	if (strstr(name, "#ADDITIVE")) f |= DRAWNAME_ADDITIVE;
+	if (strstr(name, "#MASK")) f |= DRAWNAME_MASK;
 	return p->drawfacts = f;
 }
 static inline qboolean VKBE_DrawFact(const program_t *p, unsigned int fact)
@@ -4708,6 +4749,17 @@ static void BE_BindPipeline(program_t *p, unsigned int shaderflags, unsigned int
 	VKBE_PipelineKey(&shaderflags, &blendflags, &permu, bias);
 
 	pipe = BE_FindPipeline(p, shaderflags, blendflags, permu);
+	if (!pipe && (permu & PERMUTATION_FOG) && VKBE_LateCan())
+	{	//FTESurf Patch 3021: fog came up: the same shader without it draws until the one with it is built beside the game
+		struct pipeline_s *clear = BE_FindPipeline(p, shaderflags, blendflags, permu & ~PERMUTATION_FOG);
+		if (clear && clear->pipeline)
+		{
+			qboolean building = false;
+			pipe = VKBE_LateFind(p, shaderflags, blendflags, permu, &building);
+			if (building)
+				pipe = clear;
+		}
+	}
 	if (!pipe && VKBE_LateWanted(blendflags))
 	{	//FTESurf Patch 2815: built beside the game; until then this draw is left out
 		qboolean leaveout = false;
@@ -6503,6 +6555,10 @@ void VKBE_SourceWorldMapActive(void)
 			fogged = false;
 			fogalt = true;
 		}
+		// FTESurf Patch 3021: a fog controller that starts off may turn on along the way. Every shader is another one
+		// with fog, and each wall's stopped the game when it was first drawn (surf_ambiguous, 80 to 130 ms each).
+		else if (!fogged && (!mapfog || mapfog->value) && world->entities_raw && strstr(world->entities_raw, "env_fog_controller"))
+			fogalt = true;
 	}
 #ifdef RTLIGHTS
 	sun = VKBE_WarmExpectsSun();
@@ -6525,6 +6581,10 @@ void VKBE_SourceWorldMapActive(void)
 					refracts |= !!(b->shader->flags & (SHADER_HASREFRACT | SHADER_HASREFRACTDEPTH));
 				}
 	}
+	// FTESurf Patch 3024: the view behind a portal door is drawn into the same kind of picture as water's refraction. Its
+	// walls were built when it was first drawn (surf_kitsune: 76 ms as the run began).
+	if (world->entities_raw && strstr(world->entities_raw, "\"linked_portal_door\""))
+		refracts = true;
 	{
 		extern cvar_t r_reflectmultisample;
 		reflecttarget = (vk.multisamplebits > VK_SAMPLE_COUNT_1_BIT &&
@@ -7707,6 +7767,8 @@ static void BE_DrawMeshChain_Body(void)
 		RQuantAdd(RQUANT_ENTBATCHES, 1);
 	}
 
+	if (r_refdef.recurse && r_refdef.recurse == r_skyroomlevel && ((altshader->flags & SHADER_HASCURRENTRENDER) || VKBE_ScreenWater(altshader)))
+		vk_skymask_glass = cl.worldmodel;
 	if (r_refdef.recurse && (altshader->flags & SHADER_HASCURRENTRENDER))
 	{
 		// Only the known VMT pane ABI can safely consume a full image or black.
@@ -12570,6 +12632,8 @@ static void BE_SubmitMeshesPortals(batch_t **worldlist, batch_t *dynamiclist)
 
 #include "vk_pane_order.h"
 
+#include "vk_sky_mask.h"	//FTESurf Patch 3022
+
 batch_t *Surf_ViewBlendRuns(batch_t **worldbatches);	//r_surf.c, FTESurf Patch 2307
 void VKBE_SubmitMeshes (batch_t **worldbatches, batch_t **blist, int first, int stop)
 {
@@ -15046,10 +15110,14 @@ void VKBE_DrawWorld (batch_t **worldbatches)
 		extern qboolean R_DrawSkyroom(shader_t *skyshader);
 		batch_t *sky;
 		vec3_t oldvpn, oldright, oldup;
+		qboolean masked;
 		VectorCopy(vpn, oldvpn);
 		VectorCopy(vright, oldright);
 		VectorCopy(vup, oldup);
-		for (sky = worldbatches[SHADER_SORT_SKY]; sky; sky = sky->next)
+		for (sky = worldbatches[SHADER_SORT_SKY]; sky && sky->meshes <= sky->firstmesh; sky = sky->next)
+			;
+		masked = sky && VKBE_SkyMask(worldbatches);	//FTESurf Patch 3022
+		for (; sky; sky = sky->next)
 		{
 			const int count = cl_numvisedicts;
 			if (sky->meshes > sky->firstmesh && R_DrawSkyroom(sky->shader))
@@ -15074,6 +15142,8 @@ void VKBE_DrawWorld (batch_t **worldbatches)
 				break;
 			}
 		}
+		if (masked && !sky)
+			BE_ClearView(false);
 	}
 	if (profilestages)
 		VKBE_ProfileWorldStage(0, true);
