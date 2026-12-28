@@ -1030,6 +1030,7 @@ static void PDECL PR_Configure (pubprogfuncs_t *ppf, size_t addressable_size, in
 	unsigned int i;
 	edictrun_t *e;
 
+	PR_FreeJit64(progfuncs);
 	prinst.max_fields_size=0;
 	prinst.fields_size = 0;
 	progfuncs->funcs.stringtable = 0;
@@ -3044,6 +3045,7 @@ static void PDECL PR_Shutdown(pubprogfuncs_t *ppf)
 	unsigned int i;
 	edictrun_t *e;
 
+	PR_FreeJit64(inst);
 	f = inst->funcs.parms->memfree;
 
 	for ( i=1 ; i<inst->inst.maxedicts; i++)

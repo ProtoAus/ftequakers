@@ -86,6 +86,8 @@ static char csqc_printbuffer[8192];
 #define CSQCPROGSGROUP "CSQC progs control"
 cvar_t	pr_csqc_maxedicts = CVAR("pr_csqc_maxedicts", "65536");	//not tied to protocol nor server. can be set arbitrarily high, except for memory allocations.
 cvar_t	pr_csqc_memsize = CVAR("pr_csqc_memsize", "-1");
+//FTESurf Patch 2936: takes effect at once, in both directions
+static cvar_t	pr_csqc_jit = CVARFD("pr_csqc_jit", "1", CVAR_ARCHIVE|CVAR_NOTFROMSERVER, "Turns the client's game code into machine code as it runs, on 64-bit PCs. Faster. 0 interprets it, as before.");
 cvar_t	cl_csqcdebug = CVAR("cl_csqcdebug", "0");	//prints entity numbers which arrive (so I can tell people not to apply it to players...)
 static cvar_t	cl_csqc_nodeprecate = CVARAD("cl_csqc_nodeprecate", "0", "dpcompat_nocsqcwarnings", "When set, disables deprecation warnings.");
 cvar_t  cl_nocsqc = CVAR("cl_nocsqc", "0");
@@ -10197,6 +10199,7 @@ qboolean CSQC_Init (qboolean anycsqc, const char *csprogsname, unsigned int chec
 	csqcprogparms.autocompile = PR_COMPILEIGNORE;//enum {PR_NOCOMPILE, PR_COMPILENEXIST, PR_COMPILECHANGED, PR_COMPILEALWAYS} autocompile;
 
 	csqcprogparms.gametime = &csqctime;
+	csqcprogparms.jit = &pr_csqc_jit.ival;
 #ifdef MULTITHREAD
 	csqcprogparms.usethreadedgc = pr_gc_threaded.ival;
 	csqcprogparms.gcwritewatch = pr_gc_writewatch.ival;
@@ -10823,6 +10826,7 @@ void CSQC_RegisterCvarsAndThings(void)
 #endif
 	Cvar_Register(&pr_csqc_formenus, CSQCPROGSGROUP);
 	Cvar_Register(&pr_csqc_memsize, CSQCPROGSGROUP);
+	Cvar_Register(&pr_csqc_jit, CSQCPROGSGROUP);
 	Cvar_Register(&pr_csqc_maxedicts, CSQCPROGSGROUP);
 	Cvar_Register(&cl_csqcdebug, CSQCPROGSGROUP);
 	Cvar_Register(&cl_nocsqc, CSQCPROGSGROUP);

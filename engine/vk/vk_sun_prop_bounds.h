@@ -14,18 +14,32 @@ struct vk_sun_prop_box
 	vec3_t mins, maxs;
 };
 
-static struct vk_sun_prop_box vk_sun_props[2048];
+// FTESurf Patch 2940: four places for each: with one, props took each other's, and their boxes were measured again from every corner,
+// for each cell of every frame.
+#define VK_SUN_PROP_WAYS 4
+static struct vk_sun_prop_box vk_sun_props[1024 * VK_SUN_PROP_WAYS];
 
-static struct vk_sun_prop_box *VKBE_SunPropSlot(VkBuffer index)
+static struct vk_sun_prop_box *VKBE_SunPropFind(VkBuffer index, qboolean make)
 {
+	static unsigned int turn;
 	uint64_t key = (uint64_t)(uintptr_t)index;
-	return &vk_sun_props[((key ^ (key >> 17)) * UINT64_C(11400714819323198485)) >> 53];
+	struct vk_sun_prop_box *set = &vk_sun_props[(((key ^ (key >> 17)) * UINT64_C(11400714819323198485)) >> 54) * VK_SUN_PROP_WAYS];
+	unsigned int i;
+	for (i = 0; i < VK_SUN_PROP_WAYS; ++i)
+		if (set[i].index == index)
+			return &set[i];
+	if (!make)
+		return NULL;
+	for (i = 0; i < VK_SUN_PROP_WAYS; ++i)
+		if (set[i].index == VK_NULL_HANDLE)
+			return &set[i];
+	return &set[turn++ % VK_SUN_PROP_WAYS];
 }
 
 static void VKBE_ForgetSunProp(VkBuffer buffer)
 {
-	struct vk_sun_prop_box *p = VKBE_SunPropSlot(buffer);
-	if (p->index == buffer)
+	struct vk_sun_prop_box *p = buffer ? VKBE_SunPropFind(buffer, false) : NULL;
+	if (p)
 		p->index = VK_NULL_HANDLE;
 }
 
@@ -97,7 +111,7 @@ static qboolean VKBE_SunPropOutside(const batch_t *b, const mesh_t *m, const flo
 		return false;
 	// Every surface owns its index buffer, even when its vertices are
 	// shared. Mod_DestroyMesh retires it via VKBE_VBO_Destroy below.
-	slot = VKBE_SunPropSlot(v->indicies.vk.buff);
+	slot = VKBE_SunPropFind(v->indicies.vk.buff, true);
 	if (slot->index != v->indicies.vk.buff || slot->vertex != v->coord.vk.buff ||
 		slot->offset != v->coord.vk.offs || slot->xyz != m->xyz_array || slot->indices != m->indexes ||
 		slot->numvertices != m->numvertexes || slot->numindices != m->numindexes)
@@ -122,6 +136,33 @@ static qboolean VKBE_SunPropOutside(const batch_t *b, const mesh_t *m, const flo
 		*slot = box;
 	}
 	return VKBE_SunPropClipped(slot, mvp, radius);
+#else
+	return false;
+#endif
+}
+
+// FTESurf Patch 2940: the same answer before the surface's mesh is made ready, once its box is known. False: ask the above.
+static void VKBE_EntityMatrices(const entity_t *e, const model_t *mod, float *m, float *mvp);
+static qboolean VKBE_SunPropKnownOutside(const batch_t *b, float radius)
+{
+#ifdef SKELETALMODELS
+	const entity_t *e = b->ent;
+	const galiasinfo_t *s;
+	const struct vk_sun_prop_box *box;
+	unsigned int n = b->user.alias.surfrefs[0];
+	float m[16], mvp[16];
+	if (!e->model || e->model->type != mod_alias || !(e->model->engineflags & MDLF_SOURCEPITCH) ||
+		(e->flags & (RF_PORTALSLICE | RF_DEPTHHACK | RF_WEAPONMODEL)) || e->fatness)
+		return false;
+	for (s = e->model->meshinfo; s && n; --n)
+		s = s->nextsurf;
+	if (!s || !s->vboindicies.vk.buff || !(box = VKBE_SunPropFind(s->vboindicies.vk.buff, false)) ||
+		s->ofs_skel_weight || s->nummorphs || box->vertex != s->vbo_skel_verts.vk.buff || box->offset != s->vbo_skel_verts.vk.offs ||
+		box->xyz != s->ofs_skel_xyz || box->indices != s->ofs_indexes ||
+		box->numvertices != s->numverts || box->numindices != s->numindexes)
+		return false;
+	VKBE_EntityMatrices(e, e->model, m, mvp);
+	return VKBE_SunPropClipped(box, mvp, radius);
 #else
 	return false;
 #endif

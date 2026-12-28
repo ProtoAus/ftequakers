@@ -527,6 +527,7 @@ static int ASMCALL PR_EnterFunction (progfuncs_t *progfuncs, mfunction_t *f, int
 	st->f = prinst.pr_xfunction;
 	st->progsnum = progsnum;
 	st->pushed = prinst.spushed;
+	st->ret = NULL;	//FTESurf Patch 2936: the interpreter goes on after this call
 	st->stepping = progfuncs->funcs.debug_trace;
 	if (progfuncs->funcs.debug_trace == DEBUG_TRACE_OVER)
 		progfuncs->funcs.debug_trace = DEBUG_TRACE_OFF;
@@ -1778,6 +1779,11 @@ static int PR_ExecuteCode32 (progfuncs_t *fte_restrict progfuncs, int s, int *ft
 #endif
 }
 
+#if (defined(__x86_64__) || defined(_M_X64)) && !defined(SIMPLE_QCVM)
+#define QCJIT64
+#include "pr_jit64.c"
+#endif
+
 /*
 ====================
 PR_ExecuteProgram
@@ -1824,7 +1830,11 @@ static void PR_ExecuteCode (progfuncs_t *progfuncs, int s)
 	}
 #endif
 
+#ifdef J64_FUZZ
+	runaway = J64_FUZZ;
+#else
 	runaway = 100000000;
+#endif
 
 	for(;;)
 	{
@@ -1839,6 +1849,24 @@ static void PR_ExecuteCode (progfuncs_t *progfuncs, int s)
 		case PST_KKQWSV:
 		case PST_FTE32:
 		case PST_UHEXEN2:
+#ifdef QCJIT64
+			if (externs->jit && *externs->jit && !progfuncs->funcs.debug_trace && !prinst.watch_ptr && !prinst.profiling)
+			{	//FTESurf Patch 2936
+				if (!prinst.jit64tried)
+				{
+					prinst.jit64tried = true;
+					prinst.jit64 = J64_New(progfuncs);
+					externs->DPrintf(prinst.jit64?"%s runs as machine code\n":"%s stays interpreted\n", current_progstate->filename);
+				}
+				if (prinst.jit64)
+				{
+					s = J64_Run(prinst.jit64, progfuncs, s, &runaway);
+					if (s == -1)
+						return;
+					continue;
+				}
+			}
+#endif
 			s = PR_ExecuteCode32(progfuncs, s, &runaway);
 			if (s == -1)
 				return;
@@ -1850,7 +1878,9 @@ static void PR_ExecuteCode (progfuncs_t *progfuncs, int s)
 }
 
 #if defined(__GNUC__) && defined(__GLIBC__)
+#ifndef __USE_GNU
 #define __USE_GNU
+#endif
 #include <dlfcn.h>
 #endif
 
@@ -2112,6 +2142,7 @@ void PDECL PR_ResumeThread (pubprogfuncs_t *ppf, struct qcthread_s *thread)
 		prinst.pr_stack[prinst.pr_depth].s = prinst.pr_xstatement;
 		prinst.pr_stack[prinst.pr_depth].progsnum = prinst.pr_typecurrent;
 		prinst.pr_stack[prinst.pr_depth].pushed = prinst.spushed;
+		prinst.pr_stack[prinst.pr_depth].ret = NULL;
 		prinst.pr_depth++;
 
 		//restore the OP_PUSH data
@@ -2245,3 +2276,21 @@ pbool	PDECL PR_GetBuiltinCallInfo	(pubprogfuncs_t *ppf, int *builtinnum, char *f
 	}
 	return false;
 }
+
+//FTESurf Patch 2936
+void PR_FreeJit64(progfuncs_t *progfuncs)
+{
+#ifdef QCJIT64
+	struct jit64_s *j = prinst.jit64;
+	if (j)
+		externs->DPrintf("machine code: %u functions, %u KB, built in %.0f + %.0f ms, %.2f the longest; left %u times for the interpreter\n", j->ncomp,
+			(j->hot+j->cold-j->hotend)>>10, j->tnew*1e3, j->tcomp*1e3, j->tmax*1e3, (unsigned)j->nbail);
+	J64_Free(j);
+#endif
+	prinst.jit64 = NULL;
+	prinst.jit64tried = false;
+}
+
+#ifdef J64_FUZZ
+void J64_DumpFn(progfuncs_t *progfuncs, int k, FILE *f) {struct jit64_s *j = prinst.jit64; int i; unsigned e = j->hot; {int n = 0; for (i = j->tmp; i < j->ng; i++) n += !!(j->flag[i]&SF_SHARED); fprintf(stderr, "temporaries %i from %i, %i of them kept in memory\n", j->ng-j->tmp, j->tmp, n);} for (i = 0; i < j->nf; i++) if (j->fn[i].entry > j->fn[k].entry && j->fn[i].entry < e) e = j->fn[i].entry; fwrite(j->code+j->fn[k].entry, 1, e-j->fn[k].entry, f);}
+#endif

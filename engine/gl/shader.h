@@ -652,6 +652,10 @@ typedef struct programshared_s
 	qboolean sourcecutoutcoverage;	// blob supports A2C and this material has an active cutout
 	qboolean sourcelinearblend;	// blob can remap straight alpha for display-space blending
 	qboolean vktints;	//P2760: blob takes a shared program's tints (sys/source_tints.h), pushed with every draw
+	struct programshared_s *sunvariant;	//FTESurf Patch 2940: VKBE_SourceSunVariant's answer, NULL for none, while
+	unsigned int sunvariantepoch;	//this is shader_genericepoch
+	unsigned int sunfacts;	//what its name says to the live sun (VKBE_SunNameFacts), 0 while it has not been read
+	float sunmask;
 #endif
 } program_t;
 
@@ -897,6 +901,7 @@ qboolean GLR_RayHistoryActive(void);
 struct programpermu_s *Shader_RayPermutation(program_t *prog, struct programpermu_s *base, const char *library, qboolean temporal);
 #endif
 void Shader_ReleaseGeneric(program_t *prog);
+extern unsigned int shader_genericepoch;	//FTESurf Patch 2940: goes up when the shared programs are all freed; never 0
 
 image_t *Mod_CubemapForOrigin(model_t *wmodel, vec3_t org);
 mfog_t *Mod_FogForOrigin(model_t *wmodel, vec3_t org);

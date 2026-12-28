@@ -1973,6 +1973,7 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 {QR_OPENGL, 110, "vmt/unlit",
 "!!ver 110\n"
 "!!permu FOG\n"
+"!!permu SKELETAL\n"
 "!!samps diffuse\n"
 "!!cvarf r_autoexposure_sky\n"
 
@@ -2024,13 +2025,14 @@ YOU SHOULD NOT EDIT THIS FILE BY HAND
 "#endif\n"
 
 "#ifdef VERTEX_SHADER\n"
+"#include \"sys/skeletal.h\"\n"
 "void main ()\n"
 "{\n"
 "tex_c = v_texcoord + e_time * vec2(SCROLL);\n"
 "#if defined(VERTEXCOL) || defined(VERTEXALPHA)\n"
 "vex_color = v_colour;\n"
 "#endif\n"
-"gl_Position = ftetransform();\n"
+"gl_Position = skeletaltransform(); //FTESurf Patch 2941: eyes, mouths, visors: the unlit parts of a moving model\n"
 "}\n"
 "#endif\n"
 

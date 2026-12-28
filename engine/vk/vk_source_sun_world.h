@@ -18,6 +18,7 @@ struct vk_sun_world_chunk
 	vec3_t mins, maxs;
 	const batch_t *batch;
 	unsigned int first, count, indices, batchfaces;
+	unsigned int batchfirst;	//FTESurf Patch 2940: the first chunk of its batch
 };
 
 // The moving-camera list is deliberately larger than a draw list: it also
@@ -54,6 +55,11 @@ static struct
 	struct vk_sun_volume volume[R_SUN_MAX_CASCADES];
 	struct vk_sun_neighborhood nearby[R_SUN_MAX_CASCADES];
 	qboolean sky, prepared;
+	struct
+	{	//FTESurf Patch 2940: VKBE_SourceSunWorldFirst's answers
+		const batch_t *batch;
+		int first;
+	} firsts[2048];
 } vk_sun_world;
 
 static void VKBE_ClearSourceSunWorld(void)
@@ -127,8 +133,7 @@ static int VKBE_SourceSunWorldMaterial(const batch_t *b)
 		sh->bemoverrides[bemoverride_fog] || (sh->flags & (SHADER_NOSHADOWS | SHADER_NEEDSARRAYS |
 			SHADER_HASDISPLACEMENT | SHADER_HASREFRACTDEPTH | SHADER_HASPORTAL)) ||
 		!VKBE_SourceSunOpaque(b, sh, sh->prog, sh->passes[0].shaderbits) ||
-		sh->prog->geom || sh->prog->tess || sh->prog->rayquery || Q_strcasestr(sh->prog->name, "#mask") ||
-		Q_strcasestr(sh->prog->name, "#alpha") || !sh->defaulttextures ||
+		sh->prog->geom || sh->prog->tess || sh->prog->rayquery || (VKBE_SunNameFacts(sh->prog) & SUNNAME_CUTANYCASE) || !sh->defaulttextures ||
 		!VKBE_SourceSunWorldBuffers(b->vbo))
 		return 0;
 	// The draw binds the animation frame current at draw time (VKBE_SelectEntity):
@@ -203,6 +208,7 @@ static qboolean VKBE_PrepareSourceSunWorld(const model_t *w)
 	if (vk_sun_world.prepared)
 		return vk_sun_world.nchunks != 0;
 	vk_sun_world.prepared = true;
+	memset(vk_sun_world.firsts, 0, sizeof(vk_sun_world.firsts));
 	vk_sun_world.generation++;
 	surf = w->surfaces + w->firstmodelsurface;
 	faces = BZF_Malloc(w->nummodelsurfaces * sizeof(*faces));
@@ -267,8 +273,11 @@ static qboolean VKBE_PrepareSourceSunWorld(const model_t *w)
 		do
 			count += vk_sun_world.chunks[i++].count;
 		while (i < vk_sun_world.nchunks && vk_sun_world.chunks[i].batch == vk_sun_world.chunks[first].batch);
-		while (first < i)
-			vk_sun_world.chunks[first++].batchfaces = count;
+		for (n = first; first < i; ++first)
+		{
+			vk_sun_world.chunks[first].batchfaces = count;
+			vk_sun_world.chunks[first].batchfirst = n;
+		}
 	}
 	BZ_Free(faces);
 	return true;
@@ -460,11 +469,43 @@ static qboolean VKBE_SourceSunCellIncomplete(int count, qboolean complete)
 	return count < 0 || (count > 0 && !complete);
 }
 
+// FTESurf Patch 2940: a batch's first chunk, -1 for none, and a cell's selection as one bit for each batch, by its first chunk: a
+// search through both for every batch in view and every cell took longer than drawing them.
+static int VKBE_SourceSunWorldFirst(const batch_t *batch)
+{	// Chunks have the same (batch, first index) order as the sorted faces.
+	const unsigned int h = (unsigned int)(((uint64_t)(uintptr_t)batch * UINT64_C(11400714819323198485)) >> 53);
+	unsigned int lo = 0, hi = vk_sun_world.nchunks;
+	if (vk_sun_world.firsts[h].batch == batch && (vk_source_sun_reuse.ival & 4))
+		return vk_sun_world.firsts[h].first;
+	while (lo < hi)
+	{
+		unsigned int mid = lo + (hi - lo) / 2;
+		if ((uintptr_t)vk_sun_world.chunks[mid].batch < (uintptr_t)batch)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	vk_sun_world.firsts[h].batch = batch;
+	return vk_sun_world.firsts[h].first = lo < vk_sun_world.nchunks && vk_sun_world.chunks[lo].batch == batch ? (int)lo : -1;
+}
+static void VKBE_SourceSunWorldMark(unsigned int *marks, const struct vk_sun_world_chunk **selected, int count)
+{
+	int i;
+	memset(marks, 0, (vk_sun_world.nchunks + 31) / 32 * sizeof(*marks));
+	for (i = 0; i < count; ++i)
+		marks[selected[i]->batchfirst >> 5] |= 1u << (selected[i]->batchfirst & 31);
+}
+
 // The selection preserves the cache's ordering by batch address. Only
 // replace a visible batch when the full set of its meshes was eligible.
-static qboolean VKBE_SourceSunWorldCovers(const struct vk_sun_world_chunk **selected, int count, const batch_t *batch)
+static qboolean VKBE_SourceSunWorldCovers(const struct vk_sun_world_chunk **selected, int count, const unsigned int *marks, const batch_t *batch)
 {
 	int first = 0;
+	if (marks)
+	{
+		first = VKBE_SourceSunWorldFirst(batch);
+		return first >= 0 && (marks[first >> 5] >> (first & 31) & 1) && vk_sun_world.chunks[first].batchfaces == batch->maxmeshes;
+	}
 	while (first < count)
 	{
 		int mid = first + (count - first) / 2;
@@ -486,21 +527,11 @@ static qboolean VKBE_SourceSunWorldCovers(const struct vk_sun_world_chunk **sele
 static qboolean VKBE_SourceSunWorldOutside(const batch_t *batch, const vec3_t origin,
 	const vec3_t axes[3], float radius)
 {
-	unsigned int lo = 0, hi = vk_sun_world.nchunks;
 	const struct vk_sun_world_chunk *chunks = vk_sun_world.chunks;
-	// Chunks have the same (batch, first index) order as the sorted faces.
-	while (lo < hi)
-	{
-		unsigned int mid = lo + (hi - lo) / 2;
-		if ((uintptr_t)chunks[mid].batch < (uintptr_t)batch)
-			lo = mid + 1;
-		else
-			hi = mid;
-	}
-	if (lo == vk_sun_world.nchunks || chunks[lo].batch != batch || !batch->maxmeshes ||
-		chunks[lo].batchfaces != batch->maxmeshes)
+	int lo = VKBE_SourceSunWorldFirst(batch);
+	if (lo < 0 || !batch->maxmeshes || chunks[lo].batchfaces != batch->maxmeshes)
 		return false;
-	for (; lo < vk_sun_world.nchunks && chunks[lo].batch == batch; ++lo)
+	for (; lo < (int)vk_sun_world.nchunks && chunks[lo].batch == batch; ++lo)
 		if (VKBE_SourceSunWorldOverlap(&chunks[lo], origin, axes, radius, INFINITY, false))
 			return false;
 	return true;

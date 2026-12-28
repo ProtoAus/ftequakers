@@ -4790,6 +4790,49 @@ static qboolean VKBE_SourceSunProgramIs(const char *name, const char *base)
 	return !Q_strncasecmp(name, base, len) && (name[len] == 0 || name[len] == '#');
 }
 
+#ifdef RTLIGHTS
+/*FTESurf Patch 2940: what a program's name says to the live sun's shadows, read once and kept with it: each prop and tree card
+  had it read again for every cell of every frame.*/
+#define SUNNAME_READ 1u
+#define SUNNAME_LIGHTMAPPED 2u
+#define SUNNAME_TRANSITION 4u
+#define SUNNAME_VERTEXLIT 8u
+#define SUNNAME_UNLIT 16u
+#define SUNNAME_DEPTHONLY 32u
+#define SUNNAME_CUT 64u	//#MASK.. or #ALPHA..
+#define SUNNAME_CUTANYCASE 128u
+#define SUNNAME_MOVES 256u	//more than one sample at the base coordinates
+#define SUNNAME_MASK 512u	//sunmask holds its value
+#define SUNNAME_MASKLT 1024u
+#define SUNNAME_ALPHASHADOW 2048u
+extern cvar_t vk_source_sun_reuse;
+static float VK_ShaderReadArgument(const char *arglist, const char *arg, char type, qbyte size, void *out);
+static unsigned int VKBE_SunNameFacts(const program_t *program)
+{
+	program_t *p = (program_t *)program;
+	const char *name = p->name;
+	unsigned int f = SUNNAME_READ;
+	int n;
+	if (p->sunfacts && (vk_source_sun_reuse.ival & 4))
+		return p->sunfacts;
+	if (!name)
+		return 0;
+	if (VKBE_SourceSunProgramIs(name, "vmt/lightmapped")) f |= SUNNAME_LIGHTMAPPED;
+	if (VKBE_SourceSunProgramIs(name, "vmt/transition")) f |= SUNNAME_TRANSITION;
+	if (VKBE_SourceSunProgramIs(name, "vmt/vertexlit")) f |= SUNNAME_VERTEXLIT;
+	if (VKBE_SourceSunProgramIs(name, "vmt/unlit")) f |= SUNNAME_UNLIT;
+	if (VKBE_SourceSunProgramIs(name, "depthonly")) f |= SUNNAME_DEPTHONLY;
+	if (strstr(name, "#MASK") || strstr(name, "#ALPHA")) f |= SUNNAME_CUT;
+	if (Q_strcasestr(name, "#mask") || Q_strcasestr(name, "#alpha")) f |= SUNNAME_CUTANYCASE;
+	if (Q_strcasestr(name, "#SCROLL") || Q_strcasestr(name, "#SEAMLESS") || Q_strcasestr(name, "#MIPFADE")) f |= SUNNAME_MOVES;
+	// The blob loader uses this same argument parser for the specialization constants.
+	if (VK_ShaderReadArgument(name, "mask", 'F', 1, &p->sunmask)) f |= SUNNAME_MASK;
+	if (n = 0, VK_ShaderReadArgument(name, "masklt", 'B', 1, &n), n) f |= SUNNAME_MASKLT;
+	if (n = 0, VK_ShaderReadArgument(name, "alphashadow", 'B', 1, &n), n) f |= SUNNAME_ALPHASHADOW;
+	return p->sunfacts = f;
+}
+#endif
+
 // Unlike GL, the Vulkan draw key includes the environment sentinel when loaded.
 static inline unsigned int VKBE_TexturePermutations(const texnums_t *tn)
 {
@@ -4943,7 +4986,7 @@ static qboolean VKBE_WarmResolveCvars(const program_t *p, cvar_t **out)
 #ifdef RTLIGHTS
 static qboolean VKBE_SourceSunOpaque(const batch_t *batch, const shader_t *shader, const program_t *program, unsigned int bits);
 static qboolean VKBE_SourceSunReceiver(const batch_t *batch, const shader_t *shader, const program_t *program, unsigned int bits);
-static program_t *VKBE_SourceSunVariant(const program_t *p);
+static program_t *VKBE_SourceSunVariant(program_t *p);
 static qboolean VKBE_WarmExpectsSun(void);
 static int VKBE_WarmSunPair(program_t *p, unsigned int flags, unsigned int bits, unsigned int perm, unsigned int target, qboolean spare);
 #endif
@@ -6115,6 +6158,12 @@ static void VKBE_WarmVisibleMaterials(unsigned int target, unsigned int flip, qb
 		// FTESurf Patch 2574: the fallback caster masks RGB, not alpha like the sky mask.
 		VKBE_WarmSourcePipeline(shaderstate.depthonly->prog, 0, BE_PipelineBlend(shaderstate.depthonly->passes[0].shaderbits),
 			0, PERMUTATION_BEM_DEPTHONLY | PERMUTATION_SUN_DEPTH_CLAMP, false);
+#ifdef SKELETALMODELS
+		// FTESurf Patch 2940: and bodies, posed on the card, their faces the other way round (VKBE_SourceSunDrawMovers)
+		if (vk_gpu_skinning.ival && (vk_source_sun_reuse.ival & 2) && shaderstate.depthonly->prog)
+			VKBE_WarmSourcePipeline(shaderstate.depthonly->prog, BE_PipelineFlags(SHADER_CULL_FRONT, SHADER_CULL_FLIP),
+				BE_PipelineBlend(shaderstate.depthonly->passes[0].shaderbits), PERMUTATION_SKELETAL, PERMUTATION_BEM_DEPTHONLY | PERMUTATION_SUN_DEPTH_CLAMP, false);
+#endif
 	}
 #endif
 	if (vkwarm.count < VK_WARM_JOBS)
@@ -6515,7 +6564,7 @@ static qboolean VKBE_SourceSunOpaque(const batch_t *batch, const shader_t *shade
 {
 	const entity_t *ent = batch ? batch->ent : NULL;
 	const char *name = program ? program->name : NULL;
-	unsigned int blend = bits & SBITS_BLEND_BITS;
+	unsigned int blend = bits & SBITS_BLEND_BITS, facts;
 
 	if (!ent || !shader || !name || shader->sort != SHADER_SORT_OPAQUE || shader->numdeforms ||
 		(shader->flags & (SHADER_NODRAW | SHADER_SKY | SHADER_BLEND | SHADER_POLYGONOFFSET |
@@ -6524,7 +6573,7 @@ static qboolean VKBE_SourceSunOpaque(const batch_t *batch, const shader_t *shade
 		(batch->flags & (BEF_FORCEADDITIVE | BEF_FORCETRANSPARENT | BEF_FORCENODEPTH | BEF_LINES)) ||
 		!(bits & SBITS_MISC_DEPTHWRITE) || (bits & (SBITS_ATEST_BITS | SBITS_MISC_NODEPTHTEST | SBITS_MASK_BITS | SBITS_LINES)) ||
 		(blend && blend != (SBITS_SRCBLEND_ONE | SBITS_DSTBLEND_ZERO)) ||
-		strstr(name, "#MASK") || strstr(name, "#ALPHA"))
+		((facts = VKBE_SunNameFacts(program)) & SUNNAME_CUT))
 		return false;
 
 	if (ent != &r_worldentity && (ent->flags & (RF_ADDITIVE | RF_TRANSLUCENT | RF_NODEPTHTEST | RF_WEAPONMODEL |
@@ -6533,10 +6582,10 @@ static qboolean VKBE_SourceSunOpaque(const batch_t *batch, const shader_t *shade
 	// FTESurf Patch 2568: opaque inline brushes have the world's lightmap but
 	// their own model transform (e.g. Canals' func_water_analog slime surface).
 	if (ent == &r_worldentity || (ent->model && ent->model->type == mod_brush && ent->model->submodelof))
-		return VKBE_SourceSunProgramIs(name, "vmt/lightmapped") || VKBE_SourceSunProgramIs(name, "vmt/transition");
+		return (facts & (SUNNAME_LIGHTMAPPED | SUNNAME_TRANSITION)) != 0;
 
 	return ent->model && ent->model->type == mod_alias && (ent->model->engineflags & MDLF_SOURCEPITCH) &&
-		VKBE_SourceSunProgramIs(name, "vmt/vertexlit");
+		(facts & SUNNAME_VERTEXLIT);
 }
 
 /*FTESurf Patch 2845: which surfaces take the live sun and its shadows: as on GL all that these programs draw, with holes,
@@ -6557,8 +6606,28 @@ static qboolean VKBE_SourceSunReceiver(const batch_t *batch, const shader_t *sha
 		VKBE_SourceSunProgramIs(name, "vmt/vertexlit") && VKBE_NoShadowRecv(ent) < 0.5f;
 }
 
+/*FTESurf Patch 2940: what the live sun's shadows would work out again and again. 1: the variant below is kept with its program: it was
+  searched by name, among all of the map's, for every draw that takes the sun. 2: a body keeps its posed corners until its bones change
+  (VKBE_SourceSunPoseBody). 4: what the materials' names say, which of a view's surfaces can cast at all, and a prop outside a cell is
+  left out before its mesh is made ready.*/
+cvar_t vk_source_sun_reuse = CVARD("vk_source_sun_reuse", "7", "Speed-up for live sun shadows on Vulkan: what is not worked out again. Add up: 1 shader lookups, 2 the shape of bodies, 4 which surfaces cast a shadow. 7 all, 0 off.");
+static program_t *VKBE_SourceSunFindVariant(const program_t *p);
 // The variant of such a program that reads the cascades. The caller releases it.
-static program_t *VKBE_SourceSunVariant(const program_t *p)
+static program_t *VKBE_SourceSunVariant(program_t *p)
+{
+	if (!(vk_source_sun_reuse.ival & 1))
+		return VKBE_SourceSunFindVariant(p);
+	if (p->sunvariantepoch != shader_genericepoch)
+	{
+		p->sunvariant = VKBE_SourceSunFindVariant(p);
+		p->sunvariantepoch = shader_genericepoch;
+		return p->sunvariant;
+	}
+	if (p->sunvariant)
+		p->sunvariant->refs++;
+	return p->sunvariant;
+}
+static program_t *VKBE_SourceSunFindVariant(const program_t *p)
 {
 	static const char *const families[] = {"vmt/lightmapped", "vmt/transition", "vmt/vertexlit", "defaultwall"};
 	char name[512];
@@ -6625,6 +6694,7 @@ static qboolean VKBE_RefractCaptureRect(const shaderpass_t *pass, vec4_t rect)
 /*FTESurf Patch 2487: GPU skinning (GL's P1047 on Vulkan). A program whose blob lists SKELETAL reads v_bone, v_weight and a
   bone block whatever it draws: a posed draw binds the model's own bone streams and this draw's pose; anything else binds a
   stand-in the SKELETAL-off pipeline reads one constant entry of (instance rate, stride 0) and never uses.*/
+static const VkDescriptorBufferInfo *vk_bonessent;	//FTESurf Patch 2940: the next draw's bones, there already
 static void VKBE_BindBones(qboolean posed)
 {
 	VkBuffer buffers[2];
@@ -6638,9 +6708,14 @@ static void VKBE_BindBones(qboolean posed)
 		offsets[0] = vbo->bonenums.vk.offs;
 		buffers[1] = vbo->boneweights.vk.buff;
 		offsets[1] = vbo->boneweights.vk.offs;
-		memcpy(VKBE_AllocateStreamingSpace(DB_UBO, VKBE_UniformSpan(bytes), &shaderstate.ubo_bones.buffer, &shaderstate.ubo_bones.offset),
-			vbo->bones, bytes);
-		shaderstate.ubo_bones.range = bytes;
+		if (vk_bonessent)
+			shaderstate.ubo_bones = *vk_bonessent;
+		else
+		{
+			memcpy(VKBE_AllocateStreamingSpace(DB_UBO, VKBE_UniformSpan(bytes), &shaderstate.ubo_bones.buffer, &shaderstate.ubo_bones.offset),
+				vbo->bones, bytes);
+			shaderstate.ubo_bones.range = bytes;
+		}
 	}
 	else
 	{
@@ -13132,7 +13207,7 @@ fail:
 }
 
 struct vk_sun_world_chunk;
-static qboolean VKBE_SourceSunWorldCovers(const struct vk_sun_world_chunk **selected, int count, const batch_t *batch);
+static qboolean VKBE_SourceSunWorldCovers(const struct vk_sun_world_chunk **selected, int count, const unsigned int *marks, const batch_t *batch);
 
 static qboolean VKBE_SourceSunWorldOutside(const batch_t *batch, const vec3_t origin, const vec3_t axes[3], float radius);
 
@@ -13146,11 +13221,12 @@ struct vk_sun_walk
 	batch_t **ptr;
 	unsigned int left;
 	batch_t *tail;
+	qboolean sure;	// FTESurf Patch 2940: only casters (VKBE_SourceSunCasters)
 };
 
 static struct vk_sun_walk VKBE_SourceSunVisible(batch_t *head, batch_t **space, unsigned int capacity)
 {
-	struct vk_sun_walk walk = {space, 0, head};
+	struct vk_sun_walk walk = {space, 0, head, false};
 	while (walk.tail && walk.left < capacity)
 	{
 		batch_t *batch = walk.tail;
@@ -13185,7 +13261,20 @@ static struct
 	unsigned int clipped;
 } vk_sun_cellcull;
 
-static int VKBE_SourceSunDrawCasters(struct vk_sun_walk walk, qboolean props, const struct vk_sun_world_chunk **selected, int count,
+static qboolean VKBE_SourceSunCasts(const batch_t *list, qboolean props)
+{
+	const shader_t *shader = list->shader ? list->shader->remapto : NULL;
+	const entity_t *ent = list->ent;
+	if (!shader || !ent || !shader->numpasses || list->meshes <= list->firstmesh ||
+		(props ? ent == &r_worldentity : ent != &r_worldentity) ||
+		(list->flags & BEF_NOSHADOWS) || (shader->flags & SHADER_NOSHADOWS) ||
+		// P2568: inline brushes can receive, not join the rigid prop caster pass.
+		(props && (!ent->model || ent->model->type != mod_alias || (ent->flags & RF_NOSHADOW) || (ent->model->engineflags & (MDLF_NOSHADOWS | MDLF_FLAME)))))
+		return false;
+	return VKBE_SourceSunOpaque(list, shader, shader->prog ? shader->prog : shader->passes[0].prog, shader->passes[0].shaderbits);
+}
+
+static int VKBE_SourceSunDrawCasters(struct vk_sun_walk walk, qboolean props, const struct vk_sun_world_chunk **selected, int count, const unsigned int *marks,
 	const vec3_t origin, const vec3_t axes[3], float radius, unsigned int *culled, unsigned int *brief, unsigned int *clipped)
 {
 	batch_t *list;
@@ -13195,17 +13284,9 @@ static int VKBE_SourceSunDrawCasters(struct vk_sun_walk walk, qboolean props, co
 		batch_t alias, *draw = list;
 		const shader_t *shader = list->shader ? list->shader->remapto : NULL;
 		const entity_t *ent = list->ent;
-		const program_t *program;
 		const mesh_t *mesh;
-		if (!shader || !ent || !shader->numpasses || list->meshes <= list->firstmesh ||
-			(props ? ent == &r_worldentity : ent != &r_worldentity) ||
-			(list->flags & BEF_NOSHADOWS) || (shader->flags & SHADER_NOSHADOWS) ||
-			// P2568: inline brushes can receive, not join the rigid prop caster pass.
-			(props && (!ent->model || ent->model->type != mod_alias || (ent->flags & RF_NOSHADOW) || (ent->model->engineflags & (MDLF_NOSHADOWS | MDLF_FLAME)))))
-			continue;
-		program = shader->prog ? shader->prog : shader->passes[0].prog;
-		if ((count && VKBE_SourceSunWorldCovers(selected, count, list)) ||
-			!VKBE_SourceSunOpaque(list, shader, program, shader->passes[0].shaderbits))
+		if ((count && VKBE_SourceSunWorldCovers(selected, count, marks, list)) ||
+			(!walk.sure && !VKBE_SourceSunCasts(list, props)))
 			continue;
 
 		if (count && shaderstate.depthonly->prog->stockvkprogram && VKBE_SourceSunWorldOutside(list, origin, axes, radius))
@@ -13220,6 +13301,16 @@ static int VKBE_SourceSunDrawCasters(struct vk_sun_walk walk, qboolean props, co
 		{
 			if (!props || list->buildmeshes != R_GAlias_DrawBatch)
 				continue;
+			// FTESurf Patch 2940: the test below, before the mesh is made ready
+			if (walk.sure && (rquant[RQUANT_DRAWS] > firstdraw ||
+					(vk_sun_cellcull.radius > 0 && rquant[RQUANT_DRAWS] > vk_sun_cellcull.cellfirst)) &&
+				shaderstate.mode == BEM_DEPTHONLY && shaderstate.depthonly->prog->stockvkprogram &&
+				shaderstate.depthonly->prog->name && !strcmp(shaderstate.depthonly->prog->name, "depthonly") &&
+				list->shader->remapto == shader && VKBE_SunPropKnownOutside(list, radius))
+			{
+				++*clipped;
+				continue;
+			}
 			alias = *list;
 			alias.buildmeshes(&alias);
 			draw = &alias;
@@ -13265,13 +13356,14 @@ static int VKBE_SourceSunDrawCasters(struct vk_sun_walk walk, qboolean props, co
 
 static texid_t VKBE_SourceSunMaskedTexture(const batch_t *batch, qboolean card)
 {
+	static char suffix[16];
 	const shader_t *shader = batch->shader;
 	const shader_t *depth;
 	const program_t *base, *program;
-	unsigned int bits;
+	unsigned int bits, facts, depthfacts;
 	size_t namelen;
-	int masklt = 0, depthmasklt = 0, alphashadow = 0;
-	float mask, depthmask;
+	qboolean masklt;
+	float mask;
 	texid_t tex;
 
 	if (!shader || shader->remapto != shader || !shader->numpasses ||
@@ -13305,15 +13397,17 @@ static texid_t VKBE_SourceSunMaskedTexture(const batch_t *batch, qboolean card)
 	depth = shader->bemoverrides[bemoverride_depthonly];
 	if (!depth)
 		return NULL;
+	if (!*suffix)
+		Q_snprintfz(suffix, sizeof(suffix), "_mode%i", bemoverride_depthonly);
 	namelen = strlen(shader->name);
 	if (depth->numpasses != 1 || depth->numdeforms ||
 		(depth->flags & (SHADER_NODRAW | SHADER_NEEDSARRAYS | SHADER_HASCURRENTRENDER)) ||
 		!(depth->usageflags & SUR_FORCEFALLBACK) ||
-		strncmp(depth->name, shader->name, namelen) || strcmp(depth->name + namelen, va("_mode%i", bemoverride_depthonly)) ||
+		strncmp(depth->name, shader->name, namelen) || strcmp(depth->name + namelen, suffix) ||
 		(depth->passes[0].shaderbits & ~SBITS_MISC_FULLRATE) != SBITS_MISC_DEPTHWRITE)
 		return NULL;
 	program = depth->prog;
-	if (!program || !program->stockvkprogram || !program->name || !VKBE_SourceSunProgramIs(program->name, "depthonly") ||
+	if (!program || !program->stockvkprogram || !program->name || !((depthfacts = VKBE_SunNameFacts(program)) & SUNNAME_DEPTHONLY) ||
 		!program->vert || !program->frag ||
 		program->defaulttextures != (1u<<S_DIFFUSE) || program->numsamplers)
 		return NULL;
@@ -13321,30 +13415,24 @@ static texid_t VKBE_SourceSunMaskedTexture(const batch_t *batch, qboolean card)
 	// Only VMT programs whose mask is a single sample at the base UVs.
 	base = shader->prog ? shader->prog : (card ? shader->passes[0].prog : NULL);
 	if (!base || !base->stockvkprogram || !base->name || !(base->defaulttextures & (1u<<S_DIFFUSE)) ||
-		(!VKBE_SourceSunProgramIs(base->name, "vmt/lightmapped") && !VKBE_SourceSunProgramIs(base->name, "vmt/unlit") &&
-			!(card && VKBE_SourceSunProgramIs(base->name, "vmt/vertexlit"))) ||
-		Q_strcasestr(base->name, "#SCROLL") || Q_strcasestr(base->name, "#SEAMLESS") || Q_strcasestr(base->name, "#MIPFADE"))
+		!((facts = VKBE_SunNameFacts(base)) & (SUNNAME_LIGHTMAPPED | SUNNAME_UNLIT | (card ? SUNNAME_VERTEXLIT : 0))) || (facts & SUNNAME_MOVES))
 		return NULL;
 
-	// The blob loader uses this same argument parser for the specialization constants.
-	if (!VK_ShaderReadArgument(program->name, "mask", 'F', 1, &depthmask))
+	if (!(depthfacts & SUNNAME_MASK))
 		return NULL;
-	if (VK_ShaderReadArgument(base->name, "mask", 'F', 1, &mask))
-		VK_ShaderReadArgument(base->name, "masklt", 'B', 1, &masklt);
-	else if (card && shader->sort == SHADER_SORT_BLEND &&
-		(VKBE_SourceSunProgramIs(base->name, "vmt/unlit") || VKBE_SourceSunProgramIs(base->name, "vmt/vertexlit")))
+	if (facts & SUNNAME_MASK)
+		mask = base->sunmask, masklt = !!(facts & SUNNAME_MASKLT);
+	else if (card && shader->sort == SHADER_SORT_BLEND && (facts & (SUNNAME_UNLIT | SUNNAME_VERTEXLIT)))
 	{
 		// P1768: translucent cards blend in colour and use an authored
 		// half-opacity test only in depth. Never substitute a solid quad.
 		mask = BigFloat(0.5f);
-		masklt = 1;
+		masklt = true;
 	}
 	else
 		return NULL;
-	VK_ShaderReadArgument(program->name, "masklt", 'B', 1, &depthmasklt);
-	VK_ShaderReadArgument(program->name, "alphashadow", 'B', 1, &alphashadow);
 	mask = BigFloat(mask);
-	if (!masklt || !depthmasklt || !alphashadow || !(mask >= 0.01f && mask <= 0.99f) || mask != BigFloat(depthmask))
+	if (!masklt || !(depthfacts & SUNNAME_MASKLT) || !(depthfacts & SUNNAME_ALPHASHADOW) || !(mask >= 0.01f && mask <= 0.99f) || mask != BigFloat(program->sunmask))
 		return NULL;
 
 	tex = depth->defaulttextures ? depth->defaulttextures->base : NULL;
@@ -13363,6 +13451,12 @@ static int VKBE_SourceSunDrawMasked(struct vk_sun_walk walk, qboolean card)
 	{
 		batch_t alias;
 		texid_t mask;
+		if (walk.sure && list->buildmeshes == R_GAlias_DrawBatch && vk_sun_cellcull.radius > 0 && rquant[RQUANT_DRAWS] > vk_sun_cellcull.cellfirst &&
+			VKBE_SunPropKnownOutside(list, vk_sun_cellcull.radius))
+		{	// FTESurf Patch 2940: as below, before the mesh is made ready
+			++vk_sun_cellcull.clipped;
+			continue;
+		}
 		if (list->meshes <= list->firstmesh || !list->shader || !list->shader->bemoverrides[bemoverride_depthonly] ||
 			!(mask = VKBE_SourceSunMaskedTexture(list, card)))
 			continue;
@@ -13399,6 +13493,24 @@ static int VKBE_SourceSunDrawMasked(struct vk_sun_walk walk, qboolean card)
 		shaderstate.curbatch = NULL;
 	}
 	return rquant[RQUANT_DRAWS] - firstdraw;
+}
+
+/*FTESurf Patch 2940: the solid casters of a view's list, or its cutouts, found once: each cell went past all the others, and
+  most of what is in view casts nothing or is in the world's own chunks. A list too long for the space stays as it was.*/
+static struct vk_sun_walk VKBE_SourceSunCasters(struct vk_sun_walk walk, qboolean props, qboolean masked, batch_t **space, unsigned int capacity)
+{
+	struct vk_sun_walk all = walk, casters = {space, 0, NULL, true};
+	batch_t *b;
+	while ((b = VKBE_SourceSunNext(&walk)) != NULL)
+	{
+		if (masked ? (b->meshes <= b->firstmesh || !b->shader || !b->shader->bemoverrides[bemoverride_depthonly] || !VKBE_SourceSunMaskedTexture(b, props)) :
+				!VKBE_SourceSunCasts(b, props))
+			continue;
+		if (casters.left == capacity)
+			return all;
+		space[casters.left++] = b;
+	}
+	return casters;
 }
 
 #include "vk_source_sun_world.h"
@@ -13456,30 +13568,54 @@ static unsigned int VKBE_SourceSunCards(struct vk_sun_card *out, unsigned int ma
 	return n;
 }
 
-static int VKBE_SourceSunDrawCards(const struct vk_sun_card *cards, unsigned int count,
+static void VKBE_SourceSunCardBatch(batch_t *b)
+{
+	unsigned int i;
+	memset(b, 0, sizeof(*b));
+	for (i = 0; i < MAXRLIGHTMAPS; ++i)
+	{
+		b->lightmap[i] = -1;
+		b->lmlightstyle[i] = INVALID_LIGHTSTYLE;
+	}
+	b->buildmeshes = R_GAlias_DrawBatch;
+	b->meshes = 1;
+}
+
+// FTESurf Patch 2940: as VKBE_SourceSunCasters: those of them that cast
+static unsigned int VKBE_SourceSunCastingCards(struct vk_sun_card *cards, unsigned int count)
+{
+	batch_t b;
+	unsigned int i, n = 0;
+	VKBE_SourceSunCardBatch(&b);
+	for (i = 0; i < count; ++i)
+	{
+		b.ent = cards[i].ent;
+		b.shader = cards[i].shader;
+		b.user.alias.surfrefs[0] = cards[i].surf;
+		if (b.shader->bemoverrides[bemoverride_depthonly] ? VKBE_SourceSunMaskedTexture(&b, true) != NULL : VKBE_SourceSunCasts(&b, true))
+			cards[n++] = cards[i];
+	}
+	return n;
+}
+
+static int VKBE_SourceSunDrawCards(const struct vk_sun_card *cards, unsigned int count, qboolean sure,
 	const vec3_t origin, const vec3_t axes[3], float radius, unsigned int *culled, unsigned int *brief, unsigned int *clipped)
 {
-	batch_t b = {0};
+	batch_t b;
 	unsigned int i;
 	int draws = 0;
 	if (!count)
 		return 0;
-	for (i = 0; i < MAXRLIGHTMAPS; ++i)
-	{
-		b.lightmap[i] = -1;
-		b.lmlightstyle[i] = INVALID_LIGHTSTYLE;
-	}
-	b.buildmeshes = R_GAlias_DrawBatch;
-	b.meshes = 1;
+	VKBE_SourceSunCardBatch(&b);
 	for (i = 0; i < count; ++i)
 	{
 		b.ent = cards[i].ent;
 		b.shader = cards[i].shader;
 		b.user.alias.surfrefs[0] = cards[i].surf;
 		if (b.shader->bemoverrides[bemoverride_depthonly])
-			draws += VKBE_SourceSunDrawMasked((struct vk_sun_walk){.tail = &b}, true);
+			draws += VKBE_SourceSunDrawMasked((struct vk_sun_walk){.tail = &b, .sure = sure}, true);
 		else
-			draws += VKBE_SourceSunDrawCasters((struct vk_sun_walk){.tail = &b}, true, NULL, 0,
+			draws += VKBE_SourceSunDrawCasters((struct vk_sun_walk){.tail = &b, .sure = sure}, true, NULL, 0, NULL,
 				origin, axes, radius, culled, brief, clipped);
 	}
 	return draws;
@@ -13499,8 +13635,10 @@ struct vk_sun_mover
 	entity_t *ent;
 	shader_t *shader;
 	texnums_t *skin;
+	galiasinfo_t *inf;	//surface surf of its model
 	unsigned short surf;
 	unsigned char built;	// per frame: 0 not yet posed, 1 vbo/mesh ready for every cell, 2 failed
+	VkDescriptorBufferInfo bones;	// FTESurf Patch 2940: sent already, for the card to pose it (range 0: not so)
 	vbo_t vbo;
 	mesh_t mesh, *meshlist;
 };
@@ -13568,11 +13706,131 @@ static unsigned int VKBE_SourceSunMovers(struct vk_sun_mover *out, unsigned int 
 			if (!(bits & SBITS_MISC_DEPTHWRITE) || (bits & (SBITS_ATEST_BITS | SBITS_MISC_NODEPTHTEST | SBITS_MASK_BITS | SBITS_LINES)) ||
 				((bits & SBITS_BLEND_BITS) && (bits & SBITS_BLEND_BITS) != (SBITS_SRCBLEND_ONE | SBITS_DSTBLEND_ZERO)))
 				continue;
-			out[n].ent = e, out[n].shader = sh, out[n].skin = skin, out[n].surf = surf, out[n].built = 0;
+			out[n].ent = e, out[n].shader = sh, out[n].skin = skin, out[n].surf = surf, out[n].inf = inf, out[n].built = 0, out[n].bones.range = 0;
 			++n;
 		}
 	}
 	return n;
+}
+
+/*FTESurf Patch 2940: a skinned surface. The card poses it: its bones are sent once a frame, for every cell, and the rest are the
+  model's own buffers. Where it cannot (vk_gpu_skinning 0, a depth shader without bones) its corners are posed here and nothing else is
+  worked out (a material without bones of its own had its normals and tangents turned as well). Both stay until the skeleton changes: the
+  pose of your own body is new 100 times a second, that of others less often.*/
+static struct vk_sun_pose
+{
+	const float *bonestate;	//whose: a QC skeleton's bones, and what they were
+	const galiasinfo_t *inf;
+	int bonecount, verts;	//verts 0: made holds the bones as the card takes them
+	skeltype_t type;
+	float *bones;	//one block with
+	void *made;
+} vk_sun_poses[256];
+static const model_t *vk_sun_poses_world;
+static void VKBE_ForgetSunPoses(void)
+{
+	unsigned int i;
+	for (i = 0; i < countof(vk_sun_poses); ++i)
+		if (vk_sun_poses[i].bones)
+			BZ_Free(vk_sun_poses[i].bones);
+	memset(vk_sun_poses, 0, sizeof(vk_sun_poses));
+}
+static qboolean VKBE_SourceSunPoseBody(struct vk_sun_mover *mv)
+{
+	entity_t *e = mv->ent;
+	galiasinfo_t *inf = mv->inf;
+	const framestate_t *fs = &e->framestate;
+	struct vk_sun_pose *k = NULL;
+	const size_t bytes = fs->bonestate && fs->bonecount > 0 ? fs->bonecount * 12 * sizeof(float) : 0;
+	const shader_t *depth = mv->shader->bemoverrides[bemoverride_depthonly] ? mv->shader->bemoverrides[bemoverride_depthonly] : shaderstate.depthonly;
+	const qboolean card = vk_gpu_skinning.ival && inf->numbones <= VK_MAX_GPU_BONES && !inf->mappedbones && inf->vbo_skel_verts.vk.buff &&
+		inf->vbo_skel_bonenum.vk.buff && inf->vbo_skel_bweight.vk.buff && VKBE_ShaderPoses(depth) && !(depth->flags & SHADER_NEEDSARRAYS) && !mv->shader->numdeforms;
+	const int verts = card ? 0 : inf->numverts;
+	const size_t size = card ? inf->numbones * 12 * sizeof(float) : inf->numverts * sizeof(vecV_t);
+	const void *made;
+	VkBuffer buf;
+	VkDeviceSize offs;
+	void *to;
+	if (!inf->numbones || !inf->ofs_skel_weight || !inf->ofs_skel_idx || !inf->ofs_skel_xyz || inf->nummorphs || e->fatness || (e->flags & RF_PORTALSLICE) ||
+		inf->numverts <= 0 || !inf->vboindicies.vk.buff || !inf->vbotexcoords.vk.buff)
+		return false;
+	if (vk_sun_poses_world != cl.worldmodel)
+	{	//its models may be gone, others in their place
+		VKBE_ForgetSunPoses();
+		vk_sun_poses_world = cl.worldmodel;
+	}
+	if (bytes)
+		k = &vk_sun_poses[((size_t)fs->bonestate / 64 + (size_t)inf / sizeof(*inf) * 31) % countof(vk_sun_poses)];
+	if (!k || !k->bones || k->bonestate != fs->bonestate || k->inf != inf || k->bonecount != fs->bonecount || k->verts != verts ||
+		k->type != fs->skeltype || memcmp(k->bones, fs->bonestate, bytes))
+	{
+		mesh_t m = {0};
+		vbo_t *vbo = NULL;
+		Alias_GAliasBuildMesh(&m, &vbo, inf, mv->surf, e, true);
+		if (m.numbones != inf->numbones || !m.bones || !m.bonenums || !m.boneweights || !m.xyz_array || m.numvertexes != inf->numverts)
+			return false;
+		if (k)
+		{
+			if (!k->bones || k->inf != inf || k->bonecount != fs->bonecount || k->verts != verts)
+			{
+				if (k->bones)
+					BZ_Free(k->bones);
+				k->bones = BZ_Malloc(bytes + size);
+				k->made = (qbyte *)k->bones + bytes;
+			}
+			k->bonestate = fs->bonestate;
+			k->inf = inf;
+			k->bonecount = fs->bonecount;
+			k->verts = verts;
+			k->type = fs->skeltype;
+			memcpy(k->bones, fs->bonestate, bytes);
+			if (card)
+				memcpy(k->made, m.bones, size);
+			else
+				VKBE_PoseVertices(&m, k->made, NULL, NULL, NULL);
+		}
+		made = m.bones;
+		to = VKBE_AllocateStreamingSpace(card ? DB_UBO : DB_VBO, card ? VKBE_UniformSpan(size) : size, &buf, &offs);
+		if (!k && !card)
+			VKBE_PoseVertices(&m, to, NULL, NULL, NULL);
+	}
+	else
+	{
+		made = NULL;
+		to = VKBE_AllocateStreamingSpace(card ? DB_UBO : DB_VBO, card ? VKBE_UniformSpan(size) : size, &buf, &offs);
+	}
+	if (k)
+		made = k->made;
+	if (k || card)
+		memcpy(to, made, size);
+	memset(&mv->vbo, 0, sizeof(mv->vbo));
+	memset(&mv->mesh, 0, sizeof(mv->mesh));
+	if (card)
+	{
+		mv->bones = (VkDescriptorBufferInfo){buf, offs, size};
+		mv->vbo.coord = inf->vbo_skel_verts;
+		mv->vbo.bonenums = inf->vbo_skel_bonenum;
+		mv->vbo.boneweights = inf->vbo_skel_bweight;
+		mv->vbo.numbones = mv->mesh.numbones = inf->numbones;
+		mv->vbo.bones = to;	//only asked whether it has any: DrawMovers binds the above
+		mv->mesh.xyz_array = inf->ofs_skel_xyz;
+	}
+	else
+	{
+		mv->vbo.coord.vk.buff = buf, mv->vbo.coord.vk.offs = offs;
+		mv->mesh.xyz_array = to;
+	}
+	mv->vbo.texcoord = inf->vbotexcoords;
+	mv->vbo.indicies = inf->vboindicies;
+	mv->vbo.vertcount = inf->numverts;
+	mv->vbo.indexcount = inf->numindexes;
+	mv->mesh.numvertexes = inf->numverts;
+	mv->mesh.numindexes = inf->numindexes;
+	mv->mesh.st_array = inf->ofs_st_array;
+	mv->mesh.indexes = inf->ofs_indexes;
+	mv->meshlist = &mv->mesh;
+	mv->built = 1;
+	return true;
 }
 
 // Vulkan skins skeletal models on the CPU and its streaming draw re-sends every attribute (about 21 us a draw; with
@@ -13584,6 +13842,8 @@ static qboolean VKBE_SourceSunPoseMover(struct vk_sun_mover *mv)
 	const mesh_t *m;
 	unsigned int i;
 	qboolean posed;
+	if ((vk_source_sun_reuse.ival & 2) && VKBE_SourceSunPoseBody(mv))
+		return true;
 	mv->built = 2;
 	b.ent = mv->ent;
 	b.shader = mv->shader;
@@ -13679,7 +13939,9 @@ static int VKBE_SourceSunDrawMovers(struct vk_sun_mover *movers, unsigned int co
 		b.mesh = &mv->meshlist;
 		b.firstmesh = 0;
 		b.meshes = 1;
+		vk_bonessent = mv->bones.range ? &mv->bones : NULL;
 		VKBE_SubmitBatch(&b);
+		vk_bonessent = NULL;
 		shaderstate.curbatch = NULL;
 	}
 	r_refdef.flipcull = flip;
@@ -13716,6 +13978,7 @@ struct vk_sun_kept
 	double time;
 	int count;
 	const struct vk_sun_world_chunk *selected[VK_SUN_WORLD_MAX_DRAWS];
+	unsigned int marks[VK_SUN_WORLD_MAX_FACES / 32];	//FTESurf Patch 2940
 	vk_image_t image;
 	VkDeviceMemory memory;
 	VkFramebuffer framebuffer;
@@ -13751,9 +14014,11 @@ static void VKBE_DestroySunKept(struct vk_sun_kept *k)
 	vk_sun_bytes -= k->bytes;
 	memset(k, 0, sizeof(*k));
 }
+static void VKBE_ForgetSunPoses(void);	//FTESurf Patch 2940
 static void VKBE_ShutdownSunKept(void)
 {
 	unsigned int i;
+	VKBE_ForgetSunPoses();
 	if (!vk.device)
 		return;
 	for (i = 0; i < countof(vk_sun_kept); ++i)
@@ -13915,6 +14180,7 @@ static qboolean VKBE_SunKeptDraw(struct vk_sun_kept *k, VkCommandBuffer cmd, con
 	VectorCopy(origin, k->anchor);
 	k->time = realtime;
 	k->count = count;
+	VKBE_SourceSunWorldMark(k->marks, k->selected, count);
 	return true;
 }
 
@@ -14036,7 +14302,10 @@ static qboolean VKBE_RecordSourceSun(batch_t **worldbatches, batch_t *props, bat
 	int i, worlddraws = 0, maskdraws = 0, propdraws = 0, cards = 0, recovered = 0, moverdraws = 0, cells = 0;
 	unsigned int culled = 0, brief = 0, clipped = 0;
 	batch_t *visible[1024], *cutouts[128];
-	struct vk_sun_walk solid, maskedworld;
+	struct vk_sun_walk solid, maskedworld, solidmasked, solidprops = {.tail = props}, maskedprops = {.tail = props}, blendprops = {.tail = blends};
+	static batch_t *casterspace[6][2048];	//FTESurf Patch 2940
+	const qboolean reuse = (vk_source_sun_reuse.ival & 4) && !debug;
+	unsigned int casting;
 	static double nextlog;
 	unsigned int keptuse = 0, keptredraws = 0;	// FTESurf Patch 2502
 	static unsigned int keptlog;
@@ -14279,6 +14548,21 @@ static qboolean VKBE_RecordSourceSun(batch_t **worldbatches, batch_t *props, bat
 		if (!solid.ptr)
 			solid = VKBE_SourceSunVisible(world, visible, countof(visible));
 		maskedworld = VKBE_SourceSunVisible(world_cutouts, cutouts, countof(cutouts));
+		solidmasked = solid;
+		if (reuse)
+		{
+			solidmasked = VKBE_SourceSunCasters(solid, false, true, casterspace[0], countof(casterspace[0]));
+			maskedworld = VKBE_SourceSunCasters(maskedworld, false, true, casterspace[1], countof(casterspace[1]));
+			solid = VKBE_SourceSunCasters(solid, false, false, casterspace[2], countof(casterspace[2]));
+		}
+	}
+	casting = noffscreen;
+	if (reuse && prop_shadows)
+	{
+		solidprops = VKBE_SourceSunCasters(solidprops, true, false, casterspace[3], countof(casterspace[3]));
+		maskedprops = VKBE_SourceSunCasters(maskedprops, true, true, casterspace[4], countof(casterspace[4]));
+		blendprops = VKBE_SourceSunCasters(blendprops, true, true, casterspace[5], countof(casterspace[5]));
+		casting = VKBE_SourceSunCastingCards(offscreen, noffscreen);
 	}
 
 	for (i = 0; i < R_SUN_MAX_CASCADES; ++i)
@@ -14310,6 +14594,8 @@ static qboolean VKBE_RecordSourceSun(batch_t **worldbatches, batch_t *props, bat
 		{
 			const struct vk_sun_world_chunk *selected[VK_SUN_WORLD_MAX_DRAWS], **sel = selected;
 			unsigned int saved = shaderstate.modepermutation;
+			static unsigned int cellmarks[VK_SUN_WORLD_MAX_FACES / 32];	//FTESurf Patch 2940
+			const unsigned int *marks = NULL;
 			qboolean complete = false;
 			int masked;
 			// Clamp only world depth in this orthographic atlas. This is part of
@@ -14322,6 +14608,8 @@ static qboolean VKBE_RecordSourceSun(batch_t **worldbatches, batch_t *props, bat
 				sel = vk_sun_kept[i].selected;
 				worldchunks[i] = vk_sun_kept[i].count;
 				complete = true;
+				if (reuse)
+					marks = vk_sun_kept[i].marks;
 			}
 			else if ((!i || allcells) && worldmode && !shaderstate.forcebeflags &&
 					VKBE_SourceSunWorldDepthShader(shaderstate.depthonly) && VKBE_PrepareSourceSunWorld(cl.worldmodel))
@@ -14333,6 +14621,11 @@ static qboolean VKBE_RecordSourceSun(batch_t **worldbatches, batch_t *props, bat
 					chunkdraws[i] = VKBE_DrawSourceSunWorld(selected, worldchunks[i],
 						allcells && vk_source_sun_batch.ival && shaderstate.depthonly->prog->stockvkprogram &&
 						VKBE_SourceSunCanStream(chunkindices[i]), &complete);
+				if (reuse && complete)
+				{
+					VKBE_SourceSunWorldMark(cellmarks, selected, worldchunks[i]);
+					marks = cellmarks;
+				}
 			}
 			// A blocker that could not be drawn yet (texture still loading) leaves
 			// the cell no more trustworthy than a budget failure.
@@ -14340,10 +14633,10 @@ static qboolean VKBE_RecordSourceSun(batch_t **worldbatches, batch_t *props, bat
 				incomplete |= 1u << i;
 			wd = chunkdraws[i] + !!(keptuse & (1u << i));
 			if (!complete || allcells)
-				wd += VKBE_SourceSunDrawCasters(solid, false, sel, complete ? worldchunks[i] : 0,
+				wd += VKBE_SourceSunDrawCasters(solid, false, sel, complete ? worldchunks[i] : 0, marks,
 					origin, axes, radius, &culled, &brief, &clipped);
 			// Resident chunks cover opaque surfaces only; add visible authored cutouts too.
-			masked = VKBE_SourceSunDrawMasked(solid, false);
+			masked = VKBE_SourceSunDrawMasked(solidmasked, false);
 			masked += VKBE_SourceSunDrawMasked(maskedworld, false);
 			wd += masked;
 			maskdraws += masked;
@@ -14358,16 +14651,16 @@ static qboolean VKBE_RecordSourceSun(batch_t **worldbatches, batch_t *props, bat
 			// up-sun than the cascade's depth range is clipped away.
 			if (vk.depthclamp)
 				shaderstate.modepermutation |= PERMUTATION_SUN_DEPTH_CLAMP;
-			pd = VKBE_SourceSunDrawCasters((struct vk_sun_walk){.tail = props}, true, NULL, 0, origin, axes, radius, &culled, &brief, &clipped);
+			pd = VKBE_SourceSunDrawCasters(solidprops, true, NULL, 0, NULL, origin, axes, radius, &culled, &brief, &clipped);
 			// Branches on an opaque-sorted tree are alpha-tested, unlike
 			// translucent tree cards. Neither can cast a solid rectangle.
 			vk_sun_cellcull.radius = radius;
 			vk_sun_cellcull.cellfirst = cellfirst;
-			masked = VKBE_SourceSunDrawMasked((struct vk_sun_walk){.tail = props}, true);
-			masked += VKBE_SourceSunDrawMasked((struct vk_sun_walk){.tail = blends}, true);
+			masked = VKBE_SourceSunDrawMasked(maskedprops, true);
+			masked += VKBE_SourceSunDrawMasked(blendprops, true);
 			cards += masked;
 			pd += masked;
-			masked = VKBE_SourceSunDrawCards(offscreen, noffscreen, origin, axes, radius, &culled, &brief, &clipped);
+			masked = VKBE_SourceSunDrawCards(offscreen, casting, reuse, origin, axes, radius, &culled, &brief, &clipped);
 			pd += masked;
 			recovered += masked;
 			masked = VKBE_SourceSunDrawMovers(movers, nmovers, origin, axes, radius);
@@ -14851,6 +15144,7 @@ void VKBE_VBO_Destroy(vboarray_t *vearray, void *mem)
 
 #ifdef RTLIGHTS
 	VKBE_ForgetSunProp(vearray->vk.buff);
+	vk_sun_poses_world = NULL;	//FTESurf Patch 2940: maybe a body's model, and another could take its place
 #endif
 	fence = VK_AtFrameEnd(VKBE_DoneBufferStaging, NULL, sizeof(*fence));
 	fence->buf = vearray->vk.buff;

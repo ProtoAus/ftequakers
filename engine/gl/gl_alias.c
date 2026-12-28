@@ -2775,12 +2775,19 @@ extern cvar_t vk_gpu_skinning;	//FTESurf Patch 2487
 static qboolean R_GAlias_ShaderSkeletal(const shader_t *s)
 {
 	int p;
+	extern cvar_t r_gpuskin_unlit;	//FTESurf Patch 2941
 #ifdef VKQUAKE
 	if (qrenderer == QR_VULKAN && !vk_gpu_skinning.ival)
 		return false;	// pose on the CPU, as Vulkan did before P2487
 #endif
 	if (s->remapto)
 		s = s->remapto;
+	if (!r_gpuskin_unlit.ival)
+	{
+		const program_t *u = s->prog ? s->prog : s->numpasses ? s->passes[0].prog : NULL;
+		if (u && u->name && !strncmp(u->name, "vmt/unlit", 9) && (!u->name[9] || u->name[9] == '#'))
+			return false;
+	}
 	if (s->prog)
 		return !!(s->prog->supportedpermutations & PERMUTATION_SKELETAL);
 	if (!s->numpasses)

@@ -26,7 +26,18 @@ FIXTURE = r'''
 #include "com_mesh.h"
 #include <assert.h>
 int rquant[RQUANT_MAX];
-static struct { batch_t *curbatch; } shaderstate;
+static struct { batch_t *curbatch; shader_t *depthonly; } shaderstate;
+client_state_t cl;
+cvar_t vk_gpu_skinning, vk_source_sun_reuse;	// P2940: off in the tests of old
+#define VK_MAX_GPU_BONES 256
+static const VkDescriptorBufferInfo *vk_bonessent;
+static qboolean cardposes = true;
+static qboolean VKBE_ShaderPoses(const shader_t *s) { return s == shaderstate.depthonly && cardposes; }
+static VkDeviceSize VKBE_UniformSpan(size_t size) { return size; }
+#undef BZ_Malloc
+#define BZ_Malloc malloc
+#undef BZ_Free
+#define BZ_Free free
 refdef_t r_refdef;
 cvar_t r_drawentities = {.ival = 1}, vk_source_sun_animated = {.ival = 1};
 static cvar_t own = {.ival = 1}, casters = {.ival = 2};
@@ -132,6 +143,7 @@ static void *VKBE_AllocateStreamingSpace(enum dynbuf_e type, size_t size, VkBuff
 }
 static struct { entity_t *e; int surf; shader_t *sh; texnums_t *skin; vbo_t *vbo; mesh_t *mesh; } sub[64];
 static int nsub;
+static const float *bonesat;	// P2940: the bones the last draw was given
 static unsigned int viewflip;	// the cull state the caller had; casters draw flipped from it (GL's fake-sun casters)
 void VKBE_SubmitBatch(batch_t *b)
 {
@@ -143,7 +155,8 @@ void VKBE_SubmitBatch(batch_t *b)
 	// A streamed pose keeps only its own uploaded arrays; a resident frame draws from its copied vbo.
 	assert(b->vbo->coord.vk.buff == (VkBuffer)(uintptr_t)0x11 || (b->mesh[0]->xyz_array != scratchxyz &&
 		b->mesh[0]->st_array != scratchst && b->mesh[0]->indexes != scratchidx));
-	assert(!b->mesh[0]->xyz2_array && !b->mesh[0]->numbones);
+	assert(!b->mesh[0]->xyz2_array && !b->mesh[0]->numbones == !vk_bonessent && !b->vbo->bones == !vk_bonessent);
+	bonesat = vk_bonessent ? (const float *)(pool + vk_bonessent->offset) : NULL;
 	sub[nsub].e = b->ent; sub[nsub].surf = b->user.alias.surfrefs[0]; sub[nsub].sh = b->shader; sub[nsub].skin = b->skin;
 	sub[nsub].vbo = b->vbo; sub[nsub].mesh = b->mesh[0];
 	++nsub;
@@ -153,6 +166,24 @@ void VKBE_SubmitBatch(batch_t *b)
 '''
 
 TESTS = r'''
+// P2940: the pose of a body's skeleton alone. Bones move along x by what the skeleton says.
+static int posed;
+static float bodybones[4 * 12];
+qboolean Alias_GAliasBuildMesh(mesh_t *m, vbo_t **vbop, galiasinfo_t *inf, int surfnum, entity_t *e, qboolean usebones)
+{
+	int i;
+	(void)surfnum;
+	assert(usebones && inf->numbones == 4);
+	++posed;
+	*vbop = NULL;
+	memset(m, 0, sizeof(*m));
+	m->numvertexes = inf->numverts; m->xyz_array = inf->ofs_skel_xyz; m->indexes = inf->ofs_indexes; m->numindexes = inf->numindexes;
+	m->st_array = inf->ofs_st_array; m->numbones = 4; m->bones = bodybones; m->bonenums = inf->ofs_skel_idx; m->boneweights = inf->ofs_skel_weight;
+	memset(bodybones, 0, sizeof(bodybones));
+	for (i = 0; i < 4; ++i)
+		bodybones[12 * i + 0] = bodybones[12 * i + 5] = bodybones[12 * i + 10] = 1, bodybones[12 * i + 3] = e->framestate.bonestate[12 * i + 3];
+	return true;
+}
 static shader_t solid, masked, blended, noshadow;
 static galiasinfo_t quake1, src_static, src_skinned, iqm1, mask1;
 static model_t quake, source, iqm, maskmodel, flame;
@@ -331,6 +362,62 @@ int main(void)
 	d = VKBE_SourceSunDrawMovers(out, n, origin, axes, 64);
 	assert(builds == 5 && d == 4);	// one pose a frame; refusals are remembered for the frame too
 	puts("PASS: frame blend uploaded blended, resident frame copied, GPU bones posed once, failed builds refused for the frame");
+	{	// P2940: worked out when the skeleton changes, sent once a frame, drawn in every cell; the same corners either way
+		static float skeleton[48], other[48];
+		static vecV_t xyz[3] = {{1, 0, 0}, {2, 0, 0}, {3, 0, 0}};
+		static vec2_t st[3];
+		static index_t idx[3] = {0, 1, 2};
+		static bone_vec4_t nums[3] = {{0, 0, 0, 0}, {1, 2, 0, 0}, {3, 0, 0, 0}};
+		static vec4_t weights[3] = {{1, 0, 0, 0}, {0.5f, 0.5f, 0, 0}, {1, 0, 0, 0}};
+		static shader_t depth;
+		static model_t world, world2;
+		galiasinfo_t *body = &quake1;
+		int card, i, frame;
+		shaderstate.depthonly = &depth;
+		cl.worldmodel = &world;
+		body->numbones = 4; body->numverts = 3; body->ofs_skel_xyz = xyz; body->ofs_skel_idx = nums; body->ofs_skel_weight = weights;
+		body->ofs_st_array = st; body->ofs_indexes = idx;
+		body->vboindicies.vk.buff = (VkBuffer)(uintptr_t)0x21; body->vbotexcoords.vk.buff = (VkBuffer)(uintptr_t)0x22;
+		body->vbo_skel_verts.vk.buff = (VkBuffer)(uintptr_t)0x23; body->vbo_skel_bonenum.vk.buff = (VkBuffer)(uintptr_t)0x24; body->vbo_skel_bweight.vk.buff = (VkBuffer)(uintptr_t)0x25;
+		cl_numvisedicts = 1; lerped = resident = boned = broken = NULL;
+		ents[0].framestate.bonestate = skeleton; ents[0].framestate.bonecount = 4; ents[0].framestate.skeltype = SKEL_ABSOLUTE;
+		vk_source_sun_reuse.ival = 2; vk_gpu_skinning.ival = 1;
+		for (card = 1; card >= 0; --card)
+		{
+			cardposes = card;	// 0: a depth shader without bones
+			for (i = 0; i < 4; ++i) skeleton[12 * i + 3] = 100 * (i + 1);
+			posed = builds = 0;
+			for (frame = 0; frame < 5; ++frame)
+			{
+				if (frame == 2) skeleton[12 * 3 + 3] = 1000;	// the skeleton moves
+				if (frame == 3) ents[0].framestate.bonestate = memcpy(other, skeleton, sizeof(other));	// another's bones, in another place
+				if (frame == 4) cl.worldmodel = &world2;	// another map
+				poolused = 0; memset(uploads, 0, sizeof(uploads));
+				assert(VKBE_SourceSunMovers(out, 32, 4096) == 1);
+				for (i = 0; i < 4; ++i)
+				{
+					nsub = 0;
+					assert(VKBE_SourceSunDrawMovers(out, 1, origin, axes, 64) == 1 && sub[0].vbo == &out[0].vbo && !vk_bonessent);
+					if (card)
+						assert(bonesat && bonesat[3] == 100 && bonesat[12 * 3 + 3] == (frame < 2 ? 400 : 1000) && sub[0].mesh->numbones == 4 &&
+							sub[0].vbo->coord.vk.buff == (VkBuffer)(uintptr_t)0x23);
+					else
+						assert(!bonesat && sub[0].mesh->xyz_array[0][0] == 101 && fabsf(sub[0].mesh->xyz_array[1][0] - 252) < 1e-4f &&
+							sub[0].mesh->xyz_array[2][0] == (frame < 2 ? 403 : 1003));
+				}
+				assert(uploads[card ? DB_UBO : DB_VBO] == 1 && !uploads[card ? DB_VBO : DB_UBO] && !uploads[DB_EBO]);
+				assert(posed == (frame < 2 ? 1 : frame) && !builds);
+			}
+			ents[0].framestate.bonestate = skeleton;
+			cl.worldmodel = &world;
+			VKBE_ForgetSunPoses();
+		}
+		body->nummorphs = 1; posed = builds = 0; nsub = 0;	// what it cannot do goes the old way
+		assert(VKBE_SourceSunMovers(out, 32, 4096) == 1);
+		assert(VKBE_SourceSunDrawMovers(out, 1, origin, axes, 64) == 1 && builds == 1 && !posed);
+		body->nummorphs = 0;
+		puts("PASS: a skeleton's pose kept until it changes, by the card and by the processor, sent once a frame; another map forgets it");
+	}
 	return 0;
 }
 '''

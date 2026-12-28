@@ -642,6 +642,7 @@ reeval:
 		{
 			if (PR_ExecRunWarning (&progfuncs->funcs, st-pr_statements, "OP_ADDRESS references invalid entity in %s\n", PR_StringToNative(&progfuncs->funcs, prinst.pr_xfunction->s_name)))
 				return prinst.pr_xstatement;
+			OPC->_int = ~0;	//FTESurf Patch 2936: as below, never whatever the slot last held
 			break;
 		}
 		ed = PROG_TO_EDICT_PB(progfuncs, OPA->edict);

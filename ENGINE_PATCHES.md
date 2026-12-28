@@ -32,6 +32,46 @@
 
 **Verified.** RTX 2080 SUPER, 1920x1200, 4x, old and new in turn, P2946 to P2949 together: surf_whiteout 0.95 to 0.86 ms a frame, surf_boreas_css 1.12 to 1.07, surf_olivia 1.52 to 1.46, surf_rookie the same; card time 10 to 15% less on all four. Pictures differ by one step of 255. As many pipelines are built as before, none in play. With HDR light (2): surf_garden 1.33 to 1.15, surf_mesa 0.92 to 0.82, bhop_canals nothing, and one view of bhop_canals is a tenth brighter. Not run on AMD, Intel or Windows.
 
+## Patch 2942 — Curved glass and water share a screen copy (engine r_blendtree.h)
+
+**Problem.** Since P2856 a pane of bending glass or water takes a fresh copy of the screen when something behind it was drawn since the last one. Only flat panes knew how much of the screen they cover: each part of a curved sheet (displacements) copied all of it, and the parts of one waterfall counted as behind each other. surf_rookie copied the screen seven times a frame and ran about 45% slower than 0.2.15.
+
+**Change.** A part that is not flat has the rectangle round its corners, with the same off-screen test as a flat one, and parts of one material that meet edge to edge are one sheet with one copy. `r_blendtree_sheets` 0: as before.
+
+**Verified.** surf_rookie: 7 copies to 1, a walk 1.31 to 0.72 ms on OpenGL and 1.40 to 0.80 ms on Vulkan. Pictures with the switch on and off, both renderers, 14 maps at the spawn and 32 close views on 16 maps: alike but for the seams of surf_rookie's waterfall.
+
+## Patch 2941 — The graphics card moves eyes and mouths too (engine gl_alias.c; `unlit` shaders of both renderers)
+
+**Problem.** The unlit parts of models (eyes, mouths, visors) had no skeletal path in their shader, so the processor posed them, for the picture and again for every layer of the shadow maps.
+
+**Change.** `vmt/unlit` takes bones on OpenGL and Vulkan. `r_gpuskin_unlit` 0: the processor does it, as before.
+
+**Verified.** Near people: up to 16% less frame time on Vulkan and 34% on OpenGL. Pictures alike.
+
+## Patch 2940 — Live sun shadows on Vulkan stop working out the same things (engine vk_backend.c, vk_source_sun_world.h, vk_sun_prop_bounds.h)
+
+**Problem.** For every cell of the sun's shadow maps the engine looked up each program's variant by name, posed bodies on the processor, and searched the selected surfaces for every batch in view.
+
+**Change.** What a program's name says is read once and kept with it, a body's bones go to the card once a frame for all cells, the casters of a view are listed once, and a cell's surfaces are one bit a batch. `vk_source_sun_reuse` adds up 1, 2 and 4 for these; 0: as before.
+
+**Verified.** With P2936 and P2937, bhop_canals went from 2.33 to 1.52 ms (median) on Vulkan. Shadow pictures alike. Four of the sun tests were extended and pass.
+
+## Patch 2937 — Your body moves 100 times a second while it casts a shadow (client QC)
+
+**Problem.** `cl_body_rate` limits how often your own body is posed, but was ignored under live shadows: there it was posed every frame.
+
+**Change.** `cl_body_shadowrate` (100) is the limit while it casts a shadow. 0: every frame, as before.
+
+**Verified.** About 20% less frame time on bhop_canals and 3 to 8% elsewhere.
+
+## Patch 2936 — The client's game code runs as machine code on 64-bit PCs (engine pr_jit64.c, pr_exec.c)
+
+**Problem.** The QuakeC interpreter was a fifth of a frame and more on light maps, spread over all of it. The engine's old compiler makes 32-bit x86 code only.
+
+**Change.** `pr_jit64.c` compiles a function of csprogs when it is first called. The interpreter stays the reference: anything not handled and every failed check leaves the machine code at that statement and the interpreter repeats it, so errors and warnings are its own. Calls never nest on the C stack. Server and menu code are interpreted as before. `pr_csqc_jit` 0 turns it off, at once. `OP_ADDRESS` on an invalid entity now gives ~0 in the interpreter too, not what the slot last held.
+
+**Verified.** 5 to 22% less frame time on Vulkan. Random programs run both ways, on Linux and on Windows code under Wine: no difference in results. Recorded runs replay with identical movement on every map that could be compared. GCC 10, the Windows client and the engine tests build and pass. Not run on a real Windows PC. It adds about 35 ms to a map load.
+
 ## Patch 2935 — Ray traced shadows build the map once (engine vk_backend.c, rq_rtlight)
 
 **Problem.** `r_shadow_raytrace` (off by default) built the whole map's ray tracing structure again every frame, in the screen's command buffer, which is submitted after the scene that asks it, and the barrier behind it did not name the fragment shader. Its built-in shader was also older than its source.

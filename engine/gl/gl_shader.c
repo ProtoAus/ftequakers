@@ -3244,9 +3244,12 @@ void Shader_UnloadProg(program_t *prog)
 
 	Z_Free(prog);
 }
+unsigned int shader_genericepoch = 1;	//FTESurf Patch 2940
 static void Shader_FlushGenerics(void)
 {
 	sgeneric_t *g;
+	if (!++shader_genericepoch)
+		shader_genericepoch = 1;
 	while (sgenerics)
 	{
 		g = sgenerics;

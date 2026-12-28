@@ -122,8 +122,9 @@ void VK_RegisterVulkanCvars(void)
 		Cvar_Register(&vk_source_world_warm_late, VKRENDEREROPTIONS);	//FTESurf Patch 2479
 		Cvar_Register(&vk_late_pipelines, VKRENDEREROPTIONS);	//FTESurf Patch 2815
 		{
-			extern cvar_t vk_gpu_skinning, vk_source_sun_kept;
+			extern cvar_t vk_gpu_skinning, vk_source_sun_kept, vk_source_sun_reuse;
 			Cvar_Register(&vk_source_sun_kept, VKRENDEREROPTIONS);	//FTESurf Patch 2502
+			Cvar_Register(&vk_source_sun_reuse, VKRENDEREROPTIONS);	//FTESurf Patch 2940
 			extern void VKBE_SkinStats_f(void);
 			Cvar_Register(&vk_gpu_skinning, VKRENDEREROPTIONS);	//FTESurf Patch 2487
 			Cmd_AddCommandD("vk_skinstats", VKBE_SkinStats_f, "Vulkan skeletal draws posed on the GPU and on the CPU since the last call.");

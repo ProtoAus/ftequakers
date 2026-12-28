@@ -204,6 +204,7 @@ what a frame is actually spending its time on.
 */
 cvar_t r_drawentities						= CVARFD  ("r_drawentities", "1", 0, "Controls whether to draw entities or not.\n0: Draw no entities.\n1: Draw everything as normal.\n2: Draw everything but bmodels.\n3: Draw bmodels only.");
 cvar_t r_max_gpu_bones						= CVARD  ("r_max_gpu_bones", "", "Specifies the maximum number of bones that can be handled on the GPU. If empty, will guess.");
+cvar_t r_gpuskin_unlit						= CVARD  ("r_gpuskin_unlit", "1", "The graphics card also moves the unlit parts of models (eyes, mouths, visors) with their bones. 0: the processor does, in the picture and again in every layer of the shadow maps.");	//FTESurf Patch 2941
 cvar_t r_drawflat							= CVARAF ("r_drawflat", "0", "gl_textureless",
 													CVAR_ARCHIVE | CVAR_SEMICHEAT | CVAR_RENDERERCALLBACK | CVAR_SHADERSYSTEM);
 //FTESurf Patch 2329: no longer CVAR_SEMICHEAT (P2297's rule for purely visual views) nor archived (a debug view that
@@ -2192,6 +2193,7 @@ void Renderer_Init(void)
 	Cvar_Register (&r_snowcover, GRAPHICALNICETIES);	//FTESurf Patch 2287
 	Cvar_Register (&r_snowcover_slope, GRAPHICALNICETIES);
 	Cvar_Register (&r_max_gpu_bones, GRAPHICALNICETIES);
+	Cvar_Register (&r_gpuskin_unlit, GRAPHICALNICETIES);
 	Cvar_Register (&r_drawflat, GRAPHICALNICETIES);
 	Cvar_Register (&r_lightmap, GRAPHICALNICETIES);
 	Cvar_Register (&r_menutint, GRAPHICALNICETIES);

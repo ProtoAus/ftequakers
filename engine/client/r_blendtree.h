@@ -39,6 +39,7 @@ static cvar_t r_blendtree = CVARFD("r_blendtree", "1", CVAR_ARCHIVE, "Draws glas
 static cvar_t r_blendtree_merge = CVARD("r_blendtree_merge", "1", "Debug: r_blendtree joins draws of one material when nothing between them overlaps. 0 off, 1 glass and moving things, 2 everything.");
 static cvar_t r_blendtree_copies = CVARFD("r_blendtree_copies", "12", CVAR_ARCHIVE, "How many panes of bending glass a view may show other glass behind them, the largest on screen first. The rest bend what the pane before them saw. Each costs a little of the graphics card. 0: all.");
 static cvar_t r_blendtree_models = CVARD("r_blendtree_models", "1", "Debug: r_blendtree knows how much of the screen a see-through model covers, so glass before and behind it copies only that part. 0: all of the screen.");
+static cvar_t r_blendtree_sheets = CVARD("r_blendtree_sheets", "1", "Debug: r_blendtree knows how much of the screen glass and water that are not flat cover, and parts of one sheet share a screen copy. 0: each takes one of the whole screen.");
 static cvar_t r_blendtree_check = CVARD("r_blendtree_check", "0", "Debug: r_blendtree looks at every pair of flat see-through things that overlap on screen and counts those drawn in the wrong order (r_blendtree_info), except moving ones among themselves. Slow.");
 static cvar_t r_blendtree_things = CVARD("r_blendtree_things", "1", "Debug: r_blendtree also places moving things (models, zones, trails). 0 draws them after the map's see-through faces.");
 
@@ -68,6 +69,7 @@ typedef struct
 	vec3_t	mid;		//a sphere round it
 	float	radius;
 	qboolean whole;	//not flat: see btpoly_t
+	int		sheet;	//glass that is not flat and shares edges with more of its material: all of it has one number. 0: none
 	qboolean away;	//it faces the back of its node's plane
 } btpiece_t;
 typedef struct
@@ -733,6 +735,69 @@ static int BT_MapOrder(const void *a, const void *b)
 		return (!t || (s && s < t)) ? -1 : 1;
 	return i - j;
 }
+/*FTESurf Patch 2942: the parts of a curved sheet of glass (a waterfall's displacements) that meet edge to edge. They are
+  sorted by their centres, so no order of theirs is right from everywhere, and each took a screen copy to bend the last.*/
+static qboolean BT_Meet(const btpiece_t *a, const btpiece_t *b)
+{	//two corners in the same places
+	const btpiece_t *p[2] = {a, b};
+	vec3_t mins[2], maxs[2], met = {0};
+	int i, j, k, n[2], found = 0;
+	const vec3_t *edge[2][64];
+	for (i = 0; i < 2; i++)
+	{
+		ClearBounds(mins[i], maxs[i]);
+		for (j = 0; j < p[i]->mesh->numvertexes; j++)
+			AddPointToBounds(p[i]->world[j], mins[i], maxs[i]);
+	}
+	for (i = 0; i < 2; i++)
+		for (j = 0, n[i] = 0; j < p[i]->mesh->numvertexes && n[i] < 64; j++)
+		{
+			for (k = 0; k < 3; k++)
+				if (p[i]->world[j][k] < mins[!i][k] - 0.1f || p[i]->world[j][k] > maxs[!i][k] + 0.1f)
+					break;
+			if (k == 3)
+				edge[i][n[i]++] = (const vec3_t*)&p[i]->world[j];
+		}
+	for (i = 0; i < n[0]; i++)
+		for (j = 0; j < n[1]; j++)
+			if (fabs((*edge[0][i])[0] - (*edge[1][j])[0]) < 0.1f && fabs((*edge[0][i])[1] - (*edge[1][j])[1]) < 0.1f && fabs((*edge[0][i])[2] - (*edge[1][j])[2]) < 0.1f)
+			{
+				if (found && (fabs((*edge[0][i])[0] - met[0]) > 0.2f || fabs((*edge[0][i])[1] - met[1]) > 0.2f || fabs((*edge[0][i])[2] - met[2]) > 0.2f))
+					return true;
+				if (!found)
+					VectorCopy(*edge[0][i], met);
+				found = 1;
+			}
+	return false;
+}
+static void BT_Sheets(void)
+{
+	int *glass = BZ_Malloc(sizeof(*glass) * (bt.numpieces + 1)), n = 0, i, j, k, from, to;
+	vec3_t d;
+	float r;
+	for (i = 0; i < bt.numpieces; i++)
+		if (bt.pieces[i].whole && BT_ScreenShader(bt.sources[bt.pieces[i].source].batch->shader) > 0)
+			glass[n++] = i;
+	for (i = 0; i < n && n <= 2048; i++)
+		for (j = 0; j < i; j++)
+		{
+			btpiece_t *a = &bt.pieces[glass[i]], *b = &bt.pieces[glass[j]];
+			if ((a->sheet && a->sheet == b->sheet) || bt.sources[a->source].batch->shader != bt.sources[b->source].batch->shader)
+				continue;
+			VectorSubtract(a->mid, b->mid, d);
+			r = a->radius + b->radius + 1;
+			if (DotProduct(d, d) > r*r || !BT_Meet(a, b))
+				continue;
+			to = b->sheet ? b->sheet : a->sheet ? a->sheet : glass[j]+1;
+			from = (a->sheet && a->sheet != to) ? a->sheet : 0;
+			a->sheet = b->sheet = to;
+			for (k = 0; from && k < n; k++)
+				if (bt.pieces[glass[k]].sheet == from)
+					bt.pieces[glass[k]].sheet = to;
+		}
+	BZ_Free(glass);
+}
+
 static void BT_Rebuild(model_t *m, const btcount_t *count)
 {
 	btbuild_t c;
@@ -815,6 +880,7 @@ static void BT_Rebuild(model_t *m, const btcount_t *count)
 			f->numpieces++;
 			src->tree.maxmeshes++;
 		}
+		BT_Sheets();
 		for (i = 0, k = 0; i < bt.numfaces; i++)
 		{
 			bt.faces[i].firstpiece = k;
@@ -1151,6 +1217,54 @@ static qboolean BT_ModelShape(btview_t *v, const batch_t *b, btshape_t *s)
 	BT_ShapeBox(s);
 	return true;
 }
+static void BT_RectShape(btview_t *v, const vec2_t lo, const vec2_t hi, btshape_t *s)
+{	//off screen: no corners
+	int i;
+	if (lo[0] > v->w || lo[1] > v->h || hi[0] < -v->w || hi[1] < -v->h)
+		return;
+	s->n = 4;
+	s->p = BT_Alloc(v, sizeof(vec2_t) * 4);
+	for (i = 0; i < 4; i++)
+	{
+		s->p[i][0] = (i == 1 || i == 2) ? hi[0] : lo[0];
+		s->p[i][1] = (i >= 2) ? hi[1] : lo[1];
+	}
+	BT_ShapeBox(s);
+}
+//FTESurf Patch 2942: a face that is not flat, the rectangle round its corners. surf_rookie's waterfall is seven of them
+static void BT_WholeShape(btview_t *v, const btpiece_t *piece, btshape_t *s)
+{
+	const float *t = v->mvp;
+	const vec3_t *c = (const vec3_t*)piece->world;
+	vec2_t lo = {FLT_MAX, FLT_MAX}, hi = {-FLT_MAX, -FLT_MAX};
+	float w, x, y, e;
+	unsigned int out = ~0u;
+	qboolean behind = false;
+	int i;
+	for (i = 0; i < piece->mesh->numvertexes; i++, c++)
+	{
+		x = t[0]*(*c)[0] + t[4]*(*c)[1] + t[8]*(*c)[2] + t[12];
+		y = t[1]*(*c)[0] + t[5]*(*c)[1] + t[9]*(*c)[2] + t[13];
+		w = t[3]*(*c)[0] + t[7]*(*c)[1] + t[11]*(*c)[2] + t[15];
+		e = w*1.001f + 0.01f;	//BT_Shape's
+		out &= (x < -e) | (x > e)<<1 | (y < -e)<<2 | (y > e)<<3 | (w < 0.01f)<<4;
+		if (!(w >= 1))
+		{
+			behind = true;
+			continue;
+		}
+		x = x / w * v->w;
+		y = y / w * v->h;
+		lo[0] = min(lo[0], x), hi[0] = max(hi[0], x);
+		lo[1] = min(lo[1], y), hi[1] = max(hi[1], y);
+	}
+	if (out)
+		return;	//all of it past one side of the screen, or behind the eye
+	if (behind)
+		s->all = true;	//it reaches the eye
+	else
+		BT_RectShape(v, lo, hi, s);
+}
 static const btshape_t *BT_MemberShape(btview_t *v, btmember_t *m)
 {
 	const btsoup_t *s;
@@ -1165,8 +1279,10 @@ static const btshape_t *BT_MemberShape(btview_t *v, btmember_t *m)
 	m->shape->all = false;
 	if (m->piece)
 	{
-		if (m->from->shader->remapto->numdeforms || m->piece->whole)
+		if (m->from->shader->remapto->numdeforms || (m->piece->whole && !r_blendtree_sheets.ival))
 			m->shape->all = true;
+		else if (m->piece->whole)
+			BT_WholeShape(v, m->piece, m->shape);
 		else
 			BT_Shape(v, v->mvp, (const vec3_t*)m->piece->world, m->piece->mesh->numvertexes, m->shape);
 		return m->shape;
@@ -1209,16 +1325,7 @@ static const btshape_t *BT_MemberShape(btview_t *v, btmember_t *m)
 			hi[j] = max(hi[j], c[j]);
 		}
 	}
-	if (lo[0] > v->w || lo[1] > v->h || hi[0] < -v->w || hi[1] < -v->h)
-		return m->shape;
-	m->shape->n = 4;
-	m->shape->p = BT_Alloc(v, sizeof(vec2_t) * 4);
-	for (i = 0; i < 4; i++)
-	{
-		m->shape->p[i][0] = (i == 1 || i == 2) ? hi[0] : lo[0];
-		m->shape->p[i][1] = (i >= 2) ? hi[1] : lo[1];
-	}
-	BT_ShapeBox(m->shape);
+	BT_RectShape(v, lo, hi, m->shape);
 	return m->shape;
 }
 static void BT_GroupGrow(btview_t *v, btgroup_t *g, btmember_t *m)
@@ -1313,6 +1420,8 @@ static qboolean BT_Overlaps(btview_t *v, btgroup_t *g, btmember_t *list)
 		{
 			if (BT_RectsApart(b->rough, a->rough))
 				continue;
+			if (a->piece && b->piece && a->piece->sheet && a->piece->sheet == b->piece->sheet && r_blendtree_sheets.ival)
+				continue;	//one sheet of glass does not bend what it shows of itself
 			sa = BT_MemberShape(v, a);
 			sb = BT_MemberShape(v, b);
 			if (sa->all || sb->all)
@@ -2552,6 +2661,7 @@ static void BT_Register(void)
 	Cvar_Register(&r_blendtree_merge, "Graphical Nicaties");
 	Cvar_Register(&r_blendtree_copies, "Graphical Nicaties");
 	Cvar_Register(&r_blendtree_models, "Graphical Nicaties");
+	Cvar_Register(&r_blendtree_sheets, "Graphical Nicaties");
 	Cvar_Register(&r_blendtree_check, "Graphical Nicaties");
 	Cvar_Register(&r_blendtree_things, "Graphical Nicaties");
 	Cvar_Register(&r_skipinvisible, "Graphical Nicaties");

@@ -1,5 +1,6 @@
 !!ver 110
 !!permu FOG
+!!permu SKELETAL
 !!samps diffuse
 !!cvarf r_autoexposure_sky
 
@@ -51,13 +52,14 @@ varying vec4 vex_color;
 #endif
 
 #ifdef VERTEX_SHADER
+#include "sys/skeletal.h"
 void main ()
 {
 	tex_c = v_texcoord + e_time * vec2(SCROLL);
 #if defined(VERTEXCOL) || defined(VERTEXALPHA)
 	vex_color = v_colour;
 #endif
-	gl_Position = ftetransform();
+	gl_Position = skeletaltransform();	//FTESurf Patch 2941: eyes, mouths, visors: the unlit parts of a moving model
 }
 #endif
 
