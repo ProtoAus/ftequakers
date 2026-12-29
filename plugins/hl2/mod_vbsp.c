@@ -4345,14 +4345,14 @@ FTESurf Patch 250: THE DISPLACEMENT THE MAPPER TICKED "NO COLLISION" ON.
 
 Source overloads ddispinfo_t's minTess field.  vbsp writes
 
-	pDisp->minTess = pMapDisp->flags;
-	pDisp->minTess |= 0x80000000;			//utils/vbsp/disp_vbsp.cpp:326-327
+	the flags the mapper ticked into it, and marks the word as flags by
+	setting its top bit, 0x80000000			(utils/vbsp/disp_vbsp.cpp:326-327)
 
 and every reader tests the magic bit before believing the low bits:
 
-	if ( ( minTess & 0x80000000 ) != 0 )
-	{	// If the high bit is set, this represents FLAGS (SURF_NOPHYSICS_COLL, etc.)
-		int nFlags = minTess;			//public/builddisp.cpp:758-761
+	when it is up, the word holds the displacement's collision opt-outs;
+	when it is down, the tessellation number the field
+	is named after			(public/builddisp.cpp:758-761)
 
 so the field is a minimum tessellation only when the magic bit is CLEAR.  Every
 displacement in a 90-map sample of the library had it set, so in practice this
@@ -4361,10 +4361,10 @@ an older vbsp would otherwise read a tessellation level as a collision opt-out.
 
 WHY IT MATTERS.  The hull sweep that player movement runs is gated on it:
 
-	bool CDispCollTree::AABBTree_SweepAABB(...)
-	{
-		if ( CheckFlags( CCoreDispInfo::SURF_NOHULL_COLL ) )
-			return false;			//public/dispcoll_common.cpp:892-897
+	CDispCollTree::AABBTree_SweepAABB begins by looking for the no-hull
+	flag (SURF_NOHULL_COLL).  Where that is set the sweep answers "no hit"
+	at once, and not one triangle is
+	looked at			(public/dispcoll_common.cpp:892-897)
 
 and that gate is SEPARATE from the caller's contents mask.  Reading contents
 alone is not enough and is how this was missed: surf_demise's elly/animated_smoke
@@ -4377,7 +4377,7 @@ over 7 of the 28 maps that use displacements at all.  Every one of them has been
 an invisible wall here.
 
 Source's ray path adds a second gate these do not:
-	if ( !( m_nContents & MASK_OPAQUE ) ) return false;	//dispcoll_common.cpp:573,660
+	a ray goes straight through unless the contents overlap MASK_OPAQUE	(dispcoll_common.cpp:573,660)
 MASK_OPAQUE is SOLID|MOVEABLE|OPAQUE and excludes WINDOW, so a translucent
 displacement is invisible to bullets and line-of-sight as well.  Not implemented
 -- see the note at the BIH build for why FTE cannot express hull-vs-ray
@@ -6426,10 +6426,10 @@ is written by ConvertLinearToRGBA8888 (utils/vrad/lightmap.cpp:3583-3601) throug
 LinearToVertexLight (public/mathlib/mathlib.h:1410-1428), which is a lookup into
 the table built at mathlib/color_conversion.cpp:233-261:
 
-	f = pow(i/1024.0, 1.0/gamma);  lineartovertex[i] = f * overbrightFactor;
+	entry i is i/1024 to the power 1/gamma, times a factor for the overbright
 
-and VRAD initialises that with MathLib_Init(2.2f, 2.2f, 0.0f, 2.0f, ...) at
-utils/vrad/vrad.cpp:2356 -- gamma 2.2, overbright 2, so overbrightFactor 0.5.
+and VRAD picks gamma and overbright once, when it starts (MathLib_Init at
+utils/vrad/vrad.cpp:2356) -- gamma 2.2, overbright 2, so that factor is 0.5.
 The whole encode is therefore
 
 	byte = round(255 * min(1, 0.5 * pow(clamp(linear,0,4), 1/2.2)))
@@ -6612,9 +6612,9 @@ static qboolean VBSP_LoadPropBakedLight(model_t *mod, struct staticprop_s *sent,
 	p01 0.457 / p50 1.000 / p99 1.577, which is the RNM signature.
 
 	Gate on vertexsize and not on vertexflags, deliberately.  hardwareverts.h
-	defines no flag enum at all (0x2 vs 0x4 is undecoded here), and its own comment
-	on m_nVertexSize concedes the format is underspecified: "this won't be adequate,
-	need some concept of byte format i.e. rgbexp32 vs rgba8888".  The stride is the
+	defines no flag enum at all (0x2 vs 0x4 is undecoded here), and Valve's note at
+	m_nVertexSize owns up to the gap: two ways to pack a colour can be equally long,
+	so the length alone does not tell which one a file holds.  The stride is the
 	one field Valve documents as meaning what it says, and it is what the reader
 	actually needs.
 

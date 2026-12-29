@@ -205,8 +205,8 @@ struct pendingtextureinfo *Image_ReadVTFFile(unsigned int flags, const char *fna
 		/*
 		FTESurf Patch 239: the resource table starts at 80, not at 72.
 
-		Valve's VTFFileHeader_t ends `unsigned int numResources;` followed by
-		`unsigned char pad5[8];`, and this struct omitted the padding -- so
+		Valve's VTFFileHeader_t does not stop at the resource count: eight
+		unused bytes come after it, and this struct omitted the padding -- so
 		`filedata+sizeof(*vtf)` addressed the table eight bytes, i.e. exactly
 		one entry, early.  Every restable[i] then read entry i-1, and the loop
 		(i < numresources) fell one short of the last real entry.
@@ -798,7 +798,7 @@ struct pendingtextureinfo *Image_ReadVTFFile(unsigned int flags, const char *fna
 	// prefix (IF_HDRDECOMPRESS). Uploading the raw bytes treated the scale as alpha -> banded/
 	// dark. Decode to linear float (the engine repacks RGBA32F -> RGBA16F/byte on upload):
 	//   linear.rgb = (rgb/255) * (alpha/255) * 8.0
-	// as Valve's sky_hdr_compressed_rgbs shader (result.rgb = rgb*alpha; result *= InputScale=8).
+	// as Valve's sky_hdr_compressed_rgbs shader does: colour by alpha, then by a constant 8.
 	// $color tint is ignored (defaults to white).
 	//FTESurf Patch 1758: the rgb bytes are LINEAR, not sRGB -- the shader samples them with sRGB
 	// reads off (sky_hdr_dx9.cpp), and vtex chose each texel's scale so rgb*scale is the linear

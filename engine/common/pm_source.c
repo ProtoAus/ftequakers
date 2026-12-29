@@ -486,8 +486,8 @@ static int PMSrc_SlideFlagsOfTrace (const trace_t *tr)
 }
 
 /* SetGroundEntity's exception (cpp:3003-3009): the slide allows jumping, is not
-   stuck-on-ground ("stuckonground jumps instantly shoot you up slopes"), and the
-   jump is being asked for this tick -- edge-triggered, or held with autobunny. */
+   the kind that holds you down (a jump off that one would throw you up the slope),
+   and the jump is being asked for this tick -- edge-triggered, or held with autobunny. */
 static qboolean PMSrc_SlideAllowsJumpNow (int flags)
 {
 	qboolean pressed = (pmove.cmd.buttons & BUTTON_JUMP) &&
@@ -1884,9 +1884,9 @@ static void PMSrc_StayOnGround (void)
 	{
 		/* FTESurf Patch 172: 1/64, not half of it.
 
-		   Source's test is `delta > 0.5f * COORD_RESOLUTION` and
-		   COORD_RESOLUTION is 1/32, so the threshold is 1/64.  We had written
-		   0.5f * (1/64), which is 1/128 -- half the distance, so we snapped in
+		   Source leaves you be until the gap is wider than half its origin step,
+		   and that step is 1/32 of a unit, so the threshold is 1/64.  We had taken
+		   half of 1/64 instead, which is 1/128 -- half the distance, so we snapped in
 		   roughly twice as many cases as Source does.  Every one of those
 		   extra snaps is an origin move that nothing asked for, on ground you
 		   were already close enough to. */
@@ -2193,8 +2193,8 @@ static float PMSrc_HullDelta (void)
   Momentum's IGameMode::GetViewScale() is 0.5 for every CS-based mode
   (mom_system_gamemode.h:57 -- CGameMode_Surf does not override it).
 
-  Momentum: viewDelta = GetViewScale() * (hullSizeNormal - hullSizeCrouch), applied
-  in FinishDuck (mom_gamemovement.cpp:1114) and negated in FinishUnDuck (:1076) and
+  Momentum lifts you by that share of the height the hull loses in FinishDuck
+  (mom_gamemovement.cpp:1114), and lowers you by it in FinishUnDuck (:1076) and
   CanUnduck (:733).  At 0.5 and a 17-unit delta that is 8.5, so the box loses 8.5
   off the bottom and 8.5 off the top and the head comes DOWN as the feet come up.
 
@@ -2253,10 +2253,10 @@ PART WAY DOWN leaves ducking=true and ducked=false while running the UNDUCK
 timeline (Duck() inverts the remaining time for exactly this case), so `ducked`
 alone cannot tell a duck-in from a duck-out.
 
-Source also subtracts `fMore = duckHullMin.z - standHullMin.z` from the ducked
-offset, because in HL2 the ducked hull's floor is not at the same height as the
+Source also corrects the ducked offset by how far apart the bottoms of the two
+hulls are, because in HL2 the ducked hull's floor is not at the same height as the
 standing one.  In the Source player convention both mins.z are 0 (the origin is
-at the feet), so fMore is 0 here and the term is dropped rather than carried as
+at the feet), so the correction is 0 here and is dropped rather than carried as
 a constant zero.
 ==================
 */
@@ -2480,7 +2480,7 @@ static void PMSrc_CategorizePosition (void)
 	int			cont;
 	qboolean	entryground = pmove.onground;
 
-	/* Reset each time we recategorize, otherwise we carry bogus friction. */
+	/* Full grip until this call finds otherwise: the last tick's value must not linger. */
 	pmove.surfacefriction = 1.0f;
 
 	VectorCopy (pmove.origin, point);
@@ -2524,8 +2524,8 @@ static void PMSrc_CategorizePosition (void)
 
 		if (!overportal && movevars.groundquadrants && (pm.fraction == 1.0f || pm.plane.normal[2] < standable))
 		{
-			/* Try four sub-boxes, in case a shallower slope we COULD stand
-			   on is under one corner of the hull.  cpp:3859.
+			/* The whole hull met air or a steep face.  One quarter of it may
+			   still rest on something flat enough, so ask each in turn.  cpp:3859.
 
 			   This is Momentum's TryTouchGroundInQuadrants
 			   (mom_gamemovement.cpp:1737) and today's
@@ -2720,7 +2720,7 @@ static void PMSrc_CategorizePosition (void)
 				{
 					pms_interacted = true;	/* P1709: SetGroundEntity's interaction */
 					/* P1713: Source's SetGroundEntity zeroes vertical speed whenever it sets a ground
-					   (gamemovement.cpp, `mv->m_vecVelocity.z = 0.0f`; Momentum's override calls it).
+					   (gamemovement.cpp; Momentum's override goes through it too).
 					   At the foot of FullWalkMove that changes nothing, but a landing made BEFORE this
 					   tick's jump -- the top-of-tick categorize after a teleport or a load, an unduck
 					   onto the floor, a ladder's -- otherwise hands CheckJumpButton the fall: ahop_coast's
@@ -3960,7 +3960,7 @@ static void PMSrc_FullWalkMove (void)
 		pmove.velocity[2] = 0;
 
 	/* FTESurf Patch 280, DEVIATION, not ported: cpp:2050-2068, the reference's
-	   "fixes some inaccuracies while going up slopes" block.  After WalkMove /
+	   correction for sliding uphill.  After WalkMove /
 	   AirMove, while sliding, it traces old origin -> new origin, calls StepMove
 	   from the NEW origin (a second full velocity*frametime move in the same
 	   tick), restores the velocity, and keeps the StepMove result only when that
@@ -4139,8 +4139,8 @@ unmodified mask returns 0x10034000 LADDER|PLAYERCLIP|MONSTERCLIP, and across 359
 probe samples the widened masks never once saw a ladder this one missed.
 
 If a map ever ships a ladder-only brush, it will silently not work, and the fix
-is to widen the mask HERE -- not to port Momentum's LadderMask().  That is
-`MASK_PLAYERSOLID & ~CONTENTS_PLAYERCLIP`, which is safe in Source only because
+is to widen the mask HERE -- not to port Momentum's LadderMask().  That is the
+player's usual mask less the player clips, which is safe in Source only because
 Source's own MASK_PLAYERSOLID carries CONTENTS_GRATE as a separate bit.  FTE has
 no GRATE bit at all: mod_vbsp.c remaps Source GRATE to PLAYERCLIP|MONSTERCLIP,
 and MONSTERCLIP is not in MASK_BOXSOLID -- so PLAYERCLIP is the ONLY thing making
@@ -4171,7 +4171,7 @@ static qboolean PMSrc_LadderMove (trace_t *out)
 	if (!movevars.ladders)
 		return false;
 
-	/*Source's `if (player->GetMoveType() == MOVETYPE_NOCLIP) return false;`.
+	/*In Source, too, a player in noclip never takes hold of a ladder.
 	  PMSrc_Tick has already returned for the flying pm_types before reaching us,
 	  so this is belt and braces rather than the live gate. */
 	if (pmove.pm_type == PM_SPECTATOR || pmove.pm_type == PM_OLD_SPECTATOR ||
@@ -7061,8 +7061,8 @@ static void PMSrc_SelfTest_f (void)
 	   Reported as "ensure the player is crouching correctly like in source, I
 	   believe when you're in the air and duck, you lose hull from the top and
 	   bottom".  Patch 241 answered NO, citing
-	   gamemovement_momentummod.cpp:4174-4203 and its
-	   `viewDelta = hullSizeNormal - hullSizeCrouch` -- "the FULL delta, not half".
+	   gamemovement_momentummod.cpp:4174-4203, which takes the hulls' height
+	   difference whole -- "the FULL delta, not half".
 
 	   THAT ANSWER WAS WRONG AND THE REPORT WAS RIGHT.  That file is Momentum's
 	   BASE class, CGameMovement.  CMomentumGameMovement::FinishDuck overrides it

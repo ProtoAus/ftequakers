@@ -1253,11 +1253,11 @@ typedef struct
 	its whole content is six lines of pixel shader
 	(emissive_scroll_blended_pass_ps20b.fxc:31-48):
 
-		base = tex2D(base, uv);  flow = tex2D(flow, uv);
-		emis = tex2D(selfillum, flow.xy + scroll*time);
-		rgb  = base.rgb * emis.rgb * tint * strength;  a = 0;
+		the flow texture says where to read the glow texture, a spot that
+		time moves along; what is found there is multiplied by the base
+		colour, the tint and the strength, and alpha is written as 0
 
-	with EnableAlphaBlending(SHADER_BLEND_ONE, SHADER_BLEND_ONE) at helper:174.
+	and the result is added on top of what is already there (helper:174).
 
 	Every one of the six materials that carries it on surf_demise has its
 	$basetexture COMMENTED OUT and sets $additive 1, so the base pass contributes
@@ -1800,8 +1800,8 @@ static int VMT_FallbackRank(const char *type, const char *key)
 /*
 FTESurf Patch 1731: a DX-level conditional block (">=dx90", "<dx90_20b", "<=dx81", ...) as Source's material system
 evaluates it on a current GPU (dxlevel 98, ps2.0b): true blocks merge into the material over its own keys, false ones
-are DX8 fallbacks. Skipped wholesale before, so HL2's canal water lost $refractamount .2 and $reflectentities 1 (Valve:
-"This *cannot* exist in the root level"), the toxic slime its DX9 bump maps, the Combine soldier skins their DX9 sheets.
+are DX8 fallbacks. Skipped wholesale before, so HL2's canal water lost $refractamount .2 and $reflectentities 1 (Valve's
+own remark there rules out the top level for it), the toxic slime its DX9 bump maps, the Combine soldier skins their DX9 sheets.
 Returns false for any other name; *truth says which way it went.
 */
 static qboolean VMT_DXBlock(const char *key, qboolean *truth)
@@ -5494,10 +5494,10 @@ static void Shader_GenerateFromVMT(parsestate_t *ps, vmtstate_t *st, const char 
 	DIRECTION, ignoring the face's orientation.  That last part is not a detail,
 	it is the whole shader -- it is what lets a flat ceiling read as open sky, and
 	it is why the trick works for "more than one skybox in one map".  Valve's
-	docs: "The faces orientation isn't taken into account when reflecting the
-	cubemap, which makes it very convenient for making windows/doors that hide
-	everything behind them while looking like they aren't, as well as faking
-	having multiple simultaneous skyboxes."  See glsl/vmt/imposter.glsl.
+	docs name both uses: a door or window that seems to look out on the sky but
+	is a blind panel with something hidden in back of it, and a map that appears
+	to own several skies.  Both rest on the tilt of the surface playing no part
+	in what it shows.  See glsl/vmt/imposter.glsl.
 
 	WHAT WE DREW INSTEAD, and why nothing said so.  The class matched no arm, so
 	it fell into the terminal else, which is silent.  That arm emits
