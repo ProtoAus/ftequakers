@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 3043 — The host of a local game may share TAS projects again (server QC only: sv_tasshare.qc, sv_tasoptimize.qc)
+
+**Problem.** `tas project share` and `tas project open` told the player who hosts the game "host this game locally first". The check looked for the address `loopback`, but the engine names the hosting player `QLoopBack` (NET_BaseAdrToString), so only a client that joined over 127.0.0.1 got through. The optimiser's preview had the same wrong name: with `tas_viz_rate` above 4 the host got the slower byte rate meant for remote players.
+
+**Change.** Both places compare with `qloopback`, in lower case. The two 127.0.0.1 forms still count for sharing. The engine commit is these notes.
+
+**Verified (29 Dec, Linux).** The real client hosting surf_beyond2 on a hidden desktop: refused before, let through now; a second client that joined over another address is refused before and after. A real upload was not made. A search with `tas_viz_rate 1000`, 23 seconds from the same start: 428 preview lines before, 664 now at 60 fps and 727 at 25 fps, nobody dropped. With the default rate of 4 nothing changes. Server QC compiles without warnings.
+
 ## Patch 3041 — The input log names the mice of a Linux PC (engine in_generic.c; game tools/hidcheck.py)
 
 **Problem.** On Windows the input log names each mouse by its model. Wayland and X11 hand over one merged pointer, and Wine shows a virtual mouse of its own (`VID_845E`), so a log from Linux never said what kind of mouse was used.
