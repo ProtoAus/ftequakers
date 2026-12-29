@@ -1254,9 +1254,9 @@ static qboolean R_FrameTime_Throttled(void)
 		idlefps = Cvar_FindVar("cl_idlefps");
 	return idlefps && idlefps->value > 0;
 }
-static void R_FrameTime_Sample(void)
+static void R_FrameTime_SampleAt(double now)
 {
-	double now = Sys_DoubleTime(), window, span;
+	double window, span;
 	float ms, at;
 	int b, i;
 	qboolean rebuild = false;
@@ -1289,9 +1289,9 @@ static void R_FrameTime_Sample(void)
 		return;
 	}
 	ms = (now - ft.last) * 1000;
-	ft.last = now;
 	if (ms <= 0)
-		return;
+		return;	//a present from before the last reset or dump
+	ft.last = now;
 	at = now - ft.base;
 
 	window = bound(1, r_frametime_window.value, 120);
@@ -1813,6 +1813,25 @@ static void R_PipelineHud_Dump_f(void)
 static void R_FrameTime_AfterDump(void)
 {
 	ft.last = Sys_DoubleTime();
+}
+static void R_FrameTime_Sample(void)
+{
+#ifdef VKQUAKE
+	if (qrenderer == QR_VULKAN)
+	{	//FTESurf Patch 3028: the presents, as OpenGL's below: they are what the player sees, and with sys_framepacing 5
+		//the frames start, and draw their HUD, at times that move on purpose
+		extern int VK_PresentTimes(double *when, int most);
+		double when[8];
+		int i, n = VK_PresentTimes(when, countof(when));
+		if (n >= 0)
+		{
+			for (i = 0; i < n; i++)
+				R_FrameTime_SampleAt(when[i]);
+			return;
+		}
+	}
+#endif
+	R_FrameTime_SampleAt(Sys_DoubleTime());
 }
 #if (defined(_WIN32) || (defined(__linux__) && !defined(ANDROID))) && !defined(FTE_SDL) && defined(GLQUAKE)
 void R_FrameTime_Swapped(void)

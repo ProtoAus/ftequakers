@@ -7757,6 +7757,8 @@ static struct
 	volatile unsigned int presents;	//start and end belong to this one. Only the presenting thread writes
 	volatile double start, end;
 	unsigned int seen;				//main thread
+	volatile double when[16];		//the latest presents' ends, for the frame time display
+	unsigned int counted;			//main thread: shown so far
 } vkpace;
 static void VK_PaceHold(double until)
 {
@@ -7799,6 +7801,24 @@ static void VK_PaceFrame(struct vkframe *frame)
 	Sys_FramePace_Planned(max(target, now));
 }
 #endif
+//FTESurf Patch 3028: the presents since the last call, oldest first; -1: they are not timed here, and the caller takes its own clock
+int VK_PresentTimes(double *when, int most)
+{
+#ifdef VKPACE
+	unsigned int n = VK_AcquireRead(&vkpace.presents), i = vkpace.counted;
+	int c = 0;
+	if (vk.dopresent != VK_DoPresent)
+		return -1;
+	if (n - i > countof(vkpace.when)/2)
+		i = n - countof(vkpace.when)/2;	//long ago: the older ones may be written over while they are read
+	for (; i != n && c < most; i++)
+		when[c++] = vkpace.when[i % countof(vkpace.when)];
+	vkpace.counted = i;
+	return c;
+#else
+	return -1;
+#endif
+}
 //whether nothing else times the presents (client/sys_linux.c, sys_win.c)
 qboolean VK_FramePaceable(void)
 {
@@ -7888,6 +7908,7 @@ void VK_DoPresent(struct vkframe *theframe)
 		err = vkQueuePresentKHR(vk.queue_present, &presinfo);
 #ifdef VKPACE
 		vkpace.end = Sys_DoubleTime();
+		vkpace.when[vkpace.presents % countof(vkpace.when)] = vkpace.end;
 		VK_AcquireAdvance(&vkpace.presents);
 #endif
 		if (source)

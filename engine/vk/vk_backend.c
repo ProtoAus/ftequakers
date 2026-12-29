@@ -8852,7 +8852,7 @@ void VK_UploadLightmap(lightmapinfo_t *lm)
 }
 static void BE_UploadSunPage(lightmapinfo_t *lm, unsigned int page)
 {
-	struct pendingtextureinfo mips = {0};
+	struct pendingtextureinfo mips;	//2.3 KB: cleared below, not for every page of every frame
 	if (!lm->sunvis_pixels || !sh_config.texfmt[PTI_R8] ||
 		(!lm->sunvis_modified && TEXLOADED(lm->sunvis_texture)))
 		return;
@@ -8860,6 +8860,7 @@ static void BE_UploadSunPage(lightmapinfo_t *lm, unsigned int page)
 		lm->sunvis_texture = Image_CreateTexture(va("***sunvis %u***", page), NULL, IF_LINEAR | IF_CLAMP | IF_NOMIPMAP);
 	if (!lm->sunvis_texture)
 		return;
+	memset(&mips, 0, sizeof(mips));
 	mips.type = PTI_2D;
 	mips.encoding = PTI_R8;
 	mips.mipcount = 1;

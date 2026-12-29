@@ -649,16 +649,53 @@ void QCBUILTIN PF_CL_stringwidth(pubprogfuncs_t *prinst, struct globalvars_s *pr
 		return;
 	}
 
-	end = COM_ParseFunString(CON_WHITEMASK, text, buffer, sizeof(buffer), !usecolours);
+	{	//kept for a quarter of a second: markup settings and late glyphs can change an answer, and nobody sees that wait
+		static struct widthmemo_s
+		{
+			double until;
+			float in[8], width;
+			struct font_s *font;
+			char text[72];
+		} memo[512];
+		world_t *world = prinst->parms->user;
+		float szx = size?size[0]:8, szy = size?size[1]:8;
+		const qboolean scaled = world->g.drawfontscale && (world->g.drawfontscale[0] || world->g.drawfontscale[1]);
+		const float in[8] = {szx, szy, scaled?world->g.drawfontscale[0]:1, scaled?world->g.drawfontscale[1]:1, vid.width, vid.height, vid.rotpixelwidth, (usecolours?1:0) + (size?2:0)};
+		struct font_s *font = PR_CL_ChooseFont(world->g.drawfont, szx * in[2], szy * in[3]);
+		struct widthmemo_s *m = NULL;
+		unsigned int h = 2166136261u ^ (unsigned int)(szy * 64);
+		size_t len;
+		for (len = 0; text[len] && len < sizeof(m->text); len++)
+			h = (h ^ (qbyte)text[len]) * 16777619u;
+		if (len < sizeof(m->text))
+		{
+			m = &memo[(h ^ (h >> 15)) & (countof(memo)-1)];
+			if (m->until > realtime && m->until <= realtime + 0.25 && m->font == font && !memcmp(m->in, in, sizeof(in)) && !memcmp(m->text, text, len+1))
+			{
+				G_FLOAT(OFS_RETURN) = m->width;
+				return;
+			}
+		}
 
-	PR_CL_BeginString(prinst, 0, 0, size?size[0]:8, size?size[1]:8, &px, &py);
-	px = Font_LineScaleWidth(buffer, end);
-	Font_EndString(NULL);
+		end = COM_ParseFunString(CON_WHITEMASK, text, buffer, sizeof(buffer), !usecolours);
 
-	if (!size)	//for compat with dp, divide by 8 after... because weird.
-		px /= 8;
+		PR_CL_BeginString(prinst, 0, 0, szx, szy, &px, &py);
+		px = Font_LineScaleWidth(buffer, end);
+		Font_EndString(NULL);
 
-	G_FLOAT(OFS_RETURN) = (px * vid.width) / vid.rotpixelwidth;
+		if (!size)	//for compat with dp, divide by 8 after... because weird.
+			px /= 8;
+
+		G_FLOAT(OFS_RETURN) = (px * vid.width) / vid.rotpixelwidth;
+		if (m)
+		{
+			memcpy(m->text, text, len+1);
+			memcpy(m->in, in, sizeof(in));
+			m->font = font;
+			m->width = G_FLOAT(OFS_RETURN);
+			m->until = realtime + 0.25;
+		}
+	}
 }
 
 //float	drawpic(vector position, string pic, vector size, vector rgb, float alpha, float flag) = #456;

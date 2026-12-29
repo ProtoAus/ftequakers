@@ -12401,6 +12401,15 @@ static void VBSP_DetailDraw(model_t *mod, const qbyte *surfvis, int area)
 		vec3_t n;
 		int a;
 
+		for (a = 0; a < 3; a++)		//the nearest point of the box
+			n[a] = bound(c->mins[a], refdef->vieworg[a], c->maxs[a]) - refdef->vieworg[a];
+		if (!refdef->recurse && (vbsp_detailstat.nearest < 0 || DotProduct(n, n) < vbsp_detailstat.nearest))
+			vbsp_detailstat.nearest = DotProduct(n, n);
+		if (DotProduct(n, n) > maxd2 && i)	//the first cell is always asked for its model: a purge takes them all
+		{
+			vbsp_detailstat.distant += !refdef->recurse;
+			continue;
+		}
 		if (!c->ent.model || c->ent.model->loadstate != MLS_LOADED || !VBSP_DetailOwn(c))
 		{
 			if (c->ent.model && (c->ent.model->loadstate == MLS_NOTLOADED ||
@@ -12409,10 +12418,6 @@ static void VBSP_DetailDraw(model_t *mod, const qbyte *surfvis, int area)
 			vbsp_detailstat.notloaded += !refdef->recurse;
 			continue;
 		}
-		for (a = 0; a < 3; a++)		//the nearest point of the box
-			n[a] = bound(c->mins[a], refdef->vieworg[a], c->maxs[a]) - refdef->vieworg[a];
-		if (!refdef->recurse && (vbsp_detailstat.nearest < 0 || DotProduct(n, n) < vbsp_detailstat.nearest))
-			vbsp_detailstat.nearest = DotProduct(n, n);
 		if (DotProduct(n, n) > maxd2)
 		{
 			vbsp_detailstat.distant += !refdef->recurse;
@@ -13254,6 +13259,8 @@ static void VBSP_PrepareFrame(model_t *mod, refdef_t *r_refdef, int area, int cl
 		VBSP_RecursiveWorldNode (mod, mod->nodes, (1u<<refdef->frustum_numplanes)-1);
 		for (i = 0; i < prv->numdisplacements; i++)
 		{
+			if (memo && memo[prv->numstaticprops + i] && memo[prv->numstaticprops + i] != 1 + VBSP_PVSWHY_VISIBLE)
+				continue;	//known out of the PVS: don't fetch its record to be told so
 			disp = &prv->displacements[i];
 			if (VBSP_PVSMemoTest(memo, prv->numstaticprops + i, mod, disp->pvsclusters, disp->numpvsclusters, &disp->pvs, surfvis, areas))
 			{

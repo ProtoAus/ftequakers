@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patches 3028, 3029 — The frame graph counts presents on Vulkan; five savings of processor time (cl_screen.c, vk_init.c, vk_backend.c, pr_csqc.c, pr_menu.c, cl_ents.c, HL2 plugin mod_vbsp.c)
+
+**Problem.** (3028) `r_frametime` took its clock while the HUD was drawn. With `sys_framepacing 5` on Vulkan (Patch 2853) a frame starts at a time that moves on purpose and another thread shows it on time, so the graph drew 1% lows of 3.4 to 3.5 ms at a cap of 340 where the presents came every 2.95 to 3.0. OpenGL has counted its swaps since Patch 1413. (3029) A profile of live play had work in it that nobody needs: a 2.3 KB struct cleared for every sun page in every frame, five string compares before each `cvar()` (about a thousand a frame), a search from the start of the extension list for every `checkextension`, the same texts measured again in every frame, and large records of ramp marks, detail props and displacements read only to be turned down.
+
+**Change.** (3028) `VK_DoPresent` notes the end of each present and the graph takes those (`VK_PresentTimes`). Where the presents are not made there, as before. (3029) The struct is cleared when a page has changed. `cvar()` looks at the first letters before the special names. `checkextension` tries the place where it found the name last time. `stringwidth` keeps 512 answers for a quarter of a second. Ramp marks have their boxes in one compact list. A detail cell's distance is asked before its model, and a displacement known to be out of the PVS is not read.
+
+**Verified.** RTX 2080 SUPER, i9-9900K, Linux, two quiet runs a side. (3028) The graph's numbers and a trace of the presents agree. (3029) Limited by the processor (1280x720, no anti-aliasing), a frame takes 10.8% less time on ahop_coast, 7.7% on bhop_canals, 6.8% on surf_whiteout and 5.9% on surf_rookie. At 1920x1200 and 4x only bhop_canals gained (7.1%); on the others the graphics card sets the pace. With the clock stopped, each of the five switched on and off gives the same picture. Not tested: Windows.
+
 ## Patch 3033 — More quoted comments in our own words (no compiled code changes: comments in pm_source.c, gl_warp.c, img_vtf.c, mat_vmt.c, mod_vbsp.c, game QC, test cfgs and tools/mapmeta.py)
 
 **Problem.** Patch 3031 reworded the quoted comments that were known and said that nobody had searched for the rest.

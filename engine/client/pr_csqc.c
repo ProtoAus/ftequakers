@@ -669,7 +669,12 @@ static void QCBUILTIN PF_cvar (pubprogfuncs_t *prinst, struct globalvars_s *pr_g
 
 	str = PR_GetStringOfs(prinst, OFS_PARM0);
 
-	if (!strcmp(str, "vid_conwidth"))
+	if (str[0] != 'v' || strncmp(str, "vid_con", 7))
+	{	//nearly every call: a thousand a frame
+		var = PF_Cvar_FindOrGet (str);
+		G_FLOAT(OFS_RETURN) = (var && !(var->flags & CVAR_NOUNSAFEEXPAND)) ? var->value : 0;
+	}
+	else if (!strcmp(str, "vid_conwidth"))
 	{
 		if (!csqc_isdarkplaces)	//don't warn when its unfixable...
 			csqc_deprecated("vid_conwidth - use (vector)getviewprop(VF_SCREENVSIZE)");
@@ -6170,14 +6175,19 @@ static int PR_CSQC_NamedBuiltinUnsupported(const char *name);
 static void QCBUILTIN PF_checkextension (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
 {
 	const char *extname = PR_GetStringOfs(prinst, OFS_PARM0);
-	int i, ebi;
-	for (i = 0; i < QSG_Extensions_count; i++)
+	static unsigned short last[64];	//where the name at this address was found last time: tried first
+	unsigned short *l = &last[(((size_t)extname * 0x9E3779B1u) >> 16) & (countof(last)-1)];
+	int i = *l, ebi;
+	if (i >= QSG_Extensions_count || !QSG_Extensions[i].name || strcmp(QSG_Extensions[i].name, extname))
+		i = 0;
+	for (; i < QSG_Extensions_count; i++)
 	{
 		if (!QSG_Extensions[i].name)
 			continue;
 
 		if (!strcmp(QSG_Extensions[i].name, extname))
 		{
+			*l = i;
 			if (QSG_Extensions[i].extensioncheck)
 			{
 				extcheck_t ctx = {prinst->parms->user, cls.fteprotocolextensions, cls.fteprotocolextensions2};

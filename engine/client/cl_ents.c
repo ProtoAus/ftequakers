@@ -5697,6 +5697,7 @@ typedef struct
 	unsigned int firstpart, numparts;	//leaf records; none: its place is not known and it is never culled by them
 	mesh_t mesh;
 } worldmeshsurf_t;
+typedef struct {vec3_t mins, maxs;} worldmeshbox_t;
 static struct
 {
 	char shadername[MAX_QPATH];
@@ -5706,6 +5707,7 @@ static struct
 	float reach;			//0: not asked for in this scene
 	unsigned int numsurfs, numverts;
 	worldmeshsurf_t *surfs;
+	worldmeshbox_t *boxes;	//their boxes again, close together: every view asks all of them and keeps few
 	mesh_t **list;			//what a view draws, numsurfs for each recursion level: an outer view is still drawing its own
 	pvscache_t *parts;
 	unsigned int numparts, maxparts;
@@ -5917,6 +5919,7 @@ void CL_WorldMesh_Free(void)
 {
 	CL_WorldMesh_Purge();
 	BZ_Free(cl_worldmesh.surfs);
+	BZ_Free(cl_worldmesh.boxes);
 	BZ_Free(cl_worldmesh.list);
 	BZ_Free(cl_worldmesh.parts);
 	BZ_Free(cl_worldmesh.coord);
@@ -5938,6 +5941,7 @@ qboolean CL_WorldMesh_Set(const char *shadername, const float *verts, const int 
 	cl_worldmesh.numverts = numverts;
 	cl_worldmesh.surfs = BZ_Malloc(sizeof(*cl_worldmesh.surfs)*numsurfs);
 	memset(cl_worldmesh.surfs, 0, sizeof(*cl_worldmesh.surfs)*numsurfs);
+	cl_worldmesh.boxes = BZ_Malloc(sizeof(*cl_worldmesh.boxes)*numsurfs);
 	cl_worldmesh.list = BZ_Malloc(sizeof(*cl_worldmesh.list)*numsurfs*R_MAX_RECURSE);
 	cl_worldmesh.coord = BZ_Malloc(sizeof(*cl_worldmesh.coord)*numverts);
 	cl_worldmesh.st = BZ_Malloc(sizeof(*cl_worldmesh.st)*numverts);
@@ -5963,6 +5967,8 @@ qboolean CL_WorldMesh_Set(const char *shadername, const float *verts, const int 
 			cl_worldmesh.index[v] = i;
 			AddPointToBounds(verts, surf->mins, surf->maxs);
 		}
+		VectorCopy(surf->mins, cl_worldmesh.boxes[s].mins);
+		VectorCopy(surf->maxs, cl_worldmesh.boxes[s].maxs);
 	}
 	return true;
 }
@@ -6024,15 +6030,17 @@ void CL_WorldMesh_Emit(batch_t **batches)
 	list = cl_worldmesh.list + r_refdef.recurse*cl_worldmesh.numsurfs;
 	for (s = 0; s < cl_worldmesh.numsurfs; s++)
 	{
-		worldmeshsurf_t *surf = &cl_worldmesh.surfs[s];
+		worldmeshbox_t *box = &cl_worldmesh.boxes[s];
+		worldmeshsurf_t *surf;
 		for (i = 0, d = 0; i < 3; i++)
 		{	//from the eye to its box
 			float o = r_refdef.vieworg[i];
-			o = o < surf->mins[i] ? surf->mins[i]-o : o > surf->maxs[i] ? o-surf->maxs[i] : 0;
+			o = o < box->mins[i] ? box->mins[i]-o : o > box->maxs[i] ? o-box->maxs[i] : 0;
 			d += o*o;
 		}
-		if (d > reach*reach || R_CullBox(surf->mins, surf->maxs))
+		if (d > reach*reach || R_CullBox(box->mins, box->maxs))
 			continue;
+		surf = &cl_worldmesh.surfs[s];
 		offered++;
 		if (vis && surf->numparts)
 		{
