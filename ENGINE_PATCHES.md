@@ -1,5 +1,17 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 3032 — One piece of glass bends the scene once (engine client/r_blendtree.h)
+
+**Problem (Lex, 29 Dec):** surf_calzone's glass flickers with every small turn of the view, on both renderers. Its glass is `Refract` with `$nocull`: a pane is a box whose far side is drawn too. Since Patch 2856 the near side took a new screen copy with the far side in it, so it bent what was already bent. With this map's normal map (a weave of threads one texel wide, as steep as the texture allows, 4 texels a unit, `$refractamount` .05) that is noise, and the tint counted twice: the glass was far too green. Source copies the screen once for all of a brush model (Patch 895), and the near side covers the far one.
+
+**Change.** At load `BT_Solids` finds which flat glass faces bound one brush: a trace from just inside one face to just inside the other that never leaves a solid (`allsolid`). Neither shared edges nor names would do, as the sides between are mostly nodraw. Faces of one solid share a screen copy, and so do panes side by side in one plane, or meeting at a bend of less than 45 degrees: at their joint one's near side is before the other's far side. Glass that stands behind other glass is still seen through it. Such faces overlap, so a draw may no longer collect a later face of its batch past one it covers (`BT_JoinPast`). `r_blendtree_solids` 0 is the old way.
+
+Also: `away`, the way a face looks in its plane, was turned round for every Source face with its side flag set (a third of surf_calzone's). A Source face's plane is its own; the side only names the node's. It decided the order of two faces in one plane.
+
+**Verified.** RTX 2080 SUPER, Linux, 1920x1114, 4x, at Lex's save. Pixels of the floor that a turn of 0.05 degrees changes by more than 24 of 255, beyond moving them: Vulkan 3.8 to 5.0% before, 0.01% now; OpenGL 5.4 to 10.9% before (it varies from run to run), 0.00% now; one copy for the whole view gives the same 0.01% and 0.00%. Frame time there, five pairs in turn: Vulkan 1.61 to 1.32 ms, OpenGL 1.57 to 1.39. 42 maps (the 36 with the most such glass and six of Patch 2856's), four views each on Vulkan: 775,533 overlapping pairs, none in the wrong order; 474 screen copies before, 386 now. Pictures of 13 views on 9 maps, both renderers: glass behind glass as before; surf_thesteve's red floor also gets clearer. The load is a few ms longer, 33 at most (surf_fantasy_css).
+
+**Limits.** A glass face that is not quite flat belongs to no solid and still takes its own copy (one was seen on surf_calzone, far from the start). Something drawn inside the glass, between its two sides, makes the near side take a new copy. The noise that one bend gives with such a normal map stays: Source has it too. The Windows client is only compiled, not run; no AMD or Intel card.
+
 ## Patch 3030 — find() by name asks one word per entity (pr_bgcmd.c, qclib: initlib.c, pr_edict.c, progsint.h, progslib.h)
 
 **Problem.** `find()` compared the text of every entity. surf_funhouse_v1 fires about 400 outputs in one tick every 2.5 seconds, and the game code looks for each target twice (the first one, then whether there is another): 830 searches among 1,044 entities, 6.5 to 7.7 ms in one server frame.
