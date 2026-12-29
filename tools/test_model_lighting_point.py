@@ -69,7 +69,8 @@ static struct { model_t *worldmodel; int deathmatch,hexen2pickups; double time,s
 static struct { int protocol; float allow_fbskins; } cls;
 static struct { vec3_t vieworg; int flags; } r_refdef;
 static vec3_t vpn={1,0,0},vright={0,1,0},vup={0,0,1};
-static double realtime;
+static double realtime,clocknow,clockstep;
+static double Sys_DoubleTime(void) { return clocknow+=clockstep; }
 static unsigned int r_modellight_seq=1;
 static cvar_t r_srclight,r_modellight_cache,r_modellight_fallback,r_modellight_moverate,r_viewmodel_lightrate,
  r_propvertexlight,r_fullbright,r_fb_models,ruleset_allow_fbmodels,r_viewmodel_maxlight,
@@ -192,6 +193,17 @@ int main(void) {
  input.origin[0]++; reset(); calc(NULL); assert(nsamples==0);
  reset(); calc(other); assert(nsamples==1 && modellightcache[19].blend==0);
  r_modellight_cache.ival=0; input.origin[0]--;
+ // Patch 3035: a mover too far from its last sample takes a new one, until the frame has spent 1 ms on samples. Then its
+ // old light serves, and its turn comes in a later frame. Another entity of the bucket never borrows that light.
+ r_modellight_cache.ival=1; r_modellight_seq++; realtime+=1; reset(); calc(NULL); assert(nsamples==1);
+ realtime+=1; clockstep=.0004;
+ for(int i=0;i<3;i++) { input.origin[0]+=100; reset(); calc(NULL); assert(nsamples==1); }
+ input.origin[0]+=100; reset(); calc(NULL); assert(nsamples==0 && input.light_known);
+ realtime+=.01; reset(); calc(NULL); assert(nsamples==1 && samples[0][0]==input.origin[0]);
+ for(int i=0;i<2;i++) { input.origin[0]+=100; reset(); calc(NULL); assert(nsamples==1); }
+ input.origin[0]+=100; reset(); calc(NULL); assert(nsamples==0);
+ input.keynum+=MODELLIGHTCACHE_BUCKETS; reset(); calc(NULL); assert(nsamples==1); input.keynum-=MODELLIGHTCACHE_BUCKETS;
+ clockstep=0; realtime+=1; input.origin[0]-=700; r_modellight_cache.ival=0;
  // Same explicit point, changed physical X switches fractional identity fallback arithmetic.
  input.origin[2]=0.1f; vec3_t fixed={10,20,input.origin[2]+24}; firstz=fixed[2];
  world.funcs.LightPointValues=CoordinateSample; r_modellight_cache.ival=1; r_modellight_fallback.ival=1;
@@ -265,7 +277,8 @@ def main():
     start = alias.index('#define MODELLIGHTCACHE_BUCKETS')
     end_body = function(alias, 'qboolean R_CalcModelLighting(entity_t')
     end = alias.index(end_body) + len(end_body)
-    body = alias[start:end]
+    # What lights props while a map loads has a test of its own (test_source_light_warm.py).
+    body = alias[start:end].replace(function(alias, 'void R_WarmSourceModelLights('), '')
     for name in ('addentity_lightingorigin', 'addentity_lightingoffset'):
         assert '{"' + name + '"' in draw
         platform = (ROOT / 'engine/server/pr_cmds.c').read_text()
@@ -296,6 +309,7 @@ def main():
              'ent.light_known = 0; R_CalcModelLightingAtPoint(&ent, ent.model, point);'),
             ('missing-origin-cache-key', 'VectorEquals(cache->origin, e->origin) &&\n',
              '(samplepoint || VectorEquals(cache->origin, e->origin)) &&\n'),
+            ('swarm-in-one-frame', 'R_ModelLightFrameFull()))))', 'false))))'),
             ('lost-pending-point', 'e->light_samplepoint);', 'NULL);'),
         ):
             assert generated.count(old) == 1, name

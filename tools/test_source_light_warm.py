@@ -52,6 +52,7 @@ static int cl_baselines_count=10, qrenderer=QR_OPENGL, calls, allow=1;
 static cvar_t r_modellight_fallback={1,1},r_srclight_warm={1,1},r_srclight={1,1}, cv={1,1};
 static cvar_t blend={1,1},r_shadows={-1,-1};
 static bool expect_nosun=true;
+bool Sh_LiveSunPredicted(void) {return expect_nosun;}
 static cvar_t *Cvar_FindVar(const char *s) {return !strcmp(s,"hl2_lt_blend")?&blend:&cv;}
 static double now,step;
 static double Sys_DoubleTime(void) {return now+=step;}

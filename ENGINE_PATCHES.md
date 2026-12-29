@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 3035 — A swarm coming into view is lit over a few frames (engine gl_alias.c)
+
+**Problem.** surf_centipedes: the frame in which the view jumps to 0:58 of a replay took 7.4 to 13 ms, with no shader built and no slow driver call. It lit 45 of the map's 105 flying skulls at once (5.9 ms, of which 4.8 for Patch 1919's exact state), although a wall hides them there. Patch 2817's 0.2 ms a frame only holds back models that can still use their last sample; a mover that nobody saw for a while is more than 64 units from it (Patch 1398), so each took a new one.
+
+**Change.** Once a frame has spent 1 ms on model light samples (`MODELLIGHT_FARTIME`), a moving model with a sample of its own keeps that light however far it has moved, and its turn comes in one of the next frames. Models without one (first seen, light state changed) are sampled as before. Source maps only, both renderers.
+
+**Verified.** RTX 2080 SUPER, i9-9900K, Linux, Vulkan, 2560x1600, 4x, cap 340, two quiet runs of each in mirrored order, ten jumps a run: the slowest frame of a jump 9.2 ms before and 3.7 after (medians), the worst 13.0 and 4.5; the average frame is the same. A build with counters: 5.9 ms in one frame before, at most 1.2 ms a frame after, all 45 lit after 7 frames (about 30 ms). At normal speed the same stretch never took more than 1.2 ms, so this is for jumps: seeking and fast replays were tested, teleports and loaded saves were not. Pictures of the skulls and the centipedes right after a jump and 0.6 s later look the same as before. One OpenGL run without errors. At low fps the old light stays longer (45 skulls at 60 fps: about 0.1 s). `tools/test_model_lighting_point.py` has a case for it and fails without it; that test and `test_source_light_warm.py` had not compiled since later patches and do again.
+
 ## Patch 3034 — Tiredness from jumping written again from measurements in CS:S (pm_stamina.h new; pm_source.c, pmove.h, protocol.h, sv_phys.c, cl_main.c, sv_tas_plan.inc; `pm_stamina`, off by default)
 
 **Problem.** `pm_stamina 1` (Patch 128 and those that built on it) was meant to be CS:S's stamina, and nobody had measured CS:S. It was also wrong: it lowered a tired player's top speed and made a landing tire, and CS:S does neither.

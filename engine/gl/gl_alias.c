@@ -1581,10 +1581,18 @@ static qboolean R_ModelLightSettles(void)
 //for all their once-a-second re-samples in one frame (37 props, 344 rays, 2.5 ms on bhop_canals): past
 //MODELLIGHT_FRAMETIME the ones that still have a usable sample keep it, and are asked in one of the next frames.
 #define MODELLIGHT_FRAMETIME 0.0002
+//FTESurf Patch 3035: a moving model that nobody saw for a while is too far from its last sample to use it, so a swarm
+//coming into view at once was sampled in one frame (surf_centipedes, 45 flying skulls: 5.9 ms). Past this much time the
+//rest show their old light until their turn comes, a few frames later.
+#define MODELLIGHT_FARTIME 0.001
 static double modellightframe, modellightspent;	//realtime (one value a frame), seconds
 static qboolean R_ModelLightFrameSpent(void)
 {
 	return modellightframe == realtime && modellightspent >= MODELLIGHT_FRAMETIME;
+}
+static qboolean R_ModelLightFrameFull(void)
+{
+	return modellightframe == realtime && modellightspent >= MODELLIGHT_FARTIME;
 }
 static void R_ModelLightFrameSpend(double start)
 {
@@ -1996,8 +2004,9 @@ static qboolean R_CalcModelLightingAtPoint(entity_t *e, model_t *clmodel, const 
 				own = !samplepoint && !cache->alternate && rate > 0 && e->keynum && cache->seq == r_modellight_seq && cache->keynum == e->keynum &&
 					cache->model == clmodel && (cache->nosun == nosun || sunkept) && (cl.worldmodel->engineflags & MDLF_SOURCEBSP) && realtime >= cache->time;
 				if (cache->seq == r_modellight_seq && (exact ||
-					(own && DotProduct(moved, moved) < 64*64 &&
-					 age < (0.75 + (e->keynum & 15) * (1/32.0)) * (spent ? 2 : 1) / rate)))
+					(own && ((DotProduct(moved, moved) < 64*64 &&
+					 age < (0.75 + (e->keynum & 15) * (1/32.0)) * (spent ? 2 : 1) / rate) ||
+					 R_ModelLightFrameFull()))))	//FTESurf Patch 3035
 				{
 					R_ModelLightShown(cache, shadelight, ambientlight, lightdir);
 					cachehit = true;	//fall through to the per-frame dlight/clamp tail
