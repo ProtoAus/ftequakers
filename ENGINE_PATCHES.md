@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 3033 — More quoted comments in our own words (no compiled code changes: comments in pm_source.c, gl_warp.c, img_vtf.c, mat_vmt.c, mod_vbsp.c, game QC, test cfgs and tools/mapmeta.py)
+
+**Problem.** Patch 3031 reworded the quoted comments that were known and said that nobody had searched for the rest.
+
+**Change.** A search did: 187,010 comments in 3,895 of our files, compared with Valve's Source SDK 2013, Momentum Mod's and Half-Life's public code by runs of equal words, and by patterns such as quotation marks beside a source file's name. 103 places were real quotes or pasted lines. The 61 clearest say the same in our own words; where one names its source, that stays.
+
+**Verified.** `pm_source.o` (client and server) and the objects of the other four files (Linux) are byte for byte the same, and so are the three QuakeC programs with their line tables; a changed constant shows up in the same comparison. No file changes its number of lines. The search and the wording are one AI session's; another compared the code without its comments. Left: 42 short labels and fragments without a whole sentence, quotes in shader files and in the shader text built into the plugin, and older entries in this file.
+
 ## Patch 3031 — SUI's licence, comments and a light table's names in our own words (no compiled code changes: comments in pm_source.c, mod_vbsp.c and game QC, release notices)
 
 **Problem.** The menus' UI library SUI (`src/sui_sys.qc`, from shpuld/sui-qc) is MIT, and its licence text was neither in the source nor in the release. Some comments quoted outside sources word for word, and the light table's structs in `mod_vbsp.c` used outside names for their fields.
