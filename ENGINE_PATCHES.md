@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 3031 — SUI's licence, comments and a light table's names in our own words (no compiled code changes: comments in pm_source.c, mod_vbsp.c and game QC, release notices)
+
+**Problem.** The menus' UI library SUI (`src/sui_sys.qc`, from shpuld/sui-qc) is MIT, and its licence text was neither in the source nor in the release. Some comments quoted outside sources word for word, and the light table's structs in `mod_vbsp.c` used outside names for their fields.
+
+**Change.** The licence stands at the head of `sui_sys.qc` and ships as `notices/sui.txt`. About 35 comments say the same in our own words; where one names its source, that stays. 19 names in the light table's two layouts are our own; the file layout is the same.
+
+**Verified.** `pm_source.o` (client and server), `mod_vbsp.o` (Linux), and the three QuakeC programs are byte for byte the same as before (line numbers for SUI's own file move by 24); a changed constant or two swapped fields show up in the same comparison. The names and comments were changed by one AI session and checked by another that compares the code without its comments. Not done: a search for every quotation in the code; a few are known to be left.
+
 ## Patch 3026 — The soft barrier written again from measurements; the teleport default measured (game QC only: sh_softbarrier.qc, a comment in sv_entities.qc)
 
 **Problem.** `trigger_softbarrier` (Patch 2305) and the default of `snapvelocitytodestangles` (Patch 2224) had no measurement behind them. A barrier that stands at an angle to the map's axes was also wrong: up to 72 units/s off on CS:GO's de_canals.
