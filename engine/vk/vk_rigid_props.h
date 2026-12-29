@@ -150,6 +150,7 @@ static qboolean VKBE_QueueRigidProp(vk_rigid_run_t *run, batch_t *batch)
 	name = pass->prog->name;
 	if (!name || strncmp(name, "vmt/vertexlit", prefix) || (name[prefix] && name[prefix] != '#'))
 		return false;
+	VKBE_FullRateUnmipped(pass, shaderstate.curtexnums);
 	bits = VKBE_ApplyShaderBits(pass->shaderbits);
 	// The shader still applies the exact per-material discard; never
 	// group draws doing any colour/depth blend or non-solid primitive.

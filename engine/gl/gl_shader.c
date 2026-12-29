@@ -443,7 +443,7 @@ void GLSLWarm_Save(void)
 	else
 		glslwarm_dirty = false;
 }
-cvar_t r_halfrate = CVARFD("r_halfrate", "0", CVAR_ARCHIVE|CVAR_SHADERSYSTEM, "Use half-rate shading (where supported by gpu).");
+cvar_t r_halfrate = CVARFD("r_halfrate", "0", CVAR_ARCHIVE|CVAR_SHADERSYSTEM, "1 shades the walls, props and water of Source maps once for every four pixels: faster, their textures a little softer. Edges, fences, text and menus stay sharp. Needs Vulkan and a card that can do it.");
 
 extern cvar_t r_glsl_offsetmapping_reliefmapping;
 extern cvar_t r_drawflat;
@@ -7706,6 +7706,25 @@ static void Shader_Programify (parsestate_t *ps)
 	}
 }
 
+//FTESurf Patch 3025: what r_halfrate shades once per 2x2 pixels: the materials that cost the most and change the least from
+//one pixel to the next. It was everything but text: the menus, the HUD and every full screen effect too, so the whole
+//picture went coarse. Holes (fences, leaves) stay sharp, their outline is made by the shader.
+static qboolean Shader_HalfRatePass (const shader_t *s, const shaderpass_t *pass)
+{
+	static const char *const progs[] = {"vmt/lightmapped", "vmt/transition", "vmt/vertexlit", "vmt/water", "vmt/wateranim"};
+	const program_t *p = s->prog ? s->prog : pass->prog;
+	size_t i, len;
+	if (!p || !p->name || (s->usageflags & SUF_2D) || (pass->shaderbits & SBITS_ATEST_BITS) || strstr(p->name, "#MASK"))
+		return false;
+	for (i = 0; i < countof(progs); i++)
+	{
+		len = strlen(progs[i]);
+		if (!Q_strncasecmp(p->name, progs[i], len) && (!p->name[len] || p->name[len] == '#'))
+			return true;
+	}
+	return false;
+}
+
 static void Shader_Finish (parsestate_t *ps)
 {
 	shader_t *s = ps->s;
@@ -8391,12 +8410,10 @@ done:;
 		}
 	}
 
-	if (!r_halfrate.ival)
+	for (i = 0; i < s->numpasses; i++)
 	{
-		for (i = 0; i < s->numpasses; i++)
-		{
+		if (!r_halfrate.ival || !Shader_HalfRatePass(s, &s->passes[i]))
 			s->passes[i].shaderbits |= SBITS_MISC_FULLRATE;
-		}
 	}
 }
 /*

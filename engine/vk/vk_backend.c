@@ -4989,6 +4989,14 @@ static unsigned int VKBE_SunNameFacts(const program_t *program)
 }
 #endif
 
+//FTESurf Patch 3025: r_halfrate reads a texture's next smaller copy, which is why it goes soft. A texture without smaller
+//copies (the rocks of surf_boreas_css) went blocky instead, so what wears one stays at the full rate.
+static inline void VKBE_FullRateUnmipped(shaderpass_t *pass, const texnums_t *tex)
+{
+	if (!(pass->shaderbits & SBITS_MISC_FULLRATE) && tex && TEXLOADED(tex->base) && tex->base->vkimage && tex->base->vkimage->mipcount == 1)
+		pass->shaderbits |= SBITS_MISC_FULLRATE;
+}
+
 // Unlike GL, the Vulkan draw key includes the environment sentinel when loaded.
 static inline unsigned int VKBE_TexturePermutations(const texnums_t *tn)
 {
@@ -6042,8 +6050,7 @@ static int VKBE_WarmSourceMaterial(const shader_t *s, unsigned int target, unsig
 // the first reflection/refraction, even when the player already saw both.
 static int VKBE_WarmCaptureExtras(unsigned int target, unsigned int flip, qboolean fog, qboolean snow)
 {
-	extern cvar_t r_halfrate;
-	const unsigned int full = r_halfrate.ival ? 0 : SBITS_MISC_FULLRATE;
+	const unsigned int full = SBITS_MISC_FULLRATE;
 	unsigned int perm = fog ? PERMUTATION_FOG : 0;
 	int queued = 0;
 	program_t *p = Shader_FindGeneric("vmt/skyface", QR_VULKAN);
@@ -6097,7 +6104,7 @@ static qboolean VKBE_CanWarmWorld(const model_t *world)
 // MSAA changes the depth input, but the output is single-sampled, as in FSR.
 static void VKBE_WarmSpeedBlur(unsigned int target)
 {
-	extern cvar_t r_speedblur, r_halfrate, r_taa;
+	extern cvar_t r_speedblur, r_taa;
 	program_t *p;
 	if (!r_speedblur.ival || vkwarm.count >= VK_WARM_JOBS || Sys_DoubleTime() >= vkwarm.deadline)
 		return;
@@ -6106,7 +6113,7 @@ static void VKBE_WarmSpeedBlur(unsigned int target)
 	{
 		if (r_taa.ival && sh_config.texfmt[PTI_RGBA16F])
 			target = (target & ~PERMUTATION_BEM_RGB10) | PERMUTATION_BEM_FP16;
-		VKBE_WarmSourcePipeline(p, SHADER_CULL_FRONT, SBITS_MISC_NODEPTHTEST | (r_halfrate.ival ? 0 : SBITS_MISC_FULLRATE),
+		VKBE_WarmSourcePipeline(p, SHADER_CULL_FRONT, SBITS_MISC_NODEPTHTEST | SBITS_MISC_FULLRATE,
 			0, target & (PERMUTATION_BEM_FP16|PERMUTATION_BEM_RGB10), false);
 		Shader_ReleaseGeneric(p);
 	}
@@ -6116,8 +6123,8 @@ static void VKBE_WarmSpeedBlur(unsigned int target)
 // render pass even on foggy maps. A single-sample offscreen draw won't warm it.
 static void VKBE_WarmWeaponEffects(unsigned int target, unsigned int flip, qboolean fog)
 {
-	extern cvar_t r_halfrate, r_fog_progless;
-	const unsigned int full = r_halfrate.ival ? 0 : SBITS_MISC_FULLRATE;
+	extern cvar_t r_fog_progless;
+	const unsigned int full = SBITS_MISC_FULLRATE;
 	const unsigned int flags = BE_PipelineFlags(SHADER_CULL_FRONT | SHADER_POLYGONOFFSET, flip);
 	const unsigned int decal = full | SBITS_SRCBLEND_DST_COLOR | SBITS_DSTBLEND_SRC_COLOR;
 	program_t *p = Shader_FindGeneric("default2d", QR_VULKAN);
@@ -6138,8 +6145,7 @@ static void VKBE_WarmWeaponEffects(unsigned int target, unsigned int flip, qbool
 // FTESurf Patch 2813: a player's trail, and what else glows without a program, first met the water's views once they walked.
 static void VKBE_WarmWaterTrail(qboolean reflects, unsigned int reflecttarget, qboolean refracts)
 {
-	extern cvar_t r_halfrate;
-	const unsigned int additive = (r_halfrate.ival ? 0 : SBITS_MISC_FULLRATE) | SBITS_SRCBLEND_SRC_ALPHA | SBITS_DSTBLEND_ONE;
+	const unsigned int additive = SBITS_MISC_FULLRATE | SBITS_SRCBLEND_SRC_ALPHA | SBITS_DSTBLEND_ONE;
 	if (reflects)
 		VKBE_WarmSourcePipeline(shaderstate.programfixedemu[0], 0, additive, 0, reflecttarget, false);
 	if (refracts)
@@ -6150,9 +6156,8 @@ static void VKBE_WarmWaterTrail(qboolean reflects, unsigned int reflecttarget, q
 // view: 40 to 58 ms on the main thread, on 12 of 40 maps the only pipeline still built in the run.
 static void VKBE_WarmRampWear(unsigned int target, unsigned int flip, qboolean fog, qboolean reflects, unsigned int reflecttarget, qboolean refracts)
 {
-	extern cvar_t r_halfrate;
 	const cvar_t *on = Cvar_FindVar("r_rampwear");
-	const unsigned int bits = (r_halfrate.ival ? 0 : SBITS_MISC_FULLRATE) | SBITS_SRCBLEND_DST_COLOR | SBITS_DSTBLEND_SRC_COLOR;
+	const unsigned int bits = SBITS_MISC_FULLRATE | SBITS_SRCBLEND_DST_COLOR | SBITS_DSTBLEND_SRC_COLOR;
 	const unsigned int flags = SHADER_CULL_FRONT | SHADER_POLYGONOFFSET, perm = fog ? PERMUTATION_FOG : 0;
 	program_t *p;
 	if (!on || !on->ival || vkwarm.count >= VK_WARM_JOBS || Sys_DoubleTime() >= vkwarm.deadline)
@@ -6173,7 +6178,6 @@ static void VKBE_WarmRampWear(unsigned int target, unsigned int flip, qboolean f
 static void VKBE_WarmSunGlow(unsigned int target, unsigned int flip, qboolean reflects,
 	unsigned int reflecttarget, qboolean refracts, const char *entities)
 {
-	extern cvar_t r_halfrate;
 	const cvar_t *depth;
 	unsigned int flags, bits;
 	program_t *p;
@@ -6184,7 +6188,7 @@ static void VKBE_WarmSunGlow(unsigned int target, unsigned int flip, qboolean re
 	if (!p)
 		return;
 	flags = BE_PipelineFlags(SHADER_CULL_FRONT, flip);
-	bits = (r_halfrate.ival ? 0 : SBITS_MISC_FULLRATE) | SBITS_SRCBLEND_SRC_ALPHA | SBITS_DSTBLEND_ONE;
+	bits = SBITS_MISC_FULLRATE | SBITS_SRCBLEND_SRC_ALPHA | SBITS_DSTBLEND_ONE;
 	depth = Cvar_FindVar("vbsp_sun_depth");
 	if (depth && !depth->ival && strstr(entities, "\"env_sun\""))
 		VKBE_WarmSourcePipeline(p, flags, bits | SBITS_MISC_NODEPTHTEST, 0, target, true);
@@ -6200,8 +6204,7 @@ static void VKBE_WarmSunGlow(unsigned int target, unsigned int flip, qboolean re
 // sprites can draw without fog even when the loading view had fog (Pantheon).
 static void VKBE_WarmSprites(unsigned int target, unsigned int flip, unsigned int perm)
 {
-	extern cvar_t r_halfrate;
-	const unsigned int full = r_halfrate.ival ? 0 : SBITS_MISC_FULLRATE;
+	const unsigned int full = SBITS_MISC_FULLRATE;
 	const unsigned int flags = BE_PipelineFlags(SHADER_CULL_FRONT | SHADER_POLYGONOFFSET, flip);
 	unsigned int i;
 	for (i = 0; i < 2; ++i)
@@ -6222,14 +6225,13 @@ static void VKBE_WarmSprites(unsigned int target, unsigned int flip, unsigned in
 // Patch 2813: reflecttarget: the reflection's own target when it is neither the main view's nor the refraction's, else 0.
 static void VKBE_WarmFire(unsigned int target, unsigned int flip, qboolean capture, unsigned int reflecttarget, const char *entities)
 {
-	extern cvar_t r_halfrate;
 	program_t *p;
 	if (!entities || vkwarm.count >= VK_WARM_JOBS || !strstr(entities, "\"env_fire\"") || Sys_DoubleTime() >= vkwarm.deadline)
 		return;
 	p = Shader_FindGeneric("ftesurf_flame", QR_VULKAN);
 	if (p)
 	{
-		const unsigned int bits = (r_halfrate.ival ? 0 : SBITS_MISC_FULLRATE) |
+		const unsigned int bits = SBITS_MISC_FULLRATE |
 			SBITS_SRCBLEND_ONE | SBITS_DSTBLEND_ONE_MINUS_SRC_ALPHA;
 		VKBE_WarmSourcePipeline(p, SHADER_POLYGONOFFSET, bits, 0, target, false);
 		if (capture)
@@ -6252,8 +6254,7 @@ static void VKBE_WarmFire(unsigned int target, unsigned int flip, qboolean captu
 // only their common stock keys; no new shader_t or texture registrations.
 static void VKBE_WarmEffectView(unsigned int target, unsigned int flip, qboolean capture)
 {
-	extern cvar_t r_halfrate;
-	const unsigned int full = r_halfrate.ival ? 0 : SBITS_MISC_FULLRATE;
+	const unsigned int full = SBITS_MISC_FULLRATE;
 	const unsigned int opaque = full | SBITS_MISC_DEPTHWRITE | SBITS_SRCBLEND_ONE | SBITS_DSTBLEND_ZERO;
 	const unsigned int additive = full | SBITS_SRCBLEND_SRC_ALPHA | SBITS_DSTBLEND_ONE;
 	const unsigned int front = BE_PipelineFlags(SHADER_CULL_FRONT, flip);
@@ -6334,18 +6335,17 @@ static void VKBE_WarmVisibleMaterials(unsigned int target, unsigned int flip, qb
 #endif
 	if (vkwarm.count < VK_WARM_JOBS)
 	{	// FTESurf Patch 2479: the main view's sky faces too, not only the captures' (first sight of the sky: 6.5 ms)
-		extern cvar_t r_halfrate;
 		program_t *sky = Shader_FindGeneric("vmt/skyface", QR_VULKAN);
 		if (sky)
 		{
-			VKBE_WarmSourcePipeline(sky, 0, r_halfrate.ival ? 0 : SBITS_MISC_FULLRATE, 0, target, false);
+			VKBE_WarmSourcePipeline(sky, 0, SBITS_MISC_FULLRATE, 0, target, false);
 			Shader_ReleaseGeneric(sky);
 		}
 		// ...and the sky's depth mask, which views behind portals and water draw depth-only (7 ms on surf_tendies)
 		if ((sky = Shader_FindGeneric("depthonly", QR_VULKAN)) != NULL)
 		{
 			VKBE_WarmSourcePipeline(sky, BE_PipelineFlags(SHADER_CULL_FRONT, flip),
-				(r_halfrate.ival ? 0 : SBITS_MISC_FULLRATE) | SBITS_MISC_DEPTHWRITE | SBITS_MASK_BITS, 0, target, false);
+				SBITS_MISC_FULLRATE | SBITS_MISC_DEPTHWRITE | SBITS_MASK_BITS, 0, target, false);
 			Shader_ReleaseGeneric(sky);
 		}
 	}
@@ -6384,12 +6384,11 @@ static void VKBE_WarmVisibleMaterials(unsigned int target, unsigned int flip, qb
 			if (p && p->stockvkprogram && p->name && !strcmp(p->name, "ftesurf_portal") && s->remapto == s)
 			{
 				program_t *depth;
-				extern cvar_t r_halfrate;
 				VKBE_WarmSourcePipeline(p, VKBE_WarmFlags(s, flip), BE_PipelineBlend(s->passes[0].shaderbits), 0, target, false);
 				if (target && (depth = Shader_FindGeneric("depthonly", QR_VULKAN)) != NULL)
 				{
 					VKBE_WarmSourcePipeline(depth, BE_PipelineFlags(SHADER_CULL_FRONT, flip),
-						(r_halfrate.ival ? 0 : SBITS_MISC_FULLRATE) | SBITS_MISC_DEPTHWRITE | SBITS_MASK_BITS, 0, 0, false);
+						SBITS_MISC_FULLRATE | SBITS_MISC_DEPTHWRITE | SBITS_MASK_BITS, 0, 0, false);
 					Shader_ReleaseGeneric(depth);
 				}
 				continue;
@@ -6398,8 +6397,7 @@ static void VKBE_WarmVisibleMaterials(unsigned int target, unsigned int flip, qb
 			// not a second copy of the per-class shader parameters.
 			if (p->stockvkprogram && p->name && VKBE_SourceSunProgramIs(p->name, "ftesurf_smoke") && s->remapto == s)
 			{
-				extern cvar_t r_halfrate;
-				unsigned int bits = (r_halfrate.ival ? 0 : SBITS_MISC_FULLRATE) |
+				unsigned int bits = SBITS_MISC_FULLRATE |
 					SBITS_SRCBLEND_ONE | SBITS_DSTBLEND_ONE_MINUS_SRC_ALPHA;
 				VKBE_WarmSourcePipeline(p, SHADER_POLYGONOFFSET, bits, 0, target, false);
 				if (reflects || refracts)
@@ -6411,8 +6409,7 @@ static void VKBE_WarmVisibleMaterials(unsigned int target, unsigned int flip, qb
 			if (p->stockvkprogram && p->name && !strcmp(p->name, "defaultskin") &&
 				s->remapto == s && !s->wireframe && (s->passes[0].shaderbits & SBITS_MISC_DEPTHWRITE))
 			{
-				extern cvar_t r_halfrate;
-				unsigned int bits = (r_halfrate.ival ? 0 : SBITS_MISC_FULLRATE) |
+				unsigned int bits = SBITS_MISC_FULLRATE |
 					SBITS_MISC_DEPTHWRITE | SBITS_SRCBLEND_ONE | SBITS_DSTBLEND_ZERO;
 				VKBE_WarmSourcePipeline(p, VKBE_WarmFlags(s, flip), bits,
 					fogged && !s->materialnofog ? PERMUTATION_FOG : 0, target, false);
@@ -6526,6 +6523,9 @@ void VKBE_SourceWorldMapActive(void)
 		deadline = min(deadline, start + max(0.1, vk_source_world_warm_wait.value));
 #endif
 	VKBE_WarmFindPosed();	//FTESurf Patch 2487
+	for (mi = 0; mi < r_numshaders; mi++)	//FTESurf Patch 3025: before their pipelines are asked for
+		if (r_shaders[mi] && r_shaders[mi]->uses && r_shaders[mi]->numpasses)
+			VKBE_FullRateUnmipped(&r_shaders[mi]->passes[0], r_shaders[mi]->defaulttextures);
 	gamma = r_dither.ival || (V_UseSceneGamma() && (v_gamma.value != 1 || v_contrast.value != 1 ||
 		v_contrastboost.value != 1 || v_brightness.value != 0 || v_shadows.value > 0));
 	{	//FTESurf Patch 2491: r_hdr_framebuffer draws the scene into the float target too (vk_init.c hdrview)
@@ -7093,6 +7093,7 @@ static qboolean BE_TrySetupMeshProgram(program_t *p, const shader_t *tints, shad
 
 	{
 		extern cvar_t r_alphacoverage, r_linearblend;
+		VKBE_FullRateUnmipped(pass, shaderstate.curtexnums);
 		bits = VKBE_ApplyShaderBits(pass->shaderbits);
 		if (refract)
 			bits = VKBE_PaneBits(p, bits);
