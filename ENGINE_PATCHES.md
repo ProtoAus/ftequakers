@@ -1,5 +1,15 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 3039 — Christmas ends early (game QC only: new sh_xmasseason.qc; cl_winter.qc, m_home.qc, m_settings.qc)
+
+**Problem.** Lex, 29 Dec: "Can you turn off the christmas effect early for all users, people don't want the christmas anymore." r_christmas is 2 (auto) for nearly everyone, and auto meant 1 December to 8 January by the player's own clock.
+
+**Change.** The date rule stood three times (ClientQC, Settings, the snow on the main menu); it is one function now, Xmas_InSeason. It answers no before December 2027, so auto is off at once and comes back by itself next December. r_christmas 1 still turns everything on, and Settings, General, Christmas picks 1 when it is clicked out of season, as before (Patch 2597). r_christmas_date still pretends a date for tests.
+
+**Not changed.** Santa hats: they are items people own, and can take off. The sign-in gift of one runs on the server until 8 January (SURFD_CHRISTMAS_EVENT).
+
+**Verified.** tools/test_xmas_season.py: eleven dates, and it fails with the old rule. In the game on Vulkan, today's date: bhop_canals with auto has snow with the old game code and none with the new, with r_christmas 1 it has snow; the main menu has no flakes, Settings shows Off, On picks 1, Off picks 0. The older winter tests pass.
+
 ## Patch 3037 — No sun shadows on a sealed map (engine gl_shadow.c, vk_backend.c)
 
 **Problem.** Lex, 29 Dec, about surf_anubis: "those prop shadows are not actually native to anubis". A jackal statue threw a sharp shadow with ears across the floor and up a wall, on OpenGL and Vulkan alike (r_shadows 2, or the default where shadow maps are on).
