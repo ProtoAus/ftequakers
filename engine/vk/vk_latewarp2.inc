@@ -303,6 +303,9 @@ static void VKLW2_Record(int slotnum, uint32_t image, const struct vklw2set_s *s
 		vkCmdWriteTimestamp(cbuf, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, vklw2.queries, slotnum*2);
 	}
 	vkCmdBindDescriptorSets(cbuf, VK_PIPELINE_BIND_POINT_COMPUTE, vklw2.layout, 0, 1, &desc, 0, NULL);
+	//FTESurf Patch 2843: both dispatches are bound to both images, so both have their layout before the first
+	VKLW2_Barrier(cbuf, vklw2.image[image], compute, 0, VK_IMAGE_LAYOUT_UNDEFINED, compute, VK_ACCESS_SHADER_WRITE_BIT, VK_IMAGE_LAYOUT_GENERAL);
+	VKLW2_Barrier(cbuf, vklw2.tileimage.image, compute, 0, VK_IMAGE_LAYOUT_UNDEFINED, compute, VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT, VK_IMAGE_LAYOUT_GENERAL);
 	if (tiles)
 	{
 		VkMemoryBarrier mem = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
@@ -316,14 +319,12 @@ static void VKLW2_Record(int slotnum, uint32_t image, const struct vklw2set_s *s
 		mem.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
 		mem.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
 		vkCmdPipelineBarrier(cbuf, VK_PIPELINE_STAGE_TRANSFER_BIT, compute, 0, 1, &mem, 0, NULL, 0, NULL);
-		VKLW2_Barrier(cbuf, vklw2.tileimage.image, compute, 0, VK_IMAGE_LAYOUT_UNDEFINED, compute, VK_ACCESS_SHADER_WRITE_BIT, VK_IMAGE_LAYOUT_GENERAL);
 		vkCmdBindPipeline(cbuf, VK_PIPELINE_BIND_POINT_COMPUTE, vklw2.tiles);
 		vklw2.CmdDispatch(cbuf, (vklw2.tilesw + 7) / 8, (vklw2.tilesh + 7) / 8, 1);
 		mem.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
 		mem.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
 		vkCmdPipelineBarrier(cbuf, compute, compute, 0, 1, &mem, 0, NULL, 0, NULL);
 	}
-	VKLW2_Barrier(cbuf, vklw2.image[image], compute, 0, VK_IMAGE_LAYOUT_UNDEFINED, compute, VK_ACCESS_SHADER_WRITE_BIT, VK_IMAGE_LAYOUT_GENERAL);
 	vkCmdBindPipeline(cbuf, VK_PIPELINE_BIND_POINT_COMPUTE, vklw2.picture);
 	vklw2.CmdDispatch(cbuf, (vklw2.width + 7) / 8, (vklw2.height + 7) / 8, 1);
 	if (shot)
@@ -404,7 +405,7 @@ static void VKLW2_Dead(VkResult err, const char *where)
 	if (err != VK_ERROR_OUT_OF_DATE_KHR && err != VK_SUBOPTIMAL_KHR)
 		Sys_Printf("r_latewarp 2: %s: %s\n", where, VK_VKErrorToString(err));
 	if (err == VK_ERROR_DEVICE_LOST || err == VK_ERROR_SURFACE_LOST_KHR)
-		vk.devicelost = true;
+		VK_DeviceLost(where, err);
 	__atomic_store_n(&vklw2.dead, 1, __ATOMIC_RELEASE);
 	vk.neednewswapchain = true;	//the main thread's next refresh stops this thread and makes another
 }
@@ -653,6 +654,8 @@ static const char *VKLW2_WhyNot(void)	//NULL: it can run
 		return "this graphics driver lacks what it needs";
 	if (vksmooth.loaded)
 		return "NVIDIA Smooth Motion shows the frames itself";
+	if (vkhdr.on)
+		return "the window is in HDR";	//FTESurf Patch 3012: the presenter's compute shaders write a normal picture
 	if (vid.vr || !vk.khr_swapchain || (vk.dopresent != VK_DoPresent && !lw2.engaged))
 		return "something else presents the frames";
 	if (!WL_PresenterUsable())
@@ -729,8 +732,10 @@ static void VKLW2_JoinMaker(void)
 	vklw2.maker = NULL;
 	if (vklw2.makercache)
 	{
+		VK_PipelineCacheLock(true);	//FTESurf Patch 2930
 		if (vk.pipelinecache)
 			vkMergePipelineCaches(vk.device, vk.pipelinecache, 1, &vklw2.makercache);	//into vulkan.pcache, for the next start
+		VK_PipelineCacheLock(false);
 		vkDestroyPipelineCache(vk.device, vklw2.makercache, vkallocationcb);
 		vklw2.makercache = VK_NULL_HANDLE;
 	}
@@ -956,7 +961,7 @@ static void VKLW2_KeepDepth(VkImage src, VkImageLayout old, VkFormat format, uin
 		vkCmdCopyImage(cbuf, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, s->depth.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
 	}
 	set_image_layout(cbuf, src, aspect, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, old, fromaccess, from);
-	s->depth.layout = depth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+	s->depth.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;	//a copy, never an attachment, so not one of the depth layouts (VUID 01210)
 	set_image_layout(cbuf, s->depth.image, aspect, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
 		s->depth.layout, VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
 	vkEndCommandBuffer(cbuf);

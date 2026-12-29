@@ -3027,6 +3027,158 @@ writes (R at bit 0, G at 9, B at 18, exponent+15 at 27, scale 2^(e-9)), and is
 gated on the model actually being in that format so a Q1 map prints nothing
 rather than nonsense.
 */
+//FTESurf Patch 2881: one light sample as the level a white wall would have on screen, 0 to 1 and over.
+static float CL_LuxelLevel(const model_t *mod, const qbyte *samples, int i)
+{
+	float r, g, b;
+	if (mod->lightmaps.fmt == LM_E5BGR9)
+	{
+		unsigned int w = ((const unsigned int*)samples)[i];
+		float scale = pow(2, (float)((int)((w>>27)&0x1f) - 15) - 9);
+		r = ((w>>0)&0x1ff)*scale, g = ((w>>9)&0x1ff)*scale, b = ((w>>18)&0x1ff)*scale;
+	}
+	else if (mod->lightmaps.fmt == LM_RGB8)
+		r = samples[i*3+0]/255.0f, g = samples[i*3+1]/255.0f, b = samples[i*3+2]/255.0f;
+	else
+		r = g = b = samples[i]/255.0f;
+	return 0.2126f*r + 0.7152f*g + 0.0722f*b;
+}
+static int CL_SurfLuxels(const msurface_t *surf, int *smax, int *tmax)
+{
+	*smax = (surf->extents[0]>>surf->lmshift)+1;
+	*tmax = (surf->extents[1]>>surf->lmshift)+1;
+	return (surf->samples && !(surf->flags & (SURF_DRAWSKY|SURF_NODRAW))) ? *smax * *tmax : 0;
+}
+static float CL_SurfLevel(const model_t *mod, const msurface_t *surf, float *peak)
+{
+	int i, smax, tmax, n = CL_SurfLuxels(surf, &smax, &tmax);
+	double tot = 0;
+	*peak = 0;
+	for (i = 0; i < n; i++)
+	{
+		float l = CL_LuxelLevel(mod, surf->samples, i);
+		tot += l;
+		*peak = max(*peak, l);
+	}
+	return (n > 0) ? tot/n : 0;
+}
+//The sample at a point: the drawn mesh says where on the lightmap it is, for walls and terrain alike.
+static float CL_PointLevel(const model_t *mod, const msurface_t *surf, const vec3_t point)
+{
+	const mesh_t *m = surf->mesh;
+	int i, j, smax, tmax, s = 0, t = 0;
+	float best = FLT_MAX;
+	if (CL_SurfLuxels(surf, &smax, &tmax) <= 0)
+		return 0;
+	for (i = 0; m && m->xyz_array && m->lmst_array[0] && surf->lightmaptexturenums[0] >= 0 && i+2 < m->numindexes; i += 3)
+	{
+		const index_t *x = m->indexes + i;
+		vec3_t e1, e2, n, d, c;
+		float w[3], len, out;
+		VectorSubtract(m->xyz_array[x[1]], m->xyz_array[x[0]], e1);
+		VectorSubtract(m->xyz_array[x[2]], m->xyz_array[x[0]], e2);
+		VectorSubtract(point, m->xyz_array[x[0]], d);
+		CrossProduct(e1, e2, n);
+		len = DotProduct(n, n);
+		if (len <= 0)
+			continue;
+		CrossProduct(d, e2, c);
+		w[1] = DotProduct(c, n) / len;
+		CrossProduct(e1, d, c);
+		w[2] = DotProduct(c, n) / len;
+		w[0] = 1 - w[1] - w[2];
+		out = max(0, -min(w[0], min(w[1], w[2]))) * sqrt(sqrt(len)) + fabs(DotProduct(d, n)) / sqrt(len);
+		if (out < best)
+		{
+			vec2_t lm = {0, 0};
+			best = out;
+			for (j = 0; j < 3; j++)
+			{
+				w[j] = bound(0, w[j], 1);
+				lm[0] += w[j] * m->lmst_array[0][x[j]][0];
+				lm[1] += w[j] * m->lmst_array[0][x[j]][1];
+			}
+			s = (int)floor(lm[0] * mod->lightmaps.width) - surf->light_s[0];
+			t = (int)floor(lm[1] * mod->lightmaps.height) - surf->light_t[0];
+		}
+	}
+	s = bound(0, s, smax-1);
+	t = bound(0, t, tmax-1);
+	return CL_LuxelLevel(mod, surf->samples, t*smax + s);
+}
+typedef struct {float level, area;} facelevel_t;
+static int QDECL CL_FaceLevelCmp(const void *a, const void *b)
+{
+	const facelevel_t *x = a, *y = b;
+	return (x->level > y->level) - (x->level < y->level);
+}
+//The map's lit faces by area: the level half of it is under, and where its brightest tenth starts. As tools/maplight.py.
+static qboolean CL_MapLevel(const model_t *mod, float *typical, float *top)
+{
+	facelevel_t *f = Z_Malloc(sizeof(*f) * max(1, mod->nummodelsurfaces));
+	const msurface_t *surf = mod->surfaces + mod->firstmodelsurface;
+	double area = 0, sum = 0;
+	int i, j, n = 0;
+	float peak;
+	*typical = *top = 0;
+	for (i = 0; i < mod->nummodelsurfaces; i++, surf++)
+	{
+		const mesh_t *m = surf->mesh;
+		if (!m || !m->xyz_array || surf->styles[0] != 0)
+			continue;
+		f[n].level = CL_SurfLevel(mod, surf, &peak);
+		if (f[n].level <= 2/255.0f)	//all but black: mostly what nobody can see
+			continue;
+		f[n].area = 0;
+		for (j = 0; j+2 < m->numindexes; j += 3)
+		{
+			vec3_t e1, e2, c;
+			VectorSubtract(m->xyz_array[m->indexes[j+1]], m->xyz_array[m->indexes[j]], e1);
+			VectorSubtract(m->xyz_array[m->indexes[j+2]], m->xyz_array[m->indexes[j]], e2);
+			CrossProduct(e1, e2, c);
+			f[n].area += Length(c);
+		}
+		area += f[n++].area;
+	}
+	qsort(f, n, sizeof(*f), CL_FaceLevelCmp);
+	for (i = 0; i < n; i++)
+	{
+		sum += f[i].area;
+		if (!*typical && sum >= area*0.5)
+			*typical = f[i].level;
+		if (sum >= area*0.9)
+		{
+			*top = f[i].level;
+			break;
+		}
+	}
+	Z_Free(f);
+	return n > 0;
+}
+static void CL_LightHere_Plain(const msurface_t *surf, const vec3_t point, const char *texture)
+{
+	extern float r_autoexposure_value;
+	const model_t *mod = cl.worldmodel;
+	float here, mean, peak, typical, top, scale = R_FixedExposure() * r_autoexposure_value;
+	int smax, tmax;
+	if (!CL_MapLevel(mod, &typical, &top))
+		Con_Printf("This map has no baked light.\n");
+	else if (!surf || CL_SurfLuxels(surf, &smax, &tmax) <= 0)
+		Con_Printf("No baked light on this surface (%s): it draws at full brightness.\n", texture);
+	else
+	{
+		here = CL_PointLevel(mod, surf, point);
+		mean = CL_SurfLevel(mod, surf, &peak);
+		Con_Printf("Light here: %.0f of 255. This surface: %.0f on average, %.0f at its brightest (%s).\n",
+			min(1, here)*255, min(1, mean)*255, min(1, peak)*255, texture);
+		if (scale != 1)
+			Con_Printf("On your screen: %.0f, with brightness %g and automatic exposure %.2f.\n",
+				min(1, here*pow(scale, 1/2.2))*255, R_MapBrightness(), r_autoexposure_value);
+	}
+	if (typical > 0)
+		Con_Printf("This map: %.0f is typical, its brightest tenth starts at %.0f.\n", min(1, typical)*255, min(1, top)*255);
+}
+
 static void CL_LightHere_f(void)
 {
 	trace_t trace;
@@ -3040,7 +3192,7 @@ static void CL_LightHere_f(void)
 
 	if (!CL_TraceShaderUnderCrosshair(&trace, &shadername, &shader))
 	{
-		Con_Printf("[lighthere] tag=%s hit=nothing\n", tag);
+		Con_Printf((Cmd_Argc() < 2) ? "No surface under the crosshair.\n" : "[lighthere] tag=%s hit=nothing\n", tag);
 		return;
 	}
 
@@ -3051,6 +3203,10 @@ static void CL_LightHere_f(void)
 	//rather than as the world surface behind it.  Say so, instead of printing a
 	//confident line about the wrong face.
 	surf = Mod_GetSurfaceNearPoint(mod, trace.endpos);
+
+	CL_LightHere_Plain(surf, trace.endpos, shadername);	//FTESurf Patch 2881: in plain words; the rest is for a tag
+	if (Cmd_Argc() < 2)
+		return;
 
 	Con_Printf("[lighthere] tag=%s texture=%s at=%.0f %.0f %.0f world=%s\n",
 		tag, shadername, trace.endpos[0], trace.endpos[1], trace.endpos[2], mod->name);
@@ -3749,7 +3905,7 @@ void V_Init (void)
 	//ftesurf P173: r_showshaders, but printed once per press so it can be logged.
 	Cmd_AddCommandD ("shader_here", CL_ShaderHere_f, "shader_here [tag]\nPrints the material under the crosshair as one greppable line, plus its shader body. Bind it with a label -- bind f \"shader_here noise\" -- run with -condebug, and every press lands in qconsole.log.");
 	Cmd_AddCommandD ("solid_here", CL_SolidHere_f, "solid_here [tag]\nPrints whether the world geometry under the crosshair blocks a player, and its collision contents. Traces twice -- once hitting anything, once with the player's mask -- so \"there is geometry here but it does not stop you\" is distinguishable from \"there is nothing here\". Answers \"why is this solid\" the way shader_here answers \"what material is this\".");
-	Cmd_AddCommandD ("light_here", CL_LightHere_f, "light_here [tag]\nPrints the lighting state of the world surface under the crosshair: which lightmap atlas page it got (-1 means none, and it draws fully lit), its lightstyles, and the decoded mean/peak of its own lightmap block. Answers \"why is this fullbright\" -- a mean near 1 blames the map, a mean near 0 with a bright picture blames the renderer.");
+	Cmd_AddCommandD ("light_here", CL_LightHere_f, "light_here [tag]\nPrints how much baked light the map puts where you look, 0 to 255, and how bright the whole map is. With a tag it also prints the details: lightmap page, lightstyles and the decoded block.");
 #endif
 
 	Cvar_Register (&v_centermove, VIEWVARS);

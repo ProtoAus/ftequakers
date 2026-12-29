@@ -69,6 +69,8 @@ void ClientReliableWrite_Begin(client_t *cl, int c, int maxsize)
 	if (cl->controller)
 		Con_Printf("Writing %i to slave client's message buffer\n", c);
 	ClientReliableCheckBlock(cl, maxsize);
+	if (cl->signonmsgsize && !cl->num_backbuf)
+		Netchan_MessageCut(&cl->netchan, maxsize);	//FTESurf Patch 2788
 	ClientReliableWrite_Byte(cl, c);
 }
 
@@ -101,6 +103,7 @@ client_t *ClientReliableWrite_BeginSplit(client_t *cl, int svc, int svclen)
 
 sizebuf_t *ClientReliable_StartWrite(client_t *cl, int maxsize)
 {
+	qboolean split = !!cl->seat;	//its prefix is in the message already
 #ifdef MVD_RECORDING
 	if (cl == &demo.recorder)
 		return MVDWrite_Begin(dem_all, 0, maxsize);
@@ -118,8 +121,9 @@ sizebuf_t *ClientReliable_StartWrite(client_t *cl, int maxsize)
 
 	if (cl->num_backbuf)
 		return &cl->backbuf;
-	else
-		return &cl->netchan.message;
+	if (cl->signonmsgsize && !split)
+		Netchan_MessageCut(&cl->netchan, maxsize);
+	return &cl->netchan.message;
 }
 void ClientReliable_FinishWrite(client_t *cl)
 {

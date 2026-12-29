@@ -23,6 +23,20 @@ PRELUDE = r'''
 #include "hash.h"
 typedef int qboolean;
 typedef unsigned char qbyte;
+typedef uint64_t quint64_t;
+#define countof(a) (sizeof(a)/sizeof((a)[0]))
+#define MAX_OSPATH 1024
+#define Q_strncpyz(d,s,n) snprintf(d,n,"%s",s)
+static int mainthread=1;
+#define Sys_IsMainThread() mainthread
+#define Z_StrDup strdup
+#define WG_MAIN 0
+//the main thread's work: kept until it is run
+static void (*work_func[8])(void*,void*,size_t,size_t); static void *work_data[8]; static int works;
+static void COM_AddWork(int g, void (*f)(void*,void*,size_t,size_t), void *ctx, void *data, size_t a, size_t b) { (void)g;(void)ctx;(void)a;(void)b; assert(works<8); work_func[works]=f; work_data[works++]=data; }
+static void work_run(void) { int i; for(i=0;i<works;i++) work_func[i](NULL,work_data[i],0,0); works=0; }
+static char com_gamepath[MAX_OSPATH]="/game/", com_homepath[MAX_OSPATH];
+static qboolean com_homepathenabled;
 #define true 1
 #define false 0
 #define QDECL
@@ -45,6 +59,7 @@ static void Sys_UnlockMutex(void *m) { (void)m; }
 static void FS_ReloadPackFilesFlags(unsigned int flags) { (void)flags; }
 static void *fs_thread_mutex;
 static qboolean com_fschanged=true, com_fsneedreload;
+static void FS_FlushFSHashFull(void) { com_fschanged=true; }
 static int fs_puremode;
 static unsigned int fs_listgen;
 static hashtable_t filesystemhash;
@@ -58,12 +73,15 @@ struct searchpathfuncs_s {
  fsbucket_t supplied;
  int present;
  int (*FindFile)(searchpathfuncs_t *,flocation_t *,const char *,void *);
+ void *CreateFile;
 };
 typedef struct searchpath_s {
  struct searchpath_s *next, *nextpure;
  searchpathfuncs_t *handle;
  const char *logicalpath;
  unsigned int flags;
+ qboolean dirsknown;
+ unsigned int dirs[4096];
 } searchpath_t;
 static searchpath_t *com_searchpaths, *com_purepaths;
 typedef struct { int ival; } cvar_t;
@@ -72,6 +90,11 @@ cvar_t fs_loadstats={1};
 static int fs_finds;
 '''
 MAIN = r'''
+static void *lookup(const char *name)
+{
+ fsbucket_t *b=FS_HashFind(name,FS_HashName(name,strlen(name)));
+ return b?b->buck.data:NULL;
+}
 static void build(searchpathfuncs_t *h, int d, void (*add)(int,const char*,fsbucket_t*,void*))
 {
  int i; char name[100];
@@ -94,28 +117,28 @@ static void semantics(void) {
  searchpath_t b={NULL,NULL,&high,"map.pak",0};
  com_searchpaths=&a; a.next=&b;
  COM_FlushFSCache(false,true);
- assert(Hash_GetInsensitive(&filesystemhash,"MATERIALS/DUP.VTF")==&high);
+ assert(lookup("MATERIALS/DUP.VTF")==&high);
  assert(fs_hash_dups==1);
  //Same depth and deeper insertions must not replace the current winner.
  FS_AddFileHash(2,"materials/dup.vtf",NULL,&low);
- FS_AddFileHashUnsafe(3,"materials/dup.vtf",NULL,&low);
- assert(Hash_GetInsensitive(&filesystemhash,"MATERIALS/DUP.VTF")==&high);
- FS_AddFileHashUnsafe(0,"materials/dup.vtf",NULL,&low);
- assert(Hash_GetInsensitive(&filesystemhash,"MATERIALS/DUP.VTF")==&low);
+ FS_AddFileHash(3,"materials/dup.vtf",NULL,&low);
+ assert(lookup("MATERIALS/DUP.VTF")==&high);
+ FS_AddFileHash(0,"materials/dup.vtf",NULL,&low);
+ assert(lookup("MATERIALS/DUP.VTF")==&low);
  //Pure-path priority wins over ordinary mounts; pure-only skips normal paths.
  com_purepaths=&b; b.nextpure=NULL; com_fschanged=true;
  FS_RebuildFSHash(true);
- assert(Hash_GetInsensitive(&filesystemhash,"materials/dup.vtf")==&high);
+ assert(lookup("materials/dup.vtf")==&high);
  fs_puremode=2; com_fschanged=true; FS_RebuildFSHash(true);
- assert(Hash_GetInsensitive(&filesystemhash,"materials/dup.vtf")==&high);
+ assert(lookup("materials/dup.vtf")==&high);
  //Stale callbacks must not read freed package buckets, or insert a new key.
  com_fschanged=true;
  FS_AddFileHash(0,"not/visible",NULL,&low);
- FS_AddFileHashUnsafe(0,"not/visible",NULL,&low);
- assert(!Hash_GetInsensitive(&filesystemhash,"not/visible"));
+ FS_AddFileHash(0,"not/visible",NULL,&low);
+ assert(!lookup("not/visible"));
  com_purepaths=NULL; com_searchpaths=&a; a.next=NULL; fs_puremode=0;
  FS_RebuildFSHash(true);
- assert(Hash_GetInsensitive(&filesystemhash,"materials/dup.vtf")==&low);
+ assert(lookup("materials/dup.vtf")==&low);
  //Unchanged rehash does no work; failed lock leaves invalidation intact.
  { unsigned int n=fs_hash_rebuilds; FS_RebuildFSHash(true); assert(n==fs_hash_rebuilds);
  com_fschanged=true; lock_ok=0; FS_RebuildFSHash(true); assert(com_fschanged && n==fs_hash_rebuilds); lock_ok=1; }
@@ -131,7 +154,7 @@ static int find_file(searchpathfuncs_t *h, flocation_t *loc, const char *name, v
 static void assert_single_winner(const char *name, void *winner)
 {
  unsigned int i; int entries=0;
- assert(Hash_GetInsensitive(&filesystemhash,name)==winner);
+ assert(lookup(name)==winner);
  for (i=0;i<filesystemhash.numbuckets;i++) {
   bucket_t *b;
   for(b=filesystemhash.bucket[i];b;b=b->next) entries++;
@@ -172,27 +195,62 @@ static void incremental_mutation(void)
  assert_single_winner(name,&low);
  reset(); puts("incremental mutation: mixed-case duplicate deletion / reinsertion / shallower replacement PASS");
 }
+//Patch 2748: a package is not asked for one file's change unless it holds another copy, and is skipped where it has no such folder.
+static void packages(void)
+{
+ searchpathfuncs_t pack={.BuildHash=build,.name="Materials/a/b.vtf",.present=1,.FindFile=find_file};
+ searchpathfuncs_t dir={.BuildHash=build,.name="materials/A/b.vtf",.present=0,.FindFile=find_file};
+ searchpath_t lower={NULL,NULL,&pack,"/game/x.vpk",0};
+ searchpath_t higher={&lower,NULL,&dir,"/game/mod/",SPF_ISDIR};
+ com_searchpaths=&lower; FS_RebuildFSHash(true); assert_single_winner("materials/a/b.vtf",&pack);
+ assert(lower.dirsknown && !higher.dirsknown);
+ assert(FS_MayHold(&lower,"materials/a/*") && FS_MayHold(&lower,"MATERIALS/A/b*") && FS_MayHold(&lower,"materials/*/b.vtf"));
+ assert(FS_MayHold(&lower,"*") && FS_MayHold(&lower,"m*") && FS_MayHold(&lower,"materials\\zz/*") && FS_MayHold(&higher,"zz/*"));
+ assert(!FS_MayHold(&lower,"materials/zz/*") && !FS_MayHold(&lower,"data/saves/x/save*"));
+ com_searchpaths=&higher; com_fschanged=true; higher.handle=&dir;
+ { searchpathfuncs_t none={.BuildHash=build,.count=0,.FindFile=find_file,.name=NULL};
+ higher.handle=&none; FS_RebuildFSHash(true); assert_single_winner("materials/a/b.vtf",&pack); }
+ higher.handle=&dir;
+ //made, by game path and by system path: the folder's copy is first; removed: the package's comes back.
+ dir.present=1; FS_FlushFSHashWritten("materials/a/b.vtf"); assert_single_winner("materials/a/b.vtf",&dir);
+ dir.present=0; FS_FlushFSHashRemoved("materials/a/b.vtf"); assert_single_winner("materials/a/b.vtf",&pack);
+ dir.present=1; FS_FlushFSHashSystem("/game/mod//materials/a/b.vtf"); assert(!com_fschanged); assert_single_winner("materials/a/b.vtf",&dir);
+ dir.present=0; FS_FlushFSHashSystem("/game/mod/materials/a/b.vtf"); assert(!com_fschanged); assert_single_winner("materials/a/b.vtf",&pack);
+ //in the game's folder and in none that is mounted: nothing; outside it: the whole table is out of date.
+ FS_FlushFSHashSystem("/game/key.pem"); assert(!com_fschanged);
+ FS_FlushFSHashSystem("/game"); assert(com_fschanged);
+ FS_RebuildFSHash(true); FS_FlushFSHashSystem("/elsewhere/file"); assert(com_fschanged);
+ FS_RebuildFSHash(true); FS_FlushFSHashRemoved("materials/a/b.vtf"); assert_single_winner("materials/a/b.vtf",&pack);
+ //made by a loader thread, told by either way: the table is the main thread's, and changes when that takes the work.
+ mainthread=0; dir.present=1; FS_AddFileHash(1,"materials/a/b.vtf",NULL,&dir);
+ assert(works==1); assert_single_winner("materials/a/b.vtf",&pack);
+ mainthread=1; work_run(); assert_single_winner("materials/a/b.vtf",&dir);
+ mainthread=0; dir.present=0; FS_FlushFSHashRemoved("materials/a/b.vtf");
+ assert(works==1); assert_single_winner("materials/a/b.vtf",&dir);
+ mainthread=1; work_run(); assert_single_winner("materials/a/b.vtf",&pack);
+ reset(); puts("packages: folder filter, loose over packed, system paths, other threads PASS");
+}
 int main(void) {
- int i; uint64_t visits=0; char name[100]; double t,insert,lookup;
+ int i; uint64_t visits=0; char name[100]; double t,insert,found;
  searchpathfuncs_t assets={.BuildHash=build,.PollChanges=poll,.count=184000};
  searchpathfuncs_t duplicates={.BuildHash=build,.PollChanges=poll,.count=184000};
  searchpath_t lower={NULL,NULL,&duplicates,"duplicate pack",0};
  searchpath_t path={&lower,NULL,&assets,"synthetic",SPF_ISDIR};
- semantics(); incremental_mutation(); FS_LoadStats_Begin(); com_searchpaths=&path; t=Sys_DoubleTime(); FS_RebuildFSHash(true); insert=Sys_DoubleTime()-t;
+ semantics(); incremental_mutation(); packages(); FS_LoadStats_Begin(); com_searchpaths=&path; t=Sys_DoubleTime(); FS_RebuildFSHash(true); insert=Sys_DoubleTime()-t;
  assert(filesystemhash.numbuckets==FS_HASH_BUCKETS && fs_hash_files==184000 && fs_hash_dups==184000);
  t=Sys_DoubleTime();
  for(i=0;i<assets.count;i++) {
   snprintf(name,sizeof(name),"MATERIALS/SYNTHETIC/%03d/ASSET_%06d.VTF", i%997,i);
-  assert(Hash_GetInsensitive(&filesystemhash,name)==&assets);
+  assert(lookup(name)==&assets);
  }
- lookup=Sys_DoubleTime()-t;
+ found=Sys_DoubleTime()-t;
  //Deterministic total successful-lookup chain visits, independent of wall timing.
  for(i=0;i<(int)filesystemhash.numbuckets;i++) {
   uint64_t n=0; bucket_t *b;
   for(b=filesystemhash.bucket[i];b;b=b->next) n++;
   visits+=n*(n+1)/2;
  }
- printf("benchmark: files=%d duplicate_entries=184000 buckets=%u bucket_bytes=%zu insert_ms=%.3f mixed_lookup_ms=%.3f chain_visits=%llu\n",assets.count,filesystemhash.numbuckets,Hash_BytesForBuckets(filesystemhash.numbuckets),insert*1000,lookup*1000,(unsigned long long)visits);
+ printf("benchmark: files=%d duplicate_entries=184000 buckets=%u bucket_bytes=%zu insert_ms=%.3f mixed_lookup_ms=%.3f chain_visits=%llu\n",assets.count,filesystemhash.numbuckets,Hash_BytesForBuckets(filesystemhash.numbuckets),insert*1000,found*1000,(unsigned long long)visits);
  FS_LoadStats_Phase("synthetic index / lookup"); FS_LoadStats_End("synthetic");
  reset(); return 0;
 }
@@ -221,7 +279,7 @@ def main():
         binary = args.output / label
         #The control differs ONLY in bucket count; insertion and hash bodies remain production code.
         cfile.write_text(PRELUDE.replace('typedef struct searchpathfuncs_s', bucket+'\ntypedef struct searchpathfuncs_s', 1) + source + flush + stats + MAIN)
-        cmd = ['cc', '-std=gnu11', '-O2', '-Wall', '-Wextra', '-Wno-unused-parameter', '-Wno-unused-variable', '-Wno-sign-compare', '-I', str(ROOT / 'engine/qclib'), str(cfile), str(ROOT / 'engine/qclib/hash.c'), '-o', str(binary)]
+        cmd = ['cc', '-std=gnu11', '-O2', '-Wall', '-Wextra', '-Wno-unused-parameter', '-Wno-unused-variable', '-Wno-sign-compare', '-Wno-missing-field-initializers', '-I', str(ROOT / 'engine/qclib'), str(cfile), str(ROOT / 'engine/qclib/hash.c'), '-o', str(binary)]
         if args.sanitize:
             cmd[1:1] = ['-fsanitize=address,undefined', '-fno-omit-frame-pointer', '-g']
         print('+', ' '.join(cmd), flush=True)
@@ -231,7 +289,7 @@ def main():
         (args.output / f'{label}.log').write_text(run.stdout)
         print(run.stdout, end='', flush=True)
         run.check_returncode()
-        assert 'semantics:' in run.stdout and 'PASS' in run.stdout
+        assert 'semantics:' in run.stdout and 'packages:' in run.stdout
         assert re.search(r'fs: flush .*\(2 paths\).*\(1 rebuilds,', run.stdout)
         assert re.search(r'fs: phase synthetic index / lookup .*\(1 rebuilds\)', run.stdout)
         assert '184000 files indexed | hash valid' in run.stdout

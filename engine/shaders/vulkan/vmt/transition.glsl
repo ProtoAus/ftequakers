@@ -30,21 +30,25 @@
 !!argb envsrcspec=false
 !!argb envdefault=false
 !!argb nosnow=false
+!!argb ldrlight=false
 !!argb additive=false
+!!argi tints=0
 
 // $bumpmap2 rides s_specular, as in GL. Not here: LIGHTSTYLED (never set for a
 // Source BSP) and FAKESHADOWS (see lightmapped.glsl); GL's transition has no
 // radiosity normal mapping.
 
 #define SOURCE_LM_BICUBIC
+#define SOURCE_TINTS
 #include "sys/defs.h"
+#include "sys/source_tints.h"
 #include "sys/source_baked_light.h"
+#include "sys/source_ldrlight.h"
 #include "sys/source_cutout.h"
 #include "sys/source_seamless.h"
 #include "sys/source_world_bump.h"
 #include "sys/source_world_env.h"
 #include "sys/source_floor_snow.h"
-#define SOURCE_RADIAL_FOG
 #include "sys/fog.h"
 
 layout(location=0) varying vec2 tc;
@@ -84,14 +88,38 @@ void main()
 		base = mix(base, SourceBaseSample(s_upper, tc), blend);
 	}
 	float coverage = arg_masklt ? SourceCutoutCoverage(base.a, arg_mask) : -1.0;
+	vec4 bump = vec4(0.5, 0.5, 1.0, 1.0);
+#ifdef SOURCE_PROP_SUN
+	if (BUMP)
+#else
+	if (BUMP && REFLECTCUBEMASK)
+#endif
+	{
+		bump = SourceBaseSample(s_normalmap, tc);
+		// P251: lerp the texels by the diffuse's (reshaped) blend before
+		// unpacking, as lightmappedgeneric_ps2_3_x.h:378-382.
+		if (arg_bump2 && !arg_noblend)
+			bump = mix(bump, SourceBaseSample(s_specular, tc), blend);
+	}
+#ifdef SOURCE_PROP_SUN
+	if (BUMP)
+		source_sun_normal = normalize(mix(SourceBumpNormal(bump, true, false), vec3(0.0, 0.0, 1.0), snow.a));
+#endif
 	vec3 indirect;
 	vec3 light = SourceBakedLight(lm, 1.0, snow.a, indirect);
-	vec3 tint = pow(max(arg_color, vec3(0.0)), vec3(1.0 / 2.2));
+	vec3 tint = pow(max(TINT_COLOR, vec3(0.0)), vec3(1.0 / 2.2));
 	if (snow.a > 0.0)
 	{
 		if (arg_vertexcol)
 			base.rgb *= vertex.rgb;
-		base.rgb = SourceSnowAlbedo(base.rgb * e_colourident.rgb * tint, snow, indirect) * light;
+		base.rgb = SourceSnowAlbedo(base.rgb * e_colourident.rgb * tint, snow, indirect);
+		base.rgb = arg_ldrlight ? SourceLDRLit(base.rgb, light, 1.0) : base.rgb * light;
+	}
+	else if (arg_ldrlight)
+	{
+		if (arg_vertexcol)
+			base.rgb *= vertex.rgb;
+		base.rgb = SourceLDRLit(base.rgb * e_colourident.rgb * tint, light, 1.0);
 	}
 	else
 	{
@@ -105,18 +133,7 @@ void main()
 	base.rgb *= PropSunMultiplier();
 #endif
 	if (REFLECTCUBEMASK)
-	{
-		vec4 bump = vec4(0.5, 0.5, 1.0, 1.0);
-		if (BUMP)
-		{
-			bump = SourceBaseSample(s_normalmap, tc);
-			// P251: lerp the texels by the diffuse's (reshaped) blend before
-			// unpacking, as lightmappedgeneric_ps2_3_x.h:378-382.
-			if (arg_bump2 && !arg_noblend)
-				bump = mix(bump, SourceBaseSample(s_specular, tc), blend);
-		}
 		base.rgb = SourceEnvAdd(base.rgb, SourceBumpNormal(bump, BUMP, false), SourceEnvMask(base.a, bump.a, tc) * (1.0 - snow.a));
-	}
 	vec4 col = vec4(base.rgb, base.a * e_colourident.a * arg_alpha);
 	// GL's transition shader keeps fog on the lightmap view and preserves material alpha.
 	if (source_lightmap > 0.5)

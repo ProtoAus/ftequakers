@@ -619,8 +619,8 @@ qboolean R_DrawSkyroom(shader_t *skyshader)
 
 		  The constant was standing in for a real quantity: Source divides 3D
 		  skybox fog distances by the sky_camera scale (viewrender.cpp
-		  Enable3dSkyboxFog -- scale = 1/m_skybox3d.scale, then
-		  FogStart(GetSkyboxFogStart()*scale)).  FTE's skyroom renders the small
+		  Enable3dSkyboxFog, the start distance and the end distance
+		  alike).  FTE's skyroom renders the small
 		  geometry at true size and only moves the camera, so the same division
 		  is needed -- but the gamecode is what knows the scale, so the gamecode
 		  does it when it emits `skyroomfog` and the engine stops guessing 64.

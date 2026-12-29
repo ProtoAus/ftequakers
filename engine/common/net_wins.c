@@ -10197,6 +10197,10 @@ void IPX_CloseSocket (int socket)
 #endif
 #endif
 
+#if defined(SERVERONLY) && defined(__linux__)
+#include <sys/syscall.h>
+#endif
+double net_waketime;	//FTESurf Patch 2771: when the last wait for packets ended (0: this build does not say)
 #ifdef HAVE_EPOLL
 static qboolean stdin_ready;
 static qboolean stdin_epolling;
@@ -10222,8 +10226,28 @@ qboolean NET_Sleep(float seconds, qboolean stdinissocket)
 			epoll_ctl(epoll_fd, EPOLL_CTL_DEL, STDIN_FILENO, &event);
 	}
 
+	n = -1;
+#if defined(SERVERONLY) && defined(SYS_epoll_pwait2)
+	{	//FTESurf Patch 2771: whole milliseconds, cut short, woke a server up to 1 ms early to sleep again (Linux 5.11)
+		static qboolean nopwait2;
+		struct {long long sec, nsec;} ts;	//the kernel's 64-bit timespec on every ABI
+		seconds = bound(0, seconds, 4);
+		ts.sec = (long long)seconds;
+		ts.nsec = (long long)((seconds - ts.sec)*1000000000.0);
+		if (!nopwait2)
+		{
+			n = syscall(SYS_epoll_pwait2, epoll_fd, waitevents, countof(waitevents), &ts, NULL, 0);
+			if (n < 0 && (errno == ENOSYS || errno == EPERM))
+				nopwait2 = true;
+		}
+		waitms = nopwait2?bound(0, (int)(seconds*1000), 4*1000):-1;
+	}
+#else
 	waitms = bound(0, (int)(seconds*1000), 4*1000);
-	n = epoll_wait(epoll_fd, waitevents, countof(waitevents), waitms);
+#endif
+	if (waitms >= 0)
+		n = epoll_wait(epoll_fd, waitevents, countof(waitevents), waitms);
+	net_waketime = Sys_DoubleTime();
 	if (n < 0)
 	{
 		int err = errno;

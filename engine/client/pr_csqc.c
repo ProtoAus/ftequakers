@@ -86,6 +86,8 @@ static char csqc_printbuffer[8192];
 #define CSQCPROGSGROUP "CSQC progs control"
 cvar_t	pr_csqc_maxedicts = CVAR("pr_csqc_maxedicts", "65536");	//not tied to protocol nor server. can be set arbitrarily high, except for memory allocations.
 cvar_t	pr_csqc_memsize = CVAR("pr_csqc_memsize", "-1");
+//FTESurf Patch 2936: takes effect at once, in both directions
+static cvar_t	pr_csqc_jit = CVARFD("pr_csqc_jit", "1", CVAR_ARCHIVE|CVAR_NOTFROMSERVER, "Turns the client's game code into machine code as it runs, on 64-bit PCs. Faster. 0 interprets it, as before.");
 cvar_t	cl_csqcdebug = CVAR("cl_csqcdebug", "0");	//prints entity numbers which arrive (so I can tell people not to apply it to players...)
 static cvar_t	cl_csqc_nodeprecate = CVARAD("cl_csqc_nodeprecate", "0", "dpcompat_nocsqcwarnings", "When set, disables deprecation warnings.");
 cvar_t  cl_nocsqc = CVAR("cl_nocsqc", "0");
@@ -311,7 +313,7 @@ static void CSQC_FindGlobals(qboolean nofuncs)
 		csqcg.predinput_apply = csqcg.predinput_origin = csqcg.predinput_velocity = NULL;
 		csqcg.predinput_onground = csqcg.predinput_pmtype = csqcg.predinput_forceduck = NULL;
 		csqcg.predinput_sequence_lo = csqcg.predinput_sequence_hi = csqcg.predinput_held = NULL;
-		csqcg.predinput_entgravity = csqcg.predinput_version = csqcg.predinput_noclipspeed = NULL;
+		csqcg.predinput_entgravity = csqcg.predinput_version = csqcg.predinput_noclipspeed = csqcg.predinput_carry = NULL;
 		csqcg.CSQC_PredictGroundVelocity = 0;
 		csqcg.predground_active = NULL;
 		csqcg.CSQC_PredictPlayerMove = 0;	//FTESurf P335: an untrusted module must not rewrite predicted movement
@@ -319,7 +321,7 @@ static void CSQC_FindGlobals(qboolean nofuncs)
 		csqcg.predmove_bvfired = csqcg.predmove_offset = NULL;
 		csqcg.predmove_bvset = csqcg.predmove_bvsetflag = csqcg.predmove_wasground = NULL;
 		csqcg.predmove_onground = csqcg.predmove_pmtype = csqcg.predmove_buttons = csqcg.predmove_fixangle = NULL;
-		csqcg.predmove_ticks = NULL;
+		csqcg.predmove_ticks = csqcg.predmove_viewheight = NULL;
 		csqcg.predmove_mins = csqcg.predmove_maxs = csqcg.predmove_anglesnap = csqcg.predmove_cmdangles = NULL;
 		csqcg.input_sequence = NULL;
 		csqcg.input_angles = csqcg.input_movevalues = csqcg.input_buttons = csqcg.input_impulse = csqcg.input_lightlevel = csqcg.input_servertime = NULL;
@@ -667,7 +669,12 @@ static void QCBUILTIN PF_cvar (pubprogfuncs_t *prinst, struct globalvars_s *pr_g
 
 	str = PR_GetStringOfs(prinst, OFS_PARM0);
 
-	if (!strcmp(str, "vid_conwidth"))
+	if (str[0] != 'v' || strncmp(str, "vid_con", 7))
+	{	//nearly every call: a thousand a frame
+		var = PF_Cvar_FindOrGet (str);
+		G_FLOAT(OFS_RETURN) = (var && !(var->flags & CVAR_NOUNSAFEEXPAND)) ? var->value : 0;
+	}
+	else if (!strcmp(str, "vid_conwidth"))
 	{
 		if (!csqc_isdarkplaces)	//don't warn when its unfixable...
 			csqc_deprecated("vid_conwidth - use (vector)getviewprop(VF_SCREENVSIZE)");
@@ -2108,6 +2115,237 @@ static void QCBUILTIN PF_R_RopeSpan(pubprogfuncs_t *prinst, struct globalvars_s 
 		VectorAdd(pos, side, plus);
 	}
 	G_FLOAT(OFS_RETURN) = 1;
+}
+
+/*FTESurf Patch 2759: cl_fx.qc's electric arc, after R_BeginPolygon: ten jittered quads facing the eye, the same float steps
+  as the script's. shape: the jitter's size, half the width, 1 to taper to one unit. Four vertices a fan as R_RopeSpan's.*/
+static void QCVectorNormalize(float *v)
+{	//PF_normalize's
+	float len = sqrt((float)(v[0]*v[0] + v[1]*v[1] + v[2]*v[2]));
+	if (len == 0)
+		VectorClear(v);
+	else
+	{
+		len = 1 / len;
+		VectorScale(v, len, v);
+	}
+}
+static void QCBUILTIN PF_R_ArcSpan(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	VM_VECTORARG(eye, OFS_PARM0);
+	VM_VECTORARG(p, OFS_PARM1);
+	VM_VECTORARG(q, OFS_PARM2);
+	VM_VECTORARG(shape, OFS_PARM3);
+	VM_VECTORARG(rgb, OFS_PARM4);
+	float seed = G_FLOAT(OFS_PARM5), len, inv, dot, ha, hb, half = shape[1];
+	const vec3_t zaxis = {0, 0, 1};
+	vec3_t dir, side, up, pa, pb, along, away, sp;
+	int k, j, v;
+
+	G_FLOAT(OFS_RETURN) = 0;
+	if (!csqc_poly_shader || csqc_poly_2d || R2D_Flush != CSQC_PolyFlush || cl_numstrisvert != csqc_poly_startvert)
+		return;
+	VectorSubtract(q, p, dir);
+	len = sqrt(DotProduct(dir, dir));
+	inv = 1 / len;
+	VectorScale(dir, inv, dir);
+	CrossProduct(dir, zaxis, side);
+	QCVectorNormalize(side);
+	dot = DotProduct(side, side);
+	if (dot < 0.5f)
+		VectorSet(side, 1, 0, 0);
+	CrossProduct(side, dir, up);
+	VectorCopy(p, pb);
+	for (k = 1; k <= 10; k++)
+	{
+		float at = len * k / 10;
+		VectorCopy(pb, pa);
+		VectorMA(p, at, dir, pb);
+		if (k < 10)
+		{	//the arc's own shape, the same every frame: hashed from its seed and the segment
+			float a = sin((float)(seed + k * 12.9898f)), b = sin((float)(seed + k * 78.233f));
+			a *= 43758.5453f;
+			b *= 43758.5453f;
+			a = (a - (float)floor(a)) * 2 - 1;
+			b = (b - (float)floor(b)) * 2 - 1;
+			for (j = 0; j < 3; j++)
+				pb[j] += (side[j] * a + up[j] * b) * shape[0];
+		}
+		VectorSubtract(pb, pa, along);
+		VectorSubtract(pa, eye, away);
+		CrossProduct(along, away, sp);
+		dot = DotProduct(sp, sp);
+		if (!(dot > 0.0001f))
+			continue;
+		QCVectorNormalize(sp);
+		ha = hb = half;
+		if (shape[2])
+		{
+			ha = half + (0.5f - half) * (k - 1) / 10;
+			hb = half + (0.5f - half) * k / 10;
+		}
+		v = cl_numstrisvert;
+		if (v + 4 > cl_maxstrisvert)
+			cl_stris_ExpandVerts(v + 64);
+		for (j = 0; j < 3; j++)
+		{
+			float sa = sp[j] * ha, sb = sp[j] * hb;
+			cl_strisvertv[v][j] = pa[j] - sa;
+			cl_strisvertv[v+1][j] = pa[j] + sa;
+			cl_strisvertv[v+2][j] = pb[j] + sb;
+			cl_strisvertv[v+3][j] = pb[j] - sb;
+		}
+		Vector2Set(cl_strisvertt[v], 0, (k - 1) / 10.0f);
+		Vector2Set(cl_strisvertt[v+1], 1, (k - 1) / 10.0f);
+		Vector2Set(cl_strisvertt[v+2], 1, k / 10.0f);
+		Vector2Set(cl_strisvertt[v+3], 0, k / 10.0f);
+		for (j = v; j < v + 4; j++)
+		{
+			VectorCopy(rgb, cl_strisvertc[j]);
+			cl_strisvertc[j][3] = 1;
+		}
+		cl_numstrisvert += 4;
+		PF_R_PolygonEnd(prinst, pr_globals);
+	}
+	G_FLOAT(OFS_RETURN) = 1;
+}
+
+/*FTESurf Patch 2758: float(int *set, vector eye, vector fwd, vector right, vector up, float time, vector counts, float mode)
+  smokevol_draw: cl_emit.qc's SmokeVol_Draw from its sort on, up to 1024 turning billboards a frame, blended and so far to
+  near. The same float steps as the script's, so the same order and the same corners. set: org col (vectors) ang rot
+  alpha half mat vol vis perm dist ord dist2 (floats) mats (strings); counts: particles, last frame's drawn list, materials;
+  mode 1 sort (the eye moved), 2 filter (it moved or turned, or a volume's visibility changed). Returns the list's length.*/
+static void QCBUILTIN PF_cs_smokevol_draw(pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	const int *set = PR_GetReadQCPtr(prinst, G_INT(OFS_PARM0), 14*sizeof(int));
+	VM_VECTORARG(eye, OFS_PARM1);
+	VM_VECTORARG(fwd, OFS_PARM2);
+	VM_VECTORARG(right, OFS_PARM3);
+	VM_VECTORARG(up, OFS_PARM4);
+	float now = G_FLOAT(OFS_PARM5);
+	unsigned int n = G_VECTOR(OFS_PARM6)[0], drawn = G_VECTOR(OFS_PARM6)[1], mats = G_VECTOR(OFS_PARM6)[2];
+	unsigned int mode = G_FLOAT(OFS_PARM7), i, j, k, v;
+	const vec3_t *org, *col;
+	const float *ang, *rot, *alpha, *half, *mat, *vol, *vis;
+	const string_t *matname;
+	float *perm, *dist, *ord, *dist2;
+	float *f[11];
+	int last = -1;
+
+	G_FLOAT(OFS_RETURN) = 0;
+	if (!set || !n || n > 65536 || drawn > n || !mats || mats > 256)
+		return;
+	org = PR_GetReadQCPtr(prinst, set[0], sizeof(*org)*n);
+	col = PR_GetReadQCPtr(prinst, set[1], sizeof(*col)*n);
+	matname = PR_GetReadQCPtr(prinst, set[13], sizeof(*matname)*mats);
+	for (i = 0, k = !!org && !!col && !!matname; i < countof(f); i++)
+	{	//vol and vis are per volume, never more of them than particles
+		f[i] = PR_GetWriteQCPtr(prinst, set[2+i], sizeof(float)*n);
+		k &= !!f[i];
+	}
+	if (!k)
+	{
+		PR_BIError(prinst, "smokevol_draw: invalid array\n");
+		return;
+	}
+	ang = f[0], rot = f[1], alpha = f[2], half = f[3], mat = f[4], vol = f[5], vis = f[6], perm = f[7], dist = f[8], ord = f[9], dist2 = f[10];
+
+	if (mode & 1)
+	{	//last frame's order is nearly this one's: an insertion sort
+		for (k = 0; k < n; k++)
+		{
+			vec3_t d;
+			float p = perm[k], len;
+			i = p;
+			if (i >= n)
+				return;
+			VectorSubtract(org[i], eye, d);
+			len = sqrt(DotProduct(d, d));
+			for (j = k; j > 0 && dist[j-1] < len; j--)
+			{
+				perm[j] = perm[j-1];
+				dist[j] = dist[j-1];
+			}
+			perm[j] = p;
+			dist[j] = len;
+		}
+	}
+	if (mode & 2)
+	{
+		for (drawn = k = 0; k < n; k++)
+		{
+			vec3_t d;
+			i = perm[k];
+			if (i >= n || (unsigned int)vol[i] >= n || !vis[(unsigned int)vol[i]])
+				continue;
+			VectorSubtract(org[i], eye, d);
+			if (DotProduct(d, fwd) < -half[i])
+				continue;	//wholly behind the eye
+			ord[drawn] = perm[k];
+			dist2[drawn++] = dist[k];
+		}
+	}
+	for (j = 0; j < drawn; j++)
+	{
+		float h, al, an, c, s;
+		vec3_t rr, uu;
+		i = ord[j];
+		if (i >= n || (unsigned int)mat[i] >= mats)
+			continue;
+		h = half[i];
+		al = dist2[j] / h - 0.5f;
+		al = alpha[i] * (al < 0 ? 0 : al > 1 ? 1 : al);	//fades out inside its own radius
+		if (al <= 0.004f)
+			continue;
+		an = (ang[i] + rot[i] * now) * (3.14159f / 180.0f);	//the scripts' M_PI
+		c = cos(an);
+		s = sin(an);
+		for (k = 0; k < 3; k++)
+		{
+			rr[k] = (right[k] * c + up[k] * s) * h;
+			uu[k] = (up[k] * c - right[k] * s) * h;
+		}
+		if ((int)mat[i] != last)
+		{	//R_BeginPolygon
+			shader_t *shader = PR_R_PolygonShader(PR_GetString(prinst, matname[(unsigned int)mat[i]]), false);
+			last = mat[i];
+			if (R2D_Flush && (R2D_Flush != CSQC_PolyFlush || csqc_poly_shader != shader || csqc_poly_flags != BEF_NOSHADOWS || csqc_poly_2d))
+				R2D_Flush();
+			if (!R2D_Flush)
+			{
+				csqc_poly_origvert = cl_numstrisvert;
+				csqc_poly_origidx = cl_numstrisidx;
+			}
+			R2D_Flush = CSQC_PolyFlush;
+			csqc_poly_shader = shader;
+			csqc_poly_flags = BEF_NOSHADOWS;
+			csqc_poly_2d = false;
+			csqc_poly_startvert = cl_numstrisvert;
+			csqc_poly_startidx = cl_numstrisidx;
+		}
+		v = cl_numstrisvert;
+		if (v + 4 > cl_maxstrisvert)
+			cl_stris_ExpandVerts(v + 64);
+		for (k = 0; k < 3; k++)
+		{
+			cl_strisvertv[v][k] = org[i][k] - rr[k] + uu[k];
+			cl_strisvertv[v+1][k] = org[i][k] + rr[k] + uu[k];
+			cl_strisvertv[v+2][k] = org[i][k] + rr[k] - uu[k];
+			cl_strisvertv[v+3][k] = org[i][k] - rr[k] - uu[k];
+		}
+		Vector2Set(cl_strisvertt[v], 0, 0);
+		Vector2Set(cl_strisvertt[v+1], 1, 0);
+		Vector2Set(cl_strisvertt[v+2], 1, 1);
+		Vector2Set(cl_strisvertt[v+3], 0, 1);
+		for (k = v; k < v + 4; k++)
+		{
+			VectorCopy(col[i], cl_strisvertc[k]);
+			cl_strisvertc[k][3] = al;
+		}
+		cl_numstrisvert += 4;
+		PF_R_PolygonEnd(prinst, pr_globals);
+	}
+	G_FLOAT(OFS_RETURN) = drawn;
 }
 
 //input is a line of verts, output is a quad strip
@@ -5937,14 +6175,19 @@ static int PR_CSQC_NamedBuiltinUnsupported(const char *name);
 static void QCBUILTIN PF_checkextension (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
 {
 	const char *extname = PR_GetStringOfs(prinst, OFS_PARM0);
-	int i, ebi;
-	for (i = 0; i < QSG_Extensions_count; i++)
+	static unsigned short last[64];	//where the name at this address was found last time: tried first
+	unsigned short *l = &last[(((size_t)extname * 0x9E3779B1u) >> 16) & (countof(last)-1)];
+	int i = *l, ebi;
+	if (i >= QSG_Extensions_count || !QSG_Extensions[i].name || strcmp(QSG_Extensions[i].name, extname))
+		i = 0;
+	for (; i < QSG_Extensions_count; i++)
 	{
 		if (!QSG_Extensions[i].name)
 			continue;
 
 		if (!strcmp(QSG_Extensions[i].name, extname))
 		{
+			*l = i;
 			if (QSG_Extensions[i].extensioncheck)
 			{
 				extcheck_t ctx = {prinst->parms->user, cls.fteprotocolextensions, cls.fteprotocolextensions2};
@@ -7067,9 +7310,7 @@ void CSQC_EntStateToCSQC(unsigned int flags, float lerptime, entity_state_t *src
 	}
 
 	ent->v->movetype = src->u.q1.pmovetype;
-	ent->v->velocity[0] = src->u.q1.velocity[0] * (1/8.0);
-	ent->v->velocity[1] = src->u.q1.velocity[1] * (1/8.0);
-	ent->v->velocity[2] = src->u.q1.velocity[2] * (1/8.0);
+	VectorCopy(src->u.q1.exactvelocity, ent->v->velocity);	//P2970
 
 	if (model)
 	{
@@ -8623,6 +8864,8 @@ static struct {
 	{"R_EndPolygonRibbon",		PF_R_PolygonEndRibbon, 0},
 	{"R_RopeSpan",				PF_R_RopeSpan,			0},
 	{"addtrisoup_simple",		PF_R_AddTrisoup_Simple,	0},
+	{"R_ArcSpan",			PF_R_ArcSpan,			0},	//FTESurf Patch 2759
+	{"smokevol_draw",		PF_cs_smokevol_draw,	0},	//FTESurf Patch 2758
 
 	{"getproperty",				PF_R_GetViewFlag,	309},				// #309 vector/float(float property) getproperty (EXT_CSQC_1)
 
@@ -8681,6 +8924,11 @@ static struct {
 	{"worldmesh_stats",		PF_cs_worldmesh_stats,	0},
 #ifdef AVAIL_GZDEC
 	{"file_pack",			PF_file_pack,			0},	//FTESurf Patch 2727
+	{"buf_readlines",		PF_buf_readlines,		0},	//FTESurf Patch 2749
+	{"buf_matchfile",		PF_buf_matchfile,		0},
+	{"buf_digestchain",		PF_buf_digestchain,		0},
+	{"buf_tally",			PF_buf_tally,			0},
+	{"buf_diffcols",		PF_buf_diffcols,		0},
 #endif
 	{"lines_width",			PF_cs_lines_width,		0},	//FTESurf Patch 645, pr_csqc_lines.inc
 	{"lines_segment",		PF_cs_lines_segment,	0},
@@ -9959,6 +10207,7 @@ qboolean CSQC_Init (qboolean anycsqc, const char *csprogsname, unsigned int chec
 	csqcprogparms.autocompile = PR_COMPILEIGNORE;//enum {PR_NOCOMPILE, PR_COMPILENEXIST, PR_COMPILECHANGED, PR_COMPILEALWAYS} autocompile;
 
 	csqcprogparms.gametime = &csqctime;
+	csqcprogparms.jit = &pr_csqc_jit.ival;
 #ifdef MULTITHREAD
 	csqcprogparms.usethreadedgc = pr_gc_threaded.ival;
 	csqcprogparms.gcwritewatch = pr_gc_writewatch.ival;
@@ -10585,6 +10834,7 @@ void CSQC_RegisterCvarsAndThings(void)
 #endif
 	Cvar_Register(&pr_csqc_formenus, CSQCPROGSGROUP);
 	Cvar_Register(&pr_csqc_memsize, CSQCPROGSGROUP);
+	Cvar_Register(&pr_csqc_jit, CSQCPROGSGROUP);
 	Cvar_Register(&pr_csqc_maxedicts, CSQCPROGSGROUP);
 	Cvar_Register(&cl_csqcdebug, CSQCPROGSGROUP);
 	Cvar_Register(&cl_nocsqc, CSQCPROGSGROUP);
@@ -12541,7 +12791,7 @@ qboolean CSQC_PredictsHeld(void)
 int CSQC_PredictPlayerPreMove(int seat, const usercmd_t *cmd, float offsetmsec)
 {
 	pmpreinput_t input;
-	float flags, value, gravity = 0;
+	float flags, value, gravity = 0, carry = -1;
 	qboolean setgravity = false;
 	void *pr_globals;
 	int slot;
@@ -12574,7 +12824,9 @@ int CSQC_PredictPlayerPreMove(int seat, const usercmd_t *cmd, float offsetmsec)
 	if (csqcg.predinput_entgravity)
 		*csqcg.predinput_entgravity = movevars.entgravity;
 	if (csqcg.predinput_version)
-		*csqcg.predinput_version = 2241;
+		*csqcg.predinput_version = 2973;
+	if (csqcg.predinput_carry)
+		*csqcg.predinput_carry = pmove.msec_carry;
 	if (csqcg.predinput_noclipspeed)
 		*csqcg.predinput_noclipspeed = 0;
 	pr_globals = PR_globals(csqcprogs, PR_CURRENT);
@@ -12586,7 +12838,7 @@ int CSQC_PredictPlayerPreMove(int seat, const usercmd_t *cmd, float offsetmsec)
 
 	/* Check floats before casting; NaN/Inf/out-of-range casts are undefined. */
 	flags = *csqcg.predinput_apply;
-	if (IS_NAN(flags) || flags < 0 || flags > (PMPI_ALL | PMPI_GRAVITY) || flags != (int)flags)
+	if (IS_NAN(flags) || flags < 0 || flags > (PMPI_ALL | PMPI_GRAVITY | PMPI_CARRY) || flags != (int)flags)
 		goto invalid;
 	if ((int)flags & PMPI_GRAVITY)
 	{
@@ -12598,6 +12850,15 @@ int CSQC_PredictPlayerPreMove(int seat, const usercmd_t *cmd, float offsetmsec)
 		gravity = value;
 		setgravity = true;
 		flags = (int)flags & ~PMPI_GRAVITY;
+	}
+	if ((int)flags & PMPI_CARRY)
+	{
+		if (!csqcg.predinput_carry)
+			goto invalid;
+		carry = *csqcg.predinput_carry;
+		if (IS_NAN(carry) || carry < 0 || carry >= (movevars.ticrate < 0.001f ? 0.015f : movevars.ticrate))
+			carry = -1;	/* a save made at another tick rate: the server does not put it back either */
+		flags = (int)flags & ~PMPI_CARRY;
 	}
 	memset(&input, 0, sizeof(input));
 	input.flags = (int)flags;
@@ -12632,6 +12893,8 @@ int CSQC_PredictPlayerPreMove(int seat, const usercmd_t *cmd, float offsetmsec)
 	}
 	if (!PM_ApplyPreInput(&pmove, &input))
 		goto invalid;
+	if (carry >= 0)
+		pmove.msec_carry = carry;	/* P2973: a save's own, which the server's snapshot puts back */
 	if (setgravity)
 		movevars.entgravity = gravity;	/* this piece only: cl_pred.c resets it before the next */
 	if (csqcg.predinput_noclipspeed && movevars.noclipsmooth && (cmd->buttons & BUTTON_NOCLIP_SMOOTH) &&
@@ -12817,6 +13080,8 @@ void CSQC_PredictPlayerMove(int seat, const usercmd_t *cmd, const float *preorig
 		VectorCopy(pmove.player_mins, csqcg.predmove_mins);
 	if (csqcg.predmove_maxs)
 		VectorCopy(pmove.player_maxs, csqcg.predmove_maxs);
+	if (csqcg.predmove_viewheight)	//FTESurf P2920
+		*csqcg.predmove_viewheight = pmove.viewheight;
 	if (csqcg.predmove_pmtype)
 		*csqcg.predmove_pmtype = pmove.pm_type;
 	if (csqcg.predmove_ticks)	//FTESurf P2305: a piece shorter than the tick left runs no tick but still touches

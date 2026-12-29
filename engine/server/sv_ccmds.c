@@ -4441,7 +4441,20 @@ static void SV_DetPinMover(model_t *world, int fixrampbugs, int sourceversion, q
 	movevars.fixrampbugs   = fixrampbugs;
 	movevars.sourceversion = sourceversion;
 	if (collide)
+	{
 		movevars.standheight = 62;	//the picks' hull, so a contact is a standing place
+		//FTESurf Patch 2962: the passes that touch the world read these too. They kept what the last move of the running
+		//game had left, the client's prediction or the server's, so one build gave two answers on the same map, by chance.
+		//Pinned to what a dedicated server has, whose recorded values stay.
+		movevars.edgefriction = 1;
+		movevars.slidefix     = false;
+		movevars.stepdown     = false;
+		movevars.slidyslopes  = false;
+		movevars.flags        = MOVEFLAG_VALID|MOVEFLAG_NOGRAVITYONGROUND;
+		movevars.fixslopes    = 2;
+		movevars.fixedges     = 0;
+		movevars.ladders      = 1;
+	}
 }
 
 static void SV_DetTest_Run (void);
@@ -5672,6 +5685,9 @@ static void SV_RecSim_Run (const char *fname, int stopat, qboolean verify, const
 	float         viewwall = 0, viewtotal = 0, lastviewwall = 0, closingview = 0;
 	float         closeorigin = 0, closecarry = 0, closefrozen = 0;
 	qboolean      haveviewwall = false, haveclosingview = false;
+	/* FTESurf Patch 2985: a run that ended before its finish (`abandon`, `clockend kept`). */
+	qboolean      keptclose = false, parkedclose = false;	/* parked: the file ends at its `pause`, never resumed */
+	int           nabandon = 0, abandonticks = -1;
 	const char   *viewbad = NULL;
 	int           nspec = 0, nspinside = 0, spinside_row = -1;
 	char          spinside_kind[16] = "";
@@ -5811,6 +5827,8 @@ static void SV_RecSim_Run (const char *fname, int stopat, qboolean verify, const
 		sv_pm_snapshot_t joinsnapshot;
 		int joinphase = 0; /* 1: pause owed, 2: resume owed, 3: session owed */
 		qboolean floorwin = false, openpause = false, viewpausevalid = false;
+		char lastwhy[16] = "";	/* FTESurf Patch 2985: the last `pause`, its reason and its row */
+		int  pauserow = -1;
 		p = buf; end = buf + fsz; inbody = false;
 		while (p < end)
 		{
@@ -6111,7 +6129,12 @@ static void SV_RecSim_Run (const char *fname, int stopat, qboolean verify, const
 				if (pass == 0)
 				{
 					nclock++;
-					if (!clockbad)
+					/* FTESurf Patch 2985: SV_RecKeepEvidence closes an unfinished run with exactly
+					   this word: there is no finish clock to state. Its tick count is checked
+					   against the trace instead (see keptclose in the verdict chain). */
+					if (filever >= 11 && filever <= 14 && !strcmp(clockargs, "kept"))
+						keptclose = true;
+					else if (!clockbad)
 						{
 						if (filever == 12 || filever == 13 || filever == 14)
 						{
@@ -6137,6 +6160,17 @@ static void SV_RecSim_Run (const char *fname, int stopat, qboolean verify, const
 							clockbad = filever == 11 ? SV_RecSim_ClockRefusal(clockargs)
 							                        : "a v11 closing clock under another format";
 					}
+				}
+			}
+			else if (!strncmp(ln, "abandon ", 8))
+			{	/* FTESurf Patch 2985 */
+				if (pass == 0)
+				{
+					const char *q = ln + 8;
+					char *tail;
+					unsigned long v = strtoul(q, &tail, 10);
+					nabandon++;
+					abandonticks = (*q >= '0' && *q <= '9' && !*tail && v <= 0x7fffffffUL) ? (int)v : -1;
 				}
 			}
 			else if (!strncmp(ln, "hold", 4) && (!ln[4] || ln[4] == ' ' || ln[4] == '\t'))
@@ -6371,6 +6405,8 @@ static void SV_RecSim_Run (const char *fname, int stopat, qboolean verify, const
 				else if (pass == 0)
 				{
 					npause++;
+					Q_strncpyz(lastwhy, why, sizeof(lastwhy));
+					pauserow = cin;
 					viewpausevalid = viewpausevalid && ppmt >= 0 && pptk >= 0 && ppc >= 0 && ppc < rate &&
 					    (!strcmp(why, "retry") || !strcmp(why, "load") || !strcmp(why, "drop") || !strcmp(why, "rotate") || !strcmp(why, "server"));
 					if (viewowner) viewbad = "a viewing window open across a pause";
@@ -6489,7 +6525,17 @@ static void SV_RecSim_Run (const char *fname, int stopat, qboolean verify, const
 			if (sopen && !specbad)
 				specbad = "a spec window open at the finish";
 			if (joinphase && !sesbad) sesbad = "an unmatched savejoin snapshot";
-			if (openpause && !sesbad)
+			/* FTESurf Patch 2985: a run parked for !resume that nobody resumed ends at its `pause`,
+			   which states the mover's horizon and the timer's count: the same two facts
+			   `inend` and `abandon` state. Only where nothing else closes the file. */
+			if (openpause && !sesbad && viewpausevalid && strcmp(lastwhy, "retry") && strcmp(lastwhy, "load") &&
+			    pauserow == cin && !haveend && inend_mt < 0 && !nclock && !nabandon)
+			{
+				keptclose = parkedclose = haveend = true;
+				inend_mt = ppmt; inend_carry = ppc;
+				endticks = abandonticks = pptk; nabandon = 1;
+			}
+			else if (openpause && !sesbad)
 				sesbad = "a `pause` no `session` answers (the run is still parked)";
 			if (!nin)
 			{
@@ -6752,14 +6798,23 @@ static void SV_RecSim_Run (const char *fname, int stopat, qboolean verify, const
 		   checks can hide it. This only selects which refusal to report. */
 		else if (clockbad)
 			refuse = clockbad;
-		else if ((filever == 12 || filever == 13 || filever == 14) && (viewcap != 1 || viewowner || endviews < 0 || !haveclosingview || closingview != viewtotal))
+		/* FTESurf Patch 2985: an unfinished run. It states no closing equation, so its count
+		   must be the trace's own: the last session's base plus the ticks flown since. A clock
+		   that was frozen for a while does not fit that and stays refused. */
+		else if (keptclose && (nabandon != 1 || abandonticks < 0 || abandonticks != endticks))
+			refuse = "a kept closing clock without one matching `abandon`";
+		else if (keptclose && (double)endticks != (nses ? (double)ses[nses-1].ticks - ses[nses-1].mt : -(double)instart_run) + inend_mt)
+			refuse = "a kept closing clock that is not the trace's (frozen clock not modelled)";
+		else if (keptclose && filever >= 12 && (viewcap != 1 || viewowner || (endviews < 0 && !parkedclose) || haveclosingview))
 			refuse = "an incomplete or inconsistent v12 viewing clock";
-		else if ((filever == 12 || filever == 13 || filever == 14) && (inend_mt < 0 ||
+		else if (!keptclose && (filever == 12 || filever == 13 || filever == 14) && (viewcap != 1 || viewowner || endviews < 0 || !haveclosingview || closingview != viewtotal))
+			refuse = "an incomplete or inconsistent v12 viewing clock";
+		else if (!keptclose && (filever == 12 || filever == 13 || filever == 14) && (inend_mt < 0 ||
 		         endticks != floor((float)((float)((float)inend_mt - closeorigin) + closecarry) - closefrozen + 0.5f) + floor((float)closingview / (float)rate + 0.5f)))
 			refuse = "an inconsistent inclusive closing equation";
 		else if ((filever == 12 || filever == 13 || filever == 14) && viewtotal > 0)
 			refuse = "positive viewing-wall carry (held-world replay not modelled)";
-		else if (filever >= 11 && nclock != 1)
+		else if (filever >= 11 && nclock != 1 && !parkedclose)
 			refuse = "missing or duplicate v11 closing clock";
 		else if (nrestart && !(svprogfuncs && (vf_restart = PR_FindFunction(svprogfuncs, "SV_VerifyRestart", PR_ANY))))
 			refuse = "a stage restart (these progs have no SV_VerifyRestart, Patch 369)";

@@ -42,10 +42,12 @@ def test_draw(d):
 #include <stdarg.h>
 #define Q_strncasecmp strncasecmp
 #define Q_strcasestr strcasestr
+#define Q_snprintfz snprintf
 int LongSwap(int v) { return __builtin_bswap32(v); }
 float FloatSwap(float v) { union { float f; uint32_t u; } bits = {.f = v}; bits.u = __builtin_bswap32(bits.u); return bits.f; }
 entity_t r_worldentity;
 texid_t r_blackimage, r_whiteimage;
+cvar_t vk_source_sun_reuse;	// 0 in the tests of old: names change under them
 char *VARGS va(const char *fmt, ...) {
     static char str[128];
     va_list args;
@@ -82,10 +84,12 @@ static void unexpected(batch_t *b) { (void)b; abort(); }
         VK, 'static float VK_ShaderReadArgument(', '\n}\n') + '\n}\n'
     program_is = 'static qboolean VKBE_SourceSunProgramIs(' + between(
         VK, 'static qboolean VKBE_SourceSunProgramIs(', '\n}\n') + '\n}\n'
+    # P2940: what a program's name says, kept with it
+    program_is += '#define SUNNAME_READ ' + between(VK, '#define SUNNAME_READ ', '\n}\n') + '\n}\n'
     # The definition, not P2388's forward declaration above it.
     opaque_head = 'static qboolean VKBE_SourceSunOpaque(const batch_t *batch, const shader_t *shader, const program_t *program, unsigned int bits)\n{'
     opaque = opaque_head + between(VK, opaque_head, '\n}\n') + '\n}\n'
-    draw = 'struct vk_sun_walk' + between(VK, 'struct vk_sun_walk', 'static int VKBE_SourceSunDrawCasters(')
+    draw = 'struct vk_sun_walk' + between(VK, 'struct vk_sun_walk', 'static int VKBE_SourceSunDrawCasters(')  # with VKBE_SourceSunCasts
     # Off-camera solid surfaces (tree trunks) go to the ordinary prop caster walk.
     # Stub it here: count the batches handed over, draw nothing.
     draw += """struct vk_sun_world_chunk;
@@ -94,20 +98,22 @@ static void VKBE_EntityMatrices(const entity_t *e, const model_t *mod, float *m,
 { (void)e; (void)mod; (void)m; (void)mvp; assert(!"cell cull is off in this fixture"); }
 static qboolean VKBE_SunPropOutside(const batch_t *b, const mesh_t *m, const float *mvp, float radius)
 { (void)b; (void)m; (void)mvp; (void)radius; assert(!"cell cull is off in this fixture"); return false; }
+static qboolean VKBE_SunPropKnownOutside(const batch_t *b, float radius)
+{ (void)b; (void)radius; assert(!"cell cull is off in this fixture"); return false; }
 static int sun_casters;
 static const vec3_t sun_origin = {0, 0, 0};
 static const vec3_t sun_axes[3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
 static unsigned int sun_counter;
-static int VKBE_SourceSunDrawCasters(struct vk_sun_walk walk, qboolean props, const struct vk_sun_world_chunk **selected, int count,
+static int VKBE_SourceSunDrawCasters(struct vk_sun_walk walk, qboolean props, const struct vk_sun_world_chunk **selected, int count, const unsigned int *marks,
 	const vec3_t origin, const vec3_t axes[3], float radius, unsigned int *culled, unsigned int *brief, unsigned int *clipped)
 {
-	(void)selected; (void)count; (void)origin; (void)axes; (void)radius; (void)culled; (void)brief; (void)clipped;
+	(void)selected; (void)count; (void)marks; (void)origin; (void)axes; (void)radius; (void)culled; (void)brief; (void)clipped;
 	assert(props);
 	while (VKBE_SourceSunNext(&walk))
 		++sun_casters;
 	return 0;
 }
-#define DRAW_CARDS(c, n) VKBE_SourceSunDrawCards(c, n, sun_origin, sun_axes, 1.0f, &sun_counter, &sun_counter, &sun_counter)
+#define DRAW_CARDS(c, n) VKBE_SourceSunDrawCards(c, n, vk_source_sun_reuse.ival != 0, sun_origin, sun_axes, 1.0f, &sun_counter, &sun_counter, &sun_counter)
 """
     draw += 'static texid_t VKBE_SourceSunMaskedTexture(' + between(
         VK, 'static texid_t VKBE_SourceSunMaskedTexture(', '#include "vk_source_sun_world.h"')
@@ -118,7 +124,6 @@ static int VKBE_SourceSunDrawCasters(struct vk_sun_walk walk, qboolean props, co
         VMT, 'if (st->alphatest)\n\t{\n\t\tchar maskarg[64];', '\n\n\tif (st->nofog)')
     depth_emit = between(VMT, 'the whole card: a solid quad of shadow under every bush).\n', '\n\t//FTESurf Patch 188:')
     emit = r'''
-#define Q_snprintfz snprintf
 #define Q_strlcat(dest, src, size) strcat(dest, src)
 #define Q_strlcatfz(dest, off, size, ...) (*(off) += snprintf((dest)+*(off), (size)-*(off), __VA_ARGS__))
 struct fixture_vmt { unsigned alphatest, nobasetex, additive, animpass, translucent_vmt, envfrombase, selfillum;
@@ -336,6 +341,34 @@ int main(void) {
         base.sort=sort;
     }
     puts("PASS: isolated shadow-only surface, scene slice, LOD, skin and capacity guards");
+    {   // P2940: names read once say the same as names read each time; lists filtered once a frame draw what the walks did
+        static const char *const names[]={"vmt/lightmapped","vmt/lightmapped#MASK=0.3#MASKLT","vmt/unlit#ALPHA","vmt/unlitreflect","vmt/vertexlit#mask=0.5",
+            "vmt/transition#SCROLL=1,0","depthonly#ALPHASHADOW#MASK=0.99#MASKLT","depthonly","vmt/vertexlit#MIPFADE","vmt/vertexlitx","vmt/lightmapped#ALPHA=0.5"};
+        batch_t inputs[12], *storage[12];
+        char *was=color.name;
+        for (unsigned i=0; i<sizeof(names)/sizeof(*names); ++i) {
+            program_t p={0}; unsigned a,b,c;
+            p.name=(char *)names[i];
+            vk_source_sun_reuse.ival=0; a=VKBE_SunNameFacts(&p);
+            vk_source_sun_reuse.ival=4; b=VKBE_SunNameFacts(&p); c=VKBE_SunNameFacts(&p);
+            assert(a==b && b==c && (a&SUNNAME_READ));
+        }
+        for (int i=0; i<12; ++i) { inputs[i]=batch; inputs[i].next=i<11 ? &inputs[i+1] : NULL; inputs[i].firstmesh=!(i%3); inputs[i].flags=i%4==1 ? BEF_NOSHADOWS : 0; }
+        for (int cap=0; cap<=12; ++cap) {
+            struct vk_sun_walk all={.tail=inputs}, some;
+            int full;
+            vk_source_sun_reuse.ival=0; color.sunfacts=program.sunfacts=0;
+            full=VKBE_SourceSunDrawMasked(all,true);
+            vk_source_sun_reuse.ival=4;
+            some=VKBE_SourceSunCasters(all,true,true,storage,cap);
+            assert(full==6 && some.sure==(cap>=full) && VKBE_SourceSunDrawMasked(some,true)==full && VKBE_SourceSunDrawMasked(some,true)==full);
+        }
+        tree.flags=RF_SHADOWONLY; vk_source_sun_reuse.ival=4;
+        assert(VKBE_SourceSunCards(cards,1)==1 && VKBE_SourceSunCastingCards(cards,1)==1 && DRAW_CARDS(cards,1)==1);
+        batch.flags=0; model.engineflags|=MDLF_NOSHADOWS; assert(!VKBE_SourceSunCastingCards(cards,1)); model.engineflags&=~MDLF_NOSHADOWS;
+        color.name=was; color.sunfacts=program.sunfacts=0; vk_source_sun_reuse.ival=0;
+        puts("PASS: names read once, lists of casters filtered once, every overflow boundary");
+    }
     material.additive = 1;
     emit(&material);
     assert(!*script);

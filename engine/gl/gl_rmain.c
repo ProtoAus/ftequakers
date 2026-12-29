@@ -3598,7 +3598,7 @@ static void GLR_AutoExposureFrame(qboolean rtview, const float *crop, qboolean m
 			qglBindBufferARB(GL_PIXEL_PACK_BUFFER_ARB, 0);
 			ae_fence = qglFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
 			ae_pending = !!ae_fence;
-			ae_readexp = max(r_autoexposure_value * ((r_exposure.value > 0) ? r_exposure.value : 1), 0.01f);
+			ae_readexp = max(r_autoexposure_value * R_FixedExposure(), 0.01f);
 			if (vid.flags & VID_SRGBAWARE)	//linear shading: the 1/2.2 power R_UpdateHDR applies is a linear scale here
 				ae_readexp = pow(ae_readexp, 1/2.2);
 			ae_lastread = now;
@@ -3606,7 +3606,7 @@ static void GLR_AutoExposureFrame(qboolean rtview, const float *crop, qboolean m
 	}
 	r_autoexposure_value += (ae_target - r_autoexposure_value) * (1 - exp(-max(0, r_autoexposure_rate.value) * dt));
 	//the sky too, as Source's: the value only (the program reads it at draw time); its string stays "1"
-	r_autoexposure_sky.value = ae_skyvalue = pow(r_autoexposure_value * ((r_exposure.value > 0) ? r_exposure.value : 1), 1/2.2);
+	r_autoexposure_sky.value = ae_skyvalue = pow(r_autoexposure_value * R_FixedExposure(), 1/2.2);
 }
 
 /*FTESurf Patch 1914: r_latewarp's GL redirects; client/r_latewarp.h has the contract. From the first view of a frame to
@@ -3943,16 +3943,22 @@ void GLR_RenderView (void)
 		if (postproc && *r_colourcorrection.string)
 		{
 			qboolean active = true;
+			int i, luts = 0;
 			if (!strncmp(r_colourcorrection.string, "ftesurf/cc/", 11))
 			{
 				float hue = Cvar_VariableValue("hl2_colour_hue");
+				luts = bound(0, (int)Cvar_VariableValue("hl2_colour_luts"), 4);
 				if (hue < -360)
 					hue = Cvar_VariableValue("hl2_colour_maphue");
-				active = (Cvar_VariableValue("hl2_colour_luts") > 0 && Cvar_VariableValue("hl2_colourcorrection") > 0) ||
+				active = (luts > 0 && Cvar_VariableValue("hl2_colourcorrection") > 0) ||
 					(hue != 0 && Cvar_VariableValue("hl2_colour_hue_strength") > 0);
 			}
 			if (active)
 				ccpostproc = R_RegisterCustom(NULL, r_colourcorrection.string, SUF_NONE, NULL, NULL);
+			//FTESurf Patch 2851: not without its tables, as on Vulkan. A missing one was blended in as black
+			for (i = 1; ccpostproc && i <= luts && i < ccpostproc->numpasses; i++)
+				if (!TEXLOADED(ccpostproc->passes[i].anim_frames[0]))
+					ccpostproc = NULL;
 		}
 		/*
 		FTESurf Patch 290: THE STAGE IS ONLY SWITCHED ON IF THE SHADER CAN ACTUALLY

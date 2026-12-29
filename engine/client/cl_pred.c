@@ -782,6 +782,11 @@ static qboolean CL_PredictKeepAgrees(const player_state_t *s, const playerview_t
 		return false;
 	to = min(to, 1);	//review 1: a big tolerance would hide a teleport or reset locally
 	tv = min(tv, 8);
+	if ((cls.fteprotocolextensions2 & PEXT2_EXACTVELOCITY) && (cls.ezprotocolextensions1 & EZPEXT1_FLOATENTCOORDS))
+	{	//P2970: nothing is rounded on the wire, so a difference is a real one: take the server's
+		to = min(to, 0.002f);
+		tv = min(tv, 0.01f);
+	}
 	VectorSubtract(s->origin, pv->prop.origin, d);
 	if (DotProduct(d, d) > to * to)
 		return false;
@@ -1232,6 +1237,77 @@ static void CL_PredictMemoMove(float gamespeed)
 	memcpy(m->touchindex, pmove.touchindex, sizeof(int)*pmove.numtouch);
 	memcpy(m->touchvel, pmove.touchvel, sizeof(vec3_t)*pmove.numtouch);
 }
+/*
+P2972: the server lists only the solids within 256 units of where a command starts (sv_user.c SV_RunCmd), so it tests
+the exit of a map's linked door without the brush entities there. The client has them all: it refused a door whose exit
+one reaches into, and stopped the player dead. Within reach of such a door, leave out what the server leaves out.
+*/
+static cvar_t cl_predict_doorlist = CVARFD("cl_predict_doorlist", "1", CVAR_NOTFROMSERVER|CVAR_NOSAVE, "Near a linked door, predict with the solids the server tests: those within 256 units of where the command starts. 0 predicts with every solid the client knows.");
+static qboolean CL_PhysentInServerList(const physent_t *pe)
+{	// World_LinkEdict's absmin and absmax against sv_user.c's pmove_mins and pmove_maxs
+	const float *mins = pe->model ? pe->model->mins : pe->mins, *maxs = pe->model ? pe->model->maxs : pe->maxs;
+	float s = pe->model && pe->scale > 0 ? pe->scale : 1;
+	qboolean turned = pe->model && (pe->angles[0] || pe->angles[1] || pe->angles[2]);
+	vec3_t axis[3];
+	int i, k;
+	if (turned)
+	{
+		AngleVectors(pe->angles, axis[0], axis[1], axis[2]);
+		VectorNegate(axis[1], axis[1]);
+	}
+	for (k = 0; k < 3; k++)
+	{
+		float lo = mins[k]*s, hi = maxs[k]*s;
+		if (turned)
+			for (lo = hi = 0, i = 0; i < 3; i++)
+			{
+				lo += s * min(axis[i][k]*mins[i], axis[i][k]*maxs[i]);
+				hi += s * max(axis[i][k]*mins[i], axis[i][k]*maxs[i]);
+			}
+		if (pe->origin[k] + lo - 1 > pmove.origin[k] + 256 || pe->origin[k] + hi + 1 < pmove.origin[k] - 256)
+			return false;
+	}
+	return true;
+}
+static void CL_PredictDoorMove(float gamespeed)
+{
+	static struct {int num; qbyte nonsolid, slideflags; unsigned int contents;} out[MAX_PHYSENTS];
+	int i, k, n = 0;
+	float reach = 256 + VectorLength(pmove.velocity) * pmove.cmd.msec * (2/1000.0f);
+	physent_t *pe;
+	for (i = 1; i < pmove.numphysent && cl_predict_doorlist.ival; i++)
+	{
+		pe = &pmove.physents[i];
+		if (pe->isportal != 1 || pe->portalhalf[0] <= 0)
+			continue;
+		for (k = 0; k < 3 && fabsf(pmove.origin[k] - pe->origin[k]) <= reach; k++)
+			;
+		if (k == 3)
+			break;
+	}
+	if (i < pmove.numphysent && cl_predict_doorlist.ival)
+		for (i = 1; i < pmove.numphysent; i++)
+		{
+			pe = &pmove.physents[i];
+			if (pe->isportal || CL_PhysentInServerList(pe))
+				continue;
+			out[n].num = i;
+			out[n].nonsolid = pe->nonsolid;
+			out[n].slideflags = pe->slideflags;
+			out[n++].contents = pe->forcecontentsmask;
+			pe->nonsolid = true;	// with no contents forced, nothing looks at it
+			pe->slideflags = 0;
+			pe->forcecontentsmask = 0;
+		}
+	CL_PredictMemoMove(gamespeed);
+	while (n-- > 0)
+	{
+		pe = &pmove.physents[out[n].num];
+		pe->nonsolid = out[n].nonsolid;
+		pe->slideflags = out[n].slideflags;
+		pe->forcecontentsmask = out[n].contents;
+	}
+}
 static void CL_PredictMemoStats_f(void)
 {
 	Con_Printf("cl_predict_memo %i: %u reused, %u run, %u not keyed, %u reused-and-checked, %u of those differed (must be 0)\n",
@@ -1431,7 +1507,7 @@ static void CL_PredictUsercmdPart (int pnum, int entnum, player_state_t *from, p
 	{
 		qboolean timing = r_speeds_timing;
 		double t0 = timing ? Sys_DoubleTime() : 0;
-		CL_PredictMemoMove (cl.gamespeed);	//FTESurf Patch 1720
+		CL_PredictDoorMove (cl.gamespeed);	//P2972, then the memo (Patch 1720)
 		if (timing)
 		{
 			double us = (Sys_DoubleTime() - t0) * 1e6;
@@ -1894,7 +1970,7 @@ static void CL_EntStateToPlayerState(player_state_t *plstate, entity_state_t *st
 	}
 	else
 	{
-		VectorScale(state->u.q1.velocity, 1/8.0, plstate->velocity);
+		VectorCopy(state->u.q1.exactvelocity, plstate->velocity);	//P2970
 		plstate->onground = !!(state->u.q1.pmovetype&128);
 		plstate->jump_held = !!(state->u.q1.pmovetype&64);
 	}
@@ -2395,7 +2471,7 @@ static void CL_UpdateSourcePracticeView(int seat, playerview_t *pv, qboolean nop
 		(ent->u.q1.pmovetype & 0x3f) == MOVETYPE_NONE;
 	if (!parked && (ent->u.q1.pmovetype & 0x3f) != MOVETYPE_WALK)
 		goto reset;
-	VectorScale(ent->u.q1.velocity, 1/8.0f, velocity);
+	VectorCopy(ent->u.q1.exactvelocity, velocity);	//P2970
 	if (s->blocked && sequence == s->sequence)
 	{
 		/* Even classic nopred can blend a short reset: hold its acknowledged
@@ -2894,6 +2970,10 @@ void CL_ApplyRotatingBrushView(playerview_t *pv, vec3_t eye)
 #endif
 }
 
+/*Patch 2803: the mover's own word on the ground, false where nothing was predicted. pv->onground is not it: the
+  crouch smoothing's probe replaces it each frame and looks 1 u down, where Source stands a body up to 2 u up.*/
+qboolean	cl_predground[MAX_SPLITS];
+
 void CL_PredictMovePNum (int seat)
 {
 	//when this is called, the entity states have been interpolated.
@@ -2944,6 +3024,7 @@ void CL_PredictMovePNum (int seat)
 
 	pred_view[seat].to = 0;	//early return, no prediction or a partial command breaks the pair
 	pv->simrampcontact = 0;
+	cl_predground[seat] = false;
 	if (!rotatingview || pv->rotatingbrushview.player != pv->playernum ||
 		pv->rotatingbrushview.servercount != cl.servercount ||
 		pv->rotatingbrushview.saveseq != pv->statsf[STAT_FS_SLSEQ] ||
@@ -3554,7 +3635,8 @@ void CL_PredictMovePNum (int seat)
 				cl_pred_localchain = false;
 			}
 		}
-		pv->onground = pmove.onground;
+		pv->onground = pmove.onground;	//(CL_CatagorizePosition below asks again, 1 u down)
+		cl_predground[seat] = pmove.onground;
 		pv->pmovetype = to.state->pm_type;
 
 		// The newest local prediction, not an earlier replay or another player's pmove.
@@ -4198,6 +4280,7 @@ void CL_InitPrediction (void)
 	Cvar_Register (&cl_predict_memo_assoc, cl_predictiongroup);
 	Cvar_Register (&cl_predict_memo_telemetry, cl_predictiongroup);
 	Cvar_Register (&cl_predict_memo_world, cl_predictiongroup);
+	Cvar_Register (&cl_predict_doorlist, cl_predictiongroup);
 	Cvar_Register (&cl_predict_keep,	cl_predictiongroup);	//FTESurf Patch 1742
 	Cvar_Register (&cl_predict_keep_origin,	cl_predictiongroup);
 	Cvar_Register (&cl_predict_keep_velocity,	cl_predictiongroup);

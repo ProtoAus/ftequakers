@@ -89,6 +89,7 @@ void IN_Journal_ViewKeyboard(float dpitch, float dyaw, double ft, unsigned keys,
 #define KTURN_SPEED			(1u<<24)	/*+speed held: cl_anglespeedkey applied*/
 #define KTURN_STRAFE		(1u<<25)	/*+strafe held: no keyboard yaw*/
 #define KTURN_KLOOK			(1u<<26)	/*+klook held: +forward/+back turn the pitch*/
+#define KTURN_GROUND		(1u<<27)	/*Patch 2803: +left/+right turned at cl_yawspeed_ground*/
 #define KTURN_HELD_KLOOK	(1u<<8)
 #define KTURN_HELD_SPEED	(1u<<9)
 #define KTURN_HELD_STRAFE	(1u<<10)

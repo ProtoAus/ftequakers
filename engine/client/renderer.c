@@ -38,6 +38,7 @@ void GLBE_BlendTrace_f(void);
 static void R_RegisterBuiltinRenderers(void);
 void R_InitParticleTexture (void);
 void R_RestartRenderer (rendererstate_t *newr);
+void R_VulkanTrialOver(qboolean frame);
 static void R_UpdateRendererOpts(void);
 
 qboolean vid_isfullscreen;
@@ -131,7 +132,8 @@ extern cvar_t r_vertexlight;
 extern cvar_t r_forceprogramify;
 extern cvar_t r_glsl_precache;
 extern cvar_t r_glsl_warm;	//FTESurf Patch 1277
-extern cvar_t r_mapready_budget, r_mapready_routeprepare, r_mapready_predict;
+extern cvar_t gl_late_programs;	//FTESurf Patch 2821
+extern cvar_t r_mapready_budget, r_mapready_routeprepare, r_mapready_predict, r_glsl_sharetints;
 extern cvar_t r_halfrate;
 extern cvar_t dpcompat_nopremulpics;
 #ifdef PSKMODELS
@@ -202,6 +204,7 @@ what a frame is actually spending its time on.
 */
 cvar_t r_drawentities						= CVARFD  ("r_drawentities", "1", 0, "Controls whether to draw entities or not.\n0: Draw no entities.\n1: Draw everything as normal.\n2: Draw everything but bmodels.\n3: Draw bmodels only.");
 cvar_t r_max_gpu_bones						= CVARD  ("r_max_gpu_bones", "", "Specifies the maximum number of bones that can be handled on the GPU. If empty, will guess.");
+cvar_t r_gpuskin_unlit						= CVARD  ("r_gpuskin_unlit", "1", "The graphics card also moves the unlit parts of models (eyes, mouths, visors) with their bones. 0: the processor does, in the picture and again in every layer of the shadow maps.");	//FTESurf Patch 2941
 cvar_t r_drawflat							= CVARAF ("r_drawflat", "0", "gl_textureless",
 													CVAR_ARCHIVE | CVAR_SEMICHEAT | CVAR_RENDERERCALLBACK | CVAR_SHADERSYSTEM);
 //FTESurf Patch 2329: no longer CVAR_SEMICHEAT (P2297's rule for purely visual views) nor archived (a debug view that
@@ -432,7 +435,7 @@ cvar_t r_lightmap_bicubic				= CVARFCD ("r_lightmap_bicubic", "1", CVAR_ARCHIVE,
 cvar_t r_lightmap_bicubic_world			= CVARFD ("r_lightmap_bicubic_world", "0", CVAR_NOSAVE|CVAR_NOSET|CVAR_SHADERSYSTEM, "Set by the game; leave it alone. Remembers whether the current map's lighting suits smooth filtering.");
 static cvar_t r_snow_streaks			= CVARFD ("r_snow_streaks", "0", CVAR_ARCHIVE,
 	"Stretch falling snow into motion streaks. 0 draws round flakes, 1 uses r_snow_streak seconds. See capture_snow_streaks for video.");
-cvar_t r_snowcover						= CVARFD ("r_snowcover", "0", CVAR_NOSAVE, "Snow on floors. From 0 (none) to 1 (every floor). Ramps and walls stay clear. OpenGL and Vulkan Source world materials.");
+cvar_t r_snowcover						= CVARFD ("r_snowcover", "0", CVAR_NOSAVE, "Snow on floors. From 0 (none) to 1 (every floor). Ramps and walls stay clear.");
 cvar_t r_snowcover_slope				= CVARFD ("r_snowcover_slope", "0.73 0.78", CVAR_NOSAVE, "Two numbers setting how flat a surface must be to get snow: none below the first, full from the second.");
 cvar_t r_lightstylesmooth					= CVARF	("r_lightstylesmooth", "0", CVAR_ARCHIVE);
 cvar_t r_lightstylesmooth_limit				= CVAR	("r_lightstylesmooth_limit", "2");
@@ -443,6 +446,16 @@ cvar_t r_linearblend						= CVARD("r_linearblend", "1", "Makes glass and see-thr
 cvar_t r_hdr_framebuffer					= CVARFCD("r_hdr_framebuffer", "0", CVAR_ARCHIVE, R_HDR_FramebufferFormat_Changed, "If enabled, the map will be rendered into a high-precision image framebuffer. This avoids issues with shaders that contribute more than 1 in any single pass (like overbrights). Can also be set to the name of an image format, to force rendering to that format first - interesting formats are L8, RGB565, B10G11R11F, and others.");
 cvar_t r_hdr_irisadaptation					= CVARF	("r_hdr_irisadaptation", "0", CVAR_ARCHIVE);
 cvar_t r_exposure							= CVARD	("r_exposure", "1", "Testing: fixed brightness scale for Source maps. 1 is normal.");
+//FTESurf Patch 2880: the player's own scale. The game sets r_exposure from some maps, so that one can't hold a choice.
+cvar_t r_mapbrightness						= CVARFD("r_mapbrightness", "1", CVAR_ARCHIVE, "Brightness of the map's light on walls, floors, props and players, 0.25 to 4. 1 is how the map was made, 2 lights up a dark map. Black stays black, unlike with brightness.");
+float R_MapBrightness(void)
+{
+	return (r_mapbrightness.value > 0) ? bound(0.25f, r_mapbrightness.value, 4) : 1;
+}
+float R_FixedExposure(void)
+{	//linear, without the automatic part (r_autoexposure_value)
+	return ((r_exposure.value > 0) ? r_exposure.value : 1) * R_MapBrightness();
+}
 //FTESurf Patch 1764: Source's auto-exposure, measured from the drawn frame.
 cvar_t r_autoexposure						= CVARD	("r_autoexposure", "0", "Source-style automatic brightness that adapts to the view. 0 off, 1 on. Only on Source maps with HDR lighting.");
 cvar_t r_autoexposure_min					= CVARD	("r_autoexposure_min", "0.5", "Lowest brightness the automatic exposure may use.");
@@ -497,7 +510,7 @@ void R_SourceExposureTrace(const char *renderer, const char *phase, double sampl
 		extern float demtime;
 		Con_Printf("[ae] %s %s f=%d demo=%.6f realtime=%.6f sample=%.6f sampled=%.6f current=%.6f target=%.6f fixed=%.6f view=%.1f %.1f %.1f\n",
 			renderer, phase, host_framecount, cls.demoplayback ? demtime : -1.0,
-			realtime, sampleclock, sampledexposure, r_autoexposure_value, target, r_exposure.value,
+			realtime, sampleclock, sampledexposure, r_autoexposure_value, target, R_FixedExposure(),
 			r_refdef.vieworg[0], r_refdef.vieworg[1], r_refdef.vieworg[2]);
 	}
 }
@@ -520,10 +533,12 @@ float R_SourceExposureMeasure(const qbyte *rows, int width, qboolean bgra, float
 	static float lin[256];
 	float samples[SOURCE_AE_ROWS * SOURCE_AE_COLS];
 	const int n = countof(samples), red = bgra ? 2 : 0, blue = bgra ? 0 : 2;
-	const float sat = r_autoexposure_hdrsat.value;
+	const float clip = 1 / readexposure, hdrsat = r_autoexposure_hdrsat.value;
+	//FTESurf Patch 2880: the player's scale clips more than bright windows, so what it clips is estimated below
+	const float sat = (R_MapBrightness() > 1) ? 0 : hdrsat;
 	double sum = 0;
 	float bright, target, lo;
-	int r, c;
+	int r, c, over;
 
 	if (!lin[255])
 		for (r = 0; r < 256; r++)
@@ -544,6 +559,16 @@ float R_SourceExposureMeasure(const qbyte *rows, int width, qboolean bgra, float
 		}
 	qsort(samples, n, sizeof(*samples), R_SourceExposureCmp);
 	bright = samples[(int)bound(0, (1 - r_autoexposure_bright.value) * (n-1), n-1)];
+	if (R_MapBrightness() > 1 && bright >= clip * 0.9f)
+	{	//the slope just under the clipped part carries on into it, up to a window's hdrsat. No step where clipping
+		//starts: one would keep the exposure swinging around it
+		float slope, share;
+		for (over = 0; over < n && samples[n-1-over] >= clip * 0.9f; over++)
+			;
+		slope = log(clip / max(samples[max(0, n-1 - over*4)], clip * 0.01f)) / log(4);
+		share = over / max(1, r_autoexposure_bright.value * (n-1) + 1);
+		bright = min(bright * pow(max(1, share), bound(0, slope, 1)), max(bright, hdrsat));
+	}
 	target = r_autoexposure_target.value / max(bright, 1e-4f);
 	if ((sum / n) * target < r_autoexposure_minavg.value)
 		target = r_autoexposure_minavg.value / max(sum / n, 1e-5);
@@ -681,7 +706,7 @@ cvar_t r_blendsort_cert = CVARD ("r_blendsort_cert", "1", "Skips repeating a see
 cvar_t r_blendsort = CVARFD ("r_blendsort", "1", CVAR_ARCHIVE,
 	"Blended surface ordering.\n"
 	"0: emit order.\n"
-	"1: BSP walk order, refined across ordinary static world planes (default).\n"
+	"1: BSP walk order, refined across ordinary static world planes (default). r_blendtree 1 then puts every see-through thing in one exact order.\n"
 	"2: OpenGL global center-depth sort of plain world/static mesh faces; a brush entity sorts whole at its box centre, as Source, and its panes join the plane proof where it can order them.\n"
 	"Models/procedural/cache batches use coarse center-depth commands; weapon/depthhack draws follow them.\n"
 	"Capture/portal/sky batches remain immediate and unsorted; other backends use mode 1.");
@@ -912,7 +937,7 @@ cvar_t vid_conwidth							= CVARFD ("vid_conwidth", "0",
 //Patch 494: NOTFROMSERVER -- an archived value is loaded at RESTRICT_LOCAL on the
 //next launch, so a server-written "gl <dll>" here outlived Patch 488's gate.
 cvar_t vid_renderer							= CVARFD ("vid_renderer", "",
-													 CVAR_ARCHIVE | CVAR_VIDEOLATCH | CVAR_NOTFROMSERVER, "Specifies which backend is used. Values that might work are: sv (dedicated server), headless (null renderer), vk (vulkan), gl (opengl), egl (opengl es), d3d9 (direct3d 9), d3d11 (direct3d 11, with default hardware rendering), d3d11 warp (direct3d 11, with software rendering).");
+													 CVAR_ARCHIVE | CVAR_VIDEOLATCH | CVAR_NOTFROMSERVER, "Specifies which backend is used. Empty: Vulkan on Linux, OpenGL on Windows (Vulkan with dlss/nvngx_dlssnr.dll there). Values that might work are: sv (dedicated server), headless (null renderer), vk (vulkan), gl (opengl), egl (opengl es), d3d9 (direct3d 9), d3d11 (direct3d 11, with default hardware rendering), d3d11 warp (direct3d 11, with software rendering).");
 cvar_t vid_renderer_opts					= CVARFD ("_vid_renderer_opts", NULL, CVAR_NOSET|CVAR_NOSAVE, "The possible video renderer apis, in \"value\" \"description\" pairs, for gamecode to read.");
 
 cvar_t vid_bpp								= CVARFD ("vid_bpp", "0",
@@ -1189,7 +1214,7 @@ static void R_ShadowsChanged(cvar_t *var, char *oldvalue)
 	R_ShadowsActiveUpdate();
 }
 // GL retains both receiver permutations; Vulkan selects an atlas/program at draw time.
-cvar_t r_shadows							= CVARFCD ("r_shadows", "-1", CVAR_ARCHIVE, R_ShadowsChanged, "-1: renderer default (shadow maps on OpenGL, eligible Source shadows with Vulkan beta effects). 0: off. 0 to 1: OpenGL blob opacity. 2: shadow maps where supported. Baked shadows are unchanged.");
+cvar_t r_shadows							= CVARFCD ("r_shadows", "-1", CVAR_ARCHIVE, R_ShadowsChanged, "-1: renderer default (shadow maps; on Vulkan with vk_source_effects). 0: off. 0 to 1: blob opacity. 2: shadow maps where supported. Baked shadows are unchanged.");
 //nettest: whether BRUSH entities (the inline "*N" submodels a map's func_ classes are made of)
 //cast shadows at all.  DEFAULT 0 = models only: doors, lifts, crates, buttons and invisible
 //clip/trigger brushwork stop casting, while the world itself and every model entity keep doing
@@ -1221,7 +1246,7 @@ cvar_t r_glsl_emissive						= CVARFD  ("r_glsl_emissive", "1", CVAR_SHADERSYSTEM
 cvar_t r_fastturbcolour						= CVARFD ("r_fastturbcolour", "0.1 0.2 0.3", CVAR_ARCHIVE, "The colour to use for water surfaces draw with r_waterstyle 0.");
 // Use the selected renderer, not the requested vid_renderer string (the driver can fall back).
 cvar_t vk_source_effects_active = CVARFD("vk_source_effects_active", "0", CVAR_NOSET|CVAR_NOSAVE|CVAR_NOTFROMSERVER,
-	"Read-only: whether Vulkan beta effect defaults are active on the running renderer.");
+	"Read-only: whether Vulkan's full effect defaults are active on the running renderer.");
 /*FTESurf Patch 2284: whether hl2_water -1 / hl2_refract -1 draw full Source water and glass (live reflection and
   refraction). OpenGL always does now (Lex, 12 Dec: its captures are cheap, r_capturerate); Vulkan with its beta effects
   on (Patch 2249). Patch 2394 (Lex, 16 Dec): r_bloom -1 and r_shadows -1 follow it too, so OpenGL defaults to bloom and
@@ -1243,7 +1268,7 @@ static void R_VulkanBetaEffectsChanged(cvar_t *var, char *oldvalue)
 	R_ShadowsActiveUpdate();
 }
 static cvar_t vk_source_effects = CVARFCD("vk_source_effects", "1", CVAR_ARCHIVE|CVAR_SHADERSYSTEM|CVAR_NOTFROMSERVER,
-	R_VulkanBetaEffectsChanged, "Vulkan beta: full Source water and glass, shadows and bloom. 0 simpler effects, 1 full. Not used by OpenGL.");
+	R_VulkanBetaEffectsChanged, "Vulkan: full Source water and glass, shadows and bloom. 0 simpler effects, 1 full. Not used by OpenGL.");
 // The plugin API masks CVAR_SHADERSYSTEM, so register material modes here first.
 static cvar_t hl2_water_shaderpolicy = CVARFD("hl2_water", "-1", CVAR_SHADERSYSTEM, "How Source water is drawn. -1 default, 0 flat see-through, 1 refraction, 2 refraction and reflection, 3 dithered, 4 cheap animated, 5 screen-space. Applies at once.");
 static cvar_t hl2_dither_alpha_shaderpolicy = CVARFD("hl2_dither_alpha", "1", CVAR_SHADERSYSTEM,
@@ -1874,6 +1899,7 @@ void Renderer_Init(void)
 	Cvar_Register(&r_linearblend, GRAPHICALNICETIES);
 	Cvar_Register(&r_hdr_irisadaptation, GRAPHICALNICETIES);
 	Cvar_Register(&r_exposure, GRAPHICALNICETIES);	//FTESurf Patch 1732
+	Cvar_Register(&r_mapbrightness, GRAPHICALNICETIES);
 	Cvar_Register(&r_autoexposure, GRAPHICALNICETIES);	//FTESurf Patch 1764
 	Cvar_Register(&r_autoexposure_min, GRAPHICALNICETIES);
 	Cvar_Register(&r_autoexposure_max, GRAPHICALNICETIES);
@@ -2167,6 +2193,7 @@ void Renderer_Init(void)
 	Cvar_Register (&r_snowcover, GRAPHICALNICETIES);	//FTESurf Patch 2287
 	Cvar_Register (&r_snowcover_slope, GRAPHICALNICETIES);
 	Cvar_Register (&r_max_gpu_bones, GRAPHICALNICETIES);
+	Cvar_Register (&r_gpuskin_unlit, GRAPHICALNICETIES);
 	Cvar_Register (&r_drawflat, GRAPHICALNICETIES);
 	Cvar_Register (&r_lightmap, GRAPHICALNICETIES);
 	Cvar_Register (&r_menutint, GRAPHICALNICETIES);
@@ -2230,8 +2257,10 @@ void Renderer_Init(void)
 	Cvar_Register (&r_forceprogramify, GLRENDEREROPTIONS);
 	Cvar_Register (&r_glsl_precache, GLRENDEREROPTIONS);
 	Cvar_Register (&r_glsl_warm, GLRENDEREROPTIONS);
+	Cvar_Register (&gl_late_programs, GLRENDEREROPTIONS);	//FTESurf Patch 2821
 	Cvar_Register (&r_mapready_budget, GLRENDEREROPTIONS);
 	Cvar_Register (&r_mapready_predict, GLRENDEREROPTIONS);	//FTESurf Patch 2220
+	Cvar_Register (&r_glsl_sharetints, GLRENDEREROPTIONS);	//P2760
 	Cvar_Register (&r_mapready_routeprepare, GLRENDEREROPTIONS);
 	Cvar_Register (&r_halfrate, GRAPHICALNICETIES);
 #ifdef HAVE_LEGACY
@@ -3229,7 +3258,44 @@ void R_ReloadRenderer_f (void)
 	Con_DPrintf("vid_reload time: %f\n", Sys_DoubleTime() - time);
 }
 
+//FTESurf Patch 2850: a way back that needs no menu, for a card on which Vulkan starts and then draws wrongly
+static qboolean R_ForceOpenGL(void)
+{
+	const char *wantgl = getenv("WOS_OPENGL");
+	return wantgl && !strcmp(wantgl, "1");
+}
+
+#if defined(_WIN32) && defined(VKQUAKE)
+//FTESurf Patch 3004: nobody has NVIDIA's Neural Rendering runtime in the dlss folder by accident, and it needs Vulkan
+static qboolean R_NeuralRuntime(void)
+{
+	static int there = -1;
+	vfsfile_t *f;
+	if (there < 0)
+	{
+		there = (f = FS_OpenVFS("dlss/nvngx_dlssnr.dll", "rb", FS_BINARYPATH)) != NULL;
+		if (f)
+			VFS_CLOSE(f);
+	}
+	return there;
+}
+#endif
+static int R_PriorityForRenderer2(rendererinfo_t *r);
+//FTESurf Patch 2850: with vid_renderer empty Linux takes Vulkan where the window system offers both
 static int R_PriorityForRenderer(rendererinfo_t *r)
+{
+	int pri = R_PriorityForRenderer2(r) * 2;
+#if defined(__linux__) && !defined(ANDROID)
+	if (pri > 0 && r->rtype == QR_VULKAN && !R_ForceOpenGL())
+		pri++;
+#elif defined(_WIN32) && defined(VKQUAKE)
+	if (pri > 0 && r->rtype == QR_VULKAN && !R_ForceOpenGL() && R_NeuralRuntime())
+		pri++;
+#endif
+	return pri;
+}
+
+static int R_PriorityForRenderer2(rendererinfo_t *r)
 {
 	if (r && r->name[0])
 	{
@@ -3312,7 +3378,7 @@ qboolean R_BuildRenderstate(rendererstate_t *newr, char *rendererstring)
 	}
 	else if (!*com_token)
 	{
-		int bestpri = -2;
+		int bestpri = -4;
 		int pri;
 		newr->renderer = NULL;
 		//I'd like to just qsort the renderers, but that isn't stable and might reorder gl+d3d etc.
@@ -3358,7 +3424,7 @@ qboolean R_BuildRenderstate(rendererstate_t *newr, char *rendererstring)
 	}
 	else
 	{
-		int bestpri = -2, pri;
+		int bestpri = -4, pri;
 		for (i = 0; i < countof(rendererinfo); i++)
 		{
 			if (!rendererinfo[i].ri || !rendererinfo[i].ri->description)
@@ -3608,6 +3674,12 @@ void R_RestartRenderer (rendererstate_t *newr)
 			for (i = 0; failed && i < countof(sorted); i++)
 			{
 				newr->renderer = sorted[i].r;
+				/*FTESurf Patch 2926: the desktop is gone. From a window, never on to a renderer without one (egl_headless
+				  and dedicated are at the end of the list): the game crashed, or played on where nobody could see it.
+				  Below it saves and closes.*/
+				if (sorted[i].pri <= 0 && newr->renderer && oldr.renderer && oldr.renderer->rtype != QR_NONE && oldr.renderer->rtype != QR_HEADLESS &&
+					(newr->renderer->rtype == QR_NONE || sorted[i].pri < 0))
+					continue;
 				if (newr->renderer && newr->renderer != skip && newr->renderer->rtype != QR_HEADLESS)
 				{
 					newr->width = asked.width;
@@ -3659,9 +3731,84 @@ void R_RestartRenderer (rendererstate_t *newr)
 	Cvar_ApplyCallbacks(CVAR_RENDERERCALLBACK);
 	SCR_EndLoadingPlaque();
 
+	if (qrenderer != QR_VULKAN)
+		R_VulkanTrialOver(false);	//it could not start, and said so
 	TRACE(("dbg: R_RestartRenderer_f success\n"));
 //	M_Reinit();
 }
+
+//FTESurf Patch 2841: Vulkan keeps failing on this card. OpenGL from here on, without changing the saved choice.
+static char *r_fallbackfrom;	//the vid_renderer that kept failing: not tried again this session until another is picked
+qboolean R_FallBackRenderer(void)
+{
+#ifdef GLQUAKE
+	rendererstate_t newr;
+	if (!r_blockvidrestart && R_BuildRenderstate(&newr, "gl"))
+	{
+		Z_Free(r_fallbackfrom);
+		r_fallbackfrom = Z_StrDup(vid_renderer.string);
+		Con_Printf(CON_ERROR "Vulkan keeps failing: changing to OpenGL. Your video settings still say Vulkan.\n");
+		R_RestartRenderer(&newr);
+		return qrenderer == QR_OPENGL;
+	}
+#endif
+	return false;
+}
+
+static qboolean R_ForceWaylandVulkan(void);
+/*FTESurf Patch 2850: a driver that takes the game down with it as Vulkan starts would do that at every start. The first start
+  that takes Vulkan by default leaves a file with its process number, which goes after five seconds of frames or a proper quit.
+  A start that finds one whose game is gone uses OpenGL for the session; the start after it tries Vulkan again.*/
+#if defined(__linux__) && !defined(ANDROID) && defined(VKQUAKE) && defined(GLQUAKE)
+#include <signal.h>
+#include <unistd.h>
+#define VKTRIAL "vulkan.starting"
+static qboolean r_vktrial;
+static void R_VulkanTrial(void)
+{
+	static qboolean done;
+	char pid[32];
+	vfsfile_t *f;
+	int other = 0, len;
+	if (done || *vid_renderer.string || R_ForceOpenGL() || R_ForceWaylandVulkan())
+		return;
+	done = true;
+	if ((f = FS_OpenVFS(VKTRIAL, "rb", FS_ROOT)))
+	{
+		len = VFS_READ(f, pid, sizeof(pid)-1);
+		pid[max(0, len)] = 0;
+		VFS_CLOSE(f);
+		other = atoi(pid);
+		if (other <= 0 || other == getpid() || kill(other, 0))
+		{
+			FS_Remove(VKTRIAL, FS_ROOT);
+			Z_Free(r_fallbackfrom);
+			r_fallbackfrom = Z_StrDup("");
+			Con_Printf(CON_WARNING "The game closed as Vulkan started last time, so this time it uses OpenGL. To keep that, choose OpenGL in Settings > Video > Renderer.\n");
+			return;
+		}
+	}
+	Q_snprintfz(pid, sizeof(pid), "%i\n", (int)getpid());
+	r_vktrial = FS_WriteFile(VKTRIAL, pid, strlen(pid), FS_ROOT);
+}
+void R_VulkanTrialOver(qboolean frame)
+{
+	static double first;
+	if (!r_vktrial)
+		return;
+	if (frame && !first)
+		first = Sys_DoubleTime();
+	if (frame && Sys_DoubleTime() - first < 5)
+		return;
+	r_vktrial = false;
+	FS_Remove(VKTRIAL, FS_ROOT);
+}
+#else
+#define R_VulkanTrial()
+void R_VulkanTrialOver(qboolean frame)
+{
+}
+#endif
 
 static qboolean R_ForceWaylandVulkan(void)
 {
@@ -3682,7 +3829,7 @@ int R_MenuRenderer(float action, qboolean local)
 		return qrenderer == QR_OPENGL ? 1 : qrenderer == QR_VULKAN ? 2 : 0;
 	if (action == -1)
 	{
-		if (R_ForceWaylandVulkan())
+		if (R_ForceWaylandVulkan() || R_ForceOpenGL())
 			return -1;
 		if (pending && (!stricmp(pending, "gl") || !stricmp(pending, "opengl")))
 			return 1;
@@ -3699,9 +3846,11 @@ int R_MenuRenderer(float action, qboolean local)
 		return 1;
 	}
 	// vid_renderer can include a driver path. Do not accept QC strings.
-	if ((action != 1 && action != 2) || R_ForceWaylandVulkan())
+	if ((action != 1 && action != 2) || R_ForceWaylandVulkan() || R_ForceOpenGL())
 		return 0;
 	Cvar_Set(&vid_renderer, action == 1 ? "gl" : "vk");
+	Z_Free(r_fallbackfrom);	//asked for by hand: it may try again
+	r_fallbackfrom = NULL;
 	return 1;
 }
 
@@ -3719,8 +3868,11 @@ void R_RestartRenderer_f (void)
 	}
 
 	Cvar_ApplyLatches(CVAR_VIDEOLATCH|CVAR_RENDERERLATCH, false);
+	R_VulkanTrial();
 	// A local launcher opt-in survives vid_restart without archiving a Vulkan setting.
-	requested = R_ForceWaylandVulkan() ? "wlvk" : vid_renderer.string;
+	requested = R_ForceOpenGL() ? "gl" : R_ForceWaylandVulkan() ? "wlvk" : vid_renderer.string;	//FTESurf Patch 2850: WOS_OPENGL=1
+	if (r_fallbackfrom && !strcmp(r_fallbackfrom, vid_renderer.string))
+		requested = "gl";
 	if (!R_BuildRenderstate(&newr, requested))
 	{
 		Con_Printf("vid_renderer \"%s\" unsupported. Using default.\n", requested);

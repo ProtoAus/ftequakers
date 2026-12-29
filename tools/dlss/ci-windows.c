@@ -31,6 +31,7 @@ int wmain(int argc, wchar_t **argv)
 	sr = get(2);
 	nr = (const struct fte_ngx_nr_api *)get(4);
 	CHECK(sr && nr && sr == &nr->sr);
+	CHECK(get(5) == sr && ((const struct fte_ngx_nr_choice_api *)get(5))->choose);
 	CHECK(sr->paths && sr->extensions && sr->init && sr->size && sr->create &&
 		sr->draw && sr->release && sr->shutdown && sr->error);
 	CHECK(nr->extensions && nr->available && nr->create && nr->draw);
@@ -44,6 +45,6 @@ int wmain(int argc, wchar_t **argv)
 	CHECK(!nr->available());
 	sr->shutdown();
 	CHECK(FreeLibrary(dll));
-	puts("DLSS x64 companion: ABI 4, SR compatibility and missing-runtime checks passed");
+	puts("DLSS x64 companion: ABI 5 and 4, SR compatibility and missing-runtime checks passed");
 	return 0;
 }

@@ -149,8 +149,12 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 //The encoder ALSO saturates now, so a client or demo without this bit degrades to
 //a clamp at 4095.875 instead of inverting.
 #define PEXT2_BIGVELOCITY			0x00004000	//32-bit 1/8-unit velocity instead of 16-bit
+//FTESurf Patch 2970: the same 32 bits carry the velocity as an IEEE float. At 1/8 unit a prediction restarted from a
+//snapshot was up to 0.03 units off for as long as it lasted, and a fall that ended on a trigger's face fired it a command
+//early or late.
+#define PEXT2_EXACTVELOCITY			0x00008000
 #define PEXT2_SERVERADVERTISE		~0u
-#define PEXT2_CLIENTSUPPORT			(PEXT2_PRYDONCURSOR|PEXT2_VOICECHAT|PEXT2_SETANGLEDELTA|PEXT2_REPLACEMENTDELTAS|PEXT2_MAXPLAYERS|PEXT2_PREDINFO|PEXT2_NEWSIZEENCODING|PEXT2_INFOBLOBS|PEXT2_STUNAWARE|PEXT2_VRINPUTS|PEXT2_LERPTIME|PEXT2_BONECONTROLS|PEXT2_BODYGROUP|PEXT2_FRAMERATE|PEXT2_BIGVELOCITY) //warn if we see bits not listed here.
+#define PEXT2_CLIENTSUPPORT			(PEXT2_PRYDONCURSOR|PEXT2_VOICECHAT|PEXT2_SETANGLEDELTA|PEXT2_REPLACEMENTDELTAS|PEXT2_MAXPLAYERS|PEXT2_PREDINFO|PEXT2_NEWSIZEENCODING|PEXT2_INFOBLOBS|PEXT2_STUNAWARE|PEXT2_VRINPUTS|PEXT2_LERPTIME|PEXT2_BONECONTROLS|PEXT2_BODYGROUP|PEXT2_FRAMERATE|PEXT2_BIGVELOCITY|PEXT2_EXACTVELOCITY) //warn if we see bits not listed here.
 #define PEXT2_DEPRECATEDORNEW		(PEXT2_INFOBLOBS|PEXT2_VRINPUTS|PEXT2_LERPTIME) //extensions that are outdated
 #define PEXT2_MVDSUPPORT			(PEXT2_CLIENTSUPPORT&~PEXT2_DEPRECATED&~PEXT2_STUNAWARE)	//pext2 extensions to use when recording mvds.
 
@@ -739,7 +743,7 @@ typedef struct
 	qboolean	ducked;
 	float		msec_carry;		//fixed-tick remainder, seconds
 	int			oldbuttons;
-	float		stamina;		//milliseconds, CS:S jump/land speed penalty
+	float		stamina;		//milliseconds until the player is rested after a jump
 	float		rampoff;		//seconds since we last clipped a ramp plane.
 								//Carried because the arrival gate ("were you
 								//actually in the air first?") spans commands --
@@ -1367,6 +1371,7 @@ typedef struct entity_state_s
 			//range changed -- so every consumer's *8 and *(1/8.0) is untouched.  The
 			//WIRE width is still 16 bits unless PEXT2_BIGVELOCITY was negotiated.
 			int velocity[3]; // 1/8th
+			vec3_t exactvelocity;	//FTESurf Patch 2970: velocity/8 when PEXT2_EXACTVELOCITY was not negotiated
 
 			unsigned short weaponframe;
 			unsigned char gravitydir[2];	//pitch/yaw, no roll

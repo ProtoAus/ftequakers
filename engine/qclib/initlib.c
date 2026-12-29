@@ -212,6 +212,7 @@ static void PRAddressableRelocate(progfuncs_t *progfuncs, char *oldb, char *newb
 		if (e && (char*)e->fields >= oldb && (char*)e->fields < oldb+oldlen)
 			e->fields = ((char*)e->fields - oldb) + newb;
 	}
+	prinst.stringgen++;	//FTESurf Patch 3030: PR_FindStringField keeps their addresses
 
 	if (progfuncs->funcs.stringtable >= oldb && progfuncs->funcs.stringtable < oldb+oldlen)
 		progfuncs->funcs.stringtable = (progfuncs->funcs.stringtable - oldb) + newb;
@@ -456,14 +457,44 @@ pbool PR_AddressableNoStrings(pubprogfuncs_t *ppf, void *memptr)
 }
 //The stretches of the hunk the GC reads, in order: all of it but those blocks. Skips are cut to
 //whole words, so every word read sits where an unskipped scan reads it.
-static unsigned int PR_QCGC_Segments(progfuncs_t *progfuncs, size_t *ofs, size_t *len)
+//FTESurf Patch 2785: with packed, the progs' own strings (they hold text, not references) and the locals stack above what is
+//in use (4 MB of it; a word there is written before it is read again) are left out too. Not for the mirror: it is refreshed
+//by written pages, and would keep what a stretch held when it was last left out.
+#define QCGC_MAXSEGS (NOSTR_MAX+6)
+static unsigned int PR_QCGC_SegmentsFor(progfuncs_t *progfuncs, size_t *ofs, size_t *len, pbool packed)
 {
 	size_t pos = 0, s, e, used = prinst.addressableused;
-	unsigned int i, n = 0;
-	for (i = 0; i < prinst.numnostr; i++)
+	unsigned int i, x, n = 0, numextra = 0, extra[5][2];
+	if (packed)
 	{
-		s = (prinst.nostr_start[i] + 3) & ~(size_t)3;
-		e = (prinst.nostr_end[i] < used ? prinst.nostr_end[i] : used) & ~(size_t)3;
+		for (; numextra < prinst.numfixedtext; numextra++)
+		{
+			extra[numextra][0] = prinst.fixedtext[numextra][0];
+			extra[numextra][1] = prinst.fixedtext[numextra][1];
+		}
+		if (prinst.localstack && prinst.localstack_used >= 0 && prinst.spushed >= 0 && prinst.localstack_used + prinst.spushed < LOCALSTACK_SIZE)
+		{
+			size_t base = (char*)prinst.localstack - prinst.addressablehunk;
+			extra[numextra][0] = base + sizeof(int)*(prinst.localstack_used + prinst.spushed);
+			extra[numextra++][1] = base + sizeof(int)*LOCALSTACK_SIZE;
+		}
+		for (i = 1; i < numextra; i++)
+			for (x = i; x > 0 && extra[x][0] < extra[x-1][0]; x--)
+			{
+				unsigned int a = extra[x][0], b = extra[x][1];
+				extra[x][0] = extra[x-1][0], extra[x][1] = extra[x-1][1];
+				extra[x-1][0] = a, extra[x-1][1] = b;
+			}
+	}
+	for (i = x = 0; i < prinst.numnostr || x < numextra; )
+	{
+		unsigned int start, end;
+		if (i == prinst.numnostr || (x < numextra && extra[x][0] < prinst.nostr_start[i]))
+			start = extra[x][0], end = extra[x][1], x++;
+		else
+			start = prinst.nostr_start[i], end = prinst.nostr_end[i], i++;
+		s = (start + (size_t)3) & ~(size_t)3;
+		e = (end < used ? end : used) & ~(size_t)3;
 		if (s >= e || e <= pos)
 			continue;
 		if (s > pos)
@@ -480,10 +511,143 @@ static unsigned int PR_QCGC_Segments(progfuncs_t *progfuncs, size_t *ofs, size_t
 	}
 	return n;
 }
+static unsigned int PR_QCGC_Segments(progfuncs_t *progfuncs, size_t *ofs, size_t *len)
+{
+	return PR_QCGC_SegmentsFor(progfuncs, ofs, len, false);
+}
+/*FTESurf Patch 2785: where every page cannot be watched for writes (the NanoPi's kernel), each collection copied all the VM
+  holds, on the main thread: 25 MB and 11-13 ms on surf_trick_xmasjungle, 22 at worst. 19 of those were its 1,540 entities'
+  fields, 3,112 words each, and only 205 of those words are text. A float, a vector, an entity or a function never refers
+  to a temp string, so their words are left out; every other type is copied, and so is a word that no field covers.*/
+static pbool PR_QCGC_TextRuns(progfuncs_t *progfuncs)
+{
+	unsigned int words = prinst.fields_size/4, i, j, n;
+	char *text;
+	if (prinst.gctextruns && prinst.gctextfields == prinst.numfields && prinst.gctextsize == prinst.fields_size)
+		return true;
+	free(prinst.gctextruns);
+	prinst.gctextruns = NULL;
+	if (!words || (prinst.fields_size & 3) || !(text = malloc(words)))
+		return false;
+	memset(text, 1, words);
+	for (n = 0; n < 2; n++)	//first the words to leave out, then those that another field at the same place claims
+		for (i = 0; i < prinst.numfields; i++)
+		{
+			unsigned int type = prinst.field[i].type & ~(DEF_SHARED|DEF_SAVEGLOBAL), size = type == ev_vector ? 3 : 1;
+			pbool never = type == ev_float || type == ev_vector || type == ev_entity || type == ev_function;
+			if (never == (n == 0) && prinst.field[i].ofs >= 0)
+				for (j = prinst.field[i].ofs; j < prinst.field[i].ofs + size && j < words; j++)
+					text[j] = n;
+		}
+	for (i = n = 0; i < words; i++)
+		n += text[i] && (!i || !text[i-1]);
+	if ((prinst.gctextruns = malloc(sizeof(*prinst.gctextruns)*2*(n?n:1))))
+	{
+		prinst.gcnumtextruns = n;
+		prinst.gctextwords = 0;
+		for (i = n = 0; i < words; i++)
+		{
+			if (!text[i])
+				continue;
+			prinst.gctextwords++;
+			if (!i || !text[i-1])
+			{
+				prinst.gctextruns[n*2] = i;
+				prinst.gctextruns[n++*2+1] = 0;
+			}
+			prinst.gctextruns[n*2-1]++;
+		}
+		prinst.gctextfields = prinst.numfields;
+		prinst.gctextsize = prinst.fields_size;
+	}
+	free(text);
+	return prinst.gctextruns != NULL;
+}
+static int PR_QCGC_CompareOfs(const void *a, const void *b)
+{
+	unsigned int x = *(const unsigned int*)a, y = *(const unsigned int*)b;
+	return x < y ? -1 : x > y;
+}
+//the entities' field blocks, in the hunk's order. 0: copy the hunk whole
+static unsigned int PR_QCGC_Entities(progfuncs_t *progfuncs)
+{
+	unsigned int i, n = 0;
+	pbool sorted = true;
+	if (externs->gcwritewatch < 0 || !PR_QCGC_TextRuns(progfuncs))
+		return 0;
+	if (prinst.gcentscap < prinst.maxedicts)
+	{
+		free(prinst.gcents);
+		prinst.gcentscap = 0;
+		if (!(prinst.gcents = malloc(sizeof(*prinst.gcents)*prinst.maxedicts)))
+			return 0;
+		prinst.gcentscap = prinst.maxedicts;
+	}
+	for (i = 0; i < prinst.maxedicts; i++)
+	{
+		edictrun_t *e = prinst.edicttable[i];
+		size_t ofs;
+		if (!e || !e->fields || e->fieldsize != prinst.fields_size)	//an object: it is copied as any other block
+			continue;
+		ofs = (char*)e->fields - prinst.addressablehunk;
+		if (ofs >= prinst.addressableused || prinst.fields_size > prinst.addressableused - ofs || (ofs & 3))
+			continue;
+		if (n && ofs < prinst.gcents[n-1] + prinst.fields_size)
+			sorted = false;
+		prinst.gcents[n++] = ofs;
+	}
+	if (!sorted)
+	{
+		qsort(prinst.gcents, n, sizeof(*prinst.gcents), PR_QCGC_CompareOfs);
+		for (i = 1; i < n; i++)
+			if (prinst.gcents[i] < prinst.gcents[i-1] + prinst.fields_size)
+				return 0;	//no two may overlap
+	}
+	return n;
+}
+//the segments packed, the entities' words that can be text only. dst NULL: how many bytes that makes
+static size_t PR_QCGC_Pack(progfuncs_t *progfuncs, char *dst, const size_t *ofs, const size_t *len, unsigned int n, unsigned int numents)
+{
+	const char *hunk = prinst.addressablehunk;
+	size_t size = 0;
+	unsigned int i, r, w, e = 0;
+	for (i = 0; i < n; i++)
+	{
+		size_t pos = ofs[i], end = ofs[i] + len[i];
+		while (pos < end)
+		{
+			size_t stop;
+			while (e < numents && prinst.gcents[e] < pos)
+				e++;
+			stop = (e < numents && prinst.gcents[e] + prinst.fields_size <= end) ? prinst.gcents[e] : end;
+			if (dst)
+				memcpy(dst + size, hunk + pos, stop - pos);
+			size += stop - pos;
+			pos = stop;
+			if (stop == end)
+				break;
+			if (dst)
+			{
+				const unsigned int *in = (const unsigned int*)(hunk + pos), *run = prinst.gctextruns;
+				unsigned int *out = (unsigned int*)(dst + size);
+				for (r = 0; r < prinst.gcnumtextruns; r++, run += 2)
+				{
+					const unsigned int *from = in + run[0];
+					for (w = 0; w < run[1]; w++)
+						*out++ = from[w];
+				}
+			}
+			size += prinst.gctextwords*4;
+			pos += prinst.fields_size;
+			e++;
+		}
+	}
+	return size;
+}
 size_t PR_AddressableNoStringsInfo(pubprogfuncs_t *ppf, unsigned int *blocks)
 {	//bytes the GC skips, for cl_status
 	progfuncs_t *progfuncs = (progfuncs_t*)ppf;
-	size_t ofs[NOSTR_MAX+1], len[NOSTR_MAX+1], read = 0;
+	size_t ofs[QCGC_MAXSEGS], len[QCGC_MAXSEGS], read = 0;
 	unsigned int n = PR_QCGC_Segments(progfuncs, ofs, len), i;
 	for (i = 0; i < n; i++)
 		read += len[i];
@@ -759,6 +923,7 @@ void PRAddressableFlush(progfuncs_t *progfuncs, size_t totalammount)
 	prinst.addressableused = 0;
 	prinst.mfreelist = 0;
 	prinst.numnostr = 0;	//FTESurf Patch 763
+	prinst.numfixedtext = 0;	//FTESurf Patch 2785
 	prinst.reservedwordsofs = prinst.reservedglobalsofs = 0;
 	prinst.reservedactive = false;
 	prinst.reservedargc = 0;
@@ -840,6 +1005,8 @@ int PDECL PR_InitEnts(pubprogfuncs_t *ppf, int max_ents)
 
 	prinst.edicttable = (struct edictrun_s**)(progfuncs->funcs.edicttable = PRHunkAlloc(progfuncs, prinst.maxedicts*sizeof(struct edicts_s *), "edicttable"));
 	progfuncs->funcs.edicttable_length = prinst.maxedicts;
+	progfuncs->funcs.entwritten = PRHunkAlloc(progfuncs, prinst.maxedicts+8, "entwritten");	//read by eights
+	memset(progfuncs->funcs.entwritten, true, prinst.maxedicts+8);
 	e = PRHunkAlloc(progfuncs, externs->edictsize, "edict0");
 	e->fieldsize = prinst.fields_size;
 	e->entnum = 0;
@@ -864,12 +1031,14 @@ static void PDECL PR_Configure (pubprogfuncs_t *ppf, size_t addressable_size, in
 	unsigned int i;
 	edictrun_t *e;
 
+	PR_FreeJit64(progfuncs);
 	prinst.max_fields_size=0;
 	prinst.fields_size = 0;
 	progfuncs->funcs.stringtable = 0;
 	QC_StartShares(progfuncs);
 	QC_InitShares(progfuncs);
 
+	prinst.stringgen++;	//FTESurf Patch 3030: the entities go
 	for ( i=1 ; i<prinst.maxedicts; i++)
 	{
 		e = (edictrun_t *)(prinst.edicttable[i]);
@@ -914,6 +1083,7 @@ static void PDECL PR_Configure (pubprogfuncs_t *ppf, size_t addressable_size, in
 	prinst.profilingalert = Sys_GetClockRate();
 	progfuncs->funcs.edicttable_length = prinst.maxedicts = 0;
 	prinst.edicttable = (edictrun_t**)(progfuncs->funcs.edicttable = &sv_edicts);
+	progfuncs->funcs.entwritten = NULL;
 	sv_num_edicts = 0;	//set up a safty buffer so things won't go horribly wrong too often
 	sv_edicts=(struct edict_s *)&tempedict;
 	tempedict.readonly = true;
@@ -1398,6 +1568,96 @@ const char *ASMCALL PR_StringToNative				(pubprogfuncs_t *ppf, string_t str)
 	return progfuncs->funcs.stringtable + str;
 }
 
+/*FTESurf Patch 3030: find() by a text field: the first entity from e on whose field reads match, 0 for none, -1: ask the slow
+  way. Every search compared the texts of all entities; a map that fires 400 outputs in one tick (surf_funhouse_v1) looks for
+  each of its targets among 1,044 of them, twice, 7 ms in all. Now a search checks that each entity's field still holds the
+  string it held when its hash was taken, and compares texts only where the hash fits. Entities are still asked in order and
+  every field is still read, so the answer is the one it always was. Strings that are not temps can change unseen (the engine's
+  own, the progs' memory): those are compared as before.*/
+int PR_FindStringField(pubprogfuncs_t *ppf, unsigned int field, unsigned int e, const char *match)
+{
+#ifdef QCGC
+	progfuncs_t *progfuncs = (progfuncs_t*)ppf;
+	stringindex_t *x, *old;
+	unsigned int num, h, i;
+	const char *c;
+	if (ppf->StringToNative != PR_StringToNative)
+		return -1;	//another kind of VM
+	num = sv_num_edicts;
+	for (x = old = prinst.stringindex, i = 0; i < STRINGINDEXES; i++, x++)
+	{
+		if (x->max && x->field == field)
+			break;
+		if (x->used < old->used)
+			old = x;
+	}
+	if (i == STRINGINDEXES)
+	{
+		x = old;
+		x->field = field;
+		x->gen = prinst.stringgen - 1;
+	}
+	x->used = ++prinst.stringused;
+	if (x->max < num)
+	{
+		free(x->seen);
+		x->max = max(num, prinst.maxedicts);
+		if (!(x->seen = malloc(sizeof(*x->seen) * x->max)))
+		{
+			x->max = 0;
+			return -1;
+		}
+		x->gen = prinst.stringgen - 1;
+	}
+	if (x->gen != prinst.stringgen)
+	{
+		memset(x->seen, 0, sizeof(*x->seen) * x->max);
+		x->gen = prinst.stringgen;
+	}
+#define STRINGHASH(h, c) for (h = 2166136261u; *c; c++) h = (h ^ (unsigned char)*c) * 16777619u
+	c = match;
+	STRINGHASH(h, c);
+	for (; e < num; e++)
+	{
+		struct stringseen_s *s = &x->seen[e];
+		edictrun_t *ed;
+		string_t t;
+		if (s->at && *s->at == s->handle && s->hash != h)
+			continue;	//nearly all of them. The entity itself is not even read
+		ed = prinst.edicttable[e];
+		if (ED_ISFREE(ed))
+			continue;
+		t = ((string_t*)edvars(ed))[field];
+		if (!t)
+		{	//no text, and match is one
+			s->hash = 2166136261u;
+			s->handle = 0;
+			s->at = (string_t*)edvars(ed) + field;
+			continue;
+		}
+		if (!s->at || t != s->handle)
+		{
+			i = (unsigned int)t & ~STRING_SPECMASK;
+			if (((unsigned int)t & STRING_SPECMASK) == STRING_TEMP && i < prinst.maxtempstrings && prinst.tempstrings[i])
+			{
+				c = prinst.tempstrings[i]->value;
+				STRINGHASH(s->hash, c);
+				prinst.tempstrings[i]->named = true;
+				s->handle = t;
+				s->at = (string_t*)edvars(ed) + field;
+			}
+			else
+				s->at = NULL;	//its text can change unseen
+		}
+		if ((!s->at || s->hash == h) && !strcmp(PR_StringToNative(ppf, t), match))
+			return e;
+	}
+	return 0;
+#else
+	return -1;
+#endif
+}
+
 //guarentees a return value for tempstrings, but requires a small enough data size to do so.
 eval_t *PR_GetReadTempStringPtr(progfuncs_t *progfuncs, string_t str, size_t offset, size_t datasize)
 {
@@ -1450,6 +1710,8 @@ static void PR_GCWindowReset(progfuncs_t *progfuncs)
 #else
 #define PR_GCCOUNTBYTES(n)
 #endif
+//FTESurf Patch 3030: somebody gets to write to a string's text (PR_FindStringField)
+#define PR_StringWritten(temp) do {if ((temp)->named) {(temp)->named = false; prinst.stringgen++;}} while(0)
 eval_t *PR_GetWriteTempStringPtr(progfuncs_t *progfuncs, string_t str, size_t offset, size_t datasize)
 {
 	if (((unsigned int)str & STRING_SPECMASK) == STRING_TEMP)
@@ -1470,12 +1732,14 @@ eval_t *PR_GetWriteTempStringPtr(progfuncs_t *progfuncs, string_t str, size_t of
 				if (!newtemp)
 					return NULL;
 				newtemp->size = newsize;
+				newtemp->named = temp->named;
 				memcpy(newtemp->value, temp->value, temp->size);
 				memset(newtemp->value+temp->size, 0, newsize-temp->size);
 				progfuncs->funcs.parms->memfree(temp);
 				prinst.tempstrings[i] = temp = newtemp;
 				PR_GCCOUNTBYTES(sizeof(tempstr_t) - sizeof(((tempstr_t*)NULL)->value) + newsize);
 			}
+			PR_StringWritten(temp);
 			return (eval_t*)(temp->value + offset);
 		}
 	}
@@ -1504,12 +1768,14 @@ void *PR_PointerToNative_Resize(pubprogfuncs_t *inst, pint_t ptr, size_t offset,
 				if (!newtemp)
 					return NULL;	//erk!
 				newtemp->size = newsize;
+				newtemp->named = temp->named;
 				memcpy(newtemp->value, temp->value, temp->size);
 				memset(newtemp->value+temp->size, 0, newsize-temp->size);
 				progfuncs->funcs.parms->memfree(temp);
 				prinst.tempstrings[i] = temp = newtemp;
 				PR_GCCOUNTBYTES(sizeof(tempstr_t) - sizeof(((tempstr_t*)NULL)->value) + newsize);
 			}
+			PR_StringWritten(temp);
 			return (eval_t*)(temp->value + offset);
 		}
 		return NULL;	//nothing not allocated.
@@ -1536,6 +1802,7 @@ void *PR_PointerToNative_MoInvalidate(pubprogfuncs_t *inst, pint_t ptr, size_t o
 			{	//access is beyond the current size. we're not allowed to break any other pointers though, so just fail and let the caller handle that.
 				return NULL;	//gotta have a cut-off point somewhere.
 			}
+			PR_StringWritten(temp);
 			return (eval_t*)(temp->value + offset);
 		}
 		return NULL;	//nothing not allocated.
@@ -1684,7 +1951,7 @@ struct qcgccontext_s
 	size_t memsize;
 	const char *scan;		//FTESurf Patch 1481: the mirror, read at segofs/seglen; NULL: amem holds the segments packed
 	unsigned int nseg;
-	size_t segofs[NOSTR_MAX+1], seglen[NOSTR_MAX+1];
+	size_t segofs[QCGC_MAXSEGS], seglen[QCGC_MAXSEGS];
 	unsigned int amem[1];
 };
 //FTESurf Patch 1292: the dead strings' memory, freed on a worker once the main thread has cleared their slots.
@@ -1863,6 +2130,7 @@ static string_t PDECL PR_AllocTempStringLen			(pubprogfuncs_t *ppf, char **str, 
 
 	prinst.tempstrings[i] = progfuncs->funcs.parms->memalloc(sizeof(tempstr_t) - sizeof(((tempstr_t*)NULL)->value) + len);
 	prinst.tempstrings[i]->size = len;
+	prinst.tempstrings[i]->named = false;
 	*str = prinst.tempstrings[i]->value;
 	PR_GCCountBytes(progfuncs, sizeof(tempstr_t) - sizeof(((tempstr_t*)NULL)->value) + len);
 	PR_GCCountAlloc(progfuncs);
@@ -1870,7 +2138,8 @@ static string_t PDECL PR_AllocTempStringLen			(pubprogfuncs_t *ppf, char **str, 
 	return (string_t)((unsigned int)i | STRING_TEMP);
 }
 //FTESurf Patch 1446: the collector's main-thread phases, for r_spikes (every VM; cl_screen.c reads and zeroes)
-double pr_gc_mainus;
+double pr_gc_mainus, pr_gc_worstus;	//FTESurf Patch 2771: the dearest start, and what the last one read (sv_perfdump)
+size_t pr_gc_scanned;
 unsigned int pr_gc_starts, pr_gc_dones;
 size_t pr_gc_bytes;
 #ifdef THREADEDGC
@@ -1911,6 +2180,7 @@ static void PR_QCGC_Finish(progfuncs_t *progfuncs)
 	}
 	f->n = cleared;
 	prinst.livetemps -= cleared;
+	prinst.stringgen++;	//FTESurf Patch 3030: their numbers are free for other texts
 	if (cleared)	//FTESurf Patch 1629: see the same-thread sweep below
 		prinst.nexttempstring = 0;
 	if (cleared)
@@ -1984,10 +2254,15 @@ static pbool PR_QCGC_Snapshot(progfuncs_t *progfuncs, const size_t *ofs, const s
 		return false;
 	if (prinst.gcmirrorcap < span)
 	{	//sized for the whole hunk, so offsets match; only the segments' pages are ever touched
-		size_t cap = span + span/8 + 65536;
-		free(prinst.gcmirror);
+		/*FTESurf Patch 2750: an eighth more was too little for surf_monolith's server, 19.7 MB when its map is up and 23.4
+		  once a run is recorded: the copy was thrown away and made again in play, 7 to 9 ms. Room nothing touches costs
+		  nothing, and what is mirrored already stays. P2756: bhop_sqee's server goes from 8.6 MB to 43.*/
+		size_t cap = span + (span/4 > 48*1024*1024 ? span/4 : 48*1024*1024);
+		char *grown = realloc(prinst.gcmirror, cap);
+		if (!grown)
+			free(prinst.gcmirror);
+		prinst.gcmirror = grown;
 		free(prinst.gcpages);
-		prinst.gcmirror = malloc(cap);
 		prinst.gcpages = malloc(sizeof(*prinst.gcpages) * (cap/4096 + 1));
 		if (!prinst.gcmirror || !prinst.gcpages)
 		{
@@ -1998,7 +2273,6 @@ static pbool PR_QCGC_Snapshot(progfuncs_t *progfuncs, const size_t *ofs, const s
 		}
 		prinst.gcmirrorcap = cap;
 		prinst.gcpagescap = cap/4096 + 1;
-		prinst.gcmirrorused = 0;
 	}
 	if (prinst.gcnumnostr != prinst.numnostr || memcmp(prinst.gcnostr_start, prinst.nostr_start, sizeof(*prinst.nostr_start)*prinst.numnostr)
 		|| memcmp(prinst.gcnostr_end, prinst.nostr_end, sizeof(*prinst.nostr_end)*prinst.numnostr))
@@ -2067,6 +2341,43 @@ static pbool PR_QCGC_Snapshot(progfuncs_t *progfuncs, const size_t *ofs, const s
 	}
 	return true;
 }
+/*FTESurf Patch 2756: what the hunk grew by since the last start, mirrored ahead of the next one a slice at a time. The
+  next start copied all of it in one frame: bhop_sqee's server script takes 34 MB more once its map runs, 11 ms in the
+  first seconds of play. Each slice's write watch is reset with its copy, so what is written there later is the next
+  start's, like any page below gcmirrorused. Only while the skipped blocks are the ones the mirror knows (a block that
+  came and went between two starts would leave a hole here), and never while a collection reads the mirror.*/
+#define QCGC_AHEAD (1024*1024)
+#define PR_QCGC_BEHIND(p) (prinst.gcmirrorused && !prinst.gccontext && prinst.addressableused > prinst.gcmirrorused + 2*QCGC_AHEAD)
+static void PR_QCGC_MirrorAhead(progfuncs_t *progfuncs)
+{
+	static double last;	//every VM's together: one slice in two milliseconds
+	double now;
+	size_t from = prinst.gcmirrorused & ~(size_t)4095, to = from + QCGC_AHEAD, ofs[NOSTR_MAX+1], len[NOSTR_MAX+1], copied;
+	qcww_count_t count = prinst.gcpagescap;
+	qcww_gran_t gran;
+	if (!prinst.hunkwatch || externs->usethreadedgc != 1 || externs->gcwritewatch <= 0 || to > prinst.gcmirrorcap || prinst.gcpagescap <= QCGC_AHEAD/4096)
+		return;
+	if (prinst.gcnumnostr != prinst.numnostr || memcmp(prinst.gcnostr_start, prinst.nostr_start, sizeof(*prinst.nostr_start)*prinst.numnostr)
+		|| memcmp(prinst.gcnostr_end, prinst.nostr_end, sizeof(*prinst.nostr_end)*prinst.numnostr))
+		return;
+	now = Sys_DoubleTime();
+	if (now < last + 0.002 && now >= last)
+		return;
+	last = now;
+	if (QCGC_GETWRITEWATCH(prinst.addressablehunk + from, QCGC_AHEAD, prinst.gcpages, &count, &gran) || gran != 4096)
+	{
+		prinst.gcmirrorused = 0;	//some pages' writes may be lost: the next start copies everything
+		return;
+	}
+	copied = pr_gc_copied;	//(the last start's, for r_spikes)
+	PR_QCGC_MirrorRange(progfuncs, from, to, ofs, len, PR_QCGC_Segments(progfuncs, ofs, len));
+	pr_gc_copied = copied;
+	prinst.gcmirrorused = to;
+	now = (Sys_DoubleTime() - now) * 1e6;
+	pr_gc_mainus += now;
+	if (pr_gc_worstus < now)
+		pr_gc_worstus = now;
+}
 /*FTESurf Patch 1481: the slot table's mirror brought up to the table -- its written pages, or all of it after an
   expansion (a new table) or the first time. False: the caller copies the table into the block, as before.*/
 static pbool PR_QCGC_TableSnapshot(progfuncs_t *progfuncs)
@@ -2130,19 +2441,16 @@ static pbool PR_QCGC_TableSnapshot(progfuncs_t *progfuncs)
 static void PDECL PR_PrewarmGC(pubprogfuncs_t *ppf)
 {
 	progfuncs_t *progfuncs = (progfuncs_t*)ppf;
-	size_t ofs[NOSTR_MAX+1], len[NOSTR_MAX+1], memsize = 0, padded, temps, need;
-	unsigned int n, i;
+	size_t ofs[QCGC_MAXSEGS], len[QCGC_MAXSEGS], padded = 0, temps, need;
+	unsigned int n;
 	struct qcgccontext_s *gc;
 	if (!externs->usethreadedgc || externs->usethreadedgc == 2 || prinst.gccontext)
 		return;
 	n = PR_QCGC_Segments(progfuncs, ofs, len);
-	for (i = 0; i < n; i++)
-		memsize += len[i];
-	padded = (memsize + 7) & ~(size_t)7;
 #ifdef QCGC_WATCHABLE
-	if (PR_QCGC_Snapshot(progfuncs, ofs, len, n))	//FTESurf Patch 1481: the mirror's full copy now; the block needs no room for one
-		padded = 0;
+	if (!PR_QCGC_Snapshot(progfuncs, ofs, len, n))	//FTESurf Patch 1481: the mirror's full copy now; the block needs no room for one
 #endif
+		n = PR_QCGC_SegmentsFor(progfuncs, ofs, len, true), padded = (PR_QCGC_Pack(progfuncs, NULL, ofs, len, n, PR_QCGC_Entities(progfuncs)) + 7) & ~(size_t)7;	//P2785
 	temps = prinst.maxtempstrings > PR_GC_MINTEMPS ? prinst.maxtempstrings : PR_GC_MINTEMPS;	//the floor the first finish sets
 #ifdef QCGC_WATCHABLE
 	if (!padded && prinst.tablewatch)	//FTESurf Patch 1481: the table is mirrored, not copied into the block
@@ -2168,6 +2476,52 @@ static void PDECL PR_PrewarmGC(pubprogfuncs_t *ppf)
 	}
 }
 #endif
+#ifdef THREADEDGC
+//FTESurf Patch 2785, pr_gc_writewatch 2: which temp strings only the words left out seem to refer to (a float can look so)
+static void PR_QCGC_CheckPack(progfuncs_t *progfuncs, void *packed, size_t size, unsigned int numents)
+{
+	smallbool *some = PR_QCGC_Mark(packed, size, prinst.maxtempstrings), *all = PR_QCGC_Mark(NULL, 0, prinst.maxtempstrings), *stale;
+	unsigned int i, e, w, live = 0, lost = 0, left = 0, n;
+	size_t whole = 0, ofs[QCGC_MAXSEGS], len[QCGC_MAXSEGS];
+	n = PR_QCGC_Segments(progfuncs, ofs, len);
+	stale = prinst.localstack ? PR_QCGC_Mark(prinst.localstack + prinst.localstack_used, sizeof(int)*(LOCALSTACK_SIZE - prinst.localstack_used), prinst.maxtempstrings) : NULL;
+	for (i = 0; i < n; i++)
+	{
+		PR_QCGC_MarkWords(all, prinst.addressablehunk + ofs[i], len[i], prinst.maxtempstrings);
+		whole += len[i];
+	}
+	for (i = 0; i < prinst.maxtempstrings; i++)
+	{
+		if (!prinst.tempstrings[i])
+			continue;
+		live += some[i];
+		if (some[i] && !all[i])
+			externs->Printf("pr_gc_writewatch: temp %u is in the copy and not in the memory\n", i);
+		if (!all[i] || some[i])
+			continue;
+		if (stale && stale[i])
+		{	//what a finished function left on the stack
+			left++;
+			continue;
+		}
+		lost++;
+		for (e = 0; e < numents && lost <= 8; e++)
+			for (w = 0; w < prinst.fields_size/4; w++)
+				if (((unsigned int*)(prinst.addressablehunk + prinst.gcents[e]))[w] == (STRING_TEMP|i))
+				{
+					fdef_t *f = ED_FieldAtOfs(progfuncs, w);
+					externs->Printf("pr_gc_writewatch: temp %u \"%.40s\" only in field %s (type %u)\n", i, prinst.tempstrings[i]->value, f?f->name:"?", f?f->type:0);
+				}
+	}
+#ifdef QCGC_WATCHABLE
+	pr_gc_mismatch += lost;
+#endif
+	externs->Printf("pr_gc_writewatch: read %u of %u bytes (%u entities, %u of %u words), %u live, %u only on the unused stack, %u lost\n", (unsigned)size, (unsigned)whole, numents, prinst.gctextwords, prinst.fields_size/4, live, left, lost);
+	free(stale);
+	free(some);
+	free(all);
+}
+#endif
 void PR_RunGC (progfuncs_t *progfuncs)
 {
 	/* FTESurf diagnostic: pr_gc_threaded 2 switches the collector OFF entirely.
@@ -2187,6 +2541,10 @@ void PR_RunGC (progfuncs_t *progfuncs)
 		return;
 
 #ifdef THREADEDGC
+#ifdef QCGC_WATCHABLE
+	if (PR_QCGC_BEHIND(progfuncs))
+		PR_QCGC_MirrorAhead(progfuncs);	//FTESurf Patch 2756
+#endif
 	if (!prinst.gccontext)
 #endif
 	{
@@ -2216,9 +2574,8 @@ void PR_RunGC (progfuncs_t *progfuncs)
 			double starttime = Sys_DoubleTime(), endtime;
 #endif
 			double gc_t0 = Sys_DoubleTime();
-			size_t ofs[NOSTR_MAX+1], len[NOSTR_MAX+1], memsize = 0, padded;	//FTESurf Patch 763: copy what is read
-			unsigned int n = PR_QCGC_Segments(progfuncs, ofs, len), i;
-			char *dst;
+			size_t ofs[QCGC_MAXSEGS], len[QCGC_MAXSEGS], memsize = 0, padded;	//FTESurf Patch 763: copy what is read
+			unsigned int n = PR_QCGC_Segments(progfuncs, ofs, len), i, numents = 0;
 			struct qcgccontext_s *gc;
 			pbool mirrored = false, tabled = false;
 			for (i = 0; i < n; i++)
@@ -2227,6 +2584,12 @@ void PR_RunGC (progfuncs_t *progfuncs)
 			mirrored = PR_QCGC_Snapshot(progfuncs, ofs, len, n);	//FTESurf Patch 1481
 			tabled = mirrored && PR_QCGC_TableSnapshot(progfuncs);	//FTESurf Patch 1481
 #endif
+			if (!mirrored)
+			{	//FTESurf Patch 2785
+				n = PR_QCGC_SegmentsFor(progfuncs, ofs, len, true);
+				numents = PR_QCGC_Entities(progfuncs);
+				memsize = PR_QCGC_Pack(progfuncs, NULL, ofs, len, n, numents);
+			}
 			padded = mirrored ? 0 : (memsize + 7) & ~(size_t)7;
 			{	//FTESurf Patch 1446: reuse the last block -- a fresh ~25 MB one faulted in every page during the copy
 				//below and was freed again at the finish, 5-8 ms of main thread each (surf_nuclear, the PC)
@@ -2259,9 +2622,10 @@ void PR_RunGC (progfuncs_t *progfuncs)
 			else
 #endif
 			{
-				for (dst = (char*)gc->amem, i = 0; i < n; dst += len[i++])
-					memcpy(dst, prinst.addressablehunk + ofs[i], len[i]);
-				memset(dst, 0, padded - memsize);
+				PR_QCGC_Pack(progfuncs, (char*)gc->amem, ofs, len, n, numents);
+				memset((char*)gc->amem + memsize, 0, padded - memsize);
+				if (externs->gcwritewatch == 2)
+					PR_QCGC_CheckPack(progfuncs, gc->amem, memsize, numents);
 			}
 
 			gc->maxtemps = prinst.maxtempstrings;
@@ -2282,7 +2646,11 @@ void PR_RunGC (progfuncs_t *progfuncs)
 			COM_InsertWork(WG_LOADER, PR_QCGC_Thread, gc, NULL, 0, 0);
 			if (externs->gcstats)
 				externs->gcstats->collecting = true;	//FTESurf P2080: until PR_QCGC_Finish
-			pr_gc_mainus += (Sys_DoubleTime() - gc_t0) * 1e6;
+			gc_t0 = (Sys_DoubleTime() - gc_t0) * 1e6;
+			pr_gc_mainus += gc_t0;
+			if (pr_gc_worstus < gc_t0)
+				pr_gc_worstus = gc_t0;
+			pr_gc_scanned = memsize;
 			pr_gc_starts++;
 			pr_gc_bytes = padded + (tabled ? 0 : sizeof(*gc->tempstrings)*gc->maxtemps);
 #ifdef QCGC_WATCHABLE
@@ -2298,13 +2666,14 @@ void PR_RunGC (progfuncs_t *progfuncs)
 		}
 #endif
 		{	//same-thread gc.
-			size_t ofs[NOSTR_MAX+1], len[NOSTR_MAX+1];
+			size_t ofs[QCGC_MAXSEGS], len[QCGC_MAXSEGS];
 			unsigned int n = PR_QCGC_Segments(progfuncs, ofs, len), i;
 			smallbool *marked = PR_QCGC_Mark(NULL, 0, prinst.maxtempstrings);
 			size_t swept;
 			for (i = 0; i < n; i++)
 				PR_QCGC_MarkWords(marked, prinst.addressablehunk + ofs[i], len[i], prinst.maxtempstrings);
 			swept = PR_QCGC_Sweep(progfuncs, marked, prinst.tempstrings, prinst.maxtempstrings);
+			prinst.stringgen++;	//FTESurf Patch 3030
 			prinst.livetemps -= swept;
 			/*FTESurf Patch 1629: refill the freed low slots first. The allocator searched on from wherever it stopped,
 			  and PR_RunGC starts a collection only once that pointer is past half the table -- after a collection the
@@ -2342,6 +2711,10 @@ static void PR_FreeAllTemps			(progfuncs_t *progfuncs)
 	}
 	free(prinst.gcspare);
 	prinst.gcspare = NULL;
+	free(prinst.gctextruns);	//FTESurf Patch 2785
+	free(prinst.gcents);
+	prinst.gctextruns = prinst.gcents = NULL;
+	prinst.gcentscap = 0;
 	free(prinst.gcfree);
 	prinst.gcfree = NULL;
 #ifdef QCGC_WATCHABLE
@@ -2365,6 +2738,7 @@ static void PR_FreeAllTemps			(progfuncs_t *progfuncs)
 	prinst.maxtempstrings = 0;
 	prinst.nexttempstring = 0;
 	prinst.livetemps = 0;
+	prinst.stringgen++;	//FTESurf Patch 3030
 }
 #else
 static string_t PDECL PR_AllocTempStringLen			(pubprogfuncs_t *ppf, char **str, unsigned int len)
@@ -2396,6 +2770,7 @@ static string_t PDECL PR_AllocTempStringLen			(pubprogfuncs_t *ppf, char **str, 
 
 	n = progfuncs->funcs.parms->memalloc(sizeof(tempstr_t) - sizeof(((tempstr_t*)NULL)->value) + len);
 	n->size = len;
+	n->named = false;
 	*str = n->value;
 	prinst.tempstrings[i] = n;	//doesn't have its value yet...
 
@@ -2774,6 +3149,7 @@ static void PDECL PR_Shutdown(pubprogfuncs_t *ppf)
 	unsigned int i;
 	edictrun_t *e;
 
+	PR_FreeJit64(inst);
 	f = inst->funcs.parms->memfree;
 
 	for ( i=1 ; i<inst->inst.maxedicts; i++)
@@ -2821,11 +3197,15 @@ static void PDECL PR_Shutdown(pubprogfuncs_t *ppf)
 	inst->inst.tempstrings = NULL;
 
 	free(inst->inst.watch_name);
+	for (i = 0; i < STRINGINDEXES; i++)
+		free(inst->inst.stringindex[i].seen);	//FTESurf Patch 3030
 
 	if (inst->inst.field)
 		f(inst->inst.field);
 	if (inst->inst.fieldhash)
 		f(inst->inst.fieldhash);	//FTESurf Patch 2720
+	if (inst->inst.fieldofs)
+		f(inst->inst.fieldofs);	//FTESurf Patch 2776
 	if (inst->inst.shares)
 		f(inst->inst.shares);	//free memory
 	f(inst);

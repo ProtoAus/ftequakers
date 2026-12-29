@@ -23,6 +23,7 @@ static entity_state_t current[COUNT], sent[COUNT], received[COUNT];
 static packet_entities_t snapshot;
 static unsigned int pending[COUNT], wire[COUNT];
 static quint64_t csqc[COUNT];
+static unsigned int serials[COUNT];
 static client_frame_t frames[UPDATE_BACKUP];
 static struct resendinfo_s records[UPDATE_BACKUP][COUNT];
 static qbyte data[512];
@@ -67,11 +68,13 @@ static void Setup(int coordtype, unsigned int ez)
 	host_client->pendingcsqcbits = csqc;
 	host_client->frameunion.frames = frames;
 	host_client->sentents.entities = sent;
+	host_client->sentserial = serials;
 	host_client->sentents.max_entities = host_client->sentents.num_entities = COUNT;
 	snapshot.entities = current + 1;
 	snapshot.num_entities = OTHER;
 	net_message.data = data;
 	net_message.prim.coordtype = coordtype;
+	net_message.prim.anglesize = 2;
 	for (int i = 1; i < COUNT; i++)
 	{
 		clients[i-1].name = "";
@@ -83,6 +86,7 @@ static void Setup(int coordtype, unsigned int ez)
 		edicts[i].xv = &vars[i];
 		current[i].u.q1.pmovetype = 3;
 		sent[i] = received[i] = current[i];
+		serials[i] = SERIAL_OWN;
 	}
 	VectorSet(current[OWNER].origin, 128.125f, -321.5f, 64.25f);
 	VectorSet(current[LAST].origin, -183.75f, 44.125f, -38.5f);
@@ -154,9 +158,12 @@ static int Test(int coordtype, unsigned int ez)
 	REQUIRE(!next->numresend && pending[OWNER] == (XYZ | MOVE) && pending[LAST] == XYZ);
 	REQUIRE(!Emit(SV_REPLACEMENT_ENTITY_ADMISSION + 4, true, true)->numresend);
 	REQUIRE(pending[OWNER] == (XYZ | MOVE) && pending[LAST] == XYZ);
-	REQUIRE(Emit(SV_ReplacementEntityReserve(host_client), true, true)->numresend == 1);
-	REQUIRE(!pending[OWNER] && pending[LAST] == XYZ && host_client->nextdeltaindex == LAST);
-	REQUIRE(Emit(sizeof(data), false, true)->numresend == 2 && !pending[LAST]);
+#ifndef OLDCODE
+	REQUIRE(Emit(SV_ReplacementEntityReserve(host_client), false, true)->numresend == 2); // P2971: every local seat
+	REQUIRE(!pending[OWNER] && !pending[LAST]);
+#else
+	Emit(sizeof(data), false, true);
+#endif
 
 	// The controller stays cached but absent; the last seat is explicitly removed.
 	for (int i = OWNER; i < LAST; i++)
@@ -181,11 +188,76 @@ static int Test(int coordtype, unsigned int ez)
 	return 0;
 }
 
+// P2971: a player in a later slot, everybody moving, and a packet the stats have filled to the reserve.
+static int TestSlot(int slot, int spare, int watched)
+{
+	Setup(COORDTYPE_FLOAT_32, EZPEXT1_FLOATENTCOORDS);
+	host_client = &clients[slot-1];
+	*host_client = clients[0];
+	host_client->controlled = NULL;
+	host_client->edict = &edicts[slot];
+	host_client->spectator = watched > 0;
+	host_client->spec_track = watched;
+	for (int i = 1; i < COUNT; i++)
+	{
+		VectorSet(current[i].origin, 100*i + 0.125f, -i, i);
+		current[i].u.q1.velocity[0] = 800;
+	}
+	client_frame_t *frame = Emit(SV_ReplacementEntityReserve(host_client) + spare, true, true);
+	int own = wire[slot] && (!watched || wire[watched]), order = 1, waiting = 0;
+	for (unsigned int i = 1; i < frame->numresend; i++)
+		order &= frame->resend[i].entnum > frame->resend[i-1].entnum;
+	for (int i = 1; i < COUNT-1; i++)
+		waiting += !!pending[i];
+	Emit(sizeof(data), false, true);
+	int all = 1;
+	for (int i = 1; i < COUNT-1; i++)
+		all &= AtDestination(i) && !pending[i];
+	printf("slot %d watching %d, %d spare bytes: own and watched body %s, %d entities waited, all there after the next packet: %d\n",
+		slot, watched, spare, own ? "sent" : "MISSING", waiting, all);
+	host_client = clients;
+	return !(own && order && all);
+}
+
+#if defined(PEXT2_EXACTVELOCITY) && !defined(OLDCODE)
+// P2970: the velocity as the body has it, or the 1/8 field for a client without the extension.
+static int TestVelocity(unsigned int ext)
+{
+	static const vec3_t in[] = {{-8.779f, -75.648f, 0}, {0.0625f, 0, -0.01f}, {5000.123f, -1e-7f, 3499.9998f}, {0,0,0}};
+	int bad = 0;
+	for (int k = 0; k < 4; k++)
+	{
+		Setup(COORDTYPE_FLOAT_32, EZPEXT1_FLOATENTCOORDS);
+		host_client->fteprotocolextensions2 |= PEXT2_BIGVELOCITY | ext;
+		cls.fteprotocolextensions2 = host_client->fteprotocolextensions2;
+		VectorCopy(in[k], current[OWNER].u.q1.exactvelocity);
+		for (int i = 0; i < 3; i++)
+			current[OWNER].u.q1.velocity[i] = (int)(in[k][i] * 8);
+		Emit(sizeof(data), false, true);
+		for (int i = 0; i < 3; i++)
+		{
+			float want = ext ? in[k][i] : (int)(in[k][i] * 8) / 8.0f;
+			bad += received[OWNER].u.q1.exactvelocity[i] != want || received[OWNER].u.q1.velocity[i] != (int)(in[k][i] * 8);
+		}
+	}
+	printf("velocity %s: %d of 12 components wrong\n", ext ? "exact" : "in eighths", bad);
+	return !!bad;
+}
+#endif
+
 int main(void)
 {
+	setvbuf(stdout, NULL, _IONBF, 0);
 	int failed = Test(COORDTYPE_FIXED_13_3, 0);
 	failed += Test(COORDTYPE_FLOAT_32, 0);
 	failed += Test(COORDTYPE_FIXED_13_3, EZPEXT1_FLOATENTCOORDS);
 	printf("replacement origin: %d/3 variants passed\n", 3 - failed);
+	for (int slot = 1; slot <= 4; slot++)
+		failed += TestSlot(slot, 0, 0) + TestSlot(slot, 40, 0) + TestSlot(slot, 90, 0);
+	failed += TestSlot(4, 0, 1) + TestSlot(4, 40, 2) + TestSlot(1, 0, 4) + TestSlot(2, 40, 3);
+#if defined(PEXT2_EXACTVELOCITY) && !defined(OLDCODE)
+	failed += TestVelocity(0) + TestVelocity(PEXT2_EXACTVELOCITY);
+#endif
+	printf("%s\n", failed ? "FAILED" : "all passed");
 	return failed != 0;
 }

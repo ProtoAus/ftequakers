@@ -32,7 +32,9 @@
 !!argb envsrcspec=false
 !!argb envdefault=false
 !!argb nosnow=false
+!!argb ldrlight=false
 !!argb additive=false
+!!argi tints=0
 
 // GL arguments not here: LIGHTSTYLED, which GL sets only for a batch with
 // lightmap[1] (gl_backend.c); a Source BSP builds its batches with
@@ -42,15 +44,17 @@
 // deluxemap, sys/source_world_bump.h). #ENVSAT=r,g,b: GL reads only r.
 
 #define SOURCE_LM_BICUBIC
+#define SOURCE_TINTS
 #include "sys/defs.h"
+#include "sys/source_tints.h"
 #include "sys/source_baked_light.h"
+#include "sys/source_ldrlight.h"
 #include "sys/source_cutout.h"
 #include "sys/source_linearblend.h"
 #include "sys/source_seamless.h"
 #include "sys/source_world_bump.h"
 #include "sys/source_world_env.h"
 #include "sys/source_floor_snow.h"
-#define SOURCE_RADIAL_FOG
 #include "sys/fog.h"
 
 layout(location=0) varying vec2 basetc;
@@ -90,11 +94,22 @@ void main()
 	vec4 bump = BUMP ? SourceBaseSample(s_normalmap, basetc) : vec4(0.5, 0.5, 1.0, 1.0);
 	float rnm = BUMP ? SourceRNMLinear(texture2D(s_deluxemap, lmtc).rgb, bump.rgb, arg_ssbump) : 1.0;
 	vec3 indirect;
-	vec3 light = SourceBakedLight(lmtc, rnm, snow.a, indirect);
-	vec3 tint = pow(max(arg_color, vec3(0.0)), vec3(1.0 / 2.2));
+#ifdef SOURCE_PROP_SUN
+	if (BUMP)
+		source_sun_normal = normalize(mix(SourceBumpNormal(bump, true, arg_ssbump), vec3(0.0, 0.0, 1.0), snow.a));
+#endif
+	vec3 light = SourceBakedLight(lmtc, arg_ldrlight ? 1.0 : rnm, snow.a, indirect);	// P2883 takes rnm below
+	vec3 tint = pow(max(TINT_COLOR, vec3(0.0)), vec3(1.0 / 2.2));
 	vec3 rgb = base.rgb * light * e_colourident.rgb * tint;
 	if (snow.a > 0.0)
 		rgb = SourceSnowAlbedo(base.rgb * e_colourident.rgb * tint, snow, indirect) * light;
+	if (arg_ldrlight)
+	{
+		rgb = base.rgb * e_colourident.rgb * tint;
+		if (snow.a > 0.0)
+			rgb = SourceSnowAlbedo(rgb, snow, indirect);
+		rgb = SourceLDRLit(rgb, light, mix(rnm, 1.0, snow.a));
+	}
 #ifdef SOURCE_PROP_SUN
 	rgb *= PropSunMultiplier();
 #endif

@@ -7,7 +7,7 @@
 !!cvarb r_fog_exp2=true
 !!cvarb r_fog_linear=false
 !!samps diffuse normalmap specular fullbright lightmap
-!!samps deluxemap reflectmask reflectcube
+!!samps deluxemap reflectmask reflectcube upper
 !!argb vertexlit=0
 //!!samps =EIGHTBIT paletted 1
 //!!argb eightbit=0
@@ -15,6 +15,7 @@
 !!argb masklt=false
 !!argb flow=false		//Q2 SURF_FLOWING
 !!arg2f flowv=0,0		//Q2 N64 scroll, texture units per second
+!!arg2f detail=0,0	//P2848: a GoldSrc detail texture's scale, its image in uppermap
 !!cvarf r_glsl_emissive=1
 !!permu FOG
 //!!permu DELUXE
@@ -29,6 +30,10 @@ const bool DELUXE = false;
 //note that the '286' preset uses drawflat_walls instead.
 
 #include "sys/fog.h"
+//P2848: GL's SNOWCOVER
+#define arg_nosnow false
+#define arg_additive false
+#include "sys/source_floor_snow.h"
 layout(location=1) varying vec3 eyevector;
 layout(location=2) varying vec2 basetc;
 layout(location=3) varying vec4 vc;
@@ -69,6 +74,10 @@ void main ()
 	if (arg_vertexlit)
 		vc = v_colour;
 	gl_Position = ftetransform();
+	SourceSnowVertex();
+#ifdef SOURCE_PROP_SUN
+	SourceSunVertex();
+#endif
 }
 #endif
 
@@ -91,12 +100,22 @@ void main ()
 
 //yay, regular texture!
 	gl_FragColor = texture2D(s_diffuse, tc);
+	if (arg_detail.x != 0.0)
+	{
+		vec3 detail = texture2D(s_upper, tc * arg_detail).rgb;	//GL's P2231
+		if (detail.r + detail.g + detail.b > 0.0)	//black = not loaded (r_nulltex): leave the wall as it was
+			gl_FragColor.rgb *= detail * 2.0;
+	}
+	vec4 snow = SourceFloorSnow();
+	snow.rgb /= max(e_colourident.rgb, vec3(1e-4));	//put on at the end here
 
 	vec3 norm;
 	if (BUMP && (DELUXE || SPECULAR || REFLECTCUBEMASK))
 		norm = normalize(texture2D(s_normalmap, tc).rgb - 0.5);
 	else if (SPECULAR || DELUXE || REFLECTCUBEMASK)
 		norm = vec3(0, 0, 1);	//specular lighting expects this to exist.
+	if (snow.a > 0.0 && (SPECULAR || DELUXE || REFLECTCUBEMASK))
+		norm = normalize(mix(norm, vec3(0.0, 0.0, 1.0), snow.a));	//snow hides the bumps
 
 	vec3 lightmaps;
 	if (arg_vertexlit)
@@ -140,6 +159,9 @@ void main ()
 #endif
 	}
 
+	if (snow.a > 0.0)
+		gl_FragColor.rgb = SourceSnowAlbedo(gl_FragColor.rgb, snow, lightmaps);
+
 //add in specular, if applicable.
 	if (SPECULAR)
 	{
@@ -155,7 +177,7 @@ void main ()
 			halfdir = normalize(normalize(eyevector) + vec3(0.0, 0.0, 1.0));	//this norm should be the deluxemap info instead
 		}
 		float spec = pow(max(dot(halfdir, norm), 0.0), 32.0 * specs.a);
-		spec *= cvar_gl_specular;
+		spec *= cvar_gl_specular * (1.0 - snow.a);	//snow is matte
 //NOTE: rtlights tend to have a *4 scaler here to over-emphasise the effect because it looks cool.
 //As not all maps will have deluxemapping, and the double-cos from the light util makes everything far too dark anyway,
 //we default to something that is not garish when the light value is directly infront of every single pixel.
@@ -168,7 +190,7 @@ void main ()
 		vec3 rtc = reflect(-eyevector, norm);
 		rtc = rtc.x*invsurface[0] + rtc.y*invsurface[1] + rtc.z*invsurface[2];
 		rtc = (m_model * vec4(rtc.xyz,0.0)).xyz;
-		gl_FragColor.rgb += texture2D(s_reflectmask, tc).rgb * textureCube(s_reflectcube, rtc).rgb;
+		gl_FragColor.rgb += texture2D(s_reflectmask, tc).rgb * (1.0 - snow.a) * textureCube(s_reflectcube, rtc).rgb;
 	}
 
 	/*if (arg_eightbit)
@@ -187,6 +209,7 @@ void main ()
 		if (FULLBRIGHT)
 		{
 			vec4 fb = texture2D(s_fullbright, tc);
+			fb.a *= 1.0 - snow.a;	//snow covers the lumas
 			if (cvar_r_glsl_emissive == 0.0)	//q2e-like mask that gets darker when lights get overbright.
 				gl_FragColor.rgb *= mix(lightmaps.rgb, vec3(1.0), fb.rgb*fb.a);
 			else	//actually emissive layer
@@ -198,6 +221,9 @@ void main ()
 
 //entity modifiers
 	gl_FragColor = gl_FragColor * e_colourident;
+#ifdef SOURCE_PROP_SUN
+	gl_FragColor.rgb *= PropSunMultiplier();	// P2847, GL's CascadeShadowFilter
+#endif
 
 	if (arg_mask != 1.0)
 	{

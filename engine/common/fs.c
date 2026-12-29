@@ -2924,8 +2924,7 @@ qboolean COM_WriteFile (const char *filename, enum fs_relative fsroot, const voi
 
 		if (fsroot >= FS_GAME)
 			FS_FlushFSHashWritten(filename);
-		else
-			com_fschanged=true;
+		//else FS_OpenVFS told the table itself (FS_FlushFSHashSystem)
 	}
 	return success;
 }
@@ -3055,74 +3054,180 @@ static int FS_HashDepth(const searchpath_t *sp, int depth)
 	return FS_IsStandInPack(sp->logicalpath, sp->flags) ? FS_STANDIN_DEPTH + depth : depth;
 }
 
-static void QDECL FS_AddFileHashUnsafe(int depth, const char *fname, fsbucket_t *filehandle, void *pathhandle)
+/*FTESurf Patch 2748: the name table's own hash and links.  A rebuild files 360,000 names on Lex's PC, and hashed each of
+  them a byte at a time, 185 ms a map.  A name is hashed eight bytes at a time (|0x20 is a coarser fold than the compare's,
+  so equal names get equal hashes), and a packed file's bucket keeps its hash, so the next rebuild does not read its name.
+  The lowest two bits are flags.  Nothing outside this file walks the table.*/
+#define FSHB_KNOWN 1u	//0 is a bucket never filed
+#define FSHB_OTHER 2u	//another copy of this name was seen, here or deeper: see FS_RebuildFSHash_Update
+#define FS_HASHSLOT(h) (((h)>>2) & (FS_HASH_BUCKETS-1))
+static unsigned int FS_HashName(const char *name, size_t len)
 {
-	//threading stuff is fucked.
-	fsbucket_t *old;
-
-	if (com_fschanged)
-		return;	//Patch 388: see FS_AddFileHash
-	old = Hash_GetInsensitiveBucket(&filesystemhash, fname);
-
-	if (old)
+	quint64_t h = len, v;
+	for (; len >= 8; name += 8, len -= 8)
 	{
-		fs_hash_dups++;
-		if (depth >= old->depth)
+		memcpy(&v, name, 8);
+		h = (h ^ (v | 0x2020202020202020ull)) * 0x9e3779b97f4a7c15ull;
+		h ^= h>>32;
+	}
+	if (len)
+	{
+		v = 0;
+		memcpy(&v, name, len);
+		h = (h ^ (v | 0x2020202020202020ull)) * 0x9e3779b97f4a7c15ull;
+		h ^= h>>32;
+	}
+	h *= 0x9e3779b97f4a7c15ull;
+	return ((unsigned int)(h>>32) & ~FSHB_OTHER) | FSHB_KNOWN;
+}
+static fsbucket_t *FS_HashFind(const char *name, unsigned int h)
+{
+	bucket_t *b;
+	for (b = filesystemhash.bucket[FS_HASHSLOT(h)]; b; b = b->next)
+	{
+		if (!((((fsbucket_t*)b)->hash ^ h) & ~FSHB_OTHER) && !Q_strcasecmp(name, b->key.string))
+			return (fsbucket_t*)b;
+	}
+	return NULL;
+}
+//A loader thread may be walking the chain: a bucket is whole before it is linked, and one that is unlinked keeps its next.
+static void FS_HashLink(fsbucket_t *f, const char *name, void *data, unsigned int h)
+{
+	bucket_t **slot = &filesystemhash.bucket[FS_HASHSLOT(h)];
+	f->hash = h;
+	f->buck.key.string = name;
+	f->buck.data = data;
+	f->buck.next = *slot;
+#ifdef __GNUC__
+	__atomic_store_n(slot, &f->buck, __ATOMIC_RELEASE);
+#else
+	*slot = &f->buck;
+#endif
+}
+static void FS_HashUnlink(fsbucket_t *f)
+{
+	bucket_t **link;
+	for (link = &filesystemhash.bucket[FS_HASHSLOT(f->hash)]; *link; link = &(*link)->next)
+	{
+		if (*link == &f->buck)
 		{
+			*link = f->buck.next;
 			return;
 		}
-
-		//remove the old version
-		//FIXME: needs to be atomic. just live with multiple in there.
-		//Hash_RemoveBucket(&filesystemhash, fname, &old->buck);
 	}
+}
 
-	if (!filehandle)
+/*FTESurf Patch 2748: which folders a package holds files in.  The scripts list "data/saves/..." and the like some eighty
+  ways, and each listing matched its pattern against every name of every mounted pack: 2 to 4 ms.  Every folder above every
+  name sets two bits; a pattern whose fixed folders ("data/saves/x/" of "data/saves/x/save*") are not among them cannot match
+  a name in there.  A package never changes, so this is made once, when it is first filed.*/
+static searchpath_t *fs_hash_dirsof;	//the package now being filed, while its folders are not known
+static size_t fs_hash_dirslen;	//FS_NoteDirs: how long the last name's folder was
+//a real folder, whose files come and go: only these can make a file.
+#define FS_ISFOLDER(sp) (((sp)->flags & SPF_ISDIR) || (sp)->handle->CreateFile)
+static unsigned int FS_DirBits(const char *name, size_t len, unsigned int *second)
+{
+	unsigned int h = FS_HashName(name, len)>>2;
+	*second = (h>>13) & (countof(fs_hash_dirsof->dirs)*32-1);
+	return h & (countof(fs_hash_dirsof->dirs)*32-1);
+}
+static void FS_NoteDirs(searchpath_t *sp, const char *fname)
+{
+	static char last[MAX_OSPATH];	//names come folder by folder
+	const char *sl = strrchr(fname, '/');
+	size_t len = sl ? sl - fname : 0;
+	unsigned int a, b;
+	if (strchr(fname, '\\'))
+	{	//wildcmp takes it for a slash: this path stays unfiltered
+		fs_hash_dirsof = NULL;
+		return;
+	}
+	if (!len || (len == fs_hash_dirslen && !memcmp(last, fname, len)))
+		return;
+	if (len < sizeof(last))
 	{
-		int nlen = strlen(fname)+1;
-		int plen = sizeof(*filehandle)+nlen;
-		plen = (plen+fte_alignof(fsbucket_t)-1) & ~(fte_alignof(fsbucket_t)-1);
-		if (!fs_hash_filebuckets || fs_hash_filebuckets->used+plen > fs_hash_filebuckets->total)
-		{
-			void *o = fs_hash_filebuckets;
-			fs_hash_filebuckets = Z_Malloc(65536);
-			fs_hash_filebuckets->total = 65536 - sizeof(*fs_hash_filebuckets);
-			fs_hash_filebuckets->prev = o;
-		}
-		filehandle = (fsbucket_t*)(fs_hash_filebuckets->data+fs_hash_filebuckets->used);
-		fs_hash_filebuckets->used += plen;
-
-		if (!filehandle)
-			return;	//eep!
-		memcpy((char*)(filehandle+1), fname, nlen);
-		fname = (char*)(filehandle+1);
+		memcpy(last, fname, len);
+		fs_hash_dirslen = len;
 	}
-	filehandle->depth = depth;
+	for (; len; len--)
+	{
+		if (fname[len] != '/')
+			continue;
+		a = FS_DirBits(fname, len, &b);
+		if ((sp->dirs[a>>5] & (1u<<(a&31))) && (sp->dirs[b>>5] & (1u<<(b&31))))
+			continue;
+		sp->dirs[a>>5] |= 1u<<(a&31);
+		sp->dirs[b>>5] |= 1u<<(b&31);
+	}
+}
+//false: no name in this path can match the pattern.
+static qboolean FS_MayHold(const searchpath_t *sp, const char *match)
+{
+	unsigned int a, b;
+	size_t len;
+	if (!sp || !sp->dirsknown || !match || strchr(match, '\\'))
+		return true;
+	len = strcspn(match, "*?");
+	while (len && match[len] != '/')
+		len--;
+	if (!len)
+		return true;
+	a = FS_DirBits(match, len, &b);
+	return (sp->dirs[a>>5] & (1u<<(a&31))) && (sp->dirs[b>>5] & (1u<<(b&31)));
+}
+//files a path's names, and notes a package's folders the first time.
+static void QDECL FS_AddFileHash(int depth, const char *fname, fsbucket_t *filehandle, void *pathhandle);
+static void FS_HashPath(searchpath_t *search, int depth)
+{
+	fs_hash_dirslen = 0;
+	if (!search->dirsknown && !FS_ISFOLDER(search))
+		fs_hash_dirsof = search;
+	search->handle->BuildHash(search->handle, depth, FS_AddFileHash);
+	if (fs_hash_dirsof)
+	{
+		search->dirsknown = true;
+		fs_hash_dirsof = NULL;
+	}
+}
 
-	Hash_AddInsensitive(&filesystemhash, fname, pathhandle, &filehandle->buck);
-	fs_hash_files++;
+static void FS_RebuildFSHash_Update(const char *fname);
+static void FS_HashFromThread(void *ctx, void *data, size_t a, size_t b)
+{
+	FS_RebuildFSHash_Update(data);
+	Z_Free(data);
 }
 static void QDECL FS_AddFileHash(int depth, const char *fname, fsbucket_t *filehandle, void *pathhandle)
 {
 	fsbucket_t *old;
+	unsigned int h;
+
+	if (!filehandle && !Sys_IsMainThread())
+	{	//Patch 2748: a loader thread made a file (a Vulkan screenshot): the main thread may be changing the table right now
+		COM_AddWork(WG_MAIN, FS_HashFromThread, NULL, Z_StrDup(fname), 0, 0);
+		return;
+	}
+	if (fs_hash_dirsof)
+		FS_NoteDirs(fs_hash_dirsof, fname);
 
 	//Patch 388: drivers keep this pointer and call it from OpenVFS (fs_stdio.c:282 on every
 	//write or append, i.e. every log line on Linux).  P196: while com_fschanged is set the table
 	//may still link a freed searchpath's buckets; the next rebuild indexes the file anyway.
 	if (com_fschanged && !fs_hash_rebuilding)
 		return;
-	old = Hash_GetInsensitiveBucket(&filesystemhash, fname);
+	h = (filehandle && filehandle->hash) ? (filehandle->hash & ~FSHB_OTHER) : FS_HashName(fname, strlen(fname));
+	old = FS_HashFind(fname, h);
 
 	if (old)
 	{
 		fs_hash_dups++;
 		if (depth >= old->depth)
 		{
+			old->hash |= FSHB_OTHER;
 			return;
 		}
 
-		//Insertion and lookup use the insensitive chain; removal must use it too.
-		Hash_RemoveDataInsensitive(&filesystemhash, fname, old->buck.data);
+		FS_HashUnlink(old);
+		h |= FSHB_OTHER;
 	}
 
 	if (!filehandle)
@@ -3147,7 +3252,7 @@ static void QDECL FS_AddFileHash(int depth, const char *fname, fsbucket_t *fileh
 	}
 	filehandle->depth = depth;
 
-	Hash_AddInsensitive(&filesystemhash, fname, pathhandle, &filehandle->buck);
+	FS_HashLink(filehandle, fname, pathhandle, h);
 	fs_hash_files++;
 }
 
@@ -3187,14 +3292,15 @@ static void FS_RebuildFSHash(qboolean domutex)
 	{	//go for the pure paths first.
 		for (search = com_purepaths; search; search = search->nextpure)
 		{
-			search->handle->BuildHash(search->handle, depth++, FS_AddFileHash);
+			FS_HashPath(search, depth++);
 		}
 	}
 	if (fs_puremode < 2)
 	{
 		for (search = com_searchpaths ; search ; search = search->next)
 		{
-			search->handle->BuildHash(search->handle, FS_HashDepth(search, depth++), FS_AddFileHash);
+			FS_HashPath(search, FS_HashDepth(search, depth));
+			depth++;
 		}
 	}
 	fs_hash_rebuilding = false;
@@ -3212,14 +3318,35 @@ static void FS_RebuildFSHash(qboolean domutex)
 }
 #endif
 
+//is this the handle of a mounted folder (what a loose file's bucket points at)?
+static qboolean FS_IsFolder(const void *handle)
+{
+	searchpath_t *search;
+	for (search = com_searchpaths; search; search = search->next)
+		if (search->handle == handle && FS_ISFOLDER(search))
+			return true;
+	return false;
+}
+/*FTESurf Patch 2748: one file appeared or went away.  Every path was asked for the name, first to last, and a package
+  answers by comparing it with each of its own: a file removed or renamed away is in none of them, so a save's temporary name
+  cost 4 ms, three times a save.  A package cannot have changed: only folders are asked, unless the table saw another copy of
+  this name (FSHB_OTHER), which one of the packages may hold.  Depths count from 1, as in FS_RebuildFSHash.
+  The loader's threads are not stopped any more (COM_WorkerLock ended all four and started them again): see FS_HashLink.*/
 static void FS_RebuildFSHash_Update(const char *fname)
 {
 	flocation_t loc;
 	searchpath_t *search;
-	int depth = 0;
+	int depth = 1;
 	fsbucket_t *old;
 	void *filehandle = NULL;
+	unsigned int h;
+	qboolean all, packed;
 
+	if (!Sys_IsMainThread())
+	{
+		COM_AddWork(WG_MAIN, FS_HashFromThread, NULL, Z_StrDup(fname), 0, 0);
+		return;
+	}
 	//before the stale return, so a map landing while stale still counts. maps/ only: QC
 	//fclose comes through here for every data file it writes (pr_bgcmd.c)
 	if (!Q_strncasecmp(fname, "maps/", 5))
@@ -3227,11 +3354,16 @@ static void FS_RebuildFSHash_Update(const char *fname)
 	if (com_fschanged)
 		return;
 
+	h = FS_HashName(fname, strlen(fname));
+	old = FS_HashFind(fname, h);
+	all = old && (old->hash & FSHB_OTHER);
+	packed = old && !FS_IsFolder(old->buck.data);
+
 	if (!filehandle && com_purepaths)
 	{	//go for the pure paths first.
 		for (search = com_purepaths; search; search = search->nextpure)
 		{
-			if (search->handle->FindFile(search->handle, &loc, fname, NULL))
+			if ((all || FS_ISFOLDER(search)) && search->handle->FindFile(search->handle, &loc, fname, NULL))
 			{
 				filehandle = loc.fhandle;
 				break;
@@ -3243,7 +3375,7 @@ static void FS_RebuildFSHash_Update(const char *fname)
 	{
 		for (search = com_searchpaths ; search ; search = search->next)
 		{
-			if (search->handle->FindFile(search->handle, &loc, fname, NULL))
+			if ((all || FS_ISFOLDER(search)) && search->handle->FindFile(search->handle, &loc, fname, NULL))
 			{
 				filehandle = loc.fhandle;
 				depth = FS_HashDepth(search, depth);	//P889
@@ -3252,26 +3384,105 @@ static void FS_RebuildFSHash_Update(const char *fname)
 			depth++;
 		}
 	}
+	if (packed && !all && (!filehandle || old->depth <= depth))
+	{	//a package's copy, still the first
+		if (filehandle)
+			old->hash |= FSHB_OTHER;
+		return;
+	}
+	if (old && !packed && filehandle == old->buck.data && depth == old->depth && !strcmp(fname, old->buck.key.string))
+		return;	//written again
 
-
-	COM_WorkerLock();
 	if (!Sys_LockMutex(fs_thread_mutex))
 		return;	//amg!
 
-	old = Hash_GetInsensitiveBucket(&filesystemhash, fname);
 	if (old)
 	{
-		Hash_RemoveDataInsensitive(&filesystemhash, fname, old->buck.data);
+		FS_HashUnlink(old);
 		fs_hash_files--;
 	}
 
 	if (filehandle)
+	{
 		FS_AddFileHash(depth, fname, NULL, filehandle);
+		if ((packed || all) && (old = FS_HashFind(fname, h)))
+			old->hash |= FSHB_OTHER;
+	}
 
 	Sys_UnlockMutex(fs_thread_mutex);
-	COM_WorkerUnlock();
 }
 
+#ifdef _WIN32
+#define FS_ISSLASH(c) ((c) == '/' || (c) == '\\')
+#define FS_FOLD(c) ((c) >= 'A' && (c) <= 'Z' ? (c) - 'A' + 'a' : (c))
+#else
+#define FS_ISSLASH(c) ((c) == '/')
+#endif
+//what follows the folder in name, or NULL when it is not in there.
+static const char *FS_WithinFolder(const char *folder, const char *name)
+{
+	size_t len = strlen(folder);
+	while (len && FS_ISSLASH(folder[len-1]))
+		len--;
+	if (!len || strlen(name) <= len || !FS_ISSLASH(name[len]))
+		return NULL;
+#ifdef _WIN32
+	{
+		size_t i;
+		for (i = 0; i < len; i++)
+			if (FS_FOLD(folder[i]) != FS_FOLD(name[i]) && !(FS_ISSLASH(folder[i]) && FS_ISSLASH(name[i])))
+				return NULL;
+	}
+#else
+	if (memcmp(folder, name, len))
+		return NULL;
+#endif
+	for (name += len; FS_ISSLASH(*name); name++)
+		;
+	return name;
+}
+static void FS_HashSystemFromThread(void *ctx, void *data, size_t a, size_t b)
+{
+	FS_FlushFSHashSystem(data);
+	Z_Free(data);
+}
+/*FTESurf Patch 2748: a file was made by its system path (the settings of a first start: a key, a certificate; a download).
+  That marked the whole table out of date, and until the next map every lookup asked every path in turn: 10 ms a sound, model
+  or picture not yet loaded, 190 ms for the noclip ghost.  A file in the game's own folder and in none of the mounted ones
+  changes nothing; one in a mounted folder changes its own name.  Anything else is as before.*/
+void FS_FlushFSHashSystem(const char *osname)
+{
+	searchpath_t *search;
+	const char *rel;
+	char name[MAX_OSPATH];
+	int i;
+
+	if (!Sys_IsMainThread())
+	{	//FTESurf Patch 2924: vulkan.pcache, written on a thread after a map load (P2930), left the table out of date for the whole map: 3.5 ms a lookup
+		COM_AddWork(WG_MAIN, FS_HashSystemFromThread, NULL, Z_StrDup(osname), 0, 0);
+		return;
+	}
+	if (com_fschanged)
+	{
+		FS_FlushFSHashFull();
+		return;
+	}
+	if (!(*com_gamepath && FS_WithinFolder(com_gamepath, osname)) && !(com_homepathenabled && *com_homepath && FS_WithinFolder(com_homepath, osname)))
+	{
+		FS_FlushFSHashFull();
+		return;
+	}
+	for (search = com_searchpaths; search; search = search->next)
+	{
+		if (!FS_ISFOLDER(search) || !(rel = FS_WithinFolder(search->logicalpath, osname)) || !*rel)
+			continue;
+		Q_strncpyz(name, rel, sizeof(name));
+		for (i = 0; name[i]; i++)
+			if (FS_ISSLASH(name[i]))
+				name[i] = '/';
+		FS_RebuildFSHash_Update(name);
+	}
+}
 void FS_FlushFSHashWritten(const char *fname)
 {
 	FS_RebuildFSHash_Update(fname);
@@ -3490,11 +3701,11 @@ static int FS_FLocateFilePurpose(const char *filename, unsigned int lflags, floc
 	{	//nettest (P26 Part 2): a prefer-hint bypasses the cache fast-path -- the hash keeps only the highest-
 		//priority hit per filename, which is exactly the copy the hint wants to OVERRIDE, so fall through to
 		//the full search (pf = NULL) and let the preferred-searchpath pass below pick the hinted game's copy.
-		bucket_t *b = Hash_GetInsensitiveBucket(&filesystemhash, filename);
+		fsbucket_t *b = FS_HashFind(filename, FS_HashName(filename, strlen(filename)));	//FTESurf Patch 2748
 		if (b)
 		{
-			pf = b->data;
-			filename = b->key.string;	//update the filename to use the correct file case...
+			pf = b->buck.data;
+			filename = b->buck.key.string;	//update the filename to use the correct file case...
 		}
 		else
 			goto fail;
@@ -5108,7 +5319,7 @@ void FS_FreeFile(void *file)
 }
 
 //handle->EnumerateFiles on each a:b:c part of the given matches string.
-static qboolean FS_EnumerateFilesEach(searchpathfuncs_t *handle, char *matches, int (QDECL *func)(const char *fname, qofs_t fsize, time_t mtime, void *parm, searchpathfuncs_t *spath), void *parm)
+static qboolean FS_EnumerateFilesEach(const searchpath_t *search, searchpathfuncs_t *handle, char *matches, int (QDECL *func)(const char *fname, qofs_t fsize, time_t mtime, void *parm, searchpathfuncs_t *spath), void *parm)
 {
 	char cleanpath[MAX_QPATH];
 	const char *match;
@@ -5130,7 +5341,7 @@ static qboolean FS_EnumerateFilesEach(searchpathfuncs_t *handle, char *matches, 
 		else
 			match = FS_GetCleanPath(matches, true, cleanpath, sizeof(cleanpath));
 
-		if (match && *match)
+		if (match && *match && FS_MayHold(search, match))
 			if (!handle->EnumerateFiles(handle, match, func, parm))
 				return false;
 	}
@@ -5190,7 +5401,7 @@ searchpathfuncs_t *COM_EnumerateFilesPackage (char *matches, const char *package
 		}
 		foundpackage = true;
 
-		if (!FS_EnumerateFilesEach(search->handle, matches, func, parm))
+		if (!FS_EnumerateFilesEach(search, search->handle, matches, func, parm))
 			break;
 	}
 
@@ -5226,7 +5437,7 @@ searchpathfuncs_t *COM_EnumerateFilesPackage (char *matches, const char *package
 			}
 
 			if (handle)
-				FS_EnumerateFilesEach(handle, matches, func, parm);
+				FS_EnumerateFilesEach(NULL, handle, matches, func, parm);
 			return handle;	//caller can use this for context, but is expected to tidy it up too.
 		}
 		else
@@ -5284,7 +5495,7 @@ void COM_EnumerateFiles (const char *match, int (QDECL *func)(const char *, qofs
 
 	for (search = com_searchpaths; search ; search = search->next)
 	{
-		if (!search->handle->EnumerateFiles(search->handle, match, func, parm))
+		if (FS_MayHold(search, match) && !search->handle->EnumerateFiles(search->handle, match, func, parm))
 			break;
 	}
 }
@@ -5318,7 +5529,7 @@ void COM_EnumerateFilesReverse (const char *match, int (QDECL *func)(const char 
 	while(count)
 	{
 		search = rev[--count];
-		if (!search->handle->EnumerateFiles(search->handle, match, func, parm))
+		if (FS_MayHold(search, match) && !search->handle->EnumerateFiles(search->handle, match, func, parm))
 			break;
 	}
 	BZ_Free(rev);
@@ -6001,7 +6212,7 @@ static searchpath_t *FS_AddPathHandleOrigin(searchpath_t **oldpaths, const char 
 		/* ftesurf (P196): do not write into the name hash while it is known to be stale.
 
 		This is the only place in the engine that inserts into filesystemhash INCREMENTALLY
-		(FS_AddFileHashUnsafe, which is why it is named that), and it only fires for
+		(FS_AddFileHash, by FS_HashPath), and it only fires for
 		SPF_TEMPORARY/SPF_SERVER/SPF_ADDON paths -- every other mount takes the else branch
 		below and just sets com_fschanged for a later rebuild.
 
@@ -6013,7 +6224,7 @@ static searchpath_t *FS_AddPathHandleOrigin(searchpath_t **oldpaths, const char 
 		as it frees the previous map's embedded pakfile.
 
 		So while com_fschanged is set, that table contains dangling pointers, and
-		FS_AddFileHashUnsafe's very first act is Hash_GetInsensitiveBucket -- which walks the
+		FS_AddFileHash's very first act is FS_HashFind -- which walks the
 		bucket chain dereferencing ->key.string.  at the time filesystemhash had only
 		1024 buckets, so with 232k files indexed the average chain was ~227 entries long
 		and a single lookup was near-certain to reach a freed one.
@@ -6037,7 +6248,7 @@ static searchpath_t *FS_AddPathHandleOrigin(searchpath_t **oldpaths, const char 
 		thrown away.  The else arm keeps the flag set for exactly the same reason the other
 		branch sets it. */
 		if (filesystemhash.numbuckets && !com_fschanged)
-			search->handle->BuildHash(search->handle, depth, FS_AddFileHashUnsafe);
+			FS_HashPath(search, depth);
 		else
 			com_fschanged = true;
 	}
@@ -11203,6 +11414,15 @@ static const char *FS_Addon_QuakeAssetName(const char *name)
 		{"sound/weapons/ax1.wav", "sound/wos_quake/axe.wav"},
 		{"sound/weapons/shotgn2.wav", "sound/wos_quake/shot.wav"},
 		{"sound/player/land.wav", "sound/wos_quake/step.wav"},
+		//FTESurf Patch 2914: his own voice (cl_quakeplayer.qc QP_Voice)
+		{"sound/player/plyrjmp8.wav", "sound/wos_quake/jump.wav"},
+		{"sound/player/pain1.wav", "sound/wos_quake/pain1.wav"},
+		{"sound/player/pain2.wav", "sound/wos_quake/pain2.wav"},
+		{"sound/player/pain3.wav", "sound/wos_quake/pain3.wav"},
+		{"sound/player/pain4.wav", "sound/wos_quake/pain4.wav"},
+		{"sound/player/pain5.wav", "sound/wos_quake/pain5.wav"},
+		{"sound/player/pain6.wav", "sound/wos_quake/pain6.wav"},
+		{"sound/player/axhit1.wav", "sound/wos_quake/axhit.wav"},
 	};
 	size_t i;
 	for (i = 0; i < countof(paths); i++)
@@ -12010,7 +12230,7 @@ static void FS_EnumerateNonAddonFiles(const char *match, int (QDECL *func)(const
 	{
 		if (search->flags & SPF_ADDON)
 			continue;
-		if (!search->handle->EnumerateFiles(search->handle, match, func, parm))
+		if (FS_MayHold(search, match) && !search->handle->EnumerateFiles(search->handle, match, func, parm))
 			break;
 	}
 }
@@ -12130,7 +12350,7 @@ static void FS_UseAddons_f(void)
 		Con_DPrintf("fs_useaddons: ignored (fs_lazyaddons 0)\n");
 		return;
 	}
-	if (!fs_thread_mutex || Sys_LockMutex(fs_thread_mutex))	//BuildHash mutates filesystemhash via the Unsafe hash-add
+	if (!fs_thread_mutex || Sys_LockMutex(fs_thread_mutex))	//BuildHash mutates filesystemhash
 	{
 		for (i = 1; i < argc; i++)
 		{

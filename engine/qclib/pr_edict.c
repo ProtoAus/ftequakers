@@ -24,9 +24,10 @@ Sets everything to NULL
 */
 void PDECL QC_ClearEdict (pubprogfuncs_t *ppf, struct edict_s *ed)
 {
-//	progfuncs_t *progfuncs = (progfuncs_t*)ppf;
 	edictrun_t *e = (edictrun_t *)ed;
 	int num = e->entnum;
+	if (ppf->entwritten)
+		ppf->entwritten[num] = true;
 	memset (e->fields, 0, e->fieldsize);
 	e->ereftype = ER_ENTITY;
 	e->entnum = num;
@@ -78,6 +79,12 @@ struct edict_s *PDECL ED_AllocIndex (pubprogfuncs_t *ppf, unsigned int num, pboo
 		if (!e->fields)
 			externs->Sys_Error ("ED_Alloc: Unable to allocate more field space");
 		e->fieldsize = fields_size;
+		{	//FTESurf Patch 3030: PR_FindStringField keeps their addresses
+			unsigned int i;
+			for (i = 0; i < STRINGINDEXES; i++)
+				if (num < prinst.stringindex[i].max)
+					prinst.stringindex[i].seen[num].at = NULL;
+		}
 
 //		e->fields = PRAddressableExtend(progfuncs, NULL, fields_size, 0);
 	}
@@ -85,6 +92,8 @@ struct edict_s *PDECL ED_AllocIndex (pubprogfuncs_t *ppf, unsigned int num, pboo
 	memset (e->fields, 0, e->fieldsize);
 
 	e->ereftype = object?ER_OBJECT:ER_ENTITY;
+	if (ppf->entwritten)
+		ppf->entwritten[num] = true;
 
 	if (externs->entspawn)
 		externs->entspawn((struct edict_s *) e, false);
@@ -194,6 +203,8 @@ void PDECL ED_Free (pubprogfuncs_t *ppf, struct edict_s *ed, pbool instant)
 
 	e->ereftype = ER_FREE;
 	e->freetime = instant?0:(float)*externs->gametime;
+	if (ppf->entwritten)
+		ppf->entwritten[e->entnum] = true;
 
 /*
 	ed->v.model = 0;
@@ -396,6 +407,52 @@ static void ED_HashFieldNames (progfuncs_t *progfuncs)
 			link = &h->next[*link-1];
 		*link = h->count+1;
 	}
+}
+
+/*FTESurf Patch 2776: a load looks every field up by name and by its offset in the progs, twice each, and each time went
+  through all of them: 3,100 fields, 70 ms of a map's start on the NanoPi.
+  index+1 of the first field of this name behind field[after-1]; 0: there is none.*/
+unsigned int ED_FieldNamed (progfuncs_t *progfuncs, const char *name, unsigned int after)
+{
+	unsigned int i;
+	if (!prinst.numfields)
+		return 0;
+	if (!prinst.fieldhash || prinst.fieldhash->count != prinst.numfields)
+		ED_HashFieldNames(progfuncs);
+	for (i = after ? prinst.fieldhash->next[after-1] : prinst.fieldhash->bucket[ED_HashName(name) & prinst.fieldhash->mask]; i; i = prinst.fieldhash->next[i-1])
+	{
+		if (!strcmp(prinst.field[i-1].name, name))
+			return i;
+	}
+	return 0;
+}
+//index of the first of the progs' own field definitions of this name; 0 (which is none) if there is none.
+unsigned int ED_FieldDefNamed32 (progfuncs_t *progfuncs, const char *strings, const char *name)
+{
+	namehash_t *h = current_progstate->fielddefhash;
+	unsigned int i, b, n = pr_progs->numfielddefs;
+	if (n <= 1)
+		return 0;
+	if (!h)
+	{
+		size_t size = ED_NameHashSize(n, &b);
+		h = PRHunkAlloc(progfuncs, size, "fieldnames");
+		ED_NameHashInit(h, n, b);
+		for (i = n-1; i >= 1; i--)
+		{
+			b = ED_HashName(pr_fielddefs32[i].s_name+strings) & h->mask;
+			h->next[i] = h->bucket[b];
+			h->bucket[b] = i+1;
+		}
+		h->count = n;
+		current_progstate->fielddefhash = h;
+	}
+	for (i = h->bucket[ED_HashName(name) & h->mask]; i; i = h->next[i-1])
+	{
+		if (!strcmp(pr_fielddefs32[i-1].s_name+strings, name))
+			return i-1;
+	}
+	return 0;
 }
 
 fdef_t *ED_FindField (progfuncs_t *progfuncs, const char *name)
@@ -1716,6 +1773,8 @@ cont:
 
 	if (!init)
 		ent->ereftype = ER_FREE;
+	if (progfuncs->funcs.entwritten)
+		progfuncs->funcs.entwritten[ent->entnum] = true;
 
 	return data;
 }
@@ -2486,6 +2545,7 @@ int PDECL PR_LoadEnts(pubprogfuncs_t *ppf, const char *file, void *ctx, void (PD
 			sv_edicts=(struct edict_s *)&tempedict;
 			prinst.edicttable = (struct edictrun_s**)(progfuncs->funcs.edicttable = &sv_edicts);
 			progfuncs->funcs.edicttable_length = numents;
+			progfuncs->funcs.entwritten = NULL;	//until PR_InitEnts
 
 			sv_num_edicts = numents;	//should be fine
 
@@ -2898,6 +2958,7 @@ pbool PR_ReallyLoadProgs (progfuncs_t *progfuncs, const char *filename, progstat
 	current_progstate = progstate;
 	progstate->globalhash = NULL;	//FTESurf Patch 2720: this slot's last load's, if it failed
 	progstate->functionhash = NULL;
+	progstate->fielddefhash = NULL;
 
 	strcpy(current_progstate->filename, filename);
 
@@ -3173,6 +3234,11 @@ retry:
 	len=sizeof(char)*pr_progs->numstrings;
 	s = PRAddressableExtend(progfuncs, pr_strings, len, 0);
 	pr_strings = (char *)s;
+	if (prinst.numfixedtext < sizeof(prinst.fixedtext)/sizeof(prinst.fixedtext[0]))
+	{	//FTESurf Patch 2785: the GC has nothing to find in them
+		prinst.fixedtext[prinst.numfixedtext][0] = s - prinst.addressablehunk;
+		prinst.fixedtext[prinst.numfixedtext++][1] = s - prinst.addressablehunk + len;
+	}
 
 	len=sizeof(float)*pr_progs->numglobals;
 	s = PRAddressableExtend(progfuncs, pr_globals, len, sizeof(float)*2);

@@ -309,7 +309,10 @@ typedef struct image_s
 	int fallbackwidth;
 	int fallbackheight;
 	uploadfmt_t fallbackfmt;
+
+	qboolean allclear;	//FTESurf Patch 2858: alpha is 0 in every texel of every mip it was loaded with
 } image_t;
+extern unsigned int r_allclearimages;	//bumped when one gains or loses it (image.c)
 
 #if 1
 typedef image_t *texid_t;

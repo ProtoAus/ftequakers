@@ -18,9 +18,10 @@
 !!argf mask=0.5
 !!argb vertexalpha=false
 !!argb vertexcol=false
+!!argb ldrlight=false
 #include "sys/defs.h"
+#include "sys/source_ldrlight.h"
 #include "sys/source_cutout.h"
-#define SOURCE_RADIAL_FOG
 #include "sys/fog.h"
 layout(location=0) varying vec2 tc;
 layout(location=1) varying vec2 lm;
@@ -60,8 +61,13 @@ void main()
 	float coverage = arg_masklt ? SourceCutoutCoverage(c.a, arg_mask) : -1.0;
 	if (!arg_unlit && !arg_modellit)
 	{
-		c.rgb *= texture2D(s_lightmap, lm).rgb * e_lmscale.rgb;
-		c.rgb *= pow(max(arg_color, vec3(0.0)), vec3(1.0 / 2.2));
+		if (arg_ldrlight)
+			c.rgb = SourceLDRLit(c.rgb * pow(max(arg_color, vec3(0.0)), vec3(1.0 / 2.2)), texture2D(s_lightmap, lm).rgb * e_lmscale.rgb, 1.0);
+		else
+		{
+			c.rgb *= texture2D(s_lightmap, lm).rgb * e_lmscale.rgb;
+			c.rgb *= pow(max(arg_color, vec3(0.0)), vec3(1.0 / 2.2));
+		}
 	}
 	else
 		c.rgb *= arg_color;

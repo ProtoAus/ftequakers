@@ -8,7 +8,6 @@
 !!argf alpha=1.0
 !!arg3f color=1.0 1.0 1.0
 #include "sys/defs.h"
-#define SOURCE_RADIAL_FOG
 #include "sys/fog.h"
 layout(location=0) varying vec3 cubedir;
 #ifdef VERTEX_SHADER

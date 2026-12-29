@@ -20,6 +20,7 @@ typedef struct
 {
 	bucket_t buck;
 	int depth;	/*shallower files will remove deeper files*/
+	unsigned int hash;	/*FTESurf Patch 2748: fs.c's, 0 until the first BuildHash (in what was padding on 64-bit). A driver leaves it 0 and never changes the name.*/
 } fsbucket_t;
 extern hashtable_t filesystemhash;	//this table is the one to build your hash references into
 extern int fs_hash_dups;	//for tracking efficiency. no functional use.
@@ -152,4 +153,5 @@ qboolean FS_SwapPaths(const char *name, enum fs_relative relativeto, char *ospat
 qboolean FS_SwapWrite(const char *ostemp, const void *data, size_t len);	//any thread
 qboolean FS_Swap(const char *name, enum fs_relative relativeto, const char *ospath, const char *ostemp);
 qbyte *FS_GZ_Pack(const qbyte *data, size_t len, size_t *outlen, const volatile qboolean *stop);	//FTESurf Patch 2727
+qboolean FS_GZ_Unpack(const qbyte *data, size_t len, qbyte *out, size_t outlen);	//FTESurf Patch 2787
 #endif

@@ -142,8 +142,8 @@ typedef struct
 } plugthreadfuncs_t;
 //FTESurf Patch 2719: func(ctx, worker, idx) for every idx below count, on up to PARALLEL_MAX threads at once, the caller
 //one of them; returns when all are done. worker is below PARALLEL_MAX and no two calls at one time share it. For work that
-//shares nothing it writes. Traces see the caller's clip flags. One thread on a dedicated server, whose machine may run
-//others' games, and where there is no per-thread storage. An interface of its own, so an older exe answers NULL.
+//shares nothing it writes. Traces see the caller's clip flags. On a dedicated server (Patch 2778) no more threads than cores
+//it may use, and the helpers give way: its machine may run others' games. One thread where there is no per-thread storage. An interface of its own, so an older exe answers NULL.
 #define PARALLEL_MAX 8
 typedef struct
 {

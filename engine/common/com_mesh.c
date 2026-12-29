@@ -4591,6 +4591,7 @@ static void Mod_DefaultMesh(galiasinfo_t *galias, const char *name, unsigned int
 void Mod_DestroyMesh(galiasinfo_t *galias)
 {
 #ifndef SERVERONLY
+	R_AliasBoxesForget();	//FTESurf Patch 2765
 	if (!qrenderer || !BE_VBO_Destroy)
 		return;
 	while(galias)
@@ -4884,9 +4885,7 @@ static int Mod_CountSkinFiles(model_t *mod)
 	return i;
 }
 
-// GL already pairs IF_NEAREST with GL_NEAREST_MIPMAP_LINEAR and the user's
-// anisotropy. On Vulkan, opt in to the same mip/AF policy without changing
-// other nearest samplers (palettes, UI, depth). Keep colour layers in step.
+// IF_NEAREST keeps the mipmaps and the anisotropy (GL_Texturemode_Apply, VK_CreateSampler). Keep colour layers in step.
 unsigned int Mod_PlayerSkinFilter(const model_t *mod)
 {
 	static const char *const smooth[] = {
@@ -4899,7 +4898,7 @@ unsigned int Mod_PlayerSkinFilter(const model_t *mod)
 	if (!Q_strcasecmp(mod->name, "models/ragman/ragman.iqm") ||
 		!Q_strcasecmp(mod->name, "models/wos_quake/avatar.md5") ||
 		!Q_strcasecmp(mod->name, "models/wos_quake/crash.md5"))
-		return mod_quake_nearest.ival ? IF_NEAREST | (qrenderer == QR_VULKAN ? IF_POINTMIP : 0) : 0;
+		return mod_quake_nearest.ival ? IF_NEAREST : 0;
 	//FTESurf Patch 2698 (Lex): TF2's launchers and their rocket keep Source's own filtering; Quake's stay point sampled.
 	for (i = 0; i < countof(smooth); i++)
 		if (!Q_strcasecmp(mod->name, smooth[i]))

@@ -49,7 +49,8 @@ qboolean Sh_AnyLightToDraw(void);
 #define INST_TMU_VC	15
 #define LAMP_TMU	13			//FTESurf Patch 2166: the lamp table's buffer (GLBE_BindLamps)
 #define GL_LAMP_PERENT	16			//lamps a prop's own pass sums at most (vertexlit.glsl LAMP_PER)
-#define GL_LAMP_TEXELS	(1 + GL_LAMP_PERENT/4)	//an instanced prop's lamp texels: its count, then its indices
+#define GL_FILL_PERENT	16			//FTESurf Patch 2763: specular-only lights a prop lists (vertexlit.glsl FILL_PER)
+#define GL_LAMP_TEXELS	(1 + GL_LAMP_PERENT/4 + GL_FILL_PERENT/4)	//an instanced prop's lamp texels: its counts, then its indices
 static int be_instancecount;		//>1 while the batch being submitted stands for a run
 static int be_instancebase;		//its first texel in inst_buf
 static qboolean be_instancefailed;	//something in it drew for the first prop alone: the caller draws the rest
@@ -57,9 +58,8 @@ static qboolean be_instdraw;		//the program BE_RenderMeshProgram just bound is t
 //FTESurf Patch 1732: r_exposure on model light (R_UpdateHDR puts it on the lightmap)
 static float BE_ModelExposureLinear(void)
 {
-	extern cvar_t r_exposure;
 	extern float r_autoexposure_value;	//FTESurf Patch 1764
-	return ((r_exposure.value > 0) ? r_exposure.value : 1) * ((r_refdef.flags & RDF_NOWORLDMODEL) ? 1 : r_autoexposure_value);	//a model preview keeps the fixed one
+	return R_FixedExposure() * ((r_refdef.flags & RDF_NOWORLDMODEL) ? 1 : r_autoexposure_value);	//a model preview keeps the fixed one
 }
 static float BE_ModelExposure(void)
 {	//FTESurf Patch 2189: asked for twice a prop a frame, and its input changes at most once a frame (3.7% of NaissanceE's
@@ -1780,6 +1780,7 @@ typedef struct
 	GLuint fbo, rbcolour, rbdepth;
 	int w, h, samples, key;	//key: the targets' upload formats
 	int uw, uh;				//the part this use draws: the reflection target only grows
+	int cfmt;				//the samples' colour format (Patch 2766)
 	int colnum, depnum;		//and their texture names
 	int ssfbo;				//the single-sample FBO it resolves into (gl_rmain.c's fbo_gameview, or a capture's)
 	int maxsamples;
@@ -1954,6 +1955,7 @@ static qboolean MSAA_Begin(bemsaa_t *t, int samples, texid_t col, texid_t depth,
 		t->h = h;
 		t->samples = samples;
 		t->key = key;
+		t->cfmt = cfmt;
 		t->colnum = col->num;
 		t->depnum = depnum;
 		t->checked = 0;
@@ -2138,8 +2140,151 @@ static qboolean GLBE_PaneCopyRect(int vwidth, int vheight, int *rx, int *ry, int
 	return true;
 }
 
+/*FTESurf Patch 2765: the sorted model panes (GLBE_SubmitNearest) copy only what changed since the last copy: what the
+  panes drawn after it covered. surf_trick_xmasjungle's 32 icicles ($refractamount 1: they can sample anywhere, so
+  Patch 2198's rectangle is the whole screen) resolved and copied the screen 32 times a frame. Every pixel sampled is the
+  same as a whole copy's.*/
+static struct
+{
+	qboolean active;	//a pane of the list is being drawn
+	unsigned int calls;	//the copies it asked for
+	qboolean whole;	//all of the copy may be out of date, or only:
+	int stale[4];	//left, top, right, bottom (from the top left), empty when right <= left
+} be_panerun;
+//cuts the wanted rectangle (GL's: from the bottom left) to what is out of date. False: nothing is.
+static qboolean GLBE_PaneRunCopy(int *rx, int *ry, int *rw, int *rh)
+{
+	int x0, y0, x1, y1, bottom = r_refdef.pxrect.maxheight;
+	if (!be_panerun.active)
+		return true;
+	if (be_panerun.calls++)
+		be_panerun.whole = true;	//its own first draw has changed the screen too
+	if (be_panerun.whole)
+	{
+		if (!*rx && !*ry && *rw == vid.fbpwidth && *rh == vid.fbpheight)
+		{
+			be_panerun.whole = false;
+			be_panerun.stale[2] = be_panerun.stale[0];
+		}
+		return true;
+	}
+	x0 = max(*rx, be_panerun.stale[0]);
+	x1 = min(*rx + *rw, be_panerun.stale[2]);
+	y0 = max(*ry, bottom - be_panerun.stale[3]);
+	y1 = min(*ry + *rh, bottom - be_panerun.stale[1]);
+	if (x1 <= x0 || y1 <= y0)
+		return false;
+	if (x0 == be_panerun.stale[0] && x1 == be_panerun.stale[2] && y0 == bottom - be_panerun.stale[3] && y1 == bottom - be_panerun.stale[1])
+		be_panerun.stale[2] = be_panerun.stale[0];
+	*rx = x0, *ry = y0, *rw = x1 - x0, *rh = y1 - y0;
+	return true;
+}
+static void GLBE_PaneRunStale(const int *rect)
+{	//rect has been drawn in since; NULL: anywhere
+	if (!rect)
+		be_panerun.whole = true;
+	else if (be_panerun.stale[2] <= be_panerun.stale[0])
+		memcpy(be_panerun.stale, rect, sizeof(be_panerun.stale));
+	else if (rect[2] > rect[0] && rect[3] > rect[1])
+	{
+		be_panerun.stale[0] = min(be_panerun.stale[0], rect[0]);
+		be_panerun.stale[1] = min(be_panerun.stale[1], rect[1]);
+		be_panerun.stale[2] = max(be_panerun.stale[2], rect[2]);
+		be_panerun.stale[3] = max(be_panerun.stale[3], rect[3]);
+	}
+}
+static void GLBE_PaneRunDrawn(const batch_t *pane)
+{
+	const shader_t *sh = pane->shader->remapto ? pane->shader->remapto : pane->shader;
+	const program_t *prog = sh->prog ? sh->prog : sh->passes[0].prog;
+	float m[16], modelview[16], mvp[16];
+	int rect[4];
+	if (!be_panerun.active || be_panerun.calls != 1 || sh->numdeforms || !prog || !prog->name || strncmp(prog->name, "vmt/refract", 11))
+		be_panerun.whole = true;	//more than its own vertices, where they are
+	be_panerun.active = false;
+	if (be_panerun.whole)
+		return;
+	R_RotateForEntity(m, modelview, pane->ent, pane->ent->model);
+	Matrix4_Multiply(r_refdef.m_projection_std, modelview, mvp);
+	GLBE_PaneRunStale(R_AliasScreenRect(pane, mvp, rect) ? rect : NULL);
+}
+
+/*FTESurf Patch 2766: a multisampled scene's copy is one resolve straight into $currentrender's texture: the resolve target
+  in between took five framebuffer switches, a resolve and a copy, 30 us of driver time each, 32 a frame on
+  surf_trick_xmasjungle. A resolve needs the samples' own format, so the texture has it, its alpha read as 1 like GL_RGB's.
+  With a float scene the copy is float too then, as on Vulkan: GL_RGB clamped what is brighter than white.*/
+#ifndef GL_STATIC
+static GLuint be_currentfbo;	//only be_currentfbotex, $currentrender's storage
+static int be_currentfbotex;	//0: attach it first
+static qboolean be_currentfbobad, be_currentalpha1;	//its texture's alpha reads 1
+static void GLBE_CurrentFBOFree(void)
+{
+	if (be_currentfbo)
+		qglDeleteFramebuffersEXT(1, &be_currentfbo);
+	be_currentfbo = 0;
+	be_currentfbotex = 0;
+	be_currentfbobad = false;
+	be_currentalpha1 = false;
+}
+//the format $currentrender's storage needs for it, or 0
+static GLenum GLBE_ResolveFormat(GLenum fmt)
+{
+	static float asked; static qboolean swizzle;
+	if (asked != gl_config.glversion)
+	{
+		asked = gl_config.glversion;
+		swizzle = !gl_config_gles && (gl_config.glversion >= 3.3 || GL_CheckExtension("GL_ARB_texture_swizzle"));
+	}
+	if (r_refract_copyrect.ival != 1 || be_currentfbobad || !be_msaa.fbo)
+		return 0;
+	if (be_msaa.cfmt != GL_RGBA16F && be_msaa.cfmt != GL_RGBA8)
+		return 0;
+	if (fmt == GL_RGB)
+		return swizzle ? be_msaa.cfmt : 0;
+	return (fmt == be_msaa.cfmt) ? fmt : 0;
+}
+static qboolean GLBE_ResolveCurrent(int x, int y, int w, int h)
+{
+	bemsaa_t *t = &be_msaa;
+	if (r_refract_copyrect.ival != 1 || be_currentfbobad || !t->active || t->broken || shaderstate.fbo_current != t->fbo ||
+		be_currentfmt != t->cfmt || x + w > min(t->uw, be_currentw) || y + h > min(t->uh, be_currenth) ||
+		!(t->checked & GL_COLOR_BUFFER_BIT))	//the first resolve is error-checked, by MSAA_Blit
+		return false;
+	if (!be_currentfbotex)
+	{
+		GLenum status;
+		if (!be_currentfbo)
+			qglGenFramebuffersEXT(1, &be_currentfbo);
+		qglBindFramebufferEXT(GL_FRAMEBUFFER_EXT, be_currentfbo);
+		qglFramebufferTexture2DEXT(GL_FRAMEBUFFER_EXT, GL_COLOR_ATTACHMENT0_EXT, GL_TEXTURE_2D, shaderstate.temptexture->num, 0);
+		status = qglCheckFramebufferStatusEXT(GL_FRAMEBUFFER_EXT);
+		qglBindFramebufferEXT(GL_FRAMEBUFFER_EXT, t->fbo);
+		if (status != GL_FRAMEBUFFER_COMPLETE_EXT)
+		{
+			be_currentfbobad = true;
+			return false;
+		}
+		be_currentfbotex = shaderstate.temptexture->num;
+	}
+	if (be_scissoron)
+		qglDisable(GL_SCISSOR_TEST);
+	qglBindFramebufferEXT(GL_READ_FRAMEBUFFER, t->fbo);
+	qglBindFramebufferEXT(GL_DRAW_FRAMEBUFFER, be_currentfbo);
+	qglBlitFramebufferEXT(x, y, x+w, y+h, x, y, x+w, y+h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+	qglBindFramebufferEXT(GL_DRAW_FRAMEBUFFER, t->fbo);
+	if (be_scissoron)
+		qglEnable(GL_SCISSOR_TEST);
+	return true;
+}
+#else
+#define GLBE_CurrentFBOFree()
+#define GLBE_ResolveFormat(fmt) 0
+#define GLBE_ResolveCurrent(x,y,w,h) false
+#endif
+
 static void T_Gen_CurrentRender(int tmu, qboolean pane)
 {
+	GLenum resolvefmt;
 	int vwidth, vheight;
 	int pwidth = vid.fbpwidth;
 	int pheight = vid.fbpheight;
@@ -2158,7 +2303,7 @@ static void T_Gen_CurrentRender(int tmu, qboolean pane)
 	//r_refract_fbo 0 (pane FALSE), scripted shaders, particles and r_nearestsort 0 copy per batch.
 	if (pane && r_nearestsort.ival && !shaderstate.force2d && GLBE_FlatRefractPane())
 	{
-		if (be_flatcopied && TEXVALID(shaderstate.temptexture))
+		if (be_flatcopied && TEXVALID(shaderstate.temptexture) && !(shaderstate.curbatch->flags & BEF_FRESHCOPY))	//Patch 2856
 		{
 			GL_MTBind(tmu, GL_TEXTURE_2D, shaderstate.temptexture);
 			return;
@@ -2191,6 +2336,9 @@ static void T_Gen_CurrentRender(int tmu, qboolean pane)
 		fmt = GL_SRGB8_EXT;
 	else
 		fmt = GL_RGB;
+	resolvefmt = GLBE_ResolveFormat(fmt);
+	if (resolvefmt)
+		fmt = resolvefmt;
 
 	// copy the scene to texture
 	if (!TEXVALID(shaderstate.temptexture))
@@ -2199,11 +2347,20 @@ static void T_Gen_CurrentRender(int tmu, qboolean pane)
 		qglGenTextures(1, &shaderstate.temptexture->num);
 	}
 	GL_MTBind(tmu, GL_TEXTURE_2D, shaderstate.temptexture);
-	if (be_currentw == vwidth && be_currenth == vheight && be_currentfmt == fmt &&
-		GLBE_PaneCopyRect(vwidth, vheight, &rx, &ry, &rw, &rh))
+	if (be_currentw != vwidth || be_currenth != vheight || be_currentfmt != fmt)
+		be_panerun.whole = true;
+	rx = ry = 0;
+	rw = vwidth;
+	rh = vheight;
+	GLBE_PaneCopyRect(vwidth, vheight, &rx, &ry, &rw, &rh);
+	if (!GLBE_PaneRunCopy(&rx, &ry, &rw, &rh))
+		return;
+	if (be_currentw == vwidth && be_currenth == vheight && be_currentfmt == fmt && (rw != vwidth || rh != vheight))
 	{	//FTESurf Patch 2198: a refractive model pane's own rectangle, into the storage already there
 		if (!shaderstate.force2d)
 			r_vs_copies++, r_vs_copypixels += (double)rw * rh;
+		if (GLBE_ResolveCurrent(rx, ry, rw, rh))
+			return;
 		msread = GLBE_SceneMSAA_ReadBegin(rx, ry, rw, rh, false);
 		qglCopyTexSubImage2D(GL_TEXTURE_2D, 0, rx, ry, rx, ry, rw, rh);
 		if (msread)
@@ -2212,6 +2369,8 @@ static void T_Gen_CurrentRender(int tmu, qboolean pane)
 	}
 	if (!shaderstate.force2d)	//FTESurf Patch 878: r_viewstats counts the scene's
 		r_vs_copies++, r_vs_copypixels += (double)vwidth * vheight;
+	if (be_currentw == vwidth && be_currenth == vheight && be_currentfmt == fmt && GLBE_ResolveCurrent(0, 0, vwidth, vheight))
+		return;
 	msread = GLBE_SceneMSAA_ReadBegin(0, 0, vwidth, vheight, false);	//FTESurf Patch 1260
 	//FTESurf Patch 866: copy into the storage the last copy allocated; CopyTexImage2D
 	//reallocated it for every batch that samples the screen (Refract at hl2_refract 1).
@@ -2222,6 +2381,14 @@ static void T_Gen_CurrentRender(int tmu, qboolean pane)
 		be_currentw = vwidth;
 		be_currenth = vheight;
 		be_currentfmt = fmt;
+#ifndef GL_STATIC
+		be_currentfbotex = 0;
+		if (resolvefmt || be_currentalpha1)
+		{
+			be_currentalpha1 = resolvefmt && !(vid.flags & VID_FP16);
+			qglTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_A, be_currentalpha1 ? GL_ONE : GL_ALPHA);
+		}
+#endif
 		qglCopyTexImage2D(GL_TEXTURE_2D, 0, fmt, 0, 0, vwidth, vheight, 0);
 		qglTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
 		qglTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
@@ -2698,6 +2865,7 @@ void GLBE_DestroyFBOs(void)
 		Image_DestroyTexture(shaderstate.temptexture);
 		shaderstate.temptexture = r_nulltex;
 	}
+	GLBE_CurrentFBOFree();	//FTESurf Patch 2766
 	be_currentw = be_currenth = 0;	//FTESurf Patch 866: the next copy allocates
 
 	//shadowmapping stuff
@@ -2797,7 +2965,7 @@ static int gl_source_groupcap;
 static cvar_t r_gl_rt_groupwidth = CVARFD("r_gl_rt_groupwidth", "-1", CVAR_NOTFROMSERVER,
 	"Source realtime lights per grouped OpenGL prop draw: 1–32 fixed, 0 adaptive per receiver, -1 adaptive only when it saves substantial draws across the view.");
 static cvar_t r_gl_rt_lamps = CVARFD("r_gl_rt_lamps", "1", CVAR_NOTFROMSERVER, "Faster handling of many map lamps on props (OpenGL only). 1 on, 0 off, 2 also prints counts.");
-static cvar_t r_gl_rt_fill = CVARFD("r_gl_rt_fill", "1", CVAR_NOTFROMSERVER, "Draw map lamps that only add shine inside the normal object drawing (OpenGL only). 1 on, 0 off.");
+static cvar_t r_gl_rt_fill = CVARFD("r_gl_rt_fill", "1", CVAR_NOTFROMSERVER, "Draw map lamps that only add shine inside the normal object drawing (OpenGL only). 1 on, 0 off; 2 adds up all of them on every object instead of just the ones that reach it, for comparison.");
 extern cvar_t r_source_falloff;	//FTESurf Patch 2189: client/renderer.c, shared with Vulkan (Patch 2201)
 extern cvar_t r_source_specularonly;	//FTESurf Patch 2184: client/renderer.c, shared with Vulkan
 extern cvar_t r_strata_inpass;	//FTESurf Patch 2184: client/renderer.c, so Vulkan sets it too
@@ -4664,7 +4832,7 @@ static void BE_SubmitMeshChainDraw(qboolean usetesselation)
 		//2D drawline — the hit-marker reticle — draws through the dummybatch (gl_2dline_width);
 		//everything else (particle trails, etc.) stays 1px.  glLineWidth is driver-clamped (GLBE_Init).
 		float lw = 1;
-		if (shaderstate.curbatch && shaderstate.curbatch->buildmeshes == R_DB_Poly)
+		if (shaderstate.curbatch && (shaderstate.curbatch->buildmeshes == R_DB_Poly || shaderstate.curbatch->buildmeshes == Surf_BlendKeepMesh))
 			lw = bound(1, gl_line_width.value, gl_maxlinewidth);
 		else if (shaderstate.curbatch == &shaderstate.dummybatch)
 			lw = bound(1, gl_2dline_width.value, gl_maxlinewidth);
@@ -5897,6 +6065,18 @@ static void BE_RenderMeshProgram(const shader_t *shader, const shaderpass_t *pas
 		if (!permu)
 		{
 			void GLSLWarm_Note(const char *name, unsigned int perm);
+			qboolean Shader_LatePermutation(program_t *prog, unsigned int perm, qboolean mayleaveout, struct programpermu_s **use);
+			const batch_t *b = shaderstate.curbatch;
+			//FTESurf Patch 2821: in play the driver builds it beside the game. Only a scene draw that the next frame repeats
+			if (shaderstate.mode == BEM_STANDARD && b && !shaderstate.force2d && !(b->flags & BEF_FORCENODEPTH) &&
+				!(r_refdef.flags & RDF_NOWORLDMODEL) &&
+				Shader_LatePermutation(p, perm, ((pass->shaderbits & SBITS_BLEND_BITS) && !(pass->shaderbits & SBITS_MISC_DEPTHWRITE)) ||
+					(b->ent && b->ent != &r_worldentity && b->ent->model && b->ent->model->type == mod_alias), &permu))
+			{
+				if (!permu)
+					return;
+				break;
+			}
 			p->permu[perm] = permu = Shader_LoadPermutation(p, perm);
 			if (permu)
 				GLSLWarm_Note(p->name, perm);	//FTESurf Patch 1277: compiled at its next load
@@ -5968,6 +6148,11 @@ static void BE_RenderMeshProgram(const shader_t *shader, const shaderpass_t *pas
 		shaderstate.lastuniform = shaderstate.currentprogram;
 	}
 	BE_Program_Set_Attributes(p, permu, i);
+	if (permu->tintuniform != -1 && memcmp(permu->tintval, shader->tints, sizeof(permu->tintval)))
+	{	//P2760: the material's, not the entity's, so not behind lastuniform; most runs of draws keep the same ones
+		memcpy(permu->tintval, shader->tints, sizeof(permu->tintval));
+		qglUniform4fvARB(permu->tintuniform, MATERIAL_TINT_COUNT, permu->tintval);
+	}
 #ifdef RTLIGHTS
 	if (permu->lampuniform[0] != -1)
 	{
@@ -9642,7 +9827,11 @@ static int GLBE_SubmitInstancedRun(batch_t *first, int count, int *alone)
 	vec3_t eye;
 	size_t bytes = (size_t)count*INST_TEXELS*16;
 	qboolean baked = false;
-	const int lampt = GL_LAMP_TEXELS;	//FTESurf Patch 2166: a prop's lamp texels after the run's own (GLBE_LampPackRun)
+#ifdef RTLIGHTS	//FTESurf Patch 2166: a prop's lamp texels after the run's own (GLBE_LampPackRun); none without a lamp table (Patch 2763)
+	const int lampt = gl_lamp_active ? GL_LAMP_TEXELS : 0;
+#else
+	const int lampt = 0;
+#endif
 	static float firstbones[256*12];	//the first member's pose: a run draws every member with it
 	int firstnb = 0;
 
@@ -9714,14 +9903,10 @@ static int GLBE_SubmitInstancedRun(batch_t *first, int count, int *alone)
 		}
 	}
 	bytes = (size_t)count*INST_TEXELS*16;
-	//FTESurf Patch 2166: each member's lamps after the run's own texels, zero without a lamp table: a program with
-	//them reads them whenever it is bound
 #ifdef RTLIGHTS
-	if (gl_lamp_active)
-		GLBE_LampPackRun(inst_data + (size_t)count*INST_TEXELS*4, first, count);
-	else
+	if (lampt)
+		GLBE_LampPackRun(inst_data + (size_t)count*INST_TEXELS*4, first, count);	//FTESurf Patch 2166
 #endif
-		memset(inst_data + (size_t)count*INST_TEXELS*4, 0, (size_t)count*lampt*16);
 	bytes += (size_t)count*lampt*16;
 	//the shared alias mesh and colour slice now describe the last; make them the first's again
 	first->buildmeshes(first);
@@ -9746,7 +9931,7 @@ static int GLBE_SubmitInstancedRun(batch_t *first, int count, int *alone)
 	qglBufferSubDataARB(GL_TEXTURE_BUFFER_FTE, inst_bufused, bytes, inst_data);
 	qglBindBufferARB(GL_TEXTURE_BUFFER_FTE, 0);
 	be_instancebase = (int)(inst_bufused / 16);
-	be_instlampbase = be_instancebase + count*INST_TEXELS;
+	be_instlampbase = lampt ? be_instancebase + count*INST_TEXELS : -1;
 	be_instfirst = first;
 	be_instcount = count;
 	inst_bufused += bytes;
@@ -12182,6 +12367,8 @@ static void GLBE_SubmitPaneLayersFrom(const batch_t *pane, size_t start)
 }
 static void GLBE_SubmitPaneLayers(const batch_t *pane)
 {
+	if (be_panelayers)
+		be_panerun.whole = true;	//Patch 2765
 	GLBE_SubmitPaneLayersFrom(pane, 0);	//a pane pointer belongs to one view
 }
 static void GLBE_RestorePaneLayers(size_t start)
@@ -12226,16 +12413,66 @@ static void GLBE_SubmitNearest(batch_t *world, batch_t *dynamic)
 			n++;
 		}
 	qsort(panes, n, sizeof(*panes), GLBE_NearPaneCompare);
+	be_panerun.whole = true;
 	for (i = 0; i < n; i++)
 	{
 		one = *panes[i].batch;
 		one.next = NULL;
+		be_panerun.active = r_refract_copyrect.ival && !r_refdef.recurse;	//Patch 2765
+		be_panerun.calls = 0;
 		GLBE_SubmitMeshesSortList(&one);
+		GLBE_PaneRunDrawn(panes[i].batch);
 		GLBE_SubmitPaneLayers(panes[i].batch);	//Patch 1268
 	}
 	if (panes != stackpanes)
 		BZ_Free(panes);
 	GLBE_SubmitNearestSome(dynamic, GLBE_PickLate);
+}
+
+//FTESurf Patch 2856: the view's BLEND, ADDITIVE and NEAREST draws in one order. False: a bucket at a time, as before
+static qboolean GLBE_SubmitBlendOrder(batch_t **world)
+{
+	blendorder_t *o = Surf_BlendOrder(world, shaderstate.mbatches, NULL);
+	batch_t *stacksave[256], **save = stacksave;
+	unsigned int i, j, k;
+	const int *run = NULL;	//of the last copy: where all drawn since is
+	if (!o)
+		return false;
+	GLBudget_Set(GPUB_TRANSPARENT);
+	be_panerun.whole = true;
+	if (o->count > countof(stacksave))
+		save = BZ_Malloc(sizeof(*save) * o->count);
+	for (i = 0; i < o->count; i = j)
+	{	//neighbours of a kind as the list they would be; an entity's batch goes back to its own list after
+		for (j = i; j < o->count && o->kind[j] == o->kind[i] && (j == i || !o->copy[j]); j++)
+			save[j] = o->list[j]->next;
+		if (o->copy[i])
+		{	//Patch 2765's: a copy of what changed since the last one
+			GLBE_PaneRunStale(run);
+			run = (o->copy[i] == 2) ? o->rect[i] : NULL;
+			be_panerun.active = r_refract_copyrect.ival && !r_refdef.recurse;
+			be_panerun.calls = 0;
+		}
+		for (k = i; k < j; k++)
+			o->list[k]->next = (k+1 < j) ? o->list[k+1] : NULL;
+		if (o->kind[i] == BLENDORDER_NEAREST)
+			GLBE_SubmitNearest(NULL, o->list[i]);
+		else
+		{
+			be_nopanedepth = o->kind[i] == BLENDORDER_GLASS;	//GLBE_SubmitNearestSome
+			GLBE_SubmitMeshesSortList(o->list[i]);
+			be_nopanedepth = false;
+		}
+		if (o->copy[i] && (!be_panerun.active || be_panerun.calls != 1))
+			run = NULL;
+		be_panerun.active = false;
+		for (k = i; k < j; k++)
+			o->list[k]->next = save[k];
+	}
+	if (save != stacksave)
+		BZ_Free(save);
+	Surf_BlendOrderFree(o);
+	return true;
 }
 
 void R_SkyboxSortBegin(void);	//gl_warp.c, FTESurf Patch 1237
@@ -12258,6 +12495,9 @@ void GLBE_SubmitMeshes (batch_t **worldbatches, int start, int stop)
 			layerstart = GLBE_DeferPaneLayers();
 			deferred = true;
 		}
+		if (i == SHADER_SORT_BLEND && stop >= SHADER_SORT_NEAREST && start > SHADER_SORT_SEETHROUGH && shaderstate.mode == BEM_STANDARD &&
+			GLBE_SubmitBlendOrder(worldbatches))
+			break;	//FTESurf Patch 2856: ADDITIVE and NEAREST with it
 		if (i == SHADER_SORT_BLEND && r_blendsort.ival == 2)
 		{
 			GLBudget_Set(GPUB_TRANSPARENT);
@@ -12536,9 +12776,11 @@ struct gl_lamplist_s
 	unsigned int gen;
 	unsigned short count, total;
 	unsigned short fillcount;	//FTESurf Patch 2171: the fill lights its draw sums (GLBE_FillCountFor)
+	short fills;			//FTESurf Patch 2763: the ones that reach it, by their rows (fidx); -1 more than it holds: the first fillcount
 	vec3_t axis[3];			//and what that depends on besides model and origin
 	float scale;
 	unsigned short idx[GL_LAMP_PERENT];
+	unsigned short fidx[GL_FILL_PERENT];
 };
 static struct gl_lamplist_s *gl_lamp_cache;
 static size_t gl_lamp_cachesize;	//a power of two
@@ -12589,9 +12831,10 @@ static float GLBE_SpecScale(const dlight_t *dl)
 		r_source_specularonly.value : gl_specular.value;
 }
 
+//(vk_rt_lamps.h uses these three too)
 //FTESurf Patch 2171: the world's lit surfaces' bounds (a Source map's own bounds, and its vertices, take in the sealing box
 //round the whole +-65536 grid), once a map
-static const float *GLBE_FillWorldBox(void)
+const float *GLBE_FillWorldBox(void)
 {
 	static const model_t *mod;
 	static const msurface_t *surfs;
@@ -12662,7 +12905,7 @@ static const float *GLBE_FillWorldBox(void)
 }
 
 //an entity's world box: its model's, through its axes and scale (Patch 2150 scales the axes too), and a margin
-static void GLBE_FillEntBox(const entity_t *e, float *b)
+void GLBE_FillEntBox(const entity_t *e, float *b)
 {
 	float s = e->scale > 0 ? e->scale : 1;
 	int j, k;
@@ -12681,7 +12924,7 @@ static void GLBE_FillEntBox(const entity_t *e, float *b)
 		b[k] -= 64, b[3+k] += 64;
 }
 
-static float GLBE_BoxDist2(const float *b, const vec3_t p)
+float GLBE_BoxDist2(const float *b, const vec3_t p)
 {
 	float d2 = 0;
 	int k;
@@ -13003,16 +13246,19 @@ static const struct gl_lamplist_s *GLBE_EntityListLookup(const entity_t *e)
 			l->total++;
 		}
 	}
-	l->fillcount = 0;
+	l->fillcount = l->fills = 0;
 	if (gl_fill_count)
 	{
 		float b[6];
 		GLBE_FillEntBox(e, b);
-		for (i = gl_fill_count; i-- > 0; )
+		for (i = 0; i < gl_fill_count; i++)
 			if (GLBE_BoxDist2(b, gl_fill_data + i*GL_FILL_STRIDE) < gl_fill_data[i*GL_FILL_STRIDE+3])
 			{
 				l->fillcount = i + 1;
-				break;
+				if (l->fills == GL_FILL_PERENT)
+					l->fills = -1;
+				else if (l->fills >= 0)
+					l->fidx[l->fills++] = i;
 			}
 	}
 	return l;
@@ -13120,21 +13366,32 @@ static qboolean GLBE_LampMark(const entity_t *e, const shader_t *shader, qboolea
 	return false;
 }
 
-//an instanced run's lamp texels: per member its count, then its GL_LAMP_PERENT indices
+//FTESurf Patch 2763: how many fill lights this prop's draw lists (GL_FILL_PERENT); -1: it sums the table's first fillcount.
+//NaissanceE Act 1a's 163 reach a few props each, and every pixel of every prop summed them all (20 ms of GPU a frame).
+static int GLBE_FillListed(const struct gl_lamplist_s *l)
+{
+	return (l && r_gl_rt_fill.ival == 1) ? l->fills : -1;
+}
+
+//an instanced run's lamp texels: per member its counts, then its GL_LAMP_PERENT and GL_FILL_PERENT indices
 static void GLBE_LampPackRun(float *dst, batch_t *first, int count)
 {
 	batch_t *b;
 	int i, k;
 	for (i = 0, b = first; i < count; i++, b = b->next)
 	{
-		const struct gl_lamplist_s *l = (GLBE_LampReceiver(b) && GLBE_LampOneDraw(b->shader)) ? GLBE_EntityLamps(b->ent) : NULL;
+		const struct gl_lamplist_s *l = (GLBE_LampReceiver(b) && GLBE_LampOneDraw(b->shader)) ? GLBE_EntityList(b->ent) : NULL;
 		float *d = dst + i*GL_LAMP_TEXELS*4;
+		int fills = GLBE_FillListed(l);
 		memset(d, 0, sizeof(float)*GL_LAMP_TEXELS*4);
+		d[1] = fills;
 		if (!l)
 			continue;
 		d[0] = l->count;
 		for (k = 0; k < l->count; k++)
 			d[4+k] = l->idx[k];
+		for (k = 0; k < fills; k++)
+			d[4+GL_LAMP_PERENT+k] = l->fidx[k];
 	}
 }
 
@@ -13180,19 +13437,28 @@ static void GLBE_FillWorldMark(const batch_t *b, qboolean summed)
 
 //FTESurf Patch 2180: e_lampfill (first texel, the draw's count, how many of those reach the world) and, when the draw's
 //count goes past the world's, e_lampfillbox: the box the rest can reach (a pixel outside it sums only the world's)
-static void GLBE_FillUniforms(const struct programpermu_s *permu, int count)
+//FTESurf Patch 2763: its w and e_fillidx: this prop's own list of them, or -1 (an instanced run's are in its texels)
+static void GLBE_FillUniforms(const struct programpermu_s *permu, int count, const struct gl_lamplist_s *list)
 {
-	float f[4] = {gl_fill_first, count, min(count, gl_fill_world), 0};
+	float f[4] = {gl_fill_first, count, min(count, gl_fill_world), permu->lampuniform[6] != -1 ? GLBE_FillListed(list) : -1};
 	if (permu->lampuniform[4] == -1)
 		return;
 	qglUniform4fvARB(permu->lampuniform[4], 1, f);
-	if (count > gl_fill_world && permu->lampuniform[5] != -1)
+	if (f[3] > 0)
+	{
+		float idx[GL_FILL_PERENT] = {0};
+		int i;
+		for (i = 0; i < f[3]; i++)
+			idx[i] = list->fidx[i];
+		qglUniform4fvARB(permu->lampuniform[6], GL_FILL_PERENT/4, idx);
+	}
+	else if (count > gl_fill_world && permu->lampuniform[5] != -1)
 		qglUniform4fvARB(permu->lampuniform[5], 2, gl_fill_outerbox);
 }
 
 static qboolean GLBE_BindLamps(const struct programpermu_s *permu)
 {
-	const struct gl_lamplist_s *l = NULL, *el;
+	const struct gl_lamplist_s *l = NULL, *el = NULL;
 	const batch_t *cb = shaderstate.curbatch;
 	float idx[GL_LAMP_PERENT];
 	qboolean fill = false;
@@ -13217,12 +13483,12 @@ static qboolean GLBE_BindLamps(const struct programpermu_s *permu)
 					if (!fill && !(el && el->count))
 						continue;
 					GLBE_LampMarkSum(b->ent, b->shader, fill);	//there is room: GLBE_LampInstanceOK
-					if (fill)
+					if (fill && GLBE_FillListed(el) < 0)
 						fillcount = max(fillcount, el ? el->fillcount : gl_fill_count);
 					gl_lamp_st[5]++;
 				}
 		}
-		GLBE_FillUniforms(permu, fill ? fillcount : 0);
+		GLBE_FillUniforms(permu, fill ? fillcount : 0, NULL);
 		return fill;
 	}
 	if (shaderstate.mode == BEM_STANDARD && permu->lampuniform[1] != -1 && permu->lampuniform[2] != -1 &&
@@ -13244,7 +13510,7 @@ static qboolean GLBE_BindLamps(const struct programpermu_s *permu)
 		fillcount = gl_fill_world;
 		GLBE_FillWorldMark(cb, fill);
 	}
-	GLBE_FillUniforms(permu, fill ? fillcount : 0);
+	GLBE_FillUniforms(permu, fill ? fillcount : 0, fill ? el : NULL);
 	if (permu->lampuniform[1] != -1)
 		qglUniform1fARB(permu->lampuniform[1], l ? l->count : 0);
 	if (l)

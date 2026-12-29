@@ -5,7 +5,7 @@
 	float fogdepth()
 	{
 		float z = gl_FragCoord.z / gl_FragCoord.w;
-#ifdef SOURCE_RADIAL_FOG
+#ifndef FOG_PROGLESS	// P2844: every program, as GL's; w_fogradial is zero where fog goes by depth (r_fog_radial)
 		vec2 t = gl_FragCoord.xy * w_fogradial.xy + w_fogradial.zw;
 		z *= sqrt(1.0 + dot(t, t));
 #endif

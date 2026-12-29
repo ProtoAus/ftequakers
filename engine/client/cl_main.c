@@ -21,6 +21,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 
 #include "quakedef.h"
 #include "pm_ag.h"
+#include "pm_stamina.h"
 #include "qkupdate.h"
 #include "winquake.h"
 #include <sys/types.h>
@@ -73,6 +74,7 @@ cvar_t	cl_maxfps	= CVARFD("cl_maxfps", "250", CVAR_ARCHIVE, "Highest frame rate 
 cvar_t	cl_launchintogame = CVARFD("cl_launchintogame", "0", CVAR_NOSAVE|CVAR_NORESET, "Engine-set: 1 when launched with a +connect/+map/demo command-line so the mod menu can skip its backdrop.");
 static cvar_t	cl_maxfps_slop	= CVARFD("cl_maxfps_slop", "3", CVAR_ARCHIVE, "If a frame is delayed (eg because of poor system timer precision), this is how much sooner to pretend the frame happened (in milliseconds). If it is set too low then the average framerate will drop below the target, while too high may result in excessively fast frames.");
 static cvar_t	cl_idlefps	= CVARAFD("cl_idlefps", "60", "cl_maxidlefps"/*dp*/, CVAR_ARCHIVE, "Highest frame rate while paused or the window is not focused. During your own run it is never below the tick rate.");
+static cvar_t	fps_max_menu = CVARAFD("fps_max_menu", "120", "fps_max_ui", CVAR_ARCHIVE, "Highest frame rate in the title menu, when you are not in a game. At least 30. Saves power and heat. 0 uses cl_maxfps there too.");	//FTESurf Patch 2950
 cvar_t	cl_yieldcpu = CVARFD("cl_yieldcpu", "1", CVAR_ARCHIVE, "Attempt to yield between frames. This can resolve issues with certain drivers and background software, but can mean less consistant frame times. Will reduce power consumption/heat generation so should be set on laptops or similar (over-hot/battery powered) devices.");
 cvar_t	cl_nopext	= CVARF("cl_nopext", "0", CVAR_ARCHIVE);
 static cvar_t	cl_pext_mask = CVAR("cl_pext_mask", "0xffffffff");
@@ -189,6 +191,10 @@ cvar_t	topcolor	= CVARF("topcolor",		"13",			CVAR_ARCHIVE | CVAR_USERINFO);
 cvar_t	bottomcolor	= CVARF("bottomcolor",	"12",			CVAR_ARCHIVE | CVAR_USERINFO);
 cvar_t	rate		= CVARAFD("rate", "200000", "_cl_rate"/*dp*/, CVAR_ARCHIVE | CVAR_USERINFO, "Requested gameplay download rate in bytes/sec. 0 uses the server's limit (unlimited if the server also sets sv_maxrate 0). Use cmd rate to see the effective limit.");
 #ifndef QUAKETC
+//FTESurf Patch 2850: Linux draws with Vulkan by default. default.cfg set "gl" there and configs saved it, chosen or not.
+static cvar_t cl_renderer_default_migrated = CVARFD("cl_renderer_default_migrated", "0", CVAR_ARCHIVE | CVAR_NOTFROMSERVER,
+	"Whether the old World of Surf OpenGL default on Linux has been migrated.");
+static qboolean cl_renderer_default_migration_pending;
 static cvar_t cl_rate_migrated = CVARFD("cl_rate_migrated", "0", CVAR_ARCHIVE | CVAR_NOTFROMSERVER, "Whether the old World of Surf default rate has been migrated.");
 static qboolean cl_rate_migration_pending;
 static cvar_t cl_shadow_default_migrated = CVARFD("cl_shadow_default_migrated", "0", CVAR_ARCHIVE | CVAR_NOTFROMSERVER,
@@ -202,6 +208,10 @@ static qboolean cl_bloom_default_migration_pending;
 static cvar_t cl_focus_default_migrated = CVARFD("cl_focus_default_migrated", "0", CVAR_ARCHIVE | CVAR_NOTFROMSERVER,
 	"Whether the old World of Surf vid_minonfocusloss default has been migrated.");
 static qboolean cl_focus_default_migration_pending;
+//FTESurf Patch 2938: r_mapready_predict's default went 4 -> 10: a slow processor ran out of time on a map's first load.
+static cvar_t cl_prepare_default_migrated = CVARFD("cl_prepare_default_migrated", "0", CVAR_ARCHIVE | CVAR_NOTFROMSERVER,
+	"Whether the old World of Surf r_mapready_predict default has been migrated.");
+static qboolean cl_prepare_default_migration_pending;
 // Register before startup configs. Old binds and new menu controls must write
 // the same value, even before the first map starts CSQC.
 cvar_t cl_quake_player = CVARAFD("cl_ragdoll_player", "2", "cl_quake_player", CVAR_ARCHIVE | CVAR_NOTFROMSERVER,
@@ -285,6 +295,22 @@ static void CL_MigrateBloomDefault_f(void)
 	cl_bloom_default_migration_pending = true;
 }
 
+static void CL_MigrateRendererDefault_f(void)
+{
+#if defined(__linux__) && !defined(ANDROID) && defined(VKQUAKE)
+	extern cvar_t vid_renderer;
+	if (Cmd_FromGamecode() || Cmd_IsInsecure() || cl_renderer_default_migrated.ival ||
+	    cl_renderer_default_migration_pending || Q_strcasecmp(FS_GamedirWireName(FS_GetGamedir(true)), "ftesurf"))
+		return;
+	if (!strcmp(vid_renderer.string, "gl"))
+	{
+		Cvar_Set(&vid_renderer, "");
+		Con_Printf("World of Surf draws with Vulkan on Linux now. Settings > Video > Renderer changes it back.\n");
+	}
+	cl_renderer_default_migration_pending = true;
+#endif
+}
+
 static void CL_MigrateFocusDefault_f(void)
 {
 	extern cvar_t vid_minonfocusloss;
@@ -295,6 +321,17 @@ static void CL_MigrateFocusDefault_f(void)
 	if (!strcmp(vid_minonfocusloss.string, "1"))
 		Cvar_Set(&vid_minonfocusloss, vid_minonfocusloss.enginevalue);
 	cl_focus_default_migration_pending = true;
+}
+
+static void CL_MigratePrepareDefault_f(void)
+{
+	extern cvar_t r_mapready_predict;
+	if (Cmd_FromGamecode() || Cmd_IsInsecure() || cl_prepare_default_migrated.ival ||
+	    cl_prepare_default_migration_pending || Q_strcasecmp(FS_GamedirWireName(FS_GetGamedir(true)), "ftesurf"))
+		return;
+	if (!strcmp(r_mapready_predict.string, "4"))
+		Cvar_Set(&r_mapready_predict, r_mapready_predict.enginevalue);
+	cl_prepare_default_migration_pending = true;
 }
 #endif
 static cvar_t	drate		= CVARFD("drate",		"3000000",	CVAR_ARCHIVE | CVAR_USERINFO, "A rough measure of the bandwidth to try to use while downloading (in bytes per second).");		// :)
@@ -3711,11 +3748,9 @@ void CL_CheckServerInfo(void)
 		movevars.noclipsmooth = Q_atoi(InfoBuf_ValueForKey(&cl.serverinfo, "pm_noclipsmooth")) != 0;
 		movevars.stamina = Q_atof(InfoBuf_ValueForKey(&cl.serverinfo, "pm_stamina"));
 		s = InfoBuf_ValueForKey(&cl.serverinfo, "pm_staminajumpcost");
-		movevars.staminajumpcost = *s?Q_atof(s):25;
-		s = InfoBuf_ValueForKey(&cl.serverinfo, "pm_staminalandcost");
-		movevars.staminalandcost = *s?Q_atof(s):20;
-		s = InfoBuf_ValueForKey(&cl.serverinfo, "pm_staminarecovery");
-		movevars.staminarecovery = *s?Q_atof(s):19;
+		movevars.staminajumpcost = *s?Q_atof(s):PMSTAMINA_JUMPCOST;
+		movevars.staminalandcost = Q_atof(InfoBuf_ValueForKey(&cl.serverinfo, "pm_staminalandcost"));
+		movevars.staminarecovery = PMStamina_Recovery(Q_atof(InfoBuf_ValueForKey(&cl.serverinfo, "pm_staminarecovery")));
 		//NOTE the fallback is 1, not 0: pm_normalizejump is the first of these
 		//whose default is non-zero, so the bare Q_atof idiom used for pm_stamina
 		//above would silently predict stock-Source jumps against a normalising
@@ -6561,6 +6596,7 @@ void CL_Init (void)
 	Cvar_Register (&cl_maxfps,	cl_screengroup);
 	Cvar_Register (&cl_maxfps_slop,	cl_screengroup);
 	Cvar_Register (&cl_idlefps, cl_screengroup);
+	Cvar_Register (&fps_max_menu, cl_screengroup);
 	Cvar_Register (&cl_yieldcpu, cl_screengroup);
 	Cvar_Register (&cl_timeout, cl_controlgroup);
 	Cvar_Register (&cl_vrui_force, cl_controlgroup);
@@ -6652,7 +6688,11 @@ void CL_Init (void)
 	Cvar_Register(&cl_shadow_default_migrated, "client console variables");
 	Cmd_AddCommand ("cl_migrateshadowdefault", CL_MigrateShadowDefault_f);
 	Cvar_Register(&cl_bloom_default_migrated, "client console variables");	//FTESurf Patch 2394
+	Cvar_Register(&cl_prepare_default_migrated, "client console variables");	//FTESurf Patch 2938
+	Cmd_AddCommand ("cl_migratepreparedefault", CL_MigratePrepareDefault_f);
 	Cmd_AddCommand ("cl_migratebloomdefault", CL_MigrateBloomDefault_f);
+	Cvar_Register(&cl_renderer_default_migrated, "client console variables");
+	Cmd_AddCommand ("cl_migraterendererdefault", CL_MigrateRendererDefault_f);	//FTESurf Patch 2850
 	Cvar_Register(&cl_focus_default_migrated, "client console variables");
 	Cmd_AddCommand ("cl_migratefocusdefault", CL_MigrateFocusDefault_f);	//FTESurf Patch 2317
 #endif
@@ -7975,6 +8015,7 @@ static void CL_LowLatencyInput(void)
 #endif
 }
 double cl_framestart, cl_frameinterval;	//FTESurf Patch 2696: Sys_DoubleTime when this frame began, and the time until the next is due (0: no cap)
+double cl_framecap;	//FTESurf Patch 3027: seconds from frame to frame at the cap in force, 0 without one
 qboolean cl_frameuncapped;	//FTESurf Patch 2234: no frame cap this frame (sys_framepacing_uncapped bounds the GPU queue then)
 double Host_Frame (double time)
 {
@@ -8173,6 +8214,18 @@ double Host_Frame (double time)
 			maxfps = 4;
 	}
 
+	//FTESurf Patch 2950: not while connecting, loading or playing a demo: there every frame moves things on
+	if (cls.state == ca_disconnected && !connectinfo.trying && !cls.demoplayback && !cls.timedemo && !SCR_GetLoadingStage() &&
+#ifdef HAVE_SERVER
+		!sv.state &&
+#endif
+		fps_max_menu.value > 0)
+	{
+		float menufps = max(30, fps_max_menu.value);
+		if (maxfps <= 0 || maxfps > menufps)
+			maxfps = menufps;
+	}
+
 	if (vid.isminimized)
 	{	//10 fps -- FTESurf Patch 1936: but never under the tick rate in a game (minimized mid-run, the run goes on)
 		float minimizedfps = CL_MaxFPSFloor(10);
@@ -8180,6 +8233,7 @@ double Host_Frame (double time)
 			maxfps = minimizedfps;
 	}
 	cl_frameuncapped = maxfps <= 0;
+	cl_framecap = maxfps > 0 ? 1.0 / maxfps : 0;
 
 	predict = maxfps > 0 && maxfpsignoreserver && !vid.isminimized && !cls.timedemo
 #ifdef HAVE_MEDIA_ENCODER
@@ -8874,7 +8928,7 @@ void CL_ExecInitialConfigs(char *resetcommand, qboolean fullvidrestart)
 		// After the saved profile; autoexec and final +set overrides win.
 		// Custom quake.rc/hexen.rc paths keep control of their own config order.
 		if (!Q_strcasecmp(FS_GamedirWireName(FS_GetGamedir(true)), "ftesurf"))
-			Cbuf_AddText ("cl_migrateratedefault\ncl_migrateshadowdefault\ncl_migratebloomdefault\ncl_migratefocusdefault\n", RESTRICT_LOCAL);
+			Cbuf_AddText ("cl_migrateratedefault\ncl_migrateshadowdefault\ncl_migratebloomdefault\ncl_migratefocusdefault\ncl_migraterendererdefault\ncl_migratepreparedefault\n", RESTRICT_LOCAL);
 		if ((def != FDEPTH_MISSING || cfgdef != FDEPTH_MISSING) && !FS_FileIsAddonOnly("autoexec.cfg"))
 			Cbuf_AddText ("exec autoexec.cfg\n", RESTRICT_LOCAL);
 	}
@@ -8926,6 +8980,16 @@ void CL_ExecInitialConfigs(char *resetcommand, qboolean fullvidrestart)
 	{
 		Cvar_Set(&cl_bloom_default_migrated, "1");
 		cl_bloom_default_migration_pending = false;
+	}
+	if (cl_renderer_default_migration_pending)
+	{
+		Cvar_Set(&cl_renderer_default_migrated, "1");
+		cl_renderer_default_migration_pending = false;
+	}
+	if (cl_prepare_default_migration_pending)
+	{
+		Cvar_Set(&cl_prepare_default_migrated, "1");
+		cl_prepare_default_migration_pending = false;
 	}
 	if (cl_focus_default_migration_pending)
 	{
@@ -9177,6 +9241,7 @@ void Host_Init (quakeparms_t *parms)
 
 	Cvar_ParseWatches();
 	host_initialized = true;
+	Log_CrashPath();	//FTESurf Patch 2976
 	forcesaveprompt = false;
 
 #ifdef PLUGINS

@@ -44,11 +44,24 @@ curl -fLO https://raw.githubusercontent.com/ProtoAus/ftequakers/main/tools/dlss/
 
 1. Run it as yourself, **without sudo**. On CachyOS or Arch it offers to install the packages it lacks (`umu-launcher`, `clang`, `lld`, `mingw-w64-crt`, `mingw-w64-headers`, `7zip`).
 2. It lists the downloads (about 450 MiB from World of Surf and NVIDIA), asks once, checks each file's SHA-256 and compiles the companion on your PC. Everything goes into `~/Games/WorldofSurf-NR`; add another folder to the command to change that.
-3. Start **World of Surf (Neural Rendering)** from your app menu. It starts on Vulkan with anti-aliasing off and Neural Rendering on Subtle. Change it in **Settings → Graphics**, where the line under **DLSS 5 NR** says **Active** or why not.
+3. Start **World of Surf (Neural Rendering)** from your app menu. It starts on Vulkan with Neural Rendering on Full. Change it in **Settings → Graphics**, where the line under **DLSS 5 NR** says **Active** or why not.
 
 Your Steam libraries are found by themselves, so Counter-Strike: Source and Half-Life 2 textures work. The menu entry also updates the game when a new version is out. Settings, saves and sign-in are separate from your Linux install, which stays as it is. Run the script again to repair it, or with `--check` to only look. To remove it, delete the folder and `~/.local/share/applications/worldofsurf-nr.desktop`.
 
 If it doesn't start or stays off, `proton.log` in that folder and `game/ftesurf/logs/qconsole.log` have the reason (look for `[DLSS NR]`).
+
+### You added the Windows game to Steam yourself
+
+That works too. It only lacks the three DLSS files, and one of them (`fte-ngx-sr.dll`) has to be built on your PC. The same script does it for the copy you have:
+
+```sh
+curl -fLO https://raw.githubusercontent.com/ProtoAus/ftequakers/main/tools/dlss/setup-proton-nr.py && python3 -I setup-proton-nr.py --files "/path/to/the folder with ftesurf64.exe"
+```
+
+1. Close the game and run the command. Add `--check` to only see what is missing or different.
+2. In Steam open the game's **Properties → Compatibility** and pick **Proton-CachyOS** or **GE-Proton**. No launch options are needed. Don't set `PROTON_DISABLE_NVAPI` or `PROTON_HIDE_NVIDIA_GPU`.
+3. In the game: **Settings → Graphics → DLSS 5 NR → Full**. If that row says **Vulkan only**, pick **Vulkan** under **Renderer** and restart video. Newer versions pick Vulkan by themselves when `nvngx_dlssnr.dll` is there and you never chose a renderer.
+4. Load a map and [check that it does something](#is-it-doing-anything).
 
 ## Guided setup (Windows x64)
 
@@ -83,9 +96,24 @@ Omit `-BuildCompanion` for a runtime-only install. Add `-WhatIf` to preview with
 
 2. Restart on Vulkan. In **Settings → Graphics**, choose **DLSS 5 NR → Subtle**, **Medium** or **Full**. Search `NVIDIA` to find all three green settings. No console commands needed.
 3. For a quick comparison assign **Compare DLSS NR (hold)** under **Settings → Key bindings**. Hold that key during a run to see the original picture, then release to restore the effect. SR and your chosen intensity stay unchanged. NR continues processing for an instant switch, so turn NR Off instead if you're measuring performance.
-4. Load a map. `Ready` means the driver offered the feature. `Active` means evaluation succeeded on the last eligible world view. Otherwise look under the setting for the reason. After replacing files, restart the game. Off goes back to the normal image without changing SR or your render scale.
+4. Load a map. `Ready` means the driver offered the feature. `Active` means NVIDIA's library accepted the last frame, not that you can see a difference: [check that](#is-it-doing-anything). Otherwise look under the setting for the reason. After replacing files, restart the game. Off goes back to the normal image without changing SR or your render scale.
 
 Use an RTX GPU and driver that support Neural Rendering, not just upscaling. The Windows x64 runtime is **not** a Linux `.so`. Only use trusted builds and authentic NVIDIA release binaries you have permission to use. Don't rename an SR DLL or install injectors. The game never downloads these files or searches unrelated games for them. An old SR companion will still work for SR, but cannot run NR.
+
+### Is it doing anything?
+
+Pick **Full** first. One [independent test](https://github.com/deepbeepmeep/WanGP/issues/2432) found that Full changes the picture by about 2 to 4% on average. Subtle asks for a third of that, which is hard to see even side by side. NR takes a few milliseconds a frame: a drop from 1000 to 190 fps is 4 ms.
+
+Two seconds after you enter a map or change the setting, the console (and `ftesurf/logs/qconsole.log` with `-condebug`) says what reaches the screen:
+
+```text
+[DLSS NR] Full (intensity 1.00 of 1), Model A, network 0, on 2560x1440 (history reset)
+[DLSS NR] Full, Model A, network 0: changes the picture by 3.1% on average, 14.0% at most (vk_dlss_nr_split 0.5 shows both)
+```
+
+**DLSS 5 NR model** (A, B or C) appears under DLSS 5 NR while it runs: three looks from NVIDIA's file, the same three as in RTX Remix. Which one suits depends on the map, so compare them there; the percentage under DLSS 5 NR goes with the chosen one. If it says **Run the DLSS setup again**, `fte-ngx-sr.dll` is older than this choice. `vk_dlss_nr_network` in the console picks NVIDIA's network: `0` their default, `1` their first one, `2` the light one that RTX Remix uses. Compare the frame rate as well as the picture.
+
+`vk_dlss_nr_split 0.5` in the console shows the original left of a white line and Neural Rendering right of it, in one picture, for a screenshot. `0` turns that off. If the line says **the picture stays the same**, NR runs without an effect: please send us the log. These need a version newer than 0.2.17.
 
 ### Make the drop-in folder locally
 
@@ -97,7 +125,7 @@ tools\dlss\prepare-nr-windows.cmd "C:\SDKs\DLSS-310.9.16" "C:\SDKs\Vulkan\Includ
 
 The last path must not exist. This checks the NVIDIA runtime signature, builds the companion, then prepares `MyNRBuild\dlss` with the two DLLs and licence notices. It does not change your game. The NR package is the `ngx_sdk_dlnr` dependency in [RTX Remix](https://github.com/NVIDIAGameWorks/dxvk-remix/blob/main/packman-external.xml); it must have `include\nvsdk_ngx_helpers_dlssnr_vk.h` and `lib\Windows_x86_64\rel\nvngx_dlssnr.dll`. To build just the companion, add the NR package root as a fourth argument to `build-sr-windows.cmd` below.
 
-`vk_dlss_nr` is 0/1/2/3 for Off/Subtle/Medium/Full. Check `vk_dlss_nr_status` and `vk_dlss_status` separately. This integration needs validation on supported Windows hardware; a successful SDK compile or a diagnostic companion is not an image-quality test.
+`vk_dlss_nr` is 0/1/2/3 for Off/Subtle/Medium/Full, `vk_dlss_nr_model` 0/1/2 for Model A/B/C. Check `vk_dlss_nr_status` and `vk_dlss_status` separately. This integration needs validation on supported Windows hardware; a successful SDK compile or a diagnostic companion is not an image-quality test.
 
 ## Super Resolution / DLAA (Windows x64 or Linux x86-64)
 
@@ -140,7 +168,7 @@ Windows, in an **x64 Native Tools Command Prompt for Visual Studio 2022** (MinGW
 tools\dlss\build-sr-windows.cmd "C:\SDKs\DLSS-310.9.16" "C:\SDKs\Vulkan\Include" "C:\WorldofSurf\dlss\fte-ngx-sr.dll"
 ```
 
-The engine requests ABI 4 (SR and NR, with camera jitter) first, then ABI 2 (SR only). A companion built against the earlier ABI 3 experiment still offers SR but **must be rebuilt for NR**. The new companion supports ABI 2 for older engines. See `engine/vk/vk_dlss_api.h`.
+The engine requests ABI 5 (ABI 4 plus the choice of NR model and network) first, then ABI 4 (SR and NR, with camera jitter), then ABI 2 (SR only). With an ABI 4 companion NR works, with Model A only. A companion built against the earlier ABI 3 experiment still offers SR but **must be rebuilt for NR**. The new companion supports ABI 2 for older engines. See `engine/vk/vk_dlss_api.h`.
 
 NR gets render-resolution motion, depth and jitter even when SR supplies full-resolution colour. Two extra FP16 draws prepare a bounded SDR input and apply the change to the original scene, retaining highlights for the game's exposure and bloom. This is an experimental colour transform, not a promise of HDR display support. Changing SR quality or NR intensity resets NR history without recreating it at an unchanged display size.
 

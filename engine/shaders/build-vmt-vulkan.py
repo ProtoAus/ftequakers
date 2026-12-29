@@ -15,19 +15,19 @@ import os
 
 ROOT = Path(__file__).resolve().parent
 OUTPUT = ROOT.parent / 'gl' / 'r_vmtvulkan.h'
+BUILTINS = ROOT.parent / 'gl' / 'r_bishaders.h'
 
 
 def run(*args, cwd, **kwargs):
     subprocess.run(args, cwd=cwd, check=True, **kwargs)
 
 
-def compile_shader(name, text, directory, packer):
+def compile_blob(name, text, directory, packer, option=None):
     work = directory / name.replace('/', '_')
     work.mkdir()
     (work / 'sys').symlink_to(ROOT / 'vulkan' / 'sys', target_is_directory=True)
     (work / 'source.glsl').write_text(text)
-    material = name.endswith('_mrq')
-    options = ['mrq'] if material else []
+    options = [option] if option else []
     result = subprocess.run([packer, './source.glsl', 'program.fvb', *options], cwd=work,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     if result.returncode or 'error:' in result.stdout.lower() or 'not generated' in result.stdout.lower():
@@ -38,22 +38,59 @@ def compile_shader(name, text, directory, packer):
         raise ValueError(f'{name}: invalid shader blob')
     for filename, data in (('vertex.spv', blob[v:f]), ('fragment.spv', blob[f:])):
         (work / filename).write_bytes(data)
-        run('spirv-val', '--target-env', 'vulkan1.2' if material else 'vulkan1.0', filename, cwd=work)
+        run('spirv-val', '--target-env', 'vulkan1.2' if option else 'vulkan1.0', filename, cwd=work)
+    return blob
+
+
+def compile_shader(name, text, directory, packer):
+    blob = compile_blob(name, text, directory, packer, 'mrq' if name.endswith('_mrq') else None)
     lines = [f'{{QR_VULKAN, -1, "{name}",']
     for offset in range(0, len(blob), 32):
         lines.append('"' + ''.join(f'\\x{byte:02x}' for byte in blob[offset:offset+32]) + '"')
     return '\n'.join(lines) + '\n},\n'
 
 
+def refresh_builtins(names, directory, packer):
+    """P2931: replace Vulkan entries of gl/r_bishaders.h, in generatebuiltinsl.c's format; the other entries stay as they are."""
+    text = BUILTINS.read_text()
+    entries = {m[1]: m for m in re.finditer(r'^\{QR_VULKAN, -1, "([^"\n]+)",\n((?:"[^"\n]*"\n)*"[^"\n]*")\n?\},\n', text, re.M)}
+    unknown = set(names) - entries.keys() if names != ['all'] else set()
+    if unknown:
+        raise ValueError('not a built-in Vulkan program: ' + ', '.join(sorted(unknown)))
+    names = list(entries) if names == ['all'] else names
+    fresh = {}
+    for name in names:
+        ray = name.startswith('rq_')
+        source = (ROOT / 'vulkan' / f'{name[3:] if ray else name}.glsl').read_text()
+        blob = compile_blob('builtin_' + name, source, directory, packer, 'rq' if ray else None)
+        # The generator starts a new line after every full one, so an exact multiple ends with an empty string.
+        fresh[name] = '\n'.join('"' + ''.join(f'\\x{byte:02X}' for byte in blob[o:o+32]) + '"' for o in range(0, len(blob)+1, 32))
+    for m in sorted((entries[name] for name in names), key=lambda m: m.start(), reverse=True):
+        text = text[:m.start(2)] + fresh[m[1]] + text[m.end(2):]
+    BUILTINS.write_text(text)
+    print(f'{len(names)} built-in Vulkan programs refreshed')
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--only', nargs='+', metavar='PROGRAM', help='Refresh only the named entries, leaving other blobs byte-for-byte unchanged')
+    ap.add_argument('--builtin', nargs='+', metavar='PROGRAM', help="Refresh these Vulkan entries of gl/r_bishaders.h instead ('all': every one)")
     args = ap.parse_args()
     sources = ROOT / 'vulkan'
     programs = {f'vmt/{p.stem}': p.read_text() for p in sorted((sources / 'vmt').glob('*.glsl'))}
     for name in ('vmt/lightmapped', 'vmt/transition'):
         programs[f'{name}_propsun'] = programs[name].replace('!!samps ', '!!samps 1 ', 1).replace(
             '#include "sys/defs.h"', '#define SOURCE_PROP_SUN\n#define SOURCE_SUN_DEBUG\n#include "sys/defs.h"\n#include "sys/source_propsun.h"', 1)
+    # P2845: props under the live sun, as GL's FAKESHADOWS_CASCADE in vmt/vertexlit.
+    source = programs['vmt/vertexlit']
+    if source.count('!!samps ') != 1 or source.count('#include "sys/defs.h"') != 1:
+        raise ValueError('Expected one !!samps line and defs.h in vmt/vertexlit')
+    programs['vmt/vertexlit_propsun'] = source.replace('!!samps ', '!!samps 1 ', 1).replace(
+        '#include "sys/defs.h"', '#define SOURCE_PROP_SUN\n#define SOURCE_SUN_MODEL\n#define SOURCE_SUN_DEBUG\n#include "sys/defs.h"\n#include "sys/source_propsun.h"', 1)
+    # P2847: GoldSrc, Quake and Quake 3 walls under the shadow maps.
+    programs['defaultwall_propsun'] = (sources / 'defaultwall.glsl').read_text().replace('!!samps ', '!!samps 1 ', 1).replace(
+        '#include "sys/defs.h"', '#define SOURCE_PROP_SUN\n#define SOURCE_SUN_LOCATION 7\n#define SOURCE_SUN_LOCATION_T 8\n'
+        '#include "sys/defs.h"\n#include "sys/source_propsun.h"', 1)
     # P2487: the rigid variant draws unposed props only, and its bake buffer takes the binding the bone block would.
     vertexlit = programs['vmt/vertexlit']
     if vertexlit.count('!!permu SKELETAL\n') != 1:
@@ -72,6 +109,7 @@ def main():
                        ('rtlight_group_source', (sources / 'rtlight_group.glsl').read_text())):
         programs[name] = text.replace('#include "sys/defs.h"',
                                       '#define SOURCE_RT_WORLD_BASIS\n#include "sys/defs.h"', 1)
+    programs['rtlight_lamps'] = (sources / 'rtlight_lamps.glsl').read_text()  # P2762: vk/vk_rt_lamps.h
     # refractanim = refract's animated branch over a 2D-array normal map, as GL's vmt/refractanim.
     refract = programs['vmt/refract']
     if refract.count(' bump=1 ') != 1 or 'VMT_REFRACT_ANIMATED' not in refract:
@@ -105,6 +143,7 @@ def main():
     # milk_* read VF_USERDATA (w_user), which Vulkan does not supply yet: see sys/milk_common.h.
     # ftesurf_aura_* stand in for cl_inventory.qc's inline glslprogram blocks, which only OpenGL compiles.
     # ftesurf_motes/flame/smoke/psnow: cl_emit.qc's inline blocks; ftesurf_raceghost: cl_raceghost.qc's (FTESURF_VK_GAMEFX).
+    # ftesurf_playerfade: cl_playerfade.qc's, ftesurf_trail: cl_ptrail.qc's (FTESURF_VK_GAMEFX2).
     # ftesurf_depthms: r_scenedepth's copy under vid_multisample (P2489).
     for name in ('ftesurf_snow', 'ftesurf_snowpatch2', 'sourcealphadepth', 'ftesurf_paint', 'ftesurf_rampwear_v2', 'ftesurf_scenegamma', 'source_sun_debug',
                  'ftesurf_portal', 'ftesurf_portalgun', 'ftesurf_pg_particle', 'ftesurf_ditherfill', 'ftesurf_ice_v1',
@@ -114,7 +153,8 @@ def main():
                  'milk_present', 'milk_resolve', 'milk_scene', 'milk_shafts', 'milk_sky', 'milk_skygen', 'milk_specview',
                  'milk_vessel', 'milk_warp', 'milk_wave', 'ftesurf_aura_mask', 'ftesurf_aura_comp', 'ftesurf_aura_shell', 'ftesurf_taa',
                  'ftesurf_fsr', 'ftesurf_xmasgrade', 'ftesurf_motes', 'ftesurf_flame', 'ftesurf_smoke', 'ftesurf_psnow', 'ftesurf_raceghost',
-                 'ftesurf_depthms', 'ftesurf_speedblur'):
+                 'ftesurf_playerfade', 'ftesurf_trail',
+                 'ftesurf_depthms', 'ftesurf_speedblur', 'ftesurf_hdrout', 'ftesurf_object_motion'):
         programs[name] = (sources / f'{name}.glsl').read_text()
     # P2203/P2575: with vid_multisample the same passes read sample 0 of the scene depth directly.
     for name, define in (('ftesurf_taa', 'TAA_MSDEPTH'), ('ftesurf_speedblur', 'SPEEDBLUR_MSDEPTH')):
@@ -129,6 +169,7 @@ def main():
         raise ValueError('Expected a single scene sampler in ftesurf_nr_signal')
     programs['ftesurf_nr_signal'] = signal
     programs['ftesurf_nr_restore'] = signal.replace('!!samps scene=0\n', '!!samps scene=0 enhanced=1\n#define NR_RESTORE\n', 1)
+    programs['ftesurf_nr_change'] = signal.replace('!!samps scene=0\n', '!!samps scene=0 enhanced=1\n#define NR_CHANGE\n', 1)
     motion = (sources / 'ftesurf_camera_motion.glsl').read_text()
     depth_sampler = '!!samps depth=0 skydepth=1\n'
     if not motion.startswith(depth_sampler):
@@ -150,6 +191,8 @@ def main():
         packer = directory / 'makevulkanblob'
         run(*shlex.split(os.environ.get('CC', 'cc')), '-iquote', str(ROOT), '-DFTE_TLS=_Thread_local',
             'packer.c', '-o', str(packer), cwd=directory)
+        if args.builtin:
+            return refresh_builtins(args.builtin, directory, packer)
         entries = {name: compile_shader(name, text, directory, packer) for name, text in programs.items()}
     banner = '/* Generated by shaders/build-vmt-vulkan.py; do not edit. */\n'
     if args.only:

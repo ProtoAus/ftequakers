@@ -180,9 +180,9 @@ static unsigned int VMR_Pack(const msurface_t *surfs, int count, vec3_t *vertice
 		const msurface_t *s = surfs+i;
 		const mesh_t *m = s->mesh;
 		const shader_t *shader;
-		const char *args, *tint;
+		const char *args;
 		int base = -1, lm = -1, layer = -1;
-		float gloss = 0, r, g, b;
+		float gloss = 0;
 		if (!VMR_Opaque(s)) continue;
 		shader = s->sbatch->shader;
 		args = shader->prog && shader->prog->name ? shader->prog->name : "";
@@ -192,10 +192,7 @@ static unsigned int VMR_Pack(const msurface_t *surfs, int count, vec3_t *vertice
 			if (m->lmst_array[0]) lm = VMR_Slot(table,i,1);
 			if (!strncmp(args,"vmt/transition",14) && !strstr(args,"#NOBLEND")) layer = VMR_Slot(table,i,2);
 			if (shader->flags & SHADER_HASREFLECTCUBE)
-			{
-				tint = strstr(args,"#ENVTINT=");
-				gloss = tint && sscanf(tint,"#ENVTINT=%f,%f,%f",&r,&g,&b)==3 ? bound(0,max(r,max(g,b)),1) : 1;
-			}
+				gloss = Shader_ReflectStrength(shader);
 		}
 		for (j=0; j<=m->numindexes-3; j+=3)
 		{

@@ -321,6 +321,20 @@ varying vec2 lm1, lm2, lm3;
 		//displacement drew at 3/4 of the flat face beside it (surf_starvald's floor seam).
 		return lightmaps;
 	}
+#ifdef LDRLIGHT
+	//FTESurf Patch 2883 (Lex: surf_anubis "a bit dark compared to momentum mod"): a map with no HDR light, lit as Source
+	//lights it. The light is kept as half its 1/2.2 power in a byte, read back through the sRGB curve, scaled by 2^2.2
+	//and multiplied in linear light: about a tenth more light in the dark, none in the bright. k: the light's display scale.
+	vec3 ldr_lit(vec3 tex, vec3 lmv, vec3 k, float bump)
+	{
+		vec3 l = max(lmv, vec3(0.0)) / k, t = max(tex, vec3(0.0));
+		l = mix(l / 12.92, pow((l + 0.055) / 1.055, vec3(2.4)), step(0.04045, l));
+		l = min(0.5 * pow(l, vec3(1.0/2.2)), vec3(1.0));
+		l = mix(l / 12.92, pow((l + 0.055) / 1.055, vec3(2.4)), step(0.04045, l)) * (4.5947934 * bump);
+		l *= mix(t / 12.92, pow((t + 0.055) / 1.055, vec3(2.4)), step(0.04045, t));
+		return k * mix(l * 12.92, 1.055 * pow(l, vec3(1.0/2.4)) - 0.055, step(0.0031308, l));
+	}
+#endif
 
 #ifdef SNOWCOVER
 	//FTESurf Patch 2287: procedural floor snow (ENGINE_PATCHES.md). The same block is in lightmapped.glsl and
@@ -660,7 +674,16 @@ varying vec2 lm1, lm2, lm3;
 				diffuse_f.rgb *= mix(cvar_r_shadows_color, vec3(1.0), shlit);
 		}
 #endif
+#ifdef LDRLIGHT
+	#ifdef LIGHTSTYLED
+		vec3 ldrk = max(e_lmscale[0].rgb / shob, vec3(1e-4));
+	#else
+		vec3 ldrk = max(e_lmscale.rgb / shob, vec3(1e-4));
+	#endif
+		diffuse_f.rgb = ldr_lit(diffuse_f.rgb, lmv, ldrk, 1.0);
+#else
 		diffuse_f.rgb *= lmv;
+#endif
 
 /* CUBEMAPS ONLY */
 #ifdef REFLECTCUBEMASK

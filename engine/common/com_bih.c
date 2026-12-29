@@ -13,6 +13,31 @@ void BIH_ThreadState(void *state) { bih_ts = state ? state : &bih_main_ts; }
 #ifndef _WIN32
 #include <unistd.h>
 #endif
+#ifdef __linux__
+#include <sys/syscall.h>
+#include <sys/resource.h>
+#endif
+/*FTESurf Patch 2778: a dedicated server too, on the cores it may use (a lobby is moved between them as it runs). Its helpers
+  give way: the other lobbies' players are on the same cores.*/
+static int COM_ServerCores(void)
+{
+#ifdef __linux__
+	unsigned long mask[16];
+	int n = 0, i, len = syscall(SYS_sched_getaffinity, 0, sizeof(mask), mask);
+	for (i = 0; i < len/(int)sizeof(mask[0]); i++)
+		n += __builtin_popcountl(mask[i]);
+	return bound(1, n, PARALLEL_MAX);
+#else
+	return PARALLEL_MAX;
+#endif
+}
+static void COM_HelperThread(void)
+{
+#ifdef __linux__
+	if (isDedicated)
+		setpriority(PRIO_PROCESS, syscall(SYS_gettid), 5);
+#endif
+}
 typedef struct
 {
 	void (QDECL *func)(void *ctx, int worker, int idx);
@@ -34,6 +59,7 @@ static int COM_ParallelWorker(void *arg)
 	parallelfor_t *job = w->job;
 	bih_tstate_t ts = job->flags;
 	int i;
+	COM_HelperThread();
 	BIH_ThreadState(&ts);
 	parallel_inside = true;
 	while ((i = FTE_Atomic32_Inc(&job->next) - 1) < job->count)
@@ -54,7 +80,9 @@ static int COM_ParallelThreads(void)
 #endif
 		cores = bound(1, n, PARALLEL_MAX);
 	}
-	return (isDedicated || parallel_inside) ? 1 : cores;
+	if (parallel_inside)
+		return 1;
+	return isDedicated ? min(cores, COM_ServerCores()) : cores;
 }
 void QDECL COM_ParallelFor(void (QDECL *func)(void *ctx, int worker, int idx), void *ctx, int count)
 {
@@ -95,6 +123,7 @@ typedef struct
 static int COM_AsyncThread(void *arg)
 {
 	asyncjob_t *job = arg;
+	COM_HelperThread();
 	job->func(job->ctx);
 	return 0;
 }
@@ -213,6 +242,7 @@ struct bihtrace_s
 	vec3_t endpos;	//bounds.[min|max]
 	qboolean inphy;	//FTESurf Patch 1248: BIH_ClipBoxToBrush is clipping a .phy piece (set round the piece loop)
 	qboolean vbsp;	//The sweep's model was loaded by the Source BSP plugin.
+	qboolean solidends;	//FTESurf Patch 2754: nothing but startsolid matters once it is set
 	trace_t trace;
 };
 
@@ -1584,6 +1614,29 @@ static inline void BIH_WalkClip3(const struct bihtrace_s *tr, const struct bihbo
 	memcpy(out->min, &lo, sizeof(vec3_t));
 	memcpy(out->max, &hi, sizeof(vec3_t));
 }
+#elif defined(BIH_USEBIH) && defined(__aarch64__) && defined(__ARM_NEON) && !defined(__FAST_MATH__)
+//FTESurf Patch 2834: the same for the ARM servers. Compare and select, not fmin/fmax, which settle ties and unordered inputs otherwise.
+#include <arm_neon.h>
+#define BIH_SIMD_CLIP
+static inline float32x4_t BIH_WalkLoad3(const vec3_t v)
+{
+	return vcombine_f32(vld1_f32(v), vld1_dup_f32(v+2));
+}
+static inline void BIH_WalkStore3(vec3_t v, float32x4_t x)
+{
+	vst1_f32(v, vget_low_f32(x));
+	vst1q_lane_f32(v+2, x, 2);
+}
+static inline void BIH_WalkClip3(const struct bihtrace_s *tr, const struct bihbox_s *move, float nearfrac, float farfrac, struct bihbox_s *out)
+{
+	const float32x4_t start = BIH_WalkLoad3(tr->startpos), dir = BIH_WalkLoad3(tr->totalmove), expand = BIH_WalkLoad3(tr->expand);
+	const float32x4_t movemin = BIH_WalkLoad3(move->min), movemax = BIH_WalkLoad3(move->max);
+	const float32x4_t nearpt = vaddq_f32(start, vmulq_n_f32(dir, nearfrac)), farpt = vaddq_f32(start, vmulq_n_f32(dir, farfrac));	//two roundings
+	const uint32x4_t s = vcgtq_f32(nearpt, farpt);
+	const float32x4_t lo = vsubq_f32(vbslq_f32(s, farpt, nearpt), expand), hi = vaddq_f32(vbslq_f32(s, nearpt, farpt), expand);
+	BIH_WalkStore3(out->min, vbslq_f32(vcgtq_f32(movemin, lo), movemin, lo));
+	BIH_WalkStore3(out->max, vbslq_f32(vcltq_f32(movemax, hi), movemax, hi));
+}
 #endif
 #ifdef BIH_USEBIH
 static inline void BIH_WalkClip(const struct bihtrace_s *tr, const struct bihbox_s *move, float nearfrac, float farfrac, struct bihbox_s *out)
@@ -1605,9 +1658,114 @@ static inline void BIH_WalkClip(const struct bihtrace_s *tr, const struct bihbox
 }
 #endif
 
-static void BIH_RecursiveTrace (struct bihtrace_s *fte_restrict tr, const struct bihnode_s *fte_restrict node, const struct bihbox_s *fte_restrict movesubbounds, const struct bihbox_s *fte_restrict nodebox)
+#ifdef __GNUC__
+__attribute__((noinline))	//its trace_t and saved registers are not the walk's
+#endif
+static void BIH_TraceModel (struct bihtrace_s *fte_restrict tr, const struct bihnode_s *fte_restrict node)
+{	//a BIH_MODEL or BIH_MODELSCALED leaf (Patch 2150: on the model and transform BIH_LeafModel picks)
+	trace_t sub;
+	vec3_t start_l;
+	vec3_t end_l;
+	struct bihproberec_s probesave;	//Patch 317
+	unsigned int probeseq;
+
+	const struct bihtransform_s *ltr;
+	model_t *submod = BIH_LeafModel(&node->data, node->type, &ltr);
+#if defined(Q2BSPS) || defined(Q3BSPS)
+	q2cbrush_t *brushes;
+	unsigned int nb;
+#endif
+	if (!submod)
+		return;	//Patch 2150
+#if defined(Q2BSPS) || defined(Q3BSPS)
+	if (bih_phybrushes && (nb = BIH_PropBrushes(ltr, &brushes)))
+	{	//Patch 764: Source sweeps each convex piece of the hull, so the walls
+		//between pieces are inside the solid and no box outside it meets them.
+		const struct bihtransform_s *trn = ltr;
+		unsigned int i;
+		probeseq = bih_probe_seq;
+		tr->inphy = true;	//Patch 1248
+		for (i = 0; i < nb; i++)
+		{
+			q2cbrush_t *b = &brushes[i];
+			//the whole move, not movesubbounds: a hull may reach past the leaf's bounds
+			if ((b->contents & tr->hitcontents) && BIH_BoundsIntersect(b->absmins, b->absmaxs, tr->bounds.min, tr->bounds.max))
+				BIH_ClipBoxToBrush (tr, b);
+		}
+		tr->inphy = false;
+		if (bih_probe_seq != probeseq)
+		{
+			bih_probe_model = submod;
+			VectorCopy(trn->origin, bih_probe_modelorg);
+		}
+		return;
+	}
+#endif
+
+	if (submod->loadstate != MLS_LOADED && !Sys_IsMainThread())
+	{	//Patch 1467: a tas_rollout_batch worker may not load: its candidate is rerun on the main thread
+		pm_threadabort = true;
+		return;
+	}
+	if (submod->loadstate != MLS_LOADED)
+	{
+		static float throttle;
+		COM_AssertMainThread("BIH_RecursiveTrace embedded model reloading");
+		if (submod->loadstate == MLS_NOTLOADED)	//pull it back in if it was flushed.
+		Mod_LoadModel(submod, MLV_WARN);
+		while(submod->loadstate == MLS_LOADING)
+			COM_WorkerPartialSync(submod, &submod->loadstate, MLS_LOADING);
+		if (submod->loadstate != MLS_LOADED)
+		{
+			Con_ThrottlePrintf(&throttle, 1, "BIH: embedded model %s failed to load\n", submod->name);
+			return; //something bad happened...
+		}
+		Con_DPrintf("BIH: embedded model ^[%s\\modelviewer\\%s^] now loading\n", submod->name,submod->name);
+	}
+
+	VectorSubtract (tr->startpos, ltr->origin, start_l);
+	VectorSubtract (tr->endpos, ltr->origin, end_l);
+	BIH_ProbeSave(&probesave);	//Patch 317
+	probeseq = bih_probe_seq;
+	submod->funcs.NativeTrace(submod, 0, NULLFRAMESTATE, ltr->axis, start_l, end_l, tr->size.min, tr->size.max, tr->shape==shape_iscapsule, tr->hitcontents, &sub);
+
+	if (sub.truefraction < tr->trace.truefraction)
+	{
+		tr->trace.truefraction = sub.truefraction;
+		tr->trace.fraction = sub.fraction;
+		tr->trace.plane.dist = sub.plane.dist;
+		VectorCopy(sub.plane.normal, tr->trace.plane.normal);
+		tr->trace.surface = sub.surface;
+		tr->trace.contents = sub.contents;
+		tr->trace.startsolid |= sub.startsolid;
+		tr->trace.allsolid = sub.allsolid;
+		VectorAdd (sub.endpos, ltr->origin, tr->trace.endpos);
+
+		/*Patch 317: the submodel WON, so its record is the live one --
+		  but it is in model space.  If the seq did not move, the
+		  submodel won through a path that taps nothing (terrain, or a
+		  leaf type with no hook): say so rather than promoting whatever
+		  was in there from some earlier trace. */
+		if (bih_probe_seq == probeseq)
+		{
+			bih_probe_kind = 0;
+			bih_probe_plane = -1;
+			bih_probe_model = submod;
+			VectorCopy(ltr->origin, bih_probe_modelorg);
+		}
+		else
+			BIH_ProbeToWorld(submod, ltr);
+	}
+	else
+	{
+		tr->trace.startsolid |= sub.startsolid;
+		tr->trace.allsolid &= sub.allsolid;
+		BIH_ProbeRestore(&probesave);	//Patch 317: it lost; do not let it overwrite the winner
+	}
+}
+//false: not a leaf
+static inline qboolean BIH_TraceLeaf (struct bihtrace_s *fte_restrict tr, const struct bihnode_s *fte_restrict node, const struct bihbox_s *movesubbounds)
 {
-	//if the tree were 1d, we wouldn't need to be so careful with the bounds, but if the trace is long then we want to avoid hitting all surfaces within that entire-map-encompassing move aabb
 	switch(node->type)
 	{	//leaf
 #if defined(Q2BSPS) || defined(Q3BSPS)
@@ -1619,7 +1777,7 @@ static void BIH_RecursiveTrace (struct bihtrace_s *fte_restrict tr, const struct
 			if (BIH_BoundsIntersect(b->absmins, b->absmaxs, movesubbounds->min, movesubbounds->max))
 				BIH_ClipBoxToBrush (tr, b);
 		}
-		return;
+		return true;
 #endif
 #ifdef Q3BSPS
 	case BIH_PATCHBRUSH:
@@ -1629,7 +1787,7 @@ static void BIH_RecursiveTrace (struct bihtrace_s *fte_restrict tr, const struct
 			if (BIH_BoundsIntersect(b->absmins, b->absmaxs, movesubbounds->min, movesubbounds->max))
 				BIH_ClipBoxToPatch (tr, b);
 		}
-		return;
+		return true;
 	case BIH_TRISOUP:
 		/*if (node->data.contents & tr->hitcontents)
 		{
@@ -1637,12 +1795,12 @@ static void BIH_RecursiveTrace (struct bihtrace_s *fte_restrict tr, const struct
 			if (BIH_BoundsIntersect(cmesh->absmins, cmesh->absmaxs, movesubbounds->min, movesubbounds->max))
 				Mod_Trace_Trisoup_(cmesh->xyz_array, cmesh->indicies, cmesh->numincidies, trace_start, trace_end, trace_mins, trace_maxs, &trace_trace, &cmesh->surface->c);
 		}*/
-		return;
+		return true;
 #endif
 	case BIH_TRIANGLE:
 		if (node->data.contents & tr->hitcontents)
 			BIH_ClipToTriangle(tr, &node->data);
-		return;
+		return true;
 	case BIH_TRIANGLE_REWOUND:	//FTESurf Patch 1630
 		if (node->data.contents & tr->hitcontents)
 		{
@@ -1652,496 +1810,278 @@ static void BIH_RecursiveTrace (struct bihtrace_s *fte_restrict tr, const struct
 				BIH_RenderWinding(&d, rw);
 			BIH_ClipToTriangle(tr, &d);
 		}
-		return;
-	case BIH_MODELSCALED:	//Patch 2150: as BIH_MODEL, on the model and transform BIH_LeafModel picks
+		return true;
+	case BIH_MODELSCALED:
 	case BIH_MODEL:
-		{
-			trace_t sub;
-			vec3_t start_l;
-			vec3_t end_l;
-			struct bihproberec_s probesave;	//Patch 317
-			unsigned int probeseq;
-
-			const struct bihtransform_s *ltr;
-			model_t *submod = BIH_LeafModel(&node->data, node->type, &ltr);
-#if defined(Q2BSPS) || defined(Q3BSPS)
-			q2cbrush_t *brushes;
-			unsigned int nb;
-#endif
-			if (!submod)
-				return;	//Patch 2150
-#if defined(Q2BSPS) || defined(Q3BSPS)
-			if (bih_phybrushes && (nb = BIH_PropBrushes(ltr, &brushes)))
-			{	//Patch 764: Source sweeps each convex piece of the hull, so the walls
-				//between pieces are inside the solid and no box outside it meets them.
-				const struct bihtransform_s *trn = ltr;
-				unsigned int i;
-				probeseq = bih_probe_seq;
-				tr->inphy = true;	//Patch 1248
-				for (i = 0; i < nb; i++)
-				{
-					q2cbrush_t *b = &brushes[i];
-					//the whole move, not movesubbounds: a hull may reach past the leaf's bounds
-					if ((b->contents & tr->hitcontents) && BIH_BoundsIntersect(b->absmins, b->absmaxs, tr->bounds.min, tr->bounds.max))
-						BIH_ClipBoxToBrush (tr, b);
-				}
-				tr->inphy = false;
-				if (bih_probe_seq != probeseq)
-				{
-					bih_probe_model = submod;
-					VectorCopy(trn->origin, bih_probe_modelorg);
-				}
-				return;
-			}
-#endif
-
-			if (submod->loadstate != MLS_LOADED && !Sys_IsMainThread())
-			{	//Patch 1467: a tas_rollout_batch worker may not load: its candidate is rerun on the main thread
-				pm_threadabort = true;
-				return;
-			}
-			if (submod->loadstate != MLS_LOADED)
-			{
-				static float throttle;
-				COM_AssertMainThread("BIH_RecursiveTrace embedded model reloading");
-				if (submod->loadstate == MLS_NOTLOADED)	//pull it back in if it was flushed.
-				Mod_LoadModel(submod, MLV_WARN);
-				while(submod->loadstate == MLS_LOADING)
-					COM_WorkerPartialSync(submod, &submod->loadstate, MLS_LOADING);
-				if (submod->loadstate != MLS_LOADED)
-				{
-					Con_ThrottlePrintf(&throttle, 1, "BIH: embedded model %s failed to load\n", submod->name);
-					return; //something bad happened...
-				}
-				Con_DPrintf("BIH: embedded model ^[%s\\modelviewer\\%s^] now loading\n", submod->name,submod->name);
-			}
-
-			VectorSubtract (tr->startpos, ltr->origin, start_l);
-			VectorSubtract (tr->endpos, ltr->origin, end_l);
-			BIH_ProbeSave(&probesave);	//Patch 317
-			probeseq = bih_probe_seq;
-			submod->funcs.NativeTrace(submod, 0, NULLFRAMESTATE, ltr->axis, start_l, end_l, tr->size.min, tr->size.max, tr->shape==shape_iscapsule, tr->hitcontents, &sub);
-
-			if (sub.truefraction < tr->trace.truefraction)
-			{
-				tr->trace.truefraction = sub.truefraction;
-				tr->trace.fraction = sub.fraction;
-				tr->trace.plane.dist = sub.plane.dist;
-				VectorCopy(sub.plane.normal, tr->trace.plane.normal);
-				tr->trace.surface = sub.surface;
-				tr->trace.contents = sub.contents;
-				tr->trace.startsolid |= sub.startsolid;
-				tr->trace.allsolid = sub.allsolid;
-				VectorAdd (sub.endpos, ltr->origin, tr->trace.endpos);
-
-				/*Patch 317: the submodel WON, so its record is the live one --
-				  but it is in model space.  If the seq did not move, the
-				  submodel won through a path that taps nothing (terrain, or a
-				  leaf type with no hook): say so rather than promoting whatever
-				  was in there from some earlier trace. */
-				if (bih_probe_seq == probeseq)
-				{
-					bih_probe_kind = 0;
-					bih_probe_plane = -1;
-					bih_probe_model = submod;
-					VectorCopy(ltr->origin, bih_probe_modelorg);
-				}
-				else
-					BIH_ProbeToWorld(submod, ltr);
-			}
-			else
-			{
-				tr->trace.startsolid |= sub.startsolid;
-				tr->trace.allsolid &= sub.allsolid;
-				BIH_ProbeRestore(&probesave);	//Patch 317: it lost; do not let it overwrite the winner
-			}
-		}
-		return;
-	case BIH_GROUP:
-		{
-			int i;
-			for (i = 0; i < node->group.numchildren; i++)
-				BIH_RecursiveTrace(tr, node+node->group.firstchild+i, movesubbounds, nodebox);
-		}
-		return;
-#ifdef BIH_USEBIH
-	case BIH_X:
-	case BIH_Y:
-	case BIH_Z:
-		{
-			struct bihbox_s bounds;
-			struct bihbox_s newbounds;
-			float distnear, distfar, nearfrac, farfrac, min, max;
-			unsigned int axis = node->type-BIH_X, child;
-			if (tr->totalmove[axis])
-			{
-				// Both children inherit the same bounds on the other two axes. On a
-				// moving axis, a miss on either inherited axis rejects both children.
-				// Keep <= and >= to match the original inclusive overlap test.
-				const unsigned int a1 = axis == 0 ? 1 : 0;
-				const unsigned int a2 = axis == 2 ? 1 : 2;
-				if (!(movesubbounds->min[a1] <= nodebox->max[a1] && movesubbounds->max[a1] >= nodebox->min[a1] &&
-					  movesubbounds->min[a2] <= nodebox->max[a2] && movesubbounds->max[a2] >= nodebox->min[a2]))
-					return;
-			}
-
-			if (!tr->totalmove[axis])
-			{	//doesn't move with respect to this axis. don't allow infinities.
-				for (child = 0; child < 2; child++)
-				{	//only recurse if we are actually within the child
-					min = node->bihnode.cmin[child] - tr->expand[axis];
-					max = node->bihnode.cmax[child] + tr->expand[axis];
-					if (min <= tr->startpos[axis] && tr->startpos[axis] <= max)
-					{
-						bounds = *nodebox;
-						bounds.min[axis] = min;
-						bounds.max[axis] = max;
-						BIH_RecursiveTrace(tr, node+node->bihnode.firstchild+child, movesubbounds, &bounds);
-					}
-				}
-			}
-			else if (tr->negativedir[axis])
-			{	//trace goes from right to left so favour the right.
-				bounds = *nodebox;
-				for (child = 2; child-- > 0;)
-				{
-					bounds.min[axis] = node->bihnode.cmin[child] - tr->expand[axis];
-					bounds.max[axis] = node->bihnode.cmax[child] + tr->expand[axis];	//expand the bounds according to the player's size
-
-					if (!(movesubbounds->min[axis] <= bounds.max[axis] && movesubbounds->max[axis] >= bounds.min[axis]))
-						continue;
-
-					distnear = bounds.max[axis] - tr->startpos[axis];
-					nearfrac = distnear/tr->totalmove[axis];
-					if (nearfrac <= tr->trace.truefraction)
-					{
-						distfar = bounds.min[axis] - tr->startpos[axis];
-						farfrac = distfar/tr->totalmove[axis];
-						BIH_WalkClip(tr, movesubbounds, nearfrac, farfrac, &newbounds);
-						BIH_RecursiveTrace(tr, node+node->bihnode.firstchild+child, &newbounds, &bounds);
-					}
-				}
-			}
-			else
-			{	//trace goes from left to right
-				bounds = *nodebox;
-				for (child = 0; child < 2; child++)
-				{
-					bounds.min[axis] = node->bihnode.cmin[child] - tr->expand[axis];
-					bounds.max[axis] = node->bihnode.cmax[child] + tr->expand[axis];	//expand the bounds according to the player's size
-
-					if (!(movesubbounds->min[axis] <= bounds.max[axis] && movesubbounds->max[axis] >= bounds.min[axis]))
-						continue;
-
-					distnear = bounds.min[axis] - tr->startpos[axis];
-					nearfrac = distnear/tr->totalmove[axis];
-					if (nearfrac <= tr->trace.truefraction)
-					{
-						distfar = bounds.max[axis] - tr->startpos[axis];
-						farfrac = distfar/tr->totalmove[axis];
-						BIH_WalkClip(tr, movesubbounds, nearfrac, farfrac, &newbounds);
-						BIH_RecursiveTrace(tr, node+node->bihnode.firstchild+child, &newbounds, &bounds);
-					}
-				}
-			}
-		}
-		return;
-#endif
-#ifdef BIH_USEBVH
-	case BVH_X:
-	case BVH_Y:
-	case BVH_Z:
-		{
-			struct bihbox_s bounds;
-			struct bihbox_s newbounds;
-			float distnear, distfar, nearfrac, farfrac, min, max;
-			unsigned int axis = node->type-BVH_X, child, a, s;
-			vec3_t points[2];
-
-			if (!tr->totalmove[axis])
-			{	//doesn't move with respect to this axis. don't allow infinities.
-				for (child = 0; child < 2; child++)
-				{	//only recurse if we are actually within the child
-					if (child == 0)
-					{
-						min = node->bvhnode.min[axis] - tr->expand[axis];
-						max = node->bvhnode.cmax + tr->expand[axis];
-					}
-					else
-					{
-						min = node->bvhnode.cmin - tr->expand[axis];
-						max = node->bvhnode.max[axis] + tr->expand[axis];
-					}
-					if (min <= tr->startpos[axis] && tr->startpos[axis] <= max)
-					{
-						VectorCopy(node->bvhnode.min, bounds.min);
-						VectorCopy(node->bvhnode.max, bounds.max);
-						bounds.min[axis] = min;
-						bounds.max[axis] = max;
-						CM_RecursiveBIHTrace(tr, node+node->bvhnode.firstchild+child, movesubbounds, &bounds);
-					}
-				}
-			}
-			else if (tr->negativedir[axis])
-			{	//trace goes from right to left so favour the right.
-				VectorCopy(node->bvhnode.min, bounds.min);
-				VectorCopy(node->bvhnode.max, bounds.max);
-				for (child = 2; child-- > 0;)
-				{
-					if (child == 0)
-					{
-						bounds.min[axis] = node->bvhnode.min[axis] - tr->expand[axis];
-						bounds.max[axis] = node->bvhnode.cmax + tr->expand[axis];	//expand the bounds according to the player's size
-					}
-					else
-					{
-						bounds.min[axis] = node->bvhnode.cmin - tr->expand[axis];
-						bounds.max[axis] = node->bvhnode.max[axis] + tr->expand[axis];	//expand the bounds according to the player's size
-					}
-
-					if (!BIH_BoundsIntersect(movesubbounds->min, movesubbounds->max, bounds.min, bounds.max))
-						continue;
-//					if (movesubbounds->max[axis] < bounds.min[axis])
-//						continue;	//(clipped) move bounds is outside this child
-//					if (bounds.max[axis] < movesubbounds->min[axis])
-//						continue;	//(clipped) move bounds is outside this child
-
-					distnear = bounds.max[axis] - tr->startpos[axis];
-					nearfrac = (distnear+DIST_EPSILON)/tr->totalmove[axis];
-					if (nearfrac <= trace_truefraction)
-					{
-						VectorMA(tr->startpos, nearfrac, tr->totalmove, points[0]);	//clip the new movebounds (this is more to clip the other axis too)
-						distfar = bounds.min[axis] - tr->startpos[axis];
-						farfrac = (distfar-DIST_EPSILON)/tr->totalmove[axis];
-						VectorMA(tr->startpos, farfrac, tr->totalmove, points[1]);	//clip the new movebounds (this is more to clip the other axis too)
-
-						for (a = 0; a < 3; a++)
-						{
-							s = points[0][a] > points[1][a];
-							newbounds.min[a] = max(movesubbounds->min[a], points[s][a] - tr->expand[a]);
-							newbounds.max[a] = min(movesubbounds->max[a], points[!s][a] + tr->expand[a]);
-						}
-						CM_RecursiveBIHTrace(tr, node+node->bvhnode.firstchild+child, &newbounds, &bounds);
-					}
-				}
-			}
-			else
-			{	//trace goes from left to right
-				VectorCopy(node->bvhnode.min, bounds.min);
-				VectorCopy(node->bvhnode.max, bounds.max);
-				for (child = 0; child < 2; child++)
-				{
-					if (child == 0)
-					{
-						bounds.min[axis] = node->bvhnode.min[axis] - tr->expand[axis];
-						bounds.max[axis] = node->bvhnode.cmax + tr->expand[axis];	//expand the bounds according to the player's size
-					}
-					else
-					{
-						bounds.min[axis] = node->bvhnode.cmin - tr->expand[axis];
-						bounds.max[axis] = node->bvhnode.max[axis] + tr->expand[axis];	//expand the bounds according to the player's size
-					}
-
-					if (!BIH_BoundsIntersect(movesubbounds->min, movesubbounds->max, bounds.min, bounds.max))
-						continue;
-//					if (movesubbounds->max[axis] < bounds.min[axis])
-//						continue;	//(clipped) move bounds is outside this child
-//					if (bounds.max[axis] < movesubbounds->min[axis])
-//						continue;	//(clipped) move bounds is outside this child
-
-					distnear = bounds.min[axis] - tr->startpos[axis];
-					nearfrac = (distnear-DIST_EPSILON)/tr->totalmove[axis];
-					if (nearfrac <= trace_truefraction)
-					{
-						VectorMA(tr->startpos, nearfrac, tr->totalmove, points[0]);	//clip the new movebounds (this is more to clip the other axis too)
-						distfar = bounds.max[axis] - tr->startpos[axis];
-						farfrac = (distfar+DIST_EPSILON)/tr->totalmove[axis];
-						VectorMA(tr->startpos, farfrac, tr->totalmove, points[1]);	//clip the new movebounds (this is more to clip the other axis too)
-
-						for (a = 0; a < 3; a++)
-						{
-							s = points[0][a] > points[1][a];
-							newbounds.min[a] = max(movesubbounds->min[a], points[s][a] - tr->expand[a]);
-							newbounds.max[a] = min(movesubbounds->max[a], points[!s][a] + tr->expand[a]);
-						}
-						CM_RecursiveBIHTrace(tr, node+node->bvhnode.firstchild+child, &newbounds, &bounds);
-					}
-				}
-			}
-		}
-		return;
-#endif
+		BIH_TraceModel(tr, node);
+		return true;
+	default:
+		return false;
 	}
-	FTE_UNREACHABLE;
+}
+
+/*FTESurf Patch 2834: the same tests and arithmetic in the same order, but a step to a node's only or last child goes round
+the loop. It was a call for every node, each saving ten registers and copying the bounds, in the longest function here.*/
+static void BIH_RecursiveTrace (struct bihtrace_s *fte_restrict tr, const struct bihnode_s *fte_restrict node, const struct bihbox_s *movesubbounds, const struct bihbox_s *nodebox)
+{
+	//if the tree were 1d, we wouldn't need to be so careful with the bounds, but if the trace is long then we want to avoid hitting all surfaces within that entire-map-encompassing move aabb
+	struct bihbox_s move, bounds;	//this node's
+	struct bihbox_s childmove, childbounds;
+	float min[2], max[2], nearfrac, farfrac;
+	unsigned int axis, child, i;
+	int n;
+	if (tr->solidends && tr->trace.startsolid)
+		return;	//FTESurf Patch 2754: no leaf takes startsolid back
+	if (BIH_TraceLeaf(tr, node, movesubbounds))
+		return;
+	move = *movesubbounds;
+	bounds = *nodebox;
+	for (;;)
+	{
+		if (node->type == BIH_GROUP)
+		{
+			n = node->group.numchildren;
+			node += node->group.firstchild;
+			for (; n > 1; n--, node++)
+				BIH_RecursiveTrace(tr, node, &move, &bounds);
+			if (n <= 0)
+				return;
+			goto next;
+		}
+#ifdef BIH_USEBIH
+		axis = node->type-BIH_X;
+		for (child = 0; child < 2; child++)
+		{	//expand the bounds according to the player's size
+			min[child] = node->bihnode.cmin[child] - tr->expand[axis];
+			max[child] = node->bihnode.cmax[child] + tr->expand[axis];
+		}
+		if (!tr->totalmove[axis])
+		{	//doesn't move with respect to this axis. don't allow infinities.
+			//only recurse if we are actually within the child
+			const qboolean second = min[1] <= tr->startpos[axis] && tr->startpos[axis] <= max[1];
+			node += node->bihnode.firstchild;
+			child = 0;
+			if (min[0] <= tr->startpos[axis] && tr->startpos[axis] <= max[0])
+			{
+				if (second)
+				{
+					childbounds = bounds;
+					childbounds.min[axis] = min[0];
+					childbounds.max[axis] = max[0];
+					BIH_RecursiveTrace(tr, node, &move, &childbounds);
+					child = 1;
+				}
+			}
+			else if (second)
+				child = 1;
+			else
+				return;
+			node += child;
+			bounds.min[axis] = min[child];
+			bounds.max[axis] = max[child];
+			goto next;
+		}
+		else
+		{
+			// Both children inherit the same bounds on the other two axes. On a
+			// moving axis, a miss on either inherited axis rejects both children.
+			// Keep <= and >= to match the original inclusive overlap test.
+			const unsigned int a1 = axis == 0 ? 1 : 0;
+			const unsigned int a2 = axis == 2 ? 1 : 2;
+			const qboolean neg = tr->negativedir[axis];	//trace goes from right to left so favour the right.
+			if (!(move.min[a1] <= bounds.max[a1] && move.max[a1] >= bounds.min[a1] &&
+				  move.min[a2] <= bounds.max[a2] && move.max[a2] >= bounds.min[a2]))
+				return;
+			node += node->bihnode.firstchild;
+			for (i = 0; i < 2; i++)
+			{
+				child = neg ? 1-i : i;
+				if (!(move.min[axis] <= max[child] && move.max[axis] >= min[child]))
+					continue;
+				nearfrac = ((neg ? max[child] : min[child]) - tr->startpos[axis])/tr->totalmove[axis];
+				if (!(nearfrac <= tr->trace.truefraction))
+					continue;
+				if (node[child].type == BIH_TRIANGLE)
+				{	//asks nothing of the bounds
+					if (!(tr->solidends && tr->trace.startsolid) && (node[child].data.contents & tr->hitcontents))
+						BIH_ClipToTriangle(tr, &node[child].data);
+					continue;
+				}
+				farfrac = ((neg ? min[child] : max[child]) - tr->startpos[axis])/tr->totalmove[axis];
+				if (i)
+				{
+					node += child;
+					BIH_WalkClip(tr, &move, nearfrac, farfrac, &move);
+					bounds.min[axis] = min[child];
+					bounds.max[axis] = max[child];
+					goto next;
+				}
+				BIH_WalkClip(tr, &move, nearfrac, farfrac, &childmove);
+				childbounds = bounds;
+				childbounds.min[axis] = min[child];
+				childbounds.max[axis] = max[child];
+				BIH_RecursiveTrace(tr, node+child, &childmove, &childbounds);
+			}
+			return;
+		}
+#endif
+next:
+		if (tr->solidends && tr->trace.startsolid)
+			return;
+		if (BIH_TraceLeaf(tr, node, &move))
+			return;
+	}
 }
 
 //tracebox-with-no-movement, can be a little faster.
-static void BIH_RecursiveTest (struct bihtrace_s *fte_restrict tr, const struct bihnode_s *fte_restrict node)
-{
-	//with BIH, its possible for a large child node to have a box larger than its sibling.
-	switch(node->type)
-	{
+#ifdef __GNUC__
+__attribute__((noinline))
+#endif
+static void BIH_TestModel (struct bihtrace_s *fte_restrict tr, const struct bihnode_s *fte_restrict node)
+{	//lame...
+	trace_t sub;
+	vec3_t start_l;
+	vec3_t end_l;
+	const struct bihtransform_s *ltr;
+	model_t *submod = BIH_LeafModel(&node->data, node->type, &ltr);
 #if defined(Q2BSPS) || defined(Q3BSPS)
-	case BIH_BRUSH:
-	case BIH_BRUSHPAIR:	//Patch 1748
-		if (node->data.contents & tr->hitcontents)
+	q2cbrush_t *brushes;
+	unsigned int nb;
+#endif
+	if (!submod)
+		return;	//Patch 2150
+#if defined(Q2BSPS) || defined(Q3BSPS)
+	if (bih_phybrushes && (nb = BIH_PropBrushes(ltr, &brushes)))
+	{	//Patch 764: must agree with BIH_RecursiveTrace about what is solid
+		unsigned int i;
+		for (i = 0; i < nb && !tr->trace.allsolid; i++)
 		{
-			q2cbrush_t *b = BIH_LEAFBRUSH(node);
-//			if (BIH_BoundsIntersect(tr->bounds.min, tr->bounds.max, b->absmins, b->absmaxs))
+			q2cbrush_t *b = &brushes[i];
+			if (b->contents & tr->hitcontents)
 				BIH_TestBoxInBrush (tr, b);
 		}
 		return;
+	}
+#endif
+
+	if (!submod || submod->loadstate != MLS_LOADED || !submod->funcs.NativeTrace)
+		return;	//nettest: a flushed/non-collidable static prop (model not loaded / no NativeTrace fn) — skip it instead of calling a NULL fn pointer. The sibling BIH_RecursiveTrace already guards loadstate; this Test variant didn't.
+	VectorSubtract (tr->startpos, ltr->origin, start_l);
+	VectorSubtract (tr->endpos, ltr->origin, end_l);
+	submod->funcs.NativeTrace(submod, 0, NULLFRAMESTATE, ltr->axis, start_l, end_l, tr->size.min, tr->size.max, tr->shape==shape_iscapsule, tr->hitcontents, &sub);
+
+	if (sub.truefraction < tr->trace.truefraction)
+	{
+		tr->trace.truefraction = sub.truefraction;
+		tr->trace.fraction = sub.fraction;
+		tr->trace.plane.dist = sub.plane.dist;
+		VectorCopy(sub.plane.normal, tr->trace.plane.normal);
+		tr->trace.surface = sub.surface;
+		tr->trace.contents = sub.contents;
+		tr->trace.startsolid |= sub.startsolid;
+		tr->trace.allsolid = sub.allsolid;
+		VectorAdd (sub.endpos, ltr->origin, tr->trace.endpos);
+	}
+	else
+	{
+		tr->trace.startsolid |= sub.startsolid;
+		tr->trace.allsolid &= sub.allsolid;
+	}
+}
+static void BIH_RecursiveTest (struct bihtrace_s *fte_restrict tr, const struct bihnode_s *fte_restrict node)
+{	//FTESurf Patch 2834: the only or last child goes round the loop, as in BIH_RecursiveTrace
+	//with BIH, its possible for a large child node to have a box larger than its sibling.
+	int n;
+	for (;;)
+	{
+		switch(node->type)
+		{
+#if defined(Q2BSPS) || defined(Q3BSPS)
+		case BIH_BRUSH:
+		case BIH_BRUSHPAIR:	//Patch 1748
+			if (node->data.contents & tr->hitcontents)
+			{
+				q2cbrush_t *b = BIH_LEAFBRUSH(node);
+//				if (BIH_BoundsIntersect(tr->bounds.min, tr->bounds.max, b->absmins, b->absmaxs))
+					BIH_TestBoxInBrush (tr, b);
+			}
+			return;
 #endif
 #ifdef Q3BSPS
-	case BIH_PATCHBRUSH:
-		if (node->data.contents & tr->hitcontents)
-		{
-			q2cbrush_t *b = node->data.patchbrush;
-//			if (BIH_BoundsIntersect(tr->bounds.min, tr->bounds.max, b->absmins, b->absmaxs))
-				BIH_TestBoxInPatch (tr, b);
-		}
-		return;
-	case BIH_TRISOUP:
-		/*if (node->data.contents & tr->hitcontents)
-//			if (BIH_BoundsIntersect(cmesh->absmins, cmesh->absmaxs, tr->bounds.min, tr->bounds.max))
+		case BIH_PATCHBRUSH:
+			if (node->data.contents & tr->hitcontents)
 			{
-				q3cmesh_t *cmesh = node->data.cmesh;
-				Mod_Trace_Trisoup_(cmesh->xyz_array, cmesh->indicies, cmesh->numincidies, trace_start, trace_end, trace_mins, trace_maxs, &trace_trace, &cmesh->surface->c);
-			}*/
-		return;
-#endif
-	case BIH_TRIANGLE:
-		if (node->data.contents & tr->hitcontents)
-			BIH_TestToTriangle(tr, &node->data);
-		return;
-	case BIH_TRIANGLE_REWOUND:	//FTESurf Patch 1630
-		if (node->data.contents & tr->hitcontents)
-		{
-			struct bihdata_s d = node->data;
-			index_t rw[3];
-			if (!bih_oldwind)
-				BIH_RenderWinding(&d, rw);
-			BIH_TestToTriangle(tr, &d);
-		}
-		return;
-	case BIH_MODELSCALED:	//Patch 2150
-	case BIH_MODEL:
-		{	//lame...
-			trace_t sub;
-			vec3_t start_l;
-			vec3_t end_l;
-			const struct bihtransform_s *ltr;
-			model_t *submod = BIH_LeafModel(&node->data, node->type, &ltr);
-#if defined(Q2BSPS) || defined(Q3BSPS)
-			q2cbrush_t *brushes;
-			unsigned int nb;
-#endif
-			if (!submod)
-				return;	//Patch 2150
-#if defined(Q2BSPS) || defined(Q3BSPS)
-			if (bih_phybrushes && (nb = BIH_PropBrushes(ltr, &brushes)))
-			{	//Patch 764: must agree with BIH_RecursiveTrace about what is solid
-				unsigned int i;
-				for (i = 0; i < nb && !tr->trace.allsolid; i++)
+				q2cbrush_t *b = node->data.patchbrush;
+//				if (BIH_BoundsIntersect(tr->bounds.min, tr->bounds.max, b->absmins, b->absmaxs))
+					BIH_TestBoxInPatch (tr, b);
+			}
+			return;
+		case BIH_TRISOUP:
+			/*if (node->data.contents & tr->hitcontents)
+//				if (BIH_BoundsIntersect(cmesh->absmins, cmesh->absmaxs, tr->bounds.min, tr->bounds.max))
 				{
-					q2cbrush_t *b = &brushes[i];
-					if (b->contents & tr->hitcontents)
-						BIH_TestBoxInBrush (tr, b);
-				}
+					q3cmesh_t *cmesh = node->data.cmesh;
+					Mod_Trace_Trisoup_(cmesh->xyz_array, cmesh->indicies, cmesh->numincidies, trace_start, trace_end, trace_mins, trace_maxs, &trace_trace, &cmesh->surface->c);
+				}*/
+			return;
+#endif
+		case BIH_TRIANGLE:
+			if (node->data.contents & tr->hitcontents)
+				BIH_TestToTriangle(tr, &node->data);
+			return;
+		case BIH_TRIANGLE_REWOUND:	//FTESurf Patch 1630
+			if (node->data.contents & tr->hitcontents)
+			{
+				struct bihdata_s d = node->data;
+				index_t rw[3];
+				if (!bih_oldwind)
+					BIH_RenderWinding(&d, rw);
+				BIH_TestToTriangle(tr, &d);
+			}
+			return;
+		case BIH_MODELSCALED:	//Patch 2150
+		case BIH_MODEL:
+			BIH_TestModel(tr, node);
+			return;
+		case BIH_GROUP:
+			n = node->group.numchildren;
+			node += node->group.firstchild;
+			for (; n > 1; n--, node++)
+			{
+				BIH_RecursiveTest(tr, node);
+				if (tr->trace.allsolid)
+					return;
+			}
+			if (n <= 0)
 				return;
-			}
-#endif
-
-			if (!submod || submod->loadstate != MLS_LOADED || !submod->funcs.NativeTrace)
-				return;	//nettest: a flushed/non-collidable static prop (model not loaded / no NativeTrace fn) — skip it instead of calling a NULL fn pointer. The sibling BIH_RecursiveTrace already guards loadstate; this Test variant didn't.
-			VectorSubtract (tr->startpos, ltr->origin, start_l);
-			VectorSubtract (tr->endpos, ltr->origin, end_l);
-			submod->funcs.NativeTrace(submod, 0, NULLFRAMESTATE, ltr->axis, start_l, end_l, tr->size.min, tr->size.max, tr->shape==shape_iscapsule, tr->hitcontents, &sub);
-
-			if (sub.truefraction < tr->trace.truefraction)
-			{
-				tr->trace.truefraction = sub.truefraction;
-				tr->trace.fraction = sub.fraction;
-				tr->trace.plane.dist = sub.plane.dist;
-				VectorCopy(sub.plane.normal, tr->trace.plane.normal);
-				tr->trace.surface = sub.surface;
-				tr->trace.contents = sub.contents;
-				tr->trace.startsolid |= sub.startsolid;
-				tr->trace.allsolid = sub.allsolid;
-				VectorAdd (sub.endpos, ltr->origin, tr->trace.endpos);
-			}
-			else
-			{
-				tr->trace.startsolid |= sub.startsolid;
-				tr->trace.allsolid &= sub.allsolid;
-			}
-		}
-		return;
-	case BIH_GROUP:
-		{
-			int i;
-			for (i = 0; i < node->group.numchildren; i++)
-			{
-				BIH_RecursiveTest(tr, node+node->group.firstchild+i);
-				if (tr->trace.allsolid)
-					break;
-			}
-		}
-		return;
+			continue;
 #ifdef BIH_USEBIH
-	case BIH_X:
-	case BIH_Y:
-	case BIH_Z:
-		{	//node (x y or z)
-			float min; float max;
-			int axis = node->type - BIH_X;
-			min = node->bihnode.cmin[0] - tr->expand[axis];
-			max = node->bihnode.cmax[0] + tr->expand[axis];	//expand the bounds according to the player's size
-
-			//the point can potentially be within both children, or neither.
-			//it doesn't really matter which order we walk the tree, just be sure to do it efficiently.
-			if (min <= tr->startpos[axis] && tr->startpos[axis] <= max)
-			{
-				BIH_RecursiveTest(tr, node+node->bihnode.firstchild+0);
-				if (tr->trace.allsolid)
+		case BIH_X:
+		case BIH_Y:
+		case BIH_Z:
+			{	//node (x y or z)
+				const int axis = node->type - BIH_X;
+				const float at = tr->startpos[axis], expand = tr->expand[axis];	//expand the bounds according to the player's size
+				//the point can potentially be within both children, or neither.
+				//it doesn't really matter which order we walk the tree, just be sure to do it efficiently.
+				const qboolean first = node->bihnode.cmin[0] - expand <= at && at <= node->bihnode.cmax[0] + expand;
+				const qboolean second = node->bihnode.cmin[1] - expand <= at && at <= node->bihnode.cmax[1] + expand;
+				node += node->bihnode.firstchild;
+				if (first && second)
+				{
+					BIH_RecursiveTest(tr, node);
+					if (tr->trace.allsolid)
+						return;
+				}
+				else if (!first && !second)
 					return;
+				if (second)
+					node++;
 			}
-
-			min = node->bihnode.cmin[1] - tr->expand[axis];
-			max = node->bihnode.cmax[1] + tr->expand[axis];
-			if (min <= tr->startpos[axis] && tr->startpos[axis] <= max)
-				BIH_RecursiveTest(tr, node+node->bihnode.firstchild+1);
-		}
-		return;
+			continue;
 #endif
-#ifdef BIH_USEBVH
-	case BVH_X:
-	case BVH_Y:
-	case BVH_Z:
-		{	//node (x y or z)
-			float min; float max;
-			int axis = node->type - BVH_X;
-			min = node->bvhnode.min[axis] - tr->expand[axis];
-			max = node->bvhnode.cmax + tr->expand[axis];	//expand the bounds according to the player's size
-
-			//the point can potentially be within both children, or neither.
-			//it doesn't really matter which order we walk the tree, just be sure to do it efficiently.
-			if (min <= tr->startpos[axis] && tr->startpos[axis] <= max)
-			{
-				CM_RecursiveBIHTest(tr, node+node->bvhnode.firstchild+0);
-				if (trace_trace.allsolid)
-					return;
-			}
-
-			min = node->bvhnode.cmin - tr->expand[axis];
-			max = node->bvhnode.max[axis] + tr->expand[axis];
-			if (min <= tr->startpos[axis] && tr->startpos[axis] <= max)
-				CM_RecursiveBIHTest(tr, node+node->bvhnode.firstchild+1);
 		}
-		return;
-#endif
 	}
-	FTE_UNREACHABLE;
 }
 /*FTESurf Patch 1266: exact reuse of a trace asked again. The key is every input BIH_TraceUncached reads; the
   trees it walks, the props nested in them and their load state change only through BIH_Build, Mod_ModelLoaded
@@ -2212,7 +2152,7 @@ static qboolean BIH_Trace(model_t *model, int forcehullnum, const framestate_t *
 	key.nodes = m->cnodes;
 	key.contents = contents;
 	key.forcehullnum = forcehullnum;
-	key.flags = (capsule?1u:0u) | (axis?2u:0u) | (bih_sourceclip?4u:0u) | (bih_phybrushes?8u:0u) | (bih_phyfix?16u:0u) | (bih_phypick?32u:0u) | (bih_oldwind?64u:0u) | (bih_vphys?128u:0u) | (bih_oldbevel?256u:0u) | (bih_vphysmdl?512u:0u) | (bih_vbspgeopick?1024u:0u) | (bih_oldscale?2048u:0u);
+	key.flags = (capsule?1u:0u) | (axis?2u:0u) | (bih_sourceclip?4u:0u) | (bih_phybrushes?8u:0u) | (bih_phyfix?16u:0u) | (bih_phypick?32u:0u) | (bih_oldwind?64u:0u) | (bih_vphys?128u:0u) | (bih_oldbevel?256u:0u) | (bih_vphysmdl?512u:0u) | (bih_vbspgeopick?1024u:0u) | (bih_oldscale?2048u:0u) | (bih_solidends?4096u:0u);
 	key.bevels = pm_trisoup_bevels.ival;
 	key.rotated = pm_rotatedboxhulls.ival;
 	VectorCopy(start, key.v+0);
@@ -2320,6 +2260,11 @@ static qboolean BIH_TraceUncached(model_t *model, int forcehullnum, const frames
 	// fill in a default trace
 	memset (&tr.trace, 0, sizeof(tr.trace));
 	tr.vbsp = !!(model->engineflags & MDLF_SOURCEBSP);
+	tr.solidends = bih_solidends && !bih_probe_readers && !pm_dispprobe.ival;	//Patch 2754 (the probe record is of the whole walk)
+#ifdef TERRAIN
+	if (model && model->terrain)
+		tr.solidends = false;	//its heightmap hit is compared with the whole walk's fraction
+#endif
 	tr.inphy = isvphys;	//Patch 1248: the prop-piece loop sets it, and a vphysalt sweep (Patch 1713)
 	tr.trace.fraction = tr.trace.truefraction = 1;
 	tr.trace.surface = &(nullsurface.c);

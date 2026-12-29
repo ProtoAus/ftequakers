@@ -976,6 +976,28 @@ static void PM_PortalCSGReport(int entnum, int plane, float miss)
 }
 
 
+/*FTESurf Patch 2835: AngleVectors of a portal, which every trace asks for each portal it might meet and which only turn
+  with one. By the bits of the angles, so the answer is the one it would have computed.*/
+void PM_PortalAxes(const vec3_t angles, vec3_t f, vec3_t r, vec3_t u)
+{
+	static FTE_TLS struct { vec3_t angles, axis[3]; qboolean valid; } memo[32];
+	unsigned int b[3], h;
+	memcpy(b, angles, sizeof(b));
+	h = b[0]*2654435761u ^ b[1]*2246822519u ^ b[2]*3266489917u;
+	h = (h ^ (h >> 15)) >> 7 & 31;
+	if (!memo[h].valid || memcmp(memo[h].angles, b, sizeof(b)))
+	{
+		memcpy(memo[h].angles, b, sizeof(b));
+		AngleVectors(angles, memo[h].axis[0], memo[h].axis[1], memo[h].axis[2]);
+		memo[h].valid = true;
+	}
+	VectorCopy(memo[h].axis[0], f);
+	if (r)
+		VectorCopy(memo[h].axis[1], r);
+	if (u)
+		VectorCopy(memo[h].axis[2], u);
+}
+
 static void PM_PortalCSG(physent_t *portal, int entnum, float *trmin, float *trmax, vec3_t start, vec3_t end, trace_t *trace)
 {
 	vec4_t planes[7];	//far, near, right, left, up, down; 6: the feet against the bottom edge (P756)
@@ -1006,7 +1028,7 @@ static void PM_PortalCSG(physent_t *portal, int entnum, float *trmin, float *trm
 		VectorCopy(trace->endpos, worldpos);
 
 	//determine the csg area. normals should be facing in
-	AngleVectors(portal->angles, planes[1], planes[3], planes[5]);
+	PM_PortalAxes(portal->angles, planes[1], planes[3], planes[5]);
 	VectorNegate(planes[1], planes[0]);
 	VectorNegate(planes[3], planes[2]);
 	VectorNegate(planes[5], planes[4]);
@@ -1428,7 +1450,7 @@ static qboolean PM_ContactWallHull(const physent_t *p, const vec3_t a, const vec
 	if (p->isportal != PM_PORTAL_CONTACT || p->nonsolid || movevars.physicsmode != PHYSMODE_SOURCE ||
 		movevars.sourceversion < 6 || p->portalhalf[0] <= 0 || p->portalhalf[1] <= 0)
 		return false;
-	AngleVectors(p->angles, f, r, u);
+	PM_PortalAxes(p->angles, f, r, u);
 	if (!PM_CONTACT_WALL_AXIAL(f))
 		return false;
 	axis = fabsf(f[0]) > 0.5f ? 0 : 1;
@@ -1483,7 +1505,7 @@ static qboolean PM_ContactWallTrace(physent_t *world, const physent_t *p, vec3_t
 		vec3_t f, r, u, d, step;
 		float w, h, dx, dz, side, height;
 		int axis;
-		AngleVectors(p->angles, f, r, u);
+		PM_PortalAxes(p->angles, f, r, u);
 		axis = fabsf(f[0]) > 0.5f ? 0 : 1;
 		VectorSubtract(a, p->origin, d);
 		h = PM_ContactBoxHeight(p, f, u);
@@ -1767,6 +1789,7 @@ static trace_t PM_TraceHullInternal(vec3_t start, vec3_t end, unsigned int solid
 	qboolean rim = false;
 	qboolean worldonly = PM_WorldOnlyCarve();
 	trace_t obstacle;
+	qboolean solidended = false;	//FTESurf Patch 2754
 	obstacle.startsolid = false;
 	obstacle.fraction = 1;
 
@@ -1858,7 +1881,7 @@ static trace_t PM_TraceHullInternal(vec3_t start, vec3_t end, unsigned int solid
 				{
 					vec3_t f, r, u, centre, a, b, p;
 					float da, db, frac;
-					AngleVectors(pe->angles, f, r, u);
+					PM_PortalAxes(pe->angles, f, r, u);
 					VectorAdd(pmove.player_mins, pmove.player_maxs, centre);
 					VectorScale(centre, 0.5f, centre);
 					VectorSubtract(start, pe->origin, a);
@@ -1946,7 +1969,7 @@ static trace_t PM_TraceHullInternal(vec3_t start, vec3_t end, unsigned int solid
 						continue;
 					// Only relax the backing world's actual plane. A zero trace
 					// while leaning has no useful plane, but still needs the fit.
-					AngleVectors(gate->angles, f, NULL, NULL);
+					PM_PortalAxes(gate->angles, f, NULL, NULL);
 					if (!trace.startsolid && (DotProduct(f, trace.plane.normal) < 0.99999f ||
 						fabsf(DotProduct(gate->origin, f) - trace.plane.dist) > 0.5f))
 						continue;
@@ -2081,6 +2104,17 @@ static trace_t PM_TraceHullInternal(vec3_t start, vec3_t end, unsigned int solid
 			trace.startsolid = false;
 //		if (trace.startsolid)
 //			trace.fraction = 0;
+		if (bih_solidends)
+		{	//FTESurf Patch 2754: a walk that ended at startsolid has not found its own fraction, which a later physent's
+			//nearer hit is compared with below (and takes the startsolid away by). Such a hit: all of it again, in full.
+			if (trace.startsolid)
+				solidended = true;
+			else if (solidended && trace.fraction < 1)
+			{
+				bih_solidends = 0;
+				return PM_TraceHullInternal(start, end, solidmask, contact, fit);
+			}
+		}
 
 		// A world wall may still be carved. Save the nearest packet hit
 		// separately, even behind that wall: QC doors precede packet

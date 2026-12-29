@@ -965,8 +965,8 @@ typedef struct
 typedef struct pvscache_s
 {
 	int				num_leafs;	//negative generally means resort-to-headnode.
-	unsigned int	leafnums[MAX_ENT_LEAFS];
 	int				areanum;
 	int				areanum2;
 	int				headnode;
+	unsigned int	leafnums[MAX_ENT_LEAFS];	//last: SV_SnapshotRefresh keeps short copies
 } pvscache_t;

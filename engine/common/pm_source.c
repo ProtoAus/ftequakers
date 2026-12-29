@@ -74,6 +74,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #endif
 #include "pm_thread.h"
 #include "pm_ag.h"
+#include "pm_stamina.h"
 #include "com_bih_ts.h"
 
 /* Patch 1467: the mover's per-command state, one a thread (a tas_rollout_batch worker binds its own) */
@@ -179,7 +180,7 @@ void PMSrc_ThreadState(void *state) { pms_ctx = state ? state : &pms_main; }
    says 2.0 works and jitters, so 20 it is (cpp:2865). */
 #define PMSRC_RAMP_UNSTICK_PUSH     20.0f
 
-/* CategorizePosition: "shooting up this fast is definitely not on ground".
+/* CategorizePosition: anyone rising faster than this is taken to be airborne.
    gamemovement_momentummod.cpp:3822.  NOT movementmath's 180 -- that value is
    from a CS:GO-flavoured sandbox. */
 #define PMSRC_NON_JUMP_VELOCITY     140.0f
@@ -208,15 +209,6 @@ void PMSrc_ThreadState(void *state) { pms_ctx = state ? state : &pms_main; }
    Note the standing eye at 64 is deliberately ABOVE the 62-unit hull crown. */
 #define PMSRC_VIEWHEIGHT_DEFAULT    64.0f
 #define PMSRC_DUCKVIEWHEIGHT_DEFAULT 47.0f
-
-/* Stamina, CS:S's cs_gamemovement.cpp STAMINA_* defines.  The pool is stored
-   in MILLISECONDS and counts down at real time; the recovery rate is not a
-   rate in the usual sense but the scale factor that turns the remaining
-   milliseconds back into a fraction of STAMINA_MAX.  See PMSrc_StaminaRatio. */
-#define PMSRC_STAMINA_MAX           100.0f
-#define PMSRC_STAMINA_JUMP_COST     25.0f
-#define PMSRC_STAMINA_LAND_COST     20.0f
-#define PMSRC_STAMINA_RECOVERY      19.0f
 
 /* Noclip flies at this multiple of maxspeed; +speed doubles it again. */
 #define PMSRC_NOCLIP_SPEED          4.0f
@@ -486,8 +478,8 @@ static int PMSrc_SlideFlagsOfTrace (const trace_t *tr)
 }
 
 /* SetGroundEntity's exception (cpp:3003-3009): the slide allows jumping, is not
-   stuck-on-ground ("stuckonground jumps instantly shoot you up slopes"), and the
-   jump is being asked for this tick -- edge-triggered, or held with autobunny. */
+   the kind that holds you down (a jump off that one would throw you up the slope),
+   and the jump is being asked for this tick -- edge-triggered, or held with autobunny. */
 static qboolean PMSrc_SlideAllowsJumpNow (int flags)
 {
 	qboolean pressed = (pmove.cmd.buttons & BUTTON_JUMP) &&
@@ -529,71 +521,6 @@ static float PMSrc_SimpleSpline (float value)
 		return 1;
 	sqr = value * value;
 	return (3 * sqr) - (2 * sqr * value);
-}
-
-/* ----------------------------------------------------------------- stamina */
-
-/*
-  CS:S's stamina, cs_gamemovement.cpp.
-
-  The pool is stored in milliseconds and drains at real time (ReduceTimers).
-  Jumping and landing REFILL it -- a full pool is the penalised state, empty
-  is fresh.  The ratio below is what a full pool costs you:
-
-      jump:  (25/19)*1000 ms  ->  ratio 1 - 25/100 = 0.75
-      land:  (20/19)*1000 ms  ->  ratio 1 - 20/100 = 0.80
-
-  and it recovers linearly over that many milliseconds.  The ratio scales two
-  things and nothing else: the jump impulse, and mv->m_flMaxSpeed.
-
-  Scaling maxspeed rather than velocity is why this reads as "friction feels
-  wrong" when it is missing.  It does not slow you down directly -- it lowers
-  the speed ground friction is pulling you toward, so a landing bleeds off to
-  200 instead of 250 and then climbs back over the next second.
-
-  Note it does NOT hurt air-strafing: AirAccelerate's addspeed is measured
-  against the 30 u/s air cap, and accelspeed is `airaccel * wishspeed * dt`
-  which stays far above 30 even at a 0.75 ratio.  Surfing is untouched, which
-  is exactly why CS:S can afford this.
-*/
-static qboolean PMSrc_StaminaEnabled (void)
-{
-	return movevars.stamina != 0;
-}
-
-static float PMSrc_StaminaRecovery (void)
-{
-	return movevars.staminarecovery > 0 ? movevars.staminarecovery : PMSRC_STAMINA_RECOVERY;
-}
-
-static float PMSrc_StaminaRatioFor (float stamina)
-{
-	float ratio;
-
-	if (!PMSrc_StaminaEnabled() || stamina <= 0)
-		return 1.0f;
-
-	ratio = (PMSRC_STAMINA_MAX - ((stamina / 1000.0f) * PMSrc_StaminaRecovery()))
-	        / PMSRC_STAMINA_MAX;
-
-	if (ratio < 0)
-		ratio = 0;
-	else if (ratio > 1)
-		ratio = 1;
-	return ratio;
-}
-
-static float PMSrc_StaminaRatio (void)
-{
-	return PMSrc_StaminaRatioFor(pmove.stamina);
-}
-
-/* cost is in STAMINA_MAX units; the pool is in milliseconds. */
-static void PMSrc_StaminaSpend (float cost)
-{
-	if (!PMSrc_StaminaEnabled() || cost <= 0)
-		return;
-	pmove.stamina = (cost / PMSrc_StaminaRecovery()) * 1000.0f;
 }
 
 /*
@@ -684,7 +611,7 @@ static int PMSrc_ClipVelocity (vec3_t in, vec3_t normal, vec3_t out, float overb
 		out[i] = in[i] - change;
 	}
 
-	/* iterate once to make sure we aren't still moving through the plane */
+	/* rounding can leave a trace of speed into the surface: take that out too */
 	adjust = DotProduct (out, normal);
 	if (adjust < 0.0f)
 		VectorMA (out, -adjust, normal, out);
@@ -879,8 +806,8 @@ static void PMSrc_Friction (void)
 	{
 		friction = movevars.friction * pmove.surfacefriction;
 
-		/* Bleed off some speed, but if we have less than the bleed
-		   threshold, bleed the threshold amount. */
+		/* The loss is proportional to speed; under stopspeed it stays at
+		   what stopspeed itself would lose. */
 		control = (speed < movevars.stopspeed) ? movevars.stopspeed : speed;
 		drop += control * friction * pms_frametime;
 	}
@@ -894,6 +821,23 @@ static void PMSrc_Friction (void)
 		newspeed /= speed;
 		VectorScale (pmove.velocity, newspeed, pmove.velocity);
 	}
+}
+
+/* Patch 3034: a tick on the ground costs a tired player flat speed, after the
+   friction and before the push of the move keys.  Only PMSrc_FullWalkMove calls
+   it, once, where it has just run the friction: a jump, the air, swimming, a
+   ladder and a slide without ground under it never get there.  Measured in CS:S. */
+static void PMSrc_TiredGround (void)
+{
+	float factor;
+
+	if (!PMStamina_On (movevars.stamina) || pmove.waterjumptime)
+		return;	/* a water jump has no friction either */
+
+	factor = PMStamina_GroundFactor (movevars.stamina, movevars.staminarecovery,
+		pmove.stamina, pms_frametime);
+	pmove.velocity[0] *= factor;
+	pmove.velocity[1] *= factor;
 }
 
 /*
@@ -1045,6 +989,38 @@ static qboolean PMSrc_SamePlaneAgain (const trace_t *tr, vec3_t planes[], int nu
 	return false;
 }
 
+/* FTESurf Patch 2754: can a portal have a say in a sweep of the player's box between
+   these corners?  PM_PortalCSG acts only where the sweep starts or ends within the box's
+   support of the portal's plane and inside its aperture grown by the box; the contact
+   kind (PM_ContactWallHull) within 32 of its plane and inside its oval, moved by at most
+   the standing height; a hit on the portal itself needs the sweep to cross that aperture.
+   All of it lies within `r` of the portal's origin on every axis.  A portal with a model,
+   or a number that is not one, counts as near. */
+static qboolean PMSrc_PortalNear (const vec3_t lo, const vec3_t hi, float grow)
+{
+	const physent_t *pe;
+	float r;
+	int i, k;
+
+	for (i = 0; i < pmove.numphysent; i++)
+	{
+		pe = &pmove.physents[i];
+		if (!pe->isportal)
+			continue;
+		if (pe->model)
+			return true;
+		r = 256 + 4*grow + 2*fabs(movevars.standheight) + 2*(fabs(pe->portalhalf[0]) + fabs(pe->portalhalf[1]));
+		for (k = 0; k < 3; k++)
+			r += 2*(fabs(pe->mins[k]) + fabs(pe->maxs[k])) + fabs(pmove.player_mins[k]) + fabs(pmove.player_maxs[k]);
+		for (k = 0; k < 3; k++)
+			if (pe->origin[k] + r < lo[k] || pe->origin[k] - r > hi[k])
+				break;
+		if (k == 3)
+			return true;
+	}
+	return false;
+}
+
 /*
 ==================
 PMSrc_FindRecoveryPlane   (cpp:2486)
@@ -1064,6 +1040,11 @@ than the last.  bumpcount is at least 1 here -- the caller can only reach this
 after a previous pass set stuck_on_ramp -- which matters, because at bumpcount 0
 every offset would be zero and this would be the same trace 27 times.
 
+Patch 2754: at the foot of a dense wall (bhop_canals) 207 of 216 sweeps started solid
+and were dropped below, after a walk over the whole wall each: 7 ms a tick.  Their walk
+ends at the first solid it starts in (bih_solidends).  Not near a portal: its carve can
+take a startsolid back (PMSrc_PortalNear).
+
 The hull growth is Momentum's, asymmetric and odd-looking, and copied as-is
 (cpp:2494-2509): half the offset on the trailing face and a quarter on the
 leading one.  The point is only that the probe box is bigger than the player, so
@@ -1079,10 +1060,18 @@ static qboolean PMSrc_FindRecoveryPlane (vec3_t start, vec3_t end, int bumpcount
 	float	retrace = PMSrc_RampRetrace ();
 	int		i, j, h, k;
 	int		found = 0;
+	qboolean solidends;
 
 	offsets[0] = (bumpcount * 2) * -retrace;
 	offsets[1] = 0.0f;
 	offsets[2] = (bumpcount * 2) *  retrace;
+
+	for (k = 0; k < 3; k++)
+	{
+		tstart[k] = min(start[k], end[k]) - offsets[2];
+		tend[k] = max(start[k], end[k]) + offsets[2];
+	}
+	solidends = !PMSrc_PortalNear (tstart, tend, offsets[2]);
 
 	VectorCopy (pmove.player_mins, savemins);
 	VectorCopy (pmove.player_maxs, savemaxs);
@@ -1112,7 +1101,9 @@ static qboolean PMSrc_FindRecoveryPlane (vec3_t start, vec3_t end, int bumpcount
 		VectorAdd (start, offset, tstart);
 		VectorSubtract (end, offset, tend);
 
+		bih_solidends = solidends;
 		tr = PMSrc_TraceHull (tstart, tend);
+		bih_solidends = 0;
 
 		/* Sane plane, and a real impact from a start that was not itself
 		   inside a brush -- otherwise we would be averaging in the same
@@ -1810,8 +1801,8 @@ static void PMSrc_StayOnGround (void)
 	trace_t trace;
 	vec3_t start, end;
 
-	/* Momentum's sv_snap_to_ground / mom_mv_snap_to_ground, "move the player to
-	   exactly ground level when considered standing on the ground".  Ships at
+	/* Momentum's sv_snap_to_ground / mom_mv_snap_to_ground: once you count as
+	   grounded, your height is set to that of the floor itself.  Ships at
 	   1 there and here; off, you take a series of tiny hops downhill instead of
 	   staying glued, which also means CategorizePosition sees you leave the
 	   ground and come back. */
@@ -1823,23 +1814,23 @@ static void PMSrc_StayOnGround (void)
 	start[2] += 2;
 	end[2] -= movevars.stepheight;
 
-	/* See how far up we can go without getting stuck. */
+	/* Raise the start by up to 2 units, less if something is overhead. */
 	trace = PMSrc_TraceHull (pmove.origin, start);
 	VectorCopy (trace.endpos, start);
 
-	/* Now trace down from a known safe position. */
+	/* From that clear spot, look for the floor below. */
 	trace = PMSrc_TraceHull (start, end);
 
-	if (trace.fraction > 0.0f &&			/* must go somewhere */
-		trace.fraction < 1.0f &&			/* must hit something */
-		!trace.startsolid &&				/* can't be embedded */
-		trace.plane.normal[2] >= PMSrc_Standable())	/* not a steep face */
+	if (trace.fraction > 0.0f &&			/* it moved at all */
+		trace.fraction < 1.0f &&			/* and met a surface */
+		!trace.startsolid &&				/* without starting inside one */
+		trace.plane.normal[2] >= PMSrc_Standable())	/* flat enough to stand on */
 	{
 		/* FTESurf Patch 172: 1/64, not half of it.
 
-		   Source's test is `delta > 0.5f * COORD_RESOLUTION` and
-		   COORD_RESOLUTION is 1/32, so the threshold is 1/64.  We had written
-		   0.5f * (1/64), which is 1/128 -- half the distance, so we snapped in
+		   Source leaves you be until the gap is wider than half its origin step,
+		   and that step is 1/32 of a unit, so the threshold is 1/64.  We had taken
+		   half of 1/64 instead, which is 1/128 -- half the distance, so we snapped in
 		   roughly twice as many cases as Source does.  Every one of those
 		   extra snaps is an origin move that nothing asked for, on ground you
 		   were already close enough to. */
@@ -2146,8 +2137,8 @@ static float PMSrc_HullDelta (void)
   Momentum's IGameMode::GetViewScale() is 0.5 for every CS-based mode
   (mom_system_gamemode.h:57 -- CGameMode_Surf does not override it).
 
-  Momentum: viewDelta = GetViewScale() * (hullSizeNormal - hullSizeCrouch), applied
-  in FinishDuck (mom_gamemovement.cpp:1114) and negated in FinishUnDuck (:1076) and
+  Momentum lifts you by that share of the height the hull loses in FinishDuck
+  (mom_gamemovement.cpp:1114), and lowers you by it in FinishUnDuck (:1076) and
   CanUnduck (:733).  At 0.5 and a 17-unit delta that is 8.5, so the box loses 8.5
   off the bottom and 8.5 off the top and the head comes DOWN as the feet come up.
 
@@ -2206,10 +2197,10 @@ PART WAY DOWN leaves ducking=true and ducked=false while running the UNDUCK
 timeline (Duck() inverts the remaining time for exactly this case), so `ducked`
 alone cannot tell a duck-in from a duck-out.
 
-Source also subtracts `fMore = duckHullMin.z - standHullMin.z` from the ducked
-offset, because in HL2 the ducked hull's floor is not at the same height as the
+Source also corrects the ducked offset by how far apart the bottoms of the two
+hulls are, because in HL2 the ducked hull's floor is not at the same height as the
 standing one.  In the Source player convention both mins.z are 0 (the origin is
-at the feet), so fMore is 0 here and the term is dropped rather than carried as
+at the feet), so the correction is 0 here and is dropped rather than carried as
 a constant zero.
 ==================
 */
@@ -2319,11 +2310,11 @@ GAINS horizontal speed over `curvel`.
 That single comparison is both of Momentum's slope cvars at once:
 
   * downhill, the collision converts fall into forward motion, |out.xy| rises,
-    and we adopt it.  That is mom_mv_fix_downhill_slopes, "always collide and
-    gain horizontal speed".
+    and we adopt it.  That is mom_mv_fix_downhill_slopes: the gain from the
+    collision is never missed.
   * uphill, the collision is a tax -- stock Source robs you of speed you
     already had -- so we decline it and keep what we came in with.  That is
-    mom_mv_fix_uphill_slopes, "land instead of colliding if beneficial".
+    mom_mv_fix_uphill_slopes: ground first where a collision would cost speed.
 
 The plan wrote this as (vel, normal, dt, gravity); it did not survive contact
 with the reference, because when the edge fix runs and its fall trace hits,
@@ -2433,7 +2424,7 @@ static void PMSrc_CategorizePosition (void)
 	int			cont;
 	qboolean	entryground = pmove.onground;
 
-	/* Reset each time we recategorize, otherwise we carry bogus friction. */
+	/* Full grip until this call finds otherwise: the last tick's value must not linger. */
 	pmove.surfacefriction = 1.0f;
 
 	VectorCopy (pmove.origin, point);
@@ -2477,14 +2468,14 @@ static void PMSrc_CategorizePosition (void)
 
 		if (!overportal && movevars.groundquadrants && (pm.fraction == 1.0f || pm.plane.normal[2] < standable))
 		{
-			/* Try four sub-boxes, in case a shallower slope we COULD stand
-			   on is under one corner of the hull.  cpp:3859.
+			/* The whole hull met air or a steep face.  One quarter of it may
+			   still rest on something flat enough, so ask each in turn.  cpp:3859.
 
 			   This is Momentum's TryTouchGroundInQuadrants
 			   (mom_gamemovement.cpp:1737) and today's
-			   mom_mv_check_ground_quadrants -- "when on uneven ground, check
-			   if any sub-quadrant of the player's bounding box is on ground
-			   that can be stood on".  We have always done it; Patch 172 only
+			   mom_mv_check_ground_quadrants: where the floor is not level, each
+			   quarter of the hull gets a ground test of its own, and one that
+			   passes will do.  We have always done it; Patch 172 only
 			   makes it switchable, so it can be taken out of the picture when
 			   something else is being bisected. */
 			trace_t best = pm;
@@ -2673,7 +2664,7 @@ static void PMSrc_CategorizePosition (void)
 				{
 					pms_interacted = true;	/* P1709: SetGroundEntity's interaction */
 					/* P1713: Source's SetGroundEntity zeroes vertical speed whenever it sets a ground
-					   (gamemovement.cpp, `mv->m_vecVelocity.z = 0.0f`; Momentum's override calls it).
+					   (gamemovement.cpp; Momentum's override goes through it too).
 					   At the foot of FullWalkMove that changes nothing, but a landing made BEFORE this
 					   tick's jump -- the top-of-tick categorize after a teleport or a load, an unduck
 					   onto the floor, a ladder's -- otherwise hands CheckJumpButton the fall: ahop_coast's
@@ -2732,8 +2723,8 @@ static qboolean PMSrc_CanUnduck (void)
 
 	VectorCopy (pmove.origin, newOrigin);
 
-	/* Patch 280: sliding counts as grounded here (cpp:722) -- the FGD's
-	   "ducking and unducking while sliding work the same as on normal ground". */
+	/* Patch 280: sliding counts as grounded here (cpp:722).  The FGD wants a
+	   crouch on a slide, and getting up from it, to go as on a plain floor. */
 	if (!pmove.onground && !pms_slidetick)
 	{
 		/* Standing up in mid-air drops the origin back down by the same amount
@@ -2802,12 +2793,9 @@ static void PMSrc_FinishUnDuck (void)
 
 /*
   The maxspeed this tick actually runs at, after every modifier Source applies
-  before CheckParameters.  Both of them scale m_flMaxSpeed rather than the move
-  values, so both are in force for CheckParameters' clamp as well as for
-  Accelerate -- which is the whole reason they belong here and not later.
-
-  Stamina: cs_gamemovement.cpp does this in CCSGameMovement::PlayerMove, ahead
-  of BaseClass::PlayerMove.
+  before CheckParameters.  They scale the speed limit rather than the move
+  values, so they hold for CheckParameters' clamp as well as for Accelerate.
+  Tiredness is not among them: it leaves the limit alone (Patch 3034).
 
   Walk (FTESurf Patch 171): CS:S walks by REDUCING m_flMaxSpeed by
   CS_PLAYER_SPEED_WALK_MODIFIER in CCSPlayer::HandleSpeedChanges.  Quake
@@ -2824,13 +2812,10 @@ static void PMSrc_FinishUnDuck (void)
   identical and needs nothing added to pmsourcestate_t.
 */
 /* P1074: readonly input-state query; never borrow a previous player's pmove. */
-float PMSrc_MaxSpeedForInputs (int pm_type, int buttons, float stamina)
+float PMSrc_MaxSpeedForInputs (int pm_type, int buttons)
 {
 	float ms = movevars.maxspeed > 0 ? movevars.maxspeed : 250;
 	qboolean spec = (pm_type == PM_SPECTATOR || pm_type == PM_OLD_SPECTATOR);
-
-	if (!spec && PMSrc_StaminaEnabled () && stamina > 0)
-		ms *= PMSrc_StaminaRatioFor (stamina);
 
 	if (!spec && movevars.walkspeed > 0 && (buttons & BUTTON_SPEED))
 		ms *= movevars.walkspeed;
@@ -2847,7 +2832,7 @@ static float PMSrc_EffectiveMaxSpeed (void)
 	int buttons = pmove.cmd.buttons;
 	if (PM_ProfileHL2(movevars.profilekind) && pmove.ducked)
 		buttons &= ~BUTTON_SPEED;	//Patch 1589: HL2's CanSprint refuses while fully ducked
-	return PMSrc_MaxSpeedForInputs(pmove.pm_type, buttons, pmove.stamina);
+	return PMSrc_MaxSpeedForInputs(pmove.pm_type, buttons);
 }
 
 /*
@@ -3156,8 +3141,8 @@ static qboolean PMSrc_CheckJumpButton (void)
 	  pm_normalizejump 0 restores stock Source verbatim, and pm_selftest pins
 	  both sets of numbers so neither can drift.
 
-	  NOT IMPLEMENTED: Momentum's mode 2 ("normalize landing height only unless
-	  jumping from ladders") is a separate landing-side correction.  Any
+	  NOT IMPLEMENTED: Momentum's mode 2, which evens out the landing height and
+	  nothing else, ladder jumps excepted.  It is a separate correction.  Any
 	  non-zero value here means mode 1.
 	*/
 	/*
@@ -3251,15 +3236,14 @@ static qboolean PMSrc_CheckJumpButton (void)
 	else
 		pmove.velocity[2] += flMul;
 
-	/* Stamina scales the whole resulting Z, not just the impulse, and the
-	   ratio is read BEFORE this jump's own cost is charged -- so a first jump
-	   from rest is always full height and only the follow-ups are clipped.
-	   cs_gamemovement.cpp, CCSGameMovement::CheckJumpButton. */
-	if (PMSrc_StaminaEnabled ())
+	/* Patch 3034: tired legs jump lower.  The pool from before this jump decides
+	   how much, then the jump sets a new one. */
+	if (PMStamina_On (movevars.stamina))
 	{
-		pmove.velocity[2] *= PMSrc_StaminaRatio ();
-		PMSrc_StaminaSpend (movevars.staminajumpcost > 0 ?
-			movevars.staminajumpcost : PMSRC_STAMINA_JUMP_COST);
+		pmove.velocity[2] = PMStamina_JumpVelocity (movevars.stamina, movevars.staminarecovery,
+			pmove.stamina, pmove.velocity[2]);
+		pmove.stamina = PMStamina_AfterJump (movevars.stamina, movevars.staminarecovery,
+			movevars.staminajumpcost, pmove.stamina);
 	}
 
 	if (PM_ProfileHL2 (movevars.profilekind) || PMSrc_RNGFix () == 3)
@@ -3271,8 +3255,8 @@ static qboolean PMSrc_CheckJumpButton (void)
 		  FTESurf Patch 172: Momentum's sv_jump_z_offset, and this is a REWRITE
 		  of what Patch 168 guessed at.
 
-		  Patch 168 read the help string -- "instantaneous height increase when
-		  the player jumps" -- and implemented an increase: origin[2] += offset.
+		  Patch 168 went by the help string, which promises some extra height at
+		  takeoff, and implemented an increase: origin[2] += offset.
 		  The real thing (mom_gamemovement.cpp:1596-1616) is not an increase at
 		  all.  It traces DOWN to the ground, then UP by the offset from the
 		  contact point, and puts you there.  It PINS the takeoff height.
@@ -3671,13 +3655,11 @@ static qboolean PMSrc_BankGravityGroundStartCommon(vec3_t normal)
 	return PMSrc_BankGravityDefaultStart(normal, true, false);
 }
 
+// Patch 3034: with odd settings or an odd pool the model abstains.
 static qboolean PMSrc_BankGravityJumpStaminaDefault(void)
 {
-	// P1158: known finite scale; the caller models it BEFORE the pool is charged.
-	if (!PMSrc_StaminaEnabled()) return true;
-	return isfinite(movevars.stamina) && isfinite(pmove.stamina) &&
-		isfinite(movevars.staminarecovery) && isfinite(movevars.staminajumpcost) &&
-		isfinite(PMSrc_StaminaRatio());
+	return PMStamina_Usable(movevars.stamina, movevars.staminarecovery, movevars.staminajumpcost,
+		pmove.stamina, movevars.jumpvelocity);
 }
 
 static qboolean PMSrc_BankGravityGroundStartDefault(vec3_t normal)
@@ -3704,7 +3686,7 @@ static qboolean PMSrc_BankGravityJumpDefault(vec3_t normal)
 	float impulse = movevars.jumpvelocity;
 	if (impulse <= 0) impulse = 268.3281572999747f;
 	// P241: only normalized non-additive mode undoes positive inbound.
-	// P1158: evaluate this pure model BEFORE CheckJumpButton charges stamina.
+	// This only reads the pool, so it has to run before CheckJumpButton sets a new one.
 	if (movevars.normalizejump && !movevars.jumpaddrise)
 	{
 		float inbound = normal[2] + (1.0f * movevars.gravity * 0.5f * pms_frametime);
@@ -3715,8 +3697,7 @@ static qboolean PMSrc_BankGravityJumpDefault(vec3_t normal)
 		normal[2] = impulse;
 	else
 		normal[2] += impulse;
-	if (PMSrc_StaminaEnabled())
-		normal[2] *= PMSrc_StaminaRatio();
+	normal[2] = PMStamina_JumpVelocity(movevars.stamina, movevars.staminarecovery, pmove.stamina, normal[2]);
 	if (!movevars.normalizejump)
 		normal[2] -= (1.0f * movevars.gravity * pms_frametime * 0.5f);
 	PMSrc_BankGravitySanitize(normal);
@@ -3875,6 +3856,7 @@ static void PMSrc_FullWalkMove (void)
 	{
 		pmove.velocity[2] = 0.0;
 		PMSrc_Friction ();
+		PMSrc_TiredGround ();
 	}
 
 	PMSrc_CheckVelocity ();
@@ -3896,15 +3878,6 @@ static void PMSrc_FullWalkMove (void)
 	PMSrc_CategorizePosition ();
 	PMSrc_CheckVelocity ();
 
-	/* Landing.  CheckJumpButton clears onground for the jump tick, so testing
-	   the transition here rather than inside CategorizePosition (which runs
-	   several times per tick, once per FinishDuck) charges this exactly once.
-	   The penalty bites from the NEXT tick, since maxspeed for this one was
-	   read before the move -- which is also the order Source reads it in. */
-	if (!wasonground && pmove.onground)
-		PMSrc_StaminaSpend (movevars.staminalandcost > 0 ?
-			movevars.staminalandcost : PMSRC_STAMINA_LAND_COST);
-
 	VectorCopy(pmove.velocity, bankfinish_before);
 	if (pmove.waterlevel < 2)
 		PMSrc_FinishGravity ();
@@ -3913,7 +3886,7 @@ static void PMSrc_FullWalkMove (void)
 		pmove.velocity[2] = 0;
 
 	/* FTESurf Patch 280, DEVIATION, not ported: cpp:2050-2068, the reference's
-	   "fixes some inaccuracies while going up slopes" block.  After WalkMove /
+	   correction for sliding uphill.  After WalkMove /
 	   AirMove, while sliding, it traces old origin -> new origin, calls StepMove
 	   from the NEW origin (a second full velocity*frametime move in the same
 	   tick), restores the velocity, and keeps the StepMove result only when that
@@ -4044,12 +4017,10 @@ static void PMSrc_NoClipMove (void)
 		factor *= 2;
 
 	/* FTESurf Patch 171: scale off the BASE maxspeed, not pms_maxspeed.
-	   pms_maxspeed carries the stamina throttle and, as of this patch, the
-	   walk-key modifier -- and the speed button is the same button that is
-	   supposed to make noclip go FASTER here.  Reading it would have made
+	   pms_maxspeed carries the walk-key modifier, and the speed button is the
+	   same button that is supposed to make noclip go FASTER here.  Reading it would have made
 	   +speed multiply by 0.52 and by 2 at once, which is a 4% speedup dressed
-	   up as a sprint.  This is the same independence the comment above claims;
-	   it just has one more modifier to stay independent of now. */
+	   up as a sprint.  This is the same independence the comment above claims. */
 	PM_NoclipStep(wishvel, (movevars.maxspeed > 0 ? movevars.maxspeed : 250) * factor, pms_frametime);
 
 	pmove.onground = false;
@@ -4092,8 +4063,8 @@ unmodified mask returns 0x10034000 LADDER|PLAYERCLIP|MONSTERCLIP, and across 359
 probe samples the widened masks never once saw a ladder this one missed.
 
 If a map ever ships a ladder-only brush, it will silently not work, and the fix
-is to widen the mask HERE -- not to port Momentum's LadderMask().  That is
-`MASK_PLAYERSOLID & ~CONTENTS_PLAYERCLIP`, which is safe in Source only because
+is to widen the mask HERE -- not to port Momentum's LadderMask().  That is the
+player's usual mask less the player clips, which is safe in Source only because
 Source's own MASK_PLAYERSOLID carries CONTENTS_GRATE as a separate bit.  FTE has
 no GRATE bit at all: mod_vbsp.c remaps Source GRATE to PLAYERCLIP|MONSTERCLIP,
 and MONSTERCLIP is not in MASK_BOXSOLID -- so PLAYERCLIP is the ONLY thing making
@@ -4124,7 +4095,7 @@ static qboolean PMSrc_LadderMove (trace_t *out)
 	if (!movevars.ladders)
 		return false;
 
-	/*Source's `if (player->GetMoveType() == MOVETYPE_NOCLIP) return false;`.
+	/*In Source, too, a player in noclip never takes hold of a ladder.
 	  PMSrc_Tick has already returned for the flying pm_types before reaching us,
 	  so this is belt and braces rather than the live gate. */
 	if (pmove.pm_type == PM_SPECTATOR || pmove.pm_type == PM_OLD_SPECTATOR ||
@@ -4481,12 +4452,9 @@ static void PMSrc_Tick (void)
 		if (pmove.ducktime < 0)
 			pmove.ducktime = 0;
 	}
+	/* A player rests in every kind of move, and also while pm_stamina is 0. */
 	if (pmove.stamina > 0)
-	{
-		pmove.stamina -= 1000.0f * pms_frametime;
-		if (pmove.stamina < 0)
-			pmove.stamina = 0;
-	}
+		pmove.stamina = PMStamina_Fall (pmove.stamina, pms_frametime);
 
 	if (movevars.sourceversion >= 4)
 		VectorScale(pmove.portaloffset, max(0, 1 - 10 * pms_frametime), pmove.portaloffset);
@@ -4960,15 +4928,20 @@ static void PMSrc_TASContactTests(void)
 	pms_tas_contact = saved;
 }
 
+/* What a jump has left with the present pool: 1 when rested. */
+static float PMSrc_TestStrength (void)
+{
+	return PMStamina_JumpVelocity (movevars.stamina, movevars.staminarecovery, pmove.stamina, 1);
+}
+
 /*
   Drive one jump tick exactly as FullWalkMove sequences it, and return the
   velocity the MOVE is performed with -- the value AirMove would multiply by
   frametime.  velocity[2] is left holding the end-of-tick value, so a caller
   can check both.
 
-  pmove.stamina is cleared every time: the previous case's jump charged 25, and
-  the ratio scales the whole resulting Z, so without this every case after the
-  first would silently measure 0.75x and fail for the wrong reason.
+  Every case starts rested (pmove.stamina 0): the case before it has jumped, and
+  a tired player would come out lower.
 */
 static float PMSrc_TestJumpDrift (float vz0, qboolean ducking)
 {
@@ -6042,7 +6015,7 @@ static void PMSrc_TestBankStartGravity(void)
 				}
 			}
 		}
-		/* P1148: recovered normalized stamina must use the pre-cost identity ratio. */
+		/* P1148: with pm_stamina on, the jump of a rested player is modelled at its full speed (normalized jumps). */
 		{
 			int mode, posture;
 			float height;
@@ -6088,8 +6061,8 @@ static void PMSrc_TestBankStartGravity(void)
 					PMSrc_CategorizePosition();
 					Q_snprintfz(name, sizeof(name), "P1148 recovered stamina %i/%i/%i actual contact", mode, posture, i);
 					PMSrc_Check(name, pmove.onground, 1, 0);
-					Q_snprintfz(name, sizeof(name), "P1148 recovered stamina %i/%i/%i PRE-cost ratio", mode, posture, i);
-					PMSrc_Check(name, PMSrc_StaminaRatio(), 1, 0);
+					Q_snprintfz(name, sizeof(name), "P1148 recovered stamina %i/%i/%i rested before the jump", mode, posture, i);
+					PMSrc_Check(name, PMSrc_TestStrength(), 1, 0);
 					if (i == 0)
 					{
 						Q_snprintfz(name, sizeof(name), "P1148 recovered stamina %i/%i actual hull", mode, posture);
@@ -6135,10 +6108,10 @@ static void PMSrc_TestBankStartGravity(void)
 					Q_snprintfz(name, sizeof(name), "P1148 recovered stamina %i/%i/%i jump phase acted", mode, posture, i);
 					PMSrc_Check(name, i == 5 ? pmove.onground :
 						(pmove.jump_held && (pmove.oldbuttons & BUTTON_JUMP) && !pmove.onground), 1, 0);
-					Q_snprintfz(name, sizeof(name), "P1148 recovered stamina %i/%i/%i actual stamina cost acted", mode, posture, i);
+					Q_snprintfz(name, sizeof(name), "P1148 recovered stamina %i/%i/%i the jump tires", mode, posture, i);
 					PMSrc_Check(name, pmove.stamina > 0, i != 5, 0);
-					Q_snprintfz(name, sizeof(name), "P1148 recovered stamina %i/%i/%i POST-cost ratio changed", mode, posture, i);
-					PMSrc_Check(name, PMSrc_StaminaRatio() < 1, i != 5, 0);
+					Q_snprintfz(name, sizeof(name), "P1148 recovered stamina %i/%i/%i the next jump is weaker", mode, posture, i);
+					PMSrc_Check(name, PMSrc_TestStrength() < 1, i != 5, 0);
 					Q_snprintfz(name, sizeof(name), "P1148 recovered stamina %i/%i/%i accepted rise", mode, posture, i);
 					PMSrc_Check(name, pmove.origin[2], i == 5 ? 128 :
 						((i == 0 || i == 4) ? 182.6875f : (mode ? 139.125f : 154.75f)), 0);
@@ -6161,7 +6134,7 @@ static void PMSrc_TestBankStartGravity(void)
 				}
 			}
 		}
-		/* P1152: stock standing must use a finite PRE-cost identity, not fatigue. */
+		/* P1152: the same for the stock jump; the second case has a negative mode and pool, and a cost of 0 that does not tire. */
 		{
 			int poolcase, bad;
 			float saved_bad;
@@ -6205,8 +6178,8 @@ static void PMSrc_TestBankStartGravity(void)
 					PMSrc_CategorizePosition();
 					Q_snprintfz(name, sizeof(name), "P1152 stock stamina %i/%i actual contact", poolcase, i);
 					PMSrc_Check(name, pmove.onground, 1, 0);
-					Q_snprintfz(name, sizeof(name), "P1152 stock stamina %i/%i PRE-cost ratio", poolcase, i);
-					PMSrc_Check(name, PMSrc_StaminaRatio(), 1, 0);
+					Q_snprintfz(name, sizeof(name), "P1152 stock stamina %i/%i rested before the jump", poolcase, i);
+					PMSrc_Check(name, PMSrc_TestStrength(), 1, 0);
 					pmove.cmd.buttons = BUTTON_JUMP;
 					if (i == 5)
 					{
@@ -6243,10 +6216,10 @@ static void PMSrc_TestBankStartGravity(void)
 					Q_snprintfz(name, sizeof(name), "P1152 stock stamina %i/%i jump phase acted", poolcase, i);
 					PMSrc_Check(name, i == 5 ? pmove.onground :
 						(pmove.jump_held && (pmove.oldbuttons & BUTTON_JUMP) && !pmove.onground), 1, 0);
-					Q_snprintfz(name, sizeof(name), "P1152 stock stamina %i/%i stamina cost acted", poolcase, i);
-					PMSrc_Check(name, pmove.stamina > 0, i != 5, 0);
-					Q_snprintfz(name, sizeof(name), "P1152 stock stamina %i/%i POST-cost ratio changed", poolcase, i);
-					PMSrc_Check(name, PMSrc_StaminaRatio() < 1, i != 5, 0);
+					Q_snprintfz(name, sizeof(name), "P1152 stock stamina %i/%i the jump tires", poolcase, i);
+					PMSrc_Check(name, pmove.stamina > 0, i != 5 && !poolcase, 0);
+					Q_snprintfz(name, sizeof(name), "P1152 stock stamina %i/%i the next jump is weaker", poolcase, i);
+					PMSrc_Check(name, PMSrc_TestStrength() < 1, i != 5 && !poolcase, 0);
 					Q_snprintfz(name, sizeof(name), "P1152 stock stamina %i/%i accepted rise", poolcase, i);
 					PMSrc_Check(name, pmove.origin[2], i == 5 ? 128 :
 						((i == 0 || i == 4) ? 182.6875f : 131.3125f), 0);
@@ -6269,10 +6242,10 @@ static void PMSrc_TestBankStartGravity(void)
 				}
 			}
 		}
-		/* P1158: the neutral jump must use the actual PRE-cost fatigue ratio. */
+		/* P1158: a tired jump is modelled with the pool from before it. */
 		{
-			int mode, ratio_case, model_case, posture, arm;
-			float ratio, height, expected_z;
+			int mode, pool_case, model_case, posture, arm;
+			float strength, height, expected_z;
 			unsigned char oraclevars[sizeof(movevars)];
 			void *oraclebody = BZ_Malloc(sizeof(pmove));
 			vec3_t expected, unobserved_origin, unobserved_velocity;
@@ -6280,7 +6253,7 @@ static void PMSrc_TestBankStartGravity(void)
 			for (model_case = 0; model_case < 6; ++model_case)
 			{
 				mode = model_case / 3;
-				ratio_case = model_case % 3;
+				pool_case = model_case % 3;
 				memset(&pmove, 0, sizeof(pmove));
 				pmove.pm_type = PM_NORMAL;
 				pmove.skipent = -1;
@@ -6300,20 +6273,20 @@ static void PMSrc_TestBankStartGravity(void)
 				movevars.normalizejump = mode;
 				movevars.jumpaddrise = movevars.jumpzoffset = movevars.ktjump = 0;
 				movevars.jumpvelocity = 268.3281572999747f;
-				movevars.stamina = ratio_case == 2 ? -1 : 1;
-				movevars.staminarecovery = ratio_case == 0 ? 20 : (ratio_case == 1 ? 40 : 0);
-				movevars.staminajumpcost = ratio_case == 0 ? 25 : (ratio_case == 1 ? 50 : 0);
-				pmove.stamina = ratio_case == 0 ? 2500 : (ratio_case == 1 ? 625 : 100000);
-				ratio = ratio_case == 0 ? .5f : (ratio_case == 1 ? .75f : 0);
+				movevars.stamina = pool_case == 2 ? -1 : 1;
+				movevars.staminarecovery = pool_case == 0 ? 20 : (pool_case == 1 ? 40 : 0);
+				movevars.staminajumpcost = pool_case == 0 ? 25 : (pool_case == 1 ? 50 : 0);
+				pmove.stamina = pool_case == 0 ? 2500 : (pool_case == 1 ? 625 : 100000);
+				strength = pool_case == 0 ? .5f : (pool_case == 1 ? .75f : 0);
 				pms_frametime = .015625f;
 				PMSrc_CategorizePosition();
-				Q_snprintfz(name, sizeof(name), "P1158 model %i/%i actual contact", mode, ratio_case);
+				Q_snprintfz(name, sizeof(name), "P1158 model %i/%i actual contact", mode, pool_case);
 				PMSrc_Check(name, pmove.onground, 1, 0);
 				pmove.cmd.buttons = BUTTON_JUMP;
 				PMSrc_BankGravityBegin(true);
-				Q_snprintfz(name, sizeof(name), "P1158 model %i/%i PRE-cost ratio", mode, ratio_case);
-				PMSrc_Check(name, PMSrc_StaminaRatio(), ratio, 0);
-				Q_snprintfz(name, sizeof(name), "P1158 model %i/%i neutral start acts", mode, ratio_case);
+				Q_snprintfz(name, sizeof(name), "P1158 model %i/%i strength before the jump", mode, pool_case);
+				PMSrc_Check(name, PMSrc_TestStrength(), strength, 0);
+				Q_snprintfz(name, sizeof(name), "P1158 model %i/%i neutral start acts", mode, pool_case);
 				PMSrc_Check(name, PMSrc_BankGravityGroundStartCommon(normal), 1, 0);
 				memcpy(oraclebody, &pmove, sizeof(pmove));
 				memcpy(oraclevars, &movevars, sizeof(movevars));
@@ -6322,21 +6295,21 @@ static void PMSrc_TestBankStartGravity(void)
 				jumped = PMSrc_CheckJumpButton();
 				PMSrc_CheckVelocity();
 				VectorCopy(pmove.velocity, expected);
-				Q_snprintfz(name, sizeof(name), "P1158 model %i/%i native neutral jump acts", mode, ratio_case);
+				Q_snprintfz(name, sizeof(name), "P1158 model %i/%i native neutral jump acts", mode, pool_case);
 				PMSrc_Check(name, jumped && pmove.jump_held && !pmove.onground, 1, 0);
-				Q_snprintfz(name, sizeof(name), "P1158 model %i/%i native cost changes ratio", mode, ratio_case);
-				PMSrc_Check(name, PMSrc_StaminaRatio() != ratio, 1, 0);
+				Q_snprintfz(name, sizeof(name), "P1158 model %i/%i native jump tires, but not for a cost of 0", mode, pool_case);
+				PMSrc_Check(name, PMSrc_TestStrength() != strength, pool_case != 2, 0);
 				memcpy(&pmove, oraclebody, sizeof(pmove));
 				memcpy(&movevars, oraclevars, sizeof(movevars));
-				Q_snprintfz(name, sizeof(name), "P1158 model %i/%i default jump acts", mode, ratio_case);
+				Q_snprintfz(name, sizeof(name), "P1158 model %i/%i default jump acts", mode, pool_case);
 				PMSrc_Check(name, PMSrc_BankGravityJumpDefault(normal), 1, 0);
-				Q_snprintfz(name, sizeof(name), "P1158 model %i/%i matches native PRE-cost oracle", mode, ratio_case);
+				Q_snprintfz(name, sizeof(name), "P1158 model %i/%i matches the native jump", mode, pool_case);
 				PMSrc_Check(name, VectorCompare(normal, expected), 1, 0);
-				Q_snprintfz(name, sizeof(name), "P1158 model %i/%i preserves whole body", mode, ratio_case);
+				Q_snprintfz(name, sizeof(name), "P1158 model %i/%i preserves whole body", mode, pool_case);
 				PMSrc_Check(name, memcmp(&pmove, oraclebody, sizeof(pmove)) == 0, 1, 0);
-				Q_snprintfz(name, sizeof(name), "P1158 model %i/%i preserves all movevars", mode, ratio_case);
+				Q_snprintfz(name, sizeof(name), "P1158 model %i/%i preserves all movevars", mode, pool_case);
 				PMSrc_Check(name, memcmp(&movevars, oraclevars, sizeof(movevars)) == 0, 1, 0);
-				Q_snprintfz(name, sizeof(name), "P1158 model %i/%i speculative model is not use", mode, ratio_case);
+				Q_snprintfz(name, sizeof(name), "P1158 model %i/%i speculative model is not use", mode, pool_case);
 				PMSrc_Check(name, PMSrc_BankGravityEnd(), 0, 0);
 			}
 			BZ_Free(oraclebody);
@@ -6376,8 +6349,8 @@ static void PMSrc_TestBankStartGravity(void)
 					PMSrc_CategorizePosition();
 					Q_snprintfz(name, sizeof(name), "P1158 fatigue %i/%i/%i actual contact", mode, posture, arm);
 					PMSrc_Check(name, pmove.onground, 1, 0);
-					Q_snprintfz(name, sizeof(name), "P1158 fatigue %i/%i/%i PRE-cost ratio", mode, posture, arm);
-					PMSrc_Check(name, PMSrc_StaminaRatio(), .5f, 0);
+					Q_snprintfz(name, sizeof(name), "P1158 fatigue %i/%i/%i strength before the jump", mode, posture, arm);
+					PMSrc_Check(name, PMSrc_TestStrength(), .5f, 0);
 					pmove.cmd.buttons = BUTTON_JUMP | (posture ? BUTTON_DUCK : 0);
 					PMSrc_BankGravityBegin(arm != 0);
 					if (arm == 1)
@@ -6389,8 +6362,8 @@ static void PMSrc_TestBankStartGravity(void)
 					PMSrc_FullWalkMove();
 					Q_snprintfz(name, sizeof(name), "P1158 fatigue %i/%i/%i actual jump acts", mode, posture, arm);
 					PMSrc_Check(name, pmove.jump_held && (pmove.oldbuttons & BUTTON_JUMP) && !pmove.onground, 1, 0);
-					Q_snprintfz(name, sizeof(name), "P1158 fatigue %i/%i/%i cost physically acts", mode, posture, arm);
-					PMSrc_Check(name, PMSrc_StaminaRatio(), .75f, 0);
+					Q_snprintfz(name, sizeof(name), "P1158 fatigue %i/%i/%i strength after the jump", mode, posture, arm);
+					PMSrc_Check(name, PMSrc_TestStrength(), .75f, 0);
 					expected_z = arm == 2 ? (mode == 0 ? 182.6875f : (mode == 1 ? 171.125f : 168.71875f)) :
 						(mode == 0 ? 131.3125f : 139.125f);
 					Q_snprintfz(name, sizeof(name), "P1158 fatigue %i/%i/%i accepted origin", mode, posture, arm);
@@ -6525,6 +6498,251 @@ static void PMSrc_TestBankStartGravity(void)
 	pms_maxspeed = maxspeed;
 }
 
+/*
+  Patch 3034: tiredness from jumping, whole commands through PMSrc_PlayerMove.
+
+  The speeds are measured in CS:S (de_dust2, gravity 800, friction 4, stopspeed
+  75), not taken from this code.  They have nine digits and every tick starts from
+  the last one's result, so rounding adds up: they are compared to 0.001.
+*/
+static void PMSrc_TestTiredBody (float pool, float speed)
+{	/* on a flat floor, moving along x, no key held */
+	memset (&pmove, 0, sizeof(pmove));
+	pmove.pm_type = PM_NORMAL;
+	pmove.skipent = -1;
+	VectorSet (pmove.player_mins, -16, -16, 0);
+	VectorSet (pmove.player_maxs, 16, 16, 62);
+	pmove.surfacefriction = 1;
+	pmove.stamina = pool;
+	pmove.velocity[0] = speed;
+	pmove.cmd.msec = 15;
+	pmove.numphysent = 1;
+	pmove.physents[0].info = 1;
+	pmove.physents[0].scale = 1;
+	VectorSet (pmove.physents[0].mins, -4096, -4096, -16);
+	VectorSet (pmove.physents[0].maxs, 4096, 4096, 0);
+}
+
+static qboolean PMSrc_TestTiredSame (const vec3_t origin, const vec3_t velocity)
+{
+	return !memcmp (origin, pmove.origin, sizeof(vec3_t)) && !memcmp (velocity, pmove.velocity, sizeof(vec3_t));
+}
+
+static void PMSrc_TestTired (void)
+{
+	static const float slide1300[] = {175.156097, 123.204544, 87.003746, 61.68116, 43.2948952,
+		29.4882545, 19.0675507, 11.1589622, 5.12054205};
+	static const float duck600[] = {207.652771, 173.059448, 144.713165};
+	static const float slide600_100hz[] = {220.834061, 195.362854, 173.087769, 153.581116, 136.475586,
+		121.455292, 108.248245, 96.6199722, 86.3680725, 77.3176193, 69.3172455, 62.0232201, 55.2822418,
+		49.0400047, 43.2477951, 37.8618355, 32.8427429, 28.1550503, 23.7667503, 19.6489315};
+	static const float slide600_133hz[] = {207.676605, 173.099625, 144.764114, 121.472343, 102.268288,
+		86.386734, 73.2134857, 61.9913025, 52.0239983, 43.1314125};	/* two ticks to a command */
+	static const struct
+	{
+		const char *name;
+		float pool, tick;
+		int msec, count;
+		qboolean ducked;
+		const float *speed;
+	} slides[] = {
+		{"pool 1300", 1300, 0.015f, 15, countof(slide1300), false, slide1300},
+		{"pool 600 ducked", 600, 0.015f, 15, countof(duck600), true, duck600},
+		{"pool 600 tick 0.01", 600, 0.01f, 10, countof(slide600_100hz), false, slide600_100hz},
+		{"pool 600 tick 0.0075", 600, 0.0075f, 15, countof(slide600_133hz), false, slide600_133hz},
+	};
+	/* upward speed of a take-off before gravity; a duck begins in the same tick */
+	static const float jumps[][2] = {{0, 301.993378}, {300, 285.640442}, {700, 262.688934},
+		{1000, 245.475311}, {1300, 228.261703}, {1800, 199.572327}};
+	static const float bad[] = {0, -19, NAN, INFINITY, -INFINITY};
+	static const float pools[] = {0, 300, 600, 700, 1300, 6000};
+	playermove_t *held = BZ_Malloc (sizeof(*held));
+	pms_state_t heldstate = *pms_ctx;
+	movevars_t mv = movevars;
+	vec3_t org, vel, model;
+	float coast;
+	int i, k, mode, posture;
+
+	memcpy (held, &pmove, sizeof(*held));
+	pms_bankgravity_observe = false;
+	movevars.physicsmode = PHYSMODE_SOURCE;
+	movevars.sourceversion = PMSRC_VERSION;
+	movevars.ticrate = 0.015f;
+	movevars.maxspeed = 250;
+	movevars.stepheight = 18;
+	movevars.edgefriction = 1;
+	movevars.watersinkspeed = 60;
+	movevars.autobunny = true;
+	movevars.normalizejump = movevars.ktjump = movevars.ladders = movevars.slide = 0;
+
+	for (i = 0; i < countof(slides); i++)
+	{
+		movevars.ticrate = slides[i].tick;
+		PMSrc_TestTiredBody (slides[i].pool, 250);
+		pmove.cmd.msec = slides[i].msec;
+		pmove.ducked = slides[i].ducked;
+		pmove.cmd.buttons = pmove.oldbuttons = slides[i].ducked ? BUTTON_DUCK : 0;
+		for (k = 1; k <= slides[i].count; k++)
+		{
+			PMSrc_PlayerMove (1);
+			PMSrc_Check (va("P3034 slide, %s, command %i", slides[i].name, k), pmove.velocity[0], slides[i].speed[k-1], 0.001f);
+		}
+		PMSrc_Check (va("P3034 slide, %s, pool left", slides[i].name), pmove.stamina, slides[i].pool - slides[i].msec * slides[i].count, 0);
+	}
+	movevars.ticrate = 0.015f;
+	PMSrc_TestTiredBody (6000, 250);
+	PMSrc_PlayerMove (1);
+	PMSrc_Check ("P3034 slide, pool 6000 stops at once", pmove.velocity[0], 0, 0);
+
+	for (i = 0; i < countof(jumps); i++)
+	{
+		PMSrc_TestTiredBody (jumps[i][0], 250);
+		pmove.cmd.buttons = BUTTON_JUMP | BUTTON_DUCK;
+		PMSrc_PlayerMove (1);
+		PMSrc_Check (va("P3034 take-off, pool %g, up", jumps[i][0]), pmove.velocity[2], jumps[i][1] - 800*0.015f, 0.001f);
+		PMSrc_Check (va("P3034 take-off, pool %g, flat speed", jumps[i][0]), pmove.velocity[0], 250, 0);
+		PMSrc_Check (va("P3034 take-off, pool %g, pool after", jumps[i][0]), pmove.stamina, 1315.78943, 0.001f);
+	}
+	/* Our own rule: CS:S pushes this one down into the floor. */
+	PMSrc_TestTiredBody (6000, 0);
+	pmove.cmd.buttons = BUTTON_JUMP | BUTTON_DUCK;
+	PMSrc_PlayerMove (1);
+	PMSrc_Check ("P3034 take-off, pool 6000 stays down", pmove.velocity[2], 0, 0);
+
+	for (i = 0; i < 3; i++)
+	{	/* pm_staminalandcost must not matter */
+		movevars.staminalandcost = i * 20;
+		PMSrc_TestTiredBody (300, 250);
+		pmove.origin[2] = 3;
+		pmove.velocity[2] = -400;
+		PMSrc_PlayerMove (1);
+		PMSrc_Check ("P3034 landing, on the ground", pmove.onground, 1, 0);
+		PMSrc_Check ("P3034 landing, flat speed", pmove.velocity[0], 250, 0);
+		PMSrc_Check ("P3034 landing, pool", pmove.stamina, 285, 0);
+	}
+
+	for (i = 0; i < countof(pools) - 1; i++)
+	{
+		PMSrc_TestTiredBody (pools[i], 100);
+		PMSrc_PlayerMove (1);
+		coast = pmove.velocity[0];
+		PMSrc_TestTiredBody (pools[i], 100);
+		pmove.cmd.forwardmove = 400;
+		PMSrc_PlayerMove (1);
+		PMSrc_Check (va("P3034 pool %g, push of a held key", pools[i]), pmove.velocity[0] - coast, 18.75f, 0.001f);
+		PMSrc_Check (va("P3034 pool %g, speed limit", pools[i]), PMSrc_EffectiveMaxSpeed (), 250, 0);
+	}
+	PMSrc_TestTiredBody (30, 250);
+	pmove.cmd.forwardmove = 400;
+	PMSrc_PlayerMove (1);
+	PMSrc_Check ("P3034 pool 30, top speed with a held key", pmove.velocity[0], 250, 0.001f);
+
+	/* In the air, swimming and on a slide without ground: the same bits with every pool. */
+	for (mode = 0; mode < 3; mode++)
+	{
+		static const char *const names[] = {"air", "swimming", "slide without ground"};
+		for (i = 0; i < countof(pools); i++)
+		{
+			PMSrc_TestTiredBody (pools[i], 250);
+			pmove.cmd.sidemove = 400;
+			if (mode == 0)
+				VectorSet (pmove.origin, 0, 0, 512);
+			else if (mode == 2)
+				pmove.momslide = PMSLIDE_ACTIVE;
+			if (mode != 1)
+				PMSrc_PlayerMove (1);
+			else
+			{	/* no map, so no water to find: swim by hand, slow enough for the key to push, feet on the floor */
+				pmove.velocity[0] = 50;
+				pmove.onground = true;
+				pmove.waterlevel = 3;
+				pmove.watertype = FTECONTENTS_WATER;
+				pms_sidemove = 400;
+				PMSrc_FullWalkMove ();
+			}
+			if (!i)
+			{
+				VectorCopy (pmove.origin, org);
+				VectorCopy (pmove.velocity, vel);
+				PMSrc_Check (va("P3034 %s, the key acts", names[mode]), pmove.velocity[1] != 0, 1, 0);
+				if (mode != 1)
+					PMSrc_Check (va("P3034 %s, no ground", names[mode]), pmove.onground, 0, 0);
+			}
+			else
+				PMSrc_Check (va("P3034 %s, pool %g changes nothing", names[mode], pools[i]), PMSrc_TestTiredSame (org, vel), 1, 0);
+		}
+	}
+
+	/* pm_stamina 0: a pool that is left over moves nobody, and still runs out. */
+	for (mode = 0; mode < 3; mode++)
+	{
+		static const char *const names[] = {"slide", "held key", "take-off"};
+		for (i = 0; i < 3; i++)
+		{	/* rested and on, rested and off, tired and off */
+			movevars.stamina = !i;
+			PMSrc_TestTiredBody (i == 2 ? 1300 : 0, 250);
+			pmove.cmd.sidemove = mode == 1 ? 400 : 0;
+			pmove.cmd.buttons = mode == 2 ? BUTTON_JUMP : 0;
+			PMSrc_PlayerMove (1);
+			if (!i)
+			{
+				VectorCopy (pmove.origin, org);
+				VectorCopy (pmove.velocity, vel);
+				continue;
+			}
+			PMSrc_Check (va("P3034 off, %s, %s: same bits", names[mode], i == 1 ? "rested" : "pool 1300"), PMSrc_TestTiredSame (org, vel), 1, 0);
+			PMSrc_Check (va("P3034 off, %s, pool after", names[mode]), pmove.stamina, i == 1 ? 0 : 1285, 0);
+		}
+	}
+	movevars.stamina = 1;
+
+	for (i = 0; i < countof(bad); i++)
+	{
+		movevars.staminarecovery = bad[i];
+		PMSrc_TestTiredBody (900, 250);
+		PMSrc_PlayerMove (1);
+		PMSrc_Check (va("P3034 recovery %g counts as 19", bad[i]), pmove.velocity[0], 193.693542, 0.001f);
+		movevars.staminarecovery = 19;
+
+		movevars.staminajumpcost = bad[i];
+		PMSrc_TestTiredBody (300, 250);
+		pmove.cmd.buttons = BUTTON_JUMP | BUTTON_DUCK;
+		PMSrc_PlayerMove (1);
+		PMSrc_Check (va("P3034 cost %g, still tired from before", bad[i]), pmove.velocity[2], 285.640442 - 800*0.015f, 0.001f);
+		PMSrc_Check (va("P3034 cost %g, a jump does not tire", bad[i]), pmove.stamina, 285, 0);
+		movevars.staminajumpcost = 25;
+
+		PMSrc_TestTiredBody (bad[i], 250);
+		PMSrc_PlayerMove (1);
+		PMSrc_Check (va("P3034 pool %g is rested", bad[i]), pmove.velocity[0], 235, 0.001f);
+	}
+
+	/* The gravity observer's model of a jump against the jump itself. */
+	for (mode = 0; mode < 3; mode++)
+	for (posture = 0; posture < 3; posture++)
+	for (i = 0; i < countof(pools); i++)
+	{
+		movevars.normalizejump = mode != 0;
+		movevars.jumpaddrise = mode == 2;
+		PMSrc_TestTiredBody (pools[i], 250);
+		pmove.onground = true;
+		pmove.ducked = posture == 1;
+		pmove.ducking = posture == 2;
+		pmove.cmd.buttons = BUTTON_JUMP;
+		VectorSet (pmove.velocity, 250, 0, -6);
+		VectorCopy (pmove.velocity, model);
+		k = PMSrc_BankGravityJumpStaminaDefault () && PMSrc_BankGravityJumpDefault (model);
+		PMSrc_Check (va("P3034 observer %i/%i, pool %g: jumps", mode, posture, pools[i]), k && PMSrc_CheckJumpButton (), 1, 0);
+		PMSrc_CheckVelocity ();
+		PMSrc_Check (va("P3034 observer %i/%i, pool %g: same bits", mode, posture, pools[i]), !memcmp (model, pmove.velocity, sizeof(model)), 1, 0);
+	}
+
+	movevars = mv;
+	*pms_ctx = heldstate;
+	memcpy (&pmove, held, sizeof(*held));
+	BZ_Free (held);
+}
+
 static void PMSrc_SelfTest_f (void)
 {
 	vec3_t save_vel, save_org, wishdir, out, normal;
@@ -6593,7 +6811,6 @@ static void PMSrc_SelfTest_f (void)
 	movevars.noclipspeed		= 4;
 	movevars.stamina			= 1;
 	movevars.staminajumpcost	= 25;
-	movevars.staminalandcost	= 20;
 	movevars.staminarecovery	= 19;
 	/* The jump block below drives BOTH modes and sets this itself; seed it to
 	   stock so anything before it reads the Source behaviour. */
@@ -6611,7 +6828,7 @@ static void PMSrc_SelfTest_f (void)
 	movevars.rampretrace		= 0.2;
 	pmove.stamina				= 0;
 	Con_Printf ("^7testing against:  accel=5 airaccel=150 fric=4 stop=75 grav=800 jump=301.993 aircap=30\n");
-	Con_Printf ("^7                  stamina jump=25 land=20 recovery=19, hull 62/45, view 64/47,\n");
+	Con_Printf ("^7                  stamina jump=25 recovery=19, hull 62/45, view 64/47,\n");
 	Con_Printf ("^7                  viewscale 0.5 (air duck shift 8.5), noclip 4x\n");
 
 	/* --- Patch 172: the parameters that used to be constants -------------
@@ -7014,8 +7231,8 @@ static void PMSrc_SelfTest_f (void)
 	   Reported as "ensure the player is crouching correctly like in source, I
 	   believe when you're in the air and duck, you lose hull from the top and
 	   bottom".  Patch 241 answered NO, citing
-	   gamemovement_momentummod.cpp:4174-4203 and its
-	   `viewDelta = hullSizeNormal - hullSizeCrouch` -- "the FULL delta, not half".
+	   gamemovement_momentummod.cpp:4174-4203, which takes the hulls' height
+	   difference whole -- "the FULL delta, not half".
 
 	   THAT ANSWER WAS WRONG AND THE REPORT WAS RIGHT.  That file is Momentum's
 	   BASE class, CGameMovement.  CMomentumGameMovement::FinishDuck overrides it
@@ -7145,40 +7362,9 @@ static void PMSrc_SelfTest_f (void)
 		pmove.ducked = saveducked;
 	}
 
-	/* --- Stamina -------------------------------------------------------- */
-	/* The pool is milliseconds and the ratio reads it back as a fraction of
-	   STAMINA_MAX: a full jump charge is (25/19)*1000 = 1315.8 ms, which is
-	   exactly a 25% penalty, recovering linearly over that same 1.32 s. */
-	{
-		float jumpms = (25.0f / 19.0f) * 1000.0f;
-		float landms = (20.0f / 19.0f) * 1000.0f;
-
-		pmove.stamina = 0;
-		PMSrc_Check ("Stamina fresh -> no penalty", PMSrc_StaminaRatio(), 1.0f, 0.0001f);
-
-		PMSrc_StaminaSpend (25);
-		PMSrc_Check ("Stamina jump charge (ms)", pmove.stamina, jumpms, 0.01f);
-		PMSrc_Check ("Stamina after jump -> 0.75", PMSrc_StaminaRatio(), 0.75f, 0.0001f);
-
-		PMSrc_StaminaSpend (20);
-		PMSrc_Check ("Stamina land charge (ms)", pmove.stamina, landms, 0.01f);
-		PMSrc_Check ("Stamina after land -> 0.80", PMSrc_StaminaRatio(), 0.80f, 0.0001f);
-
-		/* Half the pool drained is half the penalty -- it is linear in ms. */
-		pmove.stamina = jumpms * 0.5f;
-		PMSrc_Check ("Stamina half-recovered -> 0.875", PMSrc_StaminaRatio(), 0.875f, 0.0001f);
-
-		/* One tick of ReduceTimers is 15 ms flat, so a jump charge is gone
-		   after 1315.8/15 = 87.7 ticks, i.e. 1.32 s. */
-		PMSrc_Check ("Stamina recovery time (s)", jumpms * 0.001f, 25.0f/19.0f, 0.0001f);
-
-		/* Off by cvar must be a true no-op, not a small penalty. */
-		movevars.stamina = 0;
-		pmove.stamina = jumpms;
-		PMSrc_Check ("Stamina disabled -> no penalty", PMSrc_StaminaRatio(), 1.0f, 0.0001f);
-		movevars.stamina = 1;
-		pmove.stamina = 0;
-	}
+	/* --- Tiredness from jumping (Patch 3034) ------------------------------ */
+	PMSrc_TestTired ();
+	pmove.stamina = 0;
 
 	/* --- Duck eye height ------------------------------------------------ */
 	/* SimpleSpline is smoothstep: flat at both ends, exactly half way at the

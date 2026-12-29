@@ -1920,7 +1920,33 @@ void SVQW_Modellist_f (void)
 	host_client->prespawn_allow_modellist = true;
 }
 
-void SV_SendClientPrespawnInfo(client_t *client)
+/*FTESurf Patch 2786: the sign-on goes out one reliable message at a time, and the next waits for the client to acknowledge
+  it: a round trip each, and up to 80 ms more, as a client that is loading answers 12.5 times a second. Each held some 720
+  bytes, so surf_trick_xmasjungle's 25 KB took 35 of them: 4.4 seconds of every join and map change at 100 ms ping, 7.8 at
+  200. A client that can put a split packet together again (NCF_FRAGABLE) gets as much at once as a new TCP connection
+  would. From its spawn on a message is one packet again: what is lost with a part of it is all of it.
+  Patch 2788: until then one that did not arrive goes again in smaller parts (Netchan_MessageCut).*/
+#define SIGNON_PACKETS 10
+static void SV_SignonMessageSize(client_t *client)
+{
+	netchan_t *chan = &client->netchan;
+	if (client->state >= cs_spawned)
+	{
+		if (client->signonmsgsize && !client->num_backbuf && chan->message.cursize <= client->signonmsgsize/2)
+		{
+			chan->message.maxsize = client->signonmsgsize;
+			client->signonmsgsize = 0;
+		}
+	}
+	else if (!client->signonmsgsize/*the probes raise mtu_cur meanwhile*/ && ISQWCLIENT(client) && (chan->flags & NCF_FRAGABLE)
+		&& chan->message.maxsize && chan->message.maxsize < SIGNON_PACKETS*chan->mtu_cur && SIGNON_PACKETS*chan->mtu_cur < sizeof(chan->message_buf)/2)
+	{
+		client->signonmsgsize = chan->message.maxsize;
+		chan->message.maxsize = SIGNON_PACKETS*chan->mtu_cur;
+	}
+}
+
+static void SV_WriteClientPrespawnInfo(client_t *client, int maxsize)
 {
 	qboolean started;
 	int i;
@@ -1928,25 +1954,8 @@ void SV_SendClientPrespawnInfo(client_t *client)
 	staticsound_state_t *sound;
 	edict_t *ent;
 	svcustomtents_t *ctent;
-	int maxsize;
 	//much of this function is written to fill packets enough to overflow them (assuming max packet sizes are large enough), but some bits are lazy and just backbuffer as needed.
 	//FIXME: have per-stage indicies, to allow returning to a previous stage when new precaches or whatever get added
-
-	if (client->num_backbuf || client->prespawn_stage == PRESPAWN_COMPLETED)
-	{
-		//don't spam too much.
-		return;
-	}
-
-	//just because we CAN generate huge messages doesn't mean that we should.
-	//try to keep packets within reasonable sizes so that we don't trigger insane burst+packetloss on map changes.
-	maxsize = client->netchan.message.maxsize/2;
-	if (client->netchan.mtu_cur && maxsize > client->netchan.mtu_cur-200)
-	{
-		maxsize = client->netchan.mtu_cur-200;
-		if (maxsize < 500)
-			maxsize = 500;
-	}
 
 	if (client->prespawn_stage == PRESPAWN_PROTOCOLSWITCH)
 	{
@@ -2737,6 +2746,42 @@ void SV_SendClientPrespawnInfo(client_t *client)
 			}
 		}
 	}
+}
+
+void SV_SendClientPrespawnInfo(client_t *client)
+{
+	sizebuf_t *msg = &client->netchan.message;
+	int maxsize, limit, was;
+
+	SV_SignonMessageSize(client);
+
+	if (client->num_backbuf || client->prespawn_stage == PRESPAWN_COMPLETED)
+	{
+		//don't spam too much.
+		return;
+	}
+
+	//just because we CAN generate huge messages doesn't mean that we should.
+	//try to keep packets within reasonable sizes so that we don't trigger insane burst+packetloss on map changes.
+	maxsize = (client->signonmsgsize?client->signonmsgsize:msg->maxsize)/2;
+	if (client->netchan.mtu_cur && maxsize > client->netchan.mtu_cur-200)
+	{
+		maxsize = client->netchan.mtu_cur-200;
+		if (maxsize < 500)
+			maxsize = 500;
+	}
+	if (!client->signonmsgsize)
+	{
+		SV_WriteClientPrespawnInfo(client, maxsize);
+		return;
+	}
+	limit = msg->maxsize - MAX_QWMSGLEN;	//room for what one step writes past its size
+	do
+	{	//as many of those as the message holds
+		was = msg->cursize;
+		Netchan_MessageCut(&client->netchan, maxsize);
+		SV_WriteClientPrespawnInfo(client, was + maxsize);
+	} while (msg->cursize > was && msg->cursize < limit && !client->num_backbuf && client->prespawn_stage != PRESPAWN_COMPLETED);
 }
 
 /*
@@ -5096,9 +5141,14 @@ void SV_BeginDownload_f(void)
 		host_client->download = NULL;
 	}
 
-	result = SV_LocateDownload(name, &loc, &redirection, false);
+	if (!strcmp(name, "csprogs.dat.gz") && SV_AllowDownload("csprogs.dat") && (host_client->download = SV_CSQCPack_Open()))
+		result = 0;	//FTESurf Patch 2787: not a file, the packed copy of what the serverinfo advertises
+	else
+		result = SV_LocateDownload(name, &loc, &redirection, false);
 
-	if (result == DLERR_SV_PACKAGE)
+	if (host_client->download)
+		;
+	else if (result == DLERR_SV_PACKAGE)
 	{
 		//package download
 		result = 0;
@@ -8053,6 +8103,8 @@ static void SV_QCAcctDecay(client_t *c)
 static qboolean SV_QCAcctInDebt(client_t *c)
 {
 	SV_QCAcctDecay(c);
+	if (c->netchan.remote_address.type == NA_LOOPBACK)
+		return false;	//FTESurf Patch 2751: the game's own player. Loading a long run owed for up to a minute, and their save and load keys did nothing
 	return (sv_clientqc_bytes.value > 0 && c->qcacct_bytes > sv_clientqc_bytes.value)
 		|| (sv_clientqc_temps.value > 0 && c->qcacct_temps > sv_clientqc_temps.value)
 		|| (sv_clientqc_ms.value > 0 && c->qcacct_ms > sv_clientqc_ms.value);
@@ -8396,11 +8448,33 @@ static void SV_ExecuteUserCommandBody (const char *s, qboolean fromQC)
 	SV_QCAcctEnd(&m);
 }
 
+#ifdef SERVERONLY
+sv_slowcmd_t sv_slowcmd;
+#endif
 void SV_ExecuteUserCommand (const char *s, qboolean fromQC)
 {
 	client_t *client = host_client;
 	SV_HeldSourceBoundary(client, fromQC ? HELD_EFFECT : HELD_COMMAND_ENTER);
 	if (!fromQC) SV_HeldSourceCommand(client,s,true);
+#ifdef SERVERONLY
+	if (!fromQC && sv_showwakes.value)
+	{	//FTESurf Patch 2783
+		double t = Sys_DoubleTime();
+		char name[sizeof(sv_slowcmd.name)];
+		size_t i;
+		for (i = 0; i < sizeof(name)-1 && ((s[i] >= 'a' && s[i] <= 'z') || (s[i] >= '0' && s[i] <= '9') || s[i] == '_'); i++)
+			name[i] = s[i];	//a client's text: only what a command's name is made of
+		name[i] = 0;
+		SV_ExecuteUserCommandBody(s, fromQC);
+		t = Sys_DoubleTime() - t;
+		if (t > sv_slowcmd.secs)
+		{
+			sv_slowcmd.secs = t;
+			memcpy(sv_slowcmd.name, name, sizeof(name));
+		}
+	}
+	else
+#endif
 	SV_ExecuteUserCommandBody(s, fromQC);
 	if (!fromQC) SV_HeldSourceCommand(client,s,false);
 	SV_HeldSourceBoundary(client, fromQC ? HELD_EFFECT : HELD_COMMAND_EXIT);
@@ -8789,6 +8863,12 @@ static void AddLinksToPmove (world_t *w, wedict_t *player, areagridlink_t *node)
 	for (l = node->l.next ; l != &node->l ; l = next)
 	{
 		next = l->next;
+		for (i=0 ; i<3 ; i++)
+			if (((areagridlink_t*)l)->absmin[i] > pmove_maxs[i]
+			|| ((areagridlink_t*)l)->absmax[i] < pmove_mins[i])
+				break;
+		if (i != 3)
+			continue;
 		check = ((areagridlink_t*)l)->ed;
 
 		if (check->gridareasequence == areagridsequence)
@@ -8815,14 +8895,6 @@ static void AddLinksToPmove (world_t *w, wedict_t *player, areagridlink_t *node)
 			//|| (solid == SOLID_PHASEH2 && progstype == PROG_H2) //logically matches hexen2, but I hate it
 			)
 		{
-
-			for (i=0 ; i<3 ; i++)
-				if (check->v->absmin[i] > pmove_maxs[i]
-				|| check->v->absmax[i] < pmove_mins[i])
-					break;
-			if (i != 3)
-				continue;
-
 			if (!AddEntityToPmove(w, player, check))
 				break;
 		}

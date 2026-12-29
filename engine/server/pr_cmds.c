@@ -344,6 +344,7 @@ static void ASMCALL StateOp (pubprogfuncs_t *prinst, float var, func_t func)
 		vars->nextthink = pr_global_struct->time+0.1;
 	vars->think = func;
 	vars->frame = var;
+	ED_WRITTEN(prinst, PROG_TO_EDICT(prinst, pr_global_struct->self));
 }
 #ifdef HEXEN2
 static void ASMCALL CStateOp (pubprogfuncs_t *prinst, float first, float last, func_t currentfunc)
@@ -358,6 +359,7 @@ static void ASMCALL CStateOp (pubprogfuncs_t *prinst, float first, float last, f
 	else
 		e->v->nextthink = pr_global_struct->time+0.1;
 	e->v->think = currentfunc;
+	ED_WRITTEN(prinst, e);
 
 	if (pr_global_ptrs->cycle_wrapped)
 		pr_global_struct->cycle_wrapped = false;
@@ -400,6 +402,7 @@ static void ASMCALL CWStateOp (pubprogfuncs_t *prinst, float first, float last, 
 	else
 		e->v->nextthink = pr_global_struct->time+0.1;
 	e->v->think = currentfunc;
+	ED_WRITTEN(prinst, e);
 
 	if (pr_global_ptrs->cycle_wrapped)
 		pr_global_struct->cycle_wrapped = false;
@@ -435,6 +438,7 @@ static void ASMCALL ThinkTimeOp (pubprogfuncs_t *prinst, edict_t *ed, float var)
 {
 	stdentvars_t *vars = ed->v;
 	vars->nextthink = pr_global_struct->time+var;
+	ED_WRITTEN(prinst, ed);
 }
 #endif
 
@@ -3257,6 +3261,7 @@ void PF_setmodel_Internal (pubprogfuncs_t *prinst, edict_t *e, const char *m)
 
 	prinst->SetStringField(prinst, e, &e->v->model, m, true);
 	e->v->modelindex = i;
+	ED_WRITTEN(prinst, e);
 
 	// if it is an inline model, get the size information for it
 	if (m && (m[0] == '*' || (*m&&progstype == PROG_H2)))
@@ -12696,6 +12701,7 @@ static BuiltinList_t BuiltinList[] = {				//nq	qw		h2		ebfs
 	{"memalloc",		PF_memalloc,		0,		0,		0,		384,	D("__variant*(int size)", "Allocate an arbitary block of memory")},
 	{"memrealloc",		PF_memrealloc,		0,		0,		0,		0,		D("__variant*(void *oldptr, int newsize)", "Allocate a new block of memory to replace an old one.")},
 	{"memfree",			PF_memfree,			0,		0,		0,		385,	D("void(__variant *ptr)", "Frees a block of memory that was allocated with memfree")},
+	{"memnostrings",	PF_memnostrings,	0,		0,		0,		0,		D("float(__variant *ptr)", "The script's promise that this memalloc block never holds a string: the string collector skips it. Returns 1 if it does.")},	//FTESurf Patch 2774: the server's too
 	{"memcmp",			PF_memcmp,			0,		0,		0,		0,		D("int(__variant *dst, __variant *src, int size, optional int dstoffset, int srcoffset)", "Compares two blocks of memory. Returns 0 if equal.")},
 	{"memcpy",			PF_memcpy,			0,		0,		0,		386,	D("void(__variant *dst, __variant *src, int size, optional int dstoffset, int srcoffset)", "Copys memory from one location to another")},
 	{"memfill8",		PF_memfill8,		0,		0,		0,		387,	D("void(__variant *dst, int val, int size, optional int offset)", "Sets an entire block of memory to a specified value. Pretty much always 0.")},
@@ -13019,6 +13025,11 @@ static BuiltinList_t BuiltinList[] = {				//nq	qw		h2		ebfs
 	//wrath extras...
 	{"fcopy",			PF_fcopy,			0,		0,		0,		650,	D("float(string src, string dst)",	"Equivelent to fopen+fread+fwrite+fclose from QC (ie: reads from $gamedir/data/ or $gamedir, but always writes to $gamedir/data/ )")},
 	{"fcopyrange",		PF_fcopyrange,		0,		0,		0,		0,	D("int(string src, int ofs, int len, string dst, float append)", "FTESurf Patch 375: copies len bytes of src from ofs onto dst (appended, or replacing it). Returns the bytes copied or -1.")},
+	{"buf_readlines",	PF_buf_readlines,	0,		0,		0,		0,	D("float(filestream fh, strbuf buf, float max, optional float limit)", "FTESurf Patch 2749: appends lines of a file opened FILE_READ to a buffer, max (0: all) at the most. With a limit, up to the first line that is blank or whose number is above it. Returns how many.")},
+	{"buf_matchfile",	PF_buf_matchfile,	0,		0,		0,		0,	D("float(string filename, strbuf buf, float count)", "FTESurf Patch 2749: true when the file is exactly the first count rows of the buffer.")},
+	{"buf_digestchain",	PF_buf_digestchain,	0,		0,		0,		0,	D("string(strbuf buf, float first, float count, string h, optional strbuf marks, optional float step)", "FTESurf Patch 2749: h = digest_hex(\"SHA256\", h, \"\\n\", row) over count rows from first; marks[n/step] gets it after each row n that is a multiple of step.")},
+	{"buf_tally",		PF_buf_tally,		0,		0,		0,		0,	D("string(strbuf buf, float first, float count, string words)", "FTESurf Patch 2749: how many rows begin with each of words (one a line; a row counts for the first that fits) and the last such row's index or -1: \"n last n last ...\".")},
+	{"buf_diffcols",	PF_buf_diffcols,	0,		0,		0,		0,	D("string(strbuf buf, float first, float count, string word, float cols, float a, float b, float n)", "FTESurf Patch 2749: of the rows that begin with word and have cols words: how many, the last's index, how many whose words a..a+n-1 and b..b+n-1 differ as numbers, the first of those's index; -1 for none. \"\" when a row holds more than plain numbers and words.")},
 	{"fappendrange",	PF_fappendrange,	0,		0,		0,		0,	D("int(filestream fh, string src, int ofs, int len)", "FTESurf Patch 375: appends len bytes of src from ofs to an open FILE_WRITESTREAM. Returns the bytes copied or -1.")},
 	{"frename",			PF_frename,			0,		0,		0,		651,	D("float(string src, string dst)",	"Renames the file, returning 0 on success. Both paths are relative to the data/ subdir.")},
 	{"fremove",			PF_fremove,			0,		0,		0,		652,	D("float(string fname)",	"Deletes the named file - path is relative to data/ subdir, like fopen's FILE_WRITE. Returns 0 on success.")},

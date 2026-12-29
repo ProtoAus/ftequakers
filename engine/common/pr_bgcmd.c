@@ -88,6 +88,7 @@ void *PR_PointerToNative_MoInvalidate(pubprogfuncs_t *inst, pint_t ptr, size_t o
 #include "xmmintrin.h"
 #endif
 
+static cvar_t pr_find_index = CVARD("pr_find_index", "1", "Game code finds entities by name with the help of a hash. 0 compares every name, 2 does both and reports a difference.");
 void PF_Common_RegisterCvars(void)
 {
 #ifndef QUAKETC
@@ -119,6 +120,7 @@ void PF_Common_RegisterCvars(void)
 
 
 	Cvar_Register (&sv_gameplayfix_blowupfallenzombies, cvargroup_progs);
+	Cvar_Register (&pr_find_index, cvargroup_progs);	//FTESurf Patch 3030
 	Cvar_Register (&sv_gameplayfix_findradiusdistancetobox, cvargroup_progs);
 	Cvar_Register (&sv_gameplayfix_linknonsolid, cvargroup_progs);
 	Cvar_Register (&sv_gameplayfix_droptofloorstartsolid, cvargroup_progs);
@@ -1595,6 +1597,7 @@ void QCBUILTIN PF_setattachment(pubprogfuncs_t *prinst, struct globalvars_s *pr_
 
 	e->xv->tag_entity = EDICT_TO_PROG(prinst, tagentity);
 	e->xv->tag_index = tagidx;
+	ED_WRITTEN(prinst, e);
 }
 
 #ifndef TERRAIN
@@ -1856,6 +1859,12 @@ void QCBUILTIN PF_FindString (pubprogfuncs_t *prinst, struct globalvars_s *pr_gl
 	}
 	else
 	{	//should be safe to assume that null is empty and thus never a match. speed
+		int found = pr_find_index.ival ? PR_FindStringField(prinst, f, e+1, s) : -1;	//FTESurf Patch 3030
+		if (found >= 0 && pr_find_index.ival != 2)
+		{
+			RETURN_EDICT(prinst, WEDICT_NUM_PB(prinst, found));	//0 is the world
+			return;
+		}
 		for (e++ ; e < *prinst->parms->num_edicts ; e++)
 		{
 			ed = WEDICT_NUM_PB(prinst, e);
@@ -1866,10 +1875,14 @@ void QCBUILTIN PF_FindString (pubprogfuncs_t *prinst, struct globalvars_s *pr_gl
 				continue;
 			if (!strcmp(PR_GetString(prinst, t),s))
 			{
+				if (found >= 0 && found != e)
+					Con_Printf(CON_ERROR"pr_find_index: \"%s\" is entity %i, not %i\n", s, e, found);
 				RETURN_EDICT(prinst, ed);
 				return;
 			}
 		}
+		if (found > 0)
+			Con_Printf(CON_ERROR"pr_find_index: \"%s\" is no entity, not %i\n", s, found);
 	}
 
 	RETURN_EDICT(prinst, *prinst->parms->edicts);
@@ -3819,9 +3832,62 @@ void QCBUILTIN PF_fclose (pubprogfuncs_t *prinst, struct globalvars_s *pr_global
 	PF_fclose_i(fnum);
 }
 
-void QCBUILTIN PF_fgets (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+//one line of a file held in memory, without its \n and any \r. false: there is no more.
+static qboolean PF_fgets_internal (pf_fopen_files_t *f, char *out, size_t outsize)
 {
 	char c, *s, *o, *max, *eof;
+
+	o = out;
+	max = o + outsize-1;
+	s = f->data+f->ofs;
+	eof = f->data+f->len;
+
+	*o = 0;
+	if (s >= eof)
+		return false;	//EOF
+
+	{	//FTESurf Patch 2749: a plain line at once
+		char *nl = memchr(s, '\n', eof-s);
+		size_t len = (nl?nl:eof) - s;
+		if (len < outsize-1 && !memchr(s, '\r', len) && !memchr(s, 0, len))
+		{
+			memcpy(o, s, len);
+			o[len] = 0;
+			f->ofs += len + (nl?1:0);
+			return true;
+		}
+	}
+
+	while(s < eof)
+	{
+		c = *s++;
+		if (c == '\n')
+			break;
+		if (c == '\r')
+			continue;
+
+		if (c == 0)
+		{	//modified utf-8, woo. but don't double-encode other chars.
+			if (o+1 >= max)
+				break;
+			*o++ = 0xc0;
+			*o++ = 0x80;
+		}
+		else
+		{
+			if (o == max)
+				break;
+			*o++ = c;
+		}
+	}
+	*o = '\0';
+
+	f->ofs = s - f->data;
+	return true;
+}
+
+void QCBUILTIN PF_fgets (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
 	int fnum = G_FLOAT(OFS_PARM0) - FIRST_QC_FILE_INDEX;
 	char pr_string_temp[4096];
 
@@ -3880,44 +3946,10 @@ void QCBUILTIN PF_fgets (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals
 	else
 	{
 		//read up to the next \n, ignoring any \rs.
-		o = pr_string_temp;
-		max = o + sizeof(pr_string_temp)-1;
-		s = pf_fopen_files[fnum].data+pf_fopen_files[fnum].ofs;
-		eof = pf_fopen_files[fnum].data+pf_fopen_files[fnum].len;
-		
-		if (s >= eof)
-		{
+		if (!PF_fgets_internal(&pf_fopen_files[fnum], pr_string_temp, sizeof(pr_string_temp)))
 			G_INT(OFS_RETURN) = 0;	//EOF
-			return;
-		}
-
-		while(s < eof)
-		{
-			c = *s++;
-			if (c == '\n' && pf_fopen_files[fnum].accessmode != FRIK_FILE_READNL)
-				break;
-			if (c == '\r' && pf_fopen_files[fnum].accessmode != FRIK_FILE_READNL)
-				continue;
-
-			if (c == 0)
-			{	//modified utf-8, woo. but don't double-encode other chars.
-				if (o+1 >= max)
-					break;
-				*o++ = 0xc0;
-				*o++ = 0x80;
-			}
-			else
-			{
-				if (o == max)
-					break;
-				*o++ = c;
-			}
-		}
-		*o = '\0';
-
-		pf_fopen_files[fnum].ofs = s - pf_fopen_files[fnum].data;
-
-		RETURN_TSTRING(pr_string_temp);
+		else
+			RETURN_TSTRING(pr_string_temp);
 	}
 }
 
@@ -4540,6 +4572,8 @@ typedef struct prvmsearch_s {
 		time_t mtime;
 		searchpathfuncs_t *package;
 	} *entry;
+	unsigned int *index;		//FTESurf Patch 2784: entry+1 by name while it is filled, or NULL
+	unsigned int indexsize;		//a power of two, at least twice the entries
 	char *pattern;
 	unsigned int flags;
 	unsigned int fsflags;
@@ -4609,19 +4643,39 @@ static int QDECL search_name_sort(const void *av, const void *bv)
 	return ret;
 }
 
+unsigned int Hash_KeyInsensitive(const char *name, unsigned int modulus);
+/*FTESurf Patch 2784: whether the name is in the list already, and if not, where its place in the index is. Each name was
+  compared with every one before it: a search for maps/ *.bsp on the lobbies (2,400 maps) was 2.9 million compares, 75 ms
+  in one frame, on each map's first !maps.*/
+static qboolean search_known(prvmsearch_t *s, const char *name)
+{
+	unsigned int i;
+	if ((unsigned int)s->entries*2 >= s->indexsize)
+	{
+		unsigned int size = s->indexsize?s->indexsize*4:256, j;
+		unsigned int *index = Z_Malloc(sizeof(*index)*size);
+		for (j = 0; j < (unsigned int)s->entries; j++)
+		{
+			for (i = Hash_KeyInsensitive(s->entry[j].name, size); index[i]; i = (i+1)&(size-1))
+				;
+			index[i] = j+1;
+		}
+		Z_Free(s->index);
+		s->index = index;
+		s->indexsize = size;
+	}
+	for (i = Hash_KeyInsensitive(name, s->indexsize); s->index[i]; i = (i+1)&(s->indexsize-1))
+		if (!Q_strcasecmp(name, s->entry[s->index[i]-1].name))
+			return true;
+	s->index[i] = s->entries+1;	//the caller adds it
+	return false;
+}
 static int QDECL search_enumerate(const char *name, qofs_t fsize, time_t mtime, void *parm, searchpathfuncs_t *spath)
 {
 	prvmsearch_t *s = parm;
 
-	size_t i;
-	if (!(s->flags & QCSEARCH_ALLOWDUPES))
-	{
-		for (i = 0; i < s->entries; i++)
-		{
-			if (!Q_strcasecmp(name, s->entry[i].name))
-				return true;	//already in the list, apparently. try to avoid dupes.
-		}
-	}
+	if (!(s->flags & QCSEARCH_ALLOWDUPES) && search_known(s, name))
+		return true;	//already in the list, apparently. try to avoid dupes.
 
 	s->entry = BZ_Realloc(s->entry, ((s->entries+64)&~63) * sizeof(*s->entry));
 	s->entry[s->entries].name = BZ_Malloc(strlen(name)+1);
@@ -4705,6 +4759,9 @@ void QCBUILTIN PF_search_begin (pubprogfuncs_t *prinst, struct globalvars_s *pr_
 
 	Q_strncpyz(s->searchinfo.purepath, package?package:"", sizeof(s->searchinfo.purepath));
 	s->searchinfo.handle = COM_EnumerateFilesPackage(s->pattern, package?s->searchinfo.purepath:NULL, s->fsflags, search_enumerate, s);
+	Z_Free(s->index);	//P2784: the list is whole
+	s->index = NULL;
+	s->indexsize = 0;
 
 	if (flags&QCSEARCH_NAMESORT)
 		qsort(s->entry, s->entries, sizeof(*s->entry), search_name_sort);
@@ -5707,13 +5764,71 @@ void QCBUILTIN PF_stof (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
 }
 
 //tstring(float input) ftos
+/*FTESurf Patch 2810: the numbers scripts print most, with the C library's digits at a tenth of its cost. A float times a
+  power of ten up to 10^9 is exact in a double (24 + 21 bits), so rounding that product half to even is what printf does.
+  o needs room for 32. NULL: not one of these, ask the C library.*/
+static const unsigned int pf_pow10[] = {1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000, 1000000000};
+static char *PF_PutUInt(char *o, quint64_t n, int digits)
+{	//at least digits of them
+	char tmp[24], *t = tmp+sizeof(tmp);
+	while (n || digits > 0)
+	{
+		*--t = '0' + n%10;
+		n /= 10;
+		digits--;
+	}
+	memcpy(o, t, tmp+sizeof(tmp) - t);
+	return o + (tmp+sizeof(tmp) - t);
+}
+static char *PF_PutFloat(char *o, float v, qboolean general, int decimals)
+{	//general: %g. otherwise %.*f
+	double a = fabs(v), r;
+	quint64_t n;
+	if (!(a < 1e9) || decimals > 6)
+		return NULL;	//or not a number
+	if (general)
+	{
+		if (a == (unsigned int)a && a < 1000000)
+			decimals = 0;
+		else if (a < 0.0001 || a >= 999999.5)
+			return NULL;	//with an exponent
+		else
+		{	//six digits
+			for (decimals = 5; decimals > 0 && a*pf_pow10[decimals] >= 1000000; decimals--)
+				;
+			for (; a*pf_pow10[decimals] < 100000; decimals++)
+				;
+		}
+	}
+	r = a*pf_pow10[decimals];
+	n = (quint64_t)r;
+	r -= n;
+	if (r > 0.5 || (r == 0.5 && (n & 1)))
+		n++;
+	if (general)
+		while (decimals && !(n%10))
+			n /= 10, decimals--;
+	if (signbit(v))
+		*o++ = '-';
+	o = PF_PutUInt(o, n/pf_pow10[decimals], 1);
+	if (decimals)
+	{
+		*o++ = '.';
+		o = PF_PutUInt(o, n%pf_pow10[decimals], decimals);
+	}
+	*o = 0;
+	return o;
+}
+
 void QCBUILTIN PF_ftos (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
 {
 	float	v;
 	char pr_string_temp[64];
 	v = G_FLOAT(OFS_PARM0);
 
-	if (v == (int)v)
+	if (v == (int)v && v >= 0)
+		*PF_PutUInt(pr_string_temp, (unsigned int)v, 1) = 0;	//FTESurf Patch 2810
+	else if (v == (int)v)
 		sprintf (pr_string_temp, "%d",(int)v);
 	else if (pr_brokenfloatconvert.value)
 		sprintf (pr_string_temp, "%5.1f",v);
@@ -6563,7 +6678,7 @@ void QCBUILTIN PF_bufstr_set  (pubprogfuncs_t *prinst, struct globalvars_s *pr_g
 			return;
 		}
 		oldcount = strbuflist[bufno].allocated;
-		strbuflist[bufno].allocated = (index + 256);
+		strbuflist[bufno].allocated = (index + 256 + index/2);	//FTESurf Patch 2749: 256 at a time was a thousand copies for a long run's rows
 		strbuflist[bufno].strings = BZ_Realloc(strbuflist[bufno].strings, strbuflist[bufno].allocated*sizeof(char*));
 		memset(strbuflist[bufno].strings+oldcount, 0, (strbuflist[bufno].allocated - oldcount) * sizeof(char*));
 	}
@@ -6597,7 +6712,7 @@ static size_t PF_bufstr_add_internal(int bufno, const char *string, int appendon
 	{
 		int oldcount;
 		oldcount = strbuflist[bufno].allocated;
-		strbuflist[bufno].allocated = (index + 256);
+		strbuflist[bufno].allocated = (index + 256 + index/2);	//FTESurf Patch 2749: 256 at a time was a thousand copies for a long run's rows
 		strbuflist[bufno].strings = BZ_Realloc(strbuflist[bufno].strings, strbuflist[bufno].allocated*sizeof(char*));
 		memset(strbuflist[bufno].strings+oldcount, 0, (strbuflist[bufno].allocated - oldcount) * sizeof(char*));
 	}
@@ -6724,6 +6839,61 @@ static qboolean domatch(const char *str, const char *pattern, enum matchmethod_e
 		return wildcmp(pattern, str);
 	}
 }
+//string(strbuf buf, float first, float count, string word, float cols, float a, float b, float n) buf_diffcols
+//FTESurf Patch 2749: of the rows that begin with word and have cols words: "how many, the last, how many whose words a..a+n-1
+//and b..b+n-1 differ as numbers, the first of those"; -1 for a row there is none of. A row that tokenize might split
+//otherwise than at its blanks (a quote, a comment) makes the answer "": the caller has to read them itself.
+void QCBUILTIN PF_buf_diffcols (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	size_t bufno = G_FLOAT(OFS_PARM0)-BUFSTRBASE;
+	size_t first = max(0, G_FLOAT(OFS_PARM1)), count = max(0, G_FLOAT(OFS_PARM2)), i, len;
+	const char *word = PR_GetStringOfs(prinst, OFS_PARM3), *row, *s, *col[32];
+	int cols = G_FLOAT(OFS_PARM4), a = G_FLOAT(OFS_PARM5), b = G_FLOAT(OFS_PARM6), n = G_FLOAT(OFS_PARM7), c, k;
+	int rows = 0, last = -1, differ = 0, firstdiffer = -1;
+
+	G_INT(OFS_RETURN) = 0;
+	if (bufno >= strbufmax || strbuflist[bufno].prinst != prinst)
+		return;
+	if (cols < 1 || cols > countof(col) || a < 0 || b < 0 || n < 0 || n > cols || a > cols-n || b > cols-n)
+		return;
+	first = min(first, strbuflist[bufno].used);
+	count = min(count, strbuflist[bufno].used - first);
+	len = strlen(word);
+	for (i = first; i < first+count; i++)
+	{
+		row = strbuflist[bufno].strings[i];
+		if (!row || strncmp(row, word, len))
+			continue;
+		for (c = 0, s = row; *s; )
+		{
+			if (*s == ' ')
+			{
+				s++;
+				continue;
+			}
+			if (c < cols)
+				col[c] = s;
+			c++;
+			for (; *s && *s != ' '; s++)
+				if (!((*s >= '0' && *s <= '9') || (*s >= 'a' && *s <= 'z') || *s == '.' || *s == '-' || *s == '+'))
+					return;
+		}
+		if (c != cols)
+			continue;
+		rows++;
+		last = i;
+		for (k = 0; k < n; k++)
+		{
+			if ((float)atof(col[a+k]) != (float)atof(col[b+k]))
+			{
+				if (!differ++)
+					firstdiffer = i;
+				break;
+			}
+		}
+	}
+	RETURN_TSTRING(va("%i %i %i %i", rows, last, differ, firstdiffer));
+}
 void QCBUILTIN PF_bufstr_find  (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
 {
 	size_t bufno = G_FLOAT(OFS_PARM0)-BUFSTRBASE;
@@ -6820,7 +6990,7 @@ void QCBUILTIN PF_buf_writefile  (pubprogfuncs_t *prinst, struct globalvars_s *p
 	size_t fnum = G_FLOAT(OFS_PARM0) - FIRST_QC_FILE_INDEX;
 	size_t bufno = G_FLOAT(OFS_PARM1)-BUFSTRBASE;
 	char **strings;
-	int idx, midx;
+	int idx, midx, i;
 
 	G_FLOAT(OFS_RETURN) = 0;
 
@@ -6844,6 +7014,30 @@ void QCBUILTIN PF_buf_writefile  (pubprogfuncs_t *prinst, struct globalvars_s *p
 		midx = strbuflist[bufno].used - idx;
 	idx = bound(0, idx, (int)strbuflist[bufno].used);
 	midx = min(midx, (int)strbuflist[bufno].used);
+	if (pf_fopen_files[fnum].accessmode == FRIK_FILE_WRITE || pf_fopen_files[fnum].accessmode == FRIK_FILE_APPEND)
+	{	//FTESurf Patch 2749: a save writes every row of its run (285,000 in a 25 minute one). The room once, then the rows.
+		pf_fopen_files_t *f = &pf_fopen_files[fnum];
+		size_t total = 0, len;
+		char *o;
+		for (strings = strbuflist[bufno].strings, i = idx; i < midx; i++)
+			if (strings[i])
+				total += strlen(strings[i])+1;
+		if (f->ofs + total >= f->ofs && PF_fresizebuffer_internal(f, f->ofs + total))
+		{
+			for (o = f->data + f->ofs; idx < midx; idx++)
+			{
+				if (!strings[idx])
+					continue;
+				len = strlen(strings[idx]);
+				memcpy(o, strings[idx], len);
+				o += len;
+				*o++ = '\n';
+			}
+			f->ofs += total;
+			if (f->len < f->ofs)
+				f->len = f->ofs;
+		}
+	}
 	for(strings = strbuflist[bufno].strings; idx < midx; idx++)
 	{
 		if (strings[idx])
@@ -6853,6 +7047,229 @@ void QCBUILTIN PF_buf_writefile  (pubprogfuncs_t *prinst, struct globalvars_s *p
 		}
 	}
 	G_FLOAT(OFS_RETURN) = 1;
+}
+
+/*FTESurf Patch 2749: what the scripts did to each row of a run, for all of them at once.  A run is some 13,000 rows a
+  minute, and a load or a save in one went through every row two to four times, a builtin call and a copied string each.*/
+
+//float(filestream fh, strbuf buf, float max, optional float limit) buf_readlines
+//Appends lines of a file opened FILE_READ, as fgets gives them, blank ones too; max (0: all) at the most. With a limit, up to
+//the first line that is blank or whose number (stof) is above it, which counts as read. Returns how many were added.
+void QCBUILTIN PF_buf_readlines (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	size_t fnum = G_FLOAT(OFS_PARM0) - FIRST_QC_FILE_INDEX;
+	size_t bufno = G_FLOAT(OFS_PARM1)-BUFSTRBASE;
+	float max = G_FLOAT(OFS_PARM2);
+	qboolean limited = prinst->callargc > 3;
+	float limit = limited?G_FLOAT(OFS_PARM3):0;
+	pf_fopen_files_t *f;
+	char line[4096];
+	int count = 0;
+
+	G_FLOAT(OFS_RETURN) = 0;
+	if (bufno >= strbufmax || strbuflist[bufno].prinst != prinst)
+		return;
+	if (fnum >= MAX_QC_FILES || pf_fopen_files[fnum].prinst != prinst)
+		return;
+	f = &pf_fopen_files[fnum];
+	if (f->accessmode == FRIK_FILE_READ_DELAY)
+		PF_fread_internal(prinst, fnum, line, 0);	//the whole file into memory
+	if (f->accessmode != FRIK_FILE_READ)
+		return;
+	while (!(max > 0) || count < max)
+	{
+		if (!PF_fgets_internal(f, line, sizeof(line)))
+			break;
+		if (!*line && (limited || f->ofs >= f->len))
+			break;
+		if (limited && (float)atof(line) > limit)
+			break;
+		PF_bufstr_add_internal(bufno, line, true);
+		count++;
+	}
+	G_FLOAT(OFS_RETURN) = count;
+}
+
+//float(string filename, strbuf buf, float count) buf_matchfile
+//true when the file is exactly the buffer's first count rows: what buf_loadfile into another buffer and a compare of each would find.
+void QCBUILTIN PF_buf_matchfile (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	const char *fname = PR_GetStringOfs(prinst, OFS_PARM0);
+	size_t bufno = G_FLOAT(OFS_PARM1)-BUFSTRBASE;
+	size_t count = max(0, G_FLOAT(OFS_PARM2)), i, len, done;
+	const char *fallback, *row;
+	vfsfile_t *file;
+	char readbuf[65536];
+	int got = 0, at = 0, n;
+	qboolean match = true;
+
+	G_FLOAT(OFS_RETURN) = 0;
+	if (bufno >= strbufmax || strbuflist[bufno].prinst != prinst || count > strbuflist[bufno].used)
+		return;
+	if (!QC_FixFileName(fname, &fname, &fallback))
+		return;
+	if (QC_TasprojDenied(prinst, fname, false) || QC_TasprojDenied(prinst, fallback, false))
+		return;
+	file = FS_OpenVFS(fname, "rb", FS_GAME);
+	if (!file && fallback)
+		file = FS_OpenVFS(fallback, "rb", FS_GAME);
+	file = PF_Pack_Open(fname, file);
+	if (!file)
+		return;
+	for (i = 0; i < count && match; i++)
+	{
+		row = strbuflist[bufno].strings[i];
+		len = row?strlen(row):0;
+		if (!row || len >= 8191 || (len && row[len-1] == '\r') || memchr(row, '\n', len))
+		{	//not a line that reads back as it was
+			match = false;
+			break;
+		}
+		for (done = 0; done <= len; )
+		{
+			if (at == got)
+			{
+				at = 0;
+				got = VFS_READ(file, readbuf, sizeof(readbuf));
+				if (got <= 0)
+				{
+					got = 0;
+					match = false;
+					break;
+				}
+			}
+			if (done == len)
+			{
+				match = readbuf[at++] == '\n';
+				break;
+			}
+			n = min(got-at, (int)min(len-done, sizeof(readbuf)));
+			if (memcmp(readbuf+at, row+done, n))
+			{
+				match = false;
+				break;
+			}
+			at += n;
+			done += n;
+		}
+	}
+	if (match && at == got && VFS_READ(file, readbuf, 1) <= 0)
+		G_FLOAT(OFS_RETURN) = 1;
+	VFS_CLOSE(file);
+}
+
+//string(strbuf buf, float first, float count, string words) buf_tally
+//How many of the rows begin with each of words (one a line; a row counts for the first that fits), and the last such row's
+//index or -1: "n last n last ...". Up to 32 words.
+void QCBUILTIN PF_buf_tally (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	size_t bufno = G_FLOAT(OFS_PARM0)-BUFSTRBASE;
+	size_t first = max(0, G_FLOAT(OFS_PARM1)), count = max(0, G_FLOAT(OFS_PARM2)), i;
+	const char *words = PR_GetStringOfs(prinst, OFS_PARM3), *row;
+	struct {const char *text; size_t len; int n, last;} word[32];
+	int next[32], start[256], numwords = 0, w;
+	char out[32*24+1];
+	size_t o = 0;
+
+	G_INT(OFS_RETURN) = 0;
+	if (bufno >= strbufmax || strbuflist[bufno].prinst != prinst)
+		return;
+	first = min(first, strbuflist[bufno].used);	//rows past the end are empty, as bufstr_get has them
+	count = min(count, strbuflist[bufno].used - first);
+	for (i = 0; i < countof(start); i++)
+		start[i] = -1;
+	while (*words && numwords < countof(word))
+	{
+		word[numwords].text = words;
+		word[numwords].len = strcspn(words, "\n");
+		word[numwords].n = 0;
+		word[numwords].last = -1;
+		words += word[numwords].len;
+		if (*words)
+			words++;
+		numwords++;
+	}
+	for (w = numwords; w-- > 0; )
+	{	//by first letter, in their order: most rows begin with none of them
+		next[w] = start[(qbyte)*word[w].text];
+		start[(qbyte)*word[w].text] = w;
+	}
+	for (i = first; i < first+count; i++)
+	{
+		row = strbuflist[bufno].strings[i];
+		if (!row)
+			continue;
+		for (w = start[(qbyte)*row]; w >= 0; w = next[w])
+		{
+			if (!strncmp(row, word[w].text, word[w].len))
+			{
+				word[w].n++;
+				word[w].last = i;
+				break;
+			}
+		}
+	}
+	for (*out = 0, w = 0; w < numwords; w++)
+	{
+		Q_snprintfz(out+o, sizeof(out)-o, "%s%i %i", w?" ":"", word[w].n, word[w].last);
+		o += strlen(out+o);
+	}
+	RETURN_TSTRING(out);
+}
+
+//string(strbuf buf, float first, float count, string h, optional strbuf marks, optional float step) buf_digestchain
+//h = digest_hex("SHA256", h, "\n", row) for each row in turn. marks[n/step] gets it after every row n that is a multiple of step.
+void QCBUILTIN PF_buf_digestchain (pubprogfuncs_t *prinst, struct globalvars_s *pr_globals)
+{
+	size_t bufno = G_FLOAT(OFS_PARM0)-BUFSTRBASE;
+	size_t first = max(0, G_FLOAT(OFS_PARM1)), count = max(0, G_FLOAT(OFS_PARM2)), i, h, at;
+	const char *seed = PR_GetStringOfs(prinst, OFS_PARM3), *row;
+	size_t marks = (prinst->callargc > 5)?(size_t)(G_FLOAT(OFS_PARM4)-BUFSTRBASE):strbufmax;
+	size_t step = (prinst->callargc > 5)?max(0, G_FLOAT(OFS_PARM5)):0;
+	static const char hexdigit[] = "0123456789abcdef";
+	qbyte digest[DIGEST_MAXSIZE];
+	char hex[65];
+	void *ctx;
+
+	G_INT(OFS_RETURN) = 0;
+	if (bufno >= strbufmax || strbuflist[bufno].prinst != prinst)
+		return;
+	if (first+count > strbuflist[bufno].used || strlen(seed) != 64)
+		return;
+	if (marks >= strbufmax || strbuflist[marks].prinst != prinst || marks == bufno)
+		step = 0;
+	memcpy(hex, seed, 65);
+	ctx = alloca(hash_sha2_256.contextsize);
+	for (i = first; i < first+count; i++)
+	{
+		row = strbuflist[bufno].strings[i];
+		hash_sha2_256.init(ctx);
+		hash_sha2_256.process(ctx, hex, 64);
+		hash_sha2_256.process(ctx, "\n", 1);
+		if (row)
+			hash_sha2_256.process(ctx, row, strlen(row));
+		hash_sha2_256.terminate(digest, ctx);
+		for (h = 0; h < 32; h++)
+		{
+			hex[h*2+0] = hexdigit[digest[h]>>4];
+			hex[h*2+1] = hexdigit[digest[h]&15];
+		}
+		if (step && (i+1)%step == 0)
+		{
+			at = (i+1)/step;
+			while (strbuflist[marks].used < at)	//the ones before it: not known, as bufstr_set leaves them
+				PF_bufstr_add_internal(marks, "", true);
+			if (at < strbuflist[marks].used)
+			{
+				if (strbuflist[marks].strings[at])
+					Z_Free(strbuflist[marks].strings[at]);
+				strbuflist[marks].strings[at] = Z_StrDup(hex);
+			}
+			else
+				PF_bufstr_add_internal(marks, hex, true);
+		}
+	}
+	RETURN_TSTRING(hex);
 }
 
 //515's String functions
@@ -8135,6 +8552,7 @@ void QCBUILTIN PF_changeyaw (pubprogfuncs_t *prinst, struct globalvars_s *pr_glo
 	ent = PROG_TO_WEDICT(prinst, *w->g.self);
 
 	World_changeyaw(ent);
+	ED_WRITTEN(prinst, ent);
 }
 
 //void() changepitch = #63;
@@ -8175,6 +8593,7 @@ void QCBUILTIN PF_changepitch (pubprogfuncs_t *prinst, struct globalvars_s *pr_g
 	}
 
 	ent->v->angles[0] = anglemod (current + move);
+	ED_WRITTEN(prinst, ent);
 }
 
 //float vectoyaw(vector, optional entity reference)
@@ -8933,6 +9352,27 @@ nolength:
 				if(thisarg < 0)
 					thisarg = argpos++;
 
+				if (o < end - 32 && !is64bit && !flags && width < 0)
+				{	//FTESurf Patch 2810
+					char *n = NULL;
+					if (isfloat && (*s == 'g' || *s == 'f') && (precision < 0 || *s == 'f'))
+						n = PF_PutFloat(o, GETARG_FLOAT(thisarg), *s == 'g', precision < 0 ? 6 : precision);
+					else if ((*s == 'd' || *s == 'i') && precision < 0 && (!isfloat || fabs(GETARG_FLOAT(thisarg)) < 1e15))
+					{
+						qint64_t i = GETARG_SNUMERIC(qint64_t, thisarg);
+						n = o;
+						if (i < 0)
+							*n++ = '-';
+						n = PF_PutUInt(n, i < 0 ? -i : i, 1);
+					}
+					if (n)
+					{
+						o = n;
+						s++;
+						continue;
+					}
+				}
+
 				if(o < end - 1)
 				{
 					f = &formatbuf[1];
@@ -9225,6 +9665,7 @@ void QCBUILTIN PF_putentityfieldstring (pubprogfuncs_t *prinst, struct globalvar
 	{
 		eval = (eval_t *)&((float *)ent->v)[fdef[fidx].ofs];
 		G_FLOAT(OFS_RETURN) = prinst->ParseEval(prinst, eval, fdef[fidx].type, str);
+		ED_WRITTEN(prinst, ent);
 	}
 	else
 		G_FLOAT(OFS_RETURN) = 0;
@@ -9676,6 +10117,11 @@ static qboolean check_source_floor_snow(extcheck_t *extcheck)
 	return (qrenderer == QR_OPENGL || qrenderer == QR_VULKAN) && m && m->loadstate == MLS_LOADED &&
 		(m->engineflags & MDLF_SOURCEBSP);
 }
+static qboolean check_floor_snow(extcheck_t *extcheck)	//FTESurf Patch 2848: GoldSrc's walls take it on Vulkan too
+{
+	const model_t *m = extcheck->world ? extcheck->world->worldmodel : NULL;
+	return check_source_floor_snow(extcheck) || (qrenderer == QR_VULKAN && m && m->loadstate == MLS_LOADED && m->fromgame == fg_halflife);
+}
 static qboolean check_source_floor_lightmap(extcheck_t *extcheck)
 {
 	return check_source_floor_snow(extcheck) && extcheck->world->worldmodel->LightPointLightmap != NULL;
@@ -9871,8 +10317,9 @@ qc_extension_t QSG_Extensions[] = {
 	{"FTESURF_SNOW_TILES", check_source_floor_snow, 0,{"snowtilecache"}, "Bounded session cache for unmarked Source floor tiles, plus CSQCRF_PVSBOX."},
 	{"FTESURF_VK_SNOW2", check_vk_snow, 0,{NULL}, "Vulkan supports the two-texel rolling roof mask in ftesurf_snow and the pressure/light grids of ftesurf_snowpatch2."},
 	{"FTESURF_VK_AURASHELL", check_vk_snow, 0,{NULL}, "Vulkan has a program for cl_inventory.qc's inline OpenGL aura shell: ftesurf_aura_shell (the body pushed out along its normals by colormod's red, ice blue at the entity's alpha). FTESurf Patch 2472."},
+	{"FTESURF_VK_GAMEFX2", check_vk_snow, 0,{NULL}, "FTESurf Patch 2854: Vulkan has ftesurf_playerfade#NEAR=#FAR= (cl_playerfade.qc) and ftesurf_trail[#SOFT] (cl_ptrail.qc)."},
 	{"FTESURF_VK_GAMEFX", check_vk_snow, 0,{NULL}, "Vulkan has programs for the csprogs' inline OpenGL ones: ftesurf_motes#GAIN= (func_dustmotes), ftesurf_flame (env_fire's sheet), ftesurf_smoke#FOUT=..#VISTA= (its smoke), ftesurf_psnow (func_precipitation snow) and ftesurf_raceghost#ALPHA=#NEAR=[#BLEND=1] (the race ghost)."},
-	{"FTESURF_SOURCE_FLOOR_SNOW", check_source_floor_snow, 0,{NULL}, "r_snowcover affects Source lightmapped and transition floors in the current world. Does not imply support for deformable snow patches."},
+	{"FTESURF_SOURCE_FLOOR_SNOW", check_floor_snow, 0,{NULL}, "r_snowcover affects Source lightmapped and transition floors, and on Vulkan GoldSrc walls, in the current world. Does not imply support for deformable snow patches."},
 	{"FTESURF_GETLIGHT_LIGHTMAP", NULL, 1,{"getlight"}, "CSQC getlight(org, 1): the world lightmap of the first lit face up to 96 units straight below org (style 0, getlight's 0..255 scale), as that floor is drawn. Elsewhere the usual getlight: no lit face there, or not a Source map (a Quake-format map's usual answer already comes from the lightmap below) (FTESurf P2293)."},
 	{"FTESURF_SOURCE_RAGDOLL", NULL, 0,{NULL}, "skel_ragupdate(e, \"dollsource [interp]\", pose) builds the ragdoll a Source model's .phy describes (solid boxes, ragdollconstraint limits) and returns 0 when it has none; quake_player_physics(1) starts the client physics without the Quake model preference (FTESurf Patch 2309)."},
 	{"FTESURF_MOTIONVEL", NULL, 0,{NULL}, "setproperty(VF_MOTIONVEL (229), velocity) gives this frame's main view the camera's velocity in units a second, for r_speedblur. Unset, the renderer estimates it from the camera's movement (FTESurf P2276)."},

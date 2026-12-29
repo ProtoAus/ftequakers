@@ -1705,6 +1705,8 @@ static int GLVID_SetMode (rendererstate_t *info, unsigned char *palette)
 		{
 			maindc = GetDC(mainwindow);
 			stat = Win32VK_AttachVulkan(info);
+			if (!stat)
+				VK_Shutdown();	//FTESurf Patch 2841: as X11 and Wayland. VID_UnSetMode leaves a mode that never was alone
 		}
 		break;
 #endif

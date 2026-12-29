@@ -190,6 +190,13 @@ static int draw(VkCommandBuffer cmd, void *feature, const struct fte_ngx_image *
 // The helpers write caller-owned resource pointers into the parameter block. Never feed
 // SR state (or last frame's NR resources) back into another feature's create/evaluate.
 static NVSDK_NGX_Parameter *nr_params;
+static unsigned int nr_style, nr_network;
+
+static void nr_choose(unsigned int style, unsigned int network)
+{
+	nr_style = style;
+	nr_network = network;
+}
 
 static int nr_extensions(VkInstance instance, VkPhysicalDevice gpu, uint32_t *count, VkExtensionProperties **out)
 {
@@ -216,6 +223,7 @@ static int nr_create(VkCommandBuffer cmd, uint32_t width, uint32_t height, void 
 {
 	NVSDK_NGX_DLSSNR_Create_Params in = {width, height};
 	NVSDK_NGX_Handle *handle = NULL;
+	NVSDK_NGX_Parameter_SetI(nr_params, NVSDK_NGX_Parameter_DLSSNR_Hint_Render_Preset, (int)nr_network);
 	int ok = result("NR create", NGX_VULKAN_CREATE_DLSSNR_EXT1(device, cmd, 1, 1, &handle, nr_params, &in));
 	if (ok && !handle)
 		snprintf(status, sizeof(status), "NR create returned no handle");
@@ -248,6 +256,7 @@ static int nr_draw(VkCommandBuffer cmd, void *feature, const struct fte_ngx_imag
 	in.InReset = reset;
 	in.InIntensity = intensity;
 	in.InLocalToneStrength = in.InLocalStructureStrength = 1.0f;
+	in.InStyle = nr_style;
 	in.InUseAutoMask = 1;
 	in.InSkinStructureStrength = 0.5f;
 	return result("NR evaluate", NGX_VULKAN_EVALUATE_DLSSNR_EXT(cmd, feature, nr_params, &in));
@@ -281,15 +290,17 @@ static const char *error(void)
 
 EXPORT const struct fte_ngx_api *FTE_NGX_GetAPI(unsigned int abi)
 {
-	static const struct fte_ngx_nr_api api = {
+	static const struct fte_ngx_nr_choice_api api = {{
 		{paths, extensions, init, size, create, draw, release, shutdown_ngx, error},
 #ifdef FTE_DLSS_NR
-		nr_extensions, nr_available, nr_create, nr_draw
+		nr_extensions, nr_available, nr_create, nr_draw}, nr_choose
+#else
+	}
 #endif
 	};
 #ifdef FTE_DLSS_NR
-	if (abi == FTE_NGX_NR_ABI)
-		return &api.sr;
+	if (abi == FTE_NGX_NR_ABI || abi == FTE_NGX_NR_CHOICE_ABI)
+		return &api.nr.sr;
 #endif
-	return abi == FTE_NGX_ABI ? &api.sr : NULL;
+	return abi == FTE_NGX_ABI ? &api.nr.sr : NULL;
 }

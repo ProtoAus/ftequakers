@@ -557,6 +557,16 @@ void World_TouchLinks (world_t *w, wedict_t *ent, areanode_t *node)
 }
 #endif
 
+#ifdef USEAREAGRID
+static void World_LinkArea (areagridlink_t *link, wedict_t *ent, areagridlink_t *area)
+{
+	link->ed = ent;
+	VectorCopy (ent->v->absmin, link->absmin);
+	VectorCopy (ent->v->absmax, link->absmax);
+	InsertLinkBefore (&link->l, &area->l);
+}
+#endif
+
 /*
 ===============
 SV_LinkEdict
@@ -591,6 +601,7 @@ void QDECL World_LinkEdict (world_t *w, wedict_t *ent, qboolean touch_triggers)
 
 	if (ED_ISFREE(ent))
 		return;
+	ED_WRITTEN(w->progs, ent);
 
 	mins = ent->v->mins;
 	maxs = ent->v->maxs;
@@ -735,8 +746,7 @@ void QDECL World_LinkEdict (world_t *w, wedict_t *ent, qboolean touch_triggers)
 	// find the first node that the ent's box crosses
 	if (ent->v->solid == SOLID_PORTAL)
 	{
-		ent->gridareas[0].ed = ent;
-		InsertLinkBefore (&ent->gridareas[0].l, &w->portallist.l);
+		World_LinkArea (&ent->gridareas[0], ent, &w->portallist);
 	}
 	else
 	{
@@ -746,17 +756,13 @@ void QDECL World_LinkEdict (world_t *w, wedict_t *ent, qboolean touch_triggers)
 		if ((maxg[0]-ming[0])*(maxg[1]-ming[1]) > countof(ent->gridareas)				//entity is too large to fit in our grid.
 			|| ming[0]<0||ming[1]<0||maxg[0]>=w->gridsize[0]||maxg[1]>=w->gridsize[1])	//entity crosses the boundary of the world.
 		{	//shove it in the overflow
-			ent->gridareas[0].ed = ent;
-			InsertLinkBefore (&ent->gridareas[0].l, &w->jumboarea.l);
+			World_LinkArea (&ent->gridareas[0], ent, &w->jumboarea);
 		}
 		else
 		{
 			for (ga = 0, g[0] = ming[0]; g[0] < maxg[0]; g[0]++)
 				for (    g[1] = ming[1]; g[1] < maxg[1]; g[1]++, ga++)
-				{
-					ent->gridareas[ga].ed = ent;
-					InsertLinkBefore (&ent->gridareas[ga].l, &w->gridareas[g[0] + g[1]*w->gridsize[0]].l);
-				}
+					World_LinkArea (&ent->gridareas[ga], ent, &w->gridareas[g[0] + g[1]*w->gridsize[0]]);
 		}
 	}
 #else
@@ -1550,6 +1556,13 @@ static int World_AreaForActor (world_t *w, vec3_t mins, vec3_t maxs, wedict_t **
 	start = &w->jumboarea;
 	for (l=(areagridlink_t*)start->l.next  ; l != start ; l = (areagridlink_t*)l->l.next)
 	{
+		if (l->absmin[0] > maxs[0]
+		|| l->absmin[1] > maxs[1]
+		|| l->absmin[2] > maxs[2]
+		|| l->absmax[0] < mins[0]
+		|| l->absmax[1] < mins[1]
+		|| l->absmax[2] < mins[2])
+			continue;		// not touching
 		check = l->ed;
 
 //		if (check->gridareasequence == areagridsequence)
@@ -1564,14 +1577,6 @@ static int World_AreaForActor (world_t *w, vec3_t mins, vec3_t maxs, wedict_t **
 			if ((check->v->solid == SOLID_TRIGGER||check->v->solid == SOLID_BSPTRIGGER) != (areatype == AREA_TRIGGER))
 				continue;
 		}
-
-		if (check->v->absmin[0] > maxs[0]
-		|| check->v->absmin[1] > maxs[1]
-		|| check->v->absmin[2] > maxs[2]
-		|| check->v->absmax[0] < mins[0]
-		|| check->v->absmax[1] < mins[1]
-		|| check->v->absmax[2] < mins[2])
-			continue;		// not touching
 
 		// Foreign copies may overlap exactly. Do not let them exhaust the
 		// bounded result buffer before we see the owner's own trigger.
@@ -1595,6 +1600,13 @@ static int World_AreaForActor (world_t *w, vec3_t mins, vec3_t maxs, wedict_t **
 			start = &w->gridareas[g[0] + g[1]*w->gridsize[0]];
 			for (l=(areagridlink_t*)start->l.next  ; l != start ; l = (areagridlink_t*)l->l.next)
 			{
+				if (l->absmin[0] > maxs[0]
+				|| l->absmin[1] > maxs[1]
+				|| l->absmin[2] > maxs[2]
+				|| l->absmax[0] < mins[0]
+				|| l->absmax[1] < mins[1]
+				|| l->absmax[2] < mins[2])
+					continue;		// not touching
 				check = l->ed;
 
 				if (check->gridareasequence == areagridsequence)
@@ -1609,14 +1621,6 @@ static int World_AreaForActor (world_t *w, vec3_t mins, vec3_t maxs, wedict_t **
 					if ((check->v->solid == SOLID_TRIGGER||check->v->solid == SOLID_BSPTRIGGER) != (areatype == AREA_TRIGGER))
 						continue;
 				}
-
-				if (check->v->absmin[0] > maxs[0]
-				|| check->v->absmin[1] > maxs[1]
-				|| check->v->absmin[2] > maxs[2]
-				|| check->v->absmax[0] < mins[0]
-				|| check->v->absmax[1] < mins[1]
-				|| check->v->absmax[2] < mins[2])
-					continue;		// not touching
 
 				if (actor && !World_PuzzleAllows(check, actor))
 					continue;
@@ -2360,6 +2364,13 @@ static void World_ClipToLinks (world_t *w, areagridlink_t *node, moveclip_t *cli
 	for (l = node->l.next ; l != &node->l ; l = next)
 	{
 		next = l->next;
+		if (clip->boxmins[0] > ((areagridlink_t*)l)->absmax[0]
+		|| clip->boxmins[1] > ((areagridlink_t*)l)->absmax[1]
+		|| clip->boxmins[2] > ((areagridlink_t*)l)->absmax[2]
+		|| clip->boxmaxs[0] < ((areagridlink_t*)l)->absmin[0]
+		|| clip->boxmaxs[1] < ((areagridlink_t*)l)->absmin[1]
+		|| clip->boxmaxs[2] < ((areagridlink_t*)l)->absmin[2] )
+			continue;	//before anything that needs more than this link
 		touch = ((areagridlink_t*)l)->ed;
 
 		if (touch->gridareasequence == areagridsequence)
@@ -2411,14 +2422,6 @@ static void World_ClipToLinks (world_t *w, areagridlink_t *node, moveclip_t *cli
 			if (!((int)clip->passedict->xv->dimension_hit & (int)touch->xv->dimension_solid))
 				continue;
 		}
-
-		if (clip->boxmins[0] > touch->v->absmax[0]
-		|| clip->boxmins[1] > touch->v->absmax[1]
-		|| clip->boxmins[2] > touch->v->absmax[2]
-		|| clip->boxmaxs[0] < touch->v->absmin[0]
-		|| clip->boxmaxs[1] < touch->v->absmin[1]
-		|| clip->boxmaxs[2] < touch->v->absmin[2] )
-			continue;
 
 		if (clip->passedict && clip->passedict->v->size[0] && !touch->v->size[0])
 			continue;	// points never interact

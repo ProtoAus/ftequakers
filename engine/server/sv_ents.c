@@ -568,7 +568,11 @@ int SV_ReplacementEntityReserve(client_t *client)
 {
 	// The entity loop checks admission after the snapshot header. Leave room
 	// for the opcode, QW time, optional reset index and entity terminator.
-	int bytes = SV_REPLACEMENT_ENTITY_ADMISSION + 1 + 4 + 2 + 2;
+	// P2971: an entity for each local seat; SVFTE_EmitPacketEntities keeps that room for them.
+	int bytes = 1 + 4 + 2 + 2 - 8;	// 8: an update can be longer than the admission; the last one's is not reserved
+	client_t *own;
+	for (own = client; own; own = own->controlled)
+		bytes += (SV_REPLACEMENT_ENTITY_ADMISSION + 8) * ((own->spectator && own->spec_track > 0) ? 2 : 1);	// and whom they watch
 	if (client->fteprotocolextensions2 & PEXT2_VRINPUTS)
 	{
 		client_frame_t *acked = &client->frameunion.frames[client->delta_sequence & UPDATE_MASK];
@@ -1005,11 +1009,12 @@ static unsigned int SVFTE_DeltaPredCalcBits(entity_state_t *from, entity_state_t
 		bits |= UFP_SIDE;
 	if (to->u.q1.movement[2])
 		bits |= UFP_UP;
-	if (to->u.q1.velocity[0])
+	//P2970: the exact one, which is not zero below 1/8 either
+	if (to->u.q1.velocity[0] || to->u.q1.exactvelocity[0])
 		bits |= UFP_VELOCITYXY;
-	if (to->u.q1.velocity[1])
+	if (to->u.q1.velocity[1] || to->u.q1.exactvelocity[1])
 		bits |= UFP_VELOCITYXY;
-	if (to->u.q1.velocity[2])
+	if (to->u.q1.velocity[2] || to->u.q1.exactvelocity[2])
 		bits |= UFP_VELOCITYZ;
 	if (to->u.q1.msec)
 		bits |= UFP_MSEC;
@@ -1318,7 +1323,12 @@ static void SVFTE_WriteUpdate(unsigned int bits, entity_state_t *state, sizebuf_
 			MSG_WriteByte(msg, state->u.q1.pmovetype);
 		if (predbits & UFP_VELOCITYXY)
 		{	/*FTESurf: 32 bits when negotiated, so >4096 u/s stops wrapping*/
-			if (pext2 & PEXT2_BIGVELOCITY)
+			if (pext2 & PEXT2_EXACTVELOCITY)
+			{
+				MSG_WriteFloat(msg, state->u.q1.exactvelocity[0]);
+				MSG_WriteFloat(msg, state->u.q1.exactvelocity[1]);
+			}
+			else if (pext2 & PEXT2_BIGVELOCITY)
 			{
 				MSG_WriteLong(msg, state->u.q1.velocity[0]);
 				MSG_WriteLong(msg, state->u.q1.velocity[1]);
@@ -1331,7 +1341,9 @@ static void SVFTE_WriteUpdate(unsigned int bits, entity_state_t *state, sizebuf_
 		}
 		if (predbits & UFP_VELOCITYZ)
 		{
-			if (pext2 & PEXT2_BIGVELOCITY)
+			if (pext2 & PEXT2_EXACTVELOCITY)
+				MSG_WriteFloat(msg, state->u.q1.exactvelocity[2]);
+			else if (pext2 & PEXT2_BIGVELOCITY)
 				MSG_WriteLong(msg, state->u.q1.velocity[2]);
 			else
 				MSG_WriteShort(msg, state->u.q1.velocity[2]);
@@ -1585,8 +1597,29 @@ Writes changed entities to the client.
 Changed ent states will be tracked, even if they're not sent just yet, dropped packets will also re-flag dropped delta bits
 Only what changed is tracked, via bitmask, its previous value is never tracked.
 */
+/*FTESurf Patch 2775: one state for everybody. A map's entity looks the same to every player and seldom changes, yet each
+reply built its 232 bytes again from the entity's fields, compared them with this client's own copy of what it was last sent
+and wrote them back there: for 350 entities 160 KB of cold memory a reply, a fifth of a full lobby's time.
+SV_Snapshot_BuildQ1 builds such a state once a send pass and gives it a new serial when it differs from the last.
+sentserial says what each client holds: the same serial is the same state, and neither copy need be looked at.*/
+#define SERIAL_NONE 0		//the client has no such entity: sentents' number is 0
+#define SERIAL_OWN 1		//built for this client alone (players, attachments, whatever a client's own rules touch)
+typedef struct
+{
+	unsigned int serial;	//of the state; SERIAL_NONE before the first
+	entity_state_t state;
+} snapshared_t;
+static snapshared_t *snapshared;	//by entity
+static size_t maxsnapshared;
+typedef struct {unsigned int num, serial;} packserial_t;
+static packserial_t *packserial;	//for each entity of svs.entstatebuffer as SV_Snapshot_BuildQ1 left it. A shared one has nothing else there
+static size_t maxpackserial;
+static qboolean packserialvalid;
+
 qboolean SVFTE_EmitPacketEntities(client_t *client, packet_entities_t *to, sizebuf_t *msg)
 {
+	const qboolean serials = packserialvalid && to == &svs.entstatebuffer;
+	unsigned int serial, num;
 	edict_t *e;
 	entity_state_t *o, *n;
 	unsigned int i;
@@ -1614,6 +1647,7 @@ qboolean SVFTE_EmitPacketEntities(client_t *client, packet_entities_t *to, sizeb
 		for (j = 0; j < client->sentents.num_entities; j++)
 		{
 			client->sentents.entities[j].number = 0;
+			client->sentserial[j] = SERIAL_NONE;
 			client->pendingdeltabits[j] = 0;
 		}
 		client->pendingdeltabits[0] = UF_SV_REMOVE;
@@ -1622,16 +1656,18 @@ qboolean SVFTE_EmitPacketEntities(client_t *client, packet_entities_t *to, sizeb
 	//expand client's entstate list
 	if (to->num_entities)
 	{
-		j = to->entities[to->num_entities-1].number+1;
+		j = (serials ? packserial[to->num_entities-1].num : to->entities[to->num_entities-1].number)+1;
 		if (j > client->sentents.max_entities)
 		{
 			client->sentents.entities = BZ_Realloc(client->sentents.entities, sizeof(*client->sentents.entities) * j);
 			memset(&client->sentents.entities[client->sentents.max_entities], 0, sizeof(client->sentents.entities[0]) * (j - client->sentents.max_entities));
+			client->sentserial = BZ_Realloc(client->sentserial, sizeof(*client->sentserial) * j);
 			client->sentents.max_entities = j;
 		}
 		while(j > client->sentents.num_entities)
 		{
 			client->sentents.entities[client->sentents.num_entities].number = 0;
+			client->sentserial[client->sentents.num_entities] = SERIAL_NONE;
 			client->sentents.num_entities++;
 		}
 	}
@@ -1655,16 +1691,21 @@ qboolean SVFTE_EmitPacketEntities(client_t *client, packet_entities_t *to, sizeb
 	/*figure out the entitys+bits that changed (removed and active)*/
 	for (i = 0, j = 0; i < to->num_entities; i++)
 	{
-		n = &to->entities[i];
+		serial = serials ? packserial[i].serial : SERIAL_OWN;
+		num = serials ? packserial[i].num : to->entities[i].number;
+		n = serial != SERIAL_OWN ? &snapshared[num].state : &to->entities[i];
 		/*gaps are dead entities*/
-		for (; j < n->number; j++)
+		for (; j < num; j++)
 		{
+			if (client->sentserial[j] == SERIAL_NONE)
+				continue;
 			o = &client->sentents.entities[j];
 			if (o->number)
 			{
 				e = EDICT_NUM_PB(svprogfuncs, o->number);
 				if (!((int)e->xv->pvsflags & PVSF_NOREMOVE))
 				{
+					client->sentserial[j] = SERIAL_NONE;
 					client->pendingdeltabits[j] = UF_SV_REMOVE;
 					o->number = 0; /*dead*/
 					o->bonecount = 0; /*don't waste cycles*/
@@ -1677,6 +1718,15 @@ qboolean SVFTE_EmitPacketEntities(client_t *client, packet_entities_t *to, sizeb
 				}
 			}
 		}
+
+		if (serial != SERIAL_OWN && serial == client->sentserial[j])
+		{	//what it has. Only a stale remove is left to put right, as below.
+			if (client->pendingdeltabits[j] & UF_SV_REMOVE)
+				client->pendingdeltabits[j] = (client->pendingdeltabits[j] & ~UF_SV_REMOVE) | UF_SV_RESET2;
+			j++;
+			continue;
+		}
+		client->sentserial[j] = serial;
 
 		o = &client->sentents.entities[j];
 		if (!o->number)
@@ -1736,12 +1786,15 @@ qboolean SVFTE_EmitPacketEntities(client_t *client, packet_entities_t *to, sizeb
 	/*gaps are dead entities*/
 	for (; j < client->sentents.num_entities; j++)
 	{
+		if (client->sentserial[j] == SERIAL_NONE)
+			continue;
 		o = &client->sentents.entities[j];
 		if (o->number)
 		{
 			e = EDICT_NUM_PB(svprogfuncs, o->number);
 			if (!((int)e->xv->pvsflags & PVSF_NOREMOVE))
 			{
+				client->sentserial[j] = SERIAL_NONE;
 				client->pendingdeltabits[j] = UF_SV_REMOVE;
 				o->number = 0; /*dead*/
 				o->bonecount = 0; /*don't waste cycles*/
@@ -1829,12 +1882,22 @@ qboolean SVFTE_EmitPacketEntities(client_t *client, packet_entities_t *to, sizeb
 		}
 		for(j = 1; j < client->sentents.num_entities; j++)
 		{
+			client_t *seat;
+			unsigned int ownleft;
 			bits = client->pendingdeltabits[j];
 			if (!(bits & ~UF_SV_RESET2))	//skip while there's nothing to send (skip reset2 if there's no other changes, its only to reduce chances of the client getting 'new' entities containing just an origin)*/
 				continue;
-			if (msg->cursize + SV_REPLACEMENT_ENTITY_ADMISSION > msg->maxsize)
+			/*FTESurf Patch 2971: a full packet (a burst of stats: a restart, a load) had room for one entity, and a player
+			in an earlier slot took it. This packet still acknowledges the recipient's commands, so without their own body the
+			client went back to the one before it for a command. An earlier slot waits instead; it is in the next packet. The
+			player that a spectator watches counts too.*/
+			for (ownleft = 0, seat = client; seat; seat = seat->controlled)
+				ownleft += (seat->edict && seat->edict->entnum > j) + (seat->spectator && seat->spec_track > (int)j);
+			if (msg->cursize + SV_REPLACEMENT_ENTITY_ADMISSION + (SV_REPLACEMENT_ENTITY_ADMISSION+8)*ownleft > msg->maxsize)
 			{
 				overflow = true;
+				if (ownleft)
+					continue;
 				break; /*give up if it gets full. FIXME: bone data is HUGE.*/
 			}
 			if (outno >= outmax)
@@ -1900,6 +1963,8 @@ qboolean SVFTE_EmitPacketEntities(client_t *client, packet_entities_t *to, sizeb
 	frame->laggedtime = sv.time;
 	for (i = 0; i < to->num_entities; i++)
 	{
+		if (serials && packserial[i].serial != SERIAL_OWN)
+			break;	//no player's is shared, and they come first
 		n = &to->entities[i];
 		j = n->number-1;
 		if (j >= sv.allocated_client_slots)
@@ -2244,6 +2309,7 @@ void SVDP_EmitEntitiesUpdate (client_t *client, client_frame_t *frame, packet_en
 		{
 			cur->entities = BZ_Realloc(cur->entities, sizeof(*cur->entities) * j);
 			memset(&cur->entities[cur->max_entities], 0, sizeof(cur->entities[0]) * (j - cur->max_entities));
+			client->sentserial = BZ_Realloc(client->sentserial, sizeof(*client->sentserial) * j);	//FTESurf Patch 2775: one for each
 			cur->max_entities = j;
 		}
 		while(j > cur->num_entities)
@@ -3621,6 +3687,8 @@ static void SV_EncodeVelocity(entity_state_t *state, edict_t *ent, client_t *cli
 		else if (v > lim)
 			v = lim;
 		state->u.q1.velocity[i] = (int)v;
+		//P2970: as the body has it, unless the bound above changed it
+		state->u.q1.exactvelocity[i] = (v == ent->v->velocity[i] * 8) ? ent->v->velocity[i] : v / 8;
 	}
 }
 
@@ -3640,6 +3708,7 @@ void SV_Snapshot_BuildStateQ1(entity_state_t *state, edict_t *ent, client_t *cli
 	state->u.q1.velocity[0] = 0;
 	state->u.q1.velocity[1] = 0;
 	state->u.q1.velocity[2] = 0;
+	VectorClear(state->u.q1.exactvelocity);
 
 	VectorCopy (ent->v->origin, state->origin);
 	VectorCopy (ent->v->angles, state->angles);
@@ -4039,6 +4108,211 @@ void SV_Snapshot_BuildStateQ1(entity_state_t *state, edict_t *ent, client_t *cli
 #pragma warningmsg("TODO: Fix attachments for more vanilla clients")
 }
 
+/*FTESurf Patch 2772: the entities anyone could be sent, from one walk that serves every client of a send pass.
+Each reply walked every entity for itself, each one a few cache misses in 12 KB of fields: with 31 players on
+surf_trick_xmasjungle 23% of the server. This only leaves out what no client can be sent; each client still makes every
+test below. QC that runs inside the pass (SendEntity) and turns an entity into one to send is seen on the next reply.
+
+Patch 2831: and no walk at all. With few players nearly every reply is a pass of its own, and each walked 1500 entities and
+built 900 states to find none changed: 45% of the server with 8 players there. The list now stays from pass to pass, with all
+that a reply asks of a shared entity in its 64 bytes, and only what was written since (entwritten, Patch 2830) is looked at.
+A few others are looked at on each pass in turn, so a write nobody marked is sent late and not never.*/
+#define SNAP_LEAFS 6
+typedef struct
+{
+	unsigned int e;
+	enum {SNAP_OWN, SNAP_PVS, SNAP_ALWAYS} kind;	//FTESurf Patch 2775: tested and built for each client alone; or shared, sent where it is in the PVS, or anywhere
+	int seen;		//...of the shared: dimension_seen
+	float room;		//...puzzle_slot
+	unsigned int serial;		//...and of its state (snapshared), SERIAL_NONE where that is still to be built from what was written
+	unsigned int modelindex;	//...that state's
+	struct
+	{	//of SNAP_PVS: the start of its pvsinfo, all of it with no more leafs than this
+		int num_leafs, areanum, areanum2, headnode;
+		unsigned int leafnums[SNAP_LEAFS];
+	} pvs;
+} snapcand_t;
+static snapcand_t *snapcand;	//in the entities' order
+static unsigned int snapserial = SERIAL_OWN;	//the last serial given
+static size_t numsnapcand, maxsnapcand;
+static qboolean snapcandpass, snapcandvalid;
+cvar_t sv_snapcheck = CVARD("sv_snapcheck", "0", "Debug: look at every entity again before each send, and print those that changed without the server having noticed.");
+void SV_SnapshotPass(qboolean inpass)
+{
+	snapcandpass = inpass;
+	snapcandvalid = false;
+}
+static qboolean SV_SnapshotCandidate(edict_t *ent)
+{
+	if (ED_ISFREE(ent))
+		return false;
+	if (ent->entnum <= sv.allocated_client_slots)
+		return true;
+	if (ent->v->modelindex && *PR_GetString(svprogfuncs, ent->v->model))
+		return true;
+	if (ent->xv->SendEntity || ent->xv->customizeentityforclient || ent->xv->viewmodelforclient)
+		return true;
+	if (((int)ent->xv->pflags & PFLAGS_FULLDYNAMIC) || !(ent->v->skin >= 0))
+		return true;
+	return progstype != PROG_QW && ((int)ent->v->effects & EF_MUZZLEFLASH);
+}
+//FTESurf Patch 2775: whether every client is sent the same of this entity. What SV_Snapshot_BuildQ1 and _BuildStateQ1 ask about
+//the client is to be answered here for all of them, or the entity stays SNAP_OWN.
+static void SV_SnapshotKind(snapcand_t *cand, edict_t *ent)
+{
+	int pvsflags = ent->xv->pvsflags;
+	memset(cand, 0, sizeof(*cand));
+	cand->e = ent->entnum;
+	cand->kind = SNAP_OWN;
+	if (cand->e <= sv.allocated_client_slots || progstype != PROG_QW)
+		return;
+	if (ent->xv->SendEntity || ent->xv->customizeentityforclient || ent->xv->viewmodelforclient || ent->xv->exteriormodeltoclient)
+		return;
+	if (ent->xv->nodrawtoclient || ent->xv->drawonlytoclient || ent->xv->tag_entity || ent->xv->dimension_ghost)
+		return;
+	if (ent->v->owner > 0 && ent->v->owner <= sv.allocated_client_slots)
+		return;	//not solid to its owner
+	if (ent->v->colormap && ent->v->colormap < 1024)
+		return;
+	if (((int)ent->v->flags & FL_CLASS_DEPENDENT) || (ent->xv->basebone < 0 && ent->xv->skeletonindex))
+		return;
+	cand->seen = ent->xv->dimension_seen;
+	cand->room = ent->xv->puzzle_slot;
+	if ((int)ent->v->effects & EF_NODEPTHTEST)
+		cand->kind = SNAP_ALWAYS;
+	else if ((pvsflags & PVSF_MODE_MASK) < PVSF_USEPHS)
+		cand->kind = SNAP_PVS;
+	else if ((pvsflags & PVSF_MODE_MASK) != PVSF_USEPHS || sv.world.worldmodel->fromgame != fg_quake)
+		cand->kind = SNAP_ALWAYS;
+}
+static void SV_SnapshotShared(snapcand_t *cand)
+{
+	snapshared_t *s = &snapshared[cand->e];
+	static entity_state_t state;	//zeroed once: what a state leaves unset stays the same
+	state.lerpend = s->state.lerpend;
+	SV_Snapshot_BuildStateQ1(&state, EDICT_NUM_PB(svprogfuncs, cand->e), NULL, NULL);
+	if (!s->serial || memcmp(&state, &s->state, sizeof(state)))
+	{
+		if (++snapserial <= SERIAL_OWN)
+			snapserial = SERIAL_OWN+1;
+		s->serial = snapserial;
+		s->state = state;
+	}
+	cand->serial = s->serial;
+	cand->modelindex = state.modelindex;
+}
+static size_t SV_SnapshotFind(unsigned int e)
+{	//its place in the list, or where it would be
+	size_t lo = 0, hi = numsnapcand, mid;
+	while (lo < hi)
+	{
+		mid = (lo+hi)/2;
+		if (snapcand[mid].e < e)
+			lo = mid+1;
+		else
+			hi = mid;
+	}
+	return lo;
+}
+static snapcand_t *SV_SnapshotInsert(size_t i)
+{
+	if (numsnapcand+2 >= maxsnapcand)	//one spare: EdictInFatPVS may read a whole pvscache_t
+		Z_ReallocElements((void**)&snapcand, &maxsnapcand, maxsnapcand*2+64, sizeof(*snapcand));
+	memmove(snapcand+i+1, snapcand+i, (numsnapcand-i)*sizeof(*snapcand));
+	numsnapcand++;
+	return &snapcand[i];
+}
+//the entity as it is now. unmarked: nothing said that it changed, and false where it did
+static qboolean SV_SnapshotRefresh(unsigned int e, qboolean unmarked)
+{
+	edict_t *ent = EDICT_NUM_PB(svprogfuncs, e);
+	size_t i = SV_SnapshotFind(e);
+	qboolean had = i < numsnapcand && snapcand[i].e == e;
+	snapcand_t was;
+	if (!SV_SnapshotCandidate(ent))
+	{
+		if (!had)
+			return true;
+		was = snapcand[i];
+		memmove(snapcand+i, snapcand+i+1, (--numsnapcand-i)*sizeof(*snapcand));
+		return was.kind == SNAP_OWN;	//that a client looked out of
+	}
+	if (had)
+		was = snapcand[i];
+	else
+		SV_SnapshotInsert(i);
+	SV_SnapshotKind(&snapcand[i], ent);
+	if (snapcand[i].kind == SNAP_PVS)
+		memcpy(&snapcand[i].pvs, &((wedict_t*)ent)->pvsinfo, sizeof(snapcand[i].pvs));
+	if (!unmarked || !had)
+		return false;
+	if (was.serial)
+		SV_SnapshotShared(&snapcand[i]);
+	return !memcmp(&was, &snapcand[i], sizeof(was));
+}
+static void SV_SnapshotCandidates(pvscamera_t *cameras)
+{
+	static unsigned char *lastwritten;
+	static unsigned int lastspawn, lastedicts, turn;
+	static vec3_t lastgravity;
+	unsigned char *written = progstype == PROG_QW ? svprogfuncs->entwritten : NULL;
+	const unsigned int num = sv.world.num_edicts;
+	unsigned int e, j;
+	uint64_t eight;
+	size_t i, c;
+	if (maxsnapshared < num)
+		Z_ReallocElements((void**)&snapshared, &maxsnapshared, num+256, sizeof(*snapshared));
+	if (!snapcandvalid)
+	{
+		if (!written || written != lastwritten || lastspawn != svs.spawncount || num < lastedicts || !VectorCompare(lastgravity, sv.world.g.defaultgravitydir))
+		{	//another map, or nothing says what was written
+			numsnapcand = 0;
+			for (e = 1; e < num; e++)
+			{
+				ED_PREFETCH_EDICT(svprogfuncs, e, num);
+				if (written)
+					written[e] = true;
+				else
+					SV_SnapshotRefresh(e, false);
+			}
+			lastwritten = written;
+			lastspawn = svs.spawncount;
+			VectorCopy(sv.world.g.defaultgravitydir, lastgravity);
+		}
+		else for (j = min(sv_snapcheck.ival ? num : 8, num); j --> 0; )
+		{
+			if (++turn >= num)
+				turn = 1;
+			if (turn < num && !written[turn] && !SV_SnapshotRefresh(turn, true))
+				Con_DLPrintf(sv_snapcheck.ival ? 0 : 1, CON_WARNING "entity %u (%s) changed and was not marked\n", turn, PR_GetString(svprogfuncs, EDICT_NUM_PB(svprogfuncs, turn)->v->classname));
+		}
+		lastedicts = num;
+		snapcandvalid = snapcandpass;
+	}
+	for (e = 0; written && e < num; e += 8)
+	{
+		memcpy(&eight, written+e, sizeof(eight));
+		for (j = e; eight && j < e+8 && j < num; j++)
+			if (written[j])
+			{
+				written[j] = false;
+				if (j)
+					SV_SnapshotRefresh(j, false);
+			}
+	}
+	//what a client looks out of is sent to it whatever it is: put it in its place in the order
+	for (c = 0; cameras && c < cameras->numents; c++)
+	{
+		if (!cameras->ent[c] || (e = cameras->ent[c]->entnum) <= sv.allocated_client_slots)
+			continue;
+		i = SV_SnapshotFind(e);
+		if (i < numsnapcand && snapcand[i].e == e)
+			continue;
+		memset(SV_SnapshotInsert(i), 0, sizeof(*snapcand));
+		snapcand[i].e = e;
+	}
+}
+
 void SV_Snapshot_BuildQ1(client_t *client, packet_entities_t *pack, pvscamera_t *cameras, edict_t *clent)
 {
 //pvs and clent can be null, but only if the other is also null
@@ -4055,7 +4329,15 @@ void SV_Snapshot_BuildQ1(client_t *client, packet_entities_t *pack, pvscamera_t 
 	int pvsflags;
 	int limit;
 	int c, maxc = cameras?cameras->numents:0;
+	int camnum[SV_PVS_CAMERAS], numcamnum = 0;	//FTESurf Patch 2831: those that could be shared
 	client_t *seat;
+	size_t ci;
+	int first;
+	qboolean share = pack == &svs.entstatebuffer && (client->fteprotocolextensions2 & PEXT2_REPLACEMENTDELTAS) && ISQWCLIENT(client)
+		&& !client->gibfilter && !sv_cullentities_trace.value && cameras && clent;	//FTESurf Patch 2775
+#ifdef VM_Q1
+	share = share && !client->hideentity;
+#endif
 
 	limit = sv.world.num_edicts;
 	if (client->max_net_ents < limit)
@@ -4071,7 +4353,10 @@ void SV_Snapshot_BuildQ1(client_t *client, packet_entities_t *pack, pvscamera_t 
 #ifdef DEPTHOPTIMISE
 	if (clent && ISQWCLIENT(client) && client->max_net_ents<=512)	//the vanilla QW client is shite and only supports 64 visible ents at a time... it can get cpu-heavy though, so don't waste time with other clients.
 		distances = alloca(sizeof(*distances)*limit);
+	share = share && !distances;
 #endif
+	if (share && maxpackserial < pack->max_entities)
+		Z_ReallocElements((void**)&packserial, &maxpackserial, pack->max_entities, sizeof(*packserial));
 
 	//this entity is watching from outside themselves. The client is tricked into thinking that they themselves are in the view ent, and a new dummy ent (the old them) must be spawned.
 	if (clent && ISQWCLIENT(client))
@@ -4081,6 +4366,7 @@ void SV_Snapshot_BuildQ1(client_t *client, packet_entities_t *pack, pvscamera_t 
 			edict_t *clent = seat->edict;
 			if (!client->viewent)
 				continue;
+			share = false;
 //FIXME: this hack needs cleaning up
 #ifdef DEPTHOPTIMISE
 			if (distances)
@@ -4136,8 +4422,44 @@ void SV_Snapshot_BuildQ1(client_t *client, packet_entities_t *pack, pvscamera_t 
 	if (sv_cullentities_trace.ival && client->lastseen_count < limit)
 		Z_ReallocElements((void**)&client->lastseen_time, &client->lastseen_count, limit, sizeof(client->lastseen_time));
 
-	for ( ; e<limit ; e++)
+	SV_SnapshotCandidates(cameras);
+	for (c = 0; c < maxc; c++)
+		if (cameras->ent[c] && cameras->ent[c]->entnum > sv.allocated_client_slots)
+			camnum[numcamnum++] = cameras->ent[c]->entnum;
+	for (ci = 0, first = e; ci < numsnapcand; ci++)
 	{
+		e = snapcand[ci].e;
+		if (e < first)
+			continue;
+		if (e >= limit)
+			break;
+		if (share && snapcand[ci].kind != SNAP_OWN)
+		{	//FTESurf Patch 2775: the tests below, as far as they can tell one client from another for this kind
+			snapcand_t *cand = &snapcand[ci];
+			for (c = 0; c < numcamnum && e != camnum[c]; c++)
+				;
+			if (c == numcamnum)
+			{
+				if (cand->room && cand->room != (clent->xv->puzzle_view ? clent->xv->puzzle_view : clent->entnum))
+					continue;
+				if (!((int)clent->xv->dimension_see & cand->seen))
+					continue;
+				if ((!svprogfuncs->entwritten || svprogfuncs->entwritten[e]) && ED_ISFREE(EDICT_NUM_PB(svprogfuncs, e)))
+					continue;	//by QC of this very reply
+				if (cand->kind == SNAP_PVS && !sv.world.worldmodel->funcs.EdictInFatPVS(sv.world.worldmodel,
+					cand->pvs.num_leafs > SNAP_LEAFS ? &((wedict_t*)EDICT_NUM_PB(svprogfuncs, e))->pvsinfo : (pvscache_t*)&cand->pvs, cameras->pvs.buffer, cameras->area))
+					continue;
+				if (e >= client->max_net_ents || pack->num_entities == pack->max_entities)
+					continue;
+				if (!cand->serial)
+					SV_SnapshotShared(cand);
+				if (cand->modelindex >= client->maxmodels)
+					continue;
+				packserial[pack->num_entities].num = e;
+				packserial[pack->num_entities++].serial = cand->serial;
+				continue;
+			}
+		}
 		ent = EDICT_NUM_PB(svprogfuncs, e);
 		if (ED_ISFREE(ent))
 			continue;
@@ -4384,7 +4706,13 @@ void SV_Snapshot_BuildQ1(client_t *client, packet_entities_t *pack, pvscamera_t 
 
 		//its not a nail or anything, pack it up and ship it on
 		SV_Snapshot_BuildStateQ1(state, ent, client, pack);
+		if (share)
+		{
+			packserial[state - pack->entities].num = state->number;
+			packserial[state - pack->entities].serial = SERIAL_OWN;
+		}
 	}
+	packserialvalid = share;
 }
 
 void SV_AddCameraEntity(pvscamera_t *cameras, edict_t *ent, pvec3_t viewofs)
@@ -4554,6 +4882,7 @@ void SV_Snapshot_SetupPVS(client_t *client, pvscamera_t *camera)
 void SV_Snapshot_Clear(packet_entities_t *pack)
 {
 	pack->num_entities = 0;
+	packserialvalid = false;
 
 	csqcnuments = 0;
 	numnails = 0;

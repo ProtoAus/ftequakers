@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """World of Surf with DLSS 5 Neural Rendering on Linux. NVIDIA ships that effect for Windows only, so this sets up the Windows
-game under Proton, in a folder of its own, and adds it to the app menu. Run it again to update or repair. Experimental."""
+game under Proton, in a folder of its own, and adds it to the app menu. Run it again to update or repair. With --files it only adds
+the DLSS files to a Windows copy of the game that you start from Steam yourself. Experimental."""
 
 import argparse
 import fcntl
@@ -21,7 +22,7 @@ FEED = 'https://proto.bar/ftesurf/update.json'
 GAME = 'https://dl.proto.bar/ftesurf/ftesurf-{0}.7z'
 RAW = 'https://raw.githubusercontent.com'
 NVIDIA = RAW + '/NVIDIA/DLSS/v310.9.16'
-ENGINE = RAW + '/ProtoAus/ftequakers/d839250786c80c1eba61897890204e0c4e0e2724'
+ENGINE = RAW + '/ProtoAus/ftequakers/c5cf0a8bc69325f64dce6b2ecd15a5dfb01c223e'
 NR = ('https://d1oqksizpb0e3d.cloudfront.net/rtx-remix-ngx_sdk_dlnr@2.7z',
       '4bb8651b3ac2180f23df1f39422c489810a13d445a94dc836c876c18c93ecefe')
 VK_TAG = 'vulkan-sdk-1.3.275.0'
@@ -37,8 +38,8 @@ SR_FILES = {
     'LICENSE-DLSS.txt': ('LICENSE.txt', 'd4216e39ebef5f9b50a6712ebb37beeb5379862a67733a9999c651f21592aaf0'),
 }
 SOURCE = {
-    'engine/vk/vk_dlss_api.h': 'ef980c8210ba9ed172602d5de450168aa6d87b890dc7b73f764242db229d3472',
-    'tools/dlss/ngx_sr.c': '488999ef9d4afbcc1da83d8600add9fd02629190c6efa140292465c50c5a8d91',
+    'engine/vk/vk_dlss_api.h': 'b190e870080bb34c0bd494daf35d94fba397b4823afb5e3f499f9c3ee45a0960',
+    'tools/dlss/ngx_sr.c': 'c889ee658295135b0ce23b30b90f5b90439fa6f4a842c77941b8fea63a0fbf8f',
     'tools/dlss/msvc-shim.c': '1cf1cf7c3e7fe3eccc9e0bf5a645bae1bd34cb54af8c5d43bc895b052ec900f2',
 }
 SDK = {
@@ -164,7 +165,7 @@ def build(work, nr, output):
         raise ValueError('The companion was not built as expected')
 
 
-def install_dlss(root, lack, work, archive):
+def install_dlss(root, lack, work, archive, game=None):
     out, nr, downloads = work / 'out', work / 'nr', root / 'downloads'
     out.mkdir(parents=True)
     if COMPANION in lack or any(name in lack for name in NR_FILES):
@@ -188,7 +189,7 @@ def install_dlss(root, lack, work, archive):
         print('Building the companion library...', flush=True)
         build(work, nr, out / COMPANION)
         (out / RECEIPT).write_text(f'{digest(out / COMPANION)} {RECIPE}\n', 'ascii')
-    dlss = root / 'game/dlss'
+    dlss = (game or root / 'game') / 'dlss'
     dlss.mkdir(exist_ok=True)
     for path in out.iterdir():
         os.replace(path, dlss / path.name)
@@ -264,7 +265,7 @@ def play(root):
     game, tool = root / 'game', proton()
     args = ['-manifest', 'default.fmf', '-condebug']
     if not (game / 'ftesurf/ftesurf.cfg').exists():     # the first start; after it the game's own settings count
-        args += ['+set', 'vid_renderer', 'vk', '+set', 'vid_multisample', '0', '+set', 'vk_dlss_nr', '1']
+        args += ['+set', 'vid_renderer', 'vk', '+set', 'vid_multisample', '0', '+set', 'vk_dlss_nr', '3']
     env = dict(os.environ, GAMEID='umu-default', WINEPREFIX=str(root / 'prefix'), PROTONPATH=str(tool or 'GE-Proton'))
     outside = [str(lib) for lib in steam_libraries() if not lib.is_relative_to(Path.home())]
     if outside:         # the container Proton runs in shows only the home folder by itself
@@ -285,8 +286,8 @@ def play(root):
     return code
 
 
-def packages():
-    lack = [name for name, sign in NEEDS.items() if not (sign.exists() if isinstance(sign, Path) else shutil.which(sign))]
+def packages(skip=()):
+    lack = [name for name, sign in NEEDS.items() if name not in skip and not (sign.exists() if isinstance(sign, Path) else shutil.which(sign))]
     if not lack:
         return
     command = ['sudo', 'pacman', '-S', '--needed', *lack]
@@ -306,16 +307,55 @@ def gpu():
         raise ValueError('No NVIDIA card with its driver found (nvidia-smi).') from None
 
 
+def downloads(lack, archive):
+    if COMPANION in lack or any(name in lack for name in NR_FILES):
+        print('  NVIDIA DLSS 5 Neural Rendering (351 MiB' + (', from your file)' if archive else ')'))
+    if 'nvngx_dlss.dll' in lack:
+        print('  NVIDIA DLSS Super Resolution (56 MiB)')
+    if COMPANION in lack:
+        print('  a few MiB of source, compiled here into the library that connects them')
+    print('NVIDIA\'s licences: https://github.com/NVIDIA/DLSS/blob/v310.9.16/LICENSE.txt and LICENSE-NR.txt in the dlss folder.')
+    if input('Go ahead? [y/N] ').strip().lower() in ('y', 'yes'):
+        return True
+    print('Cancelled.')
+    return False
+
+
+def files_only(game, args):
+    """The dlss folder for a Windows copy the player starts from Steam. Nothing else in that copy changes, but the library list."""
+    if not (game / 'ftesurf64.exe').is_file():
+        raise ValueError(f'There is no ftesurf64.exe in {game}. Give the folder of the Windows game (the Linux one can\'t run Neural Rendering).')
+    lack = missing_dlss(game / 'dlss')
+    if args.check:
+        print(f'{game}: DLSS files {"missing or different: " + ", ".join(lack) if lack else "complete"}')
+        raise SystemExit(bool(lack))
+    print(f'Card: {gpu()}')
+    if lack:
+        packages(('umu-launcher',))
+        print(f'\nThis puts what is missing into {game / "dlss"}\nand downloads from its makers:')
+        if not downloads(lack, args.nr_archive):
+            return
+        with tempfile.TemporaryDirectory(prefix='.dlss-', dir=game) as work:
+            install_dlss(Path(work), lack, Path(work) / 'dlss', args.nr_archive, game)
+    write_steam_libraries(game, steam_libraries())
+    print('\nReady. In Steam: right-click the game, Properties, Compatibility, pick Proton-CachyOS (or GE-Proton), then start it.')
+    print('In the game: Settings > Graphics > DLSS 5 NR > Full. If that row says "Vulkan only", pick Vulkan at the top of the page and restart video.')
+
+
 def main():
     sys.stdout.reconfigure(line_buffering=True)     # in step with curl's and the compiler's own output
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('folder', nargs='?', default='~/Games/WorldofSurf-NR', help='Where it goes (default: %(default)s)')
     parser.add_argument('--check', action='store_true', help='Only say what is missing or old')
     parser.add_argument('--play', action='store_true', help='Update if needed and start the game (what the menu entry does)')
+    parser.add_argument('--files', type=Path, metavar='GAME', help='Only add the DLSS files to this Windows game folder (the one with '
+                        'ftesurf64.exe), for a copy you added to Steam yourself')
     parser.add_argument('--nr-archive', type=Path, help='Use this copy of NVIDIA\'s rtx-remix-ngx_sdk_dlnr@2.7z')
     args = parser.parse_args()
     if sys.platform != 'linux' or platform.machine() != 'x86_64' or os.geteuid() == 0:
         raise ValueError('Run this on 64-bit Linux as yourself, without sudo.')
+    if args.files:
+        return files_only(args.files.expanduser().absolute(), args)
     root = Path(args.folder).expanduser().absolute()
     if re.search(r'["`$\\%\n]', str(root)):
         raise ValueError('Choose a folder without " ` $ \\ or % in its name.')
@@ -343,15 +383,7 @@ def main():
         if old or lack:
             print(f'\nThis puts the Windows version of World of Surf {version} into {root}\nand downloads from their makers:')
             print('  World of Surf (42 MiB)' if old else '  no game update needed')
-            if COMPANION in lack or any(name in lack for name in NR_FILES):
-                print('  NVIDIA DLSS 5 Neural Rendering (351 MiB' + (', from your file)' if args.nr_archive else ')'))
-            if 'nvngx_dlss.dll' in lack:
-                print('  NVIDIA DLSS Super Resolution (56 MiB)')
-            if COMPANION in lack:
-                print('  a few MiB of source, compiled here into the library that connects them')
-            print('NVIDIA\'s licences: https://github.com/NVIDIA/DLSS/blob/v310.9.16/LICENSE.txt and LICENSE-NR.txt in game/dlss.')
-            if input('Go ahead? [y/N] ').strip().lower() not in ('y', 'yes'):
-                print('Cancelled.')
+            if not downloads(lack, args.nr_archive):
                 return
             with tempfile.TemporaryDirectory(prefix='.work-', dir=root) as work:
                 if old:
@@ -366,7 +398,7 @@ def main():
         menu_entry(root)
     print(f'\nReady: World of Surf {version}. Start "World of Surf (Neural Rendering)" from your app menu, or with:')
     print(f'  python3 -I "{root / "setup-proton-nr.py"}" --play')
-    print('It is a separate copy with its own settings and sign-in. Neural Rendering starts on Subtle; change it in Settings > Graphics.')
+    print('It is a separate copy with its own settings and sign-in. Neural Rendering starts on Full; change it in Settings > Graphics.')
     if not libraries:
         print('No Steam library found: maps that use Counter-Strike: Source or Half-Life 2 textures will miss them.')
 

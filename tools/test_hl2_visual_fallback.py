@@ -24,6 +24,10 @@ MODEL = 'models/provider_test/probe.mdl'
 LOOSE = 'materials/provider_test/loose.vmt'
 UNRELATED = 'materials/provider_test/unrelated.vmt'
 CFG = 'cfg/provider_test.cfg'
+# Patch 2923: Half-Life 2's rocket launcher passes the filter by exact name, its neighbours don't.
+LAUNCHER = [f'models/weapons/{m}{e}' for m in ('v_rpg', 'w_rocket_launcher', 'w_missile_launch') for e in ('.mdl', '.vvd', '.dx90.vtx')]
+NEIGHBOURS = ['models/weapons/v_rpg.phy', 'models/weapons/v_rpg.sw.vtx', 'models/weapons/v_rpg2.mdl',
+              'models/weapons/v_shotgun.mdl', 'models/v_rpg.mdl', 'scripts/v_rpg.mdl']
 
 
 def vpk(folder, stem, entries, partial=False):
@@ -58,7 +62,8 @@ def install(common, provider, mode='complete'):
     if provider == MOM:
         vpk(path, 'hl2', {MATERIAL: prefix + b' vmt', TEXTURE: prefix + b' vtf'})
     else:
-        vpk(path, 'hl2_misc', {MATERIAL: prefix + b' vmt', MODEL: b'protected model', CFG: b'config'})
+        vpk(path, 'hl2_misc', {MATERIAL: prefix + b' vmt', MODEL: b'protected model', CFG: b'config',
+                                **{p: prefix + b' ' + p.encode() for p in LAUNCHER + NEIGHBOURS}})
         vpk(path, 'hl2_textures', {TEXTURE: prefix + b' vtf'}, partial=mode == 'truncated')
         if mode == 'missing':
             (path / 'hl2_textures_000.vpk').unlink()
@@ -147,6 +152,12 @@ def main():
     portal = lambda p, s: install(s, PORTAL)
     run(root, 'baseline-sibling', *base, setup=portal, source=None, expected={})
     run(root, 'default-on', *subject, setup=portal, source=PORTAL, expected=expected(PORTAL))
+    found = {p: (PORTAL, PORTAL.encode() + b' ' + p.encode()) for p in LAUNCHER}
+    for i in range(3):      # the engine takes a limited number of arguments
+        probes = (*LAUNCHER, *NEIGHBOURS)[i::3]
+        run(root, f'launcher-{i}', *subject, setup=portal, source=PORTAL, probes=probes,
+            expected={p: found[p] for p in probes if p in found})
+    run(root, 'launcher-disabled', *subject, setup=portal, source=None, probes=LAUNCHER[:3], expected={}, enabled=False)
     run(root, 'disabled', *subject, setup=portal, source=None, expected={}, enabled=False)
     run(root, 'no-provider', *subject, setup=lambda p, s: None, source=None, expected={})
     run(root, 'explicit-on', *subject, setup=portal, source=PORTAL, expected=expected(PORTAL), enabled=True)

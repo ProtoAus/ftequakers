@@ -26,8 +26,9 @@ void main()
 		vec3 up = v_normal.z > 0.5 ? normalize(cross(normalize(d), right)) : vec3(0.0, 0.0, 1.0);
 		pos += right * v_normal.x + up * v_normal.y;
 	}
-	float far2 = arg_maxd * arg_maxd;
-	float near = max(arg_maxd - arg_fade, 0.0);
+	float maxd = arg_maxd * w_vhvsun.w; // P2849: hl2_detail_dist, GL's P2308
+	float far2 = maxd * maxd;
+	float near = max(maxd - arg_fade * w_vhvsun.w, 0.0);
 	colour = vec4(v_colour.rgb, clamp((far2-dot(d,d))/max(far2-near*near,1.0),0.0,1.0));
 	tc = v_texcoord;
 	gl_Position = m_modelviewproj * vec4(pos, 1.0);
@@ -39,16 +40,19 @@ void main()
 void main()
 {
 	vec4 tex = texture2D(s_diffuse, tc);
-	float cutout = -1.0;
+	float cutout = 1.0;
 	if (arg_mask >= 0.0 || !arg_texopacity)
 		cutout = SourceCutoutCoverage(tex.a, arg_mask >= 0.0 ? arg_mask : 0.5);
 	// Match GL's unsorted, depth-writing detail cells: authored translucency
-	// and distance each attenuate coverage, but use a single dither test.
+	// and distance each attenuate coverage: the samples' under MSAA (P2849, GL's P2308), else a single dither test.
 	float coverage = colour.a * (arg_texopacity ? tex.a : 1.0);
-	if (coverage < 1.0 && coverage <= fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))))
+	if (source_alpha_to_coverage != 0)
+	{
+		if (coverage <= 0.0)
+			discard;
+	}
+	else if (coverage < 1.0 && coverage <= fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))))
 		discard;
-	gl_FragColor = vec4(fog3(tex.rgb * colour.rgb), 1.0);
-	if (cutout >= 0.0)
-		gl_FragColor.a = cutout;
+	gl_FragColor = vec4(fog3(tex.rgb * colour.rgb), source_alpha_to_coverage != 0 ? cutout * coverage : 1.0);
 }
 #endif

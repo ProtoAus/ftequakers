@@ -99,6 +99,8 @@ static cvar_t		con_savehistory = CVARD("con_savehistory", "1", "Write/update con
 //nettest: closing the console used to throw away where you were reading. It still has to DRAW the
 //live tail while hidden (that surface doubles as the notify overlay under con_window 1), so the
 //position is parked for the duration of the draw and restored immediately after.
+static cvar_t		con_openclean = CVARD("con_openclean", "0", "What opening the console again clears.\n0: nothing.\n1: the typing line. Everything printed stays.\n2: the typing line and the window; scroll up to see the earlier text.");
+static float		con_cleantime;	//P2884, con_openclean 2: con_main hides the lines printed before this, until it is scrolled
 static cvar_t		con_keepscroll = CVARD("con_keepscroll", "1", "Remember the console scrollback position when you close the console, so reopening it lands where you left off. 0 = always reopen at the live end.");
 
 /*
@@ -134,7 +136,7 @@ static cvar_t		con_scrollwidth = CVARD("con_scrollwidth", "8", "Width of the con
 static cvar_t		con_completion_padding = CVARD("con_completion_padding", "0", "Extra space in pixels around the console completion list. 0 for none.");
 static cvar_t		con_window_padding = CVARD("con_window_padding", "0", "Space between the console window's edges and its text, in virtual pixels: left, right (inside the scrollbar), under the title bar and above the bottom edge. A gap and a hairline also separate the log from the typing line.");
 static cvar_t		con_window_alpha = CVARD("con_window_alpha", "0.8", "Opacity of the console window's background while it has focus (0.625 of it when it does not).");
-static cvar_t		con_window_clean = CVARD("con_window_clean", "0", "1: a quieter console window -- the title in soft grey instead of the highlight colour, a small close mark, a hairline border and a slim scrollbar thumb.");
+static cvar_t		con_window_clean = CVARD("con_window_clean", "0", "1: a quieter console window -- the title in soft grey instead of the highlight colour, a small close mark, a hairline border and a slim scrollbar thumb.\n2: also no bars along the sides. Any edge or corner resizes the window (con_gripsize is how wide that is, most of it outside), a double-click on the title fills the screen, the typing line is a box with the completion list right under it, and con_window_rect remembers where you put the window.");
 static cvar_t		con_colour_back = CVARD("con_colour_back", "0 0.05 0.1", "Console window background colour, \"r g b\" from 0 to 1. The default is the stock navy.");
 static cvar_t		con_colour_accent = CVARD("con_colour_accent", "0.55 0.7 0.95", "Console window accent colour, \"r g b\" from 0 to 1: the scrollbar thumb, its track, and the resize-edge highlights are all derived from this. The default is the stock thumb colour.");
 static cvar_t		con_completionrows = CVARD("con_completionrows", "12", "How many entries of the tab-completion dropdown are shown at once. The rest scroll.");
@@ -242,6 +244,103 @@ int Con_WindowGripSize(void)
 	return g;
 }
 
+//FTESurf Patch 3001: con_window_clean 2. See console.h; keys.c hit-tests through the same functions.
+qboolean Con_WindowPlain(void)
+{
+	return con_window_clean.ival > 1;
+}
+int Con_WindowInset(void)
+{
+	return Con_WindowPlain() ? 4 : Con_WindowGripSize();
+}
+static int Con_WindowPadding(void)
+{
+	return bound(0, con_window_padding.ival, 64);
+}
+static qboolean Con_WindowTypes(console_t *w)
+{
+	return w->linebuffered && w->linebuffered != Con_Navigate;
+}
+//The typing line's box: its top and height from the window's top.
+static void Con_WindowField(console_t *w, float *y, float *h)
+{
+	int pad = Con_WindowPadding(), ch = Font_CharVHeight(font_console);
+	*h = ch + 2*(pad/2);
+	*y = w->wnd_h - Con_WindowInset() - pad - ch - pad/2;
+}
+float Con_WindowTrackHeight(console_t *w)
+{
+	float y, h;
+	int top = Con_WindowTitleHeight();
+	if (!Con_WindowPlain() || !Con_WindowTypes(w))
+		return w->wnd_h - top - Con_WindowInset();
+	Con_WindowField(w, &y, &h);
+	return y - top - Con_WindowPadding()/2;
+}
+void Con_WindowMinSize(float *w, float *h)
+{
+	int pad = Con_WindowPadding();
+	*w = CON_WNDBORDER + Con_WindowInset() + Con_WindowScrollWidth() + 32 + 2*pad;
+	*h = Con_WindowTitleHeight() + Con_WindowInset() + 8 + 2*pad;
+	if (Con_WindowPlain())
+	{
+		*w = max(*w, 240);
+		*h += 4*Font_CharVHeight(font_console) + pad;
+	}
+}
+unsigned int Con_WindowEdge(console_t *w, float x, float y)
+{
+	const int in = 4, out = max(2, Con_WindowGripSize() - in), corner = 16;
+	unsigned int e = 0;
+	if (!Con_WindowPlain() || x < -out || y < -out || x >= w->wnd_w+out || y >= w->wnd_h+out)
+		return 0;
+	if (y < in-1)
+		e |= CB_SIZETOP;
+	else if (y >= w->wnd_h-in)
+		e |= CB_SIZEBOTTOM;
+	if (x < in)
+		e |= CB_SIZELEFT;
+	else if (x >= w->wnd_w-in)
+		e |= CB_SIZERIGHT;
+	if (e & (CB_SIZETOP|CB_SIZEBOTTOM))	//near a corner an edge is both
+		e |= (x < corner) ? CB_SIZELEFT : (x >= w->wnd_w-corner) ? CB_SIZERIGHT : 0;
+	else if (e)
+		e |= (y < corner) ? CB_SIZETOP : (y >= w->wnd_h-corner) ? CB_SIZEBOTTOM : 0;
+	return e;
+}
+//The screen con_window_rect was last fitted to. A place from the config, or a smaller screen, must not leave the typing
+//line outside; what a hand drags half off the screen stays there.
+static float con_windowfit[2];
+void Con_WindowSettled(console_t *w)
+{
+	if (Con_WindowPlain() && w == con_main)
+	{
+		Cvar_Set(&con_window_rect, va("%.0f %.0f %.0f %.0f", w->wnd_x, w->wnd_y, w->wnd_w, w->wnd_h));
+		con_windowfit[0] = vid.width;
+		con_windowfit[1] = vid.height;
+	}
+}
+void Con_WindowFull(console_t *w)
+{
+	if (w->wnd_w >= vid.width && w->wnd_h >= vid.height)
+	{
+		if (!w->wnd_restore[2])
+			Vector4Set(w->wnd_restore, vid.width*0.15f, vid.height*0.15f, vid.width*0.7f, vid.height*0.7f);
+		w->wnd_x = w->wnd_restore[0];
+		w->wnd_y = w->wnd_restore[1];
+		w->wnd_w = w->wnd_restore[2];
+		w->wnd_h = w->wnd_restore[3];
+	}
+	else
+	{
+		Vector4Set(w->wnd_restore, w->wnd_x, w->wnd_y, w->wnd_w, w->wnd_h);
+		w->wnd_x = w->wnd_y = 0;
+		w->wnd_w = vid.width;
+		w->wnd_h = vid.height;
+	}
+	Con_WindowSettled(w);
+}
+
 /*
 FTESurf Patch 211: the completion dropdown is a CHAIN of conline_t, one per row,
 linked by ->older -- the same structure Con_Footerf builds for a multi-line
@@ -281,8 +380,10 @@ static int			con_popuprows;		//conline_t nodes in the chain, the ordinal row inc
 static int			con_popupl;			//the input line's left, right and BOTTOM, in physical
 static int			con_popupr;			//font space -- the same space Con_DrawConsoleLines and
 static int			con_popupb;			//Font_BeginString hand back.
+static int			con_popupwndr;		//FTESurf Patch 3001: the typing box's right edge (pixels), else 0
 static int			con_popupwndb;		//FTESurf Patch 1647: the window's bottom edge (pixels) for a clean window, else 0
 static int			con_popupib;		//FTESurf Patch 1647: the input row's bottom; con_popupb may be the window's instead
+static int			con_popuptop;		//FTESurf Patch 2886: the top of the input row, or of the description above it: a list with no room below ends here
 /*The window scissor to put back afterwards. Con_DrawCompletionPopup is called
   from inside Con_DrawOneConsole -- see the essay on it for why it cannot simply
   be called at the end of Con_DrawConsole -- so it has to lift and restore the
@@ -493,6 +594,25 @@ static void Con_PushCompletion(console_t *con, const char *text)
 	con->completionline = nl;
 }
 
+//FTESurf Patch 2885: a row's name. In the popup (con_completiondown 2, whose clicks go by row) without the slash that makes
+//a console link a command, and with the letters you typed in white.
+static void Con_CompletionLabel(const char *name, const char *typed, int col, char *out, size_t outsize)
+{
+	const char *word = strrchr(typed, ' '), *m = NULL;
+	size_t skip = word ? word+1 - typed : 0;	//`map kits`: the last word, past "map " in the row too
+	if (con_completiondown.ival != 2)
+	{
+		Q_snprintfz(out, outsize, "/%s", name);
+		return;
+	}
+	if (typed[skip] && strlen(name) > skip)
+		m = Q_strcasestr(name+skip, typed+skip);
+	if (m)
+		Q_snprintfz(out, outsize, "%.*s^7%.*s^%i%s", (int)(m-name), name, (int)strlen(typed+skip), m, col, m+strlen(typed+skip));
+	else
+		Q_strncpyz(out, name, outsize);
+}
+
 /*
 FTESurf Patch 215: build the dropdown's rows.
 
@@ -599,9 +719,11 @@ static int Con_BuildCompletion(console_t *con, const char *text, int maxrows)
 	{
 		const char *choice;
 		cvar_t *var;
+		char label[256];
 		//note: if cl_chatmode is 0, then we shouldn't show the leading /, however that is how the console link stuff recognises it as command text, so we always display it.
 		int col = (con_commandmatch == i+1)?3:2;
 		choice = c->completions[i].repl ? c->completions[i].repl : c->completions[i].text;
+		Con_CompletionLabel(c->completions[i].text, text+cmdstart, col, label, sizeof(label));
 		var = Cvar_FindVar(choice);
 		if (var)
 		{
@@ -612,27 +734,44 @@ static int Con_BuildCompletion(console_t *con, const char *text, int maxrows)
 			{
 				/*Never turn completion into a password/key disclosure surface.*/
 				if (strcmp(def, cur))
-					Con_PushCompletion(con, va("^[^%i/%s%s^]  ^3<value hidden>^7  ^9(default hidden)^7", col, c->completions[i].text, Cmd_LinkTag(c->completions[i].text, NULL)));
+					Con_PushCompletion(con, va("^[^%i%s%s^]  ^3<value hidden>^7  ^9(default hidden)^7", col, label, Cmd_LinkTag(c->completions[i].text, NULL)));
 				else
-					Con_PushCompletion(con, va("^[^%i/%s%s^]  ^9<value hidden> (default)^7", col, c->completions[i].text, Cmd_LinkTag(c->completions[i].text, NULL)));
+					Con_PushCompletion(con, va("^[^%i%s%s^]  ^9<value hidden> (default)^7", col, label, Cmd_LinkTag(c->completions[i].text, NULL)));
 			}
 			else if (Cvar_ServerValue(var))
 			{	/*FTESurf Patch 1641: on a remote server the row shows the value the game runs.*/
 				Con_EscapeConsoleMarkup(Cvar_ServerValue(var), safecur, sizeof(safecur));
-				Con_PushCompletion(con, va("^[^%i/%s%s^]  ^3\"%s\"^7  ^9(on the server)^7", col, c->completions[i].text, Cmd_LinkTag(c->completions[i].text, NULL), safecur));
+				Con_PushCompletion(con, va("^[^%i%s%s^]  ^3\"%s\"^7  ^9(on the server)^7", col, label, Cmd_LinkTag(c->completions[i].text, NULL), safecur));
 			}
 			else
 			{
 				Con_EscapeConsoleMarkup(def, safedef, sizeof(safedef));
 				Con_EscapeConsoleMarkup(cur, safecur, sizeof(safecur));
 				if (strcmp(def, cur))
-					Con_PushCompletion(con, va("^[^%i/%s%s^]  ^3\"%s\"^7  ^9(default \"%s\")^7", col, c->completions[i].text, Cmd_LinkTag(c->completions[i].text, NULL), safecur, safedef));
+					Con_PushCompletion(con, va("^[^%i%s%s^]  ^3\"%s\"^7  ^9(default \"%s\")^7", col, label, Cmd_LinkTag(c->completions[i].text, NULL), safecur, safedef));
 				else
-					Con_PushCompletion(con, va("^[^%i/%s%s^]  ^9\"%s\" (default)^7", col, c->completions[i].text, Cmd_LinkTag(c->completions[i].text, NULL), safedef));
+					Con_PushCompletion(con, va("^[^%i%s%s^]  ^9\"%s\" (default)^7", col, label, Cmd_LinkTag(c->completions[i].text, NULL), safedef));
 			}
 		}
 		else
-			Con_PushCompletion(con, va("^[^%i/%s%s^]", col, c->completions[i].text, Cmd_LinkTag(c->completions[i].text, NULL)));
+		{
+			char about[128], safeval[64];
+			*about = 0;
+			if (con_completiondown.ival == 2 && Cmd_Describe(choice))	//P2885: what a command does. Not an alias: its text may hold a password
+			{
+				char line[96];
+				Q_strncpyz(line, localtext(Cmd_Describe(choice)), sizeof(line));
+				line[strcspn(line, "\r\n")] = 0;
+				Q_strncpyz(about, "  ^9", sizeof(about));
+				Con_EscapeConsoleMarkup(line, about+4, sizeof(about)-4);
+			}
+			else if (con_completiondown.ival == 2 && c->completions[i].desc && (var = Cvar_FindVar(c->completions[i].desc)) && !(var->flags & CVAR_NOUNSAFEEXPAND))
+			{	//another name for a cvar (alias fps_max cl_maxfps)
+				Con_EscapeConsoleMarkup(var->string, safeval, sizeof(safeval));
+				Q_snprintfz(about, sizeof(about), "  ^9%s \"%s\"", var->name, safeval);
+			}
+			Con_PushCompletion(con, va("^[^%i%s%s^]%s", col, label, Cmd_LinkTag(c->completions[i].text, NULL), about));
+		}
 	}
 
 	/*
@@ -899,6 +1038,7 @@ static void Con_ApplyWindowRect(console_t *w)
 	w->wnd_y = y;
 	w->wnd_w = cw;
 	w->wnd_h = ch;
+	con_windowfit[0] = 0;
 }
 static void QDECL con_window_rect_cb(cvar_t *var, char *oldval)
 {	//a value arriving with the config reaches a window that already exists
@@ -1277,6 +1417,28 @@ void Con_History_Save(void)
 Con_ToggleConsole_f
 ================
 */
+//FTESurf Patch 2884 (Lex: closing and opening the console clears it): what every way of opening it does; how it was closed
+//(the key, Escape, the X) then makes no difference. The old lines stay above the empty view: an error printed while
+//it was closed is one scroll away. Not when the engine opens it to show one.
+static void Con_OpenClean(console_t *con)
+{
+	static qboolean opened;
+	if (con_openclean.ival && opened && con == con_main)
+	{
+		Key_ClearTyping();
+		con_commandmatch = 0;
+		Con_Footerf(con, false, "");
+		if (con_openclean.ival > 1)	//Patch 3001 (Lex: only the typing part)
+		{
+			con->display = con->current;
+			con->displayscroll = 0;
+			con->selstartline = con->selendline = NULL;
+			con->flags &= ~CONF_KEEPSELECTION;
+			con_cleantime = realtime;
+		}
+	}
+	opened = true;
+}
 void Con_ToggleConsole_Force(void)
 {
 	console_t *con = Con_GetMain();
@@ -1295,6 +1457,7 @@ void Con_ToggleConsole_Force(void)
 		}
 		else
 		{
+			Con_OpenClean(con);
 			con_curwindow = con;
 			Key_Dest_Add(kdm_cwindows);
 			VRUI_SnapAngle();
@@ -1306,6 +1469,7 @@ void Con_ToggleConsole_Force(void)
 			Key_Dest_Remove(kdm_console);
 		else
 		{
+			Con_OpenClean(con);
 			Key_Dest_Add(kdm_console);
 			VRUI_SnapAngle();
 		}
@@ -1328,6 +1492,7 @@ void Con_ToggleConsole_f (void)
 	{
 		if (con_curwindow->buttonsdown == CB_CLOSE)
 			con_curwindow->buttonsdown = CB_NONE;
+		Con_OpenClean(con_curwindow);
 		Key_Dest_Add(kdm_cwindows);
 		return;
 	}
@@ -1550,6 +1715,7 @@ void Con_Init (void)
 	Cvar_Register (&con_window, "Console controls");
 	Cvar_Register (&con_savehistory, "Console controls");
 	Cvar_Register (&con_keepscroll, "Console controls");
+	Cvar_Register (&con_openclean, "Console controls");
 	//con_window_rect is registered at the TOP of this function -- Patch 213.
 	Cvar_Register (&con_window_titlepad, "Console controls");
 	Cvar_Register (&con_window_padding, "Console controls");
@@ -2392,9 +2558,10 @@ int Con_DrawInput (console_t *con, qboolean focused, int left, int right, int y,
 				con_popupfirst   = con_buildfirst;
 				con_popupentries = con_buildentries;
 				con_popupl    = left;
-				con_popupr    = right;
+				con_popupr    = max(right, con_popupwndr);
 				con_popupb    = y + Font_CharHeight();	//the bottom the caller passed in
 				con_popupib   = con_popupb;
+				con_popuptop  = y;
 				if (con_popupwndb > con_popupb)
 					con_popupb = con_popupwndb;		//FTESurf Patch 1647: hang from the window's bottom edge (Patch 1663: on it, was 3 px below)
 			}
@@ -2677,9 +2844,17 @@ int Con_DrawInput (console_t *con, qboolean focused, int left, int right, int y,
 	}
 
 	/*if its getting completed to something, show some help about the command that is going to be used*/
+	if (con_popupwndr)	//FTESurf Patch 3001: above the typing box, not its text
+	{
+		y -= ((Con_WindowPadding()/2 + 2) * (int)vid.rotpixelheight) / (int)vid.height;
+		if (con_popupcon == con)
+			con_popuptop = y;
+	}
 	if (con->footerline)
 	{
 		y = Con_DrawConsoleLines(con, con->footerline, 0, left, right, y, 0, selactive, selsx, selex, selsy, seley, 0);
+		if (con_popupcon == con)
+			con_popuptop = y;
 	}
 
 	/*
@@ -3362,6 +3537,7 @@ static int Con_DrawConsoleLines(console_t *con, conline_t *l, float displayscrol
 	unsigned int codeflags, codepoint;
 	float alphaval = 1;
 	float chop;
+	qboolean clean;
 
 	chop = displayscroll * Font_CharHeight();
 
@@ -3448,6 +3624,9 @@ static int Con_DrawConsoleLines(console_t *con, conline_t *l, float displayscrol
 		}
 	}
 
+	if (con_cleantime && con == con_main && (con->display != con->current || con->displayscroll))
+		con_cleantime = 0;	//P2884: scrolled up
+	clean = con_cleantime && con == con_main && l != con->completionline && l != con->footerline;
 	if (l && l == con->current && l->length == 0 && con->userline != l)
 		l = l->older;
 	for (; l; l = l->older)
@@ -3456,6 +3635,8 @@ static int Con_DrawConsoleLines(console_t *con, conline_t *l, float displayscrol
 		float picw=0, pich=0;
 		s = (conchar_t*)(l+1);
 
+		if (clean && l != con->current && l->time < con_cleantime)
+			break;	//P2884
 		if (lineagelimit)
 		{
 			alphaval = realtime - (l->time+lineagelimit);
@@ -4340,7 +4521,7 @@ static void Con_DrawCompletionPopup(console_t *con)
 		top = con_popupb + gap;			//the bottom of the input row: the popup starts here
 	top += pady;
 	if (top + h + pady > (int)vid.pixelheight)
-		top = con_popupib - ch - gap - pady - h;	//no room below: flip above the field, one row tall (Patch 1647: the field, not the window's bottom)
+		top = con_popuptop - gap - pady - h;	//no room below: flip above the field (Patch 1647: not the window's bottom) and the description over it
 	if (top - pady < 0)
 		top = pady;
 	bot = top + h;
@@ -4543,14 +4724,22 @@ void Con_DrawConsole (int lines, qboolean noback)
 		//keys.c cannot be looking at different numbers within one frame.
 		top = Con_WindowTitleHeight();
 		sw  = Con_WindowScrollWidth();
-		gr  = Con_WindowGripSize();		//Patch 213
-		pad = bound(0, con_window_padding.ival, 64);
+		gr  = Con_WindowInset();		//Patch 213, 3001
+		pad = Con_WindowPadding();
 
 		if (Key_Dest_Has(kdm_cwindows))
 			fadetime = 0;	//nothing fades when focused.
 		else
 			fadetime = 4;
 
+		if (w == con_main && Con_WindowPlain() && (con_windowfit[0] != vid.width || con_windowfit[1] != vid.height))
+		{	//FTESurf Patch 3001
+			Con_ApplyWindowRect(w);
+			w->wnd_x = max(0, min(w->wnd_x, vid.width - w->wnd_w));
+			w->wnd_y = max(0, min(w->wnd_y, vid.height - w->wnd_h));
+			con_windowfit[0] = vid.width;
+			con_windowfit[1] = vid.height;
+		}
 		if (w->wnd_w > vid.width)
 			w->wnd_w = vid.width;
 		if (w->wnd_h > vid.height)
@@ -4576,10 +4765,12 @@ void Con_DrawConsole (int lines, qboolean noback)
 		one row of text and a few columns of it: the point is that the text region
 		is never allowed to reach zero, because zero is what turns the guard off.
 		*/
-		if (w->wnd_w < CON_WNDBORDER + gr + sw + 32 + 2*pad)	//FTESurf Patch 1647: and the padding
-			w->wnd_w = CON_WNDBORDER + gr + sw + 32 + 2*pad;
-		if (w->wnd_h < top + gr + 8 + 2*pad)
-			w->wnd_h = top + gr + 8 + 2*pad;
+		{
+			float mw, mh;
+			Con_WindowMinSize(&mw, &mh);	//FTESurf Patch 1647: and the padding
+			w->wnd_w = max(w->wnd_w, mw);
+			w->wnd_h = max(w->wnd_h, mh);
+		}
 		//windows that move off the top of the screen somehow are bad.
 		if (w->wnd_y > vid.height - 8)
 			w->wnd_y = vid.height - 8;
@@ -4599,7 +4790,7 @@ void Con_DrawConsole (int lines, qboolean noback)
 		  the rect the popup last painted -- see the note on con_popupshown for why
 		  one frame of staleness is the right trade here.*/
 		if ((mousecursor_x >= w->wnd_x && mousecursor_x < w->wnd_x+w->wnd_w && mousecursor_y >= w->wnd_y && mousecursor_y < w->wnd_y+w->wnd_h && mousecursor_y > lines)
-			|| Con_PopupCovers(w, mousecursor_x, mousecursor_y))
+			|| Con_PopupCovers(w, mousecursor_x, mousecursor_y) || (mousecursor_y > lines && Con_WindowEdge(w, mousecursor_x-w->wnd_x, mousecursor_y-w->wnd_y)))
 			con_mouseover = w;
 
 		w->mousecursor[0] = mousecursor_x - (w->wnd_x+CON_WNDBORDER);
@@ -4637,6 +4828,18 @@ void Con_DrawConsole (int lines, qboolean noback)
 			if (con_curwindow != w)
 				a *= 0.625f;
 
+			if (Con_WindowPlain())
+			{	//FTESurf Patch 3001: a soft shadow lifts it off the game
+				int i;
+				R2D_ImageColours(SRGBA(0, 0, 0, 0.09f));
+				for (i = 1; i <= 4; i++)
+				{
+					R2D_FillBlock(w->wnd_x-i, w->wnd_y-i, w->wnd_w+2*i, i);
+					R2D_FillBlock(w->wnd_x-i, w->wnd_y+w->wnd_h, w->wnd_w+2*i, i);
+					R2D_FillBlock(w->wnd_x-i, w->wnd_y, i, w->wnd_h);
+					R2D_FillBlock(w->wnd_x+w->wnd_w, w->wnd_y, i, w->wnd_h);
+				}
+			}
 			R2D_ImageColours(SRGBA(back[0], back[1], back[2], a));
 			R2D_FillBlock(w->wnd_x, w->wnd_y, w->wnd_w, w->wnd_h);
 			//the bar, lifted off the ground so it reads as a handle
@@ -4655,7 +4858,50 @@ void Con_DrawConsole (int lines, qboolean noback)
 			}
 			R2D_ImageColours(1, 1, 1, 1);
 
-			if (con_window_clean.ival)
+			if (Con_WindowPlain() && Con_WindowTypes(w))
+			{	//FTESurf Patch 3001: the typing line's box, a darker well with a border that lights up with focus
+				float fx = w->wnd_x + pad, fw = w->wnd_w - 2*pad, fy, fh;
+				Con_WindowField(w, &fy, &fh);
+				fy += w->wnd_y;
+				R2D_ImageColours(SRGBA(back[0]*0.45f, back[1]*0.45f, back[2]*0.45f, a));
+				R2D_FillBlock(fx, fy, fw, fh);
+				R2D_ImageColours(SRGBA(accent[0], accent[1], accent[2], (con_curwindow==w)?0.5f:0.2f));
+				R2D_FillBlock(fx, fy, fw, 1);
+				R2D_FillBlock(fx, fy+fh-1, fw, 1);
+				R2D_FillBlock(fx, fy, 1, fh);
+				R2D_FillBlock(fx+fw-1, fy, 1, fh);
+				R2D_ImageColours(1, 1, 1, 1);
+			}
+			if (Con_WindowPlain())
+			{
+				unsigned int e = (w->buttonsdown & ~CB_STALE) ? 0 : (con_mouseover == w && !Con_PopupCovers(w, mousecursor_x, mousecursor_y)) ? Con_WindowEdge(w, mousecursor_x-w->wnd_x, mousecursor_y-w->wnd_y) : 0;
+				if (w->buttonsdown & CB_SIZEANY)
+					e = w->buttonsdown;
+				if (e)
+					xhot = false;
+				Draw_FunStringWidthFont(font_console, w->wnd_x+CON_WNDBORDER+pad, w->wnd_y+(int)con_window_titlepad.value,
+					va("%s%s", (con_curwindow==w)?"^7":"^9", w->title), w->wnd_w-CON_WNDBORDER-pad-titleh, 0, false);
+				if (xhot)
+				{	//as any window's close button
+					R2D_ImageColours(SRGBA(0.78f, 0.2f, 0.22f, 1));
+					R2D_FillBlock(w->wnd_x+w->wnd_w-titleh, w->wnd_y, titleh, titleh);
+					R2D_ImageColours(1, 1, 1, 1);
+				}
+				Draw_FunStringWidthFont(font_console, w->wnd_x+w->wnd_w-titleh, w->wnd_y+(int)con_window_titlepad.value,
+					xhot?"^7^U00d7":"^9^U00d7", titleh, 2, false);
+				//the edge under the mouse, or being dragged
+				R2D_ImageColours(SRGBA(accent[0], accent[1], accent[2], 0.95f));
+				if (e & CB_SIZETOP)
+					R2D_FillBlock(w->wnd_x-1, w->wnd_y-1, w->wnd_w+2, 2);
+				if (e & CB_SIZEBOTTOM)
+					R2D_FillBlock(w->wnd_x-1, w->wnd_y+w->wnd_h-1, w->wnd_w+2, 2);
+				if (e & CB_SIZELEFT)
+					R2D_FillBlock(w->wnd_x-1, w->wnd_y-1, 2, w->wnd_h+2);
+				if (e & CB_SIZERIGHT)
+					R2D_FillBlock(w->wnd_x+w->wnd_w-1, w->wnd_y-1, 2, w->wnd_h+2);
+				R2D_ImageColours(1, 1, 1, 1);
+			}
+			else if (con_window_clean.ival)
 			{	/*FTESurf Patch 1647: the title in soft grey (white while focused) at the text's own
 				  left edge, not the highlight red; the close mark small and quiet until hovered*/
 				Draw_FunStringWidthFont(font_console, w->wnd_x+CON_WNDBORDER+pad, w->wnd_y+(int)con_window_titlepad.value,
@@ -4827,7 +5073,7 @@ void Con_DrawConsole (int lines, qboolean noback)
 			Con_ParseColour(&con_colour_back, back, 0.0f, 0.05f, 0.1f);
 			Con_ParseColour(&con_colour_accent, accent, 0.55f, 0.7f, 0.95f);
 
-			if (!fadetime)
+			if (!fadetime && !Con_WindowPlain())
 			{
 				//FTESurf Patch 211: was SRGBA(0, 0.1, 0.2, 1.0), a solid navy edge
 				R2D_ImageColours(SRGBA(accent[0], accent[1], accent[2], 0.25f));
@@ -4852,7 +5098,7 @@ void Con_DrawConsole (int lines, qboolean noback)
 				//FTESurf Patch 213: sits just INSIDE the right grip, not under it
 				float trkx = w->wnd_x + w->wnd_w - (gr+sw);
 				float trky = w->wnd_y + top;
-				float trkh = w->wnd_h - top - gr;
+				float trkh = Con_WindowTrackHeight(w);
 				int total = w->linecount, above = 0;
 				conline_t *cl;
 				float vis, thumbh, thumby, pos, ch;
@@ -4870,7 +5116,17 @@ void Con_DrawConsole (int lines, qboolean noback)
 				if (pos > 1) pos = 1;
 				thumby = trky + pos * (trkh - thumbh);
 				//FTESurf Patch 211: sized off sw, coloured off con_colour_accent
-				if (con_window_clean.ival)
+				if (Con_WindowPlain())
+				{	//FTESurf Patch 3001: nothing when there is nothing to scroll; wider under the mouse
+					qboolean hot = w->buttonsdown == CB_SCROLLBAR || (con_mouseover == w && mousecursor_x >= trkx && mousecursor_x < trkx+sw && mousecursor_y >= trky && mousecursor_y < trky+trkh);
+					float tw = hot ? 8 : 5;
+					if (total > vis)
+					{
+						R2D_ImageColours(SRGBA(accent[0], accent[1], accent[2], hot?0.85f:0.4f));
+						R2D_FillBlock(trkx + sw-2-tw, thumby+3, tw, max(16, thumbh-6));
+					}
+				}
+				else if (con_window_clean.ival)
 				{	//FTESurf Patch 1647: a slim thumb centred in the strip, on a fainter track; the strip
 					//itself still takes the clicks
 					float tw = (sw >= 10) ? sw*0.4f : (sw-2);
@@ -4985,7 +5241,7 @@ void Con_DrawConsole (int lines, qboolean noback)
 		{	//FTESurf Patch 1642: the mouse in the same pixels as the input line
 			int mx, my;
 			Font_BeginString(font_console, mousecursor_x, mousecursor_y, &mx, &my);
-			con_popupwndb = 0;	//FTESurf Patch 1647: a clean window drawn earlier must not place this popup
+			con_popupwndb = con_popupwndr = 0;	//FTESurf Patch 1647: a clean window drawn earlier must not place this popup
 			y = Con_DrawInput (con_current, Key_Dest_Has(kdm_console), x, ex - x, y, top, selactive, selsx, selex, selsy, seley, mx, my);	//FTESurf Patch 215: `top` bounds the dropdown
 		}
 
@@ -5130,6 +5386,14 @@ void Con_DrawOneConsole(console_t *con, qboolean focused, struct font_s *font, f
 		int mx = con->mousecursor[0], my = con->mousecursor[1];
 		con_popupwndb = (con_window_clean.ival && (con->flags & CONF_ISWINDOW)) ?
 			(int)(((con->wnd_y + con->wnd_h) * vid.rotpixelheight) / vid.height) : 0;
+		con_popupwndr = 0;
+		if (Con_WindowPlain() && (con->flags & CONF_ISWINDOW) && Con_WindowTypes(con))
+		{	//FTESurf Patch 3001: the list hangs from the typing box, as wide as it is
+			float by, bh;
+			Con_WindowField(con, &by, &bh);
+			con_popupwndb = (int)(((con->wnd_y + by + bh + 3) * vid.rotpixelheight) / vid.height);
+			con_popupwndr = (int)(((con->wnd_x + con->wnd_w - Con_WindowPadding() - bound(0, con_completion_padding.ival, 32)) * vid.rotpixelwidth) / vid.width);
+		}
 		if (con->flags & CONF_ISWINDOW)
 		{
 			my -= (int)(fy - con->wnd_y);
@@ -5145,9 +5409,14 @@ void Con_DrawOneConsole(console_t *con, qboolean focused, struct font_s *font, f
 			vec3_t accent;
 			Con_ParseColour(&con_colour_accent, accent, 0.55f, 0.7f, 0.95f);
 			Font_EndString(font);
-			R2D_ImageColours(SRGBA(accent[0], accent[1], accent[2], 0.16f));
-			Con_InputBlock(x, sy - gap/2, sx - x, 1);
-			R2D_ImageColours(1, 1, 1, 1);
+			if (Con_WindowPlain())
+				gap /= 2;	//the box is line enough
+			else
+			{
+				R2D_ImageColours(SRGBA(accent[0], accent[1], accent[2], 0.16f));
+				Con_InputBlock(x, sy - gap/2, sx - x, 1);
+				R2D_ImageColours(1, 1, 1, 1);
+			}
 			sy -= gap;
 		}
 	}

@@ -102,6 +102,7 @@ typedef struct
 	int				pushed;
 	prclocks_t		timestamp;
 	prclocks_t		excluded;	//FTESurf Patch 800: profile_excluded when this frame was entered
+	void			*ret;	//FTESurf Patch 2936: where its machine code goes on (pr_jit64.c); NULL when C entered it
 } prstack_t;
 
 #if defined(QCGC) && defined(MULTITHREAD)
@@ -115,12 +116,29 @@ typedef struct
 typedef struct
 {
 	unsigned int size;			//size of the data.
+	unsigned int named;			//FTESurf Patch 3030: a stringindex_t may hold its hash (PR_FindStringField)
 	char value[4];				//contents of the tempstring (or really any binary data - but not tempstring references because we don't mark these!).
 } tempstr_t;
 
 //FIXME: the defines hidden inside this structure are evil.
+/*FTESurf Patch 3030: what find() saw in one text field of every entity the last time it looked. handle is the field's own
+  value; while it is still that, hash is its text's. Any other handle is read again, so whoever writes the field need not say so.*/
+typedef struct
+{
+	unsigned int field, gen, max, used;	//gen: prinst.stringgen when the hashes were taken
+	struct stringseen_s
+	{
+		const string_t *at;	//the field itself; NULL: look the entity up
+		string_t handle;
+		unsigned int hash;
+	} *seen;				//max of them
+} stringindex_t;
+#define STRINGINDEXES 8		//fields; the least recently used one goes
 typedef struct prinst_s
  {
+	stringindex_t stringindex[STRINGINDEXES];
+	unsigned int stringgen;	//moves whenever a temp string's number can come to mean another text
+	unsigned int stringused;
 	//temp strings are GCed, and can be created by engine, builtins, or just by ent parsing code.
 	tempstr_t **tempstrings;
 	unsigned int maxtempstrings;
@@ -168,6 +186,7 @@ typedef struct prinst_s
 	unsigned int numfields;
 	fdef_t *field;	//biggest size
 	struct namehash_s *fieldhash;	//FTESurf Patch 2720: brought up to numfields by the next ED_FindField
+	struct fieldofs_s *fieldofs;	//FTESurf Patch 2776: by progs offset, the first field[] there and the first that covers it
 
 	int reorganisefields;
 
@@ -201,6 +220,8 @@ typedef struct prinst_s
 	prclocks_t profile_exclstart;	//when the open window last (re)started
 	int profile_excldepth;			//pr_depth it was opened at, plus one; 0 = none open
 	int profile_exclnest;
+	struct jit64_s *jit64;	//FTESurf Patch 2936: machine code for progs 0 (pr_jit64.c)
+	pbool jit64tried;
 	mfunction_t	*pr_xfunction;	//active function
 	int pr_xstatement;			//active statement
 
@@ -220,10 +241,16 @@ typedef struct prinst_s
 	struct edictrun_s **edicttable;
 
 	//FTESurf Patch 763: memnostrings' blocks, [start, end) hunk offsets sorted by start; the GC skips them
-#define NOSTR_MAX 128
+#define NOSTR_MAX 256	//FTESurf Patch 2774: was 128; a full lobby has a few a player
 	unsigned int numnostr;
 	unsigned int nostr_start[NOSTR_MAX];
 	unsigned int nostr_end[NOSTR_MAX];
+
+	//FTESurf Patch 2785: what of an entity's fields the GC copies: runs of words {first, count}
+	unsigned int *gctextruns, gcnumtextruns, gctextwords;
+	unsigned int gctextfields, gctextsize;	//numfields and fields_size they were made for
+	unsigned int *gcents, gcentscap;	//the entities' blocks, hunk offsets in order
+	unsigned int fixedtext[4][2], numfixedtext;	//the progs' own strings, [start, end) hunk offsets
 
 #if (defined(_WIN32) && !defined(WINRT)) || defined(QCGC_LINUXWATCH)
 	#define QCGC_WATCHABLE	//FTESurf Patch 1605: these fields exist
@@ -439,6 +466,7 @@ typedef struct progstate_s
 	//FTESurf Patch 2720: names to definitions, made once the load has settled the names. NULL: look through them all.
 	struct namehash_s *globalhash;	//globaldefs32 only
 	struct namehash_s *functionhash;
+	struct namehash_s *fielddefhash;	//FTESurf Patch 2776: fielddefs32, made by the first QC_AddSharedFieldVar
 
 #ifdef QCJIT
 	struct jitstate *jit;
@@ -583,6 +611,7 @@ extern pvec3_t pvec3_origin;
 struct qcthread_s *PDECL PR_ForkStack	(pubprogfuncs_t *progfuncs);
 void PDECL PR_ResumeThread			(pubprogfuncs_t *progfuncs, struct qcthread_s *thread);
 void	PDECL PR_AbortStack			(pubprogfuncs_t *progfuncs);
+void	PR_FreeJit64				(progfuncs_t *progfuncs);
 void	PDECL PR_ProfileExclude		(pubprogfuncs_t *progfuncs, pbool begin);	//FTESurf Patch 800
 pbool	PDECL PR_GetBuiltinCallInfo	(pubprogfuncs_t *ppf, int *builtinnum, char *function, size_t sizeoffunction);
 
@@ -599,6 +628,15 @@ typedef struct namehash_s
 } namehash_t;
 void ED_HashProgsNames (progfuncs_t *progfuncs, progstate_t *ps);
 void ED_ForgetFieldNames (progfuncs_t *progfuncs);
+//FTESurf Patch 2776
+unsigned int ED_FieldNamed (progfuncs_t *progfuncs, const char *name, unsigned int after);
+unsigned int ED_FieldDefNamed32 (progfuncs_t *progfuncs, const char *strings, const char *name);
+typedef struct fieldofs_s
+{
+	unsigned int count;		//field[]s in it
+	unsigned int max;		//offsets there is room for
+	struct {unsigned int own, cover;} at[1];	//field[] index+1; cover: a vector's two later offsets count too
+} fieldofs_t;
 ddef32_t *ED_FindTypeGlobalFromProgs32 (progfuncs_t *progfuncs, progstate_t *ps, const char *name, int type);
 ddef16_t *ED_FindGlobalFromProgs16 (progfuncs_t *progfuncs, progstate_t *ps, const char *name);
 ddef32_t *ED_FindGlobalFromProgs32 (progfuncs_t *progfuncs, progstate_t *ps, const char *name);

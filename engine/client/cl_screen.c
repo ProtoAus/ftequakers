@@ -374,6 +374,7 @@ static void R_Budget_Publish(double now)
 //FTESurf Patch 1444: r_budget's window averages hide a single slow frame; this keeps the slowest frames since
 //r_frametime_reset, each with its own self time per budget group and what else it did
 cvar_t r_spikes = CVARFD("r_spikes", "0", 0, "Debug: keep the slowest frames and what caused them. Use r_frametime_dump to list them. 0 off, 1 on.");
+cvar_t r_spikes_over = CVARFD("r_spikes_over", "0", 0, "Debug: with r_spikes, print every frame that took longer than this many milliseconds, when it ended and what it was made of. 0 prints none.");
 #define SPIKE_KEEP 8
 typedef struct
 {
@@ -470,6 +471,7 @@ static qboolean R_Spikes_QCProfile(void)
 	return false;
 #endif
 }
+static void R_Spikes_Groups(char *out, size_t outsize, const float *grp);
 //once a frame, from RSpeedShow before R_Budget_Sample (which clears rspeeds_self when it is on)
 static void R_Spikes_Sample(void)
 {
@@ -573,6 +575,21 @@ static void R_Spikes_Sample(void)
 	R_Spikes_InputClear();
 	if (!r_budget.ival)
 		memset(rspeeds_self, 0, sizeof(rspeeds_self));
+	if (r_spikes_over.value > 0 && f.ms > r_spikes_over.value)
+	{	//FTESurf Patch 2815: a profiler's samples are matched to the frame by its end (perf record -k CLOCK_MONOTONIC)
+		char groups[256];
+		double ended = now;
+#ifdef __linux__
+		struct timespec ts;
+		if (!clock_gettime(CLOCK_MONOTONIC, &ts))
+			ended = ts.tv_sec + ts.tv_nsec / 1e9;
+#endif
+		*groups = 0;
+		R_Spikes_Groups(groups, sizeof(groups), f.grp);
+		Con_Printf("slow frame: %.2f ms, ended %.6f:%s; largest %s %.2f; compiles %u%s%s\n", f.ms, ended, groups,
+			budget_groups[f.topg].m[f.topm].name, f.topms, f.compiles, *f.qcf[0] ? "; qc " : "",
+			*f.qcf[0] ? va("%s %.2f, %s %.2f, %s %.2f", f.qcf[0], f.qcms[0], f.qcf[1], f.qcms[1], f.qcf[2], f.qcms[2]) : "");
+	}
 	if (f.ms <= spk.s[SPIKE_KEEP-1].ms)
 		return;
 	for (c = 0; f.ms <= spk.s[c].ms; c++)
@@ -1237,9 +1254,9 @@ static qboolean R_FrameTime_Throttled(void)
 		idlefps = Cvar_FindVar("cl_idlefps");
 	return idlefps && idlefps->value > 0;
 }
-static void R_FrameTime_Sample(void)
+static void R_FrameTime_SampleAt(double now)
 {
-	double now = Sys_DoubleTime(), window, span;
+	double window, span;
 	float ms, at;
 	int b, i;
 	qboolean rebuild = false;
@@ -1272,9 +1289,9 @@ static void R_FrameTime_Sample(void)
 		return;
 	}
 	ms = (now - ft.last) * 1000;
-	ft.last = now;
 	if (ms <= 0)
-		return;
+		return;	//a present from before the last reset or dump
+	ft.last = now;
 	at = now - ft.base;
 
 	window = bound(1, r_frametime_window.value, 120);
@@ -1797,6 +1814,25 @@ static void R_FrameTime_AfterDump(void)
 {
 	ft.last = Sys_DoubleTime();
 }
+static void R_FrameTime_Sample(void)
+{
+#ifdef VKQUAKE
+	if (qrenderer == QR_VULKAN)
+	{	//FTESurf Patch 3028: the presents, as OpenGL's below: they are what the player sees, and with sys_framepacing 5
+		//the frames start, and draw their HUD, at times that move on purpose
+		extern int VK_PresentTimes(double *when, int most);
+		double when[8];
+		int i, n = VK_PresentTimes(when, countof(when));
+		if (n >= 0)
+		{
+			for (i = 0; i < n; i++)
+				R_FrameTime_SampleAt(when[i]);
+			return;
+		}
+	}
+#endif
+	R_FrameTime_SampleAt(Sys_DoubleTime());
+}
 #if (defined(_WIN32) || (defined(__linux__) && !defined(ANDROID))) && !defined(FTE_SDL) && defined(GLQUAKE)
 void R_FrameTime_Swapped(void)
 {	//FTESurf Patch 1413: gl_screen.c, right after the buffer swap -- the display follows the swaps, and with the
@@ -2243,6 +2279,7 @@ void CLSCR_Init(void)
 	Cvar_Register(&r_budget_window, cl_screengroup);
 	Cvar_Register(&r_budget_csqc, cl_screengroup);	//FTESurf Patch 800
 	Cvar_Register(&r_spikes, cl_screengroup);	//FTESurf Patch 1444
+	Cvar_Register(&r_spikes_over, cl_screengroup);
 	Cvar_Register(&r_frametime, cl_screengroup);	//FTESurf Patch 801
 	Cvar_Register(&r_frametime_seconds, cl_screengroup);
 	Cvar_Register(&r_frametime_window, cl_screengroup);
@@ -5078,7 +5115,12 @@ static void SCR_ScreenShot_f (void)
 		//Draw it now, as GL reads it now (`screenshot x; quit`, a cvar change after it); not in a recorded run, where
 		//the extra frame would add a .view row (Rec_ViewFrame): there the next frame is the shot.
 		if (!((int)cl.playerview[0].statsf[57] & 2))
+		{	//FTESurf Patch 2857: a whole frame from the console, not menuqc or csqc drawing where it may not (pr_menu.c)
+			qboolean oldwarndraw = r_refdef.warndraw;
+			r_refdef.warndraw = false;
 			SCR_UpdateScreen();
+			r_refdef.warndraw = oldwarndraw;
+		}
 		return;
 	}
 #endif

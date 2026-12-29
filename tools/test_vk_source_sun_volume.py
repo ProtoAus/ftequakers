@@ -38,6 +38,7 @@ fixture = r'''
 static const batch_t *hidden, *pendingbatch;
 static int calls;
 static unsigned int last_pending;
+cvar_t vk_source_sun_reuse;	// P2940: 0 but where stated, chunks change under the tests of old
 static int VKBE_SourceSunWorldMaterial(const batch_t *b)
 {
     ++calls;
@@ -50,6 +51,8 @@ static void release_mock(void *unused) { (void)unused; }
     'static inline qboolean VKBE_SourceSunOverlapBox(', 'static qboolean VKBE_SourceSunStreamFits(') + r'''
 #undef Q_strncasecmp
 #define Q_strncasecmp strncasecmp
+#undef Q_strcasestr
+#define Q_strcasestr strcasestr
 entity_t r_worldentity;
 int rquant[RQUANT_MAX];
 static struct { batch_t *curbatch; } shaderstate;
@@ -78,10 +81,11 @@ void VKBE_SubmitBatch(batch_t *b)
 ''' + SOURCE[SOURCE.index('static qboolean VKBE_SourceSunJoin('):] + section(
     'static qboolean VKBE_SourceSunProgramIs(', '// Unlike GL,', BACKEND) + section(
     'static qboolean VKBE_SourceSunOpaque(const batch_t *batch, const shader_t *shader, const program_t *program, unsigned int bits)\n{',
-    '#endif', BACKEND) + section(
+    '/*FTESurf Patch 2845: which surfaces take the live sun', BACKEND) + r'''
+static float VK_ShaderReadArgument(const char *arglist, const char *arg, char type, qbyte size, void *out)
+{ (void)arglist; (void)arg; (void)type; (void)size; (void)out; return 0; }
+''' + section(
     'static qboolean VKBE_SourceSunWorldBuffers(', 'static qboolean VKBE_SourceSunWorldFace(') + r'''
-#undef Q_strcasestr
-#define Q_strcasestr strcasestr
 // The randomized geometry tests use a toggled eligibility stub. Also check
 // actual material admission independently with live Vulkan texture metadata.
 #define VKBE_SourceSunWorldMaterial actual_material
@@ -269,6 +273,7 @@ static void outside(void)
 
 static void moving(void)
 {
+    static unsigned int marks[VK_SUN_WORLD_MAX_FACES/32]; unsigned int covered = 0, asked = 0;
     struct vk_sun_volume *v = &vk_sun_world.volume[0];
     struct vk_sun_neighborhood *box = &vk_sun_world.nearby[0];
     struct vk_sun_query ref, q;
@@ -323,7 +328,10 @@ static void moving(void)
             chunks[i].mins[j] = (int)((i*(j*41+73)+113*j)%2017) - 1008;
             chunks[i].maxs[j] = chunks[i].mins[j] + (float)(i%41);
         }
+        chunks[i].batchfirst = i && chunks[i-1].batch == chunks[i].batch ? chunks[i-1].batchfirst : i;
     }
+    memset(vk_sun_world.firsts, 0, sizeof(vk_sun_world.firsts));
+    vk_source_sun_reuse.ival = 4;
     for (int frame=0; frame<1800; ++frame)
     {
         const vec3_t *axis = directions[(frame/300)%3];
@@ -338,10 +346,25 @@ static void moving(void)
         count = VKBE_SourceSunWorldSelect(origin,axis,r,d,clamp,selected,&b,v,box,&q);
         assert(count>=0 && want==count && a==b && !memcmp(direct,selected,count*sizeof(*direct)));
         if (frame%75==0) assert(!q.nearby && !q.exact);
+        // P2940: one bit a batch says what the search through the selection says
+        VKBE_SourceSunWorldMark(marks, selected, count);
+        for (unsigned int k=0; k<countof(batches)+1; ++k)
+        {
+            const batch_t *one = k<countof(batches) ? &batches[k] : (const batch_t *)chunks;
+            unsigned int f = 0;
+            while (f<countof(chunks) && chunks[f].batch != one) ++f;
+            assert(VKBE_SourceSunWorldFirst(one) == (f<countof(chunks) ? (int)f : -1));
+            if (k==countof(batches)) continue;
+            covered += VKBE_SourceSunWorldCovers(selected,count,marks,one);
+            ++asked;
+            assert(VKBE_SourceSunWorldCovers(selected,count,marks,one) == VKBE_SourceSunWorldCovers(selected,count,NULL,one));
+        }
         nearby += q.nearby;
         exact += q.exact;
         tested += q.tested;
     }
+    vk_source_sun_reuse.ival = 0;
+    assert(covered && covered<asked);
     assert(nearby>600 && exact>800 && tested<1800*countof(chunks)/4);
     printf("PASS: 1800 exact ordered comparisons: %u nearby, %u exact hits, %u exact overlap candidates\n",nearby,exact,tested);
 }
@@ -375,9 +398,9 @@ int main(void)
     pendingbatch = NULL;
     expect(0,3,true);
     assert(!last_pending);
-    assert(VKBE_SourceSunWorldCovers(selected,3,&batches[0]));
+    assert(VKBE_SourceSunWorldCovers(selected,3,NULL,&batches[0]));
     batches[0].maxmeshes = 3;
-    assert(!VKBE_SourceSunWorldCovers(selected,3,&batches[0]));
+    assert(!VKBE_SourceSunWorldCovers(selected,3,NULL,&batches[0]));
     hidden = &batches[1];
     expect(0,2,true);
     hidden = NULL;

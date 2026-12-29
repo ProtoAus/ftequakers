@@ -1462,6 +1462,8 @@ float CL_NoclipSmoothTau(void)
 
 cvar_t	cl_yawspeed = CVAR("cl_yawspeed","140");
 static cvar_t cl_yawspeed2 = CVARFD("cl_yawspeed2", "140", CVAR_ARCHIVE, "Turn speed in degrees per second for +left2 and +right2. The second pair takes priority while in use; the two speeds do not add.");
+//FTESurf Patch 2803
+static cvar_t cl_yawspeed_ground = CVARFD("cl_yawspeed_ground", "0", CVAR_ARCHIVE, "Turn speed in degrees per second for +left and +right while you stand on the ground, for a prestrafe. 0: cl_yawspeed everywhere. +left2 and +right2 always turn at cl_yawspeed2.");
 cvar_t	cl_pitchspeed = CVAR("cl_pitchspeed","150");
 
 cvar_t	cl_anglespeedkey = CVAR("cl_anglespeedkey","1.5");
@@ -1636,10 +1638,24 @@ static double CL_TurnTimeScale(int pnum)
 	return (scale >= 0.1f && scale < 1) ? scale : 1;
 }
 
+/*FTESurf Patch 2803: whether +left/+right turn at cl_yawspeed_ground this frame. Standing for 30 ms first: a bhop's
+  one landing tick keeps the air speed. The 'kt' record carries the answer (KTURN_GROUND) for hidcheck.*/
+static qboolean CL_TurnGround(int pnum, double frametime)
+{
+	static double stood[MAX_SPLITS];
+	playerview_t *pv = &cl.playerview[pnum];
+	if (cls.state != ca_active || cls.demoplayback || pv->spectator || !cl_predground[pnum])
+		stood[pnum] = 0;
+	else
+		stood[pnum] += frametime;
+	return cl_yawspeed_ground.value > 0 && stood[pnum] >= 0.03;
+}
+
 void CL_AdjustAngles (int pnum, double frametime)
 {
 	float	speed, quant;
 	float	up, down;
+	qboolean ground = CL_TurnGround(pnum, frametime);
 
 	cl_kturn_ft = frametime;
 	cl_kturn_keys = 0;
@@ -1681,7 +1697,17 @@ void CL_AdjustAngles (int pnum, double frametime)
 		KTURN_SAMPLE(in_left2, KTURN_SLOT_LEFT2);
 		KTURN_SAMPLE(in_right2, KTURN_SLOT_RIGHT2);
 		secondary = CL_TurnKeys(pnum, false, &left, &right);
-		quant = (secondary ? cl_yawspeed2.value : cl_yawspeed.value)*speed;
+		if (secondary)
+			quant = cl_yawspeed2.value;
+		else if (ground)
+		{
+			quant = cl_yawspeed_ground.value;
+			if (left || right)
+				cl_kturn_keys |= KTURN_GROUND;
+		}
+		else
+			quant = cl_yawspeed.value;
+		quant *= speed;
 		if ((cl.fpd & FPD_LIMIT_YAW) || !ruleset_allow_frj.ival)
 			quant = bound(-900, quant, 900);
 		quant *= frametime;
@@ -4296,6 +4322,7 @@ void CL_InitInput (void)
 	Cvar_Register (&cl_instantrotate, inputnetworkcvargroup);
 	Cvar_Register (&cl_forceseat, inputnetworkcvargroup);
 	Cvar_Register (&cl_yawspeed2, cl_inputgroup);
+	Cvar_Register (&cl_yawspeed_ground, cl_inputgroup);
 
 	for (sp = 0; sp < MAX_SPLITS; sp++)
 	{

@@ -795,6 +795,7 @@ void CLFTE_ReadDelta(unsigned int entnum, entity_state_t *news, entity_state_t *
 	news->u.q1.velocity[0] = 0;
 	news->u.q1.velocity[1] = 0;
 	news->u.q1.velocity[2] = 0;
+	VectorClear(news->u.q1.exactvelocity);
 	if (bits & UF_PREDINFO)
 	{
 		predbits = MSG_ReadByte();
@@ -815,7 +816,12 @@ void CLFTE_ReadDelta(unsigned int entnum, entity_state_t *news, entity_state_t *
 			news->u.q1.pmovetype = MSG_ReadByte();
 		if (predbits & UFP_VELOCITYXY)
 		{	/*FTESurf: must mirror SV_WriteEntityState's width exactly*/
-			if (cls.fteprotocolextensions2 & PEXT2_BIGVELOCITY)
+			if (cls.fteprotocolextensions2 & PEXT2_EXACTVELOCITY)
+			{
+				news->u.q1.exactvelocity[0] = MSG_ReadFloat();
+				news->u.q1.exactvelocity[1] = MSG_ReadFloat();
+			}
+			else if (cls.fteprotocolextensions2 & PEXT2_BIGVELOCITY)
 			{
 				news->u.q1.velocity[0] = MSG_ReadLong();
 				news->u.q1.velocity[1] = MSG_ReadLong();
@@ -833,13 +839,27 @@ void CLFTE_ReadDelta(unsigned int entnum, entity_state_t *news, entity_state_t *
 		}
 		if (predbits & UFP_VELOCITYZ)
 		{
-			if (cls.fteprotocolextensions2 & PEXT2_BIGVELOCITY)
+			if (cls.fteprotocolextensions2 & PEXT2_EXACTVELOCITY)
+				news->u.q1.exactvelocity[2] = MSG_ReadFloat();
+			else if (cls.fteprotocolextensions2 & PEXT2_BIGVELOCITY)
 				news->u.q1.velocity[2] = MSG_ReadLong();
 			else
 				news->u.q1.velocity[2] = MSG_ReadShort();
 		}
 		else
 			news->u.q1.velocity[2] = 0;
+		if (cls.fteprotocolextensions2 & PEXT2_EXACTVELOCITY)
+		{	//P2970: the 1/8 field follows, for whatever still reads it
+			int k;
+			for (k = 0; k < 3; k++)
+			{
+				if (!isfinite(news->u.q1.exactvelocity[k]))
+					news->u.q1.exactvelocity[k] = 0;
+				news->u.q1.velocity[k] = (int)bound(-1073741824.0f, news->u.q1.exactvelocity[k] * 8, 1073741824.0f);
+			}
+		}
+		else
+			VectorScale(news->u.q1.velocity, 1/8.0f, news->u.q1.exactvelocity);
 		if (predbits & UFP_MSEC)
 			news->u.q1.msec = MSG_ReadByte();
 		else
@@ -5677,6 +5697,7 @@ typedef struct
 	unsigned int firstpart, numparts;	//leaf records; none: its place is not known and it is never culled by them
 	mesh_t mesh;
 } worldmeshsurf_t;
+typedef struct {vec3_t mins, maxs;} worldmeshbox_t;
 static struct
 {
 	char shadername[MAX_QPATH];
@@ -5686,6 +5707,7 @@ static struct
 	float reach;			//0: not asked for in this scene
 	unsigned int numsurfs, numverts;
 	worldmeshsurf_t *surfs;
+	worldmeshbox_t *boxes;	//their boxes again, close together: every view asks all of them and keeps few
 	mesh_t **list;			//what a view draws, numsurfs for each recursion level: an outer view is still drawing its own
 	pvscache_t *parts;
 	unsigned int numparts, maxparts;
@@ -5897,6 +5919,7 @@ void CL_WorldMesh_Free(void)
 {
 	CL_WorldMesh_Purge();
 	BZ_Free(cl_worldmesh.surfs);
+	BZ_Free(cl_worldmesh.boxes);
 	BZ_Free(cl_worldmesh.list);
 	BZ_Free(cl_worldmesh.parts);
 	BZ_Free(cl_worldmesh.coord);
@@ -5918,6 +5941,7 @@ qboolean CL_WorldMesh_Set(const char *shadername, const float *verts, const int 
 	cl_worldmesh.numverts = numverts;
 	cl_worldmesh.surfs = BZ_Malloc(sizeof(*cl_worldmesh.surfs)*numsurfs);
 	memset(cl_worldmesh.surfs, 0, sizeof(*cl_worldmesh.surfs)*numsurfs);
+	cl_worldmesh.boxes = BZ_Malloc(sizeof(*cl_worldmesh.boxes)*numsurfs);
 	cl_worldmesh.list = BZ_Malloc(sizeof(*cl_worldmesh.list)*numsurfs*R_MAX_RECURSE);
 	cl_worldmesh.coord = BZ_Malloc(sizeof(*cl_worldmesh.coord)*numverts);
 	cl_worldmesh.st = BZ_Malloc(sizeof(*cl_worldmesh.st)*numverts);
@@ -5943,6 +5967,8 @@ qboolean CL_WorldMesh_Set(const char *shadername, const float *verts, const int 
 			cl_worldmesh.index[v] = i;
 			AddPointToBounds(verts, surf->mins, surf->maxs);
 		}
+		VectorCopy(surf->mins, cl_worldmesh.boxes[s].mins);
+		VectorCopy(surf->maxs, cl_worldmesh.boxes[s].maxs);
 	}
 	return true;
 }
@@ -6004,15 +6030,17 @@ void CL_WorldMesh_Emit(batch_t **batches)
 	list = cl_worldmesh.list + r_refdef.recurse*cl_worldmesh.numsurfs;
 	for (s = 0; s < cl_worldmesh.numsurfs; s++)
 	{
-		worldmeshsurf_t *surf = &cl_worldmesh.surfs[s];
+		worldmeshbox_t *box = &cl_worldmesh.boxes[s];
+		worldmeshsurf_t *surf;
 		for (i = 0, d = 0; i < 3; i++)
 		{	//from the eye to its box
 			float o = r_refdef.vieworg[i];
-			o = o < surf->mins[i] ? surf->mins[i]-o : o > surf->maxs[i] ? o-surf->maxs[i] : 0;
+			o = o < box->mins[i] ? box->mins[i]-o : o > box->maxs[i] ? o-box->maxs[i] : 0;
 			d += o*o;
 		}
-		if (d > reach*reach || R_CullBox(surf->mins, surf->maxs))
+		if (d > reach*reach || R_CullBox(box->mins, box->maxs))
 			continue;
+		surf = &cl_worldmesh.surfs[s];
 		offered++;
 		if (vis && surf->numparts)
 		{
@@ -9109,7 +9137,7 @@ void CL_LinkViewModel(void)
 	CLQ1_AddPowerupShell(V_AddEntity(&ent), true, playereffects);
 
 	//small hack to mask depth so only the front faces of the weaponmodel appear (no glitchy intra faces).
-	if (alpha < 1 && qrenderer == QR_OPENGL)
+	if (alpha < 1 && (qrenderer == QR_OPENGL || qrenderer == QR_VULKAN))	//FTESurf Patch 2851: Vulkan too
 	{
 		ent.forcedshader = 	R_RegisterShader("viewmodeldepthmask", SUF_NONE,
 				"{\n"

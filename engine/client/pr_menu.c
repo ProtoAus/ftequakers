@@ -118,14 +118,33 @@ struct {
 	int sizes;
 	int size[FONT_SIZES];
 	struct font_s *font[FONT_SIZES];
+	struct {float height, scale; int pixels, outline; unsigned int flags;} made[FONT_SIZES];	//what font[] was loaded with
 } fontslot[FONT_SLOTS];
 
-static struct font_s *PR_CL_LoadSlotFont(int slot, int index)
+/*FTESurf Patch 2752: every loadfont loaded all the slot's sizes over the ones already there: 28 fonts and their letters lost
+  at every map change, and all of them drawn again. One that would come out the same stays (its face is the slot's: a new
+  face empties the slot first).*/
+static void PR_CL_LoadSlotFont(int slot, int index)
 {
 	float height = fontslot[slot].size[index];
+	int pixels;
 	if (fontslot[slot].physicalsizes && vid.rotpixelheight > 0)
 		height *= (float)vid.height / vid.rotpixelheight;
-	return Font_LoadFont(fontslot[slot].facename, height, fontslot[slot].scale,
+	pixels = vid.height > 0 ? ((height * vid.rotpixelheight)/vid.height) + 0.5 : 0;	//as Font_LoadFont
+	if (fontslot[slot].font[index])
+	{
+		if (fontslot[slot].made[index].height == height && fontslot[slot].made[index].pixels == pixels &&
+			fontslot[slot].made[index].scale == fontslot[slot].scale && fontslot[slot].made[index].outline == fontslot[slot].outline &&
+			fontslot[slot].made[index].flags == fontslot[slot].fontflags)
+			return;
+		Font_Free(fontslot[slot].font[index]);
+	}
+	fontslot[slot].made[index].height = height;
+	fontslot[slot].made[index].pixels = pixels;
+	fontslot[slot].made[index].scale = fontslot[slot].scale;
+	fontslot[slot].made[index].outline = fontslot[slot].outline;
+	fontslot[slot].made[index].flags = fontslot[slot].fontflags;
+	fontslot[slot].font[index] = Font_LoadFont(fontslot[slot].facename, height, fontslot[slot].scale,
 		fontslot[slot].outline, fontslot[slot].fontflags);
 }
 
@@ -211,7 +230,7 @@ void PR_ReleaseFonts(unsigned int purgeowner)
 
 	for (i = 0; i < FONT_SLOTS; i++)
 	{
-		if (fontslot[i].owner)
+		if (!fontslot[i].owner)	//FTESurf Patch 2752: this was the wrong way round, so nothing was ever given back
 			continue;	//already free
 		fontslot[i].owner &= ~purgeowner;
 		if (fontslot[i].owner)
@@ -256,7 +275,7 @@ void PR_ReloadFonts(qboolean reload)
 		{	//otherwise load it.
 			for (j = 0; j < fontslot[i].sizes; j++)
 			{
-				fontslot[i].font[j] = PR_CL_LoadSlotFont(i, j);
+				PR_CL_LoadSlotFont(i, j);
 			}
 		}
 	}
@@ -304,7 +323,7 @@ void QCBUILTIN PF_CL_loadfont (pubprogfuncs_t *prinst, struct globalvars_s *pr_g
 			fontslot[slotnum].font[i] = NULL;
 		}
 		fontslot[slotnum].sizes = 0;
-		fontslot[slotnum].owner = 0;
+		//its owners stay (Patch 2752): the menu may hold this slot too, and it must outlive the map's script then
 		fontslot[slotnum].scale = 1;
 		fontslot[slotnum].physicalsizes = false;
 		fontslot[slotnum].outline = r_font_postprocess_outline.ival;
@@ -369,7 +388,7 @@ void QCBUILTIN PF_CL_loadfont (pubprogfuncs_t *prinst, struct globalvars_s *pr_g
 	if (qrenderer > QR_NONE)
 	{
 		for (i = 0; i < fontslot[slotnum].sizes; i++)
-			fontslot[slotnum].font[i] = PR_CL_LoadSlotFont(slotnum, i);
+			PR_CL_LoadSlotFont(slotnum, i);
 	}
 
 	G_FLOAT(OFS_RETURN) = slotnum;
@@ -518,7 +537,7 @@ void CL_LoadFont_f(void)
 		if (qrenderer > QR_NONE)
 		{
 			for (i = 0; i < fontslot[slotnum].sizes; i++)
-				fontslot[slotnum].font[i] = PR_CL_LoadSlotFont(slotnum, i);
+				PR_CL_LoadSlotFont(slotnum, i);
 		}
 
 		//FIXME: slotnum0==default is problematic.
@@ -630,16 +649,53 @@ void QCBUILTIN PF_CL_stringwidth(pubprogfuncs_t *prinst, struct globalvars_s *pr
 		return;
 	}
 
-	end = COM_ParseFunString(CON_WHITEMASK, text, buffer, sizeof(buffer), !usecolours);
+	{	//kept for a quarter of a second: markup settings and late glyphs can change an answer, and nobody sees that wait
+		static struct widthmemo_s
+		{
+			double until;
+			float in[8], width;
+			struct font_s *font;
+			char text[72];
+		} memo[512];
+		world_t *world = prinst->parms->user;
+		float szx = size?size[0]:8, szy = size?size[1]:8;
+		const qboolean scaled = world->g.drawfontscale && (world->g.drawfontscale[0] || world->g.drawfontscale[1]);
+		const float in[8] = {szx, szy, scaled?world->g.drawfontscale[0]:1, scaled?world->g.drawfontscale[1]:1, vid.width, vid.height, vid.rotpixelwidth, (usecolours?1:0) + (size?2:0)};
+		struct font_s *font = PR_CL_ChooseFont(world->g.drawfont, szx * in[2], szy * in[3]);
+		struct widthmemo_s *m = NULL;
+		unsigned int h = 2166136261u ^ (unsigned int)(szy * 64);
+		size_t len;
+		for (len = 0; text[len] && len < sizeof(m->text); len++)
+			h = (h ^ (qbyte)text[len]) * 16777619u;
+		if (len < sizeof(m->text))
+		{
+			m = &memo[(h ^ (h >> 15)) & (countof(memo)-1)];
+			if (m->until > realtime && m->until <= realtime + 0.25 && m->font == font && !memcmp(m->in, in, sizeof(in)) && !memcmp(m->text, text, len+1))
+			{
+				G_FLOAT(OFS_RETURN) = m->width;
+				return;
+			}
+		}
 
-	PR_CL_BeginString(prinst, 0, 0, size?size[0]:8, size?size[1]:8, &px, &py);
-	px = Font_LineScaleWidth(buffer, end);
-	Font_EndString(NULL);
+		end = COM_ParseFunString(CON_WHITEMASK, text, buffer, sizeof(buffer), !usecolours);
 
-	if (!size)	//for compat with dp, divide by 8 after... because weird.
-		px /= 8;
+		PR_CL_BeginString(prinst, 0, 0, szx, szy, &px, &py);
+		px = Font_LineScaleWidth(buffer, end);
+		Font_EndString(NULL);
 
-	G_FLOAT(OFS_RETURN) = (px * vid.width) / vid.rotpixelwidth;
+		if (!size)	//for compat with dp, divide by 8 after... because weird.
+			px /= 8;
+
+		G_FLOAT(OFS_RETURN) = (px * vid.width) / vid.rotpixelwidth;
+		if (m)
+		{
+			memcpy(m->text, text, len+1);
+			memcpy(m->in, in, sizeof(in));
+			m->font = font;
+			m->width = G_FLOAT(OFS_RETURN);
+			m->until = realtime + 0.25;
+		}
+	}
 }
 
 //float	drawpic(vector position, string pic, vector size, vector rgb, float alpha, float flag) = #456;

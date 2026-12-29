@@ -34,7 +34,9 @@ static struct vk_rendertarg *VK_SpeedBlur_Pass(struct vk_rendertarg *source, str
 		return source;
 	// As in FSR, use the scene's precision (or TAA's FP16). Changing precision
 	// across the speed threshold would reallocate the downstream targets.
-	out->rpassflags = source->rpassflags & RP_FP16;
+	out->rpassflags = source->rpassflags & RP_COLOURMASK;
+	out->flat = true;
+	out->name = "speed blur";
 	VKBE_RT_Gen(out, NULL, w, h, false, (source->q_colour.flags & IF_NEAREST) ? RT_IMAGEFLAGS-IF_LINEAR+IF_NEAREST : RT_IMAGEFLAGS);
 	if (!out->framebuffer || !out->colour.image || out->width != w || out->height != h)
 		return source;

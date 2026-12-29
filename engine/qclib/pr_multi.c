@@ -194,6 +194,69 @@ void PDECL QC_AddSharedVar(pubprogfuncs_t *ppf, int start, int size)	//fixme: ma
 
 //void ShowWatch(void);
 
+//FTESurf Patch 2776: where the progs being loaded put each field.
+static void QC_ForgetFieldOffsets(progfuncs_t *progfuncs)
+{
+	if (prinst.fieldofs)
+		externs->memfree(prinst.fieldofs);
+	prinst.fieldofs = NULL;
+}
+#define QC_MAXFIELDOFFSET (1u<<20)	//a broken progs can name any: those are still looked for one by one
+static void QC_NoteFieldOffset(progfuncs_t *progfuncs, unsigned int i)
+{
+	unsigned int ofs = prinst.field[i].progsofs, k, max;
+	fieldofs_t *f = prinst.fieldofs, *n;
+	if (ofs >= QC_MAXFIELDOFFSET)
+		return;
+	if (!f || ofs+3 > f->max)
+	{
+		max = ofs+3 + (ofs+3)/2 + 1024;
+		n = externs->memalloc(sizeof(*n) + max*sizeof(n->at[0]));
+		memset(n, 0, sizeof(*n) + max*sizeof(n->at[0]));
+		if (f)
+		{
+			memcpy(n, f, sizeof(*f) + f->max*sizeof(f->at[0]));
+			externs->memfree(f);
+		}
+		n->max = max;
+		prinst.fieldofs = f = n;
+	}
+	if (!f->at[ofs].own || f->at[ofs].own > i+1)
+		f->at[ofs].own = i+1;
+	for (k = 0; k < (prinst.field[i].type == ev_vector ? 3 : 1); k++)
+		if (!f->at[ofs+k].cover || f->at[ofs+k].cover > i+1)
+			f->at[ofs+k].cover = i+1;
+}
+static unsigned int QC_ScanProgsOffset(progfuncs_t *progfuncs, unsigned int ofs, pbool cover)
+{
+	unsigned int i, o;
+	for (i = 0; i < prinst.numfields; i++)
+	{
+		o = prinst.field[i].progsofs;
+		if (cover && o == (unsigned int)-1)
+			continue;
+		if (o == ofs || (cover && prinst.field[i].type == ev_vector && (o+1 == ofs || o+2 == ofs)))
+			return i+1;
+	}
+	return 0;
+}
+//the first field at this offset (or, cover, the first vector around it), as index+1. 0: there is none.
+static unsigned int QC_FieldAtProgsOffset(progfuncs_t *progfuncs, unsigned int ofs, pbool cover)
+{
+	unsigned int i;
+	if (ofs >= QC_MAXFIELDOFFSET)
+		return QC_ScanProgsOffset(progfuncs, ofs, cover);
+	for (i = prinst.fieldofs?prinst.fieldofs->count:0; i < prinst.numfields; i++)
+	{
+		QC_NoteFieldOffset(progfuncs, i);
+		if (prinst.fieldofs)
+			prinst.fieldofs->count = i+1;
+	}
+	if (!prinst.fieldofs || ofs >= prinst.fieldofs->max)
+		return 0;
+	return cover ? prinst.fieldofs->at[ofs].cover : prinst.fieldofs->at[ofs].own;
+}
+
 void QC_InitShares(progfuncs_t *progfuncs)
 {
 //	ShowWatch();
@@ -205,6 +268,7 @@ void QC_InitShares(progfuncs_t *progfuncs)
 
 	prinst.numfields = 0;
 	ED_ForgetFieldNames(progfuncs);	//FTESurf Patch 2720
+	QC_ForgetFieldOffsets(progfuncs);
 	progfuncs->funcs.fieldadjust = 0;
 }
 
@@ -215,6 +279,7 @@ void QC_FlushProgsOffsets(progfuncs_t *progfuncs)
 	unsigned int i;
 	for (i = 0; i < prinst.numfields; i++)
 		prinst.field[i].progsofs = -1;
+	QC_ForgetFieldOffsets(progfuncs);
 }
 
 
@@ -256,9 +321,9 @@ int PDECL QC_RegisterFieldVar(pubprogfuncs_t *ppf, unsigned int type, const char
 		prinst.reorganisefields = true;
 
 	//look for an existing match
-	for (i = 0; i < prinst.numfields; i++)
-	{		
-		if (!strcmp(name, prinst.field[i].name))
+	for (i = 0; (i = ED_FieldNamed(progfuncs, name, i)); )
+	{
+		unsigned int next = i--;	//FTESurf Patch 2776: by the hash; i is the field, next where the search goes on
 		{
 			if (prinst.field[i].type != type)
 			{
@@ -272,6 +337,7 @@ int PDECL QC_RegisterFieldVar(pubprogfuncs_t *ppf, unsigned int type, const char
 						;	//hexen2 uses floats here instead of strings.
 					else
 						externs->Printf("Field type mismatch on \"%s\". %i != %i\n", name, prinst.field[i].type, type);
+					i = next;
 					continue;
 				}
 			}
@@ -280,7 +346,11 @@ int PDECL QC_RegisterFieldVar(pubprogfuncs_t *ppf, unsigned int type, const char
 					externs->Sys_Error("Field %s at wrong offset", name);
 
 			if (prinst.field[i].progsofs == -1)
+			{
 				prinst.field[i].progsofs = progsofs;
+				if (prinst.fieldofs && i < prinst.fieldofs->count)
+					QC_NoteFieldOffset(progfuncs, i);
+			}
 #ifdef MAPPING_DEBUG
 			externs->Printf("Dupfield %s %i -> %i\n", name, prinst.field[i].progsofs,prinst.field[i].ofs);
 #endif
@@ -335,36 +405,15 @@ int PDECL QC_RegisterFieldVar(pubprogfuncs_t *ppf, unsigned int type, const char
 		//if the progs field offset matches another offset in the same progs, make it match up with the earlier one.
 		if (progsofs>=0)
 		{
-			unsigned otherofs;
-			for (i = 0; i < prinst.numfields-1; i++)
+			//(qc unions work purely by progs offsets, not by engine offsets: there really is no reliable mapping between progs and engine.)
+			i = QC_FieldAtProgsOffset(progfuncs, progsofs, true);
+			if (i && i-1 != fnum)	//FTESurf Patch 2776: the first of them; this one is the last
 			{
-				otherofs = prinst.field[i].progsofs;
-				if (otherofs == -1)	//qc unions work purely by progs offsets, not by engine offsets.
-					continue;		//this is because there really is no reliable mapping between progs and engine, so don't get confused.
-				if (otherofs == (unsigned)progsofs)
-				{
+				i--;
 #ifdef MAPPING_DEBUG
-					externs->Printf("union(%s) ", prinst.field[i].name);
+				externs->Printf("union(%s) ", prinst.field[i].name);
 #endif
-					prinst.field[fnum].ofs = ofs = prinst.field[i].ofs;
-					break;
-				}
-				if (prinst.field[i].type == ev_vector && otherofs+1 == (unsigned)progsofs)
-				{
-#ifdef MAPPING_DEBUG
-					externs->Printf("union(%s) ", prinst.field[i].name);
-#endif
-					prinst.field[fnum].ofs = ofs = prinst.field[i].ofs+1;
-					break;
-				}
-				if (prinst.field[i].type == ev_vector && otherofs+2 == (unsigned)progsofs)
-				{
-#ifdef MAPPING_DEBUG
-					externs->Printf("union(%s) ", prinst.field[i].name);
-#endif
-					prinst.field[fnum].ofs = ofs = prinst.field[i].ofs+2;
-					break;
-				}
+				prinst.field[fnum].ofs = ofs = prinst.field[i].ofs + (progsofs - prinst.field[i].progsofs);
 			}
 		}
 	}
@@ -483,23 +532,18 @@ void PDECL QC_AddSharedFieldVar(pubprogfuncs_t *ppf, int num, char *stringtable)
 		{
 			ddef32_t *gd = pr_globaldefs32;
 			ddef32_t *fld = pr_fielddefs32;
-			for (i=1 ; i<pr_progs->numfielddefs; i++)
+			i = ED_FieldDefNamed32(progfuncs, stringtable, gd[num].s_name+stringtable);	//FTESurf Patch 2776: these two were scans
+			if (i)
 			{
-				if (!strcmp(fld[i].s_name+stringtable, gd[num].s_name+stringtable))
-				{
-					*(int *)&pr_globals[gd[num].ofs] = QC_RegisterFieldVar(&progfuncs->funcs, fld[i].type, gd[num].s_name+stringtable, -1, *(int *)&pr_globals[gd[num].ofs]);
-					return;
-				}
+				*(int *)&pr_globals[gd[num].ofs] = QC_RegisterFieldVar(&progfuncs->funcs, fld[i].type, gd[num].s_name+stringtable, -1, *(int *)&pr_globals[gd[num].ofs]);
+				return;
 			}
 
-			for (i = 0; i < prinst.numfields; i++)
+			i = QC_FieldAtProgsOffset(progfuncs, *(unsigned int *)&pr_globals[gd[num].ofs], false);
+			if (i)
 			{
-				o = prinst.field[i].progsofs;
-				if (o == *(unsigned int *)&pr_globals[gd[num].ofs])
-				{
-					*(int *)&pr_globals[gd[num].ofs] = prinst.field[i].ofs-progfuncs->funcs.fieldadjust;
-					return;
-				}
+				*(int *)&pr_globals[gd[num].ofs] = prinst.field[i-1].ofs-progfuncs->funcs.fieldadjust;
+				return;
 			}
 
 			//oh well, must be a parameter.

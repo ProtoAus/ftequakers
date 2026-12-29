@@ -410,6 +410,7 @@ static const char *in_jrn_inputcvars[] =
 							  always on, and this game ships CSQC panels.*/
 	/*Patch 2390: the keyboard turn's rates, read with the 'kt' record's frame time and keys*/
 	"cl_yawspeed", "cl_yawspeed2", "cl_pitchspeed", "cl_anglespeedkey", "ruleset_allow_frj",
+	"cl_yawspeed_ground",		/*Patch 2803: +left/+right's rate where the 'kt' keys carry KTURN_GROUND*/
 	NULL
 };
 #define MAX_JRN_TRACKEDCVARS 48
@@ -1037,6 +1038,8 @@ rule FTESURF-REC 3 and FTESURF-VIEW already follow.  Then:
 	                        as CL_KeyState read them (input.h KTURN_*), the
 	                        `rotate` command's share of kyaw (absent: 0), and how
 	                        many such calls the 'v' folds (absent: 1).
+	                        Patch 2803: KTURN_GROUND in the keys, +left/+right at
+	                        cl_yawspeed_ground (never with the second pair).
 	                        Patch 2520: in slow practice (TF_PRACTICE, stat 181
 	                        below 1) <ft> is that frame time times the timescale,
 	                        so a held key's frames do not tile (unmeasured).

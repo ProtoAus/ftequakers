@@ -264,35 +264,102 @@ static qboolean Con_TailSecret (const char *l)
 	       Q_strcasestr(l, "token") || Q_strcasestr(l, "secret") || Q_strcasestr(l, "wosr1_") || Q_strcasestr(l, "rcon");
 }
 
+//The record of a session that ended in an error: what happened, the engine, a crash's stack, the console's last lines.
+//Fixed memory and no locks: Log_Crash runs in a signal handler.
+static qboolean log_fatal;	//the first error is the one to report
+static char log_fatalrec[CON_TAIL * CON_TAILW + 8192];
+static void Log_FatalRecord (const char *line, const char *stack)
+{
+	char *rec = log_fatalrec;
+	unsigned int k, first;
+	size_t o;
+	Q_snprintfz(rec, sizeof(log_fatalrec), "%sengine %s\n%s== the last console lines (typed commands and lines naming a "
+	            "password, key=, token or secret left out)\n", line, version_string(), stack);
+	o = strlen(rec);	//Q_snprintfz returns whether it truncated, not a length
+	first = (con_tail_n >= CON_TAIL - 1) ? con_tail_n - (CON_TAIL - 1) : 0;
+	for (k = first; k <= con_tail_n && o < sizeof(log_fatalrec) - CON_TAILW - 2; k++)
+	{
+		const char *l = con_tail[k % CON_TAIL];
+		if (*l && !Con_TailSecret(l))
+		{
+			Q_snprintfz(rec + o, sizeof(log_fatalrec) - o, "%s\n", l);
+			o += strlen(rec + o);
+		}
+	}
+}
+
 //FTESurf Patch 1417: Sys_Error showed its text in the dialog and nowhere else.  Into the console log (when on)
 //and data/crash/error.txt, before the shutdown, so the next start can report it (P1418).  P1421: with the
 //engine's version and the console's last lines.
 void Log_Fatal (const char *text)
 {
-	static qboolean busy;	//a second Sys_Error from inside this must not recurse
-	static char rec[CON_TAIL * CON_TAILW + 2048];
 	char line[1100];
-	unsigned int k, first;
-	size_t o;
-	if (busy || !FS_GameIsInitialised())
+	if (log_fatal || !FS_GameIsInitialised())	//a second Sys_Error from inside this must not recurse
 		return;
-	busy = true;
+	log_fatal = true;
 	Q_snprintfz(line, sizeof(line), "Sys_Error: %s\n", text);
 	Log_String(LOG_CONSOLE, line);
-	Q_snprintfz(rec, sizeof(rec), "%sengine %s\n== the last console lines (typed commands and lines naming a "
-	            "password, key=, token or secret left out)\n", line, version_string());
-	o = strlen(rec);	//Q_snprintfz returns whether it truncated, not a length
-	first = (con_tail_n >= CON_TAIL - 1) ? con_tail_n - (CON_TAIL - 1) : 0;
-	for (k = first; k <= con_tail_n && o < sizeof(rec) - CON_TAILW - 2; k++)
-	{
-		const char *l = con_tail[k % CON_TAIL];
-		if (*l && !Con_TailSecret(l))
-		{
-			Q_snprintfz(rec + o, sizeof(rec) - o, "%s\n", l);
-			o += strlen(rec + o);
-		}
+	Log_FatalRecord(line, "");
+	FS_WriteFile("data/crash/error.txt", log_fatalrec, strlen(log_fatalrec), FS_GAMEONLY);
+}
+
+//FTESurf Patch 2976: the same record for a crash (a bad address, an abort), which no error text comes with.  The
+//caller writes the returned text to *path itself, with nothing that allocates.  Log_CrashPath finds that path ahead
+//of time; a crash before the end of Host_Init has it found here.  Asked twice, without and then with the stack:
+//walking a broken stack can crash too, and the first record then stands.
+static char log_crashpath[MAX_OSPATH];
+void Log_CrashPath (void)
+{
+	if (!FS_GameIsInitialised() || !FS_SystemPath("data/crash/error.txt", FS_GAMEONLY, log_crashpath, sizeof(log_crashpath)))
+		*log_crashpath = 0;
+}
+const char *Log_Crash (const char *what, const char *stack, const char **path)
+{
+	static char line[512];
+	static qboolean mine;
+	char dir[MAX_OSPATH], *sl;
+	int i;
+	if (log_fatal && !mine)
+		return NULL;
+	log_fatal = mine = true;
+	if (!*log_crashpath)
+		Log_CrashPath();
+	if (!*log_crashpath)
+		return NULL;
+	Q_strncpyz(dir, log_crashpath, sizeof(dir));
+	for (i = 0; i < 2; i++)
+	{	//data/crash, then data: the first can only be made after the second
+		if ((sl = strrchr(dir, '/')))
+			*sl = 0;
 	}
-	FS_WriteFile("data/crash/error.txt", rec, strlen(rec), FS_GAMEONLY);
+	Sys_mkdir(dir);
+	Q_strncpyz(dir, log_crashpath, sizeof(dir));
+	if ((sl = strrchr(dir, '/')))
+		*sl = 0;
+	Sys_mkdir(dir);
+	Q_snprintfz(line, sizeof(line), "Sys_Error: the game crashed: %s, %s, map %s\n", what,
+#ifdef HAVE_CLIENT
+		qrenderer == QR_VULKAN ? "Vulkan" : qrenderer == QR_OPENGL ? "OpenGL" : "no renderer",
+#else
+		"server",
+#endif
+		(host_mapname.string && *host_mapname.string) ? host_mapname.string : "none");	//NULL once Cvar_Shutdown ran
+	Log_FatalRecord(line, stack);
+	*path = log_crashpath;
+	return log_fatalrec;
+}
+
+//FTESurf Patch 3017: the graphics card stopped and the video restarts: the same record, but the game goes on, so a crash
+//after this may still replace it. what: the card's last work, or "".
+void Log_CardLost (const char *what)
+{
+	char line[512];
+	if (log_fatal || !FS_GameIsInitialised())
+		return;
+	Q_snprintfz(line, sizeof(line), "Sys_Error: the graphics card stopped and was restarted: %s, map %s\n", *what ? what : "no details",
+		(host_mapname.string && *host_mapname.string) ? host_mapname.string : "none");
+	Log_FatalRecord(line, "");
+	FS_WriteFile("data/crash/error.txt", log_fatalrec, strlen(log_fatalrec), FS_GAMEONLY);
 }
 
 void Con_Log (const char *s)

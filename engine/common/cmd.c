@@ -1450,39 +1450,10 @@ static int QDECL CompleteExecList (const char *name, qofs_t flags, time_t mtime,
 	return true;
 }
 /*
-  FTESurf Patch 330: the completion half of bare-name exec.  COM_EnumerateFiles
-  hands the callback the BASE name inside the pattern's directory, so each
-  subdirectory the exec fallback searches gets a callback that puts its own
-  directory back on the front -- the console then populates with a path that
-  works whether or not the fallback is what resolves it.  A partial that
-  already carries a directory ("cfg/test/p32") is served by the root
-  enumeration below, whose pattern is a path; the prefixed enumerations simply
-  match nothing for it.
+  FTESurf Patch 330: the completion half of bare-name exec: the directories the exec fallback searches are
+  listed too.  P2906: COM_EnumerateFiles hands the callback the path from the gamedir, "cfg/binds.cfg", so the
+  name goes to the console as it came.  The directory was put on the front a second time, "cfg/cfg/binds.cfg".
 */
-static int QDECL CompleteExecListCfg (const char *name, qofs_t flags, time_t mtime, void *parm, searchpathfuncs_t *spath)
-{
-	struct xcommandargcompletioncb_s *ctx = parm;
-	ctx->cb(va("cfg/%s", name), NULL, NULL, ctx);
-	return true;
-}
-static int QDECL CompleteExecListCfgTest (const char *name, qofs_t flags, time_t mtime, void *parm, searchpathfuncs_t *spath)
-{
-	struct xcommandargcompletioncb_s *ctx = parm;
-	ctx->cb(va("cfg/test/%s", name), NULL, NULL, ctx);
-	return true;
-}
-static int QDECL CompleteExecListCfgMaps (const char *name, qofs_t flags, time_t mtime, void *parm, searchpathfuncs_t *spath)
-{
-	struct xcommandargcompletioncb_s *ctx = parm;
-	ctx->cb(va("cfg/maps/%s", name), NULL, NULL, ctx);
-	return true;
-}
-static int QDECL CompleteExecListCfgLobby (const char *name, qofs_t flags, time_t mtime, void *parm, searchpathfuncs_t *spath)
-{
-	struct xcommandargcompletioncb_s *ctx = parm;
-	ctx->cb(va("cfg/lobby/%s", name), NULL, NULL, ctx);
-	return true;
-}
 static void Cmd_Exec_c(int argn, const char *partial, struct xcommandargcompletioncb_s *ctx)
 {
 	if (argn == 1)
@@ -1490,10 +1461,10 @@ static void Cmd_Exec_c(int argn, const char *partial, struct xcommandargcompleti
 		COM_EnumerateFiles(va("configs/%s*.cfg", partial), CompleteExecList, ctx);
 		COM_EnumerateFiles(va("%s*.cfg", partial), CompleteExecList, ctx);
 		COM_EnumerateFiles(va("%s*.rc", partial), CompleteExecList, ctx);
-		COM_EnumerateFiles(va("cfg/%s*.cfg", partial), CompleteExecListCfg, ctx);
-		COM_EnumerateFiles(va("cfg/test/%s*.cfg", partial), CompleteExecListCfgTest, ctx);
-		COM_EnumerateFiles(va("cfg/maps/%s*.cfg", partial), CompleteExecListCfgMaps, ctx);
-		COM_EnumerateFiles(va("cfg/lobby/%s*.cfg", partial), CompleteExecListCfgLobby, ctx);
+		COM_EnumerateFiles(va("cfg/%s*.cfg", partial), CompleteExecList, ctx);
+		COM_EnumerateFiles(va("cfg/test/%s*.cfg", partial), CompleteExecList, ctx);
+		COM_EnumerateFiles(va("cfg/maps/%s*.cfg", partial), CompleteExecList, ctx);
+		COM_EnumerateFiles(va("cfg/lobby/%s*.cfg", partial), CompleteExecList, ctx);
 	}
 }
 
@@ -3072,11 +3043,39 @@ static void Cmd_Complete_Set(struct cmd_completion_opt_s *o, const char *text, c
 	o->desc = desc?Z_StrDup(desc):NULL;
 	o->repl = NULL;
 }
+/*FTESurf Patch 2885: a name being typed finds every command, alias and cvar with those letters anywhere in it. The walks
+  below run once a rank -- 0 starts with it, 1 has it as a word (fps_max), 2 a word starts with it, 3 the rest -- so the best names get the slots and
+  the top of the list, and only rank 0 feeds the common prefix (guessed), which is what Tab may add to the line.*/
+static cvar_t con_completionsearch = CVARD("con_completionsearch", "0", "What the console's list offers while you type a command.\n0: names that start with your text.\n1: names with your text anywhere in them (`max` finds fps_max), best matches first.");
+static const char *complete_partial;	//what the ranks below are measured against
+static int complete_len, complete_rank;
+static int Cmd_Complete_Rank(const char *name)
+{
+	const char *m;
+	int best = -1, r;
+	if (!Q_strncasecmp(complete_partial, name, complete_len))
+		return 0;
+	for (m = name; (m = Q_strcasestr(m, complete_partial)); m++)
+	{
+		r = (m[-1] != '_' && m[-1] != '.') ? 3 : (m[complete_len] && m[complete_len] != '_' && m[complete_len] != '.') ? 2 : 1;
+		if (best < 0 || r < best)
+			best = r;
+	}
+	return best;
+}
+static qboolean Cmd_Complete_Match(const char *name, const char *partial, int len)
+{
+	if (complete_rank < 0)
+		return !Q_strncasecmp(partial, name, len) && (!partial[len] || strlen(name) == len);
+	return Cmd_Complete_Rank(name) == complete_rank;
+}
 static void Cmd_Complete_Check(const char *check, cmd_completion_t *res, const char *desc)	//compare cumulative strings and join the result
 {
 	const char *c;
 	char *p;
-	if (!res->guessed)
+	if (complete_rank > 0)
+		;	//P2885: does not start with what was typed
+	else if (!res->guessed)
 		res->guessed = Z_StrDup(check);
 	else for (p = res->guessed, c = check; *p; p++, c++)
 	{	//we need to do this stuff here because we're not always tracking all of them.
@@ -3139,6 +3138,12 @@ static void Cmd_Complete_End(cmd_completion_t *c)
 static int QDECL Cmd_Complete_Sort(const void *a, const void *b)
 {	//FIXME: its possible that they're equal (eg: filesystem searches). we should strip one in that case, but gah.
 	const struct cmd_completion_opt_s *c1 = a, *c2 = b;
+	if (complete_rank >= 0)	//P2885
+	{
+		int r = Cmd_Complete_Rank(c1->text) - Cmd_Complete_Rank(c2->text);
+		if (r)
+			return r;
+	}
 	return Q_strcasecmp(c1->text, c2->text);
 }
 cmd_completion_t *Cmd_Complete(const char *partial, qboolean caseinsens)
@@ -3200,12 +3205,21 @@ cmd_completion_t *Cmd_Complete(const char *partial, qboolean caseinsens)
 			break;
 	}
 
+	complete_rank = -1;
+	if (con_completionsearch.ival && caseinsens && !arg && len > 0 && !partial[len])
+	{
+		complete_rank = 0;
+		complete_partial = c.partial;
+		complete_len = len;
+	}
+
 //	if (len)
+	do
 	{
 		if (caseinsens)
 		{
 			for (cmd=cmd_functions ; cmd ; cmd=cmd->next)
-				if (!Q_strncasecmp (partial,cmd->name, len) && (!partial[len] || strlen(cmd->name) == len))
+				if (Cmd_Complete_Match(cmd->name, partial, len))
 				{
 					if (arg)
 					{
@@ -3226,14 +3240,14 @@ cmd_completion_t *Cmd_Complete(const char *partial, qboolean caseinsens)
 						Cmd_Complete_Check(cmd->name, &c, cmd->description);
 				}
 			for (a=cmd_alias ; a ; a=a->next)
-				if (!Q_strncasecmp (partial, a->name, len) && (!partial[len] || strlen(a->name) == len))
+				if (Cmd_Complete_Match(a->name, partial, len))
 					Cmd_Complete_Check(a->name, &c, a->value);
 			for (grp=cvar_groups ; grp ; grp=grp->next)
 			for (cvar=grp->cvars ; cvar ; cvar=cvar->next)
 			{
-				if (!Q_strncasecmp (partial,cvar->name, len) && (!partial[len] || strlen(cvar->name) == len))
+				if (Cmd_Complete_Match(cvar->name, partial, len))
 					Cmd_Complete_Check(cvar->name, &c, cvar->description);
-				if (cvar->name2 && !Q_strncasecmp (partial,cvar->name2, len) && (!partial[len] || strlen(cvar->name2) == len))
+				if (cvar->name2 && Cmd_Complete_Match(cvar->name2, partial, len))
 					Cmd_Complete_Check(cvar->name2, &c, cvar->description);
 			}
 
@@ -3255,10 +3269,11 @@ cmd_completion_t *Cmd_Complete(const char *partial, qboolean caseinsens)
 					Cmd_Complete_Check(cvar->name2, &c, cvar->description);
 			}
 		}
-	}
+	} while (complete_rank >= 0 && ++complete_rank < 4);
 
 	//quickly sort the completions. this is primarily so that the first item is the shortest, but whatever.
 	qsort(c.completions, c.num, sizeof(c.completions[0]), Cmd_Complete_Sort);
+	complete_rank = -1;	//an argument completion uses Cmd_Complete_Check and _Sort too
 
 	/*
 	FTESurf Patch 215: collapse duplicates, which the sort has just made adjacent.
@@ -5226,6 +5241,7 @@ void Cmd_Init (void)
 //
 // register our commands
 //
+	Cvar_Register (&con_completionsearch, "Console controls");
 	Cmd_AddCommandAD ("cfg_save",Cmd_WriteConfig_f, Cmd_Exec_c, NULL);
 	Cmd_AddCommandAD ("cfg_save_ifmodified",Cmd_WriteConfig_f, Cmd_Exec_c, NULL);
 	Cmd_AddCommandAD ("saveconfig",Cmd_WriteConfig_f, Cmd_Exec_c, NULL);	//for dpcompat
