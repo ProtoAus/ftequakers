@@ -684,7 +684,7 @@ static int PMSrc_ClipVelocity (vec3_t in, vec3_t normal, vec3_t out, float overb
 		out[i] = in[i] - change;
 	}
 
-	/* iterate once to make sure we aren't still moving through the plane */
+	/* rounding can leave a trace of speed into the surface: take that out too */
 	adjust = DotProduct (out, normal);
 	if (adjust < 0.0f)
 		VectorMA (out, -adjust, normal, out);
@@ -879,8 +879,8 @@ static void PMSrc_Friction (void)
 	{
 		friction = movevars.friction * pmove.surfacefriction;
 
-		/* Bleed off some speed, but if we have less than the bleed
-		   threshold, bleed the threshold amount. */
+		/* The loss is proportional to speed; under stopspeed it stays at
+		   what stopspeed itself would lose. */
 		control = (speed < movevars.stopspeed) ? movevars.stopspeed : speed;
 		drop += control * friction * pms_frametime;
 	}
@@ -1870,7 +1870,7 @@ static void PMSrc_StayOnGround (void)
 	start[2] += 2;
 	end[2] -= movevars.stepheight;
 
-	/* See how far up we can go without getting stuck. */
+	/* Raise the start by up to 2 units, less if something is overhead. */
 	trace = PMSrc_TraceHull (pmove.origin, start);
 	VectorCopy (trace.endpos, start);
 
