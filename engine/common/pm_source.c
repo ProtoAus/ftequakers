@@ -179,7 +179,7 @@ void PMSrc_ThreadState(void *state) { pms_ctx = state ? state : &pms_main; }
    says 2.0 works and jitters, so 20 it is (cpp:2865). */
 #define PMSRC_RAMP_UNSTICK_PUSH     20.0f
 
-/* CategorizePosition: "shooting up this fast is definitely not on ground".
+/* CategorizePosition: anyone rising faster than this is taken to be airborne.
    gamemovement_momentummod.cpp:3822.  NOT movementmath's 180 -- that value is
    from a CS:GO-flavoured sandbox. */
 #define PMSRC_NON_JUMP_VELOCITY     140.0f
@@ -1857,8 +1857,8 @@ static void PMSrc_StayOnGround (void)
 	trace_t trace;
 	vec3_t start, end;
 
-	/* Momentum's sv_snap_to_ground / mom_mv_snap_to_ground, "move the player to
-	   exactly ground level when considered standing on the ground".  Ships at
+	/* Momentum's sv_snap_to_ground / mom_mv_snap_to_ground: once you count as
+	   grounded, your height is set to that of the floor itself.  Ships at
 	   1 there and here; off, you take a series of tiny hops downhill instead of
 	   staying glued, which also means CategorizePosition sees you leave the
 	   ground and come back. */
@@ -1874,13 +1874,13 @@ static void PMSrc_StayOnGround (void)
 	trace = PMSrc_TraceHull (pmove.origin, start);
 	VectorCopy (trace.endpos, start);
 
-	/* Now trace down from a known safe position. */
+	/* From that clear spot, look for the floor below. */
 	trace = PMSrc_TraceHull (start, end);
 
-	if (trace.fraction > 0.0f &&			/* must go somewhere */
-		trace.fraction < 1.0f &&			/* must hit something */
-		!trace.startsolid &&				/* can't be embedded */
-		trace.plane.normal[2] >= PMSrc_Standable())	/* not a steep face */
+	if (trace.fraction > 0.0f &&			/* it moved at all */
+		trace.fraction < 1.0f &&			/* and met a surface */
+		!trace.startsolid &&				/* without starting inside one */
+		trace.plane.normal[2] >= PMSrc_Standable())	/* flat enough to stand on */
 	{
 		/* FTESurf Patch 172: 1/64, not half of it.
 
@@ -2366,11 +2366,11 @@ GAINS horizontal speed over `curvel`.
 That single comparison is both of Momentum's slope cvars at once:
 
   * downhill, the collision converts fall into forward motion, |out.xy| rises,
-    and we adopt it.  That is mom_mv_fix_downhill_slopes, "always collide and
-    gain horizontal speed".
+    and we adopt it.  That is mom_mv_fix_downhill_slopes: the gain from the
+    collision is never missed.
   * uphill, the collision is a tax -- stock Source robs you of speed you
     already had -- so we decline it and keep what we came in with.  That is
-    mom_mv_fix_uphill_slopes, "land instead of colliding if beneficial".
+    mom_mv_fix_uphill_slopes: ground first where a collision would cost speed.
 
 The plan wrote this as (vel, normal, dt, gravity); it did not survive contact
 with the reference, because when the edge fix runs and its fall trace hits,
@@ -2529,9 +2529,9 @@ static void PMSrc_CategorizePosition (void)
 
 			   This is Momentum's TryTouchGroundInQuadrants
 			   (mom_gamemovement.cpp:1737) and today's
-			   mom_mv_check_ground_quadrants -- "when on uneven ground, check
-			   if any sub-quadrant of the player's bounding box is on ground
-			   that can be stood on".  We have always done it; Patch 172 only
+			   mom_mv_check_ground_quadrants: where the floor is not level, each
+			   quarter of the hull gets a ground test of its own, and one that
+			   passes will do.  We have always done it; Patch 172 only
 			   makes it switchable, so it can be taken out of the picture when
 			   something else is being bisected. */
 			trace_t best = pm;
@@ -2779,8 +2779,8 @@ static qboolean PMSrc_CanUnduck (void)
 
 	VectorCopy (pmove.origin, newOrigin);
 
-	/* Patch 280: sliding counts as grounded here (cpp:722) -- the FGD's
-	   "ducking and unducking while sliding work the same as on normal ground". */
+	/* Patch 280: sliding counts as grounded here (cpp:722).  The FGD wants a
+	   crouch on a slide, and getting up from it, to go as on a plain floor. */
 	if (!pmove.onground && !pms_slidetick)
 	{
 		/* Standing up in mid-air drops the origin back down by the same amount
@@ -3203,8 +3203,8 @@ static qboolean PMSrc_CheckJumpButton (void)
 	  pm_normalizejump 0 restores stock Source verbatim, and pm_selftest pins
 	  both sets of numbers so neither can drift.
 
-	  NOT IMPLEMENTED: Momentum's mode 2 ("normalize landing height only unless
-	  jumping from ladders") is a separate landing-side correction.  Any
+	  NOT IMPLEMENTED: Momentum's mode 2, which evens out the landing height and
+	  nothing else, ladder jumps excepted.  It is a separate correction.  Any
 	  non-zero value here means mode 1.
 	*/
 	/*
@@ -3318,8 +3318,8 @@ static qboolean PMSrc_CheckJumpButton (void)
 		  FTESurf Patch 172: Momentum's sv_jump_z_offset, and this is a REWRITE
 		  of what Patch 168 guessed at.
 
-		  Patch 168 read the help string -- "instantaneous height increase when
-		  the player jumps" -- and implemented an increase: origin[2] += offset.
+		  Patch 168 went by the help string, which promises some extra height at
+		  takeoff, and implemented an increase: origin[2] += offset.
 		  The real thing (mom_gamemovement.cpp:1596-1616) is not an increase at
 		  all.  It traces DOWN to the ground, then UP by the offset from the
 		  contact point, and puts you there.  It PINS the takeoff height.

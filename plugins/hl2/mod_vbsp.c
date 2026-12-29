@@ -1415,12 +1415,12 @@ static struct vbsp_scaledhull_s *VBSP_ScaledHull(model_t *owner, struct vbsp_sca
 FTESurf Patch 1713: brush entities Source collides through their vcollide
 
 Source's CEngineTrace::ClipRayToVPhysics sweeps a BOX against a SOLID_VPHYSICS
-brush entity's vcollide (solid 0) -- "do ray traces with normal code, but use
-vphysics to do box traces" -- and the player is a box.  That vcollide is not the
+brush entity's vcollide (solid 0) -- only thin rays stay with the usual brush
+test -- and the player is a box.  That vcollide is not the
 brushes: VBSP (utils/vbsp/ivp.cpp BuildConvexForBrush) skips every bevel side and
 pulls each VISIBLE side in VPHYSICS_SHRINK (0.5), leaving nodraw and clip sides
 where they are, and vphysics then keeps its 0.25 separation radius on both
-shapes ("it's symmetric").  So a visible side ends where the brush is and a clip
+shapes alike.  So a visible side ends where the brush is and a clip
 or nodraw side stands half a unit proud.  Measured on ahop_coast's func_brush *134
 (16 player-clip wedges up the climb at x 11400-12700): Momentum's ten 2026 bhop
 demos land on it with our floor 2.2-4.3 units down, and take off (sv_jump_z_offset
