@@ -48,6 +48,7 @@
 #include "sys/source_cutout.h"
 #include "sys/source_linearblend.h"
 #include "sys/fog.h"
+#include "sys/model_lamps.h"
 
 // Locations 3 and 6 belong to sys/source_propsun.h.
 layout(location=0) varying vec2 basetc;
@@ -80,8 +81,8 @@ layout(std430, binding=SOURCE_RIGID_BAKE_BINDING) readonly buffer rigid_bake { u
 #else
 #define instance_colour e_colourident
 #define instance_lightdir e_light_dir
-// P1919: unbumped, the linear light; bumped, the four lights' attenuation. Per vertex, as GL.
-layout(location=14) varying vec4 src_v;
+// P1919: unbumped, the linear light; bumped, how much of each lamp arrives. Per vertex, as GL.
+layout(location=14) varying vec4 lamp_v;
 #endif
 #ifdef SOURCE_PROP_SUN
 layout(location=13) varying vec3 directed_v;	// the vertex light's directional term, which the live sun replaces
@@ -89,65 +90,25 @@ layout(location=13) varying vec3 directed_v;	// the vertex light's directional t
 // P2200: Strata's baked direct sun share, the .vhv alpha (GL's light.a, P1780); 0 without a bake.
 layout(location=15) varying float vhv_sun;
 
-// Source's six-face cube by a unit normal (common_vertexlitgeneric_dx9.h AmbientLight).
+// Ambient light from six sides, by a unit normal (sys/model_lamps.h, P3040).
 vec3 SourceCube(vec4 face[6], vec3 n)
 {
-	vec3 n2 = n * n;
-	return n2.x * ((n.x < 0.0) ? face[1].rgb : face[0].rgb) +
-		n2.y * ((n.y < 0.0) ? face[3].rgb : face[2].rgb) +
-		n2.z * ((n.z < 0.0) ? face[5].rgb : face[4].rgb);
+	return ModelLight_Ambient(face[0].rgb, face[1].rgb, face[2].rgb, face[3].rgb, face[4].rgb, face[5].rgb, n);
 }
 
-// P1919, GL's SRCLIGHT helpers. A light at 6+4i: (rgb, type 0 point 1 spot 2 directional), (origin, spot exponent),
-// (direction it shines, stopdot2), (constant, linear, quadratic attenuation, 1/(stopdot-stopdot2)).
+// P1919, as GL: six sides and up to four lamps, layout at entity_t::srclight.
 bool SourceSrcOn()
 {
 	return !VC && !arg_ambientcube && e_srclight[0].w > 0.5;
 }
-vec3 SrcAmbient(vec3 n)
+vec3 LampAmbient(vec3 n)
 {
-	return SourceCube(vec4[6](e_srclight[0], e_srclight[1], e_srclight[2], e_srclight[3], e_srclight[4], e_srclight[5]), n);
+	return ModelLight_Ambient(e_srclight[0].rgb, e_srclight[1].rgb, e_srclight[2].rgb, e_srclight[3].rgb, e_srclight[4].rgb, e_srclight[5].rgb, n);
 }
-float SrcAtten(int i, vec3 wp)
-{
-	vec4 l0 = e_srclight[6+4*i], l1 = e_srclight[7+4*i], l2 = e_srclight[8+4*i], l3 = e_srclight[9+4*i];
-	if (l0.w > 1.5)
-		return 1.0;
-	vec3 ld = l1.xyz - wp;
-	float d2 = dot(ld, ld);
-	float ood = inversesqrt(max(d2, 1e-8));
-	float att = 1.0 / max(dot(l3.xyz, vec3(1.0, d2 * ood, d2)), 1e-6);
-	if (l0.w > 0.5)
-		att *= clamp(pow(max(0.0001, (dot(l2.xyz, -ld * ood) - l2.w) * l3.w), l1.w), 0.0, 1.0);
-	return att;
-}
-vec3 SrcToLight(int i, vec3 wp)
-{
-	return (e_srclight[6+4*i].w > 1.5) ? -e_srclight[8+4*i].xyz : normalize(e_srclight[7+4*i].xyz - wp);
-}
-float SrcDiffuse(vec3 n, vec3 tl)
-{
-	float ndl = dot(n, tl);
-	if (arg_halflambert)
-	{
-		ndl = clamp(ndl * 0.5 + 0.5, 0.0, 1.0);
-		return ndl * ndl;
-	}
-	return max(ndl, 0.0);
-}
-// The four lights at world normal n and position wp, each scaled by att.
-vec3 SrcLights(vec3 n, vec3 wp, vec4 att)
-{
-	return e_srclight[6].rgb * (att.x * SrcDiffuse(n, SrcToLight(0, wp))) +
-		e_srclight[10].rgb * (att.y * SrcDiffuse(n, SrcToLight(1, wp))) +
-		e_srclight[14].rgb * (att.z * SrcDiffuse(n, SrcToLight(2, wp))) +
-		e_srclight[18].rgb * (att.w * SrcDiffuse(n, SrcToLight(3, wp)));
-}
-vec3 SrcEncode(vec3 l)	// linear to display, the sRGB curve
-{
-	l = max(l, vec3(0.0));
-	return mix(l * 12.92, 1.055 * pow(l, vec3(1.0/2.4)) - 0.055, step(0.0031308, l));
-}
+#define LAMP_REACH(i, p) ModelLight_Reach(e_srclight[6+4*i], e_srclight[7+4*i], e_srclight[8+4*i], e_srclight[9+4*i], p)
+#define LAMP_LIGHT(i, p, n) ModelLight_Lamp(e_srclight[6+4*i], e_srclight[7+4*i], e_srclight[8+4*i], e_srclight[9+4*i], p, n, arg_halflambert)
+// one lamp of which reach arrives
+#define LAMP_PIXEL(i, reach, p, n) (max(e_srclight[6+4*i].rgb, vec3(0.0)) * (reach * ModelLight_Facing(e_srclight[6+4*i], e_srclight[7+4*i], e_srclight[8+4*i], p, n, arg_halflambert)))
 #ifdef VMT_SOURCE_SHADOW
 #include "sys/sourceshadow.h"
 layout(location=2) varying vec3 shadowpos;
@@ -221,17 +182,16 @@ void main()
 		directed = vec3(0.0);
 		lighting = SourceCube(e_light_ambientcube, n) * vertex_light;
 	}
-	src_v = vec4(0.0);
+	lamp_v = vec4(0.0);
 	if (SourceSrcOn())
 	{
 		vec3 sw = (m_model * vec4(vpos, 1.0)).xyz;
-		vec4 att = vec4(SrcAtten(0, sw), SrcAtten(1, sw), SrcAtten(2, sw), SrcAtten(3, sw));
 		if (BUMP)
-			src_v = att;
+			lamp_v = vec4(LAMP_REACH(0, sw), LAMP_REACH(1, sw), LAMP_REACH(2, sw), LAMP_REACH(3, sw));
 		else
 		{
 			vec3 sn = normalize((m_model * vec4(n, 0.0)).xyz);
-			src_v.rgb = SrcAmbient(sn) + SrcLights(sn, sw, att);
+			lamp_v.rgb = LampAmbient(sn) + LAMP_LIGHT(0, sw, sn) + LAMP_LIGHT(1, sw, sn) + LAMP_LIGHT(2, sw, sn) + LAMP_LIGHT(3, sw, sn);
 		}
 	}
 #endif
@@ -345,13 +305,14 @@ void main()
 #ifndef SOURCE_RIGID_INSTANCING
 	if (SourceSrcOn())
 	{	// P1919: Source's lighting state replaces the fold, its directional term and the relief
-		vec3 src = src_v.rgb;
+		vec3 light = lamp_v.rgb;
 		if (BUMP)
 		{
-			vec3 snw = normalize((m_model * vec4(n_light, 0.0)).xyz);
-			src = SrcAmbient(snw) + SrcLights(snw, (m_model * vec4(mpos, 1.0)).xyz, src_v);
+			vec3 snw = normalize((m_model * vec4(n_light, 0.0)).xyz), sw = (m_model * vec4(mpos, 1.0)).xyz;
+			light = LampAmbient(snw) + LAMP_PIXEL(0, lamp_v.x, sw, snw) + LAMP_PIXEL(1, lamp_v.y, sw, snw) +
+				LAMP_PIXEL(2, lamp_v.z, sw, snw) + LAMP_PIXEL(3, lamp_v.w, sw, snw);
 		}
-		shaded = SrcEncode(src);
+		shaded = ModelLight_Display(light);
 	}
 #endif
 	float vhv_lit = 1.0;	// how much of the baked sun share lands

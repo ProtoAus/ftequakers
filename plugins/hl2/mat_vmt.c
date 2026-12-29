@@ -3661,7 +3661,7 @@ static void Shader_GenerateFromVMT(parsestate_t *ps, vmtstate_t *st, const char 
 	$bumpmap and no $envmap (surf_fantasy's island rocks: `$basetexture fan/moss
 	$bumpmap fan/moss_n`, nothing else) samples no normal map at all and draws flat.
 	Source lights that prop per PIXEL: the leaf's six-face ambient cube evaluated
-	with the bumped world-space normal (common_vertexlitgeneric_dx9.h).
+	with the bumped world-space normal.
 
 	#BUMPCUBE does that as a RATIO over the lighting FTE already has,
 	    light *= cube(n_bumped) / cube(n_vertex)

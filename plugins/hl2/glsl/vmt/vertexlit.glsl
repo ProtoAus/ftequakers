@@ -145,61 +145,177 @@ uniform float cvar_hl2_envmap_unbuilt, cvar_hl2_cubemaps_unbuilt;	//FTESurf Patc
 	uniform vec3 cvar_r_shadows_sunlm;
 #endif
 
-//FTESurf Patch 1919: Source's VertexLitGeneric lighting, from Valve's SDK 2013 shaders, when e_srclight[0].w is set (gl_alias.c
-//R_ModelSrcLight; layout at entity_t::srclight, colours exposed): the ambient cube by the world normal (AmbientLight) plus
-//each light's colour x attenuation x diffuse term (VertexAttenInternal, CosineTermInternal / DiffuseTerm), in linear light.
-//Unbumped: all per vertex (DoLighting).  Bumped: attenuation per vertex, the rest per pixel from the bumped world normal
-//(PixelShaderDoLightingLinear).  It replaces the fold's ramp, BUMPSUN and BUMPCUBE; the live cascade sun still adds on.
+//FTESurf Patch 1919: Source's lighting of a model, when e_srclight[0].w is set (gl_alias.c R_ModelSrcLight; layout at
+//entity_t::srclight, colours exposed): ambient light from six sides plus up to four lamps, all in linear light.
+//Without a normal map all of it per vertex; with one, what arrives of each lamp per vertex and the rest per pixel from
+//the bumped world normal.  It replaces the fold's ramp, BUMPSUN and BUMPCUBE; the live cascade sun still adds on.
 #if !defined(INSTANCED) && !defined(VC) && !defined(AMBIENTCUBE)
 	#define SRCLIGHT
 	uniform vec4 e_srclight[22];	//SRCLIGHT_VEC4S
 	#ifdef BUMP
-		varying vec4 src_atten;
-		varying vec3 src_w;
+		varying vec4 lampreach;	//how much of each lamp arrives
+		varying vec3 lampplace;	//where, world space
 	#else
-		varying vec3 src_lin;
+		varying vec3 lamplight;
 	#endif
-	vec3 SrcAmbient(vec3 n)
-	{
-		vec3 n2 = n * n;
-		return n2.x * ((n.x < 0.0) ? e_srclight[1].rgb : e_srclight[0].rgb) +
-		       n2.y * ((n.y < 0.0) ? e_srclight[3].rgb : e_srclight[2].rgb) +
-		       n2.z * ((n.z < 0.0) ? e_srclight[5].rgb : e_srclight[4].rgb);
-	}
-	//l0 (rgb, type 0 point 1 spot 2 directional), l1 (origin, exponent), l2 (direction it shines, stopdot2), l3 (attn c l q, 1/(stopdot-stopdot2))
-	float SrcAtten(vec4 l0, vec4 l1, vec4 l2, vec4 l3, vec3 wp)
-	{
-		if (l0.w > 1.5)
-			return 1.0;
-		vec3 ld = l1.xyz - wp;
-		float d2 = dot(ld, ld);
-		float ood = inversesqrt(max(d2, 1e-8));
-		float att = 1.0 / max(dot(l3.xyz, vec3(1.0, d2 * ood, d2)), 1e-6);
-		if (l0.w > 0.5)
-			att *= clamp(pow(max(0.0001, (dot(l2.xyz, -ld * ood) - l2.w) * l3.w), l1.w), 0.0, 1.0);
-		return att;
-	}
-	vec3 SrcToLight(vec4 l0, vec4 l1, vec4 l2, vec3 wp)
-	{
-		return (l0.w > 1.5) ? -l2.xyz : normalize(l1.xyz - wp);
-	}
-	float SrcDiffuse(vec3 n, vec3 tl)
-	{
-		float ndl = dot(n, tl);
 	#ifdef HALFLAMBERT
-		ndl = clamp(ndl * 0.5 + 0.5, 0.0, 1.0);
-		return ndl * ndl;
+		#define LAMPSOFT true
 	#else
-		return max(ndl, 0.0);
+		#define LAMPSOFT false
 	#endif
-	}
-	#define SRC_ATTEN(i, wp) SrcAtten(e_srclight[6+4*i], e_srclight[7+4*i], e_srclight[8+4*i], e_srclight[9+4*i], wp)
-	#define SRC_TOL(i, wp) SrcToLight(e_srclight[6+4*i], e_srclight[7+4*i], e_srclight[8+4*i], wp)
-	vec3 SrcEncode(vec3 l)	//linear to display, the sRGB curve
-	{
-		l = max(l, vec3(0.0));
-		return mix(l * 12.92, 1.055 * pow(l, vec3(1.0/2.4)) - 0.055, step(0.0031308, l));
-	}
+	#define LAMP_REACH(i, p) ModelLight_Reach(e_srclight[6+4*i], e_srclight[7+4*i], e_srclight[8+4*i], e_srclight[9+4*i], p)
+	#define LAMP_FACING(i, p, n) ModelLight_Facing(e_srclight[6+4*i], e_srclight[7+4*i], e_srclight[8+4*i], p, n, LAMPSOFT)
+	#define LAMP_LIGHT(i, p, n) ModelLight_Lamp(e_srclight[6+4*i], e_srclight[7+4*i], e_srclight[8+4*i], e_srclight[9+4*i], p, n, LAMPSOFT)
+	#define LAMP_COLOUR(i) max(e_srclight[6+4*i].rgb, vec3(0.0))
+	#define LAMP_AMBIENT(n) ModelLight_Ambient(e_srclight[0].rgb, e_srclight[1].rgb, e_srclight[2].rgb, e_srclight[3].rgb, e_srclight[4].rgb, e_srclight[5].rgb, n)
+#endif
+#if defined(SRCLIGHT) || (defined(BUMPCUBE) && defined(BUMP))
+//model_lamps.h begin (P3040: a copy of engine/shaders/vulkan/sys/model_lamps.h, tools/test_model_lamps.py compares them)
+// model_lamps.h: the light of a few lamps and of six-sided ambient light on a model.
+// GLSL text with functions only; the OpenGL and the Vulkan renderer both include it.
+//
+// Written from a description (clean room, 29 Dec 2026).
+//
+// This program is free software; you can redistribute it and/or modify it under the terms of the
+// GNU General Public License as published by the Free Software Foundation; either version 2 of the
+// License, or (at your option) any later version. It comes WITHOUT ANY WARRANTY; see the license.
+//
+// Units: map units, world space, linear light with 1.0 = full white and no upper limit.
+//
+// A lamp is four vec4, made by the caller:
+//   a: rgb colour; w kind: 0 = all directions, 1 = cone, 2 = sun
+//   b: xyz place; w cone power
+//   c: xyz the way the lamp shines, unit length; w cosine of the outer cone edge
+//   d: xyz the distance numbers k0 k1 k2; w 1 / (cosine of inner edge - cosine of outer edge)
+// All 16 numbers 0 means no lamp.
+//
+// Many tests below are written as !(x > 0.0) and not as x <= 0.0: a broken number (NaN) fails
+// every comparison, so this form sends it to the safe answer too.
+
+#ifndef MODEL_LAMPS_H
+#define MODEL_LAMPS_H
+
+// Unit vector along v, or 0 0 0 if v has no length.
+// The largest part is divided out first, because the square of a long distance does not fit into
+// the small floats that some phones use in pixel shaders.
+vec3 ModelLight_Direction (vec3 v)
+{
+	float big = max(max(abs(v.x), abs(v.y)), abs(v.z));
+
+	if (!(big > 1.0e-30))
+		return vec3(0.0);
+	v /= big;
+	return v / length(v);
+}
+
+// One colour from linear light to its display value.
+float ModelLight_DisplayOne (float l)
+{
+	if (!(l > 0.0))
+		return 0.0;
+	if (l <= 0.0031308)
+		return 12.92 * l;
+	return 1.055 * pow(l, 1.0 / 2.4) - 0.055;
+}
+
+// Ambient light from six sides. The squares of a unit normal add up to 1, so the result is a true
+// blend of the three sides the normal looks at and never brighter than the brightest of them.
+vec3 ModelLight_Ambient (vec3 px, vec3 nx, vec3 py, vec3 ny, vec3 pz, vec3 nz, vec3 n)
+{
+	vec3 part = n * n;
+	vec3 light = part.x * ((n.x >= 0.0) ? px : nx);
+
+	light += part.y * ((n.y >= 0.0) ? py : ny);
+	light += part.z * ((n.z >= 0.0) ? pz : nz);
+	return max(light, vec3(0.0));
+}
+
+// How much of the lamp arrives at p, without the facing of the surface.
+// Meant for the corners of the triangles, also when the model has a normal map.
+float ModelLight_Reach (vec4 a, vec4 b, vec4 c, vec4 d, vec3 p)
+{
+	vec3 way = p - b.xyz;
+	float dist;
+	float sum;
+	float base;
+	float x;
+
+	// The sun comes first: it has no place, so its distance numbers must not be able to switch it off.
+	if (a.w > 1.5)
+		return 1.0;
+
+	// Nested form of k0 + k1 * D + k2 * D * D. It never squares D alone, so a far lamp with k2 = 0
+	// does not run out of the number range.
+	dist = length(way);
+	sum = d.x + dist * (d.y + dist * d.z);
+
+	// This is also where an empty lamp (all numbers 0) ends.
+	if (!(sum > 0.0))
+		return 0.0;
+
+	// Very close to a lamp with k0 = 0 the sum can be so small that 1 / sum is no longer a number.
+	base = 1.0 / max(sum, 1.0e-20);
+
+	if (a.w < 0.5)
+		return base;
+
+	x = (dot(c.xyz, ModelLight_Direction(way)) - c.w) * d.w;
+	if (!(x > 0.0))
+		return 0.0;
+	x = min(x, 1.0);
+
+	// x is above 0 here, so the power is always defined.
+	return base * min(pow(x, max(b.w, 0.0)), 1.0);
+}
+
+// How the surface looks at the lamp.
+// Meant for the corners without a normal map and for every pixel with one.
+float ModelLight_Facing (vec4 a, vec4 b, vec4 c, vec3 p, vec3 n, bool soft)
+{
+	vec3 t;
+	float x;
+
+	if (a.w > 1.5)
+		t = -c.xyz;
+	else
+		t = ModelLight_Direction(b.xyz - p);
+
+	// t is either a unit vector or nothing. Without a direction the soft curve would still give a
+	// quarter of the light, so this case has to leave early.
+	if (dot(t, t) < 0.5)
+		return 0.0;
+
+	x = dot(n, t);
+	if (soft)
+		x = x * 0.5 + 0.5;
+
+	// Cut before squaring: a value below 0 would come back as light on the far side.
+	if (!(x > 0.0))
+		return 0.0;
+	x = min(x, 1.0);
+	return soft ? x * x : x;
+}
+
+// The whole light of one lamp, for models without a normal map. The caller adds up all lamps and
+// the ambient light and blends the sum over the triangle.
+vec3 ModelLight_Lamp (vec4 a, vec4 b, vec4 c, vec4 d, vec3 p, vec3 n, bool soft)
+{
+	// The upper end is far above any real lamp. It only makes sure that the colour times the largest
+	// possible reach, added up over four lamps, still fits into a float.
+	vec3 colour = clamp(a.rgb, 0.0, 1.0e15);
+
+	return colour * (ModelLight_Reach(a, b, c, d, p) * ModelLight_Facing(a, b, c, p, n, soft));
+}
+
+// Linear light to display values, sRGB standard curve. Light above 1 stays on the curve, so the
+// caller decides what to do with it.
+vec3 ModelLight_Display (vec3 l)
+{
+	return vec3(ModelLight_DisplayOne(l.r), ModelLight_DisplayOne(l.g), ModelLight_DisplayOne(l.b));
+}
+
+#endif // MODEL_LAMPS_H
+//model_lamps.h end
 #endif
 
 /* CUBEMAPS ONLY */
@@ -274,7 +390,7 @@ uniform float cvar_hl2_envmap_unbuilt, cvar_hl2_cubemaps_unbuilt;	//FTESurf Patc
 #ifdef VERTEX_SHADER
 	#include "sys/skeletal.h"
 
-#ifndef BUMP
+#if !defined(BUMP) || defined(SRCLIGHT)
 	//Unbumped imports may omit a usable UV tangent. Live sun and reflections
 	//still need an orthogonal frame; never normalize its zero binormal.
 	//n is the unit geometric normal. Keep every usable authored frame intact.
@@ -336,6 +452,11 @@ uniform float cvar_hl2_envmap_unbuilt, cvar_hl2_cubemaps_unbuilt;	//FTESurf Patc
 	#endif
 	#ifndef BUMP
 		VMT_UnbumpedFrame(n, s, t);
+	#elif defined(SRCLIGHT)
+		//FTESurf Patch 3040: the lamps light a bumped model by its normal map, so a corner without a tangent needs a
+		//frame too. Repaired here because a driver may drop a test for an invalid normal in the pixel shader.
+		if (e_srclight[0].w > 0.5)
+			VMT_UnbumpedFrame(n, s, t);
 	#endif
 		s = normalize(s);
 		t = normalize(t);
@@ -409,15 +530,11 @@ uniform float cvar_hl2_envmap_unbuilt, cvar_hl2_cubemaps_unbuilt;	//FTESurf Patc
 		{	//FTESurf Patch 1919
 			vec3 sw = (m_model * vec4(w, 1.0)).xyz;
 		#ifdef BUMP
-			src_w = sw;
-			src_atten = vec4(SRC_ATTEN(0, sw), SRC_ATTEN(1, sw), SRC_ATTEN(2, sw), SRC_ATTEN(3, sw));
+			lampplace = sw;
+			lampreach = vec4(LAMP_REACH(0, sw), LAMP_REACH(1, sw), LAMP_REACH(2, sw), LAMP_REACH(3, sw));
 		#else
 			vec3 sn = normalize((m_model * vec4(n, 0.0)).xyz);
-			src_lin = SrcAmbient(sn) +
-				e_srclight[6].rgb * (SrcDiffuse(sn, SRC_TOL(0, sw)) * SRC_ATTEN(0, sw)) +
-				e_srclight[10].rgb * (SrcDiffuse(sn, SRC_TOL(1, sw)) * SRC_ATTEN(1, sw)) +
-				e_srclight[14].rgb * (SrcDiffuse(sn, SRC_TOL(2, sw)) * SRC_ATTEN(2, sw)) +
-				e_srclight[18].rgb * (SrcDiffuse(sn, SRC_TOL(3, sw)) * SRC_ATTEN(3, sw));
+			lamplight = LAMP_AMBIENT(sn) + LAMP_LIGHT(0, sw, sn) + LAMP_LIGHT(1, sw, sn) + LAMP_LIGHT(2, sw, sn) + LAMP_LIGHT(3, sw, sn);
 		#endif
 		}
 	#endif
@@ -635,7 +752,7 @@ uniform float cvar_hl2_envmap_unbuilt, cvar_hl2_cubemaps_unbuilt;	//FTESurf Patc
 
 	//FTESurf Patch 268 C: per-pixel relief, as a ratio over the lighting the prop already has.
 	//Source lights a bumped VertexLitGeneric per pixel, from the leaf's six-face ambient cube
-	//and the BUMPED world-space normal (common_vertexlitgeneric_dx9.h).  FTE lights it per
+	//and the BUMPED world-space normal.  FTE lights it per
 	//vertex, and where the prop has VRAD's .vhv bake that vertex light carries the level and
 	//the shadowing a cube cannot -- so keep it, and multiply in only what the bump changes,
 	//    cube(n_bumped) / cube(n_vertex)
@@ -657,13 +774,13 @@ uniform float cvar_hl2_envmap_unbuilt, cvar_hl2_cubemaps_unbuilt;	//FTESurf Patc
 			vec3 stn = vec3(normal_f.x, -normal_f.y, normal_f.z);	//as Source reads it (Patch 1763's sunn)
 			#endif
 			vec3 snw = normalize((m_model * vec4(stn.x * invsurface[0] + stn.y * invsurface[1] + stn.z * invsurface[2], 0.0)).xyz);
-			lightrgb = SrcEncode(SrcAmbient(snw) +
-				e_srclight[6].rgb * (src_atten.x * SrcDiffuse(snw, SRC_TOL(0, src_w))) +
-				e_srclight[10].rgb * (src_atten.y * SrcDiffuse(snw, SRC_TOL(1, src_w))) +
-				e_srclight[14].rgb * (src_atten.z * SrcDiffuse(snw, SRC_TOL(2, src_w))) +
-				e_srclight[18].rgb * (src_atten.w * SrcDiffuse(snw, SRC_TOL(3, src_w))));
+			lightrgb = ModelLight_Display(LAMP_AMBIENT(snw) +
+				LAMP_COLOUR(0) * (lampreach.x * LAMP_FACING(0, lampplace, snw)) +
+				LAMP_COLOUR(1) * (lampreach.y * LAMP_FACING(1, lampplace, snw)) +
+				LAMP_COLOUR(2) * (lampreach.z * LAMP_FACING(2, lampplace, snw)) +
+				LAMP_COLOUR(3) * (lampreach.w * LAMP_FACING(3, lampplace, snw)));
 		#else
-			lightrgb = SrcEncode(src_lin);
+			lightrgb = ModelLight_Display(lamplight);
 		#endif
 		}
 		bool srcsun = !srcon || e_srclight[1].w > 0.5;	//the live cascade sun adds on: the state left it out
@@ -698,14 +815,8 @@ uniform float cvar_hl2_envmap_unbuilt, cvar_hl2_cubemaps_unbuilt;	//FTESurf Patc
 		vec3 nb = normalize(normal_f.x * invsurface[0] + normal_f.y * invsurface[1] + normal_f.z * invsurface[2]);
 		nb = normalize((m_model * vec4(nb, 0.0)).xyz);
 		vec3 ng = normalize((m_model * vec4(normalize(norm), 0.0)).xyz);
-		vec3 nb2 = nb * nb;
-		vec3 ng2 = ng * ng;
-		vec3 cb = nb2.x * ((nb.x < 0.0) ? e_light_ambientcube[1] : e_light_ambientcube[0]) +
-		          nb2.y * ((nb.y < 0.0) ? e_light_ambientcube[3] : e_light_ambientcube[2]) +
-		          nb2.z * ((nb.z < 0.0) ? e_light_ambientcube[5] : e_light_ambientcube[4]);
-		vec3 cg = ng2.x * ((ng.x < 0.0) ? e_light_ambientcube[1] : e_light_ambientcube[0]) +
-		          ng2.y * ((ng.y < 0.0) ? e_light_ambientcube[3] : e_light_ambientcube[2]) +
-		          ng2.z * ((ng.z < 0.0) ? e_light_ambientcube[5] : e_light_ambientcube[4]);
+		#define CUBE_AMBIENT(n) ModelLight_Ambient(e_light_ambientcube[0], e_light_ambientcube[1], e_light_ambientcube[2], e_light_ambientcube[3], e_light_ambientcube[4], e_light_ambientcube[5], n)
+		vec3 cb = CUBE_AMBIENT(nb), cg = CUBE_AMBIENT(ng);
 		lightrgb *= clamp(pow((cb + vec3(CUBEEPS)) / (cg + vec3(CUBEEPS)), vec3(1.0/2.2)), 0.0, 4.0);
 		}
 	#endif

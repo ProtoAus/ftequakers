@@ -13,9 +13,10 @@ assert load.index('if (!prv->brushlightopaque[') < load.index('l->type == BIH_BR
 assert 'prv->numlightwalls < VBSP_LIGHTWALL_MAX' in load
 assert load.index('VBSP_LightWallBox(') < load.index('VBSP_LightBoxAdd(prv->lightindex, &box);')
 assert 'if (prv->lightindex && !prv->numlightwalls)' in load and 'prv->lightindex = NULL;' in load
-assert 'rays >= 8 && wl->type != VWL_SURFACE && VBSP_LightWallBlocked(&walls, point, wl->origin, prv->lightwalls, prv->numlightwalls, prv->lightindex, i)' in ' '.join(source.split())
-assert 'VBSP_WorldLightTrace(model, point, wl, rays >= 8 && wl->type != VWL_SURFACE ? prv->lightindex : NULL)' in source
-trace = source[source.index('static qboolean VBSP_WorldLightTrace('):source.index('static qboolean VBSP_WorldLightVisible(')]
+assert 'rays >= 8 && wl->lamp.kind != MODELLAMP_SURFACE && VBSP_LightWallBlocked(&walls, point, wl->lamp.position, prv->lightwalls, prv->numlightwalls, prv->lightindex, i)' in ' '.join(source.split())
+assert 'VBSP_WorldLightTrace(model, point, wl, rays >= 8 && wl->lamp.kind != MODELLAMP_SURFACE ? prv->lightindex : NULL)' in source
+trace = source[source.index('static qboolean VBSP_WorldLightTrace('):]	# the prototype of VBSP_WorldLightVisible stands before it
+trace = trace[:trace.index('static qboolean VBSP_WorldLightVisible(')]
 assert trace.index('funcs.NativeTrace(') < trace.index('VBSP_LightBoxLearn(learn, wl - prv->worldlights, point, end, tr.plane.normal, tr.plane.dist);')
 assert '!report && visbits && prv->numlightwalls && hl2_lt_occlusion && hl2_lt_occlusion->ival' in source
 

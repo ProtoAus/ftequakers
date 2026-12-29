@@ -527,7 +527,7 @@ FTESurf Patch 259.  WHERE EACH OF VRAD'S BAKED COLOURS BELONGS.
 
 sp_N.vhv holds one colour per LOD0 VTX STRIP-GROUP vertex, walked
 (bodypart, model, mesh, stripgroup) -- the order this is called in, and the
-same walk vrad's ComputeLighting does.  It is NOT one colour per model vertex,
+same walk the map compiler does.  It is NOT one colour per model vertex,
 and it is NOT in model vertex order: a strip group's vertex list is ordered for
 the post-transform cache, so the k'th colour belongs to whatever
 origMeshVertID the k'th strip-group vertex names.

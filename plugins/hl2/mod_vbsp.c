@@ -51,6 +51,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #include "prop_screen_fade.h"
 #include "com_mesh.h"
 #include "com_bih.h"
+#include "vbsp_model_lamps.h"	//FTESurf Patch 3040: how much light of the map's lamps reaches a model
 #include "LzmaDec.h"	//nettest: Strata Source (BSP v25) + newer Valve maps LZMA-compress individual lumps
 #include <float.h>
 extern qboolean hl2_bodyparts;	//FTESurf Patch 1440 (mod_hl2.c): model_t's bodypart arrays exist
@@ -198,7 +199,7 @@ static cvar_t *hl2_bottommaterial;
 static cvar_t *hl2_missinggrid;	//FTESurf Patch 780
 cvar_t *hl2_missingtint;	//FTESurf Patch 1191; Patch 1548: mat_vmt.c reads it too
 cvar_t *hl2_missingpattern, *hl2_missingpattern_size;	//FTESurf Patch 1824, mat_vmt.c reads the first
-static cvar_t *hl2_lt_blend, *hl2_lt_illumpos;	//FTESurf Patch 780, read by VBSP_LeafAmbientCube / VBSP_PropSamplePoint
+static cvar_t *hl2_lt_blend, *hl2_lt_illumpos;	//FTESurf Patch 780, read by VBSP_LeafAmbient / VBSP_PropSamplePoint
 cvar_t *hl2_skinfallback;		//FTESurf Patch 234: read by Mod_LoadHL2Model in mod_hl2.c, registered here with the rest
 extern cvar_t *hl2_dither_alpha, *hl2_bumpmap, *hl2_envmap;	//FTESurf Build 13, all owned by mat_vmt.c
 extern cvar_t *hl2_envcubemap, *hl2_envmap_source;	//FTESurf Patch 268 B, likewise
@@ -628,25 +629,19 @@ typedef struct vbspinfo_s
 
 	struct mleaflight_s
 	{
-		struct leaflightpoint_s
-		{
-			vec3_t rgb[6];
-			qbyte x, y, z;
-		} *point;
+		struct modelambient *point;	//FTESurf Patch 3040: the stored samples of the leaf
 		int count;
 	} *leaflight;
 
 	/*
-	FTESurf Patch 302 -- THE HALF OF SOURCE'S LIGHT CACHE WE NEVER IMPLEMENTED.
+	FTESurf Patch 302 -- the map's own lamps, for models.
 
-	The leaf ambient cube above is BOUNCE ONLY.  VRAD puts a light into it only
-	when the light carries DWL_FLAGS_INAMBIENTCUBE, which IsLeafAmbientSurfaceLight
-	(utils/vrad/leaf_ambient_lighting.cpp:183-198) grants only to dim, unstyled
-	emit_surface lights -- on surf_tensor2 that is 0 of 603.  Source makes up the
-	difference at runtime: a static prop with no .vhv bake is lit by the light
-	cache, which is the ambient cube PLUS the direct contribution of every nearby
-	worldlight.  We had only the first half, so every .vhv-less prop on every map
-	drew at roughly a fifth of its Source brightness.
+	The stored ambient light above is almost only light that has bounced: the map
+	compiler puts a lamp into it only when the lamp is a dim glowing face without a
+	switch, and marks it (VBSP_LAMP_INAMBIENT).  On surf_tensor2 that is 0 of 603.
+	A model without a bake of its own therefore needs the lamps on top.  We had only
+	the ambient half, so every .vhv-less prop on every map drew at roughly a fifth
+	of its Source brightness.
 
 	Measured, on the prop in Lex's surf_tensor2 save012 screenshot pair
 	(models/props/surf/tensor2/stage2_detail02.mdl): the block renders at 0.40x
@@ -656,37 +651,24 @@ typedef struct vbspinfo_s
 
 	Kept per map, filtered at load to the set that can contribute statically.
 	*/
-	struct vworldlight_s
+	struct vbsp_maplamp_s
 	{
-		vec3_t	origin;
-		vec3_t	intensity;
-		vec3_t	normal;			//emitting surface's normal, or the spot axis
-		int		cluster;
-		int		type;			//emittype_t, already filtered to 0/1/2
-		float	stopdot;		//start of a spotlight's penumbra
-		float	stopdot2;		//end of it
-		float	exponent;
-		float	radius;			//hard cutoff, 0 = none
-		float	constant_attn, linear_attn, quadratic_attn;
+		struct modellamp lamp;		//a face, point or cone lamp, nothing else
+		int		cluster;			//where it is, for the PVS test
 	} *worldlights;
 	size_t		numworldlights;
 	//FTESurf Patch 2162: Strata light_rt with no direct light and dynamic specular only (worldlights v2, mode bits in
 	//kind), kept apart from worldlights[]: Strata draws them unshadowed, so no PVS or occlusion test applies.  Baked as a
 	//broad fill (VBSP_StrataFill*) instead of drawn as realtime passes.
-	struct vstratafill_s
-	{
-		vec3_t	origin, intensity, normal;
-		float	stopdot, stopdot2, constant_attn, linear_attn, quadratic_attn;
-		qboolean spot;
-	} *strfill;
+	struct modellamp *strfill;		//point and cone lamps, their colour times hl2_lt_strata_fill
 	size_t		numstrfill;
 	qboolean	strbake;	//FTESurf Patch 2171: baked here, as the renderer does not sum them per pixel (r_strata_inpass)
 	qboolean	strinpass;	//the renderer sums them per pixel
 	qboolean	strblack;	//the map's own lightmap is entirely black (VBSP_StrataFillLightmap): the ambient applies
-	//FTESurf Patch 1722: the map's emit_skylight, kept out of worldlights[]: it reaches a point only by a trace that
-	//ends on sky (VBSP_SunVisible), Source's light-cache rule for it
+	//FTESurf Patch 1722: the map's sun, kept out of worldlights[]: it reaches a point only by a trace that
+	//ends on sky (VBSP_SunVisible)
 	qboolean	sun_have;
-	vec3_t		sun_normal, sun_intensity;
+	struct modellamp sun;			//its colour and the way it shines
 	//Suppressed for exactly one population: props whose .vhv bake already
 	//contains VRAD's direct light.  Set around the HL2_CalcModelLighting call in
 	//the prop loop, never anywhere else.  See the essay there.
@@ -3999,7 +3981,7 @@ static qboolean VBSP_LoadLeafs (model_t *mod, qbyte *mod_base, vlump_t *l, int v
 	int			count;
 	qboolean	wide = (l->version >= 2);	//LUMP_LEAFS_VERSION 2 = Strata widened struct
 	size_t		insize;
-	struct leaflightpoint_s *lightpoint = NULL;
+	struct modelambient *lightpoint = NULL;
 	int			clusterbound;					//FTESurf Patch 277(b): exclusive upper bound on a leaf's cluster, see below
 	int			badclusters = 0, badleaf = 0, badvalue = 0;
 
@@ -4122,9 +4104,9 @@ static qboolean VBSP_LoadLeafs (model_t *mod, qbyte *mod_base, vlump_t *l, int v
 				for (j = 0; j < 6; j++)
 				{
 					float e = pow(2, in->light[j].e);
-					lightpoint->rgb[j][0] = e * in->light[j].rgb[0];
-					lightpoint->rgb[j][1] = e * in->light[j].rgb[1];
-					lightpoint->rgb[j][2] = e * in->light[j].rgb[2];
+					lightpoint->sides[j][0] = e * in->light[j].rgb[0];
+					lightpoint->sides[j][1] = e * in->light[j].rgb[1];
+					lightpoint->sides[j][2] = e * in->light[j].rgb[2];
 				}
 				prv->leaflight[i].count = 1;
 				prv->leaflight[i].point = lightpoint++;
@@ -5698,7 +5680,7 @@ static void QDECL VBSP_SunPageJob(void *ctx, int worker, int idx)
 				k = 255 / (sv[i] * q);	//what comes out must fit back in the page's byte
 			for (c = 0; c < 3; c++)
 			{
-				d[c] = prv->sun_intensity[c] * sv[i] * (1.0f/255) * q;
+				d[c] = prv->sun.colour[c] * sv[i] * (1.0f/255) * q;
 				if (d[c] * k > cur[c])
 					k = cur[c] / d[c];	//never more than the luxel holds, in the sun's own hue
 			}
@@ -5717,7 +5699,7 @@ static void VBSP_SunPageToIndirect(model_t *mod, const vbsp_luxeltable_t *table)
 	size_t		si, faces;
 	if (!mod->sunvisdata)
 		return;
-	if (!prv->sun_have || prv->sun_intensity[0] + prv->sun_intensity[1] + prv->sun_intensity[2] <= 0)
+	if (!prv->sun_have || prv->sun.colour[0] + prv->sun.colour[1] + prv->sun.colour[2] <= 0)
 	{
 		mod->sunvisdata = NULL;	//no sun to put back: the bake as it is
 		return;
@@ -11168,19 +11150,15 @@ static void VBSP_BuildBIHMain(void *ctx, void *unusedp, size_t unuseda, size_t u
 }
 
 /*
-FTESurf Patch 780: the leaf's ambient cube at a point, as Source rebuilds it -- an
-inverse-square-distance average of every sample in the leaf, 1/(d^2+1) in world units.
-VRAD stores only what that blend cannot predict: CompressAmbientSampleList drops each
-sample the others reproduce within 3 gamma steps (utils/vrad/leaf_ambient_lighting.cpp,
-Mod_LeafAmbientColorAtPos, the engine's name for the same sum), so the nearest sample
-alone is a value VRAD never meant to stand for its neighbourhood.  hl2_lt_blend 0 is
-the nearest sample, exactly as before.
+FTESurf Patch 780: the leaf's stored ambient light at a point, from all samples of the
+leaf (vbsp_model_lamps.h, Patch 3040).  The map compiler leaves out every sample that the
+others give anyway, so the nearest sample alone does not stand for its surroundings.
+hl2_lt_blend 0 is the nearest sample, exactly as before.
 */
-static void VBSP_LeafAmbientCube(const mleaf_t *leaf, const struct mleaflight_s *leaflight, const vec3_t point, vec3_t out[6])
+static void VBSP_LeafAmbient(const mleaf_t *leaf, const struct mleaflight_s *leaflight, const vec3_t point, vec3_t out[6])
 {
-	const struct leaflightpoint_s *lp, *best;
+	const struct modelambient *lp, *best;
 	size_t i, j;
-	float total = 0;
 
 	memset(out, 0, sizeof(vec3_t)*6);
 	if (!leaflight->count)
@@ -11194,9 +11172,8 @@ static void VBSP_LeafAmbientCube(const mleaf_t *leaf, const struct mleaflight_s 
 		for (i = 0, best = lp = leaflight->point; i < (size_t)leaflight->count; i++, lp++)
 		{
 			int m[3];
-			m[0] = xyz[0] - lp->x;
-			m[1] = xyz[1] - lp->y;
-			m[2] = xyz[2] - lp->z;
+			for (j = 0; j < 3; j++)
+				m[j] = xyz[j] - lp->place[j];
 			d = DotProduct(m,m);
 			if (bd > d)
 			{
@@ -11205,24 +11182,10 @@ static void VBSP_LeafAmbientCube(const mleaf_t *leaf, const struct mleaflight_s 
 			}
 		}
 		for (j = 0; j < 6; j++)
-			VectorCopy(best->rgb[j], out[j]);
+			VectorCopy(best->sides[j], out[j]);
 		return;
 	}
-	for (i = 0, lp = leaflight->point; i < (size_t)leaflight->count; i++, lp++)
-	{
-		vec3_t pos;
-		float f;
-		pos[0] = leaf->minmaxs[0] + (leaf->minmaxs[3]-leaf->minmaxs[0]) * lp->x * (1.0f/255);
-		pos[1] = leaf->minmaxs[1] + (leaf->minmaxs[4]-leaf->minmaxs[1]) * lp->y * (1.0f/255);
-		pos[2] = leaf->minmaxs[2] + (leaf->minmaxs[5]-leaf->minmaxs[2]) * lp->z * (1.0f/255);
-		VectorSubtract(pos, point, pos);
-		f = 1.0f / (DotProduct(pos, pos) + 1.0f);
-		total += f;
-		for (j = 0; j < 6; j++)
-			VectorMA(out[j], f, lp->rgb[j], out[j]);
-	}
-	for (j = 0; j < 6; j++)
-		VectorScale(out[j], 1.0f/total, out[j]);
+	ModelLamp_BlendAmbient(leaf->minmaxs, leaf->minmaxs+3, leaflight->point, leaflight->count, point, out);
 }
 
 /*
@@ -12863,8 +12826,7 @@ struct vbsp_propseen_s
 	vec3_t point;
 	unsigned int count, *light;	//indices into prv->worldlights, ascending
 };
-static float VBSP_WorldLightRatio(const struct vworldlight_s *wl, const vec3_t point, vec3_t dir);
-static qboolean VBSP_WorldLightVisible(model_t *mod, const vec3_t point, const struct vworldlight_s *wl);
+static qboolean VBSP_WorldLightVisible(model_t *mod, const vec3_t point, const struct vbsp_maplamp_s *wl);
 typedef struct
 {
 	model_t *mod;
@@ -12911,12 +12873,12 @@ static void QDECL VBSP_PropTraceJob(void *arg, int worker, int idx)
 	vis = t->pvs[worker].buffer;
 	for (i = 0; i < prv->numworldlights; i++)
 	{	//the loop of VBSP_AddWorldLightCube
-		const struct vworldlight_s *wl = &prv->worldlights[i];
+		const struct vbsp_maplamp_s *wl = &prv->worldlights[i];
 		vec3_t dir;
 		int c = wl->cluster;
 		if (c >= mod->numclusters || !(vis[c>>3] & (1<<(c&7))))
 			continue;
-		if (VBSP_WorldLightRatio(wl, seen->point, dir) <= 0)
+		if (ModelLamp_Share(&wl->lamp, seen->point, dir) <= 0)
 			continue;
 		if (VBSP_WorldLightVisible(mod, seen->point, wl))
 			t->list[worker][n++] = i;
@@ -14087,7 +14049,7 @@ static void VBSP_LoadLeafLight (model_t *mod, qbyte *mod_base, vlump_t *hdridx, 
 {
 	vbspinfo_t	*prv = (vbspinfo_t*)mod->meshinfo;
 	vlump_t *lump_idx, *lump_vals;
-	struct leaflightpoint_s *point;
+	struct modelambient *point;
 	size_t i, j;
 	unsigned short *in;
 	qbyte *inpoint;
@@ -14152,13 +14114,12 @@ static void VBSP_LoadLeafLight (model_t *mod, qbyte *mod_base, vlump_t *hdridx, 
 		for (j = 0; j < 6; j++, inpoint+=4)
 		{
 			float e = pow(2, (signed char)inpoint[3]);
-			point[i].rgb[j][0] = e * inpoint[0];
-			point[i].rgb[j][1] = e * inpoint[1];
-			point[i].rgb[j][2] = e * inpoint[2];
+			point[i].sides[j][0] = e * inpoint[0];
+			point[i].sides[j][1] = e * inpoint[1];
+			point[i].sides[j][2] = e * inpoint[2];
 		}
-		point[i].x = *inpoint++;
-		point[i].y = *inpoint++;
-		point[i].z = *inpoint++;
+		for (j = 0; j < 3; j++)
+			point[i].place[j] = *inpoint++;
 		inpoint++;
 	}
 
@@ -14168,7 +14129,7 @@ static void VBSP_LoadLeafLight (model_t *mod, qbyte *mod_base, vlump_t *hdridx, 
 	{
 		size_t n = lump_vals->filelen/(7*4), k, nz = 0;
 		for (k = 0; k < n; k++)
-			if (point[k].rgb[0][0] + point[k].rgb[0][1] + point[k].rgb[0][2] > 0.0001)
+			if (point[k].sides[0][0] + point[k].sides[0][1] + point[k].sides[0][2] > 0.0001)
 				nz++;
 		Con_DPrintf("%s: leaf ambient %s, %u points, %u non-zero%s\n",
 			mod->name, (lump_vals == hdrvals) ? "HDR" : "LDR",
@@ -14178,7 +14139,7 @@ static void VBSP_LoadLeafLight (model_t *mod, qbyte *mod_base, vlump_t *hdridx, 
 
 	/*
 	FTESurf Patch 780: firstAmbientSample is an unsigned short and VRAD assigns it the
-	running sample count (leaf_ambient_lighting.cpp:672), so past 65535 samples it
+	running sample count, so past 65535 samples it
 	wraps and every later leaf reads another leaf's cubes.  VRAD appends in leaf
 	order, so the true start is the running total of the counts; a stored value that
 	agrees with it mod 65536 is that total.  Only on a lump that can wrap (over 65536
@@ -14240,37 +14201,33 @@ static void VBSP_LoadLeafLight (model_t *mod, qbyte *mod_base, vlump_t *hdridx, 
 FTESurf Patch 302 -- LUMP_WORLDLIGHTS, and why the leaf ambient cube was never
 going to be enough on its own.
 
-VRAD writes the lights it used into LUMP_WORLDLIGHTS (15, LDR) and
-LUMP_WORLDLIGHTS_HDR (54).  Source's light cache lights a static prop that has
-no .vhv bake from the ambient cube PLUS these; we had only the cube, which
-VRAD fills with bounce alone -- IsLeafAmbientSurfaceLight
-(utils/vrad/leaf_ambient_lighting.cpp:183-198) admits a light to the cube only
-if it is an unstyled emit_surface dim enough to pass a 1/512^2 test, and on
-surf_tensor2 that is 0 of 603 lights.  The other 603 simply never reached any
-model.
+The map compiler writes the lamps it used into lump 15 (LDR) and lump 54 (HDR).
+A static prop without a .vhv bake needs them on top of the stored ambient light,
+which holds almost only bounced light: a lamp gets into it only when it is a dim
+glowing face without a switch, and on surf_tensor2 that is 0 of 603 lamps.  The
+other 603 simply never reached any model.
 
 WHAT IS KEPT, and each exclusion is a decision, not an oversight:
 
-  emit_surface/point/spotlight  KEPT.  These have real distance falloff, so a
-    light in another room contributes almost nothing even before the PVS test.
+  glowing faces, point lamps, cone lamps  KEPT.  These get weaker with distance,
+    so a lamp in another room contributes almost nothing even before the PVS test.
 
-  emit_skylight/emit_skyambient  DROPPED.  Both return 1.0 from
-    Engine_WorldLightDistanceFalloff -- no falloff at ANY distance -- so they
-    apply everywhere unless you can answer "does this point see sky".  Source
-    answers it with a trace that must end on a SURF_SKY face.  We have no such
-    trace yet, and the map's own LEAF_FLAGS_SKY cannot stand in for one: it
-    means "3D sky is somewhere in this leaf's PVS" (bspfile.h:741) and is set
-    on 52.8% of surf_tensor2's leaves including the sealed concrete room the
-    prop in the bug report stands in.  Measured, these two are 0.054 0.112
-    0.263 against 0.029 0.042 0.054 for every local light combined -- roughly
-    3x everything else, and blue.  Applying them wrongly indoors would be a
-    worse bug than the one being fixed.  See hl2_lt_worldlight's description.
+  the sun and the light of the sky  DROPPED here.  Neither gets weaker with
+    distance, so they apply everywhere unless you can answer "does this point see
+    sky".  The map's own "sky" bit of a leaf cannot stand in for that answer: it
+    means "3D sky is somewhere in this leaf's PVS" and is set on 52.8% of
+    surf_tensor2's leaves including the sealed concrete room the prop in the bug
+    report stands in.  Measured, these two are 0.054 0.112 0.263 against 0.029
+    0.042 0.054 for every local light combined -- roughly 3x everything else, and
+    blue.  Applying them wrongly indoors would be a worse bug than the one being
+    fixed.  See hl2_lt_worldlight's description.  (Patch 1722 added the sun, with
+    a trace: VBSP_SunVisible.)
 
   style != 0  DROPPED.  A switchable or animated light's contribution is a
     function of the lightstyle, and this term is solved once per prop.
 
-  DWL_FLAGS_INAMBIENTCUBE  DROPPED.  VRAD already put that light in the cube
-    we are adding to; counting it again would double it.
+  VBSP_LAMP_INAMBIENT  DROPPED.  The map compiler already put that lamp into the
+    ambient light we are adding to; counting it again would double it.
 
   cluster < 0  DROPPED.  A light with no cluster cannot be PVS-tested, and
     pvs[-1] reads the byte before the buffer (see :6702).
@@ -14279,10 +14236,7 @@ THE LUMP VERSION -- and FTESurf Patch 308, which is where the 100-byte variant
 stopped being a guess.
 
 Patch 302 refused lump version 1 (a 100-byte stride, measured on surf_fantasy)
-because the extra 12 bytes are undocumented: public/bspfile.h caps at
-BSPVERSION 20 and worldlights is absent from its versioned-lumps enum, and
-Momentum's own client rejects such a lump outright
-(game/client/momentum/worldlight.cpp:161).  Refusing beat guessing.  It also
+because the extra 12 bytes are undocumented.  Refusing beat guessing.  It also
 claimed the refusal "costs nothing today, because v21 maps ship full .vhv
 bakes and take the baked path".  THAT PART WAS WRONG, and it is the reason
 this is a patch rather than a cleanup: the bake path suppresses this term for
@@ -14326,19 +14280,11 @@ failing.  That is 39,641 independent chances to disagree.
 
 hl2_lt_wl21 0 restores the refusal exactly, for a map where this is suspected.
 */
-#define DWL_FLAGS_INAMBIENTCUBE	0x0001	//public/bspfile.h:910-911
-enum
-{	//public/bspfile.h:899-907
-	VWL_SURFACE = 0,
-	VWL_POINT = 1,
-	VWL_SPOTLIGHT = 2,
-	VWL_SKYLIGHT = 3,
-	VWL_QUAKELIGHT = 4,
-	VWL_SKYAMBIENT = 5
-};
+#define VBSP_LAMP_INAMBIENT	0x0001	//lightbits: the map compiler already put this lamp into the stored ambient light
+//The record's kinds 0 to 3 are enum modellampkind's; the higher ones (5 is the light of the sky) are not lamps for a model.
 typedef struct
-{	//public/bspfile.h:914-935.  All members are 4 bytes, so this is 88 with no
-	//padding on any target we build for; the static assert below says so.
+{	//All members are 4 bytes, so this is 88 with no padding on any target we
+	//build for; the size test in VBSP_LoadWorldLights says so.
 	float	position[3];
 	float	colour[3];
 	float	facing[3];
@@ -14406,15 +14352,8 @@ static void VBSP_WorldLight21 (const vlightrec21_t *in, vlightrec_t *out)
 	out->surf_texref	= in->surf_texref;
 	out->attached_ent	= in->attached_ent;
 }
-//Source's cube face order, +x -x +y -y +z -z -- utils/vrad/leaf_ambient_lighting.cpp:20-28.
-static const vec3_t vbsp_boxdirections[6] =
-{
-	{ 1, 0, 0}, {-1, 0, 0},
-	{ 0, 1, 0}, { 0,-1, 0},
-	{ 0, 0, 1}, { 0, 0,-1}
-};
-/*FTESurf Patch 2162.  Strata's worldlights v2 is v1's 100-byte record with the light's modes packed above the emit type:
-  kind = emit | specular<<8 | direct<<16 | indirect<<24 (momentum.fgd BaseClusteredLight: specular 0 none 2 dynamic,
+/*FTESurf Patch 2162.  Strata's worldlights v2 is v1's 100-byte record with the light's modes packed above the lamp's kind:
+  kind = lamp | specular<<8 | direct<<16 | indirect<<24 (momentum.fgd BaseClusteredLight: specular 0 none 2 dynamic,
   direct 0 none 1 static 2 dynamic, indirect 0 none 1 static).  NaissanceE's 722 lamps are 0x01020201; its 187 huge
   lights (50% falloff 30000 units) are 0x201, specular only.  Those are kept here as the fill.*/
 static void VBSP_LoadStrataFill(model_t *mod, qbyte *mod_base, vlump_t *l)
@@ -14433,27 +14372,31 @@ static void VBSP_LoadStrataFill(model_t *mod, qbyte *mod_base, vlump_t *l)
 	for (i = 0; prv->strfill && i < n; i++)
 	{
 		vlightrec_t rec;
-		struct vstratafill_s *f;
+		struct modellamp *f;
 		unsigned int type;
-		int j, emit;
+		int j, lampkind;
 		VBSP_WorldLight21((const vlightrec21_t*)(mod_base + l->fileofs + i*100), &rec);
 		type = (unsigned int)LittleLong(rec.kind);
-		emit = type & 0xff;
-		if ((emit != VWL_POINT && emit != VWL_SPOTLIGHT) || ((type >> 8) & 0xff) != 2 || ((type >> 16) & 0xff) != 0)
+		lampkind = type & 0xff;
+		if ((lampkind != MODELLAMP_POINT && lampkind != MODELLAMP_CONE) || ((type >> 8) & 0xff) != 2 || ((type >> 16) & 0xff) != 0)
 			continue;
 		f = &prv->strfill[prv->numstrfill++];
 		for (j = 0; j < 3; j++)
 		{
-			f->origin[j] = LittleFloat(rec.position[j]);
-			f->intensity[j] = LittleFloat(rec.colour[j]) * scale;
-			f->normal[j] = LittleFloat(rec.facing[j]);
+			f->position[j] = LittleFloat(rec.position[j]);
+			f->colour[j] = LittleFloat(rec.colour[j]) * scale;
+			f->facing[j] = LittleFloat(rec.facing[j]);
 		}
-		f->stopdot = LittleFloat(rec.cone_inner);
-		f->stopdot2 = LittleFloat(rec.cone_outer);
-		f->constant_attn = LittleFloat(rec.falloff_const);
-		f->linear_attn = LittleFloat(rec.falloff_linear);
-		f->quadratic_attn = LittleFloat(rec.falloff_square);
-		f->spot = emit == VWL_SPOTLIGHT;
+		f->kind = lampkind;
+		f->cone_inner = LittleFloat(rec.cone_inner);
+		f->cone_outer = LittleFloat(rec.cone_outer);
+		if (f->kind == MODELLAMP_CONE && !(f->cone_inner > f->cone_outer))
+			f->cone_inner = f->cone_outer + 0.0001f;	//the fill has a hard edge there (bhop_naissancee_act1ab has two), not the map lamps' soft one
+		f->cone_power = 1;	//the fill has never read the record's power or its reach
+		f->reach = 0;
+		f->falloff_const = LittleFloat(rec.falloff_const);	//above 0 for every fill light of the installed maps
+		f->falloff_linear = 0;	//the baked fill does not fade with distance: hl2_lt_strata_fill was tuned that way
+		f->falloff_square = 0;
 	}
 	if (prv->numstrfill && prv->strbake)
 		Con_Printf("%s: %u Strata specular-only lights baked as fill (hl2_lt_strata_fill %g)\n", mod->name,
@@ -14464,24 +14407,12 @@ static void VBSP_LoadStrataFill(model_t *mod, qbyte *mod_base, vlump_t *l)
 }
 
 //FTESurf Patch 2162: one fill light's colour at a point, and the unit direction to it; false = none reaches.
-static qboolean VBSP_StrataFillAt(const struct vstratafill_s *f, const vec3_t point, vec3_t colour, vec3_t dir)
+static qboolean VBSP_StrataFillAt(const struct modellamp *f, const vec3_t point, vec3_t colour, vec3_t dir)
 {
-	float d, den, atten;
-	VectorSubtract(f->origin, point, dir);
-	d = VectorNormalize(dir);
-	den = f->constant_attn + f->linear_attn*d + f->quadratic_attn*d*d;
-	if (!(den > 0))
+	float share = ModelLamp_Share(f, point, dir);
+	if (!(share > 0))
 		return false;
-	atten = 1 / den;
-	if (f->spot)
-	{
-		float dot = -DotProduct(dir, f->normal);
-		if (dot <= f->stopdot2)
-			return false;
-		if (dot < f->stopdot && f->stopdot > f->stopdot2)
-			atten *= (dot - f->stopdot2) / (f->stopdot - f->stopdot2);
-	}
-	VectorScale(f->intensity, atten, colour);
+	VectorScale(f->colour, share, colour);
 	return true;
 }
 
@@ -14507,10 +14438,9 @@ static float VBSP_StrataAmbient(const vbspinfo_t *prv)
 	return c ? max(0, c->value) : 0;
 }
 
-//FTESurf Patch 2162: the fill and ambient into a model's ambient cube (Source's six axes, VBSP_CubeAlongDir).
+//FTESurf Patch 2162: the fill and ambient into a model's six sides.
 static void VBSP_StrataFillCube(const vbspinfo_t *prv, const vec3_t point, vec3_t cube[6])
 {
-	static const vec3_t axes[6] = {{1,0,0},{-1,0,0},{0,1,0},{0,-1,0},{0,0,1},{0,0,-1}};
 	size_t i;
 	int k;
 	vec3_t fill[6] = {{0}};
@@ -14518,15 +14448,10 @@ static void VBSP_StrataFillCube(const vbspinfo_t *prv, const vec3_t point, vec3_
 		return;
 	for (i = 0; prv->strbake && i < prv->numstrfill; i++)
 	{
-		vec3_t colour, dir;
-		if (!VBSP_StrataFillAt(&prv->strfill[i], point, colour, dir))
-			continue;
-		for (k = 0; k < 6; k++)
-		{
-			float w = DotProduct(dir, axes[k]);
-			if (w > 0)
-				VectorMA(fill[k], w, colour, fill[k]);
-		}
+		const struct modellamp *f = &prv->strfill[i];
+		vec3_t dir;
+		float share = ModelLamp_Share(f, point, dir);
+		ModelLamp_AddToSides(fill, f->colour, dir, share);
 	}
 	for (k = 0; prv->strbake && k < 6; k++)
 	{
@@ -14740,7 +14665,7 @@ static void VBSP_LoadWorldLights (model_t *mod, qbyte *mod_base, vlump_t *hdr, v
 	{
 		vlightrec_t rec;
 		int type, style, flags, cluster;
-		struct vworldlight_s *out;
+		struct vbsp_maplamp_s *out;
 		int j;
 
 		//FTESurf Patch 308: one parsing loop for both layouts.  The v21 record is
@@ -14756,7 +14681,7 @@ static void VBSP_LoadWorldLights (model_t *mod, qbyte *mod_base, vlump_t *hdr, v
 		flags = LittleLong(rec.lightbits);
 		cluster = LittleLong(rec.viscluster);
 		if (v2)
-		{	//FTESurf Patch 2168: emit | specular<<8 | direct<<16 | indirect<<24.  A static light (direct 1), or one with
+		{	//FTESurf Patch 2168: lamp | specular<<8 | direct<<16 | indirect<<24.  A static light (direct 1), or one with
 			//no modes at all (an older Strata compile: 48,000 of the library's records), is VRAD's light as in version 1.
 			//Direct 2 is drawn in realtime (the light_rt import) and direct 0 with a mode is specular-only (P2162's
 			//fill): adding either to models' light would count it twice or light what Strata does not.
@@ -14767,20 +14692,21 @@ static void VBSP_LoadWorldLights (model_t *mod, qbyte *mod_base, vlump_t *hdr, v
 			type = t & 0xff;
 		}
 
-		if (type == VWL_SKYLIGHT && style == 0 && !(flags & DWL_FLAGS_INAMBIENTCUBE) && !prv->sun_have)
+		if (type == MODELLAMP_SUN && style == 0 && !(flags & VBSP_LAMP_INAMBIENT) && !prv->sun_have)
 		{	//FTESurf Patch 1722
 			prv->sun_have = true;
+			prv->sun.kind = MODELLAMP_SUN;
 			for (j = 0; j < 3; j++)
 			{
-				prv->sun_normal[j]		= LittleFloat(rec.facing[j]);
-				prv->sun_intensity[j]	= LittleFloat(rec.colour[j]);
+				prv->sun.facing[j]	= LittleFloat(rec.facing[j]);
+				prv->sun.colour[j]	= LittleFloat(rec.colour[j]);
 			}
 		}
-		if (type != VWL_SURFACE && type != VWL_POINT && type != VWL_SPOTLIGHT)
+		if (type != MODELLAMP_SURFACE && type != MODELLAMP_POINT && type != MODELLAMP_CONE)
 			{ drop_sky++; continue; }
 		if (style != 0)
 			{ drop_style++; continue; }
-		if (flags & DWL_FLAGS_INAMBIENTCUBE)
+		if (flags & VBSP_LAMP_INAMBIENT)
 			{ drop_cube++; continue; }
 		if (cluster < 0)
 			{ drop_cluster++; continue; }
@@ -14790,19 +14716,20 @@ static void VBSP_LoadWorldLights (model_t *mod, qbyte *mod_base, vlump_t *hdr, v
 		out = &prv->worldlights[kept++];
 		for (j = 0; j < 3; j++)
 		{
-			out->origin[j]		= LittleFloat(rec.position[j]);
-			out->intensity[j]	= LittleFloat(rec.colour[j]);
-			out->normal[j]		= LittleFloat(rec.facing[j]);
+			out->lamp.position[j]	= LittleFloat(rec.position[j]);
+			out->lamp.colour[j]		= LittleFloat(rec.colour[j]);
+			out->lamp.facing[j]		= LittleFloat(rec.facing[j]);
 		}
-		out->cluster		= cluster;
-		out->type			= type;
-		out->stopdot		= LittleFloat(rec.cone_inner);
-		out->stopdot2		= LittleFloat(rec.cone_outer);
-		out->exponent		= LittleFloat(rec.cone_power);
-		out->radius			= LittleFloat(rec.reach);
-		out->constant_attn	= LittleFloat(rec.falloff_const);
-		out->linear_attn	= LittleFloat(rec.falloff_linear);
-		out->quadratic_attn	= LittleFloat(rec.falloff_square);
+		out->cluster				= cluster;
+		out->lamp.kind				= type;
+		out->lamp.cone_inner		= LittleFloat(rec.cone_inner);
+		out->lamp.cone_outer		= LittleFloat(rec.cone_outer);
+		out->lamp.cone_power		= LittleFloat(rec.cone_power);
+		out->lamp.reach				= LittleFloat(rec.reach);
+		out->lamp.falloff_const		= LittleFloat(rec.falloff_const);
+		out->lamp.falloff_linear	= LittleFloat(rec.falloff_linear);
+		out->lamp.falloff_square	= LittleFloat(rec.falloff_square);
+		out->lamp.lightbits			= flags;
 	}
 	prv->numworldlights = kept;
 
@@ -14821,12 +14748,11 @@ static void VBSP_LoadWorldLights (model_t *mod, qbyte *mod_base, vlump_t *hdr, v
 }
 
 /*
-FTESurf Patch 302 -- the direct term, added into a six-face cube.
+FTESurf Patch 302 -- the lamps themselves, added into the six sides.
 
-This generalises AddEmitSurfaceLights (utils/vrad/leaf_ambient_lighting.cpp:92-136)
-from emit_surface to the three local types. Patch 302 originally replaced VRAD's
-TestLine with only a PVS test. That removed most unrelated lights, but a visible
-cluster does not mean an unobstructed light ray: it still leaked around walls.
+Patch 302 only asked whether the lamp's cluster can be seen. That removed most
+unrelated lights, but a visible cluster does not mean an unobstructed light ray:
+it still leaked around walls.
 Patch 509 keeps PVS as a broadphase, then traces each contributing local light
 against opaque world brushes and ray-collidable displacements. Prop/mover
 shadows and skylight tracing remain outside this world-only approximation.
@@ -14867,7 +14793,7 @@ is exactly "compile the shader that reads this cube", the cube has no other
 consumer that is ever injected, and one value driving both halves is the Patch 304
 lesson.  hl2_cubelight 0 is therefore bit-for-bit today, including this.
 */
-static qboolean VBSP_WorldLightTrace(model_t *mod, const vec3_t point, const struct vworldlight_s *wl, struct vbsp_lightindex *learn)
+static qboolean VBSP_WorldLightTrace(model_t *mod, const vec3_t point, const struct vbsp_maplamp_s *wl, struct vbsp_lightindex *learn)
 {
 	vbspinfo_t *prv = mod->meshinfo;
 	vec3_t end, zero = {0, 0, 0};
@@ -14876,11 +14802,11 @@ static qboolean VBSP_WorldLightTrace(model_t *mod, const vec3_t point, const str
 		return true;
 	if (!prv->wl_trace_model || !prv->wl_trace_model->funcs.NativeTrace)
 		return false;	//a requested trace must not silently become PVS-only
-	VectorCopy(wl->origin, end);
+	VectorCopy(wl->lamp.position, end);
 	//Surface emitters sit ON their brush: finish outside that face, rather than
 	//blocking on the emitter itself. Do not move the receiving point.
-	if (wl->type == VWL_SURFACE)
-		VectorMA(end, 0.125f, wl->normal, end);
+	if (wl->lamp.kind == MODELLAMP_SURFACE)
+		VectorMA(end, 0.125f, wl->lamp.facing, end);
 	prv->wl_trace_model->funcs.NativeTrace(prv->wl_trace_model, 0, NULLFRAMESTATE,
 		NULL, point, end, zero, zero, false, FTECONTENTS_SOLID|VBSP_CONTENTS_LIGHTONLY, &tr);
 	if (learn && !tr.startsolid && !tr.allsolid && tr.fraction < 1)
@@ -14888,12 +14814,12 @@ static qboolean VBSP_WorldLightTrace(model_t *mod, const vec3_t point, const str
 	return !tr.startsolid && !tr.allsolid && tr.fraction == 1;
 }
 
-static qboolean VBSP_WorldLightVisible(model_t *mod, const vec3_t point, const struct vworldlight_s *wl)
+static qboolean VBSP_WorldLightVisible(model_t *mod, const vec3_t point, const struct vbsp_maplamp_s *wl)
 {
 	return VBSP_WorldLightTrace(mod, point, wl, NULL);
 }
 
-/*FTESurf Patch 1722: Source's light cache admits emit_skylight to a model only when a trace from it toward the sun
+/*FTESurf Patch 1722: the sun reaches a model only when a trace from it toward the sun
   ends on a sky face (SURF_SKY 0x4 / SURF_SKY2D 0x2; the plugin keeps Source's surface flags).  Through the same
   world-only tree as the local lights: brushes and displacements, no props.  A miss is not sky (review 1: a ray
   through a seam would light an indoor model at full sun).*/
@@ -14904,7 +14830,7 @@ static qboolean VBSP_SunVisible(model_t *mod, const vec3_t point)
 	trace_t tr;
 	if (!prv->wl_trace_model || !prv->wl_trace_model->funcs.NativeTrace)
 		return false;
-	VectorMA(point, -65536, prv->sun_normal, end);
+	VectorMA(point, -65536, prv->sun.facing, end);
 	memset(&tr, 0, sizeof(tr));
 	prv->wl_trace_model->funcs.NativeTrace(prv->wl_trace_model, 0, NULLFRAMESTATE,
 		NULL, point, end, zero, zero, false, FTECONTENTS_SOLID|VBSP_CONTENTS_LIGHTONLY, &tr);
@@ -14912,13 +14838,12 @@ static qboolean VBSP_SunVisible(model_t *mod, const vec3_t point)
 		return false;
 	return tr.fraction < 1 && tr.surface && (tr.surface->flags & (0x0004|0x0002));
 }
-static void VBSP_AddLightToCube(vec3_t cube[6], const struct vworldlight_s *wl, const vec3_t dir, float ratio);
 //FTESurf Patch 1722: the sun into a cube, under hl2_lt_worldlight (its pre-302 control) and hl2_lt_sun
 static void VBSP_AddSunCube(model_t *mod, const vec3_t point, vec3_t cube[6], qboolean ignoresuppress)
 {
 	vbspinfo_t *prv = mod->meshinfo;
-	struct vworldlight_s sun;
-	vec3_t todir;
+	vec3_t dir;
+	float share;
 	if (!prv || !prv->sun_have || !hl2_lt_sun || !hl2_lt_sun->ival || !hl2_lt_worldlight || !hl2_lt_worldlight->ival)
 		return;
 	if (prv->wl_suppress && !ignoresuppress)
@@ -14927,10 +14852,8 @@ static void VBSP_AddSunCube(model_t *mod, const vec3_t point, vec3_t cube[6], qb
 		return;	//FTESurf Patch 1917: the engine's model takes the live cascade sun per pixel instead (gl_alias.c)
 	if (!VBSP_SunVisible(mod, point))
 		return;
-	memset(&sun, 0, sizeof(sun));
-	VectorCopy(prv->sun_intensity, sun.intensity);
-	VectorNegate(prv->sun_normal, todir);	//from where it shines
-	VBSP_AddLightToCube(cube, &sun, todir, 1);
+	share = ModelLamp_Share(&prv->sun, point, dir);
+	ModelLamp_AddToSides(cube, prv->sun.colour, dir, share);
 }
 
 /* FTESurf Patch 879: the renderer's water-occlusion test (gl_backend.c GLBE_WaterSeen) through Patch 509's
@@ -14971,92 +14894,6 @@ static int QDECL VBSP_OccluderTrace(model_t *mod, const vec3_t start, const vec3
 	if (tr.startsolid || tr.allsolid)
 		return 0;	//an eye in solid cannot tell
 	return tr.fraction < 1;
-}
-
-//FTESurf Patch 1283: one world light's unoccluded share at point (0 = none) and the direction to it, split out of
-//VBSP_AddWorldLightCube unchanged so the remembered path computes exactly what the traced path does.
-static float VBSP_WorldLightRatio(const struct vworldlight_s *wl, const vec3_t point, vec3_t dir)
-{
-	vec3_t	delta;
-	float	d2, dist, falloff, angle, ratio;
-
-	VectorSubtract(wl->origin, point, delta);
-	d2 = DotProduct(delta, delta);
-
-	//Engine_WorldLightDistanceFalloff, worldlight.cpp:36-87.
-	if (wl->type == VWL_SURFACE)
-	{
-		if (wl->radius != 0 && d2 > wl->radius*wl->radius)
-			return 0;
-		//InvRSquared (public/mathlib/vector.h:2176-2190) clamps the
-		//DENOMINATOR to a minimum of 1, so a light inside 1 unit saturates
-		//at 1.0 rather than exploding.  That clamp is load-bearing.
-		falloff = 1.0f / ((d2 > 1.0f) ? d2 : 1.0f);
-	}
-	else
-	{
-		dist = sqrt(d2);
-		if (wl->radius != 0 && dist > wl->radius)
-			return 0;
-		falloff = wl->constant_attn + wl->linear_attn*dist + wl->quadratic_attn*d2;
-		if (falloff < 1e-6f)
-			falloff = 1e-6f;
-		falloff = 1.0f / falloff;
-	}
-	if (falloff <= 0)
-		return 0;
-
-	if (d2 < 1e-8f)
-		return 0;	//coincident with the light; no direction to give it.
-	dist = sqrt(d2);
-	VectorScale(delta, 1.0f/dist, dir);
-
-	/*
-	Engine_WorldLightAngle (leaf_ambient_lighting.cpp:57-73), emitter side
-	only.  VRAD calls it with the NORMALISED DELTA in the snormal slot for
-	cube work, which makes its first dot exactly 1 -- the receiving surface's
-	own cosine is applied per cube face below instead, which is the only way
-	a six-face cube can be built from a single call.
-	*/
-	if (wl->type == VWL_SURFACE)
-	{
-		angle = -DotProduct(dir, wl->normal);
-		if (angle <= 0.01f)		//ON_EPSILON/10; behind the emitting surface
-			return 0;
-	}
-	else if (wl->type == VWL_SPOTLIGHT)
-	{
-		float dot2 = -DotProduct(dir, wl->normal);
-		if (dot2 <= wl->stopdot2)
-			return 0;			//outside the penumbra entirely
-		if (dot2 >= wl->stopdot)
-			angle = 1.0f;		//inside the hot spot
-		else
-		{
-			float span = wl->stopdot - wl->stopdot2;
-			float e = (wl->exponent < 1.0f) ? 1.0f : wl->exponent;
-			if (span < 1e-6f)
-				span = 1e-6f;
-			angle = pow((dot2 - wl->stopdot2) / span, e);
-		}
-	}
-	else
-		angle = 1.0f;			//a point light emits equally in every direction
-
-	ratio = falloff * angle;
-	return ratio > 0 ? ratio : 0;
-}
-
-static void VBSP_AddLightToCube(vec3_t cube[6], const struct vworldlight_s *wl, const vec3_t dir, float ratio)
-{
-	int f, j;
-	for (f = 0; f < 6; f++)
-	{
-		float t = DotProduct(vbsp_boxdirections[f], dir);
-		if (t > 0)
-			for (j = 0; j < 3; j++)
-				cube[f][j] += wl->intensity[j] * (t * ratio);
-	}
 }
 
 /*FTESurf Patch 1283 (ENGINE_PATCHES.md): a caller sampling near its last point keeps a slot of per-light answers and
@@ -15220,7 +15057,7 @@ static qboolean VBSP_LightCacheCube(model_t *mod, const vec3_t point, int cluste
 
 	for (i = 0; i < n; i++)
 	{
-		const struct vworldlight_s *wl = &prv->worldlights[i];
+		const struct vbsp_maplamp_s *wl = &prv->worldlights[i];
 		struct vlvccand_s *cd;
 		vec3_t dir;
 		float ratio;
@@ -15228,13 +15065,13 @@ static qboolean VBSP_LightCacheCube(model_t *mod, const vec3_t point, int cluste
 
 		if (c >= mod->numclusters || !(visbits[c>>3] & (1<<(c&7))))
 			continue;
-		ratio = VBSP_WorldLightRatio(wl, point, dir);
+		ratio = ModelLamp_Share(&wl->lamp, point, dir);
 		if (ratio <= 0)
 			continue;
 		cd = &v->cand[nc++];
 		cd->light = i;
 		cd->ratio = ratio;
-		cd->w = ratio * max(wl->intensity[0], max(wl->intensity[1], wl->intensity[2]));
+		cd->w = ratio * max(wl->lamp.colour[0], max(wl->lamp.colour[1], wl->lamp.colour[2]));
 		VectorCopy(dir, cd->dir);
 		tw += cd->w;
 		if (!s->vis[i])
@@ -15378,9 +15215,9 @@ static qboolean VBSP_LightCacheCube(model_t *mod, const vec3_t point, int cluste
 		const struct vlvccand_s *cd = &v->cand[i];
 		qbyte a = s->vis[cd->light];
 		if (a == 1)
-			VBSP_AddLightToCube(cube, &prv->worldlights[cd->light], cd->dir, cd->ratio);
+			ModelLamp_AddToSides(cube, prv->worldlights[cd->light].lamp.colour, cd->dir, cd->ratio);
 		else if (!a && est > 0)
-			VBSP_AddLightToCube(cube, &prv->worldlights[cd->light], cd->dir, cd->ratio * est);
+			ModelLamp_AddToSides(cube, prv->worldlights[cd->light].lamp.colour, cd->dir, cd->ratio * est);
 	}
 	return true;
 }
@@ -15403,10 +15240,10 @@ static void VBSP_AddWorldLightCube (model_t *mod, const vec3_t point, vec3_t cub
 	{	//FTESurf Patch 2719: traced already
 		for (i = 0; i < prv->wl_seen->count; i++)
 		{
-			const struct vworldlight_s *wl = &prv->worldlights[prv->wl_seen->light[i]];
+			const struct vbsp_maplamp_s *wl = &prv->worldlights[prv->wl_seen->light[i]];
 			vec3_t dir;
-			float ratio = VBSP_WorldLightRatio(wl, point, dir);
-			VBSP_AddLightToCube(cube, wl, dir, ratio);
+			float ratio = ModelLamp_Share(&wl->lamp, point, dir);
+			ModelLamp_AddToSides(cube, wl->lamp.colour, dir, ratio);
 		}
 		return;
 	}
@@ -15449,18 +15286,18 @@ static void VBSP_AddWorldLightCube (model_t *mod, const vec3_t point, vec3_t cub
 			{
 				for (i = 0; i < prv->numworldlights; i++)
 				{
-					const struct vworldlight_s *wl = &prv->worldlights[i];
+					const struct vbsp_maplamp_s *wl = &prv->worldlights[i];
 					vec3_t dir;
 					float ratio;
 					int c = wl->cluster;
 					if (c >= mod->numclusters || !(visbits[c>>3] & (1<<(c&7))))
 						continue;
-					ratio = VBSP_WorldLightRatio(wl, point, dir);
+					ratio = ModelLamp_Share(&wl->lamp, point, dir);
 					if (ratio <= 0)
 						continue;
 					tre++;
 					if (VBSP_WorldLightVisible(mod, point, wl))
-						VBSP_AddLightToCube(want, wl, dir, ratio);
+						ModelLamp_AddToSides(want, wl->lamp.colour, dir, ratio);
 				}
 				for (f = 0; f < 6; f++)
 					for (j = 0; j < 3; j++)
@@ -15506,59 +15343,32 @@ static void VBSP_AddWorldLightCube (model_t *mod, const vec3_t point, vec3_t cub
 
 	for (i = 0; i < prv->numworldlights; i++)
 	{
-		const struct vworldlight_s *wl = &prv->worldlights[i];
+		const struct vbsp_maplamp_s *wl = &prv->worldlights[i];
 		vec3_t	dir;
 		float	ratio;
 		int		c = wl->cluster;
 
 		if (c >= mod->numclusters || !(visbits[c>>3] & (1<<(c&7))))
 			continue;
-		ratio = VBSP_WorldLightRatio(wl, point, dir);
+		ratio = ModelLamp_Share(&wl->lamp, point, dir);
 		if (ratio <= 0)
 			continue;
 		{
 			qboolean visible = VBSP_WorldLightVisible(mod, point, wl);
 			if (report)
-				Con_Printf("[lightprobe] light %u %s incident %.6f %.6f %.6f dir %.6f %.6f %.6f (type %i at %.0f %.0f %.0f, cluster %i, normal %.3f %.3f %.3f, stopdot %.3f %.3f, exp %g, attn %g %g %g)\n",
+				Con_Printf("[lightprobe] light %u %s incident %.6f %.6f %.6f dir %.6f %.6f %.6f (kind %i at %.0f %.0f %.0f, cluster %i, facing %.3f %.3f %.3f, cone %.3f %.3f power %g, falloff %g %g %g, reach %g)\n",
 					(unsigned)i, visible ? "visible" : "blocked",
-					wl->intensity[0]*ratio, wl->intensity[1]*ratio, wl->intensity[2]*ratio,
-					dir[0], dir[1], dir[2], wl->type, wl->origin[0], wl->origin[1], wl->origin[2], wl->cluster,
-					wl->normal[0], wl->normal[1], wl->normal[2], wl->stopdot, wl->stopdot2, wl->exponent,
-					wl->constant_attn, wl->linear_attn, wl->quadratic_attn);
+					wl->lamp.colour[0]*ratio, wl->lamp.colour[1]*ratio, wl->lamp.colour[2]*ratio,
+					dir[0], dir[1], dir[2], wl->lamp.kind, wl->lamp.position[0], wl->lamp.position[1], wl->lamp.position[2], wl->cluster,
+					wl->lamp.facing[0], wl->lamp.facing[1], wl->lamp.facing[2], wl->lamp.cone_inner, wl->lamp.cone_outer, wl->lamp.cone_power,
+					wl->lamp.falloff_const, wl->lamp.falloff_linear, wl->lamp.falloff_square, wl->lamp.reach);
 			if (!visible)
 				continue;
 		}
-		VBSP_AddLightToCube(cube, wl, dir, ratio);
+		ModelLamp_AddToSides(cube, wl->lamp.colour, dir, ratio);
 	}
 }
 
-/*
-FTESurf Patch 304: read the cube the way Source reads it -- the n^2 convex
-combination of the three faces a normal actually sees.
-
-    out = sum_i  dir[i]^2 * cube[ the face light arrives from on axis i ]
-
-Source's face order is +x -x +y -y +z -z, rgb[0] being light arriving FROM +x, so
-a normal with a positive component on an axis takes the even face of that pair.
-For a unit dir the three weights sum to 1, which makes this an interpolation and
-not a gain: it can never return more than the brightest face it touches.
-
-This is the same reconstruction the #AMBIENTCUBE path already performs in the
-vertex shader (vertexlit.glsl:113-116) and the one VRAD itself would have used to
-bake a .vhv for this prop, which is exactly why it is the right function to
-define "the level on the lit side" and "the level on the unlit side" with.
-*/
-static void VBSP_CubeAlongDir (vec3_t cube[6], const vec3_t dir, vec3_t out)
-{
-	int i;
-	VectorClear(out);
-	for (i = 0; i < 3; i++)
-	{
-		float w = dir[i]*dir[i];
-		if (w > 0)
-			VectorMA(out, w, cube[i*2 + ((dir[i] >= 0)?0:1)], out);
-	}
-}
 static qboolean VBSP_LightPointSourceEx(struct model_s *model, const vec3_t point, qboolean nosun, float *out, qboolean report);
 static void VBSP_LightProbe_f(void)
 {
@@ -15648,7 +15458,7 @@ static void VBSP_LightPointCubeEx(struct model_s *model, const vec3_t point, vec
 	if (prv->leaflight && leaflight->count)
 	{
 		vec3_t leafcube[6];
-		VBSP_LeafAmbientCube(leaf, leaflight, point, leafcube);	//FTESurf Patch 780
+		VBSP_LeafAmbient(leaf, leaflight, point, leafcube);	//FTESurf Patch 780
 
 
 		/*
@@ -15766,8 +15576,8 @@ static void VBSP_LightPointCubeEx(struct model_s *model, const vec3_t point, vec
 			{
 				VectorScale(res_dir, 1.0f/len, res_dir);
 				VectorNegate(res_dir, away);
-				VBSP_CubeAlongDir(rgb, res_dir, lit);
-				VBSP_CubeAlongDir(rgb, away, unlit);
+				ModelLamp_AmbientAlong(rgb, res_dir, lit);
+				ModelLamp_AmbientAlong(rgb, away, unlit);
 				VectorCopy(unlit, res_diffuse);
 				//clamped at zero per channel: the direction is chosen on luminance,
 				//so a strongly tinted cube can have one channel darker on the lit
@@ -15857,20 +15667,11 @@ static void VBSP_LightPointCubeEx(struct model_s *model, const vec3_t point, vec
 					res_ambient[j] = max(0, res_ambient[j] - res_diffuse[j]);
 			}
 
-			/*for (j = 0; j < 6; j++)
-			{
-				res_cube[j][0] = M_LinearToSRGB(best->rgb[j][0], srgbmag->value)*scale->value;
-				res_cube[j][1] = M_LinearToSRGB(best->rgb[j][1], srgbmag->value)*scale->value;
-				res_cube[j][2] = M_LinearToSRGB(best->rgb[j][2], srgbmag->value)*scale->value;
-			}*/
 		}
 		else
 		{
 			VectorScale(res_diffuse, scale->value, res_diffuse);
 			VectorScale(res_ambient, scale->value, res_ambient);
-
-			/*for (j = 0; j < 6; j++)
-				VectorScale(best->rgb[j], scale->value, res_cube[j]);*/
 		}
 
 	}
@@ -16007,7 +15808,7 @@ static qboolean VBSP_LightmapFace(model_t *mod, msurface_t *surf, const vec3_t p
 		{
 			float page = mod->sunvisdata[(surf->samples - mod->lightdata)/4 + at[k]] * (1.0f/255);
 			for (ch = 0; ch < 3; ch++)
-				v[ch] = M_LinearToSRGB(M_SRGBToLinear(v[ch], 1) + prv->sun_intensity[ch] * page, 1);
+				v[ch] = M_LinearToSRGB(M_SRGBToLinear(v[ch], 1) + prv->sun.colour[ch] * page, 1);
 		}
 		for (ch = 0; ch < 3; ch++)
 			res[ch] += w[k] * v[ch] * 128;
@@ -16076,112 +15877,23 @@ static qboolean VBSP_LightPointLightmap(struct model_s *model, const vec3_t star
 	return best <= 1;
 }
 
-/*FTESurf Patch 1919: one light as VertexLitGeneric's shader takes it (SDK 2013 common_vs_fxc.h), its parameters in
-  vertexlit.glsl's e_srclight layout: type 0 point, 1 spot, 2 directional; spot = (exponent, stopdot2, 1/(stopdot-stopdot2))
-  as LightDesc_t::RecalculateDerivedValues derives them.  An emit_surface light is the spot VRAD's own surface falloff
-  is (cosine from its face, 1/d^2): stopdot 1, stopdot2 0, exponent 1, quadratic 1.  Exponent 0 is 1, as VRAD
-  (lightmap.cpp: pow only when not 0 or 1) and LightDesc_t::ComputeLightAtPoints apply it.*/
-struct vsrclight_s
-{
-	vec3_t	colour, origin, dir;	//dir: the way it shines
-	int		type;
-	float	exponent, stopdot2, oospan, attn[3];
-	float	atten, w;				//at the sample point; w = atten * brightest channel, the rank
-	vec3_t	todir;					//unit, toward the light from the sample point
-};
-static void VBSP_SrcLightFromWorld(const struct vworldlight_s *wl, struct vsrclight_s *l)
-{
-	float span;
-	memset(l, 0, sizeof(*l));
-	VectorCopy(wl->intensity, l->colour);
-	VectorCopy(wl->origin, l->origin);
-	VectorCopy(wl->normal, l->dir);
-	if (wl->type == VWL_SURFACE)
-	{
-		l->type = 1;
-		l->exponent = 1;
-		l->stopdot2 = 0;
-		l->oospan = 1;
-		l->attn[2] = 1;
-		return;
-	}
-	l->attn[0] = wl->constant_attn;
-	l->attn[1] = wl->linear_attn;
-	l->attn[2] = wl->quadratic_attn;
-	if (wl->type != VWL_SPOTLIGHT)
-		return;
-	l->type = 1;
-	l->exponent = (wl->exponent == 0) ? 1 : wl->exponent;
-	l->stopdot2 = wl->stopdot2;
-	span = wl->stopdot - wl->stopdot2;
-	l->oospan = (span > 1e-10f) ? 1.0f/span : 1.0f;
-}
-//VertexAttenInternal (common_vs_fxc.h), the same arithmetic vertexlit.glsl's SrcAtten does; sets todir
-static float VBSP_SrcLightAtten(struct vsrclight_s *l, const vec3_t point)
-{
-	vec3_t d;
-	float d2, dist, den, att;
-	if (l->type == 2)
-	{
-		VectorNegate(l->dir, l->todir);
-		return 1;
-	}
-	VectorSubtract(l->origin, point, d);
-	d2 = DotProduct(d, d);
-	if (d2 < 1e-8f)
-		return 0;
-	dist = sqrt(d2);
-	VectorScale(d, 1.0f/dist, l->todir);
-	den = l->attn[0] + l->attn[1]*dist + l->attn[2]*d2;
-	att = 1.0f / ((den > 1e-6f) ? den : 1e-6f);	//the floor VBSP_WorldLightRatio keeps
-	if (l->type == 1)
-	{
-		float spot = (-DotProduct(l->dir, l->todir) - l->stopdot2) * l->oospan;
-		spot = pow((spot > 0.0001f) ? spot : 0.0001f, l->exponent);
-		att *= (spot < 1) ? spot : 1;
-	}
-	return att;
-}
-//keep the brightest SRCLIGHT_MAX in keep[] (by w, brightest first); a light that does not make it, or is pushed out,
-//goes into the cube as Source folds the lights past its local ones (Patch 302's VBSP_AddLightToCube)
-static void VBSP_SrcLightRank(struct vsrclight_s *keep, int *numkeep, struct vsrclight_s *l, vec3_t cube[6])
-{
-	struct vworldlight_s fold;
-	int i;
-	if (*numkeep == SRCLIGHT_MAX && l->w <= keep[SRCLIGHT_MAX-1].w)
-		;	//fold l
-	else
-	{
-		struct vsrclight_s out;
-		qboolean evict = (*numkeep == SRCLIGHT_MAX);
-		if (evict)
-			out = keep[SRCLIGHT_MAX-1];
-		else
-			(*numkeep)++;
-		for (i = *numkeep-1; i > 0 && keep[i-1].w < l->w; i--)
-			keep[i] = keep[i-1];
-		keep[i] = *l;
-		if (!evict)
-			return;
-		*l = out;
-	}
-	memset(&fold, 0, sizeof(fold));
-	VectorCopy(l->colour, fold.intensity);
-	VBSP_AddLightToCube(cube, &fold, l->todir, l->atten);
-}
-/*FTESurf Patch 1919: model_t.LightPointSource -- Source's lighting state for a model at a point, as VertexLitGeneric
-  lights it (SDK 2013 common_vs_fxc.h DoLighting, common_vertexlitgeneric_dx9.h PixelShaderDoLightingLinear): the leaf
-  ambient cube, plus the SRCLIGHT_MAX brightest lights reaching the point, which vertexlit.glsl evaluates per vertex (per
-  pixel through a bumpmap); the rest go into the cube.  The candidates are the fold's (VBSP_AddWorldLightCube: the
-  cluster's PVS, VBSP_WorldLightRatio's radius and cone, a clear trace; the sun by VBSP_SunVisible), every one traced.
-  Ranked by attenuation x brightest channel: Source's engine-side choice is not in the SDK, so the rank is ours.*/
+#if SRCLIGHT_MAX != MODELLAMP_PLACES
+#error "entity_t.srclight and vbsp_model_lamps.h disagree about the number of lamps"
+#endif
+/*FTESurf Patch 1919: model_t.LightPointSource -- the light of the map on a model at a point, for vertexlit.glsl's
+  e_srclight (layout at entity_t.srclight): the leaf's stored ambient light on six sides, plus the strongest lamps that
+  reach the point, which the shader works out per vertex (per pixel through a bumpmap); the light of all others goes into
+  the six sides.  Every lamp that gives something at the point is traced; the sun by VBSP_SunVisible.
+  FTESurf Patch 3040: what a lamp gives, which ones are kept and how they are written is vbsp_model_lamps.h.*/
 static qboolean VBSP_LightPointSourceEx(struct model_s *model, const vec3_t point, qboolean nosun, float *out, qboolean report)
 {
 	vbspinfo_t *prv = (vbspinfo_t*)model->meshinfo;
 	int leafnum = VBSP_PointLeafnum(model, point);
 	struct mleaflight_s *leaflight;
-	struct vsrclight_s keep[SRCLIGHT_MAX], l;
-	int numkeep = 0, i, j;
+	struct modellampchoice kept;
+	struct modellamppick left;
+	int i, j;
+	float share;
 	vec3_t cube[6], dir;
 
 	if (!prv || !prv->leaflight || leafnum < 0 || leafnum >= model->numleafs)
@@ -16189,8 +15901,9 @@ static qboolean VBSP_LightPointSourceEx(struct model_s *model, const vec3_t poin
 	leaflight = prv->leaflight + leafnum;
 	if (!leaflight->count)
 		return false;
-	VBSP_LeafAmbientCube(model->leafs + leafnum, leaflight, point, cube);
+	VBSP_LeafAmbient(model->leafs + leafnum, leaflight, point, cube);
 	VBSP_StrataFillCube(prv, point, cube);	//FTESurf Patch 2162
+	memset(&kept, 0, sizeof(kept));
 	if (report)
 	{
 		const float *mm = model->leafs[leafnum].minmaxs;
@@ -16217,18 +15930,19 @@ static qboolean VBSP_LightPointSourceEx(struct model_s *model, const vec3_t poin
 		int rays = 0;
 		for (i = 0; visbits && i < (int)prv->numworldlights; i++)
 		{
-			const struct vworldlight_s *wl = &prv->worldlights[i];
+			const struct vbsp_maplamp_s *wl = &prv->worldlights[i];
 			int c = wl->cluster;
 			if (c >= model->numclusters || !(visbits[c>>3] & (1<<(c&7))))
 				continue;
-			if (VBSP_WorldLightRatio(wl, point, dir) <= 0)
-				continue;
+			share = ModelLamp_Share(&wl->lamp, point, dir);
+			if (share <= 0)
+				continue;	//nothing to trace for
 			// Don't scan the walls for sparse light sets. Surface emitters use
 			// an offset endpoint; test only the original point/spot segment.
-			if (mode && wl->type != VWL_SURFACE && ++rays == 8)
+			if (mode && wl->lamp.kind != MODELLAMP_SURFACE && ++rays == 8)
 				VBSP_LightWallPick(prv->lightwalls, prv->numlightwalls, point, walls.nearby);
-			if (rays >= 8 && wl->type != VWL_SURFACE &&
-				VBSP_LightWallBlocked(&walls, point, wl->origin, prv->lightwalls, prv->numlightwalls, prv->lightindex, i))
+			if (rays >= 8 && wl->lamp.kind != MODELLAMP_SURFACE &&
+				VBSP_LightWallBlocked(&walls, point, wl->lamp.position, prv->lightwalls, prv->numlightwalls, prv->lightindex, i))
 			{
 				qboolean visible;
 				if (mode == 1)
@@ -16241,49 +15955,37 @@ static qboolean VBSP_LightPointSourceEx(struct model_s *model, const vec3_t poin
 				if (!visible)
 					continue;
 			}
-			else if (!VBSP_WorldLightTrace(model, point, wl, rays >= 8 && wl->type != VWL_SURFACE ? prv->lightindex : NULL))
+			else if (!VBSP_WorldLightTrace(model, point, wl, rays >= 8 && wl->lamp.kind != MODELLAMP_SURFACE ? prv->lightindex : NULL))
 				continue;
-			VBSP_SrcLightFromWorld(wl, &l);
-			l.atten = VBSP_SrcLightAtten(&l, point);
-			l.w = l.atten * max(l.colour[0], max(l.colour[1], l.colour[2]));
 			if (report)
-				Con_Printf("[srclight] candidate light %i type %i at %.0f %.0f %.0f atten %g rank %g\n", i, l.type,
-					l.origin[0], l.origin[1], l.origin[2], l.atten, l.w);
-			if (l.w > 0)
-				VBSP_SrcLightRank(keep, &numkeep, &l, cube);
+				Con_Printf("[srclight] lamp %i kind %i at %.0f %.0f %.0f share %g\n", i, wl->lamp.kind,
+					wl->lamp.position[0], wl->lamp.position[1], wl->lamp.position[2], share);
+			if (ModelLamp_Offer(&kept, &wl->lamp, dir, share, &left))
+				ModelLamp_AddToSides(cube, left.lamp->colour, left.todir, left.share);
 		}
 	}
 	if (!nosun && prv->sun_have && hl2_lt_sun && hl2_lt_sun->ival && hl2_lt_worldlight && hl2_lt_worldlight->ival &&
 		!prv->wl_suppress && VBSP_SunVisible(model, point))
 	{
-		memset(&l, 0, sizeof(l));
-		l.type = 2;
-		VectorCopy(prv->sun_intensity, l.colour);
-		VectorCopy(prv->sun_normal, l.dir);
-		l.attn[0] = 1;
-		l.atten = VBSP_SrcLightAtten(&l, point);
-		l.w = max(l.colour[0], max(l.colour[1], l.colour[2]));
-		if (l.w > 0)
-			VBSP_SrcLightRank(keep, &numkeep, &l, cube);
+		share = ModelLamp_Share(&prv->sun, point, dir);
+		if (ModelLamp_Offer(&kept, &prv->sun, dir, share, &left))
+			ModelLamp_AddToSides(cube, left.lamp->colour, left.todir, left.share);
 	}
 
 	memset(out, 0, sizeof(float)*4*SRCLIGHT_VEC4S);
 	for (i = 0; i < 6; i++)
 		for (j = 0; j < 3; j++)
 			out[i*4+j] = cube[i][j];
-	out[3] = 1 + numkeep;
+	out[3] = 1 + kept.count;
 	out[7] = nosun;	//[1][3]: the live cascade sun adds on (vertexlit.glsl srcsun)
-	for (i = 0; i < numkeep; i++)
+	for (i = 0; i < kept.count; i++)
 	{
-		float *o = out + (6 + 4*i)*4;
-		VectorCopy(keep[i].colour, o);		o[3] = keep[i].type;
-		VectorCopy(keep[i].origin, o+4);	o[7] = keep[i].exponent;
-		VectorCopy(keep[i].dir, o+8);		o[11] = keep[i].stopdot2;
-		VectorCopy(keep[i].attn, o+12);		o[15] = keep[i].oospan;
+		const struct modellamppick *p = &kept.place[i];
+		ModelLamp_Pack(p->lamp, out + (6 + 4*i)*4);
 		if (report)
-			Con_Printf("[srclight] local %i type %i rgb %g %g %g at %.0f %.0f %.0f atten %g toward %.3f %.3f %.3f\n", i, keep[i].type,
-				keep[i].colour[0], keep[i].colour[1], keep[i].colour[2], keep[i].origin[0], keep[i].origin[1], keep[i].origin[2],
-				keep[i].atten, keep[i].todir[0], keep[i].todir[1], keep[i].todir[2]);
+			Con_Printf("[srclight] place %i kind %i colour %g %g %g at %.0f %.0f %.0f share %g strength %g toward %.3f %.3f %.3f\n", i, p->lamp->kind,
+				p->lamp->colour[0], p->lamp->colour[1], p->lamp->colour[2], p->lamp->position[0], p->lamp->position[1], p->lamp->position[2],
+				p->share, p->strength, p->todir[0], p->todir[1], p->todir[2]);
 	}
 	if (report)
 		for (i = 0; i < 6; i++)
@@ -16394,7 +16096,7 @@ static void VBSP_LoadLeafLight (model_t *mod, qbyte *mod_base, vlump_t *hdridx, 
 FTESurf Patch 268 C: the ambient cube itself, for vertexlit.glsl's #BUMPCUBE.
 
 The same cube VBSP_LightPointValues reads -- same leaf, same clamp, and since
-Patch 780 the same VBSP_LeafAmbientCube.  Outside the #if above on purpose: with no leaf lighting loaded,
+Patch 780 the same VBSP_LeafAmbient.  Outside the #if above on purpose: with no leaf lighting loaded,
 prv->leaflight is NULL and this answers zeros, which the shader turns into exactly 1.
 
 The six faces go out LINEAR, as the lump decoded them.  The shader takes the ratio
@@ -16420,7 +16122,7 @@ static void VBSP_LightPointCube(struct model_s *model, const vec3_t point, vec3_
 	if (!leaflight->count)
 		return;
 
-	VBSP_LeafAmbientCube(leaf, leaflight, point, res_cube);	//FTESurf Patch 780: the same cube the flat path reads
+	VBSP_LeafAmbient(leaf, leaflight, point, res_cube);	//FTESurf Patch 780: the same cube the flat path reads
 	//FTESurf Patch 302: the same term VBSP_LightPointValues adds, so #AMBIENTCUBE
 	//(which REPLACES light.rgb outright, vertexlit.glsl:113-116) and #BUMPCUBE's
 	//ratio see the same light the flat path does.  Both are off by default; if
@@ -17337,8 +17039,8 @@ static qboolean VBSP_LoadModel(model_t *mod, qbyte *mod_base, size_t filelen, ch
 #endif
 			if (mod->sunvisdata && prv->sun_have)
 			{
-				Q_snprintfz(sunlm, sizeof(sunlm), "%g %g %g", prv->sun_intensity[0], prv->sun_intensity[1], prv->sun_intensity[2]);
-				Q_snprintfz(sundir, sizeof(sundir), "%g %g %g", prv->sun_normal[0], prv->sun_normal[1], prv->sun_normal[2]);
+				Q_snprintfz(sunlm, sizeof(sunlm), "%g %g %g", prv->sun.colour[0], prv->sun.colour[1], prv->sun.colour[2]);
+				Q_snprintfz(sundir, sizeof(sundir), "%g %g %g", prv->sun.facing[0], prv->sun.facing[1], prv->sun.facing[2]);
 			}
 			cvarfuncs->ForceSetString("r_shadows_sunlm", sunlm);
 			cvarfuncs->ForceSetString("r_shadows_sundir", sundir);	//the direction the light travels, as VRAD baked it
