@@ -8016,6 +8016,7 @@ static void CL_LowLatencyInput(void)
 #endif
 }
 double cl_framestart, cl_frameinterval;	//FTESurf Patch 2696: Sys_DoubleTime when this frame began, and the time until the next is due (0: no cap)
+double cl_framecap;	//FTESurf Patch 3027: seconds from frame to frame at the cap in force, 0 without one
 qboolean cl_frameuncapped;	//FTESurf Patch 2234: no frame cap this frame (sys_framepacing_uncapped bounds the GPU queue then)
 double Host_Frame (double time)
 {
@@ -8233,6 +8234,7 @@ double Host_Frame (double time)
 			maxfps = minimizedfps;
 	}
 	cl_frameuncapped = maxfps <= 0;
+	cl_framecap = maxfps > 0 ? 1.0 / maxfps : 0;
 
 	predict = maxfps > 0 && maxfpsignoreserver && !vid.isminimized && !cls.timedemo
 #ifdef HAVE_MEDIA_ENCODER

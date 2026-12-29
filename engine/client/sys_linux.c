@@ -720,6 +720,7 @@ qboolean Sys_FramePacePresentActive(void)
 
 //mode 5, as sys_win.c's block over Sys_FramePacePredictActive describes
 #define PRED_RING 64
+#define PRED_MARGIN (qrenderer == QR_VULKAN ? 0.0002 : 0.0005)	//seconds, all of it input lag. FTESurf Patch 3027: less on Vulkan, where another thread holds the present. Not tried on Windows: sys_win.c has 0.5 ms
 #define SWAP_RING 32
 #define SWAP_BLOCKS 0.001
 static double g_pred_ring[PRED_RING];
@@ -818,7 +819,7 @@ double Sys_FramePacePredictDelay(double fps)
 			target = g_pred_ontime + interval;
 		else
 			target = g_present_base + (floor((g_last_present_t - g_present_base) / interval + 0.05) + 1.0) * interval;
-		start = target - Sys_FramePacePredicted() - 0.0005;
+		start = target - Sys_FramePacePredicted() - PRED_MARGIN;
 		if (start > now)
 			return start - now;
 	}
@@ -905,10 +906,10 @@ static void Sys_FramePacing_Stats_f(void)
 	int i, n = g_present_count;
 	double sum = 0, sq = 0, avg;
 	Con_Printf("sys_framepacing %i (Linux, Patch 1607)%s\n", sys_framepacing.ival,
-		sys_framepacing.ival != 5 ? "" : Sys_FramePacePredictActive() ? " -- mode 5 pacing" : " -- mode 5 stands aside (vid_vsync, a waiting swap, or on Vulkan r_latewarp or vk_reflex)");
+		sys_framepacing.ival != 5 ? "" : Sys_FramePacePredictActive() ? " -- mode 5 pacing" : " -- mode 5 stands aside (vid_vsync, a waiting swap, or on Vulkan r_latewarp, or vk_reflex while the cap is not met)");
 	if (sys_framepacing.ival == 5)
 		Con_Printf("  render time %.3f ms predicted (last %i), frames start %.3f ms before their slot\n",
-			Sys_FramePacePredicted() * 1000, g_pred_count, (Sys_FramePacePredicted() + 0.0005) * 1000);
+			Sys_FramePacePredicted() * 1000, g_pred_count, (Sys_FramePacePredicted() + PRED_MARGIN) * 1000);
 	if (g_swap_count)
 		Con_Printf("  swap blocked: p50 %.3f  p90 %.3f  max %.3f ms (last %i)\n", Sys_FramePace_Quantile(g_swap_ring, g_swap_count, 0.5) * 1000,
 			Sys_FramePace_Quantile(g_swap_ring, g_swap_count, 0.9) * 1000, Sys_FramePace_Quantile(g_swap_ring, g_swap_count, 1.0) * 1000, g_swap_count);

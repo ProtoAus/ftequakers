@@ -26,6 +26,7 @@ typedef void (VKAPI_PTR *PFN_vkAntiLagUpdateAMD)(VkDevice device, const VkAntiLa
 #endif
 static cvar_t vk_amd_anti_lag = CVARFD("vk_amd_anti_lag", "", CVAR_VIDEOLATCH, "Allows the driver extension that vk_reflex needs on an AMD card.");
 static cvar_t vk_reflex = CVARFD("vk_reflex", "0", CVAR_ARCHIVE, "NVIDIA Reflex, or AMD Anti-Lag on an AMD card (Vulkan renderer): starts each frame as late as it can, so it shows your newest mouse movement. 0 off, 1 on, 2 on and asks an NVIDIA card to keep its clocks up. Can cost a little fps.");
+static cvar_t vk_reflex_pace = CVARFD("vk_reflex_pace", "1", CVAR_ARCHIVE|CVAR_NOTFROMSERVER, "With vk_reflex on an NVIDIA card and an FPS cap your PC can hold: 1 shows the frames at even times (sys_framepacing 5), for 0.5 to 1 ms more input lag. 0 leaves every frame's start to the driver.");
 //FTESurf Patch 2696: vk_init.c VK_LateWarp_WaitScene
 static cvar_t vk_latewarp_wait = CVARFD("vk_latewarp_wait", "1", CVAR_ARCHIVE|CVAR_NOTFROMSERVER, "With r_latewarp on Vulkan: wait until the graphics card has drawn the frame before reading the mouse for the turn, for less lag. 0 off, 1 only in the time your FPS cap or vsync leaves over, 2 always (least lag, can cost a lot of fps).");
 static cvar_t vk_latewarp_split = CVARFD("vk_latewarp_split", "1", CVAR_NOTFROMSERVER, "With r_latewarp 2 on Vulkan: a view that takes the graphics card long is sent to it in several jobs, so the presenter gets its turn between them. 0 is for testing.");	//Patch 2700
@@ -60,6 +61,64 @@ static struct
 	VkLatencyTimingsFrameReportNV stats[64];
 #endif
 } vklat;
+#ifdef VKLAT_REFLEX
+/*FTESurf Patch 3027: Reflex and an fps cap. The driver starts a frame as soon as the queue is empty, which says nothing about
+  when it is shown: at a cap of 340 the presents came up to 1.5 ms off their rhythm, and sys_framepacing 5, which makes them
+  even, stood aside. So while the cap is being met the engine picks the start, and below it, where the queue is what matters,
+  the driver does. The driver stays on and is told everything meanwhile; only its semaphore is not waited for. (Told to be off,
+  it held up one present in 200 for 1 ms.) Late frames alone do not hand it back: a frame that is late is shown at once and the
+  next one is on time again, and the driver has more of them when the frames get longer. Main thread only.*/
+#define CAP_WINDOW 128	//frames
+#define CAP_MET 1.015	//their average against the cap: the engine takes over
+#define CAP_MISSED 1.03	//and gives it back
+static struct
+{
+	qboolean paced;			//sys_framepacing starts the frames
+	unsigned int frames, turns;	//turns: for vk_reflex_stats
+	double interval, last;	//the cap, and when the last frame was handed over
+	double sum;				//seconds, over frames
+	double since, again;	//paced since, and not again before
+	double hold;			//how long it stays with the driver after that; doubles while it keeps failing
+} vkcap;
+static void VK_LowLatency_Cap(double target, double now)
+{	//a frame was handed over. target: when it is to be shown; 0 if nobody planned it
+	extern double cl_framecap;
+	extern qboolean Sys_FramePacePredictActive(void);
+	const double took = now - vkcap.last;
+	qboolean paced = vkcap.paced;
+	vkcap.last = now;
+	if (!vklat.mode || !vk_reflex_pace.ival || cl_framecap <= 0 || cl_framecap != vkcap.interval)
+	{	//nothing to hold, or a new cap: look again
+		vkcap.paced = false;
+		vkcap.interval = cl_framecap;
+		vkcap.frames = 0;
+		vkcap.sum = vkcap.again = vkcap.hold = 0;
+		return;
+	}
+	vkcap.sum += bound(0, took, vkcap.interval * 2);	//one stop is not a missed cap
+	if (++vkcap.frames < CAP_WINDOW && (target || !paced))
+		return;
+	if (paced)
+		paced = target && vkcap.sum < vkcap.interval * vkcap.frames * CAP_MISSED;
+	else
+		paced = now >= vkcap.again && vkcap.sum < vkcap.interval * vkcap.frames * CAP_MET;
+	vkcap.frames = 0;
+	vkcap.sum = 0;
+	if (paced && !vkcap.paced)
+	{
+		vkcap.paced = true;
+		vkcap.paced = Sys_FramePacePredictActive();	//not if it is off, or something else times the frames
+		vkcap.since = now;
+		vkcap.turns += vkcap.paced;
+	}
+	else if (!paced && vkcap.paced)
+	{
+		vkcap.paced = false;
+		vkcap.hold = (now - vkcap.since > 20) ? 2 : bound(2, vkcap.hold * 2, 60);
+		vkcap.again = now + vkcap.hold;
+	}
+}
+#endif
 
 #ifdef VKLAT_REFLEX
 static void VK_LowLatency_Mark(uint64_t frame, VkLatencyMarkerNV marker)
@@ -162,7 +221,7 @@ static void VK_LowLatency_Wait(void)
 	wait.semaphoreCount = 1;
 	wait.pValues = &value;
 #ifdef VKLAT_REFLEX
-	if (vklat.mode)
+	if (vklat.mode && !vkcap.paced)
 	{
 		wait.pSemaphores = &vklat.sleep;
 		value = vklat.frame;
@@ -268,9 +327,14 @@ static void VK_LowLatency_Stats_f(void)
 	Con_Printf("frame start waits: %u, average %.3f ms, worst %.3f ms, %u timed out (%s)\n", vklat.waits, vklat.waited * 1000 / n,
 		vklat.worst * 1000, vklat.timeouts,
 #ifdef VKLAT_REFLEX
-		vklat.antilag ? "AMD Anti-Lag" : vklat.mode > 1 ? "NVIDIA Reflex + Boost" : vklat.mode ? "NVIDIA Reflex" : !vklat.device ? "queue limit; no Reflex or Anti-Lag on this card or driver" :
+		vkcap.paced ? "NVIDIA Reflex, sys_framepacing starts the frames" : vklat.antilag ? "AMD Anti-Lag" : vklat.mode > 1 ? "NVIDIA Reflex + Boost" : vklat.mode ? "NVIDIA Reflex" : !vklat.device ? "queue limit; no Reflex or Anti-Lag on this card or driver" :
 #endif
 		"queue limit");
+#ifdef VKLAT_REFLEX
+	if (vkcap.turns)
+		Con_Printf("sys_framepacing took over from Reflex %u times: the fps cap was met\n", vkcap.turns);
+	vkcap.turns = 0;
+#endif
 	vklat.waited = vklat.worst = vklat.waits = vklat.timeouts = 0;
 #ifdef VKLAT_REFLEX
 	if (vklat.mode)

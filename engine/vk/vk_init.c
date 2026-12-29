@@ -168,6 +168,7 @@ void VK_RegisterVulkanCvars(void)
 	Cmd_AddCommandD("+dlss_compare", VK_DLSS_Compare_f, "Hold to view the scene without Neural Rendering. SR stays on; NR keeps running for instant comparison, not benchmarking.");
 	Cmd_AddCommandD("-dlss_compare", VK_DLSS_Compare_f, "Release to see Neural Rendering again.");
 	Cvar_Register (&vk_reflex, VKRENDEREROPTIONS);	//FTESurf Patch 2656
+	Cvar_Register (&vk_reflex_pace, VKRENDEREROPTIONS);	//FTESurf Patch 3027
 	Cvar_Register (&vk_latewarp_wait, VKRENDEREROPTIONS);	//FTESurf Patch 2696
 	Cvar_Register (&vk_latewarp_split, VKRENDEREROPTIONS);	//FTESurf Patch 2700
 #ifdef VK_SMOOTHMOTION
@@ -7751,7 +7752,8 @@ VkResult VK_TryGetRenderPass(int pass, VkRenderPass *handle)
 #ifdef VKPACE
 /*FTESurf Patch 2853: sys_framepacing 5 (Patch 1413, OpenGL only until now): a frame starts its predicted render time before
   its slot, and its present is held to the slot. OpenGL's main thread holds the swap. Here the frame is submitted at once and
-  the thread that presents waits, so the card draws meanwhile. Reflex and r_latewarp time their frames themselves.*/
+  the thread that presents waits, so the card draws meanwhile. r_latewarp times its frames itself, and so does Reflex while
+  the cap is not met (VK_LowLatency_Cap).*/
 static struct
 {
 	volatile unsigned int presents;	//start and end belong to this one. Only the presenting thread writes
@@ -7799,6 +7801,9 @@ static void VK_PaceFrame(struct vkframe *frame)
 	now = Sys_DoubleTime();
 	frame->presentat = target > now ? target : 0;
 	Sys_FramePace_Planned(max(target, now));
+#ifdef VKLAT_REFLEX
+	VK_LowLatency_Cap(target, now);
+#endif
 }
 #endif
 //FTESurf Patch 3028: the presents since the last call, oldest first; -1: they are not timed here, and the caller takes its own clock
@@ -7827,7 +7832,7 @@ qboolean VK_FramePaceable(void)
 	if (!latewarp)
 		latewarp = Cvar_FindVar("r_latewarp");
 #ifdef VKLAT_REFLEX
-	if (vklat.mode)
+	if (vklat.mode && !vkcap.paced)
 		return false;
 #endif
 #ifdef VK_API_VERSION_1_2
