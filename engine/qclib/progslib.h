@@ -333,6 +333,7 @@ typedef struct progexterns_s {
 	#endif
 #endif
 pubprogfuncs_t * PDECL InitProgs(progparms_t *ext);
+int PR_FindStringField(pubprogfuncs_t *progfuncs, unsigned int field, unsigned int first, const char *match);	//FTESurf Patch 3030: find() by a text field
 
 typedef union eval_s
 {	//FIXME: we should not be using a leading underscore here. that is reserved for libc.

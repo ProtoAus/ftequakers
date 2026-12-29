@@ -212,6 +212,7 @@ static void PRAddressableRelocate(progfuncs_t *progfuncs, char *oldb, char *newb
 		if (e && (char*)e->fields >= oldb && (char*)e->fields < oldb+oldlen)
 			e->fields = ((char*)e->fields - oldb) + newb;
 	}
+	prinst.stringgen++;	//FTESurf Patch 3030: PR_FindStringField keeps their addresses
 
 	if (progfuncs->funcs.stringtable >= oldb && progfuncs->funcs.stringtable < oldb+oldlen)
 		progfuncs->funcs.stringtable = (progfuncs->funcs.stringtable - oldb) + newb;
@@ -1037,6 +1038,7 @@ static void PDECL PR_Configure (pubprogfuncs_t *ppf, size_t addressable_size, in
 	QC_StartShares(progfuncs);
 	QC_InitShares(progfuncs);
 
+	prinst.stringgen++;	//FTESurf Patch 3030: the entities go
 	for ( i=1 ; i<prinst.maxedicts; i++)
 	{
 		e = (edictrun_t *)(prinst.edicttable[i]);
@@ -1566,6 +1568,96 @@ const char *ASMCALL PR_StringToNative				(pubprogfuncs_t *ppf, string_t str)
 	return progfuncs->funcs.stringtable + str;
 }
 
+/*FTESurf Patch 3030: find() by a text field: the first entity from e on whose field reads match, 0 for none, -1: ask the slow
+  way. Every search compared the texts of all entities; a map that fires 400 outputs in one tick (surf_funhouse_v1) looks for
+  each of its targets among 1,044 of them, twice, 7 ms in all. Now a search checks that each entity's field still holds the
+  string it held when its hash was taken, and compares texts only where the hash fits. Entities are still asked in order and
+  every field is still read, so the answer is the one it always was. Strings that are not temps can change unseen (the engine's
+  own, the progs' memory): those are compared as before.*/
+int PR_FindStringField(pubprogfuncs_t *ppf, unsigned int field, unsigned int e, const char *match)
+{
+#ifdef QCGC
+	progfuncs_t *progfuncs = (progfuncs_t*)ppf;
+	stringindex_t *x, *old;
+	unsigned int num, h, i;
+	const char *c;
+	if (ppf->StringToNative != PR_StringToNative)
+		return -1;	//another kind of VM
+	num = sv_num_edicts;
+	for (x = old = prinst.stringindex, i = 0; i < STRINGINDEXES; i++, x++)
+	{
+		if (x->max && x->field == field)
+			break;
+		if (x->used < old->used)
+			old = x;
+	}
+	if (i == STRINGINDEXES)
+	{
+		x = old;
+		x->field = field;
+		x->gen = prinst.stringgen - 1;
+	}
+	x->used = ++prinst.stringused;
+	if (x->max < num)
+	{
+		free(x->seen);
+		x->max = max(num, prinst.maxedicts);
+		if (!(x->seen = malloc(sizeof(*x->seen) * x->max)))
+		{
+			x->max = 0;
+			return -1;
+		}
+		x->gen = prinst.stringgen - 1;
+	}
+	if (x->gen != prinst.stringgen)
+	{
+		memset(x->seen, 0, sizeof(*x->seen) * x->max);
+		x->gen = prinst.stringgen;
+	}
+#define STRINGHASH(h, c) for (h = 2166136261u; *c; c++) h = (h ^ (unsigned char)*c) * 16777619u
+	c = match;
+	STRINGHASH(h, c);
+	for (; e < num; e++)
+	{
+		struct stringseen_s *s = &x->seen[e];
+		edictrun_t *ed;
+		string_t t;
+		if (s->at && *s->at == s->handle && s->hash != h)
+			continue;	//nearly all of them. The entity itself is not even read
+		ed = prinst.edicttable[e];
+		if (ED_ISFREE(ed))
+			continue;
+		t = ((string_t*)edvars(ed))[field];
+		if (!t)
+		{	//no text, and match is one
+			s->hash = 2166136261u;
+			s->handle = 0;
+			s->at = (string_t*)edvars(ed) + field;
+			continue;
+		}
+		if (!s->at || t != s->handle)
+		{
+			i = (unsigned int)t & ~STRING_SPECMASK;
+			if (((unsigned int)t & STRING_SPECMASK) == STRING_TEMP && i < prinst.maxtempstrings && prinst.tempstrings[i])
+			{
+				c = prinst.tempstrings[i]->value;
+				STRINGHASH(s->hash, c);
+				prinst.tempstrings[i]->named = true;
+				s->handle = t;
+				s->at = (string_t*)edvars(ed) + field;
+			}
+			else
+				s->at = NULL;	//its text can change unseen
+		}
+		if ((!s->at || s->hash == h) && !strcmp(PR_StringToNative(ppf, t), match))
+			return e;
+	}
+	return 0;
+#else
+	return -1;
+#endif
+}
+
 //guarentees a return value for tempstrings, but requires a small enough data size to do so.
 eval_t *PR_GetReadTempStringPtr(progfuncs_t *progfuncs, string_t str, size_t offset, size_t datasize)
 {
@@ -1618,6 +1710,8 @@ static void PR_GCWindowReset(progfuncs_t *progfuncs)
 #else
 #define PR_GCCOUNTBYTES(n)
 #endif
+//FTESurf Patch 3030: somebody gets to write to a string's text (PR_FindStringField)
+#define PR_StringWritten(temp) do {if ((temp)->named) {(temp)->named = false; prinst.stringgen++;}} while(0)
 eval_t *PR_GetWriteTempStringPtr(progfuncs_t *progfuncs, string_t str, size_t offset, size_t datasize)
 {
 	if (((unsigned int)str & STRING_SPECMASK) == STRING_TEMP)
@@ -1638,12 +1732,14 @@ eval_t *PR_GetWriteTempStringPtr(progfuncs_t *progfuncs, string_t str, size_t of
 				if (!newtemp)
 					return NULL;
 				newtemp->size = newsize;
+				newtemp->named = temp->named;
 				memcpy(newtemp->value, temp->value, temp->size);
 				memset(newtemp->value+temp->size, 0, newsize-temp->size);
 				progfuncs->funcs.parms->memfree(temp);
 				prinst.tempstrings[i] = temp = newtemp;
 				PR_GCCOUNTBYTES(sizeof(tempstr_t) - sizeof(((tempstr_t*)NULL)->value) + newsize);
 			}
+			PR_StringWritten(temp);
 			return (eval_t*)(temp->value + offset);
 		}
 	}
@@ -1672,12 +1768,14 @@ void *PR_PointerToNative_Resize(pubprogfuncs_t *inst, pint_t ptr, size_t offset,
 				if (!newtemp)
 					return NULL;	//erk!
 				newtemp->size = newsize;
+				newtemp->named = temp->named;
 				memcpy(newtemp->value, temp->value, temp->size);
 				memset(newtemp->value+temp->size, 0, newsize-temp->size);
 				progfuncs->funcs.parms->memfree(temp);
 				prinst.tempstrings[i] = temp = newtemp;
 				PR_GCCOUNTBYTES(sizeof(tempstr_t) - sizeof(((tempstr_t*)NULL)->value) + newsize);
 			}
+			PR_StringWritten(temp);
 			return (eval_t*)(temp->value + offset);
 		}
 		return NULL;	//nothing not allocated.
@@ -1704,6 +1802,7 @@ void *PR_PointerToNative_MoInvalidate(pubprogfuncs_t *inst, pint_t ptr, size_t o
 			{	//access is beyond the current size. we're not allowed to break any other pointers though, so just fail and let the caller handle that.
 				return NULL;	//gotta have a cut-off point somewhere.
 			}
+			PR_StringWritten(temp);
 			return (eval_t*)(temp->value + offset);
 		}
 		return NULL;	//nothing not allocated.
@@ -2031,6 +2130,7 @@ static string_t PDECL PR_AllocTempStringLen			(pubprogfuncs_t *ppf, char **str, 
 
 	prinst.tempstrings[i] = progfuncs->funcs.parms->memalloc(sizeof(tempstr_t) - sizeof(((tempstr_t*)NULL)->value) + len);
 	prinst.tempstrings[i]->size = len;
+	prinst.tempstrings[i]->named = false;
 	*str = prinst.tempstrings[i]->value;
 	PR_GCCountBytes(progfuncs, sizeof(tempstr_t) - sizeof(((tempstr_t*)NULL)->value) + len);
 	PR_GCCountAlloc(progfuncs);
@@ -2080,6 +2180,7 @@ static void PR_QCGC_Finish(progfuncs_t *progfuncs)
 	}
 	f->n = cleared;
 	prinst.livetemps -= cleared;
+	prinst.stringgen++;	//FTESurf Patch 3030: their numbers are free for other texts
 	if (cleared)	//FTESurf Patch 1629: see the same-thread sweep below
 		prinst.nexttempstring = 0;
 	if (cleared)
@@ -2572,6 +2673,7 @@ void PR_RunGC (progfuncs_t *progfuncs)
 			for (i = 0; i < n; i++)
 				PR_QCGC_MarkWords(marked, prinst.addressablehunk + ofs[i], len[i], prinst.maxtempstrings);
 			swept = PR_QCGC_Sweep(progfuncs, marked, prinst.tempstrings, prinst.maxtempstrings);
+			prinst.stringgen++;	//FTESurf Patch 3030
 			prinst.livetemps -= swept;
 			/*FTESurf Patch 1629: refill the freed low slots first. The allocator searched on from wherever it stopped,
 			  and PR_RunGC starts a collection only once that pointer is past half the table -- after a collection the
@@ -2636,6 +2738,7 @@ static void PR_FreeAllTemps			(progfuncs_t *progfuncs)
 	prinst.maxtempstrings = 0;
 	prinst.nexttempstring = 0;
 	prinst.livetemps = 0;
+	prinst.stringgen++;	//FTESurf Patch 3030
 }
 #else
 static string_t PDECL PR_AllocTempStringLen			(pubprogfuncs_t *ppf, char **str, unsigned int len)
@@ -2667,6 +2770,7 @@ static string_t PDECL PR_AllocTempStringLen			(pubprogfuncs_t *ppf, char **str, 
 
 	n = progfuncs->funcs.parms->memalloc(sizeof(tempstr_t) - sizeof(((tempstr_t*)NULL)->value) + len);
 	n->size = len;
+	n->named = false;
 	*str = n->value;
 	prinst.tempstrings[i] = n;	//doesn't have its value yet...
 
@@ -3093,6 +3197,8 @@ static void PDECL PR_Shutdown(pubprogfuncs_t *ppf)
 	inst->inst.tempstrings = NULL;
 
 	free(inst->inst.watch_name);
+	for (i = 0; i < STRINGINDEXES; i++)
+		free(inst->inst.stringindex[i].seen);	//FTESurf Patch 3030
 
 	if (inst->inst.field)
 		f(inst->inst.field);

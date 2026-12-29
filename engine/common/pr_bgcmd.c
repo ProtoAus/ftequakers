@@ -88,6 +88,7 @@ void *PR_PointerToNative_MoInvalidate(pubprogfuncs_t *inst, pint_t ptr, size_t o
 #include "xmmintrin.h"
 #endif
 
+static cvar_t pr_find_index = CVARD("pr_find_index", "1", "Game code finds entities by name with the help of a hash. 0 compares every name, 2 does both and reports a difference.");
 void PF_Common_RegisterCvars(void)
 {
 #ifndef QUAKETC
@@ -119,6 +120,7 @@ void PF_Common_RegisterCvars(void)
 
 
 	Cvar_Register (&sv_gameplayfix_blowupfallenzombies, cvargroup_progs);
+	Cvar_Register (&pr_find_index, cvargroup_progs);	//FTESurf Patch 3030
 	Cvar_Register (&sv_gameplayfix_findradiusdistancetobox, cvargroup_progs);
 	Cvar_Register (&sv_gameplayfix_linknonsolid, cvargroup_progs);
 	Cvar_Register (&sv_gameplayfix_droptofloorstartsolid, cvargroup_progs);
@@ -1857,6 +1859,12 @@ void QCBUILTIN PF_FindString (pubprogfuncs_t *prinst, struct globalvars_s *pr_gl
 	}
 	else
 	{	//should be safe to assume that null is empty and thus never a match. speed
+		int found = pr_find_index.ival ? PR_FindStringField(prinst, f, e+1, s) : -1;	//FTESurf Patch 3030
+		if (found >= 0 && pr_find_index.ival != 2)
+		{
+			RETURN_EDICT(prinst, WEDICT_NUM_PB(prinst, found));	//0 is the world
+			return;
+		}
 		for (e++ ; e < *prinst->parms->num_edicts ; e++)
 		{
 			ed = WEDICT_NUM_PB(prinst, e);
@@ -1867,10 +1875,14 @@ void QCBUILTIN PF_FindString (pubprogfuncs_t *prinst, struct globalvars_s *pr_gl
 				continue;
 			if (!strcmp(PR_GetString(prinst, t),s))
 			{
+				if (found >= 0 && found != e)
+					Con_Printf(CON_ERROR"pr_find_index: \"%s\" is entity %i, not %i\n", s, e, found);
 				RETURN_EDICT(prinst, ed);
 				return;
 			}
 		}
+		if (found > 0)
+			Con_Printf(CON_ERROR"pr_find_index: \"%s\" is no entity, not %i\n", s, found);
 	}
 
 	RETURN_EDICT(prinst, *prinst->parms->edicts);

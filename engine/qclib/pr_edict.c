@@ -79,6 +79,12 @@ struct edict_s *PDECL ED_AllocIndex (pubprogfuncs_t *ppf, unsigned int num, pboo
 		if (!e->fields)
 			externs->Sys_Error ("ED_Alloc: Unable to allocate more field space");
 		e->fieldsize = fields_size;
+		{	//FTESurf Patch 3030: PR_FindStringField keeps their addresses
+			unsigned int i;
+			for (i = 0; i < STRINGINDEXES; i++)
+				if (num < prinst.stringindex[i].max)
+					prinst.stringindex[i].seen[num].at = NULL;
+		}
 
 //		e->fields = PRAddressableExtend(progfuncs, NULL, fields_size, 0);
 	}
