@@ -1255,6 +1255,7 @@ void Sh_CheckSettings(void);
 qboolean Sh_CanFakeShadows(void);
 void Sh_SunThrowDirection(vec3_t out);	//FTESurf Patch 2470: the sun cascades' throw (GL and Vulkan)
 float Sh_SunCascadeOuter(void);	//FTESurf Patch 2470: their reach (the outermost cascade's radius)
+qboolean Sh_SunSealed(void);	//FTESurf Patch 3037: a cascade map without a sky face, where nothing casts a sun shadow
 void Sh_ShadowModeChanged(cvar_t *var);
 void SH_FreeShadowMesh(struct shadowmesh_s *sm);
 //frees all memory

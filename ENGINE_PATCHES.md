@@ -1,5 +1,19 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 3037 — No sun shadows on a sealed map (engine gl_shadow.c, vk_backend.c)
+
+**Problem.** Lex, 29 Dec, about surf_anubis: "those prop shadows are not actually native to anubis". A jackal statue threw a sharp shadow with ears across the floor and up a wall, on OpenGL and Vulkan alike (r_shadows 2, or the default where shadow maps are on).
+
+**Root cause.** surf_anubis has 33,147 faces and none of them is sky, but Momentum's port gave it an env_cascade_light, 23 degrees above the horizon. Source draws the walls into that cascade too, so they keep the sun out of every room and no shadow shows. Patch 1898 stopped our world from casting there (it would have darkened the lamps' light), but models still cast, with nothing in between to block their sun.
+
+**Change.** Sh_SunSealed (gl_shadow.c): the map has a cascade sun (r_shadows_cascade_authored, or r_shadows_sunfloor from an older game) and not one sky face. Then OpenGL's sun pass admits no caster (Sh_FakeShadowFilter) and Vulkan draws no sun pass (VKBE_RecordSourceSun). Props, doors and players cast nothing from that sun. Baked light and lamp light are untouched.
+
+**Not chosen.** Dropping only the env_cascade_light, so that props fall back to the default direction: that gave a hard, dark shadow beside the statue instead, which Momentum does not show either.
+
+**Verified.** Momentum's own screenshot of the map (27 Dec): statues beside lit torches, no shadow on the walls. Nine views of a surf_anubis run, before and after, on both renderers: the statue shadow is gone, the rest is the same but for flames. Four views of bhop_canals, which has a real sun: the same (its first view differs as much between two runs of the old build). Of 307 installed Source maps, 40 have no sky face and surf_anubis is the only one of them with an env_cascade_light.
+
+**Limits.** The other 39 sealed maps keep the default model shadows, as before. Not run on Windows, AMD or Intel.
+
 ## Patch 3035 — A swarm coming into view is lit over a few frames (engine gl_alias.c)
 
 **Problem.** surf_centipedes: the frame in which the view jumps to 0:58 of a replay took 7.4 to 13 ms, with no shader built and no slow driver call. It lit 45 of the map's 105 flying skulls at once (5.9 ms, of which 4.8 for Patch 1919's exact state), although a wall hides them there. Patch 2817's 0.2 ms a frame only holds back models that can still use their last sample; a mover that nobody saw for a while is more than 64 units from it (Patch 1398), so each took a new one.

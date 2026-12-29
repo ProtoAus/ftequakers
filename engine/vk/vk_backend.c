@@ -14541,6 +14541,9 @@ static qboolean VKBE_RecordSourceSun(batch_t **worldbatches, batch_t *props, bat
 			!shaderstate.depthonly || !shaderstate.depthonly->prog)
 		return false;
 
+	if (!debug && Sh_SunSealed())	//FTESurf Patch 3037
+		return false;
+
 	// Keep entity shadows even when static world casting is unavailable or off.
 	// Debug is an independent probe; the player-facing caster switch gates both
 	// the cached chunks and the visible world fallback in the normal pass.
