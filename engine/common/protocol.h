@@ -743,7 +743,7 @@ typedef struct
 	qboolean	ducked;
 	float		msec_carry;		//fixed-tick remainder, seconds
 	int			oldbuttons;
-	float		stamina;		//milliseconds, CS:S jump/land speed penalty
+	float		stamina;		//milliseconds until the player is rested after a jump
 	float		rampoff;		//seconds since we last clipped a ramp plane.
 								//Carried because the arrival gate ("were you
 								//actually in the air first?") spans commands --

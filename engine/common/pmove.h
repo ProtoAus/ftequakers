@@ -147,7 +147,7 @@ typedef struct
 	int			oldbuttons;			//m_nOldButtons, for the jump/duck edge tests
 	vec3_t		groundnormal;		//plane underfoot, or the last one clipped against
 	qboolean	surfing;			//this move clipped a too-steep-to-stand face
-	float		stamina;			//m_flStamina, MILLISECONDS. CS:S jump/land penalty.
+	float		stamina;			//milliseconds until the player is rested after a jump.
 									//PREDICTED -- also lives in pmsourcestate_t.
 	vec3_t		portaloffset; // eye continuity after a rotated crossing
 	float		viewheight;			//OUTPUT ONLY: eye above the origin this tick, from
@@ -343,10 +343,10 @@ typedef struct {
 	float	viewheight;			//64 -- eye above the feet standing (Source VEC_VIEW)
 	float	duckviewheight;		//47 -- eye above the feet ducked (VEC_DUCK_VIEW)
 	float	noclipspeed;		//4 -- noclip flies at this * maxspeed
-	float	stamina;			//0/1: master switch for the CS:S stamina penalty
-	float	staminajumpcost;	//25 -- STAMINA_COST_JUMP
-	float	staminalandcost;	//20 -- STAMINA_COST_FALL
-	float	staminarecovery;	//19 -- STAMINA_RECOVERY_RATE
+	float	stamina;			//0/1: do jumps tire the player? The rules are in pm_stamina.h
+	float	staminajumpcost;	//percent weaker right after a jump, 0 == a jump does not tire
+	float	staminalandcost;	//does nothing (Patch 3034). Recordings, pins and tools know its name and place
+	float	staminarecovery;	//percentage points that come back per second
 	float	normalizejump;		//Momentum mom_mv_normalize_jump_height. 0 == stock Source's variable jump.
 	float	jumpaddrise;		//FTESurf Patch 241. 0 == the jump discards upward speed it was handed. 1 == build-38, adds to it.
 	float	jumpzoffset;		//Momentum sv_jump_z_offset, 1.5. Takeoff is PINNED this far above the ground, not raised by it.
@@ -456,7 +456,7 @@ void PMSrc_TASContactBegin(qboolean enabled);
 int PMSrc_TASContactEnd(vec3_t normal, float *distance, vec3_t point);
 qboolean PMSrc_TASContactWall(void);
 qboolean PMSrc_QuakeCrashStopped(const vec3_t entry, const vec3_t exit);
-float PMSrc_MaxSpeedForInputs (int pm_type, int buttons, float stamina);
+float PMSrc_MaxSpeedForInputs (int pm_type, int buttons);
 void PMSrc_Init (void);		//registers the pm_selftest command
 
 void PM_CategorizePosition (void);

@@ -21,6 +21,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 
 #include "quakedef.h"
 #include "pm_ag.h"
+#include "pm_stamina.h"
 #include "qkupdate.h"
 #include "winquake.h"
 #include <sys/types.h>
@@ -3747,11 +3748,9 @@ void CL_CheckServerInfo(void)
 		movevars.noclipsmooth = Q_atoi(InfoBuf_ValueForKey(&cl.serverinfo, "pm_noclipsmooth")) != 0;
 		movevars.stamina = Q_atof(InfoBuf_ValueForKey(&cl.serverinfo, "pm_stamina"));
 		s = InfoBuf_ValueForKey(&cl.serverinfo, "pm_staminajumpcost");
-		movevars.staminajumpcost = *s?Q_atof(s):25;
-		s = InfoBuf_ValueForKey(&cl.serverinfo, "pm_staminalandcost");
-		movevars.staminalandcost = *s?Q_atof(s):20;
-		s = InfoBuf_ValueForKey(&cl.serverinfo, "pm_staminarecovery");
-		movevars.staminarecovery = *s?Q_atof(s):19;
+		movevars.staminajumpcost = *s?Q_atof(s):PMSTAMINA_JUMPCOST;
+		movevars.staminalandcost = Q_atof(InfoBuf_ValueForKey(&cl.serverinfo, "pm_staminalandcost"));
+		movevars.staminarecovery = PMStamina_Recovery(Q_atof(InfoBuf_ValueForKey(&cl.serverinfo, "pm_staminarecovery")));
 		//NOTE the fallback is 1, not 0: pm_normalizejump is the first of these
 		//whose default is non-zero, so the bare Q_atof idiom used for pm_stamina
 		//above would silently predict stock-Source jumps against a normalising

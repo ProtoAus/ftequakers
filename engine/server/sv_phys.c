@@ -21,6 +21,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 
 #include "quakedef.h"
 #include "pm_ag.h"
+#include "pm_stamina.h"
 #if !defined(CLIENTONLY) || defined(CSQC_DAT)
 
 #include "pr_common.h"
@@ -129,10 +130,10 @@ cvar_t	pm_duckviewheight	 = CVARFD("pm_duckviewheight", "47", CVAR_SERVERINFO, "
 cvar_t	pm_viewscale		 = CVARFD("pm_viewscale", "0.5", CVAR_SERVERINFO, "Momentum's IGameMode::GetViewScale(), 0.5 for every CS-based mode. Ducking in MID-AIR moves the origin by this fraction of (pm_standheight - pm_duckheight), so the hull shrinks from the top AND the bottom - 8.5 units each at 62/45 - rather than lifting the feet by the whole 17. 1 is the pre-build-41 behaviour, which lifted the feet by the full difference and left the head where it was. 0 is treated as unset and falls back to 0.5.");
 cvar_t	pm_noclipsmooth		 = CVARFD("pm_noclipsmooth", "0", CVAR_SERVERINFO|CVAR_MAPLATCH, "Allow clients to opt into smooth noclip with cl_noclipsmooth. Normal movement is unchanged.");
 cvar_t	pm_noclipspeed		 = CVARFD("pm_noclipspeed", "4", CVAR_SERVERINFO, "Noclip flies at this multiple of sv_maxspeed, doubled while +speed is held (which needs the client's in_speedbutton set). Direction comes from the move keys but speed does not, so cl_movespeedkey cannot slow it down.");
-cvar_t	pm_stamina			 = CVARFD("pm_stamina", "0", CVAR_SERVERINFO, "Enable CS:S's stamina penalty: jumping and landing throttle maxspeed and jump height for about a second afterwards. This is what makes a landing bleed speed instead of holding it. Air acceleration is NOT affected, so surfing is unchanged.");
-cvar_t	pm_staminajumpcost	 = CVARFD("pm_staminajumpcost", "25", CVAR_SERVERINFO, "Percentage penalty applied on jump (CS:S STAMINA_COST_JUMP). Recovers linearly over cost/pm_staminarecovery seconds. Set to 0 to keep the landing penalty but let repeated jumps reach full height.");
-cvar_t	pm_staminalandcost	 = CVARFD("pm_staminalandcost", "20", CVAR_SERVERINFO, "Percentage penalty applied on landing (CS:S STAMINA_COST_FALL).");
-cvar_t	pm_staminarecovery	 = CVARFD("pm_staminarecovery", "19", CVAR_SERVERINFO, "CS:S STAMINA_RECOVERY_RATE. A cost of N recovers over N/this seconds, so the default 25 and 19 give a 1.32s jump penalty.");
+cvar_t	pm_stamina			 = CVARFD("pm_stamina", "0", CVAR_SERVERINFO, "Server setting: 1 lets jumps tire the player as in Counter-Strike: Source. For about 1.3 seconds after a jump the next one is lower, and movement on the ground loses speed faster. Air and water stay the same, so surfing does too. 0 is off.");
+cvar_t	pm_staminajumpcost	 = CVARFD("pm_staminajumpcost", "25", CVAR_SERVERINFO, "Server setting: how many percent weaker the player is right after a jump, with pm_stamina 1. This number divided by pm_staminarecovery is the rest a jump needs, in seconds. With 0 a jump does not tire.");
+cvar_t	pm_staminalandcost	 = CVARFD("pm_staminalandcost", "20", CVAR_SERVERINFO, "Does nothing: a landing does not tire the player. The name stays because recordings and saved TAS projects contain it.");
+cvar_t	pm_staminarecovery	 = CVARFD("pm_staminarecovery", "19", CVAR_SERVERINFO, "Server setting: how many percentage points of strength come back each second, with pm_stamina 1. 0 or less counts as 19.");
 cvar_t	pm_normalizejump	 = CVARFD("pm_normalizejump", "1", CVAR_SERVERINFO, "Momentum Mod's mom_mv_normalize_jump_height. Every jump reaches exactly pm_jumpvelocity^2/(2*sv_gravity), whatever your duck state and whatever pm_ticrate is. 0 is stock Source, where a standing jump reaches 43.0 units and a crouch-jump 45.0 - the two units you cannot make.");
 cvar_t	pm_jumpaddrise		 = CVARFD("pm_jumpaddrise", "0", CVAR_SERVERINFO, "Server setting: 0 a jump ignores upward speed you already had, so every jump is the same height. 1 adds them (higher jumps).");
 cvar_t	pm_jumpzoffset		 = CVARFD("pm_jumpzoffset", "0", CVAR_SERVERINFO, "Momentum Mod's sv_jump_z_offset, 1.5 there. PINS the takeoff height to this many units above the surface: the origin is traced down to the ground and then back up by this amount. It is not a bonus - it removes the up-to-pm_groundtracedist of jump-height variance you get from counting as grounded while not touching anything. Only used when pm_normalizejump is set; 0 disables it and leaves the variance in, except that pm_fixslopes 2 at mover 14 pins at 0 (Momentum 0.10's 2026 takeoff, from the floor itself).");
@@ -3040,9 +3041,9 @@ void SV_ReportMoveVars(void)
 			movevars.standheight, movevars.duckheight);
 
 	if (movevars.stamina)
-		Con_Printf("^5CS:S stamina^7: jump %g%%, land %g%%, recovery rate %g (jump penalty lasts %.2fs)\n",
-			movevars.staminajumpcost, movevars.staminalandcost, movevars.staminarecovery,
-			movevars.staminarecovery > 0 ? movevars.staminajumpcost/movevars.staminarecovery : 0);
+		Con_Printf("^5CS:S stamina^7: a jump costs %g%% strength, %g%% come back per second (rested after %.2f s)\n",
+			movevars.staminajumpcost, movevars.staminarecovery,
+			PMStamina_Seconds(movevars.staminarecovery, movevars.staminajumpcost));
 }
 
 //FTESurf: kept separate from SV_SetMoveVars so the three other places that
@@ -3189,9 +3190,10 @@ void SV_SetSourceMoveVars(void)
 	movevars.noclipspeed		= pm_noclipspeed.value > 0 ? pm_noclipspeed.value : 4;
 	movevars.noclipsmooth		= pm_noclipsmooth.ival != 0;
 	movevars.stamina			= pm_stamina.value;
-	movevars.staminajumpcost	= pm_staminajumpcost.value;
+	//CL_CheckServerInfo must get the same values: an empty setting does not reach the client, so it is the default here too.
+	movevars.staminajumpcost	= *pm_staminajumpcost.string ? pm_staminajumpcost.value : PMSTAMINA_JUMPCOST;
 	movevars.staminalandcost	= pm_staminalandcost.value;
-	movevars.staminarecovery	= pm_staminarecovery.value > 0 ? pm_staminarecovery.value : 19;
+	movevars.staminarecovery	= PMStamina_Recovery(pm_staminarecovery.value);
 	movevars.normalizejump		= pm_normalizejump.value;
 	movevars.jumpaddrise		= pm_jumpaddrise.value;
 	movevars.jumpzoffset		= pm_jumpzoffset.value;

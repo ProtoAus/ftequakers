@@ -36,7 +36,7 @@ static int SV_TASPlanOverlay(client_t *cl, edict_t *e, usercmd_t *cmd)
 		{
 			g.vx=e->v->velocity[0]; g.vy=e->v->velocity[1];
 			g.forward=in.move[0]; g.side=in.move[1];
-			g.maxspeed=PMSrc_MaxSpeedForInputs(PM_NORMAL,(in.buttons & 4)?BUTTON_SPEED:0,cl->pmsrc.stamina);
+			g.maxspeed=PMSrc_MaxSpeedForInputs(PM_NORMAL,(in.buttons & 4)?BUTTON_SPEED:0);
 			g.ground=ground; g.ducked=cl->pmsrc.ducked; g.duckspeed=movevars.duckspeed;
 			g.accel=ground?movevars.accelerate:movevars.airaccelerate;
 			g.dt=SV_TASCurrentTick();
@@ -71,7 +71,7 @@ static int SV_TASPlanOverlay(client_t *cl, edict_t *e, usercmd_t *cmd)
 		{
 			float maxwish;
 			buttons = (in.buttons & 4) ? BUTTON_SPEED : 0;
-			maxwish = PMSrc_MaxSpeedForInputs(PM_NORMAL, buttons, cl->pmsrc.stamina);
+			maxwish = PMSrc_MaxSpeedForInputs(PM_NORMAL, buttons);
 			wishspeed = maxwish;
 			if (wishspeed > 450) wishspeed = 450; // fixed full-key strength, not unbounded input
 			wishspeed *= SV_TASInputScale(movevars.sourceversion,0,cl->pmsrc.ducked,movevars.duckspeed);
