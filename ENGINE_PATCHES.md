@@ -1,5 +1,15 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 3041 — The input log names the mice of a Linux PC (engine in_generic.c; game tools/hidcheck.py)
+
+**Problem.** On Windows the input log names each mouse by its model. Wayland and X11 hand over one merged pointer, and Wine shows a virtual mouse of its own (`VID_845E`), so a log from Linux never said what kind of mouse was used.
+
+**Change.** `IN_JournalBegin_f` writes one more header line beside the `dev` table: `kmice 0003:046D:C08B,0005:046D:B034`, the bus, vendor and product of every device in `/proc/bus/input/devices` with relative X and Y motion and keys, sorted, each once, 16 at most; `none` without one, `?` when the list cannot be read. Under Wine the same file is read through Wine's own path to it. A Windows PC writes nothing new.
+- The model only: no name, serial number or port. It says what is plugged in, not which one moved.
+- `hidcheck.py` knows the line. An older one notes an unknown header key and nothing else.
+
+**Verified (29 Dec, Linux).** The built Linux client on a hidden desktop writes the line and both checkers read the log. The function alone gives the same three models natively, under Wine and under two Protons, 0.1 to 0.3 ms a call; odd, long, cut and missing lists pass under the address sanitizer. The Windows client builds; it was not run on a Windows PC. test_hidcheck 1764 checks, its stops, cmdjoin and kmice suites and test_rcptcheck pass.
+
 ## Patch 3039 — Christmas ends early (game QC only: new sh_xmasseason.qc; cl_winter.qc, m_home.qc, m_settings.qc)
 
 **Problem.** Lex, 29 Dec: "Can you turn off the christmas effect early for all users, people don't want the christmas anymore." r_christmas is 2 (auto) for nearly everyone, and auto meant 1 December to 8 January by the player's own clock.

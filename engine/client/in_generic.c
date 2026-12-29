@@ -2870,6 +2870,86 @@ static void IN_Journal_DeviceLine(void *vctx, const char *type, const char *devi
 	IN_Journal_Raw(line);
 }
 
+/*FTESurf Patch 3041: the mice of a Linux PC.  Wayland and X11 hand over one merged pointer and Wine shows a virtual
+  mouse of its own (VID_845E), so a Linux journal never said what kind of mouse was used.  Header line
+
+      kmice 0003:046D:C08B,0005:046D:B034
+
+  bus:vendor:product of every device the kernel says has relative X and Y motion and keys, sorted, each once; `none`
+  without one, `?` when the kernel's list cannot be read.  It says what is plugged in, not which one moved.  The model
+  only: no name, serial number or port.  A Windows PC writes no such line; its `dev` lines name each mouse.*/
+#if defined(__linux__) || (defined(_WIN32) && !defined(WINRT))
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>	/*GetModuleHandleA, GetProcAddress*/
+#endif
+#define IN_JRN_KMICE 16
+static int QDECL IN_Journal_KernelMouseCmp(const void *a, const void *b)
+{
+	return strcmp(a, b);
+}
+static void IN_Journal_KernelMice(void)
+{
+	char line[1024], mice[IN_JRN_KMICE][16], out[32 + IN_JRN_KMICE*16];
+	unsigned int bus = 0, vendor = 0, product = 0, ev = 0, rel = 0;
+	int count = 0, i;
+	qboolean more = true, cont = false;
+	FILE *f;
+#ifdef _WIN32
+	HMODULE ntdll = GetModuleHandleA("ntdll.dll");
+	if (!ntdll || !GetProcAddress(ntdll, "wine_get_version"))
+		return;
+	f = fopen("\\\\?\\unix\\proc\\bus\\input\\devices", "rb");
+	if (!f)
+		f = fopen("Z:\\proc\\bus\\input\\devices", "rb");
+#else
+	f = fopen("/proc/bus/input/devices", "rb");
+#endif
+	if (!f)
+	{
+		IN_Journal_Raw("kmice ?\n");
+		return;
+	}
+	while (more)
+	{
+		qboolean start = !cont;
+		more = fgets(line, sizeof(line), f) != NULL;
+		cont = more && !strchr(line, '\n');	/*the rest of a long line is not a line of its own*/
+		if (more && !start)
+			continue;
+		if (!more || !strncmp(line, "I:", 2))
+		{	/*the device before this one is complete*/
+			if ((rel & 3) == 3 && (ev & 2) && count < IN_JRN_KMICE)
+				Q_snprintfz(mice[count++], sizeof(mice[0]), "%04X:%04X:%04X", bus & 0xffff, vendor & 0xffff, product & 0xffff);
+			bus = vendor = product = ev = rel = 0;
+			if (more)
+				sscanf(line, "I: Bus=%x Vendor=%x Product=%x", &bus, &vendor, &product);
+		}
+		else if (!strncmp(line, "B: EV=", 6))
+			ev = strtoul(line + 6, NULL, 16);
+		else if (!strncmp(line, "B: REL=", 7))
+			rel = strtoul(line + 7, NULL, 16);	/*16 axes: one word on every machine*/
+	}
+	fclose(f);
+	qsort(mice, count, sizeof(mice[0]), IN_Journal_KernelMouseCmp);
+	Q_strncpyz(out, "kmice ", sizeof(out));
+	for (i = 0; i < count; i++)
+	{
+		if (i && !strcmp(mice[i], mice[i-1]))
+			continue;
+		if (i)
+			Q_strncatz(out, ",", sizeof(out));
+		Q_strncatz(out, mice[i], sizeof(out));
+	}
+	Q_strncatz(out, count ? "\n" : "none\n", sizeof(out));
+	IN_Journal_Raw(out);
+}
+#else
+#define IN_Journal_KernelMice()
+#endif
+
 void LateWarp_JournalTuple(int *mode, float *maxdeg, int *positional);	//FTESurf Patch 1938: r_latewarp.c
 static void IN_JournalBegin_f(void)
 {
@@ -3032,6 +3112,7 @@ static void IN_JournalBegin_f(void)
 	  because these lines have to land in front of it and the device list is
 	  unbounded while that buffer is 1024 bytes.*/
 	INS_EnumerateDevices((void*)"dev", IN_Journal_DeviceLine);
+	IN_Journal_KernelMice();	/*Patch 3041*/
 
 	/*Patch 310: the render-integrity table, beside the device table and before
 	  `begin` for the same reason -- a reader that stops at `begin` has seen the
