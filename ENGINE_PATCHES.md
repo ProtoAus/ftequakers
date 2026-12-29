@@ -10,6 +10,22 @@
 
 **Verified.** tools/test_xmas_season.py: eleven dates, and it fails with the old rule. In the game on Vulkan, today's date: bhop_canals with auto has snow with the old game code and none with the new, with r_christmas 1 it has snow; the main menu has no flakes, Settings shows Off, On picks 1, Off picks 0. The older winter tests pass.
 
+## Patch 3038 — Settings in pages, and grey for what a PC cannot have (game QC only: sh_gfx.qc, cl_gfx.qc, m_setgfx.qc, m_settings.qc, m_setsearch.qc, m_setkeys.qc, m_main.qc, m_loading.qc)
+
+**Problem.** Settings had 20 rows on General and 29 on Graphics (20 more behind More settings), so everything needed scrolling and a search. What a PC could not have was shown four ways: Smooth Motion as a line of text with no control, DLSS 5 NR as live choices that did nothing on Linux, FSR 4 not at all unless the card could run it, DLSS as live choices with a status under the name. In the Graphics panel (X) every row could be clicked whatever it said. Three rows were on General and in another section.
+
+**Change.**
+- `sh_gfx.qc` has one answer for both menus: `Gfx_Needs(row)` names what a whole row lacks (card, driver, system, renderer, NVIDIA's files), `Gfx_OptionNeeds(row, value)` what one value lacks, `Gfx_Dead` turns both into a bit for each value. The engine's `vk_*_status` words decide; `vk_gpu_active`'s name is only used where they cannot (RTX 20 against 40 or 50, no RTX, AMD, Intel). A setting that waits for another setting stays a hint and stays live.
+- `MSet_Seg` takes the bits: such a choice is grey and has no action element, and the narrow stepper goes past it. The reason stands beside the choices, or under the name where there is no room; the tooltip adds the card, the system and the renderer.
+- Off stays live while something else is saved: `vk_dlss_nr` left at 3 keeps the scene at 16-bit even where NR cannot run (P2959).
+- FSR lists all four upscalers on every PC. DLSS files are offered only while they are what is missing.
+- In the panel, `Gfx_SetIndex` refuses those values, so the arrows, the list and `gfx_menu cycle` agree. Its layout is as it was.
+- General has two pages, Graphics five (Display, Quality, Upscaling and AI, Effects, Advanced). The shoulder buttons go through the pages. `ui_settings <section> <page>` opens one, `ui_settings probe` prints each row's grey bits and reason. The lines under the names are short enough to be read whole.
+
+**Verified (29 Dec, Linux, RTX 2080 SUPER, hidden desktop, engine 0.2.19).** Menu and client QC 0 warnings, qcframes clean. `cfg/test/p3038-settings.cfg`: clicks on grey FSR 4, NR, frame generation and HDR change nothing, FSR 3.1 and DLSS can be picked, `vk_dlss_nr 3` can only be set Off; pages by mouse and shoulder buttons. Panel on ahop_coast: `gfx_menu cycle` refuses 53 and 54, 43 goes 1, 3, 0, 1. p2440, p2597, p2607 updated and pass (p2607 found no control on the old menu either: its rows were below the fold; it needs 1920x1080). All pages at 1280x720, 1920x1080, 2560x1600; OpenGL and Vulkan. Ten other PCs with stand-in status words (RTX 20/40/50, GTX, Radeon, Intel, Windows, an old engine) in a test build.
+
+**Residuals.** No Radeon, RTX 40/50, Intel card or Windows PC has run it: those rest on the engine's words and the stand-ins. The panel's arrows and list were tested through `gfx_menu cycle`, which shares Gfx_SetIndex, not with a mouse.
+
 ## Patch 3037 — No sun shadows on a sealed map (engine gl_shadow.c, vk_backend.c)
 
 **Problem.** Lex, 29 Dec, about surf_anubis: "those prop shadows are not actually native to anubis". A jackal statue threw a sharp shadow with ears across the floor and up a wall, on OpenGL and Vulkan alike (r_shadows 2, or the default where shadow maps are on).
