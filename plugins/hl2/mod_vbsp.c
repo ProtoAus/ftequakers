@@ -365,7 +365,7 @@ enum hllumps_e
 	VLUMP_EDGES			= LUMP_EDGES,
 	VLUMP_SURFEDGES		= LUMP_SURFEDGES,
 	VLUMP_MODELS		= LUMP_MODELS,
-	VLUMP_WORLDLIGHTS_LDR = 15,	//FTESurf Patch 302: dworldlight_t[], the direct lights VRAD used. See VBSP_LoadWorldLights.
+	VLUMP_WORLDLIGHTS_LDR = 15,	//FTESurf Patch 302: vlightrec_t[], the direct lights VRAD used. See VBSP_LoadWorldLights.
 	VLUMP_LEAFFACES		= 16,
 	VLUMP_LEAFBRUSHES	= 17,
 	VLUMP_BRUSHES		= 18,
@@ -671,7 +671,7 @@ typedef struct vbspinfo_s
 	} *worldlights;
 	size_t		numworldlights;
 	//FTESurf Patch 2162: Strata light_rt with no direct light and dynamic specular only (worldlights v2, mode bits in
-	//type), kept apart from worldlights[]: Strata draws them unshadowed, so no PVS or occlusion test applies.  Baked as a
+	//kind), kept apart from worldlights[]: Strata draws them unshadowed, so no PVS or occlusion test applies.  Baked as a
 	//broad fill (VBSP_StrataFill*) instead of drawn as realtime passes.
 	struct vstratafill_s
 	{
@@ -14291,30 +14291,30 @@ Momentum (bsp v21, lump version 1, stride 100) -- with the SAME 777 lights.
 Pairing the two builds by origin matches 777 of 777, which turns the v20 build
 into a Rosetta stone: for every v20 field, scan the v21 record for the offset
 that reproduces it across all 777 lights.  The answer is a single 12-byte
-insertion immediately after `normal`, everything below shifted by 12:
+insertion immediately after `facing`, everything below shifted by 12:
 
-    origin 0, intensity 12, normal 24, <12 NEW BYTES at 36>, cluster 48,
-    type 52, style 56, stopdot 60, stopdot2 64, exponent 68, radius 72,
-    constant_attn 76, linear_attn 80, quadratic_attn 84, flags 88,
-    texinfo 92, owner 96
+    position 0, colour 12, facing 24, <12 NEW BYTES at 36>, viscluster 48,
+    kind 52, lightstyle 56, cone_inner 60, cone_outer 64, cone_power 68, reach 72,
+    falloff_const 76, falloff_linear 80, falloff_square 84, lightbits 88,
+    surf_texref 92, attached_ent 96
 
 Element-wise agreement with the CS:S build, 777 paired lights:
-    origin, style, stopdot, stopdot2, exponent, radius, the attenuation
-    triple, texinfo, owner ....... 100.00%
-    intensity, normal, type ...... 99.74%  (2 lights; the map was RECOMPILED)
-    cluster ....................... 52.12%  (a function of the vis tree, which
+    position, lightstyle, cone_inner, cone_outer, cone_power, reach, the
+    falloff triple, surf_texref, attached_ent ... 100.00%
+    colour, facing, kind ......... 99.74%  (2 lights; the map was RECOMPILED)
+    viscluster .................... 52.12%  (a function of the vis tree, which
                                              must differ between two compiles)
-    flags ......................... 0.26%   (the v21 compile sets Strata's new
+    lightbits ..................... 0.26%   (the v21 compile sets Strata's new
                                              CASTENTITYSHADOWS bit, 0x2)
 Every field that has to survive a recompile does; the three that do not, do
 not for reasons that are themselves checkable.  The inserted 12 bytes read as
-three floats and are ALL ZERO on all 777 -- consistent with Strata's added
-`Vector shadow_cast_offset`, which is also what its name in the engine that
-writes them would predict, and which we have no use for either way.
+three floats and are ALL ZERO on all 777 -- consistent with the shadow offset
+Strata added there (`shadow_shift` below), which is also what its name in the engine
+that writes them would predict, and which we have no use for either way.
 
 Validated beyond the one map it was derived from: across all 123 v21 maps in
-the library, the derived offsets give a type in 0..5 and a style in 0..63 for
-every light and a unit-length `normal` for every light, with ZERO maps
+the library, the derived offsets give a kind in 0..5 and a lightstyle in 0..63 for
+every light and a unit-length `facing` for every light, with ZERO maps
 failing.  That is 39,641 independent chances to disagree.
 
 hl2_lt_wl21 0 restores the refusal exactly, for a map where this is suspected.
@@ -14332,72 +14332,72 @@ enum
 typedef struct
 {	//public/bspfile.h:914-935.  All members are 4 bytes, so this is 88 with no
 	//padding on any target we build for; the static assert below says so.
-	float	origin[3];
-	float	intensity[3];
-	float	normal[3];
-	int		cluster;
-	int		type;
-	int		style;
-	float	stopdot;
-	float	stopdot2;
-	float	exponent;
-	float	radius;
-	float	constant_attn;
-	float	linear_attn;
-	float	quadratic_attn;
-	int		flags;
-	int		texinfo;
-	int		owner;
-} dworldlight_t;
+	float	position[3];
+	float	colour[3];
+	float	facing[3];
+	int		viscluster;
+	int		kind;
+	int		lightstyle;
+	float	cone_inner;
+	float	cone_outer;
+	float	cone_power;
+	float	reach;
+	float	falloff_const;
+	float	falloff_linear;
+	float	falloff_square;
+	int		lightbits;
+	int		surf_texref;
+	int		attached_ent;
+} vlightrec_t;
 /*
 FTESurf Patch 308: the v21/Strata record.  Spelled out as its own struct rather
 than as a stride plus offset arithmetic, because the ONE thing that can go wrong
 here is a field landing in the wrong slot, and a struct makes that a compile-time
 statement the reader can check against the table in the essay above.  The field
-names and order are identical to dworldlight_t apart from shadow_cast_offset;
+names and order are identical to vlightrec_t apart from shadow_shift;
 VBSP_WorldLight21 copies one into the other so there is a single parsing loop and
 no second copy of the filtering rules to drift.
 */
 typedef struct
 {
-	float	origin[3];
-	float	intensity[3];
-	float	normal[3];
-	float	shadow_cast_offset[3];	//the 12 new bytes; zero on all 39,641 measured
-	int		cluster;
-	int		type;
-	int		style;
-	float	stopdot;
-	float	stopdot2;
-	float	exponent;
-	float	radius;
-	float	constant_attn;
-	float	linear_attn;
-	float	quadratic_attn;
-	int		flags;
-	int		texinfo;
-	int		owner;
-} dworldlight21_t;
-static void VBSP_WorldLight21 (const dworldlight21_t *in, dworldlight_t *out)
-{	//shadow_cast_offset is READ AND DROPPED: it offsets the shadow-casting origin
+	float	position[3];
+	float	colour[3];
+	float	facing[3];
+	float	shadow_shift[3];	//the 12 new bytes; zero on all 39,641 measured
+	int		viscluster;
+	int		kind;
+	int		lightstyle;
+	float	cone_inner;
+	float	cone_outer;
+	float	cone_power;
+	float	reach;
+	float	falloff_const;
+	float	falloff_linear;
+	float	falloff_square;
+	int		lightbits;
+	int		surf_texref;
+	int		attached_ent;
+} vlightrec21_t;
+static void VBSP_WorldLight21 (const vlightrec21_t *in, vlightrec_t *out)
+{	//shadow_shift is READ AND DROPPED: it offsets the shadow-casting origin
 	//for Strata's entity shadows, which this engine does not do, and it is zero on
 	//every light in the library anyway.
-	memcpy(out->origin,    in->origin,    sizeof(out->origin));
-	memcpy(out->intensity, in->intensity, sizeof(out->intensity));
-	memcpy(out->normal,    in->normal,    sizeof(out->normal));
-	out->cluster		= in->cluster;
-	out->type			= in->type;
-	out->style			= in->style;
-	out->stopdot		= in->stopdot;
-	out->stopdot2		= in->stopdot2;
-	out->exponent		= in->exponent;
-	out->radius			= in->radius;
-	out->constant_attn	= in->constant_attn;
-	out->linear_attn	= in->linear_attn;
-	out->quadratic_attn	= in->quadratic_attn;
-	out->flags			= in->flags;
-	out->texinfo		= in->texinfo;
-	out->owner			= in->owner;
+	memcpy(out->position, in->position, sizeof(out->position));
+	memcpy(out->colour,   in->colour,   sizeof(out->colour));
+	memcpy(out->facing,   in->facing,   sizeof(out->facing));
+	out->viscluster		= in->viscluster;
+	out->kind			= in->kind;
+	out->lightstyle		= in->lightstyle;
+	out->cone_inner		= in->cone_inner;
+	out->cone_outer		= in->cone_outer;
+	out->cone_power		= in->cone_power;
+	out->reach			= in->reach;
+	out->falloff_const	= in->falloff_const;
+	out->falloff_linear	= in->falloff_linear;
+	out->falloff_square	= in->falloff_square;
+	out->lightbits		= in->lightbits;
+	out->surf_texref	= in->surf_texref;
+	out->attached_ent	= in->attached_ent;
 }
 //Source's cube face order, +x -x +y -y +z -z -- utils/vrad/leaf_ambient_lighting.cpp:20-28.
 static const vec3_t vbsp_boxdirections[6] =
@@ -14407,7 +14407,7 @@ static const vec3_t vbsp_boxdirections[6] =
 	{ 0, 0, 1}, { 0, 0,-1}
 };
 /*FTESurf Patch 2162.  Strata's worldlights v2 is v1's 100-byte record with the light's modes packed above the emit type:
-  type = emit | specular<<8 | direct<<16 | indirect<<24 (momentum.fgd BaseClusteredLight: specular 0 none 2 dynamic,
+  kind = emit | specular<<8 | direct<<16 | indirect<<24 (momentum.fgd BaseClusteredLight: specular 0 none 2 dynamic,
   direct 0 none 1 static 2 dynamic, indirect 0 none 1 static).  NaissanceE's 722 lamps are 0x01020201; its 187 huge
   lights (50% falloff 30000 units) are 0x201, specular only.  Those are kept here as the fill.*/
 static void VBSP_LoadStrataFill(model_t *mod, qbyte *mod_base, vlump_t *l)
@@ -14415,7 +14415,7 @@ static void VBSP_LoadStrataFill(model_t *mod, qbyte *mod_base, vlump_t *l)
 	vbspinfo_t *prv = (vbspinfo_t*)mod->meshinfo;
 	size_t i, n;
 	float scale = hl2_lt_strata_fill ? hl2_lt_strata_fill->value : 0;
-	if (sizeof(dworldlight21_t) != 100 || l->filelen % 100)
+	if (sizeof(vlightrec21_t) != 100 || l->filelen % 100)
 		return;
 	//FTESurf Patch 2171: kept for the ambient either way, and baked only where the renderer does not sum them per pixel
 	//(OpenGL 3.3 with r_gl_rt_fill).  r_source_rtlights is not read: the map's render_set arrives after this load.
@@ -14425,27 +14425,27 @@ static void VBSP_LoadStrataFill(model_t *mod, qbyte *mod_base, vlump_t *l)
 	prv->strfill = n ? plugfuncs->GMalloc(&mod->memgroup, sizeof(*prv->strfill) * n) : NULL;
 	for (i = 0; prv->strfill && i < n; i++)
 	{
-		dworldlight_t rec;
+		vlightrec_t rec;
 		struct vstratafill_s *f;
 		unsigned int type;
 		int j, emit;
-		VBSP_WorldLight21((const dworldlight21_t*)(mod_base + l->fileofs + i*100), &rec);
-		type = (unsigned int)LittleLong(rec.type);
+		VBSP_WorldLight21((const vlightrec21_t*)(mod_base + l->fileofs + i*100), &rec);
+		type = (unsigned int)LittleLong(rec.kind);
 		emit = type & 0xff;
 		if ((emit != VWL_POINT && emit != VWL_SPOTLIGHT) || ((type >> 8) & 0xff) != 2 || ((type >> 16) & 0xff) != 0)
 			continue;
 		f = &prv->strfill[prv->numstrfill++];
 		for (j = 0; j < 3; j++)
 		{
-			f->origin[j] = LittleFloat(rec.origin[j]);
-			f->intensity[j] = LittleFloat(rec.intensity[j]) * scale;
-			f->normal[j] = LittleFloat(rec.normal[j]);
+			f->origin[j] = LittleFloat(rec.position[j]);
+			f->intensity[j] = LittleFloat(rec.colour[j]) * scale;
+			f->normal[j] = LittleFloat(rec.facing[j]);
 		}
-		f->stopdot = LittleFloat(rec.stopdot);
-		f->stopdot2 = LittleFloat(rec.stopdot2);
-		f->constant_attn = LittleFloat(rec.constant_attn);
-		f->linear_attn = LittleFloat(rec.linear_attn);
-		f->quadratic_attn = LittleFloat(rec.quadratic_attn);
+		f->stopdot = LittleFloat(rec.cone_inner);
+		f->stopdot2 = LittleFloat(rec.cone_outer);
+		f->constant_attn = LittleFloat(rec.falloff_const);
+		f->linear_attn = LittleFloat(rec.falloff_linear);
+		f->quadratic_attn = LittleFloat(rec.falloff_square);
 		f->spot = emit == VWL_SPOTLIGHT;
 	}
 	if (prv->numstrfill && prv->strbake)
@@ -14665,7 +14665,7 @@ static void VBSP_LoadWorldLights (model_t *mod, qbyte *mod_base, vlump_t *hdr, v
 {
 	vbspinfo_t	*prv = (vbspinfo_t*)mod->meshinfo;
 	vlump_t		*l;
-	dworldlight_t *in;
+	vlightrec_t *in;
 	size_t		i, count, kept = 0, stride;
 	size_t		drop_sky = 0, drop_style = 0, drop_cube = 0, drop_cluster = 0, drop_v25 = 0, drop_rt = 0;
 	qboolean	v21, v2;
@@ -14717,8 +14717,8 @@ static void VBSP_LoadWorldLights (model_t *mod, qbyte *mod_base, vlump_t *hdr, v
 				mod->name, l->version);
 		return;
 	}
-	stride = v21 ? sizeof(dworldlight21_t) : sizeof(dworldlight_t);
-	if (sizeof(dworldlight_t) != 88 || sizeof(dworldlight21_t) != 100 || l->filelen % stride)
+	stride = v21 ? sizeof(vlightrec21_t) : sizeof(vlightrec_t);
+	if (sizeof(vlightrec_t) != 88 || sizeof(vlightrec21_t) != 100 || l->filelen % stride)
 	{
 		Con_Printf(CON_ERROR "VBSP_LoadWorldLights: funny lump size\n");
 		return;
@@ -14727,11 +14727,11 @@ static void VBSP_LoadWorldLights (model_t *mod, qbyte *mod_base, vlump_t *hdr, v
 	if (!count)
 		return;	//GMalloc(0) returns a non-NULL zero-byte block (:1955), so guard first.
 
-	in = (dworldlight_t*)(mod_base + l->fileofs);
+	in = (vlightrec_t*)(mod_base + l->fileofs);
 	prv->worldlights = plugfuncs->GMalloc(&mod->memgroup, sizeof(*prv->worldlights)*count);
 	for (i = 0; i < count; i++)
 	{
-		dworldlight_t rec;
+		vlightrec_t rec;
 		int type, style, flags, cluster;
 		struct vworldlight_s *out;
 		int j;
@@ -14740,14 +14740,14 @@ static void VBSP_LoadWorldLights (model_t *mod, qbyte *mod_base, vlump_t *hdr, v
 		//widened into the v20 one FIRST, so every filter, every field read and the
 		//census below are written once and cannot diverge between the two strides.
 		if (v21)
-			VBSP_WorldLight21((const dworldlight21_t*)((qbyte*)in + i*stride), &rec);
+			VBSP_WorldLight21((const vlightrec21_t*)((qbyte*)in + i*stride), &rec);
 		else
 			rec = in[i];
 
-		type = LittleLong(rec.type);
-		style = LittleLong(rec.style);
-		flags = LittleLong(rec.flags);
-		cluster = LittleLong(rec.cluster);
+		type = LittleLong(rec.kind);
+		style = LittleLong(rec.lightstyle);
+		flags = LittleLong(rec.lightbits);
+		cluster = LittleLong(rec.viscluster);
 		if (v2)
 		{	//FTESurf Patch 2168: emit | specular<<8 | direct<<16 | indirect<<24.  A static light (direct 1), or one with
 			//no modes at all (an older Strata compile: 48,000 of the library's records), is VRAD's light as in version 1.
@@ -14765,8 +14765,8 @@ static void VBSP_LoadWorldLights (model_t *mod, qbyte *mod_base, vlump_t *hdr, v
 			prv->sun_have = true;
 			for (j = 0; j < 3; j++)
 			{
-				prv->sun_normal[j]		= LittleFloat(rec.normal[j]);
-				prv->sun_intensity[j]	= LittleFloat(rec.intensity[j]);
+				prv->sun_normal[j]		= LittleFloat(rec.facing[j]);
+				prv->sun_intensity[j]	= LittleFloat(rec.colour[j]);
 			}
 		}
 		if (type != VWL_SURFACE && type != VWL_POINT && type != VWL_SPOTLIGHT)
@@ -14783,19 +14783,19 @@ static void VBSP_LoadWorldLights (model_t *mod, qbyte *mod_base, vlump_t *hdr, v
 		out = &prv->worldlights[kept++];
 		for (j = 0; j < 3; j++)
 		{
-			out->origin[j]		= LittleFloat(rec.origin[j]);
-			out->intensity[j]	= LittleFloat(rec.intensity[j]);
-			out->normal[j]		= LittleFloat(rec.normal[j]);
+			out->origin[j]		= LittleFloat(rec.position[j]);
+			out->intensity[j]	= LittleFloat(rec.colour[j]);
+			out->normal[j]		= LittleFloat(rec.facing[j]);
 		}
 		out->cluster		= cluster;
 		out->type			= type;
-		out->stopdot		= LittleFloat(rec.stopdot);
-		out->stopdot2		= LittleFloat(rec.stopdot2);
-		out->exponent		= LittleFloat(rec.exponent);
-		out->radius			= LittleFloat(rec.radius);
-		out->constant_attn	= LittleFloat(rec.constant_attn);
-		out->linear_attn	= LittleFloat(rec.linear_attn);
-		out->quadratic_attn	= LittleFloat(rec.quadratic_attn);
+		out->stopdot		= LittleFloat(rec.cone_inner);
+		out->stopdot2		= LittleFloat(rec.cone_outer);
+		out->exponent		= LittleFloat(rec.cone_power);
+		out->radius			= LittleFloat(rec.reach);
+		out->constant_attn	= LittleFloat(rec.falloff_const);
+		out->linear_attn	= LittleFloat(rec.falloff_linear);
+		out->quadratic_attn	= LittleFloat(rec.falloff_square);
 	}
 	prv->numworldlights = kept;
 
