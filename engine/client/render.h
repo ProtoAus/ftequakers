@@ -98,7 +98,7 @@ typedef unsigned int skinid_t;	//skin 0 is 'unused'
 #define MODEL_LIGHT_PENDING_POINT 4
 
 struct dlight_s;
-#define SRCLIGHT_MAX	4						//FTESurf Patch 1919: VertexLitGeneric's local lights (common_vs_fxc.h)
+#define SRCLIGHT_MAX	4						//FTESurf Patch 1919: the lamps a model's shader works out itself (plugins/hl2/vbsp_model_lamps.h)
 #define SRCLIGHT_VEC4S	(6 + 4*SRCLIGHT_MAX)	//entity_t.srclight
 typedef struct entity_s
 {
@@ -198,9 +198,10 @@ typedef struct entity_s
 	//FTESurf Patch 1919: Source's lighting state (model_t.LightPointSource), uploaded as vertexlit.glsl's e_srclight:
 	//[0..5] the ambient cube's faces (+x -x +y -y +z -z), [0][3] = 1 + the light count (0 = none: the light fold draws),
 	//[1][3] = 1 when the sun is left to the live cascades;
-	//light i at 6+4i: (rgb, type 0 point 1 spot 2 directional), (origin, spot exponent), (direction it shines, stopdot2),
-	//(constant, linear, quadratic attenuation, 1/(stopdot-stopdot2)).  Linear light, world axes; R_CalcModelLighting
-	//clears [0][3].  APPEND-ONLY as above.
+	//lamp i at 6+4i, four vec4: colour and kind (0 point, 1 cone, 2 sun), place and power of the cone, the way it shines and
+	//the cosine of the cone's outer edge, the three distance numbers and 1 / the width of the cone's edge.  Linear light, world
+	//axes; written by ModelLamp_Pack, read by sys/model_lamps.h (FTESurf Patch 3040).  R_CalcModelLighting clears [0][3].
+	//APPEND-ONLY as above.
 	vec4_t					srclight[SRCLIGHT_VEC4S];
 	vec4_t					portalplane; // P2439: posed model-space plane, RF_PORTALSLICE only. Rebuild plugins.
 } entity_t;

@@ -1,5 +1,37 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 3041 — The input log names the mice of a Linux PC (engine in_generic.c; game tools/hidcheck.py)
+
+**Problem.** On Windows the input log names each mouse by its model. Wayland and X11 hand over one merged pointer, and Wine shows a virtual mouse of its own (`VID_845E`), so a log from Linux never said what kind of mouse was used.
+
+**Change.** `IN_JournalBegin_f` writes one more header line beside the `dev` table: `kmice 0003:046D:C08B,0005:046D:B034`, the bus, vendor and product of every device in `/proc/bus/input/devices` with relative X and Y motion and keys, sorted, each once, 16 at most; `none` without one, `?` when the list cannot be read. Under Wine the same file is read through Wine's own path to it. A Windows PC writes nothing new.
+- The model only: no name, serial number or port. It says what is plugged in, not which one moved.
+- `hidcheck.py` knows the line. An older one notes an unknown header key and nothing else.
+
+**Verified (29 Dec, Linux).** The built Linux client on a hidden desktop writes the line and both checkers read the log. The function alone gives the same three models natively, under Wine and under two Protons, 0.1 to 0.3 ms a call; odd, long, cut and missing lists pass under the address sanitizer. The Windows client builds; it was not run on a Windows PC. test_hidcheck 1764 checks, its stops, cmdjoin and kmice suites and test_rcptcheck pass.
+
+## Patch 3040 — The light of lamps on models, from two new files (plugin mod_vbsp.c, mod_hl2.c, mat_vmt.c, glsl/vmt/vertexlit.glsl, new vbsp_model_lamps.h; engine vmt/vertexlit.glsl, ftesurf_raytrace.glsl, render.h, new sys/model_lamps.h)
+
+**Change.** How the lamps of a Source map and its stored ambient light fall on a model stood in several places: the plugin, the OpenGL shader, the Vulkan shader and the ray tracer. It is now in two files. `plugins/hl2/vbsp_model_lamps.h` (C) says how much of a lamp arrives at a point, keeps the four strongest, puts the rest into the six sides of the ambient light and mixes the stored samples. `engine/shaders/vulkan/sys/model_lamps.h` (GLSL) lights a surface with the result. Both files were written from a description of measured behaviour. `mod_vbsp.c` goes through the lamps of the map as before (light bits, styles, visibility, one line of sight per lamp that gives light) and asks the first file.
+
+**For players.** The same picture almost everywhere. What changes:
+- A lamp whose three distance numbers give a sum not above 0 is dark. It was practically white. 111 lamps on 32 of 1,340 installed map files can never get above 0.
+- A part of a model that lies outside a cone, or behind a glowing face, gets nothing from that lamp. It used to get a rest of it. For most cones that was a faint trace, seen only close to a strong lamp. Cones with a power below 1 gave more: 1% of the lamp at a power of 0.5, 10% at 0.25, 16% at 0.2. Of the 216 surf, bhop and similar maps compared, three have such cones: bhop_canals (30, down to 0.2), ahop_coast (5) and ahop_follow_freeman (1). On bhop_canals a crate and a pallet that stand together get darker on their shaded sides, the crate's from about 21 to 13 of 255. By the numbers no prop of the other two maps changes by more than 2 levels.
+- Models lit by the six sides alone (the held weapon, and all models with `r_srclight 0`): cones without a width between their edges, or with a power below 1, light them as they light other models. The first kind was brighter before, the second dimmer.
+- OpenGL: corners without a tangent, next paragraph.
+
+**Corners without a tangent (OpenGL).** Some models have corners without a usable tangent. With a normal map such a corner was black under this light in OpenGL, and the new shader text would have made it far too bright. `VMT_UnbumpedFrame` (Patch 1843) now repairs the frame for these models too, in the vertex stage and only where the lamps light them (`e_srclight[0].w`); usable frames stay as they are. OpenGL then shows what Vulkan shows. 29% of the model files of the installed games have such a corner; how many of them have a normal map was not counted.
+
+**Kept.** The point of the model at which its light is taken, the sun rule, the fill light's place in the sum, exposure, the caches, and the layout of the 22 entries (`entity_t::srclight`). `r_srclight`, `r_worldlights`, `hl2_lt_blend` and `hl2_lightprobe` work as before.
+
+**Strata's fill light, where the plugin bakes it.** That is not the default: the renderer draws these lights itself, from the map's entities, unless it is OpenGL below 3.3, `r_gl_rt_fill` is 0 or the map's lamps are off. The baked fill does not fade with distance. It never did, and `hl2_lt_strata_fill` was tuned that way, so `VBSP_LoadStrataFill` keeps only the constant distance number of these lights and sets the other two to 0. Two of them (bhop_naissancee_act1ab) are cones without a width between their edges; the loader raises the inner edge by 0.0001, which keeps their edge hard. Only bhop_naissancee_act1a and act1ab have fill lights among the installed maps, all with a constant above 0. The map's own lamps are not touched by this.
+
+**For the next change.** OpenGL shaders are not given `sys/` files, so `vertexlit.glsl` and `ftesurf_raytrace.glsl` carry the text of `sys/model_lamps.h` between two marker lines. Change `sys/model_lamps.h`, copy it to both, then regenerate `mat_vmt_progs.h`, `r_vmtvulkan.h` and the ray tracer's entry in `r_bishaders.h`.
+
+**Verified.** New `tools/test_model_lamps.py`: the three copies are equal, the C file compiles as gnu89 without a warning (gcc and MinGW), known values, the fill light as the loader takes it, and C and shader give the same light for a million random lamps and 200,000 ambient cases (at most 0.034% apart). `test_vbsp_lightwalls.py` follows the new names (one of its anchors had been stale already) and `test_vertexlit_tangent_frame.py` the new call. Linux client and plugin and the Windows plugin build with the same warnings as before. Every variant of the OpenGL shader and the ray tracer that compiled before compiles now, and the Vulkan programs pass spirv-val. The light of both builds worked out up to the screen level for the lamps of 1,045 installed map files, 60 places a map close to the lamps, walls ignored: more than 2 levels apart at 1.1% of the places (0.2% on surf, bhop and similar maps), and all of it is the first three points above; with those set aside no more than 0.01%. Filling the light of one model is 6 to 10% faster on four maps, with the same number of traces. Pictures of the old and the new build from the same places, Vulkan and OpenGL, exposure fixed: plates at 28 places each on surf_fiellu2, bhop_zeus, surf_gigapede2 and sj_mom_training, about 8,270 tiles a renderer, largest difference 1 level, typical 0; six test rooms with cones, normal maps and half-Lambert, 3,552 tiles a renderer, 0 but for the corners without a tangent. With `r_srclight 0` 2,960 tiles on the same maps, OpenGL: 1 level. Real props and the held gun and knife on bhop_canals and surf_dune, both renderers, at the places where the numbers change most: the crate and pallet above get darker; gun and knife get brighter on bhop_canals (median 14 to 17, 20 to 27) and a little darker at one of surf_dune's three places (15 to 12); nothing turns black. The traced picture (`r_raytrace 1` with fog and lamps, OpenGL, five views on two maps) is the same too, while its lamps change 12 to 51% of the picture. What else differs in the wide views is moving water, late loading and fading text.
+
+**Limits.** Not run on Windows, AMD or Intel.
+
 ## Patch 3039 — Christmas ends early (game QC only: new sh_xmasseason.qc; cl_winter.qc, m_home.qc, m_settings.qc)
 
 **Problem.** Lex, 29 Dec: "Can you turn off the christmas effect early for all users, people don't want the christmas anymore." r_christmas is 2 (auto) for nearly everyone, and auto meant 1 December to 8 January by the player's own clock.
@@ -9,6 +41,22 @@
 **Not changed.** Santa hats: they are items people own, and can take off. The sign-in gift of one runs on the server until 8 January (SURFD_CHRISTMAS_EVENT).
 
 **Verified.** tools/test_xmas_season.py: eleven dates, and it fails with the old rule. In the game on Vulkan, today's date: bhop_canals with auto has snow with the old game code and none with the new, with r_christmas 1 it has snow; the main menu has no flakes, Settings shows Off, On picks 1, Off picks 0. The older winter tests pass.
+
+## Patch 3038 — Settings in pages, and grey for what a PC cannot have (game QC only: sh_gfx.qc, cl_gfx.qc, m_setgfx.qc, m_settings.qc, m_setsearch.qc, m_setkeys.qc, m_main.qc, m_loading.qc)
+
+**Problem.** Settings had 20 rows on General and 29 on Graphics (20 more behind More settings), so everything needed scrolling and a search. What a PC could not have was shown four ways: Smooth Motion as a line of text with no control, DLSS 5 NR as live choices that did nothing on Linux, FSR 4 not at all unless the card could run it, DLSS as live choices with a status under the name. In the Graphics panel (X) every row could be clicked whatever it said. Three rows were on General and in another section.
+
+**Change.**
+- `sh_gfx.qc` has one answer for both menus: `Gfx_Needs(row)` names what a whole row lacks (card, driver, system, renderer, NVIDIA's files), `Gfx_OptionNeeds(row, value)` what one value lacks, `Gfx_Dead` turns both into a bit for each value. The engine's `vk_*_status` words decide; `vk_gpu_active`'s name is only used where they cannot (RTX 20 against 40 or 50, no RTX, AMD, Intel). A setting that waits for another setting stays a hint and stays live.
+- `MSet_Seg` takes the bits: such a choice is grey and has no action element, and the narrow stepper goes past it. The reason stands beside the choices, or under the name where there is no room; the tooltip adds the card, the system and the renderer.
+- Off stays live while something else is saved: `vk_dlss_nr` left at 3 keeps the scene at 16-bit even where NR cannot run (P2959).
+- FSR lists all four upscalers on every PC. DLSS files are offered only while they are what is missing.
+- In the panel, `Gfx_SetIndex` refuses those values, so the arrows, the list and `gfx_menu cycle` agree. Its layout is as it was.
+- General has two pages, Graphics five (Display, Quality, Upscaling and AI, Effects, Advanced). The shoulder buttons go through the pages. `ui_settings <section> <page>` opens one, `ui_settings probe` prints each row's grey bits and reason. The lines under the names are short enough to be read whole.
+
+**Verified (29 Dec, Linux, RTX 2080 SUPER, hidden desktop, engine 0.2.19).** Menu and client QC 0 warnings, qcframes clean. `cfg/test/p3038-settings.cfg`: clicks on grey FSR 4, NR, frame generation and HDR change nothing, FSR 3.1 and DLSS can be picked, `vk_dlss_nr 3` can only be set Off; pages by mouse and shoulder buttons. Panel on ahop_coast: `gfx_menu cycle` refuses 53 and 54, 43 goes 1, 3, 0, 1. p2440, p2597, p2607 updated and pass (p2607 found no control on the old menu either: its rows were below the fold; it needs 1920x1080). All pages at 1280x720, 1920x1080, 2560x1600; OpenGL and Vulkan. Ten other PCs with stand-in status words (RTX 20/40/50, GTX, Radeon, Intel, Windows, an old engine) in a test build.
+
+**Residuals.** No Radeon, RTX 40/50, Intel card or Windows PC has run it: those rest on the engine's words and the stand-ins. The panel's arrows and list were tested through `gfx_menu cycle`, which shares Gfx_SetIndex, not with a mouse.
 
 ## Patch 3037 — No sun shadows on a sealed map (engine gl_shadow.c, vk_backend.c)
 

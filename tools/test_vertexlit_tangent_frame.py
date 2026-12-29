@@ -105,9 +105,11 @@ int main() {
 def run(out, legacy):
     text = SHADER.read_text()
     body = helper(text)
-    assert text.count('VMT_UnbumpedFrame(') == 2
-    assert re.search(r'#ifndef BUMP\s+VMT_UnbumpedFrame\(n, s, t\);\s+#endif\s+s = normalize\(s\);\s+t = normalize\(t\);', text)
-    assert re.search(r'#ifndef BUMP\s+(?://[^\n]*\n\s*)*void VMT_UnbumpedFrame', text)
+    assert text.count('VMT_UnbumpedFrame(') == 3
+    # P3040: with a normal map only where the lamps light by it; every other bumped material keeps its frame.
+    assert re.search(r'#ifndef BUMP\s+VMT_UnbumpedFrame\(n, s, t\);\s+#elif defined\(SRCLIGHT\)\s+(?://[^\n]*\n\s*)*'
+                     r'if \(e_srclight\[0\]\.w > 0\.5\)\s+VMT_UnbumpedFrame\(n, s, t\);\s+#endif\s+s = normalize\(s\);\s+t = normalize\(t\);', text)
+    assert re.search(r'#if !defined\(BUMP\) \|\| defined\(SRCLIGHT\)\s+(?://[^\n]*\n\s*)*void VMT_UnbumpedFrame', text)
     assert 'p1843_basis_repair' not in text, 'private diagnostic control must not ship'
     body = body.replace('inout vec3 s', 'vec3& s').replace('inout vec3 t', 'vec3& t')
     body = re.sub(r'(?<![\w.])(?:\d+\.\d*(?:[eE][+-]?\d+)?|\d+[eE][+-]?\d+)(?![\w.])', lambda m: m.group() + 'f', body)
