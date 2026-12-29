@@ -1,5 +1,25 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 3034 — Tiredness from jumping written again from measurements in CS:S (pm_stamina.h new; pm_source.c, pmove.h, protocol.h, sv_phys.c, cl_main.c, sv_tas_plan.inc; `pm_stamina`, off by default)
+
+**Problem.** `pm_stamina 1` (Patch 128 and those that built on it) was meant to be CS:S's stamina, and nobody had measured CS:S. It was also wrong: it lowered a tired player's top speed and made a landing tire, and CS:S does neither.
+
+**Change.** Valve's free CS:S server (version 11345315, de_dust2) was measured from outside on 28 and 29 December 2026: a bot was given a place, a speed and a pool, and speed and pool were read from the game's own networked values after each tick. The measurements became a description, and `pm_stamina.h` was written from that description by a separate AI session that was given only that description. The mover, the server and the client call it; the old helpers, constants and comments are gone.
+
+| With `pm_stamina 1` | CS:S | Tested |
+|---|---|---|
+| The pool, in milliseconds | falls by 1000 a second everywhere, first thing in a tick, not below 0 | 556 ticks |
+| A jump sets it to | 1315.789, whatever it was: 25% weaker, 19 points come back a second | 39 jumps |
+| A jump's upward speed | times 1 - 0.00019 × pool; flat speed stays | 39 jumps, pool 0 to 6000 |
+| A tick on the ground | flat speed times (1 - 0.00019 × pool) ^ (70 × tick), after the friction and before the push of the keys | 300 ticks, pool 35 to 6000, tick 0.00375 to 0.03 |
+| Top speed and push of a held key | the same with every pool | pool 0 to 1300 |
+| A landing | changes nothing | 18 landings |
+| Air, and under water | no effect, only the pool falls | pool 0 to 1300 |
+
+The ground factor sits in `PMSrc_FullWalkMove`, right after the only call of the friction (`PMSrc_TiredGround`): a jump, the air, swimming, a ladder and a slide without ground never get there. The gravity observer models a jump with the same function as the jump. `pm_staminalandcost` does nothing now. Its name, place and value stay, because recordings contain it and a saved TAS project with another value would be refused. `pm_staminajumpcost 0` means that a jump does not tire; it used to mean 25. A bad recovery counts as 19 on server and client alike. Two choices are ours: a player too tired to jump stays down (CS:S pushes them into the floor at pool 6000, which play cannot reach), and an empty or bad pool counts as rested. The mover's version stays, because with `pm_stamina 0` nothing changes. A recording made with it on would now replay differently; there is none among the local ones. Client and server need the same engine when it is on.
+
+**Verified.** Linux, final build. `pm_stamina 1`, hand-made recordings through `pm_recsim`: 107 measured ticks of slides from 250 units/s (pools 600 to 4000, five tick lengths, rounding carried along from the first tick) all within 0.0001 units/s; the old code was up to 210 off. Take-offs in a duck with `pm_normalizejump 0` are as exact. With `pm_normalizejump 1` a tired take-off is 0.32 units/s lower than CS:S at pool 300, 0.78 at 700 and at most 1.5 in play, because our mover takes half a tick of gravity off before the jump is weakened; rested it is exact. A standing jump with `pm_normalizejump 0` is 6 units/s lower than CS:S also when rested, as before. `pm_stamina 0`: `pm_dettest` on surf_beyond2, bhop_eazy and bhop_canals gives the same hashes as before, `pm_verify` on 220 recordings of 103 maps the same verdicts and lines (36 pass, 6 hold, 178 it cannot judge), and `pm_recsim` on the same maps replays 858,584 packets of movers 8 to 24 with the same output. The pool falls bit for bit as before (219 million values). `pm_selftest`: 2,094 checks pass, 246 of them new and taken from the measured numbers; each of 14 builds with one wrong change (factor missing, twice, before the friction or in the air, a landing that tires, a lower top speed, other constants) fails between 2 and 63 of the new ones. No new warnings, Linux and Windows. Not measured in CS:S: ladders, moving platforms, water to the knees. Not tested: play on Windows, and online with it on.
+
 ## Patch 3027 — Even frame times with NVIDIA Reflex on, while the FPS cap is met (vk_lowlatency.inc, vk_init.c, cl_main.c, sys_linux.c)
 
 **Problem.** With `vk_reflex` on, `sys_framepacing 5` stood aside on Vulkan (Patch 2853). Reflex starts a frame as soon as the queue is empty, which says nothing about when it is shown: at a cap of 340 fps the presents came up to 1.5 ms off their rhythm.
@@ -23180,6 +23200,8 @@ scope/failure history: FTESurf `tools/tas-cold-p1161.md`.
 
 ## Patch 1158 — retain gravity-use status through finite-stamina takeoff
 
+*Replaced by Patch 3034, as far as the stamina calculation goes; the observer's rule stays.*
+
 **Problem.** The existing default-jump counterfactual accepted only fully
 recovered stamina. Admitting finite fatigue also requires the native pre-cost
 vertical scale; evaluating that model after the real jump debits the pool would
@@ -23374,6 +23396,8 @@ installation and owner feel are separate checks, not claimed by these controls.
 
 ## Patch 1152 - retain recovered-stamina stock standing takeoff status
 
+*Replaced by Patch 3034, as far as the stamina calculation goes; the observer's rule stays.*
+
 **Problem.** The ordinary standing-jump gravity-carry observer refused any enabled
 stamina mode, including a fully recovered jump whose actual multiplier is one.
 Testing the pool after the jump is too late because the accepted jump spends it.
@@ -23456,6 +23480,8 @@ coverage. Human feel/first-jump acceptance remains in lextest.md. Delivery is
 recorded separately; these checks do not claim installation.
 
 ## Patch 1148 - retain neutral-stamina normalized takeoff coverage
+
+*Replaced by Patch 3034, as far as the stamina calculation goes; the observer's rule stays.*
 
 **Problem:** The normalized ground-takeoff status gate refused stamina even when
 its actual jump multiplier was exactly one. The later helper sees the pool after
@@ -25215,6 +25241,8 @@ used, not a new attempt name. Human clean-run acceptance remains pending; not
 new recording/rank proof or full Rule8. Public qualification: tools/p1075-command-fence.md.
 
 ## Patch 1074 -- Author the next TAS ticks in a workshop
+
+*Replaced by Patch 3034, as far as stamina goes: the workshop's speed limit does not depend on it any more.*
 
 **Problem:** Paused TAS still used live controls and free mouse look. There was
 no window to choose upcoming inputs or hold a direction for repeated air help.
@@ -40953,6 +40981,8 @@ headlessly.
 
 ## Patch 128 — CS:S stamina  *(APPLIED — `m-rel` + `sv-rel`; pmove.h/protocol.h changed, `-Full` required)*
 
+*Replaced by Patch 3034: the calculation below is not what CS:S does.*
+
 **Files:** `engine/common/pm_source.c` · `engine/common/pmove.h` · `engine/common/protocol.h`
 · `engine/server/sv_phys.c` · `engine/server/sv_main.c` · `engine/client/cl_main.c`
 
@@ -42215,6 +42245,8 @@ quake nor clones, probably buggy (sys)defs.qc"*, which does not name the line yo
 ---
 
 ## Patch 171 — the move values were the real speed cap, and the walk key was tangled in them
+
+*Replaced by Patch 3034, as far as stamina goes: it does not touch the speed limit any more.*
 
 Patch 170 raised `sv_maxspeed` to Momentum's 260 and **nothing moved**, because `sv_maxspeed` was
 never the binding constraint. The client sends `forwardmove`/`sidemove` in **units**, and
