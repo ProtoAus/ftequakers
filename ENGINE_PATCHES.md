@@ -1,5 +1,29 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 3063 — A map's door no longer cuts away the ground in front of it (pmovetst.c, com_bih.c, com_bih_ts.h; tools/test_bih_triangle.py)
+
+**Problem.** While a player's box touches the plane of a linked_portal_door, the map inside the opening does not count, or the wall the door sits in would stop him. That went for both sides of the plane. On bhop_canals the ground in front of two doors is higher than the lower edge of the opening (131 to 135 at `portal_12to13`) and a little higher than the exit place, so whoever turned back through the canal sank up to 130 units into the ground and stood in front of a wall of it. On ahop_medieval a player on top of the pillar in front of `infinite_2` came out inside the pillar in front of `infinite_1`.
+
+**Change.** Numbers 25 to 30. The opening cuts away only what lies behind the plane. What stands in front of it stays solid, on the way in, for the question whether there is room at the exit, and for every trace as long as the box touches the plane. No room then moves the player towards the middle of the opening, as since Patch 3045. This patch belongs together with Patch 3064 and is not released without it. Patch 3065 belongs to it too: ground that is solid now is ground a player could be put into when he lets go of duck.
+- `PM_PortalCSG` is still the only place that forgives. Before it does, `PM_DoorFront` asks the map once more, with only that part of the box that is in front of the plane and inside the opening. That part grows or shrinks once a side of the box passes the plane or an edge of the opening, so the move is taken in stretches between those places. In each of them a second trace with the part held still covers the rest, so nothing thin is missed.
+- That part of the box is not square. A triangle of a turned prop took the box's sides along the prop's axes, so at a prop turned by 90 degrees the width and the depth of the box changed places. A player's box is square and cannot tell. For this one question (`bih_turnback`) such a triangle is turned into the map's axes first; every other trace stays as it is.
+- Rounding can leave a player's box exactly on the face of such a thing, with no gap. A trace from there begins "in solid". In the doorway he may slide along it and leave it, but come no nearer. Whether there is room at the exit is still asked strictly, or he would come out a little inside a pillar.
+- "In front" begins 6/32 before the plane, "inside" 3/64 from the edges. A door flush with its wall or up to 5/32 behind its face works as before, and so do floors and walls level with the opening's edges.
+- Where nothing stands in front, the result is the same to the last bit, so recordings with these numbers replay as before unless they touch such ground. No new setting and no new number.
+- A door more than 6/32 behind the face of its wall lets nobody out into that wall. Before, it let him out and held him there. No such door is on the maps here.
+- Portal gun openings, brush entities, numbers up to 24 and doors that face along no axis of the map (4 of 177 known, all on noneuclidean) keep the old cut.
+
+**Verified.**
+- Every way through a linked door on the maps of this PC (159), standing and ducked, walking and at two flying speeds, before against this patch with Patch 3064: 77,114 plays, 76,834 the same to the last bit. The 280 others are at 34 ways: bhop_canals, ahop_medieval, ahop_outlands, ahop_follow_freeman and surf_kitsune2. From free starts 48 differ: 11 who were held go through, 1 is held as before, 36 go through as before. The rest begins inside something solid; there, too, nobody is held who was not before.
+- 4,000 fine walks along the walls and pillars of bhop_canals and ahop_medieval: 270 stood in the exit for good, now 1.
+- **One place is a little worse.** ahop_follow_freeman, `portalDoor2` to `portalDoor1`, along the wall by a hair: 178 of 2,400 walks lose their speed once in the exit and end 10 to 13 units behind. In the same walks 62 stood there for good and now go on.
+- Traces: tools/test_bih_triangle.py. Switch off, 5 million random ones against the triangle code of before: the same to the last bit. Switch on, 501,000 at turned and tilted props: no difference from triangles turned beforehand, 8 of 219,288 from the box cut into square pieces (a touch by a hair); without the switch 28,748 and 3,941 differ.
+- The server's own movement test (`pm_selftest`) passes with this patch alone. The tests of the door code in World of Surf (tools/test_portal_*.py) belong to both patches.
+
+**Not tested.** bhop_everfast and surf_4plar (not on this PC), a player's own screen, doors turned off the map's axes with ground in front of them.
+
+**Known.** Whoever begins deep inside the ground in front of a door stays there; before, he fell through it or went on into the door. In none of the plays above does anybody get there with this patch. Before it a player could be there for a moment, so a run parked or a place saved just then can hang when it goes on here: 1 of 150 such places at `portal_10to09` of bhop_canals. A restart helps.
+
 ## Patch 3062 — CMake on processors with half floats (sv_held_clock.c)
 
 **Problem.** The CMake build takes everything the building machine's processor can do. On one with half floats (AVX512-FP16, some of GitHub's machines) sv_held_clock.c refused to compile, so the same commit passed the test on one machine and failed it on the next.

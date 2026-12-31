@@ -232,6 +232,7 @@ struct bihtrace_s
 	  for the world and for any unrotated submodel, where the old code was already
 	  right. */
 	qboolean boxrotated;
+	qboolean turnback;	//Patch 3063: rotated, and the caller set bih_turnback
 	vec3_t boxaxis[3];
 
 	enum {
@@ -889,6 +890,48 @@ static void BIH_RenderWinding(struct bihdata_s *d, index_t rw[3])
 	rw[2] = d->tri.indexes[1];
 	d->tri.indexes = rw;
 }
+static void BIH_ClipToTriangle(struct bihtrace_s *fte_restrict tr, const struct bihdata_s *info);
+static void BIH_TestToTriangle(struct bihtrace_s *fte_restrict tr, const struct bihdata_s *info);
+/*FTESurf Patch 3063: a triangle of a turned prop, met in the map's axes, where the box stands straight.  The two clippers
+  below take the box's sides along the PROP's axes, so at a prop turned by 90 degrees its width and its depth change places.
+  A player's box is square and cannot tell, and recordings hold what it meets, so only a caller that sets bih_turnback comes
+  here: its box is a player's with a part cut off.*/
+#ifdef __GNUC__
+__attribute__((noinline))	//its copies are not the clippers'
+#endif
+static void BIH_TriangleTurnedBack(struct bihtrace_s *fte_restrict tr, const struct bihdata_s *info, void (*clip)(struct bihtrace_s *fte_restrict tr, const struct bihdata_s *info))
+{
+	struct bihtrace_s straight = *tr;
+	struct bihdata_s d = *info;
+	index_t indexes[3] = {0, 1, 2};
+	vecV_t v[3];
+	vec3_t n;
+	int i, j;
+
+	straight.boxrotated = straight.turnback = false;
+	for (j = 0; j < 3; j++)
+	{	//boxaxis[j] is the map's axis j as the prop sees it
+		straight.startpos[j] = DotProduct(tr->startpos, tr->boxaxis[j]);
+		straight.endpos[j] = DotProduct(tr->endpos, tr->boxaxis[j]);
+		straight.bounds.min[j] = min(straight.startpos[j], straight.endpos[j]) + tr->size.min[j];
+		straight.bounds.max[j] = max(straight.startpos[j], straight.endpos[j]) + tr->size.max[j];
+		for (i = 0; i < 3; i++)
+			v[i][j] = DotProduct(info->tri.xyz[info->tri.indexes[i]], tr->boxaxis[j]);
+	}
+	d.tri.xyz = v;
+	d.tri.indexes = indexes;
+	straight.trace.surface = NULL;
+	clip(&straight, &d);
+	if (!straight.trace.surface)
+		straight.trace.surface = tr->trace.surface;
+	else
+	{	//it is the nearest so far, and the caller turns the normal of whatever is into the map's axes
+		VectorCopy(straight.trace.plane.normal, n);
+		for (i = 0; i < 3; i++)
+			straight.trace.plane.normal[i] = n[0]*tr->boxaxis[0][i] + n[1]*tr->boxaxis[1][i] + n[2]*tr->boxaxis[2][i];
+	}
+	tr->trace = straight.trace;
+}
 static void BIH_ClipToTriangle(struct bihtrace_s *fte_restrict tr, const struct bihdata_s *info)
 {
 	int i, j;
@@ -916,6 +959,12 @@ static void BIH_ClipToTriangle(struct bihtrace_s *fte_restrict tr, const struct 
 		{{0, 0, -1}},
 	};
 	size_t u;
+
+	if (tr->turnback)
+	{
+		BIH_TriangleTurnedBack(tr, info, BIH_ClipToTriangle);
+		return;
+	}
 
 	p1 = info->tri.xyz[info->tri.indexes[0]];
 	p2 = info->tri.xyz[info->tri.indexes[1]];
@@ -1169,6 +1218,12 @@ static void BIH_TestToTriangle(struct bihtrace_s *fte_restrict tr, const struct 
 		{{0, -1, 0}},
 		{{0, 0, -1}},
 	};
+
+	if (tr->turnback)
+	{
+		BIH_TriangleTurnedBack(tr, info, BIH_TestToTriangle);
+		return;
+	}
 
 	p1 = info->tri.xyz[info->tri.indexes[0]];
 	p2 = info->tri.xyz[info->tri.indexes[1]];
@@ -2160,7 +2215,7 @@ static qboolean BIH_Trace(model_t *model, int forcehullnum, const framestate_t *
 	key.nodes = m->cnodes;
 	key.contents = contents;
 	key.forcehullnum = forcehullnum;
-	key.flags = (capsule?1u:0u) | (axis?2u:0u) | (bih_sourceclip?4u:0u) | (bih_phybrushes?8u:0u) | (bih_phyfix?16u:0u) | (bih_oldwind?64u:0u) | (bih_vphys?128u:0u) | (bih_oldbevel?256u:0u) | (bih_vphysmdl?512u:0u) | (bih_oldscale?2048u:0u) | (bih_solidends?4096u:0u);
+	key.flags = (capsule?1u:0u) | (axis?2u:0u) | (bih_sourceclip?4u:0u) | (bih_phybrushes?8u:0u) | (bih_phyfix?16u:0u) | (bih_oldwind?64u:0u) | (bih_vphys?128u:0u) | (bih_oldbevel?256u:0u) | (bih_vphysmdl?512u:0u) | (bih_oldscale?2048u:0u) | (bih_solidends?4096u:0u) | (bih_turnback?8192u:0u);
 	key.bevels = pm_trisoup_bevels.ival;
 	key.rotated = pm_rotatedboxhulls.ival;
 	VectorCopy(start, key.v+0);
@@ -2245,6 +2300,7 @@ static qboolean BIH_TraceUncached(model_t *model, int forcehullnum, const frames
 		  COLUMN of that matrix -- and let boxdist do an oriented-box support instead
 		  of an axis-aligned one. */
 		tr.boxrotated = pm_rotatedboxhulls.ival?true:false;
+		tr.turnback = tr.boxrotated && bih_turnback;
 		VectorSet(tr.boxaxis[0], axis[0][0], axis[1][0], axis[2][0]);
 		VectorSet(tr.boxaxis[1], axis[0][1], axis[1][1], axis[2][1]);
 		VectorSet(tr.boxaxis[2], axis[0][2], axis[1][2], axis[2][2]);
@@ -2254,7 +2310,7 @@ static qboolean BIH_TraceUncached(model_t *model, int forcehullnum, const frames
 		VectorCopy(start, tr.startpos);
 		VectorCopy(end, tr.endpos);
 		VectorSet(tr.up, 0, 0, 1);
-		tr.boxrotated = false;
+		tr.boxrotated = tr.turnback = false;
 		VectorSet(tr.boxaxis[0], 1, 0, 0);
 		VectorSet(tr.boxaxis[1], 0, 1, 0);
 		VectorSet(tr.boxaxis[2], 0, 0, 1);

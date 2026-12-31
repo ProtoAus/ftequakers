@@ -998,6 +998,133 @@ void PM_PortalAxes(const vec3_t angles, vec3_t f, vec3_t r, vec3_t u)
 		VectorCopy(memo[h].axis[2], u);
 }
 
+/* Patch 3063: a door cuts away what lies BEHIND its plane. The ground, a pillar or a ledge before it stays solid, so the
+ * world is asked once more, only with what of the box is in front of the plane and inside the opening. Nothing solid there:
+ * the cut stays as it always was, to the bit. The way is taken in stretches, each as far as the next place where a side of
+ * the box passes a border: a side is cut either all along a stretch or not at all. A cut side stands still at its border,
+ * so that part of the box grows or shrinks; the smallest it gets, moved along and also held still at the border, covers it.
+ * to: how far of the way the door forgives.
+ * 0: nothing in the way (or the door faces along no axis of the map: its front part is no box), 1: *hit, -1: already in solid. */
+#define PM_DOOR_FRONT	(6/32.0f)	//in front begins here: the cut's 4/32, the 1/32 its rest starts further on, 1/32 of air
+#define PM_DOOR_EDGE	(3/64.0f)	//a floor or wall level with the opening's edge is not inside it
+#define PM_DOOR_TOUCH	(1/128.0f)	//less than this is a touch: a few of the last bits of a place far out in the map
+#define PM_DOOR_AHEAD	16
+static int PM_DoorFront(const physent_t *door, vec4_t *planes, const float *trmin, const float *trmax, const vec3_t start, const vec3_t end, float to, trace_t *hit)
+{
+	physent_t *world = &pmove.physents[0];
+	const float *f = planes[1], *r = planes[3], *u = planes[5];
+	const int k = fabsf(f[0]) > 0.99999f ? 0 : fabsf(f[1]) > 0.99999f ? 1 : 2;
+	float back[2], half = 0.5f * (trmax[k] - trmin[k]), from = 0, next, first;
+	vec3_t low, high, mins, maxs, less, more, a, b, p, q, still;
+	int i, leg, legs, held;
+	qboolean met;
+	trace_t tr;
+
+	if (fabsf(f[k]) <= 0.99999f || !world->model || world->model->loadstate != MLS_LOADED)
+		return 0;
+	for (i = 0; i < 2; i++)
+		back[i] = f[k] > 0 ? (i ? end : start)[k] + trmin[k] - door->origin[k] : door->origin[k] - (i ? end : start)[k] - trmax[k];
+	if (min(back[0], back[1]) >= PM_DOOR_FRONT)
+		return 0;
+	if (back[0] > PM_DOOR_FRONT)
+		from = (back[0] - PM_DOOR_FRONT) / (back[0] - back[1]);
+	if (back[1] < -half && back[1] < back[0])	//no further than to where his middle passes the plane
+		to = min(to, max(0, (back[0] + half) / (back[0] - back[1])));
+	if (from > to)
+		return 0;	//he is not at the door within what it forgives
+	for (i = 0; i < 3; i++)
+	{
+		float edge = fabsf(r[i]) * door->portalhalf[0] + fabsf(u[i]) * door->portalhalf[1] - PM_DOOR_EDGE;
+		low[i] = i != k ? door->origin[i] - edge : f[k] > 0 ? door->origin[k] + PM_DOOR_FRONT : -INFINITY;
+		high[i] = i != k ? door->origin[i] + edge : f[k] > 0 ? INFINITY : door->origin[k] - PM_DOOR_FRONT;
+	}
+
+	for (;; from = next)
+	{
+		next = to;
+		for (i = 0; i < 3; i++)
+			if (start[i] != end[i])
+			{
+				float at = (low[i] - trmin[i] - start[i]) / (end[i] - start[i]);
+				if (at > from + 1e-5f && at < next)
+					next = at;
+				at = (high[i] - trmax[i] - start[i]) / (end[i] - start[i]);
+				if (at > from + 1e-5f && at < next)
+					next = at;
+			}
+		VectorInterpolate(start, from, end, a);
+		VectorInterpolate(start, next, end, b);
+
+		held = 0;
+		legs = 8;
+		for (i = 0; i < 3; i++)
+		{
+			float middle = 0.5f * (a[i] + b[i]);
+			mins[i] = trmin[i];
+			maxs[i] = trmax[i];
+			still[i] = max(a[i], b[i]);
+			if (middle + trmax[i] > high[i])
+			{
+				maxs[i] = high[i] - still[i];
+				held |= (a[i] != b[i]) << i;
+			}
+			if (middle + trmin[i] < low[i])
+			{
+				still[i] = min(a[i], b[i]);
+				mins[i] = low[i] - still[i];
+				held |= (a[i] != b[i]) << i;
+			}
+			if (mins[i] >= maxs[i])
+				legs = 0;	//nothing of him is in front here
+		}
+		first = 1;
+		for (leg = 0; leg < legs; leg++)
+		{
+			if (leg & ~held)
+				continue;
+			for (i = 0; i < 3; i++)
+			{
+				p[i] = (leg & (1<<i)) ? still[i] : a[i];
+				q[i] = (leg & (1<<i)) ? still[i] : b[i];
+			}
+			if (leg && VectorEquals(p, q))
+				continue;
+			bih_turnback = 1;	//this box is not square
+			met = PM_TransformedHullCheckFull(world->model, PE_FRAMESTATE, p, q, mins, maxs, &tr, world->origin, world->angles, world->scale, NULL);
+			if (met && (tr.startsolid || tr.allsolid) && !VectorEquals(start, end))
+			{	//a move that begins in it, or that only touches it to the last bit: then he may slide and leave, but come no nearer,
+				//so look further along. Not for a place, or he would be let out a little inside a pillar
+				for (i = 0; i < 3; i++)
+				{
+					less[i] = mins[i] + PM_DOOR_TOUCH;
+					more[i] = maxs[i] - PM_DOOR_TOUCH;
+					q[i] = p[i] + PM_DOOR_AHEAD * (q[i] - p[i]);
+				}
+				met = less[0] < more[0] && less[1] < more[1] && less[2] < more[2] &&
+					PM_TransformedHullCheckFull(world->model, PE_FRAMESTATE, p, q, less, more, &tr, world->origin, world->angles, world->scale, NULL);
+				tr.fraction *= PM_DOOR_AHEAD;
+			}
+			bih_turnback = 0;
+			if (!met)
+				continue;
+			if (tr.startsolid || tr.allsolid)
+				return -1;
+			if (tr.fraction < first)
+			{
+				first = tr.fraction;
+				*hit = tr;
+			}
+		}
+		if (first < 1)
+		{
+			hit->fraction = from + (next - from) * first;
+			return 1;
+		}
+		if (next >= to)
+			return 0;
+	}
+}
+
 static void PM_PortalCSG(physent_t *portal, int entnum, float *trmin, float *trmax, vec3_t start, vec3_t end, trace_t *trace)
 {
 	vec4_t planes[7];	//far, near, right, left, up, down; 6: the feet against the bottom edge (P756)
@@ -1275,6 +1402,21 @@ static void PM_PortalCSG(physent_t *portal, int entnum, float *trmin, float *trm
 	   below the gate above and deliberately above both gates below -- forgiving the
 	   wall and travelling through it are separate permissions, which is the whole
 	   lesson of 214 and 215. */
+	if (linked && PMSRC_IS_NEW(movevars.sourceversion) && trace->entnum <= 0 &&
+		(wasstartsolid || fabs(DotProduct(trace->plane.normal, planes[1])) >= 0.5f))
+	{	//Patch 3063: the wall he straddles is forgiven, what stands in front of the door is not
+		trace_t front;
+		int before = PM_DoorFront(portal, planes, trmin, trmax, start, end, bestfrac, &front);
+		if (before < 0)
+			return;
+		if (before && front.fraction < bestfrac)
+		{
+			front.entnum = trace->entnum;
+			*trace = front;
+			VectorInterpolate(start, trace->fraction, end, trace->endpos);
+			return;
+		}
+	}
 	trace->startsolid = trace->allsolid = false;
 	if (linked)
 	{
