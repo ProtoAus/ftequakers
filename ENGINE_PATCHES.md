@@ -1,5 +1,20 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 3066 — A run continued from a save keeps its recording on the website (server QC only: sv_lobby.qc, sv_timer.qc)
+
+**Problem.** A run continued from a save is recorded into the saved run's file, and that file's header names the saved run. The recorder keeps the id of the run in hand when the save was loaded (`rec_rec_rid`), and the finish posted that one. The website compares the two, finds another run and drops the recording: the time stands, with no replay and nothing to check. It happened whenever another recorded run was in hand at the load, after a map change or a lobby restart too. With no run in hand the finish carried no id, and the website linked it.
+
+**Change.** When a continued run's file is finished, `SV_RecOtherId` reads the id in its header. If it is another one, the finish is posted without an id (`Lobby_RunBody`), as in the case that always worked. Ordinary runs are not read and post what they posted before.
+- The saved run's id is not posted instead. Built and tried: the saved run's own stage times then showed the continued run's recording, and that id also decides other things about that run.
+- A held recording is not asked (`rec_held_metadata` is 0 everywhere).
+- Recordings dropped before stay as they are. The engine commit is these notes.
+
+**Verified (31 Dec, Linux).** A private server of 0.2.25 with a private copy of the website and one scripted player:
+- 18 finishes: ordinary ones, continued once and three times, one save finished twice, after a map change, after a lobby restart, a stage, a bonus, a bonus save with a main run in hand, left and resumed. With the game code of 0.2.25, the control, the website keeps 8 recordings and drops 10. With this change it keeps all 18, each once, and every finish is posted once. The checker passes 16 and refuses the two that were left and resumed, as it does with any such run.
+- The saved run finished or given up before the save is continued: its stage times keep showing its own recording.
+- The posts of ordinary runs have the same fields and fixed values with both. Server QC compiles without warnings.
+- The public client of 0.2.25 joins a server with this game code, moves and chats.
+
 ## Patch 3065 — Letting go of duck never puts a player into a prop (mover_crouch.c, mover.h, pm_mover.c, pmove.h, cl_main.c, sv_phys.c, sv_user.c, sv_main.c, server.h, sv_moverbox.inc; pm_mover_test.c, pm_player_test.c)
 
 **Problem.** Whoever let go of duck in the air close above a prop made of triangles, a ramp or the ground in front of it for example, could end up inside it and stop dead, at any speed, until he pressed duck again. Ducking, jumping and letting go in the same tick is enough. That came with the new movement of 0.2.22: the files with the crouching and the tick are the same from there to 0.2.24. It was tried with 0.2.24. Patch 3063 makes the ground in front of a map's door solid and so brings it to the last 16 units before a door as well.
