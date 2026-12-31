@@ -7,6 +7,7 @@
 #include <limits.h>
 #include <assert.h>
 #include <float.h>
+#include <new>
 #include "iqm.h"
 
 #define ASSERT(c) if(c) {}

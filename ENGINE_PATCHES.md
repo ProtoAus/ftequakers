@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 3061 — CMake in Debug and with older compilers (plugin.c, iqm/util.h)
+
+**Problem.** After Patch 3059 the project's own CMake test on GitHub still stopped in two places that did not show on this PC. GCC 15 did not know placement `new` in iqm/util.h, which GCC 16 gets from another header. In a Debug build the server did not link: five functions of plugin.c that pass a plugin's input on to the client were in it, too.
+
+**Change.** iqm/util.h asks for `<new>` itself. The five functions are for programs with a client only, like the table that names them.
+
+**Verified.** CMake on Linux with GCC 16, all 20 targets, Release and Debug: no error (Debug was not tried in Patch 3059). GCC 15 is not on this PC; the test on GitHub shows it after the push. A client or server built with `make` stays as it was: the client keeps the five functions, an optimised server had dropped them before.
+
 ## Patch 3060 — Setup scripts and links name a tag instead of an old commit (tools/dlss/setup-linux.py, setup-proton-nr.py, README.md; no engine or plugin file)
 
 **Problem.** The two DLSS setup scripts fetch three engine files from this repository by the number of one commit, and the Windows guide links the source ZIP of patch 2672. Both break when old commits and tags are no longer there.

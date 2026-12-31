@@ -2232,6 +2232,7 @@ plugcorefuncs_t plugcorefuncs =
   it was recorded into now says so.  Accelerometer and Gyroscope are included even
   though neither is journalled today -- the point is the mark, and leaving two of five
   entries un-marked would be a gap that is invisible until someone uses them.*/
+#ifdef HAVE_CLIENT	/*a server without optimising kept these, and has none of what they call*/
 void IN_SynthOrigin(qboolean on);	/*Patch 625, in_generic.c*/
 static void QDECL Plug_IN_KeyEvent(unsigned int devid, int down, int keycode, int unicode)
 {
@@ -2275,6 +2276,7 @@ static void QDECL Plug_IN_Gyroscope(unsigned int devid, float pitch, float yaw, 
 #endif
 	IN_Gyroscope(devid, pitch, yaw, roll);
 }
+#endif
 
 static void *QDECL PlugBI_GetEngineInterface(const char *interfacename, size_t structsize)
 {
