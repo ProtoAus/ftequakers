@@ -77,6 +77,11 @@ vfsfile_t *QDECL FS_OpenVFS(const char *filename, const char *mode, enum fs_rela
 
 #include "fs.h"
 searchpathfuncs_t *QDECL FSSTDIO_OpenPath(vfsfile_t *mustbenull, searchpathfuncs_t *parent, const char *filename, const char *desc, const char *prefix);
+//fs_stdio.c asks these before it opens a file: no recording to guard here.
+qboolean FS_TASCheckOSOpen(const char *name, const char *mode) {return true;}
+qboolean FS_TASNoteFileOpen(const char *name, int fd) {return true;}
+void FS_TASNoteDirectory(searchpathfuncs_t *handle, const char *name) {}
+void FS_TASForgetDirectory(searchpathfuncs_t *handle) {}
 static searchpath_t filesystem;
 int FS_FLocateFile(const char *filename, unsigned int lflags, flocation_t *loc)
 {

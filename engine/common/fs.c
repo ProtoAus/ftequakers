@@ -9847,7 +9847,9 @@ qboolean FS_ChangeGame(ftemanifest_t *man, qboolean allowreloadconfigs, qboolean
 	//loaded yet, so every destination is closeable. (The tail of COM_InitFilesystem, which is
 	//where you would expect this, runs before com_gamepath is assigned at all.) QKU_ReplayJournal
 	//runs once per process, so a mid-session gamedir change -- where packs ARE open -- skips it.
+#ifndef MASTERONLY
 	QKU_ReplayJournal();
+#endif
 
 	{
 		qboolean oldhome = com_homepathenabled;

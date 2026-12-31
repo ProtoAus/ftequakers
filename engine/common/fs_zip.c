@@ -99,7 +99,7 @@ void *zlib_handle;
 
 # endif
 
-#ifndef Z_U4
+#if !defined(Z_U4) && !defined(ZLIBNG_VERNUM)	//zlib-ng has the type but not the define
 #define z_crc_t uLongf
 #endif
 

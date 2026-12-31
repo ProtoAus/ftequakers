@@ -162,15 +162,6 @@ typedef struct
 void *QDECL COM_AsyncStart(void (QDECL *func)(void *ctx), void *ctx);
 void QDECL COM_AsyncFinish(void *handle);
 
-#ifdef MULTITHREAD
-#if defined(_WIN32) && defined(_DEBUG)
-void Sys_SetThreadName(unsigned int dwThreadID, char *threadName);
-#endif
-
-void Sys_ThreadsInit(void);
-//qboolean Sys_IsThread(void *thread);
-qboolean Sys_IsMainThread(void);
-qboolean Sys_IsThread(void *thread);
 /* FTESurf Patch 1467: per-thread storage for tas_rollout_batch's workers -- POINTERS and plain flags only. GCC 16's
  * native TLS on mingw took a thread-local array's or struct's plain address (.refptr: the TLS template) for indexed
  * writes, so a thread-local pmove lost a worker's velocity changes; state lives in plain structs reached through
@@ -184,6 +175,16 @@ qboolean Sys_IsThread(void *thread);
 #else
 #define FTE_TLS		/* no per-thread storage: tas_rollout_batch keeps to one thread */
 #endif
+
+#ifdef MULTITHREAD
+#if defined(_WIN32) && defined(_DEBUG)
+void Sys_SetThreadName(unsigned int dwThreadID, char *threadName);
+#endif
+
+void Sys_ThreadsInit(void);
+//qboolean Sys_IsThread(void *thread);
+qboolean Sys_IsMainThread(void);
+qboolean Sys_IsThread(void *thread);
 void *Sys_CreateThread(char *name, int (*func)(void *), void *args, int priority, int stacksize);
 void Sys_WaitOnThread(void *thread);
 void Sys_DetachThread(void *thread);

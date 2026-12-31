@@ -1,5 +1,27 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 3059 — The CMake build works again (CMakeLists.txt, engine/Makefile, plugins/Makefile, quakedef.h, sys.h, common.c, fs.c, fs_zip.c, shader.h, vk_fsr4.cpp, iwebiface.c, iqm/util.h)
+
+**Problem.** `cmake` could not build the engine: it stopped in all but a few targets. d3lm2 reported it with a fix in pull request #1. Three `make` rules also failed in a fresh checkout, because the folder they unpack into did not exist.
+
+**Change.** By d3lm2 (Jon Daniel), pull request #1, brought to today's files:
+- The file lists in CMakeLists.txt name the files that were added since (AG movement, updater, held-run files, receipt, sound decoders, LZMA, BLAKE2b, Ed25519). `pr_cmds.c` and `sv_user.c` are in the common list, for a client without a server.
+- `ctype.h` in quakedef.h; the placement operators that C++ has itself are out of iqm/util.h; the SDL2 and OpenXR rules make their folder first.
+
+Added to it:
+- `FTE_TLS` was only known to files built with `MULTITHREAD`, but pmove.h and com_bih_ts.h use it everywhere. It is defined once in sys.h, for all. (The pull request defined it again in both headers.)
+- The HL2 plugin's list names `mod_phy.c`, `img_ccraw.c` and its LZMA reader.
+- With zlib-ng in place of zlib, `fs_zip.c` took its table for the wrong type.
+- The master server and the small web server link again: they leave out the updater and two debug commands, and answer the file guard of recordings themselves.
+- `vk_fsr4.cpp` asked for Vulkan's headers even in a build without Vulkan. `iqm.cpp` could not read shader.h.
+
+Not taken from the pull request: a line in engine/Makefile that deletes the folder of ready-built libraries at every call of `make`.
+
+**Verified.**
+- CMake on Linux with GCC, all targets, with and without Vulkan's headers: before, 66 files did not compile and 4 of 20 targets were built; now all 20 are, without an error. The server that comes out of it starts and reads its settings; the client was not run.
+- `make`, as a release is built (client, server, HL2 plugin and run graphs, Linux), before and after with the same stamp: the client's and the server's 435 object files compared function by function. Two functions have other machine code, `FSZIP_UpdateKeys` (this PC has zlib-ng, so that is the fix above) and `Key_BindListCompare` (`tolower` from ctype.h). The rest is the same but for line numbers, and the two plugins but for the time they were packed.
+- Not tested: CMake with Bullet, Qt or in Debug (the project's own test on GitHub does that after the push), the SDL2 and OpenXR rules (they download), Windows and macOS. The 32-bit Windows build on GitHub fails for other reasons, as before.
+
 ## Patch 3058 — Maps converted from other games: textures and light in the right places (plugins/hl2/mod_vbsp.c)
 
 **Problem.** Some maps were converted from another game: 33 of the 315 here, such as df_dfwc2021-2, df_kool_frost and df_skate12. Their walls and floors were a jumble of wrong pieces of texture, light and shadow, and curved surfaces were flat. In such a map every face is a list of triangles over points of its own (lumps 37 to 39, one primitive a face), and the game lump `pmti` holds four floats for each of these points: its place in the texture and its place in the face's light. The loader did not know `pmti`. It drew the face's rough outline and worked both places out from the texinfo's axes, which do not fit these faces.

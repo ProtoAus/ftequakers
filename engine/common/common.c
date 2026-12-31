@@ -7019,7 +7019,9 @@ void COM_Init (void)
 #endif
 	COM_InitFilesystem ();
 
+#ifndef MASTERONLY
 	QKU_Init();	//quakers: in-game delta updater. after the filesystem, so com_gamepath is known.
+#endif
 
 	Cvar_Register (&host_mapname, "Scripting");
 	Cvar_Register (&developer, "Debugging");
@@ -7040,15 +7042,19 @@ void COM_Init (void)
 	Cvar_Register (&pm_trisoup_bevels, NULL);	//Patch 258
 	Cvar_Register (&pm_rotatedboxhulls, NULL);	//Patch 320
 	Cvar_Register (&bih_tracecache, NULL);	//Patch 1266
+#ifndef MASTERONLY
 	{
 		extern void BIH_TraceStats_f(void);
 		Cmd_AddCommandD("bih_tracestats", BIH_TraceStats_f, "Debug: show collision cache statistics, then reset them.");
 	}
+#endif
 	Cvar_Register (&pm_physentcull, NULL);	//Patch 1714
+#ifndef MASTERONLY
 	{
 		extern void PM_PhysentStats_f(void);
 		Cmd_AddCommandD("pm_physentstats", PM_PhysentStats_f, "Debug: show movement culling statistics, then reset them.");
 	}
+#endif
 	Cvar_Register (&pm_ladderprobe, NULL);	//Patch 260, temporary
 	Cvar_Register (&pm_portalcsg_scanall, NULL);	//Patch 283
 	Cvar_Register (&pm_skipent_portals, NULL);		//Patch 283

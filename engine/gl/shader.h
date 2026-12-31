@@ -345,6 +345,7 @@ typedef struct shaderpass_s {
 #endif
 } shaderpass_t;
 
+#ifndef __cplusplus	//iqm.cpp reads this header too, and C++ keeps the names of the pass's lists inside the struct
 // FTESurf Patch 2764: the pass gives every vertex the same colour (no vertex colour, normal or position is read).
 fte_inlinestatic qboolean Shader_PassOneColour(const shaderpass_t *pass)
 {
@@ -363,6 +364,7 @@ fte_inlinestatic qboolean Shader_PassOneColour(const shaderpass_t *pass)
 		return false;
 	}
 }
+#endif
 
 typedef struct
 {

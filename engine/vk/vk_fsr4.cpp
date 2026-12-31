@@ -1,8 +1,8 @@
 /* FTESurf: AMD FSR 4 through AMD's own signed DLLs (FSR SDK 2.4, Vulkan), which exist for 64-bit Windows only. Nothing
  * of AMD's is linked or shipped: a player who wants it puts the DLLs in the "fsr" folder beside the game. AMD's loader
  * picks the best version the card can run, so a card without FSR 4 gets AMD's FSR 3.1 from the same DLL. */
-#include "vk_fsr3.h"
 #ifdef VKQUAKE
+#include "vk_fsr3.h"
 #if defined(_WIN32) && defined(_WIN64)
 #include <windows.h>
 #include <cfloat>
