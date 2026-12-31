@@ -1,5 +1,36 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 3065 — Letting go of duck never puts a player into a prop (mover_crouch.c, mover.h, pm_mover.c, pmove.h, cl_main.c, sv_phys.c, sv_user.c, sv_main.c, server.h, sv_moverbox.inc; pm_mover_test.c, pm_player_test.c)
+
+**Problem.** Whoever let go of duck in the air close above a prop made of triangles, a ramp or the ground in front of it for example, could end up inside it and stop dead, at any speed, until he pressed duck again. Ducking, jumping and letting go in the same tick is enough. That came with the new movement of 0.2.22: the files with the crouching and the tick are the same from there to 0.2.24. It was tried with 0.2.24. Patch 3063 makes the ground in front of a map's door solid and so brings it to the last 16 units before a door as well.
+- In the air the box grows downwards by up to 18 units when a player gets up, and the mover asks first whether there is room (`Mover_RoomToStand`, and `Crouch_StandOnFloorBelow` for a floor just below). The question goes to `PM_TestPlayerPosition`, which reads `allsolid`. For a prop made of triangles that is never set, see Patch 3064, so the answer is always yes.
+
+**Change.** Numbers 25 to 30, with the setting below.
+- `Crouch_IntoSomething`: before the box grows, a trace of no length asks whether the tall box at its new place begins inside something. If it does, and the low box he has now does not, there is no room and he stays ducked until there is, as over blocks.
+- Whoever is inside something already gets up as before, or he could be kept down there.
+- Blocks and patches set both marks together, so the answer changes only at props made of triangles. The question for room itself stays as it is.
+- **New setting `pm_crouchroom`, 1.** Recordings carry it as `crouchroom=1`, the last name in their list of settings. A recording without the name replays with 0, the answer of before, so every older one stays exact. A server with 0 writes the list as before, letter for letter. No new number.
+- `walkkeyspeed` stays with number 27 alone. The other numbers do not get it because a name comes after it; `SV_PMPinText` writes the new name by itself.
+- `SV_PMPinNames`, the names a recording must have, does not count it, and neither does the checksum of a save (`SV_PMSnapshotPin`): saves and parked runs of 0.2.24 are still accepted. A parked run that goes on here gets a new `pm` row, so its first part replays with the old answer and its second with the new one.
+- **The program that checks recordings has to be updated before the servers that make them.** An older one skips the name it does not know, replays with the old answer and says HOLD to a good run in which a player let go of duck close above such a prop.
+- A client of before on a new server predicts the old answer and is corrected.
+
+**Verified.**
+- The mover's own test has five new cases (77 checks now): letting go of duck while jumping, falling, flying over a floor and standing under a ceiling, over ground that the question for room does not see, and starting inside. Nobody is put into anything, and the way is the same as over blocks to the last bit. Without the check four of them fail.
+- tools/test_crouch_props.py in World of Surf: the same with both controls (no check, setting off), and the recorder's list: the old line unchanged, the new name last, missing is 0, nothing demands it, a save's checksum the same.
+- Surfing on surf_kitsune2 with duck let go up to six times in a play, starts inside something left out. Away from the doors, 1,254 plays: the last build with the movement before stops nobody, 0.2.24 stops 816, this one nobody. At the doors, 1,331 plays: 0, 748 and 0.
+- 8,114 free starts in front of the linked doors of 11 maps, jump and letting go in the same tick: 54 are held only in 0.2.24, 6 in both, none only here.
+- Random keys, with Patches 3063 and 3064: 14,736 plays at every way through a linked door of 11 maps. Nobody is held who was not before; 27 are held only in 0.2.24.
+- 4,320 plays on 52 maps without doors with the settings of all six numbers: 4,318 the same to the last bit; in the other two, on kz_persia, 0.2.24 puts the player into a prop.
+- 265 recordings of players, on a PC (x86-64) and on ARM: every one comes out as with 0.2.24. On ARM an old recording that contains the case passes on 0.2.24 and here, 1,867 of 1,867 ticks.
+- With real clients: a run parked on a server of 0.2.24 and continued on this one. In the first half the player was stuck after each of ten jumps, in the second after none, and the run finished.
+- Two recordings from there, on a PC. One made on this engine alone, in which the check acts ten times: PASS here. 0.2.24 says HOLD to it (132 of 1,867 states differ), and so does this engine once the name is taken out of the line, from the same tick on. The continued run, on a copy without the parked clock: PASS. Without the name in the second half it is held from there, and with the name in the first half too from the first half on. So each half needs its own answer and gets it.
+- Real clients on surf_kitsune2 at 8 places, 0 and 100 ms, 0.2.24 and this one on both sides, 24 passes for each of the four pairs. On a server of 0.2.24 the player is held in 9 of 24, with either client; on this one never. A client of 0.2.24 on this server sees one jerk of 12 to 35 units when he lets go where it expects to be stuck, and is right again after it.
+- Duck let go while going through a door, from 6 ticks before it to 16 behind, at every way that lets a ducked player through (11 maps): 13,664 plays, 144 held only in 0.2.24, none here.
+- With the setting 0, 2,880 plays away from the doors are the same to the last bit as 0.2.24.
+- Time of a tick with all three patches, 0.2.24 first, in microseconds: walking 32.5 and 32.5, hopping 29.5 and 30, standing on a prop 17.5 and 17, pressing against a wall 11.5 and 18.5.
+**Not tested.** A player's own screen. The checker refuses every run that was continued after a parked clock, before this patch as well, so the two halves of such a run were compared on a copy without that clock.
+
 ## Patch 3064 — Whoever hangs on a wall by a hair gets loose (mover_tick.c, pm_mover.c, mover.h, pmovetst.c, pmove.h; pm_mover_test.c)
 
 **Problem.** A player could hang on a prop, and no key got him away. Two things came together.

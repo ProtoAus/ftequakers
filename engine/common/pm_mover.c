@@ -86,6 +86,7 @@ static void PMMover_Rules (mover_rules_t *r, float tick, float width)
 	r->rising_grip = 0.25f;
 	r->keep_air_grip = surf || ahop;
 	r->crouch_weakens_air_keys = surf;
+	r->crouch_sees_props = movevars.crouchroom > 0;
 
 	r->box_width = width;
 	r->height_stand = PMMover_Or(movevars.standheight, 62);

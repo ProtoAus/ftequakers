@@ -415,6 +415,7 @@ typedef struct {
 	float	jumpzoffset;		//Momentum sv_jump_z_offset, 1.5. Takeoff is PINNED this far above the ground, not raised by it.
 	float	walkspeed;			//CS:S's slow walk. Scales maxspeed while the speed button is held.
 	float	walkkeyspeed;		//Patch 3045: the same for the walk key, which only the new ahop has. 0: no such key
+	float	crouchroom;			//Patch 3065: getting up never puts anybody into a prop. 0: a server or recording from before it
 	float	groundtracedist;	//Momentum sv_considered_on_ground. How far down the floor is looked for. 2 == Source.
 	float	bumpcount;			//Momentum sv_ramp_bumpcount, 8. The most traces one tick's move may take; Source ships 4.
 	float	snaptoground;		//Momentum sv_snap_to_ground. 0: a walker is never put back down onto a floor that falls away.

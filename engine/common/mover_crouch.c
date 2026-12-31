@@ -230,6 +230,28 @@ static void Crouch_WayUp (mover_state_t *s, const mover_rules_t *r, const mover_
 
 /* ----- legs drawn up after a jump ----- */
 
+/* Would the tall box put somebody who is free now into something? fits does not see props made of triangles, but every sweep
+ * does, and whoever is in one hangs there. Whoever is in something already gets the old answer. */
+static int Crouch_IntoSomething (const mover_state_t *s, const vec3_t where, const mover_box_t *tall, const mover_rules_t *r,
+	const mover_world_t *w)
+{
+	mover_box_t	now;
+	mover_hit_t	hit;
+
+	if (!r->crouch_sees_props)
+	{
+		return 0;
+	}
+	w->sweep (w->ctx, where, where, tall, MOVER_WHY_ROOM, &hit);
+	if (!hit.began_inside && !hit.stayed_inside)
+	{
+		return 0;
+	}
+	Mover_Box (s, r, &now);
+	w->sweep (w->ctx, s->origin, s->origin, &now, MOVER_WHY_ROOM, &hit);
+	return !hit.began_inside && !hit.stayed_inside;
+}
+
 /* For a player in the air after a jump, with a low box and the key let go. If the legs would reach a floor when stretched, the
  * player is put on it in the tall box. Without this the low box would have to stay until the landing, since getting up in the
  * air needs the whole crouch_feet_up below the feet.
@@ -262,7 +284,7 @@ static int Crouch_StandOnFloorBelow (mover_state_t *s, const mover_rules_t *r, c
 
 	/* The way down was free for the low box only. The tall one has the same width, so its height is all that is new. */
 	box.maxs[2] = r->height_stand;
-	if (!w->fits (w->ctx, hit.end, &box))
+	if (!w->fits (w->ctx, hit.end, &box) || Crouch_IntoSomething (s, hit.end, &box, r, w))
 	{
 		return 0;
 	}
@@ -412,7 +434,8 @@ int Mover_RoomToStand (const mover_state_t *s, const mover_rules_t *r, const mov
 	 * the head would touch from here keeps the player low, however much room there is below. */
 	Crouch_MakeBox (r, r->height_stand, &tall);
 	if (w->fits (w->ctx, where, &tall)
-		&& (s->on_floor || s->slide || w->fits (w->ctx, s->origin, &tall)))
+		&& (s->on_floor || s->slide || w->fits (w->ctx, s->origin, &tall))
+		&& !Crouch_IntoSomething (s, where, &tall, r, w))
 	{
 		return 1;
 	}

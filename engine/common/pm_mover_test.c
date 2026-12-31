@@ -857,6 +857,101 @@ static int MT_Hanging (void)
 	return fails;
 }
 
+/* ------------------------------------------------------------------------------------- letting go of duck, Patch 3065 */
+
+typedef struct
+{
+	const char	*name;
+	float		place[3], velocity[3];
+	int			low, jump;		/* starts in the low box; presses jump in the first tick */
+	int			ends;			/* 1 on the floor in the tall box, 2 still low, 3 no matter */
+} mtletgo_t;
+
+/* Holds duck for some ticks and lets go. Returns in how many ticks he was inside something after it, though free before it. */
+static int MT_LetGo (int play, const mover_world_t *w, int sees, const mtletgo_t *c, int hold, mover_state_t *s, unsigned long long *hash)
+{
+	mover_rules_t rules;
+	mover_report_t rep;
+	mover_input_t in;
+	mover_box_t box;
+	mover_hit_t hit;
+	int i, inside = 0, was = 0;
+
+	MT_Rules(&rules, play);
+	rules.crouch_sees_props = sees;
+	memset(s, 0, sizeof(*s));
+	s->floor_ent = MOVER_NO_ENT;
+	s->floor_normal[2] = 1;
+	s->grip = 1;
+	s->low_box = c->low;
+	s->crouch = c->low ? MOVER_CROUCH_DOWN : MOVER_CROUCH_STANDING;
+	for (i = 0; i < 3; i++)
+	{
+		s->origin[i] = c->place[i];
+		s->velocity[i] = c->velocity[i];
+	}
+	*hash = 14695981039346656037ull;
+	for (i = 0; i < 200; i++)
+	{
+		memset(&in, 0, sizeof(in));
+		in.keys = (i < hold ? CROUCH : 0) | (c->jump && !i ? JUMP : 0);
+		Mover_Tick(s, &in, &rules, w, &rep);
+		*hash = MT_Hash(*hash, s->origin, sizeof(s->origin));
+		*hash = MT_Hash(*hash, s->velocity, sizeof(s->velocity));
+		*hash = MT_AddInt(*hash, s->low_box);
+		Mover_Box(s, &rules, &box);
+		MT_Sweep(NULL, s->origin, s->origin, &box, MOVER_WHY_ROOM, &hit);
+		if (hit.began_inside && !was)
+			inside++;
+		was = hit.began_inside;
+	}
+	return inside;
+}
+
+static int MT_Crouching (void)
+{
+	static const mover_world_t blocks = {NULL, MT_Sweep, MT_Through, MT_Contents, MT_Fits};
+	static const mover_world_t triangles = {NULL, MT_Sweep, MT_Through, MT_Contents, MT_FitsBlind};
+	static const mtletgo_t letgo[] =
+	{
+		{"jumps out of a duck", {100, 0, MT_GAP}, {0, 0, 0}, 1, 1, 1},
+		{"falls ducked", {100, 0, 40}, {0, 0, 0}, 1, 0, 1},
+		{"flies ducked over a floor", {-300, 0, 12}, {200, 0, -40}, 1, 0, 1},
+		{"stands ducked under a ceiling", {500, 350, MT_GAP}, {0, 0, 0}, 1, 0, 2},
+	};
+	static const mtletgo_t inside = {"is inside already", {100, 0, -4}, {0, 0, 0}, 1, 0, 3};
+	mover_state_t a, b, c, d;
+	unsigned long long ha, hb, hc, hd;
+	int i, hold, play, fails = 0, ok, old, bad, plays;
+
+	for (i = 0; i < (int)(sizeof(letgo)/sizeof(letgo[0])); i++)
+	{
+		for (play = MT_SURF, ok = 1, old = bad = plays = 0; play <= MT_HL2PRE; play++)
+			for (hold = 0; hold < 40; hold++, plays++)
+			{
+				bad += !!MT_LetGo(play, &triangles, 1, &letgo[i], hold, &a, &ha);
+				MT_LetGo(play, &blocks, 1, &letgo[i], hold, &b, &hb);
+				MT_LetGo(play, &blocks, 0, &letgo[i], hold, &c, &hc);
+				old += !!MT_LetGo(play, &triangles, 0, &letgo[i], hold, &d, &hd);
+				ok &= ha == hb && hb == hc;		/* as over blocks, and there nothing has changed */
+				ok &= letgo[i].ends == 1 ? a.on_floor && !a.low_box && a.origin[2] >= 0 : a.low_box;
+			}
+		ok &= !bad && old;
+		Con_Printf(ok ? "  ^2ok^7   P3065 %s and lets go: never inside a prop in %i plays, %i without the rule\n" :
+			"  ^1FAIL^7 P3065 %s and lets go: of %i plays %i without the rule and %i with it end inside a prop, or not as over blocks\n", letgo[i].name, plays, old, bad);
+		fails += !ok;
+	}
+	for (play = MT_SURF, ok = 1; play <= MT_HL2PRE; play++)
+		for (hold = 0; hold < 40; hold++)
+		{
+			MT_LetGo(play, &triangles, 1, &inside, hold, &a, &ha);
+			MT_LetGo(play, &triangles, 0, &inside, hold, &b, &hb);
+			ok &= ha == hb;
+		}
+	Con_Printf(ok ? "  ^2ok^7   P3065 %s: as before\n" : "  ^1FAIL^7 P3065 %s: not as before\n", inside.name);
+	return fails + !ok;
+}
+
 /* Returns the number of failed checks. record: print the results as they are now, in the form of the table. */
 int PMMover_SelfTest (int record)
 {
@@ -904,7 +999,7 @@ int PMMover_SelfTest (int record)
 			fails++;
 		}
 	}
-	return fails + (record ? 0 : MT_Hanging());
+	return fails + (record ? 0 : MT_Hanging() + MT_Crouching());
 }
 
 #ifdef MOVER_STANDALONE

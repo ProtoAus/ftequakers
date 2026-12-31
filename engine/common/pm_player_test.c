@@ -36,6 +36,7 @@ void PMPlayer_TestSettings (int number)
 	movevars.duckspeed			= 0.34f;
 	movevars.walkspeed			= 0.52f;
 	movevars.walkkeyspeed		= 0;
+	movevars.crouchroom			= true;
 	movevars.duckheight			= 45;
 	movevars.viewheight			= 64;
 	movevars.duckviewheight		= 47;

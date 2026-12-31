@@ -157,6 +157,7 @@ cvar_t	pm_fixrampbugs		 = CVARFD("pm_fixrampbugs", "1", CVAR_SERVERINFO, "Server
 cvar_t	pm_rampretrace		 = CVARFD("pm_rampretrace", "0.2", CVAR_SERVERINFO, "Does nothing any more: only the movement before 0.2.22 read it. Its value is still written into every recording.");
 cvar_t	pm_walkspeed		 = CVARFD("pm_walkspeed", "0", CVAR_SERVERINFO, "CS:S's CS_PLAYER_SPEED_WALK_MODIFIER: while the speed button is held, maxspeed is scaled by this. 0.52 is CS:S. 0 disables it, which is what every non-Source game on this engine wants - they use Quake's clientside cl_movespeedkey instead. Needs the client's in_speedbutton set, or the button never reaches the server.");
 cvar_t	pm_walkkeyspeed		 = CVARFD("pm_walkkeyspeed", "0", CVAR_SERVERINFO, "Server setting, ahop with the new movement only: the top speed while the walk key (+walk) is held, as a share of sv_maxspeed. 0 no such key.");
+cvar_t	pm_crouchroom		 = CVARFD("pm_crouchroom", "1", CVAR_SERVERINFO, "Server setting: letting go of duck never puts a player into a ramp or ground made of triangles, he stays ducked until there is room. 0 as before Patch 3065, which is what a recording without this setting means.");
 cvar_t	pm_lockmovement		 = CVARFD("pm_lockmovement", "0", CVAR_NOTFROMSERVER, "Lock the movement ruleset. Every cvar that feeds the mover is restored to this game's default at each map load, and refused thereafter unless sv_cheats is 1. The engine default is 0, so this does nothing until a game asks for it in its default.cfg.");
 
 /*
@@ -3276,6 +3277,7 @@ void SV_SetSourceMoveVars(void)
 	movevars.jumpzoffset		= pm_jumpzoffset.value;
 	movevars.walkspeed			= pm_walkspeed.value;
 	movevars.walkkeyspeed		= pm_walkkeyspeed.value;
+	movevars.crouchroom			= pm_crouchroom.value;
 	movevars.groundtracedist	= pm_groundtracedist.value;
 	movevars.bumpcount			= pm_bumpcount.value;
 	movevars.snaptoground		= pm_snaptoground.value;
@@ -3362,7 +3364,7 @@ static cvar_t *pms_lockedmovevars[] =
 	&pm_staminarecovery,&pm_normalizejump,	&pm_jumpaddrise,
 	&pm_jumpzoffset,
 	&pm_walkspeed,		&pm_groundtracedist,&pm_bumpcount,
-	&pm_walkkeyspeed,										//Patch 3045
+	&pm_walkkeyspeed,	&pm_crouchroom,						//Patch 3045, 3065
 	&pm_snaptoground,	&pm_groundquadrants,&pm_fixslopes,
 	&pm_fixedges,		&pm_fixrampbugs,	&pm_rampretrace,
 	&pm_ladders,		&pm_ladderdampen,	&pm_ladderangle,	//Patch 260

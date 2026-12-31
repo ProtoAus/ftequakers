@@ -3777,6 +3777,7 @@ void CL_CheckServerInfo(void)
 		//cl_movespeedkey, and scaling maxspeed here as well would halve it twice.
 		movevars.walkspeed = Q_atof(InfoBuf_ValueForKey(&cl.serverinfo, "pm_walkspeed"));
 		movevars.walkkeyspeed = Q_atof(InfoBuf_ValueForKey(&cl.serverinfo, "pm_walkkeyspeed"));	//Patch 3045
+		movevars.crouchroom = Q_atof(InfoBuf_ValueForKey(&cl.serverinfo, "pm_crouchroom"));	//Patch 3065: a server that does not say it plays the old way
 		//FTESurf Patch 172.  ALL FOUR default non-zero, so all four need the
 		//`*s?:` form rather than the bare Q_atof above -- see the note on
 		//pm_normalizejump.  A missing key here would predict ground detection

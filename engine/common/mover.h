@@ -339,6 +339,8 @@ typedef struct
 	float				crouch_feet_up;			/* how far the feet move up when crouching in the air, units, 0 or more */
 	float				crouch_down_ms;			/* time to go down, ms, 0 = at once; only on a floor or a slide, in the air always at once */
 	float				crouch_up_ms;			/* time to get up, ms, 0 = at once; only on a floor or a slide, in the air always at once */
+	int					crouch_sees_props;		/* 1 = nobody is put into something by getting up; 0 = not looked at, as in recordings
+											 * from before Patch 3065: fits does not see props made of triangles */
 	int					crouch_weakens_air_keys;	/* 1 = crouching weakens the keys in the air too, 0 = on the floor only */
 
 	/* jump */
@@ -650,7 +652,8 @@ void Mover_Crouch (mover_state_t *s, const mover_input_t *in, const mover_rules_
 
 /* 1 if there is room for the tall box, otherwise 0. where gets the place of the feet after standing up: the origin on
  * a floor and on a slide (on_floor or slide not 0), crouch_feet_up lower in the air. Without room, or if the box is tall
- * already (low_box 0), where is the origin; in the second case the answer is 1. Changes nothing else. */
+ * already (low_box 0), where is the origin; in the second case the answer is 1. Changes nothing else.
+ * With crouch_sees_props there is no room either where the tall box would begin inside something while the low one is free. */
 int Mover_RoomToStand (const mover_state_t *s, const mover_rules_t *r, const mover_world_t *w, vec3_t where);
 
 /* How far down the player is, 0 standing to 1 down, even in time. For the eye, see Mover_Eye, which bends the value for a soft

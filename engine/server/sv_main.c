@@ -6539,7 +6539,7 @@ void SV_InitLocal (void)
 	extern	cvar_t	pm_normalizejump;
 	extern	cvar_t	pm_jumpaddrise;
 	extern	cvar_t	pm_jumpzoffset;
-	extern	cvar_t	pm_walkspeed, pm_walkkeyspeed;
+	extern	cvar_t	pm_walkspeed, pm_walkkeyspeed, pm_crouchroom;
 	extern	cvar_t	pm_groundtracedist;
 	extern	cvar_t	pm_bumpcount;
 	extern	cvar_t	pm_snaptoground;
@@ -6668,6 +6668,7 @@ void SV_InitLocal (void)
 	Cvar_Register (&pm_jumpzoffset,			cvargroup_serverphysics);
 	Cvar_Register (&pm_walkspeed,			cvargroup_serverphysics);
 	Cvar_Register (&pm_walkkeyspeed,		cvargroup_serverphysics);
+	Cvar_Register (&pm_crouchroom,			cvargroup_serverphysics);
 	Cvar_Register (&pm_groundtracedist,		cvargroup_serverphysics);
 	Cvar_Register (&pm_bumpcount,			cvargroup_serverphysics);
 	Cvar_Register (&pm_snaptoground,		cvargroup_serverphysics);

@@ -319,12 +319,14 @@ const char *sv_pmpin_names[SV_PMPIN_COUNT] =
 	"fixrampbugs", "rampretrace", "viewscale", "ladders", "ladderdampen",
 	"ladderangle", "slide",
 	"momlimit", "momcool", "momslide",	//Patch 882: mover 10's inputs
-	"walkkeyspeed"	//Patch 3045: only number 27 has it (SV_PMPinNames)
+	"walkkeyspeed",	//Patch 3045: only number 27 has it (SV_PMPinNames)
+	"crouchroom"	//Patch 3065: only where it is 1 (SV_PMPinText), and never asked for
 };
-//How many of the names a recording of this number carries. All others stay as they were, letter for letter.
+//How many of the names a recording of this number must carry. All others stay as they were, letter for letter. Not the last one,
+//which a recording from before Patch 3065 does not have: a save's sum (SV_PMSnapshotPin) goes over these names, too.
 int SV_PMPinNames(const float *pin)
 {
-	return PMSRC_PINPLAYS(pin[0]) == PMSRC_NEWAHOP && pin[1] == PHYSMODE_SOURCE ? SV_PMPIN_COUNT : SV_PMPIN_WALKKEY;
+	return PMSRC_PINPLAYS(pin[0]) == PMSRC_NEWAHOP && pin[1] == PHYSMODE_SOURCE ? SV_PMPIN_CROUCHROOM : SV_PMPIN_WALKKEY;
 }
 
 //The movement a pin's number means, or 0 when this engine does not have it: a number up to PMSRC_OLDMOVER (Patch 3054), one it has
@@ -381,6 +383,7 @@ void SV_PMPinFill(float *v)
 	*o++ = movevars.slide;
 	*o++ = pmove.momlimit;	*o++ = pmove.momcool;	*o++ = pmove.momslide;
 	*o++ = PMMover_WalkKey() ? movevars.walkkeyspeed : 0;
+	*o++ = movevars.physicsmode == PHYSMODE_SOURCE && movevars.crouchroom > 0;
 	if (o - v != SV_PMPIN_COUNT)
 		Sys_Error("SV_PMPinFill: %i values for %i names", (int)(o - v), SV_PMPIN_COUNT);
 	v[0] = SV_PMSrcVer(v);
@@ -401,7 +404,16 @@ static size_t SV_PMTokens(const char *const *names, const float *v, int n, char 
 }
 size_t SV_PMPinText(const float *v, char *out, size_t outsz)
 {
-	return SV_PMTokens(sv_pmpin_names, v, SV_PMPinNames(v), out, outsz);
+	size_t len = SV_PMTokens(sv_pmpin_names, v, SV_PMPinNames(v), out, outsz);
+	if (len && v[SV_PMPIN_CROUCHROOM])
+	{
+		if (Q_snprintfz(out + len, outsz - len, " %s=1", sv_pmpin_names[SV_PMPIN_CROUCHROOM]))
+		{
+			*out = 0; return 0;
+		}
+		len = strlen(out);
+	}
+	return len;
 }
 size_t SV_PMStateText(const pmsourcestate_t *st, char *out, size_t outsz)
 {
@@ -492,13 +504,16 @@ qboolean SV_PMTextChunk(const char *text, int idx, char *out, size_t outsz)
 }
 
 /* The reader's half (pm_recsim).  Tokens matched BY NAME; returns how many of
-   the table's names the text supplied (missing ones keep *v's prior value). */
+   the table's names the text supplied (missing ones keep *v's prior value; not
+   "crouchroom", which a text leaves out where it is 0: a text is always a whole one.
+   It is not counted, so the count is the one SV_PMPinNeed asks for). */
 int SV_PMPinParse(const char *text, float *v)
 {
 	int i, found = 0;
 	qboolean seen[SV_PMPIN_COUNT] = {0};	//Patch 882: a repeated name counts once
 	char tok[64];
 	const char *s = text;
+	v[SV_PMPIN_CROUCHROOM] = 0;
 	while (*s)
 	{
 		const char *e = s, *eq;
@@ -511,7 +526,7 @@ int SV_PMPinParse(const char *text, float *v)
 			if (eq)
 				for (i = 0; i < SV_PMPIN_COUNT; i++)
 					if (!strncmp(tok, sv_pmpin_names[i], eq - tok) && !sv_pmpin_names[i][eq - tok])
-						{ v[i] = atof(eq + 1); found += !seen[i]; seen[i] = true; break; }
+						{ v[i] = atof(eq + 1); found += !seen[i] && i != SV_PMPIN_CROUCHROOM; seen[i] = true; break; }
 		}
 		s = *e ? e + 1 : e;
 	}
@@ -575,6 +590,7 @@ void SV_PMPinApply(const float *v)
 	pmove.momcool = (o[0] > 0 && o[0] <= 60) ? o[0] : 0;	o++;
 	pmove.momslide = (o[0] > 0 && o[0] < 16) ? (int)o[0] : 0;	o++;
 	movevars.walkkeyspeed = (o[0] > 0 && o[0] < 100) ? o[0] : 0;	o++;
+	movevars.crouchroom = o[0] > 0;	o++;
 	if (o - v != SV_PMPIN_COUNT)
 		Sys_Error("SV_PMPinApply: %i values for %i names", (int)(o - v), SV_PMPIN_COUNT);
 	//Patch 1589: a pin names no profile; a live server's own must not reach a replay.

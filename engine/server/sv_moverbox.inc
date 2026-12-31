@@ -193,6 +193,7 @@ static const mbfield_t mb_fields[] =
 	MB_FL("rotboxes", mb.tracecv[1], "pm_rotatedboxhulls"),
 	MB_FL("portalcsg", mb.tracecv[2], "pm_portalcsg_scanall"),
 	MB_FL("walkkeyspeed", movevars.walkkeyspeed, "new ahop: top speed with the walk key, as a share of maxspeed"),
+	MB_FL("crouchroom", movevars.crouchroom, "1 nobody gets up into a prop, 0 as before Patch 3065"),
 #undef MBSECT
 };
 #undef MB_FL

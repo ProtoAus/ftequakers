@@ -458,8 +458,9 @@ enum serverprotocols_e
 	//note, nq is nq+
 };
 
-#define SV_PMPIN_COUNT 74	//FTESurf Patch 346: entries in sv_pmpin_names (sv_user.c)
-#define SV_PMPIN_WALKKEY 73	//Patch 3045: "walkkeyspeed", the last one; written for the new ahop alone, 0 where it is missing
+#define SV_PMPIN_COUNT 75	//FTESurf Patch 346: entries in sv_pmpin_names (sv_user.c)
+#define SV_PMPIN_WALKKEY 73	//Patch 3045: "walkkeyspeed", written for the new ahop alone, 0 where it is missing
+#define SV_PMPIN_CROUCHROOM 74	//Patch 3065: "crouchroom", written where it is 1. Missing is 0: the recording is from before it. Nothing demands it
 #define SV_PMPIN_COUNT_PRE882 70	//Patch 882: the names a pin below mover 10 publishes (SV_PMPinNeed)
 #define SV_PMPIN_FIXRAMPBUGS 63	//Patch 492: "fixrampbugs" in that table; SV_PMPinFill checks the name
 #define SV_PMPIN_FIXSLOPES 61	//Patch 1709: "fixslopes"; SV_PMSrcVer checks the name
