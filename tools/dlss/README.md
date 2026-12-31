@@ -65,7 +65,7 @@ curl -fLO https://raw.githubusercontent.com/ProtoAus/ftequakers/main/tools/dlss/
 
 ## Guided setup (Windows x64)
 
-1. Close the game. [Download the engine source ZIP for patch 2672](https://github.com/ProtoAus/ftequakers/archive/refs/tags/patch-2672.zip) or use a trusted checkout of this repository. Extract the **whole ZIP** somewhere outside the game. You do not need to build the engine.
+1. Close the game. [Download the engine source ZIP](https://github.com/ProtoAus/ftequakers/archive/refs/tags/patch-3060.zip) or use a trusted checkout of this repository. Extract the **whole ZIP** somewhere outside the game. You do not need to build the engine.
 2. Open `tools\dlss` in the extracted folder. Double-click [`setup-windows.cmd`](setup-windows.cmd) and pick the game directory containing `ftesurf64.exe`, or drag that directory onto the script. Do not run as administrator.
 3. Choose **Both**, **NR only** or **SR only**, check the download summary, then confirm. The helper can fetch the runtimes itself; don't download them separately first.
 4. Start the game on Vulkan and open **Settings → Graphics**. Nothing is enabled automatically. [Try NR](#try-neural-rendering-windows-x64) or [turn on DLSS](#super-resolution--dlaa-windows-x64-or-linux-x86-64).

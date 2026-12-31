@@ -16,7 +16,7 @@ import tempfile
 
 RAW = 'https://raw.githubusercontent.com'
 NVIDIA = RAW + '/NVIDIA/DLSS/v310.9.16'
-ENGINE = RAW + '/ProtoAus/ftequakers/c5cf0a8bc69325f64dce6b2ecd15a5dfb01c223e'
+ENGINE = RAW + '/ProtoAus/ftequakers/patch-3060'
 VK_TAG = 'vulkan-sdk-1.3.275.0'
 VK_URL = f'https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/{VK_TAG}.tar.gz'
 VK_SHA = 'fcd2136a9feb0402820b334d8242773462cc47ed397aa20c8f4d04f7ea18d810'

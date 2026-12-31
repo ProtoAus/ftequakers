@@ -22,7 +22,7 @@ FEED = 'https://proto.bar/ftesurf/update.json'
 GAME = 'https://dl.proto.bar/ftesurf/ftesurf-{0}.7z'
 RAW = 'https://raw.githubusercontent.com'
 NVIDIA = RAW + '/NVIDIA/DLSS/v310.9.16'
-ENGINE = RAW + '/ProtoAus/ftequakers/c5cf0a8bc69325f64dce6b2ecd15a5dfb01c223e'
+ENGINE = RAW + '/ProtoAus/ftequakers/patch-3060'
 NR = ('https://d1oqksizpb0e3d.cloudfront.net/rtx-remix-ngx_sdk_dlnr@2.7z',
       '4bb8651b3ac2180f23df1f39422c489810a13d445a94dc836c876c18c93ecefe')
 VK_TAG = 'vulkan-sdk-1.3.275.0'

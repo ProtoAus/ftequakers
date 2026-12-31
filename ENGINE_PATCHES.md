@@ -1,5 +1,13 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 3060 — Setup scripts and links name a tag instead of an old commit (tools/dlss/setup-linux.py, setup-proton-nr.py, README.md; no engine or plugin file)
+
+**Problem.** The two DLSS setup scripts fetch three engine files from this repository by the number of one commit, and the Windows guide links the source ZIP of patch 2672. Both break when old commits and tags are no longer there.
+
+**Change.** They name the tag `patch-3060`. The scripts still check every file against its SHA-256, so a tag that points elsewhere cannot slip other bytes in. World of Surf's side of this patch takes out the off-ramp measuring tools (`tools/offramp_*`, 64 files): they hooked into the movement that left with Patch 3054 and refused every engine after patch-3053.
+
+**Verified.** The scripts' own tests (5 and 6). The six files named in them have the wanted SHA-256 at this commit. After the push both download addresses are fetched and compared.
+
 ## Patch 3059 — The CMake build works again (CMakeLists.txt, engine/Makefile, plugins/Makefile, quakedef.h, sys.h, common.c, fs.c, fs_zip.c, shader.h, vk_fsr4.cpp, iwebiface.c, iqm/util.h)
 
 **Problem.** `cmake` could not build the engine: it stopped in all but a few targets. d3lm2 reported it with a fix in pull request #1. Three `make` rules also failed in a fresh checkout, because the folder they unpack into did not exist.
