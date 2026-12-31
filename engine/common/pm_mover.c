@@ -931,6 +931,48 @@ static qboolean PMMover_LiftIsSpeed (const pmmover_t *m)
 	return (slide & MOVER_SLIDE_NO_GRAVITY) != 0;
 }
 
+/* A tick, and once more if it led nowhere because the jamb of a door's exit held him (Patch 3064): he may only touch it, to the
+ * last bit. So he gets the usual gap of 1/32 beside it, and that counts if he then comes further out of the door. A tick that
+ * gets him anywhere is never made again. */
+static void PMMover_MakeTick (pmmover_t *m)
+{
+	const mover_state_t before = m->state;
+	mover_state_t stays;
+	mover_report_t told;
+	mover_box_t box;
+	vec3_t out, side, way;
+	int i, axes;
+
+	PM_JambHeld(out);
+	Mover_Tick(&m->state, &m->input, &m->rules, &m->world, &m->report);
+	if (!m->report.went_nowhere || !VectorCompare(m->state.origin, before.origin) || !PM_JambHeld(out))
+		return;
+	stays = m->state;
+	told = m->report;
+	Mover_Box(&before, &m->rules, &box);
+	for (axes = 1; axes <= 2; axes++)
+		for (i = 0; i < 27; i++)
+		{
+			VectorSet(side, i % 3 - 1, i / 3 % 3 - 1, i / 9 - 1);
+			if (DotProduct(side, side) != axes || fabs(DotProduct(side, out)) > 0.5)
+				continue;
+			m->state = before;
+			VectorMA(before.origin, 1/32.0f, side, m->state.origin);
+			if (!Mover_Clear(m->state.origin, &box, &m->rules, &m->world))
+				continue;
+			m->overdoor = false;
+			Mover_Tick(&m->state, &m->input, &m->rules, &m->world, &m->report);
+			VectorSubtract(m->state.origin, before.origin, way);
+			if (m->report.crossed || DotProduct(way, out) > 1/128.0f)
+			{
+				m->report.had_to_be_freed = 1;
+				return;
+			}
+		}
+	m->state = stays;
+	m->report = told;
+}
+
 /* Did a changed gravity really alter this tick? The same tick again on a copy with the usual gravity, before the real one
  * runs; pmove comes back as it was, except for places in its list of touched things past the end. The answer is no only if
  * both ticks end the same: place, speed, view, floor, what was touched and how fast. A door in the copy counts as yes. */
@@ -947,7 +989,7 @@ static void PMMover_UsualGravity (const pmmover_t *m, pmmover_t *usual, qboolean
 	usual->world.ctx = usual;
 	usual->rules.gravity_factor = 1;
 	usual->silent = true;
-	Mover_Tick(&usual->state, &usual->input, &usual->rules, &usual->world, &usual->report);
+	PMMover_MakeTick(usual);
 	*door = pmove.portalcrossings != crossings;
 	memcpy(&pmove, head, sizeof(head));
 	memcpy((qbyte*)&pmove + from, input, sizeof(input));
@@ -1051,7 +1093,7 @@ void PMMover_Tick (pmmover_t *m)
 	if (gravity)
 		PMMover_UsualGravity(m, &usual, &door);
 
-	Mover_Tick(&m->state, &m->input, &m->rules, &m->world, &m->report);
+	PMMover_MakeTick(m);
 
 	if (gravity && (door || !PMMover_EndsAlike(m, &usual)))
 		PMPlayer_NoteGravity();

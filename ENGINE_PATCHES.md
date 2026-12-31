@@ -1,5 +1,30 @@
 # Engine patches (fteqw `fteqw64.exe`)
 
+## Patch 3064 — Whoever hangs on a wall by a hair gets loose (mover_tick.c, pm_mover.c, mover.h, pmovetst.c, pmove.h; pm_mover_test.c)
+
+**Problem.** A player could hang on a prop, and no key got him away. Two things came together.
+- **The question for room does not see props made of triangles.** `PM_TestPlayerPosition` asks whether a trace stays in solid all the way (`allsolid`). For such a prop a trace that begins inside says `startsolid`, never `allsolid`, at any depth. So the answer to "is there room here" is always yes, `Mover_Free`, which frees players who are inside something, asks that first and never acts, and every move from there begins in solid and goes nowhere. **Do not trust that question near such a prop**; `Mover_Clear` asks for a way out as well. A door's exit asks the same question and does not see them either. That stays as it is, because an answer that changed would change recordings.
+- Every move stops 1/32 before the thing it meets, so nobody should get there. But far out in a map a place is only known to 1/1024, and a step shorter than 1/32 can end exactly on a face.
+
+On surf_kitsune2, 102 of 7,200 walks along the ramp's foot at the doors ended like that. A second place is the jamb of a door's exit, level with the opening. Who touches it to the last bit begins the way out of the opening in solid, and that way is not taken. Patch 3063 keeps the player properly outside such a wall, so more walks met it (276 instead of 62 of 2,400 along the wall at one door of ahop_follow_freeman): the two patches belong together.
+
+**Change.** Numbers 25 to 30. After a tick that led nowhere, and only then, the mover asks why.
+- `Mover_Tick`: the place has not changed, there is room, and all six ways along the axes begin inside something. Then the player is put 1/32 to the side, along one axis if that is enough, at a place with room from where the way down is open, and the tick is made again from the old speed. If there is no such place he stays.
+- `PMMover_MakeTick`: the place has not changed and the exit of a door held him because the rest of the way began in solid. Then the same 1/32, beside the way out, and it counts only if he comes further out of the door by it.
+- Before the 26 places are tried, one trace asks for a box that is smaller by 1/32 on every side. If that begins inside something, no place 1/32 away can be free, so a player deep inside a prop costs one trace in a tick and not dozens.
+- A tick that gets the player anywhere is never made again, so nothing changes for anybody who is not stuck, and recordings replay as before. No new setting and no new number.
+- A player freed along a wall keeps his speed. The tick in which he meets a jamb or the end of a foot head on still takes it, because that tick got him somewhere; from there he starts again.
+
+**Verified.**
+- The mover's own test has a new part for this and passes (72 checks). Without the repair 4 of them fail, with only one of the six ways asked 1, and with a repair on every tick 5. A player deep inside a prop costs one question in a tick; without the first trace it was 32.
+- The tests of the door code in World of Surf (tools/test_portal_carveexit.py, _rim, _collision) pass, each with controls that must fail.
+- The stuck walks, against Patch 3063 alone: 7,200 along the ramp's foot, 3,552 along the sides of surf_kitsune2's 28 doors, 2,400 and 864 at the jambs, 700 that start on the face itself: everyone who hung goes through or walks on. Along the foot 10 of the 49 who hung there lose their speed once.
+- **Only who is stuck.** 15,912 plays with the settings of all six numbers: 2,154 differ, each of them first in a tick in which the player had not moved before. The 77,114 plays through all doors: not one tick made again. 30,719 plays on 313 maps, standing still and pressing against walls: not one; 8 plays on surf_funhouse_v1 differ, where moving things are at another time. 7,082 plays with walks and hops on 115 maps, about 1,150 to 1,230 for each number, against the engine before both patches: 4.98 million ticks and 73,238 landings the same to the last bit.
+- Time of a tick for a player who hangs, 0.2.24 first: 78 and 88 microseconds in a prop, 16 and 367 at the dearest place, where all 26 places are tried in every tick.
+- Client and server, Linux and Windows, without a new warning.
+
+**Not tested.** A player's own screen. Far out in a map the exit of a door can still put somebody into a prop made of triangles; he is freed if there is a way out within 1/32, else he stays, as before. 11 plays on bhop_canals begin in a wedge in front of a door and stay in it, with and without this patch.
+
 ## Patch 3063 — A map's door no longer cuts away the ground in front of it (pmovetst.c, com_bih.c, com_bih_ts.h; tools/test_bih_triangle.py)
 
 **Problem.** While a player's box touches the plane of a linked_portal_door, the map inside the opening does not count, or the wall the door sits in would stop him. That went for both sides of the plane. On bhop_canals the ground in front of two doors is higher than the lower edge of the opening (131 to 135 at `portal_12to13`) and a little higher than the exit place, so whoever turned back through the canal sank up to 130 units into the ground and stood in front of a wall of it. On ahop_medieval a player on top of the pillar in front of `infinite_2` came out inside the pillar in front of `infinite_1`.

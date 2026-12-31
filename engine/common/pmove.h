@@ -529,6 +529,7 @@ int PM_LadderEntPlane (vec3_t origin, vec3_t normal);	//FTESurf Patch 1655: a Go
 int PM_PointContents (vec3_t point);
 qboolean PM_TestPlayerPosition (vec3_t point, qboolean ignoreportals);
 qboolean PM_AnyPortals (void);	//FTESurf Patch 206: the movement's plain trace sites need to know
+qboolean PM_JambHeld (vec3_t dir);	//Patch 3064: a trace since the last call was held at the exit of a door
 #ifndef __cplusplus
 struct trace_s PM_PlayerTrace (vec3_t start, vec3_t stop, unsigned int solidmask);
 struct trace_s PM_PlayerTraceWithContact (vec3_t start, vec3_t stop, unsigned int solidmask, qboolean *contact);

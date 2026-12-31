@@ -447,7 +447,7 @@ static void Tick_End (mover_state_t *s, const mover_input_t *in, const mover_rul
 
 /* ----- the tick ----- */
 
-void Mover_Tick (mover_state_t *s, const mover_input_t *in, const mover_rules_t *r, const mover_world_t *w, mover_report_t *rep)
+static void Tick_Once (mover_state_t *s, const mover_input_t *in, const mover_rules_t *r, const mover_world_t *w, mover_report_t *rep)
 {
 	mover_input_t	keys;			/* own copy of the input, with the keys that really act in this tick */
 	mover_floor_t	f;				/* always the latest look at the floor */
@@ -514,6 +514,102 @@ void Mover_Tick (mover_state_t *s, const mover_input_t *in, const mover_rules_t 
 	}
 
 	Tick_End (s, in, r, &f, area, rep);
+}
+
+
+/* Rounding can leave the box exactly on the face of something, without the gap that every sweep leaves. There is room, so
+ * nobody frees the player, but every way from there begins inside: he hangs, whatever he presses. */
+#define TICK_GAP	0.03125f
+#define TICK_CRUMB	0.0009765625f	/* more than rounding can take away */
+
+/* Do that many of the six ways along the axes, down first, all begin inside something? */
+static int Tick_BeginsInside (const vec3_t at, int ways, const mover_box_t *box, const mover_rules_t *r, const mover_world_t *w)
+{
+	mover_hit_t	hit;
+	vec3_t		to;
+	int			i;
+
+	for (i = 0; i < ways; i++)
+	{
+		Tick_Copy (at, to);
+		to[2 - i / 2] += (i & 1) ? r->floor_gap : -r->floor_gap;
+		w->sweep (w->ctx, at, to, box, MOVER_WHY_WAY_OUT, &hit);
+		if (!hit.began_inside && !hit.stayed_inside)
+		{
+			return 0;
+		}
+	}
+	return 1;
+}
+
+int Mover_Clear (const vec3_t at, const mover_box_t *box, const mover_rules_t *r, const mover_world_t *w)
+{
+	return w->fits (w->ctx, at, box) && !Tick_BeginsInside (at, 1, box, r, w);
+}
+
+/* For a player whose tick led nowhere: gives him the usual gap again, along one axis if that is enough. Only from a place
+ * with room to one with room from where the ways are open. The box is much wider than the step, so nothing is stepped over. */
+static int Tick_Loosen (mover_state_t *s, const mover_rules_t *r, const mover_world_t *w)
+{
+	mover_box_t	box, small;
+	vec3_t		place;
+	int			axes, i, x, y, z;
+
+	Mover_Box (s, r, &box);
+	if (!w->fits (w->ctx, s->origin, &box))
+	{
+		return 0;
+	}
+
+	/* What is left of the box when the gap comes off every side is part of the box at each of the places below. If that much is
+	 * inside something, none of them is free. So a player who is deeper in costs one sweep a tick, not sixty. */
+	small = box;
+	for (i = 0; i < 3; i++)
+	{
+		small.mins[i] += TICK_GAP + TICK_CRUMB;
+		small.maxs[i] -= TICK_GAP + TICK_CRUMB;
+	}
+	if (Tick_BeginsInside (s->origin, 1, &small, r, w) || !Tick_BeginsInside (s->origin, 6, &box, r, w))
+	{
+		return 0;
+	}
+	for (axes = 1; axes <= 3; axes++)
+	{
+		for (i = 0; i < 27; i++)
+		{
+			x = i % 3 - 1;
+			y = i / 3 % 3 - 1;
+			z = i / 9 - 1;
+			if (x * x + y * y + z * z != axes)
+			{
+				continue;
+			}
+			place[0] = s->origin[0] + x * TICK_GAP;
+			place[1] = s->origin[1] + y * TICK_GAP;
+			place[2] = s->origin[2] + z * TICK_GAP;
+			if (Mover_Clear (place, &box, r, w))
+			{
+				Tick_Copy (place, s->origin);
+				return 1;
+			}
+		}
+	}
+	return 0;
+}
+
+void Mover_Tick (mover_state_t *s, const mover_input_t *in, const mover_rules_t *r, const mover_world_t *w, mover_report_t *rep)
+{
+	mover_state_t	before;
+
+	before = *s;
+	Tick_Once (s, in, r, w, rep);
+	if (rep->went_nowhere && s->origin[0] == before.origin[0] && s->origin[1] == before.origin[1] && s->origin[2] == before.origin[2]
+		&& Tick_Loosen (&before, r, w))
+	{
+		*s = before;
+		Tick_Once (s, in, r, w, rep);
+		rep->had_to_be_freed = 1;
+	}
 }
 
 

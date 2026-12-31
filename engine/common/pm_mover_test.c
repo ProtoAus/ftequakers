@@ -716,6 +716,147 @@ static int MT_Run (const mtcase_t *c, mtresult_t *got)
 	return ticks;
 }
 
+/* ------------------------------------------------------------------------------------------------- hanging, Patch 3064 */
+
+/* Far from the middle of a map a step can round to a gap of exactly 0. Then there is room, but every way begins inside: MT_Sweep
+ * does the same, and this answers as the map does. */
+static int MT_FitsTouching (void *ctx, const vec3_t at, const mover_box_t *box)
+{
+	mover_box_t less = *box;
+	int i;
+
+	for (i = 0; i < 3; i++)
+	{
+		less.mins[i] += 1/128.0f;
+		less.maxs[i] -= 1/128.0f;
+	}
+	return MT_Fits(ctx, at, &less);
+}
+
+/* The answer for a map whose every wall and floor is a prop made of triangles: there seems to be room everywhere. */
+static int MT_FitsBlind (void *ctx, const vec3_t at, const mover_box_t *box)
+{
+	(void)ctx; (void)at; (void)box;
+	return 1;
+}
+
+/* Counts how often the way out of a hanging is asked for. */
+static int mt_waysout;
+static void MT_SweepCounted (void *ctx, const vec3_t from, const vec3_t to, const mover_box_t *box, int why, mover_hit_t *out)
+{
+	mt_waysout += why == MOVER_WHY_WAY_OUT;
+	MT_Sweep(ctx, from, to, box, why, out);
+}
+
+/* A place where a player gets nowhere. 0: every way begins inside, from every place. 1: only from that place, and not the way up. */
+static int mt_openway;
+static const float mt_closedplace[3] = {600, 0, MT_GAP};
+static void MT_SweepClosed (void *ctx, const vec3_t from, const vec3_t to, const mover_box_t *box, int why, mover_hit_t *out)
+{
+	(void)ctx; (void)box; (void)why;
+	MT_Nothing(to, out);
+	if (mt_openway && (memcmp(from, mt_closedplace, sizeof(mt_closedplace)) || to[2] > from[2]))
+		return;
+	MT_Nothing(from, out);
+	out->share = 0;
+	out->ent = 0;
+	out->contents = MT_SOLID;
+	out->began_inside = 1;
+}
+static int MT_ThroughClosed (void *ctx, mover_body_t *body, const vec3_t to, mover_hit_t *out)
+{
+	MT_SweepClosed(ctx, body->origin, to, &body->box, MOVER_WHY_MOVE, out);
+	return 0;
+}
+
+/* Walks for some ticks from a place where he stands still. Returns how often he was freed, and what the first tick did. */
+static int MT_Walk (int play, const mover_world_t *w, const float *place, const float *shift, float forward, float yaw, int count, mover_state_t *first, mover_state_t *last)
+{
+	mover_rules_t rules;
+	mover_report_t rep;
+	mover_input_t in;
+	int i, freed = 0;
+
+	MT_Rules(&rules, play);
+	memset(last, 0, sizeof(*last));
+	last->floor_ent = MOVER_NO_ENT;
+	last->floor_normal[2] = 1;
+	last->grip = 1;
+	for (i = 0; i < 3; i++)
+		last->origin[i] = place[i] + shift[i];
+	memset(&in, 0, sizeof(in));
+	in.forward = forward;
+	in.view[1] = yaw;
+	for (i = 0; i < count; i++)
+	{
+		Mover_Tick(last, &in, &rules, w, &rep);
+		freed += !!rep.had_to_be_freed;
+		if (!i)
+			*first = *last;
+	}
+	return freed;
+}
+
+static int MT_Hanging (void)
+{
+	static const mover_world_t exact = {NULL, MT_Sweep, MT_Through, MT_Contents, MT_Fits};
+	static const mover_world_t touching = {NULL, MT_Sweep, MT_Through, MT_Contents, MT_FitsTouching};
+	static const mover_world_t closed = {NULL, MT_SweepClosed, MT_ThroughClosed, MT_Contents, MT_FitsTouching};
+	static const struct {const char *name; float place[3], shift[3], forward, yaw;} hang[] =
+	{
+		{"at a wall, walks along it", {1184, 300, MT_GAP}, {-MT_GAP, 0, 0}, 450, 90},
+		{"at a wall, walks away", {1184, 300, MT_GAP}, {-MT_GAP, 0, 0}, 450, 180},
+		{"at a wall, no key", {1184, 300, MT_GAP}, {-MT_GAP, 0, 0}, 0, 0},
+		{"in a corner", {1184, 44, MT_GAP}, {-MT_GAP, -MT_GAP, 0}, 450, 180},
+	};
+	static const mover_world_t counted = {NULL, MT_SweepCounted, MT_Through, MT_Contents, MT_FitsBlind};
+	static const float deep[][3] = {{1600, 0, -30}, {1000, 100, -63}};
+	static const float none[3] = {0, 0, 0}, gaps[] = {1/1024.0f, 1/128.0f, 1/64.0f, 1/32.0f, 0.5f};
+	mover_state_t a, b, enda, endb;
+	int i, k, play, freed, fails = 0, ok;
+
+	for (i = 0; i < (int)(sizeof(hang)/sizeof(hang[0])); i++)
+	{	/* the first tick is the one he would have made with the usual gap, and he never hangs again */
+		for (play = MT_SURF, ok = 1, freed = 0; play <= MT_HL2PRE; play++)
+		{
+			const int once = MT_Walk(play, &touching, hang[i].place, none, hang[i].forward, hang[i].yaw, 30, &a, &enda);
+			const int never = MT_Walk(play, &touching, hang[i].place, hang[i].shift, hang[i].forward, hang[i].yaw, 30, &b, &endb);
+			const float x = enda.origin[0] - hang[i].place[0], y = enda.origin[1] - hang[i].place[1];
+			ok &= once == 1 && !never && !memcmp(a.origin, b.origin, sizeof(a.origin)) && !memcmp(a.velocity, b.velocity, sizeof(a.velocity)) &&
+				a.on_floor && b.on_floor && !memcmp(enda.origin, endb.origin, sizeof(enda.origin)) && (!hang[i].forward || x*x + y*y > 30*30);
+			freed += once;
+		}
+		Con_Printf(ok ? "  ^2ok^7   P3064 hangs %s: freed once in each kind of play\n" : "  ^1FAIL^7 P3064 hangs %s: freed %i times in %i kinds of play, or goes on wrongly\n", hang[i].name, freed, MT_HL2PRE + 1);
+		fails += !ok;
+	}
+	for (play = MT_SURF, ok = 1; play <= MT_HL2PRE; play++)
+		for (i = 0; i < (int)(sizeof(gaps)/sizeof(gaps[0])); i++)
+			for (k = 0; k < 8; k++)
+			{	/* who has a gap is left alone, whatever he pushes against */
+				const float place[3] = {1184 - gaps[i], 44 - gaps[i], MT_GAP};
+				ok &= !MT_Walk(play, &touching, place, none, 450, k*45.0f, 30, &a, &enda);
+				ok &= !MT_Walk(play, &exact, place, none, 450, k*45.0f, 30, &b, &endb);
+				ok &= !memcmp(enda.origin, endb.origin, sizeof(enda.origin)) && !memcmp(enda.velocity, endb.velocity, sizeof(enda.velocity));
+			}
+	Con_Printf(ok ? "  ^2ok^7   P3064 pushes against a wall and a corner: left alone\n" : "  ^1FAIL^7 P3064 pushes against a wall and a corner: not left alone\n");
+	fails += !ok;
+	for (mt_openway = 0; mt_openway < 2; mt_openway++)
+	{	/* no better place near, or a way is open after all. Without the help at a seam, which would move him by itself */
+		ok = !MT_Walk(MT_BARE, &closed, mt_closedplace, none, 450, 0, 5, &a, &enda) && !memcmp(enda.origin, mt_closedplace, sizeof(mt_closedplace));
+		Con_Printf(ok ? "  ^2ok^7   P3064 %s: stays\n" : "  ^1FAIL^7 P3064 %s: was moved\n", mt_openway ? "a way is open" : "no better place near");
+		fails += !ok;
+	}
+	for (i = 0, ok = 1, freed = 0; i < (int)(sizeof(deep)/sizeof(deep[0])); i++)
+	{	/* deep inside a prop nobody is near a way out: one question in each tick, not all 26 places */
+		mt_waysout = 0;
+		ok &= !MT_Walk(MT_BARE, &counted, deep[i], none, 450, 0, 10, &a, &enda) && mt_waysout <= 10 && !memcmp(enda.origin, deep[i], sizeof(deep[i]));
+		freed += mt_waysout;
+	}
+	Con_Printf(ok ? "  ^2ok^7   P3064 deep inside a prop: %i questions in 20 ticks\n" : "  ^1FAIL^7 P3064 deep inside a prop: %i questions in 20 ticks, or was moved\n", freed);
+	fails += !ok;
+	return fails;
+}
+
 /* Returns the number of failed checks. record: print the results as they are now, in the form of the table. */
 int PMMover_SelfTest (int record)
 {
@@ -763,7 +904,7 @@ int PMMover_SelfTest (int record)
 			fails++;
 		}
 	}
-	return fails;
+	return fails + (record ? 0 : MT_Hanging());
 }
 
 #ifdef MOVER_STANDALONE

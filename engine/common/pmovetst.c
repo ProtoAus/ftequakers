@@ -35,6 +35,7 @@ typedef struct
 	float		carveexit_frac;		// Patch 758: where PM_PortalCSG stopped at plane 0, see PM_CarveExitRest
 	vec3_t		carveexit_dir;		// ...and the door's forward, which the rest starts 1/16 along
 	int			carveexit_depth;
+	qboolean	jambheld;			// Patch 3064: see PM_JambHeld
 } pmt_state_t;
 static pmt_state_t pmt_main;
 static FTE_TLS pmt_state_t *pmt_ctx = &pmt_main;
@@ -46,6 +47,7 @@ void PM_ThreadState(void *state) { pmt_ctx = state ? state : &pmt_main; }
 #define pm_carveexit_frac	(pmt_ctx->carveexit_frac)
 #define pm_carveexit_dir	(pmt_ctx->carveexit_dir)
 #define pm_carveexit_depth	(pmt_ctx->carveexit_depth)
+#define pm_jambheld			(pmt_ctx->jambheld)
 FTE_TLS int pm_threadabort;
 static cvar_t *pm_propcol;	//sv_prop_collision, looked up on the main thread (PM_PrepareThreads or the first trace)
 void PM_PrepareThreads(void)
@@ -1828,6 +1830,16 @@ qboolean PM_AnyPortals (void)
 	return false;
 }
 
+/* Patch 3064: was a trace since the last call held at the exit of a door because the rest of its way began in solid? So it is
+   for a box that touches the jamb to the last bit. dir: the exit's forward. Only PMMover_MakeTick asks. */
+qboolean PM_JambHeld (vec3_t dir)
+{
+	qboolean held = pm_jambheld;
+	pm_jambheld = false;
+	VectorCopy(pm_carveexit_dir, dir);
+	return held;
+}
+
 /* Patch 758, mover 6: a trace PM_PortalCSG stopped at a linked door's front boundary
    carries on as an ordinary trace from 1/16 along the door's forward, 1/32 clear of the
    carve (a wall face within the carve's 1/8 slop is then behind the hull), so whatever
@@ -1846,6 +1858,7 @@ static trace_t PM_CarveExitRest(trace_t total, vec3_t start, vec3_t end, unsigne
 	pm_carveexit_depth++;
 	rest = PM_PlayerTrace(from, end, solidmask);
 	pm_carveexit_depth--;
+	pm_jambheld |= rest.startsolid || rest.allsolid;
 	if (rest.startsolid || rest.allsolid)
 		return total;
 	if (rest.fraction < 1)

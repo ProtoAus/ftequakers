@@ -876,6 +876,10 @@ void Mover_Deflect (const vec3_t in, const vec3_t normal, vec3_t out);
  * How it searches comes with the description of the travel file. */
 int Mover_Free (mover_state_t *s, const mover_rules_t *r, const mover_world_t *w, mover_report_t *rep);
 
+/* Can a box at this place get on: is there room, and does the way down not begin inside something? (Some worlds see room where
+ * every way begins inside.) */
+int Mover_Clear (const vec3_t at, const mover_box_t *box, const mover_rules_t *r, const mover_world_t *w);
+
 /* ----- fly ----- */
 
 /* One tick of free flight, for practice flight and watching: through walls and floors, without gravity. The caller calls it
@@ -907,7 +911,9 @@ void Mover_Fly (mover_state_t *s, const mover_input_t *in, const mover_rules_t *
  *   held the player. It judges floor and grip again when the box has changed in the air.
  * - It adds 1 to ticks_since_landing, up to MOVER_LANDING_TICKS_MAX.
  * - Frozen player: place, speed and posture stay, but the floor is still judged and written, and tired legs still rest.
- * The order of the steps comes with the description of the tick. */
+ * The order of the steps comes with the description of the tick.
+ * A player whose tick led nowhere because every way began inside something, although there is room, hangs: he is given the
+ * usual gap and the tick is made again. A tick that gets him anywhere is never made again. */
 void Mover_Tick (mover_state_t *s, const mover_input_t *in, const mover_rules_t *r, const mover_world_t *w, mover_report_t *rep);
 
 
